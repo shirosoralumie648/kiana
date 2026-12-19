@@ -6,7 +6,13 @@
 
 ## 第一次运行
 
-从发布页下载本机平台的压缩包，核对 `SHA256SUMS`，把解压目录加入 `PATH`。在终端确认版本，查看当前账号能使用的模型。
+在 Linux 或 macOS 上可以直接运行发布页的安装脚本。希望先核对来源时，请按[构建证明与摘要校验](docs/wiki/user/getting-started.md#核对发布来源)下载并检查脚本。
+
+```sh
+curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash
+```
+
+开发分支的安装器会询问是否将命令加入 Bash、Zsh 或 Fish 的 `PATH`。同意后新开终端即可使用。已发布的 v0.1.0 仍使用旧版整包安装器，可先执行 `export PATH="$HOME/.kiana/bin:$PATH"`。新版的可选客户端可在安装命令末尾使用 `bash -s -- --with-codex`。Windows 和无人值守安装见[安装步骤](docs/wiki/user/getting-started.md#使用安装脚本)。
 
 ```sh
 kiana --version

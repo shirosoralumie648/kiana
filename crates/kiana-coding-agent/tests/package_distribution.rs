@@ -108,3 +108,52 @@ fn get_package_dir_honors_kiana_package_dir_and_falls_back_to_the_exe_directory(
         None => unsafe { std::env::remove_var("KIANA_PACKAGE_DIR") },
     }
 }
+
+#[test]
+fn one_executable_routes_rpc_and_host_without_cli_side_effects() {
+    let cli = env!("CARGO_BIN_EXE_kiana");
+    let version = env!("CARGO_PKG_VERSION");
+    let home = tempfile::tempdir().unwrap();
+    let launch = |path: &Path, args: &[&str]| {
+        let output = Command::new(path)
+            .args(args)
+            .env("HOME", home.path())
+            .env("KIANA_CODING_AGENT_DIR", home.path().join("agent"))
+            .env("KIANA_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let ordinary = Path::new(cli);
+    assert_eq!(
+        launch(ordinary, &["rpc", "--version"]).0,
+        format!("{version}\n")
+    );
+    assert!(
+        launch(ordinary, &["host", "--version"])
+            .1
+            .contains(&format!("kiana-host {version}"))
+    );
+    let schema = launch(ordinary, &["host", "--print-schema"]).0;
+    assert!(kiana_json::parse(&schema).unwrap()["methods"].is_array());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let host = home.path().join("kiana-host");
+        let rpc = home.path().join("kiana-rpc");
+        symlink(ordinary, &host).unwrap();
+        symlink(ordinary, &rpc).unwrap();
+        assert_eq!(launch(&host, &["--print-schema"]).0, schema);
+        assert_eq!(launch(&rpc, &["--version"]).0, format!("{version}\n"));
+        assert_eq!(
+            launch(&rpc, &["--help=full"]).0,
+            launch(ordinary, &["rpc", "--help=full"]).0
+        );
+    }
+    assert!(!home.path().join("agent").exists());
+}

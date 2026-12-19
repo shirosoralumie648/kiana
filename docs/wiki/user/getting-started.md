@@ -18,7 +18,7 @@ python3 scripts/try_personal_desk.py
 
 ## 版本说明
 
-`kiana --version`、`kiana-rpc --version` 输出 `0.1.0`，`kiana-host --version` 在标准错误流中输出 `kiana-host 0.1.0`。CLI 归档包含三个 Kiana 程序、可选兼容客户端及 `CHANGELOG.md`、`LICENSE`、`NOTICE`。Agent 和 Work 终端都内置在 `kiana` 中。兼容客户端 `kiana-codex` 的源码版本、许可证与声明分别见同目录的 `CODEX-REVISION`、`CODEX-LICENSE` 和 `CODEX-NOTICE`。VS Code 扩展是跨平台的 `kiana-vscode-<版本>.vsix`，只负责启动终端。
+`kiana --version`、`kiana-rpc --version` 输出 `0.1.0`，`kiana-host --version` 在标准错误流中输出 `kiana-host 0.1.0`。已发布的 v0.1.0 归档包含三个 Kiana 程序、可选兼容客户端及 `CHANGELOG.md`、`LICENSE`、`NOTICE`。Agent 和 Work 终端都内置在 `kiana` 中。兼容客户端 `kiana-codex` 的源码版本、许可证与声明分别见同目录的 `CODEX-REVISION`、`CODEX-LICENSE` 和 `CODEX-NOTICE`。VS Code 扩展是跨平台的 `kiana-vscode-<版本>.vsix`，只负责启动终端。
 
 ## 1. 安装
 
@@ -32,12 +32,15 @@ python3 scripts/try_personal_desk.py
 | macOS x86_64 | `kiana-<tag>-macos-x86_64.tar.gz` | `.vsix` | seatbelt（或显式关闭） |
 | Windows x86_64 | `kiana-<tag>-windows-x86_64.zip` | `.vsix` | 请求 OS 沙箱时按 fail-closed 返回 `Unsupported` |
 
-每个 CLI 压缩包内包含：
+在开发分支的分包流程中，默认压缩包内有 `kiana`（Windows 上为 `kiana.exe`）、版本摘要、许可声明和入口清单 `KIANA-MULTICALL`。安装器用同一个可执行文件提供三个入口。
 
-- `kiana`（Windows 为 `kiana.exe`）：CLI / TUI 交互式与无头主程序；
-- `kiana-rpc`（`kiana-rpc.exe`）：强制以 `--mode rpc` 启动的协议入口（用法见 [CLI 参考](cli.md#输出模式)）；
-- `kiana-host`（`kiana-host.exe`）：本地 HTTP / stdio / ACP 宿主。
-- `kiana-codex` 仅供显式选择兼容模式时使用，常规 Agent 和 Work 会话都由 `kiana` 启动。
+| 入口 | 直接解压时的等价命令 | 用途 |
+| --- | --- | --- |
+| `kiana` | `kiana` | Agent、Work、命令行和无界面执行 |
+| `kiana-rpc` | `kiana rpc` | 以 `--mode rpc` 启动的[协议入口](cli.md#输出模式) |
+| `kiana-host` | `kiana host` | 本地 HTTP、stdio 和 ACP 宿主 |
+
+兼容客户端及其上游版本和许可说明另发为 `kiana-codex-<tag>-<平台>.tar.gz`（Windows 为 `.zip`）。普通 Agent 和 Work 不需要安装它。v0.1.0 已发布的旧归档中仍有四个程序。
 
 本版没有 Apple 开发者证书公证或 Windows Authenticode 签名。下载前核对仓库名和版本，校验不符时停止安装。若系统策略要求平台签名，可[从源码构建](#13-从源码构建备选)。
 
@@ -51,28 +54,25 @@ python3 scripts/try_personal_desk.py
 
 ### 使用安装脚本
 
-从版本标签检出仓库后，在仓库根目录运行对应平台的脚本。
-
-```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/shirosoralumie648/kiana.git
-cd kiana
-```
-
-省略版本时使用最新发布，也可以通过 `--version` / `-Version`
-指定具体 tag。
-
-Linux / macOS 使用 [`scripts/install.sh`](../../../scripts/install.sh)：
+Linux 和 macOS 可在任意目录执行。下列命令从 GitHub Releases 下载安装脚本并立即运行。如需先检查脚本内容或验证构建证明，请看[核对发布来源](#核对发布来源)。
 
 ```bash
-bash scripts/install.sh --version v0.1.0
-export PATH="${KIANA_INSTALL_ROOT:-$HOME/.kiana}/bin:$PATH"
-kiana --version
+curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash
 ```
 
-Windows PowerShell 使用 [`scripts/install.ps1`](../../../scripts/install.ps1)：
+开发分支的[安装脚本](../../../scripts/install.sh)在交互式终端中从 `/dev/tty` 询问是否写入启动文件。选 `y` 后新开终端，运行 `kiana --version`。Bash 使用 `~/.bashrc`（macOS 使用 `~/.bash_profile`），Zsh 使用 `$ZDOTDIR/.zshrc`（默认 `~/.zshrc`），Fish 使用 `$XDG_CONFIG_HOME/fish/config.fish`（默认 `~/.config/fish/config.fish`）。每个目录只写一次。跳过时可在当前会话执行 `export PATH="${KIANA_INSTALL_ROOT:-$HOME/.kiana}/bin:$PATH"`，Fish 用 `set -gx PATH ~/.kiana/bin $PATH`。
+
+**版本差异。** 暂无新版本时，`latest` 下载的是 v0.1.0 的整包安装器，需自行设置 PATH。下列分包选项随新版安装器发布。省略版本默认选择最新发布。例如需要可选客户端时，可对新版使用以下命令。
+
+```bash
+curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash -s -- --with-codex
+```
+
+Windows PowerShell 可保存并检查[安装脚本](../../../scripts/install.ps1)，再运行它。
 
 ```powershell
-.\scripts\install.ps1 -Version v0.1.0
+Invoke-WebRequest -Uri 'https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1' -OutFile install.ps1
+.\install.ps1
 $root = if ($env:KIANA_INSTALL_ROOT) { $env:KIANA_INSTALL_ROOT } else { Join-Path $HOME '.kiana' }
 $env:Path = "$(Join-Path $root 'bin');$env:Path"
 kiana --version
@@ -84,9 +84,12 @@ kiana --version
 | `KIANA_RELEASE_PUBLIC_KEY` | 可选，由可信渠道提供的 32 字节 Ed25519 公钥，编码为 64 个十六进制字符。设置后脚本验证 `manifest.json.sig` |
 | `KIANA_INSTALL_BASE_URL` | 包含平台归档与 `SHA256SUMS` 的 HTTPS 或绝对 `file://` 目录，覆盖默认地址 |
 | `--version TAG` / `-Version TAG` | 选择具体版本，例如 `v0.1.0`，实际 tag 以发布页为准 |
+| `--with-codex` / `-WithCodex` | 额外下载同一版本和平台的兼容包。可以为已安装的同一版本补装，正常重装保留该客户端 |
+| `--no-modify-path` / `-NoModifyPath` | 跳过询问，保持启动文件和用户 PATH 不变 |
+| `--modify-path` / `-ModifyPath` | 明确允许更新启动文件或 Windows 用户 PATH。无终端时默认不会修改 |
 | `--uninstall` / `-Uninstall` | 卸载脚本管理的启动入口和带校验标记的 Kiana 发行目录，保留设置、会话和其他应用文件 |
 
-卸载前可用 `bash scripts/install.sh --uninstall --dry-run` 或 `.\scripts\install.ps1 -Uninstall -DryRun` 核对安装根目录。去掉试运行参数后才会删除受管文件。卸载过程不下载发行包。如果启动入口已被其他程序替换，脚本会停止。命令行的 `kiana uninstall <source>` 用于卸载扩展包。
+将脚本保存到当前目录后，卸载前可用 `bash install.sh --uninstall --dry-run` 或 `.\install.ps1 -Uninstall -DryRun` 核对安装根目录。去掉试运行参数后才会删除受管文件。卸载过程不下载发行包。它保留你的启动文件，如有需要可自行删除以 `# Kiana CLI` 标记的一行，Windows 用户可从用户 PATH 删除相应目录。如果启动入口已被其他程序替换，脚本会停止。命令行的 `kiana uninstall <source>` 用于卸载扩展包。
 
 脚本默认使用 `SHA256SUMS` 验证下载归档的 SHA-256。仅在支持签名更新的渠道配置 `KIANA_RELEASE_PUBLIC_KEY` 后，脚本用 `manifest.json.sig` 验证 `manifest.json` 的 Ed25519 签名，并核对归档摘要与签名清单及 `SHA256SUMS` 一致。请通过独立可信渠道取得公钥。版本文件位于 `releases/<version>`，入口位于安装根目录下的 `bin`。
 
@@ -155,6 +158,7 @@ Linux / macOS：
 tar -xzf "kiana-${TAG}-${PLATFORM}.tar.gz"
 mkdir -p ~/.local/bin
 for bin in kiana kiana-rpc kiana-host kiana-codex; do
+  [[ -f "kiana-${TAG}-${PLATFORM}/${bin}" ]] || continue
   install -m 755 "kiana-${TAG}-${PLATFORM}/${bin}" "$HOME/.local/bin/${bin}"
 done
 export PATH="$HOME/.local/bin:$PATH"
@@ -183,7 +187,7 @@ cargo build --locked --release -p kiana-coding-agent -p kiana-host
 ./target/release/kiana-host --version
 ```
 
-构建产物位于 `target/release/kiana`、`target/release/kiana-rpc` 和 `target/release/kiana-host`。
+构建产物位于 `target/release/kiana`、`target/release/kiana-rpc` 和 `target/release/kiana-host`。开发分支中只需 `cargo build --locked --release -p kiana-coding-agent --bin kiana` 即可获得三个入口的功能。
 
 ## 2. 首次启动
 

@@ -339,24 +339,50 @@ async fn perform(
         .read(1 << 20)
         .await
         .map_err(|error| format!("SHA256SUMS: {error}"))?;
-    let checksum = checksum_for(&sums, &archive)?;
-    if !checksum.eq_ignore_ascii_case(expected) {
-        return Err(format!(
-            "SHA256SUMS disagrees with manifest for {archive}: expected {expected}, actual {checksum}"
-        ));
-    }
-    let bytes = source.sibling(&archive)?.read(512 << 20).await?;
-    let actual = crate::sha256_hex(&bytes);
-    if !checksum.eq_ignore_ascii_case(&actual) {
-        return Err(format!(
-            "SHA256 mismatch for {archive}: expected {checksum} actual {actual}"
-        ));
-    }
-    install_verified(root, version, &archive, &bytes)
+    let bytes = verified_download(&source, &sums, &archive, expected).await?;
+    // A client bundled before split packages existed is not opt-in. Follow
+    // only an explicit installation made by --with-codex or -WithCodex.
+    let client = if active_release(root)
+        .is_some_and(|release| release.join(install::OPTIONAL_CLIENT_MARKER).is_file())
+    {
+        let name = archive.replacen("kiana-", "kiana-codex-", 1);
+        let digest = manifest
+            .artifacts
+            .get(&name)
+            .ok_or_else(|| format!("release manifest has no matching {name}"))?;
+        let payload = verified_download(&source, &sums, &name, digest).await?;
+        Some((name, payload))
+    } else {
+        None
+    };
+    install_verified(root, version, &archive, &bytes, client)
         .map_err(|error| format!("{}: {error}", root.display()))?;
     report.status = "updated";
     report.warnings = install::prune_releases_with_hook(root, 2, |dir| fs::remove_dir_all(dir));
     Ok(0)
+}
+
+async fn verified_download(
+    source: &Source,
+    sums: &[u8],
+    name: &str,
+    expected: &str,
+) -> Result<Vec<u8>, String> {
+    validate_checksum(expected)?;
+    let checksum = checksum_for(sums, name)?;
+    if !checksum.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "SHA256SUMS disagrees with manifest for {name}: expected {expected}, actual {checksum}"
+        ));
+    }
+    let bytes = source.sibling(name)?.read(512 << 20).await?;
+    let actual = crate::sha256_hex(&bytes);
+    if !checksum.eq_ignore_ascii_case(&actual) {
+        return Err(format!(
+            "SHA256 mismatch for {name}: expected {checksum} actual {actual}"
+        ));
+    }
+    Ok(bytes)
 }
 
 fn platform_archive<'a>(
@@ -410,7 +436,13 @@ fn checksum_for<'a>(sums: &'a [u8], archive: &str) -> Result<&'a str, String> {
     found.ok_or_else(|| format!("SHA256SUMS has no entry for {archive}"))
 }
 
-fn install_verified(root: &Path, version: &str, name: &str, bytes: &[u8]) -> io::Result<()> {
+fn install_verified(
+    root: &Path,
+    version: &str,
+    name: &str,
+    bytes: &[u8],
+    client: Option<(String, Vec<u8>)>,
+) -> io::Result<()> {
     let staging = root.join(STAGING_DIR);
     match staging.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&staging)?,
@@ -427,6 +459,9 @@ fn install_verified(root: &Path, version: &str, name: &str, bytes: &[u8]) -> io:
         install::extract_archive(&archive, &extracted)?;
         let staged_release = staging.join("release");
         install::stage_release(&extracted, name, &staged_release)?;
+        if let Some((name, payload)) = client {
+            install::stage_optional_client(&staging, &name, &payload, &staged_release)?;
+        }
         let releases = root.join("releases");
         fs::create_dir_all(&releases)?;
         let release = releases.join(version);

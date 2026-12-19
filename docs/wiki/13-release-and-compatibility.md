@@ -83,6 +83,19 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 [`release.py`](../../scripts/release.py) 以 `v主版本.次版本.补丁` 为标签，允许 `-rc.1` 等预发行后缀。后缀用于标签、归档名、文档链接和版本摘要。扩展与 CLI 继续报告三段式包版本。根 `CHANGELOG.md` 需要唯一、非空、与完整标签对应的二级标题。发布只提取这一节，避免把开发记录或旧版本说明带进压缩包。
 
+## 开发分支的分包格式
+
+[构建工作流](../../.github/workflows/release.yml)对每个平台只编译、签名并压缩一份 Kiana 主程序。它按启动文件名分派 RPC 与 Host，也支持 `kiana rpc` 和 `kiana host`。Host 调用独立库的同一个入口，保留其协议与退出语义。开发用的 Cargo 目标和旧版整包安装逻辑仍可测试。工作流沿用去符号的 Release 配置，打包前仅从允许列表读取程序和文本。这样可以剔除两份重复链接的运行时以及构建目录里的调试文件。
+
+| 归档 | 验证条件 |
+| --- | --- |
+| `kiana-<tag>-<平台>` | 单个主程序，`KIANA-MULTICALL` 精确列出 RPC 与 Host，包含发布摘要和许可文件。Linux 压缩后须小于 120,000,000 字节，其他平台小于 160,000,000 字节 |
+| `kiana-codex-<tag>-<平台>` | 固定版本的兼容客户端及 `CODEX-LICENSE`、`CODEX-NOTICE`、`CODEX-REVISION`，包含发布摘要和许可文件。压缩后须小于 380,000,000 字节 |
+
+[工件检查器](../../scripts/check_release_artifacts.py)要求两个归档使用相同的版本与平台，两者都进入 `SHA256SUMS`、清单的 `artifacts` 和 `distribution`。安装器只在明确请求时下载第二个归档，单独验证、解压，仅复制四个允许的兼容文件。Unix 的 `bin` 软链接与 Windows 的 `.cmd` 指向激活版本的三个硬链接，切换时只改变版本指针。显式安装兼容客户端会写入 `.codex-sha256`，启用了签名更新的客户端后续会一并校验并更新它。直接从首版升级请运行[新版安装脚本](user/getting-started.md#使用安装脚本)，旧自更新程序不认识分包。
+
+在 Linux x86_64 上按发布工作流的参数重新打包，原 v0.1.0 归档为 332,930,060 字节。分包改动的本地验证中，默认归档为 69,106,846 字节，兼容归档为 145,855,672 字节。主程序已剥离符号，解压后为 177,085,000 字节。主要节省来自移出可选客户端，且 RPC、Host 与 CLI 共享同一份依赖和程序文件。安装时创建的入口指向同一份文件。后续版本以实际归档和上表的检查上限为准。
+
 ## 当前发布流程
 
 维护者在仓库根目录操作。下面使用 `v0.1.0` 演示命名，发布新版本时改用尚未占用的版本号。不要移动或重建已公开的标签。
@@ -109,7 +122,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
    [gate-check.yml](../../.github/workflows/gate-check.yml) 负责静态检查、Rust 测试、平台沙箱、安装器、SDK、真实终端和依赖审计。Linux 验证任务在干净的检出中生成 G0 记录和证据。仓库只跟踪门禁依赖图与声明，程序输出的历史日志不能证明当前版本已通过。
 
-   [release.yml](../../.github/workflows/release.yml) 核对版本和上游源码，逐平台检查三个程序的版本、兼容客户端参数和归档内容。扩展独立运行测试并生成 VSIX。收齐文件后，脚本生成 `SHA256SUMS` 和 `manifest.json`。工作流再用包内的 `install.sh` 和校验清单安装 Linux 归档，启动四个程序，卸载并检查用户文件仍在。通过后保存 `release-candidate`。候选文件不会自动出现在下载页。
+   [release.yml](../../.github/workflows/release.yml) 核对版本和上游源码，逐平台检查三个入口的版本、Host schema、兼容客户端参数和两个归档。扩展独立运行测试并生成 VSIX。收齐文件后，脚本生成 `SHA256SUMS` 和 `manifest.json`。工作流再用发布的 `install.sh` 和校验清单安装 Linux 默认归档，验证三个入口共享程序，新开 Bash 能使用该命令，再补装与启动兼容客户端，卸载并检查用户文件仍在。Windows 候选构建也通过 PowerShell 验证安装与补装。通过后保存 `release-candidate`。候选文件不会自动出现在下载页。
 
 3. **核对两个工作流的结果。** 查看同一 SHA 的两条运行记录。修复问题时在原候选分支增加提交，重新选定 `sha`。本机检查、其他提交的绿灯或 PR 产生的工件都不能替代该提交的 push 验证。
 

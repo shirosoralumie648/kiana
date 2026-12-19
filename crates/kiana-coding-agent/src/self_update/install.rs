@@ -28,6 +28,7 @@ pub(super) const CODEX_BINARY: &str = if cfg!(windows) {
 };
 const CODEX_METADATA: [&str; 3] = ["CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"];
 pub(super) const BINARIES: [&str; 4] = [BINARY, RPC_BINARY, HOST_BINARY, CODEX_BINARY];
+pub(super) const OPTIONAL_CLIENT_MARKER: &str = ".codex-sha256";
 pub(super) const STAGING_DIR: &str = ".self-update-staging";
 
 pub fn is_stale_exclusive(modified: SystemTime, now: SystemTime, threshold: Duration) -> bool {
@@ -210,8 +211,14 @@ pub(super) fn stage_release(
     };
     let bin = staged_release.join("bin");
     fs::create_dir_all(&bin)?;
-    // Older releases predate the bundled client. New releases ship all four files together.
+    // Only an explicitly marked package supports dispatch by executable name.
+    // Missing RPC/Host binaries in a legacy package remain a hard error.
+    let marker = source.join("KIANA-MULTICALL");
+    let multicall = has_entry(&marker)?;
     let with_codex = has_entry(&source.join(CODEX_BINARY))?;
+    if multicall && (fs::read(marker)? != b"kiana-rpc\nkiana-host\n" || with_codex) {
+        return Err(io::Error::other("invalid multicall release"));
+    }
     for name in CODEX_METADATA {
         let file = source.join(name);
         if has_entry(&file)? != with_codex || (with_codex && !file.symlink_metadata()?.is_file()) {
@@ -228,6 +235,15 @@ pub(super) fn stage_release(
             continue;
         }
         let source = source.join(binary);
+        if multicall && matches!(binary, RPC_BINARY | HOST_BINARY) {
+            if has_entry(&source)? {
+                return Err(io::Error::other(format!(
+                    "duplicate multicall alias {binary}"
+                )));
+            }
+            fs::hard_link(bin.join(BINARY), bin.join(binary))?;
+            continue;
+        }
         if !source.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Err(io::Error::other(format!("release archive lacks {binary}")));
         }
@@ -242,6 +258,46 @@ pub(super) fn stage_release(
         }
     }
     Ok(())
+}
+
+/// The client never writes to the main extraction directory. Copy only its
+/// four allowed files, even if the signed archive contains other metadata.
+pub(super) fn stage_optional_client(
+    staging: &Path,
+    name: &str,
+    bytes: &[u8],
+    staged_release: &Path,
+) -> io::Result<()> {
+    let archive = staging.join(name);
+    let extracted = staging.join("compatibility");
+    fs::write(&archive, bytes)?;
+    extract_archive(&archive, &extracted)?;
+    let package = name
+        .strip_suffix(".tar.gz")
+        .or_else(|| name.strip_suffix(".zip"))
+        .ok_or_else(|| io::Error::other("invalid compatibility archive"))?;
+    let source = if extracted.join(CODEX_BINARY).is_file() {
+        extracted
+    } else {
+        extracted.join(package)
+    };
+    let bin = staged_release.join("bin");
+    for file in CODEX_METADATA.into_iter().chain([CODEX_BINARY]) {
+        let path = source.join(file);
+        let target = bin.join(file);
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() == 0 || has_entry(&target)? {
+            return Err(io::Error::other(format!(
+                "invalid compatibility file {file}"
+            )));
+        }
+        fs::copy(path, target)?;
+    }
+    make_executable(&bin.join(CODEX_BINARY))?;
+    fs::write(
+        staged_release.join(OPTIONAL_CLIENT_MARKER),
+        crate::sha256_hex(bytes),
+    )
 }
 
 /// Verify the executables and bundled client files before reusing an earlier release.
@@ -259,6 +315,14 @@ pub(super) fn validate_release(
         )));
     }
     let staged_bin = staged_release.join("bin");
+    let marker = release.join(OPTIONAL_CLIENT_MARKER);
+    let staged_marker = staged_release.join(OPTIONAL_CLIENT_MARKER);
+    if (has_entry(&marker)? || has_entry(&staged_marker)?)
+        && (!marker.symlink_metadata()?.is_file()
+            || fs::read_to_string(marker)?.trim() != fs::read_to_string(staged_marker)?.trim())
+    {
+        return Err(io::Error::other("compatibility client digest mismatch"));
+    }
     for name in BINARIES.into_iter().chain(CODEX_METADATA) {
         let installed = bin.join(name);
         let staged = staged_bin.join(name);
@@ -417,3 +481,6 @@ mod tests {
         assert!(validate_release(&release, &staged, "digest").is_err());
     }
 }
+
+#[cfg(test)]
+mod multicall_tests;

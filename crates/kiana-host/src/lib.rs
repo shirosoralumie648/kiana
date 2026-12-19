@@ -46,7 +46,13 @@ use std::process::ExitCode;
 ///
 /// Invalid arguments return exit code 2.
 pub fn run() -> ExitCode {
-    let command = match cli::parse(std::env::args_os().skip(1)) {
+    run_with_args(std::env::args_os().skip(1))
+}
+
+/// Run the same host when the caller already consumed its executable name
+/// and optional subcommand. Paths must remain lossless on every platform.
+pub fn run_with_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
+    let command = match cli::parse(args) {
         Ok(command) => command,
         Err(error) => {
             write_cli_stderr(format_args!("{error}\n{}", cli::usage()));

@@ -1,0 +1,67 @@
+//! Shared process startup for the ordinary executable and the developer RPC
+//! target. The installer creates aliases of the first one in production.
+
+use std::process::ExitCode;
+
+use kiana_coding_agent::Output;
+use kiana_coding_agent::cli::args::{print_full_help, print_help};
+use kiana_core::config::VERSION;
+
+pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> ExitCode {
+    let mut args: Vec<String> = args
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+
+    // Plain CLI metadata requires no application state or runtime.
+    match args.as_slice() {
+        [arg] if matches!(arg.as_str(), "--version" | "-v") => {
+            println!("{VERSION}");
+            return ExitCode::SUCCESS;
+        }
+        [arg] if arg == "--help=full" => {
+            print_full_help();
+            return ExitCode::SUCCESS;
+        }
+        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+            print_help(None);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+
+    if rpc {
+        #[cfg(target_os = "linux")]
+        let _ = std::fs::write(
+            "/proc/self/comm",
+            format!("{}-rpc", kiana_core::config::APP_NAME),
+        );
+        kiana_coding_agent::cli::setup::install_fatal_startup_panic_hook();
+        args.splice(0..0, ["--mode".into(), "rpc".into()]);
+    } else {
+        kiana_coding_agent::setup_cli();
+    }
+    // SAFETY: this entry point has not started any worker threads yet.
+    unsafe {
+        std::env::set_var("KIANA_CODING_AGENT", "true");
+        std::env::set_var("AI_AGENT", "kiana");
+        kiana_coding_agent::configure_offline_process(&args);
+        kiana_coding_agent::ephemeral::EphemeralPolicy::configure_process(&args);
+    }
+
+    // LocalSet keeps the non-Send session and JS engine on their owning thread.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    let local = tokio::task::LocalSet::new();
+    let code = local.block_on(&runtime, async move {
+        let code = kiana_coding_agent::main(args, None).await;
+        Output::process().flush().await;
+        code
+    });
+
+    drop(local);
+    // A protocol client can leave stdin open after cancelling the session.
+    runtime.shutdown_background();
+    ExitCode::from(code as u8)
+}

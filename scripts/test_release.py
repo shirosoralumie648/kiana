@@ -148,7 +148,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_candidate_and_unsigned_policy_are_explicit(self):
         release.seal(TAG, SHA, self.dist)
-        self.assertEqual(checks.check_release(self.dist, candidate=True), (4, 1))
+        self.assertEqual(checks.check_release(self.dist, candidate=True), (8, 1))
         release.verify(TAG, SHA, self.dist, sign=True)
         with self.assertRaises(ValueError):
             checks.check_release(self.dist)

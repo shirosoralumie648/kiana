@@ -155,40 +155,51 @@ def prepare(tag: str, root: Path, staging: Path) -> None:
                   f"update_keys={key_id + '=' + public if key_id else ''}", sep="\n", file=f)
 
 
-def archive_name(tag: str, platform: str) -> str:
-    return f"kiana-{tag}-{platform}.{PLATFORMS[platform]}"
+def archive_name(tag: str, platform: str, *, codex: bool = False) -> str:
+    product = "kiana-codex" if codex else "kiana"
+    return f"{product}-{tag}-{platform}.{PLATFORMS[platform]}"
+
+
+def platform_assets(tag: str) -> set[str]:
+    return {archive_name(tag, platform, codex=client)
+            for platform in PLATFORMS for client in (False, True)}
 
 
 def package(tag: str, platform: str, binaries: Path, notes: Path, dist: Path) -> Path:
     version(tag)
     suffix = ".exe" if platform.startswith("windows-") else ""
-    files = {name: notes / name for name in artifacts.RELEASE_METADATA}
-    for name in artifacts.ARCHIVE_METADATA - artifacts.RELEASE_METADATA:
-        files[name] = binaries / name
-    for name in artifacts.BINARIES:
-        files[name + suffix] = binaries / (name + suffix)
-    for name, path in files.items():
+    common = {name: notes / name for name in artifacts.RELEASE_METADATA}
+    client = {name: binaries / name for name in artifacts.CODEX_METADATA}
+    main = {**common, "kiana" + suffix: binaries / ("kiana" + suffix)}
+    client["kiana-codex" + suffix] = binaries / ("kiana-codex" + suffix)
+    for name, path in {**main, **client}.items():
         require(path.is_file() and not path.is_symlink(), f"Missing or unsafe input for {name}")
     dist.mkdir(parents=True, exist_ok=True)
-    archive = dist / archive_name(tag, platform)
-    stem = f"kiana-{tag}-{platform}"
-    # Build from an allowlist. A build directory can contain debug symbols and
-    # signing intermediates that must never become public release artifacts.
-    if suffix:
-        with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
-            for name, path in sorted(files.items()):
-                bundle.write(path, f"{stem}/{name}")
-    else:
-        with tarfile.open(archive, "x:gz") as bundle:
-            for name, path in sorted(files.items()):
-                bundle.add(path, f"{stem}/{name}", recursive=False)
-    artifacts.check_archive_contents(archive)
-    return archive
+    # A marker lets the installer tell a damaged legacy archive from an
+    # intentionally single-executable release without parsing version numbers.
+    with tempfile.TemporaryDirectory() as temp:
+        marker = Path(temp) / artifacts.MULTICALL_MARKER
+        marker.write_bytes(artifacts.MULTICALL_FORMAT)
+        main[marker.name] = marker
+        for codex, files in ((False, main), (True, {**common, **client})):
+            archive = dist / archive_name(tag, platform, codex=codex)
+            stem = archive.name.removesuffix("." + PLATFORMS[platform])
+            # Never glob the build directory. It may contain signing material.
+            if suffix:
+                with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
+                    for name, path in sorted(files.items()):
+                        bundle.write(path, f"{stem}/{name}")
+            else:
+                with tarfile.open(archive, "x:gz") as bundle:
+                    for name, path in sorted(files.items()):
+                        bundle.add(path, f"{stem}/{name}", recursive=False)
+            artifacts.check_archive_contents(archive)
+            print(f"{archive.name}: {archive.stat().st_size:,} bytes")
+    return dist / archive_name(tag, platform)
 
 
 def release_files(tag: str) -> set[str]:
-    return ({archive_name(tag, platform) for platform in PLATFORMS}
-            | artifacts.RELEASE_METADATA | set(artifacts.SBOMS)
+    return (platform_assets(tag) | artifacts.RELEASE_METADATA | set(artifacts.SBOMS)
             | {f"kiana-vscode-{version(tag)}.vsix", "install.sh", "install.ps1"})
 
 
@@ -209,7 +220,7 @@ def expected_manifest(tag: str, sha: str, dist: Path) -> dict:
         "commit": sha,
         "keyId": key_id or None,
         "verification": "github+ed25519" if key_id else "github",
-        "artifacts": {archive_name(tag, p): digests[archive_name(tag, p)] for p in PLATFORMS},
+        "artifacts": {name: digests[name] for name in sorted(platform_assets(tag))},
         "distribution": digests,
         "compatibility": {"protocol_schema": 3, "ide_daemon_api": "v1", "headless_protocol": "1.x"},
     }

@@ -217,23 +217,23 @@ jobs:
             'retry-max-time = 180' 'max-time = 300' > "$curl_home/.curlrc"
           CURL_HOME="$curl_home" GITHUB_WORKSPACE="$GITHUB_WORKSPACE/codex-src" \
             python -B codex-src/.github/scripts/prebuilt_v8_source.py --metadata-only
-      - name: Build Kiana binaries
+      - name: Build the Kiana multicall executable
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$TARGET" -p kiana-coding-agent -p kiana-host \
-            --bin kiana --bin kiana-rpc --bin kiana-host
-      - name: Smoke-test all three Kiana executables
+          cargo build --release --locked --target "$TARGET" -p kiana-coding-agent --bin kiana
+      - name: Smoke-test Agent, RPC and Host entry points
         env:
           KIANA_OFFLINE: "1"
           KIANA_TELEMETRY: "0"
         run: |
           version=${TAG#v}
           version=${version%%-*}
-          for bin in kiana kiana-rpc kiana-host; do
-            result=$("target/$TARGET/release/$bin" --version 2>&1)
-            echo "$bin reported $result"
-            test "${result#kiana-host }" = "$version"
-          done
+          cli="target/$TARGET/release/kiana"
+          test "$("$cli" --version)" = "$version"
+          test "$("$cli" rpc --version)" = "$version"
+          test "$("$cli" host --version 2>&1)" = "kiana-host $version"
+          "$cli" host --print-schema > "$RUNNER_TEMP/host.json"
+          python -m json.tool "$RUNNER_TEMP/host.json" > /dev/null
       - name: Install native Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -307,7 +307,7 @@ jobs:
               < "$signing/notary.json"
           }
 
-          binaries=(kiana kiana-rpc kiana-host kiana-codex)
+          binaries=(kiana kiana-codex)
           for binary in "${binaries[@]}"; do
             path="target/$TARGET/release/$binary"
             codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$path"
@@ -346,7 +346,7 @@ jobs:
             if (!$signTool) { throw 'Windows SDK signtool.exe is required.' }
             $thumbprint = $cert.Thumbprint
             $timestamp = 'http://timestamp.digicert.com'
-            foreach ($binary in 'kiana.exe', 'kiana-rpc.exe', 'kiana-host.exe', 'kiana-codex.exe') {
+            foreach ($binary in 'kiana.exe', 'kiana-codex.exe') {
               $path = "target/$env:TARGET/release/$binary"
               & $signTool.FullName sign /sha1 $thumbprint /fd SHA256 /tr $timestamp /td SHA256 $path
               & $signTool.FullName verify /pa /all /tw $path
@@ -361,6 +361,32 @@ jobs:
         run: |
           python -B scripts/release.py package --tag "$TAG" --platform "$PLATFORM" \
             --binaries "target/$TARGET/release"
+      - name: Verify Windows launchers and optional client from the packaged assets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = (Get-Item dist).FullName
+          $env:KIANA_INSTALL_BASE_URL = [uri]::new($dist).AbsoluteUri
+          $env:KIANA_INSTALL_ROOT = Join-Path $env:RUNNER_TEMP 'Kiana CLI'
+          $sums = Get-ChildItem dist/*.zip | ForEach-Object {
+            "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $($_.Name)"
+          }
+          $sums | Set-Content -Encoding ascii dist/SHA256SUMS
+          ./scripts/install.ps1 -Version $env:TAG -NoModifyPath
+          $bin = Join-Path $env:KIANA_INSTALL_ROOT 'bin'
+          if (Test-Path "$bin/kiana-codex.cmd") { throw 'Unexpected default client' }
+          foreach ($program in 'kiana', 'kiana-rpc', 'kiana-host') {
+            $result = & "$bin/$program.cmd" --version 2>&1
+            if ($LASTEXITCODE -ne 0 -or "$result" -replace '^kiana-host ', '' -ne ($env:TAG.TrimStart("v").Split("-")[0])) {
+              throw "Invalid $program version"
+            }
+          }
+          ./scripts/install.ps1 -Version $env:TAG -WithCodex -NoModifyPath
+          & "$bin/kiana-codex.cmd" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Compatibility client did not start' }
+          ./scripts/install.ps1 -Uninstall
+          Remove-Item dist/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-platform-${{ matrix.platform }}
@@ -444,13 +470,19 @@ jobs:
           export KIANA_INSTALL_BASE_URL="file://$PWD/dist"
           mkdir -p "$HOME" "$TMPDIR" "$KIANA_INSTALL_ROOT/agent"
           printf 'keep me\n' > "$KIANA_INSTALL_ROOT/agent/check.txt"
-          bash dist/install.sh --version "$TAG"
+          export SHELL=/bin/bash
+          curl -fsSL "file://$PWD/dist/install.sh" | bash -s -- --version "$TAG" --modify-path
+          test ! -e "$KIANA_INSTALL_ROOT/bin/kiana-codex"
+          test "$KIANA_INSTALL_ROOT/bin/kiana" -ef "$KIANA_INSTALL_ROOT/bin/kiana-rpc"
+          test "$KIANA_INSTALL_ROOT/bin/kiana" -ef "$KIANA_INSTALL_ROOT/bin/kiana-host"
+          bash -ic 'kiana --version'
           version=${TAG#v}
           bin="$KIANA_INSTALL_ROOT/bin"
           for program in kiana kiana-rpc kiana-host; do
             result=$("$bin/$program" --version 2>&1)
             test "${result#kiana-host }" = "${version%%-*}"
           done
+          bash dist/install.sh --version "$TAG" --with-codex --no-modify-path
           "$bin/kiana-codex" --help > "$stage/help"
           grep -q -- '--remote-auth-token-env' "$stage/help"
           bash dist/install.sh --uninstall

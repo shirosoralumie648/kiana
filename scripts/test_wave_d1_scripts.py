@@ -146,31 +146,39 @@ class ReleaseTests(FixtureTests):
                                 "--binaries", output, "--platform", platform], cwd=root, check=True)
                 release.check_archive_contents(root / "dist" / f"kiana-v1.0.0-{platform}.{archive}")
 
-    def test_archive_requires_all_executables(self):
-        metadata = ["CHANGELOG.md", "LICENSE", "NOTICE", "CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"]
-        binaries = ["kiana", "kiana-rpc", "kiana-host", "kiana-codex"]
+                release.check_archive_contents(root / "dist" / f"kiana-codex-v1.0.0-{platform}.{archive}")
+
+    def test_archive_requires_one_executable_and_the_matching_metadata(self):
         for windows in (False, True):
-            archive = self.root / ("stage.zip" if windows else "stage.tar.gz")
-            for missing, non_executable in ([(None, None)] + [(b, None) for b in binaries]
-                                             + [(None, b) for b in binaries]):
-                names = metadata + [b for b in binaries if b != missing]
-                if windows:
-                    with zipfile.ZipFile(archive, "w") as out:
-                        for name in names:
-                            out.writestr("stage/" + name + (".exe" if name.startswith("kiana") else ""), b"x")
+            for codex in (False, True):
+                stem = "kiana-codex-stage" if codex else "kiana-stage"
+                archive = self.root / (stem + (".zip" if windows else ".tar.gz"))
+                binary = ("kiana-codex" if codex else "kiana") + (".exe" if windows else "")
+                contents = {key: b"text" for key in release.RELEASE_METADATA}
+                if codex:
+                    contents.update({key: b"text" for key in release.CODEX_METADATA})
                 else:
-                    with tarfile.open(archive, "w:gz") as out:
-                        for name in names:
-                            entry = tarfile.TarInfo("stage/" + name)
-                            entry.mode = 0o755 if name in binaries and name != non_executable else 0o644
-                            entry.size = 1
-                            out.addfile(entry, io.BytesIO(b"x"))
-                with self.subTest(windows=windows, missing=missing, non_executable=non_executable):
-                    if not missing and (windows or not non_executable):
-                        release.check_archive_contents(archive)
+                    contents[release.MULTICALL_MARKER] = release.MULTICALL_FORMAT
+                contents[binary] = b"binary"
+                for missing in (None, *contents):
+                    names = {k: v for k, v in contents.items() if k != missing}
+                    if windows:
+                        with zipfile.ZipFile(archive, "w") as out:
+                            for name, data in names.items():
+                                out.writestr(f"{stem}/{name}", data)
                     else:
-                        with self.assertRaises(ValueError):
+                        with tarfile.open(archive, "w:gz") as out:
+                            for name, data in names.items():
+                                entry = tarfile.TarInfo(f"{stem}/{name}")
+                                entry.mode = 0o755 if name == binary else 0o644
+                                entry.size = len(data)
+                                out.addfile(entry, io.BytesIO(data))
+                    with self.subTest(windows=windows, codex=codex, missing=missing):
+                        if missing is None:
                             release.check_archive_contents(archive)
+                        else:
+                            with self.assertRaises(ValueError):
+                                release.check_archive_contents(archive)
 
 
 class AuditTests(FixtureTests):

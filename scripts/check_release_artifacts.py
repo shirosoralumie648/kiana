@@ -36,8 +36,16 @@ OPTIONAL_PLATFORMS = (("linux-aarch64.tar.gz", "linux-arm64.tar.gz"),)
 VSIX_SBOM = "sbom-vscode.cdx.json"
 SBOMS = ("sbom-rust.cdx.json", "sbom-sdk-typescript.cdx.json", VSIX_SBOM)
 RELEASE_METADATA = {"CHANGELOG.md", "LICENSE", "NOTICE"}
-ARCHIVE_METADATA = RELEASE_METADATA | {"CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"}
-BINARIES = ("kiana", "kiana-rpc", "kiana-host", "kiana-codex")
+CODEX_METADATA = {"CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"}
+ARCHIVE_METADATA = RELEASE_METADATA | CODEX_METADATA
+BINARIES = ("kiana", "kiana-codex")
+MULTICALL_MARKER = "KIANA-MULTICALL"
+MULTICALL_FORMAT = b"kiana-rpc\nkiana-host\n"
+# Decimal MB. Inspect the on-disk asset before expanding it. The Linux
+# budget is intentionally smaller than the old two-copy CLI alone.
+LINUX_MAX_BYTES = 120_000_000
+OTHER_MAX_BYTES = 160_000_000
+CODEX_MAX_BYTES = 380_000_000
 CHECKSUM_EXCLUSIONS = {"SHA256SUMS", "manifest.json", "manifest.json.sig"}
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")
 BLOCK_SIZE = 1024 * 1024
@@ -229,12 +237,18 @@ def check_archive_contents(archive: Path) -> None:
     windows = archive.name.endswith(".zip")
     suffix = ".zip" if windows else ".tar.gz"
     package = archive.name[: -len(suffix)]
-    binaries = [name + (".exe" if windows else "") for name in BINARIES]
-    text_paths = frozenset(ARCHIVE_METADATA | {f"{package}/{name}" for name in ARCHIVE_METADATA})
+    codex = package.startswith("kiana-codex-")
+    limit = CODEX_MAX_BYTES if codex else LINUX_MAX_BYTES if "-linux-" in package else OTHER_MAX_BYTES
+    size = archive.stat().st_size
+    if size >= limit:
+        raise ValueError(f"{archive.name}: {size} bytes exceeds package budget (must be < {limit})")
+    binaries = [("kiana-codex" if codex else "kiana") + (".exe" if windows else "")]
+    metadata = ARCHIVE_METADATA if codex else RELEASE_METADATA | {MULTICALL_MARKER}
+    text_paths = frozenset(metadata | {f"{package}/{name}" for name in metadata})
     with archive.open("rb") as file:
         members = inspect_archive(file, archive.name, archive.name, text_paths=text_paths)
     directories = set()
-    for name in sorted(ARCHIVE_METADATA) + binaries:
+    for name in sorted(metadata) + binaries:
         names = members.keys() & {name, f"{package}/{name}"}
         if len(names) != 1:
             raise ValueError(f"{archive.name} must contain exactly one {name}")
@@ -245,6 +259,22 @@ def check_archive_contents(archive: Path) -> None:
             raise ValueError(f"{archive.name} contains an invalid {name}")
     if len(directories) != 1:
         raise ValueError(f"{archive.name} must keep all binaries and release metadata together")
+    parent = directories.pop()
+    expected = {str(parent / name) for name in metadata.union(binaries)}
+    if members.keys() != expected:
+        raise ValueError(f"{archive.name} unexpected payload files: {sorted(members.keys() - expected)}")
+    if not codex:
+        marker = str(parent / MULTICALL_MARKER)
+        if members[marker][0] != len(MULTICALL_FORMAT):
+            raise ValueError(f"{archive.name}: invalid {MULTICALL_MARKER} length")
+        if windows:
+            with zipfile.ZipFile(archive) as bundle:
+                content = bundle.read(marker)
+        else:
+            with tarfile.open(archive, "r:gz") as bundle:
+                content = bundle.extractfile(marker).read()
+        if content != MULTICALL_FORMAT:
+            raise ValueError(f"{archive.name}: invalid {MULTICALL_MARKER}")
 
 
 def scan_tree(root: Path) -> set[str]:
@@ -326,7 +356,11 @@ def check_required_assets(files: set[str], version: str, *, signed: bool = True)
             raise ValueError(f"missing archive: kiana-{version}-{group[0]}")
         if len(present) > 1:
             raise ValueError(f"multiple archives for {group[0]}: {', '.join(sorted(present))}")
-        accepted.update(present)
+        for main in present:
+            optional = main.replace("kiana-", "kiana-codex-", 1)
+            if optional not in archives:
+                raise ValueError(f"missing archive: {optional}")
+            accepted.update((main, optional))
     if archives != accepted:
         raise ValueError(f"unexpected archives: {', '.join(sorted(archives - accepted))}")
     base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
@@ -436,8 +470,9 @@ def self_test() -> int:
             self.addCleanup(temporary.cleanup)
             self.directory = Path(temporary.name)
             self.archives = [f"kiana-{self.version}-{group[0]}" for group in PLATFORMS]
+            self.optional = [name.replace("kiana-", "kiana-codex-", 1) for name in self.archives]
             self.vsix = "kiana-vscode-1.0.0.vsix"
-            for name in self.archives:
+            for name in self.archives + self.optional:
                 self.write_archive(name)
             for name in SBOMS:
                 (self.directory / name).write_text(
@@ -474,12 +509,15 @@ def self_test() -> int:
             windows = name.endswith(".zip")
             suffix = ".zip" if windows else ".tar.gz"
             package = name.removesuffix(suffix)
-            contents = {
-                f"{package}/{base}{'.exe' if windows else ''}": b"binary"
-                for base in BINARIES
-                if base != omit
-            }
-            contents.update({f"{package}/{base}": b"Release text" for base in ARCHIVE_METADATA if base != omit})
+            codex = name.startswith("kiana-codex-")
+            binary = "kiana-codex" if codex else "kiana"
+            contents = {}
+            if binary != omit:
+                contents[f"{package}/{binary}{'.exe' if windows else ''}"] = b"binary"
+            metadata = ARCHIVE_METADATA if codex else RELEASE_METADATA
+            if not codex and omit != MULTICALL_MARKER:
+                contents[f"{package}/{MULTICALL_MARKER}"] = MULTICALL_FORMAT
+            contents.update({f"{package}/{base}": b"Release text" for base in metadata if base != omit})
             contents[f"{package}/NOTICE"] = b"Attribution https://opencode.ai/"
             contents.update(extra or {})
             file = self.directory / name
@@ -508,7 +546,7 @@ def self_test() -> int:
                 "schemaVersion": 1,
                 "version": self.version,
                 "keyId": self.key_id,
-                "artifacts": {name: checksums[name] for name in self.archives},
+                "artifacts": {name: checksums[name] for name in self.archives + self.optional},
                 "distribution": checksums,
             })
 
@@ -516,7 +554,7 @@ def self_test() -> int:
             return check_release(self.directory)
 
         def test_compliant_release_and_notice(self):
-            self.assertEqual(self.check(), (4, 1))
+            self.assertEqual(self.check(), (8, 1))
 
         def test_missing_extension(self):
             (self.directory / self.vsix).unlink()
@@ -553,7 +591,8 @@ def self_test() -> int:
                 self.check()
 
         def test_supported_opencode_go_endpoint_in_zip_contents(self):
-            self.write_archive(self.archives[-1], {"runtime.js": b"https://OpenCode.ai/api"})
+            stem = self.archives[-1].removesuffix(".zip")
+            self.write_archive(self.archives[-1], {f"{stem}/kiana.exe": b"https://OpenCode.ai/api"})
             self.write_integrity_files()
             self.check()
 
@@ -571,14 +610,31 @@ def self_test() -> int:
             with self.assertRaisesRegex(ValueError, r"desktop\.js: forbidden marker @opencode/"):
                 self.check()
 
-        def test_missing_host(self):
-            self.write_archive(self.archives[0], omit="kiana-host")
-            self.write_integrity_files()
-            with self.assertRaisesRegex(ValueError, "must contain exactly one kiana-host"):
+        def test_multicall_is_explicit_and_cannot_hide_a_second_binary(self):
+            archive = self.archives[0]
+            for missing in ("kiana", MULTICALL_MARKER):
+                self.write_archive(archive, omit=missing)
+                with self.assertRaisesRegex(ValueError, f"must contain exactly one {missing}"):
+                    check_archive_contents(self.directory / archive)
+            for binary in ("kiana-rpc", "kiana-host", "kiana-codex"):
+                self.write_archive(archive, {binary: b"duplicate"})
+                with self.assertRaisesRegex(ValueError, "unexpected payload files"):
+                    check_archive_contents(self.directory / archive)
+
+        def test_compressed_package_budget_precedes_extraction(self):
+            archive = self.directory / self.archives[0]
+            with archive.open("wb") as out:
+                out.truncate(LINUX_MAX_BYTES)
+            with self.assertRaisesRegex(ValueError, "package budget"):
+                check_archive_contents(archive)
+
+        def test_matching_optional_archive_required(self):
+            (self.directory / self.optional[0]).unlink()
+            with self.assertRaisesRegex(ValueError, "missing archive: kiana-codex"):
                 self.check()
 
         def test_codex_client_and_metadata_required_on_all_platforms(self):
-            for archive in self.archives:
+            for archive in self.optional:
                 for name in ("kiana-codex", "CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"):
                     with self.subTest(archive=archive, missing=name):
                         self.write_archive(archive, omit=name)
@@ -586,7 +642,7 @@ def self_test() -> int:
                             check_archive_contents(self.directory / archive)
 
         def test_codex_payload_validation(self):
-            archive = self.archives[0]
+            archive = self.optional[0]
             prefix = archive.removesuffix(".tar.gz")
             for name, data, error in (
                 ("kiana-codex", b"", "invalid kiana-codex"),

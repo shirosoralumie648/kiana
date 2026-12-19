@@ -4,9 +4,12 @@ export LC_ALL=C
 
 usage() {
     cat <<'HELP'
-Usage: install.sh [--version TAG] [--dry-run] [--help]
+Usage: install.sh [--version TAG] [--with-codex] [--modify-path | --no-modify-path] [--dry-run] [--help]
        install.sh --uninstall [--dry-run]
-Installs kiana, kiana-rpc, kiana-host and the bundled kiana-codex client when included.
+Installs kiana, kiana-rpc and kiana-host. --with-codex also downloads the matching
+compatibility client. Legacy all-in-one packages retain their bundled client.
+Interactive installs ask before updating bash, zsh or fish startup files.
+Use --modify-path for unattended opt-in or --no-modify-path to skip the question.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
 KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
@@ -23,6 +26,8 @@ version_pattern='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-
 tag=''
 dry_run=false
 uninstall=false
+with_codex=false
+modify_path=ask
 while (( $# )); do
     case "$1" in
         --version)
@@ -31,6 +36,9 @@ while (( $# )); do
             tag=$2
             shift 2
             ;;
+        --with-codex) with_codex=true; shift ;;
+        --no-modify-path) modify_path=no; shift ;;
+        --modify-path) modify_path=yes; shift ;;
         --dry-run) dry_run=true; shift ;;
         --uninstall) uninstall=true; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -93,6 +101,7 @@ lock_installation() {
 
 if $uninstall; then
     [[ -z $tag ]] || die '--uninstall cannot be combined with --version'
+    if $with_codex; then die '--uninstall cannot be combined with --with-codex'; fi
     if $dry_run; then
         printf 'Would uninstall Kiana from %s\n' "$root"
         exit 0
@@ -237,12 +246,12 @@ verify_release_manifest() {
         public_key=''
     fi
 
-    python3 - "$manifest" "$signature" "$public_key" "$archive_name" "$checksum" "$version" <<'PY'
+    python3 - "$manifest" "$signature" "$public_key" "$archive_name" "$checksum" "$version" "$client" "$client_sum" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-path, signature_path, public_key, archive, checksum, version = sys.argv[1:]
+path, signature_path, public_key, archive, checksum, version, client, client_sum = sys.argv[1:]
 if public_key:
     key = bytes.fromhex(public_key)
     signature = Path(signature_path).read_bytes()
@@ -289,9 +298,10 @@ if (
     sys.exit("install.sh: invalid signed release manifest schema")
 if manifest.get("version") not in (version, "v" + version):
     sys.exit("install.sh: signed release manifest version does not match SHA256SUMS")
-digest = manifest["artifacts"].get(archive)
-if not isinstance(digest, str) or digest.lower() != checksum:
-    sys.exit(f"install.sh: SHA256SUMS does not match the signed release manifest for {archive}")
+for name, expected in [(archive, checksum)] + ([(client, client_sum)] if client_sum else []):
+    digest = manifest["artifacts"].get(name)
+    if not isinstance(digest, str) or digest.lower() != expected:
+        sys.exit(f"install.sh: SHA256SUMS does not match the signed release manifest for {name}")
 PY
 }
 
@@ -312,6 +322,7 @@ while IFS= read -r line || [[ -n $line ]]; do
     [[ $seen != *$'\n'"$name"$'\n'* ]] || die "duplicate checksum for $name"
     seen+="$name"$'\n'
     case "$name" in
+        kiana-codex-*) continue ;;
         kiana-*-"$platform".tar.gz) suffix=-$platform.tar.gz; priority=2 ;;
         kiana-*-"$workflow_platform".tar.gz) suffix=-$workflow_platform.tar.gz; priority=1 ;;
         *) continue ;;
@@ -330,42 +341,78 @@ while IFS= read -r line || [[ -n $line ]]; do
     fi
 done < "$scratch/SHA256SUMS"
 [[ -n $archive ]] || die "no archive for ${tag:-latest} ($platform) in SHA256SUMS"
+client=kiana-codex-${archive#kiana-}
+client_sum=''
+if $with_codex; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ $sum_pattern && ${BASH_REMATCH[2]} == "$client" ]]; then
+            client_sum=$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f')
+            break
+        fi
+    done < "$scratch/SHA256SUMS"
+fi
 if [[ ${KIANA_RELEASE_PUBLIC_KEY+x} ]]; then
     verify_release_manifest "$KIANA_RELEASE_PUBLIC_KEY" "$archive" "$expected" "${asset_tag#v}"
 fi
 
-download "$archive" "$scratch/$archive" || die "could not download $archive"
-if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum < "$scratch/$archive")
-elif command -v shasum >/dev/null 2>&1; then
-    actual=$(shasum -a 256 < "$scratch/$archive")
-else
-    die 'sha256sum or shasum is required'
-fi
-actual=${actual%% *}
-[[ $actual == "$expected" ]] || die "SHA256 mismatch for $archive (expected $expected, got $actual)"
+unpack_verified() {
+    local name=$1 checksum=$2 out=$3 actual entry line
+    download "$name" "$scratch/$name" || die "could not download $name"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum < "$scratch/$name")
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 < "$scratch/$name")
+    else
+        die 'sha256sum or shasum is required'
+    fi
+    actual=${actual%% *}
+    [[ $actual == "$checksum" ]] || die "SHA256 mismatch for $name (expected $checksum, got $actual)"
 
-# The release archives contain only files and directories with simple names.
-tar -tzf "$scratch/$archive" > "$scratch/entries" || die "invalid archive: $archive"
-tar -tvzf "$scratch/$archive" > "$scratch/types" || die "invalid archive: $archive"
-while IFS= read -r line; do
-    case "$line" in
-        d*|-*) ;;
-        *) die "unsupported member type in $archive" ;;
-    esac
-done < "$scratch/types"
-while IFS= read -r entry; do
-    entry=${entry#./}
-    [[ -z $entry ]] && continue
-    [[ $entry =~ ^[A-Za-z0-9._+/-]+$ && $entry != /* && /$entry/ != */../* ]] ||
-        die "unsafe archive member: $entry"
-done < "$scratch/entries"
-mkdir "$scratch/unpacked"
-tar -xzf "$scratch/$archive" -C "$scratch/unpacked"
-payload=$scratch/unpacked
-if [[ -d $payload/${archive%.tar.gz} ]]; then payload=$payload/${archive%.tar.gz}; fi
+    # Never extract links or let even a verified compatibility archive replace
+    # the main executable. Each archive is unpacked into its own empty folder.
+    tar -tzf "$scratch/$name" > "$scratch/entries" || die "invalid archive: $name"
+    tar -tvzf "$scratch/$name" > "$scratch/types" || die "invalid archive: $name"
+    while IFS= read -r line; do
+        case "$line" in
+            d*|-*) ;;
+            *) die "unsupported member type in $name" ;;
+        esac
+    done < "$scratch/types"
+    while IFS= read -r entry; do
+        entry=${entry#./}
+        [[ -z $entry ]] && continue
+        [[ $entry =~ ^[A-Za-z0-9._+/-]+$ && $entry != /* && /$entry/ != */../* ]] ||
+            die "unsafe archive member: $entry"
+    done < "$scratch/entries"
+    mkdir "$out"
+    tar -xzf "$scratch/$name" -C "$out" || die "could not extract $name"
+    if [[ -d $out/${name%.tar.gz} ]]; then out=$out/${name%.tar.gz}; fi
+    printf '%s\n' "$out"
+}
+
+payload=$(unpack_verified "$archive" "$expected" "$scratch/unpacked")
 [[ -f $payload/kiana && -x $payload/kiana ]] || die "$archive does not contain an executable kiana"
-# Legacy archives contain none of these files. Never install a partial client bundle.
+multicall=false
+if [[ -e $payload/KIANA-MULTICALL ]]; then
+    printf 'kiana-rpc\nkiana-host\n' | cmp -s - "$payload/KIANA-MULTICALL" ||
+        die "invalid KIANA-MULTICALL in $archive"
+    multicall=true
+    for name in kiana-rpc kiana-host kiana-codex "${codex_metadata[@]}"; do
+        [[ ! -e $payload/$name ]] || die "unexpected $name in $archive"
+    done
+fi
+if [[ -n $client_sum ]]; then
+    $multicall || die "unexpected separate client for legacy archive $archive"
+    client_payload=$(unpack_verified "$client" "$client_sum" "$scratch/compat")
+    for name in kiana-codex "${codex_metadata[@]}"; do
+        [[ -f $client_payload/$name && -s $client_payload/$name ]] || die "$client is missing $name"
+        mv -- "$client_payload/$name" "$payload/$name"
+    done
+elif $with_codex && [[ ! -f $payload/kiana-codex ]]; then
+    die "no matching $client in SHA256SUMS"
+fi
+# Older releases may bundle the client or omit it entirely.
 for meta in "${codex_metadata[@]}"; do
     if [[ -e $payload/kiana-codex || -e $payload/$meta ]]; then
         [[ -f $payload/kiana-codex && -f $payload/$meta ]] ||
@@ -373,6 +420,7 @@ for meta in "${codex_metadata[@]}"; do
     fi
 done
 binaries=(kiana)
+if $multicall; then binaries+=(kiana-rpc kiana-host); fi
 for binary in "${managed_binaries[@]:1}"; do
     if [[ -f $payload/$binary ]]; then
         [[ -x $payload/$binary ]] || die "$archive does not contain an executable $binary"
@@ -405,30 +453,69 @@ if [[ -e $release || -L $release ]]; then
         [[ $(cat "$release/.archive-sha256") == "$expected" ]] ||
         die "existing release differs from $archive: $release"
     for binary in "${binaries[@]}"; do
-        [[ -f $release/bin/$binary && -x $release/bin/$binary && ! -L $release/bin/$binary ]] &&
-            cmp -s "$payload/$binary" "$release/bin/$binary" ||
-            die "existing release differs from $archive: $release/bin/$binary"
-    done
-    if [[ ! -f $payload/kiana-codex && ( -e $release/bin/kiana-codex || -L $release/bin/kiana-codex ) ]]; then
-        die "existing release differs from $archive: $release/bin/kiana-codex"
-    fi
-    for name in "${codex_metadata[@]}"; do
-        if [[ -f $payload/$name || -e $release/bin/$name || -L $release/bin/$name ]]; then
-            [[ -f $payload/$name && -f $release/bin/$name && ! -L $release/bin/$name ]] &&
-                cmp -s "$payload/$name" "$release/bin/$name" ||
-                die "existing release differs from $archive: $release/bin/$name"
+        [[ $binary != kiana-codex ]] || continue
+        if $multicall && [[ $binary != kiana ]]; then
+            [[ $release/bin/$binary -ef $release/bin/kiana && ! -L $release/bin/$binary ]] ||
+                die "existing release differs from $archive: $release/bin/$binary"
+        else
+            [[ -f $release/bin/$binary && -x $release/bin/$binary && ! -L $release/bin/$binary ]] &&
+                cmp -s "$payload/$binary" "$release/bin/$binary" ||
+                die "existing release differs from $archive: $release/bin/$binary"
         fi
     done
+    if [[ -n $client_sum && ! -e $release/bin/kiana-codex ]]; then
+        [[ ! -e $release/.codex-sha256 && ! -L $release/.codex-sha256 ]] ||
+            die "already exists: $release/.codex-sha256"
+        # Same-version opt-in. Publish the executable only after its license,
+        # notices and revision have all been checked and staged.
+        for name in "${codex_metadata[@]}" kiana-codex; do
+            [[ ! -e $release/bin/$name && ! -L $release/bin/$name ]] ||
+                die "existing release differs from $client: $release/bin/$name"
+            cp -p -- "$payload/$name" "$stage/$name"
+        done
+        printf '%s\n' "$client_sum" > "$stage/marker"
+        for name in "${codex_metadata[@]}" kiana-codex; do
+            mv -- "$stage/$name" "$release/bin/$name"
+        done
+        mv -- "$stage/marker" "$release/.codex-sha256"
+    elif $multicall && [[ -z $client_sum && -f $release/bin/kiana-codex ]]; then
+        [[ -f $release/.codex-sha256 && ! -L $release/.codex-sha256 ]] ||
+            die "missing optional client marker: $release/.codex-sha256"
+        # Preserve a previously installed, optional bundle without downloading it.
+        for name in "${codex_metadata[@]}" kiana-codex; do
+            [[ -f $release/bin/$name && ! -L $release/bin/$name ]] ||
+                die "incomplete installed client: $release/bin/$name"
+        done
+        binaries+=(kiana-codex)
+    else
+        if [[ -n $client_sum ]]; then
+            [[ -f $release/.codex-sha256 && ! -L $release/.codex-sha256 &&
+                $(<"$release/.codex-sha256") == "$client_sum" ]] ||
+                die "existing release differs from $client: $release/.codex-sha256"
+        fi
+        for name in "${codex_metadata[@]}" kiana-codex; do
+            if [[ -f $payload/$name || -e $release/bin/$name || -L $release/bin/$name ]]; then
+                [[ -f $payload/$name && -f $release/bin/$name && ! -L $release/bin/$name ]] &&
+                    cmp -s "$payload/$name" "$release/bin/$name" ||
+                    die "existing release differs from $archive: $release/bin/$name"
+            fi
+        done
+    fi
 else
     mkdir -p "$stage/release/bin"
     chmod 755 "$stage/release" "$stage/release/bin"
     for binary in "${binaries[@]}"; do
-        cp -p -- "$payload/$binary" "$stage/release/bin/"
+        if $multicall && [[ $binary == kiana-rpc || $binary == kiana-host ]]; then
+            ln "$stage/release/bin/kiana" "$stage/release/bin/$binary"
+        else
+            cp -p -- "$payload/$binary" "$stage/release/bin/"
+        fi
     done
     for meta in CHANGELOG.md LICENSE NOTICE "${codex_metadata[@]}"; do
         if [[ -f $payload/$meta ]]; then cp -- "$payload/$meta" "$stage/release/bin/"; fi
     done
     printf '%s\n' "$expected" > "$stage/release/.archive-sha256"
+    if [[ -n $client_sum ]]; then printf '%s\n' "$client_sum" > "$stage/release/.codex-sha256"; fi
     new_release=$release
     mv -- "$stage/release" "$release"
 fi
@@ -451,8 +538,54 @@ if [[ $(readlink "$root/current" 2>/dev/null || :) != "$target" ]]; then
 fi
 activated=true
 # A version selected explicitly may predate the bundled client.
-if [[ ! -f $payload/kiana-codex && -L $root/bin/kiana-codex &&
+if [[ ! -f $release/bin/kiana-codex && -L $root/bin/kiana-codex &&
       $(readlink "$root/bin/kiana-codex") == "../current/bin/kiana-codex" ]]; then
     rm -f -- "$root/bin/kiana-codex"
 fi
 printf 'Installed Kiana %s at %s/bin/kiana\n' "$version" "$root"
+
+configure_path() {
+    local config entry directory=$root/bin quoted answer shell=${SHELL:-bash}
+    [[ $modify_path != no && -n ${HOME:-} ]] || return 0
+    if [[ $modify_path == ask && :${PATH:-}: == *":$directory:"* ]]; then return 0; fi
+    if [[ $directory == *:* || $directory == *$'\n'* || $directory == *$'\r'* ]]; then
+        printf 'Cannot add this directory to PATH. Run %q instead.\n' "$directory/kiana" >&2
+        return 0
+    fi
+    case "${shell##*/}" in
+        bash|zsh)
+            if [[ ${shell##*/} == zsh ]]; then
+                config=${ZDOTDIR:-$HOME}/.zshrc
+            elif [[ $os == Darwin ]]; then
+                config=$HOME/.bash_profile
+            else
+                config=$HOME/.bashrc
+            fi
+            printf -v quoted %q "$directory"
+            entry="case \":\$PATH:\" in *:$quoted:*) ;; *) export PATH=$quoted:\"\$PATH\" ;; esac"
+            ;;
+        fish)
+            config=${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish
+            quoted=${directory//\\/\\\\}
+            quoted=${quoted//\'/\\\'}
+            entry="if not contains -- '$quoted' \$PATH; set -gx PATH '$quoted' \$PATH; end"
+            ;;
+        *) printf 'Add %q to PATH to use Kiana from a new terminal.\n' "$directory"; return 0 ;;
+    esac
+    entry="$entry # Kiana CLI"
+    if [[ -f $config ]] && grep -Fxq -- "$entry" "$config"; then return 0; fi
+    if [[ $modify_path == ask ]]; then
+        # stdin may be the installer itself (curl | bash). Prompt only on a
+        # controlling terminal. Unattended installs never change shell files.
+        if [[ ! -t 2 ]] || ! { printf 'Add %s to PATH in %s? [y/N] ' "$directory" "$config" >/dev/tty &&
+            IFS= read -r answer </dev/tty; } 2>/dev/null; then
+            printf 'Add %q to PATH to use Kiana from a new terminal.\n' "$directory"
+            return 0
+        fi
+        case "$answer" in y|Y|yes|YES|Yes) ;; *) return 0 ;; esac
+    fi
+    mkdir -p -- "${config%/*}"
+    printf '\n%s\n' "$entry" >> "$config"
+    printf 'Updated %s. Open a new terminal to use Kiana.\n' "$config"
+}
+configure_path

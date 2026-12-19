@@ -2,6 +2,9 @@
 param(
     [string]$Version,
     [switch]$DryRun,
+    [Alias('with-codex')][switch]$WithCodex,
+    [Alias('no-modify-path')][switch]$NoModifyPath,
+    [switch]$ModifyPath,
     [switch]$Uninstall,
     [Alias('h')][switch]$Help
 )
@@ -9,9 +12,10 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($Help) {
     @'
-Usage: install.ps1 [-Version TAG] [-DryRun] [-Help]
+Usage: install.ps1 [-Version TAG] [-WithCodex] [-ModifyPath | -NoModifyPath] [-DryRun] [-Help]
        install.ps1 -Uninstall [-DryRun]
-Installs kiana, kiana-rpc, kiana-host and the bundled kiana-codex client when included.
+Installs kiana, kiana-rpc and kiana-host. -WithCodex downloads the matching client.
+User PATH changes require consent. Unattended installations skip the prompt.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
 KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
@@ -24,6 +28,9 @@ $versionPattern = '\Av?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-
 if ($PSBoundParameters.ContainsKey('Version') -and $Version -cnotmatch $versionPattern) {
     throw "Invalid version: $Version"
 }
+
+if ($ModifyPath -and $NoModifyPath) { throw 'Choose -ModifyPath or -NoModifyPath' }
+if ($Uninstall -and $WithCodex) { throw 'Cannot combine -Uninstall and -WithCodex' }
 
 $root = if ($env:KIANA_INSTALL_ROOT) { $env:KIANA_INSTALL_ROOT } else { Join-Path $HOME '.kiana' }
 $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($root)
@@ -232,11 +239,61 @@ function Confirm-ReleaseManifest([string]$PublicKey, [string]$ArchiveName, [stri
         ($version.Value -creplace '\Av', '') -cne $ReleaseVersion) {
         throw 'Signed release manifest version does not match SHA256SUMS'
     }
-    $artifact = $artifacts.Value.PSObject.Properties[$ArchiveName]
-    if ($artifact.Name -cne $ArchiveName -or $artifact.Value -isnot [string] -or
-        $artifact.Value.ToLowerInvariant() -cne $Checksum) {
-        throw "SHA256SUMS does not match the signed release manifest for $ArchiveName"
+    foreach ($name in @($ArchiveName, $clientName)) {
+        if (-not $name) { continue }
+        $digest = if ($name -ceq $ArchiveName) { $Checksum } else { $seen[$name] }
+        $artifact = $artifacts.Value.PSObject.Properties[$name]
+        if ($artifact.Name -cne $name -or $artifact.Value -isnot [string] -or
+            $artifact.Value.ToLowerInvariant() -cne $digest) {
+            throw "SHA256SUMS does not match the signed release manifest for $name"
+        }
     }
+}
+
+function Expand-VerifiedAsset([string]$Name, [string]$Digest, [string]$Destination) {
+    $archive = Join-Path $scratch $Name
+    Save-Asset $Name $archive
+    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -cne $Digest) {
+        throw "SHA256 mismatch for $Name (expected $Digest, got $actual)"
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        $paths = @{}
+        foreach ($entry in $zip.Entries) {
+            $path = $entry.FullName.Replace('\', '/')
+            $type = (($entry.ExternalAttributes -shr 16) -band 0xf000)
+            if ($path -cnotmatch '\A[A-Za-z0-9._+/-]+\z' -or
+                $path.StartsWith('/') -or ($path -split '/') -contains '..' -or
+                $type -notin 0,0x4000,0x8000 -or $paths.ContainsKey($path)) {
+                throw "Unsafe archive member: $path"
+            }
+            $paths[$path] = $true
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $Destination
+    $folder = Join-Path $Destination ([IO.Path]::GetFileNameWithoutExtension($Name))
+    if ([IO.Directory]::Exists($folder)) { return $folder }
+    return $Destination
+}
+
+function Add-UserPath([string]$Directory) {
+    if ($NoModifyPath -or [Environment]::OSVersion.Platform -ne 'Win32NT') { return }
+    if ($Directory -match '[;\r\n]') { Write-Warning 'Cannot add directory to PATH'; return }
+    $old = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (($old -split ';') -contains $Directory) { return }
+    if (-not $ModifyPath) {
+        if ([Console]::IsInputRedirected -or [Console]::IsErrorRedirected -or
+            [Environment]::GetCommandLineArgs() -contains '-NonInteractive') { return }
+        $answer = Read-Host "Add $Directory to user PATH? [y/N]"
+        if ($answer -notmatch '^(y|yes)$') { return }
+    }
+    $updated = if ($old) { "$Directory;$old" } else { $Directory }
+    [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+    'Updated user PATH. Open a new terminal to use Kiana.'
 }
 
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ("kiana-install." + [Guid]::NewGuid())
@@ -261,7 +318,8 @@ try {
         $digest = $Matches[1].ToLowerInvariant()
         $name = $Matches[2]
         if ($seen.ContainsKey($name)) { throw "Duplicate checksum for $name" }
-        $seen[$name] = $true
+        $seen[$name] = $digest
+        if ($name.StartsWith("kiana-codex-")) { continue }
         if ($name -cnotmatch '\Akiana-(.+)-(windows-x64|windows-x86_64)\.zip\z') { continue }
 
         $candidate = $Matches[1]
@@ -282,37 +340,42 @@ try {
         }
     }
     if (-not $archiveName) { throw "No Windows archive for $requested in SHA256SUMS" }
+    $clientName = $null
+    if ($WithCodex) {
+        $candidate = $archiveName -creplace '^kiana-', 'kiana-codex-'
+        if ($seen.ContainsKey($candidate)) { $clientName = $candidate }
+    }
     $publicKey = [Environment]::GetEnvironmentVariable('KIANA_RELEASE_PUBLIC_KEY')
     if ($null -ne $publicKey) {
         Confirm-ReleaseManifest $publicKey $archiveName $expected ($assetTag -creplace '\Av', '')
     }
 
-    $archive = Join-Path $scratch $archiveName
-    Save-Asset $archiveName $archive
-    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -cne $expected) {
-        throw "SHA256 mismatch for $archiveName (expected $expected, got $actual)"
-    }
-
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
-    try {
-        foreach ($entry in $zip.Entries) {
-            $name = $entry.FullName.Replace('\', '/')
-            if ($name -cnotmatch '\A[A-Za-z0-9._+/-]+\z' -or
-                $name.StartsWith('/') -or ($name -split '/') -contains '..') {
-                throw "Unsafe archive member: $name"
-            }
-        }
-    } finally {
-        $zip.Dispose()
-    }
-    $unpacked = Join-Path $scratch 'unpacked'
-    Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
-    $payload = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($archiveName))
-    if (-not [IO.Directory]::Exists($payload)) { $payload = $unpacked }
+    $payload = Expand-VerifiedAsset $archiveName $expected (Join-Path $scratch 'unpacked')
     $executable = Join-Path $payload 'kiana.exe'
     if (-not [IO.File]::Exists($executable)) { throw "$archiveName does not contain kiana.exe" }
+    $marker = Join-Path $payload 'KIANA-MULTICALL'
+    $multicall = [IO.File]::Exists($marker)
+    if ($multicall) {
+        if ([IO.File]::ReadAllText($marker) -cne "kiana-rpc`nkiana-host`n") {
+            throw "Invalid KIANA-MULTICALL in $archiveName"
+        }
+        foreach ($name in @('kiana-rpc.exe', 'kiana-host.exe', 'kiana-codex.exe') + $codexMetadata) {
+            if (Test-Path -LiteralPath (Join-Path $payload $name)) { throw "Unexpected $name in $archiveName" }
+        }
+    }
+    if ($clientName) {
+        if (-not $multicall) { throw "Unexpected separate client for legacy archive $archiveName" }
+        $clientPayload = Expand-VerifiedAsset $clientName $seen[$clientName] (Join-Path $scratch 'compat')
+        foreach ($name in @('kiana-codex.exe') + $codexMetadata) {
+            $file = Join-Path $clientPayload $name
+            if (-not [IO.File]::Exists($file) -or [IO.FileInfo]::new($file).Length -eq 0) {
+                throw "$clientName is missing $name"
+            }
+            [IO.File]::Move($file, (Join-Path $payload $name))
+        }
+    } elseif ($WithCodex -and -not [IO.File]::Exists((Join-Path $payload 'kiana-codex.exe'))) {
+        throw 'No matching kiana-codex in SHA256SUMS'
+    }
     # Legacy archives contain none of these files. Never install a partial client bundle.
     $codex = Join-Path $payload 'kiana-codex.exe'
     foreach ($name in $codexMetadata) {
@@ -322,9 +385,10 @@ try {
             throw "$archiveName must include kiana-codex.exe and $name together"
         }
     }
-    $binaries = $managedBinaries | Where-Object {
-        [IO.File]::Exists((Join-Path $payload "$_.exe"))
-    }
+    $binaries = @($managedBinaries | Where-Object {
+        [IO.File]::Exists((Join-Path $payload "$_.exe")) -or
+            ($multicall -and $_ -in @('kiana-rpc', 'kiana-host'))
+    })
 
     [IO.Directory]::CreateDirectory($root) | Out-Null
     $lock = Open-InstallLock
@@ -336,6 +400,9 @@ try {
     [IO.Directory]::CreateDirectory($releases) | Out-Null
     [IO.Directory]::CreateDirectory($bin) | Out-Null
 
+    $installedClient = Join-Path $release 'bin/kiana-codex.exe'
+    $keepClient = $multicall -and -not $WithCodex -and [IO.File]::Exists($installedClient)
+    if ($keepClient) { $binaries += 'kiana-codex' }
     # Stable launchers share the current release pointer.
     $launchers = [ordered]@{}
     foreach ($binary in $binaries) {
@@ -362,23 +429,47 @@ try {
             throw "Existing release differs from ${archiveName}: $release"
         }
         foreach ($binary in $binaries) {
+            if ($binary -eq 'kiana-codex') { continue }
             $installed = Join-Path $release "bin\$binary.exe"
-            $source = Join-Path $payload "$binary.exe"
+            $source = if ($multicall) { $executable } else { Join-Path $payload "$binary.exe" }
             if (-not [IO.File]::Exists($installed) -or
                 ([IO.File]::GetAttributes($installed) -band [IO.FileAttributes]::ReparsePoint) -or
                 (Get-FileHash -LiteralPath $source).Hash -cne (Get-FileHash -LiteralPath $installed).Hash) {
                 throw "Existing release differs from ${archiveName}: $installed"
             }
         }
-        foreach ($name in @('kiana-codex.exe') + $codexMetadata) {
+        $clientFiles = $codexMetadata + @('kiana-codex.exe')
+        $addClient = $clientName -and -not [IO.File]::Exists($installedClient)
+        foreach ($name in $clientFiles) {
             $source = Join-Path $payload $name
             $installed = Join-Path $release "bin\$name"
+            if ($addClient) {
+                if (Test-Path -LiteralPath $installed) { throw "Already exists: $installed" }
+                [IO.File]::Copy($source, (Join-Path $stage $name))
+                continue
+            }
             if ([IO.Directory]::Exists($installed) -or
-                [IO.File]::Exists($source) -ne [IO.File]::Exists($installed) -or
+                ([IO.File]::Exists($source) -or $keepClient) -ne [IO.File]::Exists($installed) -or
                 ([IO.File]::Exists($installed) -and
                     (([IO.File]::GetAttributes($installed) -band [IO.FileAttributes]::ReparsePoint) -or
-                     (Get-FileHash -LiteralPath $source).Hash -cne (Get-FileHash -LiteralPath $installed).Hash))) {
+                     (-not $keepClient -and
+                      (Get-FileHash -LiteralPath $source).Hash -cne (Get-FileHash -LiteralPath $installed).Hash)))) {
                 throw "Existing release differs from ${archiveName}: $installed"
+            }
+        }
+        $clientMarker = Join-Path $release '.codex-sha256'
+        if ($addClient) {
+            if (Test-Path -LiteralPath $clientMarker) { throw "Already exists: $clientMarker" }
+            [IO.File]::WriteAllText((Join-Path $stage 'marker'), $seen[$clientName])
+            foreach ($name in $clientFiles) {
+                [IO.File]::Move((Join-Path $stage $name), (Join-Path $release "bin\$name"))
+            }
+            [IO.File]::Move((Join-Path $stage 'marker'), $clientMarker)
+        } elseif ($clientName -or $keepClient) {
+            if (-not [IO.File]::Exists($clientMarker) -or
+                ([IO.File]::GetAttributes($clientMarker) -band [IO.FileAttributes]::ReparsePoint) -or
+                ($clientName -and [IO.File]::ReadAllText($clientMarker).Trim() -cne $seen[$clientName])) {
+                throw "Optional client marker mismatch: $clientMarker"
             }
         }
     } else {
@@ -387,7 +478,11 @@ try {
         [IO.Directory]::CreateDirectory($stagedBin) | Out-Null
         foreach ($binary in $binaries) {
             $name = "$binary.exe"
-            [IO.File]::Copy((Join-Path $payload $name), (Join-Path $stagedBin $name))
+            if ($multicall -and $binary -in @('kiana-rpc', 'kiana-host')) {
+                New-Item -ItemType HardLink -Path (Join-Path $stagedBin $name) -Target (Join-Path $stagedBin 'kiana.exe') | Out-Null
+            } else {
+                [IO.File]::Copy((Join-Path $payload $name), (Join-Path $stagedBin $name))
+            }
         }
         foreach ($name in @('CHANGELOG.md', 'LICENSE', 'NOTICE') + $codexMetadata) {
             $source = Join-Path $payload $name
@@ -396,6 +491,9 @@ try {
             }
         }
         [IO.File]::WriteAllText((Join-Path $stagedRelease '.archive-sha256'), $expected)
+        if ($clientName) {
+            [IO.File]::WriteAllText((Join-Path $stagedRelease '.codex-sha256'), $seen[$clientName])
+        }
         [IO.Directory]::Move($stagedRelease, $release)
         $newRelease = $release
     }
@@ -429,11 +527,12 @@ try {
     $activated = $true
     # A version selected explicitly may predate the bundled client.
     $clientLauncher = Join-Path $bin 'kiana-codex.cmd'
-    if (-not [IO.File]::Exists($codex) -and [IO.File]::Exists($clientLauncher) -and
+    if (-not [IO.File]::Exists($installedClient) -and [IO.File]::Exists($clientLauncher) -and
         [IO.File]::ReadAllText($clientLauncher) -ceq (Get-LauncherText 'kiana-codex')) {
         [IO.File]::Delete($clientLauncher)
     }
     "Installed Kiana $releaseVersion at $(Join-Path $bin 'kiana.cmd')"
+    Add-UserPath $bin
 } finally {
     if (-not $activated) {
         foreach ($launcher in $newLaunchers) {
