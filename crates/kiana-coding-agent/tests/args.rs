@@ -1344,11 +1344,11 @@ fn audit_tools_error_leaves_tools_unset() {
 }
 
 // ---------------------------------------------------------------------------
-// 帮助文本（tests/golden/*.txt 由 TS 参考实现生成）
+// 帮助文本（中文摘要快照）
 // ---------------------------------------------------------------------------
 
 #[test]
-fn help_matches_ts_cli_golden() {
+fn help_matches_cli_golden() {
     assert_eq!(
         help_text_with_style(None, Style::plain()),
         include_str!("golden/help.txt")
@@ -1364,7 +1364,7 @@ fn empty_extension_flags_and_none_are_identical() {
 }
 
 #[test]
-fn help_with_extensions_matches_ts_golden() {
+fn help_with_extensions_matches_golden() {
     let flags = vec![
         ExtensionFlag {
             name: "plan".to_string(),
@@ -1397,8 +1397,8 @@ fn sandbox_help_flags_align_with_adjacent_options() {
     let add_dir = lines
         .find(|line| line.starts_with("  --add-dir <dir>"))
         .unwrap();
-    let column = add_dir.find("Add a writable workspace root").unwrap();
-    assert_eq!(permission.find("Permission mode:"), Some(column));
+    let column = add_dir.find("额外授权一个可写目录").unwrap();
+    assert_eq!(permission.find("设置权限档位"), Some(column));
     for flag in [
         "--sandbox <mode>",
         "--sandbox-backend <backend>",

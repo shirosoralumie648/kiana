@@ -91,7 +91,8 @@ kiana [options] [--] [@files...] [messages...]
 
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
-| `--help`, `-h` | 无 | 打印帮助并退出 `0`；子命令用 `kiana <command> --help` |
+| `--help`, `-h` | 无 | 按常用、配置、Work、诊断分组查看中文帮助。子命令用 `kiana <command> --help` |
+| `--help=full` | 无 | 查看完整参数、环境变量和示例。与简明帮助一样，无需读取项目、凭据或设置。 |
 | `--version`, `-v`, `-V` | 无 | 打印 workspace 包版本并退出 `0`（见 [快速开始](getting-started.md#版本说明)） |
 | `--app <agent\|work>` | `agent` / `work` | 选择[产品入口](agent-and-work.md)。`--app work` 在当前项目内恢复 PM 会话，需要本地持久化账本。显式会话选择优先。私人管家工作台请运行 `kiana work` |
 | `--tui-mode <mode>` | `regular` / `fullscreen` | 覆盖 `tuiMode`。两者都未指定时，Agent 用普通屏幕，Work 用全屏 |
@@ -207,7 +208,7 @@ kiana --list-models sonnet
 | `--exclude-tools`, `-xt <tools>` | 逗号分隔的 denylist / pattern | 禁用匹配的工具；作用于所有工具，包括 MCP |
 | `--no-mcp` | 无 | 关闭内建 MCP 支持：不连接服务器，也不暴露 MCP 工具 |
 
-内建工具名（`kiana --help` 的 Built-in Tool Names）：
+内建工具名（`kiana --help=full` 的 Built-in Tool Names）：
 
 | 名称 | 作用 | 默认 |
 | --- | --- | --- |
@@ -1011,7 +1012,7 @@ kiana --permission-mode read-only -p "Review src/"
 
 ## 环境变量
 
-`kiana --help` 的 Environment Variables 段列出以下 KIANA_* 变量：
+`kiana --help=full` 的 Environment Variables 段列出以下 KIANA_* 变量：
 
 | 变量 | 作用 | 默认 / 取值 |
 | --- | --- | --- |
@@ -1053,7 +1054,7 @@ OTLP 环境变量及配置文件的优先级见 [遥测设置](settings.md#telem
 | `KIANA_PERMISSIONS` | 权限模式 | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` / `off`；空值按未设置；未知值按 `default` |
 | `KIANA_PERMISSION_MODE` | `KIANA_PERMISSIONS` 的别名 | 同上；两者都设置时按数组顺序先命中者优先 |
 
-完整的 provider 凭据变量（逐字来自 `kiana --help`）：
+完整的 provider 凭据变量（逐字来自 `kiana --help=full`）：
 
 | Provider | 环境变量 |
 | --- | --- |

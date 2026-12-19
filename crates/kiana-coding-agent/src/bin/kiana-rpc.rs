@@ -25,7 +25,7 @@
 use std::process::ExitCode;
 
 use kiana_coding_agent::Output;
-use kiana_coding_agent::cli::args::print_help;
+use kiana_coding_agent::cli::args::{print_full_help, print_help};
 use kiana_core::config::{APP_NAME, VERSION};
 
 fn main() -> ExitCode {
@@ -39,6 +39,10 @@ fn main() -> ExitCode {
     match &args[2..] {
         [arg] if matches!(arg.as_str(), "--version" | "-v") => {
             println!("{VERSION}");
+            return ExitCode::SUCCESS;
+        }
+        [arg] if arg == "--help=full" => {
+            print_full_help();
             return ExitCode::SUCCESS;
         }
         [arg] if matches!(arg.as_str(), "--help" | "-h") => {

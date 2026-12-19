@@ -21,11 +21,12 @@ pub(crate) fn pad_end_utf16(text: &str, width: usize) -> String {
 
 /// 帮助文本主体（`${...}` 由调用方替换；`{resource}` 等业务花括号保持原样）。
 const HELP_TEMPLATE: &str = include_str!("help_template.txt");
+const REFERENCE: &str = include_str!("help_reference.txt");
 
 /// 构造扩展段文本（`extensionFlags && extensionFlags.length > 0` 时非空）。
 ///
 /// 每行：两个空格 + `--<name>`（`FlagType::String` 追加 ` <value>`），按 UTF-16 长度补到
-/// 30 列，再接描述；描述缺省为 `Registered by <extension_path>`。返回串自带前导与末尾
+/// 30 列，再接描述；描述缺省时显示注册来源。返回串自带前导与末尾
 /// 换行（`\n<title>\n<lines>\n`），插入 `HELP_TEMPLATE` 后正好与前后段落隔开。
 /// `None` 与空切片都返回空串（`tests/args.rs` 断言两者输出完全相同）。
 fn extension_flags_text(extension_flags: Option<&[ExtensionFlag]>, style: Style) -> String {
@@ -42,7 +43,7 @@ fn extension_flags_text(extension_flags: Option<&[ExtensionFlag]>, style: Style)
             let description = flag
                 .description
                 .clone()
-                .unwrap_or_else(|| format!("Registered by {}", flag.extension_path));
+                .unwrap_or_else(|| format!("由 {} 注册", flag.extension_path));
             format!(
                 "{}{}",
                 pad_end_utf16(&format!("  --{}{}", flag.name, value), 30),
@@ -53,14 +54,10 @@ fn extension_flags_text(extension_flags: Option<&[ExtensionFlag]>, style: Style)
     if lines.is_empty() {
         return String::new();
     }
-    format!(
-        "\n{}\n{}\n",
-        style.bold("Extension CLI Flags:"),
-        lines.join("\n")
-    )
+    format!("\n{}\n{}\n", style.bold("扩展选项"), lines.join("\n"))
 }
 
-/// `printHelp(extensionFlags?)` 的纯文本版本；返回值包含 `console.log` 追加的最后一个换行。
+/// 返回以换行结尾的终端帮助。
 ///
 /// 空切片与 `None` 输出完全相同（Audit §A.3）。
 pub fn help_text(extension_flags: Option<&[ExtensionFlag]>) -> String {
@@ -74,9 +71,22 @@ pub fn help_text(extension_flags: Option<&[ExtensionFlag]>) -> String {
 /// `{app}` 之类的字面量也不会被二次替换（与 TS 先做模板替换、再拼接扩展段的顺序一致）。
 /// 模板里的 `{resource}` 等业务花括号没有同名占位符，保持原样。
 pub fn help_text_with_style(extension_flags: Option<&[ExtensionFlag]>, style: Style) -> String {
+    render_template(HELP_TEMPLATE, extension_flags, style)
+}
+
+/// Expanded reference remains accessible even with broken credentials or settings.
+pub fn print_full_help() {
+    Output::process().write_stdout(&render_template(REFERENCE, None, Style::detect()));
+}
+
+fn render_template(
+    template: &str,
+    extension_flags: Option<&[ExtensionFlag]>,
+    style: Style,
+) -> String {
     let bold_open = if style.enabled() { "\u{1b}[1m" } else { "" };
     let bold_close = if style.enabled() { "\u{1b}[22m" } else { "" };
-    let body = HELP_TEMPLATE
+    let body = template
         .replace("{bold_open}", bold_open)
         .replace("{bold_close}", bold_close)
         .replace("{app}", kiana_core::config::APP_NAME)
@@ -93,8 +103,7 @@ pub fn help_text_with_style(extension_flags: Option<&[ExtensionFlag]>, style: St
             "{extension_flags_text}",
             &extension_flags_text(extension_flags, style),
         );
-    // console.log 在模板末尾追加一个换行（模板本身以换行结尾 → 最终是两个换行）。
-    format!("{body}\n")
+    format!("{}\n", body.trim_end())
 }
 
 /// `printHelp(extensionFlags?)`：经进程 [`Output`] 写出帮助（单次 `console.log`）。

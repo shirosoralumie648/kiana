@@ -38,9 +38,7 @@
 //! 注册的 flag，是否真的未知由扩展加载后的下游判定。
 //!
 //! # 输出侧契约
-//! [`help_text`] / [`print_help`] 的文本是逐字冻结的用户可见契约（`tests/golden/help*.txt`
-//! 由 TS 参考实现生成）：模板中的空格、换行、选项顺序都不能调整；扩展 flag 段由运行时
-//! 拼接，见私有函数 `extension_flags_text`。
+//! 顶层帮助按使用场景分组，`--help=full` 保留完整参数参考。扩展选项动态追加。
 
 use std::path::Path;
 
@@ -65,7 +63,8 @@ mod help;
 
 pub(crate) use help::pad_end_utf16;
 pub use help::{
-    help_text, help_text_with_style, print_help, print_help_with_output, print_help_with_style,
+    help_text, help_text_with_style, print_full_help, print_help, print_help_with_output,
+    print_help_with_style,
 };
 
 /// CLI output or protocol mode.

@@ -206,13 +206,48 @@ fn help_matches_the_checked_in_golden_on_stdout() {
     assert_eq!(
         result.stdout_text(),
         include_str!("golden/help.txt"),
-        "help text differs from the TS golden"
+        "help text differs from the Kiana golden"
     );
     assert_eq!(
         result.stderr_text(),
         "",
         "help must not write anything to stderr"
     );
+}
+
+#[test]
+fn help_is_grouped_and_full_reference_is_available_without_startup() {
+    let root = create_workspace();
+    let short = run_cli(
+        env!("CARGO_BIN_EXE_kiana"),
+        &["--help"],
+        &root,
+        &[],
+        "short-help",
+    );
+    let text = short.stdout_text();
+    assert!(text.lines().count() < 80);
+    for key in [
+        "常用",
+        "配置",
+        "Work",
+        "诊断",
+        "kiana auth device-code",
+        "kiana login --device-code",
+    ] {
+        assert!(text.contains(key), "missing {key} in {text}");
+    }
+    let full = run_cli(
+        env!("CARGO_BIN_EXE_kiana"),
+        &["--help=full"],
+        &root,
+        &[],
+        "full-help",
+    );
+    assert_eq!(full.code, 0);
+    assert!(full.stdout_text().contains("Environment Variables:"));
+    assert!(full.stdout_text().contains("--permission-prompt-tool"));
+    assert!(full.stderr_text().is_empty());
 }
 
 #[test]
