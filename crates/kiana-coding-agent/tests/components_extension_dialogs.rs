@@ -657,9 +657,7 @@ fn extension_editor_ctrl_g_runs_the_external_editor_between_stop_and_start() {
         .expect("temp dir");
     let capture_path = test_directory.path().join("capture.json");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("fake-external-editor.mjs");
+        .join("../kiana-selectors/tests/fixtures/fake-external-editor.mjs");
     let node = std::env::var("NODE").unwrap_or_else(|_| "node".to_string());
     let command = format!("{} {} {}", node, fixture.display(), capture_path.display());
 
@@ -720,9 +718,7 @@ fn extension_editor_defers_stopping_a_busy_tui_and_restarts_it_on_failure() {
         .expect("temp dir");
     let capture_path = test_directory.path().join("capture.json");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("fake-external-editor.mjs");
+        .join("../kiana-selectors/tests/fixtures/fake-external-editor.mjs");
     let node = std::env::var("NODE").unwrap_or_else(|_| "node".to_string());
     let command = format!(
         "{} {} {} --fail",
