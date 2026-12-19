@@ -254,6 +254,7 @@ impl Ui {
     fn compose(&self, w: usize, rows: usize) -> menu::Composer {
         let t = self.theme;
         let (editor, prompt, placeholder) = match self.picker {
+            Some(Picker::Panel(super::Panel::Key)) => (&self.query, "›", "粘贴密钥，Enter 保存"),
             Some(Picker::Actions) => (&self.query, "/", "搜索命令或直接输入命令和参数"),
             Some(_) => (&self.query, "›", "输入关键词筛选"),
             None => (
@@ -352,6 +353,9 @@ impl Ui {
         let pending = self.dialogs.len();
         if let Some(req) = self.dialogs.front_mut() {
             return req.render_into(t, cols, rows, pending, &mut self.hits);
+        }
+        if let Some(draft) = self.init.as_mut() {
+            return draft.frame(t, cols, rows, &self.notice, &mut self.hits);
         }
         if self.selection.confirming() {
             return self.bypass_frame(cols, rows);

@@ -88,6 +88,7 @@ impl Ui {
             return self.settings_lines(kind, &items, w, cap, hits, y);
         }
         let name = match kind {
+            Picker::Panel(panel) => panel.title(),
             Picker::Actions => "命令",
             Picker::Models => "选择模型",
             Picker::Permissions => "权限",

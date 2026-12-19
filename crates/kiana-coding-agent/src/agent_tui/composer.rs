@@ -74,6 +74,7 @@ impl Ui {
     /// 返回值表示界面是否需要重绘。显示一次发送错误也算界面变化，不表示发送成功。
     pub(super) async fn dispatch(&mut self, rpc: &mut Rpc) -> bool {
         if self.events.active()
+            || self.compaction.is_some()
             || !self.steering.is_empty()
             || self.queue.is_empty()
             || self.overlay_open()

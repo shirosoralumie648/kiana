@@ -1,19 +1,24 @@
 //! Kiana Agent's local terminal. It uses the existing session and sends
 //! prompts, steering and one-shot decisions through the same in-process RPC.
+mod account;
 mod commands;
+mod compact;
 mod composer;
 mod dialog;
 mod diff;
 mod feed;
 mod files;
+mod init;
 mod input;
 mod inspector;
+mod panels;
 mod paths;
 mod picker;
 mod plan;
 mod pointer;
 mod progress;
 mod render;
+mod rewind;
 mod selection;
 mod sessions;
 mod settings;
@@ -32,6 +37,7 @@ use dialog::Dialog;
 use feed::Feed;
 use input::PendingKey;
 use kiana_session::{AgentSession, panel_commands, readonly_commands};
+use panels::Panel;
 use pointer::Target;
 use serde_json::{Value, json};
 use std::{
@@ -52,6 +58,7 @@ enum Picker {
     Files,
     Sessions,
     Fork,
+    Panel(Panel),
 }
 
 pub(crate) enum Exit {
@@ -66,6 +73,7 @@ struct Ui {
     cwd: String,
     work: bool,
     local_project: bool,
+    init: Option<init::Draft>,
     diff: Option<diff::View>,
     theme: Theme,
     events: Events,
@@ -78,6 +86,9 @@ struct Ui {
     wrap: Option<usize>,
     queue: Queue,
     stash: Option<Editor>,
+    account: account::Account,
+    compaction: Option<compact::Pending>,
+    restore: rewind::Restore,
     picker: Option<Picker>,
     picker_rows: Vec<Choice>,
     selection: settings::Selection,
@@ -116,6 +127,7 @@ impl Ui {
             cwd: opts.cwd,
             work: opts.work,
             local_project: opts.local_project,
+            init: None,
             diff: None,
             theme: Theme::detect(),
             events,
@@ -128,6 +140,9 @@ impl Ui {
             wrap: None,
             queue: Queue::default(),
             stash: None,
+            account: Default::default(),
+            compaction: None,
+            restore: Default::default(),
             picker: None,
             picker_rows: Vec::new(),
             selection: Default::default(),
@@ -180,11 +195,12 @@ impl Ui {
             || !self.dialogs.is_empty()
             || self.picker.is_some()
             || self.plan_editor.is_some()
+            || self.init.is_some()
             || self.diff.is_some()
     }
 
     fn idle(&self) -> Result<(), String> {
-        if self.events.active() || !self.steering.is_empty() {
+        if self.events.active() || !self.steering.is_empty() || self.compaction.is_some() {
             Err("本轮仍在运行，请等它结束或按 Esc 停止。".into())
         } else {
             Ok(())
@@ -243,6 +259,9 @@ impl Ui {
             return Ok(());
         }
         if packet["type"] == "response" {
+            if self.compact_reply(&packet) {
+                return Ok(());
+            }
             let id = packet["id"].as_str().unwrap_or_default();
             if self.steering.remove(id) {
                 if packet["success"] == false {
@@ -332,6 +351,7 @@ impl Ui {
         if self.events.active() || !self.steering.is_empty() {
             self.interrupt()
         }
+        self.stop_compaction();
         self.finish_approval().await;
     }
 
@@ -344,11 +364,15 @@ impl Ui {
             self.receive(rpc, packet).await?;
             dirty = true;
         }
+        dirty |= self.poll_compaction(rpc).await?;
         dirty |= self.poll_approval().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
         dirty |= self.poll_catalog().await;
         dirty |= self.poll_sessions().await;
         dirty |= self.poll_paths().await;
+        if let Some(draft) = &mut self.init {
+            dirty |= draft.poll().await;
+        }
         if let Some(view) = &mut self.diff {
             dirty |= view.poll().await;
         }

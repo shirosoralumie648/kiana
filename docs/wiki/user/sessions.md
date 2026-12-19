@@ -1,8 +1,6 @@
 # 会话、分支与恢复
 
-本页讲什么：`kiana` 如何保存会话、怎样用命令行继续/恢复/分叉会话，交互界面里的 `/tree`、`/fork`、
-`/clone`、`/compact`、`/export`、`/import`、`/share` 各自做什么，以及 compaction、自动重试、
-continuity（执行所有权、checkpoint、后台任务）的当前实现和限制。
+这里介绍会话保存、分支、恢复和上下文压缩。当前 Agent 终端的入口见下表。文中保留的旧命令仅用于理解历史会话和对应引擎功能。
 
 > 版本说明：`kiana --version` 输出 workspace 包版本，该值在编译期取自
 > `CARGO_PKG_VERSION`。当前只在 Linux x86_64 上验证；macOS/Windows 行为未实测。
@@ -25,24 +23,19 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 
 这些操作用于持久会话。任务运行中可以浏览列表，切换前请等当前任务或审批结束。切回原会话时可以取回在本终端保留的草稿、待发送图片和已暂停的队列。退出后这些未发送的内容会丢失。个人管家工作台的 `Ctrl+G` 仍用于定位待处理交付。
 
-其他会话操作见下表。
+### Agent 终端常用操作
 
-| 命令 | 作用 | 说明 |
-| --- | --- | --- |
-| `/tree` | 浏览会话树、切换分支 | 可生成分支摘要 |
-| `/fork` | 从某条历史用户消息分叉 | 新建会话，并把该消息文本放回编辑器 |
-| `/clone` | 在当前叶子上克隆会话 | 新建会话，编辑器清空 |
-| `/resume` | 切换到另一个已保存会话 | 打开会话选择器 |
-| `/diff [path]` | 查看 Git 工作区改动 | 列出已暂存、未暂存和未忽略的未跟踪文件改动 |
-| `/new` | 开始新会话 | 显示 `✓ New session started` |
-| `/compact` | 手动压缩上下文 | 可附带自定义压缩指令 |
-| `/export` | 导出当前会话 | `.jsonl` 或 HTML |
-| `/import` | 导入 JSONL 并切换 | 会先确认替换当前会话 |
-| `/share` | 分享当前会话 | Radius 上传当前分支，非公开 GitHub gist 上传完整会话树 |
-| `/name` | 设置会话显示名 | 不带参数时显示当前名称 |
-| `/session` | 查看会话文件、ID 与统计 | 纯展示，不写会话 |
+| 命令 | 用途 |
+| --- | --- |
+| `/fork` | 选择之前的提问并在新分支中编辑 |
+| `/resume`、`/new` | 恢复已有会话，或新建会话 |
+| `/diff [path]` | 查看 Git 工作区改动 |
+| `/compact [指令]` | 停止当前回合后压缩上下文。可以指定优先保留的内容 |
+| `/undo` | **立即**回退上一轮。仅在这一轮有对应快照时一并恢复代码 |
+| `/rewind` | 选择回合、预览受影响文件并选择恢复范围。空输入框下连按两次 `Esc` 也可打开 |
+| `/rename 名称`、`/status` | 修改标题、查看会话信息和统计 |
 
-完整斜杠命令列表见 [交互模式](interactive-mode.md)。
+当前终端尚未接入 `/tree`、`/clone`、`/export`、`/import`、`/share`、`/name`、`/session`。独立复制可用命令行 `--fork`，导出可用 `--export`。更多操作见[交互模式](interactive-mode.md)。
 
 ## 会话存放在哪里
 
@@ -165,7 +158,7 @@ Fork this session into current directory? [y/N]
 JSONL 里的条目本身就是一棵树：每次追加都以当前 leaf 为 `parentId`，然后把 leaf 移到新条目。交互界面
 可以在这棵树上切换。
 
-### `/tree`
+### `/tree`（旧界面）
 
 - 打开树选择器；空会话显示 `No entries in session`。
 - 目标就是当前 leaf 时显示 `Already at this point`。
@@ -404,18 +397,19 @@ settings 未启用的分项）；settings 显式 `continuity: false` 是整体�
   `data` 中的 `commitSha` 和 `turnEntryId` 关联快照与用户轮次，还记录工具调用、创建时间和可选的
   `workId`。只读轮次或复用已有 checkpoint 时没有新增映射。
 
-### 回退与旁路会话
+### 在 Agent 项目中回退
 
-| 命令 | 行为 |
-| --- | --- |
-| `/rewind`（别名 `/checkpoint`） | 选择历史位置，回退代码、对话或两者，也可以取消。`/rewind list` 和 `/checkpoint list` 列出 checkpoint |
-| `/undo` | 回退上一轮的代码与对话。没有可回退轮次时显示提示 |
-| `/restore list\|<short-sha> [confirm]` | `list` 仅列出 checkpoint；短 SHA 预览指定提交，附加 `confirm` 才写回。裸 `/restore` 和 `/restore confirm` 分别预览和恢复最新 checkpoint |
-| `/side` | 从当前对话位置打开独立旁路会话，共享此前的上下文，禁用全部工具 |
-| `/side exit` / `/side save` | 返回主会话，分别删除或保留独立的旁路会话文件 |
+等待当前回合和审批结束后输入 `/rewind`。列表按时间倒序展示当前分支的提问。选择一轮，先看文件预览，再选“只回退代码”“只回退对话”或“两者”。默认取消。只回退对话会把当前分支切到提问前，文件保持现状。回退代码会跳过之后经用户编辑的文件、缺少写入记录或无法安全恢复的文件。操作后请核对跳过的数量，并用 `/diff` 复查。
 
-回退需要会话空闲。旧会话没有 `kiana.checkpoint` 时，代码回退可退至最新 checkpoint，并显示提示。
-仅对话回退会切换当前分支位置，原分支仍可通过 `/tree` 查阅。
+`/undo` 直接选最近一轮。两种入口都只使用与该轮精确对应的代码快照。没有对应记录时只能回退对话。Work 管家和团队任务不使用此入口。
+
+#### JSON Lines RPC
+
+1. 发送 `{"type":"list_checkpoints"}`，从响应的 `data` 读取 `sessionId`、`leafId` 和 `points`。每项提供 `entryId`、提问摘要、时间和可为空的 `checkpoint`。
+2. 有快照时，向 `preview_checkpoint` 提交所选 `entryId` 和 `checkpoint`，并传回 `sessionId` 和作为 `expectedLeafId` 的 `leafId`。预览包含受影响文件及各类跳过原因。
+3. 用户确认后以同一组参数调用 `restore_checkpoint`，再指定 `mode` 为 `code`、`conversation` 或 `both`。若会话、分支末端或快照已变化，重新取列表并请用户重选。只恢复对话无需快照。
+
+旧的 `/restore`、`/checkpoint` 和旁路会话 `/side` 尚未接入当前 Agent 终端。
 
 ### 会话维护与保留
 
@@ -487,7 +481,9 @@ kiana --export session.jsonl output.html
   `kiana-session-<输入文件名去掉 .jsonl>.html`。相对路径相对进程 cwd。
 - 导出内容是完整会话文件（所有条目与 leaf），不是只导出当前分支。
 
-### `/export`（交互界面）
+### `/export`（旧界面）
+
+下列导入、分享与命名命令也属于旧界面。
 
 ```text
 /export
@@ -587,9 +583,7 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 
 - **平台**：只验证 Linux x86_64；会话路径编码、checkpoint 的 `flock`/`O_NOFOLLOW` 等行为在其他平台未实测。
 - continuity 的分项开关通过 settings `continuity` 或 `KIANA_CONTINUITY_*` 设置。
-- **checkpoint 恢复需要 continuity**：只有写工具执行前自动快照；启用 continuity 后 TUI 与 `-p`
-  文本模式可用 `/restore confirm` 恢复，未启用时没有 checkpoint。Rust `AgentSession::restore_checkpoint`
-  仍可用。
+- 代码恢复依赖 continuity 在写工具执行前创建的快照。先用 `/rewind` 确认对应轮次是否可恢复代码。
 - **后台任务入口需要 continuity**：启用后 TUI 的 `/tasks` 可列出并取消 Running 任务，`-p` 文本模式
   只列出；未启用时只能通过模型调用 `bash` 的 `background: true`（会报 continuity 必需）。
   终态通知可以在下次启动时重放，但运行中的任务崩溃后不会被收养或重跑。

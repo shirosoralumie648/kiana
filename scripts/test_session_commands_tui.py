@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Drive actual branch changes, restoration and credential input through a PTY."""
+import json
+import subprocess
+import time
+import unittest
+
+import test_agent_tui as agent
+from test_terminal_mouse import Mouse
+
+DOWN = "\x1b[B"
+ESC = "\x1b"
+
+
+class EditModel(agent.Model):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if len(self.server.requests) == 1:
+            self.tool("read", {"path": "approval.txt"})
+        elif len(self.server.requests) == 2:
+            self.chunk({"tool_calls": [dict(index=0, id="write-id", type="function",
+                          function=dict(name="write", arguments=json.dumps(
+                              dict(path="approval.txt", content="APPROVAL_SENTINEL"))))]}, "tool_calls")
+        else:
+            self.chunk({"content": "已收到工具结果" if len(self.server.requests) == 3 else "确认完成"}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class Restore(Mouse):
+    args = ["--app", "agent", "--permission-mode", "default"]
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = EditModel
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        self.path = self.project / "approval.txt"
+        self.path.write_text("BEFORE")
+        subprocess.run(["git", "add", "."], cwd=self.project, check=True)
+        subprocess.run(["git", "-c", "user.name=Local", "-c", "user.email=local@example.invalid",
+                        "commit", "-q", "-m", "initial"], cwd=self.project, check=True)
+        super().launch_agent()
+
+    def edit(self):
+        self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
+        self.key(DOWN, "仅允许这一次")
+        answer = self.key("\r", "已收到工具结果")
+        self.assertEqual(self.path.read_text(), "APPROVAL_SENTINEL", self.requests[-1]["messages"][-1])
+        if "Esc 停止" in answer:
+            self.expect("描述任务")
+        self.assertEqual(len(self.requests), 3)
+
+    def check_conversation(self, retained):
+        self.send("AFTER_RESTORE", "确认完成")
+        self.assertEqual("CHECK_WRITE" in json.dumps(self.requests[-1]["messages"]), retained)
+        self.quit()
+
+    def test_undo_the_last_edit_and_branch(self):
+        self.edit()
+        self.send("/undo", "已恢复 1 个文件")
+        self.assertEqual(self.path.read_text(), "BEFORE")
+        self.check_conversation(False)
+
+    def test_explicit_rewind_code_and_conversation(self):
+        self.edit()
+        self.send("/rewind", "回退到问题之前")
+        self.key("\r", "回退代码和对话")
+        self.key(DOWN + "\r", "已恢复 1 个文件")
+        self.assertEqual(self.path.read_text(), "BEFORE")
+        self.check_conversation(False)
+
+    def test_rewind_conversation_only_preserves_file(self):
+        self.edit()
+        self.send("/rewind", "回退到问题之前")
+        self.key("\r", "只回退对话")
+        self.key(DOWN * 3 + "\r", "对话已回退")
+        self.assertEqual(self.path.read_text(), "APPROVAL_SENTINEL")
+        self.check_conversation(False)
+
+    def test_double_escape_and_code_only_preserve_conversation(self):
+        self.edit()
+        self.key(ESC, "再按一次 Esc")
+        self.key(ESC, "回退到问题之前")
+        self.key("\r", "只回退代码")
+        self.key(DOWN * 2 + "\r", "已恢复 1 个文件")
+        self.assertEqual(self.path.read_text(), "BEFORE")
+        self.check_conversation(True)
+
+    def test_manual_changes_survive_undo(self):
+        self.edit()
+        self.path.write_text("MINE")
+        self.send("/undo", "手动修改 1 个")
+        self.assertEqual(self.path.read_text(), "MINE")
+        self.check_conversation(False)
+
+    def test_builtin_has_an_alternative_but_random_command_stays_local(self):
+        for command in ("review", "commit", "pr", "memory", "share", "export"):
+            self.send("/" + command, "还没在终端里实现")
+        self.send("/not-a-real-thing", "未知命令")
+        self.assertFalse(self.requests)
+        self.quit()
+
+
+class Trust(agent.ProjectTrust):
+    def test_loads_previous_denial_after_trust(self):
+        self.press(DOWN * 2 + "\r")
+        self.expect("Kiana Agent")
+        self.send("/trust", "选择项目信任范围")
+        self.key(DOWN + "\r", "已重载项目资源")
+        self.send("/context all", "AGENTS.md")
+        self.send("核对项目指令", "确认完成")
+        self.assertIn("STARTUP_TRUST_SENTINEL", json.dumps(self.requests[-1]))
+        self.quit()
+
+
+class LocalProvider(agent.Model):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"local-test","context_length":64000}]}')
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        self.server.auth.append(self.headers.get("authorization"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        text = json.dumps(request["messages"],ensure_ascii=False)
+        if "HOLD_CURRENT_TURN" in text and "COMPACTION_INSTRUCTION" not in text:
+            self.chunk({"content": "WAITING_NOW"})
+            self.server.release.wait(timeout=12)
+            return
+        if "AFTER_COMPACTION" in text:
+            self.chunk({"content": "AFTER_ACK"}, "stop")
+        elif "Draft the complete AGENTS.md" in text:
+            self.chunk({"content": "# Project notes\n\nRun the tests with pytest."}, "stop")
+        elif "COMPACTION_INSTRUCTION" in text:
+            self.chunk({"content": "SAVED_SUMMARY - user is testing compact."}, "stop")
+        else:
+            self.chunk({"content": "local response " + "data " * 600 + "END_FIXTURE"}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class Project(agent.Terminal):
+    def launch_agent(self):
+        self.server.RequestHandlerClass = LocalProvider
+        self.server.auth = []
+        cfg = self.root / "agent" / "settings.json"
+        settings = json.loads(cfg.read_text())
+        settings["compaction"] = {"keepRecentTokens": 60, "reserveTokens": 2048}
+        settings["credentials"] = {"store": "file"}
+        cfg.write_text(json.dumps(settings))
+        super().launch_agent()
+
+    def test_login_secret_never_enters_chat_and_logout_removes_it(self):
+        self.send("/login", "登录渠道")
+        self.key("fixture", "1 / 1")
+        self.key("\r", "输入 API 密钥")
+        key = "never-print-this-test-secret"
+        self.key("\x1b[200~" + key + "\x1b[201~", "••••")
+        self.key("\r", "已登录 fixture")
+        view = self.send("FIRST_AUTH", "END_FIXTURE")
+        if "Esc 停止" in view:
+            self.expect("描述任务")
+        self.assertEqual(self.server.auth[-1], "Bearer " + key)
+        self.assertNotIn(key.encode(), self.output)
+        self.assertNotIn(key, json.dumps(self.requests))
+        auth = self.root / "agent" / "auth.json"
+        self.assertIn(key, auth.read_text())
+        self.send("/logout fixture", "移除凭据")
+        self.key(DOWN + "\r", "已退出 fixture")
+        self.assertTrue(not auth.exists() or key not in auth.read_text())
+        self.assertNotIn(key.encode(), self.output)
+        self.quit()
+
+    def test_cancel_login_does_not_restore_secret_as_a_draft(self):
+        self.send("/login fixture", "输入 API 密钥")
+        self.key("\x1b[200~cancelled-secret\x1b[201~", "••••")
+        self.key(ESC, "描述任务")
+        self.send("confirm cancel", "END_FIXTURE")
+        self.assertNotIn(b"cancelled-secret", self.output)
+        self.assertNotIn("cancelled-secret", json.dumps(self.requests))
+        self.quit()
+
+    def test_init_preview_is_isolated_and_explicit(self):
+        path = self.project / "AGENTS.md"
+        for reject in (True,False):
+            self.send("/init", "Project notes")
+            self.assertFalse(path.exists())
+            self.assertIn("LOCAL_READ_RESULT", json.dumps(self.requests[-1]))
+            self.assertFalse(self.requests[-1].get("tools"))
+            if reject:
+                self.key("n", "文件未变")
+                self.assertFalse(path.exists())
+            else:
+                self.key("y", "已写入 AGENTS.md")
+        self.assertEqual(path.read_text(), "# Project notes\n\nRun the tests with pytest.\n")
+        self.quit()
+
+    def test_init_cannot_replace_a_concurrently_created_file(self):
+        self.send("/init", "Project notes")
+        path = self.project / "AGENTS.md"
+        path.write_text("manual change")
+        self.key("y", "原文件已变化")
+        self.assertEqual(path.read_text(), "manual change")
+        self.key(ESC, "文件未变")
+        self.quit()
+
+    def test_compact_aborts_an_active_turn_before_requesting_its_summary(self):
+        for i in range(3):
+            view = self.send(f"ACTIVE-{i}", "END_FIXTURE")
+            if "Esc 停止" in view:
+                self.expect("描述任务")
+        self.send("HOLD_CURRENT_TURN", "WAITING_NOW")
+        self.send("/compact COMPACTION_INSTRUCTION", "正在停止")
+        self.expect("已压缩，保留了", timeout=20)
+        self.assertIn("COMPACTION_INSTRUCTION", json.dumps(self.requests[-1]))
+        self.server.release.set()
+        self.quit()
+
+    def test_compact_passes_instructions_and_reduces_next_context(self):
+        for i in range(4):
+            view = self.send(f"ROUND-{i}", "END_FIXTURE")
+            if "Esc 停止" in view:
+                self.expect("描述任务")
+        before = len(json.dumps(self.requests[-1]["messages"]))
+        self.key("\x1b[200~/compact COMPACTION_INSTRUCTION\x1b[201~\r", "正在压缩")
+        self.expect("已压缩，保留了", timeout=28)
+        self.assertIn("COMPACTION_INSTRUCTION", json.dumps(self.requests[-1]))
+        self.send("AFTER_COMPACTION", "AFTER_ACK")
+        after = json.dumps(self.requests[-1]["messages"])
+        self.assertIn("SAVED_SUMMARY", after)
+        self.assertLess(len(after), before)
+        self.quit()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,12 +4,14 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Confirmation {
     Quit,
+    Rewind,
 }
 
 impl Confirmation {
     fn hint(self) -> &'static str {
         match self {
             Self::Quit => "再按一次 Ctrl+C 退出",
+            Self::Rewind => "再按一次 Esc 选择回退点",
         }
     }
 }
@@ -86,6 +88,27 @@ impl Ui {
         }
     }
 
+    fn can_pick_rewind(&self) -> bool {
+        self.local_project
+            && !self.work
+            && self.draft.text.is_empty()
+            && self.images.is_empty()
+            && !self.events.active()
+            && self.scroll == 0
+    }
+
+    async fn rewind_press(
+        &mut self,
+        rpc: &mut Rpc,
+        previous: Option<PendingKey>,
+    ) -> Result<(), String> {
+        if previous.is_some_and(|press| press.matches(Confirmation::Rewind)) {
+            return self.rewind_menu(rpc, false).await;
+        }
+        self.confirm_key(Confirmation::Rewind);
+        Ok(())
+    }
+
     pub(super) async fn key(
         &mut self,
         rpc: &mut Rpc,
@@ -107,7 +130,16 @@ impl Ui {
             }
             return Ok(());
         }
+        if self.compaction.is_some() {
+            if is("escape") || is("ctrl+c") {
+                self.stop_compaction();
+            }
+            return Ok(());
+        }
         self.notice.clear();
+        if self.init.is_some() {
+            return self.init_key(rpc, key).await;
+        }
         if self.diff.is_some() {
             self.diff_key(key);
             return Ok(());
@@ -136,7 +168,9 @@ impl Ui {
         if self.path_key(key, rows) {
             return Ok(());
         }
-        if is("ctrl+c") || is("escape") {
+        if is("escape") && self.can_pick_rewind() {
+            return self.rewind_press(rpc, previous).await;
+        } else if is("ctrl+c") || is("escape") {
             self.cancel_or_quit(is("ctrl+c"), previous);
         } else if is("ctrl+d") && self.draft.text.is_empty() {
             self.exit = Some(Exit::Quit)

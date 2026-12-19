@@ -1,0 +1,274 @@
+//! Project trust and provider credentials are local interactions. Never put a
+//! key into the composer, undo buffers, command history, session or RPC.
+use super::*;
+use crate::credential_store_factory::InvocationCredentialStore;
+use crate::ephemeral::{SecretString, clear_credential};
+use kiana_ai::auth::types::{ApiKeyCredential, AuthOperationOptions, Credential};
+use kiana_config::trust::manager::{ProjectTrustStore, get_project_trust_options, normalize_cwd};
+use kiana_config::trust::project_trust::save_project_trust_prompt_result;
+
+#[derive(Default)]
+pub(super) struct Account {
+    provider: String,
+    key: Option<SecretString>,
+    directory: String,
+}
+
+impl Account {
+    pub(super) fn update_key(&mut self, key: &str) -> Result<(), String> {
+        if matches_key(key, "ctrl+u") {
+            self.key = None;
+            return Ok(());
+        }
+        let input = key
+            .strip_prefix("\x1b[200~")
+            .and_then(|s| s.strip_suffix("\x1b[201~"));
+        let mut previous = self
+            .key
+            .take()
+            .map(SecretString::into_inner)
+            .unwrap_or_default();
+        if matches_key(key, "backspace") {
+            previous.pop();
+        } else {
+            let decoded = kiana_tui::keys::decode_printable_key(key);
+            let text = input.map(str::trim).or(decoded.as_deref()).unwrap_or(key);
+            if text.chars().any(|c| c.is_whitespace() || c.is_control())
+                || previous.len().saturating_add(text.len()) > 16 * 1024
+            {
+                drop(SecretString::from(previous));
+                return Err("密钥含空白或控制字符，或超过 16 KiB，已清空。".into());
+            }
+            previous.push_str(text);
+        }
+        self.key = (!previous.is_empty()).then(|| previous.into());
+        Ok(())
+    }
+}
+
+impl Ui {
+    fn local_settings(&self) -> Result<kiana_config::settings::SettingsManager, String> {
+        self.idle()?;
+        let manager = self.session.settings_manager();
+        if manager.load_policy().read_only || manager.load_policy().skip_user_project_local {
+            return Err("临时会话不保存凭据和信任选择。".into());
+        }
+        Ok(manager)
+    }
+
+    pub(super) fn trust_panel(&mut self) -> Result<(), String> {
+        self.local_settings()?;
+        if !self.local_project || self.work {
+            return Err("请在项目目录中选择信任范围。".into());
+        }
+        self.account.directory = normalize_cwd(&self.cwd);
+        let mut rows = vec![Choice::new("cancel", "取消", "保留现有决定")];
+        for (index, opt) in get_project_trust_options(&self.cwd, false)
+            .iter()
+            .enumerate()
+        {
+            let label = if !opt.trusted {
+                "不信任此项目"
+            } else if index == 0 {
+                "信任此项目"
+            } else {
+                "信任父目录和其中的项目"
+            };
+            rows.push(Choice::new(
+                index.to_string(),
+                label,
+                opt.saved_path.as_deref().unwrap_or_default(),
+            ));
+        }
+        self.open_panel(Panel::Trust, rows);
+        Ok(())
+    }
+
+    pub(super) async fn trust_choice(&mut self, rpc: &mut Rpc, id: &str) -> Result<(), String> {
+        let settings = self.local_settings()?;
+        if self.account.directory != normalize_cwd(&self.cwd) {
+            return Err("目录已变化，请重新选择信任范围。".into());
+        }
+        let options = get_project_trust_options(&self.cwd, false);
+        let choice = id
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| options.get(i))
+            .ok_or("请重新选择。")?;
+        let store = ProjectTrustStore::new(&settings.agent_dir().to_string_lossy());
+        save_project_trust_prompt_result(&store, choice).map_err(|_| "无法保存项目信任选择。")?;
+        self.close_picker();
+        settings.set_project_trusted(choice.trusted);
+        self.reload_project(rpc).await?;
+        let decision = if choice.trusted {
+            "已信任此项目"
+        } else {
+            "已取消项目信任"
+        };
+        self.feed
+            .note(false, format!("{decision}，已重载项目资源。"));
+        Ok(())
+    }
+
+    pub(super) async fn reload_project(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        self.session
+            .reload(None)
+            .await
+            .map_err(|e| format!("项目资源重载失败  ·  {e}"))?;
+        self.session.refresh_context();
+        self.context_percent.take();
+        let catalog = rpc
+            .call(json!({"type":"get_commands"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.resources = commands::resources(&catalog);
+        Ok(())
+    }
+
+    pub(super) fn provider_panel(&mut self, logout: bool, args: &str) -> Result<(), String> {
+        self.local_settings()?;
+        if args.contains(char::is_whitespace) {
+            return Err("命令只接受渠道名。请在专用输入框粘贴密钥。".into());
+        }
+        let model = self.session.model();
+        let runtime = self.session.model_runtime();
+        let mut ids = runtime
+            .get_providers()
+            .iter()
+            .map(|p| p.id().to_owned())
+            .collect::<Vec<_>>();
+        ids.extend(runtime.get_registered_provider_ids());
+        ids.extend(runtime.get_models(None).into_iter().map(|m| m.provider));
+        ids.retain(|id| !id.is_empty() && id != kiana_config::cloud::CLOUD_PROVIDER);
+        ids.sort_unstable();
+        ids.dedup();
+        ids.sort_by_key(|p| model.as_ref().is_none_or(|m| m.provider != *p));
+        if !args.is_empty() {
+            if ids.iter().any(|id| id == args) {
+                return self.provider_choice(logout, args);
+            }
+            return Err("未找到这个渠道。使用 /login 查看可用渠道。".into());
+        }
+        let rows = ids
+            .into_iter()
+            .map(|id| {
+                let hint = if runtime.has_configured_auth(&id) {
+                    "已配置"
+                } else {
+                    "使用 API 密钥"
+                };
+                Choice::new(&id, &id, hint)
+            })
+            .collect();
+        self.open_panel(if logout { Panel::Logout } else { Panel::Login }, rows);
+        Ok(())
+    }
+
+    pub(super) fn provider_choice(&mut self, logout: bool, provider: &str) -> Result<(), String> {
+        self.local_settings()?;
+        self.account.provider = provider.to_owned();
+        self.account.key = None;
+        if logout {
+            self.open_panel(
+                Panel::Remove,
+                vec![
+                    Choice::new("cancel", "取消", "保留当前凭据"),
+                    Choice::new(
+                        "remove",
+                        &format!("退出 {provider}"),
+                        "删除已保存的渠道凭据，不改环境变量",
+                    ),
+                ],
+            );
+        } else {
+            self.open_panel(
+                Panel::Key,
+                vec![Choice::new(
+                    "save",
+                    &format!("{provider}  ·  粘贴 API 密钥"),
+                    "Enter 登录   Ctrl+U 清空   Esc 取消",
+                )],
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn key_input(&mut self, key: &str) -> Result<(), String> {
+        if matches_key(key, "escape") || matches_key(key, "ctrl+c") {
+            self.close_picker();
+            return Ok(());
+        }
+        if matches_key(key, "enter") {
+            return self.save_provider().await;
+        }
+        let result = self.account.update_key(key);
+        self.query = Editor::new(if self.account.key.is_some() {
+            "••••••••"
+        } else {
+            ""
+        });
+        result
+    }
+
+    async fn save_provider(&mut self) -> Result<(), String> {
+        let settings = self.local_settings()?;
+        let name = self.account.provider.clone();
+        let secret = self.account.key.take().ok_or("请粘贴 API 密钥。")?;
+        self.query = Editor::default();
+        let credentials = InvocationCredentialStore::open(&settings, false)
+            .await
+            .map_err(|_| "无法打开凭据存储。")?
+            .store();
+        let copy = secret.clone();
+        let saved = credentials
+            .modify(
+                &name,
+                Box::new(move |old| {
+                    old.into_iter().for_each(clear_credential);
+                    Box::pin(async move {
+                        Ok(Some(Credential::ApiKey(ApiKeyCredential {
+                            key: Some(copy.into_inner()),
+                            ..Default::default()
+                        })))
+                    })
+                }),
+                AuthOperationOptions::default(),
+            )
+            .await
+            .map_err(|_| "无法保存密钥。")?;
+        saved.into_iter().for_each(clear_credential);
+        self.close_picker();
+        self.session
+            .model_runtime()
+            .set_runtime_api_key(&name, &secret, Default::default())
+            .await
+            .map_err(|_| "密钥已保存，当前会话刷新失败。请用 /model refresh 重试。")?;
+        self.feed
+            .note(false, format!("已登录 {name}。使用 /model 选择模型。"));
+        if self.session.model().is_none_or(|m| m.provider != name) {
+            self.pick(Picker::Models);
+            self.query = Editor::new(name);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn logout_provider(&mut self) -> Result<(), String> {
+        self.local_settings()?;
+        let name = self.account.provider.clone();
+        self.close_picker();
+        let runtime = self.session.model_runtime();
+        runtime
+            .logout(&name, Default::default())
+            .await
+            .map_err(|_| "无法删除已保存的凭据。")?;
+        runtime
+            .remove_runtime_api_key(&name, Default::default())
+            .await
+            .map_err(|_| "本次会话凭据刷新失败。")?;
+        self.feed.note(
+            false,
+            format!("已退出 {name}。环境变量和手写的渠道配置仍然有效。"),
+        );
+        Ok(())
+    }
+}

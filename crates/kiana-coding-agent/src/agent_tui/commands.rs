@@ -11,6 +11,13 @@ pub(super) const ACTIONS: &[(&str, &str)] = &[
     ("plan edit", "编辑计划正文"),
     ("plan approve", "提交当前计划审批"),
     ("status", "查看当前会话"),
+    ("init", "分析项目并预览 AGENTS.md 草稿"),
+    ("trust", "更改信任并重载项目资源"),
+    ("login", "登录模型渠道  ·  API 密钥"),
+    ("logout", "退出模型渠道"),
+    ("compact", "压缩当前对话，可附加保留要求"),
+    ("undo", "撤销上一轮的代码和对话"),
+    ("rewind", "选择回退点和范围  ·  双按 Esc"),
     ("effort", "调整推理强度"),
     ("skills", "选择当前会话技能"),
     ("history", "查找输入历史  ·  Ctrl+R"),
@@ -192,6 +199,11 @@ impl Ui {
                     format!("{HELP}\nShift+Tab 切换权限档位    /permissions 查看或切换权限    /permissions report 查看权限与沙箱\n/model ↑↓ 选模型，←→ 调推理强度，Tab 切换保存范围    /effort 聚焦强度\nCtrl+N 新建会话    Ctrl+G 或 /resume 恢复会话    /fork 从旧问题创建分支")
                 },
             ),
+            "/init" if args.is_empty() => return self.init_project(),
+            "/trust" if args.is_empty() => return self.trust_panel(),
+            "/login" | "/logout" => return self.provider_panel(name == "/logout", args),
+            "/compact" => return self.compact(args),
+            "/rewind" | "/undo" if args.is_empty() => return self.rewind_menu(rpc, name == "/undo").await,
             "/settings" => {
                 let text = crate::product::settings(&self.session.settings_manager(), args)?;
                 self.feed.note(false, text);
@@ -256,6 +268,7 @@ impl Ui {
                     .ok_or("不可用的命令。")??;
                 self.feed.note(false, output);
             }
+            _ if builtin(name) => return Err(unavailable(name)),
             _ if self.resources.iter().any(|c| c.label == name) => {
                 self.idle()?;
                 // The session splits a slash command at the first ASCII
@@ -274,4 +287,22 @@ impl Ui {
     }
 }
 
-const HELP: &str = "Kiana · 快捷键\nEnter 发送    Ctrl+J / Shift+Enter 换行    ↑↓ 输入历史或多行移动\nCtrl+P 命令    Ctrl+O 全部工具输出    Alt+O 最近一项    PgUp / PgDn 翻页    End 回到底部\nCtrl+↑/↓ 浏览对话    Enter 展开或收起    c 复制当前内容    Esc 回到输入\nCtrl+R 查找输入历史    Ctrl+S 暂存或换回草稿    /skills 选择技能\n运行中 Enter 追加    Tab 排队    ↑ 取回    Ctrl+Q 暂停或继续队列\nCtrl+Z 撤销    Alt+Z 重做    Ctrl+←/→ 按词移动    Ctrl+W 剪切上个词    Ctrl+Y 粘回\n鼠标点选    滚轮翻阅    Ctrl+\\ 切换终端选字复制\nEsc 停止当前任务    Ctrl+C 清空输入，空输入时连按两次退出\n/plan 先做计划    /plan status 查看计划    /plan off 退出计划\n/plan edit 编辑正文    /plan approve 提交当前版本\n/attach 路径 添加图片    /copy 复制回复    /quit 退出";
+fn builtin(name: &str) -> bool {
+    let name =
+        kiana_core::slash_commands::canonical_slash_command_name(name.trim_start_matches('/'));
+    kiana_core::slash_commands::builtin_slash_commands()
+        .iter()
+        .any(|cmd| cmd.name == name)
+}
+
+fn unavailable(name: &str) -> String {
+    let hint = match name {
+        "/memory" => "终端中运行 kiana memory --help",
+        "/export" => "运行 kiana sessions --help 查看会话管理命令",
+        "/review" | "/commit" | "/pr" => "输入任务说明，或用 /diff 查看改动",
+        _ => "按 Ctrl+P 选择已接通的命令，或运行 kiana --help=full",
+    };
+    format!("{} 这个命令还没在终端里实现。{hint}", clip(name, 36))
+}
+
+const HELP: &str = "Kiana · 快捷键\nEnter 发送    Ctrl+J / Shift+Enter 换行    ↑↓ 输入历史或多行移动\nCtrl+P 命令    Ctrl+O 全部工具输出    Alt+O 最近一项    PgUp / PgDn 翻页    End 回到底部\nCtrl+↑/↓ 浏览对话    Enter 展开或收起    c 复制当前内容    Esc 回到输入\nCtrl+R 查找输入历史    Ctrl+S 暂存或换回草稿    /skills 选择技能\n运行中 Enter 追加    Tab 排队    ↑ 取回    Ctrl+Q 暂停或继续队列\nCtrl+Z 撤销    Alt+Z 重做    Ctrl+←/→ 按词移动    Ctrl+W 剪切上个词    Ctrl+Y 粘回\n鼠标点选    滚轮翻阅    Ctrl+\\ 切换终端选字复制\n/init 起草 AGENTS.md    /trust 项目信任    /login 登录渠道    /logout 退出渠道\n/compact [要求] 压缩对话    /undo 撤销上一轮    /rewind 或双按 Esc 选择回退点\nEsc 停止当前任务    Ctrl+C 清空输入，空输入时连按两次退出\n/plan 先做计划    /plan status 查看计划    /plan off 退出计划\n/plan edit 编辑正文    /plan approve 提交当前版本\n/attach 路径 添加图片    /copy 复制回复    /quit 退出";

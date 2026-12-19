@@ -53,7 +53,7 @@ impl Ui {
                 }
                 items.extend(self.resources.iter().cloned());
             }
-            Picker::Sessions | Picker::Fork => {}
+            Picker::Sessions | Picker::Fork | Picker::Panel(_) => {}
             Picker::Files => items = std::mem::take(&mut self.files.choices),
             Picker::Skills => items.extend(
                 self.resources
@@ -120,22 +120,41 @@ impl Ui {
 
     pub(super) fn close_picker(&mut self) {
         self.sessions.cancel();
+        self.account = Default::default();
         self.picker = None;
         self.picker_rows.clear();
         self.selection = Default::default();
     }
 
     pub(super) fn choices(&self) -> std::borrow::Cow<'_, [Choice]> {
-        if self.query.text.trim().is_empty() {
+        if self.query.text.trim().is_empty() || self.picker == Some(Picker::Panel(Panel::Key)) {
             std::borrow::Cow::Borrowed(&self.picker_rows)
         } else {
             std::borrow::Cow::Owned(menu::filter(self.picker_rows.clone(), &self.query.text))
         }
     }
 
+    fn insert_choice(&mut self, kind: Picker, choice: Option<&Choice>) -> Result<(), String> {
+        let entry = choice.ok_or("没有匹配项。按 Esc 返回。")?;
+        if kind == Picker::Skills {
+            self.pick(Picker::Actions);
+            self.query = Editor::new(format!("{} ", entry.id));
+        } else if let Ok(i) = entry.id.parse::<usize>()
+            && let Some(text) = self.history.get(i).cloned()
+        {
+            self.close_picker();
+            self.recalled = Some((i, self.draft.clone()));
+            self.draft.recall(&text);
+        }
+        Ok(())
+    }
+
     pub(super) async fn picker_key(&mut self, rpc: &mut Rpc, key: &str) -> Result<(), String> {
         let is = |s| matches_key(key, s);
         let kind = self.picker.unwrap();
+        if kind == Picker::Panel(Panel::Key) {
+            return self.key_input(key).await;
+        }
         if !self.work
             && matches!(kind, Picker::Permissions | Picker::Models)
             && self.setting_key(kind, key).await?
@@ -162,6 +181,12 @@ impl Ui {
         } else if is("up") || is("down") || kind == Picker::History && is("ctrl+r") {
             self.selected = menu::cycle(self.selected, self.choices().len(), !is("up"));
         } else if is("enter") || is("tab") {
+            if let Picker::Panel(panel) = kind {
+                if is("tab") {
+                    return Ok(());
+                }
+                return Box::pin(self.panel_item(rpc, panel)).await;
+            }
             let selected = self.choices().get(self.selected).cloned();
             let typed = self.query.text.trim().to_owned();
             let choice = selected.as_ref();
@@ -177,18 +202,7 @@ impl Ui {
                     .await;
             }
             if matches!(kind, Picker::Skills | Picker::History) {
-                let entry = choice.ok_or("没有匹配项。按 Esc 返回。")?;
-                if kind == Picker::Skills {
-                    self.pick(Picker::Actions);
-                    self.query = Editor::new(format!("{} ", entry.id));
-                } else if let Ok(i) = entry.id.parse::<usize>()
-                    && let Some(text) = self.history.get(i).cloned()
-                {
-                    self.close_picker();
-                    self.recalled = Some((i, self.draft.clone()));
-                    self.draft.recall(&text);
-                }
-                return Ok(());
+                return self.insert_choice(kind, choice);
             }
             if is("tab") {
                 if let Some(item) = choice {
@@ -227,7 +241,8 @@ impl Ui {
                 | Picker::Files
                 | Picker::Sessions
                 | Picker::Permissions
-                | Picker::Fork => unreachable!(),
+                | Picker::Fork
+                | Picker::Panel(_) => unreachable!(),
                 Picker::Models | Picker::Effort => {
                     let name = if kind == Picker::Models {
                         "model"
