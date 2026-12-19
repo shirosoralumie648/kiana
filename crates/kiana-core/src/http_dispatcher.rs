@@ -611,9 +611,6 @@ pub use slot::{
 };
 pub(crate) use slot::{redirect_manual_http_client_with_proxy, try_shared_http_client_with_proxy};
 
-/// 默认单连接建立超时（覆盖 DNS 后的 TCP/TLS 与代理隧道）。
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 fn default_user_agent() -> reqwest::header::HeaderValue {
     let user_agent = crate::changelog::get_kiana_user_agent(crate::config::VERSION);
     reqwest::header::HeaderValue::from_str(&user_agent).unwrap_or_else(|_| {
@@ -652,7 +649,7 @@ fn build_client(
         .redirect(redirect)
         .http1_only()
         .default_headers(client_default_headers())
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(kiana_ai::http::connect_timeout());
     if let Some(read_timeout) = read_timeout {
         builder = builder.read_timeout(read_timeout);
     }

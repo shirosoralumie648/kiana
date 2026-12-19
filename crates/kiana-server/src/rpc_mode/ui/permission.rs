@@ -1,6 +1,7 @@
 //! Keep the full command and approval details on the opted-in in-process
 //! channel. The public RPC select title only has a truncated preview.
 use super::*;
+use kiana_ext_api::ui::PermissionScopeKind;
 
 impl RpcUiContext {
     pub(super) fn permission_dialog(
@@ -12,6 +13,11 @@ impl RpcUiContext {
             return request.present_via_select(self, opts);
         };
         Box::pin(async move {
+            let session = !self.worker
+                && !request.dangerous
+                && request
+                    .always_scopes
+                    .contains(&PermissionScopeKind::Session);
             let choice = self
                 .wait_for_dialog(
                     opts,
@@ -19,17 +25,27 @@ impl RpcUiContext {
                     |id| {
                         send(&json!({
                             "type":"extension_ui_request", "method":"permission_card", "id":id,
-                            "worker":self.worker,
+                            "worker":self.worker, "allowSession":session,
                             "toolName":request.tool_name, "args":request.args, "cwd":request.cwd,
                             "decisionReason":request.decision_reason, "dangerous":request.dangerous,
                         }))
                     },
-                    decision,
+                    move |response| scoped_decision(response, session),
                 )
                 .await;
             Some(choice)
         })
     }
+}
+
+fn scoped_decision(response: &Value, offered: bool) -> PermissionCardChoice {
+    if offered
+        && response.get("reason").is_none()
+        && parse_string_response(response).as_deref() == Some("Allow session")
+    {
+        return PermissionCardChoice::AllowAlways(PermissionScopeKind::Session);
+    }
+    decision(response)
 }
 
 fn decision(response: &Value) -> PermissionCardChoice {
@@ -50,6 +66,26 @@ fn decision(response: &Value) -> PermissionCardChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kiana_ext_api::ui::PermissionScopeKind;
+
+    #[test]
+    fn session_scope_requires_a_live_offer() {
+        let allow = json!({"value":"Allow session"});
+        assert!(matches!(
+            scoped_decision(&allow, true),
+            PermissionCardChoice::AllowAlways(PermissionScopeKind::Session)
+        ));
+        for (value, offered) in [
+            (allow, false),
+            (json!({"value":"Allow session", "cancelled":true}), true),
+            (json!({"value":"Allow session","reason":""}), true),
+        ] {
+            assert!(matches!(
+                scoped_decision(&value, offered),
+                PermissionCardChoice::Reject { .. }
+            ));
+        }
+    }
 
     #[test]
     fn feedback_is_only_a_rejection_and_cannot_expand_scope() {

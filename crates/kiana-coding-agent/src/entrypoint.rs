@@ -44,6 +44,18 @@ pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> 
     unsafe {
         std::env::set_var("KIANA_CODING_AGENT", "true");
         std::env::set_var("AI_AGENT", "kiana");
+        // A one-shot invocation shares the 15s connection budget with
+        // startup, reporting and teardown. Reserve two seconds for these
+        // phases. An explicit connection timeout always wins.
+        if !rpc
+            && args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| matches!(a.as_str(), "-p" | "--print"))
+            && std::env::var_os("KIANA_HTTP_CONNECT_TIMEOUT_MS").is_none()
+        {
+            std::env::set_var("KIANA_HTTP_CONNECT_TIMEOUT_MS", "13000");
+        }
         kiana_coding_agent::configure_offline_process(&args);
         kiana_coding_agent::ephemeral::EphemeralPolicy::configure_process(&args);
     }

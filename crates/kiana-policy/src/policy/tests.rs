@@ -19,6 +19,44 @@ fn rule_from_settings_value(value: &Value) -> Option<PermissionRule> {
 }
 
 #[test]
+fn session_network_grants_do_not_replace_other_approvals() {
+    let cwd = std::env::temp_dir();
+    let make = |data| {
+        PermissionEngine::from_settings_and_flags(&cwd, Some(&data), &PermissionFlags::default())
+            .unwrap()
+    };
+    let engine = make(serde_json::json!({"mode":"workspace"}));
+    let command = |value: &str| {
+        PermissionRequest::from_tool_call("bash", &serde_json::json!({"command": value}), &cwd)
+    };
+    let get = command("curl -s --max-time 3 http://127.0.0.1:8080/test");
+    assert!(get.simple_shell_network(), "{get:?}");
+    assert!(engine.evaluate(&get).is_ask());
+    engine.record_shell_network(&cwd);
+    assert!(matches!(
+        engine.evaluate(&get),
+        PermissionDecision::Allow { .. }
+    ));
+    assert!(!engine.shell_network_allowed(&cwd.join("child")));
+    for other in [
+        "curl https://example.org && rm x",
+        "curl https://example.org > other.txt",
+    ] {
+        assert!(!command(other).simple_shell_network(), "{other}");
+    }
+    for rule in ["ask", "deny"] {
+        let engine = make(serde_json::json!({"mode":"workspace",(rule):["bash"]}));
+        engine.record_shell_network(&cwd);
+        assert!(!matches!(
+            engine.evaluate(&get),
+            PermissionDecision::Allow { .. }
+        ));
+    }
+    engine.set_mode(PermissionMode::Default);
+    assert!(!engine.shell_network_allowed(&cwd));
+}
+
+#[test]
 fn tool_patterns_match_end_wildcards() {
     assert!(tool_matches("*", "bash"));
     assert!(tool_matches("mcp__*", "mcp__docs__search"));

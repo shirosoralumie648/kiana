@@ -43,7 +43,7 @@ struct Tool {
 }
 
 enum Dialog {
-    Approval(String),
+    Approval(String, bool),
     WorkerCommand,
     Questions(Vec<Value>),
     Input,
@@ -365,6 +365,15 @@ impl Events {
             item["aggregatedOutput"] = json!(if text.is_empty() { tool.output } else { text });
             item["exitCode"] = result["structuredContent"]["exit_code"].clone();
             item["durationMs"] = event["durationMs"].clone();
+        } else if item["type"] == "fileChange" && !success {
+            // A planned patch is only an intention. Never render it as the
+            // applied result after a rejection, a validation error or a failed write.
+            item["failure"] = json!(text);
+            if let Some(files) = item["changes"].as_array_mut() {
+                for file in files {
+                    file["diff"] = Value::Null;
+                }
+            }
         } else if item["type"] == "dynamicToolCall" {
             item["contentItems"] = json!([{"type":"inputText","text":text}]);
             item["success"] = json!(success);

@@ -67,3 +67,20 @@ pub(super) fn unavailable_backend_override(
             .is_available()
         })
 }
+
+impl SandboxResolution {
+    /// A retry may relax the built-in default, never a centrally managed
+    /// restriction or a policy supplied by the launcher.
+    pub(in crate::agent_session) fn permits_local_retry(&self, network: bool) -> bool {
+        !self.origins.iter().any(|(key, source)| {
+            (key == MODE_KEY || (network && key == NETWORK_KEY))
+                && matches!(
+                    source,
+                    ConfigLayerSource::System
+                        | ConfigLayerSource::Managed
+                        | ConfigLayerSource::Enterprise
+                        | ConfigLayerSource::EnvDefault
+                )
+        }) && self.policy_conflicts.is_empty()
+    }
+}

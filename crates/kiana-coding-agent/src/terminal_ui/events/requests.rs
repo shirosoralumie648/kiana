@@ -46,7 +46,7 @@ impl Events {
                 && !self
                     .pending
                     .values()
-                    .any(|d| matches!(d,Dialog::Approval(pending) if pending == *id))
+                    .any(|d| matches!(d,Dialog::Approval(pending, _) if pending == *id))
         })?;
         let reason = &event["decisionReason"];
         let request = match tool.item["type"].as_str()? {
@@ -67,7 +67,15 @@ impl Events {
             ),
             _ => return None,
         };
-        Some((request, Dialog::Approval(id.to_owned())))
+        Some((
+            request,
+            Dialog::Approval(
+                id.to_owned(),
+                event["allowSession"] == true
+                    && event["dangerous"] != true
+                    && event["worker"] != true,
+            ),
+        ))
     }
 
     fn command_approval(&self, event: &Value, id: &str) -> Option<Value> {
@@ -155,13 +163,13 @@ impl Events {
         let valid = response.get("error").is_none();
         if valid
             && result["decision"] == "decline"
-            && matches!(&dialog, Dialog::WorkerCommand | Dialog::Approval(_))
+            && matches!(&dialog, Dialog::WorkerCommand | Dialog::Approval(..))
             && let Some(reason) = result["reason"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            if let Dialog::Approval(tool_id) = &dialog
+            if let Dialog::Approval(tool_id, _) = &dialog
                 && let Some(tool) = self.tools.get_mut(tool_id)
             {
                 tool.declined = true;
@@ -174,14 +182,19 @@ impl Events {
             Dialog::WorkerCommand if valid && result["decision"] == "accept" => {
                 reply["value"] = json!("Allow once");
             }
-            Dialog::Approval(tool_id) => {
-                // Session-wide decisions and persistent policy changes cannot
-                // be represented by this one-shot approval.
-                let accepted = valid && result["decision"] == "accept";
+            Dialog::Approval(tool_id, offered) => {
+                let session = offered && result["decision"] == "acceptForSession";
+                let accepted = valid
+                    && result.get("reason").is_none()
+                    && (session || result["decision"] == "accept");
                 if let Some(tool) = self.tools.get_mut(&tool_id) {
                     tool.declined |= !accepted;
                     if accepted {
-                        reply["value"] = json!("Allow once");
+                        reply["value"] = json!(if session {
+                            "Allow session"
+                        } else {
+                            "Allow once"
+                        });
                         return Some(reply);
                     }
                 }

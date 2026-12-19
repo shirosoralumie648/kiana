@@ -276,6 +276,10 @@ fn warn_timeout_delay(milliseconds: f64) {
 }
 
 impl ExtensionUiContext for RpcUiContext {
+    fn supports_shell_retry(&self) -> bool {
+        self.send_dialog.is_some() && !self.worker
+    }
+
     fn permission_card(
         &self,
         request: PermissionCardRequest,

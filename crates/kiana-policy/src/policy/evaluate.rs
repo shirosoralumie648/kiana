@@ -12,6 +12,29 @@ use super::rule_matching::{
 };
 use super::{PermissionDecision, PermissionEngine, PermissionPolicy, PermissionRule, RuleDecision};
 
+impl PermissionRequest {
+    /// Only reuse a network grant for a single, fully analysed built-in
+    /// shell command. File operations and compound scripts need their own
+    /// approval. The engine still applies deny rules and protected paths.
+    pub fn simple_shell_network(&self) -> bool {
+        self.builtin
+            && self.tool_name == "bash"
+            && self.network
+            && self.simple_command
+            && !self.analysis_incomplete
+            && !self.is_dangerous()
+            && self.paths.is_empty()
+            // The conservative shell scanner also produces a file candidate
+            // for URL tokens containing slashes. Ignore only those exact
+            // candidates here, after the engine has checked path rules.
+            && self.read_paths.iter().all(|path| self.command_tokens.iter().any(|token| {
+                (token.starts_with("https://") || token.starts_with("http://"))
+                    && !self.hosts.is_empty() && path == &crate::request::resolve_path(&self.cwd,token)
+            }))
+            && self.shell.as_ref().is_some_and(|s| s.is_trustworthy())
+    }
+}
+
 impl PermissionEngine {
     /// 评估一次请求。
     ///
@@ -123,7 +146,20 @@ impl PermissionEngine {
             return decision;
         }
 
-        read_only.unwrap_or_else(|| base_decision(&policy, mode, request))
+        let base = read_only.unwrap_or_else(|| base_decision(&policy, mode, request));
+        // A network grant satisfies only the built-in workspace networking
+        // prompt, after all managed policy, explicit asks and denials.
+        if !self.deny_instead_of_prompting
+            && mode == PermissionMode::Workspace
+            && matches!(&base, PermissionDecision::Ask{reason,..} if reason == "command may access the network")
+            && request.simple_shell_network()
+            && self.shell_network_allowed(&request.cwd)
+        {
+            return PermissionDecision::Allow {
+                reason: "Shell network approved for this session".to_owned(),
+            };
+        }
+        base
     }
 
     fn early_denial(

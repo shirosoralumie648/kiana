@@ -85,6 +85,12 @@
 //!   已启用）`content-encoding` / `content-length` 会被删掉；未识别或多编码的响应头仍
 //!   原样可见。本层无法检测或修复，属于装配方的责任。
 
+use async_compression::codecs::{
+    BrotliDecoder, DecodeV2, DeflateDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder,
+};
+use async_compression::core::util::{PartialBuffer, WriteBuffer};
+use futures::StreamExt;
+use reqwest::{Client, ClientBuilder, NoProxy, Proxy, redirect::Policy};
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
@@ -92,13 +98,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-
-use async_compression::codecs::{
-    BrotliDecoder, DecodeV2, DeflateDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder,
-};
-use async_compression::core::util::{PartialBuffer, WriteBuffer};
-use futures::StreamExt;
-use reqwest::{Client, ClientBuilder, NoProxy, Proxy, redirect::Policy};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
@@ -179,7 +178,8 @@ impl ReqwestHttpClient {
     }
 
     fn build(builder: ClientBuilder, read_timeout: Option<Duration>) -> Result<Self, HttpError> {
-        let mut builder = apply_env_proxies(builder.no_gzip().no_deflate().no_brotli().no_zstd());
+        let mut builder = apply_env_proxies(builder.no_gzip().no_deflate().no_brotli().no_zstd())
+            .connect_timeout(super::connect_timeout());
         if let Some(read_timeout) = read_timeout {
             builder = builder.read_timeout(read_timeout);
         }

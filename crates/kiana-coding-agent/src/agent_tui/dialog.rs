@@ -57,6 +57,29 @@ fn permission_reason(reason: &Value, tool: &Value) -> String {
     }.to_owned()
 }
 
+fn approval_options(reason: &str, source: &Value) -> Vec<Value> {
+    let retry = reason.starts_with("沙箱拦下了这条命令");
+    let mut options = if retry {
+        vec![
+            json!({"label":"不用了","description":"保留失败结果，不重跑"}),
+            json!({"label":"在沙箱外重跑这一次","description":"仅放开上面标出的限制，保留其他隔离"}),
+        ]
+    } else {
+        vec![
+            json!({"label":"拒绝","description":"不执行本次操作"}),
+            json!({"label":"仅允许这一次","description":"不会更改权限设置"}),
+        ]
+    };
+    if source["allowSession"] == true && source["worker"] != true && source["dangerous"] != true {
+        options.push(if retry {
+                    json!({"label":"本会话允许联网","description":"当前工作区的简单联网命令，切换权限后清除"})
+                } else {
+                    json!({"label":"本会话都允许","description":"同一工具和目标，命令须完全相同，切换权限后清除"})
+                });
+    }
+    options
+}
+
 impl Dialog {
     pub(super) fn new(packet: &Value, source: &Value, feed: &Feed, cwd: &str) -> Option<Self> {
         let p = &packet["params"];
@@ -97,10 +120,8 @@ impl Dialog {
                 header.insert_str(0, "高风险 · ");
             }
             let reason = permission_reason(&p["reason"], &source["toolName"]);
-            questions.push(json!({"header":"需要你的许可","question":reason,"options":[
-                {"label":"拒绝","description":"不执行本次操作"},
-                {"label":"仅允许这一次","description":"不会更改权限设置"}
-            ]}));
+            let options = approval_options(&reason, source);
+            questions.push(json!({"header":"需要你的许可","question":reason,"options":options}));
         }
         if questions.is_empty() {
             return None;
@@ -220,10 +241,10 @@ impl Dialog {
             self.selected = usize::from(key.eq_ignore_ascii_case("y"));
         } else if is("enter") {
             if self.action.is_some() {
-                let decision = if self.selected == 1 {
-                    "accept"
-                } else {
-                    "decline"
+                let decision = match self.selected {
+                    1 => "accept",
+                    2 if self.options().len() == 3 => "acceptForSession",
+                    _ => "decline",
                 };
                 return Some(json!({"id":self.id,"result":{"decision":decision}}));
             }

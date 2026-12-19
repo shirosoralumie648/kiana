@@ -217,12 +217,18 @@ impl Feed {
             &right,
             w,
         ));
-        if expanded || item["status"] == "failed" {
+        if expanded || (item["status"] == "failed" && item["type"] != "providerFailure") {
             let body = tool_output(item);
             if body.trim().is_empty() {
                 return;
             }
             let output = prose::code(t, body.trim_end(), w.saturating_sub(3));
+            if !expanded && item["type"] == "fileChange" {
+                for line in output.iter().take(4) {
+                    lines.push(format!("   {line}"))
+                }
+                return;
+            }
             let count = if expanded { output.len() } else { 4 };
             for line in tail(&output, 0, count) {
                 lines.push(format!("   {line}"))

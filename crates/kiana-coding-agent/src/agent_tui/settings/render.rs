@@ -28,11 +28,33 @@ impl Ui {
             } else {
                 "查看或切换权限"
             };
-            let mut title = format!(
-                "  {name}   {} / {}",
-                (self.selected + 1).min(items.len()),
-                items.len()
-            );
+            // The provider wizard is an action, not a model. Filtering
+            // may remove it or move it away from the first position.
+            let mut title = if model
+                && items
+                    .get(self.selected)
+                    .is_some_and(|item| item.id == upstream::ADD)
+            {
+                format!("  {name}   渠道管理")
+            } else {
+                let count = |slice: &[Choice]| {
+                    slice
+                        .iter()
+                        .filter(|item| !model || item.id != upstream::ADD)
+                        .count()
+                };
+                let selected = count(&items[..(self.selected + 1).min(items.len())]);
+                format!("  {name}   {selected} / {}", count(items))
+            };
+            if !model {
+                let n = self.session.permission_session_allow_count();
+                if n > 0 {
+                    title.push_str(&format!("   本会话已允许 {n} 项"));
+                    if self.session.permission_shell_network_allowed() {
+                        title.push_str("（含联网）");
+                    }
+                }
+            }
             let tools: &[(&str, &str)] = if model {
                 &[("Ctrl+R 刷新", "\x12"), ("Ctrl+O 详情", "\x0f")]
             } else {

@@ -5,6 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Progress {
     phase: &'static str,
+    retry: Option<String>,
     running: usize,
     calls: usize,
 }
@@ -29,16 +30,28 @@ impl Progress {
                 "处理结果"
             }
             "compaction_start" => "整理上下文",
-            "auto_retry_start" => "正在重试",
+            "auto_retry_start" => {
+                self.retry = Some(kiana_core::provider_diagnostic::retry(
+                    packet["errorMessage"].as_str().unwrap_or_default(),
+                    packet["attempt"].as_u64().unwrap_or(1),
+                    packet["delayMs"].as_u64().unwrap_or_default(),
+                ));
+                self.phase = "正在重试";
+                return;
+            }
             "turn_start" | "compaction_end" => "等待模型",
             _ => return,
         };
+        self.retry = None;
         self.phase = phase;
     }
 
     pub(super) fn label(&self, width: usize) -> String {
         if width < 40 {
             return String::new();
+        }
+        if let Some(label) = &self.retry {
+            return format!("{label}  ");
         }
         if self.running > 0 {
             return format!("执行工具 × {}  ", self.running);
@@ -72,8 +85,11 @@ mod tests {
         progress.update(&json!({"type":"tool_execution_end"}));
         assert_eq!(progress.label(80).trim(), "执行工具 × 1");
         progress.update(&json!({"type":"tool_execution_end"}));
-        progress.update(&json!({"type":"auto_retry_start","errorMessage":"secret"}));
-        assert_eq!(progress.label(80).trim(), "正在重试  ·  已调用 2 次");
+        progress.update(&json!({"type":"auto_retry_start","attempt":2,"delayMs":1200,"errorMessage":"429: secret"}));
+        assert_eq!(
+            progress.label(80).trim(),
+            "上游限流，正在第 2 次重试，约 2 秒后再请求"
+        );
         assert!(progress.label(35).is_empty());
     }
 }

@@ -446,6 +446,23 @@ impl PermissionEngine {
             .clear();
     }
 
+    /// Store an explicit interactive shell-network grant. The namespace is
+    /// separate from ordinary command approvals and cleared on a mode change.
+    pub fn record_shell_network(&self, cwd: &Path) {
+        self.session_allow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format!("shell-network:{}", cwd.display()));
+    }
+
+    /// Is shell networking currently approved in this workspace?
+    pub fn shell_network_allowed(&self, cwd: &Path) -> bool {
+        self.session_allow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&format!("shell-network:{}", cwd.display()))
+    }
+
     /// 当前会话是否已批准该请求。
     pub fn is_session_allowed(&self, request: &PermissionRequest) -> bool {
         self.session_allow

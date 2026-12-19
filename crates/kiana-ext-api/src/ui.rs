@@ -631,6 +631,12 @@ impl std::fmt::Debug for OverlayOptionsOrFn {
 /// - 回调参数都带 `+ Send + Sync`，但返回值里的 `Box<dyn Component>` 是 `!Send`；
 ///   本仓库的交互式实现只在 TUI 线程调用这些工厂。
 pub trait ExtensionUiContext: Send + Sync {
+    /// A trusted interactive host can bind an approval to the complete
+    /// currently running command. Plain select dialogs do not qualify.
+    fn supports_shell_retry(&self) -> bool {
+        false
+    }
+
     /// 给装饰器提供实际处理问答与审批的内层上下文。委托链须终止于实际处理对话框的实现。
     fn dialog_delegate(&self) -> Option<&dyn ExtensionUiContext> {
         None

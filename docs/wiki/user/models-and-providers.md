@@ -4,6 +4,17 @@
 
 > 版本与平台口径见 [快速开始](getting-started.md#版本说明)。
 
+## 模型请求失败时
+
+Agent 显示中文建议。按 Ctrl+O 展开错误详情，复制前检查服务端原文里是否有敏感信息。`kiana -p` 的文本模式把重试进度、最终建议和原文写到标准错误，保留标准输出给脚本。JSON 模式继续输出原有结构。
+
+| 提示 | 下一步 |
+| --- | --- |
+| 401 或 403 | 用 `/login` 核对密钥及该模型的访问权限 |
+| 404 | 用 `/model` 换模型并检查接口地址 |
+| 429 或 5xx | 重试时查看当前次数和预计等待时间。仍失败时稍后再试或切换渠道 |
+| 网络、代理或 TLS 出错 | 检查提示中的服务地址、代理和证书。连接时间与等待模型输出的时间分开计算 |
+
 ## M0 动态模型架构概览（三层配置 + 实时发现 + 预检）
 
 先用 `kiana --list-models` 看当前账号的可选模型。在 Agent 或 Work 输入 `/model info` 能查看当前会话采用的接口、限制和推理档位，以及哪些信息来自服务端、用户配置和本地参考值。
@@ -658,6 +669,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 | --- | --- |
 | `KIANA_CODING_AGENT_DIR` | agent 配置目录；默认 `~/.kiana/agent`，`models.json`、`auth.json` 与 settings 都在其下 |
 | `KIANA_CODING_AGENT_SESSION_DIR` | 会话存储目录；被 `--session-dir` 覆盖，详见 [会话、分支与恢复](sessions.md) |
+| `KIANA_HTTP_CONNECT_TIMEOUT_MS` | 原生模型 HTTP 连接时限，默认 15000 毫秒。单次 <code>-p</code> 调用从默认预算中给启动、报错和退出预留 2 秒。显式设置时使用完整指定值，接受 1 到 300000 的整数。无效值使用默认时限 |
 | `KIANA_API_BASE_URL` | Kiana 托管服务的基础 URL；无默认值，未设置时相关网络功能不可用 |
 | `KIANA_INSTALLER_API_BASE` | 托管更新的 release API；默认 `KIANA_API_BASE_URL + /api/installer/releases` |
 | `KIANA_PACKAGE_DIR` | 覆盖包目录（用于 Nix/Guix store 路径） |

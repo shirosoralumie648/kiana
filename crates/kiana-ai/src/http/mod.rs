@@ -62,6 +62,19 @@ mod default_client;
 mod diagnostics;
 #[cfg_attr(target_arch = "wasm32", path = "fetch.rs")]
 pub mod reqwest_client;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// TCP, TLS and proxy establishment only. Slow streaming responses continue
+/// to use their own idle read or per-request deadline.
+pub fn connect_timeout() -> std::time::Duration {
+    let millis = std::env::var("KIANA_HTTP_CONNECT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|n| (1..=300_000).contains(n))
+        .unwrap_or(15_000);
+    std::time::Duration::from_millis(millis)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod reqwest_error;
 mod socket;

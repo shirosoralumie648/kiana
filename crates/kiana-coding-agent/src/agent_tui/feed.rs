@@ -77,6 +77,7 @@ fn changes(item: &Value) -> String {
 fn tool_title(item: &Value) -> String {
     match text(&item["type"]) {
         "commandExecution" => format!("运行  {}", text(&item["command"])),
+        "providerFailure" => "错误详情".into(),
         "fileChange" => {
             let list = item["changes"]
                 .as_array()
@@ -102,6 +103,15 @@ fn tool_title(item: &Value) -> String {
 fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
     match text(&item["type"]) {
         "commandExecution" => text(&item["aggregatedOutput"]).into(),
+        "providerFailure" => text(&item["detail"]).into(),
+        "fileChange" if item["status"] == "failed" || item["status"] == "declined" => {
+            let reason = text(&item["failure"]).trim();
+            if reason.is_empty() {
+                "没有写入。操作未完成。".into()
+            } else {
+                format!("没有写入。{reason}").into()
+            }
+        }
         "fileChange" => changes(item).into(),
         _ => text(&item["contentItems"][0]["text"]).into(),
     }
@@ -257,12 +267,30 @@ impl Feed {
     }
     pub(super) fn diff(&self, id: &Value) -> Option<String> {
         self.rows.iter().rev().find_map(|row| match row {
-            Entry::Tool(item) if item["type"] == "fileChange" && item["id"] == *id => {
+            Entry::Tool(item)
+                if item["type"] == "fileChange"
+                    && item["status"] != "failed"
+                    && item["status"] != "declined"
+                    && item["id"] == *id =>
+            {
                 Some(changes(item))
             }
             _ => None,
         })
     }
+    fn provider_failure(&mut self, message: &Value) {
+        let raw = message.as_str().unwrap_or("请求失败");
+        if let Some(hint) = kiana_core::provider_diagnostic::hint(raw) {
+            self.note(true, hint);
+            let id = format!("provider-failure-{}", self.rows.len());
+            self.rows.push(Entry::Tool(
+                json!({"type":"providerFailure","id":id,"status":"failed","detail":literal(raw)}),
+            ));
+        } else {
+            self.note(true, literal(raw));
+        }
+    }
+
     pub(super) fn update(&mut self, method: &str, params: &Value) {
         self.mark_changed();
         let item = &params["item"];
@@ -297,12 +325,7 @@ impl Feed {
                 self.end_thinking();
                 self.groups.current = None;
                 match text(&params["turn"]["status"]) {
-                    "failed" => self.note(
-                        true,
-                        params["turn"]["error"]["message"]
-                            .as_str()
-                            .unwrap_or("请求失败"),
-                    ),
+                    "failed" => self.provider_failure(&params["turn"]["error"]["message"]),
                     "interrupted" => self.note(false, "本轮已停止"),
                     _ => {}
                 }

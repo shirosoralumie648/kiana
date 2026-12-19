@@ -135,6 +135,7 @@ pub mod output_files;
 pub mod output_guard;
 pub mod paths;
 pub mod process;
+pub mod provider_diagnostic;
 pub mod redact;
 pub mod release_notes;
 mod scroll_settings;

@@ -23,6 +23,7 @@ use kiana_tools::index::{
 
 use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
 mod read_options;
+mod retry;
 mod shell_options;
 
 use super::*;
@@ -102,34 +103,6 @@ struct SessionBashExecute {
     core: Weak<Core>,
     policy: Arc<ExecutionPolicy>,
     inner: Arc<dyn ToolDefinitionExecute>,
-}
-
-impl ToolDefinitionExecute for SessionBashExecute {
-    fn execute<'a>(
-        &'a self,
-        tool_call_id: &'a str,
-        params: JsonValue,
-        signal: Option<&'a CancellationToken>,
-        on_update: Option<AgentToolUpdateCallback>,
-        ctx: Arc<dyn ExtensionToolContextApi>,
-    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
-        let replacement = self.core.upgrade().and_then(|core| {
-            // 同一批次可能在 EnterPlanMode 后执行 bash，此时工具注册表仍持有旧定义。
-            (!Arc::ptr_eq(&self.policy, &core.execution_policy())).then(|| {
-                create_bash_tool_definition(
-                    core.workspace_execution_cwd(),
-                    core.builtin_tool_options(None).bash,
-                )
-                .execute
-            })
-        });
-        Box::pin(async move {
-            let execute = replacement.as_ref().unwrap_or(&self.inner);
-            execute
-                .execute(tool_call_id, params, signal, on_update, ctx)
-                .await
-        })
-    }
 }
 
 impl Core {

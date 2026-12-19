@@ -1584,6 +1584,9 @@ fn standard_assistant_exit_code(
                 Some(error_message) if !error_message.is_empty() => error_message,
                 _ => fallback,
             };
+            if let Some(hint) = kiana_core::provider_diagnostic::hint(message) {
+                errors.write_line(&hint);
+            }
             errors.write_line(message);
             1
         }
@@ -1798,8 +1801,26 @@ async fn rebind_session(
                 }
             })
         }
-        // text 模式也订阅；listener 是 no-op（与 TS 相同的空转）。
-        PrintOutputMode::Text => Arc::new(|_event: &AgentSessionEvent| {}),
+        // Only plain-text users need progress on stderr. Keep both JSON
+        // formats and the final message on stdout byte-for-byte compatible.
+        PrintOutputMode::Text => {
+            let errors = errors.clone();
+            Arc::new(move |event: &AgentSessionEvent| {
+                if let AgentSessionEvent::AutoRetryStart {
+                    attempt,
+                    delay_ms,
+                    error_message,
+                    ..
+                } = event
+                {
+                    errors.write_line(&kiana_core::provider_diagnostic::retry(
+                        error_message,
+                        *attempt,
+                        *delay_ms,
+                    ));
+                }
+            })
+        }
         PrintOutputMode::JsonResult => return,
     };
     // TS 的 `session` 是共享变量：`bindExtensions` 期间扩展命令可能再次 rebind，

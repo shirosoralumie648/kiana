@@ -43,18 +43,45 @@ impl SandboxManager {
         approved: SuggestedRetry,
     ) -> Result<RelayedChild, SandboxError> {
         let policy = self.retry_policy(&approved.permission)?;
-        let manager = Self::with_backend(
+        let manager = self.scoped_manager(policy);
+        let mut child = manager.spawn_relayed(program, args, options)?;
+        // A retry owns its own proxy or scratch space for the duration of the launch.
+        child.retry_manager = Some(manager);
+        Ok(child)
+    }
+
+    fn scoped_manager(&self, policy: SandboxPolicy) -> Self {
+        Self::with_backend(
             policy,
             self.cwd().to_path_buf(),
             self.inner.platform,
             self.inner.backend.clone(),
             self.inner.degradation.clone(),
             self.inner.bwrap_diagnostic.clone(),
-        );
-        let mut child = manager.spawn_relayed(program, args, options)?;
-        // A retry owns its own proxy or scratch space for the duration of the launch.
-        child.retry_manager = Some(manager);
-        Ok(child)
+        )
+    }
+
+    /// Build a manager for the approved local shell invocation. The caller
+    /// must check the current host policy and revalidate the approval at use.
+    /// A managed proxy and its deny rules must never be bypassed.
+    pub fn approved_network_retry(&self) -> Result<Self, SandboxError> {
+        let policy = self.policy();
+        if !self.sandbox_type().is_sandboxed()
+            || !matches!(policy.network_policy(), NetworkPolicy::Disabled)
+            || policy.managed_proxy().is_some()
+        {
+            return Err(self.unavailable_reason(
+                "only default offline isolation supports a direct network retry",
+            ));
+        }
+        Ok(self.scoped_manager(policy.clone().with_network_access(true)))
+    }
+
+    /// Apply a single approved writable directory with the same checks as
+    /// the relayed child path. Retain the original network and read limits.
+    pub fn approved_directory_retry(&self, directory: &Path) -> Result<Self, SandboxError> {
+        let policy = self.retry_policy(&RetryPermission::WriteDirectory(directory.to_owned()))?;
+        Ok(self.scoped_manager(policy))
     }
 
     fn retry_policy(&self, permission: &RetryPermission) -> Result<SandboxPolicy, SandboxError> {
@@ -178,12 +205,36 @@ mod tests {
     }
 
     #[test]
+    fn scoped_network_preserves_files_and_leaves_default_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = manager(SandboxPolicy::workspace_write(root.path()), root.path());
+        let retry = manager.approved_network_retry().unwrap();
+        assert_eq!(
+            retry.policy().writable_roots(),
+            manager.policy().writable_roots()
+        );
+        assert_eq!(
+            retry.policy().read_only_subpaths(),
+            manager.policy().read_only_subpaths()
+        );
+        assert!(matches!(
+            retry.policy().network_policy(),
+            NetworkPolicy::FullAccess
+        ));
+        assert!(matches!(
+            manager.policy().network_policy(),
+            NetworkPolicy::Disabled
+        ));
+    }
+
+    #[test]
     fn approved_retry_does_not_change_current_network_or_override_a_deny_rule() {
         let workspace = tempfile::tempdir().unwrap();
         let mut proxy = crate::proxy::ManagedProxyConfig::default();
         proxy.add_denied_domain("blocked.example").unwrap();
         let policy = SandboxPolicy::workspace_write(workspace.path()).with_managed_proxy(proxy);
         let manager = manager(policy, workspace.path());
+        assert!(manager.approved_network_retry().is_err());
         let permission = |domain: &str| RetryPermission::ConnectDomain {
             domain: domain.to_owned(),
             port: 443,

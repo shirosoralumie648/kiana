@@ -262,6 +262,14 @@ impl AgentSession {
             .is_some_and(|engine| engine.bypass_permissions_disabled())
     }
 
+    /// Whether the user has explicitly allowed local shell networking in this workspace.
+    pub fn permission_shell_network_allowed(&self) -> bool {
+        let cwd = std::path::Path::new(self.core.workspace_execution_cwd());
+        lock(&self.core.permissions)
+            .as_ref()
+            .is_some_and(|engine| engine.shell_network_allowed(cwd))
+    }
+
     /// 本会话「总是允许」记录数；权限引擎未启用时为 0。
     pub fn permission_session_allow_count(&self) -> usize {
         lock(&self.core.permissions)
