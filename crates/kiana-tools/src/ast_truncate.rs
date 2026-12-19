@@ -12,7 +12,14 @@ use syntax::{Syntax, body_of};
 
 pub(crate) const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLOCK_DEPTH: usize = 12;
-const PARSE_TIME_LIMIT: Duration = Duration::from_millis(500);
+// In unoptimized MSVC builds, parsing a 350 KiB Rust file can take more
+// than 500 ms. Keep production latency bounded and leave enough time for
+// debug builds to exercise the same AST and read-authorization path.
+const PARSE_TIME_LIMIT: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_millis(500)
+};
 
 #[derive(Debug)]
 pub(crate) struct AstTruncation {
