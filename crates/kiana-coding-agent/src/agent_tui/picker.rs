@@ -84,6 +84,9 @@ impl Ui {
                 },
             )];
         }
+        if kind == Picker::Files {
+            return self.file_lines(&items, w, cap, hits, y);
+        }
         if !self.work && matches!(kind, Picker::Models | Picker::Permissions) {
             return self.settings_lines(kind, &items, w, cap, hits, y);
         }
@@ -99,13 +102,8 @@ impl Ui {
             Picker::Sessions => "本项目会话",
             Picker::Fork => "从问题之前创建分支 · 文件保持原状",
         };
-        let path = if kind == Picker::Files {
-            format!("   ./{}", clip(&self.files.dir, w / 2))
-        } else {
-            String::new()
-        };
         let mut title = format!(
-            "  {name}   {} / {}{path}",
+            "  {name}   {} / {}",
             (self.selected + 1).min(items.len()),
             items.len()
         );

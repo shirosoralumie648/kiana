@@ -60,6 +60,9 @@ path = "src/main.rs"
 name = "kiana-rpc"
 path = "src/bin/kiana-rpc.rs"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 kiana-sdk = { workspace = true }
 kiana-memory = { workspace = true }

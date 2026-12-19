@@ -97,6 +97,7 @@ struct Ui {
     catalog: model_catalog::Refresh,
     resources: Vec<Choice>,
     files: files::FileMenu,
+    references: Vec<files::Reference>,
     paths: paths::Paths,
     plan_editor: Option<plan::Edit>,
     approval: Option<plan::Approval>,
@@ -152,6 +153,7 @@ impl Ui {
             catalog: Default::default(),
             resources: Vec::new(),
             files: files::FileMenu::default(),
+            references: Vec::new(),
             paths: paths::Paths::default(),
             plan_editor: None,
             approval: None,
@@ -254,7 +256,12 @@ impl Ui {
         // Let the host start a normal prompt if it is already idle when it
         // receives the request. An unconditional steer would wait forever.
         let images: &[Value] = if extension { &[] } else { &self.images };
-        let mut request = json!({"type":"prompt","id":id,"message":text,"images":images});
+        let message = if extension || self.references.is_empty() {
+            text.to_owned()
+        } else {
+            self.expand_references(text).await?
+        };
+        let mut request = json!({"type":"prompt","id":id,"message":message,"images":images});
         if busy {
             request["streamingBehavior"] = json!("steer");
         }
@@ -265,6 +272,9 @@ impl Ui {
             self.events.start(&self.session.session_id(), &id);
             self.started = Instant::now();
             self.progress = Default::default();
+        }
+        if !extension {
+            self.references.retain(|r| !r.included(text));
         }
         let mut label = text.to_owned();
         if !images.is_empty() {
@@ -404,6 +414,7 @@ impl Ui {
         dirty |= self.poll_login().await;
         dirty |= self.poll_sessions().await;
         dirty |= self.poll_paths().await;
+        dirty |= self.poll_preview().await;
         if let Some(wizard) = &mut self.upstream {
             dirty |= wizard.poll().await;
         }

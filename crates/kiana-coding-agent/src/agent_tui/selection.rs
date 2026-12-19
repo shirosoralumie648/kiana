@@ -131,6 +131,7 @@ impl Ui {
         self.sessions.cancel();
         self.account = Default::default();
         self.picker = None;
+        self.files = Default::default();
         self.picker_rows.clear();
         self.selection = Default::default();
     }
@@ -171,6 +172,9 @@ impl Ui {
             return Ok(());
         }
         if kind == Picker::Models && self.catalog_key(key)? {
+            return Ok(());
+        }
+        if kind == Picker::Files && self.file_key(key).await? {
             return Ok(());
         }
         if kind == Picker::Files

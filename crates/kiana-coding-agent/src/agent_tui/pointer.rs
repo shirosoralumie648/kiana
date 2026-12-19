@@ -13,6 +13,8 @@ pub(super) enum Target {
     DialogChoice(usize),
     DialogBody,
     Diff,
+    DiffFile(usize),
+    Preview(usize),
     DialogList,
     Input(Caret),
     Compose(ComposeAction),
@@ -64,6 +66,8 @@ impl Ui {
         let up = gesture == Gesture::Up;
         match target {
             Target::Upstream(i) => self.upstream_click(i).await,
+            Target::DiffFile(index) => return self.diff_preview(Some(index)).await,
+            Target::Preview(i) => self.preview_click(i),
             Target::Diff => {
                 if let Some(view) = &mut self.diff {
                     view.scroll(up, 3);
@@ -104,6 +108,9 @@ impl Ui {
                     self.selected = i;
                     self.selection.focus_effort = false;
                     return Ok(());
+                }
+                if self.picker == Some(Picker::Files) {
+                    self.preview_leave();
                 }
                 self.selected = i;
                 // The typed /q alias takes precedence on keyboard Enter.

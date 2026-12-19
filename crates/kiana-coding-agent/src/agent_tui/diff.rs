@@ -45,6 +45,7 @@ pub(super) struct View {
     width: usize,
     rows: Vec<(Ink, String)>,
     files: Vec<usize>,
+    targets: Vec<Option<(String, usize)>>,
     offset: usize,
     page: usize,
 }
@@ -79,6 +80,7 @@ impl View {
             width: 0,
             rows: Vec::new(),
             files: Vec::new(),
+            targets: Vec::new(),
             offset: 0,
             page: 1,
         }
@@ -114,10 +116,29 @@ impl View {
         }
         let mut rows = Vec::new();
         self.files.clear();
+        self.targets.clear();
         for line in self.patch.lines() {
             let header = line.starts_with("diff --git ");
             if header {
                 self.files.push(rows.len());
+                self.targets.push(None);
+            } else if let Some(last) = self.targets.last_mut() {
+                if last.is_none()
+                    && let Some(path) = line.strip_prefix("+++ b/")
+                {
+                    *last = Some((path.trim_end_matches('\t').to_owned(), 0));
+                } else if line.starts_with("@@ ")
+                    && let Some((_, num)) = last
+                    && *num == 0
+                {
+                    *num = line
+                        .split_whitespace()
+                        .nth(2)
+                        .and_then(|s| s.strip_prefix('+'))
+                        .and_then(|s| s.split(',').next()?.parse().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                }
             }
             let tone = match line.chars().next() {
                 _ if header => Strong,
@@ -228,6 +249,17 @@ impl View {
         if extra != 0 {
             lines.push(t.rule(w))
         }
+        for (index, &at) in self.files.iter().enumerate() {
+            if (self.offset..self.offset + self.page).contains(&at) && self.targets[index].is_some()
+            {
+                hits.row(
+                    0,
+                    lines.len() + at - self.offset,
+                    w,
+                    Target::DiffFile(index),
+                );
+            }
+        }
         lines.extend(self.body(t));
         lines.resize(height.saturating_sub(1), String::new());
         let mut bar = String::new();
@@ -248,6 +280,7 @@ impl View {
             add("P", "上一文件", "p");
             add("N", "下一文件", "n");
         }
+        add("Enter", "预览", "\r");
         lines.push(pair(&bar, &t.ink(Hint, "↑↓ 滚动   Tab 切换范围 "), w));
         t.frame(&lines, cols, height, None)
     }
@@ -286,6 +319,25 @@ impl Ui {
             _ => return Err("用法  /diff [all | working | staged]".into()),
         };
         self.diff = Some(View::start(self.cwd.clone(), scope));
+        Ok(())
+    }
+
+    pub(super) async fn diff_preview(&mut self, index: Option<usize>) -> Result<(), String> {
+        let view = self.diff.as_mut().ok_or("差异未打开。")?;
+        let index = index.unwrap_or_else(|| {
+            view.files
+                .partition_point(|&at| at <= view.offset)
+                .saturating_sub(1)
+        });
+        let Some((path, line)) = view.targets.get(index).and_then(Clone::clone) else {
+            view.note = "无法预览已删除文件或二进制差异。".into();
+            return Ok(());
+        };
+        if let Err(note) = self.open_location(&path, line).await
+            && let Some(view) = &mut self.diff
+        {
+            view.note = note;
+        }
         Ok(())
     }
 

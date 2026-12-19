@@ -12,6 +12,7 @@ pub(super) struct Inputs {
     stash: Option<Editor>,
     images: Vec<Value>,
     queue: Queue,
+    references: Vec<files::Reference>,
 }
 
 #[derive(Default)]
@@ -62,6 +63,7 @@ impl Ui {
                     stash: self.stash.take(),
                     images: std::mem::take(&mut self.images),
                     queue: std::mem::take(&mut self.queue),
+                    references: std::mem::take(&mut self.references),
                 },
             );
         }
@@ -71,6 +73,7 @@ impl Ui {
         self.stash = inputs.stash;
         self.images = inputs.images;
         self.queue = inputs.queue;
+        self.references = inputs.references;
         self.feed = Feed::load(&self.session, self.work);
         self.history = self.feed.history();
         self.recalled = None;

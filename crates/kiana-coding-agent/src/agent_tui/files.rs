@@ -1,13 +1,29 @@
-//! Pick a local project path. Directory navigation only lists names. The
-//! resulting reference is editable text, never an implicit file read.
+//! Browse the local project. A preview stays local. Only an explicitly
+//! inserted line range can attach source text to a prompt.
+mod controller;
+mod preview;
+mod source;
 use super::*;
 use kiana_tui::autocomplete::CombinedAutocompleteProvider;
+pub(super) use source::Reference;
 use std::path::{Component, Path};
 
 #[derive(Default)]
 pub(super) struct FileMenu {
     pub(super) dir: String,
     pub(super) choices: Vec<Choice>,
+    preview: preview::Preview,
+}
+
+/// Only a user action can open a diagnostic. No reference is inserted
+/// until they confirm the selected lines inside the preview.
+pub(super) fn location(output: &str) -> Option<(String, usize)> {
+    static LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[\s(\x60])([\p{L}\p{N}_./\\-]+):([1-9]\d{0,7})(?:[:)\s\x60,]|$)")
+            .unwrap()
+    });
+    let cap = LOCATION.captures(output)?;
+    Some((cap[1].to_owned(), cap[2].parse().ok()?))
 }
 
 fn list(cwd: &str, dir: &str) -> Result<Vec<Choice>, String> {
@@ -56,7 +72,11 @@ impl Ui {
         let choices = tokio::task::spawn_blocking(move || list(&cwd, &next))
             .await
             .map_err(|e| e.to_string())??;
-        self.files = FileMenu { dir, choices };
+        self.files = FileMenu {
+            dir,
+            choices,
+            ..FileMenu::default()
+        };
         self.pick(Picker::Files);
         self.query = Editor::new(query);
         self.selected = 0;

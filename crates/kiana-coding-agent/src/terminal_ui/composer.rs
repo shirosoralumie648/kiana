@@ -49,6 +49,10 @@ impl Queue {
         self.items.is_empty()
     }
 
+    pub(crate) fn contains_reference(&self, token: &str) -> bool {
+        self.items.iter().any(|(_, body)| body.contains(token))
+    }
+
     pub(crate) fn last(&self) -> Option<Action> {
         self.items.back().map(|&(id, _)| Action::Take(id))
     }

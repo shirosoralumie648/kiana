@@ -99,6 +99,13 @@ impl Ui {
             return Ok(false);
         };
         if is("enter") {
+            if self.local_project
+                && let Some(Entry::Tool(item)) = self.feed.rows.get(id)
+                && let Some((path, line)) = files::location(&tool_output(item))
+            {
+                self.open_location(&path, line).await?;
+                return Ok(true);
+            }
             self.feed.toggle_tool(id, 1);
             return Ok(true);
         }

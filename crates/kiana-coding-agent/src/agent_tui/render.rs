@@ -231,11 +231,13 @@ impl Ui {
                 Picker::Sessions if w >= 37 => "↑↓ 选择   Enter 恢复会话   Esc 返回",
                 Picker::Fork if w >= 37 => "↑↓ 选择   Enter 创建分支   Esc 返回",
                 Picker::Sessions | Picker::Fork => "Enter 确认  Esc 返回",
-                Picker::Files if w >= 56 => {
-                    "↑↓ 选择   Enter 插入或打开   Backspace 上级   Esc 返回"
+                Picker::Files if self.preview_active() => {
+                    "↑↓ 定位  Shift+↑↓ 选行  Enter 引用  Tab 列表  Esc 返回"
                 }
-                Picker::Files if w >= 38 => "Enter 打开或插入   退格 上级   Esc 返回",
-                Picker::Files => "Enter 选择   Esc 返回",
+                Picker::Files if w >= 56 => {
+                    "↑↓ 选择   Tab 预览   Enter 插入或打开   退格 上级   Esc 返回"
+                }
+                Picker::Files => "Tab 预览  Enter 选择  Esc 返回",
                 _ if w >= 45 => "↑↓ 选择   Tab 补全   Enter 确认   Esc 返回",
                 _ if w < 30 => "Enter 确认  Esc 返回",
                 _ => "↑↓ 选择  Enter 确认  Esc 返回",
@@ -366,7 +368,9 @@ impl Ui {
         if self.selection.confirming() {
             return self.bypass_frame(cols, rows);
         }
-        if let Some(frame) = self.render_diff(cols, rows, mouse_enabled) {
+        if self.picker != Some(Picker::Files)
+            && let Some(frame) = self.render_diff(cols, rows, mouse_enabled)
+        {
             return frame;
         }
         if let Some(edit) = &self.plan_editor {
@@ -408,7 +412,7 @@ impl Ui {
                     picker,
                     w,
                     rows.saturating_sub(lines.len() + input.lines.len() + before.len() + 2)
-                        .min(9),
+                        .min(if picker == Picker::Files { 30 } else { 9 }),
                     &mut menu_hits,
                     before.len(),
                 ),
