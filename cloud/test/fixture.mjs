@@ -86,8 +86,7 @@ async function github() {
 export async function startCloud(t, extraVars={}) {
   const issuer=await github();
   const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
-  const port=await freePort();
-  const origin='http://'+host+':'+port;
+  let origin;
   const config=join(cwd,'.wrangler-test-'+randomUUID()+'.toml');
   // The suite consumes the compiled build rather than recompiling on every
   // Rust edit, and cannot access a developer's bindings or account secrets.
@@ -113,18 +112,33 @@ export async function startCloud(t, extraVars={}) {
   execFileSync(process.execPath,[wrangler,'d1','migrations','apply','DB',...common],
     {cwd,env,stdio:['ignore','pipe','pipe'],timeout:90000});
   const vars={LOCAL_GITHUB_ORIGIN:originFor(issuer), ...extraVars};
-  const args=[wrangler,'dev',...common,'--ip',host,'--port',String(port),
-    '--inspector-port','0','--show-interactive-dev-session=false',
-    ...Object.entries(vars).flatMap(([k,v])=>['--var',k+':'+v])];
-  proc=spawn(process.execPath,args,{cwd,env,stdio:['ignore','pipe','pipe']});
-  for(const pipe of [proc.stdout,proc.stderr])pipe.on('data',chunk=>{ log=(log+chunk.toString()).slice(-32768); });
-  await waitFor(async()=>{
-    if(proc.exitCode!==null)throw Error('wrangler exited ('+proc.exitCode+') '+log.slice(-800));
+  // Wrangler cannot inherit the listener. Minimize the release/bind gap and
+  // retry only a confirmed bind collision, with the same migrated test DB.
+  for (let attempt=1; ; attempt++) {
+    const port=await freePort();
+    origin='http://'+host+':'+port;
+    log='';
+    const args=[wrangler,'dev',...common,'--ip',host,'--port',String(port),
+      '--inspector-port','0','--show-interactive-dev-session=false',
+      ...Object.entries(vars).flatMap(([k,v])=>['--var',k+':'+v])];
+    const child=proc=spawn(process.execPath,args,{cwd,env,stdio:['ignore','pipe','pipe']});
+    for(const pipe of [child.stdout,child.stderr])pipe.on('data',chunk=>{
+      if (child===proc) log=(log+chunk.toString()).slice(-32768);
+    });
     try {
-      const r=await fetch(origin+'/api/health');
-      return r.ok && (await r.json()).ok;
-    }catch{return false;}
-  },60000).catch(e=>{throw Error(e.message+' '+log.slice(-650));});
+      await waitFor(async()=>{
+        if(child.exitCode!==null||child.signalCode!==null)throw Error('wrangler exited ('+child.exitCode+')');
+        try {
+          const r=await fetch(origin+'/api/health');
+          return r.ok && (await r.json()).ok;
+        }catch{return false;}
+      },60000);
+      break;
+    } catch (e) {
+      if(attempt>=4||child.exitCode===null||!/address already in use|EADDRINUSE/i.test(log))
+        throw Error(e.message+' '+log.slice(-950));
+    }
+  }
   const send=(path,{cookie,token,data,headers={},method,...rest}={})=>fetch(origin+path,{
     method:method || (data===undefined?'GET':'POST'), redirect:'manual',
     headers:{...(data!==undefined?{'content-type':'application/json'}:{}),

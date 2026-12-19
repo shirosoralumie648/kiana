@@ -9848,6 +9848,72 @@
         "disabled": false,
         "replaced_by": "extension.ui.request"
       }
+    },
+    {
+      "name": "list_checkpoints",
+      "schema": {
+        "kind": "method",
+        "scope": "session",
+        "since": 1,
+        "access": "read",
+        "request": "LegacyParams",
+        "response": "LegacyResult",
+        "errors": [
+          "E_INVALID_PARAMS",
+          "E_UNSUPPORTED_SCHEMA",
+          "E_CAPABILITY_DENIED",
+          "E_DEPRECATED_METHOD"
+        ],
+        "example": "fixtures/methods/methods.jsonl",
+        "legacy": true,
+        "deprecated": true,
+        "disabled": false,
+        "replaced_by": null
+      }
+    },
+    {
+      "name": "preview_checkpoint",
+      "schema": {
+        "kind": "method",
+        "scope": "session",
+        "since": 1,
+        "access": "read",
+        "request": "LegacyParams",
+        "response": "LegacyResult",
+        "errors": [
+          "E_INVALID_PARAMS",
+          "E_UNSUPPORTED_SCHEMA",
+          "E_CAPABILITY_DENIED",
+          "E_DEPRECATED_METHOD"
+        ],
+        "example": "fixtures/methods/methods.jsonl",
+        "legacy": true,
+        "deprecated": true,
+        "disabled": false,
+        "replaced_by": null
+      }
+    },
+    {
+      "name": "restore_checkpoint",
+      "schema": {
+        "kind": "method",
+        "scope": "session",
+        "since": 1,
+        "access": "control",
+        "request": "LegacyParams",
+        "response": "LegacyResult",
+        "errors": [
+          "E_INVALID_PARAMS",
+          "E_UNSUPPORTED_SCHEMA",
+          "E_CAPABILITY_DENIED",
+          "E_DEPRECATED_METHOD"
+        ],
+        "example": "fixtures/methods/methods.jsonl",
+        "legacy": true,
+        "deprecated": true,
+        "disabled": false,
+        "replaced_by": null
+      }
     }
   ],
   "events": [
