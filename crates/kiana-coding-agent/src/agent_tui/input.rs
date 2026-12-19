@@ -1,0 +1,188 @@
+//! Input dispatch keeps pending confirmations separate from typed text.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Confirmation {
+    Quit,
+}
+
+impl Confirmation {
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Quit => "再按一次 Ctrl+C 退出",
+        }
+    }
+}
+
+pub(super) struct PendingKey {
+    action: Confirmation,
+    at: Instant,
+}
+
+impl PendingKey {
+    fn matches(&self, action: Confirmation) -> bool {
+        self.action == action && self.at.elapsed() < Duration::from_secs(2)
+    }
+}
+
+impl Ui {
+    fn confirm_key(&mut self, action: Confirmation) {
+        self.pending_key = Some(PendingKey {
+            action,
+            at: Instant::now(),
+        });
+        self.notice = action.hint().into();
+    }
+
+    pub(super) fn expire_key(&mut self) -> bool {
+        if let Some(press) = &self.pending_key
+            && !press.matches(press.action)
+        {
+            if self.notice == press.action.hint() {
+                self.notice.clear();
+            }
+            self.pending_key = None;
+            return true;
+        }
+        false
+    }
+
+    fn recall(&mut self, up: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let (i, saved) = self
+            .recalled
+            .take()
+            .unwrap_or_else(|| (self.history.len(), self.draft.clone()));
+        let i = if up { i.saturating_sub(1) } else { i + 1 };
+        if let Some(item) = self.history.get(i) {
+            self.draft = saved.clone();
+            self.draft.recall(item);
+            self.recalled = Some((i, saved));
+        } else {
+            self.draft = saved
+        }
+    }
+
+    pub(super) async fn key(
+        &mut self,
+        rpc: &mut Rpc,
+        key: &str,
+        rows: usize,
+    ) -> Result<(), String> {
+        let is = |s| matches_key(key, s);
+        let previous = self.pending_key.take();
+        if is("ctrl+d") && !self.dialogs.is_empty() {
+            self.exit = Some(Exit::Quit);
+            return Ok(());
+        }
+        if let Some(dialog) = self.dialogs.front_mut() {
+            if let Some(answer) = dialog.key(key, rows) {
+                self.dialogs.pop_front();
+                if let Some(reply) = self.events.answer(&answer) {
+                    rpc.send(&reply).await.map_err(|e| e.to_string())?;
+                }
+            }
+            return Ok(());
+        }
+        self.notice.clear();
+        if self.diff.is_some() {
+            self.diff_key(key);
+            return Ok(());
+        }
+        if self.plan_editor.is_some() {
+            return self.edit_key(key);
+        }
+        if (is("enter") || is("tab"))
+            && if self.picker.is_some() {
+                self.query.rejected
+            } else {
+                self.draft.rejected
+            }
+        {
+            return Err(Editor::TOO_LONG.into());
+        }
+        if self.picker.is_some() {
+            return Box::pin(self.picker_key(rpc, key)).await;
+        }
+        if !self.work && is("shift+tab") {
+            return self.cycle_permission();
+        }
+        if self.path_key(key, rows) {
+            return Ok(());
+        }
+        if is("ctrl+c") || is("escape") {
+            if self.events.active() {
+                self.queue.pause();
+                self.interrupt();
+                self.notice = "正在停止…".into();
+            } else if self.scroll != 0 {
+                self.scroll = 0
+            } else if is("ctrl+c") {
+                if self.draft.text.is_empty() {
+                    if previous.is_some_and(|press| press.matches(Confirmation::Quit)) {
+                        self.exit = Some(Exit::Quit);
+                    } else {
+                        self.confirm_key(Confirmation::Quit);
+                    }
+                } else {
+                    self.draft = Editor::default();
+                    self.recalled = None
+                }
+            }
+        } else if is("ctrl+d") && self.draft.text.is_empty() {
+            self.exit = Some(Exit::Quit)
+        } else if is("ctrl+p")
+            || is("alt+k")
+            || is("f1")
+            || (self.draft.text.is_empty() && key == "/")
+        {
+            self.pick(Picker::Actions);
+        } else if self.local_project
+            && (is("ctrl+t") || is("tab") && self.draft.reference().is_some())
+        {
+            return self.start_files().await;
+        } else if is("tab") && self.events.active() {
+            return self.enqueue();
+        } else if is("ctrl+q") {
+            return self.compose_action(ComposeAction::Toggle);
+        } else if is("ctrl+s") {
+            return self.compose_action(ComposeAction::Swap);
+        } else if !self.work && is("ctrl+n") {
+            return Box::pin(self.switch_to(rpc, None)).await;
+        } else if !self.work && is("ctrl+g") {
+            return self.session_picker(Picker::Sessions, "");
+        } else if is("ctrl+r") {
+            self.pick(Picker::History)
+        } else if is("ctrl+o") {
+            self.notice = self.feed.toggle_all();
+        } else if is("alt+o") {
+            if let Some(id) = self.feed.latest_tool() {
+                self.feed.toggle_tool(id, 0)
+            } else {
+                self.notice = "还没有工具输出。".into();
+            }
+        } else if is("pageUp") {
+            self.scroll = self.scroll.saturating_add(self.page)
+        } else if is("pageDown") {
+            self.scroll = self.scroll.saturating_sub(self.page)
+        } else if is("up") || is("down") {
+            if is("up")
+                && self.draft.text.is_empty()
+                && let Some(item) = self.queue.last()
+            {
+                return self.compose_action(item);
+            }
+            if self.recalled.is_some() || !self.draft.move_row(is("up"), self.wrap) {
+                self.recall(is("up"))
+            }
+        } else if is("enter") {
+            return Box::pin(self.submit(rpc)).await;
+        } else {
+            self.recalled = None;
+            self.draft.key(key)
+        }
+        Ok(())
+    }
+}

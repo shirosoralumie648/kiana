@@ -152,6 +152,19 @@ fn health_label(health: &SessionFileHealth) -> &'static str {
     }
 }
 
+/// Preserve human text and keep terminal controls out of table cells.
+fn table_cell(value: &Value) -> String {
+    let mut text = String::new();
+    for ch in value.as_str().unwrap_or_default().chars() {
+        if ch.is_control() {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
 fn list(paths: &[PathBuf], json_output: bool, output: &Output) {
     let rows: Vec<_> = paths.iter().map(|path| list_row(path)).collect();
     if json_output {
@@ -163,8 +176,8 @@ fn list(paths: &[PathBuf], json_output: bool, output: &Output) {
         for row in rows {
             output.write_line_stdout(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}",
-                row["id"].as_str().unwrap_or_default().escape_default(),
-                row["title"].as_str().unwrap_or_default().escape_default(),
+                table_cell(&row["id"]),
+                table_cell(&row["title"]),
                 row["updatedAt"].as_str().unwrap_or("-"),
                 row["messages"].as_u64().unwrap_or_default(),
                 row["sizeBytes"].as_u64().unwrap_or_default(),

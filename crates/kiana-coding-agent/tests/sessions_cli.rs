@@ -40,6 +40,37 @@ fn sessions_list_uses_the_configured_directory_and_environment_override() {
 }
 
 #[test]
+fn sessions_list_preserves_unicode_and_escapes_only_control_characters() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("session.jsonl");
+    session_for_cwd(&path, "s1", DATE, 3, &w.cwd);
+    let name = "你好 👋\t测试 'quotes'\n\u{1b}[31mX";
+    let entry = serde_json::json!({
+        "type": "session_info", "id": "title", "parentId": "m2",
+        "timestamp": DATE, "name": name
+    });
+    writeln!(
+        OpenOptions::new().append(true).open(&path).unwrap(),
+        "{}",
+        kiana_json::js_object::stringify(&entry)
+    )
+    .unwrap();
+    let output = w.run(&["sessions", "list"]);
+    code(&output, 0);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    assert_eq!(text.lines().nth(1).unwrap().split('\t').count(), 6);
+    assert!(
+        text.contains(r"你好 👋\t测试 'quotes'\n\u{1b}[31mX"),
+        "{text}"
+    );
+    assert_eq!(
+        json_output(&w.run(&["sessions", "list", "--json"]))[0]["title"],
+        name
+    );
+}
+
+#[test]
 fn sessions_list_json_is_stable() {
     let workspace = Workspace::new();
     let path = workspace.project_sessions().join("session.jsonl");

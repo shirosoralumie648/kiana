@@ -155,8 +155,8 @@ class Terminal(unittest.TestCase):
     def send(self, text, needle):
         return self.key("\x1b[200~" + text + "\x1b[201~\r", needle)
 
-    def quit(self):
-        self.press("\x04")
+    def quit(self, exit_key="\x04"):
+        self.press(exit_key)
         # Drain final paints and restoration while the child is exiting.
         deadline = time.monotonic() + 8
         while self.proc.poll() is None and time.monotonic() < deadline:
@@ -175,6 +175,19 @@ class Terminal(unittest.TestCase):
         self.assertNotIn(b"codex", self.output.lower())
 
 class Agent(Terminal):
+    def test_empty_ctrl_c_requires_two_consecutive_presses_within_two_seconds(self):
+        hint = "再按一次 Ctrl+C 退出"
+        self.key("编辑中", "编辑中")
+        self.assertNotIn(hint, self.key("\x03", "描述任务"))
+        self.key("\x03", hint)
+        self.key("继续输入", "继续输入")
+        self.key("\x03", "描述任务")
+        self.key("\x03", hint)
+        time.sleep(2.1)
+        self.key("\x03", hint)
+        self.quit("\x03")
+
+
     def test_agent_sends_multiline_text_and_displays_safe_markdown(self):
         self.assertFalse(self.requests)
         self.key("检查项目", "检查项目")
@@ -410,6 +423,39 @@ class StrictPlan(Terminal):
         self.assertNotIn("批准并自动接受编辑", choices)
         self.key("\r", "已保留计划模式")
         self.assertFalse(self.requests)
+        self.quit()
+
+
+class ProjectTrust(Terminal):
+    def launch_agent(self):
+        (self.project / "AGENTS.md").write_text("STARTUP_TRUST_SENTINEL\n")
+        super().launch_agent()
+
+    def expect_startup(self):
+        menu = self.expect("信任这个文件夹")
+        self.assertIn("仅本次信任", menu)
+        self.assertIn("不信任", menu)
+        self.assertIn("更多", menu)
+        self.assertNotIn("信任父文件夹", menu)
+        self.assertNotIn("仅本次不信任", menu)
+
+    def test_session_only_choice_loads_local_project_without_persisting_trust(self):
+        self.press("\x1b[B\r")
+        self.expect("Kiana Agent")
+        self.send("核对项目指令", "确认完成")
+        self.assertIn("STARTUP_TRUST_SENTINEL", json.dumps(self.requests[0]))
+        self.assertFalse((self.root / "agent" / "trust.json").exists())
+        self.quit()
+
+    def test_more_offers_parent_and_temporary_denial(self):
+        self.press("\x1b[B" * 3 + "\r")
+        menu = self.expect("仅本次不信任")
+        self.assertIn("信任父文件夹", menu)
+        self.press("\x1b[B\r")
+        self.expect("Kiana Agent")
+        self.send("核对项目指令", "确认完成")
+        self.assertNotIn("STARTUP_TRUST_SENTINEL", json.dumps(self.requests[0]))
+        self.assertFalse((self.root / "agent" / "trust.json").exists())
         self.quit()
 
 

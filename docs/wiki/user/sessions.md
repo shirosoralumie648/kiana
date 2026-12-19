@@ -7,6 +7,8 @@ continuity（执行所有权、checkpoint、后台任务）的当前实现和限
 > 版本说明：`kiana --version` 输出 workspace 包版本，该值在编译期取自
 > `CARGO_PKG_VERSION`。当前只在 Linux x86_64 上验证；macOS/Windows 行为未实测。
 
+用 `kiana sessions list` 查看当前项目会话。标题保留中文和表情符号，换行、制表符等控制字符在表格里会转义。需要原文时用 `kiana sessions list --json`。
+
 ## 快速开始
 
 ```bash

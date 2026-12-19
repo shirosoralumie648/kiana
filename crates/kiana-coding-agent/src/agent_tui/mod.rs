@@ -6,6 +6,7 @@ mod dialog;
 mod diff;
 mod feed;
 mod files;
+mod input;
 mod inspector;
 mod paths;
 mod picker;
@@ -13,6 +14,7 @@ mod plan;
 mod pointer;
 mod progress;
 mod render;
+mod selection;
 mod sessions;
 mod settings;
 
@@ -28,6 +30,7 @@ use crate::terminal_ui::{
 use crate::terminal_ui::{matches_key, model_catalog};
 use dialog::Dialog;
 use feed::Feed;
+use input::{Confirmation, PendingKey};
 use kiana_session::{AgentSession, panel_commands, readonly_commands};
 use pointer::Target;
 use serde_json::{Value, json};
@@ -95,6 +98,7 @@ struct Ui {
     started: Instant,
     progress: progress::Progress,
     can_return_to_desk: bool,
+    pending_key: Option<PendingKey>,
     exit: Option<Exit>,
 }
 
@@ -145,8 +149,28 @@ impl Ui {
             started: Instant::now(),
             progress: Default::default(),
             can_return_to_desk,
+            pending_key: None,
             exit: None,
         }
+    }
+
+    async fn start(
+        session: AgentSession,
+        rpc: &mut Rpc,
+        opts: Launch,
+        can_return_to_desk: bool,
+    ) -> io::Result<Self> {
+        // Wait until the session RPC has installed extension UI and event handlers.
+        let mut updates = Vec::new();
+        let resources = rpc
+            .call_observing(json!({"type":"get_commands"}), |event| updates.push(event))
+            .await?;
+        let mut ui = Ui::new(session, opts, can_return_to_desk);
+        ui.resources = commands::resources(&resources);
+        for update in updates {
+            ui.feed.extension_update(&update);
+        }
+        Ok(ui)
     }
 
     fn overlay_open(&self) -> bool {
@@ -281,7 +305,7 @@ impl Ui {
     }
 
     async fn poll_updates(&mut self, rpc: &mut Rpc) -> io::Result<bool> {
-        let mut dirty = false;
+        let mut dirty = self.expire_key();
         for _ in 0..128 {
             let Ok(packet) = rpc.output.try_recv() else {
                 break;
@@ -298,135 +322,6 @@ impl Ui {
         }
         Ok(dirty)
     }
-
-    fn recall(&mut self, up: bool) {
-        if self.history.is_empty() {
-            return;
-        }
-        let (i, saved) = self
-            .recalled
-            .take()
-            .unwrap_or_else(|| (self.history.len(), self.draft.clone()));
-        let i = if up { i.saturating_sub(1) } else { i + 1 };
-        if let Some(item) = self.history.get(i) {
-            self.draft = saved.clone();
-            self.draft.recall(item);
-            self.recalled = Some((i, saved));
-        } else {
-            self.draft = saved
-        }
-    }
-
-    async fn key(&mut self, rpc: &mut Rpc, key: &str, rows: usize) -> Result<(), String> {
-        let is = |s| matches_key(key, s);
-        if is("ctrl+d") && !self.dialogs.is_empty() {
-            self.exit = Some(Exit::Quit);
-            return Ok(());
-        }
-        if let Some(dialog) = self.dialogs.front_mut() {
-            if let Some(answer) = dialog.key(key, rows) {
-                self.dialogs.pop_front();
-                if let Some(reply) = self.events.answer(&answer) {
-                    rpc.send(&reply).await.map_err(|e| e.to_string())?;
-                }
-            }
-            return Ok(());
-        }
-        self.notice.clear();
-        if self.diff.is_some() {
-            self.diff_key(key);
-            return Ok(());
-        }
-        if self.plan_editor.is_some() {
-            return self.edit_key(key);
-        }
-        if (is("enter") || is("tab"))
-            && if self.picker.is_some() {
-                self.query.rejected
-            } else {
-                self.draft.rejected
-            }
-        {
-            return Err(Editor::TOO_LONG.into());
-        }
-        if self.picker.is_some() {
-            return Box::pin(self.picker_key(rpc, key)).await;
-        }
-        if !self.work && is("shift+tab") {
-            return self.cycle_permission();
-        }
-        if self.path_key(key, rows) {
-            return Ok(());
-        }
-        if is("ctrl+c") || is("escape") {
-            if self.events.active() {
-                self.queue.pause();
-                self.interrupt();
-                self.notice = "正在停止…".into();
-            } else if self.scroll != 0 {
-                self.scroll = 0
-            } else if is("ctrl+c") {
-                if self.draft.text.is_empty() {
-                    self.exit = Some(Exit::Quit)
-                } else {
-                    self.draft = Editor::default();
-                    self.recalled = None
-                }
-            }
-        } else if is("ctrl+d") && self.draft.text.is_empty() {
-            self.exit = Some(Exit::Quit)
-        } else if is("ctrl+p")
-            || is("alt+k")
-            || is("f1")
-            || (self.draft.text.is_empty() && key == "/")
-        {
-            self.pick(Picker::Actions);
-        } else if self.local_project
-            && (is("ctrl+t") || is("tab") && self.draft.reference().is_some())
-        {
-            return self.start_files().await;
-        } else if is("tab") && self.events.active() {
-            return self.enqueue();
-        } else if is("ctrl+q") {
-            return self.compose_action(ComposeAction::Toggle);
-        } else if is("ctrl+s") {
-            return self.compose_action(ComposeAction::Swap);
-        } else if !self.work && is("ctrl+n") {
-            return Box::pin(self.switch_to(rpc, None)).await;
-        } else if !self.work && is("ctrl+g") {
-            return self.session_picker(Picker::Sessions, "");
-        } else if is("ctrl+r") {
-            self.pick(Picker::History)
-        } else if is("ctrl+o") {
-            self.notice = self.feed.toggle_all();
-        } else if is("alt+o") {
-            if let Some(id) = self.feed.latest_tool() {
-                self.feed.toggle_tool(id, 0)
-            } else {
-                self.notice = "还没有工具输出。".into();
-            }
-        } else if is("pageUp") {
-            self.scroll = self.scroll.saturating_add(self.page)
-        } else if is("pageDown") {
-            self.scroll = self.scroll.saturating_sub(self.page)
-        } else if is("up") || is("down") {
-            if is("up")
-                && self.draft.text.is_empty()
-                && let Some(item) = self.queue.last()
-            {
-                return self.compose_action(item);
-            }
-            if self.recalled.is_some() || !self.draft.move_row(is("up"), self.wrap) {
-                self.recall(is("up"))
-            }
-        } else if is("enter") {
-            return Box::pin(self.submit(rpc)).await;
-        } else {
-            self.recalled = None;
-            self.draft.key(key)
-        }
-        Ok(())
-    }
 }
 
 pub(crate) async fn open(
@@ -435,18 +330,10 @@ pub(crate) async fn open(
     opts: Launch,
     can_return_to_desk: bool,
 ) -> io::Result<Exit> {
-    // Wait until the session RPC has installed extension UI and event handlers.
-    let mut updates = Vec::new();
-    let resources = rpc
-        .call_observing(json!({"type":"get_commands"}), |event| updates.push(event))
-        .await?;
     let benchmark = opts.benchmark;
-    let mut screen = Screen::open(opts.inline);
-    let mut ui = Ui::new(session, opts, can_return_to_desk);
-    ui.resources = commands::resources(&resources);
-    for update in updates {
-        ui.feed.extension_update(&update);
-    }
+    let inline = opts.inline;
+    let mut ui = Ui::start(session, rpc, opts, can_return_to_desk).await?;
+    let mut screen = Screen::open(inline);
     if !benchmark
         && (!ui.draft.text.is_empty() || !ui.images.is_empty())
         && let Err(error) = Box::pin(ui.key(rpc, "\r", screen.size().1)).await
@@ -485,6 +372,9 @@ pub(crate) async fn open(
             break;
         }
         for input in keys {
+            if !matches!(&input, Input::Key(_)) {
+                ui.pending_key = None;
+            }
             let modal = ui.dialogs.front().map(|d| d.id.clone());
             let result = match input {
                 Input::Pointer(p) => {

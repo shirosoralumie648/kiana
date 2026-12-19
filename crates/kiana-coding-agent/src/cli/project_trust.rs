@@ -35,6 +35,8 @@
 //!
 //! TS 源：`packages/coding-agent/src/cli/project-trust.ts`、`docs/wiki/reference/spec/ca-cli.md` §2.16 / §5.4。
 
+pub(crate) mod prompt;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -181,14 +183,7 @@ pub fn create_project_trust_context(options: ProjectTrustOptions) -> ExtProjectT
             if options.mode != AppMode::Interactive {
                 return None;
             }
-            let entries = labels
-                .into_iter()
-                .map(|label| StartupSelectorOption {
-                    label: label.clone(),
-                    value: label,
-                })
-                .collect();
-            show_startup_selector(&options.settings_manager, &title, entries).await
+            prompt::select(&options, title, labels).await
         })
     });
 
