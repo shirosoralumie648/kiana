@@ -168,7 +168,55 @@ class Permissions(mouse.Mouse):
         self.quit()
 
 
+class Sandbox(mouse.Mouse):
+    height = 42
+    args = ["--app", "agent", "--sandbox", "read-only"]
+
+    def test_session_retains_explicit_sandbox_and_report_shortcut(self):
+        self.key(BACK_TAB, "已切到自动编辑")
+        self.point("自动编辑", "Ctrl+O 权限与沙箱报告", index=-1)
+        view = self.key("\x0f", "requestedMode: read-only")
+        self.assertIn("mode: accept-edits", view)
+        self.assertIn("requestedBackend", view)
+        self.assertFalse(self.requests)
+        self.quit()
+
+    def test_help_lists_agent_shortcuts(self):
+        view = self.send("/help", "Shift+Tab 切换权限档位")
+        self.assertIn("/permissions report", view)
+        self.assertIn("/effort 聚焦强度", view)
+        self.assertFalse(self.requests)
+        self.quit()
+
+
 class Models(catalog.Online):
+    def test_narrow_model_picker_keeps_scope_and_confirm_clickable(self):
+        self.size(19, 25)
+        self.send("/effort", "推理强度")
+        self.point("‹", "‹ high ›")
+        self.point("设为默认", "● 设为默认")
+        for row in self.rows().values():
+            if "仅本会话" in row or "Enter" in row:
+                self.assertNotIn("…", row)
+        self.point("Enter", "已切换至", index=-1)
+        self.quit()
+        settings = json.loads((self.root / "agent" / "settings.json").read_text())
+        self.assertEqual(settings["modelThinkingLevels"]["fixture/fresh-a"], "high")
+        self.assertFalse(self.requests)
+
+    def test_non_reasoning_default_sends_no_effort_after_restart(self):
+        self.send("/model", "fresh-b")
+        self.key(DOWN, "2 / 2")
+        self.key("\t", "● 设为默认")
+        self.key("\r", "已设为默认")
+        self.quit()
+        self.launch()
+        self.assertIn("fresh-b", self.rows()[34])
+        self.send("验证不支持推理的模型", "CATALOG-REPLY-1")
+        self.assertNotIn("reasoning_effort", self.requests[-1])
+        self.assertEqual(self.requests[-1]["model"], "fresh-b")
+        self.quit()
+
     def test_supported_levels_cancel_and_an_unreasoned_model(self):
         path = self.root / "agent" / "settings.json"
         before = path.read_bytes()

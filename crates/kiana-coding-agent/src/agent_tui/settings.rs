@@ -113,7 +113,7 @@ impl Selection {
 }
 
 impl Ui {
-    pub(super) fn has_effort_choice(&self) -> bool {
+    fn has_effort_choice(&self) -> bool {
         self.choices()
             .get(self.selected)
             .is_some_and(|row| self.selection.efforts.contains_key(&row.id))

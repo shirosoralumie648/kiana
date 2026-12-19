@@ -79,6 +79,28 @@ impl Ui {
         lines
     }
 
+    // Hit regions for shortcuts require a fully displayed key label. Keep
+    // Enter clickable even when CJK text leaves only a few columns.
+    pub(in crate::agent_tui) fn model_hint(&self, width: usize) -> &'static str {
+        let labels = if self.has_effort_choice() {
+            [
+                "↑↓ 模型   ←→ 强度   Tab 保存范围   Enter 确认   Esc 返回",
+                "↑↓ 模型  ←→ 强度  Enter 确认",
+                "↑↓  ←→  Tab  Enter",
+            ]
+        } else {
+            [
+                "↑↓ 模型   Tab 保存范围   Enter 确认   Esc 返回",
+                "↑↓ 模型  Tab 范围  Enter 确认",
+                "↑↓  Tab  Enter  Esc",
+            ]
+        };
+        labels
+            .into_iter()
+            .find(|s| visible_width(s) <= width)
+            .unwrap_or("Enter  Esc")
+    }
+
     fn scope_line(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
         if w < 23 {
             hits.row(0, y, w, Target::Key("\t"));
@@ -91,12 +113,15 @@ impl Ui {
                 },
             );
         }
-        let mut line = if w >= 37 {
-            "  Tab   ".to_owned()
-        } else {
-            String::new()
+        let mut line = match w {
+            31.. => "  Tab   ".to_owned(),
+            27.. => "Tab ".to_owned(),
+            _ => String::new(),
         };
         for (save, text) in [(false, "仅本会话"), (true, "设为默认")] {
+            if save {
+                line.push_str("   ");
+            }
             let active = save == self.selection.save;
             let label = format!("{} {text}", if active { "●" } else { "○" });
             let x = visible_width(&line);
@@ -104,7 +129,6 @@ impl Ui {
                 hits.row(x, y, visible_width(&label), Target::Scope(save));
             }
             line.push_str(&self.theme.ink(if active { Mint } else { Hint }, &label));
-            line.push_str("   ");
         }
         line
     }
