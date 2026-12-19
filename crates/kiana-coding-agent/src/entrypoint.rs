@@ -15,7 +15,7 @@ pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> 
     // Plain CLI metadata requires no application state or runtime.
     match args.as_slice() {
         [arg] if matches!(arg.as_str(), "--version" | "-v") => {
-            println!("{VERSION}");
+            Output::process().write_line_stdout(VERSION);
             return ExitCode::SUCCESS;
         }
         [arg] if arg == "--help=full" => {
