@@ -123,9 +123,10 @@ if $uninstall; then
                 [[ $(readlink "$launcher") == "../current/bin/$binary" ]] ||
                     die "unexpected launcher: $launcher"
             elif [[ -e $launcher ]]; then
-                [[ -f $launcher && -f $root/current/bin/$binary ]] &&
-                    cmp -s "$launcher" "$root/current/bin/$binary" ||
+                if ! [[ -f $launcher && -f $root/current/bin/$binary ]] ||
+                    ! cmp -s "$launcher" "$root/current/bin/$binary"; then
                     die "unexpected launcher: $launcher"
+                fi
             else
                 continue
             fi
@@ -449,18 +450,20 @@ stage=$(mktemp -d "$root/releases/.install.XXXXXXXX")
 if [[ -e $release || -L $release ]]; then
     # The marker identifies the original download. Compare the installed bytes too,
     # since the marker can outlive a modified binary or a replaced bin directory.
-    [[ ! -L $release && ! -L $release/bin && -f $release/.archive-sha256 && ! -L $release/.archive-sha256 ]] &&
-        [[ $(cat "$release/.archive-sha256") == "$expected" ]] ||
+    if ! [[ ! -L $release && ! -L $release/bin && -f $release/.archive-sha256 && ! -L $release/.archive-sha256 ]] ||
+        ! [[ $(cat "$release/.archive-sha256") == "$expected" ]]; then
         die "existing release differs from $archive: $release"
+    fi
     for binary in "${binaries[@]}"; do
         [[ $binary != kiana-codex ]] || continue
         if $multicall && [[ $binary != kiana ]]; then
             [[ $release/bin/$binary -ef $release/bin/kiana && ! -L $release/bin/$binary ]] ||
                 die "existing release differs from $archive: $release/bin/$binary"
         else
-            [[ -f $release/bin/$binary && -x $release/bin/$binary && ! -L $release/bin/$binary ]] &&
-                cmp -s "$payload/$binary" "$release/bin/$binary" ||
+            if ! [[ -f $release/bin/$binary && -x $release/bin/$binary && ! -L $release/bin/$binary ]] ||
+                ! cmp -s "$payload/$binary" "$release/bin/$binary"; then
                 die "existing release differs from $archive: $release/bin/$binary"
+            fi
         fi
     done
     if [[ -n $client_sum && ! -e $release/bin/kiana-codex ]]; then
@@ -495,9 +498,10 @@ if [[ -e $release || -L $release ]]; then
         fi
         for name in "${codex_metadata[@]}" kiana-codex; do
             if [[ -f $payload/$name || -e $release/bin/$name || -L $release/bin/$name ]]; then
-                [[ -f $payload/$name && -f $release/bin/$name && ! -L $release/bin/$name ]] &&
-                    cmp -s "$payload/$name" "$release/bin/$name" ||
+                if ! [[ -f $payload/$name && -f $release/bin/$name && ! -L $release/bin/$name ]] ||
+                    ! cmp -s "$payload/$name" "$release/bin/$name"; then
                     die "existing release differs from $archive: $release/bin/$name"
+                fi
             fi
         done
     fi
