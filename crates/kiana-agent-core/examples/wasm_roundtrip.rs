@@ -80,7 +80,11 @@ pub async fn probe(path: String) -> Result<String, JsValue> {
         body: None,
         timeout_ms: Some(if path == "backpressure" { 60 } else { 150 }),
     };
-    let client = FetchClient::new().map_err(|e| e.message)?;
+    let client = if path == "redirect" {
+        FetchClient::no_redirects()
+    } else {
+        FetchClient::new().map_err(|e| e.message)?
+    };
     let mut response = match client.execute(request, Some(&cancel)).await {
         Ok(response) => response,
         Err(e) if e.is_timeout() => return Ok("timeout".into()),

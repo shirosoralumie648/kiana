@@ -15,6 +15,9 @@ globalThis.fetch = async request => {
       pull(controller) { controller.enqueue(new Uint8Array([1])); }
     }));
     case '/denied': return new Response('denied', { status: 403 });
+    case '/redirect':
+      assert.equal(request.redirect, 'manual');
+      return new Response('blocked', {status:302, headers:{location:'https://elsewhere.invalid'}});
     case '/failed': throw Error('secret=fixture');
   }
   calls++;
@@ -47,6 +50,7 @@ turn('https://model.invalid/v1').then(async answer => {
   assert.equal(await probe('body-hang'), 'body-timeout');
   assert.equal(await probe('backpressure'), 'body-timeout');
   assert.equal(await probe('denied'), '403 denied');
+  assert.equal(await probe('redirect'), '302 blocked');
   await assert.rejects(probe('failed'), e => !String(e).includes('secret=fixture'));
   for (const path of ['/hang', '/cancel-body', '/body-hang', '/backpressure']) {
     assert.ok(aborted.has(path), 'expected host abort for ' + path);

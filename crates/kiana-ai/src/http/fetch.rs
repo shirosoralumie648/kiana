@@ -85,7 +85,9 @@ fn request(
     init.set_headers_headers(&headers);
     init.set_signal(Some(&controller.signal()));
     if !follow {
-        init.set_redirect(RequestRedirect::Error);
+        // Workers supports "manual" and "follow". Match the native
+        // Policy::none response when the host exposes the redirect status.
+        init.set_redirect(RequestRedirect::Manual);
     }
     if let Some(data) = &opts.body {
         init.set_body_opt_u8_array(Some(&Uint8Array::from(data.as_slice())));
@@ -142,6 +144,11 @@ async fn transfer(
             return;
         }
     };
+    if !client.follow && response.status() == 0 {
+        // Browser fetch hides manual redirects behind an opaque response.
+        let _ = head.send(Err(error(TransportErrorKind::Redirect)));
+        return;
+    }
     let mut headers = indexmap::IndexMap::new();
     if let Ok(Some(pairs)) = js_sys::try_iter(&response.headers()) {
         for pair in pairs.flatten() {
