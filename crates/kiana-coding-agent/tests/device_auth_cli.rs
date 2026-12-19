@@ -242,7 +242,10 @@ async fn cli_forms_show_help_and_fail_closed_offline_or_on_invalid_endpoint_with
             &["login", "--ephemeral", "--device-code", "--offline"][..],
             "offline mode",
         ),
-        (&["login", "--device-code"][..], "requires --ephemeral"),
+        (
+            &["login", "--device-code"][..],
+            "requires an HTTPS Worker URL",
+        ),
         (&["auth", "device-code"][..], "requires an HTTPS Worker URL"),
     ] {
         let output = workspace.run(args, endpoint).await;
@@ -299,4 +302,95 @@ async fn cli_pairs_over_loopback_without_printing_or_persisting_secrets() {
         server.verify().await;
         server.reset().await;
     }
+}
+
+#[tokio::test]
+async fn persistent_device_logs_in_connects_only_to_issuer_and_can_be_revoked() {
+    let server = MockServer::start().await;
+    let workspace = Workspace::new();
+    Mock::given(method("POST"))
+        .and(path(START))
+        .and(body_json(
+            json!({"persistent":true,"os":std::env::consts::OS,"name":"笔记本"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(stringify(&start())))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut token = grant(TOKEN);
+    token["account_id"] = json!("a388609f-025c-44aa-a763-8a9b90efbaa1");
+    Mock::given(method("POST"))
+        .and(path(POLL))
+        .respond_with(ResponseTemplate::new(200).set_body_string(stringify(&token)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let credentials = workspace.0.path().join("agent/device-session.json");
+    let result = workspace
+        .run(
+            &["login", "--device-code", "--name", "笔记本"],
+            &server.uri(),
+        )
+        .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(credentials.is_file());
+    let message = String::from_utf8(result.stdout).unwrap();
+    assert!(message.contains(&format!("{}/pair?user_code=KIAN-123456", server.uri())));
+    assert!(!message.contains("example.invalid"));
+    for secret in [TOKEN, DEVICE_CODE] {
+        assert!(!message.contains(secret));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(secret));
+    }
+    let inspect = workspace
+        .run(
+            &["connect", "--dry-run", "--json"],
+            "https://different.invalid",
+        )
+        .await;
+    let plan: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(plan["device_id"], SESSION_ID);
+    assert_eq!(
+        plan["endpoint"],
+        format!("{}/api/mesh/relay", server.uri().replace("http:", "ws:"))
+    );
+    assert!(!String::from_utf8_lossy(&inspect.stdout).contains(TOKEN));
+    let manual = workspace
+        .run(
+            &[
+                "connect",
+                "--relay",
+                "wss://different.invalid",
+                "--device-id",
+                SESSION_ID,
+            ],
+            &server.uri(),
+        )
+        .await;
+    assert!(!manual.status.success());
+    assert!(String::from_utf8_lossy(&manual.stderr).contains("no device credential"));
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/devices/{SESSION_ID}")))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {TOKEN}"),
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = workspace
+        .run(&["devices", "logout"], "https://different.invalid")
+        .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!credentials.exists());
+    server.verify().await;
+    workspace.assert_unchanged();
 }

@@ -1,4 +1,4 @@
-//! Worker device pairing for a process-local, non-refreshable session.
+//! Pair a temporary in-process session or a persistent, revocable executor.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,7 +14,7 @@ use crate::cli::setup::Output;
 use crate::ephemeral::{EphemeralSessionGuard, clear_secret};
 
 mod worker;
-pub(crate) use worker::run;
+pub(crate) use worker::{devices, run};
 
 /// Store slot reserved for the Worker session bearer.
 pub const DEVICE_AUTH_PROVIDER: &str = "kiana-device-session";
@@ -72,6 +72,7 @@ struct DeviceAuthGrant {
     access_token: SecretString,
     token_type: String,
     session_id: String,
+    account_id: Option<String>,
     expires_in: u64,
 }
 
@@ -185,7 +186,14 @@ pub async fn with_device_session<T>(
 ) -> Result<T, &'static str> {
     EphemeralSessionGuard::default()
         .run(async {
-            pair(output, post).await?;
+            let grant = pair(
+                output,
+                post,
+                Bytes::from_static(DeviceAuthStartRequest::BODY),
+                None,
+            )
+            .await?;
+            install(grant, output).await?;
             let store = EphemeralSessionGuard::active_store()
                 .ok_or("Temporary credential store unavailable")?;
             Ok(consume(store).await)
@@ -196,12 +204,10 @@ pub async fn with_device_session<T>(
 async fn pair(
     output: &Output,
     post: impl AsyncFn(&str, Bytes) -> Result<DeviceAuthResponse, &'static str>,
-) -> Result<(), &'static str> {
-    let reply = post(
-        START_ROUTE,
-        Bytes::from_static(DeviceAuthStartRequest::BODY),
-    )
-    .await?;
+    body: Bytes,
+    origin: Option<&str>,
+) -> Result<DeviceAuthGrant, &'static str> {
+    let reply = post(START_ROUTE, body).await?;
     if reply.status != 200 {
         return Err("Device authorization start request was rejected");
     }
@@ -218,7 +224,14 @@ async fn pair(
         return Err(INVALID);
     }
     output.write_line_stdout(&format!("Device pairing code: {}", start.user_code));
-    if let Some(mut uri) = start
+    if let Some(base) = origin {
+        // Derive the browser URL from the configured issuer. Do not send the
+        // polling secret to the browser or accept an alternate issuer here.
+        output.write_line_stdout(&format!(
+            "请在浏览器确认设备名称和验证码  {base}/pair?user_code={}",
+            start.user_code
+        ));
+    } else if let Some(mut uri) = start
         .verification_uri_complete
         .as_deref()
         .or(start.verification_uri.as_deref())
@@ -251,7 +264,7 @@ async fn pair(
             .await
             .map_err(|_| EXPIRED)??;
         match reply.poll()? {
-            DeviceAuthPollResponse::Granted(grant) => return install(grant, output).await,
+            DeviceAuthPollResponse::Granted(grant) => return Ok(grant),
             DeviceAuthPollResponse::RetryAfter(seconds) => {
                 delay = (delay.saturating_mul(2)).min(30).max(seconds)
             }

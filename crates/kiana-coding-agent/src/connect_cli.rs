@@ -27,7 +27,7 @@ Usage: kiana connect [--relay <wss://...>] [--device-id <id>] [--allow-root <dir
                      [--require-e2ee] [--ephemeral] [--dry-run] [--json] [--help]
                      [--token-env <name>] [--max-reconnects <n>] [--auto-approve-readonly]
 
-Open a preview outbound Mesh session or inspect its plan. Explicit ws://127.0.0.1 and
+Connect a registered device or inspect its outbound Mesh plan.\nAfter kiana login --device-code the device and relay default to that enrollment. Explicit ws://127.0.0.1 and
 ws://localhost endpoints are accepted for local debugging.
   --relay <url>       Relay endpoint (or KIANA_MESH_RELAY).
   --device-id <id>    Enrolled device identifier (or KIANA_MESH_DEVICE_ID).
@@ -101,6 +101,24 @@ async fn run_command(args: &[String], ephemeral: bool, output: &Output) -> Resul
     options.ephemeral |= ephemeral;
     let dry_run = options.dry_run;
     let json = options.json;
+    // The ephemeral path must never consult the user's device file. Supplying
+    // another relay or token explicitly cannot redirect a stored bearer.
+    let enrollment = if !options.ephemeral
+        && options.live.token_env.is_none()
+        && env::var_os(TOKEN_ENV).is_none()
+        && env::var_os(RELAY_ENV).is_none()
+        && options.relay.is_none()
+        && options.device_id.is_none()
+        && env::var_os(DEVICE_ID_ENV).is_none()
+    {
+        kiana_config::cloud::load_device_session()?
+    } else {
+        None
+    };
+    if let Some(device) = &enrollment {
+        options.relay = Some(device.relay_url());
+        options.device_id = Some(device.device_id.clone());
+    }
     let plan = validate(options)?;
     if dry_run {
         if !json {
@@ -111,7 +129,7 @@ async fn run_command(args: &[String], ephemeral: bool, output: &Output) -> Resul
     }
 
     let cancel = CancellationToken::new();
-    let session = run_live(plan, cancel.clone());
+    let session = run_live(plan, cancel.clone(), enrollment.as_ref());
     tokio::pin!(session);
     let summary = tokio::select! {
         biased;
@@ -129,6 +147,7 @@ async fn run_command(args: &[String], ephemeral: bool, output: &Output) -> Resul
 async fn run_live(
     plan: ConnectPlan,
     cancel: CancellationToken,
+    enrollment: Option<&kiana_config::cloud::DeviceSession>,
 ) -> Result<MeshSessionSummary, String> {
     if kiana_core::config::offline_override_enabled()
         || env::var("KIANA_OFFLINE").is_ok_and(|value| {
@@ -142,10 +161,16 @@ async fn run_live(
         return Err("live relay URLs must omit queries; supply credentials via --token-env".into());
     }
     let device_id = plan.device_id.ok_or("live mode requires a device ID")?;
-    let token = SecretString::from(
-        env::var(plan.live.token_env.as_deref().unwrap_or(TOKEN_ENV))
+    let token = SecretString::from(match enrollment {
+        Some(device)
+            if device.relay_url() == endpoint.as_str() && device.device_id == device_id =>
+        {
+            device.access_token().to_owned()
+        }
+        Some(_) => return Err("设备凭据与中继不匹配".into()),
+        None => env::var(plan.live.token_env.as_deref().unwrap_or(TOKEN_ENV))
             .map_err(|_| "no device credential in the configured token environment variable")?,
-    );
+    });
     if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
         return Err(
             "invalid device credential in the configured token environment variable".into(),

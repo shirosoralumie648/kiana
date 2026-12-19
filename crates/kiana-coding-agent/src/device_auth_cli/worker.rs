@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
-use kiana_core::config::get_api_base_url;
+use kiana_config::cloud::{DeviceSession, cloud_origin, load_device_session, now_ms};
+use kiana_core::config::is_offline_mode_enabled;
+use kiana_json::js_object::stringify;
 use reqwest::{Client, header};
+use serde_json::json;
 use tokio_util::bytes::Bytes;
-use url::{Host, Url};
 
 use super::{BODY_LIMIT, DeviceAuthResponse, INVALID, with_device_session};
 use crate::cli::setup::Output;
@@ -39,31 +41,9 @@ async fn request(
     Ok(response)
 }
 
-fn endpoint() -> Result<String, &'static str> {
+async fn run_online(output: &Output, name: Option<String>) -> Result<(), &'static str> {
     let base =
-        get_api_base_url().ok_or("Set KIANA_API_BASE_URL to the device authorization Worker")?;
-    let uri = Url::parse(&base).map_err(|_| "Invalid KIANA_API_BASE_URL")?;
-    let loopback = match uri.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
-    };
-    if !(uri.scheme() == "https" || (uri.scheme() == "http" && loopback))
-        || !uri.has_host()
-        || !uri.username().is_empty()
-        || uri.password().is_some()
-        || uri.query().is_some()
-        || uri.fragment().is_some()
-    {
-        return Err(
-            "Device authorization requires an HTTPS Worker URL or a literal HTTP loopback URL",
-        );
-    }
-    Ok(base)
-}
-
-async fn run_online(output: &Output) -> Result<(), &'static str> {
-    let base = endpoint()?;
+        cloud_origin()?.ok_or("Set KIANA_API_BASE_URL to the device authorization Worker")?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -71,6 +51,32 @@ async fn run_online(output: &Output) -> Result<(), &'static str> {
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| "Could not initialize device authorization HTTP client")?;
+    if let Some(name) = name {
+        let metadata = json!({"name": name, "os": std::env::consts::OS, "persistent": true});
+        let mut grant = super::pair(
+            output,
+            async |path, body| request(&client, &base, path, body).await,
+            Bytes::from(stringify(&metadata)),
+            Some(&base),
+        )
+        .await?;
+        if grant.token_type != "Bearer" || !(1..=90 * 86400).contains(&grant.expires_in) {
+            return Err(INVALID);
+        }
+        let device = DeviceSession::new(
+            &base,
+            grant.account_id.ok_or(INVALID)?,
+            grant.session_id,
+            now_ms() + grant.expires_in * 1000,
+            std::mem::take(&mut grant.access_token.0),
+        )?;
+        device.save().map_err(|_| "无法写入私有设备凭据文件")?;
+        output.write_line_stdout(&format!(
+            "设备已登记  {name}  {}\n运行 kiana devices list 查看账号设备。",
+            device.device_id
+        ));
+        return Ok(());
+    }
     with_device_session(
         output,
         async |path, body| request(&client, &base, path, body).await,
@@ -83,34 +89,53 @@ async fn run_online(output: &Output) -> Result<(), &'static str> {
     .await
 }
 
+const USAGE: &str = "Usage: kiana auth device-code [--ephemeral] [--offline]
+       kiana login --device-code [--name <设备名>] [--ephemeral]
+       kiana devices list [--json] | revoke <ID> | logout [--local]
+
+login 登记本机并保存私有凭据。auth device-code 或 --ephemeral 只做临时配对。
+SSH 环境可在另一台设备的浏览器确认验证码。可用 KIANA_API_BASE_URL 指定自托管地址。";
+
+fn device_name(args: &[String], ephemeral: bool) -> Result<Option<String>, &'static str> {
+    let args = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !matches!(*arg, "--ephemeral" | "--offline"))
+        .collect::<Vec<_>>();
+    match args.as_slice() {
+        [] if ephemeral => Ok(None),
+        [] => Ok(Some(format!("Kiana · {}", std::env::consts::OS))),
+        ["--name", n]
+            if !ephemeral
+                && !n.trim().is_empty()
+                && !n.starts_with('-')
+                && n.chars().count() <= 64
+                && !n.chars().any(char::is_control) =>
+        {
+            Ok(Some(n.trim().to_owned()))
+        }
+        _ => Err("Unknown device authorization option or invalid --name"),
+    }
+}
+
 pub(crate) async fn run(args: &[String], ephemeral: bool, output: &Output) -> i32 {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
-        output.write_line_stdout("Usage: kiana auth device-code [--ephemeral] [--offline]\n       kiana login --ephemeral --device-code\n\nPreview temporary device pairing through KIANA_API_BASE_URL. The credential stays in memory for this command and is discarded when it ends.");
+        output.write_line_stdout(USAGE);
         return 0;
     }
-    let offline = kiana_core::config::offline_override_enabled()
-        || std::env::var("KIANA_OFFLINE").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
-    let result = if args
-        .iter()
-        .any(|arg| !matches!(arg.as_str(), "--ephemeral" | "--offline"))
-    {
-        Err("Unknown device authorization option")
-    } else if !ephemeral {
-        Err("Device code login requires --ephemeral")
-    } else if offline || args.iter().any(|arg| arg == "--offline") {
+    let ephemeral = ephemeral || args.iter().any(|arg| arg == "--ephemeral");
+    let result = if is_offline_mode_enabled() || args.iter().any(|arg| arg == "--offline") {
         Err("Device authorization is unavailable in offline mode")
     } else {
-        tokio::select! {
-            result = run_online(output) => result,
-            Ok(()) = tokio::signal::ctrl_c() => Err("Device authorization cancelled"),
+        match device_name(args, ephemeral) {
+            Err(e) => Err(e),
+            Ok(name) => tokio::select! {
+                result = run_online(output, name) => result,
+                Ok(()) = tokio::signal::ctrl_c() => Err("Device authorization cancelled"),
+            },
         }
     };
     match result {
@@ -119,5 +144,80 @@ pub(crate) async fn run(args: &[String], ephemeral: bool, output: &Output) -> i3
             output.write_line_stderr(&format!("Error: {error}"));
             1
         }
+    }
+}
+
+pub(crate) async fn devices(args: &[String], temporary: bool, output: &Output) -> i32 {
+    match device_command(args, temporary).await {
+        Ok(message) => {
+            output.write_line_stdout(&message);
+            0
+        }
+        Err(reason) => {
+            output.write_line_stderr(&reason);
+            1
+        }
+    }
+}
+
+async fn device_command(args: &[String], temporary: bool) -> Result<String, String> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(args.as_slice(), ["-h" | "--help"]) {
+        return Ok(USAGE.into());
+    }
+    if temporary {
+        return Err("临时会话不能管理本机设备凭据".into());
+    }
+    if matches!(args.as_slice(), ["logout", "--local"]) {
+        kiana_config::cloud::forget_device_session()?;
+        return Ok("已移除本机凭据，云端设备尚未吊销。".into());
+    }
+    let device = load_device_session()?.ok_or("请先运行 kiana login --device-code")?;
+    match args.as_slice() {
+        ["revoke", id] => {
+            device.revoke(id).await?;
+            Ok(format!("已吊销设备 {id}"))
+        }
+        ["logout"] => {
+            device.revoke(&device.device_id).await?;
+            Ok("已退出并吊销本机凭据".into())
+        }
+        ["list", "--json"] | ["--json"] => Ok(stringify(&device.devices().await?)),
+        [] | ["list"] => {
+            let response = device.devices().await?;
+            let rows = response
+                .get("devices")
+                .and_then(|v| v.as_array())
+                .ok_or("设备列表无效")?;
+            let mut lines = vec![];
+            for row in rows {
+                let field = |key: &str| {
+                    row.get(key)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("—")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>()
+                };
+                let id = field("id");
+                let here = if id == device.device_id {
+                    "（本机）"
+                } else {
+                    ""
+                };
+                let state = if row["online"] == true {
+                    "在线"
+                } else {
+                    "离线"
+                };
+                lines.push(format!(
+                    "{id}  {state}  {}  {}{here}",
+                    field("os"),
+                    field("name")
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        _ => Err(USAGE.into()),
     }
 }

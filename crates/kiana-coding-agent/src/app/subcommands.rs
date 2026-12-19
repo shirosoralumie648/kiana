@@ -106,21 +106,51 @@ fn parse_headless_doctor_args(args: &[String]) -> Option<Vec<String>> {
     )
 }
 
+async fn dispatch_cloud_commands(
+    args: &[String],
+    flags: GlobalFlags,
+    output: &Output,
+) -> Option<i32> {
+    let command = args.first().map(String::as_str);
+    if let Some("connect") = command {
+        return Some(
+            crate::connect_cli::run(&args[1..], flags.ephemeral || flags.no_config, output).await,
+        );
+    }
+    if command == Some("auth") && args.get(1).is_some_and(|arg| arg == "device-code") {
+        return Some(crate::device_auth_cli::run(&args[2..], true, output).await);
+    }
+    if command == Some("devices") {
+        return Some(
+            crate::device_auth_cli::devices(&args[1..], flags.ephemeral || flags.no_config, output)
+                .await,
+        );
+    }
+    if command == Some("login")
+        && (device_code_flag(&args[1..]).is_some()
+            || args.len() == 1 && kiana_config::cloud::cloud_origin().ok().flatten().is_some())
+    {
+        let mut options = args[1..].to_vec();
+        if let Some(flag) = device_code_flag(&options) {
+            options.remove(flag);
+        }
+        if flags.no_config && !flags.ephemeral && !options.iter().any(|a| a == "--ephemeral") {
+            output.write_line_stderr("使用 --no-config 时无法保存设备，请选 --ephemeral");
+            return Some(1);
+        }
+        if flags.offline {
+            options.push("--offline".into());
+        }
+        return Some(crate::device_auth_cli::run(&options, flags.ephemeral, output).await);
+    }
+    None
+}
+
 pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> Option<i32> {
     let output = Output::process();
     let command = args.first().map(String::as_str);
-    if let Some("connect") = command {
-        return Some(crate::connect_cli::run(&args[1..], flags.ephemeral, &output).await);
-    }
-    if command == Some("auth") && args.get(1).is_some_and(|arg| arg == "device-code") {
-        return Some(crate::device_auth_cli::run(&args[2..], true, &output).await);
-    }
-    if command == Some("login")
-        && let Some(flag) = device_code_flag(&args[1..])
-    {
-        let mut options = args[1..].to_vec();
-        options.remove(flag);
-        return Some(crate::device_auth_cli::run(&options, flags.ephemeral, &output).await);
+    if let Some(code) = dispatch_cloud_commands(args, flags, &output).await {
+        return Some(code);
     }
     let print_doctor = parse_headless_doctor_args(args);
     if flags.ephemeral && (command.is_some_and(blocked_in_ephemeral) || print_doctor.is_some()) {

@@ -119,6 +119,7 @@ pub mod auth;
 pub mod auth_guidance;
 pub mod cache;
 pub mod client_identity;
+pub mod cloud;
 pub mod cloud_sync;
 pub mod config_sync_engine;
 pub mod defaults;
