@@ -79,6 +79,24 @@ fn approval_carries_full_command_and_replies_only_once() {
 }
 
 #[test]
+fn network_decision_is_bound_to_the_complete_live_call() {
+    let mut events = running();
+    let mut request = json!({"type":"extension_ui_request","method":"permission_card",
+        "id":"r","toolName":"web_search","args":{"query":"mismatch"}});
+    let args = json!({"query":"one & two", "limit":5});
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"s",
+        "toolName":"web_search","args":args}));
+    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    request["args"] = args.clone();
+    let packet = events.event(&request);
+    assert_eq!(packet[0]["method"], "item/network/requestApproval");
+    assert_eq!(packet[0]["params"]["arguments"], args);
+    let accept = json!({"id":"r","result":{"decision":"accept"}});
+    assert_eq!(events.answer(&accept).unwrap()["value"], "Allow once");
+    assert!(events.answer(&accept).is_none());
+}
+
+#[test]
 fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
     let mut events = running();
     let start = events.event(&json!({

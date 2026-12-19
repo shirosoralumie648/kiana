@@ -1,6 +1,6 @@
 # Web 工具
 
-`web-tools` 扩展默认激活 `web_fetch`，并在至少一个搜索引擎具备凭据时默认激活 `web_search`。用 `--tools` 提供普通名单时，需在名单中写出要使用的 Web 工具。
+`web-tools` 扩展默认激活 `web_fetch`，并在配置本机搜索服务或至少一个搜索引擎具备凭据时默认激活 `web_search`。用 `--tools` 提供普通名单时，需在名单中写出要使用的 Web 工具。
 
 ## web_fetch
 
@@ -37,6 +37,14 @@
 预批准模块维护精确主机列表，包含 `developer.mozilla.org`、`doc.rust-lang.org`、`docs.python.org`、`docs.aws.amazon.com` 和 `jupyter.org` 等。采用该模块的集成可对需要询问的主机跳过审批，已拒绝的请求保持拒绝。标准 CLI 当前走通用会话权限入口，预批准模块及 `web.fetch.preapprovedHosts` 尚未接入该入口。完整列表见 [`web/rules.rs`](../../../crates/kiana-coding-agent/src/web/rules.rs)。
 
 ## web_search
+
+不配置后端时，模型的默认工具列表中没有网页搜索。可以设置下文任一搜索引擎的凭据，或使用自己部署在本机的 [SearXNG](https://docs.searxng.org/dev/search_api.html)。在 SearXNG 的 `search.formats` 中开启 `json`，然后启动 Agent。
+
+```bash
+KIANA_SEARXNG_URL=http://127.0.0.1:8080 kiana --app agent
+```
+
+此项只接受回环地址。它会独占搜索请求，不会将问题转发给其他已配置的渠道。地址无效时也不会自动改用外部引擎。服务本身可能访问互联网，发起搜索前请核对查询内容。按工具名 `web_search` 配置[网络权限](permissions.md)，在询问时确认或拒绝。这里的域名过滤只控制返回给模型的搜索结果。SearXNG 使用 `/search` 接收表单请求，支持 `day`、`month` 和 `year`，不跟随重定向，离线模式不会请求本地搜索服务。
 
 传入非空 `query`。`limit` 默认 10，当前默认搜索链最多返回 10 条。`allowed_domains` 和 `blocked_domains` 至多一个为非空数组。引擎返回后按 DNS 标签过滤，`example.com` 匹配该域及其子域，`badexample.com` 不匹配。
 

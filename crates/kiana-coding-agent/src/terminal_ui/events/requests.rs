@@ -51,6 +51,14 @@ impl Events {
         let reason = &event["decisionReason"];
         let request = match tool.item["type"].as_str()? {
             "commandExecution" => self.command_approval(event, id)?,
+            // Only offer a decision for this exact live network call. A
+            // translated select title cannot stand in for its arguments.
+            "dynamicToolCall" if matches!(name, "web_search" | "web_fetch") && args.is_object() => {
+                self.notification(
+                    "item/network/requestApproval",
+                    json!({"itemId":id,"startedAtMs":now_ms(),"tool":name,"arguments":args,"reason":reason}),
+                )
+            }
             "fileChange" => self.notification(
                 "item/fileChange/requestApproval",
                 json!({

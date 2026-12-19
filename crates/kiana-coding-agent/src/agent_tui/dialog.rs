@@ -35,7 +35,11 @@ fn permission_reason(reason: &Value, tool: &Value) -> String {
             ("workspace", "工作区权限"),
             ("accept-edits", "自动编辑模式"),
         ] {
-            for (action, name) in [("write", "修改文件"), ("execute", "运行命令")] {
+            for (action, name) in [
+                ("write", "修改文件"),
+                ("execute", "运行命令"),
+                ("network", "联网"),
+            ] {
                 if raw == format!("{mode} mode asks before {action} actions (tool '{tool}').") {
                     return format!("{label}要求在{name}前确认。工具 {tool}");
                 }
@@ -71,6 +75,18 @@ impl Dialog {
             }
             "item/fileChange/requestApproval" => {
                 Some(("请求修改文件".into(), cwd.into(), feed.diff(&p["itemId"])?))
+            }
+            "item/network/requestApproval" => {
+                let header = match p["tool"].as_str()? {
+                    "web_search" => "请求搜索网页",
+                    "web_fetch" => "请求读取网页",
+                    _ => return None,
+                };
+                Some((
+                    header.into(),
+                    cwd.into(),
+                    kiana_json::js_object::stringify(&p["arguments"]),
+                ))
             }
             "item/tool/requestUserInput" => None,
             _ => return None,

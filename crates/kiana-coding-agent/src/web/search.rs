@@ -800,7 +800,7 @@ fn transport_error(error: WebTransportError) -> SearchEngineError {
     }
 }
 
-fn normalize_item(
+pub(super) fn normalize_item(
     engine: &str,
     title: Option<&str>,
     url: Option<&str>,

@@ -44,6 +44,7 @@ pub mod http;
 mod markdown;
 pub mod rules;
 pub mod search;
+mod searxng;
 pub mod ssrf;
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -8,6 +8,7 @@
 //!
 //! `web_fetch` 只依赖网络与 SSRF 校验，默认激活。
 //!
+//! 显式设置 KIANA_SEARXNG_URL 时只使用本机的 SearXNG。否则
 //! `web_search` 从 `web.search` 读取凭据，并回退到 `BRAVE_API_KEY`、
 //! `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` 或 `BING_API_KEY`。有凭据才默认激活，
 //! 避免没有 key 的会话多出永远失败的工具。需要强制启用/禁用时仍可用
@@ -313,7 +314,7 @@ fn web_search_tool_definition_with_executor(executor: WebSearchExecutor) -> Tool
         name: "web_search".to_string(),
         label: "Web Search".to_string(),
         description: "Search the web through the configured search engine chain \
-            (Brave / Google CSE / Bing). Returns normalized title, URL and snippet."
+            (local SearXNG or Brave / Google CSE / Bing). Returns normalized title, URL and snippet."
             .to_string(),
         prompt_snippet: Some("search the web".to_string()),
         prompt_guidelines: None,
@@ -510,7 +511,12 @@ pub fn build_search_chain_with(
     config: &WebSearchConfig,
     transport: Arc<dyn WebTransport>,
 ) -> SearchChain {
-    build_search_chain_from_resolved(config.with_env(|name| std::env::var(name).ok()), transport)
+    super::searxng::configured().unwrap_or_else(|| {
+        build_search_chain_from_resolved(
+            config.with_env(|name| std::env::var(name).ok()),
+            transport,
+        )
+    })
 }
 
 fn build_search_chain_from_resolved(

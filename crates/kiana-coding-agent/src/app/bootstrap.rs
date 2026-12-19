@@ -294,7 +294,7 @@ fn no_config_flag(args: &[String], output: &Output) -> CliResult<bool> {
 
 fn startup_extensions(options: Option<MainOptions>) -> Vec<InlineExtension> {
     let mut factories = kiana_extensions::builtins::builtin_extensions();
-    // WebSearch/WebFetch 由 --tools 显式启用。
+    // WebFetch 默认启用。搜索后端在工具加载前按会话配置决定是否激活。
     factories.push(crate::web::web_tools_extension());
     if let Some(options) = options {
         factories.extend(options.extension_factories);

@@ -233,11 +233,19 @@ fn runtime_extensions(
                     extension
                 }
                 InlineExtension::Named { name, .. } if name == "web-tools" => {
-                    crate::web::web_tools_extension_with_runtime(
-                        crate::web::WebToolRuntime::default_with_redirect_check(Some(Arc::clone(
-                            &redirect_url_check,
-                        ))),
-                    )
+                    // Configure the first model request before loadout selection.
+                    // Extension hosts can also provide settings at SessionStart.
+                    let mut runtime = crate::web::WebToolRuntime::default_with_redirect_check(
+                        Some(Arc::clone(&redirect_url_check)),
+                    );
+                    if let Some(config) = runtime_settings_manager
+                        .get_settings()
+                        .web
+                        .and_then(|web| web.search)
+                    {
+                        runtime.search_config = config.into();
+                    }
+                    crate::web::web_tools_extension_with_runtime(runtime)
                 }
                 _ => extension,
             })
