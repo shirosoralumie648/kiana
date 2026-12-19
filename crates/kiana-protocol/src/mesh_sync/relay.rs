@@ -1,5 +1,7 @@
 //! Mesh frames exchanged between a device and the Worker relay.
 
+pub mod work;
+
 use kiana_json::js_object::stringify;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
