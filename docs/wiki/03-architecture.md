@@ -69,6 +69,12 @@ flowchart BT
 
 根 workspace 有 28 个成员。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
 
+## 云端核心库的运行边界
+
+`wasm32-unknown-unknown` 上的模型请求通过 [FetchClient](../../crates/kiana-ai/src/http/fetch.rs) 进入宿主的 `fetch`。`HttpClient` 返回状态、响应头和有界字节流，SSE 解析继续使用原生版本的适配器。读取超时、整条请求的截止时间和调用方取消都能终止网络请求。主机传来的错误不拷贝请求 URL 的路径、查询参数或密钥。WebSocket 握手通过 [WebSocketTransport](../../crates/kiana-ai/src/http/socket.rs) 建立，当前模型 WebSocket 适配器只在原生端启用。
+
+原生端用 Tokio 驱动网络、计时器和后台任务。Worker 用宿主事件循环、定时器和显式传入的配置。`kiana-session-core` 在两端提供消息、迁移和会话投影。会话文件、进程内代理、浏览器登录回调和 OTLP 网络导出器仅在原生端装配。这样 Worker 可以用自己的存储和账号提供方，无法通过这些模块访问项目目录或运行命令。复现方法见[可移植性验证](12-validation.md#验证-wasm-核心库)。
+
 ## 所有权规则
 
 - `kiana-agent-core` 拥有 Agent loop，不拥有磁盘会话格式或 UI 布局。

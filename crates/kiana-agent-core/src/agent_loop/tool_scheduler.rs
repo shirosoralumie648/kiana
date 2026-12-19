@@ -304,6 +304,11 @@ pub(super) async fn wait_or_cancel_with_grace<F: Future>(
     tokio::pin!(future);
     match wait_or_cancel(future.as_mut(), signal).await {
         Some(result) => Some(result),
+        #[cfg(target_arch = "wasm32")]
+        None => kiana_ai::web::timeout(CANCELLATION_GRACE, future)
+            .await
+            .ok(),
+        #[cfg(not(target_arch = "wasm32"))]
         None => tokio::time::timeout(CANCELLATION_GRACE, future).await.ok(),
     }
 }

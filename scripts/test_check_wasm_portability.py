@@ -1,6 +1,8 @@
 """Exercise the WASM portability guard through its command-line interface."""
 
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import sys
@@ -59,6 +61,20 @@ class CheckWasmPortabilityTests(unittest.TestCase):
         rows = {row["name"]: row for row in report["crates"]}
         self.assertCountEqual([row["name"] for row in report["crates"]], CORE_CRATES)
         return report, rows
+
+    @unittest.skipIf(os.name == "nt", "uses an executable shell fixture")
+    def test_actual_check_failure_blocks_even_when_manifests_are_clean(self):
+        cargo = self.root / "cargo"
+        cargo.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nexit 27\n", encoding="utf-8")
+        cargo.chmod(0o755)
+        with patch.dict(os.environ, PATH=str(self.root)):
+            report, _ = self.report("--compile", expected_status=1)
+        args = (self.root / "args").read_text().splitlines()
+        self.assertEqual(args[:4], ["check", "--locked", "--target", "wasm32-unknown-unknown"])
+        self.assertEqual(args[4::2], ["-p"] * len(args[5::2]))
+        self.assertTrue({"kiana-ai", "kiana-agent-core", "kiana-session-core", "kiana-protocol"} <= set(args))
+        self.assertFalse(report["compile"]["ok"])
+        self.assertIn("exit 27", report["errors"][0])
 
     def test_portable_workspace_passes_in_strict_mode(self):
         output = self.run_guard("--strict-all")

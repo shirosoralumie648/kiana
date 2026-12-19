@@ -46,8 +46,12 @@ type DynamicModels = Arc<Mutex<Option<Vec<Model>>>>;
 use async_trait::async_trait;
 
 use crate::api::kiana_messages::kiana_messages_api;
-use crate::auth::helpers::{LazyOAuthInput, env_api_key_auth, lazy_oauth};
+use crate::auth::helpers::env_api_key_auth;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::auth::helpers::{LazyOAuthInput, lazy_oauth};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::RadiusOAuthOptions;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::load::load_radius_oauth;
 use crate::auth::types::{AuthError, Credential, ProviderAuth};
 use crate::error::{AiError, AiErrorKind};
@@ -86,8 +90,8 @@ pub struct RadiusProviderOptions {
 /// 返回 Unix 毫秒时间戳，用于 `ModelsStoreEntry.checked_at`；系统时钟早于 epoch 时
 /// 返回 0（不 panic）。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
@@ -350,7 +354,9 @@ pub fn radius_provider(options: RadiusProviderOptions) -> Arc<dyn Provider> {
         };
     // `lazy_oauth` 的加载闭包要求 `'static`，因此把 name/gateway 克隆进闭包；之后的
     // 刷新只读 `self.gateway`，两者在构造时已经一致。
+    #[cfg(not(target_arch = "wasm32"))]
     let oauth_name = name.clone();
+    #[cfg(not(target_arch = "wasm32"))]
     let oauth_gateway = gateway.clone();
     Arc::new(RadiusProvider {
         id,
@@ -358,6 +364,9 @@ pub fn radius_provider(options: RadiusProviderOptions) -> Arc<dyn Provider> {
         gateway,
         auth: ProviderAuth {
             api_key: Some(env_api_key_auth("Radius API key", &["RADIUS_API_KEY"])),
+            #[cfg(target_arch = "wasm32")]
+            oauth: None,
+            #[cfg(not(target_arch = "wasm32"))]
             oauth: Some(lazy_oauth(LazyOAuthInput {
                 name: oauth_name.clone(),
                 is_subscription: None,

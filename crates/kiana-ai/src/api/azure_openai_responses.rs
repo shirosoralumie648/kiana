@@ -78,13 +78,15 @@ use crate::api::azure_openai_config::{
 use crate::api::constrained_sampling::create_grammar_tool_input_properties;
 use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
 use crate::api::openai_prompt_cache::clamp_openai_prompt_cache_key;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::api::openai_responses_shared::default_http_client;
 use crate::api::openai_responses_shared::{
     ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, HeaderTable,
     OpenAIResponsesStreamOptions, RequestFailure, build_url, convert_responses_messages,
-    convert_responses_tools, default_http_client, ensure_response_body, format_thrown_error,
-    get_responses_tool_support, header_list, js_string, merge_plain_headers,
-    merge_provider_headers, now_ms, process_responses_stream, provider_event_stream,
-    provider_response, request_with_retry, set_header, truthy,
+    convert_responses_tools, ensure_response_body, format_thrown_error, get_responses_tool_support,
+    header_list, js_string, merge_plain_headers, merge_provider_headers, now_ms,
+    process_responses_stream, provider_event_stream, provider_response, request_with_retry,
+    set_header, truthy,
 };
 use crate::api::simple_options::resolve_sampling_params;
 use crate::api::upstream_gateway::unsupported_adapter_error;
@@ -535,6 +537,15 @@ fn azure_url(base_url: &str, api_version: &str) -> Result<String, AiError> {
 /// `options.fetch` 时使用一个不跟随重定向的 reqwest client（其余装配与
 /// `ReqwestHttpClient::new` 相同：关闭内建解压、rustls、系统代理）。调用方注入了
 /// `options.fetch` 时无法改写其策略——与 TS 里自定义 `fetch` 实现自行决定重定向行为一致。
+#[cfg(target_arch = "wasm32")]
+fn azure_http_client(options: &StreamOptions) -> crate::http::SharedHttpClient {
+    options
+        .fetch
+        .clone()
+        .unwrap_or_else(|| crate::http::reqwest_client::FetchClient::no_redirects().shared())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn azure_http_client(options: &StreamOptions) -> crate::http::SharedHttpClient {
     if let Some(fetch) = &options.fetch {
         // 注入的 client 完全接管传输；重定向策略由调用方负责（与 TS 自定义 fetch 一致）。

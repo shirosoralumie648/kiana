@@ -39,7 +39,7 @@
 //!   两个整数，没有需要修复的跨字段不变量。
 
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// `MAX_UUID_V7_TIMESTAMP = 0xffffffffffff`（48 位）。
 ///

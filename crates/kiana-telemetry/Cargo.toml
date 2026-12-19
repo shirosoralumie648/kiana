@@ -8,19 +8,27 @@ publish = false
 description = "对应 packages/telemetry：TelemetryContext/Span/Metrics/Store/Propagation 契约与内存实现。"
 
 [dependencies]
+web-time = { workspace = true }
+url = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 indexmap = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true }
 kiana-json = { workspace = true }
 uuid = { workspace = true }
+regex = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true }
 # OTLP/HTTP 导出（traces/logs/metrics）。reqwest 在根 workspace 已固定版本与 feature；
 # 本 crate 只用到普通 HTTP 与 h2c（gRPC prior knowledge），不引入 tonic/prost。
 reqwest = { workspace = true }
 http-body-util = { workspace = true }
-regex = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time", "io-util"] }
+uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 insta = { workspace = true }

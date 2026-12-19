@@ -25,20 +25,22 @@ use crate::w3c::TraceId;
 
 use super::settings::OtlpSignal;
 use super::types::{
-    AggregationTemporality, AnyValue, ArrayValue, Event as OtlpEvent, ExportLogsServiceRequest,
-    ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge, Histogram as OtlpHistogram,
-    HistogramDataPoint, InstrumentationScope, KeyValue, KvlistValue, Link, LogRecord, Metric,
-    NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs,
-    ScopeMetrics, ScopeSpans, SeverityNumber, Span, SpanKind, Status, StatusCode,
+    AggregationTemporality, AnyValue, ArrayValue, Event as OtlpEvent, ExportMetricsServiceRequest,
+    ExportTraceServiceRequest, Gauge, Histogram as OtlpHistogram, HistogramDataPoint,
+    InstrumentationScope, KeyValue, KvlistValue, Link, LogRecord, Metric, NumberDataPoint,
+    Resource, ResourceMetrics, ResourceSpans, ScopeMetrics, ScopeSpans, SeverityNumber, Span,
+    SpanKind, Status, StatusCode,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use super::types::{ExportLogsServiceRequest, ResourceLogs, ScopeLogs};
 
 /// SDK scope 名。
 pub const INSTRUMENTATION_SCOPE: &str = "kiana-telemetry";
 
 /// 当前 UNIX 纳秒（无法表示时返回 0）。
 pub fn now_unix_nanos() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
         .unwrap_or(0)
 }
@@ -434,6 +436,7 @@ pub(super) fn metrics_request_with_resource(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn logs_request(resource: Resource, logs: &[LogRecord]) -> ExportLogsServiceRequest {
     ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {

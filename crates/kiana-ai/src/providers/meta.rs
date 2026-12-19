@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use crate::api::openai_responses::openai_responses_api;
 use crate::auth::helpers::env_api_key_auth;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::helpers::{LazyOAuthInput, lazy_oauth};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::load::load_meta_oauth;
 use crate::auth::types::ProviderAuth;
 use crate::models::{CreateProviderOptions, Provider, create_provider};
@@ -28,6 +30,9 @@ pub fn meta_provider() -> Arc<dyn Provider> {
         base_url: Some("https://api.meta.ai/v1".into()),
         auth: ProviderAuth {
             api_key: Some(env_api_key_auth("Meta Model API key", &["META_API_KEY"])),
+            #[cfg(target_arch = "wasm32")]
+            oauth: None,
+            #[cfg(not(target_arch = "wasm32"))]
             oauth: Some(lazy_oauth(LazyOAuthInput {
                 name: "Meta (Muse subscription)".into(),
                 is_subscription: Some(true),

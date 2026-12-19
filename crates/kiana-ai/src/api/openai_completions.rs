@@ -60,7 +60,7 @@ use std::collections::HashMap;
 
 use futures::StreamExt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;

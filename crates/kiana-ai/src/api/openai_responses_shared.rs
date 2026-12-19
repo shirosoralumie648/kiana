@@ -647,8 +647,8 @@ async fn execute_request(
             .take()
             .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
         let url = request.url.clone();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        match tokio::time::timeout_at(deadline, client.execute(request, signal)).await {
+        let deadline = crate::timers::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        match crate::timers::timeout_at(deadline, client.execute(request, signal)).await {
             Ok(result) => result,
             Err(_) => Err(HttpError::transport(
                 crate::http::TransportErrorKind::Timeout,
@@ -2994,8 +2994,8 @@ fn encode_query_component(text: &str) -> String {
 
 /// `Date.now()` 的毫秒时间戳。
 pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 

@@ -108,22 +108,33 @@
 
 // --- 子模块 ---
 pub mod cache_stats;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod compaction;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod compaction_support;
 pub mod cost_summary;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod export;
 pub mod index;
 pub mod messages;
 pub mod nested_tool_calls;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod recovery;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session_cwd;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session_export;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session_maintenance;
 pub mod session_manager;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session_retention;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session_writer_lease;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod stats;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod stats_cache;
 pub mod usage_summary;
 pub mod usage_totals;

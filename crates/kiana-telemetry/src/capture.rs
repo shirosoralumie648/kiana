@@ -81,6 +81,7 @@ impl ContentCapture {
         self.filter_attributes_for_export(attributes, false);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn max_chars(self) -> usize {
         self.max_chars
     }

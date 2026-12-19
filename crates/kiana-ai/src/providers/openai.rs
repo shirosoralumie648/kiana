@@ -21,7 +21,10 @@ use indexmap::IndexMap;
 
 use crate::api::openai_decisions::openai_decisions_api;
 use crate::api::openai_responses::openai_responses_api;
-use crate::auth::helpers::{LazyOAuthInput, env_api_key_auth, lazy_oauth};
+use crate::auth::helpers::env_api_key_auth;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::auth::helpers::{LazyOAuthInput, lazy_oauth};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::load::load_openai_chatgpt_oauth;
 use crate::auth::types::{Credential, ProviderAuth};
 use crate::models::{CreateProviderOptions, Provider, create_provider, is_model_type};
@@ -46,6 +49,9 @@ pub fn openai_provider() -> Arc<dyn Provider> {
         base_url: Some("https://api.openai.com/v1".into()),
         auth: ProviderAuth {
             api_key: Some(env_api_key_auth("OpenAI API key", &["OPENAI_API_KEY"])),
+            #[cfg(target_arch = "wasm32")]
+            oauth: None,
+            #[cfg(not(target_arch = "wasm32"))]
             oauth: Some(lazy_oauth(LazyOAuthInput {
                 name: "OpenAI (ChatGPT subscription)".into(),
                 is_subscription: Some(true),

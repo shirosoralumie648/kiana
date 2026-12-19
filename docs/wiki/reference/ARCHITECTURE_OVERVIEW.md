@@ -52,8 +52,8 @@ L9   kiana-extensions  扩展运行时与内建扩展
 L8   kiana-tools
 L7   kiana-desktop-core  kiana-ext-api
 L6   kiana-config
-L5   kiana-policy  kiana-session-core  kiana-tui
-L4   kiana-core
+L5   kiana-policy  kiana-tui
+L4   kiana-core  kiana-session-core
 L3   kiana-agent-core
 L2   kiana-ai  kiana-memory  kiana-sdk
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry

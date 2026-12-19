@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Audit the seven portable core crates for native OS dependencies."""
+"""Audit portable core dependencies and optionally compile for the Worker target."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 if __package__:
@@ -23,6 +25,7 @@ CORE_CRATES = (
     "kiana-protocol",
     "kiana-sdk",
 )
+COMPILE_CRATES = ("kiana-protocol", "kiana-ai", "kiana-agent-core", "kiana-session-core")
 NATIVE_OS_DEPENDENCIES = frozenset({
     "crossterm",
     "keyring",
@@ -107,6 +110,24 @@ def print_report(report: dict) -> None:
     print(f"WASM portability checks: {outcome} ({mode})")
 
 
+def compile_core(root: Path, report: dict) -> None:
+    command = ["cargo", "check", "--locked", "--target", "wasm32-unknown-unknown"]
+    for crate in COMPILE_CRATES:
+        command.extend(["-p", crate])
+    report["compile"] = {"command": command, "ok": False}
+    try:
+        # Leave stdout free for the machine-readable audit.
+        result = subprocess.run(command, cwd=root, stdout=sys.stderr, check=False)
+    except OSError as error:
+        report["errors"].append(f"could not run cargo check: {error}")
+    else:
+        if result.returncode == 0:
+            report["compile"]["ok"] = True
+            return
+        report["errors"].append(f"wasm32 cargo check failed (exit {result.returncode})")
+    report["ok"] = False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="workspace root")
@@ -114,8 +135,11 @@ def main() -> int:
     parser.add_argument(
         "--strict-all", action="store_true", help="enforce the check for all seven crates"
     )
+    parser.add_argument("--compile", action="store_true", help="compile the actual wasm32 dependency graph")
     args = parser.parse_args()
     report = audit(args.root.resolve(), args.strict_all)
+    if args.compile and report["ok"]:
+        compile_core(args.root.resolve(), report)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

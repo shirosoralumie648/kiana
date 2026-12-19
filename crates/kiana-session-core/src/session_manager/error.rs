@@ -1,6 +1,11 @@
 //! Session file, listing, and cancellation errors with compatibility formatting.
 
+#[cfg(not(target_arch = "wasm32"))]
 use kiana_ai::utils::abort::AbortScope;
+#[cfg(not(target_arch = "wasm32"))]
+use kiana_core::config::APP_NAME;
+#[cfg(target_arch = "wasm32")]
+const APP_NAME: &str = "kiana";
 
 use super::MAX_SESSION_HEADER_SCAN_BYTES;
 
@@ -71,7 +76,7 @@ impl std::fmt::Display for SessionManagerError {
             SessionManagerError::InvalidSessionFile { path } => write!(
                 f,
                 "Session file is not a valid {} session: {path}",
-                kiana_core::config::APP_NAME
+                APP_NAME
             ),
             SessionManagerError::ForkEmptyOrInvalid { path } => {
                 write!(
@@ -126,6 +131,7 @@ impl From<std::io::Error> for SessionManagerError {
 
 /// `io::Error` → Node/libuv 的 `(CODE, description)`。只覆盖 Node fs 异常在 CLI 里会出现的
 /// errno；不认识的错误退回 Rust 的错误种类。
+#[cfg(not(target_arch = "wasm32"))]
 fn node_error_parts(error: &std::io::Error) -> (&'static str, &'static str) {
     #[cfg(unix)]
     if let Some(raw) = error.raw_os_error() {
@@ -165,6 +171,7 @@ fn node_error_parts(error: &std::io::Error) -> (&'static str, &'static str) {
 /// TS 的 `SessionManager` 直接把 fs 异常抛给 CLI，CLI 打印 `Error: <message>`；Rust 的
 /// `io::Error` Display 只有 `Permission denied (os error 13)`，因此在这里补齐
 /// `<code>: <description>, <syscall> '<path>'`。
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn node_fs_error(
     error: std::io::Error,
     syscall: &str,
@@ -209,6 +216,7 @@ impl std::fmt::Display for SessionListError {
 impl std::error::Error for SessionListError {}
 
 /// `signal.throwIfAborted()`。
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn throw_if_aborted(signal: Option<&AbortScope>) -> Result<(), SessionListError> {
     match signal {
         Some(signal) if signal.is_aborted() => {

@@ -27,8 +27,11 @@
 pub use crate::cache_stats::*;
 pub use crate::messages::*;
 pub use crate::nested_tool_calls::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::recovery::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::session_cwd::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::session_export::*;
 pub use crate::session_manager::*;
 pub use crate::usage_totals::*;

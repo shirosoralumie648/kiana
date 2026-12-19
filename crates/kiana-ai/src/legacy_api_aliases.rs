@@ -52,6 +52,7 @@ static GOOGLE_VERTEX_STREAMS: LazyLock<Arc<dyn ProviderStreams>> =
     LazyLock::new(crate::api::google_vertex::google_vertex_api);
 static MISTRAL_CONVERSATIONS_STREAMS: LazyLock<Arc<dyn ProviderStreams>> =
     LazyLock::new(crate::api::mistral_conversations::mistral_conversations_api);
+#[cfg(not(target_arch = "wasm32"))]
 static OPENAI_CODEX_RESPONSES_STREAMS: LazyLock<Arc<dyn ProviderStreams>> =
     LazyLock::new(crate::api::openai_codex_responses::openai_codex_responses_api);
 static OPENAI_COMPLETIONS_STREAMS: LazyLock<Arc<dyn ProviderStreams>> =
@@ -173,6 +174,7 @@ pub fn stream_simple_mistral(
 /// `streamOpenAICodexResponses`。
 ///
 /// @deprecated 用 `openAICodexResponsesApi().stream`。
+#[cfg(not(target_arch = "wasm32"))]
 pub fn stream_openai_codex_responses(
     model: &Model,
     context: &TranscriptContext,
@@ -184,6 +186,7 @@ pub fn stream_openai_codex_responses(
 /// `streamSimpleOpenAICodexResponses`。
 ///
 /// @deprecated 用 `openAICodexResponsesApi().streamSimple`。
+#[cfg(not(target_arch = "wasm32"))]
 pub fn stream_simple_openai_codex_responses(
     model: &Model,
     context: &TranscriptContext,

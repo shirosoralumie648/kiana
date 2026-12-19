@@ -179,8 +179,8 @@ pub fn assert_classifier_input_supported(
 /// 返回 Unix 纪元以来的毫秒数。系统时钟早于 1970-01-01 时返回 0（`map_or(0, ...)`），
 /// 不 panic、也不会产生负数——使用本函数的错误结果 `timestamp` 因此始终非负。
 fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 

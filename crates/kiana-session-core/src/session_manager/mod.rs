@@ -63,29 +63,41 @@
 //! 常量与错误 → 条目结构体（`SessionEntry` / `FileEntry`）→ 解析与迁移 →
 //! `SessionManager` 的构造/追加/投影/树遍历 → 会话发现（`list*`）。
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(not(target_arch = "wasm32"))]
 mod discovery;
+#[cfg(not(target_arch = "wasm32"))]
 mod doctor;
 mod entry;
 mod entry_ids;
 mod entry_types;
 mod error;
+#[cfg(not(target_arch = "wasm32"))]
 mod file_backup;
 mod js;
+#[cfg(not(target_arch = "wasm32"))]
 mod jsonl;
+#[cfg(not(target_arch = "wasm32"))]
 mod listing;
+#[cfg(not(target_arch = "wasm32"))]
 mod listing_info;
+#[cfg(not(target_arch = "wasm32"))]
 mod manager;
 mod migration;
+#[cfg(not(target_arch = "wasm32"))]
 mod paths;
 mod projection;
 mod projection_messages;
+#[cfg(not(target_arch = "wasm32"))]
 mod stored_entry;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use discovery::{
     find_most_recent_session, get_default_session_dir, get_default_session_dir_path,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use doctor::{
     SessionDoctorReport, SessionFileDiagnosis, SessionFileHealth, SessionRepairOutcome,
     SessionRepairStrategy, diagnose_session_dir, diagnose_session_file, repair_session_file,
@@ -101,15 +113,23 @@ pub use entry_types::{
     UsageEntryType,
 };
 pub use error::{SessionListError, SessionManagerError};
+#[cfg(not(target_arch = "wasm32"))]
 use error::{node_fs_error, throw_if_aborted};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use js::js_trim;
 pub(crate) use js::{
-    js_date_constructor_time, js_to_string, js_trim, js_truthy, json_object_from_value,
-    json_stringify_js, to_serde_map,
+    js_date_constructor_time, js_to_string, js_truthy, json_object_from_value, json_stringify_js,
+    to_serde_map,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use jsonl::{load_entries_from_file, parse_session_entries};
+#[cfg(not(target_arch = "wasm32"))]
 pub use listing::SessionListProgress;
+#[cfg(not(target_arch = "wasm32"))]
 pub use listing_info::SessionInfo;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use manager::{AppendTransactionMarker, LeafPointer};
+#[cfg(not(target_arch = "wasm32"))]
 pub use manager::{ReadonlySessionManager, SessionManager};
 pub use migration::migrate_session_entries;
 pub(crate) use projection::json_field_string;
@@ -147,20 +167,28 @@ pub const SESSION_ENTRY_TYPES: &[&str] = &[
     "session_info",
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 const SESSION_READ_BUFFER_SIZE: usize = 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const SESSION_HEADER_READ_BUFFER_SIZE: usize = 4096;
 /// 同步头部扫描的上限（允许 cwd 与自定义元数据很大）。
 ///
 /// TS: `session-manager.ts#MAX_SESSION_HEADER_SCAN_BYTES`
 pub const MAX_SESSION_HEADER_SCAN_BYTES: usize = 1024 * 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_SESSION_INFO_LOADS: usize = 10;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_SESSION_DISCOVERY_LOADS: usize = 64;
 /// 迁移备份保留数量：新建备份后只保留最近这么多个 `.bak-*` 文件，更旧的删除。
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_SESSION_FILE_BACKUPS: usize = 5;
 /// 原子写盘用的临时文件序号（同一进程内避免并发创建同名临时文件）。
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_SESSION_TEMP_FILE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 const CURRENT_SESSION_LIST_PUBLISH_INTERVAL: u64 = 10;
+#[cfg(not(target_arch = "wasm32"))]
 const ALL_SESSION_LIST_PUBLISH_INTERVAL: u64 = 100;
 
 /// 会话列表调用的测试探针（**test hook, not public API**）。

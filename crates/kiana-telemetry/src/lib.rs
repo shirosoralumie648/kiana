@@ -124,6 +124,7 @@ pub use noop::{
 // 会话指标名与低基数标签（`names`）以及 OTLP 导出 / W3C trace context。
 pub use capture::{CAPTURE_MESSAGE_CONTENT_ENV, ContentCapture};
 pub use names as metric_names;
+#[cfg(not(target_arch = "wasm32"))]
 pub use otel::{ExportOutcome, OtlpConfig, OtlpError, OtlpExporter, OtlpProtocol, log_record};
 pub use w3c::{
     AlwaysOff, AlwaysOn, ParentBased, Sampler, SpanId, TRACE_FLAG_SAMPLED, TRACEPARENT,

@@ -79,7 +79,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use web_time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -1960,7 +1960,7 @@ async fn schedule_chunk(chunk: &str, tokens_per_second: Option<f64>) {
             let delay = Duration::try_from_secs_f64(delay_ms / 1000.0)
                 .unwrap_or(MAX_DELAY)
                 .min(MAX_DELAY);
-            tokio::time::sleep(delay).await;
+            crate::timers::sleep(delay).await;
         }
         _ => tokio::task::yield_now().await,
     }

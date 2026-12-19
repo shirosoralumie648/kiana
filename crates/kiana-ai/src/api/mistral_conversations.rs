@@ -666,7 +666,7 @@ async fn request_mistral_stream(
     let execute = client.execute(request, Some(&header_token));
     let response = tokio::select! {
         result = execute => result,
-        _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
+        _ = crate::timers::sleep(std::time::Duration::from_millis(timeout_ms)) => {
             header_token.cancel();
             let diagnosis = crate::http::HttpError::transport(
                 crate::http::TransportErrorKind::Timeout,
@@ -2028,8 +2028,8 @@ pub fn map_chat_stop_reason(reason: &str) -> (StopReason, Option<String>) {
 }
 
 fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }

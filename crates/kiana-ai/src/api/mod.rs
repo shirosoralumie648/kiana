@@ -75,6 +75,7 @@ pub mod kiana_messages;
 pub mod lazy;
 pub mod llama_cpp_classify;
 pub mod mistral_conversations;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod openai_codex_responses;
 pub mod openai_completions;
 pub mod openai_decisions;

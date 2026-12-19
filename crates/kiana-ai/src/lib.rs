@@ -123,6 +123,16 @@ pub mod error;
 pub mod event_stream;
 /// provider `fetch` 注入点（TS 的 `FetchFunction`）；默认实现见 `http::reqwest_client`。
 pub mod http;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use tokio::spawn;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use tokio::time as timers;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web as timers;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::spawn;
 /// `types.ts`：跨 crate 共享的消息/模型/流事件契约。
 pub mod types;
 
@@ -132,8 +142,10 @@ pub mod auth;
 pub use auth::oauth_compat;
 pub mod bedrock_provider;
 /// `bun-oauth.ts`：静态 OAuth 流登记的显式初始化点。
+#[cfg(not(target_arch = "wasm32"))]
 pub mod bun_oauth;
 pub mod cache_engineering;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
 pub mod compat;
 pub mod env_api_keys;

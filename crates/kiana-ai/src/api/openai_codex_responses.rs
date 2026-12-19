@@ -2117,8 +2117,7 @@ impl Utf8StreamDecoder {
 // 用完即放），因此不存在锁序问题。缓存按 `(sessionId, accountId)` 隔离，不同账号不会
 // 复用到彼此的连接。
 
-type WsSocket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsSocket = <crate::http::NativeWebSocket as crate::http::WebSocketTransport>::Socket;
 
 /// `OpenAICodexWebSocketDebugStats`。
 ///
@@ -2440,41 +2439,30 @@ async fn connect_websocket(
     signal: Option<&tokio_util::sync::CancellationToken>,
     connect_timeout_ms: Option<u64>,
 ) -> Result<WsSocket, AiError> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let mut request = url
-        .into_client_request()
-        .map_err(|error| AiError::new(AiErrorKind::Transport, error.to_string()))?;
-    for (name, value) in headers {
-        if let (Ok(name), Ok(value)) = (
-            tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()),
-            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(value),
-        ) {
-            request.headers_mut().insert(name, value);
-        }
-    }
+    use crate::http::{NativeWebSocket, WebSocketTransport};
     let connect_timeout_ms = connect_timeout_ms.unwrap_or(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS);
     // TS 的 `connectWebSocket` 用 `setTimeout` 包住整个「构造 socket → open 事件」窗口；
     // 超时必须**覆盖握手本身**（`connect_async` 未完成时也要能触发），因此这里把 deadline
     // 施加在 future 上，而不是等它 resolve 之后再套一层（那样永远立即成功）。
     let deadline =
         (connect_timeout_ms > 0).then(|| std::time::Duration::from_millis(connect_timeout_ms));
-    let connect = tokio_tungstenite::connect_async(request);
-    let result = match signal {
+    let connect = NativeWebSocket.connect(url, headers);
+    match signal {
         Some(token) => match deadline {
             Some(deadline) => {
                 tokio::select! {
                     biased;
-                    _ = token.cancelled() => return Err(AiError::aborted("Request was aborted")),
+                    _ = token.cancelled() => Err(AiError::aborted("Request was aborted")),
                     result = tokio::time::timeout(deadline, connect) => match result {
                         Ok(result) => result,
-                        Err(_) => return Err(connect_timeout_error(connect_timeout_ms)),
+                        Err(_) => Err(connect_timeout_error(connect_timeout_ms)),
                     },
                 }
             }
             None => {
                 tokio::select! {
                     biased;
-                    _ = token.cancelled() => return Err(AiError::aborted("Request was aborted")),
+                    _ = token.cancelled() => Err(AiError::aborted("Request was aborted")),
                     result = connect => result,
                 }
             }
@@ -2482,14 +2470,10 @@ async fn connect_websocket(
         None => match deadline {
             Some(deadline) => match tokio::time::timeout(deadline, connect).await {
                 Ok(result) => result,
-                Err(_) => return Err(connect_timeout_error(connect_timeout_ms)),
+                Err(_) => Err(connect_timeout_error(connect_timeout_ms)),
             },
             None => connect.await,
         },
-    };
-    match result {
-        Ok((socket, _response)) => Ok(socket),
-        Err(error) => Err(AiError::new(AiErrorKind::Transport, error.to_string())),
     }
 }
 

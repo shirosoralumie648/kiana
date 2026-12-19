@@ -64,7 +64,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 use kiana_telemetry::TelemetrySpan;
 use tokio::sync::oneshot;
@@ -400,7 +400,7 @@ impl AssistantMessageEventStream {
     /// 等待新事件）把事件送进 mpsc；因此事件不丢不重，`end()` 让迭代结束、通道随之关闭
     /// （转发任务自己持有唯一的 `Sender`，任务结束时丢弃它）。
     ///
-    /// 仅在 Tokio 运行时内可用（否则返回 `None`）；第二次调用返回 `None`。
+    /// 仅在宿主事件循环或 Tokio 运行时内可用（否则返回 `None`）；第二次调用返回 `None`。
     ///
     /// 接收端被提前 drop 时，转发任务不会立即察觉，事件去向取决于它停在哪种等待上：
     /// - 停在 `recv()` 等新事件时，下一次 `push` 会把事件直接交给它的 oneshot（不进入
@@ -413,19 +413,20 @@ impl AssistantMessageEventStream {
     /// 也就是说“没有消费者”不等于“事件都安全地堆在队列里”：已被 `recv()` 取走的那一条会
     /// 随 `send()` 失败一起消失。
     pub fn take_receiver(&self) -> Option<tokio::sync::mpsc::Receiver<AssistantMessageEvent>> {
-        let handle = tokio::runtime::Handle::try_current().ok()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        tokio::runtime::Handle::try_current().ok()?;
         if self.shared.forward_taken.swap(true, Ordering::SeqCst) {
             return None;
         }
         let (tx, rx) = tokio::sync::mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let stream = self.clone();
-        handle.spawn(async move {
+        drop(crate::spawn(async move {
             while let Some(event) = stream.recv().await {
                 if tx.send(event).await.is_err() {
                     break;
                 }
             }
-        });
+        }));
         Some(rx)
     }
 
@@ -505,7 +506,7 @@ fn next_waiter_id() -> u64 {
 // 系统时钟早于 Unix epoch（理论情况）时返回 0，避免负的 `startedAt` 让后续时间戳比较
 // 出现反直觉结果；正常时钟下就是 Unix 毫秒。
 fn now_unix_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use web_time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

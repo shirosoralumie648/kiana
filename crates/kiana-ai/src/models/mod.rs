@@ -79,6 +79,7 @@
 pub mod cost;
 pub mod generated;
 pub mod provider;
+mod refresh_tasks;
 pub mod store;
 pub mod thinking;
 
@@ -740,8 +741,8 @@ pub fn merge_headers(
 
 /// `Date.now()`。
 fn now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0.0, |duration| duration.as_millis() as f64)
 }
 
@@ -1083,14 +1084,16 @@ async fn run_provider_refresh_phase(
         // TS 的 `publish()` 是立即执行的 async IIFE：即使 provider 丢弃返回的 promise，
         // 持久化与内存更新也会跑完。Rust 的 future 只在被轮询时执行，因此在有 runtime 时
         // 立刻 spawn 出去，返回一个仅等待结果的 future（调用方 drop 它也不会取消发布）。
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if tokio::runtime::Handle::try_current().is_err() {
             return operation;
         };
-        let joined = handle.spawn(operation);
+        let joined = crate::spawn(operation);
         Box::pin(async move {
             match joined.await {
                 Ok(result) => result,
                 // 与 `race_with_abort_signal` 的约定一致：被放弃的任务 panic 原样传播。
+                #[cfg(not(target_arch = "wasm32"))]
                 Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
                 Err(_) => Err(AiError::new(
                     AiErrorKind::Other,
@@ -1284,7 +1287,7 @@ async fn refresh_models(
         let combined = combine_abort_signals(&[Some(caller_signal), Some((*controller).clone())])
             .signal
             .expect("two abort signals always combine");
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::spawn(async move {
             let operation = {
                 let state = Arc::clone(&state);
                 let provider = Arc::clone(&provider);
@@ -1374,28 +1377,8 @@ async fn refresh_models(
         }));
     }
 
-    // 第 4 步：等待全部任务。调用方 signal 中止时 `race_with_abort_signal` 返回中止错误，
-    // 这里不把它当成失败（各任务会自行收敛并清理 controller），而是继续返回部分结果。
-    let all = futures::future::join_all(tasks);
-    match race_with_abort_signal(all, &caller_signal).await {
-        Ok(joined) => {
-            for result in joined {
-                if let Err(error) = result
-                    && error.is_panic()
-                {
-                    // provider 代码 panic 属于实现 bug，按 TS 的未处理 rejection 原样传播。
-                    std::panic::resume_unwind(error.into_panic());
-                }
-            }
-        }
-        Err(error) => {
-            if !caller_signal.is_aborted() {
-                return Err(error);
-            }
-        }
-    }
+    refresh_tasks::wait(tasks, &caller_signal).await?;
 
-    // 第 5 步：交出错误快照与中止状态；`aborted` 取结束时刻的 signal 状态（而非进入时）。
     let errors = std::mem::take(&mut *errors.lock().unwrap_or_else(|e| e.into_inner()));
     Ok(ModelsRefreshResult {
         aborted: caller_signal.is_aborted(),
@@ -1810,8 +1793,8 @@ async fn stream_result(stream: AssistantMessageEventStream, model: &Model) -> As
                 AiErrorKind::Other,
                 "assistant message event stream ended without a result",
             ),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_millis() as i64),
         ),
     }

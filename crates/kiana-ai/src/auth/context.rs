@@ -98,7 +98,15 @@ impl AuthContext for DefaultProviderAuthContext {
         };
         // 用 `metadata` 而不是 `access`：只查询元数据，不要求目标可读/可写；成功（含目录、
         // 跟随符号链接后的目标）即存在，其余任何错误都落到 `false`。
-        tokio::fs::metadata(&resolved).await.is_ok()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            tokio::fs::metadata(&resolved).await.is_ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = resolved;
+            false
+        }
     }
 }
 

@@ -231,8 +231,8 @@ fn error_images(model: &Model, message: impl Into<String>) -> AssistantImages {
 
 /// `Date.now()`：Unix 毫秒；系统时钟早于 epoch 时退化为 0（只用于结果的时间戳字段）。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 

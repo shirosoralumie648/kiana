@@ -92,8 +92,8 @@ L0   kiana-json  kiana-sandbox
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
 L2   kiana-ai  kiana-memory  kiana-sdk
 L3   kiana-agent-core
-L4   kiana-core
-L5   kiana-policy  kiana-session-core  kiana-tui
+L4   kiana-core  kiana-session-core
+L5   kiana-policy  kiana-tui
 L6   kiana-config
 L7   kiana-desktop-core  kiana-ext-api
 L8   kiana-tools

@@ -41,9 +41,10 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::index::{
-    AttributeValue, MetricKind, SpanAttributes, TelemetryAttributeDefinition, TelemetryContext,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::index::{AttributeValue, MetricKind};
+use crate::index::{SpanAttributes, TelemetryAttributeDefinition, TelemetryContext};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::memory::RecordedTelemetryMeasurement;
 
 pub const TELEMETRY_DROPPED: &str = "kiana.telemetry.dropped";
@@ -57,6 +58,7 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) const ALL: [Self; 3] = [Self::QueueFull, Self::Cancelled, Self::ExportFailed];
 
     pub const fn as_str(self) -> &'static str {
@@ -68,6 +70,7 @@ impl DropReason {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dropped_measurement(
     signal: &str,
     reason: DropReason,

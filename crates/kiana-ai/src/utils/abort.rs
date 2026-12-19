@@ -373,7 +373,7 @@ where
 {
     // TS 里 operation 是一个**已经启动**的 promise；Rust 用 spawn 得到同样的生命期：
     // 放弃等待（drop JoinHandle）不会取消任务，任务继续跑完，其错误也不会冒泡。
-    let mut handle = tokio::spawn(operation);
+    let mut handle = crate::spawn(operation);
     // 先 spawn 再检查：即使已经中止也要让 operation 跑起来，只是不再等它。
     if scope.is_aborted() {
         return Err(abort_reason(scope).to_error());
@@ -381,18 +381,19 @@ where
     let token = scope.token();
     // `select!` 的取消分支与完成分支竞争；中止分支返回时 handle 被丢弃，任务继续运行。
     tokio::select! {
-        joined = &mut handle => match joined {
-            Ok(value) => Ok(value),
-            // 被放弃的 future panic：按原样向上传播，不吞掉 panic。
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            // 本函数从不 abort 该 handle，因此这里只可能来自运行时关闭导致的强制取消。
-            Err(_) => Err(AiError::new(
-                crate::error::AiErrorKind::Other,
-                "operation task was cancelled",
-            )),
-        },
-        _ = token.cancelled() => Err(abort_reason(scope).to_error()),
-    }
+            joined = &mut handle => match joined {
+                Ok(value) => Ok(value),
+                // 被放弃的 future panic：按原样向上传播，不吞掉 panic。
+                #[cfg(not(target_arch = "wasm32"))]
+    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                // 本函数从不 abort 该 handle，因此这里只可能来自运行时关闭导致的强制取消。
+                Err(_) => Err(AiError::new(
+                    crate::error::AiErrorKind::Other,
+                    "operation task was cancelled",
+                )),
+            },
+            _ = token.cancelled() => Err(abort_reason(scope).to_error()),
+        }
 }
 
 #[cfg(test)]

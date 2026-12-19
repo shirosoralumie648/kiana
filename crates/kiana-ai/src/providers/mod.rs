@@ -69,6 +69,7 @@ pub mod moonshotai;
 pub mod moonshotai_cn;
 pub mod nvidia;
 pub mod openai;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod openai_codex;
 pub mod openrouter;
 pub mod qwen_token_plan;

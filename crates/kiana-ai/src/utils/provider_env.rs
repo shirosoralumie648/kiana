@@ -33,6 +33,7 @@
 //! - 缓存的 `Mutex` 在一次 `get_or_insert_with`（内部含同步文件读取）期间保持持有；
 //!   锁被毒化时通过 `into_inner` 恢复，不会因此 panic。
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
 
 use crate::types::ProviderEnv;
@@ -48,13 +49,14 @@ pub fn scoped_provider_env(mut env: ProviderEnv) -> ProviderEnv {
 }
 
 pub(crate) fn allows_process_env(env: Option<&ProviderEnv>) -> bool {
-    !env.is_some_and(|env| env.contains_key(SCOPED_ENV_MARKER))
+    cfg!(not(target_arch = "wasm32")) && !env.is_some_and(|env| env.contains_key(SCOPED_ENV_MARKER))
 }
 
 /// 缓存：`None` 表示尚未读取；`Some(map)` 是 `/proc/self/environ` 的解析结果（可能为空）。
 ///
 /// 只在 `get_bun_sandbox_env_value` 里读写，且整段临界区都是同步代码（读文件 + 解析），
 /// 不含 `await`。一旦被写成 `Some(_)` 就再也不会被替换，所以运行期环境变化不会反映到这里。
+#[cfg(not(target_arch = "wasm32"))]
 static PROC_ENV_CACHE: Mutex<Option<ProviderEnv>> = Mutex::new(None);
 
 /// 读取 `/proc/self/environ`（按 `\0` 拆分，第一个 `=` 之前是键且必须非空）。
@@ -66,6 +68,7 @@ static PROC_ENV_CACHE: Mutex<Option<ProviderEnv>> = Mutex::new(None);
 ///
 /// 读文件失败（不存在、权限不足、非 Linux）时返回空表，调用方无法区分「读失败」与
 /// 「文件为空」——两者都表现为「这个键查不到」。
+#[cfg(not(target_arch = "wasm32"))]
 fn read_proc_env() -> ProviderEnv {
     let mut map = ProviderEnv::new();
     let Ok(data) = std::fs::read("/proc/self/environ") else {
@@ -88,6 +91,7 @@ fn read_proc_env() -> ProviderEnv {
 /// 判定「进程 env 是否为空」只看是否存在任意一项，因此只要进程里还有别的变量，本回退就
 /// 整体关闭——即使请求的键恰好不在进程环境里。回退表里的空字符串由调用方
 /// [`get_provider_env_value`] 过滤，本函数原样返回。
+#[cfg(not(target_arch = "wasm32"))]
 fn get_bun_sandbox_env_value(name: &str) -> Option<String> {
     // 进程 env 非空就不启用回退（与 TS 的 `Object.keys(process.env).length > 0` 一致）。
     if std::env::vars_os().next().is_some() {
@@ -117,15 +121,22 @@ pub fn get_provider_env_value(name: &str, env: Option<&ProviderEnv>) -> Option<S
     {
         return Some(value.clone());
     }
-    if !allows_process_env(env) {
-        return None;
-    }
-    if let Ok(value) = std::env::var(name)
-        && !value.is_empty()
+    #[cfg(target_arch = "wasm32")]
     {
-        return Some(value);
+        None
     }
-    get_bun_sandbox_env_value(name).filter(|value| !value.is_empty())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !allows_process_env(env) {
+            return None;
+        }
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            return Some(value);
+        }
+        get_bun_sandbox_env_value(name).filter(|value| !value.is_empty())
+    }
 }
 
 #[cfg(test)]

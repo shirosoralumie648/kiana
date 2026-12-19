@@ -36,8 +36,10 @@ pub mod context_report;
 pub mod identity;
 pub mod index;
 pub mod loop_guard;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod proxy;
 pub mod run_collector;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session_telemetry;
 pub mod stream_fn;
 pub mod wire_keys;
@@ -66,6 +68,7 @@ pub use run_collector::{
     ToolRecord, ToolStatus, ToolSummary, ToolToken, UsageTotals, aggregate_agent_run_coverage,
     aggregate_agent_run_summaries,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use session_telemetry::{
     ApiCallRecord, CompactionRecord, HookRunRecord, SessionSpan, SessionTelemetry, ToolCallRecord,
     TurnTracker,

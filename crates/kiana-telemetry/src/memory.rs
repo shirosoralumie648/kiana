@@ -83,7 +83,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,10 @@ use crate::metrics::{
 };
 use crate::noop::noop_telemetry_context;
 use crate::otel::settings::DEFAULT_MAX_QUEUED_PER_SIGNAL;
-use crate::otel::{LogRecord, OtlpExporter, OtlpSignal};
+use crate::otel::{LogRecord, OtlpSignal};
+
+mod limits;
+use limits::ExportLimits;
 
 mod span_lifecycle;
 use span_lifecycle::start_in_memory_span;
@@ -469,7 +472,7 @@ struct MemState {
     inactive_spans: BTreeSet<usize>,
     settled_spans: usize,
     logs: VecDeque<LogRecord>,
-    exporter: Option<Arc<OtlpExporter>>,
+    exporter: Option<Arc<dyn ExportLimits>>,
     /// 按记录顺序排列的原始测量（不聚合）。
     measurements: VecDeque<MeasurementRow>,
     /// 下一个 span 数字 id，从 1.0 开始按 1 递增。
@@ -479,7 +482,7 @@ struct MemState {
 }
 
 impl MemState {
-    fn admit(exporter: Option<&OtlpExporter>, signal: OtlpSignal, len: usize) -> bool {
+    fn admit(exporter: Option<&dyn ExportLimits>, signal: OtlpSignal, len: usize) -> bool {
         if let Some(exporter) = exporter {
             let config = exporter.signal_config(signal);
             if !config.enabled {
@@ -494,7 +497,7 @@ impl MemState {
     }
 
     fn buffer<T>(
-        exporter: Option<&OtlpExporter>,
+        exporter: Option<&dyn ExportLimits>,
         signal: OtlpSignal,
         queue: &mut VecDeque<T>,
         value: T,
@@ -773,7 +776,8 @@ impl InMemoryTelemetryContext {
 
     /// Apply queue limits to records staged by a session before each export tick.
     #[doc(hidden)]
-    pub fn bind_exporter(&self, exporter: Arc<OtlpExporter>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn bind_exporter(&self, exporter: Arc<crate::otel::OtlpExporter>) {
         self.inner.state().exporter = Some(exporter);
     }
 

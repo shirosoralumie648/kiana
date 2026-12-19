@@ -55,6 +55,7 @@ pub use crate::api::google_generative_ai::GoogleOptions;
 pub use crate::api::google_shared::{GoogleApiThinkingLevel, ResolvedGoogleThinkingLevel};
 pub use crate::api::google_vertex::GoogleVertexOptions;
 pub use crate::api::mistral_conversations::MistralOptions;
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::api::openai_codex_responses::{
     OpenAICodexResponsesOptions, OpenAICodexWebSocketDebugStats,
 };

@@ -187,7 +187,7 @@ async fn sleep_bedrock_retry(
     let delay = sdk_retry_delay_ms(retry_count, base, retry_after_ms);
     let wait = async {
         if delay > 0.0 {
-            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            crate::timers::sleep(Duration::from_millis(delay as u64)).await;
         }
     };
     let Some(signal) = signal else {
@@ -336,8 +336,8 @@ fn is_js_unsigned_decimal(value: &str) -> bool {
 
 /// 当前 Unix 时间戳（毫秒，f64）。用于 `retry-after` 日期比较；时钟异常时返回 0。
 fn js_now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as f64)
         .unwrap_or(0.0)
 }

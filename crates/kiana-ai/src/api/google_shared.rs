@@ -1536,7 +1536,8 @@ where
             message,
             ..attempt.error
         })?;
-        let delay = tokio::time::sleep(std::time::Duration::from_millis(delay_ms.max(0.0) as u64));
+        let delay =
+            crate::timers::sleep(std::time::Duration::from_millis(delay_ms.max(0.0) as u64));
         if let Some(signal) = options.signal.as_ref() {
             tokio::select! {
                 biased;
@@ -3678,8 +3679,8 @@ pub fn generate_tool_call_id(name: &str) -> String {
 
 /// `Date.now()`：Unix 毫秒时间戳；系统时钟早于 epoch 时返回 0（不 panic）。
 fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }

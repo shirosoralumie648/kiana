@@ -64,7 +64,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use indexmap::IndexMap;
@@ -1519,7 +1519,7 @@ async fn create_message_response(
                 _ = token.cancelled() => Err(HttpError::new(
                     crate::http::reqwest_client::ABORTED_MESSAGE,
                 )),
-                result = tokio::time::timeout(
+                result = crate::timers::timeout(
                     std::time::Duration::from_millis(timeout_ms),
                     send,
                 ) => match result {
@@ -1529,7 +1529,7 @@ async fn create_message_response(
             }
         }
         (Some(timeout_ms), None) => {
-            match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), send).await {
+            match crate::timers::timeout(std::time::Duration::from_millis(timeout_ms), send).await {
                 Ok(result) => result,
                 Err(_) => Err(timeout_error()),
             }

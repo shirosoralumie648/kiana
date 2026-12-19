@@ -293,8 +293,8 @@ fn array_index(key: &str) -> Option<u32> {
 /// 系统时钟早于 Unix epoch 时返回 0（`map_or(0, ...)`，不会 panic）；亚毫秒部分被
 /// `as_millis()` 舍弃，结果再从 `u128` 转成 `i64`。
 pub(crate) fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 

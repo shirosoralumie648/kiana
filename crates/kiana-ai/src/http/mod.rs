@@ -60,9 +60,18 @@ use crate::types::ProviderResponse;
 
 mod default_client;
 mod diagnostics;
+#[cfg_attr(target_arch = "wasm32", path = "fetch.rs")]
 pub mod reqwest_client;
+#[cfg(not(target_arch = "wasm32"))]
 mod reqwest_error;
+mod socket;
 mod token_cache;
+
+#[cfg(target_arch = "wasm32")]
+pub use reqwest_client::FetchClient;
+#[cfg(not(target_arch = "wasm32"))]
+pub use socket::NativeWebSocket;
+pub use socket::WebSocketTransport;
 
 pub use diagnostics::{HttpError, TransportErrorKind};
 pub use token_cache::ExpiringTokenCache;

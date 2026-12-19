@@ -2,7 +2,9 @@
 
 use super::entry::normalize_role_to_custom;
 use super::entry_ids::generate_id;
+#[cfg(not(target_arch = "wasm32"))]
 use super::js::js_version_number;
+#[cfg(not(target_arch = "wasm32"))]
 use super::stored_entry::StoredFileEntry;
 use super::{CURRENT_SESSION_VERSION, FileEntry, SessionEntry};
 
@@ -115,6 +117,7 @@ pub fn migrate_session_entries(entries: &mut [FileEntry]) {
 /// 逻辑与 [`migrate_v1_to_v2`] 相同；差别是 compaction 的 `firstKeptEntryIndex` 优先从
 /// `raw` 读取（TS 直接看 `JSON.parse` 结果），并且改 id/parentId/version 时同步更新 `raw`，
 /// 保证之后 `rewrite_file` 逐字回放的是迁移后的对象而不是旧内容。
+#[cfg(not(target_arch = "wasm32"))]
 fn migrate_stored_v1_to_v2(entries: &mut [StoredFileEntry]) {
     let mut prev_id: Option<String> = None;
     let len = entries.len();
@@ -147,6 +150,7 @@ fn migrate_stored_v1_to_v2(entries: &mut [StoredFileEntry]) {
 ///
 /// `migrate_hook_message_role` 同时改 `raw.message.role` 与 typed 消息，二者必须一致，
 /// 否则投影（走 typed）与重写（走 raw）会看到不同的 role。
+#[cfg(not(target_arch = "wasm32"))]
 fn migrate_stored_v2_to_v3(entries: &mut [StoredFileEntry]) {
     for entry in entries.iter_mut() {
         if entry.kind() == "session" {
@@ -158,6 +162,7 @@ fn migrate_stored_v2_to_v3(entries: &mut [StoredFileEntry]) {
 }
 
 /// 运行所有必要迁移（保留原始对象版本）；有迁移时返回 true。
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn migrate_stored_to_current_version(entries: &mut [StoredFileEntry]) -> bool {
     let version = entries
         .iter()
@@ -175,6 +180,7 @@ pub(super) fn migrate_stored_to_current_version(entries: &mut [StoredFileEntry])
     true
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn stored_session_version(header: &StoredFileEntry) -> f64 {
     // TS 直接读取 `JSON.parse` 得到的 `version` 并做 JS 关系比较；有原始对象时优先用它，
     // 避免类型化视图把 `"abc"` 之类无法比较的值误当成 v1。

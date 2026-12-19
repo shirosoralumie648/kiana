@@ -10,6 +10,7 @@
 pub use crate::agent::*;
 pub use crate::agent_loop::*;
 pub use crate::identity::default_agent_identity;
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::proxy::*;
 pub use crate::stream_fn::set_default_stream_fn;
 pub use crate::types::*;

@@ -1,8 +1,8 @@
 //! Independent OTLP settings and standard environment variable resolution.
 
 use indexmap::IndexMap;
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::ContentCapture;
 use crate::capture::{CAPTURE_MESSAGE_CONTENT_ENV, DEFAULT_CONTENT_CAPTURE_MAX_CHARS};
@@ -292,7 +292,7 @@ pub(super) fn resolve_signal_with_headers_source(
     });
     let timeout_ms = timeout_value.trim().parse().ok().filter(|&value| {
         value > 0
-            && std::time::Instant::now()
+            && web_time::Instant::now()
                 .checked_add(std::time::Duration::from_millis(value))
                 .is_some()
     });

@@ -651,8 +651,8 @@ fn has_known_model_type(model: &AnyModel) -> bool {
 /// 系统时钟早于 1970 时返回 `0`（`map_or` 的兜底）；`as_millis()` 是 `u128`，返回值
 /// 截断为 `i64`（`ModelsStoreEntry.checked_at` 是 `Option<i64>`）。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 

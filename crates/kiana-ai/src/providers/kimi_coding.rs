@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use crate::api::openai_completions::openai_completions_api;
 use crate::auth::helpers::env_api_key_auth;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::helpers::{LazyOAuthInput, lazy_oauth};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::load::load_kimi_coding_oauth;
 use crate::auth::types::ProviderAuth;
 use crate::models::{CreateProviderOptions, Provider, create_provider};
@@ -30,6 +32,9 @@ pub fn kimi_coding_provider() -> Arc<dyn Provider> {
         base_url: Some("https://api.kimi.com/coding/v1".into()),
         auth: ProviderAuth {
             api_key: Some(env_api_key_auth("Kimi API key", &["KIMI_API_KEY"])),
+            #[cfg(target_arch = "wasm32")]
+            oauth: None,
+            #[cfg(not(target_arch = "wasm32"))]
             oauth: Some(lazy_oauth(LazyOAuthInput {
                 name: "Kimi Code (subscription)".into(),
                 is_subscription: Some(true),

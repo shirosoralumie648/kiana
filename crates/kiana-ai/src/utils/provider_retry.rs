@@ -47,7 +47,7 @@
 //! - `retry-after` 的日期解析失败会得到 `NaN`，随后**回落到指数退避**，不会让请求失败。
 
 use crate::utils::abort::AbortScope;
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// `DEFAULT_MAX_RETRY_DELAY_MS`：`max_retry_delay_ms` 缺省时的服务端延迟上限（毫秒）。
 ///
@@ -1650,7 +1650,7 @@ async fn abortable_sleep(
     signal: Option<&AbortScope>,
 ) -> Result<(), crate::error::AiError> {
     let Some(scope) = signal else {
-        tokio::time::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64)).await;
+        crate::timers::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64)).await;
         return Ok(());
     };
     if scope.is_aborted() {
@@ -1661,7 +1661,7 @@ async fn abortable_sleep(
     // 会立即完成，因此这里即使被抢先取消也会立刻返回 AbortError。
     // 取消时 select 丢弃 sleep future，定时器随之中止；不需要额外的清理。
     tokio::select! {
-        _ = tokio::time::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64)) => Ok(()),
+        _ = crate::timers::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64)) => Ok(()),
         _ = token.cancelled() => Err(create_abort_error()),
     }
 }

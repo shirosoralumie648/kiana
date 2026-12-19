@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use futures::FutureExt;
 use kiana_ai::error::{AiError, AiErrorKind};
@@ -30,8 +30,12 @@ use kiana_ai::utils::validation::{
     check_json_schema, coerce_with_json_schema, collect_json_schema_errors, format_validation_path,
     normalize_optional_nulls, validate_tool_arguments, value_convert,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::spawn as spawn_run;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_futures::spawn_local as spawn_run;
 
 use crate::stream_fn::{DefaultStreamFnError, get_default_stream_fn};
 use crate::types::{
@@ -378,7 +382,7 @@ pub fn agent_loop(
         Box::pin(async {})
     });
     let task_stream = stream.clone();
-    tokio::spawn(async move {
+    spawn_run(async move {
         if let Ok(messages) =
             run_agent_loop(prompts, context, config, emit, signal, stream_fn).await
         {
@@ -418,7 +422,7 @@ pub fn agent_loop_continue(
         Box::pin(async {})
     });
     let task_stream = stream.clone();
-    tokio::spawn(async move {
+    spawn_run(async move {
         if let Ok(messages) =
             run_agent_loop_continue(context, config, emit, signal, stream_fn).await
         {

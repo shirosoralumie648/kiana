@@ -116,7 +116,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use kiana_ai::types::{
     ClientIdentity, ImageContent, Message, Model, ModelThinkingLevel, OnPayloadAsyncFn,

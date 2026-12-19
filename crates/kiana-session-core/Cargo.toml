@@ -8,18 +8,25 @@ publish = false
 description = "coding-agent 会话数据层：messages、session-manager、投影、统计、虚拟模型。"
 
 [dependencies]
+web-time = { workspace = true }
 base64 = { workspace = true }
-tempfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 indexmap = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
-tokio = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
-kiana-core = { workspace = true }
 kiana-json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true }
+kiana-core = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time", "io-util"] }
+uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 insta = { workspace = true }

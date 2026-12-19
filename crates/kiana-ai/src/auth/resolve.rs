@@ -55,7 +55,8 @@
 //! TS: `src/auth/resolve.ts`
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod refresh;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
@@ -547,20 +548,8 @@ pub async fn refresh_stored_oauth_credential(
             if !needs_refresh(&current) {
                 return Ok(None); // another process/request refreshed
             }
-            // 独立超时 scope（`AbortSignal.timeout`）：只交给 `oauth.refresh`；存储锁不参与
-            // 这个超时，因此持久化不会被 15s 打断。
-            let timeout = AbortScope::new();
-            let timeout_for_timer = timeout.clone();
-            let timer = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS)).await;
-                timeout_for_timer.abort_with(AbortReason {
-                    name: "TimeoutError".into(),
-                    message: "The operation was aborted due to timeout".into(),
-                });
-            });
-            let result = oauth.refresh(&current, &timeout).await;
-            // 刷新已返回（成功或失败）：停掉计时任务，避免它稍后再中止一个不再使用的 scope。
-            timer.abort();
+            let result = refresh::with_timeout(oauth.as_ref(), &current).await;
+
             match result {
                 Ok(refreshed) => Ok(Some(Credential::OAuth(refreshed))),
                 // 刷新失败按 code `"oauth"` 包装；cause 的文本由 `AuthError::models` 拼进 message。
@@ -1295,7 +1284,7 @@ mod tests {
             if stored.as_oauth().unwrap().refresh == "new-refresh" {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("refreshed credential was not persisted");
     }

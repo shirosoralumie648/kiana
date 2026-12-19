@@ -1663,8 +1663,8 @@ fn number_value(value: f64) -> Value {
 /// `Date.now()` 的等价物：Unix 毫秒。系统时钟早于 1970 时返回 0（`duration_since` 的 Err
 /// 分支），保证不 panic。
 fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }

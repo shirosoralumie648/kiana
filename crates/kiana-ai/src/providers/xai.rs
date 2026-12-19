@@ -30,7 +30,9 @@ use std::sync::Arc;
 
 use crate::api::openai_responses::openai_responses_api;
 use crate::auth::helpers::env_api_key_auth;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::helpers::{LazyOAuthInput, lazy_oauth};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::load::load_xai_oauth;
 use crate::auth::types::ProviderAuth;
 use crate::models::{CreateProviderOptions, Provider, create_provider};
@@ -55,6 +57,9 @@ pub fn xai_provider() -> Arc<dyn Provider> {
         base_url: Some("https://api.x.ai/v1".into()),
         auth: ProviderAuth {
             api_key: Some(env_api_key_auth("xAI API key", &["XAI_API_KEY"])),
+            #[cfg(target_arch = "wasm32")]
+            oauth: None,
+            #[cfg(not(target_arch = "wasm32"))]
             oauth: Some(lazy_oauth(LazyOAuthInput {
                 name: "xAI (Grok/X subscription)".into(),
                 // 订阅制（SuperGrok / X Premium），供上层（auth 命令、配置）区分登录类型。

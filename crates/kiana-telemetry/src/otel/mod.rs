@@ -13,6 +13,7 @@
 //! 不改变 agent 的执行结果。
 
 pub mod convert;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod exporter;
 pub mod proto;
 pub mod settings;
@@ -24,8 +25,10 @@ pub use convert::{
     log_record_with_severity, metrics_request, now_unix_nanos, resource, span, string_key_value,
     trace_request,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use exporter::{ExportOutcome, OtlpConfig, OtlpError, OtlpExporter};
 #[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
 pub use exporter::{encode_logs_body, encode_metrics_body, encode_trace_body};
 pub use settings::{
     OtlpProtocol, OtlpSignal, OtlpSignalConfig, ResolvedSignalConfig, TelemetrySettings,

@@ -54,7 +54,7 @@ pub async fn sleep(ms: u64, scope: &AbortScope) -> Result<(), AiError> {
     }
     let token = scope.token();
     tokio::select! {
-        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => Ok(()),
+        _ = crate::timers::sleep(std::time::Duration::from_millis(ms)) => Ok(()),
         _ = token.cancelled() => Err(abort_error(scope)),
     }
 }

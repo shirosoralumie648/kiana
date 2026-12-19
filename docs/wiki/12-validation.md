@@ -375,6 +375,22 @@ python3 scripts/check_i18n_catalog.py
 
 [门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 28 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
 
+## 验证 wasm 核心库
+
+`gate-check` 的 `wasm-core` 任务运行下面的命令。单独使用 `--strict-all` 只检查直接依赖，增加 `--compile` 后会让 Cargo 构建 `kiana-protocol`、`kiana-ai`、`kiana-agent-core` 和 `kiana-session-core` 的实际目标依赖图。修改锁文件中的 `wasm-bindgen` 时，命令行工具版本也要同步。
+
+```bash
+rustup target add wasm32-unknown-unknown
+python3 -B scripts/check_wasm_portability.py --strict-all --compile
+cargo install wasm-bindgen-cli --locked --version 0.2.129
+cargo build --locked --target wasm32-unknown-unknown -p kiana-agent-core --example wasm_roundtrip
+out=${CARGO_TARGET_DIR:-target}
+wasm-bindgen --target nodejs --out-dir "$out/js" "$out/wasm32-unknown-unknown/debug/examples/wasm_roundtrip.wasm"
+node scripts/test_wasm_agent.cjs "$out/js/wasm_roundtrip.js"
+```
+
+[测试宿主](../../scripts/test_wasm_agent.cjs) 只拦截 `fetch`。Rust 侧实际运行一轮 Agent，包括请求构建、跨 UTF-8 字符边界的 SSE 分块和回答拼接。失败场景覆盖 HTTP 错误、脱敏、读响应头和正文时的超时、取消，以及消费端暂停读流时的截止时间。测试使用合成数据，运行阶段无需账号或网络。
+
 ## 实际产品路径
 
 | 场景 | 需要的证据 |

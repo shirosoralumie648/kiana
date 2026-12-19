@@ -40,7 +40,9 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 
 use crate::api::anthropic_messages::anthropic_messages_api;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::helpers::{LazyOAuthInput, lazy_oauth};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::load::load_anthropic_oauth;
 use crate::auth::types::{
     ApiKeyAuth, ApiKeyAuthInput, ApiKeyCredential, AuthError, AuthInteraction, AuthPrompt,
@@ -202,6 +204,9 @@ pub fn anthropic_provider() -> Arc<dyn Provider> {
         base_url: Some("https://api.anthropic.com".into()),
         auth: ProviderAuth {
             api_key: Some(Arc::new(AnthropicApiKeyAuth)),
+            #[cfg(target_arch = "wasm32")]
+            oauth: None,
+            #[cfg(not(target_arch = "wasm32"))]
             oauth: Some(lazy_oauth(LazyOAuthInput {
                 name: "Anthropic (Claude Pro/Max)".into(),
                 is_subscription: Some(true),

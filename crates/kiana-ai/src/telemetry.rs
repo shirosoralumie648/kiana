@@ -49,7 +49,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::Instant;
+use web_time::Instant;
 
 use indexmap::IndexMap;
 use kiana_telemetry::index::{

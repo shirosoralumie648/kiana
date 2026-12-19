@@ -5,7 +5,14 @@ use std::future::{Future, pending};
 use std::time::Duration;
 
 use kiana_ai::types::StopReason;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::time::{Instant, sleep_until};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(target_arch = "wasm32")]
+async fn sleep_until(deadline: Instant) {
+    kiana_ai::web::sleep(deadline.saturating_duration_since(Instant::now())).await;
+}
 use tokio_util::sync::CancellationToken;
 
 use super::is_aborted;

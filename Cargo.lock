@@ -3021,6 +3021,9 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-time",
  "wiremock",
 ]
 
@@ -3041,7 +3044,9 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hmac",
+ "http",
  "indexmap 2.14.2",
+ "js-sys",
  "kiana-json",
  "kiana-telemetry",
  "libc",
@@ -3062,6 +3067,11 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-streams",
+ "web-sys",
+ "web-time",
  "wiremock",
  "zstd 0.14.5",
 ]
@@ -3740,6 +3750,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -3758,7 +3769,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "uuid",
+ "web-time",
 ]
 
 [[package]]

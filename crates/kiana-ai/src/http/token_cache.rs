@@ -6,8 +6,8 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::timers::Instant;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::Instant;
 
 struct CachedToken<V> {
     value: V,

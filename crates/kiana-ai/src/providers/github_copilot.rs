@@ -26,7 +26,10 @@ use indexmap::IndexMap;
 use crate::api::anthropic_messages::anthropic_messages_api;
 use crate::api::openai_completions::openai_completions_api;
 use crate::api::openai_responses::openai_responses_api;
-use crate::auth::helpers::{LazyOAuthInput, env_api_key_auth, lazy_oauth};
+use crate::auth::helpers::env_api_key_auth;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::auth::helpers::{LazyOAuthInput, lazy_oauth};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth::oauth::load::load_github_copilot_oauth;
 use crate::auth::types::{Credential, ProviderAuth};
 use crate::models::provider::ProviderApiImpl;
@@ -52,6 +55,9 @@ pub fn github_copilot_provider() -> Arc<dyn Provider> {
                 "GitHub Copilot token",
                 &["COPILOT_GITHUB_TOKEN"],
             )),
+            #[cfg(target_arch = "wasm32")]
+            oauth: None,
+            #[cfg(not(target_arch = "wasm32"))]
             oauth: Some(lazy_oauth(LazyOAuthInput {
                 name: "GitHub Copilot".into(),
                 is_subscription: Some(true),

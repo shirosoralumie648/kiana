@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
+use crate::timers::Instant;
 use serde_json::Value;
-use tokio::time::Instant;
 
 use crate::types::Model;
 

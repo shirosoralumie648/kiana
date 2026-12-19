@@ -113,6 +113,7 @@ pub use crate::api::google_generative_ai::google_generative_ai_api;
 pub use crate::api::google_vertex::google_vertex_api;
 pub use crate::api::kiana_messages::kiana_messages_api;
 pub use crate::api::mistral_conversations::mistral_conversations_api;
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::api::openai_codex_responses::openai_codex_responses_api;
 pub use crate::api::openai_completions::openai_completions_api;
 pub use crate::api::openai_responses::openai_responses_api;
@@ -391,58 +392,8 @@ impl RegistryState {
     }
 }
 
-/// `BUILTIN_APIS`（顺序固定，`docs/wiki/reference/spec/ai-core.md` §2.1.11）。
-///
-/// 顺序是外部可见契约：`register_builtins` 按此顺序首次插入，[`get_api_providers`] 的
-/// 返回顺序与测试 `builtin_apis_are_registered_in_the_fixed_order` 都依赖它。
-///
-/// 每次调用都会重新执行各 `*_api()` 工厂，返回的 `Arc` 不保证指针相等（若干工厂是
-/// `lazy_api` 包装，`bedrock_converse_stream_api` 还可能返回 `set_bedrock_provider_module`
-/// 注册的覆盖模块）。因此只在初始化/重置/显式注册内置 API 时调用它。
-fn builtin_apis() -> Vec<(&'static str, Arc<dyn ProviderStreams>)> {
-    vec![
-        (
-            "anthropic-messages",
-            crate::api::anthropic_messages::anthropic_messages_api(),
-        ),
-        (
-            "openai-completions",
-            crate::api::openai_completions::openai_completions_api(),
-        ),
-        (
-            "openai-responses",
-            crate::api::openai_responses::openai_responses_api(),
-        ),
-        (
-            "openai-codex-responses",
-            crate::api::openai_codex_responses::openai_codex_responses_api(),
-        ),
-        (
-            "azure-openai-responses",
-            crate::api::azure_openai_responses::azure_openai_responses_api(),
-        ),
-        (
-            "google-generative-ai",
-            crate::api::google_generative_ai::google_generative_ai_api(),
-        ),
-        (
-            "google-vertex",
-            crate::api::google_vertex::google_vertex_api(),
-        ),
-        (
-            "mistral-conversations",
-            crate::api::mistral_conversations::mistral_conversations_api(),
-        ),
-        (
-            "bedrock-converse-stream",
-            crate::api::bedrock_converse_stream::bedrock_converse_stream_api(),
-        ),
-        (
-            "kiana-messages",
-            crate::api::kiana_messages::kiana_messages_api(),
-        ),
-    ]
-}
+mod builtins;
+use builtins::builtin_apis;
 
 /// 进程级 api-registry。
 ///
@@ -622,8 +573,8 @@ fn random_base36_suffix() -> String {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_err() {
         // 随机源不可用时退回时间戳混合（sourceId 只需在进程内唯一）。
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos() as u64);
         bytes = nanos.to_le_bytes();
     }
@@ -885,8 +836,8 @@ async fn stream_result(stream: AssistantMessageEventStream, model: &Model) -> As
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 

@@ -376,7 +376,7 @@ where
         let aborted = match signal {
             Some(scope) => sleep_with_abort(delay_ms, scope).await.is_err(),
             None => {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                crate::timers::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 false
             }
         };
@@ -416,7 +416,7 @@ async fn sleep_with_abort(ms: u64, scope: &AbortScope) -> Result<(), ()> {
     }
     let token = scope.token();
     tokio::select! {
-        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => Ok(()),
+        _ = crate::timers::sleep(std::time::Duration::from_millis(ms)) => Ok(()),
         _ = token.cancelled() => Err(()),
     }
 }

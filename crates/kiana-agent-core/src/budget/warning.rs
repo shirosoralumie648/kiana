@@ -116,7 +116,7 @@ mod tests {
     use crate::budget::{BudgetConfig, BudgetController};
     use kiana_ai::types::{Model, Usage};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use web_time::{Duration, Instant};
 
     #[test]
     fn token_warning_reports_actual_usage_and_escalates() {

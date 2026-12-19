@@ -584,8 +584,8 @@ pub fn transform_messages_with(
 /// 返回 Unix 毫秒；系统时钟早于 epoch 时返回 0（不 panic），亚毫秒部分被截断。
 /// 只用于合成 toolResult 的时间戳，不参与排序或去重。
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 

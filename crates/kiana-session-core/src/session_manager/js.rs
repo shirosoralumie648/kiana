@@ -30,6 +30,7 @@ pub(crate) fn js_trim(text: &str) -> &str {
 }
 
 /// `Date.now()`。
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn now_epoch_millis() -> i64 {
     kiana_ai::model_catalog::now_epoch_millis()
 }
@@ -50,6 +51,7 @@ pub(crate) fn js_truthy(value: &JsonValue) -> bool {
 /// - 数字按 f64 比较（`JSON.parse` 与 JS 一样把数字读成 f64；`-0 === +0`）；
 /// - `null` / 布尔 / 字符串按值比较；
 /// - 对象与数组按引用比较：每次 `JSON.parse` 都产生新引用，因此内容相同也不相等。
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn js_map_key_eq(left: &JsonValue, right: &JsonValue) -> bool {
     match (left, right) {
         (JsonValue::Null, JsonValue::Null) => true,
@@ -89,6 +91,7 @@ pub(crate) fn js_to_string(value: Option<&JsonValue>) -> String {
 }
 
 /// `new Date().toISOString()`。
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn now_iso_string() -> String {
     kiana_ai::model_catalog::js_date_to_iso_string(now_epoch_millis())
 }

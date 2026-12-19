@@ -61,7 +61,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 use kiana_agent_core::types::AgentToolCall;
 use kiana_agent_core::{AgentTool, AgentToolCallOutcome, AgentToolResult, AgentToolUpdateCallback};

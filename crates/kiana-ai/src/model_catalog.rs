@@ -1362,7 +1362,7 @@ pub fn js_date_to_iso_string(epoch_millis: i64) -> String {
 
 /// `Date.now()`（Unix 毫秒）。
 pub fn now_epoch_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use web_time::{SystemTime, UNIX_EPOCH};
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(delta) => delta.as_millis() as i64,
         Err(_) => 0,

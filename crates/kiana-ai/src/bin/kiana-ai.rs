@@ -49,5 +49,8 @@
 fn main() {
     // 阻塞到 CLI 结束；正常返回即退出码 0。错误已由 `cli::main` 打印并以
     // `std::process::exit(1)` 终止，所以这里没有返回值可检查。
+    #[cfg(not(target_arch = "wasm32"))]
     kiana_ai::cli::main();
+    #[cfg(target_arch = "wasm32")]
+    eprintln!("Use the kiana-ai library from a Worker. The standalone CLI needs a native host.");
 }
