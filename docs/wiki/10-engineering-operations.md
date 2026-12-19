@@ -4,7 +4,7 @@
 >
 > **维护责任** 平台工程负责人协调本页。配置、会话、遥测和外部接口由下表对应的代码领域负责人维护。变更相关源目录、协议或工作流时，提交该变更的领域负责人应更新事实与命令。
 >
-> **最后核验** 2026-12-14。核验依据包括当前工作树的 Cargo workspace、源码、GitHub Actions、安装脚本、SDK 清单，以及评测与注释审计工具的报告输出路径。命令列出的是仓库自动化或现行入口，本次文档核验没有执行这些命令。
+> **最后核验** 2026-12-19 更新 CI、安装与发布流程。该版本实际执行的检查见[首版发布记录](13-release-and-compatibility.md#首版发布记录)。配置和运维工具目录沿用 2026-12-14 的核对记录。
 
 ## 职责分区
 
@@ -164,7 +164,7 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 
 ```bash
 python3 scripts/check_architecture.py
-python3 scripts/check_cpo_redlines.py --check
+python3 scripts/check_cpo_redlines.py --strict
 python3 scripts/check_wasm_portability.py --strict-all
 python3 scripts/check_desktop_isolation.py
 python3 scripts/check_i18n_catalog.py
@@ -177,7 +177,7 @@ python3 -m unittest discover -s evals/tools -p 'test_*.py'
 
 三方评测工具生成的汇总 Markdown 默认写入被 Git 忽略的 `target/kiana-eval-reports/`；支持 `--markdown` 的命令可以指定其他路径。运行清单、回执和 JSON 评测数据仍按对应命令的 `--data-root` 或输出参数保存。注释审计生成的 CSV、报告和分组工作单写入 `target/kiana-comment-audit/`。这些都是可重建的本地工作产物，不属于维护型 Wiki。
 
-`gate-check.yml` 写入 CI 运行日志和 gate evidence 到 `artifacts/gates/kiana-v1/evidence/CI/`。G0 认证依赖成功的受控 CI 结果，发布工作流需要找到与候选 commit 对应的成功 gate run。手工本机通过不能替代该认证。
+`gate-check.yml` 将 CI 运行日志和测试报告写入 `artifacts/gates/kiana-v1/evidence/CI/`，与 G0 记录一起上传为 `verify-evidence`。发布任务按候选提交查找同仓库的成功 push 运行，并从工作区主测试组的报告中[复核计数和耗时](12-validation.md#后续构建如何计数)。首版证据的读取方法见[复核首版 G0](13-release-and-compatibility.md#复核首版-g0)。
 
 ## 构建、发行和发布
 

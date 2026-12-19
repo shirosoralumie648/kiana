@@ -7,6 +7,8 @@
 | 最后核对 | 2026-12-19，核对发布检查、终端交互和隔离修复测试环境 |
 | 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
 
+查看 [v0.1.0 发布核验](13-release-and-compatibility.md#首版发布记录)可找到标签与测试结果。要复查新构建的通过数和重试数，见[门禁记录](#gate-记录当前快照)。
+
 ## 原生团队工作台
 
 [使用示例](user/work-teams.md)与[架构和验收边界](16-work-teams.md)使用同一组入口。用当前源码构建，保证浏览器测试读取二进制内嵌的页面。`KIANA_PLAYWRIGHT` 指向本机安装的 Playwright 模块入口，`KIANA_CHROME` 可以指定 Chromium 兼容程序。缺少 Playwright 时浏览器用例会显示跳过，不能计为通过。旧版个人工作台的本机频道测试还会从相邻目录 `../kiana-cloud` 读取服务代码，可用 `KIANA_CLOUD_DIR` 更改。运行隔离试验需要 Linux、bubblewrap 和系统 pytest。
@@ -362,15 +364,15 @@ Work 命令与协议方法的回归脚本读取[Work 命令映射与交互验收
 ```bash
 cargo fmt --all --check
 cargo check --locked --workspace --all-targets
-cargo clippy --workspace --lib --bins --no-deps -- -D warnings
+cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
 python3 scripts/check_architecture.py
-python3 scripts/check_cpo_redlines.py --check
+python3 scripts/check_cpo_redlines.py --strict
 python3 scripts/check_wasm_portability.py --strict-all
 python3 scripts/check_desktop_isolation.py
 python3 scripts/check_i18n_catalog.py
 ```
 
-全量测试和可执行目标见 `.github/workflows/gate-check.yml`。Rust nextest 的 workspace 命令是 `COLORTERM=truecolor cargo nextest run --workspace --profile ci`。具体检查集可能因目标平台和工作流更新而变化，执行时以当前 CI YAML 为准。
+[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 28 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
 
 ## 实际产品路径
 
@@ -435,8 +437,26 @@ opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自
 
 ## Gate 记录当前快照
 
-2026-12-13 在本机运行 `python3 scripts/check_gate_records.py` 时，HEAD 为
-`2f2943d6e33ed6531c672db5e6d60bfac4851493`，工作树为 dirty。检查器解析结果为：
+[首版 G0](13-release-and-compatibility.md#复核首版-g0) 绑定提交 `5adb8eb7eaa6`。不同提交、不同源码树和未提交的本机改动都需要各自的验证记录。
+
+### 后续构建如何计数
+
+[门禁工作流](../../.github/workflows/gate-check.yml)在运行工作区 `--tests` 前清除上一次库测试的报告，结束后把本轮 JUnit XML 保存为 `verify-evidence` 中的 `evidence/CI/nextest.xml`。用[仓库配置](../../.config/nextest.toml)复现时，`ci` 配置需要支持 [JUnit 跳过项](https://nexte.st/docs/machine-readable/junit/)的 cargo-nextest 0.9.143 或更新版本。
+
+| 字段 | 统计口径 |
+| --- | --- |
+| `counts.passed` | 按最终通过的用例计数，同一用例重试多次也只算一次 |
+| `counts.flaky` | 通过项中曾经失败、重试后通过的用例数，已包含在 `passed` 中 |
+| `counts.skipped` | 报告中带 `<skipped>` 的用例数 |
+| `counts.failed` | 通过记录必须为 0。报告中出现失败或错误时停止写入通过记录 |
+| `duration_ms` | 主测试组报告中的运行时间，单位为毫秒。编译、其他测试和任务排队另计 |
+
+库测试和端到端测试与主测试组有重合，各自保留日志。Windows、macOS、文档、SDK 和脚本检查分别看对应任务。[发布检查器](../../scripts/release_ci.py)在分支验证和标签发布时都先检查 G0 的来源、提交、文件树和证据摘要，再按报告重算上表字段。报告缺失、未执行任何用例、统计不一致都会阻止发布。
+
+### 2026-12-13 本机历史记录
+
+当时在本机运行 `python3 scripts/check_gate_records.py`，HEAD 为
+`2f2943d6e33ed6531c672db5e6d60bfac4851493`，工作区有未提交改动。以下结果仅对应当时的工作区。
 
 | Gate | 解析状态 | 证据 |
 | --- | --- | --- |

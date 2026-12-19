@@ -1,6 +1,6 @@
 # Kiana 工程 Wiki
 
-**从 v0.1.0 开始**　[下载安装](user/getting-started.md) · [直达 Agent](user/interactive-mode.md) · [打开 Work](user/agent-and-work.md) · [选择模型](user/models-and-providers.md) · [本版改动](../../CHANGELOG.md)
+**从 v0.1.0 开始**　[下载安装](user/getting-started.md) · [直达 Agent](user/interactive-mode.md) · [打开 Work](user/agent-and-work.md) · [选择模型](user/models-and-providers.md) · [本版改动](../../CHANGELOG.md) · [发布核验](13-release-and-compatibility.md#首版发布记录)
 
 如果只想验证本机环境，先运行 `kiana --version` 和 `kiana --list-models`。想看一次请求怎样从输入到交付，读[运行路径](04-runtime-flow.md)和[团队交付](16-work-teams.md)。维护者可直接查看[发布步骤与故障恢复](13-release-and-compatibility.md)和[注释规范](maintainer/comment-standards.md)。
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 页面范围 | 仓库开发、运行架构、产品模式、接口、安全、数据、验证和发布的唯一维护型工程知识库 |
 | 总维护责任 | 变更所属模块的代码维护者负责技术事实；仓库维护者负责页面结构、交叉链接和过期内容清理 |
-| 最后核对 | 2026-12-18 |
+| 最后核对 | 2026-12-19 |
 | 权威性 | 本 Wiki 说明仓库当前实现和明确的产品约束。源代码、公开协议与持久化迁移定义是事实依据。页面里标为“目标”或“未实现”的内容不能当作已交付功能 |
 
 ## 先读这些

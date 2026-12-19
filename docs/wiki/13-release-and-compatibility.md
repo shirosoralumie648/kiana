@@ -23,7 +23,41 @@
 
 平台归档中的 `kiana` 自带 Agent 和 Work。另有 `kiana-rpc`、`kiana-host`、显式兼容模式使用的 `kiana-codex`、两套许可说明、固定的兼容客户端源码版本与本版更新摘要。原生桌面原型不在本次发行范围。
 
-**v0.1.0 使用 GitHub 构建证明和 SHA256。** 本版没有长期 Ed25519 更新密钥、Apple Developer ID 公证或 Windows Authenticode 签名。私有镜像、源码构建或手动复制的程序有各自的信任来源。不要把本页的流程说明当作某次运行成功的凭据。
+**v0.1.0 使用 GitHub 构建证明和 SHA256。** 本版没有长期 Ed25519 更新密钥、Apple Developer ID 公证或 Windows Authenticode 签名。私有镜像、源码构建或手动复制的程序有各自的信任来源。本次运行的提交、验证记录和已知限制见下节。
+
+## 首版发布记录
+
+Kiana 于北京时间 2026-12-19 09:24 [正式发布 v0.1.0](https://github.com/shirosoralumie648/kiana/releases/tag/v0.1.0)。标签指向[提交 `5adb8eb7eaa6`](https://github.com/shirosoralumie648/kiana/commit/5adb8eb7eaa6a0b56cedac4dda58d2186be53c38)。本次按 v0.1.0 流程核验 G0，[门禁依赖图](../../artifacts/gates/kiana-v1/gate-graph.json)中的 G1 至 G4 没有本次认证记录。各平台的运行库要求见[运行环境](user/getting-started.md#运行环境)。
+
+| 阶段 | 核对结果 |
+| --- | --- |
+| [源码验证](https://github.com/shirosoralumie648/kiana/actions/runs/50382841534) | G0 记录与运行编号、提交和源码树一致。Rust 主测试组通过 16,396 项，另有 400 项跳过。产品端到端测试另跑 24 项，全部通过。各组有重合，不能合计 |
+| [终端与 SDK](https://github.com/shirosoralumie648/kiana/actions/runs/50382841534/job/155439961500) | 292 项脚本测试全部通过。TypeScript SDK 通过 22 项、Python SDK 通过 18 项、Rust SDK 的真实程序测试通过 2 项。另在新项目验证了 TypeScript 安装包 |
+| [候选构建](https://github.com/shirosoralumie648/kiana/actions/runs/50382841707) | 四个平台分别启动三个 Kiana 程序和兼容客户端。Linux 还验证了安装、卸载和用户文件保留 |
+| [标签发布](https://github.com/shirosoralumie648/kiana/actions/runs/50424313984) | 复用同一提交通过验证的候选文件，为 15 个附件生成 GitHub 构建证明，核对草稿中的文件后公开 |
+| 下载复核 | 从公开地址下载 15 个附件，逐一核对文件内容、GitHub 摘要和构建证明。Linux 安装后的程序通过 136 项终端、模型目录与工作台相关检查，三个 SDK 的 Wiki 示例都通过已安装的 CLI 访问了本机模拟服务。解包后的 VSIX 通过 9 项测试，未覆盖图形界面内的安装 |
+
+[第一次发布](https://github.com/shirosoralumie648/kiana/actions/runs/50424313984/attempts/1)创建草稿后，紧接着的列表查询还没读到它，任务在上传前中止。确认只有一份与提交和版本说明相符的空草稿后，[重跑失败的发布任务](https://github.com/shirosoralumie648/kiana/actions/runs/50424313984/attempts/2)，沿用原草稿和已经生成构建证明的文件。标签、提交和附件内容均未更改。
+
+在 Linux x86_64 上从 [Latest](https://github.com/shirosoralumie648/kiana/releases/latest) 下载默认安装脚本，在临时主目录完成安装、离线诊断和卸载。`kiana doctor --json --offline` 返回成功，11 项正常，另有 3 项提示，分别为未配置账号、沿用内置沙箱设置和离线停用遥测。未配置账号且未添加本地模型时，`kiana --list-models` 会提示 `No models available.`，可按[模型配置](user/models-and-providers.md)接入自己的渠道。GitHub 自动提供的 ZIP 和 tar.gz 源码包各含 12,642 个文件，内容与标签对应的 Git 对象一致，这两个源码包另计。
+
+[依赖审计](https://github.com/shirosoralumie648/kiana/actions/runs/50382841534/job/155439961367)通过，`cargo audit` 仍报告 9 条停止维护警告和 1 条关于 `rand 0.7.3` 的警告。按四个发行目标分别检查 `kiana-coding-agent` 与 `kiana-host` 的依赖树，均未开启该版本的 `log` 功能。[RUSTSEC-2026-0097](https://rustsec.org/advisories/RUSTSEC-2026-0097.html) 列出了触发条件。此核对仅覆盖上述 Kiana 目标，不覆盖单独构建的兼容客户端。后续跟踪见[依赖维护](#依赖维护)。
+
+[SHA256SUMS](https://github.com/shirosoralumie648/kiana/releases/download/v0.1.0/SHA256SUMS) 包含 13 项。清单自身的 SHA-256 为 `5c99e90b4961327b34547a277cb5ad7e198210c3bdf7063bb2221a6aafe5943e`。清单自身和 [manifest.json](https://github.com/shirosoralumie648/kiana/releases/download/v0.1.0/manifest.json) 也有构建证明。按[核对发布来源](user/getting-started.md#核对发布来源)操作时，在 `gh attestation verify` 上增加 `--source-digest 5adb8eb7eaa6a0b56cedac4dda58d2186be53c38` 和 `--deny-self-hosted-runners`，即可进一步限定源提交和托管运行环境。
+
+### 复核首版 G0
+
+首版的 G0 记录绑定了测试日志的摘要。该版工作流没有填入通过数、跳过数和耗时，所以 JSON 中的这些字段保留了默认值 0。上表数字取自[原始测试日志](https://github.com/shirosoralumie648/kiana/actions/runs/50382841534/job/155439961237)中工作区主测试组的结尾摘要，耗时 600.056 秒。
+
+若要自行复核，在干净的 [v0.1.0 标签](https://github.com/shirosoralumie648/kiana/tree/v0.1.0)检出目录运行以下命令。需要登录 GitHub CLI 并有权下载尚在保留期内的 `verify-evidence`。使用新目录接收证据，避免混入别的记录。
+
+```bash
+gh run download 50382841534 -R shirosoralumie648/kiana -n verify-evidence -D target/evidence-v010
+GITHUB_REPOSITORY=shirosoralumie648/kiana python3 -B scripts/release_ci.py evidence target/evidence-v010 50382841534
+tail -n 1 target/evidence-v010/evidence/CI/nextest.log
+```
+
+开发分支在首版发布后增加了[主测试组统计复核](12-validation.md#gate-记录当前快照)和[草稿读取重试](#版本故障的排查顺序)。这些更改用于后续版本。复核首版时使用标签内的脚本，因为首版证据中没有 `nextest.xml`。
 
 ## Personal PM 本地数据兼容
 
@@ -117,7 +151,9 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 | 编译前获取 `rusty_v8` 失败 | 兼容客户端解析 Cargo 依赖时需要这份源码。遇到连接被拒绝时，下载器会间隔 5 秒重试，最多 3 次。网络恢复后可重跑失败的构建。若报 `source checksum mismatch`，核查上游固定提交的 `Cargo.lock` 和 `MODULE.bazel`，保留原校验值 |
 | 兼容客户端报 `Pinned Codex file differs` | 先比对 `third_party/codex/REVISION`、两边的 Git 对象和工作区字节。Windows 检出时保留该目录的 `-text` 规则。即使 `core.autocrlf=false`，其他 `text=auto` 文件仍受 `core.eol` 影响。不要绕过字节校验 |
 | 版本或清单不匹配 | 检查锁文件、更新日志标题、扩展版本和签名策略。不要在下载目录手改清单 |
-| GitHub 上传中断 | 重跑失败的任务。只有本工作流创建、说明和摘要均匹配的草稿可以补传。已公开版本、额外文件、同名异内容的文件都不会被覆盖 |
+| 草稿或附件列表尚未更新 | 创建草稿或上传完成后，[发布脚本](../../scripts/release_ci.py)先读一次，再按需间隔 1、2、4、8、16 秒重新读取。等待期间只查列表。仍未读到时，核对唯一草稿的标签、目标提交、标题、版本说明和已上传附件，再重跑失败的任务 |
+| GitHub 上传中断 | 已有附件的状态和摘要全部相符时，只补传缺项。出现重复草稿、额外文件、未完成的上传、草稿被编辑或标签移动时，先查明原因。工作流不会覆盖已发布的版本 |
+| G0 与测试报告不符 | 核对 `verify-evidence` 的运行编号以及 `evidence/CI/nextest.xml`。从同一提交重跑验证，保留失败时的原始证据。复核 v0.1.0 请用[首版命令](#复核首版-g0) |
 | 下载后版本仍旧 | 检查 `command -v kiana` 或 `Get-Command kiana`，核对 PATH 与安装根目录。同一版本内容不同会拒绝覆盖，先保留副本再排查 |
 | 公开后发现缺陷 | 保留旧标签和原始文件，发补丁版本，明确迁移或回退条件。数据格式已升级时从备份恢复 |
 
