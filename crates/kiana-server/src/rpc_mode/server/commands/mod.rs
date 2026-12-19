@@ -1,6 +1,7 @@
 //! Legacy RPC command handlers grouped by the operation they dispatch.
 
 mod approvals;
+mod checkpoints;
 mod prompt;
 mod session_files;
 mod settings;
@@ -100,6 +101,9 @@ impl RpcServer {
             "switch_session" => self.handle_switch_session(command, id).await,
             "fork" => self.handle_fork(command, id).await,
             "clone" => self.handle_clone(session.as_ref(), id).await,
+            "list_checkpoints" | "preview_checkpoint" | "restore_checkpoint" => {
+                checkpoints::execute(session.as_ref(), type_text, command, id).await
+            }
             "get_fork_messages" => session_files::get_fork_messages(session.as_ref(), id),
             "get_entries" => session_files::get_entries(session.as_ref(), command, id).await,
             "get_tree" => session_files::get_tree(session.as_ref(), id).await,

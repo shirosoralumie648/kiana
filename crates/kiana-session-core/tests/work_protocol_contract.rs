@@ -274,7 +274,7 @@ fn protocol_manifest_matches_committed_files() {
             .as_array()
             .unwrap()
             .len(),
-        33
+        36
     );
     assert_eq!(
         manifest["legacy_surface"]["work_dispatch"]
@@ -1419,7 +1419,7 @@ fn deep_link_resolution_is_read_only() {
 
 #[test]
 fn legacy_manifest_agrees_with_rpc_sources_and_goldens() {
-    let rpc_types = include_str!("../../kiana-server/src/rpc_types.rs");
+    let rpc_types = include_str!("../../kiana-server/src/rpc_types/command_type.rs");
     let literals: Vec<_> = rpc_types
         .split("impl RpcCommandType {")
         .nth(1)

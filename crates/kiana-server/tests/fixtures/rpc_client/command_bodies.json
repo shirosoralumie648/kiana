@@ -39,5 +39,8 @@
 	"get_last_assistant_text": "{\"type\":\"get_last_assistant_text\",\"id\":\"req_1\"}",
 	"set_session_name": "{\"type\":\"set_session_name\",\"name\":\"my session\",\"id\":\"req_1\"}",
 	"get_messages": "{\"type\":\"get_messages\",\"id\":\"req_1\"}",
-	"get_commands": "{\"type\":\"get_commands\",\"id\":\"req_1\"}"
+	"get_commands": "{\"type\":\"get_commands\",\"id\":\"req_1\"}",
+	"list_checkpoints": "{\"type\":\"list_checkpoints\",\"id\":\"req_1\"}",
+	"preview_checkpoint": "{\"type\":\"preview_checkpoint\",\"entryId\":\"turn-1\",\"id\":\"req_1\"}",
+	"restore_checkpoint": "{\"type\":\"restore_checkpoint\",\"entryId\":\"turn-1\",\"mode\":\"both\",\"id\":\"req_1\"}"
 }

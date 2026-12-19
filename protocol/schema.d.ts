@@ -1553,6 +1553,9 @@ export interface ProtocolMethods {
   "work.get": { request: LegacyParams; response: LegacyResult; };
   "finish_work_verification": { request: LegacyParams; response: LegacyResult; };
   "extension_ui_response": { request: LegacyParams; response: LegacyResult; };
+  "list_checkpoints": { request: LegacyParams; response: LegacyResult; };
+  "preview_checkpoint": { request: LegacyParams; response: LegacyResult; };
+  "restore_checkpoint": { request: LegacyParams; response: LegacyResult; };
 }
 
 export interface ProtocolEvents {

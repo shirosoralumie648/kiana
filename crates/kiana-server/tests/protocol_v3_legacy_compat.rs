@@ -187,7 +187,7 @@ fn export_surface_only_grows_and_existing_jsonl_fixtures_keep_their_bytes() {
     let surface = &manifest()["legacy_surface"];
     let typed = surface["typed_methods"].as_array().unwrap();
     let work = surface["work_dispatch"].as_array().unwrap();
-    assert_eq!((typed.len(), work.len()), (33, 6));
+    assert_eq!((typed.len(), work.len()), (36, 6));
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/rpc_client/command_bodies.json")).unwrap();
     assert_eq!(RpcCommandType::ALL.len(), typed.len());
@@ -245,6 +245,34 @@ async fn legacy_dispatch_keeps_bytes_and_deprecated_methods_never_touch_the_live
             assert!(line["error"].as_str().unwrap().contains(replaced_by));
         }
         assert_eq!(session.work_headers().await.unwrap().as_slice(), &[work]);
+    }).await;
+}
+
+#[tokio::test]
+async fn checkpoint_requests_reject_stale_pickers_and_never_guess_a_turn() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (_root, session) = session().await;
+        let stdout = Arc::new(Output::default());
+        let server = RpcServer::new(Arc::new(Facade(session.clone(), None)), stdout.clone());
+        for (command, reason) in [
+            (json!({"type":"list_checkpoints"}), ""),
+            (json!({"type":"restore_checkpoint","entryId":"a","mode":"conversation","sessionId":"stale"}), "已经变化"),
+            (json!({"type":"restore_checkpoint","entryId":"a","mode":"both","expectedLeafId":"stale"}), "已经变化"),
+            (json!({"type":"restore_checkpoint","entryId":"a","mode":"invalid"}), "回退范围"),
+            (json!({"type":"preview_checkpoint","entryId":"a"}), "没有代码检查点"),
+            (json!({"type":"restore_checkpoint","entryId":"a","mode":"code"}), "没有代码检查点"),
+        ] {
+            server.handle_input_line(&kiana_json::js_object::stringify(&command)).await;
+            let line = kiana_json::parse(stdout.0.lock().unwrap().last().unwrap()).unwrap();
+            if reason.is_empty() {
+                assert_eq!(line["success"], true, "{line}");
+                assert_eq!(line["data"]["points"], json!([]));
+                assert_eq!(line["data"]["sessionId"], session.session_id());
+            } else {
+                assert_eq!(line["success"], false);
+                assert!(line["error"].as_str().unwrap().contains(reason), "{line}");
+            }
+        }
     }).await;
 }
 

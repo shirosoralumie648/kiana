@@ -82,8 +82,11 @@
       "get_session_stats",
       "get_state",
       "get_tree",
+      "list_checkpoints",
       "new_session",
+      "preview_checkpoint",
       "prompt",
+      "restore_checkpoint",
       "set_auto_compaction",
       "set_auto_retry",
       "set_follow_up_mode",
@@ -1846,6 +1849,63 @@
       "deprecated": true,
       "disabled": false,
       "replaced_by": "extension.ui.request"
+    },
+    "list_checkpoints": {
+      "kind": "method",
+      "scope": "session",
+      "since": 3,
+      "access": "read",
+      "request": "LegacyParams",
+      "response": "LegacyResult",
+      "errors": [
+        "E_INVALID_PARAMS",
+        "E_UNSUPPORTED_SCHEMA",
+        "E_CAPABILITY_DENIED",
+        "E_DEPRECATED_METHOD"
+      ],
+      "example": "fixtures/methods/methods.jsonl",
+      "legacy": true,
+      "deprecated": true,
+      "disabled": false,
+      "replaced_by": null
+    },
+    "preview_checkpoint": {
+      "kind": "method",
+      "scope": "session",
+      "since": 3,
+      "access": "read",
+      "request": "LegacyParams",
+      "response": "LegacyResult",
+      "errors": [
+        "E_INVALID_PARAMS",
+        "E_UNSUPPORTED_SCHEMA",
+        "E_CAPABILITY_DENIED",
+        "E_DEPRECATED_METHOD"
+      ],
+      "example": "fixtures/methods/methods.jsonl",
+      "legacy": true,
+      "deprecated": true,
+      "disabled": false,
+      "replaced_by": null
+    },
+    "restore_checkpoint": {
+      "kind": "method",
+      "scope": "session",
+      "since": 3,
+      "access": "control",
+      "request": "LegacyParams",
+      "response": "LegacyResult",
+      "errors": [
+        "E_INVALID_PARAMS",
+        "E_UNSUPPORTED_SCHEMA",
+        "E_CAPABILITY_DENIED",
+        "E_DEPRECATED_METHOD"
+      ],
+      "example": "fixtures/methods/methods.jsonl",
+      "legacy": true,
+      "deprecated": true,
+      "disabled": false,
+      "replaced_by": null
     }
   },
   "events": {
