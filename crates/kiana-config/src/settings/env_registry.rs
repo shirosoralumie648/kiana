@@ -212,6 +212,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_HOOK_EVENT", EnvClass::Internal),
     EnvVarSpec::new("KIANA_HOOK_SOURCE", EnvClass::Internal),
     EnvVarSpec::new("KIANA_HOST_TOKEN", EnvClass::B).with_secret(),
+    EnvVarSpec::new("KIANA_HTTP_CONNECT_TIMEOUT_MS", EnvClass::B).with_default("15000"),
     fallback("KIANA_HYPERLINKS", None),
     fallback("KIANA_IDE", None).with_default("1"),
     fallback("KIANA_IDE_DIR", None),
