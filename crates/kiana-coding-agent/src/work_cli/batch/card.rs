@@ -97,9 +97,8 @@ pub(super) fn launch(
     let mut cmd = take_process(job, &exe, agent, custom, no_config);
     // This explicit decision owns the launch. Closing the rendering client
     // must not cancel a Work or replay it. Stdio is already disconnected.
-    cmd.kill_on_drop(false).env(REVIEWED, pin(job.id, policy));
-    #[cfg(unix)]
-    cmd.process_group(0);
+    detach(&mut cmd);
+    cmd.env(REVIEWED, pin(job.id, policy));
     let mut child = cmd.spawn().ok()?;
     tokio::task::spawn_local(async move {
         // The exit code is not a verdict. The project ledger and reconcile

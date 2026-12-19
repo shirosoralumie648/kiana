@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::*;
 use control::{json_content_type, json_status};
 
+mod approvals;
 mod batches;
 mod dispatch;
 pub use dispatch::{DispatchChoice, DispatchPolicy, DispatchReview};
@@ -41,6 +42,7 @@ struct Desk {
     executor: Option<Rc<dyn DeskExecutor>>,
     batch: RefCell<batches::Batch>,
     dispatch_review: RefCell<Option<DispatchReview>>,
+    review_tools: bool,
     question_read: Semaphore,
     channel_read: Semaphore,
     shutdown: CancellationToken,
@@ -120,6 +122,7 @@ async fn listen(
         executor,
         batch: RefCell::default(),
         dispatch_review: RefCell::default(),
+        review_tools: start_engine,
         question_read: Semaphore::new(1),
         channel_read: Semaphore::new(1),
         shutdown: shutdown.child_token(),
@@ -254,7 +257,7 @@ impl Desk {
     async fn owner_view(&self, route: &str, request: &Request<Incoming>) -> Response<ServerBody> {
         match route {
             "/api/work" => self.get_work(one_header(request, "x-work-version")),
-            "/api/desk" => self.snapshot(),
+            "/api/desk" => self.snapshot().await,
             "/api/settings" => self.settings(),
             "/api/agenda" => self.agenda(),
             "/api/memory" => self.memory(),
@@ -326,6 +329,7 @@ impl Desk {
                     | "/api/settings"
                     | "/api/brief"
                     | "/api/dispatch"
+                    | "/api/approvals"
                     | "/api/devices"
                     | "/api/batch/preview"
                     | "/api/batch/start"
@@ -364,6 +368,7 @@ impl Desk {
             "/api/settings" => self.edit_settings(&bytes),
             "/api/brief" => self.brief(&bytes).await,
             "/api/dispatch" => self.dispatch(&bytes),
+            "/api/approvals" => self.answer_tool(&bytes).await,
             "/api/devices" => self.devices(&bytes).await,
             "/api/batch/preview" => self.review_batch(&bytes),
             "/api/batch/start" => self.confirm_batch(&bytes, false),

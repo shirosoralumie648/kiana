@@ -480,6 +480,7 @@ impl Ui {
         match cmd {
             "home" | "pm" => self.root(Page::Home),
             "next" => self.focus_next()?,
+            "approvals" => self.approvals.open(args)?,
             "progress" => self.root(Page::Progress),
             "dispatch" => self.open_card(None, None)?,
             "board" | "tasks" => self.root(Page::Tasks),

@@ -110,6 +110,7 @@ async fn execute(mut args: &[String], policy: SettingsLoadPolicy) -> Result<(Str
         custom.as_deref(),
         policy.skip_user_project_local,
         preview,
+        false,
     )
     .await?;
     let snapshot = inspect(&root)?;
@@ -122,6 +123,7 @@ async fn run_reviewed(
     custom: Option<&Path>,
     no_config: bool,
     preview: bool,
+    desk: bool,
 ) -> Result<Vec<Outcome>, String> {
     let mut results = vec![Outcome::Preview; jobs.len()];
     if !preview {
@@ -148,7 +150,7 @@ async fn run_reviewed(
             // binding, acceptance and claim state after acquiring its own lease.
             let futures = running
                 .iter()
-                .map(|(_, job)| take(job, &exe, agent, custom, no_config));
+                .map(|(_, job)| take(job, &exe, agent, custom, no_config, desk));
             let outcomes = futures::future::join_all(futures).await;
             for ((i, _), outcome) in running.into_iter().zip(outcomes) {
                 results[i] = outcome;
@@ -201,14 +203,26 @@ fn take_process(
     child
 }
 
+/// Only an already confirmed desk action may outlive the viewing client.
+/// A preview or read still dies with its owner, as does a cancelled CLI run.
+fn detach(child: &mut tokio::process::Command) {
+    child.kill_on_drop(false);
+    #[cfg(unix)]
+    child.process_group(0);
+}
+
 async fn take(
     job: &Job<'_>,
     exe: &Path,
     agent: &Path,
     custom: Option<&Path>,
     no_config: bool,
+    desk: bool,
 ) -> Outcome {
     let mut child = take_process(job, exe, agent, custom, no_config);
+    if desk {
+        detach(&mut child);
+    }
     match child.status().await {
         Ok(status) if status.success() => Outcome::Finished,
         Ok(status) if status.code() == Some(UPSTREAM_STATUS) => Outcome::CheckUpstream,

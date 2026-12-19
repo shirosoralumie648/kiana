@@ -5,17 +5,25 @@ use kiana_session::personal_home::progress as desk;
 
 impl Ui {
     pub(super) fn progress_items(&self) -> Vec<Item> {
-        self.progress
-            .items
+        self.approvals
+            .cards
             .iter()
-            .map(|row| {
+            .map(|card| {
+                Item::new(
+                    format!("approval/{}", card.request_id),
+                    format!("{} · {} 需要审批", card.project, card.tool),
+                    &card.summary,
+                    "需要你",
+                )
+            })
+            .chain(self.progress.items.iter().map(|row| {
                 let key = if row.project {
                     format!("ticket/{}", row.id)
                 } else {
                     row.id.clone()
                 };
                 Item::new(key, &row.title, &row.detail, row.group.label())
-            })
+            }))
             .collect()
     }
 
@@ -202,7 +210,7 @@ pub(super) fn ticket_text(t: &Value, log: bool) -> String {
         rows.push(format!("候选版本  {}", value(&p["workspaceRevision"])));
     }
     if t["state"] == "needs_review" || t["state"] == "failed" {
-        rows.push("请去项目终端处理审批、澄清或故障。重试会创建新的派工卡。".into());
+        rows.push("请检查项目记录中的拒绝、澄清或故障原因。重试会创建新的派工卡。".into());
     }
     if let Some(hint) = t["takeHint"].as_str() {
         rows.push(hint.into());

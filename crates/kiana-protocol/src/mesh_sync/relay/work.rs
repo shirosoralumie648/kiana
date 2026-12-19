@@ -19,7 +19,7 @@ pub struct WorkDispatch {
 }
 
 /// Decisions are scoped to a live request for this task. A ticket grant is
-/// discarded on completion, disconnect from the local broker, or expiry.
+/// held by the local receiver and discarded when this ticket Run ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkDecision {

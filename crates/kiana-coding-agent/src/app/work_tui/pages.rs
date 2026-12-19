@@ -309,7 +309,7 @@ impl Ui {
         match &self.page {
             Page::Progress => format!(
                 "进行中   /   需要你 {} · 在做 {} · 近 7 天已交付 {}",
-                self.progress.action,
+                self.progress.action + self.approvals.cards.len(),
                 self.progress.working,
                 self.progress
                     .items
@@ -478,6 +478,10 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("F4  Enter  S", "选工作包，请 Sub-PM 补充同级分工"),
     ("步骤  N / E / X", "添加、修改、移除。U 核对并恢复触发器"),
     ("F2  Enter", "查看工单或团队任务。/tasks 进入原团队任务列表"),
+    (
+        "/approvals",
+        "查看待处理的项目审批，A 允许一次，T 本次派工，D 拒绝",
+    ),
     ("/dispatch", "重开派工卡。Enter 开始，E 改要求，P 只出计划"),
     ("工单详情", "V 看回执，A 收下，R 返工或重试，X 标为已读"),
     ("步骤  S / I", "查看 Sub-PM 简报或引用的交付"),

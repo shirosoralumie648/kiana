@@ -124,14 +124,7 @@ fn approval_input(
         .remove("command");
     let mut args = request.args.clone();
     sanitize_display(&mut args, &[]);
-    let mut contains_secret = request.redacted_args_summary().contains("[redacted]");
-    if let Some(shell) = &request.shell {
-        let mut words = request.clone();
-        contains_secret |= shell.subcommands.iter().any(|segment| {
-            words.args = json!({"command": segment.words.join(" ")});
-            words.redacted_args_summary().contains("[redacted]")
-        });
-    }
+    let contains_secret = request.contains_sensitive_arguments();
     let safe_review = !contains_secret
         && args == request.args
         && kiana_json::js_object::stringify(&args).len() <= 65536;
@@ -221,14 +214,7 @@ pub(in crate::daemon) fn worker_preview(
         return None;
     }
     let request = (session.permission_request_resolver())(&record.tool, args.clone(), false)?;
-    let mut contains_secret = request.redacted_args_summary().contains("[redacted]");
-    if let Some(shell) = &request.shell {
-        let mut words = request.clone();
-        contains_secret |= shell.subcommands.iter().any(|segment| {
-            words.args = json!({"command": segment.words.join(" ")});
-            words.redacted_args_summary().contains("[redacted]")
-        });
-    }
+    let contains_secret = request.contains_sensitive_arguments();
 
     let mut display = args.clone();
     sanitize_display(&mut display, &[]);

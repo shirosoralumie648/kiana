@@ -257,6 +257,7 @@ impl DeskExecutor for BrowserProjects {
         let Some(mut command) = self.decision_process(id, alias, false) else {
             return false;
         };
+        detach(&mut command);
         let Ok(mut child) = command
             .args(["--reply-stdin", key])
             .stdin(Stdio::piped())
@@ -299,6 +300,7 @@ impl DeskExecutor for BrowserProjects {
             self.custom.as_deref(),
             self.no_config,
             false,
+            true,
         )
         .await
         else {

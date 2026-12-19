@@ -148,7 +148,8 @@ impl Desk {
         }
     }
 
-    pub(super) fn snapshot(&self) -> Response<ServerBody> {
+    pub(super) async fn snapshot(&self) -> Response<ServerBody> {
+        let approvals = self.pending_tools().await;
         let Ok(view) = self.session.desk_overview() else {
             return text_response(StatusCode::CONFLICT, "desk unavailable");
         };
@@ -160,7 +161,7 @@ impl Desk {
                 "stopping":chat.stopping, "problem":chat.problem,
                 "model":selected_model_id(&self.session),
                 "progress":self.office.board().ok().map(|b| kiana_session::personal_home::progress::overview(&b, &view)),
-                "portfolio":view,
+                "portfolio":view, "approvals":approvals,
                 "dispatch":chat.pending.is_none() && self.session.has_dispatch_card(),
                 "draft":chat.pending.is_none() && self.session.has_private_brief(),
                 "deviceDraft":chat.pending.is_none() && self.session.has_device_brief(),

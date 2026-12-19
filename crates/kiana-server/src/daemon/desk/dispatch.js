@@ -195,10 +195,57 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     }
     if (p?.checkResults?.length) field('验收结果',p.checkResults.map((r,i) => (i+1) + '. ' + r.family + ' · ' + r.status).join('\n'));
     if (p?.workspaceRevision) field('候选版本',p.workspaceRevision);
-    if (row.state === 'needs_review' || row.state === 'failed') field('下一步','请去项目终端处理审批、澄清或故障。重试需要再次确认。');
+    if (row.state === 'needs_review' || row.state === 'failed') field('下一步','请检查项目记录中的拒绝、澄清或故障原因。重试需要再次确认。');
     if (row.receipt) field('项目回执与验收记录',JSON.stringify(row.receipt,null,2));
     else if (row.state !== 'queued') field('执行记录','项目尚未提供执行记录。');
     options(row,actions,true);
+  }
+  function approval(card) {
+    page('approval','需要你 · 项目审批');
+    focusId = card.requestId;
+    field('项目和工具',card.project + ' · ' + card.tool);
+    field('参数摘要',card.summary);
+    field('原因',card.reason);
+    field('工单',card.ticketId);
+    field('Work 和 Run',card.workId + ' · ' + card.runId);
+    field('请求编号',card.requestId);
+    field('超时自动拒绝',stamp(card.expiresAt));
+    if (card.allowTicket) field('本次派工范围','限这一张工单的当前 Run，高风险操作仍需单独确认。');
+    const reason = document.createElement('input');
+    reason.placeholder = '拒绝时请填写说明';
+    reason.setAttribute('aria-label','拒绝说明');
+    reason.maxLength = 512;
+    body.append(reason);
+    async function answer(decision) {
+      if (busy || showing !== 'approval' || focusId !== card.requestId) return;
+      const text = reason.value.trim();
+      if (decision === 'deny' && (!text || new TextEncoder().encode(text).length > 512)) {
+        $('#dispatch-status').textContent = '请填写拒绝说明，限 512 字节。';
+        reason.focus();
+        return;
+      }
+      const start = current().connection;
+      busy = true;
+      try {
+        const response = await request('approvals', {requestId:card.requestId, ticketId:card.ticketId,
+          decision, reason:decision === 'deny' ? text : undefined});
+        if (current().connection !== start) return;
+        if (response.status === 401) return disconnect();
+        if (showing === 'approval' && focusId === card.requestId) close();
+        if (!response.ok) warn('请求已变化或无法处理。请重新核对审批。');
+        else {
+          result.textContent = {deny:'已拒绝，原因已送达执行者。',once:'已允许这一次。',ticket:'已允许本次派工，授权随本次运行结束。'}[decision];
+          result.hidden = false;
+        }
+      } catch {
+        if (current().connection === start) warn('无法确认审批结果，请刷新后核对。不会自动重试。');
+      } finally {
+        if (current().connection === start) { busy = false; await refresh(); }
+      }
+    }
+    actions.append(button('稍后处理',close),button('拒绝并说明',()=>answer('deny')));
+    if (card.allowTicket) actions.append(button('本次派工都允许',()=>answer('ticket')));
+    if (card.allowOnce) actions.append(button('允许这一次',()=>answer('once'),true));
   }
   function progress() {
     const data = current().view?.progress;
@@ -206,7 +253,13 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     page('progress','进行中');
     for (const [group,label] of [['action','需要你'],['working','在做'],['delivered','已交付 · 近 7 天']]) {
       const items = data.items.filter(row => row.group === group);
-      body.append(node('h3',label + '  ' + items.length));
+      const cards = group === 'action' ? current().view?.approvals || [] : [];
+      body.append(node('h3',label + '  ' + (items.length + cards.length)));
+      for (const card of cards) {
+        const control = button(card.project + ' · ' + card.tool + ' 需要审批',()=>approval(card));
+        control.append(node('small',card.summary));
+        body.append(control);
+      }
       for (const item of items) {
         const control = button(item.title,()=> {
           if (item.project) details(item.id);
@@ -216,15 +269,17 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
         body.append(control);
       }
     }
-    if (!data.items.length) field('暂无工作','向管家交代一件事，或在团队里创建任务。');
+    if (!data.items.length && !current().view?.approvals?.length) field('暂无工作','向管家交代一件事，或在团队里创建任务。');
   }
   function update(view) {
     review.hidden = !view.dispatch;
     if (pending && (pending.revision !== view.revision || !pending.card.ticket && !pending.card.parent && !view.dispatch)) close();
     const p = view.progress;
     summary.hidden = !p;
-    if (p) summary.textContent = '需要你 ' + p.action + ' · 在做 ' + p.working + ' · 今天交付 ' + p.today + '  ›';
-    const now = JSON.stringify([p,view.portfolio.tickets]);
+    const cards = view.approvals || [];
+    if (showing === 'approval' && !cards.some(card => card.requestId === focusId)) close();
+    if (p) summary.textContent = '需要你 ' + (p.action + cards.length) + ' · 在做 ' + p.working + ' · 今天交付 ' + p.today + '  ›';
+    const now = JSON.stringify([p,view.portfolio.tickets,cards]);
     if (latest !== now && (showing === 'progress' || showing === 'detail')) {
       const scroll = body.scrollTop;
       if (showing === 'progress') progress();

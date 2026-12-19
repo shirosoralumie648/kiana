@@ -38,6 +38,9 @@ impl Ui {
                 self.filter = (self.filter + 1) % 5;
                 self.sync_selection();
             }
+            Page::Progress if open && id.starts_with("approval/") => {
+                self.approvals.open(&id["approval/".len()..])?;
+            }
             Page::Progress if open && id.starts_with("ticket/") => {
                 self.go(Page::Ticket(id["ticket/".len()..].to_owned()));
             }

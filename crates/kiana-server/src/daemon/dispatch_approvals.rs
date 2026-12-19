@@ -106,6 +106,11 @@ fn parse_decision(bytes: &[u8]) -> Option<(String, ApprovalDecide)> {
             .as_deref()
             .is_some_and(|reason| reason.len() > 512 || sanitize_text(reason, &[]) != reason)
         || (decision.decision != ApprovalDecision::Deny && decision.reason.is_some())
+        || (decision.decision == ApprovalDecision::Deny
+            && decision
+                .reason
+                .as_deref()
+                .is_none_or(|reason| reason.trim().is_empty()))
     {
         return None;
     }

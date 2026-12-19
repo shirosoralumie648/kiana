@@ -5,6 +5,7 @@ use crate::terminal_ui::menu::{Choice, cycle, filter};
 
 const ACTIONS: &[(&str, &str)] = &[
     ("next", "定位优先事项  ·  Ctrl+G"),
+    ("approvals", "查看待处理的项目审批"),
     ("pmp", "按交付组队  ·  主 PM"),
     ("flat", "手动分工，无需模型"),
     ("owners", "分工与阻塞"),
@@ -187,6 +188,9 @@ impl Ui {
     }
 
     pub(super) fn focus_next(&mut self) -> Result<()> {
+        if !self.approvals.cards.is_empty() {
+            return self.approvals.open("");
+        }
         if let Some(first) = self
             .progress
             .items

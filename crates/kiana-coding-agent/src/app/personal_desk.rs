@@ -306,6 +306,21 @@ fn read_answer() -> Result<crate::ephemeral::SecretString, &'static str> {
     Ok(line.to_owned().into())
 }
 
+fn approval_timeout() -> Result<Option<u64>, String> {
+    std::env::var("KIANA_WORK_APPROVAL_TIMEOUT_MS")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (100..=86_400_000).contains(n))
+                .ok_or_else(|| {
+                    "KIANA_WORK_APPROVAL_TIMEOUT_MS 应在 100 到 86400000 毫秒之间。".to_owned()
+                })
+        })
+        .transpose()
+}
+
 pub(super) async fn receive(
     session: &kiana_session::agent_session::AgentSession,
     handoff: &Handoff,
@@ -328,29 +343,21 @@ pub(super) async fn receive(
     let sources: Vec<_> = source_dirs.iter().map(PathBuf::from).collect();
     // Only user-reviewed dispatches have an owner capable of receiving Ask.
     // Headless direct work take retains its fail-closed behavior.
-    let _approvals =
-        match handoff {
-            Handoff::Take {
-                id,
-                reviewed: Some(_),
-            }
-            | Handoff::Decision {
-                id,
-                reply_key: Some(_),
-                ..
-            } => {
-                let ttl =
-                    std::env::var("KIANA_WORK_APPROVAL_TIMEOUT_MS")
-                        .ok()
-                        .map(|value| {
-                            value.parse::<u64>().ok().filter(|n| (100..=86_400_000).contains(n))
-                    .ok_or("KIANA_WORK_APPROVAL_TIMEOUT_MS 应在 100 到 86400000 毫秒之间。")
-                        })
-                        .transpose()?;
-                Some(kiana_server::daemon::dispatch_approvals::bind(session, id, ttl).await?)
-            }
-            _ => None,
-        };
+    let _approvals = match handoff {
+        Handoff::Take {
+            id,
+            reviewed: Some(_),
+        }
+        | Handoff::Decision {
+            id,
+            reply_key: Some(_),
+            ..
+        } => {
+            let ttl = approval_timeout()?;
+            Some(kiana_server::daemon::dispatch_approvals::bind(session, id, ttl).await?)
+        }
+        _ => None,
+    };
     match handoff {
         Handoff::Reconcile { id } => portfolio::reconcile(session, id).await,
         Handoff::Result { id } => {

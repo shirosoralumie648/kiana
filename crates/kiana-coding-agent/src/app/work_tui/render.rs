@@ -149,19 +149,26 @@ impl Ui {
         }
         if self.page == Page::Home || self.page == Page::Progress {
             let p = &self.progress;
+            let action = p.action + self.approvals.cards.len();
             let summary = if w < 65 {
-                format!("需要你 {} · 在做 {}", p.action, p.working)
+                format!("需要你 {} · 在做 {}", action, p.working)
             } else {
                 format!(
                     "需要你 {} · 在做 {} · 今天交付 {}",
-                    p.action, p.working, p.today
+                    action, p.working, p.today
                 )
             };
-            right.push(t.ink(if p.action > 0 { Peach } else { Hint }, &summary));
+            right.push(t.ink(if action > 0 { Peach } else { Hint }, &summary));
             actions.push(pointer::tab(1));
-        } else if self.progress.action > 0 {
+        } else if self.progress.action + self.approvals.cards.len() > 0 {
             actions.push(Target::Command("next"));
-            right.push(t.ink(Peach, &format!("{} 需处理", self.progress.action)))
+            right.push(t.ink(
+                Peach,
+                &format!(
+                    "{} 需处理",
+                    self.progress.action + self.approvals.cards.len()
+                ),
+            ))
         }
         if self.client.busy() {
             actions.push(pointer::tab(0));
@@ -487,6 +494,9 @@ impl Ui {
     }
     pub(super) fn render(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
         let t = self.theme;
+        if let Some(frame) = self.approvals.frame(t, cols, rows) {
+            return frame;
+        }
         let inset = if cols < 33 {
             0
         } else if cols < 78 {

@@ -168,6 +168,25 @@ impl Preview {
 }
 
 impl Ui {
+    fn progress_preview(&self, id: &str, pane: &mut Preview) {
+        if let Some(id) = id.strip_prefix("approval/")
+            && let Some(card) = self
+                .approvals
+                .cards
+                .iter()
+                .find(|card| card.request_id == id)
+        {
+            pane.heading("项目审批 · Enter 查看");
+            pane.text(&card.summary);
+            pane.text(&card.reason);
+        } else if let Some(id) = id.strip_prefix("ticket/")
+            && let Some(row) = self.ticket(id)
+        {
+            pane.heading("工单详情");
+            pane.text(&progress::ticket_text(row, false));
+        }
+    }
+
     pub(super) fn preview(&self, item: &Item, w: usize) -> Vec<String> {
         let mut pane = Preview {
             theme: self.theme,
@@ -228,12 +247,8 @@ impl Ui {
                     }
                 }
             }
-            Page::Progress
-                if let Some(id) = id.strip_prefix("ticket/")
-                    && let Some(row) = self.ticket(id) =>
-            {
-                pane.heading("工单详情");
-                pane.text(&progress::ticket_text(row, false));
+            Page::Progress if id.starts_with("approval/") || id.starts_with("ticket/") => {
+                self.progress_preview(id, &mut pane)
             }
             Page::Tasks | Page::Progress if let Ok(r) = self.board.run(id) => pane.run(r),
             Page::Run(run) if let Ok((r, i)) = self.run_step(run) => pane.stage(r, i),

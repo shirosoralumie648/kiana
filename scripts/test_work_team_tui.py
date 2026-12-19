@@ -76,7 +76,15 @@ class Stub(BaseHTTPRequestHandler):
                 if hasattr(self.server, "worker_started"):
                     self.server.worker_started.set()
                     self.server.worker_continue.wait(timeout=30)
-                if any(m["role"] == "tool" for m in request["messages"]):
+                actions = getattr(self.server, "approval_actions", [])
+                replies = [m for m in request["messages"] if m["role"] == "tool"]
+                if len(replies) < len(actions):
+                    name, args = actions[len(replies)]
+                    self.server.ask_started.set()
+                    choice.update(finish_reason="tool_calls", delta={"tool_calls": [dict(
+                        index=0, id=f"action-{len(replies)}", type="function",
+                        function=dict(name=name, arguments=json.dumps(args)))]})
+                elif replies:
                     choice["delta"]["content"] = "PRIVATE_SITE_RESULT"
                 else:
                     choice.update(finish_reason="tool_calls", delta={"tool_calls": [dict(

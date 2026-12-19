@@ -146,6 +146,7 @@ struct Ui {
     portfolio: Value,
     progress: kiana_session::personal_home::progress::Progress,
     card: Option<dispatch::Review>,
+    approvals: crate::terminal_ui::approvals::Approvals,
     card_painted: bool,
     team: String,
     page: Page,
@@ -188,6 +189,7 @@ impl Ui {
         let portfolio = session.desk_overview()?;
         let (history, _) = client.snapshot();
         Ok(Self {
+            approvals: crate::terminal_ui::approvals::Approvals::new(&session, false),
             session,
             catalog: Default::default(),
             office,
@@ -431,6 +433,10 @@ impl Ui {
             self.completed().await;
             draw = true;
         }
+        if self.approvals.poll(&mut self.message).await {
+            self.sync_selection();
+            draw = true;
+        }
         draw |= self.dispatch();
         if let Some(status) = self.catalog.poll().await
             && self.page == Page::Models
@@ -479,6 +485,17 @@ pub(super) async fn open(
         draw |= resized;
         let mut stale = draw;
         for input in batch {
+            if ui.approvals.active() {
+                ui.approvals
+                    .input(input, stale || draw, &mut ui.message)
+                    .await;
+                draw = true;
+                if !ui.approvals.active() {
+                    ui.sync_selection();
+                    break;
+                }
+                continue;
+            }
             let result = match input {
                 Input::Pointer(p) => {
                     if stale || draw && p.gesture == mouse::Gesture::Click {

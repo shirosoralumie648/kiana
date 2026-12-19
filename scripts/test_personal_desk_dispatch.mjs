@@ -302,3 +302,84 @@ test('owner browser confirms a visible card, opens the live timeline and acknowl
   assert.equal((await web.read()).portfolio.tickets[0].state,'accepted');
   assert.deepEqual(errors,[]);
 });
+
+async function approvalFixture(t) {
+  const actions = [];
+  const setup = await fixture(t, query => {
+    const tools = query.tools?.map(tool => tool.function.name) || [];
+    const replied = query.messages.some(m=>m.role==='tool');
+    if (tools.includes('dispatch_project')) {
+      return replied ? '请核对派工卡' : {name:'dispatch_project',args:{
+        project:'gallery',objective:'核对现场说明',acceptance_criteria:['file:README.md exists']
+      }};
+    }
+    if (tools.includes('read')) {
+      actions.push(query);
+      return replied ? '审查完毕' : {name:'bash',args:{command:'printf OWNER_REVIEWED'}};
+    }
+    return JSON.stringify({action:'dispatch',steps:['核对说明']});
+  });
+  const {env,initProject,cli,open} = setup;
+  env.KIANA_WORK_APPROVAL_TIMEOUT_MS='20000';
+  const path = join(env.KIANA_CODING_AGENT_DIR,'settings.json');
+  const config = JSON.parse(await readFile(path,'utf8'));
+  await initProject();
+  await cli('link','gallery');
+  const web = await open('--project-dir','.');
+  // Keep PM proposal permissions independent of the project execution policy.
+  config.permissions = {mode:'default'};
+  await writeFile(path,JSON.stringify(config));
+  assert.equal((await decide(web,await propose(web))).status,200);
+  const snapshot = await waitFor(web, v=>v.approvals.length===1);
+  const [card] = snapshot.approvals;
+  const {requestId,ticketId,runId,workId} = card;
+  assert.ok(requestId && ticketId && runId && workId && card.allowOnce && card.allowTicket);
+  assert.equal(snapshot.portfolio.tickets[0].id,ticketId);
+  assert.match(card.summary,/OWNER_REVIEWED/);
+  assert.ok(!JSON.stringify(card).includes(env.HOME));
+  return {...setup,actions,web,answer:{requestId,ticketId,decision:'once'}};
+}
+
+test('owner approval is bound to its live request and accepts exactly one answer', {timeout:90000}, async t=>{
+  const {web,answer} = await approvalFixture(t);
+  const post = (patch={},origin)=>web.post('approvals',{...answer,...patch},origin);
+  assert.equal((await post({},'https://unrelated.invalid')).status,403);
+  assert.equal((await post({ticketId:'unrelated'})).status,409);
+  assert.equal((await post({decision:'deny',reason:'  '})).status,409);
+  assert.equal((await post({token:'extra'})).status,400);
+  const answers = await Promise.all([post(),post()]);
+  assert.deepEqual(answers.map(r=>r.status).sort(),[200,409]);
+  const view = await waitFor(web,v=>v.portfolio.tickets[0].state==='accepted');
+  assert.deepEqual(view.approvals,[]);
+  assert.equal((await post()).status,409);
+});
+
+test('owner browser reopens a pending request and rejects it with a reason', {
+  timeout:90000, skip:!process.env.KIANA_PLAYWRIGHT,
+}, async t=>{
+  const {open,close,answer} = await approvalFixture(t);
+  await close();
+  const web = await open('--project-dir','.');
+  const {chromium} = await import(pathToFileURL(process.env.KIANA_PLAYWRIGHT));
+  const browser = await chromium.launch({headless:true,executablePath:process.env.KIANA_CHROME});
+  t.after(()=>browser.close());
+  const p = await browser.newPage({viewport:{width:390,height:844}});
+  p.setDefaultTimeout(10000);
+  const errors=[];
+  p.on('pageerror',e=>errors.push(e.message));
+  await p.goto(web.url);
+  await p.locator('#progress-toggle').filter({hasText:'需要你 1'}).click();
+  await p.locator('#dispatch-body button').filter({hasText:'需要审批'}).click();
+  await p.locator('#dispatch-body').getByText(/OWNER_REVIEWED/).waitFor();
+  assert.equal((await web.read()).approvals[0].requestId,answer.requestId);
+  const reject = p.getByRole('button',{name:'拒绝并说明'});
+  await reject.click();
+  await p.getByText(/请填写拒绝说明/).waitFor();
+  await p.getByLabel('拒绝说明',{exact:true}).fill('请使用已有记录');
+  const posted = p.waitForResponse(r=>r.url()===web.origin+'/api/approvals');
+  await reject.click();
+  assert.equal((await posted).status(),200);
+  await waitFor(web,v=>v.approvals.length===0);
+  assert.equal((await web.post('approvals',answer)).status,409);
+  assert.deepEqual(errors,[]);
+});

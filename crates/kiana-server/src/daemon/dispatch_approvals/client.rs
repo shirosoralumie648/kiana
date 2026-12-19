@@ -118,8 +118,13 @@ pub async fn decide(
         .as_deref()
         .is_some_and(|reason| reason.len() > 512 || sanitize_text(reason, &[]) != reason)
         || (decision != WorkDecision::Deny && params.reason.is_some())
+        || (decision == WorkDecision::Deny
+            && params
+                .reason
+                .as_deref()
+                .is_none_or(|reason| reason.trim().is_empty()))
     {
-        return Err("拒绝说明限 512 字节，请勿填写密钥或控制字符。".into());
+        return Err("请填写拒绝说明，限 512 字节，请勿填写密钥或控制字符。".into());
     }
     let response = tokio::time::timeout(Duration::from_secs(3), request(endpoint, Some(params)))
         .await
