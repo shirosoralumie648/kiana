@@ -390,7 +390,16 @@ pub enum AuthState {
 /// 映射 auth.json 状态。详情只包含路径与条目数量，不包含任何键值。
 pub fn evaluate_auth(path: &Path, state: &AuthState) -> Check {
     match state {
-        AuthState::Missing | AuthState::Empty | AuthState::Configured(0) => Check::warn(
+        // A clean install and an unauthenticated local endpoint don't need
+        // an auth file. A present but empty file can indicate a failed setup.
+        AuthState::Missing => Check::ok(
+            "auth",
+            format!(
+                "{} (未保存渠道密钥，可用 /login 配置或使用免密渠道)",
+                path.display()
+            ),
+        ),
+        AuthState::Empty | AuthState::Configured(0) => Check::warn(
             "auth",
             format!("{} (no provider credentials configured)", path.display()),
             "configure a provider API key (environment variable or auth.json); \
@@ -443,6 +452,18 @@ pub(super) fn probe_auth(path: &Path) -> AuthState {
 // ---------------------------------------------------------------------------
 // 会话目录、磁盘与日志
 // ---------------------------------------------------------------------------
+/// Missing and empty directories are expected before the first session.
+/// Keep showing the diagnosis if the directory can't be inspected.
+fn no_session_history(agent_dir: &Path) -> bool {
+    let root = super::non_empty_env(super::ENV_SESSION_DIR)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| agent_dir.join("sessions"));
+    match std::fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Configuration diagnostics included in the report's config section.
 pub fn collect_config_checks(agent_dir: &Path) -> Vec<Check> {
     let mut checks = Vec::with_capacity(2);
@@ -462,6 +483,9 @@ pub fn collect_config_checks(agent_dir: &Path) -> Vec<Check> {
     let heartbeat = inspect_heartbeat(agent_dir);
     checks.push(match heartbeat.status {
         HeartbeatStatus::Running => Check::ok(CONFIG_WATCH_CHECK, heartbeat.detail),
+        HeartbeatStatus::Unavailable if no_session_history(agent_dir) => {
+            Check::ok(CONFIG_WATCH_CHECK, "尚未运行会话，首次启动后检查配置监听")
+        }
         HeartbeatStatus::Stale | HeartbeatStatus::Malformed | HeartbeatStatus::Unavailable => {
             Check::warn(
                 CONFIG_WATCH_CHECK,

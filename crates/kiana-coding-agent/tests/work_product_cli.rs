@@ -505,6 +505,9 @@ fn doctor_strict_preserves_report_shape_and_detects_warnings() {
         .env("KIANA_SKIP_VERSION_CHECK", "1")
         .args(["doctor", "--strict", "--json"]));
     code(&clean, 0);
+    // An explicitly empty credential file is actionable. Merely choosing
+    // offline operation is a supported clean configuration.
+    fs::write(workspace.agent.join("auth.json"), "{}").unwrap();
     let warning = workspace.run(&["doctor", "--offline", "--json"]);
     let strict = workspace.run(&["doctor", "--offline", "--strict", "--json"]);
     code(&warning, 0);

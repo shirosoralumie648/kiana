@@ -98,7 +98,7 @@ fn telemetry_check_status() {
         true,
         None,
     );
-    assert_eq!(classify_telemetry(&status).status, CheckStatus::Warn);
+    assert_eq!(classify_telemetry(&status).status, CheckStatus::Ok);
     status.telemetry.disabled_reason = None;
     status.telemetry.enabled = true;
     assert_eq!(classify_telemetry(&status).status, CheckStatus::Ok);

@@ -371,9 +371,12 @@ pub fn evaluate_sandbox<'a>(
         Check::fail("sandbox", detail, unavailable_hint)
     } else if explicitly_disabled {
         Check::ok("sandbox", detail)
+    } else if unconfigured && status.available {
+        detail.push_str("; 使用默认沙箱配置");
+        Check::ok("sandbox", detail)
     } else if unconfigured {
-        detail.push_str("; no explicit sandbox configuration");
-        Check::warn("sandbox", detail, config_hint)
+        // A missing backend is still actionable even with default settings.
+        Check::warn("sandbox", detail, unavailable_hint)
     } else if diagnostics
         .iter()
         .any(|(status, _)| *status == CheckStatus::Warn)

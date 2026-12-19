@@ -405,6 +405,10 @@ pub fn classify_telemetry(
         );
     }
     if let Some(reason) = disabled_reason {
+        // Respect intentional opt-outs while still surfacing exporter errors.
+        if matches!(reason, "offline" | "settings" | "environment") {
+            return Check::ok("telemetry", format!("disabled ({reason})"));
+        }
         return Check::warn(
             "telemetry",
             format!("disabled ({reason})"),

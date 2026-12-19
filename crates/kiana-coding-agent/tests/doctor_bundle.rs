@@ -313,6 +313,7 @@ fn doctor_bundle_requires_direct_cli_for_export() {
 fn doctor_bundle_writes_a_report_for_failed_checks_and_preserves_an_existing_file() {
     let workspace = Workspace::new();
     fs::write(workspace.agent.join("settings.json"), "{").unwrap();
+    fs::write(workspace.agent.join("auth.json"), "{}").unwrap();
     let args = ["doctor", "--bundle", "support.zip"];
     let path = workspace.cwd.join("support.zip");
 

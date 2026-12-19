@@ -124,13 +124,31 @@ fn doctor_reports_environment_and_exits_zero_in_a_clean_setup() {
             result.stdout
         );
     }
-    // 干净的 agent 目录没有凭据：这是 WARN（可用但需要用户配置），不影响退出码。
     assert!(
-        result.stdout.contains("[WARN] auth:") && result.stdout.contains("no provider credentials"),
+        result.stdout.contains("[OK]   auth:") && result.stdout.contains("未保存渠道密钥"),
         "unexpected stdout: {}",
         result.stdout
     );
     assert!(result.stderr.is_empty(), "stderr: {}", result.stderr);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn default_install_has_no_setup_warnings_on_a_supported_host() {
+    let root = create_workspace();
+    let result = run_doctor_with_sandbox_env(&root, &["doctor", "--strict"], "first", None);
+    // A host without a compatible backend must retain the actionable warning.
+    if sandbox_line(&result).contains("available=true") {
+        assert_eq!(result.code, 0, "{}", result.stdout);
+        assert!(!result.stdout.contains("[WARN]"), "{}", result.stdout);
+        assert!(
+            sandbox_line(&result).contains("使用默认"),
+            "{}",
+            result.stdout
+        );
+    } else {
+        assert_ne!(result.code, 0);
+    }
 }
 
 #[test]
@@ -369,6 +387,14 @@ fn doctor_reports_config_watch_from_heartbeat() {
         report
     };
 
+    let first = check_watch("watch-first-start", "ok");
+    assert!(
+        first["config"]["watch"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("首次启动")
+    );
+    fs::create_dir_all(agent.join("sessions/project")).unwrap();
     let missing = check_watch("watch-missing", "warn");
     assert_eq!(
         missing["config"]["watch"]["detail"],
@@ -538,7 +564,7 @@ fn doctor_json_includes_config_layer_view() {
     }
     assert_ne!(config["fingerprint"], user["fingerprint"]);
     assert_ne!(config["fingerprint"], project["fingerprint"]);
-    assert_eq!(config["watch"]["status"], "warn");
+    assert_eq!(config["watch"]["status"], "ok");
     assert_eq!(config["audit"]["status"], "ok");
 
     let config_text = kiana_json::stringify_pretty(config, 2).replace(root_str, "<workspace>");
@@ -630,7 +656,7 @@ fn sandbox_doctor_reports_local_origin_only_after_project_trust() {
 }
 
 #[test]
-fn sandbox_doctor_unset_configuration_advertises_both_configuration_forms() {
+fn sandbox_doctor_unset_configuration_uses_defaults() {
     let root = create_workspace();
     fs::write(
         root.join("agent/settings.json"),
@@ -641,13 +667,9 @@ fn sandbox_doctor_unset_configuration_advertises_both_configuration_forms() {
 
     assert_eq!(result.code, 0, "{}", result.stdout);
     let line = sandbox_line(&result);
-    assert!(line.starts_with("[WARN] sandbox:"), "{line}");
+    assert!(line.starts_with("[OK]   sandbox:"), "{line}");
     assert!(line.contains("origin=builtin"), "{line}");
-    assert!(
-        result.stdout.contains("set sandbox.mode or use --sandbox"),
-        "{}",
-        result.stdout
-    );
+    assert!(line.contains("使用默认"), "{line}");
 }
 
 #[test]

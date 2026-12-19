@@ -127,9 +127,8 @@ expression: config_text
     }
   ],
   "watch": {
-    "status": "warn",
-    "detail": "config watcher is not running (no heartbeat)",
-    "hint": "start a session to refresh the config watcher"
+    "status": "ok",
+    "detail": "尚未运行会话，首次启动后检查配置监听"
   },
   "audit": {
     "status": "ok",

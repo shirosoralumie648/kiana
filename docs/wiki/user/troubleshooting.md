@@ -37,6 +37,8 @@ kiana mcp list --json
 kiana list
 ```
 
+首次安装时，使用系统可用的默认沙箱且尚无会话记录，`sandbox` 和 `config.watch` 都显示 `OK`。缺少本机凭据文件时可以使用免密渠道，离线时遥测关闭也属于预期状态。已有会话却没有监听心跳、心跳损坏或过期、凭据文件为空和遥测导出失败仍会显示警告。沙箱后端不可用时请查看同一行的原因。用 `kiana doctor --strict` 同时检查警告和错误。
+
 在 Agent 的 `/model` 中切换会话模型，`/runtime` 检查脱敏配置。系统终端中可用 `kiana doctor` 诊断、`kiana mcp` 管理 MCP、`kiana auth` 管理渠道凭据。
 
 > 版本号差异见 [遥测、离线与外部服务](telemetry-and-offline.md) 开头的版本说明。

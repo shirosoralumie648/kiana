@@ -106,11 +106,11 @@ fn auth_reports_configuration_without_any_values() {
     assert!(configured.detail.contains('2'));
     assert!(!configured.detail.contains("sk-"));
 
-    for state in [
-        AuthState::Missing,
-        AuthState::Empty,
-        AuthState::Configured(0),
-    ] {
+    assert_eq!(
+        evaluate_auth(path, &AuthState::Missing).status,
+        CheckStatus::Ok
+    );
+    for state in [AuthState::Empty, AuthState::Configured(0)] {
         let check = evaluate_auth(path, &state);
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.hint.is_some());
