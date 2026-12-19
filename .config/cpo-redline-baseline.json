@@ -170,26 +170,6 @@
     "crates/kiana-host/src/lifecycle.rs": {
       "2592a076848e5ff21d35ff8e68aa17e0aee43c9c73f3a6bb866d58170470e8b1": 1
     },
-    "crates/kiana-interactive/src/interactive_mode/startup.rs": {
-      "250a28ba8b51d783783222ba4029fb8e65209b3278a211591b934743ec701085": 1
-    },
-    "crates/kiana-interactive/src/workbench/core/commands.rs": {
-      "403135ca84f5d5f26e1c0f1eb99739e84cc3f9bb7e3ff2b5f93d766313ad92ad": 1,
-      "65b9eafaba9d6555afbb9ede08f6583197a4617a1094e4dcb3e761d5c5e30b9a": 1,
-      "8312762766a5f2cdf0bffa38094eb36e79682d0594c8808f8d6dd515731194d4": 1
-    },
-    "crates/kiana-interactive/src/workbench/operations/governance.rs": {
-      "0c766c2b677ab5bd3ce39ebbfb6b6cec06586cc3619b409d39730449e26894fb": 1,
-      "5d3c1f2d52c777140e880f47766b0a4b42e15f8524f3caab59194c50148d868b": 1,
-      "65b9eafaba9d6555afbb9ede08f6583197a4617a1094e4dcb3e761d5c5e30b9a": 1,
-      "9064c569c87a2018ed02bbbc4c508a80f0433095137a29e808b9b8e4fb83340a": 1,
-      "97b4575c5dffb584bdcca9b5f0e9078dcf134e83ec73dab5e76d197ee95e1683": 1,
-      "e3b45fdf9803df72493bc840c042e801470af8f5275c6bcdf48c199bf8fe4efe": 1,
-      "ead25014ba69f7085fcc858a4cac8e27e5a4e8f43afd456b426b8f7f9001d5dd": 1
-    },
-    "crates/kiana-interactive/src/workbench/review/contract.rs": {
-      "4526b2c3ab60c4e2ce39cc1733f278da462986ff4c0489d342615928d7060425": 3
-    },
     "crates/kiana-mcp/src/oauth/flow/protocol_compat.rs": {
       "0bd29ff3c7f15aca461e926e0f963bf5e9c4fe25c896fd397778114122e9e0cf": 1,
       "6a975cf50f8214baffa26c339f5af14f2fdc9f240db5a3402ad55c2f846ff9be": 1

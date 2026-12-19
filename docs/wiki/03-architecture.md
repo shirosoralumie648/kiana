@@ -27,7 +27,7 @@ flowchart BT
     tools[kiana-tools]
     ext[kiana-extensions / resources]
     session[kiana-session]
-    surfaces[kiana-interactive / kiana-server / kiana-host]
+    surfaces[kiana-selectors / kiana-server / kiana-host]
     cli[kiana-coding-agent / kiana-evals]
     json --> base --> ai --> agent --> config --> tools --> ext --> session --> surfaces --> cli
 ```
@@ -62,7 +62,8 @@ flowchart BT
 | `kiana-session` | AgentSession 装配、业务会话 API 与 Work Engine | `crates/kiana-session/src/` |
 | `kiana-lsp` | 连接外部 LSP server 的 JSON-RPC 客户端生命周期 | `crates/kiana-lsp/src/` |
 | `kiana-server` | Print、JSONL、RPC 服务模式和客户端适配 | `crates/kiana-server/src/` |
-| `kiana-interactive` | 独立 CLI 选择器、扩展组件、外部编辑器与 SDK 渲染辅助。[Agent 与 Work 的事件循环](09-terminal-ui.md)由 `kiana-coding-agent` 持有 | `crates/kiana-interactive/src/` |
+| `kiana-selectors` | 首次设置、会话和配置选择、扩展输入、外部编辑器。组件只处理局部输入和渲染 | `crates/kiana-selectors/src/` |
+| Rust SDK 的界面组件 | 对外导出的消息、工具、编辑器和选择器兼容接口。由 `sdk_exports.rs` 统一导出 | `crates/kiana-coding-agent/src/sdk_widgets/` |
 | `kiana-host` | 本机控制面、多客户端协议和 ACP 宿主 | `crates/kiana-host/src/` |
 | `kiana-coding-agent` | CLI、启动编排、模式分发、Agent 和 Work 原生终端、可选兼容客户端、升级和 SDK 导出 | `crates/kiana-coding-agent/src/` |
 | `kiana-evals` | 私有 Docker/native 任务评测运行器与报告生成 | `crates/kiana-evals/src/` |

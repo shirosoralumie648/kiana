@@ -3099,6 +3099,7 @@ name = "kiana-coding-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "ed25519-dalek",
  "encoding_rs",
  "filetime",
@@ -3115,7 +3116,6 @@ dependencies = [
  "kiana-ext-api",
  "kiana-extensions",
  "kiana-host",
- "kiana-interactive",
  "kiana-json",
  "kiana-memory",
  "kiana-policy",
@@ -3123,6 +3123,7 @@ dependencies = [
  "kiana-resources",
  "kiana-sandbox",
  "kiana-sdk",
+ "kiana-selectors",
  "kiana-server",
  "kiana-session",
  "kiana-session-core",
@@ -3139,6 +3140,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "unicode-segmentation",
  "url",
  "uuid",
  "wiremock",
@@ -3422,47 +3424,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiana-interactive"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "dirs",
- "errno",
- "futures",
- "indexmap 2.14.2",
- "insta",
- "kiana-agent-core",
- "kiana-ai",
- "kiana-config",
- "kiana-core",
- "kiana-ext-api",
- "kiana-extensions",
- "kiana-json",
- "kiana-memory",
- "kiana-policy",
- "kiana-resources",
- "kiana-session",
- "kiana-session-core",
- "kiana-tools",
- "kiana-tui",
- "libc",
- "libm",
- "pulldown-cmark",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "unicode-segmentation",
- "unicode-width 0.2.2",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "kiana-json"
 version = "0.1.0"
 dependencies = [
@@ -3649,6 +3610,26 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "kiana-selectors"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs",
+ "indexmap 2.14.2",
+ "kiana-ai",
+ "kiana-config",
+ "kiana-core",
+ "kiana-json",
+ "kiana-resources",
+ "kiana-session-core",
+ "kiana-tui",
+ "regex",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -5393,17 +5374,6 @@ checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
 dependencies = [
  "ar_archive_writer",
  "cc",
-]
-
-[[package]]
-name = "pulldown-cmark"
-version = "0.13.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
-dependencies = [
- "bitflags 2.13.2",
- "memchr",
- "unicase",
 ]
 
 [[package]]
@@ -7205,12 +7175,6 @@ name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
-
-[[package]]
-name = "unicase"
-version = "2.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbc4bc3a9f746d862c45cb89d705aa10f187bb96c76001afab07a0d35ce60142"
 
 [[package]]
 name = "unicode-id-start"

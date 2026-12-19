@@ -40,6 +40,7 @@ pub mod ops_status;
 pub mod package_manager_cli;
 pub mod protocol_cli;
 pub mod sdk_exports;
+pub mod sdk_widgets;
 pub mod self_update;
 pub mod sessions_cli;
 pub mod stats_cli;

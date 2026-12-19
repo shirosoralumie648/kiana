@@ -2,7 +2,7 @@
 
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
-use kiana_interactive::external_editor::{
+use kiana_selectors::external_editor::{
     ExternalEditorOptions, ExternalEditorResult, edit_in_external_editor,
 };
 use kiana_session::memory_admin::{

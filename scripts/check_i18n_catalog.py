@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCALES = "crates/kiana-interactive/assets/locales"
+LOCALES = "crates/kiana-selectors/assets/locales"
 PLACEHOLDER = re.compile(r"\{\{([^{}]+)\}\}")
 
 

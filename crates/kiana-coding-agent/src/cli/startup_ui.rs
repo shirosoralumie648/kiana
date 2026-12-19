@@ -74,21 +74,21 @@ use kiana_config::auth::storage::ReadOnlyAuthStorage;
 use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, PACKAGE_NAME, get_agent_dir};
-use kiana_interactive::components::extension_input::{
-    ExtensionInputComponent, ExtensionInputOptions,
-};
-use kiana_interactive::components::extension_selector::{
-    ExtensionSelectorComponent, ExtensionSelectorOptions,
-};
-use kiana_interactive::components::first_time_setup::{
-    FirstTimeSetupComponent, FirstTimeSetupModelAuthData, FirstTimeSetupModelOption,
-    FirstTimeSetupOptions, FirstTimeSetupProvider, FirstTimeSetupResult,
-};
-use kiana_interactive::model_search::get_distinct_model_name;
 use kiana_resources::package::{
     DefaultPackageManager, MissingSourceAction, PackageManager, PackageManagerOptions,
     ResolvedResource, missing_source_callback,
 };
+use kiana_selectors::components::extension_input::{
+    ExtensionInputComponent, ExtensionInputOptions,
+};
+use kiana_selectors::components::extension_selector::{
+    ExtensionSelectorComponent, ExtensionSelectorOptions,
+};
+use kiana_selectors::components::first_time_setup::{
+    FirstTimeSetupComponent, FirstTimeSetupModelAuthData, FirstTimeSetupModelOption,
+    FirstTimeSetupOptions, FirstTimeSetupProvider, FirstTimeSetupResult,
+};
+use kiana_selectors::model_search::get_distinct_model_name;
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::main_screen::TuiMainScreen;
@@ -648,7 +648,7 @@ pub(crate) async fn drive_until_settled<T>(
 /// 组件的 `requestRender` 回调都是同步的，但类型随调用方而异：`cli/config_selector.rs`
 /// 传 `Rc<dyn Fn()>`（`RequestRenderCallback` 定义在 `kiana_tui::components::loader`），
 /// `cli/session_picker.rs` 传 `RequestRenderFn = Arc<dyn Fn() + Send + Sync>`
-/// （`kiana_interactive::components::session_selector`）。驱动循环是 async 的：
+/// （`kiana_selectors::components::session_selector`）。驱动循环是 async 的：
 /// `tokio::sync::mpsc` 的无界通道让两类同步回调都能把重绘请求排队（发送不会阻塞），
 /// 循环里用 `try_recv` / `recv().await` 消费（这里不用 `Arc`/`Send` 约束，通道两端
 /// 都在同一个线程）。

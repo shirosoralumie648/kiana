@@ -45,7 +45,9 @@ kiana-resources = { workspace = true, features = ["tui"] }
 kiana-session = { workspace = true, features = ["tui"] }
 kiana-policy = { workspace = true }
 kiana-sandbox = { workspace = true }
-kiana-interactive = { workspace = true }
+kiana-selectors = { workspace = true }
+chrono.workspace = true
+unicode-segmentation.workspace = true
 kiana-server = { workspace = true, features = ["tui"] }
 reqwest = { workspace = true }
 

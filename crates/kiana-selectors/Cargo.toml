@@ -1,0 +1,24 @@
+[package]
+name = "kiana-selectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Standalone CLI session, configuration, first-use and extension selection dialogs."
+
+[dependencies]
+indexmap.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+kiana-json.workspace = true
+kiana-ai.workspace = true
+kiana-core.workspace = true
+kiana-config.workspace = true
+kiana-tui.workspace = true
+kiana-session-core.workspace = true
+kiana-resources = { workspace = true, features = ["tui"] }

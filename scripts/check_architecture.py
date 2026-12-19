@@ -361,7 +361,7 @@ _RESTRICTED_ROOTS = ("kiana-protocol", "kiana-sdk")
 _RESTRICTED_DEPENDENCIES = frozenset(
     {"kiana-coding-agent", "kiana-session", "kiana-ai", "kiana-tools"}
 )
-_TUI_CRATES = frozenset({"kiana-interactive", "kiana-tui"})
+_TUI_CRATES = frozenset({"kiana-selectors", "kiana-tui"})
 _HOST_FORBIDDEN = _TUI_CRATES | {"kiana-coding-agent"}
 _HOST_FEATURE_DEPS = frozenset(
     {

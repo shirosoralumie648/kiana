@@ -21,7 +21,7 @@
 | `crates/kiana-telemetry/` | 可观测性负责人 | 遥测契约、指标、trace context、隐私处理、OTLP 导出和关闭行为 |
 | `crates/kiana-server/`、`crates/kiana-protocol/`、`crates/kiana-sdk/` | 协议与集成负责人 | RPC、headless JSONL、daemon/ACP、控制面协议、schema 和 SDK 兼容性 |
 | `crates/kiana-mcp/`、`crates/kiana-lsp/`、`crates/kiana-env/`、`crates/kiana-host/` | 外部集成负责人 | MCP、LSP、远端执行 daemon、本地 HTTP/stdio/ACP 宿主及相关协议 |
-| `crates/kiana-coding-agent/src/{agent_tui,app/work_tui,terminal_ui}/`、`crates/kiana-tui/`、`crates/kiana-interactive/`、`third_party/codex/`、`desktop/` | 交互界面与桌面接入负责人 | Kiana TUI 组件、交互循环、终端输入与渲染、固定版本的兼容客户端、VS Code 启动扩展 |
+| `crates/kiana-coding-agent/src/{agent_tui,app/work_tui,terminal_ui}/`、`crates/kiana-tui/`、`crates/kiana-selectors/`、`third_party/codex/`、`desktop/` | 交互界面与桌面接入负责人 | Kiana TUI 组件、交互循环、终端输入与渲染、固定版本的兼容客户端、VS Code 启动扩展 |
 | `scripts/`、`.github/workflows/`、`sdks/` | 工程效率与发布负责人 | 架构门禁、生成检查、CI、安装、版本同步、发行包和 SDK 发行流程 |
 
 这里的角色是按代码责任划分的维护职责，不代表当前已配置的 GitHub 用户或 CODEOWNERS 名单。实际审查人以 `.github/CODEOWNERS` 和仓库权限配置为准。

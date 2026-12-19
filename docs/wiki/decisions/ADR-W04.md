@@ -36,7 +36,7 @@
 | --- | --- |
 | Print、JSONL、RPC 分发和事件（`print_mode_parity`、`jsonl_parity`、`rpc_dispatch_parity`、`json_event_parity`） | 保留冻结帧和序列化金样。输入夹具显式声明旧模式来验证旧语义，再用无配置启动测新默认。审批拒绝检查结构化原因，避免用全量快照掩盖安全变化。 [RPC/Print 测试](../../../crates/kiana-server/tests) |
 | CLI 帮助、默认设置和信任（`cli_smoke`、`startup_project_trust`、`config_settings_cli`、`doctor_sandbox_parity`） | 明确区分 CLI 缺省、显式兼容模式和预置信任夹具。对同一仓库分别覆盖未信任、显式信任、撤销以及无头审批。更新 help/config 金样中的默认描述，同时保留 CLI 参数别名及错误类别。 [CLI 测试](../../../crates/kiana-coding-agent/tests) |
-| TUI 按键、权限和无头裁决（`parity`、`permissions_integration`、`headless_permission`） | 保留按键与重复审批行为基线，显式覆盖 `Shift+Tab` 后模式可达、普通编辑无弹窗、越界触发、硬拒与无人可批准时退出。 [交互测试](../../../crates/kiana-interactive/tests) · [会话测试](../../../crates/kiana-session/tests/permissions_integration.rs) |
+| TUI 按键、权限和无头裁决（`parity`、`permissions_integration`、`headless_permission`） | 保留按键与重复审批行为基线，显式覆盖 `Shift+Tab` 后模式可达、普通编辑无弹窗、越界触发、硬拒与无人可批准时退出。 [交互测试](../../../crates/kiana-coding-agent/tests) · [会话测试](../../../crates/kiana-session/tests/permissions_integration.rs) |
 | Bash、文件读写与沙箱命令行金样（`bash`、`bash_sandbox`、`env_policy`、`platform_support`） | 继承环境/可读范围的用例改用夹具根和哑凭据，分别断言应用拒绝及真实 OS 子进程拒绝。可用后端和降级后端使用不同期望，子进程不得拿到宿主私钥或 Socket。 [工具测试](../../../crates/kiana-tools/tests) · [沙箱测试](../../../crates/kiana-sandbox/tests) |
 | MCP 配置、治理、项目覆盖与协议（`mcp_governance_e2e`、`mcp_policy`、`mcp_local_scope`） | 夹具只显式授权需要的 Server，Server A、B 与 Bash 同时检查环境，确保各见各的哑凭据。授权变更的结构化拒绝另立断言，既有 stdio 帧与 JSON 格式继续逐字节对照。 [扩展测试](../../../crates/kiana-extensions/tests) |
 

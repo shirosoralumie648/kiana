@@ -322,7 +322,7 @@ async fn resume_session(
     let current_session_dir = session_dir.map(str::to_string);
     let current_loader_cwd = current_cwd.clone();
     let current_loader_dir = current_session_dir.clone();
-    let current_sessions_loader: kiana_interactive::components::session_selector::SessionsLoader =
+    let current_sessions_loader: kiana_selectors::components::session_selector::SessionsLoader =
         Arc::new(move |on_progress, signal| {
             let cwd = current_loader_cwd.clone();
             let session_dir = current_loader_dir.clone();
@@ -332,7 +332,7 @@ async fn resume_session(
             })
         });
     let all_loader_dir = current_session_dir.clone();
-    let all_sessions_loader: kiana_interactive::components::session_selector::SessionsLoader =
+    let all_sessions_loader: kiana_selectors::components::session_selector::SessionsLoader =
         Arc::new(move |on_progress, signal| {
             let session_dir = all_loader_dir.clone();
             Box::pin(async move {

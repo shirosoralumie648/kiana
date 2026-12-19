@@ -20,7 +20,7 @@
 /crates/kiana-coding-agent/src/worktree_cli.rs @shirosoralumie648
 
 # Terminal UI
-/crates/kiana-interactive/                    @shirosoralumie648
+/crates/kiana-selectors/                    @shirosoralumie648
 /crates/kiana-tui/                            @shirosoralumie648
 
 # VS Code extension

@@ -99,8 +99,8 @@ L7   kiana-desktop-core  kiana-ext-api
 L8   kiana-tools
 L9   kiana-extensions
 L10  kiana-resources
-L11  kiana-session
-L12  kiana-interactive  kiana-server
+L11  kiana-session  kiana-selectors
+L12  kiana-server
 L13  kiana-host
 L14  kiana-coding-agent
 L15  kiana-evals
@@ -142,14 +142,13 @@ kiana-session          -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, 
                           kiana-extensions, kiana-json, kiana-memory, kiana-policy, kiana-protocol,
                           kiana-resources, kiana-sandbox, kiana-session-core, kiana-telemetry, kiana-tools,
                           kiana-tui
-kiana-interactive      -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
-                          kiana-extensions, kiana-json, kiana-policy, kiana-resources, kiana-session,
-                          kiana-session-core, kiana-tools, kiana-tui
+kiana-selectors        -> kiana-ai, kiana-config, kiana-core, kiana-json, kiana-resources,
+                          kiana-session-core, kiana-tui
 kiana-server           -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
                           kiana-extensions, kiana-json, kiana-protocol, kiana-session, kiana-session-core,
                           kiana-tools, kiana-tui
 kiana-coding-agent     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
-                          kiana-extensions, kiana-interactive, kiana-json, kiana-policy, kiana-protocol,
+                          kiana-extensions, kiana-selectors, kiana-json, kiana-policy, kiana-protocol,
                           kiana-resources, kiana-sandbox, kiana-server, kiana-session, kiana-session-core,
                           kiana-tools, kiana-tui
 kiana-host             -> kiana-config, kiana-core, kiana-ext-api, kiana-extensions, kiana-json,
@@ -160,7 +159,7 @@ kiana-evals            -> kiana-agent-core, kiana-ai, kiana-coding-agent, kiana-
 
 - `kiana-lsp` 是 workspace 成员，依赖 `kiana-json` 编解码 stdio JSON-RPC 帧。`kiana-tools` 依赖 `kiana-lsp` 提供语言服务器连接，并复用 workspace 的 `ignore` 处理 `.gitignore`。
 - `kiana-sandbox` 的依赖边为空指 workspace 内部边。常规第三方依赖复用 `thiserror`、`tokio` 和 Unix 的 `libc` 已有 pin，Seatbelt 使用系统 `sandbox-exec`。
-- `kiana-interactive` 和 `kiana-coding-agent` 均通过 `workspace = true` 使用 `kiana-memory` 作为 dev-dependency。`kiana-core` 的 TLS 集成测试同样通过 workspace 引用 `tokio-rustls = "=0.26.6"`。
+- `kiana-coding-agent` 通过 `workspace = true` 使用 `kiana-memory` 作为 dev-dependency。`kiana-core` 的 TLS 集成测试同样通过 workspace 引用 `tokio-rustls = "=0.26.6"`。
 
 ### 2.3 与 TS 包图对照
 
@@ -1619,6 +1618,9 @@ tool_search/tool.rs   extensions/tool-search/tool.ts。
 ```
 
 #### `kiana-interactive`（阶段 7，含会话命令）
+
+> 本节记录早期迁移设计。当前选择器位于 `kiana-selectors`，SDK 组件位于
+> `kiana-coding-agent/src/sdk_widgets`。Agent 和 Work 的运行入口见[现行架构](../03-architecture.md)。
 
 ```
 assets/mod.rs                             modes/interactive/assets/。

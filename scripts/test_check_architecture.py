@@ -297,7 +297,7 @@ class CheckArchitectureTests(unittest.TestCase):
         self.assertIn("forbidden direct dependency: kiana-host -> kiana-coding-agent", errors)
 
     def test_dag_follows_host_default_and_forwarded_features(self):
-        self.write_workspace("kiana-host", "kiana-session", "bridge", "kiana-interactive", "kiana-tui")
+        self.write_workspace("kiana-host", "kiana-session", "bridge", "kiana-selectors", "kiana-tui")
         host = '[dependencies]\nkiana-session = { path = "../kiana-session", default-features = false'
         self.write_member("kiana-host", host + ' }\n')
         self.write_member(
@@ -309,11 +309,11 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write_member(
             "bridge",
             '[features]\nvisual = ["ui"]\n'
-            '[dependencies]\nui = { package = "kiana-interactive", '
-            'path = "../kiana-interactive", optional = true }\n',
+            '[dependencies]\nui = { package = "kiana-selectors", '
+            'path = "../kiana-selectors", optional = true }\n',
         )
         self.write_member(
-            "kiana-interactive",
+            "kiana-selectors",
             '[dependencies]\nkiana-tui = { path = "../kiana-tui" }\n',
         )
         self.write_member("kiana-tui")
@@ -321,12 +321,12 @@ class CheckArchitectureTests(unittest.TestCase):
 
         self.write_member("kiana-host", host + ', features = ["runtime"] }\n')
         errors = self.check("dag", violations=True)
-        self.assertIn("kiana-host -> kiana-session -> bridge -> kiana-interactive -> kiana-tui", errors)
+        self.assertIn("kiana-host -> kiana-session -> bridge -> kiana-selectors -> kiana-tui", errors)
 
         self.write_member("kiana-host", host + ', features = ["tui"] }\n')
         errors = self.check("dag", violations=True)
         self.assertIn("kiana-session must set default-features = false and omit tui", errors)
-        self.assertIn("kiana-host -> kiana-session -> bridge -> kiana-interactive", errors)
+        self.assertIn("kiana-host -> kiana-session -> bridge -> kiana-selectors", errors)
 
     def test_dag_allows_only_reserved_format_js_number_definition(self):
         self.write_workspace("kiana-json", "example")

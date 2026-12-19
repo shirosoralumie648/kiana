@@ -9,7 +9,7 @@
 //!
 //! # 为什么需要
 //! `--resume` 没带具体会话时，必须让用户从会话列表里挑一个。选择器本身是
-//! `kiana-interactive` 的 `SessionSelectorComponent`（完整 TUI 屏幕）；本模块负责把它装进
+//! `kiana-selectors` 的 `SessionSelectorComponent`（完整 TUI 屏幕）；本模块负责把它装进
 //! 启动期 TUI、驱动事件循环，并把用户动作翻译成返回值。
 //!
 //! # 结局到返回值的映射
@@ -36,7 +36,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use kiana_config::settings::SettingsManager;
-use kiana_interactive::components::session_selector::{
+use kiana_selectors::components::session_selector::{
     SessionSelectorComponent, SessionSelectorOptions, SessionsLoader,
 };
 use kiana_tui::tui::{FocusTarget, Tui, TuiStopOptions};
@@ -136,7 +136,7 @@ pub async fn select_session(
             let _ = sender.send(SelectionOutcome::Exit);
         }
     });
-    let request_render: kiana_interactive::components::session_selector::RequestRenderFn = {
+    let request_render: kiana_selectors::components::session_selector::RequestRenderFn = {
         let render_tx = render_tx.clone();
         std::sync::Arc::new(move || {
             let _ = render_tx.send(());
@@ -187,7 +187,7 @@ pub async fn select_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiana_interactive::components::session_selector::SessionLoaderFuture;
+    use kiana_selectors::components::session_selector::SessionLoaderFuture;
     use kiana_session_core::session_manager::SessionInfo;
 
     fn empty_loader() -> SessionsLoader {

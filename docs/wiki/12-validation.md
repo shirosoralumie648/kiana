@@ -228,7 +228,7 @@ Linux x86_64，Rust 1.99.1、Node.js 26.12.1、Python 3.10.12。在 `integration
 - VS Code 扩展的 9 项 Node.js 测试与 VSIX 内容检查通过。另在临时用户目录安装 VSIX，使用 VS Code 1.150.0、Xvfb 和真实扩展宿主验证了两个场景。空窗口没有模型配置时，可从提示进入个人安排，新增后用 CLI 读回，模型请求为零。打开路径含空格的项目后，从命令面板对应的三个命令启动个人工作台、独立 Agent 和项目 Work。先确认三个集成终端依次显示 Personal PM、Kiana Agent 和 Project PM，再各提交一次输入。三份真实请求分别带有 `dispatch_project`、`read` 和 `task` 工具。两个管理会话的角色说明与标题一致。三个终端均收到各自的回环服务回复。两个窗口均按已信任环境运行，未信任分支只做扩展单测。
 - 两套论文检索工具共 14 项 Python 测试通过。检索快照与重新生成的统计相符，88 份 arXiv PDF 和 4 份 ACL Anthology 发表版 PDF 的 SHA-256 与各自清单相符。两项[离线目录浏览器测试](../../scripts/test_agent_catalog.mjs)在桌面与小屏 Chrome 核对了题名、标签、年份、会刊、类型、DOI、同题名、翻页和网络访问。
 - `cargo check --locked --offline --workspace --all-targets` 通过。架构检查五项通过，扫描 2,512 份文件。另通过 CPO 检查、桌面隔离、内置翻译目录和严格 WASM 可移植性检查。可移植性检查不代表已在各目标平台运行产品。
-- 定向 Clippy 检查覆盖 `kiana-session`、`kiana-coding-agent`、`kiana-config`、`kiana-interactive`、`kiana-server`、`kiana-resources`、`kiana-agent-core` 和 `kiana-tools` 的库与二进制目标。命令成功，仍有一条 `result_large_err` 警告，来自[终端桥接](../../crates/kiana-coding-agent/src/codex_ui/mod.rs)中 WebSocket 握手的回调。未使用 `-D warnings`，也没有在所有测试目标上运行 Clippy。
+- 定向 Clippy 检查覆盖 `kiana-session`、`kiana-coding-agent`、`kiana-config`、`kiana-selectors`、`kiana-server`、`kiana-resources`、`kiana-agent-core` 和 `kiana-tools` 的库与二进制目标。命令成功，仍有一条 `result_large_err` 警告，来自[终端桥接](../../crates/kiana-coding-agent/src/codex_ui/mod.rs)中 WebSocket 握手的回调。未使用 `-D warnings`，也没有在所有测试目标上运行 Clippy。
 - [独立 Agent 回归](../../scripts/test_agent_baseline.mjs)另有 5 项通过。真实进程检查了 JSON 与流式输出、会话分支隔离、技能发现与调用、命令钩子、stdio MCP 工具和写入前的读记录。测试模型在写入失败时也会回答完成，脚本另读磁盘核对。参见[能力对照与限制](reference/agent-capability-matrix.md)。
 - 本地模型记录的[汇总测试](../../scripts/test_personal_desk_probe.py)共 15 项通过。覆盖分页缺陷的正确与错误修复、测试命令顺序和工具回执、答复所属的运行与修订、答复文字和自动摘要分离、缺尾、重复计数、结果矛盾、对照未配对、不同版本混入、汇总不保留答复与报错正文，以及[固定工具结果重放](../../scripts/replay_worker_guidance.py)的输入配对和严格评分。
 
@@ -239,7 +239,7 @@ Linux x86_64，Rust 1.99.1、Node.js 26.12.1、Python 3.10.12。在 `integration
 ```bash
 cargo check --locked --offline --workspace --all-targets
 cargo clippy --offline --locked --no-deps --lib --bins \
-  -p kiana-session -p kiana-coding-agent -p kiana-config -p kiana-interactive \
+  -p kiana-session -p kiana-coding-agent -p kiana-config -p kiana-selectors \
   -p kiana-server -p kiana-resources -p kiana-agent-core -p kiana-tools
 cargo build --locked --offline -p kiana-coding-agent --bin kiana
 build_dir=$(cargo metadata --locked --offline --no-deps --format-version 1 |
@@ -300,13 +300,13 @@ cargo test --locked --offline -p kiana-ai --test compat_env --test compat_schema
   --test anthropic_sse_parsing --test anthropic_strict_tool_fallback \
   --test anthropic_temperature_compat \
   --no-fail-fast -- --test-threads=1
-env -u COLORTERM -u FORCE_COLOR TERM=xterm-256color NO_COLOR=1 cargo test --locked --offline -p kiana-interactive \
+env -u COLORTERM -u FORCE_COLOR TERM=xterm-256color NO_COLOR=1 cargo test --locked --offline -p kiana-coding-agent \
   --lib --test components_footer \
   --no-fail-fast -- --test-threads=1
 for depth in 1 2 3
 do
   env -u COLORTERM TERM=xterm-256color NO_COLOR=1 FORCE_COLOR="$depth" \
-    cargo test --locked --offline -p kiana-interactive --lib --test components_footer \
+    cargo test --locked --offline -p kiana-coding-agent --lib --test components_footer \
       --no-fail-fast -- --test-threads=1 || exit 1
 done
 cargo test --locked --offline -p kiana-tools --test read --test read_text --test read_large \

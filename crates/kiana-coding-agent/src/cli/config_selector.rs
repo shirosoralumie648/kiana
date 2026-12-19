@@ -32,7 +32,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use kiana_config::settings::SettingsManager;
-use kiana_interactive::components::config_selector::{
+use kiana_selectors::components::config_selector::{
     ConfigSelectorComponent, ConfigSelectorOptions as InteractiveConfigSelectorOptions,
     ConfigWriteScope, ScopedResolvedPaths,
 };
@@ -197,7 +197,7 @@ mod tests {
             let settings_manager =
                 SettingsManager::in_memory(kiana_config::settings::Settings::default());
             let mut resolved_paths =
-                kiana_interactive::components::config_selector::ScopedResolvedPaths::new();
+                kiana_selectors::components::config_selector::ScopedResolvedPaths::new();
             resolved_paths.insert(
                 ConfigWriteScope::Global,
                 kiana_resources::package::ResolvedPaths::default(),

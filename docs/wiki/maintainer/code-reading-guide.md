@@ -213,7 +213,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 - **坑**：没有 main；宿主必须循环调用 `poll_input`/`poll_timers`/`poll_resize`；
   单线程非 `Send`，不要给组件树加锁。
 
-### 原生终端与 `kiana-interactive`
+### 原生终端与 `kiana-selectors`
 
 从 [CLI 的交互分派](../../../crates/kiana-coding-agent/src/app/modes/interactive.rs)开始。先确认启动参数、会话焦点和授权目录，再追到相应的事件循环。
 
@@ -223,7 +223,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 | Work 首页、切换对话和项目派工 | [工作台](../../../crates/kiana-coding-agent/src/app/work_tui/mod.rs) → [对话](../../../crates/kiana-coding-agent/src/app/work_tui/reply.rs) → [团队管理](../16-work-teams.md) | 草稿属于对话，切换页面不能给工作台增加项目目录权限 |
 | 按键、点击与退出 | [公共输入](../../../crates/kiana-coding-agent/src/terminal_ui/mod.rs) → [鼠标命中](../../../crates/kiana-coding-agent/src/terminal_ui/mouse.rs) → [终端帧](../../../crates/kiana-coding-agent/src/terminal_ui/frame.rs) | 终端帧负责恢复光标、鼠标和屏幕模式 |
 
-[`kiana-interactive`](../../../crates/kiana-interactive/src/lib.rs) 提供独立的 CLI 选择器、扩展组件和 SDK 渲染辅助。改会话选择器时从 `components/` 找组件，改外部编辑器时看 `external_editor.rs`。两种原生终端的完整职责见[终端界面](../09-terminal-ui.md)。
+[`kiana-selectors`](../../../crates/kiana-selectors/src/lib.rs) 负责首次设置、会话和配置选择、扩展输入。历史交互入口以及无调用方的状态报告器和面板已移除。保留的 [SDK 界面组件](../../../crates/kiana-coding-agent/src/sdk_widgets/mod.rs) 由 `sdk_exports.rs` 导出。改会话选择器时从 `components/` 找组件，改外部编辑器时看 `external_editor.rs`。两种原生终端的完整职责见[终端界面](../09-terminal-ui.md)。
 
 ### `kiana-server`
 
@@ -313,7 +313,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 | `kiana-session` | 会话与资源加载器绑定创建线程；`dispose` 不幂等 | 跨线程调用 panic；重复 dispose 影响共享 loader |
 | `kiana-extensions` | `with_js` 不可嵌套；`Persistent` 必须随引擎 Drop | RefCell 嵌套 panic；JS runtime 断言 abort |
 | `kiana-codemode` | VM 跑在 16 MiB 专用线程；两个 Engine 不可合并 | 原生栈耗尽 → SIGSEGV；编译拖垮执行 deadline |
-| `kiana-interactive` | 不跨 `.await` 持有 `RefCell` 借用 | 重入 panic（同线程） |
+| `kiana-selectors` | 不跨 `.await` 持有 `RefCell` 借用 | 重入 panic（同线程） |
 | `kiana-core::storage` | JSONL 提交成功后，事务结果才对会话可见 | 内存与磁盘可能不一致 |
 | `kiana-resources` | `reload` 的 27 步顺序固定，且不是事务 | 优先级/诊断顺序改变；失败留下部分状态 |
 | `kiana-tui` | 宿主必须循环驱动 `poll_input`/`poll_timers`/`poll_resize` | 动画/输入/渲染不前进 |

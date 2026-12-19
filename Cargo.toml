@@ -19,7 +19,7 @@ members = [
     "crates/kiana-resources",
     "crates/kiana-session",
     "crates/kiana-extensions",
-    "crates/kiana-interactive",
+    "crates/kiana-selectors",
     "crates/kiana-server",
     "crates/kiana-coding-agent",
     "crates/kiana-evals",
@@ -64,7 +64,7 @@ kiana-tools = { path = "crates/kiana-tools", default-features = false }
 kiana-resources = { path = "crates/kiana-resources", default-features = false }
 kiana-session = { path = "crates/kiana-session", default-features = false }
 kiana-extensions = { path = "crates/kiana-extensions", default-features = false, features = ["runtime", "locale-data", "webassembly"] }
-kiana-interactive = { path = "crates/kiana-interactive" }
+kiana-selectors = { path = "crates/kiana-selectors" }
 kiana-server = { path = "crates/kiana-server", default-features = false }
 kiana-coding-agent = { path = "crates/kiana-coding-agent" }
 kiana-host = { path = "crates/kiana-host" }

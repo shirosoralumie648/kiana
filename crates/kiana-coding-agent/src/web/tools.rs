@@ -417,8 +417,8 @@ impl WebSearchExecutor {
         if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
             query.limit = limit.clamp(1, 20) as usize;
         }
-        query.allowed_domains = search_domains_from_params(&params, "allowed_domains")?;
-        query.blocked_domains = search_domains_from_params(&params, "blocked_domains")?;
+        query.allowed_domains = strings_from_params(&params, "allowed_domains")?;
+        query.blocked_domains = strings_from_params(&params, "blocked_domains")?;
         query.validate_domain_filters().map_err(tool_error)?;
         if let Some(recency) = params.get("recency") {
             query.recency = Some(
@@ -470,7 +470,7 @@ impl WebSearchExecutor {
     }
 }
 
-fn search_domains_from_params(params: &Value, name: &str) -> Result<Vec<String>, AgentToolError> {
+fn strings_from_params(params: &Value, name: &str) -> Result<Vec<String>, AgentToolError> {
     let Some(domains) = params.get(name) else {
         return Ok(Vec::new());
     };
@@ -844,15 +844,7 @@ fn fetch_urls_from_params(params: &Value) -> Result<Vec<String>, AgentToolError>
     if let Some(urls) = params.get("urls").and_then(Value::as_array)
         && !urls.is_empty()
     {
-        return urls
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| tool_error("`urls` must contain strings"))
-            })
-            .collect();
+        return strings_from_params(params, "urls");
     }
     if let Some(url) = params.get("url").and_then(Value::as_str) {
         return Ok(vec![url.to_string()]);

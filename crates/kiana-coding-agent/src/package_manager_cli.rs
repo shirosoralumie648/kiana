@@ -2169,19 +2169,19 @@ async fn handle_config_command_inner(
 
     // TUI 需要同时拿到两个作用域；初始写入范围由 -l 决定。
     let mut resolved_paths =
-        kiana_interactive::components::config_selector::ScopedResolvedPaths::new();
+        kiana_selectors::components::config_selector::ScopedResolvedPaths::new();
     resolved_paths.insert(
-        kiana_interactive::components::config_selector::ConfigWriteScope::Global,
+        kiana_selectors::components::config_selector::ConfigWriteScope::Global,
         global_resolved_paths,
     );
     resolved_paths.insert(
-        kiana_interactive::components::config_selector::ConfigWriteScope::Project,
+        kiana_selectors::components::config_selector::ConfigWriteScope::Project,
         project_resolved_paths,
     );
     let write_scope = if local {
-        kiana_interactive::components::config_selector::ConfigWriteScope::Project
+        kiana_selectors::components::config_selector::ConfigWriteScope::Project
     } else {
-        kiana_interactive::components::config_selector::ConfigWriteScope::Global
+        kiana_selectors::components::config_selector::ConfigWriteScope::Global
     };
     let project_mode_available = settings_manager.is_project_trusted();
 

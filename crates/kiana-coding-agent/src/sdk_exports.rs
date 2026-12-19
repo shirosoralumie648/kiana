@@ -458,9 +458,9 @@ pub use kiana_server::{
 // modes/interactive/components/index.ts
 // ============================================================================
 
-pub use kiana_interactive::components::index::*;
+pub use crate::sdk_widgets::components::index::*;
 // camelCase 别名（TS index.ts 的 `modes/interactive/components/index.ts` 函数名）。
-pub use kiana_interactive::components::index::{
+pub use crate::sdk_widgets::components::index::{
     key_hint as keyHint, key_text as keyText, raw_key_hint as rawKeyHint,
     render_diff as renderDiff, truncate_to_visual_lines as truncateToVisualLines,
 };

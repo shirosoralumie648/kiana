@@ -35,7 +35,7 @@ fn highlights_only_changed_chinese_tokens_and_aligns_numbered_rows() {
     let theme = dark.resolve(Some(TerminalColorMode::Truecolor)).unwrap();
     kiana_tui::theme::set_theme_instance(theme);
     let diff = kiana_tools::edit_diff::generate_diff_string("请输入密码继续\n", "请输入账号继续\n");
-    let rendered = kiana_interactive::render_diff(&diff.diff, None);
+    let rendered = kiana_coding_agent::render_diff(&diff.diff, None);
     let rows: Vec<_> = rendered.lines().collect();
     assert_eq!(rows.len(), 2, "{rendered:?}");
     for (row, changed) in rows.iter().zip(["密码", "账号"]) {

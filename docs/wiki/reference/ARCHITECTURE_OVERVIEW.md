@@ -46,8 +46,8 @@ token 的本机 WebSocket 接入 Kiana RPC。Kiana 保持会话、模型、工�
 L15  kiana-evals
 L14  kiana-coding-agent
 L13  kiana-host
-L12  kiana-interactive  kiana-server
-L11  kiana-session  组装可运行的 AgentSession
+L12  kiana-server
+L11  kiana-session  kiana-selectors  组装可运行的 AgentSession
 L10  kiana-resources
 L9   kiana-extensions  扩展运行时与内建扩展
 L8   kiana-tools
@@ -78,7 +78,7 @@ L0   kiana-json  kiana-sandbox
 - **`kiana-policy` 与 `kiana-memory`** 分别负责权限审批和 hooks 派发，以及跨会话记忆的存储、
   召回和整合。`kiana-memory` 依赖 `kiana-json` 和 `kiana-protocol`，由 `kiana-session` 调用。
   责任边界见[安全与协议](../07-safety-and-protocol.md)和[数据、会话与记忆](../08-data-and-memory.md)。
-- **`kiana-desktop-core`** 仍登记在 workspace，但当前 VS Code 扩展不使用该库。它不属于 Agent 或 Work 的界面启动路径。`kiana-host` 则为外部客户端提供本地 HTTP、WP21 v3 stdio 与 ACP 接入，依赖闭包不包含 `kiana-tui`、`kiana-interactive` 或 `kiana-coding-agent`。
+- **`kiana-desktop-core`** 仍登记在 workspace，但当前 VS Code 扩展不使用该库。它不属于 Agent 或 Work 的界面启动路径。`kiana-host` 则为外部客户端提供本地 HTTP、WP21 v3 stdio 与 ACP 接入，依赖闭包不包含 `kiana-tui`、`kiana-selectors` 或 `kiana-coding-agent`。
 
 ---
 
@@ -237,7 +237,7 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 | 改代理循环/工具执行 | `kiana-agent-core/src/agent_loop.rs` | 事件顺序、并行批次语义、取消 |
 | 改会话落盘 | `kiana-session-core/src/session_manager.rs` | JSONL 键序、原子写入、兼容旧文件 |
 | 改系统提示/技能 | `kiana-resources` | 资源发现顺序、模板变量 |
-| 改 TUI | `kiana-tui`、`kiana-interactive` | 单线程、终端能力、ANSI/OSC |
+| 改 TUI | `kiana-tui`、`kiana-selectors` | 单线程、终端能力、ANSI/OSC |
 | 改扩展 API | `kiana-ext-api`（唯一权威） | 先改契约再改运行时与内建扩展 |
 | 改配置/认证 | `kiana-config` | 存储格式、迁移、信任边界 |
 | 改持久化 | `kiana-core/src/storage/`、`kiana-session/src/durable_store.rs` | 可恢复性、事务边界、落盘格式 |
