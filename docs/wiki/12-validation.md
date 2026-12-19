@@ -9,6 +9,18 @@
 
 查看 [v0.1.0 发布核验](13-release-and-compatibility.md#首版发布记录)可找到标签与测试结果。要复查新构建的通过数和重试数，见[门禁记录](#gate-记录当前快照)。
 
+## 检查未使用的依赖和公开函数
+
+CI 的 `usage-report` 任务上传 `unused-code` 附件。两个清单仅用于复核，发现候选项不阻断构建。在仓库根目录可重现。
+
+```bash
+python3 -B scripts/report_unused.py
+cargo install cargo-machete --version 0.10.1 --locked
+cargo machete --skip-target-dir --json crates > target/gate-check/unused-dependencies.json
+```
+
+`unused-public.json` 的候选项带有 crate、路径、行号和函数名。脚本识别测试中的调用、函数指针和直接 SDK 再导出，跳过声明、注释和字符串。同名函数、宏生成的调用、条件编译、SDK 多层再导出以及仓库外的调用需要人工核对。`cargo machete` 的退出码 1 表示有候选项，2 表示工具运行异常。不要依据这两个清单直接删除公开接口或依赖。
+
 ## 原生团队工作台
 
 [使用示例](user/work-teams.md)与[架构和验收边界](16-work-teams.md)使用同一组入口。用当前源码构建，保证浏览器测试读取二进制内嵌的页面。`KIANA_PLAYWRIGHT` 指向本机安装的 Playwright 模块入口，`KIANA_CHROME` 可以指定 Chromium 兼容程序。缺少 Playwright 时浏览器用例会显示跳过，不能计为通过。旧版个人工作台的本机频道测试还会从相邻目录 `../kiana-cloud` 读取服务代码，可用 `KIANA_CLOUD_DIR` 更改。运行隔离试验需要 Linux、bubblewrap 和系统 pytest。

@@ -65,6 +65,33 @@ jobs:
           name: gate-check-log
           path: target/gate-check/ci.log
 
+  usage-report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+      - name: Inventory public functions without known workspace or SDK callers
+        run: python3 -B scripts/report_unused.py
+      - name: List potentially unused dependencies
+        run: |
+          cargo install cargo-machete --version 0.10.1 --locked
+          # Exit 1 means findings, exit 2 means the scanner could not run.
+          status=0
+          cargo machete --skip-target-dir --json crates > target/gate-check/unused-dependencies.json || status=$?
+          test "$status" -le 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: unused-code
+          path: target/gate-check/unused-*.json
+          if-no-files-found: warn
+
   wasm-core:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
