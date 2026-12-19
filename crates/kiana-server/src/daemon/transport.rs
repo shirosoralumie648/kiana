@@ -7,6 +7,7 @@ mod local_http;
 #[path = "terminal/mod.rs"]
 mod terminal;
 
+mod page;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;

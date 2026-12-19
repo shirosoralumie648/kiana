@@ -32,7 +32,7 @@ use super::ControlClock;
 use crate::daemon::work_http::{Action, WORK_UPDATED};
 
 #[path = "local_approvals.rs"]
-mod local_approvals;
+pub(in crate::daemon) mod local_approvals;
 
 pub(in crate::daemon) struct LocalControl {
     dispatcher: V3Dispatcher<LocalAdapter, ControlClock>,

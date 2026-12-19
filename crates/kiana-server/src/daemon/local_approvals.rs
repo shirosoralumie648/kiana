@@ -206,3 +206,47 @@ pub(super) fn extend_details(details: &mut Value, record: &ApprovalRecord) {
         }
     }
 }
+
+/// A worker's true arguments stay in the existing live waiter. Return only a
+/// bounded display projection and never mark a hidden command as approvable.
+pub(in crate::daemon) fn worker_preview(
+    session: &AgentSession,
+    view: &ApprovalView,
+) -> Option<(String, bool, bool)> {
+    let record = &view.record;
+    let args = session
+        .approval_broker()
+        .review_arguments(&record.approval_id)?;
+    if kiana_session::approval_broker::args_digest(&args) != record.args_digest {
+        return None;
+    }
+    let request = (session.permission_request_resolver())(&record.tool, args.clone(), false)?;
+    let mut contains_secret = request.redacted_args_summary().contains("[redacted]");
+    if let Some(shell) = &request.shell {
+        let mut words = request.clone();
+        contains_secret |= shell.subcommands.iter().any(|segment| {
+            words.args = json!({"command": segment.words.join(" ")});
+            words.redacted_args_summary().contains("[redacted]")
+        });
+    }
+
+    let mut display = args.clone();
+    sanitize_display(&mut display, &[]);
+    let safe =
+        !contains_secret && display == args && sanitize_text(&record.tool, &[]) == record.tool;
+    let encoded = kiana_json::js_object::stringify(&display);
+    let summary = if safe && encoded.len() <= 1024 {
+        encoded
+    } else {
+        let bytes = view
+            .argument_summary
+            .as_ref()
+            .map_or(0, |summary| summary.size);
+        return Some((
+            format!("参数已隐藏或过长（{bytes} 字节），请拒绝后重新派工。"),
+            false,
+            false,
+        ));
+    };
+    Some((summary, true, !request.is_dangerous() && request.builtin))
+}

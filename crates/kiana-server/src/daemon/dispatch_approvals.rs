@@ -1,0 +1,365 @@
+//! Approval-only mode for a reviewed project child. It uses the daemon's
+//! loopback admission, bearer validation, bounded HTTP reader and WP21
+//! approval.decide. It never exposes pairing, other RPCs or project output.
+use super::*;
+use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision};
+use kiana_session::{
+    agent_session::{AgentSession, AgentSessionEvent, AgentSessionUnsubscribe},
+    approval_broker::{ApprovalDecisionKind, ApprovalView, now_ms},
+    personal_home::portfolio::approvals::{ApprovalInbox, Registration, TicketOwner},
+};
+use kiana_session_core::work_protocol::{
+    SCHEMA_VERSION, TRANSPORT_VERSION,
+    commands::{ApprovalDecide, ApprovalDecision, GrantPreview},
+    envelope::Request as RpcRequest,
+    sanitize::sanitize_text,
+};
+use tokio::sync::{Notify, mpsc, oneshot};
+use uuid::Uuid;
+
+mod client;
+use super::gateway::local_control::local_approvals::worker_preview;
+pub use client::{decide, pending};
+
+const STALE: &str = "审批已处理、过期或工单已改变，请刷新。";
+const UNAVAILABLE: &str = "暂时无法连接项目审批服务，请确认执行者仍在运行。";
+const TTL: u64 = 30 * 60 * 1000;
+
+type Reply = oneshot::Sender<bool>;
+#[derive(Clone)]
+pub(super) struct Gateway {
+    cards: Arc<std::sync::Mutex<Vec<WorkApproval>>>,
+    queue: mpsc::Sender<(ApprovalDecide, Reply)>,
+}
+
+impl Gateway {
+    pub(super) async fn route(
+        &self,
+        server: &DaemonServer,
+        request: Request<Incoming>,
+        cancel: CancellationToken,
+    ) -> Response<ServerBody> {
+        if !server.authorized_bearer(&request)
+            || request.headers().contains_key("origin")
+            || request.uri().query().is_some()
+        {
+            return control::token_invalid();
+        }
+        let path = request.uri().path();
+        if request.method() == Method::GET && path == "/events/latest" {
+            let cards = crate::lock_unpoisoned(&self.cards);
+            let events: Vec<_> = cards
+                .iter()
+                .filter(|card| card.expires_at > now_ms())
+                .map(|card| json!({"type":"approval.requested","data":card}))
+                .collect();
+            return json_response(&json!({"events":events,"has_more":false}));
+        }
+        if request.method() != Method::POST || path != "/rpc" {
+            return text_response(StatusCode::NOT_FOUND, "not found");
+        }
+        if !control::json_content_type(&request) {
+            return text_response(StatusCode::BAD_REQUEST, "expected JSON");
+        }
+        let bytes =
+            match body::read_rpc_body(request.into_body(), &cancel, server.config.body_timeout)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(reply) => return *reply,
+            };
+        let Some((id, decision)) = parse_decision(&bytes) else {
+            return text_response(StatusCode::BAD_REQUEST, "invalid decision");
+        };
+        let (reply, done) = oneshot::channel();
+        if self.queue.try_send((decision, reply)).is_err() {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "busy");
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => text_response(StatusCode::REQUEST_TIMEOUT, "closed"),
+            result = done => if matches!(result, Ok(true)) {
+                json_response(&json!({"v":TRANSPORT_VERSION,"id":id,"result":{"decision_seq":1}}))
+            } else {
+                text_response(StatusCode::CONFLICT, STALE)
+            },
+        }
+    }
+}
+
+fn parse_decision(bytes: &[u8]) -> Option<(String, ApprovalDecide)> {
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if value["schema_version"] != SCHEMA_VERSION {
+        return None;
+    }
+    let request: RpcRequest = serde_json::from_value(value).ok()?;
+    if request.method != "approval.decide" || request.v != TRANSPORT_VERSION {
+        return None;
+    }
+    let decision: ApprovalDecide = serde_json::from_value(Value::Object(request.params)).ok()?;
+    if decision.decision_seq != 0
+        || request.id != decision.approval_id
+        || decision
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.len() > 512 || sanitize_text(reason, &[]) != reason)
+        || (decision.decision != ApprovalDecision::Deny && decision.reason.is_some())
+    {
+        return None;
+    }
+    Some((request.id, decision))
+}
+
+fn ticket_scope(card: &WorkApproval) -> GrantPreview {
+    GrantPreview {
+        resource_scope: vec![
+            format!("ticket:{}", card.ticket_id),
+            format!("run:{}", card.run_id),
+        ],
+        expires_at_ms: card.expires_at,
+    }
+}
+
+fn choice(card: &WorkApproval, request: &ApprovalDecide) -> Option<WorkDecision> {
+    if request.decision_seq != 0
+        || request.approval_id != card.request_id
+        || card.expires_at <= now_ms()
+    {
+        return None;
+    }
+    match request.decision {
+        ApprovalDecision::Deny if request.scope.is_none() => Some(WorkDecision::Deny),
+        ApprovalDecision::AllowOnce if card.allow_once && request.scope.is_none() => {
+            Some(WorkDecision::Once)
+        }
+        // Convert this scoped option to a per-call decision. It must never
+        // enter the persistent ApprovedAlways/standing-grant path.
+        ApprovalDecision::AllowAlways
+            if card.allow_ticket && request.scope == Some(ticket_scope(card)) =>
+        {
+            Some(WorkDecision::Ticket)
+        }
+        _ => None,
+    }
+}
+
+/// The owner receives commands on the same LocalSet that owns the journal.
+struct Owner {
+    session: AgentSession,
+    owner: TicketOwner,
+    token: String,
+    port: u16,
+    registration: Option<Registration>,
+    grant: Option<(String, String)>,
+    gateway: Gateway,
+}
+
+impl Owner {
+    fn project(&self, view: &ApprovalView) -> Option<WorkApproval> {
+        let record = &view.record;
+        let project = self.owner.check(record).ok()?;
+        let (summary, allow_once, allow_ticket) = worker_preview(&self.session, view)?;
+        Some(WorkApproval {
+            request_id: record.approval_id.clone(),
+            ticket_id: self.owner.ticket().into(),
+            project,
+            work_id: record.work_id,
+            run_id: record.run_id.clone(),
+            tool: sanitize_text(&record.tool, &[]),
+            summary,
+            reason: sanitize_text(&record.reason, &[])
+                .chars()
+                .take(256)
+                .collect(),
+            expires_at: record.expires_at_ms,
+            allow_once,
+            allow_ticket,
+        })
+    }
+
+    async fn refresh(&mut self) {
+        let mut cards = vec![];
+        for view in self.session.pending_approvals(false).await {
+            let Some(card) = self.project(&view) else {
+                continue;
+            };
+            if card.allow_ticket
+                && let Some((run, source)) = &self.grant
+                && run == &card.run_id
+                && self
+                    .session
+                    .approve_ticket_call(&card.request_id, &card.ticket_id, source)
+                    .await
+                    .is_ok()
+            {
+                continue;
+            }
+            if self.registration.is_none() {
+                self.registration = self
+                    .owner
+                    .publish(&view.record, self.port, &self.token)
+                    .ok();
+                if self.registration.is_none() {
+                    let _ = self
+                        .session
+                        .deny_work(&card.request_id, Some("无法安全发布本机审批。".into()))
+                        .await;
+                    continue;
+                }
+            }
+            cards.push(card);
+        }
+        if cards.is_empty() {
+            self.registration = None;
+        }
+        *crate::lock_unpoisoned(&self.gateway.cards) = cards;
+    }
+
+    async fn decide(&mut self, request: ApprovalDecide) -> bool {
+        let id = &request.approval_id;
+        let Some(card) = self
+            .session
+            .pending_approvals(false)
+            .await
+            .into_iter()
+            .find(|view| &view.record.approval_id == id)
+            .and_then(|view| self.project(&view))
+        else {
+            return false;
+        };
+        let Some(decision) = choice(&card, &request) else {
+            return false;
+        };
+        let result = match decision {
+            WorkDecision::Once => self.session.approve_work(id).await,
+            WorkDecision::Ticket => {
+                self.session
+                    .approve_ticket_call(id, &card.ticket_id, id)
+                    .await
+            }
+            WorkDecision::Deny => self.session.deny_work(id, request.reason).await,
+        };
+        let Some(applied) = result.ok().and_then(|view| view.decision) else {
+            return false;
+        };
+        match decision {
+            WorkDecision::Once => applied.decision == ApprovalDecisionKind::Approved,
+            WorkDecision::Deny => applied.decision == ApprovalDecisionKind::Denied,
+            WorkDecision::Ticket => {
+                if applied.decision != ApprovalDecisionKind::Approved
+                    || applied.decided_by != format!("ticket:{}:{id}", card.ticket_id)
+                {
+                    return false;
+                }
+                self.grant = Some((card.run_id, card.request_id));
+                true
+            }
+        }
+    }
+
+    async fn drive(
+        mut self,
+        mut queue: mpsc::Receiver<(ApprovalDecide, Reply)>,
+        changed: Arc<Notify>,
+        stop: CancellationToken,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                Some((decision, reply)) = queue.recv() => {
+                    if !reply.is_closed() {
+                        let applied = self.decide(decision).await;
+                        self.refresh().await;
+                        let _ = reply.send(applied);
+                    }
+                }
+                _ = changed.notified() => self.refresh().await,
+                _ = tick.tick(), if self.registration.is_some() => self.refresh().await,
+            }
+        }
+    }
+}
+
+/// Dropping this handle is scoped to the child, not to any rendering desk.
+pub struct TicketApprovals {
+    stop: CancellationToken,
+    unsubscribe: AgentSessionUnsubscribe,
+    network: DaemonTask,
+    owner: JoinHandle<()>,
+}
+
+impl Drop for TicketApprovals {
+    fn drop(&mut self) {
+        (self.unsubscribe)();
+        self.stop.cancel();
+        self.network.abort();
+        self.owner.abort();
+    }
+}
+
+/// Start a narrow private listener before the ordinary reviewed take claims
+/// its Run. It publishes nothing until the journal proves a live binding.
+pub async fn bind(
+    session: &AgentSession,
+    ticket: &str,
+    ttl_ms: Option<u64>,
+) -> Result<TicketApprovals, String> {
+    let owner = TicketOwner::open(session, ticket)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let config = DaemonConfig {
+        auth_token: Some(token.clone()),
+        allowed_origins: vec![],
+        header_timeout: Duration::from_secs(2),
+        body_timeout: Duration::from_secs(2),
+        max_connections: 16,
+        ..Default::default()
+    };
+    let listener = bind_tcp(config.bind_addr).await.map_err(|_| UNAVAILABLE)?;
+    let port = listener.local_addr().map_err(|_| UNAVAILABLE)?.port();
+    let mut server = DaemonServer::new(EventFeed::new(), config);
+    let (sender, queue) = mpsc::channel(16);
+    let gateway = Gateway {
+        cards: Default::default(),
+        queue: sender,
+    };
+    server.dispatch = Some(gateway.clone());
+    let stop = server.shutdown.clone();
+    session.set_approval_ttl_ms(ttl_ms.unwrap_or(TTL).clamp(100, 86_400_000));
+    session.bind_worker_desktop(stop.clone());
+    let changed = Arc::new(Notify::new());
+    let notify = changed.clone();
+    let unsubscribe = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::PermissionRequested {
+                approval_id: Some(_),
+                ..
+            } | AgentSessionEvent::PermissionDecided {
+                approval_id: Some(_),
+                ..
+            }
+        ) {
+            notify.notify_one();
+        }
+    }));
+    let owner = Owner {
+        session: session.clone(),
+        owner,
+        token,
+        port,
+        registration: None,
+        grant: None,
+        gateway,
+    };
+    Ok(TicketApprovals {
+        network: tokio::spawn(server.serve(listener)),
+        owner: tokio::task::spawn_local(owner.drive(queue, changed, stop.clone())),
+        stop,
+        unsubscribe,
+    })
+}

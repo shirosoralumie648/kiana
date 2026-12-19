@@ -110,7 +110,13 @@ pub(super) async fn wait_for_decision(
         decision = receiver => match decision {
             Ok(ApprovalDecisionKind::Approved | ApprovalDecisionKind::ApprovedAlways) => approved(record),
             Ok(ApprovalDecisionKind::Denied) => ApprovalOutcome::Denied {
-                reason: "approval denied by user".to_string(),
+                reason: crate::approval_broker::fold_approvals(&core.approval_branch(), now_ms())
+                    .into_iter()
+                    .find(|view| view.record.approval_id == record.approval_id)
+                    .and_then(|view| view.decision)
+                    .and_then(|decision| decision.reason)
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or_else(|| "approval denied by user".into()),
             },
             Ok(ApprovalDecisionKind::Expired) => ApprovalOutcome::Expired,
             Err(_) => ApprovalOutcome::Unavailable {

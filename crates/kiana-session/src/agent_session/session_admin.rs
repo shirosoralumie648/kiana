@@ -270,6 +270,25 @@ impl AgentSession {
             .map_err(|error| error.to_string())
     }
 
+    /// Record a ticket-local approval as an ordinary per-call decision.
+    /// This actor is auditable and cannot create a persistent standing grant.
+    pub async fn approve_ticket_call(
+        &self,
+        approval_id: &str,
+        ticket_id: &str,
+        source_id: &str,
+    ) -> Result<crate::approval_broker::ApprovalView, String> {
+        self.core
+            .decide_approval(
+                approval_id,
+                crate::approval_broker::ApprovalDecisionKind::Approved,
+                &format!("ticket:{ticket_id}:{source_id}"),
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Approve an eligible Work request and remember the exact read until its deadline.
     pub async fn approve_work_standing(
         &self,

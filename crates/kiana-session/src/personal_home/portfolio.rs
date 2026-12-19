@@ -8,6 +8,7 @@ use super::*;
 use crate::subagent::result::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod approvals;
 mod cards;
 pub(crate) use cards::check_proposal;
 pub use cards::{ConfirmedDispatch, DispatchCard};
