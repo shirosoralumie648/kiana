@@ -14,6 +14,7 @@ pub(super) const ACTIONS: &[(&str, &str)] = &[
     ("skills", "选择当前会话技能"),
     ("history", "查找输入历史  ·  Ctrl+R"),
     ("permissions", "查看或切换权限"),
+    ("approvals", "处理正在执行的派工审批"),
     ("tools", "展开或折叠工具输出  ·  Ctrl+O"),
     ("context", "估算下次请求的上下文占用"),
     ("runtime", "检查渠道、模型和遥测"),
@@ -203,6 +204,7 @@ impl Ui {
                 self.pick(kind);
                 self.query = Editor::new(args)
             }
+            "/approvals" => return self.approvals.open(args),
             "/permissions" if !self.work => return self.permission_panel(args),
             "/model" => return self.model(args).await,
             "/effort" => return self.effort(args),

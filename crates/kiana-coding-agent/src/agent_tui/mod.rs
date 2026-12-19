@@ -87,6 +87,7 @@ struct Ui {
     paths: paths::Paths,
     plan_editor: Option<plan::Edit>,
     approval: Option<plan::Approval>,
+    approvals: crate::terminal_ui::approvals::Approvals,
     query: Editor,
     selected: usize,
     images: Vec<Value>,
@@ -109,6 +110,7 @@ impl Ui {
         events.set_cwd(&opts.cwd);
         Self {
             hits: Hits::new(0, 0),
+            approvals: crate::terminal_ui::approvals::Approvals::new(&session, opts.local_project),
             session,
             sessions: Default::default(),
             cwd: opts.cwd,
@@ -174,7 +176,8 @@ impl Ui {
     }
 
     fn overlay_open(&self) -> bool {
-        !self.dialogs.is_empty()
+        self.approvals.active()
+            || !self.dialogs.is_empty()
             || self.picker.is_some()
             || self.plan_editor.is_some()
             || self.diff.is_some()
@@ -292,6 +295,32 @@ impl Ui {
         Ok(())
     }
 
+    fn draw(
+        &mut self,
+        screen: &mut Screen,
+        last_dialog: &mut Option<Value>,
+        mut stale: bool,
+    ) -> (bool, Option<Hits<Target>>) {
+        let (cols, rows) = screen.size();
+        let mut changed = None;
+        // Streamed text and spinner ticks shouldn't interrupt a click on
+        // a stationary control. A new dialog or a relayout always does.
+        let old = std::mem::replace(&mut self.hits, Hits::new(cols.saturating_sub(1), rows));
+        let dialog = self.dialogs.front().map(|d| d.id.clone());
+        let painted = screen.show(self.render(cols, rows, screen.mouse_enabled()));
+        stale |= dialog != *last_dialog
+            || (painted && dialog.is_some())
+            || (old != self.hits && self.overlay_open());
+        if stale {
+            screen.cancel_press();
+        } else if old != self.hits {
+            screen.cancel_if_moved(|p| pointer::stable(&old, &self.hits, p));
+            changed = Some(old);
+        }
+        *last_dialog = dialog;
+        (stale, changed)
+    }
+
     async fn finish_requests(&mut self, rpc: &mut Rpc) {
         for id in self.events.pending_ids() {
             let _ = rpc
@@ -314,6 +343,7 @@ impl Ui {
             dirty = true;
         }
         dirty |= self.poll_approval().await;
+        dirty |= self.approvals.poll(&mut self.notice).await;
         dirty |= self.poll_catalog().await;
         dirty |= self.poll_sessions().await;
         dirty |= self.poll_paths().await;
@@ -344,27 +374,14 @@ pub(crate) async fn open(
     let mut last_dialog = None;
     let mut last = Instant::now();
     loop {
+        let was_open = ui.approvals.active();
         dirty |= ui.poll_updates(rpc).await?;
         let (resized, keys) = screen.poll();
-        let (cols, rows) = screen.size();
+        let rows = screen.size().1;
         let mut stale = resized;
         let mut changed = None;
         if dirty || resized || ui.events.active() && last.elapsed() >= Duration::from_millis(250) {
-            // Streamed text and spinner ticks shouldn't interrupt a click on
-            // a stationary control. A new dialog or a relayout always does.
-            let old = std::mem::replace(&mut ui.hits, Hits::new(cols.saturating_sub(1), rows));
-            let dialog = ui.dialogs.front().map(|d| d.id.clone());
-            let painted = screen.show(ui.render(cols, rows, screen.mouse_enabled()));
-            stale |= dialog != last_dialog
-                || (painted && dialog.is_some())
-                || (old != ui.hits && ui.overlay_open());
-            if stale {
-                screen.cancel_press();
-            } else if old != ui.hits {
-                screen.cancel_if_moved(|p| pointer::stable(&old, &ui.hits, p));
-                changed = Some(old);
-            }
-            last_dialog = dialog;
+            (stale, changed) = ui.draw(&mut screen, &mut last_dialog, resized);
             last = Instant::now();
             dirty = false;
         }
@@ -372,6 +389,19 @@ pub(crate) async fn open(
             break;
         }
         for input in keys {
+            if was_open && !ui.approvals.active() {
+                break;
+            }
+            if ui.approvals.active() {
+                ui.approvals
+                    .input(input, stale || dirty, &mut ui.notice)
+                    .await;
+                dirty = true;
+                if !ui.approvals.active() {
+                    break;
+                }
+                continue;
+            }
             if !matches!(&input, Input::Key(_)) {
                 ui.pending_key = None;
             }

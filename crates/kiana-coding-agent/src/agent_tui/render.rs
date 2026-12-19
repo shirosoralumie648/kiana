@@ -141,14 +141,23 @@ impl Ui {
         let t = self.theme;
         let (tone, label) = self.permission();
         let mut items = vec![t.ink(tone, label)];
+        let mut actions = vec!["/permissions"];
         if w >= 66
             && let Some(p) = *self
                 .context_percent
                 .get_or_init(|| self.session.get_context_usage().and_then(|u| u.percent))
         {
+            actions.push("/context");
             items.push(t.ink(
                 if p > 80. { Peach } else { Hint },
                 &format!("会话占用 {p:.0}%"),
+            ));
+        }
+        if !self.approvals.cards.is_empty() {
+            actions.push("/approvals");
+            items.push(t.ink(
+                Peach,
+                &format!("需要你 {} · /approvals", self.approvals.cards.len()),
             ));
         }
         let right = items.join("   ");
@@ -195,7 +204,7 @@ impl Ui {
                 x += n + 3;
             }
             if let Some(mut x) = right_start(&text, &right, w) {
-                for (item, cmd) in items.iter().zip(["/permissions", "/context"]) {
+                for (item, cmd) in items.iter().zip(actions) {
                     let n = visible_width(item);
                     hits.row(x, y, n, Target::Command(cmd));
                     x += n + 3;
@@ -334,6 +343,9 @@ impl Ui {
 
     pub(super) fn render(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
         let t = self.theme;
+        if let Some(frame) = self.approvals.frame(t, cols, rows) {
+            return frame;
+        }
         let pending = self.dialogs.len();
         if let Some(req) = self.dialogs.front_mut() {
             return req.render_into(t, cols, rows, pending, &mut self.hits);
@@ -347,6 +359,11 @@ impl Ui {
         if let Some(edit) = &self.plan_editor {
             return edit.render(t, cols, rows, &self.notice, &mut self.hits);
         }
+        self.render_chat(cols, rows, mouse_enabled)
+    }
+
+    fn render_chat(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
+        let t = self.theme;
         let inset = usize::from(cols >= 28) + usize::from(cols >= 74);
         let w = cols.saturating_sub(2 * inset + 1).max(2);
         let mut hits = Hits::new(w, rows);

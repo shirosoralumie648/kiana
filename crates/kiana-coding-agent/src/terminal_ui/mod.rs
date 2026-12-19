@@ -1,5 +1,6 @@
 //! Shared terminal primitives. Only the view produces escape sequences.
 //! Sanitize dynamic text before inline styling and column layout.
+pub(crate) mod approvals;
 pub(crate) mod composer;
 mod editor;
 pub(crate) mod events;
