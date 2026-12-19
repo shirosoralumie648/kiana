@@ -1,0 +1,180 @@
+//! Navigation never starts a project. The only execution path is an explicit
+//! confirmation of the exact card painted in the previous frame.
+use super::*;
+use kiana_server::daemon::{DispatchChoice, DispatchReview};
+
+pub(super) enum Review {
+    Dispatch(Box<DispatchReview>, Option<String>),
+    Private(Value),
+}
+
+impl Review {
+    pub(super) fn view(&self) -> Value {
+        match self {
+            Self::Dispatch(card, _) => card.view(),
+            Self::Private(brief) => serde_json::json!({"private":true, "card":brief}),
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn open_card(&mut self, id: Option<&str>, note: Option<&str>) -> Result<()> {
+        let card = if id.is_none() && self.session.has_private_brief() {
+            Review::Private(self.session.preview_private_brief()?)
+        } else {
+            Review::Dispatch(
+                Box::new(
+                    self.client
+                        .review_dispatch(self.local.executor.as_deref(), id, note)?,
+                ),
+                note.map(str::to_owned),
+            )
+        };
+        self.card = Some(card);
+        self.queue.pause();
+        self.go(Page::Dispatch);
+        Ok(())
+    }
+
+    pub(super) fn card_hints(&self) -> &'static str {
+        let Some(review) = &self.card else {
+            return "Esc 返回";
+        };
+        let view = review.view();
+        if view["private"] == true {
+            return if view["card"]["device"].is_string() {
+                "Y 确认发到账号频道   Esc 放弃"
+            } else {
+                "Y 确认加入清单   Esc 放弃"
+            };
+        }
+        let card = &view["card"];
+        if card["linked"] != true {
+            "E 改一下   P 只出计划   Esc 放弃"
+        } else if card["ticket"].is_string() {
+            if view["policy"].is_null() {
+                "Esc 返回"
+            } else {
+                "Enter 开始   Esc 返回"
+            }
+        } else if card["parent"].is_string() {
+            if view["policy"].is_null() {
+                "Y 仅入队   E 修改要求   Esc 放弃"
+            } else if view["deferred"] == true {
+                "Enter 入队等待   E 修改要求   Esc 放弃"
+            } else {
+                "Enter 开始   E 修改要求   Esc 放弃"
+            }
+        } else if view["policy"].is_null() {
+            "Y 仅入队   E 改一下   P 只出计划   Esc 放弃"
+        } else if view["deferred"] == true {
+            "Enter 入队等待   E 改一下   P 只出计划   Esc 放弃"
+        } else {
+            "Enter 开始   E 改一下   P 只出计划   Esc 放弃"
+        }
+    }
+
+    pub(super) async fn card_key(&mut self, k: &str) -> Result<()> {
+        let Some(review) = self.card.as_ref() else {
+            self.previous();
+            return Ok(());
+        };
+        let view = review.view();
+        let card = &view["card"];
+        let cancel = matches_key(k, "escape");
+        let private = view["private"] == true;
+        let key = kiana_tui::keys::decode_printable_key(k)
+            .unwrap_or_else(|| k.into())
+            .to_ascii_lowercase();
+        let revise = !private
+            && !card["ticket"].is_string()
+            && (key == "e" || (key == "p" && !card["parent"].is_string()));
+        let queue = !private
+            && key == "y"
+            && card["linked"] == true
+            && !card["ticket"].is_string()
+            && view["policy"].is_null();
+        let confirm = if private {
+            key == "y"
+        } else {
+            matches_key(k, "enter") && view["policy"].is_object()
+        };
+        if !cancel && !(confirm || revise || queue) {
+            return Err("请核对派工卡下方的可用操作。".into());
+        }
+        if !cancel && !self.card_painted {
+            return Err("请先查看派工卡。".into());
+        }
+        let review = self.card.take().ok_or("请重新打开派工卡。")?;
+        self.previous();
+        let answer = match review {
+            Review::Private(data) => {
+                let token = data["key"].as_str().ok_or("草稿已失效。")?;
+                if !cancel && data["device"].is_string() {
+                    let id = self.session.publish_device_brief(token).await?;
+                    format!("已发送提议 {id}，接收设备仍须确认。")
+                } else if let Some(id) = self.session.resolve_private_brief(token, !cancel)? {
+                    format!("已加入清单 {id}，尚未开工。F2 查看。")
+                } else {
+                    "已放弃草稿。".into()
+                }
+            }
+            Review::Dispatch(review, note) => {
+                let choice = if confirm {
+                    DispatchChoice::Start
+                } else if queue {
+                    DispatchChoice::Queue
+                } else {
+                    DispatchChoice::Discard
+                };
+                let answer = self.client.resolve_dispatch(
+                    self.local.executor.as_deref(),
+                    *review,
+                    choice,
+                )?;
+                // A follow-up can contain a private or imported brief. Keep
+                // its edit local and preserve the parent and original checks.
+                if revise && let (Some(parent), Some(note)) = (card["parent"].as_str(), note) {
+                    let failed = self.ticket(parent).is_some_and(|t| t["state"] == "failed");
+                    self.form = Some(Form::reissue(parent, failed, &note));
+                    return Ok(());
+                }
+                answer
+            }
+        };
+        self.refresh()?;
+        if revise {
+            let project = card["project"].as_str().unwrap_or_default();
+            let goal = card["objective"].as_str().unwrap_or_default();
+            let checks = strings(&card["checks"]);
+            let after = strings(&card["after"]);
+            let text =
+                format!("项目 {project}，目标为 {goal}\n验收要求为 {checks}\n前置工单为 {after}");
+            if key == "p" {
+                self.send_home(&format!("只读，请只出计划，不要派工。{text}"), false)?;
+            } else {
+                self.root(Page::Home);
+                let draft = self.draft();
+                let prior = draft.text.clone();
+                *draft = Editor::new(format!("{text}\n请按以下要求调整派工卡。{prior}"));
+            }
+        } else {
+            self.message = answer;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn strings(list: &Value) -> String {
+    let items: Vec<_> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if items.is_empty() {
+        "无".into()
+    } else {
+        items.join("、")
+    }
+}

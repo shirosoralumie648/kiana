@@ -187,6 +187,7 @@ impl Ui {
     fn activity_items(&self) -> Vec<Item> {
         let mut items = vec![];
         match &self.page {
+            Page::Progress => return self.progress_items(),
             Page::Tasks => {
                 for r in self.board.runs.iter().rev() {
                     let state = r.status();
@@ -306,6 +307,17 @@ impl Ui {
 
     pub(super) fn page_title(&self) -> String {
         match &self.page {
+            Page::Progress => format!(
+                "进行中   /   需要你 {} · 在做 {} · 近 7 天已交付 {}",
+                self.progress.action,
+                self.progress.working,
+                self.progress
+                    .items
+                    .len()
+                    .saturating_sub(self.progress.action + self.progress.working)
+            ),
+            Page::Dispatch => "派工卡   /   尚未启动".into(),
+            Page::Ticket(_) => "工单详情   /   项目回执".into(),
             Page::Tasks => format!(
                 "任务总览   /   {}",
                 ["全部", "待处理", "进行中", "当前团队", "已完成"][self.filter]
@@ -423,12 +435,12 @@ fn step_label(s: &Step) -> String {
 /// Empty keys introduce a section. Keep actions short enough to scan at 80 columns.
 pub(super) const HELP: &[(&str, &str)] = &[
     ("", "导航"),
-    ("F1 · F2 · F3 · F4", "私人管家、任务、产物、流程"),
+    ("F1 · F2 · F3 · F4", "私人管家、进行中、产物、流程"),
     ("F5 · F6 · F7 · F8", "成员、项目、团队、帮助"),
     ("Tab / Shift+Tab", "切换栏目。输入命令或成员名时补全"),
     ("↑↓  Enter  Esc", "选择、打开、返回。首页也可直接打字"),
     ("Ctrl+P / Alt+K", "搜索指令。也可在空输入区按 /"),
-    ("Ctrl+G / F9", "定位优先事项，不会自动验收"),
+    ("Ctrl+G / F9", "定位优先事项，先看需要你的工作"),
     ("Ctrl+F", "在列表中查找。按 Enter 定位，再按一次打开"),
     ("PgUp / PgDn", "翻阅对话、文档或右侧预览"),
     ("Home / End", "跳到列表或文档的开头与末尾"),
@@ -465,7 +477,9 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("F4  R / N / E / D", "运行、新建、编辑、请助理设计流程"),
     ("F4  Enter  S", "选工作包，请 Sub-PM 补充同级分工"),
     ("步骤  N / E / X", "添加、修改、移除。U 核对并恢复触发器"),
-    ("F2  F", "筛选各团队任务。Enter 打开步骤"),
+    ("F2  Enter", "查看工单或团队任务。/tasks 进入原团队任务列表"),
+    ("/dispatch", "重开派工卡。Enter 开始，E 改要求，P 只出计划"),
+    ("工单详情", "V 看回执，A 收下，R 返工或重试，X 标为已读"),
     ("步骤  S / I", "查看 Sub-PM 简报或引用的交付"),
     ("验收  Y / E / B", "确认、编辑后通过、退回"),
     ("任务  R / P / X", "重试、暂停或恢复安排、停止后续工作"),

@@ -13,6 +13,7 @@ pub(super) enum Target {
     Latest,
     Menu(usize),
     Item(String),
+    Ticket(String, &'static str),
     Member(String),
     Step(String, String, String),
     Template(String),
@@ -139,6 +140,10 @@ impl Ui {
                 self.root(Page::Teams);
                 self.select_item(id);
                 return self.key("\r").await;
+            }
+            Ticket(id, action) => {
+                self.go(Page::Ticket(id.clone()));
+                self.ticket_action(&id, action)?;
             }
             Item(key) => {
                 if self.find.is_some() {

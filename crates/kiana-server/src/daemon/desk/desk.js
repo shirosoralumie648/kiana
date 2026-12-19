@@ -89,14 +89,6 @@ function pair(question, answer, stopping = false) {
   }
   return row;
 }
-function messages(next) {
-  if (next.revision === view?.revision) return;
-  $('#welcome').hidden = !!next.messages.length || next.pending != null;
-  const box = $('#messages');
-  box.replaceChildren(...next.messages.map(([q, a]) => pair(q, a)));
-  if (next.pending != null) box.append(pair(next.pending, null, next.stopping));
-  requestAnimationFrame(() => { $('#scroll').scrollTop = $('#scroll').scrollHeight; });
-}
 function charterCard(alias, charter, open) {
   const box = node('details', undefined, 'charter');
   box.dataset.id = 'charter-' + alias;
@@ -304,6 +296,7 @@ function disconnect() {
   devices.close();
   settings.close();
   brief.clear();
+  dispatch.clear();
   work.reset();
   $('#settings').disabled = true;
   $('#outbox').hidden = true;
@@ -348,12 +341,12 @@ async function refresh() {
     if (started !== connection || serial !== latestRead || next.revision < view?.revision) return;
     $('main').hidden = $('nav').hidden = false;
     $('#offline').hidden = true;
-    messages(next);
     portfolio(next.portfolio, next.execution);
     view = next;
     work.update(next);
     projectReply.update(next);
     brief.update(next);
+    dispatch.update(next);
     $('#settings').disabled = false;
     $('#outbox').hidden = !next.channel;
     devices.update(next);
@@ -370,7 +363,7 @@ async function refresh() {
     if (!view) $('#offline').hidden = false;
   } finally {
     if (started === connection && serial === latestRead && secret) {
-      timer = setTimeout(refresh, view?.pending != null || view?.execution?.running.length ? 900 : 9000);
+      timer = setTimeout(refresh, document.hidden ? 9000 : 900);
     }
   }
 }
@@ -596,6 +589,14 @@ $('#local-agenda').onclick = () => settings.open('agenda');
 const devices = setupDevices({$, node, request, refresh, disconnect, states, checks, draft,
   composing: () => !!input.value.trim(),
   current: () => ({connection, view}),
+});
+const dispatch = setupDispatch({$, node, pair, request, refresh, disconnect, draft,
+  composing: () => !!input.value.trim(),
+  current: () => ({connection,view}),
+  warn: text => { localWarning = text; controls(); },
+  plan: text => { draft(text); if (input.value === text) change(false); },
+  run: id => work.openRun(id),
+  project: id => { tab(true); showPrerequisite(id); },
 });
 const brief = setupBrief({$, node, request, refresh, disconnect,
   current: () => ({connection, view}),

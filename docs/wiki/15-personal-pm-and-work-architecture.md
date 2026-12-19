@@ -60,17 +60,18 @@ Personal PM 和 Project PM 可以由同一个模型家族提供，但身份和�
 `kiana work`（也可写作 `kiana work desk`）固定使用用户档案根下的 `personal-workspace`，与 `personal-pm/profile.json` 和分目录的会话日志分开。启动器把这个目录交给会话、资源加载和工具运行时，不更改宿主进程的全局目录。项目扩展、技能、上下文文件和 MCP 不在工作台启动时自动加载。`kiana --app work` 保留项目会话和原有焦点。操作见[用户指南](user/agent-and-work.md)。
 
 ```text
-Personal PM 工作台  ── dispatch_project ──►  等待接单
+Personal PM 工作台  ── dispatch_project ──►  派工卡或待接单工单
       ▲                                     │ 项目用户核对后 take
       │                                     ▼
     回执摘要   ◄── 项目账本和独立验收 ◄── 项目端 task → Worker 或 Project PM → Worker
 ```
 
 1. 在项目目录用 `work link` 登记用户选择的别名。队列只保存本机目录身份的摘要，不能根据模型给出的路径切换项目。`dispatch_project` 只在工作台首页对 PM 开放，普通 Agent、项目会话和 Worker 没有此工具。
-2. `personal_home/portfolio.rs` 负责登记、取消和有界存储。相同项目中目标与有序验收条件完全相同的待接单或运行中请求合并成同一派工编号。档案内最多 64 个项目、256 条派工，空间不足时先移出已结束且无需核对的旧回执。原项目的 Work 账本仍保留。
-3. `portfolio/execution.rs` 在接单时核对档案、目录和状态，在同一个锁内认领并预留唯一的 Run 编号。创建项目 Work 并记录稳定 UID，再按项目设置、模型和权限执行 `task`，请求最终验收。PM 的原始对话与工作台的工具权限均不传给项目 Worker。
-4. [工作台汇报](../../crates/kiana-session/src/personal_home/portfolio/projection.rs)传回项目别名、派工目标摘要、状态、Work UID、Run、阶段和证据数量。`delivery` 读取派工状态和原始账本的裁决，实时生成交付结论。命令、报错原文、源码、工具返回和完整工作历史留在项目内。项目结果不能直接作为工作台本地 `verify_submission` 的目标。
-5. `work reconcile` 从同一项目、同一所有者和同一个 Work 回读最新状态。认领时预留的编号只用于重启后与真实账本匹配。规划阶段升级不会产生执行回执。进程中断时，已验收的同一 Run 可恢复，未通过检查、缺少关联或旧记录与新 Run 不匹配时保留 `needs_review`，不自动重跑。本机文件锁和会话写租约只在本地生效，跨机器的断线重放、执行租约和远程审批还需要独立服务。
+2. 本机交互用户先核对卡片。卡片有效期两分钟，绑定原会话、项目与政策，用户明确确认才提交。终端用 `link` 单独保存的私有目录提示或本次显式选择，网页只使用启动时指定的目录。授权特定工单的接单进程与原批次共用命令构造、目录复核、写租约和项目验收。刷新仅重读进展。具体边界见[单张派工卡决策](decisions/ADR-019-DESK-DISPATCH.md)。
+3. `personal_home/portfolio.rs` 负责登记、取消和有界存储。相同项目中目标与有序验收条件完全相同的待接单或运行中请求合并成同一派工编号。档案内最多 64 个项目、256 条派工，空间不足时先移出已结束且无需核对的旧回执。原项目的 Work 账本仍保留。
+4. `portfolio/execution.rs` 在接单时核对档案、目录和状态，在同一个锁内认领并预留唯一的 Run 编号。创建项目 Work 并记录稳定 UID，再按项目设置、模型和权限执行 `task`，请求最终验收。PM 的原始对话与工作台的工具权限均不传给项目 Worker。
+5. [工作台汇报](../../crates/kiana-session/src/personal_home/portfolio/projection.rs)传回项目别名、派工目标摘要、状态、Work UID、Run、阶段和证据数量。`delivery` 读取派工状态和原始账本的裁决，实时生成交付结论。命令、报错原文、源码、工具返回和完整工作历史留在项目内。项目结果不能直接作为工作台本地 `verify_submission` 的目标。
+6. `work reconcile` 从同一项目、同一所有者和同一个 Work 回读最新状态。认领时预留的编号只用于重启后与真实账本匹配。规划阶段升级不会产生执行回执。进程中断时，已验收的同一 Run 可恢复，未通过检查、缺少关联或旧记录与新 Run 不匹配时保留 `needs_review`，不自动重跑。本机文件锁和会话写租约只在本地生效，跨机器的断线重放、执行租约和远程审批还需要独立服务。
 
 ### 如何读懂交付结论
 
@@ -126,7 +127,7 @@ Personal PM 工作台  ── dispatch_project ──►  等待接单
 
 ### 路由如何决定
 
-1. 普通 Agent 使用 `agent_delegation`。独立工作台先通过 `dispatch_project` 入队。以下 `task` 路由在项目端执行，接单后先核对授权和归属。在项目侧首页，PM 调用 `task` 且未指定既有任务时会创建 Work。普通聊天不会由路由器自动建项。
+1. 普通 Agent 使用 `agent_delegation`。独立工作台通过 `dispatch_project` 提出委托，交互式用户须核对后入队。以下 `task` 路由在项目端执行，接单后先核对授权和归属。在项目侧首页，PM 调用 `task` 且未指定既有任务时会创建 Work。普通聊天不会由路由器自动建项。
 2. `engagement-v2` 判断的是交给 `task` 的描述、指令及条件。描述与指令合计超过 1000 字符、验收条件多于两项、命中持续性关键词、显式 Sub-PM 包或已有匹配的 Project PM 决策会建议项目治理。已有普通 Work 和后台执行只记为原因，单独出现仍可直接委派。
 3. 用户偏好改变有效路由。显式 Sub-PM 保留其独立合约。恢复型请求和不支持自动规划的自定义执行者受能力限制，回到直接委派。建议与实际选择可以不同。
 4. 控制日志 `kiana.work.engagement_route` 的 `planned` 事件记录 Work ID、UID、建议、有效路由、策略、预算、原因和交接状态。时间线展示决策与执行事件。`pending_project_pm` 只代表等待规划，不能作为执行凭证。

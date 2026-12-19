@@ -19,6 +19,7 @@ pub use agenda::AgendaEdit;
 pub(crate) mod memory;
 pub mod portfolio;
 mod preferences;
+pub mod progress;
 pub mod team;
 pub use preferences::{HomePreferences, ReportStyle};
 pub(crate) use preferences::{MAX_INBOX, apply_shared, change};

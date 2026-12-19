@@ -4,48 +4,6 @@
 use super::*;
 use serde_json::{Value, json};
 
-impl Ticket {
-    // Keep the ledger decision distinct from the worker's leaf checks.
-    // Recompute from the ticket so a stale derived label is never persisted.
-    fn delivery(&self) -> String {
-        use crate::subagent::SubagentStopReason as Stop;
-        if self.outdated {
-            return "先前约定已失效，不能确认当前交付".into();
-        }
-        let receipt = self.receipt.as_ref();
-        let verdict = match self.state {
-            State::Queued => "待接单，尚未验收",
-            State::Running => "执行中，尚未验收",
-            State::NeedsReview if receipt.is_some_and(|r| r.lifecycle == "rejected") => {
-                "未通过验收，需核对"
-            }
-            State::NeedsReview => "待核对，尚未确认验收",
-            State::Failed => "派工失败，未交付",
-            State::Accepted => "该次版本已通过验收",
-            State::Cancelled => "已取消，未交付",
-        };
-        let reason = receipt
-            .and_then(|r| r.progress.as_ref())
-            .and_then(|p| p.stop_reason);
-        match reason {
-            None => verdict.to_owned(),
-            Some(stop) => {
-                let why = match stop {
-                    Stop::TokenCapped => "达到 token 上限",
-                    Stop::TurnCapped => "达到轮数上限",
-                    Stop::CostCapped => "达到费用上限",
-                    Stop::TimeCapped => "达到时间上限",
-                    Stop::LoopCapped => "重复调用工具",
-                    Stop::ModelLengthCapped => "模型输出被截断",
-                    Stop::PermissionDenied => "权限不足",
-                    Stop::Error => "工具或模型出错",
-                };
-                format!("{verdict} · 执行停止原因为{why}")
-            }
-        }
-    }
-}
-
 pub(super) fn snapshot(root: &Path) -> Result<Portfolio> {
     let owner = load(root)
         .map_err(error)?
@@ -190,6 +148,7 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 "waitingFor": dependencies::waiting_for(&state, t),
                 "objective": t.objective,
                 "acceptanceCriteria": t.acceptance_criteria,
+                "activity": state.activity.get(&t.id),
                 "createdAtMs": t.created_at_ms,
                 "updatedAtMs": t.updated_at_ms,
                 "siteCheck": t.site_check, "assignment": t.assignment,
@@ -589,6 +548,8 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "objective": ticket.objective, "receipt": ticket.receipt,
             "charterRevision": ticket.charter.as_ref().map(|c| c.revision), "outdated": ticket.outdated,
             "siteCheck":ticket.site_check, "assignment":ticket.assignment,
+            "createdAtMs": ticket.created_at_ms, "after": ticket.after,
+            "activity": state.activity.get(&ticket.id),
             "updatedAtMs": ticket.updated_at_ms, "waitingFor": dependencies::waiting_for(&state, ticket),
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,

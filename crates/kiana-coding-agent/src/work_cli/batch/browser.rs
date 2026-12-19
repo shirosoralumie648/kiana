@@ -1,7 +1,7 @@
 //! The command line fixes the available project directories for one launch.
 //! Preview, confirmation and each receiving process validate the binding again.
 use super::*;
-use kiana_server::daemon::DeskExecutor;
+use kiana_server::daemon::{DeskExecutor, DispatchPolicy};
 use kiana_session::personal_home::portfolio::{
     ProjectLink, ProjectQuestion, ProjectReply, project_link, source_projects,
 };
@@ -15,6 +15,7 @@ pub(crate) struct BrowserProjects {
     no_config: bool,
     allowed: BTreeMap<String, (PathBuf, ProjectLink)>,
     sources: Locations,
+    cards_only: bool,
 }
 
 impl BrowserProjects {
@@ -64,8 +65,10 @@ impl BrowserProjects {
         agent_dir: &Path,
         session_dir: Option<&str>,
         no_config: bool,
+        terminal: bool,
     ) -> Result<Option<Rc<dyn DeskExecutor>>, String> {
-        if directories.is_empty() {
+        let cards_only = directories.is_empty();
+        if cards_only && !terminal {
             return Ok(None);
         }
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -92,7 +95,27 @@ impl BrowserProjects {
             no_config,
             allowed,
             sources,
+            cards_only,
         })))
+    }
+
+    // Resolve saved locations lazily so a registration in another terminal
+    // is usable immediately. Explicit allow-lists never consult the index.
+    fn target(&self, alias: &str) -> Option<PathBuf> {
+        if self.cards_only {
+            return kiana_session::personal_home::portfolio::terminal_location(&self.root, alias)
+                .ok();
+        }
+        let (path, link) = self.allowed.get(alias)?;
+        (&project_link(&self.root, path).ok()? == link).then(|| path.clone())
+    }
+
+    fn upstream(&self, aliases: &[String]) -> Option<Vec<PathBuf>> {
+        if self.cards_only {
+            aliases.iter().map(|alias| self.target(alias)).collect()
+        } else {
+            self.sources.select(&self.root, aliases).ok()
+        }
     }
 
     fn plan<'a>(&self, ids: &'a [String]) -> Option<Vec<Job<'a>>> {
@@ -102,28 +125,25 @@ impl BrowserProjects {
             .iter()
             .map(|id| {
                 let alias = tickets.iter().find(|t| t["id"] == *id)?["project"].as_str()?;
-                let (path, link) = self.allowed.get(alias)?;
-                if &project_link(&self.root, path).ok()? != link {
-                    return None;
-                }
-                Some((id.as_str(), path.as_path()))
+                Some((id.as_str(), self.target(alias)?))
             })
             .collect::<Option<Vec<_>>>()?;
-        let steps = review_batch(&self.root, &requested).ok()?;
+        let refs: Vec<_> = requested
+            .iter()
+            .map(|(id, path)| (*id, path.as_path()))
+            .collect();
+        let steps = review_batch(&self.root, &refs).ok()?;
         requested
             .into_iter()
             .zip(steps)
             .map(|((id, path), step)| {
-                if self.allowed.get(&step.project)?.0 != path {
+                if self.target(&step.project)? != path {
                     return None;
                 }
                 Some(Job {
                     id,
-                    path: path.into(),
-                    sources: self
-                        .sources
-                        .select(&self.root, &step.source_projects)
-                        .ok()?,
+                    path,
+                    sources: self.upstream(&step.source_projects)?,
                     step,
                 })
             })
@@ -156,7 +176,40 @@ async fn read_local<T: serde::de::DeserializeOwned>(
 #[async_trait::async_trait(?Send)]
 impl DeskExecutor for BrowserProjects {
     fn projects(&self) -> Vec<String> {
+        if self.cards_only {
+            return vec![];
+        }
         self.allowed.keys().cloned().collect()
+    }
+
+    fn dispatch_policy(&self, alias: &str, sources: &[String]) -> Option<DispatchPolicy> {
+        let path = self.target(alias)?;
+        self.upstream(sources)?;
+        card::preview(&path, &self.agent, self.no_config)
+    }
+
+    fn launch_dispatch(&self, id: &str, key: &str, policy: &DispatchPolicy) -> bool {
+        let ids = [id.to_owned()];
+        let Some(jobs) = self.plan(&ids) else {
+            return false;
+        };
+        let [job] = jobs.as_slice() else { return false };
+        if job.step.review_key != key
+            || self
+                .dispatch_policy(&job.step.project, &job.step.source_projects)
+                .as_ref()
+                != Some(policy)
+        {
+            return false;
+        }
+        card::launch(
+            job,
+            &self.agent,
+            self.custom.as_deref(),
+            self.no_config,
+            policy,
+        )
+        .is_some()
     }
 
     async fn report_site(&self, alias: &str) -> bool {

@@ -21,7 +21,9 @@ impl Ui {
         match self.page.clone() {
             Page::Teams if k == "p" => self.go(Page::Staff(PlanningScope::Create)),
             Page::Teams if k == "m" => self.form = Some(Form::flat()),
-            Page::Tasks | Page::People if k == "b" => self.root(Page::Owners(String::new())),
+            Page::Progress | Page::Tasks | Page::People if k == "b" => {
+                self.root(Page::Owners(String::new()))
+            }
             Page::Owners(_) if open => {
                 let (run, step) = id.split_once('/').ok_or("当前没有待交付的分工。")?;
                 let r = self.board.run(run)?;
@@ -36,21 +38,11 @@ impl Ui {
                 self.filter = (self.filter + 1) % 5;
                 self.sync_selection();
             }
-            Page::Tasks if open && !id.is_empty() => {
-                let team = &self.board.run(&id)?.team;
-                if self.board.team(team).is_ok() {
-                    self.team = team.clone();
-                }
-                self.go(Page::Run(id.clone()));
-                if let Some(s) = self.board.run(&id)?.stages.iter().find(|s| {
-                    matches!(
-                        s.phase,
-                        Phase::Review | Phase::Failed | Phase::Project | Phase::Working
-                    )
-                }) {
-                    self.selected = s.id.clone();
-                }
+            Page::Progress if open && id.starts_with("ticket/") => {
+                self.go(Page::Ticket(id["ticket/".len()..].to_owned()));
             }
+            Page::Ticket(ticket) => self.ticket_action(&ticket, k)?,
+            Page::Tasks | Page::Progress if open && !id.is_empty() => self.open_team_run(&id)?,
             Page::Run(id) if k == "i" => {
                 let source = self
                     .board

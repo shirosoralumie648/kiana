@@ -141,6 +141,7 @@ impl Core {
             {
                 continuity.push_diagnostic("Personal PM turn index unavailable.".to_string());
             }
+            self.finish_private_brief(recall, answer);
         }
     }
 
@@ -313,7 +314,7 @@ fn filter_history(
 
 /// Local signed-in desk clients can show recent, complete text pairs. Keep
 /// model reasoning, tool traces, unindexed turns and the private fact store out.
-pub(super) fn recent(manager: &SessionManager) -> Vec<(String, String)> {
+pub(super) fn recent(manager: &SessionManager) -> Vec<(String, String, u64)> {
     let mut pairs: Vec<_> = work_branch_rev(manager)
         .filter_map(|entry| {
             let SessionEntry::Custom(tag) = entry else {
@@ -338,6 +339,10 @@ pub(super) fn recent(manager: &SessionManager) -> Vec<(String, String)> {
             Some((
                 input.chars().take(4096).collect(),
                 output.chars().take(16384).collect(),
+                chrono::DateTime::parse_from_rfc3339(&answer.timestamp)
+                    .ok()
+                    .and_then(|time| u64::try_from(time.timestamp_millis()).ok())
+                    .unwrap_or_default(),
             ))
         })
         .take(12)

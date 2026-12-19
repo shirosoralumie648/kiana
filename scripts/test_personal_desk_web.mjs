@@ -47,6 +47,15 @@ test('the local desk retains one PM and never exposes terminal, token, tool or p
   let state = await web.idle();
   assert.equal(state.problem,null);
   assert.equal(state.messages.length,1);
+  assert.equal(state.dispatch,true);
+  assert.equal(state.portfolio.tickets.length,0);
+  const draft = await (await web.post('dispatch',{action:'preview',revision:state.revision})).json();
+  assert.equal(draft.policy,null);
+  const resolve = {action:'resolve',choice:'start',token:draft.token,revision:draft.revision};
+  assert.equal((await web.post('dispatch',resolve)).status,409);
+  const againDraft = await (await web.post('dispatch',{action:'preview',revision:state.revision})).json();
+  assert.equal((await web.post('dispatch',{...resolve,token:againDraft.token,choice:'queue'})).status,200);
+  state = await web.read();
   assert.equal(state.portfolio.tickets.length,1);
   assert.equal(state.portfolio.tickets[0].state,'queued');
   assert.equal(requests.length,2);

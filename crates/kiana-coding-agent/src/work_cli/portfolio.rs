@@ -80,7 +80,9 @@ async fn execute(args: &[String], policy: SettingsLoadPolicy) -> Result<String, 
         ["team", args @ ..] => kiana_session::personal_home::team::local_command(&root, args),
         ["link", alias] => {
             portfolio::link(&root, &cwd, alias)?;
-            Ok(format!("已登记项目 {alias}。接单仍需在项目目录中确认。"))
+            Ok(format!(
+                "已登记项目 {alias}。已记住本机目录，每张派工卡仍须单独确认。"
+            ))
         }
         ["unlink", alias] => {
             portfolio::unlink(&root, &cwd, alias)?;

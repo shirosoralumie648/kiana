@@ -3,8 +3,18 @@
 use super::*;
 use crate::personal_home::portfolio;
 
+/// Only the desk prompt uses explicit cards. Dropping a cancelled future
+/// must restore the protocol for any later plain or headless prompt.
+struct CardTurn<'a>(&'a AtomicBool);
+
+impl Drop for CardTurn<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl AgentSession {
-    fn client_desk(&self) -> Result<std::path::PathBuf, String> {
+    pub(super) fn client_desk(&self) -> Result<std::path::PathBuf, String> {
         if !self.on_pm_home() {
             return Err("请先回到个人工作台首页。".into());
         }
@@ -24,6 +34,16 @@ impl AgentSession {
     /// The local client may show recent, successfully indexed desk replies.
     /// This display list is independent of the much smaller provider context.
     pub fn desk_conversation(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(self
+            .desk_timeline()?
+            .into_iter()
+            .map(|(q, a, _)| (q, a))
+            .collect())
+    }
+
+    /// Times are for interleaving local notifications with completed turns.
+    /// They never insert notifications into the provider's message history.
+    pub fn desk_timeline(&self) -> Result<Vec<(String, String, u64)>, String> {
         self.client_desk()?;
         Ok(self.core.with_session(history::recent))
     }
@@ -52,6 +72,10 @@ impl AgentSession {
         {
             return Err("请输入普通文字。工作台网页不接受命令。".into());
         }
+        if self.core.pm_cards.swap(true, Ordering::SeqCst) {
+            return Err("工作台正忙。".into());
+        }
+        let _card_turn = CardTurn(&self.core.pm_cards);
         let session = self.session_id();
         let anchor = self
             .core

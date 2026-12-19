@@ -50,7 +50,7 @@ enum Update {
 }
 
 pub(super) struct Local {
-    executor: Option<Rc<dyn DeskExecutor>>,
+    pub(super) executor: Option<Rc<dyn DeskExecutor>>,
     task: Option<tokio::task::JoinHandle<Result<Update>>>,
     pub(super) status: String,
 }
@@ -231,7 +231,10 @@ impl Local {
         }
     }
     pub(super) fn projects(&self) -> Option<String> {
-        self.executor.as_ref().map(|e| e.projects().join("、"))
+        self.executor
+            .as_ref()
+            .map(|e| e.projects().join("、"))
+            .filter(|s| !s.is_empty())
     }
     pub(super) async fn stop(&mut self) {
         if let Some(task) = self.task.take() {

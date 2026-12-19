@@ -8,6 +8,13 @@ use super::*;
 use crate::subagent::result::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod cards;
+pub(crate) use cards::check_proposal;
+pub use cards::{ConfirmedDispatch, DispatchCard};
+mod activity;
+mod locations;
+pub(crate) use activity::acknowledge;
+pub use locations::terminal_location;
 mod teams;
 pub(crate) use teams::{
     AssignedTicket, ProjectState, TeamAssignment, cancel_team, enqueue_team, poll_team, team_pin,
@@ -52,6 +59,8 @@ struct Portfolio {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     charters: BTreeMap<String, charter::Charter>,
     tickets: Vec<Ticket>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    activity: BTreeMap<String, activity::Activity>,
     // Keep only content-bound IDs when the bounded ticket history rotates.
     // Absence is legal only in a pre-v4 file.
     consumed_offers: Option<BTreeSet<String>>,
@@ -142,6 +151,8 @@ struct Progress {
     check_results: Vec<checks::CheckResult>,
     worker_tokens: Option<u64>,
     tool_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operations: Option<activity::Operations>,
 }
 
 impl Receipt {
@@ -152,9 +163,10 @@ impl Receipt {
             && self.run_id.as_ref().is_none_or(|id| valid_text(id, 128))
             && WorkLifecycle::parse(&self.lifecycle).is_some_and(|s| s.as_str() == self.lifecycle)
             && self.progress.as_ref().is_none_or(|p| {
-                p.workspace_revision
-                    .as_deref()
-                    .is_none_or(crate::receipt::valid_revision)
+                p.operations.as_ref().is_none_or(|o| o.valid(self.evidence))
+                    && p.workspace_revision
+                        .as_deref()
+                        .is_none_or(crate::receipt::valid_revision)
                     && p.planning_revision
                         .as_deref()
                         .is_none_or(crate::receipt::valid_revision)
@@ -245,6 +257,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                 projects: BTreeMap::new(),
                 charters: BTreeMap::new(),
                 tickets: vec![],
+                activity: BTreeMap::new(),
                 consumed_offers: Some(BTreeSet::new()),
             });
         }
@@ -252,7 +265,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     };
     let mut state: Portfolio = serde_json::from_slice(&data).map_err(error)?;
     // Upgrade only in memory during reads. The next successful locked
-    // mutation atomically writes v5, leaving legacy receipts without progress.
+    // mutation atomically writes v5, v6 (teams), or v7 (desk activity), leaving legacy receipts without progress.
     if state.version == 1
         && state
             .tickets
@@ -285,7 +298,8 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     }
     let mut ids = std::collections::HashSet::new();
     if state.profile != owner
-        || !matches!(state.version, VERSION | teams::VERSION)
+        || !matches!(state.version, VERSION | teams::VERSION | activity::VERSION)
+        || !activity::valid(&state)
         || state
             .consumed_offers
             .as_ref()
@@ -297,12 +311,14 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
             !valid_alias(&t.project)
                 || t.assignment
                     .as_ref()
-                    .is_some_and(|a| state.version != teams::VERSION || !a.valid())
+                    .is_some_and(|a| state.version < teams::VERSION || !a.valid())
                 || !dependencies::valid_after(&t.after, |id| ids.contains(id))
                 || !ids.insert(t.id.as_str())
-                || t.receipt
-                    .as_ref()
-                    .is_some_and(|r| !r.valid(t.acceptance_criteria.len()))
+                || t.receipt.as_ref().is_some_and(|r| {
+                    !r.valid(t.acceptance_criteria.len())
+                        || state.version < activity::VERSION
+                            && r.progress.as_ref().is_some_and(|p| p.operations.is_some())
+                })
                 || t.site_check.is_some_and(|check| !check.valid(t))
                 || t.reserved_run_id.as_deref().is_some_and(|id| {
                     t.state != State::Running
@@ -326,6 +342,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     }
     charter::classify(&mut state)?;
     site::invalidate(&mut state);
+    activity::sync(&mut state, None);
     Ok(state)
 }
 
@@ -339,7 +356,13 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
     let _lock = FileLock::acquire_with_timeout(dir.join("portfolio.lock"), Duration::from_secs(5))
         .map_err(error)?;
     let mut state = read(root, &owner.profile_id)?;
+    let previous = state
+        .tickets
+        .iter()
+        .map(|t| (t.id.clone(), t.state))
+        .collect();
     let result = f(&mut state)?;
+    activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;
     site::invalidate(&mut state);
     let data = private_json(&state).map_err(error)?;
@@ -370,7 +393,7 @@ pub fn link(root: &Path, cwd: &Path, alias: &str) -> Result<()> {
     update(root, |state| {
         if let Some(existing) = state.projects.get(alias) {
             return if existing == &id {
-                Ok(())
+                locations::remember(root, state, alias, Some(cwd))
             } else {
                 Err("Project name already registered elsewhere.".into())
             };
@@ -380,7 +403,7 @@ pub fn link(root: &Path, cwd: &Path, alias: &str) -> Result<()> {
             return Err("Project is already linked or the portfolio is full.".into());
         }
         state.projects.insert(alias.into(), id);
-        Ok(())
+        locations::remember(root, state, alias, Some(cwd))
     })
 }
 
@@ -399,7 +422,7 @@ pub fn unlink(root: &Path, cwd: &Path, alias: &str) -> Result<()> {
         }
         state.charters.remove(alias);
         state.projects.remove(alias);
-        Ok(())
+        locations::remember(root, state, alias, None)
     })
 }
 

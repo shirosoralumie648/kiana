@@ -63,7 +63,19 @@ class Stub(BaseHTTPRequestHandler):
         if getattr(self.server, "site", False):
             names = {item["function"]["name"] for item in request.get("tools", [])}
             choice = chunk["choices"][0]
-            if "read" in names:
+            if "dispatch_project" in names and "CARD_TEST" in text:
+                if any(m["role"] == "tool" for m in request["messages"]):
+                    choice["delta"]["content"] = "请核对派工卡"
+                else:
+                    proposal = dict(project="gallery", objective="核对相册说明",
+                                    acceptance_criteria=["file:README.md exists"])
+                    choice.update(finish_reason="tool_calls", delta={"tool_calls": [dict(
+                        index=0, id="propose", type="function",
+                        function=dict(name="dispatch_project", arguments=json.dumps(proposal)))]})
+            elif "read" in names:
+                if hasattr(self.server, "worker_started"):
+                    self.server.worker_started.set()
+                    self.server.worker_continue.wait(timeout=30)
                 if any(m["role"] == "tool" for m in request["messages"]):
                     choice["delta"]["content"] = "PRIVATE_SITE_RESULT"
                 else:
@@ -72,6 +84,8 @@ class Stub(BaseHTTPRequestHandler):
                         function=dict(name="read", arguments=json.dumps(dict(path="README.md"))))]})
             elif "Fulfill only this step" in text:
                 choice["delta"]["content"] = "现场报告" if "验收通过" in text else "核对说明即可"
+            elif "只出计划" in text and not names:
+                choice["delta"]["content"] = "计划先核对文件"
             elif "dispatch_project" not in names:
                 plan = dict(action="dispatch", steps=["核对文件"])
                 if self.server.escalate:
@@ -303,6 +317,94 @@ class Desk(unittest.TestCase):
         self.cli.extend(["--project-dir", str(self.site)])
         self.start()
 
+    def linked_desk(self):
+        # Register after launching the desk, from a separate project cwd.
+        self.setup_site()
+        self.key("\x1b[200~请交给 gallery 核对说明 CARD_TEST\x1b[201~\r", "执行权限与预算")
+
+    def tickets(self):
+        return json.loads(self.site_cli("portfolio", "--json"))["tickets"]
+
+    def test_dispatch_card_and_reports_from_another_directory(self):
+        self.linked_desk()
+        self.assertEqual(self.tickets(), [])
+        self.assertEqual(len(self.requests), 2)
+        self.press("\r")
+        self.expect("已通过验收", 45)
+        row, = self.tickets()
+        self.assertEqual(row["state"], "accepted")
+        self.assertEqual(len(row["activity"]["reports"]), 1)
+        self.assertEqual(row["activity"]["reports"][0]["read"], False)
+        before = len(self.requests)
+        self.key("\x1bOQ", "近 7 天已交付 1")
+        self.key("\r", "工单详情")
+        self.key("r", "返工要求")
+        self.key("\x1b[200~add-tests\x1b[201~\r", "修改要求")
+        self.key("e", "add-tests")
+        revised = self.key("\x1b[200~-only\x1b[201~\r", "修改要求")
+        self.assertIn("add-tests-only", revised)
+        self.assertIn("关联原工单", revised)
+        self.assertEqual(len(self.tickets()), 1)
+        self.key("\x1b", "工单详情")
+        self.key("a", "已标为已读")
+        self.assertTrue(self.tickets()[0]["activity"]["reports"][0]["read"])
+        self.assertEqual(len(self.requests), before)
+
+    def test_confirmed_child_outlives_desk_and_only_reports_once(self):
+        self.linked_desk()
+        self.server.worker_started = threading.Event()
+        self.server.worker_continue = threading.Event()
+        self.addCleanup(self.server.worker_continue.set)
+        self.press("\r")
+        self.assertTrue(self.server.worker_started.wait(timeout=20))
+        row, = self.tickets()
+        self.assertEqual(row["state"], "running")
+        self.assertGreaterEqual(row["activity"]["startedAtMs"], row["createdAtMs"])
+        self.press("\x04")
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.server.worker_continue.set()
+        limit = time.monotonic() + 35
+        while time.monotonic() < limit and self.tickets()[0]["state"] == "running":
+            time.sleep(.2)
+        row, = self.tickets()
+        self.assertEqual(row["state"], "accepted")
+        before = len(self.requests)
+        self.start()
+        self.key("\x1bOQ", "近 7 天已交付 1")
+        self.key("\x1bOP", "系统 · gallery · 已通过验收")
+        self.assertEqual(len(self.tickets()[0]["activity"]["reports"]), 1)
+        self.assertEqual(len(self.requests), before)
+
+    def test_edit_dispatch_is_a_local_draft(self):
+        self.linked_desk()
+        self.key("e", "请按以下要求调整派工卡")
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse(self.tickets())
+
+    def test_plan_dispatch_can_only_send_a_read_only_turn(self):
+        self.linked_desk()
+        self.key("p", "核对文件")
+        self.assertEqual(len(self.requests), 3)
+        names = [tool["function"]["name"] for tool in self.requests[-1].get("tools", [])]
+        self.assertNotIn("dispatch_project", names)
+        self.assertNotIn("read", names)
+        self.assertFalse(self.tickets())
+
+    def test_dispatch_navigation_reopen_and_discard_never_start_work(self):
+        self.linked_desk()
+        self.key("\x1bOQ", "暂无进行中的工作")
+        self.key("\x1bOP", "私人管家")
+        self.key("/dispatch", "Enter 执行")
+        self.key("\r", "执行权限与预算")
+        self.key("\x1b", "没有启动执行")
+        self.assertEqual(self.tickets(), [])
+        self.press("\x04")
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.start()
+        self.key("\x1bOQ", "暂无进行中的工作")
+        self.assertEqual(self.tickets(), [])
+        self.assertEqual(len(self.requests), 2)
+
     def test_f6_site_preview_clarification_and_private_reply(self):
         self.setup_site(question=True)
         self.site_cli("dispatch", "gallery", "持续维护相册，第一阶段请核对相册说明", "--accept", "file:README.md exists")
@@ -476,7 +578,7 @@ class Desk(unittest.TestCase):
         self.key("r", "本次目标")
         self.key("\r", "任务已入队")
         self.expect("3/4 步已完成", 20)
-        self.key("\x1bOQ", "任务总览")
+        self.key("\x1bOQ", "进行中")
         self.key("b", "等你验收")
         self.key("\r", "Y 确认")
         detail = self.key("\r", "兼容报告 · 提供版本号")
@@ -571,9 +673,13 @@ class Desk(unittest.TestCase):
         self.key("\r", "终端确认稿")
         self.key("\x1bOP", "和管家聊聊")
         self.key("\x1b[200~测试管家消息\x1b[201~", "测试管家消息")
-        self.key("\r", "已收到管家消息")
+        answer = self.key("\r", "已收到管家消息")
+        # A streamed preview can precede the final, idle frame. Ctrl+C
+        # during that preview stops the reply instead of closing the desk.
+        if "Enter 发送" not in answer.split("已收到管家消息")[-1]:
+            self.expect("Enter 发送")
         self.size(15, 47)
-        self.key("\x1bOQ", "任务总览")
+        self.key("\x1bOQ", "进行中")
         self.key("\r", "已完成")
         self.press("\x03")
         self.assertEqual(self.proc.wait(timeout=10), 0)

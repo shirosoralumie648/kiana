@@ -24,6 +24,8 @@ struct Change {
 pub(super) struct Conversation {
     revision: u64,
     pub(super) pairs: Vec<(String, String)>,
+    // Preserve the stable message-pair shape used by local desk clients.
+    pub(super) times: Vec<u64>,
     pub(super) pending: Option<String>,
     pub(super) stopping: bool,
     pub(super) problem: Option<String>,
@@ -31,9 +33,15 @@ pub(super) struct Conversation {
 
 impl Conversation {
     pub(super) fn new(session: &AgentSession) -> Result<Self, String> {
+        let (pairs, times) = session
+            .desk_timeline()?
+            .into_iter()
+            .map(|(q, a, t)| ((q, a), t))
+            .unzip();
         Ok(Self {
             revision: 0,
-            pairs: session.desk_conversation()?,
+            pairs,
+            times,
             pending: None,
             stopping: false,
             problem: None,
@@ -68,8 +76,14 @@ impl Conversation {
                         answer
                     };
                     self.pairs.push((input, answer));
+                    let at = std::time::UNIX_EPOCH
+                        .elapsed()
+                        .unwrap_or_default()
+                        .as_millis();
+                    self.times.push(at.try_into().unwrap_or_default());
                     if self.pairs.len() > 12 {
                         self.pairs.remove(0);
+                        self.times.remove(0);
                     }
                     None
                 }
@@ -142,10 +156,12 @@ impl Desk {
         json_status(
             StatusCode::OK,
             &json!({
-                "revision":chat.revision, "messages":chat.pairs, "pending":chat.pending,
+                "revision":chat.revision, "messages":chat.pairs, "messageTimes":chat.times, "pending":chat.pending,
                 "stopping":chat.stopping, "problem":chat.problem,
                 "model":selected_model_id(&self.session),
+                "progress":self.office.board().ok().map(|b| kiana_session::personal_home::progress::overview(&b, &view)),
                 "portfolio":view,
+                "dispatch":chat.pending.is_none() && self.session.has_dispatch_card(),
                 "draft":chat.pending.is_none() && self.session.has_private_brief(),
                 "deviceDraft":chat.pending.is_none() && self.session.has_device_brief(),
                 "deviceHandoffs":self.device_handoffs,

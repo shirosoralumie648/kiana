@@ -33,6 +33,19 @@ impl Ui {
             }
             return Ok(());
         }
+        if self.page == Page::Dispatch
+            && !(is("up")
+                || is("down")
+                || is("pageUp")
+                || is("pageDown")
+                || is("home")
+                || is("end"))
+        {
+            if self.navigate(k) {
+                return Ok(());
+            }
+            return self.card_key(k).await;
+        }
         if self.page.chat()
             && let Some(outcome) = self.chat_shortcut(k)
         {
@@ -118,6 +131,14 @@ impl Ui {
         }
         for (i, page) in ROOTS.iter().enumerate() {
             if matches_key(k, &format!("f{}", i + 1)) {
+                if *page == Page::Projects
+                    && let Page::Ticket(id) = &self.page
+                {
+                    let id = id.clone();
+                    self.go(Page::Projects);
+                    self.selected = id;
+                    return true;
+                }
                 if *page == Page::Projects
                     && let Page::Run(id) = &self.page
                     && let Ok((r, i)) = self.run_step(id)
@@ -459,6 +480,8 @@ impl Ui {
         match cmd {
             "home" | "pm" => self.root(Page::Home),
             "next" => self.focus_next()?,
+            "progress" => self.root(Page::Progress),
+            "dispatch" => self.open_card(None, None)?,
             "board" | "tasks" => self.root(Page::Tasks),
             "files" | "artifacts" => self.root(Page::Files),
             "people" | "members" => self.root(Page::People),

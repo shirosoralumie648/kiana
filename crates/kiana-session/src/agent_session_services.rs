@@ -682,7 +682,8 @@ pub async fn create_agent_session_from_services_with_continuity_default(
     .await
 }
 
-fn budget_config_from_settings(
+/// Project preflight and session creation must interpret the same budget keys.
+pub fn budget_config_from_settings(
     settings: &kiana_config::settings::schema::Settings,
 ) -> Option<BudgetConfig> {
     let object = settings.extra.get("budget")?.as_object()?;

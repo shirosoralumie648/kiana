@@ -8,8 +8,11 @@ use crate::terminal_ui::{
 };
 use kiana_tui::text::visible_width;
 mod body;
+mod dispatch;
 mod home;
 mod preview;
+
+type ReportTarget = (usize, usize, usize, Target);
 
 impl Ui {
     fn hints(&self) -> &str {
@@ -45,6 +48,9 @@ impl Ui {
                 "Enter 新请求   /refine 补充   /adopt 保存分工   /stop 停止   Esc 返回"
             }
             Page::Owners(_) => "Enter 定位任务步骤   ↑↓ 选择   Esc 返回",
+            Page::Dispatch => self.card_hints(),
+            Page::Ticket(id) => self.ticket_hints(id),
+            Page::Progress => "Enter 详情   ↑↓ 选择   Ctrl+G 需要你   B 分工   Esc 返回",
             Page::Tasks => "Enter 详情   B 分工与阻塞   F 筛选   A 委派   ↑↓ 选择",
             Page::Teams => {
                 "P PMP 组队   M 手动分工   Enter 选择   N 新建   D 设计   E 配置   X 删除"
@@ -141,23 +147,28 @@ impl Ui {
             actions.push(Target::Command("web"));
             right.push(t.ink(Peach, "网页已开启"))
         }
-        let waiting = self
-            .board
-            .runs
-            .iter()
-            .flat_map(|r| &r.stages)
-            .filter(|s| matches!(s.phase, Phase::Review | Phase::Failed))
-            .count();
-        if waiting > 0 {
+        if self.page == Page::Home || self.page == Page::Progress {
+            let p = &self.progress;
+            let summary = if w < 65 {
+                format!("需要你 {} · 在做 {}", p.action, p.working)
+            } else {
+                format!(
+                    "需要你 {} · 在做 {} · 今天交付 {}",
+                    p.action, p.working, p.today
+                )
+            };
+            right.push(t.ink(if p.action > 0 { Peach } else { Hint }, &summary));
+            actions.push(pointer::tab(1));
+        } else if self.progress.action > 0 {
             actions.push(Target::Command("next"));
-            right.push(t.ink(Peach, &format!("{waiting} 需处理")))
+            right.push(t.ink(Peach, &format!("{} 需处理", self.progress.action)))
         }
         if self.client.busy() {
             actions.push(pointer::tab(0));
             right.push(t.ink(Mint, "管家正在回复…"))
         }
         let model = self.model().unwrap_or_else(|| "/model 选择模型".into());
-        if w > 46 {
+        if w > 46 && visible_width(&left) + visible_width(&right.join("   ")) + w / 4 + 6 <= w {
             actions.push(Target::Command("model"));
             right.push(t.ink(Hint, &clip(&model, w / 4)))
         }
@@ -174,7 +185,15 @@ impl Ui {
     fn tabs(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
         let t = self.theme;
         let active = self.page.group();
-        let names = ["管家", "任务", "产物", "流程", "成员", "项目", "团队"];
+        let names = [
+            "管家",
+            if w >= 80 { "进行中" } else { "进度" },
+            "产物",
+            "流程",
+            "成员",
+            "项目",
+            "团队",
+        ];
         let mut tabs = Vec::new();
         if w < 36 {
             let key = format!("F{} {}", active + 1, TITLES[active]);
@@ -356,7 +375,12 @@ impl Ui {
         let (right, action) = if !self.page.chat()
             && !matches!(
                 self.page,
-                Page::Help | Page::Document(..) | Page::Browser | Page::Site(_)
+                Page::Help
+                    | Page::Document(..)
+                    | Page::Browser
+                    | Page::Site(_)
+                    | Page::Dispatch
+                    | Page::Ticket(_)
             ) {
             (t.key("Ctrl+F", "查找"), Target::Key("\x06"))
         } else if w >= 70 {

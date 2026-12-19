@@ -1,0 +1,225 @@
+//! Shared confirmation path for the terminal and owner web desk. A card is
+//! kept in memory only. In particular neither a restored tab nor a workbench
+//! refresh holds a pending instruction to start a child.
+use super::*;
+use kiana_session::personal_home::portfolio::DispatchCard;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+const STALE: &str = "对话、项目或权限已变化，请重新打开派工卡。";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchPolicy {
+    pub mode: String,
+    pub engagement: String,
+    pub project_pm_budget: u64,
+    pub budget: String,
+}
+
+pub struct DispatchReview {
+    card: DispatchCard,
+    policy: Option<DispatchPolicy>,
+    token: String,
+    revision: u64,
+    issued: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchChoice {
+    Start,
+    Queue,
+    Discard,
+}
+
+impl DispatchReview {
+    fn prepare(
+        session: &AgentSession,
+        exec: Option<&dyn DeskExecutor>,
+        chat: &Conversation,
+        revision: u64,
+        id: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<Self, String> {
+        if !chat.idle_at(revision) {
+            return Err(STALE.into());
+        }
+        let card = match (id, note) {
+            (None, None) => session.dispatch_card()?,
+            (Some(id), instructions) => session.ticket_card(id, instructions)?,
+            _ => return Err(STALE.into()),
+        };
+        let policy = exec
+            .filter(|_| card.linked())
+            .and_then(|e| e.dispatch_policy(card.project(), card.sources()));
+        Ok(Self {
+            card,
+            policy,
+            token: Uuid::new_v4().simple().to_string(),
+            revision,
+            issued: Instant::now(),
+        })
+    }
+
+    pub fn view(&self) -> Value {
+        json!({"card":self.card, "policy":self.policy, "deferred":self.card.waits_for_review(), "revision":self.revision})
+    }
+
+    fn resolve(
+        self,
+        session: &AgentSession,
+        exec: Option<&dyn DeskExecutor>,
+        chat: &mut Conversation,
+        choice: DispatchChoice,
+    ) -> Result<String, String> {
+        if !chat.idle_at(self.revision) || self.issued.elapsed() > Duration::from_secs(120) {
+            return Err(STALE.into());
+        }
+        let start = choice == DispatchChoice::Start;
+        if start
+            && (!self.card.linked()
+                || self.policy.is_none()
+                || self.policy
+                    != exec
+                        .and_then(|e| e.dispatch_policy(self.card.project(), self.card.sources())))
+        {
+            return Err(STALE.into());
+        }
+        if choice == DispatchChoice::Queue && (!self.card.linked() || self.card.is_existing()) {
+            return Err(STALE.into());
+        }
+        let result =
+            session.resolve_dispatch_card(self.card, choice != DispatchChoice::Discard, start);
+        chat.client_changed();
+        let Some(confirmed) = result? else {
+            return Ok("已关闭派工卡，没有启动执行。".into());
+        };
+        let id = confirmed.id;
+        let Some(key) = confirmed.review_key else {
+            return Ok(format!("已入队 {id}。前置通过后，请在进行中再次确认开始。"));
+        };
+        if !start {
+            return Ok(format!("已入队 {id}，尚未执行。"));
+        }
+        if let (Some(host), Some(policy)) = (exec, self.policy)
+            && host.launch_dispatch(&id, &key, &policy)
+        {
+            return Ok(format!("已提交接单请求 {id}，进度以项目回执为准。"));
+        }
+        Ok(format!(
+            "未确认接单 {id}，请在进行中重新核对。不会自动重试。"
+        ))
+    }
+}
+
+impl DeskClient {
+    pub fn review_dispatch(
+        &self,
+        exec: Option<&dyn DeskExecutor>,
+        id: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<DispatchReview, String> {
+        DispatchReview::prepare(
+            &self.session,
+            exec,
+            &self.conversation.borrow(),
+            self.revision(),
+            id,
+            note,
+        )
+    }
+
+    pub fn resolve_dispatch(
+        &self,
+        exec: Option<&dyn DeskExecutor>,
+        review: DispatchReview,
+        choice: DispatchChoice,
+    ) -> Result<String, String> {
+        review.resolve(
+            &self.session,
+            exec,
+            &mut self.conversation.borrow_mut(),
+            choice,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Preview {
+        revision: u64,
+        id: Option<String>,
+        note: Option<String>,
+    },
+    Resolve {
+        revision: u64,
+        token: String,
+        choice: DispatchChoice,
+    },
+    Read {
+        id: String,
+        state: String,
+    },
+}
+
+impl Desk {
+    pub(super) fn dispatch(&self, bytes: &[u8]) -> Response<ServerBody> {
+        let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
+            return text_response(StatusCode::BAD_REQUEST, "invalid card request");
+        };
+        let stale = || text_response(StatusCode::CONFLICT, STALE);
+        if self.shutdown.is_cancelled() {
+            return stale();
+        }
+        let exec = self.executor.as_deref();
+        match request {
+            Request::Preview { revision, id, note } => {
+                let Ok(review) = DispatchReview::prepare(
+                    &self.session,
+                    exec,
+                    &self.conversation.borrow(),
+                    revision,
+                    id.as_deref(),
+                    note.as_deref(),
+                ) else {
+                    return stale();
+                };
+                let mut data = review.view();
+                data["token"] = json!(review.token);
+                self.dispatch_review.replace(Some(review));
+                json_status(StatusCode::OK, &data)
+            }
+            Request::Resolve {
+                revision,
+                token,
+                choice,
+            } => {
+                let mut pending = self.dispatch_review.borrow_mut();
+                let Some(review) = pending.as_ref() else {
+                    return stale();
+                };
+                if review.token != token || review.revision != revision {
+                    return stale();
+                }
+                let Some(review) = pending.take() else {
+                    return stale();
+                };
+                match review.resolve(
+                    &self.session,
+                    exec,
+                    &mut self.conversation.borrow_mut(),
+                    choice,
+                ) {
+                    Ok(message) => json_status(StatusCode::OK, &json!({"message":message})),
+                    Err(_) => stale(),
+                }
+            }
+            Request::Read { id, state } => match self.session.acknowledge_delivery(&id, &state) {
+                Ok(()) => json_status(StatusCode::OK, &json!({"read":true})),
+                Err(_) => stale(),
+            },
+        }
+    }
+}

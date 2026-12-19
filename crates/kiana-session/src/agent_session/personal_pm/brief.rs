@@ -46,6 +46,7 @@ pub(in crate::agent_session) struct Draft {
 }
 
 enum Release {
+    Desk(DeskView),
     Local {
         view: DeskView,
         query: Arc<str>,
@@ -72,7 +73,8 @@ impl Core {
         if view.read_only() {
             return Err("This desk review is read-only. No dispatch.".into());
         }
-        if !view.facts && view.topic.is_none() {
+        let ordinary = !view.facts && view.topic.is_none();
+        if ordinary && !self.pm_cards.load(Ordering::SeqCst) {
             let id = request.queue(&root, &view)?;
             let locale = self.output_language().to_ascii_lowercase();
             let zh = locale == "zh"
@@ -125,6 +127,8 @@ impl Core {
                     &request.objective,
                     &request.acceptance_criteria,
                 )?;
+        } else if ordinary {
+            portfolio::check_proposal(&root, &request.project, &request.after, &view)?;
         } else {
             portfolio::preview_dispatch(&root, &request.project, &request.after, &view)?;
         }
@@ -136,7 +140,8 @@ impl Core {
                 turn.run == self.run_sequence.load(Ordering::SeqCst)
                     && turn.session == owner
                     && turn.query.is_some()
-                    && (turn.device.is_some()
+                    && (ordinary
+                        || turn.device.is_some()
                         || turn.view.facts
                             && turn
                                 .attachment
@@ -155,6 +160,9 @@ impl Core {
             );
         }
         turn.proposal = Some(request);
+        if ordinary {
+            return Ok("One dispatch card prepared for the user. Nothing queued, sent or started. Ask the user to review it in this desk and confirm Start if available. Do not call another dispatch.".into());
+        }
         Ok("Private draft only. Nothing was queued or sent. Do not repeat private details. Ask the user to review the draft in this live desk via :work brief or the browser. Starting another turn or closing this session discards it.".into())
     }
 
@@ -163,6 +171,9 @@ impl Core {
             return;
         };
         let release = match (turn.device, turn.query, turn.attachment) {
+            (None, Some(_), None) if !turn.view.facts && turn.view.topic.is_none() => {
+                Release::Desk(turn.view)
+            }
             (Some(device), Some(_), None) => Release::Device(device),
             (None, Some(query), Some(attachment)) if turn.view.facts => Release::Local {
                 view: turn.view,
@@ -187,6 +198,17 @@ impl AgentSession {
     /// The regular client poll receives only this flag. Rendering a draft
     /// requires a separate request, just like reading a project question.
     pub fn has_private_brief(&self) -> bool {
+        self.has_brief() && !self.has_dispatch_card()
+    }
+
+    pub fn has_dispatch_card(&self) -> bool {
+        self.has_brief()
+            && lock(&self.core.pm_brief)
+                .as_ref()
+                .is_some_and(|d| matches!(d.release, Release::Desk(_)))
+    }
+
+    fn has_brief(&self) -> bool {
         if !self.on_pm_home() || self.is_streaming() || self.is_compacting() {
             return false;
         }
@@ -216,7 +238,7 @@ impl AgentSession {
         key: Option<&str>,
         action: impl FnOnce(&Draft, &std::path::Path) -> Result<T, String>,
     ) -> Result<T, String> {
-        if !self.has_private_brief() {
+        if !self.has_brief() {
             return Err(STALE.into());
         }
         let root = self.core.with_session(portfolio::desk_root).ok_or(STALE)?;
@@ -240,7 +262,7 @@ impl AgentSession {
                 Release::Local {
                     query, selection, ..
                 } => memory::with_selection(&root, query, selection, || action(draft, &root)),
-                Release::Device(_) => action(draft, &root),
+                Release::Desk(_) | Release::Device(_) => action(draft, &root),
             }
         } else {
             Err(STALE.into())
@@ -251,12 +273,64 @@ impl AgentSession {
         result
     }
 
+    pub fn dispatch_card(&self) -> Result<portfolio::DispatchCard, String> {
+        self.access_brief(None, |d, root| {
+            let Release::Desk(view) = &d.release else {
+                return Err(STALE.into());
+            };
+            let p = &d.proposal;
+            portfolio::DispatchCard::proposal(
+                root,
+                &p.project,
+                &p.objective,
+                &p.acceptance_criteria,
+                &p.after,
+                &d.key,
+                view,
+            )
+        })
+    }
+
+    pub fn ticket_card(
+        &self,
+        id: &str,
+        instructions: Option<&str>,
+    ) -> Result<portfolio::DispatchCard, String> {
+        portfolio::DispatchCard::existing(&self.client_desk()?, id, instructions)
+    }
+
+    pub fn acknowledge_delivery(&self, id: &str, state: &str) -> Result<(), String> {
+        portfolio::acknowledge(&self.client_desk()?, id, state)
+    }
+
+    pub fn resolve_dispatch_card(
+        &self,
+        card: portfolio::DispatchCard,
+        start: bool,
+        launch: bool,
+    ) -> Result<Option<portfolio::ConfirmedDispatch>, String> {
+        if let Some(key) = card.draft.clone() {
+            return self.access_brief(Some(&key), |d, root| {
+                let Release::Desk(view) = &d.release else {
+                    return Err(STALE.into());
+                };
+                start
+                    .then(|| card.confirm(root, Some(view), launch))
+                    .transpose()
+            });
+        }
+        start
+            .then(|| card.confirm(&self.client_desk()?, None, launch))
+            .transpose()
+    }
+
     pub fn preview_private_brief(&self) -> Result<Value, String> {
         self.access_brief(None, |d, root| {
             let p = &d.proposal;
             let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,
                 "checks":p.acceptance_criteria,"after":p.after});
             match &d.release {
+                Release::Desk(_) => return Err(STALE.into()),
                 Release::Local { view, .. } => {
                     portfolio::preview_dispatch(root, &p.project, &p.after, view)?
                 }
@@ -270,6 +344,9 @@ impl AgentSession {
     }
 
     pub fn resolve_private_brief(&self, key: &str, send: bool) -> Result<Option<String>, String> {
+        if !self.has_private_brief() {
+            return Err(STALE.into());
+        }
         self.access_brief(Some(key), |d, root| {
             if send {
                 let Release::Local { view, .. } = &d.release else {

@@ -10,6 +10,7 @@
 | [ADR-016](ADR-016-PORT-COMPLETE-OWN-PRODUCT.md) | 移植结束后按 Kiana 自有产品责任组织代码和说明 | 已接受的产品方向 |
 | [ADR-017](ADR-017-SANDBOX-PLATFORM.md) | 平台沙箱的选择与降级边界 | 按安全页与实际运行后端核对 |
 | [ADR-018](ADR-018-HEADLESS-CONTRACT.md) | 无头 CLI、协议和 SDK 输出契约 | 按协议 schema 与三个 SDK 核对 |
+| [ADR-019](ADR-019-DESK-DISPATCH.md) | 工作台的单张派工卡、目录提示和系统汇报 | 适用于原生终端和本机网页，项目仍拥有执行和验收权 |
 
 ## Work 领域决策记录
 

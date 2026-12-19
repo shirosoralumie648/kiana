@@ -333,6 +333,7 @@ pub(super) async fn receive(
             Ok(kiana_json::stringify_native(&serde_json::json!(reply)))
         }
         Handoff::Take { id, reviewed } => {
+            crate::work_cli::batch::card::check(session, id)?;
             portfolio::take_reviewed_with_sources(session, id, reviewed.as_deref(), &sources).await
         }
         Handoff::Decision {
@@ -384,6 +385,7 @@ pub(super) async fn browser(
         Path::new(agent_dir),
         parsed.session_dir.as_deref(),
         no_config,
+        false,
     ) {
         Ok(value) => value,
         Err(error) => {

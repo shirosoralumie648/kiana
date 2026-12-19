@@ -1,0 +1,261 @@
+// Owner-only desk controls. Rendering the timeline, polling or opening a
+// proposal never submits it. Confirmation sends only the opaque review token.
+'use strict';
+function setupDispatch({$, node, pair, request, refresh, current, disconnect, draft, plan, composing, warn, run, project}) {
+  const dialog = $('#dispatch-dialog'), body = $('#dispatch-body'), actions = $('#dispatch-actions');
+  const stream = $('#messages'), review = $('#dispatch-review'), summary = $('#progress-toggle');
+  const result = $('#dispatch-result');
+  const stamp = n => new Date(n).toLocaleString('zh-CN',{hour12:false});
+  let pending = null, busy = false, previous = '', showing = '', focusId = '', latest = '';
+  const labels = {accepted:'已通过验收',needs_review:'需要核对',failed:'派工失败'};
+  const button = (text, perform, primary = false) => {
+    const b = node('button',text,primary ? 'dispatch-primary' : '');
+    b.type = 'button';
+    b.onclick = perform;
+    return b;
+  };
+  const ticket = id => current().view?.portfolio.tickets.find(t => t.id === id);
+  function close() {
+    pending = null;
+    showing = focusId = '';
+    body.replaceChildren();
+    actions.replaceChildren();
+    dialog.close();
+  }
+  function clear() {
+    close();
+    busy = false;
+    previous = latest = '';
+    stream.replaceChildren();
+    summary.hidden = result.hidden = review.hidden = true;
+    result.textContent = summary.textContent = '';
+  }
+  function page(mode,title) {
+    showing = mode;
+    $('#dispatch-status').textContent = '';
+    $('#dispatch-title').textContent = title;
+    body.replaceChildren();
+    actions.replaceChildren();
+    if (!dialog.open) dialog.showModal();
+    body.scrollTop = 0;
+  }
+  function field(label,value) {
+    body.append(node('h3',label),node('p',value));
+  }
+  async function post(fields,success) {
+    if (busy || !current().view) return;
+    const start = current().connection;
+    busy = true;
+    warn('');
+    try {
+      const response = await request('dispatch',fields);
+      if (current().connection !== start) return;
+      if (response.status === 401) return disconnect();
+      if (!response.ok) {
+        if (fields.action !== 'preview' || showing !== 'note') close();
+        warn('派工卡不可用。请核对会话、项目约定和工单状态。');
+        return;
+      }
+      const data = await response.json();
+      if (current().connection === start) success(data);
+    } catch {
+      if (current().connection === start) {
+        close();
+        warn('无法确认请求结果，请查看进行中。不会自动重试。');
+      }
+    } finally {
+      if (current().connection === start) {
+        busy = false;
+        if (fields.action !== 'preview') await refresh();
+      }
+    }
+  }
+  function decide(choice,edit) {
+    if (!pending || busy) return;
+    if (edit && !pending.card.parent && composing()) {
+      $('#dispatch-status').textContent = '对话输入框中已有草稿，请先处理。';
+      return;
+    }
+    const {card,revision,token,note} = pending;
+    post({action:'resolve',choice,token,revision}, data => {
+      close();
+      result.textContent = data.message;
+      result.hidden = false;
+      if (edit && card.parent) {
+        const original = ticket(card.parent);
+        if (original) follow(original,note);
+        else warn('原工单已不可用。');
+      } else if (edit) {
+        const text = '项目 ' + card.project + '，目标为 ' + card.objective +
+          '\n验收要求为 ' + card.checks.join('、') + '\n前置工单为 ' + (card.after.join('、') || '无');
+        if (edit === 'plan') plan('只读，请只出计划，不要派工。' + text);
+        else draft(text + '\n请按以下要求调整派工卡。');
+      }
+    });
+  }
+  function preview(id,note) {
+    const view = current().view;
+    if (!view || view.pending != null) return warn('请等待当前对话完成。');
+    post({action:'preview',revision:view.revision,id,note},data => {
+      if (data.revision !== current().view?.revision) return;
+      pending = {...data,note};
+      const {card,policy,deferred} = data;
+      page('card','核对派工卡');
+      $('#dispatch-status').textContent = '尚未启动 · 本次核对两分钟内有效';
+      field('项目',card.project);
+      if (!card.linked) field('尚未登记','先在项目目录运行 kiana work link ' + card.project + '，然后重新提出要求。');
+      else if (!policy) field('未授权执行','请在终端用 --project-dir 指定接单项目，并按需提供上游目录。');
+      else {
+        field('执行权限与预算',policy.mode + ' · ' + policy.budget + ' · 路由 ' + policy.engagement +
+          '\n走项目 PM 时，规划和执行共享 ' + policy.projectPmBudget + ' token 上限。');
+      }
+      if (card.assignment) field('团队分工',card.assignment.member + ' · 仅限工具 ' + card.assignment.tools.join('、'));
+      if (card.parent) field('关联原工单',card.parent);
+      field('目标',card.objective);
+      field('验收条件',card.checks.map((v,i) => (i+1) + '. ' + v).join('\n'));
+      field('前置工单',card.after.join('\n') || '无');
+      if (deferred) field('本次仅入队','前置通过后，请在进行中再次确认。');
+      if (card.charter?.goal) {
+        field('项目约定',card.charter.goal);
+        field('约束',card.charter.constraints.join('\n') || '无');
+        field('禁止事项',card.charter.mustNot.join('\n') || '无');
+      }
+      actions.append(button(card.ticket ? '返回' : '放弃',()=>decide('discard')));
+      if (card.parent) {
+        actions.append(button('修改要求',()=>decide('discard','edit')));
+      } else if (!card.ticket) {
+        actions.append(button('改一下',()=>decide('discard','edit')),button('只出计划',()=>decide('discard','plan')));
+      }
+      if (card.linked && policy) {
+        if (!deferred && !card.ticket) actions.append(button('仅加入清单',()=>decide('queue')));
+        actions.append(button(deferred ? '入队等待' : '开始',()=>decide('start'),true));
+      } else if (card.linked && !card.ticket) {
+        actions.append(button('仅加入清单',()=>decide('queue'),true));
+      }
+    });
+  }
+  function follow(row,initial = '') {
+    if (row.assignment) { close(); run(row.assignment.run); return; }
+    const retry = row.state === 'failed';
+    page('note', retry ? '重试要求' : '返工要求');
+    field('原工单',row.project + ' · ' + row.id + '\n' + row.objective);
+    const note = node('textarea');
+    note.placeholder = '写明这次需要完成什么…';
+    note.rows = 4;
+    note.value = initial;
+    note.maxLength = 2048;
+    note.setAttribute('aria-label','追加要求');
+    body.append(note);
+    actions.append(button('取消',close),button('生成新派工卡',() => {
+      if (!note.value.trim() || new TextEncoder().encode(note.value).length > 2048) {
+        $('#dispatch-status').textContent = '请填写不超过 2048 字节的要求。';
+        return;
+      }
+      preview(row.id,note.value.trim());
+    },true));
+    note.focus();
+  }
+  function options(row,container,detail) {
+    if (detail) container.append(button('项目进展',()=>{close();project(row.id);}));
+    if (row.state === 'queued' && !row.waitingFor.length && !row.outdated) {
+      container.append(button('核对派工卡',()=>preview(row.id),true));
+    }
+    if (!labels[row.state]) return;
+    const delivered = row.state === 'accepted';
+    if (!detail) container.append(button(delivered ? '查看改动' : row.state === 'failed' ? '查看日志' : '查看原因',()=>details(row.id)));
+    if (!row.outdated) container.append(button(row.assignment ? '团队处理' : row.state === 'failed' ? '重试…' : '返工…',()=>follow(row)));
+    if (row.activity?.reports?.some(r => r.state === row.state && !r.read)) {
+      container.append(button(delivered ? '收下' : '放弃',() => post({action:'read',id:row.id,state:row.state},()=>{
+        close();
+        result.hidden = false;
+        result.textContent = '已标为已读，项目验收结论保持不变。';
+      }),delivered));
+    }
+  }
+  function details(id) {
+    const row = ticket(id);
+    if (!row) return close();
+    page('detail','工单详情');
+    focusId = id;
+    field(row.project + ' · ' + row.delivery, row.objective);
+    field('工单',row.id);
+    if (row.activity?.parent) field('关联原工单',row.activity.parent);
+    field('验收要求',row.checks.join('\n'));
+    const events = [stamp(row.createdAtMs) + '  已入队'];
+    if (row.activity?.startedAtMs) events.push(stamp(row.activity.startedAtMs) + '  项目已接单');
+    for (const r of row.activity?.reports || []) events.push(stamp(r.atMs) + '  ' + labels[r.state]);
+    field('时间线',events.join('\n'));
+    if (row.waitingFor.length) field('等待前置验收',row.waitingFor.join('\n'));
+    const p = row.receipt?.progress;
+    if (p?.operations) {
+      const {writes,edits,commands,failed} = p.operations;
+      field('改动摘要','内置工具成功写入 ' + writes + ' 次、编辑 ' + edits + ' 次、运行命令 ' + commands +
+        ' 次。工具失败、中断或超时 ' + failed + ' 次。');
+    }
+    if (p?.checkResults?.length) field('验收结果',p.checkResults.map((r,i) => (i+1) + '. ' + r.family + ' · ' + r.status).join('\n'));
+    if (p?.workspaceRevision) field('候选版本',p.workspaceRevision);
+    if (row.state === 'needs_review' || row.state === 'failed') field('下一步','请去项目终端处理审批、澄清或故障。重试需要再次确认。');
+    if (row.receipt) field('项目回执与验收记录',JSON.stringify(row.receipt,null,2));
+    else if (row.state !== 'queued') field('执行记录','项目尚未提供执行记录。');
+    options(row,actions,true);
+  }
+  function progress() {
+    const data = current().view?.progress;
+    if (!data) return;
+    page('progress','进行中');
+    for (const [group,label] of [['action','需要你'],['working','在做'],['delivered','已交付 · 近 7 天']]) {
+      const items = data.items.filter(row => row.group === group);
+      body.append(node('h3',label + '  ' + items.length));
+      for (const item of items) {
+        const control = button(item.title,()=> {
+          if (item.project) details(item.id);
+          else { close(); run(item.id); }
+        });
+        control.append(node('small',item.detail));
+        body.append(control);
+      }
+    }
+    if (!data.items.length) field('暂无工作','向管家交代一件事，或在团队里创建任务。');
+  }
+  function update(view) {
+    review.hidden = !view.dispatch;
+    if (pending && (pending.revision !== view.revision || !pending.card.ticket && !pending.card.parent && !view.dispatch)) close();
+    const p = view.progress;
+    summary.hidden = !p;
+    if (p) summary.textContent = '需要你 ' + p.action + ' · 在做 ' + p.working + ' · 今天交付 ' + p.today + '  ›';
+    const now = JSON.stringify([p,view.portfolio.tickets]);
+    if (latest !== now && (showing === 'progress' || showing === 'detail')) {
+      const scroll = body.scrollTop;
+      if (showing === 'progress') progress();
+      else details(focusId);
+      body.scrollTop = scroll;
+    }
+    latest = now;
+    const events = view.portfolio.tickets.flatMap(row => (row.activity?.reports || [])
+      .filter(r => !r.read).map(r => ({row,r}))).sort((a,b)=>a.r.atMs-b.r.atMs);
+    const signature = JSON.stringify([view.revision,events.map(({row,r})=>[row.id,r.state,r.atMs,row.state,row.outdated])]);
+    if (previous !== signature) {
+      previous = signature;
+      const items = view.messages.map(([q,a],i)=>({at:view.messageTimes[i],el:pair(q,a)}));
+      for (const {row,r} of events) {
+        const card = node('article',undefined,'job delivery');
+        card.append(node('strong','系统 · ' + row.project + ' · ' + labels[r.state]),node('small',stamp(r.atMs)),node('p',row.objective));
+        const controls = node('div',undefined,'actions');
+        if (r.state === row.state) options(row,controls,false);
+        else controls.append(button('知道了',()=>post({action:'read',id:row.id,state:r.state},()=>{})));
+        card.append(controls);
+        items.push({at:r.atMs,el:card});
+      }
+      stream.replaceChildren(...items.sort((a,b)=>a.at-b.at).map(item=>item.el));
+      if (view.pending != null) stream.append(pair(view.pending,null,view.stopping));
+      requestAnimationFrame(()=>{ $('#scroll').scrollTop = $('#scroll').scrollHeight; });
+    }
+    $('#welcome').hidden = events.length > 0 || !!view.messages.length || view.pending != null;
+  }
+  const exit = () => pending ? decide('discard') : close();
+  $('#dispatch-close').onclick = exit;
+  dialog.oncancel = e => { e.preventDefault(); exit(); };
+  review.onclick = () => preview();
+  summary.onclick = progress;
+  return {clear,update};
+}

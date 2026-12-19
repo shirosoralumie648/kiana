@@ -14,6 +14,8 @@ use super::*;
 use control::{json_content_type, json_status};
 
 mod batches;
+mod dispatch;
+pub use dispatch::{DispatchChoice, DispatchPolicy, DispatchReview};
 mod collaboration;
 mod devices;
 mod local;
@@ -38,6 +40,7 @@ struct Desk {
     pending: RefCell<Option<JoinHandle<()>>>,
     executor: Option<Rc<dyn DeskExecutor>>,
     batch: RefCell<batches::Batch>,
+    dispatch_review: RefCell<Option<DispatchReview>>,
     question_read: Semaphore,
     channel_read: Semaphore,
     shutdown: CancellationToken,
@@ -116,6 +119,7 @@ async fn listen(
         pending: RefCell::new(None),
         executor,
         batch: RefCell::default(),
+        dispatch_review: RefCell::default(),
         question_read: Semaphore::new(1),
         channel_read: Semaphore::new(1),
         shutdown: shutdown.child_token(),
@@ -239,6 +243,7 @@ fn asset(route: &str) -> Option<Response<ServerBody>> {
         "/agenda.js" => script(include_str!("desk/agenda.js")),
         "/desk.js" => script(include_str!("desk/desk.js")),
         "/brief.js" => script(include_str!("desk/brief.js")),
+        "/dispatch.js" => script(include_str!("desk/dispatch.js")),
         "/devices.js" => script(include_str!("desk/devices.js")),
         "/reply.js" => script(include_str!("desk/reply.js")),
         _ => return None,
@@ -320,6 +325,7 @@ impl Desk {
                     | "/api/stop"
                     | "/api/settings"
                     | "/api/brief"
+                    | "/api/dispatch"
                     | "/api/devices"
                     | "/api/batch/preview"
                     | "/api/batch/start"
@@ -357,6 +363,7 @@ impl Desk {
             "/api/work" => self.change_work(&bytes),
             "/api/settings" => self.edit_settings(&bytes),
             "/api/brief" => self.brief(&bytes).await,
+            "/api/dispatch" => self.dispatch(&bytes),
             "/api/devices" => self.devices(&bytes).await,
             "/api/batch/preview" => self.review_batch(&bytes),
             "/api/batch/start" => self.confirm_batch(&bytes, false),

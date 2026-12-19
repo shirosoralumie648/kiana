@@ -78,6 +78,7 @@ enum Edit {
     },
     Retry(String, String),
     SiteAnswer,
+    Reissue(String),
     Confirm(Box<Action>),
 }
 
@@ -395,6 +396,20 @@ impl Form {
         }
     }
 
+    pub(super) fn reissue(id: &str, retry: bool, note: &str) -> Self {
+        Self::new(
+            if retry {
+                "重试要求"
+            } else {
+                "返工要求"
+            },
+            format!("关联原工单 {id}。提交后核对新派工卡，原工单保持不变。"),
+            vec![Field::text("要求", note)],
+            Edit::Reissue(id.into()),
+            None,
+        )
+    }
+
     pub(super) fn site_answer(question: &str, text: &str) -> Self {
         Self::new(
             "答复现场问题",
@@ -406,6 +421,9 @@ impl Form {
     }
 
     fn submit(&self, ui: &mut Ui) -> Result<()> {
+        if let Edit::Reissue(id) = &self.edit {
+            return ui.open_card(Some(id), Some(&self.get(0)));
+        }
         if matches!(self.edit, Edit::SiteAnswer) {
             return ui.edit_answer(self.get(0));
         }

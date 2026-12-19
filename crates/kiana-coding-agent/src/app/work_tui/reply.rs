@@ -185,6 +185,22 @@ impl Ui {
             }
         }
         self.sync_chat();
+        if self.session.has_dispatch_card() || self.session.has_private_brief() {
+            self.queue.pause();
+            if self.session.has_dispatch_card()
+                && self.page == Page::Home
+                && self.form.is_none()
+                && self.cmd.is_none()
+                && self.search.is_none()
+                && self.draft().text.is_empty()
+            {
+                if let Err(error) = self.open_card(None, None) {
+                    self.message = error;
+                }
+            } else {
+                self.message = "有待核对的派工卡。用 /dispatch 查看，新对话会替换草稿。".into();
+            }
+        }
     }
 
     pub(super) fn dispatch(&mut self) -> bool {

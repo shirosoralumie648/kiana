@@ -17,6 +17,7 @@
   <script defer src="/agenda.js"></script>
   <script defer src="/settings.js"></script>
   <script defer src="/brief.js"></script>
+  <script defer src="/dispatch.js"></script>
   <script defer src="/devices.js"></script>
   <script defer src="/reply.js"></script>
   <script defer src="/desk.js"></script>
@@ -89,6 +90,11 @@
         <div id="messages" role="log" aria-live="polite"></div>
       </div>
       <div class="bottom">
+        <div id="progress-bar">
+          <button type="button" id="progress-toggle" aria-label="进行中" hidden></button>
+          <button type="button" id="dispatch-review" hidden>核对派工卡</button>
+        </div>
+        <div id="dispatch-result" role="status" hidden></div>
         <p id="notice" role="alert" hidden></p>
         <button id="draft-review" hidden>用过个人记忆，先核对委托草稿</button>
         <div id="draft-result" role="status" hidden></div>
@@ -106,7 +112,7 @@
             </button>
           </div>
         </form>
-        <div class="foot">项目委托排队后，由项目端接单并验收。</div>
+        <div class="foot">核对派工卡后再启动，交付以项目验收为准。</div>
       </div>
     </section>
     <aside aria-label="项目进展">
@@ -122,6 +128,12 @@
     <section id="work-view" class="wk" aria-label="团队工作区" hidden></section>
   </main>
   <div id="work-toast" class="wk" role="status" hidden></div>
+  <dialog id="dispatch-dialog" aria-labelledby="dispatch-title">
+    <div class="rail-head"><h2 id="dispatch-title">派工卡</h2><button id="dispatch-close" type="button">关闭</button></div>
+    <p id="dispatch-status" role="status"></p>
+    <div id="dispatch-body"></div>
+    <div id="dispatch-actions" class="actions"></div>
+  </dialog>
   <dialog id="work-dialog" class="wk" aria-labelledby="work-dialog-title"></dialog>
   <dialog id="settings-panel" aria-labelledby="settings-title">
     <div class="rail-head">

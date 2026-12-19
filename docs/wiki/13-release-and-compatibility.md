@@ -61,7 +61,9 @@ tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 
 ## Personal PM 本地数据兼容
 
-普通工作台写入的项目组合继续使用 v5。首次写入团队派工单时升到 v6，增加可核对的 `assignment` 和成员工具上限。[团队文件](16-work-teams.md)单独维护 v1 和 v2。首次排入 `staff` 请求时写入限定范围的 `planning`，团队文件升到 v2。打开技能列表、手动建组和只读查看本地交接不触发迁移。旧程序不能处理 v2 团队请求，删除最后一轮也不会自动降级。只创建团队或运行纯文字流程不需要升级项目组合。升级前要备份用户的 `personal-pm` 和会话目录，同时停用旧客户端写入。新程序可读取项目组合 v1 到 v6，第一次成功修改才会迁移旧数据。已移出旧清单的远端提议编号无法补回。回退需使用升级前的副本，新增章程和变更后的派工不能直接降版。原始 Work 账本仍由项目管理。参见[数据边界与版本表](08-data-and-memory.md)。
+项目组合按使用的功能保存。基础清单使用 v5，团队工单至少使用 v6，新增派工活动和汇报使用 v7。v0.1.0 不能打开 v7 文件。升级前备份，避免多个版本交替写入。旧登记不会自动获得目录提示，在原项目重新运行 `work link <别名>` 即可启用终端单张派工卡。网页授权方式不变。
+
+[团队文件](16-work-teams.md)单独维护 v1 和 v2。首次排入 `staff` 请求时写入限定范围的 `planning`，团队文件升到 v2。打开技能列表、手动建组和只读查看本地交接不触发迁移。旧程序不能处理 v2 团队请求，删除最后一轮也不会自动降级。只创建团队或运行纯文字流程不需要升级项目组合。升级前要备份用户的 `personal-pm` 和会话目录，同时停用旧客户端写入。新程序可读取项目组合 v1 到 v7，第一次成功修改才会迁移旧数据。已移出旧清单的远端提议编号无法补回。回退需使用升级前的副本，新增章程和变更后的派工不能直接降版。原始 Work 账本仍由项目管理。参见[数据边界与版本表](08-data-and-memory.md)。
 
 新版接单可以在项目会话中留下[本地答复记录](08-data-and-memory.md#work-数据)，该答复机制本身不改变项目组合版本。旧记录缺少答复时，`work result` 会拒绝读取。备份原项目会话时按含敏感数据的文件处理。网页启动选项 `--project-dir` 也会授权本次链接按需读取相应项目的已验收答复。
 
@@ -169,7 +171,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 | 本机 IDE/Work 协议 | `kiana-session`、`kiana-server`、`kiana-host` 与 IDE 客户端 | 核对 `protocol/manifest.json`、操作映射、schema 版本和能力协商 |
 | 用户设置 | `kiana-config` | 新字段要有默认、验证、迁移和诊断行为；检查 `schemas/settings.schema.json` |
 | 会话与 Work 持久化 | `kiana-session-core`、`kiana-session` | 识别读写两端、旧数据版本、迁移失败及崩溃恢复语义 |
-| 独立工作台数据 | `kiana-session` | 本机派工 v1 到 v4 在普通写入时迁至 v5，团队工单需要 v6。团队 v1 和 v2 独立存储，PMP 规划及模型简报使用 v2。降级前保留备份。会话的问答索引缺失只影响自动选取历史 |
+| 独立工作台数据 | `kiana-session` | 本机派工 v1 到 v4 在普通写入时迁至 v5，团队工单至少需要 v6，派工活动需要 v7。团队 v1 和 v2 独立存储，PMP 规划及模型简报使用 v2。降级前保留备份。会话的问答索引缺失只影响自动选取历史 |
 | 本机工作台网页 | `kiana-server`、`kiana-coding-agent` | 页面和 Host 随同一可执行文件更新。独立回环监听，临时链接，项目接单、个人设置分别在启动时授权。没有并入通用 daemon 或远程协议 |
 | SDK 公共 API | `crates/kiana-sdk/`、`sdks/python/`、`sdks/typescript/` | 三语言语义与错误类型保持可比，分别更新版本与发布说明 |
 | Codex TUI 上游 | `scripts/build_codex_ui.py` 与固定 `third_party/codex/REVISION` | 更新 pin 后重新核对构建补丁、协议边界、许可证和各平台产物 |

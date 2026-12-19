@@ -708,6 +708,9 @@ pub(crate) struct Core {
     pm_sync: Mutex<pm_sync::SyncProjection>,
     pm_recall: Mutex<Option<personal_pm::Recall>>,
     pm_brief: Mutex<Option<personal_pm::Draft>>,
+    // Native desk turns require explicit card confirmation. Plain work -p
+    // and the compatibility interface retain their queue-only protocol.
+    pm_cards: AtomicBool,
     /// 本会话已观测到的 `(session_id, WorkId) -> workUid` 缓存，供同步焦点切换写出完整元数据。
     known_work_uids: Mutex<HashMap<(String, crate::subagent::WorkId), String>>,
     /// 调用方显式允许 Degraded 回退（用户确认后设置）。

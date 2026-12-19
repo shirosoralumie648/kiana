@@ -588,6 +588,7 @@ impl Core {
             pm_sync: Mutex::new(Default::default()),
             pm_recall: Mutex::default(),
             pm_brief: Mutex::default(),
+            pm_cards: AtomicBool::new(false),
             known_work_uids: Mutex::new(HashMap::new()),
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),

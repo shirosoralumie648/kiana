@@ -672,8 +672,11 @@ fn legacy_receipts_remain_readable_and_upgrade_on_the_next_mutation() {
     portfolio::enqueue(&base, "a", "check", vec!["file:fixture.txt exists".into()]).unwrap();
     let current: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(current["version"], 5);
+    assert_eq!(current["version"], 7);
     assert_eq!(current["tickets"][0], saved["tickets"][0]);
+    let activity = &current["activity"][&id];
+    assert_eq!(activity["reports"][0]["state"], "accepted");
+    assert!(activity.get("startedAtMs").is_none());
     saved["version"] = json!(999);
     std::fs::write(&path, kiana_json::stringify(&saved)).unwrap();
     assert!(portfolio::inspect(&base).is_err());
@@ -844,7 +847,7 @@ fn a_project_change_invalidates_downstream_work_and_preserves_pending_decisions(
     revise().unwrap();
     let current: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(current["version"], 5);
+    assert_eq!(current["version"], 7);
     assert_eq!(current["tickets"], old["tickets"]);
     assert!(revise().is_err());
     let view = portfolio::inspect(&base).unwrap();

@@ -61,6 +61,7 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
             std::path::Path::new(&agent_dir),
             parsed.session_dir.as_deref(),
             no_config,
+            true,
         );
         let result = match projects {
             Ok(executor) => {

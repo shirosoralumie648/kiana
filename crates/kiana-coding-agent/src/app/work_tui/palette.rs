@@ -9,7 +9,9 @@ const ACTIONS: &[(&str, &str)] = &[
     ("flat", "手动分工，无需模型"),
     ("owners", "分工与阻塞"),
     ("home", "私人管家  ·  F1"),
-    ("tasks", "任务总览  ·  F2"),
+    ("progress", "进行中  ·  F2"),
+    ("dispatch", "核对当前派工卡"),
+    ("tasks", "团队任务总览与筛选"),
     ("files", "产物空间  ·  F3"),
     ("flows", "工作流程  ·  F4"),
     ("people", "团队成员  ·  F5"),
@@ -185,6 +187,19 @@ impl Ui {
     }
 
     pub(super) fn focus_next(&mut self) -> Result<()> {
+        if let Some(first) = self
+            .progress
+            .items
+            .first()
+            .filter(|_| self.progress.action > 0)
+        {
+            let id = first.id.clone();
+            if first.project {
+                self.go(Page::Ticket(id));
+                return Ok(());
+            }
+            return self.open_team_run(&id);
+        }
         let duties = self.board.responsibilities("")?;
         let Some(first) = duties.first() else {
             return Err("目前没有未完成的团队分工。".into());
@@ -258,6 +273,7 @@ impl Ui {
     pub(super) fn home_ready(&self) -> bool {
         self.page == Page::Home
             && self.history.is_empty()
+            && self.reports().is_empty()
             && self.waiting.is_empty()
             && self.pending.is_none()
             && self

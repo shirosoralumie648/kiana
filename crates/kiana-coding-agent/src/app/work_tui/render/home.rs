@@ -18,7 +18,8 @@ impl Ui {
         let main = if side == 0 { w } else { w - side - 5 };
         let mut lines = Vec::new();
         let home = self.page == Page::Home;
-        let empty = home && self.history.is_empty() && self.waiting.is_empty();
+        let empty =
+            home && self.history.is_empty() && self.waiting.is_empty() && self.reports().is_empty();
         if h > 3 {
             let title = clip(&self.page_title(), main);
             let running;
@@ -58,7 +59,8 @@ impl Ui {
             lines.extend(greeting)
         } else {
             hits.wheel(0, 0, main, h, Target::Scroll);
-            let chat = self.chat_body(main);
+            let mut reports = vec![];
+            let chat = self.chat_body(main, &mut reports);
             // Anchor the top line while a reply grows below the reader.
             if let Some((width, total, shown)) = self.chat_size
                 && width == main
@@ -72,6 +74,12 @@ impl Ui {
             }
             self.chat_size = Some((main, chat.len(), cap));
             self.measure_scroll(chat.len(), cap);
+            let start = chat.len().saturating_sub(self.offset).saturating_sub(cap);
+            for (i, x, width, target) in reports {
+                if (start..start + cap).contains(&i) {
+                    hits.row(x, lines.len() + i - start, width, target);
+                }
+            }
             lines.extend(tail(&chat, self.offset, cap).iter().cloned());
         }
         lines.resize(h, String::new());
@@ -403,11 +411,23 @@ impl Ui {
         }
     }
 
-    fn chat_body(&self, w: usize) -> Vec<String> {
+    fn chat_body(&self, w: usize, targets: &mut Vec<ReportTarget>) -> Vec<String> {
         let mut lines = vec![];
         if self.page == Page::Home {
-            for (q, a) in self.history.iter().rev().take(12).rev() {
+            let mut reports = self.reports().into_iter().peekable();
+            let times = self.client.message_times();
+            // Merge only in the view. A receipt is never an assistant turn.
+            for (i, (q, a)) in self.history.iter().enumerate() {
+                let at = times.get(i).copied().unwrap_or_default();
+                while let Some((row, event)) =
+                    reports.next_if(|(_, e)| e["atMs"].as_u64().is_some_and(|t| t < at))
+                {
+                    self.report_lines(&mut lines, w, row, event, targets);
+                }
                 lines.extend(self.pair(q, a, "Kiana", w));
+            }
+            for (row, event) in reports {
+                self.report_lines(&mut lines, w, row, event, targets);
             }
             if !self.waiting.is_empty() {
                 let text = self

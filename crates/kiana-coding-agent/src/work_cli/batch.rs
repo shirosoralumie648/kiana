@@ -9,6 +9,7 @@ use kiana_session::personal_home::portfolio::{BatchStep, inspect, review_batch};
 use std::process::Stdio;
 
 mod browser;
+pub(crate) mod card;
 pub(crate) use browser::BrowserProjects;
 mod locations;
 use locations::Locations;
@@ -185,6 +186,21 @@ fn project_process(
     child
 }
 
+fn take_process(
+    job: &Job<'_>,
+    exe: &Path,
+    agent: &Path,
+    custom: Option<&Path>,
+    no_config: bool,
+) -> tokio::process::Command {
+    let mut child = project_process(&job.path, exe, agent, custom, no_config, false);
+    child.args(["work", "take", job.id, "--pm-expect", &job.step.review_key]);
+    for source in &job.sources {
+        child.arg("--source-dir").arg(source);
+    }
+    child
+}
+
 async fn take(
     job: &Job<'_>,
     exe: &Path,
@@ -192,11 +208,7 @@ async fn take(
     custom: Option<&Path>,
     no_config: bool,
 ) -> Outcome {
-    let mut child = project_process(&job.path, exe, agent, custom, no_config, false);
-    child.args(["work", "take", job.id, "--pm-expect", &job.step.review_key]);
-    for source in &job.sources {
-        child.arg("--source-dir").arg(source);
-    }
+    let mut child = take_process(job, exe, agent, custom, no_config);
     match child.status().await {
         Ok(status) if status.success() => Outcome::Finished,
         Ok(status) if status.code() == Some(UPSTREAM_STATUS) => Outcome::CheckUpstream,

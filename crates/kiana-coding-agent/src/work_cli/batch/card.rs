@@ -1,0 +1,110 @@
+//! Read the receiving project's limits without running project code. The
+//! receiver checks its actual policy before claim, including trust changes.
+use super::*;
+use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
+use kiana_policy::{PermissionEngine, PermissionFlags, PermissionMode};
+use kiana_server::daemon::DispatchPolicy;
+use kiana_session::agent_session::AgentSession;
+
+const REVIEWED: &str = "KIANA_INTERNAL_DISPATCH_LIMITS";
+
+fn limits(settings: &SettingsManager, mode: Option<PermissionMode>) -> DispatchPolicy {
+    let engagement = settings.get_work_engagement_settings();
+    let mut caps = Vec::new();
+    if let Some(b) =
+        kiana_session::agent_session_services::budget_config_from_settings(&settings.get_settings())
+    {
+        if let Some(n) = b.max_tokens {
+            caps.push(format!("{n} token"));
+        }
+        if let Some(n) = b.max_turns {
+            caps.push(format!("{n} 轮"));
+        }
+        if let Some(n) = b.max_cost_usd {
+            caps.push(format!("{n} USD"));
+        }
+        if let Some(n) = b.max_wall_clock_ms {
+            caps.push(format!("{n} ms"));
+        }
+    }
+    DispatchPolicy {
+        mode: mode.map_or("off", |m| m.as_str()).into(),
+        engagement: engagement.policy.as_str().into(),
+        project_pm_budget: engagement.project_pm_budget,
+        budget: if caps.is_empty() {
+            "未设置会话上限".into()
+        } else {
+            caps.join(" · ")
+        },
+    }
+}
+
+pub(super) fn preview(path: &Path, agent: &Path, no_config: bool) -> Option<DispatchPolicy> {
+    let cwd = path.to_str()?;
+    let agent = agent.to_str()?;
+    let trusted = !has_trust_requiring_project_resources(cwd)
+        || ProjectTrustStore::new(agent).get(cwd).ok()? == Some(true);
+    let settings = SettingsManager::create_with_policy_and_options(
+        cwd,
+        agent,
+        SettingsLoadPolicy {
+            read_only: true,
+            skip_user_project_local: no_config,
+        },
+        SettingsManagerCreateOptions {
+            project_trusted: Some(trusted),
+        },
+    );
+    let config = settings.resolved();
+    let permissions = config.value().get("permissions");
+    let mode = if PermissionEngine::configuration_disables(cwd, permissions) {
+        None
+    } else {
+        Some(
+            PermissionEngine::from_settings_and_flags(
+                cwd,
+                permissions,
+                &PermissionFlags::default(),
+            )
+            .map_or(PermissionMode::Workspace, |p| p.mode()),
+        )
+    };
+    Some(limits(&settings, mode))
+}
+
+fn pin(id: &str, policy: &DispatchPolicy) -> String {
+    sha256_hex(kiana_json::stringify_native(&json!([id, policy])).as_bytes())
+}
+
+pub(crate) fn check(session: &AgentSession, id: &str) -> Result<(), String> {
+    if let Some(expected) = std::env::var_os(REVIEWED) {
+        let current = limits(&session.settings_manager(), session.permission_mode());
+        if expected.to_str() != Some(pin(id, &current).as_str()) {
+            return Err("执行权限或预算已改变，未接单。请重新核对派工卡。".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn launch(
+    job: &Job<'_>,
+    agent: &Path,
+    custom: Option<&Path>,
+    no_config: bool,
+    policy: &DispatchPolicy,
+) -> Option<()> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = take_process(job, &exe, agent, custom, no_config);
+    // This explicit decision owns the launch. Closing the rendering client
+    // must not cancel a Work or replay it. Stdio is already disconnected.
+    cmd.kill_on_drop(false).env(REVIEWED, pin(job.id, policy));
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    tokio::task::spawn_local(async move {
+        // The exit code is not a verdict. The project ledger and reconcile
+        // remain authoritative, including when the child exits before claim.
+        let _ = child.wait().await;
+    });
+    Some(())
+}

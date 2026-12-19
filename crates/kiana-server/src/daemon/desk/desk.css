@@ -231,3 +231,26 @@ dialog > p { color: #53635a; margin: 7px 0 15px; font-size: 14px }
   #settings-panel .tabs button { font-size: 13px }
   #settings-body .agenda-item button { padding: 8px 10px }
 }
+
+/* The delivery stream is rendered from local ledger events, separate from
+   model replies. Keep the review controls reachable on narrow screens. */
+#progress-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px }
+#progress-toggle, #dispatch-close { color: var(--pine); font-size: 13px; padding: 5px 0 }
+#dispatch-review, #dispatch-actions button, .delivery button { background: #e1ece6; color: var(--pine); border-radius: 12px; padding: 8px 13px; font-size: 14px; font-weight: 500 }
+#dispatch-review, #dispatch-actions button.dispatch-primary, .delivery button.dispatch-primary { color: white; background: var(--pine) }
+#dispatch-status:empty { display: none }
+.delivery { border-left: 3px solid var(--pine) }
+.delivery small { display: block; margin: 4px 0 }
+#dispatch-result, #dispatch-status { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; margin: 4px 0 8px }
+#dispatch-dialog .rail-head { justify-content: space-between; margin-bottom: 8px }
+#dispatch-dialog .actions, .delivery .actions { flex-wrap: wrap; gap: 6px }
+#dispatch-body { overflow: auto; overscroll-behavior: contain; min-height: 0; overflow-wrap: anywhere; line-height: 1.65 }
+#dispatch-body h3 { color: var(--pine); font-size: 14px; margin: 14px 0 5px }
+#dispatch-body p { font-size: 14px; white-space: pre-wrap; unicode-bidi: plaintext; margin: 0 }
+#dispatch-body button { display: block; text-align: left; background: var(--wash); color: var(--ink); padding: 12px; border-radius: 12px; width: 100%; margin-top: 7px; overflow-wrap: anywhere }
+#dispatch-body button:hover { background: #e4eee8 }
+#dispatch-body small { display: block; color: var(--muted); margin-top: 5px }
+#dispatch-body textarea { display: block; padding: 10px; font: inherit; width: 100%; margin-top: 14px; border: 1px solid var(--line); border-radius: 10px }
+@media (max-width: 640px) {
+  #dispatch-actions button, #dispatch-review { padding: 8px 10px; font-size: 13px }
+}

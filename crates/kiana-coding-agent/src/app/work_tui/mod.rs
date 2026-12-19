@@ -11,6 +11,8 @@ mod palette;
 mod pointer;
 use crate::terminal_ui::mouse::{self, Hits, Input};
 use pointer::Target;
+mod dispatch;
+mod progress;
 mod projects;
 mod render;
 use crate::terminal_ui::{Editor, Screen, style::Theme};
@@ -34,6 +36,9 @@ fn uid(prefix: &str) -> String {
 #[derive(Clone, PartialEq, Eq)]
 enum Page {
     Home,
+    Progress,
+    Dispatch,
+    Ticket(String),
     Tasks,
     Files,
     Flows,
@@ -57,7 +62,7 @@ enum Page {
 
 const ROOTS: [Page; 7] = [
     Page::Home,
-    Page::Tasks,
+    Page::Progress,
     Page::Files,
     Page::Flows,
     Page::People,
@@ -66,7 +71,7 @@ const ROOTS: [Page; 7] = [
 ];
 const TITLES: [&str; 7] = [
     "私人管家",
-    "任务总览",
+    "进行中",
     "产物空间",
     "工作流程",
     "团队成员",
@@ -77,7 +82,11 @@ const TITLES: [&str; 7] = [
 impl Page {
     fn group(&self) -> usize {
         match self {
-            Self::Run(_) | Self::Owners(_) | Self::Staff(PlanningScope::Checkpoint { .. }) => 1,
+            Self::Tasks
+            | Self::Ticket(_)
+            | Self::Run(_)
+            | Self::Owners(_)
+            | Self::Staff(PlanningScope::Checkpoint { .. }) => 1,
             Self::Site(_) => 5,
             Self::Flow(_) => 3,
             Self::Thread(_) | Self::Teach(_) => 4,
@@ -135,6 +144,9 @@ struct Ui {
     local: projects::Local,
     board: Rc<Board>,
     portfolio: Value,
+    progress: kiana_session::personal_home::progress::Progress,
+    card: Option<dispatch::Review>,
+    card_painted: bool,
     team: String,
     page: Page,
     selected: String,
@@ -178,6 +190,9 @@ impl Ui {
             session,
             catalog: Default::default(),
             office,
+            progress: kiana_session::personal_home::progress::overview(&board, &portfolio),
+            card: None,
+            card_painted: false,
             board,
             team,
             portfolio,
@@ -317,6 +332,10 @@ impl Ui {
         self.set(p, String::new());
     }
     fn go(&mut self, p: Page) {
+        if self.page == Page::Dispatch {
+            self.set(p, String::new());
+            return;
+        }
         if self.back.len() >= 12 {
             self.back.remove(0);
         }
@@ -327,6 +346,10 @@ impl Ui {
         self.search = None;
         if self.page == Page::Home && page != Page::Home {
             self.queue.pause();
+        }
+        self.card_painted = false;
+        if self.page == Page::Dispatch && page != Page::Dispatch {
+            self.card = None;
         }
         self.page = page;
         self.chat_size = None;
@@ -371,6 +394,7 @@ impl Ui {
         self.sync_chat();
         let board = self.office.board()?;
         let portfolio = self.session.desk_overview()?;
+        self.progress = kiana_session::personal_home::progress::overview(&board, &portfolio);
         if board.revision == self.board.revision && portfolio == self.portfolio {
             return Ok(false);
         }

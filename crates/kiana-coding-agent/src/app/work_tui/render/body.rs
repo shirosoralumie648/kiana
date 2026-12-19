@@ -49,9 +49,17 @@ impl Ui {
                 self.measure_scroll(body.len(), cap);
                 lines.extend(viewport(&body, self.offset, cap).iter().cloned())
             }
-            Page::Document(..) | Page::Help | Page::Site(_) => {
+            Page::Document(..) | Page::Help | Page::Site(_) | Page::Dispatch | Page::Ticket(_) => {
                 let body = match &self.page {
                     Page::Document(_, text) => wrap(text, w),
+                    Page::Dispatch => {
+                        self.card_painted = cap > 0;
+                        dispatch::card_lines(t, self.card.as_ref(), w)
+                    }
+                    Page::Ticket(id) => self
+                        .ticket(id)
+                        .map(|row| wrap(&progress::ticket_text(row, false), w))
+                        .unwrap_or_else(|| wrap("工单已变化，请返回列表。", w)),
                     Page::Site(review) => review_lines(t, review, w),
                     _ => help_lines(t, w),
                 };
@@ -164,6 +172,9 @@ impl Ui {
         }
         let empty = match self.page {
             Page::Owners(_) => "目前没有未完成的团队分工。按 F4 选择流程，或按 F7 再按 P 组队。",
+            Page::Progress => {
+                "暂无进行中的工作。近期交付会保留 7 天，输入 /tasks 可查看所有团队任务。"
+            }
             Page::Tasks if self.filter > 0 => "这个筛选下暂无任务。按 F 切换。",
             Page::Tasks => "还没有任务。按 F7 选模板，F4 运行流程，或在 F5 选成员按 A 委派。",
             Page::Files => "当前团队还没有交付。文字稿和已验收的项目回执将按版本排列在这里。",
@@ -326,7 +337,8 @@ impl Ui {
                 if active { Strong } else { Text },
                 &clip(&item.title, available),
             );
-            let tone = if item.tag.contains("需处理")
+            let tone = if item.tag.contains("需要你")
+                || item.tag.contains("需处理")
                 || item.tag.contains("待你")
                 || item.tag.contains("验收")
             {

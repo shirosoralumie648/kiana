@@ -16,6 +16,13 @@ use std::time::Instant;
 #[async_trait::async_trait(?Send)]
 pub trait DeskExecutor {
     fn projects(&self) -> Vec<String>;
+    /// Hosts without a card execution grant may still offer queue-only review.
+    fn dispatch_policy(&self, _alias: &str, _sources: &[String]) -> Option<DispatchPolicy> {
+        None
+    }
+    fn launch_dispatch(&self, _id: &str, _key: &str, _policy: &DispatchPolicy) -> bool {
+        false
+    }
     async fn report_site(&self, alias: &str) -> bool;
     async fn project_reply(&self, _id: &str, _alias: &str) -> Option<ProjectReply> {
         None

@@ -184,6 +184,7 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
                 .unwrap_or_default(),
             worker_tokens: result.map(|r| r.usage.total_tokens),
             tool_calls: result.map(|r| r.usage.tool_calls),
+            operations: result.map(|r| activity::Operations::from_evidence(&r.evidence)),
         }),
     }
 }

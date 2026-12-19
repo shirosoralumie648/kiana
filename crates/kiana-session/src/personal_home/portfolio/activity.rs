@@ -1,0 +1,196 @@
+//! Desk-only facts live beside tickets, outside the signed review material.
+//! Both views render these same events. Neither polling nor acknowledging
+//! an event can claim work, alter an acceptance verdict, or call a model.
+use super::*;
+
+pub(super) const VERSION: u32 = 7;
+
+/// Privacy-safe evidence summary. Counts describe successful built-in tool
+/// calls, not unique files. A shell command may have modified other files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Operations {
+    writes: usize,
+    edits: usize,
+    commands: usize,
+    failed: usize,
+}
+
+impl Operations {
+    pub(super) fn from_evidence(rows: &[crate::subagent::WorkEvidence]) -> Self {
+        let mut summary = Self::default();
+        for row in rows {
+            if matches!(row.status.as_str(), "failed" | "cancelled" | "timed_out") {
+                summary.failed += 1;
+            } else if row.status == "succeeded" && row.host_builtin == Some(true) {
+                match row.tool.as_str() {
+                    "write" => summary.writes += 1,
+                    "edit" | "apply_patch" => summary.edits += 1,
+                    "bash" => summary.commands += 1,
+                    _ => {}
+                }
+            }
+        }
+        summary
+    }
+
+    pub(super) fn valid(&self, evidence: usize) -> bool {
+        [self.writes, self.edits, self.commands, self.failed]
+            .into_iter()
+            .try_fold(evidence, usize::checked_sub)
+            .is_some()
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Activity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) parent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) confirm_requested: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reports: Vec<Report>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Report {
+    state: State,
+    at_ms: u64,
+    read: bool,
+}
+
+fn reportable(state: State) -> bool {
+    matches!(state, State::Accepted | State::NeedsReview | State::Failed)
+}
+
+pub(super) fn valid(state: &Portfolio) -> bool {
+    (state.version == VERSION || state.activity.is_empty())
+        && state.activity.iter().all(|(id, a)| {
+            let Some(ticket) = state.tickets.iter().find(|t| &t.id == id) else {
+                return false;
+            };
+            a.parent.as_ref().is_none_or(|p| valid_offer(p) && p != id)
+                && a.reports.len() <= 3
+                && a.reports.iter().enumerate().all(|(i, r)| {
+                    let valid = match r.state {
+                        State::Accepted | State::Failed => ticket.state == r.state,
+                        State::NeedsReview => {
+                            !matches!(ticket.state, State::Queued | State::Cancelled)
+                        }
+                        _ => false,
+                    };
+                    valid && !a.reports[..i].iter().any(|old| old.state == r.state)
+                })
+        })
+}
+
+/// Recover the last verdict of legacy portfolios in memory. The first
+/// successful mutation persists it. Never guess a historical start time.
+pub(super) fn sync(state: &mut Portfolio, previous: Option<&BTreeMap<String, State>>) {
+    state
+        .activity
+        .retain(|id, _| state.tickets.iter().any(|t| t.id == *id));
+    for t in &state.tickets {
+        if t.state == State::Running
+            && previous.is_some_and(|p| p.get(&t.id) == Some(&State::Queued))
+        {
+            state
+                .activity
+                .entry(t.id.clone())
+                .or_default()
+                .started_at_ms = Some(t.updated_at_ms);
+        }
+        if let Some(a) = state.activity.get_mut(&t.id) {
+            for report in &mut a.reports {
+                // Keep the timeline but remove actions for a superseded
+                // blocker (for example after a successful project reply).
+                if report.state != t.state {
+                    report.read = true;
+                }
+            }
+        }
+        if reportable(t.state) {
+            let a = state.activity.entry(t.id.clone()).or_default();
+            if let Some(existing) = a.reports.iter_mut().find(|r| r.state == t.state) {
+                if previous.is_some_and(|p| p.get(&t.id) != Some(&t.state)) {
+                    existing.read = false;
+                    existing.at_ms = t.updated_at_ms;
+                }
+            } else {
+                a.reports.push(Report {
+                    state: t.state,
+                    at_ms: t.updated_at_ms,
+                    read: false,
+                });
+            }
+        }
+    }
+    if !state.activity.is_empty() {
+        state.version = VERSION;
+    }
+}
+
+pub(crate) fn acknowledge(root: &Path, id: &str, status: &str) -> Result<()> {
+    update(root, |state| {
+        let report = state
+            .activity
+            .get_mut(id)
+            .and_then(|a| {
+                a.reports.iter_mut().find(|r| match r.state {
+                    State::Accepted => status == "accepted",
+                    State::NeedsReview => status == "needs_review",
+                    State::Failed => status == "failed",
+                    _ => false,
+                })
+            })
+            .ok_or("没有对应的项目汇报。")?;
+        report.read = true;
+        Ok(())
+    })
+}
+
+impl Ticket {
+    // Keep the ledger decision distinct from the worker's leaf checks.
+    // Recompute from the ticket so a stale derived label is never persisted.
+    pub(super) fn delivery(&self) -> String {
+        use crate::subagent::SubagentStopReason as Stop;
+        if self.outdated {
+            return "先前约定已失效，不能确认当前交付".into();
+        }
+        let receipt = self.receipt.as_ref();
+        let verdict = match self.state {
+            State::Queued => "待接单，尚未验收",
+            State::Running => "执行中，尚未验收",
+            State::NeedsReview if receipt.is_some_and(|r| r.lifecycle == "rejected") => {
+                "未通过验收，需核对"
+            }
+            State::NeedsReview => "待核对，尚未确认验收",
+            State::Failed => "派工失败，未交付",
+            State::Accepted => "该次版本已通过验收",
+            State::Cancelled => "已取消，未交付",
+        };
+        let reason = receipt
+            .and_then(|r| r.progress.as_ref())
+            .and_then(|p| p.stop_reason);
+        match reason {
+            None => verdict.to_owned(),
+            Some(stop) => {
+                let why = match stop {
+                    Stop::TokenCapped => "达到 token 上限",
+                    Stop::TurnCapped => "达到轮数上限",
+                    Stop::CostCapped => "达到费用上限",
+                    Stop::TimeCapped => "达到时间上限",
+                    Stop::LoopCapped => "重复调用工具",
+                    Stop::ModelLengthCapped => "模型输出被截断",
+                    Stop::PermissionDenied => "权限不足",
+                    Stop::Error => "工具或模型出错",
+                };
+                format!("{verdict} · 执行停止原因为{why}")
+            }
+        }
+    }
+}

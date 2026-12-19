@@ -1,0 +1,208 @@
+// Real CLI and HTTP transport. The only synthetic part is the local model.
+import assert from 'node:assert/strict';
+import {readFile, writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import test from 'node:test';
+import {pathToFileURL} from 'node:url';
+import {fixture} from './personal_desk_fixture.mjs';
+
+async function propose(web, text = '给 gallery 安排一次检查 WEB_DISPATCH') {
+  const {revision} = await web.read();
+  assert.equal((await web.post('turn',{revision,text})).status,202);
+  const view = await web.idle();
+  assert.equal(view.problem,null);
+  assert.equal(view.dispatch,true);
+  return preview(web);
+}
+async function preview(web,id,note) {
+  const {revision} = await web.read();
+  const response = await web.post('dispatch',{action:'preview',revision,id,note});
+  assert.equal(response.status,200);
+  return response.json();
+}
+function decide(web,{revision,token},choice = 'start') {
+  return web.post('dispatch',{action:'resolve',revision,token,choice});
+}
+async function waitFor(web, predicate) {
+  for (let i=0;i<150;i++) {
+    const view = await web.read();
+    if (predicate(view)) return view;
+    await delay(200);
+  }
+  const last = await web.read();
+  assert.fail('No expected transition: ' + JSON.stringify(last.portfolio.tickets.map(t => [t.state,t.delivery])));
+}
+
+test('one card authorizes one reviewed claim, reports survive restart and rework gets a new ID', {timeout:120000}, async t => {
+  const {cli,initProject,requests,open,close,cwd} = await fixture(t);
+  await initProject();
+  await cli('link','gallery');
+  let web = await open('--project-dir','.');
+  const card = await propose(web);
+  assert.equal(card.card.project,'gallery');
+  assert.equal(card.policy.mode,'workspace');
+  assert.ok(card.policy.projectPmBudget > 0);
+  assert.ok(!JSON.stringify(card).includes(cwd));
+  assert.equal((await web.read()).portfolio.tickets.length,0);
+  const action = {action:'resolve',revision:card.revision,token:card.token,choice:'start'};
+  assert.equal((await web.post('dispatch',{...action,project:'billing'})).status,400);
+  assert.equal((await web.post('dispatch',action,'https://unrelated.invalid')).status,403);
+  assert.equal((await decide(web,{...card,token:'wrong'})).status,409);
+  assert.equal((await decide(web,card)).status,200);
+  assert.equal((await decide(web,card)).status,409);
+  const done = await waitFor(web,v=>v.portfolio.tickets[0]?.state==='accepted');
+  const [first] = done.portfolio.tickets;
+  assert.equal(done.progress.today,1);
+  assert.equal(first.activity.reports.length,1);
+  assert.equal(first.activity.reports[0].read,false);
+  assert.ok(first.activity.startedAtMs >= first.createdAtMs);
+  assert.ok(!JSON.stringify(done).includes('PRIVATE_REPO_CONTENT'));
+  const count = requests.length;
+  await close();
+  web = await open('--project-dir','.');
+  const after = await web.read();
+  assert.deepEqual(after.portfolio.tickets[0].activity,first.activity);
+  assert.equal(after.dispatch,false);
+  assert.equal((await decide(web,card)).status,409);
+  assert.equal((await web.post('dispatch',{action:'read',id:first.id,state:'accepted'})).status,200);
+  const read = (await web.read()).portfolio.tickets[0];
+  assert.equal(read.state,'accepted');
+  assert.equal(read.activity.reports[0].read,true);
+  assert.equal(requests.length,count);
+  const again = await preview(web,first.id,'再次核对说明');
+  assert.equal(again.card.parent,first.id);
+  assert.equal((await web.read()).portfolio.tickets.length,1);
+  assert.equal((await decide(web,again)).status,200);
+  const rework = await waitFor(web,v => v.portfolio.tickets.some(r => r.id !== first.id && r.state === 'accepted'));
+  const original = rework.portfolio.tickets.find(r=>r.id===first.id);
+  assert.deepEqual(original,read);
+  assert.equal(rework.portfolio.tickets.find(r=>r.id!==first.id).activity.parent,first.id);
+});
+
+test('a failed check appears once, survives reconnect and can be dismissed without accepting it', {timeout:90000}, async t => {
+  const {initProject,cli,open,close,requests} = await fixture(t);
+  await initProject();
+  await cli('link','gallery');
+  await cli('dispatch','gallery','确认文件','--accept','file:missing.txt exists');
+  let web = await open('--project-dir','.');
+  const {id} = (await web.read()).portfolio.tickets[0];
+  const card = await preview(web,id);
+  assert.equal((await decide(web,card)).status,200);
+  const view = await waitFor(web,v=>v.portfolio.tickets[0].state==='needs_review');
+  const [row] = view.portfolio.tickets;
+  assert.equal(view.progress.action,1);
+  assert.equal(row.receipt.progress.checkResults[0].status,'failed');
+  assert.deepEqual(row.activity.reports.map(r=>r.state),['needs_review']);
+  const before = requests.length;
+  await close();
+  web = await open('--project-dir','.');
+  assert.deepEqual((await web.read()).portfolio.tickets[0].activity,row.activity);
+  assert.equal((await web.post('dispatch',{action:'read',id,state:'accepted'})).status,409);
+  assert.equal((await web.post('dispatch',{action:'read',id,state:'needs_review'})).status,200);
+  const dismissed = await web.read();
+  assert.equal(dismissed.progress.action,0);
+  assert.equal(dismissed.portfolio.tickets[0].state,'needs_review');
+  const followup = await preview(web,id,'补齐文件');
+  assert.equal(followup.card.parent,id);
+  assert.equal((await decide(web,followup,'discard')).status,200);
+  assert.equal((await web.read()).portfolio.tickets.length,1);
+  assert.equal(requests.length,before);
+});
+
+test('a changed policy or charter invalidates a live review, no hidden enqueue', {timeout:90000}, async t => {
+  const {cli,open,env} = await fixture(t);
+  await cli('link','gallery');
+  const web = await open('--project-dir','.');
+  const first = await propose(web);
+  const path = join(env.KIANA_CODING_AGENT_DIR,'settings.json');
+  const settings = JSON.parse(await readFile(path));
+  settings.workEngagement = {projectPmBudget:33000};
+  await writeFile(path, JSON.stringify(settings));
+  assert.equal((await decide(web,first)).status,409);
+  const fresh = await preview(web);
+  assert.equal(fresh.policy.projectPmBudget,33000);
+  await cli('charter','gallery','--revision','0','--goal','新版目标');
+  assert.equal((await decide(web,fresh)).status,409);
+  assert.equal((await web.read()).portfolio.tickets.length,0);
+});
+
+test('queue with a dependency requires separate confirmation after acceptance', {timeout:120000}, async t => {
+  let prior;
+  const {initProject,cli,open,requests} = await fixture(t, request => {
+    const names = request.tools?.map(tool => tool.function.name) ?? [];
+    const replied = request.messages.some(m=>m.role==='tool');
+    if (names.includes('dispatch_project') && !replied) {
+      return {name:'dispatch_project',args:{project:'gallery',objective:'复核第二份说明',
+        acceptance_criteria:['file:README.md exists'],after:[prior]}};
+    }
+    if (names.includes('read') && !replied) return {name:'read',args:{path:'README.md'}};
+    return '核对说明文件';
+  });
+  await initProject();
+  await cli('link','gallery');
+  await cli('dispatch','gallery','核对第一份说明','--accept','file:README.md exists');
+  prior = JSON.parse(await cli('portfolio','--json')).tickets[0].id;
+  const web = await open('--project-dir','.');
+  const card = await propose(web);
+  assert.equal(card.deferred,true);
+  assert.equal((await decide(web,card)).status,200);
+  const follower = (await web.read()).portfolio.tickets.find(r=>r.id!==prior);
+  assert.deepEqual(follower.waitingFor,[prior]);
+  await cli('take',prior);
+  const n = requests.length;
+  const ready = await waitFor(web, v => v.progress.items.some(i=>i.id===follower.id && i.group==='action'));
+  assert.equal(ready.portfolio.tickets.find(r=>r.id===follower.id).state,'queued');
+  const launch = await preview(web,follower.id);
+  assert.equal(launch.deferred,false);
+  assert.equal(requests.length,n);
+  assert.equal((await decide(web,launch)).status,200);
+  await waitFor(web,v=>v.progress.today===2);
+});
+
+test('unregistered projects have a registration hint and no launch or queue capability', {timeout:60000}, async t => {
+  const {open} = await fixture(t);
+  const web = await open();
+  const card = await propose(web);
+  assert.equal(card.card.linked,false);
+  assert.equal(card.policy,null);
+  assert.equal((await decide(web,card)).status,409);
+  assert.equal((await decide(web,await preview(web),'queue')).status,409);
+  assert.equal((await web.read()).portfolio.tickets.length,0);
+});
+
+test('owner browser confirms a visible card, opens the live timeline and acknowledges the report', {
+  timeout:120000, skip: !process.env.KIANA_PLAYWRIGHT && 'set KIANA_PLAYWRIGHT to playwright/index.mjs',
+}, async t => {
+  const {chromium} = await import(pathToFileURL(process.env.KIANA_PLAYWRIGHT));
+  const {initProject,cli,open} = await fixture(t);
+  await initProject();
+  await cli('link','gallery');
+  const web = await open('--project-dir','.');
+  const browser = await chromium.launch({headless:true,executablePath:process.env.KIANA_CHROME});
+  t.after(()=>browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:844}});
+  const errors = [];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.goto(web.url);
+  await page.locator('#composer textarea').fill('给 gallery 安排一次检查 WEB_DISPATCH');
+  await page.locator('#send').click();
+  await page.locator('#dispatch-review').click();
+  await page.locator('#dispatch-body').getByText('执行权限与预算').waitFor();
+  if (process.env.KIANA_DESK_SCREENSHOTS) await page.screenshot({path:join(process.env.KIANA_DESK_SCREENSHOTS,'dispatch.png')});
+  assert.equal((await web.read()).portfolio.tickets.length,0);
+  await page.locator('#dispatch-actions').getByText('开始',{exact:true}).click();
+  await page.locator('#messages .delivery').getByText('收下').waitFor();
+  await page.locator('#composer textarea').fill('只读，下一项安排？');
+  await page.locator('#send').click();
+  await page.locator('#messages article:last-child .answer:not(.wait)').waitFor();
+  assert.equal(await page.locator('#messages article.delivery').count(),1);
+  assert.match(await page.locator('#messages article:last-child').textContent(),/下一项安排/);
+  await page.locator('#progress-toggle').click();
+  await page.locator('#dispatch-body button').first().click();
+  await page.locator('#dispatch-body').getByText('时间线').waitFor();
+  await page.locator('#dispatch-actions').getByText('收下').click();
+  await page.locator('#messages article.delivery').waitFor({state:'detached'});
+  assert.equal((await web.read()).portfolio.tickets[0].state,'accepted');
+  assert.deepEqual(errors,[]);
+});
