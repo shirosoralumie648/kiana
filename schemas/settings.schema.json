@@ -2493,6 +2493,9 @@
             }
           }
         },
+        "product": {
+          "type": "boolean"
+        },
         "traces": {
           "type": "object",
           "additionalProperties": false,
