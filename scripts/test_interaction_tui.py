@@ -45,6 +45,16 @@ class DelayedModel(agent.Model):
 
 
 class Session(Mouse):
+    def launch_agent(self):
+        # This suite verifies that *hidden* provider summaries never reach the PTY,
+        # even for a single stream frame. Default collapse is covered in test_agent_blocks.
+        if not self.args or self.args[0] != "work":
+            path = self.root / "agent" / "settings.json"
+            settings = json.loads(path.read_text())
+            settings["ui"] = {"thinking": "hidden"}
+            path.write_text(json.dumps(settings))
+        super().launch_agent()
+
     def start(self):
         super().start()
         self.server.RequestHandlerClass = DelayedModel

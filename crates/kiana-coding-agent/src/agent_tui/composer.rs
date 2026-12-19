@@ -148,9 +148,10 @@ impl Ui {
                 ),
                 (draft && self.images.is_empty(), "Ctrl+S", "暂存"),
                 (self.local_project, "Ctrl+T", "文件"),
+                (draft && !self.history.is_empty(), "Ctrl+R", "历史"),
                 (!self.feed.empty(), "Ctrl+↑", "浏览"),
                 (mouse && !draft, "Ctrl+\\", "选字"),
-                (!self.history.is_empty(), "Ctrl+R", "历史"),
+                (!draft && !self.history.is_empty(), "Ctrl+R", "历史"),
                 (mouse && draft, "Ctrl+\\", "选字"),
                 (
                     !draft && !self.work && self.session.session_file().is_some(),
