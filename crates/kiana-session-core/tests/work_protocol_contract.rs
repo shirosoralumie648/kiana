@@ -882,6 +882,13 @@ fn legacy_surface_and_deprecated_methods() {
         ErrorCode::UnsupportedSchema
     );
     assert!(legacy.authorize("get_messages").is_ok());
+    for method in ["list_checkpoints", "preview_checkpoint"] {
+        assert!(legacy.authorize(method).is_ok());
+    }
+    assert_eq!(
+        legacy.authorize("restore_checkpoint").unwrap_err().code,
+        ErrorCode::UnsupportedSchema
+    );
     assert_eq!(
         legacy.authorize("prompt").unwrap_err().code,
         ErrorCode::UnsupportedSchema

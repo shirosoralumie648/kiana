@@ -1853,7 +1853,7 @@
     "list_checkpoints": {
       "kind": "method",
       "scope": "session",
-      "since": 3,
+      "since": 1,
       "access": "read",
       "request": "LegacyParams",
       "response": "LegacyResult",
@@ -1872,7 +1872,7 @@
     "preview_checkpoint": {
       "kind": "method",
       "scope": "session",
-      "since": 3,
+      "since": 1,
       "access": "read",
       "request": "LegacyParams",
       "response": "LegacyResult",
@@ -1891,7 +1891,7 @@
     "restore_checkpoint": {
       "kind": "method",
       "scope": "session",
-      "since": 3,
+      "since": 1,
       "access": "control",
       "request": "LegacyParams",
       "response": "LegacyResult",
