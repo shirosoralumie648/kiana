@@ -21,7 +21,7 @@
 //! 5. 返回时 `TempDir` drop，best-effort 删除临时目录。
 //!
 //! ## 被谁调用
-//! [`crate::components::extension_editor`] 和独立的内存编辑命令均使用
+//! SDK 的扩展编辑器 和独立的内存编辑命令均使用
 //! [`edit_in_external_editor`]。需要保留原始字节或失败原因时可调用
 //! [`edit_in_external_editor_with_reason`]。宿主负责暂停并恢复终端。
 //!
