@@ -88,98 +88,11 @@ impl std::fmt::Display for AuthCommandError {
 
 impl std::error::Error for AuthCommandError {}
 
-/// `AUTH_COMMAND_USAGE`。
-///
-/// 返回逐字 usage 行（`{app}` 展开为 `APP_NAME`），用于错误后的
-/// `Use ... or <usage>.` 提示；`tests/credential_print.rs` 断言了 check 的字符串。
-pub fn get_auth_command_usage(kind: AuthCommandKind) -> String {
-    let app = kiana_core::config::APP_NAME;
-    match kind {
-        AuthCommandKind::Check => format!(
-            "{app} auth check --provider <provider> [--json] [--credentials] [--no-refresh]"
-        ),
-        AuthCommandKind::ApiKey => {
-            format!("{app} auth print-api-key --provider <provider> [--model <model>]")
-        }
-        AuthCommandKind::BearerToken => format!(
-            "{app} auth print-bearer-token --provider <provider> [--model <model>] [--min-expiry <duration>]"
-        ),
-        AuthCommandKind::Status => {
-            format!("{app} auth status [--provider <provider>] [--model <model>] [--json] [--text]")
-        }
-        AuthCommandKind::Login => format!(
-            "{app} auth login [--provider <provider>] [--api-key-stdin] [--console] [--claudeai]"
-        ),
-        AuthCommandKind::Logout => {
-            format!("{app} auth logout [--provider <provider> | <provider>]")
-        }
-    }
-}
-
-/// `getAuthCommandName(kind)`。
-///
-/// 返回用户可见的子命令名（`auth check` / `auth print-api-key` /
-/// `auth print-bearer-token`），用于 `Unknown option ... for "<name>".` 错误。
-pub fn get_auth_command_name(kind: AuthCommandKind) -> &'static str {
-    match kind {
-        AuthCommandKind::Check => "auth check",
-        AuthCommandKind::ApiKey => "auth print-api-key",
-        AuthCommandKind::BearerToken => "auth print-bearer-token",
-        AuthCommandKind::Status => "auth status",
-        AuthCommandKind::Login => "auth login",
-        AuthCommandKind::Logout => "auth logout",
-    }
-}
-
-/// `isAuthCommandHelp(args)`。
-///
-/// 判定比名字更宽：第一个参数是 `auth`，且满足任一条件即为真——
-/// 没有第二个参数、第二个参数是 `help`、或任意位置出现 `--help` / `-h`。
-/// 因此 `kiana auth`、`kiana auth --help`、`kiana auth check --help` 都打印帮助；
-/// 即使 `--help` 出现在取值位置（如 `--provider --help`）也会命中。
-/// 调用方必须在 [`parse_auth_command`] 之前调用它（否则裸 `auth` 会被判为未知子命令）。
-pub fn is_auth_command_help(args: &[String]) -> bool {
-    args.first().is_some_and(|arg| arg == "auth")
-        && (args.get(1).is_none()
-            || args.get(1).is_some_and(|arg| arg == "help")
-            || args.iter().any(|arg| arg == "--help")
-            || args.iter().any(|arg| arg == "-h"))
-}
-
-/// `printAuthCommandHelp()` 的纯文本（`console.log` 会追加末尾换行，这里已包含）。
-///
-/// Legacy help text, including the trailing newline checked by
-/// `tests/credential_print.rs::auth_command_help_text_matches_ts`.
-pub fn auth_command_help_text() -> String {
-    let app = kiana_core::config::APP_NAME;
-    format!(
-        "Usage:
-  {app} auth print-api-key [--provider <provider>] [--model <model>]
-  {app} auth print-bearer-token [--provider <provider>] [--model <model>] [--min-expiry <duration>]
-  {app} auth check [--provider <provider>] [--model <model>] [--json] [--credentials] [--no-refresh]
-
-Auth commands require at least one of --provider or --model. Checks refresh expired OAuth credentials by default; --no-refresh prevents this. --credentials emits the credential, or includes it in JSON output.
-"
-    )
-}
-
-/// Print the complete command help while preserving the legacy help text as a prefix.
-pub fn print_auth_command_help(output: &crate::cli::setup::Output) {
-    let mut help = auth_command_help_text();
-    help.push_str(
-        "\nAccount commands (use the configured default provider when no target is supplied):\n",
-    );
-    for kind in [
-        AuthCommandKind::Status,
-        AuthCommandKind::Login,
-        AuthCommandKind::Logout,
-    ] {
-        help.push_str("  ");
-        help.push_str(&get_auth_command_usage(kind));
-        help.push('\n');
-    }
-    output.write_stdout(&help);
-}
+mod help;
+pub use help::{
+    auth_command_help_text, get_auth_command_name, get_auth_command_usage, is_auth_command_help,
+    print_auth_command_help,
+};
 
 /// `parseAuthCommand(args)`。
 ///

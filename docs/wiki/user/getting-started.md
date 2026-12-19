@@ -239,6 +239,8 @@ kiana auth check --provider anthropic --no-refresh --json
 
 ### 3.2 CLI 与交互式登录
 
+在 SSH 或没有浏览器的机器上，先按[账号与设备](cloud.md)配置自己的服务地址。运行 `kiana login --device-code --name 构建机`，在另一台能打开浏览器的设备登录，核对设备名与短码后确认。用 `kiana devices list` 查看登记结果。仅验证服务连通性时可用 `kiana auth device-code`，命令退出后不保存凭据。模型服务商自己的密钥使用下面的渠道登录命令。
+
 ```bash
 # 从 stdin 安全写入 API key（不落命令历史）
 printf '%s' "$OPENAI_API_KEY" | kiana auth login --provider openai --api-key-stdin

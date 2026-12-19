@@ -145,6 +145,9 @@ pub(super) async fn run_account_auth_command(
     }
 
     if kind == AuthCommandKind::Login && !options.api_key_stdin {
+        if headless_login() {
+            output.write_line_stderr("当前环境可能没有浏览器。登录 Kiana 云端可用 kiana login --device-code，在其他设备确认。模型渠道密钥可通过 --api-key-stdin 输入。");
+        }
         if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
             output.write_line_stderr("no tty: pass --api-key-stdin");
             return 1;
@@ -165,6 +168,14 @@ pub(super) async fn run_account_auth_command(
         selected_provider,
     )
     .await
+}
+
+fn headless_login() -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    set("SSH_CONNECTION")
+        || set("SSH_TTY")
+        || set("SSH_CLIENT")
+        || (cfg!(target_os = "linux") && !set("DISPLAY") && !set("WAYLAND_DISPLAY"))
 }
 
 async fn run_account_status(

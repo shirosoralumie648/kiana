@@ -316,6 +316,26 @@ async fn login_again_overwrites_previous_credential() {
 }
 
 #[tokio::test]
+async fn device_authorization_is_discoverable_from_auth_and_headless_login() {
+    let workspace = Workspace::new("file");
+    let help = workspace.run(&["auth", "--help"]).await;
+    assert_code(&help, 0);
+    let text = String::from_utf8(help.stdout).unwrap();
+    for entry in ["kiana auth device-code", "kiana login --device-code", "SSH"] {
+        assert!(text.contains(entry), "missing {entry}");
+    }
+    let login = workspace
+        .command(&["auth", "login"])
+        .env("SSH_TTY", "/dev/test")
+        .output()
+        .await
+        .unwrap();
+    assert_code(&login, 1);
+    assert!(stderr(&login).contains("kiana login --device-code"));
+    assert!(!workspace.auth_path().exists());
+}
+
+#[tokio::test]
 async fn login_without_tty_and_stdin_flag_fails_fast() {
     let workspace = Workspace::new("file");
     let output = tokio::time::timeout(
