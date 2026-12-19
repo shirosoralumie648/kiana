@@ -50,8 +50,8 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 无头模式、三语言 SDK 和 `kiana exec` 默认关闭 continuity。可在配置中显式启用所需分项。
 `/restore` 是启用 checkpoints 后可用的文本模式恢复入口。
 
-`/rewind`、`/checkpoint`、`/undo` 与 `/side`（含 `/side exit` 和 `/side save`）仅支持交互模式。
-自动化与无头场景应使用 `/restore` 或已公开的会话恢复 API。[会话回退说明](sessions.md#回退与旁路会话)
+Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，或在 JSON Lines RPC 中先调用
+`list_checkpoints` 选择回合，再通过 `preview_checkpoint` 和 `restore_checkpoint` 预览及恢复。详见[会话回退说明](sessions.md#在-agent-项目中回退)。
 
 ## 无头斜杠命令
 
