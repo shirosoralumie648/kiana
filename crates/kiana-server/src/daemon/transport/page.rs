@@ -2,7 +2,10 @@
 use super::super::*;
 
 impl DaemonServer {
-    pub(in crate::daemon) fn latest_page(&self, request: &Request<Incoming>) -> Response<ServerBody> {
+    pub(in crate::daemon) fn latest_page(
+        &self,
+        request: &Request<Incoming>,
+    ) -> Response<ServerBody> {
         let limit = query_param(request.uri().query(), "limit")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(self.config.latest_page_limit)
