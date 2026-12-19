@@ -242,13 +242,13 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `fullscreenScrollbar` | `auto` / `always` / `hidden` | `auto` | 旧 Kiana TUI 的全屏滚动条设置 |
 | `fullscreenCopyOnSelect` | bool | `true` | 旧 Kiana TUI 的全屏选中复制设置 |
 | `fullscreenWheelScrollLines` | number 或 `"auto"` | `auto` | 旧 Kiana TUI 的滚轮滚动设置 |
-| `hideThinkingBlock` | bool | `false` | 旧版会话的思考块开关。当前会话视图只呈现可见回答和工具事件 |
+| `hideThinkingBlock` | bool | `false` | 旧版会话的思考块开关。Agent 终端请使用 `ui.thinking` |
 | `showCacheMissNotices` | bool | `false` | 旧版缓存成本与渠道恢复诊断的显示项。当前终端未使用 |
 | `quietStartup` | bool 或 `"header"` | `false` | 关闭启动期详细输出；`header` 只保留启动 header |
 | `collapseChangelog` | bool | `false` | 更新后显示精简 changelog |
 | `terminal` | object | 见下表 | 终端显示能力与图片设置 |
 | `images` | object | 见下表 | 图片发送行为 |
-| `ui` | object | 见下表 | locale 和粘贴折叠设置。当前终端的中文固定文案未接入语言包切换 |
+| `ui` | object | 见下表 | 语言、思考内容显示和粘贴折叠设置。当前终端的中文固定文案未接入语言包切换 |
 | `workbench` | object | 见下表 | Work 工作台开关和只读模式 |
 | `diff` | object | 见下表 | 原生审批卡直接按新增、删除和分块着色，未使用这些差异参数 |
 | `statusLine` | object | 见下表 | Kiana 附加页脚状态栏设置；当前 Agent 会话未接入此配置 |
@@ -552,6 +552,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | --- | --- | --- | --- |
 | `locale` | string | — | 界面语言标识；缺失时回退旧键 `language`，再回退 `"en"` |
 | `outputLanguage` | string | — | 模型回答语言，顶层 `output_language` 缺省时使用 |
+| `thinking` | string | `"collapsed"` | Agent 中模型返回的思考文本可选 `hidden` 隐藏、`collapsed` 完成后收起或 `expanded` 完成后展开。只影响显示，推理强度在 `/effort` 调整。 |
 | `paste.enabled` | bool | `true` | 超过任一阈值时折叠粘贴。设为 `false` 时直接插入全文 |
 | `paste.maxLines` | number | `10` | 折叠前允许的行数 |
 | `paste.maxChars` | number | `1000` | 折叠前允许的字符数 |

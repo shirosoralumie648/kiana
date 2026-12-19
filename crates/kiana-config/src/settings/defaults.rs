@@ -338,7 +338,10 @@ impl SettingsDefaults {
         let mut value = serde_json::to_value(self.to_settings())
             .expect("settings defaults serialize to a JSON object");
         value["workbench"] = json!(WorkbenchSettings::default());
-        value["ui"] = json!({"paste": PasteSettings::default()});
+        value["ui"] = json!({
+            "paste": PasteSettings::default(),
+            "thinking": super::schema::ThinkingDisplay::default()
+        });
         value["diff"] = json!(DiffSettings::default());
         value["statusLine"] = json!(StatusLineSettings::default());
         value["terminalTitle"] = json!(TerminalTitleSettings::default());

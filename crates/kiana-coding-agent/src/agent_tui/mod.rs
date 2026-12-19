@@ -30,7 +30,7 @@ use crate::terminal_ui::{
 use crate::terminal_ui::{matches_key, model_catalog};
 use dialog::Dialog;
 use feed::Feed;
-use input::{Confirmation, PendingKey};
+use input::PendingKey;
 use kiana_session::{AgentSession, panel_commands, readonly_commands};
 use pointer::Target;
 use serde_json::{Value, json};
@@ -105,7 +105,7 @@ struct Ui {
 
 impl Ui {
     fn new(session: AgentSession, opts: Launch, can_return_to_desk: bool) -> Self {
-        let feed = Feed::load(&session);
+        let feed = Feed::load(&session, opts.work);
         let mut events = Events::default();
         events.set_cwd(&opts.cwd);
         Self {
@@ -235,7 +235,6 @@ impl Ui {
         if !text.trim().is_empty() && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_owned());
         }
-        self.scroll = 0;
         Ok(())
     }
 
@@ -263,6 +262,9 @@ impl Ui {
         }
         if self.events.active() {
             self.progress.update(&packet);
+            if self.feed.thinking_packet(&packet) {
+                self.feed.mark_changed();
+            }
         }
         let request = plan::prompt(&self.session, &packet);
         for msg in self.events.event(request.as_ref().unwrap_or(&packet)) {

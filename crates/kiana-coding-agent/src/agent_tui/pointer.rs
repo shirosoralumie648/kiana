@@ -43,7 +43,8 @@ pub(super) fn stable(before: &Hits<Target>, after: &Hits<Target>, p: mouse::Poin
 
 pub(super) fn shortcut(key: &str) -> Option<Target> {
     Some(match key {
-        "PgDn" => Target::Latest,
+        "PgDn" | "End" => Target::Latest,
+        "Ctrl+↑" => Target::Key("\x1b[1;5A"),
         "Y" => Target::Key("y"),
         "Y/N" => Target::Key("n"),
         _ => Target::Key(mouse::key(key)?),
@@ -68,6 +69,7 @@ impl Ui {
             }
             Target::Compose(action) => return self.compose_action(action),
             Target::Input(row) => {
+                self.feed.unfocus();
                 self.recalled = None;
                 let editor = if let Some(dialog) = self.dialogs.front_mut() {
                     &mut dialog.input
@@ -130,7 +132,10 @@ impl Ui {
                     self.scroll.saturating_sub(3)
                 }
             }
-            Target::Latest => self.scroll = 0,
+            Target::Latest => {
+                self.feed.unfocus();
+                self.scroll = 0;
+            }
         }
         Ok(())
     }

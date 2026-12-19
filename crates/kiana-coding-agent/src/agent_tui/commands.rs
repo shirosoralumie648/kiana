@@ -268,4 +268,4 @@ impl Ui {
     }
 }
 
-const HELP: &str = "Kiana · 快捷键\nEnter 发送    Ctrl+J / Shift+Enter 换行    ↑↓ 输入历史或多行移动\nCtrl+P 命令    Ctrl+O 全部工具输出    Alt+O 最近一项    PgUp / PgDn 翻页\nCtrl+R 查找输入历史    Ctrl+S 暂存或换回草稿    /skills 选择技能\n运行中 Enter 追加    Tab 排队    ↑ 取回    Ctrl+Q 暂停或继续队列\nCtrl+Z 撤销    Alt+Z 重做    Ctrl+←/→ 按词移动    Ctrl+W 剪切上个词    Ctrl+Y 粘回\n鼠标点选    滚轮翻阅    Ctrl+\\ 切换终端选字复制\nEsc 停止当前任务    Ctrl+C 清空输入，空输入时连按两次退出\n/plan 先做计划    /plan status 查看计划    /plan off 退出计划\n/plan edit 编辑正文    /plan approve 提交当前版本\n/attach 路径 添加图片    /copy 复制回复    /quit 退出";
+const HELP: &str = "Kiana · 快捷键\nEnter 发送    Ctrl+J / Shift+Enter 换行    ↑↓ 输入历史或多行移动\nCtrl+P 命令    Ctrl+O 全部工具输出    Alt+O 最近一项    PgUp / PgDn 翻页    End 回到底部\nCtrl+↑/↓ 浏览对话    Enter 展开或收起    c 复制当前内容    Esc 回到输入\nCtrl+R 查找输入历史    Ctrl+S 暂存或换回草稿    /skills 选择技能\n运行中 Enter 追加    Tab 排队    ↑ 取回    Ctrl+Q 暂停或继续队列\nCtrl+Z 撤销    Alt+Z 重做    Ctrl+←/→ 按词移动    Ctrl+W 剪切上个词    Ctrl+Y 粘回\n鼠标点选    滚轮翻阅    Ctrl+\\ 切换终端选字复制\nEsc 停止当前任务    Ctrl+C 清空输入，空输入时连按两次退出\n/plan 先做计划    /plan status 查看计划    /plan off 退出计划\n/plan edit 编辑正文    /plan approve 提交当前版本\n/attach 路径 添加图片    /copy 复制回复    /quit 退出";

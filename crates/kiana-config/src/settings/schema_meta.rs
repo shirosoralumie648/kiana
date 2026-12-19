@@ -164,7 +164,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("enableSkillCommands", "启用技能斜杠命令。"),
             SchemaFieldMeta::typed("terminal", "终端图片、颜色、链接和渲染设置。"),
             SchemaFieldMeta::typed("images", "控制发给模型的图片及其尺寸。"),
-            SchemaFieldMeta::typed("ui", "交互界面的语言和粘贴折叠设置。"),
+            SchemaFieldMeta::typed("ui", "界面语言、粘贴折叠和模型思考内容的显示方式。"),
             SchemaFieldMeta::typed(
                 "output_language",
                 "模型回答语言，可设为 auto 以跟随用户输入。",

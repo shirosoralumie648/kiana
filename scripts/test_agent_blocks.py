@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Agent block navigation against a local streaming model and an 80-column PTY."""
+import base64
+import json
+import threading
+import unittest
+
+import test_agent_tui as agent
+
+
+class BlocksModel(agent.Model):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        messages = request["messages"]
+        query = json.dumps([m for m in messages if m["role"] == "user"])
+        tools = [m for m in messages if m["role"] == "tool"]
+        if "BLOCK_TOOLS" in query and not tools:
+            calls = []
+            for i in range(3):
+                args = json.dumps({"path": f"file{i}.txt"})
+                calls.append(dict(index=i, id=f"read-{i}", type="function",
+                                  function=dict(name="read", arguments=args)))
+            self.chunk({"tool_calls": calls}, "tool_calls")
+        else:
+            if "BLOCK_THOUGHT" in query:
+                self.chunk({"reasoning_content": "开头的可见内容\n最后一行"})
+                self.server.release.wait(timeout=10)
+            elif "BLOCK_SCROLL" in query:
+                self.chunk({"content": "\n".join(f"LINE{i:02d}" for i in range(55)) + "\n"})
+                self.server.release.wait(timeout=10)
+            self.chunk({"content": "回复已完成"}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class BlocksTerminal(agent.Terminal):
+    env_changes = {"SSH_TTY": "/dev/pts/fixture", "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    width = 80
+    height = 28
+    display = None
+
+    def completed_thought(self, view):
+        # The first text delta can be painted before the reasoning end event.
+        if "思考了" not in view:
+            view = self.expect("思考了")
+        self.assertIn("回复已完成", view)
+        return view
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = BlocksModel
+        self.server.release = threading.Event()
+        self.addCleanup(self.server.release.set)
+        for i in range(3):
+            (self.project / f"file{i}.txt").write_text(f"CONTENT_{i}\n")
+        if self.display is not None:
+            path = self.root / "agent" / "settings.json"
+            settings = json.loads(path.read_text())
+            settings["ui"] = {"thinking": self.display}
+            path.write_text(json.dumps(settings))
+        super().launch_agent()
+
+
+class Blocks(BlocksTerminal):
+    def test_live_then_folded_thinking_and_keyboard_expansion(self):
+        live = self.send("BLOCK_THOUGHT", "最后一行")
+        self.assertIn("思考中", live)
+        self.assertNotIn("开头的可见内容", live)
+        self.server.release.set()
+        done = self.completed_thought(self.expect("回复已完成"))
+        self.assertIn("思考了", done)
+        self.assertNotIn("开头的可见内容", done)
+        self.key("\x1b[1;5A", "复制")
+        self.key("\x1b[1;5A", "思考了")
+        self.key("\r", "开头的可见内容")
+        self.key("继续输入", "继续输入")
+        self.assertEqual(len(self.requests), 1)
+        self.key("\x03", "描述任务")
+        self.quit()
+
+    def test_group_then_expand_middle_tool_without_mouse(self):
+        done = self.send("BLOCK_TOOLS", "回复已完成")
+        self.assertIn("读了 3 个文件", done)
+        self.assertNotIn("CONTENT_1", done)
+        self.key("\x1b[1;5A", "复制")
+        self.key("\x1b[1;5A", "读了 3 个文件")
+        self.key("\r", "file1.txt")
+        self.key("\x1b[1;5B", "file0.txt")
+        self.key("\x1b[1;5B", "file1.txt")
+        expanded = self.key("\r", "CONTENT_1")
+        self.assertNotIn("CONTENT_0", expanded)
+        self.assertNotIn("CONTENT_2", expanded)
+        self.key("\x1b", "描述任务")
+        self.quit()
+
+    def test_ssh_copy_sends_only_selected_block(self):
+        self.server.release.set()
+        self.completed_thought(self.send("BLOCK_THOUGHT", "回复已完成"))
+        self.key("\x1b[1;5A", "复制")
+        self.key("\x1b[1;5A", "思考了")
+        self.key("c", "已复制当前内容")
+        payload = base64.b64encode("开头的可见内容\n最后一行".encode())
+        self.assertIn(b"\x1b]52;c;" + payload + b"\x07", self.output)
+        self.key("\x1b", "描述任务")
+        self.quit()
+
+    def test_scroll_is_anchored_until_end(self):
+        self.send("BLOCK_SCROLL", "LINE54")
+        before = self.key("\x1b[5~", "回到最新")
+        self.server.release.set()
+        after = self.expect("有新内容")
+        self.assertNotIn("回复已完成", after)
+        self.assertTrue(any(f"LINE{i:02d}" in before and f"LINE{i:02d}" in after for i in range(55)))
+        self.key("\x1b[F", "回复已完成")
+        self.quit()
+
+
+class Hidden(BlocksTerminal):
+    display = "hidden"
+
+    def test_live_then_folded_thinking_and_keyboard_expansion(self):
+        self.server.release.set()
+        self.send("BLOCK_THOUGHT", "回复已完成")
+        for word in ["思考了", "最后一行", "开头的可见内容"]:
+            self.assertNotIn(word.encode(), self.output)
+        self.quit()
+
+
+class Expanded(BlocksTerminal):
+    display = "expanded"
+
+    def test_live_then_folded_thinking_and_keyboard_expansion(self):
+        self.server.release.set()
+        done = self.completed_thought(self.send("BLOCK_THOUGHT", "回复已完成"))
+        self.assertIn("思考了", done)
+        self.assertIn("开头的可见内容", done)
+        self.quit()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -70,6 +70,39 @@ fn read_json(path: &Path) -> Value {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn thinking_display_is_typed_and_can_be_overridden_separately_from_locale() {
+    use kiana_config::settings::schema::{ThinkingDisplay, validate_settings_schema};
+    assert_eq!(
+        manager_from(json!({})).get_ui_thinking(),
+        ThinkingDisplay::Collapsed
+    );
+    for (raw, expected) in [
+        ("hidden", ThinkingDisplay::Hidden),
+        ("collapsed", ThinkingDisplay::Collapsed),
+        ("expanded", ThinkingDisplay::Expanded),
+    ] {
+        let settings = json!({"ui":{"thinking":raw}});
+        validate_settings_schema(&settings).unwrap();
+        assert_eq!(manager_from(settings).get_ui_thinking(), expected);
+    }
+    assert!(validate_settings_schema(&json!({"ui":{"thinking":"yes"}})).is_err());
+    let dirs = TestDirs::new();
+    fs::write(
+        dirs.global_settings_path(),
+        r#"{"ui":{"locale":"en","thinking":"hidden"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dirs.project_settings_path(),
+        r#"{"ui":{"thinking":"expanded"}}"#,
+    )
+    .unwrap();
+    let manager = dirs.manager();
+    assert_eq!(manager.get_ui_locale(), "en");
+    assert_eq!(manager.get_ui_thinking(), ThinkingDisplay::Expanded);
+}
+
+#[test]
 fn get_ui_locale_prefers_merged_ui_locale() {
     let manager = manager_from(json!({ "ui": { "locale": "zh-CN" }, "language": "fr" }));
     assert_eq!(manager.get_ui_locale(), "zh-CN");

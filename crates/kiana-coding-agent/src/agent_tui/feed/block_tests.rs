@@ -1,0 +1,140 @@
+use super::*;
+use kiana_config::settings::schema::ThinkingDisplay;
+
+fn screen(feed: &mut Feed) -> String {
+    feed.viewport(Theme::Plain, 80, 24, &mut 0).lines.join("\n")
+}
+
+fn finish(feed: &mut Feed, id: &str, kind: &str, status: &str) {
+    let mut item = json!({
+        "id": id, "type": "dynamicToolCall", "tool": kind, "status": status,
+        "arguments": {"path": format!("{id}.rs")}, "contentItems":[{"text": format!("OUTPUT_{id}")}]
+    });
+    if kind == "bash" {
+        item["type"] = json!("commandExecution");
+        item["command"] = json!("ls -la");
+        item["aggregatedOutput"] = json!("COMMAND_OUTPUT");
+    }
+    let mut start = item.clone();
+    start["status"] = json!("inProgress");
+    feed.update("item/started", &json!({"item": start}));
+    feed.update("item/completed", &json!({"item": item}));
+}
+
+#[test]
+fn group_keeps_pending_failures_and_refusals_visible() {
+    let mut feed = Feed::default();
+    for name in ["a", "b", "c"] {
+        finish(&mut feed, name, "read", "completed");
+    }
+    finish(&mut feed, "d", "bash", "completed");
+    finish(&mut feed, "e", "read", "failed");
+    finish(&mut feed, "f", "read", "declined");
+    finish(&mut feed, "g", "read", "inProgress");
+    let collapsed = screen(&mut feed);
+    assert!(
+        collapsed.contains("读了 3 个文件，运行 1 条命令 ▸"),
+        "{collapsed}"
+    );
+    assert!(collapsed.contains("失败") && collapsed.contains("OUTPUT_e"));
+    assert!(collapsed.contains("已拒绝") && collapsed.contains("进行中"));
+    assert!(!collapsed.contains("a.rs") && !collapsed.contains("ls -la"));
+    feed.toggle_tool(0, 0);
+    let open = screen(&mut feed);
+    for key in ["a.rs", "b.rs", "c.rs", "ls -la"] {
+        assert!(open.contains(key), "{open}");
+    }
+    assert!(!open.contains("OUTPUT_b"));
+    feed.toggle_tool(2, 0);
+    let inspected = screen(&mut feed);
+    assert!(inspected.contains("OUTPUT_b") && !inspected.contains("OUTPUT_a"));
+    feed.update("turn/completed", &json!({"turn":{"status":"completed"}}));
+    finish(&mut feed, "next", "read", "completed");
+    assert!(screen(&mut feed).contains("next.rs"));
+    assert!(screen(&mut feed).contains("读了 3 个文件"));
+}
+
+#[test]
+fn keyboard_focus_skips_hidden_children_and_preserves_the_selected_row() {
+    let mut feed = Feed::default();
+    feed.user("request".into());
+    finish(&mut feed, "a", "read", "completed");
+    finish(&mut feed, "b", "read", "completed");
+    feed.note(false, "result");
+    feed.move_focus(true);
+    feed.move_focus(true);
+    assert_eq!(feed.focus, Some(1));
+    feed.toggle_tool(feed.focus.unwrap(), 1);
+    feed.move_focus(false);
+    assert!(
+        feed.block_text(feed.focus.unwrap())
+            .unwrap()
+            .contains("OUTPUT_a")
+    );
+    assert!(screen(&mut feed).contains("›"));
+    feed.toggle_tool(1, 0);
+    assert_eq!(feed.focus, Some(1));
+    feed.move_focus(false);
+    assert_eq!(
+        feed.block_text(feed.focus.unwrap()).as_deref(),
+        Some("result")
+    );
+    feed.move_focus(false);
+    assert!(!feed.focused());
+}
+
+fn thinking(kind: &str, delta: &str) -> Value {
+    json!({"type":"message_update","assistantMessageEvent":{
+        "type":kind, "contentIndex":0, "delta":delta, "partial":{"content":[{
+            "type":"thinking","thinkingSignature":"NEVER_SHOW","thinking":"sample"
+        }]}
+    }})
+}
+
+#[test]
+fn thinking_visibility_is_independent_of_tool_preferences_and_saved_messages() {
+    for mode in [
+        ThinkingDisplay::Hidden,
+        ThinkingDisplay::Collapsed,
+        ThinkingDisplay::Expanded,
+    ] {
+        let mut feed = Feed::default();
+        feed.thinking.display = mode;
+        feed.thinking_packet(&thinking("thinking_start", ""));
+        feed.thinking_packet(&thinking("thinking_delta", "first\nlast"));
+        let live = screen(&mut feed);
+        assert_eq!(live.contains("思考中"), mode != ThinkingDisplay::Hidden);
+        assert_eq!(live.contains("last"), mode != ThinkingDisplay::Hidden);
+        assert!(!live.contains("first") && !live.contains("NEVER_SHOW"));
+        feed.thinking_packet(&thinking("thinking_end", ""));
+        feed.toggle_all();
+        let done = screen(&mut feed);
+        assert_eq!(done.contains("思考了"), mode != ThinkingDisplay::Hidden);
+        assert_eq!(done.contains("first"), mode == ThinkingDisplay::Expanded);
+        if mode == ThinkingDisplay::Collapsed {
+            feed.toggle_tool(0, 0);
+            assert!(screen(&mut feed).contains("first"));
+            assert_eq!(feed.block_text(0).as_deref(), Some("first\nlast"));
+        }
+        assert!(feed.history().is_empty() && feed.last_answer().is_none());
+    }
+}
+
+#[test]
+fn redacted_replay_does_not_reach_the_screen_or_clipboard() {
+    let mut feed = Feed::default();
+    feed.thinking.display = ThinkingDisplay::Expanded;
+    feed.thinking_message(
+        &json!({"content":[
+            {"type":"thinking","thinking":"private", "redacted":true},
+            {"type":"thinking","thinkingSignature":"opaque"},
+            {"type":"thinking","thinking":"summary"}
+        ]}),
+        true,
+    );
+    let text = screen(&mut feed);
+    assert!(text.contains("summary"));
+    assert!(!text.contains("private") && !text.contains("opaque"));
+    assert!(feed.block_text(0).is_none());
+    assert!(feed.block_text(1).is_none());
+}

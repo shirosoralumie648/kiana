@@ -148,6 +148,7 @@ impl Ui {
                 ),
                 (draft && self.images.is_empty(), "Ctrl+S", "暂存"),
                 (self.local_project, "Ctrl+T", "文件"),
+                (!self.feed.empty(), "Ctrl+↑", "浏览"),
                 (mouse && !draft, "Ctrl+\\", "选字"),
                 (!self.history.is_empty(), "Ctrl+R", "历史"),
                 (mouse && draft, "Ctrl+\\", "选字"),
@@ -183,6 +184,40 @@ impl Ui {
             register(x, right)
         }
         pair(&l, &r, w)
+    }
+
+    pub(super) fn reading_hint(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
+        let mut hint = if self.feed.focused() {
+            if w >= 66 {
+                "Ctrl+↑↓ 浏览   Enter 展开/收起   c 复制   Esc 返回"
+            } else {
+                "Enter 切换   c 复制"
+            }
+        } else {
+            "PgDn 回到最新"
+        }
+        .to_owned();
+        if self.scroll > 0 {
+            let back = if self.feed.unread {
+                "End 有新内容 ↓"
+            } else {
+                "End 回到底部"
+            };
+            if visible_width(&hint) + visible_width(back) + 3 > w {
+                hint.clear();
+            } else {
+                hint.push_str("   ");
+            }
+            let start = visible_width(&hint);
+            hint.push_str(back);
+            hits.row(start, y, visible_width(back), Target::Latest);
+        }
+        if self.feed.focused() {
+            hits.shortcuts(0, y, &hint, pointer::shortcut);
+        } else {
+            hits.row(0, y, w, Target::Latest);
+        }
+        self.theme.ink(Hint, &clip(&hint, w))
     }
 
     pub(super) fn running_hint(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {

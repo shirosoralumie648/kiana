@@ -83,6 +83,8 @@ use super::work_engagement::work_engagement_schema;
 
 mod http_hooks;
 mod memory;
+mod ui;
+pub use ui::{ThinkingDisplay, UiSettings};
 
 use http_hooks::validate_http_hook_security;
 pub(super) use http_hooks::{
@@ -884,19 +886,6 @@ settings_object! {
     pub struct ImageSettings {
         auto_resize: bool = "autoResize",
         block_images: bool = "blockImages",
-    }
-}
-
-settings_object! {
-    /// `UiSettingsSchema`：TUI 界面相关设置。
-    ///
-    /// `locale`（界面语言标识，如 `"en"` / `"zh-CN"`）的字符串内容不做
-    /// 白名单校验，由 `/settings` 与 i18n 层自行解释。旧键 `language` 不在 schema
-    /// 里，`SettingsManager::get_ui_locale` 会在 `ui.locale` 缺失时回退读取它。
-    pub struct UiSettings {
-        locale: String = "locale",
-        output_language: String = "outputLanguage",
-        paste: PasteSettingsInput = "paste",
     }
 }
 

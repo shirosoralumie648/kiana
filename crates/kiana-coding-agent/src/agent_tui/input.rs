@@ -65,6 +65,27 @@ impl Ui {
         }
     }
 
+    fn cancel_or_quit(&mut self, ctrl_c: bool, previous: Option<PendingKey>) {
+        if self.events.active() {
+            self.queue.pause();
+            self.interrupt();
+            self.notice = "正在停止…".into();
+        } else if self.scroll != 0 {
+            self.scroll = 0
+        } else if ctrl_c {
+            if self.draft.text.is_empty() {
+                if previous.is_some_and(|press| press.matches(Confirmation::Quit)) {
+                    self.exit = Some(Exit::Quit);
+                } else {
+                    self.confirm_key(Confirmation::Quit);
+                }
+            } else {
+                self.draft = Editor::default();
+                self.recalled = None
+            }
+        }
+    }
+
     pub(super) async fn key(
         &mut self,
         rpc: &mut Rpc,
@@ -94,6 +115,9 @@ impl Ui {
         if self.plan_editor.is_some() {
             return self.edit_key(key);
         }
+        if self.picker.is_none() && self.transcript_key(key).await? {
+            return Ok(());
+        }
         if (is("enter") || is("tab"))
             && if self.picker.is_some() {
                 self.query.rejected
@@ -113,24 +137,7 @@ impl Ui {
             return Ok(());
         }
         if is("ctrl+c") || is("escape") {
-            if self.events.active() {
-                self.queue.pause();
-                self.interrupt();
-                self.notice = "正在停止…".into();
-            } else if self.scroll != 0 {
-                self.scroll = 0
-            } else if is("ctrl+c") {
-                if self.draft.text.is_empty() {
-                    if previous.is_some_and(|press| press.matches(Confirmation::Quit)) {
-                        self.exit = Some(Exit::Quit);
-                    } else {
-                        self.confirm_key(Confirmation::Quit);
-                    }
-                } else {
-                    self.draft = Editor::default();
-                    self.recalled = None
-                }
-            }
+            self.cancel_or_quit(is("ctrl+c"), previous);
         } else if is("ctrl+d") && self.draft.text.is_empty() {
             self.exit = Some(Exit::Quit)
         } else if is("ctrl+p")

@@ -13,17 +13,17 @@ pub(in crate::agent_tui) struct Transcript {
     pub(in crate::agent_tui) tools: Vec<(usize, usize)>,
 }
 
-impl Feed {
-    pub(in crate::agent_tui) fn toggle_tool(&mut self, id: usize, line: usize) {
-        if !matches!(self.rows.get(id), Some(Entry::Tool(_))) {
-            return;
-        }
-        if !self.overrides.remove(&id) {
-            self.overrides.insert(id);
-        }
-        self.view.focus = Some((id, line));
+impl Position {
+    pub(super) fn pinned(&self) -> Option<usize> {
+        self.anchor.map(|(id, _, _)| id)
     }
 
+    pub(super) fn pin(&mut self, id: usize, line: usize) {
+        self.focus = Some((id, line));
+    }
+}
+
+impl Feed {
     pub(in crate::agent_tui) fn viewport(
         &mut self,
         t: Theme,
@@ -31,6 +31,9 @@ impl Feed {
         height: usize,
         scroll: &mut usize,
     ) -> Transcript {
+        if *scroll == 0 {
+            self.unread = false;
+        }
         if height == 0 {
             return Transcript {
                 lines: Vec::new(),
@@ -49,11 +52,26 @@ impl Feed {
         let mut after_tool = false;
         let mut pinned = None;
         for (id, row) in self.rows.iter().enumerate().rev() {
+            if !self.visible(id) {
+                continue;
+            }
             let mut block = self.block(t, width, id, row);
+            if self.focus == Some(id)
+                && let Some(line) = block.first_mut()
+            {
+                *line = fill(
+                    &format!(
+                        "{}{}",
+                        t.ink(Mint, "›"),
+                        line.strip_prefix(' ').unwrap_or(line)
+                    ),
+                    width,
+                );
+            }
             if block.is_empty() {
                 continue;
             }
-            let tool = matches!(row, Entry::Tool(_));
+            let tool = matches!(row, Entry::Tool(_) | Entry::Group(_) | Entry::Thinking(_));
             if total > 0 && !(after_tool && tool) {
                 block.push(String::new())
             }
@@ -118,6 +136,20 @@ impl Feed {
     fn block(&self, t: Theme, w: usize, id: usize, row: &Entry) -> Vec<String> {
         let mut lines = Vec::new();
         match row {
+            Entry::User(body) | Entry::Message(_, body) | Entry::Notice(_, body)
+                if self.folded.contains(&id) =>
+            {
+                let title = match row {
+                    Entry::User(_) => "你",
+                    Entry::Message(_, _) => "Kiana",
+                    _ => "提示",
+                };
+                lines.push(format!(
+                    " {} {}",
+                    t.ink(Hint, &format!("▸ {title}")),
+                    clip(body, w.saturating_sub(12))
+                ));
+            }
             Entry::User(s) => {
                 let label = t.ink(Blue, "你");
                 for (i, line) in wrap(s, w.saturating_sub(6)).iter().enumerate() {
@@ -143,13 +175,17 @@ impl Feed {
                     ));
                 }
             }
-            Entry::Tool(item) => self.render_tool(
-                item,
-                t,
-                w,
-                &mut lines,
-                self.expanded ^ self.overrides.contains(&id),
-            ),
+            Entry::Thinking(thought) => return thought.lines(t, w),
+            Entry::Group(group) => {
+                let arrow = if self.open(id) { "▾" } else { "▸" };
+                lines.push(format!(
+                    " {}  {} {}",
+                    t.ink(Mint, "✓"),
+                    t.ink(Text, &clip(&group.title(), w.saturating_sub(6))),
+                    t.ink(Hint, arrow)
+                ));
+            }
+            Entry::Tool(item) => self.render_tool(item, t, w, &mut lines, self.open(id)),
         }
         lines
     }
@@ -215,10 +251,12 @@ mod tests {
             "delta":"\n一\n二\n三\n四\n已完成"}),
         );
         let after = feed.viewport(Theme::Plain, 56, 5, &mut scroll);
+        assert!(feed.unread);
         assert_eq!(before.lines, after.lines);
         assert!(scroll > 7);
         let bottom = feed.viewport(Theme::Plain, 56, 5, &mut 0);
         assert!(bottom.lines.join("").contains("已完成"));
+        assert!(!feed.unread);
     }
 
     #[test]

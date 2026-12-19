@@ -1,5 +1,8 @@
 //! The visible conversation is scoped to the current foreground. Keep
 //! transient UI actions and tool previews out of the saved model context.
+mod groups;
+mod navigation;
+mod thinking;
 mod viewport;
 use super::*;
 use crate::terminal_ui::{prose, style::*};
@@ -11,6 +14,12 @@ pub(super) struct Feed {
     extensions: std::collections::BTreeMap<(&'static str, String), String>,
     pub(super) expanded: bool,
     overrides: HashSet<usize>,
+    folded: HashSet<usize>,
+    focus: Option<usize>,
+    groups: groups::Groups,
+    thinking: thinking::Thinking,
+    pub(super) unread: bool,
+    work: bool,
     view: viewport::Position,
 }
 
@@ -18,6 +27,8 @@ enum Entry {
     User(String),
     Message(String, String),
     Tool(Value),
+    Group(groups::Group),
+    Thinking(thinking::Block),
     Notice(bool, String),
 }
 
@@ -97,31 +108,78 @@ fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
 }
 
 impl Feed {
-    pub(super) fn load(session: &AgentSession) -> Self {
-        let mut feed = Self::default();
+    pub(super) fn load(session: &AgentSession, work: bool) -> Self {
+        let mut feed = Self {
+            work,
+            ..Default::default()
+        };
+        feed.thinking.display = if work {
+            kiana_config::settings::schema::ThinkingDisplay::Hidden
+        } else {
+            session.settings_manager().get_ui_thinking()
+        };
+        let mut tools = Events::default();
+        tools.start(&session.session_id(), "history");
         for e in session.foreground_entries() {
             let Some(m) = e.message() else { continue };
             let Ok(value) = serde_json::to_value(m) else {
                 continue;
             };
-            let text = content(&value);
+            let body = content(&value);
             match value["role"].as_str() {
-                Some("user") if !text.is_empty() => feed.user(text),
-                Some("assistant") if !text.trim().is_empty() => {
-                    feed.rows.push(Entry::Message(String::new(), text))
+                Some("user") if !body.is_empty() => feed.user(body),
+                Some("assistant") => {
+                    feed.thinking_message(&value, true);
+                    feed.end_thinking();
+                    if !body.trim().is_empty() {
+                        feed.rows.push(Entry::Message(String::new(), body))
+                    }
+                    for call in value["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|c| c["type"] == "toolCall")
+                    {
+                        feed.history_tool(
+                            &mut tools,
+                            json!({
+                                "type":"tool_execution_start", "toolName":call["name"],
+                                "toolCallId":call["id"], "args":call["arguments"],
+                            }),
+                        );
+                    }
                 }
+                Some("toolResult") => feed.history_tool(
+                    &mut tools,
+                    json!({
+                        "type":"tool_execution_end", "toolCallId":value["toolCallId"],
+                        "isError":value["isError"], "result": {"content":body}
+                    }),
+                ),
                 _ => {}
             }
         }
+        feed.groups.current = None;
         feed
     }
+    // Replay only tool start/end metadata through the normal projection.
+    // This does not dispatch requests or attach an interactive UI.
+    fn history_tool(&mut self, events: &mut Events, event: Value) {
+        for item in events.event(&event) {
+            self.update(text(&item["method"]), &item["params"]);
+        }
+    }
+
     pub(super) fn empty(&self) -> bool {
-        self.rows.is_empty()
+        !(0..self.rows.len()).any(|id| self.visible(id))
     }
     pub(super) fn user(&mut self, body: String) {
+        self.groups.current = None;
+        self.mark_changed();
         self.rows.push(Entry::User(body))
     }
     pub(super) fn note(&mut self, failed: bool, body: impl Into<String>) {
+        self.mark_changed();
         self.rows.push(Entry::Notice(failed, body.into()))
     }
     pub(super) fn last_answer(&self) -> Option<&str> {
@@ -206,23 +264,20 @@ impl Feed {
         })
     }
     pub(super) fn update(&mut self, method: &str, params: &Value) {
+        self.mark_changed();
         let item = &params["item"];
         match method {
             "item/started" if item["type"] == "agentMessage" => {
                 self.rows
                     .push(Entry::Message(text(&item["id"]).to_owned(), String::new()));
             }
-            "item/started" => self.rows.push(Entry::Tool(item.clone())),
+            "item/started" => self.start_tool(item),
             "item/completed" if item["type"] == "agentMessage" => {
                 if let Some(s) = self.message(text(&item["id"])) {
                     *s = text(&item["text"]).to_owned()
                 }
             }
-            "item/completed" => {
-                if let Some(tool) = self.tool(&item["id"]) {
-                    *tool = item.clone()
-                }
-            }
+            "item/completed" => self.end_tool(item),
             "item/agentMessage/delta" => {
                 if let Some(s) = self.message(text(&params["itemId"])) {
                     s.push_str(text(&params["delta"]))
@@ -238,16 +293,20 @@ impl Feed {
                     }
                 }
             }
-            "turn/completed" => match text(&params["turn"]["status"]) {
-                "failed" => self.note(
-                    true,
-                    params["turn"]["error"]["message"]
-                        .as_str()
-                        .unwrap_or("请求失败"),
-                ),
-                "interrupted" => self.note(false, "本轮已停止"),
-                _ => {}
-            },
+            "turn/completed" => {
+                self.end_thinking();
+                self.groups.current = None;
+                match text(&params["turn"]["status"]) {
+                    "failed" => self.note(
+                        true,
+                        params["turn"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or("请求失败"),
+                    ),
+                    "interrupted" => self.note(false, "本轮已停止"),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -267,6 +326,12 @@ impl Feed {
     pub(super) fn toggle_all(&mut self) -> String {
         self.overrides.clear();
         self.expanded = !self.expanded;
+        if !self.expanded
+            && let Some(id) = self.focus
+            && let Some(group) = self.group_of(id)
+        {
+            self.focus = Some(group);
+        }
         if self.expanded {
             "已展开工具输出"
         } else {
@@ -281,6 +346,9 @@ impl Feed {
             .rposition(|entry| matches!(entry, Entry::Tool(_)))
     }
 }
+
+#[cfg(test)]
+mod block_tests;
 
 #[cfg(test)]
 mod tests {

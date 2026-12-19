@@ -240,6 +240,9 @@ impl Ui {
             hits.shortcuts(0, y, keys, pointer::shortcut);
             return t.ink(Hint, keys);
         }
+        if self.feed.focused() || self.scroll > 0 {
+            return self.reading_hint(w, hits, y);
+        }
         if self.local_project && self.draft.reference().is_some() {
             return self.path_hint(w, hits, y);
         }

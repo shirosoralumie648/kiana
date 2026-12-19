@@ -12,7 +12,7 @@ use super::raw_values::{
 use super::schema::{
     AccessibilitySettings, DiffSettings, DoubleEscapeAction, MarkdownSettings,
     MermaidRenderingMode, PasteSettings, Settings, StatusLineSettings, TerminalTitleSettings,
-    TreeFilterMode, UiSettings, WorkbenchSettings,
+    ThinkingDisplay, TreeFilterMode, UiSettings, WorkbenchSettings,
 };
 
 impl SettingsManager {
@@ -175,6 +175,17 @@ impl SettingsManager {
     }
 
     // -- ui ----------------------------------------------------------------
+
+    /// The display preference does not change the model's reasoning effort.
+    pub fn get_ui_thinking(&self) -> ThinkingDisplay {
+        self.with_settings(|settings| {
+            settings
+                .ui
+                .as_ref()
+                .and_then(|ui| ui.thinking)
+                .unwrap_or_default()
+        })
+    }
 
     /// `getUiLocale()`：界面语言标识。
     ///

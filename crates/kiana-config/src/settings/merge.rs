@@ -313,6 +313,7 @@ impl_settings_merge!(UiSettings {
     locale: "locale": (scalar),
     output_language: "outputLanguage": (scalar),
     paste: "paste": (object PasteSettingsInput),
+    thinking: "thinking": (scalar),
 });
 
 impl_settings_merge!(NotificationsSettings {

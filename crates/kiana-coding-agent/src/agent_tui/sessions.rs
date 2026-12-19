@@ -71,7 +71,7 @@ impl Ui {
         self.stash = inputs.stash;
         self.images = inputs.images;
         self.queue = inputs.queue;
-        self.feed = Feed::load(&self.session);
+        self.feed = Feed::load(&self.session, self.work);
         self.history = self.feed.history();
         self.recalled = None;
         self.scroll = 0;
