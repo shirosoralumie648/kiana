@@ -216,6 +216,8 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     fallback("KIANA_IDE_DIR", None),
     fallback("KIANA_IMAGE_PROTOCOL", None),
     fallback("KIANA_INSTALLER_API_BASE", None),
+    // The desk passes a digest of the reviewed ticket ID and limits to work take.
+    EnvVarSpec::new("KIANA_INTERNAL_DISPATCH_LIMITS", EnvClass::Internal).with_secret(),
     fallback("KIANA_LANG", Some("ui.locale")).defer(),
     EnvVarSpec::new("KIANA_LOG", EnvClass::B),
     EnvVarSpec::new("KIANA_MANAGED_INSTALL_ROOT", EnvClass::Internal),

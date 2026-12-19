@@ -10,6 +10,10 @@ fn environment_escapes_values_and_reports_internal_families() {
                 "a\nb\t\u{1b}".to_owned(),
             ),
             ("KIANA_EVAL_DOCTOR".to_owned(), "".to_owned()),
+            (
+                "KIANA_INTERNAL_DISPATCH_LIMITS".to_owned(),
+                "reviewed-digest".to_owned(),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -17,6 +21,8 @@ fn environment_escapes_values_and_reports_internal_families() {
     let report = render_environment(&snapshot);
 
     assert!(report.contains("KIANA_EVAL_DOCTOR Internal process ***\n"));
+    assert!(report.contains("KIANA_INTERNAL_DISPATCH_LIMITS Internal process ***\n"));
+    assert!(!report.contains("reviewed-digest"));
     assert!(report.contains("KIANA_OUTPUT_LANGUAGE A process a\\nb\\t\\u{1b}\n"));
     assert!(!report.contains("KIANA_SESSION_ID "));
 }

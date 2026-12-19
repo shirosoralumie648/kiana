@@ -203,6 +203,26 @@ test('a changed policy or charter invalidates a live review, no hidden enqueue',
   assert.equal((await web.read()).portfolio.tickets.length,0);
 });
 
+test('the receiving process rejects stale limits and ticket reviews before claiming', {timeout:60000}, async t => {
+  const {initProject,cli,requests,env} = await fixture(t);
+  await initProject();
+  await cli('link','gallery');
+  await cli('dispatch','gallery','核对说明','--accept','file:README.md exists');
+  const ticket = async () => JSON.parse(await cli('portfolio','--json')).tickets[0];
+  const before = await ticket();
+  const take = () => cli('take',before.id,'--pm-expect','0'.repeat(64));
+  env.KIANA_INTERNAL_DISPATCH_LIMITS = '1'.repeat(64);
+  await assert.rejects(take(),error => {
+    assert.match(error.stderr,/执行权限或预算已改变/);
+    assert.ok(!error.stderr.includes(env.KIANA_INTERNAL_DISPATCH_LIMITS));
+    return true;
+  });
+  delete env.KIANA_INTERNAL_DISPATCH_LIMITS;
+  await assert.rejects(take(),/changed during review/);
+  assert.deepEqual(await ticket(),before);
+  assert.equal(requests.length,0);
+});
+
 test('queue with a dependency requires separate confirmation after acceptance', {timeout:120000}, async t => {
   let prior;
   const {initProject,cli,open,requests} = await fixture(t, request => {

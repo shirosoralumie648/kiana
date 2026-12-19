@@ -370,6 +370,36 @@ fn terminal_launch_settings_are_process_only() {
 }
 
 #[test]
+fn reviewed_dispatch_limits_are_private_to_the_take_process() {
+    use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
+    use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
+
+    let spec = resolve_alias("KIANA_INTERNAL_DISPATCH_LIMITS").unwrap();
+    assert_eq!(spec.class, EnvClass::Internal);
+    assert!(spec.secret);
+    assert!(!spec.project_allowed);
+
+    for source in ConfigLayerSource::ALL {
+        let mut layers = ConfigLayers::new();
+        layers.push(ConfigLayer::new(
+            source,
+            serde_json::json!({"env": {"kiana_internal_dispatch_limits": "fake-digest"}}),
+        ));
+        let env = EffectiveEnv::from_layers(
+            &layers,
+            Some(ConfigLayerSource::User),
+            &EnvSnapshot::default(),
+        );
+        assert!(env.child_env().is_empty());
+        assert!(env.auth_overlay().is_empty());
+        assert_eq!(env.diagnostics().len(), 1);
+        let warning = &env.diagnostics()[0].message;
+        assert!(warning.contains("reserved"));
+        assert!(!warning.contains("fake-digest"));
+    }
+}
+
+#[test]
 fn settings_cannot_set_b_class() {
     use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
     use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
