@@ -11,8 +11,17 @@ import { promisify } from 'node:util';
 import { fixture } from './personal_desk_fixture.mjs';
 
 const answer = '相册编号为 73931。\n文档中保留了 <b>原文</b> 标记。';
-const marker = /73931|PRIVATE_REPO_CONTENT/;
+// The album number is a standalone token. A timestamp or opaque ID can
+// contain the same digits without carrying any text from the private reply.
+const marker = /\b73931\b|PRIVATE_REPO_CONTENT/;
 const options = {timeout:120000};
+
+test('privacy checks distinguish the album number from digits in receipt metadata', () => {
+  assert.match(answer,marker);
+  assert.match(JSON.stringify({text:'73931'}),marker);
+  assert.match('PRIVATE_REPO_CONTENT',marker);
+  assert.doesNotMatch(JSON.stringify({startedAtMs:1797690073931}),marker);
+});
 
 async function project(t, response = answer) {
   const run = await fixture(t, input => {
