@@ -135,9 +135,12 @@ jobs:
           cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/nextest-lib.log
       - name: Workspace integration tests (all 28 crates)
+        id: workspace
         run: |
           set -o pipefail
           unset NO_COLOR
+          # The library pass above writes to the same path and overlaps this run.
+          rm -f target/nextest/ci/junit.xml
           cargo nextest run --locked --tests -p kiana-core -p kiana-policy -p kiana-agent-core \
             -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-extensions -p kiana-server \
             -p kiana-session -p kiana-session-core -p kiana-memory -p kiana-lsp -p kiana-mcp \
@@ -147,6 +150,8 @@ jobs:
             -p kiana-ai -p kiana-codemode -p kiana-ext-api -p kiana-json -p kiana-resources -p kiana-telemetry \
             --profile ci --test-threads 4 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/nextest.log
+          mv target/nextest/ci/junit.xml artifacts/gates/kiana-v1/evidence/CI/nextest.xml
+          python3 -B scripts/release_ci.py metrics artifacts/gates/kiana-v1
       - name: Prune workspace test executables
         run: |
           find target/debug/deps -maxdepth 1 -type f -executable \
@@ -166,6 +171,10 @@ jobs:
             | tee artifacts/gates/kiana-v1/evidence/CI/product-e2e.log
       - name: Write a CI-bound gate record (G0)
         env:
+          WORKSPACE_PASSED: ${{ steps.workspace.outputs.passed }}
+          WORKSPACE_SKIPPED: ${{ steps.workspace.outputs.skipped }}
+          WORKSPACE_FLAKY: ${{ steps.workspace.outputs.flaky }}
+          WORKSPACE_MS: ${{ steps.workspace.outputs.duration_ms }}
           GATE_AUTHOR_CONTEXT_ID: github-actor:${{ github.actor }}@${{ github.sha }}
           GATE_REVIEWER_JSON: >-
             {"id":"github-actions-verify","context_id":${{ toJSON(format('github-actions:{0}#{1}', github.workflow, github.run_id)) }},"independent":true,"verdict":"PASS"}
@@ -195,6 +204,8 @@ jobs:
             --gate G0 --status PASS \
             --command "$VERIFY_COMMAND" \
             --exit-code 0 --failed 0 \
+            --passed "$WORKSPACE_PASSED" --skipped "$WORKSPACE_SKIPPED" \
+            --flaky "$WORKSPACE_FLAKY" --duration-ms "$WORKSPACE_MS" \
             --evidence evidence/CI/format.log \
             --evidence evidence/CI/clippy.log \
             --evidence evidence/CI/check.log \
@@ -203,14 +214,15 @@ jobs:
             --evidence evidence/CI/env-build.log \
             --evidence evidence/CI/nextest-lib.log \
             --evidence evidence/CI/nextest.log \
+            --evidence evidence/CI/nextest.xml \
             --evidence evidence/CI/seatbelt-gate.log \
             --evidence evidence/CI/product-e2e.log \
             --certification ci \
             --reviewer-json "$GATE_REVIEWER_JSON" \
             --author-context-id "$GATE_AUTHOR_CONTEXT_ID" \
-            --notes "This record covers the automated checks on the checked-out commit and tree. It makes no claim of human approval."
-      - name: Re-run the gate checker with the CI record
-        run: python3 scripts/check_gate_records.py --require-certified G0
+            --notes "Counts and duration cover the workspace nextest --tests run only. Flaky tests are included in passed. Other checks have separate logs. Automated checks do not imply human approval."
+      - name: Verify the G0 certification and recompute results as the tag workflow will
+        run: python3 -B scripts/release_ci.py evidence artifacts/gates/kiana-v1 "$GITHUB_RUN_ID"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

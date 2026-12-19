@@ -205,6 +205,69 @@ class DistributionTests(unittest.TestCase):
                 ci.missing_assets([item], expected)
 
 
+class WorkspaceReportTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.report = self.root / ci.WORKSPACE_REPORT
+        self.report.parent.mkdir(parents=True)
+        self.xml = """<testsuites tests="3" skipped="1" errors="0" failures="0" time="600.056">
+            <testsuite>
+                <testcase name="fast"/>
+                <testcase name="ignored"><skipped/></testcase>
+            </testsuite>
+            <testsuite>
+                <testcase name="retried"><flakyFailure/><flakyError/></testcase>
+            </testsuite>
+        </testsuites>"""
+        self.report.write_text(self.xml)
+
+    def test_ci_records_each_case_once_and_preserves_elapsed_milliseconds(self):
+        output = self.root / "output"
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+            ci.metrics(self.root)
+        self.assertEqual(output.read_text().splitlines(), ["passed=2", "skipped=1", "flaky=1", "duration_ms=600056"])
+
+    def test_missing_truncated_failed_or_inconsistent_results_cannot_certify(self):
+        self.report.unlink()
+        with self.assertRaises(FileNotFoundError):
+            ci.workspace_results(self.root)
+        for old, new in (
+            ("</testsuites>", ""), ('tests="3"', 'tests="4"'), ('skipped="1"', 'skipped="0"'),
+            ('errors="0"', 'errors="1"'), ('failures="0"', 'failures="1"'),
+            ("<flakyFailure/>", "<failure/>"), ("<flakyError/>", "<error/>"),
+            ("600.056", "-5"), ("600.056", "NaN"),
+        ):
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                self.report.write_text(self.xml.replace(old, new))
+                ci.workspace_results(self.root)
+        self.report.write_text('<testsuites tests="1" skipped="1" errors="0" failures="0" time="0">'
+                               '<testsuite><testcase><skipped/></testcase></testsuite></testsuites>')
+        with self.assertRaisesRegex(ValueError, "no tests ran"):
+            ci.workspace_results(self.root)
+
+    @patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO})
+    @patch.object(ci.subprocess, "run")
+    def test_tag_recomputes_the_record_from_verified_evidence(self, checker):
+        path = self.root / "gate-records/G0/run.json"
+        path.parent.mkdir(parents=True)
+        item = dict(path=ci.WORKSPACE_REPORT, sha256=checks.sha256(self.report))
+        record = dict(certification=dict(repository=REPO, run_id=13, workflow="gate-check"),
+                      evidence=[item], counts=dict(passed=2, failed=0, skipped=1, flaky=1), duration_ms=600056)
+        path.write_text(json.dumps(record))
+        ci.evidence(self.root, "13")
+        checker.assert_called_once()
+        self.assertIn("--require-certified", checker.call_args.args[0])
+        with self.assertRaisesRegex(ValueError, "selected CI run"):
+            ci.evidence(self.root, "14")
+        for changes in (dict(evidence=[]), dict(evidence=[item, item]), dict(duration_ms=0),
+                        dict(counts=dict(record["counts"], passed=3)), dict(counts=dict(record["counts"], flaky=0))):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "G0"):
+                path.write_text(json.dumps(dict(record, **changes)))
+                ci.evidence(self.root, "13")
+
+
 class PromotionTests(unittest.TestCase):
     def setUp(self):
         context = patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "GITHUB_SHA": SHA,

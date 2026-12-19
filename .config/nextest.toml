@@ -21,6 +21,12 @@ fail-fast = false
 test-threads = 8
 slow-timeout = { period = "120s", terminate-after = 2 }
 
+# G0 只统计覆盖整个工作区的那次运行。显式记录跳过项，便于区分跳过与通过。
+[profile.ci.junit]
+path = "junit.xml"
+report-skipped = "all"
+store-failure-output = false
+
 # OAuth 用例固定占用 127.0.0.1:1455（openai_*）与 127.0.0.1:53692（anthropic_oauth）；
 # cargo test 用进程内 SERIAL 互斥，但 nextest 每个测试一个进程，静态 Mutex 无法串行化。
 # 用 nextest 的全局 test-group 保证同一时刻只有一个固定端口用例在跑。

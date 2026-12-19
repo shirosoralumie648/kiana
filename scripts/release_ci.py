@@ -5,19 +5,23 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 from typing import TypeVar
 from urllib.parse import urlencode
+import xml.etree.ElementTree as ET
 
 from check_release_artifacts import read_json, sha256
 from release import require, version
 
 T = TypeVar("T")
+WORKSPACE_REPORT = "evidence/CI/nextest.xml"
 
 
 def gh(*args: str) -> str:
@@ -90,16 +94,57 @@ def gh_git_head() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 
 
+def workspace_results(root: Path) -> tuple[dict[str, int], int]:
+    """Count each case once in the full nextest run, including tests that passed on retry."""
+    try:
+        report = ET.parse(root / WORKSPACE_REPORT).getroot()
+    except ET.ParseError as error:
+        raise ValueError(f"Invalid nextest XML: {error}") from error
+    cases = report.findall("testsuite/testcase")
+    require(report.tag == "testsuites" and report.get("tests") == str(len(cases)),
+            "Incomplete nextest report")
+    require(report.get("failures") == report.get("errors") == "0", "Nextest reported failures")
+    skipped = flaky = 0
+    for case in cases:
+        outcomes = {entry.tag for entry in case}
+        require(not outcomes.intersection({"failure", "error"}), "Nextest contains a failed test")
+        if "skipped" in outcomes:
+            skipped += 1
+        elif outcomes.intersection({"flakyFailure", "flakyError"}):
+            # Multiple unsuccessful attempts still belong to one passing test.
+            flaky += 1
+    require(report.get("skipped") == str(skipped) and skipped < len(cases),
+            "Nextest skipped count is inconsistent or no tests ran")
+    elapsed = report.get("time", "")
+    require(bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", elapsed)), "Invalid nextest duration")
+    duration_ms = int(Decimal(elapsed) * 1000)
+    return dict(passed=len(cases) - skipped, failed=0, skipped=skipped, flaky=flaky), duration_ms
+
+
+def metrics(root: Path) -> None:
+    counts, duration_ms = workspace_results(root)
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        for key in ("passed", "skipped", "flaky"):
+            print(f"{key}={counts[key]}", file=output)
+        print(f"duration_ms={duration_ms}", file=output)
+
+
 def evidence(root: Path, run: str) -> None:
     """Bind the G0 record to the exact upstream run as well as its commit and tree."""
     files = list((root / "gate-records/G0").glob("*.json"))
     require(len(files) == 1, "Expected exactly one G0 record")
-    cert = read_json(files[0])["certification"]
+    record = read_json(files[0])
+    cert = record["certification"]
     require(cert["repository"] == os.environ["GITHUB_REPOSITORY"]
             and str(cert["run_id"]) == run and cert["workflow"] == "gate-check",
             "G0 record does not belong to the selected CI run")
     subprocess.run([sys.executable, "scripts/check_gate_records.py", "--require-certified", "G0",
                     "--base", root, "--records-dir", root / "gate-records"], check=True)
+    require(sum(item["path"] == WORKSPACE_REPORT for item in record["evidence"]) == 1,
+            "G0 must bind exactly one workspace nextest report")
+    counts, duration_ms = workspace_results(root)
+    require(record["counts"] == counts and record["duration_ms"] == duration_ms,
+            "G0 counts or duration disagree with nextest")
 
 
 def read_after_write(read: Callable[[], T], ready: Callable[[T], bool], message: str) -> T:
@@ -185,6 +230,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(required=True, dest="cmd")
     subs.add_parser("resolve")
+    subs.add_parser("metrics").add_argument("directory", type=Path)
     check = subs.add_parser("evidence")
     check.add_argument("directory", type=Path)
     check.add_argument("run")
@@ -194,6 +240,8 @@ def main():
     args = parser.parse_args()
     if args.cmd == "resolve":
         resolve()
+    elif args.cmd == "metrics":
+        metrics(args.directory)
     elif args.cmd == "evidence":
         evidence(args.directory, args.run)
     else:
