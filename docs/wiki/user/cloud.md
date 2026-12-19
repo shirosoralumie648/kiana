@@ -1,0 +1,29 @@
+# 账号与设备
+
+Kiana 的本机 Agent 和 Work 默认可以独立运行。使用多设备功能前，先取得你信任的 Kiana 账号服务地址。[自托管步骤](../../../cloud/README.md) 包含本地测试和部署方法。
+
+## 登录与撤销
+
+```sh
+export KIANA_API_BASE_URL=https://kiana.example.org
+kiana login --device-code --name "工作电脑"
+kiana devices list
+kiana connect --dry-run --json
+kiana connect
+```
+
+已有默认服务地址时也可以直接运行 `kiana login`。终端会给出短码和网页链接。在浏览器用 GitHub 登录，核对设备名称、系统和短码再确认。SSH 会话可在手机打开链接。短码只有效 3 分钟，只能使用一次。请拒绝任何你没有发起的配对。
+
+- `kiana devices list --json` 显示同一账号设备、在线状态、项目别名和能力上限。
+- `kiana devices revoke <ID>` 吊销该设备，断开它的连接。再次接入须重新登录。
+- `kiana devices logout` 吊销并移除本机凭据。设备离线时可用 `kiana devices logout --local` 只移除本机副本，之后从另一端吊销。
+- `kiana auth device-code` 和 `kiana login --ephemeral --device-code` 只做进程内临时配对，退出不保留账号凭据。
+- 配置模型厂商密钥仍使用 `kiana auth login --provider …`。
+
+持久凭据保存在用户 Agent 目录的 `device-session.json`，Unix 权限为 0600。请勿分享该文件或复制到其他设备。它只发往登记时的服务地址。用户临时指定另一中继、设备或令牌变量时，需要另行提供该中继的凭据。浏览器登录 8 小时后失效，持久设备需在 90 天内重新登录。离线模式不登录、不建连接。
+
+## 连接权限
+
+`kiana connect` 默认没有允许读取的项目目录。在测试目录中加上 `--allow-root . --auto-approve-readonly` 才会自动批准该目录内符合条件的只读请求。仅开放必要范围，按 Ctrl+C 结束。普通连接不会执行项目命令。通过 WebSocket 的加密信封由两个端点处理，中继仅转发密文，校验方向并拒绝在同一加密任务中传送明文结果。登录、设备状态和路由元数据由账号服务读取。
+
+账号服务不可用时仍可直接通过已配置的模型使用本机 Agent。设置新服务地址不会把旧账号下的令牌转过去。

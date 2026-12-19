@@ -1,0 +1,145 @@
+//! Routing is bound once per account and task. Only the two admitted peers
+//! can send follow-ups. This record deliberately contains no payload text.
+use crate::domain::{safe_label, valid_id};
+use kiana_protocol::mesh_sync::relay::{
+    MeshTaskDispatch, MeshWireFrame as Frame,
+    work::{WorkDispatch, WorkMessage},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Route {
+    pub from: String,
+    pub to: String,
+    pub expires: u64,
+    pub encrypted: bool,
+    pub work: bool,
+    pub finished: bool,
+}
+
+impl Route {
+    pub fn start(sender: &str, task: &MeshTaskDispatch, now: u64) -> Option<Self> {
+        if !safe_label(&task.task_id, 128)
+            || !valid_id(&task.device_id)
+            || task.device_id == sender
+            || task.expires_at <= now
+            || task.expires_at > now + 7 * 86_400_000
+            || !task.required_capabilities.contains(&task.capability)
+            || task.required_capabilities.len() > 4
+            || task.summary.len() > 2048
+        {
+            return None;
+        }
+        let (encrypted, work) = match (&task.payload, &task.envelope) {
+            (None, Some(envelope)) if envelope.validate().is_ok() => (true, false),
+            (Some(payload), None) => (
+                false,
+                serde_json::from_value::<WorkDispatch>(serde_json::Value::Object(payload.clone()))
+                    .is_ok(),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            from: sender.to_owned(),
+            to: task.device_id.clone(),
+            expires: task.expires_at,
+            encrypted,
+            work,
+            finished: false,
+        })
+    }
+
+    pub fn destination(&self, sender: &str, frame: &Frame) -> Option<&str> {
+        let outbound = self.from == sender;
+        if !outbound && self.to != sender {
+            return None;
+        }
+        let allowed = match frame {
+            Frame::TaskCancel { .. } => outbound,
+            Frame::E2eeCiphertext { envelope, .. } => self.encrypted && envelope.validate().is_ok(),
+            Frame::TaskResult {
+                output,
+                error_message,
+                ..
+            } => !outbound && (!self.encrypted || output.is_none() && error_message.is_none()),
+            Frame::StreamChunk { content, .. } if !self.encrypted => {
+                match WorkMessage::parse(content) {
+                    Ok(WorkMessage::TaskAck {}) => false,
+                    Ok(WorkMessage::ApprovalDecision { .. }) => outbound && self.work,
+                    Ok(_) => !outbound && self.work,
+                    Err(_) => !outbound && !self.work,
+                }
+            }
+            Frame::StepUpChallenge {
+                approval_device_id, ..
+            } => !outbound && *approval_device_id == self.from,
+            Frame::StepUpDecision {
+                approval_device_id, ..
+            } => outbound && *approval_device_id == self.from,
+            _ => false,
+        };
+        allowed.then_some(if outbound { &self.to } else { &self.from })
+    }
+}
+
+pub fn task_id(frame: &Frame) -> Option<&str> {
+    match frame {
+        Frame::TaskCancel { task_id }
+        | Frame::StreamChunk { task_id, .. }
+        | Frame::E2eeCiphertext { task_id, .. }
+        | Frame::TaskResult { task_id, .. }
+        | Frame::StepUpChallenge { task_id, .. }
+        | Frame::StepUpDecision { task_id, .. } => safe_label(task_id, 128).then_some(task_id),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_protocol::mesh_sync::relay::{MeshCapability, MeshOperation, MeshTaskStatus};
+
+    fn task() -> MeshTaskDispatch {
+        MeshTaskDispatch {
+            task_id: "ticket1".into(),
+            device_id: uuid::Uuid::new_v4().to_string(),
+            expires_at: 10_000,
+            ephemeral: false,
+            capability: MeshCapability::Filesystem,
+            required_capabilities: vec![MeshCapability::Filesystem],
+            operation: MeshOperation::Read,
+            summary: "inspect".into(),
+            payload: Some(Default::default()),
+            envelope: None,
+        }
+    }
+
+    #[test]
+    fn only_the_assigned_device_can_return_results() {
+        let task = task();
+        assert!(Route::start(&task.device_id, &task, 1).is_none());
+        assert!(Route::start("A", &task, 10_000).is_none());
+        let mut route = Route::start("A", &task, 1).unwrap();
+        let result = Frame::TaskResult {
+            task_id: task.task_id,
+            status: MeshTaskStatus::Completed,
+            output: Some(true.into()),
+            error_message: None,
+        };
+        assert_eq!(task_id(&result), Some("ticket1"));
+        assert_eq!(route.destination(&route.to, &result), Some("A"));
+        assert!(route.destination("A", &result).is_none());
+        assert!(route.destination("C", &result).is_none());
+        route.encrypted = true;
+        assert!(route.destination(&route.to, &result).is_none());
+    }
+
+    #[test]
+    fn clients_cannot_forge_receipt_acknowledgments() {
+        let mut route = Route::start("pm", &task(), 1).unwrap();
+        route.work = true;
+        let ack = WorkMessage::TaskAck {}.frame("ticket1").unwrap();
+        assert!(route.destination("pm", &ack).is_none());
+        assert!(route.destination(&route.to, &ack).is_none());
+    }
+}

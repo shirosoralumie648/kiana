@@ -1,0 +1,42 @@
+[package]
+name = "kiana-cloud"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Keep Worker-only macros and JS bindings out of native CLI builds. The two
+# protocol crates are the same path dependencies used by the CLI.
+[workspace]
+resolver = "3"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kiana-json = { path = "../crates/kiana-json" }
+kiana-protocol = { path = "../crates/kiana-protocol" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+base64 = "=0.22.1"
+sha2 = "=0.11.1"
+uuid = { version = "=1.29.0", features = ["v4", "js"] }
+getrandom = { version = "=0.4.3", features = ["wasm_js"] }
+url = "=2.5.9"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = { version = "=0.8.7", features = ["d1"] }
+kiana-telemetry = { path = "../crates/kiana-telemetry" }
+wasm-bindgen = "=0.2.129"
+js-sys = "=0.3.106"
+web-sys = "=0.3.106"
+wasm-bindgen-futures = "=0.4.79"
+futures = "=0.3.34"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

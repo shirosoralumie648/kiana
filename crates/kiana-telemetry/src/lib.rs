@@ -82,6 +82,7 @@ pub mod names;
 pub mod noop;
 pub mod otel;
 pub mod privacy_pipelines;
+pub mod product_events;
 pub mod render;
 pub mod store_conformance;
 pub mod testing;

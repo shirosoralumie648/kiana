@@ -1,0 +1,177 @@
+//! Bounded input and fail-closed errors for the public HTTP surface.
+//! A D1, upstream or object-store error can contain account data. It never
+//! becomes a public error body or an event log.
+use futures::StreamExt;
+use kiana_json::js_object::stringify;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use url::Url;
+use worker::{Env, Request, Response};
+
+use crate::domain::loopback;
+
+pub type Api<T = Response> = Result<T, Fault>;
+#[derive(Debug, Clone, Copy)]
+pub struct Fault(pub u16, pub &'static str);
+
+impl From<worker::Error> for Fault {
+    fn from(_: worker::Error) -> Self {
+        Fault(503, "service_unavailable")
+    }
+}
+
+impl From<serde_json::Error> for Fault {
+    fn from(_: serde_json::Error) -> Self {
+        INVALID
+    }
+}
+
+pub const INVALID: Fault = Fault(400, "invalid_request");
+pub const UNAUTHORIZED: Fault = Fault(401, "login_required");
+pub const DENIED: Fault = Fault(403, "forbidden");
+pub const NOT_FOUND: Fault = Fault(404, "not_found");
+pub const EXPIRED: Fault = Fault(410, "expired_or_already_used");
+pub const LIMIT: Fault = Fault(429, "rate_limited");
+
+pub fn now() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+pub fn value(env: &Env, key: &str) -> Option<String> {
+    env.var(key)
+        .ok()
+        .map(|v| v.to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn public_origin(req: &Request, env: &Env) -> Api<String> {
+    let url = req.url()?;
+    let origin = url.origin().ascii_serialization();
+    match value(env, "PUBLIC_ORIGIN") {
+        Some(trusted)
+            if trusted.trim_end_matches('/') == origin
+                && (url.scheme() == "https" || loopback(&url)) =>
+        {
+            Ok(origin)
+        }
+        None if loopback(&url) => Ok(origin),
+        _ => Err(Fault(403, "unrecognized_origin")),
+    }
+}
+
+pub fn is_same_origin(req: &Request, origin: &str) -> Api<bool> {
+    Ok(req.headers().get("Origin")?.as_deref() == Some(origin)
+        && req
+            .headers()
+            .get("Sec-Fetch-Site")?
+            .is_none_or(|s| s == "same-origin"))
+}
+
+pub fn cookie(req: &Request, name: &str) -> Api<Option<String>> {
+    let header = req.headers().get("Cookie")?.unwrap_or_default();
+    Ok(header
+        .split(';')
+        .filter_map(|part| part.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, v)| v.to_owned()))
+}
+
+pub fn set_cookie(
+    response: &mut Response,
+    origin: &str,
+    key: &str,
+    value: &str,
+    ttl: u64,
+) -> Api<()> {
+    let secure = if origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    response.headers_mut().append(
+        "Set-Cookie",
+        &format!("{key}={value}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Lax{secure}"),
+    )?;
+    Ok(())
+}
+
+pub fn redirect(location: &str) -> Api {
+    // Build an owned response so that callers can add their session cookie.
+    let mut response = Response::empty()?.with_status(303);
+    response.headers_mut().set("Location", location)?;
+    Ok(response)
+}
+
+pub fn json(body: Value) -> Api {
+    let mut response = Response::ok(stringify(&body))?;
+    response
+        .headers_mut()
+        .set("Content-Type", "application/json; charset=utf-8")?;
+    Ok(response)
+}
+
+pub fn finish(result: Api) -> worker::Result<Response> {
+    let mut response = match result {
+        Ok(r) => r,
+        Err(Fault(status, code)) => {
+            let mut r = json(json!({"error":code}))
+                .map_err(|_| worker::Error::RustError("response failure".into()))?
+                .with_status(status);
+            if status == 429 {
+                r.headers_mut().set("Retry-After", "2")?;
+            }
+            r
+        }
+    };
+    if response.status_code() != 101 {
+        let headers = response.headers_mut();
+        headers.set("Cache-Control", "no-store")?;
+        headers.set("Referrer-Policy", "no-referrer")?;
+        headers.set("X-Content-Type-Options", "nosniff")?;
+        headers.set("X-Frame-Options", "DENY")?;
+        headers.set(
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        )?;
+    }
+    Ok(response)
+}
+
+pub async fn bytes(req: &mut Request, max: usize) -> Api<Vec<u8>> {
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|n| n > max as u64)
+    {
+        return Err(Fault(413, "payload_too_large"));
+    }
+    let mut body = Vec::new();
+    let mut stream = req.stream().map_err(|_| INVALID)?;
+    while let Some(part) = stream.next().await {
+        let part = part.map_err(|_| INVALID)?;
+        if body.len().saturating_add(part.len()) > max {
+            return Err(Fault(413, "payload_too_large"));
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
+}
+
+pub async fn body<T: DeserializeOwned>(req: &mut Request, max: usize) -> Api<T> {
+    if !req.headers().get("Content-Type")?.is_some_and(|s| {
+        s.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    }) {
+        return Err(Fault(415, "json_required"));
+    }
+    Ok(serde_json::from_slice(&bytes(req, max).await?)?)
+}
+
+pub fn query(url: &Url, key: &str) -> Option<String> {
+    url.query_pairs()
+        .find_map(|(k, v)| (k == key).then(|| v.into_owned()))
+}

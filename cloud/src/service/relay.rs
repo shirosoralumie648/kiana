@@ -1,0 +1,311 @@
+//! One Durable Object per account. The public Worker replaces all caller
+//! headers with a verified principal before making this internal request.
+use crate::domain::{digest, valid_id};
+use crate::route::{Route, task_id};
+use kiana_protocol::mesh_sync::relay::{
+    MeshWireFrame as Frame, decode_mesh_frame, encode_mesh_frame, work::WorkMessage,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use worker::{
+    DurableObject, Env, Method, Request, RequestInit, Response, State, WebSocket,
+    WebSocketIncomingMessage, WebSocketPair, durable_object,
+};
+
+use super::auth::Principal;
+use super::http::*;
+
+pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<String>) -> Api {
+    let stub = env
+        .durable_object("ACCOUNTS")?
+        .get_by_name(&user.account_id)?;
+    let mut init = RequestInit::new();
+    if let Some(body) = body {
+        init.with_method(Method::Post).with_body(Some(body.into()));
+    }
+    let mut req = Request::new_with_init(&format!("https://account.internal{path}"), &init)?;
+    let headers = req.headers_mut()?;
+    headers.set("X-Kiana-Account", &user.account_id)?;
+    headers.set("X-Kiana-Expires", &user.expires_at.to_string())?;
+    if let Some(id) = &user.device_id {
+        headers.set("X-Kiana-Device", id)?;
+    }
+    if path == "/relay" {
+        headers.set("Upgrade", "websocket")?;
+    }
+    Ok(stub.fetch_with_request(req).await?)
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Identity {
+    device: String,
+    expires: u64,
+}
+
+#[durable_object]
+pub struct Account {
+    state: State,
+    env: Env,
+}
+
+impl DurableObject for Account {
+    fn new(state: State, env: Env) -> Self {
+        Self { state, env }
+    }
+
+    async fn fetch(&self, req: Request) -> worker::Result<Response> {
+        finish(self.route(req).await)
+    }
+
+    async fn websocket_message(
+        &self,
+        ws: WebSocket,
+        incoming: WebSocketIncomingMessage,
+    ) -> worker::Result<()> {
+        let result = match incoming {
+            WebSocketIncomingMessage::String(text) => self.receive(&ws, &text).await,
+            _ => Err(INVALID),
+        };
+        if let Err(Fault(status, code)) = result {
+            if matches!(status, 401 | 403) {
+                let _ = ws.close(Some(4003), Some("authorization expired"));
+            } else {
+                let _ = send(
+                    &ws,
+                    &Frame::ControlError {
+                        code: code.into(),
+                        message: "Unable to route frame".into(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        _code: usize,
+        _reason: String,
+        _clean: bool,
+    ) -> worker::Result<()> {
+        let _ = ws.close(Some(1000), Some("closed"));
+        Ok(())
+    }
+
+    async fn websocket_error(&self, ws: WebSocket, _error: worker::Error) -> worker::Result<()> {
+        let _ = ws.close(Some(1011), Some("connection error"));
+        Ok(())
+    }
+
+    async fn alarm(&self) -> worker::Result<Response> {
+        self.sweep().await?;
+        Response::empty()
+    }
+}
+
+fn send(ws: &WebSocket, frame: &Frame) -> Api<()> {
+    let text = encode_mesh_frame(frame).map_err(|_| INVALID)?;
+    ws.send_with_str(&text)
+        .map_err(|_| Fault(409, "device_offline"))
+}
+
+fn identity(ws: &WebSocket) -> Option<Identity> {
+    let peer = ws.deserialize_attachment::<Identity>().ok().flatten()?;
+    (peer.expires > now() && ws.as_ref().ready_state() == 1).then_some(peer)
+}
+
+impl Account {
+    fn online(&self) -> Vec<String> {
+        self.state
+            .get_websockets()
+            .iter()
+            .filter_map(identity)
+            .map(|i| i.device)
+            .collect()
+    }
+
+    fn socket(&self, id: &str) -> Api<WebSocket> {
+        self.state
+            .get_websockets_with_tag(id)
+            .into_iter()
+            .find(|ws| identity(ws).is_some_and(|peer| peer.device == id))
+            .ok_or(Fault(409, "device_offline"))
+    }
+
+    async fn route(&self, req: Request) -> Api {
+        let account = req
+            .headers()
+            .get("X-Kiana-Account")?
+            .filter(|id| valid_id(id))
+            .ok_or(DENIED)?;
+        let expires = req
+            .headers()
+            .get("X-Kiana-Expires")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > now())
+            .ok_or(UNAUTHORIZED)?;
+        let path = req.path();
+        match path.as_str() {
+            "/online" => json(json!(self.online())),
+            "/relay" => {
+                let device = req
+                    .headers()
+                    .get("X-Kiana-Device")?
+                    .filter(|id| valid_id(id))
+                    .ok_or(DENIED)?;
+                self.accept(&account, Identity { device, expires }).await
+            }
+            path if path.starts_with("/revoke/") => {
+                let id = path.trim_start_matches("/revoke/");
+                if !valid_id(id) {
+                    return Err(INVALID);
+                }
+                self.state
+                    .storage()
+                    .put(&format!("revoked/{id}"), true)
+                    .await?;
+                for ws in self.state.get_websockets_with_tag(id) {
+                    let _ = ws.close(Some(4003), Some("revoked"));
+                }
+                Ok(Response::empty()?.with_status(204))
+            }
+            _ => Err(NOT_FOUND),
+        }
+    }
+
+    async fn accept(&self, account: &str, peer: Identity) -> Api {
+        let id = &peer.device;
+        // Re-check at the object boundary in case a revoke raced the upgrade.
+        let db = self.env.d1("DB")?;
+        let active:Option<serde_json::Value>=super::db::one(&db,
+            "SELECT 1 AS active FROM devices WHERE account_id=? AND id=? AND revoked_at IS NULL AND expires_at>?",
+            &[account.into(),id.as_str().into(),super::db::ms(now())]).await?;
+        if active.is_none() || self.revoked(id).await? {
+            return Err(UNAUTHORIZED);
+        }
+        for ws in self.state.get_websockets_with_tag(id) {
+            let _ = ws.close(Some(4001), Some("replaced"));
+        }
+        let pair = WebSocketPair::new()?;
+        self.state.accept_websocket_with_tags(&pair.server, &[id]);
+        pair.server.serialize_attachment(&peer)?;
+        send(
+            &pair.server,
+            &Frame::DeviceHello {
+                device_id: id.clone(),
+                heartbeat_interval_ms: 15_000,
+                expires_at: peer.expires,
+            },
+        )?;
+        self.schedule().await?;
+        Ok(Response::from_websocket(pair.client)?)
+    }
+
+    async fn revoked(&self, id: &str) -> worker::Result<bool> {
+        Ok(self
+            .state
+            .storage()
+            .get::<bool>(&format!("revoked/{id}"))
+            .await?
+            .unwrap_or(false))
+    }
+
+    async fn receive(&self, ws: &WebSocket, text: &str) -> Api<()> {
+        let peer = identity(ws).ok_or(UNAUTHORIZED)?;
+        let id = &peer.device;
+        if self.revoked(id).await? {
+            return Err(UNAUTHORIZED);
+        }
+        let frame = decode_mesh_frame(text).map_err(|_| INVALID)?;
+        match &frame {
+            Frame::Heartbeat => return send(ws, &Frame::HeartbeatAck { at: now() }),
+            Frame::TaskDispatch(task) => {
+                let route = Route::start(id, task, now()).ok_or(INVALID)?;
+                let key = format!("route/{}", digest(&task.task_id));
+                let storage = self.state.storage();
+                if storage.get::<Route>(&key).await?.is_some() {
+                    return Err(Fault(409, "task_exists"));
+                }
+                let target = self.socket(&route.to)?;
+                storage.put(&key, &route).await?;
+                self.schedule().await?;
+                return send(&target, &frame);
+            }
+            _ => {}
+        }
+        let task = task_id(&frame).ok_or(INVALID)?;
+        let key = format!("route/{}", digest(task));
+        let storage = self.state.storage();
+        let mut route = storage.get::<Route>(&key).await?.ok_or(NOT_FOUND)?;
+        let recipient = route
+            .destination(id, &frame)
+            .ok_or(Fault(409, "invalid_direction"))?;
+        let terminal = matches!(frame, Frame::TaskResult { .. });
+        if route.finished {
+            if terminal && route.work {
+                return Self::ack(ws, task);
+            }
+            return Err(EXPIRED);
+        }
+        if route.expires <= now() {
+            return Err(EXPIRED);
+        }
+        let target = self.socket(recipient)?;
+        send(&target, &frame)?;
+        if terminal {
+            route.finished = true;
+            storage.put(&key, &route).await?;
+            if route.work {
+                Self::ack(ws, task)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ack(ws: &WebSocket, task: &str) -> Api<()> {
+        send(
+            ws,
+            &WorkMessage::TaskAck {}.frame(task).map_err(|_| INVALID)?,
+        )
+    }
+
+    async fn schedule(&self) -> worker::Result<()> {
+        let storage = self.state.storage();
+        if storage.get_alarm().await?.is_none() {
+            storage.set_alarm(60_000_i64).await?;
+        }
+        Ok(())
+    }
+
+    async fn sweep(&self) -> worker::Result<()> {
+        for socket in self.state.get_websockets() {
+            if identity(&socket).is_none() {
+                let _ = socket.close(Some(4003), Some("expired"));
+            }
+        }
+        let storage = self.state.storage();
+        let entries = storage
+            .list_with_options(worker::ListOptions::new().prefix("route/"))
+            .await?;
+        let mut alive = false;
+        for key in entries
+            .keys()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_string())
+        {
+            if let Some(route) = storage.get::<Route>(&key).await? {
+                if route.expires <= now() {
+                    storage.delete(&key).await?;
+                } else {
+                    alive = true;
+                }
+            }
+        }
+        if alive || !self.online().is_empty() {
+            storage.set_alarm(60_000_i64).await?;
+        }
+        Ok(())
+    }
+}

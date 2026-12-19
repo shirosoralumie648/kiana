@@ -745,6 +745,8 @@ kiana config rollback --scope user --to 1
 
 ### `kiana connect`
 
+首次使用可运行 `kiana login --device-code` 登记设备。已登录时默认使用登记时的中继和身份，详见[账号与设备](cloud.md)。
+
 校验或建立出站 Worker Mesh 中继连接（显式 `ws://127.0.0.1` 与 `ws://localhost` 仅用于本地调试）：
 
 ```text

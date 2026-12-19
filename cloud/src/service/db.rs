@@ -1,0 +1,64 @@
+//! Parameterized D1 operations. Keep authentication decisions in conditional
+//! statements so two Worker isolates cannot claim the same grant.
+use serde::de::DeserializeOwned;
+use wasm_bindgen::JsValue;
+use worker::{D1Database, D1PreparedStatement};
+
+use super::http::{Api, LIMIT, now};
+
+pub fn ms(value: u64) -> JsValue {
+    JsValue::from_f64(value as f64)
+}
+
+pub fn stmt(db: &D1Database, sql: &str, bind: &[JsValue]) -> Api<D1PreparedStatement> {
+    Ok(db.prepare(sql).bind(bind)?)
+}
+
+pub async fn one<T: DeserializeOwned>(
+    db: &D1Database,
+    sql: &str,
+    args: &[JsValue],
+) -> Api<Option<T>> {
+    Ok(stmt(db, sql, args)?.first(None).await?)
+}
+
+pub async fn run(db: &D1Database, sql: &str, args: &[JsValue]) -> Api<usize> {
+    Ok(stmt(db, sql, args)?
+        .run()
+        .await?
+        .meta()?
+        .and_then(|m| m.changes)
+        .unwrap_or(0))
+}
+
+/// A one-minute limit shared by deployments on this database. Use the
+/// authenticated account for pairing checks. Never put an IP in telemetry.
+pub async fn rate(db: &D1Database, group: &str, limit: u32) -> Api<()> {
+    let minute = now() / 60_000;
+    let bucket = format!("{group}/{minute}");
+    let count = run(
+        db,
+        "INSERT INTO requests (bucket,n,expires_at) VALUES (?,1,?)
+        ON CONFLICT(bucket) DO UPDATE SET n=n+1 WHERE n<?",
+        &[bucket.into(), ms((minute + 1) * 60_000), limit.into()],
+    )
+    .await?;
+    if count != 1 {
+        return Err(LIMIT);
+    }
+    Ok(())
+}
+
+pub async fn prune(db: &D1Database) -> Api<()> {
+    let expiry = ms(now());
+    let mut queries = Vec::new();
+    for table in ["pairing", "oauth_flows", "requests", "browser_sessions"] {
+        queries.push(stmt(
+            db,
+            &format!("DELETE FROM {table} WHERE expires_at <= ?"),
+            std::slice::from_ref(&expiry),
+        )?);
+    }
+    db.batch(queries).await?;
+    Ok(())
+}

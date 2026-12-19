@@ -1,0 +1,16 @@
+{
+  "name": "kiana-cloud",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "build": "wrangler deploy --dry-run",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.2",
+    "wrangler": "4.176.0",
+    "ws": "8.23.4"
+  }
+}
