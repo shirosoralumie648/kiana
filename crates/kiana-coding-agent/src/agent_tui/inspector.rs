@@ -23,6 +23,36 @@ impl Ui {
         (ink, settings::label(mode))
     }
 
+    pub(super) fn environment_source(&self) -> Option<String> {
+        use kiana_config::models::composer::AuthStatusSource;
+        let model = self.session.model()?;
+        let status = self
+            .session
+            .model_runtime()
+            .get_provider_auth_status(&model.provider);
+        if status.source != Some(AuthStatusSource::Environment) {
+            return None;
+        }
+        let label = match status.label.as_deref() {
+            Some("AWS access keys") => Some("AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY".into()),
+            Some("ECS task role") => Some(
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI / AWS_CONTAINER_CREDENTIALS_FULL_URI"
+                    .into(),
+            ),
+            Some("web identity token") => Some("AWS_WEB_IDENTITY_TOKEN_FILE".into()),
+            _ => status.label,
+        }
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 100
+                && v.chars().all(|c| {
+                    c.is_ascii_uppercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '_' | ',' | ' ' | '/')
+                })
+        });
+        label.map(|name| format!("{} 来自环境变量 {name}", model.provider))
+    }
     pub(super) fn session_summary(&self) -> String {
         let stats = self.session.get_session_stats();
         let settings = self.session.settings_manager();
@@ -51,6 +81,7 @@ impl Ui {
         if let Some(path) = stats.session_file {
             lines.push(format!("会话文件   {path}"));
         }
+        lines.extend(self.environment_source());
         lines.extend(self.feed.extension_lines());
         lines.join("\n")
     }

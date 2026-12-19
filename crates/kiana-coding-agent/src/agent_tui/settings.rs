@@ -161,7 +161,11 @@ impl Ui {
             if kind == Picker::Permissions {
                 self.choose_permission(&id).await?;
             } else {
-                self.apply_model(&id).await?;
+                if id == upstream::ADD {
+                    self.add_upstream()?;
+                } else {
+                    self.apply_model(&id).await?;
+                }
             }
         } else {
             if is("down") || is("up") {
@@ -264,6 +268,9 @@ impl Ui {
     pub(super) async fn model(&mut self, key: &str) -> Result<(), String> {
         self.idle()?;
         let (action, arg) = key.split_once(' ').unwrap_or((key, ""));
+        if action == "add" && !self.work {
+            return self.add_upstream();
+        }
         if action == "info" {
             self.feed
                 .note(false, model_catalog::details(&self.session, arg.trim())?);

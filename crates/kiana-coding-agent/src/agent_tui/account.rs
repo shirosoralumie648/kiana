@@ -10,8 +10,17 @@ use kiana_config::trust::project_trust::save_project_trust_prompt_result;
 #[derive(Default)]
 pub(super) struct Account {
     provider: String,
-    key: Option<SecretString>,
+    pub(super) key: Option<SecretString>,
     directory: String,
+    validation: Option<tokio::task::JoinHandle<Result<SecretString, String>>>,
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        if let Some(task) = self.validation.take() {
+            task.abort()
+        }
+    }
 }
 
 impl Account {
@@ -47,7 +56,7 @@ impl Account {
 }
 
 impl Ui {
-    fn local_settings(&self) -> Result<kiana_config::settings::SettingsManager, String> {
+    pub(super) fn local_settings(&self) -> Result<kiana_config::settings::SettingsManager, String> {
         self.idle()?;
         let manager = self.session.settings_manager();
         if manager.load_policy().read_only || manager.load_policy().skip_user_project_local {
@@ -193,13 +202,30 @@ impl Ui {
         Ok(())
     }
 
-    pub(super) async fn key_input(&mut self, key: &str) -> Result<(), String> {
+    pub(super) fn key_input(&mut self, key: &str) -> Result<(), String> {
         if matches_key(key, "escape") || matches_key(key, "ctrl+c") {
             self.close_picker();
             return Ok(());
         }
+        if self.account.validation.is_some() {
+            self.notice = "正在校验密钥…   Esc 取消".into();
+            return Ok(());
+        }
         if matches_key(key, "enter") {
-            return self.save_provider().await;
+            self.local_settings()?;
+            let secret = self.account.key.take().ok_or("请粘贴 API 密钥。")?;
+            let name = self.account.provider.clone();
+            let runtime = self.session.model_runtime().clone();
+            self.query = Editor::default();
+            self.notice = "正在校验密钥…   Esc 取消".into();
+            self.account.validation = Some(tokio::spawn(async move {
+                runtime
+                    .verify_provider_key(&name, &secret)
+                    .await
+                    .map_err(model_catalog::probe_error)?;
+                Ok(secret)
+            }));
+            return Ok(());
         }
         let result = self.account.update_key(key);
         self.query = Editor::new(if self.account.key.is_some() {
@@ -210,33 +236,28 @@ impl Ui {
         result
     }
 
-    async fn save_provider(&mut self) -> Result<(), String> {
+    pub(super) async fn poll_login(&mut self) -> bool {
+        if !self
+            .account
+            .validation
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            return false;
+        }
+        let validation = self.account.validation.take().unwrap().await;
+        self.notice = match validation {
+            Ok(Ok(secret)) => self.save_provider(secret).await.err().unwrap_or_default(),
+            Ok(Err(error)) => format!("{error} 未保存密钥。"),
+            Err(_) => "校验密钥已中断。".into(),
+        };
+        true
+    }
+
+    async fn save_provider(&mut self, secret: SecretString) -> Result<(), String> {
         let settings = self.local_settings()?;
         let name = self.account.provider.clone();
-        let secret = self.account.key.take().ok_or("请粘贴 API 密钥。")?;
-        self.query = Editor::default();
-        let credentials = InvocationCredentialStore::open(&settings, false)
-            .await
-            .map_err(|_| "无法打开凭据存储。")?
-            .store();
-        let copy = secret.clone();
-        let saved = credentials
-            .modify(
-                &name,
-                Box::new(move |old| {
-                    old.into_iter().for_each(clear_credential);
-                    Box::pin(async move {
-                        Ok(Some(Credential::ApiKey(ApiKeyCredential {
-                            key: Some(copy.into_inner()),
-                            ..Default::default()
-                        })))
-                    })
-                }),
-                AuthOperationOptions::default(),
-            )
-            .await
-            .map_err(|_| "无法保存密钥。")?;
-        saved.into_iter().for_each(clear_credential);
+        store_key(&settings, &name, secret.clone()).await?;
         self.close_picker();
         self.session
             .model_runtime()
@@ -271,4 +292,33 @@ impl Ui {
         );
         Ok(())
     }
+}
+
+pub(super) async fn store_key(
+    settings: &kiana_config::settings::SettingsManager,
+    name: &str,
+    copy: SecretString,
+) -> Result<(), String> {
+    let credentials = InvocationCredentialStore::open(settings, false)
+        .await
+        .map_err(|_| "无法打开凭据存储。")?
+        .store();
+    let saved = credentials
+        .modify(
+            name,
+            Box::new(move |old| {
+                old.into_iter().for_each(clear_credential);
+                Box::pin(async move {
+                    Ok(Some(Credential::ApiKey(ApiKeyCredential {
+                        key: Some(copy.into_inner()),
+                        ..Default::default()
+                    })))
+                })
+            }),
+            AuthOperationOptions::default(),
+        )
+        .await
+        .map_err(|_| "无法保存密钥。")?;
+    saved.into_iter().for_each(clear_credential);
+    Ok(())
 }

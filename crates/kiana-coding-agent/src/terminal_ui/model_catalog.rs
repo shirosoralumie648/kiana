@@ -26,6 +26,27 @@ impl Drop for Refresh {
     }
 }
 
+/// Keep HTTP bodies and full endpoint URLs out of terminal diagnostics.
+pub(crate) fn probe_error(error: kiana_config::models::remote_catalog::DiscoveryError) -> String {
+    use kiana_config::models::remote_catalog::DiscoveryError::*;
+    match error {
+        Status(401 | 403) | Auth => {
+            "密钥无效或没有权限（401/403），请检查密钥和模型列表权限。".into()
+        }
+        Status(404) => "找不到模型列表（404），请核对服务地址和协议。".into(),
+        Status(429) => "上游暂时限流（429），请稍后重试。".into(),
+        Status(code) => format!("上游返回 HTTP {code}，请检查服务状态。"),
+        Endpoint => {
+            "请检查服务地址。不要包含账号、查询参数或密钥，非本机密钥连接请用 HTTPS。".into()
+        }
+        Timeout => "连接上游超时，请检查网络和服务状态。".into(),
+        Offline => "离线模式无法验证密钥或请求模型列表，请联网后重试。".into(),
+        Connect => "无法连接上游，请检查地址、网络和证书。".into(),
+        InvalidCatalog => "上游没有返回有效的模型列表，请核对协议。".into(),
+        _ => "无法读取模型列表，请核对渠道配置。".into(),
+    }
+}
+
 impl Refresh {
     pub(crate) fn start(
         &mut self,

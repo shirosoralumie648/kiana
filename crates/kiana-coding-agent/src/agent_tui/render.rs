@@ -127,9 +127,12 @@ impl Ui {
         if no_model && h >= 11 {
             out.push(String::new());
             out.push(center(
-                &t.ink(Hint, "在终端运行 kiana auth login --provider 渠道名"),
+                &t.ink(Hint, "用 /model 添加上游，或用 /login 配置已有渠道"),
                 w,
             ));
+        }
+        if let Some(source) = self.environment_source() {
+            out.push(center(&t.ink(Hint, &source), w));
         }
         let start = h.saturating_sub(out.len()) / 2;
         hits.place(0, start, controls);
@@ -353,6 +356,9 @@ impl Ui {
         let pending = self.dialogs.len();
         if let Some(req) = self.dialogs.front_mut() {
             return req.render_into(t, cols, rows, pending, &mut self.hits);
+        }
+        if let Some(wizard) = &self.upstream {
+            return wizard.frame(t, cols, rows, &mut self.hits);
         }
         if let Some(draft) = self.init.as_mut() {
             return draft.frame(t, cols, rows, &self.notice, &mut self.hits);

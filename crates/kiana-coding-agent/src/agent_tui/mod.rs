@@ -22,6 +22,7 @@ mod rewind;
 mod selection;
 mod sessions;
 mod settings;
+mod upstream;
 
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 use crate::terminal_ui::events::{Events, content};
@@ -67,6 +68,7 @@ pub(crate) enum Exit {
 }
 
 struct Ui {
+    upstream: Option<upstream::Wizard>,
     hits: Hits<Target>,
     session: AgentSession,
     sessions: sessions::Sessions,
@@ -128,6 +130,7 @@ impl Ui {
             work: opts.work,
             local_project: opts.local_project,
             init: None,
+            upstream: None,
             diff: None,
             theme: Theme::detect(),
             events,
@@ -187,6 +190,26 @@ impl Ui {
         for update in updates {
             ui.feed.extension_update(&update);
         }
+        if !ui.work
+            && ui.draft.text.is_empty()
+            && ui.feed.empty()
+            && readonly_commands::selected_model_id(&ui.session).is_none()
+            && ui
+                .session
+                .model_runtime()
+                .get_available_snapshot()
+                .is_empty()
+            && !kiana_core::config::is_offline_mode_enabled()
+            && !ui.session.settings_manager().load_policy().read_only
+            && !ui
+                .session
+                .settings_manager()
+                .load_policy()
+                .skip_user_project_local
+            && let Err(reason) = ui.add_upstream()
+        {
+            ui.notice = reason;
+        }
         Ok(ui)
     }
 
@@ -195,6 +218,7 @@ impl Ui {
             || !self.dialogs.is_empty()
             || self.picker.is_some()
             || self.plan_editor.is_some()
+            || self.upstream.is_some()
             || self.init.is_some()
             || self.diff.is_some()
     }
@@ -311,6 +335,15 @@ impl Ui {
                     self.context_percent.take();
                 }
                 self.feed.update(method, &msg["params"]);
+                if method == "turn/completed"
+                    && msg["params"]["turn"]["status"] == "failed"
+                    && let Some(label) = self.environment_source()
+                {
+                    self.feed.note(
+                        true,
+                        format!("{label}。请检查环境配置，或用 /model 切换渠道。"),
+                    );
+                }
             }
         }
         Ok(())
@@ -368,8 +401,12 @@ impl Ui {
         dirty |= self.poll_approval().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
         dirty |= self.poll_catalog().await;
+        dirty |= self.poll_login().await;
         dirty |= self.poll_sessions().await;
         dirty |= self.poll_paths().await;
+        if let Some(wizard) = &mut self.upstream {
+            dirty |= wizard.poll().await;
+        }
         if let Some(draft) = &mut self.init {
             dirty |= draft.poll().await;
         }

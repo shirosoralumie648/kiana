@@ -16,6 +16,8 @@ use thiserror::Error;
 use url::Url;
 
 mod identity;
+mod inspect;
+pub use inspect::{OfferedModel, UpstreamListing, inspect_upstream};
 mod metadata;
 use identity::discovery_headers;
 pub use metadata::CatalogMetadata;
@@ -185,6 +187,33 @@ impl GatewayCatalog {
         auth: &ModelAuth,
         cached: Option<&ModelsStoreEntry>,
     ) -> Result<ModelsStoreEntry, DiscoveryError> {
+        let Some((rows, etag)) = self.list_rows(auth, cached).await? else {
+            let mut entry = cached.cloned().ok_or(DiscoveryError::InvalidCatalog)?;
+            entry.checked_at = Some(super::now_ms());
+            return Ok(entry);
+        };
+        let now = super::now_ms();
+        let mut declared = HashMap::new();
+        let models = catalog_models(&rows, self, seed, auth, &mut declared)?;
+        Ok(ModelsStoreEntry {
+            models,
+            checked_at: Some(now),
+            etag,
+            extra: [
+                (FETCHED_AT.to_owned(), Value::from(now)),
+                (DECLARED.to_owned(), serde_json::json!(declared)),
+            ]
+            .into_iter()
+            .collect(),
+            ..ModelsStoreEntry::default()
+        })
+    }
+
+    async fn list_rows(
+        &self,
+        auth: &ModelAuth,
+        cached: Option<&ModelsStoreEntry>,
+    ) -> Result<Option<(Vec<Value>, Option<String>)>, DiscoveryError> {
         let mut endpoint = self.endpoint(auth)?;
         {
             let mut path = endpoint
@@ -226,12 +255,8 @@ impl GatewayCatalog {
             .and_then(|etag| etag.to_str().ok())
             .filter(|etag| !contains_credential(etag, auth))
             .map(str::to_owned);
-        let now = super::now_ms();
-        if response.status() == StatusCode::NOT_MODIFIED {
-            let mut entry = cached.cloned().ok_or(DiscoveryError::InvalidCatalog)?;
-            entry.checked_at = Some(now);
-            entry.etag = etag.or(entry.etag);
-            return Ok(entry);
+        if response.status() == StatusCode::NOT_MODIFIED && cached.is_some() {
+            return Ok(None);
         }
         if !response.status().is_success() {
             return Err(DiscoveryError::Status(response.status().as_u16()));
@@ -242,21 +267,8 @@ impl GatewayCatalog {
         )
         .await
         .map_err(|_| DiscoveryError::Timeout)??;
-        let mut declared = HashMap::new();
-        let models = catalog_models(&rows, self, seed, auth, &mut declared)?;
-        Ok(ModelsStoreEntry {
-            models,
-            checked_at: Some(now),
-            // The first page's validator cannot validate subsequent pages.
-            etag: etag.filter(|_| !paginated),
-            extra: [
-                (FETCHED_AT.to_owned(), Value::from(now)),
-                (DECLARED.to_owned(), serde_json::json!(declared)),
-            ]
-            .into_iter()
-            .collect(),
-            ..ModelsStoreEntry::default()
-        })
+        // The first page's validator cannot validate subsequent pages.
+        Ok(Some((rows, etag.filter(|_| !paginated))))
     }
 
     fn project(&self, entry: ModelsStoreEntry, offline: Option<DiscoveryError>) -> DiscoveryResult {

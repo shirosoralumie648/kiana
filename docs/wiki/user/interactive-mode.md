@@ -126,6 +126,7 @@ Agent 默认在普通屏幕绘制，Work 默认使用全屏。可以用 `--tui-m
 | 修改和审批计划 | `/plan edit` 打开编辑器。`Enter` 换行，`Ctrl+S` 保存，`Esc` 放弃编辑。`/plan approve` 展示[当前计划版本](assets/agent-tui-plan.png)。选择“批准当前版本”恢复原权限 |
 | 调整权限 | 点击底栏档位或输入 `/permissions`，用 `↑↓` 选档，`Enter` 确认。跳过权限检查需要再按 `Y`。[了解各档权限](permissions.md#在-agent-会话中切换权限) |
 | 选模型和推理强度 | 输入 `/model`，用 `↑↓` 选模型，`←→` 调整强度，`Enter` 一起确认。输入 `/effort` 或点底栏强度可直接聚焦强度行。仅列出选中模型支持的档位，不支持推理时隐藏该行 |
+| 配置上游 | `/model add` 或选择列表顶端的「添加上游…」，[连接服务并勾选模型](models-and-providers.md#在终端添加上游) |
 | 模型详情 | `/model info` 显示参数来源与实际请求记录。列表中按 Agent 的 `Ctrl+O` 或 Work 的 `V` 查看选中行 |
 | 刷新目录 | `/model refresh` 重读模型配置并拉取账号列表。也可以点击选择器内的刷新提示。详见[模型目录](models-and-providers.md#账号目录与模型详情) |
 | 诊断会话 | `/status` 查看目录、配置路径、会话编号和消息统计，`/runtime` 查看渠道、适配和遥测状态，`/permissions report` 查看权限和沙箱报告 |

@@ -7,6 +7,7 @@ pub(super) enum Target {
     Key(&'static str),
     Command(&'static str),
     Choice(usize),
+    Upstream(usize),
     Scope(bool),
     Effort(usize),
     DialogChoice(usize),
@@ -62,6 +63,7 @@ impl Ui {
     ) -> Result<(), String> {
         let up = gesture == Gesture::Up;
         match target {
+            Target::Upstream(i) => self.upstream_click(i).await,
             Target::Diff => {
                 if let Some(view) = &mut self.diff {
                     view.scroll(up, 3);

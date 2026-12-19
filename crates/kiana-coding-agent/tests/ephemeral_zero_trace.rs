@@ -95,8 +95,10 @@ impl Workspace {
         let output = self
             .run(env!("CARGO_BIN_EXE_kiana"), LOGIN, KEY.as_bytes())
             .await;
-        let stdout = stdout(&output);
-        assert!(stdout.contains("Logged in to anthropic"), "{stdout}");
+        // Offline mode cannot authenticate a new key, even for an ephemeral session.
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("离线模式"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains(KEY));
         assert!(!String::from_utf8_lossy(&output.stderr).contains(KEY));
     }

@@ -109,6 +109,19 @@ impl Ui {
         Ok(())
     }
 
+    fn move_or_recall(&mut self, up: bool) -> Result<(), String> {
+        if up
+            && self.draft.text.is_empty()
+            && let Some(item) = self.queue.last()
+        {
+            return self.compose_action(item);
+        }
+        if self.recalled.is_some() || !self.draft.move_row(up, self.wrap) {
+            self.recall(up)
+        }
+        Ok(())
+    }
+
     pub(super) async fn key(
         &mut self,
         rpc: &mut Rpc,
@@ -137,6 +150,10 @@ impl Ui {
             return Ok(());
         }
         self.notice.clear();
+        if self.upstream.is_some() {
+            Box::pin(self.upstream_input(key)).await;
+            return Ok(());
+        }
         if self.init.is_some() {
             return self.init_key(rpc, key).await;
         }
@@ -209,15 +226,7 @@ impl Ui {
         } else if is("pageDown") {
             self.scroll = self.scroll.saturating_sub(self.page)
         } else if is("up") || is("down") {
-            if is("up")
-                && self.draft.text.is_empty()
-                && let Some(item) = self.queue.last()
-            {
-                return self.compose_action(item);
-            }
-            if self.recalled.is_some() || !self.draft.move_row(is("up"), self.wrap) {
-                self.recall(is("up"))
-            }
+            return self.move_or_recall(is("up"));
         } else if is("enter") {
             return Box::pin(self.submit(rpc)).await;
         } else {

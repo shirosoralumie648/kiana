@@ -225,12 +225,23 @@ impl ModelRuntime {
         provider_id: &str,
         base: Option<&dyn Provider>,
     ) -> Result<GatewayCatalog, DiscoveryError> {
+        self.gateway_for_request(provider_id, base, false)
+    }
+
+    fn gateway_for_request(
+        &self,
+        provider_id: &str,
+        base: Option<&dyn Provider>,
+        explicit_login: bool,
+    ) -> Result<GatewayCatalog, DiscoveryError> {
         let config = self.model_provider_config(provider_id);
         let extension = self.get_registered_provider_config(provider_id);
         if config.is_none() && extension.is_none() && base.is_none() {
             return Err(DiscoveryError::UnknownProvider);
         }
-        if config.as_ref().and_then(|config| config.discover_models) == Some(false) {
+        if !explicit_login
+            && config.as_ref().and_then(|config| config.discover_models) == Some(false)
+        {
             return Err(DiscoveryError::Disabled);
         }
         let builtin_model = base.and_then(|base| base.get_models().into_iter().next());
@@ -261,6 +272,18 @@ impl ModelRuntime {
             base_url,
             config.as_ref().and_then(|config| config.timeout_ms),
         )
+    }
+
+    /// A user-requested key check never falls back to cached or bundled models,
+    /// and never overlays older credentials or config headers on the candidate.
+    pub async fn verify_provider_key(
+        &self,
+        provider_id: &str,
+        key: &str,
+    ) -> Result<(), DiscoveryError> {
+        let base = self.gateway_base(provider_id);
+        let target = self.gateway_for_request(provider_id, base.as_deref(), true)?;
+        target.inspect(Some(key)).await.map(|_| ())
     }
 
     pub(super) async fn reload_model_catalogs(&self, providers: Option<&[String]>) {

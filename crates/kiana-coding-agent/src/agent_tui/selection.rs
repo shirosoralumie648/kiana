@@ -69,7 +69,16 @@ impl Ui {
             Picker::Permissions => items = self.permission_choices(),
             Picker::Models => {
                 let active = self.session.model();
-                for model in self.session.model_runtime().get_available_snapshot() {
+                let models = self.session.model_runtime().get_available_snapshot();
+                if !self.work {
+                    let hint = if models.is_empty() {
+                        "尚无可用模型 · 管理渠道"
+                    } else {
+                        "测试连接、编辑或删除渠道"
+                    };
+                    items.push(Choice::new(upstream::ADD, "添加上游…", hint));
+                }
+                for model in models {
                     let key = format!("{}/{}", model.provider, model.id);
                     if !self.work {
                         self.selection
@@ -153,7 +162,7 @@ impl Ui {
         let is = |s| matches_key(key, s);
         let kind = self.picker.unwrap();
         if kind == Picker::Panel(Panel::Key) {
-            return self.key_input(key).await;
+            return self.key_input(key);
         }
         if !self.work
             && matches!(kind, Picker::Permissions | Picker::Models)

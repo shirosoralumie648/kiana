@@ -100,8 +100,50 @@ esac
     }
 
     async fn login(&self, args: &[&str], key: &str) -> Output {
+        // Authentication must probe a real listing. Never contact a real provider.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        self.write_json(
+            "agent/models.json",
+            &json!({"providers":{
+                "anthropic":{"baseUrl":endpoint,"api":"anthropic-messages"},
+                "openai":{"baseUrl":endpoint,"api":"openai-responses"},
+                "google":{"baseUrl":endpoint,"api":"google-generative-ai"}
+            }}),
+        );
+        let request = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = [0; 8192];
+            let size = stream.read(&mut data).await.unwrap();
+            let headers = String::from_utf8_lossy(&data[..size]);
+            let (status, body) = if headers.contains("sk-reject") {
+                ("401 Unauthorized", "sk-reject")
+            } else if headers.contains("/v1beta/models") {
+                ("200 OK", r#"{"models":[{"name":"models/fixture"}]}"#)
+            } else {
+                ("200 OK", r#"{"data":[{"id":"fixture"}]}"#)
+            };
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}
+Content-Length: {}
+Connection: close
+
+{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
         let mut child = self
             .command(&["auth", "login", "--api-key-stdin"])
+            .env_remove("KIANA_OFFLINE")
+            .env("KIANA_SKIP_VERSION_CHECK", "1")
+            .env("KIANA_TELEMETRY", "0")
             .args(args)
             .stdin(Stdio::piped())
             .spawn()
@@ -109,10 +151,13 @@ esac
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(key.as_bytes()).await.expect("write key");
         drop(stdin);
-        tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        let result = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
             .await
             .expect("login timed out")
-            .expect("wait for kiana")
+            .expect("wait for kiana");
+        request.abort();
+        fs::remove_file(self.path("agent/models.json")).unwrap();
+        result
     }
 
     async fn status(&self, code: i32) -> String {
@@ -268,6 +313,22 @@ async fn login_api_key_persists_to_keyring_without_plaintext() {
         kiana_json::parse(&workspace.status(0).await).unwrap()["credentialStore"],
         "keyring"
     );
+}
+
+#[tokio::test]
+async fn rejected_login_keeps_existing_credentials_and_hides_body() {
+    let workspace = Workspace::new("file");
+    for existing in [false, true] {
+        if existing {
+            assert_code(&workspace.login(&[], KEY).await, 0);
+        }
+        let previous = fs::read(workspace.auth_path()).ok();
+        let output = workspace.login(&[], "sk-reject").await;
+        assert_code(&output, 1);
+        assert!(stderr(&output).contains("401"));
+        assert!(!stderr(&output).contains("sk-reject"));
+        assert_eq!(previous, fs::read(workspace.auth_path()).ok());
+    }
 }
 
 #[tokio::test]

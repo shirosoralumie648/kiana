@@ -163,9 +163,8 @@ pub(super) async fn run_account_auth_command(
         &settings,
         &options,
         output,
-        &auth_path,
-        mode,
-        selected_provider,
+        (&auth_path, mode),
+        (&catalog, selected_provider),
     )
     .await
 }
@@ -248,9 +247,8 @@ async fn login_or_logout(
     settings: &SettingsManager,
     options: &AccountAuthOptions,
     output: &Output,
-    auth_path: &str,
-    mode: CredentialsStoreMode,
-    provider: &str,
+    (auth_path, mode): (&str, CredentialsStoreMode),
+    (catalog, provider): (&kiana_config::models::runtime::ModelRuntime, &str),
 ) -> i32 {
     let result = async {
         if kind == AuthCommandKind::Logout {
@@ -278,6 +276,15 @@ async fn login_or_logout(
             CredentialsStoreMode::File | CredentialsStoreMode::Auto
         ) {
             read_auth_json(Path::new(auth_path))?;
+        }
+        if let Some(key) = &key {
+            catalog
+                .verify_provider_key(provider, key)
+                .await
+                .map_err(|err| {
+                    let reason = crate::terminal_ui::model_catalog::probe_error(err);
+                    AuthStatusError::new("invalid_api_key", format!("{reason} 未保存密钥。"))
+                })?;
         }
         let credentials = InvocationCredentialStore::open(settings, false)
             .await

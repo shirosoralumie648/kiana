@@ -153,6 +153,10 @@ class Project(agent.Terminal):
         settings = json.loads(cfg.read_text())
         settings["compaction"] = {"keepRecentTokens": 60, "reserveTokens": 2048}
         settings["credentials"] = {"store": "file"}
+        if self._testMethodName.startswith("test_login_"):
+            self.cli[1] = "--no-mcp"
+            self.env["KIANA_SKIP_VERSION_CHECK"] = "1"
+            self.env.pop("KIANA_OFFLINE", None)
         cfg.write_text(json.dumps(settings))
         super().launch_agent()
 

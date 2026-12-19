@@ -79,7 +79,10 @@ use crate::models::catalog_http::{model_type_key, read_catalog, request_catalog}
 
 pub(super) mod gateway;
 mod preflight;
-pub use gateway::{CatalogMetadata, DiscoveryError, DiscoveryResult, ModelCatalogSource};
+pub use gateway::{
+    CatalogMetadata, DiscoveryError, DiscoveryResult, ModelCatalogSource, OfferedModel,
+    UpstreamListing, inspect_upstream,
+};
 pub use preflight::{PreflightResult, effective_thinking_budget, preflight_model};
 
 /// `REMOTE_CATALOG_REFRESH_INTERVAL_MS`（4 小时）。
