@@ -195,10 +195,14 @@ class DistributionTests(unittest.TestCase):
     def test_retry_compares_existing_digests_and_rejects_unknown_assets(self):
         name = "install.sh"
         row = dict(name=name, state="uploaded", digest="sha256:" + checks.sha256(self.dist / name))
-        self.assertEqual(set(ci.missing_assets([row], self.dist)), release.release_files(TAG) - {name})
+        expected = {p.name: "sha256:" + checks.sha256(p) for p in self.dist.iterdir()}
+        self.assertEqual(set(ci.missing_assets([row], expected)), release.release_files(TAG) - {name})
+        self.assertEqual(set(ci.missing_assets([], expected)), release.release_files(TAG))
+        with self.assertRaises(ValueError):
+            ci.missing_assets([row, row], expected)
         for item in (dict(row, name="unexpected"), dict(row, state="open"), dict(row, digest="sha256:0")):
             with self.assertRaises(ValueError):
-                ci.missing_assets([item], self.dist)
+                ci.missing_assets([item], expected)
 
 
 class PromotionTests(unittest.TestCase):
@@ -250,51 +254,125 @@ class PromotionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exact tag"):
                 ci.resolve()
 
+    def draft_fixture(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        dist = Path(folder.name)
+        (dist / "CHANGELOG.md").write_text("Notes")
+        draft = dict(tag_name=TAG, id=31, name=f"Kiana {TAG}", draft=True, prerelease=False,
+                     target_commitish=SHA, body=f"Notes\n\n<!-- kiana-release:{SHA} -->")
+        row = dict(name="CHANGELOG.md", digest="sha256:" + checks.sha256(dist / "CHANGELOG.md"), state="uploaded")
+        return dist, draft, row
+
     @patch.object(ci, "gh_git_head", return_value=SHA)
     @patch.object(ci, "tag_commit", return_value=SHA)
     @patch.object(ci, "gh")
     def test_draft_is_never_published_after_tag_move_or_asset_mismatch(self, command, ref, _):
-        with tempfile.TemporaryDirectory() as directory:
-            dist = Path(directory)
-            (dist / "CHANGELOG.md").write_text("Notes")
-            draft = dict(tag_name=TAG, id=31, name=f"Kiana {TAG}", draft=True, prerelease=False,
-                         body=f"Notes\n\n<!-- kiana-release:{SHA} -->")
-            row = dict(name="CHANGELOG.md", digest="sha256:" + checks.sha256(dist / "CHANGELOG.md"), state="uploaded")
-            with patch.object(ci, "api", return_value=[dict(draft, draft=False)]), self.assertRaises(ValueError):
+        dist, draft, row = self.draft_fixture()
+        with patch.object(ci, "api", return_value=[dict(draft, draft=False)]), self.assertRaises(ValueError):
+            ci.publish(TAG, SHA, dist)
+        with patch.object(ci, "api", side_effect=[[draft], [dict(row, digest="sha256:0")]]):
+            with self.assertRaises(ValueError):
                 ci.publish(TAG, SHA, dist)
-            with patch.object(ci, "api", side_effect=[[draft], [dict(row, digest="sha256:0")]]):
-                with self.assertRaises(ValueError):
+        for edit in (dict(body="edited"), dict(target_commitish="d" * 40), dict(id=32)):
+            with patch.object(ci, "api", side_effect=[[draft], [row], [row], dict(draft, **edit)]):
+                with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "edited"):
                     ci.publish(TAG, SHA, dist)
-            with patch.object(ci, "api", side_effect=[[draft], [row], [row], dict(draft, body="edited")]):
-                with self.assertRaisesRegex(ValueError, "edited"):
-                    ci.publish(TAG, SHA, dist)
-            ref.side_effect = [SHA, "c" * 40]
-            with patch.object(ci, "api", side_effect=[[draft], [row], [row], draft]):
-                with self.assertRaisesRegex(ValueError, "moved"):
-                    ci.publish(TAG, SHA, dist)
-            command.assert_not_called()
+        ref.side_effect = [SHA, "c" * 40]
+        with patch.object(ci, "api", side_effect=[[draft], [row], [row], draft]):
+            with self.assertRaisesRegex(ValueError, "moved"):
+                ci.publish(TAG, SHA, dist)
+        command.assert_not_called()
 
     @patch.object(ci, "gh_git_head", return_value=SHA)
     @patch.object(ci, "tag_commit", return_value=SHA)
     @patch.object(ci, "gh")
     def test_resume_matching_draft_uploads_only_missing_files(self, command, *_):
-        with tempfile.TemporaryDirectory() as directory:
-            dist = Path(directory)
-            (dist / "CHANGELOG.md").write_text("Notes")
-            (dist / "LICENSE").write_text("Terms")
-            draft = dict(tag_name=TAG, id=31, name=f"Kiana {TAG}", draft=True, prerelease=False,
-                         body=f"Notes\n\n<!-- kiana-release:{SHA} -->")
-            rows = [dict(name=name, digest="sha256:" + checks.sha256(dist / name), state="uploaded")
-                    for name in ("CHANGELOG.md", "LICENSE")]
-            command.return_value = json.dumps(dict(draft=False, tag_name=TAG, html_url="fixture"))
-            with patch.object(ci, "api", side_effect=[[draft], rows[:1], rows, draft]):
+        dist, draft, row = self.draft_fixture()
+        (dist / "LICENSE").write_text("Terms")
+        license_row = dict(name="LICENSE", digest="sha256:" + checks.sha256(dist / "LICENSE"), state="uploaded")
+        command.return_value = json.dumps(dict(draft=False, tag_name=TAG, html_url="fixture"))
+        with patch.object(ci, "api", side_effect=[[draft], [row], [row, license_row], draft]):
+            ci.publish(TAG, SHA, dist)
+        self.assertEqual(command.call_count, 2)
+        upload, publish = command.call_args_list
+        self.assertEqual(upload.args, ("release", "upload", TAG, str(dist / "LICENSE")))
+        self.assertIn(f"repos/{REPO}/releases/31", publish.args)
+        self.assertIn("draft=false", publish.args)
+        self.assertIn("make_latest=true", publish.args)
+
+    @patch.object(ci, "gh_git_head", return_value=SHA)
+    @patch.object(ci, "tag_commit", return_value=SHA)
+    @patch.object(ci, "gh")
+    def test_uploaded_bytes_must_match_the_pre_upload_digest(self, command, *_):
+        dist, draft, row = self.draft_fixture()
+
+        def replace_file(*args):
+            self.assertEqual(args[:3], ("release", "upload", TAG))
+            path = Path(args[3])
+            path.write_text("changed during upload")
+            row["digest"] = "sha256:" + checks.sha256(path)
+
+        command.side_effect = replace_file
+        with patch.object(ci, "api", side_effect=[[draft], [], [row]]):
+            with self.assertRaisesRegex(ValueError, "changed GitHub asset"):
                 ci.publish(TAG, SHA, dist)
-            self.assertEqual(command.call_count, 2)
-            upload, publish = command.call_args_list
-            self.assertEqual(upload.args, ("release", "upload", TAG, str(dist / "LICENSE")))
-            self.assertIn(f"repos/{REPO}/releases/31", publish.args)
-            self.assertIn("draft=false", publish.args)
-            self.assertIn("make_latest=true", publish.args)
+        command.assert_called_once()
+
+    @patch.object(ci, "gh_git_head", return_value=SHA)
+    @patch.object(ci, "tag_commit", return_value=SHA)
+    @patch.object(ci, "gh")
+    @patch.object(ci.time, "sleep")
+    def test_delayed_draft_and_upload_visibility_never_repeat_writes(self, sleep, command, *_):
+        dist, draft, row = self.draft_fixture()
+        command.return_value = json.dumps(dict(draft=False, tag_name=TAG, html_url="fixture"))
+        # First the draft, then its uploaded file, are missing from a successful list response.
+        with patch.object(ci, "api", side_effect=[[], [], [draft], [], [], [], [row], draft]) as read:
+            ci.publish(TAG, SHA, dist)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 1, 2])
+        self.assertEqual([c.args[0] for c in read.call_args_list],
+                         ["releases?per_page=100"] * 3 + ["releases/31/assets?per_page=100"] * 4 + ["releases/31"])
+        create, upload, publish = command.call_args_list
+        self.assertEqual(create.args[:5], ("release", "create", TAG, "--draft", "--verify-tag"))
+        self.assertEqual(upload.args, ("release", "upload", TAG, str(dist / "CHANGELOG.md")))
+        self.assertEqual(publish.args[:4], ("api", "-X", "PATCH", f"repos/{REPO}/releases/31"))
+
+    @patch.object(ci, "gh_git_head", return_value=SHA)
+    @patch.object(ci, "tag_commit", return_value=SHA)
+    @patch.object(ci.time, "sleep")
+    def test_visibility_timeout_leaves_draft_unpublished(self, sleep, *_):
+        dist, draft, _ = self.draft_fixture()
+        for initial, operation, reason in (([], "create", "new draft"), ([draft], "upload", "every asset")):
+            def list_rows(path):
+                return initial if path == "releases?per_page=100" else []
+
+            sleep.reset_mock()
+            with self.subTest(operation=operation), patch.object(ci, "gh") as command:
+                with patch.object(ci, "api", side_effect=list_rows), self.assertRaisesRegex(ValueError, reason):
+                    ci.publish(TAG, SHA, dist)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4, 8, 16])
+                command.assert_called_once()
+                self.assertEqual(command.call_args.args[:3], ("release", operation, TAG))
+
+    @patch.object(ci, "gh_git_head", return_value=SHA)
+    @patch.object(ci, "tag_commit", return_value=SHA)
+    @patch.object(ci.time, "sleep")
+    def test_invalid_responses_end_visibility_wait_immediately(self, sleep, *_):
+        dist, draft, row = self.draft_fixture()
+        for reads, reason in (
+            ([[], [], [draft, dict(draft, id=32)]], "Ambiguous"),
+            ([[], [], [dict(draft, body="edited")]], "edited"),
+            ([[draft], [], [], [dict(row, digest="sha256:0")]], "changed GitHub asset"),
+            ([[draft], [], [], [dict(row, state="open")]], "partial"),
+            ([[draft], [], [], ValueError("API unavailable")], "API unavailable"),
+        ):
+            sleep.reset_mock()
+            with self.subTest(reason=reason), patch.object(ci, "gh") as command:
+                with patch.object(ci, "api", side_effect=reads), self.assertRaisesRegex(ValueError, reason):
+                    ci.publish(TAG, SHA, dist)
+                sleep.assert_called_once_with(1)
+                command.assert_called_once()
+                self.assertEqual(command.call_args.args[0], "release")
 
 
 if __name__ == "__main__":

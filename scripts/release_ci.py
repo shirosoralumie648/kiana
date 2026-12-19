@@ -4,15 +4,20 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
+from typing import TypeVar
 from urllib.parse import urlencode
 
 from check_release_artifacts import read_json, sha256
 from release import require, version
+
+T = TypeVar("T")
 
 
 def gh(*args: str) -> str:
@@ -97,15 +102,28 @@ def evidence(root: Path, run: str) -> None:
                     "--base", root, "--records-dir", root / "gate-records"], check=True)
 
 
-def missing_assets(assets: list[dict], dist: Path) -> list[str]:
+def read_after_write(read: Callable[[], T], ready: Callable[[T], bool], message: str) -> T:
+    """Retry stale list results only. Never replay a write or suppress a validation error."""
+    result = read()
+    for delay in (1, 2, 4, 8, 16):
+        if ready(result):
+            return result
+        print(f"{message}. Checking again in {delay}s.", flush=True)
+        time.sleep(delay)
+        result = read()
+    require(ready(result), message)
+    return result
+
+
+def missing_assets(assets: list[dict], expected: dict[str, str]) -> list[str]:
     """A retry may fill an incomplete draft. Never overwrite or discard another file."""
-    local = {p.name: "sha256:" + sha256(p) for p in dist.iterdir()}
+    pending = expected.copy()
     for item in assets:
         name = item["name"]
-        require(name in local and item.get("state") == "uploaded" and item.get("digest") == local[name],
+        require(name in pending and item.get("state") == "uploaded" and item.get("digest") == pending[name],
                 f"Unexpected, partial or changed GitHub asset: {name}")
-        del local[name]
-    return sorted(local)
+        del pending[name]
+    return sorted(pending)
 
 
 def publish(tag: str, sha: str, dist: Path) -> None:
@@ -116,30 +134,42 @@ def publish(tag: str, sha: str, dist: Path) -> None:
     title = f"Kiana {tag}"
     marker = f"<!-- kiana-release:{sha} -->"
     notes = (dist / "CHANGELOG.md").read_text(encoding="utf-8").strip() + "\n\n" + marker
-    matching = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
-    require(len(matching) <= 1, "Ambiguous release tag")
+
+    def matching_releases() -> list[dict]:
+        matches = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
+        require(len(matches) <= 1, "Ambiguous release tag")
+        return matches
+
+    matching = matching_releases()
     if not matching:
         args = ["release", "create", tag, "--draft", "--verify-tag", "--target", sha,
                 "--title", title, "--notes", notes]
         if "-" in tag:
             args.append("--prerelease")
         gh(*args)
-        matching = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
-    require(len(matching) == 1, "Cannot find the new draft")
+        # A successful create can precede the draft's appearance in the releases list.
+        matching = read_after_write(matching_releases, bool, "Cannot find the new draft")
     release = matching[0]
 
     def check_draft(current: dict) -> None:
         require(current["draft"] and current["id"] == release["id"] and current["tag_name"] == tag
-                and current["name"] == title and current["prerelease"] == ("-" in tag)
+                and current["target_commitish"] == sha and current["name"] == title
+                and current["prerelease"] == ("-" in tag)
                 and (current["body"] or "").replace("\r\n", "\n").strip() == notes,
                 "Release is public or the draft was edited. Inspect it before retrying.")
 
     check_draft(release)
     endpoint = f"releases/{release['id']}/assets?per_page=100"
-    missing = missing_assets(api(endpoint), dist)
+    # Every poll must compare with the same pre-upload bytes, even if a local file changes.
+    expected = {p.name: "sha256:" + sha256(p) for p in dist.iterdir()}
+
+    def pending_assets() -> list[str]:
+        return missing_assets(api(endpoint), expected)
+
+    missing = pending_assets()
     if missing:
         gh("release", "upload", tag, *(str(dist / name) for name in missing))
-    require(not missing_assets(api(endpoint), dist), "GitHub did not receive every asset")
+    read_after_write(pending_assets, lambda pending: not pending, "GitHub did not receive every asset")
     # A maintainer may have edited the release while the large archives were uploading.
     check_draft(api(f"releases/{release['id']}"))
     require(tag_commit(tag) == sha, "Release tag moved during upload")
