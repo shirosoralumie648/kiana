@@ -7,6 +7,8 @@ pub(super) enum Target {
     Key(&'static str),
     Command(&'static str),
     Choice(usize),
+    Scope(bool),
+    Effort(usize),
     DialogChoice(usize),
     DialogBody,
     Diff,
@@ -83,8 +85,20 @@ impl Ui {
                 self.notice.clear();
                 return self.command(rpc, cmd).await;
             }
+            Target::Scope(save) => self.selection.set_scope(save),
+            Target::Effort(index) => self.select_effort(Some(index), true)?,
             Target::Choice(i) => {
                 if self.query.rejected || i >= self.choices().len() {
+                    return Ok(());
+                }
+                if !self.work
+                    && self.picker == Some(Picker::Models)
+                    && self.selected != i
+                    && self.selection.preview_before_click(&self.choices()[i].id)
+                {
+                    // Inspect the model and its supported levels before applying it.
+                    self.selected = i;
+                    self.selection.focus_effort = false;
                     return Ok(());
                 }
                 self.selected = i;
@@ -99,7 +113,10 @@ impl Ui {
             }
             Target::Path(i) => self.insert_path(i),
             Target::PathMenu => self.step_path(!up),
-            Target::Picker => self.selected = mouse::step(self.selected, self.choices().len(), up),
+            Target::Picker => {
+                self.selected = mouse::step(self.selected, self.choices().len(), up);
+                self.selection.focus_effort = false;
+            }
             Target::DialogChoice(_) | Target::DialogBody | Target::DialogList => {
                 if let Some(dialog) = self.dialogs.front_mut() {
                     dialog.pointer(target, up);

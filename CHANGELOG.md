@@ -9,6 +9,7 @@
 
 ## [Unreleased]
 
+- **Agent** 支持在任务运行中用 `Shift+Tab` 切换权限。`/permissions` 可设默认档位，`/permissions report` 查看权限与沙箱。`/model` 可一起选择并保存模型和推理强度。
 - **Work** 支持在终端和网页核对派工卡，确认后在项目目录后台接单。F2 汇总项目工单与团队任务，系统汇报可以收下、返工或重试。
 - **升级提示** 项目组合写入新的派工活动时会升级到 v7。请先[备份本机档案](docs/wiki/13-release-and-compatibility.md#personal-pm-本地数据兼容)，旧项目在原目录再次执行 `kiana work link <别名>` 可恢复终端目录提示。
 

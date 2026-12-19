@@ -32,7 +32,9 @@ Kiana 自建服务的目录更新和模型渠道的账号发现各自独立。�
 | 强制刷新 | 点「Ctrl+R 刷新」或按 `Ctrl+R` | 点「R 刷新」或按 `R` |
 | 查看当前模型，或指定一个型号 | `/model info [渠道/型号]` | `/model info [渠道/型号]` |
 | 重读本地配置并刷新 | `/model refresh [渠道]` | `/model refresh [渠道]` |
-| 选择推理强度 | `/effort` 或 `/effort high` | `/effort` 或 `/effort high` |
+| 选择推理强度 | 在 `/model` 中按 `←→` 或用 `/effort` 聚焦强度 | `/effort` 或 `/effort high` |
+
+Agent 的 `/model` 面板按 `↑↓` 选模型，按 `←→` 选该模型支持的强度，`Enter` 一起应用。默认只应用到本会话。按 `Tab` 切到「设为默认」后确认，Kiana 会一起保存 `defaultProvider`、`defaultModel` 和该模型的 `modelThinkingLevels` 条目。通常写入用户设置。受信任项目已覆盖默认渠道、默认模型或所选模型强度时，写入项目设置。
 
 打开选择器会先显示本地快照，后台检查过期目录或本次启动从磁盘恢复的账号目录。同一运行时成功后五分钟内复用结果，失败后等 30 秒再自动尝试。强制刷新可跳过等待。选中一行并确认，可以让当前会话采用刷新后的参数。刷新不会替你切换到其他型号，也不会修改已保存的偏好。`/model info` 会显示尚未应用的变更提示。如果手动值与服务端声明不同，详情会同时列出生效值和远端原值。
 
@@ -128,7 +130,7 @@ kiana auth print-api-key --provider openai
 /model anthropic/claude-sonnet-4-5
 ```
 
-`/model` 的选择只作用于当前会话。持久化默认模型和思考等级请用 `kiana config set` 或编辑 settings 文件。完整 CLI 选项见 [CLI 参考](cli.md)；Agent 会话的操作方式见 [交互模式](interactive-mode.md)。
+指定型号的 `/model 渠道/型号` 和指定强度的 `/effort high` 只影响当前会话。保存默认值可用 Agent 面板的「设为默认」或 `kiana config set`。完整 CLI 选项见 [CLI 参考](cli.md)；Agent 会话的操作方式见 [交互模式](interactive-mode.md)。
 
 ## 认证：key 从哪里来
 
@@ -328,7 +330,7 @@ kiana --provider openai --list-models
 用 `/model` 打开模型选择器。
 
 - 在输入框键入 `/model` 并选择命令，打开当前 Kiana 会话提供的模型列表。模型标识包含渠道前缀，例如 `opencode-go/glm-5.3`。该列表不会按 `enabledModels` 过滤。
-- 选择模型后用 `/effort` 调整思考等级。两项更改只对当前会话生效。
+- Agent 在同一面板里选模型和强度，`Tab` 切换保存范围。Work 先选模型，再用 `/effort` 调整当前会话的思考等级。
 - 手工切换前先用 `/model info 渠道/型号` 查看参数。调整 `models.json` 或 `models.d/*.json` 后可以直接运行 `/model refresh`。
 - VS Code 扩展没有单独的模型设置页面。可在扩展用户设置中填写 `kiana.model` 作为启动模型，也可在终端启动参数中传入 `--model`。
 
@@ -391,7 +393,7 @@ kiana --model anthropic/claude-sonnet-4-6 \
 
 ### Agent 会话中的思考等级
 
-在 `/effort` 选择器中为当前模型选择支持的思考等级。更改只作用于当前会话。默认思考等级由 `defaultThinkingLevel` 设置；逐模型覆盖由 `modelThinkingLevels` 设置。可用 `kiana config set` 或直接编辑设置文件持久化这些值。
+在 Agent 中，`/effort` 会打开模型面板并聚焦强度。没有可调档位时隐藏强度行。`defaultThinkingLevel` 设置通用默认值，`modelThinkingLevels` 按模型覆盖。可用 `kiana config set` 或直接编辑设置文件持久化这些值。
 
 ### `thinkingBudgets`
 

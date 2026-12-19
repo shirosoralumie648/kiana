@@ -26,6 +26,7 @@ build_dir=$(cargo metadata --locked --no-deps --format-version 1 |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 export KIANA_TEST_BIN="$build_dir/debug/kiana"
 python3 scripts/test_agent_tui.py
+python3 scripts/test_agent_preferences.py
 python3 scripts/test_interaction_tui.py
 python3 scripts/test_terminal_mouse.py
 python3 scripts/test_model_catalog.py

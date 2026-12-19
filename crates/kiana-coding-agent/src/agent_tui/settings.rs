@@ -1,0 +1,309 @@
+//! A picker is a draft. Browsing a model, changing the highlighted effort,
+//! refreshing the catalog or toggling the save scope has no lasting effect.
+use super::*;
+use kiana_ai::{
+    models::thinking::{clamp_thinking_level, get_supported_thinking_levels},
+    types::{Model, ModelThinkingLevel as Level},
+};
+use kiana_policy::PermissionMode as Mode;
+use kiana_session::agent_session::ModelMutationOptions;
+use std::collections::HashMap;
+
+mod permissions;
+pub(super) use permissions::label;
+mod render;
+
+#[derive(Default)]
+pub(super) struct Selection {
+    pub(super) focus_effort: bool,
+    save: bool,
+    // Keep the options that were actually shown, even across redraws. At
+    // confirmation the live registry must still offer the selected level.
+    efforts: HashMap<String, Efforts>,
+    bypass: Confirmation,
+}
+
+#[derive(Default, PartialEq)]
+enum Confirmation {
+    #[default]
+    None,
+    Requested,
+    Displayed,
+}
+
+struct Efforts {
+    levels: Vec<Level>,
+    selected: usize,
+}
+
+impl Efforts {
+    fn new(model: &Model, preferred: Level) -> Option<Self> {
+        if model.reasoning != Some(true) {
+            return None;
+        }
+        let levels = get_supported_thinking_levels(model);
+        if levels.is_empty() {
+            return None;
+        }
+        let level = clamp_thinking_level(model, preferred);
+        let selected = levels.iter().position(|v| *v == level).unwrap_or_default();
+        Some(Self { levels, selected })
+    }
+    fn level(&self) -> Level {
+        self.levels[self.selected]
+    }
+}
+
+impl Selection {
+    pub(super) fn add_model(
+        &mut self,
+        session: &AgentSession,
+        id: &str,
+        model: &Model,
+        active: Option<&Model>,
+    ) {
+        if model.reasoning != Some(true) {
+            return;
+        }
+        let preferred = if active.is_some_and(|m| m.id == model.id && m.provider == model.provider)
+        {
+            session.thinking_level()
+        } else {
+            let settings = session.settings_manager();
+            settings
+                .get_model_thinking_level(&model.provider, &model.id)
+                .or_else(|| settings.get_default_thinking_level())
+                .unwrap_or_else(|| session.thinking_level())
+        };
+        if let Some(options) = Efforts::new(model, preferred) {
+            self.efforts.insert(id.into(), options);
+        }
+    }
+
+    // A refresh can remove a model or replace its supported levels. Do
+    // not transfer the user's intent to save to a different default.
+    fn restore(&mut self, previous: Self, id: &str) -> bool {
+        match (previous.efforts.get(id), self.efforts.get_mut(id)) {
+            (Some(old), Some(next)) => {
+                let Some(index) = next.levels.iter().position(|l| *l == old.level()) else {
+                    return false;
+                };
+                next.selected = index;
+                self.focus_effort = previous.focus_effort;
+            }
+            (None, None) => {}
+            _ => return false,
+        }
+        self.save = previous.save;
+        true
+    }
+
+    pub(super) fn confirming(&self) -> bool {
+        self.bypass != Confirmation::None
+    }
+    pub(super) fn preview_before_click(&self, id: &str) -> bool {
+        self.save || self.efforts.contains_key(id)
+    }
+
+    pub(super) fn set_scope(&mut self, save: bool) {
+        if !self.confirming() {
+            self.save = save;
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn has_effort_choice(&self) -> bool {
+        self.choices()
+            .get(self.selected)
+            .is_some_and(|row| self.selection.efforts.contains_key(&row.id))
+    }
+
+    fn selected_key(&self) -> Result<String, String> {
+        self.choices()
+            .get(self.selected)
+            .map(|row| row.id.clone())
+            .ok_or_else(|| "没有匹配项。按 Esc 返回。".to_owned())
+    }
+
+    pub(super) fn select_effort(
+        &mut self,
+        index: Option<usize>,
+        forward: bool,
+    ) -> Result<(), String> {
+        let id = self.selected_key()?;
+        let Some(efforts) = self.selection.efforts.get_mut(&id) else {
+            return Err("该模型没有可调的推理档位。".into());
+        };
+        self.selection.focus_effort = true;
+        let count = efforts.levels.len();
+        efforts.selected = index
+            .filter(|n| *n < count)
+            .unwrap_or_else(|| menu::cycle(efforts.selected, count, forward));
+        Ok(())
+    }
+
+    /// Only Agent uses combined preferences. Other pickers retain their own
+    /// Tab completion and the Work terminal keeps its existing model commands.
+    pub(super) async fn setting_key(&mut self, kind: Picker, key: &str) -> Result<bool, String> {
+        let is = |s| matches_key(key, s);
+        if self.selection.confirming() {
+            self.confirm_bypass(key).await?;
+        } else if is("tab") || is("shift+tab") {
+            self.selection.set_scope(!self.selection.save);
+        } else if kind == Picker::Permissions && is("ctrl+o") {
+            self.close_picker();
+            self.permission_panel("report")?;
+        } else if kind == Picker::Models && (is("left") || is("right")) {
+            self.select_effort(None, is("right"))?;
+        } else if is("enter") {
+            let id = self.selected_key()?;
+            if kind == Picker::Permissions {
+                self.choose_permission(&id).await?;
+            } else {
+                self.apply_model(&id).await?;
+            }
+        } else {
+            if is("down") || is("up") {
+                self.selection.focus_effort = false;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn apply_model(&mut self, id: &str) -> Result<(), String> {
+        self.idle()?;
+        let model = model_catalog::lookup(&self.session, id)?;
+        let selected = self.selection.efforts.get(id);
+        let actual = get_supported_thinking_levels(&model);
+        let level = selected.map_or(Level::Off, Efforts::level);
+        if selected.is_some_and(|s| s.levels != actual)
+            || selected.is_none() && model.reasoning == Some(true) && !actual.is_empty()
+        {
+            return Err("模型能力有变化，请按 Ctrl+R 刷新后再选。".into());
+        }
+        let persist = self.selection.save;
+        let options = ModelMutationOptions {
+            persist: Some(persist),
+        };
+        let result = self
+            .session
+            .set_model_with_thinking(model, level, options)
+            .await;
+        self.context_percent.take();
+        self.close_picker();
+        result.map_err(|e| e.to_string())?;
+        let effort = if self.session.supports_thinking() {
+            format!(" · 推理强度 {}", level_name(self.session.thinking_level()))
+        } else {
+            String::new()
+        };
+        let scope = if persist {
+            "已设为默认"
+        } else {
+            "仅本会话"
+        };
+        self.notice = format!("已切换至 {id}{effort} · {scope}");
+        Ok(())
+    }
+
+    pub(super) fn catalog_key(&mut self, key: &str) -> Result<bool, String> {
+        let is = |s| matches_key(key, s);
+        if is("ctrl+r") {
+            self.start_catalog(true, "")?;
+            return Ok(true);
+        }
+        if is("ctrl+o") {
+            let selected = self
+                .choices()
+                .get(self.selected)
+                .cloned()
+                .ok_or("没有选中的模型。")?;
+            let text = model_catalog::details(&self.session, &selected.id)?;
+            self.close_picker();
+            self.feed.note(false, text);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn start_catalog(&mut self, force: bool, provider: &str) -> Result<(), String> {
+        self.catalog
+            .start(self.session.model_runtime(), force, provider)?;
+        if force {
+            self.notice = "正在刷新模型目录…".into();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn poll_catalog(&mut self) -> bool {
+        let Some(status) = self.catalog.poll().await else {
+            return false;
+        };
+        if self.picker == Some(Picker::Models) {
+            let focused = self.choices().get(self.selected).map(|row| row.id.clone());
+            let query = std::mem::take(&mut self.query);
+            let previous = std::mem::take(&mut self.selection);
+            self.pick(Picker::Models);
+            self.query = query;
+            let position = focused
+                .as_ref()
+                .and_then(|id| self.choices().iter().position(|row| row.id == *id));
+            self.selected = position
+                .unwrap_or_else(|| self.selected.min(self.choices().len().saturating_sub(1)));
+            self.notice = match (focused, position) {
+                (Some(id), Some(_)) if self.selection.restore(previous, &id) => status,
+                (None, _) => status,
+                _ => "所选模型或强度已不可用，请重新核对。已恢复为仅本会话。".into(),
+            };
+        }
+        true
+    }
+
+    pub(super) async fn model(&mut self, key: &str) -> Result<(), String> {
+        self.idle()?;
+        let (action, arg) = key.split_once(' ').unwrap_or((key, ""));
+        if action == "info" {
+            self.feed
+                .note(false, model_catalog::details(&self.session, arg.trim())?);
+            return Ok(());
+        }
+        if key.is_empty() || action == "refresh" {
+            self.start_catalog(action == "refresh", arg.trim())?;
+            self.pick(Picker::Models);
+            return Ok(());
+        }
+        let model = model_catalog::lookup(&self.session, key)?;
+        let id = format!("{}/{}", model.provider, model.id);
+        self.session
+            .set_model(model, Default::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.context_percent.take();
+        self.notice = format!("已切换至 {id}");
+        Ok(())
+    }
+    pub(super) fn effort(&mut self, key: &str) -> Result<(), String> {
+        self.idle()?;
+        if key.is_empty() && !self.work {
+            self.start_catalog(false, "")?;
+            self.pick(Picker::Models);
+            self.selection.focus_effort = true;
+            return Ok(());
+        }
+        if !self.session.supports_thinking() {
+            return Err("当前模型不支持调整推理强度。".into());
+        }
+        if key.is_empty() {
+            self.pick(Picker::Effort);
+            return Ok(());
+        }
+        self.notice = model_catalog::set_effort(&self.session, key)?;
+        Ok(())
+    }
+}
+
+fn level_name(level: Level) -> String {
+    format!("{level:?}").to_lowercase()
+}

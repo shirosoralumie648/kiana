@@ -14,6 +14,7 @@ mod pointer;
 mod progress;
 mod render;
 mod sessions;
+mod settings;
 
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 use crate::terminal_ui::events::{Events, content};
@@ -41,6 +42,7 @@ use uuid::Uuid;
 enum Picker {
     Actions,
     Models,
+    Permissions,
     Effort,
     Skills,
     History,
@@ -75,6 +77,7 @@ struct Ui {
     stash: Option<Editor>,
     picker: Option<Picker>,
     picker_rows: Vec<Choice>,
+    selection: settings::Selection,
     catalog: model_catalog::Refresh,
     resources: Vec<Choice>,
     files: files::FileMenu,
@@ -121,6 +124,7 @@ impl Ui {
             stash: None,
             picker: None,
             picker_rows: Vec::new(),
+            selection: Default::default(),
             catalog: Default::default(),
             resources: Vec::new(),
             files: files::FileMenu::default(),
@@ -347,6 +351,9 @@ impl Ui {
         }
         if self.picker.is_some() {
             return Box::pin(self.picker_key(rpc, key)).await;
+        }
+        if !self.work && is("shift+tab") {
+            return self.cycle_permission();
         }
         if self.path_key(key, rows) {
             return Ok(());

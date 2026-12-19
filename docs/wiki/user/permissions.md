@@ -63,6 +63,16 @@ kiana --permission-mode default \
 
 显式关闭后不会安装默认引擎；沙箱是否启用见 [沙箱与执行隔离](sandbox.md)。
 
+## 在 Agent 会话中切换权限
+
+在主输入框按 `Shift+Tab`，底栏会按 **工作区权限 → 自动编辑 → 只读 → 默认权限 → 工作区权限** 循环。输入框中的草稿会保留。任务运行中也可以切换，下一次工具调用使用新档位，已经开始的操作会继续。切换会清空本会话的「总是允许」记录，保留配置文件里的规则。
+
+点击底栏档位或输入 `/permissions` 查看五档的说明。用 `↑↓` 选择，`Enter` 应用，`Esc` 取消。选中「仅本会话」时不写设置。要给新会话使用，按 `Tab` 或点击「设为默认」再确认。Kiana 只修改用户设置里的 `permissions.mode`。项目策略、管理员策略和启动参数仍按各自优先级生效。
+
+- 「跳过权限检查」只在选择器里提供。它会放行所有工具调用，显式拒绝规则和沙箱限制仍生效。核对警告后按 `Y` 确认，`Esc` 或 `N` 取消。启用 `disableBypassPermissionsMode` 后该档置灰。
+- 计划模式下保持只读。如需切换，先用 `/plan approve` 审批计划，或用 `/plan off` 退出。
+- 在面板按 `Ctrl+O` 或输入 `/permissions report`，分别查看权限规则、请求的沙箱模式与实际生效的沙箱。切换权限档位不会改写沙箱设置。
+
 ## 权限模式
 
 `--permission-mode` 与 settings 的 `permissions.mode` 接受五个规范值：
@@ -411,7 +421,7 @@ S6 统一解析后，`Bash(git status)` 是精确命令。旧版 skills 曾把�
 
 - CLI 规则出现 `Error` 诊断或 glob 编译失败时，打印形如 `Invalid --allow rule "...": ...` 的错误，诊断用 `summary()` 格式，多条用 `; ` 连接。规则被丢弃且只有 `Warning` 时，CLI 仍会报 `Invalid --allow rule "..."`，消息没有诊断摘要。`--print` 下退出码为 1，例如 `--deny 'Bash(git *'` 报 `unbalanced-bracket`。
 - 会话运行期按 `summary()` 格式记录诊断，键路径形如 `permissions.deny.3`。
-- `/permissions` 面板用 `{User|Project|Local|Managed} settings: {diagnostic}` 显示规则诊断，同一 `key_path` 只显示最先遇到的配置层。
+- Agent 的 `/permissions report` 用 `{User|Project|Local|Managed} settings: {diagnostic}` 显示规则诊断，同一 `key_path` 只显示最先遇到的配置层。
 
 API 可通过 `PermissionEngine::rule_diagnostics()` 读取诊断。`kiana doctor` 尚未接入规则诊断。
 
@@ -522,7 +532,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **路径 glob 的根**。Kiana 的 `/` 和 `./` 都指向工作区根，主机绝对路径用 `//`。Claude Code 的 `/` 指向 settings 来源根，迁移时要核对规则依赖的根。
 - **域名规则使用完整主机名**。域名不支持通配符，`*.example.com` 会产生 `invalid-domain`。
 - **Bash 括号语法区分精确和前缀**。`Bash(git status)` 是精确命令，需要前缀时用 `Bash(git status:*)`。
-- **`/permissions` 的界面范围**　Agent 和 Work 会话提供权限与沙箱的只读报告。文本模式也可用 `kiana -p '/permissions'` 查看。编辑配置请使用 `kiana config` 或直接修改 settings 文件。项目和本地配置仅在项目受信任时加载。
+- **其他入口**　Work 项目会话和打印模式的 `/permissions` 保留只读报告。可以运行 `kiana -p '/permissions'` 或使用 JSON 输出。编辑规则请使用 `kiana config` 或直接修改设置文件。项目和本地配置仅在项目受信任时加载。
 - **`apply_patch` 的权限分类**：与 `edit`/`write` 同为「写」，`workspace` / `accept-edits` 对工作区内目标自动放行；目标路径来自补丁解析，客户端自报的路径会被忽略。
 - **MCP 服务器过滤**。`permissions.enabledMcpjsonServers` 和 `disabledMcpjsonServers` 管理共享项目服务器的批准。`allowedMcpServers` 和 `deniedMcpServers` 限制可连接和调用的服务器。 [MCP 项目服务器批准](mcp.md#项目服务器批准) · [MCP 管理员策略](mcp.md#管理员策略)
 

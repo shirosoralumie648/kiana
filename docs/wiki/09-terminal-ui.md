@@ -57,6 +57,10 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 
 [事件适配](../../crates/kiana-coding-agent/src/terminal_ui/events.rs)将工具调用、结果和请求关联到当前回合。[交互卡](../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)一次只处理队首。命令呈现完整文本和工作目录，文件写入呈现目标和内容，长内容分页查看。编辑预览复用 `kiana_tui` 的词级差异计算。对照原文逐段核对后，只采用反色标记，保留终端主题的行色。内容不一致、禁用颜色或超出高亮预算时仍保留原文。审批默认拒绝，选择与提交分两次按键。拒绝理由仅绑定对应请求。未知、过期、重复或已撤销的请求不能得到额外授权。常规审批不提供永久放行。
 
+[权限选择器](../../crates/kiana-coding-agent/src/agent_tui/settings/permissions.rs)在原生 Agent 中接管 `/permissions`，保留 `/permissions report`。主输入框的 `Shift+Tab` 只循环工作区权限、自动编辑、只读和默认权限。运行中也调用同一个会话权限引擎。计划模式禁止切换。跳过权限检查受策略限制，必须完整显示警告后再按 `Y`。保存默认档位时对照用户设置原值，只改 `permissions.mode`，写入冲突时保留当前权限。
+
+[模型面板](../../crates/kiana-coding-agent/src/agent_tui/settings.rs)同时处理 `/model` 和 `/effort`。后者聚焦强度行。面板按模型能力列出可选档位，`←→` 调整，`Tab` 切换保存范围。提交时重新核对目录，选择「设为默认」后通过会话调用 [set_default_model_with_thinking](../../crates/kiana-config/src/settings/manager_model.rs) 一起保存渠道、型号和逐模型强度。Work、经典界面和非交互式命令保留各自的入口。
+
 [计划编辑](../../crates/kiana-coding-agent/src/agent_tui/plan.rs)持有打开时的版本快照。保存前检测版本是否变化。计划审批走[专用请求](../../crates/kiana-server/src/rpc_mode/ui/plan.rs)，由会话核对版本和有效期。用户可继续规划或批准当前版本。普通审批允许显式选择自动编辑，严格模式和进入计划前只读的会话不提供该选项。预选项取自 `planning.approval.defaultChoice`，严格模式固定预选继续规划。普通 RPC 的交互格式不变。退出时取消未决请求、停止活跃回合、恢复终端并收束运行时。
 
 ### 个人工作台
@@ -96,6 +100,7 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 ```bash
 cargo test -p kiana-coding-agent --test u3_terminal
 python3 scripts/test_agent_tui.py
+python3 scripts/test_agent_preferences.py
 python3 scripts/test_interaction_tui.py
 python3 scripts/test_terminal_mouse.py
 python3 scripts/test_work_navigation_tui.py

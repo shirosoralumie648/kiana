@@ -38,7 +38,7 @@ kiana config set defaultThinkingLevel high --string --scope user
 - 设置文件是严格 JSON，不支持注释和尾逗号。
 - 文件内容应为 JSON 对象；顶层数组虽然会被按“下标键对象”展开，但不建议使用。
 - `kiana config get|set|unset|explain` 提供结构化设置管理。不带子命令的旧资源配置 TUI 已弃用，资源管理请使用 `kiana packages`。编辑设置也可以直接修改文件。
-- 在 Agent 使用 `/model` 和 `/effort` 只修改当前会话。持久化默认值请用上面的 `kiana config set` 或编辑设置文件。
+- 在 Agent 的 `/model` 或 `/effort` 面板中，用 `Tab` 切到「设为默认」再确认可一起保存[默认模型与推理强度](models-and-providers.md#账号目录与模型详情)。在 [`/permissions`](permissions.md#在-agent-会话中切换权限) 面板用同样的操作可保存用户默认权限。
 
 `--remote <ssh-location>` 在启动时选择执行文件和 shell 工具的 SSH 工作区。
 `--remote-cwd` 可覆盖 SSH 地址中的目录。会话和模型请求仍由本机进程管理。
@@ -195,7 +195,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `defaultProvider` | string | — | 默认 provider；与 `defaultModel` 配对使用 |
-| `defaultModel` | string | — | 默认模型 ID；Agent 会话的 `/model` 修改只作用于当前会话，持久化需用 `kiana config` 或编辑设置文件 |
+| `defaultModel` | string | — | 默认模型 ID。Agent 的 `/model` 面板选「设为默认」后与渠道和逐模型强度一起保存 |
 | `defaultThinkingLevel` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | — | 全局默认思考等级 |
 | `modelThinkingLevels` | record<string, 同上枚举> | — | 按模型覆盖思考等级；键为精确的 `provider/id`，不做 glob |
 | `enabledModels` | string[] | — | 可用 glob 与模糊匹配，影响 Kiana 新会话的默认模型候选和会话模型循环范围；显式 `--model` 覆盖此范围，当前 Agent 会话的 `/model` 菜单不按此键过滤 |

@@ -210,6 +210,19 @@ impl Ui {
         if let Some(picker) = self.picker {
             let keys = match picker {
                 _ if w < 21 => "Enter  Esc",
+                Picker::Permissions if w >= 49 => "↑↓ 选择   Tab 保存范围   Enter 确认   Esc 返回",
+                Picker::Models if !self.work && !self.has_effort_choice() => {
+                    if w >= 46 {
+                        "↑↓ 模型   Tab 保存范围   Enter 确认   Esc 返回"
+                    } else {
+                        "↑↓ 模型  Tab 范围  Enter 确认"
+                    }
+                }
+                Picker::Models if !self.work && w >= 58 => {
+                    "↑↓ 模型   ←→ 强度   Tab 保存范围   Enter 确认   Esc 返回"
+                }
+                Picker::Models if !self.work => "↑↓ 模型  ←→ 强度  Enter 确认",
+                Picker::Permissions => "↑↓ 选择  Enter 确认",
                 Picker::Sessions | Picker::Fork if w >= 37 && self.events.active() => {
                     "↑↓ 浏览   本轮结束后可切换   Esc 返回"
                 }
@@ -334,6 +347,9 @@ impl Ui {
         let pending = self.dialogs.len();
         if let Some(req) = self.dialogs.front_mut() {
             return req.render_into(t, cols, rows, pending, &mut self.hits);
+        }
+        if self.selection.confirming() {
+            return self.bypass_frame(cols, rows);
         }
         if let Some(frame) = self.render_diff(cols, rows, mouse_enabled) {
             return frame;

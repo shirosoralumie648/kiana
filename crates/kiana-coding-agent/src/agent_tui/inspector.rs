@@ -6,13 +6,21 @@ use std::path::Path;
 
 impl Ui {
     pub(super) fn permission(&self) -> (Ink, &'static str) {
-        match self.session.permission_mode().map(|mode| mode.as_str()) {
-            Some("read-only") => (Blue, "只读"),
-            Some("accept-edits") => (Peach, "自动编辑"),
-            Some("workspace") => (Hint, "工作区权限"),
-            Some("bypass") => (Red, "跳过权限检查"),
-            _ => (Hint, "默认权限"),
-        }
+        use kiana_policy::PermissionMode::*;
+        let Some(mode) = self.session.permission_mode() else {
+            return if self.work {
+                (Hint, "默认权限")
+            } else {
+                (Red, "权限检查已关闭")
+            };
+        };
+        let ink = match mode {
+            ReadOnly => Blue,
+            AcceptEdits => Peach,
+            BypassPermissions => Red,
+            Workspace | Default => Hint,
+        };
+        (ink, settings::label(mode))
     }
 
     pub(super) fn session_summary(&self) -> String {

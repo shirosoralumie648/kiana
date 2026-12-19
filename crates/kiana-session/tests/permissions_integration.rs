@@ -614,6 +614,11 @@ async fn allow_always_session_stops_further_prompts() {
             2,
             "only the first call should open the two selectors (choice + scope)"
         );
+        assert!(harness.session.permission_session_allow_count() > 0);
+        harness
+            .session
+            .set_permission_mode(PermissionMode::ReadOnly);
+        assert_eq!(harness.session.permission_session_allow_count(), 0);
         harness.cleanup();
     })
     .await;
@@ -908,6 +913,45 @@ async fn yes_auto_approval_allows_static_bash_and_audits_the_decision() {
             "auto-approval must not emit permission_denied"
         );
         harness.cleanup();
+    })
+    .await;
+}
+
+/// Exercise the actual next built-in tool request. A menu change must not
+/// depend on reopening a session or rebuilding a client-side registry.
+#[tokio::test]
+async fn switching_to_read_only_blocks_the_next_write_even_with_auto_approval() {
+    run(async {
+        let h = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "accept-edits"}))),
+            ..Default::default()
+        })
+        .await;
+        let path = h.temp_dir.path().join("do-not-create.txt");
+        h.session.set_auto_approve_ask(true);
+        h.session.set_permission_mode(PermissionMode::ReadOnly);
+        let args = IndexMap::from([
+            ("path".to_owned(), json!(path.to_string_lossy())),
+            ("content".to_owned(), json!("should be blocked")),
+        ]);
+        h.set_responses(vec![
+            tool_call_step("write", args),
+            faux_text_response("stopped"),
+        ]);
+        h.session
+            .prompt("write a file".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        let denied = h.events_of_type("permission_denied");
+        assert!(
+            matches!(denied.as_slice(),
+                [AgentSessionEvent::PermissionDenied {tool_name, reason, ..}]
+                if tool_name == "write" && reason.contains("read-only")
+            ),
+            "{denied:?}"
+        );
+        h.cleanup();
     })
     .await;
 }

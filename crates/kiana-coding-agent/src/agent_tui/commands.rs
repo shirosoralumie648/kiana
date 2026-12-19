@@ -13,7 +13,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("effort", "调整推理强度"),
     ("skills", "选择当前会话技能"),
     ("history", "查找输入历史  ·  Ctrl+R"),
-    ("permissions", "检查权限和沙箱"),
+    ("permissions", "查看或切换权限"),
     ("tools", "展开或折叠工具输出  ·  Ctrl+O"),
     ("context", "估算下次请求的上下文占用"),
     ("runtime", "检查渠道、模型和遥测"),
@@ -74,6 +74,7 @@ impl Ui {
     // must not change the ID under the selection. Revalidate it on submit.
     pub(super) fn pick(&mut self, kind: Picker) {
         let mut items = Vec::new();
+        self.selection = Default::default();
         match kind {
             Picker::Actions => {
                 if self.work {
@@ -91,10 +92,16 @@ impl Ui {
                     }
                 }
                 for (id, hint) in ACTIONS {
+                    let hint = if self.work && *id == "permissions" {
+                        "检查权限和沙箱"
+                    } else {
+                        hint
+                    };
                     items.push(Choice::new(*id, &format!("/{id}"), hint))
                 }
                 if !self.work {
                     for (name, hint) in [
+                        ("permissions report", "查看权限和沙箱报告"),
                         ("resume", "切换本项目会话  ·  Ctrl+G"),
                         ("new", "新建会话  ·  Ctrl+N"),
                         ("fork", "从之前的问题创建分支"),
@@ -125,10 +132,15 @@ impl Ui {
                     items.push(Choice::new(i.to_string(), text, ""));
                 }
             }
+            Picker::Permissions => items = self.permission_choices(),
             Picker::Models => {
                 let active = self.session.model();
                 for model in self.session.model_runtime().get_available_snapshot() {
                     let key = format!("{}/{}", model.provider, model.id);
+                    if !self.work {
+                        self.selection
+                            .add_model(&self.session, &key, &model, active.as_ref());
+                    }
                     let prefix = if active
                         .as_ref()
                         .is_some_and(|a| a.id == model.id && a.provider == model.provider)
@@ -161,7 +173,7 @@ impl Ui {
         }
         self.picker = Some(kind);
         self.query = Editor::default();
-        self.selected = if matches!(kind, Picker::Models | Picker::Effort) {
+        self.selected = if matches!(kind, Picker::Models | Picker::Effort | Picker::Permissions) {
             items
                 .iter()
                 .position(|v| v.hint.starts_with('✓'))
@@ -176,6 +188,7 @@ impl Ui {
         self.sessions.cancel();
         self.picker = None;
         self.picker_rows.clear();
+        self.selection = Default::default();
     }
 
     pub(super) fn choices(&self) -> std::borrow::Cow<'_, [Choice]> {
@@ -189,22 +202,14 @@ impl Ui {
     pub(super) async fn picker_key(&mut self, rpc: &mut Rpc, key: &str) -> Result<(), String> {
         let is = |s| matches_key(key, s);
         let kind = self.picker.unwrap();
-        if kind == Picker::Models {
-            if is("ctrl+r") {
-                self.start_catalog(true, "")?;
-                return Ok(());
-            }
-            if is("ctrl+o") {
-                let selected = self
-                    .choices()
-                    .get(self.selected)
-                    .cloned()
-                    .ok_or("没有选中的模型。")?;
-                let text = model_catalog::details(&self.session, &selected.id)?;
-                self.close_picker();
-                self.feed.note(false, text);
-                return Ok(());
-            }
+        if !self.work
+            && matches!(kind, Picker::Permissions | Picker::Models)
+            && self.setting_key(kind, key).await?
+        {
+            return Ok(());
+        }
+        if kind == Picker::Models && self.catalog_key(key)? {
+            return Ok(());
         }
         if kind == Picker::Files
             && is("backspace")
@@ -287,6 +292,7 @@ impl Ui {
                 | Picker::History
                 | Picker::Files
                 | Picker::Sessions
+                | Picker::Permissions
                 | Picker::Fork => unreachable!(),
                 Picker::Models | Picker::Effort => {
                     let name = if kind == Picker::Models {
@@ -304,68 +310,6 @@ impl Ui {
             self.query.key(key);
             self.selected = 0;
         }
-        Ok(())
-    }
-
-    fn start_catalog(&mut self, force: bool, provider: &str) -> Result<(), String> {
-        self.catalog
-            .start(self.session.model_runtime(), force, provider)?;
-        if force {
-            self.notice = "正在刷新模型目录…".into();
-        }
-        Ok(())
-    }
-
-    pub(super) async fn poll_catalog(&mut self) -> bool {
-        let Some(status) = self.catalog.poll().await else {
-            return false;
-        };
-        if self.picker == Some(Picker::Models) {
-            let focused = self.choices().get(self.selected).map(|row| row.id.clone());
-            let query = std::mem::take(&mut self.query);
-            self.pick(Picker::Models);
-            self.query = query;
-            self.selected = focused
-                .and_then(|id| self.choices().iter().position(|row| row.id == id))
-                .unwrap_or_else(|| self.selected.min(self.choices().len().saturating_sub(1)));
-            self.notice = status;
-        }
-        true
-    }
-
-    async fn model(&mut self, key: &str) -> Result<(), String> {
-        self.idle()?;
-        let (action, arg) = key.split_once(' ').unwrap_or((key, ""));
-        if action == "info" {
-            self.feed
-                .note(false, model_catalog::details(&self.session, arg.trim())?);
-            return Ok(());
-        }
-        if key.is_empty() || action == "refresh" {
-            self.start_catalog(action == "refresh", arg.trim())?;
-            self.pick(Picker::Models);
-            return Ok(());
-        }
-        let model = model_catalog::lookup(&self.session, key)?;
-        let id = format!("{}/{}", model.provider, model.id);
-        self.session
-            .set_model(model, Default::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        self.context_percent.take();
-        self.notice = format!("已切换至 {id}");
-        Ok(())
-    }
-    fn effort(&mut self, key: &str) -> Result<(), String> {
-        self.idle()?;
-        if !self.session.supports_thinking() {
-            return Err("当前模型不支持调整推理强度。".into());
-        }
-        if key.is_empty() {
-            self.pick(Picker::Effort);
-            return Ok(());
-        }
-        self.notice = model_catalog::set_effort(&self.session, key)?;
         Ok(())
     }
 
@@ -484,9 +428,9 @@ impl Ui {
             "/help" | "/" => self.feed.note(
                 false,
                 if self.work {
-                    format!("{HELP}\n\n/work list  查看工作     /work home  回到管家")
+                    format!("{HELP}\n/model 选择模型    /effort 调整推理强度    /permissions 检查权限\n\n/work list  查看工作     /work home  回到管家")
                 } else {
-                    format!("{HELP}\nCtrl+N 新建会话    Ctrl+G 或 /resume 恢复会话    /fork 从旧问题创建分支")
+                    format!("{HELP}\nShift+Tab 切换权限档位    /permissions 查看或切换权限    /permissions report 查看权限与沙箱\n/model ↑↓ 选模型，←→ 调推理强度，Tab 切换保存范围    /effort 聚焦强度\nCtrl+N 新建会话    Ctrl+G 或 /resume 恢复会话    /fork 从旧问题创建分支")
                 },
             ),
             "/new" if !self.work && args.is_empty() => return Box::pin(self.switch_to(rpc, None)).await,
@@ -503,6 +447,7 @@ impl Ui {
                 self.pick(kind);
                 self.query = Editor::new(args)
             }
+            "/permissions" if !self.work => return self.permission_panel(args),
             "/model" => return self.model(args).await,
             "/effort" => return self.effort(args),
             "/plan" => return Box::pin(self.plan(rpc, command)).await,
@@ -565,4 +510,4 @@ impl Ui {
     }
 }
 
-const HELP: &str = "Kiana · 快捷键\nEnter 发送    Ctrl+J / Shift+Enter 换行    ↑↓ 输入历史或多行移动\nCtrl+P 命令    Ctrl+O 全部工具输出    Alt+O 最近一项    PgUp / PgDn 翻页\nCtrl+R 查找输入历史    Ctrl+S 暂存或换回草稿    /skills 选择技能\n运行中 Enter 追加    Tab 排队    ↑ 取回    Ctrl+Q 暂停或继续队列\nCtrl+Z 撤销    Alt+Z 重做    Ctrl+←/→ 按词移动    Ctrl+W 剪切上个词    Ctrl+Y 粘回\n鼠标点选    滚轮翻阅    Ctrl+\\ 切换终端选字复制\nEsc 停止当前任务    Ctrl+C 清空输入或退出\n/model 选择模型    /effort 调整推理强度    /permissions 检查权限\n/plan 先做计划    /plan status 查看计划    /plan off 退出计划\n/plan edit 编辑正文    /plan approve 提交当前版本\n/attach 路径 添加图片    /copy 复制回复    /quit 退出";
+const HELP: &str = "Kiana · 快捷键\nEnter 发送    Ctrl+J / Shift+Enter 换行    ↑↓ 输入历史或多行移动\nCtrl+P 命令    Ctrl+O 全部工具输出    Alt+O 最近一项    PgUp / PgDn 翻页\nCtrl+R 查找输入历史    Ctrl+S 暂存或换回草稿    /skills 选择技能\n运行中 Enter 追加    Tab 排队    ↑ 取回    Ctrl+Q 暂停或继续队列\nCtrl+Z 撤销    Alt+Z 重做    Ctrl+←/→ 按词移动    Ctrl+W 剪切上个词    Ctrl+Y 粘回\n鼠标点选    滚轮翻阅    Ctrl+\\ 切换终端选字复制\nEsc 停止当前任务    Ctrl+C 清空输入或退出\n/plan 先做计划    /plan status 查看计划    /plan off 退出计划\n/plan edit 编辑正文    /plan approve 提交当前版本\n/attach 路径 添加图片    /copy 复制回复    /quit 退出";

@@ -39,6 +39,10 @@ class Model(BaseHTTPRequestHandler):
                 self.tool("edit", dict(path="dialog.txt", edits=[
                     dict(oldText="请输入密码继续\n", newText="请输入账号继续\n")
                 ]))
+            elif "DELAY_WRITE" in prompt:
+                self.chunk({"content": "正在核对写入"})
+                self.server.release.wait(timeout=20)
+                self.tool("write", dict(path="delayed.txt", content="MUST_NOT_BE_WRITTEN"))
             elif "CHECK_WRITE" in prompt:
                 self.tool("write", dict(path="approval.txt", content="APPROVAL_SENTINEL"))
             elif "CHECK_COMMAND" in prompt:
@@ -108,6 +112,9 @@ class Terminal(unittest.TestCase):
             models = conf["providers"]["fixture"]["models"]
             models.append({**models[0], "id": "local-second", "name": "Second"})
             path.write_text(json.dumps(conf))
+        self.launch_agent()
+
+    def launch_agent(self):
         self.master, slave = pty.openpty()
         self.addCleanup(os.close, self.master)
         self.size(self.height, self.width)

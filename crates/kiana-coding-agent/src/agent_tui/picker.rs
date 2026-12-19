@@ -12,6 +12,35 @@ fn command_hint(query: &str) -> &'static str {
 }
 
 impl Ui {
+    fn empty_catalog(
+        &self,
+        w: usize,
+        cap: usize,
+        hits: &mut Hits<Target>,
+        y: usize,
+    ) -> Vec<String> {
+        wrap(
+            "尚无可用模型。Ctrl+R 刷新目录，或在终端运行 kiana auth login --provider 渠道名。",
+            w,
+        )
+        .into_iter()
+        .take(cap)
+        .enumerate()
+        .map(|(offset, s)| {
+            let hint = "Ctrl+R 刷新";
+            if let Some((prefix, _)) = s.split_once(hint) {
+                hits.row(
+                    visible_width(prefix),
+                    y + offset,
+                    visible_width(hint),
+                    Target::Key("\x12"),
+                );
+            }
+            self.theme.ink(Peach, &s)
+        })
+        .collect()
+    }
+
     pub(super) fn picker_lines(
         &self,
         kind: Picker,
@@ -40,26 +69,7 @@ impl Ui {
             return vec![t.ink(Hint, &format!("  {tip}  ·  Esc 返回"))];
         }
         if items.is_empty() && kind == Picker::Models && self.query.text.is_empty() {
-            return wrap(
-                "尚无可用模型。Ctrl+R 刷新目录，或在终端运行 kiana auth login --provider 渠道名。",
-                w,
-            )
-            .into_iter()
-            .take(cap)
-            .enumerate()
-            .map(|(offset, s)| {
-                let hint = "Ctrl+R 刷新";
-                if let Some((prefix, _)) = s.split_once(hint) {
-                    hits.row(
-                        visible_width(prefix),
-                        y + offset,
-                        visible_width(hint),
-                        Target::Key("\x12"),
-                    );
-                }
-                t.ink(Peach, &s)
-            })
-            .collect();
+            return self.empty_catalog(w, cap, hits, y);
         }
         if items.is_empty()
             && self.query.text.is_empty()
@@ -74,9 +84,13 @@ impl Ui {
                 },
             )];
         }
+        if !self.work && matches!(kind, Picker::Models | Picker::Permissions) {
+            return self.settings_lines(kind, &items, w, cap, hits, y);
+        }
         let name = match kind {
             Picker::Actions => "命令",
             Picker::Models => "选择模型",
+            Picker::Permissions => "权限",
             Picker::Effort => "推理强度",
             Picker::Skills => "当前会话技能",
             Picker::History => "输入历史",
