@@ -34,6 +34,7 @@ kiana-protocol = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
+kiana-host = { workspace = true }
 kiana-config = { workspace = true }
 kiana-tui = { workspace = true }
 kiana-session-core = { workspace = true }

@@ -43,8 +43,9 @@ token 的本机 WebSocket 接入 Kiana RPC。Kiana 保持会话、模型、工�
 ## 2. 分层与依赖方向
 
 ```text
-L14  kiana-evals
-L13  kiana-coding-agent  kiana-host
+L15  kiana-evals
+L14  kiana-coding-agent
+L13  kiana-host
 L12  kiana-interactive  kiana-server
 L11  kiana-session  组装可运行的 AgentSession
 L10  kiana-resources

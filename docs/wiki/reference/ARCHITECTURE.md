@@ -101,8 +101,9 @@ L9   kiana-extensions
 L10  kiana-resources
 L11  kiana-session
 L12  kiana-interactive  kiana-server
-L13  kiana-coding-agent  kiana-host
-L14  kiana-evals
+L13  kiana-host
+L14  kiana-coding-agent
+L15  kiana-evals
 ```
 
 ### 2.2 边（每条边都有实际用途，不允许“顺手加依赖”）

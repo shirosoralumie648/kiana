@@ -3114,6 +3114,7 @@ dependencies = [
  "kiana-core",
  "kiana-ext-api",
  "kiana-extensions",
+ "kiana-host",
  "kiana-interactive",
  "kiana-json",
  "kiana-memory",

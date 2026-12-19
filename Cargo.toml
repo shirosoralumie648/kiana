@@ -67,6 +67,7 @@ kiana-extensions = { path = "crates/kiana-extensions", default-features = false,
 kiana-interactive = { path = "crates/kiana-interactive" }
 kiana-server = { path = "crates/kiana-server", default-features = false }
 kiana-coding-agent = { path = "crates/kiana-coding-agent" }
+kiana-host = { path = "crates/kiana-host" }
 kiana-memory = { path = "crates/kiana-memory" }
 kiana-lsp = { path = "crates/kiana-lsp" }
 kiana-protocol = { path = "crates/kiana-protocol" }
