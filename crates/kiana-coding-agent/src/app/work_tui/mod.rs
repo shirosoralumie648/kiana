@@ -159,6 +159,7 @@ struct Ui {
     cmd: Option<Editor>,
     drafts: BTreeMap<String, Editor>,
     message: String,
+    refresh_error: Option<String>,
     history: Vec<(String, String)>,
     waiting: String,
     pending: Option<reply::Reply>,
@@ -212,6 +213,7 @@ impl Ui {
             cmd: None,
             drafts: BTreeMap::new(),
             message: String::new(),
+            refresh_error: None,
             waiting: String::new(),
             pending: None,
             search: None,
@@ -392,7 +394,11 @@ impl Ui {
     }
     fn refresh(&mut self) -> Result<bool> {
         self.sync_chat();
-        let board = self.office.board()?;
+        // The team file is optional. Keep its last readable view while the
+        // project ledger advances. Office::apply still checks the file on disk.
+        let board = self.office.board();
+        self.refresh_error = board.as_ref().err().cloned();
+        let board = board.unwrap_or_else(|_| Rc::clone(&self.board));
         let portfolio = self.session.desk_overview()?;
         self.progress = kiana_session::personal_home::progress::overview(&board, &portfolio);
         if board.revision == self.board.revision && portfolio == self.portfolio {
@@ -517,7 +523,7 @@ pub(super) async fn open(
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(850);
             if let Err(e) = ui.refresh() {
-                ui.message = e;
+                ui.refresh_error = Some(e);
             }
             draw = true;
         }

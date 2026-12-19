@@ -548,7 +548,7 @@ class Desk(unittest.TestCase):
         self.assertIn("预算助理", msg)
         self.assertIn("/not-a-command", msg)
 
-    def test_broken_teams_do_not_erase_the_pm_or_get_replaced(self):
+    def start_with_future_teams(self):
         self.press("\x04")
         self.assertEqual(self.proc.wait(timeout=10), 0)
         path = self.root / "agent" / "http-daemon" / "personal-pm" / "teams.json"
@@ -556,15 +556,33 @@ class Desk(unittest.TestCase):
         path.write_bytes(data)
         path.chmod(0o600)
         self.start()
+        return path, data
+
+    def test_broken_teams_do_not_erase_the_pm_or_get_replaced(self):
+        path, data = self.start_with_future_teams()
         self.key("\x1b[200~照常聊天\x1b[201~\r", "已收到管家消息")
         self.key("\x1b[18~", "产品研发组")
         self.key("\r", "创建产品研发组")
         self.key("\r", "未能保存")
+        # A passive refresh must not replace the outcome of the user's action.
+        time.sleep(1.1)
+        self.size(31, 104)
+        self.expect("未能保存", 4)
         self.press("\x04")
         self.assertEqual(self.proc.wait(timeout=10), 0)
         self.assertEqual(path.read_bytes(), data)
         self.assertEqual(len(self.requests), 1)
         self.assertNotIn("preserve", json.dumps(self.requests))
+
+    def test_unreadable_teams_do_not_freeze_the_project_list(self):
+        path, data = self.start_with_future_teams()
+        self.setup_site()
+        self.key("\x1bOQ", "进行中")
+        self.site_cli("dispatch", "gallery", "独立项目更新", "--accept", "file:README.md exists")
+        self.expect("独立项目更新", 5)
+        self.assertEqual(self.tickets()[0]["state"], "queued")
+        self.assertEqual(path.read_bytes(), data)
+        self.assertFalse(self.requests)
 
     def test_teaching_and_direct_assignment_stay_out_of_private_chat(self):
         self.create_team()

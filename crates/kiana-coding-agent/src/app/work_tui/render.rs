@@ -410,8 +410,12 @@ impl Ui {
     }
     fn alert(&self, w: usize) -> Option<String> {
         let diagnostic = self.office.diagnostic();
+        // A timer tick can coincide with a keypress, before the first paint
+        // of its result. Keep that result visible until the next user action.
         let text = if !self.message.is_empty() {
             &self.message
+        } else if let Some(reason) = &self.refresh_error {
+            reason
         } else {
             diagnostic.as_deref().unwrap_or(&self.local.status)
         };
