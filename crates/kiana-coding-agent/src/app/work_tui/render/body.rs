@@ -53,8 +53,14 @@ impl Ui {
                 let body = match &self.page {
                     Page::Document(_, text) => wrap(text, w),
                     Page::Dispatch => {
-                        self.card_painted = cap > 0;
-                        dispatch::card_lines(t, self.card.as_ref(), w)
+                        // A title or a clipped action alone is not a review.
+                        // Make room for the project and first policy/warning.
+                        self.card_painted = cap >= 4 && w >= visible_width("Enter 开始   Esc 放弃");
+                        if self.card_painted {
+                            dispatch::card_lines(t, self.card.as_ref(), w)
+                        } else {
+                            wrap("请放大终端核对派工卡。Esc 放弃。", w)
+                        }
                     }
                     Page::Ticket(id) => self
                         .ticket(id)
@@ -200,6 +206,7 @@ impl Ui {
             t.ink(
                 Strong,
                 match self.page {
+                    Page::Progress => "工单和团队任务会显示在这里",
                     Page::Tasks => "任务会显示在这里",
                     Page::Files => "产物按交付版本归档",
                     Page::Projects => "连接第一个项目",

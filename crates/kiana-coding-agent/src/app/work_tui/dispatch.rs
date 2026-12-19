@@ -37,6 +37,9 @@ impl Ui {
     }
 
     pub(super) fn card_hints(&self) -> &'static str {
+        if !self.card_painted {
+            return "Esc 放弃";
+        }
         let Some(review) = &self.card else {
             return "Esc 返回";
         };
@@ -103,7 +106,7 @@ impl Ui {
             return Err("请核对派工卡下方的可用操作。".into());
         }
         if !cancel && !self.card_painted {
-            return Err("请先查看派工卡。".into());
+            return Err("请放大终端核对派工卡。".into());
         }
         let review = self.card.take().ok_or("请重新打开派工卡。")?;
         self.previous();

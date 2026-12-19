@@ -49,6 +49,9 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
             true,
         );
     } else {
+        if let Some(warning) = view["permissionWarning"].as_str() {
+            section("请核对项目权限", warning, true);
+        }
         let mode = policy["mode"].as_str().unwrap_or_default();
         let route = policy["engagement"].as_str().unwrap_or_default();
         let budget = policy["budget"].as_str().unwrap_or_default();
@@ -58,7 +61,7 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
                 "{mode} · {budget} · 路由 {route}\n走项目 PM 时，规划和执行共享 {} token 上限。",
                 policy["projectPmBudget"]
             ),
-            matches!(mode, "off" | "bypassPermissions" | "bypass-permissions"),
+            view["permissionWarning"].is_string(),
         );
     }
     if let Some(member) = card["assignment"]["member"].as_str() {

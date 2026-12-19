@@ -110,6 +110,79 @@ test('a failed check appears once, survives reconnect and can be dismissed witho
   assert.equal(requests.length,before);
 });
 
+test('a v5 failure is reported once, read access preserves the file, retry links a separate ticket', {
+  timeout:90000,
+}, async t => {
+  const {initProject,cli,open,close,env,requests} = await fixture(t);
+  await initProject();
+  await cli('link','gallery');
+  await cli('dispatch','gallery','核对旧版说明','--accept','file:README.md exists');
+  const path = join(env.KIANA_CODING_AGENT_DIR,'http-daemon','personal-pm','portfolio.json');
+  const legacy = JSON.parse(await readFile(path,'utf8'));
+  // Model the pre-v7 ledger after an early failure without a Run or receipt.
+  assert.equal(legacy.version,5);
+  const original = legacy.tickets[0];
+  original.state = 'failed';
+  const bytes = JSON.stringify(legacy);
+  await writeFile(path,bytes);
+  let web = await open('--project-dir','.');
+  const view = await web.read();
+  const {id} = original;
+  const [row] = view.portfolio.tickets;
+  assert.equal(view.progress.action,1);
+  assert.equal(row.activity.startedAtMs,undefined);
+  assert.deepEqual(row.activity.reports,[{state:'failed',atMs:original.updatedAtMs,read:false}]);
+  await close();
+  web = await open('--project-dir','.');
+  assert.deepEqual((await web.read()).portfolio.tickets[0].activity,row.activity);
+  const follow = await preview(web,id,'复查后再交付');
+  assert.equal(follow.card.parent,id);
+  assert.equal((await web.read()).portfolio.tickets.length,1);
+  assert.equal(await readFile(path,'utf8'),bytes);
+  assert.equal(requests.length,0);
+  assert.equal((await decide(web,follow)).status,200);
+  const done = await waitFor(web,v => v.portfolio.tickets.some(r => r.state === 'accepted'));
+  assert.equal(done.portfolio.tickets.find(r=>r.id!==id).activity.parent,id);
+  assert.equal(done.progress.action,1);
+  assert.equal((await web.post('dispatch',{action:'read',id,state:'failed'})).status,200);
+  assert.equal((await web.read()).progress.action,0);
+  const migrated = JSON.parse(await readFile(path,'utf8'));
+  assert.equal(migrated.version,7);
+  assert.deepEqual(migrated.tickets[0],original);
+  assert.deepEqual(migrated.activity[id].reports,[{...row.activity.reports[0],read:true}]);
+});
+
+test('seven-day delivery history uses the acceptance time and leaves the full ledger intact', {
+  timeout:60000,
+}, async t => {
+  const {initProject,cli,open,close,env,requests} = await fixture(t);
+  await initProject();
+  await cli('link','gallery');
+  await cli('dispatch','gallery','核对说明','--accept','file:README.md exists');
+  const {id} = JSON.parse(await cli('portfolio','--json')).tickets[0];
+  await cli('take',id);
+  const path = join(env.KIANA_CODING_AGENT_DIR,'http-daemon','personal-pm','portfolio.json');
+  const ledger = JSON.parse(await readFile(path,'utf8'));
+  const [event] = ledger.activity[id].reports;
+  assert.equal(event.state,'accepted');
+  const count = requests.length;
+  // Advance the age of the actual verdict while keeping a newer ticket update.
+  for (const days of [2,8]) {
+    event.atMs = Date.now() - days * 86400000;
+    ledger.tickets[0].createdAtMs = event.atMs - 2000;
+    ledger.activity[id].startedAtMs = event.atMs - 1000;
+    await writeFile(path,JSON.stringify(ledger));
+    const web = await open();
+    const state = await web.read();
+    assert.equal(state.progress.today,0);
+    assert.deepEqual(state.progress.items.map(i=>i.group),days === 2 ? ['delivered'] : []);
+    assert.equal(state.portfolio.tickets[0].state,'accepted');
+    assert.deepEqual(state.portfolio.tickets[0].activity.reports,[event]);
+    assert.equal(requests.length,count);
+    await close();
+  }
+});
+
 test('a changed policy or charter invalidates a live review, no hidden enqueue', {timeout:90000}, async t => {
   const {cli,open,env} = await fixture(t);
   await cli('link','gallery');
@@ -120,8 +193,11 @@ test('a changed policy or charter invalidates a live review, no hidden enqueue',
   settings.workEngagement = {projectPmBudget:33000};
   await writeFile(path, JSON.stringify(settings));
   assert.equal((await decide(web,first)).status,409);
+  settings.permissions = {mode:'bypass'};
+  await writeFile(path, JSON.stringify(settings));
   const fresh = await preview(web);
   assert.equal(fresh.policy.projectPmBudget,33000);
+  assert.match(fresh.permissionWarning,/跳过权限检查/);
   await cli('charter','gallery','--revision','0','--goal','新版目标');
   assert.equal((await decide(web,fresh)).status,409);
   assert.equal((await web.read()).portfolio.tickets.length,0);

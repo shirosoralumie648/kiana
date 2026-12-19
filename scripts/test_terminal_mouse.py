@@ -221,13 +221,38 @@ class WorkMouse(Mouse):
     def test_narrow_keyboard_and_modal_isolation(self):
         self.size(18, 54)
         self.expect("和管家聊聊")
-        self.point("任务", "任务会显示在这里")
+        self.point("进度", "暂无进行中的工作")
         self.point("产物", "产物按交付版本归档")
         self.key("\x1bOP", "使用团队模板")
         self.point("手动分工", "负责人")
-        self.point("任务")
+        self.point("进度")
         self.point("放弃", "使用团队模板", index=-1)
         self.assertFalse(self.requests)
+        self.quit()
+
+
+class WorkDispatchMouse(Mouse):
+    args = ["work"]
+    setup_site = agent.work.Desk.setup_site
+    site_cli = agent.work.Desk.site_cli
+    tickets = agent.work.Desk.tickets
+    linked_desk = agent.work.Desk.linked_desk
+
+    def test_card_and_system_report_buttons(self):
+        self.server.RequestHandlerClass = agent.work.Stub
+        self.linked_desk()
+        self.assertEqual(self.tickets(), [])
+        self.point("Enter 开始")
+        self.expect("系统 · gallery · 已通过验收", 45)
+        before = len(self.requests)
+        self.point("返工…", "返工要求")
+        self.key("\x1b", "工单详情")
+        self.key("\x1bOP", "系统 · gallery · 已通过验收")
+        self.point("收下", "已标为已读")
+        row, = self.tickets()
+        self.assertTrue(row["activity"]["reports"][0]["read"])
+        self.assertEqual(row["state"], "accepted")
+        self.assertEqual(len(self.requests), before)
         self.quit()
 
 

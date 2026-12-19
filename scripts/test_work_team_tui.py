@@ -170,10 +170,7 @@ class Desk(unittest.TestCase):
         self.key("\r", "创建产品研发组")
         self.key("\r", "需求评审")
 
-    def test_browser_shares_one_writer_with_the_terminal(self):
-        self.setup_site()
-        self.server.site = False
-        self.open_authorized()
+    def open_companion(self):
         self.size(32, 140)
         self.key("/web", "Enter 执行")
         launch = self.key("\r", "按 C 复制")
@@ -193,6 +190,45 @@ class Desk(unittest.TestCase):
                 return json.loads(result.read()) if want < 400 else None
             finally:
                 http.close()
+
+        return call, key
+
+    def test_companion_shares_the_report_but_cannot_launch_a_terminal_card(self):
+        call, _ = self.open_companion()
+        self.key("\x1bOP", "和管家聊聊")
+        self.linked_desk()
+        desk = call()
+        self.assertTrue(desk["dispatch"])
+        self.assertIsNone(desk["execution"])
+        card = call("dispatch", dict(action="preview", revision=desk["revision"]))
+        self.assertTrue(card["card"]["linked"])
+        self.assertIsNone(card["policy"])
+        call("dispatch", dict(action="resolve", revision=card["revision"], token=card["token"],
+                              choice="start"), 409)
+        self.assertFalse(self.tickets())
+
+        self.press("\r")
+        self.expect("系统 · gallery · 已通过验收", 45)
+        before = len(self.requests)
+        state = call()
+        row, = state["portfolio"]["tickets"]
+        event, = row["activity"]["reports"]
+        self.assertEqual((event["state"], event["read"]), ("accepted", False))
+        self.assertNotIn("PRIVATE_SITE_RESULT", json.dumps(state))
+        self.assertEqual(row["activity"], self.tickets()[0]["activity"])
+        self.key("\x1bOQ", "近 7 天已交付 1")
+        self.key("\r", "工单详情")
+        self.key("a", "已标为已读")
+        updated, = call()["portfolio"]["tickets"]
+        self.assertEqual(updated["activity"]["reports"], [dict(event, read=True)])
+        self.assertEqual(updated["state"], "accepted")
+        self.assertEqual(len(self.requests), before)
+
+    def test_browser_shares_one_writer_with_the_terminal(self):
+        self.setup_site()
+        self.server.site = False
+        self.open_authorized()
+        call, key = self.open_companion()
 
         def settled():
             # The TUI shows streamed text before the shared desk commits it.
@@ -374,6 +410,20 @@ class Desk(unittest.TestCase):
         self.key("\x1bOP", "系统 · gallery · 已通过验收")
         self.assertEqual(len(self.tickets()[0]["activity"]["reports"]), 1)
         self.assertEqual(len(self.requests), before)
+
+    def test_a_hidden_dispatch_cannot_start_and_bypass_has_a_warning(self):
+        settings = self.root / "agent" / "settings.json"
+        config = json.loads(settings.read_text())
+        config["permissions"] = {"mode": "bypass"}
+        settings.write_text(json.dumps(config))
+        self.setup_site()
+        self.key("\x1b[200~请交给 gallery 核对说明 CARD_TEST\x1b[201~\r", "跳过权限检查")
+        self.size(7, 21)
+        self.expect("请放大终端")
+        self.press("\r")
+        self.key("\x1b", "已关闭派工卡")
+        self.assertFalse(self.tickets())
+        self.assertEqual(len(self.requests), 2)
 
     def test_edit_dispatch_is_a_local_draft(self):
         self.linked_desk()

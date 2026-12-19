@@ -106,6 +106,7 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       if (!card.linked) field('尚未登记','先在项目目录运行 kiana work link ' + card.project + '，然后重新提出要求。');
       else if (!policy) field('未授权执行','请在终端用 --project-dir 指定接单项目，并按需提供上游目录。');
       else {
+        if (data.permissionWarning) body.append(node('p',data.permissionWarning,'dispatch-warning'));
         field('执行权限与预算',policy.mode + ' · ' + policy.budget + ' · 路由 ' + policy.engagement +
           '\n走项目 PM 时，规划和执行共享 ' + policy.projectPmBudget + ' token 上限。');
       }

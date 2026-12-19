@@ -63,7 +63,18 @@ impl DispatchReview {
     }
 
     pub fn view(&self) -> Value {
-        json!({"card":self.card, "policy":self.policy, "deferred":self.card.waits_for_review(), "revision":self.revision})
+        let warning = match self.policy.as_ref().map(|p| p.mode.as_str()) {
+            Some("bypass") => Some("跳过权限检查，工具调用将直接放行。显式拒绝与沙箱限制仍生效。"),
+            Some("off") => Some("项目已关闭权限检查，执行时不会逐次询问。"),
+            _ => None,
+        };
+        json!({
+            "card": self.card,
+            "policy": self.policy,
+            "permissionWarning": warning,
+            "deferred": self.card.waits_for_review(),
+            "revision": self.revision
+        })
     }
 
     fn resolve(

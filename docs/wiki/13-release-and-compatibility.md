@@ -57,6 +57,8 @@ GITHUB_REPOSITORY=shirosoralumie648/kiana python3 -B scripts/release_ci.py evide
 tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 ```
 
+[Agent 权限与模型面板](user/interactive-mode.md#界面组成)和[Work 单张派工与交付汇报](user/personal-desk-web.md#核对派工卡和跟进交付)已在开发分支实现。v0.1.0 的已发布安装包不包含这些功能。
+
 开发分支在首版发布后增加了[主测试组统计复核](12-validation.md#gate-记录当前快照)和[草稿读取重试](#版本故障的排查顺序)。这些更改用于后续版本。复核首版时使用标签内的脚本，因为首版证据中没有 `nextest.xml`。
 
 ## Personal PM 本地数据兼容
