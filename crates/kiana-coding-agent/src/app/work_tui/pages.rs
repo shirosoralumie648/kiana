@@ -465,6 +465,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("/work agenda", "日程和跟进事项"),
     ("/work personal", "个人话题。/work profile 查看偏好"),
     ("/model", "选择对话模型。/runtime 查看渠道和遥测"),
+    ("/settings", "查看或设置匿名使用数据偏好"),
     ("/effort", "按模型可用档位调整推理强度"),
     ("/cost", "核对当前会话用量"),
     ("", "团队与交付"),

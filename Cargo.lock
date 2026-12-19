@@ -3127,6 +3127,7 @@ dependencies = [
  "kiana-server",
  "kiana-session",
  "kiana-session-core",
+ "kiana-telemetry",
  "kiana-tools",
  "kiana-tui",
  "libc",

@@ -473,10 +473,17 @@ impl Ui {
         Ok(())
     }
 
+    fn settings_command(&mut self, args: &str) -> Result<()> {
+        let text = crate::product::settings(&self.session.settings_manager(), args)?;
+        self.go(Page::Document("设置".into(), text));
+        Ok(())
+    }
+
     pub(super) async fn command(&mut self, raw: &str) -> Result<()> {
         let line = raw.trim_start_matches(['/', ':']).trim();
         let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
+        crate::product::slash(&self.session.settings_manager(), cmd);
         match cmd {
             "home" | "pm" => self.root(Page::Home),
             "next" => self.focus_next()?,
@@ -498,6 +505,7 @@ impl Ui {
             "refine" => self.refine_staffing(args)?,
             "help" | "" => self.go(Page::Help),
             "model" => self.model_command(args).await?,
+            "settings" => self.settings_command(args)?,
             "effort" => self.effort_command(args)?,
             "web" => self.web(args).await?,
             "runtime" if args.is_empty() || args == "--json" => {

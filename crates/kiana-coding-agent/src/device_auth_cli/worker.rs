@@ -75,6 +75,7 @@ async fn run_online(output: &Output, name: Option<String>) -> Result<(), &'stati
             "设备已登记  {name}  {}\n运行 kiana devices list 查看账号设备。",
             device.device_id
         ));
+        crate::product::after_login(output).await;
         return Ok(());
     }
     with_device_session(

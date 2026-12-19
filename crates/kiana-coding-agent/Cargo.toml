@@ -36,6 +36,7 @@ kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
 kiana-host = { workspace = true }
 kiana-config = { workspace = true }
+kiana-telemetry = { workspace = true }
 kiana-tui = { workspace = true }
 kiana-session-core = { workspace = true }
 kiana-ext-api = { workspace = true, features = ["tui"] }

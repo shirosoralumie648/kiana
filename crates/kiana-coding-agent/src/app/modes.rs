@@ -27,7 +27,6 @@ use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::diagnostics::{DiagnosticKind, deduplicate_diagnostics};
 use kiana_config::trust::project_trust::AppMode;
-use kiana_core::config::VERSION;
 use kiana_core::output_guard;
 use kiana_core::timings::{TimingLabel, print_timings, time};
 use kiana_ext_api::types::ExtensionFlag;
@@ -122,15 +121,13 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         &output,
     )
     .await?;
-    // The extension runner dispatches before_agent_start through JS even when
-    // the handler list is empty. Metadata exits above without needing it.
+    // Metadata-only exits above do not need an extension host.
     let extension_host = super::extension_host::require_host().map_err(|error| {
         output.write_line_stderr(&format!(
             "Error: cannot initialize extension runtime: {error}"
         ));
         CliExit::new(1)
     })?;
-    // Normal runtimes already retain the host through their resource loader.
     let _ephemeral_extension_host = parsed.ephemeral.then_some(extension_host);
     if parsed.pm_web {
         return run_personal_browser(runtime, &parsed, &agent_dir, no_config, &output).await;
@@ -162,10 +159,11 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         return run_startup_daemon(runtime, session, &parsed, output).await;
     }
 
-    if app_mode != AppMode::Interactive && !no_config && !parsed.ephemeral {
-        crate::install_telemetry::report_install(Path::new(&agent_dir), &settings_manager, VERSION)
-            .await;
-    }
+    let _product = if no_config || parsed.ephemeral || offline_mode {
+        None
+    } else {
+        Some(crate::product::start(&session, app_mode != AppMode::Interactive).await)
+    };
     Box::pin(dispatch_mode(ModeDispatch {
         app_mode,
         runtime,

@@ -28,6 +28,36 @@ kiana
 
 `KIANA_TELEMETRY` 控制安装遥测和归因请求头，显式关闭时也会停用 OTLP 导出。`KIANA_OFFLINE` 关闭启动期网络操作。`KIANA_API_BASE_URL` 指定自建 Kiana 服务与远端模型目录的地址。
 
+## 匿名产品事件
+
+默认关闭。首次在交互终端用 `kiana login --device-code` 保存设备时会询问一次。回车默认为否。临时配对和管道输入不会弹出问题。也可以预先设置，不需要云端账号。Kiana 只读取用户目录下 `settings.json` 的 `telemetry.product`，项目设置无法代为同意。
+
+在 Agent 或 Work 中输入 `/settings` 查看状态，输入 `/settings telemetry.product true` 或 `/settings telemetry.product false` 更改。命令行也支持以下操作。
+
+```bash
+kiana config set telemetry.product true
+kiana telemetry show
+kiana config set telemetry.product false
+kiana telemetry clear
+```
+
+关闭后保留待发队列，停止追加和发送。重新开启前可以用 `clear` 删除待发事件。`show` 与 `clear` 自身不联网。`--offline`、非空的 `KIANA_OFFLINE`、`KIANA_TELEMETRY=0`、`OTEL_SDK_DISABLED=1`、`--ephemeral` 和 `--no-config` 均会临时停用产品事件。`KIANA_TELEMETRY=1` 本身无法打开产品事件。旧安装统计和 OTLP 由各自开关控制。
+
+| 事件 | 除 `event` 外的全部字段 | 记录时机 |
+| --- | --- | --- |
+| `install` | `os` | 本机同意后的首次记录，平台限 Linux、macOS、Windows 或其他 |
+| `first_turn` | `durationMs` | 首次成功完成对话，耗时从发出当轮请求开始计算 |
+| `command` | `command`、`count` | 对话或斜杠命令，分类限 chat、work、model、settings、help、auth、session、tool、other |
+| `error` | `category` | auth、network、timeout、quota、model、tool、permission 或 other |
+| `crash` | `stack` | panic 钩子提取最多 16 个函数名的 SHA-256 前 8 字节，用十六进制表示 |
+| `session` | `durationMs`、`turns` | 会话结束，从首次请求开始计时 |
+| `tool` | `count` | 本轮启动工具的总次数 |
+| `provider` | `provider`、`protocol` | 固定枚举中的渠道与协议，自定义值映射到 `other` |
+
+[事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、堆栈地址、设备或账号标识。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
+
+队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体只有 `version` 和 `events`，不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按日聚合。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则读取构建时的 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
+
 ## 安装遥测
 
 安装遥测默认关闭。开启后，交互和非交互启动共用安装版本上报流程，用于统计版本分布。
@@ -73,7 +103,7 @@ kiana
 
 ### 关闭安装遥测
 
-当前交互会话没有 `/settings` 面板。可用 `kiana config set enableInstallTelemetry false` 保存设置，也可以编辑 `settings.json`：
+旧安装统计可通过 `KIANA_TELEMETRY=0` 停用，也可在用户的 `settings.json` 中关闭。
 
 ```json
 {

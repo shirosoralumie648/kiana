@@ -129,6 +129,11 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
     flags.offline |= offline_requested(&args);
     flags.ephemeral |= EphemeralPolicy::requested(&args);
     let _offline = flags.offline.then(OfflineOverride::enable);
+    let collect = !flags.no_config
+        && !flags.ephemeral
+        && !flags.offline
+        && !args.iter().any(|s| s == "--no-config");
+    crate::product::allow_crash_recording(collect);
     if let Some(code) = dispatch_top_level(command_args, flags).await {
         return code;
     }
@@ -143,6 +148,9 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
         Ok(code) => code,
         Err(exit) => exit.code,
     };
+    if collect {
+        crate::product::flush().await;
+    }
     // 退出码是排障最常用的一条元数据。
     if !flags.ephemeral {
         kiana_config::logging::log(

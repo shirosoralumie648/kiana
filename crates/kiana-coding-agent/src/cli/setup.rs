@@ -498,6 +498,7 @@ pub fn install_fatal_startup_panic_hook() {
                 Output::process().write_line_stderr(&format!("Error: {}", fatal.message));
                 std::process::exit(1);
             }
+            crate::product::crash();
             previous(info);
         }));
     });

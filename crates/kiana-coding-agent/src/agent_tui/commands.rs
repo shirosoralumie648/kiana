@@ -4,6 +4,7 @@ use crate::terminal_ui::style::clip;
 
 pub(super) const ACTIONS: &[(&str, &str)] = &[
     ("model", "选择对话模型"),
+    ("settings", "使用数据偏好  ·  telemetry.product"),
     ("model info", "查看当前模型能力与请求记录"),
     ("model refresh", "刷新渠道列表与本地模型配置"),
     ("plan", "先做计划  ·  /plan off 退出"),
@@ -176,6 +177,7 @@ impl Ui {
             .split_once(char::is_whitespace)
             .unwrap_or((command, ""));
         let args = args.trim();
+        crate::product::slash(&self.session.settings_manager(), name);
         if self.local_project && name == "/diff" {
             return self.show_diff(args);
         }
@@ -190,6 +192,10 @@ impl Ui {
                     format!("{HELP}\nShift+Tab 切换权限档位    /permissions 查看或切换权限    /permissions report 查看权限与沙箱\n/model ↑↓ 选模型，←→ 调推理强度，Tab 切换保存范围    /effort 聚焦强度\nCtrl+N 新建会话    Ctrl+G 或 /resume 恢复会话    /fork 从旧问题创建分支")
                 },
             ),
+            "/settings" => {
+                let text = crate::product::settings(&self.session.settings_manager(), args)?;
+                self.feed.note(false, text);
+            }
             "/new" if !self.work && args.is_empty() => return Box::pin(self.switch_to(rpc, None)).await,
             "/resume" if !self.work => return self.session_picker(Picker::Sessions, args),
             "/fork" if !self.work => return self.session_picker(Picker::Fork, args),

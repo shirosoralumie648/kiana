@@ -38,6 +38,7 @@ pub mod memory_cli;
 pub mod migrations;
 pub mod ops_status;
 pub mod package_manager_cli;
+mod product;
 pub mod protocol_cli;
 pub mod sdk_exports;
 pub mod sdk_widgets;

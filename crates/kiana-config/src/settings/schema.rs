@@ -1426,6 +1426,7 @@ otlp_signal_settings!(OtlpLogsSignalSettingsInput {
 settings_object! {
     /// OpenTelemetry settings read from the merged configuration.
     pub struct TelemetrySettingsInput {
+        product: bool = "product",
         enabled: bool = "enabled",
         export_interval_ms: u64 = "exportIntervalMs" => FieldSchema::unsigned_integer(0, u64::MAX),
         content_capture: bool = "contentCapture",

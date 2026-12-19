@@ -149,6 +149,9 @@ async fn dispatch_cloud_commands(
 pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> Option<i32> {
     let output = Output::process();
     let command = args.first().map(String::as_str);
+    if let Some(code) = crate::product::cli(args, flags.ephemeral || flags.no_config, &output) {
+        return Some(code);
+    }
     if let Some(code) = dispatch_cloud_commands(args, flags, &output).await {
         return Some(code);
     }
