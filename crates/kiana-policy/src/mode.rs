@@ -28,6 +28,37 @@ pub enum PermissionMode {
 }
 
 impl PermissionMode {
+    /// Order shared by terminal and desktop permission pickers.
+    pub const DISPLAY_ORDER: [Self; 5] = [
+        Self::Workspace,
+        Self::AcceptEdits,
+        Self::ReadOnly,
+        Self::Default,
+        Self::BypassPermissions,
+    ];
+
+    /// Concise permission label for the Chinese product UI.
+    pub fn ui_label(self) -> &'static str {
+        match self {
+            Self::Workspace => "工作区权限",
+            Self::AcceptEdits => "自动编辑",
+            Self::ReadOnly => "只读",
+            Self::Default => "默认权限",
+            Self::BypassPermissions => "跳过权限检查",
+        }
+    }
+
+    /// Consequences displayed before choosing the mode.
+    pub fn ui_summary(self) -> &'static str {
+        match self {
+            Self::Workspace => "允许区内读写和可分析的命令，越界时询问",
+            Self::AcceptEdits => "工作区内改文件不再询问，命令和联网仍会问",
+            Self::ReadOnly => "只允许读取、受限只读命令、内置查询和计划，禁止写入",
+            Self::Default => "允许读取，写入、命令和联网每次询问",
+            Self::BypassPermissions => "放行所有工具调用，显式拒绝规则仍生效",
+        }
+    }
+
     /// 解析环境变量/配置里的字符串；未知值返回 `None`。
     ///
     /// 别名覆盖了 sandbox 与 Claude Code 的常见拼写：

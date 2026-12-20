@@ -1,0 +1,203 @@
+// The IDE, Host and command client run with a private HOME, no inherited
+// account secrets and a model server bound to loopback only.
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+export const before = 'old\n' + 'keep\n'.repeat(12) + 'again\n';
+export const after = 'first changed\n' + 'keep\n'.repeat(12) + 'second changed\n';
+export const saved = 'first changed\n' + 'keep\n'.repeat(12) + 'again\n';
+
+export async function waitFor(check, message, ms = 18000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const result = await check();
+    if (result) return result;
+    await delay(90);
+  }
+  throw Error(message);
+}
+
+export async function fixture() {
+  const home = mkdtempSync('/tmp/kiana-ide-');
+  const cwd = join(home, 'project with spaces');
+  const agent = join(home, 'agent');
+  const runtime = join(home, 'runtime');
+  for (const path of [cwd, agent, runtime]) mkdirSync(path, { mode: 0o700 });
+  const env = {
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+    SHELL: '/bin/bash',
+    HOME: home,
+    LANG: 'C.UTF-8',
+    XDG_CONFIG_HOME: join(home, 'config'),
+    XDG_CACHE_HOME: join(home, 'cache'),
+    XDG_DATA_HOME: join(home, 'data'),
+    XDG_RUNTIME_DIR: runtime,
+    XDG_STATE_HOME: join(home, 'state'),
+    KIANA_CODING_AGENT_DIR: agent,
+    KIANA_CONTINUITY_DIR: join(home, 'continuity'),
+    KIANA_CONTINUITY_WORK: '1',
+    KIANA_TELEMETRY: '0',
+    KIANA_SKIP_VERSION_CHECK: '1',
+    KIANA_OFFLINE: '1',
+    OTEL_SDK_DISABLED: 'true',
+    NO_PROXY: '127.0.0.1,localhost',
+    DISPLAY: process.env.DISPLAY || '',
+    XAUTHORITY: process.env.XAUTHORITY || '',
+  };
+  const git = (...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' });
+  const file = (name) => join(cwd, name);
+  const read = (name) => readFileSync(file(name), 'utf8');
+  git('init', '-q');
+  writeFileSync(file('note.txt'), before);
+  writeFileSync(file('mine.txt'), 'base\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'baseline');
+  writeFileSync(file('mine.txt'), 'personal\n');
+  writeFileSync(file('scratch.md'), 'untracked\n');
+
+  const calls = [];
+  const provider = createServer(async (req, res) => {
+    let raw = '';
+    for await (const data of req) raw += data;
+    const body = JSON.parse(raw);
+    const i = calls.length;
+    calls.push({ model: body.model, route: req.url });
+    const tool = (name, args) => ({
+      role: 'assistant',
+      tool_calls: [
+        {
+          index: 0,
+          type: 'function',
+          id: 'call_' + i,
+          function: { name, arguments: JSON.stringify(args) },
+        },
+      ],
+    });
+    const delta =
+      i === 0
+        ? tool('read', { path: 'note.txt' })
+        : i === 1
+          ? tool('write', { path: 'note.txt', content: after })
+          : i === 3
+            ? tool('write', { path: 'other.txt', content: 'terminal\n' })
+            : {
+                role: 'assistant',
+                content:
+                  i === 2
+                    ? 'Agent complete <b>plain</b>'
+                    : i === 4
+                      ? 'Terminal decision recorded'
+                      : 'Local Work complete',
+              };
+    const frame = (delta, finish_reason = null) =>
+      'data: ' +
+      JSON.stringify({
+        id: 'loopback-' + i,
+        object: 'chat.completion.chunk',
+        created: 1,
+        model: 'local-chat',
+        choices: [{ index: 0, delta, finish_reason }],
+      }) +
+      '\n\n';
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(frame(delta) + frame({}, delta.tool_calls ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const settings = join(agent, 'settings.json');
+  writeFileSync(
+    settings,
+    JSON.stringify({
+      defaultProvider: 'local-fixture',
+      defaultModel: 'local-chat',
+      permissions: { mode: 'default' },
+    }),
+  );
+  writeFileSync(
+    join(agent, 'models.json'),
+    JSON.stringify({
+      schemaVersion: 2,
+      providers: {
+        'local-fixture': {
+          baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
+          auth: { kind: 'none' },
+          api: 'openai-completions',
+          models: { 'local-chat': { mode: 'define', contextWindow: 32768, maxOutputTokens: 1024 } },
+        },
+      },
+    }),
+  );
+  return {
+    cwd,
+    home,
+    env,
+    agent,
+    settings,
+    file,
+    git,
+    read,
+    calls,
+    assertMine() {
+      assert.equal(read('mine.txt'), 'personal\n');
+      assert.equal(read('scratch.md'), 'untracked\n');
+      assert.equal(git('show', ':mine.txt'), 'base\n');
+      assert(
+        calls.length > 0 &&
+          calls.every((r) => r.model === 'local-chat' && r.route === '/v1/chat/completions'),
+      );
+    },
+    hosts() {
+      return readdirSync('/proc')
+        .filter((id) => /^\d+$/.test(id))
+        .map(Number)
+        .filter((pid) => {
+          try {
+            const args = readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0');
+            return args[0].endsWith('/kiana-host') && args.includes(cwd);
+          } catch {
+            return false;
+          }
+        });
+    },
+    close() {
+      provider.closeAllConnections();
+      provider.close();
+      rmSync(home, { recursive: true, force: true });
+    },
+  };
+}
+export function terminal(f, bin, mode) {
+  const script = fileURLToPath(new URL('./terminal.py', import.meta.url));
+  const child = spawn('python3', ['-B', script, join(bin, 'kiana'), mode], {
+    env: f.env,
+    cwd: f.cwd,
+    stdio: ['ignore', 'pipe', 'inherit'],
+    timeout: 45000,
+  });
+  let output = '';
+  child.stdout.on('data', (data) => {
+    output += data;
+  });
+  return {
+    open: () =>
+      waitFor(
+        () => {
+          if (child.exitCode) throw Error('Project terminal failed');
+          return output.includes('OPEN');
+        },
+        'No project terminal card',
+        27000,
+      ),
+    done: () =>
+      waitFor(() => {
+        if (child.exitCode) throw Error('Project terminal failed');
+        return child.exitCode === 0 && output.includes('DONE');
+      }, 'Expected terminal result'),
+  };
+}

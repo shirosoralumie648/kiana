@@ -83,6 +83,7 @@ pub mod compaction;
 pub mod defaults;
 pub mod deprecated;
 pub mod diagnostics;
+pub mod editor;
 pub mod env;
 pub mod env_registry;
 pub mod integrations;

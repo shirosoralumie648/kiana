@@ -3,6 +3,7 @@
 //! approval.decide. It never exposes pairing, other RPCs or project output.
 use super::*;
 use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision};
+use kiana_session::personal_home::portfolio::approvals::EditorOwner;
 use kiana_session::{
     agent_session::{AgentSession, AgentSessionEvent, AgentSessionUnsubscribe},
     approval_broker::{ApprovalDecisionKind, ApprovalView, now_ms},
@@ -150,28 +151,67 @@ fn choice(card: &WorkApproval, request: &ApprovalDecide) -> Option<WorkDecision>
     }
 }
 
-/// The owner receives commands on the same LocalSet that owns the journal.
-struct Owner {
-    session: AgentSession,
-    owner: TicketOwner,
-    token: String,
-    port: u16,
-    registration: Option<Registration>,
-    grant: Option<(String, String)>,
-    gateway: Gateway,
+enum Channel {
+    Dispatch(TicketOwner),
+    Editor(EditorOwner),
 }
 
-impl Owner {
-    fn project(&self, view: &ApprovalView) -> Option<WorkApproval> {
+impl Channel {
+    fn publish(&self, view: &ApprovalView, port: u16, token: &str) -> Result<Registration, String> {
+        match self {
+            Self::Dispatch(owner) => owner.publish(&view.record, port, token),
+            Self::Editor(owner) => owner.publish(&view.record, port, token),
+        }
+    }
+
+    fn card(&self, session: &AgentSession, view: &ApprovalView) -> Option<WorkApproval> {
         let record = &view.record;
-        let project = self.owner.check(record).ok()?;
-        let (summary, allow_once, allow_ticket) = worker_preview(&self.session, view)?;
+        let (ticket_id, project, run_id, summary, allow_once, allow_ticket) = match self {
+            Self::Dispatch(owner) => {
+                let project = owner.check(record).ok()?;
+                let (summary, once, ticket) = worker_preview(session, view)?;
+                (
+                    owner.ticket(),
+                    project,
+                    record.run_id.clone(),
+                    summary,
+                    once,
+                    ticket,
+                )
+            }
+            Self::Editor(owner) => {
+                let project = owner.check(record)?;
+                let args = session
+                    .approval_broker()
+                    .review_arguments(&record.approval_id)?;
+                if kiana_session::approval_broker::args_digest(&args) != record.args_digest {
+                    return None;
+                }
+                let text = kiana_json::stringify_native(&args);
+                let safe = record.resource_scope["safe_review"] == true
+                    && text.len() <= 4096
+                    && sanitize_text(&text, &[]) == text;
+                let summary = if safe {
+                    text
+                } else {
+                    "参数已隐藏或过长，请在 Kiana IDE 中核对。".into()
+                };
+                (
+                    owner.id(),
+                    project,
+                    owner.session().to_owned(),
+                    summary,
+                    safe,
+                    false,
+                )
+            }
+        };
         Some(WorkApproval {
             request_id: record.approval_id.clone(),
-            ticket_id: self.owner.ticket().into(),
+            ticket_id: ticket_id.to_owned(),
             project,
             work_id: record.work_id,
-            run_id: record.run_id.clone(),
+            run_id,
             tool: sanitize_text(&record.tool, &[]),
             summary,
             reason: sanitize_text(&record.reason, &[])
@@ -183,11 +223,24 @@ impl Owner {
             allow_ticket,
         })
     }
+}
 
+/// The owner receives commands on the same LocalSet that owns the journal.
+struct Owner {
+    session: AgentSession,
+    owner: Channel,
+    token: String,
+    port: u16,
+    registration: Option<Registration>,
+    grant: Option<(String, String)>,
+    gateway: Gateway,
+}
+
+impl Owner {
     async fn refresh(&mut self) {
         let mut cards = vec![];
         for view in self.session.pending_approvals(false).await {
-            let Some(card) = self.project(&view) else {
+            let Some(card) = self.owner.card(&self.session, &view) else {
                 continue;
             };
             if card.allow_ticket
@@ -202,11 +255,13 @@ impl Owner {
                 continue;
             }
             if self.registration.is_none() {
-                self.registration = self
-                    .owner
-                    .publish(&view.record, self.port, &self.token)
-                    .ok();
+                self.registration = self.owner.publish(&view, self.port, &self.token).ok();
                 if self.registration.is_none() {
+                    // A trusted IDE still has the main approval client if its
+                    // optional sibling-terminal rendezvous is unavailable.
+                    if matches!(&self.owner, Channel::Editor(_)) {
+                        continue;
+                    }
                     let _ = self
                         .session
                         .deny_work(&card.request_id, Some("无法安全发布本机审批。".into()))
@@ -230,7 +285,7 @@ impl Owner {
             .await
             .into_iter()
             .find(|view| &view.record.approval_id == id)
-            .and_then(|view| self.project(&view))
+            .and_then(|view| self.owner.card(&self.session, &view))
         else {
             return false;
         };
@@ -315,6 +370,22 @@ pub async fn bind(
     ttl_ms: Option<u64>,
 ) -> Result<TicketApprovals, String> {
     let owner = TicketOwner::open(session, ticket)?;
+    bind_channel(session, Channel::Dispatch(owner), ttl_ms).await
+}
+
+/// Expose only local foreground decisions to this project's other terminals.
+/// The main Host credential and the full control API never leave the IDE.
+pub async fn bind_editor(session: &AgentSession) -> Result<TicketApprovals, String> {
+    let root = kiana_session::workspace_home::root(&session.settings_manager().agent_dir(), None);
+    let editor = EditorOwner::open(root, session.session_cwd().into(), session.session_id())?;
+    bind_channel(session, Channel::Editor(editor), None).await
+}
+
+async fn bind_channel(
+    session: &AgentSession,
+    owner: Channel,
+    ttl_ms: Option<u64>,
+) -> Result<TicketApprovals, String> {
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let config = DaemonConfig {
         auth_token: Some(token.clone()),
@@ -334,8 +405,10 @@ pub async fn bind(
     };
     server.dispatch = Some(gateway.clone());
     let stop = server.shutdown.clone();
-    session.set_approval_ttl_ms(ttl_ms.unwrap_or(TTL).clamp(100, 86_400_000));
-    session.bind_worker_desktop(stop.clone());
+    if matches!(&owner, Channel::Dispatch(_)) {
+        session.set_approval_ttl_ms(ttl_ms.unwrap_or(TTL).clamp(100, 86_400_000));
+        session.bind_worker_desktop(stop.clone());
+    }
     let changed = Arc::new(Notify::new());
     let notify = changed.clone();
     let unsubscribe = session.subscribe(Arc::new(move |event| {

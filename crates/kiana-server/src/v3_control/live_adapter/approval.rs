@@ -81,9 +81,21 @@ fn approval_detail(
         },
         |args| kiana_json::js_object::stringify(args).len(),
     );
-    let args = args.filter(|args| display_without_redaction(args, size));
+    let escaped = view.record.resource_scope["edit_preview_json"] == true
+        && view.record.resource_scope["safe_review"] == true;
+    let args = args.and_then(|args| {
+        if escaped {
+            return crate::v3_control::edit_preview::encode(
+                &view.record.tool,
+                view.record.resource_scope["builtin"] == true,
+                &args,
+            )
+            .map(|encoded| json!({"arguments_json":encoded}));
+        }
+        display_without_redaction(&args, size).then_some(args)
+    });
     let complete = args.is_some();
-    let can_grant = grant_eligible && complete && cas.status == ApprovalState::Pending;
+    let can_grant = !escaped && grant_eligible && complete && cas.status == ApprovalState::Pending;
     let mut actions = Vec::new();
     if cas.status == ApprovalState::Pending {
         if complete {

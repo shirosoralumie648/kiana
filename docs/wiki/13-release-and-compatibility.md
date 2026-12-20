@@ -190,6 +190,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 | 本机工作台网页 | `kiana-server`、`kiana-coding-agent` | 页面和 Host 随同一可执行文件更新。独立回环监听，临时链接，项目接单、个人设置分别在启动时授权。没有并入通用 daemon 或远程协议 |
 | SDK 公共 API | `crates/kiana-sdk/`、`sdks/python/`、`sdks/typescript/` | 三语言语义与错误类型保持可比，分别更新版本与发布说明 |
 | Codex TUI 上游 | `scripts/build_codex_ui.py` 与固定 `third_party/codex/REVISION` | 更新 pin 后重新核对构建补丁、协议边界、许可证和各平台产物 |
+| Kiana IDE | `ide/`、`kiana-desktop-core` | [独立 Linux CI](../../.github/workflows/ide.yml) 生成 Debian 包和摘要，详情见[安装说明](user/kiana-ide.md)。未包含在 v0.1.0 附件中 |
 | VS Code 扩展 | `desktop/` | 校验命令入口、受信工作区要求、配置项和 VSIX 内容 |
 
 Manifest 的当前兼容声明包括 IDE daemon API `v1`、headless `1.x` 和协议 schema `3`。代码支持的实际协议范围应以 schema、manifest 和版本协商逻辑为准；不要仅修改发布 manifest 来宣称兼容。

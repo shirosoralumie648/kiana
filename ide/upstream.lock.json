@@ -1,0 +1,16 @@
+{
+  "source": {
+    "repository": "microsoft/vscode",
+    "tag": "1.143.1",
+    "commit": "e646868227c3e3a9e3f24277c8c7220be42c0be7",
+    "workbench": "75c746cf9eb69562b52ce38d6c144061b7c566c5"
+  },
+  "distribution": {
+    "repository": "VSCodium/vscodium",
+    "commit": "ca7f7b44b5e5c3faa663f6cdc043998f71936653",
+    "tag": "1.143.17232",
+    "asset": "codium_1.143.17232_amd64.deb",
+    "sha256": "988330df203f4d2dbfb9ee0052a0356a27af7c0a2a7ff606424c531ae4a7b538",
+    "workbenchSha256": "4c5712efc8141eb3589d3f1b9781ef15baa8fb6a9bcbdddbc27db03d6730cc91"
+  }
+}

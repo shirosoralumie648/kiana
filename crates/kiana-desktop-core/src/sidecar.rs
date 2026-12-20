@@ -59,6 +59,8 @@ pub struct SidecarConfig {
     /// How long the host must stay ready before restoring its retry budget.
     pub stable_ready_after: Duration,
     pub diagnostic_secrets: Vec<String>,
+    /// Opt in to the separate, project-scoped local terminal approval channel.
+    pub terminal_approvals: bool,
 }
 
 impl SidecarConfig {
@@ -72,6 +74,7 @@ impl SidecarConfig {
             restart_backoff: RESTART_BACKOFF,
             stable_ready_after: Duration::from_secs(15),
             diagnostic_secrets: vec![],
+            terminal_approvals: false,
         }
     }
 }

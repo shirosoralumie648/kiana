@@ -1,5 +1,7 @@
 # VS Code 扩展与外部 IDE 集成
 
+需要独立编辑器和内置会话面板，请看 [Kiana IDE 安装与使用](kiana-ide.md)。
+
 ## 一、VS Code 扩展
 
 扩展在 VS Code 集成终端中启动 Kiana CLI。VSIX 只包含扩展本身，不包含 Kiana CLI 或模型。使用扩展不需要配置本页后半部分介绍的 MCP 锁文件服务。

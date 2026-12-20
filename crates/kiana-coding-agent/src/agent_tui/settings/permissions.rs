@@ -5,13 +5,7 @@ use kiana_config::settings::SettingsScope;
 
 const PLAN: &str = "计划模式中为只读，用 /plan approve 或 /plan off 退出";
 const DISABLED: &str = "已禁用 · disableBypassPermissionsMode";
-const MODES: [Mode; 5] = [
-    Mode::Workspace,
-    Mode::AcceptEdits,
-    Mode::ReadOnly,
-    Mode::Default,
-    Mode::BypassPermissions,
-];
+const MODES: [Mode; 5] = Mode::DISPLAY_ORDER;
 
 fn next(mode: Option<Mode>) -> Mode {
     match mode {
@@ -23,23 +17,11 @@ fn next(mode: Option<Mode>) -> Mode {
 }
 
 pub(in crate::agent_tui) fn label(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Workspace => "工作区权限",
-        Mode::AcceptEdits => "自动编辑",
-        Mode::ReadOnly => "只读",
-        Mode::Default => "默认权限",
-        Mode::BypassPermissions => "跳过权限检查",
-    }
+    mode.ui_label()
 }
 
 fn summary(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Workspace => "允许区内读写和可分析的命令，越界时询问",
-        Mode::AcceptEdits => "工作区内改文件不再询问，命令和联网仍会问",
-        Mode::ReadOnly => "只允许读取、受限只读命令、内置查询和计划，禁止写入",
-        Mode::Default => "允许读取，写入、命令和联网每次询问",
-        Mode::BypassPermissions => "放行所有工具调用，显式拒绝规则仍生效",
-    }
+    mode.ui_summary()
 }
 
 impl Ui {

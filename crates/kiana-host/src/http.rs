@@ -91,6 +91,18 @@ pub(crate) async fn serve(
         open_space,
         state.feed.clone(),
     )?;
+    // Optional, separate authority for same-checkout project terminals.
+    // A read-only, ephemeral or unconfigured profile still has the IDE card.
+    let _terminal_approvals = if cfg!(target_os = "linux")
+        && std::env::var("KIANA_IDE_PROJECT_APPROVALS").as_deref() == Ok("1")
+        && !state::is_ephemeral_active()
+    {
+        kiana_server::daemon::dispatch_approvals::bind_editor(&runtime.session())
+            .await
+            .ok()
+    } else {
+        None
+    };
     if print_ready {
         output.write_all(ready_frame(address)?.as_bytes())?;
         output.flush()?;

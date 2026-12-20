@@ -1,0 +1,8 @@
+/node_modules/
+/dist/
+/.build/
+/cache/
+/native/target/
+/extension/out/
+/extension/bin/
+/test-results/

@@ -1,0 +1,310 @@
+* {
+  box-sizing: border-box;
+}
+:root {
+  --fg: var(--vscode-foreground);
+  --soft: var(--vscode-descriptionForeground);
+  --line: color-mix(in srgb, var(--fg) 16%, transparent);
+  --layer: color-mix(in srgb, var(--fg) 5%, transparent);
+  --mint: #6cdcb5;
+  --ink: #0a3027;
+}
+body.vscode-light {
+  --mint: #126f57;
+  --ink: white;
+}
+body {
+  padding: 0;
+  margin: 0;
+  height: 100vh;
+  color: var(--fg);
+  display: flex;
+  flex-direction: column;
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size);
+  line-height: 1.55;
+  overflow: hidden;
+}
+[hidden] {
+  display: none !important;
+}
+:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+button,
+select,
+textarea {
+  color: inherit;
+  font: inherit;
+}
+button,
+select {
+  background: var(--layer);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 9px;
+  cursor: pointer;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+button:hover:not(:disabled) {
+  background-color: var(--vscode-toolbar-hoverBackground);
+}
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--soft);
+  padding-inline: 6px;
+}
+button.positive {
+  background: var(--mint);
+  color: var(--ink);
+  font-weight: 600;
+}
+button.positive:hover:not(:disabled) {
+  background: var(--mint);
+  filter: brightness(108%);
+}
+header,
+.row,
+nav,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+header {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+nav {
+  background: var(--layer);
+  padding: 3px;
+  border-radius: 8px;
+  gap: 0;
+  margin-right: auto;
+}
+nav button {
+  border: none;
+  background: none;
+  color: var(--soft);
+  padding: 3px 10px;
+}
+nav button[aria-pressed='true'] {
+  color: var(--fg);
+  font-weight: bold;
+  background: var(--vscode-editor-background);
+}
+.row {
+  justify-content: space-between;
+}
+main {
+  flex: 1;
+  overflow: auto;
+  padding: 0 14px 8px;
+  overflow-wrap: anywhere;
+  min-height: 0;
+}
+#welcome {
+  margin: max(28px, 10vh) auto;
+  max-width: 320px;
+  text-align: center;
+}
+h1 {
+  margin: 13px 0 5px;
+  font-size: 17px;
+  font-weight: 550;
+  letter-spacing: 0.2px;
+}
+#welcome p {
+  max-width: 25em;
+  margin: auto;
+  color: var(--soft);
+}
+#start {
+  margin-top: 16px;
+}
+#messages article,
+#stream {
+  margin: 16px 0;
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+article.user {
+  margin-left: 15%;
+  background: var(--layer);
+  padding: 10px 13px;
+  border-radius: 11px 11px 2px 11px;
+}
+article.assistant::before {
+  display: block;
+  content: 'Kiana';
+  color: var(--mint);
+  font-weight: 600;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+#pending {
+  color: var(--soft);
+  padding: 6px 0;
+}
+#pending::before,
+#connection::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin: 0 7px 2px 0;
+  background: var(--soft);
+}
+#pending::before,
+.ready::before {
+  background: var(--mint) !important;
+}
+.card {
+  margin: 12px 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 11px;
+}
+.card strong {
+  display: block;
+  margin-bottom: 6px;
+}
+#approvals .card {
+  border-color: color-mix(in srgb, var(--mint) 62%, transparent);
+}
+.card p {
+  margin: 4px 0;
+  color: var(--soft);
+}
+.actions {
+  margin-top: 8px;
+}
+.actions span {
+  color: var(--soft);
+  margin-right: auto;
+}
+pre {
+  white-space: pre-wrap;
+  font-family: var(--vscode-editor-font-family);
+  background: var(--layer);
+  margin: 0 0 10px;
+  font-size: 12px;
+  border-radius: 5px;
+  padding: 8px;
+  max-height: 42vh;
+  overflow-y: auto;
+}
+details {
+  margin-bottom: 8px;
+}
+summary {
+  color: var(--soft);
+  cursor: pointer;
+}
+footer {
+  padding: 8px 11px 5px;
+}
+#composer {
+  padding: 5px 7px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--vscode-input-background);
+}
+#composer:focus-within {
+  border-color: var(--mint);
+}
+textarea {
+  width: 100%;
+  margin: 0;
+  border: none;
+  outline: none !important;
+  resize: vertical;
+  min-height: 46px;
+  max-height: 33vh;
+  color: var(--vscode-input-foreground);
+  background: transparent;
+  padding: 5px;
+}
+textarea::placeholder {
+  color: var(--vscode-input-placeholderForeground);
+}
+.bottom {
+  margin-top: 3px;
+  color: var(--soft);
+  font-size: 12px;
+}
+#connection {
+  min-width: 40px;
+  flex: 1;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+#config {
+  padding: 10px 14px 14px;
+  flex: 1;
+  overflow-y: auto;
+}
+#config:not([hidden]) ~ main,
+#config:not([hidden]) ~ footer {
+  display: none;
+}
+#fields label {
+  display: block;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 10px;
+}
+#config p {
+  color: var(--soft);
+  font-size: 12px;
+  margin: 6px 0 16px;
+}
+select {
+  max-width: 100%;
+  background: var(--vscode-dropdown-background);
+  color: var(--vscode-dropdown-foreground);
+}
+#error {
+  color: var(--vscode-errorForeground);
+  margin: 3px 14px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 270px) {
+  header {
+    padding: 4px;
+    gap: 0;
+  }
+  nav button {
+    padding-inline: 6px;
+  }
+}
+@media (max-height: 340px) {
+  textarea {
+    height: 48px;
+  }
+  #welcome {
+    margin: 12px auto;
+  }
+}
+body.vscode-high-contrast button {
+  border: 1px solid var(--vscode-contrastBorder);
+}
+.model-buttons {
+  margin: 10px 0 14px;
+}
+#model {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

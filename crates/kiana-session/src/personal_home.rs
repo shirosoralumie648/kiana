@@ -149,7 +149,7 @@ fn private_json(value: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(kiana_json::stringify_native(&data).into_bytes())
 }
 
-fn private_bytes(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+fn private_reader(path: &Path, max_bytes: u64) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -169,6 +169,11 @@ fn private_bytes(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
             "Invalid Personal PM PM data file",
         ));
     }
+    Ok(file)
+}
+
+fn private_bytes(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = private_reader(path, max_bytes)?;
     let mut bytes = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {

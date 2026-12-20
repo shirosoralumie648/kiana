@@ -11,6 +11,24 @@ pub(super) struct ProcessGroup(Option<i32>);
 impl ProcessGroup {
     pub(super) fn configure(command: &mut Command) {
         command.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id();
+            // SAFETY: between fork and exec we only use direct system calls
+            // and construct errno values. Check the race where the extension
+            // host died before we could register its death signal.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() as u32 != parent {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
 
     pub(super) fn attach(child: &Child) -> io::Result<Self> {

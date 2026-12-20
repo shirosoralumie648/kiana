@@ -75,6 +75,22 @@ epoch，再决定下一步。`E_FOCUS_REPAIR_REQUIRED` 表示需先修复焦点�
 该序号用于比较后提交。冲突或过期时刷新审批状态，显示当前决策后再允许操作。
 `approval.decide_batch` 的结果按审批项返回。
 
+对内置 `write` 和 `edit` 的多行文本，若 `affected_resources` 中的范围声明
+`edit_preview_json=true` 且 `safe_review=true`，`args.arguments_json` 是可无损还原的 JSON 字符串。
+它保留换行、回车与制表符。客户端应以纯文本完整展示，不执行其中的内容。
+只提供允许一次与拒绝。参数超限、被遮蔽、缺失或无法显示时只允许拒绝。
+提交时沿用响应的 `decision_scope` 作为 `scope`，不根据预览重新计算授权范围。
+
+本机 IDE 可为同一项目的终端提供专用审批入口。终端与 IDE 竞争同一记录，
+冲突后读取最新状态。入口的存活与目录绑定见 [ADR-021](../decisions/ADR-021-KIANA-IDE.md)。
+
+## 编辑器设置
+
+`config.get` 传入 `key=editor` 并省略 `scope` 时，`values.editor` 按显示顺序返回
+自动压缩、自动重试和默认权限的字段描述。每项包含 `key`、`label`、`description` 和
+`value`，可选的 `options`、`disabled` 表示枚举与禁用状态。
+`version` 用于检测个人设置的并发更改。此投影不扩大 `config.set` 的可写范围。
+
 ## Acceptance
 
 通过 `acceptance.get` 读取当前验收视图。验收写入通过 `work.command` 并携带动作要求的

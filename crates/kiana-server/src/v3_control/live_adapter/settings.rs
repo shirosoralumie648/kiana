@@ -1,5 +1,6 @@
 //! Projects the writable subset of settings and applies scoped version guards.
 
+use kiana_config::settings::editor::{descriptors, version};
 use kiana_config::settings::{
     FingerprintExpectation, PROJECT_NOT_TRUSTED_WRITE_MESSAGE, SettingsScope, SettingsValueError,
 };
@@ -51,6 +52,18 @@ impl LiveAdapter {
                 if let Some(setting) = setting.filter(Value::is_boolean) {
                     response.values.insert(key.into(), setting);
                 }
+            }
+            // Opt-in projection only. The ordinary config.get wire shape and
+            // administrative write capabilities remain unchanged.
+            if request.key.as_deref() == Some("editor") && scope.is_none() {
+                response.values.insert(
+                    "editor".into(),
+                    descriptors(
+                        &settings,
+                        session.permission_mode(),
+                        session.plan_state().plan_mode,
+                    ),
+                );
             }
             let actual = settings
                 .fingerprint_of_file(version_scope)
@@ -120,14 +133,6 @@ fn settings_scope(scope: &str) -> ProtocolResult<SettingsScope> {
         "local" => Ok(SettingsScope::Local),
         _ => Err(wire_error(ErrorCode::InvalidParams)),
     }
-}
-
-fn version(fingerprint: Option<&str>) -> u64 {
-    // The numeric wire token fits in the JSON safe integer range. SettingsManager still
-    // uses the full digest under the storage lock so concurrent writes cannot bypass CAS.
-    fingerprint.map_or(0, |digest| {
-        u64::from_str_radix(&digest[..13], 16).expect("settings fingerprint is SHA-256") + 1
-    })
 }
 
 fn version_conflict(fingerprint: Option<&str>) -> ProtocolError {

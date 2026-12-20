@@ -23,6 +23,7 @@ kiana --list-models
 | --- | --- |
 | [在当前项目使用 Agent](docs/wiki/user/interactive-mode.md) · `kiana --app agent` | 输入 `@` 选择文件。先问“这个模块的入口在哪，哪些测试覆盖它？”运行中按 Enter 补充要求，按 Tab 把下一条放入队列。 |
 | [打开个人工作台](docs/wiki/user/work-teams.md) · `kiana work` | 交代目标和验收条件。按 F7 规划团队，F4 查看流程，F2 跟进任务。输入 `/web` 打开本机网页。 |
+| [安装 Kiana IDE](docs/wiki/user/kiana-ide.md) · `kiana-ide .` | 在 Linux x86-64 编辑器里使用 Agent、Work 和终端审批，逐块检查模型改动。 |
 | [在项目里接单和验收](docs/wiki/user/agent-and-work.md) · `kiana --app work` | 在项目目录打开项目 PM 会话，检查派工和本地执行证据。 |
 
 两个终端都支持鼠标。点击命令、标签或列表项，滚轮滚动指针所在区域。按 `Ctrl+\` 可切换回终端原生选字。没有模型凭据也可以[用临时档案体验 Work](docs/wiki/user/personal-desk-web.md#先用临时档案体验)。

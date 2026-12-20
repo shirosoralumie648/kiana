@@ -125,9 +125,21 @@ fn approval_input(
     let mut args = request.args.clone();
     sanitize_display(&mut args, &[]);
     let contains_secret = request.contains_sensitive_arguments();
-    let safe_review = !contains_secret
-        && args == request.args
-        && kiana_json::js_object::stringify(&args).len() <= 65536;
+    let escaped = !contains_secret
+        && args != request.args
+        && crate::v3_control::edit_preview::encode(
+            &request.tool_name,
+            request.builtin,
+            &request.args,
+        )
+        .is_some();
+    if escaped {
+        scope["edit_preview_json"] = json!(true);
+    }
+    let safe_review = escaped
+        || (!contains_secret
+            && args == request.args
+            && kiana_json::js_object::stringify(&args).len() <= 65536);
     if safe_review && let Some(command) = request.command.as_deref() {
         scope["command_preview"] = json!(command_preview(command));
     }

@@ -1,0 +1,28 @@
+[package]
+name = "kiana-ide-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Node-API adapter for Kiana IDE's existing desktop supervisor and foreground replay"
+
+[workspace]
+resolver = "3"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kiana-json = { path = "../../crates/kiana-json" }
+kiana-config = { path = "../../crates/kiana-config" }
+kiana-desktop-core = { path = "../../crates/kiana-desktop-core" }
+napi = { version = "=3.17.0", features = ["napi8", "async"] }
+napi-derive = "=3.8.0"
+serde_json = "=1.0.157"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync"] }
+
+[build-dependencies]
+napi-build = "=2.7.0"
+
+[profile.release]
+strip = "debuginfo"

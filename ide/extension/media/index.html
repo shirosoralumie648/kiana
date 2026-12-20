@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; img-src $CSP; style-src $CSP; script-src 'nonce-$NONCE'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="$MEDIA/panel.css" />
+    <title>Kiana</title>
+  </head>
+  <body>
+    <header>
+      <nav aria-label="工作模式">
+        <button id="agent" aria-pressed="true">Agent</button
+        ><button id="work" aria-pressed="false">Work</button>
+      </nav>
+      <button id="activity" class="ghost" title="显示底部面板">进行中</button>
+      <button id="settings" class="ghost" aria-expanded="false" title="设置和权限">设置</button>
+    </header>
+    <section id="config" hidden aria-label="设置和权限">
+      <div class="row"><strong>设置和权限</strong><button class="ghost" id="close">完成</button></div>
+      <div class="row model-buttons">
+        <button id="model">选择模型</button><button id="thinking"></button>
+      </div>
+      <div id="fields"></div>
+      <p>更改个人默认值时会再次确认。跳过权限检查需在终端单独确认。</p>
+      <button id="restart">重连 Host</button>
+    </section>
+    <main id="scroll">
+      <section id="welcome">
+        <img src="$MEDIA/kiana.svg" width="36" height="36" alt="" />
+        <h1 id="heading">正在打开 Kiana</h1>
+        <p id="intro"></p>
+        <button id="start" hidden></button>
+      </section>
+      <section id="messages" aria-label="对话"></section>
+      <p id="stream" hidden></p>
+      <div id="pending" role="status" hidden></div>
+      <section id="tickets" aria-label="工单"></section>
+      <section id="reviews" aria-label="改动"></section>
+      <section id="approvals" aria-label="审批"></section>
+    </main>
+    <aside id="error" role="alert" hidden></aside>
+    <footer>
+      <div id="composer">
+        <textarea
+          id="prompt"
+          maxlength="32000"
+          rows="3"
+          placeholder="给 Agent 发消息"
+          aria-label="消息"
+        ></textarea>
+        <div class="row">
+          <button id="mode" class="ghost" title="设置和权限"></button>
+          <button id="send" class="positive" title="Enter 发送，Shift + Enter 换行" disabled>发送 ↑</button>
+        </div>
+      </div>
+      <div class="row bottom">
+        <span id="connection">正在启动</span><button class="ghost" id="terminal">终端审批</button>
+      </div>
+    </footer>
+    <script nonce="$NONCE" src="$MEDIA/panel.js"></script>
+  </body>
+</html>

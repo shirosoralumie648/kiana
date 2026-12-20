@@ -56,7 +56,7 @@ flowchart BT
 | `kiana-tui` | 终端输入/渲染、主题、排版、动效和共用控件 | `crates/kiana-tui/src/` |
 | `kiana-config` | 配置、认证、模型合成、ModelRuntime、信任和键位 | `crates/kiana-config/src/` |
 | `kiana-ext-api` | 扩展、工具、Hook 和提示词的公开类型定义 | `crates/kiana-ext-api/src/` |
-| `kiana-desktop-core` | 不含 GUI 的桌面 sidecar 生命周期和协议状态库 | `crates/kiana-desktop-core/src/` |
+| `kiana-desktop-core` | 由 [Kiana IDE](decisions/ADR-021-KIANA-IDE.md) 的 Node-API 模块复用的 Host 进程管理与事件恢复库 | `crates/kiana-desktop-core/src/` |
 | `kiana-tools` | 内建文件、搜索、shell、远端环境和工具结果 | `crates/kiana-tools/src/` |
 | `kiana-resources` | Skills、项目指令、提示词模板、资源包和加载器 | `crates/kiana-resources/src/` |
 | `kiana-extensions` | 扩展加载、QuickJS 运行时、事件派发和内置扩展 | `crates/kiana-extensions/src/` |
@@ -69,7 +69,7 @@ flowchart BT
 | `kiana-coding-agent` | CLI、启动编排、模式分发、Agent 和 Work 原生终端、可选兼容客户端、升级和 SDK 导出 | `crates/kiana-coding-agent/src/` |
 | `kiana-evals` | 私有 Docker/native 任务评测运行器与报告生成 | `crates/kiana-evals/src/` |
 
-根 workspace 有 29 个成员。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
+根 workspace 有 29 个成员。`ide/native/` 单独锁定 Node-API 依赖，由 `ide/` 随 Linux 编辑器打包。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
 
 ## 云端核心库的运行边界
 

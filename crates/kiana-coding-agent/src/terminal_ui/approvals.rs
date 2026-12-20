@@ -239,8 +239,16 @@ impl Approvals {
             format!("工具  {}", card.tool),
             card.summary.clone(),
             format!("原因  {}", card.reason),
-            format!("工单  {}", card.ticket_id),
-            format!("Work {}  ·  {}", card.work_id, card.run_id),
+            if card.work_id == 0 && card.ticket_id.starts_with("ide-") {
+                "仅限当前项目的 IDE 会话".into()
+            } else {
+                format!("工单  {}", card.ticket_id)
+            },
+            if card.work_id == 0 && card.ticket_id.starts_with("ide-") {
+                format!("会话  {}", card.run_id)
+            } else {
+                format!("Work {}  ·  {}", card.work_id, card.run_id)
+            },
             format!("请求  {}", card.request_id),
             format!("未处理将在 {} 自动拒绝", time(card.expires_at)),
         ] {

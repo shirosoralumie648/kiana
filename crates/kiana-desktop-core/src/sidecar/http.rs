@@ -279,6 +279,11 @@ fn spawn_host(config: &SidecarConfig, token: &str) -> std::io::Result<Child> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if config.terminal_approvals {
+        command.env("KIANA_IDE_PROJECT_APPROVALS", "1");
+    } else {
+        command.env_remove("KIANA_IDE_PROJECT_APPROVALS");
+    }
     ProcessGroup::configure(&mut command);
     command.spawn()
 }

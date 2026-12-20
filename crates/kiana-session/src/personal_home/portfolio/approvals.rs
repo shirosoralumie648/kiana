@@ -4,6 +4,9 @@
 use super::*;
 use crate::{agent_session::AgentSession, approval_broker::ApprovalRecord};
 
+mod editor;
+pub use editor::EditorOwner;
+
 const VERSION: u8 = 1;
 const MAX_ENDPOINT_BYTES: u64 = 4096;
 
@@ -111,6 +114,16 @@ impl ApprovalInbox {
     /// List capabilities for live reservations only. A stale registration
     /// from a crash cannot grant authority on a later Run or recycled path.
     pub fn endpoints(&self) -> Vec<ApprovalEndpoint> {
+        let mut endpoints = self.ticket_endpoints();
+        if let Filter::Project { cwd } = &self.filter
+            && let Some(editor) = editor::live(&self.root, cwd)
+        {
+            endpoints.push(editor);
+        }
+        endpoints
+    }
+
+    fn ticket_endpoints(&self) -> Vec<ApprovalEndpoint> {
         let folder = directory(&self.root).join("approvals");
         if check_directory(&folder).is_err()
             || !fs::read_dir(&folder).is_ok_and(|mut files| files.next().is_some())
@@ -222,6 +235,7 @@ impl TicketOwner {
         )
         .map_err(error)?;
         Ok(Registration {
+            _lock: None,
             path,
             token: token.to_owned(),
         })
@@ -230,6 +244,7 @@ impl TicketOwner {
 
 /// Unpublish a completed Run without touching a successor's registration.
 pub struct Registration {
+    _lock: Option<File>,
     path: PathBuf,
     token: String,
 }

@@ -1,6 +1,7 @@
 //! WP21 control-plane connections, domain projection, and event fanout.
 
 pub mod dispatcher;
+pub(crate) mod edit_preview;
 pub mod fanout;
 pub mod legacy_projection;
 pub mod live_adapter;

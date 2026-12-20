@@ -10,6 +10,7 @@
 | 直接让 Agent 修改、测试一个项目 | 在项目目录运行 [`kiana --app agent`](agent-and-work.md#直接让-agent-做事) |
 | 让个人管家跟进不同项目、安排私事 | 在任意目录运行 [`kiana work`](agent-and-work.md#从个人工作台管理不同项目) |
 | 组建团队、并行分工、返工和验收 | [Work 团队](work-teams.md)从 `F7` 创建团队开始，`F4` 看流程，`F2` 跟进任务，`F3` 复用产物 |
+| 在 Linux 编辑器里对话、审批、逐块审查改动 | [安装 Kiana IDE](kiana-ide.md)，在项目目录运行 `kiana-ide .` |
 | 在浏览器使用同一个本机管家 | 运行 [`kiana work --web`](personal-desk-web.md)。第一次可先查看项目、了解模型配置 |
 | 查看已经验收的委托实际回答了什么 | 在原项目运行 [`kiana work result <派工编号>`](agent-and-work.md#查看执行者答复)，或[从网页按需查看](personal-desk-web.md#查看执行者答复) |
 | 处理项目端的审批、执行和对账 | 在项目中运行 [`kiana --app work`](agent-and-work.md#让个人-pm-跟进一项目标) |
@@ -41,7 +42,7 @@ kiana doctor
 | --- | --- | --- |
 | 1 | [快速开始](getting-started.md) | 准备 Kiana，配置模型，运行 `kiana doctor --bundle` |
 | 2 | [交互模式（TUI）](interactive-mode.md) | 了解 Agent 的输入、工具审批和 Work 的任务导航 |
-| 3 | [VS Code 扩展与外部 IDE 集成](ide.md) | 通过命令面板分别打开 Agent 或 Work |
+| 3 | [Kiana IDE](kiana-ide.md) 或 [VS Code 扩展与外部 IDE 集成](ide.md) | 安装独立编辑器，或从已有编辑器打开 Agent 和 Work |
 | 4 | [CLI 参考](cli.md) | 查清所有 flag、`kiana config` / `doctor` / `connect` / `sync` 子命令、`kiana-host --protocol http` 与退出码 |
 | 5 | [权限与审批](permissions.md) | 弄清一次工具调用何时被放行、询问或拒绝，以及工作区信任边界 |
 
@@ -59,6 +60,7 @@ kiana doctor
 | [快速开始](getting-started.md) | 安装 CLI 和 VS Code 扩展，认证模型，检查运行环境。 |
 | [CLI 参考](cli.md) | `kiana` 命令行与 `kiana-host` 的完整参考：全部 flag、`config` / `doctor` / `connect` / `sync` / `auth` / `mcp` / `memory` / `sessions` / `packages` 子命令、`--ephemeral`、退出码与 stdin/stdout 约定。 |
 | [交互模式（TUI）](interactive-mode.md) | 使用 Kiana 的 Agent 会话和 Work 工作台。 |
+| [Kiana IDE](kiana-ide.md) | 安装 Linux 编辑器，核对审批、Git 差异和会话恢复。 |
 | [VS Code 扩展与外部 IDE 集成](ide.md) | 使用集成终端，了解可选的 MCP 集成。 |
 | [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/clone`、`/compact`、导入导出与分享。 |
 
@@ -136,6 +138,7 @@ kiana doctor
 
 - [快速开始](getting-started.md)
 - [交互模式（TUI）](interactive-mode.md)
+- [Kiana IDE](kiana-ide.md)
 - [VS Code 扩展与外部 IDE 集成](ide.md)
 - [CLI 参考](cli.md)
 - [模型与 provider](models-and-providers.md)

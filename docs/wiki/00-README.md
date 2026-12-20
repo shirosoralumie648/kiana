@@ -79,7 +79,7 @@
 - 根 Cargo workspace 有 29 个 crate。开发入口是 `kiana-coding-agent`，它装配配置、模型运行时、会话、工具、资源和接口。
 - Agent 与 Work 是两个独立交互入口。两者共用模型和安全基础，但 PM 责任与任务数据不同。
 - `kiana --app agent` 在当前目录打开编程会话。`kiana work` 打开私人管家和团队工作台，`/web` 同时打开同一管家的本机网页。项目 Work 和 `kiana work --classic` 复用 Kiana 会话视图。
-- VS Code 扩展提供 Agent 和 Work 两条集成终端入口。独立浏览器工作台使用本机 HTTP 服务，当前没有 Kiana 原生 Tauri 工作台。
+- [Kiana IDE](user/kiana-ide.md) 提供独立的 Linux 编辑器，内置 Agent、Work、审批和 Git 差异审查。另有 [VS Code 集成终端扩展](user/ide.md)和[本机浏览器工作台](user/personal-desk-web.md)。
 - Work 个人首页提供团队、成员、任务、产物、工作流程与项目进展。文字交付由工作台调度，项目委托在登记目录接单、执行和验收。
 - 模型元数据包含编译时离线目录、运行时发现/目录缓存以及用户配置。遥测与模型目录是两个独立接口。
 
