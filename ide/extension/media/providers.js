@@ -8,7 +8,10 @@ function providerEditor($, post) {
     data,
     selected;
   function sync() {
-    $('upstreamFields').disabled = pending || busy;
+    // A details element opens before its toggle handler runs. Do not show
+    // stale inputs or accept typing until the first successful catalog reply.
+    $('upstreamFields').hidden = !data;
+    $('upstreamFields').disabled = !data || pending || busy;
   }
   function submit(op, values = {}) {
     if (pending || busy) return;
@@ -57,11 +60,14 @@ function providerEditor($, post) {
     $('reasoning').value = String(m?.reasoning ?? '');
   }
   function update(message) {
-    if (seq !== message.seq || !$('upstream').open) return;
+    if (!pending || seq !== message.seq || !$('upstream').open) return;
     pending = false;
-    sync();
     $('catalogStatus').textContent = message.notice;
-    if (message.failed) return;
+    if (message.failed) {
+      $('providerList').value = selected?.id || '';
+      sync();
+      return;
+    }
     data = message;
     selected = data.providers.find((p) => p.id === data.id);
     options(
@@ -92,10 +98,15 @@ function providerEditor($, post) {
       data.model || data.models[0]?.id,
     );
     showModel();
+    sync();
     if (message.notice) $('catalogStatus').scrollIntoView({ block: 'nearest' });
   }
   $('upstream').ontoggle = () => {
     if (!$('upstream').open) return clear();
+    if (busy) {
+      $('catalogStatus').textContent = 'Host 就绪且当前任务结束后会自动读取配置。';
+      return;
+    }
     submit('list', { id: '' });
   };
   $('providerList').onchange = () => {
@@ -139,9 +150,11 @@ function providerEditor($, post) {
     clear,
     update,
     state(disabled) {
-      busy = disabled;
+      const previous = busy;
+      busy = !!disabled;
+      if (busy && !previous) return clear();
+      if (!busy && previous && $('upstream').open) return submit('list', { id: '' });
       sync();
-      if (busy) clear();
     },
   };
 }

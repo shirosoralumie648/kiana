@@ -130,9 +130,11 @@ export async function fixture(fresh = false) {
       }),
     );
   }
+  let discoveryGate;
   const provider = createServer(async (req, res) => {
     if (fresh && req.url === '/v1/models') {
       listings.push(req.headers.authorization === 'Bearer ' + key);
+      if (discoveryGate) await discoveryGate;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -230,6 +232,16 @@ export async function fixture(fresh = false) {
     workspace,
     second,
     listings,
+    holdDiscovery() {
+      let release;
+      discoveryGate = new Promise((resolve) => {
+        release = resolve;
+      });
+      return () => {
+        discoveryGate = undefined;
+        release();
+      };
+    },
     key,
     endpoint,
     baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',

@@ -132,6 +132,23 @@ try {
   await ready('Alpha');
   console.log('Window opened; root Alpha ready');
   await byId('settings').click();
+  // The details toggle is asynchronous. Even in the first frame, typing
+  // must be impossible until this project's catalog has populated the form.
+  const editableOnOpen = () =>
+    byId('upstream').evaluate((node) => {
+      node.open = true;
+      return node.querySelector('#providerId').matches(':enabled');
+    });
+  assert.equal(await editableOnOpen(), false, 'The first catalog response could erase the provider ID');
+  await byId('providerId').fill('discard-on-close', options);
+  await byId('close').click();
+  await byId('settings').click();
+  assert.equal(await editableOnOpen(), false, 'The old project form was editable on reopen');
+  await byId('providerId').waitFor(options);
+  assert.equal(await byId('providerId').inputValue(), '');
+  // The normal click path must support immediately entering a new provider.
+  await byId('close').click();
+  await byId('settings').click();
   await chat.locator('#upstream summary').click();
   await byId('providerId').fill(f.endpoint, options);
   await byId('baseUrl').fill(f.baseUrl);
@@ -146,13 +163,34 @@ try {
     async () => (await byId('providerList').locator('option:checked').innerText()).includes('Local test'),
     'Name was not updated',
   );
-  await byId('discover').click();
-  await notice(/已刷新可用模型/);
-  assert(f.listings.some(Boolean));
+  // Reopen the editor while the extension is still handling the old request.
+  // A stale reply must neither overwrite the new form nor strand it disabled.
+  const release = f.holdDiscovery();
+  const prior = f.listings.length;
+  try {
+    await byId('discover').click();
+    await waitFor(() => f.listings.length > prior, 'Discovery never reached the local provider');
+    await byId('close').click();
+    await byId('settings').click();
+    await chat.locator('#upstream summary').click();
+    await notice(/正在读取或保存配置/);
+    assert(await byId('providerId').isDisabled());
+  } finally {
+    release();
+  }
+  assert(f.listings[prior]);
+  await byId('providerList').selectOption(f.endpoint, options);
+  await waitFor(
+    async () => (await byId('providerId').inputValue()) === f.endpoint,
+    'Provider not restored after discovery',
+  );
   await waitFor(
     async () => (await byId('modelId').inputValue()) === 'local-chat',
     'Missing discovered model',
   );
+  assert.equal(await byId('secret').inputValue(), '');
+  await byId('discover').click();
+  await notice(/已刷新可用模型/);
   await byId('contextWindow').fill('31744');
   await byId('maxOutputTokens').fill('1536');
   await byId('useModel').click();

@@ -20,6 +20,7 @@ export class Project {
   private lastCount = 0;
   private catalog: Catalog | undefined;
   private editing = false;
+  private queuedList: Record<string, unknown> | undefined;
   private host: Host | undefined;
   private snapshot: Snapshot | undefined;
   private review: Review | undefined;
@@ -466,7 +467,22 @@ export class Project {
 
   private async providers(m: Record<string, unknown>) {
     const host = this.host;
-    if (this.editing || !host?.ready) return;
+    if (this.editing && m.op === 'list') {
+      // Closing and reopening invalidates the old sequence in the webview.
+      // Deliver the latest read after the write, never queue credentials.
+      this.queuedList = { op: 'list', seq: m.seq, id: m.id };
+      return;
+    }
+    if (this.editing || !host?.ready) {
+      void this.view?.webview.postMessage({
+        action: 'providers',
+        scope: this.scope,
+        seq: m.seq,
+        failed: true,
+        notice: new HostError(this.editing ? 'E_BUSY' : 'E_UNAVAILABLE').message,
+      });
+      return;
+    }
     this.editing = true;
     let id = '',
       model = '',
@@ -526,6 +542,9 @@ export class Project {
         model,
         ...(!failed && this.catalog ? publicCatalog(this.catalog, id) : {}),
       });
+      const next = this.queuedList;
+      this.queuedList = undefined;
+      if (next && this.selected) await this.providers(next);
     }
   }
 
