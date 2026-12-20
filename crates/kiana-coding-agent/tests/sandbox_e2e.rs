@@ -224,7 +224,22 @@ async fn sandbox_missing_values_exit_one() {
 
 #[tokio::test]
 async fn sandbox_help_documents_flags_and_legacy_env() {
-    let output = Workspace::new().run(&["--help"]).await;
+    let workspace = Workspace::new();
+    let summary = workspace.run(&["--help"]).await;
+    assert!(summary.status.success());
+    let short = String::from_utf8(summary.stdout).unwrap();
+    for flag in [
+        "--help=full",
+        "--sandbox <mode>",
+        "--sandbox-backend <backend>",
+        "--no-sandbox",
+    ] {
+        assert!(
+            short.contains(flag),
+            "missing {flag} in the quick reference"
+        );
+    }
+    let output = workspace.run(&["--help=full"]).await;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains('\x1b'), "{stdout:?}");

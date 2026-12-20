@@ -518,6 +518,15 @@
             "maxLines": 10,
             "maxChars": 1000
           }
+        },
+        "thinking": {
+          "type": "string",
+          "enum": [
+            "hidden",
+            "collapsed",
+            "expanded"
+          ],
+          "default": "collapsed"
         }
       },
       "default": {
@@ -525,9 +534,10 @@
           "enabled": true,
           "maxLines": 10,
           "maxChars": 1000
-        }
+        },
+        "thinking": "collapsed"
       },
-      "description": "交互界面的语言和粘贴折叠设置。"
+      "description": "界面语言、粘贴折叠和模型思考内容的显示方式。"
     },
     "output_language": {
       "type": "string",
@@ -2482,6 +2492,9 @@
               "maximum": 18446744073709552000
             }
           }
+        },
+        "product": {
+          "type": "boolean"
         },
         "traces": {
           "type": "object",

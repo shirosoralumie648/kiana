@@ -35,8 +35,9 @@ use std::sync::Mutex;
 use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::paths::{PathInputOptions, resolve_path};
 
-use crate::atomic_file::{AtomicWriteMode, acquire_lock_sync_with_retry};
+use crate::atomic_file::AtomicWriteMode;
 use crate::auth::lock::node_io_error_parts;
+use crate::auth::lock::{LockGuard, LockOptions, try_lock_sync};
 use crate::settings::SettingsScope;
 use crate::settings::watch::replace_with_internal_mark;
 
@@ -259,6 +260,27 @@ pub(super) fn with_lock_file_write(
     })
 }
 
+/// A concurrent CLI edit can hold the file lock while validating the
+/// merged settings and syncing its replacement. Wait for that writer,
+/// then re-read the file exactly once. Never replay the edit callback.
+fn acquire_settings_lock(path: &Path) -> Result<LockGuard, SettingsStorageError> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let options = LockOptions::sync_default();
+    loop {
+        match try_lock_sync(path, &options) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.is_locked() && Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(20)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// 在原子写所用的锁内读取原始字节，并执行包括写后操作在内的回调。
 pub(super) fn with_lock_atomic_file<T, E: From<SettingsStorageError>>(
     path: &Path,
@@ -269,7 +291,7 @@ pub(super) fn with_lock_atomic_file<T, E: From<SettingsStorageError>>(
         .map_err(|error| node_fs_error_with_path(&error, "stat", path))?;
     let parent = settings_parent(path);
     fs::create_dir_all(parent).map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
-    let _guard = acquire_lock_sync_with_retry(path).map_err(SettingsStorageError::from)?;
+    let _guard = acquire_settings_lock(path)?;
     let file_exists = guard_settings_path(path, follow_symlink)
         .map_err(|error| node_fs_error_with_path(&error, "stat", path))?
         .is_some();
@@ -609,6 +631,21 @@ impl std::error::Error for FsStorageError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_edits_wait_for_a_slow_writer_then_read_the_published_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let lock = acquire_settings_lock(&path).unwrap();
+        let pending = path.clone();
+        let worker = std::thread::spawn(move || {
+            with_lock_atomic_file::<_, SettingsStorageError>(&pending, false, |_, bytes| Ok(bytes))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        fs::write(&path, b"{}").unwrap();
+        drop(lock);
+        assert_eq!(worker.join().unwrap().unwrap().unwrap(), b"{}");
+    }
 
     #[test]
     fn migration_backups_use_numeric_suffixes_and_keep_the_newest_three() {

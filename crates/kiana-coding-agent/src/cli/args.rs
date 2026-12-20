@@ -262,6 +262,8 @@ pub struct Args {
     pub resume: bool,
     /// `--help` / `-h`。
     pub help: bool,
+    /// Show the complete option and environment reference.
+    pub full_help: bool,
     /// `--version` / `-v`。
     pub version: bool,
     /// `--mode`（重复出现时后者覆盖前者；`kiana-rpc` 入口依赖这一点，让用户传入的
@@ -875,8 +877,9 @@ fn parse_with_position(args: &[String]) -> (Args, Option<usize>) {
                 }
             }
             break;
-        } else if arg == "--help" || arg == "-h" {
+        } else if matches!(arg, "--help" | "-h" | "--help=full") {
             result.help = true;
+            result.full_help |= arg == "--help=full";
         } else if arg == "--worktree" || arg.starts_with("--worktree=") {
             if result.worktree.is_some() {
                 result.worktree_usage_error = true;

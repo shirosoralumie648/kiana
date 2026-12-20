@@ -251,6 +251,10 @@ async fn show_runtime_metadata(
     resource_loader: &dyn kiana_resources::loader::ResourceLoader,
     model_runtime: &ModelRuntime,
 ) -> Option<i32> {
+    if parsed.full_help {
+        crate::cli::args::print_full_help();
+        return Some(0);
+    }
     if parsed.help {
         report_diagnostics(startup_diagnostics, output);
         let extension_flags: Vec<ExtensionFlag> = resource_loader
