@@ -17,10 +17,21 @@ settings_enum! {
     }
 }
 
+settings_enum! {
+    #[derive(Default)]
+    pub enum BackupContent {
+        #[default]
+        Text = "text",
+        Full = "full",
+    }
+}
+
 settings_object! {
     pub struct BackupSettings {
         enabled: bool = "enabled",
         scope: BackupScope = "scope",
+        content: BackupContent = "content",
+        include_thinking: bool = "includeThinking",
         projects: Vec<String> = "projects",
         artifacts: Vec<String> = "artifacts",
     }

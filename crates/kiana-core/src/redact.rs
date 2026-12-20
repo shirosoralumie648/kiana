@@ -12,7 +12,8 @@ const REDACTED: &str = "[redacted]";
 const KEYS: &str = "password passwd secret apikey xapikey xgoogapikey refreshtoken accesstoken \
 clientsecret idtoken sessiontoken privatekey token authorization proxyauthorization cookie";
 
-fn is_sensitive_key(name: &str) -> bool {
+/// Recognize credential fields in structured data before serializing values.
+pub fn is_sensitive_key(name: &str) -> bool {
     let mut buf = [0u8; 24];
     let mut len = 0;
     for byte in name.bytes().filter(|b| !matches!(b, b'_' | b'-')) {

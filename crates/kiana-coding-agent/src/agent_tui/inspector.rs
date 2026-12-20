@@ -101,8 +101,11 @@ impl Ui {
             || "窗口大小未知".into(),
             |n| format!("{n} tokens   ·   {:.1}%", report.utilization * 100.0),
         );
+        let history = kiana_session::context_command::tool_history(&report)
+            .map(|line| format!("\n{line}"))
+            .unwrap_or_default();
         Ok(format!(
-            "下次请求估算   ·   {} / {window}\n消息 {}   ·   系统提示 {}   ·   本轮上下文 {}   ·   工具定义 {}\n底栏显示当前会话的占用估算。用 /context all 查看请求分段和指令来源。",
+            "下次请求估算   ·   {} / {window}\n消息 {}   ·   系统提示 {}   ·   本轮上下文 {}   ·   工具定义 {}{history}\n底栏显示当前会话的占用估算。用 /context all 查看请求分段和指令来源。",
             report.total_tokens,
             report.segment_tokens,
             report.prompt_tokens,

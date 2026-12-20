@@ -1,13 +1,18 @@
 //! Project the journal onto a portable, inert transcript. Raw session files
 //! also contain local prompts, tool invocations, permissions and extension
 //! state. Neither upload nor recovery copies an unknown record through.
-use super::{Result, files};
+use super::{
+    Result, files,
+    history::{self, History},
+    portable,
+    source::Policy,
+};
 use chrono::DateTime;
 use kiana_json::js_object::stringify;
 use kiana_session_core::session_manager::{CURRENT_SESSION_VERSION, assert_valid_session_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path, sync::LazyLock};
+use std::{collections::HashMap, path::Path};
 
 const INVALID: &str = "备份的会话格式不完整，未写入本机。";
 #[derive(Serialize, Deserialize)]
@@ -63,7 +68,7 @@ impl Item {
     }
 }
 
-fn valid_id(s: &str) -> bool {
+pub(super) fn valid_id(s: &str) -> bool {
     s.len() <= 160 && assert_valid_session_id(s).is_ok()
 }
 fn valid_time(s: &str) -> bool {
@@ -104,15 +109,20 @@ pub fn private(v: &Value) -> bool {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Turn {
-    id: String,
-    parent: Option<String>,
-    time: String,
-    user: bool,
-    text: String,
+pub(super) struct Turn {
+    pub id: String,
+    pub parent: Option<String>,
+    pub time: String,
+    pub user: bool,
+    pub text: String,
+    // Omit the extension entirely to keep the original text wire format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<History>,
+    #[serde(skip)]
+    pub omit: bool,
 }
 
-fn content(msg: &Value) -> Option<String> {
+pub(super) fn content(msg: &Value) -> Option<String> {
     if private(msg) {
         return None;
     }
@@ -132,33 +142,14 @@ fn content(msg: &Value) -> Option<String> {
     Some(texts.join("\n"))
 }
 
-fn clean(mut text: String, project: &str, agent: &Path) -> String {
-    static SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-        r"(?i)(?:kds1\.[a-z0-9._-]+|bearer\s+[a-z0-9._+/=-]{8,}|sk-[a-z0-9_-]{12,}|(?:ghp_|github_pat_)[a-z0-9_]{12,})"
-    ).expect("valid credential pattern")
-    });
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    for (source, label) in [
-        (project, "<project>"),
-        (agent.to_str().unwrap_or_default(), "<agent>"),
-        (&home, "<home>"),
-    ] {
-        if source.len() > 2 {
-            text = text.replace(source, label);
-        }
-    }
-    if text.contains("KIANA-RECOVERY-V1") || text.contains("PRIVATE KEY-----") {
-        return "[私密内容已略去]".into();
-    }
-    SECRETS.replace_all(&text, "[凭据已略去]").into_owned()
-}
-
 /// A skipped parent (e.g. a tool result) points to its nearest exported
 /// ancestor. Preserving branches avoids merging two unrelated conversations.
-pub(super) fn transcript(bytes: &[u8], alias: &str, agent: &Path) -> Option<(Item, Vec<u8>)> {
+pub(super) fn transcript(
+    bytes: &[u8],
+    alias: &str,
+    agent: &Path,
+    policy: &Policy,
+) -> Option<(Item, Vec<u8>)> {
     let mut rows = bytes.split(|&b| b == b'\n');
     let header: Value = serde_json::from_slice(rows.next()?).ok()?;
     if header["type"] != "session" || private(&header) {
@@ -167,7 +158,11 @@ pub(super) fn transcript(bytes: &[u8], alias: &str, agent: &Path) -> Option<(Ite
     let id = header["id"].as_str()?;
     let cwd = header["cwd"].as_str()?;
     let created = header["timestamp"].as_str()?;
-    if !valid_id(id) || !valid_time(created) {
+    if !valid_id(id)
+        || !valid_time(created)
+        || portable::credential(id)
+        || portable::credential(alias)
+    {
         return None;
     }
     let item = Item::Session {
@@ -177,7 +172,11 @@ pub(super) fn transcript(bytes: &[u8], alias: &str, agent: &Path) -> Option<(Ite
     };
     let mut payload = item.encode();
     let mut ancestry = HashMap::<String, Option<String>>::new();
-    let mut turns = 0;
+    let mut turns = Vec::new();
+    let mapper = portable::Mapper {
+        project: cwd,
+        agent,
+    };
     let mut rows = rows.peekable();
     while let Some(line_bytes) = rows.next() {
         if line_bytes.is_empty() {
@@ -193,7 +192,7 @@ pub(super) fn transcript(bytes: &[u8], alias: &str, agent: &Path) -> Option<(Ite
         let Some(id) = row["id"].as_str().filter(|s| valid_id(s)) else {
             continue;
         };
-        if ancestry.contains_key(id) {
+        if ancestry.contains_key(id) || portable::credential(id) {
             return None;
         }
         let parent = row["parentId"]
@@ -202,41 +201,48 @@ pub(super) fn transcript(bytes: &[u8], alias: &str, agent: &Path) -> Option<(Ite
             .cloned()
             .flatten();
         ancestry.insert(id.into(), parent.clone());
-        if row["type"] != "message" || private(&row) {
-            continue;
-        }
-        let msg = &row["message"];
-        let user = match msg["role"].as_str() {
-            Some("user") => true,
-            Some("assistant") => false,
-            _ => continue,
-        };
         let Some(time) = row["timestamp"].as_str().filter(|t| valid_time(t)) else {
             continue;
         };
-        let Some(text) = content(msg).filter(|s| !s.trim().is_empty()) else {
+        let Some((user, text, history)) = history::project(&row, policy, &mapper, &ancestry) else {
             continue;
         };
-        let turn = Turn {
+        turns.push(Turn {
             id: id.into(),
             parent,
             time: time.into(),
             user,
-            text: clean(text, cwd, agent),
-        };
-        payload.extend(line(json!(turn)));
+            text,
+            history,
+            omit: false,
+        });
         ancestry.insert(id.into(), Some(id.into()));
-        turns += 1;
     }
-    (turns != 0).then_some((item, payload))
+    if !history::pair(&mut turns, false) {
+        return None;
+    }
+    let mut count = 0;
+    for turn in turns.into_iter().filter(|t| !t.omit) {
+        payload.extend(line(json!(turn)));
+        count += 1;
+    }
+    (count != 0).then_some((item, payload))
 }
 
 pub(super) fn restore_session(id: &str, created: &str, cwd: &Path, data: &[u8]) -> Result<Vec<u8>> {
     let mut out = line(json!({"type":"session","version":CURRENT_SESSION_VERSION,
         "id":id,"timestamp":created,"cwd":cwd}));
     let mut recorded = std::collections::HashSet::new();
-    for raw in data.split(|&b| b == b'\n').filter(|b| !b.is_empty()) {
-        let t: Turn = serde_json::from_slice(raw).map_err(|_| INVALID)?;
+    let mut turns = data
+        .split(|&b| b == b'\n')
+        .filter(|b| !b.is_empty())
+        .map(serde_json::from_slice::<Turn>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| INVALID)?;
+    if !history::pair(&mut turns, true) {
+        return Err(INVALID.into());
+    }
+    for t in turns {
         if !valid_id(&t.id)
             || t.parent.as_ref().is_some_and(|p| !recorded.contains(p))
             || !recorded.insert(t.id.clone())
@@ -246,16 +252,11 @@ pub(super) fn restore_session(id: &str, created: &str, cwd: &Path, data: &[u8]) 
         let ts = DateTime::parse_from_rfc3339(&t.time)
             .map_err(|_| INVALID)?
             .timestamp_millis();
-        let content = json!([{"type":"text","text":t.text}]);
-        let message = if t.user {
-            json!({"role":"user","content":content,"timestamp":ts})
-        } else {
-            // Only text is portable. Do not re-enable the originating provider,
-            // restore a live tool call, or count old usage against this device.
-            json!({"role":"assistant","content":content,"timestamp":ts,"api":"unknown",
-                "model":"restored","provider":"unknown","stopReason":"stop","usage":kiana_ai::types::Usage::default()})
-        };
-        out.extend(line(json!({"type":"message","id":t.id,"parentId":t.parent,"timestamp":t.time,"message":message})));
+        let row = history::recover(t, ts, cwd, &recorded).ok_or(INVALID)?;
+        out.extend(line(row));
+        if out.len() as u64 > kiana_protocol::mesh_sync::backup::MAX_STREAM {
+            return Err(INVALID.into());
+        }
     }
     if recorded.is_empty() {
         return Err(INVALID.into());

@@ -25,7 +25,7 @@ kiana backup key export /安全目录/kiana-recovery.key
 
 | `backup.scope` | 纳入内容 |
 | --- | --- |
-| `sessions` | 默认范围。标准会话目录和 Work 工作区中的持久对话文本 |
+| `sessions` | 默认范围。标准会话目录和 Work 工作区中的持久会话，内容由下表决定 |
 | `sessionsAndArtifacts` | 上述会话，以及已登记项目与个人工作台的交付文件 |
 | `projects` | 只处理 `backup.projects` 中已登记项目的会话与交付文件 |
 
@@ -44,7 +44,29 @@ kiana backup key export /安全目录/kiana-recovery.key
 
 允许产物时，Kiana 收集项目根目录 `deliverables/` 下直接存放的常见文档、图片和源码文件。个人工作台的交付目录在 `<agentDir>/http-daemon/personal-pm/deliverables/`。用 `别名:相对路径` 补充具体文件。工具会拒绝隐藏路径、目录穿越和符号链接等不安全来源。仓库、工作树、凭据、设置、内存中的临时状态、日志和 Work 的审批权限均不整体备份。
 
-会话只保留用户和助手的文本、时间及分支关系。系统提示、工具参数与结果、模型思考、扩展数据、设备层和临时层记录都会被排除。路径信息在恢复时按新设备重建。**自行写入对话或交付文件的个人信息可能随正文一起加密备份**，选择范围前请核对内容。
+## 选择会话内容
+
+`backup.scope` 决定收集哪些会话与产物，`backup.content` 决定每个会话里保留哪些记录。可在启用前分别设置。
+
+| 设置 | 加密前保留的内容 |
+| --- | --- |
+| `backup.content = text` | 默认保留用户与助手文字、时间、分支关系。已有文本备份可以直接恢复 |
+| `backup.content = full` | 另含能配对的工具调用参数、工具返回的文字、成功或失败标记、压缩和分支摘要。每个工具结果最多保留 64 KiB，截断时会标明 |
+| `backup.includeThinking = true` | 在任一模式下额外保存模型已经输出且未被隐藏的思考正文。默认关闭，开启 `full` 不会自动开启此项 |
+
+例如，只需要跨设备继续开发时可以这样设置。
+
+```sh
+kiana config set backup.content full
+kiana config set backup.includeThinking false
+kiana config set backup.enabled true
+kiana backup now
+kiana backup status --json
+```
+
+**完整模式可能包含源代码、命令输出、文件名和摘要中的个人信息。** 上传前会过滤已知密钥、认证头与凭据字段。识别到凭据的文本交付文件会被跳过。二进制文件、非标准格式的秘密和一般个人数据无法保证被识别。完整历史恢复后还可能作为上下文发给新设备选用的模型服务，请先核对数据范围和上游。关闭选项不会删除已上传的版本。
+
+两种模式都排除系统提示、工具授权、未配对的工具调用、模型私有签名、扩展状态、设备层和临时记录。工具历史中的项目路径保存为相对位置，恢复时以运行恢复命令的目录为项目根。恢复不会重跑命令、读取旧文件或创建工作树。源文件和依赖请通过版本控制等方式另行同步。
 
 ## 在另一台设备继续
 
@@ -59,5 +81,6 @@ kiana --app agent
 ```
 
 3. 输入 `/resume` 选择恢复的会话。新设备独立选择模型、信任目录和批准工具操作。
+4. 在 Agent 输入 `/context` 查看当前上下文中的工具名、次数和结果数。`/context all` 可查看分段。已被压缩掉的历史以摘要为准。
 
 可用 `kiana backup restore atlas` 恢复一个项目，也可指定完整会话 ID 或 `status` 给出的备份 ID。默认恢复最新的完整版本。同名时终端询问是否创建副本，默认跳过。脚本可显式选择 `--copy` 或 `--skip-existing`。交付文件恢复到 `<agentDir>/restored/<项目别名>/`，可先检查再手动放入项目。恢复不会覆盖现有文件。新设备如需继续上传，要在该设备上单独开启备份。

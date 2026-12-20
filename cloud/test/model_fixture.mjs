@@ -5,7 +5,7 @@ import {startCloud} from './fixture.mjs';
 const chat='/v1/chat/completions', messages='/v1/messages';
 
 export async function setup(t,limit=5) {
-  const calls=[];
+  const calls=[],tools=[];
   const upstream=createServer(async(req,res)=>{
     const chunks=[];
     for await(const part of req)chunks.push(part);
@@ -57,6 +57,13 @@ export async function setup(t,limit=5) {
       return res.end();
     }
     const common={id:'chatcmpl-1',created:1700000000,model:body.model,object:'chat.completion.chunk'};
+    if(tools.length){
+      const {id,name,args}=tools.shift();
+      const call={index:0,type:'function',id,function:{name,arguments:JSON.stringify(args)}};
+      event({...common,choices:[{index:0,delta:{role:'assistant',tool_calls:[call]},finish_reason:'tool_calls'}]});
+      event({...common,choices:[],usage});
+      return res.end('data: [DONE]\n\n');
+    }
     event({...common,choices:[{index:0,delta:{role:'assistant',content:text.includes('NEW_TURN_FROM_B')?'已跨设备续接':'Kiana 对话成功'},finish_reason:null}]});
     event({...common,choices:[{index:0,delta:{},finish_reason:'stop'}]});
     event({...common,choices:[],usage});
@@ -72,5 +79,5 @@ export async function setup(t,limit=5) {
     {...common,id:'sky-msg',name:'Sky Messages',api:'anthropic-messages',endpoint:origin+messages}];
   const f=await startCloud(t,{MODEL_KEY_TEST:'operator-key-do-not-copy',
      MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models)});
-  return {...f,calls,upstream:origin};
+  return {...f,calls,tools,upstream:origin};
 }

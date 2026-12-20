@@ -81,7 +81,7 @@ use super::strict::{
 use super::work_engagement::work_engagement_schema;
 
 mod cloud;
-pub use cloud::{BackupScope, BackupSettings, PmSettings};
+pub use cloud::{BackupContent, BackupScope, BackupSettings, PmSettings};
 mod http_hooks;
 mod memory;
 mod ui;

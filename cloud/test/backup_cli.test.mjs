@@ -153,6 +153,7 @@ test('two real CLI homes encrypt, retry after a lost ACK, recover and resume a c
   mkdirSync(join(a.cwd,'deliverables'));
   writeFileSync(join(a.cwd,'deliverables','result.txt'),'REPORT_CIPHERTEXT_ONLY');
   writeFileSync(join(a.cwd,'other.txt'),secret);
+  writeFileSync(join(a.cwd,'deliverables','unsafe.txt'),'API_KEY=DO_NOT_MIGRATE_THIS_VALUE');
   symlinkSync(join(a.cwd,'other.txt'),join(a.cwd,'deliverables','link.txt'));
   const set=(enabled,scope='projects')=>writeFileSync(join(a.dir,'settings.json'),
     JSON.stringify({backup:{enabled,scope,projects:['demo']}}));
@@ -163,7 +164,7 @@ test('two real CLI homes encrypt, retry after a lost ACK, recover and resume a c
   const report=ready.files.find(x=>x.endsWith('result.txt'));
   assert.ok(report);
   assert.equal(raw(report),'REPORT_CIPHERTEXT_ONLY');
-  assert.ok(!ready.files.some(x=>x.endsWith('link.txt')));
+  assert.ok(!ready.files.some(x=>x.endsWith('link.txt')||x.endsWith('unsafe.txt')));
   assert.ok(!existsSync(join(b.cwd,'deliverables')));
   const before=net.writes.length;
   set(false);
@@ -181,4 +182,56 @@ test('two real CLI homes encrypt, retry after a lost ACK, recover and resume a c
     for (const sentinel of forbidden) assert.equal(block.includes(sentinel),false,'private data in service state');
   }
   assert.ok(net.writes.every(w=>w.payload.subarray(0,4).toString()==='KBA1'));
+});
+
+test('full backup keeps read and shell history in a real resumed request without replaying tools',
+  {skip:!process.env.KIANA_TEST_BIN,timeout:150000},async t=>{
+  const f=await setup(t,12);
+  const owner=await f.browser();
+  const a=terminal(t,f.origin,'Full source');
+  const b=terminal(t,f.origin,'Full destination');
+  await a.login(f,owner);
+  await b.login(f,owner);
+  const secret='sk-DO_NOT_MIGRATE_1234567890123456';
+  const file=join(a.cwd,'example.md');
+  writeFileSync(file,'READ_BEFORE_BACKUP\n'+secret+'\nfile '+file+'\n');
+  f.tools.push({name:'read',id:'before_read',args:{path:file}},
+    {name:'bash',id:'before_shell',args:{command:"printf 'SHELL_BEFORE_BACKUP\\n' && pwd"}});
+  await a.call(['config','set','backup.content','full']);
+  await a.call(['config','set','backup.enabled','true']);
+  const status=await call(a,'status');
+  assert.equal(status.content,'full');
+  assert.equal(status.includeThinking,false);
+  assert.match(await a.call(['--model','kiana/sky-chat','-p','CLOUD_TEXT_FROM_A']),/Kiana 对话成功/);
+  assert.equal(f.tools.length,0);
+  const sourceResults=f.calls.at(-1).body.messages.filter(m=>m.role==='tool');
+  assert.equal(sourceResults.length,2);
+  assert.match(JSON.stringify(sourceResults[0]),/READ_BEFORE_BACKUP/);
+  assert.match(JSON.stringify(sourceResults[1]),/SHELL_BEFORE_BACKUP/);
+  await call(a,'now');
+  const key=join(a.home,'recovery');
+  await a.call(['backup','key','export',key]);
+  await b.call(['backup','key','import',key]);
+  const imported=await call(b,'restore');
+  assert.equal(imported.restored,1);
+  const content=raw(imported.files[0]);
+  assert(!content.includes(a.cwd));
+  assert(content.includes(join(b.cwd,'example.md')));
+  assert.doesNotMatch(content,/DO_NOT_MIGRATE/);
+  const before=f.calls.length;
+  await promisify(execFile)('python3',['-B',fileURLToPath(new URL('restore.py',import.meta.url)),
+    process.env.KIANA_TEST_BIN,'--full'],{cwd:b.cwd,env:{...b.env,TERM:'xterm-256color'},timeout:75000});
+  assert.equal(f.calls.length,before+1);
+  const messages=f.calls.at(-1).body.messages;
+  const calls=messages.flatMap(m=>m.tool_calls||[]);
+  assert.deepEqual(calls.map(c=>c.function.name),['read','bash']);
+  assert.equal(JSON.parse(calls[0].function.arguments).path,join(b.cwd,'example.md'));
+  const results=messages.filter(m=>m.role==='tool');
+  assert.deepEqual(results.map(m=>m.tool_call_id),calls.map(c=>c.id));
+  assert.match(JSON.stringify(results[0]),/READ_BEFORE_BACKUP/);
+  assert.match(JSON.stringify(results[1]),/SHELL_BEFORE_BACKUP/);
+  assert(JSON.stringify(results[1]).includes(b.cwd));
+  assert(!JSON.stringify(messages).includes(a.cwd));
+  assert.doesNotMatch(JSON.stringify(messages),/DO_NOT_MIGRATE/);
+  assert(!existsSync(join(b.cwd,'example.md')));
 });

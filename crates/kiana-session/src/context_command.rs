@@ -42,6 +42,38 @@ pub fn format_context_error(error: AgentSessionError) -> String {
     error.to_string()
 }
 
+/// List tool names already in the projected history, without including
+/// arguments, result previews or available tools that have not been called.
+pub fn tool_history(report: &ContextReport) -> Option<String> {
+    let mut calls = std::collections::BTreeMap::<String, usize>::new();
+    let mut results = 0;
+    for segment in report.all_segments() {
+        if segment.role == "toolResult" {
+            results += 1;
+        } else if segment.role == "assistant"
+            && let Some(name) = segment.label.strip_prefix("toolCall:")
+        {
+            let name = sanitize_status_text(name).chars().take(64).collect();
+            *calls.entry(name).or_default() += 1;
+        }
+    }
+    if calls.is_empty() && results == 0 {
+        return None;
+    }
+    let mut names = calls
+        .iter()
+        .take(12)
+        .map(|(name, n)| format!("{name} ×{n}"))
+        .collect::<Vec<_>>();
+    if calls.len() > names.len() {
+        names.push(format!("另 {} 种", calls.len() - names.len()));
+    }
+    Some(format!(
+        "工具历史    {}    ·    结果 {results} 条",
+        names.join("、")
+    ))
+}
+
 /// 渲染 token 摘要与指令清单。`all` 同时显示请求分段与指令诊断。
 /// `cwd` 只用于缩短展示路径，格式化过程无需访问文件系统。
 pub fn format_context_report(
@@ -75,6 +107,9 @@ pub fn format_context_report(
         report.request_message_count,
     );
 
+    if let Some(history) = tool_history(report) {
+        let _ = writeln!(text, "{history}");
+    }
     if !instructions.files.is_empty() {
         let _ = writeln!(text, "\nInstruction Files ({})", instructions.files.len());
         for file in &instructions.files {

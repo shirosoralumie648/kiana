@@ -1,10 +1,10 @@
 //! Scope is a user preference, never an instruction in the project being
 //! uploaded. Resolve project aliases against the local Work registry.
 use super::{
-    Result, files,
+    Result, files, portable,
     snapshot::{self, Item},
 };
-use kiana_config::settings::schema::BackupScope;
+use kiana_config::settings::schema::{BackupContent, BackupScope};
 use kiana_protocol::mesh_sync::backup::MAX_STREAM;
 use kiana_session::{personal_home::portfolio, workspace_home};
 use serde::{Deserialize, Serialize};
@@ -19,10 +19,12 @@ const READ: &str = "无法安全读取备份来源，请检查文件和目录权
 const INVALID: &str = "请检查全局 backup 设置、项目别名和产物相对路径。";
 
 #[derive(Default, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Policy {
     pub enabled: bool,
     pub scope: BackupScope,
+    pub content: BackupContent,
+    pub include_thinking: bool,
     projects: Vec<String>,
     artifacts: Vec<String>,
 }
@@ -213,7 +215,7 @@ impl Source {
             name: name.into(),
         }
     }
-    pub fn read(self, dir: &Path) -> Result<Option<(Item, Vec<u8>)>> {
+    pub fn read(self, dir: &Path, policy: &Policy) -> Result<Option<(Item, Vec<u8>)>> {
         let data = match self {
             Self::Session {
                 path,
@@ -256,11 +258,14 @@ impl Source {
                 if selected && alias.is_empty() {
                     return Ok(None);
                 }
-                snapshot::transcript(&bytes, alias, dir)
+                snapshot::transcript(&bytes, alias, dir, policy)
             }
             Self::Artifact { alias, base, name } => {
                 if !valid_file(&name) {
                     return Err(INVALID.into());
+                }
+                if portable::credential(&alias) || portable::credential(&name) {
+                    return Ok(None);
                 }
                 let raw = files::relative(&base, Path::new(&name), MAX_STREAM).map_err(|_| READ)?;
                 // Do not automatically copy exported recovery keys, SSH keys
@@ -272,6 +277,7 @@ impl Source {
                 ]
                 .into_iter()
                 .any(|s| raw.windows(s.len()).any(|w| w == s))
+                    || std::str::from_utf8(&raw).is_ok_and(portable::credential)
                 {
                     return Ok(None);
                 }

@@ -89,7 +89,7 @@ const SESSION_AND_OPS_SETTINGS: [SchemaFieldMeta; 5] = [
     },
     SchemaFieldMeta {
         key: "backup",
-        description: "加密备份范围与产物。默认关闭，仅使用全局用户文件中的授权。",
+        description: "加密备份默认关闭。仅全局用户文件可授权。content 默认为 text，full 增加工具历史和摘要。includeThinking 默认关闭。",
         ..PLANNING
     },
     SchemaFieldMeta {

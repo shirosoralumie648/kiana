@@ -2,7 +2,9 @@
 //! needed for a default installation. Only a user-level preference may allow
 //! uploads, and that preference is checked again before each part.
 mod files;
+mod history;
 mod keys;
+mod portable;
 mod remote;
 mod restore;
 mod snapshot;
@@ -28,6 +30,8 @@ kiana backup key export <新文件>
 kiana backup key import <私密文件>
 
 默认关闭。使用 kiana config set backup.enabled true 后会自动备份对话文本。
+backup.content 可选 text 或 full，full 另存工具记录与压缩摘要。
+backup.includeThinking 单独控制思考正文，默认关闭。
 恢复到另一台设备前，先安全转移密钥文件。云端不能替你找回密钥。";
 const NEED_SESSION: &str = "请先执行 kiana login --device-code 登录。";
 const BUSY: &str = "本机已有备份或恢复任务。";
@@ -66,7 +70,8 @@ async fn upload(dir: &Path) -> Result<Progress> {
     for source in sources {
         policy.require(dir)?;
         let root = dir.to_owned();
-        let snapshot = tokio::task::spawn_blocking(move || source.read(&root))
+        let selected = policy.clone();
+        let snapshot = tokio::task::spawn_blocking(move || source.read(&root, &selected))
             .await
             .map_err(|_| BUSY)??;
         let Some((item, data)) = snapshot else {
@@ -104,17 +109,24 @@ async fn status(dir: &Path, offline: bool, as_json: bool) -> Result<String> {
     if as_json {
         return Ok(stringify(
             &json!({"enabled":policy.enabled,"scope":policy.scope,"offline":offline,
+            "content":policy.content,"includeThinking":policy.include_thinking,
             "loggedIn":logged_in,"hasKey":local,"items":items}),
         ));
     }
     let mut text = format!(
-        "自动备份{} · 范围 {} · 本机密钥{}",
+        "自动备份{} · 范围 {} · 内容 {} · 思考{} · 本机密钥{}",
         if policy.enabled {
             "已开启"
         } else {
             "已关闭"
         },
         stringify(&json!(policy.scope)),
+        stringify(&json!(policy.content)),
+        if policy.include_thinking {
+            "已包含"
+        } else {
+            "已排除"
+        },
         if local { "已保存" } else { "未设置" }
     );
     if offline {
