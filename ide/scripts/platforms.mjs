@@ -9,7 +9,7 @@ import {
   symlinkSync,
   existsSync,
 } from 'node:fs';
-import { join, basename, extname } from 'node:path';
+import { join, basename, extname, win32 } from 'node:path';
 import { applyFork, root } from './fork.mjs';
 
 const icon = join(root, '../cloud/web/kiana-512.png');
@@ -62,9 +62,18 @@ export function macOS({ archive, stage, source, bin, platform, dest, temp }) {
   run('hdiutil', 'create', '-ov', '-format', 'UDZO', '-volname', 'Kiana IDE', '-srcfolder', stage, dest);
 }
 
+// Git Bash can put GNU tar ahead of System32. It parses a drive letter
+// as a remote host, and cannot unpack this ZIP. Use native Windows tools
+// even when a shell prepends its own executables to PATH.
+export function windowsTools(systemRoot = process.env.SystemRoot) {
+  if (!systemRoot || !win32.isAbsolute(systemRoot)) throw Error('Expected an absolute Windows SystemRoot');
+  const system = win32.join(systemRoot, 'System32');
+  return { tar: win32.join(system, 'tar.exe'), curl: win32.join(system, 'curl.exe') };
+}
+
 export function windows({ archive, stage, source, bin, platform, dest, out, version }) {
   mkdirSync(stage);
-  run('tar.exe', '-xf', archive, '-C', stage);
+  run(windowsTools().tar, '-xf', archive, '-C', stage);
   for (const suffix of ['.exe', '.VisualElementsManifest.xml'])
     renameSync(join(stage, 'VSCodium' + suffix), join(stage, 'Kiana IDE' + suffix));
   const cli = readFileSync(join(stage, 'bin/codium.cmd'), 'utf8').replaceAll(
@@ -80,9 +89,12 @@ export function windows({ archive, stage, source, bin, platform, dest, out, vers
   const header = Buffer.from([0, 0, 1, 0, 1, 0, 192, 192, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 22, 0, 0, 0]);
   header.writeUInt32LE(png.length, 14);
   writeFileSync(join(stage, 'Kiana.ico'), Buffer.concat([header, png]));
-  const iscc = join(process.env['ProgramFiles(x86)'], 'Inno Setup 6', 'ISCC.exe');
+  const iscc = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles]
+    .filter(Boolean)
+    .map((root) => join(root, 'Inno Setup 6', 'ISCC.exe'))
+    .find((compiler) => existsSync(compiler));
   run(
-    existsSync(iscc) ? iscc : 'iscc.exe',
+    iscc ?? 'iscc.exe',
     '/Qp',
     '/DStage=' + stage,
     '/DVersion=' + version,

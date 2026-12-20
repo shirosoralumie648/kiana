@@ -4,6 +4,16 @@ import { readFileSync } from 'node:fs';
 import { Review, digest, reverse, projectPath, successfulWrites } from '../extension/out/review.js';
 import { asMessage, reviewable } from '../extension/out/host.js';
 import { productDefaults, patchSource } from '../scripts/fork.mjs';
+import { windowsTools } from '../scripts/platforms.mjs';
+
+test('Windows packaging bypasses Git Bash tar for native drive paths', () => {
+  assert.deepEqual(windowsTools('D:\\Win Dir'), {
+    tar: 'D:\\Win Dir\\System32\\tar.exe',
+    curl: 'D:\\Win Dir\\System32\\curl.exe',
+  });
+  assert.throws(() => windowsTools('D:relative'), /SystemRoot/);
+  assert.throws(() => windowsTools(''), /SystemRoot/);
+});
 
 const entry = (message) => ({ message });
 const call = (id, path) => ({ type: 'toolCall', name: 'write', id, arguments: { path } });

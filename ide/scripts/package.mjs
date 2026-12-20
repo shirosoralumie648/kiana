@@ -19,7 +19,7 @@ import {
 import assert from 'node:assert/strict';
 import { root, lock, sourcePath, patchSource, sha256 } from './fork.mjs';
 
-import { attachApp, windows, macOS } from './platforms.mjs';
+import { attachApp, windows, windowsTools, macOS } from './platforms.mjs';
 const platform = process.platform + '-' + process.arch;
 const pin = lock.distribution.platforms[platform];
 assert(pin, 'Unsupported IDE target ' + platform);
@@ -45,7 +45,7 @@ function get(name, url) {
   const local = join(cache, name);
   if (existsSync(local)) return local;
   const partial = join(temp, name);
-  execFileSync(process.platform === 'win32' ? 'curl.exe' : 'curl', [
+  execFileSync(process.platform === 'win32' ? windowsTools().curl : 'curl', [
     '--fail',
     '--silent',
     '--show-error',

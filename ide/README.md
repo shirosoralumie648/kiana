@@ -57,7 +57,7 @@ git -C "$CODE_OSS_CHECKOUT" diff --stat
 
 ## 其他平台和发布
 
-使用原生架构的 Node.js 24、Rust、Git 和 curl，运行上面的构建命令到 `npm --prefix ide run package` 为止。macOS 还需 Python 3、Xcode 命令行工具、ditto、iconutil 和 hdiutil。Windows x64 使用 MSVC、系统 tar.exe 和 Inno Setup 6。打包脚本按系统选择动态库和可执行文件，拒绝没有固定摘要的平台。Windows 安装在当前用户的 Programs 下。
+使用原生架构的 Node.js 24、Rust、Git 和 curl，运行上面的构建命令到 `npm --prefix ide run package` 为止。macOS 还需 Python 3、Xcode 命令行工具、ditto、iconutil 和 hdiutil。Windows x64 使用 MSVC、`%SystemRoot%\System32` 中的 `tar.exe`、`curl.exe` 和 Inno Setup 6。即使从 Git Bash 启动也要使用系统解压程序，避免把盘符当作远程主机。打包脚本按系统选择动态库和可执行文件，拒绝没有固定摘要的平台。Windows 安装在当前用户的 Programs 下。
 
 在干净的 `ide/.build` 下执行 `node ide/scripts/verify.mjs`，校验后安装到测试目录。macOS 会挂载磁盘映像、复制程序并检查签名。Windows 会在测试用户下静默运行安装程序。原生窗口测试使用 `tests/workspace.mjs`，具体入口见[工作流](../.github/workflows/ide.yml)。先用没有模型的临时个人目录连本机测试服务，再在两个项目中分别批准和拒绝同名文件的写入。
 
