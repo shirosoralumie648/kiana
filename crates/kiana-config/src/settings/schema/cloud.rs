@@ -25,3 +25,9 @@ settings_object! {
         artifacts: Vec<String> = "artifacts",
     }
 }
+
+settings_object! {
+    pub struct PmSettings {
+        location: String = "location",
+    }
+}

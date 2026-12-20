@@ -10,10 +10,10 @@ import sys
 import termios
 import time
 
-def check(exercise, *flags):
+def check(exercise, *flags, entry=("--app","agent"), title="Kiana Agent"):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 38, 126, 0, 0))
-    client = subprocess.Popen([sys.argv[1], "--app", "agent", *flags], stdin=slave, stdout=slave, stderr=slave,
+    client = subprocess.Popen([sys.argv[1], *entry, *flags], stdin=slave, stdout=slave, stderr=slave,
                               start_new_session=True)
     os.close(slave)
     seen = bytearray()
@@ -43,7 +43,7 @@ def check(exercise, *flags):
         return expect(result, "\x1b[200~"+text+"\x1b[201~\r")
 
     try:
-        expect("Kiana Agent")
+        expect(title)
         reply = exercise(command, expect)
         if "Enter 发送" not in reply:
             expect("Enter 发送")

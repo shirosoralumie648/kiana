@@ -1,0 +1,257 @@
+//! Portable Personal PM rules. The core consumes typed observations and
+//! produces messages for a registered executor. It has no device handles,
+//! clock, credentials, networking, shell, workspace or provider access.
+#![forbid(unsafe_code)]
+
+mod advice;
+pub use advice::{Advice, Proposal};
+mod conversation;
+mod delivery;
+mod routing;
+mod store;
+
+use kiana_protocol::mesh_sync::relay::{MeshWireFrame as Frame, work::WorkApproval};
+pub use routing::{Access, Ceiling, Choice, Device, select};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+pub use store::{Store, advance, apply, apply_advised, receive};
+
+/// All tool names available to a hosted PM. Local Work execution tools
+/// are deliberately absent from this interface.
+pub const TOOLS: &[&str] = &[
+    "list_projects",
+    "dispatch_project",
+    "check_progress",
+    "verify_submission",
+    "ask_user",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Queued,
+    Running,
+    Accepted,
+    NeedsReview,
+    Cancelled,
+    Failed,
+}
+
+impl State {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    /// Neither the worker's last sentence nor its exit code is a verdict.
+    pub fn after_run(verified: bool, escalated: bool, failed_before_run: bool) -> Self {
+        if escalated {
+            Self::NeedsReview
+        } else if verified {
+            Self::Accepted
+        } else if failed_before_run {
+            Self::Failed
+        } else {
+            Self::NeedsReview
+        }
+    }
+}
+
+pub fn valid_alias(alias: &str) -> bool {
+    (1..=40).contains(&alias.len())
+        && alias.as_bytes()[0].is_ascii_alphanumeric()
+        && alias
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn text_ok(value: &str, limit: usize) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= limit
+        && !value
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
+pub fn validate_brief(objective: &str, checks: &[String]) -> Result<(), String> {
+    if !text_ok(objective, 4096)
+        || !(1..=8).contains(&checks.len())
+        || checks.iter().any(|c| !text_ok(c, 512))
+    {
+        return Err("Provide an objective up to 4096 bytes and 1–8 acceptance criteria up to 512 bytes each.".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Conflict,
+    Full,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    /// Caller-generated idempotency key. A replay returns the current
+    /// snapshot, without re-running model inference or dispatch.
+    pub id: String,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Action {
+    Message {
+        text: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        device: Option<String>,
+        #[serde(default)]
+        acceptance_criteria: Vec<String>,
+        #[serde(default)]
+        access: Access,
+        #[serde(default)]
+        network: bool,
+        #[serde(default)]
+        timeout_seconds: Option<u32>,
+    },
+    Choose {
+        task_id: String,
+        device: String,
+        project: String,
+    },
+    Decide {
+        task_id: String,
+        request_id: String,
+        decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        confirmed: bool,
+    },
+    Cancel {
+        task_id: String,
+    },
+    Model {
+        model: Option<String>,
+    },
+    Preferences {
+        project: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Preferences {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Message {
+    pub role: String,
+    pub text: String,
+    pub at: u64,
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ticket {
+    pub task_id: String,
+    pub project: Option<String>,
+    pub device: Option<String>,
+    pub objective: String,
+    pub acceptance_criteria: Vec<String>,
+    pub access: Access,
+    pub network: bool,
+    pub state: State,
+    pub attention: Option<String>,
+    pub expires_at: u64,
+    pub updated_at: u64,
+    pub ticket_id: Option<String>,
+    pub approvals: Vec<WorkApproval>,
+    pub receipt: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    answered: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Desk {
+    pub revision: u64,
+    pub preferences: Preferences,
+    pub conversation: Vec<Message>,
+    pub tickets: Vec<Ticket>,
+    #[serde(default)]
+    seen: Vec<String>,
+}
+
+/// An adapter sends these frames only after the durable state commit.
+#[derive(Debug, Clone)]
+pub struct Outbound {
+    pub device: String,
+    pub frame: Frame,
+}
+
+impl Desk {
+    pub fn duplicate(&self, id: &str) -> bool {
+        self.seen.iter().any(|n| n == id)
+    }
+    pub fn snapshot(&self, devices: &[Device]) -> Value {
+        let tickets: Vec<_> = self
+            .tickets
+            .iter()
+            .rev()
+            .map(|t| {
+                let mut view = json!(t);
+                if let Some(map) = view.as_object_mut() {
+                    map.remove("answered");
+                }
+                if t.state == State::Queued && t.device.is_none() {
+                    view["choices"] = json!(routing::choices(
+                        devices,
+                        t.project.as_deref(),
+                        t.access,
+                        t.network
+                    ));
+                }
+                view
+            })
+            .collect();
+        json!({"revision":self.revision,"preferences":self.preferences,
+            "conversation":self.conversation,"tickets":tickets,"devices":devices,"tools":TOOLS})
+    }
+
+    pub fn ticket(&self, id: &str) -> Option<&Ticket> {
+        self.tickets.iter().find(|t| t.task_id == id)
+    }
+    fn active(&mut self, id: &str, now: u64) -> Result<&mut Ticket, Error> {
+        self.tickets
+            .iter_mut()
+            .find(|t| t.task_id == id && t.state.active() && t.expires_at > now)
+            .ok_or(Error::Conflict)
+    }
+    fn record(&mut self, now: u64, role: &str, text: String, id: Option<&str>) {
+        self.conversation.push(Message {
+            at: now,
+            role: role.into(),
+            text,
+            task_id: id.map(String::from),
+        });
+        self.conversation
+            .drain(..self.conversation.len().saturating_sub(64));
+    }
+}
+
+#[cfg(test)]
+mod tests;

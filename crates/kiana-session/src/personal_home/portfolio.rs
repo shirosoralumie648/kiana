@@ -100,22 +100,7 @@ struct Ticket {
     device: Option<DeviceScope>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum State {
-    Queued,
-    Running,
-    Accepted,
-    NeedsReview,
-    Cancelled,
-    Failed,
-}
-
-impl State {
-    fn active(self) -> bool {
-        matches!(self, Self::Queued | Self::Running)
-    }
-}
+use kiana_pm_core::State;
 
 /// The automatic receipt contains only ledger fields. Any display of a
 /// Worker answer requires a separate, explicit read from the project.
@@ -202,13 +187,7 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-pub(crate) fn valid_alias(alias: &str) -> bool {
-    (1..=40).contains(&alias.len())
-        && alias.as_bytes()[0].is_ascii_alphanumeric()
-        && alias
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-}
+pub(crate) use kiana_pm_core::{valid_alias, validate_brief};
 
 fn valid_text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty()
@@ -216,16 +195,6 @@ fn valid_text(value: &str, limit: usize) -> bool {
         && !value
             .chars()
             .any(|c| c.is_control() && c != '\n' && c != '\t')
-}
-
-pub(crate) fn validate_brief(objective: &str, checks: &[String]) -> Result<()> {
-    if !valid_text(objective, 4096)
-        || !(1..=8).contains(&checks.len())
-        || checks.iter().any(|c| !valid_text(c, 512))
-    {
-        return Err("Provide an objective up to 4096 bytes and 1–8 acceptance criteria up to 512 bytes each.".into());
-    }
-    Ok(())
 }
 
 /// An alias identifies a directory on this device. A recycled path must be

@@ -44,6 +44,7 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 | （无 TS 对应，新增） | `kiana-json` | 本文 §3.2 |
 | （无 TS 对应，新增） | `kiana-policy` | 本 crate 模块文档 |
 | （无 TS 对应，新增） | `kiana-sandbox` | 本 crate 模块文档 |
+| 跨设备管家 | `kiana-pm-core` | 个人 PM 会话、设备路由、审批、工单状态与验收 |
 | （WP13 原生协议） | `kiana-protocol` | 无头 JSONL、宿主工具回调与 Cloud Mesh Sync 线协议 |
 | （WP13 原生客户端） | `kiana-sdk` | Rust 子进程客户端 |
 | （无 TS 对应，新增） | `kiana-policy::hooks` | [安全与协议边界](../07-safety-and-protocol.md) |
@@ -85,12 +86,12 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 
 ### 2.1 分层（按最长路径）
 
-根 workspace 包含 28 个 crate。下图按常规内部依赖的最长路径分层。
+根 workspace 包含 29 个 crate。下图按常规内部依赖的最长路径分层。
 
 ```text
 L0   kiana-json  kiana-sandbox
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
-L2   kiana-ai  kiana-memory  kiana-sdk
+L2   kiana-ai  kiana-memory  kiana-pm-core  kiana-sdk
 L3   kiana-agent-core
 L4   kiana-core  kiana-session-core
 L5   kiana-policy  kiana-tui
@@ -118,6 +119,7 @@ kiana-env              -> kiana-json
 kiana-lsp              -> kiana-json
 kiana-mcp              -> kiana-json, kiana-sandbox
 kiana-memory           -> kiana-json, kiana-protocol
+kiana-pm-core          -> kiana-json, kiana-protocol
 kiana-protocol         -> kiana-json
 kiana-telemetry        -> kiana-json
 kiana-ai               -> kiana-json, kiana-telemetry
@@ -139,16 +141,16 @@ kiana-extensions       -> kiana-agent-core, kiana-ai, kiana-codemode, kiana-conf
 kiana-resources        -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
                           kiana-extensions, kiana-json, kiana-policy, kiana-session-core, kiana-tui
 kiana-session          -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
-                          kiana-extensions, kiana-json, kiana-memory, kiana-policy, kiana-protocol,
+                          kiana-extensions, kiana-json, kiana-pm-core, kiana-memory, kiana-policy, kiana-protocol,
                           kiana-resources, kiana-sandbox, kiana-session-core, kiana-telemetry, kiana-tools,
                           kiana-tui
 kiana-selectors        -> kiana-ai, kiana-config, kiana-core, kiana-json, kiana-resources,
                           kiana-session-core, kiana-tui
 kiana-server           -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
-                          kiana-extensions, kiana-json, kiana-protocol, kiana-session, kiana-session-core,
+                          kiana-extensions, kiana-json, kiana-pm-core, kiana-protocol, kiana-session, kiana-session-core,
                           kiana-tools, kiana-tui
 kiana-coding-agent     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
-                          kiana-extensions, kiana-selectors, kiana-json, kiana-policy, kiana-protocol,
+                          kiana-extensions, kiana-selectors, kiana-json, kiana-pm-core, kiana-policy, kiana-protocol,
                           kiana-resources, kiana-sandbox, kiana-server, kiana-session, kiana-session-core,
                           kiana-tools, kiana-tui
 kiana-host             -> kiana-config, kiana-core, kiana-ext-api, kiana-extensions, kiana-json,
@@ -2405,7 +2407,7 @@ cargo test -p kiana-tui --features x11,native                 # 6 passed（nativ
 > 以免默认构建掩盖 feature 门控里的 dead code/未用依赖。
 
 骨架规模（2026-10-26 快照）：30 个 crate、756 个 `.rs` 文件、10,516 行（含注释与契约类型）；
-当前 workspace 包含 28 个 crate。
+当前 workspace 包含 29 个 crate。
 骨架期已实现的跨 crate 契约约 6,800 行（`kiana-json` 约 2,300、`kiana-telemetry` 766、`kiana-ai` 的 `types.rs`/`error.rs`/
 `event_stream.rs`/`http/` 1,630、`kiana-tui` 的 `tui.rs`/`terminal_colors.rs`/`colors.rs`/`native/`
 约 1,100、`kiana-chord` 的 `wire.rs`/`errors.rs` 686、`kiana-mcp` 的 `jsonrpc.rs` 333、

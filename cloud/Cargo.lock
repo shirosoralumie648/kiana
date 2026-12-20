@@ -850,6 +850,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "kiana-json",
+ "kiana-pm-core",
  "kiana-protocol",
  "kiana-telemetry",
  "serde",
@@ -874,6 +875,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "kiana-pm-core"
+version = "0.1.0"
+dependencies = [
+ "kiana-json",
+ "kiana-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

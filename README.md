@@ -35,6 +35,6 @@ kiana --list-models
 
 ## 开发与维护
 
-工作区包含 28 个 crate。先读[维护者入门](docs/wiki/maintainer/onboarding.md)和[架构导览](docs/wiki/03-architecture.md)，再按[验证矩阵](docs/wiki/12-validation.md)选择测试。构建发行版请查看[发布流程](docs/wiki/13-release-and-compatibility.md)，升级前查看[变更记录](CHANGELOG.md)。
+工作区包含 29 个 crate。先读[维护者入门](docs/wiki/maintainer/onboarding.md)和[架构导览](docs/wiki/03-architecture.md)，再按[验证矩阵](docs/wiki/12-validation.md)选择测试。构建发行版请查看[发布流程](docs/wiki/13-release-and-compatibility.md)，升级前查看[变更记录](CHANGELOG.md)。
 
 Kiana 使用 [MIT 许可证](LICENSE)。第三方组件见 [NOTICE](NOTICE)，安全问题请按[披露流程](SECURITY.md)报告。

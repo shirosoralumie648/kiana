@@ -76,10 +76,15 @@ const INTEGRATION_SETTINGS: [SchemaFieldMeta; 3] = [
     },
 ];
 
-const SESSION_AND_OPS_SETTINGS: [SchemaFieldMeta; 4] = [
+const SESSION_AND_OPS_SETTINGS: [SchemaFieldMeta; 5] = [
     SchemaFieldMeta {
         key: "sessionRetention",
         description: "会话保留、试运行及回收站设置。",
+        ..PLANNING
+    },
+    SchemaFieldMeta {
+        key: "pm",
+        description: "个人管家位置。默认 local，可使用 cloud 或自托管地址。仅由用户设置指定。",
         ..PLANNING
     },
     SchemaFieldMeta {

@@ -1,20 +1,24 @@
 //! Transport has no authority to run work. A fresh sender for each socket
 //! prevents stale queued frames crossing a reconnect or account change.
-use super::*;
-use futures::{SinkExt, StreamExt};
-use kiana_server::mesh_client::{
+use super::MeshClientError;
+use super::{
     MeshReconnectPolicy, MeshRelayEndpoint, MeshRelaySocket, decode_mesh_frame, encode_mesh_frame,
 };
+use futures::{SinkExt, StreamExt};
+use kiana_config::cloud::{DeviceSession, now_ms};
+use kiana_protocol::mesh_sync::relay::MeshWireFrame as Frame;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-pub(super) enum Event {
+pub enum Event {
     Online(mpsc::Sender<Frame>),
     Offline,
     Received(Box<Frame>),
 }
 
-pub(super) async fn drive(session: Arc<DeviceSession>, tx: mpsc::Sender<Event>) {
+pub async fn drive(session: Arc<DeviceSession>, tx: mpsc::Sender<Event>) {
     let policy = MeshReconnectPolicy::default();
     let mut attempt = 0;
     while !tx.is_closed() && session.expires_at_ms > now_ms() {

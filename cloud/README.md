@@ -23,6 +23,12 @@ GITHUB_CLIENT_SECRET=本地应用的客户端密钥
 
 在另一终端设置 `KIANA_API_BASE_URL=http://127.0.0.1:8787`，运行 `kiana login --device-code`。对照 [账号与设备](../docs/wiki/user/cloud.md) 确认登录。终端凭据与此源绑定。若要保留自托管数据，请备份 Wrangler 的本机存储目录。
 
+## 账号 PM
+
+同一账号的管家和中继共用一个 SQLite Durable Object。现有 `ACCOUNTS` 绑定即可支持 `GET /api/pm` 和 `POST /api/pm`。无需额外的目录挂载或执行权限。部署后按[多设备管家](../docs/wiki/user/account-pm.md)登记执行者，选择云端或自托管 PM。模型规划默认关闭。
+
+本地验收时设置 `KIANA_TEST_BIN` 为本次构建的 kiana 绝对路径，构建 Worker 后运行 `node --test --test-concurrency=1 test/pm_wire.test.mjs test/pm_cli.test.mjs`。测试使用本地模拟的 OAuth 和模型响应，实际启动终端、执行者、账号服务和自托管 PM。
+
 ## 托管模型
 
 公开目录 `GET /api/models/providers/{provider}` 支持 `?types=chat,image,classifier`。除 `kiana` 外，构建时从 `crates/kiana-ai/data/.manifest.json` 校验并导入渠道参考资料，剔除请求头，用生成时间和 ETag 控制更新。旧客户端可以获取新版资料。渠道账号能用哪些型号仍由用户自己的上游决定。

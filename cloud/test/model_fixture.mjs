@@ -24,6 +24,13 @@ export async function setup(t,limit=5) {
       'set-cookie':'upstream-secret=true','x-proxy-key':'operator-key-do-not-copy'});
     const usage={prompt_tokens:17, completion_tokens:4, total_tokens:21};
     if(!body.stream){
+      if(text.includes("personal PM")){
+        const query=JSON.parse(body.messages.at(-1).content).message;
+        const plan=query.includes("PM_PLAN") ? {type:"dispatch",acceptanceCriteria:["file:README.md exists"]}
+          :query.includes("PM_INVALID") ? {type:"reply",text:"invalid",device:"Builder"}
+          :{type:"reply",text:"PM_TEST_RESPONSE"};
+        return res.end(JSON.stringify({choices:[{message:{role:"assistant",content:JSON.stringify(plan)}}],usage}));
+      }
       if(req.url===messages)return res.end(JSON.stringify({
         content:[{type:'text',text:'hello'}],usage:{input_tokens:7,output_tokens:3}}));
       return res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'hello'}}],usage}));

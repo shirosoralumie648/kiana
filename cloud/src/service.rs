@@ -44,6 +44,9 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     if user.persistent != 1 && path != "/api/auth/status" {
         return Err(DENIED);
     }
+    if path == "/api/pm" || path.starts_with("/api/pm/") {
+        return relay::pm::public(req, env, &user, ctx, &origin).await;
+    }
     if path == "/api/backups" || path.starts_with("/api/backups/") {
         return backups::route(req, env, &db, &user).await;
     }

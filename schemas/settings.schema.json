@@ -2408,6 +2408,16 @@
       },
       "description": "会话保留、试运行及回收站设置。"
     },
+    "pm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "location": {
+          "type": "string"
+        }
+      },
+      "description": "个人管家位置。默认 local，可使用 cloud 或自托管地址。仅由用户设置指定。"
+    },
     "backup": {
       "type": "object",
       "additionalProperties": false,

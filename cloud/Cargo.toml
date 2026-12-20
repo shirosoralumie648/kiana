@@ -14,6 +14,7 @@ resolver = "3"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+kiana-pm-core = { path = "../crates/kiana-pm-core" }
 kiana-json = { path = "../crates/kiana-json" }
 kiana-protocol = { path = "../crates/kiana-protocol" }
 serde = { version = "=1.0.230", features = ["derive"] }

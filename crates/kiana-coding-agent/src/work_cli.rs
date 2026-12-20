@@ -34,6 +34,7 @@ const HELP: &str = "Usage: kiana work [command]
 
   work (without a command)        Open the independent Personal PM desk
   --classic                       Open the Personal PM in the Kiana conversation view
+  pm --help                       Account PM messages, device selection and approvals
   --web                           Open the same local desk in a browser
   desk [--web] [options]         Open your Personal PM in a terminal or local browser
   --web --personal-settings       Manage personal facts, agenda and preferences

@@ -1,0 +1,248 @@
+//! Thin account desk. Resolve the user's PM before entering project startup
+//! so a remote conversation cannot implicitly open an execution workspace.
+use crate::cli::setup::Output;
+use crate::terminal_ui::clean;
+use kiana_config::cloud::pm::{PmClient, location};
+use kiana_json::js_object::stringify;
+use kiana_pm_core::{Action, Request};
+use serde_json::{Value, json};
+use std::{io::IsTerminal, time::Duration};
+use uuid::Uuid;
+
+mod screen;
+
+const HELP: &str = "kiana work pm [status] [--json]
+kiana work pm send <消息> [--project 别名] [--device 名称或编号] [--accept 验收项]...
+    [--write | --execute [--network]] [--timeout 秒] [--wait] [--json]
+kiana work pm choose <派工号> <设备> <项目> [--wait]
+kiana work pm approve <派工号> <请求号> [--ticket] --confirm
+kiana work pm deny <派工号> <请求号> [原因]
+kiana work pm cancel <派工号>
+kiana work pm prefer <项目或 ->
+kiana work pm model <托管模型编号或 ->
+
+先运行 kiana config set pm.location cloud 或填写自托管服务地址。
+直接运行 kiana work 进入管家，kiana work -p <消息> 发送后等待执行结果。
+项目的 link、take、portfolio 等命令始终在本机运行。";
+
+pub(crate) async fn dispatch(args: &[String], blocked: bool, output: &Output) -> Option<i32> {
+    let explicit =
+        args.first().is_some_and(|s| s == "work") && args.get(1).is_some_and(|s| s == "pm");
+    if !explicit && !args.first().is_some_and(|s| s == "--pm-desk") {
+        return None;
+    }
+    let tail = &args[if explicit { 2 } else { 1 }..];
+    if !explicit
+        && tail
+            .iter()
+            .any(|s| matches!(s.as_str(), "--classic" | "--help" | "-h"))
+    {
+        return None;
+    }
+    if explicit && tail.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
+        output.write_line_stdout(HELP);
+        return Some(0);
+    }
+    let destination = if blocked {
+        Ok("local".to_owned())
+    } else {
+        location()
+    };
+    if !explicit && matches!(destination.as_deref(), Ok("local")) {
+        return None;
+    }
+    let result = match destination {
+        Ok(s) if s == "local" => {
+            Err("当前使用本机 PM。请先设置 pm.location，并使用已登录的持久会话。".into())
+        }
+        Ok(s) => run(&s, tail, explicit, output).await,
+        Err(e) => Err(e),
+    };
+    Some(match result {
+        Ok(()) => 0,
+        Err(e) => {
+            output.write_line_stderr(&format!("Error: {e}"));
+            2
+        }
+    })
+}
+
+fn command(words: &[&str]) -> Result<Action, String> {
+    let value = match words {
+        ["send" | "-p" | "--print", tail @ ..] => {
+            let mut data = json!({"type":"message","access":"read"});
+            let mut rest = tail;
+            let mut input = Vec::new();
+            let mut checks = Vec::new();
+            while let [arg, next @ ..] = rest {
+                rest = next;
+                match *arg {
+                    "--project" | "--device" | "--accept" | "--timeout" => {
+                        let [val, other @ ..] = rest else {
+                            return Err(HELP.into());
+                        };
+                        rest = other;
+                        match *arg {
+                            "--accept" => checks.push(*val),
+                            "--timeout" => {
+                                data["timeoutSeconds"] =
+                                    json!(val.parse::<u32>().map_err(|_| HELP)?)
+                            }
+                            _ => data[&arg[2..]] = json!(val),
+                        }
+                    }
+                    "--write" => data["access"] = json!("write"),
+                    "--execute" => data["access"] = json!("execute"),
+                    "--network" => data["network"] = json!(true),
+                    "--" => {
+                        input.extend(rest.iter().copied());
+                        break;
+                    }
+                    other if !other.starts_with('-') => input.push(other),
+                    _ => return Err(HELP.into()),
+                }
+            }
+            if input.is_empty() {
+                return Err(HELP.into());
+            }
+            data["text"] = json!(input.join(" "));
+            data["acceptanceCriteria"] = json!(checks);
+            data
+        }
+        ["choose", id, device, project] => {
+            json!({"type":"choose","taskId":id,"device":device,"project":project})
+        }
+        ["approve", id, req, flags @ ..]
+            if flags.contains(&"--confirm")
+                && flags.iter().all(|f| matches!(*f, "--ticket" | "--confirm")) =>
+        {
+            json!({"type":"decide","taskId":id,"requestId":req,"decision":if flags.contains(&"--ticket"){"ticket"}else{"once"},"confirmed":true})
+        }
+        ["deny", id, req, why @ ..] => {
+            json!({"type":"decide","taskId":id,"requestId":req,"decision":"deny","reason":(!why.is_empty()).then(||why.join(" "))})
+        }
+        ["cancel", id] => json!({"type":"cancel","taskId":id}),
+        ["model", name] => json!({"type":"model","model":(*name!="-").then_some(name)}),
+        ["prefer", name] => json!({"type":"preferences","project":(*name!="-").then_some(name)}),
+        _ => return Err(HELP.into()),
+    };
+    serde_json::from_value(value).map_err(|_| HELP.into())
+}
+
+fn new_request(action: Action) -> Request {
+    Request {
+        id: Uuid::new_v4().simple().to_string(),
+        action,
+    }
+}
+
+fn done(view: &Value, selector: &str) -> bool {
+    view["tickets"].as_array().is_none_or(|list| {
+        list.iter()
+            .filter(|t| {
+                t["taskId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(selector))
+            })
+            .all(|t| {
+                !matches!(t["state"].as_str(), Some("queued" | "running"))
+                    || !t["attention"].is_null()
+                    || t["approvals"].as_array().is_some_and(|a| !a.is_empty())
+            })
+    })
+}
+
+async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> Result<(), String> {
+    let words: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !matches!(*s, "--wait" | "--json"))
+        .collect();
+    let json_output = args.iter().any(|s| s == "--json");
+    let wait =
+        args.iter().any(|s| s == "--wait") || matches!(words.first(), Some(&"-p" | &"--print"));
+    let client = PmClient::connect(origin).await?;
+    if words == ["--web"] && origin == "cloud" {
+        output.write_line_stdout(&format!("{}/pm", client.origin()));
+        return Ok(());
+    }
+    if words.is_empty()
+        && !explicit
+        && !json_output
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        return screen::run(client).await;
+    }
+    let view = match words.as_slice() {
+        [] | ["status"] => client.request(None).await?,
+        _ => {
+            let request = new_request(command(&words)?);
+            let selector = match &request.action {
+                Action::Choose { task_id, .. } | Action::Decide { task_id, .. } => task_id.clone(),
+                _ => format!("pm-{}-", request.id),
+            };
+            let mut result = client.request(Some(&json!(request))).await?;
+            if wait {
+                let until = tokio::time::Instant::now() + Duration::from_secs(120);
+                while !done(&result, &selector) && tokio::time::Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    result = client.request(None).await?;
+                }
+            }
+            result
+        }
+    };
+    if json_output {
+        output.write_line_stdout(&stringify(&view));
+    } else {
+        let rows = lines(&view);
+        output.write_line_stdout(&rows.join("\n"));
+    }
+    Ok(())
+}
+
+fn val<'a>(v: &'a Value, field: &str) -> &'a str {
+    v[field].as_str().unwrap_or("—")
+}
+fn array<'a>(v: &'a Value, field: &str) -> &'a [Value] {
+    v[field].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn lines(view: &Value) -> Vec<String> {
+    let mut out = vec!["Kiana Work · 私人管家".into()];
+    for line in array(view, "conversation").iter().rev().take(6).rev() {
+        out.push(format!(
+            "{}  {}",
+            if line["role"] == "user" { "你" } else { "PM" },
+            clean(val(line, "text"))
+        ));
+    }
+    for item in array(view, "tickets") {
+        out.push(clean(&format!(
+            "{}  {}  {}  {}",
+            val(item, "taskId"),
+            val(item, "project"),
+            val(item, "state"),
+            val(item, "objective")
+        )));
+        for c in array(item, "choices") {
+            out.push(clean(&format!(
+                "  可选设备  {}  {}  {}",
+                val(c, "device"),
+                val(c, "name"),
+                val(c, "project")
+            )));
+        }
+        for card in array(item, "approvals") {
+            out.push(clean(&format!(
+                "  需要审批  {}  {}  {}  {}",
+                val(card, "requestId"),
+                val(card, "tool"),
+                val(card, "summary"),
+                val(card, "reason")
+            )));
+        }
+    }
+    out
+}

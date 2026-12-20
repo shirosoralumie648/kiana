@@ -478,6 +478,7 @@ impl_settings_merge!(Settings {
     git: "git": (typed_json_object),
     review: "review": (typed_json_object),
     session_retention: "sessionRetention": (typed_json_object),
+    pm: "pm": (typed_json_object),
     backup: "backup": (typed_json_object),
     telemetry: "telemetry": (typed_json_object),
     updates: "updates": (typed_json_object),

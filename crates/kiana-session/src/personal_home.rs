@@ -14,6 +14,8 @@ use kiana_core::file_lock::FileLock;
 use kiana_session_core::session_manager::{SessionManager, create_session_id};
 use serde::{Deserialize, Serialize};
 
+mod account;
+pub use account::AccountDesk;
 pub(crate) mod agenda;
 pub use agenda::AgendaEdit;
 pub(crate) mod memory;

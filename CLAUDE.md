@@ -10,7 +10,7 @@ Use the [Kiana Wiki](docs/wiki/00-README.md) as the maintained guide for product
 
 ## Architecture constraints
 
-工作区包含 28 个 crate，职责和依赖方向见[架构导览](docs/wiki/03-architecture.md)。
+工作区包含 29 个 crate，职责和依赖方向见[架构导览](docs/wiki/03-architecture.md)。
 
 - Persisted JSON, model request JSON, and protocol JSON must use the shared `kiana-json` serialization rules. A persisted format change needs a versioned migration and compatibility review.
 - Preserve the `LocalSet` execution model and existing `!Send` boundaries. Pass `CancellationToken` through the call chain where cancellation is supported.

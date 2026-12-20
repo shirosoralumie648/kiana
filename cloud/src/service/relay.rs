@@ -1,5 +1,7 @@
 //! One Durable Object per account. The public Worker replaces all caller
 //! headers with a verified principal before making this internal request.
+pub(super) mod pm;
+mod proof;
 use crate::domain::{digest, valid_id};
 use crate::route::{Route, task_id};
 use kiana_protocol::mesh_sync::relay::{
@@ -44,13 +46,18 @@ struct Identity {
 
 #[durable_object]
 pub struct Account {
+    pm_lock: futures::lock::Mutex<()>,
     state: State,
     env: Env,
 }
 
 impl DurableObject for Account {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self {
+            state,
+            env,
+            pm_lock: futures::lock::Mutex::new(()),
+        }
     }
 
     async fn fetch(&self, req: Request) -> worker::Result<Response> {
@@ -147,6 +154,9 @@ impl Account {
             .ok_or(UNAUTHORIZED)?;
         let path = req.path();
         match path.as_str() {
+            "/pm/plan" => self.pm_plan(req, &account).await,
+            "/pm" => self.pm_request(req, &account).await,
+            "/pm/grant" | "/pm/redeem" => self.proof(req, &account).await,
             "/online" => json(json!(self.online())),
             "/relay" => {
                 let device = req
@@ -251,8 +261,12 @@ impl Account {
         if route.expires <= now() {
             return Err(EXPIRED);
         }
-        let target = self.socket(recipient)?;
-        send(&target, &frame)?;
+        if recipient == pm::PM {
+            self.pm_reply(id, &frame).await?;
+        } else {
+            let target = self.socket(recipient)?;
+            send(&target, &frame)?;
+        }
         if terminal {
             route.finished = true;
             storage.put(&key, &route).await?;
@@ -288,7 +302,8 @@ impl Account {
         let entries = storage
             .list_with_options(worker::ListOptions::new().prefix("route/"))
             .await?;
-        let mut alive = false;
+        let mut alive = self.pm_alarm().await?;
+        alive |= self.expire_proofs().await?;
         for key in entries
             .keys()
             .into_iter()

@@ -19,6 +19,8 @@ const INVALID: &str = "设备凭据无效，请重新运行 kiana login --device
 const MAX_BYTES: u64 = 8192;
 const URL_ERROR: &str =
     "Device authorization requires an HTTPS Worker URL or a literal HTTP loopback URL";
+pub mod pm;
+
 pub const RELAY_ROUTE: &str = "/api/mesh/relay";
 pub const CLOUD_PROVIDER: &str = "kiana";
 

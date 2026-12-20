@@ -1,5 +1,6 @@
 //! Outbound Worker Mesh transport and device-local admission for WP21 or legacy RPC.
 
+pub mod channel;
 mod live_loop;
 mod policy;
 mod transport;

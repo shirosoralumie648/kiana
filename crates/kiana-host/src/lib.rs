@@ -32,6 +32,7 @@ mod http;
 mod ide;
 mod lifecycle;
 pub mod logging;
+mod pm;
 mod runtime;
 mod schema;
 mod sessions;
@@ -52,6 +53,10 @@ pub fn run() -> ExitCode {
 /// Run the same host when the caller already consumed its executable name
 /// and optional subcommand. Paths must remain lossless on every platform.
 pub fn run_with_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|s| s == "pm") {
+        return pm::start(args.skip(1));
+    }
     let command = match cli::parse(args) {
         Ok(command) => command,
         Err(error) => {

@@ -68,6 +68,7 @@ mod legacy_output;
 mod logging;
 pub mod mcp_permission;
 pub mod mesh_client;
+pub mod personal_pm;
 pub mod print_mode;
 pub mod protocol_migration;
 pub mod rpc_client;

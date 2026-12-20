@@ -1,0 +1,17 @@
+[package]
+name = "kiana-pm-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Portable Kiana personal PM conversation, dispatch and receipt state machine."
+
+[dependencies]
+kiana-json = { workspace = true }
+kiana-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }

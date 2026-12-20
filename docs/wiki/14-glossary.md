@@ -13,7 +13,7 @@
 
 | 术语 | 定义 | 主要实现入口 |
 | --- | --- | --- |
-| workspace（工作区） | Cargo 管理的一组成员。本仓库根 workspace 当前包含 28 个 Rust crate，共享依赖版本和构建配置 | `Cargo.toml` |
+| workspace（工作区） | Cargo 管理的一组成员。本仓库根 workspace 当前包含 29 个 Rust crate，共享依赖版本和构建配置 | `Cargo.toml` |
 | crate | Rust 编译单元，可以是库 crate 或二进制 crate | `crates/*/Cargo.toml`、`src/lib.rs`、`src/main.rs` |
 | Cargo feature | 控制条件编译和可选依赖的开关。某个 feature 存在不代表所有发行入口都会启用它 | 各 crate 的 `Cargo.toml` 中 `[features]` |
 | `build.rs` | Cargo 在编译 crate 前执行的构建脚本，可检查输入或生成编译期数据 | `crates/kiana-ai/build.rs`、`crates/kiana-env/build.rs` |

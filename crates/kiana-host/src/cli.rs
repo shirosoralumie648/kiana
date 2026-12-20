@@ -13,6 +13,7 @@ pub(crate) fn usage() -> String {
         concat!(
             "Usage: kiana-host [--protocol {}] --session <path> [--token-env <VAR>] [--log <path>] [--cwd <path>] [--offline] [--no-extensions]",
             "\n       kiana-host --protocol acp [--cwd <path>] [--log <path>] [--offline] [--no-extensions]",
+            "\n       kiana-host pm [--listen 127.0.0.1:8788]",
             "\n       kiana-host --print-schema",
             "\n       kiana-host --protocol http [--listen 127.0.0.1:0] [--token-env <VAR>] [--print-ready-json] [--cwd <path>] [--log <path>] [--offline] [--no-extensions]",
         ),

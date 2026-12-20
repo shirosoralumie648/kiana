@@ -20,7 +20,7 @@ use std::{
 use tokio::sync::mpsc;
 
 mod journal;
-mod link;
+use kiana_server::mesh_client::channel as link;
 mod service;
 mod tickets;
 

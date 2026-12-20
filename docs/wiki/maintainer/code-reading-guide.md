@@ -6,7 +6,7 @@
 
 ## 0. 三条主线
 
-根工作区有 28 个 crate。可以先沿一条主线阅读。
+根工作区有 29 个 crate。可以先沿一条主线阅读。
 
 | 主线 | 涉及 crate | 适合谁 |
 |---|---|---|
@@ -231,6 +231,10 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 - **顺序**：`lib.rs` → `print_mode.rs` → `json_event.rs` → `jsonl.rs`
   → `rpc_mode/mod.rs` → `rpc_types.rs`/`rpc_client.rs`。
 - **坑**：协议 stdout 必须经 `RawStdout`/序列化函数；普通输出会被重定向到 stderr。
+
+### `kiana-pm-core`
+
+从 conversation.rs 跟进一条指令如何形成一张或多张工单。routing.rs 筛选设备，delivery.rs 把审批、进度与回执归到原工单。store.rs 负责一次状态提交，执行设备仍持有仓库和写租约。两种部署共用 cloud/test/pm_cli.test.mjs。
 
 ### `kiana-protocol`
 

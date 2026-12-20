@@ -1,0 +1,362 @@
+//! Conversation and dispatch planning. Alias mentions are hints, never
+//! file paths. Plain messages default to a read-only request and an
+//! unverifiable check requires a human, never an automatic pass.
+use super::routing::mentions;
+use super::*;
+use kiana_protocol::mesh_sync::relay::{
+    MeshCapability, MeshOperation, MeshTaskDispatch, work::WorkDispatch,
+};
+use std::collections::BTreeSet;
+
+pub(super) struct Draft {
+    pub project: Option<String>,
+    pub device: Option<String>,
+    pub access: Access,
+    pub network: bool,
+    pub acceptance_criteria: Vec<String>,
+    pub timeout_seconds: u32,
+}
+
+fn default_check(text: &str) -> String {
+    // A concrete check is only inferred for an explicit existence request.
+    let lower = text.to_lowercase();
+    if ["存在", "有没有", "exists", "existence", "is present"]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        for token in text.split(|c: char| !c.is_ascii_alphanumeric() && !"-._/".contains(c)) {
+            if token.len() <= 220
+                && !token.starts_with(['.', '/'])
+                && token.contains('.')
+                && !token.contains("..")
+                && !token.ends_with('.')
+            {
+                return format!("file:{token} exists");
+            }
+        }
+    }
+    "请人工确认交付内容符合本次要求".to_owned()
+}
+
+impl Draft {
+    fn steps<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        // Explicit @project lines can be handled independently.
+        // A shared acceptance list always remains a single contract.
+        let lines: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if lines.len() > 1
+            && lines.len() <= 4
+            && lines.iter().all(|s| s.starts_with('@'))
+            && self.project.is_none()
+            && self.acceptance_criteria.is_empty()
+        {
+            lines
+        } else {
+            vec![text]
+        }
+    }
+
+    fn route(
+        &self,
+        text: &str,
+        devices: &[Device],
+        preferences: &Preferences,
+    ) -> Result<(Option<String>, Result<Choice, &'static str>), Error> {
+        let tagged: Vec<_> = text
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix('@'))
+            .map(|s| {
+                s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .next()
+                    .unwrap_or("")
+            })
+            .collect();
+        let mut projects: BTreeSet<_> = devices
+            .iter()
+            .flat_map(|d| d.ceiling.projects.iter())
+            .filter(|name| mentions(text, name))
+            .map(String::as_str)
+            .collect();
+        projects.extend(tagged);
+        let project = if let Some(alias) = self.project.as_deref() {
+            Some(alias)
+        } else if projects.len() > 1 {
+            return Ok((None, Err("choose_project")));
+        } else {
+            projects.first().copied().or(preferences.project.as_deref())
+        };
+        if project.is_some_and(|p| !valid_alias(p))
+            || self.device.as_deref().is_some_and(|d| !text_ok(d, 256))
+        {
+            return Err(Error::Invalid);
+        }
+        let mut named = devices
+            .iter()
+            .filter(|d| mentions(text, &d.name) || mentions(text, &d.id));
+        let explicit = self
+            .device
+            .as_deref()
+            .or_else(|| named.next().map(|d| d.id.as_str()));
+        let chosen = if self.device.is_none() && named.next().is_some() {
+            Err("choose_device")
+        } else {
+            select(devices, project, explicit, self.access, self.network)
+        };
+        Ok((project.map(str::to_owned), chosen))
+    }
+}
+
+impl Ticket {
+    fn dispatch(&mut self, choice: Choice, now: u64) -> Outbound {
+        self.updated_at = now;
+        self.project = Some(choice.project.clone());
+        self.device = Some(choice.device.clone());
+        self.attention = None;
+        let mut capabilities = vec![MeshCapability::Filesystem];
+        if self.access == Access::Execute {
+            capabilities.push(MeshCapability::Shell);
+        }
+        let payload = WorkDispatch {
+            project: choice.project,
+            objective: self.objective.clone(),
+            acceptance_criteria: self.acceptance_criteria.clone(),
+            network: self.network,
+        };
+        Outbound {
+            device: choice.device.clone(),
+            frame: Frame::TaskDispatch(MeshTaskDispatch {
+                task_id: self.task_id.clone(),
+                device_id: choice.device,
+                expires_at: self.expires_at,
+                ephemeral: false,
+                capability: *capabilities.last().expect("file capability"),
+                required_capabilities: capabilities,
+                operation: if self.access == Access::Read {
+                    MeshOperation::Read
+                } else {
+                    MeshOperation::Write
+                },
+                summary: "Personal PM Work".into(),
+                payload: json!(payload).as_object().cloned(),
+                envelope: None,
+            }),
+        }
+    }
+}
+
+impl Desk {
+    pub(super) fn command(
+        &mut self,
+        request: Request,
+        devices: &[Device],
+        now: u64,
+    ) -> Result<Vec<Outbound>, Error> {
+        let mut out = Vec::new();
+        match request.action {
+            Action::Message {
+                text,
+                project,
+                device,
+                acceptance_criteria,
+                access,
+                network,
+                timeout_seconds,
+            } => {
+                let text = text.trim();
+                if !text_ok(text, 4096) {
+                    return Err(Error::Invalid);
+                }
+                self.record(now, "user", text.into(), None);
+                if let Some(reply) = self.quick_reply(text, devices) {
+                    self.record(now, "pm", reply, None);
+                    return Ok(out);
+                }
+                let draft = Draft {
+                    project,
+                    device,
+                    acceptance_criteria,
+                    access,
+                    network,
+                    timeout_seconds: timeout_seconds.unwrap_or(3600),
+                };
+                if !(30..=604800).contains(&draft.timeout_seconds)
+                    || network && access != Access::Execute
+                {
+                    return Err(Error::Invalid);
+                }
+                let steps = draft.steps(text);
+                for (i, step) in steps.into_iter().enumerate() {
+                    let id = format!("pm-{}-{i}", request.id);
+                    if let Some(job) = self.plan(&id, step, &draft, devices, now)? {
+                        out.push(job);
+                    }
+                }
+            }
+            Action::Choose {
+                task_id,
+                device,
+                project,
+            } => {
+                out.push(self.choose(&task_id, &device, &project, devices, now)?);
+            }
+            Action::Decide {
+                task_id,
+                request_id,
+                decision,
+                reason,
+                confirmed,
+            } => {
+                out.push(self.decide(&task_id, &request_id, decision, reason, confirmed, now)?);
+            }
+            Action::Cancel { task_id } => {
+                let t = self.active(&task_id, now)?;
+                if let Some(device) = &t.device {
+                    out.push(Outbound {
+                        device: device.clone(),
+                        frame: Frame::TaskCancel {
+                            task_id: task_id.clone(),
+                        },
+                    });
+                }
+                t.state = State::Cancelled;
+                t.updated_at = now;
+                t.approvals.clear();
+                t.attention = None;
+                self.record(
+                    now,
+                    "pm",
+                    "已取消派工。已执行的操作请在项目中核对。".into(),
+                    Some(&task_id),
+                );
+            }
+            Action::Model { model } => {
+                if model
+                    .as_deref()
+                    .is_some_and(|m| !text_ok(m, 128) || m.chars().any(char::is_whitespace))
+                {
+                    return Err(Error::Invalid);
+                }
+                self.preferences.model = model;
+            }
+            Action::Preferences { project } => {
+                if project.as_deref().is_some_and(|name| !valid_alias(name)) {
+                    return Err(Error::Invalid);
+                }
+                self.preferences.project = project;
+            }
+        }
+        Ok(out)
+    }
+
+    fn choose(
+        &mut self,
+        task_id: &str,
+        device: &str,
+        project: &str,
+        devices: &[Device],
+        now: u64,
+    ) -> Result<Outbound, Error> {
+        let ticket = self.active(task_id, now)?;
+        if ticket.device.is_some()
+            || ticket.state != State::Queued
+            || ticket.project.as_ref().is_some_and(|name| name != project)
+        {
+            return Err(Error::Conflict);
+        }
+        let choice = select(
+            devices,
+            Some(project),
+            Some(device),
+            ticket.access,
+            ticket.network,
+        )
+        .map_err(|_| Error::Conflict)?;
+        let name = choice.name.clone();
+        let dispatch = ticket.dispatch(choice, now);
+        self.record(
+            now,
+            "pm",
+            format!("已将 {project} 交给 {name}，等待接单。"),
+            Some(task_id),
+        );
+        Ok(dispatch)
+    }
+
+    pub(super) fn quick_reply(&self, text: &str, devices: &[Device]) -> Option<String> {
+        match text.trim_end_matches(['。','？','?','！','!']).to_ascii_lowercase().as_str(){
+            "你好"|"hello"|"hi"|"帮助"|"/help"=>Some("告诉我项目和验收条件，例如「@gallery 请检查 README.md 是否存在」。多项工作可以分行写，每行以 @项目名 开头。".into()),
+            "进度"|"查看进度"|"现在进度怎么样"|"status"|"/status"|"进行中"=>{
+                let active=self.tickets.iter().filter(|t|t.state.active()).count();
+                let waiting=self.tickets.iter().filter(|t|t.attention.is_some()||!t.approvals.is_empty()).count();
+                Some(format!("有 {active} 张工单进行中，{waiting} 张需要你处理。"))
+            }
+            "有哪些项目"|"项目列表"|"/projects"=>{
+                let labels=devices.iter().filter(|d|d.online).flat_map(|d|d.ceiling.projects.iter().cloned()).collect::<BTreeSet<_>>();
+                Some(if labels.is_empty(){"目前没有在线项目。".into()}else{format!("在线项目有 {}。",labels.into_iter().take(30).collect::<Vec<_>>().join("、"))})
+            }
+            _=>None
+        }
+    }
+
+    fn plan(
+        &mut self,
+        id: &str,
+        text: &str,
+        draft: &Draft,
+        devices: &[Device],
+        now: u64,
+    ) -> Result<Option<Outbound>, Error> {
+        if self.ticket(id).is_some() {
+            return Err(Error::Conflict);
+        }
+        if self.tickets.iter().filter(|t| t.state.active()).count() >= 12 {
+            return Err(Error::Full);
+        }
+        let checks = if draft.acceptance_criteria.is_empty() {
+            vec![default_check(text)]
+        } else {
+            draft.acceptance_criteria.clone()
+        };
+        validate_brief(text, &checks).map_err(|_| Error::Invalid)?;
+        let (project, selected) = draft.route(text, devices, &self.preferences)?;
+        let mut ticket = Ticket {
+            task_id: id.into(),
+            project,
+            device: None,
+            objective: text.into(),
+            acceptance_criteria: checks,
+            access: draft.access,
+            network: draft.network,
+            state: State::Queued,
+            attention: None,
+            expires_at: now + u64::from(draft.timeout_seconds) * 1000,
+            updated_at: now,
+            ticket_id: None,
+            approvals: Vec::new(),
+            receipt: None,
+            answered: Vec::new(),
+        };
+        let (reply, out) = match selected {
+            Ok(choice) => {
+                let info = format!("已将 {} 交给 {}，等待接单。", choice.project, choice.name);
+                (info, Some(ticket.dispatch(choice, now)))
+            }
+            Err(reason) => {
+                ticket.attention = Some(reason.into());
+                let message = match reason {
+                    "choose_project" => "有多个项目符合要求，请选择项目和设备。",
+                    "choose_device" => "有多台设备符合要求，请选择一台。",
+                    "device_unavailable" => "指定的设备不可用或权限不足，请重新选择。",
+                    _ => "没有可接单的设备，请核对项目登记、在线状态和权限上限。",
+                };
+                (message.into(), None)
+            }
+        };
+        self.record(now, "pm", reply, Some(id));
+        self.tickets.push(ticket);
+        Ok(out)
+    }
+}

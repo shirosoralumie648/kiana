@@ -68,8 +68,8 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 97),
-        (Settings::known_keys(), 95),
+        (SettingsInput::known_keys(), 98),
+        (Settings::known_keys(), 96),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
@@ -77,7 +77,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
         assert_eq!(keys[http - 1], "httpIdleTimeoutMs");
         assert_eq!(keys[http + 1], "credentials");
         assert_eq!(
-            &keys[expected_len - 31..],
+            &keys[expected_len - 32..],
             [
                 "workEngagement",
                 "env",
@@ -102,6 +102,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
                 "git",
                 "review",
                 "sessionRetention",
+                "pm",
                 "backup",
                 "telemetry",
                 "updates",

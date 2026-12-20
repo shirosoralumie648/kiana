@@ -17,6 +17,7 @@ MIGRATION_CRATES = (
     "kiana-agent-core",
     "kiana-session-core",
     "kiana-protocol",
+    "kiana-pm-core",
     "kiana-sdk",
 )
 CORE_CRATES = HARD_GATE_CRATES + MIGRATION_CRATES

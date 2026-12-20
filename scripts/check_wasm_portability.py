@@ -23,9 +23,10 @@ CORE_CRATES = (
     "kiana-agent-core",
     "kiana-session-core",
     "kiana-protocol",
+    "kiana-pm-core",
     "kiana-sdk",
 )
-COMPILE_CRATES = ("kiana-protocol", "kiana-ai", "kiana-agent-core", "kiana-session-core")
+COMPILE_CRATES = ("kiana-pm-core", "kiana-protocol", "kiana-ai", "kiana-agent-core", "kiana-session-core")
 NATIVE_OS_DEPENDENCIES = frozenset({
     "crossterm",
     "keyring",

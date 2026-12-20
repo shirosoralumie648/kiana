@@ -81,7 +81,7 @@ use super::strict::{
 use super::work_engagement::work_engagement_schema;
 
 mod cloud;
-pub use cloud::{BackupScope, BackupSettings};
+pub use cloud::{BackupScope, BackupSettings, PmSettings};
 mod http_hooks;
 mod memory;
 mod ui;
@@ -1548,6 +1548,7 @@ settings_object! {
         git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
         review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
         session_retention: SessionRetentionSettingsInput = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
+        pm: PmSettings = "pm" => closed_object::<PmSettings>(),
         backup: BackupSettings = "backup" => closed_object::<BackupSettings>(),
         telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
         updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),
@@ -1656,6 +1657,7 @@ settings_object! {
         git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
         review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
         session_retention: SessionRetentionSettings = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
+        pm: PmSettings = "pm" => closed_object::<PmSettings>(),
         backup: BackupSettings = "backup" => closed_object::<BackupSettings>(),
         telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
         updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),

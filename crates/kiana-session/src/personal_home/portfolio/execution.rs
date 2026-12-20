@@ -365,15 +365,11 @@ async fn execute_claimed(
             && result.details["verification"]["verdict"] == "accepted"
     }) && latest.state == WorkLifecycle::Accepted
         && same_contract(ticket, policy, &latest);
-    let status = if summary.progress.as_ref().is_some_and(|p| p.escalated) {
-        State::NeedsReview
-    } else if verified {
-        State::Accepted
-    } else if outcome.is_err() && summary.run_id.is_none() {
-        State::Failed
-    } else {
-        State::NeedsReview
-    };
+    let status = State::after_run(
+        verified,
+        summary.progress.as_ref().is_some_and(|p| p.escalated),
+        outcome.is_err() && summary.run_id.is_none(),
+    );
     // The optional, local answer is never proof of delivery. If its write
     // fails, still commit the independent verdict and do not retry execution.
     if status == State::Accepted

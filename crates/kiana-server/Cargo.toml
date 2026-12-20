@@ -40,6 +40,7 @@ tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 kiana-json = { workspace = true }
 kiana-protocol = { workspace = true }
+kiana-pm-core = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }

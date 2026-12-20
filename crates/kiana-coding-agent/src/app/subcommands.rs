@@ -149,6 +149,11 @@ async fn dispatch_cloud_commands(
 pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> Option<i32> {
     let output = Output::process();
     let command = args.first().map(String::as_str);
+    if let Some(code) =
+        crate::pm_remote::dispatch(args, flags.ephemeral || flags.no_config, &output).await
+    {
+        return Some(code);
+    }
     if command == Some("daemon") {
         return Some(
             crate::executor::cli(&args[1..], flags.no_config || flags.ephemeral, &output).await,

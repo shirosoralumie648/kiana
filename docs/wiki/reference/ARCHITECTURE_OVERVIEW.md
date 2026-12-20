@@ -18,7 +18,7 @@ Kiana 是以 Work 为中心的编程代理平台。用户从终端、VS Code 集
 - 远端执行环境与可恢复的长任务（durable）；
 - 配置、认证、模型目录、信任决策、遥测。
 
-根 workspace 的 28 个 crate 按依赖方向分层。`desktop/` 提供 VS Code 扩展入口，分别在
+根 workspace 的 29 个 crate 按依赖方向分层。`desktop/` 提供 VS Code 扩展入口，分别在
 集成终端启动 Agent 与 Work。交互界面由固定版本的 Codex TUI 进程显示，通过带临时 Bearer
 token 的本机 WebSocket 接入 Kiana RPC。Kiana 保持会话、模型、工具执行和权限策略的所有权。
 旧的 Kiana 全屏会话界面和 Tauri 产品窗口已移除。Agent 与 Work 有独立的启动入口，Work
@@ -56,7 +56,7 @@ L6   kiana-config
 L5   kiana-policy  kiana-tui
 L4   kiana-core  kiana-session-core
 L3   kiana-agent-core
-L2   kiana-ai  kiana-memory  kiana-sdk
+L2   kiana-ai  kiana-memory  kiana-pm-core  kiana-sdk
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
 L0   kiana-json  kiana-sandbox
 ```
@@ -216,7 +216,7 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 
 ## 7. 关键设计决策（以及为什么）
 
-1. **按运行时依赖划分 crate**。根工作区包含 28 个 crate，层级及边以 [架构 §2](ARCHITECTURE.md#2-crate-依赖图) 为准。
+1. **按运行时依赖划分 crate**。根工作区包含 29 个 crate，层级及边以 [架构 §2](ARCHITECTURE.md#2-crate-依赖图) 为准。
 2. **新增 `kiana-json`**：把 JS 语义集中到一处，避免每个 crate 各写一份数字/键序逻辑。
 3. **扩展运行时用 rquickjs + 手写 Promise 协议**：单线程、显式 Drop 关闭，避免
    `!Send` 与线程亲和问题（设计定稿见 `docs/wiki/reference/spec/design-extension-runtime.md`）。
