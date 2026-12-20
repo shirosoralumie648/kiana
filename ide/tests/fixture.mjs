@@ -24,6 +24,33 @@ export async function waitFor(check, message, ms = 18000) {
   throw Error(message);
 }
 
+// Follow each Host's own history. A rejected read must not cause a global
+// request counter to serve Beta's tools and final answer to Alpha.
+function workspaceReply(messages, tool, call) {
+  const users = messages.filter((m) => m.role === 'user');
+  const prompt = users[0]?.content;
+  const text = Array.isArray(prompt) ? prompt.map((p) => p.text).join('') : prompt;
+  const project = /^Write a note for (Alpha|Beta)$/.exec(text)?.[1];
+  const results = messages.filter((m) => m.role === 'tool').map((m) => String(m.content));
+  const unexpected = (reason) => {
+    // Never print raw request messages, tool output, or environment data.
+    console.error('Unexpected workspace turn', project ?? 'unknown', reason);
+    return { role: 'assistant', content: 'Unexpected workspace turn' };
+  };
+  if (users.length !== 1 || !project) return unexpected('expected a single project prompt');
+  call.project = project;
+  if (!results.length) return tool('read', { path: 'note.txt' });
+  if (!results[0].includes('again'))
+    return unexpected(results[0].includes('authorized Space') ? 'read outside Space' : 'read failed');
+  if (results.length === 1) return tool('write', { path: 'note.txt', content: 'from ' + project + '\n' });
+  const expected = project === 'Alpha' ? 'Successfully wrote' : 'approval denied by user';
+  if (results.length !== 2 || !results[1].includes(expected))
+    return unexpected(
+      results[1].includes('authorized Space') ? 'write outside Space' : 'wrong write result',
+    );
+  return { role: 'assistant', content: project + ' finished' };
+}
+
 export async function fixture(fresh = false) {
   // Use short, canonical paths for Electron IPC. macOS runner TMPDIR has
   // a deep per-user prefix and /tmp is a symlink to /private/tmp.
@@ -141,11 +168,7 @@ export async function fixture(fresh = false) {
       ],
     });
     const delta = fresh
-      ? i === 0 || i === 2
-        ? tool('read', { path: 'note.txt' })
-        : i < 4
-          ? tool('write', { path: 'note.txt', content: i === 1 ? 'from Alpha\n' : 'from Beta\n' })
-          : { role: 'assistant', content: i === 4 ? 'Beta finished' : 'Alpha finished' }
+      ? workspaceReply(body.messages, tool, calls[i])
       : i === 0
         ? tool('read', { path: 'note.txt' })
         : i === 1

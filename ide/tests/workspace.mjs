@@ -211,7 +211,10 @@ try {
   await completed('Alpha');
   assert.equal(f.read('note.txt').trim(), 'from Alpha');
   assert.equal(readFileSync(join(f.second, 'note.txt'), 'utf8'), before);
-  assert.equal(f.calls.length, 6);
+  assert.deepEqual(
+    f.calls.map((call) => call.project),
+    ['Alpha', 'Alpha', 'Beta', 'Beta', 'Beta', 'Alpha'],
+  );
   assert(f.calls.every((c) => c.authenticated && c.model === 'local-chat'));
   if (process.platform === 'linux') assert.equal(f.hosts().length, 2);
   await shot('alpha');

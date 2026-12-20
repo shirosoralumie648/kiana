@@ -265,7 +265,7 @@ pub(crate) fn workspace_directory(cwd: &Path) -> io::Result<PathBuf> {
     if !cwd.is_dir() {
         return Err(io::Error::other("working directory must be a directory"));
     }
-    Ok(sys::workspace_path(cwd))
+    Ok(kiana_core::workspace_path::for_session(cwd))
 }
 
 pub(crate) fn start_log(path: Option<PathBuf>, diagnostics: &Arc<Diagnostics>) {

@@ -106,7 +106,7 @@ impl Ide {
     pub(super) fn agent_path(&self, space_id: &str, raw: &str, cwd: &str) -> Option<String> {
         let absolute = Path::new(cwd).join(raw);
         let space = self.space(space_id).ok()?;
-        let relative = absolute.strip_prefix(&space.root).ok()?;
+        let relative = kiana_core::workspace_path::strip_root(&absolute, &space.root)?;
         relative.to_str()?;
         let relative = paths::relative_path(&paths::wire_path(relative)).ok()?;
         if relative.as_os_str().is_empty() {

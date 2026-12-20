@@ -154,6 +154,7 @@ pub mod timings;
 pub mod tools_manager;
 pub mod tracing_init;
 pub mod updates;
+pub mod workspace_path;
 pub mod zip;
 
 // `docs/wiki/reference/ARCHITECTURE.md` §5 记录模块职责以及与历史 TS 源的对应关系。

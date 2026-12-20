@@ -1,12 +1,10 @@
 //! Windows handle, random-byte, and session-file operations for the host process.
 
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, PipeWriter};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -157,31 +155,6 @@ pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
     file_identity(left)
         .zip(file_identity(right))
         .is_some_and(|(left, right)| left == right)
-}
-
-pub(crate) fn workspace_path(canonical: PathBuf) -> PathBuf {
-    let Some(Component::Prefix(prefix)) = canonical.components().next() else {
-        return canonical;
-    };
-    let mut wide = canonical.as_os_str().encode_wide().collect::<Vec<_>>();
-    match prefix.kind() {
-        Prefix::VerbatimDisk(_) => {
-            wide.drain(..4);
-        }
-        Prefix::VerbatimUNC(_, _) => {
-            wide.splice(..8, [u16::from(b'\\'); 2]);
-        }
-        _ => return canonical,
-    }
-    let ordinary = PathBuf::from(OsString::from_wide(&wide));
-    // Retain verbatim paths whose spelling is meaningful to the filesystem,
-    // such as names ending in a space. Trust entries use the ordinary spelling
-    // when it still resolves to the same canonical path.
-    if ordinary.canonicalize().is_ok_and(|path| path == canonical) {
-        ordinary
-    } else {
-        canonical
-    }
 }
 
 fn file_identity(path: &Path) -> Option<(u64, [u8; 16])> {
@@ -372,18 +345,6 @@ fn terminate_member(job: &OwnedHandle, pid: u32) {
 mod tests {
     use super::*;
     use std::process::Command;
-
-    #[test]
-    fn ordinary_workspace_path_round_trips_to_the_same_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let canonical = dir.path().canonicalize().unwrap();
-        let path = workspace_path(canonical.clone());
-        assert!(matches!(
-            path.components().next(),
-            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _))
-        ));
-        assert_eq!(path.canonicalize().unwrap(), canonical);
-    }
 
     #[test]
     fn isolated_job_reaps_members_and_preserves_the_host_exit() {

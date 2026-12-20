@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, PipeWriter};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -109,10 +109,6 @@ pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
         .ok()
         .zip(fs::metadata(right).ok())
         .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
-}
-
-pub(crate) fn workspace_path(canonical: PathBuf) -> PathBuf {
-    canonical
 }
 
 pub(crate) struct ShutdownSignals {

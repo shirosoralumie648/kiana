@@ -3,6 +3,7 @@
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 
+use kiana_core::workspace_path::strip_root;
 use kiana_policy::PermissionRequest;
 
 pub(crate) const SPACE_PATH_DENIAL: &str = "Permission denied: path leaves the authorized Space";
@@ -20,11 +21,19 @@ type RootIdentity = std::sync::Arc<std::fs::File>;
 #[cfg(not(unix))]
 type RootIdentity = std::time::SystemTime;
 
+// Recheck the root itself before considering any path below it. On Windows
+// an ordinary Host cwd and its canonical form have distinct path prefixes.
+fn verified_root(root: &Path) -> Option<PathBuf> {
+    let canonical = root.canonicalize().ok()?;
+    strip_root(root, &canonical)?
+        .as_os_str()
+        .is_empty()
+        .then_some(canonical)
+}
+
 impl WorkspaceConfinement {
     pub(crate) fn new(root: PathBuf) -> Self {
-        let identity = (root.canonicalize().as_ref().ok() == Some(&root))
-            .then(|| root_identity(&root))
-            .flatten();
+        let identity = verified_root(&root).and_then(|canonical| root_identity(&canonical));
         Self { root, identity }
     }
 
@@ -63,22 +72,29 @@ impl WorkspaceConfinement {
     }
 
     pub(crate) fn contains(&self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.root) else {
+        let Some(canonical) = verified_root(&self.root) else {
             return false;
         };
-        if self.root.canonicalize().as_ref().ok() != Some(&self.root)
-            || !self.identity.as_ref().is_some_and(|identity| {
-                self.root
-                    .metadata()
-                    .is_ok_and(|current| same_root(identity, &current))
-            })
-        {
+        // Traverse in the request's namespace. Ordinary Windows paths and
+        // extended-length ones can interpret trailing spaces differently.
+        let mut target = canonical.clone();
+        #[cfg(windows)]
+        if !path.starts_with(&target) {
+            target = kiana_core::workspace_path::for_session(target);
+        }
+        let Ok(relative) = path.strip_prefix(&target) else {
+            return false;
+        };
+        if !self.identity.as_ref().is_some_and(|identity| {
+            canonical
+                .metadata()
+                .is_ok_and(|current| same_root(identity, &current))
+        }) {
             return false;
         }
         if !safe_suffix(relative) {
             return false;
         }
-        let mut target = self.root.clone();
         for component in relative {
             target.push(component);
             match target.symlink_metadata() {
@@ -86,10 +102,14 @@ impl WorkspaceConfinement {
                     let Ok(resolved) = target.canonicalize() else {
                         return false;
                     };
-                    if !resolved.strip_prefix(&self.root).is_ok_and(safe_suffix) {
+                    if !resolved.strip_prefix(&canonical).is_ok_and(safe_suffix) {
                         return false;
                     }
-                    target = resolved;
+                    // Keep Windows component normalization identical to the
+                    // actual tool call even after checking an intermediate link.
+                    if !cfg!(windows) {
+                        target = resolved;
+                    }
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
@@ -142,15 +162,42 @@ fn same_root(identity: &RootIdentity, current: &Metadata) -> bool {
     current.is_dir() && current.created().as_ref().ok() == Some(identity)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-
     use super::*;
+    use std::fs;
 
     #[test]
+    fn host_cwd_allows_only_the_bound_project_in_both_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let cwd = kiana_core::workspace_path::for_session(canonical.clone());
+        let other = tempfile::tempdir().unwrap();
+        fs::write(cwd.join("note.txt"), "before").unwrap();
+        for root in [&cwd, &canonical] {
+            let bound = WorkspaceConfinement::new(root.clone());
+            for project in [&cwd, &canonical] {
+                assert!(bound.contains(project));
+                assert!(bound.contains(&project.join("note.txt")));
+                assert!(bound.contains(&project.join("new.txt")));
+                assert!(!bound.contains(&project.join(".git").join("config")));
+                for tool in ["read", "write"] {
+                    let request = PermissionRequest::from_tool_call(
+                        tool,
+                        &serde_json::json!({"path":"note.txt"}),
+                        project,
+                    );
+                    assert_eq!(bound.refusal(&request), None, "{tool} in {project:?}");
+                }
+            }
+            assert!(!bound.contains(&other.path().join("note.txt")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn checks_missing_ancestors_links_and_replaced_roots() {
+        use std::os::unix::fs::symlink;
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().canonicalize().unwrap().join("space");
         let other = tempfile::tempdir().unwrap();

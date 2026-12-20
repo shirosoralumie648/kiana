@@ -20,9 +20,7 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
-pub(crate) use platform::{
-    ProcessGroup, ShutdownSignals, create_session_file, same_file, workspace_path,
-};
+pub(crate) use platform::{ProcessGroup, ShutdownSignals, create_session_file, same_file};
 
 const CONSOLE_DRAIN: Duration = Duration::from_millis(100);
 const MAX_CONSOLE_LINE: u64 = 64 * 1024;
