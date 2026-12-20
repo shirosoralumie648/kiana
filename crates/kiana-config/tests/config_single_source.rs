@@ -101,6 +101,7 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("git", {"statusContext": {"enabled": false}}, git),
         key_case!("review", {"defaultEffort": "low"}, review),
         key_case!("sessionRetention", {"cleanupPeriodDays": 7}, session_retention),
+        key_case!("backup", {"enabled":true,"scope":"sessions"}, backup),
         key_case!("telemetry", {"traces": {"timeoutMs": 3000}}, telemetry),
         key_case!("updates", {"check": false, "channel": "stable"}, updates),
         key_case!("defaultThinkingLevel", "high", default_thinking_level),

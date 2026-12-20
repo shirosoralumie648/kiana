@@ -2408,6 +2408,36 @@
       },
       "description": "会话保留、试运行及回收站设置。"
     },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "sessions",
+            "sessionsAndArtifacts",
+            "projects"
+          ]
+        }
+      },
+      "description": "加密备份范围与产物。默认关闭，仅使用全局用户文件中的授权。"
+    },
     "telemetry": {
       "type": "object",
       "additionalProperties": false,
