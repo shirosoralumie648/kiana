@@ -1,6 +1,7 @@
 //! The public router authenticates before selecting the account's Durable
 //! Object. Browser sessions cannot open a raw executor socket.
 mod auth;
+mod backups;
 mod db;
 mod devices;
 mod gateway;
@@ -42,6 +43,9 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     let user = auth::identify(req, &db, &origin).await?;
     if user.persistent != 1 && path != "/api/auth/status" {
         return Err(DENIED);
+    }
+    if path == "/api/backups" || path.starts_with("/api/backups/") {
+        return backups::route(req, env, &db, &user).await;
     }
     match (method, path.as_str()) {
         (Method::Get, "/api/usage") => gateway::usage(&db, env, &user.account_id).await,

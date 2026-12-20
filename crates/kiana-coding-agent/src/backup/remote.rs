@@ -1,0 +1,229 @@
+//! The server is the resume cursor. A lost HTTP acknowledgement is resolved
+//! by checking the committed prefix before another PUT, never by assuming a
+//! timed-out write failed. Neither progress nor titles are stored in clear.
+use super::{
+    Result,
+    keys::{self, Keys},
+    snapshot::Item,
+    source::Policy,
+};
+use kiana_config::cloud::{DeviceSession, load_device_session};
+use kiana_protocol::mesh_sync::backup::{
+    HEADERS, Head, Listing, MAX_CHUNK, MAX_STREAM, OVERHEAD, Part, ZERO,
+};
+use reqwest::{Method, RequestBuilder, Response};
+use std::{collections::BTreeMap, path::Path};
+
+const INVALID: &str = "备份服务返回了无效记录，未继续操作。";
+const NETWORK: &str = "连接备份服务失败。重新联网后执行 kiana backup now 将从已保存的分片继续。";
+const KEY: &str =
+    "云端已有另一份备份密钥。请从原设备导出恢复文件，再用 kiana backup key import 导入。";
+
+pub(super) struct Remote {
+    pub session: DeviceSession,
+    pub heads: BTreeMap<String, Head>,
+}
+
+async fn send(request: RequestBuilder) -> Result<Response> {
+    let response = request.send().await.map_err(|_| NETWORK)?;
+    match response.status().as_u16() {
+        200 | 201 => Ok(response),
+        401 | 403 => Err("设备登录已失效，请重新登录。".into()),
+        409 => Err("备份进度已变化或已达到容量上限。请检查 backup status 后重试。".into()),
+        413 => Err("备份分片超出服务限制。".into()),
+        _ => Err(NETWORK.into()),
+    }
+}
+
+async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK)? {
+        if data.len() + chunk.len() > limit {
+            return Err(INVALID.into());
+        }
+        data.extend(chunk);
+    }
+    Ok(data)
+}
+
+impl Remote {
+    pub async fn connect(session: DeviceSession) -> Result<Self> {
+        let mut heads = BTreeMap::new();
+        let mut last = String::new();
+        loop {
+            let url = format!("/api/backups?after={last}");
+            let r = send(session.request(Method::GET, &url)?).await?;
+            let data = bounded(r, 1024 * 1024).await?;
+            let page: Listing = serde_json::from_slice(&data).map_err(|_| INVALID)?;
+            if page.more && page.items.is_empty() {
+                return Err(INVALID.into());
+            }
+            for item in page.items {
+                if !item.valid() || item.stream <= last {
+                    return Err(INVALID.into());
+                }
+                last.clone_from(&item.stream);
+                heads.insert(last.clone(), item);
+            }
+            if !page.more {
+                break;
+            }
+        }
+        Ok(Self { session, heads })
+    }
+    pub fn vault(&self) -> Option<&str> {
+        self.heads.values().next().map(|h| h.vault.as_str())
+    }
+
+    pub fn keys(&self, dir: &Path, create: bool) -> Result<Keys> {
+        let id = keys::account(&self.session);
+        let keys = Keys::load(dir, &id, create && self.heads.is_empty())?;
+        if self.heads.values().any(|h| h.vault != keys.vault) {
+            return Err(KEY.into());
+        }
+        Ok(keys)
+    }
+
+    fn still_enrolled(&self) -> Result<()> {
+        if load_device_session()?.is_some_and(|s| {
+            s.origin == self.session.origin
+                && s.account_id == self.session.account_id
+                && s.device_id == self.session.device_id
+                && s.access_token() == self.session.access_token()
+        }) {
+            return Ok(());
+        }
+        Err("设备凭据已变更，已停止备份。".into())
+    }
+
+    pub async fn upload(
+        &mut self,
+        keys: &Keys,
+        policy: &Policy,
+        dir: &Path,
+        item: Item,
+        data: &[u8],
+    ) -> Result<usize> {
+        let project = keys.name(&format!("project/{}", item.project()));
+        let mut stream = keys.name(&item.identity());
+        let (mut index, mut previous, offset, mut prefix) = loop {
+            let mut ctx = keys.prefix(&stream);
+            let Some(head) = self.heads.get(&stream) else {
+                break (0, ZERO.to_owned(), 0, ctx);
+            };
+            if head.project == project
+                && let Some(existing) = data.get(..head.length as usize)
+            {
+                ctx.update(existing);
+                if keys::tag(&ctx) == head.tag {
+                    if existing.len() == data.len() && head.committed == head.parts {
+                        return Ok(0);
+                    }
+                    if existing.len() < data.len() {
+                        break (head.parts, head.tag.clone(), existing.len(), ctx);
+                    }
+                }
+            }
+            // An edit, shortening, or independent change on another machine
+            // starts a new stream. The earlier version stays recoverable.
+            stream = keys.name(&format!("revision/{stream}/{}", head.tag));
+        };
+        let chunks = data[offset..].chunks(MAX_CHUNK);
+        let count = chunks.len();
+        for (n, plain) in chunks.enumerate() {
+            prefix.update(plain);
+            let tag = keys::tag(&prefix);
+            let complete = n + 1 == count;
+            let part = Part {
+                vault: keys.vault.clone(),
+                project: project.clone(),
+                stream: stream.clone(),
+                index,
+                previous,
+                tag: tag.clone(),
+                complete,
+            };
+            let bytes = keys.seal(&part, plain)?;
+            policy.require(dir)?;
+            self.still_enrolled()?;
+            let mut request = self
+                .session
+                .request(Method::PUT, &part.path())?
+                .header("content-type", "application/octet-stream")
+                .body(bytes);
+            for (header, value) in HEADERS.into_iter().zip(part.values()) {
+                request = request.header(header, value);
+            }
+            send(request).await?;
+            previous = tag;
+            index += 1;
+        }
+        self.heads.insert(
+            stream.clone(),
+            Head {
+                stream,
+                vault: keys.vault.clone(),
+                project,
+                tag: previous,
+                parts: index,
+                committed: index,
+                length: data.len() as u64,
+                updated_at: kiana_config::cloud::now_ms(),
+            },
+        );
+        Ok(data.len() - offset)
+    }
+
+    pub async fn read_part(
+        &self,
+        head: &Head,
+        index: u32,
+        key: &Keys,
+        prior: &str,
+    ) -> Result<(Part, Vec<u8>)> {
+        self.still_enrolled()?;
+        let path = format!("/api/backups/{}/{index}", head.stream);
+        let res = send(self.session.request(Method::GET, &path)?).await?;
+        let part = Part::from_headers(&head.stream, index, |h| {
+            res.headers().get(h)?.to_str().ok().map(str::to_string)
+        })
+        .ok_or(INVALID)?;
+        if part.vault != key.vault || part.project != head.project || part.previous != prior {
+            return Err(INVALID.into());
+        }
+        let mut bytes = bounded(res, MAX_CHUNK + OVERHEAD).await?;
+        let data = key.open(&part, &mut bytes)?;
+        Ok((part, data))
+    }
+
+    pub async fn restore(
+        &self,
+        head: &Head,
+        key: &Keys,
+        first: (Part, Vec<u8>),
+    ) -> Result<Vec<u8>> {
+        let mut prefix = key.prefix(&head.stream);
+        let mut out = Vec::new();
+        let mut tag = ZERO.to_owned();
+        let mut saved = Some(first);
+        for index in 0..head.committed {
+            let (part, bytes) = match saved.take() {
+                Some(pair) => pair,
+                None => self.read_part(head, index, key, &tag).await?,
+            };
+            if out.len() + bytes.len() > MAX_STREAM as usize {
+                return Err(INVALID.into());
+            }
+            prefix.update(&bytes);
+            tag = keys::tag(&prefix);
+            if tag != part.tag || (index + 1 == head.committed && !part.complete) {
+                return Err(INVALID.into());
+            }
+            out.extend(bytes);
+        }
+        if head.committed == head.parts && (tag != head.tag || out.len() as u64 != head.length) {
+            return Err(INVALID.into());
+        }
+        Ok(out)
+    }
+}

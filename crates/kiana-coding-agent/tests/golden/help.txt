@@ -10,6 +10,7 @@ Kiana   Agent 编程助手和 Work 个人管家
   kiana -p "检查变更"            打印结果后退出
   kiana -c                       继续最近的会话
   kiana -r                       选择要恢复的会话
+  kiana terminal --name dev    常驻或重新连接终端（Linux 和 macOS）
   kiana sessions list            列出本项目会话
   kiana --version                查看版本号
 
@@ -50,5 +51,6 @@ Work
   kiana sessions doctor          只读检查会话文件
   kiana auth check --provider <名称>   检查渠道状态
   kiana stats                    查看会话统计
+  kiana backup status|now|restore   加密备份、检查进度或恢复会话
   kiana telemetry show|clear     查看或清除待发送的产品遥测
   kiana rpc / kiana host         启动本机协议服务

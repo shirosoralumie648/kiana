@@ -164,7 +164,8 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
     } else {
         Some(crate::product::start(&session, app_mode != AppMode::Interactive).await)
     };
-    Box::pin(dispatch_mode(ModeDispatch {
+    let backup_allowed = !no_config && !offline_mode && !parsed.ephemeral && !parsed.no_session;
+    let running = Box::pin(dispatch_mode(ModeDispatch {
         app_mode,
         runtime,
         output,
@@ -177,8 +178,8 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         last_message,
         agent_dir,
         session_cwd,
-    }))
-    .await
+    }));
+    Box::pin(crate::backup::during(backup_allowed, running)).await
 }
 
 // The desk owns a personal team scheduler. It does not start project cron

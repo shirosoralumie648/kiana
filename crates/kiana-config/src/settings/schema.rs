@@ -2,8 +2,7 @@
 //!
 //! TS 只把这份 schema 用于**生成** `schemas/settings.schema.json`；运行期读取
 //! `settings.json` 时**不做** schema 校验（`ca-config-models.md` §4.1/§4.2），
-//! 每个 getter 自己用 `typeof`/`Number.isSafeInteger` 等判断并回落到默认值。
-//! 因此这里的结构体分两层：
+//! 各 getter 验证输入并回落到默认值。结构体分两层。
 //!
 //! - **类型化字段**：字段名、声明顺序、JSON 名称是当前稳定契约，改动需同步 schema 与测试
 //!   （声明顺序就是阶段 8 重新启用 schema 生成时的属性顺序）；
@@ -81,6 +80,8 @@ use super::strict::{
 };
 use super::work_engagement::work_engagement_schema;
 
+mod cloud;
+pub use cloud::{BackupScope, BackupSettings};
 mod http_hooks;
 mod memory;
 mod ui;
@@ -1547,6 +1548,7 @@ settings_object! {
         git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
         review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
         session_retention: SessionRetentionSettingsInput = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
+        backup: BackupSettings = "backup" => closed_object::<BackupSettings>(),
         telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
         updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),
         workbench: WorkbenchSettingsInput = "workbench",
@@ -1654,6 +1656,7 @@ settings_object! {
         git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
         review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
         session_retention: SessionRetentionSettings = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
+        backup: BackupSettings = "backup" => closed_object::<BackupSettings>(),
         telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
         updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),
         workbench: WorkbenchSettingsInput = "workbench",
@@ -1760,233 +1763,7 @@ fn validate_checkpoint_retention(value: &Value) -> Result<(), SettingsSchemaErro
 }
 
 /// 发布 schema 与严格校验共用的顶层设置元数据。
-pub mod schema_meta {
-    use std::sync::LazyLock;
-
-    use kiana_json::js_object::{sort_js_keys, stringify_pretty};
-    use serde_json::{Value, json};
-
-    use crate::settings::defaults::SETTINGS_DEFAULTS;
-    use crate::settings::strict::{continuity_schema, typed_field_json_schema};
-    use crate::settings::{base_schema_meta, planning, sandbox};
-
-    use super::{CredentialsStoreMode, FieldTypeSchema, TEXT_VERBOSITY_VALUES};
-
-    pub use base_schema_meta::{SchemaFieldKind, SchemaFieldMeta};
-
-    const PLANNING: SchemaFieldMeta = SchemaFieldMeta {
-        key: "planning",
-        kind: SchemaFieldKind::Typed,
-        enum_values: None,
-        default_path: None,
-        description: "计划模式、步骤跟踪、审批和只读 Shell 设置。",
-        raw_only: false,
-        metadata: false,
-    };
-
-    const HOOK_SETTINGS: [SchemaFieldMeta; 3] = [
-        SchemaFieldMeta {
-            key: "disableAllHooks",
-            description: "停用用户和项目 hooks。管理员策略启用此项时停用所有 hooks。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "hooksRequireApproval",
-            description: "要求批准非管理员 hook 的内容，缺省关闭。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "hookTrust",
-            description: "用户设置中已批准的 hook 内容哈希。",
-            ..PLANNING
-        },
-    ];
-
-    const HTTP: SchemaFieldMeta = SchemaFieldMeta {
-        key: "http",
-        description: "HTTP 额外信任根证书和 mTLS 客户端证书设置。",
-        ..PLANNING
-    };
-
-    const CREDENTIALS: SchemaFieldMeta = SchemaFieldMeta {
-        key: "credentials",
-        description: "模型提供方的凭据存储设置，缺省使用 file。",
-        ..PLANNING
-    };
-
-    const SANDBOX: SchemaFieldMeta = SchemaFieldMeta {
-        key: "sandbox",
-        description: "沙箱模式、后端、文件系统访问权限和网络设置。",
-        ..PLANNING
-    };
-
-    const INTEGRATION_SETTINGS: [SchemaFieldMeta; 3] = [
-        SchemaFieldMeta {
-            key: "ide",
-            description: "IDE 连接、上下文共享、诊断和差异查看设置。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "git",
-            description: "Git 状态上下文、归属信息和工作树设置。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "review",
-            description: "审查力度、范围、门禁和修复设置。",
-            ..PLANNING
-        },
-    ];
-
-    const SESSION_AND_OPS_SETTINGS: [SchemaFieldMeta; 3] = [
-        SchemaFieldMeta {
-            key: "sessionRetention",
-            description: "会话保留、试运行及回收站设置。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "telemetry",
-            description: "OpenTelemetry 导出及内容采集设置。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "updates",
-            description: "版本检查及自更新设置。",
-            ..PLANNING
-        },
-    ];
-
-    pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 7] = [
-        SchemaFieldMeta {
-            key: "fallbackModels",
-            default_path: Some("fallbackModels"),
-            description: "按声明顺序尝试的备用模型。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "fastMode",
-            default_path: Some("fastMode"),
-            description: "对支持的模型启用快速模式。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "fastModePerSessionOptIn",
-            default_path: Some("fastModePerSessionOptIn"),
-            description: "每个会话开始时关闭快速模式，等待用户主动启用。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "textVerbosity",
-            enum_values: Some(TEXT_VERBOSITY_VALUES),
-            description: "对支持的模型设置文本详细程度。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "alwaysThinkingEnabled",
-            default_path: Some("alwaysThinkingEnabled"),
-            description: "默认启用模型思考。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "tools",
-            description: "内置工具的设置。",
-            ..PLANNING
-        },
-        SchemaFieldMeta {
-            key: "web",
-            description: "网页抓取和搜索设置。",
-            ..PLANNING
-        },
-    ];
-
-    /// 返回完整顶层字段表。
-    pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
-        static FIELDS: LazyLock<Vec<SchemaFieldMeta>> = LazyLock::new(|| {
-            base_schema_meta::settings_schema_fields()
-                .iter()
-                .map(|field| SchemaFieldMeta { ..*field })
-                .chain([HTTP, CREDENTIALS, PLANNING])
-                .chain(HOOK_SETTINGS)
-                .chain([SANDBOX])
-                .chain(MODEL_AND_TOOL_SETTINGS)
-                .chain(INTEGRATION_SETTINGS)
-                .chain(SESSION_AND_OPS_SETTINGS)
-                .collect()
-        });
-        &FIELDS
-    }
-
-    /// 生成完整的 JSON Schema。
-    pub fn generate_settings_schema() -> Value {
-        let mut schema = base_schema_meta::generate_settings_schema();
-        let continuity = &mut schema["properties"]["continuity"];
-        let mut property = typed_field_json_schema(&continuity_schema());
-        property["description"] = continuity["description"].take();
-        *continuity = property;
-        let properties = super::HttpSettings::known_keys()
-            .iter()
-            .map(|&key| (key.to_owned(), json!({"type": ["string", "null"]})))
-            .collect::<serde_json::Map<_, _>>();
-        schema["properties"][HTTP.key] = json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": properties,
-            "description": HTTP.description,
-        });
-        schema["properties"][CREDENTIALS.key] = json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "store": {
-                    "type": "string",
-                    "enum": CredentialsStoreMode::allowed_values(),
-                },
-            },
-            "description": CREDENTIALS.description,
-        });
-        let mut property = planning::json_schema();
-        property["description"] = json!(PLANNING.description);
-        schema["properties"][PLANNING.key] = property;
-        for field in HOOK_SETTINGS {
-            let mut property = match field.key {
-                "hookTrust" => json!({
-                    "type": "array",
-                    "items": {"type": "string", "pattern": super::HOOK_TRUST_HASH_PATTERN},
-                    "uniqueItems": true,
-                }),
-                _ => json!({"type": "boolean"}),
-            };
-            property["description"] = json!(field.description);
-            schema["properties"][field.key] = property;
-        }
-        let mut property = sandbox::json_schema();
-        property["description"] = json!(SANDBOX.description);
-        schema["properties"][SANDBOX.key] = property;
-        let defaults = SETTINGS_DEFAULTS.builtin_value();
-        for field in MODEL_AND_TOOL_SETTINGS
-            .into_iter()
-            .chain(INTEGRATION_SETTINGS)
-            .chain(SESSION_AND_OPS_SETTINGS)
-        {
-            let field_schema = super::SettingsInput::field_schema(field.key)
-                .expect("published setting must have an input field schema");
-            let mut property = typed_field_json_schema(&field_schema);
-            if let Some(default) = field.default_path.and_then(|key| defaults.get(key)) {
-                property["default"] = default.clone();
-            }
-            property["description"] = json!(field.description);
-            schema["properties"][field.key] = property;
-        }
-        schema
-    }
-
-    /// 按 kiana-json 的键序和数字格式渲染发布文档。
-    pub fn settings_schema_json() -> String {
-        let mut text = stringify_pretty(&sort_js_keys(&generate_settings_schema()), 2);
-        text.push('\n');
-        text
-    }
-}
+pub mod schema_meta;
 
 #[cfg(test)]
 mod tests {

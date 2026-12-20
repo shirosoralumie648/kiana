@@ -34,5 +34,20 @@ test('phone pairs only after explicit review and cannot approve twice',
   await p.locator('#refresh').tap();
   await p.locator('#stats').waitFor({state:'visible'});
   assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+  const owner=await cloud.browser();
+  const backup=await cloud.enroll(owner.cookie,'backup device');
+  // This page intentionally has access only to timestamps.
+  const stream='1'.repeat(64);
+  const upload=await cloud.send('/api/backups/'+stream+'/0',{token:backup.token,method:'PUT',
+    headers:{'content-type':'application/octet-stream','x-kiana-vault':'2'.repeat(64),
+      'x-kiana-project':'3'.repeat(64),'x-kiana-previous':'0'.repeat(64),
+      'x-kiana-tag':'4'.repeat(64),'x-kiana-final':'1'},
+    body:Buffer.concat([Buffer.from('KBA1'),Buffer.alloc(64,5)])});
+  assert.equal(upload.status,201);
+  await p.getByRole('link',{name:'加密备份'}).tap();
+  await p.locator('time').waitFor();
+  assert.ok(Date.parse(await p.locator('time').getAttribute('datetime'))>0);
+  assert.ok(!(await p.content()).includes(stream));
+  assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   assert.deepEqual(errors,[]);
 });

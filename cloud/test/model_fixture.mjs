@@ -1,0 +1,60 @@
+import {once} from 'node:events';
+import {createServer} from 'node:http';
+import {startCloud} from './fixture.mjs';
+
+const chat='/v1/chat/completions', messages='/v1/messages';
+
+export async function setup(t,limit=5) {
+  const calls=[];
+  const upstream=createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const part of req)chunks.push(part);
+    const body=JSON.parse(Buffer.concat(chunks));
+    calls.push({headers:req.headers,url:req.url,body});
+    const text=JSON.stringify(body.messages);
+    if(text.includes('FAIL_KEY')){
+      res.writeHead(401,{'content-type':'application/json'});
+      return res.end('{"error":"operator-key-do-not-copy"}');
+    }
+    if(text.includes('REDIRECT_KEY')){
+      res.writeHead(307,{location:chat});
+      return res.end();
+    }
+    res.writeHead(200,{'content-type':body.stream?'text/event-stream':'application/json',
+      'set-cookie':'upstream-secret=true','x-proxy-key':'operator-key-do-not-copy'});
+    const usage={prompt_tokens:17, completion_tokens:4, total_tokens:21};
+    if(!body.stream){
+      if(req.url===messages)return res.end(JSON.stringify({
+        content:[{type:'text',text:'hello'}],usage:{input_tokens:7,output_tokens:3}}));
+      return res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'hello'}}],usage}));
+    }
+    const event=(item,type='')=>res.write((type?'event: '+type+'\n':'')+'data: '+JSON.stringify(item)+'\n\n');
+    if(req.url===messages){
+      const emit=(type,rest)=>event({type,...rest},type);
+      emit('message_start',{message:{id:'msg_1',model:body.model,type:'message',role:'assistant',
+        content:[],usage:{input_tokens:7,output_tokens:0}}});
+      emit('content_block_start',{index:0,content_block:{type:'text',text:''}});
+      emit('content_block_delta',{index:0,delta:{type:'text_delta',text:'Kiana 消息成功'}});
+      emit('content_block_stop',{index:0});
+      emit('message_delta',{delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:3}});
+      emit('message_stop',{});
+      return res.end();
+    }
+    const common={id:'chatcmpl-1',created:1700000000,model:body.model,object:'chat.completion.chunk'};
+    event({...common,choices:[{index:0,delta:{role:'assistant',content:text.includes('NEW_TURN_FROM_B')?'已跨设备续接':'Kiana 对话成功'},finish_reason:null}]});
+    event({...common,choices:[{index:0,delta:{},finish_reason:'stop'}]});
+    event({...common,choices:[],usage});
+    res.end('data: [DONE]\n\n');
+  });
+  upstream.listen(0,'127.0.0.1');
+  await once(upstream,'listening');
+  t.after(()=>{upstream.closeAllConnections();upstream.close();});
+  const origin='http://127.0.0.1:'+upstream.address().port;
+  const common={contextWindow:98304,maxTokens:4096,secret:'MODEL_KEY_TEST',cost:{input:1.2,output:3.5}};
+  const models=[{...common,id:'sky-chat',name:'Sky Chat',api:'openai-completions',endpoint:origin+chat,
+    thinkingLevelMap:{off:null,low:'low',medium:'medium',high:'high'}},
+    {...common,id:'sky-msg',name:'Sky Messages',api:'anthropic-messages',endpoint:origin+messages}];
+  const f=await startCloud(t,{MODEL_KEY_TEST:'operator-key-do-not-copy',
+     MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models)});
+  return {...f,calls,upstream:origin};
+}

@@ -53,6 +53,12 @@ GITHUB_CLIENT_SECRET=本地应用的客户端密钥
 
 网关处理流式用量时读取 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/) 的 usage 和 [Anthropic Messages](https://platform.claude.com/docs/en/build-with-claude/streaming) 的累计用量事件。使用 [Workers 的 waitUntil](https://developers.cloudflare.com/workers/runtime-apis/context/) 结算，不等待结算完成就可以显示回答。
 
+## 加密备份
+
+应用 `0004_backup.sql`，保留 `BACKUPS` R2 绑定。设备调用 `GET /api/backups` 获取有序分片进度，通过 `PUT` 和 `GET /api/backups/{stream}/{index}` 保存和读取密文。网页会话只能读取完整备份的时间列表。服务端按账号隔离对象，校验前序分片标记后原子登记新版本。重复写入会得到 409，设备重新读取进度再继续。每片明文最多 256 KiB，每个版本上限 128 MiB，每个账号上限 1 GiB。D1 保存账号、不可读标识、顺序、大小和时间等元数据。R2 对象名独立随机生成。数据库和存储桶应配对做灾备。
+
+终端使用 [ring 的 HKDF](https://docs.rs/ring/0.17.14/ring/hkdf/) 从设备生成的随机恢复密钥按服务与账号派生独立用途的密钥。[AES-256-GCM](https://docs.rs/ring/0.17.14/ring/aead/) 逐片认证加密，关联数据包含版本、项目及会话标识、顺序、前序标记和完整性边界。项目和内容进度使用带密钥的标识。密钥导出和跨设备操作见[用户指南](../docs/wiki/user/backup.md)。[R2 绑定接口](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/) 只接收密文对象。
+
 ## 无账号验收
 
 ```sh

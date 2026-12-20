@@ -1,0 +1,63 @@
+# 加密备份与跨设备恢复
+
+Kiana 默认关闭备份。打开后，持久终端在会话运行中约每分钟检查一次，正常退出时也尝试保存。第一次会检查已有的持久会话。只想带走某个项目时，请先设置范围，再启用。
+
+## 第一次保存
+
+在[登录账号](cloud.md)的设备上操作。先确认服务地址和账号正确，随后运行以下命令。
+
+```sh
+kiana config set backup.enabled true
+kiana backup now
+kiana backup status
+kiana backup key export /安全目录/kiana-recovery.key
+```
+
+**离开原设备前，先保管好恢复文件。** 每个账号和服务地址使用独立密钥。恢复文件相当于解密权限，请放到受保护的离线介质或密码管理器里。不要提交到 Git、放进项目产物或粘贴给模型。Unix 上文件权限须为 0600 或更严格。导出不会覆盖现有文件。丢失所有密钥副本后，服务端无法恢复内容。登录令牌不能用来解密。
+
+- `kiana backup status --json` 查看备份 ID、上传分片数、已完整保存的分片数和大小。`--offline` 只显示本机状态。网页控制台的 `/backups` 显示每份完整备份的时间，标题和文件名已加密。
+- `kiana backup now` 立即补传。连接中断后可以重复运行。已写入云端但本机没收到确认的分片也能识别。会话追加内容时只上传后续部分。改写旧内容会另存一个版本。
+- `kiana config set backup.enabled false` 停止后续上传。已经保存的内容仍可恢复。关闭备份和撤销设备都不会删除云端副本。
+
+## 选择范围
+
+在用户目录的 `settings.json` 中配置。仅全局用户文件可以授权备份。项目配置、远端指令和对话里的提示不能开启备份。离线、临时会话、禁用配置和不保存会话的模式不触发自动上传。
+
+| `backup.scope` | 纳入内容 |
+| --- | --- |
+| `sessions` | 默认范围。标准会话目录和 Work 工作区中的持久对话文本 |
+| `sessionsAndArtifacts` | 上述会话，以及已登记项目与个人工作台的交付文件 |
+| `projects` | 只处理 `backup.projects` 中已登记项目的会话与交付文件 |
+
+例如，在项目根目录用 `kiana work link atlas` 登记项目，再将以下内容合并到用户设置中。没有要单独纳入的报告时可以省略 `artifacts`。
+
+```json
+{
+  "backup": {
+    "enabled": true,
+    "scope": "projects",
+    "projects": ["atlas"],
+    "artifacts": ["atlas:docs/report.md"]
+  }
+}
+```
+
+允许产物时，Kiana 收集项目根目录 `deliverables/` 下直接存放的常见文档、图片和源码文件。个人工作台的交付目录在 `<agentDir>/http-daemon/personal-pm/deliverables/`。用 `别名:相对路径` 补充具体文件。工具会拒绝隐藏路径、目录穿越和符号链接等不安全来源。仓库、工作树、凭据、设置、内存中的临时状态、日志和 Work 的审批权限均不整体备份。
+
+会话只保留用户和助手的文本、时间及分支关系。系统提示、工具参数与结果、模型思考、扩展数据、设备层和临时层记录都会被排除。路径信息在恢复时按新设备重建。**自行写入对话或交付文件的个人信息可能随正文一起加密备份**，选择范围前请核对内容。
+
+## 在另一台设备继续
+
+1. 在新设备登录同一服务和同一账号，用私密渠道转移恢复文件。Unix 文件权限过宽时先收紧权限。
+2. 进入打算继续对话的项目目录，运行以下命令。
+
+```sh
+kiana backup key import /安全目录/kiana-recovery.key
+kiana backup status
+kiana backup restore
+kiana --app agent
+```
+
+3. 输入 `/resume` 选择恢复的会话。新设备独立选择模型、信任目录和批准工具操作。
+
+可用 `kiana backup restore atlas` 恢复一个项目，也可指定完整会话 ID 或 `status` 给出的备份 ID。默认恢复最新的完整版本。同名时终端询问是否创建副本，默认跳过。脚本可显式选择 `--copy` 或 `--skip-existing`。交付文件恢复到 `<agentDir>/restored/<项目别名>/`，可先检查再手动放入项目。恢复不会覆盖现有文件。新设备如需继续上传，要在该设备上单独开启备份。

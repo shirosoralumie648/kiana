@@ -21,6 +21,7 @@
 
 mod agent_tui;
 pub mod app;
+mod backup;
 pub mod bun;
 pub mod cli;
 mod codex_ui;

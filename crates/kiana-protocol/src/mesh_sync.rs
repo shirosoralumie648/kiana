@@ -1,5 +1,6 @@
 //! Cloud sharing, Mesh connection frames and synchronization status contracts.
 
+pub mod backup;
 pub mod peer;
 pub mod policy;
 pub mod relay;
