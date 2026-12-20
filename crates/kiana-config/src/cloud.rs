@@ -257,7 +257,11 @@ pub fn is_hosted_model(model: &kiana_ai::Model) -> bool {
         && load_device_session()
             .ok()
             .flatten()
-            .is_some_and(|s| s.gateway_url() == model.base_url)
+            .is_some_and(|s| match model.api.as_str() {
+                "openai-completions" => s.gateway_url() == model.base_url,
+                "anthropic-messages" => s.origin == model.base_url,
+                _ => false,
+            })
 }
 
 pub fn forget_device_session() -> Result<(), String> {

@@ -42,6 +42,13 @@ impl Wizard {
             for (i, name) in self.saved.iter().enumerate() {
                 rows.push(Choice::new((6 + i).to_string(), "管理已有渠道", name));
             }
+            if self.hosted {
+                rows.push(Choice::new(
+                    rows.len().to_string(),
+                    "kiana · 云端目录",
+                    "已登录，查看托管模型",
+                ));
+            }
         }
         rows
     }

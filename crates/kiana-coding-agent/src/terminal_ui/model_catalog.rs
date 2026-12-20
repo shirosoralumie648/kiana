@@ -157,6 +157,9 @@ pub(crate) fn lookup(session: &AgentSession, id: &str) -> Result<Model, String> 
 }
 
 pub(crate) fn label(runtime: &ModelRuntime, model: &Model) -> &'static str {
+    if kiana_config::cloud::is_hosted_model(model) {
+        return "云端目录";
+    }
     let info = runtime.gateway_model_info(&model.provider, &model.id);
     match runtime.model_catalog_source(&model.provider, &model.id) {
         ModelCatalogSource::Define => "手动",
@@ -299,6 +302,14 @@ pub(crate) fn details(session: &AgentSession, id: &str) -> Result<String, String
         capability(profile.tools, fields.tools),
         capability(model.reasoning, fields.reasoning)
     );
+    if kiana_config::cloud::is_hosted_model(&model) {
+        let cost = &model.cost;
+        let _ = write!(
+            text,
+            "\n参考价格   输入 ${}   输出 ${}  ·  每百万 token",
+            cost.input, cost.output
+        );
+    }
     if model.reasoning == Some(true) {
         let levels = levels(&profile.thinking_levels);
         let _ = write!(

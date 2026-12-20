@@ -28,6 +28,22 @@ Agent 显示中文建议。按 Ctrl+O 展开错误详情，复制前检查服务
 
 Kiana 自建服务的目录更新和模型渠道的账号发现各自独立。即使未设置 `KIANA_API_BASE_URL`，已配置渠道也可以更新账号目录。使用 `--offline` 会关闭目录网络请求。
 
+### 使用账号中的托管模型
+
+如果你的账号服务提供模型，运行 `kiana login --device-code` 完成[设备登录](cloud.md)，重新打开终端，在 `/model` 里选标有「kiana · 云端目录」的模型。也可以在 `/model add` 里选「kiana · 云端目录」查看。无需在渠道文件里填写设备令牌或上游密钥。管理者尚未提供模型时列表为空。
+
+```sh
+kiana --list-models
+kiana devices usage
+kiana devices usage --json
+```
+
+进入对话后，`/model info` 可核对接口、上下文、最大输出和推理强度。`/model refresh kiana` 会带着缓存校验信息重新请求目录。退出账号后，重新打开终端时托管渠道会隐藏。自有渠道仍可单独配置和使用。
+
+**选择托管模型会把本轮请求交给账号服务和它配置的模型供应商。** 请求里可能包含对话历史、代码片段、工具调用和结果。使用前请确认你信任这个服务。登录只提供选择权，已有的默认模型不会因此自动改成托管模型。
+
+用量按账号汇总，所有设备共享每日请求限额。账号服务的 `/usage` 页面和终端显示相同的成功次数、输入和输出 token 数。上游没有返回用量时，记录该次数并标出缺失数据。遇到额度已用完的提示，可用 `/model` 切换到自有渠道。限额按 UTC 零点重置。
+
 ### 账号目录与模型详情
 
 常规会话在解析默认模型和 `--model` 前尝试读取账号目录，默认最多等 2.5 秒。直接打开 Agent 或 Work 时，五分钟内验证过的账号目录可立即复用。新增渠道、切换凭据、缓存过期或启动参数带有任务、模型或模型范围时，会重新查询相应渠道。指定单一渠道时优先查该渠道。`kiana --list-models` 会主动查询已配置的渠道，最多等 15 秒。首次显式指定渠道和本地尚无资料的模型时，也使用 15 秒的查询时限。自动发现支持 OpenAI 兼容的 Chat Completions 和 Responses、Anthropic Messages 以及 Google Generative AI。需要 OAuth、凭据命令或扩展自管的渠道沿用原本的认证和目录流程。无鉴权的本地服务要显式设置 `"auth": {"kind":"none"}`。OpenRouter 使用 [按账号偏好过滤的模型列表](https://openrouter.ai/docs/client-sdks/typescript/api-reference/models/models)。明确标注为嵌入、语音或其他非对话用途的条目不会作为新对话模型导入。

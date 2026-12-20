@@ -304,9 +304,8 @@ impl Provider for RemoteCatalogProvider {
     /// 新”的条目；若远端目录不比内置新，条目仍会被持久化，但覆盖层保持为空。
     async fn refresh_models(&self, context: RefreshModelsContext) -> Result<(), AiError> {
         let provider_id = self.inner.id().to_string();
-        let stored = context.stored.clone();
-        // 阶段 1：从持久化快照恢复覆盖层。只恢复比内置目录新的条目（`remote_models` 的
-        // 语义），并按 provider 过滤。
+        let origin = self.catalog_base_url.as_deref();
+        let stored = super::hosted::cached(&provider_id, origin, context.stored.as_ref());
         let restored = provider_models(
             &remote_models(stored.as_ref(), self.local_generated_at),
             &provider_id,
@@ -406,9 +405,9 @@ impl Provider for RemoteCatalogProvider {
         if context.signal.is_aborted() {
             return Ok(());
         }
-        // 阶段 3：构造持久化条目。`raw_models` 保存 TS 形状的原始条目，重启后可以逐字写回；
-        // 覆盖层只采用比内置目录新的模型，但**条目本身总会持久化**（测试
-        // `prefers_the_newer_of_generated_and_remote_catalogs`）。
+        if !super::hosted::current_catalog(&provider_id, origin, &catalog.models) {
+            return Err(super::hosted::invalid_catalog());
+        }
         let entry = ModelsStoreEntry {
             models: catalog.models,
             raw_models: Some(catalog.raw_models),

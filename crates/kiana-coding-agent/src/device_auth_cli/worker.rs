@@ -92,7 +92,7 @@ async fn run_online(output: &Output, name: Option<String>) -> Result<(), &'stati
 
 const USAGE: &str = "Usage: kiana auth device-code [--ephemeral] [--offline]
        kiana login --device-code [--name <设备名>] [--ephemeral]
-       kiana devices list [--json] | revoke <ID> | logout [--local]
+       kiana devices list [--json] | usage [--json] | revoke <ID> | logout [--local]
 
 login 登记本机并保存私有凭据。auth device-code 或 --ephemeral 只做临时配对。
 SSH 环境可在另一台设备的浏览器确认验证码。可用 KIANA_API_BASE_URL 指定自托管地址。";
@@ -175,6 +175,23 @@ async fn device_command(args: &[String], temporary: bool) -> Result<String, Stri
     }
     let device = load_device_session()?.ok_or("请先运行 kiana login --device-code")?;
     match args.as_slice() {
+        ["usage"] | ["usage", "--json"] => {
+            let request = device.request(reqwest::Method::GET, "/api/usage")?;
+            let usage = kiana_config::cloud::account_request(request).await?;
+            if args.len() == 2 {
+                return Ok(stringify(&usage));
+            }
+            let day = &usage["today"];
+            Ok(format!(
+                "Kiana 今日用量（UTC）  已用 {} / {} 次   成功 {} 次   输入 {} token   输出 {} token   缺用量 {} 次",
+                day["requests"],
+                usage["limit"],
+                day["succeeded"],
+                day["inputTokens"],
+                day["outputTokens"],
+                day["unmetered"]
+            ))
+        }
         ["revoke", id] => {
             device.revoke(id).await?;
             Ok(format!("已吊销设备 {id}"))

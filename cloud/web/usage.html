@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>托管模型用量 · Kiana</title>
+  <link rel="stylesheet" href="/account.css">
+  <script type="module" src="/usage.js"></script>
+</head>
+<body class="pair-page">
+  <main class="sheet usage-sheet">
+    <a class="brand" href="/">Kiana</a>
+    <h1>托管模型用量</h1>
+    <p id="status" role="status">正在读取今天的记录…</p>
+    <a class="button primary" href="/api/auth/github" id="login" hidden>登录 Kiana</a>
+    <section id="stats" hidden>
+      <h2>今日请求数</h2>
+      <p class="counter"><strong id="requests"></strong> / <span id="limit"></span> 次</p>
+      <progress id="bar" aria-label="今天已使用的请求额度"></progress>
+      <dl>
+        <div><dt>成功请求</dt><dd id="succeeded"></dd></div>
+        <div><dt>输入 token</dt><dd id="input"></dd></div>
+        <div><dt>输出 token</dt><dd id="output"></dd></div>
+      </dl>
+      <p id="incomplete" class="warning" hidden></p>
+      <p>请求转交给后端时计入额度。这里仅统计托管模型。自有渠道的请求可在终端通过 /usage 查看。</p>
+    </section>
+    <button id="refresh" type="button">刷新用量</button>
+  </main>
+</body>
+</html>

@@ -79,8 +79,11 @@ impl ModelRuntime {
             .and_then(|models| models.get(&model.id));
         let gateway = self.gateway_model_info(&model.provider, &model.id);
         let declared = gateway.as_ref().and_then(|g| g.declared.as_ref());
+        let hosted = crate::cloud::is_hosted_model(model);
         let source = |configured: bool, remote: bool, known: bool| {
-            if configured {
+            if hosted && known {
+                FieldSource::Gateway
+            } else if configured {
                 FieldSource::Configured
             } else if remote {
                 FieldSource::Gateway

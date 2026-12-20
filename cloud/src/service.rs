@@ -3,6 +3,7 @@
 mod auth;
 mod db;
 mod devices;
+mod gateway;
 mod http;
 mod pairing;
 mod relay;
@@ -13,11 +14,11 @@ use serde_json::json;
 use worker::{Context, Env, Method, Request, Response, event};
 
 #[event(fetch)]
-pub async fn fetch(mut request: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
-    finish(router(&mut request, &env).await)
+pub async fn fetch(mut request: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+    finish(router(&mut request, &env, &ctx).await)
 }
 
-async fn router(req: &mut Request, env: &Env) -> Api {
+async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     let origin = public_origin(req, env)?;
     let db = env.d1("DB")?;
     let method = req.method();
@@ -33,11 +34,39 @@ async fn router(req: &mut Request, env: &Env) -> Api {
         (Method::Post, "/v1/telemetry/product") => return telemetry::collect(req, &db).await,
         _ => {}
     }
+    if method == Method::Get
+        && let Some(provider) = path.strip_prefix("/api/models/providers/")
+    {
+        return gateway::list(req, env, &origin, provider);
+    }
     let user = auth::identify(req, &db, &origin).await?;
     if user.persistent != 1 && path != "/api/auth/status" {
         return Err(DENIED);
     }
     match (method, path.as_str()) {
+        (Method::Get, "/api/usage") => gateway::usage(&db, env, &user.account_id).await,
+        (Method::Post, "/v1/chat/completions") => {
+            gateway::infer(
+                req,
+                env,
+                ctx,
+                &user.account_id,
+                &origin,
+                crate::catalog::OPENAI,
+            )
+            .await
+        }
+        (Method::Post, "/v1/messages") => {
+            gateway::infer(
+                req,
+                env,
+                ctx,
+                &user.account_id,
+                &origin,
+                crate::catalog::MESSAGES,
+            )
+            .await
+        }
         (Method::Get, "/api/auth/status") => json(json!({
             "accountId":user.account_id,"deviceId":user.device_id,"expiresAt":user.expires_at
         })),

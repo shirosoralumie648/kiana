@@ -157,6 +157,14 @@ impl ModelRuntime {
     }
 
     pub fn model_catalog_source(&self, provider_id: &str, model_id: &str) -> ModelCatalogSource {
+        if provider_id == crate::cloud::CLOUD_PROVIDER
+            && self
+                .get_model(provider_id, model_id)
+                .as_ref()
+                .is_some_and(crate::cloud::is_hosted_model)
+        {
+            return ModelCatalogSource::Discovered;
+        }
         if let Some(source) =
             lock(&self.inner.config).configured_model_source(provider_id, model_id)
         {
@@ -370,6 +378,13 @@ impl ModelRuntime {
         let state = &self.inner.gateway_catalogs;
         let _requests = state.requests.lock().await;
         let mut ids = providers.map_or_else(|| self.provider_ids(), <[String]>::to_vec);
+        // Kiana uses its public metadata route, never an account /models
+        // probe carrying provider credentials.
+        let hosted = ids.iter().any(|id| id == crate::cloud::CLOUD_PROVIDER)
+            && lock(&self.inner.builtins).contains_key(crate::cloud::CLOUD_PROVIDER);
+        if hosted {
+            ids.retain(|id| id != crate::cloud::CLOUD_PROVIDER);
+        }
         ids.retain(|id| {
             (force
                 || lock(&state.retry_at)
@@ -377,7 +392,7 @@ impl ModelRuntime {
                     .is_none_or(|t| *t <= Instant::now()))
                 && self.auto_discovery_enabled(id)
         });
-        stream::iter(ids)
+        let regular = stream::iter(ids)
             .map(|provider| async move {
                 let (count, cached, warning) = match self.discover_locked(&provider).await {
                     Ok(data) => (
@@ -395,7 +410,48 @@ impl ModelRuntime {
                 }
             })
             .buffered(4)
-            .collect()
-            .await
+            .collect::<Vec<_>>();
+        let cloud = async {
+            if hosted {
+                Some(self.refresh_hosted(force).await)
+            } else {
+                None
+            }
+        };
+        let (mut reports, hosted) = tokio::join!(regular, cloud);
+        reports.extend(hosted);
+        reports
+    }
+
+    async fn refresh_hosted(&self, force: bool) -> CatalogRefresh {
+        let id = crate::cloud::CLOUD_PROVIDER;
+        let result = self
+            .inner
+            .models
+            .refresh(kiana_ai::models::ModelsRefreshOptions {
+                providers: Some(vec![id.to_owned()]),
+                allow_network: Some(true),
+                force: Some(force),
+                ..Default::default()
+            })
+            .await;
+        self.update_model_snapshot();
+        let auth = self
+            .refresh_provider_availability(id, &AbortScope::new())
+            .await;
+        let failed = result.as_ref().is_err()
+            || result.is_ok_and(|r| r.errors.contains_key(id))
+            || auth.is_err();
+        let count = self
+            .get_available_snapshot()
+            .iter()
+            .filter(|m| m.provider == id)
+            .count();
+        CatalogRefresh {
+            provider: id.to_owned(),
+            count,
+            cached: failed && count > 0,
+            warning: failed.then(|| "无法更新 Kiana 云端目录，请检查账号和连接。".into()),
+        }
     }
 }

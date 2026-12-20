@@ -24,6 +24,7 @@ enum Page {
 pub(super) struct Wizard {
     directory: PathBuf,
     saved: Vec<String>,
+    hosted: bool,
     original: Value,
     previous: Option<String>,
     checked: Option<(String, String, String, bool)>,
@@ -56,6 +57,8 @@ impl Wizard {
         Ok(Self {
             directory,
             saved,
+            hosted: session.model_runtime().get_provider("kiana").is_some()
+                && kiana_config::cloud::has_device_session(),
             original: json!({}),
             previous: None,
             checked: None,
@@ -93,7 +96,7 @@ impl Wizard {
                 if self.previous.is_some() {
                     8
                 } else {
-                    6 + self.saved.len()
+                    6 + self.saved.len() + usize::from(self.hosted)
                 }
             }
             Page::Models => self.models.len(),
@@ -314,6 +317,18 @@ impl Ui {
         let Some(mut wizard) = self.upstream.take() else {
             return;
         };
+        if wizard.page == Page::Connect
+            && wizard.previous.is_none()
+            && wizard.hosted
+            && wizard.focus == 6 + wizard.saved.len()
+            && matches_key(key, "enter")
+            && wizard.job.is_none()
+        {
+            if let Err(reason) = self.model("refresh kiana").await {
+                self.notice = reason
+            }
+            return;
+        }
         match wizard.handle(self, key).await {
             Ok(true) => return,
             Ok(false) => {}

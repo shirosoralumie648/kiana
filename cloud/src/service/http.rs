@@ -113,6 +113,11 @@ pub fn json(body: Value) -> Api {
 pub fn finish(result: Api) -> worker::Result<Response> {
     let mut response = match result {
         Ok(r) => r,
+        Err(Fault(429,"kiana_daily_limit"))=>{
+            json(json!({"error":{"type":"insufficient_quota","code":"kiana_daily_limit",
+                "message":"Kiana 托管模型今日请求额度已用完，请稍后再试或用 /model 改用自己的上游。"}}))
+                .map_err(|_|worker::Error::RustError("response failure".into()))?.with_status(429)
+        }
         Err(Fault(status, code)) => {
             let mut r = json(json!({"error":code}))
                 .map_err(|_| worker::Error::RustError("response failure".into()))?

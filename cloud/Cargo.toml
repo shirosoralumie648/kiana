@@ -40,3 +40,9 @@ opt-level = "s"
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
+
+[build-dependencies]
+kiana-json = { path = "../crates/kiana-json" }
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+sha2 = "=0.11.1"

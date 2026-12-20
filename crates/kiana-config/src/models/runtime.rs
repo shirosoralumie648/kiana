@@ -836,6 +836,12 @@ impl ModelRuntime {
                 }
                 with_remote_catalog(provider, catalog_base_url.as_deref(), generated_at)
             })
+            .chain(
+                models_path
+                    .is_some()
+                    .then(super::hosted::provider)
+                    .flatten(),
+            )
             .collect();
 
         let runtime = Self::new(
@@ -1034,6 +1040,11 @@ impl ModelRuntime {
 
     /// Compose model overlays, falling back to the base provider when composition fails.
     fn compose_provider(&self, provider_id: &str) -> Option<Arc<dyn Provider>> {
+        if provider_id == crate::cloud::CLOUD_PROVIDER
+            && let Some(cloud) = lock(&self.inner.builtins).get(provider_id).cloned()
+        {
+            return Some(cloud);
+        }
         let native = lock(&self.inner.native_extension_providers)
             .get(provider_id)
             .cloned();

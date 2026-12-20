@@ -23,6 +23,36 @@ GITHUB_CLIENT_SECRET=本地应用的客户端密钥
 
 在另一终端设置 `KIANA_API_BASE_URL=http://127.0.0.1:8787`，运行 `kiana login --device-code`。对照 [账号与设备](../docs/wiki/user/cloud.md) 确认登录。终端凭据与此源绑定。若要保留自托管数据，请备份 Wrangler 的本机存储目录。
 
+## 托管模型
+
+公开目录 `GET /api/models/providers/{provider}` 支持 `?types=chat,image,classifier`。除 `kiana` 外，构建时从 `crates/kiana-ai/data/.manifest.json` 校验并导入渠道参考资料，剔除请求头，用生成时间和 ETag 控制更新。旧客户端可以获取新版资料。渠道账号能用哪些型号仍由用户自己的上游决定。
+
+默认不提供托管模型。管理员在 Worker 的 `MODEL_CATALOG` 字符串变量中配置 JSON 数组，用独立的 Secret 绑定保存真正的上游密钥。示例地址和数值仅用于说明配置格式。按上游实际模型 ID、价格和可用能力填写。
+
+```json
+[
+  {
+    "id": "example-chat",
+    "name": "Example Chat",
+    "api": "openai-completions",
+    "endpoint": "https://provider.example/v1/chat/completions",
+    "secret": "MODEL_KEY_CHAT",
+    "contextWindow": 65536,
+    "maxTokens": 4096,
+    "cost": { "input": 1, "output": 3 },
+    "thinkingLevelMap": { "off": null, "low": "low", "high": "high" }
+  }
+]
+```
+
+- `endpoint` 是完整的 POST 地址。生产环境只接受 HTTPS。开发时，本机 Worker 也接受回环 HTTP 测试地址。接口可选 `openai-completions` 或 `anthropic-messages`。客户端分别请求 `/v1/chat/completions`、`/v1/messages`。模型 ID 原样传给后端，不跨协议翻译。
+- 密钥变量名必须以 `MODEL_KEY_` 开头。用 `npx wrangler secret put MODEL_KEY_CHAT` 保存，开发时可写入忽略提交的 `.dev.vars`。客户端的凭据只用于账号鉴权。网关自行构造上游认证头，拒绝重定向。
+- `cost` 为每百万 token 美元参考价，可补充 `cacheRead`、`cacheWrite`。支持图片时设 `images` 为 true。公开的 `GET /api/models/providers/kiana` 包含 ID、显示名和这些元数据，支持 ETag。后端地址、密钥绑定名和密钥不在此目录内。
+- `MODEL_REQUESTS_PER_DAY` 为每个账号允许的每日请求数，默认 100，可设 0 暂停服务。D1 采用条件写入，开始转发即计入请求次数，失败或断开仍计一次。每日按 UTC 重置。D1 记录账号、模型、时间、状态和上游返回的 token 数，不存储请求或回答正文。正常使用期间清理超过 31 天的用量记录。
+- 登录后访问 `/usage` 或调用 `GET /api/usage`。接口返回总次数、成功次数、token 和上游未报告用量的次数。限额按请求数量计算。建议同时设置供应商侧预算。
+
+网关处理流式用量时读取 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/) 的 usage 和 [Anthropic Messages](https://platform.claude.com/docs/en/build-with-claude/streaming) 的累计用量事件。使用 [Workers 的 waitUntil](https://developers.cloudflare.com/workers/runtime-apis/context/) 结算，不等待结算完成就可以显示回答。
+
 ## 无账号验收
 
 ```sh

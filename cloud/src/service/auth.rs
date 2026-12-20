@@ -31,8 +31,18 @@ impl Principal {
 }
 
 pub async fn identify(req: &Request, db: &D1Database, origin: &str) -> Api<Principal> {
-    if let Some(raw) = req.headers().get("Authorization")? {
-        let token = raw.strip_prefix("Bearer ").ok_or(UNAUTHORIZED)?;
+    let key = if req.method() == Method::Post && req.path() == "/v1/messages" {
+        req.headers().get("x-api-key")?
+    } else {
+        None
+    };
+    let auth = req.headers().get("Authorization")?;
+    let token = match (auth.as_deref(), key.as_deref()) {
+        (Some(_), Some(_)) => return Err(UNAUTHORIZED),
+        (Some(raw), None) => Some(raw.strip_prefix("Bearer ").ok_or(UNAUTHORIZED)?),
+        (None, key) => key,
+    };
+    if let Some(token) = token {
         if token.len() != 5 + 36 + 1 + 43 || !token.starts_with("kds1.") {
             return Err(UNAUTHORIZED);
         }

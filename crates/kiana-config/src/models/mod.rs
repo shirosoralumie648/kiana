@@ -35,6 +35,7 @@
 pub mod catalog_http;
 pub mod composer;
 pub mod config_file;
+mod hosted;
 pub mod registry;
 pub mod remote_catalog;
 pub mod resolver;

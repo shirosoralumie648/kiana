@@ -27,5 +27,12 @@ test('phone pairs only after explicit review and cannot approve twice',
   assert.equal((await poll()).status,200);
   assert.equal((await poll()).status,410);
   assert.ok(!(await p.content()).includes(device_code));
+  await p.goto(cloud.origin+'/usage');
+  await p.locator('#stats').waitFor({state:'visible'});
+  assert.equal(await p.locator('#requests').textContent(),'0');
+  assert.equal(await p.locator('#limit').textContent(),'100');
+  await p.locator('#refresh').tap();
+  await p.locator('#stats').waitFor({state:'visible'});
+  assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   assert.deepEqual(errors,[]);
 });
