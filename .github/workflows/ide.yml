@@ -9,7 +9,10 @@ permissions:
 jobs:
   linux:
     # Use the same glibc baseline as the Linux CLI release.
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        os: [ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
@@ -35,7 +38,8 @@ jobs:
           workspaces: |
             . -> target
             ide/native -> target
-          shared-key: kiana-ide-linux
+          # C objects built on newer runners can require newer glibc symbols.
+          shared-key: kiana-ide-${{ matrix.os }}
       - name: Install Linux runtime and test libraries
         run: |
           sudo apt-get update -qq
