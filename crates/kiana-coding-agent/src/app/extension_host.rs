@@ -213,6 +213,14 @@ impl ResourceLoader for HostedResources {
         self.inner.get_extensions()
     }
 
+    fn skill_inventory(&self) -> Vec<kiana_resources::package::ResolvedResource> {
+        self.inner.skill_inventory()
+    }
+
+    fn refresh_skills(&self) -> LocalBoxFuture<'_, Result<(), ResourceLoaderError>> {
+        self.inner.refresh_skills()
+    }
+
     fn get_skills(&self) -> SkillsResult {
         self.inner.get_skills()
     }

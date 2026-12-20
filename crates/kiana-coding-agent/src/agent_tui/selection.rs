@@ -55,12 +55,8 @@ impl Ui {
             }
             Picker::Sessions | Picker::Fork | Picker::Panel(_) => {}
             Picker::Files => items = std::mem::take(&mut self.files.choices),
-            Picker::Skills => items.extend(
-                self.resources
-                    .iter()
-                    .filter(|r| r.id.starts_with("skill:"))
-                    .cloned(),
-            ),
+            Picker::Skills => items = self.skill_rows(),
+            Picker::Resources => items = self.manager.rows(),
             Picker::History => {
                 for (i, text) in self.history.iter().enumerate().rev() {
                     items.push(Choice::new(i.to_string(), text, ""));
@@ -137,7 +133,10 @@ impl Ui {
     }
 
     pub(super) fn choices(&self) -> std::borrow::Cow<'_, [Choice]> {
-        if self.query.text.trim().is_empty() || self.picker == Some(Picker::Panel(Panel::Key)) {
+        if self.query.text.trim().is_empty()
+            || self.picker == Some(Picker::Panel(Panel::Key))
+            || self.picker == Some(Picker::Resources) && self.manager.form()
+        {
             std::borrow::Cow::Borrowed(&self.picker_rows)
         } else {
             std::borrow::Cow::Owned(menu::filter(self.picker_rows.clone(), &self.query.text))
@@ -147,8 +146,9 @@ impl Ui {
     fn insert_choice(&mut self, kind: Picker, choice: Option<&Choice>) -> Result<(), String> {
         let entry = choice.ok_or("没有匹配项。按 Esc 返回。")?;
         if kind == Picker::Skills {
+            let name = self.selected_skill(entry)?.name.clone();
             self.pick(Picker::Actions);
-            self.query = Editor::new(format!("{} ", entry.id));
+            self.query = Editor::new(format!("skill:{name} "));
         } else if let Ok(i) = entry.id.parse::<usize>()
             && let Some(text) = self.history.get(i).cloned()
         {
@@ -162,6 +162,9 @@ impl Ui {
     pub(super) async fn picker_key(&mut self, rpc: &mut Rpc, key: &str) -> Result<(), String> {
         let is = |s| matches_key(key, s);
         let kind = self.picker.unwrap();
+        if matches!(kind, Picker::Skills | Picker::Resources) && self.resource_key(kind, key)? {
+            return Ok(());
+        }
         if kind == Picker::Panel(Panel::Key) {
             return self.key_input(key);
         }
@@ -250,6 +253,7 @@ impl Ui {
                     format!("/{id}")
                 }
                 Picker::Skills
+                | Picker::Resources
                 | Picker::History
                 | Picker::Files
                 | Picker::Sessions

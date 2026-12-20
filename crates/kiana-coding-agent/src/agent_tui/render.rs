@@ -145,7 +145,13 @@ impl Ui {
         let (tone, label) = self.permission();
         let mut items = vec![t.ink(tone, label)];
         let mut actions = vec!["/permissions"];
-        if w >= 66
+        if self.manager.failures > 0 {
+            items.insert(
+                0,
+                t.ink(Peach, &format!("MCP {} 个失败", self.manager.failures)),
+            );
+            actions.insert(0, "/mcp");
+        } else if w >= 66
             && let Some(p) = *self
                 .context_percent
                 .get_or_init(|| self.session.get_context_usage().and_then(|u| u.percent))
@@ -222,6 +228,9 @@ impl Ui {
         if let Some(picker) = self.picker {
             let keys = match picker {
                 _ if w < 21 => "Enter  Esc",
+                Picker::Resources if self.manager.form() => "Enter 下一步   Esc 取消",
+                Picker::Resources => "↑↓ 选择   Enter 确认   Esc 返回",
+                Picker::Skills => "Ctrl+T 开关   Ctrl+O 位置   Enter 选择   Esc 返回",
                 Picker::Permissions if w >= 49 => "↑↓ 选择   Tab 保存范围   Enter 确认   Esc 返回",
                 Picker::Models if !self.work => self.model_hint(w),
                 Picker::Permissions => "↑↓ 选择  Enter 确认",
@@ -260,6 +269,9 @@ impl Ui {
         let t = self.theme;
         let (editor, prompt, placeholder) = match self.picker {
             Some(Picker::Panel(super::Panel::Key)) => (&self.query, "›", "粘贴密钥，Enter 保存"),
+            Some(Picker::Resources) if self.manager.form() => {
+                (&self.query, "›", self.manager.title())
+            }
             Some(Picker::Actions) => (&self.query, "/", "搜索命令或直接输入命令和参数"),
             Some(_) => (&self.query, "›", "输入关键词筛选"),
             None => (
@@ -412,7 +424,14 @@ impl Ui {
                     picker,
                     w,
                     rows.saturating_sub(lines.len() + input.lines.len() + before.len() + 2)
-                        .min(if picker == Picker::Files { 30 } else { 9 }),
+                        .min(
+                            if matches!(picker, Picker::Files | Picker::Resources | Picker::Skills)
+                            {
+                                30
+                            } else {
+                                9
+                            },
+                        ),
                     &mut menu_hits,
                     before.len(),
                 ),

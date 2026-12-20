@@ -3,7 +3,6 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-#[cfg(feature = "tui")]
 use std::sync::Mutex;
 
 use kiana_ext_api::types::ExtensionCommandContextApi;
@@ -26,8 +25,7 @@ use super::tool_registration::ensure_discovery_active;
 use super::{LocalOnly, McpExtensionOptions, SharedState, lock};
 
 /// TUI 登录页的请求。
-#[cfg(feature = "tui")]
-enum RedirectRequest {
+pub enum RedirectRequest {
     Redirect {
         url: String,
         signal: CancellationToken,
@@ -35,15 +33,13 @@ enum RedirectRequest {
     },
 }
 
-/// 通过 [`McpManagerView`] 展示授权 URL 并等待粘贴的登录 prompt。
-#[cfg(feature = "tui")]
+/// 交互入口共用的回调通道，不经模型或聊天历史。
 struct ChannelSignInPrompt {
     sender: mpsc::UnboundedSender<RedirectRequest>,
     authorization_url: Mutex<String>,
     open_url: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
-#[cfg(feature = "tui")]
 #[async_trait::async_trait]
 impl McpSignInPrompt for ChannelSignInPrompt {
     fn show_authorization_url(&self, url: &Url) {
@@ -67,6 +63,21 @@ impl McpSignInPrompt for ChannelSignInPrompt {
             .ok()?;
         receiver.await.ok().flatten()
     }
+}
+
+pub(super) fn redirect_prompt(
+    options: &McpExtensionOptions,
+    sender: mpsc::UnboundedSender<RedirectRequest>,
+) -> Arc<dyn McpSignInPrompt> {
+    let open_url = options
+        .open_url
+        .clone()
+        .unwrap_or_else(|| Arc::new(kiana_core::clipboard::open_browser));
+    Arc::new(ChannelSignInPrompt {
+        sender,
+        authorization_url: Mutex::new(String::new()),
+        open_url,
+    })
 }
 
 /// TUI 登录：管理器视图的登录页。TS: `signInWithUi`。
@@ -109,15 +120,7 @@ pub(super) async fn sign_in_with_ui(
             }
         });
     }
-    let open_url = options
-        .open_url
-        .clone()
-        .unwrap_or_else(|| Arc::new(kiana_core::clipboard::open_browser));
-    let prompt: Arc<dyn McpSignInPrompt> = Arc::new(ChannelSignInPrompt {
-        sender,
-        authorization_url: Mutex::new(String::new()),
-        open_url,
-    });
+    let prompt = redirect_prompt(options, sender);
     sign_in(local, state, name, prompt, Some(cancel)).await
 }
 

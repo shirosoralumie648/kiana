@@ -117,6 +117,7 @@ fn server(name: &str, config: Value, connection: Option<Arc<McpServerConnection>
     McpServer {
         entry: entry(name, config),
         project_approval: None,
+        paused: false,
         blocked_by: None,
         connection,
         registered_config: None,
@@ -597,6 +598,7 @@ fn test_local() -> (Rc<LocalOnly>, Arc<dyn ExtensionApi>) {
     let (sender, _receiver) = mpsc::unbounded_channel();
     let api: Arc<dyn ExtensionApi> = Arc::new(FakeExtensionApi::new());
     let local = Rc::new(LocalOnly {
+        panel: RefCell::default(),
         announced_instructions: RefCell::default(),
         token: 0,
         kiana: Arc::downgrade(&api),

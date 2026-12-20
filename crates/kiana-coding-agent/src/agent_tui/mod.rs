@@ -18,6 +18,7 @@ mod plan;
 mod pointer;
 mod progress;
 mod render;
+mod resources;
 mod rewind;
 mod selection;
 mod sessions;
@@ -55,6 +56,7 @@ enum Picker {
     Permissions,
     Effort,
     Skills,
+    Resources,
     History,
     Files,
     Sessions,
@@ -96,6 +98,7 @@ struct Ui {
     selection: settings::Selection,
     catalog: model_catalog::Refresh,
     resources: Vec<Choice>,
+    manager: resources::Manager,
     files: files::FileMenu,
     references: Vec<files::Reference>,
     paths: paths::Paths,
@@ -131,6 +134,7 @@ impl Ui {
             work: opts.work,
             local_project: opts.local_project,
             init: None,
+            manager: Default::default(),
             upstream: None,
             diff: None,
             theme: Theme::detect(),
@@ -413,6 +417,7 @@ impl Ui {
         dirty |= self.poll_catalog().await;
         dirty |= self.poll_login().await;
         dirty |= self.poll_sessions().await;
+        dirty |= self.poll_resources(rpc).await;
         dirty |= self.poll_paths().await;
         dirty |= self.poll_preview().await;
         if let Some(wizard) = &mut self.upstream {

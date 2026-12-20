@@ -147,7 +147,7 @@ pub async fn run_project_approvals(
     Ok(())
 }
 
-fn write_project_approval(
+pub(super) fn write_project_approval(
     path: &Path,
     server: &str,
     choice: ProjectApprovalChoice,

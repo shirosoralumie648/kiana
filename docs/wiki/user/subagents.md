@@ -399,7 +399,7 @@ Work 是宿主 opt-in 的结构化委派协议（[早期 Work 编排记录](../d
 | --- | --- | --- |
 | 在 TUI/CLI 里模型没有 `task` 工具 | `task` 是 opt-in，默认工具集不包含它 | 启动时加 `--tools +task`，或在 `defaultTools` 中加入 `task`；没有独立的子代理 CLI 子命令 |
 | `kiana --agents ...` 没有加载子代理 | Kiana 核心不解析 `--agents`；只有 `AgentDefinitionLoader::add_flag_json` 这个库入口 | 改用 Markdown 定义文件，或由宿主调用库 API；不要依赖 `--agents` |
-| 定义文件没有被加载 | 加载器只在宿主调用 `load()`/`spawn_named_subagent` 时读取。未受信时跳过 `<cwd>/.kiana/agents` | 检查定义文件路径及 `AgentDefinitionLoadReport::errors`。项目未受信时用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定。进入 交互会话后没有 `/trust` 命令 |
+| 定义文件没有被加载 | 加载器只在宿主调用 `load()`/`spawn_named_subagent` 时读取。未受信时跳过 `<cwd>/.kiana/agents` | 检查定义文件路径及 `AgentDefinitionLoadReport::errors`。项目未受信时用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定。在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源 |
 | 定义文件报 unknown frontmatter field | 解析器只接受上表字段，且大小写敏感 | 删除或改正字段名；多行 `|`/`>` 也要改成单行/行内写法 |
 | `spawn_named_subagent` 报 unknown subagent | 名字不存在或来源目录没有加载 | 错误信息会列出可用名字；内置 `general-purpose`/`explore`/`plan`/`reviewer` 始终可用 |
 | 子代理没有工具或工具比预期少 | 有效工具 = 父工具表 ∩ `tools` − `disallowedTools`；`tools: []` 是空集 | 检查父会话的 `--tools`/`--exclude-tools`、exposure 和子代理定义 |

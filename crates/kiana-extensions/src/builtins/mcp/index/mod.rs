@@ -38,6 +38,7 @@ mod login_ui;
 mod manager;
 #[cfg(feature = "tui")]
 mod manager_menu;
+pub mod panel;
 mod prompt_updates;
 mod prompts;
 mod resource_registration;
@@ -171,6 +172,7 @@ pub struct McpServerConnectionInfo {
 struct McpServer {
     entry: McpServerEntry,
     project_approval: Option<ProjectApprovalStatus>,
+    paused: bool,
     blocked_by: Option<String>,
     connection: Option<Arc<McpServerConnection>>,
     /// 扩展注册的服务器：注册时的配置 JSON，用于检测重新注册。
@@ -190,6 +192,7 @@ struct McpServer {
 impl McpServer {
     fn new(entry: McpServerEntry) -> Self {
         McpServer {
+            paused: false,
             project_approval: (entry.scope == Some(McpServerScope::Project))
                 .then_some(ProjectApprovalStatus::GovernanceUnavailable),
             entry,
@@ -216,7 +219,8 @@ impl McpServer {
     }
 
     fn is_available(&self) -> bool {
-        self.blocked_by.is_none()
+        !self.paused
+            && self.blocked_by.is_none()
             && matches!(
                 self.project_approval,
                 None | Some(ProjectApprovalStatus::Approved)
@@ -370,6 +374,7 @@ enum ConnectionEvent {
 ///
 /// `kiana` 是 `!Send`；监听器、pending 与后台动作都是 Promise 的本地等价物。
 struct LocalOnly {
+    panel: RefCell<Option<panel::Binding>>,
     announced_instructions: RefCell<HashMap<String, String>>,
     /// 线程本地表里的标识（[`show_mcp_manager`] 的 `Send` 闭包用它取回本值）。
     token: u64,

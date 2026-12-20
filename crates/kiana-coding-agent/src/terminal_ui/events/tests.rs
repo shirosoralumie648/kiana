@@ -97,6 +97,28 @@ fn network_decision_is_bound_to_the_complete_live_call() {
 }
 
 #[test]
+fn mcp_decision_requires_exact_server_tool_and_arguments_once() {
+    let mut events = running();
+    let mut request = json!({"type":"extension_ui_request","method":"permission_card",
+        "id":"m","toolName":"mcp__issue__write","args":{"id":3}});
+    let start = json!({"type":"tool_execution_start","toolCallId":"s",
+        "toolName":"mcp__issue__write","args":{"id":4}});
+    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    events.event(&start);
+    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    request["args"] = start["args"].clone();
+    request["toolName"] = json!("mcp__Issue__write");
+    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    request["toolName"] = start["toolName"].clone();
+    let packet = events.event(&request);
+    assert_eq!(packet[0]["method"], "item/mcp/requestApproval");
+    assert_eq!(packet[0]["params"]["arguments"]["id"], 4);
+    let answer = json!({"id":"m","result":{"decision":"accept"}});
+    assert_eq!(events.answer(&answer).unwrap()["value"], "Allow once");
+    assert!(events.answer(&answer).is_none());
+}
+
+#[test]
 fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
     let mut events = running();
     let start = events.event(&json!({

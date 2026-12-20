@@ -47,6 +47,7 @@ use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME};
 pub mod approval;
 pub mod cli;
 pub mod config;
+mod diagnostic;
 pub mod filter;
 pub mod index;
 pub mod log;

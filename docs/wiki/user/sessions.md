@@ -535,7 +535,7 @@ JSONL 导出会写一个新的 header（`version: 3`，不带 `parentSession`）
 | `radius` | 只用 Radius；认证缺失时不回退。错误文本可能仍包含旧的 `/login radius` 引导 |
 | `gist` | 直接用 GitHub gist |
 
-- Radius 通常需要先运行 `kiana auth login --provider radius`（或配置 `RADIUS_API_KEY`）。当前交互会话没有 `/login` 凭据入口。成功时显示响应里的
+- Radius 通常需要先运行 `kiana auth login --provider radius`（或配置 `RADIUS_API_KEY`）。也可在 Agent 中运行 `/login radius`。成功时显示响应里的
   `canonical_url`。
 - gist 需要系统安装 `gh` 并已 `gh auth login`；否则报
   `GitHub CLI is not logged in. Run 'gh auth login' first.`。

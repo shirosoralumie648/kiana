@@ -7,6 +7,19 @@ use kiana_resources::loader::ResourceExtensionPaths;
 use provider_config::build_extension_resource_paths;
 
 impl AgentSession {
+    /// Keep the live tool catalog and paused MCP connections intact while
+    /// replacing skill commands and the model-facing skill list.
+    pub async fn refresh_skills(&self) -> Result<(), String> {
+        self.loader()
+            .refresh_skills()
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self
+            .core
+            .rebuild_system_prompt(&self.core.get_active_tool_names());
+        Ok(())
+    }
+
     // -- 扩展绑定 -----------------------------------------------------------
 
     /// 执行 `SessionStart` hooks（best-effort）。`additionalContext` 暂存到下一次

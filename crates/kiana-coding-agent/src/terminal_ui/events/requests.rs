@@ -59,6 +59,10 @@ impl Events {
                     json!({"itemId":id,"startedAtMs":now_ms(),"tool":name,"arguments":args,"reason":reason}),
                 )
             }
+            "dynamicToolCall" if kiana_core::mcp_servers::is_mcp_tool_name(name) && tool.name==name && args.is_object() => {
+                self.notification("item/mcp/requestApproval",
+                    json!({"itemId":id,"startedAtMs":now_ms(),"tool":name,"arguments":args,"reason":reason}))
+            }
             "fileChange" => self.notification(
                 "item/fileChange/requestApproval",
                 json!({

@@ -759,7 +759,7 @@ print("exit", proc.wait())
   Warning: This project is not trusted. Project resources (including .kiana settings, agents, hooks, MCP servers, and instruction files) are ignored. Use --approve to trust it for this run, or /trust in interactive mode to save a decision.
   ```
 
-  这是 CLI 当前输出的原始告警文本。会话里没有 `/trust` 命令。无头模式可以用 `--approve` 信任本次运行。普通交互启动可用项目信任选择器保存决定。
+  这是 CLI 当前输出的原始告警文本。在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源。无头模式可以用 `--approve` 信任本次运行。普通交互启动可用项目信任选择器保存决定。
 
 - `--approve` **信任项目**，`--no-approve` **强制忽略项目资源**。两者只影响本次运行，都不写 `trust.json`。
 - **未受信时忽略项目资源**，包括项目 `.kiana` 设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md`，以及项目目录和祖先目录的指令文件。

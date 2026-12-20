@@ -97,6 +97,7 @@ impl Ui {
             Picker::Permissions => "权限",
             Picker::Effort => "推理强度",
             Picker::Skills => "当前会话技能",
+            Picker::Resources => self.manager.title(),
             Picker::History => "输入历史",
             Picker::Files => "项目文件",
             Picker::Sessions => "本项目会话",
@@ -108,6 +109,9 @@ impl Ui {
             items.len()
         );
         let mut lines = vec![];
+        if cap > 1 && matches!(kind, Picker::Resources | Picker::Skills) {
+            return self.resource_lines(&title, w, cap, hits, y);
+        }
         if cap > 1 {
             if kind == Picker::Models {
                 for (hint, key) in [("Ctrl+R 刷新", "\x12"), ("Ctrl+O 详情", "\x0f")] {

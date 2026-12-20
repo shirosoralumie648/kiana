@@ -124,6 +124,7 @@ fn registered_servers(
                 override_: None,
             },
             project_approval: None,
+            paused: false,
             blocked_by: None,
             connection: None,
             registered_config: Some(registered_config),

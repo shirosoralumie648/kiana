@@ -633,7 +633,7 @@ kiana auth print-bearer-token --provider openai-codex --min-expiry 1h
 
 ### 管理存储凭据
 
-当前 Agent 会话没有 Kiana provider 凭据的 `/login` 或 `/logout` 入口。使用 `kiana auth login` 保存凭据，使用 `kiana auth logout <provider>` 删除存储凭据。两条命令都不会修改环境变量或 `models.json` 中的认证信息。完整参数见 [CLI 认证命令](cli.md#kiana-auth)。
+Agent 里可用 `/login` 和 `/logout` 管理渠道凭据。使用 `kiana auth login` 保存凭据，使用 `kiana auth logout <provider>` 删除存储凭据。两条命令都不会修改环境变量或 `models.json` 中的认证信息。完整参数见 [CLI 认证命令](cli.md#kiana-auth)。
 
 ## 参考
 

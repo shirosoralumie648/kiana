@@ -62,11 +62,16 @@ impl RpcServer {
                     .await
             }
 
-            "get_state" => Ok(Some(success_response(
-                id,
-                "get_state",
-                Some(self.session_state_value(&session)?),
-            ))),
+            "get_state" => {
+                let mut state = self.session_state_value(&session)?;
+                if command.get("includeResources").and_then(Value::as_bool) == Some(true) {
+                    state["resources"] = serde_json::to_value(
+                        kiana_session::resource_panels::inventory(&session.agent_session()),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(Some(success_response(id, "get_state", Some(state))))
+            }
             "set_model" => settings::set_model(session.as_ref(), command, id).await,
             "cycle_model" => settings::cycle_model(session.as_ref(), id).await,
             "get_available_models" => settings::get_available_models(session.as_ref(), id),

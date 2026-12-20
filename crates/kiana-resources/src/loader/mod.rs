@@ -90,6 +90,11 @@
 
 pub mod context_files;
 mod instruction_imports;
+mod inventory;
+#[cfg(not(feature = "tui"))]
+use inventory::record_resource_metadata;
+pub use inventory::set_skill_enabled;
+use inventory::{get_enabled_paths, get_enabled_resources};
 pub mod instructions;
 pub mod source_info_map;
 #[cfg(feature = "tui")]
@@ -436,6 +441,8 @@ struct LoaderState {
     // ---- getter 结果：分步写入，失败时可能停在混合状态 ----
     extensions_result: LoadExtensionsResult,
     skills: Vec<Skill>,
+    skill_inventory: Vec<ResolvedResource>,
+    cli_skill_paths: Vec<String>,
     skill_diagnostics: Vec<ResourceDiagnostic>,
     prompts: Vec<PromptTemplate>,
     prompt_diagnostics: Vec<ResourceDiagnostic>,
@@ -472,6 +479,8 @@ impl LoaderState {
         LoaderState {
             extensions_result: empty_extensions_result(),
             skills: Vec::new(),
+            skill_inventory: Vec::new(),
+            cli_skill_paths: Vec::new(),
             skill_diagnostics: Vec::new(),
             prompts: Vec::new(),
             prompt_diagnostics: Vec::new(),
@@ -520,6 +529,15 @@ pub trait ResourceLoader {
     fn get_extensions(&self) -> LoadExtensionsResult;
     /// `getSkills()`：返回技能与诊断的快照。
     fn get_skills(&self) -> SkillsResult;
+    /// Reload skill paths without restarting extensions or server connections.
+    fn refresh_skills(&self) -> LocalBoxFuture<'_, Result<(), ResourceLoaderError>> {
+        self.reload(None)
+    }
+    /// The last resolution, including explicit disables. Extension-only loaders
+    /// can omit this list and expose loaded skills as read-only.
+    fn skill_inventory(&self) -> Vec<ResolvedResource> {
+        Vec::new()
+    }
     /// `getPrompts()`：返回 prompt 模板与诊断的快照。
     fn get_prompts(&self) -> PromptsResult;
     /// `getThemes()`：返回主题（`Arc` 共享）与诊断的快照。
@@ -1211,51 +1229,13 @@ impl DefaultResourceLoader {
         // 21. 技能路径 + additional 技能路径诊断。优先级：CLI 临时路径 → 发现路径 →
         //     additional_*（`merge_paths` 保留首次出现）；`no_skills` 时丢弃发现路径，
         //     但 CLI 与 additional 仍生效。
-        let skill_paths = if self.no_skills {
-            source_info_map::merge_paths(
-                &self.cwd,
-                &cli_enabled_skills,
-                &self.additional_skill_paths,
-            )
-        } else {
-            let mut combined = cli_enabled_skills;
-            combined.extend(enabled_skills);
-            source_info_map::merge_paths(&self.cwd, &combined, &self.additional_skill_paths)
-        };
-        // TS 在 updateSkillsFromPaths 之前就赋值 `this.lastSkillPaths`。
-        write_lock(&self.state).last_skill_paths = skill_paths.clone();
-        // 第 9 步重置过的来源表；第 16 步 await / 第 19 步 override 期间 extendResources 的插入要保留。
-        let extension_skill_source_infos =
-            read_lock(&self.state).extension_skill_source_infos.clone();
-        let skills_result = self.update_skills_from_paths(
-            &skill_paths,
-            Some(&metadata_by_path),
-            &extension_skill_source_infos,
+        self.load_resolved_skills(
+            resolved_paths.skills,
+            cli_enabled_skills,
+            enabled_skills,
+            &[],
+            &metadata_by_path,
         )?;
-        let mut skill_diagnostics = skills_result.diagnostics;
-        for path in &self.additional_skill_paths {
-            if !is_local_path(path) {
-                continue;
-            }
-            let resolved = self.resolve_resource_path(path);
-            if !Path::new(&resolved).exists()
-                && !skill_diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.path.as_deref() == Some(resolved.as_str()))
-            {
-                skill_diagnostics.push(ResourceDiagnostic {
-                    kind: DiagnosticKind::Error,
-                    message: "Skill path does not exist".to_string(),
-                    path: Some(resolved),
-                    collision: None,
-                });
-            }
-        }
-        {
-            let mut state = write_lock(&self.state);
-            state.skills = skills_result.skills;
-            state.skill_diagnostics = skill_diagnostics;
-        }
 
         // 22. prompt 模板路径 + additional 路径诊断。路径合并规则与第 21 步一致；缺少的
         //     additional 本地路径追加一条 `error` 诊断（已有同路径诊断时不重复追加）。
@@ -1969,6 +1949,13 @@ impl ResourceLoader for DefaultResourceLoader {
         DefaultResourceLoader::get_extensions(self)
     }
 
+    fn refresh_skills(&self) -> LocalBoxFuture<'_, Result<(), ResourceLoaderError>> {
+        Box::pin(self.refresh_skill_inventory())
+    }
+    fn skill_inventory(&self) -> Vec<ResolvedResource> {
+        read_lock(&self.state).skill_inventory.clone()
+    }
+
     fn get_skills(&self) -> SkillsResult {
         DefaultResourceLoader::get_skills(self)
     }
@@ -2026,44 +2013,6 @@ impl ResourceLoader for DefaultResourceLoader {
     ) -> LocalBoxFuture<'a, Result<(), ResourceLoaderError>> {
         Box::pin(DefaultResourceLoader::reload(self, options))
     }
-}
-
-fn record_resource_metadata(
-    resources: &[ResolvedResource],
-    metadata_by_path: &mut IndexMap<String, PathMetadata>,
-) {
-    for resource in resources {
-        if !metadata_by_path.contains_key(&resource.path) {
-            metadata_by_path.insert(resource.path.clone(), resource.metadata.clone());
-        }
-    }
-}
-
-/// `getEnabledResources(resources)`：先记录**全部**（含 disabled）path→metadata
-/// （不覆盖已有），再过滤 enabled。TS: `reload` 内的局部函数。
-///
-/// 因为“已存在不覆盖”，同一路径的 metadata 归属由调用顺序决定；返回的是 enabled 资源的克隆。
-fn get_enabled_resources(
-    resources: &[ResolvedResource],
-    metadata_by_path: &mut IndexMap<String, PathMetadata>,
-) -> Vec<ResolvedResource> {
-    record_resource_metadata(resources, metadata_by_path);
-    resources
-        .iter()
-        .filter(|resource| resource.enabled)
-        .cloned()
-        .collect()
-}
-
-/// `getEnabledPaths(resources)`。
-fn get_enabled_paths(
-    resources: &[ResolvedResource],
-    metadata_by_path: &mut IndexMap<String, PathMetadata>,
-) -> Vec<String> {
-    get_enabled_resources(resources, metadata_by_path)
-        .into_iter()
-        .map(|resource| resource.path)
-        .collect()
 }
 
 /// `resolvePromptInput(input, description)`。TS: `resource-loader.ts#resolvePromptInput`。

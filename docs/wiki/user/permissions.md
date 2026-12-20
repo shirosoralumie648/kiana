@@ -497,7 +497,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 | `--no-approve` / `-na` | 本次运行忽略项目本地文件 |
 | `defaultProjectTrust` setting | `ask`（默认）/ `always` / `never`，在没有其它决定时生效 |
 
-当前交互会话没有 `/trust` 命令。普通交互启动时，Kiana 的项目信任选择器可保存决定到 `trust.json`；`--approve` 和 `--no-approve` 只覆盖本次运行。`defaultProjectTrust` 可设定未保存决定时的默认策略。
+在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源。普通交互启动时，Kiana 的项目信任选择器可保存决定到 `trust.json`；`--approve` 和 `--no-approve` 只覆盖本次运行。`defaultProjectTrust` 可设定未保存决定时的默认策略。
 
 没有 UI 且需要询问时按不信任处理（`false`）。项目里没有需要信任的资源时，项目会被视为受信任，不会弹选择器。
 

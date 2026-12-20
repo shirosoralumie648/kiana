@@ -20,6 +20,18 @@ kiana mcp login example
 
 `kiana mcp` 无需启动会话。`add` 和 `remove` 编辑配置，`list` 和 `login` 可连接服务器，`get` 查看生效配置，`logout` 删除已保存的 OAuth 凭据。退出码 `0` 表示成功或显示帮助，`2` 表示作用域或传输选项错误，`1` 表示其他失败。
 
+## 会话里的服务器面板
+
+输入 `/mcp`，或者点底栏的「MCP 1 个失败」。每行都标出来源、连接状态和工具数。用 ↑↓ 选中服务器，按 Enter 查看工具名称和最近一次错误。修好配置依赖后选「重连」。选「本会话停用」会断开连接并撤下工具，选「恢复连接」即可恢复。停用状态不写入配置。未信任的项目只提示已跳过，面板不会解析清单或启动其中的进程。
+
+选「添加服务器」后输入名称，再输入 HTTP(S) 地址或本地命令。程序和参数按空白分隔，不经过 shell。路径带空格时可输入 JSON 数组，如 `["node","/opt/my tools/server.js"]`。不要把凭据放进命令或地址。需要自定义请求头时请使用下方的配置方式。
+
+选择用户或项目范围后，默认选中「取消」。核对来源后再选择「测试并保存」。测试会启动程序或访问地址。项目级操作还会请求对该项目服务器的批准。握手成功或确认需要 OAuth 后才添加配置，已有名称不会被覆盖。新服务器的工具直接进入本会话，调用时仍受现有权限策略约束。
+
+需要授权时选「登录」。本地浏览器完成回调后自动重连。通过 SSH 使用时可把浏览器最终跳转到的完整回调地址粘贴到面板，按 Enter 提交。地址不回显，也不会进入模型对话。Esc 取消登录。选「退出登录」清除此服务器的凭据。
+
+Host 客户端在 JSON Lines 请求 `{"type":"get_state","includeResources":true}` 中可选择读取 `data.resources`。该快照包括 `mcp.servers`、`mcp.errors`、`untrustedProjectMcp`、`skills` 和 `skillErrors`，不附带服务器命令、请求头或凭据配置。未指定此参数时响应保持原样。
+
 ## 配置文件与作用域
 
 MCP 配置按 `user` → `project` → `local` 的顺序合并。
@@ -35,7 +47,7 @@ MCP 配置按 `user` → `project` → `local` 的顺序合并。
 项目信任：
 
 - `--approve` / `-a` 在本次运行中信任项目本地文件；`--no-approve` / `-na` 忽略它们。
-- 当前交互会话内没有 `/trust` 命令。可用 `--approve` 为本次运行信任项目；普通交互启动时可通过项目信任选择器保存决定到 `trust.json`。
+- 在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源。可用 `--approve` 为本次运行信任项目；普通交互启动时可通过项目信任选择器保存决定到 `trust.json`。
 - `kiana mcp add --scope project` 写入后会检查信任状态。项目未受信任时会提示当前文件暂不生效，命令仍返回 `0`。
 - `kiana mcp list/get/login/logout` 依据 `trust.json` 中的信任决定读取项目共享配置。读取出错时返回 `1`。
 
@@ -362,10 +374,10 @@ kiana mcp logout <server>
 ### CLI 管理与交互终端
 
 - `kiana mcp login <server>` 适合在会话外完成授权；运行中的会话在下一轮会检测处于 `needs-auth` 服务器的凭据变化并重连。
-- `kiana mcp list`、`get`、`login` 与 `logout` 是 Kiana 当前的 CLI 管理入口。Kiana 终端没有连接到 Kiana MCP 配置的 `/mcp` 管理命令，也没有会话内 Kiana MCP 登录或重连菜单。
+- `kiana mcp list`、`get`、`login` 与 `logout` 是 Kiana 当前的 CLI 管理入口。在 Agent 中用 `/mcp` 查看实时状态、登录、重连或暂停服务器。
 - 可通过 `kiana mcp add/remove` 管理服务器配置，通过 `permissions` settings 管理项目批准。修改启用状态后，新会话会按当前配置加载服务器。
 - `kiana mcp logout <server>` 只删除该服务器的 OAuth 凭据；没有凭据也返回 0。
-- `auth.provider` 类型的服务器不走 `kiana mcp login`；需要先通过 `kiana auth login --provider <provider>` 配置 Kiana provider 凭据。当前交互会话没有 `/login` 入口。
+- `auth.provider` 类型的服务器不走 `kiana mcp login`；需要先通过 `kiana auth login --provider <provider>` 配置 Kiana provider 凭据。在 Agent 里也可用 `/login <provider>`。
 
 ## 沙箱与环境变量
 
@@ -454,7 +466,7 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 | `login` 报 `does not use OAuth` | 该服务器有 `auth` 或 `Authorization` 头；`auth.provider` 使用 `kiana auth login --provider <provider>`，`Authorization` 服务器不需要 OAuth 登录 |
 | 登录超时 | 默认 300 秒；浏览器无法访问回环回调地址、回调端口被占用或授权未完成都会超时 |
 | 回调端口报 `EADDRINUSE` | 换 `oauth.callbackPort`，或去掉固定端口让系统分配 |
-| 项目服务器被忽略 | 项目未受信任。用 `--approve` 信任本次运行，或在普通交互启动时通过项目信任选择器保存决定；交互会话内没有 `/trust` 命令 |
+| 项目服务器被忽略 | 项目未受信任。用 `--approve` 信任本次运行，或在普通交互启动时通过项目信任选择器保存决定；在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源 |
 | 项目服务器显示 `pending approval` | 在 User 或 Local settings 中检查 `permissions.enabledMcpjsonServers`、`permissions.disabledMcpjsonServers` 与 `permissions.enableAllProjectMcpServers` |
 | 服务器显示 `blocked by policy` | 查看 `mcp list` 中的规则标签和冲突诊断 |
 | `config error: server "..." ...` | JSON 形状或字段校验失败；按本页“校验规则”修正 |

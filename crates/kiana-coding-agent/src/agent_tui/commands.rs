@@ -19,7 +19,8 @@ pub(super) const ACTIONS: &[(&str, &str)] = &[
     ("undo", "撤销上一轮的代码和对话"),
     ("rewind", "选择回退点和范围  ·  双按 Esc"),
     ("effort", "调整推理强度"),
-    ("skills", "选择当前会话技能"),
+    ("skills", "选择、安装和管理技能"),
+    ("mcp", "管理服务器、工具与授权"),
     ("history", "查找输入历史  ·  Ctrl+R"),
     ("permissions", "查看或切换权限"),
     ("approvals", "处理正在执行的派工审批"),
@@ -213,6 +214,7 @@ impl Ui {
             "/fork" if !self.work => return self.session_picker(Picker::Fork, args),
             "/tools" => self.notice = self.feed.toggle_all(),
             "/files" if self.local_project => return self.start_files().await,
+            "/mcp" if args.is_empty() => self.mcp_menu(),
             "/skills" | "/history" => {
                 let kind = if name == "/skills" {
                     Picker::Skills

@@ -208,7 +208,7 @@ kiana work
 
 ## 3. 模型认证与凭据
 
-`kiana` 发起云端模型请求前需要对应 provider 凭据（本机 Ollama / vLLM 等无鉴权端点除外）。凭据来源按优先级为：显式 `--api-key` > 已保存凭据（`kiana auth login`，保存在 `auth.json` 或系统钥匙串）> 环境变量 / 云凭据链。请在系统终端中完成登录和退出。对话框中没有 `/login` 或 `/logout` 命令。
+`kiana` 发起云端模型请求前需要对应 provider 凭据（本机 Ollama / vLLM 等无鉴权端点除外）。凭据来源按优先级为：显式 `--api-key` > 已保存凭据（`kiana auth login`，保存在 `auth.json` 或系统钥匙串）> 环境变量 / 云凭据链。请在系统终端中完成登录和退出。可在 Agent 里用 `/login` 和 `/logout` 管理渠道凭据。
 
 ### 3.1 用环境变量认证并自检
 

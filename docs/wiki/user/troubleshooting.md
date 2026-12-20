@@ -309,7 +309,7 @@ kiana --no-mcp
 其他说明：
 
 - `kiana mcp list` 会真实连接每个启用的服务器；服务器无响应时命令会变慢。禁用的条目不会连接。
-- 项目未受信任时，输出会附带：`<cwd>/.kiana/mcp.json is ignored because the project is not trusted. Start kiana in the project to trust it.` 可用 `--approve` 让本次运行读取项目资源。普通交互启动时，项目信任选择器可将决定保存到 `trust.json`；进入会话后没有 `/trust` 命令。
+- 项目未受信任时，输出会附带：`<cwd>/.kiana/mcp.json is ignored because the project is not trusted. Start kiana in the project to trust it.` 可用 `--approve` 让本次运行读取项目资源。普通交互启动时，项目信任选择器可将决定保存到 `trust.json`；在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源。
 - 项目未受信任时，项目 agents 和指令文件也会被忽略。`--approve` 只影响本次运行，不会写入 `trust.json`。若要保存逐项目决定，请在交互启动时处理项目信任选择器。
 - `kiana mcp list` 在会话之外运行，不会安装会话级的默认 MCP 沙箱；它显示 `connected` 不代表会话内一定能启动 stdio 服务器。若会话内失败而 `mcp list` 正常，优先检查沙箱后端（`command -v bwrap`）。
 - 配置写入位置：全局 `<agentDir>/mcp.json`；项目 `.kiana/mcp.json`（仅在项目受信任时读取）。`-l/--local` 让 `add`/`remove` 操作项目文件。
@@ -342,7 +342,7 @@ kiana --add-dir /path/to/another/repo
 kiana --allow '<rule>'
 
 # --approve 只信任本次运行；持久化决定可在普通交互启动时通过项目信任选择器保存。
-# 进入会话后没有 /trust 命令。
+# 进入本地 Agent 会话后可用 /trust 更改信任范围。
 ```
 
 补充：
@@ -568,7 +568,7 @@ curl -sS -i -H "Authorization: Bearer $KIANA_HOST_TOKEN" "$IDE_URL/api/v1/spaces
 | 错误码 | 现象 | 根因 | 验证命令或操作 | 修复步骤 |
 | --- | --- | --- | --- | --- |
 | `E_TOKEN_INVALID` | IDE 请求返回 401 | 当前 daemon 没收到有效的 Bearer token | 执行上面的 Space 列表请求 | 更新客户端令牌并与当前 daemon 重连 |
-| `E_WORKSPACE_UNTRUSTED` | 写入或 LSP 请求被拒 | 对应 Space 未受信任 | `GET /api/v1/spaces`，检查该 Space 的 `trusted` | 核实项目来源后，用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定；进入会话后没有 `/trust` 命令，再重连 |
+| `E_WORKSPACE_UNTRUSTED` | 写入或 LSP 请求被拒 | 对应 Space 未受信任 | `GET /api/v1/spaces`，检查该 Space 的 `trusted` | 核实项目来源后，用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定；在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源，再重连 |
 | `E_PATH_OUTSIDE_WORKSPACE` | 文件、LSP 或 RPC 请求越界被拒 | 目标经路径或符号链接解析后在授权根之外，或命中了受保护路径 | `GET /api/v1/spaces` 核对 `root_path`，用 `realpath <path>` 核对目标 | 在授权根下使用正确相对路径，或在 IDE 中另行打开并信任正确的 Space |
 | `E_ETAG_CONFLICT` | 保存或批量替换返回 409 | 文件在读取与写入之间变更，请求携带的 ETag 已过期 | `GET /api/v1/spaces/<id>/file?path=<path>`，核对新 ETag 与冲突响应中的 `disk_etag` | 重新读取磁盘内容，与未保存的变更合并，再用新 ETag 提交 |
 | `E_FILE_CHANGED` | 文件读取或写入时中止 | 文件或路径在操作过程中被替换/修改 | `GET /api/v1/spaces/<id>/file?path=<path>`，重新读取当前文件 | 暂停同时写入该文件的任务，重新打开并合并后重试 |
@@ -663,7 +663,7 @@ curl -sS -i -H "Authorization: Bearer $KIANA_HOST_TOKEN" "$IDE_URL/api/v1/spaces
 - `kiana doctor --offline` 和诊断包使用本地检查。普通 doctor 可按更新策略查询版本。用 `kiana auth check` 和 `kiana --list-models` 检查模型配置与凭据，用 `kiana mcp list` 检查 MCP 的实际连接。
 - daemon token 只打印到 stderr，不持久化、不轮换；生产部署需要额外的认证与 TLS 代理。
 - `.kiana/settings.local.json` 作为 local 配置层参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键（`theme`、`defaultModel` 等）不从该文件读取，且仅在项目受信任时加载。
-- **项目 agents 或指令未加载**。检查项目是否受信。用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定。会话内没有 `/trust` 命令。
+- **项目 agents 或指令未加载**。检查项目是否受信。用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定。在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源。
 - **`trust.json.lock` 被占用**。可能有另一个 kiana 进程正在读取或写入信任决定。等待当前操作完成后重试。若持续失败，确认是否仍有进程在读写，再检查是否有残留锁。
 
 ## 相关页面

@@ -99,6 +99,14 @@ impl Dialog {
             "item/fileChange/requestApproval" => {
                 Some(("请求修改文件".into(), cwd.into(), feed.diff(&p["itemId"])?))
             }
+            "item/mcp/requestApproval" => {
+                let tool = p["tool"].as_str()?;
+                Some((
+                    format!("请求调用 MCP 工具 · {tool}"),
+                    cwd.into(),
+                    kiana_json::js_object::stringify(&p["arguments"]),
+                ))
+            }
             "item/network/requestApproval" => {
                 let header = match p["tool"].as_str()? {
                     "web_search" => "请求搜索网页",

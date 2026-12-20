@@ -55,16 +55,37 @@ fn create_connection(
     server_name: &str,
     attempt: u64,
 ) -> Option<Arc<McpServerConnection>> {
-    let (entry, cwd, registry, settings_env, requests) = {
+    let entry = lock(state)
+        .servers
+        .iter()
+        .find(|s| s.entry.name == server_name)?
+        .entry
+        .clone();
+    let connection = prepare(local, state, options, entry, attempt);
+    let mut guard = lock(state);
+    let server = guard
+        .servers
+        .iter_mut()
+        .find(|server| server.entry.name == server_name)?;
+    server.connection = Some(Arc::clone(&connection));
+    drop(guard);
+    emit_change(local);
+    Some(connection)
+}
+
+/// The caller owns an unpublished connection until an explicit commit.
+/// Callbacks from a failed probe cannot claim another server's attempt.
+pub(super) fn prepare(
+    local: &Rc<LocalOnly>,
+    state: &SharedState,
+    options: &McpExtensionOptions,
+    entry: super::McpServerEntry,
+    attempt: u64,
+) -> Arc<McpServerConnection> {
+    let server_name = entry.name.clone();
+    let (cwd, registry, settings_env, requests) = {
         let guard = lock(state);
-        let entry = guard
-            .servers
-            .iter()
-            .find(|server| server.entry.name == server_name)?
-            .entry
-            .clone();
         (
-            entry,
             guard.session_cwd.clone(),
             guard.model_registry.clone(),
             Arc::clone(&guard.settings_env),
@@ -132,16 +153,11 @@ fn create_connection(
         },
         requests,
     );
-    let connection = Arc::new(connection);
-    let mut guard = lock(state);
-    let server = guard
-        .servers
-        .iter_mut()
-        .find(|server| server.entry.name == server_name)?;
-    server.connection = Some(Arc::clone(&connection));
-    drop(guard);
-    emit_change(local);
-    Some(connection)
+    Arc::new(connection)
+}
+
+pub(super) fn next_attempt() -> u64 {
+    NEXT_ATTEMPT.fetch_add(1, Ordering::SeqCst)
 }
 
 /// 后台连接服务器。`server.ready` 在连接或失败后 resolve；返回的 future 在其后完成。
@@ -159,7 +175,7 @@ pub(super) fn start_connection(
     server_name: String,
     after: Option<watch::Receiver<bool>>,
 ) -> LocalBoxFuture<'static, ()> {
-    let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::SeqCst);
+    let attempt = next_attempt();
     let (ready_id, ready_sender, ready_receiver) = new_ready();
     let signal = {
         let mut guard = lock(state);

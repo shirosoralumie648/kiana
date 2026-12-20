@@ -11,12 +11,7 @@ use std::sync::{Arc, Mutex};
 use kiana_ext_api::events::{ExtensionEvent, ExtensionEventKind};
 #[cfg(feature = "tui")]
 use kiana_ext_api::tool_types::NextToolRenderersFn;
-#[cfg(feature = "tui")]
-use kiana_ext_api::types::ArgumentCompletionsFn;
-use kiana_ext_api::types::{
-    CommandHandler, ExtensionApi, ExtensionCommandContextApi, ExtensionFactory,
-    RegisterCommandOptions,
-};
+use kiana_ext_api::types::{ExtensionApi, ExtensionFactory};
 #[cfg(feature = "tui")]
 use regex::Regex;
 use tokio::sync::mpsc;
@@ -24,9 +19,6 @@ use tokio::sync::mpsc;
 #[cfg(feature = "tui")]
 use crate::builtins::mcp::tools::create_mcp_tool_renderers;
 
-#[cfg(feature = "tui")]
-use super::command::command_completions;
-use super::command::handle_command;
 use super::connection_auth::reconnect_signed_in;
 use super::lifecycle::{
     DEFAULT_STARTUP_WAIT_MS, mcp_servers_change, no_result, on_tool_call, session_shutdown,
@@ -37,8 +29,7 @@ use super::prompts::register_prompts;
 use super::state_helpers::{emit_change, start_is_current, take_session_connections};
 use super::tool_registration::register_tools_if_ready;
 use super::{
-    ConnectionEvent, LocalOnly, McpExtensionOptions, SharedState, State, lock, lookup_local,
-    register_local,
+    ConnectionEvent, LocalOnly, McpExtensionOptions, SharedState, State, lock, register_local,
 };
 
 /// `^mcp__<server>__<tool>$`（中间段非贪婪）。TS: `mcp/index.ts` 的 `registerToolRenderer` 正则。
@@ -67,6 +58,7 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
     let token = NEXT_LOCAL_ID.fetch_add(1, Ordering::SeqCst);
     let stop = kiana.runtime_lifetime();
     let local = Rc::new(LocalOnly {
+        panel: RefCell::default(),
         announced_instructions: RefCell::default(),
         token,
         kiana: Arc::downgrade(&kiana),
@@ -187,40 +179,7 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
         }),
     );
 
-    #[cfg(feature = "tui")]
-    let completion_state = Arc::clone(&state);
-    #[cfg(feature = "tui")]
-    let get_argument_completions: ArgumentCompletionsFn = Arc::new(move |prefix: String| {
-        let state = Arc::clone(&completion_state);
-        Box::pin(async move { command_completions(&prefix, &state) })
-    });
-    let handler_state = Arc::clone(&state);
-    let handler_options = Arc::clone(&options);
-    let handler_token = local.token;
-    let handler: CommandHandler = Arc::new(
-        move |args: String, ctx: Arc<dyn ExtensionCommandContextApi>| {
-            let state = Arc::clone(&handler_state);
-            let options = Arc::clone(&handler_options);
-            Box::pin(async move {
-                let Some(local) = lookup_local(handler_token) else {
-                    return;
-                };
-                handle_command(&local, &state, &options, args, ctx).await;
-            })
-        },
-    );
-    kiana.register_command(
-        "mcp",
-        RegisterCommandOptions {
-            description: Some(
-                "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure"
-                    .to_string(),
-            ),
-            #[cfg(feature = "tui")]
-            get_argument_completions: Some(get_argument_completions),
-            handler,
-        },
-    );
+    super::panel::register(&local, &kiana, &state, &options);
 
     // Connection callbacks can outlive the extension. Keep the API live while
     // the bridge runs and use weak references for the state that owns senders.
