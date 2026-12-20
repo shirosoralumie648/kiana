@@ -4,23 +4,16 @@
 use super::*;
 use crate::personal_home::{memory, portfolio};
 use crate::subagent::result::sha256_hex;
-use serde::Deserialize;
+pub(super) use kiana_pm_core::WorkProposal as Proposal;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const STALE: &str = "没有仍可发送的草稿。请重新核对话题、项目和委托内容。";
 
-#[derive(Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Proposal {
-    project: String,
-    objective: String,
-    acceptance_criteria: Vec<String>,
-    #[serde(default)]
-    after: Vec<String>,
+trait QueueBrief {
+    fn queue(&self, root: &std::path::Path, view: &DeskView) -> Result<String, String>;
 }
-
-impl Proposal {
+impl QueueBrief for Proposal {
     fn queue(&self, root: &std::path::Path, view: &DeskView) -> Result<String, String> {
         portfolio::queue(
             root,
@@ -67,6 +60,14 @@ impl Core {
             .with_session(portfolio::desk_root)
             .ok_or("Only the Personal PM desk can dispatch to linked projects.")?;
         let mut request: Proposal = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        request.validate()?;
+        // A single local dispatch cannot resolve account routing or select a
+        // different device. The user-selected channel remains authoritative.
+        if !request.candidate_projects.is_empty() || request.device.is_some() {
+            return Err(
+                "Choose the exact linked project and use the current device channel.".into(),
+            );
+        }
         let view = self
             .desk_view()
             .ok_or("Dispatch requires the user's original desk request.")?;
@@ -279,7 +280,7 @@ impl AgentSession {
                 return Err(STALE.into());
             };
             let p = &d.proposal;
-            portfolio::DispatchCard::proposal(
+            let mut card = portfolio::DispatchCard::proposal(
                 root,
                 &p.project,
                 &p.objective,
@@ -287,7 +288,21 @@ impl AgentSession {
                 &p.after,
                 &d.key,
                 view,
-            )
+            )?;
+            card.suggestion = p.reason.clone();
+            if let Some(access) = p.access {
+                let label = match access {
+                    kiana_pm_core::Access::Read => "只读",
+                    kiana_pm_core::Access::Write => "写入",
+                    kiana_pm_core::Access::Execute if p.network => "执行并联网",
+                    kiana_pm_core::Access::Execute => "执行",
+                };
+                card.suggestion = Some(format!(
+                    "建议权限为{label}，实际权限由项目策略和审批决定。{}",
+                    p.reason.as_deref().unwrap_or_default()
+                ));
+            }
+            Ok(card)
         })
     }
 
@@ -328,7 +343,7 @@ impl AgentSession {
         self.access_brief(None, |d, root| {
             let p = &d.proposal;
             let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,
-                "checks":p.acceptance_criteria,"after":p.after});
+                "checks":p.acceptance_criteria,"after":p.after,"reason":p.reason,"access":p.access,"network":p.network});
             match &d.release {
                 Release::Desk(_) => return Err(STALE.into()),
                 Release::Local { view, .. } => {

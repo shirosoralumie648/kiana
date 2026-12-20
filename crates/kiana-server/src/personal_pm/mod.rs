@@ -125,10 +125,7 @@ impl Desk {
     }
 
     async fn command(&self, request: Option<core::Request>) -> Result<Value, u16> {
-        let devices = self.user.devices().await.map_err(|_| 503u16)?;
-        let mut devices: Vec<Device> =
-            serde_json::from_value(devices["devices"].clone()).map_err(|_| 503u16)?;
-        devices.retain(|d| d.id != self.user.device_id);
+        let mut devices = self.devices().await?;
         let mut proposal = None;
         if let Some(cmd) = &request {
             let desk = self.store.load().await.map_err(|_| 503u16)?;
@@ -138,8 +135,28 @@ impl Desk {
                     revision: desk.revision,
                     advice: core::Advice::parse(&response).map_err(|_| 502u16)?,
                 });
+                // The executor may have gone offline or lost a permission
+                // while the hosted model was producing its answer.
+                devices = self.devices().await?;
             }
         }
+        self.apply_command(request, proposal, &devices).await
+    }
+
+    async fn devices(&self) -> Result<Vec<Device>, u16> {
+        let devices = self.user.devices().await.map_err(|_| 503u16)?;
+        let mut devices: Vec<Device> =
+            serde_json::from_value(devices["devices"].clone()).map_err(|_| 503u16)?;
+        devices.retain(|d| d.id != self.user.device_id);
+        Ok(devices)
+    }
+
+    async fn apply_command(
+        &self,
+        request: Option<core::Request>,
+        proposal: Option<core::Proposal>,
+        devices: &[Device],
+    ) -> Result<Value, u16> {
         let sender = self.gate.lock().await;
         let (state, jobs) = if let Some(cmd) = request {
             if sender.is_none() {
@@ -155,7 +172,7 @@ impl Desk {
                     return Err(409);
                 }
             }
-            core::apply_advised(&self.store, &devices, cmd, now_ms(), proposal).await
+            core::apply_advised(&self.store, devices, cmd, now_ms(), proposal).await
         } else {
             core::advance(&self.store, now_ms()).await
         }
@@ -165,7 +182,7 @@ impl Desk {
             _ => 409,
         })?;
         deliver(sender.as_ref(), jobs)?;
-        Ok(state.snapshot(&devices))
+        Ok(state.snapshot(devices))
     }
 }
 

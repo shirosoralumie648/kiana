@@ -8,8 +8,8 @@ import {join} from 'node:path';
 import {terminal} from './terminal.mjs';
 import {waitFor} from './fixture.mjs';
 
-export async function executor(t,cloud,owner){
-  const local=terminal(t,cloud.origin,'Builder');
+export async function executor(t,cloud,owner,project='gallery',name='Builder'){
+  const local=terminal(t,cloud.origin,name);
   const device=await local.login(cloud,owner);
   const model={action:'read',calls:[],results:[],workers:0};
   const upstream=createServer(async(req,res)=>{
@@ -59,7 +59,7 @@ export async function executor(t,cloud,owner){
   git('init','-q');
   git('add','README.md');
   git('-c','user.email=test@localhost','-c','user.name=test','commit','-qm','site');
-  await local.call(['work','link','gallery']);
+  await local.call(['work','link',project]);
   const status=async()=>JSON.parse(await local.call(['daemon','status','--json']));
   const deviceView=async()=>((await (await cloud.send('/api/devices',owner)).json()).devices.find(d=>d.id===device.id));
   const start=async (...args)=>{
@@ -67,7 +67,7 @@ export async function executor(t,cloud,owner){
     await waitFor(async()=>{
       if(run.child.exitCode!==null)throw Error('Executor exited: '+run.err.slice(0,180));
       const view=await deviceView();
-      return view.online&&view.ceiling.projects.includes('gallery');
+      return view.online&&view.ceiling.projects.includes(project);
     },20000);
     return run;
   };

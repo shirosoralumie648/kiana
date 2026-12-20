@@ -70,7 +70,14 @@ fn opt_in_planner_is_bounded_and_stale_answers_cannot_change_the_desk() {
         let (now, out) = apply_advised(&store, &pool, prompt.clone(), 14, proposal(1))
             .await
             .unwrap();
-        assert_eq!(out.len(), 1);
+        assert!(
+            out.is_empty(),
+            "old criteria-only replies also require confirmation"
+        );
+        assert_eq!(
+            now.tickets[0].attention.as_deref(),
+            Some("confirm_dispatch")
+        );
         assert_eq!(now.tickets[0].access, Access::Read);
         assert!(now.planning_request(&prompt, &pool).is_none());
         assert!(

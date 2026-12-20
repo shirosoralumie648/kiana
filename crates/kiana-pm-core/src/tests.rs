@@ -1,4 +1,5 @@
 mod planning;
+mod proposals;
 use super::*;
 use futures::executor::block_on;
 use kiana_protocol::mesh_sync::relay::{

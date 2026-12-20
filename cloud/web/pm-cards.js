@@ -6,6 +6,7 @@ const waiting = t => !!t.attention || t.approvals.length > 0;
 const rights = t => t.network ? '写入、执行和联网' :
   ({read:'只读',write:'写入',execute:'写入和执行'})[t.access];
 const attention = {
+  confirm_dispatch:'请核对目标、权限与验收条件，选择设备后确认派工。',
   choose_project:'请选择项目与设备。', choose_device:'请选择接单设备。',
   device_unavailable:'指定设备不可用，请选择其他设备。',
   no_eligible_device:'没有满足要求的在线设备。请检查执行者和权限。',
@@ -28,6 +29,10 @@ function contract(task) {
   const content=[fact(task.objective),fact((task.project||'待选项目')+' · '+
     (device?.name||task.device||'待选设备')+' · '+rights(task))];
   if(task.device) content.push(fact('设备编号 '+task.device,true));
+  if(task.plan){
+    content.push(fact(task.plan.reason),fact(task.plan.routingNote));
+    if(task.plan.suggestedDevice)content.push(fact("建议设备 "+task.plan.suggestedDevice,true));
+  }
   const list=node('ul');
   for (const check of task.acceptanceCriteria) list.append(node('li',check));
   content.push(node('strong','验收条件'),list);
@@ -62,11 +67,11 @@ function ticket(task,opened) {
   const time=new Date(task.updatedAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
   summary.append(top,node('p',task.objective,'objective'),node('span',time+' · '+rights(task),'stamp'));
   const detail=node('div',undefined,'detail');
-  if(task.attention) detail.append(node('p',attention[task.attention]||'请核对设备和权限。'));
+  if(task.attention&&(!task.plan||attention[task.attention]))detail.append(node('p',attention[task.attention]||'请核对设备和权限。'));
   for(const option of task.choices||[]){
     const title='派给 '+option.name+' · '+option.project;
     detail.append(button(title,()=>review(task,
-      {type:'choose',taskId:task.taskId,device:option.device,project:option.project},
+      {type:'choose',taskId:task.taskId,device:option.device,project:option.project,confirmed:true},
       '派工',[fact(title),...contract({...task,...option})]),true));
   }
   for(const c of task.approvals)detail.append(approval(task,c));

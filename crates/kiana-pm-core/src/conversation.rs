@@ -110,7 +110,7 @@ impl Draft {
 }
 
 impl Ticket {
-    fn dispatch(&mut self, choice: Choice, now: u64) -> Outbound {
+    pub(super) fn dispatch(&mut self, choice: Choice, now: u64) -> Outbound {
         self.updated_at = now;
         self.project = Some(choice.project.clone());
         self.device = Some(choice.device.clone());
@@ -153,6 +153,7 @@ impl Desk {
         request: Request,
         devices: &[Device],
         now: u64,
+        advice: Option<Advice>,
     ) -> Result<Vec<Outbound>, Error> {
         let mut out = Vec::new();
         match request.action {
@@ -187,6 +188,14 @@ impl Desk {
                 {
                     return Err(Error::Invalid);
                 }
+                if draft.project.as_deref().is_some_and(|p| !valid_alias(p))
+                    || draft.device.as_deref().is_some_and(|d| !text_ok(d, 256))
+                {
+                    return Err(Error::Invalid);
+                }
+                if let Some(advice) = advice {
+                    return self.execute_plan(&request.id, text, &draft, devices, now, advice);
+                }
                 let steps = draft.steps(text);
                 for (i, step) in steps.into_iter().enumerate() {
                     let id = format!("pm-{}-{i}", request.id);
@@ -199,9 +208,14 @@ impl Desk {
                 task_id,
                 device,
                 project,
+                confirmed,
             } => {
+                if !confirmed && self.ticket(&task_id).is_some_and(|t| t.plan.is_some()) {
+                    return Err(Error::Conflict);
+                }
                 out.push(self.choose(&task_id, &device, &project, devices, now)?);
             }
+            Action::AutoRead { enabled } => self.preferences.auto_read = enabled,
             Action::Decide {
                 task_id,
                 request_id,
@@ -260,10 +274,7 @@ impl Desk {
         now: u64,
     ) -> Result<Outbound, Error> {
         let ticket = self.active(task_id, now)?;
-        if ticket.device.is_some()
-            || ticket.state != State::Queued
-            || ticket.project.as_ref().is_some_and(|name| name != project)
-        {
+        if ticket.device.is_some() || ticket.state != State::Queued || !ticket.candidate(project) {
             return Err(Error::Conflict);
         }
         let choice = select(
@@ -301,14 +312,13 @@ impl Desk {
         }
     }
 
-    fn plan(
-        &mut self,
+    pub(super) fn new_ticket(
+        &self,
         id: &str,
         text: &str,
         draft: &Draft,
-        devices: &[Device],
         now: u64,
-    ) -> Result<Option<Outbound>, Error> {
+    ) -> Result<Ticket, Error> {
         if self.ticket(id).is_some() {
             return Err(Error::Conflict);
         }
@@ -321,10 +331,10 @@ impl Desk {
             draft.acceptance_criteria.clone()
         };
         validate_brief(text, &checks).map_err(|_| Error::Invalid)?;
-        let (project, selected) = draft.route(text, devices, &self.preferences)?;
-        let mut ticket = Ticket {
+        Ok(Ticket {
             task_id: id.into(),
-            project,
+            project: draft.project.clone(),
+            plan: None,
             device: None,
             objective: text.into(),
             acceptance_criteria: checks,
@@ -338,7 +348,20 @@ impl Desk {
             approvals: Vec::new(),
             receipt: None,
             answered: Vec::new(),
-        };
+        })
+    }
+
+    fn plan(
+        &mut self,
+        id: &str,
+        text: &str,
+        draft: &Draft,
+        devices: &[Device],
+        now: u64,
+    ) -> Result<Option<Outbound>, Error> {
+        let mut ticket = self.new_ticket(id, text, draft, now)?;
+        let (project, selected) = draft.route(text, devices, &self.preferences)?;
+        ticket.project = project;
         let (reply, out) = match selected {
             Ok(choice) => {
                 let info = format!("已将 {} 交给 {}，等待接单。", choice.project, choice.name);
@@ -346,12 +369,7 @@ impl Desk {
             }
             Err(reason) => {
                 ticket.attention = Some(reason.into());
-                let message = match reason {
-                    "choose_project" => "有多个项目符合要求，请选择项目和设备。",
-                    "choose_device" => "有多台设备符合要求，请选择一台。",
-                    "device_unavailable" => "指定的设备不可用或权限不足，请重新选择。",
-                    _ => "没有可接单的设备，请核对项目登记、在线状态和权限上限。",
-                };
+                let message = planner::explain(reason);
                 (message.into(), None)
             }
         };

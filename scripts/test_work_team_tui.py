@@ -69,6 +69,9 @@ class Stub(BaseHTTPRequestHandler):
                 else:
                     proposal = dict(project="gallery", objective="核对相册说明",
                                     acceptance_criteria=["file:README.md exists"])
+                    if getattr(self.server, "account_format", False):
+                        proposal.update(access="read", network=False, reason="登记的相册项目")
+                        proposal["acceptanceCriteria"] = proposal.pop("acceptance_criteria")
                     choice.update(finish_reason="tool_calls", delta={"tool_calls": [dict(
                         index=0, id="propose", type="function",
                         function=dict(name="dispatch_project", arguments=json.dumps(proposal)))]})
@@ -364,10 +367,18 @@ class Desk(unittest.TestCase):
     def linked_desk(self):
         # Register after launching the desk, from a separate project cwd.
         self.setup_site()
-        self.key("\x1b[200~请交给 gallery 核对说明 CARD_TEST\x1b[201~\r", "执行权限与预算")
+        return self.key("\x1b[200~请交给 gallery 核对说明 CARD_TEST\x1b[201~\r", "执行权限与预算")
 
     def tickets(self):
         return json.loads(self.site_cli("portfolio", "--json"))["tickets"]
+
+    def test_account_proposal_contract_can_be_reviewed_locally(self):
+        self.server.account_format = True
+        self.size(42, 112)
+        frame = self.linked_desk()
+        self.assertIn("登记的相册项目", frame)
+        self.assertIn("建议权限为只读", frame)
+        self.assertEqual(self.tickets(), [])
 
     def test_dispatch_card_and_reports_from_another_directory(self):
         self.linked_desk()

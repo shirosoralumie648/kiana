@@ -103,8 +103,9 @@
     <h2 id="prefs-title">管家设置</h2>
     <div class="prefs">
       <label>账号默认项目<select id="project"></select></label>
-      <label>管家对话模型<select id="planner"></select></label>
-      <p>启用托管模型后，近期对话和工单摘要会发给该模型，消耗账号额度。所有设备共用这两项设置。</p>
+      <label>管家规划模型<select id="planner"></select></label>
+      <label>只读提案<select id="auto-read"><option value="off">确认后派工</option><option value="on">自动派工</option></select></label>
+      <p>启用模型后，近期对话、工单摘要、项目别名和简介、在线设备名与权限会发给托管模型，消耗账号额度。设置在账号内同步。写入、执行或联网的提案始终需要确认。</p>
       <button type="button" id="notify" class="action" disabled>检查通知设置…</button>
       <p id="push-state" role="status">订阅后，本次登录期间可接收审批、完成和复核提醒。</p>
       <p><a href="/usage">账号用量</a> · <a href="/backups">加密备份</a> · <a href="/pair">设备配对</a></p>

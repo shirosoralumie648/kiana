@@ -25,8 +25,17 @@ export async function setup(t,limit=5) {
     const usage={prompt_tokens:17, completion_tokens:4, total_tokens:21};
     if(!body.stream){
       if(text.includes("personal PM")){
-        const query=JSON.parse(body.messages.at(-1).content).message;
-        const plan=query.includes("PM_PLAN") ? {type:"dispatch",acceptanceCriteria:["file:README.md exists"]}
+        const {message:query,projects}=JSON.parse(body.messages.at(-1).content);
+        const target=alias=>projects.find(p=>p.project===alias)?.device;
+        const task=(project,access,objective,device=target(project))=>({
+          project,access,objective,device,network:false,acceptanceCriteria:["file:README.md exists"],
+          reason:"项目登记与任务相符",
+        });
+        const plan=query==="检查 gallery 的 README，再跑一下 billing 的测试"
+          ? {type:"plan",tasks:[task("gallery","read","检查 gallery 的 README"),task("billing","execute","跑一下 billing 的测试")]}
+          :query==="错配设备" ? {type:"plan",tasks:[task("gallery","read","查看说明",target("billing"))]}
+          :query==="看看相册" ? {type:"plan",tasks:[task("gallery","read","查看说明")]}
+          :query.includes("PM_PLAN") ? {type:"dispatch",acceptanceCriteria:["file:README.md exists"]}
           :query.includes("PM_INVALID") ? {type:"reply",text:"invalid",device:"Builder"}
           :{type:"reply",text:"PM_TEST_RESPONSE"};
         return res.end(JSON.stringify({choices:[{message:{role:"assistant",content:JSON.stringify(plan)}}],usage}));

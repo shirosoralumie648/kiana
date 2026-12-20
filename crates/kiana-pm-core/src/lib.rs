@@ -4,7 +4,11 @@
 #![forbid(unsafe_code)]
 
 mod advice;
+mod brief;
+mod planner;
 pub use advice::{Advice, Proposal};
+pub use brief::WorkProposal;
+pub use planner::PlanReview;
 mod conversation;
 mod delivery;
 mod routing;
@@ -126,6 +130,11 @@ pub enum Action {
         task_id: String,
         device: String,
         project: String,
+        #[serde(default)]
+        confirmed: bool,
+    },
+    AutoRead {
+        enabled: bool,
     },
     Decide {
         task_id: String,
@@ -152,6 +161,8 @@ pub enum Action {
 pub struct Preferences {
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub auto_read: bool,
     pub project: Option<String>,
 }
 
@@ -176,6 +187,8 @@ pub struct Ticket {
     pub network: bool,
     pub state: State,
     pub attention: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanReview>,
     pub expires_at: u64,
     pub updated_at: u64,
     pub ticket_id: Option<String>,
@@ -218,12 +231,7 @@ impl Desk {
                     map.remove("answered");
                 }
                 if t.state == State::Queued && t.device.is_none() {
-                    view["choices"] = json!(routing::choices(
-                        devices,
-                        t.project.as_deref(),
-                        t.access,
-                        t.network
-                    ));
+                    view["choices"] = json!(t.choices(devices));
                 }
                 view
             })

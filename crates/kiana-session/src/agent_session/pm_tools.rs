@@ -354,6 +354,7 @@ impl ToolDefinitionExecute for Execution {
 
 impl Core {
     pub(super) fn pm_tool_definitions(&self) -> Vec<(String, ToolDefinition)> {
+        let checks = json!({"type":"array","description":"Required. Supply exactly one of acceptanceCriteria or acceptance_criteria. Use agreed checks only. file:<path> exists checks presence, file:<path> json-valid checks syntax, file:<path> json-exact:<JSON> checks the literal ignoring whitespace outside strings. Never include secrets.","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512}});
         let tools = [
             (
                 HANDOFF,
@@ -361,9 +362,13 @@ impl Core {
                 json!({"type":"object","properties":{
                     "project":{"type":"string","minLength":1,"maxLength":40},
                     "objective":{"type":"string","minLength":1,"maxLength":4096},
+                    "reason":{"type":"string","minLength":1,"maxLength":512,"description":"Why this project is the right target."},
+                    "access":{"type":"string","enum":["read","write","execute"],"description":"Advisory only. The local policy and user approvals still apply."},
+                    "network":{"type":"boolean","description":"Requires execute. This cannot grant network access."},
                     "after":{"type":"array","maxItems":8,"items":{"type":"string","minLength":36,"maxLength":36}},
-                    "acceptance_criteria":{"type":"array","description":"Use agreed checks only. file:<path> exists checks presence, file:<path> json-valid checks syntax, file:<path> json-exact:<JSON> checks the literal ignoring whitespace outside strings. Never include secrets.","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512}}
-                },"required":["project","objective","acceptance_criteria"],"additionalProperties":false}),
+                    "acceptanceCriteria": checks,
+                    "acceptance_criteria": checks
+                },"required":["project","objective"],"additionalProperties":false}),
             ),
             (
                 SOURCE,

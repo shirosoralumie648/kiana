@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | 账号管家、执行者、设备选择、回执和通知 |
 | 负责维护者 | PM 核心、账号服务、宿主和终端维护者 |
-| 最后核对 | 2026-12-20 |
+| 最后核对 | 2026-12-21 |
 | 权威性 | 协议以 Rust 类型和端到端测试为准，页面描述当前实现 |
 
 [从双机示例开始](user/account-pm.md) · [设计选择](decisions/ADR-020-ACCOUNT-PM.md) · [本机工作台](15-personal-pm-and-work-architecture.md)
@@ -35,8 +35,8 @@ flowchart TD
 ## 一次请求
 
 1. [终端入口](../../crates/kiana-coding-agent/src/pm_remote/mod.rs)从用户设置读取 `pm.location`。项目级设置不能改写管家目的地址。账号服务使用绑定来源的设备凭据，浏览器使用同源会话。自托管地址只收到针对目标设备、HTTP 方法和正文摘要绑定的 30 秒一次性凭证。
-2. [对话与派工](../../crates/kiana-pm-core/src/conversation.rs)处理进度、项目查询和明确指定的任务。可选的[规划器](../../crates/kiana-pm-core/src/advice.rs)取最多八条近期消息、六项工单摘要和可用项目别名。它只提出答复或验收条件。推理在写锁之外完成。账本版本变化后拒绝过时建议。
-3. [选设备](../../crates/kiana-pm-core/src/routing.rs)先核对用户指定的设备，再检查项目归属、在线状态和读写、执行、联网能力。未获得唯一匹配时保留 `queued`，设置 `attention` 和可选的 `choices`。用户选择时按当下状态重新过滤。
+2. [对话与派工](../../crates/kiana-pm-core/src/conversation.rs)处理进度、项目查询和明确指定的任务。可选的[规划器](../../crates/kiana-pm-core/src/advice.rs)取最多八条近期消息、六项工单摘要和 48 项在线项目登记信息，包括用户填写的简介。它可以回复、建议验收条件，或用[共用工单提案](../../crates/kiana-pm-core/src/brief.rs)将一个目标拆成最多八项独立任务。推理在写锁之外完成。账本版本变化后拒绝过时建议。
+3. [选设备](../../crates/kiana-pm-core/src/routing.rs)先核对用户指定的设备，再检查项目归属、在线状态和读写、执行、联网能力。未获得唯一匹配时保留 `queued`，设置 `attention` 和可选的 `choices`。[提案路由](../../crates/kiana-pm-core/src/planner.rs)记录拒绝设备建议的原因。模型提案默认等待带 `confirmed` 的 `choose` 动作，确认时按当前登记重新过滤。仅账号设置 `autoRead` 允许直接派出匹配的只读提案。
 4. [存储接口](../../crates/kiana-pm-core/src/store.rs)以单个版本写入对话、偏好和工单。云端由 [Account 对象](../../cloud/src/service/relay/pm.rs)串行处理，自托管由[本机宿主](../../crates/kiana-server/src/personal_pm/mod.rs)和[独占文件锁](../../crates/kiana-session/src/personal_home/account.rs)保证单写者。最近 128 个请求编号用于去重。跨进程断线后先读工单，避免使用新编号重复提交。
 5. [中继](../../cloud/src/route.rs)将 `taskId`、发起者、接收者和有效期绑定。设备通过 [Work 消息](../../crates/kiana-protocol/src/mesh_sync/relay/work.rs)回报项目工单号及审批。每个审批决定绑定到请求号。允许操作需要二次确认，过期或已经处理的决定失效。
 6. [执行者](../../crates/kiana-coding-agent/src/executor/tickets.rs)以项目为单位核对目录、信任和额度。只有当项目实际验收通过且回执有效时，管家才记录 `accepted`。检查无法判定时为 `needs_review`。连接层的成功和模型的总结都不足以通过验收。
@@ -59,5 +59,6 @@ flowchart TD
 运行 `cargo test --locked -p kiana-pm-core` 和 `python3 scripts/check_wasm_portability.py --strict-all --compile`。按[账号服务说明](../../cloud/README.md)完成 Worker 和 CLI 构建后，设置 `KIANA_TEST_BIN`、`KIANA_PLAYWRIGHT`，在 `cloud` 执行 `npm test`。未设置这两个变量时，涉及终端或浏览器的测试会跳过。
 
 - [双机同组测试](../../cloud/test/pm_cli.test.mjs)分别连接 Durable Object 与文件存储，验证对话、设备选择、派工、确认、重复决定、模型约束和自托管重启。
+- [双项目规划测试](../../cloud/test/pm_planner.test.mjs)用两个实际执行者核对自然语言拆单、沙箱执行、设备错配、确认前不派发与手机端设置。
 - [协议测试](../../cloud/test/pm_wire.test.mjs)覆盖账号隔离、跨站请求、单次授权与只读连接。
 - [浏览器测试](../../cloud/test/pm_web.test.mjs)启动实际执行设备、桌面和手机视口，验证两秒同步、审批继续、超时清屏和窄屏布局。[推送测试](../../cloud/test/push.test.mjs)核验本地 VAPID 请求。外部 OAuth、模型和推送网关由测试服务代替。

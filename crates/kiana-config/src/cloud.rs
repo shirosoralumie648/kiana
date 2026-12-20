@@ -183,12 +183,16 @@ impl DeviceSession {
     pub async fn update_executor(
         &self,
         projects: &[String],
+        descriptions: &std::collections::BTreeMap<String, String>,
         capabilities: &[MeshCapability],
         allow_write: bool,
         allow_network: bool,
     ) -> Result<(), String> {
-        let body = json!({ "projects": projects, "capabilities": capabilities,
+        let mut body = json!({ "projects": projects, "capabilities": capabilities,
             "allowWrite": allow_write, "allowNetwork": allow_network });
+        if !descriptions.is_empty() {
+            body["descriptions"] = json!(descriptions);
+        }
         let request = self
             .request(Method::PUT, "/api/devices/self/executor")?
             .header("Content-Type", "application/json")

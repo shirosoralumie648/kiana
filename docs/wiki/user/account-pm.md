@@ -68,9 +68,35 @@ kiana work pm cancel TASK_ID
 
 ## 可选的对话模型
 
-默认按项目、设备、验收条件和内置问答处理，不调用云端模型做规划。项目执行仍使用工作机自己的模型。要开放自由对话，可以从[账号的托管模型列表](models-and-providers.md#使用账号中的托管模型)选择支持 Chat Completions 的模型，运行 `kiana work pm model 模型编号`。该选择对使用这份管家的所有客户端生效，消耗账号额度。运行 `kiana work pm model -` 关闭。
+在网页的 **管家设置 → 管家规划模型** 选择支持 Chat Completions 的[托管模型](models-and-providers.md#使用账号中的托管模型)，或运行 `kiana work pm model 模型编号`。设置在同一账号内同步。未选择模型时，PM 保留固定问答和按项目、设备、验收条件派工的规则，回复会提示“当前未启用规划模型”。运行 `kiana work pm model -` 可随时关闭。
 
-规划会把本次问题、最多八条近期对话的截取、六项工单摘要及在线项目别名交给所选模型。明确使用 `@项目`、提供验收条件或查询内置进度时跳过规划。模型只能建议答复或验收条件。设备、权限、审批和验收结果由服务与实际执行者校验。规划期间状态变动时可能要求刷新。
+### 一句话交代两个项目
+
+在两台已登录的电脑上分别登记 `gallery` 和 `billing`。启动执行者时可以用 `--project-description` 说明项目用途。这里的别名必须已经登记，简介由你主动填写，请避开密钥、个人信息和本机路径。
+
+```sh
+# 相册项目的工作机
+kiana work link gallery
+kiana daemon --executor --allow-root "$PWD" --project-description "gallery=相册网站"
+
+# 账单项目的工作机，需要能运行测试的沙箱
+kiana work link billing
+kiana daemon --executor --allow-root "$PWD" --allow-write --allow-execute --project-description "billing=账单服务"
+```
+
+启用规划后，直接输入“检查 gallery 的 README，再跑一下 billing 的测试”。管家可以一次提出 1 到 8 张工单。打开 **需要你**，逐张查看目标项目、建议设备、读写与执行权限、联网需求、验收条件和建议理由。先点选设备，再核对确认。终端里用 F3 查看，选择一行后按两次 Enter。命令行也可以操作。
+
+```sh
+kiana work pm send "检查 gallery 的 README，再跑一下 billing 的测试" --json
+kiana work pm status
+kiana work pm choose TASK_ID DEVICE_ID gallery --confirm
+kiana work pm choose OTHER_TASK_ID OTHER_DEVICE_ID billing --confirm
+```
+
+- 所有模型提案默认都需确认。选择网页里的“只读提案 → 自动派工”或运行 `kiana work pm auto-read on`，可以自动派发目标明确、权限满足的只读任务。用 `kiana work pm auto-read off` 恢复。写入、执行或联网的提案始终先等确认。设备仍可能针对具体操作另发审批。
+- 你指定的设备优先。建议的设备离线、未登记该项目或权限不足时，工单会停在“需要你”，保留原因。项目有歧义时只展示匹配候选。确认时会重新核对设备，不能用旧卡绕过权限变化。两份结果分别验收。
+- 规划消耗账号额度。模型会收到本次请求、最近 8 条对话的截取、6 项工单摘要以及最多 48 项在线登记信息，包括项目别名、可选简介、设备编号、设备名与可用权限。每项工作的本地模型和工具仍由执行设备配置。
+- 显式以 `@项目` 开头、已经给出验收条件或查询内置进度时沿用原来的规则，跳过模型。规划期间账本改变时应先刷新，避免重复派工。
 
 ## 自托管 PM
 

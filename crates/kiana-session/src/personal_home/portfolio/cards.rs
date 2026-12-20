@@ -9,6 +9,8 @@ const STALE: &str = "项目、工单或前置条件已改变，请重新核对�
 #[serde(rename_all = "camelCase")]
 pub struct DispatchCard {
     project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) suggestion: Option<String>,
     objective: String,
     checks: Vec<String>,
     after: Vec<String>,
@@ -97,6 +99,7 @@ impl DispatchCard {
         check_proposal(root, project, after, view)?;
         let state = projection::snapshot(root)?;
         let mut card = Self {
+            suggestion: None,
             project: project.into(),
             objective: objective.into(),
             checks: checks.into(),
@@ -118,6 +121,7 @@ impl DispatchCard {
         let state = projection::snapshot(root)?;
         let t = state.tickets.iter().find(|t| t.id == id).ok_or(STALE)?;
         let mut card = Self {
+            suggestion: None,
             project: t.project.clone(),
             objective: t.objective.clone(),
             checks: t.acceptance_criteria.clone(),

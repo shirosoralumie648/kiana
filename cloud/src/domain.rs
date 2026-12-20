@@ -95,6 +95,8 @@ impl Enrollment {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ceiling {
     pub projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub descriptions: std::collections::BTreeMap<String, String>,
     pub capabilities: Vec<MeshCapability>,
     pub allow_write: bool,
     pub allow_network: bool,
@@ -105,6 +107,11 @@ impl Ceiling {
         self.projects.len() <= 64
             && self.projects.iter().all(|a| valid_alias(a))
             && self.projects.iter().collect::<BTreeSet<_>>().len() == self.projects.len()
+            && self.descriptions.iter().all(|(alias, description)| {
+                self.projects.contains(alias)
+                    && description.len() <= 256
+                    && safe_label(description, 256)
+            })
             && self.capabilities.len() <= 4
             && self
                 .capabilities

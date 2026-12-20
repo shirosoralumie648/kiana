@@ -14,7 +14,8 @@ mod screen;
 const HELP: &str = "kiana work pm [status] [--json]
 kiana work pm send <消息> [--project 别名] [--device 名称或编号] [--accept 验收项]...
     [--write | --execute [--network]] [--timeout 秒] [--wait] [--json]
-kiana work pm choose <派工号> <设备> <项目> [--wait]
+kiana work pm choose <派工号> <设备> <项目> [--confirm] [--wait]
+kiana work pm auto-read <on|off>
 kiana work pm approve <派工号> <请求号> [--ticket] --confirm
 kiana work pm deny <派工号> <请求号> [原因]
 kiana work pm cancel <派工号>
@@ -118,8 +119,13 @@ fn command(words: &[&str]) -> Result<Action, String> {
             data["acceptanceCriteria"] = json!(checks);
             data
         }
-        ["choose", id, device, project] => {
-            json!({"type":"choose","taskId":id,"device":device,"project":project})
+        ["choose", id, device, project, flags @ ..]
+            if flags.is_empty() || flags == ["--confirm"] =>
+        {
+            json!({"type":"choose","taskId":id,"device":device,"project":project,"confirmed":!flags.is_empty()})
+        }
+        ["auto-read", enabled @ ("on" | "off")] => {
+            json!({"type":"auto_read","enabled":*enabled=="on"})
         }
         ["approve", id, req, flags @ ..]
             if flags.contains(&"--confirm")
@@ -218,6 +224,31 @@ fn array<'a>(v: &'a Value, field: &str) -> &'a [Value] {
     v[field].as_array().map_or(&[], Vec::as_slice)
 }
 
+fn planning_details(task: &Value) -> String {
+    let plan = &task["plan"];
+    if !plan.is_object() {
+        return String::new();
+    }
+    let checks = array(task, "acceptanceCriteria")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("、");
+    format!(
+        "\n建议设备 {} · 权限 {} · 联网 {}\n{} {}\n验收 {}",
+        val(plan, "suggestedDevice"),
+        val(task, "access"),
+        if task["network"] == true {
+            "允许"
+        } else {
+            "禁止"
+        },
+        val(plan, "reason"),
+        val(plan, "routingNote"),
+        checks
+    )
+}
+
 fn lines(view: &Value) -> Vec<String> {
     let mut out = vec!["Kiana Work · 私人管家".into()];
     for line in array(view, "conversation").iter().rev().take(6).rev() {
@@ -235,6 +266,14 @@ fn lines(view: &Value) -> Vec<String> {
             val(item, "state"),
             val(item, "objective")
         )));
+        if item["plan"].is_object() {
+            out.push(clean(&planning_details(item)));
+            if item["state"] == "queued" && item["device"].is_null() {
+                out.push(
+                    "  核对后用 kiana work pm choose <派工号> <设备> <项目> --confirm 派工".into(),
+                );
+            }
+        }
         for c in array(item, "choices") {
             out.push(clean(&format!(
                 "  可选设备  {}  {}  {}",

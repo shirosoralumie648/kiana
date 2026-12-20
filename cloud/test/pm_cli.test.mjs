@@ -106,7 +106,12 @@ for(const storage of ['cloud','host']){
     assert.notEqual(await refused.done,0);
     assert.equal((await call(a,'status')).revision,chat.revision);
     a.model.action='read';
-    const planned=await call(b,'send','PM_PLAN 检查项目说明','--wait');
+    const proposed=await call(b,'send','PM_PLAN 检查项目说明','--wait');
+    const card=proposed.tickets[0];
+    assert.equal(card.attention,'confirm_dispatch');
+    assert.equal(card.device,null);
+    assert.equal(a.model.workers,3);
+    const planned=await call(b,'choose',card.taskId,a.device.id,'gallery','--confirm','--wait');
     assert.equal(planned.tickets[0].state,'accepted');
     assert.deepEqual(planned.tickets[0].acceptanceCriteria,['file:README.md exists']);
     assert.equal(a.model.workers,4);

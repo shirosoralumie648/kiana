@@ -43,7 +43,7 @@ function connection(text,ok=false){
 function controls(){
   $('#send').disabled=busy||!ready||!input.value.trim();
   $('#scope').disabled=busy;
-  $('#planner').disabled=$('#project').disabled=busy;
+  $('#auto-read').disabled=$('#planner').disabled=$('#project').disabled=busy;
   input.readOnly=busy;
   $('#mode').textContent=busy?'正在提交…':view?.preferences.model?
     '管家 · '+view.preferences.model:'任务由你授权的设备执行';
@@ -167,8 +167,7 @@ async function send(action){
   if(action.type==='message'){
     input.value='';options=fresh();scopeLabel();controls();
     showTab('chat');
-    const own=view.tickets.find(t=>t.taskId.startsWith('pm-'+id+'-'));
-    if(own&&waiting(own))showTab('needs');
+    if(view.tickets.some(t=>t.taskId.startsWith('pm-'+id+'-')&&waiting(t)))showTab('needs');
   }
   return true;
 }
@@ -274,6 +273,7 @@ $('#settings').onclick=async()=>{
   const projects=view.devices.flatMap(d=>d.ceiling.projects.map(p=>[p,p]));
   preferenceList($('#project'),projects,view.preferences.project,'根据消息选择');
   preferenceList($('#planner'),[],view.preferences.model,'关闭模型规划');
+  $('#auto-read').value=view.preferences.autoRead?'on':'off';
   $('#preferences').showModal();
   pushSettings();
   try{
@@ -290,6 +290,13 @@ for(const [selector,field,type] of [['#project','project','preferences'],['#plan
     }
   };
 }
+$('#auto-read').onchange=async()=>{
+  const el=$('#auto-read'),before=view.preferences.autoRead;
+  if(!await send({type:'auto_read',enabled:el.value==='on'})){
+    el.value=before?'on':'off';
+    $('#preferences').close();
+  }
+};
 $('#close').onclick=()=>$('#preferences').close();
 $('#logout').onclick=async()=>{
   const was=account;

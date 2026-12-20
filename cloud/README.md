@@ -27,7 +27,7 @@ GITHUB_CLIENT_SECRET=本地应用的客户端密钥
 
 同一账号的管家和中继共用一个 SQLite Durable Object。现有 `ACCOUNTS` 绑定即可支持 `GET /api/pm` 和 `POST /api/pm`。无需额外的目录挂载或执行权限。部署后按[多设备管家](../docs/wiki/user/account-pm.md)登记执行者，选择云端或自托管 PM。模型规划默认关闭。
 
-本地验收时设置 `KIANA_TEST_BIN` 为本次构建的 kiana 绝对路径，构建 Worker 后运行 `node --test --test-concurrency=1 test/pm_wire.test.mjs test/pm_cli.test.mjs`。测试使用本地模拟的 OAuth 和模型响应，实际启动终端、执行者、账号服务和自托管 PM。
+本地验收时设置 `KIANA_TEST_BIN` 为本次构建的 kiana 绝对路径，构建 Worker 后运行 `node --test --test-concurrency=1 test/pm_wire.test.mjs test/pm_cli.test.mjs test/pm_planner.test.mjs`。测试使用本地模拟的 OAuth 和模型响应，实际启动终端、执行者、账号服务和自托管 PM。规划测试需要能运行项目沙箱，在 Linux 上安装 bubblewrap。
 
 ## 浏览器推送
 

@@ -82,6 +82,9 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         card["objective"].as_str().unwrap_or_default(),
         false,
     );
+    if let Some(note) = card["suggestion"].as_str() {
+        section("管家建议", note, false);
+    }
     let checks = card["checks"]
         .as_array()
         .into_iter()

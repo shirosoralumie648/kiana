@@ -69,7 +69,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
                 .join("、");
             items.push(Row {
                 title: format!("{state}  {title}"),
-                details: format!("{id} · {checks}"),
+                details: format!("{id} · {checks}{}", planning_details(task)),
                 action: None,
             });
             continue;
@@ -95,13 +95,17 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
         }
         for option in array(task, "choices") {
             items.push(Row{title:format!("派给 {} · {}",val(option,"name"),val(option,"project")),
-                details:format!("{title}\n设备 {} · 权限 {} · 联网 {}",val(option,"device"),val(task,"access"), if task["network"]==true{"允许"}else{"禁止"}),
-                action:Some(json!({"type":"choose","taskId":id,"device":option["device"],"project":option["project"]}))});
+                details:format!("{title}\n设备 {} · 权限 {} · 联网 {}{}",val(option,"device"),val(task,"access"), if task["network"]==true{"允许"}else{"禁止"},planning_details(task)),
+                action:Some(json!({"type":"choose","taskId":id,"device":option["device"],"project":option["project"],"confirmed":true}))});
         }
         if task["attention"].is_string() && array(task, "choices").is_empty() {
             items.push(Row {
                 title: format!("请核对 · {title}"),
-                details: format!("{id} · {}", val(task, "attention")),
+                details: format!(
+                    "{id} · {}{}",
+                    val(task, "attention"),
+                    planning_details(task)
+                ),
                 action: None,
             });
         }

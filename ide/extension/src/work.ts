@@ -22,6 +22,7 @@ type Ticket = {
   access?: string;
   attention?: string;
   choices?: Choice[];
+  plan?: { reason: string; routingNote: string; suggestedDevice?: string };
   approvals?: Card[];
   acceptanceCriteria?: string[];
   network?: boolean;
@@ -157,6 +158,9 @@ export class Work {
     const id = ticket.taskId;
     const contract = [
       ticket.objective,
+      ticket.plan?.reason,
+      ticket.plan?.routingNote,
+      ticket.plan?.suggestedDevice,
       ticket.project,
       ticket.device,
       ticket.access + (ticket.network ? ' + network' : ''),
@@ -169,7 +173,7 @@ export class Work {
       options.push({
         label: '派给 ' + choice.name + ' · ' + choice.project,
         detail: contract + '\n' + choice.device + ' · ' + choice.project,
-        args: ['choose', id, choice.device, choice.project],
+        args: ['choose', id, choice.device, choice.project, '--confirm'],
       });
     }
     for (const a of ticket.approvals ?? []) {

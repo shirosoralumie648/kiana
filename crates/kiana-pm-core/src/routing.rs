@@ -17,6 +17,8 @@ pub enum Access {
 #[serde(rename_all = "camelCase")]
 pub struct Ceiling {
     pub projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub descriptions: std::collections::BTreeMap<String, String>,
     pub capabilities: Vec<MeshCapability>,
     pub allow_write: bool,
     pub allow_network: bool,

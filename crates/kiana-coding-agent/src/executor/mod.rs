@@ -24,7 +24,7 @@ use kiana_server::mesh_client::channel as link;
 mod service;
 mod tickets;
 
-const HELP: &str = "kiana daemon --executor --allow-root <目录>... [--project <已登记别名>]...
+const HELP: &str = "kiana daemon --executor --allow-root <目录>... [--project <已登记别名>]...\n    [--project-description <别名=公开给账号规划模型的简介>]...
                       [--allow-write [--allow-execute [--allow-network]]]
 kiana daemon status [--json]
 kiana daemon pause | resume | stop
@@ -85,12 +85,14 @@ struct Config {
     root: PathBuf,
     ceiling: MeshLocalCeiling,
     projects: BTreeMap<String, PathBuf>,
+    descriptions: BTreeMap<String, String>,
 }
 
 impl Config {
     fn parse(mut flags: &[&str]) -> Result<Self, String> {
         let mut ceiling = MeshLocalCeiling::default();
         let mut names = Vec::new();
+        let mut descriptions = BTreeMap::new();
         while let [flag, rest @ ..] = flags {
             flags = rest;
             match *flag {
@@ -100,6 +102,22 @@ impl Config {
                 }
                 "--allow-execute" => ceiling.allow_execute = true,
                 "--allow-network" => ceiling.allow_network = true,
+                "--project-description" => {
+                    let [arg, tail @ ..] = flags else {
+                        return Err(HELP.into());
+                    };
+                    flags = tail;
+                    let (alias, about) = arg.split_once('=').ok_or(HELP)?;
+                    if about.trim().is_empty()
+                        || about.len() > 256
+                        || about.chars().any(char::is_control)
+                        || descriptions
+                            .insert(alias.to_owned(), about.trim().to_owned())
+                            .is_some()
+                    {
+                        return Err("项目简介须唯一，长度为 1 到 256 字节。".into());
+                    }
+                }
                 "--allow-root" | "--project" => {
                     let [arg, tail @ ..] = flags else {
                         return Err(HELP.into());
@@ -143,6 +161,12 @@ impl Config {
                     .then(|| (alias.to_owned(), site))
             })
             .collect::<BTreeMap<_, _>>();
+        if descriptions
+            .keys()
+            .any(|alias| !projects.contains_key(alias))
+        {
+            return Err("只能描述本次开放的已登记项目。".into());
+        }
         if projects.len() > 64 {
             return Err("最多开放 64 个项目，请用 --project 限定范围。".into());
         }
@@ -158,6 +182,7 @@ impl Config {
             root,
             ceiling,
             projects,
+            descriptions,
         })
     }
 
@@ -175,10 +200,16 @@ impl Config {
                 ]);
             }
         }
+        let empty = BTreeMap::new();
         tokio::time::timeout(
             Duration::from_secs(4),
             session.update_executor(
                 &names,
+                if available {
+                    &self.descriptions
+                } else {
+                    &empty
+                },
                 &caps,
                 available && self.ceiling.allow_write,
                 available && self.ceiling.allow_network,

@@ -62,7 +62,7 @@ pub async fn apply(
 pub async fn apply_advised(
     backend: &impl Store,
     devices: &[Device],
-    mut request: Request,
+    request: Request,
     now: u64,
     proposal: Option<Proposal>,
 ) -> Result<(Desk, Vec<Outbound>), Error> {
@@ -73,34 +73,22 @@ pub async fn apply_advised(
             return Err(Error::Invalid);
         }
         let id = request.id.clone();
-        let mut reply = false;
-        if let Some(proposal) = proposal {
+        let advice = if let Some(proposal) = proposal {
             if proposal.revision != desk.revision
                 || desk.planning_request(&request, devices).is_none()
             {
                 return Err(Error::Conflict);
             }
-            let Action::Message {
-                text,
-                acceptance_criteria,
-                ..
-            } = &mut request.action
-            else {
-                return Err(Error::Invalid);
-            };
-            match proposal.advice {
-                Advice::Dispatch {
-                    acceptance_criteria: checks,
-                } => *acceptance_criteria = checks,
-                Advice::Reply { text: answer } => {
-                    desk.record(now, "user", text.trim().to_owned(), None);
-                    desk.record(now, "pm", answer, None);
-                    reply = true;
-                }
-            }
-        }
-        if !reply {
-            out.extend(desk.command(request, devices, now)?);
+            proposal.advice.validate()?;
+            Some(proposal.advice)
+        } else {
+            None
+        };
+        let no_model =
+            desk.preferences.model.is_none() && matches!(request.action, Action::Message { .. });
+        out.extend(desk.command(request, devices, now, advice)?);
+        if no_model && let Some(reply) = desk.conversation.last_mut().filter(|m| m.role == "pm") {
+            reply.text.push_str(" 当前未启用规划模型。");
         }
         desk.seen.push(id);
         changed = true;
