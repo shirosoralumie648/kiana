@@ -83,7 +83,7 @@ async function github() {
   return server;
 }
 
-export async function startCloud(t, extraVars={}) {
+export async function startCloud(t, extraVars={},fixedPort) {
   const issuer=await github();
   const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
   let origin;
@@ -115,7 +115,7 @@ export async function startCloud(t, extraVars={}) {
   // Wrangler cannot inherit the listener. Minimize the release/bind gap and
   // retry only a confirmed bind collision, with the same migrated test DB.
   for (let attempt=1; ; attempt++) {
-    const port=await freePort();
+    const port=fixedPort??await freePort();
     origin='http://'+host+':'+port;
     log='';
     const args=[wrangler,'dev',...common,'--ip',host,'--port',String(port),
@@ -135,7 +135,7 @@ export async function startCloud(t, extraVars={}) {
       },60000);
       break;
     } catch (e) {
-      if(attempt>=4||child.exitCode===null||!/address already in use|EADDRINUSE/i.test(log))
+      if(fixedPort||attempt>=4||child.exitCode===null||!/address already in use|EADDRINUSE/i.test(log))
         throw Error(e.message+' '+log.slice(-950));
     }
   }
@@ -195,5 +195,5 @@ export async function startCloud(t, extraVars={}) {
     assert.equal(hello.deviceId,device.id);
     return {read,messages,ws,closed,send:msg=>ws.send(JSON.stringify(msg))};
   };
-  return {origin,send,browser,approve,enroll,connect,log:()=>log,state};
+  return {origin,send,browser,approve,enroll,connect,log:()=>log,state,config};
 }

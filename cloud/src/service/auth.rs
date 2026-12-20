@@ -106,11 +106,21 @@ impl Github {
                 secret: "local-only".into(),
             });
         }
-        let client = value(env, "GITHUB_CLIENT_ID").ok_or(configured)?;
+        // New installations keep both fields in secrets. Existing installations
+        // may still have the public client ID in a plain configuration variable.
+        let client = env
+            .secret("GITHUB_CLIENT_ID")
+            .ok()
+            .map(|s| s.to_string())
+            .or_else(|| value(env, "GITHUB_CLIENT_ID"))
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(configured)?;
         let secret = env
             .secret("GITHUB_CLIENT_SECRET")
-            .map_err(|_| configured)?
-            .to_string();
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(configured)?;
         Ok(Self {
             login,
             api,

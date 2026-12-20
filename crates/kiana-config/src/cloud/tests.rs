@@ -1,5 +1,34 @@
 use super::*;
 
+#[test]
+fn origin_precedence_never_falls_back_on_invalid_configuration() {
+    let packaged = Some("https://packaged.invalid/");
+    let legacy = Some("https://legacy.invalid");
+    assert_eq!(resolve_origin(None, None, None), Ok(None));
+    assert_eq!(
+        resolve_origin(None, Some(""), legacy).unwrap().as_deref(),
+        legacy
+    );
+    assert_eq!(
+        resolve_origin(None, packaged, legacy).unwrap().as_deref(),
+        Some("https://packaged.invalid")
+    );
+    let local = Some("http://127.0.0.1:8787");
+    assert_eq!(
+        resolve_origin(local, packaged, legacy).unwrap().as_deref(),
+        local
+    );
+    for bad in [
+        "http://remote.invalid",
+        "https://user@wrong.invalid",
+        "https://fake.invalid/evil",
+        "https://wrong.invalid?token=bad",
+    ] {
+        assert!(resolve_origin(Some(bad), packaged, legacy).is_err());
+        assert!(resolve_origin(None, Some(bad), legacy).is_err());
+    }
+}
+
 fn session() -> DeviceSession {
     let id = uuid::Uuid::new_v4().to_string();
     DeviceSession::new(

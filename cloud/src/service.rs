@@ -45,7 +45,14 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
                 "text/css",
             );
         }
-        (Method::Get, "/api/health") => return json(json!({"ok":true})),
+        (Method::Get, "/api/health") => {
+            // No database writes, secret values or provider identifiers.
+            let mut report = json!({"ok":true});
+            if req.url()?.query() == Some("details=1") {
+                report["push"] = json!(push::configuration(env));
+            }
+            return json(report);
+        }
         (Method::Get, "/api/auth/github") => return auth::start(req, env, &db, &origin).await,
         (Method::Get, "/api/auth/github/callback") => {
             return auth::callback(req, env, &db, &origin).await;

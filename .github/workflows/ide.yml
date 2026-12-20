@@ -35,6 +35,7 @@ jobs:
       CARGO_BUILD_JOBS: "4"
       CARGO_PROFILE_RELEASE_STRIP: symbols
       KIANA_IDE_TARGET: ${{ matrix.target }}
+      KIANA_DEFAULT_CLOUD_ORIGIN: ${{ inputs.revision && vars.KIANA_DEFAULT_CLOUD_ORIGIN || '' }}
     steps:
       - name: Keep long paths and source bytes on Windows
         if: runner.os == 'Windows'

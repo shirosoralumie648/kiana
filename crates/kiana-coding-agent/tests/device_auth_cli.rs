@@ -225,6 +225,34 @@ fn empty(directory: &Path) -> bool {
 }
 
 #[tokio::test]
+async fn unconfigured_account_login_explains_both_setup_paths_without_writes() {
+    if [
+        option_env!("KIANA_DEFAULT_CLOUD_ORIGIN"),
+        option_env!("KIANA_CLOUD_ORIGIN"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| !v.is_empty())
+    {
+        return;
+    }
+    let workspace = Workspace::new();
+    for args in [&["login"][..], &["login", "--device-code"][..]] {
+        let output = workspace.run(args, "").await;
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        for hint in [
+            "KIANA_API_BASE_URL",
+            "npm run deploy:setup",
+            "kiana auth login",
+        ] {
+            assert!(message.contains(hint), "{args:?} {message}");
+        }
+    }
+    workspace.assert_unchanged();
+}
+
+#[tokio::test]
 async fn cli_forms_show_help_and_fail_closed_offline_or_on_invalid_endpoint_without_writes() {
     let workspace = Workspace::new();
     let endpoint = "http://example.invalid";

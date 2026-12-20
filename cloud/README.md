@@ -2,6 +2,43 @@
 
 本目录是独立的 Rust 工作区。客户端和 Worker 从同一个 [kiana-protocol](../crates/kiana-protocol) 读写 Mesh 帧。账号和设备凭据摘要在 D1，每个账号一个 Durable Object，浏览器通过同源会话访问。Worker 不持有设备工作目录。
 
+## 从零部署
+
+以下命令从仓库的 `cloud` 目录执行。准备仓库指定的 Rust 工具链、Node.js 24.2 或更高版本、已开通 R2 的 Cloudflare 账号和一个 GitHub OAuth App。首次开通 R2 可能需要在控制台确认计费。脚本会在选中的账号里创建资源，并公开一个 `workers.dev` 地址。先核对账号 ID、费用和数据归属。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.8.7 --locked
+npm ci
+npx wrangler login
+npm run deploy:setup
+npm run doctor
+```
+
+1. 多账号环境先设置 `CLOUDFLARE_ACCOUNT_ID`。也可在运行环境中注入 `CLOUDFLARE_API_TOKEN`，权限需覆盖 Worker 和子域名的读写、D1 的读写以及 R2 的存储桶和对象读写。未注册 `workers.dev` 子域时，脚本会请你选择子域前缀。脚本仅在你确认后开始修改远端。
+2. 将脚本显示的完整回调地址填入 [GitHub OAuth App 设置](https://github.com/settings/developers)，格式为 `https://<Worker>.<子域>.workers.dev/api/auth/github/callback`。按提示输入客户端 ID 和密钥，输入时不回显。脚本在首次发布时将两者写入 Worker Secrets。需要推送时选择启用并提供 `mailto:` 或 HTTPS 联系方式。缺少密钥时才会生成 VAPID 私钥。
+3. 脚本先预演构建，再按名称查询或创建 D1、R2，使用 Wrangler 的迁移记录补齐 `migrations/` 中的 SQL 文件。默认 Worker 与 D1 名为 `kiana-account`，存储桶名为 `kiana-backups`。其他部署可使用 `npm run deploy:setup -- --name my-kiana`，对应数据库为 `my-kiana`，存储桶为 `my-kiana-backups`。为避免误接现有数据，已有同名 Worker 必须匹配服务地址和两个数据绑定。
+4. 脚本保留仓库里的 `wrangler.toml`，另写入忽略提交的 `.wrangler-setup-<Worker>.toml`。该配置引用预演生成的构建产物。密钥通过仓库外受限临时 JSON 文件交给 [Wrangler 的发布命令](https://developers.cloudflare.com/workers/configuration/secrets/)，调用结束即删除。不要将令牌写进参数、仓库文件或终端记录。重复运行会保留已配置的密钥，配置、静态文件和构建产物均无变化时跳过发布。如需重新发布可传 `--force`。轮换密钥请使用 `npx wrangler secret put GITHUB_CLIENT_SECRET --name kiana-account`。
+5. 使用输出的 `export KIANA_API_BASE_URL=…` 设置地址，执行 `kiana login --device-code` 并在浏览器核准，再运行 `kiana devices list`。新子域名刚注册时可能需要等待 DNS 生效。
+
+### 自检与故障定位
+
+`npm run doctor` 使用当前 Cloudflare 身份读取部署信息。自定义名称请传 `-- --name my-kiana`。自检会检查健康响应、实际绑定的 D1 迁移版本、OAuth Secrets 名称和授权跳转中的回调地址，在 R2 的 `doctor/` 前缀下写入并删除唯一测试对象，并按 Worker 发送推送时的规则检查 VAPID 配置。关闭推送是有效状态。自检返回非零时可按每项提示分别排查。OAuth 检查不会跟随到 GitHub，确认客户端密钥有效及 GitHub 后台的回调设置仍需实际完成一次登录。
+
+本地运行 `npm run dev` 后可在另一终端执行 `npm run doctor -- --local http://127.0.0.1:8787`。本地数据目录改过时，追加相同的 `--persist-to <目录>`，不要指向生产凭据。
+
+无人值守部署可从密钥管理器提供 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET` 后，显式执行 `npm run deploy:setup -- --yes`。账号仍缺子域时另设 `KIANA_WORKERS_SUBDOMAIN`。可选的 `PM_VAPID_SUBJECT` 会开启推送。脚本没有绑定到分支推送，只有执行部署命令才会发布。
+
+### 给发行包设置默认账号地址
+
+发布前可设置仓库 Actions 变量 `KIANA_DEFAULT_CLOUD_ORIGIN`。CLI 及发布版 IDE 的编译步骤读取该公开 HTTPS 源。自行编译时可在仓库根目录执行以下命令，先替换示例域名。
+
+```sh
+KIANA_DEFAULT_CLOUD_ORIGIN=https://kiana.example.org cargo build --locked --release -p kiana-coding-agent --bin kiana
+```
+
+运行时设置的 `KIANA_API_BASE_URL` 优先，旧编译变量 `KIANA_CLOUD_ORIGIN` 继续兼容。未配置时没有公共服务兜底。账号地址只接受 HTTPS 源或本机回环 HTTP 源，不能包含凭据、路径、查询或片段。设备凭据仍绑定到签发地址。
+
 ## 本地开发
 
 安装仓库指定的 Rust 工具链、Node.js 24 或更高版本，以及构建工具所需的系统开发包。Linux 可使用 libssl-dev 和 pkg-config。以下命令在本目录运行。
@@ -97,11 +134,11 @@ KIANA_PLAYWRIGHT=playwright KIANA_TEST_BIN=/absolute/path/to/kiana npm test
 
 构建命令使用 Wrangler 的 dry-run。测试为每个用例启动独立的本地 Worker、SQLite/D1、Durable Objects 和 R2。GitHub 授权服务由回环 HTTP 测试进程提供，经过状态校验、PKCE、授权码交换和身份读取全流程。只有本地回环请求才可使用 `LOCAL_GITHUB_ORIGIN`，该选项不会读取真实 OAuth 密钥。未指定 `KIANA_TEST_BIN` 或 `KIANA_PLAYWRIGHT` 会分别跳过终端联调或浏览器测试。CI 同时运行两类测试。若更新 SDK，保持 worker、worker-build、wasm-bindgen 的版本匹配。
 
-## 部署到自己的账号
+## 手动部署到自己的账号
 
 1. 使用 `npx wrangler login` 授权，运行 `npx wrangler d1 create kiana-account` 和 `npx wrangler r2 bucket create kiana-backups`。在自己的配置副本中替换 `database_id` 占位值、Worker 名和存储桶名。
 2. 在配置副本的 `[vars]` 中设置 `PUBLIC_ORIGIN` 为该部署唯一的 HTTPS 源，例如 `https://kiana.example.org`，以及 `GITHUB_CLIENT_ID`。把 GitHub 回调改为同一源的 `/api/auth/github/callback`。通过 `npx wrangler secret put GITHUB_CLIENT_SECRET` 写入密钥。
 3. 对目标配置运行 `npx wrangler d1 migrations apply DB --remote`，检查 `npm run build` 的绑定与体积，确认后用 `npx wrangler deploy` 发布。使用独立配置文件时，每条 Wrangler 命令都带相同的 `--config` 参数。首次发布须保留 Durable Object migration。
-4. 运行客户端前设置 `KIANA_API_BASE_URL`，或为自己打包的 CLI 在编译期设置 `KIANA_CLOUD_ORIGIN`。先用两个测试用户确认设备隔离和吊销，再接入实际项目。禁止代理记录 Authorization、Cookie、查询字符串和请求正文。
+4. 运行客户端前设置 `KIANA_API_BASE_URL`，或为自己打包的 CLI 在编译期设置 `KIANA_DEFAULT_CLOUD_ORIGIN`。先用两个测试用户确认设备隔离和吊销，再接入实际项目。禁止代理记录 Authorization、Cookie、查询字符串和请求正文。
 
 实现与运维参考 [Rust Workers](https://developers.cloudflare.com/workers/languages/rust/)、[Durable Object WebSocket](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)、[D1 预编译语句](https://developers.cloudflare.com/d1/worker-api/prepared-statements/) 和 [GitHub OAuth](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)。

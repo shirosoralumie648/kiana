@@ -94,6 +94,9 @@ pub fn print_auth_command_help(output: &crate::cli::setup::Output) {
         help.push('\n');
     }
     help.push_str("\nKiana 云端设备授权（SSH 或当前机器没有浏览器时，在其他设备确认）\n");
+    help.push_str(
+        "  kiana login                                使用内置服务地址或 KIANA_API_BASE_URL 登录\n",
+    );
     help.push_str("  kiana login --device-code [--name <设备名>]  登记并保存本机身份\n");
     help.push_str("  kiana auth device-code                     临时验证，不保存凭据\n");
     help.push_str("  kiana devices list | revoke <ID> | logout  管理已登记设备\n");

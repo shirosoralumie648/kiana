@@ -173,6 +173,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_STRIP: "symbols"
       KIANA_RELEASE_UPDATE_KEYS: ${{ needs.prepare.outputs.update_keys }}
+      KIANA_DEFAULT_CLOUD_ORIGIN: ${{ vars.KIANA_DEFAULT_CLOUD_ORIGIN }}
     steps:
       - name: Preserve source bytes and long paths in both Windows checkouts
         if: runner.os == 'Windows'

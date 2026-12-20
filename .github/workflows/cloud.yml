@@ -54,3 +54,9 @@ jobs:
           npm run build
           npx --no-install playwright install --with-deps chromium
           KIANA_PLAYWRIGHT=playwright KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana" npm test
+      - name: Test login with only a build-time service origin
+        env:
+          KIANA_DEFAULT_CLOUD_ORIGIN: http://127.0.0.1:18673
+        run: |
+          cargo build --locked -p kiana-coding-agent --bin kiana
+          KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana" node --test cloud/test/compiled_origin.mjs

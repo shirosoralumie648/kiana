@@ -42,8 +42,9 @@ async fn request(
 }
 
 async fn run_online(output: &Output, name: Option<String>) -> Result<(), &'static str> {
-    let base =
-        cloud_origin()?.ok_or("Set KIANA_API_BASE_URL to the device authorization Worker")?;
+    let base = cloud_origin()?.ok_or(
+        "未配置 Kiana 账号服务。请将 KIANA_API_BASE_URL 设为可信服务的 HTTPS 地址，再运行 kiana login --device-code。\n自托管请在仓库 cloud 目录运行 npm ci 和 npm run deploy:setup，详见 cloud/README.md。\n如需登录模型供应商，请使用 kiana auth login --provider <名称>。"
+    )?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -91,6 +92,7 @@ async fn run_online(output: &Output, name: Option<String>) -> Result<(), &'stati
 }
 
 const USAGE: &str = "Usage: kiana auth device-code [--ephemeral] [--offline]
+       kiana login
        kiana login --device-code [--name <设备名>] [--ephemeral]
        kiana devices list [--json] | usage [--json] | revoke <ID> | logout [--local]
 

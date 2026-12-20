@@ -56,7 +56,7 @@ kiana telemetry clear
 
 [事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、堆栈地址、设备或账号标识。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
 
-队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体只有 `version` 和 `events`，不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按日聚合。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则读取构建时的 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
+队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体只有 `version` 和 `events`，不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按日聚合。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
 
 ## 安装遥测
 
@@ -125,17 +125,17 @@ kiana telemetry clear
 
 ## 外部服务端点
 
-Kiana 不内置任何上游服务域名，也不会回退到外部 Kiana 站点。所有 Kiana 自建服务统一由以下变量配置：
+源码默认不指定公共账号站点。打包者可为设备登录和自愿开启的产品遥测指定[账号服务地址](cloud.md#从零部署)。安装遥测、托管更新和分享链接仍分别使用下表中的运行时设置。
 
 | 环境变量 | 作用 | 默认 | 自身未配置或为空时 |
 | --- | --- | --- | --- |
-| `KIANA_API_BASE_URL` | Kiana 自建服务的根地址 | 无 | 相关网络功能不可用（不会回退到任何默认域名） |
+| `KIANA_API_BASE_URL` | Kiana 自建服务的根地址 | 无 | 设备登录和产品遥测可用编译时指定的账号地址，其他功能见下文 |
 | `KIANA_INSTALLER_API_BASE` | 托管更新的 release API | `KIANA_API_BASE_URL` + `/api/installer/releases` | 回退到派生值；`KIANA_API_BASE_URL` 也没有时托管更新报“不可用” |
 | `KIANA_SHARE_VIEWER_URL` | `/share` 查看器链接的 base URL | `KIANA_API_BASE_URL` + `/session/` | 回退到派生值；两者都没有时 gist 仍可创建，但不显示查看器链接 |
 
 取值细节：
 
-- `KIANA_API_BASE_URL` 会 trim 首尾空白、去掉末尾所有 `/`；不校验 URL 格式，请写完整的 `http(s)://` 地址。
+- `KIANA_API_BASE_URL` 会 trim 首尾空白、去掉末尾所有 `/`；账号服务会校验来源，只接受 HTTPS 源或本机回环 HTTP 源。
 - `KIANA_INSTALLER_API_BASE` 会 trim；空串按未设置处理。
 - `KIANA_SHARE_VIEWER_URL` 只判断非空、**不 trim**，首尾空白会原样进入链接。
 

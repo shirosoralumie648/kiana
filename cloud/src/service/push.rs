@@ -30,6 +30,18 @@ struct Keys {
     subject: String,
 }
 
+/// Reuse the same checks as actual delivery. An unconfigured deployment
+/// may leave push off and still use the live WebSocket.
+pub(super) fn configuration(env: &Env) -> &'static str {
+    if keys(env).is_some() {
+        "configured"
+    } else if value(env, "PM_VAPID_SUBJECT").is_none() && env.secret("PM_VAPID_JWK").is_err() {
+        "off"
+    } else {
+        "invalid"
+    }
+}
+
 fn keys(env: &Env) -> Option<Keys> {
     let secret = env.secret("PM_VAPID_JWK").ok()?.to_string();
     let jwk: Value = serde_json::from_str(&secret).ok()?;

@@ -27,9 +27,25 @@ pub const CLOUD_PROVIDER: &str = "kiana";
 /// Resolve the account service only when explicitly connecting. Unconfigured
 /// builds do not inherit an unverified public host as a credential recipient.
 pub fn cloud_origin() -> Result<Option<String>, &'static str> {
-    get_api_base_url()
-        .or_else(|| option_env!("KIANA_CLOUD_ORIGIN").map(str::to_owned))
-        .map(|raw| validate_origin(&raw))
+    resolve_origin(
+        get_api_base_url().as_deref(),
+        option_env!("KIANA_DEFAULT_CLOUD_ORIGIN"),
+        option_env!("KIANA_CLOUD_ORIGIN"),
+    )
+}
+
+// Explicit runtime configuration wins. An invalid destination must never
+// silently fall through to a different issuer. Retain the old build flag for
+// distributions that already package a self-hosted Kiana service.
+fn resolve_origin(
+    runtime: Option<&str>,
+    packaged: Option<&str>,
+    legacy: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    runtime
+        .or_else(|| packaged.filter(|s| !s.is_empty()))
+        .or_else(|| legacy.filter(|s| !s.is_empty()))
+        .map(validate_origin)
         .transpose()
 }
 

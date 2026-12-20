@@ -33,8 +33,8 @@ export function terminal(t,origin,name) {
     assert.equal(await proc.done,0,[args[0],proc.err.slice(0,160)].join(' '));
     return proc.out;
   };
-  const login=async (cloud,owner)=>{
-    const proc=run(['login','--device-code','--name',name]);
+  const login=async (cloud,owner,plain=false)=>{
+    const proc=run(plain?['login']:['login','--device-code','--name',name]);
     const code=await waitFor(()=>{
       if(proc.child.exitCode!==null)throw Error('Login exited: '+proc.err.slice(0,120));
       return proc.out.match(/KIAN-[0-9]{6}/)?.[0];

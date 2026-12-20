@@ -126,10 +126,7 @@ async fn dispatch_cloud_commands(
                 .await,
         );
     }
-    if command == Some("login")
-        && (device_code_flag(&args[1..]).is_some()
-            || args.len() == 1 && kiana_config::cloud::cloud_origin().ok().flatten().is_some())
-    {
+    if command == Some("login") && (args.len() == 1 || device_code_flag(&args[1..]).is_some()) {
         let mut options = args[1..].to_vec();
         if let Some(flag) = device_code_flag(&options) {
             options.remove(flag);

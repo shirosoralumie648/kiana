@@ -2,6 +2,24 @@
 
 Kiana 的本机 Agent 和 Work 默认可以独立运行。使用多设备功能前，先取得你信任的 Kiana 账号服务地址。[自托管步骤](../../../cloud/README.md) 包含本地测试和部署方法。
 
+## 从零部署
+
+如果发行包没有默认账号地址，你可以使用可信管理员提供的地址，也可以自己部署。自托管会在 Cloudflare 上公开服务并使用 D1、R2 和 Durable Objects，可能产生费用。先确认账号已开通 R2，准备一个 GitHub OAuth App，并按[部署说明](../../../cloud/README.md#从零部署)安装 Rust、Node.js 和 `worker-build`。
+
+从仓库根目录运行以下命令。
+
+```sh
+cd cloud
+npm ci
+npx wrangler login
+npm run deploy:setup
+npm run doctor
+```
+
+脚本会显示目标账号和回调地址。把这个地址完整复制到 GitHub OAuth App，确认后再输入客户端 ID 和密钥。推送可以暂时关闭。脚本会创建缺少的资源、应用迁移、部署服务并打印访问地址。再次执行时保留同一套账号和数据。自检会报告缺少的迁移、OAuth 配置、R2 写入和推送状态。最后用下节的设备登录验证 GitHub 的实际授权。
+
+发行包可在编译时用 `KIANA_DEFAULT_CLOUD_ORIGIN` 指定地址。设置 `KIANA_API_BASE_URL` 会覆盖编译值，已有设备令牌仍绑定原账号服务。未配置时 `kiana login` 会显示设置指引，本地会话可照常使用。
+
 ## 登录与撤销
 
 ```sh

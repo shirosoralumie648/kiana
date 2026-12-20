@@ -697,7 +697,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 | `KIANA_CODING_AGENT_DIR` | agent 配置目录；默认 `~/.kiana/agent`，`models.json`、`auth.json` 与 settings 都在其下 |
 | `KIANA_CODING_AGENT_SESSION_DIR` | 会话存储目录；被 `--session-dir` 覆盖，详见 [会话、分支与恢复](sessions.md) |
 | `KIANA_HTTP_CONNECT_TIMEOUT_MS` | 原生模型 HTTP 连接时限，默认 15000 毫秒。单次 <code>-p</code> 调用从默认预算中给启动、报错和退出预留 2 秒。显式设置时使用完整指定值，接受 1 到 300000 的整数。无效值使用默认时限 |
-| `KIANA_API_BASE_URL` | Kiana 托管服务的基础 URL；无默认值，未设置时相关网络功能不可用 |
+| `KIANA_API_BASE_URL` | Kiana 托管服务的基础 URL。未设置时设备登录可使用发行包的默认[账号地址](cloud.md#从零部署) |
 | `KIANA_INSTALLER_API_BASE` | 托管更新的 release API；默认 `KIANA_API_BASE_URL + /api/installer/releases` |
 | `KIANA_PACKAGE_DIR` | 覆盖包目录（用于 Nix/Guix store 路径） |
 | `KIANA_OFFLINE` | 设为 `1`/`true`/`yes` 时关闭启动期网络操作 |

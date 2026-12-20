@@ -198,6 +198,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     fallback("KIANA_CONTINUITY_EXECUTION", Some("continuity.execution")),
     fallback("KIANA_CONTINUITY_WORK", Some("continuity.work")),
     fallback("KIANA_CRON", Some("cron")),
+    EnvVarSpec::new("KIANA_DEFAULT_CLOUD_ORIGIN", EnvClass::Internal),
     EnvVarSpec::new("KIANA_DESKTOP_HOST_BIN", EnvClass::B),
     EnvVarSpec::new("KIANA_DESKTOP_UPDATE_KEYS", EnvClass::Internal).without_wiring(),
     EnvVarSpec::new("KIANA_DISABLE_HOOKS", EnvClass::B).defer(),

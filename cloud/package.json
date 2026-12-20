@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --local",
+    "deploy:setup": "node scripts/deploy.mjs",
+    "doctor": "node scripts/doctor.mjs",
     "db:local": "wrangler d1 migrations apply DB --local",
     "build": "wrangler deploy --dry-run",
     "test": "node --test --test-concurrency=1 test/*.test.mjs"
