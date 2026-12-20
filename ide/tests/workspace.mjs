@@ -16,7 +16,8 @@ const art = process.env.KIANA_DESK_SCREENSHOTS;
 const options = { timeout: 30000 };
 let app, page, chat;
 const shot = async (name) => {
-  if (page && art) await page.screenshot({ path: join(art, 'workspace-' + name + '.png') }).catch(() => {});
+  if (page && art)
+    await page.screenshot({ timeout: 7500, path: join(art, 'workspace-' + name + '.png') }).catch(() => {});
 };
 try {
   assert(!existsSync(join(f.agent, 'models.json')));
@@ -38,7 +39,12 @@ try {
       f.workspace,
     ],
   });
+  console.log('Electron process started');
   page = await app.firstWindow({ timeout: 45000 });
+  // A missing native window, modal sheet or hidden webview must fail the
+  // fixture with a screenshot instead of waiting for the whole CI job.
+  page.setDefaultTimeout(options.timeout);
+  console.log('First window opened');
   await waitFor(async () => (await page.title()).includes('Kiana'), 'Missing Kiana title', 30000);
   chat = await waitFor(
     async () => {
@@ -55,6 +61,7 @@ try {
     'Missing workspace picker',
     45000,
   );
+  console.log('Project picker loaded');
   const byId = (id) => chat.locator('#' + id);
   const status = async (name) => chat.locator('#connection.ready').getByText(name, { exact: true }).count();
   const ready = async (name) =>
@@ -165,7 +172,22 @@ try {
     );
   throw error;
 } finally {
-  await app?.close().catch(() => {});
+  if (app) {
+    const child = app.process();
+    // Some macOS workbenches keep their application alive after closing
+    // the last window. Limit shutdown to the exact launched child.
+    const stop = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        console.warn('Closing the isolated Electron process after 12s');
+        child.kill('SIGKILL');
+      }
+    }, 12000);
+    try {
+      await app.close().catch(() => {});
+    } finally {
+      clearTimeout(stop);
+    }
+  }
   await delay(650);
   try {
     if (process.platform === 'linux') await waitFor(() => !f.hosts().length, 'Leaked a project Host');

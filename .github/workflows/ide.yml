@@ -96,6 +96,7 @@ jobs:
           mkdir -p test-results
           KIANA_DESK_SCREENSHOTS="$PWD/test-results" xvfb-run -a -s "-screen 0 1480x940x24" npm run smoke
       - name: Test the installed IDE, model setup and two project Hosts
+        timeout-minutes: 6
         working-directory: ide
         run: |
           mkdir -p test-results

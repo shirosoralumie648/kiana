@@ -25,7 +25,11 @@ export async function waitFor(check, message, ms = 18000) {
 }
 
 export async function fixture(fresh = false) {
-  const home = mkdtempSync(join(process.platform === 'linux' ? '/tmp' : tmpdir(), 'kiana-ide-'));
+  // Use short, canonical paths for Electron IPC. macOS runner TMPDIR has
+  // a deep per-user prefix and /tmp is a symlink to /private/tmp.
+  const base =
+    process.platform === 'darwin' ? '/private/tmp' : process.platform === 'linux' ? '/tmp' : tmpdir();
+  const home = mkdtempSync(join(base, 'kiana-ide-'));
   const cwd = join(home, 'project with spaces');
   const agent = join(home, 'agent');
   const runtime = join(home, 'runtime');
