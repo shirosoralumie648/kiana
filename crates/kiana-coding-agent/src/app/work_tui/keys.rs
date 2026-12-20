@@ -1,9 +1,14 @@
 use super::*;
 mod actions;
+mod navigate;
 
 impl Ui {
     pub(super) async fn key(&mut self, k: &str) -> Result<()> {
         let is = |name| matches_key(k, name);
+        if self.ultra.visible() {
+            Box::pin(self.ultra.key(k)).await;
+            return Ok(());
+        }
         if is("ctrl+d") {
             self.quit = true;
             return Ok(());
@@ -33,6 +38,11 @@ impl Ui {
             }
             return Ok(());
         }
+        self.page_key(k).await
+    }
+
+    async fn page_key(&mut self, k: &str) -> Result<()> {
+        let is = |name| matches_key(k, name);
         if self.page == Page::Dispatch
             && !(is("up")
                 || is("down")
@@ -120,92 +130,6 @@ impl Ui {
             return Ok(());
         }
         self.list_key(k).await
-    }
-
-    fn navigate(&mut self, k: &str) -> bool {
-        let is = |name| matches_key(k, name);
-        if is("tab") || is("shift+tab") {
-            let delta = if is("tab") { 1 } else { ROOTS.len() - 1 };
-            self.root(ROOTS[(self.page.group() + delta) % ROOTS.len()].clone());
-            return true;
-        }
-        for (i, page) in ROOTS.iter().enumerate() {
-            if matches_key(k, &format!("f{}", i + 1)) {
-                if *page == Page::Projects
-                    && let Page::Ticket(id) = &self.page
-                {
-                    let id = id.clone();
-                    self.go(Page::Projects);
-                    self.selected = id;
-                    return true;
-                }
-                if *page == Page::Projects
-                    && let Page::Run(id) = &self.page
-                    && let Ok((r, i)) = self.run_step(id)
-                    && let Some(ticket) = r.stages[i].ticket.clone()
-                {
-                    self.go(Page::Projects);
-                    self.selected = ticket;
-                    return true;
-                }
-                self.root(page.clone());
-                return true;
-            }
-        }
-        if is("f8") {
-            self.go(Page::Help);
-            return true;
-        }
-        false
-    }
-
-    async fn list_key(&mut self, k: &str) -> Result<()> {
-        let is = |name| matches_key(k, name);
-        if is("up") || is("down") || is("home") || is("end") {
-            let list = self.items();
-            if list.is_empty() {
-                self.offset = if is("home") {
-                    0
-                } else if is("end") {
-                    self.max_offset
-                } else if is("down") {
-                    self.offset.saturating_add(1).min(self.max_offset)
-                } else {
-                    self.offset.saturating_sub(1)
-                };
-                return Ok(());
-            }
-            let n = list.len();
-            let old = list
-                .iter()
-                .position(|i| i.key == self.selected)
-                .unwrap_or_default();
-            let pos = if is("home") {
-                0
-            } else if is("end") {
-                n - 1
-            } else if is("up") {
-                (old + n - 1) % n
-            } else {
-                (old + 1) % n
-            };
-            self.offset = 0;
-            self.max_offset = usize::MAX;
-            self.selected = list[pos].key.clone();
-            return Ok(());
-        }
-        if is("left") {
-            self.previous();
-            return Ok(());
-        }
-        let key = if is("enter") || is("right") {
-            "open".into()
-        } else {
-            kiana_tui::keys::decode_printable_key(k)
-                .unwrap_or_else(|| k.to_owned())
-                .to_ascii_lowercase()
-        };
-        self.action(&key).await
     }
 
     fn talk(&mut self, p: Page, input: &str) -> Result<()> {
@@ -489,6 +413,7 @@ impl Ui {
             "next" => self.focus_next()?,
             "approvals" => self.approvals.open(args)?,
             "progress" => self.root(Page::Progress),
+            "ultra" => Box::pin(self.compare(args, None)).await?,
             "dispatch" => self.open_card(None, None)?,
             "board" | "tasks" => self.root(Page::Tasks),
             "files" | "artifacts" => self.root(Page::Files),

@@ -11,6 +11,7 @@ pub(crate) mod mouse;
 pub(crate) mod prose;
 pub(crate) mod rpc;
 pub(crate) mod style;
+pub(crate) mod ultra;
 
 pub(crate) use editor::{Caret, Editor, clean};
 pub(crate) use frame::Screen;

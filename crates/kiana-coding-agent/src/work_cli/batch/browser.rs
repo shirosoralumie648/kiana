@@ -175,6 +175,9 @@ async fn read_local<T: serde::de::DeserializeOwned>(
 
 #[async_trait::async_trait(?Send)]
 impl DeskExecutor for BrowserProjects {
+    fn comparison_project(&self, alias: &str) -> Option<PathBuf> {
+        self.target(alias)
+    }
     fn projects(&self) -> Vec<String> {
         if self.cards_only {
             return vec![];

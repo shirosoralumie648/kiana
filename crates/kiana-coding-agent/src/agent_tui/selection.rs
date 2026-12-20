@@ -241,7 +241,7 @@ impl Ui {
                 }
                 Picker::Actions => {
                     let id = &choice.unwrap().id;
-                    if matches!(id.as_str(), "attach" | "rename")
+                    if matches!(id.as_str(), "attach" | "rename" | "ultra")
                         || (id == "quit" && typed != "quit")
                         || (self.resources.iter().any(|r| r.id == *id)
                             && !self.query.text.ends_with(' '))

@@ -11,6 +11,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("owners", "分工与阻塞"),
     ("home", "私人管家  ·  F1"),
     ("progress", "进行中  ·  F2"),
+    ("ultra", "多方案比较  ·  /ultra [@项目] 目标"),
     ("dispatch", "核对当前派工卡"),
     ("tasks", "团队任务总览与筛选"),
     ("files", "产物空间  ·  F3"),
@@ -119,7 +120,7 @@ impl Ui {
         if complete
             || matches!(
                 item.id.as_str(),
-                "ask" | "teach" | "refine" | "adopt" | "launch" | "stop" | "quit" | "web"
+                "ultra" | "ask" | "teach" | "refine" | "adopt" | "launch" | "stop" | "quit" | "web"
             )
         {
             self.prepare(&item.label);

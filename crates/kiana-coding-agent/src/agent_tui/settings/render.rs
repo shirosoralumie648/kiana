@@ -177,7 +177,8 @@ impl Ui {
             title,
         );
         let names: Vec<_> = options.levels.iter().copied().map(level_name).collect();
-        let all = visible_width(title) + names.iter().map(|s| s.len() + 4).sum::<usize>() <= w;
+        let all =
+            visible_width(title) + names.iter().map(|s| visible_width(s) + 4).sum::<usize>() <= w;
         if !all {
             let level = format!("‹ {} ›", names[options.selected]);
             let x = if w >= 24 { visible_width(&line) + 2 } else { 0 };

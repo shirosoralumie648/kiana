@@ -269,7 +269,7 @@ impl Ui {
                 for (level, current) in model_catalog::effort_options(&self.session) {
                     items.push(Item::new(
                         level.clone(),
-                        level,
+                        model_catalog::effort_label(&level).to_owned(),
                         "",
                         if current { "当前" } else { "" },
                     ));

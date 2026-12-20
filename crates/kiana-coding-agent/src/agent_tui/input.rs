@@ -150,6 +150,10 @@ impl Ui {
             return Ok(());
         }
         self.notice.clear();
+        if self.ultra.visible() {
+            Box::pin(self.ultra.key(key)).await;
+            return Ok(());
+        }
         if self.upstream.is_some() {
             Box::pin(self.upstream_input(key)).await;
             return Ok(());

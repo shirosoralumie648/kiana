@@ -219,7 +219,10 @@ impl RequestBudget {
     }
 }
 
-fn maximum_request_cost(model: &Model, requested_output: Option<u64>) -> Result<f64, &'static str> {
+pub(super) fn maximum_request_cost(
+    model: &Model,
+    requested_output: Option<u64>,
+) -> Result<f64, &'static str> {
     let output = model
         .max_tokens
         .or(model.context_window)

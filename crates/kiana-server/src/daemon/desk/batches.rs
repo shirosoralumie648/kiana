@@ -16,6 +16,11 @@ use std::time::Instant;
 #[async_trait::async_trait(?Send)]
 pub trait DeskExecutor {
     fn projects(&self) -> Vec<String>;
+    /// Resolve a local terminal comparison through the same project bindings.
+    /// Never serialize host paths or treat a client label as a directory.
+    fn comparison_project(&self, _alias: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     /// Hosts without a card execution grant may still offer queue-only review.
     fn dispatch_policy(&self, _alias: &str, _sources: &[String]) -> Option<DispatchPolicy> {
         None

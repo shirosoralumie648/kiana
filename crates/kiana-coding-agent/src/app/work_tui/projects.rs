@@ -223,6 +223,9 @@ impl Preview {
 }
 
 impl Local {
+    pub(super) fn busy(&self) -> bool {
+        self.task.is_some()
+    }
     pub(super) fn new(executor: Option<Rc<dyn DeskExecutor>>) -> Self {
         Self {
             executor,

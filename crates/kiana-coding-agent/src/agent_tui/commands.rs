@@ -31,6 +31,7 @@ pub(super) const ACTIONS: &[(&str, &str)] = &[
     ("cost", "查看本次会话费用"),
     ("todos", "查看计划步骤"),
     ("tasks", "检查后台任务"),
+    ("ultra", "多方案比较  ·  /ultra 目标"),
     ("agents", "查看可用的子代理"),
     ("attach", "添加图片  ·  /attach 路径"),
     ("detach", "移除待发送的图片"),
@@ -240,6 +241,13 @@ impl Ui {
             "/work" | ":work" => self
                 .feed
                 .note(false, "请在终端运行 kiana work 打开私人管家和团队。"),
+            "/ultra" => {
+                if self.ultra.resume(){return Ok(())}
+                self.idle()?;
+                if !self.local_project {return Err("多方案比较需要本地 Git 项目。".into())}
+                let project=crate::terminal_ui::ultra::Project::agent(self.session.clone());
+                return self.ultra.open(project,args).await;
+            }
             "/attach" => return self.attach(args).await,
             "/detach" => {
                 self.images.clear();

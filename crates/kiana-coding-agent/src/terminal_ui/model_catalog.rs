@@ -202,6 +202,15 @@ fn capability(value: Option<bool>, source: FieldSource) -> String {
     format!("{label}  ·  {}", origin(source))
 }
 
+/// Keep protocol IDs stable and translate only the visible name. The
+/// compatibility spelling in Fleet has the same single-request meaning.
+pub(crate) fn effort_label(id: &str) -> &str {
+    match id {
+        "ultra" | "max" => "最高",
+        _ => id,
+    }
+}
+
 pub(crate) fn effort_options(session: &AgentSession) -> Vec<(String, bool)> {
     let current = session.thinking_level();
     session
@@ -221,7 +230,7 @@ pub(crate) fn set_effort(session: &AgentSession, key: &str) -> Result<String, St
     if session.thinking_level() != level {
         return Err("推理强度未生效，请重新选择模型后再试。".into());
     }
-    Ok(format!("推理强度已调整为 {key}"))
+    Ok(format!("推理强度已调整为 {}", effort_label(key)))
 }
 
 fn levels<'a>(values: impl IntoIterator<Item = &'a ModelThinkingLevel>) -> String {

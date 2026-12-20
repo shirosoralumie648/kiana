@@ -1,6 +1,7 @@
 //! The terminal is a local client of the same Work office as the browser.
 //! Keep navigation, drafts and selection local. The office owns every change.
 mod browser;
+mod compare;
 mod composer;
 mod reply;
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
@@ -134,6 +135,7 @@ impl Item {
 }
 
 struct Ui {
+    ultra: crate::terminal_ui::ultra::Panel,
     hits: Hits<Target>,
     session: AgentSession,
     catalog: model_catalog::Refresh,
@@ -189,6 +191,7 @@ impl Ui {
         let portfolio = session.desk_overview()?;
         let (history, _) = client.snapshot();
         Ok(Self {
+            ultra: Default::default(),
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, false),
             session,
             catalog: Default::default(),
@@ -437,7 +440,10 @@ impl Ui {
             self.sync_selection();
             draw = true;
         }
-        draw |= self.dispatch();
+        draw |= self.ultra.poll(&mut self.message).await;
+        if !self.ultra.visible() {
+            draw |= self.dispatch();
+        }
         if let Some(status) = self.catalog.poll().await
             && self.page == Page::Models
         {

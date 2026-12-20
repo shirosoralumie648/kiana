@@ -155,6 +155,10 @@ impl Ui {
         let Some(reply) = self.pending.take() else {
             return;
         };
+        // A background response can settle in the same poll as a form
+        // submission. Keep the actionable validation error on that form.
+        let foreground = (self.form.is_some() && !self.message.is_empty())
+            .then(|| std::mem::take(&mut self.message));
         let outcome = reply
             .job
             .await
@@ -200,6 +204,9 @@ impl Ui {
             } else {
                 self.message = "有待核对的派工卡。用 /dispatch 查看，新对话会替换草稿。".into();
             }
+        }
+        if let Some(message) = foreground {
+            self.message = message;
         }
     }
 

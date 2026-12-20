@@ -4,6 +4,7 @@ pub mod host_authority;
 pub mod notes;
 pub mod peek;
 pub mod roles;
+pub mod terminal_compare;
 
 mod budget;
 mod change_control;

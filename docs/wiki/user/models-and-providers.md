@@ -396,7 +396,7 @@ kiana --model anthropic/claude-sonnet-4-6 \
 
 ### 等级与保守收窄
 
-`--thinking`、`--model ...:<level>` 与 Agent 的 `/effort` 共用 `off` 和六档正向推理等级。选择器只列出当前模型支持的值。Fleet 的 `ultra` 在原生执行器中映射为 `max`，最终值仍受模型支持范围限制。多方案生成和评审由 Work 的工作流单独调度。
+`--thinking`、`--model ...:<level>` 与 Agent 的 `/effort` 共用 `off` 和六档正向推理等级。选择器只列出当前模型支持的值。Fleet 的 `ultra` 在原生执行器中映射为 `max`，界面显示「最高」，最终值仍受模型支持范围限制。[多方案生成和评审](agent-and-work.md#比较两个方案)可在 Agent 或 Work 中用 `/ultra 目标` 启动。
 
 | 等级 | 含义 | 说明 |
 | --- | --- | --- |

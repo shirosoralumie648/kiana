@@ -312,5 +312,5 @@ impl Ui {
 }
 
 fn level_name(level: Level) -> String {
-    format!("{level:?}").to_lowercase()
+    model_catalog::effort_label(&format!("{level:?}").to_lowercase()).to_owned()
 }

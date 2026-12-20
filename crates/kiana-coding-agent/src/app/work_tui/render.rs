@@ -497,6 +497,9 @@ impl Ui {
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;
         }
+        if let Some(frame) = self.ultra.frame(t, cols, rows, &mut self.hits, Target::Key) {
+            return frame;
+        }
         let inset = if cols < 33 {
             0
         } else if cols < 78 {

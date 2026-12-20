@@ -190,7 +190,7 @@ impl Ui {
                 && let Some(v) = json!(self.session.thinking_level()).as_str()
             {
                 commands.push("/effort");
-                left.push(t.ink(Text, &clip(v, 16)));
+                left.push(t.ink(Text, &clip(model_catalog::effort_label(v), 16)));
             }
             if w > 72
                 && let Some(model) = self.session.model()
@@ -370,6 +370,9 @@ impl Ui {
         let pending = self.dialogs.len();
         if let Some(req) = self.dialogs.front_mut() {
             return req.render_into(t, cols, rows, pending, &mut self.hits);
+        }
+        if let Some(frame) = self.ultra.frame(t, cols, rows, &mut self.hits, Target::Key) {
+            return frame;
         }
         if let Some(wizard) = &self.upstream {
             return wizard.frame(t, cols, rows, &mut self.hits);

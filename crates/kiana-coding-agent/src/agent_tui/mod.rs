@@ -70,6 +70,7 @@ pub(crate) enum Exit {
 }
 
 struct Ui {
+    ultra: crate::terminal_ui::ultra::Panel,
     upstream: Option<upstream::Wizard>,
     hits: Hits<Target>,
     session: AgentSession,
@@ -127,6 +128,7 @@ impl Ui {
         events.set_cwd(&opts.cwd);
         Self {
             hits: Hits::new(0, 0),
+            ultra: Default::default(),
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, opts.local_project),
             session,
             sessions: Default::default(),
@@ -224,6 +226,7 @@ impl Ui {
             || !self.dialogs.is_empty()
             || self.picker.is_some()
             || self.plan_editor.is_some()
+            || self.ultra.visible()
             || self.upstream.is_some()
             || self.init.is_some()
             || self.diff.is_some()
@@ -418,6 +421,7 @@ impl Ui {
         dirty |= self.poll_login().await;
         dirty |= self.poll_sessions().await;
         dirty |= self.poll_resources(rpc).await;
+        dirty |= self.ultra.poll(&mut self.notice).await;
         dirty |= self.poll_paths().await;
         dirty |= self.poll_preview().await;
         if let Some(wizard) = &mut self.upstream {

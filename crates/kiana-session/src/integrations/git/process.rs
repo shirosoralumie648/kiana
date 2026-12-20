@@ -81,6 +81,7 @@ pub trait GitRunner: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct SystemGitRunner {
     program: OsString,
+    index: Option<std::path::PathBuf>,
     timeout: Duration,
 }
 
@@ -94,8 +95,16 @@ impl SystemGitRunner {
     pub fn with_program(program: impl Into<OsString>) -> Self {
         Self {
             program: program.into(),
+            index: None,
             timeout: DEFAULT_GIT_TIMEOUT,
         }
+    }
+
+    /// Use an isolated index for candidate snapshots. Never inherit it from
+    /// the caller's environment.
+    pub(crate) fn with_index(mut self, path: std::path::PathBuf) -> Self {
+        self.index = Some(path);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -128,6 +137,9 @@ impl GitRunner for SystemGitRunner {
             .kill_on_drop(true);
         for name in SCRUBBED_ENV {
             command.env_remove(name);
+        }
+        if let Some(index) = &self.index {
+            command.env("GIT_INDEX_FILE", index);
         }
         #[cfg(unix)]
         command.process_group(0);

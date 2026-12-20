@@ -72,6 +72,8 @@ impl Ui {
             "Y 仅入队   E 改一下   P 只出计划   Esc 放弃"
         } else if view["deferred"] == true {
             "Enter 入队等待   E 改一下   P 只出计划   Esc 放弃"
+        } else if compare::eligible(&view) {
+            "Enter 开始   U □ 多方案比较   E 改一下   P 只出计划   Esc 放弃"
         } else {
             "Enter 开始   E 改一下   P 只出计划   Esc 放弃"
         }
@@ -89,6 +91,9 @@ impl Ui {
         let key = kiana_tui::keys::decode_printable_key(k)
             .unwrap_or_else(|| k.into())
             .to_ascii_lowercase();
+        if key == "u" && self.card_painted && compare::eligible(&view) {
+            return Box::pin(self.compare("", Some(view))).await;
+        }
         let revise = !private
             && !card["ticket"].is_string()
             && (key == "e" || (key == "p" && !card["parent"].is_string()));
