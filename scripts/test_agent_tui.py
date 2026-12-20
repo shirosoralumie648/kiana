@@ -157,19 +157,9 @@ class Terminal(unittest.TestCase):
 
     def quit(self, exit_key="\x04"):
         self.press(exit_key)
-        # Drain final paints and restoration while the child is exiting.
-        deadline = time.monotonic() + 8
-        while self.proc.poll() is None and time.monotonic() < deadline:
-            if not select.select([self.master], [], [], 0.05)[0]:
-                continue
-            try:
-                block = os.read(self.master, 65536)
-            except OSError:
-                break
-            if not block:
-                break
-            self.output += block
-        self.assertEqual(self.proc.wait(timeout=max(0.1, deadline - time.monotonic())), 0)
+        code, frames = work.wait_for_pty_exit(self.proc, self.master, 8)
+        self.output += frames
+        self.assertEqual(code, 0)
         self.assertFalse((self.root / "external-started").exists())
         self.assertNotIn(b"test-key", self.output)
         self.assertNotIn(b"codex", self.output.lower())

@@ -28,6 +28,32 @@ def complete_paint(data):
     return data.rfind(b"\x1b[?2026l") > data.rfind(b"\x1b[?2026h")
 
 
+def drain_pty(master, done, deadline):
+    """Act like a terminal while waiting for a non-screen event.
+
+    Work keeps painting while an independent worker runs. Without a reader
+    the kernel's PTY buffer can fill and block even the final cursor restore.
+    """
+    frames = bytearray()
+    while not done() and time.monotonic() < deadline:
+        if not select.select([master], [], [], 0.05)[0]:
+            continue
+        try:
+            block = os.read(master, 65536)
+        except OSError:
+            break
+        if not block:
+            break
+        frames.extend(block)
+    return bytes(frames)
+
+
+def wait_for_pty_exit(proc, master, timeout):
+    deadline = time.monotonic() + timeout
+    frames = drain_pty(master, lambda: proc.poll() is not None, deadline)
+    return proc.wait(timeout=max(0.1, deadline - time.monotonic())), frames
+
+
 class Stub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -154,6 +180,11 @@ class Desk(unittest.TestCase):
     def press(self, data):
         os.write(self.master, data.encode())
 
+    def quit(self, key="\x04"):
+        self.press(key)
+        code, _ = wait_for_pty_exit(self.proc, self.master, 10)
+        self.assertEqual(code, 0)
+
     def expect(self, needle, timeout=12):
         limit = time.monotonic() + timeout
         buf = b""
@@ -271,16 +302,14 @@ class Desk(unittest.TestCase):
         self.key("\x1bOP", "WEB_ONLY")
         self.assertEqual(len(self.requests), 2)
         self.assertNotIn(key, json.dumps(self.requests))
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         for saved in (self.root / "agent").rglob("*.json*"):
             if saved.is_file():
                 self.assertNotIn(key.encode(), saved.read_bytes())
 
     def test_return_home_from_a_selected_work_without_codex_or_a_model_turn(self):
         self.create_team()
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
 
         def command(*args):
             return subprocess.run([*self.cli, *args], cwd=self.root, env=self.env, input="",
@@ -300,8 +329,7 @@ class Desk(unittest.TestCase):
         self.assertFalse(self.requests)
 
     def test_isolated_team_tour_has_no_model_and_leaves_no_state(self):
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         self.cli = [sys.executable, Path(__file__).with_name("try_personal_desk.py").resolve(),
                     "--kiana", self.cli[0], "--team", "--tui"]
         self.env["TMPDIR"] = str(self.root)
@@ -313,8 +341,7 @@ class Desk(unittest.TestCase):
         self.key("\x1b", "需求评审")
         self.key("\x1b[17~", "gallery")
         self.key("\x1bOP", "尚未选择模型")
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         self.assertFalse(self.requests)
         self.assertFalse(list(self.root.glob("kiana-tour-*")))
 
@@ -330,8 +357,7 @@ class Desk(unittest.TestCase):
         self.key("\x1b[200~现场验收组\x1b[201~\r", "3 / 6")
         self.key("\x1b[200~核对说明\x1b[201~\r", "4 / 6")
         self.key("\x1b[200~file:README.md exists\x1b[201~\x13", "已保存")
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         saved = json.loads(subprocess.check_output([*self.cli, "team", "--json"], cwd=self.root,
                                                    env=self.env, timeout=15, stdin=subprocess.DEVNULL))
         self.assertEqual(saved["teams"][0]["projects"], ["gallery"])
@@ -359,8 +385,7 @@ class Desk(unittest.TestCase):
         self.site_cli("charter", "gallery", "--revision", "0", "--goal", "长期维护相册", "--must-not", "禁止公开相册")
 
     def open_authorized(self):
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         self.cli.extend(["--project-dir", str(self.site)])
         self.start()
 
@@ -411,12 +436,13 @@ class Desk(unittest.TestCase):
         self.server.worker_continue = threading.Event()
         self.addCleanup(self.server.worker_continue.set)
         self.press("\r")
-        self.assertTrue(self.server.worker_started.wait(timeout=20))
+        drain_pty(self.master, lambda: self.server.worker_started.is_set() or self.proc.poll() is not None,
+                  time.monotonic() + 20)
+        self.assertTrue(self.server.worker_started.is_set())
         row, = self.tickets()
         self.assertEqual(row["state"], "running")
         self.assertGreaterEqual(row["activity"]["startedAtMs"], row["createdAtMs"])
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         self.server.worker_continue.set()
         limit = time.monotonic() + 35
         while time.monotonic() < limit and self.tickets()[0]["state"] == "running":
@@ -467,8 +493,7 @@ class Desk(unittest.TestCase):
         self.key("\r", "执行权限与预算")
         self.key("\x1b", "没有启动执行")
         self.assertEqual(self.tickets(), [])
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         self.start()
         self.key("\x1bOQ", "暂无进行中的工作")
         self.assertEqual(self.tickets(), [])
@@ -568,8 +593,7 @@ class Desk(unittest.TestCase):
         self.assertIn("/not-a-command", msg)
 
     def start_with_future_teams(self):
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         path = self.root / "agent" / "http-daemon" / "personal-pm" / "teams.json"
         data = b'{"version":500,"future":"preserve"}'
         path.write_bytes(data)
@@ -587,8 +611,7 @@ class Desk(unittest.TestCase):
         time.sleep(1.1)
         self.size(31, 104)
         self.expect("未能保存", 4)
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         self.assertEqual(path.read_bytes(), data)
         self.assertEqual(len(self.requests), 1)
         self.assertNotIn("preserve", json.dumps(self.requests))
@@ -630,8 +653,7 @@ class Desk(unittest.TestCase):
         self.key("\x1b[200~写成短讯\x1b[201~\x13", "任务已入队")
         self.expect("待你确认")
         self.key("i", "引用 · 直接委派")
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         saved = json.loads(subprocess.check_output([*self.cli, "team", "--json"], cwd=self.root,
                                                    env=self.env, timeout=15, stdin=subprocess.DEVNULL))
         self.assertEqual(saved["teams"][0]["roles"][0]["knowledge"][0]["name"], "交付规则")
@@ -734,8 +756,7 @@ class Desk(unittest.TestCase):
         other = self.key("\r", "我会推荐")
         self.assertNotIn("草稿不应串线", other)
         self.key("\x1bOP", "草稿不应串线")
-        self.press("\x04")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit()
         saved = json.loads(subprocess.check_output([*self.cli, "team", "--json"], cwd=self.root,
                                                    env=self.env, timeout=15, stdin=subprocess.DEVNULL))
         flow = saved["teams"][0]["flows"][1]
@@ -768,8 +789,7 @@ class Desk(unittest.TestCase):
         self.size(15, 47)
         self.key("\x1bOQ", "进行中")
         self.key("\r", "已完成")
-        self.press("\x03")
-        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.quit("\x03")
         saved = json.loads(subprocess.check_output([*self.cli, "team", "--json"], cwd=self.root,
                                                    env=self.env, timeout=15, stdin=subprocess.DEVNULL))
         self.assertEqual(saved["runs"][0]["status"], "completed")
