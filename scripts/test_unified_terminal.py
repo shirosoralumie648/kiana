@@ -84,6 +84,16 @@ class StartAgent(Shell):
         self.assertEqual(len(self.requests), 3)
         self.quit()
 
+    def test_switch_keys_support_legacy_and_extended_terminals(self):
+        self.key("keep draft", "keep draft")
+        self.key("\x1b[24~", "Kiana Work")
+        self.key("\x1b[27;5;9~", "keep draft")
+        self.key("\x1e", "Kiana Work")
+        self.key(SWITCH, "keep draft")
+        self.key("\x15", "描述任务")
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_two_drafts_and_keyboard_only_sections(self):
         self.key("project note", "project note")
         self.key("\x1e", "Kiana Work")

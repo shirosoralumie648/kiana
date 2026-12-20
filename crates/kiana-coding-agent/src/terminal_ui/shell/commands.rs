@@ -65,7 +65,7 @@ pub(crate) const WORK: &[(&str, &str)] = &[
     ("web", "本机网页和私人链接"),
 ];
 pub(crate) const TABS: &[(&str, &str)] = &[("agent", "切换到 Agent"), ("work", "切换到私人管家")];
-pub(crate) const HELP: &str = "Ctrl+Tab 或 Ctrl+^ 切换标签    /agent    /work\nCtrl+P 命令    /model 选择模型    /effort 推理强度    /permissions 权限\nWork 中按 Ctrl+X 切换管家、进行中、团队    /dispatch 派工卡    /ultra 多方案比较";
+pub(crate) const HELP: &str = "Ctrl+Tab、F12 或 Ctrl+6 切换标签    /agent    /work\nCtrl+P 命令    /model 选择模型    /effort 推理强度    /permissions 权限\nWork 中按 Ctrl+X 切换管家、进行中、团队    /dispatch 派工卡    /ultra 多方案比较";
 
 fn common(id: &str) -> bool {
     matches!(

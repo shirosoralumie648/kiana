@@ -121,9 +121,13 @@ impl Link {
     pub(super) fn handle(&self, event: &Input) -> bool {
         if let Input::Key(k) = event
             && (matches_key(k, "ctrl+tab")
+                || matches_key(k, "f12")
+                || matches_key(k, "ctrl+6")
                 || matches!(k.as_str(), "\x1b[9;5u" | "\x1b[27;5;9~" | "\x1e"))
         {
-            self.switch("");
+            if !kiana_tui::keys::is_key_repeat(k) {
+                self.switch("");
+            }
             true
         } else {
             false

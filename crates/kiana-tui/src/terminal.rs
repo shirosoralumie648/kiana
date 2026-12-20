@@ -529,7 +529,8 @@ impl StdinPause {
     }
 }
 
-type StdinChunk = (Instant, Vec<u8>);
+// Arrival time, original bytes, and a modifier hint sampled before the UI poll.
+type StdinChunk = (Instant, Vec<u8>, bool);
 
 /// Real terminal using process.stdin/stdout.
 ///
@@ -716,14 +717,23 @@ impl ProcessTerminal {
     /// 与 [`ProcessTerminal::feed_input`] 相同：绕过 UTF-8 解码器，直接交给 `StdinBuffer`；
     /// 返回本次是否分发了事件。
     pub fn feed_input_str(&mut self, data: &str) -> bool {
-        self.feed_input_str_at(Instant::now(), data)
+        self.feed_input_str_at(Instant::now(), data, false)
     }
 
-    fn feed_input_str_at(&mut self, now: Instant, data: &str) -> bool {
+    fn feed_input_str_at(&mut self, now: Instant, data: &str, ctrl_tab: bool) -> bool {
         let Some(buffer) = self.stdin_buffer.as_mut() else {
             return false;
         };
-        let events = buffer.process_str_at(now, data);
+        let mut events = buffer.process_str_at(now, data);
+        // Only normalize a discrete key after parsing. A literal tab inside
+        // a paste must survive even when it arrives as its own read.
+        if ctrl_tab
+            && !self.kitty_protocol_active
+            && let [StdinEvent::Data(key)] = events.as_mut_slice()
+            && key == "\t"
+        {
+            *key = "\x1b[9;5u".into();
+        }
         self.dispatch_input_batch(now, events)
     }
 
@@ -753,13 +763,13 @@ impl ProcessTerminal {
             return false;
         }
         let mut any = false;
-        while let Some((arrived, chunk)) = self
+        while let Some((arrived, chunk, ctrl_tab)) = self
             .stdin_rx
             .as_ref()
             .and_then(|receiver| receiver.try_recv().ok())
         {
             let text = self.utf8_decoder.decode(&chunk);
-            if !text.is_empty() && self.feed_input_str_at(arrived, &text) {
+            if !text.is_empty() && self.feed_input_str_at(arrived, &text, ctrl_tab) {
                 any = true;
             }
         }
@@ -1128,7 +1138,11 @@ impl ProcessTerminal {
                             break;
                         }
                         Ok(read) => {
-                            let chunk = (Instant::now(), buffer[..read].to_vec());
+                            let arrived = Instant::now();
+                            let data = &buffer[..read];
+                            let ctrl_tab =
+                                data == b"\t" && crate::native::gnome_terminal_control_held();
+                            let chunk = (arrived, data.to_vec(), ctrl_tab);
                             if sender.send(chunk).is_err() {
                                 break;
                             }
@@ -1412,7 +1426,7 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
                 // 只查看到达时刻、不解析内容：drain 期间收到的字节不会分发给输入处理器，
                 // 它们只用于把空闲窗口往后推。
                 if let Some(receiver) = receiver.as_ref() {
-                    while let Ok((arrived, _)) = receiver.try_recv() {
+                    while let Ok((arrived, _, _)) = receiver.try_recv() {
                         last_data_time = last_data_time.max(arrived);
                     }
                 }
@@ -1913,7 +1927,7 @@ mod drain_and_decoder_tests {
         let drain = terminal.drain_input(100, 10);
         assert!(!terminal.poll_input());
         drop(drain);
-        sender.send((Instant::now(), b"x".to_vec())).unwrap();
+        sender.send((Instant::now(), b"x".to_vec(), false)).unwrap();
         assert_eq!(
             terminal.stdin_rx.as_ref().unwrap().try_recv().unwrap().1,
             b"x"
@@ -1929,7 +1943,7 @@ mod drain_and_decoder_tests {
         terminal.stdin_rx = Some(std::rc::Rc::new(receiver));
         let sender_thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            let _ = sender.send((Instant::now(), b"x".to_vec()));
+            let _ = sender.send((Instant::now(), b"x".to_vec(), false));
         });
 
         let started = Instant::now();
@@ -1986,7 +2000,7 @@ mod stdin_stream_tests {
         terminal.stdin_rx = Some(std::rc::Rc::new(receiver));
 
         sender
-            .send((Instant::now(), vec![0xE2, 0x82]))
+            .send((Instant::now(), vec![0xE2, 0x82], false))
             .expect("send first chunk");
         assert!(
             !terminal.poll_input(),
@@ -2010,7 +2024,7 @@ mod stdin_stream_tests {
         );
 
         sender
-            .send((Instant::now(), vec![0xAC]))
+            .send((Instant::now(), vec![0xAC], false))
             .expect("send second chunk");
         assert!(terminal.poll_input());
         assert_eq!(
@@ -2132,3 +2146,6 @@ mod paused_reader_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ctrl_tab_tests;

@@ -88,6 +88,8 @@ impl Footer {
     }
 }
 
+const SWITCH: &str = "Ctrl+Tab / F12 切换 ";
+
 impl Link {
     pub(in crate::terminal_ui) fn decorate(&self, frame: String, size: (usize, usize)) -> String {
         if !enabled(size) {
@@ -113,9 +115,9 @@ impl Link {
             ""
         };
         let right = if width > 74 {
-            format!("{activity}Ctrl+Tab 切换 ")
+            format!("{activity}{SWITCH}")
         } else {
-            "Ctrl+Tab 切换 ".to_owned()
+            SWITCH.to_owned()
         };
         let top = style::pair(&tabs, &t.ink(Hint, &right), width);
         let bottom = Footer::build(t, width, current, peer);
@@ -134,8 +136,7 @@ impl Link {
             let target = match p.x {
                 2..=6 => Some(Tab::Agent),
                 12..=15 => Some(Tab::Work),
-                x if (size.0 - 1 - kiana_tui::text::visible_width("Ctrl+Tab 切换 ")
-                    ..size.0 - 2)
+                x if (size.0 - 1 - kiana_tui::text::visible_width(SWITCH)..size.0 - 2)
                     .contains(&x) =>
                 {
                     Some(self.tab.other())

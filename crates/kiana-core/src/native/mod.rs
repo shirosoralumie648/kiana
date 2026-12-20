@@ -205,6 +205,33 @@ pub fn is_native_modifier_pressed(key: ModifierKey) -> bool {
     .unwrap_or(false)
 }
 
+/// VTE 0.68 sends HT for both Ctrl+Tab and Tab even after modifyOtherKeys.
+/// Do not infer a remote or multiplexed client's modifiers from our desktop.
+pub fn gnome_terminal_control_held() -> bool {
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    {
+        let set = |k| std::env::var_os(k).is_some_and(|s| !s.is_empty());
+        if set("GNOME_TERMINAL_SCREEN")
+            && set("VTE_VERSION")
+            && std::env::var("DISPLAY").is_ok_and(|d| d.starts_with(':'))
+            && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11")
+            && ![
+                "SSH_TTY",
+                "SSH_CONNECTION",
+                "SSH_CLIENT",
+                "TMUX",
+                "STY",
+                "WAYLAND_DISPLAY",
+            ]
+            .into_iter()
+            .any(set)
+        {
+            return linux_x11::connection::gnome_control_held().unwrap_or(false);
+        }
+    }
+    false
+}
+
 /// `enableVirtualTerminalInput?.()`（`terminal.ts:429`）。
 pub fn enable_virtual_terminal_input() -> bool {
     get_native_platform_helper()

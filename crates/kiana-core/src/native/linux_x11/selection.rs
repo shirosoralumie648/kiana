@@ -1,15 +1,13 @@
 //! Read and decode an X11 clipboard selection.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, Property, WindowClass,
 };
-use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
-use x11rb::reexports::x11rb_protocol::xauth::get_auth;
-use x11rb::rust_connection::{DefaultStream, RustConnection};
+use x11rb::rust_connection::RustConnection;
 
 use super::DeadlineStream;
 use crate::native::{ClipboardError, ClipboardValue};
@@ -271,32 +269,8 @@ impl X11Clipboard {
     /// 循环之前固定）。它若长期阻塞，外层 3 秒等待只能让调用方先拿到 `Unavailable`，工作线程
     /// 仍会卡在 connect 里、`busy` 保持置位，直到 connect 返回、线程收尾才释放。
     fn open() -> Option<Self> {
-        let deadline = Instant::now() + Duration::from_millis(CLIPBOARD_TIMEOUT_MS);
-        let parsed = parse_display(None).ok()?;
-        let screen = usize::from(parsed.screen);
-
-        let mut connection = None;
-        for address in parsed.connect_instruction() {
-            let Ok((stream, (family, peer))) = DefaultStream::connect(&address) else {
-                continue;
-            };
-            let (auth_name, auth_data) = get_auth(family, &peer, parsed.display)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let stream = DeadlineStream {
-                inner: stream,
-                deadline,
-            };
-            if let Ok(created) = RustConnection::connect_to_stream_with_auth_info(
-                stream, screen, auth_name, auth_data,
-            ) {
-                connection = Some(created);
-                break;
-            }
-        }
-        let connection = connection?;
-
+        let (connection, screen) =
+            super::connection::connect(Duration::from_millis(CLIPBOARD_TIMEOUT_MS), false)?;
         let root = connection.setup().roots.get(screen)?.root;
         let window = connection.generate_id().ok()?;
         connection

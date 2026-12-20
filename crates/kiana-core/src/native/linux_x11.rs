@@ -91,6 +91,7 @@ use x11rb::utils::RawFdContainer;
 
 use super::{ClipboardError, ClipboardFuture, ClipboardValue, NativeClipboard};
 
+pub(super) mod connection;
 mod selection;
 use selection::{ReadAttempt, image_value, read_clipboard, text_value};
 
