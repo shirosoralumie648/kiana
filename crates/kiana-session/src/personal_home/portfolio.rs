@@ -14,8 +14,10 @@ pub(crate) use cards::check_proposal;
 pub use cards::{ConfirmedDispatch, DispatchCard};
 mod activity;
 mod locations;
+mod relay;
 pub(crate) use activity::acknowledge;
 pub use locations::terminal_location;
+pub use relay::{DeviceScope, enqueue_relay};
 mod teams;
 pub(crate) use teams::{
     AssignedTicket, ProjectState, TeamAssignment, cancel_team, enqueue_team, poll_team, team_pin,
@@ -94,6 +96,8 @@ struct Ticket {
     site_check: Option<SiteCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assignment: Option<TeamAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<DeviceScope>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +314,8 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
         || state.projects.keys().any(|alias| !valid_alias(alias))
         || state.tickets.iter().any(|t| {
             !valid_alias(&t.project)
+                || t.device
+                    .is_some_and(|scope| !scope.valid() || t.assignment.is_some())
                 || t.assignment
                     .as_ref()
                     .is_some_and(|a| state.version < teams::VERSION || !a.valid())
@@ -501,6 +507,7 @@ pub(crate) fn queue(
             after,
             view,
             team: None,
+            device: None,
         },
     )
 }

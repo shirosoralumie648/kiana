@@ -31,6 +31,7 @@ pub mod cron;
 pub mod device_auth_cli;
 pub mod doctor;
 pub mod ephemeral;
+mod executor;
 pub mod git_tools;
 pub mod ide;
 pub mod install_context;

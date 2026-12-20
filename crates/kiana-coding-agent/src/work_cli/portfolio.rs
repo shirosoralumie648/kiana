@@ -28,7 +28,7 @@ pub(super) async fn dispatch(
     })
 }
 
-pub(super) fn profile(policy: SettingsLoadPolicy) -> (PathBuf, Option<PathBuf>) {
+pub(crate) fn profile(policy: SettingsLoadPolicy) -> (PathBuf, Option<PathBuf>) {
     let agent = get_agent_dir();
     let settings = SettingsManager::create_with_policy_and_options(
         &agent.to_string_lossy(),

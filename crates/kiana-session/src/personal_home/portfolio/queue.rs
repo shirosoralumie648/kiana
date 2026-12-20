@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct Request<'a> {
+    pub(super) device: Option<DeviceScope>,
     pub(super) alias: &'a str,
     pub(super) objective: &'a str,
     pub(super) checks: Vec<String>,
@@ -24,6 +25,7 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         mut after,
         view,
         team,
+        device,
     } = request;
     let objective = objective.trim();
     validate_brief(objective, &checks)?;
@@ -111,6 +113,7 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         reserved_run_id: None,
         receipt: None,
         site_check: None,
+        device,
         assignment: team.map(|job| job.assignment),
     });
     Ok(id)

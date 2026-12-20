@@ -2,7 +2,7 @@
 
 pub(crate) mod batch;
 mod current;
-mod portfolio;
+pub(crate) mod portfolio;
 
 use crate::sessions_cli::headers::{belongs_to, open_regular, read_header};
 use crate::sessions_cli::legacy_work::{self, LEGACY_CONFLICT};

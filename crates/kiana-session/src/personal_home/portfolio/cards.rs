@@ -179,6 +179,7 @@ impl DispatchCard {
                     let id = queue::enqueue_locked(
                         state,
                         Request {
+                            device: None,
                             alias: &self.project,
                             objective: &self.objective,
                             checks: self.checks,

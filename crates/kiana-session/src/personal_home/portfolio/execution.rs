@@ -65,6 +65,7 @@ pub fn review(root: &Path, cwd: &Path, id: &str) -> Result<String> {
 }
 
 async fn claim(
+    session: &AgentSession,
     root: &Path,
     cwd: &Path,
     id: &str,
@@ -74,6 +75,12 @@ async fn claim(
     let target = binding(cwd)?;
     let previous = projection::snapshot(root)?;
     let original = pending(&previous, &target, id)?;
+    if let Some(scope) = original.device {
+        if reviewed.is_none() || !source_dirs.is_empty() {
+            return Err("设备派工需要核对原始派工卡。".into());
+        }
+        scope.apply(session, cwd)?;
+    }
     let sources = sources::Verified::observe(root, original, source_dirs).await?;
     let expected = dependencies::required_revision(&previous, original)?;
     if let Some(revision) = expected
@@ -253,7 +260,7 @@ pub async fn take_reviewed_with_sources(
 ) -> Result<String> {
     ready_to_delegate(session)?;
     let (root, cwd) = project(session)?;
-    let (ticket, policy) = claim(&root, &cwd, id, reviewed, source_dirs).await?;
+    let (ticket, policy) = claim(session, &root, &cwd, id, reviewed, source_dirs).await?;
     let (constraints, must_not) = policy
         .as_ref()
         .map(charter::Charter::contract)
@@ -315,12 +322,15 @@ async fn execute_claimed(
         .as_deref()
         .ok_or("Missing handoff reservation.")?;
     let options = WorkOptions::default().with_run_id(RunId::new(reserved));
+    let device_tools = ticket.device.map(DeviceScope::tools);
     let (outcome, reply) = match Box::pin(run_delegation_and_reply(
         session,
         request,
         None,
         options,
-        ticket.assignment.as_ref().map(|a| a.tools.as_slice()),
+        device_tools
+            .as_deref()
+            .or_else(|| ticket.assignment.as_ref().map(|a| a.tools.as_slice())),
     ))
     .await
     {

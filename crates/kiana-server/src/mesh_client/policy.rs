@@ -128,7 +128,7 @@ impl MeshLocalCeiling {
     }
 }
 
-fn resolve_path(
+pub(super) fn resolve_path(
     path: Option<&Path>,
     roots: &[PathBuf],
     allow_missing: bool,

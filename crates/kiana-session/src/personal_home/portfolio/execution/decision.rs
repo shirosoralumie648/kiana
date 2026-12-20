@@ -251,6 +251,9 @@ pub async fn answer_decision_with_sources(
     if key != pending.key || !valid_text(&answer, 768) || answer.chars().any(char::is_control) {
         return Err("请重新核对问题编号并提供 768 字节以内的答复。".into());
     }
+    if let Some(scope) = pending.ticket.device {
+        scope.apply(session, &cwd)?;
+    }
     let claimed = pending.claim(session, &root, &cwd, source_dirs).await?;
     let owner = session.session_id();
     let work = &pending.work;

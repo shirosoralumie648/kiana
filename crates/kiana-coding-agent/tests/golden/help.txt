@@ -51,6 +51,8 @@ Work
   kiana sessions doctor          只读检查会话文件
   kiana auth check --provider <名称>   检查渠道状态
   kiana stats                    查看会话统计
+  kiana daemon --executor --allow-root <目录>   接收已登记项目的派工
+  kiana daemon status|pause|resume|stop   查看、暂停、恢复或停止接单
   kiana backup status|now|restore   加密备份、检查进度或恢复会话
   kiana telemetry show|clear     查看或清除待发送的产品遥测
   kiana rpc / kiana host         启动本机协议服务

@@ -51,6 +51,8 @@
   {app} sessions doctor          只读检查会话文件
   {app} auth check --provider <名称>   检查渠道状态
   {app} stats                    查看会话统计
+  {app} daemon --executor --allow-root <目录>   接收已登记项目的派工
+  {app} daemon status|pause|resume|stop   查看、暂停、恢复或停止接单
   {app} backup status|now|restore   加密备份、检查进度或恢复会话
   {app} telemetry show|clear     查看或清除待发送的产品遥测
   {app} rpc / {app} host         启动本机协议服务

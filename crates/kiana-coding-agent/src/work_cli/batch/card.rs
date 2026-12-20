@@ -107,3 +107,29 @@ pub(super) fn launch(
     });
     Some(())
 }
+
+/// Same reviewed take process as the desk. The executor keeps the child
+/// handle to observe interruption. The verdict comes from the Work ledger.
+pub(crate) fn launch_executor(
+    id: &str,
+    path: PathBuf,
+    step: BatchStep,
+    agent: &Path,
+    custom: Option<&Path>,
+) -> Result<tokio::process::Child, &'static str> {
+    let policy = preview(&path, agent, false).ok_or("policy_unavailable")?;
+    if matches!(policy.mode.as_str(), "off" | "bypass") {
+        return Err("permission_policy_disabled");
+    }
+    let job = Job {
+        id,
+        path,
+        step,
+        sources: Vec::new(),
+    };
+    let exe = std::env::current_exe().map_err(|_| "executor_unavailable")?;
+    take_process(&job, &exe, agent, custom, false)
+        .env(REVIEWED, pin(id, &policy))
+        .spawn()
+        .map_err(|_| "spawn_failed")
+}

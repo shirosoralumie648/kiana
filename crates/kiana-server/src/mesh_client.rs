@@ -4,6 +4,7 @@ mod live_loop;
 mod policy;
 mod transport;
 mod wire;
+mod work;
 
 use std::{collections::HashMap, fmt, io, path::PathBuf, time::Duration};
 
@@ -25,7 +26,8 @@ pub use wire::{
 };
 
 const STEP_UP_TTL_MS: u64 = 120_000;
-const MAX_PENDING_TASKS: usize = 100;
+/// Upper bound on retained pending relay requests, including unacknowledged receipts.
+pub const MAX_PENDING_TASKS: usize = 100;
 
 /// Invalid relay traffic, configuration, or connection state during a mesh session.
 #[derive(Debug, Error)]
