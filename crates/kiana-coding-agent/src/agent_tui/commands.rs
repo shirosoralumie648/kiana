@@ -2,44 +2,7 @@
 use super::*;
 use crate::terminal_ui::style::clip;
 
-pub(super) const ACTIONS: &[(&str, &str)] = &[
-    ("model", "选择对话模型"),
-    ("settings", "使用数据偏好  ·  telemetry.product"),
-    ("model info", "查看当前模型能力与请求记录"),
-    ("model refresh", "刷新渠道列表与本地模型配置"),
-    ("plan", "先做计划  ·  /plan off 退出"),
-    ("plan edit", "编辑计划正文"),
-    ("plan approve", "提交当前计划审批"),
-    ("status", "查看当前会话"),
-    ("init", "分析项目并预览 AGENTS.md 草稿"),
-    ("trust", "更改信任并重载项目资源"),
-    ("login", "登录模型渠道  ·  API 密钥"),
-    ("logout", "退出模型渠道"),
-    ("compact", "压缩当前对话，可附加保留要求"),
-    ("undo", "撤销上一轮的代码和对话"),
-    ("rewind", "选择回退点和范围  ·  双按 Esc"),
-    ("effort", "调整推理强度"),
-    ("skills", "选择、安装和管理技能"),
-    ("mcp", "管理服务器、工具与授权"),
-    ("history", "查找输入历史  ·  Ctrl+R"),
-    ("permissions", "查看或切换权限"),
-    ("approvals", "处理正在执行的派工审批"),
-    ("tools", "展开或折叠工具输出  ·  Ctrl+O"),
-    ("context", "估算下次请求的上下文占用"),
-    ("runtime", "检查渠道、模型和遥测"),
-    ("usage", "查看用量"),
-    ("cost", "查看本次会话费用"),
-    ("todos", "查看计划步骤"),
-    ("tasks", "检查后台任务"),
-    ("ultra", "多方案比较  ·  /ultra 目标"),
-    ("agents", "查看可用的子代理"),
-    ("attach", "添加图片  ·  /attach 路径"),
-    ("detach", "移除待发送的图片"),
-    ("copy", "复制最近一次回复"),
-    ("rename", "重命名会话  ·  /rename 名称"),
-    ("help", "快捷键与使用说明"),
-    ("quit", "退出终端"),
-];
+pub(super) use crate::terminal_ui::shell::commands::AGENT as ACTIONS;
 
 /// The RPC catalog already reflects trust, precedence and availability.
 /// Ignore source paths and avoid shadowing terminal-owned commands.
@@ -181,11 +144,37 @@ impl Ui {
         }
         Ok(())
     }
+    fn other_tab(&self, name: &str, args: &str, command: &str) -> bool {
+        if let Some(link) = &self.nav.link {
+            let cmd = name.trim_start_matches(['/', ':']);
+            if cmd == "agent" && args.is_empty() {
+                return true;
+            }
+            if cmd == "work" {
+                let target = match args {
+                    "" => String::new(),
+                    "home" => "/home".to_owned(),
+                    _ => format!("/work {args}"),
+                };
+                link.switch(&target);
+                return true;
+            }
+            if crate::terminal_ui::shell::commands::work_command(cmd) {
+                link.switch(command);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) async fn command(&mut self, rpc: &mut Rpc, command: &str) -> Result<(), String> {
         let (name, args) = command
             .split_once(char::is_whitespace)
             .unwrap_or((command, ""));
         let args = args.trim();
+        if self.other_tab(name, args, command) {
+            return Ok(());
+        }
         crate::product::slash(&self.session.settings_manager(), name);
         if self.local_project && name == "/diff" {
             return self.show_diff(args);
@@ -198,7 +187,7 @@ impl Ui {
                 if self.work {
                     format!("{HELP}\n/model 选择模型    /effort 调整推理强度    /permissions 检查权限\n\n/work list  查看工作     /work home  回到管家")
                 } else {
-                    format!("{HELP}\nShift+Tab 切换权限档位    /permissions 查看或切换权限    /permissions report 查看权限与沙箱\n/model ↑↓ 选模型，←→ 调推理强度，Tab 切换保存范围    /effort 聚焦强度\nCtrl+N 新建会话    Ctrl+G 或 /resume 恢复会话    /fork 从旧问题创建分支")
+                    format!("{}\n{HELP}\nShift+Tab 切换权限档位    /permissions 查看或切换权限    /permissions report 查看权限与沙箱\n/model ↑↓ 选模型，←→ 调推理强度，Tab 切换保存范围    /effort 聚焦强度\nCtrl+N 新建会话    Ctrl+G 或 /resume 恢复会话    /fork 从旧问题创建分支",crate::terminal_ui::shell::commands::HELP)
                 },
             ),
             "/init" if args.is_empty() => return self.init_project(),

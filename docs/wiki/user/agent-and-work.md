@@ -4,8 +4,10 @@
 
 | 入口 | Agent | Work |
 |---|---|---|
-| 终端 | `kiana --app agent` | `kiana work` |
+| 终端 | `kiana` 或 `kiana --app agent` | `kiana work` |
 | VS Code 命令面板 | **Kiana: 打开 Agent** | **Kiana: 打开 Work（个人 PM）** |
+
+按 `Ctrl+Tab` 可以在 Agent 和 Work 之间切换，任务会在原标签继续。详见[同一终端内的快捷键](interactive-mode.md#在一个终端切换-agent-和-work)。
 
 初次使用请按[快速开始](getting-started.md)配置对话模型。Agent、个人 Work 和项目 Work 的终端界面都由 Kiana 提供。打开方式和按键见[交互模式](interactive-mode.md)。
 

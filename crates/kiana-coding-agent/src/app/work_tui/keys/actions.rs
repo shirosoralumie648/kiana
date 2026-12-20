@@ -88,19 +88,6 @@ impl Ui {
             Page::Browser if k == "x" => self.web("stop").await?,
             Page::Browser if k == "c" => self.copy_web_link().await?,
             Page::Browser if open => self.previous(),
-            Page::Effort if open => {
-                self.effort_command(&id)?;
-                self.previous();
-            }
-            Page::Models if k == "v" => self.model_info(&id)?,
-            Page::Models if k == "r" => self.refresh_models(true, "")?,
-            Page::Models if open => {
-                if id.is_empty() {
-                    return Err("当前没有可选模型。按 R 刷新。".into());
-                }
-                self.select_model(&id).await?;
-                self.previous();
-            }
             Page::Help | Page::Document(..) if open => self.previous(),
             _ => {}
         }
@@ -449,80 +436,6 @@ impl Ui {
             }
             _ => {}
         }
-        Ok(())
-    }
-}
-
-impl Ui {
-    pub(super) async fn model_command(&mut self, args: &str) -> Result<()> {
-        let (action, arg) = args.split_once(' ').unwrap_or((args, ""));
-        match action {
-            "info" => self.model_info(arg.trim()),
-            "" | "refresh" => {
-                self.refresh_models(action == "refresh", arg.trim())?;
-                if self.page != Page::Models {
-                    self.go(Page::Models);
-                    if let Some(active) = self.session.model() {
-                        self.selected = format!("{}/{}", active.provider, active.id);
-                        self.sync_selection();
-                    }
-                }
-                Ok(())
-            }
-            _ => self.select_model(args).await,
-        }
-    }
-
-    pub(super) fn effort_command(&mut self, key: &str) -> Result<()> {
-        if self.client.busy() {
-            return Err("请等当前对话完成后再调整推理强度。".into());
-        }
-        if !self.session.supports_thinking() {
-            return Err("当前模型不支持调整推理强度。".into());
-        }
-        if key.is_empty() {
-            self.go(Page::Effort);
-            if let Some((level, _)) = model_catalog::effort_options(&self.session)
-                .into_iter()
-                .find(|(_, current)| *current)
-            {
-                self.selected = level;
-            }
-        } else {
-            self.message = model_catalog::set_effort(&self.session, key)?;
-        }
-        Ok(())
-    }
-
-    fn refresh_models(&mut self, force: bool, provider: &str) -> Result<()> {
-        if force && self.client.busy() {
-            return Err("请等当前对话完成后再刷新模型配置。".into());
-        }
-        self.catalog
-            .start(self.session.model_runtime(), force, provider)?;
-        if force {
-            self.message = "正在刷新模型目录…".into();
-        }
-        Ok(())
-    }
-
-    fn model_info(&mut self, id: &str) -> Result<()> {
-        let text = model_catalog::details(&self.session, id)?;
-        self.go(Page::Document("模型详情".into(), text));
-        Ok(())
-    }
-
-    async fn select_model(&mut self, id: &str) -> Result<()> {
-        if self.client.busy() {
-            return Err("请等当前对话完成后再切换。".into());
-        }
-        let model = model_catalog::lookup(&self.session, id)?;
-        let key = format!("{}/{}", model.provider, model.id);
-        self.session
-            .set_model(model, Default::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        self.message = format!("已切换至 {key}");
         Ok(())
     }
 }

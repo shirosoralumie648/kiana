@@ -43,6 +43,9 @@ impl Ui {
 
     async fn page_key(&mut self, k: &str) -> Result<()> {
         let is = |name| matches_key(k, name);
+        if self.change_section(k) {
+            return Ok(());
+        }
         if self.page == Page::Dispatch
             && !(is("up")
                 || is("down")
@@ -397,6 +400,18 @@ impl Ui {
         Ok(())
     }
 
+    fn show_runtime(&mut self, args: &str) -> Result<()> {
+        let flags = if args.is_empty() {
+            "--runtime"
+        } else {
+            "--runtime --json"
+        };
+        let text = readonly_commands::execute_named(&self.session, "status", flags)
+            .ok_or("暂时无法读取运行配置。")??;
+        self.go(Page::Document("运行配置".into(), text));
+        Ok(())
+    }
+
     fn settings_command(&mut self, args: &str) -> Result<()> {
         let text = crate::product::settings(&self.session.settings_manager(), args)?;
         self.go(Page::Document("设置".into(), text));
@@ -407,6 +422,9 @@ impl Ui {
         let line = raw.trim_start_matches(['/', ':']).trim();
         let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
+        if self.route(cmd, args, raw) {
+            return Ok(());
+        }
         crate::product::slash(&self.session.settings_manager(), cmd);
         match cmd {
             "home" | "pm" => self.root(Page::Home),
@@ -429,20 +447,17 @@ impl Ui {
             "pmp" => self.open_staffing(args)?,
             "refine" => self.refine_staffing(args)?,
             "help" | "" => self.go(Page::Help),
-            "model" => self.model_command(args).await?,
-            "settings" => self.settings_command(args)?,
-            "effort" => self.effort_command(args)?,
-            "web" => self.web(args).await?,
-            "runtime" if args.is_empty() || args == "--json" => {
-                let flags = if args.is_empty() {
-                    "--runtime"
-                } else {
-                    "--runtime --json"
-                };
-                let text = readonly_commands::execute_named(&self.session, "status", flags)
-                    .ok_or("暂时无法读取运行配置。")??;
-                self.go(Page::Document("运行配置".into(), text));
+            "model" if args.split_whitespace().next() == Some("info") => {
+                let text = model_catalog::details(
+                    &self.session,
+                    args.strip_prefix("info").unwrap_or("").trim(),
+                )?;
+                self.go(Page::Document("模型详情".into(), text));
             }
+            "model" | "permissions" | "effort" => Box::pin(self.preferences(cmd, args)).await?,
+            "settings" => self.settings_command(args)?,
+            "web" => self.web(args).await?,
+            "runtime" if args.is_empty() || args == "--json" => self.show_runtime(args)?,
             "quit" | "exit" => self.quit = true,
             "new" | "design" => {
                 let p = Page::Design(cmd == "new" || self.team.is_empty());

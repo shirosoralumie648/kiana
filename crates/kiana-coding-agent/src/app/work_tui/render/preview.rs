@@ -276,15 +276,6 @@ impl Ui {
                 pane.text(&item.detail);
                 pane.heading("Enter  查看工单");
             }
-            Page::Models => {
-                pane.info(&format!("渠道  {}", item.detail));
-                pane.text(id);
-                if item.tag.is_empty() {
-                    pane.heading("Enter  切换到此模型")
-                } else {
-                    pane.heading("当前模型")
-                }
-            }
             _ => {
                 pane.info(&item.tag);
                 pane.text(&item.detail)

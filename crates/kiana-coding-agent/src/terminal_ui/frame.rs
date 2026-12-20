@@ -3,7 +3,7 @@ use super::mouse::{self, Capture, Input};
 use kiana_tui::{keys::is_key_release, terminal::ProcessTerminal, terminal_colors::Terminal};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-pub(crate) struct Screen {
+struct Device {
     term: ProcessTerminal,
     pending: Rc<RefCell<Vec<String>>>,
     last: String,
@@ -11,7 +11,7 @@ pub(crate) struct Screen {
     mouse: Capture,
 }
 
-impl Screen {
+impl Device {
     pub(crate) fn open(inline: bool) -> Self {
         let mut term = ProcessTerminal::new();
         let pending = Rc::new(RefCell::new(Vec::new()));
@@ -102,7 +102,7 @@ impl Screen {
     }
 }
 
-impl Drop for Screen {
+impl Drop for Device {
     fn drop(&mut self) {
         if self.mouse.enabled {
             self.term.write(mouse::OFF);
@@ -116,5 +116,128 @@ impl Drop for Screen {
             self.term.write("\x1b[0m\x1b[?25h\x1b[?1049l");
         }
         self.term.stop();
+    }
+}
+
+/// A standalone session owns its device. In a shared shell each view borrows
+/// that device only for a synchronous poll or paint. The outer owner alone
+/// drains and restores the terminal.
+pub(crate) struct Screen {
+    device: Rc<RefCell<Device>>,
+    link: Option<super::shell::Link>,
+    revision: u64,
+}
+impl Screen {
+    pub(crate) fn open(inline: bool) -> Self {
+        Self {
+            device: Rc::new(RefCell::new(Device::open(inline))),
+            link: None,
+            revision: 0,
+        }
+    }
+    pub(super) fn child(&self, link: super::shell::Link) -> Self {
+        Self {
+            device: self.device.clone(),
+            link: Some(link),
+            revision: 0,
+        }
+    }
+    pub(crate) fn link(&self) -> Option<super::shell::Link> {
+        self.link.clone()
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.link.as_ref().is_none_or(|l| l.active())
+    }
+    pub(crate) fn size(&self) -> (usize, usize) {
+        let size = self.device.borrow().size();
+        if self.link.is_some() && super::shell::chrome::enabled(size) {
+            (size.0, size.1 - 2)
+        } else {
+            size
+        }
+    }
+    pub(crate) fn poll(&mut self) -> (bool, Vec<Input>) {
+        let Some(link) = &self.link else {
+            return self.device.borrow_mut().poll();
+        };
+        if !link.active() {
+            return (false, Vec::new());
+        }
+        let mut device = self.device.borrow_mut();
+        let size = device.size();
+        let (resized, events) = device.poll();
+        let mut keys = Vec::new();
+        for input in events {
+            if !link.active() || link.handle(&input) {
+                break;
+            }
+            match input {
+                Input::Pointer(p) => {
+                    if let Some(p) = link.pointer(p, size, !resized) {
+                        keys.push(Input::Pointer(p))
+                    }
+                }
+                other => keys.push(other),
+            }
+        }
+        if !link.active() {
+            device.cancel_press()
+        }
+        (resized, keys)
+    }
+
+    // A new badge in either tab doesn't invalidate the other controls on
+    // the screen. Only real resize or a changed surface invalidates a click.
+    pub(crate) fn repaint_requested(&self) -> bool {
+        self.link
+            .as_ref()
+            .is_some_and(|link| link.active() && link.revision() != self.revision)
+    }
+    pub(crate) fn mouse_enabled(&self) -> bool {
+        self.device.borrow().mouse_enabled()
+    }
+    pub(crate) fn cancel_if_moved(&mut self, same: impl FnOnce(mouse::Pointer) -> bool) {
+        if self.active() {
+            let size = self.device.borrow().size();
+            self.device.borrow_mut().cancel_if_moved(|p| {
+                let translated = if let Some(link) = &self.link {
+                    link.pointer(p, size, false)
+                } else {
+                    Some(p)
+                };
+                translated.is_none_or(same)
+            });
+        }
+    }
+    pub(crate) fn cancel_press(&mut self) {
+        if self.active() {
+            self.device.borrow_mut().cancel_press()
+        }
+    }
+    pub(crate) fn select_text(&mut self) -> String {
+        self.device.borrow_mut().select_text()
+    }
+    pub(crate) fn eof(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.closed()) || self.device.borrow().eof()
+    }
+    pub(crate) fn show(&mut self, frame: String) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let mut device = self.device.borrow_mut();
+        let frame = if let Some(link) = &self.link {
+            self.revision = link.revision();
+            link.decorate(frame, device.size())
+        } else {
+            frame
+        };
+        device.show(frame)
+    }
+    pub(crate) async fn drain(&mut self) {
+        if self.link.is_none()
+            && let Some(cell) = Rc::get_mut(&mut self.device)
+        {
+            cell.get_mut().drain().await;
+        }
     }
 }

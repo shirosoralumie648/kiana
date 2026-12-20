@@ -9,6 +9,8 @@ pub use desk::{
 };
 mod gateway;
 mod security;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod terminal_session;
 mod transport;
 mod ui_bridge;
 #[cfg(unix)]

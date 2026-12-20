@@ -21,8 +21,8 @@ pub(crate) enum Gesture {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pointer {
     pub(crate) gesture: Gesture,
-    x: usize,
-    y: usize,
+    pub(super) x: usize,
+    pub(super) y: usize,
 }
 
 #[derive(Default)]

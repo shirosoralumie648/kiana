@@ -12,6 +12,20 @@ pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> 
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !rpc {
+        let index = usize::from(args.first().is_some_and(|s| s == "--offline"));
+        if args.get(index).is_some_and(|s| s == "terminal") {
+            args.remove(index);
+            return match kiana_server::daemon::terminal_session::run(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    Output::process().write_line_stderr(&format!("Kiana · 常驻终端 · {e}"));
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     // Plain CLI metadata requires no application state or runtime.
     match args.as_slice() {
         [arg] if matches!(arg.as_str(), "--version" | "-v") => {

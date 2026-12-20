@@ -3,6 +3,7 @@
 mod browser;
 mod compare;
 mod composer;
+mod controls;
 mod reply;
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 mod forms;
@@ -55,8 +56,6 @@ enum Page {
     Teach(String),
     Document(String, String),
     Site(Box<projects::Preview>),
-    Models,
-    Effort,
     Help,
     Browser,
 }
@@ -135,10 +134,12 @@ impl Item {
 }
 
 struct Ui {
+    nav: crate::terminal_ui::shell::Navigation,
+    controls: Option<crate::agent_tui::Controls>,
+    suspended_controls: Option<crate::agent_tui::Controls>,
     ultra: crate::terminal_ui::ultra::Panel,
     hits: Hits<Target>,
     session: AgentSession,
-    catalog: model_catalog::Refresh,
     office: Office,
     client: kiana_server::daemon::DeskClient,
     chat_revision: u64,
@@ -191,10 +192,12 @@ impl Ui {
         let portfolio = session.desk_overview()?;
         let (history, _) = client.snapshot();
         Ok(Self {
+            nav: Default::default(),
+            controls: None,
+            suspended_controls: None,
             ultra: Default::default(),
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, false),
             session,
-            catalog: Default::default(),
             office,
             progress: kiana_session::personal_home::progress::overview(&board, &portfolio),
             card: None,
@@ -350,6 +353,7 @@ impl Ui {
         self.set(p, String::new());
     }
     fn set(&mut self, page: Page, key: String) {
+        self.suspended_controls = None;
         self.search = None;
         if self.page == Page::Home && page != Page::Home {
             self.queue.pause();
@@ -378,11 +382,13 @@ impl Ui {
         self.offset = self.offset.min(self.max_offset);
     }
     fn previous(&mut self) {
+        let controls = self.suspended_controls.take();
         if let Some((p, key)) = self.back.pop() {
             self.set(p, key);
         } else {
             self.root(Page::Home);
         }
+        self.controls = controls;
     }
     fn sync_selection(&mut self) {
         let list = self.visible_items();
@@ -441,15 +447,8 @@ impl Ui {
             draw = true;
         }
         draw |= self.ultra.poll(&mut self.message).await;
-        if !self.ultra.visible() {
+        if !self.ultra.visible() && self.controls.is_none() {
             draw |= self.dispatch();
-        }
-        if let Some(status) = self.catalog.poll().await
-            && self.page == Page::Models
-        {
-            self.sync_selection();
-            self.message = status;
-            draw = true;
         }
         match self.poll_project().await {
             Ok(changed) => draw |= changed,
@@ -474,7 +473,7 @@ impl Ui {
 pub(super) async fn open(
     session: AgentSession,
     executor: Option<Rc<dyn kiana_server::daemon::DeskExecutor>>,
-    inline: bool,
+    mut screen: Screen,
 ) -> Result<()> {
     let mut ui = Ui::new(session.clone(), projects::Local::new(executor))?;
     let office = ui.office.clone();
@@ -483,10 +482,11 @@ pub(super) async fn open(
     let engine = tokio::task::spawn_local(async move {
         office.serve(stop).await;
     });
-    let mut screen = Screen::open(inline);
+    ui.nav.link = screen.link();
     let mut next = Instant::now();
     let mut draw = true;
     while !ui.quit {
+        draw |= ui.shared_updates().await;
         let (resized, batch) = screen.poll();
         draw |= resized;
         let mut stale = draw;
@@ -498,6 +498,16 @@ pub(super) async fn open(
                 draw = true;
                 if !ui.approvals.active() {
                     ui.sync_selection();
+                    break;
+                }
+                continue;
+            }
+            if ui.controls.is_some() {
+                if !(matches!(input, Input::Pointer(_)) && (stale || draw)) {
+                    ui.control_input(input).await;
+                    draw = true;
+                }
+                if ui.controls.is_none() {
                     break;
                 }
                 continue;
@@ -535,7 +545,7 @@ pub(super) async fn open(
             if let Err(e) = result {
                 ui.message = e;
             }
-            if ui.quit {
+            if ui.quit || !screen.active() {
                 break;
             }
         }
@@ -550,19 +560,8 @@ pub(super) async fn open(
             }
             draw = true;
         }
-        if draw && !ui.quit {
-            let (cols, rows) = screen.size();
-            let old = std::mem::replace(&mut ui.hits, Hits::new(0, 0));
-            if screen.show(ui.render(cols, rows, screen.mouse_enabled()))
-                && (old != ui.hits
-                    || ui.pending.is_none()
-                    || ui.page != Page::Home
-                    || ui.form.is_some()
-                    || ui.cmd.is_some()
-                    || ui.search.is_some())
-            {
-                screen.cancel_press();
-            }
+        if (draw || screen.repaint_requested()) && !ui.quit {
+            ui.draw_screen(&mut screen);
             draw = false;
         }
         tokio::time::sleep(Duration::from_millis(17)).await;

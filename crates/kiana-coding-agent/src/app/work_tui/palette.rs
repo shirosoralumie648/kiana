@@ -3,43 +3,7 @@
 use super::*;
 use crate::terminal_ui::menu::{Choice, cycle, filter};
 
-const ACTIONS: &[(&str, &str)] = &[
-    ("next", "定位优先事项  ·  Ctrl+G"),
-    ("approvals", "查看待处理的项目审批"),
-    ("pmp", "按交付组队  ·  主 PM"),
-    ("flat", "手动分工，无需模型"),
-    ("owners", "分工与阻塞"),
-    ("home", "私人管家  ·  F1"),
-    ("progress", "进行中  ·  F2"),
-    ("ultra", "多方案比较  ·  /ultra [@项目] 目标"),
-    ("dispatch", "核对当前派工卡"),
-    ("tasks", "团队任务总览与筛选"),
-    ("files", "产物空间  ·  F3"),
-    ("flows", "工作流程  ·  F4"),
-    ("people", "团队成员  ·  F5"),
-    ("projects", "项目进展  ·  F6"),
-    ("teams", "我的团队和模板  ·  F7"),
-    ("model", "切换对话模型"),
-    ("model info", "查看当前模型能力与请求记录"),
-    ("model refresh", "刷新渠道列表与本地模型配置"),
-    ("effort", "调整推理强度"),
-    ("new", "设计新团队  ·  Ctrl+N"),
-    ("design", "完善团队和流程"),
-    ("work agenda", "个人待办"),
-    ("work personal", "个人记忆"),
-    ("work portfolio", "项目概览"),
-    ("pmp skills", "查看管理技能"),
-    ("ask", "与成员单聊  ·  /ask 成员名"),
-    ("teach", "成员带教  ·  /teach 成员名"),
-    ("web", "本机网页和私人链接"),
-    ("runtime", "模型、渠道和遥测"),
-    ("status", "会话状态"),
-    ("context", "上下文占用"),
-    ("cost", "会话费用"),
-    ("usage", "模型用量"),
-    ("help", "键盘与指令  ·  F8"),
-    ("quit", "退出工作台"),
-];
+use crate::terminal_ui::shell::commands;
 
 impl Ui {
     pub(super) fn commands(&self) -> Vec<Choice> {
@@ -64,10 +28,10 @@ impl Ui {
                 "查找当前对话的输入  ·  Ctrl+R",
             ));
         }
-        list.extend(
-            ACTIONS
-                .iter()
-                .map(|(id, hint)| Choice::new(*id, &format!("/{id}"), hint)),
+        commands::add(
+            &mut list,
+            crate::terminal_ui::shell::Tab::Work,
+            self.nav.link.is_some(),
         );
         filter(list, query)
     }

@@ -265,31 +265,6 @@ impl Ui {
                     ));
                 }
             }
-            Page::Effort => {
-                for (level, current) in model_catalog::effort_options(&self.session) {
-                    items.push(Item::new(
-                        level.clone(),
-                        model_catalog::effort_label(&level).to_owned(),
-                        "",
-                        if current { "当前" } else { "" },
-                    ));
-                }
-            }
-            Page::Models => {
-                for m in self.session.model_runtime().get_available_snapshot() {
-                    let selected = self
-                        .session
-                        .model()
-                        .is_some_and(|v| v.id == m.id && v.provider == m.provider);
-                    let label = model_catalog::label(self.session.model_runtime(), &m);
-                    items.push(Item::new(
-                        format!("{}/{}", m.provider, m.id),
-                        m.id,
-                        format!("{}  ·  {}  ·  {label}", m.provider, m.api),
-                        if selected { "当前" } else { "" },
-                    ));
-                }
-            }
             Page::Projects => {
                 for p in self.portfolio["tickets"].as_array().into_iter().flatten() {
                     items.push(Item::new(
@@ -375,8 +350,6 @@ impl Ui {
             .into(),
             Page::Document(title, _) => title.clone(),
             Page::Site(review) => review.title(),
-            Page::Models => "切换当前模型".into(),
-            Page::Effort => "调整推理强度".into(),
             Page::Help => "键盘与指令".into(),
             Page::Browser => "本机网页 · 私人访问链接".into(),
             p => TITLES[p.group()].into(),

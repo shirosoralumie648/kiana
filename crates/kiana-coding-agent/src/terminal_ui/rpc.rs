@@ -132,6 +132,7 @@ pub(crate) async fn run(
     runtime: AgentSessionRuntime,
     opts: Launch,
     desk: Option<impl Future<Output = Result<(), String>>>,
+    screen: Option<super::Screen>,
 ) -> io::Result<i32> {
     let (input, reader) = tokio::io::duplex(64 * 1024);
     let (sender, output) = mpsc::unbounded_channel();
@@ -157,7 +158,7 @@ pub(crate) async fn run(
         crate::codex_ui::launch(&session, rpc, opts).await
     } else {
         use crate::agent_tui::{self, Exit};
-        match agent_tui::open(session, &mut rpc, opts, desk.is_some()).await {
+        match agent_tui::open(session, &mut rpc, opts, desk.is_some(), screen).await {
             Ok(Exit::Desk) => match desk {
                 Some(office) => run_desk(rpc, office).await,
                 None => Err(io::Error::other("此会话没有个人工作台。")),

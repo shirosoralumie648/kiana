@@ -10,6 +10,7 @@ pub(crate) mod model_catalog;
 pub(crate) mod mouse;
 pub(crate) mod prose;
 pub(crate) mod rpc;
+pub(crate) mod shell;
 pub(crate) mod style;
 pub(crate) mod ultra;
 

@@ -3,12 +3,36 @@
 //! 未指定 `--app` 时保留会话当前状态。
 
 use super::*;
+use crate::cli::args::Application;
 
+/// Both the initial tab and a lazily created one enter the same session
+/// mode. A persisted Work focus must not be silently redirected.
+pub(super) fn open_application(
+    session: &AgentSession,
+    application: Application,
+) -> std::result::Result<(), String> {
+    let engine = session.work_engine();
+    match application {
+        Application::Agent => engine.switch_to_agents(),
+        Application::Work if session.durable_work_store().is_none() => {
+            return Err(
+                "Work Home needs local continuity. Enable the Work ledger or open --app agent."
+                    .into(),
+            );
+        }
+        // 只有用户主动返回首页时才离开已选工作，恢复会话本身不应改变投递目标。
+        Application::Work
+            if engine.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm =>
+        {
+            Ok(())
+        }
+        Application::Work => engine.open_pm_home(),
+    }
+    .map_err(|e| e.to_string())
+}
 pub(super) async fn dispatch_mode(dispatch: ModeDispatch) -> CliResult<i32> {
-    use crate::cli::args::Application;
     if let Some(application) = dispatch.parsed.application {
         let session = dispatch.runtime.session();
-        let engine = session.work_engine();
         if let Some(handoff) = &dispatch.parsed.pm_handoff {
             let result = super::super::personal_desk::receive(
                 &session,
@@ -34,26 +58,16 @@ pub(super) async fn dispatch_mode(dispatch: ModeDispatch) -> CliResult<i32> {
                 Err(_) => 1,
             });
         }
-        let opened = match application {
-            Application::Agent => engine.switch_to_agents(),
-            Application::Work if session.durable_work_store().is_none() => {
-                dispatch.output.write_line_stderr(
-                    "Work Home needs local continuity. Enable the Work ledger or open --app agent.",
-                );
-                return Err(CliExit::new(2));
-            }
-            // 只有用户主动返回首页时才离开已选工作，恢复会话本身不应改变投递目标。
-            Application::Work
-                if engine.prompt_mode()
-                    == kiana_resources::system_prompt::PromptMode::WorkMasterPm =>
-            {
-                Ok(())
-            }
-            Application::Work => engine.open_pm_home(),
-        };
+        let opened = open_application(&session, application);
         if let Err(error) = opened {
-            dispatch.output.write_line_stderr(&error.to_string());
-            return Err(CliExit::new(1));
+            dispatch.output.write_line_stderr(&error);
+            return Err(CliExit::new(
+                if application == Application::Work && session.durable_work_store().is_none() {
+                    2
+                } else {
+                    1
+                },
+            ));
         }
     }
     match dispatch.app_mode {

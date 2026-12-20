@@ -10,9 +10,14 @@ impl Ui {
             .unwrap_or(&self.cwd)
             .to_owned()
     }
+    fn brand(&self) -> String {
+        let desk = self.work || (!self.local_project && self.session.on_pm_home());
+        self.theme.brand(if desk { "Work" } else { "Agent" })
+    }
+
     fn head(&self, w: usize) -> String {
         let t = self.theme;
-        let mut brand = t.brand(if self.work { "Work" } else { "Agent" });
+        let mut brand = self.brand();
         if self.work {
             if let Some(id) = self.session.work_engine().active_work() {
                 brand.push_str(&t.ink(Peach, &format!("  #{}", id.0)));
@@ -140,11 +145,15 @@ impl Ui {
         lines.extend(out.into_iter().take(h));
         lines
     }
-    fn status(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
+    fn status(&self, w: usize, hits: &mut Hits<Target>, y: usize, shared: bool) -> String {
         let t = self.theme;
         let (tone, label) = self.permission();
-        let mut items = vec![t.ink(tone, label)];
-        let mut actions = vec!["/permissions"];
+        let mut items = Vec::new();
+        let mut actions = Vec::new();
+        if !shared {
+            items.push(t.ink(tone, label));
+            actions.push("/permissions");
+        }
         if self.manager.failures > 0 {
             items.insert(
                 0,
@@ -177,7 +186,8 @@ impl Ui {
             commands.push("/plan status");
             left.push(t.chip("计划"))
         }
-        if let Some(model) = readonly_commands::selected_model_id(&self.session) {
+        if let Some(model) = readonly_commands::selected_model_id(&self.session).filter(|_| !shared)
+        {
             commands.push("/model");
             left.push(t.ink(
                 Mint,
@@ -198,7 +208,7 @@ impl Ui {
                 commands.push("/runtime");
                 left.push(t.ink(Hint, &clip(&model.provider, 24)))
             }
-        } else {
+        } else if !shared {
             commands.push("/model");
             left.push(t.ink(Peach, "未选模型"))
         }
@@ -405,7 +415,7 @@ impl Ui {
                 hits.row(
                     0,
                     0,
-                    visible_width(&t.brand(if self.work { "Work" } else { "Agent" })),
+                    visible_width(&self.brand()),
                     Target::Command("/status"),
                 );
             }
@@ -454,7 +464,9 @@ impl Ui {
             })
         }
         if rows >= 7 {
-            bottom.push(self.status(w, &mut hits, rows - 1))
+            let shared = self.nav.link.is_some()
+                && super::super::terminal_ui::shell::chrome_enabled((cols, rows + 2));
+            bottom.push(self.status(w, &mut hits, rows - 1, shared))
         }
         let room =
             rows.saturating_sub(lines.len() + before.len() + input.lines.len() + bottom.len());

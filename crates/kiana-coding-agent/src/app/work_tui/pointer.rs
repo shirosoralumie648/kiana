@@ -150,9 +150,6 @@ impl Ui {
                 if self.find.is_some() {
                     self.select_item(key);
                     self.find_key("\r");
-                } else if self.page == Page::Effort {
-                    self.select_item(key);
-                    return self.key("\r").await;
                 } else if self.selected == key {
                     return self.key("\r").await;
                 } else {

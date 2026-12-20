@@ -1,17 +1,35 @@
 //! Choose the Kiana personal desk or conversation view.
 use super::*;
 
+fn inline_mode(runtime: &AgentSessionRuntime, parsed: &Args, work: bool) -> bool {
+    // The merged settings include the Agent default. Only an explicitly
+    // configured mode should override Work's fullscreen default.
+    parsed
+        .tui_mode
+        .or_else(|| {
+            use kiana_config::settings::layers::ConfigLayerSource;
+            let settings = runtime.session().settings_manager();
+            settings
+                .resolved()
+                .origin("tuiMode")
+                .filter(|source| *source != ConfigLayerSource::Builtin)
+                .map(|_| settings.get_tui_mode())
+        })
+        .map_or(!work && !parsed.pm_desk, |mode| {
+            mode == kiana_config::settings::TuiMode::Regular
+        })
+}
+
 pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     let ModeDispatch {
         runtime,
         output,
-        parsed,
+        mut parsed,
         startup_diagnostics,
         model_fallback_message,
         initial,
         startup_benchmark,
         agent_dir,
-        no_config,
         session_cwd,
         ..
     } = dispatch;
@@ -29,54 +47,42 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
     print_timings();
     let work = parsed.application == Some(crate::cli::args::Application::Work);
     let mut messages = initial.initial_message.into_iter().collect::<Vec<_>>();
-    messages.extend(parsed.messages);
-    // The merged settings include the Agent default. Only an explicitly
-    // configured mode should override Work's fullscreen default.
-    let inline = parsed
-        .tui_mode
-        .or_else(|| {
-            use kiana_config::settings::layers::ConfigLayerSource;
-            let settings = runtime.session().settings_manager();
-            settings
-                .resolved()
-                .origin("tuiMode")
-                .filter(|source| *source != ConfigLayerSource::Builtin)
-                .map(|_| settings.get_tui_mode())
-        })
-        .map_or(!work && !parsed.pm_desk, |mode| {
-            mode == kiana_config::settings::TuiMode::Regular
-        });
+    messages.extend(std::mem::take(&mut parsed.messages));
+    let inline = inline_mode(&runtime, &parsed, work);
     let native = parsed.pm_desk
         && !parsed.pm_classic
         && !startup_benchmark
         && messages.is_empty()
         && initial.initial_images.as_ref().is_none_or(Vec::is_empty);
-    if native && runtime.session().on_pm_home() {
+    let personal = native && runtime.session().on_pm_home();
+    if personal
+        || (!work
+            && !startup_benchmark
+            && !parsed.ephemeral
+            && !parsed.no_session
+            && parsed.remote.is_none()
+            && !crate::terminal_ui::rpc::external())
+    {
         output_guard::restore_stdout();
-        // This permission is local to the terminal. The companion web
-        // client still has its own, independent authorization boundary.
-        let projects = crate::work_cli::batch::BrowserProjects::open(
-            &parsed.pm_project_dirs,
-            &parsed.pm_source_dirs,
-            std::path::Path::new(&agent_dir),
-            parsed.session_dir.as_deref(),
-            no_config,
-            true,
-        );
-        let result = match projects {
-            Ok(executor) => {
-                Box::pin(super::super::work_tui::open(
-                    runtime.session(),
-                    executor,
-                    inline,
-                ))
-                .await
-            }
-            Err(reason) => Err(reason),
+        let policy = runtime.session().settings_manager().load_policy();
+        let shell = super::unified::Shell {
+            args: parsed,
+            agent_dir,
+            output: output.clone(),
+            policy,
+            inline,
         };
-        runtime.dispose().await;
-        return result.map(|_| 0).map_err(|error| {
-            output.write_line_stderr(&format!("Kiana Work · {error}"));
+        let launch = crate::terminal_ui::rpc::Launch {
+            cwd: session_cwd,
+            local_project: !work,
+            work,
+            messages,
+            images: initial.initial_images.unwrap_or_default(),
+            benchmark: false,
+            inline,
+        };
+        return Box::pin(shell.run(runtime, launch)).await.map_err(|error| {
+            output.write_line_stderr(&format!("Kiana · 交互终端启动失败 · {error}"));
             CliExit::new(1)
         });
     }
@@ -91,12 +97,14 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
     output_guard::restore_stdout();
     // The future is lazy and shares this runtime. Never transfer an executor
     // or a project directory authorization from a focused session.
-    let desk = native.then(|| {
+    let desk_session = runtime.session();
+    let desk = native.then_some(async move {
         Box::pin(super::super::work_tui::open(
-            runtime.session(),
+            desk_session,
             None,
-            inline,
+            crate::terminal_ui::Screen::open(inline),
         ))
+        .await
     });
     let result = crate::terminal_ui::rpc::run(
         runtime,
@@ -110,6 +118,7 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
             inline,
         },
         desk,
+        None,
     )
     .await;
     result.map_err(|error| {

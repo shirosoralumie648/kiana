@@ -176,7 +176,6 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         stream_input,
         last_message,
         agent_dir,
-        no_config,
         session_cwd,
     }))
     .await
@@ -420,11 +419,11 @@ struct ModeDispatch {
     stream_input: bool,
     last_message: Option<LastMessageWriter>,
     agent_dir: String,
-    no_config: bool,
     session_cwd: String,
 }
 
 mod interactive;
+mod unified;
 use interactive::run_interactive_mode;
 
 async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {

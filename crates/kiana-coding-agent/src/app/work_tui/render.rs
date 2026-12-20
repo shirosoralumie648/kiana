@@ -8,6 +8,7 @@ use crate::terminal_ui::{
 };
 use kiana_tui::text::visible_width;
 mod body;
+mod chrome;
 mod dispatch;
 mod home;
 mod preview;
@@ -15,6 +16,21 @@ mod preview;
 type ReportTarget = (usize, usize, usize, Target);
 
 impl Ui {
+    pub(super) fn draw_screen(&mut self, screen: &mut Screen) {
+        let (cols, rows) = screen.size();
+        let old = std::mem::replace(&mut self.hits, Hits::new(0, 0));
+        if screen.show(self.render(cols, rows, screen.mouse_enabled()))
+            && (old != self.hits
+                || self.pending.is_none()
+                || self.page != Page::Home
+                || self.form.is_some()
+                || self.cmd.is_some()
+                || self.search.is_some())
+        {
+            screen.cancel_press();
+        }
+    }
+
     fn hints(&self) -> &str {
         if self.form.is_some() {
             return "↑↓ 切换字段   ←→ 选项   Enter 下一项或保存   Ctrl+S 保存   Esc 放弃";
@@ -82,8 +98,6 @@ impl Ui {
             Page::People => {
                 "Enter 单聊   B 分工   A 委派   N 新建   T 带教   V 详情   E 配置   K 资料   X 删除"
             }
-            Page::Effort => "Enter 选择档位   ↑↓ 选择   Esc 返回",
-            Page::Models => "Enter 选择模型   V 详情   R 刷新   ↑↓ 选择   Esc 返回",
             Page::Projects if self.local.projects().is_some() => {
                 "Enter 详情   A 核对接单或问题   V 现场答复   Esc 返回"
             }
@@ -119,132 +133,6 @@ impl Ui {
         }
     }
 
-    fn masthead(&self, w: usize, hits: &mut Hits<Target>) -> String {
-        let t = self.theme;
-        let mut left = t.brand("Work");
-        let brand = visible_width(&left);
-        hits.row(0, 0, brand, pointer::tab(0));
-        let group = self
-            .team()
-            .map(|team| team.name.as_str())
-            .unwrap_or("个人工作台");
-        if w >= 38 {
-            left.push_str(&format!(
-                "  {}  {}",
-                t.ink(Rule, "/"),
-                t.ink(Text, &clip(group, w / 4))
-            ));
-        }
-        hits.row(
-            brand + 5,
-            0,
-            visible_width(&left).saturating_sub(brand + 5),
-            pointer::tab(6),
-        );
-        let mut right = Vec::new();
-        let mut actions = vec![];
-        if self.browser.is_some() {
-            actions.push(Target::Command("web"));
-            right.push(t.ink(Peach, "网页已开启"))
-        }
-        if self.page == Page::Home || self.page == Page::Progress {
-            let p = &self.progress;
-            let action = p.action + self.approvals.cards.len();
-            let summary = if w < 65 {
-                format!("需要你 {} · 在做 {}", action, p.working)
-            } else {
-                format!(
-                    "需要你 {} · 在做 {} · 今天交付 {}",
-                    action, p.working, p.today
-                )
-            };
-            right.push(t.ink(if action > 0 { Peach } else { Hint }, &summary));
-            actions.push(pointer::tab(1));
-        } else if self.progress.action + self.approvals.cards.len() > 0 {
-            actions.push(Target::Command("next"));
-            right.push(t.ink(
-                Peach,
-                &format!(
-                    "{} 需处理",
-                    self.progress.action + self.approvals.cards.len()
-                ),
-            ))
-        }
-        if self.client.busy() {
-            actions.push(pointer::tab(0));
-            right.push(t.ink(Mint, "管家正在回复…"))
-        }
-        let model = self.model().unwrap_or_else(|| "/model 选择模型".into());
-        if w > 46 && visible_width(&left) + visible_width(&right.join("   ")) + w / 4 + 6 <= w {
-            actions.push(Target::Command("model"));
-            right.push(t.ink(Hint, &clip(&model, w / 4)))
-        }
-        let status = right.join("   ");
-        if let Some(mut x) = right_start(&left, &status, w) {
-            for (label, action) in right.iter().zip(actions) {
-                let n = visible_width(label);
-                hits.row(x, 0, n, action);
-                x += n + 3;
-            }
-        }
-        pair(&left, &status, w)
-    }
-    fn tabs(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
-        let t = self.theme;
-        let active = self.page.group();
-        let names = [
-            "管家",
-            if w >= 80 { "进行中" } else { "进度" },
-            "产物",
-            "流程",
-            "成员",
-            "项目",
-            "团队",
-        ];
-        let mut tabs = Vec::new();
-        if w < 36 {
-            let key = format!("F{} {}", active + 1, TITLES[active]);
-            let left = t.chip(&key);
-            let right = t.key("Tab", "切换");
-            hits.row(0, y, visible_width(&left), pointer::tab(active));
-            if let Some(x) = right_start(&left, &right, w) {
-                hits.row(x, y, visible_width(&right), Target::Key("\t"));
-            }
-            return pair(&left, &right, w);
-        }
-        let gap = if w >= 83 { 2 } else { 1 };
-        let mut x = 0;
-        for (i, name) in names.iter().enumerate() {
-            let key = if w >= 69 {
-                format!("F{} {name}", i + 1)
-            } else if w < 54 {
-                (*name).to_owned()
-            } else {
-                format!("{}{name}", i + 1)
-            };
-            let label = if i == active {
-                if t == Theme::Plain {
-                    format!("[{key}]")
-                } else {
-                    t.chip(&key)
-                }
-            } else if w >= 69 {
-                t.ink(Hint, &format!(" {key} "))
-            } else {
-                t.ink(Hint, &key)
-            };
-            let n = visible_width(&label);
-            hits.row(x, y, n, pointer::tab(i));
-            x += n + gap;
-            tabs.push(label);
-        }
-        let nav = tabs.join(&" ".repeat(gap));
-        let right = t.key("Ctrl+P", "命令");
-        if let Some(x) = right_start(&nav, &right, w) {
-            hits.row(x, y, visible_width(&right), Target::Key("\x10"));
-        }
-        pair(&nav, &right, w)
-    }
     fn compose(&self, w: usize, rows: usize) -> Option<Composer> {
         let t = self.theme;
         let cap = (rows / 4).clamp(1, 7);
@@ -497,6 +385,9 @@ impl Ui {
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;
         }
+        if let Some(controls) = self.controls.as_mut() {
+            return controls.render(cols, rows, mouse_enabled);
+        }
         if let Some(frame) = self.ultra.frame(t, cols, rows, &mut self.hits, Target::Key) {
             return frame;
         }
@@ -511,7 +402,9 @@ impl Ui {
         let mut hits = Hits::new(w, rows);
         let mut lines = vec![];
         if rows > 5 {
-            lines.push(self.masthead(w, &mut hits))
+            let shared = self.nav.link.is_some()
+                && crate::terminal_ui::shell::chrome_enabled((cols, rows + 2));
+            lines.push(self.masthead(w, &mut hits, shared))
         }
         if rows > 8 {
             lines.push(self.tabs(w, &mut hits, lines.len()))

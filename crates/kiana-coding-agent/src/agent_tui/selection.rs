@@ -3,6 +3,59 @@ use super::*;
 use commands::ACTIONS;
 
 impl Ui {
+    fn command_rows(&self) -> Vec<Choice> {
+        let mut items = Vec::new();
+        if self.work {
+            items.push(Choice::new(
+                "work",
+                "/work",
+                "工作列表  ·  /work home 回到管家",
+            ));
+            if self.can_return_to_desk {
+                items.push(Choice::new(
+                    "work home",
+                    "/work home",
+                    "回到私人管家的团队工作台",
+                ));
+            }
+        }
+        for (id, hint) in ACTIONS {
+            let hint = if self.work && *id == "permissions" {
+                "检查权限和沙箱"
+            } else {
+                hint
+            };
+            items.push(Choice::new(*id, &format!("/{id}"), hint))
+        }
+        if !self.work {
+            for (name, hint) in [
+                ("permissions report", "查看权限和沙箱报告"),
+                ("resume", "切换本项目会话  ·  Ctrl+G"),
+                ("new", "新建会话  ·  Ctrl+N"),
+                ("fork", "从之前的问题创建分支"),
+            ] {
+                items.push(Choice::new(name, &format!("/{name}"), hint));
+            }
+        }
+        if self.local_project {
+            items.push(Choice::new("diff", "/diff", "查看当前目录的 Git 改动"));
+            items.push(Choice::new(
+                "files",
+                "/files",
+                "插入项目文件路径  ·  Ctrl+T",
+            ))
+        }
+        if self.nav.link.is_some() {
+            crate::terminal_ui::shell::commands::add(
+                &mut items,
+                crate::terminal_ui::shell::Tab::Agent,
+                true,
+            );
+        }
+        items.extend(self.resources.iter().cloned());
+        items
+    }
+
     // Freeze the displayed choices while the picker is open. In particular,
     // drawing a frame should not clone the provider catalog, and a refresh
     // must not change the ID under the selection. Revalidate it on submit.
@@ -10,49 +63,7 @@ impl Ui {
         let mut items = Vec::new();
         self.selection = Default::default();
         match kind {
-            Picker::Actions => {
-                if self.work {
-                    items.push(Choice::new(
-                        "work",
-                        "/work",
-                        "工作列表  ·  /work home 回到管家",
-                    ));
-                    if self.can_return_to_desk {
-                        items.push(Choice::new(
-                            "work home",
-                            "/work home",
-                            "回到私人管家的团队工作台",
-                        ));
-                    }
-                }
-                for (id, hint) in ACTIONS {
-                    let hint = if self.work && *id == "permissions" {
-                        "检查权限和沙箱"
-                    } else {
-                        hint
-                    };
-                    items.push(Choice::new(*id, &format!("/{id}"), hint))
-                }
-                if !self.work {
-                    for (name, hint) in [
-                        ("permissions report", "查看权限和沙箱报告"),
-                        ("resume", "切换本项目会话  ·  Ctrl+G"),
-                        ("new", "新建会话  ·  Ctrl+N"),
-                        ("fork", "从之前的问题创建分支"),
-                    ] {
-                        items.push(Choice::new(name, &format!("/{name}"), hint));
-                    }
-                }
-                if self.local_project {
-                    items.push(Choice::new("diff", "/diff", "查看当前目录的 Git 改动"));
-                    items.push(Choice::new(
-                        "files",
-                        "/files",
-                        "插入项目文件路径  ·  Ctrl+T",
-                    ))
-                }
-                items.extend(self.resources.iter().cloned());
-            }
+            Picker::Actions => items = self.command_rows(),
             Picker::Sessions | Picker::Fork | Picker::Panel(_) => {}
             Picker::Files => items = std::mem::take(&mut self.files.choices),
             Picker::Skills => items = self.skill_rows(),
@@ -168,11 +179,8 @@ impl Ui {
         if kind == Picker::Panel(Panel::Key) {
             return self.key_input(key);
         }
-        if !self.work
-            && matches!(kind, Picker::Permissions | Picker::Models)
-            && self.setting_key(kind, key).await?
-        {
-            return Ok(());
+        if !self.work && matches!(kind, Picker::Permissions | Picker::Models) {
+            return self.preference_key(kind, key).await;
         }
         if kind == Picker::Models && self.catalog_key(key)? {
             return Ok(());

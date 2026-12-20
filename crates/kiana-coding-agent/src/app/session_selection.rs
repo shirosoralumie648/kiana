@@ -273,7 +273,7 @@ pub async fn create_session_manager(
 }
 
 /// An explicit session, fork, resume or continuation has precedence over the PM journal.
-fn default_session(
+pub(super) fn default_session(
     parsed: &Args,
     cwd: &str,
     session_dir: Option<&str>,

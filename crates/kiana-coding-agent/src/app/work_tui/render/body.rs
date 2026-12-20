@@ -187,9 +187,6 @@ impl Ui {
             Page::Projects => {
                 "暂无项目派工。在项目目录执行 kiana work link 项目别名，再回到这里给管家安排任务。"
             }
-            Page::Models => {
-                "当前没有可用模型。请检查本机提供商与凭据。可用 kiana --list-models 查看模型目录。"
-            }
             _ if self.team.is_empty() => {
                 "还没有团队。按 F7 从模板开始，或者按 Ctrl+N 描述你需要的团队。"
             }
@@ -211,7 +208,6 @@ impl Ui {
                     Page::Files => "产物按交付版本归档",
                     Page::Projects => "连接第一个项目",
                     Page::Owners(_) => "分工已清空",
-                    Page::Models => "添加对话模型",
                     _ if self.team.is_empty() => "创建第一个团队",
                     _ => "创建工作流程",
                 }
@@ -441,7 +437,7 @@ fn review_lines(t: Theme, review: &projects::Preview, w: usize) -> Vec<String> {
 }
 
 fn help_lines(t: Theme, w: usize) -> Vec<String> {
-    let mut out = vec![];
+    let mut out = wrap(crate::terminal_ui::shell::commands::HELP, w);
     let indent = if w >= 46 { 24 } else { 0 };
     for &(key, text) in pages::HELP {
         if key.is_empty() {

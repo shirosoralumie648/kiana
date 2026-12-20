@@ -40,7 +40,7 @@ pub fn bind_daemon_unix(
     DaemonServer::new(feed, config).bind_unix(path)
 }
 
-struct SocketLease {
+pub(super) struct SocketLease {
     path: PathBuf,
     device: u64,
     inode: u64,
@@ -59,6 +59,14 @@ impl Drop for SocketLease {
 }
 
 fn bind_private_socket(path: &Path) -> io::Result<(UnixListener, SocketLease)> {
+    let (listener, lease) = bind_private_listener(path)?;
+    listener.set_nonblocking(true)?;
+    Ok((UnixListener::from_std(listener)?, lease))
+}
+
+pub(super) fn bind_private_listener(
+    path: &Path,
+) -> io::Result<(std::os::unix::net::UnixListener, SocketLease)> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "Unix socket needs a file name")
     })?;
@@ -81,7 +89,7 @@ fn bind_private_socket(path: &Path) -> io::Result<(UnixListener, SocketLease)> {
     }
 
     let path = parent.join(name);
-    let listener = UnixListener::bind(&path)?;
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
     let metadata = fs::symlink_metadata(&path)?;
     if !metadata.file_type().is_socket() || metadata.uid() != uid {
         return Err(io::Error::new(

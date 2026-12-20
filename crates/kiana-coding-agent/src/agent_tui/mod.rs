@@ -2,6 +2,11 @@
 //! prompts, steering and one-shot decisions through the same in-process RPC.
 mod account;
 mod commands;
+mod controls;
+pub(crate) use controls::Controls;
+pub(crate) fn permission_name(mode: kiana_policy::PermissionMode) -> &'static str {
+    settings::label(mode)
+}
 mod compact;
 mod composer;
 mod dialog;
@@ -70,6 +75,7 @@ pub(crate) enum Exit {
 }
 
 struct Ui {
+    nav: crate::terminal_ui::shell::Navigation,
     ultra: crate::terminal_ui::ultra::Panel,
     upstream: Option<upstream::Wizard>,
     hits: Hits<Target>,
@@ -128,6 +134,7 @@ impl Ui {
         events.set_cwd(&opts.cwd);
         Self {
             hits: Hits::new(0, 0),
+            nav: Default::default(),
             ultra: Default::default(),
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, opts.local_project),
             session,
@@ -437,16 +444,44 @@ impl Ui {
     }
 }
 
+impl Ui {
+    async fn shared_updates(&mut self, rpc: &mut Rpc) -> bool {
+        let mut dirty = false;
+        if let Some(link) = self.nav.link.clone() {
+            dirty |= self
+                .nav
+                .update(
+                    &self.session,
+                    self.events.active(),
+                    self.dialogs.len() + self.approvals.cards.len(),
+                    &mut self.notice,
+                )
+                .await;
+            if let Some(command) = link.command(&mut self.notice) {
+                if self.overlay_open() {
+                    self.notice = "请先完成当前对话框，再执行跨标签命令。".into()
+                } else if let Err(e) = Box::pin(self.command(rpc, &command)).await {
+                    self.notice = e;
+                }
+                dirty = true;
+            }
+        }
+        dirty
+    }
+}
+
 pub(crate) async fn open(
     session: AgentSession,
     rpc: &mut Rpc,
     opts: Launch,
     can_return_to_desk: bool,
+    screen: Option<Screen>,
 ) -> io::Result<Exit> {
     let benchmark = opts.benchmark;
     let inline = opts.inline;
     let mut ui = Ui::start(session, rpc, opts, can_return_to_desk).await?;
-    let mut screen = Screen::open(inline);
+    let mut screen = screen.unwrap_or_else(|| Screen::open(inline));
+    ui.nav.link = screen.link();
     if !benchmark
         && (!ui.draft.text.is_empty() || !ui.images.is_empty())
         && let Err(error) = Box::pin(ui.key(rpc, "\r", screen.size().1)).await
@@ -459,7 +494,9 @@ pub(crate) async fn open(
     loop {
         let was_open = ui.approvals.active();
         dirty |= ui.poll_updates(rpc).await?;
+        dirty |= ui.shared_updates(rpc).await;
         let (resized, keys) = screen.poll();
+        dirty |= screen.repaint_requested();
         let rows = screen.size().1;
         let mut stale = resized;
         let mut changed = None;
@@ -528,7 +565,8 @@ pub(crate) async fn open(
                 ui.notice = error
             }
             dirty = true;
-            if ui.exit.is_some()
+            if !screen.active()
+                || ui.exit.is_some()
                 || modal.is_some() && modal.as_ref() != ui.dialogs.front().map(|d| &d.id)
             {
                 break;

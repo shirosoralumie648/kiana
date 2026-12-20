@@ -51,5 +51,8 @@ kiana-extensions = { workspace = true, default-features = false }
 kiana-session = { workspace = true, default-features = false }
 kiana-tools = { workspace = true, default-features = false }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "pty", "termios"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }

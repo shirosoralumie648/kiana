@@ -10,6 +10,7 @@
   {app} -p "检查变更"            打印结果后退出
   {app} -c                       继续最近的会话
   {app} -r                       选择要恢复的会话
+  {app} terminal --name dev    常驻或重新连接终端（Linux 和 macOS）
   {app} sessions list            列出本项目会话
   {app} --version                查看版本号
 

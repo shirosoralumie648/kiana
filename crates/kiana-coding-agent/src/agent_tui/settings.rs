@@ -143,8 +143,7 @@ impl Ui {
         Ok(())
     }
 
-    /// Only Agent uses combined preferences. Other pickers retain their own
-    /// Tab completion and the Work terminal keeps its existing model commands.
+    /// Model and permission panels use Tab to select persistence scope.
     pub(super) async fn setting_key(&mut self, kind: Picker, key: &str) -> Result<bool, String> {
         let is = |s| matches_key(key, s);
         if self.selection.confirming() {
