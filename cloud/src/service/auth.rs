@@ -254,7 +254,7 @@ pub async fn callback(req: &Request, env: &Env, db: &D1Database, origin: &str) -
     let location = flow
         .user_code
         .map(|c| format!("/pair?user_code={c}"))
-        .unwrap_or_else(|| "/".into());
+        .unwrap_or_else(|| "/pm".into());
     let mut reply = redirect(&location)?;
     set_cookie(&mut reply, origin, COOKIE, &token, SESSION_TTL)?;
     set_cookie(&mut reply, origin, "kiana_flow", "", 0)?;

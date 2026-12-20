@@ -6,4 +6,4 @@ def work(command, expect):
     expect("Enter 发送", "\x1bOP")
     return command("现在进度怎么样", "张工单进行中")
 
-check(work, entry=("work",), title="个人管家 · 多设备")
+check(work, entry=("work", "desk", "--model", "custom/local"), title="个人管家 · 多设备")

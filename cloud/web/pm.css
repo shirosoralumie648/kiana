@@ -1,0 +1,87 @@
+/* Keep the same typography, conversation and state palette as the local desk. */
+body { padding-top:env(safe-area-inset-top) }
+#access { text-align:center; margin:auto; width:min(440px,94vw); padding:16px }
+#access p,.prefs p,#options p,.muted { color:#546760; font-size:14px; line-height:1.7 }
+#access img { max-height:25dvh }
+#access a { display:inline-flex; align-items:center; text-decoration:none }
+a { color:var(--pine) }
+.action,select,#criteria { background:#fffefa; border:1px solid #ccd7cc; border-radius:12px; font:inherit; color:var(--ink); padding:10px 13px; min-height:44px; text-align:center; overflow-wrap:anywhere }
+.action:hover { border-color:#719788 }
+.positive { background:var(--pine); color:white; border-color:var(--pine); font-weight:600 }
+.positive:hover { background:#114d41 }
+.icon { width:44px; height:44px; display:grid; place-content:center }
+#notice { padding:7px 15px; background:#fff1e4; margin:0; text-align:center; overflow-wrap:anywhere }
+#composer { margin:0 }
+#scope { color:var(--pine); padding:8px 0; margin-right:auto; min-width:0; max-width:80%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; min-height:44px }
+#send { width:44px; height:44px }
+#scroll { overscroll-behavior:contain }
+#messages > article { margin-bottom:19px }
+#messages .user { margin-bottom:0 }
+#messages .answer { margin-top:3px }
+#welcome button { min-height:44px }
+#art { display:block; margin:0 auto 14px }
+#mode { min-height:28px; overflow-wrap:anywhere }
+#count { margin-left:auto }
+aside,#chat { min-width:0 }
+.filters { display:flex; gap:12px; padding:15px 0 9px; justify-content:space-between }
+.filters button { font-size:14px; border-bottom:2px solid transparent; padding:10px 0; min-height:44px; color:#52615a }
+.filters button[aria-pressed=true] { color:var(--pine); border-color:var(--pine); font-weight:600 }
+[data-tab] b:not(:empty) { border-radius:10px; color:white; background:#a34c2a; font-size:11px; padding:1px 6px; vertical-align:2px }
+#briefs { overscroll-behavior:contain; scrollbar-gutter:stable; padding-bottom:12px }
+#briefs details { padding:14px 0 }
+#briefs summary { min-height:48px }
+#briefs summary:after { content:"展开"; font-size:12px; color:#53635a }
+#briefs details[open] summary:after { content:"收起" }
+#briefs .detail { font-size:14px; overflow-wrap:anywhere; padding:12px; margin-top:7px }
+.objective { margin:7px 0 1px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext }
+.stamp { font-size:12px; margin-right:12px; color:#53635a }
+.detail ul { padding-left:18px; margin:5px 0 13px }
+.detail .muted { font-size:13px }
+.empty { padding:34px 7px; border-top:1px solid var(--line); line-height:1.9; font-size:14px; color:#57655d }
+.empty strong { display:block; color:var(--ink); margin-bottom:4px; font-size:16px }
+.actions { display:flex; gap:9px; margin-top:10px; flex-wrap:wrap }
+.actions .action { flex:1 0 auto; min-width:80px; max-width:100%; font-size:14px }
+.detail .action { display:block; width:100%; margin-top:9px; font-size:14px }
+.detail .actions .action { width:auto; margin:0 }
+.ask-box { padding:12px 0 3px; border-top:1px solid var(--line); margin-top:10px }
+.fact { white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext; margin:6px 0; line-height:1.6 }
+.fact.code { padding:9px; background:#edf0e7; border-radius:8px; font:13px/1.65 ui-monospace,monospace; tab-size:2 }
+dialog { border:1px solid #d8dfd2; box-shadow:0 22px 60px #182b2133 }
+dialog h2 { margin-bottom:12px }
+#review-body,.prefs,#options form { min-height:0; overflow-y:auto; overscroll-behavior:contain }
+#review-body:focus { outline:none }
+dialog label { display:block; font-size:14px; margin-bottom:14px }
+select,#criteria { display:block; width:100%; font-size:16px; margin-top:6px; text-align:left; min-width:0; border-color:#b1c7bb }
+#criteria { resize:vertical }
+#notify { width:100% }
+#preferences .actions,#decision .actions { border-top:1px solid var(--line); padding-top:14px }
+#logout { color:var(--rust) }
+#close { min-width:0 }
+@media(max-width:825px){
+  #chat { padding-bottom:6px }
+  aside { padding:20px 16px 2px }
+  .brand img { width:28px; height:28px }
+  .filters { display:none }
+  .rail-head { margin-bottom:14px }
+  #mode { padding:6px 0 2px }
+  #briefs { scrollbar-gutter:auto; padding-bottom:20px }
+  #scroll { scrollbar-gutter:auto }
+  #composer { padding:9px 11px 8px 14px }
+  #welcome { padding:14px 8px }
+  #welcome h1 { font-size:clamp(20px,6vw,28px) }
+  #suggestions { margin-top:20px }
+  #welcome button { padding:6px 10px }
+  nav { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:0; padding:0 max(6px,env(safe-area-inset-left)) env(safe-area-inset-bottom); border-top:1px solid var(--line); border-bottom:0; flex-shrink:0; background:var(--paper) }
+  nav button { min-height:54px; padding:0; font-size:14px; border:0; border-top:3px solid transparent }
+  nav [aria-pressed=true] { font-weight:600 }
+  #decision { margin:auto auto 0; width:100%; max-width:none; max-height:94dvh; border-radius:22px 22px 0 0; padding:20px 18px max(20px,env(safe-area-inset-bottom)) }
+  #decision .action { min-height:50px; font-size:16px }
+  #decision .positive { flex:2 0 auto }
+}
+@media(max-height:450px) {
+  header { height:46px }
+  #composer textarea { height:32px }
+  nav button { min-height:43px }
+  #notice { font-size:12px; padding:2px 6px }
+}
+@media(prefers-reduced-motion:reduce){ * { transition:none !important } }

@@ -1,3 +1,5 @@
+import {once} from 'node:events';
+import WebSocket from 'ws';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {startCloud} from './fixture.mjs';
@@ -52,4 +54,26 @@ test('account PM isolates state, prompts for ambiguous devices, binds and consum
   assert.equal((await redeem(b.token,'b'.repeat(64))).status,403);
   assert.equal((await redeem(b.token,challenge)).status,200);
   assert.equal((await redeem(b.token,challenge)).status,410);
+});
+
+test('browser updates are read-only, origin checked and bound to one session',{timeout:90000},async t=>{
+  const f=await startCloud(t);
+  const owner=await f.browser();
+  const other=await f.browser(99);
+  const path='/api/pm/watch';
+  const open=origin=>new WebSocket('ws'+f.origin.slice(4)+path,{origin,headers:{cookie:owner.cookie}});
+  const invalid=open('https://other.invalid');
+  assert.equal((await once(invalid,'unexpected-response'))[1].statusCode,403);
+  invalid.on('error',()=>{});invalid.terminate();
+  const wrong=await f.send('/api/pm',{...other,data:{id:'bad',action:{type:'message',text:'wrong browser'}},
+    headers:{'X-Kiana-Account':(await (await f.send('/api/auth/status',owner)).json()).accountId}});
+  assert.equal(wrong.status,403);
+  const x=open(f.origin);await once(x,'open');
+  const closed=once(x,'close');
+  x.send(JSON.stringify({type:'heartbeat'}));
+  assert.equal((await closed)[0],4003);
+  const y=open(f.origin);await once(y,'open');
+  const loggedOut=once(y,'close');
+  assert.equal((await f.send('/api/auth/logout',{...owner,data:{}})).status,204);
+  assert.equal((await loggedOut)[0],4003);
 });

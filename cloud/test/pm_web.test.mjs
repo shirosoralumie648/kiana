@@ -1,0 +1,173 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {readFileSync} from 'node:fs';
+import {startCloud,waitFor} from './fixture.mjs';
+import {pushFixture} from './push_fixture.mjs';
+import {executor} from './executor.mjs';
+
+const shot=async(page,name)=>{
+  if(process.env.KIANA_DESK_SCREENSHOTS)
+    await page.screenshot({path:join(process.env.KIANA_DESK_SCREENSHOTS,'pm-'+name+'.png')});
+};
+const fits=async page=>{
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+};
+const options={skip:!process.env.KIANA_PLAYWRIGHT||!process.env.KIANA_TEST_BIN,timeout:180000};
+test('phone and desktop share real terminal Work, confirm a write and receive browser push',options,async t=>{
+  const server=await pushFixture(t);
+  const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
+  const browser=await chromium.launch({executablePath:process.env.KIANA_CHROME});
+  t.after(()=>browser.close());
+  const owner=await server.browser();
+  const site=await executor(t,server,owner);
+  await site.call(['config','set','pm.location','cloud']);
+  site.model.action='write';
+  const running=await site.start('--allow-write');
+  const phone=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+  await phone.grantPermissions(['notifications'],{origin:server.origin});
+  // Substitute only the external subscription issuer. Keep the real
+  // service worker, Notification API and CDP push delivery in Chromium.
+  await phone.addInitScript(({endpoint,publicKey})=>{
+    let issued;
+    PushManager.prototype.getSubscription=async()=>issued;
+    PushManager.prototype.subscribe=async options=>{
+      const key=btoa(String.fromCharCode(...options.applicationServerKey)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+      if(key!==publicKey||!options.userVisibleOnly)throw Error('invalid subscription');
+      issued={endpoint,unsubscribe:async()=>{issued=null;return true;}};
+      return issued;
+    };
+  },{endpoint:server.endpoint,publicKey:server.publicKey});
+  const p=await phone.newPage(),d=await browser.newPage({viewport:{width:1220,height:795}});
+  const errors=[],signals=[];
+  for(const page of [p,d])page.on('websocket',ws=>{
+    if(ws.url().endsWith('/api/pm/watch'))ws.on('framereceived',frame=>signals.push(frame.payload));
+  });
+  for(const page of [p,d]){
+    page.setDefaultTimeout(10000);
+    page.on('pageerror',e=>errors.push(e.message));
+  }
+  const cdp=await phone.newCDPSession(p);
+  let registrationId;
+  cdp.on('ServiceWorker.workerRegistrationUpdated',({registrations})=>{
+    for(const r of registrations)if(r.scopeURL===server.origin+'/pm'&&!r.isDeleted)registrationId=r.registrationId;
+  });
+  await cdp.send('ServiceWorker.enable');
+  server.bridge.deliver=async()=>{
+    await cdp.send('ServiceWorker.deliverPushMessage',{origin:server.origin,registrationId,data:''});
+  };
+  const login=async page=>{
+    await page.goto(server.origin+'/pm');
+    await page.locator('#login').click();
+    await page.locator('#composer').waitFor();
+    await fits(page);
+  };
+  await login(p);await login(d);
+  await shot(d,'desktop');await shot(p,'mobile');
+  await waitFor(()=>registrationId);
+  await p.locator('#settings').tap();
+  await p.getByRole('button',{name:'开启浏览器通知'}).tap();
+  await p.getByRole('button',{name:'关闭浏览器通知'}).waitFor();
+  await p.locator('#close').tap();
+  const objective='生成签收单 <b>保持纯文本</b>';
+  const api=async (...args)=>JSON.parse(await site.call(['work','pm',...args,'--json']));
+  const started=Date.now();
+  const sent=await api('send',objective,'--project','gallery','--write','--accept','file:reviewed.md exists');
+  await Promise.all([p,d].map(page=>page.getByText(objective,{exact:true}).first().waitFor()));
+  assert.ok(Date.now()-started<2000,'terminal to both visible browsers in two seconds');
+  assert.equal(await p.locator('#messages b').count(),0);
+  await p.locator('nav [data-tab=active]').tap();
+  await p.locator('#briefs .objective').waitFor();
+  assert.equal(await p.locator('#briefs .objective').first().textContent(),objective);
+  const notifications=()=>p.evaluate(async()=> (await (await navigator.serviceWorker.ready).getNotifications()).map(n=>({title:n.title,body:n.body,tab:n.data?.tab})));
+  await p.locator('nav [data-tab=needs]').tap();
+  await p.getByRole('button',{name:'允许一次',exact:true}).waitFor({timeout:30000});
+  await waitFor(async()=> (await notifications()).some(n=>n.tab==='needs'));
+  await shot(p,'approval');await fits(p);
+  await p.getByRole('button',{name:'允许一次',exact:true}).tap();
+  await d.locator('.filters [data-tab=needs]').click();
+  await d.getByRole('button',{name:'允许一次',exact:true}).click();
+  await d.locator('#decision').waitFor();
+  const card=await api('status');
+  assert.equal(card.tickets[0].approvals.length,1);
+  assert.equal(card.tickets[0].taskId,sent.tickets[0].taskId);
+  await shot(p,'confirm');
+  await p.locator('#review-body').evaluate(el=>el.scrollTop=el.scrollHeight);
+  await p.getByRole('button',{name:'确认允许一次'}).tap();
+  await d.locator('#decision').waitFor({state:'hidden',timeout:2000});
+  await waitFor(async()=> (await api('status')).tickets[0].state==='accepted',30000);
+  assert.ok(signals.length>0);
+  assert.deepEqual([...new Set(signals)],['refresh']);
+  assert.equal(readFileSync(join(site.cwd,'reviewed.md'),'utf8'),'approved');
+  await waitFor(async()=> (await notifications()).some(n=>n.tab==='history'));
+  assert.ok(!JSON.stringify(await notifications()).includes(objective));
+  assert.deepEqual(server.messages,['/device-phone','/device-phone']);
+  await d.locator('.filters [data-tab=history]').click();
+  await d.getByText('已验收',{exact:true}).waitFor();
+  await shot(d,'complete');
+  await p.locator('nav [data-tab=chat]').tap();
+  await p.locator('#composer textarea').fill('查看进度');
+  await p.locator('#send').tap();
+  await d.locator('#messages .user').filter({hasText:'查看进度'}).waitFor();
+  assert.equal((await api('status')).conversation.at(-2).text,'查看进度');
+  await p.locator('#settings').tap();
+  await p.locator('#logout').tap();
+  await p.locator('#login').waitFor();
+  assert.equal(await p.locator('#messages').textContent(),'');
+  assert.equal(await p.locator('#composer textarea').inputValue(),'');
+  assert.ok(await d.locator('#composer').isVisible());
+  assert.deepEqual(errors,[]);
+  await site.call(['daemon','stop']);assert.equal(await running.done,0);
+});
+
+test('mobile permissions reset per request, a fallback sync and account expiry clear private text',
+  {skip:!process.env.KIANA_PLAYWRIGHT,timeout:100000},async t=>{
+  const f=await startCloud(t);
+  const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
+  const browser=await chromium.launch({executablePath:process.env.KIANA_CHROME});
+  t.after(()=>browser.close());
+  const ctx=await browser.newContext({viewport:{width:320,height:620},isMobile:true,hasTouch:true});
+  await ctx.addInitScript(()=>{
+    class NoSocket { constructor(){throw Error('offline transport');} }
+    window.WebSocket=NoSocket;
+  });
+  const p=await ctx.newPage();
+  p.setDefaultTimeout(8000);
+  const errors=[];p.on('pageerror',e=>errors.push(e.message));
+  await p.goto(f.origin+'/pm');
+  await p.locator('#login').tap();await p.locator('#composer').waitFor();
+  await fits(p);
+  const manifest=await (await f.send('/pm.webmanifest')).json();
+  assert.equal(manifest.start_url,'/pm');
+  for(const icon of manifest.icons)assert.equal((await f.send(icon.src)).status,200);
+  const phone=(await ctx.cookies()).find(c=>c.name==='kiana_session');
+  const owner={cookie:phone.name+'='+phone.value};
+  const call=data=>f.send('/api/pm',{...owner,data});
+  const read=async()=>await (await call()).json();
+  await p.locator('#scope').tap();
+  await p.locator('#permission').selectOption('network');
+  await p.locator('#criteria').fill('file:README.md exists');
+  await p.locator('#options button[value=ok]').tap();
+  await p.locator('#composer textarea').fill('远端检查');
+  await p.locator('#send').tap();
+  assert.ok((await p.locator('#review-body').textContent()).includes('联网'));
+  assert.equal((await read()).tickets.length,0);
+  await p.locator('#back').tap();
+  await p.locator('#send').tap();
+  await p.locator('#review-body').evaluate(el=>el.scrollTop=el.scrollHeight);
+  await p.locator('#confirm').tap();
+  await p.locator('#briefs .objective').waitFor();
+  await fits(p);
+  assert.equal((await read()).tickets[0].network,true);
+  await p.locator('nav [data-tab=chat]').tap();
+  assert.match(await p.locator('#scope').textContent(),/只读/);
+  await call({id:'other_window',action:{type:'message',text:'有哪些项目'}});
+  await p.locator('#messages').getByText('有哪些项目',{exact:true}).waitFor({timeout:2000});
+  await p.locator('#composer textarea').fill('private draft');
+  await ctx.clearCookies();
+  await p.locator('#login').waitFor({timeout:3000});
+  assert.equal(await p.locator('#composer textarea').inputValue(),'');
+  assert.equal(await p.locator('#messages').textContent(),'');
+  assert.equal(await p.locator('#briefs').textContent(),'');
+  assert.deepEqual(errors,[]);
+});

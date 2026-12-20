@@ -2,6 +2,7 @@
 //! headers with a verified principal before making this internal request.
 pub(super) mod pm;
 mod proof;
+mod watch;
 use crate::domain::{digest, valid_id};
 use crate::route::{Route, task_id};
 use kiana_protocol::mesh_sync::relay::{
@@ -22,6 +23,12 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
         .durable_object("ACCOUNTS")?
         .get_by_name(&user.account_id)?;
     let mut init = RequestInit::new();
+    let mut body = body;
+    let watcher = if path == "/pm/watch" {
+        body.take()
+    } else {
+        None
+    };
     if let Some(body) = body {
         init.with_method(Method::Post).with_body(Some(body.into()));
     }
@@ -32,7 +39,10 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
     if let Some(id) = &user.device_id {
         headers.set("X-Kiana-Device", id)?;
     }
-    if path == "/relay" {
+    if let Some(session) = watcher {
+        headers.set("X-Kiana-Watch", &session)?;
+    }
+    if matches!(path, "/relay" | "/pm/watch") {
         headers.set("Upgrade", "websocket")?;
     }
     Ok(stub.fetch_with_request(req).await?)
@@ -96,7 +106,15 @@ impl DurableObject for Account {
         _reason: String,
         _clean: bool,
     ) -> worker::Result<()> {
+        let device = ws
+            .deserialize_attachment::<Identity>()
+            .ok()
+            .flatten()
+            .is_some();
         let _ = ws.close(Some(1000), Some("closed"));
+        if device {
+            self.changed();
+        }
         Ok(())
     }
 
@@ -154,6 +172,12 @@ impl Account {
             .ok_or(UNAUTHORIZED)?;
         let path = req.path();
         match path.as_str() {
+            "/pm/watch" => self.watch(req, &account, expires).await,
+            "/pm/logout" => self.forget_browser(req).await,
+            "/pm/devices" => {
+                self.changed();
+                Ok(Response::empty()?.with_status(204))
+            }
             "/pm/plan" => self.pm_plan(req, &account).await,
             "/pm" => self.pm_request(req, &account).await,
             "/pm/grant" | "/pm/redeem" => self.proof(req, &account).await,
@@ -178,6 +202,7 @@ impl Account {
                 for ws in self.state.get_websockets_with_tag(id) {
                     let _ = ws.close(Some(4003), Some("revoked"));
                 }
+                self.changed();
                 Ok(Response::empty()?.with_status(204))
             }
             _ => Err(NOT_FOUND),
@@ -209,6 +234,7 @@ impl Account {
             },
         )?;
         self.schedule().await?;
+        self.changed();
         Ok(Response::from_websocket(pair.client)?)
     }
 
@@ -294,7 +320,7 @@ impl Account {
 
     async fn sweep(&self) -> worker::Result<()> {
         for socket in self.state.get_websockets() {
-            if identity(&socket).is_none() {
+            if !watch::active(&socket) && identity(&socket).is_none() {
                 let _ = socket.close(Some(4003), Some("expired"));
             }
         }
@@ -318,7 +344,7 @@ impl Account {
                 }
             }
         }
-        if alive || !self.online().is_empty() {
+        if alive || !self.state.get_websockets().is_empty() {
             storage.set_alarm(60_000_i64).await?;
         }
         Ok(())

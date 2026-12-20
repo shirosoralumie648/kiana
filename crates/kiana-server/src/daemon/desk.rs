@@ -244,7 +244,11 @@ fn asset(route: &str) -> Option<Response<ServerBody>> {
         "/tasks.js" => script(include_str!("desk/tasks.js")),
         "/settings.js" => script(include_str!("desk/settings.js")),
         "/agenda.js" => script(include_str!("desk/agenda.js")),
-        "/desk.js" => script(include_str!("desk/desk.js")),
+        "/desk.js" => script(concat!(
+            include_str!("desk/desk-kit.js"),
+            "\n",
+            include_str!("desk/desk.js")
+        )),
         "/brief.js" => script(include_str!("desk/brief.js")),
         "/dispatch.js" => script(include_str!("desk/dispatch.js")),
         "/devices.js" => script(include_str!("desk/devices.js")),

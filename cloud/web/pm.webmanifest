@@ -1,0 +1,25 @@
+{
+  "name": "Kiana 个人管家",
+  "short_name": "Kiana",
+  "id": "/pm",
+  "start_url": "/pm",
+  "scope": "/pm",
+  "display": "standalone",
+  "background_color": "#fbfaf6",
+  "theme_color": "#fbfaf6",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/kiana-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/kiana-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

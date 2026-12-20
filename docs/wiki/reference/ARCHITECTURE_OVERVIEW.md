@@ -13,16 +13,15 @@ Kiana 是以 Work 为中心的编程代理平台。用户从终端、VS Code 集
 - 多厂商模型协议（Anthropic、OpenAI、Google、Bedrock、兼容端点……）；
 - 工具（读写文件、搜索、执行命令、MCP、代码沙箱）；
 - 会话持久化、上下文压缩、导出；
-- Codex TUI、VS Code 集成终端，以及 print、JSONL、RPC、ACP 等客户端入口；
+- Kiana 终端工作台、VS Code 集成终端，以及 print、JSONL、RPC、ACP 等客户端入口；
 - 用户扩展（TS/JS 插件）与内建扩展；
 - 远端执行环境与可恢复的长任务（durable）；
 - 配置、认证、模型目录、信任决策、遥测。
 
 根 workspace 的 29 个 crate 按依赖方向分层。`desktop/` 提供 VS Code 扩展入口，分别在
-集成终端启动 Agent 与 Work。交互界面由固定版本的 Codex TUI 进程显示，通过带临时 Bearer
-token 的本机 WebSocket 接入 Kiana RPC。Kiana 保持会话、模型、工具执行和权限策略的所有权。
-旧的 Kiana 全屏会话界面和 Tauri 产品窗口已移除。Agent 与 Work 有独立的启动入口，Work
-目前附有 PM 首页和工作查询命令，专用工作台视图仍待实现。
+集成终端启动 Agent 与 Work。Agent 直接在工作目录里执行，Work 可以管理独立的个人工作台。
+使用云端或自托管地址时，终端先连接[账号管家](../17-account-pm.md)。执行设备负责登记目录、
+项目权限和模型配置。手机和桌面浏览器使用云端的同一份工单和审批记录。
 终端、daemon 与宿主 v3 控制面共用 `kiana-session::WorkEngine` 处理 Work 操作、集群、工作流
 和角色授权书。
 

@@ -29,6 +29,24 @@ GITHUB_CLIENT_SECRET=本地应用的客户端密钥
 
 本地验收时设置 `KIANA_TEST_BIN` 为本次构建的 kiana 绝对路径，构建 Worker 后运行 `node --test --test-concurrency=1 test/pm_wire.test.mjs test/pm_cli.test.mjs`。测试使用本地模拟的 OAuth 和模型响应，实际启动终端、执行者、账号服务和自托管 PM。
 
+## 浏览器推送
+
+浏览器登录后打开 `/pm`。同一账号的浏览器只从 `/api/pm/watch` 接收刷新信号，读写数据仍需经过鉴权。用 `0005_push.sql` 更新 D1。无需推送时可省去以下密钥设置，网页仍能同步进度和审批。
+
+1. 在部署配置的 `[vars]` 下设 `PM_VAPID_SUBJECT`，取值为管理员的 `mailto:` 联系地址或 HTTPS 联系页面。
+2. 仅在首次配置时运行下列命令。申请新的 P-256 应用密钥会使原浏览器订阅需要重新授权。不同环境分开管理。私钥应保存在受信任的密钥管理器，避免进入仓库和日志。
+3. 在用户设备的管家设置中开启通知，确认浏览器能收到一次审批和一次完成通知。浏览器需要安全上下文和系统权限。
+
+```sh
+node scripts/vapid.mjs | npx wrangler secret put PM_VAPID_JWK
+```
+
+`pm_push` 最多保留每个账号八个有效浏览器会话的订阅。订阅地址属于敏感凭据。会话删除会级联移除订阅，推送网关返回 404 或 410 时也会移除。服务只向支持的 HTTPS 推送网关发送空请求，禁止跟随重定向。应用密钥使用 Web Crypto 签名。Service Worker 收到唤醒后凭浏览器会话取回最新通知类别，不缓存账号数据。失败不影响账本提交或设备回执。
+
+测试使用 `LOCAL_PUSH_ORIGIN` 指向回环地址，已设置 `PUBLIC_ORIGIN` 的部署拒绝该模式。进入 `cloud` 后，在已构建 Worker 的环境运行 `node --test --test-concurrency=1 test/push.test.mjs test/pm_web.test.mjs`。设置 `KIANA_PLAYWRIGHT=playwright` 和 `KIANA_TEST_BIN` 才会启动浏览器、终端和执行者。测试在本地验证实际 VAPID 签名，再用 Chromium 的调试协议投递唤醒，避开外部网关。
+
+实现依据包括 [Web Push 协议](https://www.rfc-editor.org/rfc/rfc8030.html)、[VAPID](https://www.rfc-editor.org/rfc/rfc8292.html)、[Workers Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/) 和 [PushManager 订阅](https://developer.mozilla.org/en-US/docs/Web/API/PushManager/subscribe)。
+
 ## 托管模型
 
 公开目录 `GET /api/models/providers/{provider}` 支持 `?types=chat,image,classifier`。除 `kiana` 外，构建时从 `crates/kiana-ai/data/.manifest.json` 校验并导入渠道参考资料，剔除请求头，用生成时间和 ETag 控制更新。旧客户端可以获取新版资料。渠道账号能用哪些型号仍由用户自己的上游决定。

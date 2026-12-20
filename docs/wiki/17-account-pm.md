@@ -1,0 +1,63 @@
+# 同一个 Personal PM 如何指挥多台设备
+
+| 页面字段 | 内容 |
+| --- | --- |
+| 页面范围 | 账号管家、执行者、设备选择、回执和通知 |
+| 负责维护者 | PM 核心、账号服务、宿主和终端维护者 |
+| 最后核对 | 2026-12-20 |
+| 权威性 | 协议以 Rust 类型和端到端测试为准，页面描述当前实现 |
+
+[从双机示例开始](user/account-pm.md) · [设计选择](decisions/ADR-020-ACCOUNT-PM.md) · [本机工作台](15-personal-pm-and-work-architecture.md)
+
+## 部署与所有权
+
+```mermaid
+flowchart TD
+  terminal["终端或桌面中的 Work"] -->|pm.location = cloud| cloud["云端 PM · 每个账号一个对象"]
+  web["手机或电脑浏览器 /pm"] -->|同源会话| cloud
+  terminal -->|自托管地址和单次授权| host["kiana host pm · 账号文件"]
+  terminal -->|默认 local| local["本机工作台和项目组合"]
+  cloud --> core["kiana-pm-core · 对话、选设备、验收"]
+  host --> core
+  core -->|交给部署端发送| relay["账号中继"]
+  relay <-->|出站 WebSocket| A["工作机 A · 已登记项目"]
+  relay <-->|出站 WebSocket| B["工作机 B · 已登记项目"]
+  A --> take["本机工单、Project PM、执行者与独立验收"]
+  B --> take
+  local --> take
+```
+
+- **账号**拥有远程对话、派工、偏好和审批状态。客户端通过 `GET /api/pm` 读取快照，通过 `POST /api/pm` 提交带唯一编号的动作。快照包含 `revision`、`preferences`、`conversation`、`tickets`、`devices` 和 `tools`。接口定义见 [Request 和 Action](../../crates/kiana-pm-core/src/lib.rs)。
+- **设备**拥有允许目录、项目绑定、模型、凭据、实际权限和项目证据。手机和笔记本使用项目别名。设备出站连接中继，无需为项目目录开放公网入站端口。
+- **客户端**拥有当前标签、草稿、滚动位置和正在核对的卡片。换设备后从账号读回最近的对话和工单。本机个人档案、项目会话和未提交草稿不会被整份上传。
+- **执行者**只接受与设备身份和登记项目绑定、在权限上限以内的任务。普通 `kiana connect` 不承担项目执行。可用[执行者控制命令](user/daemon.md#在另一台电脑上接单)查看状态、暂停和恢复。
+
+## 一次请求
+
+1. [终端入口](../../crates/kiana-coding-agent/src/pm_remote/mod.rs)从用户设置读取 `pm.location`。项目级设置不能改写管家目的地址。账号服务使用绑定来源的设备凭据，浏览器使用同源会话。自托管地址只收到针对目标设备、HTTP 方法和正文摘要绑定的 30 秒一次性凭证。
+2. [对话与派工](../../crates/kiana-pm-core/src/conversation.rs)处理进度、项目查询和明确指定的任务。可选的[规划器](../../crates/kiana-pm-core/src/advice.rs)取最多八条近期消息、六项工单摘要和可用项目别名。它只提出答复或验收条件。推理在写锁之外完成。账本版本变化后拒绝过时建议。
+3. [选设备](../../crates/kiana-pm-core/src/routing.rs)先核对用户指定的设备，再检查项目归属、在线状态和读写、执行、联网能力。未获得唯一匹配时保留 `queued`，设置 `attention` 和可选的 `choices`。用户选择时按当下状态重新过滤。
+4. [存储接口](../../crates/kiana-pm-core/src/store.rs)以单个版本写入对话、偏好和工单。云端由 [Account 对象](../../cloud/src/service/relay/pm.rs)串行处理，自托管由[本机宿主](../../crates/kiana-server/src/personal_pm/mod.rs)和[独占文件锁](../../crates/kiana-session/src/personal_home/account.rs)保证单写者。最近 128 个请求编号用于去重。跨进程断线后先读工单，避免使用新编号重复提交。
+5. [中继](../../cloud/src/route.rs)将 `taskId`、发起者、接收者和有效期绑定。设备通过 [Work 消息](../../crates/kiana-protocol/src/mesh_sync/relay/work.rs)回报项目工单号及审批。每个审批决定绑定到请求号。允许操作需要二次确认，过期或已经处理的决定失效。
+6. [执行者](../../crates/kiana-coding-agent/src/executor/tickets.rs)以项目为单位核对目录、信任和额度。只有当项目实际验收通过且回执有效时，管家才记录 `accepted`。检查无法判定时为 `needs_review`。连接层的成功和模型的总结都不足以通过验收。
+
+## 进度、失效与隐私
+
+| 现象 | 控制点和恢复方法 |
+| --- | --- |
+| 设备离线或多个候选 | 进入“需要你”。设备恢复后选择当前在线的目标。不会静默改派给其他设备。 |
+| 客户端丢失响应 | 先刷新快照。重复编号在去重窗口内返回已有状态。设备用持久化派工记录补报未确认的回执。网络交付没有跨机器原子性。 |
+| 审批在另一端处理 | 刷新后关闭失效卡片。来自旧卡片的请求不能给新操作授权。 |
+| 工单过期 | 云端用 Durable Object alarm，自托管用本机时钟，读写时也会检查。超时工单进入复核，晚到结果不会改写终态。 |
+| 网页离线 | 已登录网页的只读 WebSocket 仅提示刷新。每次数据请求重新鉴权。连接不可用时可见页面短轮询。重新连接时以最新快照为准。 |
+| 手机通知 | 启用后绑定当前浏览器会话。推送服务只接收无正文的唤醒。Service Worker 凭同源会话读取最新事件类别。通知可以合并或延迟。 |
+
+普通派工及审批摘要对账号服务可见。不要把机密放入委托、验收条件或审批理由。这里的明文调度协议与[加密备份](user/backup.md)使用不同的数据和授权。
+
+## 可复现检查
+
+运行 `cargo test --locked -p kiana-pm-core` 和 `python3 scripts/check_wasm_portability.py --strict-all --compile`。按[账号服务说明](../../cloud/README.md)完成 Worker 和 CLI 构建后，设置 `KIANA_TEST_BIN`、`KIANA_PLAYWRIGHT`，在 `cloud` 执行 `npm test`。未设置这两个变量时，涉及终端或浏览器的测试会跳过。
+
+- [双机同组测试](../../cloud/test/pm_cli.test.mjs)分别连接 Durable Object 与文件存储，验证对话、设备选择、派工、确认、重复决定、模型约束和自托管重启。
+- [协议测试](../../cloud/test/pm_wire.test.mjs)覆盖账号隔离、跨站请求、单次授权与只读连接。
+- [浏览器测试](../../cloud/test/pm_web.test.mjs)启动实际执行设备、桌面和手机视口，验证两秒同步、审批继续、超时清屏和窄屏布局。[推送测试](../../cloud/test/push.test.mjs)核验本地 VAPID 请求。外部 OAuth、模型和推送网关由测试服务代替。

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#fbfaf6">
+  <title>个人管家 · Kiana Work</title>
+  <link rel="manifest" href="/pm.webmanifest">
+  <link rel="icon" href="/kiana.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/kiana-192.png">
+  <link rel="stylesheet" href="/desk.css">
+  <link rel="stylesheet" href="/pm.css">
+  <script defer src="/pm-kit.js"></script>
+  <script defer src="/pm-cards.js"></script>
+  <script defer src="/pm.js"></script>
+  <script defer src="/pm-push.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="/kiana.svg" width="36" height="36" alt=""><strong>Kiana</strong><span>个人管家</span></div>
+    <div class="controls">
+      <span id="connection" role="status">连接中</span>
+      <button type="button" class="icon" id="settings" aria-label="管家设置" title="管家设置" hidden>
+        <svg viewBox="0 0 24 24"><path d="M3 6h6m4 0h8M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>
+      </button>
+    </div>
+  </header>
+  <section id="access">
+    <img src="/pm-welcome.svg" width="220" alt="">
+    <h1>你的个人管家</h1>
+    <p id="reason" role="status">正在打开工作台…</p>
+    <a id="login" class="action positive" href="/api/auth/github" hidden>使用 GitHub 登录</a>
+    <button class="action" id="retry" hidden>重新连接</button>
+  </section>
+  <p id="notice" role="alert" hidden></p>
+  <main hidden>
+    <section id="chat" aria-label="和管家对话">
+      <div id="scroll">
+        <div id="welcome">
+          <img src="/pm-welcome.svg" id="art" alt="">
+          <p id="date"></p>
+          <h1><span id="greeting">你好</span>，从哪件事开始？</h1>
+          <div id="suggestions">
+            <button type="button">有哪些项目</button>
+            <button type="button">查看进度</button>
+            <button type="button">帮助</button>
+          </div>
+        </div>
+        <div id="messages" role="log" aria-live="polite"></div>
+      </div>
+      <div class="bottom">
+        <form id="composer">
+          <textarea rows="2" aria-label="消息" placeholder="交代任务，或用 @项目名 指定项目…" autocomplete="off" maxlength="4096" required></textarea>
+          <div class="send-row">
+            <button id="scope" type="button" title="派工选项" aria-label="派工选项">自动选择 · 只读</button>
+            <button id="send" type="submit" aria-label="发送" disabled>
+              <svg viewBox="0 0 24 24"><path d="m5 11 7-7 7 7M12 4v16"/></svg>
+            </button>
+          </div>
+        </form>
+        <div class="foot" id="mode">任务由你授权的设备执行</div>
+      </div>
+    </section>
+    <aside aria-label="工单">
+      <div class="rail-head"><h2>工作清单</h2><span id="count"></span></div>
+      <div class="filters">
+        <button type="button" data-tab="active">进行中</button>
+        <button type="button" data-tab="needs">需要你 <b></b></button>
+        <button type="button" data-tab="history">记录</button>
+      </div>
+      <div id="briefs"></div>
+    </aside>
+  </main>
+  <nav aria-label="工作台" hidden>
+    <button type="button" data-tab="chat">对话</button>
+    <button type="button" data-tab="active">进行中</button>
+    <button type="button" data-tab="needs">需要你 <b></b></button>
+    <button type="button" data-tab="history">记录</button>
+  </nav>
+  <dialog id="decision" aria-labelledby="review-title">
+    <h2 id="review-title">核对操作</h2>
+    <div id="review-body" tabindex="0"></div>
+    <p id="scroll-tip" hidden>请向下滚动，核对完整内容后确认。</p>
+    <div class="actions">
+      <button type="button" id="back" class="action" autofocus>返回</button>
+      <button type="button" id="confirm" class="action positive" disabled>确认</button>
+    </div>
+  </dialog>
+  <dialog id="options" aria-labelledby="options-title">
+    <h2 id="options-title">本次派工</h2>
+    <form method="dialog">
+      <label>项目与设备<select id="target"></select></label>
+      <label>权限上限<select id="permission">
+        <option value="read">只读</option><option value="write">允许写入</option>
+        <option value="execute">允许写入和执行</option><option value="network">允许写入、执行和联网</option>
+      </select></label>
+      <label>验收条件<textarea id="criteria" rows="3" placeholder="每行一项，可留空。例如 file:README.md exists"></textarea></label>
+      <p>提交后仅对这条消息生效。设备会再次核对权限和必要的审批。</p>
+      <div class="actions"><button value="reset" class="action">重置</button><button value="ok" class="action positive">完成</button></div>
+    </form>
+  </dialog>
+  <dialog id="preferences" aria-labelledby="prefs-title">
+    <h2 id="prefs-title">管家设置</h2>
+    <div class="prefs">
+      <label>账号默认项目<select id="project"></select></label>
+      <label>管家对话模型<select id="planner"></select></label>
+      <p>启用托管模型后，近期对话和工单摘要会发给该模型，消耗账号额度。所有设备共用这两项设置。</p>
+      <button type="button" id="notify" class="action" disabled>检查通知设置…</button>
+      <p id="push-state" role="status">订阅后，本次登录期间可接收审批、完成和复核提醒。</p>
+      <p><a href="/usage">账号用量</a> · <a href="/backups">加密备份</a> · <a href="/pair">设备配对</a></p>
+    </div>
+    <div class="actions"><button type="button" id="logout" class="action">退出登录</button>
+      <button type="button" id="close" class="action positive">完成</button></div>
+  </dialog>
+</body>
+</html>

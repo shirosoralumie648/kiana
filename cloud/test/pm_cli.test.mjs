@@ -39,6 +39,12 @@ for(const storage of ['cloud','host']){
       await device.call(['config','set','pm.location',service?.origin??'cloud']);
     }
     const call=async(device,...words)=>JSON.parse(await device.call(['work','pm',...words,'--json']));
+    if(!service){
+      assert.equal((await b.call(['work','--web'])).trim(),cloud.origin+'/pm');
+      assert.equal(JSON.parse(await b.call(['work','desk','--json'])).tickets.length,0);
+    }
+    const launched=JSON.parse(await b.call(['work','desk','--model','custom/local','--json']));
+    assert.equal(launched.preferences.model,null);
     const view=await call(b,'status');
     assert.deepEqual(view.tools,['list_projects','dispatch_project','check_progress','verify_submission','ask_user']);
     // A project cannot redirect the user or receive a device credential.

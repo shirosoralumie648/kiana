@@ -385,7 +385,7 @@ python3 scripts/check_desktop_isolation.py
 python3 scripts/check_i18n_catalog.py
 ```
 
-[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 28 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
+[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 29 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
 
 ## 验证 wasm 核心库
 

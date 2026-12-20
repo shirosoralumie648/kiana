@@ -7,6 +7,7 @@ mod devices;
 mod gateway;
 mod http;
 mod pairing;
+mod push;
 mod relay;
 mod telemetry;
 
@@ -19,12 +20,31 @@ pub async fn fetch(mut request: Request, env: Env, ctx: Context) -> worker::Resu
     finish(router(&mut request, &env, &ctx).await)
 }
 
+fn shared(text: &str, mime: &str) -> Api {
+    let mut res = Response::ok(text.to_owned())?;
+    res.headers_mut()
+        .set("Content-Type", &format!("{mime}; charset=utf-8"))?;
+    Ok(res)
+}
+
 async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     let origin = public_origin(req, env)?;
     let db = env.d1("DB")?;
     let method = req.method();
     let path = req.path();
     match (&method, path.as_str()) {
+        (Method::Get, "/pm-kit.js") => {
+            return shared(
+                include_str!("../../crates/kiana-server/src/daemon/desk/desk-kit.js"),
+                "text/javascript",
+            );
+        }
+        (Method::Get, "/desk.css") => {
+            return shared(
+                include_str!("../../crates/kiana-server/src/daemon/desk/desk.css"),
+                "text/css",
+            );
+        }
         (Method::Get, "/api/health") => return json(json!({"ok":true})),
         (Method::Get, "/api/auth/github") => return auth::start(req, env, &db, &origin).await,
         (Method::Get, "/api/auth/github/callback") => {
@@ -45,6 +65,30 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
         return Err(DENIED);
     }
     if path == "/api/pm" || path.starts_with("/api/pm/") {
+        if req
+            .headers()
+            .get("X-Kiana-Account")?
+            .is_some_and(|s| s != user.account_id)
+        {
+            return Err(DENIED);
+        }
+        if method == Method::Get && path == "/api/pm/watch" {
+            user.browser()?;
+            if !is_same_origin(req, &origin)?
+                || req.url()?.query().is_some()
+                || !req
+                    .headers()
+                    .get("Upgrade")?
+                    .is_some_and(|s| s.eq_ignore_ascii_case("websocket"))
+            {
+                return Err(DENIED);
+            }
+            let sid = crate::domain::digest(&cookie(req, auth::COOKIE)?.ok_or(UNAUTHORIZED)?);
+            return relay::internal(env, &user, "/pm/watch", Some(sid)).await;
+        }
+        if path == "/api/pm/push" {
+            return push::route(req, env, &user).await;
+        }
         return relay::pm::public(req, env, &user, ctx, &origin).await;
     }
     if path == "/api/backups" || path.starts_with("/api/backups/") {
@@ -77,11 +121,30 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
         (Method::Get, "/api/auth/status") => json(json!({
             "accountId":user.account_id,"deviceId":user.device_id,"expiresAt":user.expires_at
         })),
-        (Method::Post, "/api/auth/logout") => auth::logout(req, &db, &origin, &user).await,
+        (Method::Post, "/api/auth/logout") => {
+            if req
+                .headers()
+                .get("X-Kiana-Account")?
+                .is_some_and(|s| s != user.account_id)
+            {
+                return Err(DENIED);
+            }
+            let response = auth::logout(req, &db, &origin, &user).await?;
+            if let Some(raw) = cookie(req, auth::COOKIE)? {
+                let _ =
+                    relay::internal(env, &user, "/pm/logout", Some(crate::domain::digest(&raw)))
+                        .await;
+            }
+            Ok(response)
+        }
         (Method::Post, "/api/auth/device/inspect") => pairing::review(req, &db, &user, false).await,
         (Method::Post, "/api/auth/device/decision") => pairing::review(req, &db, &user, true).await,
         (Method::Get, "/api/devices") => devices::list(env, &db, &user).await,
-        (Method::Put, "/api/devices/self/executor") => devices::update(req, &db, &user).await,
+        (Method::Put, "/api/devices/self/executor") => {
+            let response = devices::update(req, &db, &user).await?;
+            let _ = relay::internal(env, &user, "/pm/devices", None).await;
+            Ok(response)
+        }
         (Method::Delete, path) if path.starts_with("/api/devices/") => {
             devices::revoke(env, &db, &user, path.trim_start_matches("/api/devices/")).await
         }

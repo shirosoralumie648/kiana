@@ -51,6 +51,15 @@ pub(crate) async fn dispatch(args: &[String], blocked: bool, output: &Output) ->
     if !explicit && matches!(destination.as_deref(), Ok("local")) {
         return None;
     }
+    // The VS Code terminal launcher may supply a local provider/model.
+    // A remote desk already owns its model selection. Only an explicit
+    // account preference command may change it for the other clients.
+    let tail = match tail {
+        [flag, model, rest @ ..] if !explicit && flag == "--model" && !model.starts_with('-') => {
+            rest
+        }
+        _ => tail,
+    };
     let result = match destination {
         Ok(s) if s == "local" => {
             Err("当前使用本机 PM。请先设置 pm.location，并使用已登录的持久会话。".into())

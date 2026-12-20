@@ -63,6 +63,8 @@ pub(crate) async fn public(
     // header list before the router adds its no-store policy.
     let headers = worker::Headers::new();
     headers.set("Content-Type", "application/json; charset=utf-8")?;
+    headers.set("X-Kiana-Account", &user.account_id)?;
+    headers.set("X-Kiana-Expires", &user.expires_at.to_string())?;
     Ok(response.with_headers(headers))
 }
 
@@ -116,10 +118,20 @@ impl Store for Account {
             .map_err(Into::into)
     }
     async fn save(&self, desk: &Desk) -> Result<(), Fault> {
+        let before = if self.env.secret("PM_VAPID_JWK").is_ok() {
+            self.load().await.ok()
+        } else {
+            None
+        };
         self.state
             .storage()
             .put(KEY, stringify_native(&json!(desk)))
             .await?;
+        self.changed();
+        // Notification failures must never drop an execution receipt.
+        if let Some(previous) = before {
+            let _ = crate::service::push::notify(&self.state, &self.env, &previous, desk).await;
+        }
         Ok(())
     }
 }

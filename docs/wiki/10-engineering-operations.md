@@ -30,7 +30,7 @@
 
 ### 工作区与工具链
 
-根 `Cargo.toml` 定义 edition 2024 的 28 crate workspace，并排除独立 VS Code 扩展目录 `desktop/`。Workspace 声明 `rust-version = "1.97"`。`rust-toolchain.toml` 选择 stable，并要求 `rustfmt`、`clippy` 和 `rust-analyzer`。
+根 `Cargo.toml` 定义 edition 2024 的 29 crate workspace，并排除独立 VS Code 扩展目录 `desktop/`。Workspace 声明 `rust-version = "1.97"`。`rust-toolchain.toml` 选择 stable，并要求 `rustfmt`、`clippy` 和 `rust-analyzer`。
 
 在仓库根目录运行以下常用检查。
 
@@ -157,7 +157,7 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。
-- 28 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
+- 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。
 
 以下命令对应仓库质量门禁中的常用检查。

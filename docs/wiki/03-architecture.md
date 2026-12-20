@@ -2,9 +2,9 @@
 
 | 页面字段 | 内容 |
 | --- | --- |
-| 页面范围 | 根 Cargo workspace 分层、28 个 crate 的职责和跨层依赖规则 |
+| 页面范围 | 根 Cargo workspace 分层、29 个 crate 的职责和跨层依赖规则 |
 | 负责维护者 | 根 workspace 维护者与各 crate 源码维护者 |
-| 最后核对 | 2026-12-15，核对个人 Work 团队入口和相关边界 |
+| 最后核对 | 2026-12-20，核对账号管家、执行者和网页入口 |
 | 权威性 | crate 成员与依赖以根 `Cargo.toml` 为准；业务所有权以 crate 源码入口为准 |
 
 ## 独立工作台与项目执行的边界
@@ -42,6 +42,7 @@ flowchart BT
 | `kiana-sandbox` | 命令进程的文件系统/网络隔离及平台后端 | `crates/kiana-sandbox/src/` |
 | `kiana-core` | 共享基础设施、路径、配置、存储、进程、Git、HTTP 和通用工具 | `crates/kiana-core/src/` |
 | `kiana-telemetry` | Span、Metrics、Propagation、Store 等遥测契约与实现 | `crates/kiana-telemetry/src/` |
+| `kiana-pm-core` | 管家对话、设备选择、派工、审批与验收规则，原生和 WASM 共用 | `crates/kiana-pm-core/src/` |
 | `kiana-protocol` | Headless 输入、结果、权限回调和增量 JSONL 协议 | `crates/kiana-protocol/src/` |
 | `kiana-mcp` | MCP 协议、stdio/HTTP/in-memory 传输和认证 | `crates/kiana-mcp/src/` |
 | `kiana-env` | 远端工作区的独立执行守护进程 | `crates/kiana-env/src/` |
@@ -68,9 +69,11 @@ flowchart BT
 | `kiana-coding-agent` | CLI、启动编排、模式分发、Agent 和 Work 原生终端、可选兼容客户端、升级和 SDK 导出 | `crates/kiana-coding-agent/src/` |
 | `kiana-evals` | 私有 Docker/native 任务评测运行器与报告生成 | `crates/kiana-evals/src/` |
 
-根 workspace 有 28 个成员。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
+根 workspace 有 29 个成员。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
 
 ## 云端核心库的运行边界
+
+[同一个管家与多台设备](17-account-pm.md)说明账号服务与自托管宿主如何装配同一个 PM 核心。
 
 `wasm32-unknown-unknown` 上的模型请求通过 [FetchClient](../../crates/kiana-ai/src/http/fetch.rs) 进入宿主的 `fetch`。`HttpClient` 返回状态、响应头和有界字节流，SSE 解析继续使用原生版本的适配器。读取超时、整条请求的截止时间和调用方取消都能终止网络请求。主机传来的错误不拷贝请求 URL 的路径、查询参数或密钥。WebSocket 握手通过 [WebSocketTransport](../../crates/kiana-ai/src/http/socket.rs) 建立，当前模型 WebSocket 适配器只在原生端启用。
 
