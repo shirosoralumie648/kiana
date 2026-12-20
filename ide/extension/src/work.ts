@@ -1,7 +1,7 @@
 // Work owns its conversation and PM directory. The IDE intentionally
 // uses the same personal routing, account proof and ledger as the terminal.
 import { execFile } from 'node:child_process';
-import { join } from 'node:path';
+import { executable } from './host';
 import type { Host, Location, Message } from './host';
 
 type Card = {
@@ -61,10 +61,11 @@ export class Work {
     if (this.abort.signal.aborted || this.host.location !== this.location) throw Error('changed');
     return new Promise((resolve, reject) => {
       const child = execFile(
-        join(this.host.bin, 'kiana'),
+        executable(this.host.bin, 'kiana'),
         ['work', ...args],
         {
           cwd: this.host.root,
+          windowsHide: true,
           timeout: args[0] === '-p' ? 600000 : 30000,
           maxBuffer: 4 * 1024 * 1024,
           signal: this.abort.signal,

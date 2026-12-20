@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync, readdirSync } from 'node:fs';
@@ -23,14 +24,14 @@ export async function waitFor(check, message, ms = 18000) {
   throw Error(message);
 }
 
-export async function fixture() {
-  const home = mkdtempSync('/tmp/kiana-ide-');
+export async function fixture(fresh = false) {
+  const home = mkdtempSync(join(process.platform === 'linux' ? '/tmp' : tmpdir(), 'kiana-ide-'));
   const cwd = join(home, 'project with spaces');
   const agent = join(home, 'agent');
   const runtime = join(home, 'runtime');
   for (const path of [cwd, agent, runtime]) mkdirSync(path, { mode: 0o700 });
   const env = {
-    PATH: '/usr/local/bin:/usr/bin:/bin',
+    PATH: process.platform === 'win32' ? process.env.PATH : '/usr/local/bin:/usr/bin:/bin',
     SHELL: '/bin/bash',
     HOME: home,
     LANG: 'C.UTF-8',
@@ -44,12 +45,29 @@ export async function fixture() {
     KIANA_CONTINUITY_WORK: '1',
     KIANA_TELEMETRY: '0',
     KIANA_SKIP_VERSION_CHECK: '1',
-    KIANA_OFFLINE: '1',
+    KIANA_OFFLINE: fresh ? '0' : '1',
+    HTTP_PROXY: 'http://127.0.0.1:1',
+    HTTPS_PROXY: 'http://127.0.0.1:1',
+    ALL_PROXY: 'http://127.0.0.1:1',
     OTEL_SDK_DISABLED: 'true',
     NO_PROXY: '127.0.0.1,localhost',
     DISPLAY: process.env.DISPLAY || '',
     XAUTHORITY: process.env.XAUTHORITY || '',
   };
+  if (process.platform === 'win32')
+    Object.assign(env, {
+      USERPROFILE: home,
+      APPDATA: join(home, 'Roaming'),
+      LOCALAPPDATA: join(home, 'Local'),
+      TEMP: runtime,
+      TMP: runtime,
+      SystemRoot: process.env.SystemRoot,
+      ComSpec: process.env.ComSpec,
+      PATHEXT: process.env.PATHEXT,
+      WINDIR: process.env.WINDIR,
+      ProgramFiles: process.env.ProgramFiles,
+    });
+  if (process.platform === 'darwin') env.TMPDIR = runtime + '/';
   const git = (...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' });
   const file = (name) => join(cwd, name);
   const read = (name) => readFileSync(file(name), 'utf8');
@@ -61,13 +79,52 @@ export async function fixture() {
   writeFileSync(file('mine.txt'), 'personal\n');
   writeFileSync(file('scratch.md'), 'untracked\n');
 
-  const calls = [];
+  const calls = [],
+    listings = [];
+  const endpoint = 'local-fixture';
+  const key = 'sk-test-only-ide-fixture';
+  const workspace = join(home, 'kiana.code-workspace');
+  const second = join(home, 'second');
+  if (fresh) {
+    mkdirSync(second);
+    execFileSync('git', ['init', '-q'], { cwd: second, env });
+    writeFileSync(join(second, 'note.txt'), before);
+    writeFileSync(
+      workspace,
+      JSON.stringify({
+        folders: [
+          { name: 'Alpha', path: cwd },
+          { name: 'Beta', path: second },
+        ],
+      }),
+    );
+  }
   const provider = createServer(async (req, res) => {
+    if (fresh && req.url === '/v1/models') {
+      listings.push(req.headers.authorization === 'Bearer ' + key);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          object: 'list',
+          data: [{ id: 'local-chat', object: 'model', context_window: 32768 }],
+        }),
+      );
+      return;
+    }
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     let raw = '';
     for await (const data of req) raw += data;
     const body = JSON.parse(raw);
     const i = calls.length;
-    calls.push({ model: body.model, route: req.url });
+    calls.push({
+      model: body.model,
+      route: req.url,
+      authenticated: req.headers.authorization === 'Bearer ' + key,
+    });
     const tool = (name, args) => ({
       role: 'assistant',
       tool_calls: [
@@ -79,8 +136,13 @@ export async function fixture() {
         },
       ],
     });
-    const delta =
-      i === 0
+    const delta = fresh
+      ? i === 0 || i === 2
+        ? tool('read', { path: 'note.txt' })
+        : i < 4
+          ? tool('write', { path: 'note.txt', content: i === 1 ? 'from Alpha\n' : 'from Beta\n' })
+          : { role: 'assistant', content: i === 4 ? 'Beta finished' : 'Alpha finished' }
+      : i === 0
         ? tool('read', { path: 'note.txt' })
         : i === 1
           ? tool('write', { path: 'note.txt', content: after })
@@ -111,30 +173,39 @@ export async function fixture() {
   provider.listen(0, '127.0.0.1');
   await once(provider, 'listening');
   const settings = join(agent, 'settings.json');
-  writeFileSync(
-    settings,
-    JSON.stringify({
-      defaultProvider: 'local-fixture',
-      defaultModel: 'local-chat',
-      permissions: { mode: 'default' },
-    }),
-  );
-  writeFileSync(
-    join(agent, 'models.json'),
-    JSON.stringify({
-      schemaVersion: 2,
-      providers: {
-        'local-fixture': {
-          baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
-          auth: { kind: 'none' },
-          api: 'openai-completions',
-          models: { 'local-chat': { mode: 'define', contextWindow: 32768, maxOutputTokens: 1024 } },
+  if (fresh) writeFileSync(settings, JSON.stringify({ permissions: { mode: 'default' } }));
+  else
+    writeFileSync(
+      settings,
+      JSON.stringify({
+        defaultProvider: 'local-fixture',
+        defaultModel: 'local-chat',
+        permissions: { mode: 'default' },
+      }),
+    );
+  if (!fresh)
+    writeFileSync(
+      join(agent, 'models.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        providers: {
+          'local-fixture': {
+            baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
+            auth: { kind: 'none' },
+            api: 'openai-completions',
+            models: { 'local-chat': { mode: 'define', contextWindow: 32768, maxOutputTokens: 1024 } },
+          },
         },
-      },
-    }),
-  );
+      }),
+    );
   return {
     cwd,
+    workspace,
+    second,
+    listings,
+    key,
+    endpoint,
+    baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
     home,
     env,
     agent,
@@ -159,7 +230,7 @@ export async function fixture() {
         .filter((pid) => {
           try {
             const args = readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0');
-            return args[0].endsWith('/kiana-host') && args.includes(cwd);
+            return args[0].endsWith('/kiana-host') && (args.includes(cwd) || args.includes(second));
           } catch {
             return false;
           }
@@ -168,7 +239,7 @@ export async function fixture() {
     close() {
       provider.closeAllConnections();
       provider.close();
-      rmSync(home, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
     },
   };
 }

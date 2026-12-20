@@ -1,7 +1,21 @@
 // The webview never has a network connection. All bearer-authorized
 // requests and foreground recovery live in the trusted extension host.
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { providerId, type Catalog } from './providers';
+
+export const executable = (bin: string, name: string) =>
+  join(bin, name + (process.platform === 'win32' ? '.exe' : ''));
+
+export function sameRoot(a: string, b: string) {
+  const key = (s: string) =>
+    process.platform === 'win32'
+      ? resolve(s)
+          .replace(/^\\\\\?\\/, '')
+          .toLowerCase()
+      : resolve(s);
+  return key(a) === key(b);
+}
 
 type Endpoint = { base_url: string; token: string };
 interface Sidecar {
@@ -43,16 +57,6 @@ export type Active = {
   effective_thinking?: string;
   thinking_level?: string;
   supported_thinking_levels?: string[];
-};
-type Model = {
-  provider: string;
-  id: string;
-  displayName: string;
-  api: string;
-  modelType: string;
-  configured: boolean;
-  contextWindow?: number;
-  maxOutputTokens?: number;
 };
 export type Setting = {
   key: string;
@@ -99,6 +103,11 @@ export class HostError extends Error {
           E_NOT_FOUND: '操作已结束或资源已移除。',
           E_UNAVAILABLE: 'Host 暂时不可用。',
           E_BUSY: '当前仍有任务正在处理。',
+          E_PROVIDER_EXISTS: '上游 ID 已使用，请编辑已有上游或改用另一个 ID。',
+          E_MODEL_AUTH: '未找到该上游的凭据，请检查认证方式。',
+          E_MODEL_DISCOVERY: '无法拉取模型，请检查网络、地址和认证，或手动填写模型 ID。',
+          E_MODEL_NOT_FOUND: '没有找到该模型。请先保存模型配置。',
+          E_MODEL_CONFIG_UNREADABLE: '无法读取 models.json，请先检查配置文件。',
         } as Record<string, string>
       )[code] ?? 'Host 未能完成此操作。请刷新后重试。',
     );
@@ -176,7 +185,7 @@ export class Host {
     return this.native.pmLocation();
   }
   async start() {
-    await this.supervisor.start(join(this.bin, 'kiana-host'), this.root);
+    await this.supervisor.start(executable(this.bin, 'kiana-host'), this.root);
   }
 
   private async request(path: string, body?: object, stream = false, method: 'POST' | 'PUT' = 'POST') {
@@ -245,8 +254,28 @@ export class Host {
   async active() {
     return (await (await this.request('/api/v1/models/active')).json()) as Active;
   }
+  async catalog() {
+    return (await (await this.request('/api/v1/models')).json()) as Catalog;
+  }
+  async editProvider(id: string, patch: object, create = false) {
+    if (!this.ready) throw new HostError('E_UNAVAILABLE');
+    return (await (
+      await this.request(
+        '/api/v1/providers/' + encodeURIComponent(providerId(id)),
+        patch,
+        false,
+        create ? 'POST' : 'PUT',
+      )
+    ).json()) as Catalog;
+  }
+  async discover(id: string) {
+    if (!this.ready) throw new HostError('E_UNAVAILABLE');
+    return (await (
+      await this.request('/api/v1/providers/' + encodeURIComponent(providerId(id)) + '/discover', {})
+    ).json()) as { offline: boolean };
+  }
   async models() {
-    const result = (await (await this.request('/api/v1/models')).json()) as { models: Model[] };
+    const result = await this.catalog();
     return result.models
       .filter((m) => m.configured && m.modelType === 'chat')
       .map((m) => ({
@@ -343,7 +372,7 @@ export class Host {
           space_id: string;
           root_path: string;
         }[];
-        const project = spaces.find((s) => s.root_path === this.root);
+        const project = spaces.find((s) => sameRoot(s.root_path, this.root));
         if (!project) throw new HostError('E_NOT_FOUND');
         this.space = encodeURIComponent(project.space_id);
         const view = await this.snapshot();

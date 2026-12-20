@@ -9,8 +9,27 @@
     "repository": "VSCodium/vscodium",
     "commit": "ca7f7b44b5e5c3faa663f6cdc043998f71936653",
     "tag": "1.143.17232",
-    "asset": "codium_1.143.17232_amd64.deb",
-    "sha256": "988330df203f4d2dbfb9ee0052a0356a27af7c0a2a7ff606424c531ae4a7b538",
-    "workbenchSha256": "4c5712efc8141eb3589d3f1b9781ef15baa8fb6a9bcbdddbc27db03d6730cc91"
+    "platforms": {
+      "linux-x64": {
+        "asset": "codium_1.143.17232_amd64.deb",
+        "sha256": "988330df203f4d2dbfb9ee0052a0356a27af7c0a2a7ff606424c531ae4a7b538",
+        "workbenchSha256": "4c5712efc8141eb3589d3f1b9781ef15baa8fb6a9bcbdddbc27db03d6730cc91"
+      },
+      "darwin-arm64": {
+        "asset": "VSCodium-darwin-arm64-1.143.17232.zip",
+        "sha256": "ade8f5e0ebf47e5ea9e2478844f150c68e43def192b6f8be05d0329d25ec0917",
+        "workbenchSha256": "2b6775444b84633451a9d326d496100b1c6f1219e79cd99e6819fe8189651f1e"
+      },
+      "darwin-x64": {
+        "asset": "VSCodium-darwin-x64-1.143.17232.zip",
+        "sha256": "6f11e188a16decf417623a94593370ee87fc40445d09c0ff49e30af57a5087f5",
+        "workbenchSha256": "2b6775444b84633451a9d326d496100b1c6f1219e79cd99e6819fe8189651f1e"
+      },
+      "win32-x64": {
+        "asset": "VSCodium-win32-x64-1.143.17232.zip",
+        "sha256": "a1090868af8ac0ac04c22d79fdd02246fa115a78daf38a741d8db06df1753c1d",
+        "workbenchSha256": "8d84032a329de378286c48b1524a126eb080b96b45ef5cf300c62f85884a1fd5"
+      }
+    }
   }
 }

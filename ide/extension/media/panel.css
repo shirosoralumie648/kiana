@@ -308,3 +308,65 @@ body.vscode-high-contrast button {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#projectPicker {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--soft);
+}
+#project {
+  flex: 1;
+  min-width: 0;
+}
+#upstream {
+  padding: 10px;
+  background: var(--layer);
+  border-radius: 8px;
+}
+#upstream summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#upstream fieldset {
+  border: none;
+  padding: 0;
+  min-width: 0;
+  margin: 0;
+}
+#upstream label {
+  display: block;
+  margin: 8px 0;
+  color: var(--soft);
+  font-size: 12px;
+}
+#upstream input:not([type='checkbox']),
+#upstream select {
+  display: block;
+  width: 100%;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--line);
+  font: var(--vscode-font-size) var(--vscode-font-family);
+  border-radius: 5px;
+  padding: 5px 8px;
+  margin-top: 3px;
+}
+#upstream input[readonly] {
+  opacity: 0.8;
+}
+#upstream .limits {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 8px;
+}
+#perModel {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+}
+#catalogStatus:not(:empty) {
+  border-left: 2px solid var(--mint);
+  padding-left: 8px;
+  margin-top: 8px;
+}

@@ -1,18 +1,27 @@
 # Kiana IDE
 
-Kiana IDE 是 Linux x86-64 上可独立安装的编辑器。官方 CI 在 Ubuntu 22.04 构建和验证 Debian 安装包。它内置 Agent、Work、项目审批和 Git 差异审查。已有 VS Code 的用户也可以继续使用[集成终端扩展](ide.md)。
+Kiana IDE 内置 Agent、Work、项目审批和 Git 差异审查。已有 VS Code 的用户也可以继续使用[集成终端扩展](ide.md)。
 
 ## 安装和第一次使用
 
-1. 在 [Kiana IDE 构建记录](https://github.com/shirosoralumie648/kiana/actions/workflows/ide.yml)中选择通过检查的提交，下载 `kiana-ide-linux-amd64`，解压后核对同目录中的摘要。也可以按[源码构建说明](../../../ide/README.md)自行生成包。
-2. 在只有该版本安装包和校验文件的目录里运行下列命令。这个构建没有单独的发行签名，安装前请确认仓库和提交来源。
-3. 打开一个本机项目文件夹。仅在确认项目来源可信后授予工作区信任。处于受限模式时，Kiana 不启动项目 Host。
+在 [Releases](https://github.com/shirosoralumie648/kiana/releases) 找到带有 IDE 的版本，下载适合本机的 `kiana-ide-<版本>-<平台>` 安装包和同名 `.sha256`。历史 `v0.1.0` 附件不会补发。分支测试版可从 [Kiana IDE 构建记录](https://github.com/shirosoralumie648/kiana/actions/workflows/ide.yml) 下载通过检查的 `kiana-ide-package-<平台>`，解压到空目录。也可以[自行构建](../../../ide/README.md)。
 
-```sh
-sha256sum --check *.deb.sha256
-sudo apt install ./kiana-ide_*_amd64.deb
-kiana-ide .
+| 平台 | 安装包后缀 | 核对后安装 |
+| --- | --- | --- |
+| Ubuntu 22.04 或兼容的 x86-64 Debian 系统 | `linux-x86_64.deb` | 运行 `sha256sum --check *.deb.sha256` 后执行 `sudo apt install ./kiana-ide-*-linux-x86_64.deb`，在项目里运行 `kiana-ide .` |
+| Apple Silicon | `macos-aarch64.dmg` | 运行 `shasum -a 256 -c *.dmg.sha256`，打开磁盘映像，将 Kiana IDE 拖入“应用程序” |
+| Intel Mac | `macos-x86_64.dmg` | 使用同样的 macOS 校验和安装步骤 |
+| Windows x64 | `windows-x86_64.exe` | 用下方 PowerShell 命令比较摘要后，运行安装程序，在开始菜单打开 Kiana IDE |
+
+```powershell
+$package = Get-Item .\kiana-ide-*-windows-x86_64.exe
+$expected = (Get-Content ($package.FullName + '.sha256') -Raw).Split(' ')[0]
+if ((Get-FileHash -Algorithm SHA256 $package.FullName).Hash -ne $expected) { throw 'SHA256 mismatch' }
 ```
+
+先核对仓库、提交和校验结果。当前 Windows 包尚无发布者签名，macOS 包仅有本地临时签名，尚未完成 Developer ID 签名和公证。系统可能阻止安装。请遵循组织的软件安装策略，不要关闭系统安全功能。正式发布还会把安装包和校验文件纳入 `SHA256SUMS` 与发布清单。
+
+打开本机项目，仅在确认所有项目来源可信后授予工作区信任。受限模式不会启动项目 Host。
 
 默认使用 Open VSX 获取编辑器扩展，关闭编辑器遥测、崩溃上报和自动更新。模型服务和账号连接由 Kiana 自己的[个人设置](models-and-providers.md)管理。安装包自带 CLI 与 Host，不会替换系统上已有的 `kiana` 命令。
 
@@ -20,7 +29,15 @@ kiana-ide .
 
 右侧选择 **Agent**。看不到面板可按 `Ctrl+Shift+P`，输入 `Kiana`，选择“打开对话”。按 Enter 发送，Shift + Enter 换行。处理过程中可以停止当前轮次。
 
-在“设置”中选择已配置的上游模型，查看接口、上下文长度和可用思考强度。尚未配置模型时，选择“配置上游…”，在打开的终端里输入 `/model add`，完成后在设置中重连 Host。单独更改默认权限、自动压缩或自动重试时，确认框会说明这些改动也会影响使用同一份个人设置的其他项目。
+首次使用打开 **设置 → 配置上游**。填写唯一 ID、显示名称、接口地址和协议。选择环境变量时只填写变量名，确认启动 IDE 的进程能读取它。直接填写 API 密钥会由本机 Host 保存到个人 `models.json`。只有无认证的接口才选“无需认证”。
+
+1. 点击“保存上游”。后续在列表里选中该项即可编辑。更换接口地址需要重新指定认证方式。
+2. 点击“拉取模型”，也可选“手动添加模型”输入模型 ID。按需调整该模型的协议、上下文长度、输出上限和推理能力。
+3. 点击“保存并设为默认”，再点“完成”即可发第一条消息。仅想修改参数时可点“保存参数”。已启用模型的思考强度可以在“设置”中调整。
+
+个人模型与权限设置可供同一账号的其他项目使用。其他已打开的 Host 如需立即读取新配置，请在该项目空闲时点“重连 Host”。
+
+打开多根工作区后，在右侧 **当前项目** 选择本机文件夹。首次切入时启动对应 Host，切走后保留运行中的任务、对话、草稿、审批、改动和撤销记录。项目列表提示待审批数量。切换前后请核对项目名，处理编辑器里的改动时应选中对应项目。Work 使用同一位个人管家。
 
 可以先让 Agent 在有 Git 基线的项目里做一个小改动。例如，输入“请读取 README，在安装步骤下面增加运行测试的方法”。右侧会显示进度，底部“进行中”列出活动任务、审批和待审查文件。
 
@@ -49,5 +66,4 @@ kiana-ide .
 ## 恢复和限制
 
 - 退出编辑器会停止本窗口的 Host。重开项目会恢复已写入项目日志的对话。进程中断前正在执行的工具不会由面板自动重发，请先核对文件与现有结果。
-- 首期只接入单个本机文件夹。远端工作区、多根工作区和远程扩展宿主不自动启动项目 Host。独立 IDE 暂时只提供 Linux amd64 包。
-- 这里的安装包来自分支构建，与历史的 `v0.1.0` 发布附件分开。
+- SSH、容器和虚拟工作区不会自动启动本机项目 Host。Linux 支持同项目的独立终端与 IDE 共同审批。

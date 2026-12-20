@@ -1,10 +1,23 @@
 'use strict';
 const api = acquireVsCodeApi();
 const $ = (id) => document.getElementById(id);
-const post = (action, extra = {}) => api.postMessage({ action, ...extra });
+const post = (action, extra = {}) => api.postMessage({ action, scope: current.scope, ...extra });
 let current = { mode: 'agent' },
   atBottom = true;
-const drafts = { agent: '', work: '' };
+const drafts = new Map();
+const editor = providerEditor($, post);
+const draftKey = (s) => s.scope + '/' + s.mode;
+function projects(rows) {
+  $('projectPicker').hidden = rows.length < 2;
+  render('project', rows, (p) => new Option(p.name + (p.pending ? ' · 待审批 ' + p.pending : ''), p.scope));
+  $('project').value = current.scope;
+}
+$('project').onchange = () => {
+  const value = $('project').value;
+  $('project').value = current.scope;
+  settings(false);
+  post('selectProject', { value });
+};
 const el = (tag, text, cls) => {
   const item = document.createElement(tag);
   if (text !== undefined) item.textContent = text;
@@ -111,6 +124,7 @@ function field(f) {
   return node;
 }
 function settings(show) {
+  if (!show) editor.clear();
   $('config').hidden = !show;
   $('settings').setAttribute('aria-expanded', String(show));
   if (show) {
@@ -132,7 +146,7 @@ function submit() {
   $('send').disabled = true;
   post('send', { text });
   $('prompt').value = '';
-  drafts[current.mode] = '';
+  drafts.delete(draftKey(current));
   atBottom = true;
 }
 function updateSend() {
@@ -148,13 +162,16 @@ function render(id, data, create) {
   $(id).replaceChildren(...data.map(create));
 }
 function update(s) {
-  if (s.mode !== current.mode) {
-    drafts[current.mode] = $('prompt').value;
-    $('prompt').value = drafts[s.mode];
+  if (draftKey(s) !== draftKey(current)) {
+    drafts.set(draftKey(current), $('prompt').value);
+    $('prompt').value = drafts.get(draftKey(s)) || '';
+    rendered.clear();
     atBottom = true;
     settings(false);
   }
   current = s;
+  projects(s.projects);
+  editor.state(s.busy || !s.ready);
   const agent = s.mode === 'agent';
   $('agent').setAttribute('aria-pressed', String(agent));
   $('work').setAttribute('aria-pressed', String(!agent));
@@ -241,5 +258,12 @@ $('restart').onclick = () => {
 window.addEventListener('message', ({ data }) => {
   if (data.action === 'state') update(data);
   if (data.action === 'settings') settings(true);
+  if (data.scope !== current.scope) return;
+  if (data.action === 'providers') editor.update(data);
+  if (data.action === 'projects') projects(data.projects);
+  if (data.action === 'configureProvider') {
+    settings(true);
+    $('upstream').open = true;
+  }
 });
 post('ready');

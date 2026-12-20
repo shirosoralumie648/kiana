@@ -113,7 +113,9 @@ def metadata(root: Path, tag: str) -> tuple[str, str]:
             check(name, package["version"])
         require((name, base) in locked, f"Cargo.lock does not contain {name} {base}")
     check("sdks/python/pyproject.toml", toml("sdks/python/pyproject.toml")["project"]["version"])
-    for name in ("desktop/package.json", "sdks/typescript/package.json", "sdks/typescript/package-lock.json"):
+    check("ide/native/Cargo.toml", toml("ide/native/Cargo.toml")["package"]["version"])
+    for name in ("desktop/package.json", "ide/package.json", "ide/package-lock.json",
+                 "ide/extension/package.json", "sdks/typescript/package.json", "sdks/typescript/package-lock.json"):
         data = artifacts.read_json(root / name)
         check(name, data.get("version"))
         if name.endswith("-lock.json"):
@@ -199,7 +201,7 @@ def package(tag: str, platform: str, binaries: Path, notes: Path, dist: Path) ->
 
 
 def release_files(tag: str) -> set[str]:
-    return (platform_assets(tag) | artifacts.RELEASE_METADATA | set(artifacts.SBOMS)
+    return (platform_assets(tag) | artifacts.ide_assets(tag) | artifacts.RELEASE_METADATA | set(artifacts.SBOMS)
             | {f"kiana-vscode-{version(tag)}.vsix", "install.sh", "install.ps1"})
 
 

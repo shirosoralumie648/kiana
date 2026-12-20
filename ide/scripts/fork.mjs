@@ -1,5 +1,5 @@
 // Kiana's product overlay runs on a source checkout and on the matching
-// Linux build. A changed upstream file must be reviewed before rebasing.
+// platform build. A changed upstream file must be reviewed before rebasing.
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, cpSync, copyFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -42,10 +42,10 @@ export function patchSource(source) {
   );
 }
 
-function patchBundle(app, product, patched) {
+function patchBundle(app, product, patched, platform) {
   const file = join(app, 'out', output);
   const bytes = readFileSync(file);
-  assert.equal(sha256(bytes), lock.distribution.workbenchSha256);
+  assert.equal(sha256(bytes), lock.distribution.platforms[platform].workbenchSha256);
   const checksum = (data) => createHash('sha256').update(data).digest('base64').replace(/=+$/, '');
   assert.equal(product.checksums[output], checksum(bytes));
   const key = 'workbench.secondarySideBar.defaultVisibility';
@@ -65,6 +65,15 @@ export function productDefaults(product) {
   // Keep its schema, disable setup UI through configurationDefaults and
   // do not install a chat provider or use it to execute Kiana requests.
   for (const key of [
+    'darwinProfileUUID',
+    'darwinProfilePayloadUUID',
+    'win32ContextMenu',
+    'win32x64AppId',
+    'win32x64UserAppId',
+    'win32arm64AppId',
+    'win32arm64UserAppId',
+    'win32AppId',
+    'win32UserAppId',
     'enableCrashReporter',
     'crashReporter',
     'appCenter',
@@ -97,6 +106,15 @@ export function productDefaults(product) {
     serverDataFolderName: '.kiana-ide-server',
     tunnelApplicationName: 'kiana-ide-tunnel',
     urlProtocol: 'kiana-ide',
+    darwinBundleIdentifier: 'org.kiana.ide',
+    win32MutexName: 'kiana-ide',
+    win32DirName: 'Kiana IDE',
+    win32NameVersion: 'Kiana IDE',
+    win32RegValueName: 'Kiana IDE',
+    win32AppUserModelId: 'Kiana.IDE',
+    win32ShellNameShort: 'Kiana IDE',
+    win32TunnelServiceMutex: 'kiana-ide-tunnelservice',
+    win32TunnelMutex: 'kiana-ide-tunnel',
     linuxDesktopName: 'kiana-ide',
     linuxIconName: 'kiana-ide',
     enableTelemetry: false,
@@ -134,14 +152,14 @@ export function applyBrand(app, built) {
   }
 }
 
-export function applyFork(app, patched, bin, built) {
+export function applyFork(app, patched, bin, built, platform = process.platform + '-' + process.arch) {
   const productPath = join(app, 'product.json');
   const pkgPath = join(app, 'package.json');
   const product = json(productPath);
   if (built) {
     assert.equal(product.version, lock.distribution.tag);
     assert.equal(product.applicationName, 'codium');
-    patchBundle(app, product, patched);
+    patchBundle(app, product, patched, platform);
   } else {
     writeFileSync(join(app, sourcePath), patched);
   }

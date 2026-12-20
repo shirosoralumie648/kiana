@@ -1,0 +1,93 @@
+import { execFileSync } from 'node:child_process';
+import {
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  mkdirSync,
+  rmSync,
+  copyFileSync,
+  symlinkSync,
+  existsSync,
+} from 'node:fs';
+import { join, basename, extname } from 'node:path';
+import { applyFork, root } from './fork.mjs';
+
+const icon = join(root, '../cloud/web/kiana-512.png');
+const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: 'inherit' });
+
+export function attachApp(app, source, bin, platform) {
+  applyFork(app, source, bin, true, platform);
+  copyFileSync(join(root, '../LICENSE'), join(app, 'KIANA-LICENSE.txt'));
+  copyFileSync(join(root, '../NOTICE'), join(app, 'KIANA-NOTICE.txt'));
+}
+
+export function macOS({ archive, stage, source, bin, platform, dest, temp }) {
+  mkdirSync(stage);
+  run('ditto', '-x', '-k', archive, stage);
+  run('python3', '-B', join(root, 'scripts/macos.py'), join(stage, 'VSCodium.app'));
+  const bundle = join(stage, 'Kiana IDE.app');
+  const resources = join(bundle, 'Contents/Resources');
+  const app = join(resources, 'app');
+  const script = join(app, 'bin/codium');
+  const cli = readFileSync(script, 'utf8')
+    .replaceAll('VSCodium', 'Kiana IDE')
+    .replaceAll('codium', 'kiana-ide');
+  rmSync(join(app, 'bin'), { recursive: true });
+  mkdirSync(join(app, 'bin'));
+  writeFileSync(join(app, 'bin/kiana-ide'), cli, { mode: 0o755 });
+  attachApp(app, source, bin, platform);
+  const icons = join(temp, 'Kiana.iconset');
+  mkdirSync(icons);
+  for (const size of [16, 32, 128, 256, 512]) {
+    for (const scale of [1, 2]) {
+      const edge = String(size * scale);
+      run(
+        'sips',
+        '-z',
+        edge,
+        edge,
+        icon,
+        '--out',
+        join(icons, 'icon_' + size + 'x' + size + (scale === 2 ? '@2x' : '') + '.png'),
+      );
+    }
+  }
+  run('iconutil', '-c', 'icns', icons, '-o', join(resources, 'Kiana.icns'));
+  // Local ad-hoc signature for the modified Electron bundle. Distribution
+  // signing requires a Developer ID identity and notarization (see README).
+  run('xattr', '-cr', bundle);
+  run('codesign', '--force', '--deep', '--sign', '-', bundle);
+  run('codesign', '--verify', '--deep', '--strict', bundle);
+  symlinkSync('/Applications', join(stage, 'Applications'));
+  run('hdiutil', 'create', '-ov', '-format', 'UDZO', '-volname', 'Kiana IDE', '-srcfolder', stage, dest);
+}
+
+export function windows({ archive, stage, source, bin, platform, dest, out, version }) {
+  mkdirSync(stage);
+  run('tar.exe', '-xf', archive, '-C', stage);
+  for (const suffix of ['.exe', '.VisualElementsManifest.xml'])
+    renameSync(join(stage, 'VSCodium' + suffix), join(stage, 'Kiana IDE' + suffix));
+  const cli = readFileSync(join(stage, 'bin/codium.cmd'), 'utf8').replaceAll(
+    'VSCodium.exe',
+    'Kiana IDE.exe',
+  );
+  rmSync(join(stage, 'bin'), { recursive: true });
+  mkdirSync(join(stage, 'bin'));
+  writeFileSync(join(stage, 'bin/kiana-ide.cmd'), cli);
+  attachApp(join(stage, 'resources/app'), source, bin, platform);
+  // A single PNG-compressed 192x192 ICO entry for the installer and shortcut.
+  const png = readFileSync(join(root, '../cloud/web/kiana-192.png'));
+  const header = Buffer.from([0, 0, 1, 0, 1, 0, 192, 192, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 22, 0, 0, 0]);
+  header.writeUInt32LE(png.length, 14);
+  writeFileSync(join(stage, 'Kiana.ico'), Buffer.concat([header, png]));
+  const iscc = join(process.env['ProgramFiles(x86)'], 'Inno Setup 6', 'ISCC.exe');
+  run(
+    existsSync(iscc) ? iscc : 'iscc.exe',
+    '/Qp',
+    '/DStage=' + stage,
+    '/DVersion=' + version,
+    '/O' + out,
+    '/F' + basename(dest, extname(dest)),
+    join(root, 'scripts/windows.iss'),
+  );
+}

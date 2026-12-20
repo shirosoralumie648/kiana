@@ -11,14 +11,22 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
   constructor(
     private root: string,
     private review: Review,
-    context: vscode.ExtensionContext,
+    readonly scope: string,
   ) {
-    context.subscriptions.push(
-      vscode.workspace.registerTextDocumentContentProvider('kiana-before', this),
+    this.resources = vscode.Disposable.from(
+      vscode.workspace.registerTextDocumentContentProvider(this.scheme, this),
       vscode.languages.registerCodeLensProvider({ scheme: 'file' }, this),
       vscode.workspace.onDidCloseTextDocument((doc) => this.originals.delete(doc.uri.toString())),
       this.lenses,
     );
+  }
+  private readonly resources: vscode.Disposable;
+  get scheme() {
+    return 'kiana-before-' + this.scope;
+  }
+  dispose() {
+    this.resources.dispose();
+    this.originals.clear();
   }
   changed() {
     this.lenses.fire();
@@ -42,7 +50,7 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
           new vscode.CodeLens(range, {
             title: title + ' · ' + (index + 1) + '/' + change.hunks.length,
             command: 'kiana.hunk',
-            arguments: [path, h.hunk_id, action],
+            arguments: [this.scope, path, h.hunk_id, action],
           }),
       );
     });
@@ -51,7 +59,7 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
     const change = this.review.changes.get(path);
     if (!change) return;
     const real = vscode.Uri.file(join(this.root, path));
-    const original = real.with({ scheme: 'kiana-before', query: randomUUID() });
+    const original = real.with({ scheme: this.scheme, query: randomUUID() });
     this.originals.set(original.toString(), change.before);
     await vscode.commands.executeCommand('vscode.diff', original, real, 'Kiana · ' + path, {
       preview: true,

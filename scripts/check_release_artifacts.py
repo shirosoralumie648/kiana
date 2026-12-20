@@ -346,6 +346,32 @@ def check_vsix(path: Path) -> dict:
     }
 
 
+def ide_packages(version: str) -> set[str]:
+    base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
+    return {f"kiana-ide-{base}-{suffix}" for suffix in (
+        "linux-x86_64.deb", "macos-aarch64.dmg", "macos-x86_64.dmg", "windows-x86_64.exe"
+    )}
+
+
+def ide_assets(version: str) -> set[str]:
+    packages = ide_packages(version)
+    return packages | {name + ".sha256" for name in packages}
+
+
+def check_ide_package(path: Path) -> None:
+    """Validate the per-platform checksum before trusting the combined manifest."""
+    if read_checksums(path.with_name(path.name + ".sha256")) != {path.name: sha256(path)}:
+        raise ValueError(f"{path.name}: IDE checksum mismatch")
+    with path.open("rb") as payload:
+        if path.suffix == ".dmg":
+            if path.stat().st_size < 512:
+                raise ValueError(f"{path.name}: truncated disk image")
+            payload.seek(-512, 2)
+        magic = {".deb": b"!<arch>\ndebian-binary", ".dmg": b"koly", ".exe": b"MZ"}[path.suffix]
+        if payload.read(len(magic)) != magic:
+            raise ValueError(f"{path.name}: invalid IDE installer format")
+
+
 def check_required_assets(files: set[str], version: str, *, signed: bool = True) -> tuple[set[str], str]:
     archives = {name for name in files if name.endswith((".tar.gz", ".zip"))}
     accepted: set[str] = set()
@@ -365,10 +391,12 @@ def check_required_assets(files: set[str], version: str, *, signed: bool = True)
         raise ValueError(f"unexpected archives: {', '.join(sorted(archives - accepted))}")
     base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
     vsix = f"kiana-vscode-{base}.vsix"
-    for name in files - {vsix}:
-        if name.lower().endswith((".appimage", ".deb", ".dmg", ".msi", ".update.json", ".vsix")):
+    for name in files - {vsix} - ide_assets(version):
+        if name.startswith("kiana-ide-") or name.lower().endswith(
+            (".appimage", ".deb", ".dmg", ".exe", ".msi", ".update.json", ".vsix")
+        ):
             raise ValueError(f"unexpected desktop asset: {name}")
-    required = RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | {vsix}
+    required = RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | {vsix} | ide_assets(version)
     if not signed:
         required.remove("manifest.json.sig")
         if "manifest.json.sig" in files:
@@ -439,6 +467,8 @@ def check_release(directory: Path, *, candidate: bool = False, github_only: bool
             raise ValueError(f"SHA256 mismatch for {name}")
         if name in archives:
             check_archive_contents(path)
+        elif name in ide_packages(version):
+            check_ide_package(path)
         elif name == vsix:
             if check_vsix(path) != read_json(directory / VSIX_SBOM):
                 raise ValueError(f"{name}: extension SBOM does not match the VSIX")
@@ -478,6 +508,11 @@ def self_test() -> int:
                 (self.directory / name).write_text(
                     '{"bomFormat":"CycloneDX","components":[{"name":"fixture"}]}', encoding="utf-8"
                 )
+            for name in ide_packages(self.version):
+                pkg = self.directory / name
+                pkg.write_bytes({".deb": b"!<arch>\ndebian-binary", ".exe": b"MZ",
+                                 ".dmg": b"koly" + bytes(508)}[pkg.suffix])
+                (self.directory / (name + ".sha256")).write_text(f"{sha256(pkg)}  {name}\n")
             self.write_vsix()
             self.write_json(VSIX_SBOM, check_vsix(self.directory / self.vsix))
             for name in RELEASE_METADATA:
@@ -555,6 +590,26 @@ def self_test() -> int:
 
         def test_compliant_release_and_notice(self):
             self.assertEqual(self.check(), (8, 1))
+
+        def test_missing_ide_package(self):
+            (self.directory / sorted(ide_packages(self.version))[0]).unlink()
+            with self.assertRaisesRegex(ValueError, "missing release assets: kiana-ide"):
+                self.check()
+
+        def test_incorrect_ide_sidecar(self):
+            pkg = sorted(ide_packages(self.version))[0]
+            (self.directory / (pkg + ".sha256")).write_text(f"{'0' * 64}  {pkg}\n")
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "IDE checksum mismatch"):
+                self.check()
+
+        def test_invalid_ide_format(self):
+            pkg = self.directory / sorted(ide_packages(self.version))[0]
+            pkg.write_bytes(b"bad installer")
+            (self.directory / (pkg.name + ".sha256")).write_text(f"{sha256(pkg)}  {pkg.name}\n")
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "invalid IDE installer format"):
+                self.check()
 
         def test_missing_extension(self):
             (self.directory / self.vsix).unlink()

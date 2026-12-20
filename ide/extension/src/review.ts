@@ -2,7 +2,7 @@
 // and a previously clean path can become a one-click review. User edits are
 // left in Source Control, even when they are in another hunk of the file.
 import { createHash } from 'node:crypto';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Entry, Host } from './host';
 
 export type Hunk = {
@@ -31,7 +31,7 @@ export function changedLine(h: Hunk) {
 
 export function projectPath(root: string, path: string) {
   if (!path || /[\x00-\x1f\x7f]/.test(path)) return undefined;
-  const key = relative(root, resolve(root, path));
+  const key = relative(root, resolve(root, path)).split(sep).join('/');
   return !key || key === '..' || key.startsWith('../') || isAbsolute(key) ? undefined : key;
 }
 

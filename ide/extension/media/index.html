@@ -19,11 +19,94 @@
       <button id="activity" class="ghost" title="显示底部面板">进行中</button>
       <button id="settings" class="ghost" aria-expanded="false" title="设置和权限">设置</button>
     </header>
+    <label id="projectPicker" hidden>当前项目<select id="project"></select></label>
     <section id="config" hidden aria-label="设置和权限">
       <div class="row"><strong>设置和权限</strong><button class="ghost" id="close">完成</button></div>
       <div class="row model-buttons">
         <button id="model">选择模型</button><button id="thinking"></button>
       </div>
+      <details id="upstream">
+        <summary>配置上游</summary>
+        <div id="catalogStatus" role="status"></div>
+        <fieldset id="upstreamFields">
+          <label>上游<select id="providerList"></select></label>
+          <label
+            >上游 ID<input
+              id="providerId"
+              maxlength="128"
+              required
+              placeholder="my-gateway"
+              autocomplete="off"
+          /></label>
+          <label>显示名称<input id="providerName" maxlength="200" placeholder="默认使用上游 ID" /></label>
+          <label
+            >接口地址<input id="baseUrl" type="url" placeholder="https://…/v1" required autocomplete="off"
+          /></label>
+          <label>协议<input id="providerApi" list="protocols" required /></label>
+          <datalist id="protocols">
+            <option value="openai-completions">Chat Completions</option>
+            <option value="openai-responses">Responses</option>
+            <option value="anthropic-messages">Anthropic Messages</option>
+            <option value="google-generative-ai">Gemini</option>
+          </datalist>
+          <label
+            >认证<select id="auth">
+              <option value="keep">保留现有配置</option>
+              <option value="key">API 密钥</option>
+              <option value="env">环境变量</option>
+              <option value="none">无需认证</option>
+            </select></label
+          >
+          <label id="secretLabel"
+            ><span id="secretTitle"></span
+            ><input id="secret" type="password" autocomplete="off" spellcheck="false"
+          /></label>
+          <p id="authHint"></p>
+          <label><input id="discovery" type="checkbox" /> 允许查询此上游的模型列表</label>
+          <div class="actions">
+            <button id="saveProvider" class="positive">保存上游</button>
+            <button id="discover">拉取模型</button>
+          </div>
+          <div id="perModel" hidden>
+            <label>对话模型<select id="modelList"></select></label>
+            <label>模型 ID<input id="modelId" required maxlength="512" /></label>
+            <label>模型名称<input id="modelName" maxlength="250" /></label>
+            <label>模型协议<input id="modelApi" list="protocols" placeholder="继承上游协议" /></label>
+            <div class="limits">
+              <label
+                >上下文长度<input
+                  id="contextWindow"
+                  type="number"
+                  min="1"
+                  step="1"
+                  max="2147483647"
+                  placeholder="自动"
+              /></label>
+              <label
+                >最大输出<input
+                  id="maxOutputTokens"
+                  type="number"
+                  min="1"
+                  step="1"
+                  max="2147483647"
+                  placeholder="自动"
+              /></label>
+            </div>
+            <label
+              >推理能力<select id="reasoning">
+                <option value="">自动</option>
+                <option value="true">支持</option>
+                <option value="false">不支持</option>
+              </select></label
+            >
+            <p>仅改动的字段覆盖上游参数。默认模型适用于个人账号下的项目。</p>
+            <div class="actions">
+              <button id="saveModel">保存参数</button>
+              <button id="useModel" class="positive">保存并设为默认</button>
+            </div>
+          </div>
+        </fieldset>
+      </details>
       <div id="fields"></div>
       <p>更改个人默认值时会再次确认。跳过权限检查需在终端单独确认。</p>
       <button id="restart">重连 Host</button>
@@ -61,6 +144,7 @@
         <span id="connection">正在启动</span><button class="ghost" id="terminal">终端审批</button>
       </div>
     </footer>
+    <script nonce="$NONCE" src="$MEDIA/providers.js"></script>
     <script nonce="$NONCE" src="$MEDIA/panel.js"></script>
   </body>
 </html>
