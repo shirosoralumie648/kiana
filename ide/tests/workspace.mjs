@@ -15,6 +15,30 @@ const exe = resolve(
 const art = process.env.KIANA_DESK_SCREENSHOTS;
 const options = { timeout: 30000 };
 let app, page, chat;
+// A renderer that never creates a script context can stall title() and
+// count() even when the page has a default action timeout.
+async function bounded(work, ms, message) {
+  let timeout;
+  try {
+    return await Promise.race([
+      work,
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+const windowNames = () =>
+  app
+    ?.windows()
+    .map((w) => w.frames().map((frame) => frame.url().split(/[?#]/)[0].split('/').at(-1)?.slice(0, 60)));
+const errorText = (error) =>
+  String(error)
+    .replaceAll(f.key, '[redacted]')
+    .replace(/https?:\/\/\S+/g, '[url]')
+    .slice(0, 300);
 const shot = async (name) => {
   if (page && art)
     await page.screenshot({ timeout: 7500, path: join(art, 'workspace-' + name + '.png') }).catch(() => {});
@@ -33,6 +57,12 @@ try {
       '--skip-welcome',
       '--skip-release-notes',
       '--password-store=basic',
+      // Test profiles must never wait on a native keychain unlock dialog.
+      ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-telemetry',
+      '--disable-experiments',
       '--disable-updates',
       '--user-data-dir=' + join(f.home, 'user'),
       '--extensions-dir=' + join(f.home, 'extensions'),
@@ -40,24 +70,42 @@ try {
     ],
   });
   console.log('Electron process started');
-  page = await app.firstWindow({ timeout: 45000 });
-  // A missing native window, modal sheet or hidden webview must fail the
-  // fixture with a screenshot instead of waiting for the whole CI job.
+  const child = app.process();
+  child.once('exit', (code, signal) => console.log('Electron exit', code, signal));
+  let warnings = 0;
+  child.stderr?.on('data', (data) => {
+    if (process.platform === 'linux' && /dbus\/bus\.cc/.test(String(data))) return;
+    if (/error|fatal|crash|failed to launch/i.test(String(data)) && warnings++ < 6)
+      console.log('Electron diagnostic', errorText(data));
+  });
+  // macOS can open a hidden window before the requested workspace. A URL
+  // check is synchronous and doesn't wait on a background JS context.
+  page = await waitFor(
+    () => app.windows().find((w) => /\/workbench\/workbench\.html(?:[?#]|$)/.test(w.url())),
+    'No editor window loaded',
+    45000,
+  );
   page.setDefaultTimeout(options.timeout);
-  console.log('First window opened');
-  await waitFor(async () => (await page.title()).includes('Kiana'), 'Missing Kiana title', 30000);
+  page.on('crash', () => console.error('Workbench renderer crashed'));
+  page.on('pageerror', (error) => console.warn('Workbench error', errorText(error)));
+  console.log('Workbench window loaded', windowNames());
+  await bounded(page.bringToFront(), 10000, 'Workbench did not accept focus');
+  await waitFor(
+    async () => (await bounded(page.title(), 6000, 'Unresponsive workbench title')).includes('Kiana'),
+    'Missing Kiana title',
+    30000,
+  );
+  console.log('Kiana title ready');
+  // A webview first loads an intermediary page, then swaps in the real
+  // document. Inspect all frames without letting a stale one block the picker.
   chat = await waitFor(
-    async () => {
-      for (const frame of page.frames()) {
-        if (
-          await frame
-            .locator('#projectPicker:not([hidden])')
-            .count()
-            .catch(() => 0)
-        )
+    () =>
+      Promise.any(
+        page.frames().map(async (frame) => {
+          await frame.locator('#projectPicker:not([hidden])').waitFor({ timeout: 1000 });
           return frame;
-      }
-    },
+        }),
+      ).catch(() => undefined),
     'Missing workspace picker',
     45000,
   );
@@ -115,6 +163,14 @@ try {
   await shot('upstream');
   await byId('close').click();
   console.log('Saved and edited upstream, discovered and selected model');
+  const completed = async (name) => {
+    // Require one persisted reply. A matching live preview alone is not a receipt.
+    const answer = byId('messages').getByText(name + ' finished', { exact: true });
+    await answer.waitFor(options);
+    await byId('stream').waitFor({ ...options, state: 'hidden' });
+    assert.equal(await answer.count(), 1);
+    assert.equal(await byId('stream').textContent(), '');
+  };
   const send = async (name) => {
     await byId('prompt').fill('Write a note for ' + name);
     await byId('send').click();
@@ -142,7 +198,7 @@ try {
   assert(!(await byId('approvals').innerText()).includes('from Beta'));
   await select(1);
   await byId('approvals').getByRole('button', { name: '拒绝', exact: true }).click();
-  await chat.getByText('Beta finished', { exact: true }).waitFor(options);
+  await completed('Beta');
   assert.equal(readFileSync(join(f.second, 'note.txt'), 'utf8'), before);
   await select(0);
   assert(!(await byId('messages').innerText()).includes('Beta'));
@@ -152,7 +208,7 @@ try {
     .first()
     .evaluate((el) => (el.scrollTop = el.scrollHeight));
   await byId('approvals').getByRole('button', { name: '允许一次', exact: true }).click(options);
-  await chat.getByText('Alpha finished', { exact: true }).waitFor(options);
+  await completed('Alpha');
   assert.equal(f.read('note.txt').trim(), 'from Alpha');
   assert.equal(readFileSync(join(f.second, 'note.txt'), 'utf8'), before);
   assert.equal(f.calls.length, 6);
@@ -161,31 +217,22 @@ try {
   await shot('alpha');
   console.log('Both Hosts handled independent histories, drafts, approvals and writes');
 } catch (error) {
-  await shot('failure');
+  console.error('Window test failed', errorText(error), windowNames());
+  page ??= app?.windows()[0];
+  await bounded(shot('failure'), 9000, 'No screenshot').catch(() => {});
   if (chat)
-    console.log(
-      'UI state',
-      await chat
-        .locator('#connection,#catalogStatus,#error')
-        .allInnerTexts()
-        .catch(() => []),
-    );
+    await bounded(chat.locator('#connection,#catalogStatus,#error').allInnerTexts(), 3000, 'No UI state')
+      .then((texts) => console.log('UI state', texts.map(errorText)))
+      .catch(() => {});
   throw error;
 } finally {
   if (app) {
     const child = app.process();
-    // Some macOS workbenches keep their application alive after closing
-    // the last window. Limit shutdown to the exact launched child.
-    const stop = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        console.warn('Closing the isolated Electron process after 12s');
-        child.kill('SIGKILL');
-      }
-    }, 12000);
     try {
-      await app.close().catch(() => {});
-    } finally {
-      clearTimeout(stop);
+      await bounded(app.close(), 12000, 'Electron did not close');
+    } catch (error) {
+      console.warn(errorText(error));
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     }
   }
   await delay(650);

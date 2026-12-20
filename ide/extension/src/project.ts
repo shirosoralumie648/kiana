@@ -128,6 +128,7 @@ export class Project {
       (frame, cursor) => this.event(frame, cursor),
       () => {
         this.status = '正在重新连接';
+        this.partial = '';
         this.approvals = [];
         this.settings = undefined;
         this.active = undefined;
@@ -163,6 +164,15 @@ export class Project {
           this.paint = undefined;
           this.render();
         }, 60);
+    }
+    // A turn may still be active while its assistant message has already
+    // entered history. Never append the next message to that old preview.
+    if (
+      p?.role === 'assistant' &&
+      (frame.type === 'message.started' || frame.type === 'message.finished')
+    ) {
+      this.partial = '';
+      if (frame.type === 'message.finished') this.schedule();
     }
     if (frame.type === 'tool.started') {
       this.tool = p?.tool_name ?? '';

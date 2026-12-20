@@ -165,17 +165,23 @@ try {
   );
   await shot('term');
   await page.keyboard.press('n');
-  await chat.getByText('Terminal decision recorded', { exact: true }).waitFor({ timeout: 8000 });
+  await chat
+    .locator('#messages')
+    .getByText('Terminal decision recorded', { exact: true })
+    .waitFor({ timeout: 8000 });
   assert.equal(existsSync(f.file('other.txt')), false);
   assert.equal(await chat.locator('#approvals .card').count(), 0);
   console.log('Decision from terminal');
   await chat.locator('#work').click();
   await chat.locator('#prompt[placeholder="告诉管家要做什么"]').waitFor();
   await send('Review my tasks');
-  await chat.getByText('Local Work complete', { exact: true }).waitFor({ timeout: 20000 });
+  await chat
+    .locator('#messages')
+    .getByText('Local Work complete', { exact: true })
+    .waitFor({ timeout: 20000 });
   await shot('work');
   await chat.locator('#agent').click();
-  await chat.getByText('Terminal decision recorded', { exact: true }).waitFor();
+  await chat.locator('#messages').getByText('Terminal decision recorded', { exact: true }).waitFor();
   await chat.locator('#settings').click();
   await chat.getByLabel('默认权限').waitFor();
   await shot('settings');
@@ -220,6 +226,7 @@ try {
       for (const candidate of fresh.frames())
         if (
           await candidate
+            .locator('#messages')
             .getByText('Terminal decision recorded', { exact: true })
             .count()
             .catch(() => 0)
@@ -242,7 +249,10 @@ try {
   await recovered.locator('#connection.ready').waitFor({ timeout: 16000 });
   await recovered.locator('#prompt').fill('Confirm the resumed conversation');
   await recovered.locator('#send').click();
-  await recovered.getByText('Local Work complete', { exact: true }).waitFor({ timeout: 16000 });
+  await recovered
+    .locator('#messages')
+    .getByText('Local Work complete', { exact: true })
+    .waitFor({ timeout: 16000 });
   assert.equal(f.calls.length, 7);
   console.log('New messages after Host recovery');
 } finally {
