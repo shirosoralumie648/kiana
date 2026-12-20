@@ -340,6 +340,7 @@ fn terminal_launch_settings_are_process_only() {
 
     let names = [
         "KIANA_CODEX_BIN",
+        "KIANA_IDE_PROJECT_APPROVALS",
         "KIANA_TERMINAL_CLIENT",
         "KIANA_TUI_MOUSE",
         "KIANA_UI_APP",
