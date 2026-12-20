@@ -77,7 +77,7 @@ class Onboarding(agent.Terminal):
     def expect_startup(self):
         self.expect("添加上游")
 
-    def connect(self, protocol=0, secret=KEY, expected="选择模型"):
+    def connect(self, protocol=0, secret=KEY, expected="Ctrl+S 保存"):
         self.send("local","服务地址")
         self.send(self.base, "协议")
         self.key(RIGHT*protocol+"\r","无需密钥")
@@ -163,13 +163,15 @@ class Onboarding(agent.Terminal):
 
     def test_probe_failures_are_private_and_recoverable(self):
         self.server.status=401
-        self.connect(expected="401")
+        # Bare digits can match the random localhost port before a
+        # response arrives. The connect-page hint also says 选择模型.
+        self.connect(expected="（401/403）")
         self.assertFalse(self.file.exists())
         self.assertNotIn("local", json.loads((self.agent/"auth.json").read_text()) if (self.agent/"auth.json").exists() else {})
         self.server.status=404
-        self.key("\r","404")
+        self.key("\r","找不到模型列表（404）")
         self.server.status=200
-        self.key("\r","选择模型")
+        self.key("\r","Ctrl+S 保存")
         self.save()
         self.quit()
 
