@@ -8,7 +8,8 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    # Use the same glibc baseline as the Linux CLI release.
+    runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
@@ -38,7 +39,7 @@ jobs:
       - name: Install Linux runtime and test libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 libxkbcommon0 libx11-xcb1 fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends dpkg-dev xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 libxkbcommon0 libx11-xcb1 fonts-noto-cjk
       - name: Build the CLI, approval client and desktop core bridge
         run: |
           cargo build --locked --release -p kiana-coding-agent --bin kiana -p kiana-env --bin kiana-env
@@ -53,6 +54,9 @@ jobs:
           npm run package
           (cd dist && sha256sum --check *.deb.sha256)
           dpkg-deb --extract dist/*.deb .build/installed
+          dpkg-deb --field dist/*.deb Depends
+          # Verify the local package can be installed on the supported base.
+          sudo apt-get --simulate install ./dist/*.deb
       - name: Exercise the packaged binaries and real Linux window
         working-directory: ide
         run: |

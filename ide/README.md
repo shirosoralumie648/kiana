@@ -4,7 +4,7 @@
 
 ## 构建 Linux amd64 安装包
 
-从仓库根目录执行。使用项目的 Rust 工具链、Node.js 24、Git、curl、binutils、dpkg 和常用 Linux 图形库。CI 在 Ubuntu 24.04 安装依赖，具体版本和参数见 [ide.yml](../.github/workflows/ide.yml)。
+从仓库根目录执行。使用项目的 Rust 工具链、Node.js 24、Git、curl、binutils、dpkg、dpkg-dev 和常用 Linux 图形库。CI 在 Ubuntu 22.04 安装依赖，具体版本和参数见 [ide.yml](../.github/workflows/ide.yml)。
 
 ```sh
 npm --prefix ide ci --ignore-scripts --no-audit --no-fund
@@ -16,6 +16,8 @@ npm --prefix ide run package
 ```
 
 默认从 `target/release` 取 CLI 和 `kiana-env`，从 `ide/native/target/release` 取 `libkiana_ide_native.so`。使用统一的 Cargo 目标目录时，将 `KIANA_IDE_CLI_DIR` 和 `KIANA_IDE_NATIVE_DIR` 设为实际包含二进制的目录。调试构建也可以指定相应的 `debug` 目录。分发前会剥离符号。
+
+安装包在上游编辑器的依赖之外，用 `dpkg-shlibdeps` 从已剥离符号的 CLI、环境辅助进程和原生模块推导运行库版本。CI 以 Ubuntu 22.04 为基线，并在该环境模拟安装。自行在更新的系统编译时，生成的包可能需要该环境提供的更新版运行库。
 
 首次打包会下载锁定的 VSCodium Debian 包与对应的 Code - OSS 工作台源码。离线构建可提前在 `ide/cache/` 或 `KIANA_IDE_CACHE` 指定的目录放入锁文件中的 `distribution.asset` 和 `upstream-workbench.ts`。摘要不匹配会中止构建。请核对文件和锁定版本，避免跳过校验。
 

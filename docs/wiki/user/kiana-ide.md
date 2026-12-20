@@ -1,6 +1,6 @@
 # Kiana IDE
 
-Kiana IDE 是 Linux x86-64 上可独立安装的编辑器。它内置 Agent、Work、项目审批和 Git 差异审查。已有 VS Code 的用户也可以继续使用[集成终端扩展](ide.md)。
+Kiana IDE 是 Linux x86-64 上可独立安装的编辑器。官方 CI 在 Ubuntu 22.04 构建和验证 Debian 安装包。它内置 Agent、Work、项目审批和 Git 差异审查。已有 VS Code 的用户也可以继续使用[集成终端扩展](ide.md)。
 
 ## 安装和第一次使用
 

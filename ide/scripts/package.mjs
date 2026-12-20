@@ -69,6 +69,23 @@ function executable(src, dst) {
   chmodSync(join(bin, dst), 0o755);
 }
 
+// The editor's upstream dependencies cover Electron. The CLI, helper and
+// Node module can import newer libc symbols or need additional libraries.
+function nativeDependencies() {
+  const debian = join(temp, 'debian');
+  mkdirSync(debian);
+  mkdirSync(join(stage, 'DEBIAN'));
+  writeFileSync(join(debian, 'control'), 'Source: kiana-ide\n\nPackage: kiana-ide\nArchitecture: amd64\n');
+  const programs = ['kiana', 'kiana-env', 'desktop.node'].map((name) =>
+    join(install, 'resources/app/extensions/kiana/bin', name),
+  );
+  const output = execFileSync('dpkg-shlibdeps', ['-O', ...programs], { cwd: temp, encoding: 'utf8' });
+  const depends = output.match(/^shlibs:Depends=(.+)$/m)?.[1];
+  assert(depends?.includes('libc6 ('), 'Missing native library dependencies');
+  console.log('Kiana runtime dependencies', depends);
+  return depends;
+}
+
 function permissions(path) {
   const stat = lstatSync(path);
   if (stat.isSymbolicLink()) return;
@@ -166,7 +183,7 @@ try {
       'Section: editors',
       'Priority: optional',
       'Maintainer: Kiana contributors <shirosoralumie648@users.noreply.github.com>',
-      'Depends: ' + depends + ', git',
+      'Depends: ' + [depends, nativeDependencies(), 'git'].join(', '),
       'Description: Kiana IDE with a local Agent and personal Work desk',
       '',
     ].join('\n'),
