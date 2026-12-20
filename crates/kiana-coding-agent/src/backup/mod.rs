@@ -7,8 +7,6 @@ mod remote;
 mod restore;
 mod snapshot;
 mod source;
-#[cfg(test)]
-mod tests;
 
 use crate::Output;
 use kiana_config::cloud::{DeviceSession, load_device_session};
@@ -252,3 +250,6 @@ pub(crate) async fn during<F: std::future::Future>(permitted: bool, session: F) 
     let _ = tokio::time::timeout(Duration::from_secs(15), upload(&dir)).await;
     result
 }
+
+#[cfg(test)]
+mod tests;
