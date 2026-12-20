@@ -13,11 +13,15 @@ const shot=async(page,name)=>{
 const fits=async page=>{
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
 };
+// The headless shell accepts a CDP grant but still reports Notifications
+// as denied. Run the real Chromium browser with its notification service.
+const browserOptions=process.env.KIANA_CHROME
+  ? {executablePath:process.env.KIANA_CHROME} : {channel:'chromium'};
 const options={skip:!process.env.KIANA_PLAYWRIGHT||!process.env.KIANA_TEST_BIN,timeout:180000};
 test('phone and desktop share real terminal Work, confirm a write and receive browser push',options,async t=>{
   const server=await pushFixture(t);
   const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
-  const browser=await chromium.launch({executablePath:process.env.KIANA_CHROME});
+  const browser=await chromium.launch(browserOptions);
   t.after(()=>browser.close());
   const owner=await server.browser();
   const site=await executor(t,server,owner);
@@ -63,6 +67,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
     await fits(page);
   };
   await login(p);await login(d);
+  assert.equal(await p.evaluate(()=>Notification.permission),'granted','real notification permission');
   await shot(d,'desktop');await shot(p,'mobile');
   await waitFor(()=>registrationId);
   await p.locator('#settings').tap();
@@ -124,7 +129,7 @@ test('mobile permissions reset per request, a fallback sync and account expiry c
   {skip:!process.env.KIANA_PLAYWRIGHT,timeout:100000},async t=>{
   const f=await startCloud(t);
   const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
-  const browser=await chromium.launch({executablePath:process.env.KIANA_CHROME});
+  const browser=await chromium.launch(browserOptions);
   t.after(()=>browser.close());
   const ctx=await browser.newContext({viewport:{width:320,height:620},isMobile:true,hasTouch:true});
   await ctx.addInitScript(()=>{
