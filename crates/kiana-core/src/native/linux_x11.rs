@@ -111,22 +111,26 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// 为什么需要它：`Stream::poll` 只承诺“阻塞到可读/可写或出错”，没有超时参数；x11rb 的连接
 /// 握手、`get_property` 的回复等待和 `wait_for_event` 都会走到这里，所以在这一层加超时能
-/// 同时覆盖所有阻塞点。deadline 在构造时固定，整个连接生命周期共享。
+/// 同时覆盖所有阻塞点。剪贴板传输共用一个截止时间，终端按键查询则每次单独计时。
 ///
 /// `read`/`write` 直接转发给内部的 `DefaultStream`：本类型只改变“等多久”，不改变字节搬运。
 struct DeadlineStream {
     inner: DefaultStream,
-    deadline: Instant,
+    deadline: Mutex<Instant>,
 }
 
 impl Stream for DeadlineStream {
     fn poll(&self, mode: PollMode) -> io::Result<()> {
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let remaining = self
+                .deadline
+                .lock()
+                .map_err(|_| io::Error::other("X11 deadline"))?
+                .saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "X11 clipboard deadline exceeded",
+                    "X11 request deadline exceeded",
                 ));
             }
             let mut events: libc::c_short = 0;

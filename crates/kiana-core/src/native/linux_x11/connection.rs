@@ -2,6 +2,7 @@
 use std::time::{Duration, Instant};
 
 use super::DeadlineStream;
+use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, KeyButMask};
 use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
 use x11rb::reexports::x11rb_protocol::xauth::get_auth;
@@ -27,7 +28,7 @@ pub(super) fn connect(
             .unwrap_or_default();
         let stream = DeadlineStream {
             inner: stream,
-            deadline,
+            deadline: deadline.into(),
         };
         if let Ok(connection) =
             RustConnection::connect_to_stream_with_auth_info(stream, screen, auth_name, auth_data)
@@ -42,14 +43,38 @@ pub(super) fn connect(
 /// No key or pointer event subscription. Use only the modifier mask and
 /// require that a GNOME Terminal window has focus. Any error leaves Tab alone.
 pub(crate) fn gnome_control_held() -> Option<bool> {
-    let (conn, _) = connect(Duration::from_millis(25), true)?;
+    // A fresh handshake on every Tab can outlast a quick Ctrl release.
+    // Only cache the connection on the stdin thread, never the modifier.
+    type Display = (RustConnection<DeadlineStream>, usize);
+    thread_local! {
+        static DISPLAY: std::cell::RefCell<Option<Display>> = const { std::cell::RefCell::new(None) };
+    }
+    DISPLAY.with_borrow_mut(|slot| {
+        let timeout = Duration::from_millis(25);
+        if let Some((conn, _)) = slot {
+            *conn.stream().deadline.lock().ok()? = Instant::now() + timeout;
+        } else {
+            *slot = connect(timeout, true);
+        }
+        let (conn, screen) = slot.as_ref()?;
+        let result = query_control(conn, *screen);
+        if result.is_none() {
+            *slot = None;
+        }
+        result
+    })
+}
+
+fn query_control(conn: &RustConnection<DeadlineStream>, screen: usize) -> Option<bool> {
+    // Take the modifier sample before waiting for focus and WM_CLASS.
+    let root = conn.setup().roots.get(screen)?.root;
+    let mask = conn.query_pointer(root).ok()?.reply().ok()?.mask;
+    if !mask.contains(KeyButMask::CONTROL) {
+        return Some(false);
+    }
     let focus = conn.get_input_focus().ok()?.reply().ok()?.focus;
     if focus <= 1 {
         return None;
-    }
-    let mask = conn.query_pointer(focus).ok()?.reply().ok()?.mask;
-    if !mask.contains(KeyButMask::CONTROL) {
-        return Some(false);
     }
     let class = conn
         .get_property(false, focus, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)

@@ -142,6 +142,15 @@ impl Screen {
             revision: 0,
         }
     }
+    /// The focused Work conversation can yield to its desk without opening
+    /// a second stdin reader or changing the selected tab.
+    pub(crate) fn for_handoff(&self) -> Self {
+        Self {
+            device: self.device.clone(),
+            link: self.link.clone(),
+            revision: 0,
+        }
+    }
     pub(crate) fn link(&self) -> Option<super::shell::Link> {
         self.link.clone()
     }

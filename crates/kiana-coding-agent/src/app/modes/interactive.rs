@@ -54,7 +54,11 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
         && !startup_benchmark
         && messages.is_empty()
         && initial.initial_images.as_ref().is_none_or(Vec::is_empty);
-    let personal = native && runtime.session().on_pm_home();
+    // A restored personal task uses the conversation view inside the Work
+    // tab. Keep explicit directory grants restricted to the desk at home.
+    let personal = native
+        && (runtime.session().on_pm_home()
+            || (parsed.pm_project_dirs.is_empty() && !crate::terminal_ui::rpc::external()));
     if personal
         || (!work
             && !startup_benchmark

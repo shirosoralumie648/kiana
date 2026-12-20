@@ -636,6 +636,8 @@ class FocusedWork(Terminal):
 
     def test_explicit_home_enters_team_desk_in_the_same_process(self):
         self.assertIn("/work home".encode(), self.output)
+        self.key("\x1b[9;5u", "Kiana Agent")
+        self.key("\x1b[9;5u", "Kiana Work")
         self.send("/work list", "保留这项事务")
         self.assertFalse(self.requests)
         self.send("/work home", "和管家聊聊")

@@ -45,7 +45,7 @@ def smoke(home, binary):
         raise RuntimeError("expected the private xvfb-run display")
     process = subprocess.Popen(
         ["gnome-terminal", "--wait", "--geometry=110x33", "--",
-         binary, "--offline", "--app", "agent"],
+         binary],
         env=dict(os.environ, KIANA_TUI_WRITE_LOG=str(log)),
     )
     try:

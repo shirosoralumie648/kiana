@@ -184,10 +184,10 @@ async fn run_tab(
     if launch.work {
         let session = runtime.session();
         if !session.on_pm_home() {
-            runtime.dispose().await;
-            return Err(io::Error::other(
-                "私人事务仍处于焦点。请先运行 kiana work 并用 /work home 返回管家。",
-            ));
+            // Preserve the restored PM task. Only an explicit /work home
+            // hands this same screen to the desk, without project grants.
+            let desk = work_tui::open(session, None, screen.for_handoff());
+            return Box::pin(rpc::run(runtime, launch, Some(desk), Some(screen))).await;
         }
         let result = Box::pin(work_tui::open(session, executor, screen)).await;
         runtime.dispose().await;

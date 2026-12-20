@@ -148,7 +148,14 @@ impl Ui {
         if let Some(link) = &self.nav.link {
             let cmd = name.trim_start_matches(['/', ':']);
             if cmd == "agent" && args.is_empty() {
+                if self.work {
+                    link.switch("");
+                }
                 return true;
+            }
+            if self.work {
+                // Keep /work list, /work home and other task commands local.
+                return false;
             }
             if cmd == "work" {
                 let target = match args {
@@ -226,6 +233,7 @@ impl Ui {
                 self.session.set_session_name(args);
                 self.notice = "已更新会话名称".into()
             }
+            "/home" if self.can_return_to_desk && args.is_empty() => return Box::pin(self.work_command("home")).await,
             "/work" | ":work" if self.work => return Box::pin(self.work_command(args)).await,
             "/work" | ":work" => self
                 .feed

@@ -3,6 +3,7 @@
 import json
 import os
 import pty
+import select
 import subprocess
 import sys
 import threading
@@ -94,6 +95,32 @@ class StartAgent(Shell):
         self.assertFalse(self.requests)
         self.quit()
 
+    def test_reopen_work_after_another_window_releases_the_desk(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        with subprocess.Popen(self.cli, cwd=self.project, env=self.env,
+                              stdin=slave, stdout=slave, stderr=slave,
+                              start_new_session=True) as other:
+            os.close(slave)
+            try:
+                # Wait for a painted desk, not a fixed startup delay.
+                deadline = time.monotonic() + 15
+                data = b""
+                while "私人管家".encode() not in data and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.2)[0]:
+                        data += os.read(master, 65536)
+                self.assertIn("私人管家".encode(), data)
+                self.key("original draft", "original draft")
+                self.key(SWITCH, "无法打开另一标签")
+                self.assertIn("original draft", "".join(self.rows().values()))
+            finally:
+                other.terminate()
+        self.key(SWITCH, "Kiana Work")
+        self.point("Agent", "original draft")
+        self.key("\x15", "描述任务")
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_two_drafts_and_keyboard_only_sections(self):
         self.key("project note", "project note")
         self.key("\x1e", "Kiana Work")
@@ -132,6 +159,32 @@ class StartAgent(Shell):
         self.point("Work", "产品研发组")
         self.key("\x1bOP", "私人管家")
         self.send(":work portfolio", "项目")
+        self.assertFalse(self.requests)
+        self.quit()
+
+
+class FocusedPersonal(Shell):
+    args = []
+
+    def start(self):
+        result = subprocess.run([*self.cli, "-p", "/work create 保留这项事务"],
+                                cwd=self.root, env=self.env,
+                                input="", text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        super().start()
+
+    def test_focused_pm_can_switch_and_return_home_without_losing_either_draft(self):
+        self.key("original draft", "original draft")
+        self.key(SWITCH, "Kiana Work")
+        self.send("/work list", "保留这项事务")
+        self.key("focused draft", "focused draft")
+        self.key(SWITCH, "original draft")
+        self.key("\x1b[24~", "focused draft")
+        self.key("\x15", "Kiana Work")
+        self.send("/agent", "original draft")
+        self.key("\x15", "描述任务")
+        self.send("/work home", "和管家聊聊")
+        self.key(SWITCH, "Kiana Agent")
         self.assertFalse(self.requests)
         self.quit()
 

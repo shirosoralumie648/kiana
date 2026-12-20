@@ -45,7 +45,9 @@ impl Ui {
                 "插入项目文件路径  ·  Ctrl+T",
             ))
         }
-        if self.nav.link.is_some() {
+        if self.nav.link.is_some() && self.work {
+            items.push(Choice::new("agent", "/agent", "切换到 Agent"));
+        } else if self.nav.link.is_some() {
             crate::terminal_ui::shell::commands::add(
                 &mut items,
                 crate::terminal_ui::shell::Tab::Agent,
