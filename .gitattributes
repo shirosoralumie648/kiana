@@ -1,6 +1,8 @@
 * text=auto
 crates/**/tests/golden/** text=auto eol=lf
 crates/**/tests/fixtures/** text=auto eol=lf
+# Prettier and the IDE installer tests use the same text on all runners.
+ide/** text=auto eol=lf
 protocol/** text=auto eol=lf
 schemas/** text=auto eol=lf
 crates/kiana-ai/data/*.json text eol=lf
