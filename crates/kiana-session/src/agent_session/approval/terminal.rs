@@ -86,7 +86,7 @@ pub(in crate::agent_session) fn permission_card_choice_to_decision(
 /// 构造 per-tool 审批卡请求。
 ///
 /// `dangerous` 必须来自权限层的命令分析（[`PermissionRequest::is_dangerous`]），不能用
-/// 调用方的猜测：危险动作在卡片里默认聚焦 Reject 且 Enter 不批准。
+/// 调用方的猜测。默认终端据此标记高风险，隐藏会话授权，并预选拒绝。
 pub(in crate::agent_session) fn build_permission_card_request(
     request: &PermissionRequest,
     reason: String,

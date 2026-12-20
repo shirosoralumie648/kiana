@@ -4,6 +4,8 @@
 
 ## 当前状态
 
+**2026-12-21 · Ubuntu GNOME Terminal，X11**。在独立显示环境用[终端测试](../../../scripts/smoke_gnome_terminal.py)验证无参数入口。另在仓库根目录运行 `cargo run --bin kiana`，在临时档案里选择不信任项目，进入主界面后重复相同按键。`Ctrl+Tab` 可以往返 Agent 和 Work，两个草稿分别保留。`F12`、`Ctrl+6` 和普通 Tab 补全也通过。当前的工单列表、主动汇报和证据范围见[Work 生命周期](../06-work-pm-lifecycle.md#当前界面与产品缺口)。这次检查不覆盖 Wayland 或系统拦截组合键的场景。
+
 **2026-12-16 · Linux x86-64 本地调试构建**。`kiana --app agent` 使用内置项目对话。`kiana work` 进入私人管家，未选中个人事务时显示团队工作台。`kiana --app work` 是当前项目内的 PM 会话。[终端使用指南](../user/interactive-mode.md)列出入口和操作。跨平台和发布验收仍待完成。
 
 通过本机伪终端和可重复的模型回复，检查了输入、流式回答、工具、计划和权限审批、团队组队、切换、流程及验收。测试入口见[验证指南](../12-validation.md)。这轮没有评估在线模型质量。本地调试版 Agent 首个可编辑画面的中位耗时约 2.38 秒，高于 100 毫秒目标。该结果包括会话初始化，未测发布构建。
@@ -14,9 +16,9 @@
 
 2026-12-14 补充的源码级定向验证通过 `cargo fmt --all -- --check`、离线 `cargo check -p kiana-session`、路由单元测试、Personal PM/Sub-PM 集成测试、时间线投影契约测试和 Work 上下文投影测试。复杂 Work 的实现路径已经包含一次实际的 Project PM 首阶段规划调用，并在通过后启动原 Worker。定向测试仍不覆盖真实模型、远端跨设备派工和后续阶段自动推进。
 
-当时的 Codex 客户端通过认证的本机 WebSocket 连接 Kiana RPC。Kiana 继续管理模型、会话、工具执行、审批策略和 Work。Agent 与 Work 是独立的启动入口，会话和系统提示词不同。当时两者共用 Codex TUI 的主要布局。Work 首页附有 PM 身份和工作清单，可用 `:work list`、`:work status 1`、`:work runs 1` 查询本地记录。专用的项目看板、待办与交付页面尚未接入，因此还没有实现规格所述的完整 Work 可视界面。
+当时的 Codex 客户端通过认证的本机 WebSocket 连接 Kiana RPC。Kiana 继续管理模型、会话、工具执行、审批策略和 Work。Agent 与 Work 是独立的启动入口，会话和系统提示词不同。当时两者共用 Codex TUI 的主要布局。Work 首页附有 PM 身份和工作清单，可用 `:work list`、`:work status 1`、`:work runs 1` 查询本地记录。该次验收没有覆盖后来加入的“进行中”、派工卡和交付回执。
 
-模型目录使用生成的内置种子支持首次启动和离线回退。设置 `KIANA_API_BASE_URL` 后，内置渠道可从 Kiana 的远程模型目录刷新，用户也可用 `models.json` 或 `models.d/*.json` 添加和覆写模型。OpenCode Go 当前仅从本机 OpenCode 模型缓存导入条目，尚未接入 Kiana 远程目录。遥测负责记录请求、用量和追踪，不承担目录查询。
+模型目录使用生成的内置种子支持首次启动和离线回退。设置 `KIANA_API_BASE_URL` 后，内置渠道可从 Kiana 的远程模型目录刷新，用户也可用 `models.json` 或 `models.d/*.json` 添加和覆写模型。当次构建的 OpenCode Go 仅从本机 OpenCode 模型缓存导入条目，尚未接入 Kiana 远程目录。遥测负责记录请求、用量和追踪，不承担目录查询。
 
 | 检查 | 结果与范围 |
 |---|---|

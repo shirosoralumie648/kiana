@@ -91,7 +91,9 @@
 
 建议：架构者在根 `Cargo.toml` 已有 pin（`reqwest 0.13.5`、`flate2 1.1.10`、`crc32fast 1.5.0`、`image 0.25.10`、
 `kamadak-exif 0.6.1`、`base64 0.23.1`），只需把它们加进 `kiana-core` 的 `[dependencies]`。
-`arboard`/`x11rb`/`objc2-app-kit` 尚未 pin（见 G1.5）。
+当时尚未锁定 `arboard`、`x11rb` 和 `objc2-app-kit`（见 G1.5）。
+
+> 2026-12-21 复核 [Cargo.toml](../../../../Cargo.toml)。工作区已固定 `x11rb 0.14.0` 和 `objc2-app-kit 0.3.2`，没有声明 `arboard`。上文保留移植时的决策背景。
 
 **结论（已决 / decided，ARCH §8 第 16 条）**：已按上表补齐 —— `crates/kiana-core/Cargo.toml` 现有
 `reqwest`/`base64`/`flate2`/`crc32fast`，并新增 feature `images = [photon-rs, image, kamadak-exif]`

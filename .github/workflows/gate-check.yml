@@ -30,6 +30,11 @@ jobs:
           python3 -B -m unittest discover -s scripts -p 'test_release*.py' -v
           python3 -B scripts/comment_audit.py --check
           bash -n scripts/install.sh
+      - name: Report wiki plans due for review
+        if: always()
+        shell: bash
+        run: |
+          python3 -B scripts/check_wiki_status.py --output target/gate-check/wiki-plans.md | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run offline evaluation tooling tests
         run: python3 -m unittest discover -s evals/tools -p 'test_*.py'
       - name: Check architecture boundaries and size limits (5/5 full suite)
@@ -63,7 +68,9 @@ jobs:
         if: always()
         with:
           name: gate-check-log
-          path: target/gate-check/ci.log
+          path: |
+            target/gate-check/ci.log
+            target/gate-check/wiki-plans.md
 
   usage-report:
     runs-on: ubuntu-24.04

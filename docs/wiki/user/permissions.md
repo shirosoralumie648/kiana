@@ -141,54 +141,30 @@ Agent 审批卡默认选中拒绝。用方向键选择并按 Enter 确认。按 
 
 ## 审批交互
 
-TUI 为每次需要询问的工具调用显示一张审批卡。多条请求按到达顺序逐条审批，处理完当前请求后自动显示下一条。标题 `审批 1/N`（英文 `Approval 1/N`）中的 N 包含当前请求。RPC 等未实现审批卡的界面使用普通选择列表，选项含义相同。
+默认 Agent 终端逐条展示请求。多条请求同时到达时，标题旁会显示“等待处理 N 项”。先核对工作目录、完整命令或文件变更，再选择操作。普通请求和高风险请求都默认选中拒绝。高风险请求和 Worker 请求不会出现“本会话都允许”。
 
-**一次 Bash 调用中的复合命令整条审批。** 例如，`git status && git diff` 只需决定一次，批准会覆盖这条命令中的两个子命令。若只想执行其中一个，可按 `Tab` 写明需要拆分的部分，再按 `Enter` 拒绝当前请求。
-
-长卡片的页码表示当前请求的阅读进度。按 `→` 逐页查看，**到末页才能批准**。按 `←` 回看后需回到末页。任何一页都可以拒绝。
-
-审批卡提供 `Allow once`、`Always allow ...` 与 `Reject`；没有可用持久作用域时只显示 `Allow once` 与 `Reject`。允许持久批准时，卡片按 `Always allow (this session)`、`Always allow (this project)`、`Always allow (this machine)` 的顺序列出三个作用域。
+**复合命令按一次调用审批。** 例如，允许 `git status && git diff` 会覆盖其中两个子命令。若只想执行其中一个，按 `Tab` 写明需要拆分的部分，再按 `Enter` 拒绝本次请求。
 
 ### 审批卡按键
 
-| 按键 | 行为 |
+| 按键 | 默认 Agent 终端的行为 |
 | --- | --- |
-| `←` / `→`，或 `[` / `]` | 上一页 / 下一页 |
-| `↑` / `↓`，或 `k` / `j` | 在末页选择操作 |
-| `y` | 普通请求只允许一次 |
-| `a` | 普通请求按卡片提示的作用域「总是允许」，仅在有可用作用域时生效 |
-| `Enter` | 确认当前选项。危险动作只能用它确认拒绝 |
-| `1`–`9` | 选中对应编号并按 `Enter` 的规则处理 |
-| 大写 `Y`（`Shift+Y`）或 `Ctrl+Enter` | 确认当前选项，包括危险动作 |
-| `n` / `Esc` | 拒绝当前请求 |
-| `Tab` | 输入拒绝理由。填写后按 `Enter` 提交，按 `Esc` 返回审批卡 |
+| `PgUp` / `PgDn` | 滚动查看命令、理由和变更。窗口过小时先放大 |
+| `↑` / `↓` 或点击选项 | 更改选中项。仍需确认 |
+| `Y` / `N`（大小写均可） | 选中仅允许一次或拒绝。不会立即提交 |
+| `Enter` 或点击确认 | 提交当前选项。高风险操作也会执行已选中的单次许可，请先核对 |
+| `Tab` | 填写拒绝理由。`Enter` 拒绝并发送理由，再按 `Tab` 返回选择 |
+| `Esc` | 直接拒绝 |
 
-危险动作的判定来自命令分析（例如 `rm`、`dd`、`mkfs`、`kill`、`sudo`、`git reset --hard`、`git clean -f`、`git push --force`、递归 `chmod`、`find -delete`，或分析结果不可信）。**危险动作默认选中「拒绝」。** 要批准，先用 `↑` / `↓` 选中允许项，再按大写 `Y` 或 `Ctrl+Enter` 确认。小写 `y`、`a`、`Enter` 和数字键都不能直接批准危险动作。
+见[终端审批处理](../../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)和[操作图示](interactive-mode.md#审批卡与模态)。RPC 宿主没有接入进程内审批卡时，[适配器](../../../crates/kiana-server/src/rpc_mode/ui/permission.rs)使用选择列表，遵循宿主实际提供的选项。
 
 ### 「总是允许」写到哪里
 
-| 作用域 | 选择列表标签 | 持久化位置 | 生效范围 |
-| --- | --- | --- | --- |
-| 本会话 | `Always allow (this session)` | 仅内存 | 当前会话，重启后失效 |
-| 本项目 | `Always allow (this project)` | `<cwd>/.kiana/settings.json` 的 `permissions.rules` | 该项目，要求项目受信任 |
-| 本机（项目本地） | `Always allow (this machine)` | `<cwd>/.kiana/settings.local.json` 的 `permissions.rules` | 该项目，要求项目受信任 |
+默认 Agent 终端在请求适用时提供“本会话都允许”。[会话批准](../../../crates/kiana-session/src/agent_session/approval.rs)只在内存里记住当前请求的授权键。切换权限或会话后应重新核对。它不会向项目文件写入规则。
 
-中文界面使用同一模板 `总是允许（{{scope}}）`，其中 scope 值保持英文，因此显示为「总是允许（this session）」「总是允许（this project）」「总是允许（this machine）」。
+支持持久批准的其他宿主可提供项目或本机作用域。项目授权写入 `<cwd>/.kiana/settings.json`，项目本地授权写入 `<cwd>/.kiana/settings.local.json`。两者都要求项目受信任。保存的规则无法覆盖显式拒绝或安全确认。
 
-「总是允许」只生成 `Allow` 规则，不能覆盖 `Deny`、灾难性命令检查和 `.git`/`.kiana` 安全确认。规则粒度大致如下：
-
-| 调用 | 记住的规则 |
-| --- | --- |
-| 简单命令且第二个词是已知子命令（如 `git status`） | `program + subcommand` 前缀 |
-| 其它简单命令（如带选项的 `git -C /tmp status`） | 完整精确命令 |
-| 复合命令或分析不完整 | 完整精确命令 |
-| `write` / `edit` | 每个写入路径一条路径前缀规则，且只对当初批准的动作生效 |
-| MCP / 未知工具 | 按工具名放行 |
-
-上表是当前审批卡生成的宽松规则。需要把记忆收窄到一条命令时，可以写 `argv` 规则
-（见「精确 argv 规则」）；权限层提供 `PermissionRule::exact_argv_for`，从待审批请求
-生成该规则，供 RPC/SDK 使用。TUI 目前仍只提供按上表生成规则的「总是允许」，
-单独的「总是允许这条精确命令」选项是后续项。
+[持久授权规则](../../../crates/kiana-policy/src/approval.rs)按调用类型生成。简单命令可能按程序和子命令前缀匹配，文件工具按目标路径匹配，其他工具可能按名称匹配。需要明确限定命令参数时，参见[精确 argv 规则](#精确-argv-规则)。
 
 以下情况不提供「总是允许」，只能逐次批准：
 
@@ -430,9 +406,9 @@ S6 统一解析后，`Bash(git status)` 是精确命令。旧版 skills 曾把�
 
 - CLI 规则出现 `Error` 诊断或 glob 编译失败时，打印形如 `Invalid --allow rule "...": ...` 的错误，诊断用 `summary()` 格式，多条用 `; ` 连接。规则被丢弃且只有 `Warning` 时，CLI 仍会报 `Invalid --allow rule "..."`，消息没有诊断摘要。`--print` 下退出码为 1，例如 `--deny 'Bash(git *'` 报 `unbalanced-bracket`。
 - 会话运行期按 `summary()` 格式记录诊断，键路径形如 `permissions.deny.3`。
-- Agent 的 `/permissions report` 用 `{User|Project|Local|Managed} settings: {diagnostic}` 显示规则诊断，同一 `key_path` 只显示最先遇到的配置层。
+- Agent 的 `/permissions report` 展示当前模式、工作区、已加载的规则、会话批准数和沙箱状态。被丢弃的规则请查会话初始化诊断。
 
-API 可通过 `PermissionEngine::rule_diagnostics()` 读取诊断。`kiana doctor` 尚未接入规则诊断。
+API 可通过 `PermissionEngine::rule_diagnostics()` 读取[规则诊断](../../../crates/kiana-session/src/agent_session/setup.rs)。`kiana doctor` 尚未直接列出逐条规则诊断。
 
 ## 配置与持久化
 
@@ -504,7 +480,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 项目未受信任时：
 
 - 项目与项目本地的 `permissions` 配置不加载，仓库不能通过 `settings.json` 给自己授予 `bypass` 或放行规则。
-- 选择 `Always allow (this project)` 或 `Always allow (this machine)` 会失败，错误信息为 `Project is not trusted; refusing to write project settings`；当前调用按拒绝处理，但你仍可选择 `Always allow (this session)`。
+- 其他宿主若尝试保存项目或项目本地授权，写入会被拒绝。默认终端只提供适用的会话选项。
 
 ## 常见规则示例
 
@@ -531,9 +507,8 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **「总是允许」有边界**：`.git` / `.kiana` 写入、`destructiveHint` / `openWorldHint` 的 MCP 工具只能逐次批准；`Project` / `Local` 作用域要求项目受信任。
 - **动态展开按不可静态判定处理**：`$VAR` / `${VAR}` / `$(...)` / 反引号、`xargs` / `eval` / `exec`，以及命令位置上的解释器脚本（`python3 script.py`、`bash run.sh`、`node -e '…'`、`find -exec`）会让 `analysis_incomplete` 为真：Allow 规则（含「总是允许」）不能放行，只能询问或拒绝。这是保守判定，真正的隔离仍由沙箱负责。
 - **解释器只在命令位置识别**：分析先按 `;` / `|` / `&&` 与换行切段，再剥掉 `sudo` / `env` / `xargs` 等包装器，因此参数位置的同名词（`git commit -m "fix python script"`、`grep -rn node src/`）与引号内的词不会触发；`python3 -m pytest` 的 `-m` 会加载可执行模块，仍按不可分析处理。`python3 script.py`、`bash run.sh`、`cat f | python3 -` 这类在命令位置执行脚本的命令仍按不可分析处理。
-- **精确 argv 规则当前没有 TUI 入口**：审批卡仍按上表生成宽松规则；`argv` 规则需要手写 settings，或由 RPC/SDK 通过 `PermissionRule::exact_argv_for` 生成。「总是允许这条精确命令」的界面选项是后续项。
-- **选择 `Always allow (this project)` / `Always allow (this machine)` 会清空之前的本会话批准记录**，之前记住的操作可能重新询问；方向偏严，不会放宽权限。
-- **规则粒度可能偏粗**：MCP 与未知工具按工具名放行；`git -C /path status` 这类命令会退化为完整精确命令，而不是宽泛前缀。
+- **精确 argv 规则**可写入设置，也可由 SDK 通过 `PermissionRule::exact_argv_for` 生成。默认终端的会话批准不会自动生成持久规则。
+- **持久授权的作用范围**可能大于一次调用。保存前核对具体工具、命令和匹配条件。其他宿主写入项目授权后也可能需要重新确认先前的会话操作。
 - **手工编辑不会热加载**：`settings.local.json` 的修改需要新会话或重启；运行期通过审批写入的规则会立即加入当前引擎。
 - **损坏的本地文件会被跳过**：`settings.local.json` 解析失败时该层不生效，其中的 `deny` 规则可能暂时失效；写回路径会报错且不会覆盖坏文件。
 - **并发审批不去重**：同时发起的两个相同调用会各自询问一次。

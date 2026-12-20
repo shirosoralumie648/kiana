@@ -49,7 +49,7 @@ CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-server::acp::ru
 
 ## 兼容性与回滚
 
-- ACP 通过 `initialize` 协商版本及能力，v1 保留现有 prompt 终态、流式更新和权限请求，未实现的 v2 生命周期、粒度取消和重连能力明确报告不可用。`authenticate` 与 v2 `auth/login` / `auth/logout` 接入宿主认证后才声明。stdio `stdout` 专用于协议帧，诊断输出至经脱敏的 `stderr` 或本地日志；原有 v3 客户端继续使用既有 schema 与分区。
+- ACP 通过 `initialize` 协商版本及能力，v1 保留现有 prompt 终态、流式更新和权限请求，未声明的能力不能从版本号推断。当前 [v2 会话](../../../crates/kiana-server/src/acp/session.rs)支持列举、恢复和关闭，取消作用于会话，恢复限于仍在服务进程中的空闲会话、相同目录以及从头回放。见 [stdio 测试](../../../crates/kiana-server/tests/acp_stdio.rs)。`authenticate` 与 v2 `auth/login` / `auth/logout` 接入宿主认证后才声明。stdio `stdout` 专用于协议帧，诊断输出至经脱敏的 `stderr` 或本地日志；原有 v3 客户端继续使用既有 schema 与分区。
 - 渐进顺序为复用 v3 轮次准入和事件投影、合并重连幂等、打开外部 Harness 与客户端回调、逐个开启 v2 能力。回滚时优先撤回相应 capability 或外部 Harness 配置，保留原 Owner 的记录、已生成 `turn_id` 和审批/验收审计。未能安全重接的连接以可观测错误或只读快照降级，不恢复另一个可写控制面。
 
 ## 可执行验证门禁

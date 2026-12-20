@@ -35,7 +35,7 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 | `/rewind` | 选择回合、预览受影响文件并选择恢复范围。空输入框下连按两次 `Esc` 也可打开 |
 | `/rename 名称`、`/status` | 修改标题、查看会话信息和统计 |
 
-当前终端尚未接入 `/tree`、`/clone`、`/export`、`/import`、`/share`、`/name`、`/session`。独立复制可用命令行 `--fork`，导出可用 `--export`。更多操作见[交互模式](interactive-mode.md)。
+当前终端尚未接入 `/tree`、`/clone`、`/import`、`/share`、`/name`、`/session`。用 `/fork` 从旧问题分支，独立复制用命令行 `--fork`。`/export` 只显示[命令行提示](../../../crates/kiana-coding-agent/src/agent_tui/commands.rs)，实际导出用 `--export`。更多操作见[交互模式](interactive-mode.md)。
 
 ## 会话存放在哪里
 

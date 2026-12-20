@@ -3,9 +3,9 @@
 | 页面字段 | 内容 |
 | --- | --- |
 | 页面范围 | 当前 Work 数据模型、个人 PM、执行委派、运行、工作流、审批、证据、验收、持久化和用户入口 |
-| 负责维护者 | Work 领域由 `kiana-session` 维护者负责。启动与两种原生终端由 `kiana-coding-agent` 维护者负责。Work 角色提示由 `kiana-resources` 维护者负责。跨模块行为由集成负责人核对 |
-| 最后核对 | 2026-12-14，源码核对；`cargo check -p kiana-session`、路由单元测试和 PM Sub-PM 集成测试已通过。完整产品验收仍未完成 |
-| 权威性 | 以当前 Rust 类型、Reducer、会话适配器与 UI 桥接为实现依据。产品目标另标为计划中 |
+| 负责维护者 | Work 领域由 `kiana-session` 维护者负责。启动、合一终端与工作台由 `kiana-coding-agent` 维护者负责。Work 角色提示由 `kiana-resources` 维护者负责。跨模块行为由集成负责人核对 |
+| 最后核对 | 2026-12-21，核对默认终端、个人工作台、项目命令和账号 PM。验证范围见下文 |
+| 权威性 | 以当前 Rust 类型、Reducer、会话适配器与 UI 桥接为实现依据。下文分别说明可用操作、已有数据和后续目标 |
 
 本页是 Work 和 PM 生命周期的工程入口。产品模式边界见[产品模式与边界](02-product-modes.md)，数据格式与记忆见[数据、会话与记忆](08-data-and-memory.md)，终端显示入口见[Kiana 终端界面](09-terminal-ui.md)，授权模型见[安全与协议边界](07-safety-and-protocol.md)。
 
@@ -14,11 +14,11 @@
 | 状态 | 含义 |
 | --- | --- |
 | 已实现 | 当前源码中有可追踪的实现路径 |
-| 部分实现 | 核心后端已存在，产品入口、跨端呈现或生命周期的一部分尚未闭合 |
-| 计划中 | 产品资料明确要求，当前源码尚未形成对应完整用户路径 |
-| 未验证 | 本页仅据源码核对，未证明当前构建、平台或模型服务的运行结果 |
+| 部分实现 | 部分入口可以使用，仍需切换到项目或其他客户端才能完成其余步骤 |
+| 后续目标 | 记录仍缺的具体操作和最近一次核对日期 |
+| 未验证 | 本次验证未覆盖的环境或操作 |
 
-截至核对日，Work 账本、PM 角色约束、普通委派、Run 记录、审批关联和主验收路径均有实现。独立 Work 首页、工作列表、运行详情与证据审阅界面仍属部分实现。源码核对不能替代端到端验收。
+从默认终端的 Work 标签进入个人工作台，先看跨项目的工单、审批和回执。要核对某个项目的 Work、每次 Run 或检查证据，需要进入对应项目。工单号用于派工和追踪，Work ID 代表项目中的工作，Run ID 标识一次运行。
 
 跨项目路径由 [Personal PM 工作台](15-personal-pm-and-work-architecture.md) 发起。派工编号用于联系两端。接单前没有 Work 或 Run，接单后的权威记录仍在项目。工作台只读取有限回执，不能用另一项目的编号做本地验收。
 
@@ -214,7 +214,7 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 
 ### 交互式 Work 命令
 
-Work 的会话视图接收 `:work` 与 `/work` 文本，并把调用交给 `panel_commands::execute_work`。常用命令见下表。
+在项目目录运行 `kiana --app work`。项目 PM 的会话视图接收 `:work` 与 `/work` 文本，并把调用交给 `panel_commands::execute_work`。常用命令见下表。
 
 | 用途 | 命令 |
 | --- | --- |
@@ -225,18 +225,32 @@ Work 的会话视图接收 `:work` 与 `/work` 文本，并把调用交给 `pane
 | 审批 | `/work approve <approvalId>`、`/work deny <approvalId> [--reason <text>]` |
 | 项目记忆 | `/work memory`、`/work memory approve <id> confirm`、`/work memory discard <id>` |
 
-准确用法以 [panel_commands.rs](../../crates/kiana-session/src/panel_commands.rs) 为准。headless 行为取决于 `workbench.enabled`。启用 Workbench 后，文本模式只允许读操作，写操作会被拒绝。旧兼容路径下会调用交互 Work handler，仍支持部分写命令，但审批决定及直接接受或拒绝验收始终不可在 headless 完成。命令支持不代表有专用 TUI panel，`PANEL_COMMANDS` 当前将 Work 命令标为 `tui: false`。
+准确用法见[项目 Work 命令分派](../../crates/kiana-session/src/panel_commands/work.rs)。headless 行为取决于 `workbench.enabled`。启用 Workbench 后，文本模式只允许读操作，写操作会被拒绝。旧兼容路径下会调用交互 Work handler，仍支持部分写命令，但审批决定及直接接受或拒绝验收始终不可在 headless 完成。命令支持不代表有专用 TUI panel，`PANEL_COMMANDS` 当前将 Work 命令标为 `tui: false`。
 
 ### 当前界面与产品缺口
 
-- **已实现**：CLI 有 Agent 与 Work 两种启动入口。Work 入口使用 Master PM 提示与工具装配。
-- Work 会话用 `:work`、`/work` 查询和管理工作记录。个人工作台还提供 `Ctrl+G` 定位、`Ctrl+F` 查找和 `F8` 帮助。
-- **部分实现**：Work 页面标题显示个人 PM，启动历史含当前 Work 列表摘要。Work 的主要交互仍通过同一聊天布局和文本命令完成。
-- VS Code 扩展可从集成终端打开 Agent、个人工作台和项目 Work。个人工作台的团队看板、流程和任务审阅与独立终端相同。
-- **计划中**：独立 Work 首页、工作列表和焦点导航、单个 Work 的计划/预算/审批/运行时间线、证据详情与交付审阅视图。产品目标列于 [AGENT_AND_WORK.md](product/agent-and-work-contract.md)。
-- **未验证**：本页没有运行编译、自动化测试、真实模型派工、真实审批或重启恢复验收。
+#### 已实现
 
-相关入口见[交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)、[会话命令](../../crates/kiana-coding-agent/src/agent_tui/commands.rs)、[个人工作台](../../crates/kiana-coding-agent/src/app/work_tui/mod.rs)和 [VS Code 扩展](../../desktop/extension.js)。
+- **切换 Agent 和 Work**。运行 `kiana` 或在仓库根目录运行 `cargo run --bin kiana`，点击顶部标签或按 `Ctrl+Tab`。两边各自保留会话和输入草稿。终端无法区分组合键时，用 `F12`、`Ctrl+6` 或输入 `/work`、`/agent`。`kiana work` 直接进入个人工作台，`kiana work --classic` 使用经典会话。见[启动分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)、[合一终端](../../crates/kiana-coding-agent/src/app/modes/unified.rs)和[快捷键](../../crates/kiana-coding-agent/src/terminal_ui/shell/commands.rs)。
+- **在 Work 内找工作**。`Ctrl+X` 在管家、进行中和团队之间切换。`F1` 回首页，`F2` 同时列出项目工单和团队任务，用方向键选择、Enter 打开。`Ctrl+G` 优先定位需要你处理的事项，`F3` 看产物。项目内用 `/work list`、`/work use <id>` 和 `/work home` 管理焦点。见[页面与计数](../../crates/kiana-coding-agent/src/app/work_tui/pages.rs)和[操作示例](user/agent-and-work.md#在进行中查看回执)。
+- **确认派工、处理审批和接收汇报**。在派工卡核对项目、目标、权限和验收条件。确认后由项目接单，具体工具仍按项目策略审批。交付、需核对或失败时，管家展示系统汇报，用户无需追问模型。见 [ADR-019](decisions/ADR-019-DESK-DISPATCH.md)、[派工卡](../../crates/kiana-session/src/personal_home/portfolio/cards.rs)和[汇报记录](../../crates/kiana-session/src/personal_home/portfolio/activity.rs)。
+- **跨设备跟进**。默认使用本机工作台。选用同一个账号 PM 部署的客户端可跟进同一份工单和决定。账号 PM 按登记的设备和权限分派，项目保留工具记录与验收依据。见 [ADR-020](decisions/ADR-020-ACCOUNT-PM.md) 和[账号 PM 状态机](../../crates/kiana-pm-core/src/lib.rs)。
+
+#### 部分实现
+
+| 需要核对的内容 | 现在能看到什么 | 仍有的限制 |
+| --- | --- | --- |
+| 单个 Work 的计划与预算 | 项目 `/work status <id>` 显示目标和状态。受管工作流的 [Host 查询](../../crates/kiana-session/src/work_engine/workflows/inspection.rs)可读运行与[预算](../../crates/kiana-session/src/work_pm_v2/budget.rs)，包括上限、已报告支出和未结算预留 | 工作台回执只显示已记录的用量。不能据此推算整项 Work 的可用余额，也不能从派工卡编辑全部计划阶段 |
+| 运行与审批时间线 | 在工单按 `V` 查看该工单的记录。项目内 `/work runs <id>` 列出运行及关联审批，`/work approvals --all` 查审批历史 | `/work timeline` 展示 PM 首页事件。单张工单无法展示同一 Work 跨轮次的全部事件和预算变动 |
+| 证据与交付审阅 | 在[进行中](../../crates/kiana-coding-agent/src/app/work_tui/progress.rs)按 `V` 查看验收、变更摘要和现场回执。按 `A` 收下交付，`X` 放弃跟进，`R` 生成待确认的返工或重试卡 | 收下或放弃只变更已读状态。完整日志、文件差异和[独立核验](../../crates/kiana-session/src/work_engine/verification.rs)仍在项目现场。返工需要再次确认，原验收结论保留 |
+
+#### 后续目标
+
+- **计划中**（最后核对 2026-12-21）在单项 Work 详情里按阶段串起计划、预算占用与释放、每次 Run 和审批，能从汇总记录定位到对应的证据和交付版本。详见[产品契约](product/agent-and-work-contract.md)。
+
+#### 验证范围
+
+本轮使用 [GNOME Terminal 冒烟测试](../../scripts/smoke_gnome_terminal.py)验证默认启动、双向切换、草稿与普通 Tab。用[账号规划测试](../../cloud/test/pm_planner.test.mjs)和[派工测试](../../cloud/test/pm_cli.test.mjs)验证本机隔离的执行端、审批与回执。模型上游使用测试替身。真实付费模型、物理设备间的公网部署和所有平台的重启恢复组合仍需单独验收。
 
 ## 主要实现地图与维护角色
 

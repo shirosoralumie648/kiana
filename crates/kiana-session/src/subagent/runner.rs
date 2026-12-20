@@ -14,8 +14,8 @@
 //!
 //! 生产入口是 [`crate::agent_session::AgentSession::spawn_subagent`] /
 //! [`crate::agent_session::AgentSession::spawn_named_subagent`]：SDK/CLI/RPC 前端无需
-//! 自己拼 agent loop。headless 子代理的审批语义沿用运行时（`Ask` → 拒绝）；交互式审批
-//! 回调仍留给后续接线（运行时的 `NeedsApproval` 会成为 failed tool result）。
+//! 自己拼 agent loop。审批在运行时分派工具时处理。headless 模式遇到 `Ask` 直接拒绝。
+//! 交互模式通过审批代理等待本次调用的决定，缺少代理或绑定失效时不执行工具。
 
 use std::sync::Arc;
 

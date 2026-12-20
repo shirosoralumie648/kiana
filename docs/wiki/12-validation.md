@@ -4,10 +4,22 @@
 | --- | --- |
 | 页面范围 | Rust/JavaScript/Python 检查、集成场景、真实渠道证据和发布验收界限 |
 | 负责维护者 | 变更所属 crate 维护者；门禁由 `scripts/` 与 `.github/workflows/` 维护者负责 |
-| 最后核对 | 2026-12-19，核对发布检查、终端交互和隔离修复测试环境 |
+| 最后核对 | 2026-12-21，补充 Wiki 计划条目核对与终端入口验证 |
 | 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
 
 查看 [v0.1.0 发布核验](13-release-and-compatibility.md#首版发布记录)可找到标签与测试结果。要复查新构建的通过数和重试数，见[门禁记录](#gate-记录当前快照)。
+
+## 核对 Wiki 计划与当前功能
+
+新增计划时，在同一段、同一列表项或同一表格行标明“最后核对 YYYY-MM-DD”。以北京时间的日历日为准。缺少日期、日期无效或晚于当天会使检查失败。超过 30 天会列为需复核，CI 仍可通过。历史快照目录 `docs/wiki/reference/implementation/` 不参与检查。
+
+```sh
+python3 -B scripts/test_check_wiki_status.py
+python3 -B scripts/check_wiki_status.py --inventory --output target/gate-check/wiki-status.json
+python3 -B scripts/check_wiki_status.py --output target/gate-check/wiki-plans.md
+```
+
+第一份清单保留状态词命中的段落及行号，包括示例和普通叙述，供维护者结合源码逐条核对。第二份只检查标明状态的计划项。`gate-contract` 会在步骤摘要和 `gate-check-log` 附件中提供计划报告。见[本次核对记录](../reviews/wiki-status-2026-12-21.md)和[本机终端切换检查](../../scripts/smoke_gnome_terminal.py)。
 
 ## 检查未使用的依赖和公开函数
 

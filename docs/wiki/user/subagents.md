@@ -166,7 +166,7 @@ You are a read-only code review subagent. Report concrete problems with file pat
 | `tools` | string 或 string[] | 继承父代理全部工具 | allowlist；`*` 等价于全部，空数组表示没有工具 |
 | `disallowedTools` | string 或 string[] | 空 | denylist；始终优先于 allowlist |
 | `model` | string | `inherit` | `inherit`（大小写不敏感）或模型名；具名模型找不到时显式报错，不回退 |
-| `effort` | 枚举或正整数 | 无 | 已解析，但子代理运行时**尚未**把它映射到模型的 thinking level |
+| `effort` | 枚举或正整数 | 无 | 显式运行选项优先，其次用枚举档位，再回退到父会话。运行时按目标模型支持的档位调整。正整数表示 token 预算，不转换成固定档位。见 [runner.rs](../../../crates/kiana-session/src/subagent/runner.rs) |
 | `permissionMode` | string | 继承父模式 | 只能比父代理更严；见下表 |
 | `mcpServers` | string 或数组 | 空 | 已解析保存，子代理运行时不挂载 |
 | `hooks` | JSON | 无 | 已原样保存，子代理运行时不执行 |
@@ -308,10 +308,10 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 
 - 父会话的“总是允许”（session allow）**不继承**；父代理批准过的操作不会泄漏给子代理。
 - headless 子代理没有交互 UI：权限引擎返回 `Ask` 时一律转换成 `Deny`，不会触及工具实现。
-- 交互式审批模式（`SubagentApprovalMode::Interactive`）会把 `Ask` 返回为 `NeedsApproval`；但当前 `run_subagent` 会把它变成 failed tool result，交互式审批卡尚未接线。
+- 交互模式（`SubagentApprovalMode::Interactive`）遇到 `Ask` 时，[运行时](../../../crates/kiana-session/src/subagent/runtime.rs)通过审批代理等待决定。批准只对发起请求的那次工具调用有效。执行前会再次核对参数摘要、授权范围和策略。缺少审批代理或有效绑定时不会执行。
 - 隔离模式下，权限策略的 `workspace_roots` 会被替换为子代理工作区；相对路径规则按子代理 cwd 重新解析，依赖绝对路径的规则不受影响。
 - 父会话工具注册表里的 MCP annotations 会随父上下文快照传给子代理：`destructiveHint`/`openWorldHint` 仍强制 `Ask`（headless 下转 `Deny`），`readOnlyHint` 只收紧、不放行；显式 deny 规则优先于任何 hint。
-- **已知限制**：扩展工具在子代理内通过 `ctx.executeTool` 发起的嵌套调用仍走父会话的工具管线与权限引擎（桥接在 `SessionNestedHost` 上），而不是子代理收窄后的权限上下文。扩展不应把嵌套调用当作子代理权限的边界；要收敛到子代理上下文需要重新设计 `kiana-extensions` / `kiana-session-core` 的桥接，目前未实现。
+- 扩展在子代理中通过 `ctx.executeTool` 或 `ctx.tools[i].execute` 发起嵌套调用时，[嵌套调用检查](../../../crates/kiana-session/src/subagent/nested_scope/execute.rs)仍使用该子代理的工具范围和权限。即使父会话能执行某个工具，子代理也可能被拒绝。
 
 ## 并发、取消与队列
 
@@ -404,7 +404,7 @@ Work 是宿主 opt-in 的结构化委派协议（[早期 Work 编排记录](../d
 | `spawn_named_subagent` 报 unknown subagent | 名字不存在或来源目录没有加载 | 错误信息会列出可用名字；内置 `general-purpose`/`explore`/`plan`/`reviewer` 始终可用 |
 | 子代理没有工具或工具比预期少 | 有效工具 = 父工具表 ∩ `tools` − `disallowedTools`；`tools: []` 是空集 | 检查父会话的 `--tools`/`--exclude-tools`、exposure 和子代理定义 |
 | 子代理工具调用被拒绝 | 父/子权限模式取更严者；headless 下 `Ask` → `Deny` | 提高父模式或调整规则；不要把 `bypass` 给不可信子代理 |
-| 交互式审批没有弹卡 | `run_subagent` 把 `NeedsApproval` 变成 failed tool result | 当前限制；需要审批的场景改用宿主自己的工具循环 |
+| 交互式审批没有弹卡 | 使用了 headless 模式、宿主没有接入审批代理、调用绑定失效，或权限规则已直接拒绝 | 核对运行模式、宿主审批记录和工具返回的拒绝原因 |
 | worktree 隔离报 Unsupported | 不在 git 仓库、没有 commit、外部 `git` 不可用、状态目录不可写 | 先提交一个基线 commit；或改用 `shared`/`cow-clone` |
 | worktree 里看不到父工作区的未提交改动 | `git worktree add` 从 HEAD 创建，不 seed 父 delta | 先提交，或由调用方用 `capture_baseline`/`capture_delta` 自行叠加 |
 | overlayfs 报 Unsupported | 需要 root/CAP_SYS_ADMIN；当前只在 Linux 验证 | 用 `cow-clone` 的 reflink 路径，或改用 `worktree`/`shared` |
