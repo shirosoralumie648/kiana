@@ -32,11 +32,14 @@ struct Selection {
 }
 impl Selection {
     fn from_session(session: &AgentSession) -> Option<Self> {
+        // Unconfigured sessions have a placeholder for AgentState. Never
+        // publish it to the peer or display it as an active model.
+        let id = kiana_session::readonly_commands::selected_model_id(session)?;
         let model = session.model()?;
         Some(Self {
-            provider: model.provider.clone(),
-            id: model.id.clone(),
-            endpoint: model.base_url.clone(),
+            provider: model.provider,
+            id,
+            endpoint: model.base_url,
             level: session.thinking_level(),
         })
     }

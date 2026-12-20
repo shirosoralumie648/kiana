@@ -49,6 +49,21 @@ class Shell(mouse.Mouse):
         super().launch_agent()
 
 
+class NoSelection(Shell):
+    configured = False
+
+    def test_no_model_placeholder_in_either_tab(self):
+        for tab in ["Kiana Agent", "Kiana Work", "Kiana Agent"]:
+            if tab not in "".join(self.rows().values()):
+                self.key(SWITCH, tab)
+            frame = "".join(self.rows().values())
+            self.assertIn("未选模型 · /model", frame)
+            self.assertNotIn("unknown · off", frame)
+            self.assertNotIn("另一个标签选择", frame)
+        self.assertFalse(self.requests)
+        self.quit()
+
+
 class StartAgent(Shell):
     args = []
 
