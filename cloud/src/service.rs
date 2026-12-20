@@ -60,9 +60,18 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     {
         return gateway::list(req, env, &origin, provider);
     }
-    let user = auth::identify(req, &db, &origin).await?;
+    let url = req.url()?;
+    let inference = if method == Method::Post {
+        kiana_protocol::hosted::route(&url[url::Position::BeforePath..])
+    } else {
+        None
+    };
+    let user = auth::identify(req, &db, &origin, inference.map(|r| r.api)).await?;
     if user.persistent != 1 && path != "/api/auth/status" {
         return Err(DENIED);
+    }
+    if let Some(route) = inference {
+        return gateway::infer(req, env, ctx, &user.account_id, &origin, route).await;
     }
     if path == "/api/pm" || path.starts_with("/api/pm/") {
         if req
@@ -96,28 +105,6 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     }
     match (method, path.as_str()) {
         (Method::Get, "/api/usage") => gateway::usage(&db, env, &user.account_id).await,
-        (Method::Post, "/v1/chat/completions") => {
-            gateway::infer(
-                req,
-                env,
-                ctx,
-                &user.account_id,
-                &origin,
-                crate::catalog::OPENAI,
-            )
-            .await
-        }
-        (Method::Post, "/v1/messages") => {
-            gateway::infer(
-                req,
-                env,
-                ctx,
-                &user.account_id,
-                &origin,
-                crate::catalog::MESSAGES,
-            )
-            .await
-        }
         (Method::Get, "/api/auth/status") => json(json!({
             "accountId":user.account_id,"deviceId":user.device_id,"expiresAt":user.expires_at
         })),

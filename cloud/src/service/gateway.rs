@@ -1,15 +1,16 @@
 //! Account-scoped inference. An operator names the upstream and its secret
 //! binding. User input never supplies a destination or upstream credentials.
 use super::{
-    db::{ms, one, run},
+    db::{ms, run, stmt},
     http::*,
 };
 use crate::{
-    catalog::{self, MESSAGES, Meter, Model, OPENAI},
+    catalog::{self, Meter, Model},
     domain::{digest, loopback, nonce},
 };
 use futures::StreamExt;
 use kiana_json::js_object::stringify;
+use kiana_protocol::hosted::{GEMINI, MESSAGES, Route};
 use serde_json::{Value, json};
 use url::Url;
 use worker::{
@@ -87,13 +88,29 @@ pub(super) fn list(req: &Request, env: &Env, origin: &str, provider: &str) -> Ap
 
 pub(super) async fn usage(db: &D1Database, env: &Env, account: &str) -> Api {
     let start = now() / DAY * DAY;
-    let totals:Value=one(db,
-        "SELECT count(*) AS requests,coalesce(sum(status=200),0) AS succeeded,
+    // Derive totals and per-protocol rows from the same snapshot while
+    // streaming requests may still be settling in another isolate.
+    let rows=stmt(db,
+        "SELECT api,count(*) AS requests,coalesce(sum(status=200),0) AS succeeded,
          coalesce(sum(input_tokens),0) AS inputTokens,coalesce(sum(output_tokens),0) AS outputTokens,
          coalesce(sum(status=200 AND input_tokens IS NULL),0) AS unmetered
-         FROM model_requests WHERE account_id=? AND started_ms>=?",
-        &[account.into(),ms(start)]).await?.ok_or(UNAVAILABLE)?;
-    json(json!({"limit":limit(env)?,"resetAt":start+DAY,"today":totals}))
+         FROM model_requests WHERE account_id=? AND started_ms>=? GROUP BY api ORDER BY api",
+        &[account.into(),ms(start)])?.all().await?.results::<Value>()?;
+    let mut today = json!({});
+    for field in [
+        "requests",
+        "succeeded",
+        "inputTokens",
+        "outputTokens",
+        "unmetered",
+    ] {
+        today[field] = json!(
+            rows.iter()
+                .filter_map(|row| row[field].as_u64())
+                .sum::<u64>()
+        );
+    }
+    json(json!({"limit":limit(env)?,"resetAt":start+DAY,"today":today,"byProtocol":rows}))
 }
 
 async fn reserve(db: &D1Database, env: &Env, account: &str, model: &Model) -> Api<String> {
@@ -102,9 +119,9 @@ async fn reserve(db: &D1Database, env: &Env, account: &str, model: &Model) -> Ap
     // An atomic conditional insert serializes concurrent requests in D1.
     // A disconnected client still consumes a request once it is admitted.
     let changed=run(db,
-        "INSERT INTO model_requests(id,account_id,model,started_ms)
-        SELECT ?,?,?,? WHERE (SELECT count(*) FROM model_requests WHERE account_id=? AND started_ms>=?) < ?",
-        &[id.clone().into(),account.into(),model.id.as_str().into(),ms(ts),
+        "INSERT INTO model_requests(id,account_id,model,api,started_ms)
+        SELECT ?,?,?,?,? WHERE (SELECT count(*) FROM model_requests WHERE account_id=? AND started_ms>=?) < ?",
+        &[id.clone().into(),account.into(),model.id.as_str().into(),model.api.as_str().into(),ms(ts),
           account.into(),ms(ts/DAY*DAY),limit(env)?.into()]).await?;
     if changed == 1 {
         Ok(id)
@@ -113,56 +130,20 @@ async fn reserve(db: &D1Database, env: &Env, account: &str, model: &Model) -> Ap
     }
 }
 
-fn prepare(env: &Env, origin: &str, model: &Model, mut payload: Value) -> Api<Request> {
-    if payload
-        .get("messages")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty)
-        || (payload.get("max_completion_tokens").is_some()
-            && (model.api == MESSAGES || payload.get("max_tokens").is_some()))
-        || payload.get("n").is_some_and(|n| n.as_u64() != Some(1))
-        || payload.get("stream").is_some_and(|s| !s.is_boolean())
-    {
-        return Err(INVALID);
-    }
-    // Bound completion length independently of whether the upstream happens
-    // to enforce its advertised limit. Never forward extension routing options.
-    for key in ["max_tokens", "max_completion_tokens"] {
-        if payload.get(key).is_some_and(|n| {
-            n.as_u64()
-                .is_none_or(|n| n == 0 || n > u64::from(model.max_tokens))
-        }) {
-            return Err(INVALID);
-        }
-    }
-    if payload.get("max_tokens").is_none() && payload.get("max_completion_tokens").is_none() {
-        payload["max_tokens"] = json!(model.max_tokens);
-    }
-    let data = payload.as_object_mut().ok_or(INVALID)?;
-    for key in [
-        "api_key",
-        "api_base",
-        "base_url",
-        "headers",
-        "extra_headers",
-        "provider",
-        "webhook",
-        "fallbacks",
-        "store",
-        "metadata",
-        "user",
-    ] {
-        data.remove(key);
-    }
-    let stream = payload["stream"] == true;
-    if stream && model.api == OPENAI {
-        payload["stream_options"] = json!({"include_usage":true})
-    }
+fn prepare(
+    env: &Env,
+    origin: &str,
+    model: &Model,
+    route: Route<'_>,
+    payload: Value,
+) -> Api<(Request, bool)> {
+    let prepared = model.prepare(route, payload).ok_or(INVALID)?;
+    let stream = prepared.stream;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_redirect(RequestRedirect::Manual)
-        .with_body(Some(stringify(&payload).into()));
-    let mut upstream = Request::new_with_init(&model.endpoint, &init)?;
+        .with_body(Some(stringify(&prepared.payload).into()));
+    let mut upstream = Request::new_with_init(&prepared.endpoint, &init)?;
     let secret = env
         .secret(&model.secret)
         .ok()
@@ -189,10 +170,12 @@ fn prepare(env: &Env, origin: &str, model: &Model, mut payload: Value) -> Api<Re
     if model.api == MESSAGES {
         headers.set("x-api-key", &secret)?;
         headers.set("anthropic-version", "2023-06-01")?;
+    } else if model.api == GEMINI {
+        headers.set("x-goog-api-key", &secret)?;
     } else {
         headers.set("Authorization", &format!("Bearer {secret}"))?;
     }
-    Ok(upstream)
+    Ok((upstream, stream))
 }
 
 async fn account_response(
@@ -237,16 +220,18 @@ pub(super) async fn infer(
     ctx: &Context,
     account: &str,
     origin: &str,
-    api: &str,
+    route: Route<'_>,
 ) -> Api {
     let payload: Value = body(req, 4 * 1024 * 1024).await?;
-    let requested = payload["model"].as_str().ok_or(INVALID)?;
+    let requested = route
+        .model
+        .or_else(|| payload["model"].as_str())
+        .ok_or(INVALID)?;
     let model = models(env, origin)?
         .into_iter()
-        .find(|m| m.id == requested && m.api == api)
+        .find(|m| m.id == requested && m.api == route.api)
         .ok_or(Fault(400, "model_unavailable"))?;
-    let stream = payload["stream"] == true;
-    let upstream = prepare(env, origin, &model, payload)?;
+    let (upstream, stream) = prepare(env, origin, &model, route, payload)?;
     let db = env.d1("DB")?;
     let id = reserve(&db, env, account, &model).await?;
     let result = Fetch::Request(upstream).send().await;

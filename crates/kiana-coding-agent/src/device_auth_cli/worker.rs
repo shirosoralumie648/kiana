@@ -182,7 +182,7 @@ async fn device_command(args: &[String], temporary: bool) -> Result<String, Stri
                 return Ok(stringify(&usage));
             }
             let day = &usage["today"];
-            Ok(format!(
+            let mut text = format!(
                 "Kiana 今日用量（UTC）  已用 {} / {} 次   成功 {} 次   输入 {} token   输出 {} token   缺用量 {} 次",
                 day["requests"],
                 usage["limit"],
@@ -190,7 +190,29 @@ async fn device_command(args: &[String], temporary: bool) -> Result<String, Stri
                 day["inputTokens"],
                 day["outputTokens"],
                 day["unmetered"]
-            ))
+            );
+            // Older account servers only provide the total. Never interpolate
+            // a remote label directly into the user's terminal.
+            for row in usage["byProtocol"].as_array().into_iter().flatten() {
+                use kiana_protocol::hosted::{GEMINI, MESSAGES, OPENAI, RESPONSES};
+                let name = match row["api"].as_str() {
+                    Some(OPENAI) => "Chat Completions",
+                    Some(MESSAGES) => "Messages",
+                    Some(RESPONSES) => "Responses",
+                    Some(GEMINI) => "Gemini",
+                    Some("legacy") => "升级前记录",
+                    _ => continue,
+                };
+                let count = |key: &str| row[key].as_u64().unwrap_or_default();
+                text.push_str(&format!(
+                    "\n  {name}   {} 次   成功 {} 次   输入 {} token   输出 {} token",
+                    count("requests"),
+                    count("succeeded"),
+                    count("inputTokens"),
+                    count("outputTokens")
+                ));
+            }
+            Ok(text)
         }
         ["revoke", id] => {
             device.revoke(id).await?;

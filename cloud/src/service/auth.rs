@@ -30,11 +30,16 @@ impl Principal {
     }
 }
 
-pub async fn identify(req: &Request, db: &D1Database, origin: &str) -> Api<Principal> {
-    let key = if req.method() == Method::Post && req.path() == "/v1/messages" {
-        req.headers().get("x-api-key")?
-    } else {
-        None
+pub async fn identify(
+    req: &Request,
+    db: &D1Database,
+    origin: &str,
+    inference: Option<&str>,
+) -> Api<Principal> {
+    let key = match inference {
+        Some(kiana_protocol::hosted::MESSAGES) => req.headers().get("x-api-key")?,
+        Some(kiana_protocol::hosted::GEMINI) => req.headers().get("x-goog-api-key")?,
+        _ => None,
     };
     let auth = req.headers().get("Authorization")?;
     let token = match (auth.as_deref(), key.as_deref()) {

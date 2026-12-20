@@ -121,3 +121,70 @@ fn fetch_flows_through_simple_stream_options_base() {
     assert!(Arc::ptr_eq(&custom, base.fetch.as_ref().expect("fetch")));
     assert_eq!(base.api_key.as_deref(), Some("key"));
 }
+
+/// A pinned account connection is selected at provider registration. A
+/// request may neither opt a direct adapter into it nor replace it later.
+#[tokio::test]
+async fn gemini_distinguishes_request_fetch_from_provider_transport() {
+    use kiana_ai::api::google_generative_ai::{
+        google_generative_ai_api, google_generative_ai_with_transport,
+    };
+    use kiana_ai::types::AssistantMessageEvent;
+    let mut m = model();
+    m.api = "google-generative-ai".into();
+    let options = || StreamOptions {
+        api_key: Some("marker".into()),
+        fetch: Some(Arc::new(RecordingClient)),
+        max_retries: Some(0),
+        ..Default::default()
+    };
+    let direct = google_generative_ai_api();
+    let stream = direct.stream(&m, &context(), options());
+    let Some(AssistantMessageEvent::Error { error, .. }) = stream.recv().await else {
+        panic!("direct Gemini must reject per-request fetch");
+    };
+    assert!(
+        error
+            .error_message
+            .unwrap()
+            .contains("Custom fetch is not supported")
+    );
+
+    struct Pinned;
+    impl HttpClient for Pinned {
+        fn execute<'a>(
+            &'a self,
+            request: HttpRequest,
+            _: Option<&'a tokio_util::sync::CancellationToken>,
+        ) -> kiana_ai::http::BoxFuture<'a, Result<HttpResponse, HttpError>> {
+            assert!(
+                request
+                    .url
+                    .ends_with("/models/test-model:streamGenerateContent?alt=sse")
+            );
+            Box::pin(async { Err(HttpError::new("pinned transport was selected")) })
+        }
+    }
+    let hosted = google_generative_ai_with_transport(Arc::new(Pinned));
+    for stream in [
+        hosted.stream(&m, &context(), options()),
+        hosted.stream_simple(
+            &m,
+            &context(),
+            SimpleStreamOptions {
+                base: options(),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let Some(AssistantMessageEvent::Error { error, .. }) = stream.recv().await else {
+            panic!("pinned transport must be called");
+        };
+        assert!(
+            error
+                .error_message
+                .unwrap()
+                .contains("pinned transport was selected")
+        );
+    }
+}

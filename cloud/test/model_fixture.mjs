@@ -11,7 +11,8 @@ export async function setup(t,limit=5) {
     for await(const part of req)chunks.push(part);
     const body=JSON.parse(Buffer.concat(chunks));
     calls.push({headers:req.headers,url:req.url,body});
-    const text=JSON.stringify(body.messages);
+    const text=JSON.stringify(body.messages??body.input??body.contents);
+    const stream=body.stream||req.url.endsWith(':streamGenerateContent?alt=sse');
     if(text.includes('FAIL_KEY')){
       res.writeHead(401,{'content-type':'application/json'});
       return res.end('{"error":"operator-key-do-not-copy"}');
@@ -20,8 +21,11 @@ export async function setup(t,limit=5) {
       res.writeHead(307,{location:chat});
       return res.end();
     }
-    res.writeHead(200,{'content-type':body.stream?'text/event-stream':'application/json',
+    res.writeHead(200,{'content-type':stream?'text/event-stream':'application/json',
       'set-cookie':'upstream-secret=true','x-proxy-key':'operator-key-do-not-copy'});
+    const event=(item,type='')=>res.write((type?'event: '+type+'\n':'')+'data: '+JSON.stringify(item)+'\n\n');
+    if(req.url==='/v1/responses')return responses(res,body,event);
+    if(req.url.startsWith('/v1beta/models/actual-gemini:'))return gemini(res,stream,event);
     const usage={prompt_tokens:17, completion_tokens:4, total_tokens:21};
     if(!body.stream){
       if(text.includes("personal PM")){
@@ -44,7 +48,6 @@ export async function setup(t,limit=5) {
         content:[{type:'text',text:'hello'}],usage:{input_tokens:7,output_tokens:3}}));
       return res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'hello'}}],usage}));
     }
-    const event=(item,type='')=>res.write((type?'event: '+type+'\n':'')+'data: '+JSON.stringify(item)+'\n\n');
     if(req.url===messages){
       const emit=(type,rest)=>event({type,...rest},type);
       emit('message_start',{message:{id:'msg_1',model:body.model,type:'message',role:'assistant',
@@ -76,8 +79,43 @@ export async function setup(t,limit=5) {
   const common={contextWindow:98304,maxTokens:4096,secret:'MODEL_KEY_TEST',cost:{input:1.2,output:3.5}};
   const models=[{...common,id:'sky-chat',name:'Sky Chat',api:'openai-completions',endpoint:origin+chat,
     thinkingLevelMap:{off:null,low:'low',medium:'medium',high:'high'}},
-    {...common,id:'sky-msg',name:'Sky Messages',api:'anthropic-messages',endpoint:origin+messages}];
+    {...common,id:'sky-msg',name:'Sky Messages',api:'anthropic-messages',endpoint:origin+messages},
+    {...common,id:'sky-responses',name:'Sky Responses',api:'openai-responses',endpoint:origin+'/v1/responses'},
+    {...common,id:'sky-gemini',name:'Sky Gemini',api:'google-generative-ai',
+      endpoint:origin+'/v1beta/models/actual-gemini:generateContent'}];
   const f=await startCloud(t,{MODEL_KEY_TEST:'operator-key-do-not-copy',
      MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models)});
   return {...f,calls,tools,upstream:origin};
+}
+
+// Actual provider wire shapes. Keep the endpoint model different from the
+// published Gemini alias to catch accidental interpolation of a client ID.
+function responses(res,body,event) {
+  const text='Kiana Responses 成功';
+  const part={type:'output_text',text,annotations:[]};
+  const item={type:'message',role:'assistant',id:'msg_fixture',content:[part],status:'completed'};
+  const usage={input_tokens:11,output_tokens:5,total_tokens:16,output_tokens_details:{reasoning_tokens:1}};
+  const response={id:'resp_fixture',object:'response',model:body.model,created_at:1700000000,
+    status:'completed',output:[item],usage};
+  if(!body.stream)return res.end(JSON.stringify(response));
+  let sequence=0;
+  const emit=(type,extra)=>event({type,sequence_number:sequence++,...extra},type);
+  emit('response.created',{response:{...response,output:[],status:'in_progress',usage:null}});
+  emit('response.output_item.added',{output_index:0,item:{...item,content:[],status:'in_progress'}});
+  const place={item_id:item.id,output_index:0,content_index:0};
+  emit('response.content_part.added',{...place,part:{...part,text:''}});
+  emit('response.output_text.delta',{...place,delta:text});
+  emit('response.output_text.done',{...place,text});
+  emit('response.content_part.done',{...place,part});
+  emit('response.output_item.done',{output_index:0,item});
+  emit('response.completed',{response});
+  return res.end();
+}
+
+function gemini(res,stream,event) {
+  const reply={candidates:[{index:0,content:{role:'model',parts:[{text:'Kiana Gemini 成功'}]},finishReason:'STOP'}],
+    usageMetadata:{promptTokenCount:9,candidatesTokenCount:3,thoughtsTokenCount:2,totalTokenCount:14}};
+  if(!stream)return res.end(JSON.stringify(reply));
+  event(reply);
+  return res.end();
 }

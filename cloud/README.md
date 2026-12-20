@@ -69,13 +69,16 @@ node scripts/vapid.mjs | npx wrangler secret put PM_VAPID_JWK
 ]
 ```
 
-- `endpoint` 是完整的 POST 地址。生产环境只接受 HTTPS。开发时，本机 Worker 也接受回环 HTTP 测试地址。接口可选 `openai-completions` 或 `anthropic-messages`。客户端分别请求 `/v1/chat/completions`、`/v1/messages`。模型 ID 原样传给后端，不跨协议翻译。
+- `endpoint` 是运营方配置的完整 POST 地址。生产环境只接受 HTTPS。开发时，本机 Worker 也接受回环 HTTP 测试地址。一个公开 ID 只绑定一个协议，网关保留该协议的请求与响应格式。
+- Chat Completions、Messages、Responses 分别设为 `openai-completions`、`anthropic-messages`、`openai-responses`。请求体里的模型 ID 原样传给后端。Responses 会强制 `store: false`，不接受后台任务、外部会话引用或需要访问共享供应商资源的工具。
+- Gemini 设为 `google-generative-ai`，例如 `endpoint` 填 `https://generativelanguage.googleapis.com/v1beta/models/UPSTREAM_ID:generateContent`。公开 ID 和上游 ID 只能包含 ASCII 字母、数字、点、短横线和下划线，不能是单独的 `.` 或 `..`。网关根据请求选择同步方法或 `:streamGenerateContent?alt=sse`，用 `x-goog-api-key` 向上游认证。客户端无需知道上游 ID。调用路径和字段见[托管模型说明](../docs/wiki/user/models-and-providers.md#使用账号中的托管模型)。
+- 升级已有服务时先应用包含 `0006_model_protocol.sql` 在内的全部迁移。历史记录标为 `legacy`，调整目录不会改变已发生请求的协议归属。
 - 密钥变量名必须以 `MODEL_KEY_` 开头。用 `npx wrangler secret put MODEL_KEY_CHAT` 保存，开发时可写入忽略提交的 `.dev.vars`。客户端的凭据只用于账号鉴权。网关自行构造上游认证头，拒绝重定向。
 - `cost` 为每百万 token 美元参考价，可补充 `cacheRead`、`cacheWrite`。支持图片时设 `images` 为 true。公开的 `GET /api/models/providers/kiana` 包含 ID、显示名和这些元数据，支持 ETag。后端地址、密钥绑定名和密钥不在此目录内。
-- `MODEL_REQUESTS_PER_DAY` 为每个账号允许的每日请求数，默认 100，可设 0 暂停服务。D1 采用条件写入，开始转发即计入请求次数，失败或断开仍计一次。每日按 UTC 重置。D1 记录账号、模型、时间、状态和上游返回的 token 数，不存储请求或回答正文。正常使用期间清理超过 31 天的用量记录。
-- 登录后访问 `/usage` 或调用 `GET /api/usage`。接口返回总次数、成功次数、token 和上游未报告用量的次数。限额按请求数量计算。建议同时设置供应商侧预算。
+- `MODEL_REQUESTS_PER_DAY` 为每个账号允许的每日请求数，默认 100，可设 0 暂停服务。D1 采用条件写入，开始转发即计入请求次数，失败或断开仍计一次。每日按 UTC 重置。D1 记录账号、模型、接口、时间、状态和上游返回的 token 数，不存储请求或回答正文。正常使用期间清理超过 31 天的用量记录。
+- 登录后访问 `/usage` 或调用 `GET /api/usage`。接口返回 `today` 总计和 `byProtocol` 分组，包括请求次数、成功次数、token 和上游未报告用量的次数。限额按请求数量计算。建议同时设置供应商侧预算。
 
-网关处理流式用量时读取 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/) 的 usage 和 [Anthropic Messages](https://platform.claude.com/docs/en/build-with-claude/streaming) 的累计用量事件。使用 [Workers 的 waitUntil](https://developers.cloudflare.com/workers/runtime-apis/context/) 结算，不等待结算完成就可以显示回答。
+网关处理流式用量时读取 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/) 的 usage 和 [Anthropic Messages](https://platform.claude.com/docs/en/build-with-claude/streaming) 的累计用量事件。[OpenAI Responses](https://developers.openai.com/api/reference/python/resources/responses/methods/create) 从完成事件的 `response.usage` 取值，[Gemini](https://aistudio.google.com/api-reference/generate-content) 从 `usageMetadata` 读取输入、候选输出和思考用量。使用 [Workers 的 waitUntil](https://developers.cloudflare.com/workers/runtime-apis/context/) 结算，不等待结算完成就可以显示回答。
 
 ## 加密备份
 

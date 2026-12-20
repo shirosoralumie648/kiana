@@ -88,7 +88,7 @@ async fn infer(
         ctx,
         &user.account_id,
         origin,
-        crate::catalog::OPENAI,
+        kiana_protocol::hosted::route("/v1/chat/completions").ok_or(INVALID)?,
     )
     .await?;
     let result = response.json().await?;

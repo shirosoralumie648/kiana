@@ -31,6 +31,7 @@ pub mod control;
 mod control_schema;
 pub mod error;
 pub mod event;
+pub mod hosted;
 pub mod jsonl;
 pub mod mesh_sync;
 pub mod permission;

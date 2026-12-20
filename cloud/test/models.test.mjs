@@ -30,7 +30,7 @@ test('catalog, per-account atomic allowance, streamed accounting and upstream is
   const etag=catalog.headers.get('etag');
   assert.ok(etag);
   const rows=(await catalog.json()).models;
-  assert.equal(rows.length,2);
+  assert.equal(rows.length,4);
   assert.equal(rows[0].contextWindow,98304);
   assert.equal(rows[0].baseUrl,f.origin+'/v1');
   assert.equal(rows[1].baseUrl,f.origin);

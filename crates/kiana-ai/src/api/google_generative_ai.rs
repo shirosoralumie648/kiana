@@ -37,7 +37,7 @@
 //! - TS 用 `try/catch` 包住整个异步体；Rust 用 `run_stream` 的 `Result` + 外层统一
 //!   生成错误事件，错误文案与 TS 相同。
 //! - TS 允许显式传 `globalThis.fetch`（与默认实现同一对象时放行）；Rust 的 `fetch`
-//!   是 `Option<Arc<dyn HttpClient>>`，无法做身份比较，任何 `Some` 都判为自定义实现。
+//!   是 `Option<Arc<dyn HttpClient>>`，直连时拒绝外部注入。账号提供方可在注册时固定传输。
 //! - `stream_simple` 的“缺 API key 同步抛错”在 Rust 用 `Result<_, AiError>` 表达；
 //!   [`google_generative_ai_api`] 再把它映射成流上的 error 事件。
 //!
@@ -65,6 +65,7 @@ use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
+use crate::http::HttpClient;
 use crate::models::ProviderStreams;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, AssistantRole, ErrorReason, Model,
@@ -135,6 +136,15 @@ pub fn stream(
     context: &TranscriptContext,
     options: GoogleOptions,
 ) -> AssistantMessageEventStream {
+    stream_with_transport(model, context, options, None)
+}
+
+fn stream_with_transport(
+    model: &Model,
+    context: &TranscriptContext,
+    options: GoogleOptions,
+    pinned: Option<Arc<dyn HttpClient>>,
+) -> AssistantMessageEventStream {
     let event_stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -142,7 +152,16 @@ pub fn stream(
     spawn_forward(async move {
         let signal = options.base.signal.clone();
         let mut output = create_output(&model);
-        match run_stream(&model, &context, options, &stream_for_task, &mut output).await {
+        match run_stream(
+            &model,
+            &context,
+            options,
+            pinned,
+            &stream_for_task,
+            &mut output,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(error) => {
                 output.stop_reason = if signal.as_ref().is_some_and(|s| s.is_cancelled()) {
@@ -188,13 +207,16 @@ fn create_output(model: &Model) -> AssistantMessage {
 async fn run_stream(
     model: &Model,
     context: &TranscriptContext,
-    options: GoogleOptions,
+    mut options: GoogleOptions,
+    pinned: Option<Arc<dyn HttpClient>>,
     event_stream: &AssistantMessageEventStream,
     output: &mut AssistantMessage,
 ) -> Result<(), GoogleFailure> {
-    // 阶段 1：预检。Rust 的 `fetch` 没有 `globalThis.fetch` 可供身份比较，任何 Some 都
-    // 按自定义实现拒绝；TS 只在 fetch 不是全局实现时抛错。
-    if options.base.upstream_gateway.is_none() && options.base.fetch.is_some() {
+    // 注册时固定的传输必须覆盖请求级路由和 fetch。直连仍不接受自定义 fetch。
+    if let Some(transport) = pinned {
+        options.base.upstream_gateway = None;
+        options.base.fetch = Some(transport);
+    } else if options.base.upstream_gateway.is_none() && options.base.fetch.is_some() {
         return Err(GoogleFailure::new(
             "Custom fetch is not supported by the Google Generative AI adapter",
         ));
@@ -312,6 +334,14 @@ pub fn stream_simple(
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
+    simple_options(model, context, options).map(|options| stream(model, context, options))
+}
+
+fn simple_options(
+    model: &Model,
+    context: &TranscriptContext,
+    options: SimpleStreamOptions,
+) -> Result<GoogleOptions, AiError> {
     let api_key = request_api_key(model, &options.base)
         .map_err(|message| AiError::new(AiErrorKind::Auth, message))?;
     let base = build_base_options(model, context, Some(&options), api_key);
@@ -321,15 +351,11 @@ pub fn stream_simple(
     });
 
     let thinking = build_simple_google_thinking(model, context, &options)?;
-    Ok(stream(
-        model,
-        context,
-        GoogleOptions {
-            base,
-            tool_choice,
-            thinking: Some(thinking),
-        },
-    ))
+    Ok(GoogleOptions {
+        base,
+        tool_choice,
+        thinking: Some(thinking),
+    })
 }
 
 fn now_unix_ms() -> i64 {
@@ -348,10 +374,21 @@ fn now_unix_ms() -> i64 {
 /// - `stream_simple`：同步 `Err`（缺 key、思考等级映射失败）没有 `Result` 通道可返回，
 ///   用 [`lazy_stream_error`] 映射成流上的 `error` 事件。
 pub fn google_generative_ai_api() -> Arc<dyn ProviderStreams> {
-    Arc::new(GoogleGenerativeAiProvider)
+    Arc::new(GoogleGenerativeAiProvider { pinned: None })
 }
 
-struct GoogleGenerativeAiProvider;
+/// 为托管渠道固定传输。传输层负责验证目标并附加账号凭据，调用方只能提供占位密钥。
+pub fn google_generative_ai_with_transport(
+    transport: Arc<dyn HttpClient>,
+) -> Arc<dyn ProviderStreams> {
+    Arc::new(GoogleGenerativeAiProvider {
+        pinned: Some(transport),
+    })
+}
+
+struct GoogleGenerativeAiProvider {
+    pinned: Option<Arc<dyn HttpClient>>,
+}
 
 impl ProviderStreams for GoogleGenerativeAiProvider {
     fn stream(
@@ -360,7 +397,12 @@ impl ProviderStreams for GoogleGenerativeAiProvider {
         context: &TranscriptContext,
         options: StreamOptions,
     ) -> AssistantMessageEventStream {
-        stream(model, context, google_options_from_stream_options(options))
+        stream_with_transport(
+            model,
+            context,
+            google_options_from_stream_options(options),
+            self.pinned.clone(),
+        )
     }
 
     fn stream_simple(
@@ -369,8 +411,8 @@ impl ProviderStreams for GoogleGenerativeAiProvider {
         context: &TranscriptContext,
         options: SimpleStreamOptions,
     ) -> AssistantMessageEventStream {
-        match stream_simple(model, context, options) {
-            Ok(stream) => stream,
+        match simple_options(model, context, options) {
+            Ok(opts) => stream_with_transport(model, context, opts, self.pinned.clone()),
             Err(error) => lazy_stream_error(model, error),
         }
     }

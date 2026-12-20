@@ -260,14 +260,10 @@ pub fn has_device_session() -> bool {
 
 pub fn is_hosted_model(model: &kiana_ai::Model) -> bool {
     model.provider == CLOUD_PROVIDER
-        && load_device_session()
-            .ok()
-            .flatten()
-            .is_some_and(|s| match model.api.as_str() {
-                "openai-completions" => s.gateway_url() == model.base_url,
-                "anthropic-messages" => s.origin == model.base_url,
-                _ => false,
-            })
+        && load_device_session().ok().flatten().is_some_and(|s| {
+            kiana_protocol::hosted::base_url(&s.origin, &model.api)
+                .is_some_and(|url| url == model.base_url)
+        })
 }
 
 pub fn forget_device_session() -> Result<(), String> {

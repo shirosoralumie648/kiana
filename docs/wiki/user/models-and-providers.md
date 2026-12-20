@@ -40,9 +40,20 @@ kiana devices usage --json
 
 进入对话后，`/model info` 可核对接口、上下文、最大输出和推理强度。`/model refresh kiana` 会带着缓存校验信息重新请求目录。退出账号后，重新打开终端时托管渠道会隐藏。自有渠道仍可单独配置和使用。
 
+每个托管模型使用远端目录里声明的一个协议。选定模型后，终端自动用对应的接口发送请求。供应商的密钥和服务地址只保存在账号服务端。
+
+| 目录中的协议 | 网关路径 | 输出上限字段 |
+| --- | --- | --- |
+| `openai-completions` | `/v1/chat/completions` | `max_tokens` 或 `max_completion_tokens` |
+| `anthropic-messages` | `/v1/messages` | `max_tokens` |
+| `openai-responses` | `/v1/responses` | `max_output_tokens` |
+| `google-generative-ai` | `/v1beta/models/{模型}:generateContent`，流式使用 `:streamGenerateContent?alt=sse` | `generationConfig.maxOutputTokens` |
+
+四个接口均支持普通回复和流式回复。未指定输出上限时采用目录里的最大输出，超过上限会在转交前被拒绝。Responses 可请求模型支持的推理摘要，网关强制关闭服务端会话存储，续聊时由客户端携带历史。Gemini 的输出统计包含供应商报告的思考 token。
+
 **选择托管模型会把本轮请求交给账号服务和它配置的模型供应商。** 请求里可能包含对话历史、代码片段、工具调用和结果。使用前请确认你信任这个服务。登录只提供选择权，已有的默认模型不会因此自动改成托管模型。
 
-用量按账号汇总，所有设备共享每日请求限额。账号服务的 `/usage` 页面和终端显示相同的成功次数、输入和输出 token 数。上游没有返回用量时，记录该次数并标出缺失数据。遇到额度已用完的提示，可用 `/model` 切换到自有渠道。限额按 UTC 零点重置。
+用量按账号汇总，所有设备共享每日请求限额。账号服务的 `/usage` 页面和终端显示相同的成功次数、输入和输出 token 数。在该页面或 `kiana devices usage` 可查看每种接口的明细，JSON 输出放在 `byProtocol`。上游没有返回用量时，记录该次数并标出缺失数据。遇到额度已用完的提示，可用 `/model` 切换到自有渠道。限额按 UTC 零点重置。
 
 ### 账号目录与模型详情
 

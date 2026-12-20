@@ -7,7 +7,11 @@ use super::remote_catalog::with_remote_catalog;
 use crate::cloud::{CLOUD_PROVIDER, DeviceSession, load_device_session};
 use async_trait::async_trait;
 use kiana_ai::{
-    api::{anthropic_messages::anthropic_messages_api, openai_completions::openai_completions_api},
+    api::{
+        anthropic_messages::anthropic_messages_api,
+        google_generative_ai::google_generative_ai_with_transport,
+        openai_completions::openai_completions_api, openai_responses::openai_responses_api,
+    },
     auth::types::{
         ApiKeyAuth, ApiKeyAuthInput, AuthCheck, AuthError, AuthResult, AuthType, ModelAuth,
         ProviderAuth,
@@ -22,6 +26,7 @@ use kiana_ai::{
     },
     types::{Model, SimpleStreamOptions, StreamOptions, TranscriptContext},
 };
+use kiana_protocol::hosted::{self, GEMINI, MESSAGES, OPENAI, RESPONSES};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -59,14 +64,10 @@ pub(super) fn current_catalog(
     let Some(origin) = origin else {
         return false;
     };
-    let gateway = format!("{origin}/v1");
     models.iter().map(|m| m.model()).all(|m| {
         m.provider == CLOUD_PROVIDER
-            && match m.api.as_str() {
-                "openai-completions" => m.base_url == gateway,
-                "anthropic-messages" => m.base_url == origin,
-                _ => false,
-            }
+            && hosted::base_url(origin, &m.api).is_some_and(|url| url == m.base_url)
+            && (m.api != GEMINI || hosted::valid_gemini_id(&m.id))
     })
 }
 
@@ -125,12 +126,7 @@ impl HttpClient for Device {
                 .session()
                 .ok_or_else(|| HttpError::new("设备登录已变更，请重新打开 Kiana。"))?;
             let target = request.url.strip_prefix(&self.origin).unwrap_or("");
-            if request.method != "POST"
-                || !matches!(
-                    target,
-                    "/v1/chat/completions" | "/v1/messages" | "/v1/messages?beta=true"
-                )
-            {
+            if request.method != "POST" || hosted::route(target).is_none() {
                 return Err(HttpError::new("已阻止向非账号网关发送请求。"));
             }
             request.headers.retain(|(k, _)| {
@@ -192,8 +188,10 @@ pub(super) fn provider() -> Option<Arc<dyn Provider>> {
         id: session.device_id.clone(),
     });
     let adapters = [
-        ("openai-completions", openai_completions_api()),
-        ("anthropic-messages", anthropic_messages_api()),
+        (OPENAI, openai_completions_api()),
+        (MESSAGES, anthropic_messages_api()),
+        (RESPONSES, openai_responses_api()),
+        (GEMINI, google_generative_ai_with_transport(device.clone())),
     ]
     .into_iter()
     .map(|(key, adapter)| {

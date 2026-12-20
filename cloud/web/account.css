@@ -23,4 +23,6 @@ input { font: 1.22rem/1.5 ui-monospace,monospace; letter-spacing: .05em; }
 .usage-sheet progress { display: block; width: 100%; accent-color: #10645c; }
 .usage-sheet dl div { display: flex; justify-content: space-between; padding: .65rem 0; border-bottom: 1px solid #dce6e3; }
 .usage-sheet dd { font-weight: 650; font-variant-numeric: tabular-nums; }
+.usage-sheet #protocols div { flex-direction: column; gap: .25rem; }
+.usage-sheet #protocols dd { margin: 0; color: #365c59; font-size: .9rem; font-weight: 500; }
 .usage-sheet #login { margin-bottom: 1rem; }

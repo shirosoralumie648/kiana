@@ -1,13 +1,12 @@
 //! Deployment-supplied metadata and routing. Endpoints, secret binding names
 //! and upstream credentials are never part of the published representation.
+mod payload;
 use crate::domain::{loopback, safe_label};
+use kiana_protocol::hosted::{self, GEMINI, MESSAGES, OPENAI, RESPONSES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
-
-pub const OPENAI: &str = "openai-completions";
-pub const MESSAGES: &str = "anthropic-messages";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -62,7 +61,15 @@ impl Model {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
             && safe_label(&self.name, 120)
-            && matches!(self.api.as_str(), OPENAI | MESSAGES)
+            && matches!(self.api.as_str(), OPENAI | MESSAGES | RESPONSES | GEMINI)
+            && (self.api != GEMINI
+                || (hosted::valid_gemini_id(&self.id)
+                    && self.endpoint.ends_with(":generateContent")
+                    && url
+                        .path()
+                        .rsplit_once("/models/")
+                        .and_then(|(_, tail)| tail.strip_suffix(":generateContent"))
+                        .is_some_and(hosted::valid_gemini_id)))
             && self.max_tokens > 0
             && self.max_tokens < self.context_window
             && self.thinking_level_map.iter().all(|(level, v)| {
@@ -82,11 +89,7 @@ impl Model {
     }
 
     pub fn catalog_entry(&self, origin: &str) -> Value {
-        let base = if self.api == MESSAGES {
-            origin.to_owned()
-        } else {
-            format!("{origin}/v1")
-        };
+        let base = hosted::base_url(origin, &self.api);
         let mut row = json!({
             "type":"chat","provider":"kiana","id":self.id,"name":self.name,"api":self.api,
             "baseUrl":base,"contextWindow":self.context_window,"maxTokens":self.max_tokens,
@@ -129,7 +132,11 @@ impl Meter {
     fn update(&mut self) {
         let line = self.buffer.strip_prefix(b"data:").unwrap_or(&self.buffer);
         if let Ok(value) = serde_json::from_slice::<Value>(line) {
-            let usage = value.get("usage").unwrap_or(&value["message"]["usage"]);
+            let usage = value
+                .get("usage")
+                .or_else(|| value.pointer("/message/usage"))
+                .or_else(|| value.pointer("/response/usage"))
+                .unwrap_or(&value["usageMetadata"]);
             let read = |a: &str, b: &str| {
                 usage
                     .get(a)
@@ -137,11 +144,23 @@ impl Meter {
                     .and_then(Value::as_u64)
                     .and_then(|n| u32::try_from(n).ok())
             };
-            if let Some(n) = read("input_tokens", "prompt_tokens") {
+            if let Some(n) = read("input_tokens", "prompt_tokens")
+                .or_else(|| read("promptTokenCount", "prompt_token_count"))
+            {
                 self.input = self.input.max(n);
                 self.observed = true;
             }
-            if let Some(n) = read("output_tokens", "completion_tokens") {
+            // Gemini reports thinking separately from candidate output. Both
+            // counters are cumulative, including in a replayed final chunk.
+            let candidates = read("candidatesTokenCount", "candidates_token_count");
+            let thoughts = read("thoughtsTokenCount", "thoughts_token_count");
+            if let Some(n) = read("output_tokens", "completion_tokens").or_else(|| {
+                candidates.or(thoughts).map(|_| {
+                    candidates
+                        .unwrap_or_default()
+                        .saturating_add(thoughts.unwrap_or_default())
+                })
+            }) {
                 self.output = self.output.max(n);
                 self.observed = true;
             }
