@@ -6,6 +6,9 @@
 //! 形态差异（见 `src/agent.rs` 模块文档）：`agent.state` 是快照，等价的写入口是 `set_*` /
 //! `push_message`；`pendingToolCalls` 只有值语义；`continue()` 在 Rust 里叫 `continue_()`。
 
+#[path = "agent/startup.rs"]
+mod startup;
+
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

@@ -9,6 +9,11 @@
 //! 取消信号。预算锁只在读取和更新用量等同步操作期间持有。正常结束时等待事件接收器，
 //! 最后发出 `AgentEnd`，底层循环失败则用 `AgentLoopError` 返回给上层运行入口。
 
+mod cross_parameter;
+mod edit_reminder;
+use edit_reminder::EditReminder;
+
+use cross_parameter::CrossParameterFailures;
 use kiana_ai::models::calculate_cost;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, Model, StopReason, ToolResultMessage,
@@ -55,6 +60,7 @@ pub(super) async fn run_loop(
         last_turn: None,
         pending_messages: Vec::new(),
         edit_reminder: EditReminder::default(),
+        cross_parameter_failures: CrossParameterFailures::default(),
         warned_unknown_cost: false,
     };
     run.turns().await?;
@@ -75,6 +81,7 @@ struct Run<'a> {
     last_turn: Option<AgentTurnContext>,
     pending_messages: Vec<AgentMessage>,
     edit_reminder: EditReminder,
+    cross_parameter_failures: CrossParameterFailures,
     warned_unknown_cost: bool,
 }
 
@@ -292,6 +299,13 @@ impl Run<'_> {
             self.emit(AgentEvent::TurnStart).await;
         }
 
+        if prepared_messages
+            .iter()
+            .chain(&self.pending_messages)
+            .any(|message| message.role() == "user")
+        {
+            self.cross_parameter_failures.reset();
+        }
         prepared_messages.append(&mut self.pending_messages);
         self.append_messages(declare_tool_changes(&self.context, &prepared_messages))
             .await;
@@ -356,6 +370,9 @@ impl Run<'_> {
             .as_ref()
             .and_then(|guard| lock(guard).take_reminder())
         {
+            reminders.push(reminder);
+        }
+        if let Some(reminder) = self.cross_parameter_failures.take_reminder() {
             reminders.push(reminder);
         }
         if self.edit_reminder.take() {
@@ -475,6 +492,20 @@ impl Run<'_> {
             }
         }
         let stopped = self.observe_results(calls, &batch.messages, batch.skipped_by_steering_from);
+        if !timed_out
+            && !is_aborted(&self.control.signal)
+            && self
+                .config
+                .loop_guard
+                .as_ref()
+                .is_some_and(|guard| lock(guard).config().enabled)
+        {
+            self.cross_parameter_failures.observe_batch(
+                calls,
+                &batch.messages,
+                batch.skipped_by_steering_from,
+            );
+        }
         if timed_out {
             self.mark_time_capped();
             message.stop_reason = StopReason::TimeCapped;
@@ -553,40 +584,5 @@ impl Run<'_> {
             LoopGuardOutcome::Stop(detection) => Some(detection),
             _ => None,
         }
-    }
-}
-
-#[derive(Default)]
-struct EditReminder {
-    edits: usize,
-    pending: bool,
-}
-
-impl EditReminder {
-    fn observe(&mut self, threshold: Option<usize>, results: &[ToolResultMessage]) {
-        let Some(threshold) = threshold.filter(|limit| *limit > 0) else {
-            return;
-        };
-        for result in results {
-            if result.is_error
-                || !matches!(
-                    result.tool_name.as_str(),
-                    "edit" | "write" | "apply_patch" | "notebook_edit"
-                )
-            {
-                self.edits = 0;
-            } else {
-                self.edits = self.edits.saturating_add(1);
-                self.pending |= self.edits >= threshold;
-            }
-        }
-    }
-
-    fn take(&mut self) -> bool {
-        if std::mem::take(&mut self.pending) {
-            self.edits = 0;
-            return true;
-        }
-        false
     }
 }
