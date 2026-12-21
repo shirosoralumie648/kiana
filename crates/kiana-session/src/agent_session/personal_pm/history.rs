@@ -6,6 +6,9 @@ use kiana_ai::types::AssistantContentBlock;
 use std::collections::{HashMap, HashSet};
 
 const ENTRY: &str = "kiana.pm.desk_turn.v1";
+// Steering may introduce a different topic. Keep a local display index
+// without making the entire exchange eligible for automatic cross-turn recall.
+const STEERED: &str = "kiana.pm.desk_steered.v1";
 // A separate entry type keeps these pairs out of the general browser
 // transcript and the implicit "continue" navigation, including in old clients.
 const PERSONAL_ENTRY: &str = "kiana.pm.personal_turn.v1";
@@ -104,13 +107,25 @@ impl Core {
         let pair = self.with_session(|manager| {
             let user = current(manager, &recall)?;
             let mut answer = None;
+            let mut extra = Vec::new();
             for entry in work_branch_rev(manager) {
                 if entry.id() == user {
-                    return Some((user, answer?));
+                    extra.reverse();
+                    if !extra
+                        .iter()
+                        .map(|(_, text)| *text)
+                        .eq(recall.steering.iter().map(String::as_str))
+                    {
+                        return None;
+                    }
+                    let ids: Vec<_> = extra.into_iter().map(|(id, _)| id).collect();
+                    return Some((user, answer?, ids));
                 }
                 if let SessionEntry::Message(item) = entry {
                     if item.message.role() == "user" {
-                        return None;
+                        answer.as_ref()?;
+                        extra.push((item.id.clone(), user_text(&item.message)?));
+                        continue;
                     }
                     if answer.is_none() {
                         let reply = as_assistant(&item.message)?;
@@ -123,10 +138,15 @@ impl Core {
             }
             None
         });
-        if let Some((user, answer)) = pair {
+        if let Some((user, answer, extra)) = pair {
             let Some((kind, key)) = recall.history_scope() else {
                 self.finish_private_brief(recall, answer);
                 return;
+            };
+            let kind = if kind == ENTRY && !extra.is_empty() {
+                STEERED
+            } else {
+                kind
             };
             // This optional index can be lost without losing either message.
             // Unindexed turns never participate in automatic recall.
@@ -134,7 +154,7 @@ impl Core {
                 .append_work_control(
                     &recall.session,
                     kind,
-                    serde_json::json!({"key":key, "user":user, "answer":answer, "origin":recall.origin.as_ref().unwrap_or(&user)}),
+                    serde_json::json!({"key":key, "user":user, "answer":answer, "origin":recall.origin.as_ref().unwrap_or(&user), "steering":extra}),
                 )
                 .is_err()
                 && let Some(continuity) = &self.continuity
@@ -320,7 +340,7 @@ pub(super) fn recent(manager: &SessionManager) -> Vec<(String, String, u64)> {
             let SessionEntry::Custom(tag) = entry else {
                 return None;
             };
-            if tag.custom_type != ENTRY {
+            if !matches!(tag.custom_type.as_str(), ENTRY | STEERED) {
                 return None;
             }
             let data = tag.data.as_ref()?;
@@ -330,7 +350,16 @@ pub(super) fn recent(manager: &SessionManager) -> Vec<(String, String, u64)> {
             let SessionEntry::Message(answer) = manager.get_entry(data["answer"].as_str()?)? else {
                 return None;
             };
-            let input = user_text(&user.message)?;
+            let mut input = user_text(&user.message)?.to_owned();
+            if tag.custom_type == STEERED {
+                for id in data["steering"].as_array()?.iter().take(32) {
+                    let SessionEntry::Message(entry) = manager.get_entry(id.as_str()?)? else {
+                        return None;
+                    };
+                    input.push('\n');
+                    input.push_str(user_text(&entry.message)?);
+                }
+            }
             let reply = as_assistant(&answer.message)?;
             if reply.stop_reason != StopReason::Stop {
                 return None;

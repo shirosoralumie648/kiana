@@ -159,7 +159,7 @@ impl Ui {
             let text =
                 format!("项目 {project}，目标为 {goal}\n验收要求为 {checks}\n前置工单为 {after}");
             if key == "p" {
-                self.send_home(&format!("只读，请只出计划，不要派工。{text}"), false)?;
+                self.send_home(&format!("只读，请只出计划，不要派工。{text}"), false, false)?;
             } else {
                 self.root(Page::Home);
                 let draft = self.draft();

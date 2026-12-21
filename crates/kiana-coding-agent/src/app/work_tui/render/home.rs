@@ -60,7 +60,10 @@ impl Ui {
         } else {
             hits.wheel(0, 0, main, h, Target::Scroll);
             let mut reports = vec![];
-            let chat = self.chat_body(main, &mut reports);
+            let mut reader = std::mem::take(&mut self.reader);
+            reader.begin();
+            let chat = self.chat_body(main, &mut reports, &mut reader);
+            self.reader = reader;
             // Anchor the top line while a reply grows below the reader.
             if let Some((width, total, shown)) = self.chat_size
                 && width == main
@@ -71,6 +74,9 @@ impl Ui {
                     .offset
                     .saturating_add(chat.len() + shown)
                     .saturating_sub(total + cap);
+            }
+            if let Some(offset) = self.reader.scroll(cap, chat.len()) {
+                self.offset = offset;
             }
             self.chat_size = Some((main, chat.len(), cap));
             self.measure_scroll(chat.len(), cap);
@@ -282,7 +288,7 @@ impl Ui {
                 lines.push(t.ink(Hint, &clip(&format!("  {note}"), w)));
             }
             hits.row(0, lines.len(), w, Target::Command("next"));
-            lines.push(t.key("Ctrl+G", "跟进第一项"));
+            lines.push(t.key("F9", "跟进第一项"));
         }
         lines.extend([String::new(), t.rule(w), String::new()]);
         self.sidebar_team(w, h, &mut lines, &duties, hits);
@@ -411,7 +417,12 @@ impl Ui {
         }
     }
 
-    fn chat_body(&self, w: usize, targets: &mut Vec<ReportTarget>) -> Vec<String> {
+    fn chat_body(
+        &self,
+        w: usize,
+        targets: &mut Vec<ReportTarget>,
+        reader: &mut transcript::Reader,
+    ) -> Vec<String> {
         let mut lines = vec![];
         if self.page == Page::Home {
             let mut reports = self.reports().into_iter().peekable();
@@ -424,18 +435,27 @@ impl Ui {
                 {
                     self.report_lines(&mut lines, w, row, event, targets);
                 }
-                lines.extend(self.pair(q, a, "Kiana", w));
+                reader.append(
+                    self,
+                    w,
+                    transcript::Key::Home(at),
+                    (q, a),
+                    &mut lines,
+                    targets,
+                );
             }
             for (row, event) in reports {
                 self.report_lines(&mut lines, w, row, event, targets);
             }
             if !self.waiting.is_empty() {
-                let text = self
-                    .pending
-                    .as_ref()
-                    .map(reply::Reply::text)
-                    .unwrap_or_else(|| "正在处理…".into());
-                lines.extend(self.pair(&self.waiting, &text, "Kiana", w));
+                reader.append(
+                    self,
+                    w,
+                    transcript::Key::Live,
+                    (&self.waiting, "正在处理…"),
+                    &mut lines,
+                    targets,
+                );
             }
         } else {
             let turns = self.active_turns();
@@ -453,7 +473,14 @@ impl Ui {
                 if t.refines.is_some() {
                     lines.push(self.theme.ink(Hint, "补充条件 · 沿用所选分工"));
                 }
-                lines.extend(self.pair(&t.input, state, &self.page_title(), w));
+                reader.append(
+                    self,
+                    w,
+                    transcript::Key::Member(t.id.clone()),
+                    (&t.input, state),
+                    &mut lines,
+                    targets,
+                );
                 if self.board.report_outdated(t) {
                     lines.push(
                         self.theme
@@ -545,29 +572,5 @@ impl Ui {
             }
             lines.push(self.theme.ink(Peach, "/adopt  核对后采用"));
         }
-    }
-
-    fn pair(&self, q: &str, a: &str, name: &str, w: usize) -> Vec<String> {
-        let t = self.theme;
-        let mut lines = Vec::new();
-        for (i, line) in wrap(q, w.saturating_sub(6)).iter().enumerate() {
-            let label = if i == 0 {
-                t.ink(Blue, "你")
-            } else {
-                "  ".into()
-            };
-            lines.push(t.paper(Sheet, &fill(&format!(" {label}  {}", t.ink(Text, line)), w)));
-        }
-        lines.push(String::new());
-        lines.push(format!(
-            " {} {}",
-            t.mark(),
-            t.ink(Mint, &clip(name, w.saturating_sub(4)))
-        ));
-        for line in prose::render(t, a, w.saturating_sub(3)) {
-            lines.push(format!("   {line}"));
-        }
-        lines.push(String::new());
-        lines
     }
 }

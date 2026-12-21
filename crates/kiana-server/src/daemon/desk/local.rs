@@ -48,7 +48,32 @@ impl DeskClient {
             return Err("管家正在回复，草稿已保留。".into());
         }
         chat.pending = Some(text.to_owned());
+        chat.local_session = Some(self.session.session_id());
         chat.problem = None;
+        chat.client_changed();
+        Ok(())
+    }
+
+    /// Check both the visible revision and local ownership. A browser
+    /// request can never be steered through this entry point.
+    pub fn steer_terminal(&self, revision: u64, text: &str) -> Result<(), String> {
+        let mut chat = self.conversation.borrow_mut();
+        let inactive = "对话已改变，草稿已保留。";
+        if chat.stopping || chat.revision() != revision {
+            return Err(inactive.into());
+        }
+        let session = chat.local_session.as_deref().ok_or(inactive)?;
+        let start = chat.pending.as_ref().ok_or(inactive)?.len();
+        let text = text.trim();
+        if start + text.len() + 1 > 16384 {
+            return Err("本轮输入已达上限，请按 Tab 排队。".into());
+        }
+        let id = self.session.steer_at_desk(session, text)?;
+        chat.steering.push((id, start));
+        if let Some(pending) = &mut chat.pending {
+            pending.push('\n');
+            pending.push_str(text);
+        }
         chat.client_changed();
         Ok(())
     }
@@ -60,12 +85,29 @@ impl DeskClient {
         self.session.prompt_at_desk(text).await
     }
 
-    pub fn finish_terminal(&self, answer: Result<String, String>) -> Result<(), String> {
+    /// A late steer may miss the final queue poll. Remove only the IDs
+    /// submitted by this turn, returning undelivered text to its editor.
+    pub fn finish_terminal(
+        &self,
+        answer: Result<String, String>,
+    ) -> Result<Option<String>, String> {
+        use kiana_session::agent_session::PendingMessageKind;
         let mut chat = self.conversation.borrow_mut();
+        let mut missed = None;
+        for (id, start) in std::mem::take(&mut chat.steering) {
+            if self
+                .session
+                .remove_queued_user_message(PendingMessageKind::Steering, id)
+                && missed.is_none()
+                && let Some(pending) = &mut chat.pending
+            {
+                missed = Some(pending.split_off(start).trim_start().to_owned());
+            }
+        }
         chat.finish(answer);
         match chat.problem.clone() {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => Ok(missed),
         }
     }
 

@@ -226,12 +226,12 @@ impl Core {
         kind: PendingMessageKind,
         text: String,
         images: Option<Vec<ImageContent>>,
-    ) {
+    ) -> PendingMessageId {
         let mut content = vec![text_content(text)];
         if let Some(images) = images {
             content.extend(images.into_iter().map(UserContentBlock::Image));
         }
-        self.agent.enqueue_tracked_message(
+        let id = self.agent.enqueue_tracked_message(
             kind,
             AgentMessage::Standard(Message::User(UserMessage {
                 role: UserRole::User,
@@ -240,6 +240,7 @@ impl Core {
             })),
         );
         self.emit_queue_update();
+        id
     }
 
     pub(super) fn throw_if_extension_command(&self, text: &str) -> Result<(), AgentSessionError> {
@@ -296,7 +297,7 @@ impl Core {
             DeliverMode::FollowUp => {
                 self.queue_message(PendingMessageKind::FollowUp, expanded, images)
             }
-        }
+        };
         Ok(QueuedInputDisposition::Queued)
     }
 }

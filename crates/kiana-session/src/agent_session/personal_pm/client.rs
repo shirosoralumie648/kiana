@@ -13,6 +13,20 @@ impl Drop for CardTurn<'_> {
     }
 }
 
+fn desk_text(text: &str) -> Result<&str, String> {
+    let text = text.trim();
+    if text.is_empty()
+        || text.len() > 16_384
+        || text.starts_with(['/', ':', '!'])
+        || text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err("请输入普通文字。工作台对话不接受命令。".into());
+    }
+    Ok(text)
+}
+
 impl AgentSession {
     pub(super) fn client_desk(&self) -> Result<std::path::PathBuf, String> {
         if !self.on_pm_home() {
@@ -55,6 +69,40 @@ impl AgentSession {
         portfolio::overview(&root)
     }
 
+    /// Deliver only literal follow-up text to this running desk prompt.
+    /// No templates, commands, project switching or new memory lookup.
+    pub fn steer_at_desk(&self, session: &str, input: &str) -> Result<PendingMessageId, String> {
+        self.client_desk()?;
+        let text = desk_text(input)?;
+        let inactive = "管家已结束或正在切换，草稿已保留。";
+        if !self.core.pm_cards.load(Ordering::SeqCst)
+            || self.session_id() != session
+            || !self.is_streaming()
+            || self.is_compacting()
+            || self.core.agent_run_abort_requested.load(Ordering::SeqCst)
+        {
+            return Err(inactive.into());
+        }
+        {
+            let mut active = lock(&self.core.pm_recall);
+            let current = active
+                .as_mut()
+                .filter(|turn| {
+                    turn.session == session
+                        && turn.run == self.core.run_sequence.load(Ordering::SeqCst)
+                        && turn.query.is_some()
+                })
+                .ok_or(inactive)?;
+            if current.steering.len() >= 32 {
+                return Err("本轮追加消息过多，请用 Tab 排队。".into());
+            }
+            current.steering.push(text.to_owned());
+        }
+        Ok(self
+            .core
+            .queue_message(PendingMessageKind::Steering, text.to_owned(), None))
+    }
+
     /// A literal, local turn in the existing Personal PM Home. Bypass the
     /// navigation layer so a client can never start a focused Work by number.
     pub async fn prompt_at_desk(&self, text: String) -> Result<String, String> {
@@ -62,16 +110,7 @@ impl AgentSession {
         if self.is_streaming() || self.is_compacting() {
             return Err("工作台正忙。".into());
         }
-        let text = text.trim();
-        if text.is_empty()
-            || text.len() > 16_384
-            || text.starts_with(['/', ':', '!'])
-            || text
-                .chars()
-                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-        {
-            return Err("请输入普通文字。工作台网页不接受命令。".into());
-        }
+        let text = desk_text(&text)?;
         if self.core.pm_cards.swap(true, Ordering::SeqCst) {
             return Err("工作台正忙。".into());
         }

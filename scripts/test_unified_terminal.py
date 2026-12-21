@@ -121,6 +121,17 @@ class StartAgent(Shell):
         self.assertFalse(self.requests)
         self.quit()
 
+    def test_peer_commands_require_fresh_confirmation(self):
+        self.send("/pmp", "这是 Work 的命令")
+        self.key(ESC, "描述任务")
+        self.send("/progress", "按 Enter 切到 Work")
+        self.key("\r", "进行中")
+        self.send("/diff", "这是 Agent 的命令")
+        self.key("\r", "Git 改动")
+        self.key(ESC, "Kiana Agent")
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_two_drafts_and_keyboard_only_sections(self):
         self.key("project note", "project note")
         self.key("\x1e", "Kiana Work")
@@ -154,7 +165,8 @@ class StartAgent(Shell):
         self.quit()
 
     def test_dispatch_commands_and_tab_clicks_are_local(self):
-        self.send("/teams", "产品研发组")
+        self.send("/teams", "这是 Work 的命令")
+        self.key("\r", "产品研发组")
         self.point("Agent", "Kiana Agent")
         self.point("Work", "产品研发组")
         self.key("\x1bOP", "私人管家")
@@ -194,7 +206,7 @@ class StartWork(Shell):
 
     def test_work_first_uses_invoking_checkout_for_agent_only(self):
         self.send("/agent", "Kiana Agent")
-        self.send("/status", str(self.project))
+        self.send("/status", "~/kiana-project")
         self.send("/work", "Kiana Work")
         self.send("/permissions", "只读")
         self.key(ESC, "私人管家")

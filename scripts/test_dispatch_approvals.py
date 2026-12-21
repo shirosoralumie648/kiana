@@ -40,9 +40,7 @@ class Approval(unittest.TestCase):
         self.assertTrue(self.server.ask_started.wait(timeout=25))
 
     def open_approval(self):
-        self.press("\x1bOQ")
-        self.expect("需要审批", 2)
-        view = self.key("\x07", "拒绝并说明")
+        view = self.expect("拒绝并说明", 8)
         for label in ("允许这一次", "请求", "Work", "工单", "原因"):
             self.assertIn(label, view)
         return view
@@ -62,12 +60,12 @@ class Approval(unittest.TestCase):
     def test_reopen_deny_and_send_reason(self):
         self.launch_ticket()
         self.open_approval()
-        self.key("\x1b", "需要审批")
+        self.key("\x1b", "私人管家")
         self.press("\x04")
         self.assertEqual(self.proc.wait(timeout=10), 0)
         self.start()
         self.open_approval()
-        self.key("d", "填写拒绝说明")
+        self.key("3", "填写拒绝说明")
         self.key("\r", "请填写拒绝说明")
         self.key("\x1b[200~改用已有的本地结果\x1b[201~\r", "已拒绝")
         self.wait_for_receipt()
@@ -80,7 +78,7 @@ class Approval(unittest.TestCase):
         self.start()
         self.launch_ticket()
         self.open_approval()
-        self.key("\x1b", "需要审批")
+        self.key("\x1b", "私人管家")
         self.press("\x04")
         self.assertEqual(self.proc.wait(timeout=10), 0)
         self.wait_for_receipt()
@@ -90,7 +88,7 @@ class Approval(unittest.TestCase):
         self.launch_ticket([("bash", {"command": "printf FIRST_CALL"}),
                             ("bash", {"command": "printf SECOND_CALL"})])
         self.assertIn("本次派工都允许", self.open_approval())
-        self.key("t", "已允许本次派工")
+        self.key("2", "已允许本次派工")
         row = self.wait_for_receipt()
         self.assertEqual(row["state"], "accepted")
         self.assertGreaterEqual(self.audit().count(f"ticket:{row['id']}:"), 2)
@@ -124,12 +122,11 @@ class Approval(unittest.TestCase):
 
     def test_sensitive_preview_only_offers_denial(self):
         self.launch_ticket([("bash", {"command": "printf -- '--token' 'FIXTURE_DO_NOT_EXPOSE'"})])
-        self.press("\x1bOQ")
-        rows = self.expect("需要审批", 2)
-        review = self.key("\x07", "拒绝并说明")
-        self.assertNotIn("FIXTURE_DO_NOT_EXPOSE", rows + review)
+        review = self.expect("拒绝并说明", 8)
+        self.assertNotIn("FIXTURE_DO_NOT_EXPOSE", review)
         self.assertNotIn("允许这一次", review)
         self.assertNotIn("本次派工都允许", review)
+        self.press("12y")
         self.key("d", "填写拒绝说明")
         self.key("\x1b[200~请不要在参数中包含密钥\x1b[201~\r", "已拒绝")
         self.wait_for_receipt()
@@ -138,7 +135,7 @@ class Approval(unittest.TestCase):
         self.launch_ticket()
         card = self.open_approval()
         self.assertIn("APPROVED_CMD", card)
-        self.key("a", "已允许这一次")
+        self.key("1", "已允许这一次")
         self.expect("已通过验收", 40)
         self.assertEqual(self.tickets()[0]["state"], "accepted")
         self.assertTrue(any("APPROVED_CMD" in str(m["content"]) for r in self.requests

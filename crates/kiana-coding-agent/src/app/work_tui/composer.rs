@@ -10,6 +10,7 @@ use crate::terminal_ui::{
 pub(super) struct History {
     pub(super) query: Editor,
     rows: Vec<String>,
+    pub(super) targets: Vec<Page>,
 }
 
 impl History {
@@ -67,6 +68,26 @@ impl Ui {
         Ok(())
     }
 
+    pub(super) fn conversations(&mut self) {
+        let mut rows = vec!["管家".to_owned()];
+        let mut targets = vec![Page::Home];
+        if let Ok(team) = self.team() {
+            rows.push(format!("团队助理 · {}", team.name));
+            targets.push(Page::Thread("pm".into()));
+            for role in &team.roles {
+                rows.push(format!("{} · {}", role.name, team.name));
+                targets.push(Page::Thread(role.id.clone()));
+            }
+        }
+        self.shortcut = None;
+        self.pick = 0;
+        self.search = Some(History {
+            rows,
+            targets,
+            query: Editor::default(),
+        });
+    }
+
     pub(super) fn open_history(&mut self, query: &str) -> Result<()> {
         if !self.page.chat() {
             return Err("请在管家或成员对话中打开输入历史。".into());
@@ -96,6 +117,7 @@ impl Ui {
         self.pick = 0;
         self.search = Some(History {
             rows,
+            targets: Vec::new(),
             query: Editor::new(query),
         });
         Ok(())
@@ -108,24 +130,26 @@ impl Ui {
         };
         if is("escape") || is("ctrl+c") || is("backspace") && history.query.text.is_empty() {
             self.search = None;
-        } else if is("up") || is("down") || is("ctrl+r") {
+        } else if is("up") || is("down") || is("ctrl+r") || is("ctrl+g") {
             self.pick = menu::cycle(self.pick, history.choices().len(), !is("up"));
             return Ok(());
         } else if is("enter") || is("tab") {
             if history.query.rejected {
                 return Err(Editor::TOO_LONG.into());
             }
-            let Some(row) = history
+            let Some(index) = history
                 .choices()
                 .get(self.pick)
                 .and_then(|item| item.id.parse::<usize>().ok())
-                .and_then(|index| history.rows.get(index))
-                .cloned()
             else {
                 return Ok(());
             };
-            self.search = None;
-            self.draft().recall(&row);
+            if let Some(page) = history.targets.get(index).cloned() {
+                self.root(page);
+            } else if let Some(row) = history.rows.get(index).cloned() {
+                self.search = None;
+                self.draft().recall(&row);
+            }
             self.offset = 0;
         } else {
             history.query.key(key);
@@ -135,17 +159,22 @@ impl Ui {
     }
 
     pub(super) fn chat_shortcut(&mut self, k: &str) -> Option<Result<()>> {
+        use crate::terminal_ui::shortcuts::{Action::*, resolve};
         let is = |id| matches_key(k, id);
-        if is("ctrl+r") {
+        let action = resolve(k);
+        if let Some(result) = self.transcript_key(k) {
+            return Some(result);
+        }
+        if action == Some(History) {
             return Some(self.open_history(""));
         }
-        if is("ctrl+s") {
+        if action == Some(Stash) {
             return Some(self.compose_action(ComposeAction::Swap));
         }
         if self.page != Page::Home {
             return None;
         }
-        if is("ctrl+q") {
+        if action == Some(Pause) {
             return Some(self.compose_action(ComposeAction::Toggle));
         }
         if is("up")
@@ -154,7 +183,7 @@ impl Ui {
         {
             return Some(self.compose_action(item));
         }
-        if is("escape") && self.pending.is_some() {
+        if action == Some(Cancel) && self.pending.is_some() {
             self.stop_reply();
             return Some(Ok(()));
         }
@@ -182,5 +211,73 @@ impl Ui {
             }
             self.offset = 0;
         }
+    }
+}
+
+impl Ui {
+    pub(super) fn draft_for(&self, page: &Page) -> String {
+        let (team, role, design) = self.thread_for(page);
+        format!("{team}/{role}/{design}/{:?}", page.planning())
+    }
+    pub(super) fn draft_key(&self) -> String {
+        self.draft_for(&self.page)
+    }
+    pub(super) fn rejected_input(&self) -> bool {
+        if let Some((search, _)) = &self.find {
+            return search.rejected;
+        }
+        if let Some(cmd) = &self.cmd {
+            return cmd.rejected;
+        }
+        if let Some(form) = &self.form {
+            return form.fields.iter().any(|f| f.input.rejected);
+        }
+        self.page.chat()
+            && self
+                .drafts
+                .get(&self.draft_key())
+                .is_some_and(|e| e.rejected)
+    }
+
+    pub(super) fn draft(&mut self) -> &mut Editor {
+        let key = self.draft_key();
+        self.drafts.entry(key).or_default()
+    }
+    pub(super) fn mention(&self, name: &str) -> Result<Page> {
+        if matches!(name, "管家" | "Kiana") {
+            return Ok(Page::Home);
+        }
+        let t = self.team()?;
+        if name == "团队助理" || name == "pm" {
+            return Ok(Page::Thread("pm".into()));
+        }
+        let p = t
+            .roles
+            .iter()
+            .find(|p| p.name == name || p.id == name)
+            .ok_or("没有这位成员。请在 F5 查看当前团队。")?;
+        Ok(Page::Thread(p.id.clone()))
+    }
+
+    pub(super) fn address<'a>(&self, raw: &'a str) -> Result<(Page, &'a str)> {
+        // A display name may contain spaces. Prefer the longest exact recipient.
+        if let Ok(t) = self.team()
+            && let Some(member) = t
+                .roles
+                .iter()
+                .filter(|p| {
+                    raw.strip_prefix(&p.name).is_some_and(|tail| {
+                        tail.is_empty() || tail.starts_with(char::is_whitespace)
+                    })
+                })
+                .max_by_key(|p| p.name.len())
+        {
+            return Ok((
+                Page::Thread(member.id.clone()),
+                raw[member.name.len()..].trim(),
+            ));
+        }
+        let (name, text) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+        Ok((self.mention(name)?, text.trim()))
     }
 }

@@ -27,6 +27,7 @@ pub(super) struct Dialog {
 }
 
 mod approval;
+pub(crate) mod project;
 use approval::{Scope, permission_reason};
 
 impl Dialog {
@@ -275,7 +276,12 @@ impl Dialog {
     fn body(&self, t: Theme, w: usize, choices: &[Choice]) -> Vec<String> {
         let mut body = vec![];
         if let Some((_, cwd, operation)) = &self.action {
-            body.extend(wrap(&format!("目录  {}", feed::literal(cwd)), w));
+            let label = if self.scope.project {
+                "项目"
+            } else {
+                "目录"
+            };
+            body.extend(wrap(&format!("{label}  {}", feed::literal(cwd)), w));
             body.extend(prose::code(t, &feed::literal(operation), w));
         }
         if let Some(q) = self.q()["question"].as_str().filter(|s| !s.is_empty()) {
@@ -381,6 +387,15 @@ impl Dialog {
         ]
     }
     fn hint(&self, w: usize) -> &'static str {
+        if self.scope.project {
+            return if self.feedback {
+                "Enter 拒绝并发送理由   Esc 返回"
+            } else if self.count() == 1 {
+                "3 拒绝并说明   Esc 稍后处理"
+            } else {
+                "Enter 确认   ←→ 切换请求   Esc 稍后处理"
+            };
+        }
         if self.scope.editing {
             return "Enter 保存前缀   Tab 返回   Esc 拒绝";
         }
@@ -450,6 +465,8 @@ impl Dialog {
                 "›",
                 if self.scope.editing {
                     "修改命令前缀"
+                } else if self.feedback && self.scope.project {
+                    "填写拒绝说明，限 512 字节"
                 } else if self.feedback {
                     "填写拒绝理由，发送给模型"
                 } else {

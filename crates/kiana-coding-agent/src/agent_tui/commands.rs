@@ -123,7 +123,7 @@ impl Ui {
         }
         Ok(())
     }
-    fn other_tab(&self, name: &str, args: &str, command: &str) -> bool {
+    fn other_tab(&mut self, name: &str, args: &str, command: &str) -> bool {
         if let Some(link) = &self.nav.link {
             let cmd = name.trim_start_matches(['/', ':']);
             if cmd == "agent" && args.is_empty() {
@@ -146,7 +146,7 @@ impl Ui {
                 return true;
             }
             if crate::terminal_ui::shell::commands::work_command(cmd) {
-                link.switch(command);
+                self.notice = link.offer(command);
                 return true;
             }
         }

@@ -84,8 +84,8 @@ impl Ui {
             .into_iter()
             .enumerate()
         {
-            let label = if w >= 38 {
-                format!("F{} {name}", i + 1)
+            let label = if w >= 42 {
+                format!("Alt+{} {name}", index + 1)
             } else {
                 name.to_owned()
             };
@@ -111,7 +111,7 @@ impl Ui {
         } else {
             [
                 ("Ctrl+X 切换", Target::Key("\x18")),
-                ("F6 项目", pointer::tab(5)),
+                ("项目", pointer::tab(5)),
                 ("Ctrl+P 命令", Target::Key("\x10")),
             ]
         };

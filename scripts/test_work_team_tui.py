@@ -782,13 +782,13 @@ class Desk(unittest.TestCase):
         self.key("\x1bOP", "和管家聊聊")
         self.key("\x1b[200~测试管家消息\x1b[201~", "测试管家消息")
         answer = self.key("\r", "已收到管家消息")
-        # A streamed preview can precede the final, idle frame. Ctrl+C
-        # during that preview stops the reply instead of closing the desk.
+        # Wait for the idle frame before changing sections.
         if "Enter 发送" not in answer.split("已收到管家消息")[-1]:
             self.expect("Enter 发送")
         self.size(15, 47)
         self.key("\x1bOQ", "进行中")
         self.key("\r", "已完成")
+        self.key("\x03", "再按一次 Ctrl+C 退出")
         self.quit("\x03")
         saved = json.loads(subprocess.check_output([*self.cli, "team", "--json"], cwd=self.root,
                                                    env=self.env, timeout=15, stdin=subprocess.DEVNULL))

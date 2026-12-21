@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal_ui::shortcuts::{self, Action as Chat};
 mod actions;
 mod navigate;
 
@@ -8,6 +9,7 @@ impl Ui {
     }
 
     pub(super) async fn key(&mut self, k: &str) -> Result<()> {
+        let previous = self.quit_confirmation.take();
         if let Some(help) = &mut self.help {
             if help.key(k) {
                 self.help = None;
@@ -15,6 +17,9 @@ impl Ui {
             return Ok(());
         }
         let is = |name| matches_key(k, name);
+        if self.nav.link.as_ref().is_some_and(|link| link.confirm(k)) {
+            return Ok(());
+        }
         if self.ultra.visible() {
             Box::pin(self.ultra.key(k)).await;
             return Ok(());
@@ -26,9 +31,20 @@ impl Ui {
         if self.search.is_some() {
             return self.history_key(k);
         }
-        if is("ctrl+c") {
-            if !self.stop_reply() {
+        if shortcuts::resolve(k) == Some(Chat::ClearOrQuit) {
+            if self.form.is_some() || self.find.is_some() || self.cmd.is_some() {
+                self.form = None;
+                self.find = None;
+                self.cmd = None;
+            } else if self.page.chat() && !self.draft().text.is_empty() {
+                self.drafts.remove(&self.draft_key());
+                self.offset = 0;
+                self.pick = 0;
+            } else if previous.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
                 self.quit = true;
+            } else {
+                self.quit_confirmation = Some(Instant::now());
+                self.message = "再按一次 Ctrl+C 退出".into();
             }
             return Ok(());
         }
@@ -48,11 +64,31 @@ impl Ui {
             }
             return Ok(());
         }
+        if !self.page.chat()
+            && self.page != Page::Dispatch
+            && let Some(pasted) = Editor::paste_body(k)
+            && pasted.starts_with(['/', ':'])
+            && !pasted.contains(['\r', '\n'])
+        {
+            let mut cmd = Editor::default();
+            cmd.key(k);
+            self.pick = 0;
+            self.cmd = Some(cmd);
+            return Ok(());
+        }
         self.page_key(k).await
     }
 
     async fn page_key(&mut self, k: &str) -> Result<()> {
         let is = |name| matches_key(k, name);
+        let action = shortcuts::resolve(k);
+        if action == Some(Chat::Conversations) {
+            self.conversations();
+            return Ok(());
+        }
+        if action == Some(Chat::Permissions) {
+            return self.cycle_permission();
+        }
         if self.change_section(k) {
             return Ok(());
         }
@@ -91,12 +127,12 @@ impl Ui {
                 }
             }
         }
-        if is("ctrl+p") || is("alt+k") {
+        if action == Some(Chat::Commands) {
             self.pick = 0;
             self.cmd = Some(Editor::new("/"));
             return Ok(());
         }
-        if is("ctrl+g") || is("f9") {
+        if is("f9") {
             return self.focus_next();
         }
         if is("ctrl+f") && !self.page.chat() && !self.items().is_empty() {
@@ -106,7 +142,19 @@ impl Ui {
         if self.page.chat() && (is("tab") || is("down") || is("up")) && self.complete_recipient(k) {
             return Ok(());
         }
-        if is("escape") {
+        if action == Some(Chat::CompleteOrQueue)
+            && self.page == Page::Home
+            && self.pending.is_some()
+        {
+            let text = self.draft().text.trim().to_owned();
+            if !text.is_empty() {
+                self.send_home(&text, text.starts_with('@'), true)?;
+                self.drafts.remove(&self.draft_key());
+                self.offset = 0;
+            }
+            return Ok(());
+        }
+        if action == Some(Chat::Cancel) {
             self.previous();
             return Ok(());
         }
@@ -140,7 +188,7 @@ impl Ui {
                 self.offset = 0;
                 return Ok(());
             }
-            if is("enter") {
+            if action == Some(Chat::Send) {
                 return self.send().await;
             }
             self.edit_chat(k);
@@ -239,43 +287,6 @@ impl Ui {
         Ok(true)
     }
 
-    fn mention(&self, name: &str) -> Result<Page> {
-        if matches!(name, "管家" | "Kiana") {
-            return Ok(Page::Home);
-        }
-        let t = self.team()?;
-        if name == "团队助理" || name == "pm" {
-            return Ok(Page::Thread("pm".into()));
-        }
-        let p = t
-            .roles
-            .iter()
-            .find(|p| p.name == name || p.id == name)
-            .ok_or("没有这位成员。请在 F5 查看当前团队。")?;
-        Ok(Page::Thread(p.id.clone()))
-    }
-
-    fn address<'a>(&self, raw: &'a str) -> Result<(Page, &'a str)> {
-        // A display name may contain spaces. Prefer the longest exact recipient.
-        if let Ok(t) = self.team()
-            && let Some(member) = t
-                .roles
-                .iter()
-                .filter(|p| {
-                    raw.strip_prefix(&p.name).is_some_and(|tail| {
-                        tail.is_empty() || tail.starts_with(char::is_whitespace)
-                    })
-                })
-                .max_by_key(|p| p.name.len())
-        {
-            return Ok((
-                Page::Thread(member.id.clone()),
-                raw[member.name.len()..].trim(),
-            ));
-        }
-        let (name, text) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
-        Ok((self.mention(name)?, text.trim()))
-    }
     async fn send(&mut self) -> Result<()> {
         let key = self.draft_key();
         let input = self.draft().text.trim().to_owned();
@@ -320,7 +331,7 @@ impl Ui {
             };
             self.talk(target, text)?;
         } else {
-            self.send_home(text, input.starts_with('@'))?;
+            self.send_home(text, input.starts_with('@'), false)?;
         }
         self.drafts.remove(&key);
         self.offset = 0;

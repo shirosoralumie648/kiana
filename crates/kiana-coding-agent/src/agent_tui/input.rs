@@ -1,5 +1,6 @@
 //! Input dispatch keeps pending confirmations separate from typed text.
 use super::*;
+use crate::terminal_ui::shortcuts::{self, Action as Chat};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Confirmation {
@@ -68,14 +69,14 @@ impl Ui {
     }
 
     fn cancel_or_quit(&mut self, ctrl_c: bool, previous: Option<PendingKey>) {
-        if self.events.active() {
+        if !ctrl_c && self.events.active() {
             self.queue.pause();
             self.interrupt();
             self.notice = "正在停止…".into();
-        } else if self.scroll != 0 {
+        } else if !ctrl_c && self.scroll != 0 {
             self.scroll = 0
         } else if ctrl_c {
-            if self.draft.text.is_empty() {
+            if self.draft.text.is_empty() && self.images.is_empty() {
                 if previous.is_some_and(|press| press.matches(Confirmation::Quit)) {
                     self.exit = Some(Exit::Quit);
                 } else {
@@ -83,6 +84,7 @@ impl Ui {
                 }
             } else {
                 self.draft = Editor::default();
+                self.images.clear();
                 self.recalled = None
             }
         }
@@ -156,6 +158,9 @@ impl Ui {
             return Ok(());
         }
         self.notice.clear();
+        if self.nav.link.as_ref().is_some_and(|link| link.confirm(key)) {
+            return Ok(());
+        }
         if self.image_prompt.is_some() {
             return self.image_decision(key).await;
         }
@@ -209,7 +214,8 @@ impl Ui {
         previous: Option<PendingKey>,
     ) -> Result<(), String> {
         let is = |s| matches_key(key, s);
-        if !self.work && is("shift+tab") {
+        let action = shortcuts::resolve(key);
+        if !self.work && action == Some(Chat::Permissions) {
             return self.cycle_permission();
         }
         if key == "r"
@@ -223,22 +229,22 @@ impl Ui {
         if self.path_key(key, rows) {
             return Ok(());
         }
-        if is("escape") && self.can_pick_rewind() {
+        if action == Some(Chat::Cancel) && self.can_pick_rewind() {
             return self.rewind_press(rpc, previous).await;
-        } else if is("ctrl+c") || is("escape") {
-            self.cancel_or_quit(is("ctrl+c"), previous);
+        } else if matches!(action, Some(Chat::ClearOrQuit | Chat::Cancel)) {
+            self.cancel_or_quit(action == Some(Chat::ClearOrQuit), previous);
         } else if is("ctrl+d") && self.draft.text.is_empty() {
             self.exit = Some(Exit::Quit)
         } else if is("f1") || (key == "?" && self.draft.text.is_empty()) {
             self.show_help();
-        } else if is("ctrl+p") || is("alt+k") || (self.draft.text.is_empty() && key == "/") {
+        } else if action == Some(Chat::Commands) || (self.draft.text.is_empty() && key == "/") {
             self.pick(Picker::Actions);
         } else if self.local_project && is("ctrl+t") {
             return self.start_files().await;
-        } else if is("tab") && self.draft.reference().is_some() {
+        } else if action == Some(Chat::CompleteOrQueue) && self.draft.reference().is_some() {
             // Completion can still be indexing this path.
             self.notice = "等待路径建议，Ctrl+T 浏览文件。".into();
-        } else if is("tab") && self.events.active() {
+        } else if action == Some(Chat::CompleteOrQueue) && self.events.active() {
             return self.enqueue();
         } else if self.local_project
             && !self.work
@@ -246,17 +252,17 @@ impl Ui {
             && self.ultra_keys.iter().any(|binding| is(binding))
         {
             self.toggle_ultra()?;
-        } else if is("ctrl+q") {
+        } else if action == Some(Chat::Pause) {
             return self.compose_action(ComposeAction::Toggle);
-        } else if is("ctrl+s") {
+        } else if action == Some(Chat::Stash) {
             return self.compose_action(ComposeAction::Swap);
         } else if !self.work && is("ctrl+n") {
             return Box::pin(self.switch_to(rpc, None)).await;
-        } else if !self.work && is("ctrl+g") {
+        } else if !self.work && action == Some(Chat::Conversations) {
             return self.session_picker(Picker::Sessions, "");
-        } else if is("ctrl+r") {
+        } else if action == Some(Chat::History) {
             self.pick(Picker::History)
-        } else if is("ctrl+o") {
+        } else if action == Some(Chat::ToggleTools) {
             self.notice = self.feed.toggle_all();
         } else if is("alt+o") {
             if let Some(id) = self.feed.latest_tool() {
@@ -270,7 +276,7 @@ impl Ui {
             self.scroll = self.scroll.saturating_sub(self.page)
         } else if is("up") || is("down") {
             return self.move_or_recall(is("up"));
-        } else if is("enter") {
+        } else if action == Some(Chat::Send) {
             return Box::pin(self.submit(rpc)).await;
         } else {
             self.recalled = None;

@@ -27,6 +27,9 @@ pub(super) struct Conversation {
     // Preserve the stable message-pair shape used by local desk clients.
     pub(super) times: Vec<u64>,
     pub(super) pending: Option<String>,
+    // Only a terminal reservation can append literal steering to its own turn.
+    pub(super) local_session: Option<String>,
+    pub(super) steering: Vec<(kiana_session::agent_session::PendingMessageId, usize)>,
     pub(super) stopping: bool,
     pub(super) problem: Option<String>,
 }
@@ -43,6 +46,8 @@ impl Conversation {
             pairs,
             times,
             pending: None,
+            local_session: None,
+            steering: Vec::new(),
             stopping: false,
             problem: None,
         })
@@ -91,6 +96,8 @@ impl Conversation {
             }
         };
         self.stopping = false;
+        self.local_session = None;
+        self.steering.clear();
         self.revision += 1;
     }
 }

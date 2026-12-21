@@ -13,7 +13,7 @@ mod dispatch;
 mod home;
 mod preview;
 
-type ReportTarget = (usize, usize, usize, Target);
+pub(super) type ReportTarget = (usize, usize, usize, Target);
 
 impl Ui {
     pub(super) fn draw_screen(&mut self, screen: &mut Screen) {
@@ -45,12 +45,12 @@ impl Ui {
                 .is_some_and(|e| !e.text.is_empty());
         match &self.page {
             Page::Home if self.pending.is_some() => {
-                "Enter 排队   Ctrl+S 暂存   Ctrl+R 历史   Esc 停止"
+                "Enter 追加   Tab 排队   Ctrl+S 暂存   Ctrl+R 历史   Esc 停止"
             }
             Page::Home if editing => {
-                "Enter 发送   Ctrl+J 换行   Ctrl+S 暂存   Ctrl+R 历史   Ctrl+G 跟进   ? 帮助"
+                "Enter 发送   Ctrl+J 换行   Ctrl+S 暂存   Ctrl+R 历史   Ctrl+G 对话   ? 帮助"
             }
-            Page::Home => "Enter 发送   Ctrl+J 换行   @ 成员   Ctrl+G 跟进   Ctrl+R 历史   ? 帮助",
+            Page::Home => "Enter 发送   Ctrl+J 换行   @ 成员   Ctrl+G 对话   Ctrl+R 历史   ? 帮助",
             Page::Thread(_) | Page::Design(_) | Page::Teach(_) if editing => {
                 "Enter 发送   Ctrl+S 暂存   Ctrl+R 历史   /stop 停止   Esc 返回"
             }
@@ -66,7 +66,7 @@ impl Ui {
             Page::Owners(_) => "Enter 定位任务步骤   ↑↓ 选择   Esc 返回",
             Page::Dispatch => self.card_hints(),
             Page::Ticket(id) => self.ticket_hints(id),
-            Page::Progress => "Enter 详情   ↑↓ 选择   Ctrl+G 需要你   B 分工   Esc 返回",
+            Page::Progress => "Enter 详情   ↑↓ 选择   F9 需要你   B 分工   Esc 返回",
             Page::Tasks => "Enter 详情   B 分工与阻塞   F 筛选   A 委派   ↑↓ 选择",
             Page::Teams => {
                 "P PMP 组队   M 手动分工   Enter 选择   N 新建   D 设计   E 配置   X 删除"
@@ -141,7 +141,11 @@ impl Ui {
                 t,
                 &search.query,
                 "?",
-                "查找当前对话的输入",
+                if search.targets.is_empty() {
+                    "查找当前对话的输入"
+                } else {
+                    "查找管家或成员"
+                },
                 w,
                 cap,
                 false,
@@ -211,7 +215,9 @@ impl Ui {
         mouse_enabled: bool,
     ) -> String {
         let t = self.theme;
-        let keys = if self.search.is_some() {
+        let keys = if self.search.as_ref().is_some_and(|s| !s.targets.is_empty()) {
+            "Enter 打开   ↑↓ 选择   Ctrl+G 下一条   Esc 返回"
+        } else if self.search.is_some() {
             "Enter 填回   ↑↓ 选择   Ctrl+R 下一条   Esc 返回"
         } else if self.form.is_some() && w < 67 {
             if w < 44 {
@@ -278,7 +284,7 @@ impl Ui {
             ) {
             (t.key("Ctrl+F", "查找"), Target::Key("\x06"))
         } else if w >= 70 {
-            (t.key("Tab", "切换栏目"), Target::Key("\t"))
+            (t.key("Ctrl+X", "切换栏目"), Target::Key("\x18"))
         } else {
             return left;
         };
@@ -334,10 +340,20 @@ impl Ui {
         };
         let mention = !modal && !choices.is_empty();
         let mut composer_hits = Hits::new(w, rows);
-        if self.search.is_some() && rows >= 8 {
+        if let Some(search) = &self.search
+            && rows >= 8
+        {
             before.push(t.ink(
                 Hint,
-                &format!("输入历史  ·  当前对话  ·  {} 条", choices.len()),
+                &format!(
+                    "{}  ·  {} 条",
+                    if search.targets.is_empty() {
+                        "输入历史  ·  当前对话"
+                    } else {
+                        "对话列表  ·  管家和成员"
+                    },
+                    choices.len()
+                ),
             ));
         }
         let start = before.len();

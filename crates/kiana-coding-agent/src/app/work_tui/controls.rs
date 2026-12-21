@@ -88,10 +88,26 @@ impl Ui {
             return true;
         }
         if commands::agent_command(cmd) {
-            link.switch(raw);
+            self.message = link.offer(raw);
             return true;
         }
         false
+    }
+
+    pub(super) fn cycle_permission(&mut self) -> Result<()> {
+        if self.client.busy() || self.pending.is_some() {
+            return Err("请等当前对话完成后再调整权限。".into());
+        }
+        if self.session.plan_state().plan_mode {
+            return Err("计划模式中为只读。".into());
+        }
+        let mode = crate::terminal_ui::shortcuts::next_permission(self.session.permission_mode());
+        self.session.set_permission_mode(mode);
+        if self.session.permission_mode() != Some(mode) {
+            return Err("当前策略不允许这个权限档位。".into());
+        }
+        self.message = format!("已切到{} · {}", mode.ui_label(), mode.ui_summary());
+        Ok(())
     }
 
     pub(super) fn section(&self) -> usize {
@@ -102,14 +118,7 @@ impl Ui {
         }
     }
     pub(super) fn change_section(&mut self, key: &str) -> bool {
-        let index = if matches_key(key, "ctrl+x") || key == "\x18" {
-            (self.section() + 1) % 3
-        } else if let Some(i) = ["ctrl+1", "ctrl+2", "ctrl+3"]
-            .iter()
-            .position(|s| matches_key(key, s))
-        {
-            i
-        } else {
+        let Some(index) = crate::terminal_ui::shortcuts::section(key, self.section()) else {
             return false;
         };
         self.root([Page::Home, Page::Progress, Page::Teams][index].clone());

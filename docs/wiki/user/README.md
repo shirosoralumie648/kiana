@@ -60,6 +60,7 @@ kiana doctor
 | [快速开始](getting-started.md) | 安装 CLI 和 VS Code 扩展，认证模型，检查运行环境。 |
 | [CLI 参考](cli.md) | `kiana` 命令行与 `kiana-host` 的完整参考：全部 flag、`config` / `doctor` / `connect` / `sync` / `auth` / `mcp` / `memory` / `sessions` / `packages` 子命令、`--ephemeral`、退出码与 stdin/stdout 约定。 |
 | [交互模式（TUI）](interactive-mode.md) | 使用 Kiana 的 Agent 会话和 Work 工作台。 |
+| [终端快捷键表](keybindings.md) | 对照 Agent 和 Work 的输入、会话、权限与导航按键。 |
 | [Kiana IDE](kiana-ide.md) | 安装 Linux 编辑器，核对审批、Git 差异和会话恢复。 |
 | [VS Code 扩展与外部 IDE 集成](ide.md) | 使用集成终端，了解可选的 MCP 集成。 |
 | [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/compact` 和本地导出。 |

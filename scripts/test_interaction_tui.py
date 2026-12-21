@@ -48,11 +48,10 @@ class Session(Mouse):
     def launch_agent(self):
         # This suite verifies that *hidden* provider summaries never reach the PTY,
         # even for a single stream frame. Default collapse is covered in test_agent_blocks.
-        if not self.args or self.args[0] != "work":
-            path = self.root / "agent" / "settings.json"
-            settings = json.loads(path.read_text())
-            settings["ui"] = {"thinking": "hidden"}
-            path.write_text(json.dumps(settings))
+        path = self.root / "agent" / "settings.json"
+        settings = json.loads(path.read_text())
+        settings["ui"] = {"thinking": "hidden"}
+        path.write_text(json.dumps(settings))
         super().launch_agent()
 
     def start(self):
@@ -87,13 +86,10 @@ class Session(Mouse):
         self.key(CTRL_S, "取回暂存")
         self.quit()
 
-    def small_window(self, work):
+    def small_window(self):
         self.waiting()
         for index, text in enumerate(["FIRST", "SECOND"], 1):
-            if work:
-                self.send(text, f"排队中 {index}")
-            else:
-                self.key(text + "\t", f"排队中 {index}")
+            self.key(text + "\t", f"排队中 {index}")
         self.key("SAVED" + CTRL_S, "取回暂存")
         self.key("\x1b[200~aaa\rbbb\rccc\rddd\x1b[201~", "ddd")
         self.size(10, 36)
@@ -118,7 +114,7 @@ class Session(Mouse):
 
 class AgentInteraction(Session):
     def test_small_window_keeps_reply_queue_and_editor_accessible(self):
-        self.small_window(work=False)
+        self.small_window()
 
     def test_click_stash_and_recall_then_undo_without_sending(self):
         self.send("HISTORY_MATCH", "第1次答复完成")
@@ -519,14 +515,14 @@ class WorkInteraction(Session):
     args = ["work"]
 
     def test_small_window_keeps_reply_queue_and_editor_accessible(self):
-        self.small_window(work=True)
+        self.small_window()
 
     def test_full_home_queue_drains_in_order(self):
-        self.queue_burst("\r")
+        self.queue_burst("\t")
 
     def test_work_streams_and_replies_in_order(self):
         self.waiting()
-        self.send("HOME_FOLLOW", "排队中 1")
+        self.key("HOME_FOLLOW\t", "排队中 1")
         self.assertEqual(len(self.requests), 1)
         self.server.release.set()
         self.expect("第2次答复完成")
@@ -537,7 +533,7 @@ class WorkInteraction(Session):
 
     def test_navigation_keeps_home_follow_up_private_and_paused(self):
         self.waiting()
-        self.send("HOME_ONLY", "排队中 1")
+        self.key("HOME_ONLY\t", "排队中 1")
         self.key(TASKS, "任务")
         self.assertNotIn("HOME_ONLY", self.snapshot())
         self.assertNotIn("先返回第一部分", self.snapshot())
@@ -563,7 +559,7 @@ class WorkInteraction(Session):
 
     def test_rejection_pauses_queue_and_preserves_both_drafts(self):
         self.send("FAIL_FIRST", "管家正在回复")
-        self.send("WORK_WAITING", "排队中 1")
+        self.key("WORK_WAITING\t", "排队中 1")
         self.key("WORK_DRAFT", "WORK_DRAFT")
         self.server.release.set()
         self.expect("已暂停")

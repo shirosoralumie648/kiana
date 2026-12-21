@@ -26,6 +26,31 @@ class Navigation(unittest.TestCase):
         self.key("\x1b", "和管家聊聊")
         self.assertFalse(self.requests)
 
+    def test_alt_sections_ctrl_x_and_legacy_function_keys(self):
+        # Send complete legacy Alt sequences, as a normal terminal does.
+        self.key("\x1b2", "暂无进行中的工作")
+        self.key("\x1b3", "产品研发组")
+        self.key("\x1b1", "和管家聊聊")
+        self.key("\x18", "暂无进行中的工作")
+        self.key("\x18", "产品研发组")
+        self.key("\x18", "和管家聊聊")
+        # Existing function-key shortcuts remain valid even without top labels.
+        self.key("\x1bOQ", "暂无进行中的工作")
+        self.key("\x1b[17~", "连接第一个项目")
+        self.key("\x1b[18~", "产品研发组")
+        self.key("\x1bOP", "和管家聊聊")
+        self.assertFalse(self.requests)
+
+    def test_ctrl_g_opens_conversations_and_selects_member(self):
+        self.create_team()
+        self.key("\x1bOP", "和管家聊聊")
+        opened = self.key("\x07", "对话列表")
+        self.assertIn("管家和成员", opened)
+        self.key("交互设计师", "交互设计师")
+        self.key("\r", "单聊只讨论问题")
+        self.key("\x1b1", "和管家聊聊")
+        self.assertFalse(self.requests)
+
     def test_home_shortcuts_support_keyboard_and_direct_text(self):
         self.key("\x1b[B", "Esc 取消")
         self.key("\x1b[B", "让主 PM 组队")
@@ -75,11 +100,13 @@ class Navigation(unittest.TestCase):
         self.expect("3/4 步已完成")
         self.key("\x1bOP", "等你验收")
         self.key("留下草稿", "留下草稿")
-        task = self.key("\x07", "Y 确认")
+        self.key("\x07", "对话列表")
+        self.key("\x1b", "留下草稿")
+        task = self.key("\x1b[20~", "Y 确认")
         self.assertIn("汇总与验收", task)
         self.assertIn("3/4 步已完成", task)
         self.key("\x1b", "留下草稿")
-        self.key("\x07", "Y 确认")
+        self.key("\x1b[20~", "Y 确认")
         self.assertEqual(len(self.requests), 4)
 
     def test_oversized_paste_leaves_the_private_draft_unsent(self):

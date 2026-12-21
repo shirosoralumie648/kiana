@@ -7,14 +7,7 @@ const PLAN: &str = "计划模式中为只读，用 /plan approve 或 /plan off �
 const DISABLED: &str = "已禁用 · disableBypassPermissionsMode";
 const MODES: [Mode; 5] = Mode::DISPLAY_ORDER;
 
-fn next(mode: Option<Mode>) -> Mode {
-    match mode {
-        Some(Mode::Workspace) => Mode::AcceptEdits,
-        Some(Mode::AcceptEdits) => Mode::ReadOnly,
-        Some(Mode::ReadOnly) => Mode::Default,
-        Some(Mode::Default | Mode::BypassPermissions) | None => Mode::Workspace,
-    }
-}
+use crate::terminal_ui::shortcuts::next_permission as next;
 
 pub(in crate::agent_tui) fn label(mode: Mode) -> &'static str {
     mode.ui_label()

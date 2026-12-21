@@ -1,5 +1,6 @@
 //! The visible conversation is scoped to the current foreground. Keep
 //! transient UI actions and tool previews out of the saved model context.
+pub(crate) mod desk;
 mod groups;
 mod preview;
 use kiana_config::settings::schema::ToolDisplay;
@@ -13,6 +14,7 @@ use kiana_tui::text::visible_width;
 #[derive(Default)]
 pub(super) struct Feed {
     rows: Vec<Entry>,
+    speaker: Option<String>,
     pub(super) model_list: model_list::ModelList,
     extensions: std::collections::BTreeMap<(&'static str, String), String>,
     pub(super) expanded: bool,

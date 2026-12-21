@@ -5,6 +5,7 @@ mod compare;
 mod composer;
 mod controls;
 mod reply;
+mod transcript;
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 mod forms;
 mod keys;
@@ -157,6 +158,7 @@ struct Ui {
     back: Vec<(Page, String)>,
     offset: usize,
     max_offset: usize,
+    reader: transcript::Reader,
     chat_size: Option<(usize, usize, usize)>,
     filter: usize,
     form: Option<Form>,
@@ -177,6 +179,7 @@ struct Ui {
     shortcut: Option<&'static str>,
     find: Option<(Editor, String)>,
     quit: bool,
+    quit_confirmation: Option<Instant>,
 }
 
 impl Ui {
@@ -216,6 +219,7 @@ impl Ui {
             back: vec![],
             offset: 0,
             max_offset: usize::MAX,
+            reader: transcript::Reader::default(),
             chat_size: None,
             filter: 0,
             form: None,
@@ -236,6 +240,7 @@ impl Ui {
             shortcut: None,
             find: None,
             quit: false,
+            quit_confirmation: None,
         })
     }
 
@@ -274,34 +279,6 @@ impl Ui {
         }
     }
 
-    fn draft_for(&self, page: &Page) -> String {
-        let (team, role, design) = self.thread_for(page);
-        format!("{team}/{role}/{design}/{:?}", page.planning())
-    }
-    fn draft_key(&self) -> String {
-        self.draft_for(&self.page)
-    }
-    fn rejected_input(&self) -> bool {
-        if let Some((search, _)) = &self.find {
-            return search.rejected;
-        }
-        if let Some(cmd) = &self.cmd {
-            return cmd.rejected;
-        }
-        if let Some(form) = &self.form {
-            return form.fields.iter().any(|f| f.input.rejected);
-        }
-        self.page.chat()
-            && self
-                .drafts
-                .get(&self.draft_key())
-                .is_some_and(|e| e.rejected)
-    }
-
-    fn draft(&mut self) -> &mut Editor {
-        let key = self.draft_key();
-        self.drafts.entry(key).or_default()
-    }
     fn active_turns(&self) -> Vec<&Turn> {
         let (team, role, design) = self.thread();
         self.board
@@ -363,6 +340,7 @@ impl Ui {
         if self.page == Page::Dispatch && page != Page::Dispatch {
             self.card = None;
         }
+        self.reader.leave();
         self.page = page;
         self.chat_size = None;
         self.selected = key;
@@ -436,6 +414,16 @@ impl Ui {
 
     async fn poll_updates(&mut self) -> bool {
         let mut draw = false;
+        if self
+            .quit_confirmation
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.quit_confirmation = None;
+            if self.message == "再按一次 Ctrl+C 退出" {
+                self.message.clear();
+                draw = true;
+            }
+        }
         if self.pending.as_mut().is_some_and(reply::Reply::changed) && self.page == Page::Home {
             draw = true;
         }

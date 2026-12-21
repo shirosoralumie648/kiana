@@ -1,37 +1,25 @@
 //! 个人工作台只订阅本终端发起的一轮对话。浏览器和终端共享完成记录，草稿和流式预览各自保存。
 //! 预览可能被截断、重试或撤销。最终内容由工作台同步，不能把预览当作已完成的答复写入历史。
 use super::*;
-use kiana_ai::types::AssistantMessageEvent;
+use crate::agent_tui::desk::Conversation;
 use kiana_session::AgentSessionEvent;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Preview {
-    text: String,
+    conversation: Conversation,
     stage: String,
     changed: bool,
 }
 
 impl Preview {
     fn update(&mut self, event: &AgentSessionEvent) {
+        self.conversation.push(event);
         match event {
             AgentSessionEvent::MessageStart { message } if message.role() == "assistant" => {
-                self.text.clear();
                 self.stage.clear();
             }
-            AgentSessionEvent::MessageUpdate {
-                message,
-                assistant_message_event: AssistantMessageEvent::TextDelta { delta, .. },
-            } if message.role() == "assistant" => {
-                // 上限以字节计。末尾放不下完整 UTF-8 字符时截在前一字符的边界上。
-                let room = Editor::LIMIT.saturating_sub(self.text.len());
-                if room == 0 {
-                    return;
-                }
-                self.text
-                    .push_str(&delta[..delta.floor_char_boundary(room.min(delta.len()))]);
-                self.stage.clear();
-            }
+            AgentSessionEvent::MessageUpdate { .. } => self.stage.clear(),
             AgentSessionEvent::ToolExecutionStart { .. } => self.stage = "正在使用工具".into(),
             AgentSessionEvent::CompactionStart { .. } => self.stage = "正在整理上下文".into(),
             AgentSessionEvent::AutoRetryStart {
@@ -39,10 +27,9 @@ impl Preview {
                 max_attempts,
                 ..
             } => {
-                self.text.clear();
                 self.stage = format!("正在重试 {attempt}/{max_attempts}");
             }
-            _ => return,
+            _ => {}
         }
         self.changed = true;
     }
@@ -83,18 +70,14 @@ impl Reply {
         format!("{stage}  {}s", self.started.elapsed().as_secs())
     }
 
-    pub(super) fn text(&self) -> String {
-        let lock = self.preview.lock().unwrap_or_else(|e| e.into_inner());
-        if lock.text.is_empty() {
-            "正在处理…".into()
-        } else {
-            crate::terminal_ui::clean(&lock.text)
-        }
+    pub(super) fn with_live<T>(&self, paint: impl FnOnce(&mut Conversation) -> T) -> T {
+        let mut guard = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        paint(&mut guard.conversation)
     }
 }
 
 impl Ui {
-    pub(super) fn send_home(&mut self, text: &str, addressed: bool) -> Result<()> {
+    pub(super) fn send_home(&mut self, text: &str, addressed: bool, queue: bool) -> Result<()> {
         // Match AgentSession::prompt_at_desk before reserving a turn or discarding the draft.
         if text.len() > 16_384 {
             self.draft().unfold_all();
@@ -107,7 +90,18 @@ impl Ui {
             if self.page != Page::Home || addressed {
                 return Err("管家正在回复，草稿已保留。回到首页可以排队。".into());
             }
-            self.queue.push(&self.session, text)?;
+            if queue {
+                self.queue.push(&self.session, text)?;
+            } else {
+                let turn = self.pending.as_ref().ok_or("当前对话已结束。")?;
+                if turn.job.is_finished() {
+                    return Err("本轮已经结束，请再按 Enter 发送。".into());
+                }
+                self.client.steer_terminal(self.chat_revision, text)?;
+                turn.with_live(|turn| turn.steer(text));
+                self.sync_chat();
+                self.message = "已追加到本轮".into();
+            }
             return Ok(());
         }
         if self.model().is_none() {
@@ -124,7 +118,10 @@ impl Ui {
     fn begin_reply(&mut self, text: &str) -> Result<()> {
         self.client.begin_terminal(text)?;
         self.sync_chat();
-        let preview = Arc::new(Mutex::new(Preview::default()));
+        let preview = Arc::new(Mutex::new(Preview {
+            conversation: Conversation::start(&self.session, text),
+            ..Preview::default()
+        }));
         let sink = preview.clone();
         let listener = self.session.subscribe(Arc::new(move |event| {
             sink.lock().unwrap_or_else(|e| e.into_inner()).update(event);
@@ -164,8 +161,25 @@ impl Ui {
             .job
             .await
             .unwrap_or_else(|_| Err("本次回复中断。".into()));
-        match self.client.finish_terminal(outcome) {
-            Ok(()) => {
+        let settled = self.client.finish_terminal(outcome);
+        if settled.is_ok()
+            && let Some(at) = self.client.message_times().last().copied()
+            && let Some((question, answer)) = self.client.snapshot().0.last()
+        {
+            let mut turn = {
+                let mut guard = reply.preview.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut guard.conversation)
+            };
+            turn.finish(answer);
+            self.reader.record(at, question, turn);
+        }
+        match settled {
+            Ok(Some(missed)) => {
+                self.queue.pause();
+                self.retry = Some(missed);
+                self.message = "本轮已结束，追加内容未发送。按 Ctrl+R 取回。".into();
+            }
+            Ok(None) => {
                 self.message = if self.page == Page::Home {
                     String::new()
                 } else {

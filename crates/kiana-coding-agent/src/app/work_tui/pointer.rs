@@ -11,6 +11,7 @@ pub(super) enum Target {
     Input(Caret),
     Compose(ComposeAction),
     Latest,
+    Block(usize),
     Menu(usize),
     Item(String),
     Ticket(String, &'static str),
@@ -129,7 +130,11 @@ impl Ui {
             }
             Prepare(cmd) => self.prepare(cmd),
             Input(row) => self.hit_editor().seek(row, x),
-            Latest => self.offset = 0,
+            Latest => {
+                self.reader.leave();
+                self.offset = 0;
+            }
+            Block(i) => self.reader.toggle(i),
             Menu(i) => return self.menu_click(i).await,
             Member(id) => {
                 if self.page != Page::Thread(id.clone()) {

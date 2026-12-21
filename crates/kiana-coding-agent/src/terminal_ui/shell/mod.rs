@@ -62,6 +62,7 @@ struct State {
     closed: bool,
     failed: Option<String>,
     pending: Option<String>,
+    transfer: Option<String>,
     revision: u64,
     status: [Status; 2],
     choice: Option<Selection>,
@@ -85,6 +86,7 @@ impl Link {
                 closed: false,
                 failed: None,
                 pending: None,
+                transfer: None,
                 revision: 1,
                 status: Default::default(),
                 choice: None,
@@ -113,6 +115,7 @@ impl Link {
         if s.active != self.tab || s.closed {
             return;
         }
+        s.transfer = None;
         s.active = self.tab.other();
         s.pending = (!command.is_empty()).then(|| command.to_owned());
         s.revision += 1;
@@ -121,7 +124,34 @@ impl Link {
             self.open.notify_one();
         }
     }
+    pub(crate) fn offer(&self, command: &str) -> String {
+        self.state.borrow_mut().transfer = Some(command.to_owned());
+        let destination = match self.tab.other() {
+            Tab::Work => "Work",
+            Tab::Agent => "Agent",
+        };
+        let name = command.split_whitespace().next().unwrap_or_default();
+        format!("这是 {destination} 的命令，按 Enter 切到 {destination} 执行 {name}，Esc 取消")
+    }
+
+    /// Only the immediately following Enter confirms. Any intervening
+    /// key, pointer action or tab switch invalidates this command.
+    pub(crate) fn confirm(&self, key: &str) -> bool {
+        let command = self.state.borrow_mut().transfer.take();
+        let Some(command) = command else {
+            return false;
+        };
+        if matches_key(key, "enter") && !kiana_tui::keys::is_key_repeat(key) {
+            self.switch(&command);
+            return true;
+        }
+        matches_key(key, "escape") || matches_key(key, "ctrl+c")
+    }
+
     pub(super) fn handle(&self, event: &Input) -> bool {
+        if matches!(event, Input::Pointer(_)) {
+            self.state.borrow_mut().transfer = None;
+        }
         if let Input::Key(k) = event
             && (matches_key(k, "ctrl+tab")
                 || matches_key(k, "f12")

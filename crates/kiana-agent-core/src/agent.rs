@@ -1292,8 +1292,14 @@ impl Agent {
     }
 
     /// Queues a user-facing message that can be managed by its ID while pending.
-    pub fn enqueue_tracked_message(&self, kind: PendingMessageKind, message: AgentMessage) {
-        lock(self.pending_queue(kind)).enqueue(message, Some(PendingMessageId::next()));
+    pub fn enqueue_tracked_message(
+        &self,
+        kind: PendingMessageKind,
+        message: AgentMessage,
+    ) -> PendingMessageId {
+        let id = PendingMessageId::next();
+        lock(self.pending_queue(kind)).enqueue(message, Some(id));
+        id
     }
 
     pub fn tracked_message_count(&self) -> usize {

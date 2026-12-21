@@ -4,11 +4,6 @@ use super::*;
 impl Ui {
     pub(super) fn navigate(&mut self, k: &str) -> bool {
         let is = |name| matches_key(k, name);
-        if is("tab") || is("shift+tab") {
-            let delta = if is("tab") { 1 } else { ROOTS.len() - 1 };
-            self.root(ROOTS[(self.page.group() + delta) % ROOTS.len()].clone());
-            return true;
-        }
         for (i, page) in ROOTS.iter().enumerate() {
             if matches_key(k, &format!("f{}", i + 1)) {
                 if *page == Page::Projects

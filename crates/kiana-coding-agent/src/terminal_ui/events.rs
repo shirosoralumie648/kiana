@@ -29,6 +29,7 @@ pub(crate) struct Events {
     text: String,
     text_id: Option<String>,
     tools: BTreeMap<String, Tool>,
+    announced: BTreeMap<String, Value>,
     pending: BTreeMap<String, Dialog>,
     failure: Option<String>,
     interrupted: bool,
@@ -254,6 +255,13 @@ impl Events {
             "message_end" if event["message"]["role"] == "assistant" => {
                 let message = &event["message"];
                 self.end_message(&content(message), &mut output);
+                for call in message["content"].as_array().into_iter().flatten() {
+                    if call["type"] == "toolCall"
+                        && let Some(id) = call["id"].as_str()
+                    {
+                        self.announced.insert(id.to_owned(), call.clone());
+                    }
+                }
                 // An automatic retry may recover from a provider error.
                 self.failure = (message["stopReason"] == "error").then(|| {
                     message["errorMessage"]
@@ -262,6 +270,23 @@ impl Events {
                         .to_owned()
                 });
                 self.interrupted = message["stopReason"] == "aborted";
+            }
+            // The scheduler can reject unknown or invalid tools before
+            // emitting execution events. Their real result is still a message.
+            "message_end" if event["message"]["role"] == "toolResult" => {
+                let result = &event["message"];
+                if let Some(id) = result["toolCallId"].as_str()
+                    && let Some(call) = self.announced.remove(id)
+                {
+                    self.start_tool(
+                        &json!({"toolCallId":id,"toolName":call["name"],"args":call["arguments"]}),
+                        &mut output,
+                    );
+                    self.end_tool(
+                        &json!({"toolCallId":id,"result":result,"isError":result["isError"]}),
+                        &mut output,
+                    );
+                }
             }
             "tool_execution_start" => self.start_tool(event, &mut output),
             "tool_execution_update" => self.update_tool(event, &mut output),
@@ -282,6 +307,7 @@ impl Events {
         let Some(name) = event["toolName"].as_str() else {
             return;
         };
+        self.announced.remove(id);
         // The scheduler emits raw input before the tool normalizes provider
         // aliases. Match the same canonical arguments used by the policy hook.
         let mut args = event["args"].clone();

@@ -88,8 +88,10 @@ impl Ui {
             self.scroll = 0;
             return Ok(true);
         }
-        if is("ctrl+up") || is("ctrl+down") {
-            self.feed.move_focus(is("ctrl+up"));
+        use crate::terminal_ui::shortcuts::{Action::*, resolve};
+        let action = resolve(key);
+        if matches!(action, Some(PreviousTool | NextTool)) {
+            self.feed.move_focus(action == Some(PreviousTool));
             if self.feed.focus.is_none() {
                 self.scroll = 0;
             }

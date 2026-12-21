@@ -37,6 +37,7 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
 
 #[derive(Default)]
 pub(super) struct Scope {
+    pub(super) project: bool,
     pub(super) prefix: Option<String>,
     request: Option<PermissionRequest>,
     pub(super) editing: bool,
@@ -44,6 +45,13 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    pub(super) fn project() -> Self {
+        Self {
+            project: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn options(&mut self, reason: &str, source: &Value) -> Vec<Value> {
         let retry = reason.starts_with("沙箱拦下了这条命令");
         let mut options = vec![if retry {

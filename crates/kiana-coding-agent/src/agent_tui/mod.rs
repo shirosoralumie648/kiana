@@ -11,8 +11,10 @@ pub(crate) fn permission_name(mode: kiana_policy::PermissionMode) -> &'static st
 mod compact;
 mod composer;
 mod dialog;
+pub(crate) use dialog::project;
 mod diff;
 mod feed;
+pub(crate) use feed::desk;
 mod files;
 mod init;
 mod input;

@@ -129,15 +129,23 @@ class AgentMouse(Mouse):
 class WorkMouse(Mouse):
     args = ["work"]
 
+    def test_header_targets_open_sections_and_project(self):
+        self.point("Alt+2 进行中", "暂无进行中的工作")
+        self.point("项目", "连接第一个项目")
+        self.point("Alt+3 团队", "产品研发组")
+        self.point("Alt+1 管家", "和管家聊聊")
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_home_team_tabs_preview_and_member(self):
         self.point("使用团队模板", "产品研发组")
         self.point("内容工作室", "选题到定稿")
         self.point("＋ 内容工作室", "创建内容工作室")
         self.point("放弃", "我的团队")
-        self.point("F1 管家", "私人管家")
+        self.point("Alt+1 管家", "私人管家")
         self.point("产品研发组", "创建产品研发组")
         self.point("保存", "2 项可并行", index=-1)
-        self.point("F1 管家", "交互设计师")
+        self.point("Alt+1 管家", "交互设计师")
         self.point("交互设计师", "单聊只讨论问题")
         self.point("Esc", "和管家聊聊", index=-1)
         self.key("@交互", "@产品研发组/交互设计师")
@@ -155,7 +163,7 @@ class WorkMouse(Mouse):
         self.point("查找", "搜索标题")
         self.key("内容工作室", "选题到定稿")
         self.point("＋ 内容工作室", "Enter 选择")
-        self.point("F1 管家", "保留草稿")
+        self.point("Alt+1 管家", "保留草稿")
         self.assertFalse(self.requests)
         self.quit()
 
@@ -177,7 +185,7 @@ class WorkMouse(Mouse):
         self.point("R 运行", "本次目标", index=-1)
         self.point("Ctrl+S", "任务已入队")
         self.expect("3/4 步已完成")
-        self.point("F1 管家", "等你验收")
+        self.point("Alt+1 管家", "等你验收")
         self.point("等你验收", "Y 确认")
         self.assertIn("3/4 步已完成", "\n".join(self.rows().values()))
         self.point("Y 确认", "确认当前版本", index=-1)
@@ -191,16 +199,16 @@ class WorkMouse(Mouse):
         self.point("@成员名", "@管家")
         self.point("@管家", "Enter 发送")
         self.key("你好", "@管家 你好")
-        self.point("F6 项目", "连接第一个项目")
-        self.point("F1 管家", "@管家 你好")
+        self.point("项目", "连接第一个项目")
+        self.point("Alt+1 管家", "@管家 你好")
         self.assertFalse(self.requests)
         self.quit()
 
     def test_wheel_in_lists_and_help(self):
-        self.point("F7 团队", "产品研发组")
+        self.point("Alt+3 团队", "产品研发组")
         self.point("＋ 产品研发组", "2 / 4", button=65)
         self.point("＋ 内容工作室", "1 / 4", button=64)
-        self.point("F1 管家", "和管家聊聊")
+        self.point("Alt+1 管家", "和管家聊聊")
         self.point("帮助", "输入搜索", index=-1)
         self.point("输入搜索", "打开帮助", button=65)
         self.point("输入搜索", "通用", button=64)

@@ -11,6 +11,7 @@ pub(super) struct Position {
 pub(in crate::agent_tui) struct Transcript {
     pub(in crate::agent_tui) lines: Vec<String>,
     pub(in crate::agent_tui) tools: Vec<(usize, usize)>,
+    pub(super) positions: Vec<(usize, usize)>,
 }
 
 impl Position {
@@ -38,6 +39,7 @@ impl Feed {
             return Transcript {
                 lines: Vec::new(),
                 tools: Vec::new(),
+                positions: Vec::new(),
             };
         }
         let anchor = self
@@ -107,6 +109,7 @@ impl Feed {
         let mut visible = Transcript {
             lines: Vec::new(),
             tools: Vec::new(),
+            positions: Vec::new(),
         };
         for (id, tool, block) in groups.into_iter().rev() {
             if skip >= block.len() {
@@ -116,6 +119,7 @@ impl Feed {
             if visible.lines.is_empty() && *scroll > 0 {
                 self.view.anchor = Some((id, skip, *scroll));
             }
+            visible.positions.push((visible.lines.len(), id));
             if tool && skip == 0 {
                 visible.tools.push((visible.lines.len(), id));
             }
@@ -167,7 +171,7 @@ impl Feed {
             {
                 let title = match row {
                     Entry::User(_) => "你",
-                    Entry::Message(_, _) => "Kiana",
+                    Entry::Message(_, _) => self.speaker.as_deref().unwrap_or("Kiana"),
                     _ => "提示",
                 };
                 lines.push(format!(
@@ -186,7 +190,17 @@ impl Feed {
             }
             Entry::Message(_, s) if s.is_empty() => {}
             Entry::Message(_, s) => {
-                lines.push(format!(" {} {}", t.mark(), t.ink(Mint, "Kiana")));
+                lines.push(format!(
+                    " {} {}",
+                    t.mark(),
+                    t.ink(
+                        Mint,
+                        &clip(
+                            self.speaker.as_deref().unwrap_or("Kiana"),
+                            w.saturating_sub(4)
+                        )
+                    )
+                ));
                 for line in prose::render(t, s, w.saturating_sub(3)) {
                     lines.push(format!("   {line}"));
                 }
