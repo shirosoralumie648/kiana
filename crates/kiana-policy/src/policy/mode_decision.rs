@@ -192,6 +192,53 @@ pub(super) fn base_decision(
     }
 }
 
+fn workspace_execution(
+    policy: &PermissionPolicy,
+    request: &PermissionRequest,
+) -> PermissionDecision {
+    let untrustworthy = request.analysis_incomplete
+        || command::unsafe_leading_env(&request.command_tokens)
+        || request.shell.as_ref().is_some_and(|shell| {
+            shell
+                .subcommands
+                .iter()
+                .any(|segment| command::unsafe_leading_env(&segment.words))
+        })
+        || request
+            .shell
+            .as_ref()
+            .is_some_and(|shell| !shell.is_trustworthy())
+        || command::has_inline_interpreter_script(&request.command_tokens);
+    if untrustworthy && request.session_control_flow() && !request.is_dangerous() {
+        // The allowlist parser recognizes a bounded grammar. Keep
+        // prompting and never treat the compound script as an argv prefix.
+        PermissionDecision::Ask {
+            prompt: request.approval_message(),
+            reason: "approve this exact shell control flow before execution".to_string(),
+        }
+    } else if untrustworthy || request.is_dangerous() {
+        PermissionDecision::Ask {
+        prompt: request.approval_message(),
+        reason: "shell command is dangerous or its analysis is incomplete; it cannot be proven to stay inside the workspace".to_string(),
+    }
+    } else if request.network {
+        PermissionDecision::Ask {
+            prompt: request.approval_message(),
+            reason: "command may access the network".to_string(),
+        }
+    } else if !paths_within_workspace(&request.paths, &policy.workspace_roots)
+        || !paths_within_workspace(&request.read_paths, &policy.workspace_roots)
+    {
+        PermissionDecision::Ask {
+            prompt: request.approval_message(),
+            reason: "command reads or writes paths outside the workspace".to_string(),
+        }
+    } else {
+        PermissionDecision::Allow {
+            reason: "command runs inside the workspace sandbox".to_string(),
+        }
+    }
+}
 fn workspace_decision(
     policy: &PermissionPolicy,
     request: &PermissionRequest,
@@ -246,43 +293,7 @@ fn workspace_decision(
                 }
             }
         }
-        ActionKind::Execute => {
-            let untrustworthy = request.analysis_incomplete
-                || command::unsafe_leading_env(&request.command_tokens)
-                || request.shell.as_ref().is_some_and(|shell| {
-                    shell
-                        .subcommands
-                        .iter()
-                        .any(|segment| command::unsafe_leading_env(&segment.words))
-                })
-                || request
-                    .shell
-                    .as_ref()
-                    .is_some_and(|shell| !shell.is_trustworthy())
-                || command::has_inline_interpreter_script(&request.command_tokens);
-            if untrustworthy || request.is_dangerous() {
-                PermissionDecision::Ask {
-                    prompt: request.approval_message(),
-                    reason: "shell command is dangerous or its analysis is incomplete; it cannot be proven to stay inside the workspace".to_string(),
-                }
-            } else if request.network {
-                PermissionDecision::Ask {
-                    prompt: request.approval_message(),
-                    reason: "command may access the network".to_string(),
-                }
-            } else if !paths_within_workspace(&request.paths, &policy.workspace_roots)
-                || !paths_within_workspace(&request.read_paths, &policy.workspace_roots)
-            {
-                PermissionDecision::Ask {
-                    prompt: request.approval_message(),
-                    reason: "command reads or writes paths outside the workspace".to_string(),
-                }
-            } else {
-                PermissionDecision::Allow {
-                    reason: "command runs inside the workspace sandbox".to_string(),
-                }
-            }
-        }
+        ActionKind::Execute => workspace_execution(policy, request),
         // SEC-01-02：内建非文件工具（task/skill 等）可以沿用放行语义；由扩展/
         // SDK 注册的工具不是内建能力，默认必须 Ask。它们可以执行宿主侧副作用
         // （部署、远程 API、网络访问），不能仅凭 workspace 模式免审。
@@ -350,6 +361,30 @@ fn is_protected_name(name: &std::ffi::OsStr, case_insensitive: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_does_not_call_recognized_control_flow_dangerous_or_auto_grant_it() {
+        let policy = PermissionPolicy::new(PermissionMode::Workspace, "/repo");
+        for (command, expected) in [
+            ("for i in 1 2 3 4 5 6; do echo line $i; sleep 1; done", true),
+            ("for i in 1 2; do rm file; done", false),
+            ("for i in 1 2; do echo $(unknown); done", false),
+        ] {
+            let req = PermissionRequest::from_tool_call(
+                "bash",
+                &serde_json::json!({"command":command}),
+                "/repo",
+            );
+            let PermissionDecision::Ask { reason, .. } = workspace_decision(&policy, &req) else {
+                panic!("compound script must be reviewed");
+            };
+            assert_eq!(
+                reason == "approve this exact shell control flow before execution",
+                expected,
+                "{command} {reason}"
+            );
+        }
+    }
 
     #[test]
     fn case_insensitive_protected_subpaths_block_mixed_case_git_and_kiana() {

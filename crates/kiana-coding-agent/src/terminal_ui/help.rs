@@ -1,5 +1,6 @@
 //! Shared, searchable help overlay for the Agent and Work terminals.
 use super::{Editor, matches_key, style::*};
+use kiana_tui::text::{visible_width, wrap_text_with_ansi};
 use std::cell::Cell;
 
 struct Item {
@@ -368,6 +369,7 @@ pub(crate) struct Help {
     query: Editor,
     offset: Cell<usize>,
     capacity: Cell<usize>,
+    width: Cell<usize>,
 }
 
 impl Help {
@@ -377,6 +379,7 @@ impl Help {
             query: Editor::default(),
             offset: Cell::new(0),
             capacity: Cell::new(1),
+            width: Cell::new(80),
         }
     }
 
@@ -438,6 +441,13 @@ impl Help {
         let query = self.query.text.to_lowercase();
         let mut lines = Vec::new();
         let mut last_group = "";
+        let width = self.width.get().max(2);
+        let key_width = ITEMS
+            .iter()
+            .filter(|item| if self.work { item.work } else { item.agent })
+            .map(|item| visible_width(item.key))
+            .max()
+            .unwrap_or(0);
         for item in ITEMS
             .iter()
             .filter(|item| if self.work { item.work } else { item.agent })
@@ -452,12 +462,23 @@ impl Help {
             }
             if item.group != last_group {
                 last_group = item.group;
-                lines.push((true, format!("  {}", item.group)));
+                let indent = if width >= 4 { "  " } else { "" };
+                for part in wrap_text_with_ansi(item.group, width - indent.len()) {
+                    lines.push((true, format!("{indent}{part}")));
+                }
             }
-            lines.push((false, format!("    {:<20} {}", item.key, item.description)));
+            lines.extend(
+                item_lines(item, width, key_width)
+                    .into_iter()
+                    .map(|line| (false, line)),
+            );
         }
         if lines.is_empty() {
-            lines.push((false, "  没有匹配项".into()));
+            lines.extend(
+                wrap_text_with_ansi("没有匹配项", width)
+                    .into_iter()
+                    .map(|line| (false, line)),
+            );
         }
         lines
     }
@@ -476,6 +497,7 @@ impl Help {
                 Mint,
             );
         }
+        self.width.set(width);
         let lines = self.lines();
         let capacity = height.saturating_sub(height.min(2));
         self.capacity.set(capacity);
@@ -491,92 +513,42 @@ impl Help {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kiana_tui::text::{strip_terminal_sequences, visible_width};
-
-    #[test]
-    fn help_filters_scrolls_and_closes() {
-        let mut help = Help::new(false);
-        help.key("模");
-        help.key("型");
-        let rows = help.render(Theme::Plain, 80, 24).join("\n");
-        assert!(rows.contains("/model"));
-        assert!(!rows.contains("Ctrl+G"));
-        assert!(help.key("\x1b"));
-        let mut help = Help::new(true);
-        for _ in 0..50 {
-            help.key("\x1b[B");
-        }
-        assert!(help.offset.get() > 0);
-        help.key("\x1b[A");
-        assert!(help.offset.get() < help.lines().len());
-    }
-
-    #[test]
-    fn resize_and_wheel_clamp_to_visible_capacity() {
-        let mut help = Help::new(true);
-        help.render(Theme::Plain, 80, 5);
-        help.key("\x1bOF");
-        assert_eq!(help.offset.get(), help.lines().len() - 3);
-        help.wheel(super::super::mouse::Gesture::Up);
-        assert_eq!(help.offset.get(), help.lines().len() - 4);
-        help.wheel(super::super::mouse::Gesture::Down);
-        assert_eq!(help.offset.get(), help.lines().len() - 3);
-        help.render(Theme::Plain, 80, 24);
-        assert_eq!(help.offset.get(), help.lines().len().saturating_sub(22));
-        help.key("\x1bOH");
-        assert_eq!(help.offset.get(), 0);
-        help.key("\x1b[6~");
-        assert_eq!(help.offset.get(), 22.min(help.max_offset()));
-        help.key("\x1b[5~");
-        assert_eq!(help.offset.get(), 0);
-        assert!(help.key("\x03"));
-    }
-
-    #[test]
-    fn work_and_agent_specific_help_remains_searchable() {
-        let mut work = Help::new(true);
-        work.query = Editor::new("项目与连接");
-        assert!(
-            work.lines()
-                .iter()
-                .any(|(_, text)| text.contains("work link"))
+// Keep one stable description column when there is room; on narrow screens,
+// give the key and description separate wrapped rows instead of truncating them.
+fn item_lines(item: &Item, width: usize, key_width: usize) -> Vec<String> {
+    let indent = if width >= 8 { 4 } else { 0 };
+    let padding = " ".repeat(indent);
+    let key_cells = visible_width(item.key);
+    if width >= indent + key_width + 2 + 12 {
+        let column = indent + key_width + 2;
+        let descriptions = wrap_text_with_ansi(item.description, width - column);
+        let first = format!(
+            "{padding}{}{}  {}",
+            item.key,
+            " ".repeat(key_width - key_cells),
+            descriptions[0]
         );
-        work.query = Editor::new("kiana work --classic");
-        assert!(
-            work.lines()
-                .iter()
-                .any(|(_, text)| text.contains("--classic"))
+        let mut lines = vec![first];
+        lines.extend(
+            descriptions
+                .into_iter()
+                .skip(1)
+                .map(|line| format!("{}{line}", " ".repeat(column))),
         );
-        let mut agent = Help::new(false);
-        agent.query = Editor::new("/copy");
-        assert!(agent.lines().iter().any(|(_, text)| text.contains("/copy")));
-    }
-
-    #[test]
-    fn help_respects_viewport_and_tab_specific_entries() {
-        for (width, height) in [(80, 24), (20, 5), (1, 2), (0, 5)] {
-            let rows = Help::new(true).render(Theme::Plain, width, height);
-            assert!(rows.len() <= height);
-            assert!(rows.iter().all(|row| visible_width(row) <= width));
-            assert!(
-                rows.iter()
-                    .all(|row| !strip_terminal_sequences(row).contains('\x1b'))
-            );
-        }
-        assert!(
-            Help::new(false)
-                .lines()
-                .iter()
-                .any(|(_, line)| line.contains("Shift+Tab"))
+        lines
+    } else {
+        let mut lines: Vec<String> = wrap_text_with_ansi(item.key, width - indent)
+            .into_iter()
+            .map(|line| format!("{padding}{line}"))
+            .collect();
+        lines.extend(
+            wrap_text_with_ansi(item.description, width - indent)
+                .into_iter()
+                .map(|line| format!("{padding}{line}")),
         );
-        assert!(
-            Help::new(true)
-                .lines()
-                .iter()
-                .any(|(_, line)| line.contains("Shift+Tab"))
-        );
+        lines
     }
 }
+
+#[cfg(test)]
+mod tests;

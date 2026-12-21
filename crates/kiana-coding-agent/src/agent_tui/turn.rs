@@ -151,7 +151,8 @@ impl Ui {
                     self.retry.ready =
                         self.retry.request.is_some() && msg["params"]["turn"]["status"] == "failed";
                     if self.retry.ready {
-                        self.feed.note(false, "r 重试   ↑ 取回刚才的消息");
+                        self.feed
+                            .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
                     } else {
                         self.retry.request = None;
                     }

@@ -113,7 +113,7 @@ class Display(mouse.Mouse):
         self.assertIn("contextWindow", self.send("/model info", "contextWindow"))
         self.quit()
 
-    def test_connection_refused_is_fast_then_r_resends_the_same_message(self):
+    def test_connection_refused_is_fast_then_enter_resends_without_stealing_typed_r(self):
         self.quit()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -124,7 +124,7 @@ class Display(mouse.Mouse):
             self.launch_agent()
             start = time.monotonic()
             label = "ORIGINAL-PROMPT-原文"
-            self.send(label, "r 重试")
+            self.send(label, "Enter 重试")
             self.assertLess(time.monotonic() - start, 5)
             self.assertIn("服务拒绝连接", "\n".join(self.rows().values()))
         server = ThreadingHTTPServer(endpoint, DisplayModel)
@@ -132,7 +132,9 @@ class Display(mouse.Mouse):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        self.key("r","ROW-49")
+        self.key("run tests", "run tests")
+        self.assertFalse(server.requests)
+        self.key("\x15\r", "ROW-49")
         self.assertEqual(len(server.requests), 1)
         self.assertIn(label, str(server.requests[0]["messages"][-1]))
         self.quit()

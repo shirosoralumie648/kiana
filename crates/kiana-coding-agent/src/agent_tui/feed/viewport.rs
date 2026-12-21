@@ -145,18 +145,34 @@ impl Feed {
         height: usize,
     ) -> Vec<String> {
         let mut lines = Vec::new();
+        let mut saw_reply = false;
         for (id, row) in self.rows.iter().enumerate().rev() {
             if lines.len() >= height {
                 break;
             }
-            if matches!(row, Entry::Message(..) | Entry::User(_)) {
-                lines.extend(
-                    self.block(t, w, id, row)
-                        .into_iter()
-                        .rev()
-                        .take(height - lines.len()),
-                );
+            if !self.visible(id) {
+                continue;
             }
+            let mut block = Vec::new();
+            match row {
+                // Never duplicate the operation awaiting authorization. Previous
+                // calls stay compact even if expanded in the main transcript.
+                Entry::Tool(item)
+                    if matches!(text(&item["status"]), "completed" | "failed" | "declined") =>
+                {
+                    self.render_tool(item, t, w, &mut block, false);
+                }
+                Entry::Group(_) | Entry::Message(..) | Entry::User(_) => {
+                    saw_reply |= matches!(row, Entry::Message(..) | Entry::User(_));
+                    block = self.block(t, w, id, row);
+                }
+                _ => continue,
+            }
+            let room = height.saturating_sub(lines.len() + if saw_reply { 0 } else { 2 });
+            if matches!(row, Entry::Tool(_)) {
+                block.truncate(room);
+            }
+            lines.extend(block.into_iter().rev().take(room));
         }
         lines.resize(height, String::new());
         lines.reverse();

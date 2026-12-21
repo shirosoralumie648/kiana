@@ -101,3 +101,59 @@ fn thoughts_and_answers_end_a_lookup_run() {
     assert!(s.find("0.txt") < s.find("结论") && s.find("结论") < s.find("1.txt"));
     assert!(!s.contains("个文件"));
 }
+
+#[test]
+fn compact_diff_skips_newline_metadata_before_counting_and_keeps_source_lines() {
+    let mut feed = Feed::default();
+    let patch = "-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n+\\ No newline at end of file\n-\\ No newline at end of file\n+5\n+6\n+7\n+8\n+9\n";
+    let change = json!({"id":99,"type":"fileChange","status":"completed",
+        "changes":[{"path":"main.py","kind":{"type":"update"},"diff":patch}]});
+    feed.start_tool(&change);
+    feed.end_tool(&change);
+    let collapsed = view(&mut feed);
+    assert!(collapsed.contains("+7 −2"), "{collapsed}");
+    assert!(
+        collapsed.contains("+8") && !collapsed.contains("+9"),
+        "{collapsed}"
+    );
+    assert!(collapsed.contains("还有 1 行"), "{collapsed}");
+    assert!(
+        collapsed.contains("+\\ No newline at end of file"),
+        "{collapsed}"
+    );
+    assert!(
+        collapsed.contains("-\\ No newline at end of file"),
+        "{collapsed}"
+    );
+    // Both views retain the two literal +/- lines. Expanded rows also
+    // carry the two metadata lines, each prefixed by the panel gutter.
+    assert_eq!(
+        collapsed.matches("\\ No newline at end of file").count(),
+        2,
+        "{collapsed}"
+    );
+    feed.toggle_all();
+    let expanded = view(&mut feed);
+    assert_eq!(
+        expanded.matches("\\ No newline at end of file").count(),
+        4,
+        "{expanded}"
+    );
+    assert!(expanded.contains("+9"));
+}
+
+#[test]
+fn added_file_may_contain_the_literal_metadata_text() {
+    let mut feed = Feed::default();
+    let change = json!({"id":100,"type":"fileChange","status":"completed",
+        "changes":[{"path":"new.txt","kind":{"type":"add"},"diff":"\\ No newline at end of file\nnext"}]});
+    feed.start_tool(&change);
+    feed.end_tool(&change);
+    let collapsed = view(&mut feed);
+    assert!(
+        collapsed.contains("+\\ No newline at end of file"),
+        "{collapsed}"
+    );
+    assert!(collapsed.contains("+next"), "{collapsed}");
+    assert!(collapsed.contains("+2 −0"), "{collapsed}");
+}

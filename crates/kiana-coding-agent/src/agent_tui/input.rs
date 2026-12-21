@@ -218,7 +218,7 @@ impl Ui {
         if !self.work && action == Some(Chat::Permissions) {
             return self.cycle_permission();
         }
-        if key == "r"
+        if is("enter")
             && self.retry.ready
             && !self.events.active()
             && self.images.is_empty()

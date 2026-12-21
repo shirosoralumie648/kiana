@@ -31,6 +31,11 @@ fn diff(item: &Value, t: Theme, width: usize, lines: &mut Vec<String>) {
     for change in item["changes"].as_array().into_iter().flatten() {
         let new = change["kind"]["type"] == "add";
         for line in text(&change["diff"]).lines() {
+            // Unified-diff metadata is not a source line. Added files carry
+            // raw content instead, where the same text may be literal.
+            if !new && line == "\\ No newline at end of file" {
+                continue;
+            }
             total += 1;
             let color = if new || line.starts_with('+') {
                 added += 1;

@@ -123,13 +123,60 @@ class SessionGrants(mouse.Mouse):
         self.quit()
 
 
+
+class ApprovalHistoryModel(agent.Model):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        n = sum(m["role"] == "tool" for m in request["messages"])
+        if n == 0:
+            self.chunk({"content": "先检查现场，再运行测试"})
+            self.tool("read", dict(path="main.py"))
+        elif n == 1:
+            self.tool("edit", dict(path="main.py", edits=[
+                dict(oldText="print(17)", newText="print(19)")
+            ]))
+        elif n == 2:
+            self.tool("bash", {"command": "for i in 1 2 3 4 5 6; do echo line $i; sleep 1; done"})
+        else:
+            self.chunk({"content": "已收到决定"}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class ApprovalHistory(mouse.Mouse):
+    args = ["--app", "agent", "--permission-mode", "default"]
+    width = 88
+    height = 36
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = ApprovalHistoryModel
+        (self.project / "main.py").write_text("print(17)")
+        super().launch_agent()
+
+    def test_execution_card_shows_prior_edit_and_exact_scope(self):
+        self.send("fix main.py", "仅允许这一次")
+        self.key("1", "请求运行命令")
+        view = "\n".join(self.rows().values())
+        self.assertIn("先检查现场，再运行测试", view)
+        self.assertIn("print(17)", view)
+        self.assertIn("print(19)", view)
+        self.assertIn("本会话允许这条命令", view)
+        self.assertNotIn("高风险", view)
+        self.assertNotIn("命令可能有危险", view)
+        self.key("\x1b", "已收到决定")
+        self.quit()
+
+
 class StreamingTool(BlocksTerminal):
     args = ["--app", "agent", "--permission-mode", "default"]
 
     def test_last_lines_paint_before_the_command_finishes(self):
         view = self.send("BLOCK_LIVE", "请求运行命令")
         self.assertNotIn("高风险", view)
-        self.assertIn("本会话允许同类命令", view)
+        self.assertIn("本会话允许这条命令", view)
         self.key("1", "STREAM-1")
         for i in range(2, 7):
             live = self.expect(f"STREAM-{i}", 3)

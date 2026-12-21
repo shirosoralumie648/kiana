@@ -29,6 +29,7 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
         "write targets a protected subdirectory (.git/.kiana)" => "将写入受保护的目录（.git 或 .kiana）。",
         "write analysis is incomplete, so the target cannot be proven to be inside the workspace" => "无法确认所有写入路径都在工作区内。",
         "shell command is dangerous or its analysis is incomplete; it cannot be proven to stay inside the workspace" => "命令可能有危险或无法完整分析，无法确认操作范围仅限工作区。",
+        "approve this exact shell control flow before execution" => "请确认本次循环或组合命令。会话授权仅限这条完整命令。",
         "command may access the network" => "命令可能访问网络。",
         "command reads or writes paths outside the workspace" => "命令会读写工作区以外的路径。",
         other => other,
@@ -75,7 +76,7 @@ impl Scope {
                 self.request = Some(request);
                 json!({"label":"2 本会话允许同类命令","description":"按以上前缀匹配 · e 修改前缀"})
             } else if request.command.is_some() {
-                json!({"label":"2 本会话允许同类命令","description":"仅限当前目录下完全相同的命令"})
+                json!({"label":"2 本会话允许这条命令","description":"仅限当前目录下完全相同的命令"})
             } else {
                 json!({"label":"2 本会话都允许","description":"同一工具和目标，切换权限后清除"})
             };

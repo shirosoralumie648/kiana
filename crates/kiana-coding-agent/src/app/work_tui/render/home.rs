@@ -350,13 +350,13 @@ impl Ui {
                 ));
             }
             hits.row(0, lines.len() + 1, w, pointer::tab(6));
-            lines.extend([String::new(), t.key("F7", "切换或创建团队")]);
+            lines.extend([String::new(), t.key("Alt+3", "切换或创建团队")]);
         } else {
             hits.row(0, lines.len(), w, pointer::tab(6));
             hits.row(0, lines.len() + 2, w, pointer::tab(6));
             lines.push(t.ink(Strong, "我的团队"));
             lines.push(String::new());
-            lines.push(t.key("F7", "浏览团队模板"));
+            lines.push(t.key("Alt+3", "浏览团队模板"));
             for team in templates().iter().take(3) {
                 hits.row(0, lines.len(), w, Target::Template(format!("+{}", team.id)));
                 lines.push(t.ink(Hint, &clip(&format!("   {}", team.name), w)));
@@ -371,7 +371,7 @@ impl Ui {
         let start = lines.len();
         if projects > 0 {
             lines.push(pair(
-                &t.key("F6", "项目进展"),
+                &t.key("/projects", "项目进展"),
                 &t.ink(Hint, &format!("{projects} 个项目")),
                 w,
             ));
@@ -381,7 +381,7 @@ impl Ui {
                 lines.push(t.ink(Text, &clip(&format!("{name} · {status}"), w)));
             }
         } else {
-            lines.push(t.key("F6", "查看项目接入方式"))
+            lines.push(t.key("/projects", "查看项目接入方式"))
         }
         hits.area(0, start, w, lines.len() - start, pointer::tab(5));
         hits.row(0, lines.len(), w, Target::Prepare("/web"));

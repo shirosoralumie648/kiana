@@ -25,7 +25,9 @@ class ChineseProvider(agent.Model):
         self.server.requests.append(request)
         summary = summary_request(request)
         prompt = json.dumps(request.get("messages", []), ensure_ascii=False)
-        input_tokens = estimate(prompt)
+        # Also replay the reviewer's coarser JSON length / 4 server.
+        by_json = getattr(self.server, "json_accounting", False)
+        input_tokens = len(json.dumps(request["messages"])) // 4 if by_json else estimate(prompt)
         tool = not summary and "TOOL_CHAIN_53" in prompt and not any(
             message.get("role") == "tool" for message in request.get("messages", []))
         if tool:
@@ -39,8 +41,9 @@ class ChineseProvider(agent.Model):
             text = "## Goal\n保留中文会话背景。\n## Progress\n已有多轮讨论。\n## Next Steps\n继续处理用户的新问题。"
         else:
             self.server.turns += 1
-            text = "这是一段中文回复，用于检验上下文压缩。" * 120 + f"\n回合回复{self.server.turns:02}"
-        output_tokens = estimate(text)
+            count = 54 if by_json else 120
+            text = "这是一段中文回复，用于检验上下文压缩。" * count + f"\n回合回复{self.server.turns:02}"
+        output_tokens = len(json.dumps(text)) // 4 if by_json else estimate(text)
         self.server.usages.append((summary, input_tokens + output_tokens))
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -74,7 +77,7 @@ class ChineseCompaction(agent.Terminal):
         models = json.loads(path.read_text())
         for model in models["providers"]["fixture"]["models"]:
             model["contextWindow"] = 32000
-            model["maxTokens"] = 1024
+            model["maxTokens"] = 2048 if "json_length_provider" in self._testMethodName else 1024
         path.write_text(json.dumps(models))
         super().launch_agent()
 
@@ -127,6 +130,20 @@ class ChineseCompaction(agent.Terminal):
         self.assertGreaterEqual(max(usage for summary, usage in self.server.usages if not summary), 25600)
         self.assertLess(max(usage for summary, usage in self.server.usages if not summary), 32000)
         self.verify_recent_after_compaction(sent)
+        self.quit()
+
+    def test_json_length_provider_runs_eighteen_turns_without_an_overflow(self):
+        self.server.json_accounting = True
+        for i in range(1, 19):
+            message = f"第{i:02}轮请记住这个要求。" + "核对中文回复。" * 10
+            self.send(message, f"回合回复{i:02}")
+            self.output += work.drain_pty(self.master, lambda: False, time.monotonic() + .45)
+        self.assertEqual(self.server.turns, 18)
+        self.assertGreaterEqual(max(n for summary, n in self.server.usages if not summary), 25600)
+        self.assertTrue(any(summary for summary, _ in self.server.usages), self.server.usages)
+        self.wait_output("已压缩")
+        self.assertLess(max(n for summary, n in self.server.usages if not summary), 32000)
+        self.assertNotIn("输入超出上下文窗口".encode(), self.output)
         self.quit()
 
     def test_off_blocks_automatic_compaction_but_manual_compact_works(self):
