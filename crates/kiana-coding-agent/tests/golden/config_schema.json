@@ -1052,6 +1052,27 @@
       },
       "description": "后台任务并发数和保留时长。"
     },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "compiler": {
+              "type": "string",
+              "enum": [
+                "off",
+                "shadow",
+                "on"
+              ]
+            }
+          }
+        }
+      },
+      "description": "Work 上下文编译模式。"
+    },
     "workEngagement": {
       "type": "object",
       "additionalProperties": false,

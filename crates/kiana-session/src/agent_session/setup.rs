@@ -471,45 +471,6 @@ pub(super) fn output_language_from(
     .or_else(|| read(resolved.env_default_value("output_language")))
 }
 
-/// 校验一次即将分发的请求是否由会话编译器签发（faux 脚本化 provider 除外）。
-/// 主请求、子代理与内部摘要共用这一实现：digest 覆盖 LLM 消息与回放出的工具名，
-/// 匹配即消费；缺失或漂移都写回 typed error，调用方零请求。
-#[allow(clippy::result_large_err)]
-pub(super) fn verify_dispatch_attestation(
-    model: &Model,
-    context: &TranscriptContext,
-    attestations: &Mutex<Vec<crate::work_context::RequestAttestation>>,
-    last_scope_error: &Mutex<Option<crate::work_context::ContextScopeError>>,
-) -> Result<(), kiana_ai::AiError> {
-    if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
-        return Ok(());
-    }
-    let digest = crate::work_context::wire_digest(&context.as_context().messages);
-    let mut slot = lock(attestations);
-    match slot.iter().rposition(|item| item.digest == digest) {
-        Some(index) => {
-            slot.remove(index);
-            Ok(())
-        }
-        None => {
-            let error = if slot.is_empty() {
-                crate::work_context::ContextScopeError::ContextAttestationMissing
-            } else {
-                crate::work_context::ContextScopeError::ContextAttestationMismatch {
-                    expected: slot
-                        .last()
-                        .map(|item| item.digest.chars().take(16).collect())
-                        .unwrap_or_default(),
-                    actual: digest.chars().take(16).collect(),
-                }
-            };
-            drop(slot);
-            *lock(last_scope_error) = Some(error.clone());
-            Err(error.to_ai_error())
-        }
-    }
-}
-
 /// 用会话策略包装一个原始流函数：先处理 pending 错误/作用域错误，再校验 dispatch
 /// attestation，最后按 `apply_policy_in_wrapper` 应用 request policy。
 ///
@@ -518,11 +479,13 @@ pub(super) fn wrap_stream_with_session_policy(
     original_stream: StreamFn,
     apply_policy_in_wrapper: bool,
     pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>>,
-    pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>>,
+    pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>>,
     pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
     last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
+    core: Arc<Mutex<Weak<Core>>>,
 ) -> StreamFn {
     Arc::new(move |model, context, options| {
+        let core = lock(&core).clone();
         let original = Arc::clone(&original_stream);
         let pending = lock(&pending_stream_error).take();
         let pending_scope = lock(&pending_context_error).take();
@@ -536,14 +499,25 @@ pub(super) fn wrap_stream_with_session_policy(
                 *lock(&last_scope_error) = Some(error.clone());
                 return Err(error.to_ai_error());
             }
-            verify_dispatch_attestation(&model, &context, &attestations, &last_scope_error)?;
+            let (context, report) = verify_dispatch_attestation(
+                &core,
+                &model,
+                context,
+                &attestations,
+                &last_scope_error,
+                false,
+            )?;
             let mut options = options;
             if apply_policy_in_wrapper {
                 let mut simple = options.take().unwrap_or_default();
                 apply_session_request_policy(&model, &context, &mut simple)?;
                 options = Some(simple);
             }
-            original(model, context, options).await
+            let stream = original(model, context, options).await?;
+            if let Some(report) = report {
+                report.observe(&stream, core);
+            }
+            Ok(stream)
         })
     })
 }

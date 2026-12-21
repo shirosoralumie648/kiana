@@ -36,6 +36,27 @@ impl OutputArchive {
             .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
     }
 
+    /// Stable, scope-bound reference for a projected tool result or a
+    /// compacted turn. Shadow compilation computes the same name without
+    /// writing anything. A conflicting or incomplete old copy is never used.
+    pub fn snapshot(&self, source: &str, body: &str, persist: bool) -> Result<String, String> {
+        use kiana_core::artifact_store::redact_secrets;
+        use sha2::{Digest, Sha256};
+        let (safe, _) = redact_secrets(body);
+        let mut hash = Sha256::new();
+        hash.update(source.as_bytes());
+        hash.update([0]);
+        hash.update(safe.as_bytes());
+        let id = format!("{}-{}", self.scope, hex::encode(&hash.finalize()[..16]));
+        if persist
+            && self.store.save_with_id(&id, "context", body).is_err()
+            && self.store.read(&id).ok().as_deref() != Some(&safe)
+        {
+            return Err("无法写入会话归档，原文已保留。".to_owned());
+        }
+        Ok(format!("{ARTIFACT_SCHEME}{id}"))
+    }
+
     /// Read a bounded page, without ever treating the URI as a path.
     pub fn page(
         &self,

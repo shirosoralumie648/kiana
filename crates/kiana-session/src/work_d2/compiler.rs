@@ -8,10 +8,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use kiana_session::work_d0::extensions as d0;
-use kiana_session::work_d0::intent::GoalContract;
-use kiana_session::work_d0::observation::{Observation, WorkPath};
-use kiana_session::work_d0::{
+use crate::work_d0::extensions as d0;
+use crate::work_d0::intent::GoalContract;
+use crate::work_d0::observation::{Observation, WorkPath};
+use crate::work_d0::{
     Digest, IntentRevision, ObservationId, WorkRevision, WorkUid, canonical_json_digest,
     canonical_json_string,
 };
@@ -131,6 +131,12 @@ pub enum Turn {
 #[derive(Debug, Clone)]
 pub enum HistoryItem {
     Turn(Turn),
+    /// A native message group in a host-owned, already authorized transcript.
+    /// Only its opaque index crosses the planner, preserving media and exact
+    /// tool-call signatures without flattening them into assistant text.
+    NativeGroup {
+        index: usize,
+    },
     ToolExchange {
         call_id: String,
         tool: String,
@@ -147,6 +153,10 @@ pub enum HistoryItem {
     rename_all_fields = "camelCase"
 )]
 pub enum HistoryEntry<'a> {
+    NativeGroup {
+        index: usize,
+        mask: bool,
+    },
     Turn {
         turn: &'a Turn,
     },
@@ -169,13 +179,17 @@ impl HistoryItem {
     fn observation(&self) -> Option<&ObservationId> {
         match self {
             Self::ToolExchange { archive, .. } => Some(archive),
-            Self::Turn(_) => None,
+            Self::Turn(_) | Self::NativeGroup { .. } => None,
         }
     }
 
     fn render(&self, mask: bool) -> HistoryEntry<'_> {
         match self {
             Self::Turn(turn) => HistoryEntry::Turn { turn },
+            Self::NativeGroup { index } => HistoryEntry::NativeGroup {
+                index: *index,
+                mask,
+            },
             Self::ToolExchange {
                 call_id,
                 tool,

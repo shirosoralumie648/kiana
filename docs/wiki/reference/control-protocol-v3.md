@@ -51,7 +51,7 @@ Work 读模型共有 **17 个读分区、19 个方法**。其余连接、配置�
 | `portfolio` | `portfolio.list` | 协议登记此方法，但当前 live adapter 尚未实现对应列表投影。 |
 | `detail` | `detail.read` | 按类型读取对应的证据、回执、验收相关视图、预算、交接、审批或恢复审计预览；不存在的对象返回 `E_NOT_FOUND`。 |
 
-`compile.report` 必须提供 `work_uid` 和 `run_id`。只有当前会话分支的 `kiana.work.compile` 事件中 `sessionId` 与当前会话一致、`workUid` 与报告及所请求 Work 一致、`runId` 与报告及所请求运行一致时，报告才可读取；运行编号不能为空。`detail.read` 的 compile report 也使用同一来源。
+`compile.report` 必须提供 `work_uid` 和 `run_id`。只有当前会话分支的 `kiana.work.compile` 事件中 `sessionId` 与当前会话一致、`workUid` 与报告及所请求 Work 一致、`runId` 与报告及所请求运行一致时，报告才可读取；运行编号不能为空。没有独立 Run 的 PM 对话使用以 `turn-` 开头的请求编号。客户端也可以传 `run_id="@latest"`，按当前分支的事件顺序读取该 Work 最后一条身份匹配的编译报告。`detail.read` 的 compile report 也使用同一来源。
 
 `plan.diff` 省略 `to_revision` 时使用当前 `graph_revision`，省略 `from_revision` 时使用 `to_revision` 的前一版本（最小为 0）。也可显式指定任一或两个非负整数版本：
 

@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiana_session::work_d0::observation::Observation;
-use kiana_session::work_d0::{Digest, ObservationId, WorkUid};
+use crate::work_d0::observation::Observation;
+use crate::work_d0::{Digest, ObservationId, WorkUid};
 use tokio_util::sync::CancellationToken;
 
 use super::{

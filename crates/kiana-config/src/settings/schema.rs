@@ -78,6 +78,7 @@ use super::strict::{
     FieldSchema, SettingsRecord, checkpoint_retention_schema, credentials_schema, http_schema,
     validate_closed_schema, validate_known_schema,
 };
+use super::work_context::work_schema;
 use super::work_engagement::work_engagement_schema;
 
 mod cloud;
@@ -1530,6 +1531,7 @@ settings_object! {
         shell: Value = "shell" => shell_schema(),
         background: Value = "background" => background_schema(),
         work_engagement: Value = "workEngagement" => work_engagement_schema(),
+        work: Value = "work" => work_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
         planning: PlanningSettingsInput = "planning" => planning_schema(),
@@ -1640,6 +1642,7 @@ settings_object! {
         shell: Value = "shell" => shell_schema(),
         background: Value = "background" => background_schema(),
         work_engagement: Value = "workEngagement" => work_engagement_schema(),
+        work: Value = "work" => work_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
         planning: PlanningSettingsInput = "planning" => planning_schema(),

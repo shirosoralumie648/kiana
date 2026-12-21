@@ -100,6 +100,7 @@ impl SessionFleetExecutor {
             .unwrap_or_default();
         let cancel = context.cancel_token();
         let mut prompt = initial_prompt(&context, !history.messages.is_empty())?;
+        let transport = self.session.attested_fleet_stream(self.stream.clone());
         loop {
             let (revision, configuration) = (context.revision(), context.configuration());
             let (runtime, model, thinking) =
@@ -107,7 +108,7 @@ impl SessionFleetExecutor {
             self.session.record_worker_link(&runtime.transcript_link());
             let attempt_cancel = cancel.child_token();
             let (live, mut observation) = observe(&runtime);
-            let stream = budgeted_stream(self.stream.clone(), &runtime, &context, &configuration);
+            let stream = budgeted_stream(transport.clone(), &runtime, &context, &configuration);
             let running = run_subagent(
                 runtime,
                 SubagentRunOptions {

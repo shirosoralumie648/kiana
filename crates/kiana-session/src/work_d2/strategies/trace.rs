@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use kiana_session::work_d0::{ObservationId, WorkUid};
+use crate::work_d0::{ObservationId, WorkUid};
 use tokio_util::sync::CancellationToken;
 
 use crate::work_d2::invalidation::RestoredObservation;

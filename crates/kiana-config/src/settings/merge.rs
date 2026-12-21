@@ -470,6 +470,7 @@ impl_settings_merge!(Settings {
     shell: "shell": (raw_object),
     background: "background": (raw_object),
     work_engagement: "workEngagement": (raw_object),
+    work: "work": (raw_object),
     disable_all_hooks: "disableAllHooks": (scalar),
     hooks_require_approval: "hooksRequireApproval": (scalar),
     hook_trust: "hookTrust": (scalar),

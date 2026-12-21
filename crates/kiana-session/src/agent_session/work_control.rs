@@ -31,6 +31,10 @@ impl AgentSession {
 impl WorkScopeSnapshot {
     pub(super) fn add_records(&mut self, records: Vec<crate::work_engine::WorkEngineRecord>) {
         for record in records {
+            self.contracts.insert(
+                record.uid.0.clone(),
+                request_compile::Contract::from_record(&record),
+            );
             if let Some(header) = record.legacy {
                 if let Some(run) = header.tip_run() {
                     self.checkpoint_runs
@@ -123,6 +127,7 @@ impl Core {
         self.attach_active_work_context(context, scoped.work_id, scoped.work_uid.as_deref())
             .await;
         let mut extras = context.messages.split_off(before);
+        self.compiler.pin_work_attachment(scoped, &extras);
         let home = if self.on_pm_home()
             && !self.desk_view().is_some_and(|view| view.topic.is_some())
             && let Some(AgentMessage::Standard(Message::User(user))) = extras.last()

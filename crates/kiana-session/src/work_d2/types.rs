@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::work_d1::WorkspaceDigest;
-use kiana_session::work_d0::observation::SourceDep;
-pub use kiana_session::work_d0::routing_types::ContextStrategy;
-use kiana_session::work_d0::{Digest, IntentRevision, ObservationId, WorkUid};
+use crate::work_d0::observation::SourceDep;
+pub use crate::work_d0::routing_types::ContextStrategy;
+use crate::work_d0::{Digest, IntentRevision, ObservationId, WorkUid};
+use crate::work_d1_shared::WorkspaceDigest;
 
 /// 物理模型端点标识（绑定模型、思考配置与计价档位）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

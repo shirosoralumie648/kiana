@@ -418,7 +418,9 @@ impl Core {
                 .map_err(|error| error.to_string())?;
             Ok(manager.get_entry(&id).cloned())
         })?;
-        self.invalidate_work_scope();
+        if entry_type != "kiana.work.compile" {
+            self.invalidate_work_scope();
+        }
         if let Some(entry) = entry {
             self.emit(AgentSessionEvent::EntryAppended { entry });
         }

@@ -260,6 +260,7 @@ async fn all_typed_keys_come_from_merged_layers() {
             {"policy": "project", "projectPmBudget": 24000},
             work_engagement
         ),
+        key_case!("work", {"context":{"compiler":"on"}}, work),
         key_case!("env", {"CI": true}, "env", json!({"CI": "true"}), env, &[]),
         key_case!("profiles", {"ci": {"theme": "dark"}}, profiles),
         key_case!(

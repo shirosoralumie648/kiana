@@ -1300,9 +1300,17 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 fn compile_report<'a>(work: &'a LiveWork, run: &str) -> ProtocolResult<&'a CompileReport> {
+    let id = if run == "@latest" {
+        work.projection
+            .latest_compile
+            .as_deref()
+            .ok_or_else(|| wire_error(ErrorCode::NotFound))?
+    } else {
+        run
+    };
     work.projection
         .compile_reports
-        .get(run)
+        .get(id)
         .filter(|report| report.work_uid == work.uid)
         .ok_or_else(|| wire_error(ErrorCode::NotFound))
 }

@@ -3,11 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::work_d1::WorkspaceDigest;
-use kiana_session::work_d0::observation::{
-    LineRange, Observation, ObservationError, SourceDep, WorkPath,
-};
-use kiana_session::work_d0::{Digest, ObservationId, WorkUid};
+use crate::work_d0::observation::{LineRange, Observation, ObservationError, SourceDep, WorkPath};
+use crate::work_d0::{Digest, ObservationId, WorkUid};
+use crate::work_d1_shared::WorkspaceDigest;
 
 use super::{AuthorityDigest, DependencyChange, EvidenceRevision, InvalidReason};
 

@@ -181,7 +181,7 @@ impl Core {
             Arc::new(std::sync::atomic::AtomicBool::new(builtin_stream_function));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
             Arc::new(Mutex::new(None));
-        let pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>> =
+        let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> =
             Arc::new(Mutex::new(Vec::new()));
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
             Arc::new(Mutex::new(None));
@@ -206,6 +206,7 @@ impl Core {
             Arc::clone(&pending_attestations),
             Arc::clone(&pending_context_error),
             Arc::clone(&last_context_error),
+            Arc::clone(&self_ref),
         );
         agent.set_stream_function(Arc::clone(&standard_stream_function));
         // P2-C：宿主在构造后直接调用 `Agent::set_stream_function` 时，Agent 级守卫会把
@@ -246,6 +247,7 @@ impl Core {
                     Arc::clone(&guard_attestations),
                     Arc::clone(&guard_context_error),
                     Arc::clone(&guard_last_error),
+                    Arc::clone(&guard_self_ref),
                 )
             })));
         }
@@ -551,6 +553,7 @@ impl Core {
             plan_state: Mutex::new(plan_state),
             artifact_store: Mutex::new(None),
             request_notes: Mutex::default(),
+            compiler: request_compile::Runtime::default(),
             compaction_gate: Mutex::new(CompactionGate::default()),
             pending_recovery_attachment: Mutex::new(None),
             pending_hook_contexts: Mutex::new(Vec::new()),
@@ -967,28 +970,35 @@ impl Core {
         purpose: crate::work_context::RequestPurpose,
         digest: String,
     ) {
+        let binding = self.compile_binding(purpose);
         let mut slot = lock(&self.pending_attestations);
+        if purpose == crate::work_context::RequestPurpose::MainTurn {
+            slot.retain(|item| item.attestation.purpose != purpose);
+        }
         if slot.len() >= 8 {
             slot.remove(0);
         }
-        slot.push(crate::work_context::RequestAttestation {
-            purpose,
-            digest,
-            created_at_ms: now_ms().max(0) as u64,
+        slot.push(request_compile::Pending {
+            attestation: crate::work_context::RequestAttestation {
+                purpose,
+                digest,
+                created_at_ms: now_ms().max(0) as u64,
+            },
+            binding,
         });
     }
 
-    /// 用最终 transform 的 payload 替换 MainTurn attestation 并刷新 revision digest。
+    /// Extensions may change the payload but cannot mint a missing prepare
+    /// grant or silently move it into a different Work or permission scope.
     pub(super) fn mint_main_attestation(&self, messages: &[kiana_ai::types::Message]) {
         let digest = crate::work_context::wire_digest(messages);
+        if let Some(pending) = lock(&self.pending_attestations)
+            .iter_mut()
+            .rev()
+            .find(|p| p.attestation.purpose == crate::work_context::RequestPurpose::MainTurn)
         {
-            let mut slot = lock(&self.pending_attestations);
-            slot.retain(|item| item.purpose != crate::work_context::RequestPurpose::MainTurn);
+            pending.attestation.digest.clone_from(&digest);
         }
-        self.push_attestation_from_digest(
-            crate::work_context::RequestPurpose::MainTurn,
-            digest.clone(),
-        );
         if let Some(revision) = lock(&self.last_context_revision).as_mut() {
             revision.set_final_digest(digest);
         }
@@ -1017,36 +1027,9 @@ impl Core {
     /// 避免父会话的 pending 槽与 settings 头影响子请求。自定义流函数没有应用
     /// request policy，这里按 `builtin_stream_function` 补齐，与父请求同一套门。
     pub(super) fn attested_subagent_stream_fn(&self) -> StreamFn {
-        let core = lock(&self.self_ref).clone();
-        let attestations = Arc::clone(&self.pending_attestations);
-        let last_scope_error = Arc::clone(&self.last_context_error);
         let inner = lock(&self.subagent_original_stream_function).clone();
         let apply_policy = !self.subagent_stream_is_builtin.load(Ordering::SeqCst);
-        Arc::new(move |model, context, options| {
-            let core = core.clone();
-            let attestations = Arc::clone(&attestations);
-            let last_scope_error = Arc::clone(&last_scope_error);
-            let inner = Arc::clone(&inner);
-            Box::pin(async move {
-                if model.provider != kiana_ai::providers::faux::DEFAULT_PROVIDER
-                    && let Some(core) = core.upgrade()
-                {
-                    let digest = crate::work_context::wire_digest(&context.as_context().messages);
-                    core.push_attestation_from_digest(
-                        crate::work_context::RequestPurpose::SubagentTurn,
-                        digest,
-                    );
-                }
-                verify_dispatch_attestation(&model, &context, &attestations, &last_scope_error)?;
-                let mut options = options;
-                if apply_policy {
-                    let mut simple = options.take().unwrap_or_default();
-                    apply_session_request_policy(&model, &context, &mut simple)?;
-                    options = Some(simple);
-                }
-                inner(model, context, options).await
-            })
-        })
+        self.attested_child_stream(inner, apply_policy)
     }
 
     /// 最近一次作用域/attestation 失败（typed）。

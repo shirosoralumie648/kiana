@@ -92,7 +92,7 @@ pub mod plan;
 pub mod pm_v2_ablation;
 pub mod report;
 pub mod work_d1;
-pub mod work_d2;
+pub use kiana_session::work_d2;
 pub mod work_d2_ablation;
 pub mod work_d3;
 pub mod work_d3_acceptance_bench;

@@ -5,11 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use kiana_ai::ToolCall;
 use serde::{Deserialize, Serialize};
 
-use crate::work_d1::types::StepId;
-use kiana_session::work_d0::observation::{ContentAddressedArchive, ObservationError};
-use kiana_session::work_d0::{
-    ArchiveId, Digest, EvidenceRef, IntentRevision, ObservationId, WorkUid,
-};
+use crate::work_d0::extensions::StepId;
+use crate::work_d0::observation::{ContentAddressedArchive, ObservationError};
+use crate::work_d0::{ArchiveId, Digest, EvidenceRef, IntentRevision, ObservationId, WorkUid};
 
 use super::invalidation::RestoredObservation;
 use super::types::{ContextStrategy, EvidenceRevision};

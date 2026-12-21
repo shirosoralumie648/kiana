@@ -9,6 +9,7 @@ pub(super) struct WorkProjections {
     pub deadlock: Option<DeadlockDetected>,
     pub failure: Option<FailureEvent>,
     pub compile_reports: HashMap<String, CompileReport>,
+    pub latest_compile: Option<String>,
 }
 
 impl WorkProjections {
@@ -39,10 +40,9 @@ impl WorkProjections {
                         && !report.run_id.is_empty()
                         && data["runId"] == report.run_id
                     {
-                        all.entry(uid.to_owned())
-                            .or_default()
-                            .compile_reports
-                            .insert(report.run_id.clone(), report);
+                        let view = all.entry(uid.to_owned()).or_default();
+                        view.latest_compile = Some(report.run_id.clone());
+                        view.compile_reports.insert(report.run_id.clone(), report);
                     }
                 }
                 _ => {}

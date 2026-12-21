@@ -73,6 +73,7 @@
 
 pub mod audit;
 mod background;
+mod work_context;
 mod work_engagement;
 // 发布入口在 schema 模块中追加规划配置，沿用现有字段元数据。
 #[allow(dead_code)]
@@ -137,6 +138,7 @@ pub use versioning::{
     CURRENT_SETTINGS_VERSION, MigrationError, MigrationFileOutcome, MigrationOutcome,
     MigrationReport, VersioningError, migrate_to_current,
 };
+pub use work_context::WorkContextCompiler;
 pub use work_engagement::{WorkEngagementPolicy, WorkEngagementSettings};
 
 mod manager;

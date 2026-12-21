@@ -174,7 +174,10 @@ pub struct AssistantMessageEventStream {
 
 // 所有 clone 出的句柄共享这一份状态；Arc 的最后一个强引用释放时状态才销毁（drop 句柄
 // 不会自动调用 `end()`，生产者应显式结束流）。
+type UsageObserver = Box<dyn FnOnce(&crate::types::Usage) + Send>;
+
 struct Shared {
+    observers: Mutex<Vec<UsageObserver>>,
     /// TS `EventStream.queue` + `waiting`（两者总在同一个临界区里操作，避免“入队与注册等待者”
     /// 之间的竞态）。
     state: Mutex<StreamState>,
@@ -214,6 +217,7 @@ impl AssistantMessageEventStream {
         let (result_tx, _result_rx) = tokio::sync::watch::channel(None);
         AssistantMessageEventStream {
             shared: Arc::new(Shared {
+                observers: Mutex::default(),
                 state: Mutex::new(StreamState {
                     queue: VecDeque::new(),
                     waiting: VecDeque::new(),
@@ -298,6 +302,10 @@ impl AssistantMessageEventStream {
         // 不被取消路径打乱。
         state.queue.push_back(event);
         deliver_queued_events(&mut state);
+        drop(state);
+        if self.shared.done.load(Ordering::SeqCst) {
+            self.notify_usage();
+        }
         Ok(())
     }
 
@@ -309,6 +317,7 @@ impl AssistantMessageEventStream {
         self.shared.done.store(true, Ordering::SeqCst);
         self.resolve_result(message);
         self.wake_waiters();
+        self.notify_usage();
     }
 
     /// TS 的无参 `end()`：结束流、唤醒所有等待者，但**不** resolve `result()`
@@ -450,6 +459,24 @@ impl AssistantMessageEventStream {
         (micros / 1000.0).round()
     }
 
+    /// Observe the first committed usage sample, even when a synchronous
+    /// provider already finished. Observers never consume stream events or
+    /// hold the queue/result locks while running user code.
+    pub fn on_usage(&self, observer: impl FnOnce(&crate::types::Usage) + Send + 'static) {
+        lock(&self.shared.observers).push(Box::new(observer));
+        self.notify_usage();
+    }
+
+    fn notify_usage(&self) {
+        let Some(usage) = lock(&self.shared.result).as_ref().map(|m| m.usage.clone()) else {
+            return;
+        };
+        let observers = std::mem::take(&mut *lock(&self.shared.observers));
+        for observe in observers {
+            observe(&usage);
+        }
+    }
+
     /// TS `resolveFinalResult`：只提交第一次的结果（TS 的 Promise resolve 也是幂等的）。
     fn resolve_result(&self, message: AssistantMessage) {
         let mut slot = lock(&self.shared.result);
@@ -543,6 +570,20 @@ mod result_race_tests {
             timestamp: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn usage_observers_receive_only_the_first_result_even_if_registered_late() {
+        let stream = AssistantMessageEventStream::new();
+        let values = Arc::new(Mutex::new(Vec::new()));
+        for read in [321, 999] {
+            let seen = Arc::clone(&values);
+            stream.on_usage(move |usage| lock(&seen).push(usage.cache_read));
+            let mut message = AssistantMessage::default();
+            message.usage.cache_read = read;
+            stream.end(message);
+        }
+        assert_eq!(&*lock(&values), &[321, 321]);
     }
 
     #[tokio::test]

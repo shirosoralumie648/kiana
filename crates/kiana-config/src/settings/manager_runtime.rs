@@ -21,6 +21,11 @@ use super::schema::{
 use super::work_engagement::{WorkEngagementSettings, parse_work_engagement_settings};
 
 impl SettingsManager {
+    /// 当前分层设置中的 Work 上下文编译模式，缺省为 shadow。
+    pub fn get_work_context_compiler(&self) -> super::work_context::WorkContextCompiler {
+        super::work_context::compiler_from_settings(self.resolved().value())
+    }
+
     /// 读取用户层的 Personal PM 派工偏好。项目设置不能改变账号级路由预算。
     pub fn get_work_engagement_settings(&self) -> WorkEngagementSettings {
         self.get_work_engagement_settings_with_diagnostics().0

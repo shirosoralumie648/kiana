@@ -247,6 +247,7 @@ impl Core {
         let transcript = transcript_for_context(context);
         let error = match precheck_input_with_defaults(&transcript, model) {
             Ok(_) => return (None, None),
+            Err(_) if self.compiled_history_fits(model, &transcript) => return (None, None),
             Err(error) => error,
         };
         let settings = self.compaction_settings(Some(model));
@@ -272,6 +273,7 @@ impl Core {
         let transcript = transcript_for_context(context);
         match precheck_input_with_defaults(&transcript, model) {
             Ok(_) => (None, Some(refreshed)),
+            Err(_) if self.compiled_history_fits(model, &transcript) => (None, Some(refreshed)),
             Err(error) => (Some(error.into()), Some(refreshed)),
         }
     }

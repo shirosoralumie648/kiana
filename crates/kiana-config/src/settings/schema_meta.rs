@@ -213,6 +213,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("websockets", "旧版 WebSocket 开关，现用 transport。"),
             SchemaFieldMeta::typed("shell", "Shell 路径、执行限制和快照设置。"),
             SchemaFieldMeta::typed("background", "后台任务并发数和保留时长。"),
+            SchemaFieldMeta::typed("work", "Work 上下文编译模式。"),
             SchemaFieldMeta::typed(
                 "workEngagement",
                 "仅用户层有效。Personal PM 的派工偏好和 Project PM 与 Worker 共用的每次派工词元预算。",

@@ -938,6 +938,8 @@ fn plan_diff_reads_committed_revisions_and_survives_restart() {
     );
     let compiled = host.rpc("compile.report", json!({"work_uid":uid,"run_id":"r1"}));
     assert_eq!(compiled["result"]["view"], report, "{compiled}");
+    let latest = host.rpc("compile.report", json!({"work_uid":uid,"run_id":"@latest"}));
+    assert_eq!(latest["result"]["view"], report, "{latest}");
     let absent = host.rpc("compile.report", json!({"work_uid":uid,"run_id":"r2"}));
     assert_eq!(absent["error"]["code"], "E_NOT_FOUND", "{absent}");
     let reopened = host.rpc(

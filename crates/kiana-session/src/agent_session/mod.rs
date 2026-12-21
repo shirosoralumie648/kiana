@@ -344,6 +344,7 @@ struct WorkScopeSnapshot {
     headers: Vec<crate::work_context::WorkScopeHeader>,
     current_works: Vec<crate::work_d0::ledger::WorkLedgerV3>,
     checkpoint_runs: HashMap<String, String>,
+    contracts: HashMap<String, request_compile::Contract>,
 }
 
 /// 可在运行期整体替换的配置快照（外部配置变更后重建）。
@@ -638,6 +639,7 @@ pub(crate) struct Core {
     /// middle-out 截断。
     artifact_store: Mutex<Option<Arc<ArtifactStore>>>,
     request_notes: Mutex<request_notes::Notes>,
+    compiler: request_compile::Runtime,
     /// 压缩门控：同一历史 no-op 缓存 + 5 分钟冷却（跨调用保存）。
     compaction_gate: Mutex<CompactionGate>,
     /// 压缩后待注入下一次 provider 请求的 hidden context（非 tool result）。
@@ -692,7 +694,7 @@ pub(crate) struct Core {
     /// 虚拟模型路由失败时由 `prepareRequest` 写入、由流函数包装取出并让请求失败。
     pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>>,
     /// 编译器签发的 dispatch attestation；流包装按 digest 匹配并消费。
-    pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>>,
+    pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>>,
     /// 本次请求的 typed 作用域错误；流包装在 provider 调用前取出并零请求失败。
     pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
     /// 最近一次作用域/attestation 失败（运行中可观察）。
@@ -739,7 +741,7 @@ pub(crate) use setup::{
     PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
 };
 use setup::{
-    PendingRecoveryAttachment, SessionHookAudit, output_language_from, verify_dispatch_attestation,
+    PendingRecoveryAttachment, SessionHookAudit, output_language_from,
     wrap_stream_with_session_policy,
 };
 
@@ -793,7 +795,9 @@ mod post_run;
 mod recovery_api;
 pub mod recovery_protocol;
 mod request;
+mod request_compile;
 mod request_notes;
+use request_compile::verify_dispatch_attestation;
 pub mod rewind;
 pub mod side;
 pub(crate) use request::set_fast_mode_request_option;

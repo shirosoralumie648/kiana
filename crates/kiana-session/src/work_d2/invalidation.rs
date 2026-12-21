@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::work_d1::types::{PathScope, StepId};
-use kiana_session::work_d0::intent::{GoalContract, IntentChange, IntentEdit, VersionedClause};
-use kiana_session::work_d0::observation::Observation;
-use kiana_session::work_d0::{ArchiveId, ClauseId, Digest, IntentRevision, ObservationId, WorkUid};
+use crate::work_d0::extensions::StepId;
+use crate::work_d0::intent::{GoalContract, IntentChange, IntentEdit, VersionedClause};
+use crate::work_d0::observation::Observation;
+use crate::work_d0::{ArchiveId, ClauseId, Digest, IntentRevision, ObservationId, WorkUid};
+use crate::work_d1_shared::PathScope;
 
 use super::types::{ContextEpoch, DependencyChange, InvalidReason};
 
