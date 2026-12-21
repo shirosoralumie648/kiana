@@ -1,5 +1,6 @@
 [package]
 name = "kiana-coding-agent"
+default-run = "kiana"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,5 @@
 [package]
 name = "kiana-evals"
-default-run = "kiana-evals"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -53,6 +52,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util = { workspace = true }
 http = { workspace = true }
 
+# Keep the workspace default-run on Kiana. Run the harness with cargo run --bin kiana-evals.
 [[bin]]
 name = "kiana-evals"
 path = "src/main.rs"

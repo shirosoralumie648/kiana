@@ -10,7 +10,7 @@
 
 ## 在一个终端切换 Agent 和 Work
 
-在项目目录运行 `kiana` 或 `kiana --app agent`，先看到 Agent。从源码启动时，在仓库根目录运行 `cargo run --bin kiana`。工作区有多个可执行文件，需要指定 `kiana`。如出现项目信任提示，请先选择是否信任。看到顶部的 Agent 和 Work 后，就可以切换了。
+在项目目录运行 `kiana` 或 `kiana --app agent`，先看到 Agent。从源码启动时，在仓库根目录运行 `cargo run`，也可显式指定 `cargo run --bin kiana`。工作区有多个可执行文件，需要指定 `kiana`。如出现项目信任提示，请先选择是否信任。看到顶部的 Agent 和 Work 后，就可以切换了。
 
 运行 `kiana work`，先看到 Work。顶栏可以点击，底栏显示当前标签的模型、推理强度、渠道、权限和两个标签合计待你处理的事项。终端太小时会为正文让出这两行。
 

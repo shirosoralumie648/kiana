@@ -231,7 +231,7 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 
 #### 已实现
 
-- **切换 Agent 和 Work**。运行 `kiana` 或在仓库根目录运行 `cargo run --bin kiana`，点击顶部标签或按 `Ctrl+Tab`。两边各自保留会话和输入草稿。终端无法区分组合键时，用 `F12`、`Ctrl+6` 或输入 `/work`、`/agent`。`kiana work` 直接进入个人工作台，`kiana work --classic` 使用经典会话。见[启动分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)、[合一终端](../../crates/kiana-coding-agent/src/app/modes/unified.rs)和[快捷键](../../crates/kiana-coding-agent/src/terminal_ui/shell/commands.rs)。
+- **切换 Agent 和 Work**。运行 `kiana` 或在仓库根目录运行 `cargo run`，点击顶部标签或按 `Ctrl+Tab`。两边各自保留会话和输入草稿。终端无法区分组合键时，用 `F12`、`Ctrl+6` 或输入 `/work`、`/agent`。`kiana work` 直接进入个人工作台，`kiana work --classic` 使用经典会话。见[启动分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)、[合一终端](../../crates/kiana-coding-agent/src/app/modes/unified.rs)和[快捷键](../../crates/kiana-coding-agent/src/terminal_ui/shell/commands.rs)。
 - **在 Work 内找工作**。`Ctrl+X` 在管家、进行中和团队之间切换。`F1` 回首页，`F2` 同时列出项目工单和团队任务，用方向键选择、Enter 打开。`Ctrl+G` 优先定位需要你处理的事项，`F3` 看产物。项目内用 `/work list`、`/work use <id>` 和 `/work home` 管理焦点。见[页面与计数](../../crates/kiana-coding-agent/src/app/work_tui/pages.rs)和[操作示例](user/agent-and-work.md#在进行中查看回执)。
 - **确认派工、处理审批和接收汇报**。在派工卡核对项目、目标、权限和验收条件。确认后由项目接单，具体工具仍按项目策略审批。交付、需核对或失败时，管家展示系统汇报，用户无需追问模型。见 [ADR-019](decisions/ADR-019-DESK-DISPATCH.md)、[派工卡](../../crates/kiana-session/src/personal_home/portfolio/cards.rs)和[汇报记录](../../crates/kiana-session/src/personal_home/portfolio/activity.rs)。
 - **跨设备跟进**。默认使用本机工作台。选用同一个账号 PM 部署的客户端可跟进同一份工单和决定。账号 PM 按登记的设备和权限分派，项目保留工具记录与验收依据。见 [ADR-020](decisions/ADR-020-ACCOUNT-PM.md) 和[账号 PM 状态机](../../crates/kiana-pm-core/src/lib.rs)。

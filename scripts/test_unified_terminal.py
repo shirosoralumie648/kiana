@@ -4,17 +4,37 @@ import json
 import os
 import pty
 import select
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import test_agent_tui as agent
 import test_terminal_mouse as mouse
 
 SWITCH = "\x1b[9;5u"
 ESC = "\x1b"
+
+
+@unittest.skipUnless(shutil.which("cargo"), "requires a Rust workspace")
+class WorkspaceLaunch(unittest.TestCase):
+    def test_plain_cargo_run_selects_the_unified_cli(self):
+        # The virtual workspace has several binaries. A second default-run
+        # would make the root command ambiguous, even in a different crate.
+        repository = Path(__file__).resolve().parents[1]
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
+            cwd=repository, timeout=30,
+        ))
+        defaults = [
+            (package["name"], package["default_run"])
+            for package in metadata["packages"]
+            if package["id"] in metadata["workspace_default_members"] and package.get("default_run")
+        ]
+        self.assertEqual(defaults, [("kiana-coding-agent", "kiana")])
 
 
 class Streams(agent.Model):
