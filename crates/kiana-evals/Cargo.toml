@@ -31,12 +31,10 @@ kiana-json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
-glob = { workspace = true }
 chrono = { workspace = true }
 libc = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
-ryu = { workspace = true }
 # `report.rs` 的 `difference`（`Number(x.toPrecision(15))`）需要精确十进制展开；
 # num-bigint 已由根 `[workspace.dependencies]` 固定（kiana-json 的 js_num 使用同一版本）。
 num-bigint = { workspace = true }

@@ -33,7 +33,7 @@ kiana-tui = { workspace = true, optional = true }
 # Node 内建与全局：url/percent-encoding（node:url）、base64（Buffer/atob）、
 # sha2（crypto.subtle.digest）、getrandom（crypto.getRandomValues）、uuid（randomUUID）、
 # flate2（node:zlib）、notify（fs.watch）、libc（process.kill）、tracing（宿主日志）、
-# regex（node shim 的参数校验）、unicode-width/unicode-segmentation（Intl/locale 与截断）。
+# regex（node shim 的参数校验）、unicode-segmentation（Intl/locale 与截断）。
 url = { workspace = true }
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
@@ -45,7 +45,6 @@ getrandom = { workspace = true }
 uuid = { workspace = true }
 flate2 = { workspace = true }
 notify = { workspace = true }
-unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
@@ -73,7 +72,6 @@ oxc_resolver = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
 icu_decimal = { workspace = true, optional = true }
 icu_datetime = { workspace = true, optional = true }
-icu_time = { workspace = true, optional = true }
 icu_locale = { workspace = true, optional = true }
 # Intl.Segmenter word granularity: CJK dictionary segmentation (design §5.8/§7.4).
 icu_segmenter = { workspace = true, optional = true }
@@ -126,7 +124,7 @@ runtime = [
     "dep:oxc_resolver",
 ]
 # Intl 的 locale 数据（默认开启的构建目标；见设计文档 §6.4）
-locale-data = ["dep:icu_decimal", "dep:icu_datetime", "dep:icu_time", "dep:icu_locale", "dep:icu_segmenter", "dep:writeable"]
+locale-data = ["dep:icu_decimal", "dep:icu_datetime", "dep:icu_locale", "dep:icu_segmenter", "dep:writeable"]
 # WebAssembly（doom-overlay 示例）
 webassembly = ["runtime", "dep:wasmtime"]
 

@@ -118,15 +118,6 @@ impl WorkEngine {
         )?)
     }
 
-    /// Resolve the same visible run as status and include owner-scoped diagnostics.
-    pub fn inspect_named_workflow(
-        &self,
-        name: &str,
-    ) -> Result<WorkflowInspection, WorkEngineError> {
-        let (id, _) = self.find_run(name)?;
-        self.inspect_workflow(&id)
-    }
-
     /// Reads the status of a live or recorded workflow run.
     pub fn workflow_status(&self, id: &str) -> Result<WorkflowStatus, WorkEngineError> {
         let (id, saved) = self.find_run(id)?;

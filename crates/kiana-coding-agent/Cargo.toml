@@ -51,7 +51,6 @@ kiana-policy = { workspace = true }
 kiana-sandbox = { workspace = true }
 kiana-selectors = { workspace = true }
 chrono.workspace = true
-unicode-segmentation.workspace = true
 kiana-server = { workspace = true, features = ["tui"] }
 reqwest = { workspace = true }
 

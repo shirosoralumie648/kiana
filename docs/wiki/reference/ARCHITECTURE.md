@@ -92,19 +92,18 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 L0   kiana-json  kiana-sandbox
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
 L2   kiana-ai  kiana-memory  kiana-pm-core  kiana-sdk
-L3   kiana-agent-core
-L4   kiana-core  kiana-session-core
-L5   kiana-policy  kiana-tui
-L6   kiana-config
-L7   kiana-desktop-core  kiana-ext-api
-L8   kiana-tools
-L9   kiana-extensions
-L10  kiana-resources
-L11  kiana-session  kiana-selectors
-L12  kiana-server
-L13  kiana-host
-L14  kiana-coding-agent
-L15  kiana-evals
+L3   kiana-agent-core  kiana-core
+L4   kiana-policy  kiana-session-core  kiana-tui
+L5   kiana-config
+L6   kiana-desktop-core  kiana-ext-api
+L7   kiana-tools
+L8   kiana-extensions
+L9   kiana-resources
+L10  kiana-session  kiana-selectors
+L11  kiana-server
+L12  kiana-host
+L13  kiana-coding-agent
+L14  kiana-evals
 ```
 
 ### 2.2 边（每条边都有实际用途，不允许“顺手加依赖”）
@@ -125,7 +124,7 @@ kiana-telemetry        -> kiana-json
 kiana-ai               -> kiana-json, kiana-telemetry
 kiana-sdk              -> kiana-json, kiana-protocol
 kiana-agent-core       -> kiana-ai, kiana-json, kiana-telemetry
-kiana-core             -> kiana-agent-core, kiana-ai, kiana-json
+kiana-core             -> kiana-ai, kiana-json
 kiana-policy           -> kiana-core, kiana-json, kiana-sandbox
 kiana-session-core     -> kiana-agent-core, kiana-ai, kiana-core, kiana-json
 kiana-tui              -> kiana-core, kiana-json

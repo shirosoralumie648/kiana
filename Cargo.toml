@@ -92,7 +92,6 @@ percent-encoding = "=2.3.2"
 url = "=2.5.9"
 base64 = "=0.23.1"
 hex = "=0.4.3"
-mime = "=0.3.17"
 
 # crypto / ids / random -----------------------------------------------------
 sha2 = "=0.11.1"
@@ -111,7 +110,6 @@ pulldown-cmark = { version = "=0.13.6", default-features = false }
 # `\w`/`\d` ASCII-only in u-mode, `.` excludes line terminators, lookaround/backrefs, and invalid
 # patterns throw). `regress` implements EcmaScript regex syntax; pinned for schema.rs.
 regress = "=0.10.4"
-glob = "=0.3.3"
 globset = "=0.4.20"
 ignore = "=0.4.33"
 semver = "=1.0.28"
@@ -173,8 +171,6 @@ crc32fast = "=1.5.0"
 zstd = "=0.14.5"
 
 # images --------------------------------------------------------------------
-image = "=0.25.10"
-kamadak-exif = "=0.6.1"
 # Native Photon processing for the host's image tools.
 photon-rs = { version = "=0.3.3", default-features = false }
 

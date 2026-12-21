@@ -12,7 +12,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
 thiserror = { workspace = true }
-async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 kiana-json = { workspace = true }
@@ -22,8 +21,6 @@ kiana-json = { workspace = true }
 # wasmtime 只跑一个 core module，不需要 component model / WASI preview1 组件层。
 # 骨架期默认关闭：它是最重的可选依赖（编译约 3–5 分钟），阶段 1 末由 codemode-team 打开。
 wasmtime = { workspace = true, optional = true, default-features = false, features = ["cranelift", "runtime", "std", "addr2line"] }
-# 备选后端：原生 QuickJS 绑定（docs/wiki/reference/spec/agent-codemode.md §8.1 的备选方案），暂不启用。
-rquickjs = { workspace = true, optional = true }
 
 # `readFile` 的错误文案需要 libuv 的 errno → 名字表（`ENOTDIR`、`ELOOP`、`ENAMETOOLONG` …）。
 # errno 的数值各平台不同，所以用 libc 常量而不是硬编码；只在 unix 上需要。
@@ -43,7 +40,7 @@ default = ["wasm"]
 # wasmtime + 嵌入的 quickjs.wasm（src/runtime/vm.rs）。
 wasm = ["dep:wasmtime"]
 # 原生 rquickjs 后端（仅备选，不实现）。
-quickjs = ["dep:rquickjs"]
+quickjs = []
 # Cloudflare Workers 适配（src/cloudflare.rs）：不移植（docs/wiki/reference/ARCHITECTURE.md §8 第 3 条）。
 # 占位模块**无条件编译**：常量 + 逐字
 # not supported 错误的构造入口。本 feature 保留为空开关，供阶段 8 之后引入 wasm32 目标时

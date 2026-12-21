@@ -11,13 +11,10 @@ description = "终端渲染、输入、主题与共用 UI 组件。"
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
-thiserror = { workspace = true }
 unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
 # CJK 词典引擎的 NFKC 归一化（ICU `CjkBreakEngine` 对词典段先做 NFKC）；见 src/word_dict.rs。
 unicode-normalization = { workspace = true }
-# `Intl.Segmenter("word")`（CJK 词典 + 泰/老挝词边界）；见 src/text.rs 的模块文档。
-icu_segmenter = { workspace = true }
 # `Math.atan2`（见 src/oklab.rs 的模块文档）。
 libm = { workspace = true }
 regex = { workspace = true }
@@ -33,8 +30,6 @@ getrandom = { workspace = true }
 # 剪贴板读取在 Linux 上需要走平台命令（xclip/xsel/wl-paste）与 PowerShell，均为 tokio 进程。
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-async-trait = { workspace = true }
-futures-core = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

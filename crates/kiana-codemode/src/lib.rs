@@ -31,7 +31,7 @@
 //!
 //! 上游（本 crate 依赖的东西）：仓库内只有 `kiana-json`（见 `Cargo.toml` 与 docs/wiki/reference/ARCHITECTURE.md
 //! 的依赖表）。默认 feature `wasm` 打开 `wasmtime`，用来嵌入与 TS 侧同一份 `quickjs.wasm`；
-//! `rquickjs` 是未启用的备选后端；`libc` 只在 unix 上使用：`readFile` 的 errno 文案，以及
+//! `quickjs` 为空特性，仅保留旧构建参数兼容性。`libc` 只在 unix 上使用，用于`readFile` 的 errno 文案，以及
 //! 本地时区偏移（`localtime_r`，供 Date 的 `getTimezoneOffset()`；确定性模式与非 unix 下恒为 0）。
 //!
 //! # 核心类型与执行模型

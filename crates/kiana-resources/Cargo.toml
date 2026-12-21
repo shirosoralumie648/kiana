@@ -24,7 +24,6 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 regex = { workspace = true }
-glob = { workspace = true }
 globset = { workspace = true }
 semver = { workspace = true }
 dirs = { workspace = true }

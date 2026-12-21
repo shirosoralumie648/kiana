@@ -16,18 +16,13 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 regex = { workspace = true }
-glob = { workspace = true }
-globset = { workspace = true }
-ignore = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 semver = { workspace = true }
 syntect = { workspace = true }
 dirs = { workspace = true }
 chrono = { workspace = true }
-mime = { workspace = true }
 kiana-ai = { workspace = true }
-kiana-agent-core = { workspace = true }
 # `localeCompare`（autocomplete 的目录/条目排序）；locale 从 LC_ALL/LC_MESSAGES/LANG 解析，
 # 空/C/POSIX → en-US（docs/wiki/reference/ARCHITECTURE.md §6.4、§8 第 27 条）。
 icu_collator = { workspace = true }
@@ -40,10 +35,8 @@ reqwest = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 crc32fast = { workspace = true }
-# `image_process.rs` 的 Photon 等价物（原生 photon-rs，§8 第 20 条）与 EXIF 方向。
+# `image_process.rs` 的 Photon 等价物（原生 photon-rs，§8 第 20 条）。
 photon-rs = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
-kamadak-exif = { workspace = true, optional = true }
 # `net_update.rs` 的 deprecation 日志与 `event_bus.rs` 的 §4.4 tracing 契约。
 # G1.1 审计发现骨架漏了 tracing，已由本单元补进依赖（workspace pin 已存在）。
 tracing = { workspace = true }
@@ -87,8 +80,8 @@ windows-sys = { workspace = true, optional = true }
 [features]
 # docs/wiki/reference/ARCHITECTURE.md §8 第 16 条：阶段 2 起 `images` 进 default。
 default = ["images", "native"]
-# 图片处理（`image_process.rs`）：Photon 等价物 + 编解码 + EXIF 方向。
-images = ["dep:photon-rs", "dep:image", "dep:kamadak-exif"]
+# 图片处理（`image_process.rs`）：Photon 等价物、编解码及手写 EXIF 方向解析。
+images = ["dep:photon-rs"]
 
 x11 = ["dep:x11rb"]
 darwin = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]

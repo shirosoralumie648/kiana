@@ -8,7 +8,6 @@ publish = false
 description = "Headless CLI/SDK 轻量协议层：result、control、stream-json 输入、权限回调与增量 JSONL 读取器。"
 
 [dependencies]
-indexmap = { workspace = true }
 kiana-json = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

@@ -18,7 +18,6 @@ indexmap = { workspace = true }
 thiserror = { workspace = true }
 # proxy.rs 的未知事件告警（TS 的 `console.warn`），见 docs/wiki/reference/spec/agent-codemode.md §3.6。
 tracing = { workspace = true }
-async-trait = { workspace = true }
 futures = { workspace = true }
 tokio-util = { workspace = true }
 kiana-ai = { workspace = true }

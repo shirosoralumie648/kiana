@@ -8,8 +8,6 @@ publish = false
 description = "WP21 控制面宿主二进制：stdio JSONL、多客户端协议 v3 分发与进程生命周期。"
 
 [dependencies]
-agent-client-protocol = { workspace = true }
-agent-client-protocol-schema = { workspace = true }
 kiana-config = { workspace = true }
 kiana-core = { workspace = true }
 kiana-ext-api = { workspace = true, default-features = false }
@@ -22,7 +20,6 @@ kiana-session-core = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 

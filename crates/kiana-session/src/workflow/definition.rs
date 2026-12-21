@@ -21,20 +21,6 @@ impl WorkflowDefinition {
         Self::from_yaml(&std::fs::read_to_string(path)?)
     }
 
-    /// Read a named workflow from the workspace's `.kiana/workflows` directory.
-    pub fn load_workspace(workspace: impl AsRef<Path>, id: &str) -> Result<Self, WorkflowError> {
-        graph::validate_id(id)?;
-        let path = workspace
-            .as_ref()
-            .join(".kiana/workflows")
-            .join(format!("{id}.yaml"));
-        let workflow = Self::load(path)?;
-        if workflow.id() != id {
-            return Err(invalid("workflow id does not match its filename"));
-        }
-        Ok(workflow)
-    }
-
     /// Parses YAML and validates the resulting workflow graph.
     pub fn from_yaml(yaml: &str) -> Result<Self, WorkflowError> {
         let yaml = kiana_json::strip_utf8_bom(yaml);

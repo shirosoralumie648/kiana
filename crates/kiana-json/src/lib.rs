@@ -16,7 +16,7 @@
 //!
 //! # 在系统中的位置
 //!
-//! 依赖是单向的：本 crate 只依赖 `serde` / `serde_json` / `ryu` / `indexmap` /
+//! 依赖是单向的：本 crate 只依赖 `serde` / `serde_json` / `ryu` /
 //! `thiserror` / `num-bigint` / `num-traits`，不依赖任何其他 `kiana-*` crate，因此位于
 //! 工作区依赖图的最底层，任何层都可以引用它而不会形成循环依赖。反向看，工作区中的
 //! 大多数 crate 直接依赖它。`kiana-session-core` 用它写出持久化记录，

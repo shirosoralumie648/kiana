@@ -868,7 +868,6 @@ dependencies = [
 name = "kiana-json"
 version = "0.1.0"
 dependencies = [
- "indexmap",
  "num-bigint",
  "num-traits",
  "ryu",
@@ -891,7 +890,6 @@ dependencies = [
 name = "kiana-protocol"
 version = "0.1.0"
 dependencies = [
- "indexmap",
  "kiana-json",
  "schemars",
  "serde",
@@ -905,7 +903,6 @@ dependencies = [
 name = "kiana-telemetry"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "http-body-util",
  "indexmap",
  "kiana-json",

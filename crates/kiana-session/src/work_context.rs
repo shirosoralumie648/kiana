@@ -868,13 +868,6 @@ impl ContextRevision {
     }
 }
 
-/// 构造注入请求副本的 `<work-context source="user_data">` 消息（有界、XML 转义）。
-///
-/// Work 来自用户/委派输入，是**参考数据**，不能提升为 system 指令。
-pub fn work_context_attachment(record: &WorkRecord) -> String {
-    work_context_attachment_with_header(record, None)
-}
-
 /// 请求级 Work 上下文附件：header（权威业务定义）+ 当前 Run 的执行状态。
 ///
 /// `header` 提供 objective / constraints / acceptance criteria，即使该 Work 还没有

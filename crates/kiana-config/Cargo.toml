@@ -21,7 +21,6 @@ tokio-util = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 regex = { workspace = true }
-semver = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-core = { workspace = true }
 kiana-session-core = { workspace = true }
@@ -36,8 +35,6 @@ async-trait = { workspace = true }
 reqwest = { workspace = true }
 # catalog URL 处理与校验。
 url = { workspace = true }
-# resolver 的 minimatch 模式匹配。
-globset = { workspace = true }
 # HTTP `Last-Modified` 解析。
 chrono = { workspace = true }
 # auth/lock.rs：把 io::Error 的 errno 映射成 Node/libuv 的 `EACCES: permission denied, ...`

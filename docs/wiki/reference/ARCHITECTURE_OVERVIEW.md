@@ -42,19 +42,18 @@ Kiana 是以 Work 为中心的编程代理平台。用户从终端、VS Code 集
 ## 2. 分层与依赖方向
 
 ```text
-L15  kiana-evals
-L14  kiana-coding-agent
-L13  kiana-host
-L12  kiana-server
-L11  kiana-session  kiana-selectors  组装可运行的 AgentSession
-L10  kiana-resources
-L9   kiana-extensions  扩展运行时与内建扩展
-L8   kiana-tools
-L7   kiana-desktop-core  kiana-ext-api
-L6   kiana-config
-L5   kiana-policy  kiana-tui
-L4   kiana-core  kiana-session-core
-L3   kiana-agent-core
+L14  kiana-evals
+L13  kiana-coding-agent
+L12  kiana-host
+L11  kiana-server
+L10  kiana-session  kiana-selectors  组装可运行的 AgentSession
+L9   kiana-resources
+L8   kiana-extensions  扩展运行时与内建扩展
+L7   kiana-tools
+L6   kiana-desktop-core  kiana-ext-api
+L5   kiana-config
+L4   kiana-policy  kiana-session-core  kiana-tui
+L3   kiana-agent-core  kiana-core
 L2   kiana-ai  kiana-memory  kiana-pm-core  kiana-sdk
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
 L0   kiana-json  kiana-sandbox

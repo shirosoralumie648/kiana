@@ -18,7 +18,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
 thiserror = { workspace = true }
-async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 kiana-ai = { workspace = true }
