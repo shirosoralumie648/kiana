@@ -419,10 +419,7 @@ impl Ui {
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
         {
             self.quit_confirmation = None;
-            if self.message == "再按一次 Ctrl+C 退出" {
-                self.message.clear();
-                draw = true;
-            }
+            draw = true;
         }
         if self.pending.as_mut().is_some_and(reply::Reply::changed) && self.page == Page::Home {
             draw = true;
@@ -515,6 +512,7 @@ pub(super) async fn open(
                         continue;
                     };
                     let target = target.clone();
+                    ui.quit_confirmation = None;
                     stale = p.gesture == mouse::Gesture::Click;
                     ui.message.clear();
                     if let Target::Key("\x1c") = target {

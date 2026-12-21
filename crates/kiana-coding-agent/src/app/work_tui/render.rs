@@ -312,7 +312,11 @@ impl Ui {
         let diagnostic = self.office.diagnostic();
         // A timer tick can coincide with a keypress, before the first paint
         // of its result. Keep that result visible until the next user action.
-        let text = if !self.message.is_empty() {
+        // Reply completion and project updates can replace `message`.
+        // The confirmation must remain visible for as long as Ctrl+C exits.
+        let text = if self.quit_confirmation.is_some() {
+            "再按一次 Ctrl+C 退出"
+        } else if !self.message.is_empty() {
             &self.message
         } else if let Some(reason) = &self.refresh_error {
             reason

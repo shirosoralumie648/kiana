@@ -163,6 +163,17 @@ class WorkControls(unittest.TestCase):
         self.key("\x03", "再按一次 Ctrl+C 退出")
         self.quit("\x03")
 
+    def test_exit_confirmation_survives_background_completion(self):
+        self.start_held_turn()
+        self.key("\x03", "再按一次 Ctrl+C 退出")
+        self.server.release.set()
+        idle = self.expect("Enter 发送")
+        # The last frame after the reply is committed must still tell the
+        # user what the second keypress will do.
+        self.assertIn("FIRST_FINISHED", idle)
+        self.assertIn("再按一次 Ctrl+C 退出", idle.rsplit("FIRST_FINISHED", 1)[-1])
+        self.quit("\x03")
+
     def test_shift_tab_changes_permission_not_section(self):
         first = self.key("\x1b[Z", "已切到自动编辑")
         self.assertIn("私人管家", first)

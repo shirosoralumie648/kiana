@@ -44,7 +44,6 @@ impl Ui {
                 self.quit = true;
             } else {
                 self.quit_confirmation = Some(Instant::now());
-                self.message = "再按一次 Ctrl+C 退出".into();
             }
             return Ok(());
         }
