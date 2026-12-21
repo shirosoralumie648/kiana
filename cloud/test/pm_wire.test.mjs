@@ -101,7 +101,7 @@ test('PM cancellation survives an offline executor and keeps its late result',
   assert.equal(late.state,'cancelled');
   assert.equal(late.lateResult.status,'completed');
   assert.equal(late.lateResult.ticketId,'late-runner-ticket');
-  assert.equal(late.receipt,undefined);
+  assert.equal(late.receipt,null);
   standby.ws.terminate();
 });
 
