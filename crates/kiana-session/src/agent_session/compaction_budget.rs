@@ -246,6 +246,7 @@ impl Core {
             return None;
         }
         context.messages.truncate(end);
+        self.replay_summary_notes(&scope, &mut context.messages);
         let messages = self.visible_declarations(context.messages);
         // Tool declarations are part of the projected system history. Using
         // the raw execution registry here would re-introduce hidden tools.

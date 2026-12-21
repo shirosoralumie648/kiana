@@ -217,6 +217,11 @@ async fn request_pruning_waits_for_high_water_then_reaches_low_water_in_one_batc
             ..Default::default()
         })
         .await;
+        // Only a PM may rewrite its projected observations. The direct
+        // Agent archives oversized results at ingress and keeps the prefix.
+        harness
+            .session
+            .set_active_work(Some(kiana_session::subagent::WorkId(1)));
         let mut result_ids = Vec::new();
         for round in 1..=5 {
             result_ids.push(append_tool_result(&harness));

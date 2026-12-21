@@ -97,6 +97,44 @@ fn delta(old: &str, new: &str) -> String {
 }
 
 impl Core {
+    fn request_note_owner(&self, scope: &ScopedProjection) -> String {
+        let desk = self.desk_view();
+        let binding = desk
+            .as_ref()
+            .and_then(|v| v.scope.as_ref())
+            .map(|s| s.key.as_str());
+        kiana_json::stringify_native(&serde_json::json!([
+            self.session_id(),
+            scope.work_uid,
+            scope.work_id,
+            scope.status,
+            binding,
+            desk.as_ref().map(|v| (v.review, v.facts))
+        ]))
+    }
+
+    /// Rebuild only the reminders previously sent inside the selected
+    /// history. A summary may end before the most recent plan update.
+    /// Never create a new reminder or change the live request log here.
+    pub(super) fn replay_summary_notes(
+        &self,
+        scope: &ScopedProjection,
+        messages: &mut Vec<AgentMessage>,
+    ) {
+        preserve_skill_updates(messages);
+        let owner = self.request_note_owner(scope);
+        let notes = lock(&self.request_notes);
+        if notes.owner != owner || !scope.included_entry_ids.starts_with(&notes.ids) {
+            return;
+        }
+        let end = messages.len();
+        for (index, note) in notes.history.iter().rev() {
+            if *index <= end {
+                messages.insert(*index, note.clone());
+            }
+        }
+    }
+
     pub(super) fn append_request_notes(
         &self,
         context: &mut AgentContext,
@@ -104,19 +142,7 @@ impl Core {
         home: Option<String>,
     ) {
         preserve_skill_updates(&mut context.messages);
-        let desk = self.desk_view();
-        let binding = desk
-            .as_ref()
-            .and_then(|v| v.scope.as_ref())
-            .map(|s| s.key.as_str());
-        let owner = kiana_json::stringify_native(&serde_json::json!([
-            self.session_id(),
-            scope.work_uid,
-            scope.work_id,
-            scope.status,
-            binding,
-            desk.as_ref().map(|v| (v.review, v.facts))
-        ]));
+        let owner = self.request_note_owner(scope);
         let mut plan = self.plan_state_snapshot();
         if scope.status.is_filtered() && (plan.plan_mode || !plan.steps.is_empty()) {
             let branch = self.branch();
