@@ -9,11 +9,26 @@ pub enum Skill {
     WorkPackages,
     FlowControl,
     ChangeControl,
+    TaskShape,
+    RiskRegister,
+    StakeholderComms,
+    EstimateBudget,
+    Retro,
 }
 
 use Skill::*;
 
-pub const ALL: &[Skill] = &[TeamCharter, WorkPackages, FlowControl, ChangeControl];
+pub const ALL: &[Skill] = &[
+    TeamCharter,
+    WorkPackages,
+    FlowControl,
+    ChangeControl,
+    TaskShape,
+    RiskRegister,
+    StakeholderComms,
+    EstimateBudget,
+    Retro,
+];
 
 impl Skill {
     pub fn source(self) -> &'static str {
@@ -22,6 +37,11 @@ impl Skill {
             WorkPackages => include_str!("pmp/pmp-work-packages/SKILL.md"),
             FlowControl => include_str!("pmp/pmp-flow-control/SKILL.md"),
             ChangeControl => include_str!("pmp/pmp-change-control/SKILL.md"),
+            TaskShape => include_str!("pmp/pmp-task-shape/SKILL.md"),
+            RiskRegister => include_str!("pmp/pmp-risk-register/SKILL.md"),
+            StakeholderComms => include_str!("pmp/pmp-stakeholder-comms/SKILL.md"),
+            EstimateBudget => include_str!("pmp/pmp-estimate-budget/SKILL.md"),
+            Retro => include_str!("pmp/pmp-retro/SKILL.md"),
         }
     }
 
@@ -31,10 +51,15 @@ impl Skill {
             WorkPackages => "工作包拆分",
             FlowControl => "进度与阻塞",
             ChangeControl => "变更与验收",
+            TaskShape => "任务形状",
+            RiskRegister => "风险登记",
+            StakeholderComms => "干系人沟通",
+            EstimateBudget => "估算与预算",
+            Retro => "收尾复盘",
         }
     }
 
-    // The four bundled files use single-line, unquoted frontmatter. This is
+    // The bundled files use single-line, unquoted frontmatter. This is
     // deliberately not a loader for arbitrary YAML or user-provided paths.
     fn field(self, prefix: &str) -> &'static str {
         self.source()
@@ -126,7 +151,9 @@ mod tests {
                 assert!(!desk.content.contains(skill.rule()));
             }
         }
-        assert!(role_rules().len() <= 420);
-        assert!(instructions(ALL).len() < 2300);
+        // The original four rules occupied 379 UTF-8 bytes. Bound the increase,
+        // including the new names and separators, independently of full skills.
+        assert!(role_rules().len() <= 379 + 1024);
+        assert!(instructions(ALL).len() < 6000);
     }
 }
