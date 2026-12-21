@@ -27,20 +27,6 @@ path = "junit.xml"
 report-skipped = "all"
 store-failure-output = false
 
-# OAuth 用例固定占用 127.0.0.1:1455（openai_*）与 127.0.0.1:53692（anthropic_oauth）；
-# cargo test 用进程内 SERIAL 互斥，但 nextest 每个测试一个进程，静态 Mutex 无法串行化。
-# 用 nextest 的全局 test-group 保证同一时刻只有一个固定端口用例在跑。
-[test-groups.oauth-fixed-port]
-max-threads = 1
-
-[[profile.default.overrides]]
-filter = 'binary(openai_chatgpt_oauth) | binary(openai_codex_oauth) | binary(anthropic_oauth)'
-test-group = 'oauth-fixed-port'
-
-[[profile.ci.overrides]]
-filter = 'binary(openai_chatgpt_oauth) | binary(openai_codex_oauth) | binary(anthropic_oauth)'
-test-group = 'oauth-fixed-port'
-
 # 两项测试用墙钟时间检查线性增长。20,000 层和 200,000 层的解析若受到不同的
 # 并发负载，耗时比就会失真。和 16,000 次增量解析一样，独占默认测试线程池。
 [[profile.default.overrides]]
