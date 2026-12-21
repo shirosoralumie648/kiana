@@ -123,7 +123,8 @@ class Profile(agent.Terminal):
     def test_settings_and_queue_privacy_with_real_tool_call(self):
         self.worker.status = 503
         super().start()
-        self.send("/settings", "默认关闭")
+        self.send("/settings", "匿名使用数据")
+        self.key("\x1b", "描述任务")
         self.send("/settings telemetry.product true", "已开启")
         self.send("SHOW_TOOL SECRET_PROMPT", "已收到工具结果")
         self.wait_for_turn(1)

@@ -143,6 +143,12 @@ impl Ui {
             }
             return Ok(());
         }
+        if let Some(help) = &mut self.help {
+            if help.key(key) {
+                self.help = None;
+            }
+            return Ok(());
+        }
         if self.compaction.is_some() {
             if is("escape") || is("ctrl+c") {
                 self.stop_compaction();
@@ -150,6 +156,9 @@ impl Ui {
             return Ok(());
         }
         self.notice.clear();
+        if self.image_prompt.is_some() {
+            return self.image_decision(key).await;
+        }
         if self.ultra.visible() {
             Box::pin(self.ultra.key(key)).await;
             return Ok(());
@@ -186,6 +195,20 @@ impl Ui {
         if self.picker.is_some() {
             return Box::pin(self.picker_key(rpc, key)).await;
         }
+        if self.paste_key(key).await? {
+            return Ok(());
+        }
+        self.composer_key(rpc, key, rows, previous).await
+    }
+
+    async fn composer_key(
+        &mut self,
+        rpc: &mut Rpc,
+        key: &str,
+        rows: usize,
+        previous: Option<PendingKey>,
+    ) -> Result<(), String> {
+        let is = |s| matches_key(key, s);
         if !self.work && is("shift+tab") {
             return self.cycle_permission();
         }
@@ -198,15 +221,11 @@ impl Ui {
             self.cancel_or_quit(is("ctrl+c"), previous);
         } else if is("ctrl+d") && self.draft.text.is_empty() {
             self.exit = Some(Exit::Quit)
-        } else if is("ctrl+p")
-            || is("alt+k")
-            || is("f1")
-            || (self.draft.text.is_empty() && key == "/")
-        {
+        } else if is("f1") || (key == "?" && self.draft.text.is_empty()) {
+            self.show_help();
+        } else if is("ctrl+p") || is("alt+k") || (self.draft.text.is_empty() && key == "/") {
             self.pick(Picker::Actions);
-        } else if self.local_project
-            && (is("ctrl+t") || is("tab") && self.draft.reference().is_some())
-        {
+        } else if self.local_project && is("ctrl+t") {
             return self.start_files().await;
         } else if is("tab") && self.events.active() {
             return self.enqueue();

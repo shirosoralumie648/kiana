@@ -1,6 +1,6 @@
 # 遥测、离线与外部服务
 
-本页讲什么：Kiana 会访问哪些外部服务、安装遥测与匿名用量开关分别控制什么、`/share` 的查看器链接如何生成，以及如何用离线模式关闭启动期网络操作。
+本页讲什么：Kiana 会访问哪些外部服务、安装遥测与匿名用量开关分别控制什么，以及如何用离线模式关闭启动期网络操作。
 
 > 版本说明：`kiana --version` 与安装遥测上报使用 workspace 包版本，在编译期取自 `CARGO_PKG_VERSION`。`kiana-ai` 的 detailed User-Agent 使用从 crate 包版本取得的 `KIANA_AI_VERSION`，随工作区一起更新。
 
@@ -131,7 +131,6 @@ kiana telemetry clear
 | --- | --- | --- | --- |
 | `KIANA_API_BASE_URL` | Kiana 自建服务的根地址 | 无 | 设备登录和产品遥测可用编译时指定的账号地址，其他功能见下文 |
 | `KIANA_INSTALLER_API_BASE` | 托管更新的 release API | `KIANA_API_BASE_URL` + `/api/installer/releases` | 回退到派生值；`KIANA_API_BASE_URL` 也没有时托管更新报“不可用” |
-| `KIANA_SHARE_VIEWER_URL` | `/share` 查看器链接的 base URL | `KIANA_API_BASE_URL` + `/session/` | 回退到派生值；两者都没有时 gist 仍可创建，但不显示查看器链接 |
 
 取值细节：
 
@@ -158,34 +157,11 @@ kiana telemetry clear
 | 最新版本检查 | 跳过，不显示新版本提示 |
 | 安装遥测 | 跳过上报 |
 | MCP OAuth CIMD | 明确报错，提示配置端点或改用 DCR（`oauth.clientRegistration: "dcr"`） |
-| `/share` 查看器 | gist 仍可创建，但提示查看器 URL 未配置 |
 | 托管更新 | 提示 `Managed updates are unavailable: set KIANA_INSTALLER_API_BASE or KIANA_API_BASE_URL.` |
 
-## 分享会话与查看器
+## 会话导出
 
-`/share` 是交互式斜杠命令（没有对应的 CLI flag），把当前会话导出成 JSONL/HTML 后上传。目标由 settings 的 `sessionShareDestination` 决定：
-
-| 取值 | 行为 | 前提 / 失败提示 |
-| --- | --- | --- |
-| `auto`（默认） | 先尝试 Radius；没有可用 Radius 凭据时回退到 GitHub gist | — |
-| `gist` | 直接使用 GitHub CLI 创建私有 gist | 需要安装并登录 `gh`，否则提示 `GitHub CLI is not logged in. Run 'gh auth login' first.` |
-| `radius` | 只上传到 Radius，不回退 gist | 缺少 Radius 凭据时报错，不回退；报错文本可能仍提示旧的 `/login radius` 入口 |
-
-gist 成功后，查看器链接按以下顺序生成：
-
-1. `KIANA_SHARE_VIEWER_URL`（非空即使用）；
-2. 否则 `KIANA_API_BASE_URL` + `/session/`；
-3. 两者都没有时，只显示 gist 链接，并提示 `Share viewer URL is not configured (set KIANA_SHARE_VIEWER_URL or KIANA_API_BASE_URL).`
-
-链接格式是 `{base}#{gist_id}`。`KIANA_SHARE_VIEWER_URL` 原样使用，因此末尾有空白会生成不可用的链接。
-
-Radius 分支不使用查看器 URL：上传响应里的 `artifact.canonical_url` 会直接显示为分享链接。
-
-限制：
-
-- `/share` 只在交互模式可用；非交互模式没有等价命令。
-- gist 分支会执行 `gh auth status`，需要 `gh` 在 `PATH` 中且已登录。
-- Radius 上传使用内置默认网关地址；`KIANA_RADIUS_GATEWAY` 不改变 `/share` 的上传地址。
+用 `/export` 或命令行 `--export` 将会话保存到本地文件。导出不会触发上传。文件中的命令输出和路径可能包含私人信息，请在转发前检查。[查看导出方式](sessions.md#导出会话)。
 
 ## 离线模式
 
@@ -226,7 +202,7 @@ bash 等直接子进程会继承它们。库调用的离线开关在调用期间
 - 模型请求照常发出；`--offline` 不会把模型调用改成本地推理。
 - MCP 服务器（stdio 或 HTTP）照常连接。
 - `web_search` / `web_fetch` 等显式工具照常联网。
-- 显式命令不受启动器拦截，例如 `kiana install <source>`、`kiana update --models`、`/share`。其中 `kiana update --models` 会显式打开网络刷新模型目录。
+- 显式命令不受启动器拦截，例如 `kiana install <source>`、`kiana update --models`。其中 `kiana update --models` 会显式打开网络刷新模型目录。
 
 ### 注意
 
@@ -279,7 +255,6 @@ OTLP 默认对本地路径做脱敏处理。显式设置 `KIANA_OTLP_REDACT_LOCA
 | 想只关遥测但保留其他联网 | 需要区分两个开关 | 使用 `KIANA_TELEMETRY=0`，不要用 `KIANA_OFFLINE` |
 | 离线启动后仍有网络请求 | 模型请求、MCP 和 web 工具属于独立的网络路径 | 按功能检查相关端点和命令 |
 | 自建服务下模型目录不更新 | `KIANA_API_BASE_URL` 未配置、URL 不可达，或依赖 RPC 后台刷新时处于离线模式 | 检查端点；显式运行 `kiana update --models` 会主动联网刷新 |
-| `/share` 没有查看器链接 | `KIANA_SHARE_VIEWER_URL` 与 `KIANA_API_BASE_URL` 都未配置 | 配置其一；命令仍会显示 gist 链接 |
 | Radius 分享提示未登录 | 目标为 `radius` 或 `auto` 且没有 Radius 凭据 | 运行 `kiana auth login --provider radius` 或配置 `RADIUS_API_KEY`，也可把 `sessionShareDestination` 设为 `gist` |
 | gist 分享提示未登录 | `gh` 未安装或未登录 | 安装 GitHub CLI 并运行 `gh auth login` |
 | MCP OAuth 提示 CIMD 不可用 | 未配置 `KIANA_API_BASE_URL` | 配置 API base，或改用 DCR 注册方式 |

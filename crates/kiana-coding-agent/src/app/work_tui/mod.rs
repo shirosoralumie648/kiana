@@ -56,7 +56,6 @@ enum Page {
     Teach(String),
     Document(String, String),
     Site(Box<projects::Preview>),
-    Help,
     Browser,
 }
 
@@ -136,6 +135,7 @@ impl Item {
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
     controls: Option<crate::agent_tui::Controls>,
+    help: Option<crate::terminal_ui::help::Help>,
     suspended_controls: Option<crate::agent_tui::Controls>,
     ultra: crate::terminal_ui::ultra::Panel,
     hits: Hits<Target>,
@@ -194,6 +194,7 @@ impl Ui {
         Ok(Self {
             nav: Default::default(),
             controls: None,
+            help: None,
             suspended_controls: None,
             ultra: Default::default(),
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, false),
@@ -482,7 +483,7 @@ pub(super) async fn open(
     let engine = tokio::task::spawn_local(async move {
         office.serve(stop).await;
     });
-    ui.nav.link = screen.link();
+    ui.nav.link = screen.configure_input(&ui.session);
     let mut next = Instant::now();
     let mut draw = true;
     while !ui.quit {
@@ -500,6 +501,11 @@ pub(super) async fn open(
                     ui.sync_selection();
                     break;
                 }
+                continue;
+            }
+            if let (Some(help), Input::Pointer(p)) = (&mut ui.help, &input) {
+                help.wheel(p.gesture);
+                draw = true;
                 continue;
             }
             if ui.controls.is_some() {
@@ -580,6 +586,7 @@ pub(super) async fn open(
         }
     }
     let _ = engine.await;
+    ui.leave(&screen);
     screen.drain().await;
     drop(screen);
     Ok(())

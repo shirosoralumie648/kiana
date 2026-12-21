@@ -20,7 +20,7 @@ fn builtin_table_matches_the_ts_golden_fixture() {
     let expected: Vec<BuiltinSlashCommand> =
         Vec::deserialize(kiana_json::parse(FIXTURE).expect("fixture JSON"))
             .expect("fixture is a BuiltinSlashCommand array");
-    assert_eq!(expected.len(), 50);
+    assert_eq!(expected.len(), 47);
     assert_eq!(&*BUILTIN_SLASH_COMMANDS, &expected);
     assert_eq!(builtin_slash_commands(), expected.as_slice());
 }
@@ -29,7 +29,7 @@ fn builtin_table_matches_the_ts_golden_fixture() {
 fn serialization_round_trips_the_fixture() {
     let fixture: serde_json::Value = kiana_json::parse(FIXTURE).expect("fixture");
     let serialized = serde_json::to_value(&*BUILTIN_SLASH_COMMANDS).expect("serialize");
-    assert_eq!(serialized.as_array().expect("array of commands").len(), 50);
+    assert_eq!(serialized.as_array().expect("array of commands").len(), 47);
     assert_eq!(serialized, fixture);
 }
 

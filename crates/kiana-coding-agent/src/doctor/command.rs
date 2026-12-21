@@ -93,6 +93,18 @@ async fn render_doctor(
     allow_export: bool,
     policy: SettingsLoadPolicy,
 ) -> Result<(String, i32), String> {
+    let agent_dir = get_agent_dir();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    render_doctor_at(rest, allow_export, policy, &agent_dir, &cwd).await
+}
+
+pub(crate) async fn render_doctor_at(
+    rest: &[String],
+    allow_export: bool,
+    policy: SettingsLoadPolicy,
+    agent_dir: &Path,
+    cwd: &Path,
+) -> Result<(String, i32), String> {
     let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
     let show_environment = rest.iter().any(|arg| arg == "--env");
     if rest.iter().any(|arg| {
@@ -107,9 +119,7 @@ async fn render_doctor(
                 "Error: run `kiana doctor --bundle <path>` directly to export a ZIP".into(),
             );
         }
-        let agent_dir = get_agent_dir();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let bundle = Bundle::collect_with_policy(&agent_dir, &cwd, &[], policy).await;
+        let bundle = Bundle::collect_with_policy(agent_dir, cwd, &[], policy).await;
         return match mode {
             BundleMode::Preview => Ok((
                 format!("{}\n", kiana_json::js_object::stringify(&bundle.preview())),
@@ -140,12 +150,10 @@ async fn render_doctor(
         return Ok((render_environment(&diagnostic_env_snapshot()), 0));
     }
 
-    let agent_dir = get_agent_dir();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let offline = offline_override_enabled() || rest.iter().any(|arg| arg == "--offline");
-    let checks = collect_checks_with_policy(&agent_dir, &cwd, offline, policy).await;
-    let layers = collect_config_layers_with_policy(&agent_dir, &cwd, policy);
-    let config_checks = collect_config_checks(&agent_dir);
+    let checks = collect_checks_with_policy(agent_dir, cwd, offline, policy).await;
+    let layers = collect_config_layers_with_policy(agent_dir, cwd, policy);
+    let config_checks = collect_config_checks(agent_dir);
     let strict_failure = rest.iter().any(|arg| arg == "--strict")
         && checks
             .iter()

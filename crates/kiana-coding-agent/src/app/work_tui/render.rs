@@ -270,8 +270,7 @@ impl Ui {
         let (right, action) = if !self.page.chat()
             && !matches!(
                 self.page,
-                Page::Help
-                    | Page::Document(..)
+                Page::Document(..)
                     | Page::Browser
                     | Page::Site(_)
                     | Page::Dispatch
@@ -384,6 +383,14 @@ impl Ui {
         let t = self.theme;
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;
+        }
+        if let Some(help) = &self.help {
+            return t.frame(
+                &help.render(t, cols.saturating_sub(1), rows),
+                cols,
+                rows,
+                None,
+            );
         }
         if let Some(controls) = self.controls.as_mut() {
             return controls.render(cols, rows, mouse_enabled);

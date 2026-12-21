@@ -1,9 +1,9 @@
 //! Choose the Kiana personal desk or conversation view.
 use super::*;
 
-fn inline_mode(runtime: &AgentSessionRuntime, parsed: &Args, work: bool) -> bool {
-    // The merged settings include the Agent default. Only an explicitly
-    // configured mode should override Work's fullscreen default.
+fn inline_mode(runtime: &AgentSessionRuntime, parsed: &Args) -> bool {
+    // Keep the caller’s viewport intact unless regular mode was requested.
+    // The legacy settings default still applies to embedded terminals.
     parsed
         .tui_mode
         .or_else(|| {
@@ -15,9 +15,7 @@ fn inline_mode(runtime: &AgentSessionRuntime, parsed: &Args, work: bool) -> bool
                 .filter(|source| *source != ConfigLayerSource::Builtin)
                 .map(|_| settings.get_tui_mode())
         })
-        .map_or(!work && !parsed.pm_desk, |mode| {
-            mode == kiana_config::settings::TuiMode::Regular
-        })
+        .is_some_and(|mode| mode == kiana_config::settings::TuiMode::Regular)
 }
 
 pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
@@ -48,7 +46,7 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
     let work = parsed.application == Some(crate::cli::args::Application::Work);
     let mut messages = initial.initial_message.into_iter().collect::<Vec<_>>();
     messages.extend(std::mem::take(&mut parsed.messages));
-    let inline = inline_mode(&runtime, &parsed, work);
+    let inline = inline_mode(&runtime, &parsed);
     let native = parsed.pm_desk
         && !parsed.pm_classic
         && !startup_benchmark

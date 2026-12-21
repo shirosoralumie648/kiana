@@ -49,7 +49,7 @@ impl Ui {
                 self.measure_scroll(body.len(), cap);
                 lines.extend(viewport(&body, self.offset, cap).iter().cloned())
             }
-            Page::Document(..) | Page::Help | Page::Site(_) | Page::Dispatch | Page::Ticket(_) => {
+            Page::Document(..) | Page::Site(_) | Page::Dispatch | Page::Ticket(_) => {
                 let body = match &self.page {
                     Page::Document(_, text) => wrap(text, w),
                     Page::Dispatch => {
@@ -67,7 +67,7 @@ impl Ui {
                         .map(|row| wrap(&progress::ticket_text(row, false), w))
                         .unwrap_or_else(|| wrap("工单已变化，请返回列表。", w)),
                     Page::Site(review) => review_lines(t, review, w),
-                    _ => help_lines(t, w),
+                    _ => unreachable!("document page"),
                 };
                 self.measure_scroll(body.len(), cap);
                 if cap > 0 && body.len() > cap {
@@ -434,30 +434,4 @@ fn review_lines(t: Theme, review: &projects::Preview, w: usize) -> Vec<String> {
         }
     }
     lines
-}
-
-fn help_lines(t: Theme, w: usize) -> Vec<String> {
-    let mut out = wrap(crate::terminal_ui::shell::commands::HELP, w);
-    let indent = if w >= 46 { 24 } else { 0 };
-    for &(key, text) in pages::HELP {
-        if key.is_empty() {
-            if !out.is_empty() {
-                out.push(String::new());
-            }
-            out.push(t.paper(Sheet, &fill(&format!(" {}", t.ink(Strong, text)), w)));
-            continue;
-        }
-        if indent == 0 {
-            out.extend(wrap(key, w).into_iter().map(|s| t.ink(Mint, &s)));
-        }
-        for (i, line) in wrap(text, w.saturating_sub(indent)).into_iter().enumerate() {
-            let prefix = if i == 0 { key } else { "" };
-            out.push(format!(
-                "{}{}",
-                t.ink(Mint, &fill(prefix, indent)),
-                t.ink(Text, &line)
-            ));
-        }
-    }
-    out
 }

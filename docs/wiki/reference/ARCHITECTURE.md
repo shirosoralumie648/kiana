@@ -446,7 +446,7 @@ VS Code 扩展负责转发 Agent 和 Work 命令到集成终端。Host 诊断与
 | `KIANA_TELEMETRY` | `1/true/yes` 或 `0/false/no`：安装遥测与 provider attribution |
 | `KIANA_CODEMODE_MAX_WORKERS` | 进程级 codemode worker 上限，默认 `2` |
 | `KIANA_CACHE_RETENTION` | `long` 时启用扩展 prompt cache |
-| `KIANA_SHARE_VIEWER_URL` | `/share` 查看器基地址；未设置时回退到 `KIANA_API_BASE_URL/session/` |
+| `KIANA_SHARE_VIEWER_URL` | 会话查看器基地址；未设置时回退到 `KIANA_API_BASE_URL/session/` |
 | `KIANA_RADIUS_GATEWAY` | `/bug` 上传的网关源 |
 | `KIANA_EXPERIMENTAL` | `"1"` 启用实验特性 |
 | `KIANA_TIMING` | `"1"` 启用启动计时（`kiana_core::timings`） |
@@ -455,7 +455,7 @@ VS Code 扩展负责转发 Agent 和 Work 命令到集成终端。Host 诊断与
 | `HTTP_PROXY` / `HTTPS_PROXY` | 出站 HTTP 代理 |
 
 Kiana 自建服务不内置上游域名。`KIANA_API_BASE_URL` 未配置时：模型目录只使用内置/缓存模型，
-版本检查与安装遥测跳过，MCP CIMD 明确报不可用，`/share` 仅显示 gist 链接并提示查看器未配置；
+版本检查与安装遥测跳过，MCP CIMD 明确报不可用，
 托管更新要求 `KIANA_INSTALLER_API_BASE` 或 `KIANA_API_BASE_URL`。
 
 进程标记与 shell 工具注入：`AI_AGENT=kiana`、`KIANA_CODING_AGENT=true`（CLI/RPC 入口设置）；

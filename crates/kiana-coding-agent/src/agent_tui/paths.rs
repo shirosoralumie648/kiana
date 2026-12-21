@@ -224,7 +224,10 @@ impl Ui {
             self.paths.dismiss();
         } else if matches_key(key, "up") || matches_key(key, "down") {
             self.step_path(matches_key(key, "down"));
-        } else if matches_key(key, "right") && self.draft.at_end() {
+        } else if matches_key(key, "enter")
+            || matches_key(key, "tab")
+            || matches_key(key, "right") && self.draft.at_end()
+        {
             self.insert_path(self.paths.selected);
         } else {
             return false;
@@ -234,9 +237,9 @@ impl Ui {
 
     pub(super) fn path_hint(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
         let keys = if self.paths.active(&self.draft) && self.draft.at_end() && w >= 43 {
-            "→ 插入   ↑↓ 选择   Tab 补全项目路径   Esc 收起"
+            "Enter / Tab / → 插入   ↑↓ 选择   Esc 收起"
         } else {
-            "Tab 补全项目路径"
+            "Enter / Tab 插入"
         };
         hits.shortcuts(0, y, keys, pointer::shortcut);
         self.theme.ink(crate::terminal_ui::style::Hint, keys)

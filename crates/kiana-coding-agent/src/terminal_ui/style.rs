@@ -39,6 +39,10 @@ type Swatch = (u32, u8, u8);
 
 impl Theme {
     pub(crate) fn detect() -> Self {
+        Self::from_setting(theme::current_theme_name().as_deref())
+    }
+
+    pub(crate) fn from_setting(setting: Option<&str>) -> Self {
         let depth = Depth::from_environment();
         if depth == Depth::NoColor {
             return Self::Plain;
@@ -46,7 +50,7 @@ impl Theme {
         let bg = std::env::var("COLORFGBG")
             .ok()
             .and_then(|v| v.rsplit(';').next()?.parse::<u8>().ok());
-        let light = match theme::current_theme_name().as_deref() {
+        let light = match setting {
             Some(name) if name != "system" => theme::is_light_theme(Some(name)).unwrap_or(false),
             _ => matches!(bg, Some(7 | 15 | 188..=195 | 224..=231 | 248..=255)),
         };

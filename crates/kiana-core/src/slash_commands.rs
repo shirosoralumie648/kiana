@@ -8,7 +8,7 @@
 //!
 //! ## 展示字段与分派
 //!
-//! `BUILTIN_SLASH_COMMANDS` 的 50 项固定了 UI 顺序和 `name` / `description` / `argumentHint`。
+//! `BUILTIN_SLASH_COMMANDS` 的 47 项固定了 UI 顺序和 `name` / `description` / `argumentHint`。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
 //!
@@ -169,14 +169,14 @@ const fn panel_with_policy(name: &'static str, policy: HeadlessPolicy) -> Comman
     }
 }
 
-// The registry has 62 entries: 50 built-ins with presentation, 11 panels, and
+// The registry has 59 entries: 47 built-ins with presentation, 11 panels, and
 // the interactive /queue command. Panel descriptions live in kiana-session.
 // Extensions such as /mcp register independently.
 const COMMANDS: &[CommandRegistration] = &[
     builtin("settings", "Open settings menu", None, Prompt),
     builtin(
         "config",
-        "Open the configuration panel (same as /settings)",
+        "Read or update a setting with get or set",
         None,
         Prompt,
     ),
@@ -201,31 +201,19 @@ const COMMANDS: &[CommandRegistration] = &[
     builtin("thinking", "Set thinking level", Some("<level>"), Prompt),
     builtin(
         "scoped-models",
-        "Enable/disable models for Ctrl+P cycling",
+        "Choose models for the current session",
         None,
         Prompt,
     ),
     builtin(
         "export",
-        "Export session (HTML default, or specify path: .html/.jsonl)",
-        None,
-        Prompt,
-    ),
-    builtin(
-        "import",
-        "Import and resume a session from a JSONL file",
-        None,
-        Prompt,
-    ),
-    builtin(
-        "share",
-        "Share session via a Radius artifact or a GitHub gist",
+        "Export this session to a new .html or .jsonl file",
         None,
         Prompt,
     ),
     builtin(
         "bug",
-        "Report a bug to the Kiana developers",
+        "Prepare a local diagnostic report without sending it",
         Some("<description>"),
         Prompt,
     ),
@@ -318,12 +306,6 @@ const COMMANDS: &[CommandRegistration] = &[
         Prompt,
     ),
     builtin(
-        "clone",
-        "Duplicate the current session at the current position",
-        None,
-        Prompt,
-    ),
-    builtin(
         "trust",
         "Save project trust decision for future sessions",
         None,
@@ -352,7 +334,7 @@ const COMMANDS: &[CommandRegistration] = &[
     builtin("dream", "Consolidate persistent memory", None, Unsupported),
     builtin(
         "fast",
-        "Toggle or inspect fast mode",
+        "Switch to the configured fast model or inspect fast mode",
         Some("[on|off]"),
         Prompt,
     ),
@@ -550,12 +532,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_has_the_49_builtin_entries_in_order() {
+    fn table_has_the_registered_builtin_entries_in_order() {
         let names: Vec<&str> = builtin_slash_commands()
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names.len(), 50);
+        assert_eq!(names.len(), 47);
         assert!(
             builtin_slash_commands()
                 .iter()
@@ -572,8 +554,6 @@ mod tests {
                 "thinking",
                 "scoped-models",
                 "export",
-                "import",
-                "share",
                 "bug",
                 "copy",
                 "name",
@@ -593,7 +573,6 @@ mod tests {
                 "hotkeys",
                 "plan",
                 "fork",
-                "clone",
                 "trust",
                 "login",
                 "logout",

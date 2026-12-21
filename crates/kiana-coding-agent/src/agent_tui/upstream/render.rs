@@ -98,7 +98,7 @@ impl Wizard {
                 ["32K", "128K（推荐）", "200K", "1M", "自己填"]
                     .iter()
                     .enumerate()
-                    .map(|(i, label)| Choice::new(i.to_string(), *label, ""))
+                    .map(|(i, label)| Choice::new(i.to_string(), label, ""))
                     .collect(),
                 "↑↓ 选择   Enter 确认并保存   Y 使用所选预算   Esc 返回",
             ),

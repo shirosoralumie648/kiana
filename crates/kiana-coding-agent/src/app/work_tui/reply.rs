@@ -97,6 +97,7 @@ impl Ui {
     pub(super) fn send_home(&mut self, text: &str, addressed: bool) -> Result<()> {
         // Match AgentSession::prompt_at_desk before reserving a turn or discarding the draft.
         if text.len() > 16_384 {
+            self.draft().unfold_all();
             return Err("管家单条消息限 16 KiB，请分段发送。草稿已保留。".into());
         }
         if text.starts_with(['/', ':', '!']) {

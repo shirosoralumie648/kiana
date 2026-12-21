@@ -33,7 +33,7 @@ impl Ui {
 
     pub(super) async fn submit(&mut self, rpc: &mut Rpc) -> Result<(), String> {
         let text = self.draft.text.clone();
-        if text.trim_start().starts_with('/')
+        if self.keep_text_path.as_ref() != Some(&text) && text.trim_start().starts_with('/')
             || matches!(text.split_whitespace().next(), Some(":work" | ":runtime"))
         {
             self.draft = Editor::default();
@@ -49,6 +49,7 @@ impl Ui {
             return self.enqueue();
         } else {
             self.send(rpc, &text).await?;
+            self.keep_text_path = None;
             self.draft = Editor::default();
             self.recalled = None;
         }

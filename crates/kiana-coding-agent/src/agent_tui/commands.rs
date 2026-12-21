@@ -94,27 +94,6 @@ impl Ui {
         Ok(())
     }
 
-    async fn attach(&mut self, input: &str) -> Result<(), String> {
-        if input.is_empty() {
-            return Err("请用 /attach 图片路径 添加图片。".into());
-        }
-        let path = std::path::Path::new(&self.cwd).join(input.trim_matches(['"', '\'']));
-        let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
-        let mime = kiana_core::mime::detect_supported_image_mime_type(&bytes)
-            .ok_or("无法识别这张图片。")?;
-        use kiana_core::image_process::{ProcessImageResult, process_image};
-        match process_image(&bytes, &mime, None) {
-            ProcessImageResult::Ok {
-                data, mime_type, ..
-            } => {
-                self.images
-                    .push(json!({"type":"image","mimeType":mime_type,"data":data}));
-                self.notice = format!("已添加 {}  ·  /detach 移除", clip(input, 50));
-                Ok(())
-            }
-            ProcessImageResult::Err { message } => Err(message),
-        }
-    }
     async fn work_command(&mut self, args: &str) -> Result<(), String> {
         self.idle()?;
         let returning = self.can_return_to_desk && args == "home";
@@ -183,85 +162,178 @@ impl Ui {
             return Ok(());
         }
         crate::product::slash(&self.session.settings_manager(), name);
-        if self.local_project && name == "/diff" {
-            return self.show_diff(args);
-        }
         self.scroll = 0;
-        match name {
-            "/quit" | "/exit" | "/q" if args.is_empty() => self.exit = Some(Exit::Quit),
-            "/help" | "/" => self.feed.note(
-                false,
-                if self.work {
-                    format!("{HELP}\n/model 选择模型    /effort 调整推理强度    /permissions 检查权限\n\n/work list  查看工作     /work home  回到管家")
-                } else {
-                    format!("{}\n{HELP}\nShift+Tab 切换权限档位    /permissions 查看或切换权限    /permissions report 查看权限与沙箱\n/model ↑↓ 选模型，←→ 调推理强度，Tab 切换保存范围    /effort 聚焦强度\nCtrl+N 新建会话    Ctrl+G 或 /resume 恢复会话    /fork 从旧问题创建分支",crate::terminal_ui::shell::commands::HELP)
-                },
-            ),
-            "/init" if args.is_empty() => return self.init_project(),
-            "/trust" if args.is_empty() => return self.trust_panel(),
-            "/login" | "/logout" => return self.provider_panel(name == "/logout", args),
-            "/compact" => return self.compact(args),
-            "/rewind" | "/undo" if args.is_empty() => return self.rewind_menu(rpc, name == "/undo").await,
-            "/settings" => {
-                let text = crate::product::settings(&self.session.settings_manager(), args)?;
-                self.feed.note(false, text);
+        let Some(action) = Action::parse(name) else {
+            if self.resources.iter().any(|c| c.label == name) {
+                self.idle()?;
+                let command = command.replacen(char::is_whitespace, " ", 1);
+                return self.send(rpc, &command).await;
             }
-            "/new" if !self.work && args.is_empty() => return Box::pin(self.switch_to(rpc, None)).await,
-            "/resume" if !self.work => return self.session_picker(Picker::Sessions, args),
-            "/fork" if !self.work => return self.session_picker(Picker::Fork, args),
-            "/tools" => self.notice = self.feed.toggle_all(),
-            "/files" if self.local_project => return self.start_files().await,
-            "/mcp" if args.is_empty() => self.mcp_menu(),
-            "/skills" | "/history" => {
-                let kind = if name == "/skills" {
+            return Err(format!(
+                "未知命令 {}   按 Ctrl+P 查看可用命令",
+                clip(name, 36)
+            ));
+        };
+        if action.needs_project() && (!self.local_project || self.work) {
+            return Err("请切换到本地项目的 Agent 标签执行此命令。".into());
+        }
+        self.dispatch_action(rpc, action, name, args, command).await
+    }
+
+    async fn dispatch_action(
+        &mut self,
+        rpc: &mut Rpc,
+        action: Action,
+        name: &str,
+        args: &str,
+        command: &str,
+    ) -> Result<(), String> {
+        match action {
+            Action::Quit if args.is_empty() => self.exit = Some(Exit::Quit),
+            Action::Help => self.show_help(),
+            Action::Init if args.is_empty() => return self.init_project(),
+            Action::Trust if args.is_empty() => return self.trust_panel(),
+            Action::Login => return self.provider_panel(name == "/logout", args),
+            Action::Compact => return self.compact(args),
+            Action::Rewind if args.is_empty() => {
+                return self.rewind_menu(rpc, name == "/undo").await;
+            }
+            Action::New if args.is_empty() => return Box::pin(self.switch_to(rpc, None)).await,
+            Action::Resume => return self.session_picker(Picker::Sessions, args),
+            Action::Fork => return self.session_picker(Picker::Fork, args),
+            Action::Tree => return self.tree_menu(args),
+            Action::Tools => self.notice = self.feed.toggle_all(),
+            Action::Files => return self.start_files().await,
+            Action::Diff => return self.show_diff(args),
+            Action::Mcp if args.is_empty() => self.mcp_menu(),
+            Action::Browse => {
+                self.pick(if name == "/skills" {
                     Picker::Skills
                 } else {
                     Picker::History
-                };
-                self.pick(kind);
+                });
                 self.query = Editor::new(args)
             }
-            "/approvals" => return self.approvals.open(args),
-            "/permissions" if !self.work => return self.permission_panel(args),
-            "/model" => return self.model(args).await,
-            "/effort" => return self.effort(args),
-            "/plan" => return Box::pin(self.plan(rpc, command)).await,
-            "/rename" => {
+            Action::Approvals => return self.approvals.open(args),
+            Action::Report if name == "/permissions" && !self.work => {
+                return self.permission_panel(args);
+            }
+            Action::Report => return self.session_report(command, name, args).await,
+            Action::Model => return self.model(args).await,
+            Action::Effort => return self.effort(args),
+            Action::Plan => return Box::pin(self.plan(rpc, command)).await,
+            Action::Rename => {
                 if args.is_empty() || args.contains('\n') {
                     return Err("请用 /rename 新名称 命名会话。".into());
                 }
                 self.session.set_session_name(args);
                 self.notice = "已更新会话名称".into()
             }
-            "/home" if self.can_return_to_desk && args.is_empty() => return Box::pin(self.work_command("home")).await,
-            "/work" | ":work" if self.work => return Box::pin(self.work_command(args)).await,
-            "/work" | ":work" => self
+            Action::Home if self.can_return_to_desk && args.is_empty() => {
+                return Box::pin(self.work_command("home")).await;
+            }
+            Action::Work if self.work => return Box::pin(self.work_command(args)).await,
+            Action::Work => self
                 .feed
                 .note(false, "请在终端运行 kiana work 打开私人管家和团队。"),
-            "/ultra" => {
-                if self.ultra.resume(){return Ok(())}
+            Action::Ultra => {
+                if self.ultra.resume() {
+                    return Ok(());
+                }
                 self.idle()?;
-                if !self.local_project {return Err("多方案比较需要本地 Git 项目。".into())}
-                let project=crate::terminal_ui::ultra::Project::agent(self.session.clone());
-                return self.ultra.open(project,args).await;
+                let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
+                return self.ultra.open(project, args).await;
             }
-            "/attach" => return self.attach(args).await,
-            "/detach" => {
+            Action::LocalReport
+                if name == "/worktree"
+                    && !matches!(args.split_whitespace().next(), None | Some("list")) =>
+            {
+                return Box::pin(self.integration(rpc, command)).await;
+            }
+            Action::LocalReport => {
+                let output = Box::pin(local_reports::report(self, name, args)).await?;
+                self.feed.note(false, output);
+            }
+            Action::Integration => return Box::pin(self.integration(rpc, command)).await,
+            Action::Memory => return Box::pin(self.memory_command(args, name == "/dream")).await,
+            Action::Export => return self.export_session(args),
+            Action::Bug => {
+                let report = kiana_core::redact::redact(
+                    &format!(
+                        "Kiana {} · {}\n{}\n{}",
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::OS,
+                        args,
+                        self.session_summary()
+                    ),
+                    &[],
+                );
+                self.feed.note(
+                    false,
+                    format!("问题报告草稿（仅本地，分享前请检查路径和描述）\n{report}"),
+                );
+            }
+            Action::Attach => return self.attach(args).await,
+            Action::Detach => {
                 self.images.clear();
                 self.notice = "已移除待发送的图片".into()
             }
-            "/copy" => {
+            Action::Copy => {
                 let text = self.feed.last_answer().ok_or("还没有可以复制的回复。")?;
                 kiana_core::clipboard::copy_to_clipboard(text)
                     .await
                     .map_err(|e| e.to_string())?;
                 self.notice = "已复制最近一次回复".into()
             }
-            "/status" if args.is_empty() => self.feed.note(false, self.session_summary()),
-            "/context" if args.is_empty() => self.feed.note(false, self.request_summary()?),
-            "/runtime" | ":runtime" | "/status" | "/cost" | "/usage" | "/context"
-            | "/permissions" | "/tasks" | "/todos" | "/agents" => {
-                let text = if matches!(name, "/runtime" | ":runtime") {
+            Action::Config => return Box::pin(self.configure(rpc, name, args)).await,
+            Action::Quit
+            | Action::Init
+            | Action::Trust
+            | Action::Rewind
+            | Action::New
+            | Action::Mcp
+            | Action::Home => return Err(format!("请检查 {name} 的参数或当前标签。")),
+        }
+        Ok(())
+    }
+
+    async fn configure(&mut self, rpc: &mut Rpc, name: &str, args: &str) -> Result<(), String> {
+        match name {
+            "/settings" => return self.settings_command(args).await,
+            "/config" => {
+                let text = self.config_value(args).await?;
+                self.session.settings_manager().flush().await;
+                self.refresh_preferences();
+                self.feed.note(false, text);
+            }
+            "/fast" => return self.fast_mode(args).await,
+            "/autocompact" => return self.autocompact(args).await,
+            "/theme" => return self.theme_menu(args).await,
+            "/hooks" if args.is_empty() => self.open_panel(Panel::Hooks, self.hook_rows()),
+            "/scoped-models" if args.is_empty() => {
+                self.open_panel(Panel::Scopes, self.scope_rows())
+            }
+            "/reload" if args.is_empty() => {
+                self.idle()?;
+                self.reload_project(rpc).await?;
+                self.notice = "已重载设置、技能、MCP 和项目指令".into();
+            }
+            _ => return Err(format!("请直接输入 {name}，无需参数。")),
+        }
+        Ok(())
+    }
+
+    async fn session_report(
+        &mut self,
+        command: &str,
+        name: &str,
+        args: &str,
+    ) -> Result<(), String> {
+        let text = match name {
+            "/status" | "/session" if args.is_empty() => self.session_summary(),
+            "/context" if args.is_empty() => self.request_summary()?,
+            _ => {
+                let command = if matches!(name, "/runtime" | ":runtime") {
                     match args {
                         "" => "/status --runtime",
                         "--json" => "/status --runtime --json",
@@ -270,46 +342,14 @@ impl Ui {
                 } else {
                     command
                 };
-                let output = Box::pin(panel_commands::execute_headless(&self.session, text))
+                Box::pin(panel_commands::execute_headless(&self.session, command))
                     .await
-                    .ok_or("不可用的命令。")??;
-                self.feed.note(false, output);
+                    .ok_or("请检查命令参数。")??
             }
-            _ if builtin(name) => return Err(unavailable(name)),
-            _ if self.resources.iter().any(|c| c.label == name) => {
-                self.idle()?;
-                // The session splits a slash command at the first ASCII
-                // space. A pasted newline must also delimit its arguments.
-                let command = command.replacen(char::is_whitespace, " ", 1);
-                return self.send(rpc, &command).await;
-            }
-            _ => {
-                return Err(format!(
-                    "未知命令 {}   按 Ctrl+P 查看可用命令",
-                    clip(name, 36)
-                ));
-            }
-        }
+        };
+        self.feed.note(false, text);
         Ok(())
     }
 }
 
-fn builtin(name: &str) -> bool {
-    let name =
-        kiana_core::slash_commands::canonical_slash_command_name(name.trim_start_matches('/'));
-    kiana_core::slash_commands::builtin_slash_commands()
-        .iter()
-        .any(|cmd| cmd.name == name)
-}
-
-fn unavailable(name: &str) -> String {
-    let hint = match name {
-        "/memory" => "终端中运行 kiana memory --help",
-        "/export" => "运行 kiana sessions --help 查看会话管理命令",
-        "/review" | "/commit" | "/pr" => "输入任务说明，或用 /diff 查看改动",
-        _ => "按 Ctrl+P 选择已接通的命令，或运行 kiana --help=full",
-    };
-    format!("{} 这个命令还没在终端里实现。{hint}", clip(name, 36))
-}
-
-const HELP: &str = "Kiana · 快捷键\nEnter 发送    Ctrl+J / Shift+Enter 换行    ↑↓ 输入历史或多行移动\nCtrl+P 命令    Ctrl+O 全部工具输出    Alt+O 最近一项    PgUp / PgDn 翻页    End 回到底部\nCtrl+↑/↓ 浏览对话    Enter 展开或收起    c 复制当前内容    Esc 回到输入\nCtrl+R 查找输入历史    Ctrl+S 暂存或换回草稿    /skills 选择技能\n运行中 Enter 追加    Tab 排队    ↑ 取回    Ctrl+Q 暂停或继续队列\nCtrl+Z 撤销    Alt+Z 重做    Ctrl+←/→ 按词移动    Ctrl+W 剪切上个词    Ctrl+Y 粘回\n鼠标点选    滚轮翻阅    Ctrl+\\ 切换终端选字复制\n/init 起草 AGENTS.md    /trust 项目信任    /login 登录渠道    /logout 退出渠道\n/compact [要求] 压缩对话    /undo 撤销上一轮    /rewind 或双按 Esc 选择回退点\nEsc 停止当前任务    Ctrl+C 清空输入，空输入时连按两次退出\n/plan 先做计划    /plan status 查看计划    /plan off 退出计划\n/plan edit 编辑正文    /plan approve 提交当前版本\n/attach 路径 添加图片    /copy 复制回复    /quit 退出";
+use super::routes::Action;

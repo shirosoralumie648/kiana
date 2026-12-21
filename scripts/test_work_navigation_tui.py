@@ -16,11 +16,13 @@ class Navigation(unittest.TestCase):
     create_team = work.Desk.create_team
 
     def test_help_paging_clamps_at_both_ends(self):
-        self.key("\x1b[19~", "导航")
+        self.key("\x1b[19~", "输入搜索")
         self.key("\x1b[F", "kiana work --classic")
         self.press("\x1b[6~")
-        self.key("\x1b[5~", "项目与连接")
-        self.key("\x1b[H", "定位优先事项")
+        self.key("\x1b[5~", "Ctrl+G")
+        self.key("\x1b[F", "kiana work --classic")
+        self.key("\x1b[H", "打开帮助")
+        self.key("定位", "定位优先事项")
         self.key("\x1b", "和管家聊聊")
         self.assertFalse(self.requests)
 

@@ -164,6 +164,31 @@ pub(crate) async fn handle_memory_command_with_policy(
     }
 }
 
+/// In raw terminal mode, leave external-editor ownership to the CLI.
+pub(crate) async fn terminal(
+    session: &kiana_session::AgentSession,
+    args: &str,
+) -> Result<String, String> {
+    let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+    let (command, json) = Command::parse(&args).ok_or(USAGE)?;
+    if matches!(command, Command::Edit(..)) {
+        return Err("请在单独终端使用 kiana memory edit <编号> 打开外部编辑器。".into());
+    }
+    if matches!(command, Command::Rebuild(..))
+        && session.permission_mode() == Some(kiana_policy::PermissionMode::ReadOnly)
+    {
+        return Err("只读模式不能重建记忆。".into());
+    }
+    execute(
+        command,
+        json,
+        &session.memory_admin(),
+        &session.settings_manager(),
+    )
+    .await
+    .map_err(|e| format_error(command, &e))
+}
+
 async fn execute(
     command: Command<'_>,
     json: bool,

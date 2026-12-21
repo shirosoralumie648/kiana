@@ -7,6 +7,7 @@ struct Device {
     term: ProcessTerminal,
     pending: Rc<RefCell<Vec<String>>>,
     last: String,
+    on_exit: String,
     inline: bool,
     mouse: Capture,
 }
@@ -39,6 +40,7 @@ impl Device {
             mouse,
             pending,
             last: String::new(),
+            on_exit: String::new(),
             inline,
         }
     }
@@ -108,14 +110,14 @@ impl Drop for Device {
             self.term.write(mouse::OFF);
         }
         if self.inline {
-            self.term.write(&format!(
-                "\x1b[0m\x1b[?25h\x1b[{};1H\r\n",
-                self.term.rows().max(1)
-            ));
+            self.term.write("\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
         } else {
             self.term.write("\x1b[0m\x1b[?25h\x1b[?1049l");
         }
         self.term.stop();
+        if !self.on_exit.is_empty() {
+            self.term.write(&self.on_exit);
+        }
     }
 }
 
@@ -150,6 +152,28 @@ impl Screen {
             link: self.link.clone(),
             revision: 0,
         }
+    }
+    /// Only the foreground tab may leave text on the caller’s screen. The
+    /// shared device writes it once after it has restored the normal buffer.
+    pub(crate) fn leave(&self, output: String) {
+        if self.active() {
+            self.device.borrow_mut().on_exit = output;
+        }
+    }
+
+    pub(crate) fn configure_input(
+        &self,
+        session: &kiana_session::AgentSession,
+    ) -> Option<super::shell::Link> {
+        if self.active() {
+            let term = std::env::var("TERM").unwrap_or_default();
+            let delay = session.settings_manager().unframed_paste_delay(&term);
+            self.device
+                .borrow_mut()
+                .term
+                .set_unframed_paste_delay(delay);
+        }
+        self.link()
     }
     pub(crate) fn link(&self) -> Option<super::shell::Link> {
         self.link.clone()

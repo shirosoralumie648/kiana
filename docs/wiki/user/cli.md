@@ -1025,7 +1025,6 @@ kiana --permission-mode read-only -p "Review src/"
 | `KIANA_PACKAGE_DIR` | 覆盖 package 目录（Nix/Guix store 等） | 未设置时由可执行文件位置推断 |
 | `KIANA_OFFLINE` | 关闭启动期网络操作 | `1` / `true` / `yes`（大小写不敏感）；其他值为 false |
 | `KIANA_TELEMETRY` | 覆盖安装遥测 | 已定义时覆盖设置，`1`/`true`/`yes`/`on` 开启，其他值关闭 |
-| `KIANA_SHARE_VIEWER_URL` | `/share` 查看器链接的 base URL | 优先使用；否则回退 `KIANA_API_BASE_URL/session/` |
 
 `KIANA_A11Y` 是 Class B 进程环境变量，覆盖 `accessibility.linearMode`。
 `1`、`true`、`yes`（不区分大小写）开启该设置，其他显式值关闭，未设置时使用 JSON 配置。

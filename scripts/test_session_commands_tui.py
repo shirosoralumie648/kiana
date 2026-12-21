@@ -95,10 +95,18 @@ class Restore(Mouse):
         self.assertEqual(self.path.read_text(), "MINE")
         self.check_conversation(False)
 
-    def test_builtin_has_an_alternative_but_random_command_stays_local(self):
-        for command in ("review", "commit", "pr", "memory", "share", "export"):
-            self.send("/" + command, "还没在终端里实现")
-        self.send("/not-a-real-thing", "未知命令")
+    def test_local_commands_and_invalid_names_never_prompt_a_model(self):
+        self.send("/commit", "Nothing to commit")
+        self.send("/pr --invalid", "/pr [--dry-run]")
+        self.send("/memory --help", "kiana memory")
+        self.send("/export saved.jsonl", "会话已导出")
+        path = self.project / "saved.jsonl"
+        self.assertTrue(path.is_file())
+        path.write_text("already exists")
+        self.send("/export saved.jsonl", "无法新建导出文件")
+        self.assertEqual(path.read_text(), "already exists")
+        for name in ("share", "import", "clone", "not-a-real-thing"):
+            self.send("/" + name, "未知命令")
         self.assertFalse(self.requests)
         self.quit()
 

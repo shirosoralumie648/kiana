@@ -3,7 +3,17 @@ mod actions;
 mod navigate;
 
 impl Ui {
+    fn show_help(&mut self) {
+        self.help = Some(crate::terminal_ui::help::Help::new(true));
+    }
+
     pub(super) async fn key(&mut self, k: &str) -> Result<()> {
+        if let Some(help) = &mut self.help {
+            if help.key(k) {
+                self.help = None;
+            }
+            return Ok(());
+        }
         let is = |name| matches_key(k, name);
         if self.ultra.visible() {
             Box::pin(self.ultra.key(k)).await;
@@ -113,7 +123,7 @@ impl Ui {
             return Ok(());
         }
         if k == "?" && (!self.page.chat() || self.draft().text.is_empty()) {
-            self.go(Page::Help);
+            self.show_help();
             return Ok(());
         }
         if matches!(k, "/" | ":") && (!self.page.chat() || self.draft().text.is_empty()) {
@@ -126,6 +136,10 @@ impl Ui {
             return Ok(());
         }
         if self.page.chat() {
+            if is("enter") && self.draft().expand_paste() {
+                self.offset = 0;
+                return Ok(());
+            }
             if is("enter") {
                 return self.send().await;
             }
@@ -446,7 +460,7 @@ impl Ui {
             "flat" => self.form = Some(Form::flat()),
             "pmp" => self.open_staffing(args)?,
             "refine" => self.refine_staffing(args)?,
-            "help" | "" => self.go(Page::Help),
+            "help" | "hotkeys" | "?" | "" => self.show_help(),
             "model" if args.split_whitespace().next() == Some("info") => {
                 let text = model_catalog::details(
                     &self.session,
@@ -455,6 +469,7 @@ impl Ui {
                 self.go(Page::Document("模型详情".into(), text));
             }
             "model" | "permissions" | "effort" => Box::pin(self.preferences(cmd, args)).await?,
+            "settings" if args.is_empty() => Box::pin(self.preferences(cmd, args)).await?,
             "settings" => self.settings_command(args)?,
             "web" => self.web(args).await?,
             "runtime" if args.is_empty() || args == "--json" => self.show_runtime(args)?,

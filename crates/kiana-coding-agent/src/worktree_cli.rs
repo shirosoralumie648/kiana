@@ -349,6 +349,23 @@ fn relative_path(entry: &WorkspaceOwnership) -> String {
 }
 
 pub(crate) async fn run(args: &[String], no_config: bool, output: &Output) -> i32 {
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            output.write_line_stderr(&format!("Error: {error}"));
+            return 1;
+        }
+    };
+    run_at(args, no_config, output, &cwd, &get_agent_dir()).await
+}
+
+pub(crate) async fn run_at(
+    args: &[String],
+    no_config: bool,
+    output: &Output,
+    cwd: &Path,
+    agent_dir: &Path,
+) -> i32 {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -356,7 +373,7 @@ pub(crate) async fn run(args: &[String], no_config: bool, output: &Output) -> i3
         output.write_line_stdout(HELP);
         return 0;
     }
-    match execute(args, no_config).await {
+    match execute(args, no_config, cwd, agent_dir).await {
         Ok((result, json_output)) => {
             if json_output {
                 output.write_line_stdout(&kiana_json::js_object::stringify(&result));
@@ -395,7 +412,12 @@ pub(crate) async fn run(args: &[String], no_config: bool, output: &Output) -> i3
     }
 }
 
-async fn execute(args: &[String], no_config: bool) -> Result<(Value, bool), (i32, String)> {
+async fn execute(
+    args: &[String],
+    no_config: bool,
+    cwd: &Path,
+    agent_dir: &Path,
+) -> Result<(Value, bool), (i32, String)> {
     let usage = |message: &str| (5, message.to_owned());
     let runtime = |message| (1, message);
     let (command, args) = args
@@ -425,11 +447,10 @@ async fn execute(args: &[String], no_config: bool) -> Result<(Value, bool), (i32
     if command == "remove" && name.is_none() {
         return Err(usage("A worktree name is required"));
     }
-    let cwd = std::env::current_dir().map_err(|error| runtime(error.to_string()))?;
-    let repo = repository(&cwd).map_err(runtime)?;
-    let settings = configuration(&repo, &get_agent_dir(), no_config).map_err(runtime)?;
+    let repo = repository(cwd).map_err(runtime)?;
+    let settings = configuration(&repo, agent_dir, no_config).map_err(runtime)?;
     let git = SystemGitRunner::default();
-    let trees = ManagedWorktrees::open(&cwd, &git, &settings).map_err(runtime)?;
+    let trees = ManagedWorktrees::open(cwd, &git, &settings).map_err(runtime)?;
     let cancel = CancellationToken::new();
     if command == "create" {
         let (entry, created) = create_or_select(&trees, name.as_deref(), carry, &cancel)

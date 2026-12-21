@@ -34,6 +34,18 @@ pub(crate) fn run_with_policy(
     output: &Output,
     cancel: &CancellationToken,
 ) -> CliResult<i32> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_at(args, agent_dir, &cwd, settings_policy, output, cancel)
+}
+
+pub(crate) fn run_at(
+    args: &[String],
+    agent_dir: &Path,
+    cwd: &Path,
+    settings_policy: SettingsLoadPolicy,
+    output: &Output,
+    cancel: &CancellationToken,
+) -> CliResult<i32> {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
@@ -49,13 +61,8 @@ pub(crate) fn run_with_policy(
         }
         Err(None) => return report_error(StatsError::InvalidRange, output),
     };
-    let settings = crate::sessions_cli::read_only_settings(
-        &std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .to_string_lossy(),
-        agent_dir,
-        settings_policy,
-    );
+    let settings =
+        crate::sessions_cli::read_only_settings(&cwd.to_string_lossy(), agent_dir, settings_policy);
     let root = crate::app::all_sessions_root(agent_dir, &settings);
     let report = match StatsCache::new(agent_dir.join("stats-cache.json")).scan_with_cancel(
         root,

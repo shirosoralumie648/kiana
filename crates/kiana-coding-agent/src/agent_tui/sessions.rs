@@ -19,6 +19,8 @@ pub(super) struct Inputs {
 pub(super) struct Sessions {
     drafts: HashMap<Scope, Inputs>,
     listing: Option<tokio::task::JoinHandle<Result<Vec<Choice>, String>>>,
+    pub(super) navigated: bool,
+    pub(super) renaming: Option<String>,
 }
 
 impl Drop for Sessions {
@@ -40,6 +42,25 @@ impl Sessions {
 }
 
 impl Ui {
+    pub(super) async fn finish_screen(&self, screen: &mut Screen, benchmark: bool) {
+        if benchmark {
+            return;
+        }
+        if screen.active() && !matches!(self.exit, Some(Exit::Desk)) {
+            let command = self.work.then_some(if self.can_return_to_desk {
+                "kiana work"
+            } else {
+                "kiana --app work"
+            });
+            screen.leave(crate::terminal_ui::exit::output(
+                &self.session,
+                command,
+                self.feed.conversation(),
+            ));
+        }
+        screen.drain().await;
+    }
+
     pub(super) fn scope(&self) -> Scope {
         (
             self.session.session_id(),
@@ -83,7 +104,7 @@ impl Ui {
         self.files = files::FileMenu::default();
     }
 
-    fn can_browse(&self) -> Result<(), String> {
+    pub(super) fn can_browse(&self) -> Result<(), String> {
         if self.work {
             return Err("请用 /work 切换工作。".into());
         }
@@ -93,7 +114,7 @@ impl Ui {
         Ok(())
     }
 
-    fn can_switch(&self) -> Result<(), String> {
+    pub(super) fn can_switch(&self) -> Result<(), String> {
         self.can_browse()?;
         if self.events.active()
             || self.approval.is_some()
@@ -113,6 +134,8 @@ impl Ui {
     pub(super) fn session_picker(&mut self, kind: Picker, query: &str) -> Result<(), String> {
         self.can_browse()?;
         self.sessions.cancel();
+        self.sessions.navigated = false;
+        self.sessions.renaming = None;
         self.pick(kind);
         self.query = Editor::new(query);
         if kind == Picker::Fork {
@@ -132,20 +155,29 @@ impl Ui {
             let list = SessionManager::list(&cwd, Some(&dir), None, None)
                 .await
                 .map_err(|e| e.message)?;
-            Ok(list
-                .into_iter()
-                .map(|s| {
-                    let title = s
-                        .name
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(&s.first_message);
-                    let prefix = if current == s.id { "✓ 当前  " } else { "" };
-                    let short = s.id.chars().take(8).collect::<String>();
-                    let detail = format!("{prefix}{} 条  ·  {short}", s.message_count);
-                    Choice::new(s.id, title, &detail)
-                })
-                .collect())
+            tokio::task::spawn_blocking(move || {
+                list.into_iter()
+                    .map(|s| {
+                        let title = s
+                            .name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&s.first_message);
+                        let prefix = if current == s.id { "✓ 当前  " } else { "" };
+                        let short = s.id.chars().take(8).collect::<String>();
+                        let (last, model) = session_preview(&s.path);
+                        let detail = format!(
+                            "{prefix}{} · {} · {} · {short}",
+                            relative_time(s.modified),
+                            model,
+                            last
+                        );
+                        Choice::new(s.id, title, &detail)
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|_| "读取会话预览失败。".to_string())
         }));
         Ok(())
     }
@@ -169,6 +201,39 @@ impl Ui {
         }
         self.selected = 0;
         true
+    }
+
+    pub(super) fn rename_session(&mut self) -> Result<(), String> {
+        let id = self.sessions.renaming.clone().ok_or("未选择会话。")?;
+        let name = self.query.text.trim().to_owned();
+        if name.is_empty() || name.contains(['\n', '\r']) {
+            return Err("请输入单行会话名称。".into());
+        }
+        if id == self.session.session_id() {
+            self.session.set_session_name(&name);
+            if self.session.session_name().as_deref() != Some(name.as_str()) {
+                return Err("会话名称保存失败。".into());
+            }
+        } else {
+            let dir = self.session.session_manager().get_session_dir().to_owned();
+            let path = SessionManager::find_by_id(&self.cwd, &id, Some(&dir))
+                .map_err(|e| e.to_string())?
+                .ok_or("会话已变更，请重新打开列表。")?;
+            // Opening a manager loads the session. Bound the operation for very
+            // large files; the existing /rename command can rename after resume.
+            let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+            if size > 16 * 1024 * 1024 {
+                return Err("会话过大，请恢复会话后使用 /rename。".into());
+            }
+            let mut manager =
+                SessionManager::open(&path, Some(&dir), None).map_err(|e| e.to_string())?;
+            manager
+                .append_session_info(&name)
+                .map_err(|e| e.to_string())?;
+        }
+        self.session_picker(Picker::Sessions, "")?;
+        self.notice = "已更新会话名称".into();
+        Ok(())
     }
 
     pub(super) async fn switch_to(
@@ -225,6 +290,7 @@ impl Ui {
         }
         self.close_picker();
         self.session = rpc.current_session();
+        self.fast = None;
         self.catalog = Default::default();
         self.reset_conversation(old);
         self.events = Events::default();
@@ -243,5 +309,141 @@ impl Ui {
             commands::resources(&commands.map_err(|e| format!("{label}，读取命令失败 · {e}"))?);
         self.notice = label.into();
         Ok(())
+    }
+}
+
+pub(super) fn rename_shortcut(key: &str, navigated: bool, query: &str) -> bool {
+    matches_key(key, "ctrl+r") || matches_key(key, "r") && navigated && query.is_empty()
+}
+
+// Read a bounded tail; incomplete or exceptionally large records are ignored.
+fn session_preview(path: &str) -> (String, String) {
+    use std::io::{Read, Seek, SeekFrom};
+    const LIMIT: u64 = 128 * 1024;
+    let mut last = None;
+    let mut model = None;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        let start = size.saturating_sub(LIMIT);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let text = if start > 0 {
+            text.split_once('\n').map_or("", |(_, tail)| tail)
+        } else {
+            &text
+        };
+        for line in text.lines().rev() {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let message = &entry["message"];
+            if last.is_none() && message["role"] == "user" {
+                let content = &message["content"];
+                let text = content.as_str().map(str::to_owned).or_else(|| {
+                    content.as_array().map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter_map(|b| {
+                                (b["type"] == "text").then(|| b["text"].as_str()).flatten()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                });
+                if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
+                    last = Some(
+                        text.split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(30)
+                            .collect::<String>(),
+                    );
+                }
+            }
+            if model.is_none() {
+                model = entry["modelId"]
+                    .as_str()
+                    .filter(|_| entry["type"] == "model_change")
+                    .or_else(|| message["model"].as_str())
+                    .map(str::to_owned);
+            }
+            if last.is_some() && model.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    let _ = result;
+    (
+        last.unwrap_or_else(|| "无最近消息".into()),
+        model.unwrap_or_else(|| "模型未知".into()),
+    )
+}
+
+fn relative_time(timestamp_ms: f64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0;
+    if !timestamp_ms.is_finite() || timestamp_ms <= 0.0 {
+        return "时间未知".into();
+    }
+    let seconds = ((now - timestamp_ms).max(0.0) / 1000.0) as u64;
+    if seconds < 60 {
+        "刚刚".into()
+    } else if seconds < 3600 {
+        format!("{} 分钟前", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{} 小时前", seconds / 3600)
+    } else {
+        format!("{} 天前", seconds / 86400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_shortcut_keeps_r_available_for_search() {
+        assert!(!rename_shortcut("r", false, ""));
+        assert!(!rename_shortcut("r", true, "rust"));
+        assert!(rename_shortcut("r", true, ""));
+        assert!(rename_shortcut("\x12", false, "rust"));
+    }
+
+    #[test]
+    fn preview_reads_latest_user_and_model_and_limits_text() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, r#"{{"type":"model_change","modelId":"test-model"}}"#).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"user","content":"旧消息"}}}}"#
+        )
+        .unwrap();
+        writeln!(file, r#"{{"type":"message","message":{{"role":"user","content":[{{"type":"text","text":"最新消息"}}]}}}}"#).unwrap();
+        let (last, model) = session_preview(file.path().to_str().unwrap());
+        assert_eq!(last, "最新消息");
+        assert_eq!(model, "test-model");
+        assert_eq!(relative_time(f64::NAN), "时间未知");
+    }
+
+    #[test]
+    fn preview_bounds_tail_and_skips_incomplete_entry() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(file, "{}\n", "x".repeat(140_000)).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"user","content":"末尾"}}}}"#
+        )
+        .unwrap();
+        assert_eq!(session_preview(file.path().to_str().unwrap()).0, "末尾");
     }
 }

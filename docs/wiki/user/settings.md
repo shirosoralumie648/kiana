@@ -212,7 +212,6 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | --- | --- | --- | --- |
 | `transport` | `auto` / `sse` / `websocket` / `websocket-cached` | `auto` | 支持多种传输的 provider 的首选传输方式 |
 | `output_language` | string | `auto` | 模型回答语言。`auto` 跟随用户当前输入 |
-| `sessionShareDestination` | `auto` / `gist` / `radius` | `auto` | `/share` 的上传目标；`auto` 优先 Radius，否则 GitHub Gist |
 | `steeringMode` | `all` / `one-at-a-time` | `one-at-a-time` | 流式回复中 Steering 队列的取用方式 |
 | `followUpMode` | `all` / `one-at-a-time` | `one-at-a-time` | Follow-up 队列的取用方式 |
 | `compaction` | object | 见下表 | 自动上下文压缩 |
@@ -237,7 +236,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `theme` | string | — | 主题名或 `light/dark` 自动形式。原生终端读取启动时的明暗外观，默认使用 `system` |
-| `tuiMode` | `regular` / `fullscreen` | Agent 为 `regular`，Work 为 `fullscreen` | 启动时优先使用 `--tui-mode`，其次使用显式配置。普通屏幕保留之前的回滚记录，全屏使用备用屏幕 |
+| `tuiMode` | `regular` / `fullscreen` | 原生终端默认 `fullscreen` | `--tui-mode` 优先于显式配置。全屏使用备用屏幕，退出后恢复原终端；`regular` 使用普通屏幕并将原有内容移入滚动历史 |
 | `fullscreenExitOutput` | `transcript` / `resume-hint` | `transcript` | 旧 Kiana TUI 的全屏退出输出选项；当前 Agent 会话不读取此键 |
 | `fullscreenScrollbar` | `auto` / `always` / `hidden` | `auto` | 旧 Kiana TUI 的全屏滚动条设置 |
 | `fullscreenCopyOnSelect` | bool | `true` | 旧 Kiana TUI 的全屏选中复制设置 |
@@ -554,8 +553,11 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | `outputLanguage` | string | — | 模型回答语言，顶层 `output_language` 缺省时使用 |
 | `thinking` | string | `"collapsed"` | Agent 中模型返回的思考文本可选 `hidden` 隐藏、`collapsed` 完成后收起或 `expanded` 完成后展开。只影响显示，推理强度在 `/effort` 调整。 |
 | `paste.enabled` | bool | `true` | 超过任一阈值时折叠粘贴。设为 `false` 时直接插入全文 |
-| `paste.maxLines` | number | `10` | 折叠前允许的行数 |
-| `paste.maxChars` | number | `1000` | 折叠前允许的字符数 |
+| `paste.maxLines` | number | `20` | 超过该行数时折叠粘贴 |
+| `paste.maxChars` | number | `2000` | 超过该字符数时折叠粘贴 |
+| `paste.bracketed` | bool | 按终端类型判断 | 是否使用带标记的粘贴；不支持时可设为 `false` 启用时间间隔判断 |
+| `paste.burstMs` | number | `8` | 无标记粘贴的时间间隔，最大 100 毫秒；设为 `0` 关闭时间判断 |
+| `exit_transcript` | bool | `false` | 退出时在终端输出对话文字；不包含思考、工具输出、附件或未发送草稿 |
 
 模型回答语言依次采用显式会话参数、合并设置中的顶层 `output_language`、`ui.outputLanguage`、旧键 `ui.output_language`，再回退到 `KIANA_OUTPUT_LANGUAGE` 和 `auto`。空串和纯空白值视为未设置。
 
@@ -563,7 +565,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 
 `ui.paste` 为对象。`maxLines`、`maxChars` 先截去小数，再钳制为至少 `1`，
 极大值饱和到 `u64::MAX`。调整值会记录诊断，非数值回退默认值。省略 `ui.paste` 时保留
-10 行、1000 字符和原有折叠标记格式。Kiana 配置及 PasteStore 仍保留这些阈值。原生输入框对多行文本换行和滚动，不使用旧版粘贴折叠阈值。
+20 行和 2000 字符的默认阈值。原生输入框超过任一阈值时显示折叠占位，发送时使用原文。
 见 [粘贴与图片附件](interactive-mode.md#粘贴与图片附件)。
 
 ### `workbench`

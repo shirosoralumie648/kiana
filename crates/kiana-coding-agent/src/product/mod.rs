@@ -133,6 +133,11 @@ pub(crate) fn cli(args: &[String], temporary: bool, output: &Output) -> Option<i
     })
 }
 
+pub(crate) fn preference(manager: &SettingsManager) -> bool {
+    !manager.load_policy().skip_user_project_local
+        && queue::consent(&manager.agent_dir()) == Some(true)
+}
+
 pub(crate) fn settings(manager: &SettingsManager, args: &str) -> Result<String, String> {
     if manager.load_policy().skip_user_project_local || manager.load_policy().read_only {
         return Err("临时会话不访问产品遥测设置和队列。".into());

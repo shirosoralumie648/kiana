@@ -26,6 +26,20 @@ impl History {
 }
 
 impl Ui {
+    pub(super) fn leave(&self, screen: &Screen) {
+        if screen.active() {
+            let history = self
+                .history
+                .iter()
+                .flat_map(|(user, answer)| [("你", user.as_str()), ("管家", answer.as_str())]);
+            screen.leave(crate::terminal_ui::exit::output(
+                &self.session,
+                Some("kiana work"),
+                history,
+            ));
+        }
+    }
+
     pub(super) fn compose_action(&mut self, action: ComposeAction) -> Result<()> {
         let key = self.draft_key();
         match action {
@@ -160,7 +174,12 @@ impl Ui {
             }
         } else {
             self.pick = 0;
-            self.draft().key(key);
+            if let Some(data) = Editor::paste_body(key) {
+                let settings = self.session.settings_manager().get_paste_settings();
+                self.draft().paste_chat(data, settings);
+            } else {
+                self.draft().key(key);
+            }
             self.offset = 0;
         }
     }

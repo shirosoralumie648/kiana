@@ -33,7 +33,7 @@ impl Ui {
             }
         }
         if is("f8") {
-            self.go(Page::Help);
+            self.show_help();
             return true;
         }
         false

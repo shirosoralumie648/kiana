@@ -118,6 +118,22 @@ fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
 }
 
 impl Feed {
+    pub(super) fn set_thinking(
+        &mut self,
+        display: kiana_config::settings::schema::ThinkingDisplay,
+    ) {
+        if self.thinking.display == display {
+            return;
+        }
+        self.thinking.display = display;
+        for row in &mut self.rows {
+            if let Entry::Thinking(block) = row {
+                block.expanded =
+                    display == kiana_config::settings::schema::ThinkingDisplay::Expanded;
+            }
+        }
+    }
+
     pub(super) fn load(session: &AgentSession, work: bool) -> Self {
         let mut feed = Self {
             work,
@@ -254,6 +270,14 @@ impl Feed {
         self.extensions
             .iter()
             .map(|((kind, key), content)| format!("扩展{kind} · {}   {content}", clip(key, 28)))
+    }
+
+    pub(super) fn conversation(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.rows.iter().filter_map(|entry| match entry {
+            Entry::User(body) => Some(("你", body.as_str())),
+            Entry::Message(_, body) => Some(("Kiana", body.as_str())),
+            _ => None,
+        })
     }
 
     pub(super) fn history(&self) -> Vec<String> {

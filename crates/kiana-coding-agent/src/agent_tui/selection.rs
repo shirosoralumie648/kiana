@@ -138,6 +138,8 @@ impl Ui {
 
     pub(super) fn close_picker(&mut self) {
         self.sessions.cancel();
+        self.sessions.renaming = None;
+        self.sessions.navigated = false;
         self.account = Default::default();
         self.picker = None;
         self.files = Default::default();
@@ -147,6 +149,7 @@ impl Ui {
 
     pub(super) fn choices(&self) -> std::borrow::Cow<'_, [Choice]> {
         if self.query.text.trim().is_empty()
+            || self.sessions.renaming.is_some()
             || self.picker == Some(Picker::Panel(Panel::Key))
             || self.picker == Some(Picker::Resources) && self.manager.form()
         {
@@ -172,11 +175,62 @@ impl Ui {
         Ok(())
     }
 
+    fn session_rename_key(&mut self, key: &str) -> Result<bool, String> {
+        let is = |s| matches_key(key, s);
+        let kind = self.picker.unwrap();
+        if kind == Picker::Sessions && self.sessions.renaming.is_some() {
+            if is("escape") || is("ctrl+c") {
+                self.sessions.renaming = None;
+                self.sessions.navigated = false;
+                self.query = Editor::new("");
+            } else if is("enter") {
+                self.rename_session()?;
+            } else {
+                self.query.key(key);
+            }
+            return Ok(true);
+        }
+        // Typing starts a search as usual. After selecting with an arrow, r
+        // enters rename; Ctrl+R also works without changing the selection.
+        if kind == Picker::Sessions
+            && !self.sessions.loading()
+            && sessions::rename_shortcut(key, self.sessions.navigated, &self.query.text)
+        {
+            if let Some(choice) = self.choices().get(self.selected).cloned() {
+                self.selected = self
+                    .picker_rows
+                    .iter()
+                    .position(|item| item.id == choice.id)
+                    .unwrap_or(0);
+                self.sessions.renaming = Some(choice.id);
+                self.query = Editor::new(&choice.label);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn cancel_picker(&self, key: &str) -> bool {
+        ["escape", "ctrl+c", "ctrl+p", "alt+k"]
+            .iter()
+            .any(|s| matches_key(key, s))
+            || matches_key(key, "backspace") && self.query.text.is_empty()
+    }
+
+    fn back_to_parent(&self, key: &str) -> bool {
+        matches_key(key, "backspace") && self.query.text.is_empty() && !self.files.dir.is_empty()
+    }
+
     pub(super) async fn picker_key(&mut self, rpc: &mut Rpc, key: &str) -> Result<(), String> {
         let is = |s| matches_key(key, s);
         let kind = self.picker.unwrap();
-        if matches!(kind, Picker::Skills | Picker::Resources) && self.resource_key(kind, key)? {
+        if self.session_rename_key(key)?
+            || matches!(kind, Picker::Skills | Picker::Resources) && self.resource_key(kind, key)?
+        {
             return Ok(());
+        }
+        if kind == Picker::Panel(Panel::Settings) {
+            return self.preferences_key(key).await;
         }
         if kind == Picker::Panel(Panel::Key) {
             return self.key_input(key);
@@ -190,22 +244,14 @@ impl Ui {
         if kind == Picker::Files && self.file_key(key).await? {
             return Ok(());
         }
-        if kind == Picker::Files
-            && is("backspace")
-            && self.query.text.is_empty()
-            && !self.files.dir.is_empty()
-        {
+        if kind == Picker::Files && self.back_to_parent(key) {
             return self.file_parent().await;
         }
-        if is("escape")
-            || is("ctrl+c")
-            || is("ctrl+p")
-            || is("alt+k")
-            || is("backspace") && self.query.text.is_empty()
-        {
+        if self.cancel_picker(key) {
             self.close_picker();
         } else if is("up") || is("down") || kind == Picker::History && is("ctrl+r") {
             self.selected = menu::cycle(self.selected, self.choices().len(), !is("up"));
+            self.sessions.navigated = kind == Picker::Sessions;
         } else if is("enter") || is("tab") {
             if let Picker::Panel(panel) = kind {
                 if is("tab") {
@@ -284,6 +330,7 @@ impl Ui {
             self.command(rpc, &command).await?;
         } else {
             self.query.key(key);
+            self.sessions.navigated = false;
             self.selected = 0;
         }
         Ok(())

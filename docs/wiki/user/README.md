@@ -62,7 +62,7 @@ kiana doctor
 | [交互模式（TUI）](interactive-mode.md) | 使用 Kiana 的 Agent 会话和 Work 工作台。 |
 | [Kiana IDE](kiana-ide.md) | 安装 Linux 编辑器，核对审批、Git 差异和会话恢复。 |
 | [VS Code 扩展与外部 IDE 集成](ide.md) | 使用集成终端，了解可选的 MCP 集成。 |
-| [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/clone`、`/compact`、导入导出与分享。 |
+| [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/compact` 和本地导出。 |
 
 ### 配置
 
@@ -103,7 +103,7 @@ kiana doctor
 
 | 页面 | 这页讲什么 |
 | --- | --- |
-| [遥测、离线与外部服务](telemetry-and-offline.md) | Kiana 会访问哪些外部服务、安装遥测与 `enableAnalytics` 分别控制什么、`/share` 查看器链接如何生成，以及离线模式与 OpenTelemetry 导出。 |
+| [遥测、离线与外部服务](telemetry-and-offline.md) | Kiana 会访问哪些外部服务、安装遥测与 `enableAnalytics` 分别控制什么，以及离线模式与 OpenTelemetry 导出。 |
 | [故障排查](troubleshooting.md) | 按“现象 → 原因 → 处理”整理启动、权限、沙箱、MCP、外部 Host、IDE 与磁盘/日志问题，以及 `kiana doctor --bundle` 诊断包流程。 |
 
 ## 能力状态速览
@@ -123,7 +123,7 @@ kiana doctor
 | 终端与会话 | [交互模式](interactive-mode.md) | [会话、分支与恢复](sessions.md)介绍会话的存储与恢复 |
 | VS Code 和外部编辑器 | [IDE 集成](ide.md) | [MCP 服务器](mcp.md)提供通用 MCP 配置 |
 | 非交互运行、事件协议与 SDK | [无头模式](headless.md) | [Daemon 事件服务](daemon.md) 讲 `--serve` 的端点和通道；SDK 细则见各语言 README |
-| `/share` 的导出内容与会话行为 | [会话、分支与恢复](sessions.md) | [遥测、离线与外部服务](telemetry-and-offline.md) 讲查看器 URL 与外部服务端点 |
+| `/export` 的导出内容与会话行为 | [会话、分支与恢复](sessions.md) | [遥测、离线与外部服务](telemetry-and-offline.md) 讲离线模式与外部服务端点 |
 | 上下文压缩 | [会话、分支与恢复](sessions.md) | [Hooks](hooks.md) 介绍压缩钩子 |
 | 遥测、离线与外部服务 | [遥测、离线与外部服务](telemetry-and-offline.md) | [设置](settings.md) 提供相关键的索引，[CLI 参考](cli.md) 提供 `--offline` 等 flag |
 | 出问题时的症状排查与诊断包 | [故障排查](troubleshooting.md) | [快速开始](getting-started.md) 与 [CLI 参考](cli.md#诊断) 讲 `kiana doctor --bundle` |

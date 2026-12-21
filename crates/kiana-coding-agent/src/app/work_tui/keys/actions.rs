@@ -88,7 +88,7 @@ impl Ui {
             Page::Browser if k == "x" => self.web("stop").await?,
             Page::Browser if k == "c" => self.copy_web_link().await?,
             Page::Browser if open => self.previous(),
-            Page::Help | Page::Document(..) if open => self.previous(),
+            Page::Document(..) if open => self.previous(),
             _ => {}
         }
         Ok(())

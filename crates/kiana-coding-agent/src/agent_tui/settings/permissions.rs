@@ -137,7 +137,10 @@ impl Ui {
         Ok(())
     }
 
-    async fn apply_permission(&mut self, mode: Mode) -> Result<(), String> {
+    pub(in crate::agent_tui) async fn apply_permission(
+        &mut self,
+        mode: Mode,
+    ) -> Result<(), String> {
         self.check_permission(mode)?;
         let save = self.selection.save;
         if save {
@@ -154,7 +157,9 @@ impl Ui {
                 .map_err(|e| format!("未能保存默认权限，当前档位保持不变。{e}"))?;
         }
         self.switch_permission(mode, save)?;
-        self.close_picker();
+        if self.picker != Some(Picker::Panel(Panel::Settings)) {
+            self.close_picker();
+        }
         Ok(())
     }
 }

@@ -124,7 +124,10 @@ impl Feed {
                 self.group_of(id).is_none_or(|group| self.open(group))
             }
             Some(Entry::Message(_, body)) => !body.is_empty(),
-            Some(Entry::Thinking(block)) => block.visible(),
+            Some(Entry::Thinking(block)) => {
+                self.thinking.display != kiana_config::settings::schema::ThinkingDisplay::Hidden
+                    && block.visible()
+            }
             _ => true,
         }
     }

@@ -24,7 +24,9 @@ use crate::cli::Output;
 use crate::package_manager_cli::PackageCommandRuntimeOptions;
 
 mod layers;
+mod terminal;
 use layers::{EXPLAIN_LAYERS, layer_visible, read_key};
+pub(crate) use terminal::terminal_config;
 
 /// 未接管的参数继续交给备份、回滚和资源配置入口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -22,6 +22,7 @@ impl Controls {
         };
         let mut ui = Box::new(Ui::new(session, opts, false));
         match command {
+            "settings" => ui.settings_command(args).await?,
             "model" => ui.model(args).await?,
             "effort" => ui.effort(args)?,
             "permissions" => ui.permission_panel(args)?,
@@ -75,6 +76,10 @@ impl Controls {
         let Some(kind) = ui.picker else {
             return Ok(None);
         };
+        if kind == Picker::Panel(Panel::Settings) {
+            ui.preferences_key(key).await?;
+            return Ok(None);
+        }
         if matches_key(key, "ctrl+o") && !ui.selection.confirming() {
             let detail = if kind == Picker::Models {
                 let id = ui
@@ -139,12 +144,7 @@ impl Ui {
         if self.setting_key(kind, key).await? || kind == Picker::Models && self.catalog_key(key)? {
             return Ok(());
         }
-        if is("escape")
-            || is("ctrl+c")
-            || is("ctrl+p")
-            || is("alt+k")
-            || is("backspace") && self.query.text.is_empty()
-        {
+        if self.cancel_picker(key) {
             self.close_picker();
         } else if is("up") || is("down") {
             self.selected = menu::cycle(self.selected, self.choices().len(), is("down"));

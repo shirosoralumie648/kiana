@@ -1,6 +1,6 @@
 # 会话、分支与恢复
 
-这里介绍会话保存、分支、恢复和上下文压缩。当前 Agent 终端的入口见下表。文中保留的旧命令仅用于理解历史会话和对应引擎功能。
+这里介绍会话保存、分支、恢复和上下文压缩。下表列出了当前 Agent 终端的操作入口。
 
 > 版本说明：`kiana --version` 输出 workspace 包版本，该值在编译期取自
 > `CARGO_PKG_VERSION`。当前只在 Linux x86_64 上验证；macOS/Windows 行为未实测。
@@ -21,6 +21,10 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 
 在 [Agent 终端](interactive-mode.md)里，按 `Ctrl+G` 或输入 `/resume`，可以按名称、首条消息或会话编号筛选当前项目的会话。选中后按 `Enter` 恢复。用 `Ctrl+N` 或 `/new` 新建。需要从某次提问重新开始时，输入 `/fork` 选出问题，在新分支里编辑原文，再按 `Enter` 发送。分支保留该提问之前的对话，磁盘文件保持当前状态。
 
+会话列表显示最近修改的相对时间、模型和最近一条用户消息的前 30 个字符，以及短编号。读取不到信息时会显示未知或空预览。先用方向键选中会话，再按 `r` 重命名；也可按 `Ctrl+R`。列表有筛选文字时，`r` 仍可作为搜索输入。
+
+退出原生终端后，已保存会话通常会显示 `继续这次会话：kiana -c`；同目录有多个会话时会给出带会话编号的 `kiana --session` 命令。临时会话不会保存。默认不把对话写入终端滚动历史；可在设置中启用 [`ui.exit_transcript`](settings.md#ui)，退出时输出本次对话的文字。
+
 这些操作用于持久会话。任务运行中可以浏览列表，切换前请等当前任务或审批结束。切回原会话时可以取回在本终端保留的草稿、待发送图片和已暂停的队列。退出后这些未发送的内容会丢失。个人管家工作台的 `Ctrl+G` 仍用于定位待处理交付。
 
 ### Agent 终端常用操作
@@ -35,7 +39,7 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 | `/rewind` | 选择回合、预览受影响文件并选择恢复范围。空输入框下连按两次 `Esc` 也可打开 |
 | `/rename 名称`、`/status` | 修改标题、查看会话信息和统计 |
 
-当前终端尚未接入 `/tree`、`/clone`、`/import`、`/share`、`/name`、`/session`。用 `/fork` 从旧问题分支，独立复制用命令行 `--fork`。`/export` 只显示[命令行提示](../../../crates/kiana-coding-agent/src/agent_tui/commands.rs)，实际导出用 `--export`。更多操作见[交互模式](interactive-mode.md)。
+`/name` 是 `/rename` 的别名，`/session` 和 `/status` 显示同一份会话概览。`/tree` 在当前会话内切换分支，独立复制用命令行 `--fork`。`/export` 在本地新建 HTML 或 JSONL 文件。更多操作见[交互模式](interactive-mode.md)。
 
 ## 会话存放在哪里
 
@@ -158,80 +162,19 @@ Fork this session into current directory? [y/N]
 JSONL 里的条目本身就是一棵树：每次追加都以当前 leaf 为 `parentId`，然后把 leaf 移到新条目。交互界面
 可以在这棵树上切换。
 
-### `/tree`（旧界面）
+### `/tree` 与分支选择
 
-- 打开树选择器；空会话显示 `No entries in session`。
-- 目标就是当前 leaf 时显示 `Already at this point`。
-- 选中条目并确认后显示 `Navigated to selected point`；聊天区按新分支重放。
-- 如果目标是用户消息，且编辑器当前为空，会把该消息原文放回编辑器，方便修改后重发。
-- 流式回复中导航会先中止当前回合，并把 steering/follow-up 队列恢复回编辑器。
-- 压缩进行中导航会报
-  `Wait for the current compaction or tree navigation to finish before navigating the session tree.`
+在持久化的 Agent 会话里输入 `/tree`，按最近提问的顺序浏览当前和其他分支。输入关键词过滤，按 `Enter` 切回所选问题之前，并把原问题放回编辑器。切换前请先处理待发送的内容和审批。分支只改变模型看到的对话，项目文件保持原状。
 
-设置 `doubleEscapeAction` 控制编辑器为空时连按两次 `Esc` 的动作：
-
-| 值 | 行为 |
+| 操作 | 结果 |
 | --- | --- |
-| `tree`（默认） | 打开 `/tree` |
-| `fork` | 打开 `/fork` 的用户消息选择器 |
-| `none` | 不动作 |
+| `/tree` | 在同一个会话文件内切换分支 |
+| `/fork` | 从选中的问题之前创建独立会话，原问题可以重新编辑 |
+| `/resume` | 恢复当前目录的其他已保存会话 |
+| `/new` | 新建空会话 |
+| `kiana --fork 编号` | 从命令行复制指定会话 |
 
-树选择器的初始过滤模式由 `treeFilterMode` 决定：
-
-| 值 | 显示内容 |
-| --- | --- |
-| `default`（默认） | 隐藏 label、context_edit、custom、model_change、thinking_level_change、session_info 等簿记条目 |
-| `no-tools` | 在 `default` 基础上再隐藏 tool result |
-| `user-only` | 只显示用户消息 |
-| `labeled-only` | 只显示有 label 的条目 |
-| `all` | 全部条目（`usage` 条目仍不显示） |
-
-选择器里还可以编辑 label、复制选中条目的文本；没有可复制文本时报
-`Selected entry has no text to copy`。
-
-### 分支摘要
-
-导航到另一条分支时，默认先询问：
-
-```text
-Summarize branch?
-  No summary
-  Summarize
-  Summarize with custom prompt
-```
-
-- 选 `No summary`：只切换 leaf，不生成摘要。
-- 选 `Summarize`：用当前模型总结被离开的那段分支，生成 `branch_summary` 条目并加入上下文。
-- 选 `Summarize with custom prompt`：再输入自定义摘要指令；取消输入会回到三选一询问。
-- 摘要生成中按 `Esc` 会中止，显示 `Branch summarization cancelled` 并重新打开树选择器。
-- 没有可用模型时导航会报 `No model available for summarization`。
-
-相关设置：
-
-| 键 | 类型 | 默认 | 说明 |
-| --- | --- | --- | --- |
-| `branchSummary.reserveTokens` | number | `16384` | 摘要时可用的 token 预算 |
-| `branchSummary.skipPrompt` | bool | `false` | 为 `true` 时跳过三选一询问，按“不总结”处理 |
-
-注意：只切换 leaf、没有追加任何条目时，新的 leaf 位置不会单独落盘。退出后重新打开该会话，leaf 会回到
-文件最后一条条目；想固定分支，继续发送一条消息，或使用 `/clone` 生成独立会话文件。
-
-### `/fork`、`/clone`、`/resume`、`/new`
-
-| 命令 | 位置 | 结果 |
-| --- | --- | --- |
-| `/fork` | 选中的历史用户消息**之前** | 新建会话；被选消息及其之后的内容不进入新会话；消息原文放回编辑器 |
-| `/clone` | 当前 leaf | 新建会话，保留当前状态；编辑器清空；空会话显示 `Nothing to clone yet` |
-| `/resume` | 选择磁盘上的会话 | 在当前进程切换到该会话；显示 `Resumed session` |
-| `/new` | — | 新建空会话；显示 `✓ New session started` |
-
-`/fork` 没有可选的用户消息时显示 `No messages to fork from`。`/resume` 的会话列表分“当前目录”和
-“全部会话”。如果选中的会话记录的目录已不存在，可以取消，或确认使用当前工作目录继续。
-后者成功时显示 `Resumed session in current cwd`。
-
-恢复时，Kiana 在切换前先申请目标会话文件的写锁。如果另一个进程持有写锁，运行时会拒绝切换。
-当前 TUI 将此错误视为致命错误，报告 `Session file is busy (locked by another writer)` 并退出。
-等占用会话的进程退出后，可以重新启动 Kiana 恢复该会话。
+单独切换分支不会写入新消息。如果只浏览旧分支就退出，下次打开时会定位到文件的最后一条记录。要保留新的分支位置，请在该分支继续对话。
 
 ### `/diff [path]`
 
@@ -466,7 +409,7 @@ continuity 开启且 `acceptance` 启用时，会为工具执行保存回执（�
 `/work accept`、`/work reject` 和旧 RPC 方法 `work.verify`、`work.accept`、`work.reject` 已移除。
 工作台客户端的操作见 [G7 迁移说明](interactive-mode.md#g7-破坏性变更与迁移)。
 
-## 导出、导入与分享
+## 导出会话
 
 ### `--export`（命令行）
 
@@ -481,83 +424,19 @@ kiana --export session.jsonl output.html
   `kiana-session-<输入文件名去掉 .jsonl>.html`。相对路径相对进程 cwd。
 - 导出内容是完整会话文件（所有条目与 leaf），不是只导出当前分支。
 
-### `/export`（旧界面）
+### `/export`
 
-下列导入、分享与命名命令也属于旧界面。
-
-```text
-/export
-/export notes.html
-/export branch.jsonl
-```
-
-| 参数 | 格式 | 说明 |
-| --- | --- | --- |
-| 省略 | HTML | 默认文件名 `kiana-session-<当前会话文件名去掉 .jsonl>.html` |
-| 以 `.jsonl` 结尾 | JSONL | 导出**当前分支**；条目会按当前 leaf 重新串成线性 `parentId` 链 |
-| 其它路径 | HTML | 写到指定路径（相对路径相对 cwd） |
-
-成功后显示 `Session exported to: <路径>`；失败只显示
-`Failed to export session: <原因>`，不退出进程。`--no-session` 的内存会话无法导出。
-
-JSONL 导出会写一个新的 header（`version: 3`，不带 `parentSession`），因此它适合分享/归档当前分支，
-不保留其它分支和原始 leaf 关系。HTML 则保留完整条目树。
-
-### `/import <path.jsonl>`
-
-- 先弹出确认框 `Import session` / `Replace current session with <path>?`；拒绝则显示 `Import cancelled`。
-- 导入外部 JSONL 时，Kiana 在临时目录打开副本并检查会话记录的工作目录。检查通过后，才会将副本
-  写入当前会话目录。遇到同名文件，副本使用 `-1`、`-2` 等后缀。源文件本身就在当前会话目录时原地打开。
-- 如果记录的工作目录已不存在，可确认使用当前工作目录重试，或取消导入。缺失目录的首次检查不会
-  在会话目录留下副本，也不会占用原文件名。复制导入时会保留文件权限。
-- 文件不存在只显示普通错误，不退出进程；其它导入失败按致命错误处理，会记录崩溃并退出。
-- 扩展的 `before_switch` 处理器可以取消导入；取消不算错误。
-
-### `/share`
-
-`/share` 把当前会话导出并上传，成功后状态栏显示链接。
-
-交互 TUI 在上传前会弹出 `Share session` 确认框，展示：
-
-- **目的地**：按 `sessionShareDestination` 解析。`radius` 显示 Radius
-  （`https://radius.kiana.dev`），`gist` 显示非公开 GitHub gist。
-- **上传格式与范围**：Radius 上传当前分支 JSONL，并显示记录数与字节数；gist 上传完整会话树 HTML。
-  `auto` 会分别说明 Radius 上传内容和未认证时 gist 回退的内容。
-- **内容说明**：两种格式都会附带系统提示和工具定义，并包含对应范围内的消息与工具输出。
-  未经脱敏的内容可能含代码与密钥。选择 gist 或触发 gist 回退时，其他分支也会随 HTML 一起上传。
-
-选项为 `Cancel` / `Share`，默认焦点在 `Cancel`；按 Esc 也取消（显示 `Share cancelled`）。
-只有选择 `Share` 才会执行导出与上传。`/share` 是交互界面的内置命令。
-
-| `sessionShareDestination` | 行为 |
-| --- | --- |
-| `auto`（默认） | 未注册 Radius provider 或未取得凭据时使用非公开 GitHub gist。有凭据时上传到 Radius，上传失败会直接显示错误 |
-| `radius` | 只用 Radius；认证缺失时不回退。错误文本可能仍包含旧的 `/login radius` 引导 |
-| `gist` | 直接用 GitHub gist |
-
-- Radius 通常需要先运行 `kiana auth login --provider radius`（或配置 `RADIUS_API_KEY`）。也可在 Agent 中运行 `/login radius`。成功时显示响应里的
-  `canonical_url`。
-- gist 需要系统安装 `gh` 并已 `gh auth login`；否则报
-  `GitHub CLI is not logged in. Run 'gh auth login' first.`。
-- gist 创建后，如果配置了 `KIANA_SHARE_VIEWER_URL` 或 `KIANA_API_BASE_URL`，会同时显示查看器链接；
-  否则显示 gist 链接并提示
-  `Share viewer URL is not configured (set KIANA_SHARE_VIEWER_URL or KIANA_API_BASE_URL).`
-- 分享使用临时目录，结束后递归删除；不会修改当前会话。
+`/export` 默认在项目目录中新建一个带随机编号的 HTML 文件。用 `/export notes.html` 或 `/export branch.jsonl` 指定路径和格式。文件已存在时会停止，避免覆盖已有导出。导出仅写入本机，文件可能包含工具输出、项目代码、路径或凭据，请在转发前检查内容。
 
 ### `/session` 与 `/name`
 
-`/session` 显示会话名、文件路径（内存会话为 `In-memory`）、会话 ID、消息与工具调用数、token
-用量、cache warming 状态，以及有数据时的成本明细；它只是快照，重跑命令才会刷新。
-
-`/name <name>` 写入显示名并显示 `Session name set: <name>`；`/name` 不带参数时显示当前名称或
-`Usage: /name <name>`。名称中的换行会被合并为空格，首尾空白会被 trim。
+`/session` 显示模型、权限、消息和工具使用量，以及项目目录、设置文件和会话编号。`/name 新标题` 只修改本会话的显示名。要给另一个会话改名，请从 `/resume` 选择对应记录。
 
 ## 参考：会话相关设置
 
 | 键 | 类型 | 默认 | 作用 |
 | --- | --- | --- | --- |
 | `sessionDir` | string | — | 会话存储目录；被 `--session-dir` / `KIANA_CODING_AGENT_SESSION_DIR` 覆盖 |
-| `sessionShareDestination` | `auto`/`gist`/`radius` | `auto` | `/share` 目的地 |
 | `compaction.enabled` | bool | `true` | 自动压缩开关 |
 | `compaction.reserveTokens` | number | `16384` | 压缩阈值保留 token |
 | `compaction.keepRecentTokens` | number | `20000` | 压缩后保留的最近 token |
@@ -590,9 +469,6 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 - **会话文件迁移会重写原文件**：v1/v2 → v3 自动迁移前保留最多 5 个 `.bak-*` 备份，更旧的备份会删除；重要历史仍应另行归档。
 - **分支位置不持久**：只切换 leaf 而不追加条目时，重开会话 leaf 回到文件最后一条条目。
 - **内存会话不能导出**：`--no-session` 下 `/export` 会失败。
-- **`/import` 需要交互确认**；在 print/RPC 模式没有这个斜杠命令。
-- **`/share` 依赖外部条件**：Radius 登录或 `gh` 登录；查看器链接还需要 `KIANA_SHARE_VIEWER_URL` 或
-  `KIANA_API_BASE_URL`。
 - **`/help` 交互与无头帮助**：TUI 可用 `/help` 打开交互帮助对话框，无头文本模式可用 `/help [query]`；CLI 选项见 `kiana --help` 或 `kiana <command> --help`。
 
 ### 常见错误
@@ -610,9 +486,6 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 | `background execution requires continuity...` | 未开启 background 分项 | 设置 `continuity.background: true` 或 `KIANA_CONTINUITY_BACKGROUND=1` |
 | `session is already being executed by ...` | 另一个存活进程持有该会话 claim | 关闭另一个进程，或等待其释放 |
 | `Failed to export session: Cannot export in-memory session to HTML` | 对 `--no-session` 会话执行 `/export` | 去掉 `--no-session`，或先保存会话 |
-| `GitHub CLI is not logged in...` | `/share` 走到 gist 分支但 `gh` 未登录 | `gh auth login`，或配置 Radius |
-| `Radius authentication is not configured...` | `sessionShareDestination=radius` 但未登录 | `kiana auth login --provider radius` 或配置 `RADIUS_API_KEY`，也可改为 `auto` / `gist` |
-| `Share viewer URL is not configured...` | 缺少查看器 URL | 设置 `KIANA_SHARE_VIEWER_URL` 或 `KIANA_API_BASE_URL` |
 
 更多启动、权限和网络排查见 [故障排查](troubleshooting.md)。
 

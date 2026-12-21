@@ -182,9 +182,11 @@ class Sandbox(mouse.Mouse):
         self.quit()
 
     def test_help_lists_agent_shortcuts(self):
-        view = self.send("/help", "Shift+Tab 切换权限档位")
-        self.assertIn("/permissions report", view)
-        self.assertIn("/effort 聚焦强度", view)
+        view = self.send("/help", "输入搜索")
+        self.assertIn("Shift+Tab", view)
+        self.assertIn("切换权限档位", view)
+        self.key("permissions", "查看或设置权限")
+        self.key("\x1b", "描述任务")
         self.assertFalse(self.requests)
         self.quit()
 

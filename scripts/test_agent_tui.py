@@ -256,8 +256,8 @@ class Agent(Terminal):
         docs = self.project / "docs"
         docs.mkdir()
         (docs / "项目 说明.md").write_text("PRIVATE_FILE_BODY")
-        self.key("请检查 @do", "补全项目路径")
-        self.key("\t", "docs/")
+        self.key("请检查 @do", "项目 说明.md")
+        self.key("\x14", "docs/")
         self.key("\r", "项目 说明.md")
         self.key("\r", '@"docs/项目 说明.md"')
         self.assertFalse(self.requests)
@@ -519,7 +519,7 @@ class OfflineExtension(ExtensionTerminal):
         self.send("/attach pixel.png", "已添加")
         self.send("/tui-note\nARGUMENT", "NOTICE_LOCAL ARGUMENT")
         status = self.send("/status", "SECOND_LINE")
-        self.assertIn("图片 × 1   /detach 移除", status)
+        self.assertIn("图片 1 · 1 KB   /detach 移除", status)
         self.send("/detach", "已移除待发送的图片")
         self.assertFalse(self.requests)
         self.quit()
@@ -541,7 +541,8 @@ class NativeDesk(Terminal):
     env_changes = {"KIANA_TERMINAL_CLIENT": "external"}
 
     def test_team_desk_always_uses_the_native_terminal(self):
-        self.key("\x1b[19~", "导航")
+        self.key("\x1b[19~", "输入搜索")
+        self.key("\x1b", "和管家聊聊")
         self.assertFalse(self.requests)
         self.quit()
 
@@ -553,7 +554,7 @@ class NativeEntry(Terminal):
     height = 14
 
     def test_plain_small_screen_resize_and_no_external_client(self):
-        self.assertNotIn(b"\x1b[?1049h", self.output)
+        self.assertIn(b"\x1b[?1049h", self.output)
         self.key("第一行", "第一行")
         self.key("\x1b[13;2u", "第一行")
         self.key("第二行", "第二行")

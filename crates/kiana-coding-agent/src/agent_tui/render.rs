@@ -247,7 +247,8 @@ impl Ui {
                 Picker::Sessions | Picker::Fork if w >= 37 && self.events.active() => {
                     "↑↓ 浏览   本轮结束后可切换   Esc 返回"
                 }
-                Picker::Sessions if w >= 37 => "↑↓ 选择   Enter 恢复会话   Esc 返回",
+                Picker::Sessions if self.sessions.renaming.is_some() => "Enter 保存名称   Esc 取消",
+                Picker::Sessions if w >= 37 => "↑↓ 选择后 r 改名   Enter 恢复   Esc 返回",
                 Picker::Fork if w >= 37 => "↑↓ 选择   Enter 创建分支   Esc 返回",
                 Picker::Sessions | Picker::Fork => "Enter 确认  Esc 返回",
                 Picker::Files if self.preview_active() => {
@@ -282,6 +283,9 @@ impl Ui {
             Some(Picker::Resources) if self.manager.form() => {
                 (&self.query, "›", self.manager.title())
             }
+            Some(Picker::Sessions) if self.sessions.renaming.is_some() => {
+                (&self.query, "›", "输入会话名称")
+            }
             Some(Picker::Actions) => (&self.query, "/", "搜索命令或直接输入命令和参数"),
             Some(_) => (&self.query, "›", "输入关键词筛选"),
             None => (
@@ -302,9 +306,9 @@ impl Ui {
                 } else if !self.local_project || w < 34 {
                     "描述任务或提问…"
                 } else if w < 56 {
-                    "描述任务，@ + Tab 选择文件…"
+                    "描述任务，@ 引用文件…"
                 } else {
-                    "描述任务或提问，输入 / 查看命令，@ + Tab 选择文件…"
+                    "描述任务或提问，输入 / 查看命令，@ 引用文件…"
                 },
             ),
         };
@@ -328,7 +332,9 @@ impl Ui {
         let mut before = vec![];
         let mut menu_hits = Hits::new(w, rows);
         // Keep controls in place while a notice is visible.
-        if !self.notice.is_empty() && rows >= 6 {
+        if let Some(prompt) = &self.image_prompt {
+            before.push(t.ink(Peach, &clip(&prompt.hint(), w)));
+        } else if !self.notice.is_empty() && rows >= 6 {
             before.push(t.ink(Peach, &clip(&self.notice, w)));
         }
         if rows >= 14
@@ -345,16 +351,14 @@ impl Ui {
             ));
         }
         if !self.images.is_empty() && rows > 9 {
+            let label = self.image_label();
             if self.picker.is_none() {
-                let x = visible_width(&format!("  图片 × {}   ", self.images.len()));
+                let x = visible_width(&label);
                 if x + 12 <= w {
                     menu_hits.row(x, before.len(), 12, Target::Command("/detach"));
                 }
             }
-            before.push(t.ink(
-                Blue,
-                &format!("  图片 × {}   /detach 移除", self.images.len()),
-            ));
+            before.push(t.ink(Blue, &format!("{label}/detach 移除")));
         }
         if self.picker.is_none() && rows >= 9 {
             let candidates = self.path_cap(rows);
@@ -381,6 +385,14 @@ impl Ui {
         if let Some(req) = self.dialogs.front_mut() {
             return req.render_into(t, cols, rows, pending, &mut self.hits);
         }
+        if let Some(help) = &self.help {
+            return t.frame(
+                &help.render(t, cols.saturating_sub(1), rows),
+                cols,
+                rows,
+                None,
+            );
+        }
         if let Some(frame) = self.ultra.frame(t, cols, rows, &mut self.hits, Target::Key) {
             return frame;
         }
@@ -401,7 +413,16 @@ impl Ui {
         if let Some(edit) = &self.plan_editor {
             return edit.render(t, cols, rows, &self.notice, &mut self.hits);
         }
-        self.render_chat(cols, rows, mouse_enabled)
+        // Preview is local to this frame. Esc needs no saved-theme rollback.
+        let current = self.theme;
+        if self.picker == Some(Picker::Panel(super::Panel::Theme))
+            && let Some(name) = self.choices().get(self.selected).map(|c| c.id.clone())
+        {
+            self.theme = Theme::from_setting(Some(&name));
+        }
+        let frame = self.render_chat(cols, rows, mouse_enabled);
+        self.theme = current;
+        frame
     }
 
     fn render_chat(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
@@ -502,12 +523,7 @@ impl Ui {
         input.targets(&mut hits, lines.len(), w, Target::Input);
         if self.picker.is_none() && !self.work {
             input.link(&mut hits, lines.len(), "/ 查看命令", Target::Key("\x10"));
-            input.link(
-                &mut hits,
-                lines.len(),
-                "@ + Tab 选择文件",
-                Target::Key("\x14"),
-            );
+            input.link(&mut hits, lines.len(), "@ 引用文件", Target::Key("\x14"));
         }
         let cursor = (inset + input.cursor.0, lines.len() + input.cursor.1);
         lines.extend(input.lines);

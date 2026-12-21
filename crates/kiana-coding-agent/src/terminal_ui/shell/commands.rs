@@ -5,7 +5,7 @@ use crate::terminal_ui::menu::Choice;
 
 pub(crate) const AGENT: &[(&str, &str)] = &[
     ("model", "选择对话模型"),
-    ("settings", "使用数据偏好  ·  telemetry.product"),
+    ("settings", "模型、权限、界面、提醒和匿名使用数据"),
     ("model info", "查看当前模型能力与请求记录"),
     ("model refresh", "刷新渠道列表与本地模型配置"),
     ("plan", "先做计划  ·  /plan off 退出"),
@@ -38,6 +38,32 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("detach", "移除待发送的图片"),
     ("copy", "复制最近一次回复"),
     ("rename", "重命名会话  ·  /rename 名称"),
+    ("config", "读取或写入配置  ·  get / set"),
+    ("theme", "预览并保存主题"),
+    ("hooks", "查看和启停钩子"),
+    ("scoped-models", "选择本会话的模型范围"),
+    ("reload", "重载设置、技能、MCP 和项目指令"),
+    ("autocompact", "自动压缩  ·  on / off"),
+    ("fast", "切换快速模型"),
+    ("thinking", "调整推理强度  ·  /effort"),
+    ("name", "重命名会话  ·  /rename"),
+    ("session", "查看会话信息  ·  /status"),
+    ("doctor", "运行环境诊断"),
+    ("stats", "查看使用统计"),
+    ("tree", "切换会话分支"),
+    ("export", "导出本地会话到新文件"),
+    ("memory", "查看记忆状态、列表和审计"),
+    ("dream", "整理持久记忆"),
+    ("worktree", "查看和管理 Git 工作树"),
+    ("review", "审查项目改动"),
+    ("security-review", "安全审查"),
+    ("commit", "准备 Git 提交"),
+    ("pr", "准备拉取请求"),
+    ("ide", "查看编辑器连接"),
+    ("bug", "在本地准备问题报告"),
+    ("release-notes", "查看最近发布说明"),
+    ("changelog", "查看更新记录"),
+    ("hotkeys", "查看快捷键"),
     ("help", "快捷键与使用说明"),
     ("quit", "退出终端"),
 ];
@@ -65,8 +91,6 @@ pub(crate) const WORK: &[(&str, &str)] = &[
     ("web", "本机网页和私人链接"),
 ];
 pub(crate) const TABS: &[(&str, &str)] = &[("agent", "切换到 Agent"), ("work", "切换到私人管家")];
-pub(crate) const HELP: &str = "Ctrl+Tab、F12 或 Ctrl+6 切换标签    /agent    /work\nCtrl+P 命令    /model 选择模型    /effort 推理强度    /permissions 权限\nWork 中按 Ctrl+X 切换管家、进行中、团队    /dispatch 派工卡    /ultra 多方案比较";
-
 fn common(id: &str) -> bool {
     matches!(
         id,

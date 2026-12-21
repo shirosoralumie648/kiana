@@ -35,7 +35,7 @@ fn ids_unique_and_aliases_do_not_conflict() {
 #[test]
 fn every_command_has_policy_and_surface() {
     let builtins = builtin_slash_commands();
-    assert_eq!(builtins.len(), 50);
+    assert_eq!(builtins.len(), 47);
     let panels = BTreeSet::from([
         "agents",
         "charter",
