@@ -375,6 +375,11 @@ impl Ui {
             self.selected = list.first().map(|i| i.key.clone()).unwrap_or_default();
         }
     }
+    fn begin_pointer_action(&mut self) {
+        self.quit_confirmation = None;
+        self.message.clear();
+    }
+
     fn sync_chat(&mut self) {
         if self.chat_revision != self.client.revision() {
             self.chat_revision = self.client.revision();
@@ -512,9 +517,8 @@ pub(super) async fn open(
                         continue;
                     };
                     let target = target.clone();
-                    ui.quit_confirmation = None;
+                    ui.begin_pointer_action();
                     stale = p.gesture == mouse::Gesture::Click;
-                    ui.message.clear();
                     if let Target::Key("\x1c") = target {
                         ui.message = screen.select_text();
                         Ok(())
