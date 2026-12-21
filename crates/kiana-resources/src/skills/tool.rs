@@ -12,6 +12,8 @@
 //!
 //! 系统提示只放 name/description/location；正文只在调用后进入上下文。
 
+pub mod lookup;
+use lookup::{SkillAccess, lookup_only};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -122,7 +124,7 @@ impl SkillTool {
         name: &str,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<SkillToolOutcome, String> {
-        self.invoke_inner(name, InvocationSource::Model(arguments))
+        self.invoke_inner(name, InvocationSource::Model(arguments, None))
     }
 
     /// 用户路径（`/skill:<name>`）：校验 `user-invocable` 与 `arguments` 后登记激活。
@@ -150,14 +152,22 @@ impl SkillTool {
         name: &str,
         source: InvocationSource<'_>,
     ) -> Result<SkillToolOutcome, String> {
-        let definitions = self.definitions();
-        let definition = definitions
+        // Snapshot only the selected skill and release the registry lock
+        // before consulting current session policy or reading its directory.
+        let definition = self
+            .definitions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .find(|definition| definition.name() == name)
+            .cloned()
             .ok_or_else(|| format!("Unknown skill: {name}"))?;
         let spec = &definition.metadata.arguments;
         let (values, all_args) = match source {
-            InvocationSource::Model(arguments) => {
+            InvocationSource::Model(arguments, access) => {
+                if access.is_some_and(|guard| !guard.can_invoke(&definition)) {
+                    return Err(format!("Unknown skill: {name}"));
+                }
                 if definition.metadata.disable_model_invocation {
                     return Err(format!(
                         "Skill {name} cannot be used with the {SKILL_TOOL_NAME} tool due to disable-model-invocation"
@@ -224,7 +234,7 @@ impl SkillTool {
 
 /// 调用来源：模型 `skill` 工具或用户 `/skill:<name>`。
 enum InvocationSource<'a> {
-    Model(Option<&'a Map<String, Value>>),
+    Model(Option<&'a Map<String, Value>>, Option<&'a dyn SkillAccess>),
     User(&'a str),
 }
 
@@ -418,7 +428,7 @@ pub fn create_skill_tool_definition(tool: Arc<SkillTool>) -> ToolDefinition {
         default_active: None,
         prepare_loadout: None,
         execution_mode: None,
-        execute: Arc::new(SkillToolExecutable { tool }),
+        execute: Arc::new(SkillToolExecutable { tool, access: None }),
         #[cfg(feature = "tui")]
         render_call: None,
         #[cfg(feature = "tui")]
@@ -428,6 +438,7 @@ pub fn create_skill_tool_definition(tool: Arc<SkillTool>) -> ToolDefinition {
 
 struct SkillToolExecutable {
     tool: Arc<SkillTool>,
+    access: Option<Arc<dyn SkillAccess>>,
 }
 
 impl ToolDefinitionExecute for SkillToolExecutable {
@@ -443,6 +454,10 @@ impl ToolDefinitionExecute for SkillToolExecutable {
             if signal.is_some_and(|signal| signal.is_cancelled()) {
                 return Err(agent_error("Skill invocation aborted"));
             }
+            let access = self.access.as_deref();
+            if params.get("query").is_some() {
+                return lookup_only(&params, access);
+            }
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
@@ -452,7 +467,10 @@ impl ToolDefinitionExecute for SkillToolExecutable {
                 Some(Value::Object(arguments)) => Some(arguments),
                 Some(_) => return Err(agent_error("Parameter \"arguments\" must be an object")),
             };
-            let outcome = self.tool.invoke(name, arguments).map_err(agent_error)?;
+            let outcome = self
+                .tool
+                .invoke_inner(name, InvocationSource::Model(arguments, access))
+                .map_err(agent_error)?;
             let details = json!({
                 "skill": name,
                 "activation": outcome.activation.to_json(),

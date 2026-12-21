@@ -162,8 +162,16 @@ pub fn format_skill_definitions_for_prompt_with_cwd(
             crate::skills::definition::skill_visible_for_model_in(definition, touched, cwd)
         })
         .collect();
+    render_definitions(&visible, reader, budget_chars).0
+}
+
+pub(super) fn render_definitions(
+    visible: &[&SkillDefinition],
+    reader: SkillReader,
+    budget_chars: usize,
+) -> (String, Vec<usize>) {
     let entries: Vec<PromptSkillEntry<'_>> = visible
-        .into_iter()
+        .iter()
         .map(|definition| PromptSkillEntry {
             name: &definition.skill.name,
             capped_description: Some(cap_description(
@@ -174,7 +182,7 @@ pub fn format_skill_definitions_for_prompt_with_cwd(
             bundled: definition.is_bundled(),
         })
         .collect();
-    render_entries(&prompt_prefix(reader), &entries, budget_chars)
+    render_entries_with_omitted(&prompt_prefix(reader), &entries, budget_chars)
 }
 
 /// 是否 bundled（技能索引不截断的来源）。
@@ -247,8 +255,16 @@ fn render_entries(
     entries: &[PromptSkillEntry<'_>],
     budget_chars: usize,
 ) -> String {
+    render_entries_with_omitted(prefix, entries, budget_chars).0
+}
+
+fn render_entries_with_omitted(
+    prefix: &[String],
+    entries: &[PromptSkillEntry<'_>],
+    budget_chars: usize,
+) -> (String, Vec<usize>) {
     if entries.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let build = |descriptions: &[Option<String>]| -> Vec<Vec<String>> {
         entries
@@ -267,14 +283,14 @@ fn render_entries(
     let full_blocks = build(&full_descriptions);
     let full = assemble(prefix, &full_blocks);
     if chars_len(&full) <= budget_chars {
-        return full;
+        return (full, Vec::new());
     }
 
     // 第二轮：bundled 完整，剩余预算均分给非 bundled 描述。
     let non_bundled = entries.iter().filter(|entry| !entry.bundled).count();
     if non_bundled == 0 {
         // 全是 bundled：需求明确“bundled 不截断”，允许超出预算。
-        return full;
+        return (full, Vec::new());
     }
     let bundled_blocks: Vec<Vec<String>> = entries
         .iter()
@@ -316,7 +332,7 @@ fn render_entries(
             let rendered = assemble(prefix, &blocks);
             let length = chars_len(&rendered);
             if length <= budget_chars {
-                return rendered;
+                return (rendered, Vec::new());
             }
             let overshoot = length - budget_chars;
             let step = overshoot.div_ceil(non_bundled).max(1);
@@ -327,44 +343,24 @@ fn render_entries(
         }
     }
 
-    // 第三轮：非 bundled 只保留 name/location；仍超预算时从尾部丢弃非 bundled。
-    let mut keep: Vec<bool> = entries.iter().map(|_| true).collect();
-    loop {
-        let descriptions: Vec<Option<String>> = entries
-            .iter()
-            .zip(&keep)
-            .map(|(entry, kept)| {
-                if !kept {
-                    None
-                } else if entry.bundled {
-                    entry.capped_description.clone()
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let active: Vec<usize> = (0..entries.len()).filter(|index| keep[*index]).collect();
-        let blocks: Vec<Vec<String>> = active
-            .iter()
-            .map(|index| {
-                render_skill_block(
-                    entries[*index].name,
-                    descriptions[*index].as_deref(),
-                    entries[*index].location,
-                )
-            })
-            .collect();
-        let rendered = assemble(prefix, &blocks);
-        if chars_len(&rendered) <= budget_chars {
-            return rendered;
+    // Tail removal must count the escaped text and one joining newline for
+    // each line. Traverse once, even when nearly the entire catalog is hidden.
+    let mut length = base_len;
+    let mut omitted = Vec::new();
+    let mut kept = bundled_blocks;
+    for (index, entry) in entries.iter().enumerate().rev() {
+        if length <= budget_chars {
+            break;
         }
-        let Some(last_non_bundled) = active.iter().rev().find(|index| !entries[**index].bundled)
-        else {
-            // 只剩 bundled：不截断。
-            return rendered;
-        };
-        keep[*last_non_bundled] = false;
+        if !entry.bundled {
+            for line in kept[index].drain(..) {
+                length -= chars_len(&line) + 1;
+            }
+            omitted.push(index);
+        }
     }
+    omitted.reverse();
+    (assemble(prefix, &kept), omitted)
 }
 
 /// XML 转义：`&` → `&amp;`，`<` → `&lt;`，`>` → `&gt;`，`"` → `&quot;`，`'` → `&apos;`。

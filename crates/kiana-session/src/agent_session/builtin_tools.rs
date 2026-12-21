@@ -219,6 +219,12 @@ impl Core {
 
     /// 对枚举得到的实际路径应用当前会话的凭据地板与读取规则。
     fn builtin_read_path_filter(&self) -> PathFilter {
+        self.read_path_filter(false)
+    }
+
+    /// Listing preserves the existing discovery policy. A new content
+    /// lookup without an interactive file prompt must already have Allow.
+    pub(super) fn read_path_filter(&self, require_allow: bool) -> PathFilter {
         let core = lock(&self.self_ref).clone();
         Arc::new(move |path| {
             let Some(core) = core.upgrade() else {
@@ -249,7 +255,11 @@ impl Core {
                 core.workspace_execution_cwd(),
             );
             request.paths.push(path.to_owned());
-            !matches!(engine.evaluate(&request), PermissionDecision::Deny { .. })
+            match engine.evaluate(&request) {
+                PermissionDecision::Allow { .. } => true,
+                PermissionDecision::Ask { .. } => !require_allow,
+                PermissionDecision::Deny { .. } => false,
+            }
         })
     }
 

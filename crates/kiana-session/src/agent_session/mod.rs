@@ -170,8 +170,7 @@ use kiana_resources::prompts::PromptTemplate;
 use kiana_resources::skills::activation::now_utc;
 use kiana_resources::skills::prompt::SkillReader;
 use kiana_resources::skills::{
-    SKILL_TOOL_NAME, SkillDefinition, SkillTool, create_skill_tool_definition,
-    evaluate_with_activations, format_skill_definitions_for_prompt_with_cwd,
+    SKILL_TOOL_NAME, SkillDefinition, SkillTool, evaluate_with_activations,
     load_skill_definition_from_file, skill_index_budget_chars,
 };
 use kiana_resources::system_prompt::{
@@ -626,6 +625,7 @@ pub(crate) struct Core {
     ///
     /// 懒构造：`refresh_tool_registry` 在建立工具表时创建；资源 reload 只更新定义。
     skill_tool: Mutex<Option<Arc<SkillTool>>>,
+    skill_lookup: Mutex<skill_lookup::Lookup>,
     /// 本会话已触达的路径（`paths` 技能可见性）。
     ///
     /// 权限请求构造时记录 `paths` 与 `read_paths`（bash 的虚拟读写路径也在其中）。
@@ -797,6 +797,7 @@ pub mod recovery_protocol;
 mod request;
 mod request_compile;
 mod request_notes;
+mod skill_lookup;
 use request_compile::verify_dispatch_attestation;
 pub mod rewind;
 pub mod side;

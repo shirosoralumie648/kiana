@@ -158,6 +158,14 @@ impl SessionManager {
         walk_parent_chain(leaf, &self.by_id)
     }
 
+    /// Identity of the latest user message on this branch. Tool-only steps
+    /// keep the same identity without copying the conversation.
+    pub fn last_user_entry_id(&self) -> Option<&str> {
+        self.walk_branch(None)
+            .find(|entry| entry.message().is_some_and(|m| m.role() == "user"))
+            .map(|entry| entry.id())
+    }
+
     /// 分支上最近一条 assistant 消息的 prompt token 总数。
     ///
     /// 与 `get_branch(None)` 后倒序查找结果相同，但只沿 `by_id` 的 parent 链回溯、

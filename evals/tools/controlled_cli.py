@@ -1,7 +1,7 @@
 """A per-trial CLI home and loopback provider for offline product measurements.
 
 Only a trusted test adapter can form tool calls. The model under measurement
-can select from closed alternatives, never pass commands or arbitrary paths.
+can choose actions or supply bounded fixture data, never commands or file paths.
 """
 import http.server
 import itertools
@@ -40,9 +40,9 @@ def wire_summary(request):
             "input_sha256": digest(json.dumps(request["messages"], ensure_ascii=False, sort_keys=True))}
 
 
-def environment(home, port, key):
+def environment(home, port, key, skill_lookup=True):
     agent = home / "agent"
-    agent.mkdir(mode=0o700)
+    agent.mkdir(mode=0o700, exist_ok=True)
     provider = {"api": "openai-completions", "baseUrl": f"http://127.0.0.1:{port}/v1",
                 "apiKey":key, "models": [{"id":"trial", "name":"Offline trial",
                 "contextWindow":65536, "maxTokens":2048,"input":["text"]}]}
@@ -57,6 +57,8 @@ def environment(home, port, key):
                KIANA_CONTINUITY_DIR=str(home/"history"), KIANA_OFFLINE="1",
                KIANA_PACKAGE_DIR=str(home/"package"), KIANA_TELEMETRY="0",
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, NO_COLOR="1")
+    if not skill_lookup:
+        env["KIANA_SKILL_LOOKUP"] = "off"
     return env
 
 
@@ -76,7 +78,7 @@ def chunk(result, call_id):
 
 
 @contextmanager
-def provider(home, respond):
+def provider(home, respond, skill_lookup):
     key = secrets.token_hex(24)
     errors = []
     ids = itertools.count(1)
@@ -105,15 +107,15 @@ def provider(home, respond):
         thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.05},daemon=True)
         thread.start()
         try:
-            yield environment(home,server.server_port,key), errors
+            yield environment(home,server.server_port,key,skill_lookup), errors
         finally:
             server.shutdown()
             thread.join()
 
 
-def execute(home, cwd, argv, respond, timeout=180):
+def execute(home, cwd, argv, respond, timeout=180, *, skill_lookup=True):
     binary = Path(os.environ["KIANA_TEST_BIN"]).resolve(strict=True)
-    with provider(home,respond) as (env, errors):
+    with provider(home,respond,skill_lookup) as (env, errors):
         for args in (["init","-q"], ["add","."],
                      ["-c","user.name=offline","-c","user.email=trial@example.invalid","commit","-qm","fixture"]):
             subprocess.run(["git",*args],cwd=cwd,env=env,check=True,timeout=15,capture_output=True)

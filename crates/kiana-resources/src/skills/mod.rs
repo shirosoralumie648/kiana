@@ -30,6 +30,7 @@ pub mod definition;
 pub mod discover;
 pub(crate) mod ignore_match;
 pub mod prompt;
+pub mod retrieval;
 pub mod tool;
 pub mod validate;
 
@@ -48,6 +49,7 @@ pub use prompt::{
     format_skill_definitions_for_prompt, format_skill_definitions_for_prompt_with_cwd,
     skill_index_budget_chars,
 };
+pub use retrieval::{OmittedSkillIndex, SkillMatch, build_skill_index};
 pub use tool::{
     DEFAULT_SKILL_ACTIVATION_TTL, SKILL_TOOL_NAME, SkillTool, SkillToolOutcome,
     create_skill_tool_definition,

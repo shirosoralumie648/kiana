@@ -147,32 +147,6 @@ impl Core {
         plan_state::observe_entry(&mut lock(&self.plan_state), custom_type, data);
     }
 
-    /// 本会话当前模型窗口（token）；未知时 `None`。
-    fn current_model_context_window(&self) -> Option<u64> {
-        self.current_model()
-            .and_then(|model| model.context_window)
-            .filter(|window| *window > 0)
-    }
-
-    /// 按当前模型窗口与已触达路径生成技能索引段。
-    ///
-    /// 返回 `None` 表示没有可用定义（调用方保持 `sources.skills` 的默认路径）。
-    pub(super) fn skill_prompt_section(&self, reader: SkillReader) -> Option<String> {
-        let definitions = lock(&self.skill_definitions).clone();
-        if definitions.is_empty() {
-            return None;
-        }
-        let budget = skill_index_budget_chars(self.current_model_context_window());
-        let touched: Vec<PathBuf> = lock(&self.touched_paths).iter().cloned().collect();
-        Some(format_skill_definitions_for_prompt_with_cwd(
-            &definitions,
-            reader,
-            budget,
-            &touched,
-            Some(Path::new(&self.cwd)),
-        ))
-    }
-
     /// 会话结束/重置：撤销所有技能激活。
     pub(super) fn end_skill_session(&self) {
         if let Some(tool) = lock(&self.skill_tool).as_ref() {

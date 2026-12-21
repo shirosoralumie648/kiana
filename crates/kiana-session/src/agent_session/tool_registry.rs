@@ -153,7 +153,7 @@ impl Core {
         {
             let skill_tool = self.ensure_skill_tool();
             all_custom_tools.push(RegisteredTool {
-                definition: create_skill_tool_definition(skill_tool),
+                definition: self.scoped_skill_tool(skill_tool),
                 source_info: create_synthetic_source_info(
                     &format!("{BUILTIN_PATH_PREFIX}{SKILL_TOOL_NAME}"),
                     kiana_core::source_info::SyntheticSourceInfoOptions {

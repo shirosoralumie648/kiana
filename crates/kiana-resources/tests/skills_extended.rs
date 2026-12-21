@@ -570,3 +570,147 @@ fn skill_allow_rules_respect_host_checks_and_work_without_prompting() {
     assert!(active.allows(&engine, &compound, now).is_none());
     assert!(evaluate_with_activations(&engine, &active, &compound, now).is_deny());
 }
+
+#[test]
+fn omitted_index_finds_budget_drops_without_changing_original_prompt() {
+    use kiana_resources::skills::retrieval::build_skill_index;
+    for n in [8, 30, 80] {
+        let mut entries: Vec<_> = (0..n)
+            .map(|i| {
+                definition(
+                    &format!("other-{i}"),
+                    "General container review and service checklist.",
+                    SkillMetadata::default(),
+                )
+            })
+            .collect();
+        entries.push(definition(
+            "kubernetes-audit",
+            "Kubernetes cluster security audit",
+            SkillMetadata::default(),
+        ));
+        for _ in 0..entries.len() {
+            let index = build_skill_index(&entries, SkillReader::Read, 700, &[], None, |_| true);
+            let original =
+                format_skill_definitions_for_prompt(&entries, SkillReader::Read, 700, &[]);
+            assert_eq!(index.prompt, original);
+            let found = index.search(&entries, "kubernetes security audit", &[], None, |_| true);
+            if !original.contains("<name>kubernetes-audit</name>") {
+                assert!(found.iter().any(|item| item.name == "kubernetes-audit"));
+            } else {
+                assert!(!found.iter().any(|item| item.name == "kubernetes-audit"));
+            }
+            assert!(
+                index
+                    .search(&entries, "volcanic seismology", &[], None, |_| true)
+                    .is_empty()
+            );
+            assert_eq!(
+                found,
+                index.search(&entries, "kubernetes security audit", &[], None, |_| true)
+            );
+            assert!(found.len() <= 3);
+            entries.rotate_left(1);
+        }
+    }
+}
+
+#[test]
+fn omitted_search_rechecks_visibility_paths_permissions_and_ambiguous_identity() {
+    use kiana_resources::skills::retrieval::build_skill_index;
+    let mut path_skill = definition(
+        "database",
+        "数据库迁移和备份",
+        SkillMetadata {
+            paths: vec!["src/**/*.rs".into()],
+            ..SkillMetadata::default()
+        },
+    );
+    let mut hidden = definition("hidden", "数据库迁移隐藏", SkillMetadata::default());
+    hidden.metadata.disable_model_invocation = true;
+    let mut hidden_skill = definition("hidden-legacy", "数据库迁移隐藏", SkillMetadata::default());
+    hidden_skill.skill.disable_model_invocation = true;
+    let mut bundled = definition("core-skill", "内置数据库迁移说明", SkillMetadata::default());
+    bundled.skill.source_info.source = "builtin".into();
+    let mut entries = vec![path_skill.clone(), hidden, hidden_skill, bundled];
+    let touched = [PathBuf::from("src/main.rs")];
+    let index = build_skill_index(&entries, SkillReader::Read, 1, &touched, None, |_| true);
+    assert_eq!(index.omitted_count(), 1);
+    assert!(index.prompt.contains("<name>core-skill</name>"));
+    let matches = index.search(&entries, "数据库迁移", &touched, None, |_| true);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].name, "database");
+    assert!(!matches[0].description.contains("body of"));
+    assert!(
+        index
+            .search(&entries, "数据库迁移", &[], None, |_| true)
+            .is_empty()
+    );
+    assert!(
+        index
+            .search(&entries, "数据库迁移", &touched, None, |_| false)
+            .is_empty()
+    );
+    let denied_at_build =
+        build_skill_index(&entries, SkillReader::Read, 1, &touched, None, |_| false);
+    assert_eq!(denied_at_build.omitted_count(), 0);
+    assert!(denied_at_build.prompt.is_empty());
+    entries[0].skill.file_path.push_str(".moved");
+    assert!(
+        index
+            .search(&entries, "数据库迁移", &touched, None, |_| true)
+            .is_empty()
+    );
+    entries[0] = path_skill.clone();
+    path_skill.metadata.disable_model_invocation = true;
+    entries[0] = path_skill.clone();
+    assert!(
+        index
+            .search(&entries, "数据库迁移", &touched, None, |_| true)
+            .is_empty()
+    );
+    path_skill.metadata.disable_model_invocation = false;
+    entries[0] = path_skill.clone();
+    entries.push(path_skill);
+    assert!(
+        index
+            .search(&entries, "数据库迁移", &touched, None, |_| true)
+            .is_empty()
+    );
+}
+
+#[test]
+fn omitted_lookup_limits_and_ranks_chinese_and_english_matches() {
+    use kiana_resources::skills::retrieval::build_skill_index;
+    let mut entries: Vec<_> = (0..10)
+        .map(|i| {
+            definition(
+                &format!("database-{i}"),
+                "数据库连接检查 database connection",
+                SkillMetadata::default(),
+            )
+        })
+        .collect();
+    entries.push(definition(
+        "database-migration",
+        "数据库迁移方案 migration playbook",
+        SkillMetadata::default(),
+    ));
+    let index = build_skill_index(&entries, SkillReader::Read, 1, &[], None, |_| true);
+    let chinese = index.search(&entries, "数据库迁移", &[], None, |_| true);
+    assert_eq!(chinese[0].name, "database-migration");
+    assert_eq!(chinese.len(), 3);
+    let english = index.search(&entries, "migration", &[], None, |_| true);
+    assert_eq!(english.len(), 1);
+    assert_eq!(english[0].name, "database-migration");
+    assert!(
+        index
+            .search(&entries, "the and please", &[], None, |_| true)
+            .is_empty()
+    );
+    assert!(
+        index
+            .search(&entries, "火山地震", &[], None, |_| true)
+            .is_empty()
+    );
+}
