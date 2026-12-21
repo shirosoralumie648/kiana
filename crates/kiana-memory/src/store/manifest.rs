@@ -19,6 +19,27 @@ impl MemoryStore {
         self.with_read_lock(|_| self.scan_manifest_locked(now))
     }
 
+    /// Bind the header scan to the index revision before any provider call.
+    /// No read lock is held across inference.
+    pub(crate) fn scan_for_extraction(&self) -> MemoryResult<(u64, Manifest, Vec<String>)> {
+        self.with_read_lock(|_| {
+            let revision = self
+                .read_index_optional(false)?
+                .map_or(0, |index| index.revision);
+            // Match the id exclusions used by the write lock. Never expose
+            // tombstones or topic bodies to either model call.
+            let retired = super::read_tombstones(&self.paths.tombstone_path)?
+                .into_iter()
+                .map(|t| t.entry_id)
+                .collect();
+            Ok((
+                revision,
+                self.scan_manifest_locked(SystemTime::now())?,
+                retired,
+            ))
+        })
+    }
+
     fn scan_manifest_locked(&self, now: SystemTime) -> MemoryResult<Manifest> {
         let mut files = Vec::new();
         collect_markdown_files(&self.paths.root, &mut files)?;

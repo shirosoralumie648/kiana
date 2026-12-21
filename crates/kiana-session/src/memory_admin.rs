@@ -1,10 +1,15 @@
 //! 持久记忆管理及 TUI、CLI 共用的文本输出。
+mod display;
+pub mod literal_search;
+mod topics;
 
-use std::fmt::{self, Write as _};
+pub use display::{format_audit, format_list, format_rebuild, format_show, format_status};
+use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use topics::{parse_topic, read_topic, read_topics};
 
 pub use kiana_memory::{AuditRecord, MemoryScope};
 use kiana_memory::{
@@ -21,6 +26,7 @@ const SCOPES: [MemoryScope; 2] = [MemoryScope::Project, MemoryScope::User];
 pub struct ExtractionSummaryView {
     pub status: String,
     pub entries_written: usize,
+    pub unmerged_updates: usize,
     pub watermark_ms: u64,
     pub errors: Vec<String>,
 }
@@ -39,6 +45,7 @@ impl From<ExtractionOutcome> for ExtractionSummaryView {
         Self {
             status: status.into(),
             entries_written: outcome.entries_written,
+            unmerged_updates: outcome.unmerged_updates,
             watermark_ms: outcome.watermark_ms,
             errors: outcome.errors,
         }
@@ -556,87 +563,6 @@ fn read_revision(paths: &ScopePaths) -> Result<u64, MemoryAdminError> {
         })
 }
 
-fn read_topics(paths: &ScopePaths) -> Result<Vec<(PathBuf, MemoryEntry)>, MemoryAdminError> {
-    let dir = &paths.topics_dir;
-    let files = match fs::read_dir(dir) {
-        Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(MemoryAdminError::io(dir, error)),
-    };
-    let mut entries = Vec::new();
-    for file in files {
-        let file = file.map_err(|error| MemoryAdminError::io(dir, error))?;
-        let path = file.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
-            continue;
-        }
-        let Some(id) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|id| is_valid_id(id))
-        else {
-            continue;
-        };
-        if !file
-            .file_type()
-            .map_err(|error| MemoryAdminError::io(&path, error))?
-            .is_file()
-        {
-            continue;
-        }
-        let bytes = match read_topic(&path, paths.scope, id) {
-            Ok(bytes) => bytes,
-            Err(MemoryAdminError::NotFound { .. }) => continue,
-            Err(error) => return Err(error),
-        };
-        let entry = parse_topic(&path, id, &bytes)?;
-        entries.push((path, entry));
-    }
-    entries.sort_by(|(_, left), (_, right)| left.id.cmp(&right.id));
-    Ok(entries)
-}
-
-fn read_topic(path: &Path, scope: MemoryScope, id: &str) -> Result<Vec<u8>, MemoryAdminError> {
-    let map_error = |error: io::Error| match error.kind() {
-        io::ErrorKind::NotFound => MemoryAdminError::NotFound {
-            scope,
-            id: id.into(),
-        },
-        _ => MemoryAdminError::io(path, error),
-    };
-    if !fs::symlink_metadata(path).map_err(map_error)?.is_file() {
-        return Err(MemoryAdminError::Io(format!(
-            "memory entry is not a regular file at {}",
-            path.display()
-        )));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path).map_err(map_error)?;
-    if !file.metadata().map_err(map_error)?.is_file() {
-        return Err(MemoryAdminError::Io(format!(
-            "memory entry is not a regular file at {}",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(map_error)?;
-    Ok(bytes)
-}
-
-fn parse_topic(path: &Path, id: &str, bytes: &[u8]) -> Result<MemoryEntry, MemoryAdminError> {
-    let entry = MemoryEntry::from_file_bytes(bytes).map_err(|_| corrupt(path))?;
-    if entry.id != id {
-        return Err(corrupt(path));
-    }
-    Ok(entry)
-}
-
 fn corrupt(path: &Path) -> MemoryAdminError {
     let mut backup = path.as_os_str().to_owned();
     backup.push(".bak");
@@ -686,151 +612,4 @@ fn scope_label(scope: MemoryScope) -> &'static str {
         MemoryScope::Project => "Project",
         MemoryScope::User => "User",
     }
-}
-
-fn on_off(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
-}
-
-/// 格式化记忆配置和 scope 状态。
-pub fn format_status(status: &MemoryStatus) -> String {
-    let mut lines = if status.enabled {
-        vec![format!(
-            "Memory: enabled (autoExtract: {})",
-            on_off(status.auto_extract)
-        )]
-    } else {
-        vec![
-            "Memory: disabled".into(),
-            "Enable it with \"memory\": { \"enabled\": true } in settings, or set KIANA_MEMORY=1."
-                .into(),
-        ]
-    };
-    let writes = &status.writes;
-    let mut sources = Vec::new();
-    if writes.auto_approve_extraction {
-        sources.push("extraction");
-    }
-    if writes.auto_approve_tool {
-        sources.push("tool");
-    }
-    lines.push(format!(
-        "Writes: requireApproval={}, rememberApproval={}, autoApproveSources={}",
-        on_off(writes.require_approval),
-        on_off(writes.remember_approval),
-        if sources.is_empty() {
-            "none".into()
-        } else {
-            sources.join(",")
-        },
-    ));
-    for scope in &status.scopes {
-        let state = match scope.revision {
-            Some(revision) => format!("revision {revision}, {} entries", scope.entries),
-            None => "not initialized".into(),
-        };
-        lines.push(format!(
-            "{} scope: {} ({state})",
-            scope_label(scope.scope),
-            scope.root.display()
-        ));
-    }
-    if !status.diagnostics.is_empty() {
-        lines.push(format!("Warnings ({}):", status.diagnostics.len()));
-        lines.extend(
-            status
-                .diagnostics
-                .iter()
-                .map(|diagnostic| format!("  - {diagnostic}")),
-        );
-    }
-    lines.join("\n")
-}
-
-/// 格式化按 scope 分组的条目清单。
-pub fn format_list(scopes: &[MemoryScopeList]) -> String {
-    let mut lines = Vec::new();
-    for scope in scopes {
-        let label = scope_label(scope.scope);
-        match scope.revision {
-            None => lines.push(format!(
-                "{label} memory is not initialized ({}).",
-                scope.root.display()
-            )),
-            Some(_) if scope.entries.is_empty() => {
-                lines.push(format!("{label} memory: no entries."))
-            }
-            Some(revision) => {
-                lines.push(format!("{label} memory (revision {revision}):"));
-                lines.extend(scope.entries.iter().map(|entry| {
-                    format!(
-                        "  {}  {}  {}  ({} chars)",
-                        entry.id, entry.mtype, entry.name, entry.bytes
-                    )
-                }));
-            }
-        }
-    }
-    lines.join("\n")
-}
-
-/// 格式化条目详情，保留正文原文。
-pub fn format_show(entry: &MemoryEntryView) -> String {
-    format!(
-        "id: {}\nname: {}\ndescription: {}\ntype: {}\nrevision: {}\npath: {}\n\n---\n\n{}",
-        entry.id,
-        entry.name,
-        entry.description,
-        entry.mtype,
-        entry.revision,
-        entry.path.display(),
-        entry.body
-    )
-}
-
-/// 格式化审计记录。
-pub fn format_audit(view: &MemoryAuditView, limit: usize) -> String {
-    let count = limit.min(view.records.len());
-    let mut text = format!(
-        "Audit ({}, last {count} of {}):",
-        view.scope.as_str(),
-        view.total
-    );
-    for record in &view.records[view.records.len() - count..] {
-        let revision = record
-            .revision
-            .map_or_else(|| "-".into(), |revision| revision.to_string());
-        let _ = write!(
-            text,
-            "\nts_ms={} source={} op={} outcome={} entry={} revision={revision}",
-            record.ts_ms,
-            record.source,
-            record.op,
-            record.outcome,
-            record.entry.as_deref().unwrap_or("-"),
-        );
-    }
-    text
-}
-
-/// 格式化重建结果和可选备份路径。
-pub fn format_rebuild(view: &MemoryRebuildView) -> String {
-    let mut text = if view.changed {
-        format!(
-            "Rebuilt {} memory index: {} entries, revision {}.",
-            view.scope.as_str(),
-            view.entries,
-            view.revision
-        )
-    } else {
-        format!(
-            "{} memory index is up to date (revision {}).",
-            scope_label(view.scope),
-            view.revision
-        )
-    };
-    if let Some(backup) = &view.backup {
-        let _ = write!(text, "\nBacked up previous index to {}.", backup.display());
-    }
-    text
 }

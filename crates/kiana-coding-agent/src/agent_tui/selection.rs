@@ -106,6 +106,10 @@ impl Ui {
         self.sessions.cancel();
         self.sessions.renaming = None;
         self.sessions.navigated = false;
+        if self.picker == Some(Picker::Panel(Panel::Memory)) {
+            self.review = Default::default();
+            self.query = Editor::default();
+        }
         self.account = Default::default();
         self.picker = None;
         self.files = Default::default();
@@ -116,7 +120,7 @@ impl Ui {
     pub(super) fn choices(&self) -> std::borrow::Cow<'_, [Choice]> {
         if self.query.text.trim().is_empty()
             || self.sessions.renaming.is_some()
-            || self.picker == Some(Picker::Panel(Panel::Key))
+            || matches!(self.picker, Some(Picker::Panel(Panel::Key | Panel::Memory)))
             || self.picker == Some(Picker::Resources) && self.manager.form()
         {
             std::borrow::Cow::Borrowed(&self.picker_rows)
@@ -194,6 +198,9 @@ impl Ui {
             || matches!(kind, Picker::Skills | Picker::Resources) && self.resource_key(kind, key)?
         {
             return Ok(());
+        }
+        if kind == Picker::Panel(Panel::Memory) {
+            return self.memory_review_key(key);
         }
         if kind == Picker::Panel(Panel::Settings) {
             return self.preferences_key(key).await;

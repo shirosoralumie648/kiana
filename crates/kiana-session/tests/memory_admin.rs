@@ -440,6 +440,7 @@ fn standalone_status_converts_extraction_outcome() {
         sessions_seen: 4,
         sessions_processed: 1,
         entries_written: 2,
+        unmerged_updates: 1,
         bytes_written: 120,
         skipped: Vec::new(),
         errors: vec!["provider failed".into()],
@@ -451,7 +452,10 @@ fn standalone_status_converts_extraction_outcome() {
         temp.path().to_str().unwrap(),
         Some(extraction),
     );
-    let summary = admin.status().unwrap().last_extraction.unwrap();
+    let status = admin.status().unwrap();
+    assert!(kiana_session::memory_admin::format_status(&status).contains("有 1 项记忆更新未合并"));
+    let summary = status.last_extraction.unwrap();
+    assert_eq!(summary.unmerged_updates, 1);
     assert_eq!(summary.status, "failed");
     assert_eq!(summary.entries_written, 2);
     assert_eq!(summary.watermark_ms, 40);

@@ -285,6 +285,7 @@ impl Ui {
         if let Some(picker) = self.picker {
             let keys = match picker {
                 _ if w < 21 => "Enter  Esc",
+                Picker::Panel(super::Panel::Memory) => self.review.hint(),
                 Picker::Resources if self.manager.form() => "Enter 下一步   Esc 取消",
                 Picker::Resources => "↑↓ 选择   Enter 确认   Esc 返回",
                 Picker::Skills => "Ctrl+T 开关   Ctrl+O 位置   Enter 选择   Esc 返回",
@@ -327,6 +328,9 @@ impl Ui {
     fn compose(&self, w: usize, rows: usize) -> menu::Composer {
         let t = self.theme;
         let (editor, prompt, placeholder) = match self.picker {
+            Some(Picker::Panel(super::Panel::Memory)) => {
+                (&self.query, "›", self.review.placeholder())
+            }
             Some(Picker::Panel(super::Panel::Key)) => (&self.query, "›", "粘贴密钥，Enter 保存"),
             Some(Picker::Resources) if self.manager.form() => {
                 (&self.query, "›", self.manager.title())
@@ -511,8 +515,13 @@ impl Ui {
                     w,
                     rows.saturating_sub(lines.len() + input.lines.len() + before.len() + 2)
                         .min(
-                            if matches!(picker, Picker::Files | Picker::Resources | Picker::Skills)
-                            {
+                            if matches!(
+                                picker,
+                                Picker::Files
+                                    | Picker::Resources
+                                    | Picker::Skills
+                                    | Picker::Panel(super::Panel::Memory)
+                            ) {
                                 30
                             } else {
                                 9

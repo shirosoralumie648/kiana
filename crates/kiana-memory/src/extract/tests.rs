@@ -204,7 +204,7 @@ fn same_batch_source_key_collision_targets_the_new_unique_id() {
         synopsis: String::new(),
         carried_forward: 0,
     };
-    let (batch, _) = build_batch(&existing, &plan);
+    let (batch, _) = build_batch(&existing, &plan, &[]);
     assert!(matches!(batch.operations[0], WriteOperation::Add(_)));
     match &batch.operations[1] {
         WriteOperation::Replace { id, .. } => assert_eq!(

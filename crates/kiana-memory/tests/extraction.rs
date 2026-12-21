@@ -482,6 +482,8 @@ async fn crashed_consolidation_is_retried_after_stale_lease_without_duplicates()
     }
     store.release("recover").unwrap();
 
+    // 已写入的条目必须连修订都保持不变，不能把重放当成第二次写入。
+    let before_retry = fixture.service.store().list_entries().unwrap();
     // 重跑：source_key 已存在，不重复写；watermark 前进。
     let mut retry = ExtractionJob::new(
         &fixture.service,
@@ -495,7 +497,11 @@ async fn crashed_consolidation_is_retried_after_stale_lease_without_duplicates()
     let outcome = retry.run_at(1_000_000 + 20_000).await.unwrap();
     assert_eq!(outcome.status, ExtractionStatus::Extracted);
     assert_eq!(outcome.sessions_processed, 1);
-    assert_eq!(outcome.entries_written, 1);
+    assert_eq!(outcome.entries_written, 0);
+    assert_eq!(
+        fixture.service.store().list_entries().unwrap(),
+        before_retry
+    );
     assert_eq!(fixture.service.store().list_entries().unwrap().len(), 1);
     let state = state_store(&fixture).load().unwrap();
     assert_eq!(state.watermark_ms, 500_000);
@@ -861,3 +867,6 @@ async fn load_failure_after_claim_releases_the_lease() {
     assert!(job.run_at(1_000_000).await.is_err());
     assert_eq!(store.released.load(Ordering::SeqCst), 1);
 }
+
+#[path = "extraction/amendments.rs"]
+mod amendments;

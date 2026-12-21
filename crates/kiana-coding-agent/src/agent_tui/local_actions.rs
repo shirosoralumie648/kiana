@@ -197,6 +197,13 @@ impl Ui {
 
     pub(super) async fn memory_command(&mut self, args: &str, dream: bool) -> Result<(), String> {
         self.idle()?;
+        if !dream && matches!(args.trim(), "" | "check") {
+            self.start_memory_review();
+            return Ok(());
+        }
+        if !dream && args.split_whitespace().next() == Some("check") {
+            return Err("请只输入 /memory check，在选好范围后输入查找文字。".into());
+        }
         let output = if dream {
             if !args.is_empty() {
                 return Err("用 /dream 整理已启用的持久记忆。".into());

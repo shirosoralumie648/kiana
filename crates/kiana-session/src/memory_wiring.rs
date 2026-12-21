@@ -336,8 +336,10 @@ impl Phase1Extractor for ProviderPhase1Extractor {
                       \"description\":\"one line\",\"type\":\"user|feedback|project|reference\",\
                       \"body\":\"durable fact, feedback must include Why: and How to apply:\"}],\
                       \"synopsis\":\"one paragraph session summary\"}. \
+                      For additions and withdrawals preserve the user's exact fact and intent. \
                       Only include information worth remembering across sessions. \
-                      Never include secrets.";
+                      For changes to a prior preference, keep the user's literal addition or withdrawal \
+                      and the topic name. Never include secrets.";
         let user = format!("Session {}:\n{body}", transcript.session_id);
         let response = self
             .bridge
@@ -374,123 +376,7 @@ struct ProviderPhase2Consolidator {
     bridge: Arc<dyn MemoryModelBridge>,
 }
 
-#[derive(serde::Deserialize)]
-struct ConsolidationOperationJson {
-    action: String,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(rename = "type", default)]
-    mtype: Option<String>,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    source_key: Option<String>,
-    #[serde(default)]
-    derived_from: Vec<String>,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct ConsolidationJson {
-    #[serde(default)]
-    operations: Vec<ConsolidationOperationJson>,
-    #[serde(default)]
-    synopsis: String,
-    #[serde(default)]
-    carried_forward: usize,
-}
-
-#[async_trait]
-impl Phase2Consolidator for ProviderPhase2Consolidator {
-    async fn consolidate(
-        &self,
-        existing: &[ManifestEntry],
-        draft: &ExtractionDraft,
-    ) -> MemoryResult<ConsolidationPlan> {
-        let mut existing_lines = String::new();
-        for entry in existing {
-            existing_lines.push_str(&format!(
-                "- id: {} | name: {} | type: {} | {}\n",
-                entry.id,
-                entry.name,
-                entry.mtype.map(MemoryType::as_str).unwrap_or("unknown"),
-                entry.description
-            ));
-        }
-        let mut draft_lines = String::new();
-        for memory in &draft.memories {
-            draft_lines.push_str(&format!(
-                "- name: {} | type: {} | {}\n  {}\n",
-                memory.name,
-                memory.mtype.as_str(),
-                memory.description,
-                memory.body
-            ));
-        }
-        let system = "Consolidate extracted memories into the existing memory index. \
-                      Return ONLY JSON: {\"operations\":[{\"action\":\"upsert\",\"name\":...,\
-                      \"description\":...,\"type\":...,\"body\":...,\"source_key\":...}],\
-                      \"synopsis\":\"merged summary\"}. Use \
-                      {\"action\":\"remove\",\"id\":\"<existing id>\",\"reason\":\"<why>\"} \
-                      for completed/stale entries. Carry forward existing entries unless removed. \
-                      Keep each memory durable and non-secret.";
-        let user = format!(
-            "Existing entries:\n{existing_lines}\nSession synopsis:\n{}\nNew memories:\n{draft_lines}",
-            draft.synopsis
-        );
-        let response = self
-            .bridge
-            .complete(system, &user, 2_000)
-            .await
-            .map_err(MemoryError::Provider)?;
-        let payload: ConsolidationJson = serde_json::from_value(
-            parse_json_payload(&response)
-                .ok_or_else(|| MemoryError::Provider("phase 2 returned invalid JSON".into()))?,
-        )
-        .map_err(|error| MemoryError::Provider(format!("phase 2 JSON shape: {error}")))?;
-        let mut operations = Vec::new();
-        for operation in payload.operations {
-            match operation.action.to_ascii_lowercase().as_str() {
-                "upsert" | "add" | "replace" => {
-                    let name = operation.name.unwrap_or_default();
-                    let body = operation.body.unwrap_or_default();
-                    if name.trim().is_empty() || body.trim().is_empty() {
-                        continue;
-                    }
-                    operations.push(ConsolidationOperation::Upsert(MemoryEntryDraft {
-                        name,
-                        description: operation.description.unwrap_or_default(),
-                        mtype: memory_type_from_str(operation.mtype.as_deref()),
-                        body,
-                        derived_from: operation.derived_from,
-                        source_key: operation.source_key,
-                    }));
-                }
-                "remove" | "delete" => {
-                    if let Some(id) = operation.id {
-                        operations.push(ConsolidationOperation::Remove {
-                            id,
-                            reason: operation
-                                .reason
-                                .unwrap_or_else(|| "consolidated as completed".to_string()),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(ConsolidationPlan {
-            operations,
-            synopsis: payload.synopsis,
-            carried_forward: payload.carried_forward,
-        })
-    }
-}
+mod consolidation;
 
 // ---------------------------------------------------------------------------
 // persisted session source
@@ -1189,8 +1075,28 @@ impl SessionMemory {
         reason: &str,
         source: WriteSource,
     ) -> MemoryResult<ForgetReport> {
+        self.forget_reviewed(scope, id, reason, source, None)
+    }
+
+    /// Refresh only the scope the user selected. The local inspection flow
+    /// supplies the digest from the search result through the approval screen.
+    pub(crate) fn forget_reviewed(
+        &self,
+        scope: MemoryScope,
+        id: &str,
+        reason: &str,
+        source: WriteSource,
+        digest: Option<&str>,
+    ) -> MemoryResult<ForgetReport> {
         let scope = self.scope(scope)?;
-        let report = scope.service.forget(id, reason, now_millis(), source)?;
+        let report = match digest {
+            Some(digest) => {
+                scope
+                    .service
+                    .forget_if_unchanged(id, digest, reason, now_millis(), source)?
+            }
+            None => scope.service.forget(id, reason, now_millis(), source)?,
+        };
         self.reset_recall();
         // The write has committed. A transient refresh error must not report
         // failure of the already completed deletion.
@@ -1242,6 +1148,7 @@ impl SessionMemory {
                             sessions_seen: 0,
                             sessions_processed: 0,
                             entries_written: 0,
+                            unmerged_updates: 0,
                             bytes_written: 0,
                             skipped: Vec::new(),
                             errors: vec![error.to_string()],
@@ -1276,6 +1183,7 @@ impl SessionMemory {
                 sessions_seen: 0,
                 sessions_processed: 0,
                 entries_written: 0,
+                unmerged_updates: 0,
                 bytes_written: 0,
                 skipped: Vec::new(),
                 errors: Vec::new(),
@@ -1665,16 +1573,7 @@ impl MemoryToolExecute {
                 self.approve_if_needed(&request, authorization, &ctx)
                     .await?;
                 let report = self.memory.forget(scope, &id, reason, source)?;
-                Ok(format!(
-                    "Forgot {} entr{} (revision {}).",
-                    report.removed.len(),
-                    if report.removed.len() == 1 {
-                        "y"
-                    } else {
-                        "ies"
-                    },
-                    report.revision
-                ))
+                Ok(format_forget(scope, &report))
             }
             "batch" => {
                 let operations = params
@@ -1875,6 +1774,16 @@ impl MemoryToolExecute {
             ))),
         }
     }
+}
+
+fn format_forget(scope: MemoryScope, report: &ForgetReport) -> String {
+    let n = report.removed.len();
+    let unit = if n == 1 { "entry" } else { "entries" };
+    format!(
+        "Forgot {n} {unit} in {} memory, including derived entries (revision {}). Other scopes were not checked.",
+        scope.as_str(),
+        report.revision
+    )
 }
 
 fn format_report(report: &WriteReport) -> String {

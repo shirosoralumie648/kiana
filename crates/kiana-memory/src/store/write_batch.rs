@@ -20,7 +20,7 @@ use crate::error::{MemoryError, MemoryResult, io_error};
 use crate::index::render_index;
 use crate::recall::{capture_references, refresh_references, verify_entry_anchors};
 use crate::redact::{RedactionSummary, redact_secrets};
-use crate::service::now_millis;
+use crate::service::{WriteSource, now_millis};
 
 use super::forget::{tombstone_bytes, tombstone_record};
 use super::persistence::sync_parent;
@@ -33,16 +33,17 @@ impl MemoryStore {
     /// 应用一批写入。
     #[cfg(test)]
     pub(crate) fn apply_batch(&self, batch: &WriteBatch) -> MemoryResult<WriteReport> {
-        self.apply_batch_with_metadata(batch, &BTreeMap::new(), |_| Ok(()))
+        self.apply_batch_with_metadata(batch, &BTreeMap::new(), WriteSource::Test, |_| Ok(()))
     }
 
     pub(crate) fn apply_batch_with_metadata(
         &self,
         batch: &WriteBatch,
         metadata: &BTreeMap<usize, EntryMetadataChange>,
+        source: WriteSource,
         audit: impl FnOnce(&WriteReport) -> MemoryResult<()>,
     ) -> MemoryResult<WriteReport> {
-        self.apply_batch_inner(batch, metadata, atomic_write, audit)
+        self.apply_batch_inner(batch, metadata, source, atomic_write, audit)
     }
 
     #[cfg(test)]
@@ -51,22 +52,16 @@ impl MemoryStore {
         batch: &WriteBatch,
         write_index: impl FnOnce(&Path, &[u8]) -> MemoryResult<()>,
     ) -> MemoryResult<WriteReport> {
-        self.apply_batch_inner(batch, &BTreeMap::new(), write_index, |_| Ok(()))
+        self.apply_batch_inner(
+            batch,
+            &BTreeMap::new(),
+            WriteSource::Test,
+            write_index,
+            |_| Ok(()),
+        )
     }
 
-    fn apply_batch_inner(
-        &self,
-        batch: &WriteBatch,
-        metadata: &BTreeMap<usize, EntryMetadataChange>,
-        write_index: impl FnOnce(&Path, &[u8]) -> MemoryResult<()>,
-        audit: impl FnOnce(&WriteReport) -> MemoryResult<()>,
-    ) -> MemoryResult<WriteReport> {
-        if batch.is_empty() {
-            return Err(MemoryError::InvalidArgument(
-                "write batch contains no operations".into(),
-            ));
-        }
-        let _lock = self.lock()?;
+    fn verified_revision(&self, batch: &WriteBatch) -> MemoryResult<u64> {
         let parsed = self.read_index_for_write()?;
         let current_revision = parsed.as_ref().map(|parsed| parsed.revision).unwrap_or(0);
         if let Some(expected) = batch.expected_revision
@@ -77,13 +72,34 @@ impl MemoryStore {
                 actual: current_revision,
             });
         }
+        Ok(current_revision)
+    }
 
+    fn apply_batch_inner(
+        &self,
+        batch: &WriteBatch,
+        metadata: &BTreeMap<usize, EntryMetadataChange>,
+        source: WriteSource,
+        write_index: impl FnOnce(&Path, &[u8]) -> MemoryResult<()>,
+        audit: impl FnOnce(&WriteReport) -> MemoryResult<()>,
+    ) -> MemoryResult<WriteReport> {
+        if batch.is_empty() {
+            return Err(MemoryError::InvalidArgument(
+                "write batch contains no operations".into(),
+            ));
+        }
+        let _lock = self.lock()?;
+        let current_revision = self.verified_revision(batch)?;
         let mut loaded = self.load_entries_locked()?;
         let by_id: BTreeMap<String, MemoryEntry> = loaded
             .entries
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
             .collect();
+        // A provisional id may differ from the prediction if a file was
+        // inserted outside the store. Extraction must never overwrite an
+        // existing entry with an unpinned replacement, even in that race.
+        let invalidate_summary = extraction_guard(source, batch, &by_id)?;
         let names: HashSet<String> = by_id.values().map(|entry| entry.name.clone()).collect();
         let applied = Vec::with_capacity(batch.operations.len());
         let retired_ids = read_tombstones(&self.paths.tombstone_path)?
@@ -136,8 +152,10 @@ impl MemoryStore {
                 )
             })
             .collect();
-        if !tombstones.is_empty() {
+        if !tombstones.is_empty() || invalidate_summary {
             changes.insert(self.paths.summary_path.clone(), None);
+        }
+        if !tombstones.is_empty() {
             changes.insert(path.clone(), Some(tombstone_bytes(path, &tombstones)?));
         }
 
@@ -170,6 +188,29 @@ impl MemoryStore {
             audit,
         )
     }
+}
+
+/// Invalidate the previous synopsis in the same transaction as a correction.
+/// Otherwise the next recall could repeat a withdrawn fact from that synopsis.
+fn extraction_guard(
+    source: WriteSource,
+    batch: &WriteBatch,
+    existing: &BTreeMap<String, MemoryEntry>,
+) -> MemoryResult<bool> {
+    if source != WriteSource::Extraction {
+        return Ok(false);
+    }
+    let mut amended = false;
+    for op in &batch.operations {
+        match op {
+            WriteOperation::Replace { id, .. } if existing.contains_key(id) => {
+                return Err(MemoryError::PinnedEntryChanged { entry: id.clone() });
+            }
+            WriteOperation::ReplaceIfUnchanged { .. } => amended = true,
+            _ => {}
+        }
+    }
+    Ok(amended)
 }
 
 struct BatchChanges {

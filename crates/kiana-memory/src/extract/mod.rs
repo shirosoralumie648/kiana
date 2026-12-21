@@ -41,6 +41,7 @@ use crate::lock::FileLock;
 use crate::service::MemoryService;
 use crate::store::ManifestEntry;
 
+mod amendments;
 mod batch;
 mod job;
 mod planning;
@@ -132,9 +133,21 @@ pub struct ExtractionDraft {
 /// Phase 2 操作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsolidationOperation {
-    /// 新增或更新（同名条目存在时由 pipeline 转成 replace）。
+    /// Create a topic. A legacy upsert cannot overwrite an existing topic.
     Upsert(MemoryEntryDraft),
-    /// 删除（例如「完成项移动」）。
+    /// Literal changes proposed by the extractor. Only the host can construct
+    /// the replacement from the matching, versioned local body.
+    Amend {
+        /// Target topic title.
+        name: String,
+        /// Stable source match, when the extractor knows it.
+        source_key: Option<String>,
+        /// Independent, explicitly supplied facts.
+        add: Vec<String>,
+        /// Exact prior clauses explicitly withdrawn by the user.
+        revoke: Vec<String>,
+    },
+    /// 仅在用户明确要求撤销整项时删除。
     Remove {
         /// 目标 id。
         id: String,
@@ -169,8 +182,8 @@ pub trait Phase1Extractor: Send + Sync {
 ///
 /// - **carry-forward**：没有出现在 plan 里的现有条目原样保留；pipeline 不会因为一次
 ///   整合而清空旧条目（只执行显式 [`ConsolidationOperation::Remove`]）。
-/// - **新对话优先**：同一主题/名称的新 draft 通过 `Upsert` 覆盖旧条目（pipeline 把同名
-///   Upsert 转成 `replace`），旧条目的 `derived_from` 由 consolidator 决定是否保留。
+/// - **局部修订**：已有主题的补充和撤销用 `Amend`。宿主核对用户原话和目标版本，
+///   保留未变约束及派生来源。旧版整篇 `Upsert` 不覆盖已有条目。
 /// - **完成项移动**：已完成/过期的项目记忆用 `Remove { reason }` 移出索引，摘要里记录
 ///   完成状态；不要靠改写正文让它“看起来消失”。
 // `async_trait` 展开的 Future 方法自带 `#[must_use]`，clippy 看不到宏内属性。
@@ -458,6 +471,8 @@ pub struct ExtractionOutcome {
     pub sessions_processed: usize,
     /// 写入的条目数。
     pub entries_written: usize,
+    /// 未能安全合并的更新数量。含资料不足或版本已变的更新。
+    pub unmerged_updates: usize,
     /// 写入字节。
     pub bytes_written: u64,
     /// 跳过记录。

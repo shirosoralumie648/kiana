@@ -275,17 +275,17 @@ impl MemoryService {
             return Err(denied);
         }
 
-        let result = self
-            .store
-            .apply_batch_with_metadata(&redacted_batch, metadata, |report| {
-                self.audit_applied(
-                    report,
-                    source,
-                    report
-                        .redactions
-                        .saturating_add(redaction_summary.replacements),
-                )
-            });
+        let result =
+            self.store
+                .apply_batch_with_metadata(&redacted_batch, metadata, source, |report| {
+                    self.audit_applied(
+                        report,
+                        source,
+                        report
+                            .redactions
+                            .saturating_add(redaction_summary.replacements),
+                    )
+                });
         match result {
             Ok(mut report) => {
                 redaction_summary.merge(report.redaction_summary);

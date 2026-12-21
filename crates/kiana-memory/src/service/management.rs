@@ -292,6 +292,20 @@ impl MemoryService {
         self.management_state().receipts.drain(..).collect()
     }
 
+    /// Forget a reviewed topic and its descendants only if the root still
+    /// matches the canonical entry the user saw. The policy gate is evaluated
+    /// again before the digest comparison inside the normal forget transaction.
+    pub fn forget_if_unchanged(
+        &self,
+        id: &str,
+        expected_digest: &str,
+        reason: &str,
+        now_ms: u64,
+        source: WriteSource,
+    ) -> MemoryResult<ForgetReport> {
+        self.forget_entry(id, reason, now_ms, source, Some(expected_digest))
+    }
+
     /// Revert a committed addition or update if that entry is still unchanged.
     pub fn undo(&self, undo_id: &str) -> MemoryResult<()> {
         self.ensure_writes()?;

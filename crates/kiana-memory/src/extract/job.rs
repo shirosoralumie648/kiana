@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::batch::build_batch;
+use super::amendments::{Reviewed, review};
 use super::{
     ClaimOutcome, DAY_MS, ExtractionDraft, ExtractionJob, ExtractionOutcome, ExtractionState,
     ExtractionStateStore, ExtractionStatus, NoHooks, Phase1Extractor, Phase2Consolidator,
@@ -158,6 +158,7 @@ impl<'a> ExtractionJob<'a> {
             })?;
         let ProcessedSessions {
             entries_written,
+            unmerged_updates,
             mut errors,
             last_synopsis,
             mut redactions,
@@ -192,6 +193,7 @@ impl<'a> ExtractionJob<'a> {
             sessions_seen,
             sessions_processed,
             entries_written,
+            unmerged_updates,
             bytes_written,
             skipped,
             errors,
@@ -223,14 +225,23 @@ impl<'a> ExtractionJob<'a> {
         let day = now_ms / DAY_MS;
         for candidate in selected {
             let progress = match self.process_session(&candidate.session_id).await {
-                Ok((entries, bytes, synopsis, redactions)) => {
+                Ok((entries, bytes, synopsis, redactions, skipped_updates)) => {
+                    result.unmerged_updates += skipped_updates;
+                    if skipped_updates > 0 {
+                        let warning = format!(
+                            "{skipped_updates} memory update(s) not merged: missing evidence, changed target or unavailable content"
+                        );
+                        result.errors.push(warning);
+                        // Never publish an uncommitted or stale model synopsis.
+                        result.last_synopsis.clear();
+                    }
                     result.entries_written += entries;
                     result.redactions.merge(redactions);
                     result.commit.bytes_delta = result.commit.bytes_delta.saturating_add(bytes);
                     result.commit.processed_delta += 1;
                     result.commit.watermark_ms = candidate.modified_ms;
                     result.commit.watermark_session = Some(candidate.session_id.clone());
-                    if !synopsis.trim().is_empty() {
+                    if entries > 0 || !synopsis.trim().is_empty() {
                         result.last_synopsis = synopsis;
                     }
                     // 模拟崩溃：故意不 release lease、不 commit 进度。
@@ -264,7 +275,20 @@ impl<'a> ExtractionJob<'a> {
     async fn process_session(
         &self,
         session_id: &str,
-    ) -> Result<(usize, u64, String, RedactionSummary), String> {
+    ) -> Result<(usize, u64, String, RedactionSummary, usize), String> {
+        let (revision, manifest, retired) = self
+            .service
+            .store()
+            .scan_for_extraction()
+            .map_err(|e| format!("manifest {session_id}: {e}"))?;
+        if manifest.truncated
+            || !manifest.errors.is_empty()
+            || manifest.scanned_files != manifest.entries.len()
+        {
+            // Missing headers invalidate both unique-name lookup and provisional ids.
+            return Ok((0, 0, String::new(), RedactionSummary::default(), 1));
+        }
+        let existing = manifest.entries;
         let transcript = self
             .source
             .load_session(session_id)
@@ -277,12 +301,6 @@ impl<'a> ExtractionJob<'a> {
             .map_err(|error| format!("extract {session_id}: {error}"))?;
         let mut redactions = RedactionSummary::default();
         let draft = redact_draft(draft, &mut redactions);
-        let existing = self
-            .service
-            .store()
-            .scan_manifest()
-            .map_err(|error| format!("manifest {session_id}: {error}"))?
-            .entries;
         let plan = self
             .consolidator
             .consolidate(&existing, &draft)
@@ -293,22 +311,57 @@ impl<'a> ExtractionJob<'a> {
         } else {
             plan.synopsis.clone()
         };
-        let (batch, bytes) = build_batch(&existing, &plan);
+        let Reviewed {
+            batch,
+            skipped,
+            bytes,
+        } = review(
+            self.service.store(),
+            revision,
+            &existing,
+            &transcript,
+            &plan,
+            &retired,
+        );
+        let preserve_summary = skipped == 0
+            && batch.operations.iter().all(|op| {
+                !matches!(
+                    op,
+                    crate::WriteOperation::ReplaceIfUnchanged { .. }
+                        | crate::WriteOperation::Remove { .. }
+                )
+            });
+        let synopsis = if preserve_summary {
+            synopsis
+        } else {
+            String::new()
+        };
         if batch.is_empty() {
-            return Ok((0, 0, synopsis, redactions));
+            return Ok((0, 0, synopsis, redactions, skipped));
         }
-        let report = self
-            .service
-            .apply(batch, WriteSource::Extraction)
-            .map_err(|error| format!("apply {session_id}: {error}"))?;
+        let attempted = batch.operations.len();
+        let report = match self.service.apply(batch, WriteSource::Extraction) {
+            Ok(report) => report,
+            // Consume the stale session revision. Retrying it as a fresh
+            // addition could recreate an entry explicitly deleted meanwhile.
+            Err(
+                MemoryError::RevisionConflict { .. }
+                | MemoryError::EntryNotFound(_)
+                | MemoryError::PinnedEntryChanged { .. },
+            ) => {
+                return Ok((0, 0, String::new(), redactions, skipped + attempted));
+            }
+            Err(error) => return Err(format!("apply {session_id}: {error}")),
+        };
         redactions.merge(report.redaction_summary);
-        Ok((report.applied.len(), bytes, synopsis, redactions))
+        Ok((report.applied.len(), bytes, synopsis, redactions, skipped))
     }
 }
 
 #[derive(Default)]
 struct ProcessedSessions {
     entries_written: usize,
+    unmerged_updates: usize,
     errors: Vec<String>,
     last_synopsis: String,
     redactions: RedactionSummary,
@@ -364,6 +417,7 @@ fn empty_outcome(status: ExtractionStatus) -> ExtractionOutcome {
         sessions_seen: 0,
         sessions_processed: 0,
         entries_written: 0,
+        unmerged_updates: 0,
         bytes_written: 0,
         skipped: Vec::new(),
         errors: Vec::new(),

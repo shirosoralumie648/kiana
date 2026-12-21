@@ -318,6 +318,25 @@ impl AgentSession {
         )
     }
 
+    /// Execute a user's explicit one-time confirmation after inspecting a
+    /// local match. Rebuild from cached indexes, without probing other scopes.
+    pub fn forget_confirmed_memory(
+        &self,
+        selected: &crate::memory_admin::literal_search::MemoryLiteralMatch,
+    ) -> Result<usize, crate::memory_admin::MemoryAdminError> {
+        if self.permission_mode() == Some(kiana_policy::PermissionMode::ReadOnly) {
+            return Err(crate::memory_admin::MemoryAdminError::Io(
+                "Read-only session".into(),
+            ));
+        }
+        let removed = self.memory_admin().forget_confirmed(selected)?;
+        let names = self.core.get_active_tool_names();
+        if let Some(options) = self.core.rebuild_system_prompt(&names) {
+            *lock(&self.core.run_system_prompt_options) = Some(options);
+        }
+        Ok(removed)
+    }
+
     /// 第 10 周：持久记忆是否启用。
     pub fn memory_enabled(&self) -> bool {
         self.core.memory.is_some()

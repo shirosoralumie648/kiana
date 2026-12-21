@@ -22,6 +22,7 @@ mod inspector;
 mod local_actions;
 mod local_config;
 mod local_reports;
+mod memory_review;
 mod model_list;
 mod notify;
 mod panels;
@@ -119,6 +120,7 @@ struct Ui {
     restore: rewind::Restore,
     picker: Option<Picker>,
     picker_rows: Vec<Choice>,
+    review: memory_review::Review,
     selection: settings::Selection,
     catalog: model_catalog::Refresh,
     resources: Vec<Choice>,
@@ -191,6 +193,7 @@ impl Ui {
             restore: Default::default(),
             picker: None,
             picker_rows: Vec::new(),
+            review: Default::default(),
             selection: Default::default(),
             catalog: Default::default(),
             resources: Vec::new(),

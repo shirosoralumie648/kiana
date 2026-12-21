@@ -153,7 +153,10 @@ impl MemoryStore {
         })
     }
 
-    fn read_index_optional(&self, back_up_corrupt: bool) -> MemoryResult<Option<ParsedIndex>> {
+    pub(super) fn read_index_optional(
+        &self,
+        back_up_corrupt: bool,
+    ) -> MemoryResult<Option<ParsedIndex>> {
         let path = &self.paths.index_path;
         let Some(bytes) = read_optional(path)? else {
             return Ok(None);

@@ -504,6 +504,7 @@ async fn memory_tool_allowed_when_tool_source_auto_approved() {
         )
         .await;
         assert!(!is_error, "{text}");
+        assert!(text.contains("Forgot 1 entry in project memory"), "{text}");
         assert!(!paths.entry_path("auto-note").exists());
         assert!(read_audit(&paths.audit_path).unwrap().iter().any(|entry| {
             entry.source == "tool" && entry.outcome == "applied" && entry.op == "forget"

@@ -52,7 +52,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("stats", "查看使用统计"),
     ("tree", "切换会话分支"),
     ("export", "导出本地会话到新文件"),
-    ("memory", "查看记忆状态、列表和审计"),
+    ("memory", "检查其他记忆  ·  /memory status 查看状态"),
     ("dream", "整理持久记忆"),
     ("worktree", "查看和管理 Git 工作树"),
     ("review", "审查项目改动"),

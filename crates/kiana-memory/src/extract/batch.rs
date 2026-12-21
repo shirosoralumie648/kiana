@@ -29,6 +29,7 @@ fn allocate_entry_id(base: &str, known: &HashSet<String>) -> String {
 pub(super) fn build_batch(
     existing: &[ManifestEntry],
     plan: &ConsolidationPlan,
+    retired: &[String],
 ) -> (WriteBatch, u64) {
     let mut batch = WriteBatch::new();
     let mut bytes = 0u64;
@@ -40,7 +41,11 @@ pub(super) fn build_batch(
         .iter()
         .filter_map(|entry| entry.source_key.clone().map(|key| (key, entry.id.clone())))
         .collect();
-    let mut known_ids: HashSet<String> = existing.iter().map(|entry| entry.id.clone()).collect();
+    let mut known_ids: HashSet<String> = existing
+        .iter()
+        .map(|entry| entry.id.clone())
+        .chain(retired.iter().cloned())
+        .collect();
     let mut planned_names: HashSet<String> = HashSet::new();
     for operation in &plan.operations {
         match operation {
@@ -84,8 +89,10 @@ pub(super) fn build_batch(
                 });
                 known_ids.insert(id);
             }
+            // Local amendments need the pinned body and the original user message.
+            ConsolidationOperation::Amend { .. } => {}
             ConsolidationOperation::Remove { id, .. } => {
-                if known_ids.contains(id) {
+                if existing.iter().any(|entry| entry.id == *id) && known_ids.contains(id) {
                     batch
                         .operations
                         .push(WriteOperation::Remove { id: id.clone() });

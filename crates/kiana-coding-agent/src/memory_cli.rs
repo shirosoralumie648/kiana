@@ -174,6 +174,11 @@ pub(crate) async fn terminal(
     if matches!(command, Command::Edit(..)) {
         return Err("请在单独终端使用 kiana memory edit <编号> 打开外部编辑器。".into());
     }
+    if matches!(command, Command::Help) {
+        return Ok(format!(
+            "{USAGE}\n终端界面使用 /memory check 检查其他记忆，选好范围再输入文字。"
+        ));
+    }
     if matches!(command, Command::Rebuild(..))
         && session.permission_mode() == Some(kiana_policy::PermissionMode::ReadOnly)
     {
@@ -384,6 +389,7 @@ fn status_json(status: &MemoryStatus) -> Value {
         "lastExtraction": status.last_extraction.as_ref().map(|view| json!({
             "status": view.status,
             "entriesWritten": view.entries_written,
+            "unmergedUpdates": view.unmerged_updates,
             "watermarkMs": view.watermark_ms,
             "errors": view.errors,
         })),

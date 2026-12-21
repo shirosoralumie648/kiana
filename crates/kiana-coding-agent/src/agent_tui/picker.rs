@@ -52,6 +52,9 @@ impl Ui {
         if cap == 0 {
             return vec![];
         }
+        if kind == Picker::Panel(super::Panel::Memory) {
+            return self.memory_review_lines(w, cap, hits, y);
+        }
         let t = self.theme;
         let items = self.choices();
         if self.sessions.loading() {
