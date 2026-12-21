@@ -100,9 +100,24 @@ fn lead_definition(project: bool) -> Result<AgentDefinition, AgentToolError> {
     };
     use pmp::Skill::*;
     let skills = pmp::instructions(if project {
-        &[WorkPackages, ChangeControl]
+        &[
+            WorkPackages,
+            TaskShape,
+            EstimateBudget,
+            RiskRegister,
+            StakeholderComms,
+            ChangeControl,
+        ]
     } else {
-        &[TeamCharter, WorkPackages, ChangeControl]
+        &[
+            TeamCharter,
+            WorkPackages,
+            TaskShape,
+            EstimateBudget,
+            RiskRegister,
+            StakeholderComms,
+            ChangeControl,
+        ]
     });
     lead.prompt = format!(
         "{}\n\n{skills}\n\n{role} There is exactly one pre-authorized worker. \
@@ -240,6 +255,50 @@ fn planner(session: &AgentSession, project: bool) -> Result<AgentDefinition, Age
     Ok(lead)
 }
 
+/// Charge a completed planner once even if the response is malformed.
+async fn charge_planner(
+    session: &AgentSession,
+    header: &WorkHeader,
+    owner: &str,
+    at_home: bool,
+    cancel: Option<&CancellationToken>,
+    tokens: u64,
+) -> Result<u64, AgentToolError> {
+    ensure_current(session, header, owner, at_home, cancel).await?;
+    if header.control.management.is_some() {
+        use crate::work_d0::control::management::Update;
+        let written = session
+            .durable_work_store()
+            .ok_or_else(|| tool_error("Missing Work store"))?
+            .change_management(owner, header, Update::Planner { tokens })
+            .await
+            .map_err(|e| tool_error(e.to_string()))?;
+        if written
+            .control
+            .management
+            .as_ref()
+            .is_some_and(|m| m.exhausted())
+        {
+            return Err(tool_error(session.pause_pm_budget(header.work_id)));
+        }
+        // A clarification must refer to the revision after the ledger charge.
+        return Ok(written.revision);
+    }
+    Ok(header.revision)
+}
+
+async fn checkout_matches(
+    session: &AgentSession,
+    path: &std::path::Path,
+    baseline: Option<&String>,
+) -> bool {
+    let Some(expected) = baseline else {
+        return true;
+    };
+    session.settings_manager().is_project_trusted()
+        && crate::receipt::git_workspace_revision(path).await.as_ref() == Some(expected)
+}
+
 async fn prepare_inner(
     session: &AgentSession,
     package: &SubPmPackage,
@@ -266,22 +325,34 @@ async fn prepare_inner(
         project,
         baseline.as_deref(),
     );
-    let outcome = session
-        .spawn_subagent(
-            planner(session, project)?,
-            SubagentRuntimeOptions {
-                token_budget: Some(package.token_budget),
-                ..Default::default()
-            },
-            input,
-            cancel.clone(),
-        )
-        .await
-        .map_err(|error| tool_error(format!("Sub-PM failed: {error}")))?;
+    let outcome = Box::pin(session.spawn_subagent(
+        planner(session, project)?,
+        SubagentRuntimeOptions {
+            token_budget: Some(package.token_budget),
+            ..Default::default()
+        },
+        input,
+        cancel.clone(),
+    ))
+    .await
+    .map_err(|error| tool_error(format!("Sub-PM failed: {error}")))?;
     session.record_worker_link(&outcome.link);
-    if !outcome.terminal.terminal.is_success()
-        || cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
-    {
+    let unchanged = checkout_matches(session, &checkout, baseline.as_ref()).await;
+    let revision = charge_planner(
+        session,
+        header,
+        &owner,
+        at_home,
+        cancel.as_ref(),
+        outcome.usage.total_tokens,
+    )
+    .await?;
+    if !unchanged {
+        return Err(tool_error(
+            "The checkout changed during Project PM planning. Review the current version. No worker started.",
+        ));
+    }
+    if !outcome.terminal.terminal.is_success() {
         return Err(tool_error(
             "Sub-PM stopped before issuing a package. No worker started.",
         ));
@@ -293,24 +364,12 @@ async fn prepare_inner(
         .find_map(|message| message.as_assistant())
         .and_then(|message| crate::subagent::runner::assistant_text(Some(message)))
         .unwrap_or_default();
-    if let Some(expected) = &baseline
-        && (!session.settings_manager().is_project_trusted()
-            || crate::receipt::git_workspace_revision(&checkout)
-                .await
-                .as_ref()
-                != Some(expected))
-    {
-        return Err(tool_error(
-            "The checkout changed during Project PM planning. Review the current version. No worker started.",
-        ));
-    }
-    ensure_current(session, header, &owner, at_home, cancel.as_ref()).await?;
     let mut receipt = json!({
         "role": if project { "project_pm" } else { "sub_pm" },
         "owner": owner, "phase": phase, "planningRevision": baseline,
         "projectPmId": if project { Some(format!("project-pm:{}", header.work_uid)) } else { None::<String> },
         "leadSessionId": outcome.link.child_session_id, "workUid": header.work_uid,
-        "workId": header.work_id.0, "revision": header.revision,
+        "workId": header.work_id.0, "revision": revision,
         "worker": package.worker, "tokenBudget": package.token_budget,
         "leadTokens": outcome.usage.total_tokens, "leadCostUsd": outcome.usage.cost,
     });

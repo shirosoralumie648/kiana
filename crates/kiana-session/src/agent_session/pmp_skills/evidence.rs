@@ -141,6 +141,18 @@ fn proof(
 }
 
 impl AgentSession {
+    /// Use the same verified host receipt for Work lessons and project learning.
+    pub(in crate::agent_session) fn checked_lesson(
+        &self,
+        header: &WorkHeader,
+        decision: &WorkAcceptanceDecision,
+        verified: Option<&WorkVerification>,
+    ) -> Option<String> {
+        proof(header, decision, verified)
+            .filter(|p| p.authentic(&self.core.settings_manager.agent_dir()))
+            .map(|p| p.receipt)
+    }
+
     pub(super) fn record_pmp_verdict(
         &self,
         header: &WorkHeader,

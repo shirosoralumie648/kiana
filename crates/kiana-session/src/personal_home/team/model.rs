@@ -343,9 +343,15 @@ impl Request {
         let skills = match &self.mode {
             Mode::Staffing(planner) => planner.instructions(),
             Mode::Manager(_) => pmp::instructions(&[TeamCharter, FlowControl]),
-            Mode::Setup(_) => pmp::instructions(&[TeamCharter, WorkPackages]),
+            Mode::Setup(_) => pmp::instructions(&[
+                TeamCharter,
+                WorkPackages,
+                TaskShape,
+                EstimateBudget,
+                RiskRegister,
+            ]),
             Mode::Teach(..) => pmp::instructions(&[TeamCharter]),
-            Mode::Draft(true) => pmp::instructions(&[ChangeControl]),
+            Mode::Draft(true) => pmp::instructions(&[ChangeControl, StakeholderComms, Retro]),
             Mode::Message | Mode::Draft(false) => String::new(),
         };
         if skills.is_empty() {

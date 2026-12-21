@@ -415,3 +415,6 @@ async fn denied_pm_worker_cannot_be_replaced_with_weaker_checks_in_the_same_requ
     })
     .await;
 }
+
+#[path = "pm/budget.rs"]
+mod budget;

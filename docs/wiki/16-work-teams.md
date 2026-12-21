@@ -52,14 +52,26 @@
 | [工作包拆分](../../crates/kiana-resources/src/system_prompt/pmp/pmp-work-packages/SKILL.md) | 拆分独立成果和交接条件 | 同级输入不相互依赖，保留原负责人和外部交接。复杂串行任务使用常规流程 |
 | [进度与阻塞](../../crates/kiana-resources/src/system_prompt/pmp/pmp-flow-control/SKILL.md) | 分配前核对在手任务，跟踪实际交付 | 展示等待什么、谁负责、需要谁决定以及影响几项直接下游 |
 | [变更与验收](../../crates/kiana-resources/src/system_prompt/pmp/pmp-change-control/SKILL.md) | 新增工作、受阻上报、自动评审和返工 | 原授权保持不变，返工保留不受影响的分支，文字确认与项目验收分开 |
+| [风险登记](../../crates/kiana-resources/src/system_prompt/pmp/pmp-risk-register/SKILL.md) | 建立或复核 Work | 三个风险的触发信号、处置办法和当前状态。 |
+| [干系人沟通](../../crates/kiana-resources/src/system_prompt/pmp/pmp-stakeholder-comms/SKILL.md) | 交接或遇到阻塞 | 报告影响、证据和用户需要决定的事项。 |
+| [估算与预算](../../crates/kiana-resources/src/system_prompt/pmp/pmp-estimate-budget/SKILL.md) | 启动前和规划后 | 轮数与 token 上限，剩余不足时暂停。 |
+| [收尾复盘](../../crates/kiana-resources/src/system_prompt/pmp/pmp-retro/SKILL.md) | 结束或归档 | 最多三条经验，每条引用一份经宿主验证的回执。 |
 
-[资源装配](../../crates/kiana-resources/src/system_prompt/pmp.rs)在构建时嵌入固定的 `SKILL.md`。通用主 PM 和 Sub-PM 的[角色契约](../../crates/kiana-resources/src/system_prompt/layered.rs)各取管理技能的首条操作规则，使常驻提示保持简短。个人工作台按用途选择详细步骤。新建时取前两项，补充分工取四项，交接追问取后两项，普通成员单聊、一般文字生成与私人话题不自动附加。项目侧[单包计划](../../crates/kiana-session/src/subagent/task_tool/sub_pm.rs)只取拆分与变更，显式 Sub-PM 再加团队章程。模型不会为此获得文件读取、项目操作或再次委派的能力。
+[资源装配](../../crates/kiana-resources/src/system_prompt/pmp.rs)在构建时嵌入固定的 `SKILL.md`。通用主 PM 和 Sub-PM 的[角色契约](../../crates/kiana-resources/src/system_prompt/layered.rs)各取管理技能的首条操作规则，使常驻提示保持简短。个人工作台按用途选择详细步骤。组队时读任务形状、团队章程、工作包、估算与风险，调整分工时可读取全部九项。跟进交接时取进度、变更、沟通与复盘。普通成员单聊、一般文字生成与私人话题不自动附加。项目侧[单包计划](../../crates/kiana-session/src/subagent/task_tool/sub_pm.rs)关注执行方式、拆分、预算、风险、沟通和变更，显式 Sub-PM 再加团队章程。模型不会为此获得文件读取、项目操作或再次委派的能力。
 
 ### 派工前怎样判断需要几个人
 
 个人工作台的 `dispatch_project` 要求每个项目写清目标 `objective`、交付形式 `deliverable`、明确排除的工作 `out_of_scope` 和验收条件 `acceptance_criteria`。没有排除项也要给空数组。可选的 `sources` 列出建议先读的来源，不授予读取、运行命令或访问设备的权限。缺项时工具让 PM 补齐，用户不会收到半张派工卡。确认后的任务书会进入项目 Work 头部，历史任务保持原有约定。
 
 先迁移数据库再改接口时，由一位执行者顺序完成。共用写入范围的改动也由一人负责。两个互不依赖的本地项目可以在同一张卡中列出各自的交付边界，用 `parallel` 附加一至三份独立任务书。卡片展示拆分理由和宿主判断。确认后整组一起入队，执行前仍需核对项目路径、Git 工作树和依赖。共享工作树应改用单人串行，或先准备独立的工作树。只有能独立验收的事项才值得增加人手。
+
+### 预算、风险和收尾
+
+新建的项目 Work 在账本的 `control.management` 保存预算、风险和复盘。`/work status 1` 可以查看第 1 项 Work 的状态。没有管理字段的历史 Work 保留原有行为。风险登记跟踪验收条件缺失或执行失败、缺少独立证据、达到预算上限，每条都标明何时处理。
+
+直接任务初始上限是 10 轮和一份 `workEngagement.projectPmBudget`，复杂项目是 40 轮和四份预算。规划和执行共用预算。显示的 token 来自模型用量记录，单次请求返回时可能已超过上限。剩余预算不足时，PM 会停下并询问用户。用户可通过 `/work set-budget 1 20 30000` 将第 1 项 Work 的总上限改成 20 轮、30,000 token。修改总量保留已用额度和原有审批要求。
+
+关闭或归档时只保留最近三条有真实凭据的经验。验收时需要同时核对本轮标识、工作区版本和宿主签名。没有有效回执的取消任务不会凭空生成经验。复盘与项目技能使用同一份核验依据，修改技能仍需单独评估和批准。
 
 ### 主 PM 与 Sub-PM 如何一起工作
 

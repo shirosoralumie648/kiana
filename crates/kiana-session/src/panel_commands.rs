@@ -495,7 +495,7 @@ fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
         | "team" | "link" | "brief" | "take" | "reconcile" | "result" | "decision" | "share"
         | "offer" | "receive" | "share-result" | "personal" | "agenda" | "schedule" | "profile"
         | "workspace" | "grants" | "recovery" | "connector" | "audit" | "model" | "integration"
-        | "clear" | "legacy" | "skills" => Some(WorkDispatch::Write),
+        | "clear" | "legacy" | "skills" | "set-budget" => Some(WorkDispatch::Write),
         _ => None,
     }
 }
@@ -743,6 +743,13 @@ fn format_work_header(
         "  acceptance: {}",
         header.acceptance_criteria.len()
     ));
+    if let Some(m) = &header.control.management {
+        lines.extend(
+            m.summary()
+                .lines()
+                .map(|s| format!("  {}", sanitize_status_text(s))),
+        );
+    }
     lines.push(format!("  runs: {}", header.runs.len()));
     if let Some(tip) = header.tip_run() {
         lines.push(format!(
@@ -892,10 +899,16 @@ fn format_work_record_status(
 ) -> Result<String, String> {
     if let Some(current) = &record.current {
         return Ok(format!(
-            "Work {}\n  state: {}\n  revision: {}",
+            "Work {}\n  state: {}\n  revision: {}{}",
             record.uid,
             current.lifecycle.as_str(),
-            current.revision.0
+            current.revision.0,
+            current
+                .control
+                .management
+                .as_ref()
+                .map(|m| format!("\n{}", m.summary()))
+                .unwrap_or_default()
         ));
     }
     record

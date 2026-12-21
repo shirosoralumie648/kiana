@@ -13,7 +13,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | brief [send <key> | share <key> | discard <key>]",
     " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
     " | profile [report brief|balanced|detailed | inbox 1..24 | reset | share | shared | apply <id> <local-revision>]",
-    " | skills [diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
+    " | set-budget <id> <turns> <tokens> | skills [diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
     " | create <objective> [--accept <criterion>]... | focus [id] | use <id>",
     " | status [id] | runs <id> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
@@ -33,6 +33,7 @@ pub(super) async fn execute_desk_command(
         ["profile", "share" | "shared" | "apply", ..] => {
             session.desk_preferences(&parts[1..]).await
         }
+        ["set-budget", id, turns, tokens] => change_budget(session,id,turns,tokens).await,
         ["skills", rest @ ..] => session.pmp_skills_command(rest).await,
         ["profile", rest @ ..] => session.update_pm_preferences(rest),
         ["personal", rest @ ..] => session.personal_facts(rest),
@@ -57,6 +58,29 @@ pub(super) async fn execute_desk_command(
         }
         _ => return None,
     })
+}
+
+/// Only the explicit, write-capable panel command can raise a Work's totals.
+async fn change_budget(
+    session: &AgentSession,
+    id: &str,
+    turns: &str,
+    tokens: &str,
+) -> Result<String, String> {
+    use crate::work_d0::control::management::Update;
+    let id = parse_work_id(id)?;
+    let update = Update::Limits {
+        turns: turns.parse().map_err(|_| WORK_COMMAND_USAGE)?,
+        tokens: tokens.parse().map_err(|_| WORK_COMMAND_USAGE)?,
+    };
+    let header = session.work_engine().status(id).await?;
+    let written = session
+        .durable_work_store()
+        .ok_or("No durable store available")?
+        .change_management(&session.session_id(), &header, update)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format_work_header(&written, session.active_work()))
 }
 
 pub(super) async fn execute_work_read(

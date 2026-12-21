@@ -8,6 +8,8 @@ use crate::work_d0::{
     ledger::{BeforeWorkPublish, WorkLifecycleV3, commit_capturing_rejection, commit_rejection},
 };
 
+use crate::work_d0::control::management::{self, Update};
+
 use super::{
     DurableWorkStore, WorkHeader, WorkId, WorkLifecycle, boxed_json, decode_header, encode_header,
     ensure_works_migrated, work_target, works_mut, works_of,
@@ -24,11 +26,16 @@ struct ControlTransaction<'a> {
 }
 
 enum ControlOperation {
+    Manage {
+        update: Update,
+        at_ms: u64,
+    },
     Workflow(Box<super::WorkRecord>),
     Change(Box<WorkControlChange>),
     VerifiedRun {
         run_id: Option<String>,
         accepted: bool,
+        receipt: Option<String>,
         suggestion: Option<kiana_session_core::work_protocol::partitions::MemoryCandidate>,
         at_ms: u64,
     },
@@ -71,8 +78,51 @@ impl SessionChange for ControlTransaction<'_> {
         if header.owner_epoch != self.owner_epoch {
             return Err(CommitError::InvalidTransition("owner epoch changed".into()).into());
         }
+        let at_ms = self.apply(&mut header, value)?;
+        if let Some(objective) = &header.control.objective {
+            header.objective.clone_from(objective);
+        }
+        header.revision = actual
+            .next()
+            .ok_or_else(|| CommitError::InvalidTransition("work revision exhausted".into()))?
+            .0;
+        header.updated_at_ms = at_ms;
+        works_mut(value)?.insert(key, encode_header(&header)?);
+        if let Some(before_publish) = self.before_publish {
+            before_publish(&header.control)?;
+        }
+        Ok(Box::new(header))
+    }
+}
+
+impl ControlTransaction<'_> {
+    // Apply only to a freshly checked owner, epoch and Work revision.
+    fn apply(
+        &self,
+        header: &mut WorkHeader,
+        value: &mut super::JsonObject,
+    ) -> Result<u64, BoxError> {
         let mut lifecycle = to_v3(header.state);
         let at_ms = match &self.operation {
+            ControlOperation::Manage { update, at_ms } => {
+                if header.active_run_id.is_some() || !header.state.accepts_new_run() {
+                    return Err(CommitError::InvalidTransition(
+                        "This Work is active or final.".into(),
+                    )
+                    .into());
+                }
+                header
+                    .control
+                    .management
+                    .as_mut()
+                    .ok_or_else(|| {
+                        CommitError::InvalidTransition(
+                            "Work created without budget tracking.".into(),
+                        )
+                    })?
+                    .change(update)?;
+                *at_ms
+            }
             ControlOperation::Workflow(run) => {
                 if !matches!(header.state, WorkLifecycle::Open | WorkLifecycle::Rejected)
                     || header.active_run_id.is_some()
@@ -87,14 +137,16 @@ impl SessionChange for ControlTransaction<'_> {
                     )
                     .into());
                 }
-                super::append_record(&mut header, run)?;
+                super::append_record(header, run)?;
                 header.control.finish_run();
-                super::mirror_tip(value, &header)?;
+                management::refresh(header);
+                super::mirror_tip(value, header)?;
                 run.updated_at_ms
             }
             ControlOperation::VerifiedRun {
                 run_id,
                 accepted,
+                receipt,
                 suggestion,
                 at_ms,
             } => {
@@ -106,6 +158,9 @@ impl SessionChange for ControlTransaction<'_> {
                         "Work changed before verification was committed".into(),
                     )
                     .into());
+                }
+                if let Some(m) = &mut header.control.management {
+                    m.verdict(*accepted, receipt.as_deref());
                 }
                 lifecycle = if *accepted {
                     WorkLifecycleV3::Accepted
@@ -144,23 +199,36 @@ impl SessionChange for ControlTransaction<'_> {
             }
         };
         header.state = to_v2(lifecycle);
-        if let Some(objective) = &header.control.objective {
-            header.objective.clone_from(objective);
+        if matches!(
+            header.state,
+            WorkLifecycle::Closed | WorkLifecycle::Archived
+        ) && let Some(m) = &mut header.control.management
+        {
+            m.close();
         }
-        header.revision = actual
-            .next()
-            .ok_or_else(|| CommitError::InvalidTransition("work revision exhausted".into()))?
-            .0;
-        header.updated_at_ms = at_ms;
-        works_mut(value)?.insert(key, encode_header(&header)?);
-        if let Some(before_publish) = self.before_publish {
-            before_publish(&header.control)?;
-        }
-        Ok(Box::new(header))
+        Ok(at_ms)
     }
 }
 
 impl DurableWorkStore {
+    pub(crate) async fn change_management(
+        &self,
+        owner: &str,
+        header: &WorkHeader,
+        update: Update,
+    ) -> Result<WorkHeader, CommitError> {
+        self.commit_control(
+            owner,
+            header,
+            ControlOperation::Manage {
+                update,
+                at_ms: self.clock.now_ms(),
+            },
+            None,
+        )
+        .await
+    }
+
     /// Compare owner, epoch, revision and the terminal run in the same
     /// transaction that records the verdict. A new submission can also be in
     /// state Submitted, so a lifecycle-only comparison is insufficient.
@@ -170,6 +238,7 @@ impl DurableWorkStore {
         header: &WorkHeader,
         decision: &crate::subagent::WorkAcceptanceDecision,
         suggestion: Option<kiana_session_core::work_protocol::partitions::MemoryCandidate>,
+        receipt: Option<String>,
     ) -> Result<WorkHeader, CommitError> {
         use crate::subagent::WorkVerdict;
         if decision.work_id != header.work_id || decision.verdict == WorkVerdict::Unverified {
@@ -183,6 +252,7 @@ impl DurableWorkStore {
             ControlOperation::VerifiedRun {
                 run_id: decision.run_id.clone(),
                 accepted: decision.verdict == WorkVerdict::Accepted,
+                receipt,
                 suggestion,
                 at_ms: self.clock.now_ms(),
             },

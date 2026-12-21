@@ -565,6 +565,7 @@ fn desk_work_operation(op: &str) -> bool {
             | "approvals"
             | "memory"
             | "skills"
+            | "set-budget"
             | "runs"
     )
 }

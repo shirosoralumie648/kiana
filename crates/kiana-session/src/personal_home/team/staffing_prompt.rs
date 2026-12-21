@@ -56,8 +56,16 @@ pub(super) enum Planner {
 impl Planner {
     pub(super) fn instructions(&self) -> String {
         match self {
-            Self::Report => pmp::instructions(&[FlowControl, ChangeControl]),
-            Self::Master => pmp::instructions(&[TeamCharter, WorkPackages]),
+            Self::Report => {
+                pmp::instructions(&[FlowControl, ChangeControl, StakeholderComms, Retro])
+            }
+            Self::Master => pmp::instructions(&[
+                TeamCharter,
+                WorkPackages,
+                TaskShape,
+                EstimateBudget,
+                RiskRegister,
+            ]),
             Self::Sub { .. } => format!(
                 "{}\n\n{}",
                 PromptMode::WorkSubPm.contract(),

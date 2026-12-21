@@ -860,13 +860,13 @@ pub(crate) fn current_work_attachment(current: &crate::work_d0::ledger::WorkLedg
             escape_xml(&bound(objective, 2000))
         ));
     }
-    append_must_not(&mut text, &current.control);
+    append_control(&mut text, &current.control);
     text.push_str("</work-context>");
     text
 }
 
-/// 保留已确认的禁止事项原文，避免普通摘要截断否定语义。
-fn append_must_not(text: &mut String, control: &crate::work_d0::control::WorkControl) {
+/// 先保留已确认的禁止事项，再附加宿主记录的管理状态。
+fn append_control(text: &mut String, control: &crate::work_d0::control::WorkControl) {
     if let Some(goal) = &control.goal_contract
         && !goal.must_not().is_empty()
     {
@@ -877,6 +877,10 @@ fn append_must_not(text: &mut String, control: &crate::work_d0::control::WorkCon
         for clause in goal.must_not().values() {
             text.push_str(&format!("- {}\n", escape_xml(clause.text())));
         }
+    }
+    if let Some(m) = &control.management {
+        text.push_str(&escape_xml(&m.summary()));
+        text.push('\n');
     }
 }
 
@@ -898,7 +902,7 @@ fn work_header_attachment_inner(
             "objective: {}\n",
             escape_xml(&bound(&header.objective, 2000))
         ));
-        append_must_not(&mut text, &header.control);
+        append_control(&mut text, &header.control);
         if !header.constraints.is_empty() {
             text.push_str("constraints:\n");
             for constraint in header.constraints.iter().take(20) {

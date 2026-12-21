@@ -66,6 +66,7 @@ struct Assignment {
     engagement: engagement::EngagementDecision,
     runtime_options: crate::subagent::SubagentRuntimeOptions,
     work_options: WorkOptions,
+    turn_cap: Option<u32>,
     package_dispatch: Option<PackageDispatch>,
 }
 
@@ -255,6 +256,7 @@ impl Assignment {
             engagement,
             runtime_options,
             work_options,
+            turn_cap: None,
             package_dispatch: None,
         })
     }
@@ -274,41 +276,30 @@ impl Assignment {
             runtime_options,
             work_options,
             package_dispatch,
+            turn_cap,
         } = self;
         let degradation_reason =
             crate::work_d0::routing_types::DegradationReason::DefaultSerial.as_str();
         let parent_turn_id = session.current_turn_id();
         let is_pm = runtime_options.pm_assignment;
-        let (handle, package_receipt) = if let Some(PackageDispatch {
-            definition,
-            receipt,
-            ..
-        }) = package_dispatch
-        {
-            (
-                Box::pin(session.spawn_subagent_with_work_in_background(
-                    *definition,
-                    runtime_options,
-                    prompt,
-                    cancel,
-                    work_options,
-                ))
-                .await,
-                Some(receipt),
-            )
+        let (definition, package_receipt) = if let Some(dispatch) = package_dispatch {
+            (*dispatch.definition, Some(dispatch.receipt))
         } else {
             (
-                Box::pin(session.spawn_named_subagent_with_work_in_background(
-                    &agent,
-                    runtime_options,
-                    prompt,
-                    cancel,
-                    work_options,
-                ))
-                .await,
+                session
+                    .load_subagent_definition(&agent)
+                    .map_err(|e| tool_error(format!("task_launch_rejected: {e}")))?,
                 None,
             )
         };
+        let handle = Box::pin(session.spawn_subagent_with_work_in_background(
+            bounded(definition, turn_cap),
+            runtime_options,
+            prompt,
+            cancel,
+            work_options,
+        ))
+        .await;
         let handle =
             handle.map_err(|error| tool_error(format!("task_launch_rejected: {error}")))?;
         let mut details = json!({
@@ -376,13 +367,14 @@ impl Assignment {
             runtime_options,
             work_options,
             package_dispatch,
+            turn_cap,
         } = self;
         let is_pm = runtime_options.pm_assignment;
         let persisted = work_options.store.is_some();
         let parent_turn_id = session.current_turn_id();
         let (outcome, lead) = launch_foreground(
             session,
-            (&agent, tools),
+            (&agent, tools, turn_cap),
             runtime_options,
             prompt,
             cancel,
@@ -442,7 +434,7 @@ impl Assignment {
 
 async fn launch_foreground(
     session: &AgentSession,
-    worker: (&str, Option<&[String]>),
+    worker: (&str, Option<&[String]>, Option<u32>),
     runtime_options: crate::subagent::SubagentRuntimeOptions,
     prompt: String,
     cancel: Option<CancellationToken>,
@@ -450,7 +442,7 @@ async fn launch_foreground(
     package_dispatch: Option<PackageDispatch>,
 ) -> Result<(crate::subagent::WorkRunOutcome, Option<Value>), AgentToolError> {
     use crate::subagent::{CanonicalToolId, ToolSelection};
-    let (agent, tools) = worker;
+    let (agent, tools, turn_cap) = worker;
     let (mut definition, lead) = if let Some(package) = package_dispatch {
         (*package.definition, Some(package.receipt))
     } else {
@@ -479,7 +471,7 @@ async fn launch_foreground(
         definition.tools = Some(ToolSelection::from_items(tools));
     }
     Box::pin(session.spawn_subagent_with_work(
-        definition,
+        bounded(definition, turn_cap),
         runtime_options,
         prompt,
         cancel,
@@ -493,3 +485,14 @@ async fn launch_foreground(
 mod contract;
 mod outcome;
 use outcome::{append_verification, foreground_task_outcome};
+
+/// A Work cap may narrow an agent's own definition but cannot raise it.
+fn bounded(
+    mut definition: crate::agent_definition::AgentDefinition,
+    cap: Option<u32>,
+) -> crate::agent_definition::AgentDefinition {
+    if let Some(limit) = cap {
+        definition.max_turns = Some(definition.max_turns.unwrap_or(limit).min(limit));
+    }
+    definition
+}

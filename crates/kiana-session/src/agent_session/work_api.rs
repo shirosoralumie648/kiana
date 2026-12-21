@@ -281,7 +281,13 @@ impl AgentSession {
                 }
             } else {
                 store
-                    .settle_verified_run(&session_id, &header, &decision, suggestion)
+                    .settle_verified_run(
+                        &session_id,
+                        &header,
+                        &decision,
+                        suggestion,
+                        self.checked_lesson(&header, &decision, report.evidence.as_ref()),
+                    )
                     .await
                     .map_err(|error| error.to_string())?;
             }

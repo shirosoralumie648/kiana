@@ -42,6 +42,13 @@ impl AgentSession {
     /// request resets this guard, while the original ledger stays intact.
     pub(crate) fn check_pm_assignment(&self, target: Option<WorkId>) -> Result<(), String> {
         let turn = lock(&self.core.pm_inspection);
+        if let Some(id) = turn.budget_pause {
+            return Err(format!(
+                "Work {} {}",
+                id.0,
+                crate::work_d0::control::management::WAIT
+            ));
+        }
         if let Some(denied) = turn
             .denied
             .iter()
@@ -56,6 +63,17 @@ impl AgentSession {
             return Err("A submission needs correction. Use its exact work_id and the original criteria. Do not create a replacement Work.".into());
         }
         Ok(())
+    }
+
+    /// Only a new user turn can resume delegation after an exhausted budget.
+    pub(crate) fn pause_pm_budget(&self, id: WorkId) -> String {
+        lock(&self.core.pm_inspection).budget_pause = Some(id);
+        format!(
+            "Work {} {} /work set-budget {} <turns> <tokens>",
+            id.0,
+            crate::work_d0::control::management::WAIT,
+            id.0
+        )
     }
 
     pub(crate) fn note_pm_delivery(&self, work: WorkId, failed: bool, denied: bool) {

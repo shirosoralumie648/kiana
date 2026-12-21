@@ -86,6 +86,15 @@ impl Assignment {
         session
             .validate_workbench_refs(&header, &self.prompt)
             .map_err(tool_error)?;
+        if let Some(m) = &header.control.management {
+            let (turns, tokens) = m.remaining();
+            if turns == 0 || tokens == 0 {
+                return Err(tool_error(session.pause_pm_budget(id)));
+            }
+            self.turn_cap = Some(turns);
+            let prior = self.runtime_options.token_budget.unwrap_or(u64::MAX);
+            self.runtime_options.token_budget = Some(prior.min(tokens));
+        }
         if let Some(report) = self.plan_package(session, request, &header, cancel).await? {
             return Ok(Some(report));
         }
@@ -147,6 +156,19 @@ impl Assignment {
             .or(automatic_project_package.as_ref());
         let Some(package) = package else {
             return Ok(None);
+        };
+        // One planner turn and at least one execution turn must fit together.
+        if let Some(cap) = self.turn_cap.as_mut() {
+            if *cap <= 1 {
+                return Err(tool_error(session.pause_pm_budget(header.work_id)));
+            }
+            *cap -= 1;
+        }
+        let package = &sub_pm::SubPmPackage {
+            worker: package.worker.clone(),
+            token_budget: package
+                .token_budget
+                .min(self.runtime_options.token_budget.unwrap_or(u64::MAX)),
         };
         let project_lead = automatic_project_package.is_some();
         let prepared = if project_lead {

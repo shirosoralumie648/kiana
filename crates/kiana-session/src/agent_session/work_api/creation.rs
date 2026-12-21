@@ -93,6 +93,13 @@ impl AgentSession {
             objective: Some(objective.to_string()),
             intent_revision: goal_contract.revision().0,
             goal_contract: Some(goal_contract),
+            management: Some(crate::work_d0::control::management::Management::initial(
+                objective,
+                &acceptance_criteria,
+                self.settings_manager()
+                    .get_work_engagement_settings()
+                    .project_pm_budget,
+            )),
             ..WorkControl::default()
         };
         let session_id = self.core.with_session_mut(|manager| {

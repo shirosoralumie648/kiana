@@ -34,7 +34,7 @@ async fn setup(state: &Path) -> Harness {
     h
 }
 
-async fn verdict(h: &Harness, pass: bool) {
+async fn verdict(h: &Harness, pass: bool) -> WorkId {
     let path = h.temp_dir.path();
     if pass {
         std::fs::write(path.join("artifact.txt"), "accepted").unwrap();
@@ -62,6 +62,7 @@ async fn verdict(h: &Harness, pass: bool) {
         "{decision:?}"
     );
     assert!(decision.evidence_verified > 0, "{decision:?}");
+    id
 }
 
 async fn command(h: &Harness, cmd: &str) -> String {
@@ -278,6 +279,38 @@ fn tool_rename_requires_a_new_trial_and_tier_profiles_keep_distinct_rules() {
             "{list}"
         );
         assert_eq!(log.lock().unwrap().len(), before);
+        h.cleanup();
+    });
+}
+
+#[test]
+fn closed_work_cites_the_verified_run_without_fabricating_receipts() {
+    large_stack::run(|| async {
+        let state = tempfile::tempdir().unwrap();
+        let h = setup(state.path()).await;
+        let id = verdict(&h, true).await;
+        let original = h.session.work_engine().status(id).await.unwrap();
+        let receipt =
+            kiana_session::work_ops::work_evidence_id(&original.tip_run().unwrap().run_id.0, 1);
+        let closed = h.session.close_work(id, false).await.unwrap();
+        let data = serde_json::to_value(&closed.control).unwrap();
+        let lessons = data["management"]["retrospective"].as_array().unwrap();
+        assert_eq!(lessons.len(), 1, "{data}");
+        assert_eq!(lessons[0]["receipt"], receipt);
+        assert_eq!(lessons[0]["accepted"], true);
+        let status = execute_work(&h.session, &format!("status {}", id.0))
+            .await
+            .unwrap();
+        assert!(
+            status.contains("复盘") && status.contains(&receipt),
+            "{status}"
+        );
+        let empty = h.session.create_work("abandoned", vec![]).await.unwrap();
+        let abandoned = h.session.close_work(empty.work_id, false).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&abandoned.control).unwrap()["management"]["retrospective"],
+            serde_json::json!([])
+        );
         h.cleanup();
     });
 }

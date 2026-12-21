@@ -1,6 +1,7 @@
 //! Durable state owned by the Work command reducer and shared by both ledger formats.
 
 mod acceptance_proof;
+pub mod management;
 mod payload;
 mod plan;
 pub use plan::{GraphStep, PlanVersion};
@@ -41,6 +42,8 @@ pub struct WorkControl {
     pub deadline_at_ms: Option<u64>,
     pub visibility: WorkVisibility,
     pub budget: WorkBudget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<management::Management>,
     pub context: WorkContext,
     pub facts: BTreeMap<String, CorrectedFact>,
     pub candidates: BTreeMap<String, MemoryCandidate>,
@@ -167,6 +170,7 @@ impl WorkControl {
     pub(crate) fn can_start_run(&self, at_ms: u64) -> bool {
         !self.paused
             && !self.budget.waiting
+            && self.management.as_ref().is_none_or(|m| !m.exhausted())
             && self.plan != PlanDisposition::Rejected
             && (self.graph_revision == 0 || self.plan == PlanDisposition::Approved)
             && self.deadline_at_ms.is_none_or(|deadline| at_ms < deadline)

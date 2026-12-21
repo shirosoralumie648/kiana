@@ -519,6 +519,7 @@ fn finish_record(
     ) {
         header.state = WorkLifecycle::Submitted;
     }
+    crate::work_d0::control::management::refresh(&mut header);
     header.updated_at_ms = updated_at_ms;
     header.revision += 1;
     works_mut(value)?.insert(key, encode_header(&header)?);
@@ -1621,6 +1622,11 @@ impl SessionChange for WorkChange {
                     ))));
                 }
                 header.state = *next;
+                if matches!(next, WorkLifecycle::Closed | WorkLifecycle::Archived)
+                    && let Some(m) = &mut header.control.management
+                {
+                    m.close();
+                }
                 header.updated_at_ms = *updated_at_ms;
                 header.revision += 1;
                 works_mut(value)?.insert(key, encode_header(&header)?);

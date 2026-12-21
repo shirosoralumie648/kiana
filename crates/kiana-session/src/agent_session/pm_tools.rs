@@ -59,6 +59,7 @@ pub(super) struct InspectionTurn {
     current: HashSet<String>,
     corrections: HashSet<WorkId>,
     denied: HashSet<WorkId>,
+    budget_pause: Option<WorkId>,
 }
 
 impl Core {
@@ -77,7 +78,8 @@ impl Core {
         if name == "task" {
             let id = self.active_work_id();
             let turn = lock(&self.pm_inspection);
-            return id.map_or(turn.denied.is_empty(), |id| !turn.denied.contains(&id));
+            return turn.budget_pause.is_none()
+                && id.map_or(turn.denied.is_empty(), |id| !turn.denied.contains(&id));
         }
         true
     }
