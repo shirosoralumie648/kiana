@@ -223,7 +223,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 | Work 首页、切换对话和项目派工 | [工作台](../../../crates/kiana-coding-agent/src/app/work_tui/mod.rs) → [对话](../../../crates/kiana-coding-agent/src/app/work_tui/reply.rs) → [团队管理](../16-work-teams.md) | 草稿属于对话，切换页面不能给工作台增加项目目录权限 |
 | 按键、点击与退出 | [公共输入](../../../crates/kiana-coding-agent/src/terminal_ui/mod.rs) → [鼠标命中](../../../crates/kiana-coding-agent/src/terminal_ui/mouse.rs) → [终端帧](../../../crates/kiana-coding-agent/src/terminal_ui/frame.rs) | 终端帧负责恢复光标、鼠标和屏幕模式 |
 
-[`kiana-selectors`](../../../crates/kiana-selectors/src/lib.rs) 负责首次设置、会话和配置选择、扩展输入。历史交互入口以及无调用方的状态报告器和面板已移除。保留的 [SDK 界面组件](../../../crates/kiana-coding-agent/src/sdk_widgets/mod.rs) 由 `sdk_exports.rs` 导出。改会话选择器时从 `components/` 找组件，改外部编辑器时看 `external_editor.rs`。两种原生终端的完整职责见[终端界面](../09-terminal-ui.md)。
+[`kiana-selectors`](../../../crates/kiana-selectors/src/lib.rs) 负责首次设置、会话和配置选择、扩展输入。历史交互入口以及无调用方的状态报告器和面板已移除。旧 SDK 界面组件已按 [ADR-022](../decisions/ADR-022-LEGACY-WIDGETS.md) 移除。改会话选择器时从 `components/` 找组件，改外部编辑器时看 `external_editor.rs`。两种原生终端的完整职责见[终端界面](../09-terminal-ui.md)。
 
 ### `kiana-server`
 

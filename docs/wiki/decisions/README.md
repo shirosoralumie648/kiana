@@ -14,6 +14,8 @@
 | [ADR-020](ADR-020-ACCOUNT-PM.md) | 账号管家、设备派工、存储和审批 | 对照[多设备运行路径](../17-account-pm.md)和两套部署测试 |
 | [ADR-021](ADR-021-KIANA-IDE.md) | Kiana IDE 的 Code - OSS 上游、桌面核心、审批和事件恢复 | 对照 [Linux 安装包与真实窗口测试](../../../.github/workflows/ide.yml) |
 
+| [ADR-022](ADR-022-LEGACY-WIDGETS.md) | 移除未承诺的旧界面组件兼容层 | 独立 UI 基础控件和 headless SDK 保留 |
+
 ## Work 领域决策记录
 
 ADR-W01 至 ADR-W14 是历史设计记录，最初对应已退出维护的 Master PRD v2.2。原 PRD 不在本 Wiki 中维护。每篇记录保留当时的约束、取舍和验收目标，其中实现程度不同。文中的“已决策”说明当时的设计决定，不表示所有目标都已完成或通过验收。

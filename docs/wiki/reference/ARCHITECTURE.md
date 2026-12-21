@@ -1622,7 +1622,7 @@ tool_search/tool.rs   extensions/tool-search/tool.ts。
 #### `kiana-interactive`（阶段 7，含会话命令）
 
 > 本节记录早期迁移设计。当前选择器位于 `kiana-selectors`，SDK 组件位于
-> `kiana-coding-agent/src/sdk_widgets`。Agent 和 Work 的运行入口见[现行架构](../03-architecture.md)。
+> `kiana-coding-agent/src/sdk_widgets`（现已按 [ADR-022](../decisions/ADR-022-LEGACY-WIDGETS.md) 移除）。Agent 和 Work 的运行入口见[现行架构](../03-architecture.md)。
 
 ```
 assets/mod.rs                             modes/interactive/assets/。

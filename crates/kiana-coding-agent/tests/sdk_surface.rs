@@ -20,7 +20,6 @@ use kiana_coding_agent::{
     // cli/args.ts
     Args,
     // modes/interactive/components/index.ts
-    AssistantMessageComponent,
     BorderedLoader,
     CONFIG_DIR_NAME,
     // core/session-manager.ts
@@ -36,7 +35,6 @@ use kiana_coding_agent::{
     CreateAgentSessionServicesOptions,
     // core/model-runtime.ts
     CreateModelRuntimeOptions,
-    CustomEditor,
     // core/compaction
     DEFAULT_COMPACTION_SETTINGS,
     // core/event-bus.ts
@@ -56,7 +54,6 @@ use kiana_coding_agent::{
     ExtensionRuntime,
     ExtensionToolContext,
     ExtensionUIContext,
-    FooterComponent,
     // modes
     LoadExtensionsResult,
     // main.ts
@@ -65,7 +62,6 @@ use kiana_coding_agent::{
     ModelRuntime,
     // core/model-resolver.ts
     ModelScopeDiagnostic,
-    ModelSelectorComponent,
     ParsedSkillBlock,
     PrintModeOptions,
     // core/trust-manager.ts
@@ -82,7 +78,6 @@ use kiana_coding_agent::{
     SessionHeader,
     SessionInfo,
     SessionManager,
-    SessionSelectorComponent,
     SessionStats,
     // core/settings-manager.ts
     SettingsManager,
@@ -93,9 +88,7 @@ use kiana_coding_agent::{
     // theme
     Theme,
     ThemeColor,
-    ThemeSelectorComponent,
     ToolDefinition,
-    ToolExecutionComponent,
     TuiMode,
     VERSION,
     WorkId,

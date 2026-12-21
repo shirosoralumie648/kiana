@@ -32,8 +32,7 @@
 //!
 //! # 注意事项
 //!
-//! - `modes/interactive/components/index::*` 是 glob 重导出，会把该模块的全部公开项带进来；
-//!   同一模块内两个显式 `pub use` 若引入同名条目会导致编译错误，不会被静默覆盖。
+//! - 基础控件从 `kiana_tui::ui_kit` 逐项导出，旧交互组件的处理见 ADR-022。
 //! - camelCase 别名只是同一个条目的第二个名字（rustdoc 显示为重导出），不增加类型身份。
 //!   `tests/sdk_surface.rs` 对其中一部分别名（如 `parseArgs`、`keyHint`、`renderDiff`）
 //!   做存在性检查；`calculateContextTokens`、`convertToLlm`、`createCodingTools` 等多数
@@ -454,16 +453,23 @@ pub use kiana_server::{
     run_print_mode, run_rpc_mode,
 };
 
-// ============================================================================
-// modes/interactive/components/index.ts
-// ============================================================================
-
-pub use crate::sdk_widgets::components::index::*;
-// camelCase 别名（TS index.ts 的 `modes/interactive/components/index.ts` 函数名）。
-pub use crate::sdk_widgets::components::index::{
-    key_hint as keyHint, key_text as keyText, raw_key_hint as rawKeyHint,
-    render_diff as renderDiff, truncate_to_visual_lines as truncateToVisualLines,
+// Shared UI primitives remain available independently of legacy widgets.
+pub use kiana_tui::ui_kit::bordered_loader::BorderedLoader;
+pub use kiana_tui::ui_kit::countdown_timer::CountdownTimer;
+pub use kiana_tui::ui_kit::diff::{RenderDiffOptions, render_diff};
+pub use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+pub use kiana_tui::ui_kit::keybinding_hints::{key_hint, key_text, raw_key_hint};
+pub use kiana_tui::ui_kit::kiana_logo::{kiana_logo_lines, kiana_wordmark, supports_kiana_logo};
+pub use kiana_tui::ui_kit::themed_text::ThemedText;
+pub use kiana_tui::ui_kit::visual_truncate::{
+    VisualLinePreview, VisualTruncateResult, truncate_to_visual_lines,
 };
+
+pub use kiana_tui::ui_kit::diff::render_diff as renderDiff;
+pub use kiana_tui::ui_kit::keybinding_hints::{
+    key_hint as keyHint, key_text as keyText, raw_key_hint as rawKeyHint,
+};
+pub use kiana_tui::ui_kit::visual_truncate::truncate_to_visual_lines as truncateToVisualLines;
 
 // ============================================================================
 // modes/interactive/theme/theme.ts

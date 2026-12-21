@@ -44,7 +44,6 @@ mod pm_remote;
 mod product;
 pub mod protocol_cli;
 pub mod sdk_exports;
-pub mod sdk_widgets;
 pub mod self_update;
 pub mod sessions_cli;
 pub mod stats_cli;

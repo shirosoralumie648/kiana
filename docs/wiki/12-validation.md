@@ -313,12 +313,12 @@ cargo test --locked --offline -p kiana-ai --test compat_env --test compat_schema
   --test anthropic_temperature_compat \
   --no-fail-fast -- --test-threads=1
 env -u COLORTERM -u FORCE_COLOR TERM=xterm-256color NO_COLOR=1 cargo test --locked --offline -p kiana-coding-agent \
-  --lib --test components_footer \
+  --lib \
   --no-fail-fast -- --test-threads=1
 for depth in 1 2 3
 do
   env -u COLORTERM TERM=xterm-256color NO_COLOR=1 FORCE_COLOR="$depth" \
-    cargo test --locked --offline -p kiana-coding-agent --lib --test components_footer \
+    cargo test --locked --offline -p kiana-coding-agent --lib \
       --no-fail-fast -- --test-threads=1 || exit 1
 done
 cargo test --locked --offline -p kiana-tools --test read --test read_text --test read_large \

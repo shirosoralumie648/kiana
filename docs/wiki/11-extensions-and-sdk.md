@@ -59,6 +59,8 @@ Codemode 是由模型提交短 JavaScript 程序以组合多个工具调用的�
 
 LSP 配置指定命令、参数、环境、文件匹配规则、项目根标记及启动、请求和关闭的超时。服务器未匹配、进程启动失败、请求取消或超时都应作为明确错误处理。工作区编辑需要校验路径和文档版本，防止把过时诊断中的位置直接用于当前文件。
 
+旧版 `kiana-coding-agent::sdk_widgets` 及其组件再导出已移除；终端界面由原生 Agent 和 Work 维护。独立的 `kiana-tui` 共用控件仍保留。详见 [ADR-022](decisions/ADR-022-LEGACY-WIDGETS.md)。
+
 ## Headless 协议与 SDK
 
 `kiana-protocol` 声明 headless JSONL 的初始化、输入、事件、权限请求和终局结果，并可生成带版本的 JSON Schema 与 TypeScript 声明。`kiana-server` 的 print/headless 服务与 `kiana-coding-agent` CLI 构成服务端。Rust SDK、Python SDK 与 TypeScript SDK 均启动本地 `kiana` 可执行文件，通过其标准输入输出交换 `stream-json` 消息。
