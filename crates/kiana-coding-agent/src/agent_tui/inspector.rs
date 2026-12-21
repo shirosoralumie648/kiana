@@ -119,6 +119,9 @@ impl Ui {
         let history = kiana_session::context_command::tool_history(&report)
             .map(|line| format!("\n{line}"))
             .unwrap_or_default();
+        let edits = kiana_session::context_command::edit_summary(&self.session)
+            .map(|text| format!("\n{text}"))
+            .unwrap_or_default();
         let archived = if report.archived.is_empty() {
             String::new()
         } else {
@@ -129,7 +132,7 @@ impl Ui {
             )
         };
         Ok(format!(
-            "下次请求估算   ·   {} / {window}\n消息 {}   ·   系统提示 {}   ·   本轮上下文 {}   ·   工具定义 {}{history}{archived}\n最近一次请求缓存命中 {last}\n底栏显示当前会话的占用估算。用 /context all 查看请求分段和指令来源。",
+            "下次请求估算   ·   {} / {window}\n消息 {}   ·   系统提示 {}   ·   本轮上下文 {}   ·   工具定义 {}{history}{archived}\n最近一次请求缓存命中 {last}\n底栏显示当前会话的占用估算。用 /context all 查看请求分段和指令来源。{edits}",
             report.total_tokens,
             report.segment_tokens,
             report.prompt_tokens,

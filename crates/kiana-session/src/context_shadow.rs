@@ -4,9 +4,8 @@
 //! 不修改消息、工具或压缩状态。两次捕获可以 [`ContextShadow::diff`] 比较，宿主可
 //! 在真正执行动作之前预览上下文变化。
 //!
-//! **不实现 Enforce**：按 ADR，Enforce 需要先补 `peek` API 并通过逐字节门禁，
-//! 当前阶段只提供 Shadow。`is_enforced()` 恒为 `false`，避免调用方误以为影子
-//! 会约束真实请求。
+//! 独立捕获只做预览。会话额外挂载当前 Work 最近的编辑记录。实际分发的
+//! 完整请求通过字节校验且流已启动时才标为已执行。
 
 use std::collections::HashMap;
 
@@ -17,12 +16,13 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextShadow {
     report: ContextReport,
+    edit: Option<crate::context_edits::EditStatus>,
 }
 
 impl ContextShadow {
     /// 从现有的 `context_report` 捕获（只读）。
     pub fn capture(report: ContextReport) -> Self {
-        Self { report }
+        Self { report, edit: None }
     }
 
     /// 底层报告。
@@ -45,9 +45,19 @@ impl ContextShadow {
         self.report.all_segments()
     }
 
-    /// Shadow 永远不修改真实请求；Enforce 未实现。
+    pub(crate) fn with_edit(mut self, edit: Option<crate::context_edits::EditStatus>) -> Self {
+        self.edit = edit;
+        self
+    }
+
+    /// Current Work's last exact, non-content edit diff and accounting.
+    pub fn edit_status(&self) -> Option<&crate::context_edits::EditStatus> {
+        self.edit.as_ref()
+    }
+
+    /// True only after byte-verified dispatch starts a provider stream.
     pub fn is_enforced(&self) -> bool {
-        false
+        self.edit.as_ref().is_some_and(|view| view.enforced)
     }
 
     /// 与另一次影子快照比较。按 `(kind, label, role)` 分组、组内按出现顺序配对，
@@ -103,7 +113,16 @@ impl ContextShadow {
 
     /// 序列化成 JSON 值（报告本身已是 camelCase）。
     pub fn to_json(&self) -> Value {
-        serde_json::to_value(&self.report).unwrap_or(Value::Null)
+        let mut value = serde_json::to_value(&self.report).unwrap_or(Value::Null);
+        if let Some(edit) = &self.edit
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "contextEdit".to_owned(),
+                serde_json::to_value(edit).unwrap_or(Value::Null),
+            );
+        }
+        value
     }
 
     /// `kiana-json` 编码（JS 数字/键序语义）。

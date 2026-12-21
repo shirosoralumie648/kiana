@@ -1067,6 +1067,46 @@
                 "shadow",
                 "on"
               ]
+            },
+            "edits": {
+              "type": "string",
+              "enum": [
+                "off",
+                "shadow",
+                "enforce"
+              ]
+            },
+            "manager": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "pmTier": {
+                  "type": "string",
+                  "enum": [
+                    "strong",
+                    "standard",
+                    "small"
+                  ]
+                },
+                "smallModels": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "strongModels": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
             }
           }
         }

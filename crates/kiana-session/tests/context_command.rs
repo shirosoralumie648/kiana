@@ -166,7 +166,7 @@ async fn context_command_reports_bad_args_and_busy_session() {
         .await;
         assert_eq!(
             execute_headless(&harness.session, "/context foo").await,
-            Some(Err("Usage: /context [all]".into()))
+            Some(Err("Usage: /context [all | peek | undo [id]]".into()))
         );
         assert_eq!(
             format_context_error(AgentSessionError::NoModelSelected),

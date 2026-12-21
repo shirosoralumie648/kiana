@@ -23,10 +23,11 @@ const HANDOFF: &str = "dispatch_project";
 const SOURCE: &str = "peek_source";
 const ARTIFACT: &str = "peek_artifact";
 const VERIFY: &str = "verify_submission";
+const CONTEXT: &str = "propose_context_edit";
 const EDIT: &str = "edit_workbench";
 
 pub(super) fn is_pm_tool(name: &str) -> bool {
-    matches!(name, SOURCE | ARTIFACT | EDIT | VERIFY | HANDOFF)
+    matches!(name, SOURCE | ARTIFACT | EDIT | CONTEXT | VERIFY | HANDOFF)
 }
 
 pub(super) fn worker_tool(name: &str, managed: bool) -> bool {
@@ -137,6 +138,7 @@ impl Core {
         }
         if focused && (active("task") || active("update_plan")) {
             expose(EDIT);
+            expose(CONTEXT);
         }
         result
     }
@@ -180,8 +182,10 @@ impl Core {
         for message in messages.iter_mut().rev() {
             match message {
                 AgentMessage::Standard(Message::ToolResult(result))
-                    if matches!(result.tool_name.as_str(), SOURCE | ARTIFACT | EDIT)
-                        && !current.remove(&result.tool_call_id) =>
+                    if matches!(
+                        result.tool_name.as_str(),
+                        SOURCE | ARTIFACT | EDIT | CONTEXT
+                    ) && !current.remove(&result.tool_call_id) =>
                 {
                     let reference = result
                         .details
@@ -203,7 +207,7 @@ impl Core {
                 AgentMessage::Standard(Message::Assistant(assistant)) => {
                     for block in &mut assistant.content {
                         if let AssistantContentBlock::ToolCall(call) = block
-                            && call.name == EDIT
+                            && matches!(call.name.as_str(), EDIT | CONTEXT)
                         {
                             // Notes can be superseded before the next model call.
                             call.arguments
@@ -296,6 +300,7 @@ impl Core {
         match name {
             ARTIFACT => self.peek_artifact(&header, args),
             EDIT => self.edit_workbench(&header, args),
+            CONTEXT => self.propose_context_edit(args),
             _ => Err("Unknown PM tool.".into()),
         }
     }
@@ -458,6 +463,11 @@ impl Core {
                     "work_id":{"type":"integer","minimum":1},
                     "run_id":{"type":"string","minLength":1}
                 },"required":["work_id","run_id"],"additionalProperties":false}),
+            ),
+            (
+                CONTEXT,
+                "Inspect or propose edits to earlier PM replies in the current Work. Call peek first. Pass the returned base, ordered editable IDs and a short reason per change. Use complete, verbatim lines for rewrite. No user, system or tool content is editable.",
+                crate::context_edits::tool_schema(),
             ),
             (
                 EDIT,

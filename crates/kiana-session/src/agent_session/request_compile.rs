@@ -10,6 +10,7 @@ use kiana_ai::{AiError, AiErrorKind};
 use kiana_config::settings::WorkContextCompiler as Mode;
 
 use kiana_tools::definition::archive::OutputArchive;
+mod edits;
 mod native;
 mod report;
 use report::Report;
@@ -21,6 +22,7 @@ pub(super) struct Pending {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Contract {
+    writable_owner: Option<String>,
     revision: u64,
     intent: u64,
     run: Option<String>,
@@ -71,7 +73,15 @@ impl Contract {
             .values()
             .map(|f| f.correction.clone())
             .collect();
+        let writable_owner = record
+            .current
+            .as_ref()
+            .map(|w| &w.owner.0)
+            .or_else(|| header.as_ref().map(|h| &h.owner_conversation_id))
+            .filter(|owner| record.is_writable_by(owner))
+            .cloned();
         Self {
+            writable_owner,
             revision,
             run,
             intent: control.intent_revision,
@@ -96,6 +106,7 @@ pub(super) struct Binding {
     workspace: WorkspaceDigest,
     epoch: ContextEpoch,
     mode: Mode,
+    controls: kiana_config::settings::WorkContextControls,
     purpose: RequestPurpose,
 }
 
@@ -141,10 +152,16 @@ impl Core {
             contract.locked = None;
             contract.facts.clear();
         }
-        let marker = self.with_session(|manager| {
+        let (marker, pinned_uid) = self.with_session(|manager| {
             crate::work_context::work_branch_rev(manager)
                 .find(|e| crate::work_context::focus_work_id(e).is_some())
-                .map(|e| e.id().to_owned())
+                .map(|e| {
+                    (
+                        Some(e.id().to_owned()),
+                        crate::work_context::focus_work_uid(e) == Some(work.as_str()),
+                    )
+                })
+                .unwrap_or_default()
         });
         let permission = lock(&self.permissions)
             .as_ref()
@@ -170,7 +187,19 @@ impl Core {
             .filter(|(uid, _)| uid == work.as_str() && purpose == RequestPurpose::MainTurn)
             .map(|(_, digest)| digest.clone());
         let tier = lock(&self.compiler.tier).clone();
+        let controls = if purpose == RequestPurpose::MainTurn
+            && mode == Mode::On
+            && id.is_some()
+            && pinned_uid
+            && self.is_pm()
+            && contract.writable_owner.as_ref() == Some(&session)
+        {
+            self.settings_manager.get_work_context_controls()
+        } else {
+            Default::default()
+        };
         Some(Binding {
+            controls,
             session,
             work,
             authority,
@@ -185,7 +214,7 @@ impl Core {
     }
 }
 
-fn denied(message: impl std::fmt::Display) -> AiError {
+pub(super) fn denied(message: impl std::fmt::Display) -> AiError {
     AiError::new(
         AiErrorKind::Request,
         format!("Work 上下文编译失败，请求未发送。{message}"),
@@ -287,6 +316,7 @@ pub(super) fn verify_dispatch_attestation(
 
 #[derive(Default)]
 pub(super) struct Runtime {
+    edits: edits::State,
     attachment: Mutex<Option<(String, Digest)>>,
     pub(super) tier: Mutex<
         Option<(

@@ -441,7 +441,7 @@ async fn context_headless_accepts_only_the_all_argument() {
         assert!(!all.contains("Instruction diagnostics"));
         assert_eq!(
             execute_headless(&session, "/context foo").await,
-            Some(Err("Usage: /context [all]".into()))
+            Some(Err("Usage: /context [all | peek | undo [id]]".into()))
         );
     })
     .await;

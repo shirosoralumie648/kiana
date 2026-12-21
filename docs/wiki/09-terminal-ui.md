@@ -51,6 +51,8 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 
 [扩展注册](../../crates/kiana-config/src/models/runtime/registration.rs)在启动时合并为一批，本地刷新完成后再绑定临时密钥、读取指定渠道目录。运行时新增或移除单个渠道仍会触发后台刷新。
 
+`/context peek` 查看下一次请求的分段、字节和受保护范围。显式开启 [PM 编辑](user/subagents.md) 后，`/context` 显示最近的变更与请求状态，`/context undo` 在下一次请求恢复原投影。
+
 底栏显示会话投影的估算值，回合结束、换模型或执行 Work 命令后重新计算。`/context` 估算下一次请求，包含工具定义等内容。`/context all` 展示完整报告。`/status` 汇总当前会话和配置文件路径，`/runtime` 读取脱敏的运行时报告。
 
 原生会话在读取命令目录和进入事件循环后都会接收扩展消息。`notify` 生成本地通知，`setStatus` 和 `setWidget` 分别按键更新或清除文本，在 `/status` 展开。它们不参与输入历史、回复复制和模型请求。

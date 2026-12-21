@@ -310,14 +310,16 @@ impl AgentSession {
 
     /// 捕获一次只读 Context Shadow（Phase 4）。
     ///
-    /// 复用 [`Self::context_report`]；不修改消息、工具或压缩状态。Enforce 未实现：
-    /// 影子只是预览，`ContextShadow::is_enforced()` 恒为 `false`。
+    /// 复用 [`Self::context_report`]，并附当前 Work 最近一次校验的编辑差异。
+    /// 捕获操作不会执行额外推理、修改会话或消费授权。
     pub fn context_shadow(
         &self,
         options: ContextReportOptions,
     ) -> Result<crate::context_shadow::ContextShadow, AgentSessionError> {
-        self.context_report(options)
-            .map(crate::context_shadow::ContextShadow::capture)
+        self.context_report(options).map(|report| {
+            crate::context_shadow::ContextShadow::capture(report)
+                .with_edit(self.context_edit_status())
+        })
     }
 
     /// `abortCompaction()`。

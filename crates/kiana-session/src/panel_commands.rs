@@ -236,6 +236,7 @@ pub async fn execute_headless(
                 .get_context_usage()
                 .is_some_and(|usage| usage.tokens.is_some()))
     {
+        session.refresh_context_edit_scope().await;
         return Some(crate::context_command::execute_context(session, args));
     }
     if let Some(result) = crate::readonly_commands::execute_named(session, name, args) {

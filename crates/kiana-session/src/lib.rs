@@ -39,6 +39,7 @@ pub mod checkpoint;
 pub mod cockpit_projection;
 pub mod command_registry;
 pub mod context_command;
+pub mod context_edits;
 pub mod context_shadow;
 pub mod continuity;
 pub mod doctor;

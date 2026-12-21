@@ -421,6 +421,9 @@ impl Core {
         if entry_type != "kiana.work.compile" {
             self.invalidate_work_scope();
         }
+        if entry_type == crate::work_context::ACTIVE_WORK_CUSTOM_TYPE {
+            self.context_focus_changed();
+        }
         if let Some(entry) = entry {
             self.emit(AgentSessionEvent::EntryAppended { entry });
         }

@@ -2,7 +2,7 @@
 
 > **Superseded（Work 模型，2026-11-11）**：本文档的“一条 WorkRecord = 一个 Work、resume 分配新 WorkId”模型由[Work domain model](../reference/implementation/WORK-DOMAIN-MODEL.md)取代；事件/持久化机制仍可参考。
 
-- 状态：已接受（Phase 0、Phase 1a、Phase 1b、Phase 1c、Phase 2、Phase 3 已实施；Phase 4 的 profile facet 与只读 Context Shadow 已实施，其余按本文档延后）。
+- 状态：已接受（Phase 0、Phase 1a、Phase 1b、Phase 1c、Phase 2、Phase 3 已实施；Phase 4 已实现 profile facet、Context Shadow 和显式启用的 PM 编辑，其余按本文档延后）。
 - 日期：2026-11-08（2026-11-09 增补第二批参考并完成 Phase 1 调研）
 - 相关：`crates/kiana-session`、`crates/kiana-durable`、`agent_definition`、`subagent`、`acceptance`、[Durable 设计记录](durable.md)
 
@@ -53,8 +53,8 @@ Kiana 已经是「高保真单 Agent 执行内核 + 扩展与治理底座 + 一�
    规则。子代理的前台执行仍由 `AgentSession` 在 LocalSet 上驱动。
 4. **一律可加性、opt-in、可回滚。** 默认路径的事件顺序、JSON 键序、落盘格式、错误文案、
    默认值与超时不变；新能力默认关闭。
-5. **Context Compiler 暂不实施。** 现有上下文管线是唯一实现；在没有 `peek` API 与
-   逐字节门禁之前，Shadow 也会与 `take()` 语义冲突。
+5. **编译与编辑在同一条请求管线中完成。** [ADR-W03](ADR-W03.md) 规定 D2 的编译范围。
+   `peek` 不消耗授权。PM 只能在用户显式启用后编辑，并须通过逐字节校验。
 6. **Agent Profile 复用并渐进扩展 `AgentDefinition`。** 不新建第三个 profile 类型，
    避免与 `AgentDefinition` / `AgentOptions` 形成三套身份。
 7. **明确出界：** Dynamic 编排、跨 Agent 共享上下文、自适应调度、A2A wire protocol、
@@ -402,7 +402,7 @@ Kiana 已经是「高保真单 Agent 执行内核 + 扩展与治理底座 + 一�
 - `subagent/work_store.rs`：账本提交产生 `kiana.work.commit` span（operation/id/
   runId/status）。
 - `context_shadow.rs` 单测与 `tests/context_report_wiring.rs`：只读捕获、diff
-  配对、`kiana-json` 编码、`is_enforced() == false` 且不追加会话消息。
+  配对、`kiana-json` 编码，默认 `is_enforced() == false` 且不追加会话消息。
 - `agent_definition` 单测：facet 解析、旧文件兼容、`schemaVersion: 1` 与 facet
   组合被拒、重复 capability 被拒、JSON 路径同一校验。
 - `tests/background_durable.rs` / `tests/continuity_wiring.rs` 保持通过（helper
@@ -535,7 +535,7 @@ Kiana 已经是「高保真单 Agent 执行内核 + 扩展与治理底座 + 一�
   遥测失败不会吞掉或回滚事务。既有 `SessionTelemetry` 的 agent-run/turn span
   不变。
 
-### Phase 4：Profile facet、Context Shadow、审批与长期自主（facets + Shadow 已实施）
+### Phase 4：Profile facet、Context Shadow、审批与长期自主（已实现 facets、Shadow 与 PM 编辑）
 
 **已实施（默认关闭/只读，不改变既有行为）：**
 
@@ -550,8 +550,11 @@ Kiana 已经是「高保真单 Agent 执行内核 + 扩展与治理底座 + 一�
 - Context Shadow：`AgentSession::context_shadow(options)` 复用 `context_report`
   捕获只读快照（`ContextShadow`），提供总 token、利用率、分段与两次快照的
   `diff`（按 `(kind, label, role)` 分组、组内按出现顺序配对）。它不修改消息、
-  工具或压缩状态；`is_enforced()` 恒为 `false`。Enforce 未实现：按 ADR 仍需先补
-  `peek` API 并通过逐字节门禁。
+  工具或压缩状态。`AgentSession::peek_context()` 给出当前投影的分段与来源。
+  `ShadowEdit` 验证当前授权范围内带内容摘要的目标，重新构造并比对完整请求字节。
+  `tests/work_engine/context_edits.rs` 验证预览、发送、撤销、自动整理和切换隔离。
+  分支内提议、应用和撤销使用 `kiana.pm.context_edit.v1` 记录。只有实际开始发送的编辑
+  才标为 `is_enforced()`，仅从记录重建时不推断发送成功。
 
 **仍延后（按真实需求再排期）：**
 
@@ -652,7 +655,7 @@ Kiana 已经是「高保真单 Agent 执行内核 + 扩展与治理底座 + 一�
    不自动重放有副作用的工具。
 4. ~~是否在 Phase 0 同时修复 `tests_passed` 的证据链？~~ 已实施：子代理运行时会记录
    shell 执行记录，并由 `evaluate_acceptance` 判定。
-5. Context Compiler 是否最终要做；若做，先补 `peek` API 还是接受 Shadow 的局限？
+5. 更多长任务的对照实验能否证明自动整理的收益足以覆盖额外推理成本？
 6. 是否提供 work 级审批通道；若提供，如何与现有 `PermissionEngine` 组合？
 
 ## 参考阅读顺序

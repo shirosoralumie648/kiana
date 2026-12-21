@@ -287,6 +287,25 @@ impl SessionManager {
         self.with_refreshed_writer(|manager| manager.append_custom_to_history(custom_type, data))
     }
 
+    /// Check the caller's branch and ownership predicate after adopting any
+    /// external changes and under the same writer lease as the append.
+    /// A stale snapshot returns `None` without creating an entry.
+    pub fn append_custom_if(
+        &mut self,
+        custom_type: &str,
+        data: JsonValue,
+        check: impl FnOnce(&Self) -> bool,
+    ) -> Result<Option<String>, SessionManagerError> {
+        self.with_refreshed_writer(|manager| {
+            if !check(manager) {
+                return Ok(None);
+            }
+            manager
+                .append_custom_to_history(custom_type, Some(data))
+                .map(Some)
+        })
+    }
+
     /// 在持锁并已校验历史的情况下追加自定义条目。
     pub(crate) fn append_custom_to_history(
         &mut self,

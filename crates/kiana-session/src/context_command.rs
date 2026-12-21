@@ -15,12 +15,20 @@ use crate::agent_session::{AgentSession, AgentSessionError};
 use crate::panel_commands::sanitize_status_text;
 
 /// `/context` 的参数用法。
-pub const CONTEXT_COMMAND_USAGE: &str = "Usage: /context [all]";
+pub const CONTEXT_COMMAND_USAGE: &str = "Usage: /context [all | peek | undo [id]]";
 
 pub(crate) fn execute_context(session: &AgentSession, args: &str) -> Result<String, String> {
     let all = match args {
         "" => false,
         "all" => true,
+        "peek" => {
+            if session.is_streaming() || session.is_compacting() {
+                return Err("请等待本轮结束后再查看请求。".into());
+            }
+            return describe_peek(session);
+        }
+        "undo" => return undo(session, None),
+        _ if args.starts_with("undo ") => return undo(session, Some(args["undo ".len()..].trim())),
         _ => return Err(CONTEXT_COMMAND_USAGE.to_string()),
     };
     if session.is_streaming() || session.is_compacting() {
@@ -29,12 +37,106 @@ pub(crate) fn execute_context(session: &AgentSession, args: &str) -> Result<Stri
     let report = session
         .context_report(ContextReportOptions::default())
         .map_err(format_context_error)?;
-    Ok(format_context_report(
+    let mut text = format_context_report(
         &report,
         &session.instruction_snapshot(),
         Path::new(session.session_manager().get_cwd()),
         all,
+    );
+    if let Some(extra) = edit_summary(session) {
+        text.push('\n');
+        text.push_str(&extra);
+    }
+    Ok(text)
+}
+
+fn undo(session: &AgentSession, id: Option<&str>) -> Result<String, String> {
+    let restored = session.undo_context_edit(id)?;
+    Ok(format!(
+        "已撤销编辑 {}，下一次请求将使用原始投影。",
+        sanitize_status_text(&restored)
     ))
+}
+
+fn describe_peek(session: &AgentSession) -> Result<String, String> {
+    let peek = session.peek_context()?;
+    let mut output = format!("下一次请求预览 · {} 字节 · {}\n", peek.bytes, peek.base);
+    for segment in &peek.segments {
+        let label = if segment.editable {
+            "可编辑"
+        } else {
+            "保护"
+        };
+        let _ = writeln!(
+            output,
+            "{}  {}  {} 字节  {label}",
+            segment.id, segment.source, segment.bytes
+        );
+        if let Some(excerpt) = &segment.excerpt {
+            let _ = writeln!(output, "  {}", sanitize_status_text(excerpt));
+        }
+    }
+    if let Some(extra) = edit_summary(session) {
+        output.push_str(&extra);
+    }
+    Ok(output)
+}
+
+/// Share the final byte diff with both the terminal status panel and print mode.
+pub fn edit_summary(session: &AgentSession) -> Option<String> {
+    let view = session.context_edit_status()?;
+    let state = match view.status.as_str() {
+        "shadow" => "仅预览",
+        "pending" => "待下一次请求复核",
+        "recorded" => "已记录，发送状态未确认",
+        "enforced" => "已应用",
+        "undo" => "已撤销",
+        "restored" => "已恢复",
+        "timeout" => "整理超时，沿用原请求",
+        "unchanged" | "no-candidates" => "保持原样",
+        "model-unavailable" => "未找到同一服务地址的指定模型",
+        _ => "提议未采用",
+    };
+    let who = if view.manager {
+        "上下文经理"
+    } else {
+        "PM 上下文"
+    };
+    let mut text = format!("{who} · {state}");
+    if let Some(diff) = view.diff {
+        let _ = write!(text, " · {} → {} 字节", diff.before_bytes, diff.after_bytes);
+        for change in diff.changes {
+            let _ = write!(
+                text,
+                "\n  {} {} · {}",
+                change.op.name(),
+                sanitize_status_text(&change.targets.join(", ")),
+                sanitize_status_text(&change.reason)
+            );
+        }
+    }
+    if let Some(usage) = view.usage {
+        let cost = usage
+            .provider_usd
+            .map(|x| format!("账单 {x:.6} USD"))
+            .or_else(|| usage.estimated_usd.map(|x| format!("估算 {x:.6} USD")))
+            .unwrap_or_else(|| "费用未知".into());
+        let _ = write!(
+            text,
+            "\n  额外调用 · 输入 {} · 输出 {} · 缓存读 {} / 写 {} · {} ms · {cost}",
+            usage.input, usage.output, usage.cache_read, usage.cache_write, usage.elapsed_ms
+        );
+    }
+    text.push_str("\n/context peek");
+    if let Some(id) = view.entry_id
+        && matches!(
+            view.status.as_str(),
+            "pending" | "recorded" | "enforced" | "rejected"
+        )
+    {
+        let _ = write!(text, " · /context undo {}", sanitize_status_text(&id));
+    }
+    Some(text)
 }
 
 /// 保留会话错误的原始文案，包括模型选择与登录提示的换行。

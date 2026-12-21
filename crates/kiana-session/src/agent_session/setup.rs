@@ -499,7 +499,7 @@ pub(super) fn wrap_stream_with_session_policy(
                 *lock(&last_scope_error) = Some(error.clone());
                 return Err(error.to_ai_error());
             }
-            let (context, report) = verify_dispatch_attestation(
+            let (context, mut report) = verify_dispatch_attestation(
                 &core,
                 &model,
                 context,
@@ -508,6 +508,13 @@ pub(super) fn wrap_stream_with_session_policy(
                 false,
                 None,
             )?;
+            let context = match &mut report {
+                Some(report) => report
+                    .prepare_edits(&core, &model, context)
+                    .await
+                    .map_err(request_compile::denied)?,
+                None => context,
+            };
             let mut options = options;
             if apply_policy_in_wrapper {
                 let mut simple = options.take().unwrap_or_default();

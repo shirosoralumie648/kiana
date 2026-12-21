@@ -98,6 +98,8 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 | --- | --- |
 | `/init` | 展开内置 prompt 模板，要求模型分析仓库，记录常用命令、单测运行方式和整体架构，并创建 `AGENTS.md`。已有 `AGENTS.md` 时模板要求提出改进建议。模板写文件依赖模型和正常的工具权限。 |
 | `/context` | 在空闲会话显示 `Context Usage`。有已加载指令时列出 `Instruction Files (N)`，包含路径、字节、估算 token、来源及适用的导入父文件。 |
+| `/context peek` | 预览当前请求的分段来源和受保护范围，不调用模型。 |
+| `/context undo [id]` | 撤销本 Work 当前已记录的[上下文编辑](subagents.md)，可附记录编号。 |
 | `/context all` | 追加 `Segments` 以及非空的 `Instruction diagnostics (N)`，包括已发现的子目录指令诊断。 |
 
 `/init` 在交互、SDK 的模板展开路径和 print 模式可用。已加载的同名 `init.md` 模板优先，例如 `<agentDir>/prompts/init.md`。内置模板要求新文件以如下内容开头。
@@ -139,7 +141,7 @@ kiana --print "/init"
 | 单文件截断 | `Loaded only {loaded} of {total} bytes from {path} under the {budget}-byte per-file instruction budget` |
 | 总预算截断 | `Loaded only {loaded} of {total} bytes from {path} under the {budget}-byte project instruction budget` |
 | 总预算耗尽 | `Project instruction budget exhausted ({budget} bytes); skipped {count} file(s): {paths}` |
-| `/context` 参数无效 | `Usage: /context [all]` |
+| `/context` 参数无效 | `Usage: /context [all \| peek \| undo [id]]` |
 | 会话正在流式回复或压缩 | `Context report is unavailable while the session is busy` |
 
 导入拒绝原因包括 `outside allowed roots`、`path is a directory`、`unresolvable path` 和 `URL imports are not supported`。环路径用 ` -> ` 连接。预算耗尽且跳过超过五个文件时，路径列表带有 `, ...and {n} more` 后缀。

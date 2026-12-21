@@ -26,6 +26,11 @@ impl SettingsManager {
         super::work_context::compiler_from_settings(self.resolved().value())
     }
 
+    /// Extra PM calls and request edits require user-layer consent.
+    pub fn get_work_context_controls(&self) -> super::WorkContextControls {
+        super::work_context::controls(self.read_state().global_settings.raw.get("work"))
+    }
+
     /// 读取用户层的 Personal PM 派工偏好。项目设置不能改变账号级路由预算。
     pub fn get_work_engagement_settings(&self) -> WorkEngagementSettings {
         self.get_work_engagement_settings_with_diagnostics().0

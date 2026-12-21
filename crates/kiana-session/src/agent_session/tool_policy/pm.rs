@@ -27,6 +27,9 @@ impl Core {
     /// Also deny extension tools shadowing trusted built-in names. Tool names
     /// from a provider or a rewritten argument cannot grant a worker identity.
     pub(in crate::agent_session) fn pm_allows(&self, name: &str) -> bool {
+        if name == "propose_context_edit" && !self.context_edits_available() {
+            return false;
+        }
         if self.is_reserved_tool(name) {
             return true;
         }
@@ -37,7 +40,9 @@ impl Core {
             let allowed = match name {
                 "AskUserQuestion" | "peek_artifact" => true,
                 "dispatch_project" => self.on_pm_home(),
-                "edit_workbench" | "update_plan" => self.active_work_id().is_some(),
+                "edit_workbench" | "propose_context_edit" | "update_plan" => {
+                    self.active_work_id().is_some()
+                }
                 _ => false,
             };
             if !allowed {

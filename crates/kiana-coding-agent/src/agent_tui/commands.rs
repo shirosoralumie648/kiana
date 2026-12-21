@@ -331,7 +331,10 @@ impl Ui {
     ) -> Result<(), String> {
         let text = match name {
             "/status" | "/session" if args.is_empty() => self.session_summary(),
-            "/context" if args.is_empty() => self.request_summary()?,
+            "/context" if args.is_empty() => {
+                self.session.refresh_context_edit_scope().await;
+                self.request_summary()?
+            }
             _ => {
                 let command = if matches!(name, "/runtime" | ":runtime") {
                     match args {

@@ -388,10 +388,43 @@ Work 是宿主 opt-in 的结构化委派协议（[早期 Work 编排记录](../d
 
 ## Context Shadow（Phase 4）
 
-`AgentSession::context_shadow(options)` 复用 `context_report` 捕获只读快照：
-总 token、利用率、工具/prompt/turn-context/消息分段，以及两次快照的 `diff`。
-它不修改消息、工具或压缩状态，`is_enforced()` 恒为 `false`。Enforce 尚未实现：
-需要先补 `peek` API 并通过逐字节门禁。
+先在空闲的 Work 会话输入 `/context peek`。Kiana 会列出当前能预览的分段、来源和字节数。它不会调用模型或消耗一次性授权。未来的输入、扩展转换和新增的工具结果仍会改变实际请求。未启用编辑时只显示元数据。
+
+要让 PM 试提修改，把下列字段合并到用户设置 `~/.kiana/agent/settings.json`，再重新打开会话。两个实验开关默认都关，规则编译器默认在 `shadow` 档。项目设置无法替你同意编辑或选择整理模型。
+
+```json
+{
+  "work": {
+    "context": {
+      "compiler": "on",
+      "edits": "shadow",
+      "manager": {
+        "enabled": false,
+        "model": "provider/model-id",
+        "pmTier": "standard"
+      }
+    }
+  }
+}
+```
+
+1. 切入自己持有的 Work，使用支持 PM 工具的会话。`edits: "shadow"` 允许 PM 用 `propose_context_edit` 先读取 `peek`，再用返回的 `base` 和分段编号提交理由和改动。`/context` 或 `/context all` 显示结果，预览不会改变实际发送的历史。
+2. 将 `edits` 改成 `"enforce"` 才能让 PM 的提议生效。它可删除、压缩改写、合并或置顶最多四段较早的普通助手文本。用户消息、系统指令、硬约束、工作台、推理块、工具调用与结果、当前轮次全部受保护。发送前宿主重新核对授权和每一段，独立重建请求并逐字节比对。过期、增大预算或越界的提议无法生效。
+3. 在 `/context` 查看实际变动、记录编号和整理开销。用 `/context undo` 撤销当前编辑，也可附记录编号防止误撤。原始消息始终保留，下一次请求恢复规则编译结果。切换 Work、权限或分支后，旧提议不能沿用到新范围。
+
+**自动整理会多发请求。** 将 `manager.model` 替换成已配置的精确 `渠道/模型`，再设置 `manager.enabled: true`。它与 `edits` 独立，开启后允许自动应用通过校验的编辑，即使手动工具只预览。只想观察 PM 时请保持 `manager.enabled: false`。
+
+整理模型与 PM 必须使用同一渠道、接口类型和服务地址。每个用户回合最多发起一次整理，候选来自最早的 12 段可编辑回复，每段最多 400 个字符，另附脱敏的目标摘要和 Work 标识摘要。模型不可用、超过 20 秒或结果无效时继续使用原请求。自动整理不会把改动带到下一个用户回合。
+
+| PM 档位 `pmTier` | 整理强度 | 最多影响的段数 |
+| --- | --- | ---: |
+| `strong` | 轻 | 1 |
+| `standard`（默认） | 中 | 2 |
+| `small` | 重 | 4 |
+
+同一设置对象中的 `strongModels` 和 `smallModels` 接受精确的渠道和模型名数组。两者同时命中时优先使用轻档。Kiana 不根据名称猜测档位。
+
+SDK 的 `AgentSession::context_shadow(options)` 仍提供 token 和分段差异。独立捕获快照、仅记录或仅预览都不会令 `is_enforced()` 返回真。只有本次运行确认带编辑的请求进入供应商流式调用，状态才会变成已应用。实现与实验见 [ADR-W03](../decisions/ADR-W03.md) 和 [对照实验](../reference/research-agent-work.md)。
 
 ## 限制与排查
 

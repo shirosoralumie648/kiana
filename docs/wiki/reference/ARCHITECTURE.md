@@ -1780,7 +1780,7 @@ report.rs   evals/src/report.ts。
 
 ## 6. 二进制目标
 
-根 workspace 的 6 个核心二进制如下。
+根 workspace 的 7 个核心二进制如下。
 
 | 二进制 | TS 源 | Rust 位置 | 说明 |
 |---|---|---|---|
@@ -1788,6 +1788,7 @@ report.rs   evals/src/report.ts。
 | `kiana-rpc` | `packages/coding-agent` `exports["./rpc-entry"] = dist/bundle/rpc-entry.js` → `src/rpc-entry.ts` | `crates/kiana-coding-agent/src/bin/kiana-rpc.rs`（`[[bin]] name = "kiana-rpc"`） | 等价于 `kiana --mode rpc`，但**先**设置 `process.title = "kiana-rpc"`、`KIANA_CODING_AGENT=true`、`AI_AGENT=kiana`，并静默 `process.emitWarning`；`RpcClient` 默认 spawn `node dist/cli.js --mode rpc`，Rust 侧改为 spawn 自身可执行文件 + `--mode rpc`（`cliPath` 缺省值从 `dist/cli.js` 变为 `std::env::current_exe()`，这是**唯一**允许的行为差异，且只影响 `RpcClient` 的默认参数） |
 | `kiana-host` | 原生宿主 | `crates/kiana-host/src/main.rs`（自动发现） | 本地 HTTP sidecar、WP21 v3 stdio、ACP stdio |
 | `kiana-env` | `packages/env/daemon`（已是 Rust：`kiana-env serve --token <hex>`） | `crates/kiana-env/src/main.rs`（`[[bin]] name = "kiana-env"`） | 远端执行守护进程，使用 `kiana-json` 编解码帧协议 |
+| `kiana-context-trial` | 本地对照实验 | `crates/kiana-evals/src/context_trial/main.rs` | 捕获 PM 的 D2 请求，验证各组编辑、约束和 Work 隔离 |
 | `kiana-ai` | `packages/ai` `bin.kiana-ai = dist/cli.js` → `src/cli.ts` | `crates/kiana-ai/src/bin/kiana-ai.rs`（`[[bin]] name = "kiana-ai"`） | 交互式 OAuth 配置 CLI（`auth.json`）；`readline` 的等价物用 `std::io::stdin` 行读取 |
 | `kiana-evals` | `packages/evals`（私有，`node --experimental-strip-types src/cli.ts`） | `crates/kiana-evals/src/main.rs`（`[[bin]] name = "kiana-evals"`） | 支持 Docker 化文档增益评测和原生评测套件 |
 

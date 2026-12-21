@@ -8,6 +8,8 @@ use kiana_session_core::work_protocol::partitions::{
 };
 
 pub(in crate::agent_session) struct Report {
+    binding: Option<Binding>,
+    applied: Option<String>,
     session: String,
     purpose: RequestPurpose,
     mode: Mode,
@@ -71,6 +73,8 @@ impl Report {
             attestation_ref: Some(plan.envelope_digest.0.clone()),
         };
         Self {
+            binding: binding.controls.enabled().then(|| binding.clone()),
+            applied: None,
             session: binding.session.clone(),
             purpose: binding.purpose,
             mode: binding.mode,
@@ -88,11 +92,47 @@ impl Report {
         }
     }
 
+    /// Only focused, user-enabled MainTurn requests have an edit binding.
+    pub(in crate::agent_session) async fn prepare_edits(
+        &mut self,
+        owner: &Weak<Core>,
+        model: &Model,
+        request: TranscriptContext,
+    ) -> Result<TranscriptContext, String> {
+        let Some(binding) = self.binding.as_ref() else {
+            return Ok(request);
+        };
+        let core = owner.upgrade().ok_or("会话已关闭。")?;
+        let (request, applied) = Box::pin(edits::prepare(&core, model, request, binding)).await?;
+        if let Some((id, diff)) = applied {
+            self.applied = Some(id);
+            self.input = native::estimate_input_tokens(&request);
+            self.view.attestation_ref = Some(diff.after);
+            self.view.items.push(CompileItem {
+                id: "pm-context-edit".into(),
+                state: CompileItemState::Patched.into(),
+                reason: Some(format!("{} checked changes", diff.changes.len())),
+            });
+            if let Some(revision) = lock(&core.last_context_revision).as_mut() {
+                revision.set_final_digest(crate::work_context::wire_digest(
+                    &request.as_context().messages,
+                ));
+                revision.token_estimate = self.input;
+            }
+        }
+        Ok(request)
+    }
+
     pub(in crate::agent_session) fn observe(
         mut self,
         stream: &kiana_ai::event_stream::AssistantMessageEventStream,
         owner: Weak<Core>,
     ) {
+        if let Some(id) = self.applied.take()
+            && let Some(core) = owner.upgrade()
+        {
+            core.compiler.edits.sent(&id);
+        }
         stream.on_usage(move |usage| {
             let Some(core) = owner.upgrade() else { return };
             self.view.cached_input_tokens = usage.cache_read;

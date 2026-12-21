@@ -872,7 +872,9 @@ fn print_mode_context_and_init_paths() {
     let output = empty.run(&["--print", "/context foo"]);
     assert_eq!(output.code, 1, "{}", output.stderr);
     assert!(
-        output.stderr.contains("Usage: /context [all]"),
+        output
+            .stderr
+            .contains("Usage: /context [all | peek | undo [id]]"),
         "{}",
         output.stderr
     );

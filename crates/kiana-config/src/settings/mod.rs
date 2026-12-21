@@ -138,7 +138,9 @@ pub use versioning::{
     CURRENT_SETTINGS_VERSION, MigrationError, MigrationFileOutcome, MigrationOutcome,
     MigrationReport, VersioningError, migrate_to_current,
 };
-pub use work_context::WorkContextCompiler;
+pub use work_context::{
+    WorkContextCompiler, WorkContextControls, WorkContextEdits, WorkIntervention,
+};
 pub use work_engagement::{WorkEngagementPolicy, WorkEngagementSettings};
 
 mod manager;
