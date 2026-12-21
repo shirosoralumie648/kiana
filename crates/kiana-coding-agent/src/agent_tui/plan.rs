@@ -145,12 +145,11 @@ impl Ui {
                 .save_plan_content_edit(edit.base.path.clone(), edit.text.text.clone())
                 .map_err(|e| e.to_string())?;
             self.plan_editor = None;
-            self.notice = if changed {
-                "计划已保存   /plan approve 提交审批"
+            if changed {
+                self.feed.note(false, "计划已保存   /plan approve 提交审批");
             } else {
-                "计划没有变化"
+                self.notice = "计划没有变化".into();
             }
-            .into()
         } else if is("enter") {
             edit.text.key("\n")
         } else {

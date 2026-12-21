@@ -925,6 +925,7 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         "sandbox",
         "memory",
         "fallbackModels",
+        "fastModel",
         "fastMode",
         "fastModePerSessionOptIn",
         "textVerbosity",

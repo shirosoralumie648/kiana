@@ -85,6 +85,7 @@ async fn all_typed_keys_come_from_merged_layers() {
     let cases = [
         key_case!("lastChangelogVersion", "2.8.1", last_changelog_version),
         key_case!("defaultProvider", "local-provider", default_provider),
+        key_case!("fastModel", "local/fast", fast_model),
         key_case!("defaultModel", "local-model", default_model),
         key_case!("fallbackModels", ["backup/model"], fallback_models),
         key_case!("fastMode", true, fast_mode),

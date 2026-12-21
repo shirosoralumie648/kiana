@@ -60,6 +60,13 @@ impl Wizard {
                     .iter()
                     .enumerate()
                     .map(|(i, p)| Choice::new(i.to_string(), &p.name, &p.url))
+                    .chain(self.hosted.then(|| {
+                        Choice::new(
+                            presets().len().to_string(),
+                            "kiana · 云端目录",
+                            "已登录，查看托管模型",
+                        )
+                    }))
                     .collect(),
                 "↑↓ 选择   Enter 继续   直接输入自定义名称   Esc 返回",
             ),

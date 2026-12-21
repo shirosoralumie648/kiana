@@ -104,11 +104,16 @@ const SESSION_AND_OPS_SETTINGS: [SchemaFieldMeta; 5] = [
     },
 ];
 
-pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 7] = [
+pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 8] = [
     SchemaFieldMeta {
         key: "fallbackModels",
         default_path: Some("fallbackModels"),
         description: "按声明顺序尝试的备用模型。",
+        ..PLANNING
+    },
+    SchemaFieldMeta {
+        key: "fastModel",
+        description: "使用 /fast 切换的模型，格式为 provider/model。",
         ..PLANNING
     },
     SchemaFieldMeta {

@@ -2018,6 +2018,10 @@
       "default": [],
       "description": "按声明顺序尝试的备用模型。"
     },
+    "fastModel": {
+      "type": "string",
+      "description": "使用 /fast 切换的模型，格式为 provider/model。"
+    },
     "fastMode": {
       "type": "boolean",
       "default": false,

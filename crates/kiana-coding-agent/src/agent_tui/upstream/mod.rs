@@ -112,7 +112,7 @@ impl Wizard {
     }
     fn move_by(&mut self, forward: bool) {
         let count = match self.page {
-            Page::Presets => presets().len(),
+            Page::Presets => presets().len() + usize::from(self.hosted),
             Page::Confirm => 5,
             Page::Connect => {
                 if self.previous.is_some() {
@@ -125,6 +125,14 @@ impl Wizard {
             Page::Detail => 7,
             _ => return,
         };
+        if self.page == Page::Presets && count > 0 {
+            self.focus = if forward {
+                (self.focus + 1) % count
+            } else {
+                (self.focus + count - 1) % count
+            };
+            return;
+        }
         let mut next = self.focus;
         loop {
             let candidate = if forward {
@@ -380,10 +388,14 @@ impl Ui {
         let Some(mut wizard) = self.upstream.take() else {
             return;
         };
-        if wizard.page == Page::Connect
+        let hosted_row = match wizard.page {
+            Page::Presets => wizard.focus == presets().len(),
+            Page::Connect => wizard.focus == 6 + wizard.saved.len(),
+            _ => false,
+        };
+        if hosted_row
             && wizard.previous.is_none()
             && wizard.hosted
-            && wizard.focus == 6 + wizard.saved.len()
             && matches_key(key, "enter")
             && wizard.job.is_none()
         {
