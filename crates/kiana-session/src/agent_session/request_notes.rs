@@ -103,8 +103,17 @@ impl Core {
             .as_ref()
             .and_then(|v| v.scope.as_ref())
             .map(|s| s.key.as_str());
+        // Resetting a profile or reducing the visible inbox revokes the
+        // old snapshot. A delta would replay the removed values verbatim,
+        // including during compaction. Reanchor on local or synced edits.
+        let preferences = self.is_pm().then(|| {
+            self.with_session(crate::personal_home::session_root)
+                .and_then(|root| crate::personal_home::load(&root).ok().flatten())
+                .map(|profile| profile.preferences.revision)
+        });
         kiana_json::stringify_native(&serde_json::json!([
             self.session_id(),
+            preferences,
             scope.work_uid,
             scope.work_id,
             scope.status,

@@ -297,15 +297,22 @@ fn plan_response(body: &serde_json::Value, seq: usize) -> Option<String> {
     use serde_json::json;
 
     let messages = body["messages"].as_array()?;
-    let user = messages
-        .iter()
-        .rposition(|message| message["role"] == "user")?;
-    let content = &messages[user]["content"];
-    let prompt = content.as_str().or_else(|| {
-        content
-            .as_array()?
-            .iter()
-            .find_map(|block| block["text"].as_str())
+    // Plan reminders are appended as user-role data after the latest
+    // tool result. Drive the fixture from the actual request, not a reminder.
+    let (user, prompt) = messages.iter().enumerate().rev().find_map(|(i, message)| {
+        if message["role"] != "user" {
+            return None;
+        }
+        let content = &message["content"];
+        let text = content.as_str().or_else(|| {
+            content
+                .as_array()?
+                .iter()
+                .find_map(|block| block["text"].as_str())
+        })?;
+        (matches!(text, "E2E-PLAN-WRITE" | "E2E-PLAN-EXIT")
+            || text.starts_with("Read the approved plan at "))
+        .then_some((i, text))
     })?;
     if prompt.starts_with("Read the approved plan at ") {
         return Some(text_sse("plan turn finished"));

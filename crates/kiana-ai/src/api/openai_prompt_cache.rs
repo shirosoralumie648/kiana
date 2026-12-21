@@ -37,7 +37,11 @@ pub(super) fn accepts_cache_key(model: &crate::types::Model) -> bool {
         .as_ref()
         .and_then(|value| value.get("supportsPromptCacheKey"))
         .and_then(|flag| flag.as_bool())
-        .unwrap_or(true)
+        // Ant Ling rejects this extension. Its gateways can explicitly
+        // opt in independently of the separate long-retention setting.
+        .unwrap_or_else(|| {
+            model.provider != "ant-ling" && !model.base_url.contains("api.ant-ling.com")
+        })
 }
 
 /// Compute the body field without changing unrelated affinity headers.
