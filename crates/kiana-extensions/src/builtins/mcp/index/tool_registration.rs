@@ -9,7 +9,7 @@ use kiana_ext_api::tool_types::{ToolDefinition, ToolExposure};
 use kiana_ext_api::types::{ExtensionApi, ExtensionContextApi};
 use kiana_ext_api::ui::NotifyKind;
 use kiana_mcp::auth_provider::McpTransportError;
-use kiana_mcp::protocol_types::tools::Tool;
+use kiana_mcp::protocol::types::Tool;
 
 use crate::builtins::codemode::tool::CODEMODE_TOOL_NAME;
 use crate::builtins::mcp::config::{McpExposure, get_mcp_tool_exposure};
