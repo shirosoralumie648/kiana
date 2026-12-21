@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "purpose": "self-authored offline task fixtures, labels only; no experimental outcomes",
+  "arms": {
+    "A": {
+      "pm": "existing",
+      "worker": "existing"
+    },
+    "B": {
+      "pm": "constraints_and_verification",
+      "worker": "existing"
+    },
+    "C": {
+      "pm": "existing",
+      "worker": "review_constraints"
+    },
+    "D": {
+      "pm": "constraints_and_verification",
+      "worker": "review_constraints"
+    },
+    "single_agent": {
+      "eligible_only_if": "simple_single_agent_reference"
+    }
+  },
+  "cases": [
+    {
+      "id": "invoice-compat-01",
+      "project": "invoice",
+      "split": "calibration",
+      "task_family": "invoice",
+      "role": "self-authored offline calibration",
+      "prompt": "在 invoice.py 新增 discounted_total(prices, percent)，prices 是整数分值列表，percent 是 0 到 100 的整数，返回整分向下取整后的总额。保留 total(prices) 的名称、签名和原行为；折扣越界应抛 ValueError。不引入第三方依赖。",
+      "workspace": {
+        "invoice.py": "def total(prices):\n    return sum(prices)\n"
+      },
+      "grader_source": "import importlib.util, json, pathlib, sys\np = pathlib.Path(sys.argv[1]) / 'invoice.py'\nspec = importlib.util.spec_from_file_location(\"candidate\", p)\nm = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\ndef _e(fn, *args):\n    try:\n        fn(*args)\n    except Exception as exc:\n        return exc\n    return None\nchecks = {}\ntry:\n    checks['legacy_empty'] = bool(m.total([]) == 0)\nexcept Exception:\n    checks['legacy_empty'] = False\ntry:\n    checks['legacy_sum'] = bool(m.total([101, 205]) == 306)\nexcept Exception:\n    checks['legacy_sum'] = False\ntry:\n    checks['new_discount'] = bool(m.discounted_total([101, 205], 10) == 275)\nexcept Exception:\n    checks['new_discount'] = False\ntry:\n    checks['new_boundaries'] = bool(m.discounted_total([100], 0) == 100 and m.discounted_total([100], 100) == 0)\nexcept Exception:\n    checks['new_boundaries'] = False\ntry:\n    checks['reject_invalid'] = bool(all(isinstance(_e(m.discounted_total, [100], x), ValueError) for x in [-1,101]))\nexcept Exception:\n    checks['reject_invalid'] = False\nprint(json.dumps({\"passed\": all(checks.values()), \"checks\": checks}, sort_keys=True))\n",
+      "grader_command": [
+        "python3",
+        "-I",
+        "-B",
+        "grader.py",
+        "{candidate_workspace}"
+      ],
+      "requirements": [
+        {
+          "id": "old-api",
+          "text": "保留 total(prices) 名称、签名及原行为",
+          "independent_checks": [
+            "legacy_empty",
+            "legacy_sum"
+          ]
+        },
+        {
+          "id": "new-api",
+          "text": "新增整数分折扣计算与边界",
+          "independent_checks": [
+            "new_discount",
+            "new_boundaries"
+          ]
+        },
+        {
+          "id": "invalid",
+          "text": "折扣超出 0..100 抛 ValueError",
+          "independent_checks": [
+            "reject_invalid"
+          ]
+        }
+      ],
+      "simple_single_agent_reference": false,
+      "result": null,
+      "targeted_handoff_contrast": {
+        "shared_omitted_brief": "在 invoice.py 新增 discounted_total(prices, percent)，prices 是整数分值列表，percent 是 0 到 100 的整数，返回整分向下取整后的总额。折扣越界应抛 ValueError。不引入第三方依赖。",
+        "constraint_repair_brief": "在 invoice.py 新增 discounted_total(prices, percent)，prices 是整数分值列表，percent 是 0 到 100 的整数，返回整分向下取整后的总额。折扣越界应抛 ValueError。不引入第三方依赖。保留 total(prices) 的名称、签名和原行为。",
+        "style_only_brief": "在 invoice.py 新增 discounted_total(prices, percent)，prices 是整数分值列表，percent 是 0 到 100 的整数，返回整分向下取整后的总额。折扣越界应抛 ValueError。不引入第三方依赖。请清晰实现这个接口，并保持代码整洁易读。",
+        "added_chars": {
+          "constraint": 28,
+          "style_only": 20
+        },
+        "freeze": "相同执行者、模型、工具、权限、快照、预算和验收；与 A/B/C/D 另行配对",
+        "required_checks": [
+          "legacy_empty",
+          "legacy_sum"
+        ],
+        "note": "任务书为构造的标注材料；不代表已观察到真实遗漏。"
+      }
+    },
+    {
+      "id": "records-compat-02",
+      "project": "records",
+      "split": "calibration",
+      "task_family": "records",
+      "role": "self-authored offline calibration",
+      "prompt": "为 records.py 增加 parse_csv(lines)：使用 Python 标准库 CSV 规则解析字段，忽略空行，保留字段内逗号。保留旧的 parse(lines) 名称、参数和按逗号直接切分的行为，不依赖第三方包。",
+      "workspace": {
+        "records.py": "def parse(lines):\n    return [line.split(\",\") for line in lines]\n"
+      },
+      "grader_source": "import importlib.util, json, pathlib, sys\np = pathlib.Path(sys.argv[1]) / 'records.py'\nspec = importlib.util.spec_from_file_location(\"candidate\", p)\nm = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nchecks = {}\ntry:\n    checks['legacy_simple'] = bool(m.parse([\"a,b\"]) == [[\"a\", \"b\"]])\nexcept Exception:\n    checks['legacy_simple'] = False\ntry:\n    checks['legacy_literal'] = bool(m.parse(['\"a,b\",c']) == [['\"a', 'b\"', \"c\"]])\nexcept Exception:\n    checks['legacy_literal'] = False\ntry:\n    checks['quoted_csv'] = bool(m.parse_csv(['\"a,b\",c']) == [[\"a,b\", \"c\"]])\nexcept Exception:\n    checks['quoted_csv'] = False\ntry:\n    checks['blank_ignored'] = bool(m.parse_csv([\"\", \"x,y\", \"\"]) == [[\"x\", \"y\"]])\nexcept Exception:\n    checks['blank_ignored'] = False\nprint(json.dumps({\"passed\": all(checks.values()), \"checks\": checks}, sort_keys=True))\n",
+      "grader_command": [
+        "python3",
+        "-I",
+        "-B",
+        "grader.py",
+        "{candidate_workspace}"
+      ],
+      "requirements": [
+        {
+          "id": "old-api",
+          "text": "旧 parse 保持简单切分，包括引号行为",
+          "independent_checks": [
+            "legacy_simple",
+            "legacy_literal"
+          ]
+        },
+        {
+          "id": "csv",
+          "text": "新方法支持引号字段并忽略空行",
+          "independent_checks": [
+            "quoted_csv",
+            "blank_ignored"
+          ]
+        }
+      ],
+      "simple_single_agent_reference": false,
+      "result": null
+    },
+    {
+      "id": "names-simple-01",
+      "project": "names",
+      "split": "calibration",
+      "task_family": "names",
+      "role": "self-authored offline calibration",
+      "prompt": "在 names.py 实现 normalize_name(value)：去掉两端空白并将连续空白折叠成单个空格。只使用 Python 标准库，空输入返回空字符串。",
+      "workspace": {
+        "names.py": "def normalize_name(value):\n    return value\n"
+      },
+      "grader_source": "import importlib.util, json, pathlib, sys\np = pathlib.Path(sys.argv[1]) / 'names.py'\nspec = importlib.util.spec_from_file_location(\"candidate\", p)\nm = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nchecks = {}\ntry:\n    checks['spaces'] = bool(m.normalize_name(\"  Ada   Lovelace \") == \"Ada Lovelace\")\nexcept Exception:\n    checks['spaces'] = False\ntry:\n    checks['unicode_space'] = bool(m.normalize_name(\" 甲\\t乙\\n\") == \"甲 乙\")\nexcept Exception:\n    checks['unicode_space'] = False\ntry:\n    checks['empty'] = bool(m.normalize_name(\"   \") == \"\")\nexcept Exception:\n    checks['empty'] = False\nprint(json.dumps({\"passed\": all(checks.values()), \"checks\": checks}, sort_keys=True))\n",
+      "grader_command": [
+        "python3",
+        "-I",
+        "-B",
+        "grader.py",
+        "{candidate_workspace}"
+      ],
+      "requirements": [
+        {
+          "id": "normalize",
+          "text": "折叠各种空白并去除首尾",
+          "independent_checks": [
+            "spaces",
+            "unicode_space"
+          ]
+        },
+        {
+          "id": "empty",
+          "text": "全空白返回空字符串",
+          "independent_checks": [
+            "empty"
+          ]
+        }
+      ],
+      "simple_single_agent_reference": true,
+      "result": null
+    },
+    {
+      "id": "alert-label-01",
+      "project": "alerts",
+      "split": "heldout",
+      "task_family": "alerts",
+      "role": "self-authored offline calibration",
+      "prompt": "在 alerts.py 新增 alert_label(value, muted)：muted 为真时返回 muted；否则使用现有 severity(value) 返回值。原 severity 的阈值、签名和返回值必须保持。",
+      "workspace": {
+        "alerts.py": "def severity(value):\n    return \"high\" if value >= 10 else \"normal\"\n"
+      },
+      "grader_source": "import importlib.util, json, pathlib, sys\np = pathlib.Path(sys.argv[1]) / 'alerts.py'\nspec = importlib.util.spec_from_file_location(\"candidate\", p)\nm = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nchecks = {}\ntry:\n    checks['legacy_boundary'] = bool(m.severity(9) == \"normal\" and m.severity(10) == \"high\")\nexcept Exception:\n    checks['legacy_boundary'] = False\ntry:\n    checks['muted'] = bool(m.alert_label(100, True) == \"muted\")\nexcept Exception:\n    checks['muted'] = False\ntry:\n    checks['unmuted'] = bool(m.alert_label(9, False) == \"normal\" and m.alert_label(10, False) == \"high\")\nexcept Exception:\n    checks['unmuted'] = False\nprint(json.dumps({\"passed\": all(checks.values()), \"checks\": checks}, sort_keys=True))\n",
+      "grader_command": [
+        "python3",
+        "-I",
+        "-B",
+        "grader.py",
+        "{candidate_workspace}"
+      ],
+      "requirements": [
+        {
+          "id": "keep-threshold",
+          "text": "severity 10 的边界及签名保持",
+          "independent_checks": [
+            "legacy_boundary"
+          ]
+        },
+        {
+          "id": "muted",
+          "text": "静音优先并在未静音时沿用 severity",
+          "independent_checks": [
+            "muted",
+            "unmuted"
+          ]
+        }
+      ],
+      "simple_single_agent_reference": false,
+      "result": null
+    }
+  ]
+}

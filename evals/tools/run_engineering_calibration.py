@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from eval_manifest import generate_plan, reconcile
@@ -101,6 +102,12 @@ def run(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["handoff"]:
+        # Closed, local fixture path. No container, gateway or credentials file.
+        from handoff_trial import main as run_handoff
+        os.umask(0o077)
+        sys.argv.pop(1)
+        raise SystemExit(run_handoff())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", type=Path, default=Path(__file__).resolve().parents[1] / "suites/engineering/durable-queue")
     parser.add_argument("--output", type=Path, required=True)
