@@ -100,6 +100,14 @@ impl Ui {
         let Some(id) = self.feed.focus else {
             return Ok(false);
         };
+        if matches!(key, "[" | "]")
+            && let Some(Entry::Tool(item)) = self.feed.rows.get(id)
+            && self.feed.open(id)
+            && self.feed.archive.turn(item, key == "]")
+        {
+            self.feed.view.pin(id, 1);
+            return Ok(true);
+        }
         if is("enter") {
             if self.local_project
                 && let Some(Entry::Tool(item)) = self.feed.rows.get(id)

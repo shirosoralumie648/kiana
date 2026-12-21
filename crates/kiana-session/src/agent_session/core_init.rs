@@ -549,7 +549,7 @@ impl Core {
             skill_tool: Mutex::new(None),
             touched_paths: Mutex::new(HashSet::new()),
             plan_state: Mutex::new(plan_state),
-            artifact_store: OnceLock::new(),
+            artifact_store: Mutex::new(None),
             compaction_gate: Mutex::new(CompactionGate::default()),
             pending_recovery_attachment: Mutex::new(None),
             pending_hook_contexts: Mutex::new(Vec::new()),

@@ -226,6 +226,7 @@ impl std::fmt::Debug for OutputBudgetOptions {
     }
 }
 
+pub mod archive;
 mod output;
 
 struct BudgetedExecute {

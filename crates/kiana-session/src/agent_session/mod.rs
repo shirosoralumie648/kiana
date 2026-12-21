@@ -269,6 +269,7 @@ pub use session_thread::{
     run_on_session_thread, run_on_session_thread_blocking, spawn_on_session_thread,
 };
 mod connection_tools;
+mod output_archive;
 pub mod structured_output;
 mod tool_registry;
 pub use structured_output::{
@@ -635,7 +636,7 @@ pub(crate) struct Core {
     ///
     /// 惰性创建：内存会话（session dir 为空）没有可写目录时保持 `None`，预算层退化为
     /// middle-out 截断。
-    artifact_store: OnceLock<Arc<ArtifactStore>>,
+    artifact_store: Mutex<Option<Arc<ArtifactStore>>>,
     /// 压缩门控：同一历史 no-op 缓存 + 5 分钟冷却（跨调用保存）。
     compaction_gate: Mutex<CompactionGate>,
     /// 压缩后待注入下一次 provider 请求的 hidden context（非 tool result）。

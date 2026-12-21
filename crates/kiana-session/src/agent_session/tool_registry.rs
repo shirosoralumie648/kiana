@@ -243,12 +243,7 @@ impl Core {
         let Some(runner) = self.runner() else {
             return;
         };
-        // 重建注册表时读取 shell 输出上限，转换溢出时使用工具的默认预算。
-        let budget = self.tool_output_budget_options();
-        let apply_output_budget = |tool: AgentTool| match &budget {
-            Some(budget) => wrap_agent_tool_with_output_budget(tool, budget.clone()),
-            None => tool,
-        };
+        let apply_output_budget = self.output_budget_wrapper();
         // 必须在 `wrap_registered_tools` 之后套：扩展包装负责工具上下文与注册，
         // 输出预算层是执行后的纯文本适配器，重复套会重复落盘。
         all_custom_tools.retain(|tool| self.is_allowed_tool(&tool.definition.name));
@@ -256,7 +251,7 @@ impl Core {
             wrap_registered_tools(&all_custom_tools, &runner)
                 .into_iter()
                 .map(bridge_custom_tool_execute)
-                .map(apply_output_budget)
+                .map(|tool| apply_output_budget(tool, false))
                 .collect();
         let builtin_registered: Vec<RegisteredTool> = lock(&self.base_tool_definitions)
             .iter()
@@ -277,7 +272,13 @@ impl Core {
         let mut wrapped_builtin_tools: Vec<AgentTool> =
             wrap_registered_tools(&builtin_registered, &runner)
                 .into_iter()
-                .map(apply_output_budget)
+                .map(|tool| {
+                    let builtin = !self
+                        .base_tools_override
+                        .as_ref()
+                        .is_some_and(|o| o.contains_key(&tool.name));
+                    apply_output_budget(tool, builtin)
+                })
                 .collect();
         // `bash background=true`：工具层不依赖会话，由这里注入后台任务能力。continuity
         // 关闭时仍包装，让 `background=true` 得到明确错误而不是静默前台执行。

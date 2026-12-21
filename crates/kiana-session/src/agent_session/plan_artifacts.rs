@@ -180,9 +180,6 @@ impl Core {
 
     /// 会话级 artifact 存储；目录不可用（内存会话）时返回 `None`。
     pub(super) fn artifact_store(&self) -> Option<Arc<ArtifactStore>> {
-        if let Some(store) = self.artifact_store.get() {
-            return Some(Arc::clone(store));
-        }
         let (dir, session_id) = self.with_session(|manager| {
             (
                 manager.get_session_dir().to_string(),
@@ -192,8 +189,17 @@ impl Core {
         if dir.is_empty() || session_id.is_empty() {
             return None;
         }
+        // A long-lived client can start a new session or resume another file.
+        // Never retain the previous conversation's storage namespace.
+        let mut cached = lock(&self.artifact_store);
+        if let Some(store) = cached.as_ref()
+            && store.session_id() == session_id
+            && store.root().parent() == Some(Path::new(&dir))
+        {
+            return Some(Arc::clone(store));
+        }
         let store = Arc::new(ArtifactStore::new(dir, &session_id).ok()?);
-        let _ = self.artifact_store.set(Arc::clone(&store));
+        *cached = Some(Arc::clone(&store));
         Some(store)
     }
 

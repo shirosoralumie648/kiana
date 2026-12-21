@@ -66,6 +66,7 @@ pub use context_usage::{
 };
 pub use cut_point::{find_cut_point, find_turn_start_index};
 pub use error::CompactionError;
+pub use estimate::estimate_plain_text_tokens;
 pub use estimate::{estimate_tokens, estimate_tool_result_tokens};
 pub use execution::compact;
 pub use preparation::{prepare_compaction, prepare_compaction_scoped};

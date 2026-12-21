@@ -982,7 +982,7 @@ impl Core {
             return None;
         }
         let normalized = normalized.into_owned();
-        Some(AfterToolCallResult {
+        let mut patch = AfterToolCallResult {
             content: if hook_result.is_some() || changed || hook_added || post_hook_denied {
                 Some(normalized)
             } else {
@@ -1017,7 +1017,10 @@ impl Core {
                 _ => None,
             }),
             terminate: post_hook_terminate.then_some(true),
-        })
+        };
+        self.archive_hook_patch(&context.tool_call.name, &mut patch)
+            .await;
+        Some(patch)
     }
 
     fn post_tool_hook_feedback(

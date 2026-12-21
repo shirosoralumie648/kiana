@@ -44,6 +44,9 @@ mod gc;
 mod storage_paths;
 
 pub use gc::{ArtifactGcPolicy, ArtifactGcReport};
+mod lines;
+mod spool;
+pub use lines::ArtifactLines;
 use storage_paths::{
     STORE_MARKER, base_lock, canonical_base, ensure_within, open_artifact, path_metadata,
     session_directory,
@@ -494,43 +497,10 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ArtifactError> {
 }
 
 fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ArtifactError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| ArtifactError::Io("artifact path has no parent".to_string()))?;
-    let temp_name = format!(".tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4());
-    let temp_path = parent.join(temp_name);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp_path).map_err(io_error)?;
-    let result = (|| -> Result<(), ArtifactError> {
+    spool::write_private_stream(path, |file| {
         file.write_all(bytes).map_err(io_error)?;
-        file.flush().map_err(io_error)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(io_error)?;
-        }
-        let written = file.metadata().map_err(io_error)?.len();
-        if written != bytes.len() as u64 {
-            return Err(ArtifactError::Io(format!(
-                "artifact write incomplete: wrote {written} of {} bytes",
-                bytes.len()
-            )));
-        }
-        Ok(())
-    })();
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&temp_path, path).map_err(io_error));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    result
+        Ok(bytes.len() as u64)
+    })
 }
 
 // ============================================================================

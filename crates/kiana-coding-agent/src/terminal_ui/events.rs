@@ -378,6 +378,12 @@ impl Events {
         };
         let result = &event["result"];
         let text = content(result);
+        if let Some(archive) = result["details"]
+            .get("outputArchive")
+            .filter(|a| a["uri"].is_string())
+        {
+            tool.item["outputArchive"] = archive.clone();
+        }
         let success = event["isError"] != true && !tool.declined;
         let item = &mut tool.item;
         item["status"] = json!(if success {

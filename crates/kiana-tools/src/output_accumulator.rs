@@ -570,7 +570,7 @@ impl OutputAccumulator {
     pub async fn close_temp_file(&mut self) -> std::io::Result<()> {
         if let Some(mut writer) = self.temp_file.take() {
             writer.flush()?;
-            // BufWriter 在 drop 时关闭底层文件。
+            crate::definition::archive::remember_spool(writer.get_ref());
         }
         Ok(())
     }

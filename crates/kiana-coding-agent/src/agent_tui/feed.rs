@@ -1,5 +1,6 @@
 //! The visible conversation is scoped to the current foreground. Keep
 //! transient UI actions and tool previews out of the saved model context.
+mod archive;
 pub(crate) mod desk;
 mod groups;
 mod preview;
@@ -15,6 +16,7 @@ use kiana_tui::text::visible_width;
 #[derive(Default)]
 pub(super) struct Feed {
     rows: Vec<Entry>,
+    archive: archive::Pages,
     speaker: Option<String>,
     pub(super) model_list: model_list::ModelList,
     extensions: std::collections::BTreeMap<(&'static str, String), String>,
@@ -144,6 +146,7 @@ impl Feed {
 
     pub(super) fn load(session: &AgentSession, work: bool) -> Self {
         let mut feed = Self {
+            archive: archive::Pages::new(session.clone()),
             work,
             ..Default::default()
         };
@@ -200,7 +203,7 @@ impl Feed {
                     &mut tools,
                     json!({
                         "type":"tool_execution_end", "toolCallId":value["toolCallId"],
-                        "isError":value["isError"], "result": {"content":body}
+                        "isError":value["isError"], "result": {"content":body,"details":value["details"]}
                     }),
                 ),
                 _ => {}

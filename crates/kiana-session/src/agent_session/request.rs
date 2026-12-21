@@ -307,8 +307,11 @@ impl Core {
             self.set_context_error(error);
             return None;
         }
-        // 第 6 周：请求前把过旧的聚合 tool result 清成 artifact 占位符（保留 tool pair）。
-        self.enforce_aggregate_tool_result_budget().await;
+        // Agent history is append-only between compactions. The PM has a
+        // separate projection and may mask old observations within that view.
+        if self.is_pm() {
+            self.enforce_aggregate_tool_result_budget().await;
+        }
         let failed = lock(&self.failed_response).take();
         let (fallback_model, report_strip) = {
             let sequence = self.run_sequence.load(Ordering::SeqCst);

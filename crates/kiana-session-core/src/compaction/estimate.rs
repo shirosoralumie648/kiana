@@ -38,6 +38,11 @@ pub(super) fn js_number_value(value: &JsonValue) -> f64 {
 /// TS: `compaction.ts#ESTIMATED_IMAGE_CHARS`
 const ESTIMATED_IMAGE_CHARS: u64 = 4800;
 
+/// Plain text cost shared by tool admission and history compaction.
+pub fn estimate_plain_text_tokens(text: &str) -> u64 {
+    text_units(text).div_ceil(4)
+}
+
 /// Quarter-token units keep round-off at the message boundary. Keep the
 /// legacy ASCII estimate, but use a typical CJK cost for retention
 /// instead of the deliberately conservative transport safety margin.

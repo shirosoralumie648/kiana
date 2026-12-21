@@ -304,7 +304,7 @@ fn normalize_string(
 /// Windows 上同样忽略 `mode`，见模块文档的偏差说明）。
 fn open_new(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;

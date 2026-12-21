@@ -261,6 +261,9 @@ impl Feed {
             &right,
             w,
         ));
+        if self.archive.render(item, t, w, expanded, lines) {
+            return;
+        }
         if !expanded && item["type"] == "compaction" {
             return;
         }
