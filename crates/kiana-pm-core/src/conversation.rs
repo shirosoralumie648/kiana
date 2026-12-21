@@ -64,6 +64,7 @@ impl Draft {
         text: &str,
         devices: &[Device],
         preferences: &Preferences,
+        history: &[Outcome],
     ) -> Result<(Option<String>, Result<Choice, &'static str>), Error> {
         let tagged: Vec<_> = text
             .split_whitespace()
@@ -103,7 +104,15 @@ impl Draft {
         let chosen = if self.device.is_none() && named.next().is_some() {
             Err("choose_device")
         } else {
-            select(devices, project, explicit, self.access, self.network)
+            select_with_history(
+                devices,
+                project,
+                explicit,
+                self.access,
+                self.network,
+                TaskKind::classify(text),
+                history,
+            )
         };
         Ok((project.map(str::to_owned), chosen))
     }
@@ -148,6 +157,26 @@ impl Ticket {
 }
 
 impl Desk {
+    fn clear_history(&mut self, project: String, confirmed: bool, now: u64) -> Result<(), Error> {
+        if !confirmed
+            || !valid_alias(&project)
+            || !self
+                .tickets
+                .iter()
+                .any(|t| t.project.as_ref() == Some(&project))
+        {
+            return Err(Error::Invalid);
+        }
+        self.history_reset.insert(project.clone(), now);
+        self.record(
+            now,
+            "pm",
+            format!("已清空 {project} 的设备推荐履历，保留原始派工和验收记录。"),
+            None,
+        );
+
+        Ok(())
+    }
     pub(super) fn command(
         &mut self,
         request: Request,
@@ -214,6 +243,9 @@ impl Desk {
                     return Err(Error::Conflict);
                 }
                 out.push(self.choose(&task_id, &device, &project, devices, now)?);
+            }
+            Action::ClearHistory { project, confirmed } => {
+                self.clear_history(project, confirmed, now)?
             }
             Action::AutoRead { enabled } => self.preferences.auto_read = enabled,
             Action::Decide {
@@ -360,7 +392,8 @@ impl Desk {
         now: u64,
     ) -> Result<Option<Outbound>, Error> {
         let mut ticket = self.new_ticket(id, text, draft, now)?;
-        let (project, selected) = draft.route(text, devices, &self.preferences)?;
+        let (project, selected) =
+            draft.route(text, devices, &self.preferences, &self.outcomes())?;
         ticket.project = project;
         let (reply, out) = match selected {
             Ok(choice) => {

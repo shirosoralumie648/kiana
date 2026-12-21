@@ -155,3 +155,37 @@ fn existing_tickets_without_a_delivery_block_still_load_and_can_be_reviewed() {
     let steps = portfolio::review_batch(&base, &[(&id, project.path())]).unwrap();
     assert_eq!(steps.len(), 1);
 }
+
+pub(super) async fn check_performance(project: &Harness, run: &str) {
+    use kiana_session::panel_commands::execute_work;
+    let session = &project.session;
+    let export = execute_work(session, "team history export").await.unwrap();
+    assert!(!export.contains("PRIVATE_WORKER"));
+    assert!(!export.contains(&project.temp_dir.path().to_string_lossy().to_string()));
+    let rows: Value = serde_json::from_str(&export).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{export}");
+    assert_eq!(rows[0]["runId"], run);
+    assert_eq!(rows[0]["passed"], true, "{export}");
+    assert!(rows[0]["receipt"].is_string() && rows[0]["model"].is_string());
+    let recent = execute_work(session, "team history").await.unwrap();
+    assert!(
+        recent.contains("1/1") && recent.contains("样本不足"),
+        "{recent}"
+    );
+    assert!(execute_work(session, "team history clear").await.is_err());
+    execute_work(session, "team history clear confirm")
+        .await
+        .unwrap();
+    assert_eq!(
+        execute_work(session, "team history export").await.unwrap(),
+        "[]"
+    );
+    assert_eq!(
+        session.work_headers().await.unwrap()[0]
+            .tip_run()
+            .unwrap()
+            .run_id
+            .0,
+        run
+    );
+}

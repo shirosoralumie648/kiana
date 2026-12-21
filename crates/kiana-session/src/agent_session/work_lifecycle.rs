@@ -143,6 +143,9 @@ impl AgentSession {
             Some(std::process::id()),
             clock.now_ms(),
         );
+        if work_options.store.is_some() {
+            self.bind_performance(&mut record, &definition);
+        }
         // 自定义隔离状态目录要在 `begin` 之前记进账本：子会话 header 要等首条消息
         // 才落盘，崩溃在这个窗口时 sweep 只能靠记录本身找到该目录。
         if let Some(state_dir) = &runtime_options.isolation_options.state_dir {

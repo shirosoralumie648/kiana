@@ -42,8 +42,31 @@ fn proposed_device(
     devices: &[Device],
     draft: &Draft,
     suggested: Option<&str>,
+    kind: TaskKind,
+    history: &[Outcome],
 ) -> Result<Choice, &'static str> {
     let project = draft.project.as_deref();
+    let scoped = select_with_history(
+        devices,
+        project,
+        draft.device.as_deref(),
+        draft.access,
+        draft.network,
+        kind,
+        history,
+    );
+    // A model suggestion is advisory. Override it only if authenticated
+    // history disambiguated a choice that the ordinary rules could not make.
+    if scoped.is_ok()
+        && draft.device.is_none()
+        && suggested.is_some()
+        && matches!(
+            select(devices, project, None, draft.access, draft.network),
+            Err("choose_device")
+        )
+    {
+        return scoped;
+    }
     if let Some(device) = suggested.filter(|_| draft.device.is_none()) {
         let requested = devices.iter().find(|d| d.id == device);
         let matched = if let Some(target) = requested {
@@ -73,13 +96,7 @@ fn proposed_device(
             draft.network,
         );
     }
-    select(
-        devices,
-        project,
-        draft.device.as_deref(),
-        draft.access,
-        draft.network,
-    )
+    scoped
 }
 
 impl Draft {
@@ -105,6 +122,7 @@ impl Draft {
         text: &str,
         devices: &[Device],
         candidates: &mut Vec<String>,
+        history: &[Outcome],
     ) -> Result<Choice, &'static str> {
         let projects = || {
             devices
@@ -156,7 +174,13 @@ impl Draft {
                 self.device = Some(d.id.clone());
             }
         }
-        proposed_device(devices, self, task.device.as_deref())
+        proposed_device(
+            devices,
+            self,
+            task.device.as_deref(),
+            TaskKind::classify(&task.objective),
+            history,
+        )
     }
 }
 
@@ -195,10 +219,11 @@ impl Desk {
                 candidate_projects: vec![],
             }],
         };
+        let history = self.outcomes();
         for (index, task) in tasks.into_iter().enumerate() {
             let mut part = draft.subtask(&task);
             let mut candidates = Vec::new();
-            let selected = part.resolve(&task, text, devices, &mut candidates);
+            let selected = part.resolve(&task, text, devices, &mut candidates, &history);
             let task_id = format!("pm-{id}-{index}");
             let mut ticket = self.new_ticket(&task_id, &task.objective, &part, now)?;
             let explanation = match &selected {

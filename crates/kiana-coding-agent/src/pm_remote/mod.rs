@@ -16,6 +16,7 @@ kiana work pm send <消息> [--project 别名] [--device 名称或编号] [--acc
     [--write | --execute [--network]] [--timeout 秒] [--wait] [--json]
 kiana work pm choose <派工号> <设备> <项目> [--confirm] [--wait]
 kiana work pm auto-read <on|off>
+kiana work pm history <project> [clear --confirm]
 kiana work pm approve <派工号> <请求号> [--ticket] --confirm
 kiana work pm deny <派工号> <请求号> [原因]
 kiana work pm cancel <派工号>
@@ -124,6 +125,9 @@ fn command(words: &[&str]) -> Result<Action, String> {
         {
             json!({"type":"choose","taskId":id,"device":device,"project":project,"confirmed":!flags.is_empty()})
         }
+        ["history", project, "clear", "--confirm"] => {
+            json!({"type":"clear_history","project":project,"confirmed":true})
+        }
         ["auto-read", enabled @ ("on" | "off")] => {
             json!({"type":"auto_read","enabled":*enabled=="on"})
         }
@@ -190,6 +194,17 @@ async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> 
         return screen::run(client).await;
     }
     let view = match words.as_slice() {
+        ["history", project] => {
+            let desk: kiana_pm_core::Desk = serde_json::from_value(client.request(None).await?)
+                .map_err(|_| "无法解析当前设备回执。".to_owned())?;
+            let rows: Vec<_> = desk
+                .outcomes()
+                .into_iter()
+                .filter(|row| row.project == *project)
+                .collect();
+            output.write_line_stdout(&stringify(&json!(rows)));
+            return Ok(());
+        }
         [] | ["status"] => client.request(None).await?,
         _ => {
             let request = new_request(command(&words)?);

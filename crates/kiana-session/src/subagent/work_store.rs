@@ -862,6 +862,8 @@ pub struct WorkRecord {
     /// Worker sessions selected by the host when admitting this Run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) performance: Option<crate::agent_session::performance::Assignment>,
     /// 父 turn id（当前没有稳定的 turn 身份时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn_id: Option<String>,
@@ -924,6 +926,7 @@ impl WorkRecord {
             run_id: request.run_id.clone(),
             parent_session_id: parent_session_id.into(),
             worker_session_ids: Vec::new(),
+            performance: None,
             parent_turn_id,
             resumed_from: None,
             continuation_of: None,

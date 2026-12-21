@@ -1,5 +1,6 @@
 mod planning;
 mod proposals;
+mod routing_receipts;
 use super::*;
 use futures::executor::block_on;
 use kiana_protocol::mesh_sync::relay::{

@@ -108,7 +108,14 @@ async fn resolve_target_and_route(
     // Use the same verified header for classification and its journal entry.
     // Only a Project PM decision can carry governance across short follow-ups.
     let known_project = existing && session.project_report(&header).is_some();
-    let engagement = classify_engagement(session, request, true, existing, known_project);
+    let mut engagement = classify_engagement(session, request, true, existing, known_project);
+    if request.subagent_type.is_none()
+        && request.sub_pm.is_none()
+        && !request.resumable
+        && !engagement.is_project()
+    {
+        engagement.worker = session.recommend_worker(&request.prompt).await;
+    }
     let mut route = engagement.details(true);
     route["event"] = json!("planned");
     route["sessionId"] = json!(session.session_id());
@@ -251,7 +258,7 @@ impl Assignment {
         work_options.store = store.map(|store| store as Arc<dyn crate::subagent::WorkStore>);
 
         Ok(Self {
-            agent,
+            agent: engagement.worker.map(String::from).unwrap_or(agent),
             prompt: request.prompt.clone(),
             engagement,
             runtime_options,

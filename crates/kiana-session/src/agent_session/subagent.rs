@@ -806,10 +806,7 @@ impl AgentSession {
             now,
         )
         .with_resumed_from(original.work_id);
-        record.attempts = original.attempts.saturating_add(1);
-        record.continuation_of = Some(original.run_id.clone());
-        record.isolation_state_dir = original.isolation_state_dir.clone();
-        record.worker_session_ids = original.worker_session_ids.clone();
+        self.resume_record(&mut record, &original, &definition);
 
         let session_path = std::path::PathBuf::from(&session_file);
         Self::validate_continuation_transcript(&original, &session_path)?;

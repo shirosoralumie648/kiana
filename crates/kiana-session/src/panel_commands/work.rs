@@ -6,7 +6,7 @@ use crate::work_engine::WorkEngine;
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
 pub const WORK_COMMAND_USAGE: &str = concat!(
-    "Usage: /work [home | team [list|show|--json|templates|skills|flat|brief|new|delivery|export|import|run|apply]",
+    "Usage: /work [home | team [history [export | clear confirm]|list|show|--json|templates|skills|flat|brief|new|delivery|export|import|run|apply]",
     " | share <note> | offer <device> <project> <goal> --accept <criterion> | incoming | outbox | receive <id> | share-result <id>",
     " | personal [set <topic> <text> | until <days> <topic> <text> | forget <topic>]",
     " | agenda [add <date> <text> | change <id> <date> <text> | done <id> | reopen <id> | remove <id>]",
@@ -29,6 +29,7 @@ pub(super) async fn execute_desk_command(
     parts: &[&str],
 ) -> Option<Result<String, String>> {
     Some(match parts {
+        ["team","history",rest @ ..]=>session.performance_command(rest).await,
         ["team", ..]=>crate::personal_home::team::command(session,args).await,
         ["profile", "share" | "shared" | "apply", ..] => {
             session.desk_preferences(&parts[1..]).await
@@ -90,7 +91,11 @@ pub(super) async fn execute_work_read(
     let engine = session.work_engine();
     match parts {
         [] | ["status"] => format_work_status(session).await,
-        ["team"] => crate::personal_home::team::command(session, "team").await,
+        ["team"] => {
+            let base = crate::personal_home::team::command(session, "team").await?;
+            let history = session.performance_command(&[]).await.unwrap_or_else(|e| e);
+            Ok(format!("{base}\n\n{history}"))
+        }
         ["portfolio"] => session.desk_summary(),
         ["portfolio", target] => session.desk_summary_for(Some(target)),
         ["incoming"] => session.desk_transfer(parts).await,

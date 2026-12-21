@@ -66,6 +66,8 @@ impl WorkEngine {
             result.terminal = WorkTerminal::Success { output: None };
         }
         let mut terminal = WorkRecord::new(request, &owner, None, None, saved.created_at_ms);
+        self.session
+            .bind_history_source(&mut terminal, "host/command".into());
         terminal.worker_session_ids.push(worker_id);
         terminal.updated_at_ms = at_ms;
         terminal.state = WorkState::Terminal {

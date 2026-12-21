@@ -11,11 +11,13 @@ pub use brief::WorkProposal;
 pub use planner::PlanReview;
 mod conversation;
 mod delivery;
+mod history;
 mod routing;
 mod store;
 
+pub use history::{Outcome, RecentRate, TaskKind, recent_rate};
 use kiana_protocol::mesh_sync::relay::{MeshWireFrame as Frame, work::WorkApproval};
-pub use routing::{Access, Ceiling, Choice, Device, select};
+pub use routing::{Access, Ceiling, Choice, Device, select, select_with_history};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use store::{Store, advance, apply, apply_advised, receive};
@@ -133,6 +135,10 @@ pub enum Action {
         #[serde(default)]
         confirmed: bool,
     },
+    ClearHistory {
+        project: String,
+        confirmed: bool,
+    },
     AutoRead {
         enabled: bool,
     },
@@ -207,6 +213,10 @@ pub struct Desk {
     pub tickets: Vec<Ticket>,
     #[serde(default)]
     seen: Vec<String>,
+    /// A reset only hides older observations from routing. Original receipts
+    /// remain available to the project owner for audit and delivery review.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    history_reset: std::collections::BTreeMap<String, u64>,
 }
 
 /// An adapter sends these frames only after the durable state commit.

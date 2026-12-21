@@ -188,6 +188,7 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
         assert_eq!(row["receipt"]["progress"]["workerStatus"], "success");
         assert_eq!(row["receipt"]["progress"]["checks"], "passed");
         assert!(row["receipt"]["progress"]["milestones"].is_null());
+        dispatch_contract::check_performance(&remote,&header.tip_run().unwrap().run_id.0).await;
         assert!(!after.to_string().contains("PRIVATE_WORKER"));
         assert!(
             !after

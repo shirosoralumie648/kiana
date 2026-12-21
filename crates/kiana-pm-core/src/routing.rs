@@ -84,6 +84,28 @@ pub fn select(
     access: Access,
     network: bool,
 ) -> Result<Choice, &'static str> {
+    select_with_history(
+        devices,
+        project,
+        device,
+        access,
+        network,
+        TaskKind::Other,
+        &[],
+    )
+}
+
+/// Apply verified, same-project history only after the original hard filters.
+/// Missing samples or a tie preserve the original selection/error behavior.
+pub fn select_with_history(
+    devices: &[Device],
+    project: Option<&str>,
+    device: Option<&str>,
+    access: Access,
+    network: bool,
+    kind: TaskKind,
+    history: &[Outcome],
+) -> Result<Choice, &'static str> {
     let mut eligible = choices(devices, project, access, network);
     if let Some(requested) = device {
         let target = if devices.iter().any(|d| d.id == requested) {
@@ -104,9 +126,38 @@ pub fn select(
     match eligible.len() {
         0 => Err("no_eligible_device"),
         1 => Ok(eligible.remove(0)),
-        _ if eligible.iter().all(|c| c.project == eligible[0].project) => Err("choose_device"),
+        _ if eligible.iter().all(|c| c.project == eligible[0].project) => {
+            if device.is_none()
+                && let Some(choice) = history_choice(&eligible, kind, history)
+            {
+                return Ok(choice);
+            }
+            Err("choose_device")
+        }
         _ => Err("choose_project"),
     }
+}
+
+fn history_choice(choices: &[Choice], kind: TaskKind, history: &[Outcome]) -> Option<Choice> {
+    let rates: Vec<_> = choices
+        .iter()
+        .map(|choice| {
+            recent_rate(history, &choice.project, &choice.device, kind).map(|rate| (choice, rate))
+        })
+        .collect::<Option<_>>()?;
+    let mut best = rates[0];
+    let mut unique = true;
+    for (choice, rate) in rates.into_iter().skip(1) {
+        match (rate.passed * best.1.total).cmp(&(best.1.passed * rate.total)) {
+            std::cmp::Ordering::Greater => {
+                best = (choice, rate);
+                unique = true;
+            }
+            std::cmp::Ordering::Equal => unique = false,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    unique.then(|| best.0.clone())
 }
 
 pub(super) fn mentions(text: &str, label: &str) -> bool {
@@ -119,3 +170,6 @@ pub(super) fn mentions(text: &str, label: &str) -> bool {
             && !text[i + label.len()..].chars().next().is_some_and(part)
     })
 }
+
+#[cfg(test)]
+mod history_tests;

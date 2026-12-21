@@ -159,6 +159,12 @@ impl ControlTransaction<'_> {
                     )
                     .into());
                 }
+                if let Some(id) = run_id
+                    && let Some(run) = header.runs.get_mut(id)
+                    && let Some(assignment) = &mut run.performance
+                {
+                    assignment.set_verdict(*accepted, receipt.clone());
+                }
                 if let Some(m) = &mut header.control.management {
                     m.verdict(*accepted, receipt.as_deref());
                 }

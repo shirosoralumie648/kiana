@@ -142,8 +142,31 @@ impl Ticket {
             && work.is_some()
             && passed
             && evidence;
+        // A missing or inconclusive check must not become a negative rating.
+        let failed = !verified
+            && work.is_some()
+            && run.is_some()
+            && r["checks"] == "failed"
+            && r["checkResults"].as_array().is_some_and(|rows| {
+                rows.len() == self.acceptance_criteria.len()
+                    && rows.iter().any(|row| {
+                        row["status"] == "failed"
+                            && matches!(
+                                row["family"].as_str(),
+                                Some(
+                                    "file_exists"
+                                        | "file_non_empty"
+                                        | "file_json_valid"
+                                        | "file_json_exact"
+                                        | "file_csv_columns"
+                                        | "file_written"
+                                        | "tests_passed"
+                                )
+                            )
+                    })
+            });
         self.receipt = Some(
-            json!({"workId":work,"runId":run,"checks":if verified{"passed"}else{"unverified"},
+            json!({"workId":work,"runId":run,"checks":if verified{"passed"}else if failed{"failed"}else{"unverified"},
             "evidence":r["evidence"].as_u64(),"toolCalls":r["toolCalls"].as_u64(),"revision":r["revision"].as_u64()}),
         );
         self.state = State::after_run(verified, false, false);

@@ -16,6 +16,7 @@ pub(super) struct EngagementDecision {
     mode: EngagementMode,
     policy: WorkEngagementPolicy,
     project_pm_budget: u64,
+    pub(super) worker: Option<&'static str>,
     reasons: Vec<&'static str>,
 }
 
@@ -104,6 +105,7 @@ impl EngagementDecision {
                 WorkEngagementPolicy::Project => "project",
             },
             "projectPmBudget": self.project_pm_budget,
+            "workerByHistory": self.worker,
             "reasons": self.reasons,
             "policyVersion": "engagement-v2",
         })
@@ -126,6 +128,7 @@ pub(super) fn classify(
             mode: EngagementMode::Agent,
             policy: WorkEngagementPolicy::Auto,
             project_pm_budget: WorkEngagementSettings::default().project_pm_budget,
+            worker: None,
             reasons: vec!["agent_mode"],
         };
     }
@@ -169,6 +172,7 @@ pub(super) fn classify(
         mode,
         policy: WorkEngagementPolicy::Auto,
         project_pm_budget: WorkEngagementSettings::default().project_pm_budget,
+        worker: None,
         reasons,
     }
 }
