@@ -176,6 +176,44 @@ async fn selects_at_most_five_and_renders_one_fenced_message() {
 }
 
 #[tokio::test]
+async fn heuristic_fills_a_missing_constraint_before_redundant_memories() {
+    let fixture = fixture();
+    for index in 0..8 {
+        add(
+            &fixture.service,
+            &format!("test database version {index}"),
+            "test environment database version",
+            "Use the approved database version in the test environment.",
+        );
+    }
+    let mail = add(
+        &fixture.service,
+        "test email policy",
+        "test environment mail safety",
+        "The test environment must never send real email.",
+    );
+    let mut config = config();
+    config.token_budget = 2_000;
+    let report = RecallSession::new()
+        .recall(
+            fixture.service.store(),
+            "test environment database version email policy",
+            None,
+            &config,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    assert_eq!(report.manifest_count, 9);
+    assert_eq!(report.selected.len(), 5);
+    assert!(report.tokens_estimated <= config.token_budget);
+    assert!(report.selected.iter().any(|memory| memory.id == mail));
+    let delivered = report.message.expect("memory context").content;
+    assert!(delivered.contains("must never send real email"));
+}
+
+#[tokio::test]
 async fn zero_selection_produces_no_message() {
     let fixture = fixture();
     add(&fixture.service, "one", "desc", "body");

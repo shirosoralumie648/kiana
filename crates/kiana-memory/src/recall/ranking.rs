@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::RecallCandidate;
 
@@ -136,27 +136,62 @@ pub(super) fn select_scored<'a>(
         let inverse_document_frequency = ((total_documents - count + 0.5) / (count + 0.5)).ln_1p();
         *weight *= inverse_document_frequency;
     }
-    let mut scored: Vec<_> = documents
+    let scored: Vec<_> = documents
         .into_iter()
         .map(|document| {
             (
                 document.score(&term_weights, average_lengths),
                 document.candidate,
+                document.frequencies.keys().copied().collect::<Vec<_>>(),
             )
         })
-        .filter(|(score, _)| *score > 0.0)
+        .filter(|(score, _, _)| *score > 0.0)
         .collect();
-    scored.sort_by(|(left_score, left), (right_score, right)| {
-        right_score
-            .total_cmp(left_score)
-            .then_with(|| right.mtime_ms.cmp(&left.mtime_ms))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    scored
-        .into_iter()
-        .take(max)
-        .map(|(score, candidate)| (candidate.id.clone(), score))
-        .collect()
+    let Some(max_score) = scored.iter().map(|(score, _, _)| *score).reduce(f64::max) else {
+        return Vec::new();
+    };
+    let mut remaining = scored;
+    let mut covered = HashSet::new();
+    let mut selected = Vec::with_capacity(max.min(remaining.len()));
+    while selected.len() < max && !remaining.is_empty() {
+        let uncovered_weight = term_weights
+            .iter()
+            .enumerate()
+            .filter(|(term, _)| !covered.contains(term))
+            .map(|(_, weight)| weight)
+            .sum::<f64>();
+        let best = remaining
+            .iter()
+            .enumerate()
+            .max_by(
+                |(_, (left_score, left, left_terms)), (_, (right_score, right, right_terms))| {
+                    let gain = |terms: &[usize]| {
+                        if uncovered_weight <= 0.0 {
+                            return 0.0;
+                        }
+                        terms
+                            .iter()
+                            .filter(|term| !covered.contains(*term))
+                            .map(|term| term_weights[*term])
+                            .sum::<f64>()
+                            / uncovered_weight
+                    };
+                    let adjusted =
+                        |score: f64, terms: &[usize]| score + max_score * 0.5 * gain(terms);
+                    adjusted(*left_score, left_terms)
+                        .total_cmp(&adjusted(*right_score, right_terms))
+                        .then_with(|| left_score.total_cmp(right_score))
+                        .then_with(|| right.mtime_ms.cmp(&left.mtime_ms))
+                        .then_with(|| right.id.cmp(&left.id))
+                },
+            )
+            .map(|(index, _)| index)
+            .expect("remaining candidates are non-empty");
+        let (score, candidate, terms) = remaining.remove(best);
+        covered.extend(terms);
+        selected.push((candidate.id.clone(), score));
+    }
+    selected
 }
 
 /// Emit Unicode words and CJK characters with adjacent bigrams, without copying token text.
@@ -206,6 +241,76 @@ pub(super) fn is_cjk(ch: char) -> bool {
             | '\u{30000}'..='\u{3347f}' // Han Extensions G–J
             | '々' | '〇' | '〻'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(id: &str, name: &str) -> RecallCandidate {
+        RecallCandidate {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            mtype: None,
+            relative_path: format!("{id}.md"),
+            mtime_ms: 1,
+            age_days: 0,
+        }
+    }
+
+    #[test]
+    fn fills_a_remaining_query_fact_before_redundant_matches() {
+        let pool: [(RecallCandidate, String); 5] = [
+            (
+                candidate("db-a", "database version"),
+                "test database version".into(),
+            ),
+            (
+                candidate("db-b", "database version"),
+                "test database version".into(),
+            ),
+            (
+                candidate("db-c", "database version"),
+                "test database version".into(),
+            ),
+            (
+                candidate("db-d", "database version"),
+                "test database version".into(),
+            ),
+            (
+                candidate("mail", "test email policy"),
+                "test email policy".into(),
+            ),
+        ];
+        let selected = select_scored(
+            "test database version email policy",
+            pool.iter()
+                .map(|(candidate, body)| (candidate, body.clone())),
+            2,
+        );
+        let ids: Vec<_> = selected.into_iter().map(|(id, _)| id).collect();
+        assert!(ids.contains(&"db-a".to_owned()));
+        assert!(ids.contains(&"mail".to_owned()));
+    }
+
+    #[test]
+    fn keeps_base_relevance_when_no_uncovered_query_term_remains() {
+        let pool: [(RecallCandidate, String); 2] = [
+            (
+                candidate("strong", "database version"),
+                "test database version".into(),
+            ),
+            (candidate("weak", "database"), "test database".into()),
+        ];
+        let selected = select_scored(
+            "test database version",
+            pool.iter()
+                .map(|(candidate, body)| (candidate, body.clone())),
+            2,
+        );
+        assert_eq!(selected[0].0, "strong");
+    }
 }
 
 fn token_weight(token: &str) -> f64 {
