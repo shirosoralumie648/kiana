@@ -379,6 +379,7 @@ impl Desk {
             ticket_id: None,
             approvals: Vec::new(),
             receipt: None,
+            late_result: None,
             answered: Vec::new(),
         })
     }

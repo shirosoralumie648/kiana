@@ -234,8 +234,59 @@ impl Account {
             },
         )?;
         self.schedule().await?;
+        self.flush_pending_cancels(Some(id), true).await?;
         self.changed();
         Ok(Response::from_websocket(pair.client)?)
+    }
+
+    async fn flush_pending_cancels(
+        &self,
+        device: Option<&str>,
+        force: bool,
+    ) -> worker::Result<()> {
+        let storage = self.state.storage();
+        let entries = storage
+            .list_with_options(worker::ListOptions::new().prefix("route/"))
+            .await?;
+        for key in entries
+            .keys()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_string())
+        {
+            let Some(mut route) = storage.get::<Route>(&key).await? else {
+                continue;
+            };
+            if route.finished
+                || route.expires <= now()
+                || route.from != pm::PM
+                || !route.work
+                || device.is_some_and(|id| id != route.to)
+            {
+                continue;
+            }
+            let Some(mut pending) = route.pending_cancel.clone() else {
+                continue;
+            };
+            if key != format!("route/{}", digest(&pending.task_id))
+                || !force && !pending.due(now())
+            {
+                continue;
+            }
+            let Ok(socket) = self.socket(&route.to) else {
+                continue;
+            };
+            pending.last_attempt_at = Some(now());
+            route.pending_cancel = Some(pending.clone());
+            storage.put(&key, &route).await?;
+            let _ = send(
+                &socket,
+                &Frame::TaskCancel {
+                    task_id: pending.task_id,
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn revoked(&self, id: &str) -> worker::Result<bool> {
@@ -295,6 +346,7 @@ impl Account {
         }
         if terminal {
             route.finished = true;
+            route.pending_cancel = None;
             storage.put(&key, &route).await?;
             if route.work {
                 Self::ack(ws, task)?;
@@ -330,6 +382,7 @@ impl Account {
             .await?;
         let mut alive = self.pm_alarm().await?;
         alive |= self.expire_proofs().await?;
+        self.flush_pending_cancels(None, false).await?;
         for key in entries
             .keys()
             .into_iter()

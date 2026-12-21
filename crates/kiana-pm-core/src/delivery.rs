@@ -196,7 +196,47 @@ impl Desk {
         if t.device.as_deref() != Some(device) {
             return Err(Error::Conflict);
         }
-        if !t.state.active() || t.expires_at <= now {
+        if t.expires_at <= now {
+            return Ok(false);
+        }
+        if t.state == State::Cancelled {
+            let Frame::TaskResult {
+                status,
+                output,
+                error_message,
+                ..
+            } = frame
+            else {
+                return Ok(false);
+            };
+            if t.late_result.is_some() {
+                return Ok(false);
+            }
+            let mut observed = t.clone();
+            let summary = observed.finish(*status, output, error_message.as_deref())?;
+            let message = match status {
+                MeshTaskStatus::Cancelled => "执行端已确认取消。".to_string(),
+                MeshTaskStatus::Completed => format!(
+                    "派工取消后收到执行端完成回执。文件或其他操作可能已经发生，请核对项目。{summary}"
+                ),
+                MeshTaskStatus::Failed => {
+                    format!("派工取消后收到执行端失败回执。请核对项目状态。{summary}")
+                }
+            };
+            let id = t.task_id.clone();
+            t.updated_at = now;
+            t.late_result = Some(LateResult {
+                status: *status,
+                observed_state: observed.state,
+                received_at: now,
+                summary,
+                ticket_id: observed.ticket_id,
+                receipt: observed.receipt,
+            });
+            self.record(now, "pm", message, Some(&id));
+            return Ok(true);
+        }
+        if !t.state.active() {
             return Ok(false);
         }
         let text = match frame {

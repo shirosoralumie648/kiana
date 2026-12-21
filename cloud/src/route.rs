@@ -15,6 +15,25 @@ pub struct Route {
     pub encrypted: bool,
     pub work: bool,
     pub finished: bool,
+    /// Durable retry state for PM cancellation. The task ID is needed to
+    /// reconstruct the control frame after a device reconnects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cancel: Option<PendingCancel>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingCancel {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<u64>,
+}
+
+impl PendingCancel {
+    pub fn due(&self, now: u64) -> bool {
+        self.last_attempt_at
+            .is_none_or(|last| now.saturating_sub(last) >= 60_000)
+    }
 }
 
 impl Route {
@@ -46,6 +65,7 @@ impl Route {
             encrypted,
             work,
             finished: false,
+            pending_cancel: None,
         })
     }
 
@@ -141,5 +161,25 @@ mod tests {
         let ack = WorkMessage::TaskAck {}.frame("ticket1").unwrap();
         assert!(route.destination("pm", &ack).is_none());
         assert!(route.destination(&route.to, &ack).is_none());
+    }
+
+    #[test]
+    fn pending_pm_cancel_survives_storage_round_trip_and_retries() {
+        let mut route = Route::start("personal-pm", &task(), 1).unwrap();
+        route.pending_cancel = Some(PendingCancel {
+            task_id: "ticket1".into(),
+            last_attempt_at: Some(100),
+        });
+        let saved = serde_json::to_value(&route).unwrap();
+        let restored: Route = serde_json::from_value(saved).unwrap();
+        let pending = restored.pending_cancel.unwrap();
+        assert_eq!(pending.task_id, "ticket1");
+        assert!(!pending.due(60_099));
+        assert!(pending.due(60_100));
+
+        let mut old_record = serde_json::to_value(route).unwrap();
+        old_record.as_object_mut().unwrap().remove("pending_cancel");
+        let old: Route = serde_json::from_value(old_record).unwrap();
+        assert!(old.pending_cancel.is_none());
     }
 }

@@ -16,7 +16,9 @@ mod routing;
 mod store;
 
 pub use history::{Outcome, RecentRate, TaskKind, recent_rate};
-use kiana_protocol::mesh_sync::relay::{MeshWireFrame as Frame, work::WorkApproval};
+use kiana_protocol::mesh_sync::relay::{
+    MeshTaskStatus, MeshWireFrame as Frame, work::WorkApproval,
+};
 pub use routing::{Access, Ceiling, Choice, Device, select, select_with_history};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -172,7 +174,7 @@ pub struct Preferences {
     pub project: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Message {
     pub role: String,
@@ -200,8 +202,25 @@ pub struct Ticket {
     pub ticket_id: Option<String>,
     pub approvals: Vec<WorkApproval>,
     pub receipt: Option<Value>,
+    /// A terminal report received after PM cancellation. This is audit evidence
+    /// only and must never change the cancelled ticket into an active outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_result: Option<LateResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     answered: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LateResult {
+    pub status: MeshTaskStatus,
+    pub observed_state: State,
+    pub received_at: u64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

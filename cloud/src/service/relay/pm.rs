@@ -216,8 +216,39 @@ impl Account {
     }
 
     async fn send_job(&self, job: &Outbound) -> Api<()> {
-        let socket = self.socket(&job.device)?;
         let storage = self.state.storage();
+        if let Frame::TaskCancel { task_id } = &job.frame {
+            let key = format!("route/{}", digest(task_id));
+            let mut route = storage
+                .get::<Route>(&key)
+                .await?
+                .ok_or(EXPIRED)?;
+            if route.finished
+                || route.from != PM
+                || !route.work
+                || route.to != job.device
+                || route.destination(PM, &job.frame) != Some(job.device.as_str())
+            {
+                return Err(EXPIRED);
+            }
+            match &route.pending_cancel {
+                Some(pending) if pending.task_id != *task_id => return Err(EXPIRED),
+                Some(_) => {}
+                None => {
+                    route.pending_cancel = Some(crate::route::PendingCancel {
+                        task_id: task_id.clone(),
+                        last_attempt_at: None,
+                    });
+                    storage.put(&key, &route).await?;
+                }
+            }
+            return self
+                .flush_pending_cancels(Some(&job.device), true)
+                .await
+                .map_err(|_| EXPIRED);
+        }
+
+        let socket = self.socket(&job.device)?;
         if let Frame::TaskDispatch(task) = &job.frame {
             let key = format!("route/{}", digest(&task.task_id));
             if storage.get::<Route>(&key).await?.is_some() {

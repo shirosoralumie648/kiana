@@ -56,6 +56,55 @@ test('account PM isolates state, prompts for ambiguous devices, binds and consum
   assert.equal((await redeem(b.token,challenge)).status,410);
 });
 
+test('PM cancellation survives an offline executor and keeps its late result',
+    {timeout:120000},async t=>{
+  const f=await startCloud(t);
+  const owner=await f.browser();
+  const runner=await f.enroll(owner.cookie,'Runner');
+  const backup=await f.enroll(owner.cookie,'Backup');
+  await f.send('/api/devices/self/executor',{token:runner.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  await f.send('/api/devices/self/executor',{token:backup.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const online=await f.connect(runner);
+  const standby=await f.connect(backup);
+  const call=async data=>{
+    const response=await f.send('/api/pm',{...owner,data});
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  const planned=await call({id:'start',action:{type:'message',text:'@docs 请检查 README.md 是否存在'}});
+  const pending=planned.tickets[0];
+  assert.equal(pending.attention,'choose_device');
+  const assigned=await call({id:'choose',action:{type:'choose',taskId:pending.taskId,
+    project:'docs',device:runner.id}});
+  const task=assigned.tickets.find(ticket=>ticket.taskId===pending.taskId);
+  assert.equal(task.device,runner.id);
+  assert.equal((await online.read('task_dispatch')).taskId,task.taskId);
+
+  online.ws.terminate();
+  await online.closed;
+  const cancelled=await call({id:'cancel',action:{type:'cancel',taskId:task.taskId}});
+  assert.equal(cancelled.tickets.find(ticket=>ticket.taskId===task.taskId).state,'cancelled');
+
+  const reconnected=await f.connect(runner);
+  assert.equal((await reconnected.read('task_cancel')).taskId,task.taskId);
+  reconnected.send({type:'task_terminal',taskId:task.taskId,status:'completed',
+    output:{state:'accepted',ticketId:'late-runner-ticket',receipt:{workId:1,runId:'late-run',
+      checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
+  assert.equal(JSON.parse((await reconnected.read('stream_chunk')).content).type,'task_ack');
+
+  const response=await f.send('/api/pm',owner);
+  assert.equal(response.status,200);
+  const observed=await response.json();
+  const late=observed.tickets.find(ticket=>ticket.taskId===task.taskId);
+  assert.equal(late.state,'cancelled');
+  assert.equal(late.lateResult.status,'completed');
+  assert.equal(late.lateResult.ticketId,'late-runner-ticket');
+  assert.equal(late.receipt,undefined);
+  standby.ws.terminate();
+});
+
 test('browser updates are read-only, origin checked and bound to one session',{timeout:90000},async t=>{
   const f=await startCloud(t);
   const owner=await f.browser();
