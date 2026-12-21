@@ -1,0 +1,174 @@
+{
+  "prices": {
+    "fixture": {
+      "a": {
+        "input": 6,
+        "output": 15,
+        "cacheRead": 1,
+        "cacheWrite": 6
+      },
+      "b": {
+        "input": 3,
+        "output": 4,
+        "cacheRead": 0.5,
+        "cacheWrite": 3
+      }
+    }
+  },
+  "runs": [
+    {
+      "strategy": "single",
+      "task": "check-api-v2",
+      "success": true,
+      "latencyMs": 1200,
+      "requests": [
+        {
+          "stream": "desk",
+          "phase": "plan",
+          "provider": "fixture",
+          "model": "a",
+          "input": 100,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "output": 10
+        },
+        {
+          "stream": "desk",
+          "phase": "work",
+          "provider": "fixture",
+          "model": "a",
+          "input": 60,
+          "cacheRead": 100,
+          "cacheWrite": 0,
+          "output": 42
+        },
+        {
+          "stream": "desk",
+          "phase": "verify",
+          "provider": "fixture",
+          "model": "a",
+          "input": 40,
+          "cacheRead": 160,
+          "cacheWrite": 0,
+          "output": 12
+        }
+      ]
+    },
+    {
+      "strategy": "per-turn",
+      "task": "check-api-v2",
+      "success": true,
+      "latencyMs": 1700,
+      "requests": [
+        {
+          "stream": "desk",
+          "phase": "plan",
+          "provider": "fixture",
+          "model": "a",
+          "input": 100,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "output": 10
+        },
+        {
+          "stream": "desk",
+          "phase": "route",
+          "provider": "fixture",
+          "model": "a",
+          "input": 60,
+          "cacheRead": 100,
+          "cacheWrite": 0,
+          "output": 8
+        },
+        {
+          "stream": "desk",
+          "phase": "work",
+          "provider": "fixture",
+          "model": "b",
+          "input": 200,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "output": 42
+        },
+        {
+          "stream": "desk",
+          "phase": "retry",
+          "provider": "fixture",
+          "model": "b",
+          "input": 40,
+          "cacheRead": 200,
+          "cacheWrite": 0,
+          "output": 15
+        },
+        {
+          "stream": "desk",
+          "phase": "verify",
+          "provider": "fixture",
+          "model": "b",
+          "input": 25,
+          "cacheRead": 240,
+          "cacheWrite": 0,
+          "output": 12
+        }
+      ]
+    },
+    {
+      "strategy": "delegate",
+      "task": "check-api-v2",
+      "success": true,
+      "latencyMs": 1500,
+      "requests": [
+        {
+          "stream": "desk",
+          "phase": "plan",
+          "provider": "fixture",
+          "model": "a",
+          "input": 100,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "output": 10
+        },
+        {
+          "stream": "desk",
+          "phase": "route",
+          "provider": "fixture",
+          "model": "a",
+          "input": 60,
+          "cacheRead": 100,
+          "cacheWrite": 0,
+          "output": 8
+        },
+        {
+          "stream": "worker",
+          "phase": "work",
+          "provider": "fixture",
+          "model": "b",
+          "input": 50,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "output": 42
+        },
+        {
+          "stream": "worker",
+          "phase": "return",
+          "provider": "fixture",
+          "model": "b",
+          "input": 48,
+          "cacheRead": 50,
+          "cacheWrite": 0,
+          "output": 9
+        },
+        {
+          "stream": "desk",
+          "phase": "verify",
+          "provider": "fixture",
+          "model": "a",
+          "input": 40,
+          "cacheRead": 160,
+          "cacheWrite": 0,
+          "output": 12
+        }
+      ]
+    }
+  ]
+}

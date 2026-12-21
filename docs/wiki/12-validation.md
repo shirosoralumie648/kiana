@@ -479,6 +479,25 @@ opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自
 
 当次主机证据在 `/data/kiana-comment-review-20261214/live-desk/` 下的 `desk2.log`、`show.json`、`check1.json`、`take2.log`、`progress.json`、`reconcile.log`。日志不随发行包分发。以上场景在一台 Linux 主机上运行，未验证不同设备之间的网络交接。
 
+## 固定故障与前置工具
+
+`cargo test -p kiana-agent-core --test agent startup_diagnosis -- --nocapture` 让同一套脚本响应策略走实际的 Agent 循环。关闭和开启循环保护各跑一次工具链缺失，再各跑一次不同的断言失败。按同一轮本地记录，两组都能在检查环境后恢复，首次诊断前的无效调用由 5 次减至 3 次，断言组均未误报。两组各跑完一对样例分别耗时约 11 和 17 毫秒。时间只用于复查该次模拟开销。提醒只发给下一次请求，用户改变目标、执行成功或错误原因改变会重新计数。
+
+`cargo test -p kiana-extensions --test tool_search same_query -- --nocapture` 固定只给一个候选位，分别记录正确工具入选、实际调用、任务通过、轮次、估计输入费用。缺少 `run_id` 时，原排序在测试策略下三项都失败，2 轮后退出。宿主提供可信的字段约定后，脚本先列构建，再取回日志，三项通过，用了 4 轮。给定 ID 时两组均 2 轮通过。以模拟价格每百万输入 token 1 美元计，这三种路径分别估算为 0.000025、0.000076 和 0.000031 美元。该实验检验模拟目录和真实加载路径。未提供可信约定的宿主继续沿用原排序，工具描述不能提供权限或字段证明。
+
+## 离线核算换模费用
+
+```bash
+cargo run --locked --offline -p kiana-session-core --example switch_cost -- 会话.jsonl 价格.json
+cargo run --locked --offline -p kiana-session-core --example switch_cost -- --compare crates/kiana-session-core/examples/switch_cost/fixture.json
+```
+
+会话报告仅统计最新叶节点所在分支的助手请求，输出模型标识和数字，不输出消息正文。可省略价格文件。它的结构和[对照样例](../../crates/kiana-session-core/examples/switch_cost/fixture.json)里的 `prices` 对象一致，按供应商和模型填写每百万 token 的美元单价。`ideal` 沿用相邻输入长度的理想估计。`coldStart` 另算首次换模型或供应商时无法共享前缀的情形。100、160、200 个输入 token 的 A、A、B 请求，理想复用 260，重新处理 200。冷启动假设复用 100，重新处理 360。B 的普通输入和缓存读取价分别为 3 和 0.5 美元时，差额为 0.0004 美元。切回曾用的模型时，长度不足以确定缓存命中，相关估计为 `null`。
+
+完整任务比较用 `--compare`，每个策略提供相同的一组 `task`，每次重复使用独立编号。每条请求注明阶段 `phase`，同一缓存流用相同 `stream`。子任务与主会话分开，并计入路由、重试、回传及验收请求。样例为一项虚构任务的固定用量、结果和耗时，三组通过率均为 1/1。单模型、逐回合切换和独立委派的模拟总价分别为 0.002420、0.002621、0.002433 美元，延迟输入分别为 1200、1700、1500 毫秒。请用实测请求替换样例后再判断哪种路由合适。
+
+`providerBilledUsd` 仅合计每次请求都有的供应商账单，`estimatedFromUsageUsd` 按用量和本地价格另算，不能再加一次冷启动差额。缺失用量、缓存拆分或价格时受影响的估价为 `null`。失败请求也计入总价，成功交付为零时每次成功的费用为 `null`。输入文件必须包含所有阶段，脚本无法发现未导出的请求。
+
 ## Gate 记录当前快照
 
 [首版 G0](13-release-and-compatibility.md#复核首版-g0) 绑定提交 `5adb8eb7eaa6`。不同提交、不同源码树和未提交的本机改动都需要各自的验证记录。

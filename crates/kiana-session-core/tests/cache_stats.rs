@@ -611,3 +611,163 @@ fn malformed_compaction_and_branch_summary_entries_reset_the_scan() {
     assert_eq!(totals.miss_count, 1, "{totals:?}");
     assert_eq!(totals.missed_tokens, 5000.0);
 }
+
+fn cold_request(provider: &str, model: &str, prompt: u64) -> SessionEntry {
+    let mut message = assistant(Options {
+        input: prompt,
+        ..Default::default()
+    });
+    message.provider = provider.into();
+    message.model = model.into();
+    message.usage.output = 0;
+    assistant_entry(&message)
+}
+
+fn cold_rates(_: &str, _: &str, _: u64) -> Option<ModelCostRates> {
+    Some(ModelCostRates {
+        input: 3.0,
+        cache_read: 0.5,
+        output: 4.0,
+        cache_write: 3.0,
+    })
+}
+
+#[test]
+fn cold_switch_is_distinct_from_ideal_and_serializes_in_offline_report() {
+    use kiana_session_core::cache_stats::compute_cold_start_attribution;
+    use kiana_session_core::usage_summary::UsageSummary;
+    let entries = [
+        cold_request("p", "a", 100),
+        cold_request("p", "a", 160),
+        cold_request("p", "b", 200),
+    ];
+    let ideal = compute_perfect_cache_attribution(&entries, cold_rates);
+    assert_eq!(
+        (ideal.cache_read_tokens, ideal.re_prefill_tokens),
+        (260, 200)
+    );
+    let cold = compute_cold_start_attribution(&entries, cold_rates);
+    assert_eq!(
+        (cold.cache_read_tokens, cold.re_prefill_tokens),
+        (Some(100), Some(360))
+    );
+    close_to(
+        cold.additional_switch_cost_usd.unwrap(),
+        160.0 * 2.5 / 1_000_000.0,
+        12,
+    );
+    assert_eq!(cold.provider_billed_cost_usd, None);
+    let report = UsageSummary::from_entries_with_rates(&entries, &Models, None, cold_rates);
+    let json: serde_json::Value = serde_json::from_str(&report.to_json_string()).unwrap();
+    assert_eq!(json["cacheAttribution"]["ideal"]["cacheReadTokens"], 260);
+    assert_eq!(
+        json["cacheAttribution"]["coldStart"]["rePrefillTokens"],
+        360
+    );
+    assert!(json["cacheAttribution"]["coldStart"]["providerBilledCostUsd"].is_null());
+}
+
+#[test]
+fn return_to_prior_model_has_unknown_cache_even_if_prompt_grows() {
+    use kiana_session_core::cache_stats::compute_cold_start_attribution;
+    let entries = [
+        cold_request("p", "a", 100),
+        cold_request("p", "b", 160),
+        cold_request("p", "a", 200),
+    ];
+    let cold = compute_cold_start_attribution(&entries, cold_rates);
+    assert_eq!(cold.turns[1].cache_read_tokens, Some(0));
+    assert_eq!(cold.turns[2].model_changed, Some(true));
+    assert_eq!(cold.turns[2].cache_read_tokens, None);
+    assert_eq!(cold.cache_read_tokens, None);
+    assert_eq!(cold.additional_switch_cost_usd, None);
+}
+
+#[test]
+fn cold_switch_checks_provider_and_handles_shrink_and_failed_placeholder() {
+    use kiana_session_core::cache_stats::compute_cold_start_attribution;
+    let mut failed = assistant(Options::default());
+    failed.stop_reason = StopReason::Error;
+    failed.usage.output = 0;
+    let entries = [
+        cold_request("p1", "same", 100),
+        assistant_entry(&failed),
+        cold_request("p1", "same", 70),
+        cold_request("p2", "same", 120),
+    ];
+    let cold = compute_cold_start_attribution(&entries, cold_rates);
+    assert_eq!(cold.turns.len(), 3);
+    assert_eq!(cold.turns[1].cache_read_tokens, Some(0));
+    assert_eq!(cold.turns[2].model_changed, Some(true));
+    assert_eq!(
+        (cold.cache_read_tokens, cold.re_prefill_tokens),
+        (Some(0), Some(290))
+    );
+    close_to(
+        cold.additional_switch_cost_usd.unwrap(),
+        70.0 * 2.5 / 1_000_000.0,
+        12,
+    );
+}
+
+#[test]
+fn missing_usage_or_price_remains_unknown_and_provider_billing_requires_evidence() {
+    use kiana_session_core::cache_stats::compute_cold_start_attribution;
+    let mut missing = cold_request("p", "a", 5);
+    let SessionEntry::Message(entry) = &mut missing else {
+        unreachable!()
+    };
+    entry.message = AgentMessage::Custom(Box::new(
+        serde_json::json!({"role":"assistant", "provider":"p", "model":"a"})
+            .as_object()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .collect(),
+    ));
+    let entries = [
+        cold_request("p", "a", 100),
+        missing,
+        cold_request("p", "b", 200),
+    ];
+    let cold = compute_cold_start_attribution(&entries, cold_rates);
+    assert!(cold.turns[1].prompt_tokens.is_none());
+    assert!(cold.turns[2].cache_read_tokens.is_none());
+    assert!(cold.re_prefill_cost_usd.is_none());
+    assert!(cold.provider_billed_cost_usd.is_none());
+    let mut partial = cold_request("p", "a", 5);
+    let SessionEntry::Message(entry) = &mut partial else {
+        unreachable!()
+    };
+    entry.message = AgentMessage::Custom(Box::new(
+        serde_json::json!({
+            "role":"assistant", "provider":"p", "model":"a",
+            "usage":{"input":100,"cacheWrite":0,"output":0}
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .collect(),
+    ));
+    let absent_cache = compute_cold_start_attribution(&[partial], cold_rates);
+    assert_eq!(absent_cache.turns[0].prompt_tokens, None);
+    assert_eq!(absent_cache.cache_read_tokens, None);
+    assert_eq!(absent_cache.provider_billed_cost_usd, None);
+    let unknown_price =
+        compute_cold_start_attribution(&[cold_request("p", "a", 100)], |_, _, _| None);
+    assert_eq!(unknown_price.re_prefill_tokens, Some(100));
+    assert_eq!(unknown_price.re_prefill_cost_usd, None);
+    let mut billed = assistant(Options {
+        input: 100,
+        ..Default::default()
+    });
+    billed.usage.cost.total = 0.012;
+    billed.usage.cost.total_from_provider = Some(true);
+    let known = compute_cold_start_attribution(&[assistant_entry(&billed)], cold_rates);
+    assert_eq!(known.provider_billed_cost_usd, Some(0.012));
+    assert_eq!(
+        compute_cold_start_attribution(&[], cold_rates).provider_billed_cost_usd,
+        None
+    );
+}
