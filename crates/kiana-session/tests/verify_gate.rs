@@ -4,6 +4,10 @@
 //! 用户覆盖审计）；真实模型任务质量由 `docs/.../product-e2e` 另行验证。
 
 mod common;
+#[path = "common/large_stack.rs"]
+mod large_stack;
+#[path = "verify_gate/skills.rs"]
+mod skills;
 
 use std::path::Path;
 
@@ -48,7 +52,7 @@ fn request(work_id: WorkId, workdir: &Path) -> WorkRequest {
     WorkRequest {
         protocol: WORK_PROTOCOL_VERSION,
         work_id,
-        run_id: RunId::new("run-verify"),
+        run_id: RunId::new(format!("run-verify-{}", work_id.0)),
         plan_id: None,
         profile: "general-purpose".to_string(),
         prompt: "produce artifact".to_string(),

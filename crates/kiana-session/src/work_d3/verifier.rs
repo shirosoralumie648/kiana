@@ -16,10 +16,8 @@ use super::workspace::{
     ArtifactBlobs, BaseFiles, EnvironmentFingerprint, FrozenManifest, FrozenSpec,
     MaterializedWorkspace, TestSuiteManifest, WorkspaceAudit, check_cancelled,
 };
-use kiana_session::work_d0::verification::{
-    ConflictEvidence, VerificationGap, VerificationOutcome,
-};
-use kiana_session::work_d0::{Digest, EvidenceRef, canonical_json_string};
+use crate::work_d0::verification::{ConflictEvidence, VerificationGap, VerificationOutcome};
+use crate::work_d0::{Digest, EvidenceRef, canonical_json_string};
 
 mod conflict_gate;
 mod provenance;
@@ -195,7 +193,7 @@ impl<'a> IndependentHostVerifier<'a> {
         let request = req.digest().map_err(invalid)?;
         let id = ReceiptId(format!(
             "verification:{}",
-            kiana_session::work_d0::canonical_json_digest(&json!({
+            crate::work_d0::canonical_json_digest(&json!({
                 "request": request,
                 "suiteRan": suite_ran,
                 "outcome": outcome,

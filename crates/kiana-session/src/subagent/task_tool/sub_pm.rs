@@ -234,6 +234,12 @@ fn planning_input(
     (phase, kiana_json::stringify_native(&input))
 }
 
+fn planner(session: &AgentSession, project: bool) -> Result<AgentDefinition, AgentToolError> {
+    let mut lead = lead_definition(project)?;
+    lead.prompt = session.revise_planner_instructions(lead.prompt);
+    Ok(lead)
+}
+
 async fn prepare_inner(
     session: &AgentSession,
     package: &SubPmPackage,
@@ -262,7 +268,7 @@ async fn prepare_inner(
     );
     let outcome = session
         .spawn_subagent(
-            lead_definition(project)?,
+            planner(session, project)?,
             SubagentRuntimeOptions {
                 token_budget: Some(package.token_budget),
                 ..Default::default()

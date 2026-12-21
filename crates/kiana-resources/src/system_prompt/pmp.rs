@@ -18,6 +18,9 @@ pub enum Skill {
 
 use Skill::*;
 
+mod revision;
+pub use revision::{Revision, apply_pm_rules, instructions_with};
+
 pub const ALL: &[Skill] = &[
     TeamCharter,
     WorkPackages,
@@ -80,7 +83,7 @@ impl Skill {
     }
 
     /// Everyday Work turns use only the first instruction after the title.
-    fn rule(self) -> &'static str {
+    pub fn rule(self) -> &'static str {
         self.body()
             .lines()
             .map(str::trim)

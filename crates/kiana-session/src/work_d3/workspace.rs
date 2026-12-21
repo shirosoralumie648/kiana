@@ -13,7 +13,7 @@ use super::types::{
     ArtifactManifestDigest, EnvironmentDigest, FrozenSpecDigest, TestManifestDigest, VerifierError,
     WorkspaceDigest,
 };
-use kiana_session::work_d0::{ClauseId, Digest, IntentRevision, canonical_json_digest};
+use crate::work_d0::{ClauseId, Digest, IntentRevision, canonical_json_digest};
 
 mod materialized;
 

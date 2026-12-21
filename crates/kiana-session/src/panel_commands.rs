@@ -495,7 +495,7 @@ fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
         | "team" | "link" | "brief" | "take" | "reconcile" | "result" | "decision" | "share"
         | "offer" | "receive" | "share-result" | "personal" | "agenda" | "schedule" | "profile"
         | "workspace" | "grants" | "recovery" | "connector" | "audit" | "model" | "integration"
-        | "clear" | "legacy" => Some(WorkDispatch::Write),
+        | "clear" | "legacy" | "skills" => Some(WorkDispatch::Write),
         _ => None,
     }
 }

@@ -9,10 +9,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use kiana_session::work_d0::types::{
+use crate::work_d0::types::{
     CandidateRevision, Digest, EvidenceRef, IntentRevision, WorkUid, canonical_json_digest,
 };
-use kiana_session::work_d0::verification::{VerificationGap, VerificationOutcome};
+use crate::work_d0::verification::{VerificationGap, VerificationOutcome};
 
 macro_rules! digest_newtype {
     ($(#[$meta:meta])* $name:ident) => {
@@ -210,6 +210,42 @@ pub struct Incumbent {
     pub base: WorkspaceDigest,
     pub profile: VerifierProfileDigest,
     pub incumbent_revision: u64,
+}
+
+/// The exact frozen dependencies against which a retained receipt is checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentAcceptanceContext {
+    pub work: WorkUid,
+    pub candidate: CandidateRevision,
+    pub spec: FrozenSpecDigest,
+    pub intent: IntentRevision,
+    pub base: WorkspaceDigest,
+    pub profile: VerifierProfileDigest,
+}
+
+impl From<&VerificationRequest> for CurrentAcceptanceContext {
+    fn from(request: &VerificationRequest) -> Self {
+        Self {
+            work: request.work.clone(),
+            candidate: request.candidate.clone(),
+            spec: request.spec.clone(),
+            intent: request.intent,
+            base: request.base.clone(),
+            profile: request.profile.clone(),
+        }
+    }
+}
+
+impl Incumbent {
+    /// 判断该保留候选的回执是否仍适用。当前活跃候选可以是另一个挑战者。
+    pub fn is_eligible_for(&self, current: &CurrentAcceptanceContext) -> bool {
+        self.work == current.work
+            && self.spec == current.spec
+            && self.intent == current.intent
+            && self.base == current.base
+            && self.profile == current.profile
+    }
 }
 
 /// 独立验收状态的五态投影。

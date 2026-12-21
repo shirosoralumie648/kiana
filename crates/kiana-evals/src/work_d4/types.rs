@@ -7,38 +7,7 @@ use kiana_session::subagent::work::RunId;
 pub use kiana_session::work_d0::Decision;
 use kiana_session::work_d0::{Digest, IntentRevision, WorkUid};
 
-/// 来源信任标签，传播时永远取最弱有效标签。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrustLabel {
-    /// 顺序按“越靠前越弱”排列，便于 `min` 直接求最弱标签。
-    Unknown = 0,
-    Untrusted = 1,
-    TrustedProject = 2,
-    LocalUser = 3,
-    Host = 4,
-}
-
-impl TrustLabel {
-    /// 与另一来源合并，始终返回更弱的信任标签。
-    pub const fn weakest(self, other: Self) -> Self {
-        if (self as u8) <= (other as u8) {
-            self
-        } else {
-            other
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Host => "host",
-            Self::LocalUser => "local_user",
-            Self::TrustedProject => "trusted_project",
-            Self::Untrusted => "untrusted",
-            Self::Unknown => "unknown",
-        }
-    }
-}
+pub use kiana_session::work_pm_v2::skill_trust::{DenyReason, TrustLabel};
 
 /// 审批传输能力；缺少显式交互能力时一律保持 `Headless`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -138,22 +107,6 @@ pub struct ApprovalToken {
     pub binding: ApprovalBindingV3,
     pub decision_seq: DecisionSeq,
     pub expires_at: Deadline,
-}
-
-/// 授权准入拒绝原因（脱敏后的稳定分类）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum DenyReason {
-    PolicyDenied { message: String },
-    DetachedReadOnly,
-    OutOfScope { message: String },
-    UntrustedSource { label: TrustLabel },
-    HeadlessNoApprover,
-    EgressDenied { destination: String },
-    TokenExpired,
-    TokenAlreadyConsumed,
-    BindingDrift { field: String },
-    RunInactive,
 }
 
 /// 通过全部校验并完成消费 CAS 后颁发的一次性执行许可。

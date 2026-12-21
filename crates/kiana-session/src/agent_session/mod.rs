@@ -807,6 +807,7 @@ use session_admin::WorkerApprovalTransport;
 mod personal_pm;
 mod pm_sync;
 pub use pm_sync::{DeviceInbox, PmTimeline, PmTimelineEntry, SyncState};
+mod pmp_skills;
 mod session_controls;
 mod session_init;
 mod session_queue;

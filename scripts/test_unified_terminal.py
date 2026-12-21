@@ -68,6 +68,14 @@ class NoSelection(Shell):
 class StartAgent(Shell):
     args = []
 
+    def test_local_skills_open_in_the_default_work_tab(self):
+        self.key(SWITCH, "Kiana Work")
+        self.send("/work skills", "项目技能")
+        self.key("\x1b", "和管家聊聊")
+        self.key(SWITCH, "Kiana Agent")
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_simultaneous_conversations_keep_outputs_and_contexts_separate(self):
         self.send("LONG_AGENT", "AGENT_FIRST")
         self.key(SWITCH, "Kiana Work")

@@ -2,15 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use kiana_session::work_d0::types::{
-    CandidateRevision, CommitError, IntentRevision, WorkRevision, WorkUid,
-};
+use kiana_session::work_d0::types::{CandidateRevision, CommitError, WorkRevision};
 use kiana_session::work_d0::verification::{VerificationGap, VerificationOutcome};
 
 use super::types::{
-    AcceptanceProjection, ArtifactManifestDigest, FrozenSpecDigest, Incumbent, ReceiptId,
-    ValidatedVerdict, VerificationReceipt, VerificationRequest, VerifierProfileDigest,
-    WorkspaceDigest,
+    AcceptanceProjection, ArtifactManifestDigest, Incumbent, ReceiptId, ValidatedVerdict,
+    VerificationReceipt,
 };
 
 mod verdict;
@@ -21,40 +18,7 @@ use verdict::validate_verdict;
 const SNAPSHOT_VERSION: u32 = 1;
 pub(super) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CurrentAcceptanceContext {
-    pub work: WorkUid,
-    pub candidate: CandidateRevision,
-    pub spec: FrozenSpecDigest,
-    pub intent: IntentRevision,
-    pub base: WorkspaceDigest,
-    pub profile: VerifierProfileDigest,
-}
-
-impl From<&VerificationRequest> for CurrentAcceptanceContext {
-    fn from(request: &VerificationRequest) -> Self {
-        Self {
-            work: request.work.clone(),
-            candidate: request.candidate.clone(),
-            spec: request.spec.clone(),
-            intent: request.intent,
-            base: request.base.clone(),
-            profile: request.profile.clone(),
-        }
-    }
-}
-
-impl Incumbent {
-    /// 判断该保留候选的回执是否仍适用。当前活跃候选可以是另一个挑战者。
-    pub fn is_eligible_for(&self, current: &CurrentAcceptanceContext) -> bool {
-        self.work == current.work
-            && self.spec == current.spec
-            && self.intent == current.intent
-            && self.base == current.base
-            && self.profile == current.profile
-    }
-}
+pub use super::types::CurrentAcceptanceContext;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

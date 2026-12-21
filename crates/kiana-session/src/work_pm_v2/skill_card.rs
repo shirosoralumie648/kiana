@@ -8,15 +8,19 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use self::{SkillCardError::*, SkillCardLifecycle::*};
+use super::skill_trust::{TrustContext, TrustLabel};
+use crate::work_d0::{CandidateRevision, ConfirmationRef, WorkUid, canonical_json_digest};
 use crate::work_d3::verifier::{ConflictGate, IndependentHostVerifier};
 use crate::work_d3::{AcceptanceProjection, VerificationReceipt, VerificationRequest};
-use crate::work_d4::{TrustLabel, trust::TrustContext};
-use kiana_session::work_d0::{CandidateRevision, ConfirmationRef, WorkUid, canonical_json_digest};
 
 pub const MAX_GLOBAL_SKILL_CARDS: usize = 10;
 pub const MAX_REPO_SKILL_CARDS: usize = 20;
 pub const RETIRE_AFTER_CONSECUTIVE_FAILURES: u8 = 2;
 const MIN_BENEFICIAL_TASKS: usize = 2;
+
+pub(crate) fn beneficial(gains: usize, regressions: usize) -> bool {
+    gains >= MIN_BENEFICIAL_TASKS && gains > regressions
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum FailureKind {
@@ -213,6 +217,14 @@ pub struct SkillCard {
     consecutive_failures: u8,
 }
 impl SkillCard {
+    pub(crate) fn comparisons(&self) -> (usize, usize) {
+        let results = self.verified_tasks.values();
+        (
+            results.clone().filter(|&&n| n > 0).count(),
+            results.filter(|&&n| n < 0).count(),
+        )
+    }
+
     pub fn lifecycle(&self) -> SkillCardLifecycle {
         self.lifecycle
     }
@@ -341,6 +353,24 @@ impl SkillCardLibrary {
         self.cards.insert(id, card);
         Ok(())
     }
+    /// Freeze the exact built-in revision in the verifier identity. This
+    /// entry point is private to the host and accepts no model-authored text.
+    pub(crate) fn bind_pmp_rule(
+        &mut self,
+        id: u64,
+        entry: kiana_resources::system_prompt::pmp::Revision,
+        detailed: bool,
+    ) -> Result<(), SkillCardError> {
+        let card = self.cards.get_mut(&id).ok_or(UnknownCard)?;
+        if card.lifecycle != Candidate
+            || card.owner_text.is_some()
+            || !card.verified_tasks.is_empty()
+        {
+            return Err(InvalidLifecycle);
+        }
+        card.owner_text = Some(entry.rule(detailed));
+        Ok(())
+    }
     pub fn get(&self, id: u64) -> Option<&SkillCard> {
         self.cards.get(&id)
     }
@@ -394,10 +424,8 @@ impl SkillCardLibrary {
         if !matches!(card.lifecycle, Candidate | NeedsRevalidation) {
             return Err(InvalidLifecycle);
         }
-        let results = card.verified_tasks.values();
-        let gains = results.clone().filter(|&&delta| delta > 0).count();
-        let regressions = results.filter(|&&delta| delta < 0).count();
-        if gains < MIN_BENEFICIAL_TASKS || gains <= regressions {
+        let (gains, regressions) = card.comparisons();
+        if !beneficial(gains, regressions) {
             return Err(InsufficientBenefit);
         }
         card.lifecycle = Active;

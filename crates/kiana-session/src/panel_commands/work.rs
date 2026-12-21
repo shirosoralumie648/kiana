@@ -13,7 +13,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | brief [send <key> | share <key> | discard <key>]",
     " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
     " | profile [report brief|balanced|detailed | inbox 1..24 | reset | share | shared | apply <id> <local-revision>]",
-    " | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
+    " | skills [diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
     " | create <objective> [--accept <criterion>]... | focus [id] | use <id>",
     " | status [id] | runs <id> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
@@ -33,6 +33,7 @@ pub(super) async fn execute_desk_command(
         ["profile", "share" | "shared" | "apply", ..] => {
             session.desk_preferences(&parts[1..]).await
         }
+        ["skills", rest @ ..] => session.pmp_skills_command(rest).await,
         ["profile", rest @ ..] => session.update_pm_preferences(rest),
         ["personal", rest @ ..] => session.personal_facts(rest),
         ["agenda", rest @ ..] => session.personal_agenda(rest),

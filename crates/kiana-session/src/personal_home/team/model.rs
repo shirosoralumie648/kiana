@@ -369,7 +369,7 @@ impl Request {
             .find(|d| d.name == "plan")
             .ok_or("找不到内置成员。")?;
         definition.name = self.role.into();
-        definition.prompt = self.instructions();
+        definition.prompt = session.revise_planner_instructions(self.instructions());
         definition.tools = Some(ToolSelection::Tools(Vec::new()));
         definition.omit_claude_md = true;
         definition.max_turns = Some(1);

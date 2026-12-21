@@ -8,7 +8,7 @@ pub mod memo;
 pub mod peek;
 pub mod project_acceptance;
 pub mod roles;
-pub mod skill_card;
+pub use kiana_session::work_pm_v2::skill_card;
 pub mod sub_pm;
 pub mod ultra_work;
 pub mod workbench_clm;

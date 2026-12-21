@@ -1,7 +1,7 @@
 //! Blocks automatic retry and acceptance until a new intent is committed.
 
-use kiana_session::work_d0::verification::VerificationOutcome;
-use kiana_session::work_d0::{ConfirmationRef, IntentRevision, WorkUid};
+use crate::work_d0::verification::VerificationOutcome;
+use crate::work_d0::{ConfirmationRef, IntentRevision, WorkUid};
 
 use super::{IndependentHostVerifier, invalid};
 use crate::work_d3::types::{

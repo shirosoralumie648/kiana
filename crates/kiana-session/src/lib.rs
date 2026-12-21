@@ -71,6 +71,7 @@ pub mod work_context;
 pub mod work_d0;
 pub mod work_d1_shared;
 pub mod work_d2;
+pub mod work_d3;
 pub mod work_engine;
 pub mod work_ops;
 pub mod work_pm_v2;

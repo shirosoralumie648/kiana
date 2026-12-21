@@ -11,9 +11,9 @@
 pub mod composite;
 pub mod incumbent;
 pub mod profiles;
-pub mod types;
-pub mod verifier;
-pub mod workspace;
+pub use kiana_session::work_d3::types;
+pub use kiana_session::work_d3::verifier;
+pub use kiana_session::work_d3::workspace;
 
 pub use types::{
     AcceptanceProjection, ArtifactManifestDigest, CompositeRevision, DecisionId, DivergedCandidate,

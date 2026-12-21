@@ -1,7 +1,7 @@
 //! Checks receipt bindings against the frozen suite and its recorded execution.
 
-use kiana_session::work_d0::verification::{ConflictEvidence, VerificationOutcome};
-use kiana_session::work_d0::{EvidenceRef, canonical_json_string};
+use crate::work_d0::verification::{ConflictEvidence, VerificationOutcome};
+use crate::work_d0::{EvidenceRef, canonical_json_string};
 use serde_json::json;
 
 use super::{SUITE_RAN, SuiteExitClassification};

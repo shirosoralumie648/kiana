@@ -520,28 +520,7 @@ impl Ui {
                     return Err("管家正在回复，请稍候。".into());
                 }
                 let op = args.split_whitespace().next().unwrap_or_default();
-                if !matches!(
-                    op,
-                    "team"
-                        | "agenda"
-                        | "profile"
-                        | "personal"
-                        | "portfolio"
-                        | "incoming"
-                        | "outbox"
-                        | "timeline"
-                        | "brief"
-                        | "share"
-                        | "share-result"
-                        | "receive"
-                        | "offer"
-                        | "list"
-                        | "bench"
-                        | "status"
-                        | "approvals"
-                        | "memory"
-                        | "runs"
-                ) {
+                if !desk_work_operation(op) {
                     return Err(
                         "当前为个人 Work 首页。其他会话命令请用 kiana work --classic。".into(),
                     );
@@ -562,4 +541,30 @@ impl Ui {
         }
         Ok(())
     }
+}
+
+fn desk_work_operation(op: &str) -> bool {
+    matches!(
+        op,
+        "team"
+            | "agenda"
+            | "profile"
+            | "personal"
+            | "portfolio"
+            | "incoming"
+            | "outbox"
+            | "timeline"
+            | "brief"
+            | "share"
+            | "share-result"
+            | "receive"
+            | "offer"
+            | "list"
+            | "bench"
+            | "status"
+            | "approvals"
+            | "memory"
+            | "skills"
+            | "runs"
+    )
 }

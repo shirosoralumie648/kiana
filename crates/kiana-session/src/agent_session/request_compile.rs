@@ -288,7 +288,7 @@ pub(super) fn verify_dispatch_attestation(
 #[derive(Default)]
 pub(super) struct Runtime {
     attachment: Mutex<Option<(String, Digest)>>,
-    tier: Mutex<
+    pub(super) tier: Mutex<
         Option<(
             crate::work_d2::ModelTierProfile,
             crate::work_d2::ContextStrategy,

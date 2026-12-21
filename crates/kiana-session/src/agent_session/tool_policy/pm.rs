@@ -46,6 +46,12 @@ impl Core {
         } else if self.on_pm_home() && name == "ls" {
             return false;
         }
+        self.trusted_pm_tool(name)
+    }
+
+    /// Host capabilities are stable across desk transitions. Invocation
+    /// must additionally pass pm_allows and the per-turn budget.
+    pub(in crate::agent_session) fn trusted_pm_tool(&self, name: &str) -> bool {
         management_tool(name)
             && !lock(&self.custom_tool_names).contains(name)
             && lock(&self.base_tool_definitions).contains_key(name)

@@ -160,6 +160,7 @@ impl Core {
             );
             self.attach_pending_memory_overlays(context);
         }
+        self.apply_pm_rules(context, model);
         self.attach_work_projection(context, model, scoped).await;
     }
 

@@ -22,54 +22,7 @@ use super::{
     ScopeDigest, TrustLabel,
 };
 
-/// 由宿主从来源元数据建立的信任上下文。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrustContext {
-    label: TrustLabel,
-}
-
-impl Default for TrustContext {
-    fn default() -> Self {
-        Self::from_host(TrustLabel::Unknown)
-    }
-}
-
-impl TrustContext {
-    /// 附加宿主已经判定的来源标签。
-    pub const fn from_host(label: TrustLabel) -> Self {
-        Self { label }
-    }
-
-    pub const fn label(&self) -> TrustLabel {
-        self.label
-    }
-
-    /// 合并来源标签。没有已知来源时默认 Unknown。
-    pub fn derive_label(sources: &[TrustLabel]) -> TrustLabel {
-        sources.iter().copied().min().unwrap_or(TrustLabel::Unknown)
-    }
-
-    /// 派生上下文时保留上游标签作为信任上限。
-    pub fn derive(&self, sources: &[TrustLabel]) -> Self {
-        let label = sources
-            .iter()
-            .copied()
-            .fold(self.label(), TrustLabel::weakest);
-        Self::from_host(label)
-    }
-
-    /// 文本声明只能接受校验，不能替换宿主附加的标签。
-    pub fn reject_forged_label_upgrade(
-        &self,
-        claimed: TrustLabel,
-    ) -> Result<TrustLabel, DenyReason> {
-        let label = self.label();
-        if claimed > label {
-            return Err(DenyReason::UntrustedSource { label });
-        }
-        Ok(label)
-    }
-}
+pub use kiana_session::work_pm_v2::skill_trust::TrustContext;
 
 /// 项目定义以 WP07 的当前信任布尔值为准。本地用户定义沿用 LocalUser。
 pub fn gate_project_definition(

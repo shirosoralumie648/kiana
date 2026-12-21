@@ -285,6 +285,10 @@ impl AgentSession {
                     .await
                     .map_err(|error| error.to_string())?;
             }
+            // Never learn from an uncommitted verdict, a user override or
+            // the worker's own summary. Only the host checks above can emit
+            // an observation for the project skill history.
+            self.observe_pmp_acceptance(&header, &decision, report.evidence.as_ref());
             self.core.invalidate_work_scope();
             if decision.verdict == WorkVerdict::Rejected {
                 self.retire_verified_hypotheses(
