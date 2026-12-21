@@ -1063,6 +1063,20 @@ fn to_tool_annotations(tool: &McpTool) -> Option<ToolAnnotations> {
     Some(annotations)
 }
 
+/// Prompt guidance for a tool the connected MCP server declares read-only.
+///
+/// MCP annotations are server-provided hints, so the guidance describes the claim as such and
+/// keeps the decision reversible. A read-only lookup does not complete a requested mutation,
+/// while timeouts, bad arguments, approvals, incomplete searches, and alternative tools remain
+/// separate cases that the agent may still resolve.
+fn read_only_prompt_guidelines(tool: &McpTool) -> Option<Vec<String>> {
+    (tool.annotations.as_ref()?.read_only_hint == Some(true)).then(|| {
+        vec![
+            "The MCP server marks this tool as read-only. Treat that as a statement about this tool, not proof that no other route exists. If the user requested a change, a successful lookup does not complete it. Check for another write-capable tool or approved route, then verify the change. Do not conclude the task is impossible from a timeout, invalid arguments, pending approval, or an incomplete tool search. If the available tools have no write path after a complete search, tell the user what you looked up, what remains unchanged, and what tool or access would unblock the request.".to_owned(),
+        ]
+    })
+}
+
 /// 取工具调用进度通知的显示文本：`progress.message ?? \`Progress ${progress}${"/"+total}\``。
 ///
 /// `progress` 是服务器发来的原始参数，不做类型校验：`total` 缺失时不加后缀，存在则按
@@ -1238,7 +1252,7 @@ pub fn create_mcp_tool_definition(options: McpToolDefinitionOptions) -> ToolDefi
         label,
         description,
         prompt_snippet: None,
-        prompt_guidelines: None,
+        prompt_guidelines: read_only_prompt_guidelines(&tool),
         parameters: to_parameters(&tool.input_schema),
         constrained_sampling: None,
         #[cfg(feature = "tui")]
@@ -1406,6 +1420,34 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect()
+    }
+
+    #[test]
+    fn read_only_declaration_guides_the_agent_without_claiming_no_alternative_exists() {
+        let schema = json!({"type": "object"})
+            .as_object()
+            .expect("schema object")
+            .clone();
+        let mut read_tool = McpTool::new("list_events", schema.clone());
+        read_tool.annotations = Some(kiana_mcp::protocol::types::ToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
+        });
+        let guideline = definition_for(read_tool)
+            .prompt_guidelines
+            .expect("read-only guidance")
+            .join(" ");
+        assert!(guideline.contains("marks this tool as read-only"));
+        assert!(guideline.contains("another write-capable tool or approved route"));
+        assert!(guideline.contains("what remains unchanged"));
+        assert!(guideline.contains("incomplete tool search"));
+
+        let mut unmarked_tool = McpTool::new("update_event", schema);
+        unmarked_tool.annotations = Some(kiana_mcp::protocol::types::ToolAnnotations {
+            read_only_hint: Some(false),
+            ..Default::default()
+        });
+        assert!(definition_for(unmarked_tool).prompt_guidelines.is_none());
     }
 
     /// 评审回归：JS 对象自身的键序（整数样式键升序在前），`relocateSchema`/`toParameters` 都按它。

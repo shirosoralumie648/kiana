@@ -12,7 +12,7 @@ impl LoopDetectorKind {
                 "Review earlier results for this call before adding it back to the plan. Choose a different step that advances the task."
             }
             Self::AlternatingToolCalls => {
-                "Review the results of both calls and drop the step that adds no new information. If neither call can advance the task, explain the blocker and ask for guidance."
+                "Review the results of both calls and drop the step that adds no new information. A successful lookup does not complete a requested change. Check for another write-capable tool or approved route and verify the change. A timeout, invalid arguments, pending approval, or incomplete tool search does not prove that no path exists. If the complete available tool set has no write path, explain what you checked, what remains unchanged, and what would unblock the task."
             }
             Self::ReadFileLoop => {
                 "Use the file content already in context. Search for a specific symbol, read a new range, or proceed with the edit."
@@ -21,7 +21,7 @@ impl LoopDetectorKind {
                 "Stop polling this command. Check why the expected state has not changed, or report the blocker."
             }
             Self::ActionStagnation => {
-                "Check what must change for this action to succeed. Use a different operation if the repeated result provides no new information."
+                "Before retrying, check whether the available tools can perform the requested change. A successful read-only lookup does not make a change. Look for a write-capable tool or approved route, then verify the outcome. If the complete available tool set has no such path, state what you checked, what remains unchanged, and what access or tool would unblock it. A timeout, invalid arguments, or pending approval is not proof that no path exists."
             }
             Self::InvalidArgumentRepeat => {
                 "Check the tool's required fields and parameter types. Correct the arguments before calling it again."

@@ -251,6 +251,26 @@ fn shell_stagnation_requires_identical_output() {
 }
 
 #[test]
+fn action_stagnation_reminds_about_verified_capability_limits() {
+    let mut guard = LoopGuard::new(only(LoopDetectorKind::ActionStagnation, 2, 4));
+    let arguments = args(json!({"event": "weekly review"}));
+    guard.observe_tool_call("list_events", &arguments);
+    assert_eq!(
+        guard.observe_tool_result("list_events", &arguments, "event found", false),
+        LoopGuardOutcome::Continue
+    );
+    guard.observe_tool_call("list_events", &arguments);
+    let outcome = guard.observe_tool_result("list_events", &arguments, "event found", false);
+    assert!(matches!(outcome, LoopGuardOutcome::Warn(detection) if detection.count == 2));
+
+    let reminder = guard.take_reminder().expect("stagnation reminder");
+    assert!(reminder.contains("A successful read-only lookup does not make a change"));
+    assert!(reminder.contains("write-capable tool or approved route"));
+    assert!(reminder.contains("pending approval is not proof that no path exists"));
+    assert!(reminder.contains("what remains unchanged"));
+}
+
+#[test]
 fn invalid_arguments_and_execution_failures_are_separate_detectors() {
     let mut guard = LoopGuard::new(only(LoopDetectorKind::InvalidArgumentRepeat, 2, 3));
     let arguments = args(json!({"path": 1}));
