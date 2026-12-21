@@ -79,6 +79,7 @@ impl WorkEngine {
                 "an evidence reference could not be authenticated for this Run".into(),
             ));
         }
+        require_stable_candidate(&report).await?;
         let workspace_revision = report.workspace_revision;
         let mut reasons: Vec<_> = report
             .failures
@@ -110,6 +111,7 @@ impl WorkEngine {
                 .evidence
                 .as_ref()
                 .map_or(0, |proof| proof.unverifiable),
+            prohibitions: report.prohibitions,
             decided_at_ms: at_ms,
         };
         if let Some(current) = &record.current {
@@ -169,4 +171,17 @@ fn revision(record: &WorkEngineRecord) -> WorkRevision {
         || WorkRevision(record.legacy.as_ref().map_or(0, |work| work.revision)),
         |work| work.revision,
     )
+}
+
+async fn require_stable_candidate(report: &CheckWorkReport) -> Result<(), CommitError> {
+    // Protected files and the worker's checks must describe the same checkout.
+    if !report.prohibitions.is_empty()
+        && let Some(dir) = report.workdir.as_deref()
+        && crate::receipt::git_workspace_revision(dir).await != report.workspace_revision
+    {
+        return Err(CommitError::InvalidTransition(
+            "验收期间候选版本发生变化，请重新核验。".into(),
+        ));
+    }
+    Ok(())
 }

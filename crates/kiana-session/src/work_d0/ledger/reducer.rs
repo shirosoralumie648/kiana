@@ -131,6 +131,15 @@ fn apply_change(state: &mut WorkLedgerV3, change: &LedgerChange) -> Result<(), C
         LedgerChange::ProposeMemoryCandidate { candidate, .. } => {
             state.control.propose_memory_candidate(candidate.clone())?;
         }
+        LedgerChange::RelaxProhibition { clause, intent, .. } => {
+            crate::work_d0::control::protection::relax(
+                &mut state.control,
+                &mut state.lifecycle,
+                state.active_run.is_some(),
+                clause,
+                *intent,
+            )?;
+        }
         LedgerChange::ApplyControl { change, .. } => {
             state.control.apply(
                 &mut state.lifecycle,
@@ -167,31 +176,44 @@ fn apply_change(state: &mut WorkLedgerV3, change: &LedgerChange) -> Result<(), C
             record,
             ..
         } => {
-            if state.lifecycle != WorkLifecycleV3::Submitted || state.active_run.is_some() {
-                return Err(CommitError::InvalidTransition(
-                    "verification outcome requires a submitted work with no active run".into(),
-                ));
-            }
-            let projection = evaluate_acceptance_transition(
-                &state.work_uid,
-                candidate,
-                *intent,
-                record,
-                WriteAuthoritySource::IndependentVerifier,
-            )
-            .map_err(|error| CommitError::InvalidTransition(error.to_string()))?;
-            state.lifecycle = match projection {
-                LifecycleProjection::Accepted => WorkLifecycleV3::Accepted,
-                LifecycleProjection::Rejected => WorkLifecycleV3::Rejected,
-                LifecycleProjection::ConflictEscalated => {
-                    WorkLifecycleV3::NeedsManualReconciliation
-                }
-                LifecycleProjection::UserAcceptedUnverified { .. } => {
-                    WorkLifecycleV3::UserAcceptedUnverified
-                }
-            };
+            record_outcome(state, candidate, intent, record)?;
         }
         LedgerChange::CreateWork { .. } => unreachable!(),
     }
+    Ok(())
+}
+
+fn record_outcome(
+    state: &mut WorkLedgerV3,
+    candidate: &CandidateRevision,
+    intent: &IntentRevision,
+    record: &VerificationRecord,
+) -> Result<(), CommitError> {
+    if state.lifecycle != WorkLifecycleV3::Submitted || state.active_run.is_some() {
+        return Err(CommitError::InvalidTransition(
+            "verification outcome requires a submitted work with no active run".into(),
+        ));
+    }
+    if state.control.goal_contract.is_some() && intent.0 != state.control.intent_revision {
+        return Err(CommitError::InvalidTransition(
+            "the confirmed intent has changed".into(),
+        ));
+    }
+    let projection = evaluate_acceptance_transition(
+        &state.work_uid,
+        candidate,
+        *intent,
+        record,
+        WriteAuthoritySource::IndependentVerifier,
+    )
+    .map_err(|error| CommitError::InvalidTransition(error.to_string()))?;
+    state.lifecycle = match projection {
+        LifecycleProjection::Accepted => WorkLifecycleV3::Accepted,
+        LifecycleProjection::Rejected => WorkLifecycleV3::Rejected,
+        LifecycleProjection::ConflictEscalated => WorkLifecycleV3::NeedsManualReconciliation,
+        LifecycleProjection::UserAcceptedUnverified { .. } => {
+            WorkLifecycleV3::UserAcceptedUnverified
+        }
+    };
     Ok(())
 }

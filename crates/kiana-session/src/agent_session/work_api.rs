@@ -410,6 +410,7 @@ impl AgentSession {
             "evidenceMismatches": decision.evidence_mismatches,
             "evidenceUnverifiable": decision.evidence_unverifiable,
             "reasons": decision.reasons,
+            "prohibitions": decision.prohibitions,
             "decidedBy": "verifier",
             "decidedAtMs": now_ms().max(0) as u64,
             "source": "kiana.work.verification",

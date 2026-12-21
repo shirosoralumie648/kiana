@@ -40,6 +40,7 @@ fn independently_labelled_requirements() {
                     && !c.stale
                     && c.results.iter().all(|s| *s == AcceptanceStatus::Passed),
                 leaves: &leaves,
+                findings: &[],
             },
         );
         let got: Vec<_> = table
@@ -89,6 +90,7 @@ fn a_passed_leaf_from_another_family_or_an_unaccepted_run_is_not_proof() {
                 preview: false,
                 accepted,
                 leaves: &leaves,
+                findings: &[],
             },
         );
         assert_eq!(table[0].status, Status::Unavailable);
@@ -156,6 +158,7 @@ fn evaluator_result_and_delivery_table_do_not_modify_the_frozen_checks() {
                 preview: false,
                 accepted: report.status == AcceptanceStatus::Passed,
                 leaves: &leaves,
+                findings: &[],
             },
         );
         assert_eq!(original, checks);

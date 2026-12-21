@@ -143,6 +143,8 @@ struct Progress {
     checks: Option<crate::acceptance::AcceptanceStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     check_results: Vec<checks::CheckResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prohibitions: Vec<crate::work_d0::control::protection::Finding>,
     worker_tokens: Option<u64>,
     tool_calls: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +172,14 @@ impl Receipt {
                     && (p.check_results.is_empty()
                         || (self.run_id.is_some()
                             && checks::consistent(&p.check_results, criteria_count, p.checks)))
+                    && p.prohibitions.iter().all(|f| {
+                        self.run_id.is_some()
+                            && f.intent > 0
+                            && f.clause_id
+                                .as_str()
+                                .strip_prefix("must-not-")
+                                .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0))
+                    })
                     && p.milestones.is_none_or(|n| n <= 6)
                     && p.worker_status.as_deref().is_none_or(|s| {
                         matches!(

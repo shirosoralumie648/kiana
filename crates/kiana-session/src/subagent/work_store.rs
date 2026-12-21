@@ -411,8 +411,7 @@ fn begin_record(
             }
         }
     }
-    // 可追加 Run 的情形：零 Run 的新 Work、显式 resume 同一 Work、或宿主向一个
-    // 没有活动 Run 且仍可运行的 Work 继续委派（多 Run/多 Agent 的 v2 语义）。
+    // 无活动 Run 时可继续委派或显式恢复工作。
     let can_append = (header.runs.is_empty() && header.state == WorkLifecycle::Open)
         || (record.resumed_from == Some(record.work_id)
             && !matches!(
@@ -431,6 +430,7 @@ fn begin_record(
         })?;
         return Ok(WorkBegin::Existing(tip));
     }
+    crate::work_d0::control::protection::start(&mut header, record);
     let record = append_record(&mut header, record)?;
     header.active_run_id = Some(record.run_id.clone());
     header.state = WorkLifecycle::Running;

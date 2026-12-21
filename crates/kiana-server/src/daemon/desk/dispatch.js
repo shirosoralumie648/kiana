@@ -61,12 +61,13 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       const ref = row.checkNumber;
       details.append(node('summary',row.label + ' · ' + row.requirement),node('p',row.reason));
       if (ref) details.append(node('p','验收 ' + ref + '　' + checks[ref-1]));
-      if (receipt?.runId && ref) {
+      if (row.clause) details.append(node('p',row.clause));
+      if (receipt?.runId && (ref || row.clause)) {
         const p = receipt.progress;
-        const result = p?.checkResults?.[ref-1];
+        const result = ref ? p?.checkResults?.[ref-1] : null;
         details.append(node('p','本次 Run　' + receipt.runId + '\nWork 修订　' + (p?.revision ?? '缺失') +
           '\n工作区版本　' + (p?.workspaceRevision || '未记录') +
-          '\n检查结果　' + (result ? result.family + ' · ' + result.status : '未收到')));
+          '\n检查结果　' + (result ? result.family + ' · ' + result.status : row.clause ? row.label : '未收到')));
       }
       body.append(details);
     }

@@ -495,7 +495,7 @@ fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
         | "team" | "link" | "brief" | "take" | "reconcile" | "result" | "decision" | "share"
         | "offer" | "receive" | "share-result" | "personal" | "agenda" | "schedule" | "profile"
         | "workspace" | "grants" | "recovery" | "connector" | "audit" | "model" | "integration"
-        | "clear" | "legacy" | "skills" | "set-budget" => Some(WorkDispatch::Write),
+        | "clear" | "legacy" | "skills" | "set-budget" | "unprotect" => Some(WorkDispatch::Write),
         _ => None,
     }
 }
@@ -684,41 +684,6 @@ fn parse_work_id(raw: &str) -> Result<crate::subagent::WorkId, String> {
         .ok_or_else(|| WORK_COMMAND_USAGE.to_string())
 }
 
-/// 解析 `create <objective> [--accept <criterion>]...`。
-fn parse_work_create(rest: &[&str]) -> Result<(String, Vec<String>), String> {
-    let mut objective = Vec::new();
-    let mut criteria = Vec::new();
-    let mut current: Option<Vec<&str>> = None;
-    for word in rest {
-        let word = *word;
-        if word == "--accept" {
-            if let Some(previous) = current.take() {
-                let text = previous.join(" ");
-                if !text.trim().is_empty() {
-                    criteria.push(text);
-                }
-            }
-            current = Some(Vec::new());
-            continue;
-        }
-        match &mut current {
-            Some(parts) => parts.push(word),
-            None => objective.push(word),
-        }
-    }
-    if let Some(parts) = current {
-        let text = parts.join(" ");
-        if !text.trim().is_empty() {
-            criteria.push(text);
-        }
-    }
-    let objective = objective.join(" ");
-    if objective.trim().is_empty() {
-        return Err(WORK_COMMAND_USAGE.to_string());
-    }
-    Ok((objective, criteria))
-}
-
 fn format_work_header(
     header: &crate::subagent::work_store::WorkHeader,
     active: Option<crate::subagent::WorkId>,
@@ -750,6 +715,7 @@ fn format_work_header(
                 .map(|s| format!("  {}", sanitize_status_text(s))),
         );
     }
+    lines.extend(work::restrictions(&header.control));
     lines.push(format!("  runs: {}", header.runs.len()));
     if let Some(tip) = header.tip_run() {
         lines.push(format!(
@@ -899,7 +865,7 @@ fn format_work_record_status(
 ) -> Result<String, String> {
     if let Some(current) = &record.current {
         return Ok(format!(
-            "Work {}\n  state: {}\n  revision: {}{}",
+            "Work {}\n  state: {}\n  revision: {}{}{}",
             record.uid,
             current.lifecycle.as_str(),
             current.revision.0,
@@ -908,7 +874,11 @@ fn format_work_record_status(
                 .management
                 .as_ref()
                 .map(|m| format!("\n{}", m.summary()))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            work::restrictions(&current.control)
+                .into_iter()
+                .map(|l| format!("\n{l}"))
+                .collect::<String>()
         ));
     }
     record

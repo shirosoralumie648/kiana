@@ -92,6 +92,10 @@ impl AgentSession {
         let control = WorkControl {
             objective: Some(objective.to_string()),
             intent_revision: goal_contract.revision().0,
+            protection: crate::work_d0::control::protection::prepare(
+                &goal_contract,
+                std::path::Path::new(&self.core.cwd),
+            )?,
             goal_contract: Some(goal_contract),
             management: Some(crate::work_d0::control::management::Management::initial(
                 objective,

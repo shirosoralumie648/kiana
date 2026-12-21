@@ -6,6 +6,8 @@
 mod common;
 #[path = "common/large_stack.rs"]
 mod large_stack;
+#[path = "verify_gate/protection.rs"]
+mod protection;
 #[path = "verify_gate/skills.rs"]
 mod skills;
 

@@ -180,7 +180,7 @@ export async function planningFixture(t, reason = n => 'PRIVATE_QUESTION_' + n +
   const {cli, initProject} = setup;
   await initProject();
   await cli('link','gallery');
-  await cli('charter','gallery','--revision','0','--goal','长期维护相册','--must-not','禁止公开相册');
+  await cli('charter','gallery','--revision','0','--goal','长期维护相册','--constraint','禁止公开相册','--protect','README.md');
   await cli('dispatch','gallery','持续维护相册，第一阶段创建 manifest.json','--accept',
     'file_written:manifest.json','--accept','file:manifest.json json-valid');
   const status = async () => {

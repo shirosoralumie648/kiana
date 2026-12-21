@@ -232,6 +232,7 @@ pub(super) fn coverage_text(item: &Value) -> String {
             let number = row["checkNumber"]
                 .as_u64()
                 .map(|i| format!(" · 验收 {i}"))
+                .or_else(|| row["clause"].as_str().map(|s| format!(" · {s}")))
                 .unwrap_or_default();
             out.push(format!(
                 "{}{}　{}\n  {}",

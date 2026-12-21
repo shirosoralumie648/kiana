@@ -318,7 +318,7 @@ test('desk to Project PM to a real Worker write, checks, report and invalidated 
   await initProject();
   await cli('link','gallery');
   await cli('charter','gallery','--revision','0','--goal','长期保存家庭照片','--constraint','保留原始素材',
-    '--must-not','禁止公开分享');
+    '--constraint','禁止公开分享','--protect','README.md');
   const tickets = async () => JSON.parse(await cli('portfolio','--json')).tickets;
   await cli('desk','-p','委托 gallery 持续维护相册导入流程，第一阶段写入 intake.json 并检查写入和格式。');
   assert.equal(workers.length,0);
@@ -364,7 +364,13 @@ test('desk to Project PM to a real Worker write, checks, report and invalidated 
   const beforeCheck = requests.length;
   const checked = JSON.parse(await cli('check', finished.receipt.workUid, '--json'));
   assert.equal(checked.ok, true);
-  assert.deepEqual(checked.acceptance.map(c => [c.criterion, c.status]), criteria.map(c => [c,'holds']));
+  assert.equal(checked.acceptance.length,criteria.length + 1);
+  assert.deepEqual(checked.acceptance.slice(0,criteria.length).map(c => [c.criterion, c.status]), criteria.map(c => [c,'holds']));
+  const protectedFile = checked.acceptance.at(-1);
+  assert.match(protectedFile.criterion,/^must-not-1 · 意图 v\d+ · protect-file:README\.md$/);
+  assert.equal(protectedFile.status,'holds');
+  assert.equal(progress.prohibitions[0].outcome,'unchanged');
+  assert.equal(finished.coverage.find(row=>row.clause)?.status,'verified');
   assert.equal(requests.length,beforeCheck);
   await cli('desk','-p','gallery 的第一阶段进度 CHECK_RECEIPT');
   const report = textContent(requests.at(-1));
@@ -682,4 +688,22 @@ test('the PM can explain why a budget-capped worker is rejected even when the fi
   assert.doesNotMatch(wire,/PRIVATE_REPO_CONTENT|session budget exhausted/);
   const web = await open();
   assert.equal((await web.read()).portfolio.tickets[0].delivery,failed.delivery);
+});
+
+test('a confirmed prohibition stays open when all listed checks passed but need human review', async t => {
+  const {cli,initProject} = await fixture(t);
+  await initProject();
+  await cli('link','gallery');
+  await cli('charter','gallery','--revision','0','--goal','长期保存家庭照片','--must-not','禁止公开分享');
+  await cli('dispatch','gallery','README.md 必须存在','--accept','file:README.md exists');
+  const ticket = async () => JSON.parse(await cli('portfolio','--json')).tickets[0];
+  const initial = await ticket();
+  await assert.rejects(cli('take',initial.id));
+  const after = await ticket();
+  assert.equal(after.state,'needs_review');
+  assert.equal(after.receipt.progress.checks,'passed');
+  const clause = after.coverage.find(row=>row.clause?.startsWith('must-not-1'));
+  assert.equal(clause.status,'unavailable');
+  assert.match(clause.reason,/独立复核/);
+  assert.equal(after.receipt.progress.prohibitions[0].outcome,'manual');
 });

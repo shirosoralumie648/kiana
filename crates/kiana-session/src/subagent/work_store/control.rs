@@ -26,6 +26,11 @@ struct ControlTransaction<'a> {
 }
 
 enum ControlOperation {
+    RelaxProhibition {
+        clause: String,
+        intent: u64,
+        at_ms: u64,
+    },
     Manage {
         update: Update,
         at_ms: u64,
@@ -104,23 +109,22 @@ impl ControlTransaction<'_> {
     ) -> Result<u64, BoxError> {
         let mut lifecycle = to_v3(header.state);
         let at_ms = match &self.operation {
+            ControlOperation::RelaxProhibition {
+                clause,
+                intent,
+                at_ms,
+            } => {
+                crate::work_d0::control::protection::relax(
+                    &mut header.control,
+                    &mut lifecycle,
+                    header.active_run_id.is_some(),
+                    clause,
+                    *intent,
+                )?;
+                *at_ms
+            }
             ControlOperation::Manage { update, at_ms } => {
-                if header.active_run_id.is_some() || !header.state.accepts_new_run() {
-                    return Err(CommitError::InvalidTransition(
-                        "This Work is active or final.".into(),
-                    )
-                    .into());
-                }
-                header
-                    .control
-                    .management
-                    .as_mut()
-                    .ok_or_else(|| {
-                        CommitError::InvalidTransition(
-                            "Work created without budget tracking.".into(),
-                        )
-                    })?
-                    .change(update)?;
+                apply_management(header, update)?;
                 *at_ms
             }
             ControlOperation::Workflow(run) => {
@@ -217,6 +221,26 @@ impl ControlTransaction<'_> {
 }
 
 impl DurableWorkStore {
+    pub(crate) async fn relax_prohibition(
+        &self,
+        owner: &str,
+        header: &WorkHeader,
+        clause: String,
+        intent: u64,
+    ) -> Result<WorkHeader, CommitError> {
+        self.commit_control(
+            owner,
+            header,
+            ControlOperation::RelaxProhibition {
+                clause,
+                intent,
+                at_ms: self.clock.now_ms(),
+            },
+            None,
+        )
+        .await
+    }
+
     pub(crate) async fn change_management(
         &self,
         owner: &str,
@@ -374,4 +398,19 @@ fn to_v2(state: WorkLifecycleV3) -> WorkLifecycle {
         New::Closed => Old::Closed,
         New::Archived => Old::Archived,
     }
+}
+
+fn apply_management(header: &mut WorkHeader, update: &Update) -> Result<(), BoxError> {
+    if header.active_run_id.is_some() || !header.state.accepts_new_run() {
+        return Err(CommitError::InvalidTransition("This Work is active or final.".into()).into());
+    }
+    header
+        .control
+        .management
+        .as_mut()
+        .ok_or_else(|| {
+            CommitError::InvalidTransition("Work created without budget tracking.".into())
+        })?
+        .change(update)?;
+    Ok(())
 }

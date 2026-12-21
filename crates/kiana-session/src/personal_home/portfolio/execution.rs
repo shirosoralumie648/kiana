@@ -189,6 +189,17 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
             check_results: acceptance
                 .map(|a| checks::summarize(&a.report, &ticket.acceptance_criteria))
                 .unwrap_or_default(),
+            prohibitions: work
+                .control
+                .acceptance
+                .proof
+                .as_ref()
+                .filter(|p| {
+                    p.run_id.as_deref() == run.map(|r| r.run_id.0.as_str())
+                        && !work.control.acceptance.superseded
+                })
+                .map(|p| p.prohibitions.clone())
+                .unwrap_or_default(),
             worker_tokens: result.map(|r| r.usage.total_tokens),
             tool_calls: result.map(|r| r.usage.tool_calls),
             operations: result.map(|r| activity::Operations::from_evidence(&r.evidence)),
@@ -368,6 +379,11 @@ async fn execute_claimed(
         && let Some(progress) = &mut summary.progress
     {
         progress.workspace_revision = Some(value.to_owned());
+        // Only the host verification result can attach a code to this Run.
+        // Omitting the optional field must never manufacture a positive row.
+        if let Some(findings) = outcome.details["verification"].get("prohibitions") {
+            progress.prohibitions = serde_json::from_value(findings.clone()).map_err(error)?;
+        }
     }
     let verified = outcome.as_ref().is_ok_and(|result| {
         !result.is_error

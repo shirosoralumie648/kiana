@@ -566,6 +566,7 @@ fn desk_work_operation(op: &str) -> bool {
             | "memory"
             | "skills"
             | "set-budget"
+            | "unprotect"
             | "runs"
     )
 }

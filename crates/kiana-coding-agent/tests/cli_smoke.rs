@@ -122,7 +122,7 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
             " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
             " | profile [report brief|balanced|detailed | inbox 1..24 | reset | share | shared | apply <id> <local-revision>]",
             " | set-budget <id> <turns> <tokens> | skills [diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
-            " | create <objective> [--accept <criterion>]... | focus [id] | use <id>",
+            " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
             " | status [id] | runs <id> | submit <id> | verify <id>",
             " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
             " | approvals [--all] | approve <approvalId>",

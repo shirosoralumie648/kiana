@@ -875,7 +875,11 @@ fn append_control(text: &mut String, control: &crate::work_d0::control::WorkCont
             goal.revision().0
         ));
         for clause in goal.must_not().values() {
-            text.push_str(&format!("- {}\n", escape_xml(clause.text())));
+            text.push_str(&format!(
+                "- {} · {}\n",
+                escape_xml(clause.id.as_str()),
+                escape_xml(clause.text())
+            ));
         }
     }
     if let Some(m) = &control.management {

@@ -21,6 +21,8 @@ pub struct WorkAcceptanceProof {
     pub(crate) criteria_hash: Option<String>,
     pub(crate) evidence_mismatches: usize,
     pub(crate) evidence_unverifiable: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) prohibitions: Vec<super::protection::Finding>,
     pub(crate) decided_at_ms: u64,
 }
 
@@ -38,6 +40,21 @@ impl WorkControl {
             "proof belongs to another Run",
         )?;
         if proof.verdict == WorkVerdict::Accepted {
+            if let Some(goal) = &self.goal_contract {
+                require(
+                    goal.must_not().len() == proof.prohibitions.len()
+                        && goal
+                            .must_not()
+                            .keys()
+                            .zip(&proof.prohibitions)
+                            .all(|(id, f)| {
+                                id == &f.clause_id
+                                    && self.intent_revision == f.intent
+                                    && f.outcome == super::protection::Outcome::Unchanged
+                            }),
+                    "proof does not cover the current prohibitions",
+                )?;
+            }
             require(
                 terminal_run.is_some()
                     && proof.workspace_revision.is_some()
@@ -53,6 +70,7 @@ impl WorkControl {
         self.acceptance
             .evidence_refs
             .clone_from(&proof.evidence_refs);
+        self.acceptance.superseded = false;
         self.acceptance.proof = Some(proof);
         Ok(())
     }

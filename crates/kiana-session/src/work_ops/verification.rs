@@ -63,6 +63,8 @@ pub struct CheckWorkReport {
     pub work_uid: Option<String>,
     pub criteria: Vec<CheckCriterion>,
     pub failures: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) prohibitions: Vec<crate::work_d0::control::protection::Finding>,
     #[serde(skip)]
     pub evidence: Option<WorkVerification>,
     #[serde(skip)]
@@ -153,6 +155,7 @@ fn empty_check_report() -> CheckWorkReport {
         work_uid: None,
         criteria: Vec::new(),
         failures: Vec::new(),
+        prohibitions: Vec::new(),
         evidence: None,
         workdir: None,
         workspace_revision: None,
@@ -221,7 +224,7 @@ pub(crate) fn verify_record_with_artifacts(
         return report;
     }
     if let Some(legacy) = record.legacy.as_ref().filter(|legacy| {
-        legacy.control.intent_revision == current.control.intent_revision
+        crate::work_d0::control::protection::compatible(&legacy.control, &current.control)
             && legacy.control.graph_revision == current.control.graph_revision
             && legacy.tip_run().is_some_and(|run| {
                 run.run_id == terminal.run_id
@@ -233,6 +236,7 @@ pub(crate) fn verify_record_with_artifacts(
         let mut header = legacy.clone();
         header.state = WorkLifecycle::parse(current.lifecycle.as_str())
             .expect("v2 and v3 lifecycle names agree");
+        header.control.clone_from(&current.control);
         header.detached = current.detached;
         header.active_run_id = None;
         return verify_work_header_inner(&header, workdir, cwd, agent_dir, true, artifact_store);
@@ -339,39 +343,12 @@ fn verify_work_header_inner(
         .any(|item| item.verdict == EvidenceVerdict::Verified);
     report.evidence = Some(verification);
     report.workdir = root.map(Path::to_path_buf);
-    for criterion in work
-        .acceptance_criteria
-        .iter()
-        .filter(|criterion| !criterion.trim().is_empty())
-    {
-        let (status, code, detail) =
-            if unattested_shell && criterion.trim().starts_with("tests_passed:") {
-                (
-                "unchecked",
-                "test_evidence_unverifiable",
-                "A recorded shell execution could not be authenticated with its command arguments"
-                    .into(),
-            )
-            } else {
-                evaluate_criterion(criterion, root, &executions)
-            };
-        if status != "holds" {
-            report
-                .failures
-                .push(json!({"code": code, "detail": detail}));
-        }
-        report.criteria.push(CheckCriterion {
-            criterion: criterion.clone(),
-            status,
-            code,
-            detail,
-        });
-    }
-    if report.criteria.is_empty() {
-        report
-            .failures
-            .push(json!({"code": "no_criteria", "detail": "Work has no acceptance criteria"}));
-    }
+    verify_positive_criteria(work, root, &executions, unattested_shell, &mut report);
+    crate::work_d0::control::protection::verify(
+        &work.control,
+        &mut report,
+        !hard_failed && (has_verified_evidence || !require_receipt),
+    );
     finish_verification(
         &mut report,
         hard_failed,
@@ -482,3 +459,45 @@ fn evaluate_criterion(
 
 mod files;
 use files::evaluate_file_criterion;
+
+fn verify_positive_criteria(
+    work: &WorkHeader,
+    root: Option<&Path>,
+    executions: &[ExecutionRecord],
+    unattested_shell: bool,
+    report: &mut CheckWorkReport,
+) {
+    for criterion in work
+        .acceptance_criteria
+        .iter()
+        .filter(|criterion| !criterion.trim().is_empty())
+    {
+        let (status, code, detail) =
+            if unattested_shell && criterion.trim().starts_with("tests_passed:") {
+                (
+                "unchecked",
+                "test_evidence_unverifiable",
+                "A recorded shell execution could not be authenticated with its command arguments"
+                    .into(),
+            )
+            } else {
+                evaluate_criterion(criterion, root, executions)
+            };
+        if status != "holds" {
+            report
+                .failures
+                .push(json!({"code": code, "detail": detail}));
+        }
+        report.criteria.push(CheckCriterion {
+            criterion: criterion.clone(),
+            status,
+            code,
+            detail,
+        });
+    }
+    if report.criteria.is_empty() {
+        report
+            .failures
+            .push(json!({"code": "no_criteria", "detail": "Work has no acceptance criteria"}));
+    }
+}

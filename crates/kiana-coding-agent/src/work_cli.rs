@@ -53,7 +53,7 @@ const HELP: &str = "Usage: kiana work [command]
   team run <team> <flow> [goal] | apply '<JSON>'    Queue for your Work desk
   link <alias> | unlink <alias>  Register or remove this project
   charter <alias> [--json]       Inspect the project's ongoing goal and boundaries
-  charter <alias> --revision <n> --goal <goal> [--constraint <rule>] [--must-not <rule>]
+  charter <alias> --revision <n> --goal <goal> [--constraint <rule>] [--must-not <rule>] [--protect <path>]
   charter <alias> --revision <n> --clear
   portfolio [<alias-or-handoff>] [--json]  Review local handoffs and receipts
   report <alias> [--json]        Compare this checkout with prior accepted versions

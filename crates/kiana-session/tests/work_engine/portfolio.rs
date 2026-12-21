@@ -87,8 +87,8 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
             "gallery",
             0,
             Some("CHARTER_PROJECT_GOAL".into()),
-            vec!["PRESERVE_OUTPUT".into()],
-            vec!["NO_PUBLIC_RELEASE".into()],
+            vec!["PRESERVE_OUTPUT".into(),"NO_PUBLIC_RELEASE".into()],
+            vec!["protect-file:fixture.txt".into()],
         )
         .unwrap();
         let project_id = charter["projectId"].as_str().unwrap();
@@ -111,7 +111,7 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
         );
         let brief = json!({
             "project":"gallery",
-            "objective":"Inspect the fixture","deliverable":"inspection report","out_of_scope":["no writes"],"sources":["fixture.txt"],
+            "objective":"Inspect the fixture","deliverable":"inspection report","out_of_scope":["protect-file:forbidden.txt"],"sources":["fixture.txt"],
             "acceptance_criteria":["file:fixture.txt exists"]
         });
         pm::ask(
@@ -162,7 +162,7 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
         assert!(header.constraints[0].contains("CHARTER_PROJECT_GOAL"));
         assert_eq!(header.constraints[1], "PRESERVE_OUTPUT");
         let attachment=kiana_session::work_context::work_header_attachment(header);
-        assert!(attachment.contains("inspection report")&&attachment.contains("no writes"),"{attachment}");
+        assert!(attachment.contains("inspection report")&&attachment.contains("protect-file:forbidden.txt"),"{attachment}");
         assert_eq!(
             header
                 .control
@@ -174,8 +174,13 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
                 .next()
                 .unwrap()
                 .text(),
-            "NO_PUBLIC_RELEASE"
+            "protect-file:fixture.txt"
         );
+        assert_eq!(row["receipt"]["progress"]["prohibitions"].as_array().unwrap().len(),2);
+        for id in ["must-not-1","must-not-2"] {
+            assert!(row["coverage"].as_array().unwrap().iter().any(|item|
+                item["clause"].as_str().is_some_and(|s|s.starts_with(id)) && item["status"]=="verified"),"{row}");
+        }
         assert_eq!(row["charter"]["projectId"], project_id);
         assert_eq!(row["charter"]["revision"], 1);
         assert_eq!(row["outdated"], false);

@@ -383,7 +383,7 @@ class Desk(unittest.TestCase):
         self.server.site = True
         self.server.escalate = question
         self.site_cli("link", "gallery")
-        self.site_cli("charter", "gallery", "--revision", "0", "--goal", "长期维护相册", "--must-not", "禁止公开相册")
+        self.site_cli("charter", "gallery", "--revision", "0", "--goal", "长期维护相册", "--constraint", "禁止公开相册", "--protect", "README.md")
 
     def open_authorized(self):
         self.quit()

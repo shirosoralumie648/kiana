@@ -141,9 +141,11 @@ kiana work --web --personal-settings
 ```bash
 kiana work link gallery
 kiana work charter gallery --revision 0 --goal "让家庭照片可以长期归档" \
-  --constraint "保留原始文件" --must-not "禁止公开分享相册"
+  --constraint "保留原始文件" --protect README.md
 kiana work --web --project-dir .
 ```
+
+`--protect README.md` 会在项目端开工前记录该文件状态。交付时展开“要求与检查”，可查看对应的条款、意图版本和本次核验结果。自然语言禁止事项需要独立复核，参见[保护指定文件](agent-and-work.md#保护指定文件)。
 
 1. 在网页中说“请委托 gallery 检查 README.md，验收条件为 file:README.md exists”。点“核对派工卡”。单项可以直接核对后开始。要进入批量流程，选“仅加入清单”或“入队等待”。
 2. 勾选一至四项委派，点“核对委托”。检查**每一项**的项目、批次、目标、验收条件、约束和禁止事项。跨项目任务要在终端启动时重复 `--project-dir`，每次给出一个已登记目录，最多四个。依赖还没通过时把前置委派一并选中。预览失败时检查有没有漏选前置、重复目录或共享 Git 工作树。

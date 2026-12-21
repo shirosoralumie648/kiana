@@ -26,6 +26,13 @@ pub(super) fn require_submitted(
     {
         return Err("The submitted Work candidate changed before verification.".into());
     }
+    if let Some(current) = v3_state
+        && (!crate::work_d0::control::protection::compatible(&header.control, &current.control)
+            || current.run_terminal.as_ref().map(|r| &r.run_id)
+                != header.tip_run().map(|r| &r.run_id))
+    {
+        return Err("Work intent or submitted run changed before verification.".into());
+    }
     let is_submitted = match v3_state {
         Some(state) => state.lifecycle == WorkLifecycleV3::Submitted,
         None => header.state == WorkLifecycle::Submitted,
@@ -50,6 +57,14 @@ impl AgentSession {
     ) -> (CheckWorkReport, VerificationRecord, WorkAcceptanceDecision) {
         let work_id = header.work_id;
         let artifact_store = self.core.artifact_store();
+        let mut projected;
+        let header = if let Some(current) = v3_state {
+            projected = header.clone();
+            projected.control.clone_from(&current.control);
+            &projected
+        } else {
+            header
+        };
         let report = CheckWorkReport::verify_header_with_artifacts(
             header,
             None,
@@ -124,6 +139,7 @@ impl AgentSession {
             verdict,
             criteria_hash: crate::subagent::result::sha256_json(&serde_json::json!(criteria)),
             criteria,
+            prohibitions: report.prohibitions.clone(),
             workspace_revision,
             evidence_verified,
             evidence_mismatches: report.evidence.as_ref().map_or(0, |proof| proof.mismatches),
@@ -159,6 +175,17 @@ fn verification_outcome(
         byte_len: report_bytes.len() as u64,
         media_type: Some("application/json".to_owned()),
     };
+    if workspace_revision.is_none() && header.control.protection.is_some() {
+        let detail = "无法把受保护文件绑定到同一候选版本，请重新核验。";
+        reasons.push(detail.into());
+        return VerificationOutcome::Unverifiable {
+            gap: VerificationGap {
+                code: "protected_revision_unknown".into(),
+                detail: detail.into(),
+                missing_checks: vec!["workspace_revision".into()],
+            },
+        };
+    }
     match report.status {
         CheckWorkOutcome::Fail => VerificationOutcome::Failed {
             evidence: report_evidence_ref,

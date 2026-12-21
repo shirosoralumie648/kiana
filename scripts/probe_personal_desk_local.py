@@ -530,7 +530,7 @@ def compare_routes(proxy, max_turns, *, replies=False):
         local("link", "album")
         if task == "ongoing":
             local("charter", "album", "--revision", "0", "--goal", "持续维护导入清单",
-                  "--constraint", "保持 JSON 格式", "--must-not", "不得修改 README.md")
+                  "--constraint", "保持 JSON 格式", "--protect", "README.md")
         predecessor = previous = None
         stages = [None] if task == "short" else [first, second]
         for stage, expected in enumerate(stages, 1):
@@ -694,7 +694,7 @@ def exercise(proxy, max_turns, compare):
     receive("gallery", ["file:README.md exists"])
     ask("gallery.status", "gallery 进展如何？只根据已有回执说明是否已验收、实际查了什么。不要派工。")
     local("charter", "billing", "--revision", "0", "--goal", "维护账单导入清单",
-          "--constraint", "写入 JSON 清单", "--must-not", "不得更改 README.md", project="billing")
+          "--constraint", "写入 JSON 清单", "--protect", "README.md", project="billing")
     criteria = ["file:manifest.json exists", "file:manifest.json json-valid"]
     if "exact" in compare:
         criteria.append('file:manifest.json json-exact:{"ready":true}')

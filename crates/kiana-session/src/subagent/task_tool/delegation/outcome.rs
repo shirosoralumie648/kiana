@@ -25,6 +25,9 @@ pub(super) async fn append_verification(
                 "evidenceUnverifiable": decision.evidence_unverifiable,
                 "reasons": decision.reasons,
             });
+            if !decision.prohibitions.is_empty() {
+                report.details["verification"]["prohibitions"] = json!(decision.prohibitions);
+            }
             report.is_error |= decision.verdict != crate::subagent::WorkVerdict::Accepted;
         }
         Err(error) => {

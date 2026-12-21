@@ -39,6 +39,8 @@ pub(super) struct Row {
     reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     check_number: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clause: Option<String>,
 }
 
 struct Evidence<'a> {
@@ -46,9 +48,52 @@ struct Evidence<'a> {
     stale: bool,
     accepted: bool,
     leaves: &'a [CheckResult],
+    findings: &'a [crate::work_d0::control::protection::Finding],
 }
 
 impl Evidence<'_> {
+    fn prohibition(&self, number: usize, text: &str) -> Row {
+        let id = format!("must-not-{number}");
+        let finding = self.findings.iter().find(|f| f.clause_id.as_str() == id);
+        let protected = text.strip_prefix("protect-file:");
+        let (status, why) = if self.stale {
+            (Status::Stale, reason(Status::Stale, text))
+        } else if self.preview && protected.is_some() {
+            (
+                Status::Pending,
+                "将在开工前保存基线，并在验收时核对文件是否新增、删除或发生内容变化。",
+            )
+        } else if let Some(f) = finding {
+            let (outcome, _, why) = f.outcome.result();
+            match outcome {
+                "holds" if self.accepted && protected.is_some() => (Status::Verified, why),
+                "failed" => (Status::Failed, why),
+                "holds" => (Status::Unavailable, reason(Status::Unavailable, text)),
+                _ => (Status::Unavailable, why),
+            }
+        } else {
+            (
+                Status::Unavailable,
+                "还没有本条的独立核验结果。自然语言约定需独立复核。",
+            )
+        };
+        Row {
+            requirement: protected.map_or_else(
+                || format!("禁止事项 · {text}"),
+                |p| format!("保护文件 · {p}"),
+            ),
+            clause: Some(
+                finding
+                    .map(|f| format!("{id} · 意图 v{}", f.intent))
+                    .unwrap_or(id),
+            ),
+            status,
+            label: status.label(),
+            reason: why,
+            check_number: None,
+        }
+    }
+
     fn status(&self, matched: Option<(usize, AcceptanceFamily)>) -> Status {
         use Status::*;
         let Some((i, family)) = matched else {
@@ -122,33 +167,34 @@ fn compare(
             clauses.push((sentence, false));
         }
     }
-    if let Some(d) = delivery {
-        if !clauses.iter().any(|(s, _)| *s == d.deliverable) {
-            clauses.push((&d.deliverable, false));
-        }
-        clauses.extend(d.out_of_scope.iter().map(|s| (s.as_str(), true)));
+    if let Some(d) = delivery
+        && !clauses.iter().any(|(s, _)| *s == d.deliverable)
+    {
+        clauses.push((&d.deliverable, false));
     }
     if let Some(c) = charter {
         clauses.extend(c.constraints.iter().map(|s| (s.as_str(), false)));
         clauses.extend(c.must_not.iter().map(|s| (s.as_str(), true)));
     }
+    // Mirror ticket_contract and GoalContract::from_work_spec exactly.
+    if let Some(d) = delivery {
+        clauses.extend(d.out_of_scope.iter().map(|s| (s.as_str(), true)));
+    }
+    let mut clause_number = 0;
     let omitted = clauses.len() > 32;
     let mut rows: Vec<_> = clauses
         .into_iter()
         .take(32)
         .map(|(text, negative)| {
-            let matched = if negative {
-                None
-            } else {
-                matching::find(text, checks, implicit)
-            };
+            if negative {
+                clause_number += 1;
+                return evidence.prohibition(clause_number, text);
+            }
+            let matched = matching::find(text, checks, implicit);
             let status = evidence.status(matched);
             Row {
-                requirement: if negative {
-                    format!("禁止事项 · {text}")
-                } else {
-                    text.to_string()
-                },
+                requirement: text.to_string(),
+                clause: None,
                 status,
                 label: status.label(),
                 reason: reason(status, text),
@@ -163,6 +209,7 @@ fn compare(
             label: Status::Uncovered.label(),
             reason: "仅展示前 32 条，请对照任务书人工核对其余要求。",
             check_number: None,
+            clause: None,
         });
     }
     rows
@@ -184,6 +231,7 @@ pub(super) fn preview(
             stale: false,
             accepted: false,
             leaves: &[],
+            findings: &[],
         },
     )
 }
@@ -215,6 +263,7 @@ pub(super) fn for_ticket(state: &super::Portfolio, ticket: &Ticket) -> Vec<Row> 
             stale: ticket.outdated || ticket.site_check.is_some_and(|site| site.observed_change()),
             accepted,
             leaves,
+            findings: progress.map_or(&[], |p| p.prohibitions.as_slice()),
         },
     )
 }

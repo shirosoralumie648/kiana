@@ -152,7 +152,7 @@ test('two Chrome viewports share a turn and display the receiving project receip
   await initProject();
   await cli('link','gallery');
   await cli('charter','gallery','--revision','0','--goal','让家庭照片可以长期归档',
-    '--constraint','保留原始文件','--must-not','禁止公开分享相册');
+    '--constraint','保留原始文件','--constraint','禁止公开分享相册','--protect','README.md');
   await cli('dispatch','gallery','检查相册项目的说明文档','--accept','file:README.md exists');
   const tickets = async () => JSON.parse(await cli('portfolio','--json')).tickets;
   const id = (await tickets())[0].id;
@@ -250,7 +250,7 @@ test('web batch preview requires a current human confirmation and respects depen
   await initProject();
   await cli('link','gallery');
   await cli('charter','gallery','--revision','0','--goal','让家庭照片可以长期归档',
-    '--constraint','保留原始文件','--must-not','禁止公开分享相册');
+    '--constraint','保留原始文件','--constraint','禁止公开分享相册','--protect','README.md');
   await cli('dispatch','gallery','核对相册的说明文档','--accept','file:README.md exists');
   const list = async () => JSON.parse(await cli('portfolio','--json')).tickets;
   const first = (await list())[0].id;
@@ -542,7 +542,8 @@ test('project questions are opt-in, single-use and kept out of the PM transcript
   assert.equal(first.jobs.length,1);
   assert.equal(first.jobs[0].id,id);
   assert.deepEqual(first.jobs[0].checks,initial.acceptanceCriteria);
-  assert.deepEqual(first.jobs[0].charter.mustNot,['禁止公开相册']);
+  assert.deepEqual(first.jobs[0].charter.mustNot,['protect-file:README.md']);
+  assert.ok(first.jobs[0].charter.constraints.includes('禁止公开相册'));
   assert.doesNotMatch(JSON.stringify(await web.read()),/PRIVATE_|DUMMY_SECRET/);
   assert.equal((await web.post('batch/start',{token:first.token})).status,409);
   for (const value of [' ', '旅'.repeat(257), 'a\nb', '\t']) {

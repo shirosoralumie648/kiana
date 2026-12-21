@@ -135,6 +135,7 @@ pub struct WorkAcceptanceDecision {
     pub evidence_mismatches: usize,
     /// 无法复核的条数。
     pub evidence_unverifiable: usize,
+    pub(crate) prohibitions: Vec<crate::work_d0::control::protection::Finding>,
     /// 人类可读的判定理由（稳定、有界）。
     pub reasons: Vec<String>,
 }

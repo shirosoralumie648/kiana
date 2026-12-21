@@ -247,7 +247,7 @@ fn render(value: &Value) -> String {
 }
 
 fn charter(root: &Path, cwd: &Path, alias: &str, args: &[&str]) -> Result<String, String> {
-    let usage = "Use work charter <alias> [--json] or --revision <n> followed by --goal <text> [--constraint <rule>] [--must-not <rule>] or --clear.";
+    let usage = "Use work charter <alias> [--json] or --revision <n> followed by --goal <text> [--constraint <rule>] [--must-not <rule>] [--protect <path>] or --clear.";
     let mut value = match args {
         [] | ["--json"] => portfolio::project_charter(root, alias)?,
         ["--revision", revision, action @ ..] => {
@@ -260,6 +260,8 @@ fn charter(root: &Path, cwd: &Path, alias: &str, args: &[&str]) -> Result<String
                     for pair in fields.chunks(2) {
                         match pair {
                             ["--constraint", value] => constraints.push(value.trim().to_owned()),
+                            ["--protect", path] => must_not
+                                .push(kiana_session::work_d0::control::protection::clause(path)?),
                             ["--must-not", value] => must_not.push(value.trim().to_owned()),
                             _ => return Err(usage.into()),
                         }

@@ -14,7 +14,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
     " | profile [report brief|balanced|detailed | inbox 1..24 | reset | share | shared | apply <id> <local-revision>]",
     " | set-budget <id> <turns> <tokens> | skills [diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
-    " | create <objective> [--accept <criterion>]... | focus [id] | use <id>",
+    " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
     " | approvals [--all] | approve <approvalId>",
@@ -34,6 +34,7 @@ pub(super) async fn execute_desk_command(
         ["profile", "share" | "shared" | "apply", ..] => {
             session.desk_preferences(&parts[1..]).await
         }
+        ["unprotect", id, clause, intent, "confirm"] => relax(session,id,clause,intent).await,
         ["set-budget", id, turns, tokens] => change_budget(session,id,turns,tokens).await,
         ["skills", rest @ ..] => session.pmp_skills_command(rest).await,
         ["profile", rest @ ..] => session.update_pm_preferences(rest),
@@ -211,14 +212,23 @@ pub(super) async fn review_memory(
 }
 
 pub(super) async fn create_and_focus(engine: &WorkEngine, rest: &[&str]) -> Result<String, String> {
-    let (objective, criteria) = parse_work_create(rest)?;
-    let header = engine.create(objective, criteria).await?;
+    let Creation {
+        objective,
+        criteria,
+        must_not,
+    } = parse_work_create(rest)?;
+    let header = engine
+        .create_with_contract(objective, criteria, vec![], must_not)
+        .await?;
     engine.focus(header.work_id).await.map_err(|error| {
         format!(
             "Created Work {}, but could not focus it: {error}. Use /work use {}.",
             header.work_id.0, header.work_id.0
         )
     })?;
+    if !restrictions(&header.control).is_empty() {
+        return Ok(format_work_header(&header, engine.active_work()));
+    }
     Ok(format!(
         "Created work {} ({})\n  uid: {}\n  state: {}",
         header.work_id.0,
@@ -226,4 +236,111 @@ pub(super) async fn create_and_focus(engine: &WorkEngine, rest: &[&str]) -> Resu
         header.work_uid,
         header.state.as_str()
     ))
+}
+
+pub(super) struct Creation {
+    pub objective: String,
+    pub criteria: Vec<String>,
+    pub must_not: Vec<String>,
+}
+
+pub(super) fn restrictions(control: &crate::work_d0::control::WorkControl) -> Vec<String> {
+    let Some(goal) = control.goal_contract.as_ref() else {
+        return vec![];
+    };
+    goal.must_not()
+        .values()
+        .map(|item| {
+            format!(
+                "  {} · 意图 v{} · {}",
+                sanitize_status_text(item.id.as_str()),
+                control.intent_revision,
+                sanitize_status_text(item.text())
+            )
+        })
+        .collect()
+}
+
+// Only this user command can retire a prohibition. Never grant this
+// capability to a worker or infer permission from a planner response.
+async fn relax(
+    session: &AgentSession,
+    id: &str,
+    clause: &str,
+    intent: &str,
+) -> Result<String, String> {
+    use crate::work_d0::{
+        ConversationId,
+        ledger::{DurableWorkLedgerV3, LedgerChange, LedgerRequest},
+    };
+    let intent = intent.parse::<u64>().map_err(|_| WORK_COMMAND_USAGE)?;
+    let id = parse_work_id(id)?;
+    let engine = session.work_engine();
+    let record = engine.status_id(id).await?;
+    let store = session
+        .durable_work_store()
+        .ok_or("No durable store available")?;
+    let owner = session.session_id();
+    if let Some(current) = record.current {
+        let ledger = DurableWorkLedgerV3::new(store.root(), &owner);
+        ledger
+            .commit_async(
+                current.revision,
+                LedgerChange::RelaxProhibition {
+                    request: LedgerRequest {
+                        work_uid: current.work_uid,
+                        caller: ConversationId(owner),
+                        expected: current.revision,
+                    },
+                    clause: clause.to_string(),
+                    intent,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        let header = record.legacy.ok_or("Work has no header")?;
+        store
+            .relax_prohibition(&owner, &header, clause.to_owned(), intent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    session.invalidate_work_control_scope();
+    let updated = engine.status_id(id).await?;
+    Ok(format!(
+        "{}\n已撤销 {}。请按新约定重新验收。",
+        format_work_record_status(session, &updated)?,
+        sanitize_status_text(clause)
+    ))
+}
+
+// Keep the original word-based parser for commands with spaces and reject
+// empty flags so that a missing protected path never drops a restriction.
+fn parse_work_create(rest: &[&str]) -> Result<Creation, String> {
+    use crate::work_d0::control::protection;
+    let flag = |word: &&str| matches!(*word, "--accept" | "--protect" | "--must-not");
+    let end = rest.iter().position(flag).unwrap_or(rest.len());
+    if end == 0 {
+        return Err(WORK_COMMAND_USAGE.into());
+    }
+    let mut result = Creation {
+        objective: rest[..end].join(" "),
+        criteria: vec![],
+        must_not: vec![],
+    };
+    let mut rest = &rest[end..];
+    while let Some((option, tail)) = rest.split_first() {
+        let end = tail.iter().position(flag).unwrap_or(tail.len());
+        if end == 0 {
+            return Err(WORK_COMMAND_USAGE.into());
+        }
+        let value = tail[..end].join(" ");
+        match *option {
+            "--protect" => result.must_not.push(protection::clause(&value)?),
+            "--must-not" => result.must_not.push(value),
+            _ => result.criteria.push(value),
+        }
+        rest = &tail[end..];
+    }
+    Ok(result)
 }

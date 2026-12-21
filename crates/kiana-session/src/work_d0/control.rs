@@ -4,6 +4,7 @@ mod acceptance_proof;
 pub mod management;
 mod payload;
 mod plan;
+pub mod protection;
 pub use plan::{GraphStep, PlanVersion};
 
 pub use acceptance_proof::WorkAcceptanceProof;
@@ -28,6 +29,9 @@ pub struct WorkControl {
     pub intent_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_contract: Option<super::intent::GoalContract>,
+    /// Confirmed file restrictions are bound to this contract, never inferred from prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<protection::Protection>,
     pub graph_revision: u64,
     /// Missing in older single-goal plans. An explicit empty graph is valid.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -208,6 +208,11 @@ pub enum LedgerChange {
         request: LedgerRequest,
         candidate: MemoryCandidate,
     },
+    RelaxProhibition {
+        request: LedgerRequest,
+        clause: String,
+        intent: u64,
+    },
     ApplyControl {
         request: LedgerRequest,
         change: Box<WorkControlChange>,
@@ -236,6 +241,7 @@ impl LedgerChange {
             | Self::FinishTopLevelRun { request, .. }
             | Self::UpdateLifecycle { request, .. }
             | Self::ProposeMemoryCandidate { request, .. }
+            | Self::RelaxProhibition { request, .. }
             | Self::ApplyControl { request, .. }
             | Self::RecordAcceptanceProof { request, .. }
             | Self::RecordAuditEvent { request, .. }
