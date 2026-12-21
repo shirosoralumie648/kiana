@@ -235,6 +235,9 @@ async fn recovered_plan_path_is_protected_from_aggregate_pruning() {
             let mut data = state(1, json!([]));
             data["path"] = json!(if protected { "plan.md" } else { "other.md" });
             let harness = restore(vec![(STATE, data)]).await;
+            // Only a Work PM has an aggregate pruning budget. An Agent
+            // archives at tool completion without editing earlier messages.
+            harness.session.set_active_work(Some(kiana_session::subagent::WorkId(1)));
             harness.append_session_message(AgentMessage::Standard(Message::Assistant(
                 AssistantMessage {
                     content: vec![AssistantContentBlock::ToolCall(ToolCall {

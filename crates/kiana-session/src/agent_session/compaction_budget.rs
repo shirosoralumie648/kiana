@@ -32,7 +32,7 @@ pub(super) fn prepare_history(
         // chain to split. Do not issue a second summary for one question.
         if let Some(prep) = &mut candidate
             && prep.is_split_turn
-            && matches!(prep.turn_prefix_messages.as_slice(), [request] if request.role() == "user")
+            && matches!(prep.turn_prefix_messages.as_slice(), [request] if request.role() == "user" && estimate_tokens(request) <= limits.keep_recent_tokens)
             && !prep.messages_to_summarize.is_empty()
         {
             prep.messages_to_summarize
@@ -115,6 +115,21 @@ fn compact_older_tools(
     }
 }
 
+/// On a small window, the fixed prompt and tool definitions can by
+/// themselves fill the target. Re-summarizing a handful of new tokens then
+/// costs more than it could save. Hard overflow and manual runs still win.
+pub(super) fn negligible_followup(prep: &CompactionPreparation, window: u64) -> bool {
+    prep.previous_summary.is_some()
+        && prep.tokens_before < window
+        && prep
+            .messages_to_summarize
+            .iter()
+            .chain(&prep.turn_prefix_messages)
+            .map(estimate_tokens)
+            .fold(0, u64::saturating_add)
+            < 128
+}
+
 /// Threshold work belongs at turn boundaries. Tool results continue
 /// the current turn, even after the last call has left the scheduler.
 pub(super) fn tool_chain(messages: &[AgentMessage]) -> bool {
@@ -135,6 +150,7 @@ pub(super) fn retain_requests(
     work: Option<&WorkInput>,
     result: &mut CompactionResult,
     from_extension: bool,
+    mut remaining: u64,
 ) -> HashSet<String> {
     if from_extension {
         return HashSet::new();
@@ -150,6 +166,16 @@ pub(super) fn retain_requests(
                 })
         })
         .take(3)
+        // A deliberate small keepRecentTokens or a giant single paste
+        // must not put the whole prefix back after a successful summary.
+        .take_while(|e| {
+            let cost = estimate_tokens(&e.messages[0]);
+            let Some(left) = remaining.checked_sub(cost) else {
+                return false;
+            };
+            remaining = left;
+            true
+        })
         .map(|e| e.source_entry.id().to_owned())
         .collect();
     if work.is_none()

@@ -256,7 +256,7 @@ impl Core {
         }
         // Use the same adaptive, scope-aware preparation used after a turn.
         // A second precheck below still rejects an unsendable request.
-        self.run_auto_compaction(CompactionReason::Overflow, false)
+        self.run_auto_compaction_for(CompactionReason::Overflow, false, Some(model))
             .await;
         let projection = self.projection();
         let mut refreshed = match self.resolve_scope_sync(&projection) {
@@ -510,7 +510,7 @@ impl Core {
             }
         }
         if self.exceeds_compaction_threshold(&route.model, &projection) {
-            self.run_auto_compaction(CompactionReason::Threshold, false)
+            self.run_auto_compaction_for(CompactionReason::Threshold, false, Some(&route.model))
                 .await;
             let (_, new_context, _, new_scoped, _, _, _) =
                 prepare(context.clone(), signal.clone(), None).await;

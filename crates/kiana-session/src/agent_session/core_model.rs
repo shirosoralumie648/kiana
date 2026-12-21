@@ -344,15 +344,28 @@ impl Core {
         }
         let projection = self.projection();
         let branch = self.branch();
-        // The projection already invalidates usage recorded before the
-        // compaction boundary. Show the fresh estimate until the next bill.
+        // A local estimate remains available to preflight. Until a fresh
+        // usage sample arrives, the public stats must not present an old
+        // provider reading (or its replacement estimate) as measured.
         let tokens = match self.resolve_scope_sync(&projection) {
             Ok(mut scoped) if scoped.status.is_filtered() => {
                 self.select_desk_history(&projection, &mut scoped);
                 self.scoped_token_count(&scoped, &branch)
             }
             Err(_) => return None,
-            _ => estimate_projected_context_tokens(&projection, &branch).tokens,
+            _ => {
+                let estimate = estimate_projected_context_tokens(&projection, &branch);
+                if estimate.last_usage_index.is_none()
+                    && branch.iter().any(|e| e.kind() == "compaction")
+                {
+                    return Some(kiana_ext_api::types::ContextUsage {
+                        tokens: None,
+                        context_window,
+                        percent: None,
+                    });
+                }
+                estimate.tokens
+            }
         };
         Some(context_usage(tokens, context_window))
     }

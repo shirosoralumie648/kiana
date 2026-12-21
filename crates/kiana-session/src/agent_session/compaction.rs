@@ -290,16 +290,16 @@ impl Core {
         assistant_message: &AssistantMessage,
         skip_aborted_check: bool,
     ) -> Result<bool, AgentSessionError> {
-        let settings = self.compaction_settings(self.current_model().as_ref());
+        let message_model = self.model_for_message(assistant_message);
+        let fallback_model = self.current_model();
+        let settings = self.compaction_settings(message_model.as_ref().or(fallback_model.as_ref()));
         if !settings.enabled || assistant_message.stop_reason == StopReason::ToolUse {
             return Ok(false);
         }
         if skip_aborted_check && assistant_message.stop_reason == StopReason::Aborted {
             return Ok(false);
         }
-        let message_model = self.model_for_message(assistant_message);
         let same_model = message_model.is_some();
-        let fallback_model = self.current_model();
         let context_window = message_model
             .as_ref()
             .or(fallback_model.as_ref())
@@ -493,8 +493,22 @@ impl Core {
         reason: CompactionReason,
         will_retry: bool,
     ) -> bool {
+        self.run_auto_compaction_for(reason, will_retry, self.limits_model().as_ref())
+            .await
+    }
+
+    // The router may have selected a different window for the next turn.
+    // Its retention budget applies to preparation, even if the summary
+    // itself will be routed separately by summarization_request_auth.
+    pub(super) async fn run_auto_compaction_for(
+        &self,
+        reason: CompactionReason,
+        will_retry: bool,
+        target: Option<&Model>,
+    ) -> bool {
         let model = self.current_model();
-        let settings = self.compaction_settings(model.as_ref());
+        let settings = self.compaction_settings(target.or(model.as_ref()));
+        let window = target.and_then(|m| m.context_window).unwrap_or_default();
         let mut abort_token: Option<Arc<CancellationToken>> = None;
         let mut started = false;
         let mut from_extension = false;
@@ -553,6 +567,11 @@ impl Core {
                 });
                 return Ok(false);
             };
+            if matches!(reason, CompactionReason::Threshold)
+                && compaction_budget::negligible_followup(&preparation, window)
+            {
+                return Ok(false);
+            }
             // 压缩前快照文件读取状态；成功后用同一份快照恢复 read gate。
             let read_state = Arc::clone(&self.read_state);
             let raw_snapshots = tokio::task::spawn_blocking(move || read_state.snapshots(5))
@@ -662,6 +681,7 @@ impl Core {
             }
             let retained = compaction_budget::retain_requests(
                 &self.projection(), work_input.as_ref(), &mut compaction, from_extension,
+                settings.keep_recent_tokens,
             );
             // all-or-nothing：摘要成功后校验“摘要期间”历史未被并发修改，再把 prune 的
             // context_edit 与 compaction 条目作为一个事务提交；任一步失败回滚内存。

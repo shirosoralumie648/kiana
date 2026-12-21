@@ -159,7 +159,7 @@ async fn plan_state_is_recovered_from_custom_entries() {
 /// active plan 的 read 结果受聚合预算保护；没有 plan 时同一结果会被清除。
 #[test]
 fn active_plan_reads_are_protected_from_the_aggregate_budget() {
-    async fn run_case(with_plan: bool) -> bool {
+    async fn run_case(with_plan: bool, pm: bool) -> bool {
         let harness = create_harness(HarnessOptions {
             settings: Some(settings_from_json(
                 json!({"permissions": {"mode": "bypass"}}),
@@ -167,6 +167,11 @@ fn active_plan_reads_are_protected_from_the_aggregate_budget() {
             ..Default::default()
         })
         .await;
+        if pm {
+            harness
+                .session
+                .set_active_work(Some(kiana_session::subagent::WorkId(1)));
+        }
         if with_plan {
             harness.session.set_plan_state(SessionPlanState {
                 path: Some("plan.md".to_string()),
@@ -239,12 +244,16 @@ fn active_plan_reads_are_protected_from_the_aggregate_budget() {
 
     large_stack::run(|| async {
         assert!(
-            !run_case(true).await,
+            !run_case(true, true).await,
             "an active plan read must not be cleared by the aggregate budget"
         );
         assert!(
-            run_case(false).await,
-            "the same oversized result without a plan must be cleared (control)"
+            run_case(false, true).await,
+            "the PM still masks an unprotected oversized result"
+        );
+        assert!(
+            !run_case(false, false).await,
+            "direct Agent history must stay append-only"
         );
     });
 }

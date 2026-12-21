@@ -1593,14 +1593,12 @@ async fn does_not_treat_retained_pre_compaction_assistant_usage_as_post_compacti
             })
             .expect("append compaction");
         harness.session.refresh_context();
-        let tokens = harness
-            .session
-            .get_context_usage()
-            .and_then(|usage| usage.tokens)
-            .expect("show the freshly projected estimate after compaction");
-        assert!(
-            (1..10_001).contains(&tokens),
-            "stale usage after compaction: {tokens}"
+        assert_eq!(
+            harness
+                .session
+                .get_context_usage()
+                .and_then(|usage| usage.tokens),
+            None
         );
         harness.cleanup();
     })
