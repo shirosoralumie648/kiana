@@ -112,6 +112,7 @@ fn legacy_terminal_multiline_reads_do_not_submit_editor_input() {
         input_editor.borrow_mut().handle_input_data(input);
     }));
     terminal.query_and_enable_kitty_protocol();
+    terminal.set_unframed_paste_delay(Some(16));
     terminal.feed_input_str("one\r\n\t中文\rtwo\r");
     assert!(submitted.borrow().is_empty());
     terminal.poll(Instant::now() + Duration::from_millis(120));
