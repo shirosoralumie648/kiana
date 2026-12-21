@@ -73,6 +73,16 @@ impl Host {
     }
 
     fn rpc_stream(&self, path: &str, method: &str, params: Value) -> BufReader<TcpStream> {
+        self.rpc_stream_with_status(path, method, params, 200)
+    }
+
+    fn rpc_stream_with_status(
+        &self,
+        path: &str,
+        method: &str,
+        params: Value,
+        expected: u16,
+    ) -> BufReader<TcpStream> {
         let payload = serde_json::to_vec(&json!({
             "v": 1, "schema_version": 3, "id": method, "method": method, "params": params,
         }))
@@ -84,7 +94,10 @@ impl Host {
         let mut response = BufReader::new(wire);
         let mut status = String::new();
         response.read_line(&mut status).unwrap();
-        assert!(status.starts_with("HTTP/1.1 200 "), "{method}: {status}");
+        assert!(
+            status.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{method}: {status}"
+        );
         loop {
             let mut header = String::new();
             if response.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
@@ -706,6 +719,12 @@ fn http_work_replan_and_unverified_acceptance_require_explicit_bindings() {
         listed["works"][0]["state"], "user_accepted_unverified",
         "{listed}"
     );
+    let accepted = host.rpc("acceptance.get", json!({"work_uid":uid}));
+    assert_eq!(
+        accepted["result"]["view"]["verdict"], "UserAcceptedUnverified",
+        "{accepted}"
+    );
+    assert_eq!(accepted["result"]["view"]["decider"], "UserOverride");
 }
 
 #[test]
@@ -811,4 +830,171 @@ fn focused_workflow_reopens_at_its_gate_and_cannot_cross_conversations() {
     // Approval of a workflow node must not accept the separate Work.
     let (_, list) = host.workflow("GET", "/work", Value::Null);
     assert_ne!(list["works"][0]["state"], "accepted");
+}
+
+#[test]
+fn plan_diff_reads_committed_revisions_and_survives_restart() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = fixture.path().join("workspace");
+    let agent = fixture.path().join("agent");
+    let continuity = fixture.path().join("continuity");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&agent).unwrap();
+    fs::write(
+        agent.join("trust.json"),
+        serde_json::to_vec(&json!({ (workspace.to_str().unwrap()): true })).unwrap(),
+    )
+    .unwrap();
+    let start = || {
+        let host = Host::start(&workspace, &agent, &continuity);
+        let hello = host.rpc(
+            "hello",
+            json!({
+                "protocol":{"min":1,"max":1},"protocol_schema":{"min":3,"max":3},
+                "client":{"purpose":"daemon-rpc"},
+            }),
+        );
+        assert_eq!(hello["result"]["protocol"], 1, "{hello}");
+        host
+    };
+    let host = start();
+    let (status, created) = host.workflow(
+        "POST",
+        "/work",
+        json!({
+            "objective": "Review uploaded evidence", "acceptance_criteria": ["Unit tests pass"]
+        }),
+    );
+    assert_eq!(status, 200, "{created}");
+    let work = &created["work"];
+    let uid = &work["workUid"];
+    let (status, focused) =
+        host.workflow("POST", "/work/focus", json!({"work_id": work["workId"]}));
+    assert_eq!(status, 200, "{focused}");
+    let change =
+        |key: &str, steps: Value| {
+            let (_, listed) = host.workflow("GET", "/work", Value::Null);
+            let header = &listed["works"][0];
+            let view = host.rpc("plan.frontier", json!({"work_uid":uid}));
+            let graph = &view["result"]["view"];
+            let (status, reply) = host.workflow("POST","/work/command",json!({
+            "command":"plan.change_goal","work_uid":uid,
+            "expected_revision":header["revision"],"expected_owner_epoch":header["ownerEpoch"],
+            "expected_graph_rev":graph["graph_rev"],"graph_hash":graph["graph_hash"],
+            "idempotency_key":key,"payload":{"confirm":true,"objective":key,"steps":steps}
+        }));
+            assert_eq!(status, 200, "{reply}");
+        };
+    let same = json!({"node_id":"same","title":"unchanged"});
+    change(
+        "plan-one",
+        json!([same,{"node_id":"edit","title":"before"},{"node_id":"remove","title":"obsolete"}]),
+    );
+    change(
+        "plan-two",
+        json!([same,{"node_id":"edit","title":"after","prerequisites":["same"]},{"node_id":"added","title":"new"}]),
+    );
+    let result = host.rpc("plan.diff", json!({"work_uid":uid}));
+    let diff = &result["result"]["view"];
+    assert_eq!(diff["from_revision"], 1, "{result}");
+    assert_eq!(diff["to_revision"], 2);
+    assert_eq!(diff["added"][0]["node_id"], "added");
+    assert_eq!(diff["removed"], json!(["remove"]));
+    assert_eq!(diff["changed"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["changed"][0]["title"], "after");
+    assert_eq!(diff["changed"][0]["prerequisites"], json!(["same"]));
+    let etag = &result["result"]["etag"];
+    assert!(etag.is_string(), "{result}");
+    let mut conditional = host.rpc_stream_with_status(
+        "/rpc",
+        "plan.diff",
+        json!({"work_uid":uid,"etag":etag}),
+        304,
+    );
+    assert!(conditional.fill_buf().unwrap().is_empty());
+    let header = host.rpc("work.header", json!({"work_uid":uid}));
+    assert_eq!(
+        header["result"]["view"]["goal_contract"]["objective"], "plan-two",
+        "{header}"
+    );
+    assert!(header["result"]["view"]["routing"].is_null(), "{header}");
+    let missing = host.rpc("plan.diff", json!({"work_uid":uid,"to_revision":7}));
+    assert_eq!(missing["error"]["code"], "E_NOT_FOUND", "{missing}");
+    let invalid: Value = serde_json::from_reader(host.rpc_stream_with_status(
+        "/rpc",
+        "plan.diff",
+        json!({"work_uid":uid,"from_revision":"1"}),
+        400,
+    ))
+    .unwrap();
+    assert_eq!(invalid["error"]["code"], "E_INVALID_PARAMS", "{invalid}");
+    drop(host);
+    let report = append_projection_events(&agent, &workspace, uid);
+    let host = start();
+    let header = host.rpc("work.header", json!({"work_uid":uid}));
+    assert_eq!(
+        header["result"]["view"]["routing"]["strategy"], "PmWorkers",
+        "{header}"
+    );
+    let compiled = host.rpc("compile.report", json!({"work_uid":uid,"run_id":"r1"}));
+    assert_eq!(compiled["result"]["view"], report, "{compiled}");
+    let absent = host.rpc("compile.report", json!({"work_uid":uid,"run_id":"r2"}));
+    assert_eq!(absent["error"]["code"], "E_NOT_FOUND", "{absent}");
+    let reopened = host.rpc(
+        "plan.diff",
+        json!({"work_uid":uid,"from_revision":1,"to_revision":2}),
+    );
+    assert_eq!(&reopened["result"]["view"], diff, "{reopened}");
+    let reverse = host.rpc(
+        "plan.diff",
+        json!({"work_uid":uid,"from_revision":2,"to_revision":1}),
+    );
+    assert_eq!(reverse["result"]["view"]["removed"], json!(["added"]));
+}
+
+/// Simulate events persisted by a delegation and a compilation while the
+/// client is disconnected. Mismatched identities must never shadow the owner.
+fn append_projection_events(agent: &Path, workspace: &Path, uid: &Value) -> Value {
+    use kiana_session::workspace_home::WorkspaceHome;
+    let workspace = workspace.canonicalize().unwrap();
+    let workspace_home = WorkspaceHome::prepare(&agent.join("http-daemon"), &workspace).unwrap();
+    let mut session = workspace_home.open(workspace.to_str().unwrap()).unwrap();
+    let owner = session.get_session_id().to_owned();
+    let report = json!({
+        "work_uid":uid, "run_id":"r1", "strategy":"C1",
+        "cached_input_tokens":350, "uncached_input_tokens":61, "thinking_reserve":100,
+        "concord":{"fresh":1,"patched":0,"suppressed":0},
+        "invalidation_counts":{"checked":1,"invalidated":0}, "items":[],
+        "attestation_ref":"digest"
+    });
+    for (sid, route) in [
+        (owner.as_str(), "project_governance"),
+        ("other", "direct_worker"),
+    ] {
+        session
+            .append_custom_entry(
+                "kiana.work.engagement_route",
+                Some(json!({
+                    "sessionId":sid,"workUid":uid,"event":"planned","effectiveRoute":route
+                })),
+            )
+            .unwrap();
+        session
+            .append_custom_entry(
+                "kiana.work.compile",
+                Some(json!({
+                    "sessionId":sid, "workUid":uid, "runId":"r1", "report":report
+                })),
+            )
+            .unwrap();
+    }
+    session
+        .append_custom_entry(
+            "kiana.work.compile",
+            Some(json!({
+                "sessionId":owner,"workUid":uid,"runId":"r2","report":report
+            })),
+        )
+        .unwrap();
+    report
 }

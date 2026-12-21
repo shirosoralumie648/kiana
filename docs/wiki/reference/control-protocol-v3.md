@@ -29,25 +29,37 @@ watermark origin ids invalidates evidence_refs payload trace_id
 
 Work 读模型共有 **17 个读分区、19 个方法**。其余连接、配置和控制方法单独登记。
 
-| 读分区 | 方法 |
-| --- | --- |
-| `header` | `work.header` |
-| `frontier` | `plan.frontier` |
-| `plan_diff` | `plan.diff` |
-| `receipts` | `receipts.list`、`receipts.get` |
-| `evidence` | `evidence.preview` |
-| `acceptance` | `acceptance.get` |
-| `decisions` | `decisions.list` |
-| `facts` | `facts.list` |
-| `budget` | `budget.get` |
-| `compile` | `compile.report` |
-| `sub_pm` | `sub_pm.tree` |
-| `handoff` | `handoff.get` |
-| `return_view` | `return_view.get` |
-| `inbox` | `inbox.list`、`inbox.list.counts` |
-| `memory_candidates` | `memory_candidates.list` |
-| `portfolio` | `portfolio.list` |
-| `detail` | `detail.read` |
+下表说明当前 live adapter 的数据来源；可见内容仍受会话和资源授权约束。Work 控制状态优先取当前持久化记录，旧记录用于兼容；缺少真实数据时不能把空项当作执行或验收成功。
+
+| 读分区 | 方法 | 当前数据来源与限制 |
+| --- | --- | --- |
+| `header` | `work.header` | Work 持久化记录的目标、生命周期、版本及当前分支已记录的路由决定。 |
+| `frontier` | `plan.frontier` | 当前控制状态的计划版本及步骤；无步骤时可用目标形成单节点。 |
+| `plan_diff` | `plan.diff` | 当前记录和截至 Work 游标的持久化日志中的计划版本；旧记录使用保存的版本。 |
+| `receipts` | `receipts.list`、`receipts.get` | 当前及兼容 Work 记录投影的真实运行回执。 |
+| `evidence` | `evidence.preview` | 已结束运行记录的工具证据，以及可用的本地 artifact；按摘要验证并受预览限制。 |
+| `acceptance` | `acceptance.get` | 持久化验收证明和生命周期，必要时参考当前分支的 `kiana.work.verification` 记录。 |
+| `decisions` | `decisions.list` | 当前分支审批、验收记录和持久化控制变更历史。 |
+| `facts` | `facts.list` | Work 控制状态中记录的事实版本及证据引用。 |
+| `budget` | `budget.get` | 控制状态的预算上限和已结束运行记录的用量成本。 |
+| `compile` | `compile.report` | 当前分支符合身份约束的 `kiana.work.compile` 事件，按运行编号读取；未找到返回 `E_NOT_FOUND`。 |
+| `sub_pm` | `sub_pm.tree` | 当前实现返回 Work 编号和空的子节点列表，尚不投影真实树。 |
+| `handoff` | `handoff.get` | 目标、生命周期和已记录工具证据生成的交接视图；目标为空时不可用。 |
+| `return_view` | `return_view.get` | 目标、当前验收状态和最近一条决策；未读回执与过期事实目前为空。 |
+| `inbox` | `inbox.list`、`inbox.list.counts` | 当前分支待审批项、Work 状态和实际回执，结合分支中的已读或确认标记；counts 由这些条目汇总。 |
+| `memory_candidates` | `memory_candidates.list` | Work 控制状态中记录的记忆候选。 |
+| `portfolio` | `portfolio.list` | 协议登记此方法，但当前 live adapter 尚未实现对应列表投影。 |
+| `detail` | `detail.read` | 按类型读取对应的证据、回执、验收相关视图、预算、交接、审批或恢复审计预览；不存在的对象返回 `E_NOT_FOUND`。 |
+
+`compile.report` 必须提供 `work_uid` 和 `run_id`。只有当前会话分支的 `kiana.work.compile` 事件中 `sessionId` 与当前会话一致、`workUid` 与报告及所请求 Work 一致、`runId` 与报告及所请求运行一致时，报告才可读取；运行编号不能为空。`detail.read` 的 compile report 也使用同一来源。
+
+`plan.diff` 省略 `to_revision` 时使用当前 `graph_revision`，省略 `from_revision` 时使用 `to_revision` 的前一版本（最小为 0）。也可显式指定任一或两个非负整数版本：
+
+```json
+{"v":1,"id":"diff-1","method":"plan.diff","params":{"work_uid":"example","from_revision":0,"to_revision":0}}
+```
+
+版本超出当前版本或所需历史版本不存在时返回 `E_NOT_FOUND`；参数不是非负整数时返回 `E_INVALID_PARAMS`。版本是否仍可读取取决于持久化历史，不应假设每个编号都存在。
 
 ## 写入与错误
 

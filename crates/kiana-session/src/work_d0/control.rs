@@ -2,6 +2,8 @@
 
 mod acceptance_proof;
 mod payload;
+mod plan;
+pub use plan::{GraphStep, PlanVersion};
 
 pub use acceptance_proof::WorkAcceptanceProof;
 
@@ -26,6 +28,12 @@ pub struct WorkControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_contract: Option<super::intent::GoalContract>,
     pub graph_revision: u64,
+    /// Missing in older single-goal plans. An explicit empty graph is valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<GraphStep>>,
+    // v2 stores a replace-in-place header. v3 has its own journal snapshots.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_versions: BTreeMap<u64, PlanVersion>,
     pub plan: PlanDisposition,
     pub paused: bool,
     pub cancel_run: Option<String>,
@@ -240,6 +248,13 @@ impl WorkControl {
             | ReviewReplan
             | ReviewRevoke
             | ReviewReassign => self.apply_review(active_run, change)?,
+        }
+        if matches!(
+            change.command,
+            PlanChangeGoal | AcceptanceReplan | ReviewReplan
+        ) && let Some(steps) = change.payload.get("steps")
+        {
+            self.steps = Some(plan::validated(steps)?);
         }
         self.last_change = Some(change.clone());
         Ok(())

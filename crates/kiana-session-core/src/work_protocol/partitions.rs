@@ -54,6 +54,9 @@ pub struct WorkHeader {
     pub lifecycle: WireState<WorkLifecycle>,
     pub reference: String,
     pub goal_contract: GoalContract,
+    /// Absent until a route has actually been recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<super::foreground::DynamicRouting>,
 }
 
 wire_enum!("Lifecycle state of an individual plan node.", PlanNodeState {

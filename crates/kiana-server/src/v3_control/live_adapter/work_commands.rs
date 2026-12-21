@@ -3,12 +3,11 @@
 use async_trait::async_trait;
 use kiana_session::{
     subagent::work_store::ReconciliationResolution,
-    work_d0::control::{PlanDisposition, WorkControl, WorkControlChange},
+    work_d0::control::{WorkControl, WorkControlChange},
     work_engine::WorkEngineRecord,
 };
-use kiana_session_core::work_protocol::{
-    commands::{WorkCommand, WorkCommandRequest, check_acceptance_key},
-    partitions::{PlanFrontier, PlanNodeState, PlanNodeView, ProgressView},
+use kiana_session_core::work_protocol::commands::{
+    WorkCommand, WorkCommandRequest, check_acceptance_key,
 };
 
 use super::*;
@@ -55,11 +54,7 @@ impl LiveAdapter {
         if command.command == AcceptanceSubmit {
             change.submission = Some(work.submission_key(&command.payload)?);
         }
-        let mut updated = self.apply_control(&session, work, change, context).await?;
-        if command.command.is_live_acceptance() {
-            self.clear_acceptance_projection(&session, &updated.uid);
-            updated.projection.acceptance = None;
-        }
+        let updated = self.apply_control(&session, work, change, context).await?;
         work_mutation(command.command, updated, &entries, context)
     }
 
@@ -82,7 +77,6 @@ impl LiveAdapter {
             .verify_record(&observed, &references, context.now_ms)
             .await
             .map_err(commit_error)?;
-        self.clear_acceptance_projection(session, &work.uid);
         let latest = self
             .work(session, &work.uid, &CancellationToken::new())
             .await?;
@@ -130,14 +124,6 @@ impl LiveAdapter {
                 }
                 Err(error)
             }
-        }
-    }
-
-    fn clear_acceptance_projection(&self, session: &AgentSession, work_uid: &str) {
-        if let Some(projection) = crate::lock_unpoisoned(&self.projections)
-            .get_mut(&(session.session_id(), work_uid.to_owned()))
-        {
-            projection.acceptance = None;
         }
     }
 
@@ -192,8 +178,6 @@ impl LiveAdapter {
                 .await
                 .map_err(|_| wire_error(ErrorCode::Conflict))?,
         );
-        work.projection.acceptance = None;
-        self.clear_acceptance_projection(session, &work.uid);
         let mut snapshot = work.acceptance(&session.session_manager().get_branch(None));
         snapshot.acceptance_key = Some(key.clone());
         snapshot.decider = Some(AcceptanceDecider::ManualReconciliation.into());
@@ -287,46 +271,6 @@ impl LiveWork {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn plan_frontier(&self) -> PlanFrontier {
-        let control = self.control();
-        let objective = self.header().goal_contract.objective;
-        let graph_hash = digest(&json!([
-            self.uid,
-            control.graph_revision,
-            objective,
-            control.plan
-        ]));
-        let mut progress = ProgressView {
-            completed: 0,
-            total: 0,
-            blocked: 0,
-        };
-        let mut nodes = Vec::new();
-        if !objective.is_empty() {
-            let state = match control.plan {
-                PlanDisposition::Approved => PlanNodeState::Ready,
-                PlanDisposition::Rejected => PlanNodeState::Blocked,
-                PlanDisposition::Pending => PlanNodeState::Pending,
-            };
-            progress.total = 1;
-            progress.blocked = u32::from(state == PlanNodeState::Blocked);
-            nodes.push(PlanNodeView {
-                node_id: self.uid.clone(),
-                title: objective,
-                state: state.into(),
-                prerequisites: Vec::new(),
-                child_work_uid: None,
-            });
-        }
-        PlanFrontier {
-            work_uid: self.uid.clone(),
-            graph_rev: control.graph_revision,
-            graph_hash,
-            nodes,
-            progress,
-        }
     }
 
     fn submission_key(&self, payload: &Value) -> ProtocolResult<AcceptanceKey> {

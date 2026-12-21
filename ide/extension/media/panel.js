@@ -87,6 +87,12 @@ function ticket(t) {
   };
   const box = card([t.project, states[t.state] || t.state].filter(Boolean).join(' · '));
   box.append(el('p', t.objective));
+  if (t.projection) {
+    box.append(
+      el('p', t.projection.routeDetail.replaceAll('\n', ' · ')),
+      el('p', t.projection.resultDetail.replaceAll('\n', ' · ')),
+    );
+  }
   const row = el('div', undefined, 'actions');
   t.decisions.forEach((label, index) =>
     row.append(button(label, () => post('workDecision', { id: t.id, index }))),

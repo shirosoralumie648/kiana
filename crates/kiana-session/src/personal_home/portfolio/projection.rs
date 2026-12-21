@@ -3,6 +3,8 @@
 
 use super::*;
 use serde_json::{Value, json};
+#[path = "projection_fields.rs"]
+mod fields;
 
 pub(super) fn snapshot(root: &Path) -> Result<Portfolio> {
     let owner = load(root)
@@ -135,7 +137,7 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
     let tickets = rows
         .into_iter()
         .map(|t| {
-            json!({
+            let mut value = json!({
                 "id": t.id,
                 "project": t.project,
                 "state": t.state,
@@ -153,7 +155,9 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 "updatedAtMs": t.updated_at_ms,
                 "siteCheck": t.site_check, "assignment": t.assignment,
                 "receipt": t.receipt,
-            })
+            });
+            fields::attach(&mut value, t);
+            value
         })
         .collect::<Vec<_>>();
     Ok(json!({"projects":projects, "charters":charters, "tickets":tickets}))

@@ -79,11 +79,12 @@ export class Activity implements vscode.TreeDataProvider<vscode.TreeItem> {
   getChildren() {
     return this.items;
   }
-  render(rows: { icon: string; label: string; detail: string }[]) {
+  render(rows: { icon: string; label: string; detail: string; tooltip?: string }[]) {
     this.items = rows.map((row) => {
       const item = new vscode.TreeItem(row.label);
       item.iconPath = new vscode.ThemeIcon(row.icon);
       item.description = row.detail;
+      if (row.tooltip) item.tooltip = row.tooltip;
       item.command = { title: '打开 Kiana', command: 'kiana.focus' };
       return item;
     });

@@ -1,3 +1,4 @@
+import { workProjection } from './work_projection';
 import * as vscode from 'vscode';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -633,7 +634,24 @@ export class Project {
       ...(running ? [{ icon: 'sync~spin', label: 'Agent', detail: this.tool || '处理中' }] : []),
       ...this.approvals.map((a) => ({ icon: 'shield', label: '等待审批', detail: a.risk })),
       ...(work?.busy ? [{ icon: 'sync~spin', label: 'Work', detail: '管家正在处理' }] : []),
-      ...(work?.active ?? []).map((t) => ({ icon: 'tasklist', label: t.objective, detail: t.state })),
+      ...(work?.activity ?? []).map((t) => {
+        const info = workProjection(t);
+        return {
+          icon: 'tasklist',
+          label: t.objective,
+          detail: `${t.state} · ${info.route} · ${info.result}`,
+          tooltip: `${info.routeDetail}\n${info.resultDetail}`,
+        };
+      }),
+      ...(work && !work.activity.length
+        ? [
+            {
+              icon: 'info',
+              label: work.warning || (work.loading ? '正在读取 Work 状态…' : '暂无 Work 任务或验收结果'),
+              detail: '',
+            },
+          ]
+        : []),
       ...changes.map((file) => ({
         icon: 'diff',
         label: file.path,
@@ -686,6 +704,7 @@ export class Project {
             objective: t.objective,
             project: t.project,
             state: t.state,
+            projection: workProjection(t),
             decisions: work?.decisions(t).map((d) => d.label),
           })),
     });

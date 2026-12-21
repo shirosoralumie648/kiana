@@ -110,6 +110,7 @@ async fn resolve_target_and_route(
     let engagement = classify_engagement(session, request, true, existing, known_project);
     let mut route = engagement.details(true);
     route["event"] = json!("planned");
+    route["sessionId"] = json!(session.session_id());
     route["workId"] = json!(work_id.0);
     route["parentTurnId"] = json!(session.current_turn_id());
     route["workUid"] = json!(header.work_uid);

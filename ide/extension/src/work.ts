@@ -3,6 +3,8 @@
 import { execFile } from 'node:child_process';
 import { executable } from './host';
 import type { Host, Location, Message } from './host';
+import { activityTickets } from './work_projection';
+import type { WorkProjectionInput } from './work_projection';
 
 type Card = {
   requestId: string;
@@ -13,7 +15,7 @@ type Card = {
   expiresAt: number;
 };
 type Choice = { name: string; device: string; project: string };
-type Ticket = {
+type Ticket = WorkProjectionInput & {
   taskId: string;
   state: string;
   objective: string;
@@ -49,6 +51,9 @@ export class Work {
   get destination() {
     return this.location;
   }
+  get loading() {
+    return this.fetching;
+  }
   get active() {
     return this.tickets.filter(
       (t) =>
@@ -56,6 +61,9 @@ export class Work {
         t.approvals?.length ||
         !['accepted', 'cancelled', 'canceled', 'expired', 'rejected', 'failed', 'closed'].includes(t.state),
     );
+  }
+  get activity() {
+    return activityTickets(this.tickets, this.active);
   }
   private run(args: string[]): Promise<string> {
     if (this.abort.signal.aborted || this.host.location !== this.location) throw Error('changed');
@@ -87,7 +95,7 @@ export class Work {
   }
   private async personal() {
     const account = JSON.parse(await this.run(['home', '--json']));
-    if (!account.ready) return [];
+    if (!account.ready) return null;
     const portfolio: Portfolio = JSON.parse(await this.run(['portfolio', '--json']));
     return portfolio.tickets.map((t) => ({ ...t, taskId: t.id }));
   }
@@ -105,8 +113,8 @@ export class Work {
       if (next === 'local') {
         const list = await this.personal();
         if (version === this.version) {
-          this.tickets = list;
-          this.warning = '';
+          this.tickets = list ?? [];
+          this.warning = list === null ? '尚未建立个人工作台，请先在 Work 终端完成设置。' : '';
         }
       } else {
         const result = JSON.parse(await this.run(['pm', 'status', '--json']));
@@ -143,7 +151,9 @@ export class Work {
         const answer = await this.run(['-p', '--', text]);
         this.messages.push({ role: 'assistant', text: answer || '已交给管家。' });
         this.messages = this.messages.slice(-100);
-        this.tickets = await this.personal();
+        const tickets = await this.personal();
+        this.tickets = tickets ?? [];
+        if (tickets === null) this.warning = '尚未建立个人工作台，请先在 Work 终端完成设置。';
       } else {
         this.accept(JSON.parse(await this.run(['pm', 'send', '--json', '--', text])));
       }

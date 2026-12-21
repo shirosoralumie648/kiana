@@ -127,7 +127,7 @@ impl SessionChange for ControlTransaction<'_> {
                 let active_run = header.active_run().map(|run| run.run_id.0.clone());
                 header
                     .control
-                    .apply(&mut lifecycle, active_run.as_deref(), change)?;
+                    .apply_legacy(&mut lifecycle, active_run.as_deref(), change)?;
                 change.at_ms
             }
             ControlOperation::Verify { proof, at_ms } => {

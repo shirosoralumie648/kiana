@@ -5,7 +5,10 @@ mod checks;
 mod handoff;
 use handoff::session_handoff_packet;
 mod inbox;
+mod plan;
+mod projections;
 mod read_partitions;
+use projections::WorkProjections;
 mod settings;
 mod work_commands;
 
@@ -26,8 +29,6 @@ use kiana_session::{
         CommitError, WorkUid,
         intent::GoalContract as DomainGoal,
         ledger::{DurableWorkLedgerV3, WorkLedgerV3, WorkLifecycleV3},
-        routing_types::{ContextStrategy, RoutingDecision, Topology},
-        verification::{VerificationOutcome, VerificationRecord},
     },
     work_ops::work_evidence_id as evidence_id,
 };
@@ -45,17 +46,16 @@ use kiana_session_core::{
         foreground::{
             AcceptanceView, AttentionSummary, BudgetSummary, DeadlockDetected, DynamicRouting,
             FailureEvent, FocusResolution, ForegroundSnapshot, GateOutcome, LocalRepair,
-            RoutingStrategy, RunState, RunTerminal, SpecTestConflict, TerminalOutcome, Verdict,
-            WorkForegroundView, WorkLifecycle,
+            RoutingStrategy, RunState, RunTerminal, TerminalOutcome, Verdict, WorkForegroundView,
+            WorkLifecycle,
         },
         partitions::{
             AcceptanceDecider, AcceptanceSnapshot, BudgetNode, BudgetSnapshot, BudgetThreshold,
-            CompileReport, CompileStrategy, DecisionRecord, DetailKind, DetailReadParams,
-            EvidenceHandle, EvidencePreview, EvidencePreviewParams, EvidenceStatus,
-            EvidenceVerdict, FactState, FactVersion, GoalContract, HandoffPacket, InboxItem,
-            InboxKind, MustNotChange, MustNotChangeKind, PreviewRequest, PreviewResponse,
-            ReceiptsListParams, ReturnView, ReturnWorkRef, SessionHeader, SessionMessage,
-            SubPmTree, WorkHeader,
+            CompileReport, DecisionRecord, DetailKind, DetailReadParams, EvidenceHandle,
+            EvidencePreview, EvidencePreviewParams, EvidenceStatus, EvidenceVerdict, FactState,
+            FactVersion, GoalContract, HandoffPacket, InboxItem, InboxKind, MustNotChange,
+            MustNotChangeKind, PreviewRequest, PreviewResponse, ReceiptsListParams, ReturnView,
+            ReturnWorkRef, SessionHeader, SessionMessage, SubPmTree, WorkHeader,
         },
         sanitize::{message_key, sanitize_text},
     },
@@ -78,70 +78,9 @@ use super::{
 /// A session can be replaced by legacy RPC at any time. Resolve it at the call boundary.
 pub struct LiveAdapter {
     session: Box<dyn Fn() -> Option<AgentSession> + Send + Sync>,
-    projections: Mutex<HashMap<(String, String), WorkProjections>>,
     expired: Mutex<HashSet<(String, String)>>,
     clock: Arc<dyn super::traits::Clock + Send + Sync>,
     turns: LiveTurns,
-}
-
-/// Optional projections supplied by the domain owner after it commits its facts.
-#[derive(Clone, Default)]
-pub struct WorkProjections {
-    pub goal: Option<GoalContract>,
-    pub routing: Option<DynamicRouting>,
-    pub local_repair: Option<LocalRepair>,
-    pub deadlock: Option<DeadlockDetected>,
-    pub failure: Option<FailureEvent>,
-    pub compile_reports: HashMap<String, CompileReport>,
-    pub acceptance: Option<AcceptanceSnapshot>,
-}
-
-impl WorkProjections {
-    /// Updates the Work projection with its objective and goal state.
-    pub fn set_goal(&mut self, objective: String, goal: &DomainGoal) {
-        self.goal = Some(project_goal_contract(objective, goal));
-    }
-
-    /// Projects the selected route into the active Work view.
-    pub fn set_routing(&mut self, decision: &RoutingDecision) {
-        let (strategy, fallback_reason) = match decision.topology {
-            Topology::SingleAgent => (
-                RoutingStrategy::SingleAgent,
-                Some(decision.reason.as_str().into()),
-            ),
-            Topology::PmWorkers { .. } => (RoutingStrategy::PmWorkers, None),
-        };
-        self.routing = Some(DynamicRouting {
-            strategy: strategy.into(),
-            fallback_reason,
-        });
-    }
-
-    /// Updates the context strategy and compilation report used in the Work projection.
-    pub fn set_compile_report(&mut self, strategy: ContextStrategy, mut report: CompileReport) {
-        report.strategy = match strategy {
-            ContextStrategy::C1Masking => CompileStrategy::C1,
-            ContextStrategy::C2ReFold => CompileStrategy::C2ReFold,
-            ContextStrategy::C3Sch => CompileStrategy::C3Sch,
-        }
-        .into();
-        self.compile_reports.insert(report.run_id.clone(), report);
-    }
-
-    /// Updates the Work view with the latest verification record.
-    pub fn project_verification(&mut self, record: &VerificationRecord) {
-        if let VerificationOutcome::SpecTestConflict { conflict } = &record.outcome {
-            let snapshot = self.acceptance.get_or_insert_with(empty_acceptance);
-            snapshot.acceptance = AcceptanceView {
-                verdict: Some(Verdict::SpecTestConflict.into()),
-                gate_outcome: Some(GateOutcome::SpecTestConflict.into()),
-                spec_test_conflict: Some(SpecTestConflict {
-                    frozen_clause_refs: vec![conflict.clause_id.0.clone()],
-                    reproduction_evidence_refs: vec![conflict.repro_evidence.id.clone()],
-                }),
-            };
-        }
-    }
 }
 
 impl LiveAdapter {
@@ -158,7 +97,6 @@ impl LiveAdapter {
     pub fn dynamic(session: impl Fn() -> Option<AgentSession> + Send + Sync + 'static) -> Self {
         Self {
             session: Box::new(session),
-            projections: Mutex::new(HashMap::new()),
             expired: Mutex::new(HashSet::new()),
             clock: Arc::new(super::traits::SystemClock),
             turns: LiveTurns::default(),
@@ -190,17 +128,6 @@ impl LiveAdapter {
         self
     }
 
-    /// Installs the shared Work projection provider.
-    pub fn set_work_projections(
-        &self,
-        session_id: &str,
-        work_uid: &str,
-        projections: WorkProjections,
-    ) {
-        crate::lock_unpoisoned(&self.projections)
-            .insert((session_id.into(), work_uid.into()), projections);
-    }
-
     fn session(&self) -> ProtocolResult<AgentSession> {
         (self.session)().ok_or_else(|| wire_error(ErrorCode::NotFound))
     }
@@ -227,15 +154,11 @@ impl LiveAdapter {
             Err(_) => return Err(wire_error(ErrorCode::UnsupportedSchema)),
         };
         check_cancelled(cancel)?;
-        let session_id = session.session_id();
-        let projections = crate::lock_unpoisoned(&self.projections);
+        let mut projections = WorkProjections::from_branch(session);
         Ok(records
             .into_iter()
             .map(|record| {
-                let projection = projections
-                    .get(&(session_id.clone(), record.uid.0.clone()))
-                    .cloned()
-                    .unwrap_or_default();
+                let projection = projections.remove(&record.uid.0).unwrap_or_default();
                 LiveWork {
                     uid: record.uid.0,
                     current: record.current,
@@ -288,9 +211,8 @@ impl LiveAdapter {
                 _ => wire_error(ErrorCode::UnsupportedSchema),
             })?;
         check_cancelled(cancel)?;
-        let projection = crate::lock_unpoisoned(&self.projections)
-            .get(&(session.session_id(), uid.to_owned()))
-            .cloned()
+        let projection = WorkProjections::from_branch(session)
+            .remove(uid)
             .unwrap_or_default();
         Ok(LiveWork {
             uid: record.uid.0,
@@ -311,19 +233,17 @@ struct LiveWork {
 impl LiveWork {
     fn header(&self) -> WorkHeader {
         let mut goal = self
-            .projection
-            .goal
-            .clone()
-            .or_else(|| {
-                self.control().goal_contract.as_ref().map(|contract| {
-                    let objective = self
-                        .control()
-                        .objective
-                        .clone()
-                        .or_else(|| self.legacy.as_ref().map(|work| work.objective.clone()))
-                        .unwrap_or_default();
-                    project_goal_contract(objective, contract)
-                })
+            .control()
+            .goal_contract
+            .as_ref()
+            .map(|contract| {
+                let objective = self
+                    .control()
+                    .objective
+                    .clone()
+                    .or_else(|| self.legacy.as_ref().map(|work| work.objective.clone()))
+                    .unwrap_or_default();
+                project_goal_contract(objective, contract)
             })
             .unwrap_or_else(|| GoalContract {
                 objective: self
@@ -359,6 +279,7 @@ impl LiveWork {
             contract_hash,
             reference: self.uid.clone(),
             goal_contract: goal,
+            routing: self.projection.routing.clone(),
         }
     }
 
@@ -403,9 +324,6 @@ impl LiveWork {
     }
 
     fn acceptance(&self, entries: &[SessionEntry]) -> AcceptanceSnapshot {
-        if let Some(snapshot) = &self.projection.acceptance {
-            return snapshot.clone();
-        }
         let mut snapshot = empty_acceptance();
         snapshot.acceptance_key = self.acceptance_key();
         self.add_workflow_findings(&mut snapshot);
@@ -796,7 +714,7 @@ impl LiveWork {
                 .unwrap_or_default(),
             as_of_seq: 0,
             incomplete: self.current.is_none(),
-            routing: Some(self.projection.routing.clone().unwrap_or_default()),
+            routing: self.projection.routing.clone(),
             local_repair: self.projection.local_repair.clone(),
             deadlock_detected: self.projection.deadlock.clone(),
             failure_event: self.projection.failure.clone(),
@@ -1070,6 +988,9 @@ impl ForegroundSource for LiveAdapter {
         }
         let uid = required(request, "work_uid")?;
         let work = self.work(&session, uid, token).await?;
+        if request.method == "plan.diff" {
+            return self.plan_diff(&session, &work, request, token).await;
+        }
         let history = if matches!(
             request.method.as_str(),
             "decisions.list" | "return_view.get"
@@ -1212,9 +1133,6 @@ impl LiveAdapter {
                     .find(|receipt| receipt.receipt_id == id)
                     .ok_or_else(|| wire_error(ErrorCode::NotFound))?;
                 value(receipt)?
-            }
-            "plan.diff" => {
-                return Err(wire_error(ErrorCode::NotFound));
             }
             _ => return Err(wire_error(ErrorCode::NotImplemented)),
         };
