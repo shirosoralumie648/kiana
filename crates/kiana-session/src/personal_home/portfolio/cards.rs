@@ -17,6 +17,9 @@ pub struct DispatchCard {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parallel: Vec<plan::Peer>,
     checks: Vec<String>,
+    coverage: Vec<coverage::Row>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parallel_coverage: Vec<Vec<coverage::Row>>,
     after: Vec<String>,
     sources: Vec<String>,
     linked: bool,
@@ -62,6 +65,24 @@ impl DispatchCard {
 
     fn seal(&mut self, state: &Portfolio) -> Result<()> {
         self.charter = state.charters.get(&self.project).cloned();
+        self.coverage = coverage::preview(
+            &self.objective,
+            &self.checks,
+            self.charter.as_ref(),
+            self.delivery.as_ref(),
+        );
+        self.parallel_coverage = self
+            .parallel
+            .iter()
+            .map(|p| {
+                coverage::preview(
+                    &p.objective,
+                    &p.checks,
+                    state.charters.get(&p.project),
+                    Some(&p.delivery),
+                )
+            })
+            .collect();
         self.linked = state.projects.contains_key(&self.project);
         let mut pins = Vec::new();
         let mut sources = BTreeSet::new();
@@ -115,6 +136,8 @@ impl DispatchCard {
         let state = projection::snapshot(root)?;
         let mut card = Self {
             suggestion: None,
+            coverage: Vec::new(),
+            parallel_coverage: vec![],
             project: request.project.clone(),
             objective: request.objective.clone(),
             delivery: Some(request.delivery.clone()),
@@ -139,6 +162,8 @@ impl DispatchCard {
         let t = state.tickets.iter().find(|t| t.id == id).ok_or(STALE)?;
         let mut card = Self {
             suggestion: None,
+            coverage: Vec::new(),
+            parallel_coverage: vec![],
             project: t.project.clone(),
             objective: t.objective.clone(),
             delivery: t.delivery.clone(),

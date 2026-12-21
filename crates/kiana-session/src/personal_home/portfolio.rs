@@ -27,6 +27,7 @@ pub(crate) use teams::{
 mod charter;
 pub use charter::{project_charter, revise_charter};
 mod checks;
+mod coverage;
 mod dependencies;
 mod execution;
 pub use dependencies::{BatchStep, ProjectLink, project_link, review_batch};

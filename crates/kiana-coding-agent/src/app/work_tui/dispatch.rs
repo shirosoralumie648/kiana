@@ -221,3 +221,46 @@ pub(super) fn delivery_text(card: &Value) -> String {
     }
     parts.join("\n")
 }
+
+/// Reuse the host's evidence mapping. A local client cannot promote a match.
+pub(super) fn coverage_text(item: &Value) -> String {
+    fn value(v: &Value) -> &str {
+        v.as_str().unwrap_or_default()
+    }
+    fn lines(rows: &Value, out: &mut Vec<String>) {
+        for row in rows.as_array().into_iter().flatten() {
+            let number = row["checkNumber"]
+                .as_u64()
+                .map(|i| format!(" · 验收 {i}"))
+                .unwrap_or_default();
+            out.push(format!(
+                "{}{}　{}\n  {}",
+                value(&row["label"]),
+                number,
+                value(&row["requirement"]),
+                value(&row["reason"])
+            ));
+        }
+    }
+    let mut out = vec![];
+    lines(&item["coverage"], &mut out);
+    for (i, rows) in item["parallelCoverage"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        out.push(format!(
+            "并行项目　{}",
+            value(&item["parallel"][i]["project"])
+        ));
+        lines(rows, &mut out);
+    }
+    if let Some(run) = item["receipt"]["runId"].as_str() {
+        out.push(format!(
+            "本次 Run　{run} · Work 修订 {}",
+            item["receipt"]["progress"]["revision"]
+        ));
+    }
+    out.join("\n")
+}

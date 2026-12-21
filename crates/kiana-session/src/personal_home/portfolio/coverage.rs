@@ -1,0 +1,231 @@
+//! Read-only comparison between the original brief and the current receipt.
+//! Do not persist these rows or pass them to the acceptance reducer.
+use super::{State, Ticket, charter::Charter, checks::CheckResult};
+use crate::acceptance::{AcceptanceFamily, AcceptanceStatus};
+use serde::Serialize;
+
+mod matching;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Pending,
+    Verified,
+    Uncovered,
+    Unavailable,
+    Failed,
+    Stale,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "已有检查，待执行",
+            Self::Verified => "已验证",
+            Self::Uncovered => "未覆盖",
+            Self::Unavailable => "无法验证",
+            Self::Failed => "对应检查失败",
+            Self::Stale => "回执已过期",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Row {
+    requirement: String,
+    status: Status,
+    label: &'static str,
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_number: Option<usize>,
+}
+
+struct Evidence<'a> {
+    preview: bool,
+    stale: bool,
+    accepted: bool,
+    leaves: &'a [CheckResult],
+}
+
+impl Evidence<'_> {
+    fn status(&self, matched: Option<(usize, AcceptanceFamily)>) -> Status {
+        use Status::*;
+        let Some((i, family)) = matched else {
+            return Uncovered;
+        };
+        if self.stale {
+            return Stale;
+        }
+        if self.preview {
+            return Pending;
+        }
+        let Some(leaf) = self.leaves.get(i).filter(|l| l.family == family) else {
+            return Unavailable;
+        };
+        match leaf.status {
+            AcceptanceStatus::Passed if self.accepted => Verified,
+            AcceptanceStatus::Failed => Failed,
+            _ => Unavailable,
+        }
+    }
+}
+
+fn reason(status: Status, requirement: &str) -> &'static str {
+    match status {
+        Status::Uncovered
+            if ["改前", "修改前", "变更前", "before "]
+                .iter()
+                .any(|p| requirement.contains(p)) =>
+        {
+            "缺少改前复现证据，改后通过不能证明改前失败。"
+        }
+        Status::Uncovered
+            if ["true", "false", "必须为", "等于", "字段"]
+                .iter()
+                .any(|p| requirement.contains(p)) =>
+        {
+            "未核对这个字段值。若完整 JSON 已约定，建议用 json-exact 匹配。"
+        }
+        Status::Uncovered => "未找到可确定对应的条件，请补充明确检查或人工核对。",
+        Status::Unavailable => "检查不可用、版本不明、结果不完整或本次交付尚未独立验收。",
+        Status::Stale => "项目或交付版本已变，更早的回执不能用于当前版本。",
+        Status::Failed => "请核对所列条件、文件和本次执行记录。仅凭失败无法确定原因。",
+        Status::Pending => "派工后再查看本次执行的独立验收结果。",
+        Status::Verified => "所列条件已通过，证据仅对应本次交付的记录版本。",
+    }
+}
+
+fn compare(
+    objective: &str,
+    checks: &[String],
+    charter: Option<&Charter>,
+    delivery: Option<&super::plan::Delivery>,
+    evidence: Evidence<'_>,
+) -> Vec<Row> {
+    let implicit = matching::mentioned_json(objective);
+    let mut clauses = Vec::new();
+    for sentence in objective.split(['\n', '。', '；', ';', '，']) {
+        let sentence = sentence.trim().trim_start_matches("追加要求：").trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        if ["改前", "修改前", "变更前"]
+            .iter()
+            .any(|p| sentence.contains(p))
+            && ["改后", "修改后", "变更后"]
+                .iter()
+                .any(|p| sentence.contains(p))
+        {
+            clauses.extend(sentence.split('、').map(|s| (s, false)));
+        } else {
+            clauses.push((sentence, false));
+        }
+    }
+    if let Some(d) = delivery {
+        if !clauses.iter().any(|(s, _)| *s == d.deliverable) {
+            clauses.push((&d.deliverable, false));
+        }
+        clauses.extend(d.out_of_scope.iter().map(|s| (s.as_str(), true)));
+    }
+    if let Some(c) = charter {
+        clauses.extend(c.constraints.iter().map(|s| (s.as_str(), false)));
+        clauses.extend(c.must_not.iter().map(|s| (s.as_str(), true)));
+    }
+    let omitted = clauses.len() > 32;
+    let mut rows: Vec<_> = clauses
+        .into_iter()
+        .take(32)
+        .map(|(text, negative)| {
+            let matched = if negative {
+                None
+            } else {
+                matching::find(text, checks, implicit)
+            };
+            let status = evidence.status(matched);
+            Row {
+                requirement: if negative {
+                    format!("禁止事项 · {text}")
+                } else {
+                    text.to_string()
+                },
+                status,
+                label: status.label(),
+                reason: reason(status, text),
+                check_number: matched.map(|(i, _)| i + 1),
+            }
+        })
+        .collect();
+    if omitted {
+        rows.push(Row {
+            requirement: "其余要求".into(),
+            status: Status::Uncovered,
+            label: Status::Uncovered.label(),
+            reason: "仅展示前 32 条，请对照任务书人工核对其余要求。",
+            check_number: None,
+        });
+    }
+    rows
+}
+
+pub(super) fn preview(
+    objective: &str,
+    checks: &[String],
+    charter: Option<&Charter>,
+    delivery: Option<&super::plan::Delivery>,
+) -> Vec<Row> {
+    compare(
+        objective,
+        checks,
+        charter,
+        delivery,
+        Evidence {
+            preview: true,
+            stale: false,
+            accepted: false,
+            leaves: &[],
+        },
+    )
+}
+
+pub(super) fn for_ticket(state: &super::Portfolio, ticket: &Ticket) -> Vec<Row> {
+    let receipt = ticket
+        .receipt
+        .as_ref()
+        .filter(|r| r.run_id.as_ref().is_some_and(|s| !s.is_empty()));
+    let progress = receipt.and_then(|r| r.progress.as_ref());
+    let leaves = progress
+        .filter(|p| p.check_results.len() == ticket.acceptance_criteria.len())
+        .map_or(&[][..], |p| p.check_results.as_slice());
+    let accepted = ticket.state == State::Accepted
+        && !ticket.site_check.is_some_and(|site| site.inconclusive())
+        && super::dependencies::exact_revision(ticket).is_some()
+        && receipt.is_some_and(|r| r.lifecycle == "accepted")
+        && progress.is_some_and(|p| p.checks == Some(AcceptanceStatus::Passed));
+    compare(
+        &ticket.objective,
+        &ticket.acceptance_criteria,
+        state
+            .charters
+            .get(&ticket.project)
+            .filter(|c| Some(&c.stamp) == ticket.charter.as_ref()),
+        ticket.delivery.as_ref(),
+        Evidence {
+            preview: ticket.state.active(),
+            stale: ticket.outdated || ticket.site_check.is_some_and(|site| site.observed_change()),
+            accepted,
+            leaves,
+        },
+    )
+}
+
+/// Give PM a count only. This is never an input to grading or routing.
+pub(super) fn outstanding(state: &super::Portfolio, ticket: &Ticket) -> usize {
+    for_ticket(state, ticket)
+        .iter()
+        .filter(|r| r.status != Status::Verified)
+        .count()
+}
+
+#[cfg(test)]
+mod tests;

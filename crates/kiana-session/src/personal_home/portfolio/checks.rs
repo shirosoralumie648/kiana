@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CheckResult {
-    family: AcceptanceFamily,
-    status: AcceptanceStatus,
+    pub(super) family: AcceptanceFamily,
+    pub(super) status: AcceptanceStatus,
 }
 
 impl CheckResult {

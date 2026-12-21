@@ -53,6 +53,24 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
   function field(label,value) {
     body.append(node('h3',label),node('p',value));
   }
+  function coverage(rows,checks,receipt,project) {
+    if (!rows?.length) return;
+    body.append(node('h3','要求与检查' + (project ? ' · ' + project : '')));
+    for (const row of rows) {
+      const details = document.createElement('details');
+      const ref = row.checkNumber;
+      details.append(node('summary',row.label + ' · ' + row.requirement),node('p',row.reason));
+      if (ref) details.append(node('p','验收 ' + ref + '　' + checks[ref-1]));
+      if (receipt?.runId && ref) {
+        const p = receipt.progress;
+        const result = p?.checkResults?.[ref-1];
+        details.append(node('p','本次 Run　' + receipt.runId + '\nWork 修订　' + (p?.revision ?? '缺失') +
+          '\n工作区版本　' + (p?.workspaceRevision || '未记录') +
+          '\n检查结果　' + (result ? result.family + ' · ' + result.status : '未收到')));
+      }
+      body.append(details);
+    }
+  }
   async function post(fields,success) {
     if (busy || !current().view) return;
     const start = current().connection;
@@ -126,6 +144,8 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       field('目标',card.objective);
       if (card.delivery) field('交付范围',deliveryText(card));
       field('验收条件',card.checks.map((v,i) => (i+1) + '. ' + v).join('\n'));
+      coverage(card.coverage,card.checks);
+      (card.parallelCoverage || []).forEach((rows,i) => coverage(rows,card.parallel[i].checks,null,card.parallel[i].project));
       field('前置工单',card.after.join('\n') || '无');
       if (card.parallel) field('本次仅入队','逐项授权后才可接单。批量执行还要检查目录和工作树。');
       else if (deferred) field('本次仅入队','前置通过后，请在进行中再次确认。');
@@ -195,6 +215,7 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     field('工单',row.id);
     if (row.activity?.parent) field('关联原工单',row.activity.parent);
     field('验收要求',row.checks.join('\n'));
+    coverage(row.coverage,row.checks,row.receipt);
     const events = [stamp(row.createdAtMs) + '  已入队'];
     if (row.activity?.startedAtMs) events.push(stamp(row.activity.startedAtMs) + '  项目已接单');
     for (const r of row.activity?.reports || []) events.push(stamp(r.atMs) + '  ' + labels[r.state]);

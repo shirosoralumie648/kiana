@@ -30,7 +30,7 @@ use crate::subagent::result::ReceiptStatus;
 
 mod criterion;
 use criterion::evaluate_leaf;
-pub(crate) use criterion::portable_criterion;
+pub(crate) use criterion::{criterion_target, portable_criterion};
 mod execution_record;
 mod json;
 pub use execution_record::ExecutionRecord;

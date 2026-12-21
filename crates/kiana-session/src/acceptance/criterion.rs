@@ -45,6 +45,26 @@ fn parse(criterion: &str) -> Check<'_> {
     Check::Invalid(Undecidable, "no deterministic check for this criterion")
 }
 
+/// Describe a frozen check using exactly the evaluator's grammar without
+/// opening its target. Review surfaces must not run code or read the checkout.
+pub(crate) fn criterion_target(criterion: &str) -> Option<(AcceptanceFamily, &str, Option<&str>)> {
+    if !portable_criterion(criterion) {
+        return None;
+    }
+    match parse(criterion.trim()) {
+        Check::File(path, mode, family) => Some((
+            family,
+            path,
+            match mode {
+                FileMode::Json(Some(value)) | FileMode::CsvColumns(value) => Some(value),
+                _ => None,
+            },
+        )),
+        Check::Tests(command) => Some((AcceptanceFamily::TestsPassed, command, None)),
+        Check::Invalid(..) => None,
+    }
+}
+
 /// A reusable team contract cannot depend on a machine-specific absolute path.
 pub(crate) fn portable_criterion(criterion: &str) -> bool {
     if criterion.contains(['\n', '\r', '\0']) {

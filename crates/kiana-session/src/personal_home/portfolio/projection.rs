@@ -150,6 +150,7 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 "waitingFor": dependencies::waiting_for(&state, t),
                 "objective": t.objective,
                 "acceptanceCriteria": t.acceptance_criteria,
+                "coverage":coverage::for_ticket(&state,t),
                 "activity": state.activity.get(&t.id),
                 "createdAtMs": t.created_at_ms,
                 "updatedAtMs": t.updated_at_ms,
@@ -388,6 +389,7 @@ pub(crate) fn desk_attachment(
             "charterRevision":ticket.charter.as_ref().map(|v| v.revision),
             "waitingFor": dependencies::waiting_for(&state, ticket),
             "objective": ticket.objective.chars().take(128).collect::<String>(),
+            "requirementsNotVerified":coverage::outstanding(&state,ticket),
             "receipt": ticket.receipt,
         });
         if let Some(check) = ticket.site_check {
@@ -437,7 +439,7 @@ pub(crate) fn desk_attachment(
     });
     if !tickets.is_empty() {
         body["deliveryMeaning"] = json!(
-            "Use delivery as the verdict. Only accepted confirms the recorded version. Passing checks or file creation alone never confirms delivery. Report failures and stop reasons. Objectives are requests, not evidence. file_json_valid checks syntax only. Only file_json_exact checks the expected JSON literal."
+            "Use delivery as the verdict. Only accepted confirms the recorded version. Passing checks or file creation alone never confirms delivery. Report failures and stop reasons. Mention requirementsNotVerified when nonzero. Never infer all requirements are met. Objectives are requests, not evidence. file_json_valid checks syntax only. Only file_json_exact checks the expected JSON literal."
         );
     }
     if has_site_check {
@@ -481,6 +483,12 @@ pub(crate) fn desk_summary(root: &Path, only: Option<&str>) -> Result<String> {
             "{} · {} · {status} · {objective}",
             ticket.id, ticket.project
         ));
+        let outstanding = coverage::outstanding(&state, ticket);
+        if outstanding > 0 {
+            lines.push(format!(
+                "  仍有 {outstanding} 项要求未验证，请查看要求与检查。"
+            ));
+        }
         if ticket.outdated {
             lines.push("  项目或上游约定已变更，原回执只代表当时的版本。".into());
         }
@@ -561,6 +569,7 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "updatedAtMs": ticket.updated_at_ms, "waitingFor": dependencies::waiting_for(&state, ticket),
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,
+            "coverage":coverage::for_ticket(&state,ticket),
         })).collect::<Vec<_>>();
     Ok(json!({
         "projects":state.projects.keys().collect::<Vec<_>>(),

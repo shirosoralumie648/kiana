@@ -19,6 +19,14 @@ pub struct SiteCheck {
 }
 
 impl SiteCheck {
+    pub(super) fn observed_change(&self) -> bool {
+        self.status == Match::Changed
+    }
+
+    pub(super) fn inconclusive(&self) -> bool {
+        self.status == Match::Unknown
+    }
+
     pub(super) fn valid(&self, t: &Ticket) -> bool {
         t.state == State::Accepted
             && self.observed_at_ms > 0

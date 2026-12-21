@@ -1,7 +1,7 @@
 //! User-supplied text is always wrapped through the terminal sanitizer.
 //! Headings and action labels are drawn by the terminal, never by a model.
 use super::*;
-use crate::app::work_tui::dispatch::{Review, strings};
+use crate::app::work_tui::dispatch::{Review, coverage_text, strings};
 use kiana_session::personal_home::progress::time;
 
 pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec<String> {
@@ -99,6 +99,9 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         .collect::<Vec<_>>()
         .join("\n");
     section("验收条件", &checks, false);
+    if card["coverage"].is_array() {
+        section("要求与检查", &coverage_text(card), false);
+    }
     section("前置工单", &strings(&card["after"]), false);
     if card["parallel"].is_array() {
         section(

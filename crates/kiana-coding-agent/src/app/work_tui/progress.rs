@@ -198,6 +198,10 @@ pub(super) fn ticket_text(t: &Value, log: bool) -> String {
             value(&check["status"])
         ));
     }
+    if t["coverage"].is_array() {
+        rows.push("要求与检查".to_string());
+        rows.push(dispatch::coverage_text(t));
+    }
     if let Some(usage) = desk::usage(t) {
         rows.push(format!("已用  {usage} token"));
     }

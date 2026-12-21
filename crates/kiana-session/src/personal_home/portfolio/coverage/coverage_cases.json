@@ -1,0 +1,268 @@
+[
+  {
+    "objective": "生成 manifest.json 文件。",
+    "criteria": [
+      "file:manifest.json exists"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "verified"
+    ]
+  },
+  {
+    "objective": "manifest.json 必须是合法 JSON。",
+    "criteria": [
+      "file:manifest.json json-valid"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "verified"
+    ]
+  },
+  {
+    "objective": "生成 manifest.json 文件。manifest.json 中 ready 必须为 true。",
+    "criteria": [
+      "file:manifest.json exists",
+      "file:manifest.json json-valid"
+    ],
+    "results": [
+      "passed",
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "verified",
+      "uncovered"
+    ]
+  },
+  {
+    "objective": "manifest.json 中 ready 必须为 true。",
+    "criteria": [
+      "file:manifest.json json-exact:{\"ready\":true}"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "verified"
+    ]
+  },
+  {
+    "objective": "manifest.json 中 ready 必须为 true。",
+    "criteria": [
+      "file:manifest.json json-exact:{\"ready\":true}"
+    ],
+    "results": [
+      "failed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "failed"
+    ]
+  },
+  {
+    "objective": "生成 manifest.json 文件。",
+    "criteria": [
+      "file:manifest.json exists"
+    ],
+    "results": [
+      "failed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "failed"
+    ]
+  },
+  {
+    "objective": "manifest.json 必须是合法 JSON。",
+    "criteria": [
+      "file:manifest.json json-valid"
+    ],
+    "results": [
+      "unverified"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "unavailable"
+    ]
+  },
+  {
+    "objective": "生成 manifest.json 文件。",
+    "criteria": [
+      "file:manifest.json exists"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": true,
+    "confirmed": true,
+    "expected": [
+      "stale"
+    ]
+  },
+  {
+    "objective": "生成 manifest.json 文件。",
+    "criteria": [
+      "file:other.json exists"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "uncovered"
+    ]
+  },
+  {
+    "objective": "manifest.json 中 ready 必须为 true。",
+    "criteria": [
+      "file:manifest.json json-exact:{\"ready\":false}"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "uncovered"
+    ]
+  },
+  {
+    "objective": "修改前复现 pytest -q 的失败。修改后运行 pytest -q 并通过。",
+    "criteria": [
+      "tests_passed:pytest -q"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "uncovered",
+      "verified"
+    ]
+  },
+  {
+    "objective": "生成 manifest.json 文件。manifest.json 的 ready 必须为 true。",
+    "criteria": [
+      "file:manifest.json exists"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": false,
+    "expected": [
+      "pending",
+      "uncovered"
+    ]
+  },
+  {
+    "objective": "manifest.json 必须是合法 JSON。manifest.json 的 ready 必须为 true。",
+    "criteria": [
+      "file:manifest.json json-valid",
+      "file:manifest.json json-exact:{\"ready\":true}"
+    ],
+    "results": [
+      "passed",
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "verified",
+      "verified"
+    ]
+  },
+  {
+    "objective": "manifest.json 必须是合法 JSON。manifest.json 的 ready 必须为 true。",
+    "criteria": [
+      "file:manifest.json json-valid",
+      "file:manifest.json json-exact:{\"ready\":true}"
+    ],
+    "results": [
+      "passed",
+      "failed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "unavailable",
+      "failed"
+    ]
+  },
+  {
+    "objective": "生成 report.csv 文件。report.csv 必须包含 id 和 name 两列。",
+    "criteria": [
+      "file:report.csv exists",
+      "file:report.csv csv-columns:[\"id\",\"name\"]"
+    ],
+    "results": [
+      "passed",
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "verified",
+      "verified"
+    ]
+  },
+  {
+    "objective": "生成 manifest.json 文件。",
+    "criteria": [
+      "file_written:manifest.json"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "verified"
+    ]
+  },
+  {
+    "objective": "不要生成 secret.txt 文件。",
+    "criteria": [
+      "file:secret.txt exists"
+    ],
+    "results": [
+      "failed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "uncovered"
+    ]
+  },
+  {
+    "objective": "确保生产环境安全。",
+    "criteria": [
+      "tests_passed:pytest -q"
+    ],
+    "results": [
+      "passed"
+    ],
+    "stale": false,
+    "confirmed": true,
+    "expected": [
+      "uncovered"
+    ]
+  }
+]
