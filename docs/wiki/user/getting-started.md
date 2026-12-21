@@ -193,6 +193,8 @@ cargo build --locked --release -p kiana-coding-agent -p kiana-host
 
 在项目目录运行 `kiana --app agent` 进入编程会话。在任意目录运行 `kiana work` 进入个人工作台。首次使用可以按 `Ctrl+P` 查找命令。详见[在终端中使用 Kiana](interactive-mode.md)。
 
+若启动时询问是否信任项目，可先查看项目指令、设置和 MCP 命令的预览；选「查看详情」分页阅读较长内容。预览只覆盖部分项目文件，可能隐藏疑似凭据，也不能代替对项目全部内容和合并配置的检查。「更多…」默认选中返回；信任父文件夹会影响其中的子文件夹。
+
 无需先配置模型就可以试用[浏览器工作台](personal-desk-web.md#选择对话模型)。用 `kiana work --web` 查看项目进展。要先整理个人待办和记忆，可在自己的电脑上使用 `kiana work --web --personal-settings`，持有本次完整链接的人也有读写权限。
 
 新机器上若 `kiana --list-models` 显示 `No models available.`，先按[下一节](#3-模型认证与凭据)登录或[配置本地模型](models-and-providers.md)。再运行 `kiana --list-models` 查看可用名称，进入会话后用 `/model` 选择。

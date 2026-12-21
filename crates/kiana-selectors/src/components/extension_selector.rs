@@ -130,6 +130,18 @@ impl ExtensionSelectorComponent {
         on_cancel: impl FnMut() + 'static,
         opts: ExtensionSelectorOptions,
     ) -> Self {
+        Self::new_with_footer(title, options, on_select, on_cancel, opts, None)
+    }
+
+    /// Create a selector with an optional localized footer.
+    pub fn new_with_footer(
+        title: &str,
+        options: Vec<String>,
+        on_select: impl FnMut(&str) + 'static,
+        on_cancel: impl FnMut() + 'static,
+        opts: ExtensionSelectorOptions,
+        footer: Option<String>,
+    ) -> Self {
         let base_title = title.to_string();
         let on_cancel: Rc<RefCell<Box<dyn FnMut()>>> = Rc::new(RefCell::new(Box::new(on_cancel)));
 
@@ -183,11 +195,13 @@ impl ExtensionSelectorComponent {
         container.add_child(Box::new(ListProxy(Rc::clone(&list_container))));
         container.add_child(Box::new(Spacer::new()));
         container.add_child(Box::new(Text::with_padding(
-            raw_key_hint("↑↓", "navigate")
-                + "  "
-                + &key_hint("tui.select.confirm", "select")
-                + "  "
-                + &key_hint("tui.select.cancel", "cancel"),
+            footer.unwrap_or_else(|| {
+                raw_key_hint("↑↓", "navigate")
+                    + "  "
+                    + &key_hint("tui.select.confirm", "select")
+                    + "  "
+                    + &key_hint("tui.select.cancel", "cancel")
+            }),
             1,
             0,
         )));

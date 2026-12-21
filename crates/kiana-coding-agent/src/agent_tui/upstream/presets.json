@@ -1,0 +1,70 @@
+[
+  {
+    "name": "OpenAI",
+    "url": "https://api.openai.com/v1",
+    "api": "openai-responses",
+    "id": "OpenAI"
+  },
+  {
+    "name": "Anthropic",
+    "url": "https://api.anthropic.com",
+    "api": "anthropic-messages",
+    "id": "Anthropic"
+  },
+  {
+    "name": "Google Gemini",
+    "url": "https://generativelanguage.googleapis.com/v1beta",
+    "api": "google-generative-ai",
+    "id": "Gemini"
+  },
+  {
+    "name": "DeepSeek",
+    "url": "https://api.deepseek.com",
+    "api": "openai-completions",
+    "id": "DeepSeek"
+  },
+  {
+    "name": "通义千问",
+    "url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "api": "openai-completions",
+    "id": "Qwen"
+  },
+  {
+    "name": "智谱 GLM",
+    "url": "https://open.bigmodel.cn/api/paas/v4",
+    "api": "openai-completions",
+    "id": "GLM"
+  },
+  {
+    "name": "Kimi",
+    "url": "https://api.moonshot.cn/v1",
+    "api": "openai-completions",
+    "id": "Kimi"
+  },
+  {
+    "name": "OpenRouter",
+    "url": "https://openrouter.ai/api/v1",
+    "api": "openai-completions",
+    "id": "OpenRouter"
+  },
+  {
+    "name": "本机 Ollama",
+    "url": "http://127.0.0.1:11434/v1",
+    "api": "openai-completions",
+    "local": true,
+    "id": "Ollama"
+  },
+  {
+    "name": "本机 LM Studio",
+    "url": "http://127.0.0.1:1234/v1",
+    "api": "openai-completions",
+    "local": true,
+    "id": "LMStudio"
+  },
+  {
+    "name": "自定义",
+    "url": "",
+    "api": "openai-completions",
+    "id": ""
+  }
+]

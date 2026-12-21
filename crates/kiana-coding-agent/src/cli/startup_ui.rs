@@ -847,23 +847,29 @@ pub async fn show_startup_selector<T>(
 where
     T: 'static,
 {
-    // 这里可能 panic（主题加载/注册失败），后续的清理逻辑只覆盖创建成功的路径。
+    show_startup_selector_with_footer(settings_manager, title, options, None).await
+}
+
+pub(crate) async fn show_startup_selector_with_footer<T>(
+    settings_manager: &SettingsManager,
+    title: &str,
+    options: Vec<StartupSelectorOption<T>>,
+    footer: Option<&str>,
+) -> Option<T>
+where
+    T: 'static,
+{
     let ui = Rc::new(RefCell::new(create_startup_tui(settings_manager).await));
-    // 通道装 `Option<T>`：`Some` = 选中，`None` = 取消。Sender 再包一层 `Option` 并在
-    // 回调里 `take()`，保证重复的提交/取消只有第一次生效。
     let (sender, mut receiver) = tokio::sync::oneshot::channel::<Option<T>>();
     let settled: Rc<RefCell<Option<tokio::sync::oneshot::Sender<Option<T>>>>> =
         Rc::new(RefCell::new(Some(sender)));
-    // `value` 可能不实现 `Clone`，所以留在共享的 Vec 里，选中时按标签定位后 `remove`。
     let options: Rc<RefCell<Vec<StartupSelectorOption<T>>>> = Rc::new(RefCell::new(options));
-    // 组件只接受字符串列表；标签在这里复制一份，之后不再随 options 变化。
     let labels: Vec<String> = options.borrow().iter().map(|o| o.label.clone()).collect();
 
     let select_settled = Rc::clone(&settled);
     let select_options = Rc::clone(&options);
     let on_select = move |label: &str| {
         let mut guard = select_settled.borrow_mut();
-        // 已经 settle 过就忽略（等价 promise 只能 resolve 一次）。
         let Some(sender) = guard.take() else {
             return;
         };
@@ -885,12 +891,13 @@ where
         }
     };
 
-    let selector = ExtensionSelectorComponent::new(
+    let selector = ExtensionSelectorComponent::new_with_footer(
         title,
         labels,
         on_select,
         on_cancel,
         ExtensionSelectorOptions::default(),
+        footer.map(str::to_owned),
     );
     {
         // 挂载树里只有选择器一个子项，焦点固定指向索引 0。

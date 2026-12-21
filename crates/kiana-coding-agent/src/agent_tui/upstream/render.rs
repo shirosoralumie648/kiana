@@ -54,6 +54,15 @@ impl Wizard {
     }
     fn layout(&self) -> (String, Vec<Choice>, &'static str) {
         match self.page {
+            Page::Presets => (
+                "添加上游 · 选择服务".into(),
+                presets()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| Choice::new(i.to_string(), &p.name, &p.url))
+                    .collect(),
+                "↑↓ 选择   Enter 继续   直接输入自定义名称   Esc 返回",
+            ),
             Page::Connect => (
                 if self.previous.is_some() {
                     format!("编辑上游  ·  {}", self.name.text)
@@ -86,8 +95,12 @@ impl Wizard {
             ),
             Page::Confirm => (
                 format!("上下文长度未知  ·  {}", self.models[self.row].id()),
-                vec![],
-                "Enter 填写长度   Y 确认预算并保存   Esc 返回",
+                ["32K", "128K（推荐）", "200K", "1M", "自己填"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| Choice::new(i.to_string(), *label, ""))
+                    .collect(),
+                "↑↓ 选择   Enter 确认并保存   Y 使用所选预算   Esc 返回",
             ),
             Page::Delete => (
                 format!("删除渠道  ·  {}", self.name.text),
@@ -102,6 +115,7 @@ impl Wizard {
             return "正在请求模型列表…  Esc 取消".into();
         }
         match self.page {
+            Page::Presets => "选择常见服务或直接输入自定义渠道名称。",
             Page::Connect => match self.focus {
                 0 => "仅保存到个人目录 models.d/，名称不能重复。",
                 1 => "填写 API 根地址，例如 http://127.0.0.1:8080/v1",
@@ -113,7 +127,7 @@ impl Wizard {
             Page::Detail if self.focus == 6 => "每百万 token 美元价，依次填输入,输出,缓存读,缓存写",
             Page::Detail if self.focus == 4 => "以逗号分隔 off,minimal,low,medium,high,xhigh,max",
             Page::Detail => "字段来源  ·  上游返回 / 参考值 / 你改的 / 未知",
-            Page::Confirm => "所选模型中有长度未知的项。按 Y 将这些项的上下文预算明确设为 8192。",
+            Page::Confirm => "所选模型中有长度未知的项。之后可在 /model info 里改。",
             Page::Delete => "确认移除本机渠道文件与关联的已保存密钥？",
             Page::Models => "仅保存勾选项。第一个勾选的模型会在当前会话启用。",
         }
@@ -152,6 +166,11 @@ impl Wizard {
             if self.job.is_none() && self.editing.is_none() && !items.is_empty() {
                 hits.row(2, lines.len(), width, Target::Upstream(start + i));
             }
+            let line = if self.page == Page::Connect && self.no_key && start + i == 4 {
+                t.ink(Hint, "   密钥  无需填写")
+            } else {
+                line
+            };
             lines.push(format!("  {line}"));
         }
         if let Some(editor) = editor {
@@ -194,6 +213,7 @@ impl Ui {
         w.focus = index;
         let key = match (w.page, index) {
             (Page::Connect, 0 | 1 | 4) => return,
+            (Page::Presets, _) => "\r",
             (Page::Connect, 2 | 3) => "right",
             (Page::Models, _) => " ",
             _ => "\r",

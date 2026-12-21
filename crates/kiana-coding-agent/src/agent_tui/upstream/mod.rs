@@ -12,8 +12,28 @@ use fields::{APIS, Row};
 
 pub(super) const ADD: &str = "@add-upstream";
 
+#[derive(serde::Deserialize)]
+struct Preset {
+    name: String,
+    id: String,
+    url: String,
+    api: String,
+    #[serde(default)]
+    local: bool,
+}
+
+fn presets() -> &'static [Preset] {
+    static DATA: std::sync::LazyLock<Vec<Preset>> = std::sync::LazyLock::new(|| {
+        let json =
+            kiana_json::parse_native(include_str!("presets.json")).expect("valid preset JSON");
+        serde_json::from_value(json).expect("typed upstream presets")
+    });
+    &DATA
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Page {
+    Presets,
     Connect,
     Models,
     Detail,
@@ -62,7 +82,7 @@ impl Wizard {
             original: json!({}),
             previous: None,
             checked: None,
-            page: Page::Connect,
+            page: Page::Presets,
             focus: 0,
             row: 0,
             name: Editor::default(),
@@ -92,6 +112,8 @@ impl Wizard {
     }
     fn move_by(&mut self, forward: bool) {
         let count = match self.page {
+            Page::Presets => presets().len(),
+            Page::Confirm => 5,
             Page::Connect => {
                 if self.previous.is_some() {
                     8
@@ -103,12 +125,21 @@ impl Wizard {
             Page::Detail => 7,
             _ => return,
         };
+        let mut next = self.focus;
         loop {
-            self.focus = menu::cycle(self.focus, count, forward);
+            let candidate = if forward {
+                next.saturating_add(1).min(count.saturating_sub(1))
+            } else {
+                next.saturating_sub(1)
+            };
+            if candidate == next {
+                break;
+            }
+            next = candidate;
             if self.page != Page::Connect
-                || !((self.focus == 4 && self.no_key)
-                    || (self.focus == 0 && self.previous.is_some()))
+                || !((next == 4 && self.no_key) || (next == 0 && self.previous.is_some()))
             {
+                self.focus = next;
                 break;
             }
         }
@@ -228,6 +259,8 @@ impl Wizard {
             return false;
         }
         match self.page {
+            Page::Presets => return true,
+            Page::Connect if self.previous.is_none() => self.go(Page::Presets, 0),
             Page::Connect => return true,
             Page::Models | Page::Delete => self.go(Page::Connect, 5),
             Page::Detail | Page::Confirm => self.go(Page::Models, self.row),
@@ -249,6 +282,34 @@ impl Wizard {
             return Ok(false);
         }
         match self.page {
+            Page::Presets if is("enter") => {
+                let preset = &presets()[self.focus];
+                let custom = preset.id.is_empty();
+                self.name = Editor::new(&preset.id);
+                self.url = Editor::new(&preset.url);
+                self.protocol.clone_from(&preset.api);
+                self.no_key = preset.local;
+                self.secret = Default::default();
+                self.checked = None;
+                self.go(
+                    Page::Connect,
+                    if custom {
+                        0
+                    } else if self.no_key {
+                        5
+                    } else {
+                        4
+                    },
+                );
+                if self.no_key {
+                    self.probe(ui).await?;
+                }
+            }
+            Page::Presets if !key.chars().all(char::is_control) => {
+                self.go(Page::Connect, 0);
+                self.connect(ui, key).await?;
+            }
+            Page::Presets => {}
             Page::Connect => self.connect(ui, key).await?,
             Page::Models if is("ctrl+s") => {
                 if !self.models.iter().any(|m| m.selected) {
@@ -260,7 +321,7 @@ impl Wizard {
                     .position(|m| m.selected && m.needs_context())
                 {
                     self.row = i;
-                    self.go(Page::Confirm, 0);
+                    self.go(Page::Confirm, 1);
                 } else {
                     self.persist(ui, false).await?;
                     return Ok(true);
@@ -278,26 +339,28 @@ impl Wizard {
                 }
             }
             Page::Detail => self.edit(key)?,
-            Page::Confirm if key.eq_ignore_ascii_case("y") => {
-                for m in self
-                    .models
-                    .iter_mut()
-                    .filter(|m| m.selected && m.needs_context())
-                {
-                    m.edit(1, "8192")?;
+            Page::Confirm if key.eq_ignore_ascii_case("y") || is("enter") => {
+                if self.focus == 4 && is("enter") {
+                    self.go(Page::Detail, 1);
+                    self.editing = Some(Editor::default());
+                } else {
+                    let amount = ["32768", "131072", "200000", "1000000", "131072"][self.focus];
+                    for m in self
+                        .models
+                        .iter_mut()
+                        .filter(|m| m.selected && m.needs_context())
+                    {
+                        m.edit(1, amount)?;
+                    }
+                    self.persist(ui, false).await?;
+                    return Ok(true);
                 }
-                self.persist(ui, false).await?;
-                return Ok(true);
-            }
-            Page::Confirm if is("enter") => {
-                self.go(Page::Detail, 1);
-                self.editing = Some(Editor::default());
             }
             Page::Delete if key.eq_ignore_ascii_case("y") => {
                 self.persist(ui, true).await?;
                 return Ok(true);
             }
-            Page::Delete | Page::Confirm => return Ok(self.back()),
+            Page::Delete => return Ok(self.back()),
             _ => {}
         }
         Ok(false)

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Drive the real terminal, list endpoints, credential store and all four adapters."""
 import json
+import threading
+from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import test_agent_tui as agent
@@ -64,6 +66,7 @@ class Onboarding(agent.Terminal):
     def launch_agent(self):
         self.cli[1] = "--no-mcp"
         self.env["KIANA_SKIP_VERSION_CHECK"] = "1"
+        self.env["FORCE_COLOR"] = "3"
         self.env.pop("KIANA_OFFLINE",None)
         self.server.RequestHandlerClass = Upstream
         self.server.gets, self.server.posts, self.server.auth = [], [], []
@@ -140,7 +143,7 @@ class Onboarding(agent.Terminal):
         self.connect()
         self.key(SAVE,"上下文长度未知")
         self.assertFalse(self.file.exists())
-        self.key("\r","编辑模型")
+        self.key(DOWN*3+"\r","编辑模型")
         self.send("75000","75000")
         self.key(UP+RIGHT,"openai-responses")
         self.key(ESC,"选择模型")
@@ -150,15 +153,74 @@ class Onboarding(agent.Terminal):
         self.send("/model info","75")
         self.chat("RESPONSES-OK","/v1/responses","authorization")
 
+    def test_ollama_preset_probes_isolated_loopback_without_key(self):
+        try:
+            local = ThreadingHTTPServer(("127.0.0.1", 11434), Upstream)
+        except OSError as error:
+            self.skipTest(f"port 11434 is unavailable; refusing to contact any existing service: {error}")
+        local.gets, local.posts, local.auth = [], [], []
+        local.status, local.known = 200, True
+        thread = threading.Thread(target=local.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(local.server_close)
+        self.addCleanup(local.shutdown)
+        view = self.key(DOWN*8+"\r", "Ctrl+S 保存")
+        self.assertIn("echo", view)
+        self.assertTrue(local.gets, "selecting the preset did not probe the isolated server")
+        for path, headers in local.gets:
+            self.assertEqual(path, "/v1/models")
+            self.assertNotIn("authorization", {k.lower() for k in headers})
+            self.assertNotIn("x-api-key", {k.lower() for k in headers})
+        self.assertFalse(self.server.gets)
+        self.assertNotIn(KEY.encode(), self.output)
+        self.key(SAVE, "已保存渠道 Ollama")
+        provider = json.loads((self.agent/"models.d"/"Ollama.json").read_text())["providers"]["Ollama"]
+        self.assertEqual(provider["baseUrl"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(provider["auth"]["kind"], "none")
+        self.assertEqual([m["id"] for m in provider["models"]], ["echo"])
+        self.quit()
+
+    def test_custom_preset_form_clamps_and_disables_key_row(self):
+        view = self.key(DOWN*10+"\r", "渠道名称")
+        self.assertRegex(view, r"›\s+渠道名称")
+        view = self.key(UP+"boundary-name", "boundary-name")
+        self.assertRegex(view, r"›\s+渠道名称")
+        self.key("\x15", "渠道名称")
+        view = self.key(DOWN*3+RIGHT, "无需填写")
+        self.assertRegex(view, r"›\s+认证")
+        # Hint is the disabled row's color; this asserts actual rendered ANSI,
+        # not merely that its explanatory text remains visible.
+        self.assertIn("\x1b[38;2;153;173;191m   密钥  无需填写".encode(), self.output)
+        view = self.key(DOWN, "测试连接并获取模型")
+        self.assertRegex(view, r"›\s+测试连接并获取模型")
+        # A clamped key may not repaint. Follow it with Up: if Down wrapped,
+        # the resulting focus would be the first row instead of authentication.
+        view = self.key(DOWN+UP, "无需填写")
+        self.assertRegex(view, r"›\s+认证")
+        self.assertFalse(self.server.gets)
+        self.key(ESC, "选择服务")
+        self.key(ESC, "描述任务")
+        self.quit()
+
+    def test_preset_deepseek_and_back(self):
+        self.key(DOWN*3+"\r", "粘贴密钥")
+        self.assertIn("api.deepseek.com".encode(), self.output)
+        self.assertFalse(self.server.gets)
+        self.key(ESC, "选择服务")
+        self.key(ESC, "描述任务")
+        self.assertFalse(self.file.exists())
+        self.quit()
+
     def test_explicit_budget(self):
         self.server.known=False
         self.connect(secret=None)
         self.key(SAVE,"上下文长度未知")
         self.key(ESC,"选择模型")
         self.assertFalse(self.file.exists())
-        self.key(SAVE,"上下文长度未知")
+        view = self.key(SAVE,"上下文长度未知")
+        self.assertRegex(view, r"›\s+128K")
         self.key("y","已保存渠道 local")
-        self.assertEqual(json.loads(self.file.read_text())["providers"]["local"]["models"][0]["contextWindow"],8192)
+        self.assertEqual(json.loads(self.file.read_text())["providers"]["local"]["models"][0]["contextWindow"],131072)
         self.quit()
 
     def test_probe_failures_are_private_and_recoverable(self):
@@ -182,8 +244,9 @@ class Onboarding(agent.Terminal):
         data["providers"]["local"]["models"][0]["contextWindow"] = 73500
         self.file.write_text(json.dumps(data))
         self.send("/model", "添加上游")
-        self.key(UP+"\r", "管理已有渠道")
-        self.key(UP+"\r", "编辑上游")
+        self.key(UP+"\r", "添加上游")
+        self.key(DOWN*10+"\r", "管理已有渠道")
+        self.key(DOWN*6+"\r", "编辑上游")
         self.key(DOWN*5+"\r", "73500")
         self.key("\r", "编辑模型")
         self.key(DOWN*2+"\r", "Enter 确认")
@@ -202,9 +265,10 @@ class Onboarding(agent.Terminal):
         self.assertIsNone(model["thinkingLevelMap"]["medium"])
         self.assertIn("image",model["input"])
         self.assertEqual(model["cost"]["output"],2.5)
-        self.send("/model add","管理已有渠道")
-        self.key(UP+"\r","编辑上游")
-        self.key(UP+"\r","确认移除")
+        self.send("/model add","选择服务")
+        self.key(DOWN*10+"\r","管理已有渠道")
+        self.key(DOWN*6+"\r","编辑上游")
+        self.key(DOWN*6+"\r","确认移除")
         self.key("y","尚无可用模型")
         self.assertFalse(self.file.exists())
         auth = self.agent/"auth.json"
@@ -215,8 +279,9 @@ class Onboarding(agent.Terminal):
     def test_concurrent_config_change_is_not_overwritten(self):
         self.connect(secret=None)
         self.save()
-        self.send("/model add", "管理已有渠道")
-        self.key(UP+"\r","编辑上游")
+        self.send("/model add", "选择服务")
+        self.key(DOWN*10+"\r","管理已有渠道")
+        self.key(DOWN*6+"\r","编辑上游")
         self.key(DOWN*4+"\r","选择模型")
         manual=self.file.read_text().replace("46080","88888")
         self.file.write_text(manual)
