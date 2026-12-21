@@ -1,6 +1,6 @@
-//! A group occupies one stable transcript row reserved for each user turn.
-//! Pending, declined and failed tools keep their own rows. In-flight updates
-//! only change membership when the final result has been received.
+//! A hidden slot before each tool lets a pending or failed call split a run
+//! without changing any transcript ID. Only successful results can fold.
+//! Rebuild the affected turn when parallel tools finish out of order.
 use super::*;
 use std::collections::HashMap;
 
@@ -11,6 +11,14 @@ pub(super) struct Group {
     commands: usize,
     writes: usize,
     others: usize,
+}
+
+pub(super) fn is_lookup(item: &Value) -> bool {
+    item["type"] == "dynamicToolCall"
+        && matches!(
+            text(&item["tool"]),
+            "read" | "read_file" | "grep" | "find" | "ls" | "search" | "web_search"
+        )
 }
 
 impl Group {
@@ -49,20 +57,33 @@ impl Group {
 pub(super) struct Groups {
     pub(super) current: Option<usize>,
     membership: HashMap<usize, usize>,
+    turns: Vec<usize>,
 }
 
 impl Feed {
-    pub(super) fn start_tool(&mut self, item: &Value) {
-        if self.work {
-            self.rows.push(Entry::Tool(item.clone()));
+    pub(in crate::agent_tui) fn set_tools(&mut self, display: ToolDisplay) {
+        if self.display == display {
             return;
         }
-        let parent = *self.groups.current.get_or_insert_with(|| {
-            let id = self.rows.len();
+        self.display = display;
+        self.expanded = display == ToolDisplay::Detailed;
+        self.overrides.clear();
+        for index in 0..self.groups.turns.len() {
+            self.regroup(index);
+        }
+        if self.focus.is_some_and(|id| !self.visible(id)) {
+            self.focus = None;
+        }
+    }
+
+    pub(super) fn start_tool(&mut self, item: &Value) {
+        if !self.work {
+            if self.groups.current.is_none() {
+                self.groups.current = Some(self.rows.len());
+                self.groups.turns.push(self.rows.len());
+            }
             self.rows.push(Entry::Group(Group::default()));
-            id
-        });
-        self.groups.membership.insert(self.rows.len(), parent);
+        }
         self.rows.push(Entry::Tool(item.clone()));
     }
 
@@ -70,29 +91,61 @@ impl Feed {
         let Some(id) = self.tool_id(&item["id"]) else {
             return;
         };
-        let completed = item["status"] == "completed";
-        let was_completed =
-            matches!(&self.rows[id], Entry::Tool(previous) if previous["status"] == "completed");
         self.rows[id] = Entry::Tool(item.clone());
-        if completed
-            && !was_completed
-            && let Some(&group) = self.groups.membership.get(&id)
-            && let Some(Entry::Group(batch)) = self.rows.get_mut(group)
+        if !self.work
+            && let Some(index) = self
+                .groups
+                .turns
+                .partition_point(|start| *start < id)
+                .checked_sub(1)
         {
-            batch.push(item);
-            // Don't fold away a tool someone is inspecting while new
-            // operations finish in the background.
-            if self
-                .focus
-                .is_some_and(|row| self.groups.membership.get(&row) == Some(&group))
-                || self
-                    .view
-                    .pinned()
-                    .is_some_and(|row| self.groups.membership.get(&row) == Some(&group))
-                || self.open(id) && !self.expanded
-            {
-                self.reveal_group(id);
+            self.regroup(index);
+        }
+    }
+
+    fn regroup(&mut self, index: usize) {
+        let first = self.groups.turns[index];
+        let end = self
+            .groups
+            .turns
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.rows.len());
+        let grouped = self.display == ToolDisplay::Grouped;
+        let mut run = None;
+        let mut reveal = Vec::new();
+        for id in first..end {
+            let (previous, rest) = self.rows.split_at_mut(id);
+            match &mut rest[0] {
+                Entry::Group(header) => *header = Group::default(),
+                Entry::Message(_, body) if body.is_empty() => {}
+                Entry::Tool(item) => {
+                    self.groups.membership.remove(&id);
+                    if item["status"] != "completed" || !grouped && !is_lookup(item) {
+                        run = None;
+                        continue;
+                    }
+                    let parent = if grouped {
+                        first
+                    } else {
+                        *run.get_or_insert(id - 1)
+                    };
+                    if let Some(Entry::Group(header)) = previous.get_mut(parent) {
+                        header.push(item);
+                        self.groups.membership.insert(id, parent);
+                        if self.focus == Some(id)
+                            || self.view.pinned() == Some(id)
+                            || !self.expanded && self.overrides.contains(&id)
+                        {
+                            reveal.push(id);
+                        }
+                    }
+                }
+                _ => run = None,
             }
+        }
+        for id in reveal {
+            self.reveal_group(id);
         }
     }
 

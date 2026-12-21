@@ -43,7 +43,10 @@ impl Block {
     pub(super) fn lines(&self, t: Theme, width: usize) -> Vec<String> {
         let width = width.saturating_sub(3);
         let Some(elapsed) = self.elapsed else {
-            let label = format!("思考中 · {} 秒", self.start.elapsed().as_secs());
+            let label = match self.start.elapsed().as_secs() {
+                0 => "思考中".to_owned(),
+                secs => format!("思考中 · {secs} 秒"),
+            };
             let last = self
                 .body
                 .lines()
@@ -58,6 +61,8 @@ impl Block {
         };
         let title = if self.restored {
             "思考内容".to_string()
+        } else if elapsed.as_secs() == 0 {
+            "思考了 <1 秒".to_string()
         } else {
             format!("思考了 {} 秒", elapsed.as_secs())
         };

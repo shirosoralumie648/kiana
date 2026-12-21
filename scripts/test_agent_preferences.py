@@ -192,10 +192,28 @@ class Sandbox(mouse.Mouse):
 
 
 class Models(catalog.Online):
+    def test_available_models_and_unconfigured_catalog_entry(self):
+        self.size(24, 80)
+        self.send("/model", "显示全部")
+        view = "\n".join(self.rows().values())
+        self.assertIn("1 / 2", view)
+        self.assertNotIn("未配置", view)
+        self.assertNotIn("amazon-bedrock", view)
+        self.key("\x1b[F", "› high")
+        self.key("\x1b[H", "› off")
+        self.key("all", "未配置")
+        self.key("amazon-bedrock", "未配置 · amazon-bedrock")
+        self.key("\r", "请用 /model add 添加上游")
+        self.key("\x1b", "描述任务")
+        self.assertIn("fresh-a", "\n".join(self.rows().values()))
+        self.assertFalse(self.requests)
+        self.quit()
+
+
     def test_narrow_model_picker_keeps_scope_and_confirm_clickable(self):
         self.size(19, 25)
-        self.send("/effort", "推理强度")
-        self.point("‹", "‹ high ›")
+        self.send("/effort", "‹")
+        self.point("›", "‹high›", index=-2)
         self.point("设为默认", "● 设为默认")
         for row in self.rows().values():
             if "仅本会话" in row or "Enter" in row:
@@ -223,24 +241,25 @@ class Models(catalog.Online):
         path = self.root / "agent" / "settings.json"
         before = path.read_bytes()
         self.send("/model", "fresh-b")
-        row = next(s for s in self.rows().values() if "推理强度" in s)
+        row = next(s for s in self.rows().values() if "档位  off" in s)
         self.assertIn("off", row)
         self.assertIn("high", row)
         self.assertNotIn("medium", row)
         self.assertNotIn("low", row)
-        self.key(RIGHT if "[off]" in row else LEFT, "› 推理强度")
+        self.key(RIGHT, "› 思考强度")
         self.key("\t", "● 设为默认")
         self.key(DOWN, "2 / 2")
-        self.assertFalse(any("推理强度" in s or "←→ 强度" in s for s in self.rows().values()))
+        self.assertIn("这个模型不支持调整思考强度", "".join(self.rows().values()))
+        self.assertFalse(any("←→ 强度" in s for s in self.rows().values()))
         self.key("\x1b", "描述任务")
         self.assertEqual(path.read_bytes(), before)
         self.assertIn("fresh-a", self.rows()[34])
-        self.send("/effort", "› 推理强度")
-        self.point("high", "[high]")
+        self.send("/effort", "› 思考强度")
+        self.point("high", "› high")
         self.key("\r", "推理强度 high")
         self.assertEqual(path.read_bytes(), before)
         self.assertIn("high", self.rows()[34])
-        self.point("high", "› 推理强度", index=-1)
+        self.point("high", "› 思考强度", index=-1)
         self.key("\x1b", "描述任务")
         self.assertFalse(self.requests)
         self.quit()
@@ -261,12 +280,12 @@ class Models(catalog.Online):
 
     def test_refresh_preserves_pending_effort_for_the_same_model(self):
         self.send("/model", "fresh-b")
-        self.point("high", "[high]")
+        self.point("high", "› high")
         self.key("\t", "● 设为默认")
         self.server.models.insert(0, {"id": "fresh-c", "context_length": 128000})
         self.key("\x12", "fresh-c")
         view = "".join(self.rows().values())
-        self.assertIn("[high]", view)
+        self.assertIn("› high", view)
         self.assertIn("● 设为默认", view)
         self.key("\x1b", "描述任务")
         self.assertFalse(self.requests)
@@ -275,8 +294,8 @@ class Models(catalog.Online):
     def test_model_and_effort_are_saved_together_and_used_on_restart(self):
         self.send("/model fixture/fresh-b", "已切换至")
         self.send("/model", "fresh-a")
-        self.point("fresh-a", "推理强度")
-        self.point("high", "[high]")
+        self.point("fresh-a", "思考强度")
+        self.point("high", "› high")
         self.point("设为默认", "● 设为默认")
         self.key("\r", "已设为默认")
         self.quit()

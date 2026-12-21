@@ -446,5 +446,9 @@
   "app.model.scope": {
     "defaultKeys": "alt+s",
     "description": "Switch model scope"
+  },
+  "app.ultra.toggle": {
+    "defaultKeys": "tab",
+    "description": "Toggle Ultra Code for new tasks"
   }
 }

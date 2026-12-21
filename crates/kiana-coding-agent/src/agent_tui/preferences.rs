@@ -56,6 +56,14 @@ impl Ui {
     }
 
     pub(super) fn refresh_preferences(&mut self) {
+        self.feed.set_tools(
+            self.session
+                .settings_manager()
+                .get_settings()
+                .ui
+                .and_then(|ui| ui.tools)
+                .unwrap_or_default(),
+        );
         if !self.work {
             self.feed
                 .set_thinking(self.session.settings_manager().get_ui_thinking());
@@ -176,7 +184,7 @@ impl Ui {
                 return Ok(());
             }
             "model" => {
-                let models = self.session.model_runtime().get_available_snapshot();
+                let models = model_catalog::available(&self.session);
                 let current = self.session.model();
                 let index = models.iter().position(|m| {
                     current

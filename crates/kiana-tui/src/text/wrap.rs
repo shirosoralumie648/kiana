@@ -199,7 +199,10 @@ fn wrap_single_line(line: &str, width: usize, annotate: bool) -> Vec<String> {
 
     let mut wrapped: Vec<String> = Vec::new();
     let mut tracker = AnsiCodeTracker::new();
-    let tokens = split_into_tokens_with_ansi(line);
+    let tokens: Vec<String> = split_into_tokens_with_ansi(line)
+        .into_iter()
+        .flat_map(|token| split_long_path(token, width))
+        .collect();
 
     let mut current_line = String::new();
     let mut current_visible_length = 0usize;
@@ -287,6 +290,39 @@ fn wrap_single_line(line: &str, width: usize, annotate: bool) -> Vec<String> {
         .into_iter()
         .map(|line| trim_end_js(&line).to_string())
         .collect()
+}
+
+// Preserve bytes and ANSI ordering while providing break opportunities after
+// separators in paths that cannot fit on one line. Normal words still use the
+// existing grapheme fallback when a single component is too wide.
+fn split_long_path(token: String, width: usize) -> Vec<String> {
+    if visible_width(&token) <= width || !token.contains(['/', '\\']) {
+        return vec![token];
+    }
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < token.len() {
+        let ansi_len = ansi_code_length(&token, i);
+        if ansi_len > 0 {
+            i += ansi_len;
+            continue;
+        }
+        let ch = token[i..].chars().next().expect("valid character boundary");
+        i += ch.len_utf8();
+        if matches!(ch, '/' | '\\') && i < token.len() {
+            result.push(token[start..i].to_owned());
+            start = i;
+        }
+    }
+    if start < token.len() {
+        result.push(token[start..].to_owned());
+    }
+    if result.len() < 2 {
+        vec![token]
+    } else {
+        result
+    }
 }
 
 /// `breakLongWord(word, width, tracker)`。
@@ -450,4 +486,36 @@ fn split_lines_js(text: &str) -> Vec<&str> {
     }
     lines.push(&text[start..]);
     lines
+}
+
+#[cfg(test)]
+mod path_wrap_tests {
+    use super::*;
+
+    #[test]
+    fn wraps_path_at_separators_preserving_ansi_and_unicode() {
+        let text = "前缀 \x1b[31m/home/alice/project/中文/file.jsonl\x1b[39m";
+        let lines = wrap_text_with_ansi(text, 16);
+        let visible: Vec<_> = lines
+            .iter()
+            .map(|line| strip_terminal_sequences(line))
+            .collect();
+        assert!(lines.iter().all(|line| visible_width(line) <= 16));
+        assert_eq!(visible.concat(), "前缀 /home/alice/project/中文/file.jsonl");
+        assert!(visible.iter().any(|line| line.contains("file.jsonl")));
+        assert!(!visible.iter().any(|line| line.ends_with(".jso")));
+        assert!(lines.iter().any(|line| line.contains("\x1b[31m")));
+    }
+
+    #[test]
+    fn long_single_component_still_wraps_at_graphemes() {
+        let text = "/one/abcdefghijklmnop/end";
+        let lines = wrap_text_with_ansi(text, 8);
+        assert_eq!(lines.concat(), text);
+        assert!(lines.iter().all(|line| visible_width(line) <= 8));
+        let windows = r"C:\alpha\bravo\report.jsonl";
+        let lines = wrap_text_with_ansi(windows, 12);
+        assert_eq!(lines.concat(), windows);
+        assert!(lines.iter().all(|line| visible_width(line) <= 12));
+    }
 }

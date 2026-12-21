@@ -250,7 +250,7 @@ fn keybindings_is_tui_defaults_then_overrides_then_app_keybindings() {
     assert_eq!(tui.len(), 49);
     assert_eq!(
         app_ids.len(),
-        46 + work_keybinding_slash_equivalents().len() + cockpit_keybindings().len()
+        47 + work_keybinding_slash_equivalents().len() + cockpit_keybindings().len()
     );
     assert_eq!(actual.len(), tui.len() + app_ids.len());
 }
@@ -284,9 +284,13 @@ fn app_keybindings_keep_existing_actions_before_work_actions() {
         app.get_index(45).map(|(id, _)| id.as_str()),
         Some("app.model.scope")
     );
+    assert_eq!(
+        app.get_index(46).map(|(id, _)| id.as_str()),
+        Some("app.ultra.toggle")
+    );
     assert!(
         app.keys()
-            .skip(46)
+            .skip(47)
             .all(|id| id.starts_with("app.work.") || id.starts_with("app.cockpit."))
     );
 }

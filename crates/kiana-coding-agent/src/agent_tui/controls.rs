@@ -151,6 +151,9 @@ impl Ui {
         } else {
             self.query.key(key);
             self.selected = 0;
+            if kind == Picker::Models && self.query.text.eq_ignore_ascii_case("all") {
+                self.set_all_models(!self.feed.model_list.all);
+            }
         }
         Ok(())
     }

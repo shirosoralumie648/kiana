@@ -499,12 +499,12 @@ class WorkCatalog(Online):
 
     def test_effort_uses_only_the_selected_models_levels(self):
         self.key("/effort", "调整推理强度")
-        self.key("\r", "› 推理强度")
+        self.key("\r", "› 思考强度")
         text = "\n".join(self.rows().values())
         self.assertIn("off", text)
         self.assertIn("high", text)
         self.assertNotIn("medium", text)
-        self.point("high", "[high]")
+        self.point("high", "› high")
         self.key("\r", "推理强度 high")
         self.key("/effort medium", "/effort medium")
         self.key("\r", "当前模型不支持该强度")

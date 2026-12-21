@@ -6,6 +6,7 @@ import threading
 import unittest
 
 import test_agent_tui as agent
+import test_terminal_mouse as mouse
 
 
 class BlocksModel(agent.Model):
@@ -18,7 +19,9 @@ class BlocksModel(agent.Model):
         messages = request["messages"]
         query = json.dumps([m for m in messages if m["role"] == "user"])
         tools = [m for m in messages if m["role"] == "tool"]
-        if "BLOCK_TOOLS" in query and not tools:
+        if "BLOCK_LIVE" in query and not tools:
+            self.tool("bash", dict(command="for i in 1 2 3 4 5 6; do echo STREAM-$i; sleep 1; done"))
+        elif "BLOCK_TOOLS" in query and not tools:
             calls = []
             for i in range(3):
                 args = json.dumps({"path": f"file{i}.txt"})
@@ -61,6 +64,83 @@ class BlocksTerminal(agent.Terminal):
             settings["ui"] = {"thinking": self.display}
             path.write_text(json.dumps(settings))
         super().launch_agent()
+
+
+class RuleModel(agent.Model):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if request["messages"][-1]["role"] == "tool":
+            self.chunk({"content": f"完成第{len(self.server.requests) // 2}次请求"}, "stop")
+        else:
+            self.chunk({"content": "先核对参数再运行"})
+            self.tool("bash", {"command": self.server.command})
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class SessionGrants(mouse.Mouse):
+    args = ["--app", "agent", "--permission-mode", "default"]
+    width = 90
+    height = 24
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = RuleModel
+        self.server.command = "cargo test --help"
+        super().launch_agent()
+
+    def test_prefix_is_editable_session_scoped_and_revocable(self):
+        view = self.send("本地验证", "本会话允许同类命令")
+        self.assertIn("先核对参数再运行", view)
+        self.assertIn("以「cargo test」为前缀", view)
+        self.key("e", "保存前缀")
+        self.key("\x15cargo\r", "须保留程序")
+        self.key("\x15cargo test\r", "本会话允许同类命令")
+        self.key("2", "完成第1次请求")
+        self.server.command = "cargo test -p kiana-tui --help"
+        self.send("第二次", "完成第2次请求")
+        self.server.command = "cargo publish --help"
+        self.send("不同子命令", "请求运行命令")
+        self.key("3", "填写拒绝理由")
+        self.key("只需要测试\r", "完成第3次请求")
+        self.assertIn("只需要测试", str(self.requests[-1]["messages"][-1]))
+        self.send("/permissions", "命令前缀 · cargo test")
+        self.point("命令前缀 · cargo test", "已撤销本会话授权")
+        self.key("\x1b", "描述任务")
+        self.server.command = "cargo test --help"
+        self.send("再次测试", "请求运行命令")
+        self.key("\x1b", "完成第4次请求")
+        self.quit()
+
+    def test_dangerous_command_defaults_to_reject_without_prefix(self):
+        self.server.command = "rm --help"
+        view = self.send("检查", "高风险")
+        self.assertNotIn("本会话允许同类命令", view)
+        self.key("\r", "完成第1次请求")
+        self.assertIn("denied", str(self.requests[-1]["messages"][-1]).lower())
+        self.quit()
+
+
+class StreamingTool(BlocksTerminal):
+    args = ["--app", "agent", "--permission-mode", "default"]
+
+    def test_last_lines_paint_before_the_command_finishes(self):
+        view = self.send("BLOCK_LIVE", "请求运行命令")
+        self.assertNotIn("高风险", view)
+        self.assertIn("本会话允许同类命令", view)
+        self.key("1", "STREAM-1")
+        for i in range(2, 7):
+            live = self.expect(f"STREAM-{i}", 3)
+            self.assertIn("进行中", live)
+            self.assertNotIn("回复已完成", live)
+        self.expect("回复已完成")
+        done = "\n".join(mouse.Mouse.rows(self).values())
+        for text in ["退出码 0", "STREAM-4", "STREAM-5", "STREAM-6"]:
+            self.assertIn(text, done)
+        self.assertNotIn("STREAM-3", done)
+        self.quit()
 
 
 class Blocks(BlocksTerminal):

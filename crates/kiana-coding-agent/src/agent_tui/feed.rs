@@ -1,6 +1,8 @@
 //! The visible conversation is scoped to the current foreground. Keep
 //! transient UI actions and tool previews out of the saved model context.
 mod groups;
+mod preview;
+use kiana_config::settings::schema::ToolDisplay;
 mod navigation;
 mod thinking;
 mod viewport;
@@ -11,8 +13,10 @@ use kiana_tui::text::visible_width;
 #[derive(Default)]
 pub(super) struct Feed {
     rows: Vec<Entry>,
+    pub(super) model_list: model_list::ModelList,
     extensions: std::collections::BTreeMap<(&'static str, String), String>,
     pub(super) expanded: bool,
+    display: ToolDisplay,
     overrides: HashSet<usize>,
     folded: HashSet<usize>,
     focus: Option<usize>,
@@ -98,8 +102,8 @@ fn tool_title(item: &Value) -> String {
     }
 }
 
-// Output can be much longer than the conversation. Leave it in the event
-// until the user expands the row or a failure needs to be explained.
+// Full output is retained for expansion. The compact preview only reads
+// the lines it needs, even while shell output is streaming.
 fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
     match text(&item["type"]) {
         "commandExecution" => text(&item["aggregatedOutput"]).into(),
@@ -144,9 +148,22 @@ impl Feed {
         } else {
             session.settings_manager().get_ui_thinking()
         };
+        feed.set_tools(
+            session
+                .settings_manager()
+                .get_settings()
+                .ui
+                .and_then(|ui| ui.tools)
+                .unwrap_or_default(),
+        );
         let mut tools = Events::default();
         tools.start(&session.session_id(), "history");
         for e in session.foreground_entries() {
+            if let kiana_session_core::session_manager::SessionEntry::ModelChange(change) = &e {
+                feed.model_list
+                    .remember(format!("{}/{}", change.provider, change.model_id));
+                continue;
+            }
             let Some(m) = e.message() else { continue };
             let Ok(value) = serde_json::to_value(m) else {
                 continue;
@@ -396,6 +413,8 @@ impl Feed {
 
 #[cfg(test)]
 mod block_tests;
+#[cfg(test)]
+mod tool_tests;
 
 #[cfg(test)]
 mod tests {

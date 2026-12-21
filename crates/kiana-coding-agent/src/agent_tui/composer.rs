@@ -31,6 +31,41 @@ impl Ui {
         Ok(())
     }
 
+    pub(super) fn ultra_keys(session: &AgentSession) -> Vec<String> {
+        let settings = session.settings_manager();
+        if settings.load_policy().skip_user_project_local {
+            return vec!["tab".into()];
+        }
+        kiana_config::keybindings::KeybindingsManager::create(settings.agent_dir())
+            .get_keys("app.ultra.toggle")
+    }
+
+    pub(super) fn toggle_ultra(&mut self) -> Result<(), String> {
+        self.idle()?;
+        self.ultra_mode = !self.ultra_mode;
+        self.notice = if self.ultra_mode {
+            "Ultra 开 · Enter 预览多方案任务，确认后才启动".into()
+        } else {
+            "Ultra 已关闭".into()
+        };
+        Ok(())
+    }
+
+    async fn ultra_submission(&mut self, text: &str) -> Result<(), String> {
+        self.idle()?;
+        if !self.images.is_empty() || self.references.iter().any(|r| r.included(text)) {
+            return Err("Ultra 任务只接受文字，请先移除附件或关闭 Ultra。".into());
+        }
+        if self.ultra.resume() {
+            return Ok(());
+        }
+        let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
+        self.ultra.open(project, text.trim()).await?;
+        self.draft = Editor::default();
+        self.recalled = None;
+        Ok(())
+    }
+
     pub(super) async fn submit(&mut self, rpc: &mut Rpc) -> Result<(), String> {
         let text = self.draft.text.clone();
         if self.keep_text_path.as_ref() != Some(&text) && text.trim_start().starts_with('/')
@@ -39,6 +74,8 @@ impl Ui {
             self.draft = Editor::default();
             self.recalled = None;
             Box::pin(self.command(rpc, text.trim())).await?;
+        } else if self.ultra_mode && !self.events.active() && !text.trim().is_empty() {
+            return Box::pin(self.ultra_submission(&text)).await;
         } else if (self.events.active() && !self.session.agent().is_streaming()
             || !self.events.active() && !self.steering.is_empty())
             && self.images.is_empty()
@@ -124,7 +161,7 @@ impl Ui {
                 .join(gap)
         };
         let mut right = vec![("Enter", "发送")];
-        if w >= 68 {
+        if w >= 68 && (!mouse || w >= 88) {
             right.insert(0, ("Ctrl+J", "换行"));
         }
         let r = paint(&right);
@@ -136,6 +173,8 @@ impl Ui {
             vec![("Ctrl+P", "命令")]
         };
         let draft = !self.draft.text.is_empty();
+        let ultra =
+            self.local_project && !self.work && self.ultra_keys.iter().any(|key| key == "tab");
         if self.scroll == 0 {
             let choices = [
                 (!mouse, "Ctrl+\\", "恢复点击"),
@@ -148,13 +187,22 @@ impl Ui {
                         "工具输出"
                     },
                 ),
+                (
+                    ultra,
+                    "Tab",
+                    if self.ultra_mode {
+                        "Ultra 开"
+                    } else {
+                        "Ultra"
+                    },
+                ),
+                (mouse && !draft, "Shift+拖动", "选字"),
                 (draft && self.images.is_empty(), "Ctrl+S", "暂存"),
                 (self.local_project, "Ctrl+T", "文件"),
                 (draft && !self.history.is_empty(), "Ctrl+R", "历史"),
                 (!self.feed.empty(), "Ctrl+↑", "浏览"),
-                (mouse && !draft, "Ctrl+\\", "选字"),
                 (!draft && !self.history.is_empty(), "Ctrl+R", "历史"),
-                (mouse && draft, "Ctrl+\\", "选字"),
+                (mouse && draft, "Shift+拖动", "选字"),
                 (
                     !draft && !self.work && self.session.session_file().is_some(),
                     "Ctrl+G",

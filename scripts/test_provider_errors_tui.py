@@ -6,9 +6,12 @@ import socket
 import subprocess
 import sys
 import time
+import threading
+from http.server import ThreadingHTTPServer
 import unittest
 
 import test_agent_tui as agent
+import test_terminal_mouse as mouse
 
 
 def has_isolation():
@@ -56,6 +59,100 @@ class Faults(agent.Model):
                 self.tool("edit", dict(path="README.md", edits=[
                     dict(oldText="MISSING_ORIGINAL", newText="DO_NOT_SHOW_AS_APPLIED")]))
         self.wfile.write(b"data: [DONE]\n\n")
+
+
+class DisplayModel(agent.Model):
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(req)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if "DELAY_BELL" in str(req["messages"]):
+            self.chunk({"content": "正在等待定时回复\n"})
+            time.sleep(15)
+        self.chunk({"content": "\n".join(f"ROW-{i:02}" for i in range(50))}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class Display(mouse.Mouse):
+    width = 80
+    height = 24
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = DisplayModel
+        self.models = self.root / "agent" / "models.json"
+        self.settings = self.root / "agent" / "settings.json"
+        super().launch_agent()
+
+    def reply(self, text, timeout=6):
+        self.press("\x1b[200~" + text + "\x1b[201~\r")
+        view = self.expect("ROW-49", timeout)
+        if "描述任务" not in view.split("ROW-49")[-1]:
+            self.expect("描述任务")
+        return "\n".join(self.rows().values())
+
+    def test_80_by_24_reserves_twenty_lines_for_content(self):
+        frame = self.reply("检查排版")
+        self.assertGreaterEqual(frame.count("ROW-"), 20, frame)
+        self.assertIn("会话占用", frame)
+        self.assertIn("Shift+拖动", frame)
+        self.quit()
+
+    def test_unconfigured_limit_and_mouse_opt_out(self):
+        self.quit()
+        models = json.loads(self.models.read_text())
+        for model in models["providers"]["fixture"]["models"]:
+            model.pop("contextWindow", None)
+        self.models.write_text(json.dumps(models))
+        self.settings.write_text(json.dumps({**json.loads(self.settings.read_text()), "ui":{"mouse":"off"}}))
+        self.launch_agent()
+        frame = "\n".join(self.rows().values())
+        self.assertIn("上下文长度未知", frame)
+        self.assertIn("恢复点击", frame)
+        self.assertIn("contextWindow", self.send("/model info", "contextWindow"))
+        self.quit()
+
+    def test_connection_refused_is_fast_then_r_resends_the_same_message(self):
+        self.quit()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            endpoint = sock.getsockname()
+            models = json.loads(self.models.read_text())
+            models["providers"]["fixture"]["baseUrl"] = f"http://127.0.0.1:{endpoint[1]}/v1"
+            self.models.write_text(json.dumps(models))
+            self.launch_agent()
+            start = time.monotonic()
+            label = "ORIGINAL-PROMPT-原文"
+            self.send(label, "r 重试")
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertIn("服务拒绝连接", "\n".join(self.rows().values()))
+        server = ThreadingHTTPServer(endpoint, DisplayModel)
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.key("r","ROW-49")
+        self.assertEqual(len(server.requests), 1)
+        self.assertIn(label, str(server.requests[0]["messages"][-1]))
+        self.quit()
+
+    def test_background_focus_notifies_once_and_off_is_silent(self):
+        self.press("\x1b[O")
+        self.reply("后台回复")
+        self.assertEqual(self.output.count(b"\x07"), 1)
+        self.quit()
+        self.settings.write_text(json.dumps({**json.loads(self.settings.read_text()), "ui":{"notify":"off"}}))
+        self.launch_agent()
+        self.press("\x1b[O")
+        self.reply("关闭通知")
+        self.assertNotIn(b"\x07", self.output)
+        self.quit()
+
+    def test_a_fifteen_second_turn_rings_once(self):
+        self.reply("DELAY_BELL", 24)
+        self.assertEqual(self.output.count(b"\x07"), 1)
+        self.quit()
 
 
 class Errors(agent.Terminal):
@@ -150,7 +247,7 @@ class Errors(agent.Terminal):
     def test_session_file(self):
         self.server.action = "write"
         self.send("第一次", "本会话都允许")
-        self.finished("\x1b[B\x1b[B\r", 1)
+        self.finished("2", 1)
         self.send("第二次", "处理完毕2")
         self.assertEqual((self.project / "same.txt").read_text(), "revision2")
         self.send("/permissions", "本会话已允许 1 项")
@@ -165,14 +262,14 @@ class Errors(agent.Terminal):
     def test_network(self):
         self.server.action = "curl"
         self.send("一次", "仅允许这一次")
-        self.key("\x1b[B\r", "在沙箱外重跑这一次")
+        self.key("1", "在沙箱外重跑这一次")
         self.assertIn("不允许联网", self.output.decode(errors="replace"))
         self.assertEqual(self.server.urls, [])
-        self.finished("\x1b[B\r", 1)
+        self.finished("1", 1)
         self.assertEqual(self.server.urls, ["/check1"])
         self.send("二次", "仅允许这一次")
-        self.key("\x1b[B\r", "本会话允许联网")
-        self.finished("\x1b[B\x1b[B\r", 2)
+        self.key("1", "本会话允许联网")
+        self.finished("2", 2)
         self.send("三次", "处理完毕3")
         self.assertEqual(self.server.urls, ["/check1", "/check2", "/check3"])
         self.send("/permissions", "含联网")
@@ -185,9 +282,9 @@ class Errors(agent.Terminal):
         folder.mkdir()
         self.server.target = folder / "result"
         self.send("写入", "仅允许这一次")
-        self.key("\x1b[B\r", "不允许写入目录")
+        self.key("1", "不允许写入目录")
         self.assertFalse(self.server.target.exists())
-        self.finished("\x1b[B\r", 1)
+        self.finished("1", 1)
         self.assertTrue(self.server.target.exists())
         self.quit()
 

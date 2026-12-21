@@ -4,6 +4,9 @@ use super::*;
 use crate::terminal_ui::style::*;
 use kiana_tui::text::visible_width;
 
+#[path = "render/slider.rs"]
+mod slider;
+
 impl Ui {
     pub(in crate::agent_tui) fn settings_lines(
         &self,
@@ -17,11 +20,14 @@ impl Ui {
         let mut lines = vec![];
         let t = self.theme;
         let model = kind == Picker::Models;
-        let efforts = model
+        let selected_model = model
             .then(|| items.get(self.selected))
             .flatten()
-            .and_then(|row| self.selection.efforts.get(&row.id));
-        let reserve = usize::from(cap > 1) + usize::from(cap > 2 && efforts.is_some());
+            .filter(|row| slider::is_model(row));
+        let efforts = selected_model.and_then(|row| self.selection.efforts.get(&row.id));
+        let show_slider = cap > 2 && selected_model.is_some();
+        let show_names = cap > 4 && show_slider && efforts.is_some();
+        let reserve = usize::from(cap > 1) + usize::from(show_slider) + usize::from(show_names);
         if cap > reserve + 1 {
             let name = if model {
                 "选择模型"
@@ -40,7 +46,10 @@ impl Ui {
                 let count = |slice: &[Choice]| {
                     slice
                         .iter()
-                        .filter(|item| !model || item.id != upstream::ADD)
+                        .filter(|item| {
+                            !model
+                                || !matches!(item.id.as_str(), upstream::ADD | selection::SHOW_ALL)
+                        })
                         .count()
                 };
                 let selected = count(&items[..(self.selected + 1).min(items.len())]);
@@ -90,10 +99,22 @@ impl Ui {
                 );
             }
         }
-        if cap > 2
-            && let Some(efforts) = efforts
-        {
-            lines.push(self.effort_line(efforts, w, hits, y + lines.len()));
+        if show_slider {
+            if let Some(efforts) = efforts {
+                lines.push(slider::line(
+                    efforts,
+                    t,
+                    self.selection.focus_effort,
+                    w,
+                    hits,
+                    y + lines.len(),
+                ));
+                if show_names {
+                    lines.push(slider::names(efforts, t, w, hits, y + lines.len()));
+                }
+            } else {
+                lines.push(slider::unsupported(t, w));
+            }
         }
         if cap > 1 {
             lines.push(self.scope_line(w, hits, y + lines.len()));
@@ -126,14 +147,12 @@ impl Ui {
     fn scope_line(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
         if w < 23 {
             hits.row(0, y, w, Target::Key("\t"));
-            return self.theme.ink(
-                Peach,
-                if self.selection.save {
-                    "Tab · 设为默认"
-                } else {
-                    "Tab · 仅本会话"
-                },
-            );
+            let label = if self.selection.save {
+                "Tab · 设为默认"
+            } else {
+                "Tab · 仅本会话"
+            };
+            return self.theme.ink(Peach, &clip(label, w));
         }
         let mut line = match w {
             31.. => "  Tab   ".to_owned(),
@@ -151,58 +170,6 @@ impl Ui {
                 hits.row(x, y, visible_width(&label), Target::Scope(save));
             }
             line.push_str(&self.theme.ink(if active { Mint } else { Hint }, &label));
-        }
-        line
-    }
-
-    fn effort_line(
-        &self,
-        options: &Efforts,
-        w: usize,
-        hits: &mut Hits<Target>,
-        y: usize,
-    ) -> String {
-        let t = self.theme;
-        let title = if self.selection.focus_effort {
-            "› 推理强度"
-        } else {
-            "  推理强度"
-        };
-        let mut line = t.ink(
-            if self.selection.focus_effort {
-                Mint
-            } else {
-                Hint
-            },
-            title,
-        );
-        let names: Vec<_> = options.levels.iter().copied().map(level_name).collect();
-        let all =
-            visible_width(title) + names.iter().map(|s| visible_width(s) + 4).sum::<usize>() <= w;
-        if !all {
-            let level = format!("‹ {} ›", names[options.selected]);
-            let x = if w >= 24 { visible_width(&line) + 2 } else { 0 };
-            if x == 0 {
-                line.clear();
-            } else {
-                line.push_str("  ");
-            }
-            hits.row(x, y, 1, Target::Key("\x1b[D"));
-            hits.row(x + visible_width(&level) - 1, y, 1, Target::Key("\x1b[C"));
-            line.push_str(&t.ink(Mint, &level));
-            return line;
-        }
-        for (idx, name) in names.iter().enumerate() {
-            let selected = idx == options.selected;
-            let label = if selected {
-                format!("[{name}]")
-            } else {
-                format!(" {name} ")
-            };
-            let x = visible_width(&line) + 2;
-            hits.row(x, y, visible_width(&label), Target::Effort(idx));
-            line.push_str("  ");
-            line.push_str(&t.ink(if selected { Mint } else { Text }, &label));
         }
         line
     }

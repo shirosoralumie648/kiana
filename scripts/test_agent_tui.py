@@ -213,7 +213,7 @@ class Agent(Terminal):
     def test_status_distinguishes_projection_and_next_request(self):
         view = self.send("/status", "会话编号")
         self.assertIn("项目配置", view)
-        self.assertIn(str(self.project), view)
+        self.assertIn("~/kiana-project", view)
         self.assertIn("工具定义", self.send("/context", "下次请求估算"))
         self.assertFalse(self.requests)
         self.quit()
@@ -330,14 +330,13 @@ class Decisions(Terminal):
 
     def test_write_allow_once_uses_the_matching_request(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        self.key("\x1b[B", "仅允许这一次")
-        self.key("\r", "已收到工具结果")
+        self.key("1", "已收到工具结果")
         self.assertEqual((self.project / "approval.txt").read_text(), "APPROVAL_SENTINEL")
         self.quit()
 
     def test_small_window_cannot_approve_hidden_write(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        self.key("y", "仅允许这一次")
+        self.key("\x1b[A", "仅允许这一次")
         self.size(7, 22)
         self.expect("放大终端")
         self.press("\r")

@@ -145,6 +145,54 @@ impl Ui {
         lines.extend(out.into_iter().take(h));
         lines
     }
+    fn context_caption(&self) -> Option<&(String, bool)> {
+        self.context_percent
+            .get_or_init(|| {
+                let model = self.session.model()?;
+                readonly_commands::selected_model_id(&self.session)?;
+                let origins = self.session.model_runtime().model_profile(&model).origins;
+                if origins.context_window == kiana_config::models::runtime::FieldSource::Unknown
+                    || model.context_window.is_none_or(|n| n == 0)
+                {
+                    return Some(("上下文长度未知".into(), false));
+                }
+                self.session
+                    .get_context_usage()
+                    .and_then(|u| u.percent)
+                    .map(|p| (format!("会话占用 {p:.0}%"), p > 80.0))
+            })
+            .as_ref()
+    }
+
+    fn compact_shell(&self, cols: usize, rows: usize) -> bool {
+        let Some(link) = &self.nav.link else {
+            return false;
+        };
+        let compact = rows <= 25 && crate::terminal_ui::shell::chrome_enabled((cols, rows + 2));
+        if compact {
+            let caption = format!(
+                "Kiana Agent · {} · v{}",
+                self.folder(),
+                env!("CARGO_PKG_VERSION")
+            );
+            let usage = self
+                .context_caption()
+                .map(|v| v.0.clone())
+                .unwrap_or_default();
+            let mode = if self.ultra_mode {
+                "Ultra 开"
+            } else if self.session.plan_state().plan_mode {
+                "计划"
+            } else {
+                ""
+            };
+            link.agent_summary(caption, usage, mode.into());
+        } else {
+            link.agent_summary(String::new(), String::new(), String::new());
+        }
+        compact
+    }
+
     fn status(&self, w: usize, hits: &mut Hits<Target>, y: usize, shared: bool) -> String {
         let t = self.theme;
         let (tone, label) = self.permission();
@@ -160,16 +208,11 @@ impl Ui {
                 t.ink(Peach, &format!("MCP {} 个失败", self.manager.failures)),
             );
             actions.insert(0, "/mcp");
-        } else if w >= 66
-            && let Some(p) = *self
-                .context_percent
-                .get_or_init(|| self.session.get_context_usage().and_then(|u| u.percent))
+        } else if w >= 56
+            && let Some((caption, warn)) = self.context_caption()
         {
             actions.push("/context");
-            items.push(t.ink(
-                if p > 80. { Peach } else { Hint },
-                &format!("会话占用 {p:.0}%"),
-            ));
+            items.push(t.ink(if *warn { Peach } else { Hint }, caption));
         }
         if !self.approvals.cards.is_empty() {
             actions.push("/approvals");
@@ -182,6 +225,10 @@ impl Ui {
         let space = w.saturating_sub(visible_width(&right) + 4);
         let mut left = vec![];
         let mut commands = vec![];
+        if self.ultra_mode {
+            commands.push("/ultra");
+            left.push(t.chip("Ultra 开"))
+        }
         if self.session.plan_state().plan_mode {
             commands.push("/plan status");
             left.push(t.chip("计划"))
@@ -248,7 +295,8 @@ impl Ui {
                     "↑↓ 浏览   本轮结束后可切换   Esc 返回"
                 }
                 Picker::Sessions if self.sessions.renaming.is_some() => "Enter 保存名称   Esc 取消",
-                Picker::Sessions if w >= 37 => "↑↓ 选择后 r 改名   Enter 恢复   Esc 返回",
+                Picker::Sessions if w >= 43 => "↑↓ 选择后 r 改名   Enter 恢复会话   Esc 返回",
+                Picker::Sessions if w >= 32 => "r 改名  Enter 恢复会话  Esc 返回",
                 Picker::Fork if w >= 37 => "↑↓ 选择   Enter 创建分支   Esc 返回",
                 Picker::Sessions | Picker::Fork => "Enter 确认  Esc 返回",
                 Picker::Files if self.preview_active() => {
@@ -323,7 +371,7 @@ impl Ui {
             } else {
                 rows.saturating_sub(6).clamp(1, rows.max(1) / 3 + 1)
             },
-            rows >= 17 && self.picker.is_none(),
+            rows > 25 && self.picker.is_none(),
         )
     }
 
@@ -383,7 +431,10 @@ impl Ui {
         }
         let pending = self.dialogs.len();
         if let Some(req) = self.dialogs.front_mut() {
-            return req.render_into(t, cols, rows, pending, &mut self.hits);
+            let context =
+                self.feed
+                    .approval_context(t, cols.saturating_sub(1), rows.saturating_sub(12));
+            return req.render_into(t, cols, rows, pending, &mut self.hits, context);
         }
         if let Some(help) = &self.help {
             return t.frame(
@@ -431,7 +482,8 @@ impl Ui {
         let w = cols.saturating_sub(2 * inset + 1).max(2);
         let mut hits = Hits::new(w, rows);
         let mut lines = Vec::new();
-        if rows >= 5 {
+        let compact = self.compact_shell(cols, rows);
+        if rows >= 5 && !compact {
             if self.picker.is_none() {
                 hits.row(
                     0,
@@ -442,7 +494,7 @@ impl Ui {
             }
             lines.push(self.head(w))
         }
-        if rows >= 10 {
+        if rows > 25 {
             lines.push(t.rule(w))
         }
         let input = self.compose(w, rows);
@@ -479,12 +531,12 @@ impl Ui {
                 self.hint(
                     w,
                     &mut hits,
-                    rows - 1 - usize::from(rows >= 7),
+                    rows - 1 - usize::from(rows >= 7 && !compact),
                     mouse_enabled,
                 )
             })
         }
-        if rows >= 7 {
+        if rows >= 7 && !compact {
             let shared = self.nav.link.is_some()
                 && super::super::terminal_ui::shell::chrome_enabled((cols, rows + 2));
             bottom.push(self.status(w, &mut hits, rows - 1, shared))
@@ -501,7 +553,7 @@ impl Ui {
             if self.picker.is_none() {
                 hits.wheel(0, 0, w, rows, Target::Transcript)
             }
-            let blank = usize::from(room >= 8);
+            let blank = usize::from(rows > 25 && room >= 8);
             let h = room.saturating_sub(2 * blank);
             let log = self.feed.viewport(t, w, h, &mut self.scroll);
             if blank > 0 {

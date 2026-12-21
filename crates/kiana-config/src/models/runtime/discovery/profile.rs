@@ -121,7 +121,9 @@ impl ModelRuntime {
                 definition.is_some_and(|d| d.context_window.is_some())
                     || patch.is_some_and(|p| p.context_window.is_some()),
                 declared.is_some_and(|m| m.context_window.is_some()),
-                model.context_window.is_some(),
+                // Custom model definitions receive an internal fallback for
+                // budgeting. That fallback is not a declared context limit.
+                model.context_window.is_some() && (hosted || definition.is_none()),
             ),
             max_tokens: source(
                 definition.is_some_and(|d| d.max_tokens.is_some())

@@ -272,7 +272,7 @@ class ApprovalMouse(Mouse):
 
     def test_wheel_must_repaint_before_confirmation_can_click(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        wheel = self.report(*self.locate("仅允许这一次"), 65)
+        wheel = self.report(*self.locate("仅允许这一次"), 64)
         confirm = self.report(*self.locate("Enter 确认", -1))
         self.key(wheel + confirm, "仅允许这一次")
         self.assertFalse((self.project / "approval.txt").exists())

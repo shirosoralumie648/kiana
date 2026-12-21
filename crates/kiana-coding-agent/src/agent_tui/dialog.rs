@@ -12,6 +12,7 @@ pub(super) struct Dialog {
     action: Option<(String, String, String)>,
     plan: bool,
     feedback: bool,
+    scope: Scope,
     placeholder: String,
     questions: Vec<Value>,
     multi: Vec<bool>,
@@ -25,60 +26,8 @@ pub(super) struct Dialog {
     answers: Value,
 }
 
-// Translate only complete policy messages that we recognize. A custom policy
-// can add conditions, so an approximate match must never replace the reason.
-fn permission_reason(reason: &Value, tool: &Value) -> String {
-    let raw = reason.as_str().unwrap_or_default();
-    if let Some(tool) = tool.as_str() {
-        for (mode, label) in [
-            ("default", "默认权限"),
-            ("workspace", "工作区权限"),
-            ("accept-edits", "自动编辑模式"),
-        ] {
-            for (action, name) in [
-                ("write", "修改文件"),
-                ("execute", "运行命令"),
-                ("network", "联网"),
-            ] {
-                if raw == format!("{mode} mode asks before {action} actions (tool '{tool}').") {
-                    return format!("{label}要求在{name}前确认。工具 {tool}");
-                }
-            }
-        }
-    }
-    match raw {
-        "write is outside the workspace" => "将写入工作区以外的文件。",
-        "write targets a protected subdirectory (.git/.kiana)" => "将写入受保护的目录（.git 或 .kiana）。",
-        "write analysis is incomplete, so the target cannot be proven to be inside the workspace" => "无法确认所有写入路径都在工作区内。",
-        "shell command is dangerous or its analysis is incomplete; it cannot be proven to stay inside the workspace" => "命令可能有危险或无法完整分析，无法确认操作范围仅限工作区。",
-        "command may access the network" => "命令可能访问网络。",
-        "command reads or writes paths outside the workspace" => "命令会读写工作区以外的路径。",
-        other => other,
-    }.to_owned()
-}
-
-fn approval_options(reason: &str, source: &Value) -> Vec<Value> {
-    let retry = reason.starts_with("沙箱拦下了这条命令");
-    let mut options = if retry {
-        vec![
-            json!({"label":"不用了","description":"保留失败结果，不重跑"}),
-            json!({"label":"在沙箱外重跑这一次","description":"仅放开上面标出的限制，保留其他隔离"}),
-        ]
-    } else {
-        vec![
-            json!({"label":"拒绝","description":"不执行本次操作"}),
-            json!({"label":"仅允许这一次","description":"不会更改权限设置"}),
-        ]
-    };
-    if source["allowSession"] == true && source["worker"] != true && source["dangerous"] != true {
-        options.push(if retry {
-                    json!({"label":"本会话允许联网","description":"当前工作区的简单联网命令，切换权限后清除"})
-                } else {
-                    json!({"label":"本会话都允许","description":"同一工具和目标，命令须完全相同，切换权限后清除"})
-                });
-    }
-    options
-}
+mod approval;
+use approval::{Scope, permission_reason};
 
 impl Dialog {
     pub(super) fn new(packet: &Value, source: &Value, feed: &Feed, cwd: &str) -> Option<Self> {
@@ -122,13 +71,14 @@ impl Dialog {
             "item/tool/requestUserInput" => None,
             _ => return None,
         };
+        let mut scope = Scope::default();
         let mut questions = p["questions"].as_array().cloned().unwrap_or_default();
         if let Some((header, _, _)) = &mut action {
             if source["dangerous"] == true {
                 header.insert_str(0, "高风险 · ");
             }
             let reason = permission_reason(&p["reason"], &source["toolName"]);
-            let options = approval_options(&reason, source);
+            let options = scope.options(&reason, source);
             questions.push(json!({"header":"需要你的许可","question":reason,"options":options}));
         }
         if questions.is_empty() {
@@ -150,7 +100,15 @@ impl Dialog {
             questions[0]["header"] = json!(heading);
             questions[0]["question"] = json!(body);
         }
-        let selected = if source["method"] == "plan_approval" && source["strict"] == false {
+        let selected = if action.is_some()
+            && (source["dangerous"] == true
+                || packet["method"] != "item/commandExecution/requestApproval"
+                || p["reason"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("沙箱拦下了这条命令")))
+        {
+            questions[0]["options"].as_array()?.len().saturating_sub(1)
+        } else if source["method"] == "plan_approval" && source["strict"] == false {
             questions[0]["options"]
                 .as_array()
                 .and_then(|options| {
@@ -173,6 +131,7 @@ impl Dialog {
             action,
             plan: source["method"] == "plan_approval",
             feedback: false,
+            scope,
             questions,
             multi,
             index: 0,
@@ -206,7 +165,9 @@ impl Dialog {
         self.options().len() + usize::from(self.q()["isOther"] == true)
     }
     fn writing(&self) -> bool {
-        self.feedback || (self.selected >= self.options().len() && self.action.is_none())
+        self.scope.editing
+            || self.feedback
+            || (self.selected >= self.options().len() && self.action.is_none())
     }
 
     fn toggle(&mut self) {
@@ -233,29 +194,11 @@ impl Dialog {
             } else {
                 self.scroll.saturating_add(step).min(self.max_scroll)
             };
-        } else if self.action.is_some() && is("tab") {
-            self.feedback = !self.feedback;
-            self.selected = 0;
-        } else if self.feedback {
-            if is("enter") {
-                return Some(
-                    json!({"id":self.id,"result":{"decision":"decline","reason":self.input.text}}),
-                );
-            }
-            self.input.key(key);
+        } else if self.action.is_some() {
+            return self.approval_key(key);
         } else if is("up") || is("down") || is("tab") || is("shift+tab") {
             self.selected = menu::cycle(self.selected, self.count(), is("down") || is("tab"));
-        } else if self.action.is_some() && matches!(key, "y" | "Y" | "n" | "N") {
-            self.selected = usize::from(key.eq_ignore_ascii_case("y"));
         } else if is("enter") {
-            if self.action.is_some() {
-                let decision = match self.selected {
-                    1 => "accept",
-                    2 if self.options().len() == 3 => "acceptForSession",
-                    _ => "decline",
-                };
-                return Some(json!({"id":self.id,"result":{"decision":decision}}));
-            }
             return self.advance();
         } else if self.writing() {
             self.input.key(key);
@@ -347,6 +290,19 @@ impl Dialog {
                 body.extend(wrap(q, w).into_iter().map(|s| t.ink(Strong, &s)));
             }
         }
+        if let Some(prefix) = &self.scope.prefix {
+            body.extend(
+                wrap(
+                    &format!("仅本目录，以「{prefix}」为前缀的简单命令不再询问"),
+                    w,
+                )
+                .into_iter()
+                .map(|s| t.ink(Peach, &s)),
+            );
+        }
+        if self.scope.invalid {
+            body.push(t.ink(Red, "前缀须保留程序和子命令，且匹配当前命令。"));
+        }
         if self.action.is_none()
             && let Some(choice) = choices.get(self.selected)
             && (!choice.hint.is_empty()
@@ -387,7 +343,14 @@ impl Dialog {
 
     #[cfg(test)]
     fn render(&mut self, t: Theme, cols: usize, rows: usize, pending: usize) -> String {
-        self.render_into(t, cols, rows, pending, &mut Hits::new(cols, rows))
+        self.render_into(
+            t,
+            cols,
+            rows,
+            pending,
+            &mut Hits::new(cols, rows),
+            Vec::new(),
+        )
     }
 
     fn heading(&self, t: Theme, w: usize, pending: usize) -> Vec<String> {
@@ -418,12 +381,15 @@ impl Dialog {
         ]
     }
     fn hint(&self, w: usize) -> &'static str {
+        if self.scope.editing {
+            return "Enter 保存前缀   Tab 返回   Esc 拒绝";
+        }
         match (self.feedback, self.action.is_some(), self.multi(), w) {
             (true, _, _, 0..=29) => "Enter 拒绝   Tab 返回",
             (true, _, _, _) => "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
             (_, _, _, 0..=19) => "Enter 确认  Esc",
             (_, _, _, 0..=29) => "Enter 确认  Esc 取消",
-            (_, true, _, _) => "↑↓ 选择   Enter 确认   Tab 填写拒绝理由   Y/N 选择   Esc 拒绝",
+            (_, true, _, _) => "1/Y 允许   3/N 说明   Enter 确认   Esc 拒绝",
             (_, _, true, _) => "↑↓ 选择   空格 多选   Enter 确认   Esc 取消",
             _ => "↑↓ 选择   Enter 确认   Esc 取消",
         }
@@ -436,17 +402,27 @@ impl Dialog {
         rows: usize,
         pending: usize,
         screen: &mut Hits<Target>,
+        mut context: Vec<String>,
     ) -> String {
+        let total_rows = rows;
+        let rows = if self.action.is_some() {
+            rows.min(12)
+        } else {
+            rows
+        };
+        let top = total_rows - rows;
         self.visible = cols >= 24 && rows >= 9;
         if !self.visible {
-            if self.action.is_some() || self.plan {
+            if self.action.is_some() {
+                self.selected = self.count().saturating_sub(1);
+            } else if self.plan {
                 self.selected = 0;
             }
             screen.row(0, 1, 8, Target::Key("\x1b"));
             return t.frame(
                 &[t.ink(Peach, "放大终端查看请求"), t.key("Esc", "取消")],
                 cols,
-                rows,
+                total_rows,
                 None,
             );
         }
@@ -456,7 +432,7 @@ impl Dialog {
         let mut lines = self.heading(t, w, pending);
         let choices = self.list();
         let body = self.body(t, w, &choices);
-        let list = if choices.is_empty() || self.feedback {
+        let list = if choices.is_empty() || self.feedback || self.scope.editing {
             vec![]
         } else {
             menu::choices(
@@ -472,7 +448,9 @@ impl Dialog {
                 t,
                 &self.input,
                 "›",
-                if self.feedback {
+                if self.scope.editing {
+                    "修改命令前缀"
+                } else if self.feedback {
                     "填写拒绝理由，发送给模型"
                 } else {
                     &self.placeholder
@@ -513,17 +491,19 @@ impl Dialog {
         let mut cursor = None;
         if let Some(input) = writing {
             input.targets(&mut hits, lines.len(), w, Target::Input);
-            cursor = Some((2 + input.cursor.0, lines.len() + input.cursor.1));
+            cursor = Some((2 + input.cursor.0, top + lines.len() + input.cursor.1));
             lines.extend(input.lines);
         }
         let hint = self.hint(w);
         hits.shortcuts(0, lines.len(), hint, pointer::shortcut);
-        screen.place(2, 0, hits);
+        screen.place(2, top, hits);
         lines.push(t.ink(Hint, hint));
         for s in &mut lines {
             s.insert_str(0, "  ")
         }
-        t.frame(&lines, cols, rows, cursor)
+        context.resize(top, String::new());
+        context.extend(lines);
+        t.frame(&context, cols, total_rows, cursor)
     }
 }
 
@@ -588,7 +568,7 @@ mod tests {
             "worker":true,"toolName":"bash","args":{"command":"pwd"},"cwd":"/project"
         }));
         assert!(dialog.render(Theme::Plain, 80, 24, 1).contains("pwd"));
-        assert!(dialog.key("y", 24).is_none());
+        assert!(dialog.key("\x1b[A", 24).is_none());
         assert!(dialog.render(Theme::Plain, 19, 7, 1).contains("放大终端"));
         for key in ["y", "\r"] {
             assert!(dialog.key(key, 7).is_none());

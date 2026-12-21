@@ -133,13 +133,19 @@ impl Ui {
     ) -> Result<(), String> {
         let id = self.selected_key()?;
         let Some(efforts) = self.selection.efforts.get_mut(&id) else {
-            return Err("该模型没有可调的推理档位。".into());
+            return Ok(());
         };
         self.selection.focus_effort = true;
         let count = efforts.levels.len();
         efforts.selected = index
-            .filter(|n| *n < count)
-            .unwrap_or_else(|| menu::cycle(efforts.selected, count, forward));
+            .unwrap_or_else(|| {
+                if forward {
+                    efforts.selected.saturating_add(1)
+                } else {
+                    efforts.selected.saturating_sub(1)
+                }
+            })
+            .min(count - 1);
         Ok(())
     }
 
@@ -153,14 +159,29 @@ impl Ui {
         } else if kind == Picker::Permissions && is("ctrl+o") {
             self.close_picker();
             self.permission_panel("report")?;
-        } else if kind == Picker::Models && (is("left") || is("right")) {
-            self.select_effort(None, is("right"))?;
+        } else if kind == Picker::Models && ["left", "right", "home", "end"].iter().any(|s| is(s)) {
+            let end = if is("home") {
+                Some(0)
+            } else if is("end") {
+                Some(usize::MAX)
+            } else {
+                None
+            };
+            self.select_effort(end, is("right"))?;
         } else if is("enter") {
             let id = self.selected_key()?;
             if kind == Picker::Permissions {
                 self.choose_permission(&id).await?;
             } else {
-                if id == upstream::ADD {
+                if id == selection::SHOW_ALL {
+                    self.set_all_models(!self.feed.model_list.all);
+                } else if self
+                    .choices()
+                    .get(self.selected)
+                    .is_some_and(|c| c.hint.starts_with("未配置"))
+                {
+                    return Err("未配置此渠道，请用 /model add 添加上游。".into());
+                } else if id == upstream::ADD {
                     self.add_upstream()?;
                 } else {
                     self.apply_model(&id).await?;
@@ -248,7 +269,11 @@ impl Ui {
             let focused = self.choices().get(self.selected).map(|row| row.id.clone());
             let query = std::mem::take(&mut self.query);
             let previous = std::mem::take(&mut self.selection);
+            let all = self.feed.model_list.all;
             self.pick(Picker::Models);
+            if all {
+                self.set_all_models(true);
+            }
             self.query = query;
             let position = focused
                 .as_ref()
@@ -273,6 +298,11 @@ impl Ui {
         if action == "info" {
             self.feed
                 .note(false, model_catalog::details(&self.session, arg.trim())?);
+            return Ok(());
+        }
+        if key == "all" && !self.work {
+            self.pick(Picker::Models);
+            self.set_all_models(true);
             return Ok(());
         }
         if key.is_empty() || action == "refresh" {

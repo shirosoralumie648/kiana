@@ -121,6 +121,8 @@ class Onboarding(agent.Terminal):
         self.assertIn("上游返回",view)
         self.assertEqual(self.save()["contextWindow"],46080)
         self.assertNotIn("local", json.loads((self.agent/"auth.json").read_text()) if (self.agent/"auth.json").exists() else {})
+        self.send("/model","1 / 1")
+        self.key("\x1b","描述任务")
         self.chat("CATALOG-REPLY-1","/v1/chat/completions")
 
     def test_responses(self):

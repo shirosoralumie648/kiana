@@ -24,6 +24,7 @@ fn finish(feed: &mut Feed, id: &str, kind: &str, status: &str) {
 #[test]
 fn group_keeps_pending_failures_and_refusals_visible() {
     let mut feed = Feed::default();
+    feed.set_tools(ToolDisplay::Grouped);
     for name in ["a", "b", "c"] {
         finish(&mut feed, name, "read", "completed");
     }
@@ -45,7 +46,7 @@ fn group_keeps_pending_failures_and_refusals_visible() {
         assert!(open.contains(key), "{open}");
     }
     assert!(!open.contains("OUTPUT_b"));
-    feed.toggle_tool(2, 0);
+    feed.toggle_tool(3, 0);
     let inspected = screen(&mut feed);
     assert!(inspected.contains("OUTPUT_b") && !inspected.contains("OUTPUT_a"));
     feed.update("turn/completed", &json!({"turn":{"status":"completed"}}));

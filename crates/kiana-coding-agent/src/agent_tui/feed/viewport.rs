@@ -133,6 +133,32 @@ impl Feed {
         visible
     }
 
+    /// Keep the latest conversation visible above a short approval card.
+    pub(in crate::agent_tui) fn approval_context(
+        &self,
+        t: Theme,
+        w: usize,
+        height: usize,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (id, row) in self.rows.iter().enumerate().rev() {
+            if lines.len() >= height {
+                break;
+            }
+            if matches!(row, Entry::Message(..) | Entry::User(_)) {
+                lines.extend(
+                    self.block(t, w, id, row)
+                        .into_iter()
+                        .rev()
+                        .take(height - lines.len()),
+                );
+            }
+        }
+        lines.resize(height, String::new());
+        lines.reverse();
+        lines
+    }
+
     fn block(&self, t: Theme, w: usize, id: usize, row: &Entry) -> Vec<String> {
         let mut lines = Vec::new();
         match row {
@@ -207,17 +233,32 @@ impl Feed {
         let prefix = if expanded { "▾" } else { "▸" };
         let name = format!("{prefix} {}", tool_title(item));
         let duration = item["durationMs"]
-            .as_u64()
-            .map(|ms| format!("  {ms} ms"))
+            .as_f64()
+            .map(|ms| format!("  {ms:.0} ms"))
             .unwrap_or_default();
-        let right = t.ink(Hint, &format!("{state}{duration}"));
+        let exit = item["exitCode"]
+            .as_i64()
+            .map(|code| format!("  退出码 {code}"))
+            .unwrap_or_default();
+        let right = t.ink(Hint, &format!("{state}{exit}{duration}"));
         let title = clip(&name, w.saturating_sub(visible_width(&right) + 7).max(6));
         lines.push(pair(
             &format!(" {}  {}", t.ink(color, symbol), t.ink(Text, &title)),
             &right,
             w,
         ));
-        if expanded || (item["status"] == "failed" && item["type"] != "providerFailure") {
+        if !expanded
+            && self.display != ToolDisplay::Grouped
+            && item["status"] != "failed"
+            && item["status"] != "declined"
+        {
+            preview::append(item, t, w, lines);
+            return;
+        }
+        if expanded
+            || (matches!(text(&item["status"]), "failed" | "declined")
+                && item["type"] != "providerFailure")
+        {
             let body = tool_output(item);
             if body.trim().is_empty() {
                 return;
@@ -271,7 +312,7 @@ mod tests {
         for id in ["first", "second"] {
             feed.rows.push(Entry::Tool(json!({
                 "type":"commandExecution", "status":"completed", "command":"ls",
-                "id":id,"aggregatedOutput":format!("result-{id}")
+                "id":id,"aggregatedOutput":format!("result-{id}\na\nb\nc")
             })));
         }
         let view = |feed: &mut Feed| feed.viewport(Theme::Plain, 56, 15, &mut 0).lines.join("");

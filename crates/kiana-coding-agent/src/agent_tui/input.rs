@@ -212,6 +212,14 @@ impl Ui {
         if !self.work && is("shift+tab") {
             return self.cycle_permission();
         }
+        if key == "r"
+            && self.retry.ready
+            && !self.events.active()
+            && self.images.is_empty()
+            && self.draft.text.is_empty()
+        {
+            return self.retry_turn(rpc).await;
+        }
         if self.path_key(key, rows) {
             return Ok(());
         }
@@ -227,8 +235,17 @@ impl Ui {
             self.pick(Picker::Actions);
         } else if self.local_project && is("ctrl+t") {
             return self.start_files().await;
+        } else if is("tab") && self.draft.reference().is_some() {
+            // Completion can still be indexing this path.
+            self.notice = "等待路径建议，Ctrl+T 浏览文件。".into();
         } else if is("tab") && self.events.active() {
             return self.enqueue();
+        } else if self.local_project
+            && !self.work
+            && !self.events.active()
+            && self.ultra_keys.iter().any(|binding| is(binding))
+        {
+            self.toggle_ultra()?;
         } else if is("ctrl+q") {
             return self.compose_action(ComposeAction::Toggle);
         } else if is("ctrl+s") {

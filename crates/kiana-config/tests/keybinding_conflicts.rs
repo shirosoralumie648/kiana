@@ -21,7 +21,7 @@ fn no_existing_id_overwritten() {
     );
     assert_eq!(
         legacy.keys().filter(|id| id.starts_with("app.")).count(),
-        46
+        47
     );
     for (id, definition) in legacy {
         let value = &definition["defaultKeys"];

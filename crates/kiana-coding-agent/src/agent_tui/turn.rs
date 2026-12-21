@@ -1,7 +1,28 @@
 //! Messages and ordered responses on the in-process session channel.
 use super::*;
 
+#[derive(Default)]
+pub(super) struct Retry {
+    request: Option<Value>,
+    pub(super) ready: bool,
+}
+
 impl Ui {
+    pub(super) async fn retry_turn(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        self.idle()?;
+        let request = self.retry.request.as_mut().ok_or("没有可重试的消息。")?;
+        let id = Uuid::new_v4().to_string();
+        request["id"] = json!(id);
+        rpc.send(request).await.map_err(|e| e.to_string())?;
+        self.retry.ready = false;
+        self.events.start(&self.session.session_id(), &id);
+        self.started = Instant::now();
+        self.notifier.start();
+        self.progress = Default::default();
+        self.feed.note(false, "已重试上一条消息");
+        Ok(())
+    }
+
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
         if text.trim().is_empty() && self.images.is_empty() {
             return Ok(());
@@ -38,8 +59,13 @@ impl Ui {
         if busy {
             self.steering.insert(id);
         } else {
+            self.retry = Retry {
+                request: (!extension).then_some(request),
+                ready: false,
+            };
             self.events.start(&self.session.session_id(), &id);
             self.started = Instant::now();
+            self.notifier.start();
             self.progress = Default::default();
         }
         if !extension {
@@ -74,6 +100,7 @@ impl Ui {
                 } else if packet["data"]["disposition"] == "started" {
                     self.events.start(&self.session.session_id(), id);
                     self.started = Instant::now();
+                    self.notifier.start();
                     self.progress = Default::default();
                 }
                 return Ok(());
@@ -97,6 +124,7 @@ impl Ui {
             let method = msg["method"].as_str().unwrap_or_default();
             if msg.get("id").is_some() {
                 if let Some(dialog) = Dialog::new(&msg, &packet, &self.feed, &self.cwd) {
+                    self.notifier.approval(&self.session);
                     self.dialogs.push_back(dialog);
                 } else if let Some(reply) = self
                     .events
@@ -108,12 +136,25 @@ impl Ui {
                 self.dialogs.retain(|d| d.id != msg["params"]["requestId"]);
             } else {
                 if method == "turn/completed" {
+                    self.notifier.finish(
+                        &self.session,
+                        msg["params"]["turn"]["status"] != "completed",
+                    );
                     if msg["params"]["turn"]["status"] != "completed" {
                         self.queue.pause();
                     }
                     self.context_percent.take();
                 }
                 self.feed.update(method, &msg["params"]);
+                if method == "turn/completed" {
+                    self.retry.ready =
+                        self.retry.request.is_some() && msg["params"]["turn"]["status"] == "failed";
+                    if self.retry.ready {
+                        self.feed.note(false, "r 重试   ↑ 取回刚才的消息");
+                    } else {
+                        self.retry.request = None;
+                    }
+                }
                 if method == "turn/completed"
                     && msg["params"]["turn"]["status"] == "failed"
                     && let Some(label) = self.environment_source()

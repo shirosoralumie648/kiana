@@ -445,6 +445,11 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         "Tree filter: cycle backward",
     );
     add("app.model.scope", one("alt+s"), "Switch model scope");
+    add(
+        "app.ultra.toggle",
+        one("tab"),
+        "Toggle Ultra Code for new tasks",
+    );
     cockpit::append_work_and_cockpit_keybindings(&mut table);
 
     table

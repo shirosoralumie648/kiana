@@ -2,6 +2,8 @@
 use super::*;
 use commands::ACTIONS;
 
+pub(super) const SHOW_ALL: &str = "@show-all-models";
+
 impl Ui {
     fn command_rows(&self) -> Vec<Choice> {
         let mut items = Vec::new();
@@ -76,43 +78,7 @@ impl Ui {
                 }
             }
             Picker::Permissions => items = self.permission_choices(),
-            Picker::Models => {
-                let active = self.session.model();
-                let models = self.session.model_runtime().get_available_snapshot();
-                if !self.work {
-                    let hint = if models.is_empty() {
-                        "尚无可用模型 · 管理渠道"
-                    } else {
-                        "测试连接、编辑或删除渠道"
-                    };
-                    items.push(Choice::new(upstream::ADD, "添加上游…", hint));
-                }
-                for model in models {
-                    let key = format!("{}/{}", model.provider, model.id);
-                    if !self.work {
-                        self.selection
-                            .add_model(&self.session, &key, &model, active.as_ref());
-                    }
-                    let prefix = if active
-                        .as_ref()
-                        .is_some_and(|a| a.id == model.id && a.provider == model.provider)
-                    {
-                        "✓ 当前  "
-                    } else {
-                        ""
-                    };
-                    items.push(Choice::new(
-                        key,
-                        &model.id,
-                        &format!(
-                            "{prefix}{}  ·  {}  ·  {}",
-                            model.provider,
-                            model_catalog::label(self.session.model_runtime(), &model),
-                            model.api
-                        ),
-                    ));
-                }
-            }
+            Picker::Models => items = self.model_rows(false),
             Picker::Effort => {
                 for (level, current) in model_catalog::effort_options(&self.session) {
                     items.push(Choice::new(

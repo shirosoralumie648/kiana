@@ -51,6 +51,9 @@ struct Status {
     needs: usize,
     selected: Option<Selection>,
     permission: String,
+    caption: String,
+    usage: String,
+    mode: String,
 }
 struct State {
     active: Tab,
@@ -179,6 +182,9 @@ impl Navigation {
                     needs,
                     selected: current.clone(),
                     permission,
+                    caption: std::mem::take(&mut s.caption),
+                    usage: std::mem::take(&mut s.usage),
+                    mode: std::mem::take(&mut s.mode),
                 };
                 state.revision += 1;
             }

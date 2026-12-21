@@ -52,9 +52,18 @@ impl Footer {
         use kiana_tui::text::visible_width;
         let mut actions = Vec::new();
         let count = status.needs + peer.needs;
-        let right = format!("{} · 需要你 {count} ", status.permission);
+        let mut right = format!("{} · 需要你 {count} ", status.permission);
+        if !status.usage.is_empty()
+            && visible_width(&right) + visible_width(&status.usage) + 25 <= width
+        {
+            right = format!("{} · {right}", status.usage);
+        }
         let space = width.saturating_sub(visible_width(&right) + 4);
         let mut left = "  ".to_owned();
+        if !status.mode.is_empty() && space > 24 {
+            left.push_str(&status.mode);
+            left.push_str(" · ");
+        }
         if let Some(m) = &status.selected {
             let effort = format!("{:?}", m.level).to_ascii_lowercase();
             for (item, command) in [
@@ -77,7 +86,17 @@ impl Footer {
             actions.push((2..visible_width(&left), "/model"));
         }
         if let Some(x) = style::right_start(&left, &right, width) {
-            actions.push((x..x + visible_width(&status.permission), "/permissions"));
+            let offset = if !status.usage.is_empty() && right.starts_with(&status.usage) {
+                let len = visible_width(&status.usage);
+                actions.push((x..x + len, "/context"));
+                len + 3
+            } else {
+                0
+            };
+            actions.push((
+                x + offset..x + offset + visible_width(&status.permission),
+                "/permissions",
+            ));
         }
         let text = style::pair(
             &theme.ink(Strong, &left),
@@ -91,6 +110,15 @@ impl Footer {
 const SWITCH: &str = "Ctrl+Tab / F12 切换 ";
 
 impl Link {
+    /// Merge short-window Agent status into the shell's existing rows.
+    pub(crate) fn agent_summary(&self, caption: String, usage: String, mode: String) {
+        let mut state = self.state.borrow_mut();
+        let status = &mut state.status[self.tab as usize];
+        status.caption = caption;
+        status.usage = usage;
+        status.mode = mode;
+    }
+
     pub(in crate::terminal_ui) fn decorate(&self, frame: String, size: (usize, usize)) -> String {
         if !enabled(size) {
             return frame;
@@ -118,6 +146,17 @@ impl Link {
             format!("{activity}{SWITCH}")
         } else {
             SWITCH.to_owned()
+        };
+        let space = width.saturating_sub(
+            kiana_tui::text::visible_width(&tabs) + kiana_tui::text::visible_width(&right) + 5,
+        );
+        let tabs = if !current.caption.is_empty() && space > 8 {
+            format!(
+                "{tabs}   {}",
+                t.ink(Hint, &style::clip(&current.caption, space))
+            )
+        } else {
+            tabs
         };
         let top = style::pair(&tabs, &t.ink(Hint, &right), width);
         let bottom = Footer::build(t, width, current, peer);

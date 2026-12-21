@@ -67,19 +67,21 @@ impl Ui {
         let model = readonly_commands::selected_model_id(&self.session)
             .and_then(|id| self.session.model().map(|m| format!("{}/{id}", m.provider)))
             .unwrap_or_else(|| "未选模型   /model 选择".into());
+        let home = kiana_core::home_dir();
+        let display_path = |path: &Path| status_path(path, home.as_deref(), 56);
         let mut lines = vec![
             format!("当前会话   ·   {}   ·   {}", self.permission().1, model),
             format!(
                 "消息 {} 条   ·   工具调用 {} 次   ·   输入 {:.0}   输出 {:.0} tokens",
                 stats.total_messages, stats.tool_calls, stats.tokens.input, stats.tokens.output
             ),
-            format!("工作目录   {}", self.cwd),
-            format!("全局配置   {}", global.display()),
-            format!("项目配置   {}", project.display()),
+            format!("工作目录   {}", display_path(Path::new(&self.cwd))),
+            format!("全局配置   {}", display_path(&global)),
+            format!("项目配置   {}", display_path(&project)),
             format!("会话编号   {}", stats.session_id),
         ];
         if let Some(path) = stats.session_file {
-            lines.push(format!("会话文件   {path}"));
+            lines.push(format!("会话文件   {}", display_path(Path::new(&path))));
         }
         lines.extend(self.environment_source());
         lines.extend(self.feed.extension_lines());
@@ -112,5 +114,115 @@ impl Ui {
             report.turn_context_tokens,
             report.tool_tokens
         ))
+    }
+}
+
+// Shorten only the displayed status projection; the session keeps its full path.
+fn status_path(path: &Path, home: Option<&Path>, width: usize) -> String {
+    use kiana_tui::text::{get_grapheme_segmenter, grapheme_width, visible_width};
+    let displayed = if let Some(home) = home.filter(|home| !home.as_os_str().is_empty())
+        && let Ok(rest) = path.strip_prefix(home)
+    {
+        if rest.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
+        }
+    } else {
+        path.display().to_string()
+    };
+    if visible_width(&displayed) <= width {
+        return displayed;
+    }
+    // Retain the filename and the root, dropping intermediate directories first.
+    if let Some(last) = displayed.rfind(['/', '\\']) {
+        let prefix = if displayed.starts_with('~') {
+            "~"
+        } else if displayed.starts_with('/') {
+            ""
+        } else {
+            displayed.split(['/', '\\']).next().unwrap_or("")
+        };
+        let candidate = format!(
+            "{prefix}{}…{}{}",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            &displayed[last + 1..]
+        );
+        if visible_width(&candidate) <= width {
+            return candidate;
+        }
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let target_left = width.saturating_sub(1) / 2;
+    let target_right = width.saturating_sub(1) - target_left;
+    let parts: Vec<_> = get_grapheme_segmenter()
+        .segment(&displayed)
+        .map(|p| p.segment)
+        .collect();
+    let mut left = String::new();
+    let mut used = 0;
+    for part in &parts {
+        let w = grapheme_width(part);
+        if used + w > target_left {
+            break;
+        }
+        left.push_str(part);
+        used += w;
+    }
+    let mut right = Vec::new();
+    used = 0;
+    for part in parts.iter().rev() {
+        let w = grapheme_width(part);
+        if used + w > target_right {
+            break;
+        }
+        right.push(*part);
+        used += w;
+    }
+    right.reverse();
+    format!("{left}…{}", right.concat())
+}
+
+#[cfg(test)]
+mod status_path_tests {
+    use super::*;
+    use kiana_tui::text::visible_width;
+
+    #[test]
+    fn abbreviates_home_and_long_paths_only_for_display() {
+        let home = Path::new("/home/alice");
+        assert_eq!(status_path(home, Some(home), 56), "~");
+        assert_eq!(
+            status_path(&home.join("project").join("file.jsonl"), Some(home), 56),
+            format!(
+                "~{}project{}file.jsonl",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert_eq!(
+            status_path(Path::new("/home/alice2/file"), Some(home), 56),
+            "/home/alice2/file"
+        );
+        let long = home
+            .join("very-long-project-directory-name")
+            .join("another-directory")
+            .join("session.jsonl");
+        let displayed = status_path(&long, Some(home), 32);
+        assert!(
+            displayed.starts_with('~')
+                && displayed.contains('…')
+                && displayed.ends_with("session.jsonl")
+        );
+        assert!(visible_width(&displayed) <= 32);
+        let unicode = status_path(
+            Path::new("/a/这是很长很长很长很长很长的文件名称.jsonl"),
+            None,
+            16,
+        );
+        assert!(visible_width(&unicode) <= 16 && unicode.ends_with(".jsonl"));
     }
 }

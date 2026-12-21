@@ -135,6 +135,24 @@ impl Refresh {
     }
 }
 
+/// A catalog entry only describes a model. Check the provider's live auth
+/// result too, including explicit anonymous gateways and virtual providers.
+/// Never run a credential command on the UI thread.
+pub(crate) fn available(session: &AgentSession) -> Vec<Model> {
+    let runtime = session.model_runtime();
+    let mut ready = std::collections::HashMap::new();
+    runtime
+        .get_available_snapshot()
+        .into_iter()
+        .filter(|model| {
+            *ready.entry(model.provider.clone()).or_insert_with(|| {
+                runtime.has_configured_auth(&model.provider)
+                    && runtime.get_provider_auth_status(&model.provider).configured
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn lookup(session: &AgentSession, id: &str) -> Result<Model, String> {
     if id.is_empty() {
         return session
@@ -142,7 +160,7 @@ pub(crate) fn lookup(session: &AgentSession, id: &str) -> Result<Model, String> 
             .filter(|_| readonly_commands::selected_model_id(session).is_some())
             .ok_or_else(|| "尚未选择模型。请用 /model 查看可用模型。".to_owned());
     }
-    let models = session.model_runtime().get_available_snapshot();
+    let models = available(session);
     if let Some(model) = models
         .iter()
         .find(|m| format!("{}/{}", m.provider, m.id) == id)
@@ -294,8 +312,16 @@ pub(crate) fn details(session: &AgentSession, id: &str) -> Result<String, String
         label(runtime, &model),
         clean(&model.api),
         origin(fields.api),
-        number(model.context_window),
-        origin(fields.context_window),
+        number(
+            model
+                .context_window
+                .filter(|_| fields.context_window != FieldSource::Unknown)
+        ),
+        if fields.context_window == FieldSource::Unknown {
+            "在 models.json 为模型填写 contextWindow"
+        } else {
+            origin(fields.context_window)
+        },
         number(model.max_tokens),
         origin(fields.max_tokens),
         capability(Some(profile.image_input), fields.image_input),

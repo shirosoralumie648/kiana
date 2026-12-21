@@ -24,14 +24,7 @@ pub enum TransportErrorKind {
 impl TransportErrorKind {
     /// Whether another attempt can succeed without a configuration change.
     pub const fn is_retryable(self) -> bool {
-        matches!(
-            self,
-            Self::DnsFailed
-                | Self::ConnectionRefused
-                | Self::ConnectionReset
-                | Self::Network
-                | Self::Timeout
-        )
+        matches!(self, Self::ConnectionReset | Self::Network | Self::Timeout)
     }
 
     fn guidance(self, local: bool) -> (&'static str, &'static str) {
@@ -152,6 +145,22 @@ impl HttpError {
         self.kind
     }
 
+    /// Recognize local transport failures after a provider converts its
+    /// structured error to the string carried by an assistant message.
+    pub fn unreachable_endpoint(message: &str) -> bool {
+        let Some((reason, _)) = message.split_once(". Target endpoint ") else {
+            return false;
+        };
+        [
+            TransportErrorKind::DnsFailed,
+            TransportErrorKind::ConnectionRefused,
+        ]
+        .iter()
+        .any(|kind| {
+            reason.ends_with(kind.guidance(false).0) || reason.ends_with(kind.guidance(true).0)
+        })
+    }
+
     /// Returns the diagnostic origin, with all request credentials and other URL components removed.
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
@@ -195,7 +204,9 @@ mod tests {
         assert!(error.message.contains("local service"));
         assert!(error.message.contains("`ollama serve`"));
         assert!(!format!("{error:?}").contains("private-"));
-        assert!(error.is_retryable());
+        assert!(!error.is_retryable());
+        assert!(!TransportErrorKind::DnsFailed.is_retryable());
+        assert!(TransportErrorKind::Timeout.is_retryable());
     }
 
     #[test]

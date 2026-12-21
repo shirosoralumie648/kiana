@@ -120,8 +120,8 @@ pub struct ProviderRetryOptions {
 /// `isRetryableProviderError(error)`：镜像 OpenAI/Anthropic SDK 的策略。
 ///
 /// 判定顺序（靠前的规则优先）：
-/// 1. 响应头 `x-should-retry` 精确等于 `"true"` / `"false"`（区分大小写）时直接决定
-///    （等价于 typed `isRetryable`）；
+/// 1. 已诊断出的 DNS 失败或目标拒绝连接立即返回。其余错误遵循
+///    `x-should-retry` 的布尔值（区分大小写）。
 /// 2. `status` 为 `None`（连接/传输层失败）→ 可重试；
 /// 3. 否则使用请求策略的 [`crate::request_policy::RETRYABLE_STATUS_CODES`] 集合
 ///    （含 425/529，与 `request_policy::is_retryable_provider_error` 保持单一事实来源）。
@@ -129,11 +129,10 @@ pub struct ProviderRetryOptions {
 /// `no_retry_statuses` **不在**这里判断：[`retry_provider_request`] 在本函数返回 `true`
 /// 之后才应用它。
 pub fn is_retryable_provider_error(error: &ProviderError) -> bool {
-    let header_retry = match error.header("x-should-retry").as_deref() {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        _ => None,
-    };
+    if error.status.is_none() && crate::http::HttpError::unreachable_endpoint(&error.message) {
+        return false;
+    }
+    let header_retry = error.header("x-should-retry").and_then(|s| s.parse().ok());
     // 把 HTTP 头当作 typed `isRetryable`，与 request_policy 的分类/重试口径一致。
     let typed = crate::request_policy::TypedProviderError {
         status: error.status,
@@ -142,7 +141,6 @@ pub fn is_retryable_provider_error(error: &ProviderError) -> bool {
         ..crate::request_policy::TypedProviderError::default()
     };
     match error.status {
-        // 传输层失败没有状态码：保持“可重试”的既有语义。
         None => header_retry.unwrap_or(true),
         Some(_) => crate::request_policy::is_retryable_provider_error(
             Some(&typed),

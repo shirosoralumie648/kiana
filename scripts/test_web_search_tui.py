@@ -84,7 +84,7 @@ class Search(agent.Terminal):
 
     def test_permission(self):
         self.begin()
-        self.key("\x1b[B\r", "检索检查完毕")
+        self.key("1", "检索检查完毕")
         (fields, headers), = self.server.searches
         self.assertEqual(fields, {"q": ["苹果 & <fruit>"], "format": ["json"], "time_range": ["day"]})
         self.assertNotIn("authorization", {k.lower() for k in headers})
@@ -101,7 +101,7 @@ class Search(agent.Terminal):
 
     def test_offline(self):
         self.begin()
-        self.key("\x1b[B\r", "检索检查完毕")
+        self.key("1", "检索检查完毕")
         self.assertFalse(self.server.searches)
         self.assertIn("离线模式", str(self.requests[-1]["messages"][-1]))
         self.quit()

@@ -57,6 +57,8 @@ kiana devices usage --json
 
 ### 账号目录与模型详情
 
+在 Agent 输入 `/model` 默认只列可用渠道的模型，最近用过的三款排在前面。选择「显示全部」或在筛选框输入 `all` 切换到完整目录。未配置的模型会标出渠道，先用 `/model add` 配好连接再切换。选中模型后可以按左右方向键一步步调整思考强度，也可以按 `Home` 或 `End` 选最低或最高档。
+
 常规会话在解析默认模型和 `--model` 前尝试读取账号目录，默认最多等 2.5 秒。直接打开 Agent 或 Work 时，五分钟内验证过的账号目录可立即复用。新增渠道、切换凭据、缓存过期或启动参数带有任务、模型或模型范围时，会重新查询相应渠道。指定单一渠道时优先查该渠道。`kiana --list-models` 会主动查询已配置的渠道，最多等 15 秒。首次显式指定渠道和本地尚无资料的模型时，也使用 15 秒的查询时限。自动发现支持 OpenAI 兼容的 Chat Completions 和 Responses、Anthropic Messages 以及 Google Generative AI。需要 OAuth、凭据命令或扩展自管的渠道沿用原本的认证和目录流程。无鉴权的本地服务要显式设置 `"auth": {"kind":"none"}`。OpenRouter 使用 [按账号偏好过滤的模型列表](https://openrouter.ai/docs/client-sdks/typescript/api-reference/models/models)。明确标注为嵌入、语音或其他非对话用途的条目不会作为新对话模型导入。
 
 临时提供 `--api-key` 或 `--api-key-stdin` 时，建议同时指定 `--provider 渠道 --model 型号`。这样即使本机还没有这个型号，也能先用该密钥读取指定渠道的列表。如果还不知道型号，可使用 `kiana --provider 渠道 --api-key-stdin --list-models`，从标准输入读取临时密钥。指定 `--provider` 后只查询和展示该渠道。若 `渠道/型号` 同时是另一已配置渠道上的完整模型 ID，临时密钥请求会在发出前停止，请分别传入 `--provider` 和 `--model`。`--ephemeral` 跳过启动时的联网发现。

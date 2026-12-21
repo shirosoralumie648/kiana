@@ -20,6 +20,8 @@ mod inspector;
 mod local_actions;
 mod local_config;
 mod local_reports;
+mod model_list;
+mod notify;
 mod panels;
 mod paths;
 mod picker;
@@ -84,6 +86,10 @@ pub(crate) enum Exit {
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
     ultra: crate::terminal_ui::ultra::Panel,
+    ultra_mode: bool,
+    notifier: notify::Notifier,
+    retry: turn::Retry,
+    ultra_keys: Vec<String>,
     upstream: Option<upstream::Wizard>,
     hits: Hits<Target>,
     session: AgentSession,
@@ -100,7 +106,7 @@ struct Ui {
     steering: HashSet<String>,
     feed: Feed,
     // Computing a projection can traverse the entire session branch.
-    context_percent: std::cell::OnceCell<Option<f64>>,
+    context_percent: std::cell::OnceCell<Option<(String, bool)>>,
     dialogs: VecDeque<Dialog>,
     draft: Editor,
     wrap: Option<usize>,
@@ -151,6 +157,10 @@ impl Ui {
             hits: Hits::new(0, 0),
             nav: Default::default(),
             ultra: Default::default(),
+            ultra_mode: false,
+            notifier: Default::default(),
+            retry: Default::default(),
+            ultra_keys: Self::ultra_keys(&session),
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, opts.local_project),
             session,
             sessions: Default::default(),
@@ -228,11 +238,7 @@ impl Ui {
             && ui.draft.text.is_empty()
             && ui.feed.empty()
             && readonly_commands::selected_model_id(&ui.session).is_none()
-            && ui
-                .session
-                .model_runtime()
-                .get_available_snapshot()
-                .is_empty()
+            && model_catalog::available(&ui.session).is_empty()
             && !kiana_core::config::is_offline_mode_enabled()
             && !ui.session.settings_manager().load_policy().read_only
             && !ui
@@ -405,6 +411,7 @@ pub(crate) async fn open(
     let mut last_dialog = None;
     let mut last = Instant::now();
     loop {
+        ui.notifier.focus(screen.focused());
         let was_open = ui.approvals.active();
         dirty |= ui.poll_updates(rpc).await?;
         dirty |= ui.shared_updates(rpc).await;

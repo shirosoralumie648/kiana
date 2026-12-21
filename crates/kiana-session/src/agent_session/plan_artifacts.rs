@@ -381,7 +381,10 @@ pub(super) fn assistant_error_is_retryable(
     let raw = message.error_message.as_deref();
     // A connection that consumed its entire time budget should be reported
     // now. Retrying here would multiply that budget before the user sees it.
-    if raw.is_some_and(|v| v.contains("The network request timed out. Target endpoint ")) {
+    if raw.is_some_and(|v| {
+        v.contains("The network request timed out. Target endpoint ")
+            || kiana_ai::http::HttpError::unreachable_endpoint(v)
+    }) {
         return false;
     }
     let status = raw.and_then(provider_status_from_message);

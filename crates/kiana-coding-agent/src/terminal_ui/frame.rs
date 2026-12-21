@@ -9,6 +9,7 @@ struct Device {
     last: String,
     on_exit: String,
     inline: bool,
+    focused: bool,
     mouse: Capture,
 }
 
@@ -31,6 +32,7 @@ impl Device {
         } else {
             term.write("\x1b[?1049h\x1b[2J\x1b[H");
         }
+        term.write("\x1b[?1004h");
         let mouse = Capture::new();
         if mouse.enabled {
             term.write(mouse::ON);
@@ -38,6 +40,7 @@ impl Device {
         Self {
             term,
             mouse,
+            focused: true,
             pending,
             last: String::new(),
             on_exit: String::new(),
@@ -60,6 +63,10 @@ impl Device {
         }
         let mut inputs = Vec::new();
         for data in std::mem::take(&mut *self.pending.borrow_mut()) {
+            if matches!(data.as_str(), "\x1b[I" | "\x1b[O") {
+                self.focused = data == "\x1b[I";
+                continue;
+            }
             if let Some(input) = self.mouse.decode(data) {
                 if let Input::Capture(on) = input {
                     self.term.write(if on { mouse::ON } else { mouse::OFF });
@@ -106,6 +113,7 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        self.term.write("\x1b[?1004l");
         if self.mouse.enabled {
             self.term.write(mouse::OFF);
         }
@@ -167,7 +175,14 @@ impl Screen {
     ) -> Option<super::shell::Link> {
         if self.active() {
             let term = std::env::var("TERM").unwrap_or_default();
-            let delay = session.settings_manager().unframed_paste_delay(&term);
+            let settings = session.settings_manager();
+            let delay = settings.unframed_paste_delay(&term);
+            if settings.get_settings().ui.and_then(|ui| ui.mouse)
+                == Some(kiana_config::settings::schema::MouseMode::Off)
+                && std::env::var_os("KIANA_TUI_MOUSE").is_none()
+            {
+                self.device.borrow_mut().select_text();
+            }
             self.device
                 .borrow_mut()
                 .term
@@ -178,6 +193,10 @@ impl Screen {
     pub(crate) fn link(&self) -> Option<super::shell::Link> {
         self.link.clone()
     }
+    pub(crate) fn focused(&self) -> bool {
+        self.active() && self.device.borrow().focused
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.link.as_ref().is_none_or(|l| l.active())
     }

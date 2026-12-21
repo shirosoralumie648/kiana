@@ -136,7 +136,7 @@ impl Ui {
     }
 
     pub(super) fn scope_rows(&self) -> Vec<Choice> {
-        let models = self.session.model_runtime().get_available_snapshot();
+        let models = model_catalog::available(&self.session);
         let scoped = self.session.scoped_models();
         models
             .iter()
@@ -166,7 +166,7 @@ impl Ui {
         let (provider, model_id): (String, String) =
             serde_json::from_value(kiana_json::parse_native(id).map_err(|_| "无效的模型。")?)
                 .map_err(|_| "无效的模型。")?;
-        let models = self.session.model_runtime().get_available_snapshot();
+        let models = model_catalog::available(&self.session);
         let model = models
             .iter()
             .find(|m| m.provider == provider && m.id == model_id)

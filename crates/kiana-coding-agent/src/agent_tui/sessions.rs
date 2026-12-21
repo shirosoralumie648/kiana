@@ -101,6 +101,7 @@ impl Ui {
         self.scroll = 0;
         self.context_percent.take();
         self.steering.clear();
+        self.retry = Default::default();
         self.files = files::FileMenu::default();
     }
 
@@ -291,6 +292,7 @@ impl Ui {
         self.close_picker();
         self.session = rpc.current_session();
         self.fast = None;
+        self.ultra_mode = false;
         self.catalog = Default::default();
         self.reset_conversation(old);
         self.events = Events::default();

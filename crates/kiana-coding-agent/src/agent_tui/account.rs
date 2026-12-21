@@ -126,6 +126,7 @@ impl Ui {
             .map_err(|e| format!("项目资源重载失败  ·  {e}"))?;
         self.session.refresh_context();
         self.refresh_preferences();
+        self.ultra_keys = Self::ultra_keys(&self.session);
         self.theme = Theme::from_setting(self.session.settings_manager().get_theme().as_deref());
         self.context_percent.take();
         let catalog = rpc

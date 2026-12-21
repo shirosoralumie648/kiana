@@ -94,6 +94,22 @@ class Repository(mouse.Mouse):
 
 
 class Compare(Repository):
+    def test_idle_tab_routes_through_preview_and_can_be_rebound(self):
+        self.key("\t", "Ultra 开")
+        self.send("修复相册", "候选草稿")
+        self.assertIn("修复相册", "".join(self.rows().values()))
+        self.key(ESC, "Ultra 开")
+        self.key("\t", "Ultra 已关闭")
+        (self.root / "agent" / "keybindings.json").write_text(
+            json.dumps({"app.ultra.toggle": "alt+u"}))
+        self.send("/reload", "已重载")
+        self.key("\x1bu", "Ultra 开")
+        self.key("\x1bu", "Ultra 已关闭")
+        self.assertFalse(self.requests)
+        self.assertEqual(len(self.trees()), 1)
+        self.quit()
+
+
     def test_local_edits_and_cancel_are_free(self):
         self.send("/ultra 修复 X", "首轮按满窗口估算")
         self.point("A 增加", "方案 3 详情")

@@ -552,12 +552,20 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | `locale` | string | — | 界面语言标识；缺失时回退旧键 `language`，再回退 `"en"` |
 | `outputLanguage` | string | — | 模型回答语言，顶层 `output_language` 缺省时使用 |
 | `thinking` | string | `"collapsed"` | Agent 中模型返回的思考文本可选 `hidden` 隐藏、`collapsed` 完成后收起或 `expanded` 完成后展开。只影响显示，推理强度在 `/effort` 调整。 |
+| `tools` | `compact` / `grouped` / `detailed` | `compact` | Agent 工具显示：默认仅合并连续读取和搜索并显示修改、命令摘要；`grouped` 按轮合并成功工具；`detailed` 默认展开。也可在 `/settings` 修改。 |
+| `notify` | `bell` / `osc9` / `command` / `off` | `bell` | Agent 任务结束、停止或等待审批时的提醒方式；任务至少运行 10 秒或终端报告失焦时触发。 |
+| `notifyCommand` | string[] | — | `notify` 为 `command` 时使用的可执行文件及参数数组，须和 `notify: "command"` 一同写在用户 `settings.json` 中。 |
+| `mouse` | `on` / `off` | `on` | 控制原生终端启动时的鼠标操作。`off` 保留终端原有选字行为。 |
 | `paste.enabled` | bool | `true` | 超过任一阈值时折叠粘贴。设为 `false` 时直接插入全文 |
 | `paste.maxLines` | number | `20` | 超过该行数时折叠粘贴 |
 | `paste.maxChars` | number | `2000` | 超过该字符数时折叠粘贴 |
 | `paste.bracketed` | bool | 按终端类型判断 | 是否使用带标记的粘贴；不支持时可设为 `false` 启用时间间隔判断 |
 | `paste.burstMs` | number | `8` | 无标记粘贴的时间间隔，最大 100 毫秒；设为 `0` 关闭时间判断 |
 | `exit_transcript` | bool | `false` | 退出时在终端输出对话文字；不包含思考、工具输出、附件或未发送草稿 |
+
+自定义提醒例如 `{"ui":{"notify":"command","notifyCommand":["/usr/bin/notify-send","Kiana 任务状态已更新"]}}`。命令及参数直接执行，不经过 shell；项目配置不能提供命令；用户配置文件须位于工作目录之外且不是符号链接，否则命令不会执行。可执行文件必须是工作目录之外的绝对路径，或能在工作目录之外的绝对 `PATH` 目录中找到。该命令没有标准输入，运行超过 5 秒会被停止；终端环境和操作系统决定通知是否可见。
+
+Agent 本地项目中，空闲时默认按 `Tab` 开关 Ultra Code。路径补全和运行中的消息排队优先使用 `Tab`。可在当前 Agent 数据目录的 `keybindings.json` 配置 `"app.ultra.toggle"`，例如 `{"app.ultra.toggle":"alt+u"}`，再执行 `/reload`。此键位不改变 `/model` 面板中 `Tab` 选择保存范围的行为。
 
 模型回答语言依次采用显式会话参数、合并设置中的顶层 `output_language`、`ui.outputLanguage`、旧键 `ui.output_language`，再回退到 `KIANA_OUTPUT_LANGUAGE` 和 `auto`。空串和纯空白值视为未设置。
 
@@ -633,7 +641,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | 通知总开关。当前原生界面在终端内提示待办和错误，未接入该开关 |
-| `osc9` | bool | `false` | OSC 9 独立通道开关，须显式启用。当前终端没有发送该类通知 |
+| `osc9` | bool | `false` | OSC 9 独立通道开关，须显式启用。此旧字段不控制当前 Agent 的 `ui.notify: "osc9"` 提醒 |
 
 这两个键仍保留在设置 schema 和配置读取器中，但不能据此判断它们会控制当前 Agent 会话的通知。OSC 9 由支持该序列的终端本地处理，与 `KIANA_OFFLINE` 无关。
 
