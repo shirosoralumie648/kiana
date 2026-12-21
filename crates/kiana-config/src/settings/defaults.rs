@@ -42,8 +42,8 @@ impl Default for PasteSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_lines: 10,
-            max_chars: 1000,
+            max_lines: 20,
+            max_chars: 2000,
         }
     }
 }

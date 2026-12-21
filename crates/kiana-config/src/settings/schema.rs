@@ -85,7 +85,7 @@ pub use cloud::{BackupContent, BackupScope, BackupSettings, PmSettings};
 mod http_hooks;
 mod memory;
 mod ui;
-pub use ui::{ThinkingDisplay, UiSettings};
+pub use ui::{MouseMode, NotifyMode, ThinkingDisplay, ToolDisplay, UiSettings};
 
 use http_hooks::validate_http_hook_security;
 pub(super) use http_hooks::{
@@ -910,6 +910,8 @@ settings_object! {
         enabled: bool = "enabled",
         max_lines: f64 = "maxLines",
         max_chars: f64 = "maxChars",
+        bracketed: bool = "bracketed",
+        burst_ms: u64 = "burstMs",
     }
 }
 
@@ -1193,6 +1195,7 @@ settings_object! {
 
 settings_object! {
     pub struct ToolsSettings {
+        output_token_limit: u64 = "outputTokenLimit",
         read: ReadSettings = "read",
         find: FindSettings = "find",
         ls: LsSettings = "ls",
@@ -1538,6 +1541,7 @@ settings_object! {
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
+        fast_model: String = "fastModel",
         fast_mode: bool = "fastMode",
         fast_mode_per_session_opt_in: bool = "fastModePerSessionOptIn",
         text_verbosity: TextVerbositySetting = "textVerbosity",
@@ -1647,6 +1651,7 @@ settings_object! {
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
+        fast_model: String = "fastModel",
         fast_mode: bool = "fastMode",
         fast_mode_per_session_opt_in: bool = "fastModePerSessionOptIn",
         text_verbosity: TextVerbositySetting = "textVerbosity",

@@ -145,6 +145,8 @@ pub(crate) fn compose(
     let pad = usize::from(padded && height >= 3);
     let w = width.saturating_sub(indent + 1).max(2);
     let cap = height.saturating_sub(2 * pad).clamp(1, 7);
+    let preview = editor.projection();
+    let editor = preview.as_ref().unwrap_or(editor);
     let view = if cap == 1 && !editor.text.contains('\n') {
         editor.window(w)
     } else {

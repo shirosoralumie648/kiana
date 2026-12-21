@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use crate::stdin::{MAX_PASTE_BYTES, StdinEvent};
 
-const CHARACTER_GAP: Duration = Duration::from_millis(8);
 const PASTE_IDLE: Duration = Duration::from_millis(120);
 const FAST_RUN_CHARS: usize = 3;
 
 #[derive(Default)]
 pub(super) struct PasteBurst {
+    gap: Option<Duration>,
     last_text: Option<Instant>,
     fast_ascii_count: usize,
     buffered: Option<Buffered>,
@@ -22,8 +22,24 @@ struct Buffered {
     truncated: bool,
 }
 
+impl super::ProcessTerminal {
+    /// Use the legacy timing heuristic only when the host lacks bracketed
+    /// paste. The normal path never guesses from how stdin split a read.
+    pub fn set_unframed_paste_delay(&mut self, millis: Option<u64>) {
+        self.paste_burst = PasteBurst {
+            gap: millis
+                .filter(|n| *n != 0)
+                .map(|n| Duration::from_millis(n.min(100))),
+            ..PasteBurst::default()
+        };
+    }
+}
+
 impl PasteBurst {
     pub(super) fn feed(&mut self, now: Instant, events: Vec<StdinEvent>) -> Vec<StdinEvent> {
+        if self.gap.is_none() {
+            return events;
+        }
         let mut output: Vec<_> = self.poll(now).into_iter().collect();
         let mut events = events.into_iter().peekable();
         while let Some(event) = events.next() {
@@ -33,6 +49,13 @@ impl PasteBurst {
                     output.extend(self.flush());
                     self.last_text = None;
                     self.fast_ascii_count = 0;
+                    // A real frame proves that timing inference is unnecessary.
+                    if matches!(event, StdinEvent::Paste(_)) {
+                        self.gap = None;
+                        output.push(event);
+                        output.extend(events);
+                        break;
+                    }
                     output.push(event);
                     continue;
                 }
@@ -55,7 +78,7 @@ impl PasteBurst {
             .any(|text| !matches!(text.as_str(), "\r" | "\n" | "\t"));
         let fast = self
             .last_text
-            .is_some_and(|last| now.saturating_duration_since(last) < CHARACTER_GAP);
+            .is_some_and(|last| now.saturating_duration_since(last) < self.gap.unwrap_or_default());
         if self.buffered.is_some() || has_enter && run.len() > 1 {
             let buffer = self.buffered.get_or_insert_with(|| Buffered {
                 last_input: now,
@@ -109,7 +132,7 @@ impl PasteBurst {
         let idle = if buffer.confirmed {
             PASTE_IDLE
         } else {
-            CHARACTER_GAP
+            self.gap.unwrap_or_default()
         };
         if now.saturating_duration_since(buffer.last_input) >= idle {
             self.flush()
@@ -147,7 +170,10 @@ mod tests {
     #[test]
     fn split_paste_buffers_newlines_and_later_text_until_quiet() {
         let now = Instant::now();
-        let mut burst = PasteBurst::default();
+        let mut burst = PasteBurst {
+            gap: Some(Duration::from_millis(8)),
+            ..Default::default()
+        };
         assert_eq!(burst.feed(now, vec![data("字")]), [data("字")]);
         assert!(
             burst
@@ -180,7 +206,10 @@ mod tests {
     #[test]
     fn immediate_ime_input_and_a_single_enter_remain_normal_keys() {
         let now = Instant::now();
-        let mut burst = PasteBurst::default();
+        let mut burst = PasteBurst {
+            gap: Some(Duration::from_millis(8)),
+            ..Default::default()
+        };
         assert_eq!(
             burst.feed(now, vec![data("汉"), data("字")]),
             [data("汉"), data("字")]
@@ -197,7 +226,10 @@ mod tests {
     #[test]
     fn rapid_ascii_protects_enter_without_waiting_for_the_following_line() {
         let now = Instant::now();
-        let mut burst = PasteBurst::default();
+        let mut burst = PasteBurst {
+            gap: Some(Duration::from_millis(8)),
+            ..Default::default()
+        };
         assert_eq!(
             burst.feed(now, vec![data("a"), data("b"), data("c")]),
             [data("a"), data("b"), data("c")]
@@ -217,7 +249,10 @@ mod tests {
     #[test]
     fn escape_and_framed_paste_keep_their_order_and_identity() {
         let now = Instant::now();
-        let mut burst = PasteBurst::default();
+        let mut burst = PasteBurst {
+            gap: Some(Duration::from_millis(8)),
+            ..Default::default()
+        };
         let framed = StdinEvent::Paste("actual framed paste".to_owned());
         assert_eq!(
             burst.feed(

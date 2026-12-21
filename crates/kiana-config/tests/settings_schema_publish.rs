@@ -178,7 +178,7 @@ fn schema_covers_exact_known_keys() {
 fn schema_covers_static_defaults() {
     let mut defaults = serde_json::to_value(SETTINGS_DEFAULTS.to_settings()).unwrap();
     defaults["workbench"] = json!({"enabled": false, "readonly": false});
-    defaults["ui"] = json!({"paste": {"enabled": true, "maxLines": 10, "maxChars": 1000}, "thinking": "collapsed"});
+    defaults["ui"] = json!({"paste": {"enabled": true, "maxLines": 20, "maxChars": 2000}, "thinking": "collapsed"});
     defaults["diff"] = json!({
         "syntaxHighlight": false, "wordLevel": false, "contextLines": 3, "showLineNumbers": true
     });

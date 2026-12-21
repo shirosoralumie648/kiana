@@ -314,6 +314,11 @@ impl_settings_merge!(UiSettings {
     output_language: "outputLanguage": (scalar),
     paste: "paste": (object PasteSettingsInput),
     thinking: "thinking": (scalar),
+    exit_transcript: "exit_transcript": (scalar),
+    tools: "tools": (scalar),
+    notify: "notify": (scalar),
+    notify_command: "notifyCommand": (scalar),
+    mouse: "mouse": (scalar),
 });
 
 impl_settings_merge!(NotificationsSettings {
@@ -330,6 +335,8 @@ impl_settings_merge!(PasteSettingsInput {
     enabled: "enabled": (scalar),
     max_lines: "maxLines": (scalar),
     max_chars: "maxChars": (scalar),
+    bracketed: "bracketed": (scalar),
+    burst_ms: "burstMs": (scalar),
 });
 
 impl_settings_merge!(DiffSettingsInput {
@@ -468,6 +475,7 @@ impl_settings_merge!(Settings {
     sandbox: "sandbox": (scalar),
     memory: "memory": (typed_json_object),
     fallback_models: "fallbackModels": (scalar),
+    fast_model: "fastModel": (scalar),
     fast_mode: "fastMode": (scalar),
     fast_mode_per_session_opt_in: "fastModePerSessionOptIn": (scalar),
     text_verbosity: "textVerbosity": (scalar),

@@ -17,6 +17,34 @@ settings_enum! {
     }
 }
 
+settings_enum! {
+    #[derive(Default)]
+    pub enum ToolDisplay {
+        #[default]
+        Compact = "compact",
+        Grouped = "grouped",
+        Detailed = "detailed",
+    }
+}
+settings_enum! {
+    #[derive(Default)]
+    pub enum NotifyMode {
+        #[default]
+        Bell = "bell",
+        Osc9 = "osc9",
+        Command = "command",
+        Off = "off",
+    }
+}
+settings_enum! {
+    #[derive(Default)]
+    pub enum MouseMode {
+        #[default]
+        On = "on",
+        Off = "off",
+    }
+}
+
 settings_object! {
     /// `UiSettingsSchema`：TUI 界面相关设置。
     ///
@@ -28,5 +56,10 @@ settings_object! {
         output_language: String = "outputLanguage",
         paste: PasteSettingsInput = "paste",
         thinking: ThinkingDisplay = "thinking",
+        exit_transcript: bool = "exit_transcript",
+        tools: ToolDisplay = "tools",
+        notify: NotifyMode = "notify",
+        notify_command: Vec<String> = "notifyCommand",
+        mouse: MouseMode = "mouse",
     }
 }

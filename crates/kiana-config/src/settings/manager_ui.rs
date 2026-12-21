@@ -30,6 +30,20 @@ impl SettingsManager {
         })
     }
 
+    /// A terminal read may contain several ordinary keystrokes. Fall back
+    /// to timing only for consoles without a paste protocol or an explicit
+    /// override for legacy bridges.
+    pub fn unframed_paste_delay(&self, term: &str) -> Option<u64> {
+        self.with_settings(|settings| {
+            let paste = settings.ui.as_ref().and_then(|ui| ui.paste.as_ref());
+            let framed = paste
+                .and_then(|input| input.bracketed)
+                .unwrap_or(!matches!(term, "dumb" | "linux" | "cons25" | "vt100"));
+            let gap = paste.and_then(|input| input.burst_ms).unwrap_or(8);
+            (!framed && gap > 0).then_some(gap.min(100))
+        })
+    }
+
     /// Read paste folding settings with validated thresholds.
     pub fn get_paste_settings(&self) -> PasteSettings {
         self.get_paste_settings_with_diagnostics().0

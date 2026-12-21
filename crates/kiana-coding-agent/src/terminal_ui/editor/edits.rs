@@ -9,6 +9,7 @@ struct Edit {
     before: usize,
     removed: String,
     inserted: String,
+    folds: Vec<super::pastes::Fold>,
 }
 
 #[derive(Clone, Default)]
@@ -25,11 +26,27 @@ impl Editor {
     }
 
     pub(super) fn replace(&mut self, range: Range<usize>, value: &str, typing: bool) {
-        self.rejected = self.text.len() - range.len() + value.len() > Self::LIMIT;
+        let limit = if self.text.len() > Self::LIMIT {
+            Self::LOG_LIMIT
+        } else {
+            Self::LIMIT
+        };
+        self.replace_bounded(range, value, typing, limit);
+    }
+
+    pub(super) fn replace_bounded(
+        &mut self,
+        range: Range<usize>,
+        value: &str,
+        typing: bool,
+        limit: usize,
+    ) {
+        self.rejected = self.text.len() - range.len() + value.len() > limit;
         if self.rejected || range.is_empty() && value.is_empty() {
             return;
         }
         let start = range.start;
+        let folds = self.folds.adjust(range.clone(), value.len());
         let log = &mut self.edits;
         log.redo.clear();
         let word = typing && !value.contains(char::is_whitespace);
@@ -45,6 +62,7 @@ impl Editor {
                 before: self.at,
                 removed: self.text[range.clone()].to_owned(),
                 inserted: value.to_owned(),
+                folds,
             });
         }
         log.join = word;
@@ -55,6 +73,7 @@ impl Editor {
                 .map(|e| e.removed.len() + e.inserted.len())
                 .sum::<usize>()
                 > 4 * Self::LIMIT
+                && log.undo.len() > 1
         {
             log.undo.pop_front();
         }
@@ -78,19 +97,23 @@ impl Editor {
     pub(super) fn undo(&mut self, redo: bool) {
         self.break_group();
         if redo {
-            let Some(e) = self.edits.redo.pop() else {
+            let Some(mut e) = self.edits.redo.pop() else {
                 return;
             };
-            self.text
-                .replace_range(e.start..e.start + e.removed.len(), &e.inserted);
+            let range = e.start..e.start + e.removed.len();
+            self.folds
+                .swap(range.clone(), e.inserted.len(), &mut e.folds);
+            self.text.replace_range(range, &e.inserted);
             self.at = e.start + e.inserted.len();
             self.edits.undo.push_back(e);
         } else {
-            let Some(e) = self.edits.undo.pop_back() else {
+            let Some(mut e) = self.edits.undo.pop_back() else {
                 return;
             };
-            self.text
-                .replace_range(e.start..e.start + e.inserted.len(), &e.removed);
+            let range = e.start..e.start + e.inserted.len();
+            self.folds
+                .swap(range.clone(), e.removed.len(), &mut e.folds);
+            self.text.replace_range(range, &e.removed);
             self.at = e.before;
             self.edits.redo.push(e);
         }

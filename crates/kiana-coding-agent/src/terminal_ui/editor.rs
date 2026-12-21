@@ -1,6 +1,7 @@
 //! A form and composer share grapheme-aware edit keys. Control sequences
 //! from pasted content are never emitted back into the terminal.
 mod edits;
+mod pastes;
 use super::matches_key;
 use kiana_tui::text::truncate_to_width;
 use kiana_tui::{
@@ -9,6 +10,10 @@ use kiana_tui::{
 };
 
 pub(crate) fn clean(value: &str) -> String {
+    prompt_text(value).replace('\t', "  ")
+}
+
+fn prompt_text(value: &str) -> String {
     value
         .chars()
         .filter(|&c| {
@@ -16,7 +21,6 @@ pub(crate) fn clean(value: &str) -> String {
                 && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         })
         .collect::<String>()
-        .replace('\t', "  ")
 }
 
 #[derive(Clone, Default)]
@@ -25,6 +29,7 @@ pub(crate) struct Editor {
     at: usize,
     column: Option<usize>,
     edits: edits::Edits,
+    folds: pastes::Folds,
     pub(crate) rejected: bool,
 }
 
@@ -46,6 +51,12 @@ pub(crate) struct View {
 impl Editor {
     pub(crate) fn seek(&mut self, row: Caret, cell: usize) {
         self.break_group();
+        if let Some(mut view) = self.projection() {
+            view.seek(row, cell);
+            self.at = self.source_offset(view.at);
+            self.column = None;
+            return;
+        }
         let Some(line) = self.text.get(row.start..row.end) else {
             return;
         };
@@ -63,6 +74,7 @@ impl Editor {
     }
 
     pub(crate) const LIMIT: usize = 64 * 1024;
+    const LOG_LIMIT: usize = 1024 * 1024;
     pub(crate) const TOO_LONG: &str = "超过 64 KiB，未插入。编辑草稿后再提交";
 
     pub fn new(text: impl Into<String>) -> Self {
@@ -71,13 +83,19 @@ impl Editor {
             at: text.len(),
             column: None,
             edits: Default::default(),
+            folds: Default::default(),
             rejected: text.len() > Self::LIMIT,
             text,
         }
     }
     /// A recalled item is one undoable replacement of the original draft.
     pub(crate) fn recall(&mut self, body: &str) {
-        self.replace(0..self.text.len(), &clean(body), false);
+        let limit = if body.lines().take(21).count() > 20 {
+            Self::LOG_LIMIT
+        } else {
+            Self::LIMIT
+        };
+        self.replace_bounded(0..self.text.len(), &prompt_text(body), false, limit);
     }
 
     pub(crate) fn at_end(&self) -> bool {
@@ -85,6 +103,9 @@ impl Editor {
     }
 
     pub(crate) fn reference(&self) -> Option<&str> {
+        if self.folds.ends_at(self.at).is_some() {
+            return None;
+        }
         self.text[..self.at]
             .rsplit(char::is_whitespace)
             .next()?
@@ -106,6 +127,9 @@ impl Editor {
         self.replace(from..self.at, &next, false);
     }
     fn before(&self) -> usize {
+        if let Some(start) = self.folds.ends_at(self.at) {
+            return start;
+        }
         self.at
             - get_grapheme_segmenter()
                 .segment(&self.text[..self.at])
@@ -113,6 +137,9 @@ impl Editor {
                 .map_or(0, |s| s.segment.len())
     }
     fn after(&self) -> usize {
+        if let Some(end) = self.folds.starts_at(self.at) {
+            return end;
+        }
         self.at
             + get_grapheme_segmenter()
                 .segment(&self.text[self.at..])
@@ -153,6 +180,12 @@ impl Editor {
     /// to input history or transcript navigation at the outer edges.
     pub(crate) fn move_row(&mut self, up: bool, wrap: Option<usize>) -> bool {
         self.break_group();
+        if let Some(mut visible) = self.projection() {
+            let moved = visible.move_row(up, wrap);
+            self.at = self.source_offset(visible.at);
+            self.column = visible.column;
+            return moved;
+        }
         let Some(width) = wrap else {
             let before = self.at;
             self.vertical(up);
@@ -194,12 +227,18 @@ impl Editor {
 
     fn previous_word(&self) -> usize {
         let prefix = self.text[..self.at].trim_end();
-        prefix.trim_end_matches(|c: char| !c.is_whitespace()).len()
+        self.folds.edge(
+            prefix.trim_end_matches(|c: char| !c.is_whitespace()).len(),
+            false,
+        )
     }
 
     fn next_word(&self) -> usize {
         let rest = self.text[self.at..].trim_start();
-        self.text.len() - rest.trim_start_matches(|c: char| !c.is_whitespace()).len()
+        self.folds.edge(
+            self.text.len() - rest.trim_start_matches(|c: char| !c.is_whitespace()).len(),
+            true,
+        )
     }
 
     pub fn key(&mut self, k: &str) {

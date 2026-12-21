@@ -16,7 +16,7 @@ fn manager(text: &str) -> SettingsManager {
 }
 
 #[test]
-fn wp15_defaults_preserve_legacy_snapshot() {
+fn ui_and_workbench_defaults_match_the_published_schema() {
     let manager = manager(r#"{"ui":{"locale":"zh-CN"}}"#);
     let workbench = manager.get_workbench_settings();
     assert!(!workbench.enabled);
@@ -25,7 +25,7 @@ fn wp15_defaults_preserve_legacy_snapshot() {
 
     let (paste, paste_warnings) = manager.get_paste_settings_with_diagnostics();
     assert!(paste.enabled);
-    assert_eq!((paste.max_lines, paste.max_chars), (10, 1000));
+    assert_eq!((paste.max_lines, paste.max_chars), (20, 2000));
     assert!(paste_warnings.is_empty());
 
     let diff = manager.get_diff_settings();
