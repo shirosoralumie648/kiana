@@ -268,12 +268,20 @@ fn prepare_from_projected(
 ) -> Option<CompactionPreparation> {
     let boundary_end = projected_entries.len();
     // 阶段 3：只在压缩边界之后选切点，压缩条目本身与它之前的历史不参与。
-    let cut_point = find_projected_cut_point(
-        projected_entries,
-        boundary_start,
-        boundary_end,
-        settings.keep_recent_tokens,
-    );
+    // Invert the same scale used for trailing message estimates: an
+    // under-estimating counter must walk fewer local units for a fixed budget.
+    let estimate = projected_entries
+        .iter()
+        .flat_map(|entry| &entry.messages)
+        .map(super::estimate_tokens)
+        .fold(0, u64::saturating_add);
+    let scaled = super::context_usage::calibrated_tokens(estimate, estimate, tokens_before);
+    let keep = if estimate == scaled {
+        settings.keep_recent_tokens
+    } else {
+        ((settings.keep_recent_tokens as f64 * estimate as f64) / scaled as f64).ceil() as u64
+    };
+    let cut_point = find_projected_cut_point(projected_entries, boundary_start, boundary_end, keep);
 
     let first_kept_entry = projected_entries.get(cut_point.first_kept_entry_index)?;
     let first_kept_entry_id = first_kept_entry.source_entry.id().to_string();

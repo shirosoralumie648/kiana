@@ -7,13 +7,16 @@ pub(super) fn checkpoint_covered_ids(
     included_entry_ids: &[String],
     first_kept_entry_id: &str,
     prior_covered: &[String],
+    retained: &HashSet<String>,
 ) -> Vec<String> {
     let mut covered = prior_covered.to_vec();
     for entry_id in included_entry_ids {
         if entry_id == first_kept_entry_id {
             break;
         }
-        covered.push(entry_id.clone());
+        if !retained.contains(entry_id) {
+            covered.push(entry_id.clone());
+        }
     }
     covered.sort();
     covered.dedup();

@@ -385,6 +385,7 @@ impl SettingsDefaults {
             follow_up_mode: Some(self.follow_up_mode),
             compaction: Some(CompactionSettings {
                 enabled: Some(self.compaction.enabled),
+                trigger: None,
                 reserve_tokens: Some(self.compaction.reserve_tokens),
                 keep_recent_tokens: Some(self.compaction.keep_recent_tokens),
                 model_overrides: None,

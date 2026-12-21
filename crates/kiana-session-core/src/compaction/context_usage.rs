@@ -244,6 +244,13 @@ pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimat
         trailing_tokens = trailing_tokens.saturating_add(estimate_tokens(message));
     }
 
+    if trailing_tokens > 0 && usage_tokens >= 512 {
+        let prefix = messages[..=index]
+            .iter()
+            .map(estimate_tokens)
+            .fold(0, u64::saturating_add);
+        trailing_tokens = calibrated_tokens(trailing_tokens, prefix, usage_tokens);
+    }
     ContextUsageEstimate {
         tokens: usage_tokens.saturating_add(trailing_tokens),
         usage_tokens,
@@ -375,4 +382,63 @@ pub fn should_compact(
         return false;
     }
     u128::from(context_tokens) + u128::from(settings.reserve_tokens) > u128::from(context_window)
+}
+
+/// The last valid provider usage already covers the prefix. Scale only
+/// newly estimated tokens. Short samples and a small drift should not
+/// change the next cut. Bound corrections for missing tool schemas or
+/// providers reporting only one component of the total.
+pub(super) fn calibrated_tokens(tokens: u64, estimate: u64, measured: u64) -> u64 {
+    if estimate < 512
+        || measured < 512
+        || u128::from(measured.abs_diff(estimate)) * 10 <= u128::from(measured) * 3
+    {
+        return tokens;
+    }
+    let ratio = (measured as f64 / estimate as f64).clamp(0.25, 4.0);
+    (tokens as f64 * ratio).ceil() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::estimate::text_units, calibrated_tokens};
+
+    #[test]
+    fn trailing_estimates_follow_measured_provider_usage_across_languages() {
+        // Reference counts obtained with tiktoken 0.14.0, cl100k_base and o200k_base.
+        // Each prefix is encoded as a single string, including its last newline.
+        // Estimate a separate continuation twice as long as the billed prefix.
+        for (sample, measured) in [
+            (
+                "把上一次的修改整理成一份报告，保留项目名称和最近三条用户消息。",
+                [1120u64, 880],
+            ),
+            (
+                "Please keep the latest three messages and confirm that the project passed all checks.\n",
+                [600, 600],
+            ),
+            (
+                "fn collect(ids: &[u64]) -> Vec<u64> { ids.iter().copied().filter(|id| *id > 2).collect() }\n",
+                [1320, 1320],
+            ),
+        ] {
+            let local = text_units(&sample.repeat(40)).div_ceil(4);
+            for usage in measured {
+                let predicted =
+                    calibrated_tokens(text_units(&sample.repeat(80)).div_ceil(4), local, usage);
+                assert!(
+                    predicted.abs_diff(usage * 2) * 10 <= usage * 2 * 3,
+                    "{predicted} for {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anchors_do_not_amplify_noise_or_untrusted_usage() {
+        assert_eq!(calibrated_tokens(300, 50, 3000), 300);
+        assert_eq!(calibrated_tokens(300, 1300, 1000), 300);
+        assert_eq!(calibrated_tokens(300, 1000, 2000), 600);
+        assert_eq!(calibrated_tokens(300, 1000, u64::MAX), 1200);
+    }
 }

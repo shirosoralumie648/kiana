@@ -126,6 +126,16 @@ impl Ui {
             row("ui.tools", "界面 · 工具显示", TOOLS[tools].1, true),
             row("ui.notify", "提醒 · 完成与审批", notify, true),
             row(
+                "compaction.enabled",
+                "上下文 · 自动压缩",
+                if settings.get_compaction_enabled() {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+                true,
+            ),
+            row(
                 "telemetry.product",
                 "隐私 · 匿名使用数据",
                 if on { "开启" } else { "关闭" },
@@ -223,6 +233,15 @@ impl Ui {
                     .unwrap_or(0);
                 self.default_permission(modes[menu::cycle(index, modes.len(), forward)])
                     .await?;
+            }
+            "compaction.enabled" => {
+                self.autocompact(if settings.get_compaction_enabled() {
+                    "off"
+                } else {
+                    "on"
+                })
+                .await?;
+                self.context_percent.take();
             }
             "telemetry.product" => {
                 let value = !crate::product::preference(&settings);

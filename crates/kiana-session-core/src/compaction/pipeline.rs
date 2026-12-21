@@ -229,6 +229,7 @@ async fn generate_structured_summary(
     messages: &[AgentMessage],
     previous_summary: Option<&str>,
     options: &CompactModelOptions,
+    prefix: Option<kiana_ai::types::TranscriptContext>,
 ) -> Result<SummaryWithUsage, CompactionError> {
     let instructions = options
         .custom_instructions
@@ -253,6 +254,7 @@ async fn generate_structured_summary(
         messages,
         previous_summary,
         SummaryRequest {
+            prefix,
             model: &options.model,
             completion_options,
             stream_fn: options.stream_fn.clone(),
@@ -289,8 +291,18 @@ pub async fn compact_with_structured_template(
     preparation: &CompactionPreparation,
     options: &CompactModelOptions,
 ) -> Result<CompactionResult, CompactionError> {
+    compact_with_prefix(preparation, options, None).await
+}
+
+/// Summarize an authorized conversation prefix in its original wire shape.
+/// If the prefix does not fit one request, fall back to budgeted windows.
+pub async fn compact_with_prefix(
+    preparation: &CompactionPreparation,
+    options: &CompactModelOptions,
+    prefix: Option<kiana_ai::types::TranscriptContext>,
+) -> Result<CompactionResult, CompactionError> {
     check_split_turn_pairing(preparation).map_err(CompactionError::UnsafeHistory)?;
-    match run_prepared_pipeline(preparation, options, None).await {
+    match run_prepared_pipeline(preparation, options, None, prefix).await {
         PreparedOutcome::Compacted(result) | PreparedOutcome::Fallback(result, _) => Ok(result),
         PreparedOutcome::Failed(error) => Err(error),
     }
@@ -299,6 +311,7 @@ pub async fn compact_with_structured_template(
 async fn compact_structured_once(
     preparation: &CompactionPreparation,
     options: &CompactModelOptions,
+    prefix: Option<kiana_ai::types::TranscriptContext>,
 ) -> Result<CompactionResult, CompactionError> {
     let CompactionPreparation {
         first_kept_entry_id,
@@ -323,12 +336,13 @@ async fn compact_structured_once(
                 messages_to_summarize,
                 previous_summary.as_deref(),
                 options,
+                None,
             )
             .await?;
             history_text = result.text;
             history_usage = Some(result.usage);
         }
-        let prefix = generate_structured_summary(turn_prefix_messages, None, options).await?;
+        let prefix = generate_structured_summary(turn_prefix_messages, None, options, None).await?;
         summary = format!(
             "{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{}",
             prefix.text
@@ -342,6 +356,7 @@ async fn compact_structured_once(
             messages_to_summarize,
             previous_summary.as_deref(),
             options,
+            prefix,
         )
         .await?;
         summary = result.text;
@@ -411,8 +426,9 @@ async fn run_prepared_pipeline(
     preparation: &CompactionPreparation,
     options: &CompactModelOptions,
     fallback: Option<&FallbackConfig>,
+    prefix: Option<kiana_ai::types::TranscriptContext>,
 ) -> PreparedOutcome {
-    let error = match compact_structured_once(preparation, options).await {
+    let error = match compact_structured_once(preparation, options, prefix).await {
         Ok(result) => return PreparedOutcome::Compacted(result),
         Err(error) => error,
     };
@@ -480,8 +496,13 @@ pub async fn run_compaction_pipeline(
 
     check_split_turn_pairing(&preparation)?;
     let pruned = prune_retained_entries(entries, &options.prune, &preparation);
-    let summary =
-        run_prepared_pipeline(&preparation, &options.model, options.fallback.as_ref()).await;
+    let summary = run_prepared_pipeline(
+        &preparation,
+        &options.model,
+        options.fallback.as_ref(),
+        None,
+    )
+    .await;
     let history_unchanged = snapshot.matches(entries);
     Ok(match summary {
         PreparedOutcome::Compacted(result) => PipelineOutcome::Compacted {

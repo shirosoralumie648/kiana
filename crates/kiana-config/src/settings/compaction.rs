@@ -376,3 +376,172 @@ impl SettingsManager {
         })
     }
 }
+
+/// An absolute input count or percentage of the resolved model window.
+/// Delay conversion until a request is routed to a physical model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Percent(u64),
+    Tokens(u64),
+}
+
+impl std::str::FromStr for Trigger {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let value = raw.trim();
+        let error = "用法 /autocompact [on|off|status|80%|500k|24000]，百分比须在 1% 到 90% 之间。";
+        if let Some(n) = value.strip_suffix('%') {
+            let percent = n
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=90).contains(n))
+                .ok_or(error)?;
+            return Ok(Self::Percent(percent));
+        }
+        let (number, factor) = match value.strip_suffix(['k', 'K']) {
+            Some(n) => (n, 1000),
+            None => (value, 1),
+        };
+        let limit = number
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(factor))
+            .filter(|n| *n > 0)
+            .ok_or(error)?;
+        Ok(Self::Tokens(limit))
+    }
+}
+
+impl std::fmt::Display for Trigger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tokens(n) => write!(f, "{n}"),
+            Self::Percent(n) => write!(f, "{n}%"),
+        }
+    }
+}
+
+impl Trigger {
+    pub fn tokens(self, window: u64) -> u64 {
+        let percent = |n: u64| (u128::from(window) * u128::from(n.min(90)) / 100) as u64;
+        match self {
+            Self::Tokens(n) => n.min(percent(90)),
+            Self::Percent(n) => percent(n),
+        }
+        .max(1)
+    }
+}
+
+impl SettingsManager {
+    pub fn compaction_trigger(&self) -> Option<Trigger> {
+        self.with_settings(|settings| {
+            settings
+                .compaction
+                .as_ref()?
+                .trigger
+                .as_deref()?
+                .parse()
+                .ok()
+        })
+    }
+
+    /// Apply only to implicit defaults. Explicit per-model overrides take
+    /// precedence even when their value happens to equal the built-in one.
+    pub fn compaction_for_model(
+        &self,
+        model: &kiana_ai::Model,
+    ) -> Result<ResolvedCompactionSettings, SettingsValueError> {
+        use super::layers::ConfigLayerSource;
+        let reference = CompactionModelRef::from_model(model);
+        let mut limits = self.get_compaction_settings(Some(reference))?;
+        let Some(window) = model.context_window.filter(|n| *n > 0) else {
+            return Ok(limits);
+        };
+        let layers = self.resolved();
+        let cfg = self.get_settings().compaction;
+        let overrides = cfg
+            .as_ref()
+            .and_then(|c| c.raw_model_override(&reference.model_key()));
+        let implicit = |key: &str| {
+            !overrides.as_ref().is_some_and(|o| o.get(key).is_some())
+                && layers
+                    .origin(&format!("compaction.{key}"))
+                    .is_none_or(|s| s == ConfigLayerSource::Builtin)
+        };
+        if implicit("keepRecentTokens") {
+            limits.keep_recent_tokens = (window / 4).min(20000) as f64;
+        }
+        // The implicit post-turn trigger is independent of the old fixed
+        // headroom used by the low-level settings API. Explicit reserveTokens
+        // takes precedence over the default. Triggers are capped at 90%.
+        let reserve = limits.reserve_tokens as u64;
+        let cutoff = match self.compaction_trigger() {
+            Some(limit) => limit.tokens(window),
+            None if implicit("reserveTokens") => Trigger::Percent(80).tokens(window),
+            None => window
+                .saturating_sub(reserve)
+                .min(Trigger::Percent(90).tokens(window)),
+        };
+        limits.reserve_tokens = window.saturating_sub(cutoff) as f64;
+        Ok(limits)
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    #[test]
+    fn effective_limits_track_the_actual_model_and_explicit_overrides() {
+        let model = |window| kiana_ai::Model {
+            provider: "local".into(),
+            id: "tiny".into(),
+            context_window: Some(window),
+            ..Default::default()
+        };
+        let settings = SettingsManager::in_memory(Settings::default());
+        for (window, keep, trigger) in [
+            (8192, 2048., 6553),
+            (32000, 8000., 25600),
+            (128000, 20000., 102400),
+        ] {
+            let limits = settings.compaction_for_model(&model(window)).unwrap();
+            assert_eq!(limits.keep_recent_tokens, keep);
+            assert_eq!(window - limits.reserve_tokens as u64, trigger);
+        }
+        let explicit = SettingsManager::in_memory(
+            serde_json::from_value(serde_json::json!({
+                "compaction": {"reserveTokens": 1000, "modelOverrides": {
+                    "local/tiny": {"keepRecentTokens": 20000, "reserveTokens":4000}
+                }}
+            }))
+            .unwrap(),
+        );
+        let limits = explicit.compaction_for_model(&model(32000)).unwrap();
+        assert_eq!(
+            (limits.keep_recent_tokens, limits.reserve_tokens),
+            (20000., 4000.)
+        );
+    }
+    #[test]
+    fn limits_follow_the_routed_model_and_leave_output_room() {
+        for (value, expected) in [
+            ("80%", 25600),
+            ("24K", 24000),
+            ("500k", 28800),
+            ("1234", 1234),
+        ] {
+            assert_eq!(value.parse::<Trigger>().unwrap().tokens(32000), expected);
+        }
+        for raw in [
+            "-1",
+            "0",
+            "99%",
+            "0%",
+            "NaN",
+            "test",
+            "18446744073709551615k",
+        ] {
+            assert!(raw.parse::<Trigger>().is_err());
+        }
+    }
+}

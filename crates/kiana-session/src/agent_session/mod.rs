@@ -115,7 +115,6 @@ use kiana_config::cache::warmer::CacheWarmer;
 use kiana_config::models::registry::ModelRegistry;
 use kiana_config::models::runtime::{ModelRuntime, ModelRuntimeAuthOverrides, ResolveModelOptions};
 use kiana_config::settings::SettingsManager;
-use kiana_config::settings::compaction::CompactionModelRef;
 use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
 use kiana_config::settings::schema::SteeringMode;
@@ -185,8 +184,8 @@ use kiana_session_core::compaction::fallback::{
 };
 use kiana_session_core::compaction::gate::{AttemptOutcome, CompactionGate};
 use kiana_session_core::compaction::pipeline::{
-    CompactModelOptions, HistorySnapshot as CompactionHistorySnapshot,
-    compact_with_structured_template, prepare_with_pruning,
+    CompactModelOptions, HistorySnapshot as CompactionHistorySnapshot, compact_with_prefix,
+    prepare_with_pruning,
 };
 use kiana_session_core::compaction::pruning::{PruneConfig, PruneOutcome};
 use kiana_session_core::compaction::recovery::{
@@ -762,6 +761,7 @@ mod builtin_tools;
 pub mod checkpoint_mapping;
 mod commands;
 mod compaction;
+mod compaction_budget;
 mod config_watch;
 mod core_init;
 mod core_model;

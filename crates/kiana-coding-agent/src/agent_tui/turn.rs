@@ -84,6 +84,7 @@ impl Ui {
     }
 
     pub(super) async fn receive(&mut self, rpc: &mut Rpc, packet: Value) -> io::Result<()> {
+        self.compaction_event(&packet);
         if self.feed.extension_update(&packet) {
             return Ok(());
         }

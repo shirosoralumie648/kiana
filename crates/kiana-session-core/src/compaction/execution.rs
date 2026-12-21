@@ -229,6 +229,7 @@ async fn generate_turn_prefix_summary(
         messages,
         None,
         SummaryRequest {
+            prefix: None,
             model,
             completion_options: create_summarization_options(
                 model, api_key.map(str::to_string), headers, env, signal, thinking_level, session_id,

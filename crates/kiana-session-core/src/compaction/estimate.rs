@@ -38,9 +38,23 @@ pub(super) fn js_number_value(value: &JsonValue) -> f64 {
 /// TS: `compaction.ts#ESTIMATED_IMAGE_CHARS`
 const ESTIMATED_IMAGE_CHARS: u64 = 4800;
 
-/// JS `string.length`（UTF-16 code unit）的 `u64` 版本。
-fn utf16_len(text: &str) -> u64 {
-    text.encode_utf16().count() as u64
+/// Quarter-token units keep round-off at the message boundary. Keep the
+/// legacy ASCII estimate, but use a typical CJK cost for retention
+/// instead of the deliberately conservative transport safety margin.
+pub(super) fn text_units(text: &str) -> u64 {
+    text.chars()
+        .map(|c| match c {
+            '\u{1100}'..='\u{11ff}'
+            | '\u{2e80}'..='\u{9fff}'
+            | '\u{a960}'..='\u{a97f}'
+            | '\u{ac00}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff01}'..='\u{ffdc}'
+            | '\u{1aff0}'..='\u{1b16f}'
+            | '\u{20000}'..='\u{33fff}' => 4,
+            _ => c.len_utf16() as u64,
+        })
+        .sum()
 }
 
 /// JS 真值判断。
@@ -54,17 +68,17 @@ pub(super) fn js_truthy(value: &JsonValue) -> bool {
     }
 }
 
-/// `JSON.stringify(value).length`（UTF-16）。
+/// 序列化后的四分之一 token 单位。
 fn json_stringify_len(value: &JsonValue) -> u64 {
-    utf16_len(&safe_json_stringify(value))
+    text_units(&safe_json_stringify(value))
 }
 
-/// typed user 内容块的字符数（文本按 UTF-16、图片固定 4800）。
+/// typed user 内容块的字符数（文本按字符加权、图片固定 4800）。
 fn user_blocks_chars(blocks: &[UserContentBlock]) -> u64 {
     blocks
         .iter()
         .map(|block| match block {
-            UserContentBlock::Text(text) => utf16_len(&text.text),
+            UserContentBlock::Text(text) => text_units(&text.text),
             UserContentBlock::Image(_) => ESTIMATED_IMAGE_CHARS,
         })
         .fold(0, u64::saturating_add)
@@ -73,7 +87,7 @@ fn user_blocks_chars(blocks: &[UserContentBlock]) -> u64 {
 /// typed `string | (Text|Image)[]` 内容的字符数。
 fn user_content_chars(content: &UserContent) -> u64 {
     match content {
-        UserContent::Text(text) => utf16_len(text),
+        UserContent::Text(text) => text_units(text),
         UserContent::Blocks(blocks) => user_blocks_chars(blocks),
     }
 }
@@ -91,7 +105,7 @@ fn ceil_div4_f64(chars: f64) -> f64 {
 fn js_length_number(value: Option<&JsonValue>) -> f64 {
     match value {
         None | Some(JsonValue::Null) => f64::NAN,
-        Some(JsonValue::String(text)) => utf16_len(text) as f64,
+        Some(JsonValue::String(text)) => text_units(text) as f64,
         Some(JsonValue::Array(items)) => items.len() as f64,
         Some(JsonValue::Object(object)) => match object.get("length") {
             Some(length) => js_number_value(length),
@@ -109,7 +123,7 @@ fn js_length_number(value: Option<&JsonValue>) -> f64 {
 /// - 其余（缺省 / `null` / 数字 / 普通对象）→ `for...of` 抛 `TypeError`，这里用 `NaN` 近似。
 pub(crate) fn json_content_chars_f64(content: Option<&JsonValue>) -> f64 {
     match content {
-        Some(JsonValue::String(text)) => utf16_len(text) as f64,
+        Some(JsonValue::String(text)) => text_units(text) as f64,
         Some(JsonValue::Array(blocks)) => {
             let mut chars = 0.0;
             for block in blocks {
@@ -154,7 +168,7 @@ fn add_sections_chars(chars: &mut f64, sections: Option<&JsonValue>) {
             }
         }
         // `Object.values(string)` 得到每个 UTF-16 code unit 的单字符元素。
-        Some(JsonValue::String(text)) => *chars += utf16_len(text) as f64,
+        Some(JsonValue::String(text)) => *chars += text_units(text) as f64,
         // 真值数字/布尔：`Object.values` 为空；`null`/缺省被真值判断跳过。
         _ => {}
     }
@@ -170,10 +184,10 @@ fn add_section_chars(chars: &mut f64, section: &JsonValue) {
 /// typed `string | TextContent[]` 的字符数。
 fn system_content_chars(content: &SystemContent) -> u64 {
     match content {
-        SystemContent::Text(text) => utf16_len(text),
+        SystemContent::Text(text) => text_units(text),
         SystemContent::Blocks(blocks) => blocks
             .iter()
-            .map(|block| utf16_len(&block.text))
+            .map(|block| text_units(&block.text))
             .fold(0, u64::saturating_add),
     }
 }
@@ -188,7 +202,7 @@ fn system_message_chars(system: &SystemMessage) -> u64 {
     let mut chars = system_content_chars(&system.content);
     if let Some(sections) = &system.sections {
         for section in sections.values().flatten() {
-            chars = chars.saturating_add(utf16_len(section));
+            chars = chars.saturating_add(text_units(section));
         }
     }
     if let Some(tools) = &system.tools_added {
@@ -278,13 +292,13 @@ pub(crate) fn estimate_tokens_f64(message: &AgentMessage) -> f64 {
                 for block in &assistant.content {
                     match block {
                         AssistantContentBlock::Text(text) => {
-                            chars = chars.saturating_add(utf16_len(&text.text));
+                            chars = chars.saturating_add(text_units(&text.text));
                         }
                         AssistantContentBlock::Thinking(thinking) => {
-                            chars = chars.saturating_add(utf16_len(&thinking.thinking));
+                            chars = chars.saturating_add(text_units(&thinking.thinking));
                         }
                         AssistantContentBlock::ToolCall(call) => {
-                            chars = chars.saturating_add(utf16_len(&call.name));
+                            chars = chars.saturating_add(text_units(&call.name));
                             chars = chars.saturating_add(json_stringify_len(
                                 &json_object_to_value(&call.arguments),
                             ));

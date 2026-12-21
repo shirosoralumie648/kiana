@@ -261,6 +261,9 @@ impl Feed {
             &right,
             w,
         ));
+        if !expanded && item["type"] == "compaction" {
+            return;
+        }
         if !expanded
             && self.display != ToolDisplay::Grouped
             && item["status"] != "failed"

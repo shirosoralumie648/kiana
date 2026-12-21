@@ -96,14 +96,34 @@ impl Ui {
                 settings.flush().await;
             }
             "" | "status" => {}
-            _ => return Err("用法 /autocompact [on|off|status]".into()),
+            value => {
+                self.local_settings()?;
+                settings
+                    .set_compaction_trigger(value.parse()?)
+                    .map_err(|e| e.to_string())?;
+                settings.flush().await;
+            }
         }
         let state = if settings.get_compaction_enabled() {
             "开启"
         } else {
             "关闭"
         };
-        self.notice = format!("自动压缩已{state}");
+        let trigger = settings
+            .compaction_trigger()
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "按窗口自动计算".into());
+        let limit = self
+            .session
+            .model()
+            .and_then(|model| {
+                let window = model.context_window?;
+                let settings = settings.compaction_for_model(&model).ok()?;
+                Some(window.saturating_sub(settings.reserve_tokens as u64))
+            })
+            .map(|tokens| format!(" · {tokens} tokens"))
+            .unwrap_or_default();
+        self.notice = format!("自动压缩已{state} · {trigger}{limit}");
         Ok(())
     }
 

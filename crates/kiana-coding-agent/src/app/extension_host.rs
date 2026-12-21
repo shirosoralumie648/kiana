@@ -237,6 +237,10 @@ impl ResourceLoader for HostedResources {
         self.inner.get_agents_files()
     }
 
+    fn refresh_project_instructions(&self) {
+        self.inner.refresh_project_instructions();
+    }
+
     fn get_instructions(&self) -> InstructionsResult {
         self.inner.get_instructions()
     }

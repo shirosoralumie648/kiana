@@ -309,7 +309,7 @@ fn callbacks_suppressing_finished_on_hard_error(
 /// 分支摘要）会分配一个新的。整个调用包在 `retryAssistantCall` 里，让瞬时流中断遵循配置的
 /// 重试策略。
 ///
-/// 实现上 `cache_retention` 被强制设为 `None`，`session_id` 缺失时用 `uuidv7` 分配。
+/// 独立摘要关闭缓存。沿用会话前缀的请求保留缓存策略。缺失会话编号时分配 `uuidv7`。
 /// 取消信号经 `AbortScope` 传入；重试循环不用它取消 `produce` future，只用它打断退避，
 /// 退避被打断时直接返回 `stopReason: "aborted"` 的响应。同一 signal 随 stream options
 /// 传给 provider 层（`StreamOptions.signal`），进行中的请求由 `kiana-ai` 的流实现观察并中止。
@@ -337,8 +337,16 @@ pub async fn complete_summarization(
     callbacks: Option<RetryCallbacks>,
 ) -> Result<AssistantMessage, CompactionError> {
     let mut request_options = options;
-    // 一次性摘要不写 prompt cache；routing session 缺失时现分配一个。
-    request_options.base.cache_retention = Some(CacheRetention::None);
+    // Standalone window prompts have no reusable prefix. Preserve the
+    // session policy when summarizing the original conversation in place.
+    if !context
+        .0
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::Assistant(_)))
+    {
+        request_options.base.cache_retention = Some(CacheRetention::None);
+    }
     request_options.base.session_id = Some(match request_options.base.session_id.clone() {
         Some(session_id) => session_id,
         None => uuidv7(None)
@@ -493,6 +501,7 @@ pub async fn generate_summary_with_usage(
         current_messages,
         previous_summary.as_deref(),
         SummaryRequest {
+            prefix: None,
             model: &model,
             completion_options,
             stream_fn,

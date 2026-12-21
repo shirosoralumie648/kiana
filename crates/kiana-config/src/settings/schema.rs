@@ -793,6 +793,7 @@ settings_object! {
     /// 由 getter 报错（[`CompactionSettings::raw_token_setting`]）。
     pub struct CompactionSettings {
         enabled: bool = "enabled",
+        trigger: String = "trigger",
         reserve_tokens: f64 = "reserveTokens" => FieldSchema::non_negative_safe_integer(),
         keep_recent_tokens: f64 = "keepRecentTokens" => FieldSchema::non_negative_safe_integer(),
         model_overrides: IndexMap<String, CompactionModelOverride> = "modelOverrides"

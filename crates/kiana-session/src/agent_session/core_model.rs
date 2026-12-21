@@ -335,47 +335,17 @@ impl Core {
         }
         let projection = self.projection();
         let branch = self.branch();
-        let latest_compaction =
-            kiana_session_core::session_manager::get_latest_compaction_entry(&branch);
-        if let Some(latest_compaction) = latest_compaction {
-            let projected_assistants: HashSet<String> = projection
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.messages.iter().any(|message| {
-                        as_assistant(message).is_some_and(|assistant| {
-                            assistant.stop_reason != StopReason::Aborted
-                                && assistant.stop_reason != StopReason::Error
-                                && calculate_context_tokens(&assistant.usage) > 0
-                        })
-                    })
-                })
-                .map(|entry| entry.source_entry.id().to_string())
-                .collect();
-            let compaction_index = branch
-                .iter()
-                .position(|entry| entry.id() == latest_compaction.id);
-            let has_post_compaction_usage = match compaction_index {
-                Some(index) => branch[index + 1..]
-                    .iter()
-                    .any(|entry| projected_assistants.contains(entry.id())),
-                None => false,
-            };
-            if !has_post_compaction_usage {
-                return Some(kiana_ext_api::types::ContextUsage {
-                    tokens: None,
-                    context_window,
-                    percent: None,
-                });
+        // The projection already invalidates usage recorded before the
+        // compaction boundary. Show the fresh estimate until the next bill.
+        let tokens = match self.resolve_scope_sync(&projection) {
+            Ok(mut scoped) if scoped.status.is_filtered() => {
+                self.select_desk_history(&projection, &mut scoped);
+                self.scoped_token_count(&scoped, &branch)
             }
-        }
-        let estimate = estimate_projected_context_tokens(&projection, &branch);
-        let percent = (estimate.tokens as f64 / context_window as f64) * 100.0;
-        Some(kiana_ext_api::types::ContextUsage {
-            tokens: Some(estimate.tokens),
-            context_window,
-            percent: Some(percent),
-        })
+            Err(_) => return None,
+            _ => estimate_projected_context_tokens(&projection, &branch).tokens,
+        };
+        Some(context_usage(tokens, context_window))
     }
 
     pub(super) fn get_session_stats_inner(&self) -> SessionStats {
@@ -464,5 +434,13 @@ impl Core {
             .collect();
         let trimmed = js_trim(&text);
         (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+}
+
+fn context_usage(tokens: u64, context_window: u64) -> kiana_ext_api::types::ContextUsage {
+    kiana_ext_api::types::ContextUsage {
+        tokens: Some(tokens),
+        context_window,
+        percent: Some(tokens as f64 / context_window as f64 * 100.0),
     }
 }

@@ -293,6 +293,7 @@ pub fn build_context_entries(
 
     // 结果固定以 compaction 自身开头；随后是保留区与压缩后的全部条目。
     let mut context_entries: Vec<SessionEntry> = vec![compaction.clone()];
+    let retained = retained_requests(compaction, &path[..compaction_index]);
     let mut found_first_kept = false;
     for entry in &path[..compaction_index] {
         if Some(entry.id()) == first_kept_entry_id.as_deref() {
@@ -304,12 +305,43 @@ pub fn build_context_entries(
             entry,
             SessionEntry::Message(message_entry) if message_entry.message.role() == "system"
         );
-        if found_first_kept && !is_system_message {
+        if (found_first_kept && !is_system_message) || retained.contains(entry.id()) {
             context_entries.push(entry.clone());
         }
     }
     context_entries.extend(path[compaction_index + 1..].iter().cloned());
     context_entries
+}
+
+/// A local compaction may keep recent requests separately from the normal
+/// suffix. Never follow a pointer to a different branch, tool, or edited user
+/// message. In particular a prior redaction must not be undone by compaction.
+fn retained_requests<'a>(
+    compaction: &SessionEntry,
+    branch: &'a [SessionEntry],
+) -> HashSet<&'a str> {
+    let SessionEntry::Compaction(c) = compaction else {
+        return HashSet::new();
+    };
+    let Some(ids) = c
+        .details
+        .as_ref()
+        .and_then(|d| d.get("keptUserEntryIds"))
+        .and_then(JsonValue::as_array)
+    else {
+        return HashSet::new();
+    };
+    let mut wanted: HashSet<_> = ids.iter().take(3).filter_map(JsonValue::as_str).collect();
+    for e in branch {
+        if let SessionEntry::ContextEdit(edit) = e {
+            wanted.remove(edit.target_id.as_str());
+        }
+    }
+    branch
+        .iter()
+        .filter(|e| wanted.contains(e.id()) && e.message().is_some_and(|m| m.role() == "user"))
+        .map(SessionEntry::id)
+        .collect()
 }
 
 /// `buildSessionProjection(entries, leafId?, byId?)`。

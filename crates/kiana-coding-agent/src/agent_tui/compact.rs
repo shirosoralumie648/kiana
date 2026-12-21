@@ -11,7 +11,7 @@ pub(super) struct Pending {
 impl Ui {
     pub(super) fn compact(&mut self, instructions: &str) -> Result<(), String> {
         if self.compaction.is_some() || self.session.is_compacting() {
-            return Err("正在压缩对话。".into());
+            return Err("正在压缩上下文。".into());
         }
         if self.approval.is_some() {
             return Err("请先完成计划审批。".into());
@@ -29,7 +29,7 @@ impl Ui {
         self.notice = if busy {
             "正在停止当前回合，随后压缩…"
         } else {
-            "正在压缩对话…  Esc 取消"
+            "正在压缩上下文…  Esc 取消"
         }
         .into();
         Ok(())
@@ -61,8 +61,30 @@ impl Ui {
         };
         rpc.send(&json!({"type":"compact","id":job.id,"customInstructions":instructions}))
             .await?;
-        self.notice = "正在压缩对话…  Esc 取消".into();
+        self.notice = "正在压缩上下文…  Esc 取消".into();
         Ok(true)
+    }
+
+    pub(super) fn compaction_event(&mut self, packet: &Value) {
+        if self.compaction.is_some() {
+            // An explicit /compact has a dedicated RPC response.
+            return;
+        }
+        if packet["type"] == "compaction_end" && packet["result"].is_object() {
+            self.compaction_done(&packet["result"]);
+        } else {
+            self.feed.compaction_event(packet);
+        }
+    }
+
+    fn compaction_done(&mut self, result: &Value) {
+        self.context_percent.take();
+        let (turns, count) = self.session.compaction_counts();
+        self.feed.compaction_summary(result, Some(turns));
+        if count >= 3 {
+            self.feed
+                .note(false, "多次压缩可能丢失细节，建议新开会话。");
+        }
     }
 
     pub(super) fn compact_reply(&mut self, packet: &Value) -> bool {
@@ -73,21 +95,14 @@ impl Ui {
             return false;
         }
         if packet["success"] == true {
-            self.context_percent.take();
             self.feed = Feed::load(&self.session, self.work);
-            let kept = self.session.message_count();
-            let before = packet["data"]["tokensBefore"].as_u64().unwrap_or_default();
-            self.feed.note(
-                false,
-                format!("已压缩，保留了 {kept} 条上下文消息（含摘要）  ·  压缩前 {before} tokens"),
-            );
+            self.compaction_done(&packet["data"]);
             self.scroll = 0;
         } else if job.cancelled {
             self.feed.note(false, "已取消压缩。");
         } else {
             let reason = packet["error"].as_str().unwrap_or("模型暂时无法生成摘要");
-            self.feed
-                .note(true, format!("压缩未完成  ·  {}", feed::literal(reason)));
+            self.feed.compaction_failure(reason);
         }
         self.notice.clear();
         self.compaction = None;

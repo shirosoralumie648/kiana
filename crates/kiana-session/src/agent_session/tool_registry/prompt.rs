@@ -77,6 +77,15 @@ impl Core {
             Some(previous) => previous(messages, signal).await,
             None => messages,
         };
+        self.visible_declarations(transformed)
+    }
+
+    /// Keep provider-visible schemas consistent between the main conversation
+    /// and any summary request which reuses its prefix.
+    pub(in crate::agent_session) fn visible_declarations(
+        &self,
+        transformed: Vec<AgentMessage>,
+    ) -> Vec<AgentMessage> {
         let hidden = lock(&self.hidden_declarations).clone();
         let host_only = lock(&self.host_only_tool_names).clone();
         let structured_output_description = self

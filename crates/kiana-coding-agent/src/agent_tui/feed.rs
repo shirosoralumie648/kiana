@@ -4,6 +4,7 @@ pub(crate) mod desk;
 mod groups;
 mod preview;
 use kiana_config::settings::schema::ToolDisplay;
+mod compaction;
 mod navigation;
 mod thinking;
 mod viewport;
@@ -83,6 +84,7 @@ fn changes(item: &Value) -> String {
 fn tool_title(item: &Value) -> String {
     match text(&item["type"]) {
         "commandExecution" => format!("运行  {}", text(&item["command"])),
+        "compaction" => text(&item["label"]).to_string(),
         "providerFailure" => "错误详情".into(),
         "fileChange" => {
             let list = item["changes"]
@@ -109,7 +111,7 @@ fn tool_title(item: &Value) -> String {
 fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
     match text(&item["type"]) {
         "commandExecution" => text(&item["aggregatedOutput"]).into(),
-        "providerFailure" => text(&item["detail"]).into(),
+        "compaction" | "providerFailure" => text(&item["detail"]).into(),
         "fileChange" if item["status"] == "failed" || item["status"] == "declined" => {
             let reason = text(&item["failure"]).trim();
             if reason.is_empty() {
@@ -323,7 +325,12 @@ impl Feed {
     }
     fn provider_failure(&mut self, message: &Value) {
         let raw = message.as_str().unwrap_or("请求失败");
-        if let Some(hint) = kiana_core::provider_diagnostic::hint(raw) {
+        if raw.contains("input exceeds the context window before dispatch") {
+            self.note(
+                true,
+                "输入超出上下文窗口。请先 /compact、缩短本次消息或换更大窗口的模型。",
+            );
+        } else if let Some(hint) = kiana_core::provider_diagnostic::hint(raw) {
             self.note(true, hint);
             let id = format!("provider-failure-{}", self.rows.len());
             self.rows.push(Entry::Tool(

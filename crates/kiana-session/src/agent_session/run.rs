@@ -903,26 +903,8 @@ impl Core {
             let work_input = applied_scope
                 .as_ref()
                 .map(|scope| self.work_compaction_input(&path_entries, scope));
-            let (pruned, preparation) = match work_input.as_ref() {
-                Some((previous_summary, _, include)) => {
-                    let preparation = prepare_compaction_scoped(
-                        &path_entries,
-                        include,
-                        previous_summary.clone(),
-                        &settings,
-                    );
-                    (
-                        PruneOutcome {
-                            entries: path_entries.clone(),
-                            pruned: Vec::new(),
-                            tokens_saved: 0,
-                            applied: false,
-                        },
-                        preparation,
-                    )
-                }
-                None => prepare_with_pruning(&path_entries, &settings, &prune_config),
-            };
+            let (pruned, preparation) = compaction_budget::prepare_history(
+                &path_entries,work_input.as_ref(),&settings,&prune_config);
             let prior_covered = work_input
                 .as_ref()
                 .map(|(_, covered, _)| covered.clone())
@@ -959,13 +941,7 @@ impl Core {
             let recovery_entries = scoped_recovery_entries(&path_entries, include_ids);
             // plan 是会话级状态，无法证明属于当前 Work；Work 作用域下只保留元数据，
             // 不把正文跨 Work 注入。
-            let recovery_plan = if work_input.is_some() {
-                let mut plan = self.plan_recovery();
-                plan.content = None;
-                plan
-            } else {
-                self.plan_recovery()
-            };
+            let recovery_plan = self.recovery_plan_for(applied_scope.as_ref(), &path_entries);
             let summary_start = self.with_session(HistorySnapshot::capture);
             // PreCompact：在扩展压缩决定与真正压缩之前运行；deny 取消手动压缩，
             // additionalContext 追加到自定义指令（已转义，不再二次转义）。
@@ -1013,7 +989,7 @@ impl Core {
                         }
                     }
                 }
-            let compaction = match extension_compaction {
+            let mut compaction = match extension_compaction {
                 Some(compaction) => compaction,
                 None => match self
                     .run_default_compaction(
@@ -1038,6 +1014,9 @@ impl Core {
             if token.is_cancelled() {
                 return Err(AgentSessionError::CompactionCancelled);
             }
+            let retained = compaction_budget::retain_requests(
+                &self.projection(), work_input.as_ref(), &mut compaction, from_extension,
+            );
             // 与自动压缩相同的 all-or-nothing 提交：prune context_edit + compaction/checkpoint。
             let checkpoint_entry_id = self.with_session_mut(
                 |manager| -> Result<Option<String>, AgentSessionError> {
@@ -1075,7 +1054,7 @@ impl Core {
                             covered_entry_ids: checkpoint_covered_ids(
                                 &scope.included_entry_ids,
                                 &compaction.first_kept_entry_id,
-                                &prior_covered,
+                                &prior_covered, &retained,
                             ),
                             created_at_ms: now_ms().max(0) as u64,
                             policy_version: crate::work_context::WORK_CONTEXT_POLICY_VERSION,
@@ -1126,7 +1105,7 @@ impl Core {
                 },
             )?;
             self.refresh_finalized_context();
-            let _ = self.refresh_memory_after_compaction();
+            self.refresh_after_compaction();
             // 压缩删除 read 结果后，旧的读记录不能再授权 write/edit；随后按压缩前
             // 快照恢复仍能验证指纹的文件。
             self.read_state.clear();

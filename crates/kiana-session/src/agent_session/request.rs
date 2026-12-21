@@ -124,38 +124,6 @@ impl Core {
         Ok(())
     }
 
-    fn exceeds_compaction_threshold(&self, model: &Model, projection: &SessionProjection) -> bool {
-        let context_window = model.context_window.unwrap_or(0);
-        if context_window == 0 {
-            return false;
-        }
-        let settings = self.compaction_settings(Some(model));
-        let branch = self.branch();
-        // Applied 下按当前 Work 的视图估算：其它 Work 的片段不会推高阈值。
-        let tokens = match self.resolve_scope_sync(projection) {
-            Ok(mut scope) if scope.status.is_filtered() => {
-                self.select_desk_history(projection, &mut scope);
-                estimate_context_tokens(&scope.messages).tokens
-            }
-            _ => estimate_projected_context_tokens(projection, &branch).tokens,
-        };
-        should_compact(tokens, context_window, &settings)
-    }
-
-    pub(super) fn compaction_settings(&self, model: Option<&Model>) -> CompactionSettings {
-        let resolved = self
-            .settings_manager
-            .get_compaction_settings(model.map(CompactionModelRef::from_model));
-        match resolved {
-            Ok(settings) => CompactionSettings {
-                enabled: settings.enabled,
-                reserve_tokens: settings.reserve_tokens as u64,
-                keep_recent_tokens: settings.keep_recent_tokens as u64,
-            },
-            Err(_) => CompactionSettings::default(),
-        }
-    }
-
     pub(super) fn is_retryable_error(&self, message: &AssistantMessage) -> bool {
         if message.stop_reason == StopReason::Error
             && is_overload_error(message.error_message.as_deref())
@@ -286,12 +254,8 @@ impl Core {
             // 不能把已知超窗的请求发出去：压缩关闭时直接返回 typed 错误。
             return (Some(error.into()), None);
         }
-        // 没有任何可压缩内容时同样不能发：保留原历史并把 typed 错误交给流函数入口。
-        let branch = self.branch();
-        let (_, preparation) = prepare_with_pruning(&branch, &settings, &self.plan_prune_config());
-        if preparation.is_none() {
-            return (Some(error.into()), None);
-        }
+        // Use the same adaptive, scope-aware preparation used after a turn.
+        // A second precheck below still rejects an unsendable request.
         self.run_auto_compaction(CompactionReason::Overflow, false)
             .await;
         let projection = self.projection();

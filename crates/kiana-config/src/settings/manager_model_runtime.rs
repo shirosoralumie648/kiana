@@ -91,6 +91,25 @@ impl SettingsManager {
         })
     }
 
+    /// Persist the limit and enable the feature in a single settings write.
+    pub fn set_compaction_trigger(
+        &self,
+        trigger: super::compaction::Trigger,
+    ) -> Result<(), SettingsValueError> {
+        self.mutate_global_nested_and_save("compaction", "trigger", false, |state| {
+            let compaction = state
+                .global_settings
+                .typed
+                .compaction
+                .get_or_insert_with(CompactionSettings::default);
+            compaction.trigger = Some(trigger.to_string());
+            compaction.enabled = Some(true);
+            state.global_settings.typed.extra.shift_remove("compaction");
+            mark_modified(state, "compaction", Some("trigger"));
+            mark_modified(state, "compaction", Some("enabled"));
+        })
+    }
+
     // -- branch summary ----------------------------------------------------
 
     /// `getBranchSummarySettings()`。

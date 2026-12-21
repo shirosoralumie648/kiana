@@ -239,9 +239,13 @@ impl Core {
             callbacks: Some(self.summarization_retry_callbacks(callback_source, Some(reason))),
             session_id: Some(self.session_id()),
         };
-        compact_with_structured_template(preparation, &options)
-            .await
-            .map_err(|error| AgentSessionError::other(error.to_string()))
+        compact_with_prefix(
+            preparation,
+            &options,
+            self.summary_prefix(preparation, &options.model),
+        )
+        .await
+        .map_err(|error| AgentSessionError::other(error.to_string()))
     }
 
     pub(super) fn retry_policy(&self) -> RetryPolicy {
@@ -287,7 +291,7 @@ impl Core {
         skip_aborted_check: bool,
     ) -> Result<bool, AgentSessionError> {
         let settings = self.compaction_settings(self.current_model().as_ref());
-        if !settings.enabled {
+        if !settings.enabled || assistant_message.stop_reason == StopReason::ToolUse {
             return Ok(false);
         }
         if skip_aborted_check && assistant_message.stop_reason == StopReason::Aborted {
@@ -447,7 +451,7 @@ impl Core {
                 || assistant_message.stop_reason == StopReason::Error
                 || direct_context_tokens == 0
             {
-                estimate_context_tokens(&scope.messages).tokens
+                self.scoped_token_count(scope, &branch)
             } else {
                 direct_context_tokens
             }
@@ -528,26 +532,8 @@ impl Core {
             let work_input = applied_scope
                 .as_ref()
                 .map(|scope| self.work_compaction_input(&path_entries, scope));
-            let (pruned, preparation) = match work_input.as_ref() {
-                Some((previous_summary, _, include)) => {
-                    let preparation = prepare_compaction_scoped(
-                        &path_entries,
-                        include,
-                        previous_summary.clone(),
-                        &settings,
-                    );
-                    (
-                        PruneOutcome {
-                            entries: path_entries.clone(),
-                            pruned: Vec::new(),
-                            tokens_saved: 0,
-                            applied: false,
-                        },
-                        preparation,
-                    )
-                }
-                None => prepare_with_pruning(&path_entries, &settings, &prune_config),
-            };
+            let (pruned, preparation) = compaction_budget::prepare_history(
+                &path_entries,work_input.as_ref(),&settings,&prune_config);
             let prior_covered = work_input
                 .as_ref()
                 .map(|(_, covered, _)| covered.clone())
@@ -561,6 +547,10 @@ impl Core {
                         AttemptOutcome::NoOp,
                         std::time::Instant::now(),
                     );
+                self.emit(AgentSessionEvent::CompactionEnd {
+                    reason,result:None,aborted:false,will_retry:false,
+                    error_message:Some("上下文快满了，建议 /compact 或换更大窗口的模型。".into()),
+                });
                 return Ok(false);
             };
             // 压缩前快照文件读取状态；成功后用同一份快照恢复 read gate。
@@ -582,13 +572,7 @@ impl Core {
             let recovery_entries = scoped_recovery_entries(&path_entries, include_ids);
             // plan 是会话级状态，无法证明属于当前 Work；Work 作用域下只保留元数据，
             // 不把正文跨 Work 注入。
-            let recovery_plan = if work_input.is_some() {
-                let mut plan = self.plan_recovery();
-                plan.content = None;
-                plan
-            } else {
-                self.plan_recovery()
-            };
+            let recovery_plan = self.recovery_plan_for(applied_scope.as_ref(), &path_entries);
             let summary_start = self.with_session(HistorySnapshot::capture);
             // PreCompact：自动压缩被 deny 时跳过本次（不报错、不改变历史）。
             let mut hook_instructions: Option<String> = None;
@@ -645,7 +629,7 @@ impl Core {
             if token.is_cancelled() {
                 return Err(AgentSessionError::CompactionCancelled);
             }
-            let compaction = match extension_compaction {
+            let mut compaction = match extension_compaction {
                 Some(compaction) => compaction,
                 None => {
                     // 自动压缩（阈值/溢出）失败时保留既有语义：不提交、不重试，由
@@ -676,6 +660,9 @@ impl Core {
             if token.is_cancelled() {
                 return Err(AgentSessionError::CompactionCancelled);
             }
+            let retained = compaction_budget::retain_requests(
+                &self.projection(), work_input.as_ref(), &mut compaction, from_extension,
+            );
             // all-or-nothing：摘要成功后校验“摘要期间”历史未被并发修改，再把 prune 的
             // context_edit 与 compaction 条目作为一个事务提交；任一步失败回滚内存。
             let commit_result =
@@ -715,7 +702,7 @@ impl Core {
                             covered_entry_ids: checkpoint_covered_ids(
                                 &scope.included_entry_ids,
                                 &compaction.first_kept_entry_id,
-                                &prior_covered,
+                                &prior_covered, &retained,
                             ),
                             created_at_ms: now_ms().max(0) as u64,
                             policy_version: crate::work_context::WORK_CONTEXT_POLICY_VERSION,
@@ -766,7 +753,7 @@ impl Core {
                 });
             let checkpoint_entry_id = commit_result?;
             self.refresh_finalized_context();
-            let _ = self.refresh_memory_after_compaction();
+            self.refresh_after_compaction();
             // 压缩把部分 read 结果移出 live history：先整表失效，再用压缩前快照恢复
             // （指纹不一致/文件缺失只跳过该文件，不阻塞压缩）。
             self.read_state.clear();

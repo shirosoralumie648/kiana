@@ -57,9 +57,9 @@ pub struct FallbackSummary {
     pub input_tokens: u64,
 }
 
-/// 文本的保守 token 估算：`ceil(chars / 4)`。
+/// 与常规切分使用相同的中日韩字符和代码权重。
 pub fn estimate_text_tokens(text: &str) -> u64 {
-    (text.chars().count() as u64).div_ceil(4)
+    super::estimate::text_units(text).div_ceil(4)
 }
 
 const MAX_RETAINED_OPEN_OBJECTIVES: usize = 8;

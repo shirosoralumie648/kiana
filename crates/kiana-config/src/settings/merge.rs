@@ -270,6 +270,7 @@ impl_settings_merge!(CompactionModelOverride {
 
 impl_settings_merge!(CompactionSettings {
     enabled: "enabled": (scalar),
+    trigger: "trigger": (scalar),
     reserve_tokens: "reserveTokens": (scalar),
     keep_recent_tokens: "keepRecentTokens": (scalar),
     model_overrides: "modelOverrides": (record CompactionModelOverride),

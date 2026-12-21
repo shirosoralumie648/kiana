@@ -545,6 +545,11 @@ pub trait ResourceLoader {
     fn get_themes(&self) -> ThemesResult;
     /// `getAgentsFiles()`：返回用于系统提示的上下文文件列表。
     fn get_agents_files(&self) -> AgentsFilesResult;
+
+    /// Re-read the trusted instruction files without loading any plugins or
+    /// changing runtime permissions. Static loaders can keep their snapshot.
+    fn refresh_project_instructions(&self) {}
+
     /// 返回加载的原始指令和诊断。仅实现旧接口的加载器沿用已有内容并标记为项目来源。
     fn get_instructions(&self) -> InstructionsResult {
         InstructionsResult {
@@ -1293,30 +1298,7 @@ impl DefaultResourceLoader {
         self.reload_themes(enabled_themes, cli_enabled_themes, &metadata_by_path)?;
 
         // 24. 指令发现按 requireTrust 应用项目信任门控。两份视图来自同一轮读取，禁用发现时仍调用 override。
-        let (config, diagnostics) = InstructionsConfig::from_settings(&self.settings_manager);
-        let escape = config.escape;
-        let instructions = if !self.no_context_files && config.enabled {
-            load_root_instructions(
-                &self.cwd,
-                &self.agent_dir,
-                &self.additional_instruction_dirs,
-                self.settings_manager.is_project_trusted(),
-                config,
-                diagnostics,
-            )
-        } else {
-            InstructionsResult::default()
-        };
-        let agents_files = instructions.prompt_view(escape);
-        let agents_files = match &self.agents_files_override {
-            Some(agents_files_override) => agents_files_override(agents_files),
-            None => agents_files,
-        };
-        {
-            let mut state = write_lock(&self.state);
-            state.instructions = instructions;
-            state.agents_files = agents_files.agents_files;
-        }
+        self.refresh_project_instructions();
 
         // 25. 系统提示。来源优先级：显式 `system_prompt` → 自动发现（项目 `.kiana/SYSTEM.md`
         //     仅在项目受信时 → 全局 `agentDir/SYSTEM.md`）。`resolve_prompt_input` 只对存在的
@@ -1971,6 +1953,33 @@ impl ResourceLoader for DefaultResourceLoader {
 
     fn get_agents_files(&self) -> AgentsFilesResult {
         DefaultResourceLoader::get_agents_files(self)
+    }
+
+    fn refresh_project_instructions(&self) {
+        let (config, diagnostics) = InstructionsConfig::from_settings(&self.settings_manager);
+        let escape = config.escape;
+        let instructions = if !self.no_context_files && config.enabled {
+            load_root_instructions(
+                &self.cwd,
+                &self.agent_dir,
+                &self.additional_instruction_dirs,
+                self.settings_manager.is_project_trusted(),
+                config,
+                diagnostics,
+            )
+        } else {
+            InstructionsResult::default()
+        };
+        let agents_files = instructions.prompt_view(escape);
+        let agents_files = match &self.agents_files_override {
+            Some(agents_files_override) => agents_files_override(agents_files),
+            None => agents_files,
+        };
+        {
+            let mut state = write_lock(&self.state);
+            state.instructions = instructions;
+            state.agents_files = agents_files.agents_files;
+        }
     }
 
     fn get_instructions(&self) -> InstructionsResult {

@@ -39,6 +39,7 @@ impl Conversation {
         let Ok(packet) = kiana_server::json_event::to_json_event(event) else {
             return;
         };
+        self.feed.compaction_event(&packet);
         self.feed.thinking_packet(&packet);
         self.feed.history_tool(&mut self.events, packet);
     }

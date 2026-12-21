@@ -183,46 +183,51 @@ JSONL 里的条目本身就是一棵树：每次追加都以当前 leaf 为 `par
 仓库尚无首次提交时，Kiana 使用仓库对象格式对应的空树，SHA-1 和 SHA-256 仓库均可查看
 首次提交前的改动。要只看某个路径，例如当前目录下的 `src/`，可输入 `/diff src/`。
 
-## 上下文压缩（compaction）
+## 上下文压缩
 
-当上下文接近模型窗口时，kiana 会自动压缩；也可以手动压缩。
+对话接近模型窗口时，自动压缩会把较早的内容整理成摘要，并保留近期对话。内置压缩会单独保留最近三条可见的用户原话，避免把整段工具输出也留在对话里。摘要通常由模型生成，会消耗 token。压缩记录会写入会话，无法通过命令撤销。
 
-### 自动压缩
+### 查看和调整自动压缩
 
-- 触发条件：估算的上下文 token 数 **大于** `contextWindow - reserveTokens`（实现用
-  `contextTokens + reserveTokens > contextWindow` 比较）。
-- 请求发生上下文溢出（context overflow）时，会尝试一次“压缩 + 重试”；连续失败后提示
-  减少上下文或换更大窗口的模型。
-- 设置 `compaction.enabled` 为 `false` 可以关闭。可用 `kiana config set compaction.enabled false` 或编辑 settings 文件。当前交互会话没有 `/settings` 自动压缩开关。
+默认开启自动压缩，轮末触发线按当前模型窗口的 80% 计算。也可以在终端中查看状态、开关或设置触发线。
 
-### 手动压缩
+```text
+/autocompact
+/autocompact off
+/autocompact on
+/autocompact 80%
+/autocompact 24000
+/autocompact 500k
+```
+
+`/autocompact` 和 `/autocompact status` 显示当前状态和模型的有效阈值。百分比可填写 1% 到 90%，数字表示 token 数，也支持 `k` 后缀。实际阈值最高为模型窗口的 90%。设置数字或百分比会同时开启自动压缩。也可在 `/settings` 中切换「上下文 · 自动压缩」。这些操作保存到用户设置，较高优先级的配置可能覆盖它们。
+
+未设置近期保留量时，按当前模型窗口的四分之一计算，最多保留 20,000 token。模型窗口未知时使用配置回退值。
+
+显式 `compaction.trigger` 优先确定触发线。没有设置触发线时，显式 `reserveTokens` 设定预留空间，触发线仍受 90% 上限保护。`keepRecentTokens` 的模型专属设置优先于普通设置，未显式设置时才使用窗口比例。模型专属 `reserveTokens` 同样优先于普通值，配置键使用精确的 `provider/model-id`。设置层的完整顺序见[配置与设置](settings.md#设置文件与优先级)。
+
+### 手动压缩和查看摘要
 
 ```text
 /compact
 /compact 重点保留 API 变更和未完成的测试
 ```
 
-`/compact` 会先中止当前回合，再开始压缩；后面的文本作为自定义压缩指令。成功后会追加一条
-`compaction` 条目，失败通过事件显示：
+关闭自动压缩后仍可手动执行 `/compact`。如果当前回合正在运行，手动压缩会先停止该回合并暂停排队消息。附加文字会作为摘要要求。压缩进行中可按 `Esc` 取消。
 
-| 文本 | 含义 |
-| --- | --- |
-| `Already compacted` | 当前分支末尾已经是压缩条目 |
-| `Nothing to compact (session too small)` | 没有可压缩的内容 |
-| `Compaction cancelled` | 扩展或用户取消了压缩 |
-| `Compaction failed: <原因>` | 压缩过程失败 |
+对话中会显示「正在压缩上下文」和「已压缩」。完成行可点击展开摘要，也可用 `Ctrl+↑` 或 `Ctrl+↓` 选中后按 `Enter`。多次压缩后界面会建议新开会话，以免遗漏细节。
 
-### compaction 设置
+若提示可压缩内容太少，可继续对话后再试。如果上下文已经快满，先缩短输入或换更大窗口的模型。如果摘要请求超出窗口，可新建会话，并手动提供需要延续的目标和关键信息。
 
-| 键 | 类型 | 默认 | 说明 |
-| --- | --- | --- | --- |
-| `compaction.enabled` | bool | `true` | 是否允许自动压缩 |
-| `compaction.reserveTokens` | number | `16384` | 压缩阈值保留的 token |
-| `compaction.keepRecentTokens` | number | `20000` | 压缩后保留的最近 token 数 |
-| `compaction.modelOverrides` | record | — | 按模型覆盖 `reserveTokens` / `keepRecentTokens` |
+### 压缩设置
 
-`modelOverrides` 的键是精确的 `provider/model-id`，不做 glob；条目里写 `enabled` 会被忽略。
-压缩摘要本身使用模型生成，也会消耗 token；摘要一旦写入就是会话的一部分，没有“撤销压缩”命令。
+| 键 | 类型 | 作用 |
+| --- | --- | --- |
+| `compaction.enabled` | bool | 自动压缩开关，默认开启 |
+| `compaction.trigger` | string | 触发线，可用百分比或 token 数 |
+| `compaction.reserveTokens` | number | 显式指定时影响无触发线配置的压缩时机 |
+| `compaction.keepRecentTokens` | number | 显式指定近期保留量 |
+| `compaction.modelOverrides` | record | 按模型覆盖 `reserveTokens` 和 `keepRecentTokens` |
 
 ## 自动重试
 
@@ -438,8 +443,9 @@ kiana --export session.jsonl output.html
 | --- | --- | --- | --- |
 | `sessionDir` | string | — | 会话存储目录；被 `--session-dir` / `KIANA_CODING_AGENT_SESSION_DIR` 覆盖 |
 | `compaction.enabled` | bool | `true` | 自动压缩开关 |
-| `compaction.reserveTokens` | number | `16384` | 压缩阈值保留 token |
-| `compaction.keepRecentTokens` | number | `20000` | 压缩后保留的最近 token |
+| `compaction.trigger` | string | 模型窗口的 80% | 自动压缩触发线，最高为窗口的 90% |
+| `compaction.reserveTokens` | number | 按窗口计算 | 显式设置时以窗口减去预留量计算触发线 |
+| `compaction.keepRecentTokens` | number | 窗口的四分之一，最多 20000 | 近期保留量 |
 | `compaction.modelOverrides` | record | — | 按 `provider/model-id` 覆盖 token 设置 |
 | `branchSummary.reserveTokens` | number | `16384` | 分支摘要 token 预算 |
 | `branchSummary.skipPrompt` | bool | `false` | 跳过摘要询问，默认不总结 |

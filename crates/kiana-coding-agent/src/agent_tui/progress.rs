@@ -29,7 +29,7 @@ impl Progress {
                 self.running = self.running.saturating_sub(1);
                 "处理结果"
             }
-            "compaction_start" => "整理上下文",
+            "compaction_start" => "正在压缩上下文…",
             "auto_retry_start" => {
                 self.retry = Some(kiana_core::provider_diagnostic::retry(
                     packet["errorMessage"].as_str().unwrap_or_default(),

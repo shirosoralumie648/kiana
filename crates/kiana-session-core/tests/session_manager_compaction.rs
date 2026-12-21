@@ -163,3 +163,33 @@ fn append_usage_returns_the_entry_and_omits_falsy_notes() {
     let serialized = entry_json_string(&Entry::Usage(noted));
     assert!(serialized.ends_with("\"note\":\"manual\"}"), "{serialized}");
 }
+
+#[test]
+fn keeps_recent_originals_without_large_replies_or_reviving_edits() {
+    let mut session = SessionManager::in_memory("/project", None, None).unwrap();
+    let first = session
+        .append_message(user_message("retained original", 1))
+        .unwrap();
+    let removed = session.append_message(user_message("private", 2)).unwrap();
+    session.append_context_edit(&removed, None).unwrap();
+    let omitted = session.append_message(user_message("older", 3)).unwrap();
+    let tail = session.append_message(user_message("tail", 4)).unwrap();
+    session
+        .append_compaction(
+            "summary",
+            Some(&tail),
+            5000.0,
+            Some(serde_json::json!({"keptUserEntryIds": [first, removed, tail, omitted]})),
+            None,
+            None,
+        )
+        .unwrap();
+    let projection = session.build_session_projection();
+    let retained: Vec<_> = projection
+        .entries
+        .iter()
+        .filter(|e| e.messages.iter().any(|m| m.role() == "user"))
+        .map(|e| e.source_entry.id())
+        .collect();
+    assert_eq!(retained, [&first, &tail]);
+}

@@ -1,0 +1,72 @@
+//! Summaries are local transcript rows. Expanding one never replays it to the model.
+use super::*;
+
+const PROGRESS: &str = "正在压缩上下文…";
+
+fn tokens(count: &Value) -> String {
+    match count.as_u64() {
+        Some(n) if n >= 1000 => format!("{:.1}K", n as f64 / 1000.0),
+        Some(n) => n.to_string(),
+        None => "未知".into(),
+    }
+}
+
+impl Feed {
+    pub(in crate::agent_tui) fn compaction_event(&mut self, packet: &Value) {
+        match packet["type"].as_str() {
+            Some("compaction_start") => self.note(false, PROGRESS),
+            Some("compaction_end") if packet["result"].is_object() => {
+                self.compaction_summary(&packet["result"], None);
+            }
+            Some("compaction_end") => {
+                self.end_compaction();
+                if packet["aborted"] == true {
+                    self.note(false, "已取消压缩。");
+                } else if let Some(reason) = packet["errorMessage"].as_str() {
+                    self.compaction_failure(reason);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn end_compaction(&mut self) {
+        self.mark_changed();
+        if matches!(self.rows.last(), Some(Entry::Notice(false, value)) if value == PROGRESS) {
+            self.rows.pop();
+        }
+    }
+
+    pub(in crate::agent_tui) fn compaction_failure(&mut self, reason: &str) {
+        let message =
+            if reason.contains("session too small") || reason.contains("Nothing to compact") {
+                "可压缩的内容还很少。若上下文快满了，请缩短消息或换更大窗口的模型。".into()
+            } else if reason.contains("already compacted") {
+                "上次压缩后还没有新消息。".into()
+            } else if reason.contains("input exceeds the context window") {
+                "摘要请求超出窗口。请缩短消息、换更大窗口的模型或新开会话。".into()
+            } else {
+                literal(reason)
+            };
+        self.note(true, format!("压缩未完成  ·  {message}"));
+    }
+
+    pub(in crate::agent_tui) fn compaction_summary(
+        &mut self,
+        result: &Value,
+        turns: Option<usize>,
+    ) {
+        self.end_compaction();
+        let before = tokens(&result["tokensBefore"]);
+        let after = tokens(&result["estimatedTokensAfter"]);
+        let recent = turns
+            .map(|n| format!("，保留最近 {n} 轮"))
+            .unwrap_or_default();
+        let label = format!("已压缩 {before} → {after}{recent}");
+        let detail = literal(text(&result["summary"]));
+        self.rows.push(Entry::Tool(json!({
+            "id": format!("compaction-{}", self.rows.len()), "type":"compaction",
+            "status":"completed", "label":label, "detail":detail
+        })));
+    }
+}
