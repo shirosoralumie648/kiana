@@ -157,6 +157,9 @@ mod tests {
         // The original four rules occupied 379 UTF-8 bytes. Bound the increase,
         // including the new names and separators, independently of full skills.
         assert!(role_rules().len() <= 379 + 1024);
+        // Keep room for task schemas and a turn on small project models.
+        let bytes = super::super::templates::WORK_MASTER_PM.len() + 2 + role_rules().len();
+        assert!(bytes <= 3500, "master contract grew to {bytes} bytes");
         assert!(instructions(ALL).len() < 6000);
     }
 }

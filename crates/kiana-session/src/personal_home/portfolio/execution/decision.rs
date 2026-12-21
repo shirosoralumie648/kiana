@@ -160,11 +160,19 @@ impl Pending {
     }
 }
 
+fn clarification_revision(work: &WorkHeader) -> Option<u64> {
+    work.control
+        .management
+        .as_ref()?
+        .clarification_revision(work.revision)
+}
+
 /// Use only the originating branch's recent answers to the same pre-run
 /// decision sequence. The latest answer is supplied separately to the lead.
 fn recent(session: &AgentSession, work: &WorkHeader) -> serde_json::Value {
     session.with_session_manager_mut(|manager| {
         let mut pairs = Vec::new();
+        let sequence = clarification_revision(work);
         let mut omitted = 0;
         for entry in work_branch_rev(manager) {
             let SessionEntry::Custom(item) = entry else {
@@ -177,7 +185,11 @@ fn recent(session: &AgentSession, work: &WorkHeader) -> serde_json::Value {
             if data["owner"] != manager.get_session_id()
                 || data["workUid"] != work.work_uid
                 || data["workId"] != work.work_id.0
-                || data["revision"] != work.revision
+                || !(data["revision"] == work.revision
+                    || sequence.is_some_and(|rev| {
+                        data["clarificationRevision"] == rev
+                            && data["revision"].as_u64().is_some_and(|r| r < work.revision)
+                    }))
             {
                 continue;
             }
@@ -261,6 +273,7 @@ pub async fn answer_decision_with_sources(
         json!({"history":recent(session,work), "question":pending.question,"answer":answer});
     let entry = json!({
         "owner":owner, "workUid":work.work_uid, "workId":work.work_id.0, "revision":work.revision,
+        "clarificationRevision":clarification_revision(work),
         "question":pending.key, "reason":pending.question, "answer":answer,
     });
     if let Err(e) = session.append_work_control(&owner, ANSWER_ENTRY, entry) {

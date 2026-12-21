@@ -112,7 +112,9 @@ export async function fixture(t, reply, protocolEvents) {
     try { await close(); } finally {
       server.closeAllConnections();
       server.close();
-      await rm(dir,{recursive:true,force:true});
+      // A detached receiver can finish its last atomic write just after
+      // the web process exits. Retry only the standard transient fs errors.
+      await rm(dir,{recursive:true,force:true,maxRetries:6,retryDelay:100});
     }
   });
   async function open(...args) {

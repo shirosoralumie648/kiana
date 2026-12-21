@@ -147,7 +147,11 @@ test('a private Work changes the discussion without turning the desk into an exe
   assert.ok(attempted);
   for (const request of requests) {
     assert.match(textContent(request),/discussing a private Work/);
-    assert.ok(names(request).every(name=>['AskUserQuestion','edit_workbench','update_plan'].includes(name)));
+    // A private Work can retrieve its own archived tool observations. It
+    // still cannot read a project checkout, launch a worker or dispatch it.
+    assert.ok(names(request).every(name=>[
+      'AskUserQuestion','edit_workbench','peek_artifact','update_plan',
+    ].includes(name)), JSON.stringify(names(request)));
   }
   assert.deepEqual(JSON.parse(await cli('portfolio','--json')).tickets,[]);
   await cli('-p','/work home');

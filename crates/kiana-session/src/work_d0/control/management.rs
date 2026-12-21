@@ -100,6 +100,13 @@ impl Management {
     fn tokens(&self) -> u64 {
         self.planner_tokens.saturating_add(self.worker_tokens)
     }
+    /// Each charged planning pass advances the ledger by exactly one revision.
+    /// Other changes (including an explicit budget edit) must start a new
+    /// clarification sequence and must never inherit an earlier answer.
+    pub(crate) fn clarification_revision(&self, revision: u64) -> Option<u64> {
+        revision.checked_sub(u64::from(self.planner_turns))
+    }
+
     pub(crate) fn remaining(&self) -> (u32, u64) {
         (
             self.turn_limit.saturating_sub(self.turns()),

@@ -395,7 +395,13 @@ fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
         assert_eq!(
             harness.get_pending_response_count(),
             6,
-            "A、B 两个小 prompt 必须真正派发到 faux provider，不能在 precheck 阶段被重复工具声明挡掉"
+            "Both small Work turns must reach the provider. Context errors: {:?}",
+            harness
+                .session
+                .messages()
+                .iter()
+                .filter_map(|m| m.as_assistant().and_then(|a| a.error_message.as_deref()))
+                .collect::<Vec<_>>()
         );
         harness.session.set_active_work(Some(WorkId(1)));
         // 超过模型窗口，触发 ensure_request_fits_context 的 overflow 压缩。
