@@ -51,6 +51,9 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 pub use super::tokenizer::{stem, tokenize};
+#[path = "planning.rs"]
+mod planning;
+pub use planning::{TrustedField, TrustedSearchContext, TrustedToolFields};
 
 /// `tool_search` 的工具名。
 ///
@@ -452,6 +455,12 @@ pub trait ToolSearchTools: Send + Sync {
     async fn get_all_tools(&self) -> Vec<ToolInfo>;
     /// 当前 active（声明给模型）的工具名。
     async fn get_active_tools(&self) -> Vec<String>;
+    /// Host-only trusted field contracts and known field names for this turn.
+    /// The default performs no state collection and keeps the original BM25 order.
+    /// Tool descriptions and model-supplied data must not be used as contracts.
+    async fn trusted_search_context(&self) -> Option<TrustedSearchContext> {
+        None
+    }
     /// 按名设置 active 工具。
     async fn set_active_tools(&self, tool_names: Vec<String>);
 }
@@ -522,7 +531,13 @@ async fn search_and_load(
         .iter()
         .map(|tool| create_tool_search_document(*tool, tool.namespace.as_ref()))
         .collect();
-    let matches = Bm25Ranker::new().rank(query, &documents, limit);
+    let mut matches = Bm25Ranker::new().rank(query, &documents, limit);
+    if !matches.is_empty()
+        && let Some(context) = tools.trusted_search_context().await
+    {
+        let ranked = Bm25Ranker::new().rank(query, &documents, documents.len() as f64);
+        planning::preserve_prerequisite(&mut matches, &ranked, &all, &active, &context);
+    }
     if !matches.is_empty() {
         let mut next = active;
         next.extend(matches.iter().map(|matched| matched.name.clone()));

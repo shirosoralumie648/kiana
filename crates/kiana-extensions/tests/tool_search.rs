@@ -607,6 +607,7 @@ struct FakeTools {
     all: Mutex<Vec<kiana_ext_api::types::ToolInfo>>,
     active: Mutex<Vec<String>>,
     set_calls: Mutex<Vec<Vec<String>>>,
+    trusted: Mutex<Option<kiana_extensions::builtins::tool_search::tool::TrustedSearchContext>>,
 }
 
 impl FakeTools {
@@ -615,6 +616,7 @@ impl FakeTools {
             all: Mutex::new(all),
             active: Mutex::new(active),
             set_calls: Mutex::new(Vec::new()),
+            trusted: Mutex::new(None),
         }
     }
 }
@@ -627,6 +629,12 @@ impl kiana_extensions::builtins::tool_search::tool::ToolSearchTools for FakeTool
 
     async fn get_active_tools(&self) -> Vec<String> {
         self.active.lock().unwrap().clone()
+    }
+
+    async fn trusted_search_context(
+        &self,
+    ) -> Option<kiana_extensions::builtins::tool_search::tool::TrustedSearchContext> {
+        self.trusted.lock().unwrap().clone()
     }
 
     async fn set_active_tools(&self, tool_names: Vec<String>) {
@@ -888,5 +896,284 @@ async fn validates_tool_search_arguments_and_loads_matches() {
             "Loaded 1 tool. They are available from your next call:\n- mcp__docs__read: Read a doc page."
         ),
         other => panic!("unexpected {other:?}"),
+    }
+}
+
+// A host-provided contract is separate from search documents and descriptions.
+fn contract(
+    name: &str,
+    namespace: &str,
+    inputs: &[(&str, &str)],
+    outputs: &[(&str, &str)],
+) -> kiana_extensions::builtins::tool_search::tool::TrustedToolFields {
+    use kiana_extensions::builtins::tool_search::tool::{TrustedField, TrustedToolFields};
+    let fields = |items: &[(&str, &str)]| {
+        items
+            .iter()
+            .map(|(name, field_type)| TrustedField {
+                name: (*name).into(),
+                field_type: (*field_type).into(),
+            })
+            .collect()
+    };
+    TrustedToolFields {
+        name: name.into(),
+        namespace: namespace.into(),
+        inputs: fields(inputs),
+        outputs: fields(outputs),
+    }
+}
+
+fn named_tool(
+    name: &str,
+    namespace: &str,
+    description: &str,
+    exposure: kiana_ext_api::tool_types::ToolExposure,
+) -> kiana_ext_api::types::ToolInfo {
+    let mut info = tool_info(name, description, exposure);
+    info.namespace = Some(ToolNamespace {
+        name: namespace.into(),
+        ..Default::default()
+    });
+    info
+}
+
+fn discovery_fixture() -> (
+    Vec<kiana_ext_api::types::ToolInfo>,
+    kiana_extensions::builtins::tool_search::tool::TrustedSearchContext,
+) {
+    use kiana_ext_api::tool_types::ToolExposure::Deferred;
+    use kiana_extensions::builtins::tool_search::tool::TrustedSearchContext;
+    let all = vec![
+        named_tool("build_log", "ci", "build logs logs logs", Deferred),
+        named_tool("build_list", "ci", "build", Deferred),
+    ];
+    let context = TrustedSearchContext {
+        known_fields: vec!["project".into()],
+        tools: vec![
+            contract("build_log", "ci", &[("run_id", "run")], &[]),
+            contract(
+                "build_list",
+                "ci",
+                &[("project", "project")],
+                &[("run_id", "run")],
+            ),
+        ],
+    };
+    (all, context)
+}
+
+async fn discover(
+    all: Vec<kiana_ext_api::types::ToolInfo>,
+    active: Vec<String>,
+    context: Option<kiana_extensions::builtins::tool_search::tool::TrustedSearchContext>,
+    limit: usize,
+) -> Vec<String> {
+    use kiana_extensions::builtins::tool_search::tool::{
+        ToolSearchToolOptions, create_tool_search_tool_definition,
+    };
+    let tools = Arc::new(FakeTools::new(all, active));
+    *tools.trusted.lock().unwrap() = context;
+    let definition =
+        create_tool_search_tool_definition(ToolSearchToolOptions { tools: Some(tools) });
+    let result = execute_search(&definition, json!({"query": "build logs", "limit": limit}))
+        .await
+        .unwrap();
+    serde_json::from_value(result.details["loaded"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn trusted_fields_enable_direct_or_two_step_discovery_with_same_limit() {
+    let (all, mut context) = discovery_fixture();
+    assert_eq!(discover(all.clone(), vec![], None, 1).await, ["build_log"]);
+    assert_eq!(
+        discover(all.clone(), vec![], Some(context.clone()), 1).await,
+        ["build_list"]
+    );
+    context.known_fields.push("run_id".into());
+    assert_eq!(
+        discover(all.clone(), vec![], Some(context), 1).await,
+        ["build_log"]
+    );
+    let (_, context) = discovery_fixture();
+    assert_eq!(
+        discover(all, vec![], Some(context), 2).await,
+        ["build_log", "build_list"]
+    );
+}
+
+#[tokio::test]
+async fn available_alternative_is_visible_and_deterministic() {
+    use kiana_ext_api::tool_types::ToolExposure::Deferred;
+    let (mut all, mut context) = discovery_fixture();
+    all.push(named_tool("build_list_other", "ci", "build", Deferred));
+    context.tools.push(contract(
+        "build_list_other",
+        "ci",
+        &[("project", "project")],
+        &[("run_id", "run")],
+    ));
+    let selected = discover(all, vec![], Some(context), 1).await;
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0] == "build_list" || selected[0] == "build_list_other");
+    let (mut all, mut context) = discovery_fixture();
+    all.push(named_tool("build_list_other", "ci", "build", Deferred));
+    context.tools.push(contract(
+        "build_list_other",
+        "ci",
+        &[("project", "project")],
+        &[("run_id", "run")],
+    ));
+    assert_eq!(
+        discover(all, vec!["build_list".into()], Some(context), 1).await,
+        ["build_log"]
+    );
+}
+
+#[tokio::test]
+async fn unsafe_or_insufficient_metadata_keeps_bm25_order() {
+    use kiana_ext_api::tool_types::ToolExposure::{Deferred, Hidden};
+    let (all, context) = discovery_fixture();
+    let original = vec!["build_log"];
+    let mut cases = Vec::new();
+    let mut missing = context.clone();
+    missing.tools.pop();
+    cases.push((all.clone(), vec![], missing));
+    let mut wrong_type = context.clone();
+    wrong_type.tools[1].outputs[0].field_type = "other".into();
+    cases.push((all.clone(), vec![], wrong_type));
+    let mut cycle = context.clone();
+    cycle.tools[0].outputs.push(
+        kiana_extensions::builtins::tool_search::tool::TrustedField {
+            name: "project".into(),
+            field_type: "project".into(),
+        },
+    );
+    cases.push((all.clone(), vec![], cycle));
+    let mut no_inputs = context.clone();
+    no_inputs.known_fields.clear();
+    cases.push((all.clone(), vec![], no_inputs));
+    cases.push((all.clone(), vec!["build_list".into()], context.clone()));
+    let mut hidden = all.clone();
+    hidden[1].exposure = Hidden;
+    cases.push((hidden, vec![], context.clone()));
+    let mut foreign = all.clone();
+    foreign[1].namespace.as_mut().unwrap().name = "other".into();
+    cases.push((foreign, vec![], context.clone()));
+    let mut ambiguous = all.clone();
+    ambiguous.push(named_tool("build_list", "other", "build", Deferred));
+    cases.push((ambiguous, vec![], context));
+    for (catalog, active, metadata) in cases {
+        assert_eq!(discover(catalog, active, Some(metadata), 1).await, original);
+    }
+}
+
+#[tokio::test]
+async fn producer_with_no_query_words_and_directly_active_alternative() {
+    use kiana_ext_api::tool_types::ToolExposure::{Deferred, Direct};
+    let (mut all, mut ctx) = discovery_fixture();
+    all[1] = named_tool("recent", "ci", "fetch recent jobs", Deferred);
+    ctx.tools[1].name = "recent".into();
+    assert_eq!(
+        discover(all.clone(), vec![], Some(ctx.clone()), 1).await,
+        ["recent"]
+    );
+    all.push(named_tool("already", "ci", "known route", Direct));
+    let mut source = ctx.tools[1].clone();
+    source.name = "already".into();
+    ctx.tools.push(source);
+    assert_eq!(
+        discover(all, vec!["already".into()], Some(ctx), 1).await,
+        ["build_log"]
+    );
+}
+
+#[derive(Default, Debug)]
+struct SearchReplay {
+    hit: bool,
+    first_invoked: bool,
+    completed: bool,
+    turns: u64,
+    input_tokens: u64,
+}
+
+fn simulated_catalog(name: &str, project: &str, run: Option<&str>) -> Option<&'static str> {
+    match (name, project, run) {
+        ("build_list", "kiana", _) => Some("run-42"),
+        ("build_log", "kiana", Some("run-42")) => Some("verified log"),
+        _ => None,
+    }
+}
+
+// Identical two-step consumer, upper bound one activation per search.
+// No guessing a missing id. The only possible source is a fixture response
+// or a field supplied with the original task. Neither is saved by the ranker.
+async fn replay_search(aware: bool, provided: bool) -> SearchReplay {
+    use kiana_session_core::compaction::estimate_plain_text_tokens;
+    let (all, mut context) = discovery_fixture();
+    let mut report = SearchReplay::default();
+    let mut active = vec![];
+    let mut run = provided.then_some("run-42");
+    let first = if provided { "build_log" } else { "build_list" };
+    let mut transcript = format!("project=kiana run={run:?} query=build logs");
+    for step in 0..2 {
+        if run.is_some() {
+            context.known_fields.push("run_id".into());
+        }
+        if !active.iter().any(|n| n == "build_log") || run.is_none() {
+            let loaded = discover(
+                all.clone(),
+                active.clone(),
+                aware.then(|| context.clone()),
+                1,
+            )
+            .await;
+            assert!(loaded.len() <= 1);
+            report.turns += 1;
+            report.input_tokens += estimate_plain_text_tokens(&transcript);
+            transcript.push_str(&format!(" loaded={loaded:?}"));
+            if step == 0 {
+                report.hit = loaded.iter().any(|n| n == first);
+            }
+            active.extend(loaded);
+        }
+        let name = if run.is_some() {
+            "build_log"
+        } else {
+            "build_list"
+        };
+        report.input_tokens += estimate_plain_text_tokens(&transcript);
+        report.turns += 1;
+        if !active.iter().any(|n| n == name) {
+            break;
+        }
+        let response = simulated_catalog(name, "kiana", run).unwrap();
+        if step == 0 {
+            report.first_invoked = name == first;
+        }
+        if name == "build_log" {
+            report.completed = response == "verified log";
+            break;
+        }
+        run = Some(response);
+        transcript.push_str(&format!(" {name} returned {response}"));
+    }
+    report
+}
+
+#[tokio::test]
+async fn same_query_one_slot_covers_discovery_invocation_and_completion() {
+    for provided in [false, true] {
+        for aware in [false, true] {
+            let report = replay_search(aware, provided).await;
+            // Synthetic price of one microdollar per estimated input token.
+            eprintln!(
+                "provided={provided} aware={aware}: {report:?} fixture_input_usd={:.6}",
+                report.input_tokens as f64 / 1e6
+            );
+            assert_eq!(report.hit, provided || aware);
+            assert_eq!(report.first_invoked, provided || aware);
+            assert_eq!(report.completed, provided || aware);
+        }
     }
 }
