@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 
 use crate::command;
 
+mod control;
+pub(crate) use control::simple_control;
 mod powershell;
 mod powershell_paths;
 

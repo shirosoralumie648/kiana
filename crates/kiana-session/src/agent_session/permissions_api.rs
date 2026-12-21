@@ -270,6 +270,21 @@ impl AgentSession {
             .is_some_and(|engine| engine.shell_network_allowed(cwd))
     }
 
+    /// Live grants for the current session, with IDs suitable for revocation.
+    pub fn session_permission_rules(&self) -> Vec<(u64, String)> {
+        lock(&self.core.permissions)
+            .as_ref()
+            .map(|engine| engine.session_rules())
+            .unwrap_or_default()
+    }
+
+    /// Revoke a displayed grant. Stale IDs never select a different row.
+    pub fn revoke_session_permission(&self, id: u64) -> bool {
+        lock(&self.core.permissions)
+            .as_ref()
+            .is_some_and(|engine| engine.revoke_session_rule(id))
+    }
+
     /// 本会话「总是允许」记录数；权限引擎未启用时为 0。
     pub fn permission_session_allow_count(&self) -> usize {
         lock(&self.core.permissions)

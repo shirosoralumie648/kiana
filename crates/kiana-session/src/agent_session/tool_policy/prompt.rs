@@ -3,6 +3,19 @@
 use super::*;
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 
+fn card_decision(choice: Option<PermissionCardChoice>) -> (ApprovalDecision, Option<String>) {
+    let prefix = match &choice {
+        Some(PermissionCardChoice::AllowSessionPrefix(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let decision = choice
+        .map(permission_card_choice_to_decision)
+        .unwrap_or_else(|| ApprovalDecision::Reject {
+            reason: Some("Approval was cancelled.".to_string()),
+        });
+    (decision, prefix)
+}
+
 async fn permission_prompt_cancelled(
     signal: Option<&CancellationToken>,
     session_signal: &CancellationToken,
@@ -127,11 +140,7 @@ impl Core {
         .await
         .ok()
         .flatten();
-        let decision = choice
-            .map(permission_card_choice_to_decision)
-            .unwrap_or_else(|| ApprovalDecision::Reject {
-                reason: Some("Approval was cancelled.".to_string()),
-            });
+        let (decision, prefix) = card_decision(choice);
         self.emit(AgentSessionEvent::PermissionDecided {
             tool_name: request.tool_name.clone(),
             decision: decision.as_str().to_string(),
@@ -143,7 +152,7 @@ impl Core {
         let refusal = match decision {
             ApprovalDecision::AllowOnce => None,
             ApprovalDecision::AllowAlways { scope } => {
-                match self.persist_approval(engine, request, scope) {
+                match self.persist_approval(engine, request, scope, prefix.as_deref()) {
                     Ok(()) => None,
                     Err(error) => {
                         self.report_permission_denial(request, "persist-approval", &error)
@@ -175,8 +184,13 @@ impl Core {
         request: &PermissionRequest,
     ) -> Vec<PermissionScopeKind> {
         let annotations = self.tool_annotations(&request.tool_name);
-        if allows_persistent_approval(annotations.as_ref()) && engine.approval_can_persist(request)
-        {
+        if !allows_persistent_approval(annotations.as_ref()) {
+            return Vec::new();
+        }
+        if request.session_control_flow() && engine.can_remember_control_flow(request) {
+            return vec![PermissionScopeKind::Session];
+        }
+        if engine.approval_can_persist(request) {
             vec![
                 PermissionScopeKind::Session,
                 PermissionScopeKind::Project,

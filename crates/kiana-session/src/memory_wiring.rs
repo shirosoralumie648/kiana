@@ -1811,7 +1811,7 @@ impl MemoryToolExecute {
                                 .unwrap_or_else(|| "memory approval was cancelled".to_string()),
                         })
                     }
-                    None => Err(MemoryError::PermissionDenied {
+                    None | Some(PermissionCardChoice::AllowSessionPrefix(_)) => Err(MemoryError::PermissionDenied {
                         reason: "memory write requires interactive approval, but no UI is available; allow this source via memory.writes.autoApproveSources or disable memory.writes.requireApproval".to_string(),
                     }),
                 }

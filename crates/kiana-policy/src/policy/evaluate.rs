@@ -259,11 +259,7 @@ impl PermissionEngine {
             });
         }
 
-        if (mode.is_bypass()
-            || request.action != ActionKind::Execute
-            || !precise_allow_rule_blocked(request))
-            && self.is_session_allowed(request)
-        {
+        if self.reusable_in_session(request, mode) && self.is_session_allowed(request) {
             return Some(PermissionDecision::Allow {
                 reason: format!(
                     "Previously approved for this session: {}",

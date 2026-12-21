@@ -307,6 +307,9 @@ pub enum PermissionCardChoice {
     AllowOnce,
     /// 写回指定作用域的规则。
     AllowAlways(PermissionScopeKind),
+    /// A literal, user-confirmed shell prefix. Only the owning session may
+    /// accept it, after rechecking this invocation against the permission engine.
+    AllowSessionPrefix(String),
     /// 拒绝；`reason` 原样回传给模型。
     Reject {
         /// 用户给出的原因。

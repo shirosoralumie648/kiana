@@ -194,6 +194,9 @@ impl Events {
                 if let Some(tool) = self.tools.get_mut(&tool_id) {
                     tool.declined |= !accepted;
                     if accepted {
+                        if session && let Some(prefix) = result.get("prefix") {
+                            reply["prefix"] = prefix.clone();
+                        }
                         reply["value"] = json!(if session {
                             "Allow session"
                         } else {

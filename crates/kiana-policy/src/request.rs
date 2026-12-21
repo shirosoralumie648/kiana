@@ -285,6 +285,9 @@ impl PermissionRequest {
         let Some(shell) = &self.shell else {
             return false;
         };
+        if self.session_control_flow() {
+            return false;
+        }
         if !shell.is_trustworthy() {
             return true;
         }

@@ -72,6 +72,9 @@ pub(in crate::agent_session) fn permission_card_choice_to_decision(
 ) -> ApprovalDecision {
     match choice {
         PermissionCardChoice::AllowOnce => ApprovalDecision::AllowOnce,
+        PermissionCardChoice::AllowSessionPrefix(_) => ApprovalDecision::AllowAlways {
+            scope: ApprovalScope::Session,
+        },
         PermissionCardChoice::AllowAlways(scope) => ApprovalDecision::AllowAlways {
             scope: match scope {
                 PermissionScopeKind::Session => ApprovalScope::Session,

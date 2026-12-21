@@ -535,6 +535,7 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         scope: ApprovalScope,
+        prefix: Option<&str>,
     ) -> Result<(), String> {
         // MCP annotations 是不可信提示：destructive/open-world 工具只允许“本次批准”，
         // 不能写成 session/local/user 规则。非 MCP 工具没有 annotations，恒为允许。
@@ -544,6 +545,19 @@ impl Core {
                 "This MCP tool declares destructive/open-world behavior; approve it once per call."
                     .to_string(),
             );
+        }
+        if let Some(prefix) = prefix {
+            return if matches!(scope, ApprovalScope::Session)
+                && engine.record_session_prefix(request, prefix)
+            {
+                Ok(())
+            } else {
+                Err("该命令前缀与本次请求或权限策略不符。".into())
+            };
+        }
+        if matches!(scope, ApprovalScope::Session) && engine.can_remember_control_flow(request) {
+            engine.record_session_allow(request);
+            return Ok(());
         }
         // 安全确认（`.git`/`.kiana` 写入）每次都必须重新询问；即使 UI 客户端无视
         // `always_scopes` 直接返回 AllowAlways，也在这里 fail-closed。

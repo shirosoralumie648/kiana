@@ -43,7 +43,13 @@ fn scoped_decision(response: &Value, offered: bool) -> PermissionCardChoice {
         && response.get("reason").is_none()
         && parse_string_response(response).as_deref() == Some("Allow session")
     {
-        return PermissionCardChoice::AllowAlways(PermissionScopeKind::Session);
+        return match response.get("prefix") {
+            None => PermissionCardChoice::AllowAlways(PermissionScopeKind::Session),
+            Some(Value::String(prefix)) if !prefix.is_empty() && prefix.len() <= 160 => {
+                PermissionCardChoice::AllowSessionPrefix(prefix.clone())
+            }
+            _ => PermissionCardChoice::Reject { reason: None },
+        };
     }
     decision(response)
 }

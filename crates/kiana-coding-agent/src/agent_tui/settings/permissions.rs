@@ -81,6 +81,18 @@ impl Ui {
                     &format!("{active}{description}"),
                 )
             })
+            .chain(
+                self.session
+                    .session_permission_rules()
+                    .into_iter()
+                    .map(|(id, label)| {
+                        Choice::new(
+                            format!("revoke:{id}"),
+                            &format!("撤销 · {}", feed::literal(&label)),
+                            "Enter 撤销本会话的授权",
+                        )
+                    }),
+            )
             .collect()
     }
 
@@ -111,6 +123,17 @@ impl Ui {
     }
 
     pub(super) async fn choose_permission(&mut self, id: &str) -> Result<(), String> {
+        if let Some(key) = id
+            .strip_prefix("revoke:")
+            .and_then(|value| value.parse().ok())
+        {
+            if !self.session.revoke_session_permission(key) {
+                return Err("该授权已失效，请重新打开权限列表。".into());
+            }
+            self.pick(Picker::Permissions);
+            self.notice = "已撤销本会话授权".into();
+            return Ok(());
+        }
         let mode = Mode::parse(id).ok_or("请选择权限档位。")?;
         self.check_permission(mode)?;
         if mode.is_bypass() {

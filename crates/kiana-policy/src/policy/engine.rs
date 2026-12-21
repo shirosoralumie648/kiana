@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
@@ -6,7 +5,6 @@ use crate::cedar_engine::CedarPrincipal;
 use crate::mode::PermissionMode;
 use crate::path_glob::{CompiledGlob, GlobRoots, compile};
 use crate::read_only::ReadOnlyShellConfig;
-use crate::request::PermissionRequest;
 use crate::rule_parse::{RuleDiagnostic, RuleDisposition, RuleSeverity};
 
 use super::{PermissionEngine, PermissionPolicy, PermissionRule, RuleDecision};
@@ -36,7 +34,7 @@ impl PermissionEngine {
         Self {
             policy: RwLock::new(policy),
             read_only_shell: RwLock::new(ReadOnlyShellConfig::default()),
-            session_allow: Mutex::new(HashSet::new()),
+            session_allow: Mutex::default(),
             glob_home,
             glob_diagnostics: Mutex::new(glob_diagnostics),
             parse_diagnostics: Mutex::new(parse_diagnostics),
@@ -428,46 +426,5 @@ impl PermissionEngine {
             .retain(|path| Some(path) == cwd.as_ref() || !roots.contains(path));
         drop(policy);
         self.clear_session_allow();
-    }
-
-    /// 记住“本会话允许”。
-    pub fn record_session_allow(&self, request: &PermissionRequest) {
-        self.session_allow
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(request.approval_key());
-    }
-
-    /// 清空本会话的批准记录。
-    pub fn clear_session_allow(&self) {
-        self.session_allow
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-
-    /// Store an explicit interactive shell-network grant. The namespace is
-    /// separate from ordinary command approvals and cleared on a mode change.
-    pub fn record_shell_network(&self, cwd: &Path) {
-        self.session_allow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(format!("shell-network:{}", cwd.display()));
-    }
-
-    /// Is shell networking currently approved in this workspace?
-    pub fn shell_network_allowed(&self, cwd: &Path) -> bool {
-        self.session_allow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&format!("shell-network:{}", cwd.display()))
-    }
-
-    /// 当前会话是否已批准该请求。
-    pub fn is_session_allowed(&self, request: &PermissionRequest) -> bool {
-        self.session_allow
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&request.approval_key())
     }
 }

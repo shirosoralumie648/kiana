@@ -1,6 +1,5 @@
 //! 权限策略与决策引擎。
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -20,6 +19,7 @@ mod rule_matching;
 mod rule_serialization;
 mod rule_settings;
 mod rules;
+mod session_rules;
 mod tool_authorization;
 
 use rule_settings::parse_policy_rule_spec;
@@ -287,7 +287,7 @@ pub struct PermissionFlags {
 pub struct PermissionEngine {
     policy: RwLock<PermissionPolicy>,
     read_only_shell: RwLock<ReadOnlyShellConfig>,
-    session_allow: Mutex<HashSet<String>>,
+    session_allow: Mutex<session_rules::SessionRules>,
     glob_home: Option<PathBuf>,
     glob_diagnostics: Mutex<Vec<RuleDiagnostic>>,
     /// 设置和命令行条目的解析诊断。
