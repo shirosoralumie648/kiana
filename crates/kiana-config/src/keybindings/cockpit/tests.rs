@@ -26,8 +26,8 @@ fn legacy_sequence_for_chord(chord: &str) -> String {
 #[test]
 fn default_tables_have_expected_sizes() {
     let extra = work_keybinding_slash_equivalents().len() + cockpit_keybindings().len();
-    assert_eq!(app_keybindings().len(), 46 + extra);
-    assert_eq!(keybindings().len(), 95 + extra);
+    assert_eq!(app_keybindings().len(), 47 + extra);
+    assert_eq!(keybindings().len(), 96 + extra);
 }
 
 #[test]
