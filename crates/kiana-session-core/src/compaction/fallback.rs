@@ -5,12 +5,11 @@
 
 use std::collections::HashSet;
 
-use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::JsonValue;
 use kiana_core::locale::OutputLanguage;
 use serde_json::json;
 
-use crate::compaction::pruning::{is_tool_result, typed_user_text};
+use crate::compaction::pruning::typed_user_text;
 use crate::compaction::structured_summary::language::chinese_prose;
 use crate::compaction::structured_summary::{StructuredSummary, parse_checkpoint};
 use crate::compaction::utils::{compute_file_lists, summary_file_items};
@@ -272,24 +271,13 @@ pub fn fallback_details_marker() -> JsonValue {
     json!({"fallback": "no-llm", "version": 1})
 }
 
-/// 判断消息列表里是否全是 tool 活动（没有 typed user）。
-pub fn has_typed_user(messages: &[AgentMessage]) -> bool {
-    messages
-        .iter()
-        .any(|message| typed_user_text(message).is_some())
-}
-
-/// 判断是否包含 tool result（供调用方决定是否值得折叠）。
-pub fn has_tool_activity(messages: &[AgentMessage]) -> bool {
-    messages.iter().any(is_tool_result)
-}
-
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod carry_regression_tests {
     use super::*;
+    use kiana_agent_core::types::AgentMessage;
     use kiana_ai::types::{Message, UserContent, UserMessage};
 
     fn user_msg(text: String, ts: i64) -> AgentMessage {

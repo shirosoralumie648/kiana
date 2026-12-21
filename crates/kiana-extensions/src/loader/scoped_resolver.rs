@@ -52,29 +52,14 @@ impl<R> ScopedResolver<R> {
         }
     }
 
-    /// 已记住的入口映射（诊断/测试用）：干净路径 → 版本化名字。
-    pub fn entry_aliases(&self) -> &HashMap<String, String> {
-        &self.entries
-    }
-
     /// 内层 resolver 的只读引用。
     pub fn inner(&self) -> &R {
         &self.inner
     }
 
-    /// 内层 resolver 的可变引用。
-    pub fn inner_mut(&mut self) -> &mut R {
-        &mut self.inner
-    }
-
     /// 取回内层 resolver。
     pub fn into_inner(self) -> R {
         self.inner
-    }
-
-    /// 严格开关。
-    pub fn is_strict(&self) -> bool {
-        self.strict
     }
 }
 

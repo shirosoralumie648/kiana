@@ -1055,18 +1055,6 @@ pub fn map_stop_reason(reason: &str) -> Result<StopReason, AiError> {
     }
 }
 
-/// `mapStopReasonString(reason)`（原始 API 字符串）。
-///
-/// 只识别 `STOP` / `MAX_TOKENS`，其余（包括空串与未知值）都归为 `Error`；不返回错误，
-/// 与 [`map_stop_reason`] 的严格版本相对。
-pub fn map_stop_reason_string(reason: &str) -> StopReason {
-    match reason {
-        "STOP" => StopReason::Stop,
-        "MAX_TOKENS" => StopReason::Length,
-        _ => StopReason::Error,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 客户端配置（@google/genai 构造参数的等价物）
 // ---------------------------------------------------------------------------
@@ -3685,14 +3673,6 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 供 `google-generative-ai` / `google-vertex` 复用的 `SystemInstruction` 文本。
-///
-/// 等价于 `getInitialSystemMessage(...)` → `getSystemMessageText(...)` 两步。当前两个
-/// 适配器在 [`build_params`] 内用同样两步自行取值；本函数是这一逻辑的公开封装。
-pub fn initial_system_instruction(context: &TranscriptContext) -> Option<String> {
-    get_initial_system_message(&context.0.messages).map(crate::utils::text::get_system_message_text)
-}
-
 // ---------------------------------------------------------------------------
 // buildParams / 事件循环（两个 Google 适配器共用）
 // ---------------------------------------------------------------------------
@@ -3724,15 +3704,6 @@ pub struct GoogleThinkingOption {
     pub budget_tokens: Option<f64>,
     /// 离散等级；设置时优先于 `budget_tokens`。
     pub level: Option<GoogleApiThinkingLevel>,
-}
-
-/// Google 预算入口的服务类型。两种服务使用同一套预算限制。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GoogleBudgetFlavor {
-    /// `google-generative-ai`。
-    GenerativeAi,
-    /// `google-vertex`。
-    Vertex,
 }
 
 /// `buildParams(model, context, options)`。
@@ -3845,23 +3816,6 @@ pub fn build_params(
     params.insert("contents".into(), contents);
     params.insert("config".into(), Value::Object(config));
     Ok(Value::Object(params))
-}
-
-/// 获取配置和供应商上限约束后的预算。
-pub fn get_google_budget(
-    model: &Model,
-    level: ResolvedGoogleThinkingLevel,
-    custom_budgets: Option<&crate::types::ThinkingBudgets>,
-    _flavor: GoogleBudgetFlavor,
-) -> f64 {
-    let level = match level {
-        ResolvedGoogleThinkingLevel::Minimal => ThinkingLevel::Minimal,
-        ResolvedGoogleThinkingLevel::Low => ThinkingLevel::Low,
-        ResolvedGoogleThinkingLevel::Medium => ThinkingLevel::Medium,
-        ResolvedGoogleThinkingLevel::High => ThinkingLevel::High,
-        ResolvedGoogleThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
-    };
-    google_thinking_budget(model, level, custom_budgets) as f64
 }
 
 fn google_thinking_budget(

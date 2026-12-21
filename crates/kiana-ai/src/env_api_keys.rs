@@ -39,12 +39,9 @@
 //! - Vertex ADC 的探测结果缓存在进程级 `VERTEX_ADC_CACHE`（`Mutex<Option<bool>>`）。
 //!   调用方 scoped `env` 提供凭据路径或配置目录时每次重新检查文件，**不写缓存**；
 //!   其余路径（进程环境变量或默认路径）只探测一次。
-//! - 缓存一旦写入就不会感知后续文件系统/环境变化，直到进程重启或测试调用
-//!   [`reset_vertex_adc_credentials_cache`]。
+//! - 缓存一旦写入就不会感知后续文件系统/环境变化，直到进程重启。
 //! - 探测路径（`has_vertex_adc_credentials`）在锁中毒时取回内部值继续
-//!   （`poisoned.into_inner()`）；[`reset_vertex_adc_credentials_cache`] 不同，它用
-//!   `if let Ok(...)` 取锁，锁中毒时**静默跳过**、不清空缓存（旧值继续生效）。
-//!   本模块没有网络 IO，也不持锁等待。
+//!   （`poisoned.into_inner()`）；本模块没有网络 IO，也不持锁等待。
 //!
 //! # 注意事项
 //!
@@ -95,16 +92,6 @@ const ADC_DIRECTORY_ENV: &str = "HOME";
 /// 只缓存非显式 scoped `env` 的路径；显式 scoped 路径每次重新检查、不写入这里（见
 /// [`has_vertex_adc_credentials`]）。
 static VERTEX_ADC_CACHE: Mutex<Option<bool>> = Mutex::new(None);
-
-/// 测试用：清空 ADC 探测缓存（TS 的测试直接改 `process.env`，缓存因此不会命中）。
-///
-/// 生产代码没有缓存失效钩子（TS 同样没有）；改 `HOME` 或创建/删除 ADC 文件后，同一进程内
-/// 的后续查询仍会看到旧结果，直到调用本函数或重启进程。
-pub fn reset_vertex_adc_credentials_cache() {
-    if let Ok(mut cache) = VERTEX_ADC_CACHE.lock() {
-        *cache = None;
-    }
-}
 
 /// `hasVertexAdcCredentials(env)`：`GOOGLE_APPLICATION_CREDENTIALS` 指向的文件或默认 ADC
 /// 文件存在即为真。

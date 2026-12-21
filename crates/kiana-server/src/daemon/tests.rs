@@ -7,6 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::*;
+use tokio::net::TcpStream;
 
 fn address() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8123))

@@ -1,0 +1,853 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "clear_all_queues",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。该方法组合清除 steering 与 follow-up 队列（agent.rs 对应实现）。",
+      "owner": "Agent"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "clear_all_queues",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 WeakAgent。该方法组合清除 steering 与 follow-up 队列（agent.rs 对应实现）。",
+      "owner": "WeakAgent"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_convert_to_llm",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置转 LLM 消息的回调（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_get_api_key",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置 API key 获取回调（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_loop_guard",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。替换后续 run 的循环保护句柄（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_max_retry_delay_ms",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置最大重试延迟（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_max_tool_concurrency",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置后续工具并发上限（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_on_payload",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置请求载荷回调（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_on_provider_stream_event",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置 provider 流事件回调（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_on_response",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置响应回调（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_prepare_next_turn",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置下一轮准备回调（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_thinking_budgets",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置思考预算（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/agent.rs",
+      "name": "set_tool_execution",
+      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置工具执行模式（该方法修改 Agent 内配置）。"
+    },
+    {
+      "path": "crates/kiana-agent-core/src/budget.rs",
+      "name": "noop_budget_future",
+      "reason": "公开 crate 模块 API：agent-core/src/lib.rs:34 公布 budget，budget.rs:620–625 指明该适配器保留供调用方实现异步预算钩子。"
+    },
+    {
+      "path": "crates/kiana-ai/src/auth/oauth/device_code.rs",
+      "name": "poll_oauth_device_code_flow",
+      "reason": "OAuth device_code.rs:221 使用系统时钟调用同一轮询器。为无需自备 AuthClock 的 OAuth 宿主提供入口，with_clock 面向可控时钟测试。"
+    },
+    {
+      "path": "crates/kiana-ai/src/compat.rs",
+      "name": "register_built_in_api_providers",
+      "reason": "provider 扩展注册契约：compat.rs:480-490 的公开入口只补回缺失内置 API 并保留现有扩展覆盖。同文件 reset_api_providers:499 清空全部注册，不能等价替代。"
+    },
+    {
+      "path": "crates/kiana-ai/src/legacy_api_aliases.rs",
+      "name": "stream_simple_anthropic",
+      "reason": "旧 Anthropic Messages 流式 API 的兼容入口。legacy_api_aliases.rs 模块文档说明 compat glob 重导出供旧 Rust 调用方使用，不能仅凭仓库无调用删掉。 这是 kiana-ai 公开兼容 API。不是本次检索已证实的 coding-agent SDK 导出。"
+    },
+    {
+      "path": "crates/kiana-ai/src/legacy_api_aliases.rs",
+      "name": "stream_simple_azure_openai_responses",
+      "reason": "旧 Azure OpenAI Responses 流式 API 的兼容入口。legacy_api_aliases.rs 模块文档说明 compat glob 重导出供旧 Rust 调用方使用，不能仅凭仓库无调用删掉。 这是 kiana-ai 公开兼容 API。不是本次检索已证实的 coding-agent SDK 导出。"
+    },
+    {
+      "path": "crates/kiana-ai/src/legacy_api_aliases.rs",
+      "name": "stream_simple_google_vertex",
+      "reason": "旧 Google Vertex 流式 API 的兼容入口。legacy_api_aliases.rs 模块文档说明 compat glob 重导出供旧 Rust 调用方使用，不能仅凭仓库无调用删掉。 这是 kiana-ai 公开兼容 API。不是本次检索已证实的 coding-agent SDK 导出。"
+    },
+    {
+      "path": "crates/kiana-ai/src/legacy_api_aliases.rs",
+      "name": "stream_simple_mistral",
+      "reason": "旧 Mistral Conversations 流式 API 的兼容入口。legacy_api_aliases.rs 模块文档说明 compat glob 重导出供旧 Rust 调用方使用，不能仅凭仓库无调用删掉。 这是 kiana-ai 公开兼容 API。不是本次检索已证实的 coding-agent SDK 导出。"
+    },
+    {
+      "path": "crates/kiana-ai/src/legacy_api_aliases.rs",
+      "name": "stream_simple_openai_codex_responses",
+      "reason": "旧 OpenAI Codex Responses（非 wasm32 构建） 流式 API 的兼容入口。legacy_api_aliases.rs 模块文档说明 compat glob 重导出供旧 Rust 调用方使用，不能仅凭仓库无调用删掉。 这是 kiana-ai 公开兼容 API。不是本次检索已证实的 coding-agent SDK 导出。"
+    },
+    {
+      "path": "crates/kiana-ai/src/legacy_api_aliases.rs",
+      "name": "stream_simple_openai_completions",
+      "reason": "旧 OpenAI Completions 流式 API 的兼容入口。legacy_api_aliases.rs 模块文档说明 compat glob 重导出供旧 Rust 调用方使用，不能仅凭仓库无调用删掉。 这是 kiana-ai 公开兼容 API。不是本次检索已证实的 coding-agent SDK 导出。"
+    },
+    {
+      "path": "crates/kiana-ai/src/providers/mock.rs",
+      "name": "clear_requests",
+      "reason": "MockLlmAdmin 的 clear_requests 为测试宿主独立清理请求记录而不重置轨迹游标。"
+    },
+    {
+      "path": "crates/kiana-ai/src/providers/mock.rs",
+      "name": "reset_all",
+      "reason": "MockLlmAdmin 的 reset_all 为脚本化 provider 测试宿主重置全部轨迹，支持同一进程复用 mock。"
+    },
+    {
+      "path": "crates/kiana-ai/src/request_policy/budget.rs",
+      "name": "output_budget_for_model",
+      "reason": "公开接口由 ai/src/request_policy/mod.rs:45。该函数用于计算指定模型和提示的输出预算。"
+    },
+    {
+      "path": "crates/kiana-ai/src/request_policy/budget.rs",
+      "name": "output_floor",
+      "reason": "公开接口由 ai/src/request_policy/mod.rs:45。该函数用于计算模型输出预算的底限。"
+    },
+    {
+      "path": "crates/kiana-ai/src/request_policy/capabilities.rs",
+      "name": "with_json_output",
+      "reason": "CapabilitySet::with_json_output 为外部模型能力声明 builder 配置 JSON 输出能力。供宿主设置能力约束。"
+    },
+    {
+      "path": "crates/kiana-ai/src/request_policy/capabilities.rs",
+      "name": "with_operation",
+      "reason": "CapabilitySet::with_operation 为外部模型能力声明 builder 添加 operation。该类型供宿主组装模型能力。"
+    },
+    {
+      "path": "crates/kiana-ai/src/request_policy/policy.rs",
+      "name": "is_context_window",
+      "reason": "公开接口由 ai/src/request_policy/mod.rs:69。该函数用于判断错误是否为上下文窗口超限。"
+    },
+    {
+      "path": "crates/kiana-ai/src/utils/estimate.rs",
+      "name": "estimate_context_tokens_for_context",
+      "reason": "estimate_context_tokens_for_context 接受 kiana_ai::types::Context，并只估算 messages。为宿主提供简化估算，调用方必须知悉会遗漏未归一化 system prompt 和工具定义。"
+    },
+    {
+      "path": "crates/kiana-codemode/src/runtime/host.rs",
+      "name": "with_worker_hooks",
+      "reason": "CodemodeSandbox 经 index.rs:60 根导出。类型化回调构造器允许宿主注入 worker hooks，优先于旧回调配置。"
+    },
+    {
+      "path": "crates/kiana-codemode/src/runtime/host.rs",
+      "name": "worker_launcher",
+      "reason": "worker_launcher 为每次执行创建默认 Worker 的 VmLauncher。供宿主直接构造 codemode worker，不改变自定义 spawner 入口。"
+    },
+    {
+      "path": "crates/kiana-codemode/src/runtime/worker.rs",
+      "name": "run_worker",
+      "reason": "runtime/mod.rs 明列公开 worker 线程入口。worker.rs 的协议文档定义接收通道、启动后端与 crash 行为，非普通内部辅助。"
+    },
+    {
+      "path": "crates/kiana-codemode/src/runtime/worker.rs",
+      "name": "set_start_vm",
+      "reason": "worker.rs:212 的缺后端错误要求调用 set_start_vm。runtime/mod.rs:40 对外公开 worker 模块，此函数是进程级 VM 注入入口，无法仅凭内部零调用删除。"
+    },
+    {
+      "path": "crates/kiana-codemode/src/types.rs",
+      "name": "deserialize_optional_value",
+      "reason": "types.rs:625、811、871 的 serde deserialize_with 字符串依赖此函数。不是普通名字词法引用，删除会破坏派生代码。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/bun/mod.rs",
+      "name": "restore_sandbox_env",
+      "reason": "bun/mod.rs:32-33 明示该空操作为兼容公开 API。不要误认实际执行环境恢复。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/cli/setup.rs",
+      "name": "is_capture",
+      "reason": "Output 经 coding-agent/src/lib.rs 根导出，提供嵌入式 CLI 捕获模式判定。保留具体的宿主输出接口。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/cli/setup.rs",
+      "name": "with_enabled",
+      "reason": "Style 经 coding-agent/src/lib.rs 根导出。显式控制宿主输出是否着色，是已文档化构造接口。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/cron/runner.rs",
+      "name": "with_max_script_output_bytes",
+      "reason": "cron/mod.rs 导出 SessionJobDispatcher。方法为宿主提供脚本输出字节上限，不能仅凭内部无调用删除。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/cron/runner.rs",
+      "name": "with_script_timeout_secs",
+      "reason": "cron/mod.rs 导出 SessionJobDispatcher。方法供宿主限制脚本执行时间，改变其公开构造能力需另行确认。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/cron/scheduler/maintenance.rs",
+      "name": "cancel_execution",
+      "reason": "cron/mod.rs 导出 CronScheduler。方法将活动执行的账本标记为取消且保留终态，不等同于停止进程。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/doctor/command.rs",
+      "name": "render_headless_doctor",
+      "reason": "公开重导出 crates/kiana-coding-agent/src/doctor.rs:5、crates/kiana-coding-agent/src/doctor/command.rs:231 编译依赖此定义。用途：Render doctor with arguments after the command name. Success contains the exact stdout bytes and exit code (including failed health checks). Usage errors are returned for stderr.。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/doctor/command.rs",
+      "name": "run_doctor_command",
+      "reason": "公开重导出 crates/kiana-coding-agent/src/doctor.rs:5 编译依赖此定义。用途：执行 `kiana doctor`。调用方必须先用 [`is_doctor_command`] 判断。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/ide/startup.rs",
+      "name": "connect_for_workspace",
+      "reason": "公开重导出 crates/kiana-coding-agent/src/ide/mod.rs:39 编译依赖此定义。用途：使用默认 agent 目录发现并连接 IDE。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-coding-agent/src/ide/startup.rs",
+      "name": "install_connection",
+      "reason": "公开重导出 crates/kiana-coding-agent/src/ide/mod.rs:39 编译依赖此定义。用途：兼容旧启动入口，将初始连接交给可变运行时。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-core/src/clipboard.rs",
+      "name": "read_clipboard_file_paths",
+      "reason": "公开 crate API：core/src/lib.rs 公布 clipboard，clipboard.rs:649–658 明确冻结 Option<Vec<String>> 签名，供读取系统剪贴板文件路径。带 _with 注入版错误语义不同，。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "alt_ctrl",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 alt+ctrl+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "alt_shift",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 alt+shift+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "alt_super",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 alt+super+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "ctrl_alt",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 ctrl+alt+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "ctrl_shift",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 ctrl+shift+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "ctrl_shift_alt",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 ctrl+shift+alt+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "ctrl_shift_super",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 ctrl+shift+super+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "shift_alt",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 shift+alt+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "shift_ctrl",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 shift+ctrl+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "shift_super",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 shift+super+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "super_alt",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 super+alt+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "super_ctrl",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 super+ctrl+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "super_key",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 super+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/keys/key_id.rs",
+      "name": "super_shift",
+      "reason": "公开 crate API：core/src/keys.rs:10–14 明列 Key 为键标识符构造接口，keys.rs:118 重导出 Key。此方法生成 super+shift+{key}，保留对应修饰键顺序。"
+    },
+    {
+      "path": "crates/kiana-core/src/storage/document.rs",
+      "name": "with_migrate",
+      "reason": "跨 crate 存储契约：storage/mod.rs:16-18 对外导出 DocDefinition，document.rs:136-153 的旧版文档 materialize 依赖 migrate 回调，此方法是设置该回调的唯一公开入口。删除会使使用该接口的文档迁移失效，需先替代迁移协议。"
+    },
+    {
+      "path": "crates/kiana-core/src/tools_manager.rs",
+      "name": "ensure_tool",
+      "reason": "ensure_tool 接受状态回调，供宿主安装或查找工具时展示进度。现有无状态变体不提供此能力。"
+    },
+    {
+      "path": "crates/kiana-core/src/tools_manager.rs",
+      "name": "get_latest_version",
+      "reason": "get_latest_version 使用默认 release base 查询 GitHub 最新版本。为宿主提供免配置查询入口，_with_base 则用于注入与测试。"
+    },
+    {
+      "path": "crates/kiana-env/src/bash_session.rs",
+      "name": "into_transport",
+      "reason": "BashSession::into_transport 消费会话并取回底层 transport，允许嵌入宿主管理自定义传输所有权。"
+    },
+    {
+      "path": "crates/kiana-evals/src/harness.rs",
+      "name": "create_kiana_documentation_eval_harness_with_output",
+      "reason": "公开重导出 crates/kiana-evals/src/harness.rs:2717 编译依赖此定义。用途：创建文档评测 harness（带 `output` 回调）。  TS: `harness.ts#createKianaDocumentationEvalHarness`（有 output 的重载）。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-evals/src/harness.rs",
+      "name": "resolve_model_selection",
+      "reason": "公开重导出 crates/kiana-evals/src/harness.rs:2720 编译依赖此定义。用途：解析 harness 的模型选择。  TS: `harness.ts#resolveModelSelection`  `provider`/`id` 都用 [`js_trim`] 处理。任一为空（`!provider || !id`）→ `Select a harness model explicitly or set both KIANA_PROVIDER and KIANA。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-ext-api/src/events.rs",
+      "name": "is_absent_or_undefined",
+      "reason": "events.rs:3452、3455、3458、3462、3465 的 serde skip_serializing_if 字符串依赖此方法，删除会破坏派生代码。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/builtins/mcp/cli.rs",
+      "name": "load_mcp_command",
+      "reason": "公开重导出 crates/kiana-extensions/src/builtins/mod.rs:136 编译依赖此定义。用途：`cli.lazy.ts#loadMcpCommand` 的等价物：本模块已经静态链接。  返回函数指针而不是立即执行，调用方可以保存后按需调用。闭包不捕获任何环境，因此能 强制转换成 `fn`。`Box::pin` 把拥有 `args`/`options` 的 future 擦成 `BoxFuture<'static, i32>` （`run_mcp_command` 的参数。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/builtins/mcp/oauth.rs",
+      "name": "with_issuer",
+      "reason": "公开 builtins::mcp::oauth 的服务器凭证存储区分 OAuth issuer，并按文档避免不同 issuer 的认证状态混用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/builtins/mcp/runtime.rs",
+      "name": "install_default_mcp_sandbox",
+      "reason": "公开重导出 crates/kiana-extensions/src/builtins/mod.rs:142 编译依赖此定义。用途：安装进程级默认 MCP 沙箱。只有第一次调用生效。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/engine/limits.rs",
+      "name": "with_factory_deadline",
+      "reason": "kiana_extensions::engine::JsEngine::with_factory_deadline：宿主在 10 秒工厂预算下执行同步闭包，预算退出后恢复。与仅包装单次事务的 with_js_factory_deadline 适用范围不同。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/engine/limits.rs",
+      "name": "with_handler_deadline",
+      "reason": "kiana_extensions::engine::JsEngine::with_handler_deadline：宿主在 30 秒 handler 预算下运行同步闭包，使用 with_deadline 和 RAII 恢复。适合宿主在一次或多次 JS 事务外包围派发。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/engine/mod.rs",
+      "name": "into_payload",
+      "reason": "公开 engine::HostCall 是 HostHandler 的调用参数（engine/mod.rs:204-232）。此方法将 JS 请求载荷取出供嵌入宿主处理。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/engine/mod.rs",
+      "name": "unregister_host_kind",
+      "reason": "公开 JsEngine 的宿主 kind 注册对应的注销操作（engine/mod.rs:505-516），供嵌入宿主撤除自己的处理器。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/loader/js_host.rs",
+      "name": "set_module_resolver",
+      "reason": "公开重导出 crates/kiana-extensions/src/loader/js_host.rs:1800 编译依赖此定义。用途：覆盖 `__kiana_host.resolve` 使用的模块解析器（loader 单元的注入点）。  引擎是单线程的（设计 §2.2），因此解析器按线程寄存。同一线程换引擎时重新设置即可。 当前仓库内没有调用方：未设置时 `resolver()` 会惰性创建 `ResolverOptions::default()` 的解析器（没有虚拟文件表，也没有 `tsconfig` 的 。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/loader/loader_impl.rs",
+      "name": "declare_sources",
+      "reason": "kiana_extensions::loader::loader_impl::ExtensionLoader::declare_sources：接收宿主传入的 QuickJS ctx 和源列表，一次注册并声明。外部嵌入宿主可使用，仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/loader/runtime_snapshot.rs",
+      "name": "create_extension_runtime_shared",
+      "reason": "公开重导出 crates/kiana-extensions/src/loader/mod.rs:227 编译依赖此定义。用途：建立 runtime 并返回其共享状态句柄（loader 内部使用。也供 runner 的 bindCore 使用）。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/loader/runtime_state.rs",
+      "name": "runtime_stale_message",
+      "reason": "公开重导出 crates/kiana-extensions/src/loader/mod.rs:229 编译依赖此定义。用途：当前 stale 文案（`None` 表示有效）。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-extensions/src/ui/theme.rs",
+      "name": "theme_to_value",
+      "reason": "公开重导出 crates/kiana-extensions/src/ui/mod.rs:207 编译依赖此定义。用途：把 `Theme` 包装成 JS 原生实例（**快照**语义，`getTheme(name)` 用）。  同一 `Arc` 指针复用同一个 JS 对象。实例不跟随 `setTheme` 变化（TS 的 `getThemeByName` 也是返回当时的真实 `Theme` 实例）。需要跟随全局主题的引用请用 [`live_theme_value`]。  前置条件：[`instal。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-json/src/js_parse/partial.rs",
+      "name": "parse_partial_tagged",
+      "reason": "公开 js_parse::partial 的带类型部分 JSON 解析，区分顶层 null 与非有限数。partial.rs:7-9、97-111 明确该语义，普通 parse_partial 会丢失区分。"
+    },
+    {
+      "path": "crates/kiana-lsp/src/manager/operations.rs",
+      "name": "workspace_symbols_all",
+      "reason": "根导出的 LspServerManager 提供跨已配置服务及已路由项目根的 workspace 符号搜索，operations.rs:196-201 定义公开操作。"
+    },
+    {
+      "path": "crates/kiana-lsp/src/relations/index.rs",
+      "name": "apply_lsp_enrichment",
+      "reason": "根导出的 SymbolIndex 接受按当前文件版本绑定的实时 LSP 丰富信息，relations/mod.rs 明确 live LSP enrichment 能力。"
+    },
+    {
+      "path": "crates/kiana-lsp/src/relations/index.rs",
+      "name": "map_hunk",
+      "reason": "根导出的 SymbolIndex 将 diff 行范围映射到已缓存符号。relations/mod.rs 明确提供 hunk-to-symbol 能力，避免重复解析。"
+    },
+    {
+      "path": "crates/kiana-lsp/src/relations/model.rs",
+      "name": "edges_by_source",
+      "reason": "根导出的 RelationsProjection 可按 RelationSource 查询关系来源。relations/mod.rs 明确静态/LSP 来源区分。"
+    },
+    {
+      "path": "crates/kiana-lsp/src/relations/model.rs",
+      "name": "with_evidence_ref",
+      "reason": "根导出的 RelationEdge 为关系附加 ArtifactStore 证据 URI（relations/model.rs:407-410），用于带证据的关系投影。"
+    },
+    {
+      "path": "crates/kiana-mcp/src/client/operations.rs",
+      "name": "list_prompts_page",
+      "reason": "MCP 客户端公开分页协议操作：client::McpClient 的 list_prompts_page 只请求一页并返回 next_cursor，list_prompts 会自动取完，无法代替调用方控制分页。lib.rs 公开 client 模块，client/mod.rs 说明出站 list_* 接口。"
+    },
+    {
+      "path": "crates/kiana-mcp/src/oauth/types.rs",
+      "name": "fields_mut",
+      "reason": "kiana_mcp::oauth::types 中 fields_object! 生成的公开 OAuth 元数据类型提供 fields_mut：供宿主原位修改或删除协议扩展字段，宏覆盖多个类型，保留未知键及顺序。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-mcp/src/protocol_types/json_serde.rs",
+      "name": "deserialize_f64",
+      "reason": "公开重导出 crates/kiana-mcp/src/protocol_types/mod.rs:123 编译依赖此定义。用途：`f64` 反序列化（JSON 数字 → f64。`null` 报错）。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-mcp/src/protocol_types/json_serde.rs",
+      "name": "deserialize_f64_opt",
+      "reason": "公开重导出 crates/kiana-mcp/src/protocol_types/mod.rs:123 编译依赖此定义。用途：`Option<f64>` 版本。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-mcp/src/protocol_types/json_serde.rs",
+      "name": "serialize_js_number_opt",
+      "reason": "mcp protocol_types/content.rs:21、168、resources.rs:27 和 session_messages.rs:242 的 serde serialize_with 字符串使用此序列化器，且 protocol_types/mod.rs:123 重导出。core 同名函数是另一符号。"
+    },
+    {
+      "path": "crates/kiana-mcp/src/protocol_types/llm.rs",
+      "name": "try_block_value_to_llm_content",
+      "reason": "公开重导出 crates/kiana-mcp/src/protocol_types/mod.rs:127 编译依赖此定义。用途：原始 JSON 内容块的**严格**转换（`blockToLlmContent(block)` 的对应物）。  `null` 内容块返回 TypeError，其余原始值按 `type` 字段分派。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-memory/src/recall.rs",
+      "name": "heuristic_select",
+      "reason": "公开重导出 crates/kiana-memory/src/lib.rs:92 编译依赖此定义。用途：为只有 manifest 元数据的候选进行本地关键词排名。  完整召回的本地回退还会读取正文参与排名。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-memory/src/service.rs",
+      "name": "open_project_service",
+      "reason": "公开重导出 crates/kiana-memory/src/lib.rs:99 编译依赖此定义。用途：Open the project service after the caller has established workspace trust.。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-memory/src/service/management.rs",
+      "name": "reject_pending",
+      "reason": "MemoryService 根导出（lib.rs:100），与 approve_pending 配对：经过写入 gate 丢弃待审批候选并记 rejected 审计，单纯删除会丢失该治理决定接口。"
+    },
+    {
+      "path": "crates/kiana-memory/src/service/policy.rs",
+      "name": "open_project_service_for_workspace",
+      "reason": "公开重导出 crates/kiana-memory/src/service.rs:51、crates/kiana-memory/src/lib.rs:99 编译依赖此定义。用途：Resolve a project service with the host's actual trust decision and authorization gate.。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-memory/src/store/index.rs",
+      "name": "reference_index",
+      "reason": "kiana_memory::MemoryStore::reference_index：从当前记忆条目构建含版本的代码引用倒排索引，可供宿主查询引用而不暴露磁盘布局。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-policy/src/hooks/runner/mod.rs",
+      "name": "with_env_allowlist",
+      "reason": "HookRunnerConfig::with_env_allowlist 让宿主配置 hook 环境变量白名单，保留安全边界及自定义部署能力。"
+    },
+    {
+      "path": "crates/kiana-resources/src/prompts/builtin.rs",
+      "name": "builtin_prompt_templates",
+      "reason": "公开接口由 resources/src/prompts/mod.rs:42。该函数用于基于进程当前目录返回内置提示模板。"
+    },
+    {
+      "path": "crates/kiana-resources/src/skills/definition.rs",
+      "name": "load_skill_definitions",
+      "reason": "公开接口由 resources/src/skills/mod.rs:40。该函数用于按配置位置汇总加载技能定义。"
+    },
+    {
+      "path": "crates/kiana-resources/src/skills/definition.rs",
+      "name": "load_skill_definitions_from_dir",
+      "reason": "公开接口由 resources/src/skills/mod.rs:40。该函数用于从单个目录加载技能定义。"
+    },
+    {
+      "path": "crates/kiana-sandbox/src/execution_policy.rs",
+      "name": "with_additional_writable_roots",
+      "reason": "kiana_sandbox::ExecutionPolicy::with_additional_writable_roots：宿主给执行策略追加多工作区可写根，非 WorkspaceWrite 不变。是对隔离边界的显式配置，仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-sandbox/src/hardening.rs",
+      "name": "pre_main_hardening",
+      "reason": "公开重导出 crates/kiana-sandbox/src/lib.rs:80 编译依赖此定义。用途：Clear dynamic-loader overrides and suppress process dumps at application entry.  # Safety  Call before creating threads. No signal handler or foreign code may access the environment concurre。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-sandbox/src/preset.rs",
+      "name": "from_toml",
+      "reason": "kiana_sandbox::SandboxManager::from_toml：宿主显式指定可信 TOML、cwd 与后端配置来构造管理器。现有 CLI 未见调用，不代表自动读取项目配置。"
+    },
+    {
+      "path": "crates/kiana-sandbox/src/preset.rs",
+      "name": "set_proxy_tls_connector",
+      "reason": "根导出的 SandboxToml（lib.rs:83）在配置加载后供宿主注入代理 TLS 证书校验器。该方法将连接器附到已有 managed proxy 的策略，以支持宿主校验策略。仓库未见调用，不代表已有产品入口。"
+    },
+    {
+      "path": "crates/kiana-sandbox/src/retry.rs",
+      "name": "spawn_approved_retry",
+      "reason": "SandboxManager 的宿主审批重试接口。retry.rs 明确要求宿主事先批准确切命令、参数和权限，调用时建立本次范围的 manager 而保留原策略边界，不能用普通 spawn 替代。当前仓库未见调用，不代表已接线。"
+    },
+    {
+      "path": "crates/kiana-selectors/src/components/first_time_setup.rs",
+      "name": "step_name",
+      "reason": "公开 FirstTimeSetupComponent 的步骤内省接口，定义文档明确说明此用途。保留供独立选择器宿主读取状态。"
+    },
+    {
+      "path": "crates/kiana-selectors/src/components/session_selector/sessions.rs",
+      "name": "with_display",
+      "reason": "公开 SessionSelectorComponent 的独立选择器语言与行数配置。方法文档注明 standalone picker 用途。"
+    },
+    {
+      "path": "crates/kiana-selectors/src/render_core/i18n.rs",
+      "name": "detect_locale_from_env",
+      "reason": "docs/wiki/user/i18n.md:23 明确列出公开的环境语言检测规则，虽无生产调用，直接删除会破坏现有文档契约。"
+    },
+    {
+      "path": "crates/kiana-server/src/daemon.rs",
+      "name": "serve_daemon",
+      "reason": "kiana_server::daemon::serve_daemon：嵌入宿主给定预绑定 loopback listener、EventFeed 与配置后启动事件服务。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-server/src/daemon/local_http.rs",
+      "name": "with_local_http_and_lsp",
+      "reason": "kiana_server::daemon::DaemonServer::with_local_http_and_lsp：宿主将已有 AgentSession 的共享语言服务接到本地 IDE HTTP 路由。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-server/src/daemon/local_http.rs",
+      "name": "with_local_http_lsp_and_spaces",
+      "reason": "kiana_server::daemon::DaemonServer::with_local_http_lsp_and_spaces：本地 IDE 同时接入 LSP 和宿主提供的受信 Space 异步会话工厂。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-server/src/headless_stream.rs",
+      "name": "run_headless_stream_mode_with_host",
+      "reason": "公开接口由 server/src/lib.rs:169–171 导出此函数，该函数转调带 error sink 的流模式。删除必须同步修改公开导出。"
+    },
+    {
+      "path": "crates/kiana-server/src/rpc_mode/runtime.rs",
+      "name": "run_rpc_mode_with_token",
+      "reason": "公开接口由 server/src/rpc_mode/mod.rs:86–88 导出显式 token 的 RPC 入口，删除必须同步修改公开导出。"
+    },
+    {
+      "path": "crates/kiana-session-core/src/compaction/pruning/protection.rs",
+      "name": "is_protected_result",
+      "reason": "公开重导出 crates/kiana-session-core/src/compaction/pruning/mod.rs:47 编译依赖此定义。用途：判断一个 result 是否受保护。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-session/src/agent_definition/mod.rs",
+      "name": "add_plugin_dir",
+      "reason": "用户指南 docs/wiki/user/subagents.md:117 明确把宿主调用 add_plugin_dir 列为插件定义来源。agent_definition/mod.rs:558 将其注册为 Plugin root，是宿主集成契约。"
+    },
+    {
+      "path": "crates/kiana-session/src/doctor.rs",
+      "name": "probe_updates",
+      "reason": "公开接口由 coding-agent/src/doctor.rs:11–17 导出 session::doctor::probe_updates。封装无 offline 标志的更新探测，删除需处理下游导出。"
+    },
+    {
+      "path": "crates/kiana-session/src/doctor/config_checks.rs",
+      "name": "collect_config_layers",
+      "reason": "公开接口由 session/src/doctor.rs:62–65 和 coding-agent/src/doctor.rs:11–15 导出此函数，删除定义须同步改两处。该函数按 cwd 收集配置层，重导出不证明运行调用。"
+    },
+    {
+      "path": "crates/kiana-session/src/fleet/durability.rs",
+      "name": "checkpoint_error",
+      "reason": "Fleet 在后台异步保存时只记录失败，宿主 SDK 可通过此处取得最近一次检查点写入错误并提示操作员。"
+    },
+    {
+      "path": "crates/kiana-session/src/subagent/runner.rs",
+      "name": "usage_from",
+      "reason": "公开接口由 session/src/subagent/mod.rs:55–57 导出 runner::usage_from，用于从消息估算累计 usage。重导出不证明有运行调用。"
+    },
+    {
+      "path": "crates/kiana-session/src/subagent/task_tool/delegation.rs",
+      "name": "run_delegation",
+      "reason": "公开接口由 session/src/subagent/task_tool.rs:22 导出 delegation::run_delegation，该入口以默认 WorkOptions 调用内部委派。实际其他路径使用不同的 run_delegation_with_options，不把它们误认为此函数调用。"
+    },
+    {
+      "path": "crates/kiana-telemetry/src/memory.rs",
+      "name": "typed_span_starter",
+      "reason": "InMemoryTelemetryContext::typed_span_starter 为外部测试/诊断宿主创建共享同一存储的带 schema span starter。"
+    },
+    {
+      "path": "crates/kiana-telemetry/src/otel/convert.rs",
+      "name": "double_key_value",
+      "reason": "公开重导出 crates/kiana-telemetry/src/otel/mod.rs:22 编译依赖此定义。用途：构造一个 double 属性。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-telemetry/src/otel/convert.rs",
+      "name": "gauge_metric",
+      "reason": "公开重导出 crates/kiana-telemetry/src/otel/mod.rs:22 编译依赖此定义。用途：构造 gauge metric（单点）。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-telemetry/src/otel/convert.rs",
+      "name": "int_key_value",
+      "reason": "公开重导出 crates/kiana-telemetry/src/otel/mod.rs:22 编译依赖此定义。用途：构造一个 int 属性（OTLP JSON 的 int64 用字符串）。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-telemetry/src/otel/convert.rs",
+      "name": "kvlist_key_value",
+      "reason": "公开重导出 crates/kiana-telemetry/src/otel/mod.rs:22 编译依赖此定义。用途：构造键值列表属性。。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"
+    },
+    {
+      "path": "crates/kiana-telemetry/src/testing.rs",
+      "name": "link_to_with",
+      "reason": "telemetry::testing::link_to_with 通过 span context 构建带属性的 SpanLink，供埋点测试宿主构造跨 span link。"
+    },
+    {
+      "path": "crates/kiana-tools/src/find.rs",
+      "name": "relativize_find_result_path_platform",
+      "reason": "公开接口由 tools/src/index.rs:99。该函数用于按平台路径模块将 find 结果转成相对路径。"
+    },
+    {
+      "path": "crates/kiana-tools/src/index.rs",
+      "name": "create_all_tools_for_model",
+      "reason": "kiana_tools::create_all_tools_for_model（亦可经 index 路径）：按模型和设置生成完整 AgentTool 映射，与返回 ToolDefinition 的工厂输出类型不同。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-tools/src/index.rs",
+      "name": "create_coding_tools_for_model",
+      "reason": "kiana_tools::create_coding_tools_for_model（亦可经 index 路径）：按模型和设置选择 edit 或 apply_patch 后生成 AgentTool 列表，可供直接构造代理的宿主使用。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-tools/src/lsp/bridge.rs",
+      "name": "did_change_text",
+      "reason": "kiana_tools::lsp::LspDocument::did_change_text：以完整内存文本更新文档并通知语言服务器，供编辑器宿主同步缓冲区。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-tools/src/lsp/bridge.rs",
+      "name": "did_open_text",
+      "reason": "kiana_tools::lsp::LspDocument::did_open_text：向语言服务器打开或更新未保存的内存文本，无需读盘。did_open_editor 另带引用计数控制。仓库无直接调用。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/editor/autocomplete_request.rs",
+      "name": "has_pending_autocomplete_work",
+      "reason": "嵌入宿主接口：components/editor/mod.rs:301-315 和 autocomplete_request.rs:408-425 明确规定宿主按此状态驱动 tick，避免异步补全/防抖无人推进。当前内置 render 会 tick，不代表外部宿主约定可移除。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/h_stack.rs",
+      "name": "stack_mut",
+      "owner": "HStack",
+      "reason": "HStack/VStack 是公开布局组件。底层 Stack 可执行未单独转发的共享子项、移除等操作，是容器组合接口。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/loader.rs",
+      "name": "set_message_for_render",
+      "reason": "根导出 Loader。父组件渲染时设置消息且不再排队帧，保持自定义宿主对帧调度的控制。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/loader/animation.rs",
+      "name": "detach_motion_scheduler",
+      "owner": "Loader",
+      "reason": "公开 Loader/AltScreenFlashContainer 的配套生命周期操作：取消动效句柄并解除调度器，供宿主卸载。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/scroll_view.rs",
+      "name": "child_shared",
+      "reason": "公开 ScrollView 返回与布局同一组件的共享句柄（源码文档 632-635），使宿主能操作原子组件。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/settings_list.rs",
+      "name": "with_labels",
+      "reason": "根导出 SettingsList，公开设置列表的本地化标签定制接口。保留供组件宿主配置。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/settings_list.rs",
+      "name": "with_value_label",
+      "reason": "根导出 SettingsList，显示值与回调中的原始值解耦，供组件宿主进行标签映射。"
+    },
+    {
+      "path": "crates/kiana-tui/src/components/v_stack.rs",
+      "name": "stack_mut",
+      "owner": "VStack",
+      "reason": "HStack/VStack 是公开布局组件。底层 Stack 可执行未单独转发的共享子项、移除等操作，是容器组合接口。"
+    },
+    {
+      "path": "crates/kiana-tui/src/flash.rs",
+      "name": "detach_motion_scheduler",
+      "owner": "AltScreenFlashContainer",
+      "reason": "公开 Loader/AltScreenFlashContainer 的配套生命周期操作：取消动效句柄并解除调度器，供宿主卸载。"
+    },
+    {
+      "path": "crates/kiana-tui/src/keybindings.rs",
+      "name": "as_rc",
+      "reason": "TUI 公共句柄契约：keybindings.rs:15-31 的 GlobalKeybindings 保存旧管理器 Rc 快照，as_rc 让宿主借用该共享句柄而不改变生命周期，替换全局映射时仍保持旧实例有效。"
+    },
+    {
+      "path": "crates/kiana-tui/src/keybindings.rs",
+      "name": "into_rc",
+      "reason": "TUI 公共句柄契约：keybindings.rs:15-24 明确避免 Clone 语义歧义并说明以 into_rc 取得共享句柄，33-35 转交其 Rc 所有权。删除需调整嵌入方 API 和文档。"
+    },
+    {
+      "path": "crates/kiana-tui/src/markdown/lexer.rs",
+      "name": "lex_markdown",
+      "reason": "公开 markdown lexer 文档明确提供无共享链接状态的一次性解析入口，供渲染器外的调用方解析 token。"
+    },
+    {
+      "path": "crates/kiana-tui/src/markdown/mod.rs",
+      "name": "tokens_mut",
+      "reason": "公开 markdown::Token 文档明确列出可变子 token 访问器，供自定义 Markdown 变换。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/clock.rs",
+      "name": "advance_duration",
+      "reason": "motion 模块公开 FakeClock。以 Duration 推进确定性时钟，供下游组件测试动画。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/clock.rs",
+      "name": "with_origin",
+      "reason": "motion 模块公开 SystemMotionClock。固定起点接口用于宿主与其他时钟事件对齐。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/degrade.rs",
+      "name": "detect_motion_intensity",
+      "reason": "公开接口由 tui/src/motion/mod.rs:22 和 tui/src/index.rs:127。该函数用于从进程环境计算动画强度。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/degrade.rs",
+      "name": "max_intensity",
+      "reason": "motion 模块公开 TransportEnvironment，查询特定传输/复用环境允许的最高动效等级。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/degrade.rs",
+      "name": "motion_environment_from_accessibility",
+      "reason": "公开接口由 tui/src/motion/mod.rs:22 和 tui/src/index.rs:127。该函数用于把已检测的无障碍能力转为动画环境。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/degrade.rs",
+      "name": "resolve_motion_budget",
+      "reason": "公开接口由 tui/src/motion/mod.rs:22 和 tui/src/index.rs:127。该函数用于根据传输和无障碍参数构造动画预算。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/presets.rs",
+      "name": "agent_flow_while_active",
+      "reason": "motion 模块公开 AnimationSpec，该预设以 RAII 句柄生命周期表示工作中动画。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/presets.rs",
+      "name": "default_region",
+      "reason": "motion 模块公开 AnimationKind，获取对应默认脏区域，供外部调度器创建动画。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/render.rs",
+      "name": "from_budget",
+      "reason": "motion 模块公开 MotionRenderContext 和 MotionBudget。依据有效预算与颜色能力构造渲染上下文。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/scheduler.rs",
+      "name": "set_region",
+      "owner": "AnimationHandle",
+      "reason": "motion 模块公开 AnimationHandle/MotionScheduler。分别支持按句柄或 AnimationId 更新动画脏区域。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/scheduler/environment.rs",
+      "name": "set_reduce_motion",
+      "reason": "motion 模块公开 MotionScheduler，允许宿主运行时切换无障碍减少动效并重新计算强度。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/scheduler/frames.rs",
+      "name": "clear_backpressure",
+      "reason": "motion 模块公开 MotionScheduler，允许宿主立即清除已设置或测得的退避状态。"
+    },
+    {
+      "path": "crates/kiana-tui/src/motion/scheduler/registration.rs",
+      "name": "set_region",
+      "owner": "MotionScheduler",
+      "reason": "motion 模块公开 AnimationHandle/MotionScheduler。分别支持按句柄或 AnimationId 更新动画脏区域。"
+    },
+    {
+      "path": "crates/kiana-tui/src/oklab.rs",
+      "name": "rgb_to_okhsl",
+      "reason": "公开 oklab 数值转换模块提供 u8 RGB 到 OKHSL 的转换，供颜色调用方使用。"
+    },
+    {
+      "path": "crates/kiana-tui/src/oklab.rs",
+      "name": "rgb_to_oklab",
+      "reason": "公开 oklab 数值转换模块将 u8 RGB 色值转换 Oklab。独立于分数通道接口，供颜色调用方使用。"
+    },
+    {
+      "path": "crates/kiana-tui/src/terminal.rs",
+      "name": "feed_input",
+      "reason": "terminal.rs:13、646 明确公开 ProcessTerminal 的外部输入注入接口，支持无自动读取的宿主。"
+    },
+    {
+      "path": "crates/kiana-tui/src/text.rs",
+      "name": "has_active_codes",
+      "reason": "公开 text::AnsiCodeTracker 查询是否有生效 ANSI 样式，供宿主处理截断与样式延续。"
+    },
+    {
+      "path": "crates/kiana-tui/src/text.rs",
+      "name": "is_cjk_break_char",
+      "reason": "公开 text 的 CJK 断行字符判定。text.rs 说明与 cjkBreakRegex 单字符语义对应。"
+    },
+    {
+      "path": "crates/kiana-tui/src/text.rs",
+      "name": "is_punctuation_char",
+      "reason": "公开 text 的中英文标点检测，源码标明与 TS isPunctuationChar 语义对应。"
+    },
+    {
+      "path": "crates/kiana-tui/src/tui/component.rs",
+      "name": "child_id_of",
+      "reason": "公开 TUI Container 子组件稳定 id 查询，供宿主与布局身份映射。"
+    },
+    {
+      "path": "crates/kiana-tui/src/tui/component.rs",
+      "name": "is_focusable",
+      "reason": "公开 crate API：tui/src/tui/mod.rs:107 重导出该函数，component.rs:165–167 定义为 TS isFocusable 守卫的 Rust 等价。"
+    },
+    {
+      "path": "crates/kiana-tui/src/tui/input.rs",
+      "name": "request_cell_size",
+      "reason": "公开 crate API：tui/src/tui/input.rs:48–51 明确标为 TuiBase::query_cell_size 早期接口的兼容别名。"
+    },
+    {
+      "path": "crates/kiana-tui/src/tui/overlay_stack.rs",
+      "name": "overlay_count",
+      "reason": "公开 TuiCore overlay 栈大小查询，供终端宿主观察覆盖层状态。"
+    },
+    {
+      "path": "crates/kiana-tui/src/tui/render_schedule.rs",
+      "name": "take_redraw_request",
+      "reason": "公开 TuiBase 的外部重绘请求消费接口，支持宿主处理 overlay 变化后的重绘。"
+    }
+  ]
+}

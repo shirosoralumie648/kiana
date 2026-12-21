@@ -102,7 +102,7 @@ enum ScopeStatus {
 ## 4. 编译顺序（固定）
 
 1. `projection = SessionManager::build_session_projection()`
-2. `scope = work_context::scope_projection(projection, active_work)`
+2. `scope = work_context::resolve_scope(projection, history, input)?`
 3. 基础消息 = scope.messages（或 LegacyChat 的 projection.messages）
 4. 附加 trusted/ephemeral：hook、recovery、memory、`<work-context>`
 5. 预算/裁剪：保留 tool 对；必要时触发压缩循环

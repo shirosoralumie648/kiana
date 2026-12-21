@@ -1012,13 +1012,3 @@ fn epoch_millis_from_f64(value: f64) -> i64 {
         0
     }
 }
-
-/// 把 `kiana_ai::types::ToolResultMessage` 的 `content` 作为 JSON 数组
-/// （测试与扩展代码的便捷助手）。
-///
-/// 序列化走与 `AgentMessage` 相同的 serde 形状：每个块带 `type` 判别式（如
-/// `{"type":"text","text":"x"}`），`textSignature` 为 `None` 时不写键。
-/// TS: messages.ts#CompactionSummaryMessage.toolResultContentJson
-pub fn tool_result_content_json(content: &[UserContentBlock]) -> JsonValue {
-    to_json_value(&content)
-}

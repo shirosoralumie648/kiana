@@ -129,23 +129,6 @@ pub const ESCAPE_PRIORITY: [EscapeTarget; 3] = [
 mod work;
 pub use work::{WorkKeybinding, work_keybinding_slash_equivalents};
 
-/// Returns `true` when `id` is a modal/selector-scoped action (such as Session Selector's
-/// `app.session.preview` (`f3`) or `app.session.rename` (`ctrl+r`)) that only captures input
-/// while its owning modal holds focus, and therefore does not collide with global chords.
-pub fn is_scoped_modal_action(id: &str) -> bool {
-    matches!(
-        id,
-        "app.session.preview"
-            | "app.session.rename"
-            | "app.session.delete"
-            | "app.session.deleteNoninvasive"
-            | "app.session.togglePath"
-            | "app.session.toggleSort"
-            | "app.session.toggleNamedFilter"
-    ) || id.starts_with("app.tree.")
-        || id.starts_with("app.models.")
-}
-
 /// TS `AppKeybindings = { [K in AppKeybinding]: true }`。
 ///
 /// 纯类型层映射，运行时没有构造点；Rust 侧保留名字以免导出面缺失。TS 里值恒为 `true`，

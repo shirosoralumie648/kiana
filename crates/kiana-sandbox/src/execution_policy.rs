@@ -192,11 +192,6 @@ impl ExecutionStatus {
         }
     }
 
-    /// 是否拿到确定结论。
-    pub fn is_confirmed(&self) -> bool {
-        matches!(self, Self::ConfirmedExit { .. })
-    }
-
     /// 命令是否可能已经执行。
     ///
     /// 只有 `Unconfirmed` 表示「启动了但状态未知」；`BackendUnavailable` 与

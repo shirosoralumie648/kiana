@@ -63,9 +63,3 @@ pub(super) fn truthy_js_string(value: Option<&Value>) -> Option<String> {
         .filter(|value| is_truthy(Some(value)))
         .map(|value| js_string(Some(value)))
 }
-
-/// 供测试断言错误文本时使用（与 TS `String(value)` 一致）。
-#[doc(hidden)]
-pub fn js_value_string(value: Option<&Value>) -> String {
-    js_string(value)
-}

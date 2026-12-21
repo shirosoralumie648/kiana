@@ -178,27 +178,9 @@ impl McpClientOptions {
         self
     }
 
-    /// 设置 `protocolVersion`。
-    pub fn with_protocol_version(mut self, version: SupportedProtocolVersion) -> Self {
-        self.protocol_version = Some(version);
-        self
-    }
-
     /// 设置 `requestTimeoutMs`。
     pub fn with_request_timeout_ms(mut self, timeout_ms: f64) -> Self {
         self.request_timeout_ms = Some(timeout_ms);
-        self
-    }
-
-    /// 设置启动与初始化的超时（毫秒）。
-    pub fn with_connect_timeout_ms(mut self, timeout_ms: f64) -> Self {
-        self.connect_timeout_ms = Some(timeout_ms);
-        self
-    }
-
-    /// 设置工具调用的超时（毫秒）。
-    pub fn with_tool_call_timeout_ms(mut self, timeout_ms: f64) -> Self {
-        self.tool_call_timeout_ms = Some(timeout_ms);
         self
     }
 

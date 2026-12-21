@@ -1,7 +1,7 @@
 //! `extensions/mcp/runtime.ts`：连接、传输与 OAuth 登录。
 //!
 //! TS: `packages/coding-agent/src/extensions/mcp/runtime.ts`（`runtime.lazy.ts` 的
-//! `loadMcpRuntime` 是动态 import 包装，Rust 侧由 [`load_mcp_runtime`] 直接给出本模块）。
+//! `loadMcpRuntime` 是动态 import 包装；Rust 侧直接静态链接本模块）。
 //!
 //! 一个 [`McpServerConnection`] 对应 `mcp.json` 里的一个服务器：懒连接、掉线后下次调用重连、
 //! 瞬时 HTTP 错误重试、会话过期重建会话、401 后走 OAuth 刷新或要求登录。
@@ -2107,12 +2107,6 @@ impl McpResourceServer for McpServerConnection {
         .await
     }
 }
-
-/// `runtime.lazy.ts#loadMcpRuntime` 的等价物：本模块已经静态链接，直接返回。
-///
-/// 与 TS 的 lazy 模块入口同名，但没有副作用（不注册监听、不初始化全局状态），调用方可以
-/// 忽略它。目前没有任何调用方；保留它是为了保留 TS 的 lazy 入口形状（可直接返回，无副作用）。
-pub fn load_mcp_runtime() {}
 
 #[cfg(test)]
 mod tests {

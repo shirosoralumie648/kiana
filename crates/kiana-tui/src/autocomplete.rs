@@ -191,14 +191,6 @@ impl SlashCommand {
         }));
         self
     }
-
-    /// 固定候选集（忽略参数前缀），对应测试里的常见写法。
-    pub fn with_fixed_argument_completions(mut self, items: Vec<AutocompleteItem>) -> Self {
-        self.get_argument_completions = Some(Box::new(move |_prefix: &str| {
-            Box::pin(std::future::ready(Some(items.clone()))) as ArgumentCompletionsFuture<'_>
-        }));
-        self
-    }
 }
 
 /// 命令表的一项：TS 的结构联合 `SlashCommand | AutocompleteItem`。

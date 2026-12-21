@@ -141,14 +141,3 @@ impl BackgroundTaskOutput {
         })
     }
 }
-
-/// 追加到已有输出文件（sweep 恢复路径用；没有内存中的 handle 时重新打开）。
-pub fn append_to_path(
-    path: &Path,
-    max_bytes: u64,
-    text: &str,
-) -> io::Result<(BackgroundTaskOutput, AppendOutcome)> {
-    let mut output = BackgroundTaskOutput::open(path, max_bytes)?;
-    let outcome = output.append(text)?;
-    Ok((output, outcome))
-}

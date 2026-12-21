@@ -200,6 +200,12 @@ fn work_d4_trust_wp04_deny_always_wins_detached_and_untrusted_blocked() {
         admit(&write_action(Path::new("."), "output"), &context),
         Admission::Deny(DenyReason::OutOfScope { .. })
     ));
+    let patch = write_action(&root, "allowed")
+        .with_additional_paths(vec![root.join("allowed"), dir.path().join("outside")]);
+    assert!(matches!(
+        admit(&patch, &context),
+        Admission::Deny(DenyReason::OutOfScope { .. })
+    ));
     let forged_paths = TypedAction::from_tool_call(
         "apply_patch",
         json!({ "kiana_permission_paths": ["safe"], "patch": "opaque patch" }),

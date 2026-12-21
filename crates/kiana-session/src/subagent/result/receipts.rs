@@ -19,7 +19,6 @@ pub struct ReceiptAccumulator {
     receipts: Vec<ToolReceipt>,
     next_seq: u64,
     artifact_store: Option<Arc<ArtifactStore>>,
-    workspace_revision: Option<String>,
     pub(crate) scopes: Vec<crate::receipt::WorkReceiptScope>,
 }
 
@@ -44,11 +43,6 @@ impl ReceiptAccumulator {
         self.artifact_store = store;
     }
 
-    /// 设置写入 artifact 引用时附带的默认工作区修订指纹。
-    pub fn set_workspace_revision(&mut self, revision: Option<String>) {
-        self.workspace_revision = revision;
-    }
-
     pub(crate) fn set_first_sequence(&mut self, seq: u64) {
         self.next_seq = seq.saturating_sub(1);
     }
@@ -68,7 +62,7 @@ impl ReceiptAccumulator {
             &tool_call_id,
             arguments,
             Some(host_builtin),
-            self.workspace_revision.as_deref(),
+            None,
         );
         self.pending.insert(
             tool_call_id.clone(),
@@ -98,7 +92,7 @@ impl ReceiptAccumulator {
                     tool_call_id,
                     arguments,
                     None,
-                    self.workspace_revision.as_deref(),
+                    None,
                 );
                 self.pending.insert(
                     tool_call_id.clone(),
@@ -189,9 +183,8 @@ impl ReceiptAccumulator {
         )>,
     ) {
         self.next_seq += 1;
-        let effective_revision = signing
-            .and_then(|(_, context)| context.workspace_revision.as_deref())
-            .or(self.workspace_revision.as_deref());
+        let effective_revision =
+            signing.and_then(|(_, context)| context.workspace_revision.as_deref());
         if let (Some(artifact), Some(revision)) =
             (pending.args_artifact.as_mut(), effective_revision)
             && artifact.workspace_revision.is_none()

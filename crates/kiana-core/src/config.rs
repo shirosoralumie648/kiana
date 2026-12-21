@@ -138,9 +138,9 @@ use crate::text::strip_bom;
 
 mod env_bool;
 pub use env_bool::{
-    OfflineOverride, clear_env_bool_warnings_for_tests, format_offline_blocked_message,
-    is_offline_mode_enabled, is_offline_mode_nonempty, offline_override_enabled, parse_bool_str,
-    parse_env_bool, parse_os_bool,
+    OfflineOverride, format_offline_blocked_message, is_offline_mode_enabled,
+    is_offline_mode_nonempty, offline_override_enabled, parse_bool_str, parse_env_bool,
+    parse_os_bool,
 };
 pub(crate) use env_bool::{parse_env_bool_in, parse_named_bool_str};
 

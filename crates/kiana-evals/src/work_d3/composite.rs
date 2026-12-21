@@ -153,13 +153,6 @@ impl DivergedAcceptancePair {
             .map(|branch| &branch.candidate)
     }
 
-    pub fn branch_context(&self, branch_id: &str) -> Option<&CurrentAcceptanceContext> {
-        self.branches
-            .iter()
-            .find(|branch| branch.candidate.branch_id == branch_id)
-            .map(|branch| branch.ledger.context())
-    }
-
     pub fn apply_verdict(
         &mut self,
         branch_id: &str,

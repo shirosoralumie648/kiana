@@ -25,7 +25,7 @@ use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, ToolExpos
 use kiana_ext_api::{BoxFuture, ExtensionToolContextApi};
 
 use crate::prompts::{args::parse_command_args, substitute::substitute_placeholders};
-use crate::skills::activation::{SkillActivation, SkillActivationSet, now_utc};
+use crate::skills::activation::{SkillActivation, SkillActivationSet};
 use crate::skills::definition::{SkillArgument, SkillDefinition, list_skill_directory};
 use crate::skills::prompt::escape_xml;
 
@@ -480,9 +480,4 @@ fn agent_error(message: impl Into<String>) -> AgentToolError {
         name: None,
         stack: None,
     }
-}
-
-/// 当前时间（供调用方构造 `now` 参数）。
-pub fn current_time() -> DateTime<Utc> {
-    now_utc()
 }

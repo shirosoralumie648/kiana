@@ -31,7 +31,7 @@
 //! 3. 没有 store / 落盘失败时退化为 middle-out 截断，不丢 wrapper 结构，也不会 panic；
 //! 4. 未超预算时内容原样返回（不改变 prompt cache 前缀）。
 
-use crate::artifact_store::{ArtifactError, ArtifactHandle, ArtifactStore};
+use crate::artifact_store::{ArtifactHandle, ArtifactStore};
 
 /// 默认工具输出上限（字符）。
 pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 50_000;
@@ -337,11 +337,6 @@ fn build_truncated_message(original: &str, preview: &str) -> String {
         "{preview}\n[output truncated: original {} chars]",
         original.chars().count()
     )
-}
-
-/// 把 artifact 错误映射为模型可读的一行提示（不包含路径细节）。
-pub fn format_artifact_error_notice(error: &ArtifactError) -> String {
-    format!("[artifact unavailable: {error}]")
 }
 
 #[cfg(test)]

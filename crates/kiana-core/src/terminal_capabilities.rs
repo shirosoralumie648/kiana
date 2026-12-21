@@ -350,67 +350,10 @@ pub const CAPABILITY_ENV_KEYS: [&str; 16] = [
     "KIANA_TRUE_COLOR",
 ];
 
-/// Clears the process variables in [`CAPABILITY_ENV_KEYS`] and returns a snapshot
-/// for [`restore_capability_env`].
-///
-/// # Safety
-///
-/// On platforms that require exclusive access for environment changes, the caller
-/// must ensure that no other thread reads or writes the process environment for
-/// the duration of this call, including through libc or other libraries. A mutex
-/// used only by these helpers cannot provide that guarantee.
-#[doc(hidden)]
-pub unsafe fn clear_capability_env() -> Vec<(&'static str, Option<String>)> {
-    let mut saved = Vec::with_capacity(CAPABILITY_ENV_KEYS.len());
-    for key in CAPABILITY_ENV_KEYS {
-        let current = std::env::var_os(key).map(|value| value.to_string_lossy().into_owned());
-        // SAFETY: The caller upholds the documented process-environment exclusion requirement.
-        unsafe { std::env::remove_var(key) };
-        saved.push((key, current));
-    }
-    saved
-}
-
-/// Restores a snapshot returned by [`clear_capability_env`].
-///
-/// # Safety
-///
-/// The caller must satisfy [`clear_capability_env`]'s process-environment
-/// exclusion requirement for the duration of this call.
-#[doc(hidden)]
-pub unsafe fn restore_capability_env(saved: Vec<(&'static str, Option<String>)>) {
-    for (key, value) in saved {
-        // SAFETY: The caller upholds the documented process-environment exclusion requirement.
-        unsafe {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
-
 mod color;
 #[cfg(test)]
 use color::cli_color_enabled_from;
 pub use color::*;
-
-/// Sets a process environment variable. Pass `None` to remove it.
-///
-/// # Safety
-///
-/// The caller must satisfy [`clear_capability_env`]'s process-environment
-/// exclusion requirement for the duration of this call.
-#[doc(hidden)]
-pub unsafe fn set_capability_env(key: &str, value: Option<&str>) {
-    // SAFETY: The caller upholds the documented process-environment exclusion requirement.
-    unsafe {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests;

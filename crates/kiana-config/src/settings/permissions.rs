@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::settings::{PROJECT_NOT_TRUSTED_WRITE_MESSAGE, SettingsValueError};
+use crate::settings::SettingsValueError;
 
 /// 项目 settings 文件（`<cwd>/.kiana/settings.json`）。
 pub fn project_settings_path(cwd: &Path) -> PathBuf {
@@ -242,11 +242,6 @@ fn reject_symlink(path: &Path) -> Result<(), SettingsValueError> {
         ))),
         _ => Ok(()),
     }
-}
-
-/// 项目未受信时的统一错误（供调用方判定）。
-pub fn project_not_trusted_error() -> SettingsValueError {
-    SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE)
 }
 
 #[cfg(test)]

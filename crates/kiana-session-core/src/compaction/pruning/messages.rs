@@ -95,11 +95,6 @@ pub fn typed_user_text(message: &AgentMessage) -> Option<String> {
     }
 }
 
-/// 消息是否是 tool result。
-pub fn is_tool_result(message: &AgentMessage) -> bool {
-    matches!(message, AgentMessage::Standard(Message::ToolResult(_)))
-}
-
 /// 供调用方构造 `SessionMessageEntry` 的辅助（测试/恢复路径）。
 pub fn message_entry(
     id: &str,

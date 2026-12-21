@@ -81,7 +81,7 @@
 
 1. `AgentSession::new` 的顺序改为：构造 continuity → `begin_session`（claim）→
    `acquire_writer_lease`（或先租约后 claim，二者都在任何 canonical 修复之前）→
-   `plan_manager_recovery` → 仅在 claim 成功时 `RecoveryPlan::apply`。
+   `plan_recovery(branch)` → 仅在 claim 成功时 `RecoveryPlan::apply`。
    Busy/拒绝路径不写任何恢复合成条目。
 2. SDK 的 model/thinking 元数据 append 移到 `AgentSession` 构造成功且无
    `execution_refusal` 之后；构造失败或执行权被拒时不写元数据。
@@ -92,7 +92,7 @@
 4. `ExecutionClaim` 增加可选 `start_time`（Linux `/proc/<pid>/stat` 的 starttime）。
    存活判断为 pid + start_time 完全一致；`pid == None` 的遗留 claim 视为不可存活、
    可回收（消耗一次 attempt）。`clean_shutdown` 语义不变。
-5. 子代理 resume 复用 `plan_manager_recovery` + `repair_request_view`，不把悬挂
+5. 子代理 resume 复用 `plan_recovery(branch)` + `repair_request_view`，不把悬挂
    `tool_call` 直接喂给 provider；该行为在 W-05 落地并测试。
 
 **理由**

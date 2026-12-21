@@ -3,7 +3,7 @@
 use super::*;
 use crate::work_d0::ledger::WorkLedgerV3;
 
-/// 解析一次请求的作用域（唯一判定入口；`scope_projection` 只负责过滤）。
+/// 解析一次请求的作用域（统一检查历史、焦点、所有者与降级策略）。
 ///
 /// - `Applied`：有焦点，且（有账本时）header 存在、owner 匹配、未 detached；
 /// - `LegacyChat`：从未出现过 Work/焦点，或用户显式 `legacy on`；
@@ -181,7 +181,7 @@ fn resolve_unfocused(
 
 /// 按 `branch` 历史给投影条目归属，过滤掉其它 Work 的片段。
 ///
-/// 与 [`scope_projection`] 的区别：即使 focus 标记被压缩裁剪出**投影**，只要它还在
+/// 即使 focus 标记被压缩裁剪出**投影**，只要它还在
 /// 分支历史里，就能按条目 id 恢复归属，不会退回全量。
 pub fn scope_projection_with_history(
     projection: &SessionProjection,

@@ -332,43 +332,6 @@ impl CheckpointManager {
         }
     }
 
-    /// 强制 checkpoint（restore 前的事务快照用），不做 turn 去重。
-    pub fn take_checkpoint(
-        &self,
-        workdir: impl AsRef<Path>,
-        reason: &str,
-    ) -> Result<CheckpointMetadata, CheckpointError> {
-        let workdir = canonical_workdir(workdir.as_ref())?;
-        if let Some(reason) = self.too_broad_reason(&workdir) {
-            return Err(match reason {
-                CheckpointSkip::TooBroad { workdir } => CheckpointError::TooBroad(workdir),
-                CheckpointSkip::NotADirectory { workdir } => {
-                    CheckpointError::NotADirectory(workdir)
-                }
-                _ => CheckpointError::TooBroad(workdir.to_string_lossy().into_owned()),
-            });
-        }
-        match self.take(&workdir, reason, true)? {
-            TakeOutcome::Created(metadata) | TakeOutcome::Unchanged(metadata) => Ok(metadata),
-            TakeOutcome::Skipped(CheckpointSkip::TooManyFiles { files, limit }) => {
-                Err(CheckpointError::Metadata(format!(
-                    "checkpoint skipped: {files} files exceed limit {limit}"
-                )))
-            }
-            TakeOutcome::Skipped(CheckpointSkip::TooLarge { bytes, limit }) => {
-                Err(CheckpointError::Metadata(format!(
-                    "checkpoint skipped: {bytes} bytes exceed limit {limit}"
-                )))
-            }
-            TakeOutcome::Skipped(CheckpointSkip::NotADirectory { workdir }) => {
-                Err(CheckpointError::NotADirectory(workdir))
-            }
-            TakeOutcome::Skipped(CheckpointSkip::TooBroad { workdir }) => {
-                Err(CheckpointError::TooBroad(workdir))
-            }
-        }
-    }
-
     /// 读取当前 workdir 的最新 metadata。
     pub fn latest_checkpoint(
         &self,

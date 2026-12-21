@@ -64,16 +64,6 @@ impl ProviderErrorClass {
             ProviderErrorClass::Unknown => "unknown",
         }
     }
-
-    /// 该类错误是否值得原样重试（未考虑 typed `isRetryable`）。
-    ///
-    /// 只有限流与瞬时故障为真；上下文溢出应压缩，配额/鉴权/非法请求重试也不会成功。
-    pub fn default_retryable(self) -> bool {
-        matches!(
-            self,
-            ProviderErrorClass::RateLimit | ProviderErrorClass::Transient
-        )
-    }
 }
 
 /// 调用方已有的 typed 错误字段。所有字段都可缺省。

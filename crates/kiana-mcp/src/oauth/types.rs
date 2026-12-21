@@ -405,12 +405,6 @@ impl AuthorizationServerMetadata {
         self.string("revocation_endpoint")
     }
 
-    /// RFC 7009 `revocation_endpoint_auth_methods_supported`。
-    pub fn revocation_endpoint_auth_methods_supported(&self) -> Vec<&str> {
-        self.string_array("revocation_endpoint_auth_methods_supported")
-            .unwrap_or_default()
-    }
-
     /// `scopes_supported`。
     pub fn scopes_supported(&self) -> Option<Vec<&str>> {
         self.string_array("scopes_supported")
@@ -568,11 +562,6 @@ impl OAuthClientMetadata {
     /// `application_type`（`native` / `web`；缺席时由 `redirect_uris` 推导）。
     pub fn application_type(&self) -> Option<&str> {
         self.string("application_type")
-    }
-
-    /// `grant_types`。
-    pub fn grant_types(&self) -> Option<Vec<&str>> {
-        self.string_array("grant_types")
     }
 
     /// `response_types`。

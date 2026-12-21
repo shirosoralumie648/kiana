@@ -33,8 +33,7 @@ use thiserror::Error;
 
 use crate::compaction::fallback::{FallbackConfig, build_fallback_result_with_language};
 use crate::compaction::pruning::{
-    PairingViolation, PruneConfig, PruneOutcome, messages_pairing_violations, prune_tool_outputs,
-    tool_pairing_violations,
+    PruneConfig, PruneOutcome, messages_pairing_violations, prune_tool_outputs,
 };
 use crate::compaction::structured_summary::language::summary_language_instruction;
 use crate::compaction::structured_summary::{
@@ -406,16 +405,6 @@ pub fn check_split_turn_pairing(preparation: &CompactionPreparation) -> Result<(
     Err(PipelineError::PairingBroken(details.join("; ")))
 }
 
-/// `SessionEntry` 层面的配对校验（供调用方在 prune 后自检）。
-pub fn check_entry_pairing(entries: &[SessionEntry]) -> Result<(), Vec<PairingViolation>> {
-    let violations = tool_pairing_violations(entries);
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
-}
-
 enum PreparedOutcome {
     Compacted(CompactionResult),
     Fallback(CompactionResult, CompactionError),
@@ -569,35 +558,10 @@ pub fn prepare_with_pruning(
     (pruned, preparation)
 }
 
-/// 便捷函数：从消息列表提取 typed user / assistant 文本（恢复与 fallback 共用）。
-pub fn recent_assistant_texts(messages: &[AgentMessage], limit: usize) -> Vec<String> {
-    let mut texts = Vec::new();
-    for message in messages.iter().rev() {
-        if let AgentMessage::Standard(kiana_ai::types::Message::Assistant(assistant)) = message {
-            let mut text = String::new();
-            for block in &assistant.content {
-                if let kiana_ai::types::AssistantContentBlock::Text(content) = block {
-                    if !text.is_empty() {
-                        text.push(' ');
-                    }
-                    text.push_str(&content.text);
-                }
-            }
-            if !text.trim().is_empty() {
-                texts.push(text);
-            }
-            if texts.len() >= limit {
-                break;
-            }
-        }
-    }
-    texts.reverse();
-    texts
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compaction::pruning::tool_pairing_violations;
 
     #[test]
     fn history_snapshot_detects_byte_changes() {

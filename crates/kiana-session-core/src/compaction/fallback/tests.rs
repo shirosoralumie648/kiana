@@ -1,4 +1,5 @@
 use super::*;
+use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::{AssistantContentBlock, Message};
 
 fn message_entry(id: &str, message: AgentMessage) -> crate::session_manager::SessionEntry {

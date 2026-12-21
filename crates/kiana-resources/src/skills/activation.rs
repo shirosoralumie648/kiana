@@ -112,12 +112,6 @@ impl SkillActivation {
         self
     }
 
-    /// 设置绝对过期时刻（测试/宿主恢复）。
-    pub fn with_expires_at(mut self, expires_at: Option<DateTime<Utc>>) -> Self {
-        self.expires_at = expires_at;
-        self
-    }
-
     /// 在 `now` 时刻是否仍然有效。
     pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
         self.expires_at.is_none_or(|expires| expires > now)

@@ -845,16 +845,6 @@ pub mod testing {
         }
     }
 
-    /// 让已 spawn 的任务运行到下一个等待点（不触发 tokio 的自动推进）。
-    ///
-    /// 固定让出 8 次调度，不能当作同步原语；测试通常接着轮询事件（如 `wait_for_auth_url`）
-    /// 而不是假设任务已经完成。
-    pub async fn yield_tasks() {
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-    }
-
     /// 测试用 `AuthInteraction`：`prompt` 交给可替换的 handler，`notify` 记录事件。
     ///
     /// 对应 TS 测试里内联的 `{ signal, prompt, notify }` 对象；handler 可在构造后设置，
@@ -954,12 +944,6 @@ pub mod testing {
     pub fn responding_prompt(value: impl Into<String>) -> PromptFuture {
         let value = value.into();
         Box::pin(async move { Ok(value) })
-    }
-
-    /// 以 `AuthError` 失败的 prompt。
-    pub fn failing_prompt(message: impl Into<String>) -> PromptFuture {
-        let message = message.into();
-        Box::pin(async move { Err(AuthError::new(message)) })
     }
 }
 

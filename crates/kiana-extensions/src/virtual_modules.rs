@@ -824,14 +824,6 @@ pub fn virtual_files() -> &'static [VirtualFile] {
     VIRTUAL_FILES
 }
 
-/// 22 个公开键的别名表（测试与诊断用）。
-///
-/// 顺序与 `VIRTUAL_MODULE_KEYS` 一致（测试 `alias_table_matches_the_22_keys_in_order` 断言）；
-/// 每个别名都是单跳：`target` 必须是 [`virtual_files`] 里的文件，不能是另一个别名。
-pub fn virtual_aliases() -> &'static [VirtualAlias] {
-    VIRTUAL_ALIASES
-}
-
 /// 安装 22 个虚拟模块（§9.2 第 5–6 步；幂等）。
 ///
 /// 前置条件：runtime 上已经装好模块 loader（`loader-runtime` 的 `Resolver + Loader`）。

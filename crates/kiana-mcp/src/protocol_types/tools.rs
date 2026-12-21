@@ -247,11 +247,6 @@ impl CallToolResult {
         }
     }
 
-    /// `content ?? []`。
-    pub fn content_or_empty(&self) -> &[ContentBlock] {
-        &self.content
-    }
-
     /// `result.structuredContent !== undefined`。
     pub fn has_structured_content(&self) -> bool {
         self.structured_content.is_some()

@@ -331,16 +331,6 @@ impl PreparedModule {
         self.kind
     }
 
-    /// 是否走真 CJS 包装器。
-    pub fn is_cjs(&self) -> bool {
-        self.kind == ModuleKind::Cjs
-    }
-
-    /// 是否由 Node 原生 ESM 加载器求值（决定 `import.meta` 的键集，见 `install_import_meta`）。
-    pub fn is_native_esm(&self) -> bool {
-        self.native_esm
-    }
-
     /// 源里是否存在需要 `js/cjs.js` 全局桥的绑定（CJS 包装器、TS 注入、`.js/.mjs` 注入）。
     pub fn needs_cjs_bridge(&self) -> bool {
         needs_cjs_bridge(self.kind) || self.cjs_bindings
@@ -617,11 +607,6 @@ impl ExtensionLoader {
     /// 删除一个已注册的源，返回旧值。
     pub fn remove_source(&self, name: &str) -> Option<String> {
         self.inner.borrow_mut().sources.shift_remove(name)
-    }
-
-    /// 已注册的源数量。
-    pub fn source_count(&self) -> usize {
-        self.inner.borrow().sources.len()
     }
 
     /// 已注册的源名字，按注册顺序。

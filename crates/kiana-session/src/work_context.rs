@@ -656,63 +656,6 @@ pub fn unscoped_projection(projection: &SessionProjection) -> ScopedProjection {
     }
 }
 
-/// 按 focus 标记过滤投影。
-///
-/// 保留规则（确定性、无模型参与）：
-/// 1. 第一条 focus 标记之前的消息是公共基线，始终保留；
-/// 2. 当前 Work 片段保留，其它 Work 片段只从请求副本移除；
-/// 3. system 消息始终保留；匹配当前 Work 的最新 checkpoint 摘要作为基线注入，
-///    其 `coveredEntryIds` 从请求副本跳过（原始 JSONL 不变）；
-/// 4. 投影里没有任何 focus 标记（也没有 checkpoint）时退化为完整投影。
-pub fn scope_projection(
-    projection: &SessionProjection,
-    active_work_id: Option<WorkId>,
-) -> ScopedProjection {
-    let Some(active) = active_work_id else {
-        return unscoped_projection(projection);
-    };
-    let mut focus: Option<WorkId> = None;
-    let mut saw_marker = false;
-    let mut messages = Vec::new();
-    let mut included_entry_ids = Vec::new();
-    let mut excluded_entries = 0usize;
-    for projected in &projection.entries {
-        if let Some(marker) = focus_work_id(&projected.source_entry) {
-            saw_marker = true;
-            focus = marker;
-            continue;
-        }
-        if projected.messages.is_empty() {
-            continue;
-        }
-        let entry_id = projected.source_entry.id().to_string();
-        if !saw_marker || focus == Some(active) {
-            messages.extend(projected.messages.iter().cloned());
-            included_entry_ids.push(entry_id);
-        } else {
-            excluded_entries = excluded_entries.saturating_add(1);
-        }
-    }
-    if !saw_marker {
-        // 标记被压缩裁剪或来自旧会话：完整投影最安全；revision 记录退化事实。
-        let mut unscoped = unscoped_projection(projection);
-        unscoped.work_id = Some(active);
-        unscoped.marker_found = false;
-        return unscoped;
-    }
-    ScopedProjection {
-        messages,
-        included_entry_ids,
-        excluded_entries,
-        focus_applied: true,
-        work_id: Some(active),
-        status: ScopeStatus::Applied,
-        work_uid: None,
-        degraded_reason: None,
-        marker_found: true,
-    }
-}
-
 /// 账本 header 的作用域视图（由会话从 `WorkHeader` 投影，避免 work_context 依赖
 /// durable 存储层）。
 #[derive(Debug, Clone, PartialEq, Eq)]

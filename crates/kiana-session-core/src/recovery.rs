@@ -180,15 +180,6 @@ pub struct RecoveryClassification {
 }
 
 impl RecoveryClassification {
-    /// 是否需要在请求视图里做任何修复。
-    pub fn needs_request_view_repair(&self) -> bool {
-        !self.degraded.is_empty()
-            || self
-                .interrupted_turn
-                .as_ref()
-                .is_some_and(|turn| !turn.dangling_calls.is_empty())
-    }
-
     /// 分类是否允许自动继续（调用方仍应遵守自己的确认策略）。
     pub fn can_continue(&self) -> bool {
         matches!(
@@ -635,16 +626,6 @@ pub fn repair_request_view(messages: &[AgentMessage], plan: &RecoveryPlan) -> Re
         removed_orphan_results,
         synthesized_tool_results,
     }
-}
-
-/// `SessionManager::classify_recovery` 的返回：分类 + 分支条目。
-pub fn classify_manager_recovery(manager: &SessionManager) -> RecoveryClassification {
-    classify_recovery(&manager.get_branch(None))
-}
-
-/// `SessionManager::recovery_plan` 的返回：分类 + 修复。
-pub fn plan_manager_recovery(manager: &SessionManager) -> RecoveryPlan {
-    plan_recovery(&manager.get_branch(None))
 }
 
 // ---------------------------------------------------------------------------

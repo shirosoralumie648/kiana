@@ -427,17 +427,6 @@ pub fn drop_ref<'js>(ctx: &Ctx<'js>, id: u64) {
     }
 }
 
-/// 在引擎上删除引用（Drop 里使用）。
-///
-/// 若当前正处于 JS 事务，直接复用当前 `Ctx`；否则开一个事务。引擎已销毁时静默忽略
-/// （JS 堆随 runtime 一起释放）。
-pub fn drop_ref_on_engine(engine: &Rc<JsEngine>, id: u64) {
-    let _ = with_engine_js(engine, |ctx| -> rquickjs::Result<()> {
-        drop_ref(&ctx, id);
-        Ok(())
-    });
-}
-
 // ===========================================================================
 // JsComponent
 // ===========================================================================

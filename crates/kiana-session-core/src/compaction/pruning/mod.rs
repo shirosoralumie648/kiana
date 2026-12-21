@@ -41,8 +41,8 @@ pub use aggregate_budget::{
 };
 pub use history::{classify_useless, prune_tool_outputs};
 pub use messages::{
-    collect_tool_calls, is_tool_result, message_entry, messages_pairing_violations,
-    tool_pairing_violations, tool_result_message, tool_result_text, typed_user_text,
+    collect_tool_calls, message_entry, messages_pairing_violations, tool_pairing_violations,
+    tool_result_message, tool_result_text, typed_user_text,
 };
 pub use protection::{is_complete_read_result, is_protected_result, read_supersede_key};
 
@@ -187,11 +187,6 @@ impl PruneOutcome {
             tokens_saved: 0,
             applied: false,
         }
-    }
-
-    /// 是否没有任何改动。
-    pub fn is_noop(&self) -> bool {
-        !self.applied
     }
 }
 

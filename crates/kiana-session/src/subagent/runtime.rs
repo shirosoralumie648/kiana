@@ -853,11 +853,6 @@ impl SubagentRuntime {
         self.definition.max_turns
     }
 
-    /// 已开始的 turn 数。
-    pub fn turns_used(&self) -> u64 {
-        self.turns.load(Ordering::SeqCst)
-    }
-
     /// 在每轮开始时调用；超过 `maxTurns` 时写入 `failed + turn_capped` 并返回 `true`。
     pub fn record_turn(&self) -> bool {
         let turns = self.turns.fetch_add(1, Ordering::SeqCst) + 1;

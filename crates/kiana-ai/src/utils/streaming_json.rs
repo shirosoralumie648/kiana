@@ -946,20 +946,6 @@ impl StreamingJsonParser {
         snapshot
     }
 
-    /// 最近一次新快照的版本号（`0` 表示还没有生成过快照）。
-    ///
-    /// 每次重建快照（`dirty` 且 credit 足够）都会从全局计数器取一个新值，即使该次
-    /// `copy_open_path` 返回 `None`；它只作代际标识，不参与同步。当前仓库内没有生产调用方
-    /// （`ToolCallArgumentsStream` 不依赖它），保留给调试与断言。
-    /// [`ToolCallArgumentsStream`] 的变化判断按 TS 的 `snapshot === this.#snapshot` 语义
-    /// （原始值按值比较、对象/数组按 `Arc` 身份比较），不依赖这个版本号。
-    pub fn snapshot_revision(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revision
-    }
-
     /// `get text`：已接收的原始文本。
     pub fn text(&self) -> &str {
         &self.text

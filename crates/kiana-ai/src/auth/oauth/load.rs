@@ -45,14 +45,14 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::auth::helpers::LazyOAuthFuture;
 use crate::auth::oauth::anthropic::AnthropicOAuth;
-use crate::auth::oauth::github_copilot::GitHubCopilotOAuth;
-use crate::auth::oauth::kimi_coding::KimiCodingOAuth;
-use crate::auth::oauth::meta::MetaOAuth;
-use crate::auth::oauth::openai_chatgpt::OpenAIChatGPTOAuth;
-use crate::auth::oauth::openai_codex::OpenAICodexOAuth;
-use crate::auth::oauth::openrouter::OpenRouterOAuth;
+use crate::auth::oauth::github_copilot::github_copilot_oauth;
+use crate::auth::oauth::kimi_coding::kimi_coding_oauth;
+use crate::auth::oauth::meta::meta_oauth;
+use crate::auth::oauth::openai_chatgpt::openai_chatgpt_oauth;
+use crate::auth::oauth::openai_codex::openai_codex_oauth;
+use crate::auth::oauth::openrouter::openrouter_oauth;
 use crate::auth::oauth::radius::{RadiusOAuthOptions, create_radius_oauth};
-use crate::auth::oauth::xai::XaiOAuth;
+use crate::auth::oauth::xai::xai_oauth;
 use crate::auth::types::OAuthAuth;
 use crate::providers::radius_config::DEFAULT_RADIUS_GATEWAY;
 
@@ -93,18 +93,13 @@ pub struct OAuthFlowLoaders {
 /// `default_oauth_fetch()`），因此测试替身必须在那之前安装。多个 `load_*` 调用返回同一个
 /// `Arc`（测试 `loaders_return_the_module_singletons` 用 `Arc::ptr_eq` 锁定）。
 static ANTHROPIC: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(|| Arc::new(AnthropicOAuth::new()));
-static OPENAI_CODEX: LazyLock<Arc<dyn OAuthAuth>> =
-    LazyLock::new(|| Arc::new(OpenAICodexOAuth::new()));
-static OPENAI_CHATGPT: LazyLock<Arc<dyn OAuthAuth>> =
-    LazyLock::new(|| Arc::new(OpenAIChatGPTOAuth::new()));
-static GITHUB_COPILOT: LazyLock<Arc<dyn OAuthAuth>> =
-    LazyLock::new(|| Arc::new(GitHubCopilotOAuth::new()));
-static OPENROUTER: LazyLock<Arc<dyn OAuthAuth>> =
-    LazyLock::new(|| Arc::new(OpenRouterOAuth::new()));
-static KIMI_CODING: LazyLock<Arc<dyn OAuthAuth>> =
-    LazyLock::new(|| Arc::new(KimiCodingOAuth::new()));
-static META: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(|| Arc::new(MetaOAuth::new()));
-static XAI: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(|| Arc::new(XaiOAuth::new()));
+static OPENAI_CODEX: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(openai_codex_oauth);
+static OPENAI_CHATGPT: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(openai_chatgpt_oauth);
+static GITHUB_COPILOT: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(github_copilot_oauth);
+static OPENROUTER: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(openrouter_oauth);
+static KIMI_CODING: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(kimi_coding_oauth);
+static META: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(meta_oauth);
+static XAI: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(xai_oauth);
 
 /// `bundledLoaders`：`None` 时回落到内置实现。
 ///

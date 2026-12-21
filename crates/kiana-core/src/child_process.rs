@@ -44,9 +44,8 @@
 //! `child.stderr` 取走并排空（调用方若需要输出，必须先自己 `take()` 流；此时该流按
 //! TS 的 `child.stdout === null` 语义视为已结束）。
 //!
-//! `wait_for_child_process_parts` 是需要从 `tests/` 驱动的测试缝（duplex/mock reader +
-//! `tokio::time::pause`）。`wait_for_child_process_parts_observed` 额外把数据块回放给回调，
-//! 供 `regressions_5303` 断言“没有截断”；两者都标注 test hook、不是公开 API。
+//! `wait_for_child_process_parts_observed` 是供 `tests/` 驱动的测试缝（duplex/mock reader +
+//! `tokio::time::pause`），把数据块回放给回调，供 `regressions_5303` 断言“没有截断”。
 //!
 //! ## 设计原因
 //!
@@ -91,7 +90,7 @@
 //!   `take()`，被取走的流按 TS 的 `child.stdout === null` 处理（视为已结束）。
 //! - 同步路径把管道读错误当作流结束处理，不写进 `error`；`error` 只覆盖启动失败、
 //!   `try_wait` 失败与超时。
-//! - `wait_for_child_process_parts*` 是 `#[doc(hidden)]` 的测试缝：`Option<流>`、注入的
+//! - `wait_for_child_process_parts_observed` 是 `#[doc(hidden)]` 的测试缝：`Option<流>`、注入的
 //!   exit future 与 `on_chunk` 回调只为 `tests/` 存在，不是稳定 API。
 //! - 回归测试见 `tests/child_process.rs` 与
 //!   `tests/regressions_5303_bash_output_truncation.rs`。下游复用：`kiana-tools` 的 bash
@@ -850,28 +849,8 @@ where
     wait_parts_core(child.wait(), stdout, stderr, on_chunk).await
 }
 
-/// 测试缝（test hook, not public API）：用注入的 exit future 与两个流复刻
-/// `waitForChildProcess` 的状态机。`stdout`/`stderr` 为 `None` 等价 TS 的 `child.stdout === null`。
-///
-/// `exit` 的 `Ok(Some(code))` / `Ok(None)` 分别是正常退出码与被信号杀死；`Err` 会原样
-/// 返回。流里的数据被读取后丢弃，需要断言内容时用
-/// [`wait_for_child_process_parts_observed`]。
-#[doc(hidden)]
-pub async fn wait_for_child_process_parts<E, O, R>(
-    exit: E,
-    stdout: Option<O>,
-    stderr: Option<R>,
-) -> io::Result<Option<i32>>
-where
-    E: Future<Output = io::Result<Option<i32>>>,
-    O: AsyncRead + Unpin,
-    R: AsyncRead + Unpin,
-{
-    wait_parts_core(exit, stdout, stderr, |_, _| {}).await
-}
-
-/// 测试缝（test hook, not public API）：同 [`wait_for_child_process_parts`]，但把读到的
-/// 每个数据块回放给 `on_chunk(is_stdout, data)`，供 #5303 断言“尾部输出没有被截断”。
+/// 测试缝（test hook, not public API）：把读到的每个数据块回放给
+/// `on_chunk(is_stdout, data)`，供 #5303 断言“尾部输出没有被截断”。
 ///
 /// 回调在等待 future 内同步调用；`is_stdout == false` 表示数据来自 stderr。
 #[doc(hidden)]

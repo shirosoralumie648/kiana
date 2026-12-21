@@ -349,13 +349,6 @@ pub fn stored_trace_to_value(trace: &StoredTrace) -> Value {
     Value::Object(map)
 }
 
-/// `JSON.stringify(storedTrace[])`。
-///
-/// 数组顺序保持入参顺序（例如 `findTraces` 的返回顺序），空切片得到 `[]`。
-pub fn stored_traces_to_value(traces: &[StoredTrace]) -> Value {
-    Value::Array(traces.iter().map(stored_trace_to_value).collect())
-}
-
 /// `JSON.stringify(telemetrySchema)`：schema 的全部字段都很简单，直接复用 serde 再按键序重排。
 ///
 /// 输入已经是 `serde_json::Value`，本函数不复制也不修改它；键序由

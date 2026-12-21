@@ -23,8 +23,8 @@
 //!
 //! # 在 crate 中的位置
 //!
-//! 本模块只做纯字符串运算；文件 IO 只出现在 [`compute_edits_diff`] /
-//! [`compute_edit_diff`]（可读性预检 + 读文件），用于 TUI 预览。真正执行编辑的
+//! 本模块只做纯字符串运算；文件 IO 只出现在 [`compute_edits_diff`]
+//! （可读性预检 + 读文件），用于 TUI 预览。真正执行编辑的
 //! `crate::edit` 自己读文件，然后按「`split_bom` → [`detect_line_ending`] →
 //! [`normalize_to_lf`] → [`apply_edits_to_normalized_content`] → 写回 →
 //! [`generate_diff_string`] / [`generate_unified_patch`]」的顺序调用本模块。
@@ -1632,23 +1632,6 @@ pub(crate) fn decode_text_strict<'a>(
         _ => bytes,
     };
     encoding.decode_without_bom_handling_and_without_replacement(bytes)
-}
-
-/// `computeEditDiff(path, oldText, newText, cwd)`：单编辑便捷包装。
-///
-/// 把一对旧的/新文本包装成单元素 edit 列表后转调 [`compute_edits_diff`]；空
-/// `old_text`、找不到、出现多次等校验都在下层完成。
-pub async fn compute_edit_diff(
-    path: &str,
-    old_text: &str,
-    new_text: &str,
-    cwd: &str,
-) -> Result<EditDiffResult, EditDiffError> {
-    let edits = [Edit {
-        old_text: old_text.to_string(),
-        new_text: new_text.to_string(),
-    }];
-    compute_edits_diff(path, &edits, cwd).await
 }
 
 #[cfg(test)]

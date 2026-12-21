@@ -82,7 +82,6 @@ mod wire;
 mod session_value_depth_tests;
 
 pub use host::{AgentSessionFacade, RpcSessionHost};
-pub use js_values::js_value_string;
 pub use runtime::{
     run_rpc_mode, run_rpc_mode_with_host, run_rpc_mode_with_io, run_rpc_mode_with_token,
 };

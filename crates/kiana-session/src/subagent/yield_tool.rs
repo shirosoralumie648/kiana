@@ -13,8 +13,6 @@
 //! 有限重试：`max_retries` 默认 2，超过后返回 `exhausted=true`；调用方应把子代理终态
 //! 置为 `failed`，而不是把不完整结果当成功。
 
-use std::collections::BTreeMap;
-
 use indexmap::IndexMap;
 use kiana_ai::types::JsonValue;
 use kiana_ai::utils::validation::{
@@ -614,26 +612,6 @@ fn schema_required_properties(schema: &JsonValue) -> Option<Vec<String>> {
         }
     }
     Some(required)
-}
-
-/// label 增量装配的纯函数版本（不维护 schema），供调用方做轻量合并。
-pub fn merge_labels(
-    existing: &mut BTreeMap<String, JsonValue>,
-    incoming: impl IntoIterator<Item = (String, JsonValue)>,
-) {
-    for (label, value) in incoming {
-        let appending = matches!(existing.get(&label), Some(JsonValue::Array(_)))
-            && matches!(&value, JsonValue::Array(_));
-        if appending {
-            if let (Some(JsonValue::Array(current)), JsonValue::Array(mut items)) =
-                (existing.get_mut(&label), value)
-            {
-                current.append(&mut items);
-            }
-        } else {
-            existing.insert(label, value);
-        }
-    }
 }
 
 /// 构造一个可直接注册到子代理工具表的 `yield` 工具。

@@ -285,16 +285,6 @@ fn is_installed(engine: &JsEngine, global: &str) -> bool {
     })
 }
 
-/// prelude 源文本（体积断言用）。
-pub fn prelude_node_source() -> &'static str {
-    PRELUDE_NODE
-}
-
-/// `Intl` 源文本（体积断言用）。
-pub fn intl_source() -> &'static str {
-    INTL_JS
-}
-
 // ---------------------------------------------------------------------------
 // 同步原语
 // ---------------------------------------------------------------------------

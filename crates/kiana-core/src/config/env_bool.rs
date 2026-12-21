@@ -140,14 +140,6 @@ fn warn_invalid_env_bool(name: &str, raw: &str) {
     }
 }
 
-#[doc(hidden)]
-pub fn clear_env_bool_warnings_for_tests() {
-    WARNED_INVALID_BOOLS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
-}
-
 #[cfg(test)]
 mod tests {
     use super::{OfflineOverride, offline_override_enabled};

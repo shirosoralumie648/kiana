@@ -1240,20 +1240,6 @@ pub fn github_copilot_oauth() -> Arc<dyn OAuthAuth> {
     Arc::new(GitHubCopilotOAuth::new())
 }
 
-/// `getGitHubCopilotBaseUrl` 的公开别名（provider 的 toAuth 也可直接用）。
-///
-/// 对 `get_github_copilot_base_url` 的转发，语义完全一致：token > 企业域 > 默认值。
-pub fn github_copilot_base_url(token: Option<&str>, enterprise_domain: Option<&str>) -> String {
-    get_github_copilot_base_url(token, enterprise_domain)
-}
-
-/// `normalizeDomain` 的公开别名。
-///
-/// 对 `normalize_domain` 的转发：返回 WHATWG hostname，失败为 `None`。
-pub fn normalize_github_copilot_domain(input: &str) -> Option<String> {
-    normalize_domain(input)
-}
-
 /// 纯函数单测：base URL 推导、域名规范化、目录解析、`parseFloat`/`Date.parse` 语义。
 ///
 /// 登录/刷新/策略启用的端到端断言（含虚拟时钟下的退避时序）在

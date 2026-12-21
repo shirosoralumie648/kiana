@@ -23,15 +23,18 @@ python3 -B scripts/check_wiki_status.py --output target/gate-check/wiki-plans.md
 
 ## 检查未使用的依赖和公开函数
 
-CI 的 `usage-report` 任务上传 `unused-code` 附件。两个清单仅用于复核，发现候选项不阻断构建。在仓库根目录可重现。
+CI 的 `usage-report` 任务上传 `unused-code` 附件，并阻止新增未说明的公开函数或未使用依赖合入。在仓库根目录运行以下检查。
 
 ```bash
-python3 -B scripts/report_unused.py
+python3 -B scripts/test_report_unused_check.py
+python3 -B scripts/report_unused.py --check
 cargo install cargo-machete --version 0.10.1 --locked
 cargo machete --skip-target-dir --json crates > target/gate-check/unused-dependencies.json
 ```
 
-`unused-public.json` 的候选项带有 crate、路径、行号和函数名。脚本识别测试中的调用、函数指针和直接 SDK 再导出，跳过声明、注释和字符串。同名函数、宏生成的调用、条件编译、SDK 多层再导出以及仓库外的调用需要人工核对。`cargo machete` 的退出码 1 表示有候选项，2 表示工具运行异常。不要依据这两个清单直接删除公开接口或依赖。
+`unused-public.json` 的候选项带有 crate、路径、行号和函数名。脚本识别测试中的调用、函数指针和直接 SDK 再导出，跳过声明、注释和字符串。同名函数、宏生成的调用、条件编译、SDK 多层再导出以及仓库外的调用需要人工核对。`cargo machete` 的退出码 1 表示有候选项，2 表示工具运行异常。这两种情况都会让 CI 失败。
+
+确认候选的调用路径后再决定是否删除。测试辅助函数可以放进测试模块。需要保留的公开接口在 [公开函数清单](../../scripts/unused_allowlist.json) 里按路径和名称逐条说明外部用途，同名方法还要写明类型。重复、过期或无理由的记录也会使 `--check` 失败。去掉 `--check` 可以只生成清单。误报的依赖在对应 crate 的 `[package.metadata.cargo-machete] ignored` 里记录，并用注释说明具体的生成代码或功能开关。
 
 ## 原生团队工作台
 

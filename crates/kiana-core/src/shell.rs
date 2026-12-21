@@ -148,13 +148,6 @@ impl ShellCwdState {
         Some(self.initial())
     }
 
-    /// 当前目录失效或不在允许根内时，重置到会话启动目录并返回它。
-    /// 根列表为空时只检查目录有效性。
-    pub fn reset_if_outside(&self, roots: &[PathBuf]) -> Option<PathBuf> {
-        let (cwd, was_reset) = self.current_or_reset(roots);
-        was_reset.then_some(cwd)
-    }
-
     /// 在同一锁内检查并读取启动目录。布尔值表示是否已重置。
     pub fn current_or_reset(&self, roots: &[PathBuf]) -> (PathBuf, bool) {
         let mut current = self.lock_current();

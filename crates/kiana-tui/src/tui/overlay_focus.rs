@@ -121,11 +121,6 @@ impl TuiCore {
         // 已脱离挂载树的焦点（[`DetachedFocus`]）保持有效。
     }
 
-    /// 当前焦点恢复状态（测试/调试用）。
-    pub fn focus_restore_state(&self) -> OverlayFocusRestoreState {
-        self.overlay_focus_restore
-    }
-
     pub(super) fn clear_overlay_focus_restore(&mut self) {
         self.overlay_focus_restore = OverlayFocusRestoreState::Inactive;
     }

@@ -77,8 +77,8 @@ use crate::terminal_image::{
     crop_kitty_image_line, get_kitty_image_metadata, get_max_kitty_image_rows, is_image_line,
 };
 use crate::text::{
-    extract_ansi_code, get_active_background_ansi, get_grapheme_cell_range,
-    normalize_terminal_output, slice_by_column, visible_width,
+    extract_ansi_code, get_active_background_ansi, get_grapheme_cell_range, slice_by_column,
+    visible_width,
 };
 #[cfg(test)]
 use crate::tui::Component;
@@ -1132,15 +1132,6 @@ pub fn get_scroll_views_at(
         .into_iter()
         .map(|(scroll_view, _)| scroll_view)
         .collect()
-}
-
-/// 转发到 [`crate::text::normalize_terminal_output`]（对应 TS `utils.ts` 的
-/// `normalizeTerminalOutput`）：Thai/Lao 的 AM 元音归一化、ANSI 之外的 TAB 展开为 3 空格。
-///
-/// 当前仓库内没有调用方：`TuiBase::apply_line_resets`（`tui.rs`）直接调用
-/// `crate::text::normalize_terminal_output`，而不是本函数。行为与直接调用该函数完全相同。
-pub fn normalize_line_output(line: &str) -> String {
-    normalize_terminal_output(line)
 }
 
 // 单元测试对应 TS `layout.test.ts` 的布局器部分；端到端移植在 `tests/layout.rs`。测试替身

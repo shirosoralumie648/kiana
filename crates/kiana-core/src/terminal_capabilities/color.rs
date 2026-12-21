@@ -74,12 +74,6 @@ pub fn env_color_policy() -> ColorPolicy {
     resolve_color_policy_from_env(|name| std::env::var_os(name))
 }
 
-/// Returns `true` when the current process environment permits emitting color
-/// (i.e. [`env_color_policy`] is not [`ColorPolicy::Disabled`]).
-pub fn env_allows_color() -> bool {
-    env_color_policy().allows_color()
-}
-
 /// Canonical CLI stdout color detection shared by CLI diagnostics and model resolver output.
 ///
 /// Precedence:

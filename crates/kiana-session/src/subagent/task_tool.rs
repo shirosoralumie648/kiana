@@ -330,11 +330,6 @@ fn parse_control(name: &str, params: &Value) -> Result<(TaskHandle, TaskControl)
     Ok((handle, operation))
 }
 
-/// 构造 `task` 工具的会话级内建定义。
-pub fn create_task_tool_definition(delegator: Arc<dyn TaskDelegator>) -> ToolDefinition {
-    create_definition(TASK_TOOL_NAME, delegator)
-}
-
 pub(crate) fn create_task_tool_family(
     delegator: Arc<dyn TaskDelegator>,
 ) -> impl Iterator<Item = ToolDefinition> {

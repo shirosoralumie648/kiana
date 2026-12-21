@@ -195,11 +195,6 @@ pub struct ContextBindingGuard {
 }
 
 impl ContextBindingGuard {
-    /// Explicitly unbind and restore previous hooks (equivalent to `drop(self)`).
-    pub fn unbind(self) {
-        drop(self);
-    }
-
     /// Keep the binding attached for the lifetime of the `Agent` (used by legacy `bind`).
     fn detach(mut self) {
         self.active = false;

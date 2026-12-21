@@ -17,8 +17,7 @@
 //! ## 本模块包含两类东西
 //!
 //! 1. **纯判定与数据**：首次设置判定 [`should_run_first_time_setup`] 系列，以及发行版指纹
-//!    [`DistributionMetadata`] / [`is_official_distribution`]。它们不碰终端。`app.rs` 的启动
-//!    流程调用 [`should_run_first_time_setup_default`]；集成测试调用
+//!    [`DistributionMetadata`] / [`is_official_distribution`]。它们不碰终端，集成测试使用
 //!    [`should_run_first_time_setup`] / [`should_run_first_time_setup_with`]；
 //!    [`DistributionMetadata`] / [`is_official_distribution`] 目前只在
 //!    [`should_run_first_time_setup_with`] 与本模块的单元测试中使用。
@@ -775,13 +774,6 @@ pub const ENV_FIRST_RUN: &str = "KIANA_FIRST_RUN";
 /// 是另外三个独立条件，见 [`should_run_first_time_setup_with`]。
 pub fn first_run_enabled() -> bool {
     !std::env::var(ENV_FIRST_RUN).is_ok_and(|value| value == "off")
-}
-
-/// `shouldRunFirstTimeSetup()`（TS 的默认参数 `getSettingsPath()`）。
-///
-/// 设置路径取 `kiana_core::config::get_settings_path()`（跟随 `KIANA_CODING_AGENT_DIR`）。
-pub fn should_run_first_time_setup_default() -> bool {
-    should_run_first_time_setup(&kiana_core::config::get_settings_path())
 }
 
 /// `shouldRunFirstTimeSetup(settingsPath)`：官方发行版 + 首次启动未被关闭 + 默认 agent

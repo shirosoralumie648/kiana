@@ -151,23 +151,6 @@ impl SubagentTranscript {
         })
     }
 
-    /// 打开已有文件；文件不存在时按 `link` 新建。
-    pub fn open_or_create(
-        path: &str,
-        cwd: &str,
-        link: SubagentLink,
-    ) -> Result<Self, TranscriptError> {
-        if std::path::Path::new(path).exists() {
-            Self::resume(path, Some(cwd))
-        } else {
-            let session_dir = std::path::Path::new(path)
-                .parent()
-                .map(|parent| parent.to_string_lossy().to_string())
-                .unwrap_or_default();
-            Self::create_persistent(cwd, &session_dir, link)
-        }
-    }
-
     fn install_link(
         mut manager: SessionManager,
         link: SubagentLink,

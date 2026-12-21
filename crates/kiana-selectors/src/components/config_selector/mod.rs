@@ -220,12 +220,6 @@ impl ResourceList {
             .map_or(0, |index| index as isize);
         self.filtered_items = entries;
     }
-
-    pub fn selected_entry_is_item(&self) -> bool {
-        self.filtered_items
-            .get(self.selected_index.max(0) as usize)
-            .is_some_and(|entry| matches!(entry, FlatEntry::Item(_)))
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

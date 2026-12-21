@@ -116,11 +116,6 @@ impl ParsedUrl {
             )
         }
     }
-
-    /// host 是否是 IP 字面量。
-    pub fn host_is_ip(&self) -> bool {
-        self.host.parse::<IpAddr>().is_ok()
-    }
 }
 
 /// 云元数据专用域名（IP 形式由 [`is_metadata_ip`] 覆盖）。

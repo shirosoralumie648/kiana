@@ -682,14 +682,6 @@ impl ContinuityRuntime {
         self.side_active.store(active, Ordering::SeqCst);
     }
 
-    /// 当前是否持有一个未结算的 execution lease（测试/诊断）。
-    pub fn holds_execution_lease(&self) -> bool {
-        self.execution_lease
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
-    }
-
     /// 按配置的保留策略清理 checkpoint。
     ///
     /// 权限错误（例如只读状态目录）只记诊断，不阻止会话启动；`too_broad` 之类的单项目
@@ -722,35 +714,6 @@ impl ContinuityRuntime {
             }
             Err(error) => self.push_diagnostic(format!("checkpoint prune failed: {error}")),
         }
-    }
-
-    /// 取走后台任务的 terminal 通知（父会话下一轮 run 开始时注入）。
-    ///
-    /// 取走时**不**确认消费：调用方把通知持久化成 canonical 条目后必须调用
-    /// [`Self::ack_background_notification`]。这样 run 在落盘前失败时通知会在下次
-    /// 启动 sweep 中重放（at-least-once），而不是永久丢失。
-    pub fn take_background_notifications(
-        &self,
-        parent_session_id: &str,
-    ) -> Vec<BackgroundTaskNotification> {
-        let Some(journal) = self.background_journal.as_ref() else {
-            return Vec::new();
-        };
-        let notifications = journal.take_notifications_for(parent_session_id);
-        self.track_pending_background_acks(&notifications);
-        notifications
-    }
-
-    /// 只取走属于当前父会话且匹配当前焦点 Work 作用域的后台任务终态通知。
-    ///
-    /// 其它 Work 或不匹配作用域的通知留在队列中，等待对应作用域重新聚焦后再投递。
-    pub fn take_background_notifications_for_scope(
-        &self,
-        parent_session_id: &str,
-        active_work_id: Option<i64>,
-        active_work_uid: Option<&str>,
-    ) -> Vec<BackgroundTaskNotification> {
-        self.take_scoped_background(parent_session_id, active_work_id, active_work_uid, false)
     }
 
     pub(crate) fn take_scoped_background(
@@ -1008,17 +971,6 @@ pub fn receipt_status(is_error: bool) -> ReceiptStatus {
         ReceiptStatus::Failed
     } else {
         ReceiptStatus::Succeeded
-    }
-}
-
-/// 执行状态映射（供生命周期收尾使用）。
-pub fn execution_status_for_result(result: &Result<(), String>, aborted: bool) -> ExecutionStatus {
-    if aborted {
-        ExecutionStatus::Cancelled
-    } else if result.is_ok() {
-        ExecutionStatus::Completed
-    } else {
-        ExecutionStatus::Failed
     }
 }
 

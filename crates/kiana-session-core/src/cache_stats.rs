@@ -48,7 +48,7 @@
 //! [compute_perfect_cache_attribution] 按 prompt 长度重算理想缓存下的 token 与费用拆分。
 
 use kiana_agent_core::AgentMessage;
-use kiana_ai::types::{AssistantMessage, JsonValue, Message, StopReason, Usage};
+use kiana_ai::types::{AssistantMessage, JsonValue, Message, Usage};
 use serde::{Deserialize, Serialize};
 
 use crate::session_manager::{SessionEntry, js_to_string};
@@ -577,14 +577,4 @@ pub fn detect_cache_miss(
         usage: UsageNumbers::from_usage(&message.usage),
     };
     detect_miss(scan.prev.as_ref(), &view, models)
-}
-
-/// `AssistantMessage` 是否是可计数的成功响应（用于测试与上层过滤）。
-///
-/// 仅当 `stop_reason` 是 `Error` 或 `Aborted` 时返回 `false`；`Pending`、`Stop`、
-/// `Length`、`ToolUse`、`Deferred` 都算成功。
-///
-/// TS: `cache-stats.ts#isSuccessfulResponse`
-pub fn is_successful_response(message: &AssistantMessage) -> bool {
-    !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
 }

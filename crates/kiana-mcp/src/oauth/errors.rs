@@ -458,25 +458,6 @@ impl OAuthFailure {
             _ => None,
         }
     }
-
-    /// `error instanceof McpOAuthAuthorizationRequiredError`。
-    pub fn as_authorization_required(&self) -> Option<&McpOAuthAuthorizationRequiredError> {
-        match self {
-            OAuthFailure::AuthorizationRequired(error) => Some(error),
-            _ => None,
-        }
-    }
-
-    /// 包装的 [`McpTransportError`]（若有）。
-    ///
-    /// 只有 [`OAuthFailure::Transport`] 变体返回 `Some`；`TypeError` / `Error` 变体虽然出站时
-    /// 也会转成传输错误，但在这里是 `None`。
-    pub fn as_transport(&self) -> Option<&McpTransportError> {
-        match self {
-            OAuthFailure::Transport(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 
 impl fmt::Display for OAuthFailure {

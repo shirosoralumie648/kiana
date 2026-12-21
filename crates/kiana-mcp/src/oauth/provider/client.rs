@@ -13,8 +13,8 @@ use crate::oauth::types::{
 };
 
 use super::{
-    ClientMetadataDocumentFn, McpOAuthProvider, McpOAuthProviderOptions, McpOAuthStateStore,
-    MemoryOAuthStateStore, OnRedirectFn,
+    McpOAuthProvider, McpOAuthProviderOptions, McpOAuthStateStore, MemoryOAuthStateStore,
+    OnRedirectFn,
 };
 
 impl McpOAuthProviderOptions {
@@ -35,12 +35,6 @@ impl McpOAuthProviderOptions {
             store: None,
             on_redirect,
         }
-    }
-
-    /// 设置 `clientMetadataDocument`。
-    pub fn with_client_metadata_document(mut self, document: ClientMetadataDocumentFn) -> Self {
-        self.client_metadata_document = Some(document);
-        self
     }
 
     /// 设置 `clientId`/`clientSecret`。

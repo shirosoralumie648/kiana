@@ -283,11 +283,6 @@ impl TuiBase {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TerminalColors> + '_>> {
         self.query_terminal_colors_with_late_reply(timeout_ms, None)
     }
-
-    /// 当前未完成的颜色查询数（测试/调试用）。
-    pub fn pending_terminal_color_query_count(&self) -> usize {
-        self.pending_terminal_color_queries.borrow().len()
-    }
 }
 
 /// `DEVICE_ATTRIBUTES_RESPONSE_PATTERN = /^\x1b\[\?[\d;]*c$/`。

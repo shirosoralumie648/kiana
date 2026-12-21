@@ -1988,7 +1988,7 @@ pub mod gateway_pricing {
 
 /// `scripts/model-data.ts`：生成数据的 schema、结构哈希与目录校验。
 pub mod model_data {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use indexmap::IndexMap;
     use serde_json::Value;
@@ -2828,15 +2828,6 @@ pub mod model_data {
 
     /// 供 `hydrate` 复用的固定 manifest 时间戳（公开目录无生成时间）。
     pub const HYDRATION_GENERATED_AT: &str = "1970-01-01T00:00:00.000Z";
-
-    /// `packageRoot/src/providers/data/<provider_id>.json` 的路径。
-    pub fn provider_data_path(package_root: &Path, provider_id: &str) -> PathBuf {
-        package_root
-            .join("src")
-            .join("providers")
-            .join("data")
-            .join(format!("{provider_id}.json"))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4180,7 +4171,6 @@ pub mod hydrate {
 pub mod check {
     use std::path::Path;
 
-    use super::CatalogError;
     use super::model_data::validate_generated_model_data;
 
     /// 成功时的 stdout 行。
@@ -4196,11 +4186,6 @@ pub mod check {
             Ok(()) => Ok(SUCCESS_LINE.to_string()),
             Err(error) => Err((String::new(), format!("{error}\n{FAILURE_HINT}"))),
         }
-    }
-
-    /// 失败时的完整 stderr 文本（`error.message` + [`FAILURE_HINT`]）。
-    pub fn failure_output(error: &CatalogError) -> String {
-        format!("{error}\n{FAILURE_HINT}")
     }
 }
 
@@ -4510,11 +4495,6 @@ pub mod generator {
             object.insert("tiers".to_string(), Value::Array(tiers));
         }
         Value::Object(object)
-    }
-
-    /// `roundCost(value)`。
-    pub fn round_cost_value(value: f64) -> f64 {
-        round_cost(value)
     }
 
     /// `withOpenAiLongContextPricing(cost)`：追加 272k 以上的长上下文档位。
@@ -5195,12 +5175,6 @@ pub mod generator {
 
     /// `mergeAnthropicMessagesCompat(model, compat)`。
     fn merge_anthropic_compat(model: &mut Value, compat: &Map<String, Value>) {
-        let merged = js_spread(&current_compat(model), compat);
-        set_compat(model, merged);
-    }
-
-    /// `mergeOpenAICompletionsCompat(model, compat)`。
-    pub fn merge_openai_completions_compat(model: &mut Value, compat: &Map<String, Value>) {
         let merged = js_spread(&current_compat(model), compat);
         set_compat(model, merged);
     }

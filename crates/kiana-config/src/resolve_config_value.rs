@@ -498,17 +498,6 @@ fn template_error(config: &str, description: &str, env: Option<&ConfigEnv>) -> C
     }
 }
 
-/// [`resolve_config_value_or_throw`] 的 Rust 风格别名。
-///
-/// 行为完全等价（一行转发）的别名。
-pub fn resolve_config_value_or_error(
-    config: &str,
-    description: &str,
-    env: Option<&ConfigEnv>,
-) -> Result<String, ConfigValueError> {
-    resolve_config_value_or_throw(config, description, env)
-}
-
 /// `resolveHeaders(headers, env)`：逐项解析，**只保留非空值**；结果为空 → `None`。
 ///
 /// 输入 `None` → `None`。

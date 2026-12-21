@@ -2257,13 +2257,6 @@ pub fn read_stored_credential(provider_id: &str, auth_path: &str) -> Option<Cred
     }
 }
 
-/// `readStoredCredential(providerId)`（默认 `join(getAgentDir(), "auth.json")`）。
-///
-/// 路径每次重新计算（[`default_auth_path`]），因此受 `KIANA_CODING_AGENT_DIR` 影响。
-pub fn read_stored_credential_default(provider_id: &str) -> Option<Credential> {
-    read_stored_credential(provider_id, &default_auth_path())
-}
-
 /// 供测试/下游构造 `AuthStorageData` 的便捷函数（`Record<string, Credential>` 字面量）。
 ///
 /// 非对象输入返回空表（不报错），键序保持输入顺序。

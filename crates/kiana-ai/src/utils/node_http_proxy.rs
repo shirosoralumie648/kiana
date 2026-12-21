@@ -375,18 +375,6 @@ pub fn resolve_http_proxy_url_for_target_str(
     }
 }
 
-/// 便捷入口：`getProxyForUrl` 的字符串目标版本。
-///
-/// 目标串无法解析为 URL 时返回空串（直连），与 TS 的 `parseProxyTargetUrl` 失败路径
-/// 一致；代理值本身是否合法不在本函数的检查范围内（见
-/// [`resolve_http_proxy_url_for_target`]）。
-pub fn get_proxy_for_url_str(target_url: &str, env: Option<&ProviderEnv>) -> String {
-    match Url::parse(target_url) {
-        Ok(url) => get_proxy_for_url(&url, env),
-        Err(_) => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -116,11 +116,6 @@ impl ExecutionIdentity {
         self
     }
 
-    pub fn with_turn_id(mut self, value: impl Into<String>) -> Self {
-        self.turn_id = non_empty(value.into());
-        self
-    }
-
     pub fn with_agent_id(mut self, value: impl Into<String>) -> Self {
         self.agent_id = non_empty(value.into());
         self

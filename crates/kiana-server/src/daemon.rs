@@ -31,7 +31,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use kiana_session_core::work_protocol::hello::ClientPurpose;
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -397,18 +397,6 @@ pub async fn serve_daemon(
 }
 
 impl DaemonServer {
-    /// Drive one loopback HTTP connection for tests.
-    #[doc(hidden)]
-    pub async fn serve_test_connection(&self, stream: TcpStream) -> Result<(), hyper::Error> {
-        let address = stream.local_addr().unwrap_or(self.config.bind_addr);
-        let source = stream.peer_addr().unwrap_or(address).ip();
-        self.serve_connection(
-            stream,
-            Transport::untracked(Endpoint::Tcp(address), RateSource::Tcp(source)),
-        )
-        .await
-    }
-
     /// Drive the same HTTP/1 transport over an injected connection for tests.
     #[doc(hidden)]
     pub async fn serve_test_connection_io<I>(
@@ -503,16 +491,6 @@ pub fn channel_for_event_type(event_type: &str) -> EventChannel {
         }
         _ => EventChannel::Durable,
     }
-}
-
-/// 发布一个已经序列化为 JSON 的事件（避免调用方重复实现编码）。
-pub fn publish_json(
-    feed: &EventFeed,
-    channel: EventChannel,
-    event_type: &str,
-    data: serde_json::Value,
-) -> Result<Arc<crate::event_feed::FeedEvent>, crate::event_feed::FeedError> {
-    feed.publish(channel, event_type, &data)
 }
 
 #[cfg(test)]

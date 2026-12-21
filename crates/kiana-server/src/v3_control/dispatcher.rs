@@ -169,11 +169,6 @@ impl Connection {
         crate::lock_unpoisoned(&self.state).subscription.clone()
     }
 
-    /// Takes ownership of the current event subscription for transport handling.
-    pub fn take_subscription(&self) -> Option<Subscription> {
-        crate::lock_unpoisoned(&self.state).subscription.take()
-    }
-
     /// Borrows the cancellation token tied to this connection.
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation

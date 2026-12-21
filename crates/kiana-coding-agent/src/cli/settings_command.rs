@@ -247,13 +247,6 @@ fn parse_positional_value(input: &str, force_string: bool) -> Value {
     Value::String(input.to_owned())
 }
 
-pub fn handle_settings_subcommand(
-    args: &[String],
-    options: &PackageCommandRuntimeOptions,
-) -> SettingsCommandOutcome {
-    handle_settings_subcommand_with_policy(args, options, SettingsLoadPolicy::default())
-}
-
 pub(crate) fn handle_settings_subcommand_with_policy(
     args: &[String],
     options: &PackageCommandRuntimeOptions,

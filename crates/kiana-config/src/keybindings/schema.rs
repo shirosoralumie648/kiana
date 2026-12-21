@@ -110,14 +110,6 @@ pub fn keybindings_schema() -> Value {
 /// 首次解引用时构造一次；随后内容固定（父模块 [`keybindings`] 本身也是 `LazyLock`）。
 pub static KEYBINDINGS_SCHEMA: LazyLock<Value> = LazyLock::new(keybindings_schema);
 
-/// [`KEYBINDINGS_SCHEMA`] 的借用。
-///
-/// 返回共享的 `&'static Value`，避免克隆；当前仓库内没有调用点，测试直接解引用
-/// [`KEYBINDINGS_SCHEMA`]。
-pub fn keybindings_schema_static() -> &'static Value {
-    &KEYBINDINGS_SCHEMA
-}
-
 // 锁定属性个数、顺序与描述来源；与 tests/keybindings_schema.rs 的整树 fixture 比对互补。
 #[cfg(test)]
 mod tests {

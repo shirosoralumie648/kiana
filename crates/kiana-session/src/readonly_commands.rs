@@ -31,11 +31,6 @@ pub fn execute(session: &AgentSession, text: &str) -> Option<Result<String, Stri
     execute_named(session, name, args)
 }
 
-/// Returns true if `name` is handled by this module (excluding `/context`, which is in `PANEL_COMMANDS`).
-pub fn is_readonly_session_command(name: &str) -> bool {
-    matches!(name, "status" | "cost" | "usage" | "autocompact")
-}
-
 pub fn execute_named(
     session: &AgentSession,
     name: &str,

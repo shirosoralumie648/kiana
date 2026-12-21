@@ -275,28 +275,6 @@ impl FileProvenanceLedger {
         self.records.is_empty()
     }
 
-    /// Returns all records targeting `path` in append order.
-    pub fn records_for_path(&self, path: &str) -> Vec<&FileProvenanceRecord> {
-        let Ok(relative) = normalize_workspace_relative(&self.workdir, Path::new(path)) else {
-            return Vec::new();
-        };
-        self.records
-            .iter()
-            .filter(|record| {
-                record.path == relative || record.old_path.as_deref() == Some(relative.as_str())
-            })
-            .collect()
-    }
-
-    /// Returns the newest record (read or mutation) for `path`.
-    pub fn latest_for_path(&self, path: &str) -> Option<&FileProvenanceRecord> {
-        let relative = normalize_workspace_relative(&self.workdir, Path::new(path)).ok()?;
-        self.records
-            .iter()
-            .rev()
-            .find(|record| record.path == relative)
-    }
-
     /// Returns the newest mutating record (`Create | Modify | Delete | Rename`) for `path`.
     pub fn latest_mutation_for_path(&self, path: &str) -> Option<&FileProvenanceRecord> {
         let relative = normalize_workspace_relative(&self.workdir, Path::new(path)).ok()?;

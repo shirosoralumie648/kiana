@@ -94,9 +94,8 @@ use crate::terminal_colors::TerminalColorMode;
 
 pub use kiana_core::terminal_capabilities::{
     CAPABILITY_ENV_KEYS, CapabilityOverrides, ImageProtocol, TerminalCapabilities,
-    clear_capability_env, detect_capabilities, detect_capabilities_default, get_capabilities,
-    probe_tmux_hyperlinks, reset_capabilities_cache, restore_capability_env, set_capabilities,
-    set_capability_env, set_capability_overrides,
+    detect_capabilities, detect_capabilities_default, get_capabilities, probe_tmux_hyperlinks,
+    reset_capabilities_cache, set_capabilities, set_capability_overrides,
 };
 pub use kiana_core::{base64_decode, home_dir, path_to_file_url, path_to_file_url_windows};
 

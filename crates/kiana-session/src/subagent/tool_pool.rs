@@ -12,8 +12,6 @@
 //! 工具定义本身不复制、不重写，只克隆 `AgentTool`（内部是 `Arc` 回调），因此子代理
 //! 执行与父会话执行的是同一份工具实现。
 
-use std::collections::BTreeSet;
-
 use indexmap::IndexMap;
 use kiana_agent_core::types::AgentTool;
 use kiana_ai::types::JsonValue;
@@ -130,11 +128,6 @@ impl ToolPool {
             .keys()
             .map(|name| CanonicalToolId::parse(name))
             .collect()
-    }
-
-    /// 规范 id 集合。
-    pub fn canonical_set(&self) -> BTreeSet<CanonicalToolId> {
-        self.canonical_ids().into_iter().collect()
     }
 
     /// 按允许集合与 denylist 过滤，生成子代理工具表。

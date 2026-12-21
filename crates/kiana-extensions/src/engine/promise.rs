@@ -467,11 +467,6 @@ impl HostCallback {
         self.callback = None;
     }
 
-    /// JS 值是否已释放。
-    pub fn is_released(&self) -> bool {
-        self.callback.is_none()
-    }
-
     /// 捕获时使用的发送端。
     pub fn sender(&self) -> &HostCompletionSender {
         &self.sender

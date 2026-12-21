@@ -1210,11 +1210,6 @@ impl ConfigLayers {
         self
     }
 
-    /// [`Self::push`] 的别名。
-    pub fn add_layer(&mut self, layer: ConfigLayer) -> &mut Self {
-        self.push(layer)
-    }
-
     /// 已追加的层。
     pub fn layers(&self) -> &[ConfigLayer] {
         &self.layers
@@ -2507,11 +2502,6 @@ impl ManagedPolicy {
                 }
             }
         }
-    }
-
-    /// 策略是否启用了任意一项“只读 managed”限制。
-    pub fn restricts_sources(&self) -> bool {
-        self.allow_managed_permission_rules_only || self.allow_managed_hooks_only
     }
 
     /// 判定一台 MCP 服务器。

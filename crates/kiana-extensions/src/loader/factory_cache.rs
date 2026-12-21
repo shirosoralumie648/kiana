@@ -173,11 +173,6 @@ pub fn cache_generation() -> u64 {
     CACHE.with(|cache| cache.borrow().generation)
 }
 
-/// 当前记录的 cwd（测试/诊断用；`None` 表示缓存已清空）。
-pub fn cached_cwd() -> Option<String> {
-    CACHE.with(|cache| cache.borrow().cwd.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

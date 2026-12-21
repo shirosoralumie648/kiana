@@ -21,7 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSetBuilder};
 use serde_json::Value;
 
 use kiana_core::diagnostics::ResourceDiagnostic;
@@ -499,17 +499,4 @@ fn parse_arguments(value: Option<&Value>) -> Vec<SkillArgument> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-/// 给测试/宿主用：`paths` 编译成 [`GlobSet`]（非法模式被忽略）。
-pub fn compile_paths(patterns: &[String]) -> Option<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    let mut any = false;
-    for pattern in patterns {
-        if let Ok(glob) = GlobBuilder::new(pattern).literal_separator(false).build() {
-            builder.add(glob);
-            any = true;
-        }
-    }
-    if any { builder.build().ok() } else { None }
 }

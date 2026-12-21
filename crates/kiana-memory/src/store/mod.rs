@@ -429,13 +429,6 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// user scope（`~/.kiana/memory`）。
-    pub fn open_user(config: MemoryConfig) -> MemoryResult<Self> {
-        let paths = ScopePaths::user_default()
-            .ok_or_else(|| MemoryError::InvalidArgument("cannot resolve home directory".into()))?;
-        Self::open(paths, config)
-    }
-
     /// 工作树之外的项目记忆。
     pub fn open_project(cwd: impl AsRef<Path>, config: MemoryConfig) -> MemoryResult<Self> {
         Self::open(ScopePaths::project_at(cwd), config)

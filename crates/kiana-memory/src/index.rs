@@ -310,11 +310,6 @@ pub fn parse_index(content: &str) -> Result<ParsedIndex, IndexParseError> {
     })
 }
 
-/// 解析索引的 revision；损坏时返回 `None`。
-pub fn index_revision(content: &str) -> Option<u64> {
-    parse_index(content).ok().map(|parsed| parsed.revision)
-}
-
 fn parse_format_version(line: &str) -> Option<u32> {
     let rest = line.strip_prefix("<!-- kiana-memory-format: ")?;
     let number = rest.strip_suffix(" -->")?;
