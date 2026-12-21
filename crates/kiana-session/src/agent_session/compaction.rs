@@ -239,11 +239,11 @@ impl Core {
             callbacks: Some(self.summarization_retry_callbacks(callback_source, Some(reason))),
             session_id: Some(self.session_id()),
         };
-        compact_with_prefix(
+        Box::pin(compact_with_prefix(
             preparation,
             &options,
             self.summary_prefix(preparation, &options.model),
-        )
+        ))
         .await
         .map_err(|error| AgentSessionError::other(error.to_string()))
     }

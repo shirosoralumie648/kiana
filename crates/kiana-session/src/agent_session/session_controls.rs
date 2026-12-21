@@ -242,7 +242,9 @@ impl AgentSession {
         &self,
         custom_instructions: Option<String>,
     ) -> Result<CompactionResult, AgentSessionError> {
-        self.core.compact(custom_instructions, None).await
+        // Keep the model router and summary futures off the caller's
+        // stack. Callers often await multiple turns and compact in one task.
+        Box::pin(self.core.compact(custom_instructions, None)).await
     }
 
     /// 与 [`Self::compact`] 相同，但允许调用方覆盖收敛观测参数。
@@ -253,7 +255,7 @@ impl AgentSession {
         custom_instructions: Option<String>,
         condensation: Option<CondensationConfig>,
     ) -> Result<CompactionResult, AgentSessionError> {
-        self.core.compact(custom_instructions, condensation).await
+        Box::pin(self.core.compact(custom_instructions, condensation)).await
     }
 
     /// 当前会话（压缩后的 projection）的 token 估算。
