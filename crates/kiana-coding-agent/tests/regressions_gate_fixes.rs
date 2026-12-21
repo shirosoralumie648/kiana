@@ -567,7 +567,7 @@ fn auth_check_treats_an_empty_credential_as_missing() {
     assert_eq!(json.code, 1);
     assert_eq!(
         json.stdout_text(),
-        "{\"status\":\"not_ready\",\"provider\":\"openai-codex\",\"reason\":\"credential_not_available\"}\n"
+        "{\"status\":\"not_ready\",\"provider\":\"openai-codex\",\"reason\":\"credentials_not_configured\"}\n"
     );
     assert!(json.stderr.is_empty());
 
