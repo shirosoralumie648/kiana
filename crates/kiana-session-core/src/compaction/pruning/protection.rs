@@ -67,6 +67,13 @@ fn collect_artifact_paths<'a>(content: &'a JsonValue, paths: &mut HashSet<&'a st
 }
 
 pub(super) fn artifact_path_from_notice(text: &str) -> Option<&str> {
+    if let Some(body) = text.strip_prefix("[archive ")
+        && let Some((uri, source)) = body.strip_suffix(']')?.split_once(" source=")
+        && uri.starts_with(ARTIFACT_SCHEME)
+        && !source.is_empty()
+    {
+        return Some(uri);
+    }
     if let Some(path) = text.strip_prefix(ARTIFACT_NOTICE_PREFIX) {
         return path.strip_suffix(']');
     }
@@ -78,6 +85,7 @@ pub(super) fn artifact_path_from_notice(text: &str) -> Option<&str> {
 
 pub(super) fn is_cleared_result(text: &str) -> bool {
     text == CLEARED_NOTICE
+        || (text.starts_with("[archive ") && artifact_path_from_notice(text).is_some())
         || text
             .strip_prefix(ARTIFACT_NOTICE_PREFIX)
             .is_some_and(|tail| tail.ends_with(']'))

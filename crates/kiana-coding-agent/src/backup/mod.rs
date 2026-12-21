@@ -1,6 +1,7 @@
 //! Optional, encrypted session backup. No local daemon or cloud request is
 //! needed for a default installation. Only a user-level preference may allow
 //! uploads, and that preference is checked again before each part.
+mod archives;
 mod files;
 mod history;
 mod keys;

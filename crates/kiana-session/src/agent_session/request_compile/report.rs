@@ -16,6 +16,7 @@ pub(in crate::agent_session) struct Report {
     prefix: String,
     work_prefix: String,
     masked: u32,
+    archives: Vec<String>,
     view: CompileReport,
 }
 
@@ -26,9 +27,10 @@ impl Report {
         before: u64,
         shared_prefix: Digest,
         input: u64,
-        masked: u32,
+        archives: Vec<String>,
         reserve: u64,
     ) -> Self {
+        let masked = archives.len() as u32;
         let strategy = match plan.strategy {
             ContextStrategy::C1Masking => CompileStrategy::C1,
             ContextStrategy::C2ReFold => CompileStrategy::C2ReFold,
@@ -77,6 +79,11 @@ impl Report {
             prefix: shared_prefix.0,
             work_prefix: plan.prefix_digest.0.clone(),
             masked,
+            archives: if binding.mode == Mode::On && binding.purpose == RequestPurpose::MainTurn {
+                archives
+            } else {
+                Vec::new()
+            },
             view,
         }
     }
@@ -93,6 +100,7 @@ impl Report {
             let event = serde_json::json!({
                 "sessionId":self.session, "workUid":self.view.work_uid,"runId":self.view.run_id,
                 "purpose":format!("{:?}",self.purpose),"mode":self.mode.as_str(),
+                "archiveIds": self.archives,
                 "estimatedBefore": self.before, "estimatedAfter":self.input,
                 "prefixDigest":self.prefix,"workPrefixDigest":self.work_prefix,"masked":self.masked,"report":self.view
             });

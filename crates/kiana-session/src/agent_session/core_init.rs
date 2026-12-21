@@ -1026,10 +1026,13 @@ impl Core {
     /// `streamSimple` 自带 request policy），不复用父会话的 attestation 包装，
     /// 避免父会话的 pending 槽与 settings 头影响子请求。自定义流函数没有应用
     /// request policy，这里按 `builtin_stream_function` 补齐，与父请求同一套门。
-    pub(super) fn attested_subagent_stream_fn(&self) -> StreamFn {
+    pub(super) fn attested_subagent_stream_fn(
+        &self,
+        archive: Option<kiana_tools::definition::archive::OutputArchive>,
+    ) -> StreamFn {
         let inner = lock(&self.subagent_original_stream_function).clone();
         let apply_policy = !self.subagent_stream_is_builtin.load(Ordering::SeqCst);
-        self.attested_child_stream(inner, apply_policy)
+        self.attested_child_stream(inner, apply_policy, archive)
     }
 
     /// 最近一次作用域/attestation 失败（typed）。

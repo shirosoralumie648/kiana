@@ -11,7 +11,6 @@ use crate::work_d2::{
     concord::{ConcordState, TrustedFileSnapshot, reconcile},
 };
 use kiana_ai::request_policy::OUTPUT_RESERVE_TOKENS;
-use kiana_tools::definition::archive::OutputArchive;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_util::sync::CancellationToken;
@@ -89,7 +88,7 @@ fn encode(request: &TranscriptContext) -> Result<String, CompileError> {
 
 struct Rendered {
     context: TranscriptContext,
-    masked: u32,
+    masked: Vec<String>,
 }
 
 struct Codec<'a> {
@@ -112,35 +111,27 @@ fn note(text: String) -> Message {
 
 /// Only complete, text-only, successful old observations can be replaced.
 /// A missing store (including ephemeral sessions) preserves the original.
-fn mask(result: &mut ToolResultMessage, store: &OutputArchive, persist: bool) -> bool {
+fn mask(result: &mut ToolResultMessage, store: &OutputArchive, persist: bool) -> Option<String> {
     if result.is_error || result.content.is_empty() {
-        return false;
+        return None;
     }
-    let Some(parts) = result
+    let parts = result
         .content
         .iter()
         .map(|block| match block {
             UserContentBlock::Text(value) => Some(value.text.as_str()),
             _ => None,
         })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
+        .collect::<Option<Vec<_>>>()?;
     let body = parts.join("\n");
     if body.len() <= 200 {
-        return false;
+        return None;
     }
     let source = format!("{}:{}", result.tool_name, result.tool_call_id);
     let Ok(uri) = store.snapshot(&source, &body, persist) else {
-        return false;
+        return None;
     };
-    let source: String = source
-        .chars()
-        .filter(|c| c.is_ascii_graphic())
-        .take(64)
-        .collect();
-    let text = format!("[archive {uri} source={source}]");
+    let text = kiana_core::artifact_store::archive_notice(&uri, &source);
     result.content = vec![UserContentBlock::Text(TextContent {
         kind_text: TextKind::Text,
         text,
@@ -148,7 +139,7 @@ fn mask(result: &mut ToolResultMessage, store: &OutputArchive, persist: bool) ->
     })];
     result.details = None;
     result.nested_calls = None;
-    true
+    Some(uri)
 }
 
 impl ProviderCodec for Codec<'_> {
@@ -164,7 +155,7 @@ impl ProviderCodec for Codec<'_> {
         for attachment in envelope.work_attachments {
             messages.push(note((*attachment).to_owned()));
         }
-        let mut masked = 0u32;
+        let mut masked = Vec::new();
         let mut next = 0;
         for item in envelope
             .zone_c
@@ -196,9 +187,9 @@ impl ProviderCodec for Codec<'_> {
                 if old
                     && let Some(store) = self.archive.as_ref()
                     && let Message::ToolResult(result) = &mut message
-                    && mask(result, store, self.persist)
+                    && let Some(uri) = mask(result, store, self.persist)
                 {
-                    masked += 1;
+                    masked.push(uri);
                 }
                 messages.push(message);
             }
@@ -380,6 +371,7 @@ pub(super) fn compile(
     model: &Model,
     request: &TranscriptContext,
     binding: &Binding,
+    archive: Option<OutputArchive>,
 ) -> Result<Projection, CompileError> {
     let (tier, strategy) = profile(core, model, binding)?;
     let (head, private, batches) = prefix_and_notes(request, binding);
@@ -448,7 +440,7 @@ pub(super) fn compile(
         prefix: head,
         groups: batches,
         zone_a: prefix.prefix_bytes(),
-        archive: core.output_archive(),
+        archive,
         persist: binding.mode == Mode::On,
         rendered: RefCell::default(),
     };

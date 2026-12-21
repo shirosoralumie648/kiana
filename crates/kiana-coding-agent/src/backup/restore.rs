@@ -1,11 +1,6 @@
 //! Restore to the current session store. A backup is never permission to
 //! overwrite a checkout, update a credential or restore a local approval.
-use super::{
-    Result, files,
-    keys::Keys,
-    remote::Remote,
-    snapshot::{self, Item},
-};
+use super::{Result, files, keys::Keys, remote::Remote, snapshot::Item};
 use crate::Output;
 use kiana_protocol::mesh_sync::backup::ZERO;
 use kiana_session_core::session_manager::{create_session_id, get_default_session_dir_path};
@@ -92,7 +87,7 @@ async fn save(
         } => {
             let cwd = std::env::current_dir().map_err(|_| IO)?;
             let folder = destination(dir, &cwd)?;
-            if existing(&folder, &id)? {
+            if existing(&folder, &id)? || folder.join(&id).symlink_metadata().is_ok() {
                 if !copy(policy, &id, output).await? {
                     return Ok(None);
                 }
@@ -103,8 +98,7 @@ async fn save(
                 .with_timezone(&chrono::Utc)
                 .format("%Y-%m-%dT%H-%M-%S-%3fZ");
             let path = folder.join(format!("{stamp}_{id}.jsonl"));
-            let bytes = snapshot::restore_session(&id, &created, &cwd, body)?;
-            files::write_new(&path, &bytes).map_err(|_| IO)?;
+            super::archives::restore(&path, &id, &created, &cwd, body)?;
             Ok(Some(path))
         }
         Item::Artifact { project, name } => {

@@ -978,19 +978,13 @@ fn pruning_keeps_tool_pairs_valid_and_artifacts_are_offset_readable() {
     );
     assert_eq!(budget.cleared_without_artifact, 0);
     let notice = &budget.cleared[0].notice;
-    let path = notice
-        .strip_prefix("[Old tool result content cleared; artifact: ")
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or_else(|| panic!("unexpected artifact notice: {notice}"));
-    assert!(
-        Path::new(path).exists(),
-        "the artifact file must survive pruning: {path}"
-    );
-    let id = Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.split('.').next())
-        .expect("artifact id");
+    let uri = notice.split_ascii_whitespace().nth(1).unwrap();
+    assert!(notice.len() <= 200 && notice.contains("source=bash:artifact-call"));
+    let archived = store
+        .resolve(uri)
+        .expect("the artifact must survive pruning");
+    assert!(archived.path.exists());
+    let id = archived.id.as_str();
     let (offset, length) = (1_234u64, 321u64);
     let expected = &content[offset as usize..(offset + length) as usize];
     assert_eq!(

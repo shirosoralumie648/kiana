@@ -513,3 +513,136 @@ fn worker_and_reviewer_compile_only_their_own_assignment() {
         harness.cleanup();
     });
 }
+
+#[test]
+fn pm_recovers_only_its_own_compacted_observations() {
+    use kiana_ai::providers::faux::{FauxAssistantMessageOptions, faux_tool_call};
+    use kiana_ai::types::AssistantContentBlock;
+    use kiana_session::subagent::WorkId;
+    use kiana_session_core::session_manager::SessionManager;
+    large_stack::run(|| async {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        let manager = SessionManager::create(cwd, Some(cwd), None).unwrap();
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".into(), "read".into()]),
+            temp_dir: Some(temp),
+            session_manager: Some(manager),
+            settings: Some(settings_from_json(json!({
+                "work": {"context": {"compiler": "on"}},
+                "compaction": {"enabled": false, "keepRecentTokens": 128}
+            }))),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        session.set_permission_mode(kiana_policy::PermissionMode::Workspace);
+        session.set_active_work(Some(WorkId(1)));
+        harness.set_responses(vec![faux_text_response("ready")]);
+        session
+            .prompt("collect observations".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        for id in 0..12 {
+            append_exchange(&harness, id);
+        }
+        harness.set_responses(vec![faux_text_response("new turn")]);
+        session
+            .prompt("move on".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        harness.set_responses(vec![faux_text_response("summary without the answer"); 8]);
+        let compacted = session.compact(None).await.unwrap();
+        let marker = compacted
+            .summary
+            .lines()
+            .find(|line| line.starts_with("[archive "))
+            .expect("history handle");
+        assert!(marker.len() <= 200 && marker.contains("source=history:"));
+        let uri = marker.split_whitespace().nth(1).unwrap().to_owned();
+        let report = session.context_report(Default::default()).unwrap();
+        assert!(report.archived.iter().any(|e| e.uri == uri && e.tokens > 0));
+        let ask = FauxResponseStep::message_factory(|input| async move {
+            let request = json_text(&input.context.as_context().messages).unwrap();
+            assert!(
+                !request.contains("observation-00-"),
+                "the model must retrieve the missing detail"
+            );
+            let start = request
+                .rfind("[archive artifact://")
+                .expect("visible archive notice");
+            let handle = request[start..].split_whitespace().nth(1).unwrap();
+            let call = faux_tool_call(
+                "peek_artifact",
+                serde_json::from_value(json!({"receipt_id":handle,"offset":0,"limit":1024}))
+                    .unwrap(),
+            );
+            faux_assistant_message(
+                AssistantContentBlock::ToolCall(call),
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                },
+            )
+        });
+        let answer = FauxResponseStep::message_factory(|input| async move {
+            let messages = &input.context.as_context().messages;
+            let found = messages
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::ToolResult(r) if r.tool_name == "peek_artifact" => {
+                        Some(kiana_session_core::compaction::pruning::tool_result_text(r))
+                    }
+                    _ => None,
+                })
+                .expect("PM invoked the archive tool");
+            let value = found
+                .split_whitespace()
+                .find(|t| t.starts_with("observation-"))
+                .unwrap_or_else(|| panic!("retrieval failed: {found}"));
+            faux_assistant_message(value.to_string(), Default::default())
+        });
+        harness.set_responses(vec![ask, answer]);
+        session
+            .prompt(
+                "what was the very first observation?".into(),
+                PromptOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get_message_text(session.messages().last().unwrap()),
+            "observation-00-alpha"
+        );
+        session.set_active_work(Some(WorkId(2)));
+        assert!(session.archived_output_page(&uri, 1).is_err());
+        assert!(
+            !session
+                .context_report(Default::default())
+                .unwrap()
+                .archived
+                .iter()
+                .any(|e| e.uri == uri)
+        );
+        let denied = faux_tool_response(
+            faux_tool_call(
+                "peek_artifact",
+                serde_json::from_value(json!({"receipt_id":uri})).unwrap(),
+            ),
+            StopReason::ToolUse,
+        );
+        harness.set_responses(vec![denied, faux_text_response("not available")]);
+        session
+            .prompt("inspect foreign archive".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let entries = session.messages();
+        let refusal = entries.iter().rev().find(|m| {
+            matches!(m, AgentMessage::Standard(Message::ToolResult(r)) if r.tool_name == "peek_artifact")
+        }).unwrap();
+        assert!(matches!(refusal, AgentMessage::Standard(Message::ToolResult(r)) if r.is_error));
+        assert!(!get_message_text(refusal).contains("observation-00-"));
+        harness.cleanup();
+    });
+}

@@ -26,7 +26,7 @@ use super::{
 
 /// 聚合 tool-result token 超限时，从最旧的结果开始清除。
 ///
-/// 原内容在 `store` 存在时完整落盘，占位符写入 `artifact: <path>`；清空只改
+/// 原内容在 `store` 存在时完整落盘，占位符写入归档 URI 和工具来源；清空只改
 /// `content`，不删除消息、不拆 tool pair。skill/plan/artifact 回读受保护。
 ///
 /// 每次请求前都会跑一次；只需要清除计划的调用方用
@@ -179,18 +179,20 @@ pub fn plan_aggregate_tool_result_budget_hysteresis(
         {
             continue;
         }
-        let notice = match store {
-            Some(store) => match store.save(&result.tool_name, &original) {
-                Ok(handle) => cleared_with_artifact_notice(&handle.path.display().to_string()),
-                Err(_) => {
-                    cleared_without_artifact += 1;
-                    CLEARED_NOTICE.to_string()
-                }
-            },
-            None => {
-                cleared_without_artifact += 1;
-                CLEARED_NOTICE.to_string()
-            }
+        let source = format!("{}:{}", result.tool_name, result.tool_call_id);
+        let notice = if let Some(archive) = &config.archive {
+            let Some(notice) = archive.notice(&source, &original) else {
+                continue;
+            };
+            notice
+        } else if let Some(store) = store {
+            let Ok(handle) = store.save(&result.tool_name, &original) else {
+                continue;
+            };
+            kiana_core::artifact_store::archive_notice(&handle.uri(), &source)
+        } else {
+            cleared_without_artifact += 1;
+            CLEARED_NOTICE.to_string()
         };
         tokens_after = tokens_after
             .saturating_sub(tokens)

@@ -506,6 +506,7 @@ pub(super) fn wrap_stream_with_session_policy(
                 &attestations,
                 &last_scope_error,
                 false,
+                None,
             )?;
             let mut options = options;
             if apply_policy_in_wrapper {

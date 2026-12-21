@@ -6,9 +6,34 @@ use kiana_core::artifact_store::{ARTIFACT_SCHEME, ArtifactHandle, ArtifactStore}
 use kiana_session_core::compaction::estimate_plain_text_tokens;
 use serde_json::json;
 
+mod inventory;
 mod preview;
 mod spool;
 pub(crate) use spool::remember_spool;
+
+/// Stable namespace shared by runtime, backup export and recovery. No
+/// absolute host path needs to leave the device to rebind a restored file.
+pub fn scope_id(session: &str, cwd: &str, work: Option<i64>, uid: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let owner = json!([session, cwd, work, uid]);
+    let digest = Sha256::digest(kiana_json::stringify_native(&owner).as_bytes());
+    format!("o{}", hex::encode(&digest[..12]))
+}
+
+/// Only the recovery path creates these physical IDs. Retain the public
+/// reference, even after --copy or recovery under a different working dir.
+pub fn restored_id(scope: &str, original: &str) -> Option<String> {
+    let (owner, suffix) = original.split_once('-')?;
+    let hex = |value: &str, len| value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex(owner.strip_prefix('o')?, 24) || !hex(suffix, 32) {
+        return None;
+    }
+    Some(if owner == scope {
+        original.to_owned()
+    } else {
+        format!("{scope}-r-{original}")
+    })
+}
 
 pub type ArchiveProvider = Arc<dyn Fn() -> Option<OutputArchive> + Send + Sync>;
 
@@ -29,32 +54,71 @@ impl OutputArchive {
         }
     }
 
+    /// A worker has a separate namespace even when two jobs share a
+    /// checkout. Resuming the same sidechain re-creates the same key.
+    pub fn child(&self, child: &str, sidechain: &str) -> Self {
+        let key = scope_id(
+            self.store.session_id(),
+            &self.scope,
+            None,
+            Some(&kiana_json::stringify_native(&json!([child, sidechain]))),
+        );
+        Self::new(self.store.clone(), key, self.limit)
+    }
+
     pub fn accepts(&self, uri: &str) -> bool {
-        uri.strip_prefix(ARTIFACT_SCHEME)
-            .and_then(|s| s.strip_prefix(&self.scope))
+        self.local_uri(uri).is_some()
+    }
+
+    fn local_uri(&self, uri: &str) -> Option<String> {
+        let id = uri.strip_prefix(ARTIFACT_SCHEME)?;
+        if id
+            .strip_prefix(&self.scope)
             .and_then(|s| s.strip_prefix('-'))
             .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Some(uri.to_owned());
+        }
+        // A foreign reference can only address an explicitly restored copy
+        // under *this* owner. Never fall back to the other owner's disk ID.
+        let recovered = restored_id(&self.scope, id)?;
+        self.store.resolve(&recovered).ok()?;
+        Some(format!("{ARTIFACT_SCHEME}{recovered}"))
     }
 
     /// Stable, scope-bound reference for a projected tool result or a
     /// compacted turn. Shadow compilation computes the same name without
     /// writing anything. A conflicting or incomplete old copy is never used.
     pub fn snapshot(&self, source: &str, body: &str, persist: bool) -> Result<String, String> {
-        use kiana_core::artifact_store::redact_secrets;
-        use sha2::{Digest, Sha256};
-        let (safe, _) = redact_secrets(body);
-        let mut hash = Sha256::new();
-        hash.update(source.as_bytes());
-        hash.update([0]);
-        hash.update(safe.as_bytes());
-        let id = format!("{}-{}", self.scope, hex::encode(&hash.finalize()[..16]));
-        if persist
-            && self.store.save_with_id(&id, "context", body).is_err()
-            && self.store.read(&id).ok().as_deref() != Some(&safe)
-        {
-            return Err("无法写入会话归档，原文已保留。".to_owned());
+        self.projection().snapshot(source, body, persist)
+    }
+
+    pub fn projection(&self) -> kiana_core::artifact_store::ProjectionArchive {
+        kiana_core::artifact_store::ProjectionArchive::new(self.store.clone(), self.scope.clone())
+    }
+
+    /// Offset and limit here are UTF-8 bytes, matching peek_artifact.
+    pub fn excerpt(&self, uri: &str, offset: u64, limit: usize) -> Result<(String, bool), String> {
+        let local = self.local_uri(uri).ok_or("当前对话无权读取这份存档。")?;
+        let handle = self.store.resolve(&local).map_err(|_| "找不到存档。")?;
+        if offset > handle.bytes || limit == 0 || limit > 4096 {
+            return Err("归档范围无效。".into());
         }
-        Ok(format!("{ARTIFACT_SCHEME}{id}"))
+        let mut bytes = self
+            .store
+            .read_range_bytes(&handle.id, offset, limit as u64)
+            .map_err(|_| "无法读取存档。")?;
+        if let Err(e) = std::str::from_utf8(&bytes) {
+            if e.error_len().is_some() || e.valid_up_to() == 0 {
+                return Err("请使用有效的 UTF-8 字节边界。".into());
+            }
+            bytes.truncate(e.valid_up_to());
+        }
+        let more = offset.saturating_add(bytes.len() as u64) < handle.bytes;
+        Ok((
+            String::from_utf8(bytes).map_err(|_| "无效的存档编码。")?,
+            more,
+        ))
     }
 
     /// Read a bounded page, without ever treating the URI as a path.
@@ -65,11 +129,11 @@ impl OutputArchive {
         limit: u64,
         bytes: usize,
     ) -> Result<kiana_core::artifact_store::ArtifactLines, String> {
-        if !self.accepts(uri) {
-            return Err("当前对话无权读取这份存档。".into());
-        }
+        let local = self
+            .local_uri(uri)
+            .ok_or_else(|| "当前对话无权读取这份存档。".to_owned())?;
         self.store
-            .read_lines(uri, offset, limit, bytes)
+            .read_lines(&local, offset, limit, bytes)
             .map_err(|_| "存档不可用。请检查编号、起始行和行数。".into())
     }
 

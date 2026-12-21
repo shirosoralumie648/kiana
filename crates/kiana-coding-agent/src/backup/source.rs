@@ -258,7 +258,14 @@ impl Source {
                 if selected && alias.is_empty() {
                     return Ok(None);
                 }
-                snapshot::transcript(&bytes, alias, dir, policy)
+                let Some((item, mut payload)) = snapshot::transcript(&bytes, alias, dir, policy)
+                else {
+                    return Ok(None);
+                };
+                if policy.content == BackupContent::Full && policy.scope != BackupScope::Sessions {
+                    super::archives::append(dir, &path, &head, &bytes, &mut payload)?;
+                }
+                Some((item, payload))
             }
             Self::Artifact { alias, base, name } => {
                 if !valid_file(&name) {

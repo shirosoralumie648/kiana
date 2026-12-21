@@ -287,12 +287,23 @@ impl AgentSession {
         // 用 agent 的真实 `convert_to_llm`：会话会把 compactionSummary /
         // bashExecution 等自定义消息投影成 user 文本，缺省投影会漏算它们。
         let convert = self.core.agent.convert_to_llm();
-        Ok(build_context_report_with(
-            &context,
-            &model,
-            &options,
-            |message| convert(vec![message.clone()]).into_iter().next(),
-        ))
+        let mut report = build_context_report_with(&context, &model, &options, |message| {
+            convert(vec![message.clone()]).into_iter().next()
+        });
+        if let Some(archive) = self.core.output_archive() {
+            report.archived = archive
+                .inventory()
+                .into_iter()
+                .map(
+                    |(uri, source, tokens)| kiana_agent_core::context_report::ArchivedItem {
+                        uri,
+                        source,
+                        tokens,
+                    },
+                )
+                .collect();
+        }
+        Ok(report)
     }
 
     /// 捕获一次只读 Context Shadow（Phase 4）。

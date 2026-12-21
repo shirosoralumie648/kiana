@@ -41,7 +41,9 @@ use regex::Regex;
 use thiserror::Error;
 
 mod gc;
+mod projection;
 mod storage_paths;
+pub use projection::{ProjectionArchive, archive_notice};
 
 pub use gc::{ArtifactGcPolicy, ArtifactGcReport};
 mod lines;

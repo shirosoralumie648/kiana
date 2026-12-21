@@ -143,9 +143,81 @@ pub(super) fn tool_chain(messages: &[AgentMessage]) -> bool {
         })
 }
 
+/// Save the visible text that would be lost behind the summary. Only use
+/// the prepared scope and its original archive target. Never recover omitted
+/// entries, reasoning blocks, tool arguments, or the raw pre-redaction row.
+pub(super) fn retain_and_archive(
+    projection: &SessionProjection,
+    work: Option<&WorkInput>,
+    result: &mut CompactionResult,
+    from_extension: bool,
+    remaining: u64,
+    config: &PruneConfig,
+) -> Result<HashSet<String>, AgentSessionError> {
+    let retained = retain_requests(projection, work, result, from_extension, remaining);
+    let Some(archive) = config.archive.as_ref().filter(|_| !from_extension) else {
+        return Ok(retained);
+    };
+    let mut text = String::new();
+    let mut first = None;
+    let mut last = None;
+    if let Some((Some(previous), _, _)) = work {
+        for reference in previous
+            .lines()
+            .filter(|line| line.starts_with("[archive artifact://"))
+        {
+            text.push_str(reference);
+            text.push('\n');
+        }
+    }
+    for entry in &projection.entries {
+        let id = entry.source_entry.id();
+        if id == result.first_kept_entry_id {
+            break;
+        }
+        if retained.contains(id) || work.is_some_and(|(_, _, included)| !included.contains(id)) {
+            continue;
+        }
+        for message in &entry.messages {
+            if !matches!(
+                message,
+                AgentMessage::Standard(
+                    Message::User(_) | Message::Assistant(_) | Message::ToolResult(_)
+                )
+            ) {
+                continue;
+            }
+            let body = agent_message_text(message);
+            if body.is_empty() {
+                continue;
+            }
+            first.get_or_insert(id);
+            last = Some(id);
+            let source = match message {
+                AgentMessage::Standard(Message::ToolResult(tool)) => {
+                    format!("tool {}:{}", tool.tool_name, tool.tool_call_id)
+                }
+                _ => message.role().to_owned(),
+            };
+            text.push_str(&format!("[{source} {id}]\n{body}\n"));
+        }
+    }
+    if let (Some(first), Some(last)) = (first, last) {
+        let source = format!("history:{first}..{last}");
+        let uri = archive
+            .snapshot(&source, &text, true)
+            .map_err(AgentSessionError::other)?;
+        result.summary.push_str("\n\n");
+        result
+            .summary
+            .push_str(&kiana_core::artifact_store::archive_notice(&uri, &source));
+    }
+    Ok(retained)
+}
+
 /// Preserve requests independently of their potentially very large tool results
 /// and replies. Store only entry ids, never a second copy of the user data.
-pub(super) fn retain_requests(
+fn retain_requests(
     projection: &SessionProjection,
     work: Option<&WorkInput>,
     result: &mut CompactionResult,

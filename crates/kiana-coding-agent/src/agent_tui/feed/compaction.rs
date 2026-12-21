@@ -12,6 +12,23 @@ fn tokens(count: &Value) -> String {
 }
 
 impl Feed {
+    // Show the goal at the top of a long summary when expanding it. New
+    // user turns and an existing scroll anchor always take precedence.
+    pub(super) fn reveal_recent_summary(&mut self) {
+        if self.expanded
+            && self.view.pinned().is_none()
+            && let Some((id, Entry::Tool(item))) = self
+                .rows
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, row)| !matches!(row, Entry::Notice(..)))
+            && item["type"] == "compaction"
+        {
+            self.view.pin(id, 0);
+        }
+    }
+
     pub(in crate::agent_tui) fn compaction_event(&mut self, packet: &Value) {
         match packet["type"].as_str() {
             Some("compaction_start") => self.note(false, PROGRESS),
@@ -68,5 +85,35 @@ impl Feed {
             "id": format!("compaction-{}", self.rows.len()), "type":"compaction",
             "status":"completed", "label":label, "detail":detail
         })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanding_a_long_summary_opens_at_the_goal_without_moving_a_reader() {
+        let mut feed = Feed::default();
+        for i in 0..18 {
+            feed.user(format!("前文 {i}"));
+        }
+        feed.compaction_summary(&json!({
+            "summary":format!("## Goal\n保留中文会话背景。\n{}[archive artifact://abc source=history:test]", "进展\n".repeat(22))
+        }),Some(3));
+        feed.note(false, "建议新开会话");
+        let mut scroll = 0;
+        feed.toggle_all();
+        let view = feed.viewport(Theme::Plain, 52, 8, &mut scroll);
+        assert!(view.lines.join("").contains("保留中文会话背景"));
+        assert!(scroll > 0);
+
+        let mut earlier = 45;
+        let previous = feed.viewport(Theme::Plain, 52, 8, &mut earlier);
+        feed.toggle_all();
+        feed.toggle_all();
+        let view = feed.viewport(Theme::Plain, 52, 8, &mut earlier);
+        assert_eq!(view.lines, previous.lines);
+        assert!(view.lines.join("").contains("前文"));
     }
 }

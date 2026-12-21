@@ -107,6 +107,15 @@ pub fn format_context_report(
         report.request_message_count,
     );
 
+    if !report.archived.is_empty() {
+        let _ = writeln!(
+            text,
+            "Archived: {} items, ~{} tokens (not included in request)",
+            report.archived.len(),
+            report.archived_tokens()
+        );
+    }
+
     if let Some(history) = tool_history(report) {
         let _ = writeln!(text, "{history}");
     }
@@ -136,6 +145,18 @@ pub fn format_context_report(
     }
 
     if all {
+        if !report.archived.is_empty() {
+            text.push_str("\nArchived items\n");
+            for item in &report.archived {
+                let _ = writeln!(
+                    text,
+                    "  {}  {}  ~{} tokens",
+                    sanitize_status_text(&item.source),
+                    sanitize_status_text(&item.uri),
+                    item.tokens
+                );
+            }
+        }
         text.push_str("\nSegments\n");
         for segment in report.all_segments() {
             let _ = writeln!(
@@ -187,5 +208,55 @@ fn display_path(path: &str, cwd: &Path) -> String {
         sanitize_status_text(&display)
     } else {
         display.into_owned()
+    }
+}
+
+#[cfg(test)]
+mod archived_tests {
+    use super::*;
+    use kiana_agent_core::context_report::{
+        ArchivedItem, ContextReportOptions, build_context_report,
+    };
+    use kiana_agent_core::types::AgentContext;
+    use kiana_ai::types::Model;
+
+    #[test]
+    fn archive_summary_and_details_are_separate_from_request_tokens() {
+        let mut report = build_context_report(
+            &AgentContext::default(),
+            &Model::default(),
+            &ContextReportOptions::default(),
+        );
+        let request_total = report.total_tokens;
+        report.archived = vec![
+            ArchivedItem {
+                uri: "artifact://first".into(),
+                source: "bash".into(),
+                tokens: 123,
+            },
+            ArchivedItem {
+                uri: "artifact://second".into(),
+                source: "read\nunsafe".into(),
+                tokens: 77,
+            },
+        ];
+        let summary = format_context_report(
+            &report,
+            &InstructionsResult::default(),
+            Path::new("/"),
+            false,
+        );
+        assert!(summary.contains(&format!("Total: {request_total} tokens")));
+        assert!(summary.contains("Archived: 2 items, ~200 tokens (not included in request)"));
+        assert!(!summary.contains("artifact://first"));
+        let full = format_context_report(
+            &report,
+            &InstructionsResult::default(),
+            Path::new("/"),
+            true,
+        );
+        assert!(full.contains("bash  artifact://first  ~123 tokens"));
+        assert!(full.contains("artifact://second  ~77 tokens"));
+        assert!(!full.contains("read\nunsafe"));
     }
 }

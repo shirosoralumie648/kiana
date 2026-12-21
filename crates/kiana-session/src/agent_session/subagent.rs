@@ -86,9 +86,7 @@ impl AgentSession {
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools)
                 .with_project_context(project_context)
                 .with_skills(lock(&self.core.skill_definitions).clone());
-        if let Some(store) = self.artifact_store() {
-            context = context.with_artifact_store(store);
-        }
+        self.bind_worker_archives(&mut context);
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
         let notify_warning = Arc::new(move |event: HookEvent, message| {
@@ -259,12 +257,14 @@ impl AgentSession {
         prompt: String,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<crate::subagent::SubagentRunOutcome, crate::subagent::SubagentError> {
+        let archive = runtime.parent().archive.clone();
+        let stream = self.core.attested_subagent_stream_fn(archive);
         crate::subagent::run_subagent(
             runtime,
             crate::subagent::SubagentRunOptions {
                 model,
                 thinking_level: None,
-                stream_fn: Some(self.core.attested_subagent_stream_fn()),
+                stream_fn: Some(stream),
                 prompt,
                 cancel,
                 session_id: None,

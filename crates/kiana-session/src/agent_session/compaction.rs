@@ -679,10 +679,10 @@ impl Core {
             if token.is_cancelled() {
                 return Err(AgentSessionError::CompactionCancelled);
             }
-            let retained = compaction_budget::retain_requests(
+            let retained = compaction_budget::retain_and_archive(
                 &self.projection(), work_input.as_ref(), &mut compaction, from_extension,
-                settings.keep_recent_tokens,
-            );
+                settings.keep_recent_tokens, &prune_config,
+            )?;
             // all-or-nothing：摘要成功后校验“摘要期间”历史未被并发修改，再把 prune 的
             // context_edit 与 compaction 条目作为一个事务提交；任一步失败回滚内存。
             let commit_result =

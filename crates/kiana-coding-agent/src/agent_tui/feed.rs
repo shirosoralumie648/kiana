@@ -402,6 +402,7 @@ impl Feed {
     pub(super) fn toggle_all(&mut self) -> String {
         self.overrides.clear();
         self.expanded = !self.expanded;
+        self.reveal_recent_summary();
         if !self.expanded
             && let Some(id) = self.focus
             && let Some(group) = self.group_of(id)

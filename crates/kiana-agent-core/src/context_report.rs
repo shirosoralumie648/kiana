@@ -117,56 +117,8 @@ impl ContextReportOptions {
     }
 }
 
-/// 上下文报告。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextReport {
-    /// 模型 id。
-    pub model: String,
-    /// provider id。
-    pub provider: String,
-    /// 重建后的下一次请求 token 总量。
-    pub total_tokens: u64,
-    /// 最后一条 assistant usage 提供的锚点 token（没有则为 0）。
-    pub usage_tokens: u64,
-    /// usage 之后追加消息的估算 token。
-    pub trailing_tokens: u64,
-    /// 上下文窗口。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u64>,
-    /// 使用率（`total_tokens / context_window`）。
-    pub utilization: f64,
-    /// 工具类合计。
-    pub tool_tokens: u64,
-    /// prompt 类合计。
-    pub prompt_tokens: u64,
-    /// turn-context 类合计。
-    pub turn_context_tokens: u64,
-    /// 普通消息类合计。
-    pub segment_tokens: u64,
-    /// 工具分段。
-    pub tools: Vec<ContextSegment>,
-    /// prompt 分段。
-    pub prompt: Vec<ContextSegment>,
-    /// turn-context 分段。
-    pub turn_context: Vec<ContextSegment>,
-    /// 普通消息分段。
-    pub segments: Vec<ContextSegment>,
-    /// 重建后的消息数量（含 stand-in）。
-    pub request_message_count: usize,
-}
-
-impl ContextReport {
-    /// 所有分段。
-    pub fn all_segments(&self) -> Vec<&ContextSegment> {
-        self.tools
-            .iter()
-            .chain(self.prompt.iter())
-            .chain(self.turn_context.iter())
-            .chain(self.segments.iter())
-            .collect()
-    }
-}
+mod report;
+pub use report::{ArchivedItem, ContextReport};
 
 /// 用 stand-in prompt 重建下一次请求并统计 token。
 ///
@@ -415,9 +367,7 @@ where
         .context_window
         .or(model.context_window)
         .filter(|window| *window > 0);
-    let utilization = context_window
-        .map(|window| estimate.tokens as f64 / window as f64)
-        .unwrap_or(0.0);
+    let utilization = context_window.map_or(0.0, |window| estimate.tokens as f64 / window as f64);
 
     ContextReport {
         model: model.id.clone(),
@@ -435,6 +385,7 @@ where
         prompt,
         turn_context,
         segments,
+        archived: Vec::new(),
         request_message_count: request_messages.len(),
     }
 }
@@ -701,195 +652,4 @@ fn now_unix_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::JsonObject;
-    use kiana_ai::types::{
-        AssistantMessage, AssistantRole, StopReason, SystemContent, SystemMessage, TextContent,
-        TextKind, Tool,
-    };
-
-    fn model() -> Model {
-        Model {
-            id: "test-model".to_string(),
-            provider: "test".to_string(),
-            context_window: Some(100_000),
-            ..Model::default()
-        }
-    }
-
-    fn custom_message(role: &str, text: &str) -> AgentMessage {
-        let object: JsonObject = serde_json::json!({ "role": role, "content": text })
-            .as_object()
-            .expect("object")
-            .clone()
-            .into_iter()
-            .collect();
-        AgentMessage::Custom(Box::new(object))
-    }
-
-    #[test]
-    fn projectable_custom_messages_are_counted_in_the_request() {
-        let options = ContextReportOptions::default();
-        let base = AgentContext {
-            messages: Vec::new(),
-            tools: None,
-        };
-        let with_custom = AgentContext {
-            messages: vec![custom_message(
-                "system",
-                "a long custom system prompt that the real request includes",
-            )],
-            tools: None,
-        };
-        let without = build_context_report(&base, &model(), &options);
-        let report = build_context_report(&with_custom, &model(), &options);
-        assert!(
-            report.total_tokens > without.total_tokens,
-            "custom system prompt 会进入真实请求，total_tokens 不能漏算"
-        );
-        assert_eq!(
-            report.request_message_count,
-            without.request_message_count + 1
-        );
-        assert_eq!(report.turn_context.len(), 1);
-        let turn_context_tokens: u64 = report
-            .turn_context
-            .iter()
-            .map(|segment| segment.tokens)
-            .sum();
-        assert_eq!(report.turn_context_tokens, turn_context_tokens);
-    }
-
-    #[test]
-    fn caller_projection_controls_which_custom_messages_reach_the_request() {
-        let options = ContextReportOptions::default();
-        let context = AgentContext {
-            messages: vec![custom_message("compactionSummary", "summary text")],
-            tools: None,
-        };
-        let baseline = build_context_report(&context, &model(), &options);
-        let projected =
-            build_context_report_with(&context, &model(), &options, |message| match message {
-                AgentMessage::Standard(message) => Some(message.clone()),
-                AgentMessage::Custom(object) => {
-                    (object.get("role").and_then(serde_json::Value::as_str)
-                        == Some("compactionSummary"))
-                    .then(|| {
-                        Message::User(UserMessage {
-                            role: UserRole::User,
-                            content: UserContent::Text("summary text".to_string()),
-                            timestamp: 0,
-                        })
-                    })
-                }
-            });
-        assert!(
-            projected.total_tokens > baseline.total_tokens,
-            "会话层投影会把 compactionSummary 变成 user 文本，报告必须跟随"
-        );
-        assert_eq!(
-            projected.request_message_count,
-            baseline.request_message_count + 1
-        );
-    }
-
-    #[test]
-    fn tools_declared_in_system_messages_are_counted_once() {
-        let tool = Tool {
-            name: "bash".to_string(),
-            description: "run commands".to_string(),
-            parameters: serde_json::json!({ "type": "object" }),
-            constrained_sampling: None,
-        };
-        let system = AgentMessage::Standard(Message::System(SystemMessage {
-            role: Default::default(),
-            content: SystemContent::Text("system".to_string()),
-            sections: None,
-            tools_added: Some(vec![tool.clone()]),
-            tools_removed: None,
-            timestamp: 1,
-        }));
-        struct NoopTool;
-        impl crate::types::AgentToolExecute for NoopTool {
-            fn execute<'a>(
-                &'a self,
-                _tool_call_id: &'a str,
-                _params: serde_json::Value,
-                _signal: Option<&'a tokio_util::sync::CancellationToken>,
-                _on_update: Option<crate::types::AgentToolUpdateCallback>,
-            ) -> crate::types::BoxFuture<
-                'a,
-                Result<
-                    crate::types::AgentToolResult<serde_json::Value>,
-                    crate::types::AgentToolError,
-                >,
-            > {
-                Box::pin(async {
-                    Err(crate::types::AgentToolError {
-                        message: "unused".to_string(),
-                        name: None,
-                        stack: None,
-                    })
-                })
-            }
-        }
-        let agent_tool = crate::types::AgentTool {
-            name: "bash".to_string(),
-            label: "bash".to_string(),
-            description: "run commands".to_string(),
-            parameters: serde_json::json!({ "type": "object" }),
-            constrained_sampling: None,
-            output_schema: None,
-            prepare_arguments: None,
-            execution_mode: None,
-            replay: None,
-            execute: std::sync::Arc::new(NoopTool),
-        };
-        let context = AgentContext {
-            messages: vec![system],
-            tools: Some(vec![agent_tool]),
-        };
-        let report = build_context_report(&context, &model(), &ContextReportOptions::default());
-        assert!(
-            report
-                .tools
-                .iter()
-                .all(|segment| segment.label != "tool:bash"),
-            "toolsAdded 已经统计过的工具不能重复计入顶层 tools"
-        );
-    }
-
-    #[test]
-    fn pending_assistant_messages_live_in_turn_context() {
-        let assistant = AssistantMessage {
-            role: AssistantRole::Assistant,
-            content: vec![AssistantContentBlock::Text(TextContent {
-                kind_text: TextKind::Text,
-                text: "streaming…".to_string(),
-                text_signature: None,
-            })],
-            stop_reason: StopReason::Pending,
-            ..AssistantMessage::default()
-        };
-        let context = AgentContext {
-            messages: vec![AgentMessage::Standard(Message::Assistant(assistant))],
-            tools: None,
-        };
-        let report = build_context_report(&context, &model(), &ContextReportOptions::default());
-        assert!(
-            report
-                .turn_context
-                .iter()
-                .any(|segment| segment.role == "assistant"),
-            "Pending assistant 应出现在 turn_context"
-        );
-        assert!(
-            report
-                .segments
-                .iter()
-                .all(|segment| segment.role != "assistant"),
-            "segments 里不能出现 kind 为 TurnContext 的分段"
-        );
-    }
-}
+mod tests;

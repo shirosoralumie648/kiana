@@ -35,7 +35,7 @@ impl Core {
         // only a focused Work can edit its management notes.
         if self.in_personal_workspace() {
             let allowed = match name {
-                "AskUserQuestion" => true,
+                "AskUserQuestion" | "peek_artifact" => true,
                 "dispatch_project" => self.on_pm_home(),
                 "edit_workbench" | "update_plan" => self.active_work_id().is_some(),
                 _ => false,
@@ -112,6 +112,14 @@ impl Core {
             return Some(format!(
                 "PM role cannot execute {name}. Delegate implementation and checks with task."
             ));
+        }
+        if name == "peek_artifact"
+            && self.in_personal_workspace()
+            && !context.args.get()["receipt_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("artifact://"))
+        {
+            return Some("This desk may only inspect its own session archives.".into());
         }
         if name.starts_with("task_")
             && let Some(active) = self.active_work_id()

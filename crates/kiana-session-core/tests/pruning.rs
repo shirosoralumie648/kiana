@@ -450,11 +450,9 @@ fn aggregate_budget_clears_oldest_but_artifact_survives_compaction() {
     );
     let cleared = tool_result_message(&outcome.entries[1]).unwrap();
     let text = kiana_session_core::compaction::pruning::tool_result_text(cleared);
-    assert!(text.starts_with("[Old tool result content cleared; artifact: "));
-    let path = text
-        .trim_start_matches("[Old tool result content cleared; artifact: ")
-        .trim_end_matches(']');
-    let artifact_path = std::path::PathBuf::from(path);
+    assert!(text.starts_with("[archive artifact://") && text.len() <= 200);
+    let uri = text.split_ascii_whitespace().nth(1).unwrap();
+    let artifact_path = store.resolve(uri).unwrap().path;
     assert!(artifact_path.exists());
     assert_eq!(
         std::fs::read_to_string(&artifact_path).unwrap(),

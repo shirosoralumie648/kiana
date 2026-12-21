@@ -21,6 +21,7 @@
 //! `isolation != Shared` 且工作区创建失败时，`prepare` 返回
 //! [`SubagentError::Isolation`]，绝不静默回退到共享目录。
 
+mod archive;
 mod prompt;
 mod receipts;
 mod resume_workspace;
@@ -93,6 +94,7 @@ pub struct SubagentParentContext {
     pub(crate) confinement: Option<crate::workspace_confinement::WorkspaceConfinement>,
     pub(crate) receipt_agent_dir: Option<PathBuf>,
     pub(crate) artifact_store: Option<Arc<kiana_core::artifact_store::ArtifactStore>>,
+    pub(crate) archive: Option<kiana_tools::definition::archive::OutputArchive>,
     /// 父会话有效权限模式。
     pub permission_mode: PermissionMode,
     /// 父会话模型（用于统计/后续模型选择）。
@@ -180,6 +182,7 @@ impl SubagentParentContext {
             confinement: None,
             receipt_agent_dir: None,
             artifact_store: None,
+            archive: None,
             permission_mode: PermissionMode::Default,
             model: None,
             thinking_level: None,
@@ -637,7 +640,7 @@ impl SubagentRuntime {
 
     fn build(
         definition: AgentDefinition,
-        parent: SubagentParentContext,
+        mut parent: SubagentParentContext,
         options: SubagentRuntimeOptions,
         transcript: SubagentTranscript,
         isolation: Option<IsolatedWorkspace>,
@@ -711,6 +714,7 @@ impl SubagentRuntime {
         } else {
             tool_pool
         };
+        let tool_pool = archive::bind(&mut parent, tool_pool, &transcript);
         let tool_hooks = parent.run_hook.clone().map(|run| {
             let agent_id = transcript.child_session_id();
             let agent_id = if agent_id.is_empty() || agent_id == parent.parent_session_id {

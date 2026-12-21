@@ -107,6 +107,9 @@ pub struct PruneConfig {
     pub prune_superseded: bool,
     /// 用于缓存空闲期限的当前 Unix 毫秒数。缺省时使用可用的本机时钟。
     pub cache_now_ms: Option<i64>,
+    /// A scoped writer supplied by the owning session. No history is
+    /// changed when an explicitly configured write fails.
+    pub archive: Option<kiana_core::artifact_store::ProjectionArchive>,
 }
 
 impl Default for PruneConfig {
@@ -126,6 +129,7 @@ impl Default for PruneConfig {
             keep_boundary_id: None,
             prune_superseded: true,
             cache_now_ms: None,
+            archive: None,
         }
     }
 }

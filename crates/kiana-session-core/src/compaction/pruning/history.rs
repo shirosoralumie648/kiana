@@ -121,6 +121,19 @@ pub fn prune_tool_outputs(entries: &[SessionEntry], config: &PruneConfig) -> Pru
         };
 
         if let Some(notice) = notice {
+            let notice = match &config.archive {
+                Some(archive) => {
+                    let source = format!("{}:{}", result.tool_name, result.tool_call_id);
+                    let Some(reference) = archive.notice(&source, &text) else {
+                        continue;
+                    };
+                    if plain_text_tokens(&reference) >= tokens {
+                        continue;
+                    }
+                    reference
+                }
+                None => notice,
+            };
             tokens_saved =
                 tokens_saved.saturating_add(tokens.saturating_sub(plain_text_tokens(&notice)));
             candidates.push((index, notice));

@@ -70,6 +70,8 @@ pub(super) fn blank_result(entry: &mut SessionEntry, notice: &str) -> bool {
         text_signature: None,
     })];
     // 原始消息对象会绕过 typed 视图回放旧内容，必须清掉。
+    result.details = None;
+    result.nested_calls = None;
     message_entry.raw_message = None;
     true
 }

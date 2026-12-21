@@ -113,7 +113,9 @@ impl Core {
     /// 供 pruning 使用的配置：默认保护器 + 当前 active plan 路径。
     pub(super) fn plan_prune_config(&self) -> PruneConfig {
         let state = lock(&self.plan_state).clone();
-        PruneConfig::default().with_plan_paths(state.prune_paths())
+        let mut config = PruneConfig::default().with_plan_paths(state.prune_paths());
+        config.archive = self.output_archive().map(|a| a.projection());
+        config
     }
 
     /// 压缩恢复输入里的 plan 段。
@@ -213,11 +215,23 @@ impl Core {
     /// 聚合 tool-result 预算：超过 120k token 时批量清除最旧结果，目标为 40k，
     /// 完整内容落 artifact。水位之间保留原投影，以便复用缓存前缀。
     ///
-    /// 清除只改 content、不删消息、不拆 tool pair；占位符带 `artifact: <path>`，压缩后
+    /// 清除只改 content、不删消息、不拆 tool pair；占位符带原始来源和归档 URI，压缩后
     /// 仍能解析到同一文件。已清除的条目通过分支上的 `context_edit` 识别（原始内容
     /// 不变，只改投影），不会在每次请求前被重复落盘/重复追加编辑。
     pub(super) async fn enforce_aggregate_tool_result_budget(&self) {
-        let branch = self.branch();
+        let mut branch = self.branch();
+        let origin = self.active_notification_scope();
+        let owner = self.session_id();
+        let Ok(scope) = self.resolve_scope_sync(&self.projection()) else {
+            return;
+        };
+        if scope.status.is_filtered() {
+            let ids: HashSet<_> = scope.included_entry_ids.into_iter().collect();
+            branch.retain(|e| match e {
+                SessionEntry::ContextEdit(edit) => ids.contains(&edit.target_id),
+                _ => ids.contains(e.id()),
+            });
+        }
         let store = self.artifact_store();
         let config = self
             .plan_prune_config()
@@ -250,7 +264,10 @@ impl Core {
         else {
             return;
         };
-        if plan.cleared.is_empty() {
+        if plan.cleared.is_empty()
+            || origin != self.active_notification_scope()
+            || owner != self.session_id()
+        {
             return;
         }
         let mut changed = false;

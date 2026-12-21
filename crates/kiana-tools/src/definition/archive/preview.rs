@@ -15,8 +15,19 @@ pub(super) fn render_lines(
     let lines = text.lines().count();
     let label = match handle {
         Some(h) => format!(
-            "[完整输出已存档 · {total} 行 · {} · read(path=\"{}\", offset=1, limit=40){}]",
-            h.uri(),
+            "[完整输出已存档 · {total} 行 · source={} · read(path=\"{}\"){}]",
+            h.path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.split_once('.'))
+                .map_or_else(
+                    || "tool".into(),
+                    |(_, tool)| tool
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                        .take(24)
+                        .collect::<String>()
+                ),
             h.uri(),
             if h.redacted { " · 已脱敏" } else { "" }
         ),

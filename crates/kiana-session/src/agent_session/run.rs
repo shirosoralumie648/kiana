@@ -1014,10 +1014,10 @@ impl Core {
             if token.is_cancelled() {
                 return Err(AgentSessionError::CompactionCancelled);
             }
-            let retained = compaction_budget::retain_requests(
+            let retained = compaction_budget::retain_and_archive(
                 &self.projection(), work_input.as_ref(), &mut compaction, from_extension,
-                settings.keep_recent_tokens,
-            );
+                settings.keep_recent_tokens, &prune_config,
+            )?;
             // 与自动压缩相同的 all-or-nothing 提交：prune context_edit + compaction/checkpoint。
             let checkpoint_entry_id = self.with_session_mut(
                 |manager| -> Result<Option<String>, AgentSessionError> {

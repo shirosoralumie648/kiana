@@ -235,7 +235,10 @@ fn active_plan_reads_are_protected_from_the_aggregate_budget() {
             .expect("prompt");
         let cleared = harness.session_entries().iter().any(|entry| {
             common::json_text(entry)
-                .map(|json| json.contains("Old tool result content cleared"))
+                .map(|json| {
+                    json.contains("Old tool result content cleared")
+                        || json.contains("[archive artifact://")
+                })
                 .unwrap_or(false)
         });
         harness.cleanup();

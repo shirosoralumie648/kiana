@@ -212,6 +212,7 @@ mod tests {
             prompt: Vec::new(),
             turn_context: Vec::new(),
             segments,
+            archived: Vec::new(),
             request_message_count: 0,
         }
     }

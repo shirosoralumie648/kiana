@@ -9,6 +9,7 @@ use crate::work_d2::{AuthorityDigest, ContextEpoch, EvidenceRevision};
 use kiana_ai::{AiError, AiErrorKind};
 use kiana_config::settings::WorkContextCompiler as Mode;
 
+use kiana_tools::definition::archive::OutputArchive;
 mod native;
 mod report;
 use report::Report;
@@ -111,7 +112,7 @@ impl Core {
         }
         binding.mode = Mode::Shadow;
         binding.attachment = None;
-        native::compile(self, model, request, &binding)
+        native::compile(self, model, request, &binding, self.output_archive())
             .ok()
             .and_then(|plan| plan.finish(&binding).ok())
             .is_some_and(|(projected, _)| precheck_input_with_defaults(&projected, model).is_ok())
@@ -202,6 +203,7 @@ pub(super) fn verify_dispatch_attestation(
     attestations: &Mutex<Vec<Pending>>,
     last_scope_error: &Mutex<Option<ContextScopeError>>,
     child: bool,
+    worker_archive: Option<OutputArchive>,
 ) -> Result<(TranscriptContext, Option<Report>), AiError> {
     let core = weak.upgrade().ok_or_else(|| denied("会话已关闭。"))?;
     let digest = crate::work_context::wire_digest(&context.as_context().messages);
@@ -248,7 +250,12 @@ pub(super) fn verify_dispatch_attestation(
     let Some(binding) = current else {
         return Ok((context, None));
     };
-    let projection = match native::compile(&core, model, &context, &binding) {
+    let store = if child {
+        worker_archive
+    } else {
+        core.output_archive()
+    };
+    let projection = match native::compile(&core, model, &context, &binding, store) {
         Ok(projection) => projection,
         Err(error) if binding.mode == Mode::Shadow => {
             if let Some(runtime) = &core.continuity {
@@ -314,12 +321,18 @@ impl Runtime {
 impl Core {
     /// A separate, single-use grant per dispatch keeps concurrent workers
     /// with identical prompts from consuming one another's authorization.
-    pub(super) fn attested_child_stream(&self, inner: StreamFn, apply_policy: bool) -> StreamFn {
+    pub(super) fn attested_child_stream(
+        &self,
+        inner: StreamFn,
+        apply_policy: bool,
+        archive: Option<OutputArchive>,
+    ) -> StreamFn {
         let owner = lock(&self.self_ref).clone();
         let session = self.session_id();
         let origin = self.active_notification_scope();
         Arc::new(move |model, context, mut options| {
             let owner = owner.clone();
+            let archive = archive.clone();
             let inner = Arc::clone(&inner);
             let session = session.clone();
             let origin = origin.clone();
@@ -347,6 +360,7 @@ impl Core {
                     &grants,
                     &core.last_context_error,
                     true,
+                    archive,
                 )?;
                 if apply_policy {
                     let mut simple = options.take().unwrap_or_default();
@@ -367,8 +381,12 @@ impl AgentSession {
     /// Fleet's native transport owns budget settlement and request policy.
     /// Give it the final compiled request, including when the host injects
     /// its own transport through SessionFleetExecutor::with_stream.
-    pub(crate) fn attested_fleet_stream(&self, inner: StreamFn) -> StreamFn {
-        self.core.attested_child_stream(inner, false)
+    pub(crate) fn attested_fleet_stream(
+        &self,
+        inner: StreamFn,
+        archive: Option<OutputArchive>,
+    ) -> StreamFn {
+        self.core.attested_child_stream(inner, false, archive)
     }
 
     /// Install an independently admitted profile for a provider/model pair.

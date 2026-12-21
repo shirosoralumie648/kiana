@@ -1,8 +1,8 @@
 //! The archive namespace follows the active conversation, including PM Home.
 //! No path supplied by a provider or tool is ever opened as a spool file.
 use super::*;
+use kiana_tools::definition::archive::scope_id;
 use kiana_tools::definition::archive::{ArchiveProvider, OutputArchive};
-use sha2::{Digest, Sha256};
 
 impl Core {
     pub(super) fn output_budget_wrapper(&self) -> impl Fn(AgentTool, bool) -> AgentTool + '_ {
@@ -29,19 +29,14 @@ impl Core {
             return None;
         }
         let (work, uid) = self.active_notification_scope();
-        let owner = serde_json::json!([store.session_id(), self.cwd, work, uid]);
-        let digest = Sha256::digest(kiana_json::stringify_native(&owner).as_bytes());
+        let scope = scope_id(store.session_id(), &self.cwd, work, uid.as_deref());
         let limit = self
             .settings_manager
             .get_settings()
             .tools
             .and_then(|t| t.output_token_limit)
             .unwrap_or(8000);
-        Some(OutputArchive::new(
-            store,
-            format!("o{}", hex::encode(&digest[..12])),
-            limit,
-        ))
+        Some(OutputArchive::new(store, scope, limit))
     }
 
     pub(super) fn output_archive_provider(&self) -> ArchiveProvider {
@@ -104,5 +99,24 @@ impl AgentSession {
             .output_archive()
             .ok_or_else(|| "当前对话没有可用存档。".to_string())?;
         store.page(uri, offset, 5000, 512 * 1024)
+    }
+}
+
+impl AgentSession {
+    /// Keep the parent store for worker output, but never add a URI
+    /// reader to a remote, custom, or otherwise replaced read tool.
+    pub(super) fn bind_worker_archives(
+        &self,
+        context: &mut crate::subagent::SubagentParentContext,
+    ) {
+        if self.core.base_tools_override.is_none()
+            && self.core.remote_tools.is_none()
+            && !lock(&self.core.custom_tool_names).contains("read")
+        {
+            context.archive = self.core.output_archive();
+        }
+        if let Some(store) = self.artifact_store() {
+            context.artifact_store = Some(store);
+        }
     }
 }
