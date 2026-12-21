@@ -239,11 +239,7 @@ impl Account {
         Ok(Response::from_websocket(pair.client)?)
     }
 
-    async fn flush_pending_cancels(
-        &self,
-        device: Option<&str>,
-        force: bool,
-    ) -> worker::Result<()> {
+    async fn flush_pending_cancels(&self, device: Option<&str>, force: bool) -> worker::Result<()> {
         let storage = self.state.storage();
         let entries = storage
             .list_with_options(worker::ListOptions::new().prefix("route/"))
@@ -268,8 +264,7 @@ impl Account {
             let Some(mut pending) = route.pending_cancel.clone() else {
                 continue;
             };
-            if key != format!("route/{}", digest(&pending.task_id))
-                || !force && !pending.due(now())
+            if key != format!("route/{}", digest(&pending.task_id)) || !force && !pending.due(now())
             {
                 continue;
             }

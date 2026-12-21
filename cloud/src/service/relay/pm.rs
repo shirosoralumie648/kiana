@@ -219,10 +219,7 @@ impl Account {
         let storage = self.state.storage();
         if let Frame::TaskCancel { task_id } = &job.frame {
             let key = format!("route/{}", digest(task_id));
-            let mut route = storage
-                .get::<Route>(&key)
-                .await?
-                .ok_or(EXPIRED)?;
+            let mut route = storage.get::<Route>(&key).await?.ok_or(EXPIRED)?;
             if route.finished
                 || route.from != PM
                 || !route.work
