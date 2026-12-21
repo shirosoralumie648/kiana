@@ -96,7 +96,12 @@ pub(crate) fn code(theme: Theme, text: &str, width: usize) -> Vec<String> {
 pub(crate) fn render(theme: Theme, text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let mut fence = None;
-    for line in clean(text).split('\n') {
+    let cleaned = clean(text);
+    let input: Vec<_> = cleaned.split('\n').collect();
+    let mut index = 0;
+    while index < input.len() {
+        let line = input[index];
+        index += 1;
         let trimmed = line.trim_start();
         if let Some(marker) = fence {
             if trimmed.starts_with(marker) {
@@ -115,6 +120,41 @@ pub(crate) fn render(theme: Theme, text: &str, width: usize) -> Vec<String> {
                 );
             }
             continue;
+        }
+        // Parse candidate tables using the shared Markdown lexer, then render
+        // them through the same width-aware component used by other clients.
+        if line.contains('|') && index < input.len() && input[index].contains('-') {
+            use kiana_tui::markdown::{Lexer, Token};
+            let remaining = input[index - 1..].join("\n");
+            if let Some(Token::Table(table)) = Lexer::new().lex(&remaining).first() {
+                use kiana_tui::components::markdown::{Markdown, MarkdownTheme, StyleFn};
+                use kiana_tui::tui::Component;
+                use std::sync::Arc;
+                let plain: StyleFn = Arc::new(str::to_owned);
+                let bold: StyleFn = Arc::new(move |text| theme.ink(Strong, text));
+                let styles = MarkdownTheme {
+                    heading: bold.clone(),
+                    link: plain.clone(),
+                    link_url: plain.clone(),
+                    code: plain.clone(),
+                    code_block: plain.clone(),
+                    code_block_border: plain.clone(),
+                    quote: plain.clone(),
+                    quote_border: plain.clone(),
+                    hr: plain.clone(),
+                    list_bullet: plain.clone(),
+                    bold,
+                    italic: plain.clone(),
+                    strikethrough: plain.clone(),
+                    underline: plain,
+                    highlight_code: None,
+                    code_block_indent: None,
+                };
+                let mut markdown = Markdown::new(&table.raw, 0, 0, styles);
+                rows.extend(markdown.render(width));
+                index += table.raw.lines().count().saturating_sub(1);
+                continue;
+            }
         }
         let heading = trimmed.trim_start_matches('#');
         let (first, body) = if trimmed.is_empty() {
@@ -163,6 +203,52 @@ pub(crate) fn render(theme: Theme, text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tables_render_at_wide_and_narrow_widths_and_code_is_literal() {
+        use kiana_tui::accessibility::set_ascii_only_override;
+        use kiana_tui::text::strip_terminal_sequences;
+
+        let source = "| 文件 | 改动 | 说明 |\n| --- | --- | --- |\n| main.rs | 修改 | 中文内容 |";
+        for ascii in [false, true] {
+            set_ascii_only_override(Some(ascii));
+            let theme = Theme::Dark(kiana_tui::theme::TerminalColorMode::Palette256);
+            let wide = render(theme, &format!("{source}\n\n后续文字"), 80);
+            let plain: Vec<_> = wide
+                .iter()
+                .map(|row| strip_terminal_sequences(row))
+                .collect();
+            let header = plain
+                .iter()
+                .position(|row| row.contains("文件") && row.contains("改动"))
+                .unwrap();
+            let body = plain
+                .iter()
+                .position(|row| row.contains("main.rs") && row.contains("修改"))
+                .unwrap();
+            assert!(wide.len() >= 5);
+            assert!(wide[header].contains("\x1b[1m"));
+            assert!(!plain.iter().any(|row| row.trim() == "| --- | --- | --- |"));
+            assert!(plain.iter().any(|row| row.contains("后续文字")));
+            let bar = if ascii { '|' } else { '│' };
+            let positions = |line: &str| {
+                line.char_indices()
+                    .filter_map(|(i, c)| (c == bar).then(|| visible_width(&line[..i])))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(positions(&plain[header]).len(), 4);
+            assert_eq!(positions(&plain[header]), positions(&plain[body]));
+            assert!(wide.iter().all(|row| visible_width(row) <= 80));
+
+            let narrow = render(Theme::Plain, source, 40);
+            assert!(narrow.iter().any(|row| row.contains("文件: main.rs")));
+            assert!(narrow.iter().any(|row| row.contains("说明: 中文内容")));
+            assert!(narrow.iter().all(|row| visible_width(row) <= 40));
+            let fenced = render(Theme::Plain, &format!("```\n{source}\n```"), 80);
+            assert!(fenced.join("\n").contains("| --- | --- | --- |"));
+        }
+        set_ascii_only_override(None);
+    }
+
     #[test]
     fn diff_style_preserves_every_character_and_only_adds_reverse_video() {
         let word = "\x1b[7m密码\x1b[27m";

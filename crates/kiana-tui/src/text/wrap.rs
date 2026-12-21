@@ -89,7 +89,13 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
         } else {
             for segment in chunk.graphemes(true) {
                 let segment_is_space = segment == " ";
-                if !segment_is_space && cjk_break_matches(segment) {
+                if !segment_is_space
+                    && (cjk_break_matches(segment)
+                        || segment
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| is_open_punctuation(ch) || is_close_punctuation(ch)))
+                {
                     flush(&mut current, &mut current_kind, &mut tokens);
                     let mut token = std::mem::take(&mut pending_ansi);
                     token.push_str(segment);
@@ -132,7 +138,36 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
         tokens.push(current);
     }
 
-    tokens
+    group_punctuation(tokens)
+}
+
+// Keep prohibited line-start and line-end punctuation with its neighbor.
+fn group_punctuation(tokens: Vec<String>) -> Vec<String> {
+    let mut grouped: Vec<String> = Vec::new();
+    for token in tokens {
+        let plain = strip_terminal_sequences(&token);
+        let first = plain.chars().next();
+        let previous_open = grouped.last().is_some_and(|last| {
+            strip_terminal_sequences(last)
+                .chars()
+                .last()
+                .is_some_and(is_open_punctuation)
+        });
+        if (first.is_some_and(is_close_punctuation) || previous_open) && !grouped.is_empty() {
+            grouped.last_mut().unwrap().push_str(&token);
+        } else {
+            grouped.push(token);
+        }
+    }
+    grouped
+}
+
+fn is_open_punctuation(ch: char) -> bool {
+    "（［｛〈《「『【〔〖〘〚‘“".contains(ch)
+}
+
+fn is_close_punctuation(ch: char) -> bool {
+    "。，、！？：；）》」』】〕〗〙〛］｝’”〉…".contains(ch)
 }
 
 /// `token.trim() === ""`（JS `trim` 的空白集合）。

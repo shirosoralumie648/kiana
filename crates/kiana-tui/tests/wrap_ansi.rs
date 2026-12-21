@@ -351,3 +351,28 @@ fn tracker_finds_sgr_inside_a_span_that_swallowed_following_text() {
         ]
     );
 }
+
+#[test]
+fn chinese_punctuation_stays_with_neighbor_across_ansi_wraps() {
+    use kiana_tui::text::{strip_terminal_sequences, visible_width, wrap_text_with_ansi};
+    let text = "这是中文句子、配置和常见问题（包含内容），继续结束。";
+    for width in [6, 10, 60] {
+        let styled = format!("\x1b[1m{text}\x1b[22m");
+        let lines = wrap_text_with_ansi(&styled, width);
+        assert!(lines.iter().all(|line| visible_width(line) <= width));
+        let plain: Vec<_> = lines
+            .iter()
+            .map(|line| strip_terminal_sequences(line))
+            .collect();
+        assert_eq!(plain.concat(), text);
+        for line in &plain[1..] {
+            assert!(!matches!(
+                line.chars().next(),
+                Some('、' | '，' | '。' | '）')
+            ));
+        }
+        for line in &plain[..plain.len() - 1] {
+            assert!(!line.ends_with('（'));
+        }
+    }
+}

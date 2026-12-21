@@ -109,7 +109,7 @@ impl Markdown {
             1
         };
         let minimum = num_cols * cell_floor;
-        if available_for_cells < minimum {
+        if available_for_cells < minimum || (available_width <= 40 && num_cols >= 3) {
             let mut fallback = self.render_stacked_table(token, available_width, style_context);
             if next_token_type.is_some_and(|kind| kind != "space") {
                 fallback.push(String::new());
