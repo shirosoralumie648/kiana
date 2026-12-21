@@ -1267,6 +1267,11 @@
     "vllmPriority": {
      "type": "number",
      "description": "vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog."
+    },
+    "supportsPromptCacheKey": {
+     "type": "boolean",
+     "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field.",
+     "default": true
     }
    },
    "description": "Compatibility settings for OpenAI-compatible completions APIs. Use this to override URL-based auto-detection for custom providers.",
@@ -1365,6 +1370,11 @@
       }
      ],
      "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
+    },
+    "supportsPromptCacheKey": {
+     "type": "boolean",
+     "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field.",
+     "default": true
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",
@@ -2287,6 +2297,10 @@
    "sendImageOptInHeader": {
     "type": "boolean",
     "description": "Whether requests with images send the TypeSafe-Danger-Zone-Images: true header, which TypeSafe's own API requires for its experimental image input. Defaults to true for the typesafe-system-one API unless the model is detected as OpenRouter."
+   },
+   "supportsPromptCacheKey": {
+    "type": "boolean",
+    "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field."
    }
   },
   "description": "Provider and model compatibility overrides.",
@@ -2819,6 +2833,11 @@
     "vllmPriority": {
      "type": "number",
      "description": "vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog."
+    },
+    "supportsPromptCacheKey": {
+     "type": "boolean",
+     "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field.",
+     "default": true
     }
    },
    "description": "Compatibility settings for OpenAI-compatible completions APIs. Use this to override URL-based auto-detection for custom providers.",
@@ -2917,6 +2936,11 @@
       }
      ],
      "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
+    },
+    "supportsPromptCacheKey": {
+     "type": "boolean",
+     "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field.",
+     "default": true
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",
@@ -3015,6 +3039,11 @@
       }
      ],
      "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
+    },
+    "supportsPromptCacheKey": {
+     "type": "boolean",
+     "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field.",
+     "default": true
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",
@@ -3113,6 +3142,11 @@
       }
      ],
      "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
+    },
+    "supportsPromptCacheKey": {
+     "type": "boolean",
+     "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field.",
+     "default": true
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",
@@ -3408,6 +3442,10 @@
   "supportsFastMode": {
    "type": "boolean",
    "description": "Whether the model supports fast mode."
+  },
+  "supportsPromptCacheKey": {
+   "type": "boolean",
+   "description": "Send the session ID as prompt_cache_key unless caching is disabled. Set false for gateways that reject this field."
   }
  },
  "overrideNames": [
@@ -3419,7 +3457,8 @@
   "supportsStrictMode",
   "supportsOpenAIGrammarTools",
   "sendSessionAffinityHeaders",
-  "supportsFastMode"
+  "supportsFastMode",
+  "supportsPromptCacheKey"
  ],
  "defaults": {
   "ThinkingLevelMapSchema": {},
@@ -3457,7 +3496,8 @@
    "supportsOpenAIGrammarTools": false,
    "supportsMidConvoSystemMessages": false,
    "supportsMidConvoToolAdditions": false,
-   "supportsStrictMode": false
+   "supportsStrictMode": false,
+   "supportsPromptCacheKey": true
   },
   "OpenAIResponsesCompatSchema": {
    "supportsDeveloperRole": true,
@@ -3468,7 +3508,8 @@
    "supportsToolSearch": false,
    "supportsExplicitPromptCacheMode": false,
    "supportsMidConvoEffort": false,
-   "supportsMaxOutputTokens": true
+   "supportsMaxOutputTokens": true,
+   "supportsPromptCacheKey": true
   },
   "OpenRouterRoutingSchema": {
    "allow_fallbacks": true,

@@ -346,12 +346,9 @@ pub fn format_cost(session: &AgentSession, format: OutputFormat) -> String {
 pub fn format_usage(session: &AgentSession, format: OutputFormat) -> String {
     let stats = session.get_session_stats();
     let tokens = stats.tokens;
-    let prompt_tokens = tokens.input + tokens.cache_read + tokens.cache_write;
-    let cache_hit_rate = if prompt_tokens > 0.0 {
-        format!("{:.0}%", tokens.cache_read / prompt_tokens * 100.0)
-    } else {
-        "n/a".to_string()
-    };
+    let cache_hit_rate = tokens
+        .cache_hit_rate()
+        .map_or_else(|| "n/a".to_owned(), |rate| format!("{rate:.0}%"));
     let context_percent = context_percent(stats.context_usage.as_ref());
     if format == OutputFormat::Json {
         return stringify(&json!({
@@ -365,14 +362,19 @@ pub fn format_usage(session: &AgentSession, format: OutputFormat) -> String {
         }));
     }
 
+    let hit = if cache_hit_rate == "n/a" {
+        "暂无数据"
+    } else {
+        &cache_hit_rate
+    };
     format!(
-        "Input: {}\nOutput: {}\nCache read: {}\nCache write: {}\nTotal: {}\nCache hit rate: {cache_hit_rate}\nContext: {}",
+        "会话用量   ·   缓存命中 {hit}\n未缓存输入 {}   ·   输出 {}\n缓存读取 {}   ·   缓存写入 {}\n合计 {} token   ·   上下文占用 {}",
         format_js_number(tokens.input),
         format_js_number(tokens.output),
         format_js_number(tokens.cache_read),
         format_js_number(tokens.cache_write),
         format_js_number(tokens.total),
-        display_percent(context_percent),
+        context_percent.map_or_else(|| "未知".to_string(), |p| format!("{p:.1}%")),
     )
 }
 

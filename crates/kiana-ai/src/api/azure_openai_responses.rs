@@ -77,7 +77,7 @@ use crate::api::azure_openai_config::{
 };
 use crate::api::constrained_sampling::create_grammar_tool_input_properties;
 use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
-use crate::api::openai_prompt_cache::clamp_openai_prompt_cache_key;
+use crate::api::openai_prompt_cache::provider_cache_key;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::api::openai_responses_shared::default_http_client;
 use crate::api::openai_responses_shared::{
@@ -324,7 +324,7 @@ fn done_reason(stop_reason: StopReason) -> DoneReason {
 /// 关键契约：
 ///
 /// - `model` 写 deployment 名而不是 `model.id`；`stream` 恒为 true；`store` 恒为 false；
-/// - `prompt_cache_key` 只由 `session_id` 决定且总是经过 clamp（与 openai-responses
+/// - `prompt_cache_key` 由兼容开关和 `session_id` 决定且总是经过 clamp（与 openai-responses
 ///   不同，不看 `cacheRetention`）；`Some("")` 仍会写成空串，只有 `None` 才省略字段；
 /// - `max_output_tokens` 仅在 `max_tokens` 非 0 时出现，且不小于 16；
 /// - `supportsStrictMode` 缺省为 **true**（`openai-responses` 适配器缺省 false）；
@@ -384,7 +384,7 @@ fn build_params(
     params.insert("input".into(), Value::Array(messages));
     params.insert("stream".into(), Value::Bool(true));
     // sessionId 为 `None` 时不写；`Some("")` 会按 clamp 契约写入空串。
-    if let Some(key) = clamp_openai_prompt_cache_key(options.base.session_id.as_deref()) {
+    if let Some(key) = provider_cache_key(model, options.base.session_id.as_deref()) {
         params.insert("prompt_cache_key".into(), Value::String(key));
     }
     params.insert("store".into(), Value::Bool(false));

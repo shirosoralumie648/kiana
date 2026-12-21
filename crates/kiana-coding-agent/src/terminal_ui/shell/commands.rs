@@ -28,7 +28,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("tools", "展开或折叠工具输出  ·  Ctrl+O"),
     ("context", "估算下次请求的上下文占用"),
     ("runtime", "检查渠道、模型和遥测"),
-    ("usage", "查看用量"),
+    ("usage", "查看本会话用量和缓存命中率"),
     ("cost", "查看本次会话费用"),
     ("todos", "查看计划步骤"),
     ("tasks", "检查后台任务"),

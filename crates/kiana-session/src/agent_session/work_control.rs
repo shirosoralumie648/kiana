@@ -122,15 +122,30 @@ impl Core {
         let before = context.messages.len();
         self.attach_active_work_context(context, scoped.work_id, scoped.work_uid.as_deref())
             .await;
+        let mut extras = context.messages.split_off(before);
+        let home = if self.on_pm_home()
+            && !self.desk_view().is_some_and(|view| view.topic.is_some())
+            && let Some(AgentMessage::Standard(Message::User(user))) = extras.last()
+            && let UserContent::Text(snapshot) = &user.content
+            && snapshot.starts_with("<pm-home ")
+        {
+            let text = snapshot.clone();
+            extras.pop();
+            Some(text)
+        } else {
+            None
+        };
+        self.append_request_notes(context, scoped, home);
+        let split = context.messages.len();
+        context.messages.extend(extras);
         if self.on_pm_home() {
             self.attach_personal_recall(context, model);
-            // A provider interprets a trailing user-role attachment as a new
-            // instruction, even after a successful tool result. Keep the
-            // current question and its entire tool exchange together at the end.
-            let added = context.messages.len() - before;
+            // Other recall, personal topics and revocable account details
+            // remain ephemeral and are never recorded as durable inbox notes.
+            let added = context.messages.len() - split;
             if added != 0
                 && self.in_personal_workspace()
-                && let Some(input) = context.messages[..before]
+                && let Some(input) = context.messages[..split]
                     .iter()
                     .rposition(|m| matches!(m, AgentMessage::Standard(Message::User(_))))
             {

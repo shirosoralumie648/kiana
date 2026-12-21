@@ -78,7 +78,7 @@ use crate::api::constrained_sampling::create_grammar_tool_input_properties;
 use crate::api::fast_mode::model_supports_fast_mode;
 use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copilot_vision_input};
 use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
-use crate::api::openai_prompt_cache::clamp_openai_prompt_cache_key;
+use crate::api::openai_prompt_cache::provider_cache_key;
 use crate::api::openai_responses_shared::{
     ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, HeaderTable,
     OpenAIResponsesStreamOptions, RequestFailure, convert_responses_messages,
@@ -518,10 +518,10 @@ fn build_params(
     params.insert("model".into(), Value::String(model.id.clone()));
     params.insert("input".into(), Value::Array(messages));
     params.insert("stream".into(), Value::Bool(true));
-    // `prompt_cache_key` 只受 cacheRetention 控制（ChatGPT 登录态仍会发送）；session id
+    // `prompt_cache_key` 遵循上游兼容开关和 cacheRetention。session id
     // 超过 64 码点会被截断，`None` 时字段不出现，空串则原样保留。
     if cache_retention != CacheRetention::None
-        && let Some(key) = clamp_openai_prompt_cache_key(options.base.session_id.as_deref())
+        && let Some(key) = provider_cache_key(model, options.base.session_id.as_deref())
     {
         params.insert("prompt_cache_key".into(), Value::String(key));
     }

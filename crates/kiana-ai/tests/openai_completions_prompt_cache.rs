@@ -132,7 +132,7 @@ async fn prompt_cache_and_session_affinity_behavior() {
     assert!(captured.payload.get("prompt_cache_key").is_none());
     assert!(captured.payload.get("prompt_cache_retention").is_none());
 
-    // 非 OpenAI baseUrl 且不支持 long retention → 都不出现。
+    // 第三方代理也使用缓存键，即使不支持长缓存。
     let proxy = create_model(json!({
         "baseUrl": "https://proxy.example.com/v1",
         "compat": { "supportsLongCacheRetention": false },
@@ -147,7 +147,7 @@ async fn prompt_cache_and_session_affinity_behavior() {
         ),
     )
     .await;
-    assert!(captured.payload.get("prompt_cache_key").is_none());
+    assert_eq!(captured.payload["prompt_cache_key"], json!("session-proxy"));
     assert!(captured.payload.get("prompt_cache_retention").is_none());
 
     // KIANA_CACHE_RETENTION=long。
@@ -259,7 +259,7 @@ async fn prompt_cache_and_session_affinity_behavior() {
     )
     .await;
     assert!(captured.payload.get("session_id").is_none());
-    assert!(captured.payload.get("prompt_cache_key").is_none());
+    assert_eq!(captured.payload["prompt_cache_key"], json!("session-proxy"));
     assert_eq!(
         captured.mock.last_header("x-session-id").as_deref(),
         Some("session-proxy")
@@ -276,7 +276,10 @@ async fn prompt_cache_and_session_affinity_behavior() {
     )
     .await;
     assert!(captured.payload.get("session_id").is_none());
-    assert!(captured.payload.get("prompt_cache_key").is_none());
+    assert_eq!(
+        captured.payload["prompt_cache_key"],
+        json!("session-openrouter")
+    );
     assert_eq!(
         captured.mock.last_header("x-session-id").as_deref(),
         Some("session-openrouter")
@@ -297,7 +300,10 @@ async fn prompt_cache_and_session_affinity_behavior() {
     )
     .await;
     assert!(captured.payload.get("session_id").is_none());
-    assert!(captured.payload.get("prompt_cache_key").is_none());
+    assert_eq!(
+        captured.payload["prompt_cache_key"],
+        json!("session-openrouter")
+    );
     assert!(captured.mock.last_header("x-session-id").is_none());
 
     // cacheRetention none → 不发 session-affinity。
@@ -359,5 +365,19 @@ async fn prompt_cache_and_session_affinity_behavior() {
         &mock_http::text_context("hi"),
         &kiana_ai::api::openai_completions::get_compat(&model),
         None,
+    );
+}
+
+#[tokio::test]
+async fn opt_out_of_prompt_cache_key_without_disabling_affinity() {
+    let model = create_model(json!({
+        "baseUrl": "https://proxy.example.com/v1",
+        "compat": { "supportsPromptCacheKey": false, "sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openrouter" },
+    }));
+    let captured = capture(&model, with(base("test-key"), Some("no-field"), None, None)).await;
+    assert!(captured.payload.get("prompt_cache_key").is_none());
+    assert_eq!(
+        captured.mock.last_header("x-session-id").as_deref(),
+        Some("no-field")
     );
 }

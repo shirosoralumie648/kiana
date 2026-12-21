@@ -74,7 +74,7 @@ use crate::api::constrained_sampling::{
 };
 use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copilot_vision_input};
 use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
-use crate::api::openai_prompt_cache::clamp_openai_prompt_cache_key;
+use crate::api::openai_prompt_cache::provider_cache_key;
 use crate::api::openai_responses_shared::{
     RequestFailure, ensure_response_body, format_thrown_error_with_value, js_stringify,
     json_from_object, json_object, openai_client_api_key, openai_stream_route,
@@ -1179,13 +1179,9 @@ fn build_params(
     params.insert("messages".into(), Value::Array(messages));
     params.insert("stream".into(), Value::Bool(true));
 
-    // prompt cache 的两条独立条件：OpenAI 官方域名（任意缓存保留级别），
-    // 或长缓存且 provider 支持（`supports_long_cache_retention`）。key 由 session_id 派生并夹取长度。
-    let prompt_cache_enabled = (model.base_url.contains("api.openai.com")
-        && cache_retention != CacheRetention::None)
-        || (cache_retention == CacheRetention::Long && compat.supports_long_cache_retention);
-    if prompt_cache_enabled
-        && let Some(key) = clamp_openai_prompt_cache_key(options.base.session_id.as_deref())
+    // Session affinity is useful on routers regardless of long TTL support.
+    if cache_retention != CacheRetention::None
+        && let Some(key) = provider_cache_key(model, options.base.session_id.as_deref())
     {
         params.insert("prompt_cache_key".into(), Value::String(key));
     }

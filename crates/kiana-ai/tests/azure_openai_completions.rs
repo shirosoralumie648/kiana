@@ -222,7 +222,7 @@ async fn sends_the_system_prompt_under_the_system_role_and_keeps_mid_conversatio
 }
 
 #[tokio::test]
-async fn omits_prompt_cache_parameters_even_when_long_retention_is_requested() {
+async fn sends_session_key_even_when_long_retention_is_unavailable() {
     let (_, mock) = capture_full(
         &deepseek_model(),
         &context(),
@@ -235,7 +235,7 @@ async fn omits_prompt_cache_parameters_even_when_long_retention_is_requested() {
     )
     .await;
     let body = mock.last_body();
-    assert!(body.get("prompt_cache_key").is_none());
+    assert_eq!(body["prompt_cache_key"], "session-1");
     assert!(body.get("prompt_cache_retention").is_none());
 }
 

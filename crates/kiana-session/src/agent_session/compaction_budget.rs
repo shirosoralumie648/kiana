@@ -165,6 +165,7 @@ impl Core {
     /// Reuse loader discovery so disabled files, project trust and escaping
     /// are identical on cold start and after each successful compaction.
     pub(super) fn refresh_after_compaction(&self) {
+        *lock(&self.request_notes) = Default::default();
         if let Some(loader) = self.resource_loader_id.and_then(lookup_loader) {
             loader.refresh_project_instructions();
             if !self.refresh_memory_after_compaction()

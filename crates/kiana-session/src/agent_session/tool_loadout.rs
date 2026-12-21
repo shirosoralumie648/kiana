@@ -575,14 +575,7 @@ impl Core {
 
     fn update_planning_section(&self, options: &mut NormalizedBuildSystemPromptOptions) {
         let settings = self.settings_manager.get_planning_settings();
-        plan_prompt::update_section(options, &settings, &lock(&self.plan_state));
-    }
-
-    pub(super) fn refresh_base_planning_section(&self, state: &SessionPlanState) {
-        let settings = self.settings_manager.get_planning_settings();
-        if let Some(options) = lock(&self.base_system_prompt_options).as_mut() {
-            plan_prompt::update_section(options, &settings, state);
-        }
+        plan_prompt::update_section(options, &settings);
     }
 }
 

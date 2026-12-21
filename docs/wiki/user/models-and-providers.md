@@ -551,6 +551,14 @@ kiana --model anthropic/claude-sonnet-4-6 \
 }
 ```
 
+对于使用 `openai-completions` 或 `openai-responses` 的兼容网关，可在已有渠道配置中设置以下 provider 字段。只有网关拒绝或不支持 `prompt_cache_key` 时才需要关闭。省略该开关默认允许发送，具体是否缓存仍由上游决定。
+
+```json
+{ "compat": { "supportsPromptCacheKey": false } }
+```
+
+例如，将它放在上面 `my-gateway` 的 `api` 同级，保存后执行 `/model refresh my-gateway`。此开关只控制请求中的缓存键。缓存时长（TTL）单独配置。`KIANA_CACHE_RETENTION=long` 请求较长保留时间，但适配器和渠道还须支持相应的 retention 参数（`compat.supportsLongCacheRetention` 控制相关兼容行为），实际 TTL 和缓存行为由渠道决定。没有显式覆盖且不设置该环境变量时使用默认的短保留策略。不同渠道可能不提供缓存用量，详见[交互模式中的缓存观察](interactive-mode.md#请求前缀与缓存观察)。
+
 字段（camelCase）：
 
 | provider 字段 | 类型 | 说明 |

@@ -1255,7 +1255,9 @@ fn build_request_body(
         "include".into(),
         Value::Array(vec![Value::String("reasoning.encrypted_content".into())]),
     );
-    if let Some(cache_session_id) = cache_session_id {
+    if super::openai_prompt_cache::accepts_cache_key(model)
+        && let Some(cache_session_id) = cache_session_id
+    {
         body.insert(
             "prompt_cache_key".into(),
             Value::String(cache_session_id.to_string()),

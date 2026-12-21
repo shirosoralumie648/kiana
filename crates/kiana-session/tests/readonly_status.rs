@@ -271,7 +271,9 @@ async fn usage_zero_hit_rate() {
         model.context_window = Some(0);
         harness.agent.set_model(model);
         assert!(json_output(session, "/usage --json")["contextPercent"].is_null());
-        assert!(command(session, "/usage").contains("Context: unknown"));
+        let usage = command(session, "/usage");
+        assert!(usage.contains("上下文占用 未知"));
+        assert!(usage.contains("缓存命中 暂无数据"));
         let context = execute_headless(session, "/context --json")
             .await
             .unwrap()

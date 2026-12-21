@@ -9,7 +9,7 @@ use common::{
 };
 use indexmap::IndexMap;
 use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
-use kiana_ai::types::SystemMessage;
+use kiana_ai::types::{Message, SystemMessage, UserContent};
 use kiana_ai::utils::{text::get_system_message_text, transcript::get_current_system_message};
 use kiana_ext_api::system_prompt::BuildSystemPromptOptions;
 use kiana_resources::system_prompt::build_system_prompt_sections;
@@ -36,13 +36,31 @@ fn plan(active: bool) -> SessionPlanState {
 }
 
 async fn next_system_message(harness: &Harness) -> SystemMessage {
+    next_plan_request(harness).await.0
+}
+
+async fn next_plan_request(harness: &Harness) -> (SystemMessage, String) {
     let captured = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&captured);
     harness.set_responses(vec![FauxResponseStep::message_factory(move |input| {
         let sink = Arc::clone(&sink);
-        let system = get_current_system_message(&input.context.as_context().messages);
+        let context = input.context.as_context();
+        let system = get_current_system_message(&context.messages);
+        let reminder = context
+            .messages
+            .iter()
+            .find_map(|message| {
+                if let Message::User(user) = message
+                    && let UserContent::Text(text) = &user.content
+                    && text.starts_with("<plan-state ")
+                {
+                    return Some(text.clone());
+                }
+                None
+            })
+            .unwrap_or_default();
         async move {
-            *sink.lock().unwrap() = system;
+            *sink.lock().unwrap() = system.map(|s| (s, reminder));
             faux_assistant_message("Done", Default::default())
         }
     })]);
@@ -63,7 +81,7 @@ fn planning_text(message: &SystemMessage) -> Option<&str> {
 }
 
 #[tokio::test]
-async fn system_prompt_includes_plan_section_by_policy() {
+async fn system_guidance_is_static_and_reminders_follow_policy() {
     run(async {
         for (mode, active, inject, completed, max_steps, show_rules, show_steps) in [
             ("approval", true, "auto", false, 20, true, true),
@@ -82,16 +100,17 @@ async fn system_prompt_includes_plan_section_by_policy() {
                 ..Default::default()
             }).await;
             harness.session.set_plan_state(plan(active));
-            let message = next_system_message(&harness).await;
+            let (message,reminder) = next_plan_request(&harness).await;
             let section = planning_text(&message).unwrap();
+            assert!(!section.contains("plan mode.") && !section.contains("Current plan steps"));
             assert!(section.starts_with("<planning>\n"));
             assert!(section.ends_with("\n</planning>"));
-            assert_eq!(section.contains("You are in plan mode."), show_rules);
-            assert_eq!(section.contains("Call `ExitPlanMode`"), show_rules);
-            assert_eq!(section.contains("Current plan steps"), show_steps);
-            assert_eq!(section.contains("[x] Gather test fixtures"), show_steps && completed);
-            assert_eq!(section.contains("[~] Replace test fixtures"), show_steps);
-            assert_eq!(section.contains("[ ] Verify test fixtures"), show_steps && max_steps > 2);
+            assert_eq!(reminder.contains("You are in plan mode."), show_rules);
+            assert_eq!(reminder.contains("Call `ExitPlanMode`"), show_rules);
+            assert_eq!(reminder.contains("Current plan steps"), show_steps);
+            assert_eq!(reminder.contains("[x] Gather test fixtures"), show_steps && completed);
+            assert_eq!(reminder.contains("[~] Replace test fixtures"), show_steps);
+            assert_eq!(reminder.contains("[ ] Verify test fixtures"), show_steps && max_steps > 2);
             assert_eq!(section.lines().filter(|line| line.starts_with("## ")).collect::<Vec<_>>(), ["## update_plan"]);
             assert!(section.contains("Use `update_plan`"));
             assert!(section.contains("Preserve completed steps"));

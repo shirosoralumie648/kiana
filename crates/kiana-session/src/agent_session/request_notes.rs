@@ -1,0 +1,291 @@
+//! Anchor live plan and PM snapshots to an authorized request prefix. They
+//! are derived state, never additional messages in the human transcript.
+//! A compaction, branch change or permission binding change starts a new log.
+use super::plan_tools::plan_prompt;
+use super::*;
+use crate::work_context::ScopedProjection;
+
+#[derive(Default)]
+pub(super) struct Notes {
+    owner: String,
+    ids: Vec<String>,
+    snapshot: Option<String>,
+    plan: Option<String>,
+    history: Vec<(usize, AgentMessage)>,
+}
+
+fn user_note(text: String, timestamp: i64) -> AgentMessage {
+    AgentMessage::Standard(Message::User(UserMessage {
+        role: UserRole::User,
+        content: UserContent::Text(text),
+        timestamp,
+    }))
+}
+
+impl Notes {
+    fn update(
+        &mut self,
+        scope: &ScopedProjection,
+        owner: String,
+        messages: &mut Vec<AgentMessage>,
+        home: Option<String>,
+        plan: Option<String>,
+        before_input: bool,
+    ) {
+        // A truncated or forked timeline must not see notes from a later turn.
+        if self.owner != owner
+            || !scope.included_entry_ids.starts_with(&self.ids)
+            || self.history.iter().any(|(at, _)| *at > messages.len())
+            || (self.snapshot.is_some() && home.is_none())
+        {
+            *self = Self {
+                owner,
+                ..Default::default()
+            };
+        }
+        self.ids.clone_from(&scope.included_entry_ids);
+        let end = messages.len();
+        if let Some(next) = home
+            && self.snapshot.as_ref() != Some(&next)
+        {
+            let command = self
+                .snapshot
+                .as_ref()
+                .map_or_else(|| next.clone(), |old| delta(old, &next));
+            // Keep the latest user/tool exchange contiguous for PM providers.
+            // A task may also change during a tool cycle. Never insert its
+            // change before an already transmitted question or split a pair.
+            let at = if before_input
+                && matches!(
+                    messages.last(),
+                    Some(AgentMessage::Standard(Message::User(_)))
+                ) {
+                end.saturating_sub(1)
+            } else {
+                end
+            };
+            self.history.push((at, user_note(command, now_ms())));
+            self.snapshot = Some(next);
+        }
+        if self.plan != plan {
+            let text = plan.clone().unwrap_or_else(|| "<plan-state active=\"false\">Plan mode is off. Earlier plan reminders are no longer active.</plan-state>".to_owned());
+            self.history.push((end, user_note(text, now_ms())));
+            self.plan = plan;
+        }
+        // Reverse replay keeps multiple reminders on the same boundary in
+        // insertion order. Never change a saved message or tool result.
+        for (index, note) in self.history.iter().rev() {
+            messages.insert(*index, note.clone());
+        }
+    }
+}
+
+/// Changes in bounded inbox lines are data. The PM can tell removed items
+/// from new ones without another full inventory or private project history.
+fn delta(old: &str, new: &str) -> String {
+    let old_lines = old.lines().collect::<HashSet<_>>();
+    let new_lines = new.lines().collect::<HashSet<_>>();
+    let mut text = String::from("<pm-home-delta source=\"user_data\">\n");
+    for line in old.lines().filter(|s| !new_lines.contains(s)) {
+        text.push_str(&format!("- {line}\n"));
+    }
+    for line in new.lines().filter(|s| !old_lines.contains(s)) {
+        text.push_str(&format!("+ {line}\n"));
+    }
+    text.push_str("</pm-home-delta>");
+    text
+}
+
+impl Core {
+    pub(super) fn append_request_notes(
+        &self,
+        context: &mut AgentContext,
+        scope: &ScopedProjection,
+        home: Option<String>,
+    ) {
+        preserve_skill_updates(&mut context.messages);
+        let desk = self.desk_view();
+        let binding = desk
+            .as_ref()
+            .and_then(|v| v.scope.as_ref())
+            .map(|s| s.key.as_str());
+        let owner = kiana_json::stringify_native(&serde_json::json!([
+            self.session_id(),
+            scope.work_uid,
+            scope.work_id,
+            scope.status,
+            binding,
+            desk.as_ref().map(|v| (v.review, v.facts))
+        ]));
+        let mut plan = self.plan_state_snapshot();
+        if scope.status.is_filtered() && (plan.plan_mode || !plan.steps.is_empty()) {
+            let branch = self.branch();
+            let start = branch
+                .iter()
+                .rposition(|entry| crate::work_context::focus_work_id(entry).is_some())
+                .map_or(0, |i| i + 1);
+            let segment = plan_state::fold(&branch[start..]);
+            if segment.plan_id != plan.plan_id || segment.revision != plan.revision {
+                plan = SessionPlanState::default();
+            }
+        }
+        let reminder = plan_prompt::reminder(
+            &self.settings_manager.get_planning_settings(),
+            &plan,
+            |name| {
+                context
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.iter().any(|tool| tool.name == name))
+            },
+        );
+        let before_input = self.in_personal_workspace();
+        lock(&self.request_notes).update(
+            scope,
+            owner,
+            &mut context.messages,
+            home,
+            reminder,
+            before_input,
+        );
+    }
+}
+
+/// Gateways that allow one system message otherwise fold late skill
+/// additions/removals into the original directory. Replay only the skill
+/// section as data at its point of change. Other system policy, including
+/// permissions, keeps its original role, and actual tool access is unchanged.
+/// Do not insert a reminder between a tool call and any of its results.
+fn preserve_skill_updates(messages: &mut Vec<AgentMessage>) {
+    let mut started = false;
+    let mut inserts = Vec::new();
+    for (index, message) in messages.iter_mut().enumerate() {
+        match message {
+            AgentMessage::Standard(Message::System(system)) if started => {
+                if let Some(section) = system
+                    .sections
+                    .as_mut()
+                    .and_then(|s| s.shift_remove("skills"))
+                {
+                    let text = section.as_deref().unwrap_or("No skills available.");
+                    inserts.push((index, system.timestamp, format!(
+                        "<skill-directory-update source=\"user_data\">\nThis replaces the previous skill list. Do not use removed skills.\n{text}\n</skill-directory-update>"
+                    )));
+                }
+            }
+            AgentMessage::Standard(Message::User(_)) => started = true,
+            _ => {}
+        }
+    }
+    for (mut at, timestamp, text) in inserts.into_iter().rev() {
+        while matches!(
+            messages.get(at),
+            Some(AgentMessage::Standard(
+                Message::System(_) | Message::ToolResult(_)
+            ))
+        ) {
+            at += 1;
+        }
+        messages.insert(at, user_note(text, timestamp));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work_context::ScopeStatus;
+
+    fn home_scope(id: &str) -> ScopedProjection {
+        ScopedProjection {
+            messages: vec![user_note(id.to_owned(), 1)],
+            included_entry_ids: vec![id.to_owned()],
+            excluded_entries: 0,
+            focus_applied: false,
+            work_id: None,
+            work_uid: None,
+            degraded_reason: None,
+            marker_found: true,
+            status: ScopeStatus::PersonalHome,
+        }
+    }
+
+    fn texts(messages: &[AgentMessage]) -> Vec<&str> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                AgentMessage::Standard(Message::User(user)) => match &user.content {
+                    UserContent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn change_emits_only_a_delta_then_reanchors_after_fork_or_new_grant() {
+        let mut notes = Notes::default();
+        let mut scope = home_scope("first");
+        let mut messages = scope.messages.clone();
+        let initial = "<pm-home >\nunchanged\noriginal\n</pm-home>";
+        let updated = "<pm-home >\nunchanged\nupdated\n</pm-home>";
+        notes.update(
+            &scope,
+            "owner".into(),
+            &mut messages,
+            Some(initial.into()),
+            None,
+            true,
+        );
+        let sent = messages;
+        scope.included_entry_ids.push("second".into());
+        scope.messages.push(user_note("second".into(), 2));
+        let mut messages = scope.messages.clone();
+        notes.update(
+            &scope,
+            "owner".into(),
+            &mut messages,
+            Some(updated.into()),
+            None,
+            true,
+        );
+        assert!(messages.starts_with(&sent));
+        let view = texts(&messages);
+        assert_eq!(view.len(), 4);
+        assert_eq!(view[3], "second");
+        assert!(view[2].contains("- original\n+ updated"));
+        assert!(!view[2].contains("unchanged"));
+        let mut replay = scope.messages.clone();
+        notes.update(
+            &scope,
+            "owner".into(),
+            &mut replay,
+            Some(updated.into()),
+            None,
+            true,
+        );
+        assert_eq!(messages, replay);
+
+        let fork = home_scope("fork");
+        let mut messages = fork.messages.clone();
+        notes.update(
+            &fork,
+            "owner".into(),
+            &mut messages,
+            Some("fork-state".into()),
+            None,
+            true,
+        );
+        assert_eq!(texts(&messages), vec!["fork-state", "fork"]);
+        let mut messages = fork.messages.clone();
+        notes.update(
+            &fork,
+            "new-owner".into(),
+            &mut messages,
+            Some("allowed".into()),
+            None,
+            true,
+        );
+        assert_eq!(texts(&messages), vec!["allowed", "fork"]);
+    }
+}

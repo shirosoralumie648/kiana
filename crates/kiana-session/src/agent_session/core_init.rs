@@ -550,6 +550,7 @@ impl Core {
             touched_paths: Mutex::new(HashSet::new()),
             plan_state: Mutex::new(plan_state),
             artifact_store: Mutex::new(None),
+            request_notes: Mutex::default(),
             compaction_gate: Mutex::new(CompactionGate::default()),
             pending_recovery_attachment: Mutex::new(None),
             pending_hook_contexts: Mutex::new(Vec::new()),

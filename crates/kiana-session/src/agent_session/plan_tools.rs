@@ -548,7 +548,6 @@ impl Core {
             tool_error(format!("Failed to persist plan state: {error}"))
         })?;
         observe_entry(current, PLAN_STATE_ENTRY, Some(&data));
-        self.refresh_base_planning_section(current);
         Ok(entry)
     }
 }

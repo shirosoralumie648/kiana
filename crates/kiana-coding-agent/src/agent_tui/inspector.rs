@@ -79,6 +79,15 @@ impl Ui {
             format!("全局配置   {}", display_path(&global)),
             format!("项目配置   {}", display_path(&project)),
             format!("会话编号   {}", stats.session_id),
+            stats.tokens.cache_hit_rate().map_or_else(
+                || "缓存命中   暂无数据".to_owned(),
+                |rate| {
+                    format!(
+                        "缓存命中 {rate:.0}%   ·   本会话累计读取 {:.0} token",
+                        stats.tokens.cache_read
+                    )
+                },
+            ),
         ];
         if let Some(path) = stats.session_file {
             lines.push(format!("会话文件   {}", display_path(Path::new(&path))));
@@ -103,11 +112,15 @@ impl Ui {
             || "窗口大小未知".into(),
             |n| format!("{n} tokens   ·   {:.1}%", report.utilization * 100.0),
         );
+        let last =
+            kiana_session_core::virtual_models::find_latest_response(&self.session.messages())
+                .map(|message| format!("{} token", message.usage.cache_read))
+                .unwrap_or_else(|| "暂无数据".to_owned());
         let history = kiana_session::context_command::tool_history(&report)
             .map(|line| format!("\n{line}"))
             .unwrap_or_default();
         Ok(format!(
-            "下次请求估算   ·   {} / {window}\n消息 {}   ·   系统提示 {}   ·   本轮上下文 {}   ·   工具定义 {}{history}\n底栏显示当前会话的占用估算。用 /context all 查看请求分段和指令来源。",
+            "下次请求估算   ·   {} / {window}\n消息 {}   ·   系统提示 {}   ·   本轮上下文 {}   ·   工具定义 {}{history}\n最近一次请求缓存命中 {last}\n底栏显示当前会话的占用估算。用 /context all 查看请求分段和指令来源。",
             report.total_tokens,
             report.segment_tokens,
             report.prompt_tokens,

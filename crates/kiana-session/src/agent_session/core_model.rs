@@ -4,6 +4,15 @@
 use super::*;
 use kiana_config::settings::effective_default_thinking_level;
 
+impl SessionStatsTokens {
+    /// Input in Kiana excludes cached reads and cache writes. Include all
+    /// three in the denominator and never count output tokens as a prompt.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let prompt = self.input + self.cache_read + self.cache_write;
+        (prompt > 0.0).then(|| 100.0 * self.cache_read / prompt)
+    }
+}
+
 impl Core {
     pub(super) fn install_structured_output_finish_turn(self: &Arc<Self>) {
         if self.structured_output_schema.is_none() {

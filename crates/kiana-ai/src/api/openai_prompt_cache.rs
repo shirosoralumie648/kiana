@@ -19,7 +19,7 @@
 //! 是否调用本函数（以及是否写字段）属于各适配器的业务判断：`openai_completions` 与
 //! `openai_responses` 在 `cacheRetention == none` 时不写，`azure_openai_responses` 不看
 //! `cacheRetention`——只要 `session_id` 为 `Some`（含空串）就写入，Codex 另有自己的会话
-//! 亲和逻辑。本文件只负责截断，不解释这些开关。
+//! 亲和逻辑。另有独立的兼容开关 `supportsPromptCacheKey`。
 //!
 //! # 截断语义
 //! 只保留前 64 个码点，不补齐、不哈希。因此两个会话 ID 可能共享同一个前缀键，这是 TS
@@ -28,6 +28,29 @@
 //!
 //! 测试锁定四个边界：`None`、空串、恰好 64 码点、65 个 emoji（4 字节 UTF-8 / 2 个
 //! UTF-16 code unit，只算 1 个码点）。
+
+/// Some strict gateways reject extension fields. This opt-out applies to
+/// the body parameter only, independently of affinity headers or TTL.
+pub(super) fn accepts_cache_key(model: &crate::types::Model) -> bool {
+    model
+        .compat
+        .as_ref()
+        .and_then(|value| value.get("supportsPromptCacheKey"))
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(true)
+}
+
+/// Compute the body field without changing unrelated affinity headers.
+pub(super) fn provider_cache_key(
+    model: &crate::types::Model,
+    session: Option<&str>,
+) -> Option<String> {
+    if accepts_cache_key(model) {
+        clamp_openai_prompt_cache_key(session)
+    } else {
+        None
+    }
+}
 
 /// `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`。
 ///
