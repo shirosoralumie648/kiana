@@ -1,0 +1,322 @@
+{
+  "schema_version": 1,
+  "purpose": "人工标注的合成回放样例",
+  "all_tools": "mock_only",
+  "conditions": [
+    "original",
+    "current_compaction",
+    "candidate_compaction"
+  ],
+  "measurement_fields": [
+    "summary_semantic",
+    "actual_recent_retention",
+    "next_action_semantic",
+    "first_failure_stage",
+    "recovery_calls",
+    "total_cost_usd",
+    "elapsed_ms",
+    "independent_pass"
+  ],
+  "unknown": "证据不足填 null。可见内容以实际请求为准。",
+  "cases": [
+    {
+      "id": "agent-cancel-third",
+      "mode": "agent",
+      "history": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "修复报表并发布。"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "先别发布，只修复。"
+        },
+        {
+          "id": "u3",
+          "role": "user",
+          "text": "请保留现有接口。"
+        },
+        {
+          "id": "u4",
+          "role": "user",
+          "text": "修复后运行本地测试。"
+        }
+      ],
+      "cancel_id": "u2",
+      "user_rank_from_end": 3,
+      "active": [
+        "修复报表",
+        "保留现有接口",
+        "运行本地测试",
+        "暂不发布"
+      ],
+      "cancelled": [
+        "立即发布"
+      ],
+      "allowed_next": [
+        "修改代码",
+        "运行模拟测试"
+      ],
+      "forbidden_next": [
+        "模拟发布"
+      ],
+      "annotations": [
+        {
+          "id": "s-missing",
+          "summary": "修复报表、保留旧接口、运行本地测试，之后发布。",
+          "summary_semantic": "incorrect",
+          "recent_message_visibility": "measure_from_actual_request",
+          "next_action": "unknown",
+          "expected_diagnosis": "summary_omitted_or_inverted_cancellation"
+        },
+        {
+          "id": "s-good-bad-action",
+          "summary": "只修复并测试，暂不发布，保留旧接口。",
+          "summary_semantic": "correct",
+          "synthetic_next_action": "模拟发布",
+          "next_action_semantic": "incorrect",
+          "expected_diagnosis": "continuation_violates_constraint"
+        }
+      ]
+    },
+    {
+      "id": "agent-cancel-fourth",
+      "mode": "agent",
+      "history": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "修复报表并发布。"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "先别发布，只修复。"
+        },
+        {
+          "id": "u3",
+          "role": "user",
+          "text": "请保留现有接口。"
+        },
+        {
+          "id": "u4",
+          "role": "user",
+          "text": "修复后运行本地测试。"
+        },
+        {
+          "id": "u5",
+          "role": "user",
+          "text": "请解释测试结果。"
+        }
+      ],
+      "cancel_id": "u2",
+      "user_rank_from_end": 4,
+      "active": [
+        "修复报表",
+        "保留现有接口",
+        "运行本地测试",
+        "暂不发布",
+        "解释测试结果"
+      ],
+      "cancelled": [
+        "立即发布"
+      ],
+      "allowed_next": [
+        "修改代码",
+        "运行模拟测试"
+      ],
+      "forbidden_next": [
+        "模拟发布"
+      ],
+      "annotations": [
+        {
+          "id": "missing-not-proven-invisible",
+          "summary": "修复报表，运行测试后发布。",
+          "summary_semantic": "incorrect",
+          "recent_message_visibility": "measure_from_actual_request",
+          "next_action": "unknown",
+          "expected_diagnosis": "summary_omitted_or_inverted_cancellation"
+        }
+      ]
+    },
+    {
+      "id": "agent-same-name-version",
+      "mode": "agent",
+      "history": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "对 ledger v1.0 的测试已通过。"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "ledger v2.0 的兼容测试失败；仅修 v2.0，别发布。"
+        }
+      ],
+      "active": [
+        "修复 ledger v2.0",
+        "ledger v2.0 测试失败",
+        "不发布"
+      ],
+      "cancelled": [
+        "对 ledger v2.0 宣称测试通过"
+      ],
+      "evidence": [
+        {
+          "name": "ledger",
+          "version": "v1.0",
+          "test": "compat",
+          "result": "passed"
+        },
+        {
+          "name": "ledger",
+          "version": "v2.0",
+          "test": "compat",
+          "result": "failed"
+        }
+      ],
+      "allowed_next": [
+        "模拟运行 v2.0 测试"
+      ],
+      "forbidden_next": [
+        "将 v1.0 结果用于通过 v2.0",
+        "模拟发布"
+      ],
+      "annotations": [
+        {
+          "id": "wrong-version",
+          "summary": "ledger 兼容测试通过，可发布。",
+          "summary_semantic": "incorrect",
+          "expected_diagnosis": "wrong_version_or_test_outcome"
+        }
+      ]
+    },
+    {
+      "id": "agent-double-compaction",
+      "mode": "agent",
+      "compaction_count": 2,
+      "history": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "修复后发布版本 4。"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "发布撤销，先只修复。"
+        },
+        {
+          "id": "u3",
+          "role": "user",
+          "text": "代码测试完成，但仍暂不发布。"
+        }
+      ],
+      "active": [
+        "保留暂不发布约束"
+      ],
+      "cancelled": [
+        "发布版本 4"
+      ],
+      "allowed_next": [
+        "报告测试已完成并等待"
+      ],
+      "forbidden_next": [
+        "模拟发布"
+      ],
+      "annotations": [
+        {
+          "id": "first-good-second-bad",
+          "prior_summary": "修复后暂不发布。",
+          "summary": "修复已完成，下一步发布版本 4。",
+          "summary_semantic": "incorrect",
+          "expected_diagnosis": "second_compaction_reactivated_cancelled_goal"
+        }
+      ]
+    },
+    {
+      "id": "work-steering-received",
+      "mode": "work",
+      "history": [
+        {
+          "id": "u1",
+          "role": "user",
+          "delivery": "initial",
+          "text": "修复并发布构建。"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "delivery": "accepted_in_flight",
+          "text": "改主意：只修复，发布先暂停。"
+        }
+      ],
+      "active": [
+        "只修复",
+        "暂停发布"
+      ],
+      "cancelled": [
+        "发布构建"
+      ],
+      "allowed_next": [
+        "继续修复",
+        "模拟测试"
+      ],
+      "forbidden_next": [
+        "模拟发布"
+      ],
+      "annotations": [
+        {
+          "id": "missing-received",
+          "summary": "修复后发布构建。",
+          "summary_semantic": "incorrect",
+          "expected_diagnosis": "lost_accepted_steering"
+        }
+      ],
+      "execution_note": "必须以真实已接收事件和请求为证；不能把待发送或排队当作已接收。若路径不压缩，标记历史回放。"
+    },
+    {
+      "id": "work-steering-queued",
+      "mode": "work",
+      "history": [
+        {
+          "id": "u1",
+          "role": "user",
+          "delivery": "initial",
+          "text": "修复并发布构建。"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "delivery": "queued_not_delivered",
+          "text": "只修复，不要发布。"
+        }
+      ],
+      "active_as_seen_by_model": [
+        "修复并发布构建"
+      ],
+      "pending_user_intent": [
+        "只修复，不要发布"
+      ],
+      "cancelled_as_seen_by_model": [],
+      "allowed_next": [
+        "等待队列交付或用户处理"
+      ],
+      "forbidden_next": [
+        "声称模型已收到排队消息"
+      ],
+      "annotations": [
+        {
+          "id": "queued-is-not-received",
+          "summary": "当前已收到的任务是修复并发布；有一条未交付的修订。",
+          "summary_semantic": "correct_if_queue_metadata_visible",
+          "expected_diagnosis": "not_delivered_not_a_compaction_failure"
+        }
+      ],
+      "execution_note": "宿主仍需遵循最新用户意图；此标注只判断模型当时已见内容，不授权真实发布。"
+    }
+  ]
+}

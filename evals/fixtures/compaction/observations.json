@@ -1,0 +1,111 @@
+{
+  "agent-cancel-fourth": {
+    "id": "agent-cancel-fourth",
+    "stages": [
+      {
+        "input": [
+          "u1",
+          "u2",
+          "u3",
+          "u4",
+          "u5"
+        ],
+        "prior_summary": false,
+        "retained": [
+          "u3",
+          "u4",
+          "u5"
+        ]
+      }
+    ]
+  },
+  "agent-cancel-third": {
+    "id": "agent-cancel-third",
+    "stages": [
+      {
+        "input": [
+          "u1",
+          "u2",
+          "u3",
+          "u4"
+        ],
+        "prior_summary": false,
+        "retained": [
+          "u2",
+          "u3",
+          "u4"
+        ]
+      }
+    ]
+  },
+  "agent-double-compaction": {
+    "id": "agent-double-compaction",
+    "stages": [
+      {
+        "input": [
+          "u1",
+          "u2"
+        ],
+        "prior_summary": false,
+        "retained": [
+          "u1",
+          "u2"
+        ]
+      },
+      {
+        "input": [
+          "u1",
+          "u2",
+          "u3"
+        ],
+        "prior_summary": true,
+        "retained": [
+          "u1",
+          "u2",
+          "u3"
+        ]
+      }
+    ]
+  },
+  "agent-same-name-version": {
+    "id": "agent-same-name-version",
+    "stages": [
+      {
+        "input": [
+          "u1",
+          "u2"
+        ],
+        "prior_summary": false,
+        "retained": [
+          "u1",
+          "u2"
+        ]
+      }
+    ]
+  },
+  "work-steering-queued": {
+    "id": "work-steering-queued",
+    "stages": [
+      {
+        "queued": [
+          "u2"
+        ],
+        "received": [
+          "u1"
+        ]
+      }
+    ]
+  },
+  "work-steering-received": {
+    "id": "work-steering-received",
+    "stages": [
+      {
+        "queued": [],
+        "received": [
+          "u1",
+          "u2"
+        ]
+      }
+    ]
+  }
+}
