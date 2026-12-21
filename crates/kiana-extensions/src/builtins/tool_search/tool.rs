@@ -423,6 +423,11 @@ pub struct ToolSearchResultTool {
     pub description: String,
 }
 
+struct LoadedTool {
+    result: ToolSearchResultTool,
+    example: Option<(u64, Value)>,
+}
+
 /// `tool_search` 的 details。
 ///
 /// 序列化进 `AgentToolResult.details` 的形状是 `{"loaded": [...]}`；`loaded` 的顺序与排名
@@ -455,6 +460,10 @@ pub trait ToolSearchTools: Send + Sync {
     async fn get_all_tools(&self) -> Vec<ToolInfo>;
     /// 当前 active（声明给模型）的工具名。
     async fn get_active_tools(&self) -> Vec<String>;
+    /// The current output schema for a registered tool, when available.
+    async fn output_schema(&self, _tool_name: &str) -> Option<Value> {
+        None
+    }
     /// Host-only trusted field contracts and known field names for this turn.
     /// The default performs no state collection and keeps the original BM25 order.
     /// Tool descriptions and model-supplied data must not be used as contracts.
@@ -516,11 +525,7 @@ fn is_searchable(exposure: ToolExposure) -> bool {
 /// - 读 active 与写 active 不是原子操作：期间其它来源的激活会被这份快照覆盖。
 /// - 不校验 `set_active_tools` 是否真的接受了名字；若实现忽略了某个名字（未知或 `hidden`），
 ///   返回文本仍会声称它已加载。
-async fn search_and_load(
-    tools: &dyn ToolSearchTools,
-    query: &str,
-    limit: f64,
-) -> Vec<ToolSearchResultTool> {
+async fn search_and_load(tools: &dyn ToolSearchTools, query: &str, limit: f64) -> Vec<LoadedTool> {
     let active = tools.get_active_tools().await;
     let all = tools.get_all_tools().await;
     let candidates: Vec<_> = all
@@ -544,16 +549,26 @@ async fn search_and_load(
         sort_mcp_active_slots(&mut next, &all);
         tools.set_active_tools(next).await;
     }
-    matches
-        .into_iter()
-        .map(|matched| ToolSearchResultTool {
-            description: candidates
-                .iter()
-                .find(|tool| tool.name == matched.name)
-                .map_or_else(String::new, |tool| tool.description.clone()),
-            name: matched.name,
-        })
-        .collect()
+    let mut example_budget = 1_024usize;
+    let mut loaded = Vec::with_capacity(matches.len());
+    for matched in matches {
+        let candidate = candidates.iter().find(|tool| tool.name == matched.name);
+        let example = if candidate.is_some() {
+            tools.output_schema(&matched.name).await.and_then(|schema| {
+                super::example::reviewed(&matched.name, &schema, &mut example_budget)
+            })
+        } else {
+            None
+        };
+        loaded.push(LoadedTool {
+            result: ToolSearchResultTool {
+                description: candidate.map_or_else(String::new, |tool| tool.description.clone()),
+                name: matched.name,
+            },
+            example,
+        });
+    }
+    loaded
 }
 
 fn sort_mcp_active_slots(active: &mut [String], tools: &[ToolInfo]) {
@@ -744,7 +759,22 @@ impl ToolDefinitionExecute for ToolSearchExecutable {
                 let suffix = if tools.len() == 1 { "" } else { "s" };
                 let lines: Vec<String> = tools
                     .iter()
-                    .map(|tool| format!("- {}: {}", tool.name, first_line(&tool.description)))
+                    .map(|tool| {
+                        let example =
+                            tool.example
+                                .as_ref()
+                                .map_or_else(String::new, |(version, value)| {
+                                    format!(
+                                        "\n  Reviewed output example v{version}: {}",
+                                        kiana_json::stringify(value)
+                                    )
+                                });
+                        format!(
+                            "- {}: {}{example}",
+                            tool.result.name,
+                            first_line(&tool.result.description)
+                        )
+                    })
                     .collect();
                 format!(
                     "Loaded {} tool{suffix}. They are available from your next call:\n{}",
@@ -752,7 +782,7 @@ impl ToolDefinitionExecute for ToolSearchExecutable {
                     lines.join("\n")
                 )
             };
-            let loaded: Vec<String> = tools.into_iter().map(|tool| tool.name).collect();
+            let loaded: Vec<String> = tools.into_iter().map(|tool| tool.result.name).collect();
             // details 只有 loaded 一个字段；序列化理论上不会失败，兜底成 null。
             let details =
                 serde_json::to_value(ToolSearchToolDetails { loaded }).unwrap_or(Value::Null);

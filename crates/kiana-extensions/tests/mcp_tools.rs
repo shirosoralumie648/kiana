@@ -211,7 +211,12 @@ async fn converts_results_passing_the_call_tool_result_to_scripts_and_flagging_e
             { "type": "text", "text": "[audio audio/wav omitted]" }
         ])
     );
-    assert_eq!(converted.details, json!({ "server": "docs", "tool": "t" }));
+    assert_eq!(converted.details["server"], "docs");
+    assert_eq!(converted.details["tool"], "t");
+    assert_eq!(
+        converted.details["outputSchemaCheck"]["status"],
+        "not_checked"
+    );
     // Scripts get the server's blocks as sent, without `_meta`.
     assert_eq!(
         converted.structured_content,
@@ -426,10 +431,9 @@ async fn cuts_the_middle_of_model_facing_text_over_20kb_and_keeps_the_full_resul
         serde_json::to_value(&converted.content[1]).expect("image"),
         serde_json::to_value(&image).expect("image")
     );
-    assert_eq!(
-        converted.details,
-        json!({ "server": "docs", "tool": "snapshot", "fullOutputPath": "/tmp/full.txt" })
-    );
+    assert_eq!(converted.details["server"], "docs");
+    assert_eq!(converted.details["tool"], "snapshot");
+    assert_eq!(converted.details["fullOutputPath"], "/tmp/full.txt");
     assert_eq!(
         *saved.lock().expect("saved"),
         vec![full.clone().into_bytes()]
@@ -663,8 +667,12 @@ async fn matches_the_ts_golden_fixture() {
 
     let saver: McpOutputSaver =
         Arc::new(|_data, extension| Box::pin(async move { Ok(format!("/tmp/saved{extension}")) }));
-    let conversion =
-        |value: AgentToolResult<JsonValue>| serde_json::to_value(&value).expect("serialize result");
+    let conversion = |mut value: AgentToolResult<JsonValue>| {
+        if let Some(details) = value.details.as_object_mut() {
+            details.remove("outputSchemaCheck");
+        }
+        serde_json::to_value(&value).expect("serialize result")
+    };
 
     let blocks = convert_mcp_result(
         "docs",

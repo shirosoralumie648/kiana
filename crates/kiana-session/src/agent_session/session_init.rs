@@ -16,6 +16,15 @@ use nested_host::{
 use provider_config::provider_config_to_input;
 use tool_bridge::SessionTaskDelegator;
 
+fn bind_tool_output_schema_lookup(
+    runner: &kiana_extensions::runner::ExtensionRunner,
+    session_id: usize,
+) {
+    runner.set_tool_output_schema_lookup(Arc::new(move |name| {
+        lookup_core(session_id).and_then(|core| core.get_tool_output_schema(&name))
+    }));
+}
+
 impl AgentSession {
     /// `new AgentSession(config)`。
     ///
@@ -616,7 +625,6 @@ impl AgentSession {
             execute_tool,
             get_callable_tools,
         };
-
         // -- ProviderActions --
         let register_id = session_id;
         let register_provider: Option<
@@ -679,7 +687,7 @@ impl AgentSession {
             register_virtual_model,
             unregister_virtual_model,
         };
-
+        bind_tool_output_schema_lookup(runner, session_id);
         runner.set_mcp_settings_env(self.core.effective_env.child_env());
         runner.bind_core(actions, context_actions, Some(provider_actions));
     }

@@ -108,7 +108,11 @@ use crate::builtins::mcp::config::McpExposure;
 use crate::builtins::mcp::metadata::{is_invisible, limit_mcp_metadata, sanitize_mcp_text};
 
 mod output;
+mod output_schema;
+mod tool_definition_schema;
 pub use output::{MCP_OUTPUT_MAX_BYTES, limit_mcp_content};
+use output_schema::check_structured_output;
+pub(super) use tool_definition_schema::normalized_tool_output_schema;
 
 /// MCP exposure → kiana 的 `ToolExposure`：`codemode` 与 `deferred` 都不列进 codemode 描述，
 /// 区别只在 MCP 扩展激活哪个工具去触达它们。
@@ -585,7 +589,7 @@ pub fn create_mcp_result_schema(structured_content_schema: Option<&Map<String, V
 /// 因此 `0`/`false`/`""`/`null` 都退化成 `{}`，而数组、字符串、对象会被原样重定位
 /// （`relocate_schema` 对数组遍历元素、对标量直接克隆）。最后 `sort_js_keys` 把整棵树排成
 /// JS 对象键序：整数样式的键升序在前，其余按插入序。
-fn create_mcp_result_schema_from_raw(structured_content_schema: Option<Value>) -> Value {
+pub(super) fn create_mcp_result_schema_from_raw(structured_content_schema: Option<Value>) -> Value {
     let structured_content = match structured_content_schema {
         Some(schema) if kiana_json::js_string::is_truthy(Some(&schema)) => {
             relocate_schema(&schema, "#/properties/structuredContent")
@@ -618,15 +622,6 @@ fn create_mcp_result_schema_from_raw(structured_content_schema: Option<Value>) -
         ),
         ("additionalProperties", Value::Bool(true)),
     ]))
-}
-
-pub(super) fn normalized_tool_output_schema(tool: &McpTool) -> Value {
-    // 兼容服务器用非对象值声明 outputSchema 的情况。
-    let raw = tool.output_schema.clone().map_or_else(
-        || tool.extra.get("outputSchema").cloned(),
-        |schema| Some(Value::Object(schema)),
-    );
-    create_mcp_result_schema_from_raw(raw)
 }
 
 /// [`convert_mcp_result`] 的选项。TS: `tools.ts#ConvertMcpResultOptions`。
@@ -990,6 +985,20 @@ pub async fn convert_mcp_result(
     result: CallToolResult,
     options: ConvertMcpResultOptions,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+    convert_mcp_result_with_schema(server, tool, result, options, None).await
+}
+
+/// Convert an MCP result and optionally validate its `structuredContent` against the server's
+/// original `outputSchema`. This keeps the public conversion options backwards compatible.
+async fn convert_mcp_result_with_schema(
+    server: &str,
+    tool: &str,
+    result: CallToolResult,
+    options: ConvertMcpResultOptions,
+    output_schema: Option<Value>,
+) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+    let schema_check =
+        check_structured_output(output_schema.as_ref(), result.structured_content.as_ref());
     // `content` 为空时用 `to_llm_content` 把 `structuredContent` 渲染成两空格缩进 JSON
     // 兜底；否则模型看不到仅含结构化结果的服务器输出。
     let mut converted = if result.content.is_empty() {
@@ -998,21 +1007,27 @@ pub async fn convert_mcp_result(
     } else {
         to_model_content(server, &result.content, &options).await?
     };
-    let is_error = match result.is_error {
+    let server_error = match result.is_error {
         Some(is_error) => is_error,
         // `kiana-mcp` 只把布尔值读进 `is_error`；TS 的 `result.isError` 是任意真值
         // （`isError: 1`、`"false"` 都算错误），原始值留在 `extra`。
         None => kiana_json::js_string::is_truthy(result.extra.get("isError")),
     };
-    if is_error && text_of(&converted).is_empty() {
+    if server_error && text_of(&converted).is_empty() {
         converted.push(text_block(format!(
             "MCP tool {server}/{tool} returned an error"
         )));
     }
+    if let Some(note) = schema_check.model_note() {
+        converted.push(text_block(note));
+    }
+    let is_error = server_error || schema_check.failed();
     let (content, full_output_path) = limit_mcp_content(converted, options.save_output).await;
+    let mut details = details_json(server, tool, full_output_path.as_deref());
+    details["outputSchemaCheck"] = schema_check.details();
     Ok(AgentToolResult {
         content,
-        details: details_json(server, tool, full_output_path.as_deref()),
+        details,
         structured_content: Some(output::script_result(&result)),
         usage: None,
         is_error: is_error.then_some(true),
@@ -1191,7 +1206,7 @@ impl ToolDefinitionExecute for McpToolExecutable {
                 .map(|readable| readable())
                 .unwrap_or(false);
             // 阶段 5：转换。save_output 为 None → 需要落盘时用默认临时文件。
-            convert_mcp_result(
+            convert_mcp_result_with_schema(
                 &options.server,
                 &options.tool.name,
                 result,
@@ -1199,6 +1214,12 @@ impl ToolDefinitionExecute for McpToolExecutable {
                     save_output: None,
                     readable_resources,
                 },
+                options
+                    .tool
+                    .output_schema
+                    .clone()
+                    .map(Value::Object)
+                    .or_else(|| options.tool.extra.get("outputSchema").cloned()),
             )
             .await
         })
@@ -1382,206 +1403,6 @@ pub fn create_mcp_tool_renderers(label: &str) -> ToolRenderers {
     }
 }
 
-// 单元测试只覆盖本文件内可见的纯逻辑（JS 键序、`$ref` 重定位、isError 真值、Node 错误
-// 文案）；端到端的内容转换与 TS 黄金文件在 `tests/mcp_tools.rs`。
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use regex::Regex;
-    use serde_json::json;
-
-    /// 构造一个只用于读取声明的工具定义（调用入口不会被触发）。
-    fn definition_for(tool: McpTool) -> ToolDefinition {
-        let get_client: McpGetClientFn = Arc::new(|| {
-            Box::pin(async { Err(McpTransportError::new("unused")) })
-                as BoxFuture<'static, Result<Arc<dyn McpToolCaller>, McpTransportError>>
-        });
-        create_mcp_tool_definition(McpToolDefinitionOptions {
-            server: "s".to_string(),
-            tool,
-            name: "n".to_string(),
-            exposure: McpExposure::Direct,
-            namespace: ToolNamespace {
-                name: "mcp".to_string(),
-                aliases: None,
-                description: None,
-                instructions: None,
-            },
-            timeout_ms: 1000.0,
-            get_client,
-            readable_resources: None,
-        })
-    }
-
-    fn object_keys(value: &Value) -> Vec<&str> {
-        value
-            .as_object()
-            .expect("object")
-            .keys()
-            .map(String::as_str)
-            .collect()
-    }
-
-    #[test]
-    fn read_only_declaration_guides_the_agent_without_claiming_no_alternative_exists() {
-        let schema = json!({"type": "object"})
-            .as_object()
-            .expect("schema object")
-            .clone();
-        let mut read_tool = McpTool::new("list_events", schema.clone());
-        read_tool.annotations = Some(kiana_mcp::protocol::types::ToolAnnotations {
-            read_only_hint: Some(true),
-            ..Default::default()
-        });
-        let guideline = definition_for(read_tool)
-            .prompt_guidelines
-            .expect("read-only guidance")
-            .join(" ");
-        assert!(guideline.contains("marks this tool as read-only"));
-        assert!(guideline.contains("another write-capable tool or approved route"));
-        assert!(guideline.contains("what remains unchanged"));
-        assert!(guideline.contains("incomplete tool search"));
-
-        let mut unmarked_tool = McpTool::new("update_event", schema);
-        unmarked_tool.annotations = Some(kiana_mcp::protocol::types::ToolAnnotations {
-            read_only_hint: Some(false),
-            ..Default::default()
-        });
-        assert!(definition_for(unmarked_tool).prompt_guidelines.is_none());
-    }
-
-    /// 评审回归：JS 对象自身的键序（整数样式键升序在前），`relocateSchema`/`toParameters` 都按它。
-    #[test]
-    fn emits_schema_objects_in_javascript_key_order() {
-        let schema = create_mcp_result_schema(
-            json!({
-                "properties": { "10": { "type": "string" }, "2": { "type": "string" }, "b": { "type": "string" } },
-                "$defs": { "10": {}, "2": {}, "a": {} }
-            })
-            .as_object(),
-        );
-        let structured = &schema["properties"]["structuredContent"];
-        assert_eq!(object_keys(structured), vec!["properties", "$defs"]);
-        assert_eq!(object_keys(&structured["properties"]), vec!["2", "10", "b"]);
-        assert_eq!(object_keys(&structured["$defs"]), vec!["2", "10", "a"]);
-
-        let tool = McpTool {
-            name: "t".to_string(),
-            input_schema: json!({
-                "10": { "type": "string" },
-                "2": { "type": "string" },
-                "b": { "type": "string" }
-            })
-            .as_object()
-            .expect("schema")
-            .clone(),
-            ..McpTool::default()
-        };
-        let parameters = definition_for(tool).parameters;
-        assert_eq!(
-            object_keys(&parameters),
-            vec!["2", "10", "b", "type", "properties"]
-        );
-        assert_eq!(
-            kiana_json::js_object::stringify(&parameters),
-            r#"{"2":{"type":"string"},"10":{"type":"string"},"b":{"type":"string"},"type":"object","properties":{}}"#
-        );
-    }
-
-    /// 评审回归：非对象的 `outputSchema` 原样进入 `structuredContent`（TS 的真值判定）。
-    #[test]
-    fn keeps_raw_non_object_output_schemas() {
-        let schema_for = |output_schema: Value| {
-            let tool = McpTool::from_value(&json!({
-                "name": "t",
-                "inputSchema": {},
-                "outputSchema": output_schema
-            }))
-            .expect("tool");
-            assert_eq!(tool.output_schema, None, "the value lives in extra");
-            definition_for(tool).output_schema.expect("schema")
-        };
-        assert_eq!(
-            schema_for(json!([]))["properties"]["structuredContent"],
-            json!([])
-        );
-        assert_eq!(
-            schema_for(json!("x"))["properties"]["structuredContent"],
-            json!("x")
-        );
-        assert_eq!(
-            schema_for(json!(0))["properties"]["structuredContent"],
-            json!({})
-        );
-        assert_eq!(
-            schema_for(json!(false))["properties"]["structuredContent"],
-            json!({})
-        );
-    }
-
-    /// 评审回归：`isError` 是任意真值，不只是布尔 `true`。
-    #[tokio::test]
-    async fn treats_truthy_non_boolean_is_error_as_an_error() {
-        let result = CallToolResult::from_value(&json!({ "content": [], "isError": 1 }))
-            .expect("call tool result");
-        assert_eq!(result.is_error, None, "1 lands in extra");
-        let converted = convert_mcp_result("s", "t", result, ConvertMcpResultOptions::default())
-            .await
-            .expect("convert");
-        assert_eq!(converted.is_error, Some(true));
-        assert_eq!(
-            converted.content,
-            vec![text_block("MCP tool s/t returned an error")]
-        );
-        let structured = converted.structured_content.expect("structured content");
-        assert_eq!(structured["isError"], json!(1));
-        assert_eq!(object_keys(&structured), vec!["content", "isError"]);
-
-        // Falsy values stay successes and keep the raw value.
-        for value in [json!(0), json!(null)] {
-            let result = CallToolResult::from_value(&json!({ "content": [], "isError": value }))
-                .expect("call tool result");
-            let converted =
-                convert_mcp_result("s", "t", result, ConvertMcpResultOptions::default())
-                    .await
-                    .expect("convert");
-            assert_eq!(converted.is_error, None);
-            assert_eq!(
-                converted.structured_content.expect("structured content")["isError"],
-                value
-            );
-        }
-    }
-
-    /// 评审回归：默认保存器失败时，文本是 Node 的 `error.message` 形状而不是 Rust 的
-    /// `No such file or directory (os error 2)`。
-    #[cfg(unix)]
-    #[test]
-    fn formats_failed_output_file_writes_like_node() {
-        let message = node_output_file_error(&std::io::Error::from_raw_os_error(2), ".txt");
-        assert!(
-            Regex::new(
-                r"^ENOENT: no such file or directory, open '.*kiana-mcp-[0-9a-f]{16}\.txt'$"
-            )
-            .expect("regex")
-            .is_match(&message),
-            "{message}"
-        );
-        let message = node_output_file_error(&std::io::Error::from_raw_os_error(13), ".bin");
-        assert!(
-            message.starts_with("EACCES: permission denied, open '"),
-            "{message}"
-        );
-        // libuv 的 `uv_strerror(ENAMETOOLONG)` 是 "name too long"（Node 26 实测）。
-        let message = node_output_file_error(&std::io::Error::from_raw_os_error(36), ".txt");
-        assert!(
-            message.starts_with("ENAMETOOLONG: name too long, open '"),
-            "{message}"
-        );
-        // Non-errno errors keep their own message (custom savers in tests use `io::Error::other`).
-        assert_eq!(
-            node_output_file_error(&std::io::Error::other("boom"), ".txt"),
-            "boom"
-        );
-    }
-}
+#[path = "tools/tests.rs"]
+mod tests;

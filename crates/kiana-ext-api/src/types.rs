@@ -644,6 +644,11 @@ pub trait ExtensionApi {
     /// TS: `getAllTools() => ToolInfo[]`。
     fn get_all_tools(&self) -> Vec<ToolInfo>;
 
+    /// Read the current output schema for a registered tool when the host supports it.
+    fn get_tool_output_schema(&self, _tool_name: &str) -> Option<JsonValue> {
+        None
+    }
+
     /// 当前生效设置的副本（全局与项目合并）。TS: `getSettings() => Settings`。
     fn get_settings(&self) -> Settings;
 
@@ -1300,6 +1305,9 @@ pub type GetActiveToolsHandler = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// `getAllTools` 的动作实现。TS: `types.ts#GetAllToolsHandler`。
 pub type GetAllToolsHandler = Arc<dyn Fn() -> Vec<ToolInfo> + Send + Sync>;
+
+/// Read a registered tool's output schema by name.
+pub type GetToolOutputSchemaHandler = Arc<dyn Fn(String) -> Option<JsonValue> + Send + Sync>;
 
 /// `getSettings` 的动作实现。TS: `types.ts#GetSettingsHandler`。
 pub type GetSettingsHandler = Arc<dyn Fn() -> Settings + Send + Sync>;

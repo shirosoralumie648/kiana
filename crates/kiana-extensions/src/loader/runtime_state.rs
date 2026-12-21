@@ -41,6 +41,8 @@ pub struct RuntimeShared {
     next_subscription_id: AtomicU64,
     /// 绑定后的动作（`bindCore` 之前为 `None`）。
     pub(super) actions: Mutex<Option<kiana_ext_api::types::ExtensionActions>>,
+    output_schema_lookup:
+        Mutex<Option<Arc<dyn Fn(String) -> Option<kiana_ai::types::JsonValue> + Send + Sync>>>,
     refresh_tools: Mutex<Option<RefreshToolsHandler>>,
     create_context: Mutex<Option<RuntimeCreateContextFn>>,
     /// MCP server 注册表（`Clone` 是共享别名；TS 的 `runtime.mcpServers` 是同一个对象）。
@@ -140,6 +142,7 @@ impl RuntimeShared {
             event_bus_unsubscribers: Mutex::new(HashMap::new()),
             next_subscription_id: AtomicU64::new(0),
             actions: Mutex::new(None),
+            output_schema_lookup: Mutex::new(None),
             refresh_tools: Mutex::new(None),
             create_context: Mutex::new(None),
             mcp_servers: McpServerRegistry::new(),
@@ -447,6 +450,22 @@ pub fn bind_runtime_actions(
 ) {
     let shared = shared_of(runtime);
     *lock(&shared.actions) = Some(actions);
+}
+
+pub fn bind_runtime_tool_output_schema(
+    runtime: &Arc<ExtensionRuntime>,
+    lookup: Arc<dyn Fn(String) -> Option<kiana_ai::types::JsonValue> + Send + Sync>,
+) {
+    *lock(&shared_of(runtime).output_schema_lookup) = Some(lookup);
+}
+
+pub fn runtime_tool_output_schema(
+    shared: &Arc<RuntimeShared>,
+    name: String,
+) -> Option<kiana_ai::types::JsonValue> {
+    lock(&shared.output_schema_lookup)
+        .as_ref()
+        .and_then(|lookup| lookup(name))
 }
 
 /// 绑定 `refreshTools`（TS `bindCore` 的 `runtime.refreshTools = actions.refreshTools`）。

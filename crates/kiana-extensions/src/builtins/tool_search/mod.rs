@@ -23,6 +23,7 @@
 //! 模块文档。
 
 // --- 子模块 ---
+mod example;
 pub mod index;
 mod tokenizer;
 pub mod tool;

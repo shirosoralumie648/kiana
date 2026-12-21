@@ -66,6 +66,11 @@ enum ToolsRequest {
     All {
         reply: oneshot::Sender<Vec<ToolInfo>>,
     },
+    /// `getToolOutputSchema(name)`.
+    OutputSchema {
+        name: String,
+        reply: oneshot::Sender<Option<kiana_ai::types::JsonValue>>,
+    },
     /// `getActiveTools()`。
     Active { reply: oneshot::Sender<Vec<String>> },
     /// `setActiveTools(names)`。
@@ -113,6 +118,15 @@ impl ToolSearchTools for ExtensionApiTools {
             .unwrap_or_default()
     }
 
+    async fn output_schema(&self, tool_name: &str) -> Option<serde_json::Value> {
+        self.request(|reply| ToolsRequest::OutputSchema {
+            name: tool_name.to_owned(),
+            reply,
+        })
+        .await
+        .flatten()
+    }
+
     async fn set_active_tools(&self, tool_names: Vec<String>) {
         let _ = self
             .request(|reply| ToolsRequest::SetActive {
@@ -142,6 +156,9 @@ fn start_extension_api_tools(
             match request {
                 ToolsRequest::All { reply } => {
                     let _ = reply.send(kiana.get_all_tools());
+                }
+                ToolsRequest::OutputSchema { name, reply } => {
+                    let _ = reply.send(kiana.get_tool_output_schema(&name));
                 }
                 ToolsRequest::Active { reply } => {
                     let _ = reply.send(kiana.get_active_tools());

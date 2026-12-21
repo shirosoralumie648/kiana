@@ -29,6 +29,8 @@ use super::{
     atomic_write, read_tombstones,
 };
 
+mod invalidation;
+
 impl MemoryStore {
     /// 应用一批写入。
     #[cfg(test)]
@@ -233,40 +235,7 @@ struct BatchChanges {
 
 impl BatchChanges {
     fn mark_changed_sources_for_review(&mut self, store: &MemoryStore, now_ms: u64) {
-        let mut frontier: Vec<String> = self
-            .original_bodies
-            .iter()
-            .filter_map(|(id, original)| {
-                self.by_id
-                    .get(id)
-                    .is_some_and(|entry| entry.body != *original)
-                    .then(|| id.clone())
-            })
-            .collect();
-        let mut visited = HashSet::new();
-        while let Some(source) = frontier.pop() {
-            if !visited.insert(source.clone()) {
-                continue;
-            }
-            let children: Vec<String> = self
-                .by_id
-                .values()
-                .filter(|entry| entry.derived_from.contains(&source))
-                .map(|entry| entry.id.clone())
-                .collect();
-            for id in children {
-                if let Some(entry) = self.by_id.get_mut(&id)
-                    && !entry.requires_reverification
-                {
-                    entry.requires_reverification = true;
-                    entry.revision = entry.revision.saturating_add(1);
-                    entry.updated_at_ms = Some(now_ms);
-                    self.changes
-                        .insert(store.paths.entry_path(&id), Some(entry.to_file_bytes()));
-                }
-                frontier.push(id);
-            }
-        }
+        invalidation::mark_changed_sources_for_review(self, store, now_ms);
     }
 
     fn apply(

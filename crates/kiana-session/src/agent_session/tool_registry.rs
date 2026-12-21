@@ -90,6 +90,12 @@ impl Core {
             .collect()
     }
 
+    pub(super) fn get_tool_output_schema(&self, name: &str) -> Option<kiana_ai::types::JsonValue> {
+        lock(&self.tool_definitions)
+            .get(name)
+            .and_then(|entry| entry.definition.output_schema.clone())
+    }
+
     /// `_rebuildSystemPrompt` 的 Core 版本（技能/上下文来自命令快照）。
     pub(super) fn system_prompt_inner(&self) -> String {
         let options = lock(&self.run_system_prompt_options)

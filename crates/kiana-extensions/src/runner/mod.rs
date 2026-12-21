@@ -1268,6 +1268,13 @@ impl Drop for ExtensionRunner {
 }
 
 impl ExtensionRunner {
+    pub fn set_tool_output_schema_lookup(
+        &self,
+        lookup: Arc<dyn Fn(String) -> Option<kiana_ai::types::JsonValue> + Send + Sync>,
+    ) {
+        loader::bind_runtime_tool_output_schema(self.core.runtime(), lookup);
+    }
+
     /// `new ExtensionRunner(extensions, runtime, cwd, sessionManager, modelRegistry)`。
     ///
     /// `extensions` 的顺序就是后续派发与收集（工具/命令/flag）的顺序。

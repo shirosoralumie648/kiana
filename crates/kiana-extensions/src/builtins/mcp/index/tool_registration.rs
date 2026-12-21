@@ -104,7 +104,7 @@ fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> Too
     })
 }
 
-fn ensure_current_schema(
+pub(super) fn ensure_current_schema(
     server: &str,
     tool: &str,
     registered: &[u8; 32],
@@ -270,57 +270,6 @@ pub(super) fn sort_registered_mcp_declarations(kiana: &Arc<dyn ExtensionApi>, st
     };
     if has_tools {
         sync_active_tools(kiana, state, &HashSet::new(), false);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Map, Value};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn schema(property: &str) -> Map<String, Value> {
-        let mut properties = Map::new();
-        properties.insert(property.to_owned(), serde_json::json!({"type": "string"}));
-        serde_json::from_value::<Map<String, Value>>(serde_json::json!({
-            "type": "object",
-            "properties": properties,
-            "required": [property]
-        }))
-        .expect("valid object schema")
-    }
-
-    fn send_if_current(
-        registered: &[u8; 32],
-        offered: &Tool,
-        sends: &AtomicUsize,
-    ) -> Result<(), McpTransportError> {
-        ensure_current_schema("calendar", "create_event", registered, offered)?;
-        sends.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    #[test]
-    fn stale_executable_is_rejected_before_it_can_send_the_old_arguments() {
-        let registered = input_schema_fingerprint(&schema("attendees"));
-        let refreshed = Tool::new("create_event", schema("guests"));
-        let sends = AtomicUsize::new(0);
-
-        let error = send_if_current(&registered, &refreshed, &sends).unwrap_err();
-
-        assert!(error.to_string().contains("has been updated"));
-        assert_eq!(sends.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn unchanged_schema_allows_one_call_after_refresh() {
-        let registered = input_schema_fingerprint(&schema("attendees"));
-        let refreshed = Tool::new("create_event", schema("attendees"));
-        let sends = AtomicUsize::new(0);
-
-        send_if_current(&registered, &refreshed, &sends).unwrap();
-
-        assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 }
 

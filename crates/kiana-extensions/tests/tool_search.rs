@@ -667,6 +667,50 @@ fn tool_info(
     }
 }
 
+#[tokio::test]
+async fn does_not_show_untrusted_schema_metadata_on_first_discovery() {
+    use kiana_ext_api::tool_types::ToolExposure;
+    use kiana_extensions::builtins::tool_search::tool::{
+        ToolSearchToolOptions, create_tool_search_tool_definition,
+    };
+
+    let valid = tool_info(
+        "mcp__ci__builds",
+        "List recent builds.",
+        ToolExposure::Deferred,
+    );
+    let wrong_tool = tool_info(
+        "mcp__ci__hidden",
+        "Hidden build tool.",
+        ToolExposure::Hidden,
+    );
+    let stale = tool_info(
+        "mcp__ci__changed",
+        "Changed schema.",
+        ToolExposure::Deferred,
+    );
+
+    let tools = Arc::new(FakeTools::new(vec![valid, wrong_tool, stale], Vec::new()));
+    let definition =
+        create_tool_search_tool_definition(ToolSearchToolOptions { tools: Some(tools) });
+    let result = execute_search(&definition, json!({"query":"recent builds"}))
+        .await
+        .unwrap();
+    let kiana_ai::types::UserContentBlock::Text(text) = &result.content[0] else {
+        panic!("expected text")
+    };
+    assert!(!text.text.contains("Reviewed output example"));
+    assert!(!text.text.contains("x-kiana-discovery-example"));
+
+    let second = execute_search(&definition, json!({"query":"recent builds"}))
+        .await
+        .unwrap();
+    let kiana_ai::types::UserContentBlock::Text(text) = &second.content[0] else {
+        panic!("expected text")
+    };
+    assert_eq!(text.text, "No matching tools found.");
+}
+
 async fn execute_search(
     definition: &kiana_ext_api::tool_types::ToolDefinition,
     params: Value,

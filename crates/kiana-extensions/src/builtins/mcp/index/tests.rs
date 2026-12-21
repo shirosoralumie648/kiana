@@ -4,12 +4,13 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiana_core::mcp_servers::validate_mcp_server_config;
 use kiana_ext_api::types::ExtensionApi;
 use kiana_mcp::GetPromptResult;
+use kiana_mcp::protocol::types::Tool;
 use kiana_mcp::protocol_types::PromptArgument;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -36,6 +37,8 @@ use super::state_helpers::{
     servers_with_resources,
 };
 use super::text::{js_split_whitespace, truncate_text};
+use super::tool_catalog::input_schema_fingerprint;
+use super::tool_registration::ensure_current_schema;
 use super::{LocalOnly, McpExtensionOptions, McpServer, SharedState, State, lock};
 
 fn entry(name: &str, config: Value) -> McpServerEntry {
@@ -46,6 +49,50 @@ fn entry(name: &str, config: Value) -> McpServerEntry {
         scope: None,
         override_: None,
     }
+}
+
+fn schema(property: &str) -> serde_json::Map<String, Value> {
+    let mut properties = serde_json::Map::new();
+    properties.insert(property.to_owned(), json!({"type": "string"}));
+    serde_json::from_value(json!({
+        "type": "object",
+        "properties": properties,
+        "required": [property]
+    }))
+    .expect("valid object schema")
+}
+
+fn send_if_current(
+    registered: &[u8; 32],
+    offered: &Tool,
+    sends: &AtomicUsize,
+) -> Result<(), kiana_mcp::auth_provider::McpTransportError> {
+    ensure_current_schema("calendar", "create_event", registered, offered)?;
+    sends.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+#[test]
+fn stale_mcp_tool_schema_is_rejected_before_sending_old_arguments() {
+    let registered = input_schema_fingerprint(&schema("attendees"));
+    let refreshed = Tool::new("create_event", schema("guests"));
+    let sends = AtomicUsize::new(0);
+
+    let error = send_if_current(&registered, &refreshed, &sends).unwrap_err();
+
+    assert!(error.to_string().contains("has been updated"));
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unchanged_mcp_tool_schema_allows_call_after_refresh() {
+    let registered = input_schema_fingerprint(&schema("attendees"));
+    let refreshed = Tool::new("create_event", schema("attendees"));
+    let sends = AtomicUsize::new(0);
+
+    send_if_current(&registered, &refreshed, &sends).unwrap();
+
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
 }
 
 fn connection(name: &str) -> Arc<McpServerConnection> {

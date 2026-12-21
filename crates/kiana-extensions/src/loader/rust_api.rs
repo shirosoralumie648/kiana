@@ -271,6 +271,11 @@ impl ExtensionApi for LoaderExtensionApi {
         (runtime_actions(&self.entry.shared).get_all_tools)()
     }
 
+    fn get_tool_output_schema(&self, tool_name: &str) -> Option<kiana_ai::types::JsonValue> {
+        self.entry.ensure_active();
+        super::runtime_state::runtime_tool_output_schema(&self.entry.shared, tool_name.to_owned())
+    }
+
     fn get_settings(&self) -> Settings {
         self.entry.ensure_active();
         (runtime_actions(&self.entry.shared).get_settings)()
