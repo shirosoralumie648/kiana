@@ -154,6 +154,17 @@ fn result(
     })
 }
 
+/// A late answer belongs to the exact open question on that conversation
+/// branch. Store opaque IDs only and discard the answer after a switch.
+fn question_scope(core: &Core) -> (String, Option<String>) {
+    core.with_session(|s| {
+        (
+            s.get_session_id().to_owned(),
+            s.get_leaf_id().map(str::to_owned),
+        )
+    })
+}
+
 struct AskUserExecute {
     core: Weak<Core>,
     ttl_override: Option<Duration>,
@@ -186,6 +197,7 @@ impl ToolDefinitionExecute for AskUserExecute {
                         .ttl_seconds,
                 ))
             });
+            let scope = question_scope(&core);
             drop(core);
 
             let signal = signal.cloned().unwrap_or_default();
@@ -215,6 +227,14 @@ impl ToolDefinitionExecute for AskUserExecute {
                         .map_err(tool_error)?
                 }
             };
+            if signal.is_cancelled()
+                || self
+                    .core
+                    .upgrade()
+                    .is_none_or(|core| question_scope(&core) != scope)
+            {
+                return Err(tool_error(ASK_USER_DECLINED));
+            }
             result(request, answers)
         })
     }
@@ -229,7 +249,7 @@ impl Core {
         ToolDefinition {
             name: NAME.to_string(),
             label: NAME.to_string(),
-            description: "Ask the user one or more multiple-choice questions and wait for their answers. Users can provide a custom answer with Other. Available during planning.".to_string(),
+            description: "Ask the user one or more multiple-choice questions and wait for their answers. Users can provide a custom answer with Other. Available during planning. An answer clarifies the task and grants no new permissions.".to_string(),
             parameters: parameters(),
             prompt_snippet: None,
             prompt_guidelines: None,

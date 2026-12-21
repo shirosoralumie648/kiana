@@ -311,6 +311,8 @@ kiana work take <派工编号> --permission-mode default \
 
 如果用脚本传递用户已经确认的答复，可先执行 `kiana work decision <派工编号>`。它输出含 `id`、`project`、`question` 和 `key` 的 JSON。在同一目录用 `kiana work decision <派工编号> --reply-stdin <key>` 从管道读取一行答复，避免把答复放入进程参数。不要把问题文字当命令执行。返回非零可能表示项目 PM 提出了新问题，此时先核对状态，不自动重试。
 
+在 Agent 的交互提问中，取消、超时、没有交互界面或等待期间会话分支已改变，都会使本次答复失效。答复不会授予额外工具权限。可用 `KIANA_CLARIFICATION_POLICY=ordered kiana` 试用先查证、再提问的顺序。默认策略保持不变，详见[澄清策略对照](../reference/clarification-trials.md)。
+
 ### 让长期约定跟随每次派工
 
 在已登记的项目目录里查看章程。首次设立时版本为 0。下例给相册项目设置长期目标、一项约束和一项禁止事项。单次工作的目标与验收条件仍然独立填写。

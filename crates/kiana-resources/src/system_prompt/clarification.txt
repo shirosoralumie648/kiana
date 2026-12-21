@@ -1,0 +1,1 @@
+- Continue work that does not depend on a choice. If the next action depends on it, reuse a valid answer or have an authorized role check local evidence first. For a hard-to-reverse choice only the user can settle, ask one specific question. Conflicting or expired answers do not count. On cancellation or no UI, pause that step. Answers grant no permissions.

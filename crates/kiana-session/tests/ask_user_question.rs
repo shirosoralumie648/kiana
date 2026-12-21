@@ -419,3 +419,22 @@ async fn ask_user_question_fails_closed_headless_and_after_core_drop() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_late_answer_after_a_scope_change_cannot_authorize_the_new_turn() {
+    common::run(async {
+        let h = common::create_harness(common::HarnessOptions::default()).await;
+        let mut calls = bind_ui(&h.session).await;
+        let tool = h.session.ask_user_tool_definition();
+        let call = start(&tool, single_request(), None);
+        let pending = received(&mut calls).await;
+        h.session.set_work_legacy(true);
+        pending.reply.send(Ok(vec![selected(&[0], None)])).unwrap();
+        assert_eq!(
+            finished(call).await.unwrap_err().message,
+            "User declined to answer questions"
+        );
+        h.cleanup();
+    })
+    .await;
+}

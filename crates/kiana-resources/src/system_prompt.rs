@@ -16,6 +16,7 @@ use crate::{
     skills::prompt::{SkillReader, format_skills_for_prompt},
 };
 
+mod clarification;
 mod layered;
 pub mod pmp;
 mod templates;

@@ -52,12 +52,12 @@ impl PromptMode {
 
     /// Returns the locked, host-authored instructions for this mode.
     pub fn contract(self) -> &'static str {
-        match self {
+        super::clarification::select(match self {
             Self::AgentPrecision => templates::AGENT_PRECISION,
             Self::WorkMasterPm => templates::WORK_MASTER_PM,
             Self::WorkSubPm => templates::WORK_SUB_PM,
             Self::IndependentVerifier => templates::INDEPENDENT_VERIFIER,
-        }
+        })
     }
 }
 
@@ -111,9 +111,9 @@ pub fn build_personal_desk_system_prompt(
         input,
         false,
         if focused {
-            templates::PERSONAL_FOCUS
+            super::clarification::select(templates::PERSONAL_FOCUS)
         } else {
-            templates::PERSONAL_DESK
+            super::clarification::select(templates::PERSONAL_DESK)
         },
     )
 }
