@@ -39,8 +39,19 @@ impl Wizard {
             ));
             rows.push(Choice::new("7", "删除此渠道", "需要确认"));
         } else {
+            if let Some((id, label)) = self.login_button() {
+                rows.push(Choice::new(
+                    "6",
+                    label,
+                    &format!("{id} · 使用内置渠道，保留自定义配置"),
+                ));
+            }
             for (i, name) in self.saved.iter().enumerate() {
-                rows.push(Choice::new((6 + i).to_string(), "管理已有渠道", name));
+                rows.push(Choice::new(
+                    (self.saved_start() + i).to_string(),
+                    "管理已有渠道",
+                    name,
+                ));
             }
             if self.hosted {
                 rows.push(Choice::new(
@@ -59,7 +70,17 @@ impl Wizard {
                 presets()
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| Choice::new(i.to_string(), &p.name, &p.url))
+                    .map(|(i, p)| {
+                        let hint = self
+                            .accounts
+                            .iter()
+                            .find(|(item, _)| item.id == p.id)
+                            .map_or_else(
+                                || p.url.clone(),
+                                |(_, method)| format!("{} · API 密钥 · {}", method.label(), p.url),
+                            );
+                        Choice::new(i.to_string(), &p.name, &hint)
+                    })
                     .chain(self.hosted.then(|| {
                         Choice::new(
                             presets().len().to_string(),

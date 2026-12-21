@@ -210,7 +210,7 @@ kiana work
 
 ## 3. 模型认证与凭据
 
-`kiana` 发起云端模型请求前需要对应 provider 凭据（本机 Ollama / vLLM 等无鉴权端点除外）。凭据来源按优先级为：显式 `--api-key` > 已保存凭据（`kiana auth login`，保存在 `auth.json` 或系统钥匙串）> 环境变量 / 云凭据链。请在系统终端中完成登录和退出。可在 Agent 里用 `/login` 和 `/logout` 管理渠道凭据。
+`kiana` 发起云端模型请求前需要对应 provider 凭据（本机 Ollama / vLLM 等无鉴权端点除外）。凭据来源按优先级为：显式 `--api-key` > 已保存凭据（`kiana auth login`，保存在 `auth.json` 或系统钥匙串）> 环境变量 / 云凭据链。可在 Agent 里用 `/login` 和 `/logout` 管理渠道凭据。
 
 ### 3.1 用环境变量认证并自检
 
@@ -255,13 +255,13 @@ kiana auth print-api-key --provider openai
 kiana auth print-bearer-token --provider openai-codex --min-expiry 1h
 ```
 
-用 `kiana auth login --provider <provider>` 完成 API Key 或 OAuth 登录，用 `kiana auth logout <provider>` 移除已保存凭据。`kiana auth status` 可查看凭据状态；完整参数见 [模型与 provider](models-and-providers.md#管理存储凭据)。
+在 `/login` 中选择渠道，或用 `kiana auth login --provider <provider>`。OpenAI 支持 ChatGPT 登录，OpenRouter 提供浏览器授权，云平台会检测自己的凭据。无浏览器时可在终端粘贴最终回调网址。用 `kiana auth status` 查看状态，`kiana auth logout <provider>` 移除存储凭据。详见[渠道登录方式](models-and-providers.md#渠道登录方式)。
 
 ### 3.3 常见 provider 环境变量
 
 | Provider | 环境变量 |
 | --- | --- |
-| Anthropic | `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_OAUTH_TOKEN` |
+| Anthropic | `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` |
 | OpenAI | `OPENAI_API_KEY` |
 | Azure OpenAI | `AZURE_OPENAI_API_KEY`，配合 `AZURE_OPENAI_BASE_URL` 或 `AZURE_OPENAI_RESOURCE_NAME` |
 | DeepSeek | `DEEPSEEK_API_KEY` |

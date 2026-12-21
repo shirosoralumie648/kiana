@@ -463,10 +463,8 @@ pub struct OAuthCredentials {
 /// `Credential` 的判别式提供，随后是 `access`、`refresh`、`expires`，未知字段（`accountId`、
 /// `clientId`、`scopes`…）按原顺序平铺在末尾。
 ///
-/// TS 的凭证是普通对象，`JSON.stringify` 保留运行时插入顺序：9 条内置流程里 openai-codex /
-/// openai-chatgpt / openrouter / kimi-coding / xai / radius 都以 `access` 开头（anthropic /
-/// meta / github-copilot 以 `refresh` 开头）。Rust 侧无法按实例保留顺序，固定为多数流程的
-/// `access` 开头（同时与 §4.1 的 `auth.json` 示例一致）。
+/// Rust 结构体的字段顺序固定。旧版 `auth.json` 的键序可能因渠道不同而变化，
+/// 独立 CLI 在兼容旧文件时单独处理这一差异。
 ///
 /// `extra` 保留 `accountId`/`clientId`/`scopes`/`enterpriseUrl`/`scope`/`deviceId` 等
 /// 未知字段（保序、原样回写）。
@@ -882,26 +880,7 @@ pub trait AuthInteraction: Send + Sync {
 /// Rust 的 [`AuthInteraction`] 已把 `signal` 作为必需方法，故二者等价。
 pub type ProviderAuthInteraction = dyn AuthInteraction;
 
-/// App-supplied context for `Models.login`。
-///
-/// `get_device_id` 是回调而非值：[`OAuthAuth::login`] 只在需要的流程里调用它（如 OpenAI 的
-/// agent host ID），实现应返回稳定 ID。`Debug` 只报告是否提供该回调，不打印闭包。
-#[derive(Clone, Default)]
-pub struct LoginOptions {
-    /// 返回本安装的稳定 ID（如 OpenAI 的 agent host ID）；仅在需要的流程里调用。
-    pub get_device_id: Option<Arc<dyn Fn() -> String + Send + Sync>>,
-    /// app 自报名称（OpenAI agent name hint、Codex originator），默认 kiana 自己的名字。
-    pub agent_name: Option<String>,
-}
-
-impl fmt::Debug for LoginOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoginOptions")
-            .field("get_device_id", &self.get_device_id.is_some())
-            .field("agent_name", &self.agent_name)
-            .finish()
-    }
-}
+pub use super::login::LoginOptions;
 
 // ---------------------------------------------------------------------------
 // Provider auth
@@ -989,7 +968,7 @@ pub trait ApiKeyAuth: Send + Sync {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait OAuthAuth: Send + Sync {
-    /// Display name，例如 `"Anthropic (Claude Pro/Max)"`。
+    /// Display name，例如 `"OpenAI (ChatGPT subscription)"`。
     fn name(&self) -> &str;
 
     /// 该 auth 方式是否由 provider 订阅支撑。

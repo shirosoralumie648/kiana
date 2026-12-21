@@ -16,9 +16,8 @@
 //! 摘要 `challenge`；兑换时再提交 `verifier`，服务端重新计算摘要并比对。只拿到授权码、
 //! 没有 `verifier` 的攻击者无法完成兑换。
 //!
-//! 本模块只负责生成这对值；把 `challenge` 放进授权 URL、把 `verifier` 放进 token 兑换
-//! 请求，由各 provider 流程自己完成（`auth/oauth/openai_codex.rs`、`openrouter.rs`、
-//! `anthropic.rs`、`openai_chatgpt.rs`、`radius.rs`）。
+//! 本模块生成这对值。`openrouter.rs`、`openai_chatgpt.rs` 和 `radius.rs`
+//! 将 `challenge` 放进授权网址，兑换令牌时再提交 `verifier`。
 //!
 //! # 数据形状与不变量
 //!
@@ -31,14 +30,12 @@
 //!
 //! # 失败模式
 //!
-//! `generate_pkce` 取不到系统随机源时 panic（`expect`）。登录链路没有把它设计成可恢复的
-//! `AuthError`：这属于操作系统级别的故障，处理方式与同目录 `openai_codex.rs` 的
-//! `create_state` 一致。
+//! `generate_pkce` 取不到系统随机源时 panic，避免使用可预测的备用值。
 //!
 //! # 注意事项
 //!
-//! - `verifier` 是秘密，不要写日志。多数流程只在 token 兑换请求体里提交它；例外是
-//!   Anthropic，它把 `verifier` 同时用作 `state` 放进授权 URL（docs/wiki/reference/spec/ai-auth.md §2.10）。
+//! - `verifier` 是秘密。不要写入日志，也不要将它用作回调的 `state`。
+//!   每次授权都需要一对新值，重试时也一样。
 //! - 本模块不检查 verifier 的字符集（值由本模块自己生成），也不提供 RFC 7636 的 `plain`
 //!   方法——服务端与客户端都固定使用 S256。
 //! - [`base64url_encode`] 还是本 crate 外唯一被使用的函数：`kiana-extensions::builtins` 的
@@ -48,22 +45,24 @@ use sha2::{Digest, Sha256};
 
 /// PKCE 的 verifier/challenge 对。
 ///
-/// `generate_pkce` 的返回值，构造后不再变化。两个字段都是 43 字符的 base64url（见模块
-/// 文档的不变量）；调用方通常把 `challenge` 发给授权端点、把 `verifier` 留给 token 兑换，
-/// 例外是 Anthropic 把 `verifier` 同时当作 `state` 发给授权端点（docs/wiki/reference/spec/ai-auth.md §2.10）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 两个字段都是 43 字符的 base64url。只有 `challenge` 可以放进授权网址。
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pkce {
-    /// 43 字符的 base64url（32 字节随机数，无填充）。
-    ///
-    /// 秘密值：多数流程的授权请求里只出现 `challenge`，这个字段只在兑换 token 时提交给
-    /// 服务端；例外是 Anthropic，它把 `verifier` 同时用作 `state` 放进授权 URL
-    /// （docs/wiki/reference/spec/ai-auth.md §2.10）。任何情况下都不要写日志。
+    /// 32 字节随机数的无填充编码。仅在兑换令牌时提交。
     pub verifier: String,
     /// `base64url(SHA-256(verifier))`，43 字符。
     ///
     /// 公开值：可以出现在授权 URL 的查询参数里；服务端在兑换时用收到的 `verifier`
     /// 重新计算摘要并比对。
     pub challenge: String,
+}
+
+impl std::fmt::Debug for Pkce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pkce")
+            .field("challenge", &self.challenge)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `base64urlEncode(bytes)`：标准 base64 后替换 `+`/`/` 并去掉 `=`。
@@ -168,6 +167,14 @@ mod tests {
         }
         let expected = base64url_encode(&Sha256::digest(pkce.verifier.as_bytes()));
         assert_eq!(pkce.challenge, expected);
+    }
+
+    #[test]
+    fn diagnostics_hide_the_pkce_verifier() {
+        let pair = super::generate_pkce();
+        let debug = format!("{pair:?}");
+        assert!(debug.contains(&pair.challenge));
+        assert!(!debug.contains(&pair.verifier));
     }
 
     #[test]

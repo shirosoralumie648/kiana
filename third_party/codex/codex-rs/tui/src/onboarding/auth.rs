@@ -1349,7 +1349,7 @@ mod tests {
     const PRODUCTION_LENGTH_AUTH_URL: &str = concat!(
         "https://auth.openai.com/oauth/authorize?",
         "response_type=code&",
-        "client_id=app_EMoamEEZ73f0CkXaXp7hrann&",
+        "client_id=app_kiana_width_test_fixture&",
         "redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&",
         "scope=openid%20profile%20email%20offline_access%20",
         "api.connectors.read%20api.connectors.invoke&",

@@ -1727,10 +1727,9 @@ fn model_headers_to_provider_headers(
         .collect()
 }
 
-/// `getAuth(model, overrides)`（含模型静态头合并），不经过 trait 的动态分派。
+/// `getAuth(model, overrides)` 和请求发送前的 `apply_auth` 共用同一个目标校验。
 ///
-/// 请求路径（`apply_auth`）只持有 `&ModelsState` 而没有 `ModelsImpl` 实例，因此这里直接以
-/// 状态为输入复刻 [`Models::get_auth`] 的 `Model` 分支。未知 provider 返回 `Ok(None)`；
+/// SDK 调用者可直接构造 Model，校验必须覆盖配置文件之外的地址。未知 provider 返回 `Ok(None)`；
 /// 解析成功后，模型静态头在 provider 级 auth 头之上做一次大小写不敏感覆盖。
 async fn resolve_auth_for_model(
     state: &ModelsState,
@@ -1749,9 +1748,16 @@ async fn resolve_auth_for_model(
     let Some(provider) = provider else {
         return Ok(None);
     };
+    // Do not refresh or derive a first-party OAuth token for a model
+    // redirected to a private endpoint. A caller-supplied key still works.
+    let mut auth = provider.auth().clone();
+    let endpoints = crate::auth::login::account_endpoints(provider.id());
+    if !endpoints.is_empty() && !endpoints.contains(&model.base_url.trim_end_matches('/')) {
+        auth.oauth = None;
+    }
     let result = resolve_provider_auth(
         provider.id(),
-        provider.auth(),
+        &auth,
         Arc::clone(&state.credentials),
         Arc::clone(&state.auth_context),
         AuthResolutionOverrides {
@@ -2043,55 +2049,23 @@ impl Models for ModelsImpl {
         target: GetAuthTarget<'_>,
         overrides: AuthResolutionOverrides,
     ) -> Result<Option<AuthResult>, AuthError> {
-        let signal = operation_signal(overrides.signal.clone());
-        // 两种 target 都归结为 provider id；`GetAuthTarget::Model` 额外在末尾合并模型静态头。
         let provider_id = match target {
-            GetAuthTarget::Provider(provider_id) => provider_id.to_owned(),
-            GetAuthTarget::Model(model) => model.provider.clone(),
+            GetAuthTarget::Model(model) => {
+                return resolve_auth_for_model(&self.state, model, overrides).await;
+            }
+            GetAuthTarget::Provider(id) => id,
         };
-        let provider = self
-            .state
-            .providers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&provider_id)
-            .cloned();
-        // 未知 provider 返回 `None`（TS 的 `getAuth` 同）；不报错，调用方可据此判断未注册。
-        let Some(provider) = provider else {
+        let Some(provider) = self.get_provider(provider_id) else {
             return Ok(None);
         };
-        let result = resolve_provider_auth(
+        resolve_provider_auth(
             provider.id(),
             provider.auth(),
             Arc::clone(&self.state.credentials),
             Arc::clone(&self.state.auth_context),
-            AuthResolutionOverrides {
-                signal: Some(signal),
-                ..overrides
-            },
+            overrides,
         )
-        .await?;
-        // Provider 目标到此为止；Model 目标继续做静态头合并。
-        let model = match target {
-            GetAuthTarget::Provider(_) => return Ok(result),
-            GetAuthTarget::Model(model) => model,
-        };
-        let Some(result) = result else {
-            return Ok(None);
-        };
-        let Some(headers) = model.headers.clone() else {
-            return Ok(Some(result));
-        };
-        Ok(Some(AuthResult {
-            auth: crate::auth::types::ModelAuth {
-                headers: merge_headers(
-                    result.auth.headers,
-                    Some(model_headers_to_provider_headers(&headers)),
-                ),
-                ..result.auth
-            },
-            ..result
-        }))
+        .await
     }
 
     async fn login(

@@ -3,7 +3,8 @@
     "name": "OpenAI",
     "url": "https://api.openai.com/v1",
     "api": "openai-responses",
-    "id": "OpenAI"
+    "id": "OpenAI",
+    "account": "openai"
   },
   {
     "name": "Anthropic",
@@ -45,7 +46,8 @@
     "name": "OpenRouter",
     "url": "https://openrouter.ai/api/v1",
     "api": "openai-completions",
-    "id": "OpenRouter"
+    "id": "OpenRouter",
+    "account": "openrouter"
   },
   {
     "name": "本机 Ollama",

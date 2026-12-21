@@ -17,7 +17,6 @@ use kiana_json::js_object::stringify;
 use serde_json::{Value, json};
 
 const API_KEY: &str = "test-key";
-const OAUTH_KEY: &str = "sk-ant-oat-test";
 const MODEL_ID: &str = "claude-test";
 const TOOL_NAME: &str = "lookup";
 
@@ -427,50 +426,43 @@ async fn budgets_all_request_breakpoints_and_propagates_retention() {
         CacheRetention::Short,
         CacheRetention::Long,
     ];
-    for key in [API_KEY, OAUTH_KEY] {
-        let with_oauth = key == OAUTH_KEY;
-        for system in [None, Some("system prompt")] {
-            for with_tools in [false, true] {
-                for retention in retentions {
-                    let (_, payload) =
-                        capture_request(&model, &messages, system, with_tools, key, retention)
-                            .await;
-                    let all_markers = markers(&payload);
-                    assert!(all_markers.len() <= 4);
-                    if retention == CacheRetention::None {
-                        assert!(all_markers.is_empty());
-                        continue;
-                    }
-
-                    let expected = if retention == CacheRetention::Long {
-                        json!({ "type": "ephemeral", "ttl": "1h" })
-                    } else {
-                        json!({ "type": "ephemeral" })
-                    };
-                    assert!(all_markers.iter().all(|marker| *marker == &expected));
-                    let system_count = usize::from(system.is_some()) + usize::from(with_oauth);
-                    assert_eq!(markers(&payload["system"]).len(), system_count);
-                    assert_eq!(markers(&payload["tools"]).len(), usize::from(with_tools));
-                    if with_tools {
-                        assert!(payload["tools"][0].get("cache_control").is_none());
-                        assert_eq!(payload["tools"][1]["cache_control"], expected);
-                    } else {
-                        assert!(payload.get("tools").is_none());
-                    }
-                    if system_count == 0 {
-                        assert!(payload.get("system").is_none());
-                    }
-                    let expected_messages = if system_count + usize::from(with_tools) == 3 {
-                        vec![(4, 0)]
-                    } else {
-                        vec![(2, 0), (4, 0)]
-                    };
-                    assert_eq!(message_markers(&payload), expected_messages);
-                    assert_eq!(
-                        all_markers.len(),
-                        system_count + usize::from(with_tools) + expected_messages.len()
-                    );
+    let key = API_KEY;
+    for system in [None, Some("system prompt")] {
+        for with_tools in [false, true] {
+            for retention in retentions {
+                let (_, payload) =
+                    capture_request(&model, &messages, system, with_tools, key, retention).await;
+                let all_markers = markers(&payload);
+                assert!(all_markers.len() <= 4);
+                if retention == CacheRetention::None {
+                    assert!(all_markers.is_empty());
+                    continue;
                 }
+
+                let expected = if retention == CacheRetention::Long {
+                    json!({ "type": "ephemeral", "ttl": "1h" })
+                } else {
+                    json!({ "type": "ephemeral" })
+                };
+                assert!(all_markers.iter().all(|marker| *marker == &expected));
+                let system_count = usize::from(system.is_some());
+                assert_eq!(markers(&payload["system"]).len(), system_count);
+                assert_eq!(markers(&payload["tools"]).len(), usize::from(with_tools));
+                if with_tools {
+                    assert!(payload["tools"][0].get("cache_control").is_none());
+                    assert_eq!(payload["tools"][1]["cache_control"], expected);
+                } else {
+                    assert!(payload.get("tools").is_none());
+                }
+                if system_count == 0 {
+                    assert!(payload.get("system").is_none());
+                }
+                let expected_messages = vec![(2, 0), (4, 0)];
+                assert_eq!(message_markers(&payload), expected_messages);
+                assert_eq!(
+                    all_markers.len(),
+                    system_count + usize::from(with_tools) + expected_messages.len()
+                );
             }
         }
     }

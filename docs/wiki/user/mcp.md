@@ -377,7 +377,7 @@ kiana mcp logout <server>
 - `kiana mcp list`、`get`、`login` 与 `logout` 是 Kiana 当前的 CLI 管理入口。在 Agent 中用 `/mcp` 查看实时状态、登录、重连或暂停服务器。
 - 可通过 `kiana mcp add/remove` 管理服务器配置，通过 `permissions` settings 管理项目批准。修改启用状态后，新会话会按当前配置加载服务器。
 - `kiana mcp logout <server>` 只删除该服务器的 OAuth 凭据；没有凭据也返回 0。
-- `auth.provider` 类型的服务器不走 `kiana mcp login`；需要先通过 `kiana auth login --provider <provider>` 配置 Kiana provider 凭据。在 Agent 里也可用 `/login <provider>`。
+- 配置 `auth.provider` 后，请先用 `kiana auth status --provider <provider>` 核对渠道，再用 `/login`、`kiana auth login --provider <provider>` 或相应平台凭据配置可用的认证。`kiana mcp login` 只负责 MCP 自己的 OAuth。详见[渠道登录方式](models-and-providers.md#渠道登录方式)。
 
 ## 沙箱与环境变量
 

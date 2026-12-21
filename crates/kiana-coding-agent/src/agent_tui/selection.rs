@@ -120,7 +120,10 @@ impl Ui {
     pub(super) fn choices(&self) -> std::borrow::Cow<'_, [Choice]> {
         if self.query.text.trim().is_empty()
             || self.sessions.renaming.is_some()
-            || matches!(self.picker, Some(Picker::Panel(Panel::Key | Panel::Memory)))
+            || matches!(
+                self.picker,
+                Some(Picker::Panel(Panel::Key | Panel::Memory | Panel::Authorize))
+            )
             || self.picker == Some(Picker::Resources) && self.manager.form()
         {
             std::borrow::Cow::Borrowed(&self.picker_rows)
@@ -199,14 +202,17 @@ impl Ui {
         {
             return Ok(());
         }
-        if kind == Picker::Panel(Panel::Memory) {
-            return self.memory_review_key(key);
-        }
-        if kind == Picker::Panel(Panel::Settings) {
-            return self.preferences_key(key).await;
-        }
-        if kind == Picker::Panel(Panel::Key) {
-            return self.key_input(key);
+        match kind {
+            Picker::Panel(Panel::Memory) => return self.memory_review_key(key),
+            Picker::Panel(Panel::Settings) => return self.preferences_key(key).await,
+            Picker::Panel(Panel::Authorize) => return self.authorization_input(key).await,
+            Picker::Panel(Panel::AccountSelect) if self.cancel_picker(key) => {
+                self.cancel_authorization();
+                return Ok(());
+            }
+            Picker::Panel(Panel::Key) if is("ctrl+o") => return self.copy_key_page().await,
+            Picker::Panel(Panel::Key) => return self.key_input(key),
+            _ => {}
         }
         if !self.work && matches!(kind, Picker::Permissions | Picker::Models) {
             return self.preference_key(kind, key).await;

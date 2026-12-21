@@ -162,7 +162,7 @@ async fn claude_haiku_4_5_should_detect_overflow_via_iscontextoverflow() {
 #[tokio::test]
 #[ignore = "needs live kiana-ai provider"]
 async fn claude_sonnet_4_should_detect_overflow_via_iscontextoverflow() {
-    let Some(key) = env("ANTHROPIC_OAUTH_TOKEN") else {
+    let Some(key) = env("ANTHROPIC_API_KEY") else {
         return;
     };
     let result = test_context_overflow(model("anthropic", "claude-sonnet-4-6"), &key).await;
@@ -287,15 +287,15 @@ async fn gemini_2_5_flash_should_detect_overflow_via_iscontextoverflow() {
     ));
 }
 
-// ---------------- OpenAI Codex ----------------
+// ---------------- Sign in with ChatGPT ----------------
 
 #[tokio::test]
 #[ignore = "needs live kiana-ai provider"]
 async fn gpt_5_6_sol_should_detect_overflow_via_iscontextoverflow() {
-    let Some(key) = common::oauth::resolve_api_key("openai-codex") else {
+    let Some(key) = common::oauth::chatgpt_token().await else {
         return;
     };
-    let result = test_context_overflow(model("openai-codex", "gpt-5.6-sol"), &key).await;
+    let result = test_context_overflow(model("openai", "gpt-5.6-sol"), &key).await;
     assert_plain_overflow(&result);
 }
 

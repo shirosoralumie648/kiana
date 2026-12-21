@@ -425,6 +425,11 @@ async fn fails_instead_of_picking_another_port_when_the_requested_port_is_taken(
         Err(error) => error,
     };
     assert_eq!(error.error_code.as_deref(), Some("EADDRINUSE"));
+    #[cfg(unix)]
+    assert_eq!(
+        error.errno().and_then(|v| v.parse::<i32>().ok()),
+        Some(libc::EADDRINUSE)
+    );
     assert_eq!(
         error.message,
         format!("listen EADDRINUSE: address already in use 127.0.0.1:{port}")

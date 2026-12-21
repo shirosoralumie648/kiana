@@ -230,13 +230,13 @@ async fn github_copilot_responses_provider_gpt_6_luna_sends_tool_result_images_i
 }
 
 #[tokio::test]
-#[ignore = "needs live openai-codex credentials"]
-async fn openai_codex_responses_provider_gpt_6_1_sol_sends_tool_result_images_in_function_call_output()
+#[ignore = "needs live ChatGPT credentials"]
+async fn openai_chatgpt_responses_provider_gpt_6_1_sol_sends_tool_result_images_in_function_call_output()
  {
-    let Some(token) = common::oauth::resolve_api_key("openai-codex") else {
+    let Some(token) = common::oauth::chatgpt_token().await else {
         return;
     };
-    let model = mock_http::catalog_model("openai-codex", "gpt-6.1-sol");
+    let model = mock_http::catalog_model("openai", "gpt-6.1-sol");
     verify_tool_result_images_stay_in_function_call_output(
         &model,
         token,

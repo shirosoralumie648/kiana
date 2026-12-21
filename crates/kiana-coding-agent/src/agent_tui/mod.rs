@@ -2,6 +2,7 @@
 //! prompts, steering and one-shot decisions through the same in-process RPC.
 mod account;
 mod attachments;
+mod authorization;
 mod commands;
 mod controls;
 pub(crate) use controls::Controls;
@@ -149,6 +150,18 @@ struct Ui {
 }
 
 impl Ui {
+    fn folder(&self) -> String {
+        std::path::Path::new(&self.cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.cwd)
+            .to_owned()
+    }
+    fn brand(&self) -> String {
+        let desk = self.work || (!self.local_project && self.session.on_pm_home());
+        self.theme.brand(if desk { "Work" } else { "Agent" })
+    }
+
     fn new(session: AgentSession, opts: Launch, can_return_to_desk: bool) -> Self {
         let feed = Feed::load(&session, opts.work);
         let theme = session

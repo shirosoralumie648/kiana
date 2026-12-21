@@ -202,8 +202,7 @@ pub(crate) fn is_account_command(kind: AuthCommandKind) -> bool {
 pub(crate) struct AccountAuthOptions {
     pub json: bool,
     pub api_key_stdin: bool,
-    pub console: bool,
-    pub claudeai: bool,
+    pub offline: bool,
 }
 
 pub(crate) fn parse_account_auth_args(
@@ -221,8 +220,11 @@ pub(crate) fn parse_account_auth_args(
             (Status, "--json") => options.json = true,
             (Status, "--text") => options.json = false,
             (Login, "--api-key-stdin") => options.api_key_stdin = true,
-            (Login, "--console") => options.console = true,
-            (Login, "--claudeai") => options.claudeai = true,
+            (Login, "--console" | "--claudeai") => {
+                return Err(AuthCommandError::new(
+                    "Anthropic requires an API key. Use kiana auth login --provider anthropic --api-key-stdin",
+                ));
+            }
             (Status, "--model")
             | (_, "--provider" | "--settings" | "--config" | "--config-json" | "--profile") => {
                 let value = args
@@ -246,11 +248,6 @@ pub(crate) fn parse_account_auth_args(
                 )));
             }
         }
-    }
-    if options.console && options.claudeai {
-        return Err(AuthCommandError::new(
-            "--console and --claudeai are mutually exclusive",
-        ));
     }
     if explicit_provider && positional.is_some() {
         return Err(AuthCommandError::new(
@@ -420,7 +417,6 @@ pub fn get_auth_credential(auth: Option<&AuthResult>) -> Option<String> {
 pub(crate) struct TerminalAuthInteraction {
     pub output: super::Output,
     pub signal: kiana_ai::utils::abort::AbortScope,
-    pub console: bool,
 }
 
 #[async_trait::async_trait]
@@ -435,35 +431,23 @@ impl kiana_ai::auth::types::AuthInteraction for TerminalAuthInteraction {
     ) -> Result<String, kiana_ai::auth::types::AuthError> {
         use kiana_ai::auth::types::{AuthError, AuthPrompt};
 
-        self.output.write_line_stderr(request.prompt.message());
-        if let AuthPrompt::Select { options, .. } = &request.prompt {
-            for option in options {
-                self.output
-                    .write_line_stderr(&format!("  {}  {}", option.id, option.label));
-            }
-        }
-        let (send, read) = tokio::sync::oneshot::channel();
-        // A browser callback can complete OAuth while a manual-code prompt waits on the terminal.
-        std::thread::Builder::new()
-            .name("auth-input".into())
-            .spawn(move || {
-                let mut line = String::new();
-                if std::io::stdin()
-                    .read_line(&mut line)
-                    .is_ok_and(|bytes| bytes > 0)
-                {
-                    let _ = send.send(kiana_json::js_trim(&line).to_owned());
+        let read = kiana_ai::cli::read_terminal_answer(|| {
+            self.output.write_line_stderr(request.prompt.message());
+            if let AuthPrompt::Select { options, .. } = &request.prompt {
+                for option in options {
+                    self.output
+                        .write_line_stderr(&format!("  {}  {}", option.id, option.label));
                 }
-            })
-            .map_err(|_| AuthError::new("Could not read login input"))?;
-        match request.signal {
-            Some(signal) => tokio::select! {
-                result = read => result,
-                _ = signal.cancelled() => return Err(AuthError::new("Login cancelled")),
-            },
-            None => read.await,
+            }
+        });
+        let cancelled = || AuthError::new("Login cancelled");
+        let prompt_signal = request.signal.as_ref().unwrap_or(&self.signal);
+        tokio::select! {
+            biased;
+            _=self.signal.cancelled()=>Err(cancelled()),
+            _=prompt_signal.cancelled()=>Err(cancelled()),
+            answer=read=>answer?.map(|s|s.trim().to_owned()).ok_or_else(cancelled),
         }
-        .map_err(|_| AuthError::new("Login cancelled"))
     }
 
     fn notify(&self, event: &kiana_ai::auth::types::AuthEvent) {
@@ -471,13 +455,7 @@ impl kiana_ai::auth::types::AuthInteraction for TerminalAuthInteraction {
 
         match event {
             AuthEvent::AuthUrl { url, instructions } => {
-                let url = if self.console
-                    && let Some(query) = url.strip_prefix("https://claude.ai/oauth/authorize?")
-                {
-                    format!("https://platform.claude.com/oauth/authorize?{query}")
-                } else {
-                    url.clone()
-                };
+                super::provider_login::open_authorization(url);
                 self.output
                     .write_line_stderr(&format!("Open this URL in your browser: {url}"));
                 if let Some(instructions) = instructions {
@@ -489,6 +467,7 @@ impl kiana_ai::auth::types::AuthInteraction for TerminalAuthInteraction {
                 verification_uri,
                 ..
             } => {
+                super::provider_login::open_authorization(verification_uri);
                 self.output.write_line_stderr(&format!(
                     "Open {verification_uri} and enter code {user_code}"
                 ));

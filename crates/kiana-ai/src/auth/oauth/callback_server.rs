@@ -16,16 +16,13 @@
 //! `"OAuth callback server closed"` reject。
 //!
 //! # 为什么是一个通用服务器
-//! Anthropic / OpenAI Codex / OpenRouter / Radius 的浏览器登录都需要“在本机收一次 GET
-//! 回调、校验 state、把 code 交给流程”。HTTP 细节集中在这里后，各流程只提供 provider 名、
-//! 路径、期望 state 与 `complete` 回调；`complete` 在返回网页**之前**执行，因此交换失败
-//! 会直接显示在浏览器页面上（502），而不是只让终端里的等待失败。
+//! OpenRouter 和 Radius 在本机接收一次浏览器回调。OpenRouter 用随机路径匹配
+//! 当前登录，Radius 还会校验 `state`。如果配置了 `complete`，服务器在响应前完成
+//! 凭据兑换，失败时浏览器也能收到错误。ChatGPT 单独处理动态注册时返回的客户端编号。
 //!
-//! # 并发模型与生命周期
-//! - 绑定成功后 `tokio::spawn` 一个 accept 循环；每个连接再 `spawn` 一个处理任务。两者都
-//!   不保存 `JoinHandle`：停止接受新连接只能靠 [`OAuthCallbackServer::close`] 或句柄 `Drop`
-//!   （取消 `shutdown` token）；在途连接没有统一的退出等待，通常写完响应后自行结束。
-//!   连接任务也没有读写超时：对端不读取响应时 `write_all` 可以一直挂起。
+//! - 监听任务和每条连接各自等待共享的关闭信号。调用 [`OAuthCallbackServer::close`]
+//!   或丢弃服务器句柄会停止监听，并取消仍在等待读写的连接，包括浏览器的空闲预连接。
+//!   连接没有独立的读写超时，调用方应为登录设置总超时。
 //! - 所有观察者共享 `CallbackShared`：`result` 由 `Mutex` 保护，`settled`/`claimed` 是原子
 //!   标志，`Notify` 唤醒 `wait()`。`finish` 里的 `settled.swap(true)` 保证第一个结果生效
 //!   （回调、`cancel`、`close`、超时、abort 之间“先到先赢”）。
@@ -34,7 +31,7 @@
 //!
 //! # 注意事项
 //! - 端口被占用时**不会**自动换端口：调用方（例如
-//!   [`crate::auth::oauth::anthropic`] 的浏览器流程）根据返回的错误决定回退策略，这是
+//!   OpenRouter 的浏览器流程）根据返回的错误决定回退策略，这是
 //!   “绝不静默换端口”不变量的一部分。
 //! - `complete` 的结果会一直保存在共享状态里，直到所有持有它的句柄/任务退出；不要把大
 //!   对象作为 `T`。
@@ -534,13 +531,13 @@ fn platform_socket_error(_: &io::Error) -> Option<(&'static str, &'static str)> 
 
 /// Node socket error with a stable code when the operating system reported one.
 fn node_socket_error(syscall: &str, error: &io::Error) -> AuthError {
-    if error.raw_os_error().is_none() {
+    let Some(errno) = error.raw_os_error() else {
         return AuthError::new(format!("{syscall} {error}"));
-    }
+    };
     let (code, reason) = socket_error_details(error).unwrap_or(("EUNKNOWN", "unknown error"));
-    let mut error = AuthError::new(format!("{syscall} {code}: {reason}"));
-    error.error_code = Some(code.to_string());
-    error
+    AuthError::new(format!("{syscall} {code}: {reason}"))
+        .with_error_code(code)
+        .with_errno(errno.to_string())
 }
 
 /// `listen` 失败：`listen <CODE>: <reason> <addr>[:<port>]`（Node `UVExceptionWithHostPort`

@@ -75,9 +75,9 @@ const PROVIDER_MODEL_PAIRS: &[ProviderModelPair] = &[
         upstream_api_key_env: None,
     },
     ProviderModelPair {
-        provider: "openai-codex",
+        provider: "openai",
         model: "gpt-6.1-sol",
-        label: "openai-codex-gpt-6.1-sol",
+        label: "openai-responses-gpt-6.1-sol",
         api_override: None,
         upstream_api_key_env: None,
     },
@@ -307,7 +307,7 @@ fn user(text: &str) -> Message {
     })
 }
 
-/// `getApiKey`：OAuth 存储优先，其次环境变量。
+/// `getApiKey`：先查启用的存储凭据，再查环境变量。
 fn get_api_key(provider: &str) -> Option<String> {
     common::oauth::resolve_api_key(provider).or_else(|| get_env_api_key(provider, None))
 }

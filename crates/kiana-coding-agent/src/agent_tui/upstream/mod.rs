@@ -20,6 +20,8 @@ struct Preset {
     api: String,
     #[serde(default)]
     local: bool,
+    #[serde(default)]
+    account: Option<String>,
 }
 
 fn presets() -> &'static [Preset] {
@@ -45,6 +47,7 @@ pub(super) struct Wizard {
     directory: PathBuf,
     saved: Vec<String>,
     hosted: bool,
+    accounts: Vec<(&'static Preset, kiana_ai::auth::login::LoginMethod)>,
     original: Value,
     previous: Option<String>,
     checked: Option<(String, String, String, bool)>,
@@ -71,12 +74,24 @@ impl Drop for Wizard {
 }
 
 impl Wizard {
+    pub(super) fn failed_login(&mut self, message: &str) {
+        self.error = message.to_owned();
+    }
+
     fn new(session: &AgentSession) -> Result<Self, String> {
         let directory = storage::directory(session)?;
         let saved = storage::names(&directory);
         Ok(Self {
             directory,
             saved,
+            accounts: presets()
+                .iter()
+                .filter_map(|preset| {
+                    let id = preset.account.as_deref()?;
+                    let method = session.model_runtime().provider_login_method(id);
+                    method.interactive().then_some((preset, method))
+                })
+                .collect(),
             hosted: session.model_runtime().get_provider("kiana").is_some()
                 && kiana_config::cloud::has_device_session(),
             original: json!({}),
@@ -95,6 +110,23 @@ impl Wizard {
             job: None,
             error: String::new(),
         })
+    }
+
+    /// A preset may offer native login only as long as its destination
+    /// and protocol are unmodified. Edited gateways keep their own key.
+    fn login_button(&self) -> Option<(&'static str, &'static str)> {
+        if self.previous.is_some() || self.no_key || self.secret.key.is_some() {
+            return None;
+        }
+        self.accounts.iter().find_map(|(p, method)| {
+            let id = p.account.as_deref()?;
+            (self.name.text == p.id && self.url.text == p.url && self.protocol == p.api)
+                .then_some((id, method.label()))
+        })
+    }
+
+    fn saved_start(&self) -> usize {
+        6 + usize::from(self.login_button().is_some())
     }
 
     fn identity(&self) -> (String, String, String, bool) {
@@ -118,7 +150,7 @@ impl Wizard {
                 if self.previous.is_some() {
                     8
                 } else {
-                    6 + self.saved.len() + usize::from(self.hosted)
+                    self.saved_start() + self.saved.len() + usize::from(self.hosted)
                 }
             }
             Page::Models => self.models.len(),
@@ -223,7 +255,7 @@ impl Wizard {
                     self.go(Page::Models, 0)
                 }
                 7 if self.previous.is_some() => self.go(Page::Delete, 0),
-                i if i >= 6 => self.open_existing(i - 6)?,
+                i if i >= self.saved_start() => self.open_existing(i - self.saved_start())?,
                 _ => self.move_by(true),
             }
         } else {
@@ -305,6 +337,8 @@ impl Wizard {
                         0
                     } else if self.no_key {
                         5
+                    } else if self.login_button().is_some() {
+                        6
                     } else {
                         4
                     },
@@ -388,9 +422,24 @@ impl Ui {
         let Some(mut wizard) = self.upstream.take() else {
             return;
         };
+        if wizard.page == Page::Connect
+            && wizard.focus == 6
+            && wizard.job.is_none()
+            && matches_key(key, "enter")
+            && let Some((id, _)) = wizard.login_button()
+        {
+            match self.authorize(id) {
+                Ok(()) => self.account.resume = Some(Box::new(wizard)),
+                Err(reason) => {
+                    wizard.error = reason;
+                    self.upstream = Some(wizard);
+                }
+            }
+            return;
+        }
         let hosted_row = match wizard.page {
             Page::Presets => wizard.focus == presets().len(),
-            Page::Connect => wizard.focus == 6 + wizard.saved.len(),
+            Page::Connect => wizard.focus == wizard.saved_start() + wizard.saved.len(),
             _ => false,
         };
         if hosted_row

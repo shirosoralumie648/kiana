@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "u3_terminal_support/provider_login.rs"]
+mod provider_login;
 mod u3_terminal_support;
 
 use std::process::Command;

@@ -11,11 +11,10 @@ use kiana_ai::models::{CreateModelsOptions, GetAuthTarget, create_models};
 use kiana_ai::providers::anthropic::anthropic_provider;
 use kiana_ai::providers::github_copilot::github_copilot_provider;
 
-use kiana_ai::auth::oauth::device_code::{AuthClock, SystemAuthClock};
-use kiana_ai::auth::oauth::testing::{MockFetch, respond};
+use kiana_ai::auth::oauth::testing::MockFetch;
 use kiana_ai::auth::oauth::{
-    OAuthFetchRequest, OAuthFetchResponse, anthropic, github_copilot, kimi_coding, meta,
-    openai_chatgpt, openai_codex, openrouter, xai,
+    OAuthFetchRequest, OAuthFetchResponse, github_copilot, kimi_coding, meta, openai_chatgpt,
+    openrouter, xai,
 };
 use kiana_ai::auth::types::{OAuthAuth, OAuthCredential};
 use kiana_ai::utils::abort::AbortScope;
@@ -32,9 +31,7 @@ fn json_response(body: Value, status: u16) -> OAuthFetchResponse {
 #[test]
 fn identifies_only_subscription_backed_oauth_flows_as_subscriptions() {
     let flows: Vec<Arc<dyn OAuthAuth>> = vec![
-        Arc::new(anthropic::AnthropicOAuth::new()),
         Arc::new(openai_chatgpt::OpenAIChatGPTOAuth::new()),
-        Arc::new(openai_codex::OpenAICodexOAuth::new()),
         Arc::new(github_copilot::GitHubCopilotOAuth::new()),
         Arc::new(kimi_coding::KimiCodingOAuth::new()),
         Arc::new(xai::XaiOAuth::new()),
@@ -48,31 +45,11 @@ fn identifies_only_subscription_backed_oauth_flows_as_subscriptions() {
 }
 
 #[tokio::test]
-async fn anthropic_to_auth_derives_the_api_key_from_the_access_token() {
-    let auth = anthropic::AnthropicOAuth::new()
-        .to_auth(&credential("token"))
-        .await
-        .expect("auth");
-    assert_eq!(auth.api_key.as_deref(), Some("token"));
-    assert!(auth.base_url.is_none());
-    assert!(auth.headers.is_none());
-}
-
-#[tokio::test]
 async fn openai_chatgpt_flow_exposes_subscription_metadata() {
     let oauth = openai_chatgpt::OpenAIChatGPTOAuth::new();
     assert_eq!(oauth.name(), "OpenAI (ChatGPT subscription)");
     assert!(oauth.is_subscription());
     assert_eq!(oauth.login_label(), Some("Sign in with ChatGPT"));
-}
-
-#[tokio::test]
-async fn openai_codex_to_auth_derives_the_api_key_from_the_access_token() {
-    let auth = openai_codex::OpenAICodexOAuth::new()
-        .to_auth(&credential("token"))
-        .await
-        .expect("auth");
-    assert_eq!(auth.api_key.as_deref(), Some("token"));
 }
 
 #[tokio::test]
@@ -136,27 +113,6 @@ async fn github_copilot_to_auth_falls_back_to_the_enterprise_domain_then_individ
         individual.base_url.as_deref(),
         Some("https://api.individual.githubcopilot.com")
     );
-}
-
-#[tokio::test]
-async fn anthropic_refresh_exchanges_the_refresh_token_and_returns_a_typed_credential() {
-    let fetch = MockFetch::new(respond(json_response(
-        json!({"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}),
-        200,
-    )));
-    let fetch: Arc<dyn kiana_ai::auth::oauth::OAuthFetch> = fetch.clone();
-    let oauth = anthropic::AnthropicOAuth::with_fetch(fetch);
-    let before = SystemAuthClock.now_ms();
-    let refreshed = oauth
-        .refresh(
-            &OAuthCredential::new("old", "old-r", 0.0),
-            &AbortScope::new(),
-        )
-        .await
-        .expect("refresh");
-    assert_eq!(refreshed.access, "new-access");
-    assert_eq!(refreshed.refresh, "new-refresh");
-    assert!(refreshed.expires > before);
 }
 
 #[tokio::test]
@@ -301,8 +257,8 @@ fn golden_fixtures_match_typescript() {
 #[tokio::test]
 async fn loaders_expose_the_builtin_flows() {
     use kiana_ai::auth::oauth::load;
-    let anthropic = load::load_anthropic_oauth().await.expect("anthropic");
-    assert_eq!(anthropic.name(), "Anthropic (Claude Pro/Max)");
+    assert!(load::get_oauth_auth("anthropic").is_none());
+    assert!(load::get_oauth_auth("openai-codex").is_none());
     let radius = load::load_radius_oauth(kiana_ai::auth::oauth::RadiusOAuthOptions {
         name: "Company".into(),
         gateway: "https://radius.example".into(),
@@ -323,7 +279,7 @@ fn unexpired_ms() -> f64 {
 }
 
 #[tokio::test]
-async fn resolves_stored_anthropic_oauth_credentials_via_the_lazy_flow_import() {
+async fn legacy_anthropic_oauth_is_never_used_as_an_api_key() {
     let credentials = InMemoryCredentialStore::new();
     credentials
         .modify(
@@ -350,11 +306,8 @@ async fn resolves_stored_anthropic_oauth_credentials_via_the_lazy_flow_import() 
     let result = models
         .get_auth(GetAuthTarget::Provider("anthropic"), Default::default())
         .await
-        .unwrap()
-        .expect("stored oauth credential resolves");
-
-    assert_eq!(result.auth.api_key.as_deref(), Some("oauth-access-token"));
-    assert_eq!(result.source.as_deref(), Some("OAuth"));
+        .unwrap();
+    assert!(result.is_none());
 }
 
 #[tokio::test]

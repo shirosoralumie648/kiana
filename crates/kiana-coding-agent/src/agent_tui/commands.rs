@@ -193,7 +193,7 @@ impl Ui {
             Action::Help => self.show_help(),
             Action::Init if args.is_empty() => return self.init_project(),
             Action::Trust if args.is_empty() => return self.trust_panel(),
-            Action::Login => return self.provider_panel(name == "/logout", args),
+            Action::Login => return self.provider_panel(name == "/logout", args).await,
             Action::Compact => return self.compact(args),
             Action::Rewind if args.is_empty() => {
                 return self.rewind_menu(rpc, name == "/undo").await;

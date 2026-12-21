@@ -9,7 +9,7 @@
 //! 语义要点（逐字照抄 TS）：
 //! - `findEnvKeys` 只报**真实的 API key 环境变量**，不含 AWS profile / IAM / ADC 这类“环境凭据”；
 //! - `github-copilot` 只认 `COPILOT_GITHUB_TOKEN`（**不是** `GH_TOKEN`/`GITHUB_TOKEN`）；
-//! - `anthropic` 的发现顺序是 `ANTHROPIC_AUTH_TOKEN` → `ANTHROPIC_OAUTH_TOKEN` → `ANTHROPIC_API_KEY`，
+//! - `anthropic` 的发现顺序是 `ANTHROPIC_AUTH_TOKEN` → `ANTHROPIC_API_KEY`，
 //!   但 `getEnvApiKey` **跳过** `ANTHROPIC_AUTH_TOKEN`（它必须走 `Authorization: Bearer`）；
 //! - Gemini 优先使用 `GEMINI_API_KEY`，其次使用 `GOOGLE_API_KEY`；
 //! - `google-vertex` 在 ADC 文件 + project + location 齐备时返回字面量 `"<authenticated>"`；
@@ -60,12 +60,12 @@ use crate::utils::provider_env::{allows_process_env, get_provider_env_value};
 // （见 `providers/anthropic.rs` 的 `AnthropicApiKeyAuth`）。
 /// `ANTHROPIC_AUTH_TOKEN`。
 pub const ANTHROPIC_AUTH_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
-/// `ANTHROPIC_OAUTH_TOKEN`。
+/// 仅为旧扩展保留的变量名。凭据发现和模型请求均不读取此变量。
 pub const ANTHROPIC_OAUTH_TOKEN_ENV: &str = "ANTHROPIC_OAUTH_TOKEN";
 /// `ANTHROPIC_API_KEY`。
 pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 // Anthropic workload identity federation 的五个配置变量：`api::anthropic_messages` 在缺少
-// API key/OAuth 时用它们构造 OIDC federation 配置；`providers::anthropic` 的凭据探测也读取
+// 开发者 API 密钥及服务令牌时用它们构造 OIDC federation 配置。`providers::anthropic` 也读取
 // 同一组名字。变量名是用户可见契约（用户文档与报错会展示它们），改动需同步文档与测试。
 /// `ANTHROPIC_FEDERATION_RULE_ID`。
 pub const ANTHROPIC_FEDERATION_RULE_ID_ENV: &str = "ANTHROPIC_FEDERATION_RULE_ID";
@@ -160,11 +160,7 @@ pub fn get_api_key_env_vars(provider: &str) -> Option<Vec<&'static str>> {
     }
     if provider == "anthropic" {
         // `ANTHROPIC_AUTH_TOKEN` 参与发现/状态，但 `getEnvApiKey` 会跳过它。
-        return Some(vec![
-            ANTHROPIC_AUTH_TOKEN_ENV,
-            ANTHROPIC_OAUTH_TOKEN_ENV,
-            ANTHROPIC_API_KEY_ENV,
-        ]);
+        return Some(vec![ANTHROPIC_AUTH_TOKEN_ENV, ANTHROPIC_API_KEY_ENV]);
     }
     if provider == "google" {
         return Some(GEMINI_API_KEY_ENV_VARS.to_vec());
@@ -220,7 +216,11 @@ pub fn find_env_keys(provider: &str, env: Option<&ProviderEnv>) -> Option<Vec<&'
     let found: Vec<&'static str> = env_vars
         .into_iter()
         .filter(|env_var| {
-            get_provider_env_value(env_var, env).is_some_and(|value| !value.is_empty())
+            get_provider_env_value(env_var, env).is_some_and(|value| {
+                !value.is_empty()
+                    && (provider != "anthropic"
+                        || !crate::auth::login::unsupported_subscription(&value))
+            })
         })
         .collect();
     if found.is_empty() { None } else { Some(found) }
@@ -294,11 +294,7 @@ mod tests {
     fn maps_every_known_provider_to_its_api_key_variable() {
         assert_eq!(
             get_api_key_env_vars("anthropic"),
-            Some(vec![
-                ANTHROPIC_AUTH_TOKEN_ENV,
-                ANTHROPIC_OAUTH_TOKEN_ENV,
-                ANTHROPIC_API_KEY_ENV,
-            ])
+            Some(vec![ANTHROPIC_AUTH_TOKEN_ENV, ANTHROPIC_API_KEY_ENV,])
         );
         assert_eq!(
             get_api_key_env_vars("github-copilot"),

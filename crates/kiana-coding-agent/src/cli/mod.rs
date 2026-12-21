@@ -36,6 +36,7 @@ pub mod initial_message;
 pub mod json_schema;
 pub mod list_models;
 pub mod project_trust;
+pub(crate) mod provider_login;
 pub mod session_picker;
 pub mod settings_command;
 pub mod setup;

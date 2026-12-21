@@ -37,6 +37,7 @@ jobs:
       KIANA_IDE_TARGET: ${{ matrix.target }}
       KIANA_DEFAULT_CLOUD_ORIGIN: ${{ inputs.revision && vars.KIANA_DEFAULT_CLOUD_ORIGIN || '' }}
       KIANA_CATALOG_PUBLIC_KEY: ${{ inputs.revision && vars.KIANA_CATALOG_PUBLIC_KEY || '' }}
+      KIANA_GITHUB_COPILOT_CLIENT_ID: ${{ inputs.revision && vars.KIANA_GITHUB_COPILOT_CLIENT_ID || '' }}
     steps:
       - name: Keep long paths and source bytes on Windows
         if: runner.os == 'Windows'

@@ -1859,6 +1859,7 @@ dependencies = [
  "regex",
  "regress",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1874,6 +1875,7 @@ dependencies = [
  "wasm-streams",
  "web-sys",
  "web-time",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

@@ -1,7 +1,7 @@
 //! `api/anthropic-messages.ts`：Anthropic Messages 的流式适配器。
 //!
 //! 覆盖：自定义 SSE 解码（不使用 SDK）、thinking / redacted thinking / signature、
-//! cache_control（含 1h 保留）、strict 工具降级、eager tool input、OAuth（Claude Code 身份）、
+//! cache_control（含 1h 保留）、strict 工具降级、eager tool input、开发者密钥和工作负载联合身份、
 //! GitHub Copilot 动态头、workload identity federation 与 mid-conversation effort。
 //!
 //! TS: `packages/ai/src/api/anthropic-messages.ts`。
@@ -28,7 +28,7 @@
 //! # 执行流程
 //!
 //! 1. [`stream`] 同步返回事件流，先按 `supports_mid_convo_system_messages` 归一化 transcript，
-//!    并冻结当前工具列表（OAuth 下还原 Claude Code 工具名要用），随后把 `run_stream` 交给
+//!    随后把 `run_stream` 交给
 //!    `spawn_forward` 在后台执行。
 //! 2. `run_stream` 构造空的 `AssistantMessage`（`stop_reason = Pending`），调用
 //!    `run_stream_inner`；后者依次完成：鉴权选择（federation / API key / 头自带鉴权）→
@@ -126,30 +126,6 @@ use crate::utils::transcript::{get_current_tools, get_initial_system_message, re
 // 常量
 // ---------------------------------------------------------------------------
 
-/// Stealth 模式的 Claude Code 版本（`user-agent: claude-cli/<version>`）。
-const CLAUDE_CODE_VERSION: &str = "2.1.280";
-
-/// Claude Code 2.x 工具名（规范大小写）。
-const CLAUDE_CODE_TOOLS: [&str; 17] = [
-    "Read",
-    "Write",
-    "Edit",
-    "Bash",
-    "Grep",
-    "Glob",
-    "AskUserQuestion",
-    "EnterPlanMode",
-    "ExitPlanMode",
-    "KillShell",
-    "NotebookEdit",
-    "Skill",
-    "Task",
-    "TaskOutput",
-    "TodoWrite",
-    "WebFetch",
-    "WebSearch",
-];
-
 const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 const SERVER_SIDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
@@ -161,9 +137,6 @@ const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 /// 传 `timeout`，否则 SDK 用这个默认值；超时表现为 `APIConnectionTimeoutError`
 /// （"Request timed out."）并留在 `retryProviderRequest` 的重试路径上。
 const DEFAULT_ANTHROPIC_TIMEOUT_MS: u64 = 600_000;
-
-/// OAuth 身份 system 文本（逐字）。
-const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's CLI for Claude.";
 
 /// `AnthropicEffort`。
 ///
@@ -337,26 +310,6 @@ fn to_string_map(headers: &ProviderHeaders) -> Vec<(String, Option<String>)> {
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Claude Code 工具名
-// ---------------------------------------------------------------------------
-
-fn claude_code_name(name: &str) -> String {
-    let lower = name.to_lowercase();
-    CLAUDE_CODE_TOOLS
-        .iter()
-        .find(|known| known.to_lowercase() == lower)
-        .map_or_else(|| name.to_string(), |known| (*known).to_string())
-}
-
-fn from_claude_code_name(name: &str, tools: &[Tool]) -> String {
-    let lower = name.to_lowercase();
-    if let Some(tool) = tools.iter().find(|tool| tool.name.to_lowercase() == lower) {
-        return tool.name.clone();
-    }
-    name.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,7 +1110,7 @@ fn build_api_error(
 /// 客户端：base URL + 固定头 + 鉴权方式 + fetch。
 ///
 /// 三种鉴权形态互斥：`api_key`（`x-api-key`）、`auth_token`（`authorization: Bearer`，
-/// OAuth 与 Copilot 使用）、`federation`（发请求前交换 token）。`default_headers` 中的
+/// Copilot 使用）、`federation`（发请求前交换 token）。`default_headers` 中的
 /// `None` 表示“删除同名头”，这是 SDK `buildHeaders` 的语义。
 struct AnthropicClient {
     base_url: String,
@@ -1323,9 +1276,8 @@ fn merge_headers(sources: &[Option<&ProviderHeaders>]) -> IndexMap<String, Optio
 
 /// `createClient(...)`：构造请求所需的鉴权与默认头。
 ///
-/// 第二个返回值是 `is_oauth_token`：`api_key` 含 `sk-ant-oat` 时为 `true`，此后走 Bearer
-/// 鉴权、Claude Code 身份头与 system 文本，并在请求/解析工具名时做 Claude Code 名称映射。
-/// provider 为 `github-copilot` 时走独立分支（Bearer + 动态头，不做 OAuth 身份处理）。
+/// Developer keys, workload identity federation and the Copilot transport
+/// keep their own headers. Subscription credentials are not API keys.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::result_large_err)]
 fn create_client(
@@ -1337,7 +1289,7 @@ fn create_client(
     session_id: Option<&str>,
     federation: Option<&AnthropicFederationConfig>,
     identity: Option<&crate::types::ClientIdentity>,
-) -> Result<(AnthropicClient, bool), AiError> {
+) -> Result<AnthropicClient, AiError> {
     let fetch = match fetch {
         Some(fetch) => fetch.clone(),
         None => default_http_client()?,
@@ -1370,52 +1322,16 @@ fn create_client(
             dynamic_owned.as_ref(),
             options_headers,
         ]);
-        return Ok((
-            AnthropicClient {
-                base_url: model.base_url.clone(),
-                default_headers: to_string_map(&merged),
-                api_key: None,
-                auth_token: api_key.map(str::to_string),
-                federation: None,
-                fetch,
-            },
-            false,
-        ));
+        return Ok(AnthropicClient {
+            base_url: model.base_url.clone(),
+            default_headers: to_string_map(&merged),
+            api_key: None,
+            auth_token: api_key.map(str::to_string),
+            federation: None,
+            fetch,
+        });
     }
 
-    // OAuth：Bearer auth + Claude Code 身份头。
-    if let Some(api_key) = api_key.filter(|key| key.contains("sk-ant-oat")) {
-        let oauth_headers = indexmap::IndexMap::from([
-            ("accept".to_string(), Some("application/json".to_string())),
-            (
-                "anthropic-dangerous-direct-browser-access".to_string(),
-                Some("true".to_string()),
-            ),
-            (
-                "user-agent".to_string(),
-                Some(format!("claude-cli/{CLAUDE_CODE_VERSION}")),
-            ),
-            ("x-app".to_string(), Some("cli".to_string())),
-        ]);
-        let merged = merge_headers(&[
-            Some(&oauth_headers),
-            model_headers.as_ref(),
-            options_headers,
-        ]);
-        return Ok((
-            AnthropicClient {
-                base_url: model.base_url.clone(),
-                default_headers: to_string_map(&merged),
-                api_key: None,
-                auth_token: Some(api_key.to_string()),
-                federation: None,
-                fetch,
-            },
-            true,
-        ));
-    }
-
-    // API key / 头自带鉴权 / federation。
     let compat = get_anthropic_compat(model);
     let mut session_affinity_headers: ProviderHeaders = IndexMap::new();
     if let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty())
@@ -1435,17 +1351,14 @@ fn create_client(
         model_headers.as_ref(),
         options_headers,
     ]);
-    Ok((
-        AnthropicClient {
-            base_url: model.base_url.clone(),
-            default_headers: to_string_map(&merged),
-            api_key: api_key.map(str::to_string),
-            auth_token: None,
-            federation: federation.cloned(),
-            fetch,
-        },
-        false,
-    ))
+    Ok(AnthropicClient {
+        base_url: model.base_url.clone(),
+        default_headers: to_string_map(&merged),
+        api_key: api_key.map(str::to_string),
+        auth_token: None,
+        federation: federation.cloned(),
+        fetch,
+    })
 }
 
 /// 一次 Messages 请求（SDK `client.beta.messages.create(params).asResponse()` 的等价物）。
@@ -1901,9 +1814,7 @@ impl AnthropicSseReader {
 
 /// `stream`：同步返回事件流，网络与解析在后台任务里进行。
 ///
-/// 同步阶段做两件事：按 `supports_mid_convo_system_messages` 归一化 transcript，并冻结当前
-/// 工具列表（OAuth 情形要用它把 Claude Code 工具名还原成调用方名字）。之后把 `run_stream`
-/// 交给 `spawn_forward`，本函数立即返回。
+/// 同步归一化对话记录，再由 `spawn_forward` 启动 `run_stream`。
 ///
 /// 返回的流不用 `Result` 报错：鉴权、网络、解析、取消等失败都会在后台推
 /// `AssistantMessageEvent::Error` 后结束。需要同步拿到鉴权错误时用 [`stream_simple`]。
@@ -1918,17 +1829,9 @@ pub fn stream(
     let compat = get_anthropic_compat(&model);
     let normalized_context =
         resolve_transcript(&context, Some(compat.supports_mid_convo_system_messages));
-    let current_tools = get_current_tools(&normalized_context.0.messages);
     let stream_for_task = stream.clone();
     crate::api::lazy::spawn_forward(async move {
-        run_stream(
-            &model,
-            &normalized_context,
-            &current_tools,
-            options,
-            stream_for_task,
-        )
-        .await;
+        run_stream(&model, &normalized_context, options, stream_for_task).await;
     });
     stream
 }
@@ -2073,7 +1976,6 @@ impl ProviderStreams for AnthropicMessagesApi {
 async fn run_stream(
     model: &Model,
     normalized_context: &TranscriptContext,
-    current_tools: &[Tool],
     options: AnthropicOptions,
     stream: AssistantMessageEventStream,
 ) {
@@ -2094,7 +1996,6 @@ async fn run_stream(
     let result = run_stream_inner(
         model,
         normalized_context,
-        current_tools,
         &options,
         &stream,
         &mut output,
@@ -2149,6 +2050,21 @@ fn resolve_stream_auth(
     model: &Model,
     options: &StreamOptions,
 ) -> Result<(Option<String>, Option<AnthropicFederationConfig>), AiError> {
+    use crate::auth::login::unsupported_subscription as retired;
+    if options.api_key.as_deref().is_some_and(retired)
+        || options.headers.as_ref().is_some_and(|headers| {
+            headers.iter().any(|(name, v)| {
+                (name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("x-api-key"))
+                    && v.as_deref().is_some_and(retired)
+            })
+        })
+    {
+        return Err(AiError::new(
+            AiErrorKind::Auth,
+            "Use an Anthropic developer API key. Subscription credentials are unsupported.",
+        ));
+    }
     if options.upstream_gateway.is_some() {
         return Ok((None, None));
     }
@@ -2173,7 +2089,6 @@ fn resolve_stream_auth(
 async fn run_stream_inner(
     model: &Model,
     normalized_context: &TranscriptContext,
-    current_tools: &[Tool],
     options: &AnthropicOptions,
     stream: &AssistantMessageEventStream,
     output: &mut AssistantMessage,
@@ -2206,7 +2121,7 @@ async fn run_stream_inner(
         .upstream_gateway
         .as_ref()
         .map(|gateway| gateway.client("/v1/messages?beta=true", options.base.timeout_ms));
-    let (client, is_oauth) = create_client(
+    let client = create_client(
         model,
         api_key.as_deref(),
         options.base.headers.as_ref(),
@@ -2245,7 +2160,6 @@ async fn run_stream_inner(
         let built = build_params(
             model,
             normalized_context,
-            is_oauth,
             options,
             disable_preferred_strict_tools,
         )?;
@@ -2575,15 +2489,9 @@ async fn run_stream_inner(
                             partial: Box::new(output.clone()),
                         });
                     }
-                    // OAuth 下把 Claude Code 规范名还原为调用方的工具名；`input` 作为初始
-                    // 参数，后续的 input_json_delta 由增量解析器继续累积。
+                    // Preserve the server's tool name, including its case.
                     "tool_use" => {
-                        let name = str_of(content_block, "name").unwrap_or_default();
-                        let name = if is_oauth {
-                            from_claude_code_name(name, current_tools)
-                        } else {
-                            name.to_string()
-                        };
+                        let name = str_of(content_block, "name").unwrap_or_default().to_owned();
                         let arguments = match obj(content_block, "input") {
                             Some(Value::Object(map)) => map
                                 .iter()
@@ -3158,7 +3066,6 @@ type ConvertToolDefinitions<'a> =
 #[allow(clippy::result_large_err)]
 fn convert_messages(
     transformed_messages: &[Message],
-    is_oauth_token: bool,
     allow_empty_signature: bool,
     managed_provider: Option<&str>,
     convert_tool_definitions: Option<ConvertToolDefinitions<'_>>,
@@ -3195,11 +3102,7 @@ fn convert_messages(
                             "type": "tool_removal",
                             "tool": {
                                 "type": "tool_reference",
-                                "name": if is_oauth_token {
-                                    claude_code_name(&tool.name)
-                                } else {
-                                    tool.name.clone()
-                                },
+                                "name": tool.name.clone(),
                             },
                         }));
                     }
@@ -3311,11 +3214,7 @@ fn convert_messages(
                             }
                         }
                         AssistantContentBlock::ToolCall(tool_call) => {
-                            let name = if is_oauth_token {
-                                claude_code_name(&tool_call.name)
-                            } else {
-                                tool_call.name.clone()
-                            };
+                            let name = tool_call.name.clone();
                             let mut item = Map::new();
                             item.insert("type".into(), Value::String("tool_use".into()));
                             item.insert("id".into(), Value::String(tool_call.id.clone()));
@@ -3502,7 +3401,6 @@ fn insert_thinking_level_messages(
 #[allow(clippy::result_large_err)]
 fn convert_tools(
     tools: &[Tool],
-    is_oauth_token: bool,
     supports_eager_tool_input_streaming: bool,
     supports_strict_tools: bool,
     cache_control: Option<&Value>,
@@ -3558,14 +3456,7 @@ fn convert_tools(
             legacy_input_schema
         };
         let mut item = Map::new();
-        item.insert(
-            "name".into(),
-            Value::String(if is_oauth_token {
-                claude_code_name(&tool.name)
-            } else {
-                tool.name.clone()
-            }),
-        );
+        item.insert("name".into(), Value::String(tool.name.clone()));
         item.insert(
             "description".into(),
             Value::String(tool.description.clone()),
@@ -3596,7 +3487,6 @@ fn should_use_fine_grained_tool_streaming_beta(model: &Model, context: &Transcri
 fn get_beta_features(
     model: &Model,
     context: &TranscriptContext,
-    is_oauth_token: bool,
     native_tool_changes: bool,
     options: &AnthropicOptions,
 ) -> Vec<String> {
@@ -3634,10 +3524,6 @@ fn get_beta_features(
     }
 
     let mut features: Vec<String> = Vec::new();
-    if is_oauth_token {
-        features.push("claude-code-20250219".into());
-        features.push("oauth-2025-04-20".into());
-    }
     if should_use_fine_grained_tool_streaming_beta(model, context) {
         features.push(FINE_GRAINED_TOOL_STREAMING_BETA.into());
     }
@@ -3671,7 +3557,6 @@ fn get_beta_features(
 fn build_params(
     model: &Model,
     context: &TranscriptContext,
-    is_oauth_token: bool,
     options: &AnthropicOptions,
     disable_preferred_strict_tools: bool,
 ) -> Result<BuiltParams, AiError> {
@@ -3707,7 +3592,6 @@ fn build_params(
         |tools: &[Tool], tool_cache_control: Option<&Value>| -> Result<Vec<Value>, AiError> {
             let definitions = convert_tools(
                 tools,
-                is_oauth_token,
                 compat.supports_eager_tool_input_streaming,
                 compat.supports_strict_tools,
                 tool_cache_control,
@@ -3745,15 +3629,13 @@ fn build_params(
         supports_mid_convo_effort(model) && options.thinking_enabled != Some(false);
     let mut converted = convert_messages(
         &conversation_messages,
-        is_oauth_token,
         compat.allow_empty_signature,
         effort_messages.then_some(model.provider.as_str()),
         native_tool_changes.then_some(&convert_tool_definitions as ConvertToolDefinitions<'_>),
     )?;
     let active_effort = options.effort.clone().unwrap_or_else(|| "high".to_string());
     let fast_mode = options.fast_mode == Some(true) && model_supports_fast_mode(model);
-    let beta_features =
-        get_beta_features(model, context, is_oauth_token, native_tool_changes, options);
+    let beta_features = get_beta_features(model, context, native_tool_changes, options);
 
     // 阶段 3：按 TS 对象字面量的顺序拼 params。Map 的插入顺序就是 JSON stringify 顺序，
     // 下游若有逐字节断言会观察到这里。
@@ -3779,18 +3661,10 @@ fn build_params(
         );
     }
 
-    let mut system = Vec::new();
-    if is_oauth_token {
-        let mut identity_block = json!({ "type": "text", "text": CLAUDE_CODE_IDENTITY });
-        if let Some(cache_control) = cache_control {
-            identity_block["cache_control"] = cache_control.clone();
-        }
-        system.push(identity_block);
-    }
-    system.extend(crate::request_policy::cache::explicit_cache_system_blocks(
+    let system = crate::request_policy::cache::explicit_cache_system_blocks(
         &sanitize_surrogates(&initial_system_text),
         cache_control,
-    ));
+    );
     if !system.is_empty() {
         push(&mut params, "system", Value::Array(system));
     }
@@ -3980,18 +3854,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_code_tool_names_are_normalized() {
-        assert_eq!(claude_code_name("read"), "Read");
-        assert_eq!(claude_code_name("webfetch"), "WebFetch");
-        assert_eq!(claude_code_name("myTool"), "myTool");
-        let tools = vec![Tool {
-            name: "Read".into(),
-            description: String::new(),
-            parameters: json!({ "type": "object" }),
-            constrained_sampling: None,
-        }];
-        assert_eq!(from_claude_code_name("read", &tools), "Read");
-        assert_eq!(from_claude_code_name("other", &tools), "other");
+    fn subscription_credentials_are_rejected_before_transport() {
+        let options = StreamOptions {
+            api_key: Some("sk-ant-oat-fixture".into()),
+            ..Default::default()
+        };
+        assert!(resolve_stream_auth(&Model::default(), &options).is_err());
     }
 
     #[test]
@@ -4224,7 +4092,6 @@ mod tests {
         }];
         let converted = convert_tools(
             &tools,
-            false,
             true,
             true,
             Some(&json!({ "type": "ephemeral" })),

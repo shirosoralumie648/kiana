@@ -47,6 +47,9 @@ hmac = { workspace = true }
 # Bedrock 手写 `application/vnd.amazon.eventstream` 分帧的 prelude/message CRC32 校验。
 crc32fast = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 # Unix stdin readiness and diagnostic codes without stable std equivalents.
 libc = { workspace = true }
@@ -59,6 +62,7 @@ sha2 = { workspace = true }
 chrono = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ring = { workspace = true }
 tokio = { workspace = true }
 # HTTP 默认实现（src/http/reqwest_client.rs）。provider 适配层仍只依赖 `http::HttpClient`，
 # 这里只是让 crate 自带一个可用的实现；`fetch` 注入点保持不变（docs/wiki/reference/ARCHITECTURE.md §8 第 19 条）。
@@ -81,6 +85,10 @@ wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
 wasm-streams = { workspace = true }
 web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "Headers", "ReadableStream", "Request", "RequestInit", "RequestRedirect", "Response"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Disposable signing keys for the loopback OIDC fixture.
+aws-lc-rs = { workspace = true }
 
 [dev-dependencies]
 # `#[tokio::test(start_paused = true)]`（`auth/oauth/device-code.rs` 的假时钟测试）。

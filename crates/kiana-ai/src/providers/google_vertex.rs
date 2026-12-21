@@ -4,8 +4,8 @@
 //!
 //! # 特殊之处
 //!
-//! 多数只支持 API key 的 provider 复用 `env_api_key_auth`；少数（Bedrock、Anthropic、
-//! OpenAI Codex、Cloudflare 等）使用自定义鉴权或只有 OAuth。Vertex 的身份有两条来源：
+//! 多数只支持 API key 的 provider 复用 `env_api_key_auth`。Bedrock、Cloudflare 等
+//! 渠道各自处理平台鉴权。Vertex 的身份有两条来源：
 //! 显式 API key，或 Google Application Default Credentials（ADC）。ADC 本身不向请求头填
 //! token——真正的 OAuth2 token 由 `api/google_vertex` 在请求时按 ADC 文件自行获取。因此
 //! 这里的鉴权只负责「判断哪种方式可用」，并把 project/location/credentials 路径经

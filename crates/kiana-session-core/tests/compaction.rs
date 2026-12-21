@@ -2046,11 +2046,11 @@ fn projected_cut_point_scenarios_match_ts_reference_golden() {
 
 /// TS: it("should generate a compaction result for the large session")
 #[tokio::test]
-#[ignore = "requires live ANTHROPIC_OAUTH_TOKEN"]
+#[ignore = "requires live ANTHROPIC_API_KEY"]
 async fn should_generate_a_compaction_result_for_the_large_session() {
     let entries = load_large_session_entries();
     let model = kiana_ai::compat::get_model("anthropic", "claude-sonnet-4-5").expect("model");
-    let api_key = std::env::var("ANTHROPIC_OAUTH_TOKEN").expect("ANTHROPIC_OAUTH_TOKEN");
+    let api_key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY");
 
     let preparation =
         prepare_compaction(&entries, &DEFAULT_COMPACTION_SETTINGS).expect("preparation");
@@ -2079,12 +2079,12 @@ async fn should_generate_a_compaction_result_for_the_large_session() {
 
 /// TS: it("should produce valid session after compaction")
 #[tokio::test]
-#[ignore = "requires live ANTHROPIC_OAUTH_TOKEN"]
+#[ignore = "requires live ANTHROPIC_API_KEY"]
 async fn should_produce_valid_session_after_compaction() {
     let entries = load_large_session_entries();
     let loaded = build_session_context(&entries, LeafId::Unspecified, None);
     let model = kiana_ai::compat::get_model("anthropic", "claude-sonnet-4-5").expect("model");
-    let api_key = std::env::var("ANTHROPIC_OAUTH_TOKEN").expect("ANTHROPIC_OAUTH_TOKEN");
+    let api_key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY");
 
     let preparation =
         prepare_compaction(&entries, &DEFAULT_COMPACTION_SETTINGS).expect("preparation");

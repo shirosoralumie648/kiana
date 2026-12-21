@@ -1,15 +1,19 @@
 //! Project trust and provider credentials are local interactions. Never put a
 //! key into the composer, undo buffers, command history, session or RPC.
 use super::*;
+use crate::cli::provider_login;
 use crate::credential_store_factory::InvocationCredentialStore;
 use crate::ephemeral::{SecretString, clear_credential};
+use kiana_ai::auth::login::LoginMethod;
 use kiana_ai::auth::types::{ApiKeyCredential, AuthOperationOptions, Credential};
 use kiana_config::trust::manager::{ProjectTrustStore, get_project_trust_options, normalize_cwd};
 use kiana_config::trust::project_trust::save_project_trust_prompt_result;
 
 #[derive(Default)]
 pub(super) struct Account {
-    provider: String,
+    pub(super) provider: String,
+    pub(super) flow: Option<authorization::Flow>,
+    pub(super) resume: Option<Box<upstream::Wizard>>,
     pub(super) key: Option<SecretString>,
     directory: String,
     validation: Option<tokio::task::JoinHandle<Result<SecretString, String>>>,
@@ -137,8 +141,8 @@ impl Ui {
         Ok(())
     }
 
-    pub(super) fn provider_panel(&mut self, logout: bool, args: &str) -> Result<(), String> {
-        self.local_settings()?;
+    pub(super) async fn provider_panel(&mut self, logout: bool, args: &str) -> Result<(), String> {
+        let settings = self.local_settings()?;
         if args.contains(char::is_whitespace) {
             return Err("命令只接受渠道名。请在专用输入框粘贴密钥。".into());
         }
@@ -151,7 +155,22 @@ impl Ui {
             .collect::<Vec<_>>();
         ids.extend(runtime.get_registered_provider_ids());
         ids.extend(runtime.get_models(None).into_iter().map(|m| m.provider));
+        let legacy = logout
+            && runtime
+                .list_credentials(Default::default())
+                .await
+                .is_ok_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.provider_id == "openai-codex")
+                });
+        if legacy {
+            ids.push("openai-codex".into());
+        }
         ids.retain(|id| !id.is_empty() && id != kiana_config::cloud::CLOUD_PROVIDER);
+        if !logout {
+            ids.extend(["ollama".to_owned(), "lmstudio".to_owned()]);
+        }
         ids.sort_unstable();
         ids.dedup();
         ids.sort_by_key(|p| model.as_ref().is_none_or(|m| m.provider != *p));
@@ -161,17 +180,41 @@ impl Ui {
             }
             return Err("未找到这个渠道。使用 /login 查看可用渠道。".into());
         }
-        let rows = ids
-            .into_iter()
-            .map(|id| {
-                let hint = if runtime.has_configured_auth(&id) {
-                    "已配置"
-                } else {
-                    "使用 API 密钥"
-                };
-                Choice::new(&id, &id, hint)
-            })
-            .collect();
+        let mut rows = Vec::new();
+        let mut saved = None;
+        for id in ids {
+            let method = runtime.provider_login_method(&id);
+            let detected = runtime.has_configured_auth(&id);
+            if method == LoginMethod::Legacy && !legacy {
+                continue;
+            }
+            let mut hint = method.describe(detected);
+            if runtime.is_using_oauth(&id) && method.interactive() {
+                if saved.is_none() {
+                    saved = InvocationCredentialStore::open(&settings, true)
+                        .await
+                        .ok()
+                        .map(|s| s.store());
+                }
+                if let Some(store) = &saved
+                    && let Ok(Some(credential)) = store.read(&id, Default::default()).await
+                {
+                    hint = format!(
+                        "{} · {}",
+                        method.label(),
+                        provider_login::signed_in(&credential)
+                    );
+                    clear_credential(credential);
+                }
+            } else if method == LoginMethod::ApiKey
+                && !logout
+                && let Some(link) = provider_login::key_page(runtime, &id)
+            {
+                hint.push_str(" · ");
+                hint.push_str(link);
+            }
+            rows.push(Choice::new(&id, &id, &hint));
+        }
         self.open_panel(if logout { Panel::Logout } else { Panel::Login }, rows);
         Ok(())
     }
@@ -193,15 +236,92 @@ impl Ui {
                 ],
             );
         } else {
-            self.open_panel(
-                Panel::Key,
-                vec![Choice::new(
-                    "save",
-                    &format!("{provider}  ·  粘贴 API 密钥"),
-                    "Enter 登录   Ctrl+U 清空   Esc 取消",
-                )],
-            );
+            let runtime = self.session.model_runtime();
+            let method = runtime.provider_login_method(provider);
+            if method == LoginMethod::ApiKey {
+                return self.login_choice("key");
+            }
+            let mut rows = vec![];
+            if method.interactive() {
+                rows.push(Choice::new(
+                    "web",
+                    method.label(),
+                    if provider_login::headless() {
+                        "SSH · 复制链接，在其他设备上授权"
+                    } else {
+                        "打开浏览器，或粘贴回调地址"
+                    },
+                ));
+            } else {
+                let description = method.describe(runtime.has_configured_auth(provider));
+                rows.push(Choice::new("dismiss", &description, method.guidance()));
+            }
+            if method.interactive()
+                || method.cloud()
+                    && runtime
+                        .get_provider(provider)
+                        .is_some_and(|p| p.auth().api_key.is_some())
+            {
+                rows.push(Choice::new(
+                    "key",
+                    "使用 API 密钥",
+                    provider_login::setup_link(runtime, provider),
+                ));
+            }
+            if method == LoginMethod::Local {
+                rows.push(Choice::new(
+                    "local",
+                    "添加本机服务",
+                    "配置服务地址并读取模型",
+                ));
+            }
+            if method == LoginMethod::Legacy {
+                rows.push(Choice::new(
+                    "openai",
+                    "转到 OpenAI",
+                    "使用 ChatGPT 或 API 密钥",
+                ));
+            }
+            self.open_panel(Panel::LoginMethod, rows);
         }
+        Ok(())
+    }
+
+    pub(super) fn login_choice(&mut self, id: &str) -> Result<(), String> {
+        let provider = self.account.provider.clone();
+        match id {
+            "web" => return self.authorize(&provider),
+            "local" => return self.add_upstream(),
+            "openai" => return self.provider_choice(false, "openai"),
+            "key" => self.open_panel(
+                Panel::Key,
+                vec![
+                    Choice::new(
+                        "save",
+                        &format!("{provider}  ·  粘贴 API 密钥"),
+                        "Enter 登录   Ctrl+U 清空   Esc 取消",
+                    ),
+                    Choice::new(
+                        "help",
+                        "申请密钥 · Ctrl+O 复制",
+                        provider_login::setup_link(self.session.model_runtime(), &provider),
+                    ),
+                ],
+            ),
+            _ => self.close_picker(),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn copy_key_page(&mut self) -> Result<(), String> {
+        let provider = &self.account.provider;
+        let runtime = self.session.model_runtime();
+        let url =
+            provider_login::key_page(runtime, provider).ok_or("请向该渠道的管理员申请凭据。")?;
+        kiana_core::clipboard::copy_to_clipboard(url)
+            .await
+            .map_err(|_| format!("请手动复制 {url}"))?;
+        self.notice = format!("已复制 {url}");
         Ok(())
     }
 
@@ -240,6 +360,9 @@ impl Ui {
     }
 
     pub(super) async fn poll_login(&mut self) -> bool {
+        if self.account.flow.is_some() {
+            return self.poll_authorization().await;
+        }
         if !self
             .account
             .validation
@@ -277,9 +400,10 @@ impl Ui {
     }
 
     pub(super) async fn logout_provider(&mut self) -> Result<(), String> {
-        self.local_settings()?;
+        let settings = self.local_settings()?;
         let name = self.account.provider.clone();
         self.close_picker();
+        let warning = provider_login::revocation_warning(&settings, &name, false).await;
         let runtime = self.session.model_runtime();
         runtime
             .logout(&name, Default::default())
@@ -289,6 +413,9 @@ impl Ui {
             .remove_runtime_api_key(&name, Default::default())
             .await
             .map_err(|_| "本次会话凭据刷新失败。")?;
+        if let Some(warning) = warning {
+            self.notice = warning.into();
+        }
         self.feed.note(
             false,
             format!("已退出 {name}。环境变量和手写的渠道配置仍然有效。"),

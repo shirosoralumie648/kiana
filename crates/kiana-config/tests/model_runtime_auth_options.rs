@@ -312,7 +312,8 @@ async fn projects_provider_owned_methods_names_and_status() {
 
     let anthropic = runtime.get_provider("anthropic").expect("anthropic");
     assert_eq!(anthropic.name(), "Anthropic");
-    assert!(anthropic.auth().oauth.is_some());
+    assert!(anthropic.auth().oauth.is_none());
+    assert!(anthropic.auth().api_key.is_some());
 
     let gateway = runtime
         .get_provider("cloudflare-ai-gateway")
@@ -328,14 +329,16 @@ async fn projects_provider_owned_methods_names_and_status() {
 
     let codex = runtime.get_provider("openai-codex").expect("codex");
     assert!(codex.auth().api_key.is_none());
+    assert!(codex.auth().oauth.is_none());
 }
 
 #[tokio::test]
 async fn attaches_the_providers_active_auth_status_to_every_method_option() {
     let runtime = runtime_with_store(Arc::new(AuthStorage::in_memory(auth_data_from_value(
         json!({
-            "anthropic": {
+            "openai": {
                 "type": "oauth",
+                "clientId":"oaiapp_kiana_fixture","issuer":"https://auth.openai.com","subject":"fixture","scopes":["chatgpt.tokens.use.direct"],
                 "access": "access",
                 "refresh": "refresh",
                 "expires": now_ms() + 60_000
@@ -344,15 +347,15 @@ async fn attaches_the_providers_active_auth_status_to_every_method_option() {
     ))))
     .await;
 
-    let anthropic = runtime.get_provider("anthropic").expect("anthropic");
+    let openai = runtime.get_provider("openai").expect("openai");
     let methods = [
-        anthropic.auth().oauth.is_some(),
-        anthropic.auth().api_key.is_some(),
+        openai.auth().oauth.is_some(),
+        openai.auth().api_key.is_some(),
     ];
     assert_eq!(methods, [true, true]);
 
     let check = runtime
-        .check_auth("anthropic", AuthOperationOptions::default())
+        .check_auth("openai", AuthOperationOptions::default())
         .await
         .expect("check")
         .expect("configured");
@@ -363,10 +366,11 @@ async fn attaches_the_providers_active_auth_status_to_every_method_option() {
 async fn distinguishes_subscription_oauth_from_generic_oauth_sign_in() {
     let runtime = runtime_with_store(Arc::new(AuthStorage::in_memory(auth_data_from_value(
         json!({
-            "anthropic": {
+            "openai": {
                 "type": "oauth",
-                "access": "anthropic-access",
-                "refresh": "anthropic-refresh",
+                "clientId":"oaiapp_kiana_fixture","issuer":"https://auth.openai.com","subject":"fixture","scopes":["chatgpt.tokens.use.direct"],
+                "access": "openai-access",
+                "refresh": "openai-refresh",
                 "expires": now_ms() + 60 * 60_000
             },
             "openrouter": {
@@ -385,12 +389,85 @@ async fn distinguishes_subscription_oauth_from_generic_oauth_sign_in() {
     ))))
     .await;
 
-    assert!(runtime.is_using_oauth("anthropic"));
-    assert!(runtime.is_using_subscription("anthropic"));
+    assert!(runtime.is_using_oauth("openai"));
+    assert!(runtime.is_using_subscription("openai"));
     assert!(runtime.is_using_oauth("openrouter"));
     assert!(!runtime.is_using_subscription("openrouter"));
     assert!(runtime.is_using_oauth("radius"));
     assert!(!runtime.is_using_subscription("radius"));
+}
+
+#[tokio::test]
+async fn caller_supplied_urls_cannot_inherit_a_hosted_login() {
+    let runtime = runtime_with_store(Arc::new(AuthStorage::in_memory(auth_data_from_value(
+        json!({
+            "openai":{"type":"oauth","clientId":"oaiapp_kiana_fixture","issuer":"https://auth.openai.com","subject":"fixture","scopes":["chatgpt.tokens.use.direct"], "access":"chatgpt-fixture","refresh":"unused","expires":now_ms()+3_600_000},
+            "openrouter":{"type":"oauth","access":"router-fixture","refresh":"","expires":9007199254740991i64}
+        }),
+    )))).await;
+    for id in ["openai", "openrouter"] {
+        let mut model = runtime.get_models(Some(id)).into_iter().next().unwrap();
+        assert!(
+            runtime
+                .get_auth_for_model(&model, Default::default())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        model.base_url = "http://127.0.0.1:1/v1".into();
+        assert!(
+            runtime
+                .get_auth_for_model(&model, Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .prepare_request(&model, Default::default())
+                .await
+                .is_err()
+        );
+        let prepared = runtime
+            .prepare_request(
+                &model,
+                kiana_ai::models::ModelsStreamOptions {
+                    base: StreamOptions {
+                        api_key: Some("private-key".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.options.api_key.as_deref(), Some("private-key"));
+    }
+}
+
+#[tokio::test]
+async fn retired_subscription_tokens_are_not_usable_by_the_runtime() {
+    for id in ["anthropic", "openai-codex"] {
+        let runtime = runtime_with_store(Arc::new(AuthStorage::in_memory(auth_data_from_value(
+            json!({(id):{"type":"oauth","access":"retired", "refresh":"unused","expires":now_ms()+3_600_000}}),
+        )))).await;
+        assert!(!runtime.is_using_oauth(id));
+        assert!(!runtime.is_using_subscription(id));
+        assert!(
+            runtime
+                .check_auth(id, Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .get_auth_for_provider(id, Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]

@@ -42,7 +42,7 @@ impl Ui {
     }
 
     pub(super) fn picker_lines(
-        &self,
+        &mut self,
         kind: Picker,
         w: usize,
         cap: usize,
@@ -51,6 +51,9 @@ impl Ui {
     ) -> Vec<String> {
         if cap == 0 {
             return vec![];
+        }
+        if kind == Picker::Panel(super::Panel::Authorize) {
+            return self.authorization_lines(w, cap, hits, y);
         }
         if kind == Picker::Panel(super::Panel::Memory) {
             return self.memory_review_lines(w, cap, hits, y);
@@ -150,4 +153,21 @@ impl Ui {
         }
         lines
     }
+}
+
+/// Reserve the visible footer and give the active picker the remaining area.
+pub(super) fn capacity(kind: Picker, rows: usize, used: usize) -> usize {
+    let footer = if kind == Picker::Panel(super::Panel::Authorize) && rows < 7 {
+        usize::from(rows >= 4)
+    } else {
+        2
+    };
+    let limit = match kind {
+        Picker::Files
+        | Picker::Resources
+        | Picker::Skills
+        | Picker::Panel(super::Panel::Memory | super::Panel::Authorize) => 30,
+        _ => 9,
+    };
+    rows.saturating_sub(used + footer).min(limit)
 }

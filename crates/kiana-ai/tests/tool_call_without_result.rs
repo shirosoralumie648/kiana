@@ -346,8 +346,8 @@ qwen_family!(
 );
 
 group!(
-    anthropic_oauth,
-    "live Anthropic OAuth (anthropic credential)",
+    anthropic_stored_key,
+    "live Anthropic with stored developer API key",
     {
         let Some(token) = common::oauth::resolve_api_key("anthropic") else {
             return;
@@ -391,13 +391,13 @@ group!(bedrock, "live Amazon Bedrock (AWS credentials)", {
 });
 
 group!(
-    openai_codex,
-    "live OpenAI Codex OAuth (openai-codex credential)",
+    openai_chatgpt,
+    "live Sign in with ChatGPT (registered openai credential)",
     {
-        let Some(token) = common::oauth::resolve_api_key("openai-codex") else {
+        let Some(token) = common::oauth::chatgpt_token().await else {
             return;
         };
-        let llm = model("openai-codex", "gpt-6.1-sol");
+        let llm = model("openai", "gpt-6.1-sol");
         let options = StreamOptions {
             api_key: Some(token),
             ..StreamOptions::default()

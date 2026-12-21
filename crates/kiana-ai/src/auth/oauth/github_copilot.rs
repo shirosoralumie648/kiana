@@ -73,10 +73,7 @@ use crate::providers::catalog;
 use crate::utils::abort::AbortScope;
 use crate::utils::sleep::sleep;
 
-/// `CLIENT_ID`（`atob("SXYxLmI1MDdhMDhjODdlY2ZlOTg=")`）。
-///
-/// GitHub OAuth App 的公开标识；设备码流程不需要 client secret（`docs/wiki/reference/spec/ai-auth.md` §4.3.4）。
-const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+pub use crate::auth::login::copilot_application_id as application_id;
 
 /// `COPILOT_HEADERS`。
 ///
@@ -640,6 +637,7 @@ async fn fetch_github_copilot_models(
 /// 宿主用系统浏览器打开，不能是 `file:`/`javascript:` 或裸命令。
 /// 两条 URI 校验失败路径共用同一句文案。
 async fn start_device_flow(
+    client_id: &str,
     fetch: &dyn OAuthFetch,
     domain: &str,
     signal: &AbortScope,
@@ -651,7 +649,7 @@ async fn start_device_flow(
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("User-Agent", "GitHubCopilotChat/0.35.0")
         .body(
-            crate::auth::oauth::form_urlencode(&[("client_id", CLIENT_ID), ("scope", "read:user")])
+            crate::auth::oauth::form_urlencode(&[("client_id", client_id), ("scope", "read:user")])
                 .into_bytes(),
         );
     let data = fetch_json(fetch, &urls.device_code_url, init, signal).await?;
@@ -720,6 +718,7 @@ async fn start_device_flow(
 /// 闭包必须 `Send + Sync + 'static` 且可重复调用，因此每轮都重新 clone
 /// `fetch`/`signal`/`device` 并在内部重建请求。
 async fn poll_for_github_access_token(
+    client_id: &'static str,
     fetch: Arc<dyn OAuthFetch>,
     clock: Arc<dyn AuthClock>,
     domain: String,
@@ -744,7 +743,7 @@ async fn poll_for_github_access_token(
                     .header("User-Agent", "GitHubCopilotChat/0.35.0")
                     .body(
                         crate::auth::oauth::form_urlencode(&[
-                            ("client_id", CLIENT_ID),
+                            ("client_id", client_id),
                             ("device_code", &device.device_code),
                             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                         ])
@@ -1012,33 +1011,18 @@ async fn enable_github_copilot_models(
 /// - 最终 `availableModelIds` = 目录 available + 成功启用，按首次出现顺序去重；
 /// - 中止（设备轮询、换 token、目录、策略任一步）都会以中止错误结束登录。
 async fn login_github_copilot(
+    client_id: &'static str,
     fetch: Arc<dyn OAuthFetch>,
     clock: Arc<dyn AuthClock>,
     interaction: &dyn AuthInteraction,
 ) -> Result<OAuthCredential, AuthError> {
     let signal = interaction.signal();
-    let input = interaction
-        .prompt(AuthPromptRequest::new(AuthPrompt::Text {
-            message: "GitHub Enterprise URL/domain (blank for github.com)".into(),
-            placeholder: Some("company.ghe.com".into()),
-        }))
-        .await?;
-    // prompt 可能因取消而失败；这里再检查一次 signal，保持与 TS 相同的检查点。
-    if signal.is_aborted() {
-        return Err(AuthError::new("Login cancelled"));
-    }
-
-    // 空输入合法（表示 github.com）；非空却解析不出 hostname 才是错误。
-    let trimmed = js_trim(&input);
-    let enterprise_domain = normalize_domain(&input);
-    if !trimmed.is_empty() && enterprise_domain.is_none() {
-        return Err(AuthError::new("Invalid GitHub Enterprise URL/domain"));
-    }
+    let enterprise_domain = enterprise_prompt(interaction).await?;
     let domain = enterprise_domain
         .clone()
         .unwrap_or_else(|| "github.com".to_string());
 
-    let device = start_device_flow(fetch.as_ref(), &domain, signal).await?;
+    let device = start_device_flow(client_id, fetch.as_ref(), &domain, signal).await?;
     // 设备码事件先于轮询发出：宿主据此展示用户码并打开验证页。两个 on_confirm 选项不传，
     // 表示由宿主采用默认行为。
     interaction.notify(&AuthEvent::DeviceCode {
@@ -1051,6 +1035,7 @@ async fn login_github_copilot(
     });
 
     let github_access_token = poll_for_github_access_token(
+        client_id,
         Arc::clone(&fetch),
         Arc::clone(&clock),
         domain.clone(),
@@ -1115,6 +1100,27 @@ async fn login_github_copilot(
     Ok(credential)
 }
 
+async fn enterprise_prompt(interaction: &dyn AuthInteraction) -> Result<Option<String>, AuthError> {
+    let input = interaction
+        .prompt(AuthPromptRequest::new(AuthPrompt::Text {
+            message: "GitHub Enterprise URL/domain (blank for github.com)".into(),
+            placeholder: Some("company.ghe.com".into()),
+        }))
+        .await?;
+    // prompt 可能因取消而失败；这里再检查一次 signal，保持与 TS 相同的检查点。
+    if interaction.signal().is_aborted() {
+        return Err(AuthError::new("Login cancelled"));
+    }
+
+    // 空输入合法（表示 github.com）；非空却解析不出 hostname 才是错误。
+    let trimmed = js_trim(&input);
+    let enterprise_domain = normalize_domain(&input);
+    if !trimmed.is_empty() && enterprise_domain.is_none() {
+        return Err(AuthError::new("Invalid GitHub Enterprise URL/domain"));
+    }
+    Ok(enterprise_domain)
+}
+
 /// `copilotEnterpriseDomain(credential)`。
 ///
 /// 读取 `extra["enterpriseUrl"]` 并重新规范化：凭证可能来自磁盘（`auth.json`），不保证仍是
@@ -1134,6 +1140,7 @@ fn copilot_enterprise_domain(credential: &OAuthCredential) -> Option<String> {
 /// 无副作用地从凭证推导 `api_key` 与 base URL。两个依赖都以 `Arc<dyn ...>` 保存，实例可
 /// 跨线程共享；`new()` 用默认 reqwest 传输与系统时钟，其余构造器供测试注入。
 pub struct GitHubCopilotOAuth {
+    client_id: Option<&'static str>,
     fetch: Arc<dyn OAuthFetch>,
     clock: Arc<dyn AuthClock>,
 }
@@ -1143,25 +1150,29 @@ impl GitHubCopilotOAuth {
     ///
     /// `default_oauth_fetch()` 在测试里可被 `set_default_oauth_fetch_for_tests` 顶替。
     pub fn new() -> Self {
-        GitHubCopilotOAuth {
-            fetch: default_oauth_fetch(),
-            clock: Arc::new(SystemAuthClock),
-        }
+        Self::with_fetch(default_oauth_fetch())
     }
 
     /// 注入传输（测试用），时钟保持系统时钟。
     pub fn with_fetch(fetch: Arc<dyn OAuthFetch>) -> Self {
-        GitHubCopilotOAuth {
-            fetch,
-            clock: Arc::new(SystemAuthClock),
-        }
+        Self::with_dependencies(fetch, Arc::new(SystemAuthClock))
     }
 
     /// 同时注入传输与时钟（测试用）。
     ///
     /// 测试用它注入脚本化 fetch 与虚拟时钟，精确控制超时/退避时序并断言请求头与 body。
     pub fn with_dependencies(fetch: Arc<dyn OAuthFetch>, clock: Arc<dyn AuthClock>) -> Self {
-        GitHubCopilotOAuth { fetch, clock }
+        GitHubCopilotOAuth {
+            fetch,
+            clock,
+            client_id: application_id(),
+        }
+    }
+
+    /// For hosts that register their own device application.
+    pub fn with_application_id(mut self, client_id: &'static str) -> Self {
+        self.client_id = Some(client_id);
+        self
     }
 }
 
@@ -1191,6 +1202,9 @@ impl OAuthAuth for GitHubCopilotOAuth {
         _options: &LoginOptions,
     ) -> Result<OAuthCredential, AuthError> {
         login_github_copilot(
+            self.client_id.filter(|id| !id.is_empty()).ok_or_else(|| {
+                AuthError::new("GitHub OAuth App is not configured for this build")
+            })?,
             Arc::clone(&self.fetch),
             Arc::clone(&self.clock),
             interaction,

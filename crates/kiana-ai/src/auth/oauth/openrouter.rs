@@ -43,7 +43,7 @@
 //! # 边界与失败模式
 //!
 //! - 预取消（signal 已 abort）时在启动服务器之前返回 `Login cancelled`，且不发任何事件；
-//!   回调服务器启动失败（地址/端口问题）直接上抛，没有 Codex 那样的“回退到粘贴”。
+//!   回调服务器启动失败（地址/端口问题）时，返回错误并结束本次登录。
 //! - key 兑换有 30 秒超时；超时文案固定为
 //!   `OpenRouter OAuth token exchange timed out`。
 //! - 回调页面与登录 future 共享同一次兑换的结果：页面显示失败（502）时登录也失败。
@@ -57,11 +57,8 @@
 //! # 注意事项
 //!
 //! - 常量、请求字段顺序与错误文案按 docs/wiki/reference/spec/ai-auth.md §2.14 逐字对齐，改动会破坏差分测试。
-//! - 回调服务器绑定 `oauth_callback_host()`（环境变量 `KIANA_OAUTH_CALLBACK_HOST`，默认
-//!   `127.0.0.1`）；`callback_url` 里的主机也来自它。跨机器登录时要把它设成浏览器能访问
-//!   的地址，或改用粘贴。
-//! - 随机回调路径依赖 UUID v4 的不可预测性；不要换成固定的 `/oauth/callback`，否则无关
-//!   请求也可能触发兑换（TS 注释明确它是“防止误请求完成登录”的手段）。
+//! - 只在随机本机端口和随机回调路径接受授权。SSH 用户可以粘贴同一次请求的跳转地址或授权码。
+//! - 交换失败时不回显响应体，以免将密钥写到终端或浏览器页面。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,57 +104,36 @@ const TOKEN_EXCHANGE_TIMEOUT_MS: u64 = 30_000;
 /// 序列化到 `auth.json` 不会丢精度（黄金 fixture 锁定 `9007199254740991`）。
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// `parseAuthorizationInput(input)`：URL → `code=` 串 → trim 后的整串。
-///
-/// 优先级与返回值：
-/// 1. 能按绝对 URL 解析 → 只取 `code` 查询参数；没有 `code` 返回 `None`（**不会**退回把
-///    整串当授权码）；
-/// 2. 含子串 `code=` → 按 `URLSearchParams` 语义解码（`+` 变空格、`%XX` 解码），取第一个
-///    `code` 键；缺失返回 `None`；
-/// 3. 其他情况返回 `js_trim` 后的整串（裸授权码）；输入全是空白时在入口就返回 `None`。
-///
-/// 与 anthropic/openai-codex 共用的同名解析器不同：这里没有 `#state` 分支，也不返回
-/// `state`——OpenRouter 不校验 state，防误触发依赖随机回调路径。
-fn parse_authorization_input(input: &str) -> Option<String> {
+/// A pasted redirect must match this login's one-use loopback destination.
+/// A bare code or form query is also accepted for SSH clients.
+fn parse_authorization_input(input: &str, expected: &str) -> Option<String> {
     let value = js_trim(input);
-    if value.is_empty() {
+    if value.is_empty() || value.len() > 16 * 1024 || value.chars().any(char::is_control) {
         return None;
     }
-    if let Ok(url) = url::Url::parse(value) {
-        return crate::auth::oauth::query_param(&url, "code");
+    let query = if url::Url::parse(value).is_ok() {
+        let (uri, query) = value.split_once('?')?;
+        if uri != expected || query.contains('#') {
+            return None;
+        }
+        query
+    } else if value.contains("code=") {
+        value
+    } else {
+        return (!value.chars().any(char::is_whitespace)).then(|| value.to_owned());
+    };
+    let mut code = None;
+    for (k, v) in form_urldecode(query) {
+        if k == "error" {
+            return None;
+        }
+        if k == "code"
+            && (v.is_empty() || v.chars().any(char::is_control) || code.replace(v).is_some())
+        {
+            return None;
+        }
     }
-    if value.contains("code=") {
-        return form_urldecode(value)
-            .into_iter()
-            .find(|(key, _)| key == "code")
-            .map(|(_, value)| value);
-    }
-    Some(value.to_string())
-}
-
-/// `errorDetail(body)`：`error_description` → `message` → `error`（字符串）→ `error.message`。
-///
-/// 只接受字符串值：数字、数组等一律跳过。`error` 是对象时才取它的 `message`；数组不算
-/// 对象（与 TS 的 `typeof error === "object" && !Array.isArray(error)` 一致）。
-/// 返回空串是可能的，调用方用 `filter(|detail| !detail.is_empty())` 决定是否追加后缀。
-fn error_detail(body: &Value) -> Option<String> {
-    let field = |name: &str| crate::auth::oauth::object_field(body, name);
-    if let Some(value) = field("error_description").and_then(Value::as_str) {
-        return Some(value.to_string());
-    }
-    if let Some(value) = field("message").and_then(Value::as_str) {
-        return Some(value.to_string());
-    }
-    if let Some(value) = field("error").and_then(Value::as_str) {
-        return Some(value.to_string());
-    }
-    if let Some(error) = field("error").filter(|error| matches!(error, Value::Object(_)))
-        && let Some(message) =
-            crate::auth::oauth::object_field(error, "message").and_then(Value::as_str)
-    {
-        return Some(message.to_string());
-    }
-    None
+    code
 }
 
 /// `exchangeAuthorizationCode(code, verifier, signal)`。
@@ -173,8 +149,7 @@ fn error_detail(body: &Value) -> Option<String> {
 /// - signal 已中止（入口检查或 fetch 失败后复查）→ `Login cancelled`；
 /// - 30 秒未完成 → `OpenRouter OAuth token exchange timed out`；
 /// - 2xx 但响应体不是合法 JSON → `OpenRouter OAuth returned invalid JSON`；
-/// - 非 2xx → `OpenRouter OAuth key exchange failed (HTTP <status>)`，解析出的 detail
-///   非空时追加 `: <detail>`；
+/// - 非 2xx → 只保留 HTTP 状态码。
 /// - 2xx 但 `key` 缺失/为空/非字符串 → `OpenRouter OAuth response carries no "key"`。
 async fn exchange_authorization_code(
     fetch: &dyn OAuthFetch,
@@ -241,19 +216,21 @@ async fn exchange_authorization_code(
     }
 
     if !response.ok() {
-        // TS：`${detail ? `: ${detail}` : ""}` —— 空串 detail 不追加后缀。
-        let detail = error_detail(&parsed_body).filter(|detail| !detail.is_empty());
         return Err(AuthError::new(format!(
-            "OpenRouter OAuth key exchange failed (HTTP {}){}",
-            response.status,
-            detail
-                .map(|detail| format!(": {detail}"))
-                .unwrap_or_default()
+            "OpenRouter OAuth key exchange failed (HTTP {})",
+            response.status
         )));
+    }
+    if signal.is_aborted() {
+        return Err(AuthError::new("Login cancelled"));
     }
 
     let key = crate::auth::oauth::object_field(&parsed_body, "key").and_then(Value::as_str);
-    let Some(key) = key.filter(|key| !key.is_empty()) else {
+    let Some(key) = key.filter(|key| {
+        !key.is_empty()
+            && key.len() <= 16 * 1024
+            && !key.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) else {
         return Err(AuthError::new(
             "OpenRouter OAuth response carries no \"key\"",
         ));
@@ -328,10 +305,10 @@ impl OpenRouterOAuth {
         let complete_signal = signal.clone();
         let callback = start_oauth_callback_server(OAuthCallbackServerOptions::<OAuthCredential> {
             provider_name: "OpenRouter".into(),
-            host: oauth_callback_host(),
+            host: "127.0.0.1".into(),
             port: 0,
             path: callback_path,
-            redirect_host: None,
+            redirect_host: Some(oauth_callback_host()),
             state: None,
             complete: Arc::new(move |code| {
                 let fetch = Arc::clone(&fetch);
@@ -387,7 +364,7 @@ impl OpenRouterOAuth {
                 CallbackOrManualInput::Callback(credential) => return Ok(credential),
                 CallbackOrManualInput::Manual(input) => input,
             };
-            let Some(code) = parse_authorization_input(&input).filter(|code| !code.is_empty()) else {
+            let Some(code) = parse_authorization_input(&input,&redirect_uri).filter(|code| !code.is_empty()) else {
                 return Err(AuthError::new("Missing authorization code"));
             };
             interaction.notify(&AuthEvent::Progress {
@@ -460,33 +437,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_url_form_and_bare_codes() {
-        assert_eq!(
-            parse_authorization_input("https://openrouter.ai/x?code=abc&state=1").as_deref(),
-            Some("abc")
-        );
-        assert_eq!(
-            parse_authorization_input("code=abc&x=1").as_deref(),
-            Some("abc")
-        );
-        assert_eq!(
-            parse_authorization_input("  manual-code  ").as_deref(),
-            Some("manual-code")
-        );
-        assert_eq!(parse_authorization_input("   "), None);
-    }
-
-    #[test]
-    fn error_detail_prefers_description() {
-        let body = crate::auth::oauth::json_object(vec![
-            ("message", Value::String("msg".into())),
-            ("error_description", Value::String("desc".into())),
-        ]);
-        assert_eq!(error_detail(&body).as_deref(), Some("desc"));
-        let body = crate::auth::oauth::json_object(vec![(
-            "error",
-            crate::auth::oauth::json_object(vec![("message", Value::String("inner".into()))]),
-        )]);
-        assert_eq!(error_detail(&body).as_deref(), Some("inner"));
+    fn parses_codes_only_from_this_callback_or_manual_input() {
+        let own = "http://127.0.0.1:4567/oauth/callback/fixture";
+        for s in [
+            format!("{own}?code=abc"),
+            "code=abc&state=1".into(),
+            "  abc  ".into(),
+        ] {
+            assert_eq!(parse_authorization_input(&s, own).as_deref(), Some("abc"));
+        }
+        for s in [
+            "",
+            "https://example.org/?code=abc",
+            "http://127.0.0.1:4567/other?code=abc",
+            "code=abc&code=def",
+            "?error=denied&code=abc",
+        ] {
+            assert_eq!(parse_authorization_input(s, own), None);
+        }
     }
 }

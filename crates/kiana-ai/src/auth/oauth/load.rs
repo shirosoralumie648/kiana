@@ -1,4 +1,4 @@
-//! auth/oauth/load.ts——九个 OAuth 流程的加载入口。
+//! auth/oauth/load.ts——七个 OAuth 流程的加载入口。
 //!
 //! TS 用变量 specifier 的 `import()` 把 Node-only 流程代码挡在浏览器 bundle 之外；Rust 没有
 //! 动态 import，`load_*` 直接返回内置实现（每个流程一个模块级单例，与 TS 的模块级
@@ -27,7 +27,7 @@
 //!
 //! # 并发与全局状态
 //!
-//! - 八个单例用 `LazyLock` 惰性构造（radius 没有单例，按调用新建）：首次被解引用时才解析
+//! - 六个单例用 `LazyLock` 惰性构造（radius 没有单例，按调用新建）：首次被解引用时才解析
 //!   依赖（含 `default_oauth_fetch()`），之后同进程内共享。测试若用
 //!   `set_default_oauth_fetch_for_tests`，必须在第一次加载前。
 //! - 登记表是 `Mutex<Option<Arc<OAuthFlowLoaders>>>`：读路径只在锁内做快照，调用闭包发生
@@ -37,19 +37,17 @@
 //!
 //! # 与 TS 的差异
 //!
-//! - `get_oauth_auth(id)` 是按 id 查询的 Rust 侧入口（TS 只有九个具名 loader），并且
+//! - `get_oauth_auth(id)` 是按 id 查询的 Rust 侧入口（TS 只有七个具名 loader），并且
 //!   **不经过**登记表，总是返回内置实现；radius 是唯一每次新建实例的流程。
 //! - TS 的 loader 返回 `OAuthAuth | Promise<OAuthAuth>`，这里统一成 future。
 
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::auth::helpers::LazyOAuthFuture;
-use crate::auth::oauth::anthropic::AnthropicOAuth;
 use crate::auth::oauth::github_copilot::github_copilot_oauth;
 use crate::auth::oauth::kimi_coding::kimi_coding_oauth;
 use crate::auth::oauth::meta::meta_oauth;
 use crate::auth::oauth::openai_chatgpt::openai_chatgpt_oauth;
-use crate::auth::oauth::openai_codex::openai_codex_oauth;
 use crate::auth::oauth::openrouter::openrouter_oauth;
 use crate::auth::oauth::radius::{RadiusOAuthOptions, create_radius_oauth};
 use crate::auth::oauth::xai::xai_oauth;
@@ -61,14 +59,10 @@ use crate::providers::radius_config::DEFAULT_RADIUS_GATEWAY;
 /// TS 的 `load` 可以是同步值或 Promise；Rust 侧统一返回 `Arc`（没有异步 import 的必要）。
 ///
 /// 每个字段是一个进程级可替换的工厂。闭包必须 `Send + Sync`：表放在全局 `Mutex` 里、
-/// 会被任意线程读取。`builtin_oauth_flow_loaders()` 的前八个条目返回模块单例；`radius`
+/// 会被任意线程读取。`builtin_oauth_flow_loaders()` 的前六个条目返回模块单例；`radius`
 /// 带参数，闭包每次调用都新建实例（不按 gateway 缓存），只有上层 `lazy_oauth` 会按 provider
 /// 缓存一次加载结果。表本身不缓存结果。
 pub struct OAuthFlowLoaders {
-    /// `anthropic`。
-    pub anthropic: Arc<dyn Fn() -> Arc<dyn OAuthAuth> + Send + Sync>,
-    /// `openaiCodex`。
-    pub openai_codex: Arc<dyn Fn() -> Arc<dyn OAuthAuth> + Send + Sync>,
     /// `openaiChatGPT`。
     pub openai_chatgpt: Arc<dyn Fn() -> Arc<dyn OAuthAuth> + Send + Sync>,
     /// `githubCopilot`。
@@ -87,13 +81,11 @@ pub struct OAuthFlowLoaders {
     pub radius: Arc<dyn Fn(RadiusOAuthOptions) -> Arc<dyn OAuthAuth> + Send + Sync>,
 }
 
-/// 模块级单例（TS 的 `export const anthropicOAuth` 等）。
+/// 模块级单例（各授权流程的共享实例）。
 ///
 /// `LazyLock` 在**首次解引用**时构造，构造时会解析流程自己的默认依赖（如
 /// `default_oauth_fetch()`），因此测试替身必须在那之前安装。多个 `load_*` 调用返回同一个
 /// `Arc`（测试 `loaders_return_the_module_singletons` 用 `Arc::ptr_eq` 锁定）。
-static ANTHROPIC: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(|| Arc::new(AnthropicOAuth::new()));
-static OPENAI_CODEX: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(openai_codex_oauth);
 static OPENAI_CHATGPT: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(openai_chatgpt_oauth);
 static GITHUB_COPILOT: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(github_copilot_oauth);
 static OPENROUTER: LazyLock<Arc<dyn OAuthAuth>> = LazyLock::new(openrouter_oauth);
@@ -147,8 +139,6 @@ fn bundled_loaders() -> Option<Arc<OAuthFlowLoaders>> {
 /// `createRadiusOAuth(options)` 一致）。
 pub fn builtin_oauth_flow_loaders() -> OAuthFlowLoaders {
     OAuthFlowLoaders {
-        anthropic: Arc::new(|| Arc::clone(&ANTHROPIC)),
-        openai_codex: Arc::new(|| Arc::clone(&OPENAI_CODEX)),
         openai_chatgpt: Arc::new(|| Arc::clone(&OPENAI_CHATGPT)),
         github_copilot: Arc::new(|| Arc::clone(&GITHUB_COPILOT)),
         openrouter: Arc::new(|| Arc::clone(&OPENROUTER)),
@@ -164,26 +154,6 @@ pub fn builtin_oauth_flow_loaders() -> OAuthFlowLoaders {
 /// TS 的 loader 可以是同步值或 Promise；这里统一成 future，调用方无需关心分支。
 fn ready(auth: Arc<dyn OAuthAuth>) -> LazyOAuthFuture {
     Box::pin(async move { Ok(auth) })
-}
-
-/// `loadAnthropicOAuth()`。
-///
-/// 有登记表时调用 `anthropic` 条目，否则返回模块单例 `ANTHROPIC`。
-pub fn load_anthropic_oauth() -> LazyOAuthFuture {
-    if let Some(loaders) = bundled_loaders() {
-        return ready((loaders.anthropic)());
-    }
-    ready(Arc::clone(&ANTHROPIC))
-}
-
-/// `loadOpenAICodexOAuth()`。
-///
-/// 有登记表时调用 `openai_codex` 条目，否则返回模块单例 `OPENAI_CODEX`。
-pub fn load_openai_codex_oauth() -> LazyOAuthFuture {
-    if let Some(loaders) = bundled_loaders() {
-        return ready((loaders.openai_codex)());
-    }
-    ready(Arc::clone(&OPENAI_CODEX))
 }
 
 /// `loadOpenAIChatGPTOAuth()`。
@@ -249,7 +219,7 @@ pub fn load_xai_oauth() -> LazyOAuthFuture {
 /// `loadRadiusOAuth({name, gateway})`。
 ///
 /// `options` 原样交给登记表的 `radius` 闭包；未登记时走 [`create_radius_oauth`]，每次调用
-/// 创建一个新实例（其余八个流程共享单例）。
+/// 创建一个新实例（其余六个流程共享单例）。
 pub fn load_radius_oauth(options: RadiusOAuthOptions) -> LazyOAuthFuture {
     if let Some(loaders) = bundled_loaders() {
         return ready((loaders.radius)(options));
@@ -259,17 +229,15 @@ pub fn load_radius_oauth(options: RadiusOAuthOptions) -> LazyOAuthFuture {
 
 /// 按 provider id（或流程名）取内置 OAuth 流程（懒加载注册表的等价入口）。
 ///
-/// 认得的 id：`anthropic`、`openai-codex`/`openai_codex`、`openai`/`openai-chatgpt`/
+/// 认得的 id：`openai`/`openai-chatgpt`/
 /// `openai_chatgpt`、`github-copilot`/`github_copilot`、`openrouter`、`kimi-coding`/
 /// `kimi_coding`、`meta`、`xai`、`radius`（默认名 `Radius` 与默认 gateway）。
 ///
-/// 这是 Rust 侧新增的按 id 查询入口（TS 只有九个具名 loader）：**不经过**登记表，因此用
+/// 这是 Rust 侧新增的按 id 查询入口（TS 只有七个具名 loader）：**不经过**登记表，因此用
 /// [`register_bundled_oauth_flow_loaders`] 替换的实现不会在这里生效。`radius` 每次调用都
 /// 新建实例，其余返回模块单例；未知 id 返回 `None`。
 pub fn get_oauth_auth(id: &str) -> Option<Arc<dyn OAuthAuth>> {
     match id {
-        "anthropic" => Some(Arc::clone(&ANTHROPIC)),
-        "openai-codex" | "openai_codex" => Some(Arc::clone(&OPENAI_CODEX)),
         "openai" | "openai-chatgpt" | "openai_chatgpt" => Some(Arc::clone(&OPENAI_CHATGPT)),
         "github-copilot" | "github_copilot" => Some(Arc::clone(&GITHUB_COPILOT)),
         "openrouter" => Some(Arc::clone(&OPENROUTER)),
@@ -290,10 +258,10 @@ mod tests {
 
     #[tokio::test]
     async fn loaders_return_the_module_singletons() {
-        let first = load_anthropic_oauth().await.expect("anthropic");
-        let second = load_anthropic_oauth().await.expect("anthropic");
+        let first = load_openai_chatgpt_oauth().await.expect("openai");
+        let second = load_openai_chatgpt_oauth().await.expect("openai");
         assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.name(), "Anthropic (Claude Pro/Max)");
+        assert_eq!(first.name(), "OpenAI (ChatGPT subscription)");
     }
 
     #[tokio::test]
@@ -309,10 +277,9 @@ mod tests {
 
     #[test]
     fn get_oauth_auth_recognizes_provider_ids() {
-        assert_eq!(
-            get_oauth_auth("anthropic").map(|auth| auth.name().to_string()),
-            Some("Anthropic (Claude Pro/Max)".into())
-        );
+        for retired in ["anthropic", "openai-codex", "openai_codex"] {
+            assert!(get_oauth_auth(retired).is_none());
+        }
         assert_eq!(
             get_oauth_auth("openai").map(|auth| auth.name().to_string()),
             Some("OpenAI (ChatGPT subscription)".into())

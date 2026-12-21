@@ -10,7 +10,7 @@
 //! `abortableSleep` 的中止错误是**普通 `Error`**（`name === "Error"`），不是 `AbortError`。
 //!
 //! # 为什么需要这个模块
-//! 六个设备码流程（GitHub Copilot、Kimi Coding、xAI、Meta、OpenAI Codex、Radius）的轮询
+//! 五个设备码流程（GitHub Copilot、Kimi Coding、xAI、Meta、Radius）的轮询
 //! 时间线完全相同：固定间隔、`slow_down` 退避、deadline、可取消睡眠。把这段逻辑集中到本
 //! 模块后，各流程只需提供一个“执行一次 HTTP 轮询”的 `poll` 闭包，RFC 8628 的边界因此只
 //! 实现一遍、只维护一份测试。
@@ -112,7 +112,7 @@ pub struct OAuthDeviceCodePollOptions<T> {
 /// 可注入的墙钟（`Date.now()`）；测试用假时钟推进时间线。
 ///
 /// TS 直接用 `Date.now()`；docs/wiki/reference/spec/ai-auth.md §6.3 要求 Rust 侧可注入。其他 OAuth 流程也复用
-/// 这个 trait（例如 Anthropic 用它计算 token 的绝对过期时间），因此实现只应返回墙钟毫秒，
+/// 这个 trait（例如 ChatGPT 用它计算 token 的绝对过期时间），因此实现只应返回墙钟毫秒，
 /// 不要承担单调计时职责：系统时间被调整时结果会跟着跳。
 pub trait AuthClock: Send + Sync {
     /// 当前墙钟毫秒（`Date.now()`）。

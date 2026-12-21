@@ -1,25 +1,10 @@
 //! auth/oauth 目录：各 provider 的 OAuth 流程。
 //!
-//! 逐文件对应 `packages/ai/src/auth/oauth/**`。本模块额外提供全部流程共享的两样东西：
+//! `load` 提供底层授权适配器，交互入口由 [`super::login::LoginMethod`] 统一筛选。
+//! 客户端是否能展示登录按钮取决于渠道授权方式和自己的应用注册情况。
 //!
-//! - [`OAuthFetch`]：TS 全局 `fetch` 的注入点。九个流程在 TS 里都直接调 `fetch`，测试用
-//!   `vi.stubGlobal("fetch", ...)` 顶替；Rust 侧把传输抽象成一个小 trait，默认实现走
-//!   [`crate::http::HttpClient`]（`http/reqwest_client.rs`），测试注入记录/脚本化的实现。
-//! - JS 语义小工具：`URLSearchParams` 编码（[`form_urlencode`]）、`atob` 的严格标准 base64
-//!   （[`atob_standard`]）、`String.prototype.trim`（[`js_trim`]）等。它们只在本子树内使用。
-//!
-//! TS 的九个 `load*OAuth()` 动态 import 见 [`load`]；`bun-oauth.ts` 见 [`crate::bun_oauth`]。
-//!
-//! # 为什么会有这个没有对应 TS 文件的模块
-//!
-//! TS 侧没有共享的 `oauth/mod.ts`：`parseAuthorizationInput` 在 anthropic 与 openai-codex
-//! 中各复制一份，表单编码、`trim`、URL 解析直接调用 JS 运行时，`fetch` 由测试用
-//! `vi.stubGlobal` 全局替换。Rust 侧集中到本文件，原因有二：
-//!
-//! 1. 这些 JS 语义必须逐字节兼容（docs/wiki/reference/spec/ai-auth.md §6.2、§8.4），集中实现才能只维护一份
-//!    差分用例，避免九个流程各自漂移；
-//! 2. Rust 没有全局可替换的 `fetch`，改用 `Arc<dyn OAuthFetch>` 注入 +
-//!    进程级测试替身（`set_default_oauth_fetch_for_tests`）。
+//! [`OAuthFetch`] 把默认 HTTP 实现和测试传输隔开。表单编码、字符串处理及
+//! Base64 解码也由这个模块提供，供各渠道共享。
 //!
 //! # 一次默认请求的执行流程
 //!
@@ -59,8 +44,6 @@ use crate::utils::abort::{AbortReason, AbortScope};
 
 // --- 子模块 ---
 #[cfg(not(target_arch = "wasm32"))]
-pub mod anthropic;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod callback_server;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod device_code;
@@ -75,8 +58,6 @@ pub mod meta;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod openai_chatgpt;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod openai_codex;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod openrouter;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pkce;
@@ -86,8 +67,6 @@ pub mod radius;
 pub mod xai;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use anthropic::AnthropicOAuth;
-#[cfg(not(target_arch = "wasm32"))]
 pub use github_copilot::GitHubCopilotOAuth;
 #[cfg(not(target_arch = "wasm32"))]
 pub use kimi_coding::KimiCodingOAuth;
@@ -95,8 +74,6 @@ pub use kimi_coding::KimiCodingOAuth;
 pub use meta::MetaOAuth;
 #[cfg(not(target_arch = "wasm32"))]
 pub use openai_chatgpt::OpenAIChatGPTOAuth;
-#[cfg(not(target_arch = "wasm32"))]
-pub use openai_codex::OpenAICodexOAuth;
 #[cfg(not(target_arch = "wasm32"))]
 pub use openrouter::OpenRouterOAuth;
 #[cfg(not(target_arch = "wasm32"))]
@@ -424,7 +401,7 @@ fn http_error(error: crate::http::HttpError) -> AuthError {
 
 /// JS `ToNumber(value)`（JSON 可达值；数组走 `ToPrimitive` 的 `join(",")`）。
 ///
-/// 用于 TS 里没有类型校验、直接做算术的字段（Anthropic / Radius 的 `expires_in`、
+/// 用于 TS 里没有类型校验、直接做算术的字段（Radius 的 `expires_in`、
 /// Radius 设备码的 `interval`）：`"3600" * 1000 === 3600000`、`true * 1000 === 1000`、
 /// `null * 1000 === 0`、缺失/对象 → `NaN`。
 #[cfg(not(target_arch = "wasm32"))]
@@ -1021,31 +998,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_authorization_input_matches_js_split_limit() {
-        let parsed = parse_authorization_input("code#state#extra");
-        assert_eq!(parsed.code.as_deref(), Some("code"));
-        assert_eq!(parsed.state.as_deref(), Some("state"));
-
-        let parsed = parse_authorization_input("  the-code  ");
-        assert_eq!(parsed.code.as_deref(), Some("the-code"));
-        assert_eq!(parsed.state, None);
-
-        let parsed = parse_authorization_input("a=1&code=x&state=y");
-        assert_eq!(parsed.code.as_deref(), Some("x"));
-        assert_eq!(parsed.state.as_deref(), Some("y"));
-
-        let parsed =
-            parse_authorization_input("http://localhost:1455/auth/callback?code=c&state=s");
-        assert_eq!(parsed.code.as_deref(), Some("c"));
-        assert_eq!(parsed.state.as_deref(), Some("s"));
-
-        assert_eq!(
-            parse_authorization_input(""),
-            ParsedAuthorizationInput::default()
-        );
-    }
-
-    #[test]
     fn url_with_search_replaces_existing_query() {
         assert_eq!(
             url_with_search("https://openrouter.ai/auth", &[("code_challenge", "abc")]).unwrap(),
@@ -1066,7 +1018,7 @@ mod tests {
         assert!(split_js_whitespace("   ").is_empty());
     }
 
-    /// 回归（评审发现）：Anthropic / Radius 不校验 `expires_in` 的类型，直接做
+    /// 回归（评审发现）：Radius 不校验 `expires_in` 的类型，直接做
     /// `expires_in * 1000`，因此必须用 JS `ToNumber` 语义（Node 26 实测值）。
     #[test]
     fn js_to_number_matches_javascript_arithmetic_coercion() {

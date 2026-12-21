@@ -17,6 +17,8 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 
 mod terminal_echo;
+mod tty_input;
+pub use tty_input::read_terminal_answer;
 #[cfg(windows)]
 mod windows_stdin;
 
@@ -97,20 +99,14 @@ pub enum CliOutcome {
 ///
 /// 顺序即 `builtinProviders()` 的顺序（42 个内置 provider 的固定顺序）。
 ///
-/// 每次调用都会**重新构造**全部 42 个 provider 再过滤，返回其中 `auth().oauth` 非空的
-/// 9 个（anthropic、github-copilot、kimi-coding、meta、openai、openai-codex、openrouter、
-/// radius、xai）。顺序是可见契约：`run` 的编号菜单与 `list` 的输出都依赖它，本文件的
-/// 单元测试 `oauth_provider_list_matches_the_nine_builtin_oauth_providers` 锁定这 9 个
-/// id 的顺序。
-///
-/// 返回 `Arc<dyn Provider>` 而不是引用，是因为 provider 表是临时构造的，调用方需要持有
-/// 它们；`Provider` 的 `id()`/`name()`/`auth()` 都只读。
-///
-/// TS: `cli.ts#PROVIDERS`
+/// List only browser and device flows available to this application.
 pub fn oauth_providers() -> Vec<Arc<dyn Provider>> {
     builtin_providers()
         .into_iter()
-        .filter(|provider| provider.auth().oauth.is_some())
+        .filter(|provider| {
+            crate::auth::login::LoginMethod::for_provider(provider.id()).interactive()
+                && provider.auth().oauth.is_some()
+        })
         .collect()
 }
 
@@ -337,38 +333,29 @@ impl ReadlineInterface {
             return Ok(QuestionOutcome::Closed);
         }
 
-        // Keep the terminal guard in the async task so that a browser callback or Ctrl+C
-        // restores the terminal even while the prompt worker is blocked on input.
-        let hidden_terminal =
-            visibility == InputVisibility::Hidden && std::io::stdin().is_terminal();
-        let outcome = {
-            let _echo_guard = hidden_terminal
-                .then(terminal_echo::EchoGuard::hide)
-                .transpose()
-                .map_err(|error| {
-                    AuthError::new(format!(
-                        "Could not hide the credential input ({error}). Retry login in a terminal that supports hidden input."
-                    ))
-                })?;
-
-            {
-                let mut stdout = std::io::stdout().lock();
-                write!(stdout, "{question}")
-                    .and_then(|()| stdout.flush())
-                    .map_err(|error| AuthError::new(error.to_string()))?;
-            }
+        if visibility == InputVisibility::Hidden && std::io::stdin().is_terminal() {
             self.shared.started.store(true, Ordering::SeqCst);
-
-            let interface = self.clone();
-            tokio::task::spawn_blocking(move || interface.read_answer())
-                .await
-                .map_err(|error| AuthError::new(error.to_string()))
-        };
-        if hidden_terminal {
+            let result = read_terminal_answer(|| {
+                let mut stdout = std::io::stdout().lock();
+                let _ = write!(stdout, "{question}").and_then(|()| stdout.flush());
+            })
+            .await;
             // cpo-allow: 独立登录 CLI 为无回显的终端输入补一个换行。
             println!();
+            return Ok(result?.map_or(QuestionOutcome::Eof, QuestionOutcome::Line));
         }
-        outcome
+        {
+            let mut stdout = std::io::stdout().lock();
+            write!(stdout, "{question}")
+                .and_then(|()| stdout.flush())
+                .map_err(|error| AuthError::new(error.to_string()))?;
+        }
+        self.shared.started.store(true, Ordering::SeqCst);
+
+        let interface = self.clone();
+        tokio::task::spawn_blocking(move || interface.read_answer())
+            .await
+            .map_err(|error| AuthError::new(error.to_string()))
     }
 
     fn read_answer(&self) -> QuestionOutcome {
@@ -686,7 +673,7 @@ impl AuthInteraction for CliInteraction {
 ///
 /// 形状即 [`Credential::OAuth`] 的 JSON（`type` + `access`/`refresh`/`expires` + 未知字段，
 /// 其中 `expires` 按 JS number 写出），但键序复刻各 OAuth 实现返回的对象字面量：
-/// anthropic / meta / github-copilot 以 `refresh` 开头，其余 6 个以 `access` 开头，
+/// 按旧文件的格式，anthropic / meta / github-copilot 以 `refresh` 开头，其余以 `access` 开头，
 /// `type` 始终在最前，未知字段（`enterpriseUrl`、`availableModelIds`、`clientId`、
 /// `scopes`、`accountId`、`scope`…）保持 `OAuthCredential::extra` 的顺序。
 ///
@@ -772,11 +759,8 @@ async fn login_with_oauth(
     provider_id: &str,
 ) -> Result<CliOutcome, CliError> {
     let options = LoginOptions {
-        // TS: `{ getDeviceId: randomUUID }`（node:crypto 的 v4 UUID）。
-        get_device_id: Some(Arc::new(|| uuid::Uuid::new_v4().to_string())),
-        // TS 只传 getDeviceId，不传 agent name；`None` 让各流程使用自己的内置默认值
-        // （例如 Codex originator 的 `kiana`、ChatGPT 的 `AGENT_NAME_HINT`）。
-        agent_name: None,
+        registration_dir: Some(Path::new(AUTH_FILE).with_file_name(".kiana-accounts")),
+        ..Default::default()
     };
     let credential = match oauth.login(interaction, &options).await {
         Ok(credential) => credential,
@@ -806,7 +790,7 @@ fn print_usage(providers: &[Arc<dyn Provider>]) {
         .join("\n");
     // cpo-allow: 独立 CLI 的帮助与用法输出。
     println!(
-        "Usage: kiana-ai <command> [provider]\n\nCommands:\n  login [provider]  Login to an OAuth provider\n  list              List available providers\n\nExample: kiana-ai login anthropic\n\nProviders:\n{provider_list}"
+        "Usage: kiana-ai <command> [provider]\n\nCommands:\n  login [provider]  Login to an OAuth provider\n  list              List available providers\n\nExample: kiana-ai login openai\n\nProviders:\n{provider_list}"
     );
 }
 
@@ -940,26 +924,16 @@ mod tests {
     }
 
     #[test]
-    fn oauth_provider_list_matches_the_nine_builtin_oauth_providers() {
+    fn oauth_provider_list_matches_registered_interactive_providers() {
         let ids: Vec<String> = oauth_providers()
             .iter()
             .map(|provider| provider.id().to_string())
             .collect();
-        // TS `builtinProviders()` 的过滤结果顺序（cli.ts 的编号列表依赖它）。
-        assert_eq!(
-            ids,
-            [
-                "anthropic",
-                "github-copilot",
-                "kimi-coding",
-                "meta",
-                "openai",
-                "openai-codex",
-                "openrouter",
-                "radius",
-                "xai",
-            ]
-        );
+        let mut expected = vec!["openai", "openrouter"];
+        if crate::auth::oauth::github_copilot::application_id().is_some() {
+            expected.insert(0, "github-copilot");
+        }
+        assert_eq!(ids, expected);
     }
 
     /// 每个用例一个唯一的临时文件（不依赖 cwd，测试可并行）。

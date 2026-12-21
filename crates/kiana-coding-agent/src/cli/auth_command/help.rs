@@ -22,9 +22,9 @@ pub fn get_auth_command_usage(kind: AuthCommandKind) -> String {
         AuthCommandKind::Status => {
             format!("{app} auth status [--provider <provider>] [--model <model>] [--json] [--text]")
         }
-        AuthCommandKind::Login => format!(
-            "{app} auth login [--provider <provider>] [--api-key-stdin] [--console] [--claudeai]"
-        ),
+        AuthCommandKind::Login => {
+            format!("{app} auth login [--provider <provider>] [--api-key-stdin]")
+        }
         AuthCommandKind::Logout => {
             format!("{app} auth logout [--provider <provider> | <provider>]")
         }
@@ -93,6 +93,12 @@ pub fn print_auth_command_help(output: &crate::cli::setup::Output) {
         help.push_str(&get_auth_command_usage(kind));
         help.push('\n');
     }
+    help.push_str("\n模型渠道登录（可在交互终端使用 /login）\n");
+    help.push_str("  kiana auth login --provider openai          用 ChatGPT 登录\n");
+    help.push_str("  kiana auth login --provider openrouter      浏览器授权\n");
+    help.push_str("  kiana auth login --provider anthropic       输入开发者 API 密钥\n");
+    help.push_str("  kiana auth status --provider amazon-bedrock 检查 AWS 凭证\n");
+    help.push_str("SSH 登录 OpenAI 时请粘贴完整的本机回调网址。OpenRouter 也可粘贴授权码。\n");
     help.push_str("\nKiana 云端设备授权（SSH 或当前机器没有浏览器时，在其他设备确认）\n");
     help.push_str(
         "  kiana login                                使用内置服务地址或 KIANA_API_BASE_URL 登录\n",

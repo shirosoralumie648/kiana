@@ -45,7 +45,7 @@ fn require_model_id(ids: &[String], index: usize) -> String {
 
 fn oauth_with(fetch: &Arc<MockFetch>, clock: Arc<VirtualClock>) -> GitHubCopilotOAuth {
     let fetch: Arc<dyn OAuthFetch> = fetch.clone();
-    GitHubCopilotOAuth::with_dependencies(fetch, clock)
+    GitHubCopilotOAuth::with_dependencies(fetch, clock).with_application_id("kiana-test-app")
 }
 
 /// `refreshGitHubCopilotModelsForTest`：token + models 两个请求。
@@ -935,7 +935,7 @@ async fn waits_before_polling_and_increases_the_interval_after_slow_down() {
                     request.header_value("Content-Type"),
                     Some("application/x-www-form-urlencoded")
                 );
-                assert!(request.body_text().contains("client_id="));
+                assert!(request.body_text().contains("client_id=kiana-test-app"));
                 assert!(request.body_text().contains("scope=read%3Auser"));
                 return Box::pin(async {
                     Ok(json_response(
@@ -956,7 +956,7 @@ async fn waits_before_polling_and_increases_the_interval_after_slow_down() {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .push(clock.now_ms());
-                assert!(request.body_text().contains("client_id="));
+                assert!(request.body_text().contains("client_id=kiana-test-app"));
                 assert!(request.body_text().contains("device_code=device-code"));
                 assert!(
                     request.body_text().contains(

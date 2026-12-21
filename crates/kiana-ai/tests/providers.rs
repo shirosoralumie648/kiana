@@ -531,7 +531,7 @@ async fn resolves_anthropic_bearer_auth_from_env_with_auth_token_precedence() {
 }
 
 #[tokio::test]
-async fn preserves_anthropic_oauth_token_precedence_over_the_api_key() {
+async fn anthropic_does_not_prefer_retired_subscription_credentials() {
     let models = create_models(CreateModelsOptions {
         auth_context: Some(fake_auth_context(
             &[
@@ -549,12 +549,12 @@ async fn preserves_anthropic_oauth_token_precedence_over_the_api_key() {
         .await
         .expect("auth")
         .expect("configured");
-    assert_eq!(result.auth.api_key.as_deref(), Some("oauth-token"));
-    assert_eq!(result.source.as_deref(), Some("ANTHROPIC_OAUTH_TOKEN"));
+    assert_eq!(result.auth.api_key.as_deref(), Some("key"));
+    assert_eq!(result.source.as_deref(), Some("ANTHROPIC_API_KEY"));
 }
 
 /// TS `if (credential?.key)` 按真值判断：存储的 key 为空字符串时视为未配置，继续走
-/// `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` / federation 回退。
+/// `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / federation 回退。
 #[tokio::test]
 async fn ignores_an_empty_stored_anthropic_key_and_falls_back_to_env() {
     let auth = anthropic_provider()

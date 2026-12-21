@@ -927,7 +927,6 @@ mod live_rpc_mode {
 
     fn has_credentials() -> bool {
         std::env::var_os("ANTHROPIC_API_KEY").is_some()
-            || std::env::var_os("ANTHROPIC_OAUTH_TOKEN").is_some()
     }
 
     struct LiveSession {
@@ -937,10 +936,7 @@ mod live_rpc_mode {
 
     impl LiveSession {
         fn new(tag: &str) -> Self {
-            assert!(
-                has_credentials(),
-                "requires ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN"
-            );
+            assert!(has_credentials(), "requires ANTHROPIC_API_KEY");
             let dir = TempDir::new(tag);
             let mut env = HashMap::new();
             env.insert(

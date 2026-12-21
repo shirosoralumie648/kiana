@@ -208,10 +208,19 @@ async fn status_json_reports_logged_in_and_method() {
 
     fs::remove_file(workspace.path("bin/secret-tool")).unwrap();
     workspace.write_json(
+        "agent/settings.json",
+        &json!({"defaultProvider": "openai", "credentials":{"store":"auto"}}),
+    );
+    workspace.write_json(
         "agent/auth.json",
         &json!({
-            "anthropic": {
+            "openai": {
                 "type": "oauth",
+                "clientId": "fixture-user-app",
+                "issuer": "https://auth.openai.com",
+                "subject": "fixture-user",
+                "scopes": ["chatgpt.tokens.use.direct"],
+                "expiresAt": 9_999_999_999_999_u64,
                 "access": "sk-oauth-fixture",
                 "refresh": "fixture-oauth-refresh",
                 "expires": 9_999_999_999_999_u64,
@@ -225,12 +234,22 @@ async fn status_json_reports_logged_in_and_method() {
     insta::assert_snapshot!("status_full", workspace.status(0).await);
     let mut creds =
         serde_json::from_slice::<Value>(&fs::read(workspace.auth_path()).unwrap()).unwrap();
-    creds["anthropic"]["orgName"] = json!("long-opaque-value-that-must-be-hidden");
-    creds["anthropic"]["subscriptionType"] = json!("fixture-oauth-refresh");
+    creds["openai"]["orgName"] = json!("long-opaque-value-that-must-be-hidden");
+    creds["openai"]["subscriptionType"] = json!("fixture-oauth-refresh");
     workspace.write_json("agent/auth.json", &creds);
     let redacted = kiana_json::parse(&workspace.status(0).await).unwrap();
     assert!(redacted.get("orgName").is_none());
     assert!(redacted.get("subscriptionType").is_none());
+
+    creds["openai"]["expires"] = json!(1);
+    creds["openai"]["expiresAt"] = json!(1);
+    workspace.write_json("agent/auth.json", &creds);
+    let unchanged = fs::read(workspace.auth_path()).unwrap();
+    let expired = kiana_json::parse(&workspace.status(1).await).unwrap();
+    assert_eq!(expired["loginMethod"], "用 ChatGPT 登录 · 已过期");
+    assert_eq!(expired["expiresAt"], 1);
+    assert!(expired.get("error").is_none());
+    assert_eq!(unchanged, fs::read(workspace.auth_path()).unwrap());
 }
 
 #[tokio::test]
@@ -265,20 +284,69 @@ async fn status_json_exit_codes() {
 }
 
 #[tokio::test]
+async fn status_distinguishes_cloud_local_browser_and_key_methods() {
+    let workspace = Workspace::new("file");
+    for (id, method, code) in [
+        ("amazon-bedrock", "使用 AWS 凭证 · 已检测到", 0),
+        ("openai", "用 ChatGPT 登录", 1),
+        ("openrouter", "浏览器授权", 1),
+        ("ollama", "无需登录", 0),
+        ("anthropic", "使用 API 密钥", 1),
+    ] {
+        let mut command = workspace.command(&["auth", "status", "--provider", id, "--json"]);
+        let output = command
+            .env("AWS_PROFILE", "fixture-profile")
+            .output()
+            .await
+            .unwrap();
+        assert_code(&output, code);
+        let status = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        assert_eq!(status["loginMethod"], method, "{id}: {status}");
+        assert_eq!(status["loggedIn"], code == 0);
+        assert!(!status.to_string().contains("fixture-profile"));
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_first_party_endpoint_disables_its_old_authorization() {
+    let workspace = Workspace::new("file");
+    workspace.write_json("agent/auth.json", &json!({
+        "openrouter":{"type":"oauth","access":KEY,"refresh":"","expires":9_007_199_254_740_991_i64}
+    }));
+    let args = ["auth", "status", "--provider", "openrouter", "--json"];
+    assert_code(&workspace.run(&args).await, 0);
+    workspace.write_json(
+        "agent/models.json",
+        &json!({"providers":{
+            "openrouter":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-completions"}
+        }}),
+    );
+    let output = workspace.run(&args).await;
+    assert_code(&output, 1);
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["loginMethod"], "使用 API 密钥");
+    let text = workspace
+        .run(&["auth", "status", "--provider", "openrouter", "--text"])
+        .await;
+    assert!(!String::from_utf8_lossy(&text.stdout).contains("openrouter.ai"));
+}
+
+#[tokio::test]
 async fn status_text_human_readable() {
     let workspace = Workspace::new("file");
     let output = workspace.run(&["auth", "status", "--text"]).await;
     assert_code(&output, 1);
     assert_eq!(
         output.stdout,
-        b"provider: anthropic\nauth: none\nstore: file\n"
+        "provider: anthropic\nauth: none\nstore: file\nlogin: 使用 API 密钥\nhttps://platform.claude.com/settings/keys\n".as_bytes()
     );
     workspace.write_json("agent/auth.json", &json!({"anthropic": api_key(KEY)}));
     let output = workspace.run(&["auth", "status", "--text"]).await;
     assert_code(&output, 0);
     assert_eq!(
         output.stdout,
-        b"provider: anthropic\nauth: api_key\nstore: file\n"
+        "provider: anthropic\nauth: api_key\nstore: file\nlogin: 使用 API 密钥 · 已配置\n"
+            .as_bytes()
     );
 }
 
@@ -289,7 +357,7 @@ async fn status_reports_keyring_unavailable() {
     assert_code(&output, 1);
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.starts_with("provider: anthropic\nauth: none\nstore: keyring (unavailable: "));
-    assert_eq!(stdout.lines().count(), 3);
+    assert_eq!(stdout.lines().count(), 5);
     assert!(!stdout.contains('\x1b'));
     let status = kiana_json::parse(&workspace.status(1).await).unwrap();
     assert_eq!(status["error"]["code"], "keyring_unavailable");
@@ -313,6 +381,16 @@ async fn login_api_key_persists_to_keyring_without_plaintext() {
         kiana_json::parse(&workspace.status(0).await).unwrap()["credentialStore"],
         "keyring"
     );
+}
+
+#[tokio::test]
+async fn retired_subscription_key_is_rejected_before_discovery() {
+    let workspace = Workspace::new("file");
+    // The fixture would accept this value if it reached the model endpoint.
+    let output = workspace.login(&[], "sk-ant-oat-retired").await;
+    assert_code(&output, 1);
+    assert!(!stderr(&output).contains("sk-ant-oat"));
+    assert!(!workspace.auth_path().exists());
 }
 
 #[tokio::test]
@@ -382,7 +460,14 @@ async fn device_authorization_is_discoverable_from_auth_and_headless_login() {
     let help = workspace.run(&["auth", "--help"]).await;
     assert_code(&help, 0);
     let text = String::from_utf8(help.stdout).unwrap();
-    for entry in ["kiana auth device-code", "kiana login --device-code", "SSH"] {
+    for entry in [
+        "kiana auth device-code",
+        "kiana login --device-code",
+        "SSH",
+        "用 ChatGPT 登录",
+        "openrouter",
+        "AWS 凭证",
+    ] {
         assert!(text.contains(entry), "missing {entry}");
     }
     let login = workspace
@@ -413,7 +498,7 @@ async fn login_without_tty_and_stdin_flag_fails_fast() {
 }
 
 #[tokio::test]
-async fn login_conflicting_methods_exits_two() {
+async fn login_retired_subscription_methods_exit_two() {
     let workspace = Workspace::new("file");
     let output = workspace
         .run(&["auth", "login", "--console", "--claudeai"])
@@ -421,7 +506,7 @@ async fn login_conflicting_methods_exits_two() {
     assert_code(&output, 2);
     assert_eq!(
         stderr(&output),
-        "--console and --claudeai are mutually exclusive\n"
+        "Anthropic requires an API key. Use kiana auth login --provider anthropic --api-key-stdin\n"
     );
     assert!(!workspace.auth_path().exists());
 }

@@ -148,7 +148,43 @@ async fn resolves_the_same_stored_oauth_key_for_chat_and_image_models() {
                 .as_deref(),
             Some("sk-or-stored")
         );
+        let mut changed = model.clone();
+        changed.base_url = "https://openrouter.ai.example.invalid/api/v1".into();
+        assert!(
+            models
+                .get_auth(GetAuthTarget::Model(&changed), Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
+
+    // The SDK accepts a Model from the caller, including a changed endpoint.
+    // Exercise the sending path separately from the public auth lookup.
+    let private = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut changed = chat_model.clone();
+    changed.base_url = format!("http://{}/v1", private.local_addr().unwrap());
+    let context = kiana_ai::types::Context::default();
+    let reply = tokio::select! {
+        _ = private.accept() => panic!("hosted account reached a different endpoint"),
+        reply = models.complete(&changed, &context, Default::default()) => reply,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("missing local rejection"),
+    };
+    let error = reply.error_message.unwrap();
+    assert!(error.contains("Provider is not configured: openrouter"));
+    assert!(!error.contains("sk-or-stored"));
+    let explicit = models
+        .get_auth(
+            GetAuthTarget::Model(&changed),
+            kiana_ai::auth::resolve::AuthResolutionOverrides {
+                api_key: Some("private-key".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(explicit.auth.api_key.as_deref(), Some("private-key"));
 }
 
 #[tokio::test]
@@ -236,7 +272,7 @@ async fn reports_token_exchange_failures_through_both_the_callback_page_and_logi
         assert_eq!(request.url, TOKEN_URL);
         Box::pin(async {
             Ok(json_response(
-                json!({"error": {"message": "invalid code"}}),
+                json!({"error": {"message": "never-echo-fake-key"}}),
                 403,
             ))
         })
@@ -258,7 +294,7 @@ async fn reports_token_exchange_failures_through_both_the_callback_page_and_logi
     let error = handle.await.expect("join").expect_err("exchange failed");
     assert_eq!(
         error.message,
-        "OpenRouter OAuth key exchange failed (HTTP 403): invalid code"
+        "OpenRouter OAuth key exchange failed (HTTP 403)"
     );
 }
 

@@ -243,6 +243,14 @@ jobs:
           unset NO_COLOR
           cargo test --locked -p kiana-coding-agent --test product_e2e -- --test-threads=2 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/product-e2e.log
+      - name: Exercise provider sign-in and Agent / Work switching in a PTY
+        run: |
+          set -o pipefail
+          unset NO_COLOR
+          KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana" PYTHONPATH=scripts \
+            python3 -B -m unittest -v test_provider_login test_unified_terminal.WorkspaceLaunch \
+            test_unified_terminal.StartAgent.test_switch_keys_support_legacy_and_extended_terminals \
+            2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/terminal-login.log
       - name: Write a CI-bound gate record (G0)
         env:
           WORKSPACE_PASSED: ${{ steps.workspace.outputs.passed }}
@@ -272,7 +280,10 @@ jobs:
             -p kiana-ai -p kiana-codemode -p kiana-ext-api -p kiana-json -p kiana-resources -p kiana-telemetry
             --profile ci --test-threads 4 &&
             cargo nextest run --locked -p kiana-sandbox --test seatbelt_live --no-tests=pass &&
-            cargo test --locked -p kiana-coding-agent --test product_e2e -- --test-threads=2
+            cargo test --locked -p kiana-coding-agent --test product_e2e -- --test-threads=2 &&
+            KIANA_TEST_BIN="$PWD/target/debug/kiana" PYTHONPATH=scripts
+            python3 -B -m unittest -v test_provider_login test_unified_terminal.WorkspaceLaunch
+            test_unified_terminal.StartAgent.test_switch_keys_support_legacy_and_extended_terminals
         run: |
           python3 scripts/write_gate_record.py \
             --gate G0 --status PASS \
@@ -291,6 +302,7 @@ jobs:
             --evidence evidence/CI/nextest.xml \
             --evidence evidence/CI/seatbelt-gate.log \
             --evidence evidence/CI/product-e2e.log \
+            --evidence evidence/CI/terminal-login.log \
             --certification ci \
             --reviewer-json "$GATE_REVIEWER_JSON" \
             --author-context-id "$GATE_AUTHOR_CONTEXT_ID" \

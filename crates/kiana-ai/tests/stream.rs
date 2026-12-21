@@ -1144,8 +1144,8 @@ group!(ant_ling_provider, "live Ant Ling API (ANT_LING_API_KEY)", {
 // ---------------------------------------------------------------------------
 
 group!(
-    anthropic_oauth_provider,
-    "live Anthropic OAuth (anthropic credential)",
+    anthropic_stored_key_provider,
+    "live Anthropic with stored developer API key",
     {
         let Some(token) = common::oauth::resolve_api_key("anthropic") else {
             return;
@@ -1164,8 +1164,8 @@ group!(
 );
 
 group!(
-    anthropic_oauth_opus_adaptive_provider,
-    "live Anthropic OAuth (anthropic credential)",
+    anthropic_stored_key_opus_adaptive_provider,
+    "live Anthropic with stored developer API key",
     {
         let Some(token) = common::oauth::resolve_api_key("anthropic") else {
             return;
@@ -1231,13 +1231,13 @@ group!(
 );
 
 group!(
-    openai_codex_provider,
-    "live OpenAI Codex OAuth (openai-codex credential)",
+    openai_chatgpt_provider,
+    "live Sign in with ChatGPT (registered openai credential)",
     {
-        let Some(token) = common::oauth::resolve_api_key("openai-codex") else {
+        let Some(token) = common::oauth::chatgpt_token().await else {
             return;
         };
-        let llm = model("openai-codex", "gpt-6.1-sol");
+        let llm = model("openai", "gpt-6.1-sol");
         let options = opts(Some(token), &[]);
         basic_text_generation(&llm, &options).await;
         handle_tool_call(&llm, &options).await;
@@ -1253,13 +1253,13 @@ group!(
 );
 
 group!(
-    openai_codex_websocket_provider,
-    "live OpenAI Codex OAuth (openai-codex credential)",
+    openai_chatgpt_websocket_provider,
+    "live Sign in with ChatGPT (registered openai credential)",
     {
-        let Some(token) = common::oauth::resolve_api_key("openai-codex") else {
+        let Some(token) = common::oauth::chatgpt_token().await else {
             return;
         };
-        let llm = model("openai-codex", "gpt-6.1-sol");
+        let llm = model("openai", "gpt-6.1-sol");
         let mut options = opts(Some(token), &[]);
         options.transport = Some(Transport::Websocket);
         basic_text_generation(&llm, &options).await;

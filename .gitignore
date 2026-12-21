@@ -24,6 +24,14 @@ __pycache__/
 # 本地生成的注释审计报告、CSV 与分片工作单
 /target/kiana-comment-audit/
 
+# kiana-ai login writes these files in its working directory.
+/auth.json
+/auth.*.tmp
+/.kiana-accounts/
+/crates/kiana-ai/auth.json
+/crates/kiana-ai/auth.*.tmp
+/crates/kiana-ai/.kiana-accounts/
+
 # 本机 Kiana 个人设置与锁文件（项目级 agents/skills/workflows 正常入库）
 /.kiana/settings.local.json*
 

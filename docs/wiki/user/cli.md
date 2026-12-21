@@ -782,23 +782,25 @@ kiana sync <status|plan|check-isolation> [--json] [--offline] [--ephemeral]
 
 ```text
 kiana auth status [--provider <provider>] [--model <model>] [--json] [--text]
-kiana auth login [--provider <provider>] [--api-key-stdin] [--console] [--claudeai]
+kiana auth login [--provider <provider>] [--api-key-stdin]
 kiana auth logout [--provider <provider> | <provider>]
 ```
 
 未提供目标时使用 settings 的 `defaultProvider`，缺省为 `anthropic`。
 
+日常登录请用 `kiana auth login` 或终端内的 `/login`，两者共用当前配置的凭据存储。单独编译的开发工具 `kiana-ai login` 会在**当前工作目录**写入 `auth.json`，并在 `.kiana-accounts/` 下保存 ChatGPT 注册信息。请在个人专用目录运行这个开发工具，避免把凭据和账号信息加入项目、归档或版本库。
+
 | 子命令 | 输出和退出码 |
 | --- | --- |
-| `status` | 默认三行文本，分别以 `provider:`、`auth:` 和 `store:` 开头。`--json` 输出单行 JSON，报告认证方式、生效存储和可用的账户元数据。可用凭据退出 `0`，缺少凭据或检查失败退出 `1` |
-| `login` | `--api-key-stdin` 从 stdin 读取 key 并去除首尾空白，成功退出 `0`。无终端且未指定该选项、空 key、存储失败均退出 `1`。未知 provider 或同时指定 `--console` 和 `--claudeai` 退出 `2` |
+| `status` | 默认显示渠道、当前认证类型、凭据存储、登录方式，有账号和到期时间时一并显示。`--json` 输出单行 JSON。已就绪退出 `0`，未就绪或检查失败退出 `1`。`--offline` 跳过续期。 |
+| `login` | 按渠道选择授权方式。`--api-key-stdin` 从 stdin 读取密钥并去除首尾空白。成功退出 `0`，无交互终端、空密钥或存储失败退出 `1`，未知渠道及已移除的 `--console`、`--claudeai` 选项退出 `2`。 |
 | `logout` | 删除所选 provider 的存储凭据。已登出时输出 `Not logged in`，退出 `0`。损坏或不可读的 `auth.json`、无法使用显式配置的 keyring 均退出 `1`。未知 provider 退出 `2` |
 
-JSON 状态始终包含 `loggedIn`、`authMethod`、`apiProvider` 和 `credentialStore`。`authMethod`
+JSON 状态始终包含 `loggedIn`、`authMethod`、`apiProvider`、`loginMethod` 和 `credentialStore`。`authMethod`
 取 `api_key`、`oauth` 或 `none`。可用时附带 `apiKeySource`、`email`、`orgId`、`orgName`、
-`subscriptionType` 和 `warnings`。检查失败时可通过 `error.code` 和 `error.message` 读取原因。
+`subscriptionType`、`expiresAt`（Unix 毫秒）和 `warnings`。检查失败时可通过 `error.code` 和 `error.message` 读取原因。
 
-终端中，`login` 可启动 provider 的 OAuth 流程。Anthropic 登录可用 `--console` 或 `--claudeai` 选择授权入口。
+终端中，`kiana auth login --provider openai` 使用 ChatGPT 登录，`openrouter` 使用浏览器授权。Anthropic 需要开发者 API 密钥。云平台的凭据和 SSH 登录步骤见[渠道登录方式](models-and-providers.md#渠道登录方式)。
 重复登录会替换该 provider 的存储凭据。环境变量和 `models.json` 中的认证信息由各自的来源管理。
 [凭据与执行安全](security.md)
 
@@ -1059,7 +1061,7 @@ OTLP 环境变量及配置文件的优先级见 [遥测设置](settings.md#telem
 
 | Provider | 环境变量 |
 | --- | --- |
-| Anthropic | `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`ANTHROPIC_OAUTH_TOKEN` |
+| Anthropic | `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_API_KEY` |
 | Ant Ling | `ANT_LING_API_KEY` |
 | OpenAI | `OPENAI_API_KEY` |
 | Azure OpenAI | `AZURE_OPENAI_API_KEY`、`AZURE_OPENAI_BASE_URL`、`AZURE_OPENAI_RESOURCE_NAME`、`AZURE_OPENAI_API_VERSION`、`AZURE_OPENAI_DEPLOYMENT_NAME_MAP` |

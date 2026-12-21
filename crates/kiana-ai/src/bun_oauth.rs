@@ -1,4 +1,4 @@
-//! `bun-oauth.ts`：`registerBunOAuthFlows()`——把 9 个 OAuth 流静态登记进 `auth/oauth/load`。
+//! `bun-oauth.ts`：`registerBunOAuthFlows()`——把内置 OAuth 适配器登记进 `auth/oauth/load`。
 //!
 //! Rust 侧没有 Bun 的隐式动态 import，`load` 的登记表在编译期就是静态的；本模块保留同名
 //! 函数作为显式初始化点（幂等）。注意：Rust 原生二进制没有 Bun 的 runtime-setup 注入步骤
@@ -10,7 +10,7 @@
 //!
 //! # 登记了哪些流
 //!
-//! `builtin_oauth_flow_loaders()` 的 9 个字段：anthropic、openai_codex、openai_chatgpt、
+//! `builtin_oauth_flow_loaders()` 的 7 个字段：openai_chatgpt、
 //! github_copilot、openrouter、kimi_coding、meta、xai、radius（见
 //! `auth/oauth/load.rs` 的 `OAuthFlowLoaders`）。数量与字段名都以那里为准；本模块只负责
 //! 把这张表写进全局登记表。

@@ -116,7 +116,7 @@ fn resolves_zai_china_coding_plan_credentials_from_zai_coding_cn_api_key() {
 }
 
 #[test]
-fn reports_anthropic_auth_token_but_preserves_oauth_token_api_key_lookup() {
+fn reports_anthropic_gateway_token_and_returns_only_the_developer_key() {
     let scope = EnvScope::new();
     scope.set("ANTHROPIC_AUTH_TOKEN", "auth-token");
     scope.set("ANTHROPIC_OAUTH_TOKEN", "oauth-token");
@@ -124,15 +124,11 @@ fn reports_anthropic_auth_token_but_preserves_oauth_token_api_key_lookup() {
 
     assert_eq!(
         find_env_keys("anthropic", None),
-        Some(vec![
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_OAUTH_TOKEN",
-            "ANTHROPIC_API_KEY"
-        ])
+        Some(vec!["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"])
     );
     assert_eq!(
         get_env_api_key("anthropic", None),
-        Some("oauth-token".to_string())
+        Some("api-key".to_string())
     );
 }
 
@@ -151,20 +147,23 @@ fn does_not_return_anthropic_auth_token_as_an_api_key() {
 }
 
 #[test]
-fn preserves_anthropic_oauth_token_as_an_api_key() {
+fn ignores_retired_anthropic_oauth_environment() {
     let scope = EnvScope::new();
     scope.unset("ANTHROPIC_AUTH_TOKEN");
     scope.set("ANTHROPIC_OAUTH_TOKEN", "oauth-token");
     scope.unset("ANTHROPIC_API_KEY");
 
-    assert_eq!(
-        find_env_keys("anthropic", None),
-        Some(vec!["ANTHROPIC_OAUTH_TOKEN"])
-    );
-    assert_eq!(
-        get_env_api_key("anthropic", None),
-        Some("oauth-token".to_string())
-    );
+    assert_eq!(find_env_keys("anthropic", None), None);
+    assert_eq!(get_env_api_key("anthropic", None), None);
+}
+
+#[test]
+fn retired_subscription_is_not_a_developer_key_or_gateway_token() {
+    let scope = EnvScope::new();
+    scope.set("ANTHROPIC_API_KEY", "sk-ant-oat-fixture");
+    scope.set("ANTHROPIC_AUTH_TOKEN", "Bearer sk-ant-oat-fixture");
+    assert_eq!(find_env_keys("anthropic", None), None);
+    assert_eq!(get_env_api_key("anthropic", None), None);
 }
 
 #[test]

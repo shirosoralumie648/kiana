@@ -1,7 +1,7 @@
 //! `test/agent-session-compaction.test.ts` 的 Rust 移植。
 //!
 //! TS 用例在 `describe.skipIf(!API_KEY)` 下运行真实 LLM 调用；Rust 版本全部 `#[ignore]`，
-//! 需要 `ANTHROPIC_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`。
+//! 需要 `ANTHROPIC_API_KEY`。
 #![allow(clippy::arc_with_non_send_sync)]
 
 mod common;
@@ -21,9 +21,7 @@ use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use serde_json::json;
 
 fn api_key() -> String {
-    std::env::var("ANTHROPIC_OAUTH_TOKEN")
-        .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
-        .expect("ANTHROPIC_OAUTH_TOKEN or ANTHROPIC_API_KEY")
+    std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY")
 }
 
 struct LiveHarness {

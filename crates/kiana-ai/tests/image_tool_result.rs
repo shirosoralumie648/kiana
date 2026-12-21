@@ -381,8 +381,8 @@ qwen_family!(
 );
 
 group!(
-    anthropic_oauth,
-    "live Anthropic OAuth (anthropic credential)",
+    anthropic_stored_key,
+    "live Anthropic with stored developer API key",
     {
         let Some(token) = common::oauth::resolve_api_key("anthropic") else {
             return;

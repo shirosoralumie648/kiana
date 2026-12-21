@@ -256,7 +256,7 @@ async fn downgrades_inline_additions_and_redefinitions_without_downgrading_requi
     }));
     let transcript = context_with_tools(None, messages, vec![tool("lookup", Some("require"))]);
     let mut options = harness.options;
-    options.base.api_key = Some("sk-ant-oat-test".into());
+    options.base.api_key = Some("test-key".into());
     let result = harness::run_to_result(stream(&model, &transcript, options)).await;
     assert_eq!(result.stop_reason, StopReason::Stop);
     let payloads = request_bodies(&harness.fetch);

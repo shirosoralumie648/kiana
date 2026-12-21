@@ -50,6 +50,8 @@ pub(super) fn shortcut(key: &str) -> Option<Target> {
         "PgDn" | "End" => Target::Latest,
         "Ctrl+↑" => Target::Key("\x1b[1;5A"),
         "Y" => Target::Key("y"),
+        "c" => Target::Key("c"),
+        "u" => Target::Key("u"),
         "Y/N" => Target::Key("n"),
         _ => Target::Key(mouse::key(key)?),
     })
@@ -100,6 +102,9 @@ impl Ui {
                 if self.query.rejected || i >= self.choices().len() {
                     return Ok(());
                 }
+                if self.picker == Some(Picker::Panel(Panel::Key)) && i == 1 {
+                    return self.copy_key_page().await;
+                }
                 if !self.work
                     && self.picker == Some(Picker::Models)
                     && self.selected != i
@@ -125,6 +130,11 @@ impl Ui {
             }
             Target::Path(i) => self.insert_path(i),
             Target::PathMenu => self.step_path(!up),
+            Target::Picker if self.picker == Some(Picker::Panel(Panel::Authorize)) => {
+                return self
+                    .authorization_input(if up { "\x1b[A" } else { "\x1b[B" })
+                    .await;
+            }
             Target::Picker => {
                 self.selected = mouse::step(self.selected, self.choices().len(), up);
                 self.selection.focus_effort = false;

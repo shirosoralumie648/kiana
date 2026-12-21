@@ -13,7 +13,9 @@ use kiana_config::settings::CredentialsStoreMode;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use super::provider_login;
 use crate::cli::auth_command::get_auth_credential;
+use kiana_ai::auth::login::LoginMethod;
 
 pub const ALL_AUTH_ERROR_CODES: [&str; 15] = [
     "keyring_unavailable",
@@ -107,6 +109,9 @@ pub struct AuthStatus {
     pub logged_in: bool,
     pub auth_method: AuthMethod,
     pub api_provider: String,
+    pub login_method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub credential_store: EffectiveCredentialStore,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_source: Option<String>,
@@ -130,6 +135,8 @@ impl AuthStatus {
             logged_in: false,
             auth_method: AuthMethod::None,
             api_provider: public_status_value(provider, &[]).unwrap_or_else(|| "unknown".into()),
+            login_method: LoginMethod::for_provider(provider).describe(false),
+            expires_at: None,
             credential_store: store.into(),
             api_key_source: None,
             email: None,
@@ -157,11 +164,28 @@ pub fn format_auth_status_text(status: &AuthStatus) -> String {
     {
         store.push_str(&format!(" (unavailable: {error})"));
     }
-    format!(
-        "provider: {}\nauth: {}\nstore: {store}",
+    let mut text = format!(
+        "provider: {}\nauth: {}\nstore: {store}\nlogin: {}",
         status.api_provider,
         status.auth_method.as_str(),
-    )
+        status.login_method
+    );
+    if let Some(email) = status.email.as_deref() {
+        text.push_str(&format!("\naccount: {email}"));
+    }
+    if status.auth_method == AuthMethod::OAuth {
+        text.push_str(&format!(
+            "\n{}",
+            provider_login::format_expiry(status.expires_at)
+        ));
+    }
+    if !status.logged_in
+        && status.login_method == LoginMethod::for_provider(&status.api_provider).describe(false)
+        && let Some(url) = kiana_ai::auth::login::credential_page(&status.api_provider)
+    {
+        text.push_str(&format!("\n{url}"));
+    }
+    text
 }
 
 pub(crate) async fn check_auth_status(
@@ -169,7 +193,14 @@ pub(crate) async fn check_auth_status(
     provider: &str,
     runtime: &ModelRuntime,
     credentials: &dyn CredentialStore,
+    offline: bool,
 ) -> Result<(), AuthStatusError> {
+    let method = runtime.provider_login_method(provider);
+    status.login_method = method.describe(false);
+    if method == LoginMethod::Local {
+        status.logged_in = true;
+        return Ok(());
+    }
     let options = AuthOperationOptions::default();
     // Read the store independently so backend errors keep their stable code.
     credentials
@@ -183,53 +214,73 @@ pub(crate) async fn check_auth_status(
     else {
         return Ok(());
     };
-    let auth = runtime
-        .get_auth_for_provider(provider, Default::default())
-        .await
-        .map_err(|error| store_error(&error))?;
-    let Some(auth) = auth else {
-        return Ok(());
-    };
-
-    let credential = get_auth_credential(Some(&auth));
-    if check.r#type == AuthType::OAuth && credential.is_none() {
-        return Ok(());
-    }
-
-    status.logged_in = true;
-    match check.r#type {
-        AuthType::ApiKey => {
-            status.auth_method = AuthMethod::ApiKey;
-            let secrets: Vec<&str> = credential.as_deref().into_iter().collect();
-            status.api_key_source = auth
-                .source
-                .as_deref()
-                .or(check.source.as_deref())
-                .and_then(|source| public_status_value(source, &secrets));
-        }
-        AuthType::OAuth => {
-            status.auth_method = AuthMethod::OAuth;
-            // A refresh can update the account metadata along with the tokens.
-            let current = credentials
-                .read(provider, options)
+    // Offline status must never start a refresh, including a refresh running
+    // in a background worker. Read only the retained account metadata.
+    if check.r#type == AuthType::OAuth {
+        if !offline {
+            let auth = runtime
+                .get_auth_for_provider(provider, Default::default())
                 .await
                 .map_err(|error| store_error(&error))?;
-            if let Some(Credential::OAuth(oauth)) = current {
-                let mut secrets = vec![oauth.access.as_str(), oauth.refresh.as_str()];
-                secrets.extend(credential.as_deref());
-                let account = |key| {
-                    oauth
-                        .get_str(key)
-                        .and_then(|value| public_status_value(value, &secrets))
-                };
-                status.email = account("email");
-                status.org_id = account("orgId");
-                status.org_name = account("orgName");
-                status.subscription_type = account("subscriptionType");
+            if get_auth_credential(auth.as_ref()).is_none() {
+                return Ok(());
             }
         }
+        if let Some(Credential::OAuth(oauth)) = credentials
+            .read(provider, options)
+            .await
+            .map_err(|error| store_error(&error))?
+        {
+            describe_account(status, method, &oauth);
+        }
+        return Ok(());
     }
+    let Some(auth) = runtime
+        .get_auth_for_provider(provider, Default::default())
+        .await
+        .map_err(|error| store_error(&error))?
+    else {
+        return Ok(());
+    };
+    status.logged_in = true;
+    status.login_method = method.describe(true);
+    status.auth_method = AuthMethod::ApiKey;
+    let credential = get_auth_credential(Some(&auth));
+    let secrets: Vec<&str> = credential.as_deref().into_iter().collect();
+    status.api_key_source = auth
+        .source
+        .as_deref()
+        .or(check.source.as_deref())
+        .and_then(|source| public_status_value(source, &secrets));
     Ok(())
+}
+
+fn describe_account(
+    status: &mut AuthStatus,
+    method: LoginMethod,
+    oauth: &kiana_ai::auth::types::OAuthCredential,
+) {
+    let secrets = [oauth.access.as_str(), oauth.refresh.as_str()];
+    let account = |key| {
+        oauth
+            .get_str(key)
+            .and_then(|v| public_status_value(v, &secrets))
+    };
+    status.auth_method = AuthMethod::OAuth;
+    status.expires_at = provider_login::expires_at(oauth);
+    status.logged_in = !oauth.access.is_empty()
+        && status
+            .expires_at
+            .is_none_or(|ms| ms > chrono::Utc::now().timestamp_millis());
+    status.login_method = if status.logged_in {
+        format!("{} · 已登录", method.label())
+    } else {
+        format!("{} · 已过期", method.label())
+    };
+    status.email = account("email");
+    status.org_id = account("orgId");
+    status.org_name = account("orgName");
+    status.subscription_type = account("subscriptionType");
 }
 
 /// Never return parser diagnostics or backend output that could contain credential data.

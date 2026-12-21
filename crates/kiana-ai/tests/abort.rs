@@ -1,7 +1,7 @@
 //! `packages/ai/test/abort.test.ts` 的 Rust 移植（真实 API，全部 `#[ignore]`）。
 //!
 //! TS 的每个用例都要真实调用 provider（Google / OpenAI / Azure / Anthropic / Mistral /
-//! Together / Baseten / MiniMax / Xiaomi / Qwen / Kimi / Vercel / Codex / Bedrock）并在流中途
+//! Together / Baseten / MiniMax / Xiaomi / Qwen / Kimi / Vercel / ChatGPT / Bedrock）并在流中途
 //! abort；`describe.skipIf(!env)` 在这里由测试开头的环境检查复刻（缺凭据时直接返回），
 //! `retry: 3` 在 Rust 侧没有对应物。
 //!
@@ -233,7 +233,7 @@ async fn azure_openai_responses_should_handle_immediate_abort() {
 #[tokio::test]
 #[ignore = "needs live kiana-ai provider"]
 async fn anthropic_should_abort_mid_stream() {
-    if !env_set("ANTHROPIC_OAUTH_TOKEN") {
+    if !env_set("ANTHROPIC_API_KEY") {
         return;
     }
     let llm = model("anthropic", "claude-sonnet-4-6");
@@ -251,7 +251,7 @@ async fn anthropic_should_abort_mid_stream() {
 #[tokio::test]
 #[ignore = "needs live kiana-ai provider"]
 async fn anthropic_should_handle_immediate_abort() {
-    if !env_set("ANTHROPIC_OAUTH_TOKEN") {
+    if !env_set("ANTHROPIC_API_KEY") {
         return;
     }
     let llm = model("anthropic", "claude-sonnet-4-6");
@@ -542,20 +542,20 @@ async fn vercel_ai_gateway_should_handle_immediate_abort() {
 
 #[tokio::test]
 #[ignore = "needs live kiana-ai provider"]
-async fn openai_codex_should_abort_mid_stream() {
-    let Some(token) = common::oauth::resolve_api_key("openai-codex") else {
+async fn openai_chatgpt_should_abort_mid_stream() {
+    let Some(token) = common::oauth::chatgpt_token().await else {
         return;
     };
-    test_abort_signal(&model("openai-codex", "gpt-6.1-sol"), &[], Some(&token)).await;
+    test_abort_signal(&model("openai", "gpt-6.1-sol"), &[], Some(&token)).await;
 }
 
 #[tokio::test]
 #[ignore = "needs live kiana-ai provider"]
-async fn openai_codex_should_handle_immediate_abort() {
-    let Some(token) = common::oauth::resolve_api_key("openai-codex") else {
+async fn openai_chatgpt_should_handle_immediate_abort() {
+    let Some(token) = common::oauth::chatgpt_token().await else {
         return;
     };
-    test_immediate_abort(&model("openai-codex", "gpt-6.1-sol"), &[], Some(&token)).await;
+    test_immediate_abort(&model("openai", "gpt-6.1-sol"), &[], Some(&token)).await;
 }
 
 #[tokio::test]

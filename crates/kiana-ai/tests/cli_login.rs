@@ -6,7 +6,7 @@
 //! - `list` → 每行 `<id padEnd(20)> <name>`，只含 OAuth provider；
 //! - 未知命令 → stderr `Error: Unknown command: <cmd>`，退出码 1；
 //! - `login <unknown>` → stderr `Error: Unknown provider: <id>`，退出码 1；
-//! - `login`（无 provider）的交互选择：打印编号列表与 `Enter number (1-9): `，越界选择
+//! - `login`（无 provider）的交互选择：打印编号列表与 `Enter number (1-N): `，越界选择
 //!   与 TS 一样得到 `Unknown provider: `；
 //! - `login` 在 stdin EOF 时：提示照常打印，进程以 0 退出、不打印错误、不写 `auth.json`
 //!   （TS 的 `rl.question` 永不 resolve，事件循环耗尽后静默退出）；
@@ -136,10 +136,13 @@ fn prints_usage_for_no_arguments_and_help_flags() {
                 .stdout
                 .contains("  list              List available providers")
         );
-        assert!(result.stdout.contains("Example: kiana-ai login anthropic"));
+        assert!(result.stdout.contains("Example: kiana-ai login openai"));
         assert!(result.stdout.contains("Providers:"));
         let expected = expected_usage_provider_lines();
-        assert_eq!(expected.len(), 9);
+        assert_eq!(
+            expected.len(),
+            2 + usize::from(kiana_ai::auth::oauth::github_copilot::application_id().is_some())
+        );
         for line in expected {
             assert!(
                 result.stdout.lines().any(|candidate| candidate == line),
@@ -220,7 +223,7 @@ fn login_reports_invalid_auth_json_without_revealing_credentials_or_starting_oau
     let invalid_json = "{\n  \"openai\": {\"key\": \"sk-secret-not-for-output\",}\n}";
     std::fs::write(dir.join("auth.json"), invalid_json).expect("write auth.json");
 
-    let result = run_in_dir(&dir, &["login", "anthropic"], None);
+    let result = run_in_dir(&dir, &["login", "openai"], None);
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(result.code, Some(1));
@@ -294,7 +297,7 @@ fn login_does_not_echo_manual_oauth_code_and_restores_terminal() {
 
     let dir = temp_dir("hidden-input");
     let child = Command::new(env!("CARGO_BIN_EXE_kiana-ai"))
-        .args(["login", "anthropic"])
+        .args(["login", "openai"])
         .current_dir(&dir)
         .stdin(Stdio::from(slave.try_clone().expect("clone stdin")))
         .stdout(Stdio::from(slave.try_clone().expect("clone stdout")))
@@ -303,17 +306,11 @@ fn login_does_not_echo_manual_oauth_code_and_restores_terminal() {
         .expect("spawn kiana-ai");
 
     let mut transcript = String::new();
-    read_until(&mut master, &mut transcript, "Enter number (1-2): ");
-    master.write_all(b"2\n").expect("choose manual login");
-    read_until(
-        &mut master,
-        &mut transcript,
-        "Paste the code Anthropic shows",
-    );
+    read_until(&mut master, &mut transcript, "等待浏览器回调");
     assert!(!terminal_echoes(&slave));
     let secret = "fake-credential-not-for-output#wrong-oauth-state";
     writeln!(master, "{secret}").expect("send test credential");
-    read_until(&mut master, &mut transcript, "OAuth state mismatch");
+    read_until(&mut master, &mut transcript, "Paste the full callback URL");
     let status = wait_with_timeout(child).status;
     assert_eq!(status.code(), Some(1));
     assert!(!transcript.contains("fake-credential-not-for-output"));
@@ -351,114 +348,53 @@ fn login_selection_with_eof_stdin_exits_zero_without_error() {
 
 /// 回归（minor）：登录流程停在第一个提示时 stdin EOF，同样静默以 0 退出。
 ///
-/// anthropic 的登录先提示选择登录方式（不触网），因此这里可以离线验证 `answerPrompt`
-/// 的 EOF 路径（实测 TS 输出相同并退出 0）。
+/// Both flows can create the authorization link without contacting an issuer.
+/// A closed pipe must never complete login or persist a credential.
 #[test]
 fn login_provider_prompt_with_eof_stdin_exits_zero_without_error() {
-    let result = run("login-eof", &["login", "anthropic"], Some(""));
-    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
-    assert_eq!(result.stderr, "");
-    assert!(
-        result.stdout.contains("Select Anthropic login method:"),
-        "missing prompt: {}",
-        result.stdout
-    );
-    assert!(
-        result.stdout.contains("Enter number (1-2): "),
-        "missing prompt: {}",
-        result.stdout
-    );
-    assert!(result.auth_json.is_none(), "auth.json must not be created");
-}
-
-/// 回归（major）：接口观察到 stdin EOF 后再提问，抛 `ERR_USE_AFTER_CLOSE`。
-///
-/// TS 实测（`printf '2\n3\n' | node cli.ts login anthropic`）：方法选择读到 `2`，
-/// 同一 chunk 里剩余的 `3` 被丢弃，stdin EOF 让接口 close；随后 copy-code 流程的
-/// manual-code 提问同步抛错，顶层打印 `Error: readline was closed` 并以 1 退出——
-/// 不打印 manual-code 提示、不交换 token、不写 `auth.json`。
-#[test]
-fn login_provider_prompt_after_stdin_eof_reports_readline_was_closed() {
-    for input in ["2\n3\n", "2\n"] {
-        let result = run("readline-closed", &["login", "anthropic"], Some(input));
-        assert_eq!(result.code, Some(1), "input {input:?}: {}", result.stderr);
-        assert_eq!(
-            result.stderr, "Error: readline was closed\n",
-            "input {input:?}"
-        );
-        assert!(
-            result.stdout.contains("Select Anthropic login method:"),
-            "input {input:?}: {}",
-            result.stdout
-        );
-        assert!(
-            result.stdout.contains("Enter number (1-2): "),
-            "input {input:?}: {}",
-            result.stdout
-        );
-        // copy-code 流程的 auth_url 通知照常打印（本地生成，不触网）。
-        assert!(
-            result.stdout.contains("Open this URL in your browser:"),
-            "input {input:?}: {}",
-            result.stdout
-        );
-        // 接口已 close：manual-code 提问既没有打印提示，也没有走到 token 交换。
-        assert!(
-            !result
-                .stdout
-                .contains("Paste the code Anthropic shows after you sign in:"),
-            "input {input:?}: {}",
-            result.stdout
-        );
-        assert!(
-            !result
-                .stdout
-                .contains("Exchanging authorization code for tokens..."),
-            "input {input:?}: {}",
-            result.stdout
-        );
-        assert!(
-            result.auth_json.is_none(),
-            "input {input:?}: auth.json must not be created"
-        );
+    for id in ["openai", "openrouter"] {
+        let result = run("login-eof", &["login", id], Some(""));
+        assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+        assert_eq!(result.stderr, "");
+        assert!(result.stdout.contains("Open this URL in your browser:"));
+        assert!(result.auth_json.is_none());
     }
 }
 
-/// 回归（major）：接口 close 时缓冲的残留行被丢弃，不会流到下一次 `createInterface`。
-///
-/// TS 实测（`printf '1\n2\n' | node cli.ts login`）：第一个接口在读取 provider 编号时
-/// 一并消费了 `2`（没有 pending question → 丢弃），`rl.close()` 后 login 新建的接口
-/// 收不到任何行，方法选择提示后静默挂起，进程以 0 退出：没有 OAuth URL、没有
-/// `auth.json`（旧实现会把残留的 `2` 当成方法选择，继续 copy-code 流程并打印 OAuth URL）。
+#[test]
+fn login_rejects_retired_and_unapproved_providers_without_starting_authorization() {
+    for provider in [
+        "anthropic",
+        "openai-codex",
+        "kimi-coding",
+        "xai",
+        "meta",
+        "radius",
+    ] {
+        let result = run("unlisted", &["login", provider], None);
+        assert_eq!(result.code, Some(1));
+        assert!(result.stderr.contains("Unknown provider"));
+        assert!(!result.stdout.contains("Open this URL"));
+        assert!(result.auth_json.is_none());
+    }
+}
+
 #[test]
 fn login_selection_discards_buffered_lines_when_the_interface_closes() {
-    let result = run("selection-buffered", &["login"], Some("1\n2\n"));
+    let providers = kiana_ai::cli::oauth_providers();
+    let index = providers.iter().position(|p| p.id() == "openai").unwrap() + 1;
+    let result = run(
+        "selection-buffered",
+        &["login"],
+        Some(&format!("{index}\nnot-an-authorization\n")),
+    );
     assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
     assert_eq!(result.stderr, "");
     assert!(
-        result.stdout.contains(&format!(
-            "Enter number (1-{}): ",
-            kiana_ai::cli::oauth_providers().len()
-        )),
-        "{}",
-        result.stdout
+        result
+            .stdout
+            .contains(&format!("Enter number (1-{}): ", providers.len()))
     );
-    assert!(
-        result.stdout.contains("Select Anthropic login method:"),
-        "{}",
-        result.stdout
-    );
-    // 残留的 `2` 没有回答 login 里的方法选择：输出停在提示符上。
-    assert!(
-        result.stdout.ends_with("Enter number (1-2): "),
-        "{}",
-        result.stdout
-    );
-    // 没有选中 copy-code / browser：不打印授权 URL。
-    assert!(
-        !result.stdout.contains("Open this URL in your browser:"),
-        "{}",
-        result.stdout
-    );
-    assert!(result.auth_json.is_none(), "auth.json must not be created");
+    assert!(result.stdout.contains("等待浏览器回调"));
+    assert!(result.auth_json.is_none());
 }

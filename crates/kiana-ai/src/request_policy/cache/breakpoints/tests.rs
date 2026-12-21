@@ -183,29 +183,30 @@ async fn anthropic_multi_round_tool_payload_preserves_its_breakpoints_with_polic
         ..Default::default()
     };
     let context = multi_round_tool_context(&model);
-    for key in ["test-key", "sk-ant-oat-test"] {
-        for (retention, expected_count) in [(CacheRetention::Long, 4), (CacheRetention::None, 0)] {
-            let client = Arc::new(CaptureRequest::default());
-            let base = options(client.clone(), key, retention);
-            let request = anthropic_messages::stream(
-                &model,
-                &context,
-                anthropic_messages::AnthropicOptions {
-                    base,
-                    ..Default::default()
-                },
-            );
-            let result = request.result().await.unwrap();
-            let payload =
-                client.0.lock().unwrap().take().unwrap_or_else(|| {
-                    panic!("the request must reach the HTTP boundary: {result:?}")
-                });
-            assert_retention(&payload, retention, expected_count);
-            if retention == CacheRetention::Long {
-                let tail = payload["messages"].as_array().unwrap().last().unwrap();
-                assert_eq!(tail["content"][0]["type"], "tool_result");
-                assert_eq!(tail["content"][0]["cache_control"]["ttl"], "1h");
-            }
+    let key = "test-key";
+    for (retention, expected_count) in [(CacheRetention::Long, 4), (CacheRetention::None, 0)] {
+        let client = Arc::new(CaptureRequest::default());
+        let base = options(client.clone(), key, retention);
+        let request = anthropic_messages::stream(
+            &model,
+            &context,
+            anthropic_messages::AnthropicOptions {
+                base,
+                ..Default::default()
+            },
+        );
+        let result = request.result().await.unwrap();
+        let payload = client
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| panic!("the request must reach the HTTP boundary: {result:?}"));
+        assert_retention(&payload, retention, expected_count);
+        if retention == CacheRetention::Long {
+            let tail = payload["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(tail["content"][0]["type"], "tool_result");
+            assert_eq!(tail["content"][0]["cache_control"]["ttl"], "1h");
         }
     }
 }

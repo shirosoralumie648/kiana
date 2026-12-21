@@ -8,8 +8,8 @@ expression: contents
 press c to copy it:
 
   https://auth.openai.com/oauth/authorize?re
-sponse_type=code&client_id=app_EMoamEEZ73f0C
-kXaXp7hrann&redirect_uri=http%3A%2F%2Flocalh
+sponse_type=code&client_id=app_kiana_width_t
+est_fixture&redirect_uri=http%3A%2F%2Flocalh
 ost%3A1455%2Fauth%2Fcallback&scope=openid%20
 profile%20email%20offline_access%20api.conne
 ctors.read%20api.connectors.invoke&code_chal

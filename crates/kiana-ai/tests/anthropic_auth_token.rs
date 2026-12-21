@@ -88,29 +88,27 @@ async fn uses_authorization_headers_without_oauth_mode_request_shaping() {
 }
 
 #[tokio::test]
-async fn preserves_oauth_request_shaping_for_sk_ant_oat_tokens() {
+async fn rejects_subscription_tokens_without_contacting_the_provider() {
     let fetch = MockHttpClient::fixed(MockResponse::sse(sse_body()));
-    let mut options = AnthropicOptions {
-        base: harness::stream_options(fetch.clone()),
-        ..Default::default()
-    };
-    options.base.api_key = Some("sk-ant-oat-test".into());
     let model = model("claude-test", "anthropic", "https://api.anthropic.com");
-    harness::run_to_result(stream(&model, &context(None, vec![user()]), options)).await;
-
-    let request = fetch.requests().remove(0);
-    assert_eq!(
-        header(&request, "authorization"),
-        Some("Bearer sk-ant-oat-test")
-    );
-    assert_eq!(header(&request, "x-api-key"), None);
-    assert_eq!(header(&request, "user-agent"), Some("claude-cli/2.1.280"));
-    assert_eq!(header(&request, "x-app"), Some("cli"));
-    assert!(
-        header(&request, "anthropic-beta")
-            .unwrap_or_default()
-            .contains("oauth-2025-04-20")
-    );
+    for bearer in [false, true] {
+        let mut options = AnthropicOptions {
+            base: harness::stream_options(fetch.clone()),
+            ..Default::default()
+        };
+        if bearer {
+            options.base.headers = Some(indexmap::IndexMap::from([(
+                "Authorization".into(),
+                Some("Bearer sk-ant-oat-test".into()),
+            )]));
+        } else {
+            options.base.api_key = Some("sk-ant-oat-test".into());
+        }
+        let result =
+            harness::run_to_result(stream(&model, &context(None, vec![user()]), options)).await;
+        assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Error);
+        assert!(fetch.requests().is_empty());
+    }
 }
 
 #[tokio::test]

@@ -362,7 +362,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 | 子代理 | 按子代理工具范围继承 `AskUserQuestion` 及当前跟踪工具。计划模式开关仅供父会话模型调用 |
 | `--exclude-tools update_plan` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`，仍可用 `/plan approve` 审批已有计划 |
 
-Anthropic 的 Claude Code 兼容通路使用表中的五个规范工具名，接收工具调用时按注册名归一化大小写。其他 provider 保留注册名。
+使用 Anthropic API 时，Kiana 按注册名发送工具，并保留返回的工具名称和大小写。自定义工具应使用与注册时一致的名称。
 
 `planning.readOnlyShell` 在只读权限模式下按字面 argv 前缀逐段检查内建 `bash`。每段须命中 allow，deny 优先。写重定向、动态展开和被识别为写入的子命令会被拒绝。详见[计划模式与只读命令](permissions.md#计划模式与只读命令)。
 

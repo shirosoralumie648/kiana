@@ -198,8 +198,7 @@ kiana auth print-api-key --provider openai
 三种来源，按优先级从高到低：
 
 1. **显式 `--api-key`**：只用于本次进程，写入运行时，不落盘；也不参与“多个 provider 同名模型”
-   的裁决（错误信息会写 `--api-key does not choose a provider.`）。纯 OAuth provider
-   （如 `openai-codex`）会忽略它。
+   的裁决（错误信息会写 `--api-key does not choose a provider.`）。
 2. **已保存凭据**由 `kiana auth login` 写入，位置由 `credentials.store` 决定。
 3. **环境变量 / 云凭据链**。查找同名环境变量时，优先使用可信 settings `env` 中解析后的非空值，再查进程环境。provider 还可使用 AWS 凭据链、Google ADC 等来源。
 
@@ -213,7 +212,7 @@ kiana auth print-api-key --provider openai
 - settings `env` 的空串会回退到进程环境。调用方传入预构建的模型运行时时，认证沿用该运行时已有的配置，并产生一次 `Warning: prebuilt model runtime: settings env not applied to auth`。
 - Anthropic 的 `ANTHROPIC_AUTH_TOKEN` 作为 `Authorization: Bearer` 发送，不按普通 API key
   处理；请求 key 的选择会跳过它。Anthropic 的发现顺序是
-  `ANTHROPIC_AUTH_TOKEN` → `ANTHROPIC_OAUTH_TOKEN` → `ANTHROPIC_API_KEY`。
+  `ANTHROPIC_AUTH_TOKEN` → `ANTHROPIC_API_KEY`。这两个入口都拒绝 Claude 订阅令牌。
 - `--api-key` 要求先选出模型；没有 `--model` / `--provider --model` / `--models` 时会报
   `--api-key requires a model to be specified via --model, --provider/--model, or --models`。
 
@@ -238,38 +237,38 @@ provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复�
 | --- | --- | --- | --- |
 | `amazon-bedrock` | Amazon Bedrock | AWS 凭据链 / bearer token | `AWS_PROFILE`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_BEARER_TOKEN_BEDROCK`、`AWS_REGION`；另见下方 ambient 变量 |
 | `ant-ling` | Ant Ling | API key | `ANT_LING_API_KEY` |
-| `anthropic` | Anthropic | API key + OAuth | `ANTHROPIC_API_KEY`、`ANTHROPIC_OAUTH_TOKEN`、`ANTHROPIC_AUTH_TOKEN` |
-| `azure` | Azure | API key | `AZURE_OPENAI_API_KEY`；配合 `AZURE_OPENAI_BASE_URL` 或 `AZURE_OPENAI_RESOURCE_NAME`，可选 `AZURE_OPENAI_API_VERSION`、`AZURE_OPENAI_DEPLOYMENT_NAME_MAP` |
+| `anthropic` | Anthropic | 开发者 API key / 企业身份联合 | `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` |
+| `azure` | Azure | Azure 云凭据 | `AZURE_OPENAI_API_KEY`；配合 `AZURE_OPENAI_BASE_URL` 或 `AZURE_OPENAI_RESOURCE_NAME`，可选 `AZURE_OPENAI_API_VERSION`、`AZURE_OPENAI_DEPLOYMENT_NAME_MAP` |
 | `baseten` | Baseten | API key | `BASETEN_API_KEY` |
 | `cerebras` | Cerebras | API key | `CEREBRAS_API_KEY` |
-| `cloudflare-ai-gateway` | Cloudflare AI Gateway | API key | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_GATEWAY_ID` |
-| `cloudflare-workers-ai` | Cloudflare Workers AI | API key | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` |
+| `cloudflare-ai-gateway` | Cloudflare AI Gateway | Cloudflare 云凭据 | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_GATEWAY_ID` |
+| `cloudflare-workers-ai` | Cloudflare Workers AI | Cloudflare 云凭据 | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` |
 | `deepseek` | DeepSeek | API key | `DEEPSEEK_API_KEY` |
 | `fireworks` | Fireworks | API key | `FIREWORKS_API_KEY` |
-| `github-copilot` | GitHub Copilot | API key + OAuth | `COPILOT_GITHUB_TOKEN` † |
+| `github-copilot` | GitHub Copilot | API key，带独立应用注册时可用设备码 | `COPILOT_GITHUB_TOKEN` † |
 | `google` | Google | API key | `GEMINI_API_KEY` |
 | `google-vertex` | Google Vertex AI | API key 或 ADC | `GOOGLE_CLOUD_API_KEY` †，或 `GOOGLE_APPLICATION_CREDENTIALS` † + `GOOGLE_CLOUD_PROJECT` †/`GCLOUD_PROJECT` † + `GOOGLE_CLOUD_LOCATION` † |
 | `groq` | Groq | API key | `GROQ_API_KEY` |
 | `huggingface` | Hugging Face | API key | `HF_TOKEN` † |
-| `kimi-coding` | Kimi For Coding | API key + OAuth | `KIMI_API_KEY` |
-| `meta` | Meta | API key + OAuth | `META_API_KEY` |
+| `kimi-coding` | Kimi For Coding | API key | `KIMI_API_KEY` |
+| `meta` | Meta | API key | `META_API_KEY` |
 | `minimax` | MiniMax | API key | `MINIMAX_API_KEY` |
 | `minimax-cn` | MiniMax CN | API key | `MINIMAX_CN_API_KEY` † |
 | `mistral` | Mistral | API key | `MISTRAL_API_KEY` |
 | `moonshotai` | Moonshot AI | API key | `MOONSHOT_API_KEY` |
 | `moonshotai-cn` | Moonshot AI CN | API key | `MOONSHOT_API_KEY` |
 | `nvidia` | NVIDIA | API key | `NVIDIA_API_KEY` |
-| `openai` | OpenAI | API key + OAuth | `OPENAI_API_KEY` |
-| `openai-codex` | OpenAI Codex (legacy) | 仅 OAuth | —（没有 API key 变量） |
-| `openrouter` | OpenRouter | API key + OAuth | `OPENROUTER_API_KEY` |
+| `openai` | OpenAI | ChatGPT 登录 / API key | `OPENAI_API_KEY` |
+| `openai-codex` | OpenAI Codex (legacy) | 仅供清理旧凭据，改用 `openai` | —（没有 API key 变量） |
+| `openrouter` | OpenRouter | 浏览器授权 / API key | `OPENROUTER_API_KEY` |
 | `qwen-token-plan` | Qwen Token Plan | API key | `QWEN_TOKEN_PLAN_API_KEY` |
 | `qwen-token-plan-cn` | Qwen Token Plan CN | API key | `QWEN_TOKEN_PLAN_CN_API_KEY` |
 | `qwen-token-plan-individual` | Qwen Token Plan Individual | API key | `QWEN_TOKEN_PLAN_API_KEY` |
-| `radius` | Radius | API key + OAuth | `RADIUS_API_KEY` † |
+| `radius` | Radius | API key | `RADIUS_API_KEY` † |
 | `together` | Together | API key | `TOGETHER_API_KEY` |
 | `typesafe` | TypeSafe | API key | `TYPESAFE_API_KEY` † |
 | `vercel-ai-gateway` | Vercel AI Gateway | API key | `AI_GATEWAY_API_KEY` |
-| `xai` | xAI | API key + OAuth | `XAI_API_KEY` |
+| `xai` | xAI | API key | `XAI_API_KEY` |
 | `xiaomi` | Xiaomi | API key | `XIAOMI_API_KEY` |
 | `xiaomi-token-plan-ams` | Xiaomi Token Plan AMS | API key | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
 | `xiaomi-token-plan-cn` | Xiaomi Token Plan CN | API key | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
@@ -284,21 +283,33 @@ provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复�
 | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`、`AWS_CONTAINER_CREDENTIALS_FULL_URI`、`AWS_WEB_IDENTITY_TOKEN_FILE` | Amazon Bedrock ambient 凭据链 |
 | `ANTHROPIC_FEDERATION_RULE_ID`、`ANTHROPIC_ORGANIZATION_ID`、`ANTHROPIC_SERVICE_ACCOUNT_ID`、`ANTHROPIC_IDENTITY_TOKEN_FILE`、`ANTHROPIC_WORKSPACE_ID` | Anthropic workload identity federation；`FEDERATION_RULE_ID`、`ORGANIZATION_ID`、`IDENTITY_TOKEN_FILE` 必须同时非空，`SERVICE_ACCOUNT_ID` / `WORKSPACE_ID` 可选 |
 
-### OAuth 登录支持的 provider
+### 渠道登录方式
 
-| provider id | OAuth 名称/入口 | 备注 |
-| --- | --- | --- |
-| `anthropic` | Anthropic (Claude Pro/Max) | 订阅制 |
-| `github-copilot` | GitHub Copilot | 订阅制 |
-| `kimi-coding` | Kimi Code (subscription) | 订阅制 |
-| `meta` | Meta (Muse subscription) | 订阅制 |
-| `openai` | OpenAI (ChatGPT subscription) | 订阅制 |
-| `openai-codex` | OpenAI (ChatGPT Plus/Pro) | 仅 OAuth，没有 API key 入口 |
-| `openrouter` | OpenRouter OAuth | — |
-| `radius` | Radius | OAuth access token 作为网关 bearer key |
-| `xai` | xAI (Grok/X subscription) | 订阅制 |
+输入 `/login`，用渠道名筛选后按 Enter，或直接输入 `/login openai`。首次启动的「添加上游」里，选择 OpenAI 或 OpenRouter 也能直接登录。保留预设的名称、协议和服务地址时才显示账号按钮，修改后的私有网关需要自己的凭据。
 
-其余 provider 只支持 API key（含 AWS/ADC 这类 ambient 凭据）。
+给自建网关取独立的渠道名，可以同时保留官方账号和网关密钥。如果沿用 `openai` 或 `openrouter` 的名字，Kiana 也会检查实际请求地址。即使用 SDK 直接修改模型的 `base_url`，私有地址也无法继承已保存的官方账号授权。遇到凭据类型冲突时，请给该渠道显式提供密钥。
+
+| 渠道 | 如何连接 |
+| --- | --- |
+| OpenAI | 选「用 ChatGPT 登录」。Kiana 按 [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) 为当前安装和账号动态注册客户端。授权需要 `chatgpt.tokens.use.direct`。也可以选 API 密钥。 |
+| OpenRouter | 选「浏览器授权」。按 [OpenRouter PKCE 流程](https://openrouter.ai/docs/guides/overview/auth/oauth) 完成授权，Kiana 自动保存换回的密钥。 |
+| GitHub Copilot | 只有发行方在构建时通过 `KIANA_GITHUB_COPILOT_CLIENT_ID` 配置[自己的 GitHub OAuth 应用](https://docs.github.com/en/copilot/how-tos/copilot-sdk/setup/github-oauth)才会提供设备码。默认使用 API 凭据。 |
+| Anthropic | 申请[开发者 API 密钥](https://platform.claude.com/settings/keys)。按 [Anthropic 凭据规则](https://code.claude.com/docs/en/legal-and-compliance)，不支持 Claude 订阅登录。 |
+| Amazon Bedrock、Google Vertex、Azure、Cloudflare | 界面显示云凭据类型和本机检测结果。「已检测到」说明找到了相应配置，仍需确认区域、资源、账号权限及模型访问权限。 |
+| 本机 Ollama、LM Studio | 选「无需登录」，通过 `/model add` 指定地址和模型。 |
+| Kimi Code、Meta、xAI 等 | 使用 API 密钥。在密钥输入框按 Ctrl+O 或点击申请行可复制已知的申请地址。私有渠道请联系管理员。 |
+
+**在 SSH 中登录**
+
+1. 进入浏览器授权后按 `c` 复制网址，用本机浏览器打开。可用 ↑↓ 滚动查看长链接。设备码界面用 `c` 复制验证码、`u` 复制网址。
+2. 如果浏览器无法连接远端回调，在浏览器的地址栏复制最后跳转到的完整本机回调网址，粘回 Kiana 的隐藏输入框并按 Enter。ChatGPT 需要完整网址，OpenRouter 还可以只粘贴授权码。请勿将网址或授权码发到聊天、工单或日志。
+3. 如果 ChatGPT 提示授权码过期，Kiana 会沿用刚取得的客户端编号，自动申请一次新链接。请改用新链接授权。等待回调时按 Esc 可以取消。成功后用 `/model` 选模型。浏览器在同一台电脑时，Kiana 会监听本机回调并自动完成。
+
+**检查状态和迁移**
+
+`kiana auth status --provider openai --json` 的 `loginMethod` 描述渠道可选的登录方式，`authMethod` 描述当前凭据类型。`expiresAt` 是服务返回的到期时间，单位为 Unix 毫秒。没有固定有效期的凭据会省略该字段。在线使用会在需要时自动续期，`--offline` 只检查已保存的状态。
+
+旧版保存的凭据会优先于环境变量。使用 `kiana auth logout openai-codex` 后重新登录 `openai`。旧 Anthropic 订阅用户先运行 `kiana auth logout anthropic`，再填入开发者密钥。退出 ChatGPT 会尝试撤销服务端会话，离线时请另行检查账号授权。Kiana 在凭据文件旁的 `chatgpt-accounts` 目录保存本机标识及账号注册信息，便于再次登录。每个渠道同时使用一份凭据，切回已登记的账号时需要重新授权。令牌由所选凭据存储管理。
 
 ## 用 CLI 选择模型
 
@@ -741,10 +752,10 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
   真正请求时才可能报没有 API key；用 `--list-models` 先确认。
 - **`--api-key` 不持久化**：不会写 `auth.json`；也不会帮助在多个 provider 的同名模型之间做
   选择。
-- **纯 OAuth provider 忽略 `--api-key`**：例如 `openai-codex`。
-- **打印 bearer token 只认存储的 OAuth**：`ANTHROPIC_OAUTH_TOKEN` 这类环境变量不会被导出；
+- **旧登录迁移**。若保存了 `openai-codex` 或 Anthropic 订阅凭据，先对原渠道执行 `kiana auth logout`，再按下方登录方式重新配置。
+- **打印 bearer token 只认存储的 OAuth**。环境变量不会被导出，
   只给 `--model` 时也只遍历有存储凭据的 provider。
-- **`kiana auth logout` 不清理环境变量与 models.json**：它只删除存储凭据。
+- **退出登录**只清理所选渠道的存储凭据，保留环境变量和 `models.json`。联网退出 OpenAI 时还会尝试撤销当前 ChatGPT 会话。
 - **OAuth 刷新依赖网络**：默认 15 秒刷新超时；刷新失败不会静默回退环境变量。CI 里检查认证
   建议加 `--no-refresh`。
 - 使用 reasoning effort 的适配器直接映射 6 档枚举（含 `xhigh` / `max`）。需要显式 token budget 的适配器依次查找 `thinkingBudgets`、模型级 `compat.thinkingBudgets` 和内置默认值。

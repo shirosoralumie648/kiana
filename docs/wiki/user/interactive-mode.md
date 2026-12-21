@@ -156,7 +156,7 @@ Agent 的一轮运行达到 10 秒，或终端报告当前不在前台时，完�
 | 撤销和回退 | `/undo` 立即回退上一轮。有对应快照时同时恢复代码。用 `/rewind` 或在空输入框连按两次 `Esc` [预览并选择恢复范围](sessions.md#在-agent-项目中回退) |
 | 起草项目说明 | `/init` 将项目顶层名称、已有 `AGENTS.md` 和部分说明及构建文件片段发送给当前模型。模型无法调用工具。检查差异后按 `Y` 写入，`Esc` 放弃。原文件发生变化时需重新生成 |
 | 更改信任 | `/trust` 选择项目信任范围。保存后重新加载资源，用 `/context all` 核对项目指令 |
-| 管理密钥 | `/login [渠道]` 选择渠道并粘贴密钥。输入框会遮挡密钥。`/logout [渠道]` 删除保存的凭据。环境变量提供的密钥需在环境中移除 |
+| 管理渠道登录 | `/login [渠道]` 可用 ChatGPT、浏览器授权或密钥，显示云凭据检测结果。输入框遮挡密钥和回调。`/logout [渠道]` 移除保存的凭据，环境变量由用户管理。详见[渠道登录方式](models-and-providers.md#渠道登录方式)。 |
 | 调整偏好 | `/settings` 选择默认模型、思考强度、权限、思考或工具显示、提醒和匿名使用数据。`↑↓` 选项，`←→` 或 `Enter` 改值。完全访问权限需在 `/permissions` 单独确认 |
 | 读取或修改设置 | `/config get ui.thinking`、`/config set ui.thinking expanded`，也可用 `/settings ui.thinking expanded` |
 | 查看快捷键 | `/help`、`/hotkeys` 或空输入时的 `?`，Agent 还可按 `F1`。输入关键词过滤，`Esc` 关闭。完整对照见[终端快捷键表](keybindings.md) |

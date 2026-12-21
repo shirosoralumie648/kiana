@@ -1,14 +1,6 @@
-//! `test/oauth.ts` 的逐字移植：从 `~/.kiana/agent/auth.json` 解析真实 API key。
-//!
-//! TS 侧支持两种凭据：`{type:"api_key", key}` 与 `{type:"oauth", ...}`（过期时用 provider 的
-//! `oauth.refresh` 刷新并写回）。Rust 侧本单元只做**只读**部分：
-//!
-//! - 读文件、解析 JSON（失败静默返回空，与 TS 的 `try/catch` 一致）；
-//! - `api_key` 直接返回 `key`；
-//! - `oauth` 返回 `access`/`accessToken` 字段（不刷新：刷新逻辑属于 `ai-auth` 单元，见
-//!   `docs/wiki/reference/spec/ai-auth.md`；测试里需要刷新时用真实 CLI 预置凭据）。
-//!
-//! 与 TS 的差异：不写回 `auth.json`（Rust 测试进程不应修改用户的凭据文件）。
+//! Live tests only ever read the user's credentials. No refresh or write-back.
+//! Route ChatGPT through its account adapter and never use retired subscription
+//! credentials as developer keys, even when the live tests are explicitly enabled.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,23 +32,58 @@ pub fn load_auth_storage() -> HashMap<String, Value> {
     map.into_iter().collect()
 }
 
-/// `resolveApiKey(provider)` 的只读部分。
-///
-/// - `{type:"api_key", key}` → `key`；
-/// - `{type:"oauth", access}`（或 `accessToken`）→ token；
-/// - 其它 → `None`。
+/// Developer keys and explicitly enabled legacy-compatible key formats.
+/// In particular, do not hand a subscription token to a generic API test.
 pub fn resolve_api_key(provider: &str) -> Option<String> {
+    if live_tests_disabled() || provider == "openai-codex" {
+        return None;
+    }
     let storage = load_auth_storage();
     let entry = storage.get(provider)?;
-    match entry.get("type").and_then(Value::as_str) {
-        Some("api_key") => entry.get("key").and_then(Value::as_str).map(str::to_owned),
-        Some("oauth") => entry
-            .get("access")
-            .or_else(|| entry.get("accessToken"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        _ => None,
+    let key = match entry.get("type").and_then(Value::as_str) {
+        Some("api_key") => entry.get("key")?,
+        Some("oauth")
+            if provider == "openrouter"
+                || (provider == "github-copilot"
+                    && kiana_ai::auth::login::copilot_application_id().is_some()) =>
+        {
+            entry.get("access").or_else(|| entry.get("accessToken"))?
+        }
+        _ => return None,
     }
+    .as_str()?;
+    (!key.is_empty() && !kiana_ai::auth::login::unsupported_subscription(key))
+        .then(|| key.to_owned())
+}
+
+/// Require the issued client, verified subject, direct-use scope and an
+/// unexpired ChatGPT session. Only call this with an OpenAI Responses model.
+pub async fn chatgpt_token() -> Option<String> {
+    use kiana_ai::auth::{
+        oauth::openai_chatgpt::OpenAIChatGPTOAuth,
+        types::{Credential, OAuthAuth},
+    };
+    if live_tests_disabled() {
+        return None;
+    }
+    let Credential::OAuth(account) =
+        serde_json::from_value(load_auth_storage().remove("openai")?).ok()?
+    else {
+        return None;
+    };
+    if account.expires
+        <= std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as f64
+    {
+        return None;
+    }
+    OpenAIChatGPTOAuth::new()
+        .to_auth(&account)
+        .await
+        .ok()?
+        .api_key
 }
 
 /// 测试是否应跳过真实 API 调用：环境变量 `KIANA_TEST_NO_NETWORK` 或 `KIANA_OFFLINE` 为真时跳过。

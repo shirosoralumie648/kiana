@@ -181,6 +181,7 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: "symbols"
       KIANA_RELEASE_UPDATE_KEYS: ${{ needs.prepare.outputs.update_keys }}
       KIANA_CATALOG_PUBLIC_KEY: ${{ vars.KIANA_CATALOG_PUBLIC_KEY }}
+      KIANA_GITHUB_COPILOT_CLIENT_ID: ${{ vars.KIANA_GITHUB_COPILOT_CLIENT_ID }}
       KIANA_DEFAULT_CLOUD_ORIGIN: ${{ vars.KIANA_DEFAULT_CLOUD_ORIGIN }}
     steps:
       - name: Preserve source bytes and long paths in both Windows checkouts

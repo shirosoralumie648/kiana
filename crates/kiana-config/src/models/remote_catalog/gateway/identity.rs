@@ -38,6 +38,19 @@ impl GatewayCatalog {
 }
 
 pub(super) fn discovery_headers(api: &str, auth: &ModelAuth) -> Result<HeaderMap, DiscoveryError> {
+    use kiana_ai::auth::login::unsupported_subscription;
+    if auth
+        .api_key
+        .as_deref()
+        .is_some_and(unsupported_subscription)
+        || auth
+            .headers
+            .iter()
+            .flatten()
+            .any(|(_, header)| header.as_deref().is_some_and(unsupported_subscription))
+    {
+        return Err(DiscoveryError::Auth);
+    }
     let (key_header, prefix) = match api {
         "anthropic-messages" => ("x-api-key", ""),
         "google-generative-ai" => ("x-goog-api-key", ""),

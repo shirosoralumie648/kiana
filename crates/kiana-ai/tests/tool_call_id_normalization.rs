@@ -139,16 +139,16 @@ async fn github_copilot_to_openrouter_should_normalize_pipe_separated_ids() {
 }
 
 #[tokio::test]
-#[ignore = "needs live github-copilot + openai-codex credentials"]
-async fn openrouter_to_openai_codex_should_normalize_pipe_separated_ids() {
+#[ignore = "needs live github-copilot + ChatGPT credentials"]
+async fn copilot_to_openai_chatgpt_should_normalize_pipe_separated_ids() {
     let Some(copilot_token) = common::oauth::resolve_api_key("github-copilot") else {
         return;
     };
-    let Some(codex_token) = common::oauth::resolve_api_key("openai-codex") else {
+    let Some(chatgpt_token) = common::oauth::chatgpt_token().await else {
         return;
     };
     let copilot_model = get_model("github-copilot", "gpt-6-luna").expect("copilot model");
-    let codex_model = get_model("openai-codex", "gpt-6.1-sol").expect("codex model");
+    let chatgpt_model = get_model("openai", "gpt-6.1-sol").expect("ChatGPT model");
 
     let user_message = user("Use the echo tool to echo 'test message'", 0);
     let assistant =
@@ -163,20 +163,20 @@ async fn openrouter_to_openai_codex_should_normalize_pipe_separated_ids() {
     let result = tool_result(call, "test message", 0);
 
     let response = complete_handoff(
-        &codex_model,
+        &chatgpt_model,
         vec![
             user_message,
             Message::Assistant(assistant),
             result,
             user("Say hi", 0),
         ],
-        &codex_token,
+        &chatgpt_token,
     )
     .await;
     assert_ne!(
         response.stop_reason,
         StopReason::Error,
-        "Codex error: {:?}",
+        "ChatGPT error: {:?}",
         response.error_message
     );
     assert!(response.error_message.is_none());
@@ -265,17 +265,17 @@ async fn prefill_context_with_foreign_tool_call_ids_normalizes_before_dispatch()
 }
 
 #[tokio::test]
-#[ignore = "needs live openai-codex credentials"]
-async fn codex_prefill_context_with_foreign_tool_call_ids_normalizes_before_dispatch() {
-    let Some(key) = common::oauth::resolve_api_key("openai-codex") else {
+#[ignore = "needs live ChatGPT credentials"]
+async fn chatgpt_prefill_context_with_foreign_tool_call_ids_normalizes_before_dispatch() {
+    let Some(key) = common::oauth::chatgpt_token().await else {
         return;
     };
-    let model = get_model("openai-codex", "gpt-6.1-sol").expect("codex model");
+    let model = get_model("openai", "gpt-6.1-sol").expect("ChatGPT model");
     let response = complete_prefilled(&model, &key).await;
     assert_ne!(
         response.stop_reason,
         StopReason::Error,
-        "Codex error: {:?}",
+        "ChatGPT error: {:?}",
         response.error_message
     );
     if let Some(message) = response.error_message.as_deref() {

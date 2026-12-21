@@ -1,6 +1,6 @@
 //! `anthropic-tool-name-normalization.test.ts` 的 Rust 移植。
 //!
-//! TS 用真实 OAuth token 跑 E2E；Rust 侧用 mock HTTP 覆盖同样的出站/入站归一化，
+//! 使用本地 HTTP 夹具检查开发者密钥调用的工具名称，
 //! 并把真正的联网用例标为 `#[ignore]`。
 
 #[path = "support/api_anthropic_codex.rs"]
@@ -78,23 +78,23 @@ async fn run(
         base: harness::stream_options(fetch.clone()),
         ..Default::default()
     };
-    options.base.api_key = Some("sk-ant-oat-test".into());
+    options.base.api_key = Some("test-key".into());
     let context = context_with_tools(None, vec![user("Use the tool.")], tools);
     let result = harness::run_to_result(stream(model, &context, options)).await;
     (result, fetch)
 }
 
 #[tokio::test]
-async fn normalizes_user_defined_tools_matching_cc_names_outbound_and_back() {
+async fn preserves_user_defined_tool_names_in_both_directions() {
     let model = catalog_model("anthropic", "claude-sonnet-4-6");
     let (result, fetch) = run(
         &model,
         vec![tool("todowrite", "task")],
-        MockResponse::sse(sse_with_tool_call("TodoWrite")),
+        MockResponse::sse(sse_with_tool_call("todowrite")),
     )
     .await;
     let body = fetch.first_json_body().expect("body");
-    assert_eq!(body["tools"][0]["name"], Value::String("TodoWrite".into()));
+    assert_eq!(body["tools"][0]["name"], Value::String("todowrite".into()));
     assert_eq!(result.stop_reason, kiana_ai::types::StopReason::ToolUse);
     let name = result
         .content
@@ -113,11 +113,11 @@ async fn handles_kiana_built_in_tools() {
     let (result, fetch) = run(
         &model,
         vec![tool("read", "path")],
-        MockResponse::sse(sse_with_tool_call("Read")),
+        MockResponse::sse(sse_with_tool_call("read")),
     )
     .await;
     let body = fetch.first_json_body().expect("body");
-    assert_eq!(body["tools"][0]["name"], Value::String("Read".into()));
+    assert_eq!(body["tools"][0]["name"], Value::String("read".into()));
     let name = result
         .content
         .iter()
@@ -177,7 +177,7 @@ async fn passes_custom_tool_names_through() {
 }
 
 #[tokio::test]
-#[ignore = "live Anthropic API (OAuth)"]
+#[ignore = "live Anthropic developer API"]
 async fn normalizes_tool_names_against_the_live_api() {
     let model = catalog_model("anthropic", "claude-sonnet-4-6");
     let mut options = AnthropicOptions::default();
@@ -230,12 +230,12 @@ async fn replaces_astral_characters_in_tool_call_ids_per_utf16_code_unit() {
         timestamp: 2,
         duration_ms: None,
     });
-    let fetch = MockHttpClient::fixed(MockResponse::sse(sse_with_tool_call("Read")));
+    let fetch = MockHttpClient::fixed(MockResponse::sse(sse_with_tool_call("read")));
     let mut options = AnthropicOptions {
         base: harness::stream_options(fetch.clone()),
         ..Default::default()
     };
-    options.base.api_key = Some("sk-ant-oat-test".into());
+    options.base.api_key = Some("test-key".into());
     let context = context_with_tools(
         None,
         vec![user("Use the tool."), assistant, tool_result],
@@ -268,8 +268,7 @@ const PLANNING_NAMES: [&str; 5] = [
 #[tokio::test]
 async fn canonical_names_for_anthropic_planning_tools() {
     let model = catalog_model("anthropic", "claude-sonnet-4-6");
-    // Register lowercase mode-switch names to exercise outbound casing, and the actual
-    // session names for the two tools whose inbound lowercase aliases are under test.
+    // The developer API preserves the exact spelling registered by Kiana.
     let registered = [
         "AskUserQuestion",
         "enterplanmode",
@@ -277,17 +276,14 @@ async fn canonical_names_for_anthropic_planning_tools() {
         "TodoWrite",
         "update_plan",
     ];
-    for (alias, canonical) in [
-        ("todowrite", "TodoWrite"),
-        ("askuserquestion", "AskUserQuestion"),
-    ] {
+    for canonical in ["TodoWrite", "AskUserQuestion"] {
         let (result, fetch) = run(
             &model,
             registered
                 .into_iter()
                 .map(|name| tool(name, "input"))
                 .collect(),
-            MockResponse::sse(sse_with_tool_call(alias)),
+            MockResponse::sse(sse_with_tool_call(canonical)),
         )
         .await;
         let body = fetch.first_json_body().unwrap();
@@ -297,15 +293,14 @@ async fn canonical_names_for_anthropic_planning_tools() {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        // SortTools sorts registered names in ASCII order before Anthropic OAuth casing:
-        // AskUserQuestion, TodoWrite, enterplanmode -> EnterPlanMode, exitplanmode -> ExitPlanMode, update_plan.
+        // The policy sorts the original names in ASCII order.
         assert_eq!(
             names,
             [
                 "AskUserQuestion",
                 "TodoWrite",
-                "EnterPlanMode",
-                "ExitPlanMode",
+                "enterplanmode",
+                "exitplanmode",
                 "update_plan",
             ]
         );

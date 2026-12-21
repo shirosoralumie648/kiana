@@ -1,5 +1,7 @@
 # ai-auth 单元移植规格（TypeScript -> Rust）
 
+> 这是原始移植规格，保留旧协议用于理解兼容性。示例里的旧客户端编号均已移除。Kiana 现用的授权范围、渠道入口和迁移方法以[渠道登录方式](../../user/models-and-providers.md#渠道登录方式)和 `crates/kiana-ai/src/auth/login.rs` 为准。
+
 本文件是 `@earendil-works/kiana-ai` 中 **ai-auth** 单元（`src/auth/**`、`src/oauth.ts`、`src/bun-oauth.ts`）的完整移植规格。
 源仓库 `packages/ai` 为只读参考；Rust 实现位于 `<workspace>`。
 
@@ -968,7 +970,7 @@ Rust 侧：不需要动态 import；`load_*` 直接返回 `Arc::new(AnthropicOAu
 
 ```ts
 const decode = (s: string) => atob(s);
-const CLIENT_ID = decode("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl");   // = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+const CLIENT_ID = "REMOVED_LEGACY_CLIENT";
 const AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
 const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 const CALLBACK_HOST = getProviderEnvValue("KIANA_OAUTH_CALLBACK_HOST") || "127.0.0.1";   // 模块加载时求值一次
@@ -1118,7 +1120,7 @@ if (typeof process !== "undefined" && (process.versions?.node || process.version
 常量（逐字）：
 
 ```ts
-const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CLIENT_ID = "REMOVED_LEGACY_OPENAI_CLIENT";
 const AUTH_BASE_URL = "https://auth.openai.com";
 const AUTHORIZE_URL = `${AUTH_BASE_URL}/oauth/authorize`;
 const TOKEN_URL = `${AUTH_BASE_URL}/oauth/token`;
@@ -1346,7 +1348,7 @@ refresh 用凭证的 clientId、无 scope 参数、expires 约 now+(3600−180)s
 
 ```ts
 const decode = (s: string) => atob(s);
-const CLIENT_ID = decode("SXYxLmI1MDdhMDhjODdlY2ZlOTg=");   // = "Iv1.b507a08c87ecfe98"
+const CLIENT_ID = "REMOVED_LEGACY_CLIENT";
 const COPILOT_HEADERS = {
 	"User-Agent": "GitHubCopilotChat/0.35.0",
 	"Editor-Version": "vscode/1.107.0",
@@ -2078,15 +2080,15 @@ ai-core 提供且逐字一致**（本单元的回调服务器直接把它的输�
 
 | 用途 | 方法与 URL | 头 | body |
 |---|---|---|---|
-| 授权（浏览器/复制码） | `GET https://claude.ai/oauth/authorize?<params>` | 浏览器打开 | query 顺序：`code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=<urlencoded>&scope=<urlencoded>&code_challenge=<urlencoded>&code_challenge_method=S256&state=<verifier>` |
-| 兑换 | `POST https://platform.claude.com/v1/oauth/token` | `Content-Type: application/json`、`Accept: application/json` | `{"grant_type":"authorization_code","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","code":"…","state":"…","redirect_uri":"…","code_verifier":"…"}` |
-| 刷新 | 同上 | 同上 | `{"grant_type":"refresh_token","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","refresh_token":"…"}`（**无 scope**） |
+| 授权（浏览器/复制码） | `GET https://claude.ai/oauth/authorize?<params>` | 浏览器打开 | query 顺序：`code=true&client_id=REMOVED_ANTHROPIC_CLIENT&response_type=code&redirect_uri=<urlencoded>&scope=<urlencoded>&code_challenge=<urlencoded>&code_challenge_method=S256&state=<verifier>` |
+| 兑换 | `POST https://platform.claude.com/v1/oauth/token` | `Content-Type: application/json`、`Accept: application/json` | `{"grant_type":"authorization_code","client_id":"REMOVED_ANTHROPIC_CLIENT","code":"…","state":"…","redirect_uri":"…","code_verifier":"…"}` |
+| 刷新 | 同上 | 同上 | `{"grant_type":"refresh_token","client_id":"REMOVED_ANTHROPIC_CLIENT","refresh_token":"…"}`（**无 scope**） |
 
 URLSearchParams 序列化规则（WHATWG；Rust 必须自实现或使用等价实现）：除 `A-Za-z0-9*-. _` 外全部百分号编码，
 空格 → `+`，`~` → `%7E`，`!`→`%21`，`(`→`%28`，`)`→`%29`，`'`→`%27`，`:`→`%3A`，`/`→`%2F`。实测样例：
 
 ```
-code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A53692%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload&code_challenge=abc-_%7E*&code_challenge_method=S256&state=xyz
+code=true&client_id=REMOVED_ANTHROPIC_CLIENT&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A53692%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload&code_challenge=abc-_%7E*&code_challenge_method=S256&state=xyz
 ```
 
 注意 `*`、`-`、`_`、`.` 不编码；`~` 编码为 `%7E`（这一点与 `curl`/多数 Rust 库不同，易错）。
@@ -2095,9 +2097,9 @@ code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redi
 
 | 用途 | 方法与 URL | 头 | body |
 |---|---|---|---|
-| 授权 | `GET https://auth.openai.com/oauth/authorize?...` | — | query 顺序：`response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access&code_challenge=…&code_challenge_method=S256&state=<32 hex>&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=<agentName ?? "kiana">` |
+| 授权 | `GET https://auth.openai.com/oauth/authorize?...` | — | query 顺序：`response_type=code&client_id=REMOVED_LEGACY_OPENAI_CLIENT&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access&code_challenge=…&code_challenge_method=S256&state=<32 hex>&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=<agentName ?? "kiana">` |
 | 兑换/刷新 | `POST https://auth.openai.com/oauth/token` | `Content-Type: application/x-www-form-urlencoded` | 兑换：`grant_type=authorization_code&client_id=…&code=…&code_verifier=…&redirect_uri=…`；刷新：`grant_type=refresh_token&refresh_token=…&client_id=…` |
-| 设备码 | `POST https://auth.openai.com/api/accounts/deviceauth/usercode` | `Content-Type: application/json` | `{"client_id":"app_EMoamEEZ73f0CkXaXp7hrann"}` |
+| 设备码 | `POST https://auth.openai.com/api/accounts/deviceauth/usercode` | `Content-Type: application/json` | `{"client_id":"REMOVED_LEGACY_OPENAI_CLIENT"}` |
 | 设备轮询 | `POST https://auth.openai.com/api/accounts/deviceauth/token` | `Content-Type: application/json` | `{"device_auth_id":"…","user_code":"…"}` |
 | 设备验证页 | `https://auth.openai.com/codex/device` | — | — |
 | 设备码回调 redirect_uri | `https://auth.openai.com/deviceauth/callback` | — | 仅用于兑换 body |
@@ -2120,8 +2122,8 @@ code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redi
 
 | 用途 | 方法与 URL | 头 | body |
 |---|---|---|---|
-| 设备码 | `POST https://<domain>/login/device/code` | `Accept: application/json`、`Content-Type: application/x-www-form-urlencoded`、`User-Agent: GitHubCopilotChat/0.35.0` | `client_id=Iv1.b507a08c87ecfe98&scope=read%3Auser` |
-| 设备轮询 | `POST https://<domain>/login/oauth/access_token` | 同上三个头 | `client_id=Iv1.b507a08c87ecfe98&device_code=…&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code` |
+| 设备码 | `POST https://<domain>/login/device/code` | `Accept: application/json`、`Content-Type: application/x-www-form-urlencoded`、`User-Agent: GitHubCopilotChat/0.35.0` | `client_id=DISTRIBUTOR_GITHUB_CLIENT&scope=read%3Auser` |
+| 设备轮询 | `POST https://<domain>/login/oauth/access_token` | 同上三个头 | `client_id=DISTRIBUTOR_GITHUB_CLIENT&device_code=…&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code` |
 | Copilot token | `GET https://api.<domain>/copilot_internal/v2/token` | `Accept: application/json`、`Authorization: Bearer <github access token>`、+ `COPILOT_HEADERS` | — |
 | 模型目录 | `GET https://<apiHost>/models` | `Accept: application/json`、`Authorization: Bearer <copilot token>`、+ `COPILOT_HEADERS`、`X-GitHub-Api-Version: 2026-06-01` | — |
 | 策略启用 | `POST https://<apiHost>/models/<modelId>/policy` | `Content-Type: application/json`、`Authorization: Bearer <copilot token>`、+ `COPILOT_HEADERS`、`openai-intent: chat-policy`、`x-interaction-type: chat-policy` | `{"state":"enabled"}` |

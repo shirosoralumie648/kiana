@@ -1719,6 +1719,9 @@ fn compose_oauth_auth(
 
     let oauth = match extension.and_then(|extension| extension.oauth.as_ref()) {
         Some(oauth) => adapt_oauth(oauth),
+        None if !super::login::inherit_login(provider_id, config, extension.is_some()) => {
+            return None;
+        }
         None => base.and_then(|base| base.auth().oauth.clone())?,
     };
     Some(Arc::new(ComposedOAuthAuth {

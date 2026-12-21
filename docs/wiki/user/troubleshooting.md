@@ -104,6 +104,7 @@ kiana --list-models
 kiana --model anthropic/claude-sonnet-4-5 -p "hello"
 
 # 没有凭据时通过 Kiana CLI 登录
+# Anthropic 需要开发者 API 密钥
 kiana auth login --provider anthropic
 ```
 
@@ -111,7 +112,7 @@ kiana auth login --provider anthropic
 
 - `--provider` 只用于配合 `--model` 搜索 provider，不能单独选模型。
 - `--models` 控制 Kiana 会话的默认候选和循环范围，不解决“初始没有模型”的问题。
-- 非交互模式没有交互式登录入口；先运行 `kiana auth login --provider <provider>`，或设置相应环境变量。
+- 用 `kiana auth status --provider <provider>` 查看登录方式。非交互模式可预先登录，或从 stdin 提供密钥。云凭据需单独配置。在 SSH 中请粘贴完整的回调网址，详见[渠道登录方式](models-and-providers.md#渠道登录方式)。
 
 ### 有模型但没有凭据
 

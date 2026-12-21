@@ -113,6 +113,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     credential("ANTHROPIC_AUTH_TOKEN"),
     credential("ANTHROPIC_FEDERATION_RULE_ID"),
     credential("ANTHROPIC_IDENTITY_TOKEN_FILE"),
+    // Retain the secret classification for inherited legacy environments.
     credential("ANTHROPIC_OAUTH_TOKEN"),
     credential("ANTHROPIC_ORGANIZATION_ID"),
     credential("ANTHROPIC_SERVICE_ACCOUNT_ID"),
@@ -210,6 +211,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_EXT_STRICT_NOCACHE", EnvClass::Internal),
     EnvVarSpec::new("KIANA_FILE_READ_MAX_OUTPUT_TOKENS", EnvClass::B).with_default("25000"),
     fallback("KIANA_FIRST_RUN", None),
+    EnvVarSpec::new("KIANA_GITHUB_COPILOT_CLIENT_ID", EnvClass::Internal),
     fallback("KIANA_HARDWARE_CURSOR", Some("showHardwareCursor")),
     EnvVarSpec::new("KIANA_HOOK_DEPTH", EnvClass::Internal),
     EnvVarSpec::new("KIANA_HOOK_EVENT", EnvClass::Internal),

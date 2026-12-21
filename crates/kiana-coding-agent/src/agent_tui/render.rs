@@ -3,18 +3,6 @@ use crate::terminal_ui::style::*;
 use kiana_tui::text::{truncate_to_width, visible_width};
 
 impl Ui {
-    fn folder(&self) -> String {
-        std::path::Path::new(&self.cwd)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&self.cwd)
-            .to_owned()
-    }
-    fn brand(&self) -> String {
-        let desk = self.work || (!self.local_project && self.session.on_pm_home());
-        self.theme.brand(if desk { "Work" } else { "Agent" })
-    }
-
     fn head(&self, w: usize) -> String {
         let t = self.theme;
         let mut brand = self.brand();
@@ -286,6 +274,7 @@ impl Ui {
             let keys = match picker {
                 _ if w < 21 => "Enter  Esc",
                 Picker::Panel(super::Panel::Memory) => self.review.hint(),
+                Picker::Panel(super::Panel::Authorize) => self.authorization_hint(),
                 Picker::Resources if self.manager.form() => "Enter 下一步   Esc 取消",
                 Picker::Resources => "↑↓ 选择   Enter 确认   Esc 返回",
                 Picker::Skills => "Ctrl+T 开关   Ctrl+O 位置   Enter 选择   Esc 返回",
@@ -331,6 +320,7 @@ impl Ui {
             Some(Picker::Panel(super::Panel::Memory)) => {
                 (&self.query, "›", self.review.placeholder())
             }
+            Some(Picker::Panel(super::Panel::Authorize)) => (&self.query, "›", "授权输入已隐藏"),
             Some(Picker::Panel(super::Panel::Key)) => (&self.query, "›", "粘贴密钥，Enter 保存"),
             Some(Picker::Resources) if self.manager.form() => {
                 (&self.query, "›", self.manager.title())
@@ -487,7 +477,8 @@ impl Ui {
         let mut hits = Hits::new(w, rows);
         let mut lines = Vec::new();
         let compact = self.compact_shell(cols, rows);
-        if rows >= 5 && !compact {
+        let authorization = self.picker == Some(Picker::Panel(super::Panel::Authorize));
+        if rows >= 5 && !compact && (!authorization || rows >= 10) {
             if self.picker.is_none() {
                 hits.row(
                     0,
@@ -507,30 +498,18 @@ impl Ui {
         }
         let space = rows.saturating_sub(lines.len() + input.lines.len() + 2);
         let (mut before, mut menu_hits) = self.context_rows(w, rows, space);
+        if authorization && rows < 10 {
+            before.clear();
+        }
         if let Some(picker) = self.picker {
             hits.wheel(0, 0, w, rows, Target::Picker);
-            before.extend(
-                self.picker_lines(
-                    picker,
-                    w,
-                    rows.saturating_sub(lines.len() + input.lines.len() + before.len() + 2)
-                        .min(
-                            if matches!(
-                                picker,
-                                Picker::Files
-                                    | Picker::Resources
-                                    | Picker::Skills
-                                    | Picker::Panel(super::Panel::Memory)
-                            ) {
-                                30
-                            } else {
-                                9
-                            },
-                        ),
-                    &mut menu_hits,
-                    before.len(),
-                ),
-            );
+            before.extend(self.picker_lines(
+                picker,
+                w,
+                picker::capacity(picker, rows, lines.len() + input.lines.len() + before.len()),
+                &mut menu_hits,
+                before.len(),
+            ));
         }
         let mut bottom = vec![];
         if rows >= 4 {
