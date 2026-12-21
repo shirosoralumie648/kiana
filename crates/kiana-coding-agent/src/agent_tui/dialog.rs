@@ -404,6 +404,7 @@ impl Dialog {
             (true, _, _, _) => "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
             (_, _, _, 0..=19) => "Enter 确认  Esc",
             (_, _, _, 0..=29) => "Enter 确认  Esc 取消",
+            (_, true, _, 68..) => "1/Y 允许   3/N 说明   Tab 填写拒绝理由   Enter 确认   Esc 拒绝",
             (_, true, _, _) => "1/Y 允许   3/N 说明   Enter 确认   Esc 拒绝",
             (_, _, true, _) => "↑↓ 选择   空格 多选   Enter 确认   Esc 取消",
             _ => "↑↓ 选择   Enter 确认   Esc 取消",

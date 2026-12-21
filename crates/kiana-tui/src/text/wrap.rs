@@ -296,7 +296,12 @@ fn wrap_single_line(line: &str, width: usize, annotate: bool) -> Vec<String> {
 // separators in paths that cannot fit on one line. Normal words still use the
 // existing grapheme fallback when a single component is too wide.
 fn split_long_path(token: String, width: usize) -> Vec<String> {
-    if visible_width(&token) <= width || !token.contains(['/', '\\']) {
+    // A URL is one word, often underlined or linked. Start an oversized
+    // URL on its own line before falling back to grapheme wrapping.
+    if visible_width(&token) <= width
+        || !token.contains(['/', '\\'])
+        || strip_terminal_sequences(&token).contains("://")
+    {
         return vec![token];
     }
     let mut result = Vec::new();
