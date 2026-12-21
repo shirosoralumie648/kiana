@@ -487,3 +487,16 @@
 | --- | --- | --- | --- |
 | 134 | [L76](https://github.com/shirosoralumie648/kiana/blob/901c34e12100c7b718b69685d59f6a0f7f43260c/docs/wiki/user/work-teams.md#L76) | 保留 | 团队摘要按待交付分工筛选。 |
 | 135 | [L181](https://github.com/shirosoralumie648/kiana/blob/901c34e12100c7b718b69685d59f6a0f7f43260c/docs/wiki/user/work-teams.md#L181) | 保留 | 停止后只会尝试取消未接单的派工，已认领工作留在现场。 |
+
+## 2026-12-22 增量复核
+
+从首次修订到 [1570fa37](https://github.com/shirosoralumie648/kiana/commit/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211)，再次按文件名和段落内容比对。原有 125 项中 121 项未变，3 项经修订后不再命中，1 项更新后仍命中，另外新增 2 项。当前共 124 项，其中 1 项标为计划中，最后核对日期为 2026-12-21。
+
+| 页面 | 处理 | 理由 |
+| --- | --- | --- |
+| [decisions/work-orchestration.md L550](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/docs/wiki/decisions/work-orchestration.md#L550) | 更新原说明 | 快照仍然只读。PM 编辑有独立开关和撤销流程，旧文中“未实现”的限制已经过时。 |
+| [user/subagents.md L427](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/docs/wiki/user/subagents.md#L427) | 更新原说明 | 文档现在区分捕获、预览和实际发送给模型的上下文。仅生成预览不会把编辑记为已应用。 |
+| [user/sessions.md L42](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/docs/wiki/user/sessions.md#L42) | 更新原说明 | `/tree` 已能切换分支，`/name` 是 `/rename` 的别名。独立副本使用 `--fork`，导出使用 `/export`。 |
+| [user/work-teams.md L76](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/docs/wiki/user/work-teams.md#L76) | 更新命中段落 | [内置技能表](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/crates/kiana-resources/src/system_prompt/pmp.rs#L39) 已从四项扩展到九项。“尚未交付”描述任务筛选条件，仍需保留。 |
+| [reference/control-protocol-v3.md L51](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/docs/wiki/reference/control-protocol-v3.md#L51) | 保留新增说明 | [协议清单](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/protocol/manifest.json#L404) 已登记 `portfolio.list`，[实时适配器](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/crates/kiana-server/src/v3_control/live_adapter.rs) 仍缺对应列表投影。 |
+| [reference/handoff-trials.md L9](https://github.com/shirosoralumie648/kiana/blob/1570fa376fdbc8e3a0e80f6605a3155f9e2a0211/docs/wiki/reference/handoff-trials.md#L9) | 保留新增说明 | 这组实验只覆盖受限选择和真实宿主交接。自由生成补丁和多轮返工仍在这组实验的验证范围之外。 |
