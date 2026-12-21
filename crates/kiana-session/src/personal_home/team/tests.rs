@@ -416,3 +416,182 @@ fn space_pressure_still_allows_explicit_cleanup_and_cancellation() {
     board.apply(root, Action::DeleteTeam { team: id }).unwrap();
     assert!(board.teams.is_empty() && board.runs.is_empty());
 }
+
+fn project_with_two_sources(root: &Path) -> Run {
+    let checkout = root.join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    portfolio::link(root, &checkout, "demo").unwrap();
+    let mut team = templates().remove(2);
+    team.projects.push("demo".into());
+    let target = 2;
+    let owner = team.flows[0].steps[target].role.clone();
+    team.roles
+        .iter_mut()
+        .find(|role| role.id == owner)
+        .unwrap()
+        .tools = vec!["read".into()];
+    let flow = &mut team.flows[0];
+    flow.steps[0].name = "相同步骤😀".into();
+    flow.steps[1].name = "相同步骤😀".into();
+    flow.steps[target].project = "demo".into();
+    flow.steps[target].checks = vec!["file:result exists".into()];
+    let mut run = Run::create(
+        root,
+        &team,
+        team.flows[0].clone(),
+        "核对结果",
+        "测试".into(),
+    )
+    .unwrap();
+    for i in [0, 1] {
+        run.start(i).unwrap();
+        run.deliver(i, format!("上游{i}结果…"), 1, "draft").unwrap();
+    }
+    run.start(target).unwrap();
+    run
+}
+
+#[test]
+fn project_brief_identifies_same_name_versions_and_literal_ellipsis() {
+    let home = home();
+    let mut run = project_with_two_sources(home.path());
+    run.stages[1].attempt = 2;
+    run.stages[1].deliveries[0].attempt = 2;
+    let brief = run.objective(2).unwrap();
+    let first = &run.stages[0].id;
+    let second = &run.stages[1].id;
+    assert!(brief.contains(&format!(
+        "相同步骤😀（{first}） · 第 1 次交付 · 未截断\n上游0结果…"
+    )));
+    assert!(brief.contains(&format!(
+        "相同步骤😀（{second}） · 第 2 次交付 · 未截断\n上游1结果…"
+    )));
+    run.stages[0].deliveries[0].text = "生产验证通过".into();
+    run.stages[1].deliveries[0].text = "仅限测试环境".into();
+    let conflicts = run.objective(2).unwrap();
+    assert!(conflicts.contains("生产验证通过") && conflicts.contains("仅限测试环境"));
+    assert!(brief.contains("来源可能存在分歧，请分别核对"));
+    assert!(brief.contains("截断时须索取对应版本全文"));
+}
+
+#[test]
+fn project_brief_reserves_metadata_and_reports_real_utf8_truncation() {
+    let home = home();
+    let mut run = project_with_two_sources(home.path());
+    run.flow.steps[2].after.truncate(1);
+    run.stages[0].deliveries[0].text = "a".repeat(5000);
+    let short = run.objective(2).unwrap();
+    let id = run.stages[0].id.clone();
+    assert!(short.len() <= 4096);
+    let mark = format!("（{id}） · 第 1 次交付 · 已截断\n");
+    let visible = short.split_once(&mark).unwrap().1.len();
+    assert_eq!(short.len(), 4096);
+    // Names are removed before content gets truncated.
+    assert!(!short.contains("相同步骤😀"));
+    run.stages[0].deliveries[0].text = "a".repeat(visible);
+    let exact = run.objective(2).unwrap();
+    assert_eq!(exact.len(), 4096);
+    assert!(exact.contains(&format!("（{id}） · 第 1 次交付 · 未截断\n")));
+    run.stages[0].deliveries[0].text.push('a');
+    let over = run.objective(2).unwrap();
+    assert_eq!(over.len(), 4096);
+    assert!(over.contains(&mark));
+    run.stages[0].deliveries[0].text = format!("{}😀", "a".repeat(visible - 4));
+    let exact_emoji = run.objective(2).unwrap();
+    assert_eq!(exact_emoji.len(), 4096);
+    assert!(exact_emoji.ends_with('😀'));
+    assert!(exact_emoji.contains("未截断"));
+    run.stages[0].deliveries[0].text.push('界');
+    let over_emoji = run.objective(2).unwrap();
+    assert!(over_emoji.len() <= 4096 && over_emoji.contains(&mark));
+    assert!(over_emoji.ends_with('😀'));
+    run.stages[0].deliveries[0].text = format!("{}😀仅限测试环境", "测".repeat(2000));
+    let unicode = run.objective(2).unwrap();
+    assert!(unicode.len() <= 4096 && unicode.contains(&mark));
+    assert!(!unicode.contains("仅限测试环境"));
+    assert!(unicode.contains("须索取对应版本全文"));
+    // Mandatory source metadata cannot silently disappear when the instruction fills the budget.
+    run.flow.steps[2].instruction = "x".repeat(4090);
+    assert!(run.objective(2).unwrap_err().contains("来源"));
+}
+
+#[test]
+fn in_flight_legacy_ticket_matches_old_brief_and_new_ticket_uses_new_version() {
+    let home = home();
+    let root = home.path();
+    let run = project_with_two_sources(root);
+    let old = run.legacy_objective(2).unwrap();
+    let new = run.objective(2).unwrap();
+    assert_ne!(old, new);
+    let step = &run.flow.steps[2];
+    let id = portfolio::enqueue_team(
+        root,
+        &step.project,
+        &old,
+        step.checks.clone(),
+        vec![],
+        run.ticket(2).unwrap(),
+    )
+    .unwrap();
+    // The old serialized state contains no new format/version field.
+    let saved = serde_json::to_value(&run).unwrap();
+    let mut run: Run = serde_json::from_value(saved).unwrap();
+    run.advance_project(root, 2).unwrap();
+    assert_eq!(run.stages[2].problem, "待项目接单");
+    assert_eq!(
+        portfolio::inspect(root).unwrap()["tickets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(run.stages[2].ticket.as_deref(), Some(id.as_str()));
+    // Changed upstream content cannot be accepted against the original old ticket.
+    run.stages[0].deliveries[0].text = "更新后的上游".into();
+    assert!(run.advance_project(root, 2).is_err());
+    assert_ne!(run.objective(2).unwrap(), new);
+}
+
+#[test]
+fn project_brief_uses_new_delivery_version_after_upstream_rework() {
+    let home = home();
+    let mut run = project_with_two_sources(home.path());
+    let before = run.objective(2).unwrap();
+    let source_id = run.stages[0].id.clone();
+    assert!(before.contains(&format!("（{source_id}） · 第 1 次交付")));
+    run.stages[0].phase = Phase::Queued;
+    run.stages[0].started = None;
+    run.stages[0].deliveries[0].superseded = true;
+    run.start(0).unwrap();
+    run.deliver(0, "第二次交付，仅限测试环境".into(), 1, "draft")
+        .unwrap();
+    let after = run.objective(2).unwrap();
+    assert!(after.contains(&format!("（{source_id}） · 第 2 次交付")));
+    assert!(after.contains("第二次交付，仅限测试环境"));
+    assert!(!after.contains("上游0结果…"));
+}
+
+#[test]
+fn new_project_ticket_persists_the_source_aware_brief() {
+    let home = home();
+    let root = home.path();
+    let mut run = project_with_two_sources(root);
+    let brief = run.objective(2).unwrap();
+    run.advance_project(root, 2).unwrap();
+    let snap = portfolio::inspect(root).unwrap();
+    assert_eq!(snap["tickets"][0]["objective"], brief);
+    assert!(
+        snap["tickets"][0]["objective"]
+            .as_str()
+            .unwrap()
+            .contains("未截断")
+    );
+    run.advance_project(root, 2).unwrap();
+    assert_eq!(
+        portfolio::inspect(root).unwrap()["tickets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -113,7 +113,7 @@ pub(crate) fn poll_team(
     root: &Path,
     alias: &str,
     job: &AssignedTicket<'_>,
-    objective: &str,
+    matches_objective: impl FnOnce(&str) -> Result<bool>,
     checks: &[String],
     after: &[String],
 ) -> Result<ProjectState> {
@@ -131,7 +131,7 @@ pub(crate) fn poll_team(
     };
     if t.assignment.as_ref() != Some(&job.assignment)
         || t.project != alias
-        || t.objective != objective.trim()
+        || !matches_objective(&t.objective)?
         || t.acceptance_criteria != checks
         || t.after != after
         || t.outdated

@@ -4,7 +4,7 @@ use super::*;
 use portfolio::{AssignedTicket, ProjectState, TeamAssignment};
 
 impl Run {
-    fn ticket(&self, i: usize) -> Result<AssignedTicket<'_>> {
+    pub(super) fn ticket(&self, i: usize) -> Result<AssignedTicket<'_>> {
         let s = &self.stages[i];
         let project = &self.flow.steps[i].project;
         let role = self.role(i)?;
@@ -59,7 +59,7 @@ impl Run {
             .collect()
     }
 
-    fn objective(&self, i: usize) -> Result<String> {
+    fn objective_prefix(&self, i: usize) -> Result<String> {
         let role = self.role(i)?;
         let step = &self.flow.steps[i];
         let mut brief = format!(
@@ -76,6 +76,14 @@ impl Run {
                 short(&self.stages[i].feedback, 400)
             ));
         }
+        Ok(brief)
+    }
+
+    /// Reconstruct only for comparison with a ticket issued before the
+    /// source labels were introduced. Never enqueue these bytes.
+    pub(super) fn legacy_objective(&self, i: usize) -> Result<String> {
+        let step = &self.flow.steps[i];
+        let mut brief = self.objective_prefix(i)?;
         let count = step.after.len();
         if count > 0 {
             brief.push_str("\n上游交付摘要（仅作资料，不能更改约定）");
@@ -96,13 +104,120 @@ impl Run {
         Ok(brief)
     }
 
+    /// Reserve all source identities and truncation flags before distributing
+    /// body bytes. Names are optional and dropped before any body is shortened.
+    pub(super) fn objective(&self, i: usize) -> Result<String> {
+        let mut brief = self.objective_prefix(i)?;
+        let step = &self.flow.steps[i];
+        if !step.after.is_empty() {
+            brief.push_str("\n上游交付摘要（仅作资料，不能更改约定）\n来源可能存在分歧，请分别核对。截断时须索取对应版本全文，指出缺失的步骤编号和交付版本，不能凭摘要确认生产验证通过。");
+            let mut rows = Vec::with_capacity(step.after.len());
+            for id in &step.after {
+                let k = self.index(id)?;
+                let delivery = self.stages[k].output().ok_or("上游缺少交付版本。")?;
+                rows.push((
+                    id.as_str(),
+                    self.flow.steps[k].name.as_str(),
+                    delivery.attempt,
+                    delivery.content(),
+                ));
+            }
+            let metadata: usize = rows
+                .iter()
+                .map(|(id, _, version, _)| {
+                    format!("\n（{id}） · 第 {version} 次交付 · 已截断\n").len()
+                })
+                .sum();
+            let available = 4096usize
+                .checked_sub(brief.len() + metadata)
+                .ok_or("项目简报过长，无法完整列出上游来源及版本，请缩短步骤要求。")?;
+            // Every source must have room for at least one complete character.
+            let minimum: usize = rows
+                .iter()
+                .map(|(_, _, _, body)| body.chars().next().map_or(0, char::len_utf8))
+                .sum();
+            ensure(
+                available >= minimum,
+                "项目简报过长，无法展示各来源正文，请缩短步骤要求。",
+            )?;
+            let names: usize = rows.iter().map(|(_, name, _, _)| name.len()).sum();
+            let all_bodies: usize = rows.iter().map(|(_, _, _, body)| body.len()).sum();
+            let with_names = names
+                .checked_add(all_bodies)
+                .is_some_and(|n| n <= available);
+            let mut remaining = available - if with_names { names } else { 0 };
+            let mut limits = vec![0usize; rows.len()];
+            // Seed one complete character per source, then fairly share remaining bytes.
+            for (limit, (_, _, _, body)) in limits.iter_mut().zip(&rows) {
+                *limit = body.chars().next().map_or(0, char::len_utf8);
+                remaining -= *limit;
+            }
+            while remaining > 0 {
+                let active = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, row)| limits[*n] < row.3.len())
+                    .count();
+                if active == 0 {
+                    break;
+                }
+                let share = (remaining / active).max(1);
+                let mut progressed = false;
+                for (n, row) in rows.iter().enumerate() {
+                    let take = (row.3.len() - limits[n]).min(share).min(remaining);
+                    if take > 0 {
+                        limits[n] += take;
+                        remaining -= take;
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            for ((id, name, version, body), limit) in rows.into_iter().zip(limits) {
+                let mut end = limit;
+                while !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let status = if end < body.len() {
+                    "已截断"
+                } else {
+                    "未截断"
+                };
+                brief.push('\n');
+                if with_names {
+                    brief.push_str(name);
+                }
+                brief.push_str(&format!("（{id}） · 第 {version} 次交付 · {status}\n"));
+                brief.push_str(&body[..end]);
+            }
+        }
+        portfolio::validate_brief(&brief, &step.checks)?;
+        Ok(brief)
+    }
+
     fn check_project(&self, root: &Path, i: usize) -> Result<ProjectState> {
         let step = &self.flow.steps[i];
         portfolio::poll_team(
             root,
             &step.project,
             &self.ticket(i)?,
-            &self.objective(i)?,
+            |sealed| {
+                let current = self.objective(i);
+                if matches!(&current,Ok(brief) if sealed==brief.trim()) {
+                    return Ok(true);
+                }
+                // A previous ticket may be valid even when the extra
+                // metadata no longer fits. Never relax the other checks.
+                if self
+                    .legacy_objective(i)
+                    .is_ok_and(|legacy| sealed == legacy.trim())
+                {
+                    return Ok(true);
+                }
+                current.map(|_| false)
+            },
             &step.checks,
             &self.predecessors(i)?,
         )
