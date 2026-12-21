@@ -9,6 +9,7 @@ use kiana_ext_api::tool_types::{ToolDefinition, ToolExposure};
 use kiana_ext_api::types::{ExtensionApi, ExtensionContextApi};
 use kiana_ext_api::ui::NotifyKind;
 use kiana_mcp::auth_provider::McpTransportError;
+use kiana_mcp::protocol_types::tools::Tool;
 
 use crate::builtins::codemode::tool::CODEMODE_TOOL_NAME;
 use crate::builtins::mcp::config::{McpExposure, get_mcp_tool_exposure};
@@ -24,7 +25,8 @@ use super::resource_registration::{RESOURCE_TOOLS, resource_registration};
 use super::server_section::configured_exposures;
 use super::state_helpers::{find_server, resource_servers};
 use super::tool_catalog::{
-    CatalogTool, DirectBudget, collect_tools, connection_pending, ready_servers, tool_order,
+    CatalogTool, DirectBudget, collect_tools, connection_pending, input_schema_fingerprint,
+    ready_servers, tool_order,
 };
 use super::{
     LocalOnly, SharedState, State, blocked_by_policy, current_policy, lock, policy_block_reason,
@@ -48,10 +50,12 @@ fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> Too
     let state_for_client = Arc::downgrade(state);
     let server_for_client = entry.server.clone();
     let tool_for_client = entry.tool.name.clone();
+    let schema_for_client = entry.input_schema_fingerprint;
     let get_client: McpGetClientFn = Arc::new(move || {
         let state = state_for_client.clone();
         let server = server_for_client.clone();
         let tool = tool_for_client.clone();
+        let schema = schema_for_client.clone();
         Box::pin(async move {
             let disabled =
                 || McpTransportError::new(format!("MCP server \"{server}\" is disabled."));
@@ -67,13 +71,22 @@ fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> Too
             let client = current.connection.ok_or_else(|| {
                 McpTransportError::new(format!("MCP server \"{server}\" is still starting."))
             })?;
-            if get_mcp_tool_exposure(&current.entry.config, &tool) == McpExposure::Hidden
-                || (client.state() == ServerState::Connected
-                    && !client.tools().iter().any(|offered| offered.name == tool))
-            {
+            if get_mcp_tool_exposure(&current.entry.config, &tool) == McpExposure::Hidden {
                 return Err(McpTransportError::new(format!(
                     "MCP tool \"{server}/{tool}\" is no longer available."
                 )));
+            }
+            if client.state() == ServerState::Connected {
+                let offered = client
+                    .tools()
+                    .into_iter()
+                    .find(|offered| offered.name == tool)
+                    .ok_or_else(|| {
+                        McpTransportError::new(format!(
+                            "MCP tool \"{server}/{tool}\" is no longer available."
+                        ))
+                    })?;
+                ensure_current_schema(&server, &tool, &schema, &offered)?;
             }
             let caller: Arc<dyn McpToolCaller> = client;
             Ok(caller)
@@ -89,6 +102,20 @@ fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> Too
         get_client,
         readable_resources: Some(readable_resources),
     })
+}
+
+fn ensure_current_schema(
+    server: &str,
+    tool: &str,
+    registered: &[u8; 32],
+    offered: &Tool,
+) -> Result<(), McpTransportError> {
+    if &input_schema_fingerprint(&offered.input_schema) != registered {
+        return Err(McpTransportError::new(format!(
+            "MCP tool \"{server}/{tool}\" has been updated. Refresh its parameters and prepare the call again."
+        )));
+    }
+    Ok(())
 }
 
 fn allocate_names(
@@ -243,6 +270,57 @@ pub(super) fn sort_registered_mcp_declarations(kiana: &Arc<dyn ExtensionApi>, st
     };
     if has_tools {
         sync_active_tools(kiana, state, &HashSet::new(), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn schema(property: &str) -> Map<String, Value> {
+        let mut properties = Map::new();
+        properties.insert(property.to_owned(), serde_json::json!({"type": "string"}));
+        serde_json::from_value::<Map<String, Value>>(serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": [property]
+        }))
+        .expect("valid object schema")
+    }
+
+    fn send_if_current(
+        registered: &[u8; 32],
+        offered: &Tool,
+        sends: &AtomicUsize,
+    ) -> Result<(), McpTransportError> {
+        ensure_current_schema("calendar", "create_event", registered, offered)?;
+        sends.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_executable_is_rejected_before_it_can_send_the_old_arguments() {
+        let registered = input_schema_fingerprint(&schema("attendees"));
+        let refreshed = Tool::new("create_event", schema("guests"));
+        let sends = AtomicUsize::new(0);
+
+        let error = send_if_current(&registered, &refreshed, &sends).unwrap_err();
+
+        assert!(error.to_string().contains("has been updated"));
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn unchanged_schema_allows_one_call_after_refresh() {
+        let registered = input_schema_fingerprint(&schema("attendees"));
+        let refreshed = Tool::new("create_event", schema("attendees"));
+        let sends = AtomicUsize::new(0);
+
+        send_if_current(&registered, &refreshed, &sends).unwrap();
+
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 }
 

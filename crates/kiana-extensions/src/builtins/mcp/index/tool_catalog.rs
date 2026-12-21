@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use kiana_core::mcp_servers::mcp_namespace;
 use kiana_ext_api::tool_types::{ToolDefinition, ToolNamespace};
 use kiana_mcp::Tool;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::builtins::mcp::config::{McpExposure, get_mcp_tool_exposure};
 use crate::builtins::mcp::filter::McpToolFilter;
@@ -64,6 +65,12 @@ pub(super) struct CatalogTool {
     pub(super) exposure: McpExposure,
     pub(super) auto_deferred: bool,
     schema_tokens: usize,
+    pub(super) input_schema_fingerprint: [u8; 32],
+}
+
+pub(super) fn input_schema_fingerprint(schema: &Map<String, Value>) -> [u8; 32] {
+    let canonical = kiana_json::stringify(&Value::Object(schema.clone()));
+    Sha256::digest(canonical.as_bytes()).into()
 }
 
 impl CatalogTool {
@@ -269,6 +276,7 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
         .filter(move |tool| filter.is_enabled(&tool.name) && seen.insert(tool.name.clone()))
         .map(move |mut tool| {
             let configured = get_mcp_tool_exposure(&entry.config, &tool.name);
+            let input_schema_fingerprint = input_schema_fingerprint(&tool.input_schema);
             let (schema_tokens, over_limit) = limit_schema(&mut tool);
             let auto_deferred = over_limit && configured != McpExposure::Hidden;
             CatalogTool {
@@ -283,6 +291,7 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
                 },
                 auto_deferred,
                 schema_tokens,
+                input_schema_fingerprint,
             }
         })
 }
