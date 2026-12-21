@@ -76,6 +76,7 @@ pub(super) fn is_metadata_field(key: &str) -> bool {
             | "state_anchors"
             | "last_verified_at_ms"
             | "ttl_started_at_ms"
+            | "requires_reverification"
             | "repo_fingerprint"
             | "references"
     )
@@ -92,6 +93,7 @@ impl MemoryEntry {
         self.valid_until_ms = timestamp(fields, "valid_until_ms")?;
         self.last_verified_at_ms = timestamp(fields, "last_verified_at_ms")?;
         self.ttl_started_at_ms = timestamp(fields, "ttl_started_at_ms")?;
+        self.requires_reverification = boolean(fields, "requires_reverification")?;
         self.superseded_by = fields.get("superseded_by").cloned();
         self.volatility = match fields.get("volatility").map(String::as_str) {
             None | Some("static") => MemoryVolatility::Static,
@@ -128,6 +130,9 @@ impl MemoryEntry {
             if let Some(value) = value {
                 let _ = writeln!(out, "{key}: {value}");
             }
+        }
+        if self.requires_reverification {
+            out.push_str("requires_reverification: true\n");
         }
         if let Some(id) = &self.superseded_by {
             let _ = writeln!(out, "superseded_by: {}", json_string(id));
@@ -223,6 +228,7 @@ impl MemoryEntry {
         next.volatility = self.volatility;
         next.state_anchors.clone_from(&self.state_anchors);
         next.last_verified_at_ms = self.last_verified_at_ms;
+        next.requires_reverification = self.requires_reverification;
         next.ttl_started_at_ms = self.ttl_started_at_ms;
         next.repo_fingerprint.clone_from(&self.repo_fingerprint);
         next.references.clone_from(&self.references);
@@ -253,4 +259,12 @@ pub(super) fn timestamp(
                 .map_err(|_| format!("{key} is not an unsigned integer"))
         })
         .transpose()
+}
+
+pub(super) fn boolean(fields: &BTreeMap<String, String>, key: &str) -> Result<bool, String> {
+    match fields.get(key).map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(value) => Err(format!("invalid boolean `{value}` for `{key}`")),
+    }
 }

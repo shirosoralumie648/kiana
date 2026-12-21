@@ -85,9 +85,21 @@ pub(super) fn render_memory_block(memory: &RecalledMemory) -> String {
         memory
         .verification_tool
         .as_deref()
-        .map_or_else(String::new, |tool| {
-            format!("[STALE: anchored state changed — re-verify via {tool}]\nUpdate or forget memory id:{} if the fact has changed.\n", memory.id)
-        })
+            .map_or_else(
+                || {
+                    if memory.requires_reverification {
+                        format!(
+                            "[STALE: a recorded source changed — review memory id:{} before using it.]\n",
+                            memory.id
+                        )
+                    } else {
+                        String::new()
+                    }
+                },
+                |tool| {
+                    format!("[STALE: anchored state changed — re-verify via {tool}]\nUpdate or forget memory id:{} if the fact has changed.\n", memory.id)
+                },
+            )
     };
     let block = format!(
         "\n## {} [{} · {} · id:{}]{freshness}\n{stale}{}\n",

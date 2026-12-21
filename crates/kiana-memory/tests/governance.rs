@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use kiana_memory::{
     DenyAllGate, MemoryConfig, MemoryEntryDraft, MemoryError, MemoryScope, MemoryService,
-    MemorySession, MemoryStore, MemoryType, ScopePaths, WriteBatch, WriteSource, read_audit,
-    read_tombstones, slugify,
+    MemorySession, MemoryStore, MemoryType, RecallConfig, RecallSession, ScopePaths, WriteBatch,
+    WriteSource, read_audit, read_tombstones, slugify,
 };
 
 struct Fixture {
@@ -25,6 +25,150 @@ fn fixture() -> Fixture {
 
 fn user(name: &str, description: &str, body: &str) -> MemoryEntryDraft {
     MemoryEntryDraft::new(name, description, MemoryType::User, body)
+}
+
+fn derived(name: &str, body: &str, sources: &[String]) -> MemoryEntryDraft {
+    let mut entry = user(name, name, body);
+    entry.derived_from = sources.to_vec();
+    entry
+}
+
+#[tokio::test]
+async fn source_correction_marks_the_derived_closure_without_deleting_independent_facts() {
+    let fixture = fixture();
+    let a = slugify("database decision");
+    let d = slugify("backup policy");
+    let b = slugify("deployment overview");
+    let c = slugify("handoff summary");
+    fixture
+        .service
+        .apply(
+            WriteBatch::new()
+                .add(user("database decision", "source", "Use PostgreSQL 14."))
+                .add(user(
+                    "backup policy",
+                    "source",
+                    "Keep daily backups for 30 days.",
+                ))
+                .add(derived(
+                    "deployment overview",
+                    "Use PostgreSQL 14. Keep daily backups for 30 days.",
+                    &[a.clone(), d.clone()],
+                ))
+                .add(derived(
+                    "handoff summary",
+                    "The deployment overview uses PostgreSQL 14 and daily backups.",
+                    std::slice::from_ref(&b),
+                )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+
+    fixture
+        .service
+        .apply(
+            WriteBatch::new().replace(
+                a.clone(),
+                user("database decision", "source", "Use PostgreSQL 16."),
+            ),
+            WriteSource::Tool,
+        )
+        .unwrap();
+
+    let store = fixture.service.store();
+    let overview = store.read_entry(&b).unwrap();
+    let handoff = store.read_entry(&c).unwrap();
+    let backup = store.read_entry(&d).unwrap();
+    assert!(overview.requires_reverification);
+    assert!(handoff.requires_reverification);
+    assert!(!backup.requires_reverification);
+    assert!(overview.body.contains("Keep daily backups for 30 days"));
+    assert!(handoff.body.contains("daily backups"));
+
+    fixture.service.revalidate(&b, 100).unwrap();
+    assert!(!store.read_entry(&b).unwrap().requires_reverification);
+    assert!(store.read_entry(&c).unwrap().requires_reverification);
+
+    let report = RecallSession::new()
+        .recall(store, "handoff summary", None, &RecallConfig::default())
+        .await
+        .unwrap();
+    let recalled = report
+        .selected
+        .iter()
+        .find(|memory| memory.id == c)
+        .expect("dependent summary remains inspectable");
+    assert!(recalled.requires_reverification);
+    assert!(recalled.body.is_empty());
+    assert!(
+        report
+            .message
+            .unwrap()
+            .content
+            .contains("recorded source changed")
+    );
+}
+
+#[test]
+fn failed_or_metadata_only_source_write_does_not_invalidate_dependents() {
+    let fixture = fixture();
+    let source = slugify("database decision");
+    let dependent = slugify("deployment overview");
+    fixture
+        .service
+        .apply(
+            WriteBatch::new()
+                .add(user("database decision", "source", "Use PostgreSQL 14."))
+                .add(derived(
+                    "deployment overview",
+                    "Use PostgreSQL 14 for the test environment.",
+                    std::slice::from_ref(&source),
+                )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+
+    let failed = fixture.service.apply(
+        WriteBatch::new()
+            .replace(
+                source.clone(),
+                user("database decision", "source", "Use PostgreSQL 16."),
+            )
+            .remove("missing-entry"),
+        WriteSource::Tool,
+    );
+    assert!(failed.is_err());
+    assert!(
+        !fixture
+            .service
+            .store()
+            .read_entry(&dependent)
+            .unwrap()
+            .requires_reverification
+    );
+
+    fixture
+        .service
+        .apply(
+            WriteBatch::new().replace(
+                source,
+                user(
+                    "database decision",
+                    "updated description only",
+                    "Use PostgreSQL 14.",
+                ),
+            ),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    assert!(
+        !fixture
+            .service
+            .store()
+            .read_entry(&dependent)
+            .unwrap()
+            .requires_reverification
+    );
 }
 
 #[test]

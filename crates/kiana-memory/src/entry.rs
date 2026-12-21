@@ -245,6 +245,8 @@ pub struct MemoryEntry {
     pub state_anchors: Option<MemoryStateAnchors>,
     /// Last explicit verification, in Unix milliseconds. Reading and editing do not refresh it.
     pub last_verified_at_ms: Option<u64>,
+    /// A derived fact whose recorded source changed stays out of ordinary recall until reviewed.
+    pub requires_reverification: bool,
     /// Stable start of the grace period for an entry that has never been verified.
     pub ttl_started_at_ms: Option<u64>,
     /// Repository identity for the precise code references below.
@@ -273,6 +275,7 @@ impl MemoryEntry {
             volatility: MemoryVolatility::Static,
             state_anchors: None,
             last_verified_at_ms: None,
+            requires_reverification: false,
             ttl_started_at_ms: None,
             repo_fingerprint: None,
             references: Vec::new(),

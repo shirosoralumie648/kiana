@@ -437,7 +437,8 @@ fn load_fresh(
     } else {
         anchors.verification_tool(&parsed)
     };
-    let requires_reverification = expired || verification_tool.is_some();
+    let requires_reverification =
+        expired || parsed.requires_reverification || verification_tool.is_some();
     Ok(RecalledMemory {
         id: parsed.id,
         layer: entry.layer,

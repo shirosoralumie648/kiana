@@ -96,6 +96,10 @@ impl MemoryStore {
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
             .collect();
+        let original_bodies = by_id
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.body.clone()))
+            .collect();
         // A provisional id may differ from the prediction if a file was
         // inserted outside the store. Extraction must never overwrite an
         // existing entry with an unpinned replacement, even in that race.
@@ -111,6 +115,7 @@ impl MemoryStore {
             names,
             retired_ids,
             applied,
+            original_bodies,
             changes: BTreeMap::new(),
             redaction_summary: RedactionSummary::default(),
         };
@@ -129,6 +134,7 @@ impl MemoryStore {
                 now_ms,
             )?;
         }
+        pending.mark_changed_sources_for_review(self, now_ms);
         let BatchChanges {
             by_id,
             applied,
@@ -215,6 +221,7 @@ fn extraction_guard(
 
 struct BatchChanges {
     by_id: BTreeMap<String, MemoryEntry>,
+    original_bodies: BTreeMap<String, String>,
     names: HashSet<String>,
     retired_ids: HashSet<String>,
     applied: Vec<AppliedOperation>,
@@ -225,6 +232,43 @@ struct BatchChanges {
 }
 
 impl BatchChanges {
+    fn mark_changed_sources_for_review(&mut self, store: &MemoryStore, now_ms: u64) {
+        let mut frontier: Vec<String> = self
+            .original_bodies
+            .iter()
+            .filter_map(|(id, original)| {
+                self.by_id
+                    .get(id)
+                    .is_some_and(|entry| entry.body != *original)
+                    .then(|| id.clone())
+            })
+            .collect();
+        let mut visited = HashSet::new();
+        while let Some(source) = frontier.pop() {
+            if !visited.insert(source.clone()) {
+                continue;
+            }
+            let children: Vec<String> = self
+                .by_id
+                .values()
+                .filter(|entry| entry.derived_from.contains(&source))
+                .map(|entry| entry.id.clone())
+                .collect();
+            for id in children {
+                if let Some(entry) = self.by_id.get_mut(&id)
+                    && !entry.requires_reverification
+                {
+                    entry.requires_reverification = true;
+                    entry.revision = entry.revision.saturating_add(1);
+                    entry.updated_at_ms = Some(now_ms);
+                    self.changes
+                        .insert(store.paths.entry_path(&id), Some(entry.to_file_bytes()));
+                }
+                frontier.push(id);
+            }
+        }
+    }
+
     fn apply(
         &mut self,
         store: &MemoryStore,
@@ -466,6 +510,7 @@ fn apply_entry_metadata(
                 refresh_references(entry, workspace)?;
             }
             entry.last_verified_at_ms = Some(entry.last_verified_at_ms.unwrap_or(0).max(*now_ms));
+            entry.requires_reverification = false;
         }
         Some(EntryMetadataChange::Restore(previous)) => {
             entry.valid_from_ms = previous.valid_from_ms;
@@ -475,6 +520,7 @@ fn apply_entry_metadata(
             entry.state_anchors.clone_from(&previous.state_anchors);
             entry.ttl_started_at_ms = previous.ttl_started_at_ms.or(entry.ttl_started_at_ms);
             entry.last_verified_at_ms = previous.last_verified_at_ms;
+            entry.requires_reverification = previous.requires_reverification;
             entry
                 .repo_fingerprint
                 .clone_from(&previous.repo_fingerprint);
