@@ -196,11 +196,25 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
     }
 }
 
+fn ticket_contract(
+    ticket: &Ticket,
+    policy: Option<&charter::Charter>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut constraints, mut must_not) =
+        policy.map(charter::Charter::contract).unwrap_or_default();
+    if let Some(plan) = &ticket.delivery {
+        constraints.push(format!("交付物：{}", plan.deliverable));
+        constraints.push(plan.summary().to_owned());
+        must_not.extend(plan.out_of_scope.iter().cloned());
+    }
+    (constraints, must_not)
+}
+
 /// Reconstruct the receiving Work's original contract. A later change to a
 /// constraint or exclusion must not receive credit for the earlier brief.
 fn same_contract(ticket: &Ticket, policy: Option<&charter::Charter>, work: &WorkHeader) -> bool {
     use crate::work_d0::intent::GoalContract;
-    let (constraints, must_not) = policy.map(charter::Charter::contract).unwrap_or_default();
+    let (constraints, must_not) = ticket_contract(ticket, policy);
     !ticket.outdated
         && ticket.charter.as_ref() == policy.map(|p| &p.stamp)
         && work.objective == ticket.objective
@@ -261,10 +275,7 @@ pub async fn take_reviewed_with_sources(
     ready_to_delegate(session)?;
     let (root, cwd) = project(session)?;
     let (ticket, policy) = claim(session, &root, &cwd, id, reviewed, source_dirs).await?;
-    let (constraints, must_not) = policy
-        .as_ref()
-        .map(charter::Charter::contract)
-        .unwrap_or_default();
+    let (constraints, must_not) = ticket_contract(&ticket, policy.as_ref());
     let work = match session
         .create_pm_work_with_contract(
             ticket.objective.clone(),
@@ -288,7 +299,10 @@ pub async fn take_reviewed_with_sources(
         State::Running,
         Some(receipt(session, &work, &ticket)),
     )?;
-    let prompt = ticket.objective.clone();
+    let prompt = ticket.delivery.as_ref().map_or_else(
+        || ticket.objective.clone(),
+        |plan| plan.prompt(&ticket.objective),
+    );
     execute_claimed(session, &root, &ticket, policy.as_ref(), &work, prompt).await
 }
 

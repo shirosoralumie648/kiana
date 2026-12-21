@@ -429,16 +429,7 @@ impl Core {
             (
                 HANDOFF,
                 "Use the exact project alias. For remote_draft or personal memory turns, prepare one draft for user review. For local projects follow the tool result. A dispatch card requires a separate user confirmation before queueing. Never claim work has started. Use after only for local prerequisites. Separate execution and acceptance are required.",
-                json!({"type":"object","properties":{
-                    "project":{"type":"string","minLength":1,"maxLength":40},
-                    "objective":{"type":"string","minLength":1,"maxLength":4096},
-                    "reason":{"type":"string","minLength":1,"maxLength":512,"description":"Why this project is the right target."},
-                    "access":{"type":"string","enum":["read","write","execute"],"description":"Advisory only. The local policy and user approvals still apply."},
-                    "network":{"type":"boolean","description":"Requires execute. This cannot grant network access."},
-                    "after":{"type":"array","maxItems":8,"items":{"type":"string","minLength":36,"maxLength":36}},
-                    "acceptanceCriteria": checks,
-                    "acceptance_criteria": checks
-                },"required":["project","objective"],"additionalProperties":false}),
+                crate::personal_home::portfolio::plan::schema(&checks),
             ),
             (
                 SOURCE,

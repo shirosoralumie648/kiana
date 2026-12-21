@@ -107,6 +107,15 @@ impl DispatchReview {
             return Ok("已关闭派工卡，没有启动执行。".into());
         };
         let id = confirmed.id;
+        if !confirmed.parallel_ids.is_empty() {
+            let ids = std::iter::once(id)
+                .chain(confirmed.parallel_ids)
+                .collect::<Vec<_>>()
+                .join("、");
+            return Ok(format!(
+                "已整组入队 {ids}。尚未执行，批量接单时核对工作树和各项目权限。"
+            ));
+        }
         let Some(key) = confirmed.review_key else {
             return Ok(format!("已入队 {id}。前置通过后，请在进行中再次确认开始。"));
         };

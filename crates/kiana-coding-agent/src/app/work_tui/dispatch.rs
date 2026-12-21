@@ -156,8 +156,10 @@ impl Ui {
             let goal = card["objective"].as_str().unwrap_or_default();
             let checks = strings(&card["checks"]);
             let after = strings(&card["after"]);
-            let text =
-                format!("项目 {project}，目标为 {goal}\n验收要求为 {checks}\n前置工单为 {after}");
+            let text = format!(
+                "项目 {project}，目标为 {goal}\n验收要求为 {checks}\n前置工单为 {after}\n{}",
+                delivery_text(card)
+            );
             if key == "p" {
                 self.send_home(&format!("只读，请只出计划，不要派工。{text}"), false, false)?;
             } else {
@@ -185,4 +187,37 @@ pub(super) fn strings(list: &Value) -> String {
     } else {
         items.join("、")
     }
+}
+
+pub(super) fn delivery_text(card: &Value) -> String {
+    let mut parts = vec![];
+    for (index, task) in std::iter::once(card)
+        .chain(card["parallel"].as_array().into_iter().flatten())
+        .enumerate()
+    {
+        let plan = &task["delivery"];
+        let Some(form) = plan["deliverable"].as_str() else {
+            continue;
+        };
+        if index > 0 {
+            parts.push(format!(
+                "并行项目 {} · {}\n验收要求为 {}",
+                task["project"].as_str().unwrap_or_default(),
+                task["objective"].as_str().unwrap_or_default(),
+                strings(&task["checks"])
+            ));
+        }
+        parts.push(format!(
+            "交付物　{form}\n不做　{}\n{}",
+            strings(&plan["outOfScope"]),
+            plan["explanation"].as_str().unwrap_or_default()
+        ));
+        if plan["sources"].as_array().is_some_and(|v| !v.is_empty()) {
+            parts.push(format!(
+                "参考资料（不授予权限）　{}",
+                strings(&plan["sources"])
+            ));
+        }
+    }
+    parts.join("\n")
 }

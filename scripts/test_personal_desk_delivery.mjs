@@ -294,7 +294,7 @@ test('desk to Project PM to a real Worker write, checks, report and invalidated 
   const criteria = ['file_written:' + path, 'file:' + path + ' json-valid',
     'file:' + path + ' json-exact:' + JSON.stringify({id:marker})];
   const assigned = {project:'gallery',objective:'持续维护相册导入流程，第一阶段写入 intake.json 并核对格式',
-    acceptance_criteria:criteria};
+    acceptance_criteria:criteria,deliverable:'清单文件',out_of_scope:[]};
   const plans = [];
   const workers = [];
   const {cli, initProject, cwd, env, requests} = await fixture(t, query => {

@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct Request<'a> {
+    pub(super) delivery: Option<plan::Delivery>,
     pub(super) device: Option<DeviceScope>,
     pub(super) alias: &'a str,
     pub(super) objective: &'a str,
@@ -22,6 +23,7 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         objective,
         checks,
         incoming,
+        delivery,
         mut after,
         view,
         team,
@@ -64,6 +66,7 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
             && ticket.state.active()
             && ticket.objective == objective
             && ticket.acceptance_criteria == checks
+            && ticket.delivery == delivery
     }) {
         if ticket.outdated {
             return Err(
@@ -106,6 +109,7 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         updated_at_ms: now,
         objective: objective.into(),
         acceptance_criteria: checks,
+        delivery,
         after,
         charter: state.charters.get(alias).map(|c| c.stamp.clone()),
         outdated: false,

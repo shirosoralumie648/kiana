@@ -15,6 +15,17 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     return b;
   };
   const ticket = id => current().view?.portfolio.tickets.find(t => t.id === id);
+  function deliveryText(card) {
+    const lines = [];
+    for (const item of [card, ...(card.parallel || [])]) {
+      const plan = item.delivery;
+      if (!plan) continue;
+      if (item !== card) lines.push('并行项目 ' + item.project + ' · ' + item.objective, '验收要求 ' + item.checks.join('、'));
+      lines.push('交付物　' + plan.deliverable, '不做　' + (plan.outOfScope.join('、') || '无'), plan.explanation);
+      if (plan.sources.length) lines.push('参考资料（不授予权限）　' + plan.sources.join('、'));
+    }
+    return lines.join('\n');
+  }
   function close() {
     pending = null;
     showing = focusId = '';
@@ -87,7 +98,7 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
         else warn('原工单已不可用。');
       } else if (edit) {
         const text = '项目 ' + card.project + '，目标为 ' + card.objective +
-          '\n验收要求为 ' + card.checks.join('、') + '\n前置工单为 ' + (card.after.join('、') || '无');
+          '\n验收要求为 ' + card.checks.join('、') + '\n前置工单为 ' + (card.after.join('、') || '无') + '\n' + deliveryText(card);
         if (edit === 'plan') plan('只读，请只出计划，不要派工。' + text);
         else draft(text + '\n请按以下要求调整派工卡。');
       }
@@ -113,9 +124,11 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       if (card.assignment) field('团队分工',card.assignment.member + ' · 仅限工具 ' + card.assignment.tools.join('、'));
       if (card.parent) field('关联原工单',card.parent);
       field('目标',card.objective);
+      if (card.delivery) field('交付范围',deliveryText(card));
       field('验收条件',card.checks.map((v,i) => (i+1) + '. ' + v).join('\n'));
       field('前置工单',card.after.join('\n') || '无');
-      if (deferred) field('本次仅入队','前置通过后，请在进行中再次确认。');
+      if (card.parallel) field('本次仅入队','逐项授权后才可接单。批量执行还要检查目录和工作树。');
+      else if (deferred) field('本次仅入队','前置通过后，请在进行中再次确认。');
       if (card.charter?.goal) {
         field('项目约定',card.charter.goal);
         field('约束',card.charter.constraints.join('\n') || '无');

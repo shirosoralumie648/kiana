@@ -94,7 +94,8 @@ class Stub(BaseHTTPRequestHandler):
                     choice["delta"]["content"] = "请核对派工卡"
                 else:
                     proposal = dict(project="gallery", objective="核对相册说明",
-                                    acceptance_criteria=["file:README.md exists"])
+                                    acceptance_criteria=["file:README.md exists"],
+                                    deliverable="核对报告", out_of_scope=[])
                     if getattr(self.server, "account_format", False):
                         proposal.update(access="read", network=False, reason="登记的相册项目")
                         proposal["acceptanceCriteria"] = proposal.pop("acceptance_criteria")

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod approvals;
 mod cards;
+pub(crate) mod plan;
 pub(crate) use cards::check_proposal;
 pub use cards::{ConfirmedDispatch, DispatchCard};
 mod activity;
@@ -79,6 +80,8 @@ struct Ticket {
     updated_at_ms: u64,
     objective: String,
     acceptance_criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<plan::Delivery>,
     // References are local, append-only, and always point to older tickets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     after: Vec<String>,
@@ -312,6 +315,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                         .is_some_and(|r| r.run_id.is_some() && r.lifecycle == "accepted"))
                 || uuid::Uuid::parse_str(&t.id).is_err()
                 || validate_brief(&t.objective, &t.acceptance_criteria).is_err()
+                || t.delivery.as_ref().is_some_and(|d| !d.valid())
         })
     {
         return Err("Personal PM portfolio is invalid or belongs to another profile.".into());
@@ -476,6 +480,7 @@ pub(crate) fn queue(
             after,
             view,
             team: None,
+            delivery: None,
             device: None,
         },
     )

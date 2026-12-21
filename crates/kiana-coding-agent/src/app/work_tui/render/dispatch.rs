@@ -82,6 +82,10 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         card["objective"].as_str().unwrap_or_default(),
         false,
     );
+    let delivery = crate::app::work_tui::dispatch::delivery_text(card);
+    if !delivery.is_empty() {
+        section("交付范围", &delivery, false);
+    }
     if let Some(note) = card["suggestion"].as_str() {
         section("管家建议", note, false);
     }
@@ -96,7 +100,13 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         .join("\n");
     section("验收条件", &checks, false);
     section("前置工单", &strings(&card["after"]), false);
-    if view["deferred"] == true {
+    if card["parallel"].is_array() {
+        section(
+            "本次仅入队",
+            "逐项授权后才可接单。批量执行还要检查目录和工作树。",
+            true,
+        );
+    } else if view["deferred"] == true {
         section("本次仅入队", "前置验收通过后，须在 F2 再次确认。", true);
     }
     if let Some(goal) = card["charter"]["goal"].as_str() {

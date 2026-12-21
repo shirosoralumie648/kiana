@@ -34,7 +34,8 @@ class Local(agent.Model):
                     self.chunk({"content": "请核对派工卡"}, "stop")
                 else:
                     self.tool("dispatch_project", dict(project="gallery", objective="修复相册",
-                        acceptance_criteria=["file:README.md exists"]))
+                        acceptance_criteria=["file:README.md exists"],
+                        deliverable="修复补丁", out_of_scope=[]))
             elif "Cross-check the candidates" in text:
                 ids = re.findall(r'"agent_id"\s*:\s*"([a-zA-Z0-9-]+)"', text.replace('\\"', '"'))
                 response = dict(preferred_agent=ids[0] if ids else None,

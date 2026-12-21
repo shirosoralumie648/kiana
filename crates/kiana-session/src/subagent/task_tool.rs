@@ -19,6 +19,10 @@ mod delegation;
 mod engagement;
 mod sub_pm;
 
+pub(crate) fn project_route(goal: &str, checks: &[String]) -> bool {
+    engagement::classify("", goal, checks, true, false, false, false).is_project()
+}
+
 pub use delegation::run_delegation;
 pub(crate) use delegation::{run_delegation_and_reply, run_delegation_with_options};
 pub use sub_pm::SubPmPackage;

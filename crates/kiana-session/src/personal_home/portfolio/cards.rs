@@ -12,6 +12,10 @@ pub struct DispatchCard {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) suggestion: Option<String>,
     objective: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<plan::Delivery>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parallel: Vec<plan::Peer>,
     checks: Vec<String>,
     after: Vec<String>,
     sources: Vec<String>,
@@ -32,6 +36,7 @@ pub struct DispatchCard {
 pub struct ConfirmedDispatch {
     pub id: String,
     pub review_key: Option<String>,
+    pub parallel_ids: Vec<String>,
 }
 
 impl DispatchCard {
@@ -48,7 +53,7 @@ impl DispatchCard {
     }
 
     pub fn waits_for_review(&self) -> bool {
-        self.ticket.is_none() && !self.after.is_empty()
+        self.ticket.is_none() && (!self.after.is_empty() || !self.parallel.is_empty())
     }
 
     pub fn sources(&self) -> &[String] {
@@ -76,7 +81,20 @@ impl DispatchCard {
             pins.push(dependencies::review_key(state, t));
         }
         self.sources = sources.into_iter().collect();
+        let peers = self
+            .parallel
+            .iter()
+            .map(|peer| {
+                (
+                    peer,
+                    state.projects.get(&peer.project),
+                    state.charters.get(&peer.project),
+                )
+            })
+            .collect::<Vec<_>>();
         let bytes = private_json(&(
+            &self.delivery,
+            peers,
             &state.profile,
             state.projects.get(&self.project),
             &self.charter,
@@ -89,21 +107,20 @@ impl DispatchCard {
 
     pub(crate) fn proposal(
         root: &Path,
-        project: &str,
-        objective: &str,
-        checks: &[String],
-        after: &[String],
+        request: &plan::Proposal,
         key: &str,
         view: &DeskView,
     ) -> Result<Self> {
-        check_proposal(root, project, after, view)?;
+        check_proposal(root, &request.project, &request.after, view)?;
         let state = projection::snapshot(root)?;
         let mut card = Self {
             suggestion: None,
-            project: project.into(),
-            objective: objective.into(),
-            checks: checks.into(),
-            after: after.into(),
+            project: request.project.clone(),
+            objective: request.objective.clone(),
+            delivery: Some(request.delivery.clone()),
+            parallel: request.parallel.clone(),
+            checks: request.acceptance_criteria.clone(),
+            after: request.after.clone(),
             draft: Some(key.into()),
             ticket: None,
             parent: None,
@@ -124,6 +141,8 @@ impl DispatchCard {
             suggestion: None,
             project: t.project.clone(),
             objective: t.objective.clone(),
+            delivery: t.delivery.clone(),
+            parallel: Vec::new(),
             checks: t.acceptance_criteria.clone(),
             after: t.after.clone(),
             draft: None,
@@ -176,6 +195,9 @@ impl DispatchCard {
                 return Err(STALE.into());
             }
             let wait = self.waits_for_review();
+            if !self.parallel.is_empty() {
+                plan::validate_group(state, &self.project, &self.parallel, view.ok_or(STALE)?)?;
+            }
             let id = match self.ticket {
                 Some(id) => id,
                 None => {
@@ -186,6 +208,7 @@ impl DispatchCard {
                             device: None,
                             alias: &self.project,
                             objective: &self.objective,
+                            delivery: self.delivery,
                             checks: self.checks,
                             incoming: None,
                             after: self.after,
@@ -214,7 +237,38 @@ impl DispatchCard {
                     .or_default()
                     .confirm_requested = true;
             }
-            Ok(ConfirmedDispatch { id, review_key })
+            let mut parallel_ids = Vec::new();
+            // The group and every binding were checked in this same writer
+            // transaction. A failure discards the complete uncommitted state.
+            for peer in self.parallel {
+                let peer_id = queue::enqueue_locked(
+                    state,
+                    Request {
+                        alias: &peer.project,
+                        objective: &peer.objective,
+                        checks: peer.checks,
+                        delivery: Some(peer.delivery),
+                        incoming: None,
+                        after: Vec::new(),
+                        view: None,
+                        team: None,
+                        device: None,
+                    },
+                )?;
+                if !state
+                    .tickets
+                    .iter()
+                    .any(|t| t.id == peer_id && t.state == State::Queued && !t.outdated)
+                {
+                    return Err("同行任务已有执行中的工单，整组未提交。".into());
+                }
+                parallel_ids.push(peer_id);
+            }
+            Ok(ConfirmedDispatch {
+                id,
+                review_key,
+                parallel_ids,
+            })
         })
     }
 }

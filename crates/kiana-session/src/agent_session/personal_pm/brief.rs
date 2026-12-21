@@ -4,28 +4,11 @@
 use super::*;
 use crate::personal_home::{memory, portfolio};
 use crate::subagent::result::sha256_hex;
-pub(super) use kiana_pm_core::WorkProposal as Proposal;
+pub(super) use portfolio::plan::Proposal;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const STALE: &str = "没有仍可发送的草稿。请重新核对话题、项目和委托内容。";
-
-trait QueueBrief {
-    fn queue(&self, root: &std::path::Path, view: &DeskView) -> Result<String, String>;
-}
-impl QueueBrief for Proposal {
-    fn queue(&self, root: &std::path::Path, view: &DeskView) -> Result<String, String> {
-        portfolio::queue(
-            root,
-            &self.project,
-            &self.objective,
-            self.acceptance_criteria.clone(),
-            None,
-            self.after.clone(),
-            Some(view),
-        )
-    }
-}
 
 /// One volatile, immutable proposal tied to a completed manual turn.
 pub(in crate::agent_session) struct Draft {
@@ -49,6 +32,25 @@ enum Release {
 }
 
 impl Core {
+    fn local_proposal(&self, args: Value) -> Result<Proposal, String> {
+        let request = {
+            let recall = lock(&self.pm_recall);
+            let user = recall
+                .as_ref()
+                .and_then(|turn| turn.query.as_deref())
+                .unwrap_or_default();
+            Proposal::parse(args, user)?
+        };
+        // A single local dispatch cannot resolve account routing or select a
+        // different device. The user-selected channel remains authoritative.
+        if !request.candidate_projects.is_empty() || request.device.is_some() {
+            return Err(
+                "Choose the exact linked project and use the current device channel.".into(),
+            );
+        }
+        Ok(request)
+    }
+
     pub(in crate::agent_session) fn propose_desk_dispatch(
         &self,
         args: Value,
@@ -59,15 +61,7 @@ impl Core {
         let root = self
             .with_session(portfolio::desk_root)
             .ok_or("Only the Personal PM desk can dispatch to linked projects.")?;
-        let mut request: Proposal = serde_json::from_value(args).map_err(|e| e.to_string())?;
-        request.validate()?;
-        // A single local dispatch cannot resolve account routing or select a
-        // different device. The user-selected channel remains authoritative.
-        if !request.candidate_projects.is_empty() || request.device.is_some() {
-            return Err(
-                "Choose the exact linked project and use the current device channel.".into(),
-            );
-        }
+        let request = self.local_proposal(args)?;
         let view = self
             .desk_view()
             .ok_or("Dispatch requires the user's original desk request.")?;
@@ -75,6 +69,12 @@ impl Core {
             return Err("This desk review is read-only. No dispatch.".into());
         }
         let ordinary = !view.facts && view.topic.is_none();
+        if !request.parallel.is_empty() {
+            if !ordinary || !self.pm_cards.load(Ordering::SeqCst) {
+                return Err("并行分工只能从本机派工卡逐项审阅。".into());
+            }
+            portfolio::plan::check_group(&root, &request, &view)?;
+        }
         if ordinary && !self.pm_cards.load(Ordering::SeqCst) {
             let id = request.queue(&root, &view)?;
             let locale = self.output_language().to_ascii_lowercase();
@@ -110,8 +110,6 @@ impl Core {
             });
         }
 
-        request.objective = request.objective.trim().to_owned();
-        request.after.sort_unstable();
         portfolio::validate_brief(&request.objective, &request.acceptance_criteria)?;
         if view.topic.is_some() {
             if !request.after.is_empty() {
@@ -125,7 +123,7 @@ impl Core {
                 .prepare(
                     self,
                     &request.project,
-                    &request.objective,
+                    &request.remote_objective()?,
                     &request.acceptance_criteria,
                 )?;
         } else if ordinary {
@@ -280,15 +278,7 @@ impl AgentSession {
                 return Err(STALE.into());
             };
             let p = &d.proposal;
-            let mut card = portfolio::DispatchCard::proposal(
-                root,
-                &p.project,
-                &p.objective,
-                &p.acceptance_criteria,
-                &p.after,
-                &d.key,
-                view,
-            )?;
+            let mut card = portfolio::DispatchCard::proposal(root, p, &d.key, view)?;
             card.suggestion = p.reason.clone();
             if let Some(access) = p.access {
                 let label = match access {
@@ -342,7 +332,7 @@ impl AgentSession {
     pub fn preview_private_brief(&self) -> Result<Value, String> {
         self.access_brief(None, |d, root| {
             let p = &d.proposal;
-            let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,
+            let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,"delivery":p.delivery,
                 "checks":p.acceptance_criteria,"after":p.after,"reason":p.reason,"access":p.access,"network":p.network});
             match &d.release {
                 Release::Desk(_) => return Err(STALE.into()),
@@ -350,7 +340,7 @@ impl AgentSession {
                     portfolio::preview_dispatch(root, &p.project, &p.after, view)?
                 }
                 Release::Device(target) => {
-                    target.prepare(&self.core, &p.project, &p.objective, &p.acceptance_criteria)?;
+                    target.prepare(&self.core, &p.project, &p.remote_objective()?, &p.acceptance_criteria)?;
                     data["device"] = target.device().into();
                 }
             }
@@ -382,7 +372,12 @@ impl AgentSession {
                 return Err(STALE.into());
             };
             let p = &d.proposal;
-            target.prepare(&self.core, &p.project, &p.objective, &p.acceptance_criteria)
+            target.prepare(
+                &self.core,
+                &p.project,
+                &p.remote_objective()?,
+                &p.acceptance_criteria,
+            )
         })?;
         post.publish().await
     }

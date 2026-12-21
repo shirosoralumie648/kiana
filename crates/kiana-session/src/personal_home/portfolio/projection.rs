@@ -156,6 +156,10 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 "siteCheck": t.site_check, "assignment": t.assignment,
                 "receipt": t.receipt,
             });
+            if let Some(plan) = &t.delivery {
+                // `delivery` already names the delivery state in desk clients.
+                value["deliverySpec"] = json!(plan);
+            }
             fields::attach(&mut value, t);
             value
         })

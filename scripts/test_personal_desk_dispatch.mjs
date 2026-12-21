@@ -230,7 +230,7 @@ test('queue with a dependency requires separate confirmation after acceptance', 
     const replied = request.messages.some(m=>m.role==='tool');
     if (names.includes('dispatch_project') && !replied) {
       return {name:'dispatch_project',args:{project:'gallery',objective:'复核第二份说明',
-        acceptance_criteria:['file:README.md exists'],after:[prior]}};
+        acceptance_criteria:['file:README.md exists'],deliverable:'核对报告',out_of_scope:[],after:[prior]}};
     }
     if (names.includes('read') && !replied) return {name:'read',args:{path:'README.md'}};
     return '核对说明文件';
@@ -310,7 +310,8 @@ async function approvalFixture(t) {
     const replied = query.messages.some(m=>m.role==='tool');
     if (tools.includes('dispatch_project')) {
       return replied ? '请核对派工卡' : {name:'dispatch_project',args:{
-        project:'gallery',objective:'核对现场说明',acceptance_criteria:['file:README.md exists']
+        project:'gallery',objective:'核对现场说明',acceptance_criteria:['file:README.md exists'],
+        deliverable:'核对报告',out_of_scope:[]
       }};
     }
     if (tools.includes('read')) {

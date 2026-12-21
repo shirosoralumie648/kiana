@@ -64,7 +64,7 @@ export async function fixture(t, reply, protocolEvents) {
       answer = input.messages.some(m => m.role === 'tool')
         ? setAnswer('已交给 gallery，等待项目端接单。')
         : setAnswer('', {project:'gallery', objective:'核对相册的说明文档',
-          acceptance_criteria:['file:README.md exists']});
+          acceptance_criteria:['file:README.md exists'], deliverable:'核对报告', out_of_scope:[]});
     } else if (asked('旅行')) {
       answer = setAnswer('PRIVATE_RESPONSE');
     } else if (asked('进展如何') && textContent(input).includes('accepted')) {

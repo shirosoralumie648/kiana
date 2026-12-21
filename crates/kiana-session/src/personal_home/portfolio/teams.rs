@@ -65,6 +65,7 @@ pub(crate) fn enqueue_team(
     queue_request(
         root,
         Request {
+            delivery: None,
             device: None,
             alias,
             objective,

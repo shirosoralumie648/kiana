@@ -648,7 +648,7 @@ async function privateDesk(t, example = false) {
     return {name:'dispatch_project',args:{
       project:'gallery',
       objective:example ? '将旅行相册的整理时间标为周五上午，在清单中检查日期。' : 'PRIVATE_DRAFT 检查本次相册',
-      acceptance_criteria:['file:manifest.json json-valid']
+      acceptance_criteria:['file:manifest.json json-valid'], deliverable:'清单文件', out_of_scope:[]
     }};
   });
   await cli('link','gallery');

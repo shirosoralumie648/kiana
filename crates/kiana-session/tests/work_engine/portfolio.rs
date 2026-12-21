@@ -1,4 +1,6 @@
 //! Personal PM desk → registered project → worker → persisted receipt.
+#[path = "portfolio/dispatch_contract.rs"]
+mod dispatch_contract;
 use super::*;
 use common::{Harness, HarnessOptions, create_harness, faux_text_response};
 use kiana_session::personal_home::{self, portfolio};
@@ -109,7 +111,7 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
         );
         let brief = json!({
             "project":"gallery",
-            "objective":"Inspect the fixture",
+            "objective":"Inspect the fixture","deliverable":"inspection report","out_of_scope":["no writes"],"sources":["fixture.txt"],
             "acceptance_criteria":["file:fixture.txt exists"]
         });
         pm::ask(
@@ -159,6 +161,8 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
         assert!(header.constraints[0].contains(project_id));
         assert!(header.constraints[0].contains("CHARTER_PROJECT_GOAL"));
         assert_eq!(header.constraints[1], "PRESERVE_OUTPUT");
+        let attachment=kiana_session::work_context::work_header_attachment(header);
+        assert!(attachment.contains("inspection report")&&attachment.contains("no writes"),"{attachment}");
         assert_eq!(
             header
                 .control
@@ -955,7 +959,7 @@ async fn a_personal_fact_cannot_enter_a_project_without_review_of_the_exact_brie
             pm::call(
                 "dispatch_project",
                 json!({
-                    "project":"gallery","objective":"DRAFT_PRIVATE",
+                    "project":"gallery","objective":"DRAFT_PRIVATE","deliverable":"private summary","out_of_scope":[],
                     "acceptance_criteria":["file:README.md exists"]
                 }),
             )

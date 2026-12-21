@@ -47,12 +47,19 @@
 
 | 内置技能 | PM 在什么时候使用 | 可检查的结果 |
 | --- | --- | --- |
+| [任务形状](../../crates/kiana-resources/src/system_prompt/pmp/pmp-task-shape/SKILL.md) | 先看依赖和共同写入 | 直接做、单人串行、强耦合或独立并行，注明与宿主路由的差异。 |
 | [团队章程](../../crates/kiana-resources/src/system_prompt/pmp/pmp-team-charter/SKILL.md) | 组队、复用成员或明确分工 | 每份交付有一名主责人、一项产物和可核对的验收标准。多人汇总由其中一人承担 |
 | [工作包拆分](../../crates/kiana-resources/src/system_prompt/pmp/pmp-work-packages/SKILL.md) | 拆分独立成果和交接条件 | 同级输入不相互依赖，保留原负责人和外部交接。复杂串行任务使用常规流程 |
 | [进度与阻塞](../../crates/kiana-resources/src/system_prompt/pmp/pmp-flow-control/SKILL.md) | 分配前核对在手任务，跟踪实际交付 | 展示等待什么、谁负责、需要谁决定以及影响几项直接下游 |
 | [变更与验收](../../crates/kiana-resources/src/system_prompt/pmp/pmp-change-control/SKILL.md) | 新增工作、受阻上报、自动评审和返工 | 原授权保持不变，返工保留不受影响的分支，文字确认与项目验收分开 |
 
-[资源装配](../../crates/kiana-resources/src/system_prompt/pmp.rs)在构建时嵌入四份固定的 `SKILL.md`。通用主 PM 和 Sub-PM 的[角色契约](../../crates/kiana-resources/src/system_prompt/layered.rs)各取四份技能的首条操作规则，使常驻提示保持简短。个人工作台按用途选择详细步骤。新建时取前两项，补充分工取四项，交接追问取后两项，普通成员单聊、一般文字生成与私人话题不自动附加。项目侧[单包计划](../../crates/kiana-session/src/subagent/task_tool/sub_pm.rs)只取拆分与变更，显式 Sub-PM 再加团队章程。模型不会为此获得文件读取、项目操作或再次委派的能力。
+[资源装配](../../crates/kiana-resources/src/system_prompt/pmp.rs)在构建时嵌入固定的 `SKILL.md`。通用主 PM 和 Sub-PM 的[角色契约](../../crates/kiana-resources/src/system_prompt/layered.rs)各取管理技能的首条操作规则，使常驻提示保持简短。个人工作台按用途选择详细步骤。新建时取前两项，补充分工取四项，交接追问取后两项，普通成员单聊、一般文字生成与私人话题不自动附加。项目侧[单包计划](../../crates/kiana-session/src/subagent/task_tool/sub_pm.rs)只取拆分与变更，显式 Sub-PM 再加团队章程。模型不会为此获得文件读取、项目操作或再次委派的能力。
+
+### 派工前怎样判断需要几个人
+
+个人工作台的 `dispatch_project` 要求每个项目写清目标 `objective`、交付形式 `deliverable`、明确排除的工作 `out_of_scope` 和验收条件 `acceptance_criteria`。没有排除项也要给空数组。可选的 `sources` 列出建议先读的来源，不授予读取、运行命令或访问设备的权限。缺项时工具让 PM 补齐，用户不会收到半张派工卡。确认后的任务书会进入项目 Work 头部，历史任务保持原有约定。
+
+先迁移数据库再改接口时，由一位执行者顺序完成。共用写入范围的改动也由一人负责。两个互不依赖的本地项目可以在同一张卡中列出各自的交付边界，用 `parallel` 附加一至三份独立任务书。卡片展示拆分理由和宿主判断。确认后整组一起入队，执行前仍需核对项目路径、Git 工作树和依赖。共享工作树应改用单人串行，或先准备独立的工作树。只有能独立验收的事项才值得增加人手。
 
 ### 主 PM 与 Sub-PM 如何一起工作
 

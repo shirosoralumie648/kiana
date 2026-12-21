@@ -73,6 +73,7 @@ pub fn enqueue_relay(
     queue_request(
         root,
         Request {
+            delivery: None,
             alias,
             objective,
             checks,
