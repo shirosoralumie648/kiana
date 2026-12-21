@@ -14,6 +14,7 @@ use crate::models::remote_catalog::ModelCatalogSource;
 pub enum FieldSource {
     Configured,
     Gateway,
+    Cloud,
     Local,
     Unknown,
 }
@@ -28,6 +29,7 @@ pub struct ModelFieldSources {
     pub thinking_levels: FieldSource,
     pub image_input: FieldSource,
     pub tools: FieldSource,
+    pub cost: FieldSource,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,6 +38,8 @@ pub struct ModelProfile {
     pub source: ModelCatalogSource,
     pub gateway: Option<GatewayModelInfo>,
     pub origins: ModelFieldSources,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_catalog: Option<crate::models::public_catalog::CatalogInfo>,
     pub thinking_levels: Vec<ModelThinkingLevel>,
     pub image_input: bool,
     pub tools: Option<bool>,
@@ -64,6 +68,33 @@ pub(in crate::models::runtime) fn model_transcript<'a>(
     Cow::Owned(copy)
 }
 
+struct Attribution<'a> {
+    hosted: bool,
+    public: Option<&'a crate::models::public_catalog::CatalogInfo>,
+}
+
+impl Attribution<'_> {
+    fn field(&self, field: &str, configured: bool, remote: bool, known: bool) -> FieldSource {
+        if self.hosted && known {
+            FieldSource::Gateway
+        } else if configured {
+            FieldSource::Configured
+        } else if remote {
+            FieldSource::Gateway
+        } else if self
+            .public
+            .as_ref()
+            .is_some_and(|info| info.sources.contains_key(field))
+        {
+            FieldSource::Cloud
+        } else if known {
+            FieldSource::Local
+        } else {
+            FieldSource::Unknown
+        }
+    }
+}
+
 impl ModelRuntime {
     /// Keep effective policy, declarations and evidence separate. An absent limit
     /// in the response must never be attributed to the provider.
@@ -80,18 +111,17 @@ impl ModelRuntime {
         let gateway = self.gateway_model_info(&model.provider, &model.id);
         let declared = gateway.as_ref().and_then(|g| g.declared.as_ref());
         let hosted = crate::cloud::is_hosted_model(model);
-        let source = |configured: bool, remote: bool, known: bool| {
-            if hosted && known {
-                FieldSource::Gateway
-            } else if configured {
-                FieldSource::Configured
-            } else if remote {
-                FieldSource::Gateway
-            } else if known {
-                FieldSource::Local
-            } else {
-                FieldSource::Unknown
-            }
+        let public_catalog = (!matches!(model.provider.as_str(), "kiana" | "radius"))
+            .then(|| {
+                self.inner
+                    .gateway_catalogs
+                    .catalog
+                    .info(&model.provider, &model.id)
+            })
+            .flatten();
+        let source = Attribution {
+            hosted,
+            public: public_catalog.as_ref(),
         };
         let custom_compat = |key: &str| {
             [
@@ -103,21 +133,24 @@ impl ModelRuntime {
             .flatten()
             .any(|c| c.get(key).is_some())
         };
-        let reasoning = source(
+        let reasoning = source.field(
+            "reasoning",
             definition.is_some_and(|d| d.reasoning.is_some())
                 || patch.is_some_and(|p| p.reasoning.is_some()),
             declared.is_some_and(|m| m.reasoning.is_some()),
             model.reasoning.is_some(),
         );
         let origins = ModelFieldSources {
-            api: source(
+            api: source.field(
+                "api",
                 provider.as_ref().is_some_and(|p| p.api.is_some())
                     || definition.is_some_and(|d| d.api.is_some())
                     || patch.is_some_and(|p| p.api.is_some()),
                 declared.is_some_and(|m| m.api.as_ref() == Some(&model.api)),
                 !model.api.is_empty(),
             ),
-            context_window: source(
+            context_window: source.field(
+                "contextWindow",
                 definition.is_some_and(|d| d.context_window.is_some())
                     || patch.is_some_and(|p| p.context_window.is_some()),
                 declared.is_some_and(|m| m.context_window.is_some()),
@@ -125,7 +158,8 @@ impl ModelRuntime {
                 // budgeting. That fallback is not a declared context limit.
                 model.context_window.is_some() && (hosted || definition.is_none()),
             ),
-            max_tokens: source(
+            max_tokens: source.field(
+                "maxTokens",
                 definition.is_some_and(|d| d.max_tokens.is_some())
                     || patch.is_some_and(|p| p.max_tokens.is_some()),
                 declared.is_some_and(|m| m.max_tokens.is_some()),
@@ -135,7 +169,8 @@ impl ModelRuntime {
             // Disabling reasoning makes "off" the sole choice, regardless of the
             // positive effort levels originally advertised by the provider.
             thinking_levels: if model.reasoning == Some(true) {
-                source(
+                source.field(
+                    "thinkingLevels",
                     custom_compat("thinkingSupportedLevels")
                         || definition.is_some_and(|d| d.thinking_level_map.is_some())
                         || patch.is_some_and(|p| p.thinking_level_map.is_some()),
@@ -145,14 +180,23 @@ impl ModelRuntime {
             } else {
                 reasoning
             },
-            image_input: source(
+            image_input: source.field(
+                "input",
                 definition.is_some_and(|d| d.input.is_some())
                     || patch.is_some_and(|p| p.input.is_some()),
                 declared.is_some_and(|m| m.image_input.is_some()),
                 model.input.contains(&ModelInputModality::Image)
                     || (gateway.is_none() && !model.input.is_empty()),
             ),
-            tools: source(
+            cost: source.field(
+                "cost.input",
+                definition.is_some_and(|d| d.cost.is_some())
+                    || patch.is_some_and(|d| d.cost.is_some()),
+                declared.is_some_and(|d| d.cost.is_some()),
+                hosted || model.cost.input > 0.0 || model.cost.output > 0.0,
+            ),
+            tools: source.field(
+                "tools",
                 custom_compat("supportsTools"),
                 declared.is_some_and(|m| m.tools.is_some()),
                 tools(model).is_some(),
@@ -161,6 +205,7 @@ impl ModelRuntime {
         ModelProfile {
             source: self.model_catalog_source(&model.provider, &model.id),
             gateway,
+            public_catalog,
             origins,
             thinking_levels: get_supported_thinking_levels(model),
             image_input: model.input.contains(&ModelInputModality::Image),

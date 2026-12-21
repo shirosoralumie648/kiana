@@ -21,6 +21,10 @@ migrations_dir = "migrations"
 binding = "BACKUPS"
 bucket_name = "kiana-backups"
 
+[[r2_buckets]]
+binding = "CATALOG"
+bucket_name = "kiana-model-catalog"
+
 [[durable_objects.bindings]]
 name = "ACCOUNTS"
 class_name = "Account"

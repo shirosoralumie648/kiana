@@ -36,7 +36,7 @@ fn limit(env: &Env) -> Api<u32> {
 
 /// The client reuses its ordinary public catalog ETag cache. No token or
 /// account-specific data participates in this cache key.
-pub(super) fn list(req: &Request, env: &Env, origin: &str, provider: &str) -> Api {
+pub(super) async fn list(req: &Request, env: &Env, origin: &str, provider: &str) -> Api {
     let types = req
         .url()?
         .query_pairs()
@@ -45,6 +45,7 @@ pub(super) fn list(req: &Request, env: &Env, origin: &str, provider: &str) -> Ap
     let all = types
         .as_deref()
         .is_none_or(|v| v == "chat,image,classifier");
+    let mut reference_date = env!("REFERENCE_DATE").to_owned();
     let mut rows = if provider == "kiana" {
         let rows: Vec<_> = models(env, origin)?
             .iter()
@@ -55,7 +56,13 @@ pub(super) fn list(req: &Request, env: &Env, origin: &str, provider: &str) -> Ap
         // Serve the checked-in public snapshot to older clients. A reference
         // catalog never grants access to the account inference endpoints.
         let reference: Option<&str> = include!(concat!(env!("OUT_DIR"), "/references.rs"));
-        reference.ok_or(NOT_FOUND)?.to_owned()
+        let reference = reference.ok_or(NOT_FOUND)?;
+        if let Some((rows, date)) = super::catalog_feed::legacy(env, provider, reference).await {
+            reference_date = date;
+            rows
+        } else {
+            reference.to_owned()
+        }
     };
     if !all && let Some(types) = types {
         let mut items: Vec<Value> = serde_json::from_str(&rows)?;
@@ -79,7 +86,7 @@ pub(super) fn list(req: &Request, env: &Env, origin: &str, provider: &str) -> Ap
     if provider != "kiana" {
         response
             .headers_mut()
-            .set("Last-Modified", env!("REFERENCE_DATE"))?;
+            .set("Last-Modified", &reference_date)?;
     } else if let Some(timestamp) = value(env, "MODEL_CATALOG_LAST_MODIFIED") {
         response.headers_mut().set("Last-Modified", &timestamp)?;
     }

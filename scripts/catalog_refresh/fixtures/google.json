@@ -1,0 +1,13 @@
+{
+  "models": [
+    {
+      "name": "models/lumen-test-1",
+      "displayName": "Lumen Test 1",
+      "inputTokenLimit": 262144,
+      "outputTokenLimit": 32768,
+      "supportedGenerationMethods": [
+        "generateContent"
+      ]
+    }
+  ]
+}

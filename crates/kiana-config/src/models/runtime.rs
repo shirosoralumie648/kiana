@@ -731,6 +731,39 @@ fn provider_id_trimmed(provider: &Arc<dyn Provider>) -> bool {
     !provider.id().trim().is_empty()
 }
 
+/// The private SDK endpoint may supply complete rows. Public metadata
+/// goes through the signed overlay and cannot install provider routes.
+fn installed_providers(
+    catalog_base_url: Option<&str>,
+    generated_at: Option<i64>,
+    include_hosted: bool,
+) -> Vec<Arc<dyn Provider>> {
+    let personalize: PersonalizeCatalog =
+        Arc::new(|catalog, context| Box::pin(personalize_open_router_catalog(catalog, context)));
+    // 内置 provider 的目录包装：radius 保持原样；openrouter 额外接个性化回调
+    // （`personalize_open_router_catalog`）；其余接远程目录。base URL 与内置目录的
+    // 生成时间作为包装上下文传入。
+    builtin_providers()
+        .into_iter()
+        .map(|provider| {
+            let id = provider.id().to_string();
+            if id == "radius" || catalog_base_url.is_none() {
+                return provider;
+            }
+            if id == "openrouter" {
+                return with_personalized_catalog(
+                    provider,
+                    Arc::clone(&personalize),
+                    catalog_base_url,
+                    generated_at,
+                );
+            }
+            with_remote_catalog(provider, catalog_base_url, generated_at)
+        })
+        .chain(include_hosted.then(super::hosted::provider).flatten())
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // ModelRuntime
 // ---------------------------------------------------------------------------
@@ -809,46 +842,29 @@ impl ModelRuntime {
         };
 
         let generated_at = get_builtin_model_data_generated_at();
-        let catalog_base_url = options
-            .catalog_base_url
-            .clone()
-            .or_else(kiana_core::config::get_api_base_url);
-        let personalize: PersonalizeCatalog = Arc::new(|catalog, context| {
-            Box::pin(personalize_open_router_catalog(catalog, context))
-        });
-        // 内置 provider 的目录包装：radius 保持原样；openrouter 额外接个性化回调
-        // （`personalize_open_router_catalog`）；其余接远程目录。base URL 与内置目录的
-        // 生成时间作为包装上下文传入。
-        let providers: Vec<Arc<dyn Provider>> = builtin_providers()
-            .into_iter()
-            .map(|provider| {
-                let id = provider.id().to_string();
-                if id == "radius" {
-                    return provider;
-                }
-                if id == "openrouter" {
-                    return with_personalized_catalog(
-                        provider,
-                        Arc::clone(&personalize),
-                        catalog_base_url.as_deref(),
-                        generated_at,
-                    );
-                }
-                with_remote_catalog(provider, catalog_base_url.as_deref(), generated_at)
-            })
-            .chain(
-                models_path
-                    .is_some()
-                    .then(super::hosted::provider)
-                    .flatten(),
-            )
-            .collect();
+        // Only an explicit private SDK catalog opts into the legacy protocol.
+        // The packaged origin and runtime override both require signed metadata.
+        let catalog_base_url = options.catalog_base_url.clone();
+        let public_catalog = super::public_catalog::PublicCatalog::installed(
+            path,
+            generated_at,
+            catalog_base_url.is_some(),
+        );
+        let providers = installed_providers(
+            catalog_base_url.as_deref(),
+            generated_at,
+            models_path.is_some(),
+        );
 
         let runtime = Self::new(
             credentials,
             config,
             models_path,
-            discovery::GatewayCatalogs::new(models_store, catalog_base_url.is_some()),
+            discovery::GatewayCatalogs::new(
+                models_store,
+                catalog_base_url.is_some(),
+                public_catalog,
+            ),
             providers,
             !kiana_core::config::is_offline_mode_enabled(),
             options.auth_context,
@@ -1053,6 +1069,7 @@ impl ModelRuntime {
             .get(provider_id)
             .cloned();
         let discovered = self.inner.gateway_catalogs.models(provider_id);
+        let supplement = self.inner.gateway_catalogs.supplement(provider_id);
         // `config` 的保护范围覆盖下面的 compose 调用与 composition_errors 更新；
         // 加锁顺序固定为 config → composition_errors。
         let mut config = lock(&self.inner.config);
@@ -1065,7 +1082,10 @@ impl ModelRuntime {
         config.set_composition_diagnostics(provider_id, diagnostics);
         let sanitized = sanitized.map(|provider| config.with_provider(provider_id, provider));
         let config = sanitized.as_ref().unwrap_or(&config);
-        if discovered.is_none() && config.get_provider(provider_id).is_none() && extension.is_none()
+        if discovered.is_none()
+            && supplement.is_none()
+            && config.get_provider(provider_id).is_none()
+            && extension.is_none()
         {
             lock(&self.inner.composition_errors).shift_remove(provider_id);
             return base;
@@ -1076,6 +1096,7 @@ impl ModelRuntime {
             config,
             extension.as_ref(),
             discovered,
+            supplement,
         ) {
             Ok(provider) => {
                 lock(&self.inner.composition_errors).shift_remove(provider_id);

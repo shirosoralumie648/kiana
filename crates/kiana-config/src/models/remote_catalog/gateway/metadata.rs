@@ -1,6 +1,6 @@
 //! Parse only descriptive, bounded fields. A listing must never supply URLs, headers,
 //! arbitrary request bodies, authentication or executable provider configuration.
-use kiana_ai::types::{Model, ModelInputModality, ModelThinkingLevel as Level};
+use kiana_ai::types::{Model, ModelCost, ModelInputModality, ModelThinkingLevel as Level};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,6 +22,8 @@ pub struct CatalogMetadata {
     pub image_input: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ModelCost>,
 }
 
 fn tokens(row: &Value, fields: &[&str]) -> Option<u64> {
@@ -220,6 +222,15 @@ impl CatalogMetadata {
         });
         Self {
             api: protocol(row),
+            cost: row
+                .get("cost")
+                .and_then(|c| serde_json::from_value::<ModelCost>(c.clone()).ok())
+                .filter(|c| {
+                    c.tiers.is_none()
+                        && [c.input, c.output, c.cache_read, c.cache_write]
+                            .iter()
+                            .all(|n| n.is_finite() && (0.0..=1_000_000.0).contains(n))
+                }),
             context_window: tokens(
                 row,
                 &[
@@ -259,7 +270,10 @@ impl CatalogMetadata {
         }
     }
 
-    pub(super) fn apply(&self, model: &mut Model) {
+    pub(in crate::models) fn apply(&self, model: &mut Model) {
+        if let Some(cost) = &self.cost {
+            model.cost.clone_from(cost);
+        }
         // Keep conservative operational limits for sparse listings. They are not
         // declarations and therefore never appear in CatalogMetadata.
         model.context_window = self.context_window.or(model.context_window).or(Some(8192));

@@ -105,6 +105,7 @@ export function resourceNames(name = 'kiana-account') {
     name,
     database: name,
     bucket: name === 'kiana-account' ? 'kiana-backups' : name + '-backups',
+    catalog: name === 'kiana-account' ? 'kiana-model-catalog' : name + '-model-catalog',
     config: join(root, '.wrangler-setup-' + name + '.toml'),
   };
 }

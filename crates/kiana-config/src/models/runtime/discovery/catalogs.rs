@@ -11,6 +11,7 @@ use kiana_ai::utils::abort::AbortScope;
 use serde::Serialize;
 
 use super::super::{Arc, IndexMap, ModelRuntime, Mutex, lock};
+use crate::models::public_catalog::{Overlay, PublicCatalog};
 use crate::models::remote_catalog::{
     CatalogMetadata, DiscoveryError, DiscoveryResult, ModelCatalogSource,
 };
@@ -59,6 +60,7 @@ impl Listing {
 pub(in crate::models::runtime) struct GatewayCatalogs {
     pub(in crate::models::runtime) store: Arc<dyn ModelsStore>,
     central_openrouter: bool,
+    pub(super) catalog: PublicCatalog,
     listings: Mutex<IndexMap<String, Listing>>,
     retry_at: Mutex<HashMap<String, Instant>>,
     pub(super) observations: super::observations::Observations,
@@ -69,16 +71,30 @@ pub(in crate::models::runtime) struct GatewayCatalogs {
 }
 
 impl GatewayCatalogs {
-    pub fn new(store: Arc<dyn ModelsStore>, central_openrouter: bool) -> Self {
+    pub fn new(
+        store: Arc<dyn ModelsStore>,
+        central_openrouter: bool,
+        catalog: PublicCatalog,
+    ) -> Self {
         Self {
             store,
             central_openrouter,
+            catalog,
             listings: Mutex::default(),
             retry_at: Mutex::default(),
             observations: Default::default(),
             revisions: Default::default(),
             requests: Default::default(),
         }
+    }
+
+    pub fn supplement(&self, provider_id: &str) -> Option<Overlay> {
+        if matches!(provider_id, "kiana" | "radius") {
+            return None;
+        }
+        let listings = lock(&self.listings);
+        self.catalog
+            .overlay(listings.get(provider_id).map(|l| &l.declared))
     }
 
     pub fn models(&self, provider_id: &str) -> Option<Arc<[AnyModel]>> {
@@ -240,7 +256,11 @@ impl ModelRuntime {
         provider_id: &str,
     ) -> Result<DiscoveryResult, DiscoveryError> {
         let _requests = self.inner.gateway_catalogs.requests.lock().await;
-        self.discover_locked(provider_id).await
+        let (result, ()) = tokio::join!(
+            self.discover_locked(provider_id),
+            self.refresh_public_metadata(false)
+        );
+        result
     }
 
     async fn fetch_listing(&self, provider_id: &str) -> Result<DiscoveryResult, DiscoveryError> {
@@ -377,6 +397,29 @@ impl ModelRuntime {
         }
         let state = &self.inner.gateway_catalogs;
         let _requests = state.requests.lock().await;
+        let (results, ()) = tokio::join!(
+            self.discover_accounts(providers, force),
+            self.refresh_public_metadata(force)
+        );
+        results
+    }
+
+    async fn refresh_public_metadata(&self, force: bool) {
+        if self.model_probes_online() && self.inner.gateway_catalogs.catalog.refresh(force).await {
+            // Publish the overlay even when no account catalog was due.
+            for id in self.provider_ids() {
+                self.recompose_provider(&id);
+            }
+            self.update_model_snapshot();
+        }
+    }
+
+    async fn discover_accounts(
+        &self,
+        providers: Option<&[String]>,
+        force: bool,
+    ) -> Vec<CatalogRefresh> {
+        let state = &self.inner.gateway_catalogs;
         let mut ids = providers.map_or_else(|| self.provider_ids(), <[String]>::to_vec);
         // Kiana uses its public metadata route, never an account /models
         // probe carrying provider credentials.

@@ -153,6 +153,10 @@ pub fn get_builtin_model_data_generated_at() -> Option<i64> {
     CATALOG.generated_at_ms
 }
 
+/// Digest of the public metadata projection of the packaged catalog.
+/// Older or private catalogs may lack this stamp and only accept newer versions.
+pub const BUILTIN_SNAPSHOT_HASH: &str = env!("BUILTIN_MODEL_SNAPSHOT_HASH");
+
 /// `MODELS`：chat 模型的静态表（`getBuiltinProviders()` 的键序来源）。
 ///
 /// 首次解引用触发 `CATALOG` 初始化；之后共享同一份数据。外层按 §2.3.1 排序，
@@ -336,11 +340,13 @@ mod tests {
 
     #[test]
     fn generated_at_matches_manifest() {
-        // 2026-10-26T11:07:41.777Z
-        assert_eq!(
-            get_builtin_model_data_generated_at(),
-            Some(1_793_012_861_777)
-        );
+        // Independent Date.parse result, regenerated alongside the reviewed data.
+        let order: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/core-foundation/catalog_order.json"
+        ))
+        .expect("catalog reference");
+        let timestamp = order["generatedAt"].as_i64().expect("catalog timestamp");
+        assert_eq!(get_builtin_model_data_generated_at(), Some(timestamp));
     }
 
     #[test]

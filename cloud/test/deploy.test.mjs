@@ -23,6 +23,7 @@ function emptyAccount() {
     bindings = new Map();
   let subdomain,
     bucket,
+    catalog,
     config,
     applied = [];
   const api = async (path, { data } = {}) => {
@@ -41,6 +42,7 @@ function emptyAccount() {
     if (path === '/workers/scripts/kiana-account/secrets')
       return [...bindings.values()].filter((v) => v.type === 'secret_text');
     if (path === '/r2/buckets/kiana-backups') return bucket;
+    if (path === '/r2/buckets/kiana-model-catalog') return catalog;
     assert.fail(path);
   };
   const wrangler = (args) => {
@@ -48,10 +50,17 @@ function emptyAccount() {
     if (args[0] === 'deploy') {
       assert.deepEqual(args, ['deploy', '--dry-run']);
     } else if (args[0] === 'r2') {
-      assert.deepEqual(args.slice(0, 4), ['r2', 'bucket', 'create', 'kiana-backups']);
-      assert.ok(!bucket);
-      actions.push('bucket');
-      bucket = { name: args[3] };
+      assert.deepEqual(args.slice(0, 3), ['r2', 'bucket', 'create']);
+      if (args[3] === 'kiana-model-catalog') {
+        assert.ok(!catalog);
+        actions.push('catalog');
+        catalog = { name: args[3] };
+      } else {
+        assert.equal(args[3], 'kiana-backups');
+        assert.ok(!bucket);
+        actions.push('bucket');
+        bucket = { name: args[3] };
+      }
     } else if (args[1] === 'list') return dbs;
     else if (args[1] === 'create') {
       assert.equal(dbs.length, 0);
@@ -92,6 +101,8 @@ function emptyAccount() {
       }
       bindings.set('DB', { name: 'DB', id: uuid });
       bindings.set('BACKUPS', { name: 'BACKUPS', bucket_name: bucket.name });
+      assert.match(config, /binding = "CATALOG"\nbucket_name = "kiana-model-catalog"/);
+      bindings.set('CATALOG', { name: 'CATALOG', bucket_name: catalog.name });
     },
     inspect: async (target) => {
       assert.equal(target.origin, origin);
@@ -104,7 +115,7 @@ function emptyAccount() {
 test('empty account, second setup and recovery only provision absent objects and secrets', async () => {
   const { opts, actions, logs, bindings, changes } = emptyAccount();
   assert.equal(await setup({ yes: true }, opts), origin);
-  assert.deepEqual(actions, ['register', 'database', 'bucket', ...migrations, 'publish']);
+  assert.deepEqual(actions, ['register', 'database', 'bucket', 'catalog', ...migrations, 'publish']);
   assert.deepEqual(changes[0], ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'PM_VAPID_JWK']);
   actions.length = 0;
   await setup({ yes: true }, { ...opts, env: {} });
@@ -115,6 +126,19 @@ test('empty account, second setup and recovery only provision absent objects and
   assert.deepEqual(actions, ['publish']);
   assert.doesNotMatch(logs.join('\n'), /dummy|privateKey/);
   assert.ok(logs.some((s) => s.endsWith('/api/auth/github/callback')));
+});
+
+test('adds a missing catalog binding once and refuses to repurpose backups', async () => {
+  const { opts, actions, bindings } = emptyAccount();
+  await setup({ yes: true }, opts);
+  actions.length = 0;
+  bindings.delete('CATALOG');
+  await setup({ yes: true }, opts);
+  assert.deepEqual(actions, ['publish']);
+  actions.length = 0;
+  bindings.get('CATALOG').bucket_name = 'kiana-backups';
+  await assert.rejects(setup({ yes: true }, opts), /绑定不匹配/);
+  assert.deepEqual(actions, []);
 });
 
 test('cancellation, missing input and conflicting Worker ownership make no remote writes', async () => {

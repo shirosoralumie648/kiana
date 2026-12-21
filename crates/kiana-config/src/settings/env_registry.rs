@@ -174,6 +174,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_BUILD_SHA", EnvClass::Internal),
     fallback("KIANA_BWRAP", None),
     fallback("KIANA_CACHE_RETENTION", None).with_default("short"),
+    EnvVarSpec::new("KIANA_CATALOG_PUBLIC_KEY", EnvClass::Internal),
     EnvVarSpec::new("KIANA_CLARIFICATION_POLICY", EnvClass::B).with_default("default"),
     fallback("KIANA_CLEAR_ON_SHRINK", Some("terminal.clearOnShrink")),
     EnvVarSpec::new("KIANA_CLIPBOARD", EnvClass::Internal).without_wiring(),

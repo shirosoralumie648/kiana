@@ -12,6 +12,8 @@ use kiana_session::{AgentSession, readonly_commands};
 use std::fmt::Write;
 use tokio::task::JoinHandle;
 
+mod provenance;
+
 #[derive(Default)]
 pub(crate) struct Refresh {
     pending: Option<JoinHandle<Result<Vec<CatalogRefresh>, String>>>,
@@ -195,6 +197,7 @@ fn origin(source: FieldSource) -> &'static str {
     match source {
         FieldSource::Configured => "手动",
         FieldSource::Gateway => "远端声明",
+        FieldSource::Cloud => "云端目录",
         FieldSource::Local => "本地参考",
         FieldSource::Unknown => "未知",
     }
@@ -328,7 +331,7 @@ pub(crate) fn details(session: &AgentSession, id: &str) -> Result<String, String
         capability(profile.tools, fields.tools),
         capability(model.reasoning, fields.reasoning)
     );
-    if kiana_config::cloud::is_hosted_model(&model) {
+    if kiana_config::cloud::is_hosted_model(&model) || fields.cost != FieldSource::Unknown {
         let cost = &model.cost;
         let _ = write!(
             text,
@@ -376,6 +379,7 @@ pub(crate) fn details(session: &AgentSession, id: &str) -> Result<String, String
             text.push_str("\n本地参考值来自内置资料或保守预算，服务端未声明该上限。");
         }
     }
+    provenance::append(&mut text, &profile);
     if let Some(data) = profile.observed {
         let _ = write!(
             text,

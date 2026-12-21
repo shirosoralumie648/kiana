@@ -151,13 +151,15 @@ export async function doctor(values) {
       bucket: 'kiana-backups',
     });
   }
-  const { name, bucket } = resourceNames(values.name);
+  const { name, bucket, catalog } = resourceNames(values.name);
   const { wrangler: run, api } = account();
   const origin = originFor(name, (await api('/workers/subdomain')).subdomain);
   const bindings = await settings(api, name);
   if (!bindings) throw new SetupError('未找到已部署的 Worker，请先运行 npm run deploy:setup。');
   if (bindings.get('PUBLIC_ORIGIN')?.text !== origin || bindings.get('BACKUPS')?.bucket_name !== bucket)
     throw new SetupError('PUBLIC_ORIGIN 或 BACKUPS 与部署目标不符，请核对 Worker 名称。');
+  if (bindings.get('CATALOG')?.bucket_name !== catalog || catalog === bucket)
+    throw new SetupError('模型目录需要独立的 CATALOG 绑定，请重新运行 npm run deploy:setup。');
   // Query the live binding, even on a new workstation without the local
   // setup file or where its placeholder database is still present.
   const database = bindings.get('DB')?.id;

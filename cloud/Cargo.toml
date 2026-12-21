@@ -21,6 +21,7 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 base64 = "=0.22.1"
 sha2 = "=0.11.1"
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 uuid = { version = "=1.29.0", features = ["v4", "js"] }
 getrandom = { version = "=0.4.3", features = ["wasm_js"] }
 url = "=2.5.9"

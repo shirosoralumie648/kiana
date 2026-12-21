@@ -514,7 +514,14 @@ fn catalog_models(
             {
                 return None;
             }
-            let metadata = CatalogMetadata::parse(row);
+            let mut metadata = CatalogMetadata::parse(row);
+            if target.provider == "openrouter"
+                && let Some(price) = row.get("pricing").filter(|p| p.is_object())
+            {
+                metadata.cost = Some(kiana_ai::providers::openrouter_api::open_router_cost(Some(
+                    price,
+                )));
+            }
             let model = model_from_row(row, id, target, seed.get(id).copied(), auth, &metadata);
             declared.insert(id.to_owned(), metadata);
             Some(model)
@@ -561,11 +568,6 @@ fn model_from_row(
         .unwrap_or(id)
         .to_owned();
     metadata.apply(&mut model);
-    if target.provider == "openrouter"
-        && let Some(pricing) = row.get("pricing").filter(|v| v.is_object())
-    {
-        model.cost = kiana_ai::providers::openrouter_api::open_router_cost(Some(pricing));
-    }
     match seed.map(AnyModel::model_type) {
         Some(ModelType::Image) => AnyModel::Image(model),
         Some(ModelType::Classifier) => AnyModel::Classifier(model),

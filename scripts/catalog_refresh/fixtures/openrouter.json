@@ -1,0 +1,32 @@
+{
+  "data": [
+    {
+      "id": "anthropic/lumen-test-1",
+      "name": "Lumen Test 1",
+      "context_length": 65536,
+      "architecture": {
+        "input_modalities": [
+          "text"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "prompt": "0.000003",
+        "completion": "0.000009"
+      },
+      "top_provider": {
+        "max_completion_tokens": 4096
+      },
+      "supported_parameters": [
+        "tools",
+        "reasoning"
+      ],
+      "base_url": "https://routing.example.invalid/v1",
+      "headers": {
+        "X-Fixture-Ignore": "not-a-credential"
+      }
+    }
+  ]
+}

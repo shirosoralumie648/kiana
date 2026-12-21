@@ -1,0 +1,55 @@
+name: Review model catalog updates
+on:
+  schedule:
+    - cron: "19 6 * * 2"
+  workflow_dispatch:
+permissions: {}
+concurrency: model-catalog-update
+jobs:
+  refresh:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BASE: ${{ github.event.repository.default_branch }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Avoid duplicating a review already in progress
+        id: pending
+        run: |
+          count=$(gh pr list --base "$BASE" --state open --limit 100 \
+            --json headRefName --jq '[.[] | select(.headRefName | startswith("catalog/weekly-"))] | length')
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+      - name: Collect public metadata and optional official model lists
+        if: steps.pending.outputs.count == '0'
+        env:
+          GH_TOKEN: ""
+          CATALOG_SOURCE_GOOGLE_KEY: ${{ secrets.CATALOG_SOURCE_GOOGLE_KEY }}
+          CATALOG_SOURCE_ANTHROPIC_KEY: ${{ secrets.CATALOG_SOURCE_ANTHROPIC_KEY }}
+          CATALOG_SOURCE_OPENAI_KEY: ${{ secrets.CATALOG_SOURCE_OPENAI_KEY }}
+        run: python3 -B scripts/catalog_refresh/tool.py update
+      - name: Propose changed fields for human review
+        if: steps.pending.outputs.count == '0'
+        run: |
+          set -euo pipefail
+          node scripts/catalog_refresh/reference.mjs --write
+          git add -- crates/kiana-ai/data crates/kiana-ai/tests/fixtures/core-foundation/{catalog_order,model_samples}.json
+          if test -f crates/kiana-ai/catalog-sources.json; then git add -- crates/kiana-ai/catalog-sources.json; fi
+          if git diff --cached --quiet; then exit 0; fi
+          python3 -B scripts/catalog_refresh/test_catalog.py
+          cargo test --locked -p kiana-ai --test catalog --test build_script
+          branch="catalog/weekly-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git switch -c "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Refresh reviewed model metadata candidates"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base "$BASE" --head "$branch" --title "Review weekly model metadata" \
+            --body "Review provider additions, prices, token limits and catalog-sources.json. No catalog has been published."

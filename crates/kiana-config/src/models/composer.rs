@@ -1989,6 +1989,7 @@ pub struct ComposedProvider {
     auth: ProviderAuth,
     base: Option<Arc<dyn Provider>>,
     discovered: Option<Arc<[AnyModel]>>,
+    supplement: Option<super::public_catalog::Overlay>,
     config: Option<Arc<ModelsJsonProvider>>,
     extension: Option<Arc<ProviderConfigInput>>,
     extension_oauth_credential: Arc<Mutex<Option<OAuthCredential>>>,
@@ -2043,16 +2044,16 @@ impl ComposedProvider {
         // 阶段 1-3：base（含非 chat）→ models.json → 扩展（扩展给 models 时是权威列表）。
         let config = self.config.as_deref();
         let extension = self.current_extension();
-        let mut models = apply_extension(
+        let mut selected = apply_discovered_models_json(
             &self.provider_id,
-            &apply_discovered_models_json(
-                &self.provider_id,
-                &self.base_models(),
-                self.discovered.as_deref(),
-                config,
-            )?,
-            extension.as_ref(),
+            &self.base_models(),
+            self.discovered.as_deref(),
+            config,
         )?;
+        if let Some(overlay) = &self.supplement {
+            overlay.apply(&mut selected, config);
+        }
+        let mut models = apply_extension(&self.provider_id, &selected, extension.as_ref())?;
 
         // 阶段 4：OAuth modifyModels。只有「槽位里有凭证」且「原始扩展配置（不是刷新后的
         // 克隆）声明了 modifyModels」时才执行。凭证与扩展列表各自加锁/取快照，不是原子读取。
@@ -2630,7 +2631,7 @@ pub fn compose_model_provider(
     model_config: &ModelConfig,
     extension: Option<&ProviderConfigInput>,
 ) -> Result<Arc<dyn Provider>, AiError> {
-    compose_model_provider_with_discovered(provider_id, base, model_config, extension, None)
+    compose_model_provider_with_discovered(provider_id, base, model_config, extension, None, None)
 }
 
 #[allow(clippy::result_large_err)]
@@ -2640,11 +2641,13 @@ pub(super) fn compose_model_provider_with_discovered(
     model_config: &ModelConfig,
     extension: Option<&ProviderConfigInput>,
     discovered: Option<Arc<[AnyModel]>>,
+    supplement: Option<super::public_catalog::Overlay>,
 ) -> Result<Arc<dyn Provider>, AiError> {
     // 短路：没有覆盖层时原样返回同一个 `Arc`（调用方可用 `Arc::ptr_eq` 判断未包装）。
     // 这时不做任何校验，也不检查 base 的认证配置。
     let config = model_config.get_provider(provider_id);
     if discovered.is_none()
+        && supplement.is_none()
         && config.is_none()
         && extension.is_none()
         && let Some(base) = &base
@@ -2660,6 +2663,7 @@ pub(super) fn compose_model_provider_with_discovered(
         auth: ProviderAuth::default(),
         base: base.clone(),
         discovered,
+        supplement,
         config: config.clone(),
         extension: extension.map(|extension| Arc::new(extension.clone())),
         extension_oauth_credential: Arc::new(Mutex::new(None)),

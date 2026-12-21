@@ -111,6 +111,10 @@ pub fn json(body: Value) -> Api {
 }
 
 pub fn finish(result: Api) -> worker::Result<Response> {
+    finish_response(result, false)
+}
+
+pub(super) fn finish_response(result: Api, public_catalog: bool) -> worker::Result<Response> {
     let mut response = match result {
         Ok(r) => r,
         Err(Fault(429,"kiana_daily_limit"))=>{
@@ -129,8 +133,13 @@ pub fn finish(result: Api) -> worker::Result<Response> {
         }
     };
     if response.status_code() != 101 {
+        // Only the public feed can choose a cache policy. Never forward
+        // upstream cache directives on private or account-bound responses.
+        let cacheable = public_catalog && matches!(response.status_code(), 200 | 304);
         let headers = response.headers_mut();
-        headers.set("Cache-Control", "no-store")?;
+        if !cacheable {
+            headers.set("Cache-Control", "no-store")?;
+        }
         headers.set("Referrer-Policy", "no-referrer")?;
         headers.set("X-Content-Type-Options", "nosniff")?;
         headers.set("X-Frame-Options", "DENY")?;

@@ -51,7 +51,7 @@ const yes = (answer) => /^(y|yes|是)$/i.test(answer);
 const getText = (bindings, name) => bindings?.get(name)?.text;
 const findDb = (run, name) => run(['d1', 'list', '--json']).find((db) => db.name === name)?.uuid;
 
-function render({ name, database, bucket }, uuid, origin, subject) {
+function render({ name, database, bucket, catalog }, uuid, origin, subject) {
   if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(uuid ?? '')) {
     throw new SetupError('D1 没有返回有效的数据库 ID。');
   }
@@ -62,6 +62,7 @@ function render({ name, database, bucket }, uuid, origin, subject) {
     .replace(/^database_name = "kiana-account"/m, 'database_name = ' + JSON.stringify(database))
     .replace('00000000-0000-4000-8000-000000000001', uuid)
     .replace('bucket_name = "kiana-backups"', 'bucket_name = ' + JSON.stringify(bucket))
+    .replace('bucket_name = "kiana-model-catalog"', 'bucket_name = ' + JSON.stringify(catalog))
     .replace(/\[build\][^\[]+/, '');
   return (
     config +
@@ -146,7 +147,7 @@ export async function setup(
   } = {},
 ) {
   const target = resourceNames(options.name);
-  const { name, database, bucket, config } = target;
+  const { name, database, bucket, catalog, config } = target;
   const { api, wrangler: run, id } = cloud;
   const registered = await api('/workers/subdomain', { missing: [10007] });
   const subdomain =
@@ -158,12 +159,14 @@ export async function setup(
   const current = await settings(api, name);
   let db = findDb(run, database);
   const storage = await api('/r2/buckets/' + bucket, { missing: [10006] });
+  const metadata = await api('/r2/buckets/' + catalog, { missing: [10006] });
   if (
     current &&
     (getText(current, 'PUBLIC_ORIGIN') !== origin ||
       !db ||
       current.get('DB')?.id !== db ||
-      current.get('BACKUPS')?.bucket_name !== bucket)
+      current.get('BACKUPS')?.bucket_name !== bucket ||
+      (current.has('CATALOG') && current.get('CATALOG')?.bucket_name !== catalog))
   ) {
     throw new SetupError('同名 Worker 的服务地址或数据绑定不匹配，已停止。请用 --name 选择独立服务。');
   }
@@ -178,6 +181,7 @@ export async function setup(
       bucket +
       '。',
   );
+  log((metadata ? '复用' : '创建') + '独立的模型目录 R2 ' + catalog + '。');
   log('GitHub OAuth App 回调地址请填 ' + origin + '/api/auth/github/callback');
   if (
     !options.yes &&
@@ -197,6 +201,7 @@ export async function setup(
     db = findDb(run, database);
   }
   if (!storage) run(['r2', 'bucket', 'create', bucket, '--no-update-config']);
+  if (!metadata) run(['r2', 'bucket', 'create', catalog, '--no-update-config']);
   const text = render(target, db, origin, subject);
   const revision = digest(text);
   write(config, text + 'KIANA_DEPLOY_REV = ' + JSON.stringify(revision) + '\n');
@@ -207,6 +212,7 @@ export async function setup(
   if (missing.length) throw new SetupError('部署前检查发现缺少 D1 迁移 ' + missing.join('、'));
   const deploy =
     options.force ||
+    !current?.has('CATALOG') ||
     getText(current, 'KIANA_DEPLOY_REV') !== revision ||
     subject !== getText(current, 'PM_VAPID_SUBJECT') ||
     Object.keys(secrets).length > 0;

@@ -1,0 +1,37 @@
+name: Publish reviewed model catalog
+on:
+  push:
+    paths:
+      - "crates/kiana-ai/data/**"
+      - "crates/kiana-ai/catalog-sources.json"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: model-catalog-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: model-catalog
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/catalog_refresh/test_catalog.py
+      - run: python3 -B scripts/catalog_refresh/tool.py verify
+      - run: node scripts/catalog_refresh/reference.mjs
+      - run: cargo test --locked -p kiana-ai --test catalog --test build_script
+      - name: Upload immutable objects and conditionally replace the signed manifest
+        env:
+          CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
+          CATALOG_PUBLIC_KEY: ${{ vars.KIANA_CATALOG_PUBLIC_KEY }}
+          CATALOG_R2_ACCOUNT: ${{ vars.CATALOG_R2_ACCOUNT }}
+          CATALOG_R2_BUCKET: ${{ vars.CATALOG_R2_BUCKET || 'kiana-model-catalog' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CATALOG_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CATALOG_R2_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: python3 -B scripts/catalog_refresh/tool.py publish

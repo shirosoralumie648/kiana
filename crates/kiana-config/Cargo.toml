@@ -46,6 +46,8 @@ dirs = { workspace = true }
 futures = { workspace = true }
 # 分层配置的 canonical JSON SHA256（layers.rs；与 codex `version_for_toml` 同一做法）。
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
 
 tempfile = { workspace = true }
 

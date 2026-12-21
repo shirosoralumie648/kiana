@@ -1,0 +1,28 @@
+{
+  "anthropic": {
+    "models": {
+      "lumen-test-1": {
+        "id": "lumen-test-1",
+        "name": "Lumen Test 1",
+        "reasoning": true,
+        "tool_call": true,
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 131072,
+          "output": 8192
+        },
+        "cost": {
+          "input": 2.0,
+          "output": 8.0
+        }
+      }
+    }
+  }
+}

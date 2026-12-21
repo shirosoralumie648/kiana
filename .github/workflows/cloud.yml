@@ -35,6 +35,10 @@ jobs:
             . -> target
             cloud -> target
           shared-key: account-mesh
+      - name: Check signed catalog packaging and rollback behavior
+        run: |
+          node scripts/catalog_refresh/reference.mjs
+          python3 -B scripts/catalog_refresh/test_catalog.py
       - name: Install the sandbox used by the execution-only PM fixture
         run: |
           if ! command -v bwrap >/dev/null; then
@@ -54,9 +58,17 @@ jobs:
           npm run build
           npx --no-install playwright install --with-deps chromium
           KIANA_PLAYWRIGHT=playwright KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana" npm test
-      - name: Test login with only a build-time service origin
-        env:
-          KIANA_DEFAULT_CLOUD_ORIGIN: http://127.0.0.1:18673
+      - name: Test login and signed catalog with a packaged origin
         run: |
+          set -euo pipefail
+          # The binary and both fixtures must use this same loopback address.
+          origin=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print("http://127.0.0.1:%d" % s.getsockname()[1])')
+          export KIANA_DEFAULT_CLOUD_ORIGIN="$origin"
+          export KIANA_CATALOG_TEST_PEM="$(mktemp "$RUNNER_TEMP/kiana-catalog.XXXXXXXX")"
+          trap 'rm -f -- "$KIANA_CATALOG_TEST_PEM"' EXIT
+          openssl genpkey -algorithm Ed25519 -out "$KIANA_CATALOG_TEST_PEM"
+          pub=$(openssl pkey -in "$KIANA_CATALOG_TEST_PEM" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          test "$(printf %s "$pub" | wc -c)" = 64
+          export KIANA_CATALOG_PUBLIC_KEY="$pub"
           cargo build --locked -p kiana-coding-agent --bin kiana
           KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana" node --test cloud/test/compiled_origin.mjs

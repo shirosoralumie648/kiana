@@ -1,0 +1,10 @@
+{
+  "data": [
+    {
+      "id": "lumen-test-1",
+      "display_name": "Lumen Test 1",
+      "max_input_tokens": 200000,
+      "max_tokens": 16384
+    }
+  ]
+}

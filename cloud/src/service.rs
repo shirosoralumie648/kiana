@@ -2,6 +2,7 @@
 //! Object. Browser sessions cannot open a raw executor socket.
 mod auth;
 mod backups;
+mod catalog_feed;
 mod db;
 mod devices;
 mod gateway;
@@ -17,7 +18,10 @@ use worker::{Context, Env, Method, Request, Response, event};
 
 #[event(fetch)]
 pub async fn fetch(mut request: Request, env: Env, ctx: Context) -> worker::Result<Response> {
-    finish(router(&mut request, &env, &ctx).await)
+    let public_catalog =
+        request.method() == Method::Get && request.path().starts_with(catalog_feed::PREFIX);
+    let result = router(&mut request, &env, &ctx).await;
+    http::finish_response(result, public_catalog)
 }
 
 fn shared(text: &str, mime: &str) -> Api {
@@ -63,9 +67,14 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
         _ => {}
     }
     if method == Method::Get
+        && let Some(name) = path.strip_prefix(catalog_feed::PREFIX)
+    {
+        return catalog_feed::serve(req, env, name).await;
+    }
+    if method == Method::Get
         && let Some(provider) = path.strip_prefix("/api/models/providers/")
     {
-        return gateway::list(req, env, &origin, provider);
+        return gateway::list(req, env, &origin, provider).await;
     }
     let url = req.url()?;
     let inference = if method == Method::Post {

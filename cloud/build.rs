@@ -21,8 +21,13 @@ fn main() {
     let manifest: Value =
         serde_json::from_slice(&fs::read(dir.join(".manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["schemaVersion"], 6);
-    let stamp = DateTime::parse_from_rfc3339(manifest["generatedAt"].as_str().unwrap())
-        .unwrap()
+    let generated =
+        DateTime::parse_from_rfc3339(manifest["generatedAt"].as_str().unwrap()).unwrap();
+    println!(
+        "cargo:rustc-env=REFERENCE_MS={}",
+        generated.timestamp_millis()
+    );
+    let stamp = generated
         .with_timezone(&Utc)
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string();

@@ -39,6 +39,21 @@ KIANA_DEFAULT_CLOUD_ORIGIN=https://kiana.example.org cargo build --locked --rele
 
 运行时设置的 `KIANA_API_BASE_URL` 优先，旧编译变量 `KIANA_CLOUD_ORIGIN` 继续兼容。未配置时没有公共服务兜底。账号地址只接受 HTTPS 源或本机回环 HTTP 源，不能包含凭据、路径、查询或片段。设备凭据仍绑定到签发地址。
 
+### 发布模型目录
+
+首次部署或升级用 `npm run deploy:setup`，再运行 `npm run doctor`。新绑定 `CATALOG` 使用独立 R2 桶 `kiana-model-catalog`，自定义服务使用 `<name>-model-catalog`。`BACKUPS` 始终单独保存加密备份。`MODEL_CATALOG` 继续控制管理员允许调用的托管模型。更新公共资料不会增加托管额度或开放新模型。
+
+1. 在受控的管理环境生成一对 Ed25519 密钥。私钥使用无口令 PEM，仅交给有审批保护的 GitHub Environment `model-catalog`，Secret 名为 `CATALOG_SIGNING_KEY`。不要将私钥放入仓库、客户端配置或 Worker。
+2. 在同一环境中存放只可操作该目录桶的 `CATALOG_R2_ACCESS_KEY_ID` 与 `CATALOG_R2_SECRET_ACCESS_KEY`。设置变量 `CATALOG_R2_ACCOUNT`，自定义桶还需 `CATALOG_R2_BUCKET`。发布使用 [R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/) 和 AWS CLI。
+3. 在仓库设置公开变量 `KIANA_DEFAULT_CLOUD_ORIGIN` 和 `KIANA_CATALOG_PUBLIC_KEY`。后者是原始的 32 字节公钥，编码为 64 位小写十六进制，不能填 PEM。工具会检查签名密钥是否匹配。客户端只使用编译期公钥，切换地址不会降低验证要求。
+4. 在默认分支手动触发一次 `Publish reviewed model catalog`，确认 `/api/models/catalog/manifest.json` 可读取，再编译带上述变量的客户端。之后合入目录更新会自动发布，详见[每周更新与验签](../docs/wiki/reference/model-catalog-data.md)。换签名前要先安排旧版本的兼容和客户端升级，旧客户端会拒绝陌生公钥的签名。
+
+从已有 PEM 导出公钥的命令如下。命令只输出公钥。
+
+```sh
+openssl pkey -in /secure/path/catalog.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'
+```
+
 ## 本地开发
 
 安装仓库指定的 Rust 工具链、Node.js 24 或更高版本，以及构建工具所需的系统开发包。Linux 可使用 libssl-dev 和 pkg-config。以下命令在本目录运行。

@@ -96,6 +96,13 @@ jobs:
         env:
           GATE: ${{ needs.prepare.outputs.gate }}
         run: python3 -B scripts/release_ci.py evidence "$RUNNER_TEMP/release-gate-evidence" "$GATE"
+      - name: Verify the reviewed built-in catalog and any pinned public feed
+        env:
+          CATALOG_PUBLIC_KEY: ${{ vars.KIANA_CATALOG_PUBLIC_KEY }}
+          CATALOG_ORIGIN: ${{ vars.KIANA_DEFAULT_CLOUD_ORIGIN }}
+        run: |
+          node scripts/catalog_refresh/reference.mjs
+          python3 -B scripts/catalog_refresh/tool.py release
       - name: Exercise release, installer and CI contracts
         run: |
           python3 -B -m unittest discover -s scripts -p 'test_release*.py' -v
@@ -173,6 +180,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_STRIP: "symbols"
       KIANA_RELEASE_UPDATE_KEYS: ${{ needs.prepare.outputs.update_keys }}
+      KIANA_CATALOG_PUBLIC_KEY: ${{ vars.KIANA_CATALOG_PUBLIC_KEY }}
       KIANA_DEFAULT_CLOUD_ORIGIN: ${{ vars.KIANA_DEFAULT_CLOUD_ORIGIN }}
     steps:
       - name: Preserve source bytes and long paths in both Windows checkouts

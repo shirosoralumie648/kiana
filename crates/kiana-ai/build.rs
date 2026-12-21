@@ -76,6 +76,13 @@ fn main() {
     let manifest: Value = serde_json::from_slice(&manifest_bytes)
         .unwrap_or_else(|error| panic!("{} is not valid JSON: {error}", manifest_path.display()));
 
+    // An independently signed mirror may prove it carries this exact release.
+    let pin = manifest
+        .get("snapshotHash")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(pin.is_empty() || (pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())));
+    println!("cargo:rustc-env=BUILTIN_MODEL_SNAPSHOT_HASH={pin}");
     let schema_version = manifest.get("schemaVersion").and_then(Value::as_i64);
     if schema_version != Some(MODEL_DATA_SCHEMA_VERSION) {
         panic!(

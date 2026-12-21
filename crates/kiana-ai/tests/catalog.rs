@@ -1,6 +1,6 @@
 //! 生成模型目录的黄金测试（`docs/wiki/reference/spec/ai-core.md` §7.3「生成数据：校验 sha256 与结构」）。
 //!
-//! 两个 fixture 都由 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）生成：
+//! 两个 fixture 初始由 TS 参考实现生成，`scripts/catalog_refresh/reference.mjs` 沿用 JS 枚举与序列化语义随目录更新：
 //!
 //! - `fixtures/core-foundation/catalog_order.json`：`getBuiltinProviders()` 的顺序，以及每个
 //!   provider 的 `MODELS` / `IMAGE_MODELS` / `CLASSIFIER_MODELS` 键序（`Object.keys`）；

@@ -2,12 +2,18 @@
 // process; both login paths must use the compiled-in loopback origin.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { join } from 'node:path';
+import { publishCatalog, put } from './catalog_feed.mjs';
 import { startCloud } from './fixture.mjs';
 import { terminal } from './terminal.mjs';
 
 test(
   'an installer with a packaged account origin can log in without shell configuration',
-  { timeout: 130000 },
+  { timeout: 300000 },
   async (t) => {
     const expected = process.env.KIANA_DEFAULT_CLOUD_ORIGIN;
     assert.match(expected, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -24,3 +30,31 @@ test(
     }
   },
 );
+
+test('packaged catalog origin and public key enrich an ID-only upstream in the CLI and TUI',
+  { timeout: 1200000 }, async (t) => {
+    const expected = process.env.KIANA_DEFAULT_CLOUD_ORIGIN;
+    assert.match(expected, /^http:\/\/127\.0\.0\.1:\d+$/);
+    const cloud = await startCloud(t, {}, Number(new URL(expected).port));
+    assert.equal(cloud.origin, expected);
+    const key = readFileSync(process.env.KIANA_CATALOG_TEST_PEM);
+    // Each invocation gets a fresh account and provider profile. Only the
+    // verified public cache survives, with its local refresh interval elapsed.
+    const cache = join(cloud.state, 'verified-models');
+    const check = (stage) => promisify(execFile)(
+      'python3', ['-B', 'cloud/test/compiled_catalog.py', stage, cache],
+      {
+        cwd: fileURLToPath(new URL('../../', import.meta.url)), timeout: 90000,
+        env: { PATH: process.env.PATH, PYTHONPATH: 'scripts', KIANA_TEST_BIN: process.env.KIANA_TEST_BIN },
+      },
+    );
+    const version = Date.now() + 1000;
+    await publishCatalog(cloud, key, version, 200000);
+    await check('fresh');
+    const update = await publishCatalog(cloud, key, version + 1000, 240000);
+    await check('updated');
+    const tampered = JSON.parse(update.manifest);
+    tampered.signature = '00'.repeat(64);
+    await put(cloud, 'manifest.json', JSON.stringify(tampered));
+    await check('invalid-signature');
+  });
