@@ -103,7 +103,7 @@ test('the Work ticket card renders the supplied projection and keeps decisions',
     decisions: ['确认'],
   });
   const values = result.children.map((child) => child.value);
-  assert.ok(values.includes('派工项目：项目 · 路由：本地'));
-  assert.ok(values.includes('验收：未通过 · 待复核'));
+  assert.ok(values.includes('派工项目：项目\n路由：本地'));
+  assert.ok(values.includes('验收：未通过\n待复核'));
   assert.equal(result.children.at(-1).children[0].value, '确认');
 });

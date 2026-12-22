@@ -53,6 +53,12 @@
 //!   `kiana-session` 等直接依赖，而本 crate 是扩展公开 API 的唯一权威定义位置（crate 根
 //!   文档）；改动签名会同时波及 Rust 实现与 JS 桥。
 
+mod planning_dialog;
+pub use planning_dialog::{
+    AskUserPromptAnswer, AskUserPromptOption, AskUserPromptQuestion, AskUserRequest,
+    PlanReviewResponse,
+};
+
 #[cfg(feature = "tui")]
 use std::any::Any;
 use std::sync::Arc;
@@ -71,7 +77,6 @@ use kiana_tui::editor_component::EditorComponent;
 use kiana_tui::theme::theme::Theme;
 #[cfg(feature = "tui")]
 use kiana_tui::tui::{Component, OverlayHandle, OverlayOptions};
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::LocalBoxFuture;
@@ -97,41 +102,6 @@ pub struct ExtensionUIDialogOptions {
     pub signal: Option<CancellationToken>,
     /// 超时（毫秒）。
     pub timeout: Option<f64>,
-}
-
-/// 一组按展示顺序提问的问题。
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AskUserRequest {
-    pub questions: Vec<AskUserPromptQuestion>,
-}
-
-/// 带标题芯片的单选或多选问题。UI 会为每题追加 Other。
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AskUserPromptQuestion {
-    pub question: String,
-    pub header: String,
-    pub options: Vec<AskUserPromptOption>,
-    #[serde(default)]
-    pub multi_select: bool,
-}
-
-/// 一个普通选项及其可选的说明。
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AskUserPromptOption {
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-
-/// 一道题的答案。Other 文本单独返回，选中下标只指向请求里的普通选项。
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AskUserPromptAnswer {
-    pub selected_indices: Vec<usize>,
-    pub other: Option<String>,
 }
 
 /// 无交互式 UI 时的失败文案。
@@ -656,6 +626,24 @@ pub trait ExtensionUiContext: Send + Sync {
             Some(delegate) => delegate.plan_approval(request, opts),
             None => Box::pin(async { Err(PLAN_APPROVAL_REQUIRES_UI.into()) }),
         }
+    }
+
+    /// Interactive plan review with text feedback. Existing clients may submit a choice alone.
+    fn review_plan(
+        &self,
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanReviewResponse, String>> {
+        if let Some(delegate) = self.dialog_delegate() {
+            return delegate.review_plan(request, opts);
+        }
+        Box::pin(async move {
+            let choice = self.plan_approval(request, opts).await?;
+            Ok(PlanReviewResponse {
+                choice,
+                feedback: None,
+            })
+        })
     }
 
     /// 等待用户依次回答所有问题。取消或超时返回 [`ASK_USER_DECLINED`]。

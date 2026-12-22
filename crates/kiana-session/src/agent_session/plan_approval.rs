@@ -1,14 +1,11 @@
 //! Durable approval facts and the session-side plan exit transition.
 
 use std::sync::Weak;
-use std::time::Duration;
 
 use indexmap::IndexMap;
 use kiana_agent_core::types::AgentToolError;
 use kiana_config::settings::PlanMode;
-use kiana_ext_api::ui::{
-    ExtensionUIDialogOptions, PLAN_APPROVAL_REQUIRES_UI, PlanApprovalChoice, PlanApprovalRequest,
-};
+use kiana_ext_api::ui::{PLAN_APPROVAL_REQUIRES_UI, PlanApprovalChoice};
 use kiana_policy::PermissionMode;
 use kiana_session_core::session_manager::{SessionEntry, SessionManagerError};
 use serde::Deserialize;
@@ -22,6 +19,9 @@ use super::super::{
     lock, now_ms,
 };
 use super::{plan_file, tool_error};
+
+#[path = "plan_approval/dialog.rs"]
+mod dialog;
 
 const REQUESTED: &str = "kiana.plan.approval.requested";
 const RESOLVED: &str = "kiana.plan.approval.resolved";
@@ -282,35 +282,27 @@ impl Core {
         let (session_id, fact) = self.request_plan_approval(&current, ttl)?;
         let remaining_ms = fact.expires_at_ms.saturating_sub(now_ms()).max(0);
         let mut ui_error = None;
+        let mut feedback = None;
         let mut choice = match fact.status_at(now_ms()).decision() {
             Some(decision) => decision,
             None if signal.is_cancelled() || remaining_ms == 0 => PlanApprovalChoice::KeepPlanning,
             None => match ui {
                 None => PlanApprovalChoice::AcceptManual,
                 Some(ui) => {
-                    let request = PlanApprovalRequest {
-                        strict: mode == PlanMode::Strict,
-                        default_choice: if mode == PlanMode::Strict {
-                            PlanApprovalChoice::KeepPlanning
-                        } else {
-                            settings.approval.default_choice
-                        },
-                    };
-                    let opts = ExtensionUIDialogOptions {
-                        signal: Some(signal.clone()),
-                        timeout: Some(remaining_ms as f64),
-                    };
-                    let timeout = Duration::from_millis(remaining_ms as u64);
-                    let response = tokio::select! {
-                        biased;
-                        () = signal.cancelled() => Ok(PlanApprovalChoice::KeepPlanning),
-                        () = tokio::time::sleep(timeout) => Ok(PlanApprovalChoice::KeepPlanning),
-                        response = ui.plan_approval(request, Some(opts)) => response,
-                    };
-                    response.unwrap_or_else(|error| {
+                    let response = dialog::request(
+                        ui.as_ref(),
+                        &signal,
+                        remaining_ms,
+                        mode,
+                        settings.approval.default_choice,
+                    )
+                    .await;
+                    let review = response.unwrap_or_else(|error| {
                         ui_error = Some(error);
-                        PlanApprovalChoice::KeepPlanning
-                    })
+                        dialog::keep_planning()
+                    });
+                    feedback = review.feedback;
+                    review.choice
                 }
             },
         };
@@ -330,6 +322,7 @@ impl Core {
         }
         let (decision, resolved_entry) =
             self.resolve_plan_approval(&session_id, &fact.request, choice, ttl)?;
+        dialog::record_feedback(self, resolved_entry.is_some(), decision, feedback);
         let approved = active_mode == mode
             && (decision == PlanApprovalChoice::AcceptManual
                 || (decision == PlanApprovalChoice::AcceptAuto && mode != PlanMode::Strict));

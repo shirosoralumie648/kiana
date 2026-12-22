@@ -576,6 +576,10 @@
           "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
           "minLength": 1
         },
+        "source": {
+          "const": "agent",
+          "description": "Present on filesystem events published by the Agent write recorder."
+        },
         "op": {
           "type": "string",
           "description": "Observed workspace change.",

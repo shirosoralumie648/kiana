@@ -144,6 +144,17 @@ impl Connection {
         }
     }
 
+    pub(crate) fn allows_local_checkpoint(&self) -> bool {
+        let state = crate::lock_unpoisoned(&self.state);
+        state.schema >= SCHEMA_VERSION
+            && state.handshake.require_initialized().is_ok()
+            && !state.read_only
+            && state.expires_at_ms.is_none()
+            && self
+                .capabilities(state.schema)
+                .contains(&Capability::Control)
+    }
+
     /// Returns the current per-connection protocol limits.
     pub fn limits(&self) -> Limits {
         crate::lock_unpoisoned(&self.state).limits

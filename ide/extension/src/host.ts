@@ -1,3 +1,4 @@
+import type { Dialog, Planning } from './planning';
 // The webview never has a network connection. All bearer-authorized
 // requests and foreground recovery live in the trusted extension host.
 import { randomUUID } from 'node:crypto';
@@ -39,12 +40,20 @@ export type Cursor = { session: string; seq: number };
 export type Frame = {
   type: string;
   seq: number;
-  payload?: { update?: string; delta?: string; role?: string; session_id?: string; tool_name?: string };
+  payload?: {
+    update?: string;
+    delta?: string;
+    role?: string;
+    session_id?: string;
+    tool_name?: string;
+    output?: string;
+  };
 };
 export type Snapshot = {
   session_id: string;
   watermark_seq: number;
   incomplete: boolean;
+  planning?: Planning;
   focus: { resolution: string; focus_epoch?: number };
   active_turn: { turn_id: string; conversation_scope: object } | null;
   approvals: { binding: { approval_id: string }; status: string; decision_seq: number }[];
@@ -78,7 +87,23 @@ export type Approval = {
   decision_scope?: object;
   payload: { truncated: boolean };
 };
-export type Message = { role: 'user' | 'assistant'; text: string };
+export type Message = {
+  id?: string;
+  role: 'user' | 'assistant' | 'tool';
+  text: string;
+  failed?: boolean;
+  timestamp?: number | undefined;
+  purpose?: string | undefined;
+  usage?:
+    | {
+        input: number | undefined;
+        output: number | undefined;
+        cost: number | undefined;
+        context: number | undefined;
+        elapsed: number | undefined;
+      }
+    | undefined;
+};
 export type Entry = {
   entry_id: string;
   message: {
@@ -90,6 +115,11 @@ export type Entry = {
     toolCallId?: string;
     isError?: boolean;
     errorMessage?: string;
+    usage?: { input?: number; output?: number; cost?: { total?: number }; totalTokens?: number };
+    durationMs?: number;
+    elapsedMs?: number;
+    contextUsage?: number;
+    timestamp?: number;
   };
 };
 
@@ -116,20 +146,73 @@ export class HostError extends Error {
 
 export function asMessage(entry: Entry): Message[] {
   const { role, content } = entry.message;
-  if (role !== 'user' && role !== 'assistant') return [];
+  const blocks = Array.isArray(content) ? content : [];
   const text =
     typeof content === 'string'
       ? content
-      : (content ?? [])
-          .filter((x) => x.type === 'text')
-          .map((x) => x.text)
+      : blocks
+          .filter((block) => block.type === 'text')
+          .map((block) => block.text ?? '')
           .join('\n');
+  if (role === 'toolResult') {
+    return [
+      {
+        id: entry.entry_id,
+        role: 'tool',
+        purpose: entry.message.toolName,
+        text: text.slice(0, 16000),
+        failed: entry.message.isError === true,
+      },
+    ];
+  }
+  if (role !== 'user' && role !== 'assistant') return [];
   const body =
     text ||
     (role === 'assistant' && entry.message.errorMessage
       ? '模型请求未完成。请检查上游、凭据和当前模型。'
       : '');
-  return body ? [{ role, text: body.slice(0, 64000) }] : [];
+  const messages: Message[] = [];
+  if (body) {
+    const raw = entry.message;
+    const usage =
+      role === 'assistant'
+        ? {
+            input: raw.usage?.input,
+            output: raw.usage?.output,
+            cost: raw.usage?.cost?.total,
+            elapsed: raw.durationMs ?? raw.elapsedMs,
+            context: raw.contextUsage ?? raw.usage?.totalTokens,
+          }
+        : undefined;
+    messages.push({
+      id: entry.entry_id,
+      role,
+      text: body.slice(0, 64000),
+      usage,
+      timestamp: entry.message.timestamp,
+    });
+  }
+  if (role === 'assistant') {
+    for (const block of blocks.filter((block) => ['toolCall', 'tool_call'].includes(block.type))) {
+      messages.push({
+        id: entry.entry_id + ':tool:' + (block.id ?? messages.length),
+        role: 'tool',
+        purpose: block.name,
+        text: typeof block.arguments?.path === 'string' ? block.arguments.path.slice(0, 4096) : '',
+      });
+    }
+  }
+  return messages;
+}
+
+export function displayArgs(item: Approval) {
+  if (item.payload.truncated || !item.args) return '参数已隐藏或过长，无法放行。';
+  const value = item.args as Record<string, unknown>;
+  return Object.keys(value).length === 1 &&
+    typeof value.arguments_json === 'string' &&
+    item.affected_resources.some((r) => r.includes('"edit_preview_json":true'))
+    ? value.arguments_json
+    : JSON.stringify(value, null, 2);
 }
 
 export function reviewable(detail: Approval): boolean {
@@ -222,12 +305,39 @@ export class Host {
     if (result.error) throw new HostError(result.error.code);
     return result.result;
   }
+  async planningDialogs(session: string): Promise<Dialog[]> {
+    const response = await this.request('/extension/ui/pending');
+    const page = (await response.json()) as { requests: Dialog[] };
+    return page.requests.filter(
+      (item) => item.session_id === session && encodeURIComponent(item.space_id) === this.space,
+    );
+  }
+  async replyDialog(id: string, reply: object) {
+    await this.request('/extension/ui/respond', { request_id: id, ...reply });
+  }
+  updatePlanning(view: Snapshot, action: string, values: object = {}) {
+    return this.rpc<Planning>('session.planning.update', {
+      session_id: view.session_id,
+      space_id: this.space && decodeURIComponent(this.space),
+      revision: view.planning?.revision,
+      action,
+      ...values,
+    });
+  }
   async project<T>(route: string, body?: object): Promise<T> {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     return (await (await this.request('/api/v1/spaces/' + this.space + '/' + route, body)).json()) as T;
   }
   async writes(since = 0) {
-    type Write = { type: string; space_id: string; op: string; path: string; seq: number; etag?: string };
+    type Write = {
+      type: string;
+      space_id: string;
+      op: string;
+      path: string;
+      seq: number;
+      etag?: string;
+      source?: string;
+    };
     const page = (await (await this.request('/events/latest?limit=512')).json()) as { events: Write[] };
     const edits = new Map<string, string>();
     let seq = 0;
@@ -239,13 +349,20 @@ export class Host {
         encodeURIComponent(item.space_id) !== this.space
       )
         continue;
-      if (item.etag && ['write', 'edit', 'create'].includes(item.op)) edits.set(item.path, item.etag);
+      if (item.source === 'agent' && item.etag && ['write', 'edit', 'create'].includes(item.op))
+        edits.set(item.path, item.etag);
       else edits.delete(item.path);
     }
     return { seq, edits };
   }
-  snapshot() {
-    return this.rpc<Snapshot>('foreground.snapshot');
+  async snapshot() {
+    const view = await this.rpc<Snapshot>('foreground.snapshot');
+    if (!this.space) return view;
+    const planning = await this.rpc<Planning>('session.planning.get', {
+      session_id: view.session_id,
+      space_id: decodeURIComponent(this.space),
+    }).catch(() => undefined);
+    return planning ? { ...view, planning } : view;
   }
   async history(session_id: string) {
     const page = await this.rpc<{ items: Entry[] }>('sessions.messages', { session_id, limit: 100 });
@@ -446,4 +563,44 @@ export class Host {
     this.synced = false;
     await this.supervisor.stop();
   }
+}
+
+/** Aggregate only observed usage, marking partial totals when any call omitted it. */
+export function withTurnUsage(rows: Message[]): Message[] {
+  let start = -1;
+  const result = [...rows];
+  const close = (end: number) => {
+    if (start < 0) return;
+    const calls = result.slice(start + 1, end).filter((row) => row.role === 'assistant');
+    const last = calls.at(-1);
+    if (!last?.usage) return;
+    const sum = (key: 'input' | 'output' | 'cost' | 'elapsed') => {
+      const values = calls.map((row) => row.usage?.[key]);
+      return values.every((value): value is number => typeof value === 'number' && Number.isFinite(value))
+        ? values.reduce((total, value) => total + value, 0)
+        : undefined;
+    };
+    const position = result.lastIndexOf(last, end - 1);
+    result[position] = {
+      ...last,
+      usage: {
+        input: sum('input'),
+        output: sum('output'),
+        cost: sum('cost'),
+        elapsed:
+          last.timestamp !== undefined && result[start]?.timestamp !== undefined
+            ? Math.max(0, last.timestamp - result[start].timestamp!)
+            : sum('elapsed'),
+        context: last.usage.context,
+      },
+    };
+  };
+  for (const [index, row] of rows.entries()) {
+    if (row.role === 'user') {
+      close(index);
+      start = index;
+    }
+  }
+  close(rows.length);
+  return result;
 }

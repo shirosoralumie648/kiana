@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Review, digest, reverse, projectPath, successfulWrites } from '../extension/out/review.js';
+import { Review, projectPath } from '../extension/out/review.js';
 import { asMessage, reviewable } from '../extension/out/host.js';
 import { productDefaults, patchSource } from '../scripts/fork.mjs';
 import { windowsTools } from '../scripts/platforms.mjs';
@@ -15,27 +15,10 @@ test('Windows packaging bypasses Git Bash tar for native drive paths', () => {
   assert.throws(() => windowsTools(''), /SystemRoot/);
 });
 
-const entry = (message) => ({ message });
+const entry = (message) => ({ entry_id: 'fixture', message });
 const call = (id, path) => ({ type: 'toolCall', name: 'write', id, arguments: { path } });
 const result = (id, isError = false) =>
   entry({ role: 'toolResult', toolName: 'write', toolCallId: id, isError });
-const history = [
-  entry({ role: 'assistant', content: [call('old', 'personal.md')] }),
-  result('old'),
-  entry({ role: 'user', content: 'test' }),
-  entry({
-    role: 'assistant',
-    content: [
-      call('ok', 'src/example.ts'),
-      call('failed', 'error.txt'),
-      call('outside', '../other'),
-      call('notrun', 'only-proposed'),
-    ],
-  }),
-  result('failed', true),
-  result('ok'),
-  result('outside'),
-];
 const change = {
   hunk_id: 'h1',
   patch: '@@ -1 +1 @@\n-old\n+next\n',
@@ -45,74 +28,92 @@ const change = {
   new_lines: 1,
 };
 const path = 'src/example.ts';
-const clean = { exclusions: new Set(), seq: 10 };
-const mark = digest('next\n');
-
+const mark = 'sha256:known';
+const commandPath = 'nested/copied.txt';
 function service() {
-  const state = { etag: mark, posted: [], hunks: [change] };
+  const state = { posted: [], reject: false, sequence: 0 };
   return {
     state,
     root: '/app',
     writes: async () => ({ seq: 20, edits: new Map([[path, mark]]) }),
     project: async (url, body) => {
-      if (body) state.posted.push({ url, body });
-      if (url.startsWith('git/diff'))
-        return { groups: [{ files: [{ path, status: 'modified', hunks: state.hunks }] }] };
-      if (url.startsWith('file?'))
-        return { encoding: 'utf-8', truncated: false, etag: state.etag, content: 'next\n' };
-      throw Error('Unexpected mutation');
+      state.posted.push({ url, body });
+      if (url === 'review/start') return { turn: 'turn-' + ++state.sequence };
+      if (url === 'review/finish')
+        return {
+          files: [
+            { path, etag: mark, status: 'modified', kind: 'text', restorable: true, preexisting: true },
+            {
+              path: commandPath,
+              etag: mark,
+              status: 'added',
+              kind: 'binary',
+              restorable: true,
+              preexisting: false,
+            },
+          ],
+          preexisting: { [path]: 'modified' },
+          incomplete: false,
+          git: false,
+        };
+      if (url === 'review/file') return { before: 'old\n', after: 'next\n', hunks: [change] };
+      if (url === 'review/restore' && !state.reject) return { undo: 'proof' };
+      throw Error('stale');
     },
   };
 }
 
-test('recover index text, including CRLF, new files and a missing final newline', () => {
-  assert.equal(reverse('next\n', [change]), 'old\n');
-  assert.equal(
-    reverse('next', [
-      { ...change, patch: '@@\n-old\n\\ No newline at end of file\n+next\n\\ No newline at end of file\n' },
-    ]),
-    'old',
-  );
-  assert.equal(reverse('new\r\n', [{ ...change, patch: '@@\n-hello\r\n+new\r\n' }]), 'hello\r\n');
-  assert.equal(reverse('new\n', [{ ...change, old_lines: 0, patch: '@@\n+new\n' }]), '');
-  assert.equal(reverse('', [{ ...change, new_lines: 0, new_start: 0, patch: '@@\n-gone\n' }]), 'gone\n');
-  assert.throws(() => reverse('local\n', [change]));
-});
-
-test('only successful writes since the latest user message can be attributed', () => {
-  assert.deepEqual([...successfulWrites('/app', history)], [path]);
+test('file review paths stay in the active project', () => {
   assert.equal(projectPath('/app', '/app/src/ok'), 'src/ok');
   for (const unsafe of ['/other', '/app2', '../x', '.', 'a\nb'])
     assert.equal(projectPath('/app', unsafe), undefined);
 });
 
-test('no one-click review for an existing edit, a dirty buffer or a changed digest', async () => {
+test('baseline includes command writes without claiming their provenance', async () => {
+  const host = service();
+  const review = new Review(host, () => false);
+  const baseline = await review.baseline('fg');
+  assert.equal((await review.collect(baseline)).skipped, 0);
+  assert.equal(review.changes.get(path).source, 'agent');
+  assert.equal(review.changes.get(path).preexisting, true);
+  assert.equal(review.changes.get(commandPath).source, 'unknown');
+  assert.deepEqual(review.preexisting, { [path]: 'modified' });
+  assert(!host.state.posted.some((row) => row.url === 'review/file'));
+});
+
+test('accept is an acknowledgement and does not stage by default', async () => {
+  const host = service();
+  const review = new Review(host, () => false);
+  await review.collect(await review.baseline('fg'));
+  await review.act(path, 'file', 'accept');
+  assert.equal(review.changes.get(path).disposition, 'accept');
+  assert(!host.state.posted.some((row) => row.url === 'review/restore'));
+});
+
+test('opening another turn, unsaved edits and the host CAS protect active changes', async () => {
   const host = service();
   let dirty = false;
   const review = new Review(host, () => dirty);
-  assert.equal((await review.collect({ exclusions: new Set([path]), seq: 10 }, history)).skipped, 1);
+  const first = await review.baseline('fg');
+  first.exclusions.add(commandPath);
+  await review.collect(first);
+  const second = await review.baseline('fg');
+  await review.collect(second);
+  review.select(first.turn);
+  assert.equal(review.changes.get(path).turn, first.turn);
+  await assert.rejects(review.act(commandPath, 'file', 'revert'), /stale/);
   dirty = true;
-  assert.equal((await review.collect(clean, history)).skipped, 1);
+  await assert.rejects(review.act(path, 'file', 'revert'), /stale/);
+  assert(!host.state.posted.some((row) => row.url === 'review/restore'));
   dirty = false;
-  host.state.etag = digest('different');
-  assert.equal((await review.collect(clean, history)).skipped, 1);
-  assert.equal(review.changes.size, 0);
-  assert.deepEqual(host.state.posted, []);
-});
-
-test('an edit between the diff and the click invalidates the action', async () => {
-  for (const kind of ['disk', 'index', 'buffer']) {
-    let dirty = false;
-    const host = service(),
-      review = new Review(host, () => dirty);
-    assert.equal((await review.collect(clean, history)).open, path);
-    if (kind === 'disk') host.state.etag = 'different';
-    if (kind === 'index') host.state.hunks = [];
-    if (kind === 'buffer') dirty = true;
-    await assert.rejects(review.act(path, 'h1', 'revert'));
-    await assert.rejects(review.act(path, 'unknown', 'accept'));
-    assert.deepEqual(host.state.posted, []);
-  }
+  host.state.reject = true;
+  await assert.rejects(review.act(path, 'file', 'revert'), /stale/);
+  assert.equal(review.changes.get(path).disposition, undefined);
+  host.state.reject = false;
+  await review.act(path, 'file', 'revert');
+  await review.undo();
+  assert.equal(review.changes.get(path).disposition, undefined);
+  assert.equal(review.changes.get(path).turn, first.turn);
 });
 
 test('no tool inputs, private reasoning, system instructions or hidden approvals in chat', () => {
@@ -124,7 +125,22 @@ test('no tool inputs, private reasoning, system instructions or hidden approvals
         content: [{ type: 'thinking', text: 'internal' }, call('1', 'x'), { type: 'text', text: '<img>' }],
       }),
     ),
-    [{ role: 'assistant', text: '<img>' }],
+    [
+      {
+        id: 'fixture',
+        role: 'assistant',
+        text: '<img>',
+        usage: {
+          input: undefined,
+          output: undefined,
+          cost: undefined,
+          elapsed: undefined,
+          context: undefined,
+        },
+        timestamp: undefined,
+      },
+      { id: 'fixture:tool:1', role: 'tool', purpose: 'write', text: 'x' },
+    ],
   );
   const card = {
     status: 'Pending',

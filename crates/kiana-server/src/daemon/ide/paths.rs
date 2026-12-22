@@ -68,6 +68,20 @@ pub(super) fn resolve(
     Ok(target)
 }
 
+/// Validates the existing prefix of an agent's proposed file path.
+pub(super) fn validate_planned_path(root: &Path, relative: &Path) -> Result<(), IdeError> {
+    let mut prefix = PathBuf::new();
+    for name in relative {
+        prefix.push(name);
+        match resolve(root, &prefix, true) {
+            Ok(path) if !path.exists() => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_entry(
     root: &Path,
     relative: &Path,

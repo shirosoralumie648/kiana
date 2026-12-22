@@ -212,6 +212,29 @@ impl AgentSession {
         })
     }
 
+    /// Restore an exact conversation branch previously retained by a local rewind.
+    /// A later append or branch movement invalidates the undo.
+    pub fn undo_rewind_conversation(
+        &self,
+        expected_leaf: Option<&str>,
+        previous_leaf: &str,
+    ) -> Result<(), RewindError> {
+        self.check_rewind_ready()?;
+        self.core.with_session_mut(|manager| {
+            if manager.get_leaf_id() != expected_leaf {
+                return Err(RewindError::SessionRefused(
+                    "conversation changed after rewind".into(),
+                ));
+            }
+            manager
+                .branch(previous_leaf)
+                .map_err(|error| RewindError::SessionRefused(error.to_string()))
+        })?;
+        self.core.refresh_finalized_context();
+        self.restore_tools_from_transcript(&[]);
+        Ok(())
+    }
+
     async fn rewind_is_cancelled(
         &self,
         runner: &ExtensionRunner,

@@ -181,7 +181,7 @@ export async function fixture(fresh = false) {
                 role: 'assistant',
                 content:
                   i === 2
-                    ? 'Agent complete <b>plain</b>'
+                    ? 'Agent complete <b>plain</b>\n\n## Example\n1. first\n2. second\n\n```rust\n\tlet hello = 1;\n```'
                     : i === 4
                       ? 'Terminal decision recorded'
                       : 'Local Work complete',

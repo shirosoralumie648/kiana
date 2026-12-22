@@ -86,7 +86,7 @@ impl CheckpointManager {
             &[0, 1, 128],
         )?;
         let absolute = workdir.join(relative);
-        if in_commit.status.success() {
+        let installed = if in_commit.status.success() {
             let blob = git.run(&["cat-file", "blob", &format!("{commit}:{relative}")])?;
             let mode = git.file_mode(commit, relative)?;
             ensure_parent(&absolute, &mut report.transaction.created_dirs)?;
@@ -109,6 +109,11 @@ impl CheckpointManager {
                 }
             }
             fs::rename(&temp, &absolute)?;
+            Some(super::RestoredFileRevision {
+                sha256: super::sha256_hex(&blob.stdout),
+                size: blob.stdout.len() as u64,
+                mode: mode.map(|mode| if mode == 0o100755 { 0o755 } else { 0o644 }),
+            })
         } else {
             // checkpoint 里没有这个文件：agent 在 checkpoint 之后创建了它，删除即恢复。
             match fs::remove_file(&absolute) {
@@ -116,6 +121,15 @@ impl CheckpointManager {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(CheckpointError::Io(error)),
             }
+            None
+        };
+        if let Some(backup) = report
+            .transaction
+            .backups
+            .iter_mut()
+            .find(|backup| backup.relative == relative)
+        {
+            backup.installed = installed;
         }
         Ok(())
     }

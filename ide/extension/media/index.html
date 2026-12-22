@@ -111,6 +111,8 @@
       <p>更改个人默认值时会再次确认。跳过权限检查需在终端单独确认。</p>
       <button id="restart">重连 Host</button>
     </section>
+    <section id="planning" aria-label="Agent 模式" hidden></section>
+    <section id="todo" aria-label="待办清单" hidden></section>
     <main id="scroll">
       <section id="welcome">
         <img src="$MEDIA/kiana.svg" width="36" height="36" alt="" />
@@ -118,9 +120,12 @@
         <p id="intro"></p>
         <button id="start" hidden></button>
       </section>
+      <section id="planning-dialogs" aria-label="计划批准和问题" hidden></section>
       <section id="messages" aria-label="对话"></section>
       <p id="stream" hidden></p>
       <div id="pending" role="status" hidden></div>
+      <pre id="tool-output" hidden aria-label="当前工具输出"></pre>
+      <button id="tool-terminal" type="button" hidden>在终端查看输出</button>
       <section id="tickets" aria-label="工单"></section>
       <section id="reviews" aria-label="改动"></section>
       <section id="approvals" aria-label="审批"></section>
@@ -145,6 +150,8 @@
       </div>
     </footer>
     <script nonce="$NONCE" src="$MEDIA/providers.js"></script>
+    <script nonce="$NONCE" src="$MEDIA/conversation.js"></script>
+    <script nonce="$NONCE" src="$MEDIA/planning.js"></script>
     <script nonce="$NONCE" src="$MEDIA/panel.js"></script>
   </body>
 </html>

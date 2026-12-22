@@ -1,15 +1,18 @@
 import { workProjection } from './work_projection';
 import * as vscode from 'vscode';
-import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Panel } from './extension';
 import { modelPatch, providerId, providerPatch, publicCatalog, type Catalog } from './providers';
-import { Host, HostError, asMessage, reviewable, executable } from './host';
+import { Host, HostError, asMessage, displayArgs, withTurnUsage, reviewable, executable } from './host';
 import type { Active, Approval, Cursor, Frame, Message, Snapshot, Settings } from './host';
 import { Review, changedLine, projectPath } from './review';
 import type { Baseline } from './review';
-import { EditorReview, ApprovalTerminal, displayArgs } from './editor';
+import { EditorReview, ApprovalTerminal } from './editor';
 import { Work } from './work';
+import { conversationAction } from './conversation_actions';
+import { restoreCheckpoint, undoCheckpoint } from './review_checkpoints';
+import { ConversationTerminal } from './conversation_terminal';
+import { planningAction, type Dialog } from './planning';
 
 const command = vscode.commands.executeCommand;
 const isText = (value: unknown): value is string => typeof value === 'string';
@@ -24,6 +27,8 @@ export class Project {
   private queuedList: Record<string, unknown> | undefined;
   private host: Host | undefined;
   private snapshot: Snapshot | undefined;
+  private planningDialogs: Dialog[] = [];
+  private planningPoll: NodeJS.Timeout | undefined;
   private review: Review | undefined;
   private editor: EditorReview | undefined;
   private terminal: ApprovalTerminal | undefined;
@@ -46,6 +51,8 @@ export class Project {
   private error = '';
   private status = '正在连接 Host';
   private tool = '';
+  private toolOutput = '';
+  private readonly outputTerminal = new ConversationTerminal();
   private mode: 'agent' | 'work' = 'agent';
 
   constructor(
@@ -130,6 +137,7 @@ export class Project {
       (frame, cursor) => this.event(frame, cursor),
       () => {
         this.status = '正在重新连接';
+        this.planningDialogs = [];
         this.partial = '';
         this.approvals = [];
         this.settings = undefined;
@@ -176,12 +184,37 @@ export class Project {
       this.partial = '';
       if (frame.type === 'message.finished') this.schedule();
     }
+    if (frame.type === 'shell.delta' && typeof p?.delta === 'string') {
+      this.outputTerminal.append(p.delta);
+      this.toolOutput = (this.toolOutput + p.delta).slice(-16000);
+      if (!this.paint)
+        this.paint = setTimeout(() => {
+          this.paint = undefined;
+          this.render();
+        }, 60);
+    }
     if (frame.type === 'tool.started') {
       this.tool = p?.tool_name ?? '';
+      this.toolOutput = '';
       this.render();
     }
-    if (frame.type === 'tool.finished') this.tool = '';
-    if (/^(run\.|turn\.|approval\.|attention|config\.|tool\.finished|foreground\.)/.test(frame.type)) {
+    if (frame.type === 'tool.updated' && typeof p?.output === 'string') {
+      this.toolOutput = p.output.slice(-16000);
+      if (!this.paint)
+        this.paint = setTimeout(() => {
+          this.paint = undefined;
+          this.render();
+        }, 60);
+    }
+    if (frame.type === 'tool.finished') {
+      this.tool = '';
+      this.toolOutput = '';
+    }
+    if (
+      /^(run\.|turn\.|approval\.|attention|config\.|tool\.(started|finished)|session\.entry_appended|foreground\.)/.test(
+        frame.type,
+      )
+    ) {
       this.schedule();
     }
   }
@@ -207,9 +240,10 @@ export class Project {
       const cards = await host.approvals(view);
       const history = await host.history(view.session_id);
       this.snapshot = view;
+      await this.pollPlanning();
       this.approvals = cards;
       this.terminal?.refresh();
-      this.messages = history.flatMap(asMessage);
+      this.messages = withTurnUsage(history.flatMap(asMessage));
       this.busy = Boolean(view.active_turn);
       if (!this.busy) {
         this.partial = '';
@@ -218,10 +252,10 @@ export class Project {
         if (start && !this.submitting && this.review) {
           this.pending = undefined;
           if (start.session === view.session_id) {
-            const result = await this.review.collect(start, history);
-            if (result.skipped) this.error = '部分文件已有改动或无法核对来源，请在源代码管理中手动查看。';
+            const result = await this.review.collect(start);
+            if (result.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
+            if (result.open) this.reviewPath = result.open;
             this.editor?.changed();
-            if (result.open && this.selected) await this.editor?.open(result.open);
           }
         }
       }
@@ -239,12 +273,64 @@ export class Project {
     }
   }
 
+  private async pollPlanning() {
+    if (this.planningPoll) clearTimeout(this.planningPoll);
+    this.planningPoll = undefined;
+    const host = this.host;
+    const view = this.snapshot;
+    if (!host?.ready || !view?.planning || this.disposed) return;
+    try {
+      const dialogs = await host.planningDialogs(view.session_id);
+      if (this.snapshot !== view || !host.ready || this.disposed) return;
+      if (JSON.stringify(dialogs) !== JSON.stringify(this.planningDialogs)) {
+        this.planningDialogs = dialogs;
+        this.terminal?.refresh();
+        this.render();
+      }
+    } catch {
+      // Keep a pending card during a transient transport error. A successful
+      // request or the reconnect handler reconciles it with Host state.
+    }
+    if (this.snapshot === view && (view.active_turn || this.planningDialogs.length)) {
+      this.planningPoll = setTimeout(() => void this.pollPlanning(), 900);
+    }
+  }
+
+  private async planning(message: Record<string, unknown>) {
+    const host = this.host;
+    const view = this.snapshot;
+    if (this.mode !== 'agent' || !host?.ready || !view) return false;
+    try {
+      await planningAction(host, view, this.planningDialogs, message);
+      await this.pollPlanning();
+      return true;
+    } catch (error) {
+      if (
+        !(message.action === 'planningReply' && error instanceof HostError && error.code === 'E_NOT_FOUND')
+      )
+        throw error;
+      return false;
+    } finally {
+      this.schedule();
+    }
+  }
+
   private async send(text: string) {
     const host = this.host;
     if (!host?.ready || !text.trim() || text.length > 32000) return;
     this.error = '';
     if (this.mode === 'work') {
       await this.work?.send(text.trim());
+      return;
+    }
+    if (/^\/plan(?:\s|$)/.test(text.trim()) && this.snapshot?.planning) {
+      const action = { '/plan': 'enter', '/plan off': 'leave' }[text.trim()];
+      if (!action) {
+        this.error = '使用顶部计划控件查看、编辑或批准计划。';
+        this.render();
+        return;
+      }
+      await this.planning({ action: 'planningMode', value: action });
       return;
     }
     if (this.submitting || this.busy || !this.review) return;
@@ -261,7 +347,8 @@ export class Project {
       this.pending = start;
       await host.prompt(view, text.trim());
       this.busy = true;
-      if (!start) this.error = '当前无法验证 Git 基线，文件改动请手动审查。';
+      if (!start) this.error = '当前无法记录轮前文件状态，请手动审查改动。';
+      return true;
     } catch (err) {
       this.pending = undefined;
       throw err;
@@ -404,6 +491,13 @@ export class Project {
     const pty = (this.terminal = new ApprovalTerminal(
       () => this.approvals,
       (card, yes) => this.decide(card, yes),
+      () => this.planningDialogs.find((dialog) => dialog.method === 'plan_approval')?.request_id,
+      (id, yes) =>
+        this.planning({
+          action: 'planningReply',
+          id,
+          choice: yes ? 'accept_manual' : 'keep_planning',
+        }).catch(() => false),
     ));
     const terminal = vscode.window.createTerminal({
       name: 'Kiana 审批 · ' + this.name,
@@ -425,45 +519,107 @@ export class Project {
       .show();
   }
 
+  private reviewPath: string | undefined;
+
   async hunk(...args: unknown[]) {
     const [path, id, action] = args;
-    if (
-      !this.host?.ready ||
-      this.busy ||
-      this.submitting ||
-      !this.review ||
-      !isText(path) ||
-      !isText(id) ||
-      (action !== 'accept' && action !== 'revert')
-    )
-      return;
-    try {
-      await this.review.act(path, id, action);
-      this.error = '';
-      this.editor?.changed();
-      if (this.review.changes.has(path)) await this.editor?.open(path);
-      else await this.closePreview(path);
-    } catch {
-      this.error = '文件已变化或含有未保存的编辑，请在源代码管理中核对。';
-    }
-    this.render();
+    if (!isText(path) || !isText(id) || (action !== 'accept' && action !== 'revert')) return;
+    await this.reviewAction(action, path, id);
   }
-  private async closePreview(path: string) {
-    const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    if (
-      input instanceof vscode.TabInputTextDiff &&
-      input.original.scheme === this.editor?.scheme &&
-      input.modified.fsPath === join(this.host!.root, path)
-    ) {
-      await command('workbench.action.closeActiveEditor');
+
+  async reviewAction(action: string, path = this.reviewPath, id = 'file') {
+    const review = this.review;
+    if (!this.host?.ready || this.busy || this.submitting || !review) return;
+    const pending = [...review.changes.values()].filter((item) => !item.disposition && !item.combinedFrom);
+    if (action === 'next' || action === 'previous') {
+      if (!pending.length) return;
+      const index = pending.findIndex((item) => item.path === path);
+      const offset = action === 'next' ? 1 : -1;
+      const next =
+        pending[
+          (index < 0 ? (offset > 0 ? 0 : pending.length - 1) : index + offset + pending.length) %
+            pending.length
+        ];
+      this.reviewPath = next.path;
+      await this.editor?.open(next.path);
+    } else if (action === 'comment' && path) {
+      const editor = vscode.window.activeTextEditor;
+      const line =
+        editor && projectPath(this.host.root, editor.document.fileName) === path
+          ? editor.selection.active.line + 1
+          : undefined;
+      const value = await vscode.window.showInputBox({ prompt: '补充这处文件改动的审查意见' });
+      if (value) review.comment(path, line, value);
+    } else if (action === 'feedback') {
+      const text = review.feedbackText();
+      if (text && (await this.send(text))) review.clearFeedback();
+    } else if (['accept', 'acceptAll', 'revert', 'revertAll'].includes(action)) {
+      const choice = action.startsWith('accept') ? 'accept' : 'revert';
+      const files = action.endsWith('All') ? pending : pending.filter((item) => item.path === path);
+      if (choice === 'revert' && files.some((item) => item.source === 'unknown')) {
+        const proceed = '拒绝并还原';
+        if (
+          (await vscode.window.showWarningMessage(
+            '这些文件可能由其他程序修改。请核对审查列表后确认还原到本轮开始前。',
+            { modal: true },
+            proceed,
+          )) !== proceed
+        )
+          return;
+      }
+      const stage = vscode.workspace
+        .getConfiguration('kiana.review', vscode.Uri.file(this.host.root))
+        .get<boolean>('stageOnAccept', false);
+      const skipped: string[] = [];
+      for (const file of files) {
+        try {
+          await review.act(file.path, id, choice, stage && file.canStage);
+        } catch {
+          skipped.push(file.path);
+        }
+      }
+      this.error = skipped.length
+        ? '保留了未保存、随后变化或无法安全处理的文件：' + skipped.join('、')
+        : '';
+      this.reviewPath = [...review.changes.values()].find((item) => !item.disposition)?.path;
     }
-  }
-  async undo() {
-    if (!this.host?.ready || this.busy || this.submitting || !this.review?.canUndo) return;
-    const path = await this.review.undo();
     this.editor?.changed();
     this.render();
-    await this.editor?.open(path);
+  }
+
+  async undo() {
+    if (!this.host?.ready || this.busy || this.submitting || !this.review?.canUndo) return;
+    this.reviewPath = await this.review.undo();
+    this.editor?.changed();
+    this.render();
+  }
+
+  async reviewMenu() {
+    if (!this.review || this.mode !== 'agent' || this.busy || this.submitting) return;
+    const choice = await vscode.window.showQuickPick(
+      [
+        { label: '下一处', action: 'next' },
+        { label: '上一处', action: 'previous' },
+        { label: '接受文件', action: 'accept' },
+        { label: '拒绝文件', action: 'revert' },
+        { label: '全部接受', action: 'acceptAll' },
+        { label: '全部拒绝', action: 'revertAll' },
+        { label: '写审查意见', action: 'comment' },
+        { label: '发送审查意见', action: 'feedback' },
+      ],
+      { placeHolder: this.reviewPath ?? '审查文件' },
+    );
+    if (choice) await this.reviewAction(choice.action);
+  }
+
+  async returnToCheckpoint(entry?: string) {
+    if (!this.host?.ready || this.busy || this.submitting || this.mode !== 'agent') return;
+    await restoreCheckpoint(this.host, entry, () => this.refresh());
+  }
+
+  async undoCheckpoint() {
+    if (!this.host?.ready || this.busy || this.submitting || this.mode !== 'agent') return;
+    await undoCheckpoint(this.host, () => this.refresh());
   }
 
   private async providers(m: Record<string, unknown>) {
@@ -551,6 +707,9 @@ export class Project {
 
   async receive(m: Record<string, unknown>) {
     switch (m.action) {
+      case 'planningMode':
+      case 'planningReply':
+        return this.planning(m);
       case 'providers':
         return this.providers(m);
       case 'open':
@@ -567,6 +726,23 @@ export class Project {
         this.work?.show(this.mode === 'work');
         this.render();
         return;
+      case 'conversationTerminal':
+        if (this.mode === 'agent') this.outputTerminal.show();
+        return;
+      case 'returnToCheckpoint':
+        if (isText(m.entry)) await this.returnToCheckpoint(m.entry);
+        return;
+      case 'conversationAction':
+        return conversationAction(
+          m,
+          this.root,
+          this.context.workspaceState,
+          this.messages,
+          async (text) => {
+            if (this.mode === 'agent' && this.host?.ready && !this.busy && !this.submitting)
+              await this.send(text);
+          },
+        );
       case 'send':
         if (isText(m.text)) await this.send(m.text);
         return;
@@ -607,10 +783,26 @@ export class Project {
         if (isText(m.id) && typeof m.index === 'number') await this.workDecision(m.id, m.index);
         return;
       case 'diff':
-        if (isText(m.path)) await this.editor?.open(m.path);
+        if (isText(m.path)) {
+          this.reviewPath = m.path;
+          await this.editor?.open(m.path, m.preview === true);
+          this.editor?.changed();
+          this.render();
+        }
         return;
       case 'hunk':
         return this.hunk(m.path, m.id, m.choice);
+      case 'reviewAction':
+        if (isText(m.choice)) return this.reviewAction(m.choice, isText(m.path) ? m.path : undefined);
+        return;
+      case 'reviewTurn':
+        if (this.review && typeof m.turn === 'string') {
+          this.review.select(m.turn);
+          this.reviewPath = [...this.review.changes.values()].find((file) => !file.disposition)?.path;
+          this.editor?.changed();
+          this.render();
+        }
+        return;
       case 'undo':
         return this.undo();
       case 'save':
@@ -625,6 +817,7 @@ export class Project {
       this.lastCount = this.pendingCount;
       if (!this.selected) this.panel.updateProjects();
     }
+    this.editor?.updateStatus(this.reviewPath, this.selected && this.mode === 'agent');
     if (!this.selected) return;
     const agent = this.mode === 'agent';
     const work = this.work;
@@ -655,7 +848,7 @@ export class Project {
       ...changes.map((file) => ({
         icon: 'diff',
         label: file.path,
-        detail: file.hunks.length + ' 处待审查',
+        detail: file.disposition ? '已处理' : '待审查',
       })),
     ]);
     void this.view?.webview.postMessage({
@@ -669,10 +862,13 @@ export class Project {
       scope: this.scope,
       projects: this.panel.projects,
       busy: agent ? running : work?.busy,
+      planning: agent ? this.snapshot?.planning : undefined,
+      dialogs: agent ? this.planningDialogs : [],
       turnId: agent ? this.snapshot?.active_turn?.turn_id : undefined,
       error: this.error || (!agent ? work?.warning : ''),
       partial: agent ? this.partial : '',
       tool: agent ? this.tool : '',
+      toolOutput: agent ? this.toolOutput : '',
       messages: agent ? this.messages : (work?.messages ?? []),
       approvals: agent
         ? this.approvals.map((a) => ({
@@ -687,10 +883,27 @@ export class Project {
       changes: agent
         ? changes.map((c) => ({
             path: c.path,
-            hunks: c.hunks.map((h) => ({ id: h.hunk_id, line: changedLine(h) })),
+            hunks:
+              c.status === 'modified'
+                ? c.preview?.hunks
+                    .filter((h) => !c.acceptedHunks?.has(h.hunk_id))
+                    .map((h) => ({ id: h.hunk_id, line: changedLine(h) }))
+                : undefined,
+            status: c.status,
+            kind: c.kind,
+            source: c.source,
+            disposition: c.disposition,
+            pairedPath: c.paired_path,
+            turnCount: c.turnCount,
+            restorable: c.restorable && !c.dirtyAtStart && !this.review?.blocked(c.path),
           }))
         : [],
       canUndo: agent && this.review?.canUndo,
+      reviewPath: this.reviewPath,
+      reviewTurns: agent ? (this.review?.turns.map((turn) => turn.id) ?? []) : [],
+      reviewSelected: this.review?.selectedTurn,
+      reviewFeedback: this.review?.feedbackCount,
+      preexisting: agent ? Object.entries(this.review?.preexisting ?? {}) : [],
       model: this.active?.configured ? this.active.model_id : '',
       thinking: this.active?.effective_thinking,
       hasLevels: (this.active?.supported_thinking_levels?.length ?? 0) > 1,
@@ -714,8 +927,10 @@ export class Project {
     this.disposed = true;
     if (this.timer) clearTimeout(this.timer);
     if (this.paint) clearTimeout(this.paint);
+    if (this.planningPoll) clearTimeout(this.planningPoll);
     this.work?.dispose();
     this.editor?.dispose();
+    this.outputTerminal.dispose();
     this.disposables.forEach((d) => d.dispose());
     await this.host?.stop();
   }

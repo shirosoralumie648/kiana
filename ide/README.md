@@ -70,3 +70,25 @@ git -C "$CODE_OSS_CHECKOUT" diff --stat
 1. macOS 使用独立临时钥匙串导入 Developer ID Application 身份。按 [Apple 发行签名说明](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac)核对 Electron 各进程需要的权限，从原生模块、CLI、Helper 和 Framework 到主程序逐层启用强化运行时、可信时间戳及签名。替换临时签名步骤，用 `codesign --verify --deep --strict` 验证。创建并签名 DMG，依照 [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)使用 `xcrun notarytool submit <包> --keychain-profile <配置> --wait`，核对 Accepted 后执行 `xcrun stapler staple <包>` 和 `xcrun stapler validate <包>`。在新账户下再测挂载、Gatekeeper、启动与 Host。
 2. Windows 使用受保护的证书存储或硬件签名服务。按 [SignTool 文档](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)对自建 EXE、DLL 和 Node 原生模块先执行 `signtool sign /fd SHA256 /tr <时间戳服务> /td SHA256 /sha1 <证书指纹> <文件>`，然后构建并签署安装程序，逐一用 `signtool verify /pa /all /v <文件>` 检查。安装后再核对发布者与启动。
 3. 使用签名、公证和装订全部完成后的字节重新生成校验文件、运行安装测试，再封存候选版本。签名或公证失败时中断发布，作业退出后清理钥匙串与临时文件。
+
+## 对话和执行记录
+
+Agent 纯文本及代码保留原始换行和制表符。回复支持标题、列表、表格、行内公式文本与带基础语法颜色的代码块。文件引用只打开当前受信工作区内的真实路径。代码块可复制或插入当前文件。需要替换时先选择目标文本，再点预览应用；审阅差异与确认后才会写入编辑器。工具历史按步骤折叠，失败步骤默认展开。已知的模型用量来自历史消息，未提供的数值不显示。喜欢／不喜欢仅留本机，重新生成会先确认并追加重试消息。
+
+有现成的 Chrome 时可以执行 `KIANA_CHROME=/opt/google/chrome/chrome node --test tests/conversation_window.test.mjs`。该测试覆盖安全节点、换行、长列表的增量更新和使用量转换。安装包窗口 smoke 测试也包含多行回复夹具。
+
+当前没有完整 LaTeX 排版、符号搜索、命令终端转播或完整每轮跨调用费用汇总。面板会显示保存在历史记录中的工具结果和可用费用字段。
+
+代码中形如 `calculate()` 的函数引用可使用当前工作区的符号提供器跳转。当多个相同函数名都在工作区内时，先选择定义。输入为 `$...$` 的行内公式使用浏览器 MathML 显示，支持常见单字符运算、部分希腊字母和简单 `\frac{a}{b}`。完整 TeX 命令仍显示为有限语法。
+
+当前运行时收到的终端增量可在只读终端查看。这个终端没有 shell 或输入处理器，并限制最近输出的保存量。每轮仅合计确实存在的历史模型 token 与金额字段，缺少任一调用数据时相应总数留空。上下文数字来自最后一次调用的已知用量，并非已用百分比。
+
+## 计划、提问和待办
+
+Agent 顶部显示 Host 当前的权限状态。可以点「进入计划模式」，也可以在消息框输入 `/plan`。计划期间禁止写文件，批准后恢复进入计划前的权限。选择「只问不改」会启用只读权限，退出时恢复之前的权限。设置为严格计划时，退出仍须按该设置批准。
+
+展开「计划文档」可查看 Markdown，空闲时可以保存编辑。计划更新后，旧版本的保存请求会被拒绝。选中一行并点「为当前行留意见」，再点「继续修改」，意见会交给当前 Agent。点「批准并开始」会把决定交给正在等待的 Agent 回合。普通计划也可在回合结束后点「退出计划模式」，或输入 `/plan off`。
+
+主动提问支持单选、多选、自定义回答和跳过。待办固定在对话上方，以会话记录的状态为准。面板重开或连接中断后，仍在同一 Host 进程中等待的卡片会恢复，超时或取消后移除。面板和 IDE 的「终端审批」共享同一决定，同一个请求只接受最先有效的提交。独立启动的 CLI 使用自己的会话。若 Host 进程退出，未提交的回答和行意见会丢失，计划状态与已保存文档仍由会话记录管理。
+
+在 `ide/` 运行 `KIANA_CHROME=/opt/google/chrome/chrome npm test` 可复核面板，包括单选、多选、行意见和权限显示。Host 的 `daemon_local_surfaces` 测试使用回环连接验证恢复、权限、重复提交和计划版本。

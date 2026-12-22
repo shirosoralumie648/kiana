@@ -3,7 +3,6 @@
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::{AssistantMessageEvent, StopReason};
 use kiana_session::agent_session::AgentSessionEvent;
-use kiana_session_core::work_protocol::sanitize::sanitize_text;
 use serde_json::{Value, json};
 
 use crate::v3_control::{fanout::Fanout, traits::Fact};
@@ -374,23 +373,7 @@ fn tool_preview(result: &Value) -> String {
     preview
 }
 
-// Keep line breaks and indentation in escaped JSON. Use a whitespace marker absent from
-// the line during sanitization so a tab cannot separate a credential prefix from its value.
+// Keep display layout and use the same sanitizer as history.
 pub(crate) fn sanitize_session_text(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    for segment in text.split_inclusive('\n') {
-        let content = segment.strip_suffix('\n').unwrap_or(segment);
-        if content.contains('\t')
-            && let Some(marker) = ['\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}']
-                .into_iter()
-                .find(|marker| !content.contains(*marker))
-        {
-            let encoded = content.replace('\t', &marker.to_string());
-            output.push_str(&sanitize_text(&encoded, &[]).replace(marker, "\t"));
-        } else {
-            output.push_str(&sanitize_text(content, &[]));
-        }
-        output.push_str(&segment[content.len()..]);
-    }
-    output
+    kiana_session_core::work_protocol::sanitize::sanitize_multiline_text(text, &[])
 }

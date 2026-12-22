@@ -30,13 +30,13 @@ pub(super) struct DiffFile {
 }
 
 #[derive(Serialize)]
-pub(super) struct Hunk {
-    pub(super) hunk_id: String,
+pub(in crate::daemon::transport::ide) struct Hunk {
+    pub(in crate::daemon::transport::ide) hunk_id: String,
     old_start: u64,
     old_lines: u64,
     pub(super) new_start: u64,
     pub(super) new_lines: u64,
-    pub(super) patch: String,
+    pub(in crate::daemon::transport::ide) patch: String,
 }
 
 #[derive(Clone, Copy)]
@@ -191,7 +191,7 @@ fn diff_file(
     }
 }
 
-fn hunks(path: &str, patch: &str) -> Vec<Hunk> {
+pub(in crate::daemon::transport::ide) fn hunks(path: &str, patch: &str) -> Vec<Hunk> {
     let mut hunks = Vec::new();
     let mut current: Option<Hunk> = None;
     for line in patch.split_inclusive('\n') {

@@ -370,3 +370,102 @@ body.vscode-high-contrast button {
   padding-left: 8px;
   margin-top: 8px;
 }
+
+.assistant p {
+  margin: 0.35em 0;
+}
+.assistant pre,
+.tool pre {
+  overflow: auto;
+  white-space: pre;
+}
+.assistant figure {
+  margin: 0.65em 0;
+}
+.assistant figcaption,
+.message-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3em;
+  align-items: center;
+}
+.assistant table {
+  border-collapse: collapse;
+  max-width: 100%;
+}
+.assistant :is(th, td) {
+  border: 1px solid var(--vscode-panel-border);
+  padding: 0.25em 0.4em;
+  overflow-wrap: anywhere;
+}
+.message-syntax {
+  color: var(--vscode-symbolIcon-keywordForeground, var(--vscode-editor-foreground));
+}
+.message-math {
+  font-style: italic;
+}
+.message-file {
+  color: var(--vscode-textLink-foreground);
+  text-decoration: underline;
+}
+.message-actions small {
+  color: var(--vscode-descriptionForeground);
+}
+#tickets .card p {
+  white-space: pre-wrap;
+}
+
+#messages article {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}
+#tool-output {
+  max-height: 14rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+body.vscode-high-contrast .message-file {
+  border-color: var(--vscode-contrastBorder);
+}
+
+#planning,
+#todo,
+#planning-dialogs section,
+#planning-dialogs form {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border);
+  overflow-wrap: anywhere;
+}
+#planning p,
+#todo h2,
+#planning-dialogs h3 {
+  margin: 2px 0 5px;
+  font-size: 1em;
+}
+#planning button,
+#planning-dialogs button {
+  margin-inline-end: 4px;
+}
+#planning textarea,
+#planning-dialogs textarea,
+#planning-dialogs input[type='text'] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+}
+#planning-dialogs label,
+#planning-dialogs small {
+  display: block;
+}
+#planning-dialogs fieldset {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+#todo {
+  max-height: 18vh;
+  overflow: auto;
+}
+#todo ul {
+  margin: 0;
+  padding-inline-start: 16px;
+}

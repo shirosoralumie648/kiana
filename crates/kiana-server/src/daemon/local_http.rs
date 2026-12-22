@@ -183,6 +183,7 @@ impl DaemonServer {
         let diagnostics = diagnostics_http::Endpoint::at(path);
         let work = work_http::Endpoint::at(path);
         let ui_respond = path == ui_bridge::RESPOND_PATH;
+        let ui_pending = path == ui_bridge::PENDING_PATH;
         let response = if !self
             .admission
             .allow_source(transport.source, self.config.requests_per_source_per_minute)
@@ -211,6 +212,14 @@ impl DaemonServer {
             } else {
                 self.route_work(work, request, transport, cancel, control)
                     .await
+            }
+        } else if ui_pending {
+            if !self.authorized_ide(&request, &transport, false) {
+                unauthorized_ide()
+            } else if request.method() != Method::GET {
+                text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+            } else {
+                local.ui.pending()
             }
         } else if ui_respond {
             self.route_ui_response(request, transport, &cancel, local)
@@ -491,6 +500,8 @@ fn local_api_methods(path: &str) -> Option<&'static [&'static str]> {
         Some(work.methods())
     } else if let Some(diagnostics) = diagnostics_http::Endpoint::at(path) {
         Some(diagnostics.methods())
+    } else if path == ui_bridge::PENDING_PATH {
+        Some(&["GET"])
     } else if path == ui_bridge::RESPOND_PATH {
         Some(&["POST"])
     } else if models_api::is_path(path) {

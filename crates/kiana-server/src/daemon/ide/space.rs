@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::workspace_watch::WorkspaceWatch;
 use crate::event_feed::EventFeed;
 
-use super::{Ide, IdeError, git, paths, replace};
+use super::{Ide, IdeError, git, paths, replace, review};
 
 type LspManagerRegistry = HashMap<PathBuf, Vec<Weak<LspServerManager>>>;
 
@@ -28,6 +28,7 @@ pub(super) struct Space {
     pub(super) trust: ProjectTrustStore,
     name: String,
     pub(super) git_undo: Mutex<git::UndoStack>,
+    pub(super) review_history: Mutex<review::History>,
     pub(super) replacement_history: Mutex<replace::ReplaceHistory>,
     pub(super) context: ContextControls,
     pub(super) symbols: Mutex<kiana_tools::lsp::relations::SymbolIndex>,
@@ -101,6 +102,7 @@ impl Space {
             trust,
             name,
             git_undo: Mutex::default(),
+            review_history: Mutex::default(),
             replacement_history: Mutex::default(),
             context: ContextControls::default(),
             touches: Mutex::default(),

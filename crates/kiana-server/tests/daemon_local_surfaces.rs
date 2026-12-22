@@ -465,6 +465,136 @@ async fn extension_dialogs_round_trip_and_expired_responses_are_rejected() {
 }
 
 #[tokio::test]
+async fn planning_dialogs_restore_without_a_subscriber_and_accept_one_reply() {
+    use kiana_ext_api::ui::{
+        AskUserPromptAnswer, AskUserRequest, PlanApprovalChoice, PlanApprovalRequest,
+    };
+
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let ui = host.session.extension_runner().get_ui_context();
+            let ask: AskUserRequest = serde_json::from_value(json!({"questions": [{
+                "question": "Which targets?", "header": "Tests", "multiSelect": true,
+                "options": [{"label": "Unit"}, {"label": "Integration"}]
+            }]})).unwrap();
+            let respond = async {
+                let id = pending_dialog(&host, "ask_user").await;
+                assert_eq!(host.request("GET", "/extension/ui/pending", false, Value::Null).await.0, 401);
+                let path = "/extension/ui/respond";
+                let wrong = json!({"request_id": id, "answers": [{"selectedIndices": [2], "other": null}]});
+                assert_eq!(host.request("POST", path, true, wrong).await.0, 400);
+                let correct = json!({"request_id": id, "answers": [{"selectedIndices": [0,1], "other": "Smoke"}]});
+                let (first, second) = tokio::join!(
+                    host.request("POST", path, true, correct.clone()),
+                    host.request("POST", path, true, correct)
+                );
+                let mut codes = [first.0, second.0];
+                codes.sort_unstable();
+                assert_eq!(codes, [200, 404]);
+            };
+            assert_eq!(
+                tokio::join!(ui.ask_user(ask, None), respond).0.unwrap(),
+                vec![AskUserPromptAnswer { selected_indices: vec![0, 1], other: Some("Smoke".into()) }]
+            );
+
+            let decide = async {
+                let id = pending_dialog(&host, "plan_approval").await;
+                let path = "/extension/ui/respond";
+                let auto = json!({"request_id": id, "value": "accept_auto"});
+                assert_eq!(host.request("POST", path, true, auto).await.0, 400);
+                let revise = json!({"request_id": id, "value": "keep_planning", "feedback": "Check the caller"});
+                assert_eq!(host.request("POST", path, true, revise).await.0, 200);
+                assert_eq!(
+                    host.request("GET", "/extension/ui/pending", true, Value::Null).await.1,
+                    json!({"requests":[]})
+                );
+            };
+            let request = PlanApprovalRequest { strict: true, default_choice: PlanApprovalChoice::KeepPlanning };
+            let (review, ()) = tokio::join!(ui.review_plan(request, None), decide);
+            let review = review.unwrap();
+            assert_eq!(review.choice, PlanApprovalChoice::KeepPlanning);
+            assert_eq!(review.feedback.as_deref(), Some("Check the caller"));
+        })
+        .await;
+}
+
+async fn pending_dialog(host: &Host, method: &str) -> String {
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        loop {
+            let (status, body) = host
+                .request("GET", "/extension/ui/pending", true, Value::Null)
+                .await;
+            assert_eq!(status, 200);
+            if let Some(dialog) = body["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["method"] == method)
+            {
+                assert_eq!(dialog["session_id"], host.session.session_id());
+                return dialog["request_id"].as_str().unwrap().to_owned();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected a live recoverable dialog")
+}
+
+#[tokio::test]
+async fn local_planning_controls_guard_session_and_revision() {
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let hello = host.v3("hello", v3_hello()).await;
+            let session_id = &hello["result"]["session_id"];
+            let original = host
+                .v3("session.planning.get", json!({"session_id":session_id}))
+                .await;
+            let revision = &original["result"]["revision"];
+            let enter = host
+                .v3(
+                    "session.planning.update",
+                    json!({
+                        "session_id": session_id, "revision": revision, "action": "enter"
+                    }),
+                )
+                .await;
+            assert_eq!(enter["result"]["permission"], "read-only", "{enter}");
+            let active = &enter["result"]["revision"];
+            assert_ne!(revision, active);
+            let stale = host.v3("session.planning.update", json!({
+                "session_id": session_id, "revision": revision, "action": "save", "content": "Stale"
+            })).await;
+            assert_eq!(stale["error"]["code"], "E_CONFLICT");
+            let edit = host.v3("session.planning.update", json!({
+                "session_id": session_id, "revision": active, "action": "save", "content": "First
+
+Second"
+            })).await;
+            assert_eq!(
+                edit["result"]["document"]["text"],
+                "First
+
+Second",
+                "{edit}"
+            );
+            let fresh = host
+                .v3("session.planning.get", json!({"session_id":session_id}))
+                .await;
+            assert_eq!(fresh["result"], edit["result"]);
+            let leave = host.v3("session.planning.update", json!({
+                "session_id": session_id, "revision": edit["result"]["revision"], "action": "leave"
+            })).await;
+            assert_eq!(leave["result"]["mode"], "normal", "{leave}");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn local_http_binds_session_start_once_with_ui_available() {
     LocalSet::new()
         .run_until(async {

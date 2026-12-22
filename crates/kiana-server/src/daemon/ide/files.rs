@@ -257,18 +257,31 @@ pub(super) fn conflict(disk: &DiskFile) -> IdeError {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn replace_file(
     directory: &Directory,
     target: &Path,
     bytes: &[u8],
     expected_etag: &str,
 ) -> Result<(), IdeError> {
+    replace_file_with_mode(directory, target, bytes, expected_etag, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn replace_file_with_mode(
+    directory: &Directory,
+    target: &Path,
+    bytes: &[u8],
+    expected_etag: &str,
+    permissions: Option<fs::Permissions>,
+) -> Result<(), IdeError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
 
     let parent = File::open(directory.path())?;
-    let permissions = open_regular(target)?.metadata()?.permissions();
+    let permissions = match permissions {
+        Some(permissions) => permissions,
+        None => open_regular(target)?.metadata()?.permissions(),
+    };
     let temporary = directory
         .path()
         .join(format!(".kiana-save-{}", uuid::Uuid::new_v4()));
@@ -296,17 +309,21 @@ pub(super) fn replace_file(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn replace_file(
+pub(super) fn replace_file_with_mode(
     _directory: &Directory,
     target: &Path,
     bytes: &[u8],
     expected_etag: &str,
+    permissions: Option<fs::Permissions>,
 ) -> Result<(), IdeError> {
     let current = DiskFile::read(target)?;
     if current.etag != expected_etag {
         return Err(conflict(&current));
     }
     write_atomic(target, bytes, AtomicWriteMode::ProjectShared)?;
+    if let Some(permissions) = permissions {
+        fs::set_permissions(target, permissions)?;
+    }
     Ok(())
 }
 
@@ -332,6 +349,20 @@ pub(super) fn publish(
     if let Some(destination) = destination {
         data["to_path"] = Value::String(wire_path(destination));
     }
+    if let Some(etag) = etag {
+        data["etag"] = Value::String(etag.to_owned());
+    }
+    let _ = feed.publish(EventChannel::Durable, "workspace.fs_changed", &data);
+}
+
+pub(super) fn publish_agent(
+    feed: &EventFeed,
+    space: &Space,
+    path: &str,
+    op: &str,
+    etag: Option<&str>,
+) {
+    let mut data = json!({ "space_id": space.id, "path": path, "op": op, "source": "agent" });
     if let Some(etag) = etag {
         data["etag"] = Value::String(etag.to_owned());
     }

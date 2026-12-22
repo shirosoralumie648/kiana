@@ -6,6 +6,7 @@ let current = { mode: 'agent' },
   atBottom = true;
 const drafts = new Map();
 const editor = providerEditor($, post);
+const renderConversation = conversationView($('messages'), post);
 const draftKey = (s) => s.scope + '/' + s.mode;
 function projects(rows) {
   $('projectPicker').hidden = rows.length < 2;
@@ -60,17 +61,80 @@ function approval(a) {
 }
 function review(file) {
   const box = card('文件改动');
+  const command = (choice) => post('reviewAction', { path: file.path, choice });
+  const labels = {
+    added: '新增',
+    deleted: '删除',
+    modified: '修改',
+    source_control_only: '源代码管理状态有变更',
+  };
   box.append(button(file.path, () => post('diff', { path: file.path })));
-  file.hunks.forEach((h, i) => {
-    const row = el('div', undefined, 'actions');
-    const choose = (choice) => post('hunk', { path: file.path, id: h.id, choice });
+  box.append(
+    el(
+      'div',
+      [
+        file.turnCount ? '合计 · ' + file.turnCount + ' 轮' : labels[file.status],
+        file.kind === 'binary' ? '二进制' : '',
+        file.pairedPath ? '可能重命名 · ' + file.pairedPath : '',
+        file.source === 'unknown' ? '可能是其他程序改的' : 'Agent 写入记录与当前内容一致',
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    ),
+  );
+  const row = el('div', undefined, 'actions');
+  if (file.kind === 'text' && file.status !== 'deleted')
+    row.append(button('查看差异', () => post('diff', { path: file.path, preview: true })));
+  if (!file.disposition && !file.turnCount) {
+    if (file.restorable) row.append(button('拒绝文件', () => command('revert')));
+    row.append(button('接受文件', () => command('accept'), true));
+  } else if (file.disposition) row.append(el('span', file.disposition === 'accept' ? '已接受' : '已拒绝'));
+  row.append(button('写意见', () => command('comment')));
+  box.append(row);
+  if (!file.disposition)
+    for (const hunk of file.hunks ?? []) {
+      const hunkRow = el('div', undefined, 'actions');
+      const choose = (choice) => post('hunk', { path: file.path, id: hunk.id, choice });
+      hunkRow.append(
+        el('span', '第 ' + hunk.line + ' 行'),
+        button('接受此处', () => choose('accept')),
+      );
+      if (file.restorable) hunkRow.append(button('拒绝此处', () => choose('revert')));
+      box.append(hunkRow);
+    }
+  return box;
+}
+function reviewBar(state) {
+  const box = card('改动审查');
+  const select = el('select');
+  select.setAttribute('aria-label', '选择审查轮次');
+  select.append(new Option('全部轮次', ''));
+  state.reviewTurns.forEach((turn, i) => select.append(new Option('第 ' + (i + 1) + ' 轮', turn)));
+  select.value = state.reviewSelected;
+  select.onchange = () => post('reviewTurn', { turn: select.value });
+  box.append(select);
+  const pending = state.changes.filter((file) => !file.disposition && !file.turnCount);
+  const index = pending.findIndex((file) => file.path === state.reviewPath);
+  const row = el('div', undefined, 'actions');
+  const action = (choice) => post('reviewAction', { choice });
+  if (pending.length)
     row.append(
-      el('span', '#' + (i + 1) + ' · 第 ' + Math.max(1, h.line) + ' 行'),
-      button('拒绝', () => choose('revert')),
-      button('接受并暂存', () => choose('accept'), true),
+      el('span', '第 ' + Math.max(1, index + 1) + ' 个文件，共 ' + pending.length + ' 个'),
+      button('上一处', () => action('previous')),
+      button('下一处', () => action('next')),
+      button('全部拒绝', () => action('revertAll')),
+      button('全部接受', () => action('acceptAll'), true),
     );
-    box.append(row);
-  });
+  if (state.reviewFeedback)
+    row.append(button('发送 ' + state.reviewFeedback + ' 条意见', () => action('feedback')));
+  if (state.canUndo) row.append(button('撤销上次还原', () => post('undo')));
+  box.append(row);
+  if (state.preexisting.length) {
+    const details = el('details');
+    details.append(el('summary', '本轮开始前已有的改动'));
+    state.preexisting.forEach(([path, status]) => details.append(el('div', path + ' · ' + status)));
+    box.append(details);
+  }
   return box;
 }
 function ticket(t) {
@@ -88,10 +152,7 @@ function ticket(t) {
   const box = card([t.project, states[t.state] || t.state].filter(Boolean).join(' · '));
   box.append(el('p', t.objective));
   if (t.projection) {
-    box.append(
-      el('p', t.projection.routeDetail.replaceAll('\n', ' · ')),
-      el('p', t.projection.resultDetail.replaceAll('\n', ' · ')),
-    );
+    box.append(el('p', t.projection.routeDetail), el('p', t.projection.resultDetail));
   }
   const row = el('div', undefined, 'actions');
   t.decisions.forEach((label, index) =>
@@ -219,12 +280,17 @@ function update(s) {
   $('error').hidden = !s.error;
   $('pending').hidden = !s.busy;
   $('pending').textContent = s.tool ? '使用工具 · ' + s.tool : '正在处理';
+  $('tool-output').hidden = !s.toolOutput;
+  $('tool-terminal').hidden = s.mode !== 'agent' || !s.toolOutput;
+  $('tool-terminal').onclick = () => post('conversationTerminal');
+  $('tool-output').textContent = s.toolOutput || '';
   $('stream').hidden = !s.partial;
   $('stream').textContent = s.partial;
-  render('messages', s.messages, (m) => el('article', m.text, m.role === 'user' ? 'user' : 'assistant'));
+  renderPlanning(s, post);
+  renderConversation(s.messages, s.scope + '/' + s.mode);
   render('tickets', s.tickets, ticket);
-  render('reviews', [...s.changes, ...(s.canUndo ? [null] : [])], (f) =>
-    f ? review(f) : button('撤销上次处理', () => post('undo')),
+  render('reviews', s.reviewTurns?.length ? [null, ...s.changes] : [], (file) =>
+    file ? review(file) : reviewBar(s),
   );
   render('approvals', s.approvals, approval);
   render(
@@ -235,7 +301,7 @@ function update(s) {
   updateSend();
   if (atBottom)
     requestAnimationFrame(() => {
-      $('scroll').scrollTop = $('scroll').scrollHeight;
+      if (atBottom) $('scroll').scrollTop = $('scroll').scrollHeight;
     });
 }
 $('scroll').onscroll = () => {

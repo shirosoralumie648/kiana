@@ -2,6 +2,12 @@
 
 use std::sync::Arc;
 
+#[path = "ide/checkpoints.rs"]
+mod checkpoints;
+
+#[path = "ide/planning.rs"]
+mod planning;
+
 use async_trait::async_trait;
 use kiana_session::agent_session::{AgentSession, AgentSessionEvent, AgentSessionUnsubscribe};
 use kiana_session_core::work_protocol::{
@@ -39,6 +45,9 @@ pub(in crate::daemon) struct LocalControl {
     session: Arc<AgentSession>,
     clock: ControlClock,
     focus_writer: Mutex<()>,
+    checkpoint_undo: Mutex<Option<checkpoints::Undo>>,
+    ask_only: std::sync::Mutex<Option<&'static str>>,
+    ide: Arc<crate::daemon::transport::Ide>,
     space_id: String,
     feed: EventFeed,
 }
@@ -105,6 +114,7 @@ impl LocalControl {
         shutdown: &CancellationToken,
         space_id: &str,
         feed: &EventFeed,
+        ide: Arc<crate::daemon::transport::Ide>,
     ) -> Self {
         let live = LiveAdapter::new(session.clone())
             .with_clock(Arc::clone(&clock))
@@ -121,6 +131,9 @@ impl LocalControl {
             session,
             clock,
             focus_writer: Mutex::new(()),
+            checkpoint_undo: Mutex::new(None),
+            ask_only: std::sync::Mutex::new(None),
+            ide,
             space_id: space_id.to_owned(),
             feed: feed.clone(),
         }
@@ -231,6 +244,15 @@ impl LocalControl {
         frame: Value,
         cancel: &CancellationToken,
     ) -> Value {
+        if matches!(
+            frame["method"].as_str(),
+            Some(planning::GET | planning::UPDATE)
+        ) {
+            return self.planning_rpc(client, &frame, cancel).await;
+        }
+        if let Some(method) = checkpoints::method(&frame) {
+            return self.checkpoint_rpc(client, method, &frame, cancel).await;
+        }
         if !matches!(
             frame["method"].as_str(),
             Some(

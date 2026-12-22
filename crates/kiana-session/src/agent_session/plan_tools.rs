@@ -349,7 +349,17 @@ impl super::AgentSession {
         path: Option<String>,
         content: String,
     ) -> Result<bool, AgentToolError> {
-        self.core.save_plan_content_edit(path, content, None)
+        self.core.save_plan_content_edit(path, content, None, None)
+    }
+
+    /// Save an inline plan edit only if the active plan still has the reviewed revision.
+    pub fn save_reviewed_plan(
+        &self,
+        revision: u64,
+        content: String,
+    ) -> Result<bool, AgentToolError> {
+        self.core
+            .save_plan_content_edit(None, content, None, Some(revision))
     }
 }
 
@@ -497,8 +507,14 @@ impl Core {
         path: Option<String>,
         content: String,
         file_session_id: Option<&str>,
+        reviewed_revision: Option<u64>,
     ) -> Result<bool, AgentToolError> {
         let mut current = lock(&self.plan_state);
+        if reviewed_revision
+            .is_some_and(|revision| !current.plan_mode || current.revision != revision)
+        {
+            return Err(tool_error("Plan changed since it was opened"));
+        }
         let unchanged = current.content.as_deref() == Some(content.as_str());
         if let Some(session_id) = file_session_id {
             if unchanged || plan_file::render_plan(&current, session_id) == content {

@@ -21,8 +21,8 @@ use super::paths::{Directory, relative_path, wire_path};
 
 pub(super) use blame::blame;
 pub(super) use commit::commit;
-pub(super) use diff::diff;
-pub(super) use hunk::{UndoStack, hunk, undo};
+pub(super) use diff::{Hunk, diff, hunks};
+pub(super) use hunk::{UndoStack, hunk, patch_sides, undo};
 use index::{object_id, output_line};
 
 const MAX_GIT_OUTPUT: u64 = 16 * 1024 * 1024;
@@ -277,6 +277,17 @@ pub(super) struct Facts {
     pub(super) ignored: BTreeSet<String>,
 }
 
+pub(super) type ReviewStatus = BTreeMap<String, ([u8; 2], Option<String>)>;
+
+impl Facts {
+    pub(super) fn review_signatures(&self) -> ReviewStatus {
+        self.changed
+            .iter()
+            .map(|item| (item.path.clone(), (item.code, item.old_path.clone())))
+            .collect()
+    }
+}
+
 struct Change {
     path: String,
     old_path: Option<String>,
@@ -290,6 +301,56 @@ struct StatusFile<'a> {
     old_path: Option<&'a str>,
     status: &'static str,
     staged: bool,
+}
+
+/// Tracked files and non-ignored untracked files, relative to this Space.
+pub(super) fn review_paths(root: &Path) -> Result<Option<BTreeSet<String>>, IdeError> {
+    let Some(repository) = Repository::discover(root)? else {
+        return Ok(None);
+    };
+    let output = repository.run(&[
+        "ls-files",
+        "-z",
+        "--full-name",
+        "-co",
+        "--exclude-standard",
+        "--",
+        ".",
+    ])?;
+    Ok(Some(
+        output
+            .split(|b| *b == 0)
+            .filter_map(|path| repository.relative(path))
+            .collect(),
+    ))
+}
+
+pub(super) fn stage_review_file(
+    root: &Path,
+    relative: &Path,
+    verify_worktree: impl Fn() -> Result<(), IdeError>,
+) -> Result<(), IdeError> {
+    let repository = Repository::discover(root)?.ok_or_else(git_failed)?;
+    let mut lock = index::IndexLock::acquire(&repository)?;
+    let copy = lock.current()?;
+    let path = wire_path(&repository.prefix.join(relative));
+    let old = git_output(index::index_command(&repository, &copy).args([
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-renames",
+        "--name-only",
+        "--",
+        &path,
+    ]))?;
+    if !old.is_empty() {
+        return Err(git_conflict("This file already has staged changes"));
+    }
+    verify_worktree()?;
+    git_output(index::index_command(&repository, &copy).args(["add", "-A", "--", &path]))?;
+    verify_worktree()?;
+    lock.prepare(&copy)?;
+    lock.install()
 }
 
 pub(super) fn facts(root: &Path, read_ignored: bool) -> Result<Facts, IdeError> {

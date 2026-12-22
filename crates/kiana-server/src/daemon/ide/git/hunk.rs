@@ -14,6 +14,7 @@ use super::super::{Space, files};
 use super::index::{IndexLock, entries, index_command, restore_entries};
 use super::{IdeError, Repository, git_conflict, git_failed, git_input, wire_path, workspace_file};
 use disk::DiskState;
+pub(in crate::daemon::transport::ide) use disk::patch_sides;
 use patch::SelectedHunk;
 
 const UNDO_STEPS: usize = 10;

@@ -195,7 +195,9 @@ fn create(
     result
 }
 
-fn patch_sides(patch: &str) -> Result<(Vec<u8>, Vec<u8>), IdeError> {
+pub(in crate::daemon::transport::ide) fn patch_sides(
+    patch: &str,
+) -> Result<(Vec<u8>, Vec<u8>), IdeError> {
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut previous = None;

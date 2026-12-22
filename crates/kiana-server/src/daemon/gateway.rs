@@ -284,6 +284,7 @@ impl LocalSession {
             shutdown,
             &space_id,
             &feed,
+            Arc::clone(&local.ide),
         ));
         let cockpit = Cockpit::new(session.clone(), space_id, feed, local);
         let _events = EventBinding(Some(control.subscribe()));

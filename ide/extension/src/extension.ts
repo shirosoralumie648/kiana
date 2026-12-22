@@ -59,6 +59,18 @@ export class Panel implements vscode.WebviewViewProvider {
         );
       }),
       register('undo', (p) => p.undo()),
+      register('reviewMenu', (p) => p.reviewMenu()),
+      register('reviewNext', (p) => p.reviewAction('next')),
+      register('reviewPrevious', (p) => p.reviewAction('previous')),
+      register('reviewAccept', (p) => p.reviewAction('accept')),
+      register('reviewReject', (p) => p.reviewAction('revert')),
+      register('reviewAcceptAll', (p) => p.reviewAction('acceptAll')),
+      register('reviewRejectAll', (p) => p.reviewAction('revertAll')),
+      register('reviewComment', (p) => p.reviewAction('comment')),
+      register('reviewFeedback', (p) => p.reviewAction('feedback')),
+      register('reviewCheckpoint', (p) => p.returnToCheckpoint()),
+      register('reviewUndoCheckpoint', (p) => p.undoCheckpoint()),
+
       vscode.workspace.onDidGrantWorkspaceTrust(() => this.sync()),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.sync()),
     );
@@ -113,8 +125,9 @@ export class Panel implements vscode.WebviewViewProvider {
     });
   }
   private select(project: Project) {
-    if (project !== this.current) this.current?.visible(false);
+    const previous = this.current;
     this.current = project;
+    if (project !== previous) previous?.visible(false);
     if (project.root) void this.context.workspaceState.update('selectedProject', project.storageKey);
     project.render();
     void project.safe(async () => {

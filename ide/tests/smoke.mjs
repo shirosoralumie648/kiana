@@ -1,5 +1,5 @@
 import { _electron as electron } from 'playwright';
-import { fixture, waitFor, saved, after, terminal } from './fixture.mjs';
+import { fixture, waitFor, before, after, terminal } from './fixture.mjs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readdirSync, readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -87,14 +87,9 @@ try {
   assert.equal(f.hosts().length, 1);
   assert.match(await page.title(), /Kiana IDE/);
   await shot('ready');
-  // Opening the panel resizes the diff editor and can replace the CodeLens
-  // anchors between pointer-down and command dispatch. Establish the layout
-  // first. Only click a live command, never retry an index mutation.
   await chat.locator('#activity').click();
   const panel = page.locator('.part.panel');
   await panel.getByText('进行中', { exact: true }).first().waitFor({ timeout: 4500 });
-  const action = (name) =>
-    page.locator('.monaco-diff-editor .codelens-decoration').getByRole('button', { name });
   const send = async (text) => {
     await chat.locator('#prompt').fill(text);
     await chat.locator('#send').click({ timeout: 5000 });
@@ -124,33 +119,24 @@ try {
   await approve.click({ timeout: 6000 });
   await sibling.done();
   await chat.locator('#reviews .card').first().waitFor({ timeout: 18000 });
-  await action(/接受并暂存.*1\/2/).waitFor({ timeout: 10000 });
-  await shot('diff');
+  assert.equal(await page.locator('.monaco-diff-editor').count(), 0);
   assert.equal(await chat.locator('#messages b').count(), 0);
-  assert.equal(await chat.locator('#reviews .actions').count(), 2);
-  await panel.getByText('2 处待审查', { exact: true }).waitFor({ timeout: 6000 });
+  await chat.locator('#messages').getByRole('heading', { name: 'Example' }).waitFor();
+  assert.equal(await chat.locator('#messages ol li').count(), 2);
+  assert.equal(await chat.locator('#messages pre code').textContent(), '\tlet hello = 1;');
+  await panel.getByText('待审查', { exact: true }).first().waitFor({ timeout: 6000 });
   await shot('activity');
-  await action(/接受并暂存.*1\/2/).click({ timeout: 6000 });
-  await waitFor(() => f.git('show', ':note.txt') === saved, 'Wrong index').catch(async (error) => {
-    console.log('Pending actions', await chat.locator('#reviews .actions').count());
-    console.log('Review message', await chat.locator('#error').allInnerTexts());
-    console.log('Staged files', f.git('diff', '--cached', '--name-only'));
-    throw error;
-  });
-  await waitFor(async () => (await chat.locator('#reviews .actions').count()) === 1, 'Wrong hunk count');
-  await shot('staged');
-  console.log('Staged first hunk');
-  await action(/拒绝并还原.*1\/1/).click({ timeout: 6000 });
-  await waitFor(() => f.read('note.txt') === saved, 'Did not revert second hunk');
-  await chat.getByText('撤销上次处理', { exact: true }).click({ timeout: 4500 });
-  await waitFor(() => f.read('note.txt') === after, 'Undo failed');
-  await chat
-    .locator('#reviews .card')
-    .getByRole('button', { name: '拒绝', exact: true })
-    .click({ timeout: 5000 });
-  await waitFor(() => f.read('note.txt') === saved, 'Could not restore rejected content');
+  await chat.getByRole('button', { name: '查看差异' }).click();
+  await page.locator('.monaco-diff-editor').waitFor();
+  await shot('diff');
+  await chat.getByRole('button', { name: '拒绝文件', exact: true }).click();
+  await waitFor(() => f.read('note.txt') === before, 'File rejection did not preserve the baseline');
+  await chat.getByRole('button', { name: '撤销上次还原', exact: true }).click();
+  await waitFor(() => f.read('note.txt') === after, 'Undo did not restore the reviewed disk bytes');
+  await chat.getByRole('button', { name: '接受文件', exact: true }).click();
+  assert.equal(f.git('show', ':note.txt'), before);
+  assert.equal(f.read('note.txt'), after);
   f.assertMine();
-  console.log('Undo and reject restored only second hunk');
   await send('Also write a new note');
   await approve.waitFor({ timeout: 15000 });
   await chat.locator('#terminal').click();

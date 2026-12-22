@@ -607,21 +607,7 @@ impl CheckpointManager {
         // 恢复前的内存快照。
         for relative in &to_restore {
             let absolute = workdir.join(relative);
-            let backup = match fs::read(&absolute) {
-                Ok(bytes) => FileBackup {
-                    relative: relative.clone(),
-                    existed: true,
-                    bytes: Some(bytes),
-                    mode: file_mode(&absolute),
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileBackup {
-                    relative: relative.clone(),
-                    existed: false,
-                    bytes: None,
-                    mode: None,
-                },
-                Err(error) => return Err(CheckpointError::Io(error)),
-            };
+            let backup = FileBackup::read(relative, &absolute)?;
             let unchanged =
                 ledger
                     .entry_by_relative(relative)
@@ -1048,6 +1034,20 @@ impl RestoreReport {
     pub fn rollback(self) -> Result<RollbackReport, CheckpointError> {
         self.transaction.rollback()
     }
+
+    /// The exact current states to compare before restoring the pre-rewind bytes.
+    pub fn into_undo_files(self) -> Vec<RestoreUndoFile> {
+        self.transaction
+            .backups
+            .into_iter()
+            .map(|backup| RestoreUndoFile {
+                path: backup.relative,
+                previous_bytes: backup.bytes,
+                previous_mode: backup.mode,
+                installed: backup.installed,
+            })
+            .collect()
+    }
 }
 
 /// 恢复前快照 + 内存备份。
@@ -1120,6 +1120,41 @@ struct FileBackup {
     existed: bool,
     bytes: Option<Vec<u8>>,
     mode: Option<u32>,
+    installed: Option<RestoredFileRevision>,
+}
+
+impl FileBackup {
+    fn read(relative: &str, absolute: &Path) -> Result<Self, CheckpointError> {
+        let (bytes, mode) = match fs::read(absolute) {
+            Ok(bytes) => (Some(bytes), file_mode(absolute)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            relative: relative.to_owned(),
+            existed: bytes.is_some(),
+            bytes,
+            mode,
+            installed: None,
+        })
+    }
+}
+
+/// An undo record for one file successfully changed during a checkpoint restore.
+#[derive(Debug)]
+pub struct RestoreUndoFile {
+    pub path: String,
+    pub previous_bytes: Option<Vec<u8>>,
+    pub previous_mode: Option<u32>,
+    pub installed: Option<RestoredFileRevision>,
+}
+
+/// Exact contents and available permissions installed when rewinding the file.
+#[derive(Debug, Clone)]
+pub struct RestoredFileRevision {
+    pub sha256: String,
+    pub size: u64,
+    pub mode: Option<u32>,
 }
 
 enum TakeOutcome {

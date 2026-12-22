@@ -2,6 +2,8 @@
 
 mod approvals;
 mod checkpoints;
+
+pub(crate) use checkpoints::checkpoint_action;
 mod prompt;
 mod session_files;
 mod settings;

@@ -85,6 +85,7 @@ pub use host::{AgentSessionFacade, RpcSessionHost};
 pub use runtime::{
     run_rpc_mode, run_rpc_mode_with_host, run_rpc_mode_with_io, run_rpc_mode_with_token,
 };
+pub(crate) use server::checkpoint_action;
 pub use server::{RpcServer, RunSignal};
 pub(crate) use session_events::{
     publish_scoped_session_event, publish_session_event, sanitize_session_text,

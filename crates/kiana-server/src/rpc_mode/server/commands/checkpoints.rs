@@ -1,7 +1,8 @@
 //! Enumerate the active branch only. Revalidate the leaf and exact turn
 //! mapping before restoration so a stale picker cannot restore a later turn.
 use super::{AgentSessionFacade, RpcResponse, success_response};
-use kiana_session::agent_session::rewind::RewindMode;
+use kiana_session::agent_session::{AgentSession, rewind::RewindMode};
+use kiana_session::checkpoint::RestoreUndoFile;
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -12,7 +13,15 @@ pub(super) async fn execute(
     command: &Value,
     id: Option<Value>,
 ) -> Result<Option<RpcResponse>, String> {
-    let session = host.agent_session();
+    let (result, _) = checkpoint_action(&host.agent_session(), name, command).await?;
+    Ok(Some(success_response(id, name, Some(result))))
+}
+
+pub(crate) async fn checkpoint_action(
+    session: &AgentSession,
+    name: &str,
+    command: &Value,
+) -> Result<(Value, Vec<RestoreUndoFile>), String> {
     if session.active_work().is_some() || session.on_pm_home() {
         return Err("请在独立的 Agent 项目会话中回退。".into());
     }
@@ -28,6 +37,7 @@ pub(super) async fn execute(
         return Err("当前对话已经变化，请重新选择回退点。".into());
     }
     let mappings = session.branch_checkpoint_mappings();
+    let mut undo = Vec::new();
     let result = if name == "list_checkpoints" {
         let mut text: HashMap<_, _> = session
             .get_user_messages_for_forking()
@@ -97,15 +107,19 @@ pub(super) async fn execute(
                 .map_err(|e| e.to_string())?;
             let c = report.code.as_ref();
             let cancelled = report.conversation.as_ref().is_some_and(|r| r.cancelled);
-            json!({
+            let result = json!({
                 "entryId":entry, "cancelled":cancelled,
                 "conversation":report.conversation.is_some() && !cancelled,
                 "restored":c.map(|r| &r.restored),
                 "userEdits":c.map(|r| &r.skipped_user_edits),
                 "untracked":c.map(|r| &r.skipped_no_ledger),
                 "unsupported":c.map(|r| &r.skipped_unsupported)
-            })
+            });
+            undo = report
+                .code
+                .map_or_else(Vec::new, |report| report.into_undo_files());
+            result
         }
     };
-    Ok(Some(success_response(id, name, Some(result))))
+    Ok((result, undo))
 }

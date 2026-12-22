@@ -12,6 +12,13 @@ use super::super::{AgentSession, Core, SessionPlanState, lock, setup::workspace_
 use super::tool_error;
 
 impl AgentSession {
+    /// Project the active plan for an interactive client without exposing file paths.
+    pub fn plan_for_review(&self) -> SessionPlanState {
+        let mut state = lock(&self.core.plan_state).clone();
+        state.path = None;
+        state
+    }
+
     /// Return the existing plan file or materialize a draft for an external editor.
     pub fn ensure_plan_file_for_edit(&self) -> Result<PathBuf, AgentToolError> {
         self.core
@@ -100,7 +107,7 @@ impl Core {
     fn save_editor_content(&self, path: &Path, content: String) -> Result<bool, AgentToolError> {
         let path = path_text(path).map_err(|error| tool_error(error.to_string()))?;
         let session_id = self.session_id();
-        self.save_plan_content_edit(Some(path.to_owned()), content, Some(&session_id))
+        self.save_plan_content_edit(Some(path.to_owned()), content, Some(&session_id), None)
     }
 
     pub(super) fn write_plan_file(&self, state: &SessionPlanState) -> io::Result<PathBuf> {

@@ -11,6 +11,15 @@ const REDACTED: &str = "[redacted]";
 
 /// Clean external display text and redact explicit secrets supplied by the caller.
 pub fn sanitize_text(text: &str, secrets: &[&str]) -> String {
+    sanitize_text_mode(text, secrets, false)
+}
+
+/// Preserve JSON-escaped layout for prose and code while retaining redaction.
+pub fn sanitize_multiline_text(text: &str, secrets: &[&str]) -> String {
+    sanitize_text_mode(text, secrets, true)
+}
+
+fn sanitize_text_mode(text: &str, secrets: &[&str], multiline: bool) -> String {
     let mut clean = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -34,6 +43,7 @@ pub fn sanitize_text(text: &str, secrets: &[&str]) -> String {
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}' => {}
+            '\n' | '\t' if multiline => clean.push(ch),
             ch if ch.is_control() => {}
             ch => clean.push(ch),
         }
@@ -126,19 +136,38 @@ fn skip_control_string(chars: &mut impl Iterator<Item = char>, allow_bell: bool)
 
 /// Recursively removes sensitive values and unsafe display content from a JSON value.
 pub fn sanitize_display(value: &mut Value, secrets: &[&str]) {
+    sanitize_display_inner(value, secrets, false)
+}
+
+fn sanitize_display_inner(value: &mut Value, secrets: &[&str], multiline: bool) {
     match value {
-        Value::String(text) => *text = sanitize_text(text, secrets),
+        Value::String(text) => *text = sanitize_text_mode(text, secrets, multiline),
         Value::Array(items) => {
             for item in items {
-                sanitize_display(item, secrets);
+                sanitize_display_inner(item, secrets, multiline);
             }
         }
         Value::Object(object) => {
             object.retain(|key, _| {
                 !sensitive_field(key) && !is_color_field(key) && sanitize_text(key, secrets) == *key
             });
-            for value in object.values_mut() {
-                sanitize_display(value, secrets);
+            for (key, value) in object {
+                let multiline = matches!(
+                    key.as_str(),
+                    "content"
+                        | "text"
+                        | "delta"
+                        | "output"
+                        | "reason"
+                        | "objective"
+                        | "description"
+                        | "summary"
+                        | "detail"
+                        | "plan"
+                        | "routeDetail"
+                        | "resultDetail"
+                );
+                sanitize_display_inner(value, secrets, multiline);
             }
         }
         _ => {}
@@ -288,4 +317,24 @@ fn link_component(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn prose_retains_layout_but_not_terminal_controls_or_credentials() {
+        let mut payload = serde_json::json!({
+            "result":{"entries":[{"message":{"content":[{"type":"text",
+            "text":"# Plan\n\t步骤\n\u{1b}[31mred\u{1b}[0m\u{202e}\nAuthorization:\tBearer secret\nend"}]}}]},
+            "routing":"keep\ncompact"
+        });
+        sanitize_display(&mut payload, &[]);
+        assert_eq!(
+            payload["result"]["entries"][0]["message"]["content"][0]["text"],
+            "# Plan\n\t步骤\nred\n[redacted]\nend"
+        );
+        assert_eq!(payload["routing"], "keepcompact");
+    }
 }

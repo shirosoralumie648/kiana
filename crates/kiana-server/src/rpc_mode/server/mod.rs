@@ -1,6 +1,8 @@
 //! Legacy RPC server state, command loop, and session event wiring.
 
 mod commands;
+
+pub(crate) use commands::checkpoint_action;
 mod extensions;
 mod shutdown;
 mod transport;

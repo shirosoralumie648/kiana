@@ -9,11 +9,13 @@ use hyper::{Request, Response, StatusCode};
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::ui::{
-    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, NotifyKind,
-    TerminalInputHandler, WidgetContent, WorkingIndicatorOptions,
+    ASK_USER_DECLINED, AskUserPromptAnswer, AskUserRequest, ExtensionUIDialogOptions,
+    ExtensionUiContext, ExtensionWidgetOptions, NotifyKind, PlanApprovalChoice,
+    PlanApprovalRequest, PlanReviewResponse, TerminalInputHandler, WidgetContent,
+    WorkingIndicatorOptions,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -26,9 +28,12 @@ use crate::event_feed::{EventChannel, EventFeed};
 use crate::lock_unpoisoned;
 
 pub(super) const RESPOND_PATH: &str = "/extension/ui/respond";
+pub(super) const PENDING_PATH: &str = "/extension/ui/pending";
 pub(super) const UI_REQUEST: &str = "extension.ui.request";
 pub(super) const UI_CLOSED: &str = "extension.ui.closed";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+mod planning;
+
 const MAX_PENDING: usize = 128;
 
 #[derive(Default)]
@@ -38,6 +43,7 @@ pub(super) struct UiBridge {
 
 struct Pending {
     expected: AnswerKind,
+    view: Option<Value>,
     sender: oneshot::Sender<Answer>,
     deadline: Instant,
     signal: CancellationToken,
@@ -48,12 +54,16 @@ enum AnswerKind {
     Confirm,
     Text,
     Select(Vec<String>),
+    AskUser(AskUserRequest),
+    PlanApproval,
 }
 
 enum Answer {
     Confirmed(bool),
     Text(String),
     Cancelled,
+    Questions(Vec<AskUserPromptAnswer>),
+    Plan(PlanReviewResponse),
 }
 
 #[derive(Deserialize)]
@@ -64,17 +74,56 @@ struct Reply {
     cancelled: bool,
     confirmed: Option<bool>,
     value: Option<String>,
+    answers: Option<Vec<AskUserPromptAnswer>>,
+    feedback: Option<String>,
 }
 
 impl Reply {
     fn answer(self, expected: &AnswerKind) -> Option<Answer> {
-        match (self.cancelled, self.confirmed, self.value, expected) {
-            (true, None, None, _) => Some(Answer::Cancelled),
-            (false, Some(value), None, AnswerKind::Confirm) => Some(Answer::Confirmed(value)),
-            (false, None, Some(value), AnswerKind::Text) => Some(Answer::Text(value)),
-            (false, None, Some(value), AnswerKind::Select(options)) if options.contains(&value) => {
+        if self.cancelled {
+            return (self.confirmed.is_none()
+                && self.value.is_none()
+                && self.answers.is_none()
+                && self.feedback.is_none())
+            .then_some(Answer::Cancelled);
+        }
+        if self.feedback.as_ref().is_some_and(|text| {
+            !matches!(expected, AnswerKind::PlanApproval)
+                || self.value.as_deref() != Some("keep_planning")
+                || text.trim().is_empty()
+                || text.len() > 8192
+        }) {
+            return None;
+        }
+        if let Some(answers) = self.answers {
+            return match expected {
+                AnswerKind::AskUser(request)
+                    if self.confirmed.is_none()
+                        && self.value.is_none()
+                        && planning::valid_answers(request, &answers) =>
+                {
+                    Some(Answer::Questions(answers))
+                }
+                _ => None,
+            };
+        }
+        match (self.confirmed, self.value, expected) {
+            (Some(value), None, AnswerKind::Confirm) => Some(Answer::Confirmed(value)),
+            (None, Some(value), AnswerKind::Text) => Some(Answer::Text(value)),
+            (None, Some(value), AnswerKind::Select(options)) if options.contains(&value) => {
                 Some(Answer::Text(value))
             }
+            (None, Some(value), AnswerKind::PlanApproval) => match value.as_str() {
+                "accept_manual" => Some(Answer::Plan(PlanReviewResponse {
+                    choice: PlanApprovalChoice::AcceptManual,
+                    feedback: None,
+                })),
+                "keep_planning" => Some(Answer::Plan(PlanReviewResponse {
+                    choice: PlanApprovalChoice::KeepPlanning,
+                    feedback: self.feedback,
+                })),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -151,9 +200,16 @@ struct UiEvent<'a> {
     request: Option<UiRequest>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 enum UiRequest {
+    AskUser {
+        request: AskUserRequest,
+    },
+    PlanApproval {
+        strict: bool,
+    },
+
     Confirm {
         title: String,
         message: String,
@@ -228,16 +284,31 @@ impl HttpExtensionUiContext {
         request: Option<UiRequest>,
         timeout: Option<Duration>,
     ) -> bool {
-        let event = UiEvent {
+        self.feed
+            .publish(
+                EventChannel::Volatile,
+                kind,
+                &self.event(id, request, timeout),
+            )
+            .is_ok()
+    }
+
+    fn event(&self, id: Uuid, request: Option<UiRequest>, timeout: Option<Duration>) -> Value {
+        let sensitive = matches!(request, Some(UiRequest::AskUser { .. }));
+        let mut event = json!(UiEvent {
             request_id: id.to_string(),
             space_id: &self.space_id,
             session_id: &self.session_id,
             timeout_ms: timeout.map(|duration| duration.as_millis() as u64),
             request,
-        };
-        self.feed
-            .publish(EventChannel::Volatile, kind, &event)
-            .is_ok()
+        });
+        if sensitive {
+            kiana_session_core::work_protocol::sanitize::sanitize_display(
+                &mut event["request"],
+                &[],
+            );
+        }
+        event
     }
 
     async fn dialog(
@@ -248,10 +319,15 @@ impl HttpExtensionUiContext {
     ) -> Option<Answer> {
         let options = options.unwrap_or_default();
         let signal = options.signal.unwrap_or_default();
-        // UI requests are volatile. With no receiver they cannot be answered.
+        // Plan and question dialogs can be recovered by an authorized client
+        // after a connection drops. Generic extension UI retains its policy.
+        let recoverable = matches!(
+            request,
+            UiRequest::AskUser { .. } | UiRequest::PlanApproval { .. }
+        );
         if self.shutdown.is_cancelled()
             || signal.is_cancelled()
-            || self.feed.subscriber_count() == 0
+            || (!recoverable && self.feed.subscriber_count() == 0)
         {
             return None;
         }
@@ -264,6 +340,8 @@ impl HttpExtensionUiContext {
         let id = Uuid::new_v4();
         let (sender, receiver) = oneshot::channel();
         let deadline = Instant::now() + timeout;
+        let view = recoverable.then(|| self.event(id, Some(request.clone()), Some(timeout)));
+
         {
             let mut pending = lock_unpoisoned(&self.bridge.pending);
             if pending.len() >= MAX_PENDING {
@@ -273,6 +351,7 @@ impl HttpExtensionUiContext {
                 id,
                 Pending {
                     expected,
+                    view,
                     sender,
                     deadline,
                     signal: signal.clone(),
@@ -281,7 +360,7 @@ impl HttpExtensionUiContext {
             );
         }
         let _dialog = Dialog { ui: self, id };
-        if !self.publish(UI_REQUEST, id, Some(request), Some(timeout)) {
+        if !self.publish(UI_REQUEST, id, Some(request), Some(timeout)) && !recoverable {
             return None;
         }
         tokio::select! {
@@ -309,6 +388,34 @@ impl HttpExtensionUiContext {
 }
 
 impl ExtensionUiContext for HttpExtensionUiContext {
+    fn ask_user(
+        &self,
+        request: AskUserRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
+        planning::ask_user(self, request, opts)
+    }
+
+    fn plan_approval(
+        &self,
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanApprovalChoice, String>> {
+        Box::pin(async move {
+            self.review_plan(request, opts)
+                .await
+                .map(|review| review.choice)
+        })
+    }
+
+    fn review_plan(
+        &self,
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanReviewResponse, String>> {
+        planning::review_plan(self, request, opts)
+    }
+
     fn select(
         &self,
         title: &str,

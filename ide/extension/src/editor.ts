@@ -2,12 +2,19 @@ import * as vscode from 'vscode';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { changedLine, projectPath, Review } from './review';
-import { Approval, reviewable } from './host';
+import { Approval, displayArgs, reviewable } from './host';
 
 export class EditorReview implements vscode.TextDocumentContentProvider, vscode.CodeLensProvider {
   private readonly lenses = new vscode.EventEmitter<void>();
   readonly onDidChangeCodeLenses = this.lenses.event;
+  private readonly status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
   private readonly originals = new Map<string, string>();
+  private readonly changedLines = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    backgroundColor: new vscode.ThemeColor('diffEditor.insertedLineBackground'),
+    overviewRulerColor: new vscode.ThemeColor('editorOverviewRuler.modifiedForeground'),
+    overviewRulerLane: vscode.OverviewRulerLane.Left,
+  });
   constructor(
     private root: string,
     private review: Review,
@@ -18,6 +25,10 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
       vscode.languages.registerCodeLensProvider({ scheme: 'file' }, this),
       vscode.workspace.onDidCloseTextDocument((doc) => this.originals.delete(doc.uri.toString())),
       this.lenses,
+      this.status,
+      this.changedLines,
+      vscode.window.onDidChangeVisibleTextEditors(() => this.changed()),
+      vscode.workspace.onDidChangeTextDocument(() => this.decorate()),
     );
   }
   private readonly resources: vscode.Disposable;
@@ -29,7 +40,50 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
     this.originals.clear();
   }
   changed() {
+    this.repaint();
+    for (const editor of vscode.window.visibleTextEditors) {
+      const doc = editor.document;
+      const path = doc.uri.scheme === 'file' && projectPath(this.root, doc.fileName);
+      const item = path ? this.review.changes.get(path) : undefined;
+      if (item?.kind === 'text' && !item.preview && !item.combinedFrom) {
+        void this.review.preview(item).then(
+          () => this.repaint(),
+          () => {},
+        );
+      }
+    }
+  }
+  private repaint() {
     this.lenses.fire();
+    this.decorate();
+  }
+  private decorate() {
+    for (const editor of vscode.window.visibleTextEditors) {
+      const doc = editor.document;
+      const path = doc.uri.scheme === 'file' && projectPath(this.root, doc.fileName);
+      const item = path ? this.review.changes.get(path) : undefined;
+      const preview = item?.preview;
+      const lines =
+        !item?.disposition && preview?.after === doc.getText()
+          ? preview.hunks
+              .filter((h) => !item?.acceptedHunks?.has(h.hunk_id))
+              .map((h) => doc.lineAt(Math.min(doc.lineCount, changedLine(h)) - 1).range)
+          : [];
+      editor.setDecorations(this.changedLines, lines);
+    }
+  }
+  updateStatus(current: string | undefined, enabled: boolean) {
+    const pending = [...this.review.changes.values()].filter((item) => !item.disposition);
+    if (!enabled || !pending.length) {
+      this.status.hide();
+      return;
+    }
+    const ordinal = Math.max(1, pending.findIndex((item) => item.path === current) + 1);
+    this.status.text = '$(diff) 第 ' + ordinal + ' 个文件，共 ' + pending.length + ' 个';
+    this.status.name = 'Kiana 改动审查';
+    this.status.tooltip = '打开键盘可操作的审查菜单';
+    this.status.command = 'kiana.reviewMenu';
+    this.status.show();
   }
   provideTextDocumentContent(uri: vscode.Uri) {
     return this.originals.get(uri.toString()) ?? '';
@@ -37,34 +91,62 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
   provideCodeLenses(doc: vscode.TextDocument) {
     const path = projectPath(this.root, doc.fileName);
     const change = path ? this.review.changes.get(path) : undefined;
-    // Never place an action over an unsaved or externally updated version.
-    if (!path || !change || doc.isDirty || doc.getText() !== change.after) return [];
-    return change.hunks.flatMap((h, index) => {
-      const start = Math.min(change.after.split('\n').length - 1, changedLine(h) - 1);
-      const range = doc.lineAt(Math.min(start, doc.lineCount - 1)).range;
-      return [
-        ['accept', '✓ 接受并暂存'],
-        ['revert', '× 拒绝并还原'],
+    if (!path || !change || change.disposition || change.combinedFrom || doc.isDirty) return [];
+    const range = doc.lineAt(0).range;
+    const actions = (target: vscode.Range, id: string, name: string) =>
+      [
+        ['accept', '接受'],
+        ['revert', '拒绝'],
       ].map(
         ([action, title]) =>
-          new vscode.CodeLens(range, {
-            title: title + ' · ' + (index + 1) + '/' + change.hunks.length,
+          new vscode.CodeLens(target, {
+            title: 'Kiana · ' + title + name,
             command: 'kiana.hunk',
-            arguments: [this.scope, path, h.hunk_id, action],
+            arguments: [this.scope, path, id, action],
           }),
       );
-    });
+    const hunks =
+      change.status === 'modified' && change.preview?.after === doc.getText()
+        ? change.preview.hunks.filter((h) => !change.acceptedHunks?.has(h.hunk_id))
+        : [];
+    return [
+      ...actions(range, 'file', '文件'),
+      ...hunks.flatMap((h) =>
+        actions(doc.lineAt(Math.min(doc.lineCount, changedLine(h)) - 1).range, h.hunk_id, '此处'),
+      ),
+    ];
   }
-  async open(path: string) {
+  async open(path: string, preview = false) {
     const change = this.review.changes.get(path);
     if (!change) return;
+    if (change.kind === 'unsupported') {
+      void vscode.window.showInformationMessage('此路径不是普通文件。请通过项目文件管理器查看。');
+      return;
+    }
     const real = vscode.Uri.file(join(this.root, path));
+    if (change.status !== 'deleted' && change.kind === 'text' && !preview) {
+      await vscode.commands.executeCommand('vscode.open', real);
+      if (change.kind === 'text') {
+        await this.review.preview(change);
+        this.changed();
+      }
+      return;
+    }
+    const data = await this.review.preview(change);
     const original = real.with({ scheme: this.scheme, query: randomUUID() });
-    this.originals.set(original.toString(), change.before);
-    await vscode.commands.executeCommand('vscode.diff', original, real, 'Kiana · ' + path, {
+    this.originals.set(original.toString(), data.before ?? data.beforeHex ?? '此历史文件超出预览范围。');
+    if (change.status === 'deleted') {
+      await vscode.commands.executeCommand('vscode.open', original);
+      return;
+    }
+    const after = original.with({ query: randomUUID() });
+    this.originals.set(after.toString(), data.after ?? data.afterHex ?? '此文件超出预览范围。');
+    if (!preview || (data.after === null && !data.afterHex)) {
+      await vscode.commands.executeCommand('vscode.open', after);
+      return;
+    }
+    await vscode.commands.executeCommand('vscode.diff', original, after, 'Kiana · ' + path, {
       preview: true,
-      preserveFocus: false,
-      viewColumn: vscode.ViewColumn.One,
     });
   }
 }
@@ -95,16 +177,6 @@ export class Activity implements vscode.TreeDataProvider<vscode.TreeItem> {
   }
 }
 
-export function displayArgs(item: Approval) {
-  if (item.payload.truncated || !item.args) return '参数已隐藏或过长，无法放行。';
-  const value = item.args as Record<string, unknown>;
-  return Object.keys(value).length === 1 &&
-    typeof value.arguments_json === 'string' &&
-    item.affected_resources.some((r) => r.includes('"edit_preview_json":true'))
-    ? value.arguments_json
-    : JSON.stringify(value, null, 2);
-}
-
 function plain(value: string) {
   return value
     .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
@@ -117,12 +189,15 @@ export class ApprovalTerminal implements vscode.Pseudoterminal {
   private out = new vscode.EventEmitter<string>();
   readonly onDidWrite = this.out.event;
   private current: Approval | undefined;
+  private plan: string | undefined;
   private opened = false;
   private submitting = false;
   private last = '';
   constructor(
     private cards: () => Approval[],
     private decide: (a: Approval, allow: boolean) => Promise<boolean>,
+    private planId: () => string | undefined,
+    private decidePlan: (id: string, accept: boolean) => Promise<boolean>,
   ) {}
   open() {
     this.opened = true;
@@ -136,14 +211,20 @@ export class ApprovalTerminal implements vscode.Pseudoterminal {
   refresh() {
     if (!this.opened || this.submitting) return;
     const item = this.cards()[0];
-    const key = item ? item.approval_id + '-' + item.decision_seq : 'none';
+    const plan = !item ? this.planId() : undefined;
+    const key = item ? item.approval_id + '-' + item.decision_seq : (plan ?? 'none');
     if (key === this.last) {
       this.current = item;
       return;
     }
-    if (this.current) this.out.fire('\r\n该请求已在其他端处理或过期。\r\n');
+    if (this.current || this.plan) this.out.fire('\r\n该请求已在其他端处理或过期。\r\n');
     this.current = item;
     this.last = key;
+    this.plan = plan;
+    if (plan) {
+      this.out.fire('\r\n计划等待批准，可在面板查看计划文档。\r\n[Y] 批准并开始   [N] 继续修改\r\n');
+      return;
+    }
     if (!item) {
       this.out.fire('\r\n等待新的审批…\r\n');
       return;
@@ -157,13 +238,16 @@ export class ApprovalTerminal implements vscode.Pseudoterminal {
   }
   handleInput(input: string) {
     const card = this.current;
-    if (!card || this.submitting || !/^[yYnN]$/.test(input)) return;
+    const plan = this.plan;
+    if ((!card && !plan) || this.submitting || !/^[yYnN]$/.test(input)) return;
     const allow = input.toLowerCase() === 'y';
-    if (allow && !reviewable(card)) return;
+    if (card && allow && !reviewable(card)) return;
     this.submitting = true;
-    void this.decide(card, allow)
+    void (card ? this.decide(card, allow) : this.decidePlan(plan!, allow))
       .then((ok) => {
-        this.out.fire(ok ? (allow ? '已允许一次\r\n' : '已拒绝\r\n') : '未提交，请核对最新状态。\r\n');
+        this.out.fire(
+          ok ? (card && allow ? '已允许一次\r\n' : '已提交决定\r\n') : '未提交，请核对最新状态。\r\n',
+        );
       })
       .finally(() => {
         this.current = undefined;

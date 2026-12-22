@@ -103,6 +103,61 @@
         "command": "kiana.undo",
         "title": "撤销最近的差异处理",
         "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewNext",
+        "title": "审查下一文件",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewPrevious",
+        "title": "审查上一文件",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewAccept",
+        "title": "接受当前文件",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewReject",
+        "title": "拒绝当前文件",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewAcceptAll",
+        "title": "接受所有审查文件",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewRejectAll",
+        "title": "拒绝所有审查文件",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewComment",
+        "title": "为当前文件写审查意见",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewFeedback",
+        "title": "发送审查意见",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewCheckpoint",
+        "title": "按轮回退 Agent",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewUndoCheckpoint",
+        "title": "恢复回退前的 Agent 状态",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.reviewMenu",
+        "title": "打开改动审查菜单",
+        "category": "Kiana"
       }
     ],
     "menus": {
@@ -132,6 +187,17 @@
       "window.title": "${dirty}${activeEditorShort}${separator}${rootName}${separator}${appName}",
       "git.openRepositoryInParentFolders": "never",
       "diffEditor.codeLens": true
+    },
+    "configuration": {
+      "title": "Kiana",
+      "properties": {
+        "kiana.review.stageOnAccept": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "接受本轮已确认来源且原本干净的文件时，将整个文件放入 Git 暂存区。"
+        }
+      }
     }
   }
 }

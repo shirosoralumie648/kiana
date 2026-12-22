@@ -9,6 +9,7 @@ pub(super) mod models_api;
 mod paths;
 pub(super) mod relations_api;
 mod replace;
+mod review;
 mod search;
 mod space;
 pub(in crate::daemon) mod tool_paths;
@@ -112,7 +113,7 @@ impl Ide {
         if relative.as_os_str().is_empty() {
             return None;
         }
-        paths::resolve(&space.root, &relative, true).ok()?;
+        paths::validate_planned_path(&space.root, &relative).ok()?;
         Some(paths::wire_path(&relative))
     }
 
@@ -144,7 +145,7 @@ impl Ide {
             .flatten();
         let etag = value.as_ref().and_then(|value| value["etag"].as_str());
         let operation = if deleted { "delete" } else { "write" };
-        files::publish(feed, &space, operation, Path::new(path), None, etag);
+        files::publish_agent(feed, &space, path, operation, etag);
     }
 
     pub(super) fn validate_anchor_path(&self, space_id: &str, path: &str) -> Result<(), IdeError> {
@@ -258,6 +259,21 @@ impl Ide {
             Route::Open => self.open(parse(body)?),
             Route::InSpace { id, endpoint } => {
                 let space = self.space(&id)?;
+                if matches!(
+                    endpoint,
+                    SpaceEndpoint::ReviewStart
+                        | SpaceEndpoint::ReviewFinish
+                        | SpaceEndpoint::ReviewFile
+                        | SpaceEndpoint::ReviewRestore
+                ) && space.id != self.default.id
+                    && !space.trusted()
+                {
+                    return Err(IdeError::new(
+                        StatusCode::FORBIDDEN,
+                        "E_REVIEW_UNTRUSTED",
+                        "Trust this Space before reviewing an Agent turn",
+                    ));
+                }
                 let (_writer, _reader) = match endpoint {
                     SpaceEndpoint::Write
                     | SpaceEndpoint::FileOp
@@ -265,7 +281,8 @@ impl Ide {
                     | SpaceEndpoint::GitUndo
                     | SpaceEndpoint::GitCommit
                     | SpaceEndpoint::Replace
-                    | SpaceEndpoint::ReplaceUndo => (
+                    | SpaceEndpoint::ReplaceUndo
+                    | SpaceEndpoint::ReviewRestore => (
                         Some(self.mutation.write().expect("workspace mutations")),
                         None,
                     ),
@@ -320,6 +337,10 @@ impl Ide {
                     SpaceEndpoint::GitCommit => git::commit(&space.root, parse(body)?),
                     SpaceEndpoint::Replace => replace::replace(&space, parse(body)?, feed),
                     SpaceEndpoint::ReplaceUndo => replace::undo(&space, parse(body)?, feed),
+                    SpaceEndpoint::ReviewStart => review::start(&space),
+                    SpaceEndpoint::ReviewFinish => review::finish(&space, parse(body)?),
+                    SpaceEndpoint::ReviewFile => review::file(&space, parse(body)?),
+                    SpaceEndpoint::ReviewRestore => review::restore(&space, parse(body)?, feed),
                 }
             }
         }
@@ -481,6 +502,10 @@ enum SpaceEndpoint {
     Search,
     Replace,
     ReplaceUndo,
+    ReviewStart,
+    ReviewFinish,
+    ReviewFile,
+    ReviewRestore,
     Pin,
     ExcludeMemory,
     Trust,
@@ -511,6 +536,10 @@ impl Route {
             (&Method::GET, "search") => SpaceEndpoint::Search,
             (&Method::POST, "replace") => SpaceEndpoint::Replace,
             (&Method::POST, "replace/undo") => SpaceEndpoint::ReplaceUndo,
+            (&Method::POST, "review/start") => SpaceEndpoint::ReviewStart,
+            (&Method::POST, "review/finish") => SpaceEndpoint::ReviewFinish,
+            (&Method::POST, "review/file") => SpaceEndpoint::ReviewFile,
+            (&Method::POST, "review/restore") => SpaceEndpoint::ReviewRestore,
             (&Method::POST, "context/pin") => SpaceEndpoint::Pin,
             (&Method::POST, "context/exclude-memory") => SpaceEndpoint::ExcludeMemory,
             (&Method::POST, "trust") => SpaceEndpoint::Trust,
