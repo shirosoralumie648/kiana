@@ -1,6 +1,6 @@
 # ADR-W11 双向 ACP 与 Protocol v3 的统一控制面
 
-> 当前模块归属。RPC、ACP 与 v3 控制实现位于 `kiana-server`。`kiana-desktop-core` 是遗留 workspace 库，不属于当前 VS Code 扩展的终端启动路径。本 ADR 保留外部客户端控制面设计与已实现 ACP 路径。
+> 当前模块归属。RPC、ACP 与 v3 控制实现位于 `kiana-server`。[ADR-021](ADR-021-KIANA-IDE.md) 的 Kiana IDE 原生模块复用 `kiana-desktop-core` 的本地 Host 监督与事件恢复。VS Code 启动扩展通过集成终端启动 CLI。本 ADR 保留外部客户端控制面设计与已实现 ACP 路径。
 
 ## 状态
 
