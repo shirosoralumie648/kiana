@@ -21,8 +21,9 @@ LIGHT = ("docs/**", "AGENTS.md", "CLAUDE.md", "README.md", "SECURITY.md", ".gith
          "scripts/check_dev_rules.py", "scripts/check_wiki_status.py", "scripts/test_check_dev_*.py",
          "scripts/test_check_wiki_status.py")
 # These may name a document too. They also run in gate-contract, or do not run at all.
-READERS_ALWAYS_RUN = LIGHT + ("**/*.md", "scripts/check_*.py", "scripts/test_check_*.py", "scripts/comment_audit.py",
-                              "scripts/release.py", "scripts/test_release*.py", ".github/workflows/*")
+READERS_ALWAYS_RUN = LIGHT + ("**/*.md", "scripts/ci_scope.py", "scripts/check_*.py", "scripts/test_check_*.py",
+                              "scripts/comment_audit.py", "scripts/release.py", "scripts/test_release*.py",
+                              ".github/workflows/*")
 COMMENT = re.compile(r"\s*(?://|\*|#(?!!?\[))")
 
 

@@ -152,11 +152,13 @@ class Workflows(unittest.TestCase):
         needs = re.search(r"needs: \[(.+)\]", jobs["gate-red"])[1].split(", ")
         self.assertEqual(set(needs), set(jobs) - {"gate-red"})
 
-    def test_every_listed_file_exists(self):
+    def test_every_listed_file_exists_and_can_be_skipped(self):
         names = devloop.git("ls-files", root=devloop.ROOT).splitlines()
         for pattern in ci_scope.LIGHT:
             with self.subTest(pattern=pattern):
                 self.assertTrue(any(devloop.matches(name, [pattern]) for name in names))
+                if "*" not in pattern:
+                    self.assertEqual(ci_scope.readers(pattern), [])
 
 
 if __name__ == "__main__":
