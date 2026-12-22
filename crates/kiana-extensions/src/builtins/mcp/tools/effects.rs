@@ -321,7 +321,7 @@ pub(super) async fn observe(
     .await;
 }
 
-async fn observe_with<'a>(
+pub(super) async fn observe_with<'a>(
     contract: &Readback,
     resolve: &ResolveRead,
     write_id: &str,

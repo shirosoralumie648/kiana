@@ -394,3 +394,6 @@ async fn schema_mismatch_keeps_server_error_and_rejects_coercion() {
     assert!(output_text(&converted).contains("received string"));
     assert_eq!(converted.structured_content.unwrap()["isError"], true);
 }
+
+#[path = "wire_tests.rs"]
+mod wire;
