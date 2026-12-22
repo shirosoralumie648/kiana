@@ -8,9 +8,12 @@ use kiana_mcp::Tool;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::builtins::mcp::config::{McpExposure, get_mcp_tool_exposure};
+use crate::builtins::mcp::config::{
+    McpExposure, McpServerScope, config_to_value, get_mcp_tool_exposure,
+};
 use crate::builtins::mcp::filter::McpToolFilter;
 use crate::builtins::mcp::metadata::limit_mcp_metadata;
+use crate::builtins::mcp::tools::effects::EffectContract;
 use crate::builtins::mcp::tools::{
     create_mcp_tool_name, normalized_mcp_tool_name, normalized_tool_output_schema, to_parameters,
 };
@@ -66,6 +69,7 @@ pub(super) struct CatalogTool {
     pub(super) auto_deferred: bool,
     schema_tokens: usize,
     pub(super) input_schema_fingerprint: [u8; 32],
+    pub(super) effects: EffectContract,
 }
 
 pub(super) fn input_schema_fingerprint(schema: &Map<String, Value>) -> [u8; 32] {
@@ -281,6 +285,14 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
         .as_ref()
         .map_or(0.0, |connection| connection.timeout_ms());
     let filter = McpToolFilter::from_config(&entry.config);
+    let contracts = matches!(
+        entry.scope,
+        Some(McpServerScope::Global | McpServerScope::Local)
+    )
+    .then(|| config_to_value(&entry.config).remove("kianaEffects"))
+    .flatten()
+    .and_then(|value| value.as_object().cloned())
+    .unwrap_or_default();
     let mut seen = HashSet::new();
     server
         .connection
@@ -292,6 +304,22 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
             let input_schema_fingerprint = input_schema_fingerprint(&tool.input_schema);
             let (schema_tokens, over_limit) = limit_schema(&mut tool);
             let auto_deferred = over_limit && configured != McpExposure::Hidden;
+            let mut effects = contracts
+                .get(&tool.name)
+                .cloned()
+                .and_then(|value| serde_json::from_value::<EffectContract>(value).ok())
+                .unwrap_or_default();
+            effects.idempotency_argument = effects.idempotency_argument.filter(|name| {
+                tool.input_schema
+                    .get("properties")
+                    .and_then(|map| map.get(name))
+                    .and_then(|schema| schema.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("string")
+            });
+            effects.readback = effects
+                .readback
+                .filter(|read| read.valid() && read.tool != tool.name);
             CatalogTool {
                 server: entry.name.clone(),
                 tool,
@@ -305,6 +333,7 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
                 auto_deferred,
                 schema_tokens,
                 input_schema_fingerprint,
+                effects,
             }
         })
 }

@@ -108,10 +108,14 @@ use crate::builtins::mcp::config::McpExposure;
 use crate::builtins::mcp::metadata::{is_invisible, limit_mcp_metadata, sanitize_mcp_text};
 
 mod conversion;
+pub(super) mod effects;
+mod execution;
 mod output;
 mod output_schema;
+pub(super) mod recovery;
 mod tool_definition_schema;
 use conversion::convert_mcp_result_with_schema;
+use execution::McpToolExecutable;
 pub use output::{MCP_OUTPUT_MAX_BYTES, limit_mcp_content};
 use output_schema::check_structured_output;
 pub(super) use tool_definition_schema::normalized_tool_output_schema;
@@ -315,6 +319,18 @@ pub trait McpToolCaller: Send + Sync {
         args: Value,
         options: &McpRequestOptions,
     ) -> Result<CallToolResult, McpTransportError>;
+
+    /// Report when control enters the potentially remote dispatch path.
+    async fn call_tool_tracked(
+        &self,
+        name: &str,
+        args: Value,
+        options: &McpRequestOptions,
+        dispatched: &(dyn Fn() + Send + Sync),
+    ) -> Result<CallToolResult, McpTransportError> {
+        dispatched();
+        self.call_tool(name, args, options).await
+    }
 }
 
 /// `mcp__<server>__<tool>`：清洗并在过长时追加哈希后缀。与 Codex 一致，`[A-Za-z0-9_]` 之外的
@@ -1094,101 +1110,6 @@ pub struct McpToolDefinitionOptions {
     pub readable_resources: Option<ReadableResourcesFn>,
 }
 
-/// 执行一个 MCP 工具定义。
-///
-/// `ToolDefinition::execute` 是 `Arc<dyn ToolDefinitionExecute>`，需要一个自持有的结构体
-/// 保存全部选项；每次执行都通过 [`McpGetClientFn`] 重新取连接，拿到的是当前连接而不是
-/// 注册时的快照。
-struct McpToolExecutable {
-    options: McpToolDefinitionOptions,
-}
-
-impl ToolDefinitionExecute for McpToolExecutable {
-    fn execute<'a>(
-        &'a self,
-        _tool_call_id: &'a str,
-        params: JsonValue,
-        signal: Option<&'a CancellationToken>,
-        on_update: Option<AgentToolUpdateCallback>,
-        _ctx: Arc<dyn ExtensionToolContextApi>,
-    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
-        Box::pin(async move {
-            // 阶段 1：取当前连接。服务器被禁用、仍在启动、工具已下架都在这里失败
-            // （错误由 mcp/index.rs 的 get_client 闭包构造），消息原样交给上层。
-            let options = &self.options;
-            let client = (options.get_client)()
-                .await
-                .map_err(|error| agent_error(error.to_string()))?;
-            // 阶段 2：参数归一化。TS 的 `params ?? {}`：模型没给参数时发送空对象而不是 null。
-            let args = if params.is_null() {
-                Value::Object(Map::new())
-            } else {
-                params
-            };
-            // 阶段 3：把服务器的进度通知转成一条文本更新。没有 on_update 时什么都不做，
-            // 但仍返回 Ok——“没人接收进度”不是传输错误。
-            let progress_server = options.server.clone();
-            let progress_tool = options.tool.name.clone();
-            let progress_update = on_update.clone();
-            let on_progress: kiana_mcp::client::ProgressCallback =
-                Arc::new(move |progress: &Value| {
-                    if let Some(on_update) = &progress_update {
-                        on_update(AgentToolResult {
-                            content: vec![text_block(progress_text(progress))],
-                            details: details_json(&progress_server, &progress_tool, None),
-                            structured_content: None,
-                            usage: None,
-                            is_error: None,
-                            terminate: None,
-                        });
-                    }
-                    Ok(())
-                });
-            // 取消令牌是共享句柄（Clone 不复制状态）；signal_reason 保持 None，对应裸 abort。
-            // timeout_ms 是单次请求的截止时间，收到进度通知会把它重置为“现在 + 同一个值”。
-            let request_options = McpRequestOptions {
-                signal: signal.cloned(),
-                signal_reason: None,
-                timeout_ms: Some(options.timeout_ms),
-                on_progress: Some(on_progress),
-            };
-            let result = client
-                .call_tool(&options.tool.name, args, &request_options)
-                .await
-                .map_err(|error| agent_error(error.to_string()))?;
-            // 阶段 4：转换前取一次“资源可读”快照（只影响 resource_link 的提示文本）。
-            let readable_resources = options
-                .readable_resources
-                .as_ref()
-                .map(|readable| readable())
-                .unwrap_or(false);
-            // 阶段 5：转换。save_output 为 None → 需要落盘时用默认临时文件。
-            convert_mcp_result_with_schema(
-                &options.server,
-                &options.tool.name,
-                result,
-                ConvertMcpResultOptions {
-                    save_output: None,
-                    readable_resources,
-                },
-                options
-                    .tool
-                    .output_schema
-                    .clone()
-                    .map(Value::Object)
-                    .or_else(|| options.tool.extra.get("outputSchema").cloned()),
-                options
-                    .tool
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| a.read_only_hint)
-                    == Some(true),
-            )
-            .await
-        })
-    }
-}
-
 /// 构造一个 MCP 工具定义。TS: `tools.ts#createMcpToolDefinition`。
 ///
 /// 输入是服务器在 `tools/list` 里声明的 `Tool`，输出是可直接注册的 `ToolDefinition`。
@@ -1206,6 +1127,22 @@ impl ToolDefinitionExecute for McpToolExecutable {
 /// `title` 取 `tool.title`，缺失时回退到 `annotations.title`；它不参与 trim，只用于
 /// 描述兜底。
 pub fn create_mcp_tool_definition(options: McpToolDefinitionOptions) -> ToolDefinition {
+    create_mcp_tool_definition_with_effects(
+        options,
+        effects::EffectContract::default(),
+        None,
+        effects::Effects::default(),
+        None,
+    )
+}
+
+pub(super) fn create_mcp_tool_definition_with_effects(
+    options: McpToolDefinitionOptions,
+    effect_contract: effects::EffectContract,
+    resolve_read: Option<effects::ResolveRead>,
+    effects: effects::Effects,
+    recovery_entrypoint: Option<recovery::RecoveryEntrypoint>,
+) -> ToolDefinition {
     let server = options.server.clone();
     let tool = options.tool.clone();
     let title = tool.title.clone().or_else(|| {
@@ -1250,7 +1187,13 @@ pub fn create_mcp_tool_definition(options: McpToolDefinitionOptions) -> ToolDefi
         default_active: None,
         prepare_loadout: None,
         execution_mode: None,
-        execute: Arc::new(McpToolExecutable { options }),
+        execute: Arc::new(McpToolExecutable {
+            options,
+            effect_contract,
+            resolve_read,
+            effects,
+            recovery_entrypoint,
+        }),
         #[cfg(feature = "tui")]
         render_call: renderers.render_call,
         #[cfg(feature = "tui")]

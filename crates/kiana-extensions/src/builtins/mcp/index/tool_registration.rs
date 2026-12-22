@@ -14,14 +14,17 @@ use kiana_mcp::protocol::types::Tool;
 use crate::builtins::codemode::tool::CODEMODE_TOOL_NAME;
 use crate::builtins::mcp::config::{McpExposure, get_mcp_tool_exposure};
 use crate::builtins::mcp::filter::check_tool_enabled;
+use crate::builtins::mcp::tools::effects::Effects;
 use crate::builtins::mcp::tools::{
-    McpGetClientFn, McpToolDefinitionOptions, create_mcp_tool_definition, create_mcp_tool_name,
+    McpGetClientFn, McpToolDefinitionOptions, create_mcp_tool_definition_with_effects,
+    create_mcp_tool_name,
 };
 use crate::builtins::tool_search::tool::TOOL_SEARCH_TOOL_NAME;
 
+use super::effect_entrypoints::{hints, read_resolver, recovery_resolver, resource_resolver};
 use super::resource_registration::{RESOURCE_TOOLS, resource_registration};
 use super::server_section::configured_exposures;
-use super::state_helpers::{find_server, resource_servers};
+use super::state_helpers::find_server;
 use super::tool_catalog::{
     CatalogTool, DirectBudget, collect_tools, connection_pending, input_schema_fingerprint,
     ready_servers, tool_order,
@@ -35,25 +38,23 @@ pub(super) struct RegisteredTool {
     definition: ToolDefinition,
 }
 
-fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> ToolDefinition {
-    let state_for_resources = Arc::downgrade(state);
-    let server_for_resources = entry.server.clone();
-    let readable_resources = Arc::new(move || {
-        state_for_resources.upgrade().is_some_and(|state| {
-            resource_servers(&state)
-                .iter()
-                .any(|server| server.name() == server_for_resources)
-        })
-    });
+fn build_definition(
+    state: &SharedState,
+    name: &str,
+    entry: &CatalogTool,
+    effects: Effects,
+) -> ToolDefinition {
     let state_for_client = Arc::downgrade(state);
     let server_for_client = entry.server.clone();
     let tool_for_client = entry.tool.name.clone();
     let schema_for_client = entry.input_schema_fingerprint;
+    let annotations = entry.tool.annotations.clone();
     let get_client: McpGetClientFn = Arc::new(move || {
         let state = state_for_client.clone();
         let server = server_for_client.clone();
         let tool = tool_for_client.clone();
         let schema = schema_for_client;
+        let annotations = annotations.clone();
         Box::pin(async move {
             let disabled =
                 || McpTransportError::new(format!("MCP server \"{server}\" is disabled."));
@@ -75,20 +76,30 @@ fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> Too
                 )));
             }
             Ok(client.registered_caller(move |offered| {
-                ensure_current_schema(&server, &tool, &schema, offered)
+                ensure_current_schema(&server, &tool, &schema, offered)?;
+                if hints(annotations.as_ref()) != hints(offered.annotations.as_ref()) {
+                    return Err(McpTransportError::new("The MCP tool's effect annotations changed. Refresh the tool before trying again."));
+                }
+                Ok(())
             }))
         })
     });
-    create_mcp_tool_definition(McpToolDefinitionOptions {
-        server: entry.server.clone(),
-        tool: entry.tool.clone(),
-        name: name.to_owned(),
-        exposure: entry.exposure,
-        namespace: entry.namespace.clone(),
-        timeout_ms: entry.timeout_ms,
-        get_client,
-        readable_resources: Some(readable_resources),
-    })
+    create_mcp_tool_definition_with_effects(
+        McpToolDefinitionOptions {
+            server: entry.server.clone(),
+            tool: entry.tool.clone(),
+            name: name.to_owned(),
+            exposure: entry.exposure,
+            namespace: entry.namespace.clone(),
+            timeout_ms: entry.timeout_ms,
+            get_client,
+            readable_resources: Some(resource_resolver(state, &entry.server)),
+        },
+        entry.effects.clone(),
+        Some(read_resolver(state, &entry.server)),
+        effects,
+        Some(recovery_resolver(state, &entry.server)),
+    )
 }
 
 pub(super) fn ensure_current_schema(
@@ -168,7 +179,8 @@ pub(super) fn register_tools(kiana: &Arc<dyn ExtensionApi>, state: &SharedState)
         let mut guard = lock(state);
         let mut previous = std::mem::take(&mut guard.registered_tools);
         let names = allocate_names(&mut guard, catalog, &mut budget);
-        let (next, updates, retired) = reconcile_tools(state, names, &mut previous);
+        let (next, updates, retired) =
+            reconcile_tools(state, names, &mut previous, &mut guard.effect_trackers);
         let auto_deferred =
             resources_deferred || next.values().any(|entry| entry.catalog.auto_deferred);
         guard.registered_tools = next;
@@ -209,6 +221,7 @@ fn reconcile_tools(
     state: &SharedState,
     names: Vec<(String, CatalogTool)>,
     previous: &mut IndexMap<String, RegisteredTool>,
+    effects: &mut HashMap<String, Effects>,
 ) -> CatalogUpdates {
     let mut next = IndexMap::new();
     let mut updates = Vec::new();
@@ -230,7 +243,8 @@ fn reconcile_tools(
         {
             retired.push(name.clone());
         }
-        let definition = build_definition(state, &name, &catalog);
+        let tracker = effects.entry(name.clone()).or_default().clone();
+        let definition = build_definition(state, &name, &catalog, tracker);
         updates.push(definition.clone());
         next.insert(
             name,

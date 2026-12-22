@@ -32,6 +32,7 @@ use server_section::is_enabled_entry;
 mod command;
 mod connection;
 mod connection_auth;
+mod effect_entrypoints;
 mod install;
 mod lifecycle;
 mod login_ui;
@@ -268,6 +269,8 @@ struct State {
     requests: Option<McpRequests>,
     /// Host tool name → original server and wire name. Retired names stay reserved.
     tool_owners: HashMap<String, (String, String)>,
+    effect_trackers: HashMap<String, super::tools::effects::Effects>,
+    mcp_recovery_command_registered: bool,
     /// Latest published catalog in normalized server/tool order.
     registered_tools: IndexMap<String, tool_registration::RegisteredTool>,
     /// 资源工具最后一次注册的 exposure；没有带资源的服务器前是 `None`。
@@ -318,6 +321,8 @@ impl State {
             session,
             requests: None,
             tool_owners: HashMap::new(),
+            effect_trackers: HashMap::new(),
+            mcp_recovery_command_registered: false,
             registered_tools: IndexMap::new(),
             resource_tools_exposure: None,
             tokens_at_sign_in: Vec::new(),

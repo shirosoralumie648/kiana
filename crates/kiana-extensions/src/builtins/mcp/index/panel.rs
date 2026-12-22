@@ -390,4 +390,5 @@ pub(super) fn register(
             handler,
         },
     );
+    super::lock(state).mcp_recovery_command_registered = true;
 }

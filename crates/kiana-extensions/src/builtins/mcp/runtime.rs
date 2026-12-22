@@ -1526,9 +1526,10 @@ impl McpServerConnection {
                     }
                     self.drop_client(&client).await;
                     self.mark_needs_auth();
-                    return Err(McpTransportError::new(sign_in_required_message(
-                        &self.entry,
-                    )));
+                    return Err(McpTransportError::named(
+                        "McpHostSignInRequired",
+                        sign_in_required_message(&self.entry),
+                    ));
                 }
             }
         }
@@ -1809,7 +1810,10 @@ impl McpServerConnection {
     fn connect_failed(&self, error: McpTransportError) -> McpTransportError {
         if self.needs_sign_in(&error) && !self.closed() {
             self.mark_needs_auth();
-            return McpTransportError::new(sign_in_required_message(&self.entry));
+            return McpTransportError::named(
+                "McpHostSignInRequired",
+                sign_in_required_message(&self.entry),
+            );
         }
         self.set_state(if self.closed() {
             ServerState::Closed

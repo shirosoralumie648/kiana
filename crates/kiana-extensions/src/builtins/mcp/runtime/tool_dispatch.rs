@@ -26,6 +26,7 @@ impl McpServerConnection {
         args: Value,
         options: &McpRequestOptions,
         check: Option<&ContractCheck>,
+        dispatched: &(dyn Fn() + Send + Sync),
     ) -> Result<CallToolResult, McpTransportError> {
         let arguments = args.as_object().cloned();
         self.with_client(
@@ -45,6 +46,14 @@ impl McpServerConnection {
                             })?;
                         check(offered)?;
                     }
+                    if options
+                        .signal
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                    {
+                        return Err(McpTransportError::aborted());
+                    }
+                    dispatched();
                     client.call_tool(name, arguments, options).await
                 }
             },
@@ -63,7 +72,18 @@ impl McpToolCaller for RegisteredCaller {
         options: &McpRequestOptions,
     ) -> Result<CallToolResult, McpTransportError> {
         self.connection
-            .dispatch_tool(name, args, options, Some(&*self.check))
+            .dispatch_tool(name, args, options, Some(&*self.check), &|| {})
+            .await
+    }
+    async fn call_tool_tracked(
+        &self,
+        name: &str,
+        args: Value,
+        options: &McpRequestOptions,
+        dispatched: &(dyn Fn() + Send + Sync),
+    ) -> Result<CallToolResult, McpTransportError> {
+        self.connection
+            .dispatch_tool(name, args, options, Some(&*self.check), dispatched)
             .await
     }
 }
@@ -77,6 +97,6 @@ impl McpToolCaller for McpServerConnection {
         args: Value,
         options: &McpRequestOptions,
     ) -> Result<CallToolResult, McpTransportError> {
-        self.dispatch_tool(name, args, options, None).await
+        self.dispatch_tool(name, args, options, None, &|| {}).await
     }
 }
