@@ -253,7 +253,7 @@ class Session:
             return self.write(raw)
         return "End of trial."
 
-    def execute(self, home):
+    def prepare(self, home):
         wd = home / "repo"
         wd.mkdir()
         (wd / "sample.csv").write_text(UNRELATED_CSV if self.row["unrelated"] else SOURCE_CSV)
@@ -266,6 +266,10 @@ class Session:
             args.extend(["--skill", str(path)])
         args += ["--allow", "skill", "--allow", "Read(~/agent/skills/**)",
                  "--allow", "Write(./report.csv)", "-p", self.task]
+        return wd, args
+
+    def execute(self, home):
+        wd, args = self.prepare(home)
         code, errors = execute(home, wd, args, self.respond, timeout=TIMEOUT,
                                skill_lookup=self.row["arm"] != "index")
         self.row.update(exit_code=code, errors=errors)
@@ -275,11 +279,17 @@ class Session:
             self.row.update(status=status)
         elif self.step == "invalid":
             self.row.update(status="ok")
-        elif self.choice and output.is_file() and not output.is_symlink() and output.read_bytes() == self.choice.encode():
-            delivered = output.read_text()
+        elif (delivered := self.delivered(output)) is not None:
             self.row.update(status="ok", **grade(delivered, self.row["unrelated"]))
             if not self.row["unrelated"]:
                 self.row.update(delivery_signals(delivered))
+
+    def delivered(self, output):
+        if self.choice and not output.is_symlink() and output.is_file():
+            data = output.read_bytes()
+            if data == self.choice.encode():
+                return data.decode()
+        return None
 
     def run(self):
         start = time.monotonic_ns()
@@ -319,9 +329,16 @@ def summarize(rows, split=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("coinstall", "budget", "lookup_probe"), required=True)
+    parser.add_argument("--suite", choices=("coinstall", "budget", "lookup_probe", "first_attempt_mock"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.suite == "first_attempt_mock":
+        from skill_first_attempt import run
+
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        report = run(args.output.parent, Session)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        return
     chat = LocalChat()
     with open(os.environ["KIANA_TEST_BIN"], "rb") as f:
         binary = hashlib.file_digest(f, "sha256").hexdigest()
