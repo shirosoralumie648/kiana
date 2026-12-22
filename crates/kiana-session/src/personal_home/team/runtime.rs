@@ -47,7 +47,9 @@ impl Job {
         match self {
             Job::Stage(id, i, _) => {
                 let r = b.run_mut(id)?;
-                if let Err(e) = result.and_then(|a| r.deliver(*i, a.text, a.tokens, &a.decision)) {
+                if let Err(e) = result.and_then(|a| {
+                    r.deliver_with_evidence(*i, a.text, a.tokens, &a.decision, a.evidence)
+                }) {
                     r.failed(*i, &e);
                 }
             }

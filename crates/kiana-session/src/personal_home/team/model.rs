@@ -98,7 +98,7 @@ enum Mode {
     Manager(Team),
     Teach(Team, String),
     Setup(Option<Team>),
-    Draft(bool),
+    Draft(bool, Option<evidence::HandoffEvidence>),
 }
 
 pub(super) struct Request {
@@ -113,6 +113,7 @@ pub(super) struct Answer {
     pub tokens: u64,
     pub proposal: Option<Team>,
     pub suggestion: Option<Suggestion>,
+    pub evidence: Option<Evidence>,
 }
 
 impl Board {
@@ -256,17 +257,27 @@ impl Run {
         ensure(step.project.is_empty(), "项目步骤必须由项目接单。")?;
         let stage = &self.stages[i];
         let reviser = !step.return_to.is_empty();
+        let (inputs, sent) = if self.evidence_enabled(i) {
+            let (inputs, sent) = self.evidence_inputs(i)?;
+            (inputs, Some(sent))
+        } else {
+            (self.inputs(i, evidence::INPUT_BYTES)?, None)
+        };
         let mut data = json!({
             "team":{"name":self.team_name,"brief":self.brief},"member":self.role(i)?,
             "goal":self.goal,"flow":self.flow.name,"origin":self.origin,
-            "step":step.name,"instruction":step.instruction,"inputs":self.inputs(i,32_768)?,
+            "step":step.name,"instruction":step.instruction,"inputs":inputs,
             "attempt":stage.attempt,"feedback":stage.feedback,
             "previousDraft":stage.deliveries.last().filter(|d|!stage.feedback.is_empty() && d.superseded).map(|d|short(d.content(),8192)),
             "returnTo":step.return_to,
         });
+        if let Some(handoff) = &sent {
+            data["incomingEvidence"] = handoff.overview();
+        }
         // The root and its same-input peers share the explicitly selected
         // source. Later work sees only direct dependencies.
-        if self.flow.gets_reference(step)
+        if sent.is_none()
+            && self.flow.gets_reference(step)
             && let Some(source) = &self.source
         {
             data["reference"] = json!({"title":source.title,"author":source.author,
@@ -287,7 +298,7 @@ impl Run {
             role: "work-document",
             system,
             data,
-            mode: Mode::Draft(reviser),
+            mode: Mode::Draft(reviser, sent),
         })
     }
 }
@@ -351,14 +362,18 @@ impl Request {
                 RiskRegister,
             ]),
             Mode::Teach(..) => pmp::instructions(&[TeamCharter]),
-            Mode::Draft(true) => pmp::instructions(&[ChangeControl, StakeholderComms, Retro]),
-            Mode::Message | Mode::Draft(false) => String::new(),
+            Mode::Draft(true, _) => pmp::instructions(&[ChangeControl, StakeholderComms, Retro]),
+            Mode::Message | Mode::Draft(false, _) => String::new(),
         };
-        if skills.is_empty() {
+        let mut system = if skills.is_empty() {
             format!("{SCOPE}\n\n{}", self.system)
         } else {
             format!("{SCOPE}\n\n{skills}\n\n{}", self.system)
+        };
+        if matches!(self.mode, Mode::Draft(_, Some(_))) {
+            system.push_str(evidence::GUIDANCE);
         }
+        system
     }
 
     pub(super) async fn execute(
@@ -408,6 +423,9 @@ impl Request {
     }
 
     fn parse(self, body: &str, tokens: u64) -> Result<Answer> {
+        if matches!(self.mode, Mode::Draft(_, Some(_))) {
+            ensure(body.len() <= MAX_TEXT, "交付正文和声明合计超过 32 KiB。")?;
+        }
         let body = body.replace("\r\n", "\n");
         let mut out = Answer {
             text: body.trim().into(),
@@ -415,6 +433,7 @@ impl Request {
             decision: "draft".into(),
             proposal: None,
             suggestion: None,
+            evidence: None,
         };
         match self.mode {
             Mode::Staffing(planner) => {
@@ -439,7 +458,7 @@ impl Request {
                     out.suggestion = advice.suggestion.filter(|s| s.valid(Some(&team)));
                 }
             }
-            Mode::Draft(true) => {
+            Mode::Draft(true, sent) => {
                 let r: Review = serde_json::from_str(plain(&body))
                     .map_err(|_| "评审没有返回明确的通过或退回结论。")?;
                 ensure(
@@ -448,6 +467,12 @@ impl Request {
                 )?;
                 out.text = r.text;
                 out.decision = r.decision;
+                if let Some(sent) = sent {
+                    out.evidence = Some(evidence::capture(&mut out.text, sent));
+                }
+            }
+            Mode::Draft(false, Some(sent)) => {
+                out.evidence = Some(evidence::capture(&mut out.text, sent));
             }
             _ => {}
         }

@@ -89,6 +89,17 @@ impl Run {
         tokens: u64,
         decision: &str,
     ) -> Result<()> {
+        self.deliver_with_evidence(i, answer, tokens, decision, None)
+    }
+
+    pub(super) fn deliver_with_evidence(
+        &mut self,
+        i: usize,
+        answer: String,
+        tokens: u64,
+        decision: &str,
+        evidence: Option<Evidence>,
+    ) -> Result<()> {
         ensure(
             text(&answer, MAX_TEXT),
             "交付内容为空、过长或含有控制字符。",
@@ -109,6 +120,7 @@ impl Run {
             tokens,
             decision: decision.to_owned(),
             superseded: false,
+            evidence,
         });
         s.problem.clear();
         let step = &self.flow.steps[i];

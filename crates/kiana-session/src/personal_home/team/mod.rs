@@ -22,6 +22,8 @@ mod delivery;
 pub(crate) use definition::valid_tools;
 pub use definition::{Flow, Resource, Role, Step, Team, Trigger};
 pub use delivery::ProjectSetup;
+mod evidence;
+pub use evidence::Evidence;
 mod follow_up;
 pub use follow_up::Source;
 mod integrity;
@@ -42,7 +44,12 @@ mod staffing;
 mod staffing_prompt;
 pub use staffing::{FlatTeam, Package, PlanningScope};
 pub use staffing_prompt::PMP_REQUESTS;
+mod scheduling_advice;
 mod state;
+pub use scheduling_advice::{
+    EvidenceBranch, ParallelAdvice, SoftDependency, SoftDependencyAction, SoftDependencyAdvice,
+    advise_parallel, advise_soft_dependency,
+};
 mod templates;
 mod triggers;
 pub use commands::{Action, Change};

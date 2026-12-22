@@ -35,6 +35,8 @@ pub struct Delivery {
     pub decision: String,
     pub tokens: u64,
     pub superseded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 
 impl Delivery {
