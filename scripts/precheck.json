@@ -15,6 +15,8 @@
      "run": ["python3", "-B", "scripts/check_architecture.py", "--check-docs"]},
     {"name": "Wiki 计划日期", "tier": "快", "paths": ["docs/wiki/**"],
      "run": ["python3", "-B", "scripts/check_wiki_status.py"]},
+    {"name": "终端快捷键对照", "tier": "快", "paths": ["docs/wiki/user/keybindings.md", "crates/kiana-coding-agent/src/terminal_ui/shortcuts.rs", "scripts/check_terminal_shortcuts.py"],
+     "run": ["python3", "-B", "scripts/check_terminal_shortcuts.py"]},
     {"name": "文件和函数规模", "tier": "快", "paths": ["crates/*/src/**/*.rs", ".config/arch-ratchet.json", "docs/**"],
      "run": ["python3", "-B", "scripts/check_architecture.py", "--check-ratchet", "--check-hygiene"]},
     {"name": "依赖方向", "tier": "快", "paths": ["crates/**/*.rs", "**/Cargo.toml"],

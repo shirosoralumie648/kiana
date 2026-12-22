@@ -243,8 +243,7 @@ PROTECTED_PATH: <path> is inside the protected path ... (.git/.kiana cannot be m
 | Windows 上需要 OS 沙箱 | 在 WSL2 中运行 Linux 版 Kiana |
 | 沙箱配置值非法 | 根据 `kiana doctor` 的诊断修正 `sandbox.mode` 或 `sandbox.backend` |
 
-先用 `kiana doctor` 确认 `mode=`、`backend=`、`platform=` 和 `origin=`。如在会话内
-手动改过沙箱，使用 `/sandbox status` 查看覆盖后的可用性与原因。需要明确关闭 OS 隔离时
+先用 `kiana doctor` 确认 `mode=`、`backend=`、`platform=` 和 `origin=`。原生终端中用 `/permissions report` 查看沙箱报告。文本打印模式可用 `kiana -p '/sandbox status'` 查看本次会话解析出的沙箱配置。需要明确关闭 OS 隔离时
 可用 `--no-sandbox`，只读权限模式仍约束会话。
 
 ```bash
@@ -427,7 +426,7 @@ cat ~/.kiana/ide/<port>.lock
 | 会话 | `<agentDir>/sessions/--<cwd>--/<timestamp>_<session-id>.jsonl` | 追加式 JSONL；目录名由 cwd 派生 |
 | 滚动日志 | `<agentDir>/logs/kiana.log` | 默认开启，只写元数据；单文件 8 MiB，最多保留 5 个文件（含当前）；`KIANA_LOG` 控制级别 |
 | 调试日志 | `<agentDir>/kiana-debug.log` | 保留的旧路径辅助函数；当前源码未找到写入调用，Agent 会话也没有 Kiana 的 `/debug` 命令 |
-| 崩溃日志 | `<agentDir>/crashes.json` | 交互模式未捕获异常/致命错误时写入；最多保留 5 条。旧版 `/bug` 提示未接入当前 Agent 会话 |
+| 崩溃日志 | `<agentDir>/crashes.json` | 交互模式未捕获异常/致命错误时写入；最多保留 5 条。Agent 中用 `/bug [描述]` 生成本地脱敏报告草稿 |
 | IDE lockfile | `~/.kiana/ide/<port>.lock` | 含 `authToken`，不要公开 |
 | 旧 TUI 渲染日志 | `/tmp/tui/render-*.log` | 旧 Kiana TUI 在 `KIANA_TUI_DEBUG=1` 时写入；当前 Agent 会话不使用此开关 |
 

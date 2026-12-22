@@ -8,7 +8,7 @@
 
 ## 背景与约束
 
-`kiana-codemode` 默认使用 Wasmtime/Cranelift 和仓库嵌入的 QuickJS-WASI。`load_quickjs_wasm` 已在进程内按路径合并并发编译，分别生成 default 与 inline 两种引擎配置的模块，当前尚无 Cranelift 盘缓存。产品入口 `execute_codemode` 当前把 worker 准入、初始化及脚本执行计入同一超时，冷编译仍可能侵占脚本实际执行预算。PTC 的宿主工具使用现有 `ExtensionToolContextApi::execute_tool`，须承接完整的权限、Hooks、沙箱和审批链。[Wasm 加载](../../../crates/kiana-codemode/src/wasm.rs) · [产品入口](../../../crates/kiana-extensions/src/builtins/codemode/execute.rs) · [扩展宿主上下文](../../../crates/kiana-extensions/src/runner/context.rs)
+`kiana-codemode` 默认使用 Wasmtime/Cranelift 和仓库嵌入的 QuickJS-WASI。`load_quickjs_wasm` 在进程内按路径合并并发加载，先准备 default 模块。首次需要 inline 时再加载或编译该档的模块。Linux 上启用 Wasm 的异步加载路径已使用 `KIANAPTC` 磁盘缓存，默认目录为 `~/.cache/kiana/codemode/v1`。缓存不可用或未命中时重新编译。显式同步编译不使用缓存。产品入口 `execute_codemode` 当前把 worker 准入、初始化及脚本执行计入同一超时，冷编译仍可能侵占脚本实际执行预算。PTC 的宿主工具使用现有 `ExtensionToolContextApi::execute_tool`，须承接完整的权限、Hooks、沙箱和审批链。[Wasm 加载](../../../crates/kiana-codemode/src/wasm.rs) · [磁盘缓存](../../../crates/kiana-codemode/src/wasm/disk_cache.rs) · [产品入口](../../../crates/kiana-extensions/src/builtins/codemode/execute.rs) · [扩展宿主上下文](../../../crates/kiana-extensions/src/runner/context.rs)
 
 ## 架构决策
 
@@ -46,7 +46,7 @@
 ## 兼容性与回滚
 
 - 保留现有 JS 工具桥、结果主类型和显式 `codemode` 调用。新内部诊断、分类和配额基于能力逐步启用。旧应用无需读取盘缓存；缓存格式切换使用版本目录，旧目录按宿主配额清理，脚本原文、回执与会话格式不参与迁移。
-- 关闭磁盘缓存后使用进程内编译，仍将准备与脚本计时分开。出现运行时或平台兼容问题时可在配置中撤下 `codemode` 暴露，回到常规注册工具。同一脚本已发出的写入按原有恢复与审批规则处理。
+- 磁盘缓存不可用时回退到进程内编译。准备与脚本分别计时仍是设计目标。出现运行时或平台兼容问题时可在配置中撤下 `codemode` 暴露，回到常规注册工具。同一脚本已发出的写入按原有恢复与审批规则处理。
 - 原生缓存只用于已有 Wasmtime 后端。`kiana-codemode::portable::RemoteCodemodeSandbox` 继续通过受控客户端桥接，Cloudflare 原生 `wasm32` 云主 PM 不加载本机 Cranelift 产物。[架构文档 §8](../reference/ARCHITECTURE.md#8-未决事项与风险) · [ADR-W13](ADR-W13.md)
 
 ## 可执行验证门禁

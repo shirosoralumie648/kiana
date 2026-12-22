@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Rust/JavaScript/Python 检查、集成场景、真实渠道证据和发布验收界限 |
 | 负责维护者 | 变更所属 crate 维护者；门禁由 `scripts/` 与 `.github/workflows/` 维护者负责 |
-| 最后核对 | 2026-12-22，补充开发规则和设置清单检查 |
+| 最后核对 | 2026-12-23，核对终端回归入口和当前账号服务 |
 | 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
 
 查看 [v0.1.0 发布核验](13-release-and-compatibility.md#首版发布记录)可找到标签与测试结果。要复查新构建的通过数和重试数，见[门禁记录](#gate-记录当前快照)。
@@ -49,7 +49,7 @@ cargo machete --skip-target-dir --json crates > target/gate-check/unused-depende
 
 ## 原生团队工作台
 
-[使用示例](user/work-teams.md)与[架构和验收边界](16-work-teams.md)使用同一组入口。用当前源码构建，保证浏览器测试读取二进制内嵌的页面。`KIANA_PLAYWRIGHT` 指向本机安装的 Playwright 模块入口，`KIANA_CHROME` 可以指定 Chromium 兼容程序。缺少 Playwright 时浏览器用例会显示跳过，不能计为通过。旧版个人工作台的本机频道测试还会从相邻目录 `../kiana-cloud` 读取服务代码，可用 `KIANA_CLOUD_DIR` 更改。运行隔离试验需要 Linux、bubblewrap 和系统 pytest。
+[使用示例](user/work-teams.md)与[架构和验收边界](16-work-teams.md)使用同一组入口。用当前源码构建，保证浏览器测试读取二进制内嵌的页面。`KIANA_PLAYWRIGHT` 指向本机安装的 Playwright 模块入口，`KIANA_CHROME` 可以指定 Chromium 兼容程序。缺少 Playwright 时浏览器用例会显示跳过，不能计为通过。运行隔离试验需要 Linux、bubblewrap 和系统 pytest。
 
 ```bash
 cargo check --locked --workspace --all-targets
@@ -223,8 +223,8 @@ Linux x86_64，Rust 1.99.1、Node.js 26.12.1、Python 3.10.12。在 `integration
 | [同话题续聊](../../scripts/test_personal_desk_agenda.mjs) | 在终端聊出行、切换相册项目、另聊出行预算，再到网页接着聊出行。核对实际请求中的选中问答、四组上限、只读权限、无权限的网页请求和重新启动时的显示历史。更正后、删除后、重录同样文字后，均未取回旧问答 |
 | [个人安排](../../scripts/test_personal_desk_agenda.mjs) | 没有项目也能操作个人待办。小屏增删改、版本冲突和草稿确认。只在指定日期的安排回合提供相关内容，模型即使自行要求派工也无法生成任务或草稿，切回项目时恢复工具 |
 | [浏览器](../../scripts/test_personal_desk_web.mjs) | 真实二进制和无头 Chrome，回环鉴权、两个窗口、断开与重连、取消、私人话题、个人设置授权、含私人事实的委托草稿、项目进展、答复现场问题、单次批次确认、拒绝过期预览 |
-| [账号交接](../../scripts/test_personal_desk_cloud.mjs) | 临时账号与 SQLite，独立发送端和两个接收端，使用配套服务和 PWA 的 API 客户端。检测两个 Worker 的模型请求实际重叠，以及目标设备匹配、重复导入、跨账号隔离、偏好应用、服务重启后查询。另在小屏网页起草定向委托，桌面端核对后入队、接单、验收并分享状态。覆盖频道重放和接收前章程变更。所有档案运行在同一台机器 |
-| [同名项目](../../scripts/test_personal_desk_cloud.mjs) | 按设备与项目筛选“设备进展”，无匹配时不借用本机同名项目。对照实际模型请求，检查没有个人事实、委托原文、旧问答和派工工具。带有 `docs/wiki` 等路径的本地委托仍按本地项目处理 |
+| [旧版时间线频道的账号交接](../../scripts/test_personal_desk_cloud.mjs) | 临时账号与 SQLite，独立发送端和两个接收端，使用配套服务和 PWA 的 API 客户端。检测两个 Worker 的模型请求实际重叠，以及目标设备匹配、重复导入、跨账号隔离、偏好应用、服务重启后查询。另在小屏网页起草定向委托，桌面端核对后入队、接单、验收并分享状态。覆盖频道重放和接收前章程变更。所有档案运行在同一台机器 |
+| [旧版时间线频道的同名项目](../../scripts/test_personal_desk_cloud.mjs) | 按设备与项目筛选“设备进展”，无匹配时不借用本机同名项目。对照实际模型请求，检查没有个人事实、委托原文、旧问答和派工工具。带有 `docs/wiki` 等路径的本地委托仍按本地项目处理 |
 
 ### 可重复的功能回归
 
@@ -282,7 +282,6 @@ node --test scripts/test_personal_desk_agenda.mjs
 node --test scripts/test_personal_desk_report.mjs
 node --test scripts/test_personal_desk_reply.mjs
 node --test scripts/test_personal_desk_web.mjs
-node --test scripts/test_personal_desk_cloud.mjs
 node --test desktop/test/extension.test.js
 python3 scripts/test_agent_research.py
 python3 scripts/test_agent_publications.py
@@ -296,7 +295,6 @@ python3 scripts/check_architecture.py
 - [切换对照脚本](../../scripts/test_personal_desk_context.mjs)输出每组的字节统计。更换工具、模型描述、系统提示或序列化方式后，数值可能变化。断言针对每轮实际选择的上下文。
 - 执行与集成脚本中的两项真实测试命令用例需要 PATH 下有 `pytest-3` 或 `pytest`，缺少时单独跳过。本轮使用 `pytest-3`。[分页修复](reference/desk-model-probe.md#代码修复能通过额外检查吗)与对应的边界值单测需要 `/usr/bin/pytest-3`。重放真实 CLI 的一项 Python 用例还需要 `KIANA_TEST_BIN` 和 `bwrap`，缺少时跳过。临时项目在提交初始版本时已忽略 Python 字节码，pytest 不写缓存。运行测试本身改变工作区版本也会影响验收，详见[同时验收文件和测试](user/agent-and-work.md#同时验收文件和测试)。
 - 浏览器用例需将 `KIANA_PLAYWRIGHT` 指向 Playwright 的 `index.mjs`，将 `KIANA_CHROME` 指向本机浏览器。未提供 Playwright 会跳过界面测试。本轮使用 Playwright 1.65.2 和 Chrome 158.0.8127.107。
-- 账号交接需要相邻的 `../kiana-cloud` 源码，或通过 `KIANA_CLOUD_DIR` 指向对应目录。本轮使用的 `worker/src/self_host/server.ts` SHA-256 为 `82364bc3cdf9f4cd2825aa6fa1ad4405d2975e9008ed96bbe3cae30b4a485ce6`，`web/src/api.ts` 为 `4d6f6502ae71cb6475f6f6f20279ae4b89ba38cecf28dd65853ad125e592924b`。测试不修改配套服务源码。
 - 此处没有调用付费推理、生产账号或真实移动设备。没有验证持续多周的工程交接、跨主机租约、外部私人事务的真实副作用或发布包。论文 PDF 要在本机 `reference_paper/pdf/` 与 `reference_paper/agent-survey/acl/` 中存在才能复核哈希。离线检索页的生成步骤见[候选检索](reference/agent-survey.md)。
 
 <details>
@@ -372,6 +370,41 @@ cargo test --locked --offline -p kiana-coding-agent --lib --test args --test doc
 
 </details>
 
+## 2026-12-19 至 12-22 新增和更新的回归入口
+
+下表列出当前源码的检查入口。执行终端脚本前，按上文构建 `kiana` 并设置 `KIANA_TEST_BIN`。结果需另记所用提交、平台与通过数。
+
+| 检查入口 | 核对范围 |
+| --- | --- |
+| [`python3 scripts/test_unified_terminal.py`](../../scripts/test_unified_terminal.py) | `kiana` 与 `kiana work` 启动到对应标签、两段对话和草稿独立、传统与扩展终端切换键、断线重接和第二写入端限制 |
+| [`python3 scripts/test_local_commands_tui.py`](../../scripts/test_local_commands_tui.py) | 终端搜索命令、补全、设置落盘、主题保存或取消、`/reload` 重新加载技能与配置 |
+| [`python3 scripts/test_provider_login.py`](../../scripts/test_provider_login.py) | 不同渠道的登录选项、离线停止、SSH 粘贴隐藏、短屏授权链接与取消后的界面恢复 |
+| [`python3 scripts/test_interruption_tui.py`](../../scripts/test_interruption_tui.py) | 异常退出后先恢复为可选操作、审批状态重新核对、已完成命令不重发 |
+| [`cargo test --locked -p kiana-extensions --lib builtins::mcp::tools::`](user/mcp-write-outcomes.md#这次实际测到什么) | MCP 写入超时、结果未知、显式重试、幂等键、读回和连接恢复提示；用本地 JSON-RPC 夹具 |
+
+### 当前账号服务
+
+[仓库内的 Cloud 服务](../../cloud/README.md)使用 Rust Worker。按 Cloud 工作流安装依赖、构建 Worker 和 CLI，准备浏览器后，在 `cloud/` 执行下列检查。测试使用本机 Wrangler、D1、Durable Object 和 R2，模型与外部 OAuth 使用本地夹具。浏览器场景需要 Playwright 和受支持的浏览器。
+
+```bash
+KIANA_TEST_BIN=/path/to/kiana KIANA_PLAYWRIGHT=playwright \
+  node --test --test-concurrency=1 test/pm_cli.test.mjs test/pm_planner.test.mjs \
+  test/pm_wire.test.mjs test/pm_web.test.mjs
+```
+
+这组检查覆盖当前账号 PM 的设备选择、两个实际执行者、确认后派工、重复决定、账号隔离、离线执行者取消、手机与桌面同步。详见[双机操作与验证](17-account-pm.md#可复现检查)。
+
+### 旧版 Work 时间线频道的回放
+
+上面的历史账号交接记录使用旧 TypeScript 服务的 `/api/v1/timeline/` 和 PWA 客户端。仓库内 `cloud/` 是当前账号服务，使用 `/api/pm` 与 Mesh 中继。要重放旧实验，请选用对应的 CLI，并将 `KIANA_CLOUD_DIR` 显式指向含 `worker/src/self_host/server.ts` 和 `web/src/api.ts` 的历史检出。脚本默认检查仓库内 `cloud/`，缺少旧模块时会提示切换到当前测试或提供历史检出。
+
+```bash
+KIANA_TEST_BIN=/path/to/legacy-kiana KIANA_CLOUD_DIR=/path/to/legacy-checkout \
+  node --test scripts/test_personal_desk_cloud.mjs
+```
+
+历史执行的 `worker/src/self_host/server.ts` SHA-256 为 `82364bc3cdf9f4cd2825aa6fa1ad4405d2975e9008ed96bbe3cae30b4a485ce6`，`web/src/api.ts` 为 `4d6f6502ae71cb6475f6f6f20279ae4b89ba38cecf28dd65853ad125e592924b`。测试使用临时账号和项目，不改配套服务源码。
+
 ## 文档、注释与发行前检查
 
 - 调整 Wiki 或 README 后运行 `python3 scripts/check_architecture.py --check-docs`。它离线核对本地链接、Markdown 标题和显式锚点，跳过代码块和外部网址。链接到同名小节时，第二个标题使用 `-1` 后缀。改名后也要核对其他页面的入口。
@@ -394,7 +427,7 @@ cargo test --locked --offline -p kiana-coding-agent --lib --test args --test doc
 | 跨平台/sandbox | 各目标 OS 的真实后端、能力限制、降级和 fail-closed |
 | 发布安装/更新 | 构建归档清单、摘要/签名、安装布局、升级/回滚和发行元数据 |
 
-Work 命令与协议方法的回归脚本读取[Work 命令映射与交互验收记录](reference/work-command-matrix.md)。该记录中的 UI 列是历史设计快照。当前界面能力以[Agent 和 Work 终端界面](09-terminal-ui.md)及 Work 产品页面为准。
+Work 命令与协议方法的回归脚本读取[Work 命令映射与交互验收记录](reference/work-command-matrix.md)。其中的历史验收表说明记录范围，当前界面能力以[Agent 和 Work 终端界面](09-terminal-ui.md)及 Work 产品页面为准。
 
 ## 基础工程检查
 

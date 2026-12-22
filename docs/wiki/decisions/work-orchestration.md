@@ -4,7 +4,11 @@
 
 - 状态：已接受（Phase 0、Phase 1a、Phase 1b、Phase 1c、Phase 2、Phase 3 已实施；Phase 4 已实现 profile facet、Context Shadow 和显式启用的 PM 编辑，其余按本文档延后）。
 - 日期：2026-11-08（2026-11-09 增补第二批参考并完成 Phase 1 调研）
-- 相关：`crates/kiana-session`、`crates/kiana-durable`、`agent_definition`、`subagent`、`acceptance`、[Durable 设计记录](durable.md)
+- 当前模块：`kiana-session` 的 `background`、`workflow` 与 `work_engine`，以及 `kiana-core::storage`。
+
+目前 Work 调度和恢复在 `kiana-session`，文档事务与检查点在 `kiana-core::storage`。
+下文保留了早期方案中的 crate 名 `kiana-durable` 和原目录路径。现行分工见
+[Durable 设计记录](durable.md)页首与[Work 与 PM 生命周期](../06-work-pm-lifecycle.md)。
 
 ## 背景
 

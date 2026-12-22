@@ -67,8 +67,8 @@ L0   kiana-json  kiana-sandbox
 
 几个容易困惑的点：
 
-- **`kiana-core` 不在最底层**。它包含路径、配置、子进程、Git、HTTP dispatcher 等
-  基础设施，并复用 `kiana-ai` 和 `kiana-agent-core` 的类型，因此位于 L4。
+- **`kiana-core` 位于 L3**。它包含路径、配置、子进程、Git、HTTP dispatcher 等
+  基础设施，直接依赖 `kiana-ai` 和 `kiana-json`。
 - **`kiana-ext-api` 位于中层**，因为它定义的扩展 API 类型需要引用消息、配置、主题等
   下层的类型；`kiana-extensions` 才是运行时。
 - **`kiana-core::storage`** 提供会话和 Work 使用的文档事务、工作流检查点，以及 cron 的 JSON 记录存储。
@@ -76,7 +76,7 @@ L0   kiana-json  kiana-sandbox
 - **`kiana-policy` 与 `kiana-memory`** 分别负责权限审批和 hooks 派发，以及跨会话记忆的存储、
   召回和整合。`kiana-memory` 依赖 `kiana-json` 和 `kiana-protocol`，由 `kiana-session` 调用。
   责任边界见[安全与协议](../07-safety-and-protocol.md)和[数据、会话与记忆](../08-data-and-memory.md)。
-- **`kiana-desktop-core`** 仍登记在 workspace，但当前 VS Code 扩展不使用该库。它不属于 Agent 或 Work 的界面启动路径。`kiana-host` 则为外部客户端提供本地 HTTP、WP21 v3 stdio 与 ACP 接入，依赖闭包不包含 `kiana-tui`、`kiana-selectors` 或 `kiana-coding-agent`。
+- **`kiana-desktop-core`** 是 Kiana IDE 的 Node-API 模块所用的宿主进程管理与事件恢复库。`kiana-host` 为外部客户端提供本地 HTTP、WP21 v3 stdio 与 ACP 接入。VS Code 扩展通过集成终端启动 CLI。
 
 ---
 
@@ -143,7 +143,7 @@ tool-search 与普通工具在代理层看起来一致。
 
 ### 4.3 会话与持久化
 
-`AgentSession`（`kiana-session`）是业务门面；`SessionManager`（`kiana-session-core`）
+`AgentSession`（`kiana-session`）是业务门面；[`SessionManager`](../../../crates/kiana-session-core/src/session_manager/mod.rs)
 负责把消息与元数据写成 JSONL。写入必须遵守 JS 的键序与数字格式（见 §6.1）。
 读取时按记录类型恢复，并通过会话格式版本和迁移链处理旧数据。
 
@@ -153,27 +153,28 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 
 ---
 
-## 5. 可执行目标与四种主程序模式
+## 5. 可执行目标与主程序模式
 
 | 二进制 | 说明 |
 |---|---|
-| `kiana` | 主程序；`--mode` 分发到 interactive / print / json / rpc |
-| `kiana-rpc` | 先设置进程标题与标记，再走 RPC 模式 |
-| `kiana-host` | 本地 HTTP sidecar、WP21 v3 stdio 与 ACP（`crates/kiana-host/src/main.rs`） |
+| `kiana` | 主程序；常规启动打开终端，`--mode` 接受 `text`、`json`、`rpc`、`acp` |
+| `kiana-rpc` | RPC 模式的开发目标及安装入口，也可运行 `kiana rpc` |
+| `kiana-host` | 本地 HTTP sidecar、WP21 v3 stdio 与 ACP 的开发目标及安装入口，也可运行 `kiana host` |
 | `kiana-env` | 远端执行守护进程，使用 `kiana-json` 编解码帧协议 |
-| `kiana-codex` | 固定上游版本并随 Kiana 发布的 Codex TUI 客户端，交互式会话由主程序启动 |
 | `kiana-ai` | OAuth 认证配置 CLI |
 | `kiana-evals` | 评测运行器，支持 Docker 和原生任务套件 |
+| `kiana-context-trial` | 管家上下文与 Work 隔离的本地对照实验 |
 
 根 workspace 还包含设置 JSON Schema 生成工具 `kiana-settings-schema` 和记忆并发测试辅助
 进程 `memory_test_helper`。
 
-四种 Kiana 主程序模式共享同一套会话/代理，只在“输入从哪来、事件到哪去”上不同：
+主程序按输入和协议选择终端或无界面入口。
 
-- **interactive**：为会话启动独立 Codex TUI 进程。Kiana 通过受认证的本机 RPC 桥转发会话、工具与审批事件；屏幕与键盘由 Codex TUI 管理。
-- **print**：`kiana-server`，单次执行，最终文本写 stdout；
-- **json**：`kiana-server`，逐行 JSON 事件写 stdout；
-- **rpc**：`kiana-server`，行协议 JSON-RPC 风格，供外部程序驱动。
+- **interactive**：默认在一个进程里运行原生终端。常规交互会话可以在 Agent（`agent_tui`）与 Work（`app/work_tui`）标签间切换。Agent 对话通过进程内 RPC 收发会话、工具与审批事件。需要验证会话兼容性时，可用 `KIANA_TERMINAL_CLIENT=external` 启用单独安装的 Codex 客户端。 [入口分派](../../../crates/kiana-coding-agent/src/app/modes/interactive.rs) · [终端 RPC](../../../crates/kiana-coding-agent/src/terminal_ui/rpc.rs) · [兼容客户端分包](../13-release-and-compatibility.md#开发分支的分包格式)
+- **text**：`-p` 进入单次执行，`kiana-server` 将最终文本写入 stdout。
+- **json**：`--mode json` 逐行输出 JSON 事件，由 `kiana-server` 处理。
+- **rpc**：`--mode rpc` 使用 JSON-RPC 风格的行协议，由 `kiana-server` 处理。
+- **acp**：`--mode acp` 或 `--acp` 启用 ACP stdio。CLI 和 `kiana host` 复用 `kiana-server` 的 ACP 实现。
 
 ---
 
@@ -233,9 +234,9 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 |---|---|---|
 | 改模型协议/新增 provider | `kiana-ai/src/api/`、`providers/catalog.rs` | 事件顺序、错误码、JSON 键序 |
 | 改代理循环/工具执行 | `kiana-agent-core/src/agent_loop.rs` | 事件顺序、并行批次语义、取消 |
-| 改会话落盘 | `kiana-session-core/src/session_manager.rs` | JSONL 键序、原子写入、兼容旧文件 |
+| 改会话落盘 | `kiana-session-core/src/session_manager/` | JSONL 键序、原子写入、兼容旧文件 |
 | 改系统提示/技能 | `kiana-resources` | 资源发现顺序、模板变量 |
-| 改 TUI | `kiana-tui`、`kiana-selectors` | 单线程、终端能力、ANSI/OSC |
+| 改 TUI | `kiana-coding-agent/src/{agent_tui,app/work_tui,terminal_ui}/`、`kiana-tui`、`kiana-selectors` | 单线程、终端能力、ANSI/OSC |
 | 改扩展 API | `kiana-ext-api`（唯一权威） | 先改契约再改运行时与内建扩展 |
 | 改配置/认证 | `kiana-config` | 存储格式、迁移、信任边界 |
 | 改持久化 | `kiana-core/src/storage/`、`kiana-session/src/durable_store.rs` | 可恢复性、事务边界、落盘格式 |

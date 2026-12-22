@@ -15,7 +15,6 @@
 | [ADR-019](ADR-019-DESK-DISPATCH.md) | 工作台的单张派工卡、目录提示和系统汇报 | 适用于原生终端和本机网页，项目仍拥有执行和验收权 |
 | [ADR-020](ADR-020-ACCOUNT-PM.md) | 账号管家、设备派工、存储和审批 | 对照[多设备运行路径](../17-account-pm.md)和两套部署测试 |
 | [ADR-021](ADR-021-KIANA-IDE.md) | Kiana IDE 的 Code - OSS 上游、桌面核心、审批和事件恢复 | 对照 [Linux 安装包与真实窗口测试](../../../.github/workflows/ide.yml) |
-
 | [ADR-022](ADR-022-LEGACY-WIDGETS.md) | 移除未承诺的旧界面组件兼容层 | 独立 UI 基础控件和 headless SDK 保留 |
 
 ## Work 领域决策记录

@@ -121,7 +121,7 @@ epoch，再决定下一步。`E_FOCUS_REPAIR_REQUIRED` 表示需先修复焦点�
 ## 兼容与迁移
 
 `hello` 省略 `protocol_schema` 或支持的最大 schema 小于 3 时使用 legacy 投影。兼容计数为
-**39 个命令**，包括 33 个类型化命令和 6 个 `work.*` 分发命令。`work.deny` 是别名。
+**42 个命令**，包括 36 个类型化命令和 6 个 `work.*` 分发命令。`work.deny` 是别名。
 兼容事件使用旧的 `{v,seq,type,payload}`，旧命令与别名以 manifest 的 `legacy_surface` 为准。
 
 ### 迁移与回滚

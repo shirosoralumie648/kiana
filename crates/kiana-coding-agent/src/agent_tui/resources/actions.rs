@@ -47,9 +47,39 @@ impl Ui {
         self.pick(Picker::Resources);
     }
 
-    pub(in crate::agent_tui) fn mcp_menu(&mut self) {
+    fn mcp_menu(&mut self) {
         self.manager.data = host::inventory(&self.session);
         self.resource_page(Page::Servers);
+    }
+
+    pub(in crate::agent_tui) fn mcp_command(&mut self, args: &str) -> Result<(), String> {
+        let mut parts = args.split_whitespace();
+        let Some(action) = parts.next() else {
+            self.mcp_menu();
+            return Ok(());
+        };
+        let name = match (action, parts.next(), parts.next()) {
+            ("reconnect" | "login", Some(name), None) => name,
+            _ => return Err("用法：/mcp、/mcp reconnect 服务器名、/mcp login 服务器名。".into()),
+        };
+        self.idle()?;
+        let data = host::mcp_status(&self.session);
+        if !data.available {
+            return Err("MCP 未启用。".into());
+        }
+        let server = data
+            .servers
+            .iter()
+            .find(|server| server.name == name)
+            .ok_or("找不到指定的 MCP 服务器。")?;
+        let choice = Manager::server_actions(server)
+            .into_iter()
+            .find(|choice| choice.id == action)
+            .ok_or("此服务器当前无法执行该操作。")?;
+        self.manager.data.mcp = data;
+        self.manager.server = name.into();
+        self.resource_page(Page::Server);
+        self.resource_action(&choice)
     }
 
     fn refresh_mcp(&mut self) -> bool {

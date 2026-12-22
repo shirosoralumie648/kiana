@@ -9,91 +9,73 @@
 
 ## 1. 进程入口
 
-文件：`crates/kiana-coding-agent/src/main.rs`
+[main.rs](../../../crates/kiana-coding-agent/src/main.rs) 从调用时的可执行文件名和第一项
+参数分发。安装别名 `kiana-host` 与子命令 `kiana host` 直接交给 `kiana_host::run_with_args`。
+安装别名 `kiana-rpc`、开发用的 [RPC 二进制](../../../crates/kiana-coding-agent/src/bin/kiana-rpc.rs)
+和子命令 `kiana rpc` 共用 RPC 启动路径。普通 `kiana` 使用同一启动函数的普通模式。
 
-```text
-main()
- ├─ --help / --version                          // 快速返回
- ├─ kiana_coding_agent::setup_cli()              // 进程标题、环境标记、HTTP dispatcher
- ├─ tokio::runtime::Builder::new_current_thread()// 单线程运行时
- ├─ LocalSet::new()                              // 允许 !Send future
- ├─ local.block_on(...)
- │    ├─ kiana_coding_agent::main(args, None)    // 真正的启动编排
- │    └─ Output::process().flush().await
- └─ ExitCode::from(code as u8)
-```
-
-为什么是 current-thread + `LocalSet`：扩展运行时（rquickjs）与部分会话状态是 `!Send`，
-整个应用必须留在同一个线程上。`ExtensionHost` 必须早于任何资源/扩展加载创建，否则
-扩展加载会报 `Extension runtime engine is not installed`。
-
-`kiana-rpc` 是第二个入口（`src/bin/kiana-rpc.rs`）：它先设置进程标题与
-`KIANA_CODING_AGENT`/`AI_AGENT` 标记，再走同一套 `main`，最终进入 RPC 模式。
+[entrypoint.rs](../../../crates/kiana-coding-agent/src/entrypoint.rs) 先处理适用平台上的
+常驻终端入口和独立的帮助、版本查询，再配置进程并构建单线程 Tokio runtime。
+RPC 路径向参数注入 `--mode rpc`。随后 `LocalSet::block_on` 运行库入口
+`kiana_coding_agent::main`，冲刷输出，返回进程退出码。
+`LocalSet` 让扩展运行时（rquickjs）和部分 `!Send` 会话状态留在所属线程。装配的
+`ExtensionHost` 必须在资源和扩展加载前就绪。
 
 ---
 
 ## 2. 启动编排：`run_main`
 
-库入口在 [app/mod.rs](../../../crates/kiana-coding-agent/src/app/mod.rs)，启动编排在 [app/bootstrap.rs 的 `run_main`](../../../crates/kiana-coding-agent/src/app/bootstrap.rs)。
-源码用编号注释标出了 43 个步骤，可以按阶段理解：
+[app/mod.rs](../../../crates/kiana-coding-agent/src/app/mod.rs) 先提取全局开关，独立入口由
+[app/subcommands.rs](../../../crates/kiana-coding-agent/src/app/subcommands.rs) 分发，其余交给
+[app/bootstrap.rs](../../../crates/kiana-coding-agent/src/app/bootstrap.rs) 的 `run_main`。
+原 43 步的编号注释分散在 `subcommands.rs`、`bootstrap.rs`、`startup_args.rs`、
+`startup_session.rs`、`modes.rs` 和 `background.rs`，按下列阶段查找更直接。
 
-### 2.1 早期短路（步骤 1–10）
+### 2.1 早期短路与参数
 
-1. 重置启动计时，用 `kiana_tui::theme::set_theme_json_validator` 安装主题校验器；
-2. 组装扩展工厂：内建扩展 + 调用方注入的扩展；
-3. `--offline` / `KIANA_OFFLINE`：设置 `KIANA_OFFLINE=1` 与 `KIANA_SKIP_VERSION_CHECK=1`；
-4. `auth` 子命令直接执行并返回；
-5. Windows 自更新隔离清理、托管安装清理；
-6. 读取 cwd、agent 目录，创建 **bootstrap** 设置管理器，应用 HTTP 代理配置；
-7. `package`、`config`、`mcp` 子命令各自短路；
-8. 解析参数并打印诊断；有错误直接退出码 1。
+`initialize` 安装主题校验、组装扩展工厂、初始化本机日志，并处理 `auth`、`config`
+等可提前结束的命令。
+[app/startup_args.rs](../../../crates/kiana-coding-agent/src/app/startup_args.rs) 解析参数、校验
+冲突、选择输出模式并准备显式请求的工作树。RPC 或 JSON 接管 stdout 后，经 `Output`
+发送的普通诊断转到 stderr。
 
-“bootstrap”设置只用于启动早期（代理、主题、会话目录），此时项目尚未被信任，
-所以创建时 `project_trusted: Some(false)`。
+### 2.2 启动设置、信任与模型
 
-### 2.2 配置、模型与信任（步骤 11–39 的中间段）
+[app/startup_session.rs](../../../crates/kiana-coding-agent/src/app/startup_session.rs) 迁移旧配置、
+读取启动设置、配置 HTTP 代理与 TLS，并建立运行期工厂。读取启动设置时，信任尚未
+确定的项目按不受信任处理。工厂在 [app/runtime_project.rs](../../../crates/kiana-coding-agent/src/app/runtime_project.rs)
+解析目录的信任，再在 [app/runtime_services.rs](../../../crates/kiana-coding-agent/src/app/runtime_services.rs)
+装配项目资源和扩展。项目未获信任时，默认跳过项目设置及受信任条件约束的资源。
+离线时，模型目录使用内置与已缓存的数据。
+`--list-models` 等需要运行期数据的查询由 `run_modes` 处理。
 
-按顺序包括：迁移旧配置、加载全局/项目设置、解析 provider 凭据、建立信任存储、
-刷新模型目录（离线时跳过）、选择模型、处理 `--list-models`/`--help` 等短路路径。
-关键点：
+### 2.3 会话选择
 
-- **信任先于项目资源**：项目级扩展、skills、命令是否加载，取决于 `ProjectTrustStore`
-  的决策；未信任时只加载全局资源。
-- **模型目录可能来自缓存**：远端目录未配置或离线时，只用内置与已缓存模型。
-- **所有用户可见输出经 `Output`**：stdout 被 RPC/JSON 模式接管后，普通输出自动改走
-  stderr，避免污染协议流。
+`sessionDir` 优先级为 `--session-dir`、`KIANA_CODING_AGENT_SESSION_DIR`、设置。
+`startup_session::open_startup_session` 交给
+[app/session_selection.rs](../../../crates/kiana-coding-agent/src/app/session_selection.rs) 打开或新建会话。
+`--continue`、`--resume` 和选择器可以指定已有 JSONL。若该会话原来的目录不存在，
+交互模式允许重选，非交互模式报错退出。`--name` 追加会话名。
+ACP 由 `run_main` 提前交给 `run_acp_mode`，适配器通过工厂按工作区创建会话。
 
-### 2.3 会话选择（步骤 21–24）
+### 2.4 运行时与服务装配
 
-`sessionDir` 优先级：`--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > 设置。
-随后 [app/session_selection.rs](../../../crates/kiana-coding-agent/src/app/session_selection.rs) 的 `create_session_manager` 打开或新建会话文件。
+`CreateAgentSessionRuntimeFactory` 将设置、认证、模型、资源加载器、扩展宿主、工具集合、
+主题和会话管理器装配为 `AgentSessionRuntime`。初次创建和切换、导入、分叉会话时都可调用
+该工厂，按目标目录重建服务。扩展加载失败进入启动诊断。
 
-- `--continue`/`--resume`/选择器决定打开哪个 JSONL；
-- 会话记录的 cwd 已不存在时，交互模式弹窗让用户重选，非交互模式报错退出；
-- `--name` 追加会话名。
-
-### 2.4 运行时与服务装配（步骤 26–39）
-
-`createRuntime` 工厂（`CreateAgentSessionRuntimeFactory`）把以下东西装配成
-`AgentSessionRuntime`：
-
-- `SettingsManager`、`AuthStorage`、`ModelRuntime`；
-- 资源加载器（skills、prompt 模板、系统提示、扩展路径）；
-- 工具集合、扩展宿主、主题；
-- 会话管理器与事件监听。
-
-随后 `create_agent_session_from_services` 创建 `AgentSession`。任何扩展加载失败都会
-被汇总成启动诊断；非交互模式下若没有可用模型，直接报错退出。
-
-### 2.5 模式分发（步骤 40–43）
+### 2.5 模式分发
 
 | `AppMode` | 调用 | 说明 |
 |---|---|---|
-| `Rpc` | `run_rpc_mode(runtime, global_raw_stdout())` | 行协议 JSON-RPC |
-| `Interactive` | [`run_interactive_mode`](../../../crates/kiana-coding-agent/src/app/modes/interactive.rs) | Agent 默认普通屏，Work 默认全屏。显式的 `--tui-mode` 和用户设置优先 |
+| `Rpc` | `run_rpc_mode` | 行协议 JSON-RPC |
+| `Interactive` | [`run_interactive_mode`](../../../crates/kiana-coding-agent/src/app/modes/interactive.rs) | 通常进入原生终端。布局由 `--tui-mode` 和用户设置选择 |
 | `Print` / `Json` | `run_headless_mode` | 单次执行 / 逐行 JSON |
 
-[应用分派](../../../crates/kiana-coding-agent/src/app/modes/application.rs)先恢复 Agent 或 Work 焦点，再选择处理器。临时交互会话走 `ephemeral_terminal`，临时 RPC 走 `ephemeral_rpc`。Work 首页在没有初始消息和图片时可直接进入个人工作台。已选中具体工作时，启动会保留焦点，详见[终端界面](../09-terminal-ui.md)。
+[应用分派](../../../crates/kiana-coding-agent/src/app/modes/application.rs)先恢复 Agent 或 Work 焦点，
+再选择处理器。临时交互会话走 `ephemeral_terminal`，临时 RPC 走 `ephemeral_rpc`。
+Work 首页在没有初始消息和图片时可直接进入个人工作台。启动会保留已选中的工作焦点，
+详见[终端界面](../09-terminal-ui.md)。
 
 ---
 
@@ -182,23 +164,18 @@ run_agent_loop
 
 ### 5.2 工具批次
 
-`execute_tool_calls`（`agent_loop.rs` 的 `execute_tool_calls`）先决定模式：
+[`execute_tool_calls`](../../../crates/kiana-agent-core/src/agent_loop/tool_scheduler.rs) 按助手消息
+中的原顺序准备并执行工具。[并发分类](../../../crates/kiana-agent-core/src/tool_concurrency.rs)
+将工具分为 `Shared` 与 `Exclusive`。未申报并发能力的工具默认 `Exclusive`。
+全局 `Sequential` 模式也会让调用独占执行。
 
-- 配置强制顺序，或**任一**工具声明 `Sequential` → 顺序执行；
-- 否则并行执行（`Promise.all` 语义）。
+1. 组内依次发送 `tool_execution_start` 并准备调用，包括参数校验、钩子和授权。
+2. 只把相邻的 `Shared` 调用合成一组并发执行。每组默认最多 8 个；`Exclusive` 调用独占一组。
+   准备阶段改写参数后如果变为独占，先完成上一组，再运行已准备的调用。
+3. 组内的 `tool_execution_end` 随完成发出。工具结果和已计费用量按源顺序写入批次，
+   再检查新输入或取消。
 
-顺序模式：逐个 `start → prepare → execute → end`，结果按调用顺序追加。
-并行模式：
-
-1. **预检阶段顺序执行** `tool_execution_start` 与 prepare；未知工具、参数校验失败、
-   被钩子拦截、已取消的调用在这里立即产生结果；
-2. 所有真正要执行的调用**并发启动**；
-3. 结果按**源顺序**收集，但 `tool_execution_end` 事件按**完成顺序**发出。
-
-执行完成顺序与消息提交顺序各有消费方，变更时核对代理循环的测试。
-
-`stop_reason == Length` 时，消息被 token 上限截断，工具参数可能不完整，
-因此整批按失败处理，而不是执行可能损坏的调用。
+`stop_reason == Length` 时，消息可能包含不完整的工具参数，整批按失败处理。
 
 ### 5.3 steering 与 follow-up
 

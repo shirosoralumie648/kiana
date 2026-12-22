@@ -30,6 +30,8 @@ kiana mcp login example
 
 需要授权时选「登录」。本地浏览器完成回调后自动重连。通过 SSH 使用时可把浏览器最终跳转到的完整回调地址粘贴到面板，按 Enter 提交。地址不回显，也不会进入模型对话。Esc 取消登录。选「退出登录」清除此服务器的凭据。
 
+在 Agent 标签也可以输入 `/mcp reconnect <server>` 或 `/mcp login <server>`。把 `<server>` 换成面板显示的服务器名称。按 Enter 后打开该服务器的详情并执行对应操作，登录仍通过浏览器或面板回调完成。从 Work 切到 Agent 时，面板使用 Agent 项目的配置和权限。
+
 Host 客户端在 JSON Lines 请求 `{"type":"get_state","includeResources":true}` 中可选择读取 `data.resources`。该快照包括 `mcp.servers`、`mcp.errors`、`untrustedProjectMcp`、`skills` 和 `skillErrors`，不附带服务器命令、请求头或凭据配置。未指定此参数时响应保持原样。
 
 ## 配置文件与作用域
@@ -493,5 +495,5 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 - [权限与审批](permissions.md)：MCP 工具属于 `mcp` 动作类别，默认模式下需要审批。
 - [沙箱](sandbox.md)：bubblewrap / Landlock 后端、策略与 fail-closed 行为。
 - [配置与设置](settings.md)：`KIANA_CODING_AGENT_DIR`、项目信任与 settings 分层。
-- [交互模式（TUI）](interactive-mode.md)介绍当前会话操作。MCP 的登录和管理通过 CLI 完成。
+- [交互模式（TUI）](interactive-mode.md)介绍当前会话操作。可在 Agent 标签用 `/mcp` 管理和登录服务器，也可以在终端用 `kiana mcp` 管理配置和登录。
 - [CLI 参考](cli.md)：`--no-mcp`、`--no-extensions` 等启动选项。

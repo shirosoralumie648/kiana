@@ -221,6 +221,7 @@ impl McpToolExecutable {
                 &mut converted,
                 recommendation,
                 ctx.mode(),
+                ctx.ui().supports_mcp_recovery_commands(),
                 self.recovery_entrypoint.as_ref(),
             );
         }
@@ -269,6 +270,7 @@ impl McpToolExecutable {
             &mut output,
             recommendation,
             ctx.mode(),
+            ctx.ui().supports_mcp_recovery_commands(),
             self.recovery_entrypoint.as_ref(),
         );
         Ok(output)

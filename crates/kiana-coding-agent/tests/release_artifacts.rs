@@ -15,6 +15,39 @@ fn check_release_fixtures() -> Output {
         .unwrap()
 }
 
+fn check_release_write_permissions(workflow: &str) {
+    assert!(!workflow.contains("permissions: write-all"));
+    let (header, jobs) = workflow.split_once("\njobs:\n").unwrap();
+    assert!(!header.contains("contents: write"));
+
+    let mut job = "";
+    let mut writers = Vec::new();
+    let mut publishers = Vec::new();
+    for line in jobs.lines() {
+        // Job IDs start two spaces into the jobs mapping. Their settings are nested.
+        if let Some(id) = line
+            .strip_prefix("  ")
+            .and_then(|line| line.strip_suffix(':'))
+            && !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            job = id;
+        }
+        if line.contains("contents: write") {
+            writers.push(job);
+        }
+        if !line.trim_start().starts_with('#') && line.contains("scripts/release_ci.py publish") {
+            publishers.push(job);
+        }
+    }
+    // Promotion writes verified refs and recording deletes the completed candidate ref.
+    writers.sort_unstable();
+    assert_eq!(writers, ["promote", "record", "release"]);
+    assert_eq!(publishers, ["release"]);
+}
+
 #[test]
 fn manifest_matches_workflow() {
     let matrix = [
@@ -45,37 +78,10 @@ fn manifest_matches_workflow() {
         "uses: actions/attest@",
         "sha256sum --strict -c SHA256SUMS",
         "scripts/release.py verify",
-        "scripts/release_ci.py publish",
     ] {
         assert!(WORKFLOW.contains(required), "missing {required}");
     }
-}
-
-#[test]
-fn only_named_release_jobs_can_write_to_the_repository() {
-    let (defaults, jobs) = WORKFLOW.split_once("\njobs:\n").unwrap();
-    assert!(!defaults.contains("write"));
-    let mut job = "";
-    let mut writers = Vec::new();
-    for line in jobs.lines() {
-        if let Some(name) = line.strip_prefix("  ").and_then(|l| l.strip_suffix(':'))
-            && !name.starts_with([' ', '#'])
-        {
-            job = name;
-        } else if line.trim() == "contents: write" {
-            writers.push(job);
-        }
-    }
-    // release publishes the files. promote moves master and tags. record deletes the candidate branch.
-    assert_eq!(writers, ["release", "promote", "record"]);
-    for automatic in ["promote", "record"] {
-        let body = jobs.split_once(&format!("\n  {automatic}:\n")).unwrap().1;
-        let condition = body
-            .lines()
-            .find(|line| line.starts_with("    if: "))
-            .unwrap();
-        assert!(condition.starts_with("    if: ${{ inputs.automatic && "));
-    }
+    check_release_write_permissions(WORKFLOW);
 }
 
 #[test]

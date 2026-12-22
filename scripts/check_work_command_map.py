@@ -22,7 +22,7 @@ ACTIVE = {"已接入", "部分接入"}
 # v3 names used by host, RPC or other UI surfaces outside the WP15 command table.
 OTHER_METHODS = frozenset("""
     approval.decide_batch approval.request attention.ask attention.claim attention.response
-    attention.timeout auth.renew auth.revoke config.set evidence.preview extension.ui.request
+    attention.timeout auth.renew auth.revoke config.set extension.ui.request
     inbox.list.counts notify.ack session.ack session.compact session.handoff session.interrupt shutdown
 """.split())
 OTHER_ACTIONS = frozenset("""
@@ -43,14 +43,15 @@ PROJECTIONS = {
     ("focus", "focus"): "foreground.snapshot",
 }
 LOCAL = {
-    "board": "本地 alt-screen，无 wire 命令",
-    "link": "本地生成深链 `kiana://w/{work_uid}`，无 wire 命令",
+    "board": ("本地 alt-screen，无 wire 命令", "不适用"),
+    "create": ("经典 Work 会话本地执行，无 v3 方法", "不适用"),
+    "fork": ("经典 Work 会话本地执行，无 v3 方法", "不适用"),
+    "link": ("本地生成深链 `kiana://w/{work_uid}`，无 wire 命令", "已接入"),
 }
 DESIGN_POINTERS = {
     ("run-now/accept/abandon", "S6；见下方“再跑一次”"): "WP15 AC07",
     ("pin / unpin", "S5；pin ≠ focus"): "模块 30 §7.1",
 }
-EVIDENCE_ROW = '`evidence.list` / `evidence.get`；预览 `detail.read{kind:"evidence"}`'
 
 
 def table_rows(plan):
@@ -126,26 +127,25 @@ def row_wires(row, partitions, methods, actions):
         if (tui, desktop) != (removed, removed) or wire != f"{removed}（无 `work.{label}`）":
             raise ValueError(f"/work {label} must remain unavailable (work.{label})")
         return set(), set()
+    if label in LOCAL:
+        local_wire, local_desktop = LOCAL[label]
+        if (wire, tui, desktop) != (local_wire, "已接入", local_desktop):
+            raise ValueError(f"{label}: expected the documented local operation")
+        return set(), set()
     if (tui, desktop) == ("未接入", "未接入"):
         doc = DESIGN_POINTERS.get((label, notes)) or DOC.search(notes)
         if not wire.startswith("未接入") or not re.match(rf"{PHASE}；", notes) or not doc:
             raise ValueError(f"{label}: unconnected row requires phase and doc_url")
         return set(), set()
-    if tui not in ACTIVE or (desktop not in ACTIVE and (label, desktop) != ("board", "不适用")):
+    if tui not in ACTIVE or desktop not in ACTIVE:
         raise ValueError(f"{label}: invalid command mapping state")
-    if LOCAL.get(label) == wire:
-        return set(), set()
 
     spans = re.split(r"`([^`]+)`", wire)
     if re.search(WIRE, " ".join(spans[::2])):
         raise ValueError(f"{label}: unquoted v3 wire name")
-    references = spans[1::2]
-    if label == "evidence" and wire == EVIDENCE_ROW:
-        # The plan names two design operations. Only detail.read is a connected wire in this row.
-        references = references[2:]
 
     used_methods, used_actions = set(), set()
-    for reference in references:
+    for reference in spans[1::2]:
         projection = PROJECTIONS.get((label, reference))
         if projection:
             used_methods.add(projection)
@@ -251,7 +251,7 @@ CANONICAL_TABLE = """
 | M30 §7.1 行 | WP21 v3 线命令 / 读分区 | TUI | Desktop | 阶段 / 备注 |
 |---|---|---|---|---|
 | `list` | `foreground.snapshot.work_views`（分页读 `limits`） | 已接入 | 已接入 | S1/S2；`work.list` 仅 legacy |
-| `create` | 未接入（WP21 §6.8 无 create 方法） | 未接入 | 未接入 | S1；需先在 manifest 增方法，见 WP21 §6.8 |
+| `create` | 经典 Work 会话本地执行，无 v3 方法 | 已接入 | 不适用 | S1；`/work create <目标>` 新建并选中 |
 | `use` | `focus.use{expected_focus_epoch}` | 已接入 | 已接入 | S1/S6；冲突 `E_CONFLICT{current}` |
 | `status` | `work.header` + `plan.frontier` + `acceptance.get` + `budget.get` + `receipts.list` | 已接入 | 已接入 | S2；四层分字段，不合并 |
 | `runs` | 当前 Run：`work_views[].run_terminal`；历史 Run 无分区 | 部分接入 | 部分接入 | S4；历史列表未接入，文档 WP21 §6.7 |
@@ -262,7 +262,7 @@ CANONICAL_TABLE = """
 | `rework` | `work.command{command:"review.request_change"}` | 已接入 | 已接入 | S4 |
 | `acceptance close/reconcile` | `work.command{command:"acceptance.close_or_reconcile"}` | 已接入 | 已接入 | S4；二次确认 + 审计 |
 | `close` | `work.command{command:"work.archive"}` | 已接入 | 已接入 | S4；未验收关闭需二次确认 |
-| `fork` | 未接入（v3 无 fork 方法） | 未接入 | 未接入 | S4；文档 WP21 §6.8 |
+| `fork` | 经典 Work 会话本地执行，无 v3 方法 | 已接入 | 不适用 | S4；`/work fork <数字编号>` 创建分支工作 |
 | `plan diff` | `plan.diff`（读） | 已接入 | 已接入 | S4 |
 | `plan approve/reject/force-accept` | `work.command{command:"plan.approve" / "plan.reject" / "plan.force_accept"}`（改目标用 `plan.change_goal`） | 已接入 | 已接入 | S4；`graph_rev+graph_hash` CAS |
 | `contract clarify/approve/change` | 未接入（31 名无 `contract.*`） | 未接入 | 未接入 | S4；文档 WP21 §6.8 |
@@ -274,7 +274,7 @@ CANONICAL_TABLE = """
 | `inbox` | `inbox.list`；写 `inbox.read` / `inbox.ack` | 已接入 | 已接入 | S2；读≠ack |
 | `return` | `return_view.get` | 已接入 | 已接入 | S2；四段固定 |
 | `receipts` | `receipts.list` / `receipts.get`；下钻 `detail.read{kind:"receipt"}` | 已接入 | 已接入 | S4 |
-| `evidence` | `evidence.list` / `evidence.get`；预览 `detail.read{kind:"evidence"}` | 已接入 | 已接入 | S4；三层上限 |
+| `evidence` | 预览 `evidence.preview` 或 `detail.read{kind:"evidence"}` | 已接入 | 已接入 | S4；三层上限 |
 | `facts` | `facts.list`；`work.command{command:"fact.correct"}` | 部分接入 | 部分接入 | S4；`invalidate` 无独立命令，未接入 |
 | `budget` | `budget.get`；`budget.topup_temporary/topup_permanent/accept_partial/wait` | 部分接入 | 部分接入 | S5；`--release` 未接入 |
 | `compile` | `compile.report` | 已接入 | 已接入 | S5 |

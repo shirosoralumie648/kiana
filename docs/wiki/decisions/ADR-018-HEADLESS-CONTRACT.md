@@ -5,17 +5,18 @@
 
 ## 1. 固定结果格式
 
-`json` 和 `stream-json` 输出共用 `kiana-headless-protocol` 的 `ResultObject`。
-结果固定使用以下 11 个键，按所列顺序写出。仅在预算耗尽时于末尾追加 `budget`。
+`json` 和 `stream-json` 输出共用 [`kiana-protocol::ResultObject`](../../../crates/kiana-protocol/src/result.rs)。
+结果先按所列顺序写出 11 个固定键。
 
 ```text
 type, subtype, is_error, result, session_id, num_turns, total_cost_usd,
 usage, stop_reason, permission_denials, structured_output
 ```
 
-结果、控制消息和 SDK 的线协议 JSON 统一经 `kiana-json` 序列化。结果 schema 排除
-`duration_ms`、`modelUsage`、`fast_mode_state`、`uuid` 和 `errors[]`。后续扩展只能在末尾
-追加可选字段，既有键序受契约约束。
+结果有预算数据且类型为 `error_budget` 时，先追加 `budget`。随后按
+`error_code`、`error_category`、`exit_code`、`duration_ms`、`query_id` 的顺序追加已设置的诊断字段。
+这五个字段未设置时省略。后续扩展只能在末尾追加可选字段。
+结果、控制消息和 SDK 的线协议 JSON 统一经 `kiana-json` 序列化。
 
 ## 2. JSON 模式的退出码
 
@@ -35,8 +36,8 @@ usage, stop_reason, permission_denials, structured_output
 
 ## 4. 子进程与依赖边界
 
-`kiana-headless-protocol` 持有结果、控制、权限和 JSONL 契约，内部依赖仅有 `kiana-json`。
-`kiana-sdk` 通过标准输入输出驱动 `kiana` 子进程，内部依赖仅有 `kiana-headless-protocol`
+`kiana-protocol` 持有结果、控制、权限和 JSONL 契约，内部依赖仅有 `kiana-json`。
+`kiana-sdk` 通过标准输入输出驱动 `kiana` 子进程，内部依赖仅有 `kiana-protocol`
 和 `kiana-json`。两个 crate 的依赖闭包均不包含 `kiana-coding-agent`、`kiana-session`、
 `kiana-ai` 或 `kiana-tools`。第三方依赖复用 workspace pin，发布策略均为 `publish = false`。
 独立版本与发布策略留待 Gate B / WP21 协议冻结后评估。
