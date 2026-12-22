@@ -206,14 +206,7 @@ impl Ui {
             Action::Files => return self.start_files().await,
             Action::Diff => return self.show_diff(args),
             Action::Mcp if args.is_empty() => self.mcp_menu(),
-            Action::Browse => {
-                self.pick(if name == "/skills" {
-                    Picker::Skills
-                } else {
-                    Picker::History
-                });
-                self.query = Editor::new(args)
-            }
+            Action::Browse => return self.browse_resources(name, args).await,
             Action::Approvals => return self.approvals.open(args),
             Action::Report if name == "/permissions" && !self.work => {
                 return self.permission_panel(args);
@@ -297,6 +290,28 @@ impl Ui {
         Ok(())
     }
 
+    async fn browse_resources(&mut self, name: &str, args: &str) -> Result<(), String> {
+        if name == "/skills" {
+            let (action, query) = args.split_once(' ').unwrap_or((args, ""));
+            let result = match action {
+                "check" => Some(self.session.check_skill_steps(query.trim()).await?),
+                "copies" | "compare" | "baseline" => {
+                    Some(self.session.compare_skill_copies(args).await?)
+                }
+                _ => None,
+            };
+            if let Some(text) = result {
+                self.feed.note(false, text);
+                return Ok(());
+            }
+            self.pick(Picker::Skills);
+        } else {
+            self.pick(Picker::History);
+        }
+        self.query = Editor::new(args);
+        Ok(())
+    }
+
     async fn configure(&mut self, rpc: &mut Rpc, name: &str, args: &str) -> Result<(), String> {
         match name {
             "/settings" => return self.settings_command(args).await,
@@ -331,6 +346,7 @@ impl Ui {
     ) -> Result<(), String> {
         let text = match name {
             "/status" | "/session" if args.is_empty() => self.session_summary(),
+            "/context" if args == "check" => self.session.check_project_instructions().await?,
             "/context" if args.is_empty() => {
                 self.session.refresh_context_edit_scope().await;
                 self.request_summary()?

@@ -621,6 +621,7 @@ pub(crate) struct Core {
     /// 与 `commands.skills`（冻结契约的 `Skill` 记录）并存：`Skill` 只含索引字段，
     /// `SkillDefinition` 含正文、`allowed-tools`、`paths` 等前端/权限所需信息。
     skill_definitions: Mutex<Vec<SkillDefinition>>,
+    skill_comparison: Mutex<Option<project_checks::copies::Baseline>>,
     /// 会话级 `skill` 工具与激活台账（`allowed-tools` 权限、TTL、撤销）。
     ///
     /// 懒构造：`refresh_tool_registry` 在建立工具表时创建；资源 reload 只更新定义。
@@ -793,10 +794,12 @@ use plan_artifacts::{
 };
 pub use plan_state::{PlanStep, PlanStepStatus};
 mod post_run;
+mod project_checks;
 mod recovery_api;
 pub mod recovery_protocol;
 mod request;
 mod request_compile;
+pub use project_checks::ProjectTestReceipt;
 mod request_notes;
 mod skill_lookup;
 use request_compile::verify_dispatch_attestation;

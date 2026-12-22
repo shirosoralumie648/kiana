@@ -548,6 +548,7 @@ impl Core {
             commands: Mutex::new(CommandSources::default()),
             resource_loader_id: Some(resource_loader_id),
             skill_definitions: Mutex::new(Vec::new()),
+            skill_comparison: Mutex::new(None),
             skill_tool: Mutex::new(None),
             skill_lookup: Mutex::default(),
             touched_paths: Mutex::new(HashSet::new()),

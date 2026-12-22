@@ -120,6 +120,21 @@ kiana --print "/init"
 
 `/context` 列表中的来源标记为 `managed`、`user`、`project`、`additional`、`import` 或 `subdirectory`。cwd 内的文件以相对路径显示。
 
+## 检查已加载的路径和测试入口
+
+在空闲、受信任的本地 Agent 会话里输入 `/context check`。检查只处理已经加载到当前会话的项目指令，包括已经进入上下文的子目录指令和项目内导入文件。维护者把每个事实单独写在一行，路径相对当前指令文件所在目录，`root` 可指定下一级项目目录。
+
+```markdown
+<!-- kiana-check {"path":"src/main.rs"} -->
+<!-- kiana-check {"root":"web","script":"test"} -->
+<!-- kiana-check {"root":"web","testTarget":"tests/unit","allowZero":true} -->
+<!-- kiana-check {"path":"assets/index.json","generated":true} -->
+```
+
+输出标明文件、行号、解析根目录、已加载指令的内容摘要和原声明。脚本名只查 `package.json` 的 `scripts` 表。测试目标须为单一路径。未安装的依赖、待生成文件、受限路径、符号链接和复杂命令无法核实。最多检查 100 条声明。检查不执行命令、不修改指令，也不改变审批要求。
+
+「入口可查」只代表找到了入口。终端不会扫描仓库寻找自报测试结果。宿主可通过 `AgentSession::check_project_instructions_with_receipt` 提供已有的可信测试收集记录。仅当项目目录、目标和 Git 工作区指纹一致时才使用收集数量。零项会提示核对，显式允许零项的目标单独标出。收集数不能证明测试通过。
+
 ## 故障排查
 
 交互会话没有 `/reload` 资源面板。CLI 可运行 `kiana --print "/context all"` 查看根指令诊断。查找未加载文件时，先检查信任状态、候选顺序和排除模式。

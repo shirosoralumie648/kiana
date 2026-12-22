@@ -241,8 +241,8 @@ pub(crate) fn collision(skill: &Skill, existing: &Skill) -> ResourceDiagnostic {
             name: skill.name.clone(),
             winner_path: existing.file_path.clone(),
             loser_path: skill.file_path.clone(),
-            winner_source: None,
-            loser_source: None,
+            winner_source: Some(existing.source_info.source.clone()),
+            loser_source: Some(skill.source_info.source.clone()),
         }),
     }
 }

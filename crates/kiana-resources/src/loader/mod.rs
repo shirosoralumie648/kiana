@@ -1704,22 +1704,39 @@ impl DefaultResourceLoader {
             Some(skills_override) => skills_override(skills_result),
             None => skills_result,
         };
-        let mut skills = Vec::with_capacity(resolved.skills.len());
-        for mut skill in resolved.skills {
-            if let Some(source_info) = source_info_map::find_source_info_for_path(
+        let source_for = |path: &str| {
+            source_info_map::find_source_info_for_path(
                 &self.cwd,
                 &self.agent_dir,
-                &skill.file_path,
+                path,
                 Some(extra_source_infos),
                 metadata_by_path,
-            )? {
+            )
+        };
+        let mut skills = Vec::with_capacity(resolved.skills.len());
+        for mut skill in resolved.skills {
+            if let Some(source_info) = source_for(&skill.file_path)? {
                 skill.source_info = source_info;
             }
             skills.push(skill);
         }
+        // The original collision is detected before package metadata is
+        // applied. Keep both labels in sync, even for a non-selected copy.
+        let mut diagnostics = resolved.diagnostics;
+        for collision in diagnostics.iter_mut().filter_map(|d| d.collision.as_mut()) {
+            if collision.resource_type != ResourceType::Skill {
+                continue;
+            }
+            if let Some(info) = source_for(&collision.winner_path)? {
+                collision.winner_source = Some(info.source);
+            }
+            if let Some(info) = source_for(&collision.loser_path)? {
+                collision.loser_source = Some(info.source);
+            }
+        }
         Ok(SkillsResult {
             skills,
-            diagnostics: resolved.diagnostics,
+            diagnostics,
         })
     }
 

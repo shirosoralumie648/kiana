@@ -159,6 +159,15 @@ async fn collision_diagnostics_should_report_package_skill_as_loser_when_user_sk
                     .is_some_and(|collision| collision.name == "web-fetch")
         })
         .expect("web-fetch collision diagnostic");
+    let origin = collision.collision.as_ref().unwrap();
+    assert_eq!(origin.winner_source.as_deref(), Some("auto"));
+    assert!(
+        origin
+            .loser_source
+            .as_deref()
+            .is_some_and(|s| s.contains("fake-package")),
+        "{origin:?}"
+    );
     assert!(
         collision
             .collision
