@@ -569,7 +569,7 @@ async fn diagnostics_preview_requires_bearer_and_masks_the_daemon_credential() {
             const PREVIEW: &str = "/api/v1/diagnostics/bundle/preview";
             let scratch = Scratch::new();
             let host = Host::start(&scratch, &scratch.workspace()).await;
-            let log = kiana_config::logging::log_path(&scratch.0.join("agent"));
+            let log = kiana_config::logging::log_path(scratch.0.join("agent"));
             fs::create_dir_all(log.parent().unwrap()).unwrap();
             fs::write(&log, format!("diagnostic runtime credential {AUTH}\n")).unwrap();
 
