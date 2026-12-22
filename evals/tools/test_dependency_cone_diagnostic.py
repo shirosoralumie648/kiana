@@ -1,21 +1,31 @@
 import unittest
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
-from dependency_cone_diagnostic import Fixture, classify, run
+from dataclasses import replace
+
+from evals.tools.dependency_cone_diagnostic import FILES, capture, diagnostic, run
+
 
 class ConeTests(unittest.TestCase):
-    def test_direct_and_indirect_stale(self):
-        f=Fixture({'a':'1','b':'1','x':'1'},'a',{'a':{'b'}})
-        self.assertTrue(classify(f,{'a':'2'})['cone'])
-        self.assertTrue(classify(f,{'b':'2'})['cone'])
-    def test_unrelated_does_not_stale_cone(self):
-        f=Fixture({'a':'1','b':'1','x':'1'},'a',{'a':{'b'}})
-        self.assertFalse(classify(f,{'x':'2'})['cone'])
-    def test_report_cases(self):
-        rows=run()
-        self.assertTrue(all(r['cone_correct'] for r in rows))
-        self.assertEqual({r['case'] for r in rows if r['status']=='unknown'}, {'manifest','parse_failure'})
-        self.assertTrue(any(r['whole'] and not r['cone'] for r in rows))
+    @classmethod
+    def setUpClass(cls):
+        cls.receipt = capture()
+        cls.report = run(cls.receipt, 2)
 
-if __name__=='__main__': unittest.main()
+    def test_real_compiler_inputs_and_command(self):
+        self.assertEqual(self.receipt.tests, 1)
+        self.assertIn("invoice", self.receipt.command)
+        self.assertIn("src/service/rate.rs", self.receipt.dependencies)
+        self.assertNotIn("src/unreferenced.rs", self.receipt.dependencies)
+
+    def test_replay_truth_including_transitive_changes_and_abstention(self):
+        for row in self.report["cases"]:
+            wanted = {None: "unknown", True: "stale", False: "fresh"}[row["expected_stale"]]
+            self.assertEqual(row["cone"]["state"], wanted, row["case"])
+        stats = self.report["metrics"]
+        self.assertGreater(stats["whole"]["false_stale"], stats["cone"]["false_stale"])
+        self.assertGreater(stats["subject"]["missed_stale"], 0)
+        self.assertEqual(stats["cone"]["missed_stale"], 0)
+
+    def test_missing_evidence_is_unknown_and_input_snapshots_stay_intact(self):
+        incomplete = replace(self.receipt, dependencies=frozenset())
+        self.assertEqual(diagnostic(incomplete, FILES, "cone")[0], "unknown")
+        self.assertEqual(diagnostic(self.receipt, FILES, "whole")[0], "fresh")

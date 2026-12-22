@@ -1,12 +1,20 @@
-# Offline dependency-cone freshness diagnostic
+# Work 验收结论的有效范围
 
-This replay uses a fixed synthetic Python fixture with direct, indirect, unrelated, deletion, manifest, cycle, and dynamic/parse-failure edits. It compares whole-tree, subject-only, and dependency-cone invalidation. A changed indirect dependency invalidates the cone. An unrelated file does not. Deletion is represented as a changed path and remains fail-closed. Manifest and dynamic dependency edits are outside the parsed cone and are therefore conservative unknowns in production integration.
-
-Run:
+#129 的对照仅运行在临时目录中的固定 Rust 项目。每次复跑先编译一次，执行 invoice 测试并核对实际有一项通过。验收记录保留命令、工具链、目标、依赖路径和三种内容摘要。后续修改使用内存快照，不重跑命令，不更新 Work 的 Accepted 状态。
 
 ```sh
-python -m unittest evals/tools/test_dependency_cone_diagnostic.py
-python evals/tools/dependency_cone_diagnostic.py
+python3 -B -m unittest evals/tools/test_dependency_cone_diagnostic.py
+python3 -B evals/tools/dependency_cone_diagnostic.py
 ```
 
-Offline replay output is recorded in `/tmp/cone.json` during triage. The cone has zero missed stale cases in the explicit graph and avoids unrelated whole-tree invalidation. Subject-only produces a missed stale case for the indirect dependency. This diagnostic does not claim Rust macro, build-script, or dynamic-loader completeness.
+编译器的 dep-info 给出 src/lib.rs、src/service.rs 和 src/service/rate.rs。最后一层引用根模块的常量，覆盖符号循环引用。依赖组还绑定 Cargo.toml 和 Cargo.lock。路径、内容和删除都影响摘要。测试只识别这个固定项目的格式，遇到 build.rs、跨语言文件、动态加载、缺失的编译证据或不能解析的路径就返回 unknown，建议按整个工作区重新验收。
+
+在 rustc 1.99.1 上用 16 组修改，每种重算 100 次。时间仅含内存快照核对，不含编译、执行测试或磁盘扫描。
+
+| 依据 | 误判过期 | 漏判过期 | 未知 | 在未知场景中误判为新鲜 | 平均微秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 全部文件 | 2 | 0 | 0 | 0 | 16.969 |
+| 仅目标文件 | 0 | 6 | 0 | 5 | 9.202 |
+| 编译依赖和清单 | 0 | 0 | 5 | 0 | 19.066 |
+
+无关说明与未引用 Rust 文件的改动不会令第三组过期。直接、间接依赖、删除、清单和锁文件的变更都会要求重验。未知场景单列，不计入有明确答案的两类错误。本实验没有通用 Rust 解析器，也没有证明可以安全复用大型工程的验收结论，生产仍按全工作区版本核对。
