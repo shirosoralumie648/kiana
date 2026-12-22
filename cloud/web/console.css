@@ -49,6 +49,11 @@ body[data-console-page] :focus-visible { outline:3px solid var(--console-focus);
 body[data-console-page] [hidden] { display:none !important; }
 .console-page-content { width:min(100% - 2rem,74rem); margin:2rem auto; }
 .console-page-content a,.console-page-content button,.console-page-content select { min-height:44px; }
+.console-page-content button {
+  appearance:none; background:var(--console-panel); color:var(--console-ink);
+  border:1px solid var(--console-line); border-radius:.4rem; padding:.4rem .65rem; font:inherit;
+}
+.console-page-content button:disabled { color:var(--console-muted); }
 .console-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:1rem; }
 .console-card,.console-page-content fieldset {
   padding:1rem; border:1px solid var(--console-line); border-radius:1rem; background:var(--console-panel); color:var(--console-ink);

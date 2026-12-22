@@ -61,12 +61,14 @@ test('console budget and static CSP are bounded', async () => {
 });
 
 test('console browser shell, overview, preferences and expiry', {
-  skip: !process.env.KIANA_CONSOLE_BROWSER, timeout: 30000
+  skip: !process.env.KIANA_CONSOLE_BROWSER, timeout: 60000
 }, async t => {
   const pw = await import('playwright');
   let loggedIn = true;
   let preferenceWrites = 0;
   let publicRequests = 0;
+  let transportUnavailable = false;
+  const unreachable = new Set();
   const requestFilters = [];
   const data = new Map([
     ['/api/auth/status',{accountId:'synthetic',deviceId:null,expiresAt:4102444800000}],
@@ -79,6 +81,12 @@ test('console browser shell, overview, preferences and expiry', {
   ]);
   const server = createServer(async (req,res) => {
     const path = new URL(req.url,'http://127.0.0.1').pathname;
+    if (transportUnavailable) {
+      unreachable.add(path);
+      res.destroy();
+      return;
+    }
+    res.setHeader('Cache-Control','no-cache');
     res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'");
     if (path === '/__axe-test.js') {
       res.writeHead(200,{'Content-Type':'text/javascript'}).end(axeBundle);
@@ -103,9 +111,22 @@ test('console browser shell, overview, preferences and expiry', {
   t.after(() => server.close());
   const base = 'http://127.0.0.1:' + server.address().port;
   const engine = process.env.KIANA_CONSOLE_BROWSER;
-  const browser = await pw[engine].launch({executablePath:process.env.KIANA_CHROME, headless:true});
+  // This fixture binds to loopback. Keep a developer or CI proxy from
+  // intercepting the intentional connection-failure branch below.
+  const loopbackNoProxy = ['localhost','127.0.0.1','::1'];
+  for (const key of ['NO_PROXY','no_proxy']) {
+    const existing = process.env[key]?.split(',').filter(Boolean) ?? [];
+    process.env[key] = [...new Set([...existing,...loopbackNoProxy])].join(',');
+  }
+  const browser = await pw[engine].launch({
+    executablePath:process.env.KIANA_CHROME, headless:true,
+    // The fixture is loopback-only. A system proxy can convert a dropped
+    // connection into its own HTTP response before the worker sees it.
+    firefoxUserPrefs: engine === 'firefox' ? {'network.proxy.type':0} : undefined
+  });
   t.after(() => browser.close());
   const page = await browser.newPage({viewport:{width:360,height:780},locale:'en-US'});
+  page.setDefaultTimeout(8000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(base + '/welcome');
@@ -195,16 +216,28 @@ test('console browser shell, overview, preferences and expiry', {
   await page.goto(base + '/setup');
   await page.getByText('已完成 · 配对设备',{exact:true}).waitFor();
   await page.getByText('已完成 · 启动只读执行者',{exact:true}).waitFor();
-  await page.waitForFunction(async () => !!(await navigator.serviceWorker.getRegistration('/overview'))?.active);
-  const cacheNames = await page.evaluate(async () => {
+  await page.waitForFunction(() =>
+    navigator.serviceWorker.controller?.scriptURL.endsWith('/console-offline.js'));
+  const cachedUrls = () => page.evaluate(async () => {
     const cache = await caches.open('console-offline-v1');
     return (await cache.keys()).map(req => new URL(req.url).pathname);
   });
-  assert.deepEqual(cacheNames,['/offline.html']);
-  await page.context().setOffline(true);
-  await page.goto(base + '/overview');
-  await page.getByText('You’re offline.', {exact:false}).waitFor();
-  await page.context().setOffline(false);
+  assert.deepEqual(await cachedUrls(),['/offline.html']);
+  // Inject a transport failure at the origin. Browser offline emulation can
+  // leave the service worker's own fetch online in some engines.
+  transportUnavailable = true;
+  for (const path of ['/overview','/models','/ticket','/notices']) {
+    await page.goto(base + path + '?check=unreachable');
+    await page.getByText('You’re offline.', {exact:false}).waitFor();
+    assert.ok(unreachable.has(path), path + ' was fetched before falling back');
+  }
+  assert.equal(await page.evaluate(async () => {
+    try { await fetch('/api/auth/status',{cache:'no-store'}); return false; }
+    catch { return true; }
+  }),true);
+  assert.ok(unreachable.has('/api/auth/status'));
+  assert.deepEqual(await cachedUrls(),['/offline.html']);
+  transportUnavailable = false;
   loggedIn = false;
   await page.goto(base + '/overview?period=7d#retain');
   const login = page.getByRole('link',{name:'登录 Kiana'});
