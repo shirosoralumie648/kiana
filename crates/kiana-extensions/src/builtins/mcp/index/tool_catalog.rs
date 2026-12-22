@@ -69,8 +69,21 @@ pub(super) struct CatalogTool {
 }
 
 pub(super) fn input_schema_fingerprint(schema: &Map<String, Value>) -> [u8; 32] {
-    let canonical = kiana_json::stringify(&Value::Object(schema.clone()));
-    Sha256::digest(canonical.as_bytes()).into()
+    // A JSON object has no significant display order. Preserve array order, including
+    // tuple schemas and literal arrays, where reordering can change the contract.
+    fn normalize(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                object.sort_keys();
+                object.values_mut().for_each(normalize);
+            }
+            Value::Array(items) => items.iter_mut().for_each(normalize),
+            _ => {}
+        }
+    }
+    let mut canonical = Value::Object(schema.clone());
+    normalize(&mut canonical);
+    Sha256::digest(kiana_json::stringify(&canonical).as_bytes()).into()
 }
 
 impl CatalogTool {

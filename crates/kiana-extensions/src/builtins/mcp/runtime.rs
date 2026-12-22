@@ -67,6 +67,7 @@
 //! [`ServerState`] → [`ConnectionFields`] → [`McpServerConnection`]（`new`、`get_client`、
 //! `with_client`、`open`、`close`）→ `McpToolCaller`/`McpResourceServer` 两个实现。
 
+mod tool_dispatch;
 mod transport_setup;
 
 use std::collections::HashMap;
@@ -1970,33 +1971,6 @@ async fn close_client_once(
         }
     };
     flight.await;
-}
-
-// `tools/call` 走 read_only = false：瞬时 HTTP 错误不重试（请求可能已经执行），但会话过期
-// 仍会重连重跑一次（HTTP 404 表示服务器已不认识该会话）。
-#[async_trait]
-impl McpToolCaller for McpServerConnection {
-    async fn call_tool(
-        &self,
-        name: &str,
-        args: Value,
-        options: &McpRequestOptions,
-    ) -> Result<CallToolResult, McpTransportError> {
-        // 只把 JSON 对象作为 arguments 传给服务器；非对象值等价于省略 arguments。
-        let arguments = args.as_object().cloned();
-        let name = name.to_string();
-        let options = options.clone();
-        self.with_client(
-            move |client| {
-                let name = name.clone();
-                let arguments = arguments.clone();
-                let options = options.clone();
-                async move { client.call_tool(&name, arguments, &options).await }
-            },
-            false,
-        )
-        .await
-    }
 }
 
 // `resources/*` 都是只读请求：with_client(..., true) 允许首次瞬时 HTTP 错误后重试一次；

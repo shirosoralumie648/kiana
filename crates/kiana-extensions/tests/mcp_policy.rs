@@ -693,3 +693,6 @@ async fn mcp_catalog_caps_direct_count_and_token_budget_and_bounds_oversize_sche
         })
         .await;
 }
+
+#[path = "mcp_policy/refresh.rs"]
+mod refresh;

@@ -14,10 +14,8 @@ use kiana_mcp::protocol::types::Tool;
 use crate::builtins::codemode::tool::CODEMODE_TOOL_NAME;
 use crate::builtins::mcp::config::{McpExposure, get_mcp_tool_exposure};
 use crate::builtins::mcp::filter::check_tool_enabled;
-use crate::builtins::mcp::runtime::ServerState;
 use crate::builtins::mcp::tools::{
-    McpGetClientFn, McpToolCaller, McpToolDefinitionOptions, create_mcp_tool_definition,
-    create_mcp_tool_name,
+    McpGetClientFn, McpToolDefinitionOptions, create_mcp_tool_definition, create_mcp_tool_name,
 };
 use crate::builtins::tool_search::tool::TOOL_SEARCH_TOOL_NAME;
 
@@ -76,20 +74,9 @@ fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> Too
                     "MCP tool \"{server}/{tool}\" is no longer available."
                 )));
             }
-            if client.state() == ServerState::Connected {
-                let offered = client
-                    .tools()
-                    .into_iter()
-                    .find(|offered| offered.name == tool)
-                    .ok_or_else(|| {
-                        McpTransportError::new(format!(
-                            "MCP tool \"{server}/{tool}\" is no longer available."
-                        ))
-                    })?;
-                ensure_current_schema(&server, &tool, &schema, &offered)?;
-            }
-            let caller: Arc<dyn McpToolCaller> = client;
-            Ok(caller)
+            Ok(client.registered_caller(move |offered| {
+                ensure_current_schema(&server, &tool, &schema, offered)
+            }))
         })
     });
     create_mcp_tool_definition(McpToolDefinitionOptions {
