@@ -540,7 +540,6 @@ async fn kill9_session_recovery() {
         vec![
             text_reply("saved answer"),
             text_reply("never committed").set_delay(Duration::from_secs(6)),
-            text_reply("replayed unfinished turn"),
             text_reply("recovered"),
         ],
     )
@@ -584,12 +583,15 @@ async fn kill9_session_recovery() {
     assert_eq!(recovered["session_id"], original["session_id"]);
     assert_eq!(recovered["result"], "recovered");
     let requests = requests(&server).await;
-    assert_eq!(requests.len(), 4);
-    let messages = requests[3]["messages"].to_string();
-    assert!(requests[2]["messages"].to_string().contains("unfinished"));
+    // 批处理只执行这次给出的输入。中断的那一轮留在历史里，不自动重放。
+    assert_eq!(requests.len(), 3);
+    let messages = requests[2]["messages"].to_string();
+    assert!(messages.contains("unfinished"));
+    assert!(messages.contains("new prompt"));
     assert!(messages.contains("saved prompt"));
     assert!(messages.contains("saved answer"));
     assert!(!messages.contains("broken-tail"));
+    assert!(stderr(&resumed).contains("No automatic replay."));
     assert!(!stderr(&resumed).contains("Error:"));
     assert_eq!(fs::read(&last).unwrap(), b"old");
 }
