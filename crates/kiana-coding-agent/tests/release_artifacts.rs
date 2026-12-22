@@ -49,14 +49,33 @@ fn manifest_matches_workflow() {
     ] {
         assert!(WORKFLOW.contains(required), "missing {required}");
     }
-    assert_eq!(WORKFLOW.matches("contents: write").count(), 1);
-    assert!(
-        WORKFLOW
-            .split("  release:\n")
-            .last()
-            .unwrap()
-            .contains("contents: write")
-    );
+}
+
+#[test]
+fn only_named_release_jobs_can_write_to_the_repository() {
+    let (defaults, jobs) = WORKFLOW.split_once("\njobs:\n").unwrap();
+    assert!(!defaults.contains("write"));
+    let mut job = "";
+    let mut writers = Vec::new();
+    for line in jobs.lines() {
+        if let Some(name) = line.strip_prefix("  ").and_then(|l| l.strip_suffix(':'))
+            && !name.starts_with([' ', '#'])
+        {
+            job = name;
+        } else if line.trim() == "contents: write" {
+            writers.push(job);
+        }
+    }
+    // release publishes the files. promote moves master and tags. record deletes the candidate branch.
+    assert_eq!(writers, ["release", "promote", "record"]);
+    for automatic in ["promote", "record"] {
+        let body = jobs.split_once(&format!("\n  {automatic}:\n")).unwrap().1;
+        let condition = body
+            .lines()
+            .find(|line| line.starts_with("    if: "))
+            .unwrap();
+        assert!(condition.starts_with("    if: ${{ inputs.automatic && "));
+    }
 }
 
 #[test]
