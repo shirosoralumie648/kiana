@@ -25,6 +25,10 @@
           "type": "number",
           "description": "Maximum number of lines to read"
         },
+        "previewVersion": {
+          "type": "string",
+          "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit."
+        },
         "pages": {
           "type": "string",
           "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read."

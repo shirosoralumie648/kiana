@@ -113,22 +113,18 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
     assert_eq!(usage.code, 1);
     assert_eq!(
         usage.stderr_text().trim(),
-        concat!(
-            "Usage: /work [home | team [history [export | clear confirm]|list|show|--json|templates|skills|flat|brief|new|delivery|export|import|run|apply]",
-            " | share <note> | offer <device> <project> <goal> --accept <criterion> | incoming | outbox | receive <id> | share-result <id>",
-            " | personal [set <topic> <text> | until <days> <topic> <text> | forget <topic>]",
-            " | agenda [add <date> <text> | change <id> <date> <text> | done <id> | reopen <id> | remove <id>]",
-            " | brief [send <key> | share <key> | discard <key>]",
-            " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
-            " | profile [report brief|balanced|detailed | inbox 1..24 | reset | share | shared | apply <id> <local-revision>]",
-            " | set-budget <id> <turns> <tokens> | skills [diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
-            " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
-            " | status [id] | runs <id> | submit <id> | verify <id>",
-            " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
-            " | approvals [--all] | approve <approvalId>",
-            " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
-        )
+        kiana_session::panel_commands::WORK_COMMAND_USAGE
     );
+    let help = usage.stderr_text();
+    assert!(help.starts_with("Usage: /work [home | team "));
+    for command in [
+        "evidence-preview",
+        "watch <ticket>",
+        "run-log <work>",
+        "deny <approvalId>",
+    ] {
+        assert!(help.contains(command), "missing {command} in CLI help");
+    }
 }
 
 #[test]
