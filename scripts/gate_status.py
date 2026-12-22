@@ -234,6 +234,21 @@ def push_problems(branch, commits, root=devloop.ROOT):
             f"    被拦的提交：{'、'.join(c[:8] for c in blocked)}"]
 
 
+def stable_problems(tip, root=devloop.ROOT):
+    """The stable branch only moves to a commit of the development branch whose every push check is green."""
+    stable, dev = devloop.STABLE, devloop.DEV
+    if not devloop.git("branch", "-r", "--contains", tip, "--list", f"origin/{dev}", root=root, check=False).strip():
+        return [f"{stable} 只能前进到 {dev} 上已有的提交。先把改动合进 {dev}，变绿后再更新 {stable}。"]
+    waiting = []
+    for workflow in (WORKFLOW, *OTHERS):
+        reply = api(f"actions/workflows/{workflow}/runs?head_sha={tip}&event=push&per_page=10")
+        runs = reply and reply.get("workflow_runs")
+        result = runs[0]["conclusion"] or "还没跑完" if runs else "读不到结果"
+        if result != "success":
+            waiting.append(f"{workflow}：{result}")
+    return [f"{stable} 只放检查全绿的提交，{tip[:8]} 还不是。" + "；".join(waiting)] if waiting else []
+
+
 def issue_body(branch, state, jobs, first_seen):
     lines = [f"`{branch}` 的检查是红的。修绿之前不加新功能，规则见 `AGENTS.md`。", "",
              f"- 从 `{state['since'][:8]}` 开始，已经连续 {state['streak']} 次",

@@ -1,8 +1,14 @@
 name: cloud
 on:
+  # A task branch is checked through its pull request, so nothing runs twice.
   push:
-    branches: ["**"]
+    branches: [dev, "release/**"]
   pull_request:
+# A newer push to a pull request replaces its unfinished run. Runs on dev and release branches always finish.
+concurrency:
+  group: cloud-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:

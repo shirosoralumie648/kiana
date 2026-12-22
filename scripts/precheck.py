@@ -194,9 +194,11 @@ def pushed_commits(lines, remote, root):
 def hook(remote, root, lines):
     problems = []
     for branch, tip, commits in pushed_commits(lines, remote, root):
+        if branch == devloop.STABLE:
+            problems += gate_status.stable_problems(tip, root)
         if not commits:
             continue
-        if branch in devloop.SHARED_BRANCHES:
+        if branch == devloop.DEV:
             problems += gate_status.push_problems(branch, commits, root)
         for commit in commits:
             wrong = commit_record.check_commit(commit, root)

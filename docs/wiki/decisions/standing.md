@@ -13,5 +13,6 @@
 | D05 | 用户能直接看到 Agent 每一步实际做了什么，不只听它自己说 | 2026-12-22 | #236、#242 | `crates/kiana-coding-agent/src/**` `ide/**` `cloud/web/**` | 用户提出 |
 | D06 | 云端按 token 用量计费，不按次数 | 2026-12-22 | #174、#180 | `cloud/**` | 用户提出 |
 | D07 | IDE 在 VS Code 的基础上做，操作习惯学 JetBrains | 2026-12-22 | #223 | `ide/**` | VS Code 上游不能满足必需功能 |
+| D08 | 分支分四类：`master` 正式版，`release/v…` 发布，`dev` 开发主线，任务分支合完就删 | 2026-12-22 | [分支](../10-engineering-operations.md#分支) | `.github/workflows/**` `scripts/devloop.py` | 用户提出 |
 
 新决定只在用户明确说了以后才加。Agent 自己的判断写在 issue 或 [ADR](README.md) 里，不写在这里。

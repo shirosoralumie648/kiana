@@ -22,6 +22,7 @@
 | R14 | 放宽检查要写原因、谁同意、哪天到期 | `scripts/**` `.github/**` `.config/**` `deny.toml` `crates/**/tests/**` | `scripts/commit_record.py` | 推送前 |
 | R15 | 公开函数没人用就删，要留的写明谁在用 | `crates/**/*.rs` | `scripts/report_unused.py --check` | 推送前、CI |
 | R16 | 用户能看到的文字，中英文都要有 | `crates/kiana-selectors/assets/locales/**` | `scripts/check_i18n_catalog.py` | 推送前、CI |
+| R17 | `master` 只前进到 `dev` 上检查全绿的提交 | `.github/**` | `scripts/gate_status.py` | 推送前 |
 
 ## 规则怎么来，怎么走
 

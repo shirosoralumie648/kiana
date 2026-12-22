@@ -10,6 +10,13 @@
    开修前写上谁在修：`python3 scripts/gate_status.py --claim 名字`
 4. `python3 scripts/rules_for.py 要改的文件…`，只看和这次改动有关的规则、教训和决定。
 
+## 分支
+
+- `dev`：开发主线，所有改动先到这里。小修复可以直接推。
+- `feat/…`、`fix/…`、`docs/…`：大功能或几个人同时干活时用。从 `dev` 拉出，提 PR 合回 `dev`，合完删掉。没有 PR 就不会跑检查。
+- `master`：正式版，默认分支。不直接改，只前进到 `dev` 上检查全绿的提交。更新前先问用户。
+- `release/v版本号`：发布时从 `master` 拉出，只修问题。修复要同步回 `dev`，发布后删分支、留标签。
+
 ## 不能碰的线
 
 全部规则和守住它们的检查在[规则表](docs/wiki/maintainer/rules.md)，最容易踩的是：

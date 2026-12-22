@@ -41,7 +41,7 @@ class Repo(unittest.TestCase):
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
         self.env.pop("GITHUB_REPOSITORY", None)
         self.run_git("init", "-q", "--bare", str(self.top / "remote"), cwd=self.top)
-        self.run_git("init", "-q", "-b", "integration-hardening", str(self.root), cwd=self.top)
+        self.run_git("init", "-q", "-b", "dev", str(self.root), cwd=self.top)
         (self.root / "scripts").mkdir()
         for name in ("devloop", "precheck", "gate_status", "commit_record"):
             shutil.copy(ROOT / f"scripts/{name}.py", self.root / "scripts")
@@ -104,6 +104,13 @@ class Hooks(Repo):
         self.write("lib.rs", "two\n")
         self.commit()
         self.assertIn("还没自查：编译", self.push(ok=False).stderr)
+
+    def test_unchecked_commit_cannot_reach_the_stable_branch(self):
+        self.write("a.txt", "好\n")
+        self.commit()
+        blocked = self.run_git("push", "-q", "origin", "HEAD:refs/heads/master", ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("master 只能前进到 dev", blocked.stderr)
 
     def test_checks_leave_uncommitted_work_alone(self):
         self.write("a.txt", "好\n")
@@ -189,7 +196,7 @@ class Gate(unittest.TestCase):
 
     def push(self, message):
         with mock.patch.object(devloop, "git", lambda *a, **k: message if "--format=%B" in a else ""):
-            return "\n".join(gate_status.push_problems("integration-hardening", ["d" * 40]))
+            return "\n".join(gate_status.push_problems("dev", ["d" * 40]))
 
     def test_retried_tests_are_flaky_not_failed(self):
         failed, flaky = gate_status.failed_tests(NEXTEST)
@@ -212,7 +219,7 @@ class Gate(unittest.TestCase):
         self.runs = self.RUNS[2:]
         self.assertEqual(self.push("再加一个功能"), "")
         with mock.patch.object(gate_status, "api", lambda *a, **k: None):
-            self.assertEqual(gate_status.read("integration-hardening")["state"], "未知")
+            self.assertEqual(gate_status.read("dev")["state"], "未知")
 
     def test_red_cloud_counts_even_when_the_main_gate_is_green(self):
         self.runs, self.others, self.job = self.RUNS[2:], {"cloud.yml": self.RUNS}, "account-mesh"
@@ -224,13 +231,26 @@ class Gate(unittest.TestCase):
         self.report(21, verify="success")
         self.assertEqual(self.issues, [])
 
+    def test_stable_branch_only_takes_green_commits_of_dev(self):
+        def stable(found="origin/dev"):
+            with mock.patch.object(devloop, "git", lambda *a, **k: found):
+                return "\n".join(gate_status.stable_problems("c" * 40))
+        self.assertIn("gate-check.yml：failure", stable())
+        self.runs = self.RUNS[2:]
+        self.assertEqual(stable(), "")
+        self.assertIn("只能前进到 dev", stable(""))
+        self.others = {"ide.yml": [dict(self.RUNS[2], conclusion=None)]}
+        self.assertIn("ide.yml：还没跑完", stable())
+        with mock.patch.object(gate_status, "api", lambda *a, **k: None):
+            self.assertIn("读不到结果", stable())
+
     def test_a_cancelled_job_is_unknown_and_blocks_nobody(self):
         self.result = "cancelled"
         self.assertEqual(self.push("再加一个功能"), "")
-        self.assertEqual(gate_status.read("integration-hardening")["state"], "未知")
+        self.assertEqual(gate_status.read("dev")["state"], "未知")
 
     def report(self, number, **results):
-        with mock.patch.dict(os.environ, GITHUB_REF_NAME="integration-hardening", GITHUB_REPOSITORY="o/r"):
+        with mock.patch.dict(os.environ, GITHUB_REF_NAME="dev", GITHUB_REPOSITORY="o/r"):
             gate_status.report(number, number, "e" * 40, {k: {"result": v} for k, v in results.items()})
 
     def test_one_issue_per_red_streak_and_closed_when_green(self):

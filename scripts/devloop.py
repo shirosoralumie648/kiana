@@ -18,7 +18,8 @@ RULES = "docs/wiki/maintainer/rules.md"
 DECISIONS = "docs/wiki/decisions/standing.md"
 CHECKS = "scripts/precheck.json"
 # Pushing to these stops while their gate is red. Other branches only run the local checks.
-SHARED_BRANCHES = ("integration-hardening", "master")
+DEV, STABLE = "dev", "master"  # Daily work lands on DEV. STABLE only moves forward to a green commit of DEV.
+SHARED_BRANCHES = (DEV, STABLE)
 LESSON_FIELDS = ("适用", "原因", "证据", "例子", "见过", "检查", "状态")
 PROMOTE_AFTER_DAYS = 3
 ARCHIVE_AFTER_DAYS = 30

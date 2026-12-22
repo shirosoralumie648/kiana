@@ -112,7 +112,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
    git ls-remote origin "refs/tags/$tag"
    ```
 
-2. **构建候选版。** 把选定提交推到同名候选分支。候选分支触发源码测试和构建两个工作流，没有发布权限。向同一候选分支再推送提交会取消旧的打包任务。不同版本使用各自的队列，正在发布的标签不受影响。
+2. **构建候选版。** 选定提交要先在 `master` 上，见[分支](10-engineering-operations.md#分支)。把它推到同名候选分支。候选分支触发源码测试和构建两个工作流，没有发布权限。向同一候选分支再推送提交会取消旧的打包任务。不同版本使用各自的队列，正在发布的标签不受影响。
 
    ```bash
    sha=$(git rev-parse HEAD)

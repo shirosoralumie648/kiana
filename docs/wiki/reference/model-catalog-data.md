@@ -21,7 +21,7 @@
 
 ## 每周如何更新
 
-[更新任务](../../../.github/workflows/catalog-update.yml) 在默认分支每周二 06:19 UTC 运行。管理员需开启 GitHub Actions 创建 PR 的权限。可手动触发，已有待审的 `catalog/weekly-` 分支 PR 时会跳过。任务只向审阅分支提交分片、清单、来源记录和跨语言样例。审阅应关注新增模型能否用于交互、价格单位、计费分层和输出上限。任务使用仓库令牌创建 PR，提交前在同一个任务内执行校验，避免依赖自动触发的第二轮 CI。
+[更新任务](../../../.github/workflows/catalog-update.yml) 在默认分支每周二 06:19 UTC 运行。管理员需开启 GitHub Actions 创建 PR 的权限。可手动触发，已有待审的 `catalog/weekly-` 分支 PR 时会跳过。PR 从 `dev` 拉出并合回 `dev`，等 `master` 更新后才会发布。任务只向审阅分支提交分片、清单、来源记录和跨语言样例。审阅应关注新增模型能否用于交互、价格单位、计费分层和输出上限。任务使用仓库令牌创建 PR，提交前在同一个任务内执行校验，避免依赖自动触发的第二轮 CI。
 
 - [models.dev](https://models.dev/api.json) 和 [OpenRouter](https://openrouter.ai/docs/api-reference/models/get-models) 提供公开数据。OpenRouter 的每 token 美元价格换算为每百万 token 美元，路由的价格和上限只更新该路由。批处理、策略分类、非纯文本输出或按次另收费的路由不会自动加入普通聊天。已有非零费率不会仅凭公开列表的零值归零。
 - 可选的 `CATALOG_SOURCE_GOOGLE_KEY`、`CATALOG_SOURCE_ANTHROPIC_KEY`、`CATALOG_SOURCE_OPENAI_KEY` 分别启用[Google](https://ai.google.dev/api/models)、[Anthropic](https://platform.claude.com/docs/en/api/models/list) 和 [OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) 官方列表。只采纳实际声明的字段，官方优先。仅返回 ID 的接口可以核实新增候选，无法证明上限或价格。单个账号缺少某型号不会导致全局删行。

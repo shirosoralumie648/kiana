@@ -1,9 +1,15 @@
 name: gate-check
 
 on:
+  # A task branch is checked through its pull request, so nothing runs twice.
   push:
-    branches: ["**"]
+    branches: [dev, "release/**"]
   pull_request:
+
+# A newer push to a pull request replaces its unfinished run. Runs on dev and release branches always finish.
+concurrency:
+  group: gate-check-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -501,7 +507,7 @@ jobs:
 
   # Keeps one open issue while the shared branch is red and closes it when green.
   gate-red:
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/integration-hardening' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     needs: [gate-contract, usage-report, wasm-core, verify, check-windows, verify-seatbelt-macos, desktop, sdk-real-binary, supply-chain-audit]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -129,7 +129,7 @@ export function productDefaults(product) {
     },
     reportIssueUrl: issueUrl,
     requestFeatureUrl: issueUrl,
-    documentationUrl: 'https://github.com/shirosoralumie648/kiana/tree/integration-hardening/docs/wiki',
+    documentationUrl: 'https://github.com/shirosoralumie648/kiana/tree/master/docs/wiki',
     kianaUpstream: lock.source.commit,
   });
 }
