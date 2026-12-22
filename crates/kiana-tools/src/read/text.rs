@@ -36,6 +36,10 @@ impl ReadExecute {
             read_state,
             ..
         } = request;
+        let version = request.preview_version.map(|_| fingerprint_bytes(buffer));
+        if let Err(error) = request.verify_preview(version) {
+            return Ok(read_failure(error));
+        }
         let line_numbers = settings.line_numbers;
         let source_path = crate::ast_truncate::supports_path(absolute_path);
         let max_output_bytes = if source_path {
@@ -74,8 +78,12 @@ impl ReadExecute {
             truncate_head_with_partial_first_line(&selected_content, &options)
         };
         if (truncation.truncated || selected_content.len() > request.output_bytes())
-            && let Some((outline, ranges)) =
-                request.structured_preview(&text_content, selected_start..selected_end, &truncation)
+            && let Some((outline, ranges)) = request.structured_preview(
+                &text_content,
+                selected_start..selected_end,
+                &truncation,
+                version.or_else(|| request.local_ranges.then(|| fingerprint_bytes(buffer))),
+            )
         {
             let record =
                 read_state.store(absolute_path, buffer, ranges, encoding == UTF_8, selection);
@@ -245,6 +253,8 @@ pub(super) struct Request<'a> {
     pub(super) offset: JsOptionalNumber,
     pub(super) limit: JsOptionalNumber,
     pub(super) selection: Option<ReadSelection>,
+    pub(super) preview_version: Option<u64>,
+    pub(super) local_ranges: bool,
     pub(super) read_state: &'a ReadScope,
 }
 
@@ -273,23 +283,64 @@ impl Request<'_> {
             .min(self.settings.output_token_limit().saturating_mul(4))
     }
 
+    pub(super) fn verify_preview(&self, version: Option<u64>) -> Result<(), ToolOperationError> {
+        if self.preview_version.is_some() && self.preview_version != version {
+            return Err(ToolOperationError::with_code(
+                "stale_preview",
+                "File changed after the preview. Read it again without previewVersion to locate current ranges.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn structured_preview(
         &self,
         source: &str,
         selected: Range<usize>,
         stats: &TruncationResult,
+        version: Option<u64>,
     ) -> Option<(TruncationResult, Vec<LineRange>)> {
         let explicit_range = self.offset.is_defined() || self.limit.is_defined();
         let target = if explicit_range { selected } else { 0..0 };
         let max_bytes = self.output_bytes();
-        let outline = crate::ast_truncate::truncate_source(
+        let with_hints = version.is_some();
+        let reserve = if with_hints {
+            (max_bytes / 3).min(280)
+        } else {
+            0
+        };
+        let mut outline = crate::ast_truncate::truncate_source(
             self.absolute_path,
             source,
             target,
             DEFAULT_MAX_LINES,
-            max_bytes,
+            max_bytes.saturating_sub(reserve),
             self.settings.line_numbers,
         )?;
+        if let Some(version) = version.filter(|_| with_hints && !outline.folded.is_empty()) {
+            let header = format!(
+                "\n[Folded source ranges for the same path; previewVersion={version:016x}]"
+            );
+            let mut hints = String::new();
+            for row in &outline.folded {
+                let offset = row.lines.start + 1;
+                let limit = row.lines.len();
+                let hint = format!(
+                    "\n{}: lines {offset}-{}, offset={offset}, limit={limit}",
+                    row.context, row.lines.end
+                );
+                if outline.content.len() + header.len() + hints.len() + hint.len() <= max_bytes
+                    && outline.content.lines().count() + hints.lines().count() + 2
+                        < DEFAULT_MAX_LINES
+                {
+                    hints.push_str(&hint);
+                }
+            }
+            if !hints.is_empty() {
+                outline.content.push_str(&header);
+                outline.content.push_str(&hints);
+            }
+        }
         let ranges = outline
             .complete_lines
             .into_iter()

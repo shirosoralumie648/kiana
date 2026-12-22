@@ -171,6 +171,10 @@ pub(super) async fn read_paged(
         }
         Err(error) => return Err(operation_error(error)),
     };
+    let version = request.local_ranges.then_some(digest.hash);
+    if let Err(error) = request.verify_preview(version) {
+        return Ok(read_failure(error));
+    }
     let implicit_last = request.settings.line_numbers && page.ends_in_newline;
     let total = page.lines + usize::from(!implicit_last);
     let selected = request.bounds(total)?;
@@ -191,7 +195,7 @@ pub(super) async fn read_paged(
     if truncated_input || truncation.truncated {
         if let Some(source) = page.source
             && let Some((outline, ranges)) =
-                request.structured_preview(&source, selected.clone(), &truncation)
+                request.structured_preview(&source, selected.clone(), &truncation, version)
         {
             return Ok(finish(
                 request,

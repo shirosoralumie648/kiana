@@ -26,6 +26,13 @@ pub(crate) struct AstTruncation {
     pub(crate) content: String,
     /// Original, zero-based, half-open line ranges copied in full.
     pub(crate) complete_lines: Vec<Range<usize>>,
+    pub(crate) folded: Vec<FoldedRange>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FoldedRange {
+    pub(crate) context: String,
+    pub(crate) lines: Range<usize>,
 }
 
 pub(crate) fn supports_path(path: &Path) -> bool {
@@ -86,6 +93,7 @@ fn truncate_source_with_time_limit(
     (excerpt.lines > 0).then_some(AstTruncation {
         content: excerpt.text,
         complete_lines: excerpt.complete_lines,
+        folded: excerpt.folded,
     })
 }
 
@@ -117,6 +125,7 @@ struct Excerpt {
     text: String,
     lines: usize,
     complete_lines: Vec<Range<usize>>,
+    folded: Vec<FoldedRange>,
 }
 
 impl Excerpt {
@@ -146,6 +155,7 @@ impl Excerpt {
         }
         self.lines += next.lines;
         self.text.push_str(&next.text);
+        self.folded.extend(next.folded);
         for range in next.complete_lines {
             self.add_complete(range);
         }
@@ -259,15 +269,85 @@ impl Source<'_> {
         {
             if targeted
                 && depth < MAX_BLOCK_DEPTH
-                && let Some(excerpt) = self.focused_body(body, &parts, budget, depth)
+                && let Some(mut excerpt) = self.focused_body(body, &parts, budget, depth)
             {
+                self.record_fold(node, span, &mut excerpt);
+                self.record_nested_folds(node, &mut excerpt);
                 return Some(excerpt);
             }
-            if let Some(excerpt) = self.fold_body(parts, budget) {
+            if let Some(mut excerpt) = self.fold_body(parts, budget) {
+                self.record_fold(node, span, &mut excerpt);
+                self.record_nested_folds(node, &mut excerpt);
                 return Some(excerpt);
             }
         }
         original()
+    }
+
+    fn record_fold(&self, node: Node<'_>, span: &Range<usize>, excerpt: &mut Excerpt) {
+        if self.syntax != Syntax::Rust
+            || !matches!(node.kind(), "function_item")
+            || node.has_error()
+        {
+            return;
+        }
+        let lines = self.touched_rows(span.clone());
+        if lines.is_empty()
+            || excerpt
+                .complete_lines
+                .iter()
+                .any(|visible| visible.start <= lines.start && visible.end >= lines.end)
+        {
+            return;
+        }
+        let mut current = Some(node);
+        let mut items = Vec::new();
+        while let Some(part) = current {
+            if items.len() == 6 {
+                break;
+            }
+            let field = match part.kind() {
+                "function_item" | "mod_item" | "trait_item" => "name",
+                "impl_item" => "type",
+                _ => {
+                    current = part.parent();
+                    continue;
+                }
+            };
+            if let Some(value) = part
+                .child_by_field_name(field)
+                .and_then(|name| self.text.get(name.byte_range()))
+                .filter(|name| name.len() <= 48 && !name.chars().any(char::is_control))
+            {
+                items.push(value);
+            }
+            current = part.parent();
+        }
+        if !items.is_empty() && node.kind() == "function_item" {
+            items.reverse();
+            excerpt.folded.push(FoldedRange {
+                context: items.join("::"),
+                lines,
+            });
+        }
+    }
+
+    fn record_nested_folds(&self, node: Node<'_>, excerpt: &mut Excerpt) {
+        if self.syntax != Syntax::Rust
+            || !matches!(node.kind(), "mod_item" | "impl_item" | "trait_item")
+        {
+            return;
+        }
+        if let Some(body) = body_of(node) {
+            let mut cursor = body.walk();
+            for method in body
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "function_item")
+                .take(8)
+            {
+                self.record_fold(method, &self.span(method), excerpt);
+            }
+        }
     }
 
     fn body_parts(&self, body: Node<'_>, outer: &Range<usize>) -> Option<BodyParts> {

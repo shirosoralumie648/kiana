@@ -1,0 +1,26 @@
+1	mod first {
+/* ... 4 lines omitted ... */
+6	}
+7	mod second {
+/* ... 4 lines omitted ... */
+12	}
+13	fn filler() { /* ... 1 lines omitted ... */ }
+14	fn filler() { /* ... 1 lines omitted ... */ }
+15	fn filler() { /* ... 1 lines omitted ... */ }
+16	fn filler() { /* ... 1 lines omitted ... */ }
+17	fn filler() { /* ... 1 lines omitted ... */ }
+18	fn filler() { /* ... 1 lines omitted ... */ }
+19	fn filler() { /* ... 1 lines omitted ... */ }
+20	fn filler() { /* ... 1 lines omitted ... */ }
+21	fn filler() { /* ... 1 lines omitted ... */ }
+22	fn filler() { /* ... 1 lines omitted ... */ }
+23	fn filler() { /* ... 1 lines omitted ... */ }
+24	fn filler() { /* ... 1 lines omitted ... */ }
+25	fn filler() { /* ... 1 lines omitted ... */ }
+26	fn filler() { /* ... 1 lines omitted ... */ }
+27	fn filler() { /* ... 1 lines omitted ... */ }
+28	fn filler() { /* ... 1 lines omitted ... */ }
+29	fn filler() { /* ... 1 lines omitted ... */ }
+30	fn filler() { /* ... 1 lines omitted ... */ }
+31	fn filler() { /* ... 1 lines omitted ... */ }
+32	fn filler() { /* ... 1 lines omitted ... */ }

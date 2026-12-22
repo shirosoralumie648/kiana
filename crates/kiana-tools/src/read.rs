@@ -1145,6 +1145,7 @@ pub fn read_parameters_schema() -> JsonValue {
             "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
             "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
             "limit": { "type": "number", "description": "Maximum number of lines to read" },
+            "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
             "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
         }
     })
@@ -1432,6 +1433,34 @@ impl ReadExecute {
         if blocked_device_path(&absolute_path) {
             return Ok(read_failure(blocked_device_error(&absolute_path)));
         }
+        let local_ranges = remote.is_none()
+            && absolute_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+        let preview_version = match raw_params.get("previewVersion") {
+            None => None,
+            Some(value) => {
+                let version = value
+                    .as_str()
+                    .filter(|version| version.len() == 16)
+                    .and_then(|version| u64::from_str_radix(version, 16).ok());
+                if !local_ranges
+                    || version.is_none()
+                    || !["offset", "limit"].iter().all(|key| {
+                        raw_params
+                            .get(key)
+                            .and_then(JsonValue::as_u64)
+                            .is_some_and(|n| n > 0)
+                    })
+                {
+                    return Ok(read_failure(ToolOperationError::with_code(
+                        "invalid_preview_range",
+                        "Use a local Rust preview version with positive integer offset and limit.",
+                    )));
+                }
+                version
+            }
+        };
         let pdf = absolute_path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
@@ -1601,6 +1630,8 @@ impl ReadExecute {
                 offset,
                 limit,
                 selection,
+                preview_version,
+                local_ranges,
                 read_state: &read_state,
             };
             let buffer = match self
