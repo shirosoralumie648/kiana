@@ -108,6 +108,18 @@ impl AgentSession {
             return Err("请先在 Work 中进入项目或 PM 主页。".into());
         }
         let repository = Repository::for_core(&self.core);
+        if let ["audit", rest @ ..] = parts {
+            let filter = match rest {
+                [] => None,
+                [id] => Some(
+                    id.trim_start_matches('v')
+                        .parse()
+                        .map_err(|_| "请输入修订编号。")?,
+                ),
+                _ => return Err("用法 /work skills audit [编号]".into()),
+            };
+            return trial::report(&repository, filter);
+        }
         let mut board = repository.read()?;
         let Some(binding) = Binding::current(&self.core) else {
             return match parts {
@@ -198,7 +210,7 @@ impl AgentSession {
             }
             _ => {}
         }
-        Err("用法 /work skills [list | diff 编号 | eval 编号 | approve 编号 | rollback 编号 | review 编号]".into())
+        Err("用法 /work skills [list | audit [编号] | diff 编号 | eval 编号 | approve 编号 | rollback 编号 | review 编号]".into())
     }
 }
 
@@ -266,7 +278,7 @@ fn list(board: &Board, current: &Binding) -> String {
         rows.push("当前使用四项内置管理规则，暂无修订。".into());
     }
     rows.push(
-        "/work skills diff|eval|approve|rollback|review <编号> · eval 将调用当前模型进行独立对照"
+        "/work skills diff|eval|approve|rollback|review <编号> · eval 将调用当前模型进行独立对照\n/work skills audit [编号] · 本机重算每次试验"
             .into(),
     );
     rows.join("\n")

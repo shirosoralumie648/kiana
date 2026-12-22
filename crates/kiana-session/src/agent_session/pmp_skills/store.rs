@@ -99,3 +99,113 @@ fn check_private(path: &Path, dir: bool) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Audit events live outside the bounded and mutable approval board. Each
+/// attempt owns a fresh directory. Published records are never replaced.
+pub(super) struct Journal {
+    pub id: String,
+    dir: PathBuf,
+}
+impl Repository {
+    #[cfg(test)]
+    pub(super) fn fixture(root: &Path) -> Self {
+        let dir = root.join("work-skills");
+        Self {
+            file: dir.join("fixture.json"),
+            dir,
+        }
+    }
+
+    pub(super) fn begin_journal(&self) -> Result<Journal, String> {
+        self.check()?;
+        let parent = self.file.with_extension("trials");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let Err(e) = builder.create(&parent)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(INVALID.into());
+        }
+        check_private(&parent, true)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = parent.join(&id);
+        builder.create(&dir).map_err(|_| INVALID)?;
+        Ok(Journal { id, dir })
+    }
+
+    pub(super) fn journals(&self) -> Result<Vec<Journal>, String> {
+        let parent = self.file.with_extension("trials");
+        match parent.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            _ => {
+                check_private(&self.dir, true)?;
+                check_private(&parent, true)?;
+            }
+        }
+        let mut journals = Vec::new();
+        for item in fs::read_dir(&parent).map_err(|_| INVALID)? {
+            let item = item.map_err(|_| INVALID)?;
+            let id = item.file_name().into_string().map_err(|_| INVALID)?;
+            if uuid::Uuid::parse_str(&id).is_err() {
+                return Err(INVALID.into());
+            }
+            let dir = item.path();
+            check_private(&dir, true)?;
+            journals.push(Journal { id, dir });
+        }
+        Ok(journals)
+    }
+}
+
+impl Journal {
+    pub fn append(&self, sequence: usize, value: &serde_json::Value) -> Result<(), String> {
+        check_private(&self.dir, true)?;
+        let path = self.dir.join(format!("{sequence:04}.json"));
+        let bytes = kiana_json::stringify_native(value);
+        if bytes.len() as u64 > CAP || sequence >= 64 {
+            return Err("技能复测记录无法追加。".into());
+        }
+        // Publish in one operation without replacing an existing sequence,
+        // even if two writers reach the same slot between checks.
+        let publish = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut staged = tempfile::NamedTempFile::new_in(&self.dir)?;
+            staged.write_all(bytes.as_bytes())?;
+            staged.as_file().sync_all()?;
+            staged
+                .persist_noclobber(&path)
+                .map_err(|error| error.error)?;
+            #[cfg(unix)]
+            fs::File::open(&self.dir)?.sync_all()?;
+            Ok(())
+        };
+        publish().map_err(|_| "技能复测记录无法保存。".into())
+    }
+
+    pub fn records(&self) -> Result<Vec<serde_json::Value>, String> {
+        let mut paths = Vec::new();
+        for item in fs::read_dir(&self.dir).map_err(|_| INVALID)? {
+            let path = item.map_err(|_| INVALID)?.path();
+            if path.extension().is_some_and(|s| s == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| {
+                if path != self.dir.join(format!("{i:04}.json")) || i >= 64 {
+                    return Err("技能复测记录序号断开。".into());
+                }
+                check_private(&path, false)?;
+                serde_json::from_slice(&fs::read(path).map_err(|_| INVALID)?)
+                    .map_err(|_| INVALID.into())
+            })
+            .collect()
+    }
+}

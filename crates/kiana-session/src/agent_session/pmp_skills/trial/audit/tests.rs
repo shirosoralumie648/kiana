@@ -1,0 +1,178 @@
+//! Real host verifiers on both sides, no model or externally supplied verdict.
+use super::*;
+
+fn candidate() -> Version {
+    let binding = Binding {
+        provider: "offline".into(),
+        endpoint: "a".repeat(64),
+        model: "local-fixed".into(),
+        release: "test".into(),
+        detailed: true,
+        tools: BTreeMap::new(),
+        contract: "b".repeat(64),
+    };
+    let mut board = Board::default();
+    board.propose(Entry::Flow, vec![], &binding, None);
+    board.versions.remove(0)
+}
+
+fn answer(steps: &[&str]) -> Answer {
+    Answer {
+        text: kiana_json::stringify_native(&json!({"steps":steps})),
+        tokens: 4,
+        billed: None,
+    }
+}
+
+async fn replay(
+    repo: &Repository,
+    v: &Version,
+    fixes: bool,
+    changes: bool,
+    interrupt: bool,
+) -> Option<Score> {
+    let mut tasks = cases(v.entry);
+    if changes {
+        tasks[0].prompt.push_str(" New input.");
+    }
+    let plan = Plan {
+        baseline: "builtin".into(),
+        revised: v.rule(),
+        tasks,
+        activated: vec![],
+    };
+    let mut library = bound_library(v, &plan.tasks, "previous-task").unwrap();
+    let spec = Manifest::new(v, &plan, "low".into());
+    let mut journal = Attempt::start(repo, spec).unwrap();
+    let mut receipts = Vec::new();
+    for case in plan.tasks {
+        let revised = answer(case.expected);
+        let baseline = if fixes {
+            answer(&["wrong"])
+        } else {
+            answer(case.expected)
+        };
+        let (next, record) = verify_pair(
+            library,
+            v.id,
+            Pair {
+                case,
+                baseline,
+                revised,
+            },
+        )
+        .await
+        .unwrap();
+        receipts.push(format!(
+            "{} · {} / {}",
+            record.task, record.baseline.id, record.candidate.id
+        ));
+        library = next;
+        journal.pair(record).unwrap();
+        if interrupt {
+            return None;
+        }
+    }
+    let (fixed, broken) = library.get(v.id).unwrap().comparisons();
+    let score = Score {
+        fixed,
+        broken,
+        tasks: receipts.len(),
+        receipts,
+        revision: v.revision(),
+    };
+    journal.finish(&score).unwrap();
+    Some(score)
+}
+
+#[tokio::test]
+async fn retries_changes_and_removed_versions_leave_independent_recomputable_attempts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::fixture(tmp.path());
+    let mut v = candidate();
+    let original = v.id;
+    let zero = replay(&repo, &v, false, false, false).await.unwrap();
+    assert_eq!((zero.fixed, zero.broken), (0, 0));
+    assert!(replay(&repo, &v, true, false, true).await.is_none());
+    let wins = replay(&repo, &v, true, false, false).await.unwrap();
+    assert_eq!((wins.fixed, wins.broken), (3, 0));
+    v.score = Some(wins);
+    let mut board = Board::default();
+    board.versions.push(v.clone());
+    board.approve(v.id, &v.binding).unwrap();
+    assert!(board.best(Entry::Flow, &v.binding).is_some());
+
+    // A renamed submission with the same rule, a new suite and a changed rule.
+    v.id += 1;
+    replay(&repo, &v, false, false, false).await.unwrap();
+    replay(&repo, &v, false, true, false).await.unwrap();
+    v.binding.detailed = false;
+    replay(&repo, &v, false, false, false).await.unwrap();
+    let restored = Repository::fixture(tmp.path());
+    assert!(!restored.exists());
+    let text = report(&restored, None).unwrap();
+    assert_eq!(text.matches("验算一致").count(), 5);
+    assert_eq!(text.matches("同规则累计 5 次").count(), 5);
+    assert_eq!(text.matches("同规则累计 1 次").count(), 1);
+    assert_eq!(text.matches("已核验 1/3 对").count(), 1);
+    assert!(text.contains("已中断") && text.contains("修好 3"));
+    let sets: std::collections::BTreeSet<_> = text
+        .lines()
+        .filter_map(|s| s.split_once(" · 题集 ").map(|(_, id)| id))
+        .collect();
+    assert_eq!(sets.len(), 2);
+    let one = report(&restored, Some(original)).unwrap();
+    assert!(one.contains("3 次 · 按配对凭证"));
+    assert!(!text.contains("wrong") && !text.contains("New input."));
+}
+
+#[tokio::test]
+async fn refuses_to_replace_records_and_never_promotes_missing_or_mutated_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::fixture(tmp.path());
+    let v = candidate();
+    replay(&repo, &v, true, false, false).await.unwrap();
+    let journal = repo.journals().unwrap().pop().unwrap();
+    let records = journal.records().unwrap();
+    assert!(journal.append(0, &records[0]).is_err());
+    assert!(journal.records().unwrap() == records);
+    let mut record: Record = serde_json::from_value(records[1].clone()).unwrap();
+    let Event::Pair { value } = &mut record.event else {
+        panic!()
+    };
+    assert_eq!(outcome(&value.baseline), Ok(false));
+    value.baseline.outcome = value.candidate.outcome.clone();
+    assert!(outcome(&value.baseline).is_err());
+    let other = repo.begin_journal().unwrap();
+    other.append(1, &records[1]).unwrap();
+    assert!(Replay::read(&other).is_err());
+    assert!(report(&repo, None).unwrap().contains("缺失或损坏"));
+}
+
+#[test]
+fn explicit_stop_is_visible_without_an_approval_score() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::fixture(tmp.path());
+    let v = candidate();
+    let plan = Plan {
+        baseline: "builtin".into(),
+        revised: v.rule(),
+        tasks: cases(v.entry),
+        activated: vec![],
+    };
+    let journal = Attempt::start(&repo, Manifest::new(&v, &plan, "low".into())).unwrap();
+    journal.stop("模型请求未完成").unwrap();
+    let text = report(&repo, None).unwrap();
+    assert!(text.contains("停止 · 模型请求未完成") && !text.contains("验算一致"));
+    assert!(repo.read().unwrap().versions.is_empty());
+}
+
+#[test]
+fn published_sequences_cannot_be_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Repository::fixture(dir.path()).begin_journal().unwrap();
+    let first = json!({"id":"original"});
+    journal.append(0, &first).unwrap();
+    assert!(journal.append(0, &json!({"id":"replacement"})).is_err());
+    assert_eq!(journal.records().unwrap(), [first]);
+}

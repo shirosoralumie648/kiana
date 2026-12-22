@@ -14,15 +14,33 @@ use kiana_ai::types::{
 };
 use sha2::{Digest, Sha256};
 
+mod audit;
 mod cases;
+pub(super) use audit::report;
 mod frozen;
 use cases::{Case, cases};
 use frozen::FrozenRun;
 
-struct Pair {
-    case: Case,
+const MAX_TOKENS: u64 = 2048;
+const OUTPUT_FORMAT: &str = r#"Choose an ordered subset of the available actions for this planning exercise. Use each at most once. Return only JSON like {"steps":["action"]}."#;
+
+struct Plan {
     baseline: String,
     revised: String,
+    tasks: Vec<Case>,
+    activated: Vec<(u64, String)>,
+}
+
+struct Answer {
+    text: String,
+    tokens: u64,
+    billed: Option<f64>,
+}
+
+struct Pair {
+    case: Case,
+    baseline: Answer,
+    revised: Answer,
 }
 
 fn library(v: &Version, tasks: &[Case]) -> Result<SkillCardLibrary, String> {
@@ -33,6 +51,10 @@ fn library(v: &Version, tasks: &[Case]) -> Result<SkillCardLibrary, String> {
     {
         return Err("留出任务不能参与规则提取。".into());
     }
+    bound_library(v, tasks, &origin.work)
+}
+
+fn bound_library(v: &Version, tasks: &[Case], source: &str) -> Result<SkillCardLibrary, String> {
     let mut library =
         SkillCardLibrary::new(tasks.iter().map(|c| skill_task_id(&WorkUid(c.id.clone()))));
     let dep_fingerprint = Sha256::digest(v.revision().as_bytes()).into();
@@ -56,7 +78,7 @@ fn library(v: &Version, tasks: &[Case]) -> Result<SkillCardLibrary, String> {
                 dep_fingerprint,
             },
             route,
-            skill_task_id(&WorkUid(origin.work.clone())),
+            skill_task_id(&WorkUid(source.to_owned())),
             StructuredOutcomeSignal {
                 exit_code: 1,
                 failure_kind,
@@ -81,7 +103,7 @@ async fn answer(
     v: &Version,
     task: &Case,
     system: &str,
-) -> Result<String, String> {
+) -> Result<Answer, String> {
     let core = &session.core;
     if Binding::current(core).as_ref() != Some(&v.binding) {
         return Err("评测期间模型或工具发生变化。".into());
@@ -90,9 +112,7 @@ async fn answer(
     let signal = core.agent.signal().unwrap_or_default().child_token();
     let _guard = signal.clone().drop_guard();
     let context = Context {
-        system_prompt: Some(format!(
-            "{system}\nChoose an ordered subset of the available actions for this planning exercise. Use each at most once. Return only JSON like {{\"steps\":[\"action\"]}}."
-        )),
+        system_prompt: Some(format!("{system}\n{OUTPUT_FORMAT}")),
         messages: vec![Message::User(UserMessage {
             role: UserRole::User,
             content: UserContent::Text(task.prompt.clone()),
@@ -103,7 +123,7 @@ async fn answer(
     let options = SimpleStreamOptions {
         base: StreamOptions {
             signal: Some(signal),
-            max_tokens: Some(2048),
+            max_tokens: Some(MAX_TOKENS),
             ..Default::default()
         },
         reasoning: ai_thinking_level(core.agent.thinking_level()),
@@ -120,93 +140,208 @@ async fn answer(
     if text.len() > 32 * 1024 {
         return Err("评测响应过长。".into());
     }
-    Ok(text)
+    let cost = &response.usage.cost;
+    Ok(Answer {
+        text,
+        tokens: response.usage.total_tokens,
+        billed: (cost.total_from_provider == Some(true)
+            && cost.total.is_finite()
+            && cost.total >= 0.0)
+            .then_some(cost.total),
+    })
 }
 
 pub(super) async fn evaluate(session: &AgentSession, v: &Version) -> Result<Score, String> {
     let tasks = cases(v.entry);
-    let library = library(v, &tasks)?;
     let skill = v.entry.update().skill();
     let baseline = pmp::instructions(&[skill]);
     let revised = pmp::instructions_with(&[skill], &[(v.entry.update(), v.binding.detailed)]);
     if revised == baseline || !revised.contains(&v.rule()) {
         return Err("修订未能应用到内置条目。".into());
     }
-    let mut pairs = Vec::new();
-    for (i, case) in tasks.into_iter().enumerate() {
-        // Alternate the order and never feed the first result into the other arm.
-        let (a, b) = if i % 2 == 0 {
-            (
-                answer(session, v, &case, &baseline).await?,
-                answer(session, v, &case, &revised).await?,
-            )
-        } else {
-            let b = answer(session, v, &case, &revised).await?;
-            (answer(session, v, &case, &baseline).await?, b)
-        };
-        pairs.push(Pair {
-            case,
-            baseline: a,
-            revised: b,
-        });
-    }
-    let id = v.id;
-    let revision = v.revision();
-    // The verifier borrows its sealed workspace and runner. Keep both arms
-    // on the same blocking thread until their issuance records are checked.
-    tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(score(library, id, revision, pairs))
-    })
+    run(
+        session,
+        v,
+        Plan {
+            baseline,
+            revised,
+            tasks,
+            activated: vec![],
+        },
+    )
     .await
-    .map_err(|_| "无法运行独立验证。")?
 }
 
-async fn score(
+fn effort(session: &AgentSession) -> String {
+    format!("{:?}", session.core.agent.thinking_level())
+}
+
+async fn run(session: &AgentSession, v: &Version, plan: Plan) -> Result<Score, String> {
+    let library = library(v, &plan.tasks)?;
+    let initial = effort(session);
+    let spec = audit::Manifest::new(v, &plan, initial.clone());
+    let mut journal = audit::Attempt::start(&Repository::for_core(&session.core), spec)?;
+    let result = collect(session, v, plan, library, &mut journal, &initial).await;
+    match result {
+        Ok(score) => {
+            journal.finish(&score)?;
+            Ok(score)
+        }
+        Err(error) => {
+            let reason = if Binding::current(&session.core).as_ref() != Some(&v.binding) {
+                "模型或工具发生变化"
+            } else if error.contains("留出任务请求") {
+                "模型请求未完成"
+            } else if error.contains("过长") {
+                "评测响应过长"
+            } else if error.contains("思考") {
+                "思考强度已变化"
+            } else if error.contains("生效规则") {
+                "生效规则已变化"
+            } else {
+                "独立验证或记录未完成"
+            };
+            journal.stop(reason)?;
+            Err(error)
+        }
+    }
+}
+
+async fn collect(
+    session: &AgentSession,
+    v: &Version,
+    plan: Plan,
     mut library: SkillCardLibrary,
-    id: u64,
-    revision: String,
-    pairs: Vec<Pair>,
+    journal: &mut audit::Attempt,
+    initial: &str,
 ) -> Result<Score, String> {
-    let mut receipts = Vec::new();
-    for Pair {
-        case,
+    let Plan {
+        tasks,
         baseline,
         revised,
-    } in pairs
-    {
-        let frozen = library
-            .get(id)
-            .ok_or("无效的技能编号。")?
-            .evaluation_revision();
-        let a = FrozenRun::new(&case.id, "baseline", &baseline, case.expected, None)?;
-        let b = FrozenRun::new(&case.id, "candidate", &revised, case.expected, Some(frozen))?;
-        let host_a = a.verifier();
-        let host_b = b.verifier();
-        let before = a.verify(&host_a).await?;
-        let after = b.verify(&host_b).await?;
-        library
-            .record_verifier_trial(
+        activated,
+    } = plan;
+    let check = || {
+        if Binding::current(&session.core).as_ref() != Some(&v.binding) {
+            return Err("评测期间模型或工具发生变化。".to_owned());
+        }
+        if effort(session) != initial {
+            return Err("评测期间思考强度发生变化。".to_owned());
+        }
+        if !activated.is_empty()
+            && active_ids(&Repository::for_core(&session.core).read()?, &v.binding) != activated
+        {
+            return Err("评测期间生效规则发生变化。".to_owned());
+        }
+        Ok(())
+    };
+    let mut receipts = Vec::new();
+    let id = v.id;
+    for (i, case) in tasks.into_iter().enumerate() {
+        check()?;
+        let (first, second) = if i % 2 == 0 {
+            (&baseline, &revised)
+        } else {
+            (&revised, &baseline)
+        };
+        let first = answer(session, v, &case, first).await?;
+        check()?;
+        let second = answer(session, v, &case, second).await?;
+        check()?;
+        let (baseline, revised) = if i % 2 == 0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        // Do not wait for later model requests before publishing this pair.
+        let (next, verified) = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(verify_pair(
+                library,
                 id,
-                SkillTrialRun {
-                    verifier: &host_a,
-                    request: a.request(),
-                    receipt: &before,
+                Pair {
+                    case,
+                    baseline,
+                    revised,
                 },
-                SkillTrialRun {
-                    verifier: &host_b,
-                    request: b.request(),
-                    receipt: &after,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        receipts.push(format!("{} · {} / {}", case.id, before.id, after.id));
+            ))
+        })
+        .await
+        .map_err(|_| "独立验证被中断。")??;
+        library = next;
+        receipts.push(format!(
+            "{} · {} / {}",
+            verified.task, verified.baseline.id, verified.candidate.id
+        ));
+        journal.pair(verified)?;
     }
+    check()?;
     let (fixed, broken) = library.get(id).ok_or("技能验证失效。")?.comparisons();
     Ok(Score {
         fixed,
         broken,
         tasks: receipts.len(),
-        revision,
         receipts,
+        revision: v.revision(),
     })
+}
+
+fn active_ids(board: &Board, binding: &Binding) -> Vec<(u64, String)> {
+    [Entry::Team, Entry::Package, Entry::Flow, Entry::Change]
+        .into_iter()
+        .filter_map(|e| board.best(e, binding))
+        .map(|v| (v.id, v.revision()))
+        .collect()
+}
+
+async fn verify_pair(
+    mut library: SkillCardLibrary,
+    id: u64,
+    pair: Pair,
+) -> Result<(SkillCardLibrary, audit::CheckedPair), String> {
+    let Pair {
+        case,
+        baseline,
+        revised,
+    } = pair;
+    let frozen = library
+        .get(id)
+        .ok_or("无效的技能编号。")?
+        .evaluation_revision();
+    let a = FrozenRun::new(&case.id, "baseline", &baseline.text, case.expected, None)?;
+    let b = FrozenRun::new(
+        &case.id,
+        "candidate",
+        &revised.text,
+        case.expected,
+        Some(frozen),
+    )?;
+    let host_a = a.verifier();
+    let host_b = b.verifier();
+    let before = a.verify(&host_a).await?;
+    let after = b.verify(&host_b).await?;
+    library
+        .record_verifier_trial(
+            id,
+            SkillTrialRun {
+                verifier: &host_a,
+                request: a.request(),
+                receipt: &before,
+            },
+            SkillTrialRun {
+                verifier: &host_b,
+                request: b.request(),
+                receipt: &after,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((
+        library,
+        audit::CheckedPair {
+            task: case.id,
+            baseline: before,
+            candidate: after,
+            tokens: [baseline.tokens, revised.tokens],
+            billed: [baseline.billed, revised.billed],
+        },
+    ))
 }
