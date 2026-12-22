@@ -2,6 +2,7 @@
 import copy
 import unittest
 
+from memory_store_replay import validate_pairs
 from memory_calibrate import DEPTHS, check_pairs, paired_interval, select_memory, summarize
 from memory_eval import apply_turns, grade, receipt, replay
 from memory_eval_cases import calibration_cases, lifecycle_cases
@@ -33,6 +34,15 @@ class LayeredMemoryTests(unittest.TestCase):
         self.assertIs(result["delivery_ok"], False)
         self.assertEqual(result["incorrect_updates"], 1)
         self.assertEqual(result["missed_delivery"], 1)
+
+    def test_fixture_labels_are_independent_of_writes_and_pairs_cannot_be_lost(self):
+        case = self.cases["correct"]
+        row = next(replay(case))
+        row["stored"][0]["fact"] = "different-field"
+        self.assertFalse(grade(case, row)["storage_ok"])
+        with self.assertRaises(ValueError):
+            validate_pairs([row, row], [case["id"]], ["correct", "empty"])
+        self.assertEqual(self.cases["derived"]["checkpoints"][0][0]["version"], 1)
 
     def test_stale_receipt_and_same_named_cross_layer_entry_do_not_count(self):
         case = self.cases["add"]

@@ -88,6 +88,16 @@ pub(super) fn select_scored<'a>(
     candidates: impl Iterator<Item = (&'a RecallCandidate, String)>,
     max: usize,
 ) -> Vec<(String, f64)> {
+    rank_documents(query, candidates, max, true)
+}
+
+// The offline paired replay changes only this prioritization step.
+pub(super) fn rank_documents<'a>(
+    query: &str,
+    candidates: impl Iterator<Item = (&'a RecallCandidate, String)>,
+    max: usize,
+    complement: bool,
+) -> Vec<(String, f64)> {
     let query = query.to_lowercase();
     let mut terms = HashMap::new();
     let mut term_weights = Vec::new();
@@ -131,7 +141,7 @@ pub(super) fn select_scored<'a>(
 
     let total_documents = documents.len() as f64;
     let average_lengths = total_lengths.map(|length| (length as f64 / total_documents).max(1.0));
-    for (weight, count) in term_weights.iter_mut().zip(document_frequencies) {
+    for (weight, &count) in term_weights.iter_mut().zip(&document_frequencies) {
         let count = f64::from(count);
         let inverse_document_frequency = ((total_documents - count + 0.5) / (count + 0.5)).ln_1p();
         *weight *= inverse_document_frequency;
@@ -147,51 +157,67 @@ pub(super) fn select_scored<'a>(
         })
         .filter(|(score, _, _)| *score > 0.0)
         .collect();
-    let Some(max_score) = scored.iter().map(|(score, _, _)| *score).reduce(f64::max) else {
-        return Vec::new();
-    };
-    let mut remaining = scored;
-    let mut covered = HashSet::new();
-    let mut selected = Vec::with_capacity(max.min(remaining.len()));
-    while selected.len() < max && !remaining.is_empty() {
-        let uncovered_weight = term_weights
+    let mut ordered = scored;
+    ordered.sort_by(|(a, left, _), (b, right, _)| {
+        b.total_cmp(a)
+            .then_with(|| right.mtime_ms.cmp(&left.mtime_ms))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    if complement && ordered.len() > 1 {
+        // A term absent from the entire pool cannot be recovered by changing order.
+        for (weight, count) in term_weights.iter_mut().zip(document_frequencies) {
+            if count == 0 {
+                *weight = 0.0;
+            }
+        }
+        prefer_missing_terms(&mut ordered, &term_weights, max);
+    }
+    ordered
+        .into_iter()
+        .take(max)
+        .map(|(score, item, _)| (item.id.clone(), score))
+        .collect()
+}
+
+/// Keep the strongest hit. Only a match for a still missing query term can
+/// promote a second source. Ties, ambiguous single terms and exhausted
+/// coverage retain the original ranking, including contradictory evidence.
+fn prefer_missing_terms(
+    documents: &mut [(f64, &RecallCandidate, Vec<usize>)],
+    weights: &[f64],
+    max: usize,
+) {
+    let peak = documents[0].0;
+    let mut covered = HashSet::<usize>::new();
+    for position in 1..documents.len().min(max) {
+        covered.extend(documents[position - 1].2.iter().copied());
+        let remaining: f64 = weights
             .iter()
             .enumerate()
             .filter(|(term, _)| !covered.contains(term))
             .map(|(_, weight)| weight)
-            .sum::<f64>();
-        let best = remaining
-            .iter()
-            .enumerate()
-            .max_by(
-                |(_, (left_score, left, left_terms)), (_, (right_score, right, right_terms))| {
-                    let gain = |terms: &[usize]| {
-                        if uncovered_weight <= 0.0 {
-                            return 0.0;
-                        }
-                        terms
-                            .iter()
-                            .filter(|term| !covered.contains(*term))
-                            .map(|term| term_weights[*term])
-                            .sum::<f64>()
-                            / uncovered_weight
-                    };
-                    let adjusted =
-                        |score: f64, terms: &[usize]| score + max_score * 0.5 * gain(terms);
-                    adjusted(*left_score, left_terms)
-                        .total_cmp(&adjusted(*right_score, right_terms))
-                        .then_with(|| left_score.total_cmp(right_score))
-                        .then_with(|| right.mtime_ms.cmp(&left.mtime_ms))
-                        .then_with(|| right.id.cmp(&left.id))
-                },
-            )
-            .map(|(index, _)| index)
-            .expect("remaining candidates are non-empty");
-        let (score, candidate, terms) = remaining.remove(best);
-        covered.extend(terms);
-        selected.push((candidate.id.clone(), score));
+            .sum();
+        if remaining <= 0.0 {
+            break;
+        }
+        let mut best = position;
+        let mut score = 0.0;
+        for (index, (base, _, terms)) in documents.iter().enumerate().skip(position) {
+            let gain = terms
+                .iter()
+                .filter(|term| !covered.contains(*term))
+                .map(|term| weights[*term])
+                .sum::<f64>()
+                / remaining;
+            let value = base + peak * 0.5 * gain;
+            if value > score {
+                best = index;
+                score = value;
+            }
+        }
+        // Keep the base order of all remaining alternatives.
+        documents[position..=best].rotate_right(1);
     }
-    selected
 }
 
 /// Emit Unicode words and CJK characters with adjacent bigrams, without copying token text.
@@ -240,6 +266,43 @@ pub(super) fn is_cjk(ch: char) -> bool {
             | '\u{20000}'..='\u{2fa1f}' // Han Extensions and Compatibility Supplement
             | '\u{30000}'..='\u{3347f}' // Han Extensions G–J
             | '々' | '〇' | '〻'
+    )
+}
+
+fn token_weight(token: &str) -> f64 {
+    let mut chars = token.chars();
+    if chars.next().is_some_and(is_cjk) {
+        if chars.next().is_some() { 2.0 } else { 0.35 }
+    } else {
+        1.0
+    }
+}
+
+fn is_stop_word(token: &str) -> bool {
+    matches!(
+        token,
+        "a" | "an"
+            | "and"
+            | "for"
+            | "in"
+            | "is"
+            | "of"
+            | "or"
+            | "the"
+            | "to"
+            | "with"
+            | "的"
+            | "了"
+            | "是"
+            | "我"
+            | "请"
+            | "帮"
+            | "吗"
+            | "呢"
+            | "吧"
+            | "一下"
+            | "请帮"
+            | "帮我"
     )
 }
 
@@ -311,41 +374,20 @@ mod tests {
         );
         assert_eq!(selected[0].0, "strong");
     }
-}
 
-fn token_weight(token: &str) -> f64 {
-    let mut chars = token.chars();
-    if chars.next().is_some_and(is_cjk) {
-        if chars.next().is_some() { 2.0 } else { 0.35 }
-    } else {
-        1.0
+    #[test]
+    fn single_term_ties_still_prefer_newest_then_stable_id() {
+        let mut older = candidate("a", "release");
+        let current = candidate("b", "release");
+        let alternative = candidate("c", "release");
+        older.mtime_ms = 0;
+        let result = select(
+            "release",
+            [&older, &alternative, &current]
+                .into_iter()
+                .map(|entry| (entry, String::new())),
+            3,
+        );
+        assert_eq!(result, ["b", "c", "a"]);
     }
-}
-
-fn is_stop_word(token: &str) -> bool {
-    matches!(
-        token,
-        "a" | "an"
-            | "and"
-            | "for"
-            | "in"
-            | "is"
-            | "of"
-            | "or"
-            | "the"
-            | "to"
-            | "with"
-            | "的"
-            | "了"
-            | "是"
-            | "我"
-            | "请"
-            | "帮"
-            | "吗"
-            | "呢"
-            | "吧"
-            | "一下"
-            | "请帮"
-            | "帮我"
-    )
 }

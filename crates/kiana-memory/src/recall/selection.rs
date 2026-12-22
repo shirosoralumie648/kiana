@@ -123,12 +123,18 @@ pub(super) async fn select_candidates(
             }
         }
         fallback => {
+            let mut reminders = Vec::new();
             let documents = candidates.iter().filter_map(|candidate| {
                 let entry = entries.get(&candidate.id)?;
                 if now_ms >= entry.expires_at_ms {
-                    return Some((candidate, String::new()));
+                    reminders.push((candidate, String::new()));
+                    return None;
                 }
                 match read_fresh_entry(entry, now_ms) {
+                    Ok(memory) if memory.requires_reverification => {
+                        reminders.push((candidate, String::new()));
+                        None
+                    }
                     Ok(memory) => Some((candidate, memory.body)),
                     Err(reason) => {
                         dropped.push(DroppedMemory {
@@ -139,14 +145,17 @@ pub(super) async fn select_candidates(
                     }
                 }
             });
+            // Relevance is for display. Sorting by it again here undoes coverage.
+            // Stale reminders may fill spare slots but cannot displace live facts.
             let mut ids = ranking::select_scored(query, documents, usize::MAX);
-            for (id, score) in &mut ids {
+            for (_, score) in &mut ids {
                 *score /= 1.0 + *score;
-                if now_ms >= entries[id].expires_at_ms {
-                    *score *= 0.1;
-                }
             }
-            ids.sort_by(|(_, left), (_, right)| right.total_cmp(left));
+            ids.extend(
+                ranking::select_scored(query, reminders.into_iter(), usize::MAX)
+                    .into_iter()
+                    .map(|(id, score)| (id, 0.1 * score / (1.0 + score))),
+            );
             Selection {
                 strategy: RecallStrategy::Heuristic,
                 ids,

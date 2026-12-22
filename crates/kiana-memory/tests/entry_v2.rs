@@ -301,3 +301,43 @@ async fn recall_receipt_deduplicates_each_layer_and_dismisses_for_one_turn() {
     assert!(repeated.message.is_none());
     assert_eq!(session.receipt(&repeated).dedup, receipt.dedup);
 }
+
+#[tokio::test]
+async fn old_matching_titles_never_consume_the_only_live_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ScopePaths::at_root(MemoryScope::Project, dir.path());
+    let service =
+        MemoryService::trusted(MemoryStore::open(paths.clone(), MemoryConfig::default()).unwrap());
+    let old = MemoryEntryDraft::new(
+        "email database release policy",
+        "email database release policy",
+        MemoryType::User,
+        "old policy",
+    );
+    let live = MemoryEntryDraft::new("notice", "current", MemoryType::User, "email disabled");
+    service
+        .apply(WriteBatch::new().add(old).add(live), WriteSource::User)
+        .unwrap();
+    let mut old = service
+        .store()
+        .read_entry("email-database-release-policy")
+        .unwrap();
+    old.last_verified_at_ms = Some(1);
+    old.ttl_started_at_ms = Some(1);
+    fs::write(paths.entry_path(&old.id), old.to_file_bytes()).unwrap();
+    let report = RecallSession::new()
+        .recall(
+            service.store(),
+            "email database release policy",
+            None,
+            &RecallConfig {
+                max_selected: 1,
+                ..RecallConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, "notice");
+    assert!(report.message.unwrap().content.contains("email disabled"));
+}

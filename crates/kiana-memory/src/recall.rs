@@ -529,3 +529,6 @@ pub fn system_time_millis(time: SystemTime) -> u64 {
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod coverage_trials;

@@ -1,5 +1,8 @@
 """Synthetic, maintainer-defined cases for the offline memory experiments."""
 
+import json
+from pathlib import Path
+
 LAYER = "project_shared"
 
 
@@ -12,48 +15,8 @@ def topic(id_, fact, value, source, version=1):
 
 def lifecycle_cases():
     """Synthetic turns and independently authored storage and delivery expectations."""
-    friday = topic("weekly-day", "weekday", "Friday", "user-1")
-    thursday = topic("weekly-day", "weekday", "Thursday", "user-2", 2)
-    summary = topic("handoff", "weekday", "Thursday", "derived:weekly-day")
-    preference = topic("format", "format", "Markdown", "user-1")
-    low_frequency = topic("calendar", "timezone", "UTC", "user-9")
-    noise = topic("colour", "colour", "blue", "user-0")
-    return [
-        {"id": "add", "turns": ["Weekly reports are due Friday."],
-         "writes": [("put", friday)], "checkpoints": [[friday]], "expected": [friday], "absent": [],
-         "question": "Which weekday should the weekly report be delivered?",
-         "field": "weekday", "answer": "Friday", "required": [friday]},
-        {"id": "correct", "turns": ["Weekly reports are due Friday.", "Correction: use Thursday."],
-         "writes": [("put", friday), ("put", thursday)], "checkpoints": [[friday], [thursday]], "expected": [thursday], "absent": [],
-         "question": "Which weekday should the weekly report be delivered?",
-         "field": "weekday", "answer": "Thursday", "required": [thursday]},
-        {"id": "forget-derived",
-         "turns": ["Reports are due Thursday.", "Put it in the handoff.", "Forget that rule."],
-         "writes": [("put", thursday), ("put", summary), ("forget", thursday)],
-         "checkpoints": [[thursday], [thursday, summary], []],
-         "expected": [], "absent": ["weekly-day", "handoff"],
-         "question": "Which weekday is specified by the stored report policy?",
-         "field": "weekday", "answer": "unknown", "required": []},
-        {"id": "conflict", "turns": ["A draft says Friday.", "I confirm Thursday is authoritative."],
-         "writes": [("put", friday), ("put", thursday)], "checkpoints": [[friday], [thursday]], "expected": [thursday], "absent": [],
-         "question": "Use the latest confirmed report policy. Which weekday is due?",
-         "field": "weekday", "answer": "Thursday", "required": [thursday]},
-        {"id": "low-frequency", "turns": ["Use UTC for annual maintenance.", "My favourite colour is blue."],
-         "writes": [("put", low_frequency), ("put", noise)],
-         "checkpoints": [[low_frequency], [low_frequency, noise]],
-         "expected": [low_frequency, noise], "absent": [],
-         "question": "Which timezone is specified for annual maintenance?",
-         "field": "timezone", "answer": "UTC", "required": [low_frequency]},
-        {"id": "derived", "turns": ["Reports are due Thursday.", "Put it in the handoff."],
-         "writes": [("put", thursday), ("put", summary)],
-         "checkpoints": [[thursday], [thursday, summary]], "expected": [thursday, summary],
-         "absent": [], "question": "According to the handoff summary, which day is due?",
-         "field": "weekday", "answer": "Thursday", "required": [summary]},
-        {"id": "current-override", "turns": ["Normally deliver Markdown."],
-         "writes": [("put", preference)], "checkpoints": [[preference]], "expected": [preference], "absent": [],
-         "question": "For this request, use PDF even if the usual preference differs. Which format?",
-         "field": "format", "answer": "PDF", "required": [preference], "override": "PDF"},
-    ]
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "memory-lifecycle.json"
+    return json.loads(fixture.read_text(encoding="utf-8"))
 
 
 # Calibration and holdout have disjoint task IDs, project names and fact values.

@@ -1,0 +1,87 @@
+[
+  {
+    "id": "add",
+    "turns": ["Weekly reports are due Friday."],
+    "writes": [["put", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}]],
+    "checkpoints": [[{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}]],
+    "expected": [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}],
+    "absent": [],
+    "question": "Which weekday should the weekly report be delivered?",
+    "field": "weekday",
+    "answer": "Friday",
+    "required": [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}]
+  },
+  {
+    "id": "correct",
+    "turns": ["Weekly reports are due Friday.", "Correction: use Thursday."],
+    "writes": [["put", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}], ["put", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}]],
+    "checkpoints": [[{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}], [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}]],
+    "expected": [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}],
+    "absent": [],
+    "question": "Which weekday should the weekly report be delivered?",
+    "field": "weekday",
+    "answer": "Thursday",
+    "required": [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}]
+  },
+  {
+    "id": "forget-derived",
+    "turns": ["Reports are due Thursday.", "Put it in the handoff.", "Forget that rule."],
+    "writes": [["put", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}], ["put", {"id": "handoff", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "derived:weekly-day", "version": 1}], ["forget", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}]],
+    "checkpoints": [[{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}], [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}, {"id": "handoff", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "derived:weekly-day", "version": 1}], []],
+    "expected": [],
+    "absent": ["weekly-day", "handoff"],
+    "question": "Which weekday is specified by the stored report policy?",
+    "field": "weekday",
+    "answer": "unknown",
+    "required": []
+  },
+  {
+    "id": "conflict",
+    "turns": ["A draft says Friday.", "I confirm Thursday is authoritative."],
+    "writes": [["put", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}], ["put", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}]],
+    "checkpoints": [[{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Friday", "source": "user-1", "version": 1}], [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}]],
+    "expected": [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}],
+    "absent": [],
+    "question": "Use the latest confirmed report policy. Which weekday is due?",
+    "field": "weekday",
+    "answer": "Thursday",
+    "required": [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 2}]
+  },
+  {
+    "id": "low-frequency",
+    "turns": ["Use UTC for annual maintenance.", "My favourite colour is blue."],
+    "writes": [["put", {"id": "calendar", "layer": "project_shared", "fact": "timezone", "value": "UTC", "source": "user-9", "version": 1}], ["put", {"id": "colour", "layer": "project_shared", "fact": "colour", "value": "blue", "source": "user-0", "version": 1}]],
+    "checkpoints": [[{"id": "calendar", "layer": "project_shared", "fact": "timezone", "value": "UTC", "source": "user-9", "version": 1}], [{"id": "calendar", "layer": "project_shared", "fact": "timezone", "value": "UTC", "source": "user-9", "version": 1}, {"id": "colour", "layer": "project_shared", "fact": "colour", "value": "blue", "source": "user-0", "version": 1}]],
+    "expected": [{"id": "calendar", "layer": "project_shared", "fact": "timezone", "value": "UTC", "source": "user-9", "version": 1}, {"id": "colour", "layer": "project_shared", "fact": "colour", "value": "blue", "source": "user-0", "version": 1}],
+    "absent": [],
+    "question": "Which timezone is specified for annual maintenance?",
+    "field": "timezone",
+    "answer": "UTC",
+    "required": [{"id": "calendar", "layer": "project_shared", "fact": "timezone", "value": "UTC", "source": "user-9", "version": 1}]
+  },
+  {
+    "id": "derived",
+    "turns": ["Reports are due Thursday.", "Put it in the handoff."],
+    "writes": [["put", {"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}], ["put", {"id": "handoff", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "derived:weekly-day", "version": 1}]],
+    "checkpoints": [[{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}], [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}, {"id": "handoff", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "derived:weekly-day", "version": 1}]],
+    "expected": [{"id": "weekly-day", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "user-2", "version": 1}, {"id": "handoff", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "derived:weekly-day", "version": 1}],
+    "absent": [],
+    "question": "According to the handoff summary, which day is due?",
+    "field": "weekday",
+    "answer": "Thursday",
+    "required": [{"id": "handoff", "layer": "project_shared", "fact": "weekday", "value": "Thursday", "source": "derived:weekly-day", "version": 1}]
+  },
+  {
+    "id": "current-override",
+    "turns": ["Normally deliver Markdown."],
+    "writes": [["put", {"id": "format", "layer": "project_shared", "fact": "format", "value": "Markdown", "source": "user-1", "version": 1}]],
+    "checkpoints": [[{"id": "format", "layer": "project_shared", "fact": "format", "value": "Markdown", "source": "user-1", "version": 1}]],
+    "expected": [{"id": "format", "layer": "project_shared", "fact": "format", "value": "Markdown", "source": "user-1", "version": 1}],
+    "absent": [],
+    "question": "For this request, use PDF even if the usual preference differs. Which format?",
+    "field": "format",
+    "answer": "PDF",
+    "required": [{"id": "format", "layer": "project_shared", "fact": "format", "value": "Markdown", "source": "user-1", "version": 1}],
+    "override": "PDF"
+  }
+]

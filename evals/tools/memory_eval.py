@@ -97,7 +97,7 @@ def compare_store(expected, actual):
     missing = expected.keys() - actual.keys()
     wrong = {
         key for key, item in expected.items() if key in actual
-        and any(item[field] != actual[key].get(field) for field in ("value", "source", "version"))
+        and any(item[field] != actual[key].get(field) for field in ("fact", "value", "source", "version"))
     }
     unexpected = actual.keys() - expected.keys()
     return missing, wrong, unexpected
