@@ -27,6 +27,7 @@ BY_HAND = "靠人看"
 
 _CODE = re.compile(r"`([^`]+)`")
 _DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_UNFINISHED = re.compile(r"\*\*(?:在做|计划中)\*\*（([^）]*)）")
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,11 @@ def changed_files(root=ROOT, base=None):
     names.update(git("diff", "--name-only", "HEAD", root=root).splitlines())
     names.update(git("ls-files", "--others", "--exclude-standard", root=root).splitlines())
     return sorted(filter(None, names))
+
+
+def unfinished_issues(text):
+    """Issue numbers inside wiki labels such as **在做**（#12，最后核对 2026-01-02）."""
+    return {int(n) for label in _UNFINISHED.findall(text) for n in re.findall(r"#(\d+)", label)}
 
 
 def valid_day(text):

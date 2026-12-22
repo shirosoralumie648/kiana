@@ -3,6 +3,7 @@
 
 The audit includes ordinary uses of the search terms. Only a status label
 requires a date. After 30 days a label needs review, but does not fail CI.
+Work in progress also names its issue, and needs review after 7 days.
 """
 
 import argparse
@@ -13,8 +14,11 @@ import json
 from pathlib import Path
 import re
 
+import devloop
+
 WIKI = Path(__file__).resolve().parents[1] / "docs/wiki"
-TERMS = re.compile("计划中|未实现|尚未")
+DOING = re.compile(r"\*\*在做\*\*")
+TERMS = re.compile("计划中|未实现|尚未|" + DOING.pattern)
 # “在连接计划中显式放开” and “旧计划中的” describe existing plans.
 LABEL = re.compile(r"计划中(?![\u3400-\u9fff])")
 REVIEWED = re.compile(r"最后核对(?:日期)?[\s*：:|]*(\d{4}-\d{2}-\d{2})(?!\d)")
@@ -29,6 +33,8 @@ class Entry:
     text: str
     example: bool
     planned: bool
+    doing: bool
+    issues: tuple[int, ...]
     reviewed: str | None
 
 
@@ -68,28 +74,36 @@ def scan(root=WIKI):
         for line, text, example in paragraphs(page.read_text(encoding="utf-8")):
             if TERMS.search(text):
                 stamp = REVIEWED.search(text)
-                yield Entry(path, line, text, example, not example and bool(LABEL.search(text)),
+                doing = not example and bool(DOING.search(text))
+                yield Entry(path, line, text, example, doing or not example and bool(LABEL.search(text)), doing,
+                            tuple(sorted(devloop.unfinished_issues(text))),
                             stamp[1] if stamp else None)
 
 
 def review(entry, today):
     if not entry.reviewed:
         return "缺少日期", True
+    if entry.doing and not entry.issues:
+        return "缺少 issue 编号", True
     try:
         age = (today - date.fromisoformat(entry.reviewed)).days
     except ValueError:
         return "日期无效", True
     if age < 0:
         return "未来日期", True
+    if entry.doing and age > 7:
+        return f"在做，但 {age} 天没更新，核对是否还有人在做", False
     if age > 30:
         return f"需复核，已过 {age} 天", False
+    if not entry.issues:
+        return f"已核对，距今 {age} 天。还没有写 issue 编号", False
     return f"已核对，距今 {age} 天", False
 
 
 def report(entries, today):
     rows = [
         f"## Wiki 计划核对报告（{today}）", "",
-        "日期缺失或无效会使检查失败。超过 30 天只提醒维护者复核。", "",
+        "缺日期、日期无效，或“在做”没写 issue 编号，会使检查失败。“在做”超过 7 天、“计划中”超过 30 天只提醒复核。", "",
         "| Wiki 文件与行号 | 最后核对 | 状态 | 条目 |",
         "| --- | --- | --- | --- |",
     ]
@@ -111,7 +125,7 @@ def report(entries, today):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inventory", action="store_true", help="以 JSON 列出三个检索词命中的全部段落")
+    parser.add_argument("--inventory", action="store_true", help="以 JSON 列出检索词命中的全部段落")
     parser.add_argument("--today", type=date.fromisoformat,
                         default=datetime.now(timezone(timedelta(hours=8))).date())
     parser.add_argument("--output", type=Path)

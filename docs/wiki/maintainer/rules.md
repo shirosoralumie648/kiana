@@ -24,6 +24,7 @@
 | R16 | 用户能看到的文字，中英文都要有 | `crates/kiana-selectors/assets/locales/**` | `scripts/check_i18n_catalog.py` | 推送前、CI |
 | R17 | `master` 只前进到 `dev` 上检查全绿的提交 | `.github/**` | `scripts/gate_status.py` | 推送前 |
 | R18 | 版本号只用 `release.py bump` 改，所有包一起动；大版本不自动发 | `Cargo.toml` `CHANGELOG.md` `scripts/*release*.py` `.github/workflows/release*.yml` | `scripts/test_release.py` `scripts/test_release_auto.py` | 推送前、CI |
+| R19 | 要改行为的任务先写 Wiki 并标明状态，做完在同一个提交里改成实际行为、去掉标记 | `crates/**` `cloud/**` `ide/**` `docs/wiki/**` | `scripts/check_wiki_status.py` `scripts/commit_record.py`；有没有先写要靠人看 | 推送前、CI |
 
 ## 规则怎么来，怎么走
 

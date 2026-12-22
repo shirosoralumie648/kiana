@@ -49,6 +49,19 @@ class WikiStatusTests(unittest.TestCase):
         self.assertIn("距今 30 天", report)
         self.assertIn("需复核，已过 31 天", report)
 
+    def test_work_in_progress_names_its_issue_and_goes_stale_after_a_week(self):
+        report, failed = self.result("## 甲\n\n**在做**（#12，最后核对 2026-05-24）做完能看到乙。\n")
+        self.assertFalse(failed)
+        self.assertIn("已核对，距今 7 天", report)
+        report, failed = self.result("**在做**（#12，最后核对 2026-05-23）\n")
+        self.assertFalse(failed)
+        self.assertIn("在做，但 8 天没更新", report)
+        for source, said in (("**在做**（最后核对 2026-05-30）", "缺少 issue 编号"), ("**在做**（#12）", "缺少日期")):
+            report, failed = self.result(source)
+            self.assertTrue(failed)
+            self.assertIn(said, report)
+        self.assertEqual(self.result("现在在做的事\n\n~~~md\n**在做**（#编号）\n~~~\n")[1], False)
+
     def test_invalid_or_future_date_fails(self):
         for stamp in ("2026-02-30", "2026-06-01", "2026/05/30"):
             with self.subTest(date=stamp):

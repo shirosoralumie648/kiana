@@ -9,13 +9,15 @@
 3. `python3 scripts/gate_status.py`。红的先修，不在上面加新功能。未知不等于绿。
    开修前写上谁在修：`python3 scripts/gate_status.py --claim 名字`
 4. `python3 scripts/rules_for.py 要改的文件…`，只看和这次改动有关的规则、教训和决定。
+5. 要改行为的任务，先在 Wiki 写好做完是什么样，标上 `**在做**（#编号，最后核对 日期）`，再写代码。
+6. 几个 Agent 一起干，先看[怎么分工](docs/wiki/10-engineering-operations.md#几个-agent-一起干)。
 
 ## 分支
 
 - `dev`：开发主线，所有改动先到这里。小修复可以直接推。
-- `feat/…`、`fix/…`、`docs/…`：大功能或几个人同时干活时用。从 `dev` 拉出，提 PR 合回 `dev`，合完删掉。没有 PR 就不会跑检查。
+- `feat/…`、`fix/…`、`docs/…`：大功能或几个人同时干活时用。从 `dev` 拉出，提 PR 合回，合完删掉。没有 PR 不跑检查。
 - `master`：用户现在能下载到的版本，默认分支。不直接改，发布功能版时自动前进到 `dev` 上全绿的提交。
-- `release/v版本号`：大版本用，只修问题。先合回 `dev` 再发布，发布后删分支、留标签。功能版的由 CI 建和删，不要碰。
+- `release/v版本号`：大版本用，只修问题。先合回 `dev` 再发布。功能版的由 CI 建和删，不要碰。
 
 一个大功能做完、用户能直接用上时，在最后那个 PR 里跑 `python3 scripts/release.py bump minor`，只修问题用 `patch`。合进 `dev` 变绿后[自动发布](docs/wiki/13-release-and-compatibility.md#自动发布功能版)，不用再问。普通小改动不改版本号。大版本（`major`）先问用户。
 
@@ -33,7 +35,7 @@
 
 ## 收工
 
-1. 从用户入口走到看得见的结果，确认真的能用。公开行为变了，同一个提交里改 Wiki。
+1. 从用户入口走到看得见的结果，确认真的能用。同一个提交里把 Wiki 改成实际行为，去掉“在做”标记，说明里写 `Closes #编号`。
 2. `python3 scripts/precheck.py`，按改动挑检查，红了就修。
 3. 一个提交只做一件事。提交说明写三行，跑完的才算跑过：
 
