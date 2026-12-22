@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use super::*;
 
+#[allow(dead_code)]
 mod tests;
 
 #[derive(Default)]

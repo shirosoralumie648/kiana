@@ -27,10 +27,12 @@ fn assistant(text: &str) -> SessionEntry {
 }
 
 fn tool_call(id: &str) -> SessionEntry {
-    let mut call = ToolCall::default();
-    call.id = id.to_owned();
-    call.kind_tool_call = ToolCallKind::ToolCall;
-    call.name = "run_tests".into();
+    let call = ToolCall {
+        id: id.to_owned(),
+        kind_tool_call: ToolCallKind::ToolCall,
+        name: "run_tests".into(),
+        ..Default::default()
+    };
     message(Message::Assistant(AssistantMessage {
         stop_reason: StopReason::ToolUse,
         content: vec![AssistantContentBlock::ToolCall(call)],
