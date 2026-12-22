@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,53 @@ def metadata(root: Path, tag: str) -> tuple[str, str]:
         require((root / name).read_text(encoding="utf-8") == license_text, f"{name} differs from LICENSE")
     check_package_guides(root, workspace["package"]["repository"], tag)
     return pin, notes
+
+
+def next_version(current: str, step: str) -> str:
+    major, minor, patch = map(int, current.split("."))
+    return {"patch": f"{major}.{minor}.{patch + 1}", "minor": f"{major}.{minor + 1}.0",
+            "major": f"{major + 1}.0.0"}[step]
+
+
+def bump(root: Path, step: str, today: str) -> str:
+    """Move every package, lockfile, packaged guide and the unreleased notes to the next version."""
+    source = (root / "Cargo.toml").read_text(encoding="utf-8")
+    found = re.findall(r'(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"$', source)
+    require(len(found) == 1, "Cargo.toml needs exactly one workspace version")
+    old, new = found[0], next_version(found[0], step)
+    changed: dict[str, str] = {}
+
+    def edit(name: str, pattern: str, replacement: str, count: int = 0) -> None:
+        text = (root / name).read_text(encoding="utf-8")
+        text, seen = re.subn(pattern, replacement, text, count=count, flags=re.M)
+        require(bool(seen), f"{name}: found no version {old}")
+        changed[name] = text
+
+    dotted = re.escape(old)
+    for name in ("Cargo.toml", "ide/native/Cargo.toml", "sdks/python/pyproject.toml"):
+        edit(name, rf'^version = "{dotted}"$', f'version = "{new}"')
+    # Path dependencies carry no source line. kiana-cloud is deployed, not released, and keeps its own version.
+    for name in ("Cargo.lock", "cloud/Cargo.lock", "ide/native/Cargo.lock"):
+        edit(name, rf'^(name = "kiana-(?!cloud")[^"]+"\nversion = )"{dotted}"$(?!\nsource)', rf'\g<1>"{new}"')
+    for name in ("desktop/package.json", "ide/package.json", "ide/extension/package.json", "sdks/typescript/package.json"):
+        edit(name, rf'"version": "{dotted}"', f'"version": "{new}"', 1)
+    for name in ("ide/package-lock.json", "sdks/typescript/package-lock.json"):
+        edit(name, rf'"version": "{dotted}"', f'"version": "{new}"', 2)
+    for name in ("desktop/README.md", "sdks/python/README.md", "sdks/typescript/README.md"):
+        edit(name, rf"(?<![\d.]){dotted}(?![\d.]*\d)", new)
+
+    notes = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    body = re.search(r"^## \[Unreleased\]\n(.*?)(?=^## \[)", notes, re.M | re.S)
+    require(bool(body and body[1].strip()), "CHANGELOG.md: write what changed under [Unreleased] first")
+    notes = notes[:body.start(1)] + f"\n## [{new}] - {today}\n" + notes[body.start(1):]
+    link = re.search(rf"^\[{dotted}\]: (\S+/)v{dotted}$", notes, re.M)
+    require(bool(link), f"CHANGELOG.md: missing the link for {old}")
+    changed["CHANGELOG.md"] = notes[:link.start()] + f"[{new}]: {link[1]}v{new}\n" + notes[link.start():]
+    for name, text in changed.items():
+        with open(root / name, "w", encoding="utf-8", newline="\n") as file:
+            file.write(text)
+    metadata(root, "v" + new)
+    return new
 
 
 def signing_keys() -> tuple[str, str]:
@@ -285,9 +333,16 @@ def main() -> None:
             cmd.add_argument("--commit", required=True)
         if name not in ("check", "prepare"):
             cmd.add_argument("--dist", type=Path, default=Path("dist"))
+    cmd = sub.add_parser("bump", help="start the next version: minor for a feature, patch for fixes only")
+    cmd.add_argument("step", choices=("patch", "minor", "major"))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    if args.operation == "check":
+    if args.operation == "bump":
+        new = bump(root, args.step, datetime.now(timezone.utc).date().isoformat())
+        print(f"Every version is now {new}. Read the new section of CHANGELOG.md before committing.")
+        print("A major version is never released automatically. Ask the user first." if args.step == "major"
+              else f"v{new} is released automatically once this reaches dev and every check is green.")
+    elif args.operation == "check":
         pin, _ = metadata(root, args.tag)
         print(f"Verified {args.tag}, workspace and SDK versions, release notes and compatibility pin {pin}")
     elif args.operation == "prepare":
