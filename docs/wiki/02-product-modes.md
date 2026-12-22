@@ -4,14 +4,14 @@
 | --- | --- |
 | 页面范围 | Agent 与 Work 的产品责任、共享能力、状态所有权和已知实现差距 |
 | 负责维护者 | `crates/kiana-coding-agent/src/app/` 与 `crates/kiana-session/src/` 模块维护者 |
-| 最后核对 | 2026-12-15，核对个人 Work 团队入口和相关边界 |
+| 最后核对 | 2026-12-23，核对合一终端入口与标签边界 |
 | 权威性 | 本页记录当前产品边界和源码支持的实现。已确认的长期目标单独标识，目标不等同于交付 |
 
 [从日常事务到长期工程](product/personal-agent-operating-model.md) 说明独立工作台、项目 PM 和执行 Agent 如何配合。
 
-## 两种独立入口
+## 一个终端，两种工作角色
 
-Agent 与 Work 是不同的应用入口，交互目标和对话角色不同。它们共享底层模型运行时、工具接口、权限系统和项目资源。用户从启动时选择使用哪一种体验，不能把 Work 解释成 Agent 里临时切换的模式按钮。
+常规本地交互中，`kiana` 先打开 Agent 标签，`kiana work` 先打开 Work 标签。可点击顶栏或用 `Ctrl+Tab`、`F12`、`Ctrl+6` 切换。两个标签分别打开自己的会话，具有各自的目标和对话角色，共享底层模型运行时、工具接口和权限实现。
 
 | 项目 | Agent | Work |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ Work 入口 ───┘             │
 
 ## 当前实际产品面
 
-在终端打开 `kiana --app agent` 或 `kiana work`。前者在当前项目工作，后者回到独立的个人管理目录。`kiana --app work` 是项目侧入口。VS Code 的“打开 Work（个人 PM）”进入独立工作台，“打开项目 Work”恢复指定项目。个人工作台首页用 [Kiana 原生终端](09-terminal-ui.md)，可用 `/web` 同时打开本机网页。Agent、项目 Work 和 `kiana work --classic` 使用 Kiana 会话视图。
+`kiana` 或 `kiana --app agent` 从当前项目的 Agent 开始。`kiana work` 从独立个人管理目录中的 Work 开始。`kiana --app work` 打开项目侧的 Work 会话。VS Code 的“打开 Work（个人 PM）”进入独立工作台，“打开项目 Work”恢复指定项目。个人工作台首页用 [Kiana 原生终端](09-terminal-ui.md)，可用 `/web` 同时打开本机网页。Agent、项目 Work 和 `kiana work --classic` 使用 Kiana 会话视图。
 
 在本机还可以打开 [`kiana work --web`](user/personal-desk-web.md)，直接使用同一个 PM 会话，查看待办、章程、依赖和验收回执。用户通过 `--project-dir` 明确列出的项目才能在网页确认接单、答复现场问题、[查看执行者答复](user/personal-desk-web.md#查看执行者答复)和[核对已验收版本](user/personal-desk-web.md#核对项目版本)。个人待办和记忆编辑单独用 `--personal-settings` 开启。项目工具审批、工作树维护、原始证据和对账仍在项目侧。
 

@@ -12,6 +12,7 @@
 - **Rust 兼容性** 移除 `kiana-coding-agent::sdk_widgets` 和旧界面组件的根级再导出。使用这些兼容组件的嵌入方可参阅 [迁移说明](docs/wiki/decisions/ADR-022-LEGACY-WIDGETS.md)。独立的 `kiana-tui` 共用控件保留。
 
 - **Agent** 支持在任务运行中用 `Shift+Tab` 切换权限。`/permissions` 可设默认档位，`/permissions report` 查看权限与沙箱。`/model` 可一起选择并保存模型和推理强度。
+- **MCP** 原生 Agent 终端可执行恢复提示中的重连和登录命令。恢复后不会自动重发原工具调用。
 - **Work** 支持在终端和网页核对派工卡，确认后在项目目录后台接单。F2 汇总项目工单与团队任务，系统汇报可以收下、返工或重试。
 - **升级提示** 项目组合写入新的派工活动时会升级到 v7。请先[备份本机档案](docs/wiki/13-release-and-compatibility.md#personal-pm-本地数据兼容)，旧项目在原目录再次执行 `kiana work link <别名>` 可恢复终端目录提示。
 

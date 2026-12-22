@@ -1,5 +1,7 @@
 # 阶段 1 完整性审计：未覆盖 / 未决事项
 
+> **历史移植记录**。决策表和审计原文记录 2026-10-26 的 TypeScript 到 Rust 移植阶段。正文的“现行实现”标注核对于 2026-12-23。当前 crate 职责和发布流程见[系统架构](../../03-architecture.md)与[发布、版本与兼容性](../../13-release-and-compatibility.md)。
+
 本文件是 `<workspace>`（TypeScript）→ `<workspace>` 第一阶段的完整性审计结果。
 已直接修好的小问题记在文末 §A；这里逐条列出**需要架构者/各单元 owner 决策**的较大缺口，每条给出涉及的
 源文件与规范文件、影响与建议落点。所有路径以 `kiana/`（TS 只读参考）或 `kiana/` 为根。
@@ -29,15 +31,15 @@
 | G1.1 | `kiana-core` 补 `reqwest`/`base64`/`flate2`/`crc32fast` + feature `images`；**不引入 `arboard`** | 第 16 条 |
 | G1.2 | **方案 (a)**：`kiana-agent-core` 直接加 `reqwest`，`stream_proxy` 保持 TS 的直连签名 | 第 18 条 |
 | G1.3 | `kiana-ai` 加 `reqwest`；`src/http.rs` → `src/http/{mod,reqwest_client}.rs`，契约冻结 | 第 19 条 |
-| G1.4 | `kiana-env-client` 补 `sha2`/`base64`/`hex`/`getrandom`/`url`；`utf16le` 手写 | 第 28 条 |
-| G1.5 | **方案 (a)**：原生层在 `kiana-tui/src/native/**`；feature `x11`/`darwin`/`win32`/`native`；trait 进 §4.9 | 第 17 条 |
+| G1.4 | `kiana-env-client` 补 `sha2`/`base64`/`hex`/`getrandom`/`url`；`utf16le` 手写（现由 `kiana-tools` 承接） | 第 28 条 |
+| G1.5 | **方案 (a)**：原生层在 `kiana-tui/src/native/**`；feature `x11`/`darwin`/`win32`/`native`；trait 进 §4.9（现由 `kiana-core` 实现） | 第 17 条 |
 | G1.6 | 根 `Cargo.toml` 已有全部 pin，各 owner 在自己阶段写 `{ workspace = true }`，**不需要**再找架构者 | 第 29 条 |
 | G2.1 | 模型目录 **vendored** 到 `crates/kiana-ai/data/`；`KIANA_MODEL_DATA_DIR` → 仓库内目录 → panic | 第 5、21 条 |
 | G2.2 | codemode：`wasm`（wasmtime + 同一份 `quickjs.wasm`）优先，`quickjs` 备选；prelude 已导出并校验哈希 | 第 22 条 |
 | G2.4 | Photon：原生 `photon-rs 0.3.3`，JPEG 逐字节一致、PNG 允许末位舍入；**不引入 wasm 运行时** | 第 20 条 |
-| G4.3 | `node:path` 唯一实现在 `kiana-durable::env::path::{posix,win32}`，`kiana-env-client` 复用 | 第 23 条 |
-| G5.1 | `KIANA_AI_VERSION` / `VERSION` = **字面量 `"1.4.0"`**（不读 `CARGO_PKG_VERSION`、不做构建期注入） | 第 24 条 |
-| G5.2 | M1 **不发 npm 包**，只发二进制；`package-distribution.test.ts` 不移植 | 第 25 条 |
+| G4.3 | `node:path` 唯一实现在 `kiana-durable::env::path::{posix,win32}`，`kiana-env-client` 复用（现归 `kiana-tools`） | 第 23 条 |
+| G5.1 | `KIANA_AI_VERSION` / `VERSION` = **字面量 `"1.4.0"`**（现从 Cargo 包版本取得） | 第 24 条 |
+| G5.2 | M1 **不发 npm 包**，只发二进制；`package-distribution.test.ts` 不移植（现行发布产物见正文） | 第 25 条 |
 | （平台） | Windows 分支按 `cfg(windows)` 移植，CI/验收目标 linux + macOS | 第 26 条 |
 | （locale） | en-US 为基线（无 locale 数据时的唯一路径）；ICU4X `locale-data` feature 阶段 5 末随 `runtime` 进 default | 第 27 条 |
 
@@ -139,6 +141,8 @@ TS 形状（`ProxyStreamOptions` 带 `signal`/`auth_token`/`proxy_url`），**�
 
 ### G1.4 `kiana-env-client` 缺 `sha2` / `base64`（SSH 部署）
 
+> **现行实现**。SSH 客户端在 `kiana-tools::remote::ssh`。部署校验和分块上传位于 [`daemon.rs`](../../../../crates/kiana-tools/src/remote/ssh/daemon.rs)，PowerShell 的 UTF-16LE/Base64 编码位于 [`shell.rs`](../../../../crates/kiana-tools/src/remote/ssh/shell.rs)。
+
 `packages/env/src/ssh.ts` 用 `createHash("sha256")` 校验上传的 daemon（`ssh.ts:412`）、用
 `Buffer.from(script,"utf16le").toString("base64")` 组 PowerShell `-EncodedCommand`（`ssh.ts:292`）、
 用 `bytes.toString("base64").replace(/.{1,76}/g,"$&\n")` 分块传二进制（`ssh.ts:439`）。
@@ -155,6 +159,8 @@ TS 形状（`ProxyStreamOptions` 带 `signal`/`auth_token`/`proxy_url`），**�
 `base64` 的 76 列分块都在 `ssh.rs` 手写，注释里写明 TS 行号。
 
 ### G1.5 `kiana-tui` 原生平台层无契约、无 pin
+
+> **现行实现**。剪贴板和平台输入在 [`kiana-core::native`](../../../../crates/kiana-core/src/native/mod.rs)。[`kiana-tui::native`](../../../../crates/kiana-tui/src/native/mod.rs) 重新导出平台接口并保留模块候选路径，平台 feature 转交给 `kiana-core`。
 
 `docs/wiki/reference/spec/tui-core.md` §2.16/§2.17 定义 `NativeClipboard`（`getText`/`setText`/`getImage`）与
 `getNativeClipboard()`，并要求 Linux 私有 3 s 线程 + 2000 ms XCB 超时、Darwin AppKit、Win32。骨架：
@@ -437,6 +443,8 @@ owner 全文再扫一遍；同样地 `docs/wiki/reference/spec/ca-tools-compacti
 
 ### G4.3 `env-evals-durable-testing.md` §8.1 的布局与骨架不符
 
+> **现行实现**。POSIX/Windows 路径分别位于 [`kiana-tools::remote::env::path`](../../../../crates/kiana-tools/src/remote/env/path/mod.rs) 的两个子模块，流解码实现位于同一执行环境下的 [`decode.rs`](../../../../crates/kiana-tools/src/remote/env/decode.rs)。
+
 已在本阶段修正（`kiana-env-client` 的 `path/{posix,win32}` 与 `decode.rs` 不存在、`kiana-evals-fixtures` crate 不存在、
 `kiana-env` 的 `Cargo.toml` 注释仍写“build.rs 读 ../package.json”），但遗留决策：
 
@@ -489,13 +497,11 @@ owner 全文再扫一遍；同样地 `docs/wiki/reference/spec/ca-tools-compacti
 
 ### G5.1 产品和组件构建版本
 
-`kiana_core::config::VERSION` 和 `kiana_ai::KIANA_AI_VERSION` 读取 workspace 包版本。
-`kiana-env` 默认报告同一版本，也接受构建时设置的 `KIANA_ENV_VERSION`。
-v1.0.0 的默认版本为 `1.0.0`。`kiana --version` 和安装遥测使用产品版本，
-AI detailed User-Agent 使用 AI 客户端版本，daemon 的 `--version` 和 `hello.version` 使用构建版本。
-daemon 的 `hello.protocol` 继续使用协议版本 `1`。
+> **现行实现**。`kiana_core::config::VERSION` 和 `kiana_ai::KIANA_AI_VERSION` 读取 Cargo 包版本。守护进程的 `--version` 和 `hello.version` 默认也报告根工作区版本（2026-12-23 为 `0.1.0`），构建时可用 `KIANA_ENV_VERSION` 覆盖。`hello.protocol` 仍是 `1`。 [版本规则](../../13-release-and-compatibility.md#版本一致性) · [守护进程构建](../../../../crates/kiana-env/build.rs)
 
 ### G5.2 npm 包是否继续发布
+
+> **现行实现**。CLI 通过 GitHub Release 的平台归档和安装脚本交付，原生 CLI、可选兼容客户端分别打包，VS Code 扩展打成 VSIX。SDK 在独立目录维护。 [发行物](../../13-release-and-compatibility.md#开发分支的分包格式) · [SDK](../../11-extensions-and-sdk.md)
 
 `packages/coding-agent/package.json` 的 `files`（`dist`/`docs`/`examples`/`schemas`/`containerization.md`/`CHANGELOG.md`）、
 `bin.kiana`/`exports`、`prepublishOnly`（`docs/wiki/reference/spec/ca-cli.md` §2.9/§8.1 的 `package-distribution.test.ts`）都假定 npm 发布。

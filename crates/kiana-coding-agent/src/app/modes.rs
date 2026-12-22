@@ -46,8 +46,15 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Copy)]
+pub(super) struct AgentTabExtensions {
+    pub(super) no_mcp: bool,
+    pub(super) no_extensions: bool,
+}
+
 pub(super) struct ModeStartup {
     pub(super) parsed: Args,
+    pub(super) agent_tab_extensions: AgentTabExtensions,
     pub(super) runtime: AgentSessionRuntime,
     pub(super) migrations: MigrationResult,
     pub(super) app_mode: AppMode,
@@ -65,6 +72,7 @@ pub(super) struct ModeStartup {
 pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
     let ModeStartup {
         mut parsed,
+        agent_tab_extensions,
         runtime,
         mut migrations,
         mut app_mode,
@@ -121,7 +129,6 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         &output,
     )
     .await?;
-    // Metadata-only exits above do not need an extension host.
     let extension_host = super::extension_host::require_host().map_err(|error| {
         output.write_line_stderr(&format!(
             "Error: cannot initialize extension runtime: {error}"
@@ -170,6 +177,7 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         runtime,
         output,
         parsed,
+        agent_tab_extensions,
         startup_diagnostics: diagnostics.startup_diagnostics,
         model_fallback_message,
         initial,
@@ -413,6 +421,7 @@ struct ModeDispatch {
     runtime: AgentSessionRuntime,
     output: Output,
     parsed: Args,
+    agent_tab_extensions: AgentTabExtensions,
     startup_diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
     model_fallback_message: Option<String>,
     initial: InitialMessageResult,

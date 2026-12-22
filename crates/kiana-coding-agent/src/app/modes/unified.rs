@@ -10,12 +10,14 @@ use crate::terminal_ui::{
 };
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
+use kiana_ext_api::types::InlineExtension;
 use kiana_server::daemon::DeskExecutor;
 use std::{io, rc::Rc};
 
 #[derive(Clone)]
 pub(super) struct Shell {
     pub(super) args: Args,
+    pub(super) agent_tab_extensions: AgentTabExtensions,
     pub(super) agent_dir: String,
     pub(super) output: Output,
     pub(super) policy: SettingsLoadPolicy,
@@ -71,6 +73,8 @@ impl Shell {
             exclude_tools: a.exclude_tools.clone(),
             no_tools: a.no_tools,
             no_builtin_tools: a.no_builtin_tools,
+            no_extensions: self.agent_tab_extensions.no_extensions,
+            no_mcp: self.agent_tab_extensions.no_mcp,
             permission_mode: a.permission_mode,
             permission_deny: a.permission_deny.clone(),
             permission_ask: a.permission_ask.clone(),
@@ -130,6 +134,16 @@ impl Shell {
             &self.output,
         )
         .map_err(|_| io::Error::other("会话正被占用或无法打开，请确认目录后重试。"))?;
+        let extensions = if desk || parsed.no_mcp || parsed.no_extensions {
+            Vec::new()
+        } else {
+            kiana_extensions::builtins::builtin_extensions()
+                .into_iter()
+                .filter(|extension| {
+                    matches!(extension, InlineExtension::Named { name, .. } if name == "mcp")
+                })
+                .collect()
+        };
         let options = startup_session::StartupRuntimeOptions {
             parsed: &parsed,
             temporary_api_key: None,
@@ -140,7 +154,7 @@ impl Shell {
             cli_layer: None,
             profile_selector: settings.profile_selector,
             startup_profile_warning: settings.startup_profile_warning.is_some(),
-            extension_factories: &[],
+            extension_factories: &extensions,
             output: &self.output,
             app_mode,
             headless_plan: false,

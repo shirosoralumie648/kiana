@@ -1,5 +1,6 @@
-"""Exercise the live adapter checks as part of the WP15 command map gate."""
+"""Exercise the WP15 command map and live adapter checks."""
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +8,23 @@ import tempfile
 import unittest
 
 import check_work_command_map as command_map
+
+
+class CommandMapTests(unittest.TestCase):
+    def test_evidence_row_rejects_unregistered_aliases(self):
+        manifest = json.loads((command_map.ROOT / "protocol/manifest.json").read_text(encoding="utf-8"))
+        previews = '预览 `evidence.preview` 或 `detail.read{kind:"evidence"}`'
+        invalid_mappings = {
+            "evidence.list": '`evidence.list` / `evidence.get`；预览 `detail.read{kind:"evidence"}`',
+            "evidence.get": '`evidence.get` 或 `detail.read{kind:"evidence"}`',
+        }
+        self.assertIn(previews, command_map.CANONICAL_TABLE)
+        for alias, mapping in invalid_mappings.items():
+            with self.subTest(alias=alias):
+                plan = command_map.CANONICAL_TABLE.replace(previews, mapping)
+                with self.assertRaises(ValueError) as failure:
+                    command_map.verify(plan, manifest)
+                self.assertEqual(str(failure.exception), f"evidence: unknown v3 wire name '{alias}'")
 
 
 class LiveAdapterGateTests(unittest.TestCase):

@@ -4,25 +4,25 @@
 | --- | --- |
 | 页面范围 | Agent 会话、Work 个人工作台、共享终端组件和可选外部客户端 |
 | 负责维护者 | `kiana-coding-agent`、`kiana-tui`、`kiana-server`、`kiana-session` |
-| 最后核对 | 2026-12-18 |
+| 最后核对 | 2026-12-23，核对合一终端、共享快捷键和原生审批 |
 | 操作指南 | [Agent 与 Work](user/interactive-mode.md) · [团队交付](user/work-teams.md) |
 
 ## 当前界面拓扑
 
 ```text
-kiana work
-  └─ PM Home → app/work_tui → DeskClient + Office → 团队、工作包、交付和项目票据
-       └─ /web → 同进程的本机网页
+kiana / kiana --app agent → 合一终端，先打开 Agent
+kiana work                → 合一终端，先打开 Work
+  ├─ Agent → agent_tui → 进程内 Kiana RPC → 项目会话
+  └─ Work  → 个人 Work 会话
+       ├─ PM Home → app/work_tui → DeskClient + Office
+       │    └─ /web → 同进程的本机网页
+       └─ 已选中的个人工作 → agent_tui → 进程内 Kiana RPC
 
-kiana / kiana --app agent
-kiana --app work / kiana work --classic / 已选中一项个人 Work
-  └─ agent_tui → terminal_ui::rpc → 进程内 Kiana RPC → AgentSessionRuntime
-                      └─ 会话事件、工具结果、交互请求与单次决定
-
-两种入口 → terminal_ui → kiana_tui::terminal::ProcessTerminal
+kiana --app work / kiana work --classic → 独立会话视图
+原生视图 → terminal_ui → kiana_tui::terminal::ProcessTerminal
 ```
 
-[交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)先创建相应的会话。在个人首页，未指定 `--classic`、未携带初始消息和图片的普通交互启动进入个人工作台。若已经选中工作，保留焦点并打开会话视图。此时显式执行 `/work home`，由原进程打开团队工作台。已有会话仍由进程内 RPC 持有，工作台通过 `DeskClient` 对话。镜像事件会被消费，额外的交互请求默认取消。工作台不继承项目执行授权。`--classic` 保持会话视图。项目 Work 使用项目自己的 PM 记录。打印模式、独立 RPC 与 ACP 保持原有入口。
+[交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)先创建首个标签的会话。[合一终端](../../crates/kiana-coding-agent/src/app/modes/unified.rs)在首次切换时启动另一个标签，各自保留项目或个人目录、会话和审批。点击顶栏或按 `Ctrl+Tab`、`F12`、`Ctrl+6` 切换。未指定 `--classic`、未携带初始消息和图片的普通个人 Work 启动可进入个人工作台。若已经选中工作，保留焦点并打开会话视图。此时显式执行 `/work home`，由原进程打开团队工作台。已有会话仍由进程内 RPC 持有，工作台通过 `DeskClient` 对话。镜像事件会被消费，额外的交互请求默认取消。工作台不继承项目执行授权。`--classic` 保持会话视图。项目 Work 使用项目自己的 PM 记录。打印模式、独立 RPC 与 ACP 保持原有入口。
 
 ## 哪一层拥有什么
 
@@ -57,7 +57,7 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 
 原生会话在读取命令目录和进入事件循环后都会接收扩展消息。`notify` 生成本地通知，`setStatus` 和 `setWidget` 分别按键更新或清除文本，在 `/status` 展开。它们不参与输入历史、回复复制和模型请求。
 
-[事件适配](../../crates/kiana-coding-agent/src/terminal_ui/events.rs)将工具调用、结果和请求关联到当前回合。[交互卡](../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)一次只处理队首。命令呈现完整文本和工作目录，文件写入呈现目标和内容，长内容分页查看。编辑预览复用 `kiana_tui` 的词级差异计算。对照原文逐段核对后，只采用反色标记，保留终端主题的行色。内容不一致、禁用颜色或超出高亮预算时仍保留原文。审批默认拒绝，选择与提交分两次按键。拒绝理由仅绑定对应请求。未知、过期、重复或已撤销的请求不能得到额外授权。常规审批不提供永久放行。
+[事件适配](../../crates/kiana-coding-agent/src/terminal_ui/events.rs)将工具调用、结果和请求关联到当前回合。[交互卡](../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)一次只处理队首。命令呈现完整文本和工作目录，文件写入呈现目标和内容，长内容分页查看。编辑预览复用 `kiana_tui` 的词级差异计算。对照原文逐段核对后，只采用反色标记，保留终端主题的行色。内容不一致、禁用颜色或超出高亮预算时仍保留原文。普通命令默认选中「仅允许这一次」。高风险命令、非命令许可和沙箱拦截后的重跑默认选中拒绝。按 `1`、`y` 或 `Y` 立即批准一次。卡片提供第 2 项时，按 `2` 立即授予所示范围的本会话许可。`3`、`n`、`N` 或 `Tab` 打开拒绝理由输入框。`Enter` 提交当前选项或拒绝理由。理由仅绑定对应请求。未知、过期、重复或已撤销的请求不能得到额外授权。
 
 [权限选择器](../../crates/kiana-coding-agent/src/agent_tui/settings/permissions.rs)在原生 Agent 中接管 `/permissions`，保留 `/permissions report`。主输入框的 `Shift+Tab` 只循环工作区权限、自动编辑、只读和默认权限。运行中也调用同一个会话权限引擎。计划模式禁止切换。跳过权限检查受策略限制，必须完整显示警告后再按 `Y`。保存默认档位时对照用户设置原值，只改 `permissions.mode`，写入冲突时保留当前权限。
 
@@ -67,7 +67,7 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 
 ### 个人工作台
 
-首页可以直接与管家对话。空白首页的操作根据实际团队和待办生成。右栏显示当前团队与待处理交付，窗口变窄后折为单栏。`F1–F7` 分别是管家、进行中、产物、流程、成员、项目和团队。`F8` 查看按键。`Ctrl+P` 或 `Alt+K` 打开命令面板，`Ctrl+F` 在列表检索。`Ctrl+G`、`F9` 或 `/next` 优先选择“需要你”的第一项。原团队任务列表仍可用 `/tasks` 打开。
+首页可以直接与管家对话。空白首页的操作根据实际团队和待办生成。右栏显示当前团队与待处理交付，窗口变窄后折为单栏。`F1–F7` 分别是管家、进行中、产物、流程、成员、项目和团队。`F8` 查看按键。`Ctrl+P` 或 `Alt+K` 打开命令面板，`Ctrl+F` 在列表检索。`Ctrl+G` 打开管家和成员对话列表。`F9` 或 `/next` 优先选择“需要你”的第一项。原团队任务列表仍可用 `/tasks` 打开。
 
 [回复预览](../../crates/kiana-coding-agent/src/app/work_tui/reply.rs)只在本终端持有管家对话的当前回合时订阅事件。预览使用助手公开的文本增量和操作阶段，完成后从工作台同步正式记录。失败或停止会暂停队列。原输入可以填回空输入框，已有草稿时通过 `Ctrl+R` 找回。离开首页会暂停待发消息，成员和组队对话不会接收这些消息。
 

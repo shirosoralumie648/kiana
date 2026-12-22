@@ -21,17 +21,23 @@ pub(crate) struct Launch {
     pub inline: bool,
 }
 
-struct Output(mpsc::UnboundedSender<Value>);
+struct Output {
+    sender: mpsc::UnboundedSender<Value>,
+    mcp_recovery_commands: bool,
+}
 
 impl RawStdout for Output {
     fn structured_permissions(&self) -> bool {
         true
     }
+    fn supports_mcp_recovery_commands(&self) -> bool {
+        self.mcp_recovery_commands
+    }
     fn write_raw(&self, text: &str) {
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let packet =
                 serde_json::from_str(line).unwrap_or_else(|_| json!({"type":"invalid_frame"}));
-            let _ = self.0.send(packet);
+            let _ = self.sender.send(packet);
         }
     }
     fn wait_for_backpressure(&self) -> BoxFuture<'_, ()> {
@@ -139,10 +145,14 @@ pub(crate) async fn run(
     let stop = CancellationToken::new();
     let runtime = std::rc::Rc::new(runtime);
     let session = runtime.session();
+    let external = external();
     let runner = tokio::task::spawn_local(kiana_server::rpc_mode::run_rpc_mode_with_io(
         runtime.clone(),
         reader,
-        Arc::new(Output(sender)),
+        Arc::new(Output {
+            sender,
+            mcp_recovery_commands: !opts.work && !external,
+        }),
         None,
         stop.clone(),
         false,
@@ -154,7 +164,7 @@ pub(crate) async fn run(
     };
     // An external client is an explicit compatibility choice only. Its
     // installation, environment and startup cannot affect a normal launch.
-    let result = if external() {
+    let result = if external {
         crate::codex_ui::launch(&session, rpc, opts).await
     } else {
         use crate::agent_tui::{self, Exit};

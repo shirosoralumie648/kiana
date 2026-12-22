@@ -1,10 +1,11 @@
-// Optional checkout integration. Uses only loopback servers, disposable
-// profiles, a temporary Git repository and a fresh account signing key.
+// Replays the historical Work timeline channel against the TypeScript fixture.
+// The current account service is exercised by cloud/test/pm_*.test.mjs.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -15,7 +16,16 @@ import { promisify } from 'node:util';
 import { fixture, textContent } from './personal_desk_fixture.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const cloud = resolve(process.env.KIANA_CLOUD_DIR ?? join(root, '../kiana-cloud'));
+const cloud = resolve(process.env.KIANA_CLOUD_DIR ?? join(root, 'cloud'));
+const legacyModules = ['worker/src/self_host/server.ts', 'web/src/api.ts'];
+const missing = legacyModules.filter(file => !existsSync(join(cloud, file)));
+if (missing.length) {
+  throw new Error(
+    `Historical Work timeline fixture missing in ${cloud}: ${missing.join(', ')}. ` +
+    'Set KIANA_CLOUD_DIR to the legacy TypeScript checkout to replay this suite. ' +
+    'For the current Rust account service, use the PM tests under cloud/test/.',
+  );
+}
 const binary = resolve(process.env.KIANA_TEST_BIN ?? join(root, 'target/debug/kiana'));
 const call = promisify(execFile);
 const load = file => import(pathToFileURL(join(cloud, file)).href);

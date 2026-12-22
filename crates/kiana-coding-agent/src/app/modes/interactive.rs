@@ -23,6 +23,7 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
         runtime,
         output,
         mut parsed,
+        agent_tab_extensions,
         startup_diagnostics,
         model_fallback_message,
         initial,
@@ -69,6 +70,7 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
         let policy = runtime.session().settings_manager().load_policy();
         let shell = super::unified::Shell {
             args: parsed,
+            agent_tab_extensions,
             agent_dir,
             output: output.clone(),
             policy,

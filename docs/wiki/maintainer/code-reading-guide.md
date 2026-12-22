@@ -99,9 +99,9 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 ### `kiana-session-core`
 
 - **职责**：会话 JSONL 的存储/迁移/投影、消息转换、usage/cache 统计。
-- **顺序**：`lib.rs` → `messages.rs` → `session_manager.rs` 的模块文档与常量/错误定义
+- **顺序**：`lib.rs` → `messages.rs` → `session_manager/mod.rs` 的模块文档与常量/错误定义
   → 条目结构体与 `SessionEntry`/`FileEntry` → 解析/加载/迁移
-  → `TreeNode`/投影/context edit。
+  → `session_manager/projection.rs` 的 `SessionTreeNode` 与历史投影，再看 context edit。
 - **读完应能回答**：为什么条目有 typed 与 raw 两份？键序如何恢复？何时创建会话文件？
 - **坑**：迁移必须同时同步 typed 与 raw；结构体字段顺序会影响磁盘字节。
 
@@ -136,14 +136,15 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 
 ### `kiana-tui::theme`
 
-- **职责**：56 个语义 token、主题 JSON 校验/加载、系统主题、全局单例、热重载。
+- **职责**：78 个语义 token、主题 JSON 校验/加载、系统主题、全局单例、热重载。
 - **顺序**：`theme/mod.rs` → `theme_tokens.rs` → `assets.rs` → `theme_schema.rs` → `theme.rs`。
 - **读完应能回答**：token 如何映射到颜色？热重载如何通知？全局状态为何要串行测试？
 - **坑**：名字与主题由不同锁保护，不保证原子一致；颜色缓存按 `Arc` 指针身份失效。
 
 ### `kiana-tools`
 
-- **职责**：8 个内置工具（read/bash/powershell/edit/write/grep/find/ls）与渲染器。
+- **职责**：10 个内置工具与渲染器。完整工具集包含 `read`、`bash`、`powershell`、`edit`、
+  `write`、`grep`、`find`、`ls`、`notebook_edit` 和 `lsp`。
 - **顺序**：`lib.rs` → `index.rs` → `definition.rs` → `truncate.rs`
   → `output_accumulator.rs` → 各工具文件 → `renderers/`。
 - **读完应能回答**：工具定义如何适配成 `AgentTool`？截断规则？bash 输出如何流式累积？
@@ -196,7 +197,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 ### `kiana-resources`
 
 - **职责**：skills、prompt 模板、系统提示、资源加载、崩溃日志、bug 报告。
-- **顺序**：`lib.rs` → `loader/mod.rs` → `skills.rs` → `prompt_templates.rs`
+- **顺序**：`lib.rs` → `loader/mod.rs` → `skills.rs` → `prompts/`
   → `system_prompt.rs` → `crash_log.rs`。
 - **读完应能回答**：资源发现顺序？未信任项目加载什么？系统提示如何拼装？
 
@@ -270,7 +271,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 
 - **职责**：TUI、daemon 与宿主共用的 Work 操作、验收、集群、工作流和授权书入口。
 - **顺序**：`work_engine.rs` → `work_engine/control.rs` → `work_engine/workflows.rs`，
-  再看 `kiana-server` 的 v3 控制面适配器与 TUI 的 `commands/panels/work_engine.rs`。
+  再看 `kiana-server` 的 v3 控制面适配器与 终端面板调用的 `kiana-session/src/panel_commands/work.rs`。
 
 ### `kiana-core`
 

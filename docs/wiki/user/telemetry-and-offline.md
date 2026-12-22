@@ -120,8 +120,8 @@ kiana telemetry clear
 当前实现与限制：
 
 - 本仓库只有“保存开关 + 生成 `trackingId`”的实现；没有发现读取 `enableAnalytics` 并向服务端上传匿名用量数据的代码路径。因此当前版本不应期待该开关产生可见的上报行为。
-- Kiana 的设置管理器仍提供 `enableAnalytics` 写入接口，启用时可生成 `trackingId`；通用 `kiana config set` 和直接编辑文件只写设置值，不触发该接口的生成副作用。当前交互会话没有 `/settings` 面板。即使设置为 `true`，当前版本也没有匿名用量上传路径。
-- 当前交互会话没有 `/bug` 报告入口。`deviceId` 用于部分 provider 的 OAuth 设备流程，不是分析标识；本仓库当前也没有匿名用量上传路径。
+- Kiana 的设置管理器仍提供 `enableAnalytics` 写入接口，启用时可生成 `trackingId`；通用 `kiana config set` 和直接编辑文件只写设置值，不触发该接口的生成副作用。终端的 `/settings` 产品遥测项使用 `telemetry.product`。
+- 在 Agent 输入 `/bug [描述]` 会在本地生成脱敏的问题报告草稿，不会自动上传。`deviceId` 用于部分 provider 的 OAuth 设备流程。
 
 ## 外部服务端点
 

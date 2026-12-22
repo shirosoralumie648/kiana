@@ -4,6 +4,10 @@
 
 ## 当前状态
 
+**2026-12-23 · 源码核对**。Work 首页使用[原生工作台](../../../crates/kiana-coding-agent/src/app/work_tui/mod.rs)。
+合一终端通过[原生分派](../../../crates/kiana-coding-agent/src/app/modes/interactive.rs)打开 Agent 与 Work。
+下列实测结果只涵盖注明的环境和日期。
+
 **2026-12-21 · Ubuntu GNOME Terminal，X11**。在独立显示环境用[终端测试](../../../scripts/smoke_gnome_terminal.py)验证无参数入口。另在仓库根目录运行 `cargo run --bin kiana`，在临时档案里选择不信任项目，进入主界面后重复相同按键。`Ctrl+Tab` 可以往返 Agent 和 Work，两个草稿分别保留。`F12`、`Ctrl+6` 和普通 Tab 补全也通过。当前的工单列表、主动汇报和证据范围见[Work 生命周期](../06-work-pm-lifecycle.md#当前界面与产品缺口)。这次检查不覆盖 Wayland 或系统拦截组合键的场景。
 
 **2026-12-16 · Linux x86-64 本地调试构建**。`kiana --app agent` 使用内置项目对话。`kiana work` 进入私人管家，未选中个人事务时显示团队工作台。`kiana --app work` 是当前项目内的 PM 会话。[终端使用指南](../user/interactive-mode.md)列出入口和操作。跨平台和发布验收仍待完成。
@@ -30,11 +34,11 @@
 
 日志、屏幕文本和截图存于本地预览目录 `target/work-product-preview/acceptance`，包括 `vscode-real.log`、`agent-glm`、`work-glm` 和 `agent-3`。GLM 对话通过 Linux 虚拟终端运行，不是 VS Code 中的真实模型请求。长审批卡同时展示来源、原因、完整命令和编号选项。使用 `(y)` 或 `(d)` 时可逐条批准或拒绝。取消键本轮尚未完成真实终端验收。
 
-### 尚未通过的验收边界
+### 当时尚未通过的验收边界
 
 | 环节 | 状态 |
 |---|---|
-| Work 界面 | 目前是带 PM 欢迎信息和 `:work` 查询入口的 Codex 对话界面。缺少独立工作列表、任务详情、运行轨迹、证据和交付审核视图，尚不满足独立 Work 界面的产品规格。 |
+| Work 界面 | 当时使用带 PM 欢迎信息和 `:work` 查询入口的 Codex 对话界面。该次运行未验收独立工作列表、任务详情、运行轨迹、证据和交付审核视图。 |
 | 恢复历史 | 当前投影恢复可见的用户与助手文字，不重放旧工具卡、审批卡及完整 Codex 项目历史。Codex 菜单中未接入的服务方法会返回明确的不支持错误。 |
 | 取消审批 | Agent / Worker 长命令的取消键、无副作用和运行账本结果尚未完成真实终端检查。 |
 | Rust 与构建 | Codex 桥接的定向 Rust 测试和本轮最终格式、检查结果需以当前构建日志为准。 |
