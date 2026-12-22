@@ -346,6 +346,11 @@ impl Ui {
     ) -> Result<(), String> {
         let text = match name {
             "/status" | "/session" if args.is_empty() => self.session_summary(),
+            "/context" if args == "history" || args.starts_with("history ") => {
+                self.session
+                    .project_file_history(&args["history".len()..])
+                    .await?
+            }
             "/context" if args == "check" => self.session.check_project_instructions().await?,
             "/context" if args.is_empty() => {
                 self.session.refresh_context_edit_scope().await;

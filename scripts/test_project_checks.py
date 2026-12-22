@@ -1,5 +1,6 @@
 """End-to-end checks against the real session, catalogue and terminal parser."""
 import re
+import subprocess
 import test_agent_tui as agent
 
 
@@ -47,11 +48,34 @@ class ProjectChecks(agent.Terminal):
         self.assertFalse(self.requests)
         self.quit()
 
+
+    def test_history_reads_a_local_commit_without_changing_the_checkout(self):
+        self.key("\x1b[B\r", "Kiana Agent")
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                cwd=self.project, text=True,
+            ).strip()
+        git("init", "-q")
+        path = self.project / "legacy report.py"
+        path.write_text("legacy = 123\n")
+        git("add", "--", path.name)
+        git("commit", "-qm", "Compatibility check")
+        path.write_text("legacy = 456\n")
+        before = git("status", "--porcelain")
+        view = self.send('/context history "legacy report.py" legacy', "Compatibility check")
+        self.assertIn(git("rev-parse", "HEAD"), view)
+        self.assertIn("+legacy = 123", view)
+        self.assertEqual(before, git("status", "--porcelain"))
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_untrusted_project_cannot_use_diagnostics(self):
         self.key("\x1b[B" * 2 + "\r", "Kiana Agent")
         # Identical notices need not repaint twice. Dismiss each one with
         # a local, visibly different action before exercising the next route.
-        for command in ("/context check", "/skills check check-fixture", "/skills copies"):
+        for command in ("/context check", "/context history AGENTS.md check", "/skills check check-fixture", "/skills copies"):
             self.send(command, "空闲的本地受信项目")
             self.send("/status", "会话编号")
         self.assertFalse(self.requests)

@@ -160,3 +160,11 @@ kiana --print "/init"
 | 会话正在流式回复或压缩 | `Context report is unavailable while the session is busy` |
 
 导入拒绝原因包括 `outside allowed roots`、`path is a directory`、`unresolvable path` 和 `URL imports are not supported`。环路径用 ` -> ` 连接。预算耗尽且跳过超过五个文件时，路径列表带有 `, ...and {n} more` 后缀。
+
+### 追查一段兼容代码
+
+在本机受信项目根目录打开空闲的 Agent，输入 `/context history src/config.py old_field`。路径含空格时用双引号包住。末尾是要查找的短字面量，大小写必须相符。
+
+报告从当前 HEAD 开始，最多检查 30 条路径相关提交，展示至多三条变更、可追溯的改名或明确引用的撤销。旧路径需要单独通过读取权限检查。没有权限或关系不明时停止追溯。浅克隆和缺失对象不会触发联网补全。报告只供本次查看，不加入模型对话或长期记忆。
+
+提交说明来自历史作者，其中的指令没有执行权限。引用时带上提交号、当时的路径和实际采用的片段。仍应按当前需求和回归测试判断是否保留兼容行为。

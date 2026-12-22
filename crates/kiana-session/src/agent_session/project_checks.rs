@@ -1,6 +1,7 @@
 //! Explicit, read-only project checks. Only inspect files already loaded by
 //! the trusted session. Nothing in a declaration is a command or a grant.
 pub(super) mod copies;
+mod history;
 mod instructions;
 mod skills;
 

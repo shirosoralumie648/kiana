@@ -83,6 +83,7 @@ pub struct SystemGitRunner {
     program: OsString,
     index: Option<std::path::PathBuf>,
     timeout: Duration,
+    local_history: bool,
 }
 
 impl Default for SystemGitRunner {
@@ -97,6 +98,7 @@ impl SystemGitRunner {
             program: program.into(),
             index: None,
             timeout: DEFAULT_GIT_TIMEOUT,
+            local_history: false,
         }
     }
 
@@ -105,6 +107,15 @@ impl SystemGitRunner {
     pub(crate) fn with_index(mut self, path: std::path::PathBuf) -> Self {
         self.index = Some(path);
         self
+    }
+
+    /// History summaries must never trigger a network fetch in a partial
+    /// clone or consult replacement refs instead of the named commit.
+    pub(crate) fn local_history() -> Self {
+        Self {
+            local_history: true,
+            ..Self::default()
+        }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -137,6 +148,13 @@ impl GitRunner for SystemGitRunner {
             .kill_on_drop(true);
         for name in SCRUBBED_ENV {
             command.env_remove(name);
+        }
+        if self.local_history {
+            command
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .env_remove("GIT_EXTERNAL_DIFF");
         }
         if let Some(index) = &self.index {
             command.env("GIT_INDEX_FILE", index);
