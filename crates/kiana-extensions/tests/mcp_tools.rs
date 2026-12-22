@@ -261,7 +261,14 @@ async fn converts_results_passing_the_call_tool_result_to_scripts_and_flagging_e
         array,
         AgentToolResult {
             content: vec![text_block("[\n  {\n    \"id\": 1\n  }\n]")],
-            details: json!({ "server": "docs", "tool": "t" }),
+            details: json!({
+                "server": "docs",
+                "tool": "t",
+                "outputSchemaCheck": {
+                    "status": "not_checked",
+                    "reason": "no outputSchema was declared"
+                }
+            }),
             structured_content: Some(json!({ "content": [], "structuredContent": [{ "id": 1 }] })),
             usage: None,
             is_error: None,
