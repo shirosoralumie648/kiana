@@ -35,6 +35,7 @@ use crate::error::{MemoryError, MemoryResult};
 
 mod frontmatter;
 mod metadata;
+mod preference;
 mod references;
 mod slug;
 pub(crate) use frontmatter::{parse_fields, split_frontmatter};
@@ -43,6 +44,7 @@ pub(crate) use metadata::{EntryMetadataChange, expiration_at};
 pub use metadata::{
     MEMORY_TTL_MS, MemoryStateAnchors, MemoryStatus, MemoryVolatility, MemoryWriteMetadata,
 };
+pub use preference::{PreferenceScope, PreferenceUse};
 pub(crate) use references::{MAX_REFERENCES, REFERENCE_VERSION, is_reference_path, is_symbol};
 pub use references::{
     MemoryReference, MemoryReferenceLocator, ReferenceIndex, ReferenceLocation, ReferenceRequest,
@@ -256,6 +258,7 @@ pub struct MemoryEntry {
     pub repo_fingerprint: Option<String>,
     /// Versioned, workspace-relative citations for code facts.
     pub references: Vec<MemoryReference>,
+    pub preference_scope: Option<PreferenceScope>,
 }
 
 impl MemoryEntry {
@@ -283,6 +286,7 @@ impl MemoryEntry {
             ttl_started_at_ms: None,
             repo_fingerprint: None,
             references: Vec::new(),
+            preference_scope: None,
         }
     }
 
@@ -435,6 +439,7 @@ pub struct MemoryHeader {
     pub derived_from: Vec<String>,
     /// 抽取幂等键。
     pub source_key: Option<String>,
+    pub(crate) preference_scope: Option<PreferenceScope>,
     pub(crate) ttl_started_at_ms: Option<u64>,
     pub(crate) withheld_until_ms: Option<u64>,
     pub(crate) last_verified_at_ms: Option<u64>,
@@ -481,6 +486,13 @@ impl MemoryHeader {
             revision,
             derived_from,
             source_key,
+            preference_scope: fields
+                .get("preference_scope")
+                .map(|value| {
+                    serde_json::from_str(value)
+                        .map_err(|error| format!("invalid preference scope: {error}"))
+                })
+                .transpose()?,
             ttl_started_at_ms: metadata::timestamp(&fields, "ttl_started_at_ms")?,
             withheld_until_ms: metadata::timestamp(&fields, "withheld_until_ms")?,
             last_verified_at_ms: metadata::timestamp(&fields, "last_verified_at_ms")?,

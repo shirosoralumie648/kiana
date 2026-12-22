@@ -192,6 +192,9 @@ pub(crate) async fn handle_memory_command_with_policy(
     }
 }
 
+#[path = "memory_cli/preference_scope.rs"]
+mod preference_scope;
+
 /// In raw terminal mode, leave external-editor ownership to the CLI.
 pub(crate) async fn terminal(
     session: &kiana_session::AgentSession,
@@ -202,6 +205,9 @@ pub(crate) async fn terminal(
         Some("history" | "history-use" | "history-cancel")
     ) {
         return session.memory_history_command(args).await;
+    }
+    if args.starts_with("scope ") || args.starts_with("scope-check ") {
+        return preference_scope::terminal_scope(session, args);
     }
     let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
     let (command, json) = Command::parse(&args).ok_or(USAGE)?;
@@ -533,6 +539,9 @@ fn show_json(scope: MemoryScope, entry: &MemoryEntryView) -> Value {
         },
     });
     add_recall_state(&mut item["entry"], entry.recall);
+    if let Some(scope) = &entry.preference_scope {
+        item["entry"]["preference_scope"] = json!(scope);
+    }
     item
 }
 

@@ -117,6 +117,7 @@ impl MemoryAdmin {
             return Err(MemoryAdminError::PinnedEntryChanged);
         }
         Ok(MemoryEntryView {
+            preference_scope: entry.preference_scope.clone(),
             recall: super::RecallState::for_entry(&entry),
             id: entry.id,
             name: entry.name,

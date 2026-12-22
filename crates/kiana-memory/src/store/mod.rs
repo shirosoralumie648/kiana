@@ -120,6 +120,7 @@ pub struct ManifestEntry {
     pub mtime_ms: u64,
     /// 距今天数（floor）。
     pub age_days: u64,
+    pub preference_scope: Option<crate::entry::PreferenceScope>,
     pub(crate) expires_at_ms: u64,
 }
 

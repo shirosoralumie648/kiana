@@ -87,3 +87,21 @@ impl MemoryAdmin {
         self.show(scope, id)
     }
 }
+
+impl MemoryAdmin {
+    /// Store applicability only, using the same explicit management and revision guards.
+    pub fn set_preference_scope(
+        &self,
+        scope: MemoryScope,
+        id: &str,
+        revision: u64,
+        applicability: Option<kiana_memory::entry::PreferenceScope>,
+    ) -> Result<MemoryEntryView, MemoryAdminError> {
+        validate_id(id)?;
+        let store = self.require_existing(scope)?;
+        MemoryService::trusted(store)
+            .set_preference_scope(id, revision, applicability)
+            .map_err(|error| MemoryAdminError::from_memory(scope, error))?;
+        self.show(scope, id)
+    }
+}

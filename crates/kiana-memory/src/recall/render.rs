@@ -101,8 +101,15 @@ pub(super) fn render_memory_block(memory: &RecalledMemory) -> String {
                 },
             )
     };
+    let applicability = match memory.applicability.as_ref() {
+        Some(crate::entry::PreferenceUse::Entire) => "Scope: This preference applies to this request's explicitly labelled deliverables. Explicit instructions in the current request take priority.\n".into(),
+        Some(crate::entry::PreferenceUse::Segments(segments)) => format!(
+            "Scope: Apply only to @deliverable sections numbered {segments:?} in this request, counting from one. Explicit instructions in the current request take priority.\n"
+        ),
+        _ => String::new(),
+    };
     let block = format!(
-        "\n## {} [{} · {} · id:{}]{freshness}\n{stale}{}\n",
+        "\n## {} [{} · {} · id:{}]{freshness}\n{stale}{applicability}{}\n",
         memory.name,
         layer_label(memory.layer),
         memory.mtype,

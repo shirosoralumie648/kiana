@@ -4,6 +4,7 @@ mod account;
 mod attachments;
 mod authorization;
 mod commands;
+mod context_review;
 mod controls;
 pub(crate) use controls::Controls;
 pub(crate) fn permission_name(mode: kiana_policy::PermissionMode) -> &'static str {
@@ -16,6 +17,7 @@ pub(crate) use dialog::project;
 mod diff;
 mod feed;
 pub(crate) use feed::desk;
+pub(crate) mod answer_brief;
 mod files;
 mod init;
 mod input;
@@ -33,6 +35,7 @@ mod plan;
 mod pointer;
 mod preferences;
 mod progress;
+mod recall_preview;
 mod render;
 mod resources;
 mod rewind;
@@ -118,6 +121,7 @@ struct Ui {
     stash: Option<Editor>,
     account: account::Account,
     compaction: Option<compact::Pending>,
+    context_review: Option<context_review::Review>,
     restore: rewind::Restore,
     picker: Option<Picker>,
     picker_rows: Vec<Choice>,
@@ -203,6 +207,7 @@ impl Ui {
             stash: None,
             account: Default::default(),
             compaction: None,
+            context_review: None,
             restore: Default::default(),
             picker: None,
             picker_rows: Vec::new(),

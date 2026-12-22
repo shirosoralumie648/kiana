@@ -44,6 +44,32 @@ impl MemoryService {
         )
     }
 
+    /// Change only the user-confirmed applicability of a preference.
+    pub fn set_preference_scope(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        scope: Option<crate::entry::PreferenceScope>,
+    ) -> MemoryResult<WriteReport> {
+        self.ensure_writes()?;
+        let entry = self.store.read_entry(id)?;
+        if entry.revision != expected_revision {
+            return Err(MemoryError::PinnedEntryChanged {
+                entry: id.to_owned(),
+            });
+        }
+        let batch = WriteBatch::new().replace_if_unchanged(
+            id,
+            content_digest(&entry.to_file_bytes()),
+            entry.to_draft(),
+        );
+        self.apply_with_metadata(
+            batch,
+            WriteSource::User,
+            &BTreeMap::from([(0, EntryMetadataChange::PreferenceScope(scope))]),
+        )
+    }
+
     /// Confirm an entry again, checking its live citations before committing a new revision.
     /// A changed fact can be corrected via `remember` with a replacement and fresh references.
     pub fn revalidate(&self, id: &str, now_ms: u64) -> MemoryResult<WriteReport> {

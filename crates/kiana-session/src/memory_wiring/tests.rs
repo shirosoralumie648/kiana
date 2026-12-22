@@ -1153,3 +1153,184 @@ async fn crashed_extraction_retries_without_duplicates() {
     );
     assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn local_memory_preview_reuses_selection_then_expires() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &MemoryWiringOptions {
+            root: Some(dir.path().join("memory")),
+            ..MemoryWiringOptions::enabled()
+        },
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    for (name, description) in [
+        ("A", "publication memorandum"),
+        ("B", "publication style"),
+        ("C", "brand name"),
+    ] {
+        memory
+            .apply(
+                MemoryScope::Project,
+                WriteBatch::new().add(MemoryEntryDraft::new(
+                    name,
+                    description,
+                    MemoryType::User,
+                    format!("Unique marker for {name}."),
+                )),
+                WriteSource::Tool,
+            )
+            .unwrap();
+    }
+    let query = "publication";
+    let review = memory
+        .prepare_preview(query, "session:leaf".into())
+        .await
+        .unwrap();
+    assert_eq!(review.kept.len(), 2);
+    let number = |name: &str| {
+        1 + review
+            .choices
+            .iter()
+            .position(|row| row.title == name)
+            .unwrap()
+    };
+    memory
+        .edit_preview("session:leaf", &format!("remove {}", number("A")))
+        .unwrap();
+    memory
+        .edit_preview("session:leaf", &format!("add {}", number("C")))
+        .unwrap();
+    memory.edit_preview("session:leaf", "summary off").unwrap();
+    assert_eq!(memory.confirm_preview("session:leaf").unwrap(), query);
+    let result = memory
+        .take_preview(query, "session:leaf")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!result.contains("Unique marker for A."));
+    assert!(result.contains("Unique marker for B."));
+    assert!(result.contains("Unique marker for C."));
+    assert!(
+        memory
+            .take_preview("next question", "session:leaf")
+            .unwrap()
+            .is_none()
+    );
+
+    memory
+        .prepare_preview(query, "session:leaf".into())
+        .await
+        .unwrap();
+    memory.edit_preview("session:leaf", "clear").unwrap();
+    memory.confirm_preview("session:leaf").unwrap();
+    assert_eq!(
+        memory.take_preview(query, "session:leaf").unwrap(),
+        Some(None)
+    );
+
+    memory
+        .prepare_preview(query, "session:leaf".into())
+        .await
+        .unwrap();
+    memory.discard_preview();
+    assert!(memory.confirm_preview("session:leaf").is_err());
+}
+
+#[tokio::test]
+async fn scoped_preference_replays_use_and_scope_only_revision() {
+    use kiana_memory::entry::PreferenceScope;
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &MemoryWiringOptions {
+            root: Some(dir.path().join("memory")),
+            ..MemoryWiringOptions::enabled()
+        },
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let body = "Use three sentences for debugging conclusions.";
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "debug-style",
+                "debug concise style",
+                MemoryType::User,
+                body,
+            )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    let scope = memory.scope(MemoryScope::Project).unwrap();
+    let store = scope.service.store();
+    let initial = store.read_entry("debug-style").unwrap();
+    let rule = PreferenceScope {
+        original: "帮我调试时，直接给我三句话结论。".into(),
+        scene: Some("debug".into()),
+        topic: None,
+        audience: Some("self".into()),
+        goal: None,
+    };
+    scope
+        .service
+        .set_preference_scope("debug-style", initial.revision, Some(rule.clone()))
+        .unwrap();
+    let edited = store.read_entry("debug-style").unwrap();
+    assert_eq!(edited.revision, initial.revision + 1);
+    assert_eq!(edited.body, initial.body);
+    assert_eq!(edited.last_verified_at_ms, initial.last_verified_at_ms);
+    assert_eq!(edited.preference_scope, Some(rule));
+    assert!(
+        scope
+            .service
+            .set_preference_scope("debug-style", initial.revision, None)
+            .is_err()
+    );
+
+    for (query, kept, partial) in [
+        (
+            "@deliverable scene=debug audience=self\ndebug concise cache",
+            true,
+            false,
+        ),
+        (
+            "@deliverable scene=experiment audience=advisor\ndebug concise methodology",
+            false,
+            false,
+        ),
+        (
+            "@deliverable scene=debug audience=self\ndebug concise\n@deliverable scene=experiment audience=advisor\nmethods",
+            true,
+            true,
+        ),
+        (
+            "debug concise to a new audience, but explain fully",
+            false,
+            false,
+        ),
+        (
+            "@deliverable scene=debug audience=self topic=networking\ndebug concise",
+            true,
+            false,
+        ),
+    ] {
+        let report = memory.recall_report(query).await.unwrap();
+        assert_eq!(report.selected.len(), usize::from(kept), "{query}");
+        if kept {
+            assert_eq!(
+                report.message.unwrap().content.contains("numbered [1]"),
+                partial
+            );
+        }
+    }
+}

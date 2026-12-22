@@ -149,6 +149,17 @@ impl Reader {
 }
 
 impl Ui {
+    pub(super) fn answer_brief(&mut self, args: &str) -> Result<()> {
+        let (_, answer) = self
+            .history
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("还没有完成的答复。"))?;
+        let brief =
+            crate::agent_tui::answer_brief::render(answer, args).map_err(anyhow::Error::msg)?;
+        self.go(Page::Document("答复摘录".into(), brief));
+        Ok(())
+    }
+
     pub(super) fn transcript_key(&mut self, k: &str) -> Option<Result<()>> {
         let action = resolve(k);
         match action {

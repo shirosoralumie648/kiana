@@ -37,6 +37,9 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("attach", "添加图片  ·  /attach 路径"),
     ("detach", "移除待发送的图片"),
     ("copy", "复制最近一次回复"),
+    ("answer brief", "摘录完成的长答，可查看原文"),
+    ("answer source", "展开最近完成答复的原文"),
+    ("correct sources", "查找可保留的历史段落"),
     ("rename", "重命名会话  ·  /rename 名称"),
     ("config", "读取或写入配置  ·  get / set"),
     ("theme", "预览并保存主题"),
@@ -53,6 +56,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("tree", "切换会话分支"),
     ("export", "导出本地会话到新文件"),
     ("memory", "检查其他记忆  ·  /memory status 查看状态"),
+    ("memory preview start", "先在本地预览本轮会附加的记忆"),
     ("dream", "整理持久记忆"),
     ("worktree", "查看和管理 Git 工作树"),
     ("review", "审查项目改动"),
@@ -69,6 +73,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
 ];
 pub(crate) const WORK: &[(&str, &str)] = &[
     ("next", "定位优先事项  ·  F9"),
+    ("answer brief", "摘录最近完成的长答"),
     ("pmp", "按交付组队  ·  主 PM"),
     ("flat", "手动分工，无需模型"),
     ("owners", "分工与阻塞"),

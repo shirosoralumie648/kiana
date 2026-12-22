@@ -18,6 +18,14 @@ impl MemoryStore {
         };
         let all = self.load_entries_with_backups(false)?;
         let now = crate::service::now_millis();
+        // No summary attribution is used to apply preferences across turns.
+        if all
+            .entries
+            .iter()
+            .any(|entry| entry.preference_scope.is_some())
+        {
+            return Ok(None);
+        }
         if body.lines().next() == Some(super::overview::REFERENCES) {
             let (rendered, _) = self.resolve_overview_locked(&body, &all.entries, now);
             return Ok((!rendered.is_empty()).then_some(rendered));

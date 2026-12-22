@@ -41,6 +41,7 @@ pub(crate) enum EntryMetadataChange {
     Restore(Box<MemoryEntry>),
     Refresh { now_ms: u64 },
     RecallHold(Option<u64>),
+    PreferenceScope(Option<super::PreferenceScope>),
 }
 
 /// How likely the fact is to depend on changing external state.
@@ -83,6 +84,7 @@ pub(super) fn is_metadata_field(key: &str) -> bool {
             | "ttl_started_at_ms"
             | "requires_reverification"
             | "withheld_until_ms"
+            | "preference_scope"
             | "repo_fingerprint"
             | "references"
     )
@@ -122,6 +124,13 @@ impl MemoryEntry {
             })
             .transpose()?
             .unwrap_or_default();
+        self.preference_scope = fields
+            .get("preference_scope")
+            .map(|value| {
+                serde_json::from_str(value)
+                    .map_err(|error| format!("invalid preference scope: {error}"))
+            })
+            .transpose()?;
         Ok(())
     }
 
@@ -138,6 +147,14 @@ impl MemoryEntry {
             if let Some(value) = value {
                 let _ = writeln!(out, "{key}: {value}");
             }
+        }
+        if let Some(scope) = &self.preference_scope {
+            let value = serde_json::to_value(scope).expect("scope contains plain strings");
+            let _ = writeln!(
+                out,
+                "preference_scope: {}",
+                kiana_json::canonical::stringify_canonical_lexical(&value)
+            );
         }
         if self.requires_reverification {
             out.push_str("requires_reverification: true\n");
@@ -165,6 +182,17 @@ impl MemoryEntry {
     }
 
     pub(super) fn validate_metadata(&self) -> MemoryResult<()> {
+        if self.preference_scope.as_ref().is_some_and(|scope| {
+            !matches!(
+                self.mtype,
+                super::MemoryType::User | super::MemoryType::Feedback
+            ) || !scope.validate()
+        }) {
+            return Err(MemoryError::InvalidField {
+                entry: self.id.clone(), field: "preference_scope",
+                message: "requires a user or feedback entry, original wording and at least one valid label".into(),
+            });
+        }
         if self
             .superseded_by
             .as_deref()
@@ -248,6 +276,7 @@ impl MemoryEntry {
         next.ttl_started_at_ms = self.ttl_started_at_ms;
         next.repo_fingerprint.clone_from(&self.repo_fingerprint);
         next.references.clone_from(&self.references);
+        next.preference_scope.clone_from(&self.preference_scope);
         next
     }
 }

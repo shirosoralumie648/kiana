@@ -186,6 +186,7 @@ fn same_batch_source_key_collision_targets_the_new_unique_id() {
         mtime: UNIX_EPOCH,
         mtime_ms: 0,
         age_days: 0,
+        preference_scope: None,
         expires_at_ms: u64::MAX,
     }];
     let draft = |name: &str| MemoryEntryDraft {

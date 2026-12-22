@@ -398,6 +398,48 @@ impl AgentSession {
         self.core.memory_resolution.clone()
     }
 
+    /// Prepare an optional local preview for the active project prompt.
+    pub async fn prepare_memory_preview(
+        &self,
+        query: &str,
+    ) -> Result<crate::memory_wiring::RecallPreview, String> {
+        self.preview_memory()?
+            .prepare_preview(query, self.core.history_destination())
+            .await
+    }
+
+    /// Amend a selection without writing memory.
+    pub fn edit_memory_preview(
+        &self,
+        change: &str,
+    ) -> Result<crate::memory_wiring::RecallPreview, String> {
+        self.preview_memory()?
+            .edit_preview(&self.core.history_destination(), change)
+    }
+
+    /// Confirm the frozen local preview and return the exact prompt to send.
+    pub fn confirm_memory_preview(&self) -> Result<String, String> {
+        self.preview_memory()?
+            .confirm_preview(&self.core.history_destination())
+    }
+
+    /// Abandon preview without sending or editing memory.
+    pub fn discard_memory_preview(&self) {
+        if let Some(memory) = &self.core.memory {
+            memory.discard_preview();
+        }
+    }
+
+    fn preview_memory(&self) -> Result<&SessionMemory, String> {
+        if !self.is_idle() || self.on_pm_home() || !self.settings_manager().is_project_trusted() {
+            return Err("记忆预览只用于受信项目中空闲的对话。".into());
+        }
+        self.core
+            .memory
+            .as_deref()
+            .ok_or_else(|| "此会话未启用记忆。".into())
+    }
+
     /// 配置层加载、严格校验和权限规则诊断，含适用的文件位置与配置键路径。
     pub fn settings_config_diagnostics(&self) -> Vec<String> {
         self.core.config_diagnostics()
@@ -424,14 +466,22 @@ impl Core {
             // Replays, custom notifications and PM transitions cannot receive an
             // excerpt the user approved for an ordinary interactive message.
             memory.discard_history();
+            memory.discard_preview();
             return Ok(None);
         };
+        let destination = self.history_destination();
+        if let Some(preview) = memory
+            .take_preview(query, &destination)
+            .map_err(AgentSessionError::Other)?
+        {
+            memory.discard_history();
+            return Ok(preview);
+        }
         let recalled = memory.recall(query).await;
         if !memory.has_confirmed_history() {
             memory.discard_history();
             return Ok(recalled);
         }
-        let destination = self.history_destination();
         let trusted = !self.is_pm() && self.settings_manager.is_project_trusted();
         let memory = Arc::clone(memory);
         let history =

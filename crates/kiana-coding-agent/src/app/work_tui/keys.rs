@@ -455,6 +455,7 @@ impl Ui {
         crate::product::slash(&self.session.settings_manager(), cmd);
         match cmd {
             "home" | "pm" => self.root(Page::Home),
+            "answer" => self.answer_brief(args)?,
             "next" => self.focus_next()?,
             "approvals" => self.approvals.open(args)?,
             "progress" => self.root(Page::Progress),

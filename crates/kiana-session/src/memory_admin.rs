@@ -107,6 +107,7 @@ pub struct MemoryEntryView {
     pub body: String,
     pub path: PathBuf,
     pub recall: RecallState,
+    pub preference_scope: Option<kiana_memory::entry::PreferenceScope>,
     /// 正文的 UTF-8 字节数。
     pub bytes: usize,
 }
@@ -373,6 +374,7 @@ impl MemoryAdmin {
         let entry = parse_topic(&path, id, &read_topic(&path, scope, id)?)?;
         Ok(MemoryEntryView {
             recall: RecallState::for_entry(&entry),
+            preference_scope: entry.preference_scope.clone(),
             id: entry.id,
             name: entry.name,
             description: entry.description,

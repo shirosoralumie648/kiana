@@ -36,6 +36,7 @@ impl MemoryAdmin {
             .map_err(|error| MemoryAdminError::from_memory(scope, error))?
             .ok_or_else(unavailable)?;
         Ok(MemoryEntryView {
+            preference_scope: entry.preference_scope.clone(),
             recall: RecallState::for_entry(&entry),
             path: store.paths().entry_path(id),
             id: entry.id,

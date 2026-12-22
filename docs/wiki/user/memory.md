@@ -234,3 +234,17 @@ kiana memory audit --scope user --json
 - [设置（settings）](settings.md)
 - [无头模式](headless.md)
 - [会话、分支与恢复](sessions.md)
+
+### 本轮记忆预览
+
+在受信项目的 Agent 空闲时，输入 `/memory preview start 要发送的消息`。预览使用本地关键词选择器，准备时不调用模型。面板列出当前项目和个人候选、编号、摘要份数，以及预算内实际保留哪些条目。用 `/memory preview remove 1` 或 `/memory preview add 3` 修改本轮选择，用 `/memory preview summary off` 单独关闭摘要。使用 `/memory preview clear` 清空本轮新增的条目和摘要，使用 `/memory preview cancel` 放弃整条消息。
+
+用 `/memory preview send` 确认发送。条目状态、版本、会话分支或摘要变化时，请重新预览。预览仅适用于纯文本，选择只应用于本轮。模型仍能看到之前对话已出现的信息。预览显示即将附加的内容，模型回答使用哪些信息由实际生成结果决定。直接发送仍使用原有自动召回。
+
+### 明确的偏好范围
+
+对已确认的用户偏好或反馈，可用 `/memory scope project 条目编号 {"original":"调试时给我三句话结论","scene":"debug","audience":"self"}` 修订范围。个人记忆用 `user`。可选字段为 `scene`、`topic`、`audience`、`goal`，至少填一项。用 `clear` 恢复默认范围。修订增加版本号，保留条目正文、来源和验证日期。
+
+每个交付物前单独写一行标签，例如 `@deliverable scene=debug audience=self`，下一行描述自己要看的调试结论。若同轮还需要给导师的文本，用另一行 `@deliverable scene=experiment audience=advisor` 标记第二个交付物。范围内每个条件都要匹配。普通自然语言和条件不全时默认跳过范围偏好，也不会推断持久偏好。无范围的旧记录继续使用原召回策略。包含范围偏好的存储区会暂停附加摘要，避免摘要在别的任务间带入范围内偏好。
+
+`/memory scope-check project 条目编号 @deliverable scene=debug audience=self` 可查看当前版本、用户原话和范围判断。停用、过期、来源变化、预算等规则继续生效。

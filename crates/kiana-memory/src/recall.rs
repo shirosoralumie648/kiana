@@ -19,12 +19,13 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 
 use crate::config::RecallConfig;
-use crate::entry::MemoryEntry;
+use crate::entry::{MemoryEntry, PreferenceUse};
 use crate::error::{MemoryResult, io_error};
 use crate::store::{Manifest, ManifestEntry, MemoryStore};
 use crate::sync_layers::MemoryLayer;
 
 mod anchors;
+mod preview;
 mod ranking;
 mod receipt;
 mod render;
@@ -32,6 +33,7 @@ mod selection;
 mod token_budget;
 pub use anchors::check_state_anchors;
 pub(crate) use anchors::{capture_references, refresh_references, verify_entry_anchors};
+pub use preview::PreviewTopic;
 pub use receipt::{RecallReceipt, RecallReceiptItem};
 use render::render_context;
 use selection::{CandidateSet, Selection, select_candidates};
@@ -120,6 +122,8 @@ pub enum DropReason {
     TokenBudget,
     /// 本会话已经注入过。
     AlreadySurfaced,
+    /// User-confirmed preference applies outside this request.
+    OutsideScope,
     /// Manually dismissed for this recall only.
     Dismissed,
     /// The topic's 28-day evidence lifetime elapsed.
@@ -138,6 +142,7 @@ impl DropReason {
             Self::Withheld => "withheld",
             Self::TokenBudget => "token_budget",
             Self::AlreadySurfaced => "already_surfaced",
+            Self::OutsideScope => "outside_scope",
             Self::Dismissed => "dismissed",
             Self::Expired => "expired",
         }
@@ -182,6 +187,7 @@ pub struct RecalledMemory {
     pub requires_reverification: bool,
     /// 实时复核提示使用的工具。
     pub verification_tool: Option<String>,
+    pub applicability: Option<PreferenceUse>,
 }
 
 /// 注入消息。
@@ -340,16 +346,30 @@ impl RecallSession {
             fingerprint.as_deref(),
             &manifest,
         );
+        let (eligible, outside): (Vec<_>, Vec<_>) =
+            manifest.entries.into_iter().partition(|entry| {
+                !matches!(
+                    entry
+                        .preference_scope
+                        .as_ref()
+                        .map(|scope| scope.evaluate(query)),
+                    Some(PreferenceUse::Skip)
+                )
+            });
         let CandidateSet {
             candidates,
             entries,
             mut dropped,
             surfaced_count,
         } = CandidateSet::new(
-            manifest.entries,
+            eligible,
             &self.surfaced_by_layer,
             std::mem::take(&mut self.dismissed),
         );
+        dropped.extend(outside.into_iter().map(|entry| DroppedMemory {
+            id: entry.id,
+            reason: DropReason::OutsideScope,
+        }));
         let manifest_count = candidates.len();
         let Selection {
             strategy,
@@ -386,7 +406,13 @@ impl RecallSession {
             if strategy == RecallStrategy::Model && now_ms >= entry.expires_at_ms {
                 continue;
             }
-            match load_fresh(entry, now_ms, &mut anchor_state, (score * 10_000.0) as u16) {
+            match load_fresh(
+                entry,
+                now_ms,
+                &mut anchor_state,
+                (score * 10_000.0) as u16,
+                query,
+            ) {
                 Ok(memory) => selected.push(memory),
                 Err(reason) => dropped.push(DroppedMemory {
                     id: entry.id.clone(),
@@ -402,7 +428,10 @@ impl RecallSession {
             .as_ref()
             .map(|message| estimate_tokens(&message.content))
             .unwrap_or(0);
-        for memory in &selected {
+        for memory in selected
+            .iter()
+            .filter(|memory| memory.applicability.is_none())
+        {
             self.surfaced.insert(memory.id.clone());
             self.surfaced_by_layer
                 .insert((memory.layer, memory.id.clone()));
@@ -432,8 +461,16 @@ fn load_fresh(
     now_ms: u64,
     anchors: &mut anchors::AnchorState,
     relevance: u16,
+    query: &str,
 ) -> Result<RecalledMemory, DropReason> {
     let parsed = read_fresh_entry(entry, now_ms)?;
+    let applicability = parsed
+        .preference_scope
+        .as_ref()
+        .map(|scope| scope.evaluate(query));
+    if matches!(applicability, Some(PreferenceUse::Skip)) {
+        return Err(DropReason::OutsideScope);
+    }
     let expired = parsed.is_stale_at(now_ms, entry.mtime_ms);
     let verification_tool = if expired {
         None
@@ -466,6 +503,7 @@ fn load_fresh(
             }),
         requires_reverification,
         verification_tool,
+        applicability,
     })
 }
 

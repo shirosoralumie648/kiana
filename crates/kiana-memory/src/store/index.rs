@@ -88,7 +88,8 @@ impl MemoryStore {
                     !entry.is_withheld_at(now_ms)
                         && self.indexable_at(&entry, now_ms)
                         && (!for_prompt
-                            || (entry.is_active_at(now_ms)
+                            || (entry.preference_scope.is_none()
+                                && entry.is_active_at(now_ms)
                                 && !entry.requires_reverification
                                 && entry.references.is_empty()
                                 && entry.state_anchors.is_none()

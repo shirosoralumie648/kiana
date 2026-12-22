@@ -163,6 +163,12 @@ impl Ui {
         }
         crate::product::slash(&self.session.settings_manager(), name);
         self.scroll = 0;
+        if name == "/correct" {
+            return Box::pin(self.correction(rpc, args)).await;
+        }
+        if name == "/answer" {
+            return self.answer_brief(args);
+        }
         let Some(action) = Action::parse(name) else {
             if self.resources.iter().any(|c| c.label == name) {
                 self.idle()?;
@@ -248,6 +254,11 @@ impl Ui {
                 self.feed.note(false, output);
             }
             Action::Integration => return Box::pin(self.integration(rpc, command)).await,
+            Action::Memory
+                if name == "/memory" && (args == "preview" || args.starts_with("preview ")) =>
+            {
+                return Box::pin(self.memory_preview(rpc, args["preview".len()..].trim())).await;
+            }
             Action::Memory => return Box::pin(self.memory_command(args, name == "/dream")).await,
             Action::Export => return self.export_session(args),
             Action::Bug => {
