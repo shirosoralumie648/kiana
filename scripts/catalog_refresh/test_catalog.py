@@ -1,5 +1,8 @@
 """Offline contract tests for weekly review, packaging and conditional R2 publication."""
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,6 +13,7 @@ from unittest.mock import patch
 from catalog import Catalog, DEFAULT_DATA, epoch, iso, sha
 from publish import MANIFEST, checked, openssl, package, publish
 from sources import collect, load, official, pricing
+import tool
 from tool import verify_release
 
 HERE = Path(__file__).parent
@@ -156,6 +160,39 @@ class CatalogTest(unittest.TestCase):
             for data, at in [(snapshot, version - 1), (b"changed", version)]:
                 with self.assertRaisesRegex(ValueError, "differs"):
                     verify_release(data, at, origin, key)
+
+    def test_publishing_is_skipped_only_when_nothing_is_configured(self):
+        pem = openssl("genpkey", "-algorithm", "Ed25519")
+        key = openssl("pkey", "-pubout", "-outform", "DER", data=pem)[-32:].hex()
+        full = {"CATALOG_SIGNING_KEY": pem.decode(), "CATALOG_PUBLIC_KEY": key, "CATALOG_R2_ACCOUNT": "a" * 32,
+                "AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret"}
+        summary = self.root / "summary.md"
+
+        def run(env):
+            # GitHub passes a setting nobody saved as an empty string.
+            env = {name: "" for name in full} | {"CATALOG_R2_BUCKET": "kiana-model-catalog",
+                                                "GITHUB_STEP_SUMMARY": str(summary), "PATH": os.environ["PATH"]} | env
+            printed, store = io.StringIO(), MemoryStore()
+            with patch.dict(os.environ, env, clear=True), patch("tool.R2", return_value=store), \
+                    patch("sys.argv", ["tool.py", "publish", "--data", str(self.catalog.path)]), \
+                    contextlib.redirect_stdout(printed):
+                tool.main()
+            return printed.getvalue(), store
+
+        said, store = run({})
+        self.assertIn("::notice", said)
+        self.assertIn("还没配置，没有发布", said)
+        self.assertIn("还没配置，没有发布", summary.read_text(encoding="utf-8"))
+        self.assertEqual(store.written, [])
+        for name in full:
+            with self.assertRaisesRegex(ValueError, "配置不全.*" + tool.SETTINGS[name]):
+                run({other: value for other, value in full.items() if other != name})
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            run(full | {"CATALOG_PUBLIC_KEY": "0" * 64})
+        said, store = run(full)
+        self.assertIn("Published", said)
+        self.assertNotIn("::notice", said)
+        self.assertEqual(store.written[-1], MANIFEST)
 
     def test_signed_publication_is_atomic_and_monotonic(self):
         pem = openssl("genpkey", "-algorithm", "Ed25519")

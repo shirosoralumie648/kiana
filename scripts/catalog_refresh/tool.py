@@ -11,6 +11,19 @@ from catalog import Catalog, DEFAULT_DATA, sha
 from publish import MAX_BYTES, R2, checked, package, publish
 from sources import NoRedirect, load
 
+# What publishing needs, and the name each one is saved under on GitHub. The bucket has a default.
+SETTINGS = {"CATALOG_SIGNING_KEY": "CATALOG_SIGNING_KEY", "CATALOG_PUBLIC_KEY": "KIANA_CATALOG_PUBLIC_KEY",
+            "CATALOG_R2_ACCOUNT": "CATALOG_R2_ACCOUNT", "AWS_ACCESS_KEY_ID": "CATALOG_R2_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY": "CATALOG_R2_SECRET_ACCESS_KEY"}
+
+
+def configured(env):
+    """False when publishing was never set up. A half-finished or broken setup is an error, not a reason to skip."""
+    missing = [saved for name, saved in SETTINGS.items() if not env.get(name)]
+    if missing and len(missing) < len(SETTINGS):
+        raise ValueError("发布模型目录的配置不全，还缺：" + "、".join(missing))
+    return not missing
+
 
 def verify_release(snapshot, version, origin, key):
     """Never silently package an older branch after publishing a reviewed update."""
@@ -51,6 +64,13 @@ def main():
         verify_release(snapshot, catalog.version, os.getenv("CATALOG_ORIGIN", ""), os.getenv("CATALOG_PUBLIC_KEY", ""))
         return
     if args.operation in ("update", "verify"):
+        return
+    if args.operation == "publish" and not configured(os.environ):
+        said = "模型目录还没配置，没有发布。数据本身没有问题。配置方法见 cloud/README.md 的“发布模型目录”。"
+        print("::notice title=没有发布模型目录::" + said)
+        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as page:
+                page.write(said + "\n")
         return
     # Keep the private material out of all child processes, including aws.
     pem = os.environ.pop("CATALOG_SIGNING_KEY").encode()
