@@ -112,7 +112,7 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 
 | 步骤 | 做什么 | 停在这里会怎样 |
 | --- | --- | --- |
-| 1. 等变绿 | `gate-check`、`cloud` 和 `Kiana IDE` 在同一个提交上都通过 | 不开始。修好后的新提交会接上 |
+| 1. 等变绿 | `gate-check`、`cloud` 和 `Kiana IDE` 在同一个提交上都通过，而且[跑过完整测试](10-engineering-operations.md#只改文档时跑什么) | 不开始。修好后的新提交会接上 |
 | 2. 构建 | 建 `release/v版本号` 分支，构建全部平台，真实安装一遍 | 不公开。同一个提交不会反复重试 |
 | 3. 更新 `master` | 再核对一次检查结果，只前进，不强推。模型目录有变化时一起发布 | 不打标签 |
 | 4. 发布 | 打标签，复用刚验证过的文件，生成构建证明后公开 | 保留草稿，可以重跑失败的任务 |
@@ -199,7 +199,7 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 
 | 现象 | 如何处理 |
 | --- | --- |
-| 找不到 G0 或记录已过期 | 核对 SHA、push 事件和 `verify-evidence`。在同一提交重跑 CI，确认整条 gate-check 成功后再重跑标签任务 |
+| 找不到 G0 或记录已过期 | 核对 SHA、push 事件和 `verify-evidence`。在同一提交重跑 CI，确认整条 gate-check 成功后再重跑标签任务。只改了文档的提交[不跑测试](10-engineering-operations.md#只改文档时跑什么)，没有这份记录，改用它前面最近一个跑过完整测试的提交 |
 | 编译前获取 `rusty_v8` 失败 | 兼容客户端解析 Cargo 依赖时需要这份源码。遇到连接被拒绝时，下载器会间隔 5 秒重试，最多 3 次。网络恢复后可重跑失败的构建。若报 `source checksum mismatch`，核查上游固定提交的 `Cargo.lock` 和 `MODULE.bazel`，保留原校验值 |
 | 兼容客户端报 `Pinned Codex file differs` | 先比对 `third_party/codex/REVISION`、两边的 Git 对象和工作区字节。Windows 检出时保留该目录的 `-text` 规则。即使 `core.autocrlf=false`，其他 `text=auto` 文件仍受 `core.eol` 影响。不要绕过字节校验 |
 | 版本或清单不匹配 | 检查锁文件、更新日志标题、扩展版本和签名策略。不要在下载目录手改清单 |

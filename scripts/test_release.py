@@ -303,7 +303,8 @@ class PromotionTests(unittest.TestCase):
                 for signed, expired, expected in (("false", False, "22"), ("false", True, ""), ("true", False, "")):
                     os.environ["PLATFORM_SIGNING"] = signed
                     output.write_text("")
-                    artifacts = {"artifacts": [{"name": "release-candidate", "expired": expired}]}
+                    artifacts = {"artifacts": [{"name": "release-candidate", "expired": expired},
+                                               {"name": "verify-evidence", "expired": False}]}
                     with patch.object(ci, "api", return_value=artifacts):
                         ci.resolve()
                     entries = dict(line.split("=", 1) for line in output.read_text().splitlines())
@@ -311,6 +312,16 @@ class PromotionTests(unittest.TestCase):
                 os.environ["PLATFORM_SIGNING"] = "typo"
                 with self.assertRaisesRegex(ValueError, "KIANA_PLATFORM_SIGNING"):
                     ci.resolve()
+
+    def test_a_green_run_that_skipped_the_tests_cannot_certify_a_release(self):
+        row = dict(path=".github/workflows/gate-check.yml", head_sha=SHA, head_repository={"full_name": REPO},
+                   conclusion="success", event="push", head_branch="dev")
+        records = {"41": [], "42": [{"name": "verify-evidence", "expired": False}],
+                   "43": [{"name": "verify-evidence", "expired": True}]}
+        with patch.object(ci, "api", lambda path: {"artifacts": records[path.split("/")[2]]}):
+            self.assertEqual(ci.full_gate([dict(row, id=41), dict(row, id=43), dict(row, id=42)], SHA), "42")
+            self.assertEqual(ci.full_gate([dict(row, id=41), dict(row, id=43)], SHA), "")
+            self.assertEqual(ci.full_gate([dict(row, id=42, event="pull_request")], SHA), "")
 
     @patch.object(ci, "gh_git_head", return_value=SHA)
     @patch.object(ci, "tag_commit", return_value=SHA)
