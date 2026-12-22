@@ -455,7 +455,7 @@ impl Ui {
         crate::product::slash(&self.session.settings_manager(), cmd);
         match cmd {
             "home" | "pm" => self.root(Page::Home),
-            "answer" => self.answer_brief(args)?,
+            "answer" => self.open_answer_excerpt(args)?,
             "next" => self.focus_next()?,
             "approvals" => self.approvals.open(args)?,
             "progress" => self.root(Page::Progress),
@@ -570,6 +570,8 @@ fn desk_work_operation(op: &str) -> bool {
             | "watches"
             | "observe"
             | "paired"
+            | "plan-note"
+            | "requirement"
             | "profile"
             | "personal"
             | "portfolio"
