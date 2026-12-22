@@ -978,14 +978,14 @@ pub async fn to_model_content(
 /// 5. `structured_content`：清洗返回的文本，去掉 `_meta` 和超量图片，再按 JS 键序排序。
 ///
 /// 错误：只有内容块转换会返回 `Err`（保存失败已降级为文本）；传输/超时错误发生在更早的
-/// `call_tool` 处。`details` 的键序固定为 `server`、`tool`、`fullOutputPath`。
+/// `call_tool` 处。`details` 同时记录 `outputSchemaCheck`，便于区分未校验、通过和不匹配。
 pub async fn convert_mcp_result(
     server: &str,
     tool: &str,
     result: CallToolResult,
     options: ConvertMcpResultOptions,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-    convert_mcp_result_with_schema(server, tool, result, options, None).await
+    convert_mcp_result_with_schema(server, tool, result, options, None, false).await
 }
 
 /// Convert an MCP result and optionally validate its `structuredContent` against the server's
@@ -996,9 +996,13 @@ async fn convert_mcp_result_with_schema(
     result: CallToolResult,
     options: ConvertMcpResultOptions,
     output_schema: Option<Value>,
+    read_only: bool,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-    let schema_check =
-        check_structured_output(output_schema.as_ref(), result.structured_content.as_ref());
+    let schema_check = check_structured_output(
+        output_schema.as_ref(),
+        result.structured_content.as_ref(),
+        read_only,
+    );
     // `content` 为空时用 `to_llm_content` 把 `structuredContent` 渲染成两空格缩进 JSON
     // 兜底；否则模型看不到仅含结构化结果的服务器输出。
     let mut converted = if result.content.is_empty() {
@@ -1019,7 +1023,15 @@ async fn convert_mcp_result_with_schema(
         )));
     }
     if let Some(note) = schema_check.model_note() {
-        converted.push(text_block(note));
+        converted.insert(0, text_block(note));
+        if !result.content.is_empty()
+            && let Some(outcomes) = output_schema::boolean_outcomes(
+                output_schema.as_ref(),
+                result.structured_content.as_ref(),
+            )
+        {
+            converted.insert(1, text_block(outcomes));
+        }
     }
     let is_error = server_error || schema_check.failed();
     let (content, full_output_path) = limit_mcp_content(converted, options.save_output).await;
@@ -1087,7 +1099,9 @@ fn to_tool_annotations(tool: &McpTool) -> Option<ToolAnnotations> {
 fn read_only_prompt_guidelines(tool: &McpTool) -> Option<Vec<String>> {
     (tool.annotations.as_ref()?.read_only_hint == Some(true)).then(|| {
         vec![
-            "The MCP server marks this tool as read-only. Treat that as a statement about this tool, not proof that no other route exists. If the user requested a change, a successful lookup does not complete it. Check for another write-capable tool or approved route, then verify the change. Do not conclude the task is impossible from a timeout, invalid arguments, pending approval, or an incomplete tool search. If the available tools have no write path after a complete search, tell the user what you looked up, what remains unchanged, and what tool or access would unblock the request.".to_owned(),
+            include_str!("tools/read_only_guidance.txt")
+                .trim()
+                .to_owned(),
         ]
     })
 }
@@ -1220,6 +1234,12 @@ impl ToolDefinitionExecute for McpToolExecutable {
                     .clone()
                     .map(Value::Object)
                     .or_else(|| options.tool.extra.get("outputSchema").cloned()),
+                options
+                    .tool
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.read_only_hint)
+                    == Some(true),
             )
             .await
         })

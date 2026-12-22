@@ -74,12 +74,14 @@ async fn checks_only_declared_supported_structured_output_shapes() {
             call_result(Some(json!({"saved": saved}))),
             ConvertMcpResultOptions::default(),
             Some(schema.clone()),
+            false,
         )
         .await
         .expect("convert");
         assert_eq!(converted.is_error, None);
         assert_eq!(converted.details["outputSchemaCheck"]["status"], "passed");
         assert!(output_text(&converted).contains("Output schema check: passed"));
+        assert!(output_text(&converted).contains(&format!("\"saved\":{saved}")));
     }
 
     for (structured, diagnostic) in [
@@ -95,6 +97,7 @@ async fn checks_only_declared_supported_structured_output_shapes() {
             call_result(Some(structured)),
             ConvertMcpResultOptions::default(),
             Some(schema.clone()),
+            false,
         )
         .await
         .expect("convert");
@@ -133,6 +136,7 @@ async fn unchecked_output_is_marked_without_changing_unstructured_text() {
         call_result(Some(json!({"value": 1}))),
         ConvertMcpResultOptions::default(),
         Some(unsupported),
+        false,
     )
     .await
     .expect("convert");
@@ -149,6 +153,7 @@ async fn unchecked_output_is_marked_without_changing_unstructured_text() {
         call_result(None),
         ConvertMcpResultOptions::default(),
         Some(json!({"type":"object"})),
+        false,
     )
     .await
     .expect("convert");
@@ -164,6 +169,7 @@ async fn unchecked_output_is_marked_without_changing_unstructured_text() {
         call_result(None),
         ConvertMcpResultOptions::default(),
         None,
+        false,
     )
     .await
     .expect("convert");
@@ -332,4 +338,59 @@ fn formats_failed_output_file_writes_like_node() {
         node_output_file_error(&std::io::Error::other("boom"), ".txt"),
         "boom"
     );
+}
+
+#[test]
+fn exact_list_is_opt_in_for_a_single_complete_read_only_snapshot() {
+    let mut schema = json!({"type":"object","properties":{
+        "items":{"type":"array"},"total":{"type":"integer"}
+    },"required":["items","total"]});
+    let partial = json!({"items":[1],"total":3});
+    let status = |schema: &Value, data: &Value, read_only| {
+        check_structured_output(Some(schema), Some(data), read_only).details()["status"].clone()
+    };
+    assert_eq!(status(&schema, &partial, true), "passed");
+    schema["x-kiana-list-contract"] =
+        json!({"sameSnapshot":true,"complete":true,"exactTotal":true});
+    assert_eq!(status(&schema, &partial, false), "passed");
+    assert_eq!(status(&schema, &partial, true), "failed");
+    assert_eq!(
+        status(&schema, &json!({"items":[1],"total":1}), true),
+        "passed"
+    );
+    for field in ["nextCursor", "estimated", "hasMore", "page"] {
+        let mut page = partial.clone();
+        page[field] = json!(true);
+        assert_eq!(status(&schema, &page, true), "not_checked");
+    }
+    schema["x-kiana-list-contract"]["exactTotal"] = json!(false);
+    assert_eq!(status(&schema, &partial, true), "passed");
+    assert_eq!(
+        status(&json!({"const":false}), &json!(false), true),
+        "passed"
+    );
+    assert_eq!(
+        status(&json!({"const":false}), &json!(true), true),
+        "failed"
+    );
+}
+
+#[tokio::test]
+async fn schema_mismatch_keeps_server_error_and_rejects_coercion() {
+    let mut raw = call_result(Some(json!({"saved":"yes"})));
+    raw.is_error = Some(true);
+    let converted = convert_mcp_result_with_schema(
+        "calendar",
+        "save",
+        raw,
+        Default::default(),
+        Some(json!({"type":"object","properties":{"saved":{"type":"boolean"}}})),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(converted.is_error, Some(true));
+    assert!(output_text(&converted).contains("server response"));
+    assert!(output_text(&converted).contains("received string"));
+    assert_eq!(converted.structured_content.unwrap()["isError"], true);
 }
