@@ -36,7 +36,8 @@ class Repo(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.top = Path(folder.name)
         self.root = self.top / "work"
-        self.env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+        outside = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        self.env = {**outside, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
         self.env.pop("GITHUB_REPOSITORY", None)
@@ -119,6 +120,26 @@ class Hooks(Repo):
         before = self.run_git("status", "--porcelain").stdout
         self.push()
         self.assertEqual(self.run_git("status", "--porcelain").stdout, before)
+
+    def test_checks_run_from_a_worktree_cannot_touch_the_repository(self):
+        self.write("a.txt", "好\n")
+        script = ("import pathlib,subprocess,tempfile\n"
+                  "with tempfile.TemporaryDirectory() as d:\n"
+                  "    git = lambda *a: subprocess.run(['git', *a], cwd=d, check=True)\n"
+                  "    git('init', '-q', '--bare', 'far')\n"
+                  "    git('init', '-q', '-b', 'stray')\n"
+                  "    git('commit', '-q', '--allow-empty', '-m', 'stray')\n")
+        self.write("scripts/precheck.json", json.dumps({"提醒": [], "checks": [
+            {"name": "会用 git 的检查", "tier": "快", "paths": ["*.txt"], "run": ["python3", "-c", script]}]}))
+        self.commit()
+        other = self.top / "other"
+        self.run_git("worktree", "add", "-q", "-b", "feat/x", str(other))
+        tip = self.run_git("rev-parse", "HEAD").stdout
+        pushed = self.run_git("push", "origin", "feat/x", cwd=other)
+        self.assertIn("会用 git 的检查", pushed.stdout + pushed.stderr)
+        self.assertEqual(self.run_git("rev-parse", "HEAD", cwd=other).stdout, tip)
+        self.assertEqual(self.run_git("config", "core.bare").stdout.strip(), "false")
+        self.assertNotIn("stray", self.run_git("branch", "--list").stdout)
 
     def test_existing_hook_folder_is_not_replaced(self):
         self.run_git("config", "core.hooksPath", "mine")

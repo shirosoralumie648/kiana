@@ -85,6 +85,11 @@ class AutoRelease(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+        # An inherited GIT_DIR would aim every command below at the real repository.
+        outside = patch.dict(os.environ, {name: value for name, value in os.environ.items()
+                                          if not name.startswith("GIT_")}, clear=True)
+        outside.start()
+        self.addCleanup(outside.stop)
         self.hub = FakeGitHub(self.root)
         self.hub.git("init", "-q", "-b", "dev")
         real = devloop.git

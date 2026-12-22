@@ -2,5 +2,8 @@
 # 推送前自查。安装：python3 scripts/precheck.py --install-hooks
 root=$(git rev-parse --show-toplevel) || exit 1
 [ -f "$root/scripts/precheck.py" ] || exit 0
+# 在 worktree 里推送时，Git 会带上 GIT_DIR。不清掉的话，检查里的 git 命令会改到这个仓库，而不是它自己的临时目录。
+unset $(git rev-parse --local-env-vars)
+cd "$root" || exit 1
 python=$(command -v python3 || command -v python) || { echo "没有找到 Python，推送前自查没有跑" >&2; exit 0; }
 exec "$python" -B "$root/scripts/precheck.py" --hook "$1"
