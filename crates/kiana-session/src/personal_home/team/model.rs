@@ -283,6 +283,9 @@ impl Run {
             data["reference"] = json!({"title":source.title,"author":source.author,
                 "version":source.attempt, "text":source.text});
         }
+        if let Some(guidance) = required_inputs::producer_guidance(step)? {
+            data["structuredArtifactGuidance"] = json!(guidance);
+        }
         let checks = self.input_checks(step);
         if !checks.is_empty() {
             data["inputChecks"] = json!(checks);
@@ -370,6 +373,9 @@ impl Request {
         } else {
             format!("{SCOPE}\n\n{skills}\n\n{}", self.system)
         };
+        if let Some(guidance) = self.data["structuredArtifactGuidance"].as_str() {
+            system.push_str(guidance);
+        }
         if matches!(self.mode, Mode::Draft(_, Some(_))) {
             system.push_str(evidence::GUIDANCE);
         }

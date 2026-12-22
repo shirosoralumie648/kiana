@@ -18,7 +18,7 @@ pub struct Office {
 }
 
 #[derive(Clone, Debug, PartialOrd, Ord, PartialEq, Eq)]
-enum Job {
+pub(super) enum Job {
     Stage(String, usize, u32),
     Talk(String),
 }
@@ -121,7 +121,11 @@ impl Board {
             })
     }
 
-    fn claim(&mut self, root: &Path, slots: usize) -> Result<Vec<(Job, model::Request)>> {
+    pub(super) fn claim(
+        &mut self,
+        root: &Path,
+        slots: usize,
+    ) -> Result<Vec<(Job, model::Request)>> {
         let mut claimed = vec![];
         for i in 0..self.turns.len() {
             if claimed.len() == slots {

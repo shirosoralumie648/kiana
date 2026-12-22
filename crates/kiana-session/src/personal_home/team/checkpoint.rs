@@ -16,6 +16,7 @@ impl Run {
             {
                 "等前置交付"
             }
+            Phase::Queued if !self.required_inputs_ready(i) => "必需输入待核对",
             Phase::Queued if self.paused => "等待恢复",
             Phase::Queued => "等前置交付",
             Phase::Working => "制作中",

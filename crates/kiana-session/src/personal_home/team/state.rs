@@ -153,6 +153,7 @@ impl Run {
                     .iter()
                     .any(|s| s.id == *id && s.phase == Phase::Done)
             })
+            && self.required_inputs_ready(i)
     }
 
     pub(super) fn role(&self, i: usize) -> Result<&Role> {
@@ -427,6 +428,7 @@ impl Board {
                 if !checks.is_empty() {
                     o.insert("inputChecks".into(), json!(checks));
                 }
+                required_inputs::add_view(r, o);
                 o.insert("status".into(), json!(r.status()));
                 o.insert(
                     "handoffs".into(),

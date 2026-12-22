@@ -4,6 +4,9 @@ use super::*;
 pub(crate) async fn command(session: &AgentSession, args: &str) -> Result<String> {
     let office = session.work_office()?;
     let tail = args.trim().strip_prefix("team").unwrap_or_default().trim();
+    if let Some(payload) = tail.strip_prefix("input-supply ") {
+        return local_command(&office.root, &["input-supply", payload.trim()]);
+    }
     if let Some((op, raw)) = tail.split_once(char::is_whitespace)
         && (matches!(op, "apply" | "import" | "advise")
             || (op == "flat" && raw.trim_start().starts_with('{')))
@@ -22,7 +25,7 @@ fn create(root: &Path, t: Team) -> Result<String> {
 
 const USAGE: &str = concat!(
     "用法 kiana work team [list | show <id> | --json | templates | new <模板> [名称] | ",
-    "advise '<建议 JSON>' | skills [名称] | evidence-preview <任务> <步骤> | evidence-recheck <任务> <步骤> <交付版本> <对象> <对象版本> <范围> <核实值> | evidence <任务> <步骤> [交付版本 | 交付版本 输入 输入版本 起始 结束] | brief [团队或任务 [步骤]] | flat <名称> <目标> --member <负责人> <交付物> <验收标准> [--member ...] [--lead <汇总人>] | flat '<分工 JSON>' | ",
+    "advise '<建议 JSON>' | skills [名称] | input-readiness <任务> <步骤> | input-supply '<JSON>' | evidence-preview <任务> <步骤> | evidence-recheck <任务> <步骤> <交付版本> <对象> <对象版本> <范围> <核实值> | evidence <任务> <步骤> [交付版本 | 交付版本 输入 输入版本 起始 结束] | brief [团队或任务 [步骤]] | flat <名称> <目标> --member <负责人> <交付物> <验收标准> [--member ...] [--lead <汇总人>] | flat '<分工 JSON>' | ",
     "delivery <项目> <目标> --accept <条件> [--name <名称>] [--write] [--bash] | ",
     "export <id> | import '<模板 JSON>' [名称] | run <团队> <流程> [目标] | apply '<JSON>']"
 );
@@ -78,6 +81,15 @@ fn flat_plan(parts: &[&str]) -> Result<FlatTeam> {
 }
 
 pub fn local_command(root: &Path, parts: &[&str]) -> Result<String> {
+    if matches!(parts.first(), Some(&("input-supply" | "input-readiness"))) {
+        return required_inputs::local(root, parts);
+    }
+    if matches!(
+        parts.first(),
+        Some(&("evidence" | "evidence-preview" | "evidence-recheck"))
+    ) {
+        return evidence_command(root, parts);
+    }
     match parts {
         [] | ["list"] => Ok(list_board(root)?.summary(None)),
         ["show", run] => {
@@ -93,48 +105,6 @@ pub fn local_command(root: &Path, parts: &[&str]) -> Result<String> {
             .find(|s| s.name() == *name || s.title() == *name)
             .map(|s| s.source().to_owned())
             .ok_or_else(|| "请从 kiana work team skills 中选择技能。".into()),
-        ["evidence-preview", run, step] => {
-            let view = Board::read(root)?.run(run)?.evidence_preview(step)?;
-            Ok(kiana_json::stringify_native(&view))
-        }
-        [
-            "evidence-recheck",
-            run,
-            step,
-            attempt,
-            object,
-            version,
-            scope,
-            verified,
-        ] => {
-            let view = Board::read(root)?.run(run)?.evidence_recheck(
-                step,
-                attempt.parse().map_err(|_| "请输入有效的交付版本。")?,
-                [object, version, scope],
-                verified,
-            )?;
-            Ok(kiana_json::stringify_native(&view))
-        }
-        ["evidence", run, step, attempt, input, version, start, end] => {
-            let number = "请输入有效的版本或字节位置。";
-            Board::read(root)?.run(run)?.evidence_quote(
-                step,
-                attempt.parse().map_err(|_| number)?,
-                input,
-                version.parse().map_err(|_| number)?,
-                start.parse().map_err(|_| number)?,
-                end.parse().map_err(|_| number)?,
-            )
-        }
-        ["evidence", run, step] | ["evidence", run, step, _] => {
-            let attempt = parts
-                .get(3)
-                .map(|v| v.parse())
-                .transpose()
-                .map_err(|_| "请输入有效的交付版本。")?;
-            let view = Board::read(root)?.run(run)?.evidence_view(step, attempt)?;
-            Ok(kiana_json::stringify_native(&view))
-        }
         ["brief", run, step] => Board::read(root)?.run(run)?.checkpoint(step),
         ["brief"] | ["brief", _] => list_board(root)?.brief(parts.get(1).copied().unwrap_or("")),
         ["flat", spec @ ..] => create(root, flat_plan(spec)?.definition()?),
@@ -193,6 +163,54 @@ pub fn local_command(root: &Path, parts: &[&str]) -> Result<String> {
             ))
         }
         ["--help"] | ["-h"] | ["help"] => Ok(USAGE.into()),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn evidence_command(root: &Path, parts: &[&str]) -> Result<String> {
+    match parts {
+        ["evidence-preview", run, step] => {
+            let view = Board::read(root)?.run(run)?.evidence_preview(step)?;
+            Ok(kiana_json::stringify_native(&view))
+        }
+        [
+            "evidence-recheck",
+            run,
+            step,
+            attempt,
+            object,
+            version,
+            scope,
+            verified,
+        ] => {
+            let view = Board::read(root)?.run(run)?.evidence_recheck(
+                step,
+                attempt.parse().map_err(|_| "请输入有效的交付版本。")?,
+                [object, version, scope],
+                verified,
+            )?;
+            Ok(kiana_json::stringify_native(&view))
+        }
+        ["evidence", run, step, attempt, input, version, start, end] => {
+            let number = "请输入有效的版本或字节位置。";
+            Board::read(root)?.run(run)?.evidence_quote(
+                step,
+                attempt.parse().map_err(|_| number)?,
+                input,
+                version.parse().map_err(|_| number)?,
+                start.parse().map_err(|_| number)?,
+                end.parse().map_err(|_| number)?,
+            )
+        }
+        ["evidence", run, step] | ["evidence", run, step, _] => {
+            let attempt = parts
+                .get(3)
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| "请输入有效的交付版本。")?;
+            let view = Board::read(root)?.run(run)?.evidence_view(step, attempt)?;
+            Ok(kiana_json::stringify_native(&view))
+        }
         _ => Err(USAGE.into()),
     }
 }

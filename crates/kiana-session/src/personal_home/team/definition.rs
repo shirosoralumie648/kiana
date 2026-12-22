@@ -220,6 +220,7 @@ impl Flow {
         for step in &self.steps {
             step.validate(team, self)?;
         }
+        required_inputs::validate(self)?;
         // A valid schedule can consume every vertex. The editor is free to reorder rows.
         let mut done = BTreeSet::new();
         for _ in &self.steps {
