@@ -2362,7 +2362,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | `image` | 0.25.10 | — |
 | `kamadak-exif` | 0.6.1 | — |
 | `photon-rs` | 0.3.3 | `default-features = false` |
-| `rquickjs` | 0.14.0 | `default-features = false`, `std`, `loader`, `macro` |
+| `rquickjs` | 0.15.0 | `default-features = false`, `std`, `loader`, `macro` |
 | `oxc_allocator` | 0.155.0 | — |
 | `oxc_ast` | 0.155.0 | — |
 | `oxc_parser` | 0.155.0 | — |

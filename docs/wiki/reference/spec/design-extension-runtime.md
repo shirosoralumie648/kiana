@@ -40,7 +40,7 @@
 
 ### 0.2 最终架构一句话
 
-**rquickjs 0.14.0 同步 Runtime；TUI、JS 引擎、tokio 全在同一个主线程（单线程所有权）；扩展 API 与事件派发语义
+**rquickjs 0.15.0 同步 Runtime；TUI、JS 引擎、tokio 全在同一个主线程（单线程所有权）；扩展 API 与事件派发语义
 用 JS 写（逐行移植 `loader.ts`/`runner.ts`），组件与主题用 Rust 原生类，模块加载用 oxc + 真 CJS `require` +
 `?v=` 去缓存，typebox 用 npm 真包。**
 
@@ -87,7 +87,7 @@
 
 | 候选 | 版本 | 单二进制 | ESM 加载 | 结论 |
 |---|---|---|---|---|
-| **rquickjs** | 0.14.0（内置 quickjs-ng 0.16.2，`QJS_VERSION 0/16/2`） | 是 | 原生 `Module`/`Resolver`/`Loader`/`import.meta`/TLA/循环导入 | 选用 |
+| **rquickjs** | 0.15.0 | 是 | 原生 `Module`/`Resolver`/`Loader`/`import.meta`/TLA/循环导入 | 选用 |
 | boa_engine | 0.22.0 | 是 | 需自建 ESM 加载器与 `import.meta` | 不选 |
 | deno_core + v8 | 0.413.0 | 是 | 最全 | 体积/构建不可接受 |
 | quickjs-wasi | npm 3.6.2 | 需 WASI 运行时 | 无 `node:fs` | 留给 codemode |
@@ -98,7 +98,7 @@
 # crates/kiana-extensions/Cargo.toml（节选）
 [dependencies]
 # ---- JS 引擎：只要 std/loader/macro ----
-rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "loader", "macro"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "loader", "macro"] }
 #  不开 full-async（AsyncRuntime/async-lock/futures 均不需要，手写 Promise 协议）；
 #  不开 parallel（会用 unsafe impl Send/Sync 并引入多线程假设）；
 #  classes/array-buffer/properties/allocator 在 0.14.0 是空特性，不写。
@@ -217,7 +217,7 @@ JS 里一次很慢的同步 `fs.readFileSync` 也会占住一帧。前者由 `se
         // 3) 宿主完成队列（tokio task 完成、进程退出、HTTP chunk）→ __kiana.settle / pushChunk
         // 4) 扩展加载队列（每次处理一个文件，处理完 yield 一次，保证帧不饿死）
       }
-      pump_jobs();                 // while ctx.execute_pending_job() {}
+      pump_jobs();                 // 按批处理待运行的微任务
       rt.run_gc_if_needed();       // 在 ctx.with 之外
       if dirty && frame_due() { tui.render(); }
     }
@@ -251,7 +251,7 @@ impl JsEngine {
 
 1. **不得在 `with_js` 内嵌套 `with_js`**：`Context::with` 是 `RefCell`，嵌套会
    `panicked at safe_ref.rs:35: RefCell already borrowed`。唯一合法重入是宿主函数签名里带 `Ctx<'js>`
-   （此时可在函数体内继续 `eval`/`execute_pending_job`）。所以所有会被 JS 调用的宿主函数都接收 `Ctx`，
+   （此时可在函数体内继续 `eval`/`drain_jobs`）。所以所有会被 JS 调用的宿主函数都接收 `Ctx`，
    不回查 `JsEngine`。
 2. 宿主异步不得阻塞 `with_js`：返回 Promise 立刻返回，等待发生在主循环。
 3. `rt.run_gc()` **必须在 `ctx.with` 之外**调用，否则 `RefCell already borrowed`。
@@ -300,20 +300,16 @@ fn host_start<'js>(ctx: Ctx<'js>, id: u64, kind: String, payload: Value<'js>) ->
 ```
 
 完成事件在主循环里回填：`__kiana.settle(id, ok, value)` 之后立刻 `pump_jobs()`。
-实测覆盖：顶层 `await`（同步 Runtime 下 2 轮 Resolved）、handler 挂起 43 ms 期间照常渲染、
+实测覆盖：顶层 `await`（一次排空队列可完成连续两次 await）、handler 挂起 43 ms 期间照常渲染、
 JS→宿主→JS 深度 4 递归。
 
 ### 2.4 job 泵与未处理拒绝
 
-```rust
-fn pump_jobs(ctx: &Ctx<'_>) -> usize { let mut n = 0; while ctx.execute_pending_job() { n += 1; } n }
-```
+当前实现通过 `Runtime::is_job_pending` 判断是否有工作。该检查在进入 JS 上下文之前进行，避免重复获取同一把锁。
+`JsEngine::pump_jobs` 返回处理过的非空批次数。返回 0 时，调度器可以让出执行权等待完成事件或定时器。
 
-- `Ctx::execute_pending_job` **吞掉 job 抛出的错误**（实测 `Promise.resolve().then(() => { throw ... })`
-  泵完无 panic、无错误返回）。所以**必须**安装 `set_host_promise_rejection_tracker`
-  （签名 `Box<dyn for<'a> Fn(Ctx<'a>, Value<'a>, Value<'a>, bool) + 'static>`，4 参数），
-  映射为扩展错误（`ca-extensions.md` §3.8 三种落点）。
-- 每次事务结束时泵一次；不要在长循环里反复泵（单次固定开销 ~0.4 µs）。
+- `Ctx::drain_jobs` 遇到抛错的任务会先返回 `JobError`。宿主在同一上下文里取得错误值，保留在错误队列，再继续处理剩余任务。
+- Promise 的未处理拒绝由 `set_host_promise_rejection_tracker` 记录。调用方接手处理后，对应的未处理记录也会移除。
 
 ### 2.5 定时器与 `queueMicrotask`
 
@@ -347,7 +343,7 @@ rt.set_interrupt_handler(Some(Box::new(move || interrupted.load(Relaxed)
 | 场景 | 实测 |
 |---|---|
 | `for(;;){}` | `Error: interrupted`，100.9 ms 触发（阈值 100 ms） |
-| 内存耗尽 | `Error: out of memory`（可被 JS catch） |
+| 内存耗尽 | `InternalError: out of memory` 由宿主捕获，脚本的 catch 无法继续本次求值 |
 | 未处理拒绝 | tracker 回调被调用 |
 
 规则：handler 派发 30 s deadline、factory 10 s、渲染不设 deadline；中断处理器只能读原子变量，**不得调用 JS**。
@@ -362,7 +358,7 @@ impl Drop for JsEngine {
         self.pending.clear();                    // 1. 清所有 Persistent（waiters/handles/回调/theme）
         self.handles.clear();
         self.registry.clear_persistents();
-        self.with_js(|ctx| { while ctx.execute_pending_job() {} });   // 2. 断引用链
+        self.with_js(|ctx| self.shared.drain_jobs(&ctx));   // 2. 断引用链
         rquickjs::Runtime::run_gc(&self.rt);     // 3. 必须在 with 之外
         // 4. 字段顺序 rt 在前、ctx 在后 => Drop 逆序，ctx 先于 rt
     }

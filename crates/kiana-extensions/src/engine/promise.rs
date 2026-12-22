@@ -21,7 +21,7 @@
 //!    引擎执行 `__kiana.settle(id, ok, value)` 后立刻 [`super::pump_jobs_with`]（§2.3 的“完成事件
 //!    在主循环里回填：settle 之后立刻泵 job”）。`HostCompletion::Invoke` 的回调抛错
 //!    同样进入错误队列（[`JsErrorKind::Host`]），不会被静默吞掉。
-//! 3. 未处理拒绝：`Ctx::execute_pending_job` 会**吞掉** job 抛出的错误（§2.4），所以必须
+//! 3. 未处理的 Promise 拒绝与排队任务抛出的异常分别记录。前者需要
 //!    安装 `set_host_promise_rejection_tracker`；[`JsEngine::take_errors`] 把它们
 //!    （以及 `__kiana.recordError` 收上来的定时器异常）按 `error instanceof Error ?
 //!    error.message : String(error)` 的语义物化成 [`JsError`]。

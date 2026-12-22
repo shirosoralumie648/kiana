@@ -541,7 +541,7 @@ impl JsEngine {
 
     /// 底层 runtime 的只读引用。
     ///
-    /// 用途仅限 loader：`rquickjs::Runtime::set_loader` 是 0.14 里唯一的模块解析/加载钩子，
+    /// 用途仅限 loader：`rquickjs::Runtime::set_loader` 负责模块解析和加载，
     /// 而 `Ctx` 没有 loader setter（设计文档 §1.2、§3.1）。`loader-runtime` /
     /// `loader-compile` 单元用 [`JsEngine::set_loader`] 或本方法把
     /// `Resolver + Loader` 装到 runtime 上。其它 runtime 配置（限制/中断/GC）应走本模块的

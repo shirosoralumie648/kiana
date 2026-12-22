@@ -627,7 +627,7 @@ impl JsComponent {
     ///   `__kiana_refs` 未安装）而没有挂起异常，`take_exception` 会把 `undefined` 物化成
     ///   文本 `"undefined"`（`engine/promise.rs` 的 `fallback_error_from_value`）。
     ///
-    /// 清除挂起异常是必要的：残留异常会被后续模块加载与 `execute_pending_job` 误读
+    /// 清除挂起异常是必要的：残留异常会被后续模块加载与 `drain_jobs` 误读
     /// （见 `JsEngine::eval_script` 的说明）。
     fn with_object<R>(
         &self,

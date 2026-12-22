@@ -123,7 +123,7 @@ fn engine_exposes_runtime_and_a_loader_hook() {
     use rquickjs::module::Declared;
 
     // 回归（设计文档 §1.2 / §3.1 / §9.2 第 5 步）：`Runtime::set_loader` 是
-    // rquickjs 0.14 唯一的模块解析钩子，`Ctx` 没有 setter，所以引擎必须把 runtime
+    // 模块解析钩子由运行时安装，`Ctx` 没有 setter，所以引擎必须把 runtime
     // 暴露给 loader 单元。
     #[derive(Default)]
     struct TestResolver;

@@ -2,7 +2,7 @@
 //!
 //! TS 源：packages/coding-agent/src/core/extensions/{index,loader,runner,wrapper,virtual-modules,jiti-loader,jiti-static-loader}.ts
 //!
-//! 运行时形态见 `docs/wiki/reference/spec/design-extension-runtime.md`：rquickjs 0.14.0 + oxc 0.155 + 单线程所有权。
+//! 运行时形态见 `docs/wiki/reference/spec/design-extension-runtime.md`：rquickjs 0.15.0 + oxc 0.155 + 单线程所有权。
 //! 公开类型契约在 `kiana-ext-api`（`core/extensions/types.ts`），本 crate 不重复定义。
 //! `core/extensions/index.ts` 的再导出面就是 [`index`]（crate 根的 `pub use index::*`）。
 //!
