@@ -85,14 +85,20 @@ test('PM cancellation survives an offline executor and keeps its late result',
   online.ws.terminate();
   await online.closed;
   const cancelled=await call({id:'cancel',action:{type:'cancel',taskId:task.taskId}});
-  assert.equal(cancelled.tickets.find(ticket=>ticket.taskId===task.taskId).state,'cancelled');
+  const pendingStop=cancelled.tickets.find(ticket=>ticket.taskId===task.taskId);
+  assert.equal(pendingStop.state,'cancelled');
+  assert.ok(pendingStop.cancellationRequestedAt>0);
+  assert.match(cancelled.conversation.at(-1).text,/执行端尚未确认/);
 
   const reconnected=await f.connect(runner);
   assert.equal((await reconnected.read('task_cancel')).taskId,task.taskId);
-  reconnected.send({type:'task_terminal',taskId:task.taskId,status:'completed',
+  const terminal={type:'task_terminal',taskId:task.taskId,status:'completed',
     output:{state:'accepted',ticketId:'late-runner-ticket',receipt:{workId:1,runId:'late-run',
-      checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
-  assert.equal(JSON.parse((await reconnected.read('stream_chunk')).content).type,'task_ack');
+      checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}};
+  for(let attempt=0;attempt<2;attempt++){
+    reconnected.send(terminal);
+    assert.equal(JSON.parse((await reconnected.read('stream_chunk')).content).type,'task_ack');
+  }
 
   const response=await f.send('/api/pm',owner);
   assert.equal(response.status,200);
@@ -102,6 +108,7 @@ test('PM cancellation survives an offline executor and keeps its late result',
   assert.equal(late.lateResult.status,'completed');
   assert.equal(late.lateResult.ticketId,'late-runner-ticket');
   assert.equal(late.receipt,null);
+  assert.equal(observed.conversation.filter(m=>m.text.includes('派工取消后收到执行端完成回执')).length,1);
   standby.ws.terminate();
 });
 

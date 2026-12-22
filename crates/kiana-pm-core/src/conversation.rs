@@ -267,16 +267,17 @@ impl Desk {
                         },
                     });
                 }
+                t.cancellation_requested_at = t.device.as_ref().map(|_| now);
+                let notice = if t.cancellation_requested_at.is_some() {
+                    "已取消派工，执行端尚未确认。已执行的操作请在项目中核对。"
+                } else {
+                    "已取消派工，尚未发送到执行设备。"
+                };
                 t.state = State::Cancelled;
                 t.updated_at = now;
                 t.approvals.clear();
                 t.attention = None;
-                self.record(
-                    now,
-                    "pm",
-                    "已取消派工。已执行的操作请在项目中核对。".into(),
-                    Some(&task_id),
-                );
+                self.record(now, "pm", notice.into(), Some(&task_id));
             }
             Action::Model { model } => {
                 if model
@@ -379,6 +380,7 @@ impl Desk {
             ticket_id: None,
             approvals: Vec::new(),
             receipt: None,
+            cancellation_requested_at: None,
             late_result: None,
             answered: Vec::new(),
         })

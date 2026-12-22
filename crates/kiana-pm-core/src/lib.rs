@@ -202,6 +202,10 @@ pub struct Ticket {
     pub ticket_id: Option<String>,
     pub approvals: Vec<WorkApproval>,
     pub receipt: Option<Value>,
+    /// Set only for a PM stop sent to an assigned device. An executor can also
+    /// terminate a run itself, in which case there is no outstanding cancellation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_requested_at: Option<u64>,
     /// A terminal report received after PM cancellation. This is audit evidence
     /// only and must never change the cancelled ticket into an active outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]

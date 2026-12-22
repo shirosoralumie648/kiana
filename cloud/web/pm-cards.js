@@ -76,6 +76,21 @@ function ticket(task,opened) {
   }
   for(const c of task.approvals)detail.append(approval(task,c));
   detail.append(...contract(task).slice(1));
+  if(task.state==='cancelled'){
+    const late=task.lateResult;
+    if(late){
+      const info={
+        completed:'取消后收到完成回执，文件可能已生成，请核对项目。',
+        failed:'取消后收到失败回执，请核对已执行的操作。',
+        cancelled:'执行端已确认取消。'
+      };
+      detail.append(fact(info[late.status]||'收到执行端补报，请核对项目。'));
+      if(late.summary) detail.append(fact(late.summary));
+      if(late.ticketId) detail.append(fact('执行端工单 '+late.ticketId,true));
+    } else if(task.cancellationRequestedAt!=null){
+      detail.append(fact('派工已取消，执行端尚未确认。'));
+    }
+  }
   const receipt=task.receipt;
   if(receipt) detail.append(fact('检查结果 · '+(checks[receipt.checks]||'待核对')),
     fact('工具调用 '+(receipt.toolCalls??'—')+' 次 · 证据 '+(receipt.evidence??'—')+' 项'));
