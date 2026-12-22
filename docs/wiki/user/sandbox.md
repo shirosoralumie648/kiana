@@ -14,9 +14,7 @@ kiana --sandbox workspace-write --sandbox-backend bubblewrap
 `read-only`，即使设置或命令行请求了更宽的模式。需要显式关闭 OS 隔离时使用
 `--no-sandbox`，它与 `--sandbox`、`--sandbox-backend` 互斥。
 
-在运行中的会话执行 `/sandbox status` 查看有效模式、后端、平台、可用性与原因。
-`/sandbox mode <mode>` 与 `/sandbox backend <backend>` 修改会话覆盖，
-`/sandbox reset` 恢复配置解析结果。会话覆盖保存在内存中。
+原生终端用 `/permissions report` 查看沙箱状态。文本打印模式用 `kiana -p '/sandbox status'` 查看有效模式、后端、平台、可用性与原因。`/sandbox mode <mode>`、`/sandbox backend <backend>` 与 `/sandbox reset` 也由文本打印模式处理，覆盖只保存在该会话的内存中。
 
 ## 常用操作
 
@@ -279,7 +277,7 @@ BackendUnavailable: The command was not executed: the sandbox backend is unavail
 
 ## 诊断与排查
 
-运行 `kiana doctor` 查看 `mode=`、`backend=`、`platform=` 和 `origin=`。`/sandbox status` 还会显示当前会话覆盖后的结论。后端不可用时请结合下面的系统检查与错误原因定位。
+运行 `kiana doctor` 查看 `mode=`、`backend=`、`platform=` 和 `origin=`。原生终端用 `/permissions report`，文本打印用 `kiana -p '/sandbox status'` 查看会话解析出的状态。后端不可用时请结合下面的系统检查与错误原因定位。
 
 ### 检查环境变量
 

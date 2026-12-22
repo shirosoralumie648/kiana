@@ -156,7 +156,7 @@ Extensions can register additional flags.{extension_flags_text}
   # Start Agent in this directory. Use /model to select a model
   {app}
 
-  # Open Work and use Ctrl+G to find a delivery needing attention
+  # Open Work and use F9 or /next to find a delivery needing attention
   {app} work
 
   # Inspect the current project's work list without a model request

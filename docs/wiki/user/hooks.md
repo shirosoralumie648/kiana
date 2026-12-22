@@ -371,7 +371,7 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析。语
 
 ### 在当前终端里看什么
 
-Hook 在 Kiana 会话中执行。终端目前没有独立的 `/hooks` 面板，配置来源和运行记录可通过下述接口核对。
+在 Agent 输入 `/hooks` 查看钩子的配置来源、处理器和启用状态。策略允许时，可在面板中切换用户和项目钩子的总开关。逐条运行记录通过下述接口核对。
 
 ### 审计记录
 
@@ -379,7 +379,7 @@ Hook 在 Kiana 会话中执行。终端目前没有独立的 `/hooks` 面板，�
 
 ### 配置诊断
 
-hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler、非法 timeout、被拒绝的 URL、未受信来源被丢弃等）保存在会话的配置诊断里，可通过 `AgentSession::settings_config_diagnostics()` 读取。交互会话没有 `/hooks` 配置来源面板。
+hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler、非法 timeout、被拒绝的 URL、未受信来源被丢弃等）保存在会话的配置诊断里，可通过 `AgentSession::settings_config_diagnostics()` 读取。终端的 `/hooks` 面板也会显示已加载钩子的配置来源和禁用原因。
 
 ### 常见问题排查
 
@@ -390,11 +390,11 @@ hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler�
 | 工具被意外阻断 | 某个 matcher 组以退出码 2 结束；stderr 就是原因 | 检查所有匹配的 hook；临时把 matcher 收窄 |
 | 出现 `timed out` 警告 | `timeout` 太小或脚本卡住 | 调大 `timeout`（最大 3600 秒）；确认脚本不等待交互输入 |
 | 上下文没有注入 | 该事件不接受 `additionalContext`；纯文本 stdout 在该事件只进审计 | 改用接受上下文的事件，或使用 `hookSpecificOutput.additionalContext` |
-| 修改 hooks 后不生效 | 当前交互会话没有 `/reload` 命令，或 watcher 未接受该设置文件变化 | 检查 `settings.json` 与配置诊断；必要时重新启动 Kiana 会话 |
+| 修改 hooks 后不生效 | 会话的 watcher 还未应用该设置文件变化 | 等 Agent 空闲后执行 `/reload`，再用 `/hooks` 检查来源和状态 |
 
 ## 限制与排查
 
-- **Hook 配置刷新**：会话配置 watcher 接受并应用受支持的 settings 文件变化后，会重建 hook runner。交互会话没有 `/reload` 命令。嵌入宿主可通过 SDK 的 `AgentSession::reload()` 完整重载会话资源；不支持 watcher 的配置来源或未应用的变更需要重新启动会话。
+- **Hook 配置刷新**：会话配置 watcher 接受并应用受支持的 settings 文件变化后，会重建 hook runner。Agent 可在空闲时用 `/reload` 完整重载会话资源。嵌入宿主可使用 SDK 的 `AgentSession::reload()`。
 - **async 仅 command**：`{"async": true}` 的 command hook 立即返回，结果只进审计，不参与本轮决策；没有全局并发上限；进程立刻退出时最后一条审计可能丢失。运行时返回 `{"async":true}` 再转后台的协议没有实现。
 - **HTTP 代理**：为保证 SSRF 校验可靠，HTTP hook 显式禁用环境代理，企业代理环境下不可用。
 - **Windows**：命令 shell 是 `cmd /C`，但超时杀进程组只在 Unix 实现；Windows 依赖 `kill_on_drop` 杀直接子进程，没有 job object。

@@ -4,7 +4,7 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 
 ## 快速开始
 
-1. 在仓库根目录添加 `AGENTS.md`，或运行 `kiana --print "/init"` 让模型分析仓库并起草内容，再保存到文件。当前 Kiana 终端不注册 Kiana 的 `/init` 命令。
+1. 在仓库根目录添加 `AGENTS.md`，或在受信任的本地 Agent 标签用 `/init` 起草。检查预览后按 `Y` 写入。文本模式也可运行 `kiana --print "/init"` 展开项目说明模板。
 2. 在受信项目中启动 Kiana。可用 `--approve` 信任本次运行；该参数不保存决定。需要保存逐项目决定时，在普通交互启动期间使用项目信任选择器。在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源。默认跳过未受信项目的项目和子目录指令。
 3. 在 Agent 输入 `/context all` 核对指令来源。也可运行 `kiana --print "/context all"`。修改指令文件后打开新会话，再次检查加载结果。
 
@@ -88,7 +88,7 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 
 内置 `read` 成功读取 cwd 下的普通文件后，按祖先到叶目录的顺序检查 cwd 以下尚未处理的目录。例如读取 `src/ui/view.rs` 会检查 `src/` 与 `src/ui/`。`grep`、`ls`、`find`、失败的读取与解析后位于 cwd 外的文件均不会触发。每批子目录指令重新计算预算，并继续应用信任门和排除规则。按需发现的主候选与额外文件的 realpath 须位于 cwd 内，文件正文中的导入按允许根单独检查。
 
-每个实际路径在会话中只创建一条临时 user 消息，格式为 `Contents of {path}:\n\n{content}`。消息跨 run 附加到后续请求，保留在当前会话内存中，不写入会话文件。交互会话没有 `/reload` 命令；嵌入宿主可调用 SDK `AgentSession::reload()` 清除子目录缓存和 overlay，后续成功读取可重新发现。
+每个实际路径在会话中只创建一条临时 user 消息，格式为 `Contents of {path}:\n\n{content}`。消息跨 run 附加到后续请求，保留在当前会话内存中，不写入会话文件。Agent 可在空闲时用 `/reload` 清除子目录缓存和 overlay，后续成功读取时可重新发现。嵌入宿主可调用 SDK `AgentSession::reload()`。
 
 子代理默认继承父会话已加载的系统提示指令快照。按需子目录 overlay 留在父会话。子代理定义设 `omitClaudeMd: true` 时省略整段继承的指令，内置 `explore`、`plan`、`reviewer` 默认如此。[子代理](subagents.md#父上下文快照)
 
@@ -96,13 +96,13 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 
 | 输入 | 行为 |
 | --- | --- |
-| `/init` | 展开内置 prompt 模板，要求模型分析仓库，记录常用命令、单测运行方式和整体架构，并创建 `AGENTS.md`。已有 `AGENTS.md` 时模板要求提出改进建议。模板写文件依赖模型和正常的工具权限。 |
+| `/init` | 原生 Agent 用当前模型根据有限的项目资料起草 `AGENTS.md`，并展示写入预览。按 `Y` 确认，按 `Esc` 放弃。文本 print 模式或 SDK 模板路径要求模型记录常用命令、单测和架构，已有 `AGENTS.md` 时提出改进。 |
 | `/context` | 在空闲会话显示 `Context Usage`。有已加载指令时列出 `Instruction Files (N)`，包含路径、字节、估算 token、来源及适用的导入父文件。 |
 | `/context peek` | 预览当前请求的分段来源和受保护范围，不调用模型。 |
 | `/context undo [id]` | 撤销本 Work 当前已记录的[上下文编辑](subagents.md)，可附记录编号。 |
 | `/context all` | 追加 `Segments` 以及非空的 `Instruction diagnostics (N)`，包括已发现的子目录指令诊断。 |
 
-`/init` 在交互、SDK 的模板展开路径和 print 模式可用。已加载的同名 `init.md` 模板优先，例如 `<agentDir>/prompts/init.md`。内置模板要求新文件以如下内容开头。
+原生 Agent 的 `/init` 使用受限的项目资料生成草稿，在终端预览后由用户确认写入。SDK 模板路径和 print 模式展开 prompt 模板，已加载的同名 `init.md` 优先，例如 `<agentDir>/prompts/init.md`。内置模板要求新文件以如下内容开头。
 
 ```markdown
 # AGENTS.md
@@ -137,7 +137,7 @@ kiana --print "/init"
 
 ## 故障排查
 
-交互会话没有 `/reload` 资源面板。CLI 可运行 `kiana --print "/context all"` 查看根指令诊断。查找未加载文件时，先检查信任状态、候选顺序和排除模式。
+Agent 用 `/reload` 刷新资源，再用 `/context all` 核对。CLI 可运行 `kiana --print "/context all"` 查看根指令诊断。查找未加载文件时，先检查信任状态、候选顺序和排除模式。
 
 | 情况 | 文案 |
 | --- | --- |

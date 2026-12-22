@@ -1,6 +1,6 @@
 # 设置（settings）
 
-本页介绍设置文件、配置优先级、命令行管理方式和设置键。Agent 的 `/model` 和 `/effort` 修改当前会话。持久化默认值请使用 `kiana config` 或编辑设置文件。
+本页介绍设置文件、配置优先级、命令行管理方式和设置键。Agent 的 `/model` 和 `/effort` 修改当前会话。用 `/settings` 调整用户偏好，或用 `kiana config` 和设置文件管理默认值。
 
 ## 快速开始
 
@@ -133,7 +133,7 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 
 编辑后：
 
-- 活跃会话的配置 watcher 会处理受支持作用域的文件变化、刷新配置快照并重建 hooks。Agent 会话没有 Kiana 的 `/reload` 命令。
+- 活跃会话的配置 watcher 会处理受支持作用域的文件变化、刷新配置快照并重建 hooks。也可在 Agent 空闲时用 `/reload` 重新载入设置、指令、技能和 MCP。
 - 有些值在会话启动时装配，包括 profile 选择、有效环境、权限引擎、工具表和 system prompt。要让这些变化作用于新会话，请结束当前窗口并重新启动 Kiana。
 - 如果文件不是合法 JSON，该作用域会保留上一次的值（首次启动则使用默认值），加载错误会被记录，不会阻止会话启动。
 
@@ -261,13 +261,13 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `autocompleteMaxVisible` | number | `5` | 旧 Kiana TUI 自动补全下拉最多可见项 |
 | `showHardwareCursor` | bool | `false` | 旧 Kiana TUI 是否使用终端硬件光标；`KIANA_HARDWARE_CURSOR=1` 可作为回退 |
 | `doubleEscapeAction` | `fork` / `tree` / `rewind` / `none` | `tree` | Kiana 键位配置中的双击 Escape 动作。原生界面按当前页面处理单次 Escape |
-| `treeFilterMode` | `default` / `no-tools` / `user-only` / `labeled-only` / `all` | `default` | Kiana 会话树的默认过滤；当前 Agent 会话未接入 Kiana 的 `/tree` 设置入口 |
+| `treeFilterMode` | `default` / `no-tools` / `user-only` / `labeled-only` / `all` | `default` | 会话树默认过滤的配置字段。原生 Agent 的 `/tree [关键词]` 使用自己的分支选择器 |
 
 ### 启动、Shell 与统计
 
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
-| `externalEditor` | string | — | `Ctrl+G` 使用的外部编辑器命令；空时依次回退 `VISUAL`、`EDITOR`、`nano`（Windows 为 `notepad`） |
+| `externalEditor` | string | — | 记忆条目编辑等操作使用的外部编辑器命令；空时依次回退 `VISUAL`、`EDITOR`、`nano`（Windows 为 `notepad`） |
 | `shellPath` | string | — | bash 工具使用的 shell 路径；非空值会展开 `~` |
 | `shellCommandPrefix` | string | — | 每条 shell 命令前追加的字符串 |
 | `npmCommand` | string[] | — | 包管理使用的 npm 命令 argv 覆盖 |

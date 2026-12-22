@@ -124,18 +124,19 @@ cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
 
 改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。整工作区测试会创建大量测试可执行文件。运行前检查磁盘空间，避免多个全量 Cargo 构建共用同一 target 目录。需要把构建结果放到单独盘时可设置 `CARGO_TARGET_DIR`，例如 `CARGO_TARGET_DIR=/data/cargo-target`。
 
-### 分别启动 Agent 与 Work
+### 启动 Agent 与 Work
 
-交互式入口由 `--app` 选择。Agent 面向直接与编程 Agent 对话的工作区，Work 打开个人 PM 工作区。VS Code 扩展提供两个独立命令，并分别在集成终端启动 `--app agent` 与 `--app work`。`kiana work` 是查询和审计持久 Work 的 CLI 子命令，不会启动 Work 交互界面。
+普通本地交互使用同一个终端。`kiana` 或 `kiana --app agent` 先打开项目 Agent，`kiana work` 先打开私人管家。用 `Ctrl+Tab`、`F12`、`Ctrl+6` 或点击顶栏切换。项目侧 PM 会话仍用 `kiana --app work` 打开。VS Code 的启动扩展提供三个命令，分别打开 Agent、个人 Work 和项目 Work。
 
 在仓库根目录运行开发版本。
 
 ```bash
 cargo run --locked -p kiana-coding-agent --bin kiana -- --app agent
+cargo run --locked -p kiana-coding-agent --bin kiana -- work
 cargo run --locked -p kiana-coding-agent --bin kiana -- --app work
 ```
 
-构建 `kiana` 后，运行 `kiana --app agent` 进入项目对话，或用 `kiana work` 打开私人管家。两种界面都在本机进程内运行。启动分发见 `crates/kiana-coding-agent/src/app/modes/interactive.rs`，原生界面见 `agent_tui/`、`app/work_tui/` 和 `terminal_ui/`。仅在验证旧客户端兼容性时为标准会话视图设置 `KIANA_TERMINAL_CLIENT=external`。此时依次查找 `KIANA_CODEX_BIN` 指定的文件、同目录 `kiana-codex` 和 PATH 中的 `codex`。团队工作台保持原生。
+两个标签各自持有会话和权限。启动分发见 `crates/kiana-coding-agent/src/app/modes/interactive.rs`，原生界面见 `agent_tui/`、`app/work_tui/` 和 `terminal_ui/`。仅在验证旧客户端兼容性时为标准会话视图设置 `KIANA_TERMINAL_CLIENT=external`。此时依次查找 `KIANA_CODEX_BIN` 指定的文件、同目录 `kiana-codex` 和 PATH 中的 `codex`。团队工作台保持原生。
 
 ### 调试与问题定位
 

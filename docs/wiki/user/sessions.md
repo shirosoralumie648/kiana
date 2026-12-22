@@ -25,7 +25,7 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 
 退出原生终端后，已保存会话通常会显示 `继续这次会话：kiana -c`；同目录有多个会话时会给出带会话编号的 `kiana --session` 命令。临时会话不会保存。默认不把对话写入终端滚动历史；可在设置中启用 [`ui.exit_transcript`](settings.md#ui)，退出时输出本次对话的文字。
 
-这些操作用于持久会话。任务运行中可以浏览列表，切换前请等当前任务或审批结束。切回原会话时可以取回在本终端保留的草稿、待发送图片和已暂停的队列。退出后这些未发送的内容会丢失。个人管家工作台的 `Ctrl+G` 仍用于定位待处理交付。
+这些操作用于持久会话。任务运行中可以浏览列表，切换前请等当前任务或审批结束。切回原会话时可以取回在本终端保留的草稿、待发送图片和已暂停的队列。退出后这些未发送的内容会丢失。个人管家工作台用 `Ctrl+G` 打开对话列表，用 `F9` 或 `/next` 定位待处理交付。
 
 ### Agent 终端常用操作
 
@@ -36,7 +36,7 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 | `/diff [path]` | 查看 Git 工作区改动 |
 | `/compact [指令]` | 停止当前回合后压缩上下文。可以指定优先保留的内容 |
 | `/undo` | **立即**回退上一轮。仅在这一轮有对应快照时一并恢复代码 |
-| `/rewind` | 选择回合、预览受影响文件并选择恢复范围。空输入框下连按两次 `Esc` 也可打开 |
+| `/checkpoint` 或 `/rewind` | 选择回合、预览受影响文件并选择恢复范围。空输入框下连按两次 `Esc` 也可打开 |
 | `/rename 名称`、`/status` | 修改标题、查看会话信息和统计 |
 
 `/name` 是 `/rename` 的别名，`/session` 和 `/status` 显示同一份会话概览。`/tree` 在当前会话内切换分支，独立复制用命令行 `--fork`。`/export` 在本地新建 HTML 或 JSONL 文件。更多操作见[交互模式](interactive-mode.md)。
@@ -400,7 +400,7 @@ settings 未启用的分项）；settings 显式 `continuity: false` 是整体�
 2. 有快照时，向 `preview_checkpoint` 提交所选 `entryId` 和 `checkpoint`，并传回 `sessionId` 和作为 `expectedLeafId` 的 `leafId`。预览包含受影响文件及各类跳过原因。
 3. 用户确认后以同一组参数调用 `restore_checkpoint`，再指定 `mode` 为 `code`、`conversation` 或 `both`。若会话、分支末端或快照已变化，重新取列表并请用户重选。只恢复对话无需快照。
 
-旧的 `/restore`、`/checkpoint` 和旁路会话 `/side` 尚未接入当前 Agent 终端。
+`/checkpoint` 是 `/rewind` 的别名。旧的 `/restore` 和旁路会话 `/side` 尚未接入当前 Agent 终端。
 
 ### 会话维护与保留
 
