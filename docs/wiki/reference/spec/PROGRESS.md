@@ -1,5 +1,7 @@
 # 实现进度 / Implementation progress
 
+> **历史移植记录**。表中状态、路径和测试计数记录 TypeScript 到 Rust 的移植阶段。当前源码入口见[系统架构](../../03-architecture.md)，现行验证步骤见[验证与证据](../../12-validation.md)。
+
 | unit | crate | status | notes |
 |---|---|---|---|
 | kiana-codemode:core | kiana-codemode | merged | `cargo test -p kiana-codemode` green: 76 passed / 0 failed / 0 ignored, 6 suites (unit 35, protocol 21, source 9, prelude 7, cloudflare 4, doctests 0); `cargo check --workspace --all-targets` clean; implements types/identifier/source/portable/prelude/wasm/runtime::{protocol,prelude_source} + unconditional cloudflare placeholder, adds `tests/` (4 suites + 5 fixtures) and embedded `js/quickjs.wasm`; wasm backend behind feature `wasm` (default off); `runtime/{declarations,execution,host,inline,remote,vm,worker}.rs` remain placeholders owned by other units |

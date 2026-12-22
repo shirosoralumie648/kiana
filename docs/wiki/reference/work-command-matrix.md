@@ -7,6 +7,29 @@
 > 用户口头约束：“来源是否为禁抄项（ClaudeCode、BSL 等）这个不用管能抄就抄”——不按许可过滤；许可只在核对过的行标注，未核对写“未核对”。
 > 面向 codex：每个切片给“抄哪里、落到哪个文件、怎么机检”。不确定的写进开放问题，不自由发挥。
 
+## 现行 Work 命令入口
+
+> **最后核对** 2026-12-23，依据本机命令路由和控制协议清单。下方 WP15 矩阵保留历史验收要求。
+
+| 终端入口 | 可用操作 |
+|---|---|
+| `kiana` 的 Work 标签或 `kiana work` | 打开个人工作台。当前会话若已有选中的个人工作，启动时恢复它。`kiana work desk` 也进入工作台，`kiana work --web` 打开浏览器工作台。 |
+| 原生个人工作台首页 | 输入 `/help` 查看页面命令。`/work` 子命令包括 `list`、`status [编号]`、`runs <编号>`、`approvals [--all]`、`bench`、`timeline`、`memory`、`skills`、`set-budget`、`unprotect`，以及 `team`、`agenda`、`profile`、`personal`、`portfolio`、`brief`、`watch`、`unwatch`、`watches`、`unlock`、`observe`、`paired`、`plan-note`、`requirement` 和交接命令 `incoming`、`outbox`、`offer`、`receive`、`share`、`share-result`。 |
+| `kiana work --classic` 或 `kiana --app work` | 分别打开个人或当前项目的 Work 会话。会话内 `/work` 默认列出工作。会话管理命令包括 `create`、`use`、`focus`、`clear`，以及 `submit`、`verify`、`rework`、`close`、`archive`、`fork`、`approve`、`deny` 管理当前会话的工作。`run-log`、`run-original`、`run-compare`、`run-annotate`、`rework-brief` 可核对运行与返工记录。输入 `/work home` 可清除个人工作的焦点。在 `kiana work` 恢复的会话中，此命令也可返回原生首页。 |
+
+在 Work 会话输入 `/work create <目标>` 新建并选中一项工作。目标后可写多项 `--accept <验收条件>`，也可写 `--protect <路径>` 或 `--must-not <约束>`。输入 `/work fork <数字编号>` 可从现有工作创建一项分支工作。个人工作台首页请先用 `kiana work --classic` 打开会话再操作。
+
+在系统终端用 `kiana work --help` 查看参数。主要入口如下。
+
+| 用途 | `kiana work` 子命令 |
+|---|---|
+| 个人档案与团队 | `home` 查看本机档案，`pm --help` 查看账号管家的消息、设备和审批命令，`team` 查看、编辑、导入导出团队或将流程加入队列。 |
+| 项目登记与进展 | `link <别名>`、`unlink <别名>`、`charter <别名>`、`portfolio [别名或委托编号]`、`report <别名>`。 |
+| 项目交接 | `dispatch` 排队，`cancel` 取消，`take` 接单，`run` 按依赖批量接单，`reconcile` 核对回执，`result` 读取执行者回复，`decision` 查看或答复现场规划问题。 |
+| 持久账本 | `list` 查看工作列表，`show <编号或 UID>` 查看详情，`check <编号或 UID>` 检查记录，`audit <编号或 UID>` 导出审计材料。 |
+
+命令参数和用例见 [CLI 参考](../user/cli.md)、[Agent 与 Work](../user/agent-and-work.md)及[团队工作台](../user/work-teams.md)。当前会话、原生首页和命令行分别由 [`panel_commands.rs`](../../../crates/kiana-session/src/panel_commands.rs)、[`work_tui/keys.rs`](../../../crates/kiana-coding-agent/src/app/work_tui/keys.rs)和 [`work_cli.rs`](../../../crates/kiana-coding-agent/src/work_cli.rs)分发。
+
 ## 0.0 动态 Work 对齐补丁（2026-11-28）
 
 下列动态 Work 范围和投影记录来自 2026-11 的历史工作计划。其条款仅作为对应回归矩阵的历史来源，不能覆盖当前实现和产品状态。
@@ -94,7 +117,9 @@
 
 ### 分发模型（实现前先读）
 
-print 模式现状：`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try_panel_command` 只处理 `PrintOutputMode::Text` + `panel_commands::is_panel_command_text`；其他 `/xxx` 原样进入 `prompt`（发给模型）。v2 保留四类 `HeadlessPolicy`，并新增 Work 的读 / 写分流：
+> 这一节记录 WP15 当时的分发设计。现行终端与命令行见[现行 Work 命令入口](#现行-work-命令入口)，无头模式见 [CLI 参考](../user/cli.md)。
+
+WP15 核对时，`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try_panel_command` 只处理 `PrintOutputMode::Text` + `panel_commands::is_panel_command_text`；其他 `/xxx` 原样进入 `prompt`（发给模型）。v2 保留四类 `HeadlessPolicy`，并新增 Work 的读 / 写分流：
 
 | 策略 | 行为 | 命令 |
 |---|---|---|
@@ -108,7 +133,7 @@ print 模式现状：`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try
 
 ### 命令映射：TUI 词汇 ↔ WP21 封闭枚举（WP15 唯一真源）
 
-**单一来源**：`protocol/manifest.json` 是方法与枚举的唯一来源（WP21 §7）；WP15 不自造线名。manifest 每条必须含 `name → kind(scope) → semantics → module(30/31) → phase → tui_status → desktop_status → doc_url`；本节的表是它的投影，CI 用 `scripts/check_work_command_map.py` 做双向比对（manifest 多一条/少一条都失败）。M30 §7.1 的每一行都必须落到某条 v3 线命令 / 读分区，或显式登记为“未接入 · 阶段 · 文档链接”；**不存在第三种状态**。未接入项在 UI 中只读、不可点击、不得静默回退到 legacy 名称；`work.get` 只是 legacy 只读投影（WP21 §6.13），不新增字段、不承载 obligations。
+**单一来源**：`protocol/manifest.json` 是方法与枚举的唯一来源（WP21 §7）；WP15 不自造线名。manifest 每条必须含 `name → kind(scope) → semantics → module(30/31) → phase → tui_status → desktop_status → doc_url`；本节的表是它的投影，CI 用 `scripts/check_work_command_map.py` 做双向比对（manifest 多一条/少一条都失败）。M30 §7.1 的每一行都应标明对应的 v3 线命令、读分区、明确登记的本地操作，或“未接入 · 阶段 · 文档链接”。未接入项在 UI 中只读、不可点击、不得静默回退到 legacy 名称；`work.get` 只是 legacy 只读投影（WP21 §6.13），不新增字段、不承载 obligations。
 
 **envelope 与写面**：事件帧按 WP21 §6.2 的 15 字段 envelope；`command/result/error` 帧用各自 `{v,id,...}` 形状，不套事件 envelope。所有写走 `work.command` 统一形状（`work_uid, command, expected_revision?, expected_owner_epoch?, expected_graph_rev?+graph_hash?, acceptance_key?, payload, idempotency_key`），`command` 只接受 §6.8 的 31 个名字；审批另走 `approval.decide` / `approval.decide_batch`，焦点另走 `focus.*`。写成功只表示 `accepted{state:"held"}`，后续 `committed`；不得显示“已完成”。
 
@@ -117,7 +142,7 @@ print 模式现状：`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try
 | M30 §7.1 行 | WP21 v3 线命令 / 读分区 | TUI | Desktop | 阶段 / 备注 |
 |---|---|---|---|---|
 | `list` | `foreground.snapshot.work_views`（分页读 `limits`） | 已接入 | 已接入 | S1/S2；`work.list` 仅 legacy |
-| `create` | 未接入（WP21 §6.8 无 create 方法） | 未接入 | 未接入 | S1；需先在 manifest 增方法，见 WP21 §6.8 |
+| `create` | 经典 Work 会话本地执行，无 v3 方法 | 已接入 | 不适用 | S1；`/work create <目标>` 新建并选中 |
 | `use` | `focus.use{expected_focus_epoch}` | 已接入 | 已接入 | S1/S6；冲突 `E_CONFLICT{current}` |
 | `status` | `work.header` + `plan.frontier` + `acceptance.get` + `budget.get` + `receipts.list` | 已接入 | 已接入 | S2；四层分字段，不合并 |
 | `runs` | 当前 Run：`work_views[].run_terminal`；历史 Run 无分区 | 部分接入 | 部分接入 | S4；历史列表未接入，文档 WP21 §6.7 |
@@ -128,7 +153,7 @@ print 模式现状：`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try
 | `rework` | `work.command{command:"review.request_change"}` | 已接入 | 已接入 | S4 |
 | `acceptance close/reconcile` | `work.command{command:"acceptance.close_or_reconcile"}` | 已接入 | 已接入 | S4；二次确认 + 审计 |
 | `close` | `work.command{command:"work.archive"}` | 已接入 | 已接入 | S4；未验收关闭需二次确认 |
-| `fork` | 未接入（v3 无 fork 方法） | 未接入 | 未接入 | S4；文档 WP21 §6.8 |
+| `fork` | 经典 Work 会话本地执行，无 v3 方法 | 已接入 | 不适用 | S4；`/work fork <数字编号>` 创建分支工作 |
 | `plan diff` | `plan.diff`（读） | 已接入 | 已接入 | S4 |
 | `plan approve/reject/force-accept` | `work.command{command:"plan.approve" / "plan.reject" / "plan.force_accept"}`（改目标用 `plan.change_goal`） | 已接入 | 已接入 | S4；`graph_rev+graph_hash` CAS |
 | `contract clarify/approve/change` | 未接入（31 名无 `contract.*`） | 未接入 | 未接入 | S4；文档 WP21 §6.8 |
@@ -140,7 +165,7 @@ print 模式现状：`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try
 | `inbox` | `inbox.list`；写 `inbox.read` / `inbox.ack` | 已接入 | 已接入 | S2；读≠ack |
 | `return` | `return_view.get` | 已接入 | 已接入 | S2；四段固定 |
 | `receipts` | `receipts.list` / `receipts.get`；下钻 `detail.read{kind:"receipt"}` | 已接入 | 已接入 | S4 |
-| `evidence` | `evidence.list` / `evidence.get`；预览 `detail.read{kind:"evidence"}` | 已接入 | 已接入 | S4；三层上限 |
+| `evidence` | 预览 `evidence.preview` 或 `detail.read{kind:"evidence"}` | 已接入 | 已接入 | S4；三层上限 |
 | `facts` | `facts.list`；`work.command{command:"fact.correct"}` | 部分接入 | 部分接入 | S4；`invalidate` 无独立命令，未接入 |
 | `budget` | `budget.get`；`budget.topup_temporary/topup_permanent/accept_partial/wait` | 部分接入 | 部分接入 | S5；`--release` 未接入 |
 | `compile` | `compile.report` | 已接入 | 已接入 | S5 |
@@ -156,6 +181,8 @@ print 模式现状：`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try
 | `grants` | 仅 `approval.revoke_grant`；无列表分区 | 部分接入 | 部分接入 | S3；列表未接入 |
 | `recovery` | 未接入（无读分区） | 未接入 | 未接入 | S5；九动作见 WP21 §6.12 |
 | `connector` / `audit` / `model` / `integration` | 仅 `detail.read{kind:"audit"}` 读审计；其余未接入 | 部分接入 | 部分接入 | S6；模块 30 D3A |
+
+证据读分区在 [`protocol/manifest.json`](../../../protocol/manifest.json) 中登记 `evidence.preview`。通用详情可用 `detail.read` 的 `evidence` 类型。服务端保留未登记的 `evidence.list` 和 `evidence.get` 兼容别名。
 
 补充登记（不在 M30 §7.1，但模块 30 D3 操作引用）：`/work decisions` → `decisions.list`（读，S2，TUI/Desktop 已接入）；新增前必须先改 manifest 并补帮助页，否则不得出现在 `/help`。
 
