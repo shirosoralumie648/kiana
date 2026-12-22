@@ -50,7 +50,7 @@ static WORK_DOC: LazyLock<DocToken> = LazyLock::new(|| {
     )
 });
 
-fn work_target() -> DocTarget {
+pub(crate) fn work_target() -> DocTarget {
     DocTarget::session(&WORK_DOC)
 }
 

@@ -33,6 +33,8 @@ use criterion::evaluate_leaf;
 pub(crate) use criterion::{criterion_target, portable_criterion};
 mod execution_record;
 mod json;
+pub mod paired;
+pub mod recurrence;
 pub use execution_record::ExecutionRecord;
 pub(crate) use json::exact_spec as exact_json_spec;
 

@@ -49,7 +49,7 @@ static LEGACY_DOC: LazyLock<DocToken> = LazyLock::new(|| {
     )
 });
 
-pub(super) fn ledger_target() -> DocTarget {
+pub(crate) fn ledger_target() -> DocTarget {
     DocTarget::session(&LEDGER_DOC)
 }
 
@@ -357,7 +357,7 @@ impl LedgerSnapshot {
         Ok(self.journal.len() - index)
     }
 
-    pub(super) fn decode(value: JsonObject) -> Result<Self, CommitError> {
+    pub(crate) fn decode(value: JsonObject) -> Result<Self, CommitError> {
         let wire = Value::from_iter(value);
         let version = wire
             .get("schemaVersion")
