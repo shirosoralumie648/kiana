@@ -180,3 +180,34 @@ fn projection_hides_expired_and_mismatched_runs_without_changing_the_ticket() {
     ticket.state = State::Cancelled;
     assert!(view(root.path(), &ticket, 200).is_none());
 }
+
+#[tokio::test]
+async fn writer_finishes_cleanup_before_the_worker_exits() {
+    let root = tempfile::tempdir().unwrap();
+    private_directory(&directory(root.path())).unwrap();
+    let ticket = ticket("run-076a3684-9335-4d2c-a957-b0647ecf92b8");
+    let path = file(root.path(), &ticket).unwrap();
+    let writer = Writer::open(root.path(), &ticket, WorkId(17)).unwrap();
+    writer.sink.shared.output.send_replace(Some(Signal {
+        call: 1,
+        phase: Phase::Running,
+        count: Some((4, 10)),
+        updated_at_ms: 200,
+    }));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let next_ticket = Ticket {
+        reserved_run_id: Some("run-67fe5954-e61e-41aa-b615-b037375a84aa".into()),
+        ..ticket.clone()
+    };
+    let next_path = file(root.path(), &next_ticket).unwrap();
+    fs::write(&next_path, b"future worker data").unwrap();
+    writer.finish().await;
+    assert!(!path.exists());
+    assert_eq!(fs::read(next_path).unwrap(), b"future worker data");
+}

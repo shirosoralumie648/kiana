@@ -8,6 +8,7 @@ use kiana_agent_core::types::AgentEvent;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 const STALE_MS: u64 = 30_000;
 const SNAPSHOT_LIMIT: u64 = 1024;
@@ -180,52 +181,103 @@ struct Shared {
 
 /// A single writer coalesces tool notices before touching disk. Slow I/O
 /// never blocks worker events, and the file size is independent of event count.
-pub(super) struct Sink {
+struct Sink {
     run: String,
     work: WorkId,
     shared: Arc<Shared>,
 }
 
-impl Sink {
-    pub(super) fn open(root: &Path, ticket: &Ticket, work: WorkId) -> Option<Arc<Self>> {
+pub(super) struct Writer {
+    sink: Arc<Sink>,
+    stop: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Writer {
+    pub(super) fn open(root: &Path, ticket: &Ticket, work: WorkId) -> Option<Self> {
         if ticket.device.is_some() {
             return None;
         }
         let run = ticket.reserved_run_id.clone()?;
         let attempt = attempt(ticket);
         let path = file(root, ticket)?;
-        let (output, mut rx) = watch::channel::<Option<Signal>>(None);
-        let run_id = run.clone();
-        tokio::spawn(async move {
-            while rx.changed().await.is_ok() {
-                let signal = rx.borrow_and_update().clone();
-                if let Some(signal) = signal {
-                    let record = Snapshot {
-                        run_id: run_id.clone(),
-                        work_id: work.0,
-                        attempt,
-                        signal,
-                    };
-                    let path = path.clone();
-                    let _ = tokio::task::spawn_blocking(move || persist(&path, &record)).await;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            if path
-                .parent()
-                .is_some_and(|dir| check_directory(dir).is_ok())
-            {
-                let _ = fs::remove_file(&path);
-            }
-        });
-        Some(Arc::new(Self {
-            run,
+        let (output, rx) = watch::channel::<Option<Signal>>(None);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(write_reports(
+            path,
+            run.clone(),
             work,
-            shared: Arc::new(Shared {
-                tracker: Mutex::default(),
-                output,
+            attempt,
+            rx,
+            stop.clone(),
+        ));
+        Some(Self {
+            task: Some(task),
+            stop,
+            sink: Arc::new(Sink {
+                run,
+                work,
+                shared: Arc::new(Shared {
+                    tracker: Mutex::default(),
+                    output,
+                }),
             }),
-        }))
+        })
+    }
+
+    pub(super) fn event_sink(&self) -> Arc<dyn WorkEventSink> {
+        Arc::clone(&self.sink) as Arc<dyn WorkEventSink>
+    }
+
+    pub(super) async fn finish(mut self) {
+        self.stop.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+async fn write_reports(
+    path: PathBuf,
+    run_id: String,
+    work: WorkId,
+    attempt: u32,
+    mut rx: watch::Receiver<Option<Signal>>,
+    stop: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            update = rx.changed() => if update.is_err() { break },
+        }
+        let signal = rx.borrow_and_update().clone();
+        if let Some(signal) = signal {
+            let record = Snapshot {
+                run_id: run_id.clone(),
+                work_id: work.0,
+                attempt,
+                signal,
+            };
+            let path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || persist(&path, &record)).await;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
+    }
+    if path
+        .parent()
+        .is_some_and(|dir| check_directory(dir).is_ok())
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
