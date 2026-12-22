@@ -162,6 +162,8 @@ pub struct FleetRead {
     pub latest_exec: Option<ExecCell>,
     pub thinking_card: Option<String>,
     pub diff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "super::Localization::is_empty")]
+    pub localization: super::Localization,
     pub output: Option<Value>,
 }
 

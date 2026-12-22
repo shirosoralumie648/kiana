@@ -517,7 +517,11 @@ impl Fleet {
                 "complete or cancel child agents before handing off their parent".into(),
             ));
         }
-        let data = handoff_snapshot(&state)?;
+        let mut data = handoff_snapshot(&state)?;
+        data.context.localization.refresh(
+            &state.cwd,
+            super::localization::permitted_scope(&prepared.config),
+        );
         let id = AgentId::new_v4();
         let tasks = self.0.tasks.list();
         let previous_status = state.status;

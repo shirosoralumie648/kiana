@@ -66,6 +66,7 @@ impl FleetExecutor for TestExecutor {
                         "ready": true,
                         "charter": context.configuration().charter_prompt,
                     })),
+                    ..FleetRead::default()
                 }),
                 ..FleetProgress::default()
             })?;
