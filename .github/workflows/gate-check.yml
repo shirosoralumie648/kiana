@@ -39,6 +39,10 @@ jobs:
         run: python3 -m unittest discover -s evals/tools -p 'test_*.py'
       - name: Check architecture boundaries and size limits (5/5 full suite)
         run: python3 scripts/check_architecture.py
+      - name: Check that development rules stay short, sourced and enforced
+        run: python3 -B scripts/check_dev_rules.py
+      - name: Check settings lists without compiling
+        run: python3 -B scripts/check_settings_lists.py
       - name: Check CPO release redlines
         run: python3 scripts/check_cpo_redlines.py --strict
       - name: Check WASM portability of the 7 core crates
@@ -494,3 +498,23 @@ jobs:
       - name: Audit the TypeScript SDK production dependencies
         if: ${{ !cancelled() && steps.audit-node.outcome == 'success' }}
         run: npm --prefix sdks/typescript audit --omit=dev
+
+  # Keeps one open issue while the shared branch is red and closes it when green.
+  gate-red:
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/integration-hardening' }}
+    needs: [gate-contract, usage-report, wasm-core, verify, check-windows, verify-seatbelt-macos, desktop, sdk-real-binary, supply-chain-audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update the red branch record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_RESULTS: ${{ toJSON(needs) }}
+        run: python3 -B scripts/gate_status.py --report

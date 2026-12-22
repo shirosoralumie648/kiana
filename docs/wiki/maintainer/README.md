@@ -4,6 +4,11 @@
 
 | 页面 | 用途 | 主要维护责任 |
 | --- | --- | --- |
+| [开发规则](../../../AGENTS.md) | 每次开工和收工要做什么，所有 Agent 和人都看这一份 | 仓库维护者 |
+| [规则表](rules.md) | 每条规则由哪个检查守着，在哪里跑 | 仓库维护者 |
+| [教训](lessons/README.md) | 真的出过的错、证据和能重放的例子 | 由复盘写入 |
+| [每日复盘](daily-review.md) | 怎么从当天的返工里学到东西，什么要问用户 | 仓库维护者 |
+| [复盘历史](review-history.md)、[重放记录](replays.md) | 五个数字的变化，换模型后规则还要不要 | 由脚本和复盘写入 |
 | [新人导览](onboarding.md) | 仓库结构、主要入口、构建与贡献前检查 | 仓库维护者、架构维护者 |
 | [代码阅读指南](code-reading-guide.md) | 按功能路径追踪 crate、类型与状态变更 | 对应功能模块维护者 |
 | [执行路径深入说明](execution-deep-dive.md) | Agent 请求、工具执行、Work 委派与收尾 | `kiana-agent-core`、`kiana-session`、`kiana-tools` |

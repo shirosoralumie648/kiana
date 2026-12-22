@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""检查开发规则自己没有坏：短、有证据、指向的检查真的存在而且会跑。
+
+规则文档会慢慢变长、过期、指向已经删掉的脚本。这里让它一坏就红。
+"""
+
+import argparse
+from datetime import date, timedelta
+import json
+from pathlib import Path
+import re
+import sys
+
+import devloop
+
+MAX_GUIDE_LINES = 60
+MAX_GUIDE_BYTES = 4096
+MAX_LESSON_BYTES = 8192
+MAX_DECISION_LINES = 40
+GATE = ".github/workflows/gate-check.yml"
+COMMIT = re.compile(r"[0-9a-f]{7,40}")
+STATUS = re.compile(r"新|有效|已升级 (R\d+)|归档 \d{4}-\d{2}-\d{2}")
+
+
+def files_in(root):
+    names = devloop.git("ls-files", "-co", "--exclude-standard", root=root).splitlines()
+    return [name for name in names if (root / name).is_file()]
+
+
+def unmatched(patterns, names):
+    """Patterns that no longer point at any file."""
+    return [p for p in patterns if not p.startswith("!") and not any(devloop.glob_regex(p).fullmatch(n) for n in names)]
+
+
+def duplicates(items):
+    seen = set()
+    for item in items:
+        if item in seen:
+            yield item
+        seen.add(item)
+
+
+def guide_errors(root):
+    text = (root / "AGENTS.md").read_text(encoding="utf-8")
+    lines, size = len(text.splitlines()), len(text.encode("utf-8"))
+    if lines > MAX_GUIDE_LINES or size > MAX_GUIDE_BYTES:
+        yield (f"AGENTS.md：{lines} 行、{size} 字节，上限是 {MAX_GUIDE_LINES} 行、{MAX_GUIDE_BYTES} 字节。"
+               "把细节移到规则表或 Wiki，这里只留每次都要看的")
+    if (root / "CLAUDE.md").read_text(encoding="utf-8").strip() != "@AGENTS.md":
+        yield "CLAUDE.md：只能写一行 @AGENTS.md。规则写进 AGENTS.md，不要两份"
+
+
+def commit_exists(name, root):
+    return bool(devloop.git("rev-parse", "--verify", "-q", f"{name}^{{commit}}", root=root, check=False))
+
+
+def lesson_errors(root, names, rules, shallow):
+    lessons = devloop.read_lessons(root)
+    folder = root / devloop.LESSONS
+    index = (folder / "README.md").read_text(encoding="utf-8")
+    for page in sorted(folder.glob("*.md")):
+        if page.stat().st_size > MAX_LESSON_BYTES:
+            yield f"{page.name}：超过 {MAX_LESSON_BYTES} 字节。按领域拆开，或者归档不再出现的"
+        if page.name != "README.md" and f"({page.name})" not in index:
+            yield f"{page.name}：没有列在 lessons/README.md 里"
+    for name in duplicates(l.id for l in lessons):
+        yield f"教训编号重复：{name}"
+    latest = date.today() + timedelta(days=1)  # Any time zone may already be on the next day.
+    for lesson in lessons:
+        where = f"{lesson.page}:{lesson.line} {lesson.id}"
+        lacking = [f for f in devloop.LESSON_FIELDS if not lesson.fields.get(f)]
+        if lacking:
+            yield f"{where}：缺{'、'.join(lacking)}"
+            continue
+        evidence = lesson.fields["证据"]
+        commits = [c for c in lesson.codes("证据") if COMMIT.fullmatch(c)]
+        if not commits and not re.search(r"#\d+|https://", evidence):
+            yield f"{where}：证据要有提交号、#issue 或运行链接"
+        case = lesson.codes("例子")
+        if len(case) < 2 or not COMMIT.fullmatch(case[0]):
+            yield f"{where}：例子要以出错的提交号开头，再写怎么重放、当时报什么"
+        if not shallow:
+            for name in dict.fromkeys([*commits, *filter(COMMIT.fullmatch, case[:1])]):
+                if not commit_exists(name, root):
+                    yield f"{where}：提交 {name} 不存在"
+        if not lesson.days or any(not devloop.valid_day(d) or devloop.valid_day(d) > latest for d in lesson.days):
+            yield f"{where}：“见过”要写真实日期，格式 YYYY-MM-DD"
+        for pattern in unmatched(lesson.paths, names) if lesson.paths else ["（空）"]:
+            yield f"{where}：适用路径 {pattern} 没有对应的文件"
+        status = STATUS.fullmatch(lesson.fields["状态"])
+        if not status:
+            yield f"{where}：状态只能是 新、有效、已升级 R编号、归档 日期"
+        elif status[1] and status[1] not in {r.id for r in rules}:
+            yield f"{where}：{status[1]} 不在规则表里"
+
+
+def rule_errors(root, names, rules):
+    gate = (root / GATE).read_text(encoding="utf-8")
+    local = "".join((root / p).read_text(encoding="utf-8") for p in
+                    [devloop.CHECKS, "scripts/precheck.py", ".githooks/pre-push", ".githooks/commit-msg"])
+    for name in duplicates(r.id for r in rules):
+        yield f"规则编号重复：{name}"
+    for rule in rules:
+        where = f"rules.md:{rule.line} {rule.id}"
+        for pattern in unmatched(rule.paths, names) if rule.paths else ["（空）"]:
+            yield f"{where}：适用路径 {pattern} 没有对应的文件"
+        if rule.guards == (devloop.BY_HAND,):
+            continue
+        if not rule.guards:
+            yield f"{where}：没有写由什么守住。没有就写“{devloop.BY_HAND}”"
+        in_ci = in_local = False
+        for guard in rule.guards:
+            path = guard.split(" ")[0]
+            if path not in names:
+                yield f"{where}：检查 {path} 不存在"
+                continue
+            stem = Path(path).stem
+            in_ci |= path in gate or re.fullmatch(r"crates/[^/]+/tests/[^/]+\.rs", path) is not None
+            in_local |= path in local or re.search(rf"^import {re.escape(stem)}$", local, re.M) is not None or stem == "precheck"
+        if "CI" in rule.when and not in_ci:
+            yield f"{where}：写着在 CI 跑，但 {GATE} 里没有"
+        if "推送前" in rule.when and not in_local:
+            yield f"{where}：写着推送前跑，但 {devloop.CHECKS} 和钩子里没有"
+
+
+def decision_errors(root, names):
+    path = root / devloop.DECISIONS
+    lines = len(path.read_text(encoding="utf-8").splitlines())
+    if lines > MAX_DECISION_LINES:
+        yield f"standing.md：{lines} 行，上限 {MAX_DECISION_LINES} 行。只留还在影响改动的决定"
+    decisions = devloop.read_decisions(root)
+    for name in duplicates(d.id for d in decisions):
+        yield f"决定编号重复：{name}"
+    for item in decisions:
+        where = f"standing.md:{item.line} {item.id}"
+        if not devloop.valid_day(item.day):
+            yield f"{where}：日期要写成 YYYY-MM-DD"
+        if not re.search(r"#\d+|\]\(", item.source):
+            yield f"{where}：缺出处"
+        for pattern in unmatched(item.paths, names) if item.paths else ["（空）"]:
+            yield f"{where}：影响的文件 {pattern} 没有对应的文件"
+
+
+def check_table_errors(root, names):
+    table = json.loads((root / devloop.CHECKS).read_text(encoding="utf-8"))
+    gate = (root / GATE).read_text(encoding="utf-8")
+    for name in duplicates(item["name"] for item in table["checks"]):
+        yield f"precheck.json：检查重名 {name}"
+    for item in [*table["checks"], *table["提醒"]]:
+        where = f"precheck.json {item.get('name', '提醒')}"
+        for pattern in unmatched(item["paths"], names):
+            yield f"{where}：路径 {pattern} 没有对应的文件"
+        run = item.get("run")
+        if not run:
+            continue
+        if item.get("tier") not in ("快", "编译"):
+            yield f"{where}：tier 只能是 快 或 编译"
+        for word in run:
+            if word.startswith("scripts/") and word.endswith(".py"):
+                if word not in names:
+                    yield f"{where}：{word} 不存在"
+                elif word not in gate:
+                    yield f"{where}：{word} 只在本机跑，CI 没有兜底。加进 {GATE}"
+        if "--test" in run:
+            crate = run[run.index("-p") + 1]
+            for at, word in enumerate(run):
+                target = f"crates/{crate}/tests/{run[at + 1]}" if word == "--test" else None
+                if target and f"{target}.rs" not in names and f"{target}/main.rs" not in names:
+                    yield f"{where}：没有测试 {target}.rs"
+
+
+def hook_errors(root):
+    for line in devloop.git("ls-files", "-s", ".githooks", root=root).splitlines():
+        if not line.startswith("100755"):
+            yield f"{line.split(chr(9))[1]}：没有可执行权限，Git 不会运行它。用 git update-index --chmod=+x 修"
+
+
+def check(root=devloop.ROOT):
+    names = set(files_in(root))
+    shallow = devloop.git("rev-parse", "--is-shallow-repository", root=root).strip() == "true"
+    try:
+        rules = devloop.read_rules(root)
+        errors = [*guide_errors(root), *lesson_errors(root, names, rules, shallow), *rule_errors(root, names, rules),
+                  *decision_errors(root, names), *check_table_errors(root, names), *hook_errors(root)]
+    except (OSError, ValueError, KeyError) as error:
+        return [f"读不了规则文件：{error}"], shallow
+    return errors, shallow
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, default=devloop.ROOT)
+    errors, shallow = check(parser.parse_args().root.resolve())
+    if shallow:
+        print("这是只有最近提交的克隆，没有核对教训里的提交号。")
+    print("\n".join(errors) if errors else "开发规则没有问题。")
+    return bool(errors)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

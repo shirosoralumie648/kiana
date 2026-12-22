@@ -1,0 +1,115 @@
+"""Break each kind of rule on purpose and check that the self-check notices."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import check_dev_rules
+import devloop
+import rules_for
+
+ROOT = devloop.ROOT
+LESSONS = devloop.LESSONS
+
+
+class DevRules(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """Copy only the governed files. Other tracked names become empty files."""
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.root = Path(cls.folder.name)
+        subprocess.run(["git", "init", "-q", cls.root], check=True)
+        real = ("AGENTS.md", "CLAUDE.md", devloop.RULES, devloop.DECISIONS, check_dev_rules.GATE)
+        for name in check_dev_rules.files_in(ROOT):
+            if name.startswith("third_party/"):
+                continue
+            target = cls.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if name in real or name.startswith(("scripts/precheck", ".githooks/", LESSONS)):
+                shutil.copyfile(ROOT / name, target)
+            else:
+                target.touch()
+        keep = cls.root / "third_party/codex/REVISION"
+        keep.parent.mkdir(parents=True)
+        keep.touch()
+
+    def errors(self, name=None, old=None, new=None):
+        """Errors after one replacement, leaving the shared copy as it was."""
+        names = set(check_dev_rules.files_in(self.root))
+        path = self.root / name if name else None
+        before = path.read_text(encoding="utf-8") if path else ""
+        if path:
+            self.assertIn(old, before)
+            path.write_text(before.replace(old, new, 1), encoding="utf-8")
+        try:
+            rules = devloop.read_rules(self.root)
+            return "\n".join([
+                *check_dev_rules.guide_errors(self.root), *check_dev_rules.lesson_errors(self.root, names, rules, True),
+                *check_dev_rules.rule_errors(self.root, names, rules), *check_dev_rules.decision_errors(self.root, names),
+                *check_dev_rules.check_table_errors(self.root, names)])
+        finally:
+            if path:
+                path.write_text(before, encoding="utf-8")
+
+    def test_the_repository_itself_is_clean(self):
+        self.assertEqual(self.errors(), "")
+        self.assertEqual(check_dev_rules.check(ROOT)[0], [])
+
+    def test_guide_stays_short_and_single(self):
+        self.assertIn("AGENTS.md：", self.errors("AGENTS.md", "## 开工", "## 开工\n" + "多一行\n" * 60))
+        self.assertIn("只能写一行", self.errors("CLAUDE.md", "@AGENTS.md", "@AGENTS.md\n另一条规则"))
+
+    def test_lessons_need_evidence_real_dates_and_live_paths(self):
+        page = f"{LESSONS}/delivery.md"
+        self.assertIn("证据要有", self.errors(page, "- 证据：`28de1fbe`、`d0291e5a`、`88be8b38`、`5b3df0fa`、#303", "- 证据：大家都知道"))
+        self.assertIn("例子要以出错的提交号开头", self.errors(page, "- 例子：`5b3df0fa` 之前", "- 例子：以前"))
+        self.assertIn("缺证据", self.errors(page, "- 证据：`28de1fbe`、`d0291e5a`、`88be8b38`、`5b3df0fa`、#303\n", ""))
+        self.assertIn("真实日期", self.errors(page, "- 见过：2026-12-22\n", "- 见过：2026-13-40\n"))
+        self.assertIn("没有对应的文件", self.errors(page, "`crates/*/tests/**/*.rs`", "`crates/gone/**`"))
+        self.assertIn("不在规则表里", self.errors(page, "已升级 R12", "已升级 R99"))
+        self.assertIn("编号重复", self.errors(page, "## ci-02", "## ci-01"))
+
+    def test_missing_commit_is_reported(self):
+        self.assertTrue(check_dev_rules.commit_exists("HEAD", ROOT))
+        self.assertFalse(check_dev_rules.commit_exists("0123456789abcdef", ROOT))
+
+    def test_rules_must_point_at_checks_that_exist_and_run(self):
+        self.assertIn("不存在", self.errors(devloop.RULES, "scripts/check_i18n_catalog.py", "scripts/check_gone.py"))
+        self.assertIn("写着在 CI 跑", self.errors(devloop.RULES, "`scripts/precheck.py` | 推送前 |", "`scripts/precheck.py` | 推送前、CI |"))
+        self.assertIn("没有写由什么守住", self.errors(devloop.RULES, "| 靠人看 | 评审 |", "| 大家注意 | 评审 |"))
+
+    def test_decisions_stay_short_and_sourced(self):
+        self.assertIn("缺出处", self.errors(devloop.DECISIONS, "| #223 |", "| 聊天里说的 |"))
+        self.assertIn("上限", self.errors(devloop.DECISIONS, "# 长期决定", "# 长期决定\n" + "\n" * 40))
+
+    def test_check_table_points_at_real_targets_and_ci(self):
+        table = devloop.CHECKS
+        self.assertIn("没有测试", self.errors(table, '"--test", "env_registry"', '"--test", "gone"'))
+        self.assertIn("CI 没有兜底", self.errors(table, "scripts/check_i18n_catalog.py", "scripts/precheck.py"))
+        self.assertIn("CI 没有兜底", self.errors(check_dev_rules.GATE, "run: python3 -B scripts/check_settings_lists.py", "run: true"))
+
+
+class Brief(unittest.TestCase):
+    def test_only_related_items_and_always_small(self):
+        web = rules_for.brief(["cloud/web/app.js"])
+        self.assertIn("D06", web)
+        self.assertNotIn("R09", web)
+        settings = rules_for.brief(["crates/kiana-config/src/settings/env_registry.rs"])
+        for wanted in ("R09", "R10", "设置和变量测试"):
+            self.assertIn(wanted, settings)
+        everything = rules_for.brief(check_dev_rules.files_in(ROOT))
+        self.assertLessEqual(len(everything.encode("utf-8")), rules_for.LIMIT)
+        self.assertIn("条范围更宽的没列", everything)
+
+    def test_globs(self):
+        self.assertTrue(devloop.matches("a/b/c.rs", ["a/**/*.rs"]))
+        self.assertTrue(devloop.matches("a/c.rs", ["a/**/*.rs"]))
+        self.assertFalse(devloop.matches("a/b/c.rs", ["a/*.rs"]))
+        self.assertFalse(devloop.matches("a/x/c.rs", ["a/**", "!a/x/**"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

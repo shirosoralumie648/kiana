@@ -28,6 +28,25 @@
 
 ## 开发工作流
 
+### 规则、自查和复盘
+
+[AGENTS.md](../../AGENTS.md) 是唯一的开发规则入口，`CLAUDE.md` 只引用它。下面这些脚本只用 Python 标准库，不改源代码。
+
+| 什么时候 | 命令 | 作用 |
+| --- | --- | --- |
+| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
+| 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
+| 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
+| 推送前 | `python3 scripts/precheck.py` | 按 `scripts/precheck.json` 挑检查。`--fast` 只跑不用编译的 |
+| 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
+| 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
+
+推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；改动需要的检查必须在同样的文件内容上跑过。读不到 CI 状态时会提醒，但不拦。
+
+共享分支变红时，CI 的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。
+
+钩子只管本机，`--no-verify` 能绕过。要在服务器端强制，需要仓库管理员在 GitHub 上给共享分支加保护规则。
+
 ### 工作区与工具链
 
 根 `Cargo.toml` 定义 edition 2024 的 29 crate workspace，并排除独立 VS Code 扩展目录 `desktop/`。Workspace 声明 `rust-version = "1.97"`。`rust-toolchain.toml` 选择 stable，并要求 `rustfmt`、`clippy` 和 `rust-analyzer`。

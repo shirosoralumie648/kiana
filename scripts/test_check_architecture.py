@@ -11,6 +11,7 @@ import unittest
 SCRIPT = Path(__file__).with_name("check_architecture.py")
 BASELINE_PATH = ".config/arch-ratchet.json"
 METADATA_DOCS = (
+    "AGENTS.md",
     "CLAUDE.md",
     "README.md",
     "docs/wiki/reference/ARCHITECTURE.md",
