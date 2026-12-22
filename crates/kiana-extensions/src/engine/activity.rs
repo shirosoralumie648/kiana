@@ -3,7 +3,6 @@ use tokio::sync::watch;
 use super::{
     EngineShared, JsEngine,
     promise::{self, PendingJsError},
-    pump_jobs_with,
 };
 
 pub(super) fn signal_activity(activity: &watch::Sender<u64>) {
@@ -65,15 +64,15 @@ impl JsEngine {
         promise::apply_completions(self, batch)
     }
 
-    /// 泵空微任务队列，返回执行的 job 数。
-    ///
-    /// `Ctx::execute_pending_job` 会吞掉 job 抛出的错误（§2.4）；未处理拒绝由
-    /// rejection tracker 收进 [`JsEngine::take_errors`]。
+    /// 返回本次处理的非空批次数（0 或 1）。调用方用它判断是否需要再次检查
+    /// Promise，空队列必须让出执行权给 I/O 和定时器。
     pub fn pump_jobs(&self) -> usize {
-        let count = self.with_js(|ctx| pump_jobs_with(&ctx));
-        if count > 0 {
-            self.shared.signal_activity();
+        // Query before entering with_js, which holds the runtime lock.
+        if !self.rt.is_job_pending() {
+            return 0;
         }
-        count
+        self.with_js(|ctx| self.shared.drain_jobs(&ctx));
+        self.shared.signal_activity();
+        1
     }
 }

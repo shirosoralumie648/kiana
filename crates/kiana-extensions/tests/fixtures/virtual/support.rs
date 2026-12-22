@@ -219,18 +219,11 @@ impl VirtualHarness {
                     panic!("eval_promise failed: {error:?}: {}", caught.message)
                 }
             };
-            loop {
-                if let Some(result) = promise.result::<T>() {
-                    match result {
-                        Ok(value) => return value,
-                        Err(_) => {
-                            let caught = engine::take_exception(&ctx, engine::JsErrorKind::Host);
-                            panic!("promise rejected: {}", caught.message)
-                        }
-                    }
-                }
-                if !ctx.execute_pending_job() {
-                    panic!("promise did not settle");
+            match promise.finish::<T>() {
+                Ok(value) => value,
+                Err(_) => {
+                    let caught = engine::take_exception(&ctx, engine::JsErrorKind::Host);
+                    panic!("promise rejected: {}", caught.message)
                 }
             }
         })

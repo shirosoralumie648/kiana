@@ -59,11 +59,9 @@ use rquickjs::Runtime;
 
 /// 默认内存上限：512 MiB（设计文档 §2.7）。
 ///
-/// 建 runtime 时一次性设置。耗尽时 JS 侧看到 `InternalError: out of memory`，可被
-/// `catch`；批量分配已经把堆推到上限时 QuickJS 可能退化成 `throw null`（见
-/// `tests/fixtures/engine/quickjs_messages.json` 的 `out_of_memory_null_fallback` 注释）。
-/// 行为回归：`tests/engine.rs` 的 `out_of_memory_is_catchable_inside_js` /
-/// `out_of_memory_is_reported_when_uncaught`。
+/// 建 runtime 时一次性设置。当前引擎把内存不足的 InternalError 直接交给宿主，
+/// 脚本内的 catch 无法继续这次求值。引擎无法分配异常对象时也可能返回 null。
+/// 相关回归见 tests/engine.rs 中两个 out_of_memory 测试。
 pub const DEFAULT_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 
 /// 默认 JS 栈上限：4 MiB（无限递归 → `RangeError: Maximum call stack size exceeded`）。

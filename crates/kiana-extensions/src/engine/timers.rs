@@ -55,7 +55,7 @@ use rquickjs::{Function, Object, Persistent};
 use tokio::time::Instant;
 
 use super::promise::PendingJsError;
-use super::{EngineResult, JsEngine, JsErrorKind, pump_jobs_with};
+use super::{EngineResult, JsEngine, JsErrorKind};
 
 /// Node 的 `TIMEOUT_MAX`（`2^31 - 1` ms）。JS 侧已钳制，这里再兜一层。
 const TIMEOUT_MAX_MS: f64 = 2_147_483_647.0;
@@ -317,7 +317,7 @@ impl JsEngine {
                     }
                 }
                 // 每个回调之后立刻泵微任务（Node：回调 → 微任务 → 下一个定时器）。
-                pump_jobs_with(&ctx);
+                self.shared.drain_jobs(&ctx);
             });
             // 收尾在 `with_js` 之外：interval 的下一拍以回调真正结束的时刻为基准，同时避免
             // 在 JS 事务里借用 `timers` 的 `RefCell`。

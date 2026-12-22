@@ -107,7 +107,7 @@ impl Harness {
         }
     }
 
-    /// 求值一段带顶层 `await` 的脚本并泵到 resolve（同步 runtime 下的 2 轮语义）。
+    /// 求值一段带顶层 `await` 的脚本并泵到 resolve（只处理已就绪的微任务）。
     pub fn eval_promise<T>(&self, source: &str) -> Result<T, TestError>
     where
         T: for<'js> rquickjs::FromJs<'js>,
@@ -117,14 +117,7 @@ impl Harness {
                 Ok(promise) => promise,
                 Err(_) => return Err(catch_error(&ctx)),
             };
-            loop {
-                if let Some(result) = promise.result::<T>() {
-                    return result.map_err(|_| catch_error(&ctx));
-                }
-                if !ctx.execute_pending_job() {
-                    return Err(TestError::new("Error", "promise did not settle"));
-                }
-            }
+            promise.finish::<T>().map_err(|_| catch_error(&ctx))
         })
     }
 

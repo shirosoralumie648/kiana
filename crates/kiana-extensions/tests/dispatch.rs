@@ -471,41 +471,33 @@ impl JsHarness {
                 Ok(promise) => promise,
                 Err(error) => panic!("eval failed: {error:?}"),
             };
-            loop {
-                if let Some(result) = promise.result::<rquickjs::Value<'_>>() {
-                    match result {
-                        Ok(value) => {
-                            let text = ctx
-                                .json_stringify(value)
-                                .expect("stringify")
-                                .map(|text| text.to_string().expect("utf8"))
-                                .unwrap_or_else(|| "null".to_owned());
-                            let value: JsonValue =
-                                serde_json::from_str(&text).unwrap_or(JsonValue::Null);
-                            // QuickJS 的顶层 await 求值把完成值包在 `{ value }` 里。
-                            return match value {
-                                JsonValue::Object(mut object)
-                                    if object.len() == 1 && object.contains_key("value") =>
-                                {
-                                    object.shift_remove("value").unwrap_or(JsonValue::Null)
-                                }
-                                other => other,
-                            };
+            match promise.finish::<rquickjs::Value<'_>>() {
+                Ok(value) => {
+                    let text = ctx
+                        .json_stringify(value)
+                        .expect("stringify")
+                        .map(|text| text.to_string().expect("utf8"))
+                        .unwrap_or_else(|| "null".to_owned());
+                    let value: JsonValue = serde_json::from_str(&text).unwrap_or(JsonValue::Null);
+                    // QuickJS 的顶层 await 求值把完成值包在 `{ value }` 里。
+                    match value {
+                        JsonValue::Object(mut object)
+                            if object.len() == 1 && object.contains_key("value") =>
+                        {
+                            object.shift_remove("value").unwrap_or(JsonValue::Null)
                         }
-                        Err(_) => {
-                            let value = ctx.catch();
-                            let text = ctx
-                                .json_stringify(value)
-                                .ok()
-                                .flatten()
-                                .map(|text| text.to_string().unwrap_or_default())
-                                .unwrap_or_default();
-                            panic!("promise rejected: {text}");
-                        }
+                        other => other,
                     }
                 }
-                if !ctx.execute_pending_job() {
-                    panic!("promise did not settle");
+                Err(_) => {
+                    let value = ctx.catch();
+                    let text = ctx
+                        .json_stringify(value)
+                        .ok()
+                        .flatten()
+                        .map(|text| text.to_string().unwrap_or_default())
+                        .unwrap_or_default();
+                    panic!("promise rejected: {text}");
                 }
             }
         })

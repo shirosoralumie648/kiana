@@ -938,7 +938,7 @@ pub(crate) fn apply_completions(engine: &JsEngine, batch: Vec<HostCompletion>) -
                     }
                 }
             }
-            super::pump_jobs_with(&ctx);
+            engine.shared.drain_jobs(&ctx);
         });
     }
     if count > 0 {

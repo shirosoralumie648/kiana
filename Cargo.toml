@@ -176,7 +176,7 @@ zstd = "=0.14.5"
 photon-rs = { version = "=0.3.3", default-features = false }
 
 # extension runtime (see kiana-extensions in docs/wiki/reference/ARCHITECTURE.md §5) -----------
-rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "loader", "macro"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "loader", "macro"] }
 oxc_allocator = "=0.155.0"
 oxc_ast = "=0.155.0"
 oxc_parser = "=0.155.0"

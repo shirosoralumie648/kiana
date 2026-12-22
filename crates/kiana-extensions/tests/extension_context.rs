@@ -745,15 +745,9 @@ fn eval_await<T: for<'js> rquickjs::FromJs<'js>>(harness: &Harness, source: &str
             let promise = ctx
                 .eval_promise(format!("globalThis.__await = await ({source});"))
                 .map_err(|error| format!("eval_promise failed: {error:?}"))?;
-            loop {
-                if let Some(result) = promise.result::<()>() {
-                    result.map_err(|error| format!("promise failed: {error:?}"))?;
-                    break;
-                }
-                if !ctx.execute_pending_job() {
-                    return Err("promise did not settle".to_owned());
-                }
-            }
+            promise
+                .finish::<()>()
+                .map_err(|error| format!("promise failed: {error:?}"))?;
             let value = ctx
                 .globals()
                 .get::<_, T>("__await")

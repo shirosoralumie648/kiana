@@ -16,7 +16,7 @@
 //! [`JsEngine::with_js`] 是**唯一**允许进入 JS 的入口：
 //!
 //! - 不得嵌套（`Context::with` 内部是 `RefCell`，嵌套会 `panicked at ... RefCell already
-//!   borrowed`）；宿主函数一律接收 `Ctx` 参数，用 `Ctx` 继续 `eval`/`execute_pending_job`；
+//!   borrowed`）；宿主函数一律接收 `Ctx` 参数，用 `Ctx` 继续 `eval`/`drain_jobs`；
 //! - `Value<'js>` 不得逃出闭包；出闭包前转成 Rust 拥有类型或 `Persistent`；
 //! - `rt.run_gc()` 只能在 `ctx.with` 之外（[`JsEngine::run_gc`]）。
 //!
@@ -431,7 +431,7 @@ impl JsEngine {
     /// 模块加载不走这里（loader 用 `Module::declare`）；`filename` 只影响错误栈。
     ///
     /// 求值失败时会取走并丢弃挂起的 JS 异常：`Ctx` 上残留的异常会被后续的模块加载
-    /// （"already loaded" 检查）和 `execute_pending_job` 误读，所以 `eval_script`
+    /// （"already loaded" 检查）和 `drain_jobs` 误读，所以 `eval_script`
     /// 保持“返回 `Err` 即上下文干净”。需要错误文本时用 [`JsEngine::eval_script_error`]。
     pub fn eval_script<T>(&self, source: &str, filename: &str) -> EngineResult<T>
     where
@@ -735,12 +735,24 @@ impl JsEngine {
 ///
 /// 宿主函数拿到的是 `Ctx<'js>`，不能在函数体内再调用 [`JsEngine::with_js`]
 /// （`RefCell already borrowed`）；需要推进微任务时用本函数。
-pub fn pump_jobs_with(ctx: &Ctx<'_>) -> usize {
-    let mut executed = 0;
-    while ctx.execute_pending_job() {
-        executed += 1;
+pub fn pump_jobs_with(ctx: &Ctx<'_>) -> Result<(), rquickjs::JobError> {
+    ctx.drain_jobs()
+}
+
+impl EngineShared {
+    /// A failed job stops a drain. Capture its reason in the same context
+    /// before continuing with the remaining jobs in this transaction.
+    fn drain_jobs(&self, ctx: &Ctx<'_>) {
+        while let Err(error) = pump_jobs_with(ctx) {
+            if let Ok(reason) = error.into_value(ctx) {
+                self.record_error(PendingJsError {
+                    kind: JsErrorKind::Host,
+                    promise: None,
+                    reason: Persistent::save(ctx, reason),
+                });
+            }
+        }
     }
-    executed
 }
 
 /// 安装 `js/prelude_core.js`（幂等）。

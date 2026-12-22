@@ -478,32 +478,24 @@ fn keeps_shared_mutations_made_before_a_handler_throws() {
     let result: JsonValue = engine_ref.with_js(|ctx| {
         let wrapped = format!("await ({script});");
         let promise = ctx.eval_promise(wrapped).expect("eval");
-        loop {
-            if let Some(result) = promise.result::<rquickjs::Value<'_>>() {
-                match result {
-                    Ok(value) => {
-                        let text = ctx
-                            .json_stringify(value)
-                            .expect("stringify")
-                            .map(|text| text.to_string().expect("utf8"))
-                            .unwrap_or_else(|| "null".to_owned());
-                        let value: JsonValue =
-                            serde_json::from_str(&text).unwrap_or(JsonValue::Null);
-                        return match value {
-                            JsonValue::Object(mut object)
-                                if object.len() == 1 && object.contains_key("value") =>
-                            {
-                                object.shift_remove("value").unwrap_or(JsonValue::Null)
-                            }
-                            other => other,
-                        };
+        match promise.finish::<rquickjs::Value<'_>>() {
+            Ok(value) => {
+                let text = ctx
+                    .json_stringify(value)
+                    .expect("stringify")
+                    .map(|text| text.to_string().expect("utf8"))
+                    .unwrap_or_else(|| "null".to_owned());
+                let value: JsonValue = serde_json::from_str(&text).unwrap_or(JsonValue::Null);
+                match value {
+                    JsonValue::Object(mut object)
+                        if object.len() == 1 && object.contains_key("value") =>
+                    {
+                        object.shift_remove("value").unwrap_or(JsonValue::Null)
                     }
-                    Err(_) => panic!("promise rejected"),
+                    other => other,
                 }
             }
-            if !ctx.execute_pending_job() {
-                panic!("promise did not settle");
-            }
+            Err(_) => panic!("promise rejected"),
         }
     });
     assert_eq!(result["entries"][0]["customType"], "kept");

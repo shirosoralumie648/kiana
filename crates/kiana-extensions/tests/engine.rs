@@ -164,18 +164,8 @@ fn engine_exposes_runtime_and_a_loader_hook() {
         .engine
         .with_js(|ctx| -> rquickjs::Result<(i32, String)> {
             let promise: rquickjs::Promise<'_> = ctx.eval("import('test:loader')")?;
-            loop {
-                if let Some(result) = promise.result::<Object<'_>>() {
-                    let namespace = result?;
-                    return Ok((namespace.get("value")?, namespace.get("default")?));
-                }
-                if !ctx.execute_pending_job() {
-                    return Err(rquickjs::Exception::throw_message(
-                        &ctx,
-                        "dynamic import did not settle",
-                    ));
-                }
-            }
+            let namespace = promise.finish::<Object<'_>>()?;
+            Ok((namespace.get("value")?, namespace.get("default")?))
         })
         .expect("dynamic import through the installed loader");
     assert_eq!(value, 42);
@@ -216,11 +206,8 @@ fn host_function_can_eval_and_pump_inside_a_transaction() {
                 ctx.clone(),
                 |ctx: Ctx<'_>, n: i64| -> rquickjs::Result<i64> {
                     let extra: i64 = ctx.eval(format!("({n} * 2)"))?;
-                    let mut pumped = 0;
-                    while ctx.execute_pending_job() {
-                        pumped += 1;
-                    }
-                    Ok(extra + pumped as i64)
+                    ctx.drain_jobs().expect("nested queue");
+                    Ok(extra)
                 },
             )?;
             Ok(function.into_value())
@@ -322,24 +309,27 @@ fn external_interrupt_flag_stops_the_next_transaction() {
 }
 
 #[test]
-fn out_of_memory_is_catchable_inside_js() {
+fn out_of_memory_reaches_the_host_even_with_a_js_catch() {
     let mut config = EngineConfig::new();
     config.memory_limit = 8 * 1024 * 1024;
     let harness = Harness::with_config(config);
-    // 一次巨大的分配请求：在 8 MiB 上限下立即失败，且此时堆里还有空间让 QuickJS
-    // 分配 InternalError 对象（增量分配逼近上限时 QuickJS 会退回 `throw null`，
-    // 见 quickjs.c 的 JS_ThrowError2）。
-    harness.eval::<()>(
-        r#"globalThis.__oom = "";
+    // The embedded engine now marks InternalError as uncatchable. A script
+    // must not resume a failed allocation, but the next host call still works.
+    let error = harness.expect_error(
+        r#"globalThis.__caught = false;
            try {
              new Array(50_000_000).fill(1);
            } catch (error) {
-             __oom = String(error);
+             __caught = true;
            }"#,
     );
-    let text: String = harness.eval("__oom");
     let (name, message) = expected_message("out_of_memory");
-    assert_eq!(text, format!("{name}: {message}"));
+    assert_eq!(
+        (error.name, error.message),
+        (name.to_string(), message.to_string())
+    );
+    assert!(!harness.eval::<bool>("__caught"));
+    assert!(!harness.engine.with_js(|ctx| ctx.has_exception()));
 }
 
 #[test]
@@ -375,9 +365,9 @@ fn stack_overflow_reports_maximum_call_stack() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn top_level_await_settles_in_two_job_rounds() {
+fn top_level_await_settles_both_continuations_in_one_drain() {
     let harness = Harness::new();
-    let rounds = harness.engine.with_js(|ctx| {
+    harness.engine.with_js(|ctx| {
         let promise = ctx
             .eval_promise(
                 "const a = await Promise.resolve(1);
@@ -385,25 +375,19 @@ fn top_level_await_settles_in_two_job_rounds() {
                  globalThis.__tla = a + b;",
             )
             .expect("eval_promise");
-        let mut rounds = 0;
-        while promise.state() == rquickjs::promise::PromiseState::Pending {
-            if !ctx.execute_pending_job() {
-                break;
-            }
-            rounds += 1;
-        }
+        assert_eq!(promise.state(), rquickjs::promise::PromiseState::Pending);
+        ctx.drain_jobs().expect("both await continuations");
         assert_eq!(promise.state(), rquickjs::promise::PromiseState::Resolved);
-        rounds
     });
-    assert_eq!(rounds, 2);
+    assert_eq!(harness.engine.pump_jobs(), 0);
     assert_eq!(harness.eval::<i32>("__tla"), 3);
 }
 
 #[test]
-fn pump_jobs_swallows_throwing_jobs() {
+fn pump_jobs_preserves_unhandled_rejections() {
     let harness = Harness::new();
     harness.eval::<()>("Promise.resolve().then(() => { throw new Error('boom'); });");
-    // job 抛出的错误被 rquickjs 吞掉（§2.4），必须由 rejection tracker 兜底。
+    // Promise 的异常由 rejection tracker 收集。
     assert!(harness.pump() >= 1);
     let errors = harness.take_errors();
     assert_eq!(errors.len(), 1);
@@ -645,18 +629,20 @@ fn failed_eval_script_leaves_no_pending_exception() {
 }
 
 // ---------------------------------------------------------------------------
-// queueMicrotask 错误不再被 execute_pending_job 吞掉（设计文档 §2.4）
+// queueMicrotask 的错误进入宿主错误队列（设计文档 §2.4）
 // ---------------------------------------------------------------------------
 
 #[test]
 fn throwing_queue_microtask_is_recorded_in_the_error_queue() {
     let harness = Harness::new();
-    harness.eval::<()>("queueMicrotask(() => { throw new Error('micro boom'); });");
+    harness.eval::<()>("queueMicrotask(() => { throw new Error('micro boom'); }); queueMicrotask(() => { globalThis.__next = 42; });");
     assert_eq!(harness.engine.pump_jobs(), 1);
     let errors = harness.take_errors();
     assert_eq!(errors.len(), 1, "a throwing queueMicrotask must not vanish");
     assert_eq!(errors[0].name, "Error");
     assert_eq!(errors[0].message, "micro boom");
+    assert_eq!(harness.eval::<i32>("__next"), 42);
+    assert_eq!(harness.engine.pump_jobs(), 0);
 
     // Node 的 ERR_INVALID_ARG_TYPE 校验（setImmediate/nextTick 复用同一段）。
     let error = harness.expect_error("queueMicrotask(3);");
