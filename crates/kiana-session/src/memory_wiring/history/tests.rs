@@ -197,6 +197,16 @@ async fn preview_is_single_use_and_rechecks_project_leaf_and_deleted_history() {
             .unwrap()
             .contains("a2")
     );
+    assert!(
+        memory
+            .history_command(destinations, "history history-main u1 release")
+            .is_err()
+    );
+    assert!(
+        memory
+            .history_command(destinations, "history history-main a2 snowboarding")
+            .is_err()
+    );
     let preview = memory
         .history_command(
             destinations,
@@ -268,7 +278,7 @@ async fn preview_is_single_use_and_rechecks_project_leaf_and_deleted_history() {
         .forget(
             "forget-boundary",
             "history cutoff test",
-            crate::memory_wiring::now_millis() + 1_000,
+            crate::memory_wiring::now_millis(),
             WriteSource::User,
         )
         .unwrap();
@@ -310,4 +320,134 @@ fn repository_listing_ignores_forks_and_other_worktrees() {
             .collect::<Vec<_>>(),
         ["history-main"]
     );
+}
+
+#[test]
+fn a_sibling_correction_cannot_be_mixed_in_and_a_removed_source_cannot_be_confirmed() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let sessions = root.join("sessions");
+    fixture(
+        root,
+        &sessions,
+        &[
+            ("first", None, "user", "项目月报最初定在周一。"),
+            ("left", Some("first"), "user", "更正，项目月报推迟到周二。"),
+            ("right", Some("first"), "user", "更正，项目月报推迟到周六。"),
+        ],
+    );
+    let memory = new_memory(root, &sessions);
+    let query = "history history-main left 月报推迟";
+    let preview = memory.history_command("target", query).unwrap();
+    assert!(preview.contains("周二") && !preview.contains("周六"));
+    let code = preview.rsplit_once("history-use ").unwrap().1;
+    fs::remove_file(sessions.join("history-main.jsonl")).unwrap();
+    assert!(
+        memory
+            .history_command("target", &format!("history-use {code}"))
+            .is_err()
+    );
+    assert!(memory.take_history("target", true).unwrap().is_none());
+}
+
+/// Export only built-in synthetic examples to the optional local evaluator.
+#[test]
+fn history_replay_pairs() {
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a [usize]);
+    let cases: &[Case<'_>] = &[
+        (
+            "corrected",
+            "When is the final Atlas release?",
+            &[
+                "Atlas release is Friday.",
+                "Coffee break.",
+                "A visitor is here.",
+                "Keep the office tidy.",
+                "Correction: Atlas release is Monday.",
+            ],
+            &[4],
+        ),
+        (
+            "shared_code",
+            "When is the final Atlas release?",
+            &["Atlas release is Tuesday."],
+            &[0],
+        ),
+        (
+            "rationale",
+            "Why was the Atlas release postponed?",
+            &[
+                "Atlas marketing meeting.",
+                "Coffee break.",
+                "Read the menu.",
+                "The database outage blocked testing.",
+                "Migration failed because of the outage.",
+                "Atlas release postponed.",
+            ],
+            &[3, 4, 5],
+        ),
+        (
+            "chat",
+            "When is the final Atlas release?",
+            &[
+                "Coffee break.",
+                "Lunch is ready.",
+                "Decision: Atlas release is Monday.",
+                "Buy more tea.",
+                "Take a walk.",
+            ],
+            &[2],
+        ),
+        (
+            "unrelated",
+            "Which train reaches Milan?",
+            &["Coffee break.", "The release is Tuesday."],
+            &[],
+        ),
+    ];
+    for (name, question, words, required) in cases {
+        let rows: Vec<_> = words
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Turn {
+                id: format!("u{i}"),
+                at: "2026-01-01T00:00:00Z".into(),
+                text: text.to_string(),
+            })
+            .collect();
+        for dynamic in [false, true] {
+            let started = std::time::Instant::now();
+            let range = if dynamic {
+                search::span(&rows, question, search::BUDGET)
+            } else {
+                search::fixed(&rows, question, search::BUDGET)
+            }
+            .unwrap_or(0..0);
+            let micros = started.elapsed().as_micros() as u64;
+            let complete = required.iter().all(|i| range.contains(i));
+            if dynamic {
+                assert!(complete, "{name} {range:?}");
+            }
+            if required.is_empty() {
+                assert!(range.is_empty());
+            }
+            let irrelevant: usize = range
+                .clone()
+                .filter(|i| !required.contains(i))
+                .map(|i| rows[i].tokens())
+                .sum();
+            let evidence = rows[range.clone()]
+                .iter()
+                .map(Turn::render)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tokens: usize = rows[range].iter().map(Turn::tokens).sum();
+            assert!(tokens <= search::BUDGET);
+            if std::env::var_os("KIANA_TEST_HISTORY_REPLAY").is_some() {
+                let row = json!({"case":name, "question":question, "evidence":evidence, "complete":complete,
+                    "dynamic":dynamic, "irrelevant":irrelevant, "estimated": tokens, "search_us":micros});
+                println!("KIANA_TEST_HISTORY {}", kiana_json::stringify_native(&row));
+            }
+        }
+    }
 }

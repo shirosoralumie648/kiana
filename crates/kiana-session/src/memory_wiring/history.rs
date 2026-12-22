@@ -127,6 +127,10 @@ fn ancestry<'a>(rows: &'a [FileEntry], branch: &str) -> Result<Vec<&'a SessionEn
         .filter_map(FileEntry::as_entry)
         .map(|e| (e.id(), e))
         .collect();
+    // Arbitrary interior nodes can hide a later correction on the selected branch.
+    if map.values().any(|entry| entry.parent_id() == Some(branch)) {
+        return Err(UNAVAILABLE.into());
+    }
     let mut cursor = Some(branch);
     let mut result = Vec::new();
     while let Some(id) = cursor {
@@ -231,17 +235,22 @@ impl SessionMemory {
                 Ok("已清除历史预览。".into())
             }
             Some("history-use") => {
-                let mut history = lock(&self.history);
-                let approved = history
-                    .as_mut()
+                let code = words.next().ok_or("请输入预览码。")?;
+                let mut approved = lock(&self.history)
+                    .take()
                     .filter(|p| {
                         p.destination == destination
                             && p.expires > now_millis()
-                            && words.next() == Some(p.ticket.as_str())
+                            && code == p.ticket
                             && words.next().is_none()
                     })
                     .ok_or("预览码无效或过期。")?;
+                // Never keep the pending-state lock while checking the source on disk.
+                if self.selected(&approved)?.1 != approved.ticket {
+                    return Err("历史来源已经改变，请重新预览。".into());
+                }
                 approved.confirmed = true;
+                *lock(&self.history) = Some(approved);
                 Ok("仅下一条消息会带入所选历史。用 /memory history-cancel 取消。".into())
             }
             Some("history") => {
@@ -299,6 +308,16 @@ impl SessionMemory {
             }
             _ => Err("使用 /memory history 查看当前项目的会话。".into()),
         }
+    }
+
+    pub(crate) fn discard_history(&self) {
+        *lock(&self.history) = None;
+    }
+
+    pub(crate) fn has_confirmed_history(&self) -> bool {
+        lock(&self.history)
+            .as_ref()
+            .is_some_and(|request| request.confirmed)
     }
 
     pub(crate) fn take_history(

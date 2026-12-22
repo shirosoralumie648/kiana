@@ -420,16 +420,25 @@ impl Core {
         memory: &Arc<SessionMemory>,
         query: Option<&str>,
     ) -> Result<Option<String>, AgentSessionError> {
-        let recalled = if let Some(query) = query {
-            memory.recall(query).await
-        } else {
-            None
+        let Some(query) = query else {
+            // Replays, custom notifications and PM transitions cannot receive an
+            // excerpt the user approved for an ordinary interactive message.
+            memory.discard_history();
+            return Ok(None);
         };
+        let recalled = memory.recall(query).await;
+        if !memory.has_confirmed_history() {
+            memory.discard_history();
+            return Ok(recalled);
+        }
         let destination = self.history_destination();
         let trusted = !self.is_pm() && self.settings_manager.is_project_trusted();
-        let history = memory
-            .take_history(&destination, trusted)
-            .map_err(AgentSessionError::Other)?;
+        let memory = Arc::clone(memory);
+        let history =
+            tokio::task::spawn_blocking(move || memory.take_history(&destination, trusted))
+                .await
+                .map_err(|_| AgentSessionError::Other("历史材料核对未完成。".into()))?
+                .map_err(AgentSessionError::Other)?;
         Ok(match (recalled, history) {
             (Some(regular), Some(archive)) => Some(format!("{regular}\n{archive}")),
             (left, right) => left.or(right),

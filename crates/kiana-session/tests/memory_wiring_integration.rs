@@ -681,3 +681,96 @@ async fn memory_overlay_survives_tool_turns_without_duplication() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn confirmed_history_reaches_exactly_one_request_without_becoming_a_user_entry() {
+    run(async {
+        let workspace = tempfile::tempdir().unwrap();
+        let paths = ScopePaths::project_at(workspace.path());
+        let sessions = workspace.path().join("history-sources");
+        fs::create_dir_all(&sessions).unwrap();
+        let cwd = workspace.path().to_str().unwrap();
+        let mut archive = SessionManager::create(cwd, sessions.to_str(), None).unwrap();
+        archive
+            .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text(
+                    "Atlas release moved to Monday due to fixture-outage.".into(),
+                ),
+                timestamp: 1,
+            })))
+            .unwrap();
+        archive
+            .append_message(AgentMessage::Standard(Message::Assistant(
+                faux_assistant_message("Noted.", Default::default()),
+            )))
+            .unwrap();
+        let query = format!(
+            "history {} {} Atlas release",
+            archive.get_session_id(),
+            archive.get_leaf_id().unwrap()
+        );
+        drop(archive);
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(workspace),
+            settings: Some(bypass_settings()),
+            memory: Some(MemoryWiringOptions {
+                session_dir: Some(sessions),
+                ..project_memory_options(&paths)
+            }),
+            ..Default::default()
+        })
+        .await;
+        harness.session.settings_manager().set_project_trusted(true);
+        let captures = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let copy = captures.clone();
+        harness
+            .agent
+            .set_transform_context(Some(std::sync::Arc::new(move |messages, _signal| {
+                let copy = copy.clone();
+                Box::pin(async move {
+                    let hits = messages
+                        .iter()
+                        .filter(|m| get_message_text(m).contains("fixture-outage"))
+                        .count();
+                    copy.lock().unwrap().push(hits);
+                    messages
+                })
+            })));
+        let preview = harness
+            .session
+            .memory_history_command(&query)
+            .await
+            .unwrap();
+        assert!(captures.lock().unwrap().is_empty());
+        let code = preview.rsplit_once("history-use ").unwrap().1;
+        harness
+            .session
+            .memory_history_command(&format!("history-use {code}"))
+            .await
+            .unwrap();
+        harness.set_responses(vec![
+            faux_text_response("noted"),
+            faux_text_response("done"),
+        ]);
+        for prompt in ["Recall the decision.", "Start a different topic."] {
+            harness
+                .session
+                .prompt(prompt.into(), PromptOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(*captures.lock().unwrap(), [1, 0]);
+        assert!(
+            harness
+                .session
+                .session_manager()
+                .get_entries()
+                .iter()
+                .filter_map(|e| e.message())
+                .all(|m| !get_message_text(m).contains("fixture-outage"))
+        );
+        harness.cleanup();
+    })
+    .await;
+}
