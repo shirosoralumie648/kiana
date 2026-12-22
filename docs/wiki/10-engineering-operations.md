@@ -28,6 +28,44 @@
 
 ## 开发工作流
 
+### 分支
+
+| 分支 | 用途 | 怎么更新 | 检查 |
+| --- | --- | --- | --- |
+| `master` | 正式版，默认分支。访客看到的首页、issue 模板和定时任务都用它 | 只前进到 `dev` 上检查全绿的提交，不强推 | 用 `dev` 上同一个提交的结果 |
+| `release/v版本号` | 准备发布一个版本 | 从 `master` 拉出，只修问题，见[发布步骤](13-release-and-compatibility.md) | 每次推送 |
+| `dev` | 开发主线，2026-12-22 前叫 `integration-hardening` | 小修复直接推，其他走 PR | 每次推送 |
+| `feat/…`、`fix/…`、`docs/…` | 一个任务一个分支 | 从 `dev` 拉出，提 PR 合回 `dev`，合完删掉 | 只在 PR 里跑，新推送取消旧的 |
+
+更新 `master`：
+
+```bash
+git fetch origin
+git push origin origin/dev:refs/heads/master
+```
+
+推送钩子会核对这个提交在 `dev` 上，而且 `gate-check`、`cloud` 和 `Kiana IDE` 都是绿的。有任务因为排不到机器被取消时也不算绿，先重跑那个任务。`master` 上的目录数据有变化时，会触发模型目录发布。
+
+### 规则、自查和复盘
+
+[AGENTS.md](../../AGENTS.md) 是唯一的开发规则入口，`CLAUDE.md` 只引用它。下面这些脚本只用 Python 标准库，不改源代码。
+
+| 什么时候 | 命令 | 作用 |
+| --- | --- | --- |
+| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
+| 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
+| 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
+| 推送前 | `python3 scripts/precheck.py` | 按 `scripts/precheck.json` 挑检查。`--fast` 只跑不用编译的 |
+| 提 issue | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE) | 缺陷报告、功能建议、开发任务三种。GitHub 只用默认分支上的模板 |
+| 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
+| 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
+
+推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；改动需要的检查必须在同样的文件内容上跑过。读不到 CI 状态时会提醒，但不拦。
+
+`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
+
+钩子只管本机，`--no-verify` 能绕过。要在服务器端强制，需要仓库管理员在 GitHub 上给共享分支加保护规则。
+
 ### 工作区与工具链
 
 根 `Cargo.toml` 定义 edition 2024 的 29 crate workspace，并排除独立 VS Code 扩展目录 `desktop/`。Workspace 声明 `rust-version = "1.97"`。`rust-toolchain.toml` 选择 stable，并要求 `rustfmt`、`clippy` 和 `rust-analyzer`。

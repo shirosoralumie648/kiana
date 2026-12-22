@@ -1,0 +1,6 @@
+#!/bin/sh
+# 推送前自查。安装：python3 scripts/precheck.py --install-hooks
+root=$(git rev-parse --show-toplevel) || exit 1
+[ -f "$root/scripts/precheck.py" ] || exit 0
+python=$(command -v python3 || command -v python) || { echo "没有找到 Python，推送前自查没有跑" >&2; exit 0; }
+exec "$python" -B "$root/scripts/precheck.py" --hook "$1"

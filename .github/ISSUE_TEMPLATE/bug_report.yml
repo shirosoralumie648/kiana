@@ -1,78 +1,96 @@
 name: 缺陷报告
-description: 报告可复现的 Kiana 缺陷，提供运行环境和脱敏诊断信息。
-title: "[Bug] "
+description: 有东西坏了，或者和文档说的不一样。
+labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        此表单会创建公开 Issue。疑似安全漏洞请按 [SECURITY.md](https://github.com/shirosoralumie648/kiana/security/policy) 私下报告。
-        请勿粘贴或上传 API Key、Token、代理凭据、私有路径或其他敏感数据。请先检查并脱敏正文、日志和附件。
+        这里写的内容所有人都能看到。疑似安全漏洞请按 [SECURITY.md](https://github.com/shirosoralumie648/kiana/security/policy) 私下报告。
+        请先去掉 API Key、Token、代理账号、私有路径和其他敏感内容，日志和附件里的也要去掉。
 
-  - type: input
-    id: kiana-version
+  - type: dropdown
+    id: entry
     attributes:
-      label: Kiana 版本
-      description: 填写 `kiana --version` 的输出或 Desktop 版本号。源码构建请附提交 SHA。
-    validations:
-      required: true
-
-  - type: input
-    id: operating-system
-    attributes:
-      label: 操作系统、版本和架构
-      placeholder: Ubuntu 24.04 x86_64
-    validations:
-      required: true
-
-  - type: input
-    id: terminal-environment
-    attributes:
-      label: 终端环境
-      description: 填写终端、Shell 和相关的 tmux 或 SSH 环境。未使用终端请填“不适用”。
-      placeholder: Windows Terminal 1.23 / PowerShell 7
-    validations:
-      required: true
-
-  - type: input
-    id: desktop-environment
-    attributes:
-      label: 桌面环境
-      description: 填写桌面环境或显示协议，以及运行 Kiana Desktop 时的安装方式。无桌面环境请填“不适用”。
-      placeholder: GNOME 46 / Wayland / AppImage
+      label: 在哪里遇到的
+      multiple: true
+      options:
+        - 终端里的 Agent
+        - 终端里的 Work
+        - 命令行 -p、JSON 或 RPC
+        - SDK
+        - Kiana IDE
+        - VS Code 扩展
+        - Kiana Desktop
+        - 网页或手机
+        - 账号、用量或计费
+        - 安装或更新
+        - 文档
     validations:
       required: true
 
   - type: textarea
     id: reproduction-steps
     attributes:
-      label: 复现步骤
-      description: 请按顺序说明如何复现，并用可公开的最小示例替代真实密钥和私有数据。
+      label: 怎么重现
+      description: 从打开 Kiana 开始，一步一步写。能给一个可以公开的小例子最好。
+      placeholder: |
+        1. 在一个空目录里运行 `kiana`
+        2. 输入……
+        3. 看到……
     validations:
       required: true
 
   - type: textarea
     id: expected-and-actual
     attributes:
-      label: 预期和实际结果
-      description: 说明应发生什么、实际发生了什么，并附脱敏后的错误码或关键错误信息。
+      label: 本来应该怎样，实际怎样
+      description: 贴上错误码或关键的报错原文。界面问题请附截图。
     validations:
       required: true
 
-  - type: dropdown
-    id: diagnostic-bundle-status
+  - type: input
+    id: kiana-version
     attributes:
-      label: 是否附带脱敏诊断包
-      description: 若当前版本支持，请运行 `kiana doctor --bundle kiana-diagnostics.zip`。确认压缩包可公开后再上传。
-      options:
-        - 已附带脱敏诊断包
-        - 当前版本不支持 `--bundle`
-        - 未能生成诊断包
-        - 诊断包包含无法公开的信息
+      label: Kiana 版本
+      description: "`kiana --version` 的输出，或 IDE、Desktop 里显示的版本。自己从源码构建的请写提交号。只用网页或只是文档问题，写“不适用”。"
     validations:
       required: true
+
+  - type: input
+    id: operating-system
+    attributes:
+      label: 操作系统和架构
+      placeholder: Ubuntu 24.04 x86_64
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 终端、桌面或浏览器
+      description: 界面显示、快捷键和复制粘贴的问题请填写。用了 tmux 或 SSH 也写上。
+      placeholder: Windows Terminal 1.23、PowerShell 7
+
+  - type: input
+    id: last-good-version
+    attributes:
+      label: 上次正常的版本
+      description: 如果是升级后才坏的，写上以前没问题的版本。
 
   - type: textarea
-    id: diagnostic-notes
+    id: diagnostics
     attributes:
-      label: 补充诊断信息 / 脱敏诊断包附件
-      description: 若附带经检查脱敏的 `.zip` 诊断包，可直接拖放上传到此文本框中；否则请说明原因，并可附经脱敏的 `kiana doctor --json --offline` 摘要。
+      label: 诊断信息
+      description: |
+        可以运行 `kiana doctor --bundle kiana-diagnostics.zip` 生成去掉了密钥的诊断包，自己看过没问题再拖进来。
+        先用 `kiana doctor --bundle-preview` 能看到包里会有什么。不方便给压缩包时，贴 `kiana doctor --json --offline` 里有关的几行。
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 搜过已有的 Issue，没有找到同样的问题
+          required: true
+        - label: 正文、日志、截图和附件里没有密钥和私人信息
+          required: true

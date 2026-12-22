@@ -1,0 +1,52 @@
+name: 开发任务
+description: 给维护者和 Agent 用。写清楚现状、要改什么、怎样算做完，别人能直接接手。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        一条只写一件事。太大就开一条总的，再拆成几条小的。
+        Agent 用接口提 Issue 时不会显示这张表，也按下面几段写。
+
+  - type: textarea
+    id: background
+    attributes:
+      label: 背景
+      description: 谁会遇到，为什么现在要做。属于哪条总 Issue 也写在这里。
+    validations:
+      required: true
+
+  - type: textarea
+    id: current-state
+    attributes:
+      label: 现状（实测）
+      description: 只写核对过的事实，带上提交号、`文件:行号` 或跑过的命令。没核对的写明是猜的。
+    validations:
+      required: true
+
+  - type: textarea
+    id: changes
+    attributes:
+      label: 要改什么
+      description: 写结果，不用规定每一步怎么写代码。和已经定下的决定冲突时，先问用户。
+      placeholder: |
+        1.
+        2.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 从用户入口能看到、能重复检查的结果。“代码写好了”不算。
+      placeholder: |
+        - [ ] 在……里做……，能看到……
+        - [ ] 撤掉这次改动后，……测试会失败
+    validations:
+      required: true
+
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: 不在本次范围
+      description: 容易被顺手做掉、但这次不做的事。

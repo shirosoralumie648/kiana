@@ -1,0 +1,18 @@
+# 长期决定
+
+用户已经定下、会影响很多改动的事。改动和它冲突时，先问用户，不自己改。
+
+这里只写结论，最多 40 行。理由和细节在出处里。决定了不等于做完了，进度看对应的 issue。
+
+| 编号 | 决定 | 日期 | 出处 | 影响的文件 | 什么时候可以重新谈 |
+| --- | --- | --- | --- | --- | --- |
+| D01 | Agent 和 Work 是两个独立入口，只共用底层 | 2026-12-18 | [产品模式](../02-product-modes.md) | `crates/kiana-coding-agent/src/agent_tui/**` `crates/kiana-coding-agent/src/app/**` | 用户提出 |
+| D02 | Work 里用户只和一个管家聊天，查资料、派活、跟进都由它做 | 2026-12-22 | #278 | `crates/kiana-coding-agent/src/app/**` `crates/kiana-session/src/**` | 用户提出 |
+| D03 | 管家自己保持一份短上下文，丢掉的随时查得回 | 2026-12-22 | #279 | `crates/kiana-session/src/**` `crates/kiana-session-core/src/**` | 有数据说明短上下文做得更差 |
+| D04 | 用户能从正常入口用到，才算做完 | 2026-12-22 | #286 | `crates/**` `cloud/**` `ide/**` | 用户提出 |
+| D05 | 用户能直接看到 Agent 每一步实际做了什么，不只听它自己说 | 2026-12-22 | #236、#242 | `crates/kiana-coding-agent/src/**` `ide/**` `cloud/web/**` | 用户提出 |
+| D06 | 云端按 token 用量计费，不按次数 | 2026-12-22 | #174、#180 | `cloud/**` | 用户提出 |
+| D07 | IDE 在 VS Code 的基础上做，操作习惯学 JetBrains | 2026-12-22 | #223 | `ide/**` | VS Code 上游不能满足必需功能 |
+| D08 | 分支分四类：`master` 正式版，`release/v…` 发布，`dev` 开发主线，任务分支合完就删 | 2026-12-22 | [分支](../10-engineering-operations.md#分支) | `.github/workflows/**` `scripts/devloop.py` | 用户提出 |
+
+新决定只在用户明确说了以后才加。Agent 自己的判断写在 issue 或 [ADR](README.md) 里，不写在这里。

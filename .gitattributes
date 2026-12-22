@@ -8,6 +8,7 @@ schemas/** text=auto eol=lf
 crates/kiana-ai/data/*.json text eol=lf
 crates/kiana-ai/data/.manifest.json text eol=lf
 *.sh text eol=lf
+.githooks/* text eol=lf
 *.snap text eol=lf
 *.ipynb text eol=lf
 

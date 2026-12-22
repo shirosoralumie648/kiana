@@ -20,10 +20,43 @@ const COMMITTED_SCHEMA: &str = include_str!(concat!(
     "/../../schemas/settings.schema.json"
 ));
 
+/// Dotted names of the settings that differ, so a failure says what to look at.
+fn changed_settings(saved: &Value, current: &Value, prefix: &str) -> Vec<String> {
+    let keys: BTreeSet<_> = [saved, current]
+        .into_iter()
+        .filter_map(|schema| schema["properties"].as_object())
+        .flat_map(|properties| properties.keys())
+        .collect();
+    let mut changed = Vec::new();
+    for key in keys {
+        let (old, new) = (&saved["properties"][key], &current["properties"][key]);
+        if old != new {
+            let name = format!("{prefix}{key}");
+            let nested = changed_settings(old, new, &format!("{name}."));
+            changed.extend(if nested.is_empty() {
+                vec![name]
+            } else {
+                nested
+            });
+        }
+    }
+    changed
+}
+
 #[test]
 fn committed_schema_equals_generated() {
     let generated = settings_schema_json();
-    assert_eq!(COMMITTED_SCHEMA.as_bytes(), generated.as_bytes());
+    assert!(
+        COMMITTED_SCHEMA == generated,
+        "settings schema changed for {:?}. Refresh both copies:\n\
+         cargo run --locked -p kiana-config --bin kiana-settings-schema -- --out schemas/settings.schema.json\n\
+         cp schemas/settings.schema.json crates/kiana-coding-agent/tests/golden/config_schema.json",
+        changed_settings(
+            &parse(COMMITTED_SCHEMA).expect("valid committed JSON"),
+            &parse(&generated).expect("valid generated JSON"),
+            ""
+        )
+    );
     assert_eq!(settings_schema_json(), generated);
     assert!(generated.ends_with("}\n"));
     assert!(!generated.ends_with("\n\n"));

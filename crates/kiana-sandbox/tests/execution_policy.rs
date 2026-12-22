@@ -326,12 +326,9 @@ async fn relay_killed_after_start_is_unconfirmed_and_the_command_is_not_retried(
     let pid = relayed.pid().expect("relay pid");
 
     // 等命令真的执行一次，再 SIGKILL 整个进程组
-    // （模拟超时/取消的进程树清理）。
+    // （模拟超时/取消的进程树清理）。shell 先建空文件再写内容，所以要等到有内容。
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if marker.exists() {
-            break;
-        }
+    while std::fs::read(&marker).unwrap_or_default().is_empty() {
         assert!(Instant::now() < deadline, "the relayed command never ran");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

@@ -373,6 +373,7 @@ _DEPENDENCY_KINDS = ("dependencies", "build-dependencies", "dev-dependencies")
 _FORMAT_JS_NUMBER_PATH = "crates/kiana-json/src/js_num.rs"
 
 _TOP_LEVEL_DOCS = (
+    "AGENTS.md",
     "CLAUDE.md",
     "README.md",
     "docs/wiki/reference/ARCHITECTURE.md",
@@ -964,7 +965,7 @@ def _guide_link_errors(root: Path) -> Iterator[str]:
     """Check local Markdown links in user entry points and the Wiki, entirely offline."""
     pages = sorted((root / "docs/wiki").rglob("*.md"))
     pages.extend(root / name for name in (
-        "README.md", "CHANGELOG.md", "CLAUDE.md", "SECURITY.md",
+        "README.md", "CHANGELOG.md", "AGENTS.md", "CLAUDE.md", "SECURITY.md",
         "desktop/README.md", "sdks/python/README.md", "sdks/typescript/README.md",
     ))
     anchors: dict[Path, set[str]] = {}

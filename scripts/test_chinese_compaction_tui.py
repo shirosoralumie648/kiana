@@ -186,8 +186,11 @@ class ChineseCompaction(agent.Terminal):
         self.send("/autocompact", "25600 tokens")
         self.send("/autocompact 50%", "16000 tokens")
         self.send("/autocompact 500k", "28800 tokens")
-        self.send("/settings", "上下文 · 自动压缩")
-        self.key("\x1b[B" * 6 + "\x1b[C", "关闭")
+        self.send("/settings", "模型 · 默认模型")
+        # Move one named row at a time, so a new setting fails here and not later.
+        self.key("\x1b[A", "隐私 · 匿名使用数据")
+        self.key("\x1b[A", "上下文 · 自动压缩")
+        self.key("\x1b[C", "关闭")
         self.key("\x1b", "描述任务")
         self.send("/autocompact", "自动压缩已关闭")
         self.send("/autocompact on", "自动压缩已开启")

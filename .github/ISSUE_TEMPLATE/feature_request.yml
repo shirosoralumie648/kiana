@@ -1,36 +1,59 @@
 name: 功能建议
-description: 描述实际使用场景、当前限制和希望实现的行为。
-title: "[Feature] "
+description: 想要一个新功能，或者现在的功能不好用。
+labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        此表单会创建公开 Issue。疑似安全漏洞请按 [SECURITY.md](https://github.com/shirosoralumie648/kiana/security/policy) 私下报告。
+        这里写的内容所有人都能看到。疑似安全漏洞请按 [SECURITY.md](https://github.com/shirosoralumie648/kiana/security/policy) 私下报告。
+        先说遇到了什么麻烦，再说想要什么。不用想好怎么实现。
+
+  - type: dropdown
+    id: entry
+    attributes:
+      label: 用在哪里
+      multiple: true
+      options:
+        - 终端里的 Agent
+        - 终端里的 Work
+        - 命令行 -p、JSON 或 RPC
+        - SDK
+        - Kiana IDE
+        - VS Code 扩展
+        - Kiana Desktop
+        - 网页或手机
+        - 账号、用量或计费
+        - 安装或更新
+        - 文档
+    validations:
+      required: true
 
   - type: textarea
     id: use-case
     attributes:
-      label: 使用场景
-      description: 谁会使用这项功能，在哪个入口或工作流程中遇到了什么问题？
+      label: 当时想做什么，卡在哪里
+      description: 写一次真实的经历，比“希望支持某某”更有用。
     validations:
       required: true
 
   - type: textarea
     id: desired-behavior
     attributes:
-      label: 期望行为
-      description: 说明用户希望完成的操作、预期结果和验证方式。
+      label: 希望变成什么样
+      description: 做好以后，你会怎么操作，会看到什么。
     validations:
       required: true
 
   - type: textarea
     id: current-workaround
     attributes:
-      label: 目前的做法或其他方案
-      description: 若尝试过其他做法，请说明它们在这个场景中的限制。
+      label: 现在怎么绕过去
+      description: 别的工具做得好的话，写上名字和好在哪里，有截图更好。
 
-  - type: textarea
-    id: supporting-context
+  - type: checkboxes
+    id: checks
     attributes:
-      label: 补充信息
-      description: 可添加相关 Issue、可公开的示例或影响该场景的平台限制。
+      label: 提交前确认
+      options:
+        - label: 搜过已有的 Issue，没有找到同样的建议
+          required: true

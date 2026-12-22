@@ -28,7 +28,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   await site.call(['config','set','pm.location','cloud']);
   site.model.action='write';
   const running=await site.start('--allow-write');
-  const phone=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+  const phone=await browser.newContext({viewport:{width:390,height:844},locale:'zh-CN',isMobile:true,hasTouch:true});
   await phone.grantPermissions(['notifications'],{origin:server.origin});
   // Substitute only the external subscription issuer. Keep the real
   // service worker, Notification API and CDP push delivery in Chromium.
@@ -42,7 +42,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
       return issued;
     };
   },{endpoint:server.endpoint,publicKey:server.publicKey});
-  const p=await phone.newPage(),d=await browser.newPage({viewport:{width:1220,height:795}});
+  const p=await phone.newPage(),d=await browser.newPage({viewport:{width:1220,height:795},locale:'zh-CN'});
   const errors=[],signals=[];
   for(const page of [p,d])page.on('websocket',ws=>{
     if(ws.url().endsWith('/api/pm/watch'))ws.on('framereceived',frame=>signals.push(frame.payload));
@@ -134,7 +134,7 @@ test('mobile permissions reset per request, a fallback sync and account expiry c
   const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
   const browser=await chromium.launch(browserOptions);
   t.after(()=>browser.close());
-  const ctx=await browser.newContext({viewport:{width:320,height:620},isMobile:true,hasTouch:true});
+  const ctx=await browser.newContext({viewport:{width:320,height:620},locale:'zh-CN',isMobile:true,hasTouch:true});
   await ctx.addInitScript(()=>{
     class NoSocket { constructor(){throw Error('offline transport');} }
     window.WebSocket=NoSocket;

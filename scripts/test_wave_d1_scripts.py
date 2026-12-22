@@ -60,7 +60,7 @@ class FixtureTests(unittest.TestCase):
 class WorkspaceCoverageTests(unittest.TestCase):
     def test_current_crate_counts_match_workspace_members(self):
         members = list((ROOT / "crates").glob("*/Cargo.toml"))
-        for document in ("README.md", "CLAUDE.md", "docs/wiki/maintainer/onboarding.md"):
+        for document in ("README.md", "AGENTS.md", "docs/wiki/maintainer/onboarding.md"):
             text = (ROOT / document).read_text(encoding="utf-8")
             # The last START_HERE mention records historical annotation coverage.
             if document == "docs/wiki/maintainer/onboarding.md":

@@ -771,7 +771,19 @@ fn schema_json_is_deterministic_and_complete() {
 
     let golden = include_bytes!("golden/config_schema.json");
     let pretty = workspace.run(&["schema", "--pretty"], 0);
-    assert_eq!(pretty.stdout, golden);
+    let current: Value = serde_json::from_slice(&pretty.stdout).unwrap();
+    let saved: Value = serde_json::from_slice(golden).unwrap();
+    let changed: BTreeSet<_> = [&current, &saved]
+        .into_iter()
+        .flat_map(|schema| schema["properties"].as_object().unwrap().keys())
+        .filter(|key| current["properties"][key.as_str()] != saved["properties"][key.as_str()])
+        .collect();
+    assert!(
+        pretty.stdout == golden,
+        "settings schema changed for {changed:?}. Refresh both copies:\n\
+         cargo run --locked -p kiana-config --bin kiana-settings-schema -- --out schemas/settings.schema.json\n\
+         cp schemas/settings.schema.json crates/kiana-coding-agent/tests/golden/config_schema.json"
+    );
     assert_eq!(pretty.stdout, settings_schema_json().as_bytes());
     assert!(pretty.stderr.is_empty());
 
