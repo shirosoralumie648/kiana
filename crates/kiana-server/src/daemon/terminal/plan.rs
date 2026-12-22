@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::layers::ConfigLayers;
+use kiana_core::project_environment::{NodeEnvironment, ProjectEnvironment};
 use kiana_session::agent_session::sandbox_config::{
     SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs, SandboxResolveSource,
     resolve_sandbox,
@@ -18,6 +19,7 @@ pub(super) struct LaunchPlan {
     launcher: PathBuf,
     args: Vec<String>,
     skip_missing_default_mounts: bool,
+    environment: ProjectEnvironment,
     pub(super) cols: u16,
     pub(super) rows: u16,
 }
@@ -81,10 +83,12 @@ impl LaunchPlan {
         if launcher.starts_with(&root) || !launcher.is_file() {
             return Err("terminal sandbox executable is in an untrusted location");
         }
+        let environment = ProjectEnvironment::resolve(&root, &cwd, true);
         Ok(Self {
             root,
             cwd,
             launcher,
+            environment,
             args: wrapped.args,
             skip_missing_default_mounts: bubblewrap
                 && !sandbox
@@ -120,7 +124,6 @@ impl LaunchPlan {
             "LC_ALL",
             "LC_CTYPE",
             "LOGNAME",
-            "PATH",
             "TZ",
             "USER",
         ] {
@@ -128,7 +131,46 @@ impl LaunchPlan {
                 command.env(key, value);
             }
         }
+        let inherited = std::env::var_os("PATH");
+        if self.environment.python.is_none() && self.environment.node.is_none() {
+            if let Some(path) = inherited {
+                command.env("PATH", path);
+            }
+        } else {
+            let path = self
+                .environment
+                .path(inherited.as_deref())
+                .map_err(io::Error::other)?;
+            command.env("PATH", path);
+        }
+        if let Some(python) = &self.environment.python {
+            command.env("VIRTUAL_ENV", &python.root);
+        }
         Ok(command)
+    }
+
+    pub(super) fn environment_summary(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.environment.python.is_some() {
+            lines.push("Python · .venv".into());
+        }
+        if let Some(NodeEnvironment::Installed { version, .. }) = &self.environment.node {
+            lines.push(format!("Node · {version}"));
+        }
+        let node_warning = self
+            .environment
+            .node
+            .as_ref()
+            .and_then(NodeEnvironment::problem);
+        for warning in self
+            .environment
+            .python_problem
+            .iter()
+            .chain(node_warning.iter())
+        {
+            lines.push(format!("Runtime warning · {warning}"));
+        }
+        lines
     }
 }
 
