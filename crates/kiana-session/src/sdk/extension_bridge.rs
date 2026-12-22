@@ -11,6 +11,7 @@ use kiana_ext_api::events::{
 };
 use kiana_extensions::runner::ExtensionRunner;
 
+mod quota;
 use super::lock;
 use crate::agent_session::SessionThreadBridge;
 
@@ -75,9 +76,19 @@ impl SdkExtensionBridge {
 
     pub(super) fn on_response(&self) -> OnResponseFn {
         let bridge = self.clone();
-        Arc::new(move |response, _model| {
+        Arc::new(move |response, model| {
             if let Some(runner) = bridge.runner() {
+                let notices = quota::labels(&model.provider, &response);
                 let _ = bridge.thread.spawn(move || async move {
+                    if !notices.is_empty() {
+                        let message = format!(
+                            "Kiana 云端额度已用到 {}。可用 /model 切换自有渠道。",
+                            notices.join("、")
+                        );
+                        runner
+                            .get_ui_context()
+                            .notify(&message, Some(kiana_ext_api::ui::NotifyKind::Warning));
+                    }
                     if runner.has_handlers("after_provider_response") {
                         let event =
                             ExtensionEvent::AfterProviderResponse(AfterProviderResponseEvent {

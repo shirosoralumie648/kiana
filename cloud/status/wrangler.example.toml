@@ -1,0 +1,18 @@
+name = "kiana-status"
+main = "worker.mjs"
+compatibility_date = "2026-08-01"
+send_metrics = false
+
+[assets]
+directory = "./web"
+binding = "ASSETS"
+
+[vars]
+SERVICE_ORIGIN = "https://example.invalid"
+
+[[kv_namespaces]]
+binding = "STATUS"
+id = "00000000000000000000000000000000"
+
+[triggers]
+crons = ["*/5 * * * *"]

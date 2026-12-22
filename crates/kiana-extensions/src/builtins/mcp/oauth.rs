@@ -1841,6 +1841,21 @@ pub async fn sign_in_mcp_server(options: McpSignInOptions) -> Result<(), McpSign
             .and_then(|url| url.port())
     });
     let cimd = settings.client_registration == Some(McpClientRegistration::Cimd);
+    let metadata_override = CLIENT_METADATA_BASE_URL_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some();
+    if cimd
+        && !metadata_override
+        && stored.is_none()
+        && kiana_core::cloud_capabilities::discover()
+            .await
+            .is_some_and(|manifest| !manifest.mcp_client_metadata)
+    {
+        return Err(McpSignInError::Failure(OAuthFailure::error(
+            "The configured account service does not publish MCP client metadata. Use explicit client registration or DCR when supported.",
+        )));
+    }
     // CIMD 可能把 redirect_uri 指到服务器专属的 `/callback/<id>`：即使本次用的是共享路径，
     // 回调服务器也要接收这个路径。
     let extra_paths = if cimd {

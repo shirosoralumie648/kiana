@@ -8,10 +8,16 @@
     "doctor": "node scripts/doctor.mjs",
     "db:local": "wrangler d1 migrations apply DB --local",
     "build": "wrangler deploy --dry-run",
+    "console:check": "tsc -p tsconfig.console.json && npm run console:types:check",
+    "console:types": "node scripts/console-types.mjs",
+    "console:types:check": "node scripts/console-types.mjs --check",
     "test": "node --test --test-concurrency=1 test/*.test.mjs"
   },
   "devDependencies": {
+    "axe-core": "4.11.1",
     "playwright": "1.65.2",
+    "pngjs": "7.0.0",
+    "typescript": "5.9.3",
     "wrangler": "4.176.0",
     "ws": "8.23.4"
   }

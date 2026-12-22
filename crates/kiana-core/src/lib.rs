@@ -104,6 +104,7 @@ pub mod artifact_store;
 pub mod changelog;
 pub mod child_process;
 pub mod clipboard;
+pub mod cloud_capabilities;
 pub mod config;
 pub mod diagnostics;
 pub mod doctor;

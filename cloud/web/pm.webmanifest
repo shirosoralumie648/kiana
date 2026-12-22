@@ -3,7 +3,7 @@
   "short_name": "Kiana",
   "id": "/pm",
   "start_url": "/pm",
-  "scope": "/pm",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#fbfaf6",
   "theme_color": "#fbfaf6",
@@ -20,6 +20,22 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
+    },
+    {
+      "src": "/kiana-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Approvals",
+      "url": "/pm#needs"
+    },
+    {
+      "name": "Overview",
+      "url": "/overview"
     }
   ]
 }

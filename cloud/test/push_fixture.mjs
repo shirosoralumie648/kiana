@@ -6,7 +6,7 @@ import {webcrypto} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {startCloud} from './fixture.mjs';
 
-export async function pushFixture(t){
+export async function pushFixture(t, modelSetup){
   const {subtle}=webcrypto;
   const key=await subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
   const publicKey=Buffer.from(await subtle.exportKey('raw',key.publicKey)).toString('base64url');
@@ -39,6 +39,7 @@ export async function pushFixture(t){
   await once(mock,'listening');
   const origin='http://127.0.0.1:'+mock.address().port;
   t.after(()=>{mock.closeAllConnections();mock.close();assert.deepEqual(errors,[]);});
-  const server=await startCloud(t,{LOCAL_PUSH_ORIGIN:origin,PM_VAPID_JWK:secret,PM_VAPID_SUBJECT:subject});
+  const variables={LOCAL_PUSH_ORIGIN:origin,PM_VAPID_JWK:secret,PM_VAPID_SUBJECT:subject};
+  const server=await (modelSetup ? modelSetup(variables) : startCloud(t,variables));
   return {...server,bridge,messages,errors,publicKey,endpoint:origin+'/device-phone'};
 }

@@ -16,8 +16,7 @@ use std::{collections::BTreeMap, path::Path};
 
 const INVALID: &str = "备份服务返回了无效记录，未继续操作。";
 const NETWORK: &str = "连接备份服务失败。重新联网后执行 kiana backup now 将从已保存的分片继续。";
-const KEY: &str =
-    "云端已有另一份备份密钥。请从原设备导出恢复文件，再用 kiana backup key import 导入。";
+const KEY: &str = "云端已有另一份备份密钥。请从原设备导出恢复文件，再用 kiana backup key import 导入。若密钥已丢失，可在网页备份页核对并清空旧备份后重新上传。";
 
 pub(super) struct Remote {
     pub session: DeviceSession,
@@ -29,7 +28,19 @@ async fn send(request: RequestBuilder) -> Result<Response> {
     match response.status().as_u16() {
         200 | 201 => Ok(response),
         401 | 403 => Err("设备登录已失效，请重新登录。".into()),
-        409 => Err("备份进度已变化或已达到容量上限。请检查 backup status 后重试。".into()),
+        409 => {
+            let error = bounded(response, 4096)
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
+            match error.as_ref().and_then(|error| error["error"].as_str()) {
+                Some("backup_capacity_reached") => {
+                    Err("备份容量已满。请在网页备份页删除不再需要的备份，然后重试。".into())
+                }
+                Some("backup_vault_mismatch") => Err(KEY.into()),
+                _ => Err("备份进度已变化或已达到容量上限。请检查 backup status 后重试。".into()),
+            }
+        }
         413 => Err("备份分片超出服务限制。".into()),
         _ => Err(NETWORK.into()),
     }
@@ -105,7 +116,19 @@ impl Remote {
         data: &[u8],
     ) -> Result<usize> {
         let project = keys.name(&format!("project/{}", item.project()));
-        let mut stream = keys.name(&item.identity());
+        let family = keys.name(&item.identity());
+        let mut stream = family.clone();
+        // A revision's stable content commitment lets current clients locate
+        // an identical retained snapshot even after an older stream is removed.
+        let mut revision = keys.prefix(&family);
+        revision.update(data);
+        let revised_stream = keys.name(&format!(
+            "revision-content/{family}/{}",
+            keys::tag(&revision)
+        ));
+        if self.heads.contains_key(&revised_stream) {
+            stream.clone_from(&revised_stream);
+        }
         let (mut index, mut previous, offset, mut prefix) = loop {
             let mut ctx = keys.prefix(&stream);
             let Some(head) = self.heads.get(&stream) else {
@@ -126,7 +149,11 @@ impl Remote {
             }
             // An edit, shortening, or independent change on another machine
             // starts a new stream. The earlier version stays recoverable.
-            stream = keys.name(&format!("revision/{stream}/{}", head.tag));
+            if stream == revised_stream {
+                // Existing coverage at a content-derived ID must match its content.
+                return Err(INVALID.into());
+            }
+            stream.clone_from(&revised_stream);
         };
         let chunks = data[offset..].chunks(MAX_CHUNK);
         let count = chunks.len();
@@ -150,6 +177,7 @@ impl Remote {
                 .session
                 .request(Method::PUT, &part.path())?
                 .header("content-type", "application/octet-stream")
+                .header("x-kiana-backup-family", &family)
                 .body(bytes);
             for (header, value) in HEADERS.into_iter().zip(part.values()) {
                 request = request.header(header, value);

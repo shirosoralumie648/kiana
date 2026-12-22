@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {test} from 'node:test';
+import {createRequire} from 'node:module';
+import {PNG} from 'pngjs';
+import {loginHref} from '../web/console-api.js';
+
+const require = createRequire(import.meta.url);
+const axeBundle = await readFile(require.resolve('axe-core/axe.min.js'));
+const baselineRoot = new URL('./console-visual/',import.meta.url);
+
+async function screenshot(page, name, engine) {
+  const target = process.env.KIANA_CONSOLE_SCREENSHOTS;
+  const snapshot = await page.screenshot({animations:'disabled', caret:'hide'});
+  if (target) await writeFile(target + '/' + name,snapshot);
+  if (engine !== 'chromium') return;
+  const baselinePath = new URL(name,baselineRoot);
+  if (process.env.KIANA_UPDATE_CONSOLE_VISUAL === '1') {
+    await mkdir(baselineRoot,{recursive:true});
+    await writeFile(baselinePath,snapshot);
+    return;
+  }
+  const baseline = PNG.sync.read(await readFile(baselinePath));
+  const actual = PNG.sync.read(snapshot);
+  assert.equal(actual.width,baseline.width);
+  assert.equal(actual.height,baseline.height);
+  let mismatches = 0;
+  for (let i = 0; i < actual.data.length; i += 4) {
+    if (Math.max(...[0,1,2].map(offset => Math.abs(actual.data[i + offset] - baseline.data[i + offset]))) > 40) {
+      mismatches++;
+    }
+  }
+  assert.ok(mismatches / (actual.width * actual.height) < .05,
+    name + ' has ' + mismatches + ' visibly changed pixels');
+}
+
+async function audit(page) {
+  await page.addScriptTag({url:'/__axe-test.js'});
+  const violations = await page.evaluate(async () => (await axe.run({
+    runOnly:{type:'tag', values:['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}
+  })).violations.filter(row => ['critical','serious'].includes(row.impact)));
+  assert.deepEqual(violations.map(row => ({id:row.id, targets:row.nodes.map(node => node.target)})),[]);
+}
+
+test('login keeps a bookmarked view and preserves a pairing code', () => {
+  const usage = new URL('https://local.invalid/usage?period=7d#chart');
+  assert.equal(new URL(loginHref(usage), usage).searchParams.get('return'), '/usage?period=7d#chart');
+  const pair = new URL('https://local.invalid/pair?user_code=KIAN-000001');
+  assert.equal(new URL(loginHref(pair), pair).searchParams.get('user_code'), 'KIAN-000001');
+});
+
+test('console budget and static CSP are bounded', async () => {
+  const files = ['console-api.js','console-components.js','console.css','console-shell.js',
+    'console-theme.js','overview.js','overview.html','settings.html','console-settings.js'];
+  const content = await Promise.all(files.map(name => readFile(new URL('../web/' + name, import.meta.url))));
+  assert.ok(content.reduce((sum, value) => sum + value.length, 0) <= 45000);
+  const headers = await readFile(new URL('../web/_headers', import.meta.url),'utf8');
+  assert.match(headers, /default-src 'self'; script-src 'self'; style-src 'self'/u);
+  for (const file of content) assert.doesNotMatch(file.toString(), /https?:\/\//u);
+});
+
+test('console browser shell, overview, preferences and expiry', {
+  skip: !process.env.KIANA_CONSOLE_BROWSER, timeout: 30000
+}, async t => {
+  const pw = await import('playwright');
+  let loggedIn = true;
+  let preferenceWrites = 0;
+  let publicRequests = 0;
+  const data = new Map([
+    ['/api/auth/status',{accountId:'synthetic',deviceId:null,expiresAt:4102444800000}],
+    ['/api/devices',{devices:[{online:true,ceiling:{projects:['gallery'],capabilities:['filesystem']}},{online:false,ceiling:{projects:[],capabilities:[]}}]}],
+    ['/api/pm',{tickets:[{attention:true,approvals:[]},{approvals:[]}]}],
+    ['/api/usage',{limit:100,today:{requests:3}}],
+    ['/api/backups',{items:[]}],
+    ['/api/account/preferences',{theme:null,language:null,setupHidden:0}],
+    ['/api/requests',{rows:[],nextCursor:null}]
+  ]);
+  const server = createServer(async (req,res) => {
+    const path = new URL(req.url,'http://127.0.0.1').pathname;
+    res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'");
+    if (path === '/__axe-test.js') {
+      res.writeHead(200,{'Content-Type':'text/javascript'}).end(axeBundle);
+      return;
+    }
+    if (path.startsWith('/api/')) {
+      publicRequests++;
+      if (path === '/api/account/preferences' && req.method === 'PUT') preferenceWrites++;
+      res.writeHead(loggedIn ? 200 : 401,{'Content-Type':'application/json'});
+      res.end(JSON.stringify(data.get(path) ?? {}));
+      return;
+    }
+    const name = path.includes('.') ? path : path + '.html';
+    try {
+      const asset = await readFile(new URL('../web' + name, import.meta.url));
+      res.setHeader('Content-Type', name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html');
+      res.end(asset);
+    } catch { res.writeHead(404).end(); }
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const engine = process.env.KIANA_CONSOLE_BROWSER;
+  const browser = await pw[engine].launch({executablePath:process.env.KIANA_CHROME, headless:true});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:360,height:780},locale:'en-US'});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(base + '/welcome');
+  await page.getByRole('heading',{name:'Kiana'}).waitFor();
+  assert.equal(publicRequests,0);
+  assert.match(await page.locator('#platform').inputValue(),/linux|macos|windows|unsupported/u);
+  await page.goto(base + '/overview');
+  await page.getByText('3 / 100',{exact:true}).waitFor();
+  await page.getByRole('link',{name:'Approvals · 1'}).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),360);
+  await audit(page);
+  await screenshot(page,'overview-mobile-light.png',engine);
+  const launcher = page.getByRole('button',{name:'Jump to page'});
+  await launcher.focus();
+  await page.keyboard.press('Control+k');
+  const palette = page.getByRole('dialog',{name:'Jump to page'});
+  await palette.waitFor();
+  await palette.getByRole('searchbox').fill('settings');
+  assert.equal(await palette.getByRole('link').count(),1);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Jump to page');
+  for (const width of [320,390,768,1024,1440,2560]) {
+    await page.setViewportSize({width,height:780});
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),width);
+  }
+  await page.setViewportSize({width:360,height:780});
+  await page.getByText('More',{exact:true}).click();
+  await page.locator('.console-side').getByRole('link',{name:'Settings'}).click();
+  await audit(page);
+  await page.getByLabel('Theme').focus();
+  await page.keyboard.press('End');
+  await page.keyboard.press('Enter');
+  await page.getByLabel('Theme').selectOption('dark');
+  await page.getByLabel('Language').selectOption('zh-CN');
+  await page.goto(base + '/overview');
+  await page.getByRole('heading',{name:'总览',exact:true}).waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+  await page.setViewportSize({width:1440,height:900});
+  await audit(page);
+  await screenshot(page,'overview-desktop-dark.png',engine);
+  loggedIn = false;
+  assert.ok(preferenceWrites >= 1);
+  loggedIn = true;
+  await page.goto(base + '/setup');
+  await page.getByText('已完成 · 配对设备',{exact:true}).waitFor();
+  await page.getByText('已完成 · 启动只读执行者',{exact:true}).waitFor();
+  await page.waitForFunction(async () => !!(await navigator.serviceWorker.getRegistration('/overview'))?.active);
+  const cacheNames = await page.evaluate(async () => {
+    const cache = await caches.open('console-offline-v1');
+    return (await cache.keys()).map(req => new URL(req.url).pathname);
+  });
+  assert.deepEqual(cacheNames,['/offline.html']);
+  await page.context().setOffline(true);
+  await page.goto(base + '/overview');
+  await page.getByText('You’re offline.', {exact:false}).waitFor();
+  await page.context().setOffline(false);
+  loggedIn = false;
+  await page.goto(base + '/overview?period=7d#retain');
+  const login = page.getByRole('link',{name:'登录 Kiana'});
+  await login.waitFor();
+  assert.equal(new URL(await login.getAttribute('href'),base).searchParams.get('return'),'/overview?period=7d#retain');
+  assert.deepEqual(errors,[]);
+});

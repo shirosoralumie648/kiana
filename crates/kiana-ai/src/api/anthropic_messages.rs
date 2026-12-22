@@ -1976,9 +1976,10 @@ impl ProviderStreams for AnthropicMessagesApi {
 async fn run_stream(
     model: &Model,
     normalized_context: &TranscriptContext,
-    options: AnthropicOptions,
+    mut options: AnthropicOptions,
     stream: AssistantMessageEventStream,
 ) {
+    let hosted_failure = super::hosted_request_id::HostedFailure::bind(model, &mut options.base);
     let mut output = AssistantMessage {
         role: AssistantRole::Assistant,
         content: Vec::new(),
@@ -2017,7 +2018,7 @@ async fn run_stream(
             } else {
                 StopReason::Error
             };
-            output.error_message = Some(error.message);
+            output.error_message = Some(hosted_failure.message(error.message, aborted));
             let reason = if aborted {
                 ErrorReason::Aborted
             } else {

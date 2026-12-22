@@ -8,12 +8,13 @@ use kiana_pm_core::{self as core, Desk, Device, Outbound, Store};
 use kiana_protocol::mesh_sync::relay::MeshTaskStatus;
 
 pub(super) const PM: &str = "personal-pm";
-const KEY: &str = "personal-pm/v1";
 
 #[derive(Serialize, Deserialize)]
 struct Submission {
     action: core::Request,
     proposal: Option<core::Proposal>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
 
 pub(crate) async fn public(
@@ -24,10 +25,46 @@ pub(crate) async fn public(
     origin: &str,
 ) -> Api {
     let path = req.path();
+    if path == "/api/pm/plan/stop"
+        || path.starts_with("/api/pm/history")
+        || path.starts_with("/api/pm/tickets/")
+    {
+        crate::service::console_data::authorize(req, user, origin)?;
+    }
+    let mut quota_notice = None;
     let response = match (req.method(), path.as_str()) {
+        (Method::Get, "/api/pm/history" | "/api/pm/history/export") => {
+            let url = req.url()?;
+            let path = &url[url::Position::BeforePath..];
+            internal(env, user, &path[4..], None).await
+        }
+        (Method::Post, "/api/pm/tickets/cancel-queued") => {
+            let request = body::<serde_json::Value>(req, 4096).await?;
+            internal(
+                env,
+                user,
+                "/pm/tickets/cancel-queued",
+                Some(stringify_native(&request)),
+            )
+            .await
+        }
+        (Method::Get, path) if path.starts_with("/api/pm/tickets/") => {
+            internal(env, user, &path[4..], None).await
+        }
+        (Method::Post, "/api/pm/plan/stop" | "/api/pm/history/clear") => {
+            let value = body::<serde_json::Value>(req, 1024).await?;
+            internal(env, user, &path[4..], Some(stringify_native(&value))).await
+        }
         (Method::Get, "/api/pm") => internal(env, user, "/pm", None).await,
         (Method::Post, "/api/pm") => {
             let action = body::<core::Request>(req, 24 * 1024).await?;
+            if let core::Action::Model {
+                model: Some(model), ..
+            } = &action.action
+                && !model.is_empty()
+            {
+                crate::service::gateway::planner_protocol(env, origin, model).await?;
+            }
             // Complete model inference outside the account write lock.
             // Recheck the revision before applying any model suggestion.
             let proposal = if matches!(action.action, core::Action::Message { .. }) {
@@ -39,18 +76,40 @@ pub(crate) async fn public(
                 )
                 .await?;
                 if reply.status_code() != 200 {
-                    return Err(Fault(503, "pm_unavailable"));
+                    return Ok(reply.with_headers(worker::Headers::new()));
                 }
                 let plan: serde_json::Value = reply.json().await?;
                 if plan["payload"].is_object() {
-                    Some(infer(env, ctx, user, origin, &plan).await?)
+                    match infer(env, ctx, user, origin, &plan).await {
+                        Ok(Planning::Advice(proposal, notice)) => {
+                            quota_notice = notice;
+                            Some(proposal)
+                        }
+                        Ok(Planning::Quota(response)) => {
+                            abandon_plan(env, user, &action.id).await;
+                            return Ok(response);
+                        }
+                        Err(error) => {
+                            abandon_plan(env, user, &action.id).await;
+                            return Err(error);
+                        }
+                    }
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let submission = Submission { action, proposal };
+            let expected_revision = req
+                .headers()
+                .get("X-Kiana-Pm-Revision")?
+                .map(|value| value.parse::<u64>().map_err(|_| INVALID))
+                .transpose()?;
+            let submission = Submission {
+                action,
+                proposal,
+                expected_revision,
+            };
             internal(env, user, "/pm", Some(stringify_native(&json!(submission)))).await
         }
         (Method::Post, "/api/pm/grant" | "/api/pm/redeem") => {
@@ -65,7 +124,104 @@ pub(crate) async fn public(
     headers.set("Content-Type", "application/json; charset=utf-8")?;
     headers.set("X-Kiana-Account", &user.account_id)?;
     headers.set("X-Kiana-Expires", &user.expires_at.to_string())?;
+    if let Some(value) = response.headers().get("Content-Disposition")? {
+        headers.set("Content-Disposition", &value)?;
+    }
+    if let Some(notice) = quota_notice {
+        headers.set("X-Kiana-Quota-Notice", &notice)?;
+    }
     Ok(response.with_headers(headers))
+}
+
+enum Planning {
+    Advice(core::Proposal, Option<String>),
+    Quota(Response),
+}
+
+fn planner_wire(
+    id: &str,
+    protocol: &str,
+    limit: u32,
+    messages: &serde_json::Value,
+) -> Api<(String, serde_json::Value)> {
+    use kiana_protocol::hosted::{GEMINI, MESSAGES, OPENAI, RESPONSES};
+    let system = messages[0]["content"].as_str().ok_or(INVALID)?;
+    let user = messages[1]["content"].as_str().ok_or(INVALID)?;
+    let wire = match protocol {
+        OPENAI => (
+            "/v1/chat/completions".into(),
+            json!({"model":id,"stream":false,
+            "max_tokens":limit,"response_format":{"type":"json_object"},"messages":messages}),
+        ),
+        MESSAGES => (
+            "/v1/messages".into(),
+            json!({"model":id,"stream":false,
+            "max_tokens":limit,"system":system,"messages":[{"role":"user","content":user}]}),
+        ),
+        RESPONSES => (
+            "/v1/responses".into(),
+            json!({"model":id,"stream":false,
+            "max_output_tokens":limit,"instructions":system,"input":[{"role":"user","content":user}],
+            "text":{"format":{"type":"json_object"}}}),
+        ),
+        GEMINI => (
+            format!("/v1beta/models/{id}:generateContent"),
+            json!({"systemInstruction":{"parts":[{"text":system}]},
+                "contents":[{"role":"user","parts":[{"text":user}]}],
+                "generationConfig":{"maxOutputTokens":limit,"responseMimeType":"application/json"}}),
+        ),
+        _ => return Err(INVALID),
+    };
+    Ok(wire)
+}
+
+fn planner_text(protocol: &str, result: &serde_json::Value) -> Option<String> {
+    use kiana_protocol::hosted::{GEMINI, MESSAGES, OPENAI, RESPONSES};
+    let parts = match protocol {
+        OPENAI => {
+            return result["choices"][0]["message"]["content"]
+                .as_str()
+                .map(str::to_owned);
+        }
+        MESSAGES => result["content"]
+            .as_array()?
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>(),
+        RESPONSES => result["output"]
+            .as_array()?
+            .iter()
+            .filter(|msg| msg["type"] == "message")
+            .filter_map(|msg| msg["content"].as_array())
+            .flatten()
+            .filter(|part| part["type"] == "output_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        GEMINI => result["candidates"][0]["content"]["parts"]
+            .as_array()?
+            .iter()
+            .filter(|part| part["thought"] != true)
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => return None,
+    };
+    (!parts.is_empty()
+        && parts
+            .iter()
+            .try_fold(0_usize, |used, part| used.checked_add(part.len()))
+            .is_some_and(|size| size <= 12 * 1024))
+    .then(|| parts.concat())
+}
+
+async fn abandon_plan(env: &Env, user: &Principal, id: &str) {
+    let _ = internal(
+        env,
+        user,
+        "/pm/plan/abandon",
+        Some(stringify_native(&json!({"id":id}))),
+    )
+    .await;
 }
 
 async fn infer(
@@ -74,11 +230,19 @@ async fn infer(
     user: &Principal,
     origin: &str,
     plan: &serde_json::Value,
-) -> Api<core::Proposal> {
+) -> Api<Planning> {
+    let model = plan["payload"]["model"].as_str().ok_or(INVALID)?;
+    let (protocol, limit) = crate::service::gateway::planner_protocol(env, origin, model).await?;
+    let (path, payload) = planner_wire(
+        model,
+        &protocol,
+        limit.min(2048),
+        &plan["payload"]["messages"],
+    )?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
-        .with_body(Some(stringify_native(&plan["payload"]).into()));
-    let mut request = Request::new_with_init(&format!("{origin}/v1/chat/completions"), &init)?;
+        .with_body(Some(stringify_native(&payload).into()));
+    let mut request = Request::new_with_init(&format!("{origin}{path}"), &init)?;
     request
         .headers_mut()?
         .set("Content-Type", "application/json")?;
@@ -86,16 +250,59 @@ async fn infer(
         &mut request,
         env,
         ctx,
-        &user.account_id,
+        crate::service::gateway::Caller {
+            account: &user.account_id,
+            device: user.device_id.as_deref(),
+            source: "pm",
+            api_key_id: None,
+        },
         origin,
-        kiana_protocol::hosted::route("/v1/chat/completions").ok_or(INVALID)?,
+        kiana_protocol::hosted::route(&path).ok_or(INVALID)?,
     )
     .await?;
-    let result = response.json().await?;
-    Ok(core::Proposal {
-        revision: plan["revision"].as_u64().ok_or(INVALID)?,
-        advice: core::Advice::parse(&result).map_err(|_| Fault(502, "invalid_pm_response"))?,
-    })
+    if response.status_code() == 429 {
+        if response.headers().has("X-Kiana-Quota-Reset-At")? {
+            return Ok(Planning::Quota(response));
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| Fault(502, "pm_model_upstream_error"))?;
+        if body["error"]["code"] == "kiana_daily_limit" {
+            let at = now();
+            let end = at / 86_400_000 * 86_400_000 + 86_400_000;
+            let mut output = json(json!({"error":{
+                "code":"kiana_daily_limit","window":"daily","resetAt":end
+            }}))?
+            .with_status(429);
+            output.headers_mut().set("X-Kiana-Quota-Notice", "daily")?;
+            output
+                .headers_mut()
+                .set("X-Kiana-Quota-Reset-At", &end.to_string())?;
+            output
+                .headers_mut()
+                .set("Retry-After", &(end - at).div_ceil(1000).to_string())?;
+            return Ok(Planning::Quota(output));
+        }
+        return Err(Fault(502, "pm_model_upstream_error"));
+    }
+    if response.status_code() != 200 {
+        return Err(Fault(502, "pm_model_upstream_error"));
+    }
+    let notice = response.headers().get("X-Kiana-Quota-Notice")?;
+    let result: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| Fault(502, "invalid_pm_response"))?;
+    let text = planner_text(&protocol, &result).ok_or(Fault(502, "invalid_pm_response"))?;
+    Ok(Planning::Advice(
+        core::Proposal {
+            revision: plan["revision"].as_u64().ok_or(INVALID)?,
+            advice: core::Advice::parse_text(&text)
+                .map_err(|_| Fault(502, "invalid_pm_response"))?,
+        },
+        notice,
+    ))
 }
 
 fn fault(e: core::Error) -> Fault {
@@ -110,25 +317,19 @@ fn fault(e: core::Error) -> Fault {
 impl Store for Account {
     type Failure = Fault;
     async fn load(&self) -> Result<Desk, Fault> {
-        let value = self.state.storage().get::<String>(KEY).await?;
-        value
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .map_err(Into::into)
+        self.read_pm_snapshot().await
     }
     async fn save(&self, desk: &Desk) -> Result<(), Fault> {
+        self.save_archived(desk, desk).await
+    }
+    async fn save_archived(&self, desk: &Desk, uncompacted: &Desk) -> Result<(), Fault> {
         let before = if self.env.secret("PM_VAPID_JWK").is_ok() {
             self.load().await.ok()
         } else {
             None
         };
-        self.state
-            .storage()
-            .put(KEY, stringify_native(&json!(desk)))
-            .await?;
+        self.write_pm_snapshot(desk, uncompacted).await?;
         self.changed();
-        // Notification failures must never drop an execution receipt.
         if let Some(previous) = before {
             let _ = crate::service::push::notify(&self.state, &self.env, &previous, desk).await;
         }
@@ -137,7 +338,7 @@ impl Store for Account {
 }
 
 impl Account {
-    async fn pm_devices(&self, account: &str) -> Api<Vec<Device>> {
+    pub(super) async fn pm_devices(&self, account: &str) -> Api<Vec<Device>> {
         let db = self.env.d1("DB")?;
         let online = self.online();
         devices::rows(&db, account)
@@ -154,9 +355,75 @@ impl Account {
             .collect()
     }
 
+    pub(super) async fn device_jobs(&self, id: &str) -> Api {
+        if !valid_id(id) {
+            return Err(NOT_FOUND);
+        }
+        let desk = self.load().await?;
+        let mut assigned: Vec<_> = desk
+            .tickets
+            .iter()
+            .filter(|ticket| ticket.device.as_deref() == Some(id))
+            .collect();
+        assigned.sort_by_key(|ticket| std::cmp::Reverse(ticket.updated_at));
+        let mut recent = 0;
+        let out: Vec<_> = assigned
+            .into_iter()
+            .filter(|ticket| {
+                if ticket.state.active() {
+                    true
+                } else {
+                    recent += 1;
+                    recent <= 10
+                }
+            })
+            .map(|ticket| {
+                json!({
+                    "taskId":ticket.task_id,"state":ticket.state,"project":ticket.project,
+                    "updatedAt":ticket.updated_at
+                })
+            })
+            .collect();
+        json(json!(out))
+    }
+
+    pub(super) async fn device_revoked(&self, id: &str) -> Api<()> {
+        let _guard = self.pm_lock.lock().await;
+        let mut desk = self.load().await?;
+        let at = now();
+        let mut changed = false;
+        for ticket in desk
+            .tickets
+            .iter_mut()
+            .filter(|ticket| ticket.device.as_deref() == Some(id) && ticket.state.active())
+        {
+            let key = format!("route/{}", digest(&ticket.task_id));
+            if let Some(mut route) = self.state.storage().get::<Route>(&key).await? {
+                route.finished = true;
+                route.pending_cancel = None;
+                self.state.storage().put(&key, &route).await?;
+            }
+            ticket.state = core::State::NeedsReview;
+            ticket.attention = Some("设备已撤销，远端执行结果尚未核实。".into());
+            ticket.updated_at = at;
+            changed = true;
+        }
+        if changed {
+            desk.revision = desk.revision.saturating_add(1);
+            self.save(&desk).await?;
+        }
+        Ok(())
+    }
     pub(super) async fn pm_plan(&self, mut req: Request, account: &str) -> Api {
         let command = serde_json::from_str::<core::Request>(&req.text().await?)?;
+        let _guard = self.pm_lock.lock().await;
         let desk = self.load().await?;
+        if desk.duplicate(&command.id)
+            || self.plan_status(&command.id).await?.as_deref() == Some("completed")
+        {
+            return json(json!({"duplicate":true}));
+        }
+        self.plan_begin(&command.id).await?;
         if desk.preferences.model.is_none() {
             return json(json!({}));
         }
@@ -164,32 +431,114 @@ impl Account {
         json(json!({"revision":desk.revision,"payload":desk.planning_request(&command,&devices)}))
     }
     pub(super) async fn pm_request(&self, mut req: Request, account: &str) -> Api {
-        let (request, proposal) = if req.method() == Method::Post {
+        let (request, proposal, expected_revision) = if req.method() == Method::Post {
             let s: Submission = serde_json::from_str(&req.text().await?)?;
-            (Some(s.action), s.proposal)
+            (Some(s.action), s.proposal, s.expected_revision)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let _guard = self.pm_lock.lock().await;
+        if let Some(expected) = expected_revision
+            && self.load().await?.revision != expected
+        {
+            return Err(Fault(409, "pm_state_changed"));
+        }
+        let planned_operation = if let Some(command) = &request
+            && matches!(command.action, core::Action::Message { .. })
+        {
+            match self.plan_status(&command.id).await?.as_deref() {
+                Some("stopped") => return Err(Fault(409, "pm_plan_stopped")),
+                Some("planning") => Some(command.id.clone()),
+                Some("completed") => {
+                    let devices = self.pm_devices(account).await?;
+                    return json(self.load().await?.snapshot(&devices));
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let redispatch = if let Some(command) = &request
+            && let core::Action::Redispatch { task_id, .. } = &command.action
+        {
+            if expected_revision.is_none() {
+                return Err(INVALID);
+            }
+            self.validate_redispatch(task_id).await?;
+            Some((task_id.clone(), format!("pm-{}-0", command.id)))
+        } else {
+            None
+        };
         let devices = self.pm_devices(account).await?;
+        let mut approval_seen = None;
         if let Some(cmd) = &request
-            && let core::Action::Decide { task_id, .. } = &cmd.action
+            && let core::Action::Decide {
+                task_id,
+                request_id,
+                decision,
+                ..
+            } = &cmd.action
         {
             let desk = self.load().await?;
             if !desk.duplicate(&cmd.id) {
-                let target = desk
-                    .ticket(task_id)
-                    .and_then(|t| t.device.as_deref())
-                    .ok_or(INVALID)?;
+                let ticket = desk.ticket(task_id).ok_or(INVALID)?;
+                let target = ticket.device.as_deref().ok_or(INVALID)?;
                 self.socket(target)?;
+                if let Some(card) = ticket
+                    .approvals
+                    .iter()
+                    .find(|card| card.request_id == *request_id)
+                {
+                    approval_seen = Some((
+                        task_id.clone(),
+                        request_id.clone(),
+                        target.to_owned(),
+                        card.tool.clone(),
+                        *decision,
+                    ));
+                }
             }
         }
-        let (mut desk, out) = if let Some(cmd) = request {
+        let actor_device = req.headers().get("X-Kiana-Device")?;
+        let applied = if let Some(cmd) = request {
             core::apply_advised(self, &devices, cmd, now(), proposal).await
         } else {
             core::advance(self, now()).await
+        };
+        let (mut desk, out) = match applied {
+            Ok(applied) => applied,
+            Err(error) => {
+                if let Some(operation) = &planned_operation {
+                    let _ = self.discard_pending_plan(operation).await;
+                }
+                return Err(fault(error));
+            }
+        };
+        if let Some((task_id, request_id, executor, tool, outcome)) = approval_seen {
+            let outcome = json!(outcome);
+            let _ = self
+                .append_pm_approval_decision(super::pm_history::ApprovalDecision {
+                    task_id: &task_id,
+                    request_id: &request_id,
+                    at: now(),
+                    actor_kind: if actor_device.is_some() {
+                        "device"
+                    } else {
+                        "browser"
+                    },
+                    actor_device: actor_device.as_deref(),
+                    executor_device: Some(&executor),
+                    tool: &tool,
+                    outcome: outcome.as_str().unwrap_or("closed"),
+                })
+                .await;
         }
-        .map_err(fault)?;
+        if let Some((parent, child)) = redispatch {
+            self.link_redispatch(&parent, &child).await?;
+        }
+        if let Some(operation) = planned_operation {
+            let _ = self.plan_finish(&operation).await;
+        }
         if desk.tickets.iter().any(|t| t.state.active()) {
             self.schedule().await?;
         }
@@ -273,9 +622,48 @@ impl Account {
 
     pub(super) async fn pm_reply(&self, device: &str, frame: &Frame) -> Api<()> {
         let _guard = self.pm_lock.lock().await;
-        core::receive(self, device, frame, now())
+        let closed = if let Frame::StreamChunk {
+            task_id, content, ..
+        } = frame
+            && let Ok(WorkMessage::ApprovalClosed { request_id }) = WorkMessage::parse(content)
+        {
+            let desk = self.load().await?;
+            desk.ticket(task_id)
+                .and_then(|ticket| {
+                    ticket
+                        .approvals
+                        .iter()
+                        .find(|approval| approval.request_id == request_id)
+                })
+                .map(|approval| (task_id.clone(), request_id, approval.tool.clone()))
+        } else {
+            None
+        };
+        let at = now();
+        let desk = core::receive(self, device, frame, at)
             .await
             .map_err(fault)?;
+        if let Some((task_id, request_id, tool)) = closed
+            && desk.ticket(&task_id).is_some_and(|ticket| {
+                ticket
+                    .approvals
+                    .iter()
+                    .all(|card| card.request_id != request_id)
+            })
+        {
+            let _ = self
+                .append_pm_approval_decision(super::pm_history::ApprovalDecision {
+                    task_id: &task_id,
+                    request_id: &request_id,
+                    actor_kind: "executor",
+                    actor_device: Some(device),
+                    executor_device: Some(device),
+                    tool: &tool,
+                    outcome: "closed",
+                    at,
+                })
+                .await;
+        }
         Ok(())
     }
 

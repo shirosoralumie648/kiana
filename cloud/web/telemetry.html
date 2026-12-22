@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>匿名遥测 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-data.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/telemetry.js"></script>
+</head>
+<body data-console-page="telemetry">
+  <main id="console-main" class="console-page-content">
+    <h1>匿名遥测</h1>
+    <div id="telemetry-status" role="status"></div>
+    <section id="telemetry-view" hidden>
+      <p>仅含主动启用的客户端。事件未经身份验证，发送重试可能重复计数。时间按 UTC，样本不足的细分合并或隐藏。</p>
+      <label>查看范围 <select id="telemetry-range"><option value="7">7 天</option><option value="30" selected>30 天</option><option value="90">90 天</option></select></label>
+      <div id="telemetry-summary"></div>
+      <div id="telemetry-trends"></div>
+      <div id="telemetry-details"></div>
+    </section>
+    <a href="/telemetry-privacy">采集范围和隐私说明</a>
+  </main>
+</body>
+</html>

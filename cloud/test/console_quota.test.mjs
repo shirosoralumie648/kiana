@@ -1,0 +1,90 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {setup} from './model_fixture.mjs';
+import {waitFor} from './fixture.mjs';
+import {pushFixture} from "./push_fixture.mjs";
+
+function hosted(f,token,content='quota fixture') {
+  return f.send('/v1/chat/completions',{token,data:{
+    model:'sky-chat',messages:[{role:'user',content}]
+  }});
+}
+
+test('100 simultaneous calls respect the same quota window, and notices are claimed once', {timeout:150000},async t=>{
+  const f=await setup(t,200,{MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'requests',fiveHour:4,weekly:100,monthly:100})});
+  const owner=await f.browser(), other=await f.browser(99);
+  const device=await f.enroll(owner.cookie,'Quota fixture');
+  assert.equal((await f.send('/api/usage/quota/soft',{...owner,method:'PUT',headers:{origin:'https://outside.invalid'},data:{fiveHour:2}})).status,403);
+  assert.equal((await f.send('/api/usage/quota/soft',{...owner,method:'PUT',data:{fiveHour:5}})).status,400);
+  const wave=await Promise.all(Array.from({length:100},()=>hosted(f,device.token)));
+  const allowed=wave.filter(response=>response.status===200);
+  assert.equal(allowed.length,4);
+  assert.equal(wave.filter(response=>response.status===429).length,96);
+  const resets=new Set(wave.filter(response=>response.status===429).map(response=>{
+    assert.equal(response.headers.get('x-kiana-quota-notice'),'five_hour');
+    assert.match(response.headers.get('x-kiana-request-id'),/^[A-Za-z0-9_-]{43}$/);
+    return Number(response.headers.get('x-kiana-quota-reset-at'));
+  }));
+  assert.equal(resets.size,1);
+  await Promise.all(wave.map(response=>response.text()));
+  const notices=allowed.flatMap(response=>(response.headers.get('x-kiana-quota-notice')??'').split(',')).filter(Boolean).sort();
+  assert.deepEqual(notices,['five_hour-75','five_hour-90']);
+  const ownerQuota=await (await f.send('/api/usage/quota',owner)).json();
+  const deviceQuota=await (await f.send('/api/usage/quota',{token:device.token})).json();
+  assert.deepEqual(deviceQuota,ownerQuota);
+  const five=ownerQuota.windows.find(window=>window.window==='five_hour');
+  assert.equal(five.used,4);
+  assert.equal(five.remaining,0);
+  assert.equal(five.resetAt-five.startAt,5*3_600_000);
+  assert.equal(five.resetAt,[...resets][0]);
+  const unrelated=await (await f.send('/api/usage/quota',other)).json();
+  assert.ok(unrelated.windows.every(window=>window.used===0));
+  assert.equal(unrelated.windows[0].resetAt,null);
+  const updated=await (await f.send('/api/usage/quota/soft',{...owner,method:'PUT',data:{fiveHour:2}})).json();
+  assert.equal(updated.windows[0].limit,2);
+  assert.equal(updated.windows[0].hardLimit,4);
+});
+
+test('cost mode adjusts completed usage and retains reserve when usage is missing', {timeout:150000},async t=>{
+  const f=await setup(t,10,{MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'cost_micros',weekly:150000})});
+  const owner=await f.browser();
+  const {token}=await f.enroll(owner.cookie,'Cost fixture');
+  const first=await hosted(f,token);
+  assert.equal(first.status,200);
+  await first.text();
+  const amount=async()=> (await (await f.send('/api/usage/quota',owner)).json()).windows[0].used;
+  await waitFor(async()=>await amount()===34);
+  const missing=await hosted(f,token,'MISSING_USAGE_FIXTURE');
+  assert.equal(missing.status,200);
+  await missing.text();
+  const used=await amount();
+  assert.equal(used,34+Math.ceil(98304*1.2+4096*3.5));
+  const blocked=await hosted(f,token);
+  assert.equal(blocked.status,429);
+  assert.equal(blocked.headers.get('x-kiana-quota-notice'),'weekly');
+  assert.equal((await blocked.json()).error.window,'weekly');
+});
+
+test('quota notices use the existing subscription only after explicit opt-in', {timeout:150000},async t=>{
+  const f=await pushFixture(t,vars=>setup(t,10,{
+    ...vars,MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'requests',fiveHour:4})
+  }));
+  const owner=await f.browser(), other=await f.browser(90);
+  const {token}=await f.enroll(owner.cookie,'Push quota fixture');
+  const push='/api/usage/quota/push';
+  const alert='/api/usage/quota/alert';
+  assert.equal((await f.send(push,{...owner,method:'PUT',data:{enabled:true}})).status,409);
+  const subscription=await f.send('/api/pm/push',{...owner,data:{endpoint:f.endpoint}});
+  assert.equal(subscription.status,200);
+  assert.equal((await (await f.send(push,owner)).json()).enabled,false);
+  for(let n=0;n<3;n++) await (await hosted(f,token)).text();
+  assert.equal(f.messages.length,0);
+  assert.equal((await f.send(push,{...owner,method:'PUT',data:{enabled:true}})).status,200);
+  await (await hosted(f,token)).text();
+  await waitFor(()=>f.messages.length===1);
+  assert.equal((await f.send(alert,{...owner,method:'POST',headers:{origin:'https://offsite.invalid'}})).status,403);
+  assert.equal((await (await f.send(alert,{...other,method:'POST'})).json()).notification,false);
+  assert.equal((await (await f.send(alert,{...owner,method:'POST'})).json()).notification,true);
+  assert.equal((await (await f.send(alert,{...owner,method:'POST'})).json()).notification,false);
+  assert.equal((await (await f.send(push,{...owner,method:'PUT',data:{enabled:false}})).json()).enabled,false);
+});

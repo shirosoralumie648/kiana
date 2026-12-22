@@ -1,0 +1,180 @@
+use super::*;
+use crate::catalog::{self, Model};
+
+const CONFLICT: Fault = Fault(409, "admin_revision_conflict");
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Config {
+    #[serde(default)]
+    models: Option<Vec<String>>,
+    #[serde(default)]
+    daily_limit: Option<u32>,
+    #[serde(default)]
+    registration: Registration,
+    #[serde(default)]
+    allowlist: Vec<String>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Registration {
+    #[default]
+    Open,
+    Allowlist,
+    Closed,
+}
+
+async fn current(db: &D1Database) -> Api<(u64, Config)> {
+    let row: Option<Value> = one(
+        db,
+        "SELECT revision,value FROM admin_revisions ORDER BY revision DESC LIMIT 1",
+        &[],
+    )
+    .await?;
+    match row {
+        None => Ok((0, Config::default())),
+        Some(row) => Ok((
+            row["revision"].as_u64().ok_or(INVALID)?,
+            serde_json::from_str(row["value"].as_str().ok_or(INVALID)?)?,
+        )),
+    }
+}
+
+fn configured_models(env: &Env, origin: &str) -> Api<Vec<Model>> {
+    catalog::parse(
+        &value(env, "MODEL_CATALOG").unwrap_or_else(|| "[]".into()),
+        url::Url::parse(origin).is_ok_and(|url| crate::domain::loopback(&url)),
+    )
+    .ok_or(Fault(503, "models_not_configured"))
+}
+
+pub(in crate::service) async fn active_models(
+    db: &D1Database,
+    env: &Env,
+    origin: &str,
+) -> Api<Vec<Model>> {
+    let (_, config) = current(db).await?;
+    let mut catalog = configured_models(env, origin)?;
+    if let Some(ids) = config.models {
+        let mut result = Vec::new();
+        for id in ids {
+            if let Some(index) = catalog.iter().position(|model| model.id == id) {
+                result.push(catalog.remove(index));
+            }
+        }
+        return Ok(result);
+    }
+    Ok(catalog)
+}
+
+pub(in crate::service) async fn daily_limit(db: &D1Database, account: &str) -> Api<Option<u32>> {
+    let row: Option<Value> = one(
+        db,
+        "SELECT daily_limit FROM admin_account_controls WHERE account_id=?",
+        &[account.into()],
+    )
+    .await?;
+    if let Some(limit) = row
+        .and_then(|row| row["daily_limit"].as_u64())
+        .and_then(|value| u32::try_from(value).ok())
+    {
+        return Ok(Some(limit));
+    }
+    Ok(current(db).await?.1.daily_limit)
+}
+
+pub(in crate::service) async fn admit_registration(db: &D1Database, github: &str) -> Api<bool> {
+    let (_, config) = current(db).await?;
+    Ok(match config.registration {
+        Registration::Open => true,
+        Registration::Closed => false,
+        Registration::Allowlist => config.allowlist.iter().any(|id| id == github),
+    })
+}
+
+pub(super) async fn read(db: &D1Database, env: &Env, origin: &str) -> Api {
+    let (revision, config) = current(db).await?;
+    let models = configured_models(env, origin)?
+        .into_iter()
+        .map(|model| {
+            json!({"id":model.id,"name":model.name,"api":model.api,
+          "keyConfigured":env.secret(&model.secret).is_ok()})
+        })
+        .collect::<Vec<_>>();
+    json(json!({"revision":revision,"config":config,"availableModels":models}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    revision: u64,
+    config: Option<Config>,
+}
+
+pub(super) async fn write(
+    req: &mut Request,
+    db: &D1Database,
+    env: &Env,
+    origin: &str,
+    user: &Principal,
+    rollback: bool,
+) -> Api {
+    let edit: Edit = body(req, 32 * 1024).await?;
+    let (revision, _) = current(db).await?;
+    if edit.revision != revision {
+        return Err(CONFLICT);
+    }
+    let config = if rollback {
+        if edit.config.is_some() || revision == 0 {
+            return Err(INVALID);
+        }
+        let row: Option<Value> = one(
+            db,
+            "SELECT value FROM admin_revisions WHERE revision=?",
+            &[ms(revision - 1)],
+        )
+        .await?;
+        row.map(|row| serde_json::from_str(row["value"].as_str().unwrap_or("")))
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        edit.config.ok_or(INVALID)?
+    };
+    let available = configured_models(env, origin)?;
+    if config.models.as_ref().is_some_and(|ids| {
+        ids.len() > 128 || {
+            let mut seen = std::collections::BTreeSet::new();
+            ids.iter()
+                .any(|id| !seen.insert(id) || !available.iter().any(|model| &model.id == id))
+        }
+    }) || config
+        .daily_limit
+        .is_some_and(|limit| !(1..=1_000_000).contains(&limit))
+        || config.allowlist.len() > 128
+        || config
+            .allowlist
+            .iter()
+            .any(|id| github_ids(id).is_none_or(|ids| ids != [id.as_str()]))
+    {
+        return Err(INVALID);
+    }
+    let data = kiana_json::stringify_native(&serde_json::json!(config));
+    let writes = run(
+        db,
+        "INSERT OR IGNORE INTO admin_revisions(revision,actor,at,operation,value)
+       SELECT ?1+1,?2,?3,?4,?5 WHERE ifnull((SELECT max(revision) FROM admin_revisions),0)=?1",
+        &[
+            ms(revision),
+            user.account_id.as_str().into(),
+            ms(now()),
+            (if rollback { "rollback" } else { "edit" }).into(),
+            data.into(),
+        ],
+    )
+    .await?;
+    if writes != 1 {
+        return Err(CONFLICT);
+    }
+    read(db, env, origin).await
+}

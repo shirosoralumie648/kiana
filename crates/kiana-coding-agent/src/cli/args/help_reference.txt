@@ -277,7 +277,7 @@ Extensions can register additional flags.{extension_flags_text}
   KIANA_PLANNING_MODE                 - Plan mode override (CLI flags take precedence)
   KIANA_PLANS_DIR                     - Plan directory override (CLI flags take precedence)
   KIANA_TELEMETRY                     - Override install telemetry (1/true/yes/on enables, other values disable)
-  KIANA_SHARE_VIEWER_URL              - Base URL for /share viewer links (default: KIANA_API_BASE_URL + /session/)
+  KIANA_SHARE_VIEWER_URL              - Explicit base URL for /share viewer links
 
 {bold_open}Built-in Tool Names:{bold_close}
   read       - Read file contents

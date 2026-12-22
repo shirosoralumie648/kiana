@@ -360,7 +360,9 @@ fn api_key_len(text: &str) -> Option<usize> {
             return Some(4 + count);
         }
     }
-    for prefix in "sk- AIza ghp_ gho_ ghu_ ghs_ ghr_ github_pat_".split_ascii_whitespace() {
+    for prefix in
+        "kiana_sk_v1_ sk- AIza ghp_ gho_ ghu_ ghs_ ghr_ github_pat_".split_ascii_whitespace()
+    {
         if let Some(tail) = strip_ascii_prefix(text, prefix) {
             let count = tail
                 .bytes()
@@ -599,6 +601,12 @@ fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_standalone_hosted_script_keys() {
+        let raw = format!("client returned kiana_sk_v1_{}.", "aB9_".repeat(11));
+        assert_eq!(redact(&raw, &[]), "client returned [redacted].");
+    }
 
     #[test]
     fn masks_pairing_codes_in_diagnostic_lines() {

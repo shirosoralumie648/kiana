@@ -130,6 +130,15 @@ pub enum Action {
         #[serde(default)]
         timeout_seconds: Option<u32>,
     },
+    Redispatch {
+        task_id: String,
+        objective: String,
+        project: String,
+        acceptance_criteria: Vec<String>,
+        access: Access,
+        network: bool,
+        confirmed: bool,
+    },
     Choose {
         task_id: String,
         device: String,
@@ -289,8 +298,6 @@ impl Desk {
             text,
             task_id: id.map(String::from),
         });
-        self.conversation
-            .drain(..self.conversation.len().saturating_sub(64));
     }
 }
 

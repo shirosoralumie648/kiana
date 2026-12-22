@@ -123,6 +123,7 @@ struct Status {
     delivered_count: u64,
     urgent: Option<String>,
     urgent_until: u64,
+    ticket_hint: Option<String>,
 }
 
 pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
@@ -156,7 +157,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
                    ON CONFLICT(session_digest) DO UPDATE SET endpoint=excluded.endpoint
                    ON CONFLICT(endpoint) DO UPDATE SET session_digest=excluded.session_digest,
                         desk=excluded.desk,expires_at=excluded.expires_at,event=NULL,revision=0,
-                        combine=0,hold_until=0,pending='{}',due_at=NULL,delivered_count=0,urgent=NULL,urgent_until=0",
+                        combine=0,hold_until=0,pending='{}',due_at=NULL,delivered_count=0,urgent=NULL,urgent_until=0,ticket_hint=NULL",
                    &[sid.as_str().into(),desk.as_str().into(),url.into(),ms(user.expires_at),desk.as_str().into(),ms(now()),sid.as_str().into()])
                    .await?;
                     if changed == 0 {
@@ -181,7 +182,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
     }
     let item: Option<Status> = one(
         &db,
-        "SELECT event,revision,combine,hold_until,delivered_count,urgent,urgent_until FROM pm_push WHERE session_digest=? AND desk=? AND expires_at>?",
+        "SELECT event,revision,combine,hold_until,delivered_count,urgent,urgent_until,ticket_hint FROM pm_push WHERE session_digest=? AND desk=? AND expires_at>?",
         &[sid.into(), desk.into(), ms(now())],
     )
     .await?;
@@ -192,6 +193,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
         "holdUntil":item.as_ref().map(|s|s.hold_until),
         "deliveryCount":item.as_ref().map(|s|s.delivered_count),
         "urgent":item.as_ref().filter(|s|s.urgent_until>now()).and_then(|s|s.urgent.as_deref()),
+        "ticketId":item.as_ref().and_then(|s|s.ticket_hint.as_deref()),
         "revision":item.map(|s|s.revision)}),
     )
 }
@@ -236,10 +238,12 @@ async fn send(db: D1Database, keys: Keys, targets: Vec<Target>) {
         let keys = &keys;
         let db = &db;
         async move {
-            if matches!(
-                wake(&t.endpoint, &keys.secret, &keys.public, &keys.subject).await,
-                Ok(404 | 410)
-            ) {
+            let delivery = wake(&t.endpoint, &keys.secret, &keys.public, &keys.subject).await;
+            super::ops::dependency(
+                super::ops::Dependency::Push,
+                delivery.as_ref().is_ok_and(|status| (200..300).contains(status)),
+            );
+            if matches!(delivery, Ok(404 | 410)) {
                 let _ = run(
                     db,
                     "DELETE FROM pm_push WHERE session_digest=? AND endpoint=?",
@@ -250,6 +254,87 @@ async fn send(db: D1Database, keys: Keys, targets: Vec<Target>) {
         }
     }))
     .await;
+}
+
+pub(super) async fn quota_wake(env: &Env, account: &str, raised_at: u64) -> Api<()> {
+    let Some(keys) = keys(env) else { return Ok(()) };
+    let db = env.d1("DB")?;
+    let desk = env
+        .durable_object("ACCOUNTS")?
+        .id_from_name(account)?
+        .to_string();
+    let targets: Vec<Target> = stmt(&db, "UPDATE model_quota_push SET pending=1
+        WHERE pending=0 AND opted_at<=?1 AND EXISTS (
+            SELECT 1 FROM pm_push JOIN browser_sessions ON browser_sessions.digest=pm_push.session_digest
+            WHERE pm_push.session_digest=model_quota_push.session_digest
+              AND pm_push.desk=?2 AND browser_sessions.account_id=?3
+              AND pm_push.expires_at>?4 AND browser_sessions.expires_at>?5
+        ) RETURNING session_digest,(SELECT endpoint FROM pm_push
+            WHERE pm_push.session_digest=model_quota_push.session_digest) AS endpoint",
+        &[ms(raised_at),desk.into(),account.into(),ms(now()),ms(now())])?
+        .all().await?.results()?;
+    let targets = targets
+        .into_iter()
+        .filter(|target| endpoint(&target.endpoint, env).is_ok())
+        .collect();
+    send(db, keys, targets).await;
+    Ok(())
+}
+
+pub(super) async fn quota_push_settings(req: &mut Request, env: &Env, user: &Principal) -> Api {
+    user.browser()?;
+    let db = env.d1("DB")?;
+    let sid = digest(&cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?);
+    if req.method() == Method::Put {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Change {
+            enabled: bool,
+        }
+        let Change { enabled } = body(req, 256).await?;
+        if enabled {
+            if keys(env).is_none() {
+                return Err(Fault(503, "push_not_configured"));
+            }
+            let inserted = run(&db,"INSERT OR IGNORE INTO model_quota_push(session_digest,opted_at)
+                SELECT p.session_digest,? FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
+                WHERE p.session_digest=? AND b.account_id=? AND p.expires_at>? AND b.expires_at>?",
+                &[ms(now()),sid.as_str().into(),user.account_id.as_str().into(),ms(now()),ms(now())]).await?;
+            if inserted == 0 && !quota_push_enabled(&db, &sid).await? {
+                return Err(Fault(409, "push_subscription_required"));
+            }
+        } else {
+            run(
+                &db,
+                "DELETE FROM model_quota_push WHERE session_digest=?",
+                &[sid.as_str().into()],
+            )
+            .await?;
+        }
+    }
+    json(json!({"enabled":quota_push_enabled(&db,&sid).await?,"configured":keys(env).is_some()}))
+}
+
+async fn quota_push_enabled(db: &D1Database, sid: &str) -> Api<bool> {
+    let row: Option<Value> = one(
+        db,
+        "SELECT 1 AS enabled FROM model_quota_push WHERE session_digest=?",
+        &[sid.into()],
+    )
+    .await?;
+    Ok(row.is_some())
+}
+
+pub(super) async fn quota_alert(db: &D1Database, req: &Request, user: &Principal) -> Api {
+    user.browser()?;
+    let sid = digest(&cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?);
+    let changed = run(
+        db,
+        "UPDATE model_quota_push SET pending=0 WHERE session_digest=? AND pending=1",
+        &[sid.into()],
+    )
+    .await?;
+    json(json!({"notification":changed==1}))
 }
 
 pub(super) async fn notify(
@@ -337,6 +422,32 @@ pub(super) async fn notify(
         )?
     };
     let targets = update.all().await?.results::<Target>()?;
+    if !targets.is_empty() {
+        let ticket = after.tickets.iter().rev().find(|ticket| {
+            let previous = before.ticket(&ticket.task_id);
+            previous
+                .is_none_or(|past| past.state != ticket.state || past.approvals != ticket.approvals)
+                && (matches!(
+                    ticket.state,
+                    State::Accepted | State::NeedsReview | State::Failed
+                ) || !ticket.approvals.is_empty())
+        });
+        for target in &targets {
+            let hint = ticket
+                .map(|ticket| ticket.task_id.as_str())
+                .map_or(JsValue::NULL, Into::into);
+            let _ = run(
+                &db,
+                "UPDATE pm_push SET ticket_hint=? WHERE session_digest=? AND endpoint=?",
+                &[
+                    hint,
+                    target.session_digest.as_str().into(),
+                    target.endpoint.as_str().into(),
+                ],
+            )
+            .await;
+        }
+    }
     deliver(state, env, db, keys, targets);
     Ok(())
 }

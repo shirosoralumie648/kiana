@@ -4,18 +4,42 @@ import {startCloud} from './fixture.mjs';
 
 const chat='/v1/chat/completions', messages='/v1/messages';
 
-export async function setup(t,limit=5) {
+export async function setup(t,limit=5,extras={},beforePlan) {
   const calls=[],tools=[];
   const upstream=createServer(async(req,res)=>{
     const chunks=[];
     for await(const part of req)chunks.push(part);
     const body=JSON.parse(Buffer.concat(chunks));
     calls.push({headers:req.headers,url:req.url,body});
-    const text=JSON.stringify(body.messages??body.input??body.contents);
+    const text=JSON.stringify([body.messages,body.system,body.instructions,body.systemInstruction,body.input,body.contents]);
     const stream=body.stream||req.url.endsWith(':streamGenerateContent?alt=sse');
     if(text.includes('FAIL_KEY')){
       res.writeHead(401,{'content-type':'application/json'});
       return res.end('{"error":"operator-key-do-not-copy"}');
+    }
+    if(text.includes('RATE_LIMIT_FIXTURE') || text.includes('UPSTREAM_ERROR_FIXTURE')) {
+      const status=text.includes('RATE_LIMIT_FIXTURE')?429:500;
+      res.writeHead(status,{'content-type':'application/json'});
+      return res.end('{"error":"fixture diagnostic excluded from log"}');
+    }
+    if(text.includes('MISSING_USAGE_FIXTURE')) {
+      res.writeHead(200,{'content-type':'application/json'});
+      return res.end('{"choices":[{"message":{"role":"assistant","content":"fixture reply excluded from log"}}]}');
+    }
+    if(text.includes('SLOW_FIRST_FIXTURE') || text.includes('INTERRUPTED_STREAM_FIXTURE')) {
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      res.flushHeaders();
+      const delay=setTimeout(()=>{
+        res.write('data: {"choices":[{"delta":{"content":"fixture reply excluded from log"}}]}\n\n');
+        if(text.includes('INTERRUPTED_STREAM_FIXTURE')) {
+          const interrupted=setTimeout(()=>res.destroy(),80);
+          res.on('close',()=>clearTimeout(interrupted));
+        } else {
+          res.end('data: {"usage":{"prompt_tokens":11,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":2}}}\n\ndata: [DONE]\n\n');
+        }
+      },140);
+      res.on('close',()=>clearTimeout(delay));
+      return;
     }
     if(text.includes('REDIRECT_KEY')){
       res.writeHead(307,{location:chat});
@@ -24,12 +48,20 @@ export async function setup(t,limit=5) {
     res.writeHead(200,{'content-type':stream?'text/event-stream':'application/json',
       'set-cookie':'upstream-secret=true','x-proxy-key':'operator-key-do-not-copy'});
     const event=(item,type='')=>res.write((type?'event: '+type+'\n':'')+'data: '+JSON.stringify(item)+'\n\n');
+    if(!stream&&text.includes('PROTOCOL_PLAN_FIXTURE')){
+      const reply=JSON.stringify({type:'reply',text:'PORTABLE_PLANNING_REPLY'});
+      if(req.url===messages)return res.end(JSON.stringify({content:[{type:'text',text:reply}],usage:{input_tokens:7,output_tokens:3}}));
+      if(req.url==='/v1/responses')return res.end(JSON.stringify({output:[{type:'message',content:[{type:'output_text',text:reply}]}],usage:{input_tokens:7,output_tokens:3}}));
+      if(req.url.startsWith('/v1beta/models/actual-gemini:'))return res.end(JSON.stringify({candidates:[{content:{parts:[{text:reply}]}}],usageMetadata:{promptTokenCount:7,candidatesTokenCount:3}}));
+      return res.end(JSON.stringify({choices:[{message:{content:reply}}],usage:{prompt_tokens:7,completion_tokens:3}}));
+    }
     if(req.url==='/v1/responses')return responses(res,body,event);
     if(req.url.startsWith('/v1beta/models/actual-gemini:'))return gemini(res,stream,event);
     const usage={prompt_tokens:17, completion_tokens:4, total_tokens:21};
     if(!body.stream){
       if(text.includes("personal PM")){
         const {message:query,projects}=JSON.parse(body.messages.at(-1).content);
+        if(beforePlan)await beforePlan(query);
         const target=alias=>projects.find(p=>p.project===alias)?.device;
         const task=(project,access,objective,device=target(project))=>({
           project,access,objective,device,network:false,acceptanceCriteria:["file:README.md exists"],
@@ -76,7 +108,7 @@ export async function setup(t,limit=5) {
   await once(upstream,'listening');
   t.after(()=>{upstream.closeAllConnections();upstream.close();});
   const origin='http://127.0.0.1:'+upstream.address().port;
-  const common={contextWindow:98304,maxTokens:4096,secret:'MODEL_KEY_TEST',cost:{input:1.2,output:3.5}};
+  const common={contextWindow:98304,maxTokens:4096,secret:'MODEL_KEY_TEST',structuredOutput:true,cost:{input:1.2,output:3.5}};
   const models=[{...common,id:'sky-chat',name:'Sky Chat',api:'openai-completions',endpoint:origin+chat,
     thinkingLevelMap:{off:null,low:'low',medium:'medium',high:'high'}},
     {...common,id:'sky-msg',name:'Sky Messages',api:'anthropic-messages',endpoint:origin+messages},
@@ -84,7 +116,7 @@ export async function setup(t,limit=5) {
     {...common,id:'sky-gemini',name:'Sky Gemini',api:'google-generative-ai',
       endpoint:origin+'/v1beta/models/actual-gemini:generateContent'}];
   const f=await startCloud(t,{MODEL_KEY_TEST:'operator-key-do-not-copy',
-     MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models)});
+     MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models), ...extras});
   return {...f,calls,tools,upstream:origin};
 }
 

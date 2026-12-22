@@ -56,7 +56,7 @@ kiana telemetry clear
 
 [事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、堆栈地址、设备或账号标识。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
 
-队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体只有 `version` 和 `events`，不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按日聚合。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
+队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体包含 `version` 和 `events`。第 2 版另含 `release`，仅接受由三个规范整数构成的正式版本号，其他归为 `other`。请求不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按 UTC 日聚合，保留最近 90 天。管理员仪表板将少于 5 个样本的细分合并或隐藏。部署可通过公开的 `/telemetry-privacy` 页面查看字段。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
 
 ## 安装遥测
 
@@ -143,11 +143,13 @@ kiana telemetry clear
 | 功能 | 端点 |
 | --- | --- |
 | 远端模型目录 | `{KIANA_API_BASE_URL}/api/models/providers/<provider-id>?types=chat%2Cimage%2Cclassifier` |
-| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version` |
-| 安装遥测 | `{KIANA_API_BASE_URL}/api/report-install` |
-| MCP Client ID Metadata（CIMD） | `{KIANA_API_BASE_URL}/oauth/client.json` 或 `/oauth/<callback-id>/client.json` |
-| 分享查看器 | `{KIANA_API_BASE_URL}/session/` |
-| 托管安装器 | `{KIANA_API_BASE_URL}/api/installer/releases`（或 `KIANA_INSTALLER_API_BASE`） |
+| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。账号服务仅在运营者配置 `PUBLIC_LATEST_VERSION` 时发布提示。 |
+| 安装遥测 | 新版仅通过明确启用的 `/v1/telemetry/product` 计数。旧 `/api/report-install` 回应 204，无计数。 |
+| MCP Client ID Metadata（CIMD） | 账号服务默认关闭 CIMD。运营者设置 `MCP_CIMD_LOOPBACK_PORT` 后可发布固定回环端口的文档，客户端须用相同端口和默认回调地址。也可选择授权服务支持的 DCR。 |
+| 分享查看器 | 此账号服务不托管分享。需要显式配置 `KIANA_SHARE_VIEWER_URL`。 |
+| 托管安装器 | 账号服务不提供托管制品。显式 `KIANA_INSTALLER_API_BASE` 和旧服务的既有行为保持可用。 |
+
+使用 `kiana doctor --cloud-capabilities` 查询能力清单。旧服务没有清单时继续使用原有版本和安装器交互。旧安装统计的失败尝试每版本最多三次。
 
 ### 未配置 API base 时的行为
 

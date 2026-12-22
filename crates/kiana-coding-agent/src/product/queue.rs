@@ -141,7 +141,9 @@ pub(super) async fn flush(dir: &Path) {
     let Ok(batch) = ProductBatch::new(queue.events.into_iter().take(MAX_BATCH).collect()) else {
         return;
     };
-    let Ok(body) = batch.json() else { return };
+    let Ok(body) = batch.with_release(kiana_core::config::VERSION).json() else {
+        return;
+    };
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_millis(1200))
         .no_proxy()
@@ -154,12 +156,27 @@ pub(super) async fn flush(dir: &Path) {
     if !permitted(dir) {
         return;
     }
-    let response = client
-        .post(format!("{origin}/v1/telemetry/product"))
+    let endpoint = format!("{origin}/v1/telemetry/product");
+    let mut response = client
+        .post(&endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()
         .await;
+    // Older Workers reject the schema before counting any event.
+    if response
+        .as_ref()
+        .is_ok_and(|reply| reply.status() == reqwest::StatusCode::BAD_REQUEST)
+        && permitted(dir)
+        && let Ok(legacy) = batch.json()
+    {
+        response = client
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(legacy)
+            .send()
+            .await;
+    }
     // A generic HTML 200 from a domain with no deployed Worker isn't a receipt.
     if response.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT)
         && let Ok(_guard) = lock(dir)

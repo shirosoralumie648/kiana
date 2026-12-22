@@ -1,0 +1,224 @@
+'use strict';
+let planning=null;
+let archived=[];
+let archivedTickets=[];
+let historyRevision=0;
+let exportAbort=null;
+let archiveCursor=null;
+let historyGeneration=0;
+let draftOwner='';
+const draftMode='kiana.pm.draft.enabled';
+const draftKey=()=> 'kiana.pm.draft.'+draftOwner;
+const phase=()=>document.getElementById('pm-phase');
+const stopButton=()=>document.getElementById('pm-stop');
+
+function startPlanning(id,text){
+  planning={id,text,stopping:false};
+  phase().textContent=pmText('正在规划…','Planning…');
+  stopButton().hidden=false;
+  renderChat();
+}
+function endPlanning(status){
+  planning=null;stopButton().hidden=true;phase().textContent=status;
+  if(view)renderChat();
+}
+async function stopPlanning(){
+  if(!planning||planning.stopping)return;
+  const current=planning;current.stopping=true;stopButton().disabled=true;
+  try{
+    const response=await fetch('/api/pm/plan/stop',{method:'POST',headers:{...accountHeaders(),'content-type':'application/json'},
+      body:JSON.stringify({id:current.id}),signal:AbortSignal.timeout(8000)});
+    if(planning!==current)return;
+    if(response.ok){
+      endPlanning(pmText('规划已停止。','Planning stopped.'));
+      submissionAbort?.abort();
+      retry=null;
+    }else phase().textContent=pmText('提交已进入下一阶段，请刷新查看。','The request may have moved on. Refresh to check.');
+  }catch{if(planning===current)phase().textContent=pmText('未收到停止确认。','Stop could not be confirmed.');}
+  finally{stopButton().disabled=false;if(planning===current)current.stopping=false;}
+}
+
+function draftEnabled(){
+  try{return sessionStorage.getItem(draftMode)!=='off';}catch{return false;}
+}
+function saveDraft(){
+  if(!draftOwner||!draftEnabled())return;
+  try{
+    if(input.value)sessionStorage.setItem(draftKey(),input.value);
+    else sessionStorage.removeItem(draftKey());
+  }catch{}
+}
+function setupComposer(owner){
+  // Project completions use the current device list on each refresh. A
+  // textarea has no datalist, so only update the visible button group.
+  if(owner!==draftOwner){
+    draftOwner=owner;
+    document.getElementById('pm-draft').checked=draftEnabled();
+    try{input.value=draftEnabled()?sessionStorage.getItem(draftKey())??'':'';}catch{}
+  }
+  updateProjectControls();
+}
+function clearConversationMemory(){
+  exportAbort?.abort();
+  historyGeneration++;archived=[];archivedTickets=[];historyRevision=0;archiveCursor=null;endPlanning('');
+  document.getElementById('pm-history-output').replaceChildren();
+  document.getElementById('pm-completions').replaceChildren();
+}
+function updateProjectControls(){
+  const match=/^@([^\s]*)$/u.exec(input.value);
+  const host=document.getElementById('pm-completions');
+  host.replaceChildren();
+  if(!match||!view||busy)return;
+  const aliases=[...new Set(view.devices.flatMap(device=>device.ceiling.projects))]
+    .filter(alias=>alias.startsWith(match[1])).slice(0,8);
+  for(const alias of aliases){
+    const button=document.createElement('button');
+    button.type='button';button.textContent='@'+alias;
+    button.onclick=()=>{input.value='@'+alias+' ';input.focus();saveDraft();controls();host.replaceChildren();};
+    host.append(button);
+  }
+}
+
+function pmTicketLink(id){
+  const link=document.createElement('a');
+  link.textContent=pmText('打开工单详情','Open ticket details');
+  link.href='/ticket?'+new URLSearchParams({id});
+  return link;
+}
+
+async function readHistory(reset=false){
+  if(!usable())return;
+  const generation=++historyGeneration;
+  const host=document.getElementById('pm-history-output');
+  const q=document.getElementById('pm-history-search').value.trim();
+  const project=document.getElementById('pm-history-project').value.trim();
+  const state=document.getElementById('pm-history-state').value;
+  const device=document.getElementById('pm-history-device').value.trim();
+  const params=new URLSearchParams({q,project,state,device});
+  const date=document.getElementById('pm-history-from').value;
+  const end=document.getElementById('pm-history-to').value;
+  if(date)params.set('from',String(Date.parse(date+'T00:00:00Z')));
+  if(end)params.set('to',String(Date.parse(end+'T23:59:59.999Z')));
+  if(!reset&&archiveCursor!=null)params.set('before',String(archiveCursor));
+  try{
+    const response=await fetch('/api/pm/history?'+params,{headers:accountHeaders(),signal:AbortSignal.timeout(8000),cache:'no-store'});
+    if(generation!==historyGeneration)return;
+    if(response.status===401)return leave(pmText('登录已过期，请重新登录。','Sign in again to continue.'));
+    if(!response.ok)throw Error();
+    const data=await response.json();
+    if(generation!==historyGeneration)return;
+    archived=reset?data.messages:archived.concat(data.messages);
+    if(reset){archivedTickets=data.tickets;historyRevision=data.revision;}
+    archiveCursor=data.before;
+    const content=document.createDocumentFragment();
+    for(const message of archived){
+      const row=document.createElement('article');
+      const time=document.createElement('time');time.dateTime=new Date(message.at).toISOString();time.textContent=new Date(message.at).toLocaleString();
+      const text=document.createElement('p');text.textContent=message.text;
+      row.append(time,text);if(message.taskId)row.append(pmTicketLink(message.taskId));content.append(row);
+    }
+    for(const ticket of archivedTickets){
+      const row=document.createElement('p');
+      if(ticket.state==='queued'&&!ticket.device){
+        const label=document.createElement('label');
+        const box=document.createElement('input');box.type='checkbox';box.value=ticket.taskId;
+        box.setAttribute('data-pm-queued','');
+        label.append(box,ticket.objective);row.append(label);
+      }else row.append(ticket.objective);
+      row.append(' · ',pmTicketLink(ticket.taskId));content.append(row);
+    }
+    host.replaceChildren(content);
+    if(!host.childElementCount)host.textContent=pmText('没有匹配的对话或工单。','No matching messages or tickets.');
+    document.getElementById('pm-history-more').hidden=archiveCursor==null;
+  }catch{if(generation===historyGeneration)host.textContent=pmText('历史读取失败，请重试。','Could not load history. Try again.');}
+}
+
+stopButton().onclick=stopPlanning;
+document.getElementById('pm-draft').onchange=event=>{
+  try{
+    sessionStorage.setItem(draftMode,event.target.checked?'on':'off');
+    if(!event.target.checked&&draftOwner)sessionStorage.removeItem(draftKey());
+    else saveDraft();
+  }catch{}
+};
+document.getElementById('pm-history-form').onsubmit=event=>{event.preventDefault();void readHistory(true);};
+document.getElementById('pm-history-more').onclick=()=>void readHistory();
+document.getElementById('pm-history-toggle').onclick=()=>{
+  const dialog=document.getElementById('pm-history');
+  dialog.showModal();void readHistory(true);
+};
+document.getElementById('pm-history-clear').onclick=()=>{
+  const dialog=document.getElementById('pm-clear-history');
+  dialog.showModal();
+};
+document.getElementById('pm-clear-history-confirm').onclick=async()=>{
+  document.getElementById('pm-clear-history').close();
+  try{
+    const response=await fetch('/api/pm/history/clear',{method:'POST',headers:{...accountHeaders(),'content-type':'application/json'},
+      body:'{"confirmed":true}',signal:AbortSignal.timeout(8000)});
+    if(!response.ok)throw Error();
+    await refresh();await readHistory(true);
+  }catch{warn(pmText('无法清空对话。','Could not clear conversation.'));}
+};
+
+document.getElementById('pm-history-cancel-queued').onclick=()=>{
+  const selected=[...document.querySelectorAll('[data-pm-queued]:checked')].map(input=>input.value);
+  if(!selected.length){
+    document.getElementById('pm-history-bulk-status').textContent=pmText('请先选择未派发工单。','Select unassigned tickets first.');
+    return;
+  }
+  const dialog=document.getElementById('pm-cancel-queued');
+  document.getElementById('pm-cancel-queued-body').textContent=pmText(
+    `将取消 ${selected.length} 项尚未分配设备的工单。`,
+    `Cancel ${selected.length} tickets that have no assigned device.`);
+  const confirmed=document.getElementById('pm-cancel-queued-confirm');
+  const expectedRevision=historyRevision;
+  confirmed.onclick=async()=>{
+    dialog.close();
+    const status=document.getElementById('pm-history-bulk-status');
+    try{
+      const res=await fetch('/api/pm/tickets/cancel-queued',{method:'POST',headers:{...accountHeaders(),'content-type':'application/json'},
+        body:JSON.stringify({taskIds:selected,expectedRevision,confirmed:true}),signal:AbortSignal.timeout(8000)});
+      if(!res.ok)throw Error();
+      await refresh();await readHistory(true);
+      status.textContent=pmText('已取消选中的未派工单。','Cancelled the selected unassigned tickets.');
+    }catch{status.textContent=pmText('工单可能已更新，请刷新并重新核对。','Tickets may have changed. Refresh and review them again.');}
+  };
+  dialog.showModal();
+};
+
+document.getElementById('pm-history-export').onclick=async event=>{
+  const button=event.currentTarget;
+  const status=document.getElementById('pm-history-export-status');
+  const owner=account;
+  const controller=new AbortController();
+  exportAbort?.abort();
+  exportAbort=controller;
+  button.disabled=true;
+  let before=null;
+  const chunks=[];
+  try{
+    do{
+      const url='/api/pm/history/export'+(before==null?'':'?'+new URLSearchParams({before:String(before)}));
+      const response=await fetch(url,{headers:accountHeaders(),cache:'no-store',signal:controller.signal});
+      if(account!==owner||controller.signal.aborted)return;
+      if(response.status===401){leave(pmText('登录已过期，请重新登录。','Sign in again to continue.'));return;}
+      if(!response.ok)throw Error();
+      const page=await response.json();
+      if(account!==owner||controller.signal.aborted)return;
+      chunks.push(...page.messages.map(message=>JSON.stringify(message)+'\n'));
+      before=page.before;
+      status.textContent=pmText(`正在导出 · ${chunks.length} 条`,`Exporting · ${chunks.length} messages`);
+    }while(before!=null);
+    const href=URL.createObjectURL(new Blob(chunks,{type:'application/x-ndjson'}));
+    const link=document.createElement('a');link.href=href;link.download='kiana-pm-history.ndjson';
+    document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(href),1000);
+    status.textContent=pmText(`已导出 ${chunks.length} 条消息。`,`Exported ${chunks.length} messages.`);
+  }catch{
+    if(!controller.signal.aborted)status.textContent=pmText('导出未完成，请重试。','Export did not complete. Try again.');
+  }finally{
+    if(exportAbort===controller)exportAbort=null;
+    button.disabled=false;
+  }
+};

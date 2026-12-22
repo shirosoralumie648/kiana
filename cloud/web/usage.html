@@ -4,33 +4,32 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>托管模型用量 · Kiana</title>
-  <link rel="stylesheet" href="/account.css">
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-data.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
   <script type="module" src="/usage.js"></script>
 </head>
-<body class="pair-page">
-  <main class="sheet usage-sheet">
-    <a class="brand" href="/">Kiana</a>
-    <h1>托管模型用量</h1>
-    <p id="status" role="status">正在读取今天的记录…</p>
-    <a class="button primary" href="/api/auth/github" id="login" hidden>登录 Kiana</a>
-    <section id="stats" hidden>
-      <h2>今日请求数</h2>
-      <p class="counter"><strong id="requests"></strong> / <span id="limit"></span> 次</p>
-      <progress id="bar" aria-label="今天已使用的请求额度"></progress>
-      <dl>
-        <div><dt>成功请求</dt><dd id="succeeded"></dd></div>
-        <div><dt>输入 token</dt><dd id="input"></dd></div>
-        <div><dt>输出 token</dt><dd id="output"></dd></div>
-      </dl>
-      <section id="breakdown" hidden aria-labelledby="protocol-heading">
-        <h2 id="protocol-heading">按接口统计</h2>
-        <dl id="protocols"></dl>
-      </section>
-      <p id="incomplete" class="warning" hidden></p>
-      <p>请求转交给后端时计入额度。这里仅统计托管模型。自有渠道的请求可在终端通过 /usage 查看。</p>
-    </section>
-    <button id="refresh" type="button">刷新用量</button>
-    <p><a href="/pm">个人管家</a> · <a href="/backups">加密备份</a></p>
-  </main>
+<body data-console-page="usage">
+<main id="console-main">
+  <h1>托管模型用量</h1>
+  <p>仅统计 Kiana 托管模型。费用按目录参考价估算，以供应商账单为准。</p>
+  <form id="filters" class="console-data-controls">
+    <label>范围<select id="period"><option value="1">过去 24 小时</option><option value="7">过去 7 天</option><option value="30" selected>过去 30 天</option><option value="90">过去 90 天</option><option value="custom">自定义</option></select></label>
+    <div id="dates" hidden></div>
+    <label>时间显示<select id="timezone"><option value="utc">UTC</option><option value="local">本地时间</option></select></label>
+    <label>拆分维度<select id="dimension"><option value="day">按天</option><option value="model">按模型</option><option value="api">按协议</option><option value="device">按设备</option><option value="source">按来源</option></select></label>
+    <button id="refresh" type="submit">刷新</button>
+    <a id="download" hidden>导出 CSV</a>
+  </form>
+  <div id="state" role="status">正在加载用量…</div>
+  <section id="stats" hidden aria-labelledby="today-heading"><h2 id="today-heading">今日请求额度</h2><p><strong id="requests"></strong> / <span id="limit"></span> 次 · <span id="reset"></span></p></section>
+  <section id="quota" aria-label="多档用量额度"></section>
+  <section id="summary" class="console-data-section" aria-label="用量概览"></section>
+  <section id="breakdown" hidden aria-labelledby="protocol-heading"><h2 id="protocol-heading">按接口统计</h2><dl id="protocols" class="console-data-summary"></dl></section>
+  <section id="comparison" class="console-data-section" aria-label="上一周期对比"></section>
+  <section id="trend" class="console-data-chart console-data-section" aria-label="请求数图表"></section>
+  <section id="table" class="console-data-section" aria-label="用量数据表"></section>
+</main>
 </body>
 </html>

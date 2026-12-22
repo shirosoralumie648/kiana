@@ -29,6 +29,7 @@ kiana backup now [--json]
 kiana backup restore [会话 ID、项目别名或备份 ID] [--copy|--skip-existing] [--json]
 kiana backup key export <新文件>
 kiana backup key import <私密文件>
+kiana backup key rotate <旧密钥归档文件> --confirm-empty-cloud
 
 默认关闭。使用 kiana config set backup.enabled true 后会自动备份对话文本。
 backup.content 可选 text 或 full，full 另存工具记录与压缩摘要。
@@ -190,6 +191,15 @@ async fn command(words: &[&str], offline: bool, as_json: bool, output: &Output) 
                 server.vault(),
             )?;
             Ok("恢复密钥已保存。可执行 kiana backup restore。".into())
+        }
+        ["key", "rotate", archive, "--confirm-empty-cloud"] => {
+            let _guard = lock(&dir)?;
+            let server = Remote::connect(device()?).await?;
+            if !server.heads.is_empty() {
+                return Err("云端还有备份。请先在网页备份页核对并清空旧备份。".into());
+            }
+            keys::rotate(&dir, &keys::account(&server.session), Path::new(archive))?;
+            Ok("已创建新备份密钥。请导出新的恢复密钥，并执行 kiana backup now。".into())
         }
         ["restore", args @ ..] => {
             let _guard = lock(&dir)?;

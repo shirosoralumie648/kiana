@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>模型 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-data.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/models.js"></script>
+</head>
+<body data-console-page="models">
+  <main id="console-main" class="console-page-content">
+    <h1 id="models-title">模型</h1>
+    <div id="model-status" role="status"></div>
+    <div class="console-data-controls">
+      <label><span id="search-title">搜索</span><input id="model-search" type="search"></label>
+      <label><span id="ability-title">能力</span>
+        <select id="model-ability"><option value="">全部</option><option value="image">图片</option>
+          <option value="reasoning">推理</option><option value="planner">管家规划</option></select></label>
+      <label><span id="order-title">排序</span>
+        <select id="model-order"><option value="">名称</option><option value="low">输入价格从低到高</option></select></label>
+    </div>
+    <div id="model-cards" class="console-grid"></div>
+    <section id="model-compare" hidden aria-labelledby="compare-title">
+      <h2 id="compare-title">比较模型</h2><div id="comparison"></div>
+    </section>
+    <section id="model-trial" hidden aria-labelledby="trial-title">
+      <h2 id="trial-title">在线试用</h2>
+      <p id="trial-policy">试用使用账号额度。内容不保存到 Kiana 日志或管家记录。</p>
+      <form id="trial-form">
+        <label><span id="trial-label">输入一句话</span><textarea id="trial-prompt" required maxlength="1024"></textarea></label>
+        <button id="trial-submit" type="submit">发送</button>
+        <button id="trial-stop" type="button" hidden>停止</button>
+      </form>
+      <p id="trial-status" role="status"></p>
+      <pre id="trial-output" tabindex="0"></pre>
+    </section>
+  </main>
+</body>
+</html>

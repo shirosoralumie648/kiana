@@ -9,6 +9,18 @@ const dispatch=(to,id='task-1')=>({
   summary:'read',payload:{path:'readme'}
 });
 
+test('OAuth honors a local bookmarked destination and rejects external redirects',{timeout:150000},async t=>{
+  const {browser}=await startCloud(t);
+  for(const [input,expected] of [
+    ['/usage?from=2026-01-01#history','/usage?from=2026-01-01#history'],
+    ['/pm#needs','/pm#needs'],
+    ['//external.invalid','/pm'],
+    ['/\\external.invalid','/pm'],
+    ['https://external.invalid','/pm'],
+    ['/%2fexternal.invalid','/pm']
+  ]) assert.equal((await browser(42,input)).location,expected);
+});
+
 test('GitHub login, browser consent, live Mesh, isolation and revocation',{timeout:150000},async t=>{
   const {send,browser,enroll,connect,log}=await startCloud(t);
   const owner=await browser(), other=await browser(99);
@@ -73,4 +85,23 @@ test('GitHub login, browser consent, live Mesh, isolation and revocation',{timeo
   assert.equal((await report(events)).status,204);
   assert.equal((await report({...events,prompt:'not allowed'})).status,400);
   assert.equal((await report({...events,events:[{event:'tool',count:1,path:'private'}]})).status,400);
+});
+
+test('console appearance and setup visibility persist only in the current account',
+  {timeout:150000},async t=>{
+  const {send,browser}=await startCloud(t);
+  const owner=await browser(51);
+  const other=await browser(52);
+  const endpoint='/api/account/preferences';
+  assert.equal((await send(endpoint)).status,401);
+  const change=body=>send(endpoint,{cookie:owner.cookie,method:'PUT',data:body});
+  assert.equal((await change({theme:'dark',language:'en',setupHidden:true})).status,200);
+  assert.equal((await change({theme:'inline-css'})).status,400);
+  assert.equal((await send(endpoint,{cookie:owner.cookie,method:'PUT',data:{theme:'light'},
+    headers:{origin:'https://external.invalid'}})).status,403);
+  const reopened=await browser(51);
+  assert.deepEqual(await (await send(endpoint,reopened)).json(),{theme:'dark',language:'en',setupHidden:1});
+  assert.deepEqual(await (await send(endpoint,other)).json(),{theme:null,language:null,setupHidden:0});
+  assert.equal((await change({setupHidden:false})).status,200);
+  assert.deepEqual(await (await send(endpoint,reopened)).json(),{theme:'dark',language:'en',setupHidden:0});
 });

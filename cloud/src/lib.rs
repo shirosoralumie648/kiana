@@ -5,6 +5,8 @@ mod catalog;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod domain;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod quota_clock;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod route;
 
 #[cfg(target_arch = "wasm32")]

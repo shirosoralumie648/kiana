@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>管理后台 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-data.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/admin.js"></script>
+</head>
+<body data-console-page="admin">
+  <main id="console-main" class="console-page-content">
+    <h1>管理后台</h1>
+    <p id="admin-status" role="status"></p>
+    <div id="admin-content" hidden>
+      <p><a href="/telemetry">匿名遥测</a></p>
+      <form id="admin-config">
+        <fieldset>
+          <legend>服务配置</legend>
+          <label>新账号注册
+            <select id="register"><option value="open">开放</option><option value="allowlist">仅限名单</option><option value="closed">停止注册</option></select>
+          </label>
+          <label>准入 GitHub 数字 ID（逗号分隔）<input id="admin-allowlist"></label>
+          <label>默认每日请求上限<input id="daily-limit" type="number" min="1" max="1000000"></label>
+          <label>目录模型 ID（按顺序，逗号分隔）<input id="admin-models"></label>
+          <button id="env-models" type="button">使用部署目录</button>
+          <button type="submit">保存配置</button>
+          <button id="rollback" type="button">恢复上一版本</button>
+        </fieldset>
+      </form>
+      <h2>部署已登记模型</h2>
+      <div id="admin-model-list"></div>
+      <h2>账号和近期托管用量</h2>
+      <div id="admin-accounts"></div>
+      <h2>近期按模型用量</h2>
+      <div id="admin-model-usage"></div>
+      <h2>操作记录</h2>
+      <label>筛选类别
+        <select id="audit-kind"><option value="all">全部</option><option value="config">配置</option><option value="accounts">账号</option></select>
+      </label>
+      <button id="audit-export" type="button">导出当前页</button>
+      <div id="admin-audit"></div>
+    </div>
+  </main>
+</body>
+</html>

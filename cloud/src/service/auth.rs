@@ -9,7 +9,9 @@ use super::db::{ms, one, rate, run};
 use super::http::*;
 use crate::domain::{digest, loopback, nonce, valid_code};
 
-const SESSION_TTL: u64 = 8 * 60 * 60;
+pub(super) const SESSION_TTL: u64 = 8 * 60 * 60;
+const ABSOLUTE_TTL: u64 = 7 * 24 * 60 * 60;
+const RECENT_MS: u64 = 10 * 60_000;
 const PROVIDER_ERROR: Fault = Fault(502, "github_login_failed");
 pub const COOKIE: &str = "kiana_session";
 
@@ -54,7 +56,9 @@ pub async fn identify(
         return one(
             db,
             "SELECT account_id,id AS device_id,expires_at,persistent FROM devices
-            WHERE token_digest=? AND revoked_at IS NULL AND expires_at>?",
+            WHERE token_digest=? AND revoked_at IS NULL AND expires_at>?
+            AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=devices.account_id AND disabled=1)
+            AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=devices.account_id AND started_at IS NOT NULL)",
             &[digest(token).into(), ms(now())],
         )
         .await?
@@ -64,14 +68,78 @@ pub async fn identify(
         return Err(DENIED);
     }
     let token = cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?;
-    one(
-        db,
-        "SELECT account_id,NULL AS device_id,expires_at,1 AS persistent FROM browser_sessions
-        WHERE digest=? AND expires_at>?",
-        &[digest(&token).into(), ms(now())],
-    )
-    .await?
-    .ok_or(UNAUTHORIZED)
+    let token_digest = digest(&token);
+    let at = now();
+    let user = session(db, &token_digest, at).await?.ok_or(UNAUTHORIZED)?;
+    if one::<serde_json::Value>(db,
+        "SELECT 1 AS present FROM browser_sessions WHERE digest=?1 AND coalesce(last_used_at,0) <= ?2",
+        &[token_digest.as_str().into(),ms(at.saturating_sub(300_000))]).await?.is_some() {
+        renew(db,&token_digest,at).await?;
+        return session(db,&token_digest,at).await?.ok_or(UNAUTHORIZED);
+    }
+    Ok(user)
+}
+
+async fn session(db: &D1Database, digest: &str, at: u64) -> Api<Option<Principal>> {
+    one(db,"SELECT account_id,NULL AS device_id,expires_at,1 AS persistent FROM browser_sessions
+        WHERE digest=?1 AND expires_at>?2
+        AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=browser_sessions.account_id AND disabled=1)
+        AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=browser_sessions.account_id AND started_at IS NOT NULL)",
+        &[digest.into(),ms(at)]).await
+}
+
+pub(super) async fn renew(db: &D1Database, digest: &str, at: u64) -> Api<()> {
+    db.batch(vec![
+        super::db::stmt(db,"UPDATE browser_sessions SET last_used_at=?2,expires_at=min(absolute_at,?3)
+         WHERE digest=?1 AND expires_at>?2 AND absolute_at>?2
+         AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=browser_sessions.account_id AND started_at IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=browser_sessions.account_id AND disabled=1)",
+         &[digest.into(),ms(at),ms(at+1000*SESSION_TTL)])?,
+        super::db::stmt(db,"UPDATE pm_push SET expires_at=(SELECT expires_at FROM browser_sessions WHERE digest=?1)
+          WHERE session_digest=?1 AND EXISTS(SELECT 1 FROM browser_sessions WHERE digest=?1 AND last_used_at=?2 AND expires_at>?2)",
+          &[digest.into(),ms(at)])?,
+    ]).await?;
+    Ok(())
+}
+
+pub(super) async fn require_recent(req: &Request, db: &D1Database, user: &Principal) -> Api<()> {
+    user.browser()?;
+    let token = cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?;
+    let at = now();
+    one::<serde_json::Value>(db,"SELECT 1 AS present FROM browser_sessions
+       WHERE digest=?1 AND account_id=?2 AND expires_at>?3 AND created_at BETWEEN ?4 AND ?3
+       AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=?2 AND started_at IS NOT NULL)
+       AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=?2 AND disabled=1)",
+       &[digest(&token).into(),user.account_id.as_str().into(),ms(at),ms(at.saturating_sub(RECENT_MS))]).await?
+       .map(|_|()).ok_or(Fault(403,"recent_login_required"))
+}
+
+fn client_families(agent: &str) -> (&'static str, &'static str) {
+    let browser = if agent.contains("Edg/") {
+        "Edge"
+    } else if agent.contains("Firefox/") {
+        "Firefox"
+    } else if agent.contains("Chrome/") || agent.contains("CriOS/") {
+        "Chrome"
+    } else if agent.contains("Safari/") {
+        "Safari"
+    } else {
+        "Other"
+    };
+    let os = if agent.contains("Android") {
+        "Android"
+    } else if agent.contains("iPhone") || agent.contains("iPad") {
+        "iOS"
+    } else if agent.contains("Windows") {
+        "Windows"
+    } else if agent.contains("Mac OS X") {
+        "macOS"
+    } else if agent.contains("Linux") {
+        "Linux"
+    } else {
+        "Other"
+    };
+    (browser, os)
 }
 
 struct Github {
@@ -184,10 +252,38 @@ impl Github {
     }
 }
 
+fn console_return(raw: &str) -> Option<&str> {
+    let path = raw.split(['?', '#']).next()?;
+    if raw.len() > 1024
+        || raw.chars().any(|ch| ch.is_control() || ch == '\\')
+        || !matches!(
+            path,
+            "/" | "/overview"
+                | "/setup"
+                | "/welcome"
+                | "/pm"
+                | "/usage"
+                | "/requests"
+                | "/models"
+                | "/devices"
+                | "/backups"
+                | "/settings"
+                | "/keys"
+                | "/account"
+                | "/pair"
+        )
+    {
+        return None;
+    }
+    Some(raw)
+}
+
 pub async fn start(req: &Request, env: &Env, db: &D1Database, origin: &str) -> Api {
     let github = Github::from_env(env, origin)?;
     rate(db, "github/start", 1200).await?;
-    let code = query(&req.url()?, "user_code").filter(|c| valid_code(c));
+    let request_url = req.url()?;
+    let code = query(&request_url, "user_code").filter(|c| valid_code(c));
+    let return_path = query(&request_url, "return").filter(|value| console_return(value).is_some());
     let state = nonce();
     let verifier = nonce();
     let mut url =
@@ -203,12 +299,13 @@ pub async fn start(req: &Request, env: &Env, db: &D1Database, origin: &str) -> A
         .append_pair("code_challenge", &digest(&verifier));
     run(
         db,
-        "INSERT INTO oauth_flows(state_digest,verifier,user_code,expires_at) VALUES (?,?,?,?)",
+        "INSERT INTO oauth_flows(state_digest,verifier,user_code,expires_at,return_path) VALUES (?,?,?,?,?)",
         &[
             digest(&state).into(),
             verifier.into(),
             code.map_or(wasm_bindgen::JsValue::NULL, Into::into),
             ms(now() + 300_000),
+            return_path.map_or(wasm_bindgen::JsValue::NULL, Into::into),
         ],
     )
     .await?;
@@ -222,6 +319,7 @@ pub async fn callback(req: &Request, env: &Env, db: &D1Database, origin: &str) -
     struct Flow {
         verifier: String,
         user_code: Option<String>,
+        return_path: Option<String>,
     }
     #[derive(Deserialize)]
     struct Account {
@@ -235,12 +333,32 @@ pub async fn callback(req: &Request, env: &Env, db: &D1Database, origin: &str) -
     let code = query(&url, "code")
         .filter(|v| !v.is_empty() && v.len() < 1024)
         .ok_or(DENIED)?;
-    let flow:Flow=one(db, "DELETE FROM oauth_flows WHERE state_digest=? AND expires_at>? RETURNING verifier,user_code",
+    let flow:Flow=one(db, "DELETE FROM oauth_flows WHERE state_digest=? AND expires_at>? RETURNING verifier,user_code,return_path",
         &[digest(&state).into(),ms(now())]).await.map_err(|_|Fault(503,"oauth_consume_failed"))?.ok_or(DENIED)?;
     let github_id = Github::from_env(env, origin)?
         .user(origin, &code, &flow.verifier)
         .await
         .map_err(|_| PROVIDER_ERROR)?;
+    let existing: Option<Account> = one(
+        db,
+        "SELECT id FROM accounts WHERE github_id=?",
+        &[github_id.as_str().into()],
+    )
+    .await?;
+    if existing.is_none() && !super::admin::admit_registration(db, &github_id).await? {
+        return Err(DENIED);
+    }
+    if let Some(existing) = &existing
+        && one::<serde_json::Value>(
+            db,
+            "SELECT disabled FROM admin_account_controls WHERE account_id=? AND disabled=1",
+            &[existing.id.as_str().into()],
+        )
+        .await?
+        .is_some()
+    {
+        return Err(DENIED);
+    }
     let account: Account = one(
         db,
         "INSERT INTO accounts (id,github_id,created_at) VALUES (?,?,?)
@@ -255,23 +373,24 @@ pub async fn callback(req: &Request, env: &Env, db: &D1Database, origin: &str) -
     .map_err(|_| Fault(503, "account_write_failed"))?
     .ok_or(UNAUTHORIZED)?;
     let token = nonce();
-    run(
-        db,
-        "INSERT INTO browser_sessions (digest,account_id,expires_at) VALUES (?,?,?)",
-        &[
-            digest(&token).into(),
-            account.id.into(),
-            ms(now() + 1000 * SESSION_TTL),
-        ],
-    )
-    .await
-    .map_err(|_| Fault(503, "session_write_failed"))?;
+    let at = now();
+    let user_agent = req.headers().get("User-Agent")?.unwrap_or_default();
+    let (browser, os) = client_families(&user_agent);
+    run(db, "INSERT INTO browser_sessions(digest,account_id,expires_at,id,created_at,last_used_at,absolute_at,browser,os)
+      VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8)",
+      &[digest(&token).into(),account.id.into(),ms(at+1000*SESSION_TTL),uuid::Uuid::new_v4().to_string().into(),
+          ms(at),ms(at+1000*ABSOLUTE_TTL),browser.into(),os.into()]).await
+      .map_err(|_|Fault(503,"session_write_failed"))?;
     let location = flow
         .user_code
         .map(|c| format!("/pair?user_code={c}"))
+        .or_else(|| {
+            flow.return_path
+                .filter(|path| console_return(path).is_some())
+        })
         .unwrap_or_else(|| "/pm".into());
     let mut reply = redirect(&location)?;
-    set_cookie(&mut reply, origin, COOKIE, &token, SESSION_TTL)?;
+    set_cookie(&mut reply, origin, COOKIE, &token, ABSOLUTE_TTL)?;
     set_cookie(&mut reply, origin, "kiana_flow", "", 0)?;
     Ok(reply)
 }
@@ -288,4 +407,28 @@ pub async fn logout(req: &Request, db: &D1Database, origin: &str, account: &Prin
     let mut reply = Response::empty()?.with_status(204);
     set_cookie(&mut reply, origin, COOKIE, "", 0)?;
     Ok(reply)
+}
+
+#[cfg(test)]
+mod console_redirect_tests {
+    use super::console_return;
+
+    #[test]
+    fn console_oauth_returns_only_to_known_local_paths() {
+        for valid in ["/", "/usage?period=7d#details", "/pm#needs", "/pair"] {
+            assert_eq!(console_return(valid), Some(valid));
+        }
+        for bad in [
+            "//bad.test",
+            "/\\bad.test",
+            "https://bad.test",
+            "/%2f/bad",
+            "/pm/../../outside",
+            "/api/auth/github",
+            "/pm\r\nX-Test:1",
+            "/pm\\evil",
+        ] {
+            assert_eq!(console_return(bad), None, "{bad:?}");
+        }
+    }
 }

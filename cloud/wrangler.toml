@@ -32,3 +32,6 @@ class_name = "Account"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Account"]
+
+[triggers]
+crons = ["*/15 * * * *"]

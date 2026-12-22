@@ -1,14 +1,15 @@
 //! Account-scoped inference. An operator names the upstream and its secret
 //! binding. User input never supplies a destination or upstream credentials.
 use super::{
-    db::{ms, run, stmt},
+    db::{ms, stmt},
     http::*,
+    quota,
 };
 use crate::{
-    catalog::{self, Meter, Model},
+    catalog::{Meter, Model},
     domain::{digest, loopback, nonce},
 };
-use futures::StreamExt;
+mod logging;
 use kiana_json::js_object::stringify;
 use kiana_protocol::hosted::{GEMINI, MESSAGES, Route};
 use serde_json::{Value, json};
@@ -25,12 +26,19 @@ fn local(origin: &str) -> bool {
     Url::parse(origin).is_ok_and(|u| loopback(&u))
 }
 
-fn models(env: &Env, origin: &str) -> Api<Vec<Model>> {
-    let raw = value(env, "MODEL_CATALOG").unwrap_or_else(|| "[]".into());
-    catalog::parse(&raw, local(origin)).ok_or(UNAVAILABLE)
+pub(super) async fn planner_protocol(env: &Env, origin: &str, id: &str) -> Api<(String, u32)> {
+    super::admin::active_models(&env.d1("DB")?, env, origin)
+        .await?
+        .into_iter()
+        .find(|model| model.id == id && model.can_plan())
+        .map(|model| (model.api, model.max_tokens))
+        .ok_or(Fault(409, "pm_model_not_available"))
 }
 
-fn limit(env: &Env) -> Api<u32> {
+async fn limit(db: &D1Database, env: &Env, account: &str) -> Api<u32> {
+    if let Some(limit) = super::admin::daily_limit(db, account).await? {
+        return Ok(limit);
+    }
     value(env, "MODEL_REQUESTS_PER_DAY").map_or(Ok(100), |s| s.parse().map_err(|_| UNAVAILABLE))
 }
 
@@ -47,7 +55,8 @@ pub(super) async fn list(req: &Request, env: &Env, origin: &str, provider: &str)
         .is_none_or(|v| v == "chat,image,classifier");
     let mut reference_date = env!("REFERENCE_DATE").to_owned();
     let mut rows = if provider == "kiana" {
-        let rows: Vec<_> = models(env, origin)?
+        let rows: Vec<_> = super::admin::active_models(&env.d1("DB")?, env, origin)
+            .await?
             .iter()
             .map(|m| m.catalog_entry(origin))
             .collect();
@@ -101,7 +110,7 @@ pub(super) async fn usage(db: &D1Database, env: &Env, account: &str) -> Api {
         "SELECT api,count(*) AS requests,coalesce(sum(status=200),0) AS succeeded,
          coalesce(sum(input_tokens),0) AS inputTokens,coalesce(sum(output_tokens),0) AS outputTokens,
          coalesce(sum(status=200 AND input_tokens IS NULL),0) AS unmetered
-         FROM model_requests WHERE account_id=? AND started_ms>=? GROUP BY api ORDER BY api",
+         FROM model_requests WHERE account_id=? AND admitted=1 AND started_ms>=? GROUP BY api ORDER BY api",
         &[account.into(),ms(start)])?.all().await?.results::<Value>()?;
     let mut today = json!({});
     for field in [
@@ -117,24 +126,134 @@ pub(super) async fn usage(db: &D1Database, env: &Env, account: &str) -> Api {
                 .sum::<u64>()
         );
     }
-    json(json!({"limit":limit(env)?,"resetAt":start+DAY,"today":today,"byProtocol":rows}))
+    json(
+        json!({"limit":limit(db,env,account).await?,"resetAt":start+DAY,"today":today,"byProtocol":rows}),
+    )
 }
 
-async fn reserve(db: &D1Database, env: &Env, account: &str, model: &Model) -> Api<String> {
-    let ts = now();
-    let id = nonce();
-    // An atomic conditional insert serializes concurrent requests in D1.
-    // A disconnected client still consumes a request once it is admitted.
-    let changed=run(db,
-        "INSERT INTO model_requests(id,account_id,model,api,started_ms)
-        SELECT ?,?,?,?,? WHERE (SELECT count(*) FROM model_requests WHERE account_id=? AND started_ms>=?) < ?",
-        &[id.clone().into(),account.into(),model.id.as_str().into(),model.api.as_str().into(),ms(ts),
-          account.into(),ms(ts/DAY*DAY),limit(env)?.into()]).await?;
-    if changed == 1 {
-        Ok(id)
+pub(super) struct Caller<'a> {
+    pub account: &'a str,
+    pub device: Option<&'a str>,
+    pub api_key_id: Option<&'a str>,
+    pub source: &'static str,
+}
+
+struct Reservation<'a> {
+    model: &'a Model,
+    stream: bool,
+    id: &'a str,
+    at: u64,
+}
+
+const RESERVE_WITH_WINDOWS: &str = "
+WITH used AS (
+    SELECT coalesce(sum(started_ms>=?12),0) AS day,
+        coalesce(sum(CASE WHEN started_ms>=?14 THEN CASE WHEN ?20 THEN coalesce(cost_micros,quota_reserved_micros,0) ELSE 1 END ELSE 0 END),0) AS five,
+        coalesce(sum(CASE WHEN started_ms>=?16 THEN CASE WHEN ?20 THEN coalesce(cost_micros,quota_reserved_micros,0) ELSE 1 END ELSE 0 END),0) AS week,
+        coalesce(sum(CASE WHEN started_ms>=?18 THEN CASE WHEN ?20 THEN coalesce(cost_micros,quota_reserved_micros,0) ELSE 1 END ELSE 0 END),0) AS month
+    FROM model_requests WHERE account_id=?2 AND admitted=1 AND started_ms>=min(?12,?14,?16,?18)
+), gate AS (
+    SELECT CASE
+        WHEN ?22 IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM account_api_keys k
+            WHERE k.id=?22 AND k.account_id=?2 AND k.expires_at>?5 AND k.disabled_at IS NULL
+              AND (json_array_length(k.models)=0 OR EXISTS(SELECT 1 FROM json_each(k.models) WHERE value=?3))
+              AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=?2 AND disabled=1)
+              AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=?2 AND started_at IS NOT NULL)
+        ) THEN 'api_key_denied'
+        WHEN ?22 IS NOT NULL AND (SELECT count(*) FROM model_requests
+            WHERE account_id=?2 AND api_key_id=?22 AND admitted=1 AND started_ms>=?12)
+            >= (SELECT daily_limit FROM account_api_keys WHERE id=?22 AND account_id=?2)
+            THEN 'api_key_limit'
+        WHEN day>=?13 THEN 'daily_limit'
+        WHEN ?15 IS NOT NULL AND five+?21>?15 THEN 'five_hour'
+        WHEN ?17 IS NOT NULL AND week+?21>?17 THEN 'weekly'
+        WHEN ?19 IS NOT NULL AND month+?21>?19 THEN 'monthly'
+    END AS blocked FROM used
+)
+INSERT INTO model_requests(id,account_id,model,api,started_ms,device_id,source,streamed,
+    price_version,price_snapshot,quota_reserved_micros,admitted,error_class,api_key_id)
+SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,blocked IS NULL,blocked,?22 FROM gate
+RETURNING admitted,error_class";
+
+const RESERVE_DAILY: &str = "
+INSERT INTO model_requests(id,account_id,model,api,started_ms,device_id,source,streamed,
+    price_version,price_snapshot,quota_reserved_micros,admitted)
+SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,
+    (SELECT count(*) FROM model_requests WHERE account_id=?2 AND started_ms>=?12 AND admitted=1) < ?13
+RETURNING admitted,error_class";
+
+async fn reserve(
+    db: &D1Database,
+    env: &Env,
+    caller: &Caller<'_>,
+    request: Reservation<'_>,
+    policy: Option<&quota::Admission>,
+) -> Api<Option<String>> {
+    let Reservation {
+        model,
+        stream,
+        id,
+        at,
+    } = request;
+    let snapshot = logging::price_snapshot(model);
+    let price = digest(&snapshot);
+    let reserved = model.reserve_cost_micros();
+    let null = |amount: Option<u64>| amount.map_or(wasm_bindgen::JsValue::NULL, ms);
+    let mut binds = vec![
+        id.into(),
+        caller.account.into(),
+        model.id.as_str().into(),
+        model.api.as_str().into(),
+        ms(at),
+        caller
+            .device
+            .map_or(wasm_bindgen::JsValue::NULL, Into::into),
+        caller.source.into(),
+        u32::from(stream).into(),
+        price.into(),
+        snapshot.into(),
+        null(reserved),
+        ms(at / DAY * DAY),
+        limit(db, env, caller.account).await?.into(),
+    ];
+    let sql = if let Some(policy) = policy {
+        for window in policy.windows {
+            binds.extend([
+                ms(window.limit.map_or(at, |_| window.start)),
+                null(window.limit),
+            ]);
+        }
+        let charge = if policy.cost_based() {
+            reserved.ok_or(UNAVAILABLE)?
+        } else {
+            1
+        };
+        binds.extend([u32::from(policy.cost_based()).into(), ms(charge)]);
+        binds.push(
+            caller
+                .api_key_id
+                .map_or(wasm_bindgen::JsValue::NULL, Into::into),
+        );
+        RESERVE_WITH_WINDOWS
+    } else if let Some(key) = caller.api_key_id {
+        // Even without account windows, key policy must share the same atomic
+        // insert as the account quota. A NULL window bound disables that gate.
+        for _ in 0..3 {
+            binds.extend([ms(at), wasm_bindgen::JsValue::NULL]);
+        }
+        binds.extend([0_u32.into(), 1_u32.into(), key.into()]);
+        RESERVE_WITH_WINDOWS
     } else {
-        Err(Fault(429, "kiana_daily_limit"))
-    }
+        RESERVE_DAILY
+    };
+    let row: Value = super::db::one(db, sql, &binds).await?.ok_or(UNAVAILABLE)?;
+    Ok((row["admitted"] != 1).then(|| {
+        row["error_class"]
+            .as_str()
+            .unwrap_or("daily_limit")
+            .to_owned()
+    }))
 }
 
 fn prepare(
@@ -185,47 +304,11 @@ fn prepare(
     Ok((upstream, stream))
 }
 
-async fn account_response(
-    db: D1Database,
-    id: String,
-    mut upstream: Response,
-    sse: bool,
-) -> Api<()> {
-    let mut meter = Meter::default();
-    let mut stream = upstream.stream()?;
-    while let Some(chunk) = stream.next().await {
-        meter.feed(&chunk?, sse);
-    }
-    meter.finish();
-    if meter.observed {
-        run(
-            &db,
-            "UPDATE model_requests SET status=200,input_tokens=?,output_tokens=? WHERE id=?",
-            &[meter.input.into(), meter.output.into(), id.into()],
-        )
-        .await?;
-    } else {
-        run(
-            &db,
-            "UPDATE model_requests SET status=200 WHERE id=?",
-            &[id.into()],
-        )
-        .await?;
-    }
-    run(
-        &db,
-        "DELETE FROM model_requests WHERE started_ms<?",
-        &[ms(now().saturating_sub(31 * DAY))],
-    )
-    .await?;
-    Ok(())
-}
-
 pub(super) async fn infer(
     req: &mut Request,
     env: &Env,
     ctx: &Context,
-    account: &str,
+    caller: Caller<'_>,
     origin: &str,
     route: Route<'_>,
 ) -> Api {
@@ -234,53 +317,136 @@ pub(super) async fn infer(
         .model
         .or_else(|| payload["model"].as_str())
         .ok_or(INVALID)?;
-    let model = models(env, origin)?
+    let model = super::admin::active_models(&env.d1("DB")?, env, origin)
+        .await?
         .into_iter()
         .find(|m| m.id == requested && m.api == route.api)
         .ok_or(Fault(400, "model_unavailable"))?;
     let (upstream, stream) = prepare(env, origin, &model, route, payload)?;
     let db = env.d1("DB")?;
-    let id = reserve(&db, env, account, &model).await?;
-    let result = Fetch::Request(upstream).send().await;
+    let id = nonce();
+    let started = now();
+    let policy = quota::windows(&db, env, caller.account, started, true).await?;
+    let blocked = reserve(
+        &db,
+        env,
+        &caller,
+        Reservation {
+            model: &model,
+            stream,
+            id: &id,
+            at: started,
+        },
+        policy.as_ref(),
+    )
+    .await?;
+    let log = logging::RequestLog {
+        ctx,
+        db,
+        id,
+        started,
+    };
+    if let Some(blocked) = blocked {
+        if blocked == "api_key_denied" {
+            return logging::failure(
+                log,
+                403,
+                "rejected",
+                "api_key_denied",
+                Fault(403, "api_key_denied"),
+            );
+        }
+        if blocked == "api_key_limit" {
+            return logging::failure(
+                log,
+                429,
+                "rejected",
+                "api_key_limit",
+                Fault(429, "api_key_limit"),
+            );
+        }
+        if let Some(window) = policy
+            .as_ref()
+            .and_then(|p| p.windows.iter().find(|window| window.name == blocked))
+        {
+            return logging::quota_failure(log, *window);
+        }
+        return logging::failure(
+            log,
+            429,
+            "rejected",
+            "daily_limit",
+            Fault(429, "kiana_daily_limit"),
+        );
+    }
+    let notice = if let Some(policy) = &policy {
+        quota::notice(&log.db, caller.account, policy)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+    if notice.is_some() {
+        let env = env.clone();
+        let account = caller.account.to_owned();
+        ctx.wait_until(async move {
+            let _ = super::push::quota_wake(&env, &account, started).await;
+        });
+    }
+    let result = logging::deadline(Fetch::Request(upstream).send(), started).await;
     let mime = if stream {
         "text/event-stream"
     } else {
         "application/json"
     };
+    if !matches!(&result, Some(Ok(response)) if response.status_code()==200) {
+        super::ops::dependency(super::ops::Dependency::Upstream, false);
+    }
     let mut response = match result {
-        Ok(r)
-            if r.status_code() == 200
-                && r.headers().get("Content-Type")?.is_some_and(|s| {
-                    s.split(';')
-                        .next()
-                        .unwrap_or_default()
-                        .trim()
-                        .eq_ignore_ascii_case(mime)
-                }) =>
+        Some(Ok(mut response))
+            if response.status_code() == 200
+                && response
+                    .headers()
+                    .get("Content-Type")?
+                    .is_some_and(|value| {
+                        value
+                            .split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case(mime)
+                    }) =>
         {
-            r
+            logging::outgoing(log, model, response.stream()?, stream, mime)
         }
-        result => {
-            let status = result.map_or(502, |r| match r.status_code() {
-                400..=599 => r.status_code(),
-                _ => 502,
-            });
-            run(
-                &db,
-                "UPDATE model_requests SET status=? WHERE id=?",
-                &[u32::from(status).into(), id.into()],
-            )
-            .await?;
-            return Err(if status == 429 { LIMIT } else { PROVIDER });
+        Some(Ok(response)) => {
+            let upstream = response.status_code();
+            let (finish, reason) = match upstream {
+                401 | 403 => ("upstream_error", "upstream_auth"),
+                429 => ("upstream_error", "upstream_rate_limit"),
+                400 | 404 | 422 => ("upstream_error", "upstream_request"),
+                408 | 504 => ("timeout", "upstream_timeout"),
+                500..=599 => ("upstream_error", "upstream_server"),
+                _ => ("upstream_error", "upstream_response"),
+            };
+            let fault = if upstream == 429 { LIMIT } else { PROVIDER };
+            logging::failure(log, upstream, finish, reason, fault)
         }
-    };
-    // Tee before delivering any bytes. Never delay first text until the
-    // final usage chunk, and do not copy upstream cookies or diagnostic headers.
-    let tee = response.cloned()?;
-    ctx.wait_until(async move {
-        let _ = account_response(db, id, tee, stream).await;
-    });
-    let mut outgoing = Response::from_body(response.into_parts().1)?;
-    outgoing.headers_mut().set("Content-Type", mime)?;
-    Ok(outgoing)
+        Some(Err(_)) => {
+            logging::failure(log, 502, "upstream_error", "upstream_connection", PROVIDER)
+        }
+        None => logging::failure(
+            log,
+            504,
+            "timeout",
+            "upstream_timeout",
+            Fault(504, "model_upstream_timeout"),
+        ),
+    }?;
+    if let Some(notice) = notice {
+        response
+            .headers_mut()
+            .set("X-Kiana-Quota-Notice", &notice)?;
+    }
+    Ok(response)
 }

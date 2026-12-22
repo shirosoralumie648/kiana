@@ -195,15 +195,6 @@ impl Desk {
                 network,
                 timeout_seconds,
             } => {
-                let text = text.trim();
-                if !text_ok(text, 4096) {
-                    return Err(Error::Invalid);
-                }
-                self.record(now, "user", text.into(), None);
-                if let Some(reply) = self.quick_reply(text, devices) {
-                    self.record(now, "pm", reply, None);
-                    return Ok(out);
-                }
                 let draft = Draft {
                     project,
                     device,
@@ -212,26 +203,42 @@ impl Desk {
                     network,
                     timeout_seconds: timeout_seconds.unwrap_or(3600),
                 };
-                if !(30..=604800).contains(&draft.timeout_seconds)
+                return self.command_message(&request.id, &text, draft, devices, now, advice);
+            }
+            Action::Redispatch {
+                task_id,
+                objective,
+                project,
+                acceptance_criteria,
+                access,
+                network,
+                confirmed,
+            } => {
+                if !confirmed
+                    || !super::store::valid_id(&task_id)
+                    || !valid_alias(&project)
                     || network && access != Access::Execute
                 {
                     return Err(Error::Invalid);
                 }
-                if draft.project.as_deref().is_some_and(|p| !valid_alias(p))
-                    || draft.device.as_deref().is_some_and(|d| !text_ok(d, 256))
-                {
-                    return Err(Error::Invalid);
-                }
-                if let Some(advice) = advice {
-                    return self.execute_plan(&request.id, text, &draft, devices, now, advice);
-                }
-                let steps = draft.steps(text);
-                for (i, step) in steps.into_iter().enumerate() {
-                    let id = format!("pm-{}-{i}", request.id);
-                    if let Some(job) = self.plan(&id, step, &draft, devices, now)? {
-                        out.push(job);
-                    }
-                }
+                let draft = Draft {
+                    project: Some(project),
+                    device: None,
+                    acceptance_criteria,
+                    access,
+                    network,
+                    timeout_seconds: 3600,
+                };
+                let id = format!("pm-{}-0", request.id);
+                let mut ticket = self.new_ticket(&id, &objective, &draft, now)?;
+                ticket.attention = Some("choose_device".into());
+                self.tickets.push(ticket);
+                self.record(
+                    now,
+                    "pm",
+                    "已建立新的工单，核对要求并选择设备后再派工。".into(),
+                    Some(&id),
+                );
             }
             Action::Choose {
                 task_id,
@@ -258,26 +265,7 @@ impl Desk {
                 out.push(self.decide(&task_id, &request_id, decision, reason, confirmed, now)?);
             }
             Action::Cancel { task_id } => {
-                let t = self.active(&task_id, now)?;
-                if let Some(device) = &t.device {
-                    out.push(Outbound {
-                        device: device.clone(),
-                        frame: Frame::TaskCancel {
-                            task_id: task_id.clone(),
-                        },
-                    });
-                }
-                t.cancellation_requested_at = t.device.as_ref().map(|_| now);
-                let notice = if t.cancellation_requested_at.is_some() {
-                    "已取消派工，执行端尚未确认。已执行的操作请在项目中核对。"
-                } else {
-                    "已取消派工，尚未发送到执行设备。"
-                };
-                t.state = State::Cancelled;
-                t.updated_at = now;
-                t.approvals.clear();
-                t.attention = None;
-                self.record(now, "pm", notice.into(), Some(&task_id));
+                out.extend(self.cancel_ticket(&task_id, now)?);
             }
             Action::Model { model } => {
                 if model
@@ -293,6 +281,80 @@ impl Desk {
                     return Err(Error::Invalid);
                 }
                 self.preferences.project = project;
+            }
+        }
+        Ok(out)
+    }
+
+    fn cancel_ticket(&mut self, task_id: &str, now: u64) -> Result<Vec<Outbound>, Error> {
+        let mut out = Vec::new();
+        let t = self.active(task_id, now)?;
+        if let Some(device) = &t.device {
+            out.push(Outbound {
+                device: device.clone(),
+                frame: Frame::TaskCancel {
+                    task_id: task_id.to_owned(),
+                },
+            });
+        }
+        t.cancellation_requested_at = t.device.as_ref().map(|_| now);
+        let notice = if t.cancellation_requested_at.is_some() {
+            "已取消派工，执行端尚未确认。已执行的操作请在项目中核对。"
+        } else {
+            "已取消派工，尚未发送到执行设备。"
+        };
+        t.state = State::Cancelled;
+        t.updated_at = now;
+        t.approvals.clear();
+        t.attention = None;
+        self.record(now, "pm", notice.into(), Some(task_id));
+        Ok(out)
+    }
+
+    fn command_message(
+        &mut self,
+        request_id: &str,
+        text: &str,
+        draft: Draft,
+        devices: &[Device],
+        now: u64,
+        advice: Option<Advice>,
+    ) -> Result<Vec<Outbound>, Error> {
+        let text = text.trim();
+        if !text_ok(text, 4096) {
+            return Err(Error::Invalid);
+        }
+        self.record(now, "user", text.into(), None);
+        if let Some(reply) = self.quick_reply(text, devices) {
+            self.record(now, "pm", reply, None);
+            return Ok(Vec::new());
+        }
+        if !(30..=604800).contains(&draft.timeout_seconds)
+            || draft.network && draft.access != Access::Execute
+            || draft
+                .project
+                .as_deref()
+                .is_some_and(|project| !valid_alias(project))
+            || draft
+                .device
+                .as_deref()
+                .is_some_and(|device| !text_ok(device, 256))
+        {
+            return Err(Error::Invalid);
+        }
+        if let Some(advice) = advice {
+            return self.execute_plan(request_id, text, &draft, devices, now, advice);
+        }
+        let mut out = Vec::new();
+        for (index, step) in draft.steps(text).into_iter().enumerate() {
+            if let Some(job) = self.plan(
+                &format!("pm-{request_id}-{index}"),
+                step,
+                &draft,
+                devices,
+                now,
+            )? {
+                out.push(job);
             }
         }
         Ok(out)

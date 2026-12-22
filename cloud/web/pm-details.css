@@ -1,0 +1,13 @@
+#pm-history-toggle { margin: .8rem 0; }
+#pm-history-output, #pm-history-form { overflow-wrap:anywhere; }
+#pm-history-form { display:flex; flex-wrap:wrap; gap:.55rem; }
+#pm-history-form input, #pm-history-form select { max-width:100%; }
+#pm-history-output article { margin:1rem 0; }
+#pm-phase { display:inline-block; min-block-size:1.3em; }
+#pm-draft-label { display:inline-flex; gap:.35rem; font-size:.85rem; }
+#pm-completions { display:flex; flex-wrap:wrap; gap:.4rem; }
+.answer, .user { min-width:0; overflow-wrap:anywhere; }
+.answer pre { max-width:100%; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+.answer p { margin:.45em 0; }
+.pm-rich-table { max-width:100%; overflow:auto; }
+.pm-rich-table th, .pm-rich-table td { border:1px solid currentColor; padding:.3rem; }

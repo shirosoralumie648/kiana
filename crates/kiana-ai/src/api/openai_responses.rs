@@ -964,12 +964,13 @@ fn done_reason(stop_reason: StopReason) -> DoneReason {
 async fn run_responses(
     model: &Model,
     context: &TranscriptContext,
-    options: &OpenAIResponsesOptions,
+    options: &mut OpenAIResponsesOptions,
     output: &mut AssistantMessage,
     stream: &AssistantMessageEventStream,
     compat: &OpenAIResponsesCompat,
     configuration_update_effort: Option<String>,
 ) {
+    let hosted_failure = super::hosted_request_id::HostedFailure::bind(model, &mut options.base);
     let result = run_responses_inner(
         model,
         context,
@@ -1018,6 +1019,9 @@ async fn run_responses(
             error_message
         },
     );
+    if let Some(message) = output.error_message.take() {
+        output.error_message = Some(hosted_failure.message(message, aborted));
+    }
     // 事件 reason 与 stop_reason 同源：消费方只看事件也能区分取消与失败。
     let reason = if aborted {
         ErrorReason::Aborted
@@ -1053,7 +1057,7 @@ pub fn stream(
     context: &TranscriptContext,
     options: impl Into<OpenAIResponsesOptions>,
 ) -> AssistantMessageEventStream {
-    let options = options.into();
+    let mut options = options.into();
     let stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -1078,7 +1082,7 @@ pub fn stream(
         run_responses(
             &model,
             &normalized_context,
-            &options,
+            &mut options,
             &mut output,
             &stream_for_task,
             &compat,

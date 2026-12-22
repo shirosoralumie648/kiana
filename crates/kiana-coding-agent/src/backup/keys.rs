@@ -84,6 +84,15 @@ pub(super) fn export(dir: &Path, id: &str, file: &Path) -> Result<()> {
     files::write_new(file, text.as_bytes())
         .map_err(|_| "需要新的私密文件路径，不能覆盖已有文件。".into())
 }
+pub(super) fn rotate(dir: &Path, id: &str, archived: &Path) -> Result<()> {
+    if local(dir, id) {
+        export(dir, id, archived)?;
+        fs::remove_file(path(dir, id)).map_err(|_| "无法移走本机旧密钥，已保留导出的恢复文件。")?;
+    }
+    Keys::load(dir, id, true)?;
+    Ok(())
+}
+
 pub(super) fn local(dir: &Path, id: &str) -> bool {
     fs::symlink_metadata(path(dir, id)).is_ok()
 }
@@ -179,6 +188,21 @@ pub(super) fn tag(context: &hmac::Context) -> String {
 mod tests {
     use super::*;
     use kiana_protocol::mesh_sync::backup::ZERO;
+    #[test]
+    fn rotation_archives_the_old_key_without_overwriting_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = "synthetic-account";
+        let first = Keys::load(root, id, true).unwrap().vault;
+        let archive = root.join("private-recovery-archive");
+        rotate(root, id, &archive).unwrap();
+        let next = Keys::load(root, id, false).unwrap().vault;
+        assert_ne!(first, next);
+        assert_eq!(Keys::label(id, &decode(&archive, id).unwrap()), first);
+        assert!(rotate(root, id, &archive).is_err());
+        assert_eq!(Keys::load(root, id, false).unwrap().vault, next);
+    }
+
     #[test]
     fn account_chain_and_commit_end_are_bound_to_every_chunk() {
         let seed = Zeroizing::new([31; 32]);

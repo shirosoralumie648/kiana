@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>请求记录 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-data.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/requests.js"></script>
+</head>
+<body data-console-page="requests">
+<main id="console-main">
+  <h1>请求记录</h1>
+  <p>请求记录保留 31 天，只包含计量和诊断元数据。</p>
+  <form id="filters" class="console-data-controls">
+    <label>请求编号<input id="request-id" type="search" maxlength="43" autocomplete="off"></label>
+    <label>模型<input id="model" type="search" maxlength="180"></label>
+    <label>协议<select id="api"><option value="">全部</option><option value="openai-completions">OpenAI Chat</option><option value="openai-responses">OpenAI Responses</option><option value="anthropic-messages">Anthropic</option><option value="google-generative-ai">Gemini</option></select></label>
+    <label>密钥编号<input id="key" type="search" maxlength="36" autocomplete="off"></label>
+    <label>设备<input id="device" type="search" maxlength="36"></label>
+    <label>状态<select id="finish"><option value="">全部</option><option value="failed">所有失败</option><option value="completed">完成</option><option value="upstream_error">上游错误</option><option value="client_disconnected">客户端断开</option><option value="timeout">超时</option><option value="rejected">未受理</option><option value="unfinished">未完成</option></select></label>
+    <div id="dates"></div>
+    <button type="submit">查询</button>
+  </form>
+  <div id="state" role="status">正在加载请求记录…</div>
+  <section id="detail" class="console-data-detail" tabindex="-1" aria-label="请求明细"></section>
+  <section id="results" class="console-data-section" aria-label="请求列表"></section>
+  <button id="more" type="button" hidden>加载更多</button>
+  <section id="latency" class="console-data-section" aria-label="延迟统计"></section>
+</main>
+</body>
+</html>

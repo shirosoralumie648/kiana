@@ -1,49 +1,141 @@
-const el = id => document.getElementById(id);
-const formatter = new Intl.NumberFormat('zh-CN');
-async function reload() {
-  el('refresh').disabled = true;
-  el('stats').hidden = el('login').hidden = true;
+import {request} from './console-api.js';
+import {barChart, dataTable, dateRange, showState} from './console-components.js';
+import {count, dollars, failure, summary, time} from './console-data-page.js';
+import {showQuotas} from './usage-quota.js';
+
+const period = /** @type {HTMLSelectElement} */ (document.getElementById('period'));
+const timezone = /** @type {HTMLSelectElement} */ (document.getElementById('timezone'));
+const dimension = /** @type {HTMLSelectElement} */ (document.getElementById('dimension'));
+const dates = document.getElementById('dates');
+const state = document.getElementById('state');
+const stats = document.getElementById('summary');
+const comparison = document.getElementById('comparison');
+const trend = document.getElementById('trend');
+const table = document.getElementById('table');
+const download = /** @type {HTMLAnchorElement} */ (document.getElementById('download'));
+const breakdown = document.getElementById('breakdown');
+const protocols = document.getElementById('protocols');
+const day = 86_400_000;
+const date = value => new Date(value).toISOString().slice(0,10);
+let custom = [date(Date.now()-29*day), date(Date.now())];
+let snapshot;
+let inFlight;
+
+dates.append(dateRange(custom[0],custom[1], (from, to) => { custom = [from,to]; void load(); }));
+period.addEventListener('change', () => { dates.hidden = period.value !== 'custom'; void load(); });
+timezone.addEventListener('change', () => { if (snapshot) draw(snapshot); });
+dimension.addEventListener('change', () => { if (snapshot) draw(snapshot); });
+document.getElementById('filters').addEventListener('submit', event => { event.preventDefault(); void load(); });
+
+const fields = [
+  ['requests','请求'],['succeeded','成功'],['inputTokens','非缓存输入'],['outputTokens','输出'],
+  ['cacheReadTokens','缓存读取'],['cacheWriteTokens','缓存写入'],['reasoningTokens','思考'],
+  ['costMicros','已知费用估算'],['unknownCost','费用未知']
+];
+
+function range() {
+  const now = Date.now();
+  if (period.value === '1') return {from: now - day, to: now};
+  if (period.value === 'custom') return {
+    from: Date.parse(`${custom[0]}T00:00:00Z`), to: Date.parse(`${custom[1]}T00:00:00Z`) + day
+  };
+  const midnight = Math.floor(now/day)*day;
+  return {from: midnight - (Number(period.value)-1)*day, to: midnight + day};
+}
+
+function groupRows(rows, field) {
+  const groups = new Map();
+  for (const row of rows) {
+    const key = row[field] || '未归因';
+    const item = groups.get(key) ?? Object.fromEntries(fields.map(([name]) => [name,0]));
+    for (const [name] of fields) item[name] += row[name] ?? 0;
+    groups.set(key,item);
+  }
+  return [...groups.entries()];
+}
+
+function draw(data) {
+  const current = data.totals, previous = data.previous;
+  const utc = timezone.value === 'utc';
+  const ratio = current.requests ? `${(100*current.succeeded/current.requests).toFixed(1)}%` : '—';
+  const unknown = current.requests ? `${(100*current.unknownCost/current.requests).toFixed(1)}%` : '—';
+  const cost = current.unknownCost === current.requests && current.requests ? null : current.costMicros;
+  summary(stats,'本期概览',[
+    {label:'请求数',value:count(current.requests)},
+    {label:'成功率',value:ratio},
+    {label:'输入 / 输出 token',value:`${count(current.inputTokens)} / ${count(current.outputTokens)}`},
+    {label:'已知费用估算',value:dollars(cost)},
+    {label:'费用未知占比',value:unknown},
+    {label:'每日额度重置',value:time(data.resetAt,true)}
+  ]);
+  const metrics = fields.map(([key,label]) => {
+    const render = (n, total) => key === 'costMicros' ? dollars(total.requests && total.requests === total.unknownCost ? null : n) : count(n);
+    return [label,render(current[key],current),render(previous[key],previous)];
+  });
+  comparison.replaceChildren(dataTable('与上一周期比较',['指标','本期','上一期'],metrics));
+  const series = groupRows(data.rows,'day').map(([key,value]) => ({label:time(Number(key),utc),value:value.requests}));
+  trend.replaceChildren();
+  if (series.length) {
+    const chart = barChart('按天请求趋势',series);
+    chart.tabIndex = 0;
+    trend.append(chart);
+  }
+  const protocolTitles = {
+    'openai-completions':'Chat Completions','openai-responses':'Responses',
+    'anthropic-messages':'Messages','google-generative-ai':'Gemini',legacy:'旧记录'
+  };
+  const protocolRows = groupRows(data.rows,'api');
+  breakdown.hidden = !protocolRows.length;
+  protocols.replaceChildren(...protocolRows.map(([name,row]) => {
+    const item = document.createElement('div');
+    const term = document.createElement('dt');
+    const description = document.createElement('dd');
+    term.textContent = protocolTitles[name] ?? String(name);
+    description.textContent = `${count(row.requests)} 次 · ${count(row.succeeded)} 成功`;
+    item.append(term,description);
+    return item;
+  }));
+  const view = groupRows(data.rows,dimension.value).map(([key,row]) => [
+    dimension.value === 'day' ? time(Number(key),utc) : String(key),
+    ...fields.map(([name]) => name === 'costMicros' ? dollars(row.unknownCost === row.requests ? null : row[name]) : count(row[name]))
+  ]);
+  table.replaceChildren();
+  if (view.length) table.append(dataTable('用量分布',['分组', ...fields.map(([,label])=>label)],view));
+}
+
+async function load() {
+  inFlight?.abort();
+  const controller = new AbortController();
+  inFlight = controller;
+  const query = range();
+  download.hidden = true;
+  showState(state,'loading');
   try {
-    const r = await fetch('/api/usage', {cache: 'no-store'});
-    if (r.status === 401) {
-      el('status').textContent = '登录后可查看整个账号的用量。';
-      el('login').hidden = false;
-      return;
-    }
-    if (!r.ok) throw new Error();
-    const {today, limit, resetAt, byProtocol = []} = await r.json();
-    const reset = new Date(resetAt).toLocaleString('zh-CN', {hour12: false});
-    el('status').textContent = '按 UTC 日统计。下次重置时间为本地 ' + reset;
-    for (const [field, value] of Object.entries({
-      requests: today.requests, limit, succeeded: today.succeeded,
-      input: today.inputTokens, output: today.outputTokens
-    })) el(field).textContent = formatter.format(value);
-    el('bar').max = Math.max(1, limit);
-    el('bar').value = today.requests;
-    el('incomplete').hidden = !today.unmetered;
-    el('incomplete').textContent = '上游有 ' + today.unmetered + ' 次未返回 token 数，合计可能偏低。';
-    const names = {
-      'openai-completions':'Chat Completions', 'anthropic-messages':'Messages',
-      'openai-responses':'Responses', 'google-generative-ai':'Gemini', legacy:'升级前记录'
-    };
-    el('protocols').replaceChildren(...byProtocol.map(row => {
-      const pair = document.createElement('div');
-      const name = document.createElement('dt');
-      name.textContent = names[row.api] || row.api;
-      const numbers = document.createElement('dd');
-      const n = key => formatter.format(row[key]);
-      numbers.textContent = n('requests') + ' 次，成功 ' + n('succeeded') +
-        ' 次，输入 ' + n('inputTokens') + '，输出 ' + n('outputTokens') + ' token';
-      pair.append(name, numbers);
-      return pair;
-    }));
-    el('breakdown').hidden = byProtocol.length === 0;
-    el('stats').hidden = false;
-  } catch {
-    el('status').textContent = '暂时无法读取用量，请稍后刷新。';
-  } finally {
-    el('refresh').disabled = false;
+    const [data,today] = await Promise.all([
+      request('/api/usage/history',{query,signal:controller.signal}),
+      request('/api/usage',{signal:controller.signal})
+    ]);
+    if (controller.signal.aborted) return;
+    snapshot = data;
+    document.getElementById('requests').textContent = String(today.today.requests);
+    document.getElementById('limit').textContent = String(today.limit);
+    document.getElementById('reset').textContent = `重置 ${time(today.resetAt,true)}`;
+    document.getElementById('stats').hidden = false;
+    showState(state,data.rows.length ? 'ready' : 'empty',data.rows.length
+      ? '历史数据按 UTC 日期汇总。切换时区只改变日期和时间的显示。'
+      : '此时间范围没有托管模型用量。');
+    draw(data);
+    void showQuotas(document.getElementById('quota'));
+    download.href = '/api/usage/export?' + new URLSearchParams(Object.entries(query).map(([key,value])=>[key,String(value)]));
+    download.hidden = false;
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    snapshot = undefined;
+    breakdown.hidden = true;
+    document.getElementById('stats').hidden = true;
+    document.getElementById('quota').replaceChildren();
+    for (const node of [stats,comparison,trend,table]) node.replaceChildren();
+    failure(state,error,load);
   }
 }
-el('refresh').addEventListener('click', reload);
-reload();
+void load();

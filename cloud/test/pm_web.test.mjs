@@ -111,7 +111,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   assert.ok(!JSON.stringify(await notifications()).includes(objective));
   assert.deepEqual(server.messages,['/device-phone','/device-phone']);
   await d.locator('.filters [data-tab=history]').click();
-  await d.getByText('已验收',{exact:true}).waitFor();
+  await d.locator('#briefs').getByText('已验收',{exact:true}).waitFor();
   await shot(d,'complete');
   await p.locator('nav [data-tab=chat]').tap();
   await p.locator('#composer textarea').fill('查看进度');

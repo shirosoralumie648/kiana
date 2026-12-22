@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f5f7fb">
+  <title>Kiana</title>
+  <link rel="icon" href="/kiana.svg" type="image/svg+xml">
+  <link rel="manifest" href="/pm.webmanifest">
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/overview.js"></script>
+</head>
+<body data-console-page="overview">
+  <main class="console-page-content">
+    <h1 id="heading">总览</h1>
+    <p><a id="signin" href="/api/auth/github" hidden>登录 Kiana</a></p>
+    <p><a href="/setup" id="overview-setup" data-console-setup hidden>首次使用</a></p>
+    <p role="status" id="overview-status">正在读取账号…</p>
+    <div class="console-grid" id="overview-cards"></div>
+    <div class="console-grid" id="overview-quota" hidden></div>
+    <button id="overview-refresh" type="button">刷新</button>
+  </main>
+</body>
+</html>

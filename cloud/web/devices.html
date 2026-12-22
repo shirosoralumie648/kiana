@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设备 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-data.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/devices.js"></script>
+</head>
+<body data-console-page="devices">
+<main id="console-main">
+  <h1>设备</h1>
+  <p>设备负责本地执行。目录授权和权限上限只能由设备更新。</p>
+  <div class="console-data-controls"><button id="refresh" type="button">刷新设备</button></div>
+  <div id="state" role="status">正在加载设备…</div>
+  <section id="active" class="console-data-section" aria-label="已登记设备"></section>
+  <section id="history" class="console-data-section" aria-label="已过期或撤销的设备"></section>
+  <section id="detail" class="console-data-detail" tabindex="-1" aria-label="设备详情"></section>
+</main>
+</body>
+</html>

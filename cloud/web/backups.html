@@ -3,32 +3,46 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7fb">
   <title>加密备份 · Kiana</title>
-  <link rel="stylesheet" href="/account.css">
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/console-data.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
   <script type="module" src="/backups.js"></script>
 </head>
-<body class="pair-page">
-  <main class="sheet usage-sheet">
-    <a class="brand" href="/">Kiana</a>
-    <h1>加密备份</h1>
-    <p id="status" role="status">正在查询已保存的备份…</p>
-    <a class="button primary" href="/api/auth/github" id="login" hidden>登录 Kiana</a>
+<body data-console-page="backups">
+  <main id="console-main" class="console-page-content">
+    <h1 id="backup-title">加密备份</h1>
+    <div id="status" role="status"></div>
+    <section id="capacity" class="console-data-section" hidden>
+      <h2 id="capacity-title">备份容量</h2>
+      <p id="capacity-text"></p>
+      <progress id="capacity-meter" aria-labelledby="capacity-title"></progress>
+      <p id="backup-count"></p>
+      <p id="capacity-warning" hidden></p>
+    </section>
     <section id="records" hidden>
-      <h2>最近一次完整保存</h2>
-      <p>会话标题和产物名称随内容加密。每行仅显示一份备份的本地时间。</p>
+      <h2 id="records-title">备份记录</h2>
       <ol id="backups"></ol>
     </section>
-    <div class="actions">
+    <div class="console-data-controls">
       <button id="refresh" type="button">刷新记录</button>
       <button id="more" type="button" hidden>加载更多</button>
+      <button id="reset-vault" type="button" hidden>清空备份</button>
     </div>
-    <p class="warning">在原设备导出恢复密钥并离线保管。云端无法找回遗失的密钥。</p>
+    <section id="retention" class="console-data-section" hidden>
+      <label for="keep-versions" id="retention-label">每个会话保留的完整版本</label>
+      <select id="keep-versions"><option value="0">保留全部</option>
+        <option value="2">2</option><option value="3">3</option><option value="5">5</option>
+        <option value="10">10</option><option value="20">20</option>
+      </select>
+      <button type="button" id="save-retention">保存</button>
+    </section>
     <details>
-      <summary>在另一台设备恢复</summary>
-      <p>在原设备运行 <code>kiana backup key export 恢复文件</code>。使用私密渠道将文件交给新设备。</p>
-      <p>新设备登录同一账号，运行 <code>kiana backup key import 恢复文件</code>，再到目标项目目录运行 <code>kiana backup restore</code>。</p>
+      <summary id="recovery-title">更换设备或丢失密钥</summary>
+      <p id="recovery"></p>
     </details>
-    <p><a href="/pm">个人管家</a> · <a href="/usage">模型用量</a></p>
   </main>
 </body>
 </html>

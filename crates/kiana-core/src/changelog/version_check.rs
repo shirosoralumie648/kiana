@@ -293,6 +293,14 @@ pub async fn get_latest_kiana_release(
     let Some(url) = latest_version_url() else {
         return Ok(None);
     };
+    let derived = crate::config::get_api_url("api/latest-version").as_deref() == Some(url.as_str());
+    if derived
+        && crate::cloud_capabilities::discover()
+            .await
+            .is_some_and(|manifest| !manifest.version_check)
+    {
+        return Ok(None);
+    }
     fetch_latest_kiana_release(&url, current_version, options).await
 }
 

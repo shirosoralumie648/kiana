@@ -1,4 +1,7 @@
 //! Aggregate anonymous counts, never the HTTP body or account identity.
+mod dashboard;
+pub(super) use dashboard::{expire, read};
+
 use super::db::{ms, rate, stmt};
 use super::http::*;
 use kiana_telemetry::product_events::{ProductBatch, ProductEvent};
@@ -12,6 +15,7 @@ pub async fn collect(req: &mut Request, db: &D1Database) -> Api {
     batch.validate().map_err(|_| INVALID)?;
     rate(db, "product", 10_000).await?;
     let day = now() / 86_400_000;
+    let release = batch.release_bucket().to_owned();
     let mut statements = vec![];
     for event in batch.events {
         let (count, duration) = match &event {
@@ -22,6 +26,9 @@ pub async fn collect(req: &mut Request, db: &D1Database) -> Api {
         };
         let mut dimension = serde_json::to_value(event)?;
         if let Some(fields) = dimension.as_object_mut() {
+            if batch.version == kiana_telemetry::product_events::RELEASE_SCHEMA_VERSION {
+                fields.insert("release".to_owned(), release.as_str().into());
+            }
             for key in ["count", "durationMs", "turns"] {
                 fields.remove(key);
             }

@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u8 = 1;
+pub const RELEASE_SCHEMA_VERSION: u8 = 2;
 pub const MAX_BATCH: usize = 64;
 pub const MAX_STACK: usize = 16;
 
@@ -17,6 +18,8 @@ pub const MAX_STACK: usize = 16;
 pub struct ProductBatch {
     pub version: u8,
     pub events: Vec<ProductEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 impl ProductBatch {
@@ -24,13 +27,16 @@ impl ProductBatch {
         let batch = Self {
             version: SCHEMA_VERSION,
             events,
+            release: None,
         };
         batch.validate()?;
         Ok(batch)
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.version != SCHEMA_VERSION {
+        if !matches!(self.version, SCHEMA_VERSION | RELEASE_SCHEMA_VERSION)
+            || (self.version == SCHEMA_VERSION && self.release.is_some())
+        {
             return Err("unsupported product event schema");
         }
         if !(1..=MAX_BATCH).contains(&self.events.len()) {
@@ -39,12 +45,40 @@ impl ProductBatch {
         self.events.iter().try_for_each(ProductEvent::validate)
     }
 
+    pub fn with_release(&self, version: &str) -> Self {
+        let mut batch = self.clone();
+        batch.version = RELEASE_SCHEMA_VERSION;
+        batch.release = Some(normalize_release(version).to_owned());
+        batch
+    }
+
+    pub fn release_bucket(&self) -> &str {
+        self.release.as_deref().map_or("other", normalize_release)
+    }
+
     /// Use the same bytes for local inspection and for the network body.
     pub fn json(&self) -> Result<String, &'static str> {
         self.validate()?;
         let value = serde_json::to_value(self).map_err(|_| "cannot encode product events")?;
         Ok(kiana_json::js_object::stringify(&value))
     }
+}
+
+/// Only canonical three-component numeric versions are analytics dimensions.
+pub fn normalize_release(raw: &str) -> &str {
+    if raw.len() > 17 {
+        return "other";
+    }
+    let parts: Vec<_> = raw.split('.').collect();
+    if parts.len() == 3
+        && parts.iter().all(|part| {
+            part.parse::<u16>()
+                .is_ok_and(|number| number.to_string() == *part)
+        })
+    {
+        return raw;
+    }
+    "other"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +311,24 @@ mod tests {
     }
 
     #[test]
+    fn release_schema_preserves_legacy_and_normalizes_unknown_versions() {
+        let batch = ProductBatch::new(vec![ProductEvent::Tool { count: 1 }]).unwrap();
+        assert!(!batch.json().unwrap().contains("release"));
+        let stable = batch.with_release("2.4.12");
+        assert_eq!(stable.version, RELEASE_SCHEMA_VERSION);
+        assert_eq!(stable.release_bucket(), "2.4.12");
+        for value in [
+            "2.4.12-alpha",
+            "02.4.1",
+            "1.2.3+stuff",
+            "/home/private",
+            "1.2",
+        ] {
+            assert_eq!(batch.with_release(value).release_bucket(), "other");
+        }
+    }
+
+    #[test]
     fn invalid_batches_and_injected_text_never_send() {
         for event in [
             json!({"event":"provider","provider":"sk-secret","protocol":"other"}),
@@ -298,8 +350,9 @@ mod tests {
         );
         assert!(
             ProductBatch {
-                version: 2,
-                events: vec![ProductEvent::Tool { count: 1 }]
+                version: 3,
+                events: vec![ProductEvent::Tool { count: 1 }],
+                release: None
             }
             .json()
             .is_err()

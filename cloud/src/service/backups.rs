@@ -10,6 +10,10 @@ use crate::domain::{digest, nonce};
 use kiana_protocol::mesh_sync::backup::{
     HEADERS, Head, MAX_CHUNK, MAX_STREAM, OVERHEAD, Part, opaque, valid_object,
 };
+mod manage;
+mod retention;
+pub(super) use retention::sweep;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use worker::{D1Database, Env, Method, Request, Response};
@@ -20,6 +24,9 @@ const PAGE: usize = 100;
 
 pub(super) async fn route(req: &mut Request, env: &Env, db: &D1Database, user: &Principal) -> Api {
     let path = req.path();
+    if path == "/api/backups/manage" || path.starts_with("/api/backups/manage/") {
+        return manage::route(req, env, db, user).await;
+    }
     if path == "/api/backups" && req.method() == Method::Get {
         let cursor = req
             .url()?
@@ -101,8 +108,21 @@ async fn upload(req: &mut Request, env: &Env, db: &D1Database, account: &str, in
         return Err(INVALID);
     }
     let len = (sealed.len() - OVERHEAD) as u32;
+    let family = req.headers().get("X-Kiana-Backup-Family")?;
+    if family.as_deref().is_some_and(|id| !opaque(id)) {
+        return Err(INVALID);
+    }
+    let limit = manage::capacity(req, env)?;
+    let _ = manage::cleanup(db, env, account).await;
     let key = format!("v1/{}/{}", digest(account), nonce());
     let objects = env.bucket("BACKUPS")?;
+    run(
+        db,
+        "INSERT INTO backup_upload_leases(object_key,account_id,started_ms,generation)
+        VALUES (?1,?2,?3,coalesce((SELECT generation FROM backup_resets WHERE account_id=?2),0))",
+        &[key.as_str().into(), account.into(), ms(now())],
+    )
+    .await?;
     objects
         .put(&key, sealed)
         .execute()
@@ -111,19 +131,55 @@ async fn upload(req: &mut Request, env: &Env, db: &D1Database, account: &str, in
     // A device may append only to a known predecessor in the same vault.
     // Use the insert itself as the check to keep two callers from racing.
     let wrote=run(db,"INSERT OR IGNORE INTO backup_parts
-        (account_id,vault,project,stream,seq,previous,tag,final,length,object_key,created_ms)
+        (account_id,vault,project,stream,seq,previous,tag,final,length,object_key,created_ms,family)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
+        ,CASE WHEN ?5=0 THEN ?15 ELSE (SELECT family FROM backup_parts WHERE account_id=?1 AND stream=?4 AND seq=0) END
         WHERE NOT EXISTS(SELECT 1 FROM backup_parts WHERE account_id=?1 AND vault<>?2)
         AND (?5=0 OR EXISTS(SELECT 1 FROM backup_parts WHERE account_id=?1 AND stream=?4
              AND project=?3 AND seq=?5-1 AND tag=?6))
         AND (SELECT coalesce(sum(length),0) FROM backup_parts WHERE account_id=?1 AND stream=?4)+?9<=?12
-        AND (SELECT coalesce(sum(length),0) FROM backup_parts WHERE account_id=?1)+?9<=1073741824",
-        &[account.into(),info.vault.into(),info.project.into(),info.stream.into(),info.index.into(),
+        AND (SELECT coalesce(sum(length),0) FROM backup_parts WHERE account_id=?1)+?9<=?13
+        AND EXISTS(SELECT 1 FROM backup_upload_leases WHERE object_key=?10 AND started_ms>=?14
+        AND generation=coalesce((SELECT generation FROM backup_resets WHERE account_id=?1),0))
+        AND NOT EXISTS(SELECT 1 FROM backup_garbage WHERE object_key=?10)",
+        &[account.into(),info.vault.as_str().into(),info.project.into(),info.stream.into(),info.index.into(),
           info.previous.into(),info.tag.into(),u32::from(info.complete).into(),len.into(),
-          key.as_str().into(),ms(now()),ms(MAX_STREAM)]).await?;
+          key.as_str().into(),ms(now()),ms(MAX_STREAM),ms(limit),ms(now().saturating_sub(3_600_000)),family.map_or(wasm_bindgen::JsValue::NULL,Into::into)]).await?;
     if wrote != 1 {
         objects.delete(&key).await?;
+        run(
+            db,
+            "DELETE FROM backup_upload_leases WHERE object_key=?",
+            &[key.into()],
+        )
+        .await?;
+        let report: Value = one(
+            db,
+            "SELECT coalesce(sum(length),0) AS used,
+            coalesce(max(vault<>?1),0) AS mismatch FROM backup_parts WHERE account_id=?2",
+            &[info.vault.into(), account.into()],
+        )
+        .await?
+        .ok_or(UNAVAILABLE)?;
+        if report["mismatch"].as_u64() == Some(1) {
+            return Err(Fault(409, "backup_vault_mismatch"));
+        }
+        if report["used"]
+            .as_u64()
+            .is_some_and(|used| used.saturating_add(u64::from(len)) > limit)
+        {
+            return Err(Fault(409, "backup_capacity_reached"));
+        }
         return Err(CONFLICT);
+    }
+    let _ = run(
+        db,
+        "DELETE FROM backup_upload_leases WHERE object_key=?",
+        &[key.into()],
+    )
+    .await;
+    if info.complete {
+        let _ = retention::trim(db, account).await;
     }
     Ok(Response::empty()?.with_status(201))
 }

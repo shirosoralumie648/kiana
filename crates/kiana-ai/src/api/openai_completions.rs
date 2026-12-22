@@ -3101,11 +3101,12 @@ fn apply_streamed_reasoning_details_to_output(
 async fn run_completions(
     model: &Model,
     context: &TranscriptContext,
-    options: &OpenAICompletionsOptions,
+    options: &mut OpenAICompletionsOptions,
     output: &mut AssistantMessage,
     stream: &AssistantMessageEventStream,
     signal: Option<tokio_util::sync::CancellationToken>,
 ) {
+    let hosted_failure = super::hosted_request_id::HostedFailure::bind(model, &mut options.base);
     let mut streamed_reasoning_details: Option<Vec<Value>> = None;
     let result = run_completions_inner(
         model,
@@ -3147,7 +3148,7 @@ async fn run_completions(
         }
     }
     // 错误消息写回 output，随 error 事件一起交给调用方；`stop_reason` 已在上面改写。
-    output.error_message = Some(message);
+    output.error_message = Some(hosted_failure.message(message, aborted));
     let reason = if aborted {
         crate::types::ErrorReason::Aborted
     } else {
@@ -3181,7 +3182,7 @@ pub fn stream(
     context: &TranscriptContext,
     options: impl Into<OpenAICompletionsOptions>,
 ) -> AssistantMessageEventStream {
-    let options = options.into();
+    let mut options = options.into();
     let stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -3207,7 +3208,7 @@ pub fn stream(
         run_completions(
             &model,
             &normalized_context,
-            &options,
+            &mut options,
             &mut output,
             &stream_for_task,
             signal,

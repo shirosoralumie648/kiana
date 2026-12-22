@@ -1,0 +1,50 @@
+name: cloud-preview
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, closed]
+permissions:
+  contents: read
+concurrency:
+  group: cloud-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  pages:
+    # Forks and automated dependency bots stay in the unprivileged cloud CI.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && vars.KIANA_PREVIEW_PROJECT != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: cloud-preview
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      EVENT_ACTION: ${{ github.event.action }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+      - name: Install control-plane dependencies from the trusted base
+        run: npm --prefix cloud ci --ignore-scripts --no-fund --no-audit
+      - name: Stage static assets without running PR code
+        if: github.event.action != 'closed'
+        shell: bash
+        run: |
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git fetch --no-tags --depth=1 origin "$HEAD_SHA"
+          node cloud/scripts/preview.mjs stage "$PR_NUMBER" "$RUNNER_TEMP/pages" "$HEAD_SHA"
+      - name: Publish or retire the isolated synthetic preview
+        env:
+          KIANA_PREVIEW_PROJECT: ${{ vars.KIANA_PREVIEW_PROJECT }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.KIANA_PREVIEW_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.KIANA_PREVIEW_TOKEN }}
+        shell: bash
+        run: |
+          if [[ "$EVENT_ACTION" == closed ]]; then
+            node cloud/scripts/preview.mjs cleanup "$PR_NUMBER"
+          else
+            node cloud/scripts/preview.mjs publish "$PR_NUMBER" "$RUNNER_TEMP/pages"
+          fi

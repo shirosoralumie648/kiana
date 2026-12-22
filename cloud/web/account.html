@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>账号与安全 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/account-security.js"></script>
+</head>
+<body>
+  <main class="console-page-content">
+    <p><a href="/settings">返回设置</a></p>
+    <h1>账号与安全</h1>
+    <p id="account-status" role="status"></p>
+    <p><a id="account-login" href="/api/auth/github?return=/account" hidden>通过 GitHub 重新验证</a></p>
+    <section class="console-card">
+      <h2>登录会话</h2>
+      <p id="session-expiry"></p>
+      <button type="button" id="session-renew">延长当前会话</button>
+      <button type="button" id="session-others">退出其他所有浏览器</button>
+      <ul id="browser-sessions"></ul>
+    </section>
+    <section class="console-card">
+      <h2>安全记录</h2>
+      <ul id="security-events"></ul>
+    </section>
+    <section class="console-card">
+      <h2>导出数据</h2>
+      <p>下载账号设置、对话、工单、用量、设备及安全记录。加密备份使用自己的密钥恢复。</p>
+      <button type="button" id="account-export">下载 JSON</button>
+    </section>
+    <section class="console-card">
+      <h2>注销账号</h2>
+      <p>申请后 7 天内可撤回。到期将断开浏览器和终端，并清理本账号的数据和加密备份。</p>
+      <p id="account-deletion"></p>
+      <button type="button" id="account-delete">申请注销</button>
+      <button type="button" id="account-cancel" hidden>撤回注销</button>
+    </section>
+  </main>
+</body>
+</html>

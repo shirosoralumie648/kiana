@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+  },
+  "include": [
+    "web/console-api.js",
+    "web/console-components.js",
+    "web/console-shell.js",
+    "web/console-theme.js",
+    "web/console-settings.js",
+    "web/overview.js",
+    "web/console-data-page.js",
+    "web/devices.js",
+    "web/requests.js",
+    "web/keys.js",
+    "web/usage.js"
+  ]
+}

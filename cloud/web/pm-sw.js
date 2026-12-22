@@ -10,6 +10,16 @@ self.addEventListener('fetch',event=>{
     {headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}})));
 });
 async function announce(){
+  try{
+    const response=await fetch('/api/usage/quota/alert',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
+    if(response.ok&&(await response.json()).notification===true){
+      await self.registration.showNotification('Kiana',{
+        body:'托管模型额度接近上限。打开用量页查看。',
+        icon:'/kiana-192.png',tag:'kiana-quota',data:{quota:true}
+      });
+      return;
+    }
+  }catch{}
   let status;
   try{
     const r=await fetch('/api/pm/push',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
@@ -23,14 +33,18 @@ async function announce(){
   let body=({approval:'有一项操作需要你审批。',accepted:delivered,review:'有一项工单未通过验收，请复核。'})[category]||'打开管家查看最新进度。';
   if(status?.event==='accepted'&&status.urgent)body+=' '+delivered;
   const tab=category==='accepted'?'history':category?'needs':'chat';
+  const ticket=typeof status?.ticketId==='string'&&/^[A-Za-z0-9_.-]{1,96}$/u.test(status.ticketId)?status.ticketId:null;
   await self.registration.showNotification('Kiana Work',{
-    body,icon:'/kiana-192.png',tag:'kiana-work-'+(category||'update'),data:{tab}
+    body,icon:'/kiana-192.png',tag:'kiana-work-'+(category||'update'),data:{tab,ticket}
   });
 }
 self.addEventListener('push',event=>event.waitUntil(announce()));
 self.addEventListener('notificationclick',event=>{
   event.notification.close();
   event.waitUntil((async()=>{
+    if(event.notification.data?.quota===true)return self.clients.openWindow('/usage');
+    const ticket=event.notification.data?.ticket;
+    if(typeof ticket==='string'&&/^[A-Za-z0-9_.-]{1,96}$/u.test(ticket))return self.clients.openWindow('/ticket?'+new URLSearchParams({id:ticket}));
     const tab=event.notification.data?.tab||'chat';
     const pages=await self.clients.matchAll({type:'window',includeUncontrolled:true});
     for(const page of pages){

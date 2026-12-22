@@ -904,6 +904,16 @@ async fn run_managed_self_update(managed_root: &str, version: &str) -> Result<()
         return Err(format!("Invalid managed release version: {version}"));
     }
 
+    let explicit = std::env::var(kiana_core::config::ENV_INSTALLER_API_BASE)
+        .is_ok_and(|value| !value.trim().is_empty());
+    if !explicit
+        && kiana_core::cloud_capabilities::discover()
+            .await
+            .is_some_and(|manifest| !manifest.managed_updates)
+    {
+        return Err("This account service does not publish managed updates. Use the established installer or a trusted KIANA_INSTALLER_API_BASE.".into());
+    }
+
     let mut guard = match acquire_managed_lock(managed_root).await {
         Ok(guard) => guard,
         Err(ManagedLockError::Locked) => {

@@ -20,12 +20,25 @@ pub struct Model {
     pub thinking_level_map: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub images: bool,
+    #[serde(default)]
+    pub structured_output: Option<bool>,
     pub cost: Cost,
+    #[serde(default)]
+    pub pricing: Pricing,
     pub endpoint: String,
     pub secret: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Pricing {
+    #[default]
+    Published,
+    Unlisted,
+    Free,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Cost {
     input: f64,
@@ -70,6 +83,11 @@ impl Model {
                         .rsplit_once("/models/")
                         .and_then(|(_, tail)| tail.strip_suffix(":generateContent"))
                         .is_some_and(hosted::valid_gemini_id)))
+            && (self.pricing != Pricing::Free
+                || (self.cost.input == 0.
+                    && self.cost.output == 0.
+                    && self.cost.cache_read == 0.
+                    && self.cost.cache_write == 0.))
             && self.max_tokens > 0
             && self.max_tokens < self.context_window
             && self.thinking_level_map.iter().all(|(level, v)| {
@@ -88,14 +106,33 @@ impl Model {
             .all(|c| c.is_finite() && *c >= 0.)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn reserve_cost_micros(&self) -> Option<u64> {
+        if self.pricing == Pricing::Unlisted {
+            return None;
+        }
+        let input = self
+            .cost
+            .input
+            .max(self.cost.cache_read)
+            .max(self.cost.cache_write);
+        let reserve =
+            f64::from(self.context_window) * input + f64::from(self.max_tokens) * self.cost.output;
+        (reserve <= 9_007_199_254_740_991. && reserve.is_finite()).then_some(reserve.ceil() as u64)
+    }
+
+    pub fn can_plan(&self) -> bool {
+        self.structured_output.unwrap_or(self.api == OPENAI)
+    }
+
     pub fn catalog_entry(&self, origin: &str) -> Value {
         let base = hosted::base_url(origin, &self.api);
         let mut row = json!({
             "type":"chat","provider":"kiana","id":self.id,"name":self.name,"api":self.api,
             "baseUrl":base,"contextWindow":self.context_window,"maxTokens":self.max_tokens,
-            "reasoning":!self.thinking_level_map.is_empty(),
+            "reasoning":!self.thinking_level_map.is_empty(), "structuredOutput":self.can_plan(),
             "input": if self.images{vec!["text","image"]}else{vec!["text"]},
-            "cost":self.cost
+            "cost":self.cost, "pricing":self.pricing
         });
         if !self.thinking_level_map.is_empty() {
             row["thinkingLevelMap"] = json!(self.thinking_level_map);
@@ -125,13 +162,38 @@ pub struct Meter {
     pub input: u32,
     pub output: u32,
     pub observed: bool,
+    pub cache_read: u32,
+    pub cache_write: u32,
+    pub reasoning: u32,
+    pub output_started: bool,
+    pub stream_error: bool,
+    pub stream_terminal: bool,
+    pub has_input: bool,
+    pub has_output: bool,
     buffer: Vec<u8>,
     skipping: bool,
 }
 impl Meter {
     fn update(&mut self) {
         let line = self.buffer.strip_prefix(b"data:").unwrap_or(&self.buffer);
+        if line.trim_ascii() == b"[DONE]" {
+            self.stream_terminal = true;
+        }
         if let Ok(value) = serde_json::from_slice::<Value>(line) {
+            self.output_started |= has_output_text(&value);
+            self.stream_error |= value.get("error").is_some_and(|error| !error.is_null())
+                || matches!(
+                    value["type"].as_str(),
+                    Some("error" | "response.failed" | "response.incomplete")
+                );
+            self.stream_terminal |= matches!(
+                value["type"].as_str(),
+                Some("message_stop" | "response.completed")
+            ) || value["candidates"].as_array().is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .any(|item| item["finishReason"].is_string())
+            });
             let usage = value
                 .get("usage")
                 .or_else(|| value.pointer("/message/usage"))
@@ -149,11 +211,34 @@ impl Meter {
             {
                 self.input = self.input.max(n);
                 self.observed = true;
+                self.has_input = true;
             }
+            let detail = |path: &str| {
+                usage
+                    .pointer(path)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+            };
+            self.cache_read = self.cache_read.max(
+                read("cache_read_input_tokens", "cachedContentTokenCount")
+                    .or_else(|| read("cached_content_token_count", "cachedContentTokenCount"))
+                    .or_else(|| detail("/prompt_tokens_details/cached_tokens"))
+                    .or_else(|| detail("/input_tokens_details/cached_tokens"))
+                    .unwrap_or_default(),
+            );
+            self.cache_write = self.cache_write.max(
+                read("cache_creation_input_tokens", "cache_write_input_tokens").unwrap_or_default(),
+            );
             // Gemini reports thinking separately from candidate output. Both
             // counters are cumulative, including in a replayed final chunk.
             let candidates = read("candidatesTokenCount", "candidates_token_count");
             let thoughts = read("thoughtsTokenCount", "thoughts_token_count");
+            self.reasoning = self.reasoning.max(
+                thoughts
+                    .or_else(|| detail("/completion_tokens_details/reasoning_tokens"))
+                    .or_else(|| detail("/output_tokens_details/reasoning_tokens"))
+                    .unwrap_or_default(),
+            );
             if let Some(n) = read("output_tokens", "completion_tokens").or_else(|| {
                 candidates.or(thoughts).map(|_| {
                     candidates
@@ -163,6 +248,7 @@ impl Meter {
             }) {
                 self.output = self.output.max(n);
                 self.observed = true;
+                self.has_output = true;
             }
         }
         self.buffer.clear();
@@ -195,9 +281,127 @@ impl Meter {
     }
 }
 
+fn has_output_text(value: &Value) -> bool {
+    let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+    [
+        "/delta/text",
+        "/delta/thinking",
+        "/content_block/text",
+        "/delta",
+        "/output_text",
+    ]
+    .iter()
+    .any(|path| value.pointer(path).is_some_and(nonempty))
+        || value["choices"].as_array().is_some_and(|choices| {
+            choices.iter().any(|choice| {
+                [
+                    "/delta/content",
+                    "/delta/reasoning_content",
+                    "/message/content",
+                    "/text",
+                ]
+                .iter()
+                .any(|path| choice.pointer(path).is_some_and(nonempty))
+            })
+        })
+        || value["candidates"].as_array().is_some_and(|candidates| {
+            candidates.iter().any(|candidate| {
+                candidate["content"]["parts"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| nonempty(&part["text"])))
+            })
+        })
+}
+
+impl Meter {
+    pub fn billable_input(&self, api: &str) -> u32 {
+        if api == MESSAGES {
+            self.input
+        } else {
+            self.input
+                .saturating_sub(self.cache_read)
+                .saturating_sub(self.cache_write)
+        }
+    }
+
+    pub fn cost_micros(&self, model: &Model) -> Option<u64> {
+        if model.pricing == Pricing::Unlisted {
+            return None;
+        }
+        if !self.has_input || !self.has_output {
+            return None;
+        }
+        let cost = &model.cost;
+        let total = f64::from(self.billable_input(&model.api)) * cost.input
+            + f64::from(self.output) * cost.output
+            + f64::from(self.cache_read) * cost.cache_read
+            + f64::from(self.cache_write) * cost.cache_write;
+        (total <= 9_007_199_254_740_991. && total.is_finite()).then_some(total.round() as u64)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_cached_input_and_reasoning_preserve_provider_costs() {
+        let cases = [
+            (
+                OPENAI,
+                "https://example.test/v1/chat/completions",
+                json!({"usage":{"prompt_tokens":12,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":2}}}),
+                (8, 7, 4, 0, 2, 40),
+            ),
+            (
+                MESSAGES,
+                "https://example.test/v1/messages",
+                json!({"usage":{"input_tokens":8,"output_tokens":7,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}),
+                (8, 7, 4, 2, 0, 50),
+            ),
+            (
+                RESPONSES,
+                "https://example.test/v1/responses",
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":7,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}}),
+                (8, 7, 4, 0, 2, 40),
+            ),
+            (
+                GEMINI,
+                "https://example.test/v1beta/models/sample:generateContent",
+                json!({"usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":4,"candidatesTokenCount":5,"thoughtsTokenCount":2}}),
+                (8, 7, 4, 0, 2, 40),
+            ),
+        ];
+        for (api, endpoint, fixture, expected) in cases {
+            let definition = json!([{"id":"sample","name":"Sample","api":api,"maxTokens":128,
+                "contextWindow":4096,"cost":{"input":2.0,"output":3.0,"cacheRead":0.75,"cacheWrite":5.0},
+                "endpoint":endpoint,"secret":"MODEL_KEY_FIXTURE"}]);
+            let models = parse(&kiana_json::stringify_native(&definition), false).unwrap();
+            let model = &models[0];
+            let line = kiana_json::stringify_native(&fixture);
+            let mut meter = Meter::default();
+            for fragment in format!("data: {line}\n").as_bytes().chunks(13) {
+                meter.feed(fragment, true);
+            }
+            meter.finish();
+            assert_eq!(
+                (
+                    meter.billable_input(api),
+                    meter.output,
+                    meter.cache_read,
+                    meter.cache_write,
+                    meter.reasoning,
+                    meter.cost_micros(model).unwrap()
+                ),
+                expected,
+                "{api}"
+            );
+            assert_eq!(Meter::default().cost_micros(model), None);
+            let mut interrupted = Meter::default();
+            interrupted.feed(b"data: {\"usage\":{\"input_tokens\":12", true);
+            interrupted.finish();
+            assert_eq!(interrupted.cost_micros(model), None);
+        }
+    }
 
     #[test]
     fn never_publish_operator_secrets_or_accept_cross_origin_plain_http() {

@@ -1,0 +1,120 @@
+import {accountStatus, describe, loginHref, request} from './console-api.js';
+import {approvalCount} from './console-shell.js';
+
+const heading = document.getElementById('heading');
+const host = document.getElementById('overview-cards');
+const status = document.getElementById('overview-status');
+const quotaHost = document.getElementById('overview-quota');
+const login = /** @type {HTMLAnchorElement} */ (document.getElementById('signin'));
+const refresh = /** @type {HTMLButtonElement} */ (document.getElementById('overview-refresh'));
+const text = (zh, en) => document.documentElement.lang === 'en' ? en : zh;
+/** @type {[string, string, string|null, string|null, (value:any)=>number|string|null][]} */
+const cards = [
+  ['设备在线数','Online devices','/devices','/api/devices', result =>
+    Array.isArray(result.devices) ? result.devices.filter(device => device.online === true).length : null],
+  ['需要处理','Needs attention','/pm#needs','/api/pm',approvalCount],
+  ['今日用量 / 额度','Today / daily limit','/usage','/api/usage',result =>
+    Number.isFinite(result.today?.requests) && Number.isFinite(result.limit)
+      ? [result.today.requests,result.limit].map(format).join(' / ') : null],
+  ['最近失败的请求','Recent failed requests','/requests?finish=failed','/api/requests?finish=failed',result =>
+    Array.isArray(result.rows) ? (result.nextCursor ? format(result.rows.length) + '+' : result.rows.length) : null],
+  ['最近一次完整备份','Latest complete backup','/backups','/api/backups',result =>
+    result.items?.[0]?.updatedAt ? new Intl.DateTimeFormat(document.documentElement.lang,{dateStyle:'medium', timeStyle:'short'})
+      .format(new Date(result.items[0].updatedAt)) : null]
+];
+let generation = 0;
+let values = [];
+let quota = null;
+function format(value) { return new Intl.NumberFormat(document.documentElement.lang).format(value); }
+function render() {
+  heading.textContent = text('总览','Overview');
+  document.getElementById('overview-setup').textContent = text('首次使用','Get started');
+  refresh.textContent = text('刷新','Refresh');
+  login.textContent = text('登录 Kiana','Sign in to Kiana');
+  login.href = loginHref();
+  host.replaceChildren(...cards.map(([zh,en,link], index) => {
+    const section = document.createElement('section');
+    section.className = 'console-card';
+    const heading = document.createElement('h2');
+    heading.textContent = text(zh,en);
+    const value = document.createElement('p');
+    const current = values[index];
+    value.textContent = current == null ? text('未知','Unknown') : typeof current === 'number' ? format(current) : current;
+    section.append(heading,value);
+    if (link) {
+      const action = document.createElement('a');
+      action.href = link;
+      action.textContent = text('查看','View') + ' ' + heading.textContent;
+      section.append(action);
+    }
+    return section;
+  }));
+}
+function renderQuota() {
+  const rows = Array.isArray(quota?.windows) ? quota.windows : [];
+  quotaHost.hidden = !rows.length;
+  quotaHost.replaceChildren(...rows.map(row => {
+    const card = document.createElement('section');
+    card.className = 'console-card';
+    const h = document.createElement('h2');
+    h.textContent = ({five_hour:text('五小时额度','Five-hour quota'),weekly:text('每周额度','Weekly quota'),
+      monthly:text('每月额度','Monthly quota')})[row.window] ?? text('额度','Quota');
+    const used = document.createElement('p');
+    const renderValue = value => quota.unit === 'cost_micros'
+      ? new Intl.NumberFormat(document.documentElement.lang,{style:'currency',currency:'USD',maximumFractionDigits:6}).format(value / 1_000_000)
+      : format(value);
+    used.textContent = typeof row.used === 'number' && typeof row.limit === 'number'
+      ? renderValue(row.used) + ' / ' + renderValue(row.limit) : text('未知','Unknown');
+    const link = document.createElement('a');
+    link.href = '/usage';
+    link.textContent = text('查看额度','View quota');
+    card.append(h,used,link);
+    return card;
+  }));
+}
+
+async function load() {
+  const ticket = ++generation;
+  login.hidden = true;
+  refresh.disabled = true;
+  host.setAttribute('aria-busy','true');
+  status.textContent = text('正在加载…','Loading…');
+  try {
+    await accountStatus();
+    const [data, limits] = await Promise.all([
+      Promise.allSettled(cards.map(([, , , path, read]) => path ? request(path).then(read) : null)),
+      request('/api/usage/quota').catch(() => null)
+    ]);
+    if (ticket !== generation) return;
+    quota = limits;
+    values = data.map(record => record.status === 'fulfilled' ? record.value : null);
+    if (data.some(record => record.status === 'rejected' && record.reason.status === 401)) {
+      values = [];
+      quota = null;
+      login.hidden = false;
+      status.textContent = text('登录已过期，请重新登录。','Sign in again to continue.');
+    } else {
+      status.textContent = data.some(record => record.status === 'rejected')
+        ? text('部分数据无法读取。','Some data is unavailable.') : '';
+    }
+  } catch (error) {
+    if (ticket !== generation) return;
+    values = [];
+    quota = null;
+    login.hidden = error.status !== 401;
+    status.textContent = describe(error);
+  } finally {
+    if (ticket === generation) {
+      refresh.disabled = false;
+      host.setAttribute('aria-busy','false');
+      render();
+      renderQuota();
+    }
+  }
+}
+refresh.addEventListener('click',load);
+window.addEventListener('online',load);
+window.addEventListener('offline',load);
+document.addEventListener('console-preferences',()=>{render(); renderQuota(); load();});
+render();
+load();

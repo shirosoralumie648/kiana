@@ -1,0 +1,42 @@
+.console-data-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .65rem;
+  align-items: end;
+  margin: .8rem 0;
+}
+.console-data-controls label, .console-data-controls fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+.console-data-controls > label { flex-direction: column; }
+.console-data-controls input, .console-data-controls select {
+  max-width: 100%;
+  padding: .45rem;
+  min-height: 2.5rem;
+}
+.console-data-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: .65rem;
+}
+.console-data-summary > div {
+  border: 1px solid currentColor;
+  border-radius: .55rem;
+  padding: .7rem;
+  overflow-wrap: anywhere;
+}
+.console-data-summary dt { font-size: .9rem; }
+.console-data-summary dd { margin: .25rem 0 0; font-weight: 600; }
+main#console-main { min-width: 0; }
+.console-data-section { margin: 1.2rem 0; }
+.console-data-section p { overflow-wrap: anywhere; }
+.console-data-chart ul { max-height: 25rem; overflow: auto; padding-left: 1.4rem; }
+.console-data-chart li { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(4rem, 2fr); gap: .5rem; margin: .2rem 0; }
+.console-data-chart progress { width: 100%; }
+.console-data-detail { margin: 1rem 0; }
+.console-data-detail ol { overflow-wrap: anywhere; }

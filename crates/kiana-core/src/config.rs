@@ -1589,7 +1589,7 @@ pub fn get_api_url(path: &str) -> Option<String> {
 
 /// `getShareViewerUrl(gistId)`。
 ///
-/// `KIANA_SHARE_VIEWER_URL` 优先；否则使用 `KIANA_API_BASE_URL/session/`。
+/// 分享查看器需要明确设置 `KIANA_SHARE_VIEWER_URL`。账号服务没有分享页。
 /// 两者都未配置时返回 `None`，由调用方明确提示分享查看器不可用。
 ///
 /// `KIANA_SHARE_VIEWER_URL` 只做**非空**判断、不 trim，因此该变量前后空白会原样保留
@@ -1598,8 +1598,7 @@ pub fn get_api_url(path: &str) -> Option<String> {
 pub fn get_share_viewer_url(gist_id: &str) -> Option<String> {
     let base = std::env::var("KIANA_SHARE_VIEWER_URL")
         .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| get_api_url("session/"))?;
+        .filter(|value| !value.is_empty())?;
     Some(format!("{base}#{gist_id}"))
 }
 

@@ -1,14 +1,23 @@
 //! The public router authenticates before selecting the account's Durable
 //! Object. Browser sessions cannot open a raw executor socket.
+mod account;
+pub(crate) mod admin;
+mod api_keys;
 mod auth;
 mod backups;
+mod capabilities;
 mod catalog_feed;
+mod console_data;
+mod console_preferences;
+mod console_wire;
 mod db;
 mod devices;
 mod gateway;
 mod http;
+mod ops;
 mod pairing;
 mod push;
+mod quota;
 mod relay;
 mod telemetry;
 
@@ -18,10 +27,32 @@ use worker::{Context, Env, Method, Request, Response, event};
 
 #[event(fetch)]
 pub async fn fetch(mut request: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+    let started = now();
+    let category = ops::endpoint(&request.path());
     let public_catalog =
         request.method() == Method::Get && request.path().starts_with(catalog_feed::PREFIX);
     let result = router(&mut request, &env, &ctx).await;
-    http::finish_response(result, public_catalog)
+    let mut response = http::finish_response(result, public_catalog)?;
+    if category == "health" {
+        ops::release_header(&env, &mut response)?;
+    }
+    ops::observe(category, started, &mut response)?;
+    Ok(response)
+}
+
+#[event(scheduled)]
+pub async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::ScheduleContext) {
+    if let Ok(db) = env.d1("DB")
+        && telemetry::expire(&db).await.is_err()
+    {
+        worker::console_error!("Product telemetry retention failed");
+    }
+    if account::sweep(&env).await.is_err() {
+        worker::console_error!("Account reconciliation failed");
+    }
+    if backups::sweep(env).await.is_err() {
+        worker::console_error!("Backup reconciliation failed");
+    }
 }
 
 fn shared(text: &str, mime: &str) -> Api {
@@ -33,9 +64,46 @@ fn shared(text: &str, mime: &str) -> Api {
 
 async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     let origin = public_origin(req, env)?;
-    let db = env.d1("DB")?;
     let method = req.method();
     let path = req.path();
+    match (&method, path.as_str()) {
+        (Method::Get, "/api/health") => return ops::liveness(req, env),
+        (Method::Get, ops::READY_PATH) => return ops::readiness(env).await,
+        _ => {}
+    }
+    let db = env.d1("DB")?;
+    let url = req.url()?;
+    let inference = if method == Method::Post {
+        kiana_protocol::hosted::route(&url[url::Position::BeforePath..])
+    } else {
+        None
+    };
+    if let Some(grant) = api_keys::lookup(req, &db).await? {
+        if let Some(route) = inference {
+            return gateway::infer(
+                req,
+                env,
+                ctx,
+                gateway::Caller {
+                    account: &grant.account,
+                    device: None,
+                    source: "api_key",
+                    api_key_id: Some(&grant.id),
+                },
+                &origin,
+                route,
+            )
+            .await;
+        }
+        return match (method, path.as_str(), grant.usage_read) {
+            (Method::Get, "/api/usage", 1) => gateway::usage(&db, env, &grant.account).await,
+            (Method::Get, "/api/usage/quota", 1) => quota::status(&db, env, &grant.account).await,
+            _ => Err(DENIED),
+        };
+    }
+    if let Some(response) = capabilities::public(req, env) {
+        return response;
+    }
     match (&method, path.as_str()) {
         (Method::Get, "/pm-kit.js") => {
             return shared(
@@ -48,14 +116,6 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
                 include_str!("../../crates/kiana-server/src/daemon/desk/desk.css"),
                 "text/css",
             );
-        }
-        (Method::Get, "/api/health") => {
-            // No database writes, secret values or provider identifiers.
-            let mut report = json!({"ok":true});
-            if req.url()?.query() == Some("details=1") {
-                report["push"] = json!(push::configuration(env));
-            }
-            return json(report);
         }
         (Method::Get, "/api/auth/github") => return auth::start(req, env, &db, &origin).await,
         (Method::Get, "/api/auth/github/callback") => {
@@ -76,18 +136,66 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     {
         return gateway::list(req, env, &origin, provider).await;
     }
-    let url = req.url()?;
-    let inference = if method == Method::Post {
-        kiana_protocol::hosted::route(&url[url::Position::BeforePath..])
-    } else {
-        None
-    };
-    let user = auth::identify(req, &db, &origin, inference.map(|r| r.api)).await?;
+    if (path == "/api" || path.starts_with("/api/")) && !capabilities::authorized_path(&path) {
+        return Err(NOT_FOUND);
+    }
+    if method == Method::Get
+        && inference.is_none()
+        && !path.starts_with("/api/")
+        && !path.starts_with("/v1/")
+        && req
+            .headers()
+            .get("Accept")?
+            .is_some_and(|value| value.contains("text/html"))
+    {
+        return Ok(shared(include_str!("../web/404.html"), "text/html")?.with_status(404));
+    }
+    let user = auth::identify(req, &db, &origin, inference.map(|r| r.api))
+        .await
+        .map_err(|fault| {
+            if path.starts_with("/api/admin/") {
+                NOT_FOUND
+            } else {
+                fault
+            }
+        })?;
+    if path == "/api/account/keys" {
+        return api_keys::manage(req, &db, env, &user, &origin).await;
+    }
+    if method == Method::Get && path == "/api/admin/telemetry" {
+        return telemetry::read(req, env, &db, &user, &origin).await;
+    }
+    if matches!(path.as_str(), "/api/account/export" | "/api/account/delete")
+        || path == "/api/account/security"
+        || path.starts_with("/api/account/security/")
+    {
+        return account::route(req, env, &db, &user, &origin).await;
+    }
+    if path.starts_with("/api/admin/") {
+        return admin::route(req, env, &db, &user, &origin).await;
+    }
     if user.persistent != 1 && path != "/api/auth/status" {
         return Err(DENIED);
     }
     if let Some(route) = inference {
-        return gateway::infer(req, env, ctx, &user.account_id, &origin, route).await;
+        return gateway::infer(
+            req,
+            env,
+            ctx,
+            gateway::Caller {
+                account: &user.account_id,
+                device: user.device_id.as_deref(),
+                api_key_id: None,
+                source: if user.device_id.is_some() {
+                    "terminal"
+                } else {
+                    "browser"
+                },
+            },
+            &origin,
+            route,
+        )
+        .await;
     }
     if path == "/api/pm" || path.starts_with("/api/pm/") {
         if req
@@ -119,10 +227,45 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     if path == "/api/backups" || path.starts_with("/api/backups/") {
         return backups::route(req, env, &db, &user).await;
     }
+    if method == Method::Get
+        && (matches!(
+            path.as_str(),
+            "/api/usage/history" | "/api/usage/export" | "/api/requests"
+        ) || path.starts_with("/api/requests/"))
+    {
+        console_data::authorize(req, &user, &origin)?;
+        return match path.as_str() {
+            "/api/usage/history" => console_data::usage(req, &db, &user.account_id).await,
+            "/api/usage/export" => console_data::export(req, &db, &user.account_id).await,
+            "/api/requests" => console_data::logs(req, &db, &user.account_id).await,
+            path => {
+                console_data::detail(&db, &user.account_id, &path["/api/requests/".len()..]).await
+            }
+        };
+    }
     match (method, path.as_str()) {
+        (Method::Get | Method::Put, "/api/account/preferences") => {
+            console_preferences::route(req, &db, &user, &origin).await
+        }
+
+        (Method::Get, "/api/usage/quota") => quota::status(&db, env, &user.account_id).await,
+        (Method::Put, "/api/usage/quota/soft") => {
+            console_data::authorize(req, &user, &origin)?;
+            quota::update_soft(req, &db, env, &user.account_id).await
+        }
+        (Method::Get | Method::Put, "/api/usage/quota/push") => {
+            console_data::authorize(req, &user, &origin)?;
+            push::quota_push_settings(req, env, &user).await
+        }
+        (Method::Post, "/api/usage/quota/alert") => {
+            console_data::authorize(req, &user, &origin)?;
+            push::quota_alert(&db, req, &user).await
+        }
         (Method::Get, "/api/usage") => gateway::usage(&db, env, &user.account_id).await,
-        (Method::Get, "/api/auth/status") => json(json!({
-            "accountId":user.account_id,"deviceId":user.device_id,"expiresAt":user.expires_at
+        (Method::Get, "/api/auth/status") => json(json!(console_wire::AccountStatus {
+            account_id: user.account_id,
+            device_id: user.device_id,
+            expires_at: user.expires_at,
         })),
         (Method::Post, "/api/auth/logout") => {
             if req
@@ -142,13 +285,31 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
         }
         (Method::Post, "/api/auth/device/inspect") => pairing::review(req, &db, &user, false).await,
         (Method::Post, "/api/auth/device/decision") => pairing::review(req, &db, &user, true).await,
-        (Method::Get, "/api/devices") => devices::list(env, &db, &user).await,
+        (Method::Get, "/api/devices") => {
+            if url
+                .query_pairs()
+                .any(|(key, value)| key == "history" && value == "1")
+            {
+                console_data::authorize(req, &user, &origin)?;
+                devices::history(env, &db, &user).await
+            } else {
+                devices::list(env, &db, &user).await
+            }
+        }
+        (Method::Get, path) if path.starts_with("/api/devices/") => {
+            console_data::authorize(req, &user, &origin)?;
+            devices::detail(env, &db, &user, &path["/api/devices/".len()..]).await
+        }
+        (Method::Patch, path) if path.starts_with("/api/devices/") => {
+            devices::rename(req, env, &db, &user, &path["/api/devices/".len()..]).await
+        }
         (Method::Put, "/api/devices/self/executor") => {
             let response = devices::update(req, &db, &user).await?;
             let _ = relay::internal(env, &user, "/pm/devices", None).await;
             Ok(response)
         }
         (Method::Delete, path) if path.starts_with("/api/devices/") => {
+            auth::require_recent(req, &db, &user).await?;
             devices::revoke(env, &db, &user, path.trim_start_matches("/api/devices/")).await
         }
         (Method::Get, "/api/mesh/relay") => {

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>API 密钥 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/keys.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/keys.js"></script>
+</head>
+<body data-console-page="settings">
+  <main class="console-page-content keys">
+    <a href="/settings">返回设置</a>
+    <h1>API 密钥</h1>
+    <p>给脚本或编辑器单独发放模型访问权限。请求共用账号额度，按 UTC 统计。密钥无法管理设备或访问管家和备份。</p>
+    <p id="key-status" role="status">正在读取密钥…</p>
+    <a id="key-login" href="/api/auth/github" hidden>重新登录后返回</a>
+    <form id="create-key" autocomplete="off">
+      <fieldset disabled class="key-fields">
+        <legend>创建密钥</legend>
+        <label>名称<input name="name" maxlength="64" placeholder="例如 测试流水线" required></label>
+        <label>本地到期时间<input type="datetime-local" name="expiry" required></label>
+        <label>每日请求上限<input type="number" min="1" max="4294967295" name="limit" placeholder="留空沿用账号上限"></label>
+        <label>允许的模型 ID<input name="models" placeholder="多个用逗号分隔，留空允许全部"></label>
+        <label class="key-check"><input type="checkbox" name="usage">允许只读账号用量和额度</label>
+        <button class="key-primary" type="submit">创建密钥</button>
+      </fieldset>
+    </form>
+    <dialog id="reveal" aria-labelledby="secret-notice">
+      <h2 id="secret-notice">请立即保存密钥</h2>
+      <p>完整内容仅在此显示一次。请放入密钥管理器，避免粘贴到聊天或提交到仓库。</p>
+      <code id="secret" dir="ltr"></code>
+      <div class="key-actions"><button id="copy" type="button">复制密钥</button>
+        <form method="dialog"><button class="key-primary">已保存，关闭</button></form></div>
+    </dialog>
+    <dialog id="rotation" aria-labelledby="rotate-title">
+      <form id="rotate-key">
+        <h2 id="rotate-title">轮换密钥</h2>
+        <p>新密钥沿用原权限和每日上限。旧密钥在原到期时间和并存期结束时间中较早的那个时刻失效。</p>
+        <label>新密钥有效天数<input name="days" type="number" value="90" min="1" max="365" required></label>
+        <label>并存时间（小时）<input name="hours" type="number" value="24" min="0" max="168" required></label>
+        <div class="key-actions"><button type="button" id="cancel-rotation">取消</button>
+          <button class="key-primary" type="submit">生成新密钥</button></div>
+      </form>
+    </dialog>
+    <h2>已发放的密钥</h2>
+    <p>停用或删除后，新请求立即被拒绝。已受理的请求和流可以自然结束，并照常计入用量。</p>
+    <div id="key-list"></div>
+  </main>
+</body>
+</html>

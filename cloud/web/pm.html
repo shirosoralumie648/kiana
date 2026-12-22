@@ -10,12 +10,19 @@
   <link rel="apple-touch-icon" href="/kiana-192.png">
   <link rel="stylesheet" href="/desk.css">
   <link rel="stylesheet" href="/pm.css">
+  <script defer src="/pm-language.js"></script>
   <script defer src="/pm-kit.js"></script>
+  <script defer src="/pm-rich.js"></script>
   <script defer src="/pm-cards.js"></script>
   <script defer src="/pm.js"></script>
+  <script defer src="/pm-conversation.js"></script>
+  <link rel="stylesheet" href="/pm-details.css">
   <script defer src="/pm-push.js"></script>
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
 </head>
-<body>
+<body data-console-page="pm">
   <header>
     <div class="brand"><img src="/kiana.svg" width="36" height="36" alt=""><strong>Kiana</strong><span>个人管家</span></div>
     <div class="controls">
@@ -40,12 +47,14 @@
           <img src="/pm-welcome.svg" id="art" alt="">
           <p id="date"></p>
           <h1><span id="greeting">你好</span>，从哪件事开始？</h1>
+          <p id="pm-setup" hidden><a href="/setup">配置第一台执行设备</a></p>
           <div id="suggestions">
             <button type="button">有哪些项目</button>
             <button type="button">查看进度</button>
             <button type="button">帮助</button>
           </div>
         </div>
+        <button id="pm-history-toggle" type="button">历史与搜索</button>
         <div id="messages" role="log" aria-live="polite"></div>
       </div>
       <div class="bottom">
@@ -58,6 +67,9 @@
             </button>
           </div>
         </form>
+        <div id="pm-completions" aria-label="项目补全"></div>
+        <div><button type="button" id="pm-stop" hidden>停止规划</button> <span id="pm-phase" role="status"></span></div>
+        <label id="pm-draft-label"><input id="pm-draft" type="checkbox"> 本次浏览器会话保留未发送草稿</label>
         <div class="foot" id="mode">任务由你授权的设备执行</div>
       </div>
     </section>
@@ -71,12 +83,42 @@
       <div id="briefs"></div>
     </aside>
   </main>
-  <nav aria-label="工作台" hidden>
+  <nav id="pm-tabs" aria-label="工作台" hidden>
     <button type="button" data-tab="chat">对话</button>
     <button type="button" data-tab="active">进行中</button>
     <button type="button" data-tab="needs">需要你 <b></b></button>
     <button type="button" data-tab="history">记录</button>
   </nav>
+  <dialog id="pm-history" aria-labelledby="pm-history-title">
+    <h2 id="pm-history-title">对话与工单历史</h2>
+    <form id="pm-history-form">
+      <label>搜索<input id="pm-history-search" maxlength="200" type="search"></label>
+      <label>项目<input id="pm-history-project" maxlength="128"></label>
+      <label>起始日期<input id="pm-history-from" type="date"></label>
+      <label>结束日期<input id="pm-history-to" type="date"></label>
+      <label>设备编号<input id="pm-history-device" maxlength="36"></label>
+      <label>工单状态<select id="pm-history-state"><option value="">全部</option><option value="queued">排队</option><option value="running">运行中</option><option value="accepted">已验收</option><option value="needs_review">待核对</option><option value="cancelled">已取消</option><option value="failed">失败</option></select></label>
+      <button type="submit">搜索</button>
+    </form>
+    <div id="pm-history-output" aria-live="polite"></div>
+    <button id="pm-history-more" type="button" hidden>加载更早历史</button>
+    <button id="pm-history-export" type="button">导出对话</button>
+    <p id="pm-history-export-status" role="status"></p>
+    <button id="pm-history-cancel-queued" type="button">取消选中的未派工单</button>
+    <p id="pm-history-bulk-status" role="status"></p>
+    <button id="pm-history-clear" type="button">清空对话</button>
+    <form method="dialog"><button>关闭</button></form>
+  </dialog>
+  <dialog id="pm-cancel-queued" aria-labelledby="pm-cancel-queued-title">
+    <h2 id="pm-cancel-queued-title">取消未派工单</h2>
+    <p id="pm-cancel-queued-body"></p>
+    <form method="dialog"><button>返回</button><button id="pm-cancel-queued-confirm" type="button">确认取消</button></form>
+  </dialog>
+  <dialog id="pm-clear-history" aria-labelledby="pm-clear-history-title">
+    <h2 id="pm-clear-history-title">清空对话</h2>
+    <p>删除该账号的历史消息并停止尚未完成的规划。现有工单、审批与验收证据继续保留。</p>
+    <form method="dialog"><button>返回</button><button id="pm-clear-history-confirm" type="button">确认清空</button></form>
+  </dialog>
   <dialog id="decision" aria-labelledby="review-title">
     <h2 id="review-title">核对操作</h2>
     <div id="review-body" tabindex="0"></div>

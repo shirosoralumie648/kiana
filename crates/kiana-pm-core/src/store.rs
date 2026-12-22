@@ -9,6 +9,15 @@ pub trait Store {
     type Failure;
     fn load(&self) -> impl Future<Output = Result<Desk, Self::Failure>>;
     fn save(&self, state: &Desk) -> impl Future<Output = Result<(), Self::Failure>>;
+
+    /// The full state includes new rows before the active snapshot compacts.
+    fn save_archived(
+        &self,
+        state: &Desk,
+        _uncompacted: &Desk,
+    ) -> impl Future<Output = Result<(), Self::Failure>> {
+        self.save(state)
+    }
 }
 
 impl Desk {
@@ -18,6 +27,8 @@ impl Desk {
     /// may temporarily exceed the history target.
     fn compact(&mut self) -> Result<(), Error> {
         self.seen.drain(..self.seen.len().saturating_sub(128));
+        self.conversation
+            .drain(..self.conversation.len().saturating_sub(64));
         while self.tickets.len() > 48
             || kiana_json::stringify_native(&json!(self)).len() > 96 * 1024
         {
@@ -43,8 +54,12 @@ impl Desk {
     }
     async fn commit(&mut self, backend: &impl Store) -> Result<(), Error> {
         self.revision = self.revision.saturating_add(1);
+        let uncompacted = self.clone();
         self.compact()?;
-        backend.save(self).await.map_err(|_| Error::Unavailable)
+        backend
+            .save_archived(self, &uncompacted)
+            .await
+            .map_err(|_| Error::Unavailable)
     }
 }
 

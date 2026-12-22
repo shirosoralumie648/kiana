@@ -1,6 +1,7 @@
 //! One Durable Object per account. The public Worker replaces all caller
 //! headers with a verified principal before making this internal request.
 pub(super) mod pm;
+mod pm_history;
 mod proof;
 mod watch;
 use crate::domain::{digest, valid_id};
@@ -29,11 +30,15 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
     } else {
         None
     };
+    let json_body = body.is_some();
     if let Some(body) = body {
         init.with_method(Method::Post).with_body(Some(body.into()));
     }
     let mut req = Request::new_with_init(&format!("https://account.internal{path}"), &init)?;
     let headers = req.headers_mut()?;
+    if json_body {
+        headers.set("Content-Type", "application/json")?;
+    }
     headers.set("X-Kiana-Account", &user.account_id)?;
     headers.set("X-Kiana-Expires", &user.expires_at.to_string())?;
     if let Some(id) = &user.device_id {
@@ -52,6 +57,8 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
 struct Identity {
     device: String,
     expires: u64,
+    #[serde(default)]
+    last_seen_at: u64,
 }
 
 #[durable_object]
@@ -71,6 +78,10 @@ impl DurableObject for Account {
     }
 
     async fn fetch(&self, req: Request) -> worker::Result<Response> {
+        if req.method() == Method::Get && req.path() == super::ops::RELAY_PROBE {
+            self.state.storage().get_alarm().await?;
+            return Ok(Response::empty()?.with_status(204));
+        }
         finish(self.route(req).await)
     }
 
@@ -158,6 +169,34 @@ impl Account {
             .ok_or(Fault(409, "device_offline"))
     }
 
+    async fn delete_account(&self, db: &worker::D1Database) -> Api {
+        let _serial = self.pm_lock.lock().await;
+        for socket in self.state.get_websockets() {
+            let _ = socket.close(Some(4003), Some("account deleted"));
+        }
+        let desk = self.state.id().to_string();
+        let mut batch = Vec::new();
+        for table in [
+            "pm_console_snapshots",
+            "pm_console_messages",
+            "pm_console_tickets",
+            "pm_console_plans",
+            "pm_console_timeline",
+            "pm_console_redispatch",
+            "pm_console_approval_decisions",
+        ] {
+            batch.push(super::db::stmt(
+                db,
+                &format!("DELETE FROM {table} WHERE desk=?1"),
+                &[desk.as_str().into()],
+            )?);
+        }
+        db.batch(batch).await?;
+        self.state.storage().delete_alarm().await?;
+        self.state.storage().delete_all().await?;
+        Ok(Response::empty()?.with_status(204))
+    }
+
     async fn route(&self, req: Request) -> Api {
         let account = req
             .headers()
@@ -171,6 +210,25 @@ impl Account {
             .filter(|v| *v > now())
             .ok_or(UNAUTHORIZED)?;
         let path = req.path();
+        let db = self.env.d1("DB")?;
+        let state = super::db::one::<serde_json::Value>(
+            &db,
+            "SELECT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=a.id
+             AND due_at<=?2 AND started_at IS NOT NULL) AS deleting FROM accounts a WHERE a.id=?1",
+            &[account.as_str().into(), super::db::ms(now())],
+        )
+        .await?
+        .ok_or(DENIED)?;
+        let deleting = state["deleting"].as_u64() == Some(1);
+        if path == "/account/delete" {
+            if !deleting || req.method() != Method::Post {
+                return Err(DENIED);
+            }
+            return self.delete_account(&db).await;
+        }
+        if deleting {
+            return Err(DENIED);
+        }
         match path.as_str() {
             "/pm/watch" => self.watch(req, &account, expires).await,
             "/pm/logout" => self.forget_browser(req).await,
@@ -178,17 +236,38 @@ impl Account {
                 self.changed();
                 Ok(Response::empty()?.with_status(204))
             }
+            "/pm/plan/stop" => self.plan_stop(req).await,
+            "/pm/plan/abandon" => self.plan_abandon(req).await,
+            "/pm/history" | "/pm/history/export" | "/pm/history/clear" => {
+                self.history_api(req).await
+            }
+            "/pm/tickets/cancel-queued" if req.method() == Method::Post => {
+                self.cancel_queued(req, &account).await
+            }
+            path if path.starts_with("/pm/tickets/") => self.history_api(req).await,
             "/pm/plan" => self.pm_plan(req, &account).await,
             "/pm" => self.pm_request(req, &account).await,
             "/pm/grant" | "/pm/redeem" => self.proof(req, &account).await,
             "/online" => json(json!(self.online())),
+            path if path.starts_with("/device-jobs/") => {
+                let id = &path["/device-jobs/".len()..];
+                self.device_jobs(id).await
+            }
             "/relay" => {
                 let device = req
                     .headers()
                     .get("X-Kiana-Device")?
                     .filter(|id| valid_id(id))
                     .ok_or(DENIED)?;
-                self.accept(&account, Identity { device, expires }).await
+                self.accept(
+                    &account,
+                    Identity {
+                        device,
+                        expires,
+                        last_seen_at: now(),
+                    },
+                )
+                .await
             }
             path if path.starts_with("/revoke/") => {
                 let id = path.trim_start_matches("/revoke/");
@@ -202,6 +281,7 @@ impl Account {
                 for ws in self.state.get_websockets_with_tag(id) {
                     let _ = ws.close(Some(4003), Some("revoked"));
                 }
+                self.device_revoked(id).await?;
                 self.changed();
                 Ok(Response::empty()?.with_status(204))
             }
@@ -225,6 +305,7 @@ impl Account {
         let pair = WebSocketPair::new()?;
         self.state.accept_websocket_with_tags(&pair.server, &[id]);
         pair.server.serialize_attachment(&peer)?;
+        let _ = super::devices::seen(&db, id, peer.last_seen_at).await;
         send(
             &pair.server,
             &Frame::DeviceHello {
@@ -236,6 +317,7 @@ impl Account {
         self.schedule().await?;
         self.flush_pending_cancels(Some(id), true).await?;
         self.changed();
+        super::ops::relay_connected();
         Ok(Response::from_websocket(pair.client)?)
     }
 
@@ -294,14 +376,25 @@ impl Account {
     }
 
     async fn receive(&self, ws: &WebSocket, text: &str) -> Api<()> {
-        let peer = identity(ws).ok_or(UNAUTHORIZED)?;
+        let mut peer = identity(ws).ok_or(UNAUTHORIZED)?;
         let id = &peer.device;
         if self.revoked(id).await? {
             return Err(UNAUTHORIZED);
         }
         let frame = decode_mesh_frame(text).map_err(|_| INVALID)?;
         match &frame {
-            Frame::Heartbeat => return send(ws, &Frame::HeartbeatAck { at: now() }),
+            Frame::Heartbeat => {
+                let at = now();
+                send(ws, &Frame::HeartbeatAck { at })?;
+                if at.saturating_sub(peer.last_seen_at) >= super::devices::SEEN_INTERVAL {
+                    if let Ok(db) = self.env.d1("DB") {
+                        let _ = super::devices::seen(&db, id, at).await;
+                    }
+                    peer.last_seen_at = at;
+                    ws.serialize_attachment(&peer)?;
+                }
+                return Ok(());
+            }
             Frame::TaskDispatch(task) => {
                 let route = Route::start(id, task, now()).ok_or(INVALID)?;
                 let key = format!("route/{}", digest(&task.task_id));

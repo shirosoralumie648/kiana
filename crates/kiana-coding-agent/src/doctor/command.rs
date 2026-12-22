@@ -23,6 +23,7 @@ kiana doctor - read-only environment diagnostics
 Usage:
   kiana doctor [--help]
   kiana doctor --env
+  kiana doctor --cloud-capabilities
   kiana doctor --json [--strict]
   kiana doctor --strict
   kiana doctor --bundle <path>
@@ -105,6 +106,14 @@ pub(crate) async fn render_doctor_at(
     agent_dir: &Path,
     cwd: &Path,
 ) -> Result<(String, i32), String> {
+    if matches!(rest, [flag] if flag == "--cloud-capabilities") {
+        let report = kiana_core::cloud_capabilities::discover().await;
+        let report = report.map_or_else(
+            || "Cloud capabilities unavailable (offline, unconfigured, or legacy service).".into(),
+            |manifest| kiana_json::stringify_native(&serde_json::json!(manifest)),
+        );
+        return Ok((format!("{report}\n"), 0));
+    }
     let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
     let show_environment = rest.iter().any(|arg| arg == "--env");
     if rest.iter().any(|arg| {

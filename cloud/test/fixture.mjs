@@ -83,7 +83,7 @@ async function github() {
   return server;
 }
 
-export async function startCloud(t, extraVars={},fixedPort) {
+export async function startCloud(t, extraVars={},fixedPort, testScheduled=false, mapRuntimeConfig) {
   const issuer=await github();
   const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
   let origin;
@@ -111,6 +111,7 @@ export async function startCloud(t, extraVars={},fixedPort) {
   const common=['--local','--persist-to',state,'--config',config];
   execFileSync(process.execPath,[wrangler,'d1','migrations','apply','DB',...common],
     {cwd,env,stdio:['ignore','pipe','pipe'],timeout:90000});
+  if (mapRuntimeConfig) writeFileSync(config, mapRuntimeConfig(readFileSync(config, 'utf8')));
   const vars={LOCAL_GITHUB_ORIGIN:originFor(issuer), ...extraVars};
   // Wrangler cannot inherit the listener. Minimize the release/bind gap and
   // retry only a confirmed bind collision, with the same migrated test DB.
@@ -120,6 +121,7 @@ export async function startCloud(t, extraVars={},fixedPort) {
     log='';
     const args=[wrangler,'dev',...common,'--ip',host,'--port',String(port),
       '--inspector-port','0','--show-interactive-dev-session=false',
+      ...(testScheduled?['--test-scheduled']:[]),
       ...Object.entries(vars).flatMap(([k,v])=>['--var',k+':'+v])];
     const child=proc=spawn(process.execPath,args,{cwd,env,stdio:['ignore','pipe','pipe']});
     for(const pipe of [child.stdout,child.stderr])pipe.on('data',chunk=>{
@@ -145,8 +147,8 @@ export async function startCloud(t, extraVars={},fixedPort) {
       ...(cookie?{cookie,origin}:{}),...(token?{authorization:'Bearer '+token}:{}),...headers},
     body:data===undefined?undefined:JSON.stringify(data),...rest,
   });
-  const browser=async (user=42)=>{
-    const start=await send(oauth);
+  const browser=async (user=42, back)=>{
+    const start=await send(back === undefined ? oauth : oauth + "?return=" + encodeURIComponent(back));
     assert.equal(start.status,303);
     const state=start.headers.getSetCookie()[0].split(';')[0];
     const challenge=await fetch(start.headers.get('location'),{redirect:'manual',headers:{'x-test-identity':String(user)}});
@@ -157,7 +159,7 @@ export async function startCloud(t, extraVars={},fixedPort) {
     const cookie=finish.headers.getSetCookie().find(v=>v.startsWith('kiana_session='));
     assert.match(cookie,/HttpOnly/);
     assert.match(cookie,/SameSite=Lax/);
-    return {cookie:cookie.split(';')[0],callback,state};
+    return {cookie:cookie.split(';')[0],callback,state,location:finish.headers.get('location')};
   };
   const approve=async(cookie,user_code,approved=true)=>{
     const inspect=await send('/api/auth/device/inspect',{cookie,data:{user_code}});

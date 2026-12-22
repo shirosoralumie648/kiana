@@ -1005,10 +1005,7 @@ fn share_viewer_url_uses_the_environment() {
         kiana_core::config::get_api_base_url().as_deref(),
         Some("https://api.example.test")
     );
-    assert_eq!(
-        kiana_core::config::get_share_viewer_url("abc"),
-        Some("https://api.example.test/session/#abc".to_string())
-    );
+    assert_eq!(kiana_core::config::get_share_viewer_url("abc"), None);
 
     EnvScope::set("KIANA_SHARE_VIEWER_URL", "https://example.test/share/");
     assert_eq!(

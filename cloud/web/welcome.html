@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f5f7fb">
+  <title>Kiana</title>
+  <link rel="icon" href="/kiana.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/welcome.js"></script>
+</head>
+<body class="console-public">
+  <main class="console-page-content">
+    <img src="/kiana.svg" width="64" height="64" alt="">
+    <h1>Kiana</h1>
+    <p id="intro">在网页里交代任务、确认审批并查看工作进度。</p>
+    <p><a class="console-link" id="start" href="/api/auth/github?return=/setup">使用 GitHub 登录</a>
+      <a class="console-link" id="installation" href="#install">安装终端</a>
+      <a class="console-link" id="privacy-link" href="#privacy">隐私说明</a></p>
+    <section class="console-card" id="install">
+      <h2 id="install-title">安装终端</h2>
+      <label><span id="platform-label">系统</span>
+        <select id="platform">
+          <option value="linux">Linux</option><option value="macos">macOS</option>
+          <option value="windows">Windows PowerShell</option><option value="unsupported">其他 / Other</option>
+        </select>
+      </label>
+      <pre id="command"></pre>
+      <button type="button" id="copy">复制</button>
+      <p id="copy-status" role="status"></p>
+    </section>
+    <section class="console-card" id="privacy">
+      <h2 id="privacy-title">隐私说明</h2>
+      <p id="privacy-copy">执行发生在你授权的设备和项目目录内。云端保存账号、设备、对话、工单和回执摘要，用于跨设备工作。项目目录、执行日志和上游模型密钥不对网页公开。备份内容在终端加密后上传。</p>
+    </section>
+    <p><button id="language-toggle" type="button">English</button></p>
+  </main>
+</body>
+</html>

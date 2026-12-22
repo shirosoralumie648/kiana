@@ -5,6 +5,7 @@ use wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement};
 
 use super::http::{Api, LIMIT, now};
+use super::ops::{Dependency, dependency};
 
 pub fn ms(value: u64) -> JsValue {
     JsValue::from_f64(value as f64)
@@ -19,16 +20,19 @@ pub async fn one<T: DeserializeOwned>(
     sql: &str,
     args: &[JsValue],
 ) -> Api<Option<T>> {
-    Ok(stmt(db, sql, args)?.first(None).await?)
+    let result = stmt(db, sql, args)?.first(None).await;
+    if result.is_err() {
+        dependency(Dependency::Database, false);
+    }
+    Ok(result?)
 }
 
 pub async fn run(db: &D1Database, sql: &str, args: &[JsValue]) -> Api<usize> {
-    Ok(stmt(db, sql, args)?
-        .run()
-        .await?
-        .meta()?
-        .and_then(|m| m.changes)
-        .unwrap_or(0))
+    let result = stmt(db, sql, args)?.run().await;
+    if result.is_err() {
+        dependency(Dependency::Database, false);
+    }
+    Ok(result?.meta()?.and_then(|m| m.changes).unwrap_or(0))
 }
 
 /// A one-minute limit shared by deployments on this database. Use the

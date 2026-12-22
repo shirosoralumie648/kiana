@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f5f7fb">
+  <title>Kiana</title>
+  <link rel="manifest" href="/pm.webmanifest">
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
+  <script type="module" src="/setup.js"></script>
+</head>
+<body data-console-page="setup">
+  <main class="console-page-content">
+    <h1 id="heading">首次使用</h1>
+    <p id="setup-status" role="status">正在读取进度…</p>
+    <a id="signin" href="/api/auth/github" hidden>登录</a>
+    <ol id="steps" class="console-grid"></ol>
+    <p><a id="model-path" href="/usage">只想使用托管模型</a></p>
+    <button id="hide-setup" type="button" hidden>关闭引导</button>
+  </main>
+</body>
+</html>

@@ -162,10 +162,11 @@ pub async fn poll(req: &mut Request, db: &D1Database) -> Api {
     };
     let token = format!("kds1.{}.{}", grant.id, nonce());
     let ceiling = kiana_json::js_object::stringify(&serde_json::to_value(Ceiling::default())?);
-    let inserted=run(db,"INSERT INTO devices(id,account_id,token_digest,name,os,persistent,ceiling,enrolled_at,expires_at)
-        VALUES(?,?,?,?,?,?,?,?,?)",&[grant.id.as_str().into(),account.as_str().into(),digest(&token).into(),
+    // The security journal trigger writes a second row. Check the device itself.
+    let inserted=one::<serde_json::Value>(db,"INSERT INTO devices(id,account_id,token_digest,name,os,persistent,ceiling,enrolled_at,expires_at)
+        VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",&[grant.id.as_str().into(),account.as_str().into(),digest(&token).into(),
             grant.name.into(),grant.os.into(),grant.persistent.into(),ceiling.into(),ms(at),ms(at+ttl*1000)]).await?;
-    if inserted != 1 {
+    if inserted.is_none() {
         return Err(EXPIRED);
     }
     json(

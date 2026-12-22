@@ -18,11 +18,11 @@ async function subscription(endpoint,preference) {
     settings.method='POST';settings.body=JSON.stringify(preference?{preference}:{endpoint});
   }
   const response=await fetch('/api/pm/push',settings);
-  if(response.status===401||response.status===403)leave('登录已失效，请重新登录。');
+  if(response.status===401||response.status===403)leave(pmText("登录已失效，请重新登录。","Your session expired. Sign in again."));
   if(!response.ok)throw new Error();
   return response.json();
 }
-function report(text,label='通知不可用'){
+function report(text,label=pmText("通知不可用","Notifications unavailable")){
   $('#notify').textContent=label;
   $('#push-state').textContent=text;
 }
@@ -37,18 +37,18 @@ async function pushSettings(){
   try{
     const result=await subscription();
     if(!account||login!==account)return;
-    if(!result.publicKey)return report('账号服务尚未配置浏览器推送。');
+    if(!result.publicKey)return report(pmText("账号服务尚未配置浏览器推送。","Push notifications are unavailable for this service."));
     if(!registration)registration=await navigator.serviceWorker.ready;
     const actual=await registration.pushManager.getSubscription();
     push={...result,enabled:result.enabled&&!!actual};
     button.disabled=false;
     $('#push-options').hidden=!push.enabled;
     $('#delivery-frequency').value=push.combine?'digest':'immediate';
-    const status=push.holdUntil>Date.now()?'普通交付已推迟至 '+new Date(push.holdUntil).toLocaleTimeString('zh-CN')+'。':
+    const status=push.holdUntil>Date.now()?'普通交付已推迟至 '+new Date(push.holdUntil).toLocaleTimeString(document.documentElement.lang)+'。':
       '仅在本次登录期间提醒审批、完成和需要复核的工单。锁屏通知不显示任务内容。';
     report(status,
-      push.enabled?'关闭浏览器通知':'开启浏览器通知');
-  }catch{report('无法读取通知设置，请稍后重试。');}
+      push.enabled?pmText("关闭浏览器通知","Disable browser notifications"):pmText("开启浏览器通知","Enable browser notifications"));
+  }catch{report(pmText("无法读取通知设置，请稍后重试。","Notifications could not be loaded. Try again."));}
 }
 $('#notify').onclick=async()=>{
   if(!usable()||!push)return;
@@ -62,7 +62,7 @@ $('#notify').onclick=async()=>{
     }else{
       const permission=await Notification.requestPermission();
       if(permission!=='granted'){
-        report('请在浏览器设置中允许通知后重试。','开启浏览器通知');
+        report('请在浏览器设置中允许通知后重试。',pmText("开启浏览器通知","Enable browser notifications"));
         button.disabled=false;return;
       }
       const padded=push.publicKey.replaceAll('-','+').replaceAll('_','/');

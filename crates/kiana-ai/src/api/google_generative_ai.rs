@@ -143,8 +143,24 @@ fn stream_with_transport(
     model: &Model,
     context: &TranscriptContext,
     options: GoogleOptions,
-    pinned: Option<Arc<dyn HttpClient>>,
+    mut pinned: Option<Arc<dyn HttpClient>>,
 ) -> AssistantMessageEventStream {
+    let hosted_failure = pinned
+        .as_mut()
+        .map(|transport| {
+            super::hosted_request_id::HostedFailure::wrap(
+                &model.provider,
+                options.base.api_key.as_deref(),
+                true,
+                transport,
+                options
+                    .base
+                    .on_response
+                    .clone()
+                    .map(|cb| (cb, model.clone())),
+            )
+        })
+        .unwrap_or_default();
     let event_stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -169,7 +185,10 @@ fn stream_with_transport(
                 } else {
                     StopReason::Error
                 };
-                output.error_message = Some(error.display());
+                output.error_message = Some(
+                    hosted_failure
+                        .message(error.display(), output.stop_reason == StopReason::Aborted),
+                );
                 let reason = if output.stop_reason == StopReason::Aborted {
                     ErrorReason::Aborted
                 } else {

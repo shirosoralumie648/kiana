@@ -37,6 +37,13 @@ impl Advice {
             .as_str()
             .filter(|s| s.len() <= 12 * 1024)
             .ok_or(Error::Invalid)?;
+        Self::parse_text(payload)
+    }
+
+    pub fn parse_text(payload: &str) -> Result<Self, Error> {
+        if payload.len() > 12 * 1024 {
+            return Err(Error::Invalid);
+        }
         let advice: Self = serde_json::from_str(payload).map_err(|_| Error::Invalid)?;
         advice.validate()?;
         Ok(advice)
