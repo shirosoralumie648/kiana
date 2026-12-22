@@ -19,6 +19,16 @@
 - 检查：`scripts/gate_status.py`，推送钩子会拦
 - 状态：已升级 R12
 
+## ci-03 改了工作流或文档，先跑会读它的 Rust 测试
+- 适用：`.github/workflows/*`、`docs/wiki/**`
+- 原因：有些 Rust 测试会读工作流和文档。只跑脚本测试发现不了，推上去几个小时后才红
+- 证据：`3cc918f1`、`05c0f3ae`、#352
+- 例子：`3cc918f1` 上跑 `cargo test -p kiana-coding-agent --test release_artifacts`，报 `manifest_matches_workflow ... FAILED`
+- 见过：2026-12-22
+- 检查：`scripts/precheck.py`，推送钩子会确认跑过
+- 识别：`manifest_matches_workflow`
+- 状态：新
+
 ## test-01 测试要等到事情发生，不要卡固定时间
 - 适用：`crates/*/tests/**/*.rs`、`crates/*/src/**/*.rs`、`scripts/test_*.py`
 - 原因：CI 机器忽快忽慢，卡时间的测试会随机红。大家习惯了重跑，真的坏了也会被当成偶发

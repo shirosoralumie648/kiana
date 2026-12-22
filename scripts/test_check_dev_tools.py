@@ -53,6 +53,7 @@ class Repo(unittest.TestCase):
             {"name": "编译", "tier": "编译", "paths": ["*.rs"], "run": ["python3", "-c", "pass"]}]}))
         self.run_git("remote", "add", "origin", str(self.top / "remote"))
         self.assertEqual(self.tool("precheck.py", "--install-hooks").returncode, 0)
+        self.commit(GOOD + "分块：只有测试要用的脚本\n")
 
     def write(self, name, text):
         (self.root / name).write_text(text, encoding="utf-8")
@@ -129,6 +130,18 @@ class Hooks(Repo):
         self.write("lib.rs", "two\n")
         self.commit()
         self.assertIn("还没自查：编译", self.push(ok=False).stderr)
+
+    def test_a_rust_test_that_reads_a_changed_document_must_run_first(self):
+        (self.root / "docs").mkdir()
+        (self.root / "crates/x/tests").mkdir(parents=True)
+        self.write("docs/read.md", "one\n")
+        self.write("docs/named.md", "one\n")
+        self.write("crates/x/tests/t.rs", '// see docs/named.md\nconst T: &str = include_str!("../../../docs/read.md");\n')
+        self.commit()
+        self.assertEqual(self.tool("precheck.py", "--plan", "docs/named.md").stdout, "")
+        self.assertIn("cargo test --locked -p x --test t", self.tool("precheck.py", "--plan", "docs/read.md").stdout)
+        self.assertEqual(self.tool("precheck.py", "--plan", "--fast", "docs/read.md").stdout, "")
+        self.assertIn("还没自查：x 里读这些文件的测试", self.push(ok=False).stderr)
 
     def test_unchecked_commit_cannot_reach_the_stable_branch(self):
         self.write("a.txt", "好\n")
@@ -340,7 +353,7 @@ class Review(Repo):
         with mock.patch.dict(os.environ, self.env):
             found = daily_review.commits(["HEAD"], self.root)
             pairs, _ = daily_review.rework(found, self.root)
-        self.assertEqual([(p["lines"], p["older"]) for p in pairs], [(20, found[0]["sha"])])
+        self.assertEqual([(p["lines"], p["older"]) for p in pairs], [(20, found[-2]["sha"])])
         facts = dict(branch="b", start="2026-12-22T00:00", commits=found, runs=None, rework=pairs, rework_unread=0, failures=[],
                      retried=[], promote=[], relapsed=[], reopened=[], expired=[], stale=[], ablation=[])
         text = daily_review.summary(facts)

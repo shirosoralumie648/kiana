@@ -46,6 +46,9 @@
     {"name": "发布脚本的测试", "tier": "快", "paths": ["scripts/*release*.py", "scripts/install.*", ".github/workflows/release*.yml", "Cargo.toml", "Cargo.lock", "cloud/Cargo.lock", "ide/native/Cargo.*", "**/package.json", "**/package-lock.json", "sdks/python/pyproject.toml", "CHANGELOG.md"],
      "run": ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_release*.py"]},
 
+    {"name": "打包和工作流的测试", "tier": "快", "paths": [".github/workflows/*", "scripts/release.py", "scripts/check_release_artifacts.py", "scripts/test_wave_d1_scripts.py"],
+     "run": ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_wave_d1_scripts.py"]},
+
     {"name": "Clippy", "tier": "编译", "paths": ["crates/*/src/**/*.rs", "crates/*/Cargo.toml"],
      "run": ["cargo", "clippy", "--locked", "{crates}", "--lib", "--bins", "--no-deps", "--", "-D", "warnings"]},
     {"name": "测试能编译", "tier": "编译", "paths": ["crates/*/tests/**/*.rs", "crates/*/src/**/*.rs"],
