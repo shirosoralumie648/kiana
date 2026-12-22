@@ -51,11 +51,17 @@ impl Unlocks {
                 );
                 label.push_str(&text);
             }
-            label.push_str(&format!(" · {causes} 通过"));
+            // Truncating the entire row could replace the closing bracket
+            // of the last clickable ticket with an ellipsis.
+            let mut detail = format!(" · {causes}通过");
             if let [item] = group.unlocked.as_slice() {
-                label.push_str(&format!(" · {}", item.objective));
+                detail.push_str(&format!(" · {}", item.objective));
             }
-            before.push(theme.ink(Mint, &clip(&crate::terminal_ui::clean(&label), width)));
+            let remaining = width.saturating_sub(visible_width(&label));
+            if remaining > 0 {
+                label.push_str(&clip(&crate::terminal_ui::clean(&detail), remaining));
+            }
+            before.push(theme.ink(Mint, &clip(&label, width)));
         }
         hidden += self
             .groups
@@ -201,7 +207,10 @@ mod tests {
         lines.clear();
         notices.lines(Theme::Plain, 14, &mut lines, &mut Hits::new(14, 10));
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("[T1]") && !lines[0].contains("[T2]"));
+        assert!(
+            lines[0].contains("[T1]") && !lines[0].contains("[T2]"),
+            "{lines:?}"
+        );
         assert!(lines[1].contains("另有 1 项"));
     }
 }
