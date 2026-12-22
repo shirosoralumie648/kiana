@@ -17,3 +17,4 @@
 - [ ] 从用户入口走到看得见的结果，确认真的能用
 - [ ] 公开行为变了，已经更新 Wiki
 - [ ] 用户能看到的变化写进了 `CHANGELOG.md` 的 `[Unreleased]`，或者说明了为什么不用写
+- [ ] 如果一个大功能到这里就做完了，跑过 `python3 scripts/release.py bump minor`。合并变绿后会自动发布

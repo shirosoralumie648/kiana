@@ -11,6 +11,10 @@ on:
         description: "Publish this existing version tag after all gates pass"
         default: false
         type: boolean
+      automatic:
+        description: "Set by release-auto.yml. Leave it off when starting a run by hand"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -59,6 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH: ${{ inputs.publish || false }}
+          AUTOMATIC: ${{ inputs.automatic || false }}
         run: python3 -B scripts/release_ci.py resolve
       - name: Check version, lockfiles, release notes and licenses
         id: metadata
@@ -597,3 +602,54 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
         run: python3 -B scripts/release_ci.py publish --tag "$TAG" --commit "$RELEASE_SHA"
+
+  # Only automatic runs continue below. scripts/auto_release.py explains the whole path.
+  promote:
+    name: move master and tag the verified candidate
+    needs: [prepare, verify]
+    if: ${{ inputs.automatic && needs.prepare.outputs.publish != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Move master forward, tag the commit and start publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: python3 -B scripts/auto_release.py promote --tag "$TAG"
+
+  record:
+    name: record the automatic release
+    needs: [prepare, gates, desktop, ide, build, verify, attest, release, promote]
+    if: ${{ inputs.automatic && (failure() || cancelled() || needs.release.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Close or update the issue, then look for the next version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          tag=${GITHUB_REF_NAME#release/}
+          python3 -B scripts/auto_release.py record --tag "$tag"

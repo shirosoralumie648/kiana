@@ -1,0 +1,72 @@
+name: release-auto
+on:
+  # GitHub reads this file from master, and the scripts below from dev.
+  workflow_run:
+    workflows: [gate-check, cloud, Kiana IDE]
+    types: [completed]
+  # Picks up a version whose completion event was lost.
+  schedule:
+    - cron: "37 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      finished_run:
+        description: "The release run that has just ended. Leave empty when starting by hand"
+        default: ""
+        type: string
+permissions: {}
+jobs:
+  retry:
+    name: rerun jobs that never got a machine
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Leave every job that really failed alone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: python3 -B scripts/auto_release.py retry --run "$RUN"
+
+  next:
+    name: start the next version when it is ready
+    # A fork may also call its branch dev, but it cannot cause a push event here.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'dev' &&
+      github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-auto
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build the oldest version whose checks are all green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINISHED_RUN: ${{ inputs.finished_run }}
+        run: python3 -B scripts/auto_release.py next --finished-run "$FINISHED_RUN"

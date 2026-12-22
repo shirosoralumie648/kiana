@@ -23,6 +23,7 @@
 | R15 | 公开函数没人用就删，要留的写明谁在用 | `crates/**/*.rs` | `scripts/report_unused.py --check` | 推送前、CI |
 | R16 | 用户能看到的文字，中英文都要有 | `crates/kiana-selectors/assets/locales/**` | `scripts/check_i18n_catalog.py` | 推送前、CI |
 | R17 | `master` 只前进到 `dev` 上检查全绿的提交 | `.github/**` | `scripts/gate_status.py` | 推送前 |
+| R18 | 版本号只用 `release.py bump` 改，所有包一起动；大版本不自动发 | `Cargo.toml` `CHANGELOG.md` `scripts/*release*.py` `.github/workflows/release*.yml` | `scripts/test_release.py` `scripts/test_release_auto.py` | 推送前、CI |
 
 ## 规则怎么来，怎么走
 

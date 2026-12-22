@@ -6,6 +6,7 @@
 
 import argparse
 from datetime import date, timedelta
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import re
@@ -94,6 +95,12 @@ def lesson_errors(root, names, rules, shallow):
             yield f"{where}：{status[1]} 不在规则表里"
 
 
+def discovered(path, text):
+    """CI and precheck.json both name script tests by pattern: unittest discover -s scripts -p 'test_x*.py'."""
+    globs = re.findall(r"""["' ](test_[\w*]*\*[\w*]*\.py)["' ]""", text)
+    return Path(path).parent.as_posix() == "scripts" and any(fnmatchcase(Path(path).name, glob) for glob in globs)
+
+
 def rule_errors(root, names, rules):
     gate = (root / GATE).read_text(encoding="utf-8")
     local = "".join((root / p).read_text(encoding="utf-8") for p in
@@ -115,8 +122,8 @@ def rule_errors(root, names, rules):
                 yield f"{where}：检查 {path} 不存在"
                 continue
             stem = Path(path).stem
-            in_ci |= path in gate or re.fullmatch(r"crates/[^/]+/tests/[^/]+\.rs", path) is not None
-            in_local |= path in local or re.search(rf"^import {re.escape(stem)}$", local, re.M) is not None or stem == "precheck"
+            in_ci |= path in gate or discovered(path, gate) or re.fullmatch(r"crates/[^/]+/tests/[^/]+\.rs", path) is not None
+            in_local |= path in local or discovered(path, local) or re.search(rf"^import {re.escape(stem)}$", local, re.M) is not None or stem == "precheck"
         if "CI" in rule.when and not in_ci:
             yield f"{where}：写着在 CI 跑，但 {GATE} 里没有"
         if "推送前" in rule.when and not in_local:

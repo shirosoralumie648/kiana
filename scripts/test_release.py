@@ -23,9 +23,9 @@ REPO = "example/kiana"
 
 
 class MetadataTests(unittest.TestCase):
-    def test_external_actions_are_pinned_in_both_workflows(self):
+    def test_external_actions_are_pinned(self):
         # A named step starts with "- name:" and has its own indented "uses:" line.
-        for workflow in ("gate-check.yml", "release.yml", "ide.yml"):
+        for workflow in ("gate-check.yml", "release.yml", "release-auto.yml", "ide.yml"):
             path = ROOT / ".github/workflows" / workflow
             uses = [line.strip().removeprefix("- ") for line in path.read_text().splitlines()]
             actions = [line.split()[1] for line in uses if line.startswith("uses: ")]
