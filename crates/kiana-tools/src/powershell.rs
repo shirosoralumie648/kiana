@@ -40,9 +40,10 @@ use kiana_ext_api::tool_types::ToolDefinition;
 
 pub use crate::bash::BashOperations as PowerShellOperations;
 use crate::bash::{
-    BashSpawnContext, BashSpawnHook, BashToolOptions, ShellToolConfig, TimeoutPolicy,
-    TraceContextProvider, create_local_shell_operations, create_local_shell_operations_from_env,
-    create_local_shell_operations_with_sandbox, create_shell_tool_definition,
+    BashEnvironmentHook, BashSpawnContext, BashSpawnHook, BashToolOptions, ShellToolConfig,
+    TimeoutPolicy, TraceContextProvider, create_local_shell_operations,
+    create_local_shell_operations_from_env, create_local_shell_operations_with_sandbox,
+    create_shell_tool_definition,
 };
 use crate::definition::wrap_tool_definition;
 pub use kiana_ext_api::tool_types::{BashToolDetails, BashToolInput};
@@ -103,6 +104,8 @@ pub struct PowerShellToolOptions {
     pub settings_env: IndexMap<String, String>,
     /// spawn 前调整命令/cwd/env 的 hook。
     pub spawn_hook: Option<PowerShellSpawnHook>,
+    /// Validate and prepare the environment for a trusted local child.
+    pub prepare_environment: Option<BashEnvironmentHook>,
     /// 本地 PowerShell 的沙箱；语义与 [`BashToolOptions::sandbox`] 一致。
     ///
     /// `None` 时由 `KIANA_SANDBOX_POLICY` 决定；显式传入会话的 `SandboxManager` 后，
@@ -121,6 +124,7 @@ impl Default for PowerShellToolOptions {
             expose_session_environment: true,
             settings_env: IndexMap::new(),
             spawn_hook: None,
+            prepare_environment: None,
             sandbox: None,
             trace_context: None,
             timeout_policy: None,
@@ -259,6 +263,7 @@ pub fn create_power_shell_tool_definition(
         expose_session_environment: options.expose_session_environment,
         settings_env: options.settings_env,
         spawn_hook: options.spawn_hook,
+        prepare_environment: options.prepare_environment,
         sandbox: None,
         trace_context: options.trace_context,
         timeout_policy: options.timeout_policy,

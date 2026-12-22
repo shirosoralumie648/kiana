@@ -1,6 +1,9 @@
 //! 为内置 shell 工具装配执行参数和本地或远端操作，明确进程由哪个工作区承载。
 
 use super::*;
+mod project_environment;
+
+use kiana_policy::ShellKind;
 
 impl Core {
     pub(in crate::agent_session) fn remote_bash_operations(
@@ -112,10 +115,15 @@ impl Core {
                 ctx
             }))
         };
+        let root = PathBuf::from(self.workspace_execution_cwd());
         (
             BashToolOptions {
                 operations: bash_operations,
                 spawn_hook: spawn_hook.clone(),
+                prepare_environment: Some(project_environment::prepare(
+                    root.clone(),
+                    ShellKind::Posix,
+                )),
                 command_prefix: self.settings_manager.get_shell_command_prefix(),
                 shell_path,
                 sandbox: sandbox.clone(),
@@ -135,6 +143,10 @@ impl Core {
             PowerShellToolOptions {
                 operations: powershell_operations,
                 spawn_hook,
+                prepare_environment: Some(project_environment::prepare(
+                    root,
+                    ShellKind::PowerShell,
+                )),
                 settings_env: self.effective_env.child_env(),
                 sandbox,
                 trace_context: Some(trace_context_provider),
