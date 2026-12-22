@@ -62,6 +62,8 @@ def api(path, method="GET", data=None, raw=False):
                                   timeout=30, check=False)
             if not done.returncode:
                 return done.stdout if raw else json.loads(done.stdout or "null")
+            if os.environ.get("GITHUB_ACTIONS"):
+                print(f"gh api {path}: {done.stderr.strip()[:300]}", file=sys.stderr)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "gate-status"}
