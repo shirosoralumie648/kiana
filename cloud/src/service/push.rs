@@ -260,12 +260,40 @@ pub(super) async fn notify(
 ) -> Api<()> {
     let (urgent, ids) = signals(before, after);
     let count = ids.as_object().map_or(0, |ids| ids.len()) as u64;
-    if urgent.is_none() && count == 0 {
+    // A completed approval must stop taking priority over later deliveries.
+    // An unrelated delivery, however, cannot dismiss an outstanding request.
+    let waiting = |desk: &Desk| desk.tickets.iter().any(|t| !t.approvals.is_empty());
+    let reviewing = |desk: &Desk| {
+        desk.tickets
+            .iter()
+            .any(|t| matches!(t.state, State::NeedsReview | State::Failed))
+    };
+    let resolved = urgent.is_none()
+        && ((waiting(before) && !waiting(after)) || (reviewing(before) && !reviewing(after)));
+    if !resolved && urgent.is_none() && count == 0 {
         return Ok(());
     }
     let Some(keys) = keys(env) else { return Ok(()) };
     let db = env.d1("DB")?;
     let desk = state.id().to_string();
+    if resolved {
+        run(
+            &db,
+            "UPDATE pm_push SET event=CASE WHEN event=urgent THEN NULL ELSE event END,
+            urgent=NULL,urgent_until=0 WHERE desk=? AND revision<?
+            AND ((urgent='approval' AND ?=0) OR (urgent='review' AND ?=0))",
+            &[
+                desk.as_str().into(),
+                ms(after.revision),
+                ms(u64::from(waiting(after))),
+                ms(u64::from(reviewing(after))),
+            ],
+        )
+        .await?;
+        if count == 0 {
+            return Ok(());
+        }
+    }
     if count != 0 {
         let result = digest::queue(state, env, &db, &desk, after, &ids, urgent.is_some()).await;
         // A digest failure must never suppress an approval in the same revision.

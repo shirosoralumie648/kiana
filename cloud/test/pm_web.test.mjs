@@ -105,6 +105,9 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   assert.deepEqual([...new Set(signals)],['refresh']);
   assert.equal(readFileSync(join(site.cwd,'reviewed.md'),'utf8'),'approved');
   await waitFor(async()=> (await notifications()).some(n=>n.tab==='history'));
+  const delivery=await p.evaluate(async()=> (await fetch('/api/pm/push')).json());
+  assert.equal(delivery.event,'accepted');
+  assert.equal(delivery.urgent,null,'resolved approvals no longer redirect deliveries to the review tab');
   assert.ok(!JSON.stringify(await notifications()).includes(objective));
   assert.deepEqual(server.messages,['/device-phone','/device-phone']);
   await d.locator('.filters [data-tab=history]').click();
