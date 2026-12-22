@@ -42,7 +42,7 @@ cargo test --locked -p kiana-config --lib public_catalog
 
 ## 从审阅到客户端
 
-1. 按[云端部署说明](../../../cloud/README.md#发布模型目录)配置独立的 `CATALOG` 桶、签名私钥和客户端公钥。公开元数据、备份和托管模型授权分开管理。只有默认分支的已合并数据或人工触发能进入[发布任务](../../../.github/workflows/catalog-publish.yml)。
+1. 按[云端部署说明](../../../cloud/README.md#发布模型目录)配置独立的 `CATALOG` 桶、签名私钥和客户端公钥。公开元数据、备份和托管模型授权分开管理。只有默认分支的已合并数据或人工触发能进入[发布任务](../../../.github/workflows/catalog-publish.yml)。密钥和存储都没配时，它只检查、不上传，并写明没有发布。
 2. [打包器](../../../scripts/catalog_refresh/publish.py) 校验签名密钥与发行公钥匹配，用 Ed25519 签署 `payload` 的原始 UTF-8 字节。清单包含用途、格式版本、数据版本、字节数、SHA-256 和兼容分片的摘要。先上传按内容寻址的对象，最后按旧清单 ETag 有条件地更新 `catalog/v1/manifest.json`。中途失败仍可使用上一版。回退需要以更高版本重新审阅和发布。
 3. Worker 的 `GET /api/models/catalog/manifest.json` 支持 ETag。`GET /api/models/catalog/<sha256>.json` 只返回摘要匹配的对象。元数据中没有凭据、请求头、上游地址或可执行配置。旧版的 `/api/models/providers/{provider}` 读取兼容分片，保持内置的地址和协议约束。更新数据无需重部署 Worker。
 4. [客户端](../../../crates/kiana-config/src/models/public_catalog/mod.rs) 用发行包公钥验签，再核对版本、大小、散列和字段类型。只有更新的版本可改变数据。同版本只能复用相同清单，或确认与发行包 `snapshotHash` 完全相同的副本以显示来源。初次断网时保留内置资料，已有缓存时重新验签后复用。缓存文件名包含公钥指纹，写入时持锁复核磁盘版本，避免并发覆盖。
