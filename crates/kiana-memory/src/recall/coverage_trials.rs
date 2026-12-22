@@ -155,7 +155,10 @@ async fn run_trial(trial: &Trial, budget: usize) -> [Value; 2] {
             "selected_ids":top,"delivered_ids":delivered,"elapsed_us":elapsed_us,
             "tokens":report.tokens_estimated,"synthetic_context":context});
         if std::env::var_os("KIANA_TEST_EXPORT_MEMORY_FIXTURES").is_some() {
-            println!("KIANA_TEST_COVERAGE {}", kiana_json::stringify_native(&rows[i]));
+            println!(
+                "KIANA_TEST_COVERAGE {}",
+                kiana_json::stringify_native(&rows[i])
+            );
         }
     }
     rows

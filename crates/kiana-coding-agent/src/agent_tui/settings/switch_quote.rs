@@ -23,7 +23,7 @@ impl Ui {
         persist: bool,
     ) -> Result<(), String> {
         self.idle()?;
-        let Some(current) = self.session.model().filter(|current| {
+        let Some(current) = readonly_commands::selected_model(&self.session).filter(|current| {
             (current.provider.as_str(), current.id.as_str())
                 != (model.provider.as_str(), model.id.as_str())
         }) else {

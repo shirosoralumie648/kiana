@@ -86,7 +86,9 @@ class AgentMouse(Mouse):
     def test_palette_model_files_and_draft(self):
         self.assertIn(b"\x1b[?1000h\x1b[?1006h", self.output)
         self.point("切换模型", "local-second")
-        self.point("local-second", "已切换至")
+        self.point("local-second", "Enter 确认切换")
+        self.assertFalse(self.requests)
+        self.point("确认切换", "已切换至")
         self.key("测试草稿", "测试草稿")
         self.point("命令", "选择对话模型", index=-1)
         self.point("选择对话模型", "local-second")

@@ -73,7 +73,8 @@ pub fn execute_named(
     }))
 }
 
-fn selected_model(session: &AgentSession) -> Option<Model> {
+/// The active model, excluding the placeholder used before first setup.
+pub fn selected_model(session: &AgentSession) -> Option<Model> {
     // AgentState uses this placeholder when initialized without a model.
     session.model().filter(|model| {
         !(model.provider == "unknown" && model.id == "unknown" && model.api == "unknown")

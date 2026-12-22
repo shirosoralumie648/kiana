@@ -224,10 +224,27 @@ class Models(catalog.Online):
         self.assertEqual(settings["modelThinkingLevels"]["fixture/fresh-a"], "high")
         self.assertFalse(self.requests)
 
+    def test_cancel_model_quote_keeps_original_model_and_preferences(self):
+        settings = self.root / "agent" / "settings.json"
+        before = settings.read_bytes() if settings.exists() else None
+        self.send("/model", "fresh-b")
+        self.key(DOWN, "2 / 2")
+        self.key("\t", "● 设为默认")
+        self.key("\r", "Enter 确认切换")
+        self.assertFalse(self.requests)
+        self.assertEqual(settings.read_bytes() if settings.exists() else None, before)
+        self.key("\x1b", "已取消切换")
+        self.key("\x1b", "描述任务")
+        self.assertIn("fresh-a", self.rows()[34])
+        self.assertEqual(settings.read_bytes() if settings.exists() else None, before)
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_non_reasoning_default_sends_no_effort_after_restart(self):
         self.send("/model", "fresh-b")
         self.key(DOWN, "2 / 2")
         self.key("\t", "● 设为默认")
+        self.key("\r", "Enter 确认切换")
         self.key("\r", "已设为默认")
         self.quit()
         self.launch()
@@ -292,11 +309,13 @@ class Models(catalog.Online):
         self.quit()
 
     def test_model_and_effort_are_saved_together_and_used_on_restart(self):
-        self.send("/model fixture/fresh-b", "已切换至")
+        self.send("/model fixture/fresh-b", "Enter 确认切换")
+        self.key("\r", "已切换至")
         self.send("/model", "fresh-a")
         self.point("fresh-a", "思考强度")
         self.point("high", "› high")
         self.point("设为默认", "● 设为默认")
+        self.key("\r", "Enter 确认切换")
         self.key("\r", "已设为默认")
         self.quit()
         config = json.loads((self.root / "agent" / "settings.json").read_text())

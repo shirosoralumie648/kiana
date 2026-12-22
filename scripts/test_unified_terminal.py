@@ -180,13 +180,16 @@ class StartAgent(Shell):
     def test_shared_preferences_and_return(self):
         self.send("/work", "Kiana Work")
         self.send("/model", "local-second")
-        self.point("local-second", "已切换至")
+        self.point("local-second", "Enter 确认切换")
+        self.assertFalse(self.requests)
+        self.point("确认切换", "已切换至")
         self.send("/agent", "Kiana Agent")
         self.send("NEW_TURN", "AGENT_NEW_COMPLETE")
         self.assertEqual(self.requests[-1]["model"], "local-second")
         if "Enter 发送" not in "".join(self.rows().values()):
             self.expect("Enter 发送")
-        self.send("/model fixture/local-test", "已切换至")
+        self.send("/model fixture/local-test", "Enter 确认切换")
+        self.key("\r", "已切换至")
         self.send("/work", "Kiana Work")
         self.send("PM_ONLY", "PM_REPLY_COMPLETE")
         self.assertEqual(self.requests[-1]["model"], "local-test")
