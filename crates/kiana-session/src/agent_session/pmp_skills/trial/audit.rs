@@ -62,6 +62,8 @@ pub(super) struct CheckedPair {
     pub candidate: VerificationReceipt,
     pub tokens: [u64; 2],
     pub billed: [Option<f64>; 2],
+    #[serde(default)]
+    pub deviations: [Option<String>; 2],
 }
 
 fn outcome(r: &VerificationReceipt) -> Result<bool, String> {
@@ -142,7 +144,7 @@ impl Attempt {
             reason: reason.into(),
         })
     }
-    pub(super) fn finish(mut self, score: &Score) -> Result<(), String> {
+    pub(super) fn finish(mut self, score: &Score) -> Result<Vec<String>, String> {
         let replay = Replay::read(&self.journal)?;
         if replay.score != *score
             || replay.spec.cases.len() != score.tasks
@@ -156,7 +158,8 @@ impl Attempt {
         self.push(Event::Finish {
             fixed: score.fixed,
             broken: score.broken,
-        })
+        })?;
+        Ok(replay.results)
     }
 }
 
@@ -235,9 +238,15 @@ impl Replay {
                 self.score.broken += usize::from(a && !b);
                 self.score.tasks += 1;
                 let key = format!("{} · {} / {}", p.task, p.baseline.id, p.candidate.id);
-                let label = |ok| if ok { "通过" } else { "未通过" };
+                let label = |ok, i: usize| {
+                    if ok {
+                        "通过".to_owned()
+                    } else {
+                        p.deviations[i].clone().unwrap_or_else(|| "未通过".into())
+                    }
+                };
                 self.results
-                    .push(format!("{} → {} · {key}", label(a), label(b)));
+                    .push(format!("{} → {} · {key}", label(a, 0), label(b, 1)));
                 self.score.receipts.push(key);
                 for n in p.tokens {
                     self.tokens = self.tokens.saturating_add(n);

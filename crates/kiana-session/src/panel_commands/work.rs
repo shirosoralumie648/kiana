@@ -13,7 +13,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | brief [send <key> | share <key> | discard <key>]",
     " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
     " | profile [report brief|balanced|detailed | inbox 1..24 | report-prompt on|off | reset | share | shared | apply <id> <local-revision>]",
-    " | set-budget <id> <turns> <tokens> | skills [audit [id] | diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
+    " | set-budget <id> <turns> <tokens> | skills [audit [id] | diff|eval|together|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",

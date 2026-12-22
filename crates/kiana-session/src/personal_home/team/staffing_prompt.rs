@@ -53,6 +53,16 @@ pub(super) enum Planner {
     },
 }
 
+/// Both live staffing and the offline comparison use the same role and
+/// ordered skill bodies. Their output formats are provided by the caller.
+pub(crate) fn sub_pm_instructions() -> String {
+    format!(
+        "{}\n\n{}",
+        PromptMode::WorkSubPm.contract(),
+        pmp::instructions(pmp::ALL)
+    )
+}
+
 impl Planner {
     pub(super) fn instructions(&self) -> String {
         match self {
@@ -66,11 +76,7 @@ impl Planner {
                 EstimateBudget,
                 RiskRegister,
             ]),
-            Self::Sub { .. } => format!(
-                "{}\n\n{}",
-                PromptMode::WorkSubPm.contract(),
-                pmp::instructions(pmp::ALL)
-            ),
+            Self::Sub { .. } => sub_pm_instructions(),
         }
     }
 

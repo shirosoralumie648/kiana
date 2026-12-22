@@ -112,7 +112,7 @@ impl Version {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Board {
     pub observations: Vec<Proof>,

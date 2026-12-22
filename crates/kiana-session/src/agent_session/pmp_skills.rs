@@ -20,6 +20,19 @@ fn digest(value: &serde_json::Value) -> String {
     crate::subagent::result::sha256_json(value)
 }
 
+// Shared by live planning and the paired combination diagnostic.
+fn planner_rules(mut text: String, active: Vec<(Revision, bool)>) -> String {
+    for (revision, detailed) in active {
+        let key = revision.skill();
+        text = text.replacen(
+            &pmp::instructions(&[key]),
+            &pmp::instructions_with(&[key], &[(revision, detailed)]),
+            1,
+        );
+    }
+    text
+}
+
 impl Core {
     // Apply to the request copy only. A rollback must remove the rule
     // even when old system deltas are visible in the same conversation.
@@ -88,19 +101,11 @@ impl AgentSession {
 
     /// Apply only the selected built-in bodies for the planning phase.
     /// No path or arbitrary rule text is accepted by this API.
-    pub(crate) fn revise_planner_instructions(&self, mut text: String) -> String {
+    pub(crate) fn revise_planner_instructions(&self, text: String) -> String {
         let Some(active) = self.core.active_pm_rules() else {
             return text;
         };
-        for (revision, detailed) in active {
-            let key = revision.skill();
-            text = text.replacen(
-                &pmp::instructions(&[key]),
-                &pmp::instructions_with(&[key], &[(revision, detailed)]),
-                1,
-            );
-        }
-        text
+        planner_rules(text, active)
     }
 
     pub(crate) async fn pmp_skills_command(&self, parts: &[&str]) -> Result<String, String> {
@@ -145,7 +150,7 @@ impl AgentSession {
                     .parse::<u64>()
                     .map_err(|_| "请输入修订编号。")?;
                 let version = board.get(id)?;
-                if matches!(*action, "eval" | "approve" | "review")
+                if matches!(*action, "eval" | "together" | "approve" | "review")
                     && (version.origin.len() != 3
                         || !version.origin.iter().all(|p| {
                             !p.passed
@@ -157,6 +162,7 @@ impl AgentSession {
                 }
                 match *action {
                     "diff" => return Ok(diff(version)),
+                    "together" => return trial::together(self, &board, version, &binding).await,
                     "eval" => {
                         if version.status != Status::Candidate || version.binding != binding {
                             return Err("请在候选对应的模型和工具环境下验证。".into());
@@ -210,7 +216,7 @@ impl AgentSession {
             }
             _ => {}
         }
-        Err("用法 /work skills [list | audit [编号] | diff 编号 | eval 编号 | approve 编号 | rollback 编号 | review 编号]".into())
+        Err("用法 /work skills [list | audit [编号] | diff 编号 | eval 编号 | together 编号 | approve 编号 | rollback 编号 | review 编号]".into())
     }
 }
 

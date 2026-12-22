@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 
 mod audit;
 mod cases;
+mod combination;
 pub(super) use audit::report;
+pub(super) use combination::together;
 mod frozen;
 use cases::{Case, cases};
 use frozen::FrozenRun;
@@ -170,13 +172,18 @@ pub(super) async fn evaluate(session: &AgentSession, v: &Version) -> Result<Scor
         },
     )
     .await
+    .map(|(score, _)| score)
 }
 
 fn effort(session: &AgentSession) -> String {
     format!("{:?}", session.core.agent.thinking_level())
 }
 
-async fn run(session: &AgentSession, v: &Version, plan: Plan) -> Result<Score, String> {
+async fn run(
+    session: &AgentSession,
+    v: &Version,
+    plan: Plan,
+) -> Result<(Score, Vec<String>), String> {
     let library = library(v, &plan.tasks)?;
     let initial = effort(session);
     let spec = audit::Manifest::new(v, &plan, initial.clone());
@@ -184,8 +191,8 @@ async fn run(session: &AgentSession, v: &Version, plan: Plan) -> Result<Score, S
     let result = collect(session, v, plan, library, &mut journal, &initial).await;
     match result {
         Ok(score) => {
-            journal.finish(&score)?;
-            Ok(score)
+            let summary = journal.finish(&score)?;
+            Ok((score, summary))
         }
         Err(error) => {
             let reason = if Binding::current(&session.core).as_ref() != Some(&v.binding) {
@@ -222,18 +229,19 @@ async fn collect(
         activated,
     } = plan;
     let check = || {
-        if Binding::current(&session.core).as_ref() != Some(&v.binding) {
-            return Err("评测期间模型或工具发生变化。".to_owned());
-        }
-        if effort(session) != initial {
-            return Err("评测期间思考强度发生变化。".to_owned());
-        }
-        if !activated.is_empty()
-            && active_ids(&Repository::for_core(&session.core).read()?, &v.binding) != activated
-        {
-            return Err("评测期间生效规则发生变化。".to_owned());
-        }
-        Ok(())
+        let board = if activated.is_empty() {
+            None
+        } else {
+            Some(Repository::for_core(&session.core).read()?)
+        };
+        combination::unchanged(
+            v,
+            &activated,
+            board.as_ref(),
+            Binding::current(&session.core).as_ref(),
+            initial,
+            &effort(session),
+        )
     };
     let mut receipts = Vec::new();
     let id = v.id;
@@ -342,6 +350,10 @@ async fn verify_pair(
             candidate: after,
             tokens: [baseline.tokens, revised.tokens],
             billed: [baseline.billed, revised.billed],
+            deviations: [
+                frozen::deviation(&baseline.text, case.expected),
+                frozen::deviation(&revised.text, case.expected),
+            ],
         },
     ))
 }

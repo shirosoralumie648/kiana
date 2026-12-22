@@ -100,6 +100,31 @@ fn plan_matches(steps: &[String], expected: &[String]) -> bool {
     steps == expected && steps.iter().collect::<BTreeSet<_>>().len() == steps.len()
 }
 
+/// Describe only the verifier-owned steps. Never quote arbitrary answer text,
+/// e.g. a malformed model reply containing terminal escapes.
+pub(super) fn deviation(text: &str, expected: &[&str]) -> Option<String> {
+    let Ok(plan) = serde_json::from_str::<Plan>(text) else {
+        return Some("计划格式无效".into());
+    };
+    let missing = expected
+        .iter()
+        .copied()
+        .filter(|&step| !plan.steps.iter().any(|s| s == step))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        Some(format!("缺少 {}", missing.join("、")))
+    } else if plan
+        .steps
+        .iter()
+        .map(String::as_str)
+        .ne(expected.iter().copied())
+    {
+        Some("动作顺序、额外步骤或重复项不符".into())
+    } else {
+        None
+    }
+}
+
 /// Stable inputs for one arm. Keep the returned verifier alive while using its receipt.
 pub(super) struct FrozenRun {
     base: BaseFiles,
