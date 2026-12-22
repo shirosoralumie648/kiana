@@ -466,9 +466,8 @@ pub fn runtime_tool_output_schema(
     shared: &Arc<RuntimeShared>,
     name: String,
 ) -> Option<kiana_ai::types::JsonValue> {
-    lock(&shared.output_schema_lookup)
-        .as_ref()
-        .and_then(|lookup| lookup(name))
+    let lookup = lock(&shared.output_schema_lookup).clone()?;
+    lookup(name)
 }
 
 /// 绑定 `refreshTools`（TS `bindCore` 的 `runtime.refreshTools = actions.refreshTools`）。

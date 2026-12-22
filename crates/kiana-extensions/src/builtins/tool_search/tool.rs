@@ -423,9 +423,11 @@ pub struct ToolSearchResultTool {
     pub description: String,
 }
 
+pub use super::example::ReviewedExampleTrial;
+
 struct LoadedTool {
     result: ToolSearchResultTool,
-    example: Option<(u64, Value)>,
+    example: Option<String>,
 }
 
 /// `tool_search` 的 details。
@@ -460,6 +462,10 @@ pub trait ToolSearchTools: Send + Sync {
     async fn get_all_tools(&self) -> Vec<ToolInfo>;
     /// 当前 active（声明给模型）的工具名。
     async fn get_active_tools(&self) -> Vec<String>;
+    /// An explicit, expiring host grant for a reviewed offline discovery trial.
+    fn reviewed_example_trial(&self) -> Option<ReviewedExampleTrial> {
+        None
+    }
     /// The current output schema for a registered tool, when available.
     async fn output_schema(&self, _tool_name: &str) -> Option<Value> {
         None
@@ -549,16 +555,15 @@ async fn search_and_load(tools: &dyn ToolSearchTools, query: &str, limit: f64) -
         sort_mcp_active_slots(&mut next, &all);
         tools.set_active_tools(next).await;
     }
-    let mut example_budget = 1_024usize;
+    let mut trial = tools.reviewed_example_trial();
     let mut loaded = Vec::with_capacity(matches.len());
     for matched in matches {
         let candidate = candidates.iter().find(|tool| tool.name == matched.name);
-        let example = if candidate.is_some() {
-            tools.output_schema(&matched.name).await.and_then(|schema| {
-                super::example::reviewed(&matched.name, &schema, &mut example_budget)
-            })
-        } else {
-            None
+        let example = match (candidate, trial.as_mut()) {
+            (Some(candidate), Some(trial)) => {
+                super::example::reviewed(tools, candidate, trial).await
+            }
+            _ => None,
         };
         loaded.push(LoadedTool {
             result: ToolSearchResultTool {
@@ -760,15 +765,7 @@ impl ToolDefinitionExecute for ToolSearchExecutable {
                 let lines: Vec<String> = tools
                     .iter()
                     .map(|tool| {
-                        let example =
-                            tool.example
-                                .as_ref()
-                                .map_or_else(String::new, |(version, value)| {
-                                    format!(
-                                        "\n  Reviewed output example v{version}: {}",
-                                        kiana_json::stringify(value)
-                                    )
-                                });
+                        let example = tool.example.as_deref().unwrap_or_default();
                         format!(
                             "- {}: {}{example}",
                             tool.result.name,

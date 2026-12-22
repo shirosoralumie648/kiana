@@ -91,6 +91,13 @@ impl Core {
     }
 
     pub(super) fn get_tool_output_schema(&self, name: &str) -> Option<kiana_ai::types::JsonValue> {
+        self.flush_pending_tool_refresh();
+        if self.is_host_only_tool(name)
+            || !self.visible_in_tool_catalog(name)
+            || self.tool_exposure(name) == ToolExposure::Hidden
+        {
+            return None;
+        }
         lock(&self.tool_definitions)
             .get(name)
             .and_then(|entry| entry.definition.output_schema.clone())

@@ -1,54 +1,64 @@
+//! Maintainer-reviewed first-discovery example for an opt-in, read-only trial.
+//! No server text, live values or user history is ever used as an example.
+
+use kiana_ext_api::types::ToolInfo;
 use serde_json::Value;
 
-/// Maintainer-reviewed examples are registered here after an offline review.
-/// An empty registry is intentional until a safe, stable built-in contract is approved.
-const REVIEWED_EXAMPLES: &[(&str, u64, &str, &str)] = &[];
+use super::tool::ToolSearchTools;
 
-pub(super) fn reviewed(
-    tool_name: &str,
-    schema: &Value,
-    remaining_bytes: &mut usize,
-) -> Option<(u64, Value)> {
-    const MAX_EXAMPLE_BYTES: usize = 512;
-    let schema_text = kiana_json::stringify(schema);
-    let (_, version, expected_schema, example_text) = REVIEWED_EXAMPLES
-        .iter()
-        .find(|(name, _, _, _)| *name == tool_name)?;
-    if *expected_schema != schema_text || *version == 0 {
-        return None;
-    }
-    let example: Value = serde_json::from_str(example_text).ok()?;
-    let serialized = kiana_json::stringify(&example);
-    if !example.is_object()
-        || serialized.len() > MAX_EXAMPLE_BYTES
-        || serialized.len() > *remaining_bytes
-        || !kiana_ai::utils::validation::check_json_schema(schema, &example)
+/// Only a trusted host can opt in, pin the reviewed service version and allocate space.
+/// Production hosts have no trial by default. Expiry and byte budget apply per search.
+#[derive(Clone, Copy)]
+pub struct ReviewedExampleTrial {
+    /// Service alias verified by the host.
+    pub service: &'static str,
+    /// Version of the reviewed tool contract, including units and semantics.
+    pub version: u64,
+    /// Inclusive last instant approved for this trial, in Unix milliseconds.
+    pub valid_until_ms: u64,
+    /// Remaining model-visible UTF-8 bytes reserved for examples.
+    pub budget_bytes: usize,
+}
+
+pub(super) async fn reviewed(
+    tools: &dyn ToolSearchTools,
+    candidate: &ToolInfo,
+    trial: &mut ReviewedExampleTrial,
+) -> Option<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    if trial.budget_bytes == 0
+        || now.as_millis() > u128::from(trial.valid_until_ms)
+        || candidate.name != "mcp__ci__builds"
+        || candidate.annotations.as_ref()?.read_only_hint != Some(true)
     {
         return None;
     }
-    *remaining_bytes -= serialized.len();
-    Some((*version, example))
-}
-
-#[cfg(test)]
-pub(super) fn reviewed_fixture(
-    tool_name: &str,
-    schema: &Value,
-    version: u64,
-    example: Value,
-    remaining_bytes: &mut usize,
-) -> Option<(u64, Value)> {
-    const MAX_EXAMPLE_BYTES: usize = 512;
-    if version == 0 || tool_name.is_empty() {
+    let contract: Value = serde_json::from_str(include_str!("builds_v1.json")).ok()?;
+    if contract["service"] != trial.service
+        || contract["version"] != trial.version
+        || contract["name"] != candidate.name
+        || contract["input"] != candidate.parameters
+    {
         return None;
     }
-    let serialized = kiana_json::stringify(&example);
-    (example.is_object()
-        && serialized.len() <= MAX_EXAMPLE_BYTES
-        && serialized.len() <= *remaining_bytes
-        && kiana_ai::utils::validation::check_json_schema(schema, &example))
-    .then(|| {
-        *remaining_bytes -= serialized.len();
-        (version, example)
-    })
+    let schema = tools.output_schema(&candidate.name).await?;
+    let output = schema.pointer("/properties/structuredContent")?;
+    let example = &contract["example"];
+    if output != &contract["output"]
+        || !kiana_ai::utils::validation::check_json_schema(output, example)
+    {
+        return None;
+    }
+    let text = format!(
+        "\n  Reviewed output example v{} (use IDs from the live result): {}",
+        trial.version,
+        kiana_json::stringify(example)
+    );
+    if text.len() > 512 {
+        return None;
+    }
+    trial.budget_bytes = trial.budget_bytes.checked_sub(text.len())?;
+    Some(text)
 }

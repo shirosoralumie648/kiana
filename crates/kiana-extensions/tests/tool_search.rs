@@ -605,6 +605,9 @@ fn codemode_description_is_stable_as_the_catalog_changes() {
 
 struct FakeTools {
     all: Mutex<Vec<kiana_ext_api::types::ToolInfo>>,
+    trial: Option<kiana_extensions::builtins::tool_search::tool::ReviewedExampleTrial>,
+    schema: Option<Value>,
+    lookups: Mutex<Vec<String>>,
     active: Mutex<Vec<String>>,
     set_calls: Mutex<Vec<Vec<String>>>,
     trusted: Mutex<Option<kiana_extensions::builtins::tool_search::tool::TrustedSearchContext>>,
@@ -614,6 +617,9 @@ impl FakeTools {
     fn new(all: Vec<kiana_ext_api::types::ToolInfo>, active: Vec<String>) -> Self {
         FakeTools {
             all: Mutex::new(all),
+            trial: None,
+            schema: None,
+            lookups: Mutex::new(Vec::new()),
             active: Mutex::new(active),
             set_calls: Mutex::new(Vec::new()),
             trusted: Mutex::new(None),
@@ -629,6 +635,17 @@ impl kiana_extensions::builtins::tool_search::tool::ToolSearchTools for FakeTool
 
     async fn get_active_tools(&self) -> Vec<String> {
         self.active.lock().unwrap().clone()
+    }
+
+    fn reviewed_example_trial(
+        &self,
+    ) -> Option<kiana_extensions::builtins::tool_search::tool::ReviewedExampleTrial> {
+        self.trial
+    }
+
+    async fn output_schema(&self, name: &str) -> Option<Value> {
+        self.lookups.lock().unwrap().push(name.to_owned());
+        self.schema.clone()
     }
 
     async fn trusted_search_context(
@@ -1219,5 +1236,91 @@ async fn same_query_one_slot_covers_discovery_invocation_and_completion() {
             assert_eq!(report.first_invoked, provided || aware);
             assert_eq!(report.completed, provided || aware);
         }
+    }
+}
+
+#[tokio::test]
+async fn only_an_explicit_current_read_only_contract_gets_a_static_example_once() {
+    use kiana_ext_api::tool_types::{ToolAnnotations, ToolExposure};
+    use kiana_extensions::builtins::tool_search::tool::{
+        ReviewedExampleTrial, ToolSearchToolOptions, create_tool_search_tool_definition,
+    };
+    let fixture: Value =
+        serde_json::from_str(include_str!("../src/builtins/tool_search/builds_v1.json")).unwrap();
+    for case in [
+        "valid",
+        "disabled",
+        "wrong-service",
+        "stale",
+        "expired",
+        "tight",
+        "hidden",
+        "active",
+        "write",
+        "changed",
+        "untrusted",
+        "different-input",
+    ] {
+        let mut info = tool_info(
+            "mcp__ci__builds",
+            "List recent builds.",
+            ToolExposure::Deferred,
+        );
+        let mut active = Vec::new();
+        let mut trial = ReviewedExampleTrial {
+            service: "ci",
+            version: 1,
+            valid_until_ms: u64::MAX,
+            budget_bytes: 512,
+        };
+        let mut output = fixture["output"].clone();
+        info.annotations = Some(ToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
+        });
+        match case {
+            "wrong-service" => trial.service = "other",
+            "stale" => trial.version = 2,
+            "expired" => trial.valid_until_ms = 0,
+            "tight" => trial.budget_bytes = 70,
+            "hidden" => info.exposure = ToolExposure::Hidden,
+            "active" => active.push(info.name.clone()),
+            "write" => info.annotations = None,
+            "changed" => output["properties"]["runs"] = json!({"type":"string"}),
+            "untrusted" => output["x-kiana-discovery-example"] = json!({"run_id":"server-text"}),
+            "different-input" => info.parameters["required"] = json!(["project"]),
+            _ => {}
+        }
+        let mut host = FakeTools::new(vec![info], active);
+        host.trial = (case != "disabled").then_some(trial);
+        host.schema = Some(json!({"properties":{"structuredContent":output}}));
+        let host = Arc::new(host);
+        let definition = create_tool_search_tool_definition(ToolSearchToolOptions {
+            tools: Some(host.clone()),
+        });
+        for first in [true, false] {
+            let result = execute_search(&definition, json!({"query":"recent builds"}))
+                .await
+                .unwrap();
+            let kiana_ai::types::UserContentBlock::Text(text) = &result.content[0] else {
+                panic!("expected text")
+            };
+            assert_eq!(
+                text.text.contains("Reviewed output example v1"),
+                first && case == "valid",
+                "{case}"
+            );
+            assert_eq!(
+                text.text.contains("<run>"),
+                first && case == "valid",
+                "{case}"
+            );
+            assert!(!text.text.contains("server-text"));
+        }
+        assert_eq!(
+            host.lookups.lock().unwrap().len(),
+            usize::from(matches!(case, "valid" | "tight" | "changed" | "untrusted")),
+            "{case}"
+        );
     }
 }
