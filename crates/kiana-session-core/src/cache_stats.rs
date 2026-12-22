@@ -54,9 +54,14 @@ use serde::{Deserialize, Serialize};
 use crate::session_manager::{SessionEntry, js_to_string};
 
 mod perfect;
+mod switch_quote;
 pub use perfect::{
     ColdStartAttribution, ColdStartTurn, PerfectCacheAttribution, compute_cold_start_attribution,
     compute_perfect_cache_attribution,
+};
+pub use switch_quote::{
+    QuoteCache, QuoteModel, QuoteRange, QuoteRow, SwitchQuote, SwitchUsage, recent_switch_usage,
+    switch_quote,
 };
 
 /// Prompt cache TTL：超过该空闲间隔的 miss 值得提示（Anthropic 默认 5 分钟）。

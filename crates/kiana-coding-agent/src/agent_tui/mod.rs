@@ -282,6 +282,7 @@ impl Ui {
             || self.upstream.is_some()
             || self.init.is_some()
             || self.diff.is_some()
+            || self.model_quote_pending()
     }
 
     fn idle(&self) -> Result<(), String> {

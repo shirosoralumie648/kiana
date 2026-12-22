@@ -447,6 +447,9 @@ impl Ui {
         if let Some(draft) = self.init.as_mut() {
             return draft.frame(t, cols, rows, &self.notice, &mut self.hits);
         }
+        if self.model_quote_pending() {
+            return self.model_quote_frame(cols, rows);
+        }
         if self.selection.confirming() {
             return self.bypass_frame(cols, rows);
         }

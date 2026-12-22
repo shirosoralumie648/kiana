@@ -232,6 +232,7 @@ class Agent(Terminal):
         self.key("对话模型", "选择对话模型")
         self.key("\r", "local-second")
         self.key("second", "local-second")
+        self.key("\r", "切换模型报价")
         self.key("\r", "已切换至")
         self.assertNotIn("test-key", self.output.decode(errors="replace"))
         self.key("\x15", "描述任务")

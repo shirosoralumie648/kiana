@@ -16,6 +16,8 @@ use std::{
 
 #[path = "switch_cost/compare.rs"]
 mod compare;
+#[path = "switch_cost/quote.rs"]
+mod quote;
 
 #[derive(Default, Deserialize)]
 #[serde(transparent)]
@@ -103,9 +105,10 @@ fn session(path: &str, prices: Prices) -> Result<Value, String> {
 fn run(args: &[String]) -> Result<Value, String> {
     match args {
         [flag, path] if flag == "--compare" => compare::summarize(read(path)?),
+        [flag, path] if flag == "--quote-replay" => quote::replay(read(path)?),
         [path] => session(path, Prices::default()),
         [path, prices] => session(path, read(prices)?),
-        _ => Err("usage: switch_cost SESSION.jsonl [RATES.json] | --compare CAMPAIGN.json".into()),
+        _ => Err("usage: switch_cost SESSION.jsonl [RATES.json] | --compare CAMPAIGN.json | --quote-replay REPLAY.json".into()),
     }
 }
 

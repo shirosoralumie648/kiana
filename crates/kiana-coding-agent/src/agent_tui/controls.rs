@@ -39,7 +39,8 @@ impl Controls {
     }
     pub(crate) fn finished(&self) -> Option<String> {
         let ui = &self.0;
-        (ui.picker.is_none() && ui.upstream.is_none()).then(|| ui.notice.clone())
+        (ui.picker.is_none() && ui.upstream.is_none() && !ui.model_quote_pending())
+            .then(|| ui.notice.clone())
     }
     pub(crate) fn render(&mut self, cols: usize, rows: usize, mouse: bool) -> String {
         self.0.hits = Hits::new(cols.saturating_sub(1), rows);
@@ -71,6 +72,10 @@ impl Controls {
         ui.notice.clear();
         if ui.upstream.is_some() {
             ui.upstream_input(key).await;
+            return Ok(None);
+        }
+        if ui.model_quote_pending() {
+            ui.model_quote_key(key).await?;
             return Ok(None);
         }
         let Some(kind) = ui.picker else {

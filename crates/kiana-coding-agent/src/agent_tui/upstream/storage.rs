@@ -273,8 +273,13 @@ impl Wizard {
                 .ok_or("请选择对话模型。")?;
             let id = format!("{name}/{}", first.id());
             ui.model(&id).await?;
+            let action = if ui.model_quote_pending() {
+                "待确认切换至"
+            } else {
+                "已选择"
+            };
             ui.feed
-                .note(false, format!("已保存渠道 {name}，已选择 {id}。"));
+                .note(false, format!("已保存渠道 {name}，{action} {id}。"));
         }
         Ok(())
     }

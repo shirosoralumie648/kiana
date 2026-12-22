@@ -1,0 +1,46 @@
+{
+  "prices": {
+    "fixture": {
+      "current": {"input": 5, "output": 10, "cacheRead": 0.1, "cacheWrite": 5},
+      "candidate": {"input": 2, "output": 3, "cacheRead": 0.2, "cacheWrite": 2}
+    }
+  },
+  "tasks": [
+    {
+      "id": "finish-with-long-prefix",
+      "turns": 1,
+      "prefix": 20000,
+      "addedInput": 500,
+      "output": 200,
+      "cacheRead": 19500,
+      "requiresTools": false,
+      "candidateSupportsTools": true,
+      "stay": {"success": true, "latencyMs": 480, "requests": 1, "replayedTokenPriceUsd": 0.00895},
+      "switch": {"success": true, "latencyMs": 790, "requests": 1, "replayedTokenPriceUsd": 0.04160}
+    },
+    {
+      "id": "short-prefix-more-retries",
+      "turns": 5,
+      "prefix": 800,
+      "addedInput": 500,
+      "output": 300,
+      "cacheRead": 300,
+      "requiresTools": false,
+      "candidateSupportsTools": true,
+      "stay": {"success": true, "latencyMs": 1620, "requests": 5, "replayedTokenPriceUsd": 0.06300},
+      "switch": {"success": true, "latencyMs": 1940, "requests": 7, "replayedTokenPriceUsd": 0.04240}
+    },
+    {
+      "id": "validation-needs-unavailable-tool",
+      "turns": 3,
+      "prefix": 800,
+      "addedInput": 500,
+      "output": 300,
+      "cacheRead": 300,
+      "requiresTools": true,
+      "candidateSupportsTools": false,
+      "stay": {"success": true, "latencyMs": 1380, "requests": 3, "replayedTokenPriceUsd": 0.03190},
+      "switch": {"success": false, "latencyMs": 2500, "requests": 5, "replayedTokenPriceUsd": 0.03390}
+    }
+  ]
+}

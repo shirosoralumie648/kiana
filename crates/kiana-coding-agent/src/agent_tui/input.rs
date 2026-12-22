@@ -175,6 +175,9 @@ impl Ui {
         if self.init.is_some() {
             return self.init_key(rpc, key).await;
         }
+        if self.model_quote_pending() {
+            return self.model_quote_key(key).await;
+        }
         if self.diff.is_some() && self.picker != Some(Picker::Files) {
             if is("enter") {
                 return self.diff_preview(None).await;

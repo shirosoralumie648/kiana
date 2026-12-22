@@ -203,11 +203,7 @@ impl Ui {
                 });
                 let index = index.map_or(0, |i| menu::cycle(i, models.len(), forward));
                 let next = models.get(index).ok_or("请先通过 /model 添加上游。")?;
-                self.session
-                    .set_model(next.clone(), options)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                self.context_percent.take();
+                self.preview_model_switch(next.clone(), None, true).await?;
             }
             "effort" => {
                 let model = self.session.model().ok_or("请先选择模型。")?;

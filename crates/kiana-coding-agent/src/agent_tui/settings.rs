@@ -12,6 +12,7 @@ use std::collections::HashMap;
 mod permissions;
 pub(super) use permissions::label;
 mod render;
+mod switch_quote;
 
 #[derive(Default)]
 pub(super) struct Selection {
@@ -21,6 +22,7 @@ pub(super) struct Selection {
     // confirmation the live registry must still offer the selected level.
     efforts: HashMap<String, Efforts>,
     bypass: Confirmation,
+    quote: Option<switch_quote::PendingSwitch>,
 }
 
 #[derive(Default, PartialEq)]
@@ -208,16 +210,30 @@ impl Ui {
             return Err("模型能力有变化，请按 Ctrl+R 刷新后再选。".into());
         }
         let persist = self.selection.save;
+        self.preview_model_switch(model, Some(level), persist).await
+    }
+
+    async fn commit_model_switch(
+        &mut self,
+        model: Model,
+        level: Option<Level>,
+        persist: bool,
+    ) -> Result<(), String> {
+        self.idle()?;
+        let id = format!("{}/{}", model.provider, model.id);
         let options = ModelMutationOptions {
             persist: Some(persist),
         };
-        let result = self
-            .session
-            .set_model_with_thinking(model, level, options)
-            .await;
+        let result = if let Some(level) = level {
+            self.session
+                .set_model_with_thinking(model, level, options)
+                .await
+        } else {
+            self.session.set_model(model, options).await
+        };
+        result.map_err(|error| error.to_string())?;
         self.context_percent.take();
         self.close_picker();
-        result.map_err(|e| e.to_string())?;
         let effort = if self.session.supports_thinking() {
             format!(" · 推理强度 {}", level_name(self.session.thinking_level()))
         } else {
@@ -311,14 +327,7 @@ impl Ui {
             return Ok(());
         }
         let model = model_catalog::lookup(&self.session, key)?;
-        let id = format!("{}/{}", model.provider, model.id);
-        self.session
-            .set_model(model, Default::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        self.context_percent.take();
-        self.notice = format!("已切换至 {id}");
-        Ok(())
+        self.preview_model_switch(model, None, false).await
     }
     pub(super) fn effort(&mut self, key: &str) -> Result<(), String> {
         self.idle()?;
