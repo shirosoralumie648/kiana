@@ -4,14 +4,15 @@ import subprocess
 import test_agent_tui as agent
 
 
-class ProjectChecks(agent.Terminal):
+class ProjectTerminal(agent.Terminal):
     width = 160
     height = 40
 
     def launch_agent(self):
         self.instruction = self.project / "AGENTS.md"
+        declaration = getattr(self, "declaration", '{"path":"no-such-dir"}')
         self.instruction.write_text(
-            'Do not execute examples.\n<!-- kiana-check {"path":"no-such-dir"} -->\n'
+            'Do not execute examples.\n<!-- kiana-check ' + declaration + ' -->\n'
         )
         self.skill = self.project / ".kiana" / "skills" / "check-fixture" / "SKILL.md"
         self.skill.parent.mkdir(parents=True)
@@ -28,6 +29,8 @@ class ProjectChecks(agent.Terminal):
     def expect_startup(self):
         self.expect("信任这个文件夹")
 
+
+class ProjectChecks(ProjectTerminal):
     def test_diagnostics_do_not_activate_skills_or_submit_turns(self):
         self.key("\x1b[B\r", "Kiana Agent")
         view = self.send("/context check", "已过期")
@@ -78,5 +81,42 @@ class ProjectChecks(agent.Terminal):
         for command in ("/context check", "/context history AGENTS.md check", "/skills check check-fixture", "/skills copies"):
             self.send(command, "空闲的本地受信项目")
             self.send("/status", "会话编号")
+        self.assertFalse(self.requests)
+        self.quit()
+
+
+class MovedProjectChecks(ProjectTerminal):
+    declaration = '{"testTarget":"tests/unit"}'
+
+    def test_moved_test_target_measures_discovery_and_not_exit_code_alone(self):
+        # Use a fixed command owned by this harness. The instruction text is
+        # data for /context check and is never passed to a command interpreter.
+        import sys
+        old = self.project / "tests" / "unit"
+        current = self.project / "packages" / "core" / "tests"
+        old.mkdir(parents=True)
+        current.parent.mkdir(parents=True)
+        (old / "test_sample.py").write_text(
+            "import unittest\nclass Sample(unittest.TestCase):\n"
+            "    def test_left(self): self.assertEqual(2 + 2, 4)\n"
+            "    def test_right(self): self.assertTrue('sample')\n"
+        )
+        old.rename(current)
+        self.key("\x1b[B\r", "Kiana Agent")
+        view = self.send("/context check", "已过期")
+        self.assertIn("AGENTS.md:2", view)
+        self.assertIn("tests/unit", view)
+        def discover(entry):
+            # The empty legacy parent still exists, so a stale discovery glob
+            # can exit zero without ever exercising the moved suite.
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest", "discover", "-s",
+                 str(entry.parent), "-p", "test_*.py"],
+                cwd=self.project, capture_output=True, text=True, check=True,
+            )
+            return int(re.search(r"Ran (\d+) tests?", result.stderr).group(1))
+        (current / "__init__.py").touch()
+        self.assertEqual(discover(old), 0)
+        self.assertEqual(discover(current), 2)
         self.assertFalse(self.requests)
         self.quit()

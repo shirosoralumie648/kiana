@@ -21,3 +21,9 @@ cargo test --locked -p kiana-resources --test skill_collision_precedence
 cargo build --locked -p kiana-coding-agent --bin kiana
 PYTHONPATH=scripts python3 -m unittest test_project_checks
 ```
+
+## 固定升级后的调用与收集对照
+
+在 `replay_upgrade_failures_and_false_alarms_against_a_typed_provider` 中，项目技能仍传入布尔值并读取 `result.file`。模拟工具分别新增必填格式、改为对象策略、将消费字段改名。执行层使用独立的类型反序列化和 JSON 取值，不从诊断结果推断成败。照旧执行会出现两次入参失败和一次取值失败。让维护者先看报告并依照预定修订更正时，三个步骤都能成功。三项无关变动均未误报。该结果依赖维护者实际采纳修订，诊断不会自行修复或拦截命令。
+
+`MovedProjectChecks` 通过真实终端启动临时项目，先信任，再检查已加载的测试入口。测试命令由夹具单独运行，不解析说明里的命令。目录迁移后，旧父目录的发现命令退出码为 0，收集 0 项，未满足两项检查的验收条件。按提示重新定位后，新父目录收集并通过 2 项，退出码仍为 0。从先尝试原位置到直接核对有效位置，可少执行 1 次无效发现。此处没有模型请求。两组对照均不代表真实项目的平均节省。

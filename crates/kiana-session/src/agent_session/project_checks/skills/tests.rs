@@ -81,3 +81,103 @@ fn optional_prose_invisible_tools_and_open_shapes_do_not_report_removals() {
         );
     }
 }
+
+/// The fake provider decodes the old request independently of the catalogue.
+/// With diagnostics the maintainer defers a flagged step until its instructions
+/// are updated. Nothing in the product runs, rewrites or blocks that step.
+#[test]
+fn replay_upgrade_failures_and_false_alarms_against_a_typed_provider() {
+    #[derive(serde::Deserialize)]
+    struct WithFormat {
+        redact: bool,
+        format: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct WithPolicy {
+        redact: BTreeMap<String, bool>,
+    }
+    let old = json!({"redact":true});
+    let corrected = json!({"redact":true,"format":"csv"});
+    let upgraded = json!({"redact":{"user":true}});
+    let with_format = |request: &serde_json::Value| {
+        serde_json::from_value::<WithFormat>(request.clone())
+            .is_ok_and(|r| r.redact && r.format == "csv")
+    };
+    let with_policy = |request: &serde_json::Value| {
+        serde_json::from_value::<WithPolicy>(request.clone())
+            .is_ok_and(|r| r.redact.get("user") == Some(&true))
+    };
+    let read_path = |output: &serde_json::Value, path: &str| {
+        output.pointer(path).and_then(serde_json::Value::as_str) == Some("report.csv")
+    };
+    let modern = json!({"result":{"artifact":"report.csv"}});
+    let mut before_failures = 0;
+    let mut after_failures = 0;
+    let mut false_alarms = 0;
+    let mut corrected_passes = 0;
+    for case in 0..6 {
+        let mut tools = catalogue();
+        let (inputs, output) = tools.get_mut("export_report").unwrap();
+        let (before, after, doc) = match case {
+            0 => {
+                inputs["properties"]["format"] = json!({"type":"string"});
+                inputs["required"] = json!(["format"]);
+                (
+                    with_format(&old),
+                    with_format(&corrected),
+                    DOC.replace(
+                        r#""redact":"boolean""#,
+                        r#""redact":"boolean","format":"string""#,
+                    ),
+                )
+            }
+            1 => {
+                inputs["properties"]["redact"] = json!({"type":"object"});
+                (
+                    with_policy(&old),
+                    with_policy(&upgraded),
+                    DOC.replace("boolean", "object"),
+                )
+            }
+            2 => {
+                output.as_mut().unwrap()["properties"]["result"]["properties"] =
+                    json!({"artifact":{"type":"string"}});
+                (
+                    read_path(&modern, "/result/file"),
+                    read_path(&modern, "/result/artifact"),
+                    DOC.replace("result.file", "result.artifact"),
+                )
+            }
+            _ => {
+                match case {
+                    3 => inputs["description"] = json!("redesigned documentation"),
+                    4 => inputs["properties"]["debug"] = json!({"type":"boolean"}),
+                    _ => {
+                        output.as_mut().unwrap()["properties"]["unused"] = json!({"type":"number"})
+                    }
+                }
+                let pass = old["redact"] == true
+                    && read_path(&json!({"result":{"file":"report.csv"}}), "/result/file");
+                (pass, pass, DOC.to_owned())
+            }
+        };
+        let flagged = report("SKILL.md", DOC, &tools).contains("不一致");
+        before_failures += usize::from(!before);
+        false_alarms += usize::from(flagged && before);
+        after_failures += usize::from(!flagged && !before);
+        if flagged {
+            assert!(!report("SKILL.md", &doc, &tools).contains("不一致"));
+            corrected_passes += usize::from(after);
+            after_failures += usize::from(!after);
+        }
+    }
+    assert_eq!(
+        (
+            before_failures,
+            after_failures,
+            false_alarms,
+            corrected_passes
+        ),
+        (3, 0, 0, 3)
+    );
+}
