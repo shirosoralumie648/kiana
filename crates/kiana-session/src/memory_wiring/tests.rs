@@ -790,8 +790,9 @@ impl MemoryModelBridge for PhaseBridge {
             let mut entry = json!({
                 "name": "deployment policy",
                 "description": "release cadence",
-                "type": "project",
-                "body": "Fact: deploy on Tuesdays.\nWhy: team availability.\nHow to apply: use Tuesday releases.",
+                "type": "user",
+                "body": "deployment policy is Tuesday releases",
+                "evidence": {"message":0, "kind":"confirmed", "quote":"deployment policy is Tuesday releases"},
                 "source_key": "sess-1:0-1",
             });
             if system.contains("Consolidate") {
@@ -816,7 +817,7 @@ fn write_session(dir: &std::path::Path, id: &str, parent: Option<&str>, cwd: &st
         );
     }
     lines.push(format!(
-        "{{\"type\":\"message\",\"id\":\"{id}-u\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"please remember the release cadence\"}}],\"timestamp\":1}}}}"
+        "{{\"type\":\"message\",\"id\":\"{id}-u\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"I confirm: deployment policy is Tuesday releases\"}}],\"timestamp\":1}}}}"
     ));
     lines.push(format!(
         "{{\"type\":\"message\",\"id\":\"{id}-a\",\"parentId\":\"{id}-u\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"we deploy on Tuesdays\"}}],\"api\":\"openai-completions\",\"provider\":\"faux\",\"model\":\"faux-1\",\"usage\":{{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}},\"stopReason\":\"stop\",\"timestamp\":2}}}}"

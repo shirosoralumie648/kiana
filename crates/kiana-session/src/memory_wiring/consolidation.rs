@@ -9,15 +9,9 @@ struct ConsolidationOperationJson {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
-    description: Option<String>,
-    #[serde(rename = "type", default)]
-    mtype: Option<String>,
-    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     source_key: Option<String>,
-    #[serde(default)]
-    derived_from: Vec<String>,
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
@@ -31,8 +25,6 @@ struct ConsolidationJson {
     #[serde(default)]
     operations: Vec<ConsolidationOperationJson>,
     #[serde(default)]
-    synopsis: String,
-    #[serde(default)]
     carried_forward: usize,
 }
 
@@ -43,6 +35,9 @@ impl Phase2Consolidator for ProviderPhase2Consolidator {
         existing: &[ManifestEntry],
         draft: &ExtractionDraft,
     ) -> MemoryResult<ConsolidationPlan> {
+        if draft.memories.is_empty() {
+            return Ok(ConsolidationPlan::default());
+        }
         let mut existing_lines = String::new();
         for entry in existing {
             existing_lines.push_str(&format!(
@@ -69,7 +64,7 @@ impl Phase2Consolidator for ProviderPhase2Consolidator {
                       \"description\":...,\"type\":...,\"body\":...,\"source_key\":...}],\
                       \"synopsis\":\"merged summary\"}. Use \
                       {\"action\":\"remove\",\"id\":\"<existing id>\",\"reason\":\"<why>\"} \
-                      only when the user explicitly removes a whole topic by title. Use upsert only for new topics. \
+                      only when the user explicitly removes a whole topic by title. For new topics copy name and body verbatim from one proposed memory. \
                       For an explicit change to one existing topic use \
                       {\"action\":\"amend\",\"name\":\"existing title\",\"source_key\":null,\
                       \"add\":[\"literal independent user fact\"],\"revoke\":[\"exact old fact withdrawn\"]}. \
@@ -97,17 +92,11 @@ impl Phase2Consolidator for ProviderPhase2Consolidator {
                 "upsert" | "add" | "replace" => {
                     let name = operation.name.unwrap_or_default();
                     let body = operation.body.unwrap_or_default();
-                    if name.trim().is_empty() || body.trim().is_empty() {
-                        continue;
+                    if let Some(entry) = admission::create(draft, &name, &body) {
+                        operations.push(ConsolidationOperation::Upsert(entry));
+                    } else {
+                        admission::record(&self.decisions, "整理结果与已核对的原文不符");
                     }
-                    operations.push(ConsolidationOperation::Upsert(MemoryEntryDraft {
-                        name,
-                        description: operation.description.unwrap_or_default(),
-                        mtype: memory_type_from_str(operation.mtype.as_deref()),
-                        body,
-                        derived_from: operation.derived_from,
-                        source_key: operation.source_key,
-                    }));
                 }
                 "amend" => operations.push(ConsolidationOperation::Amend {
                     name: operation.name.unwrap_or_default(),
@@ -128,9 +117,18 @@ impl Phase2Consolidator for ProviderPhase2Consolidator {
                 _ => {}
             }
         }
+        // Never pass a free-form model synopsis around the claim gate.
+        let synopsis = if operations
+            .iter()
+            .any(|op| matches!(op, ConsolidationOperation::Upsert(_)))
+        {
+            kiana_memory::VERIFIED_OVERVIEW.to_owned()
+        } else {
+            String::new()
+        };
         Ok(ConsolidationPlan {
             operations,
-            synopsis: payload.synopsis,
+            synopsis,
             carried_forward: payload.carried_forward,
         })
     }

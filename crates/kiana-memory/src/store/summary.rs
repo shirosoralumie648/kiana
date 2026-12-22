@@ -4,7 +4,7 @@ use crate::error::{MemoryError, MemoryResult, io_error};
 
 use super::{MemoryStore, SUMMARY_FORMAT_VERSION};
 
-const MAX_SUMMARY_CHARS: usize = 4_000;
+pub(super) const MAX_SUMMARY_CHARS: usize = 4_000;
 
 impl MemoryStore {
     /// 读取摘要正文，兼容纯文本摘要和带版本头的摘要。
@@ -13,23 +13,29 @@ impl MemoryStore {
     }
 
     pub(super) fn read_summary_locked(&self) -> MemoryResult<Option<String>> {
+        let Some(body) = self.summary_text_locked()? else {
+            return Ok(None);
+        };
+        let all = self.load_entries_with_backups(false)?;
+        let now = crate::service::now_millis();
+        if body.lines().next() == Some(super::overview::REFERENCES) {
+            let (rendered, _) = self.resolve_overview_locked(&body, &all.entries, now);
+            return Ok((!rendered.is_empty()).then_some(rendered));
+        }
+        // A legacy overview has no proof of which sources it contains.
+        if !all.blocked.is_empty() || all.entries.iter().any(|entry| entry.is_withheld_at(now)) {
+            return Ok(None);
+        }
+        Ok(Some(body.chars().take(MAX_SUMMARY_CHARS).collect()))
+    }
+
+    pub(super) fn summary_text_locked(&self) -> MemoryResult<Option<String>> {
         let path = &self.paths.summary_path;
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error(path, error)),
         };
-        // Legacy summaries have no claim-level provenance. Keep them on disk
-        // but never project one while it could disclose a suspended source.
-        let now = crate::service::now_millis();
-        if self
-            .load_entries_with_backups(false)?
-            .entries
-            .iter()
-            .any(|entry| entry.is_withheld_at(now))
-        {
-            return Ok(None);
-        }
         let (first_line, rest) = text.split_once('\n').unwrap_or((&text, ""));
         let body = if let Some(header) = first_line
             .trim_end()
@@ -55,7 +61,7 @@ impl MemoryStore {
             &text
         };
         let body = body.trim();
-        Ok((!body.is_empty()).then(|| body.chars().take(MAX_SUMMARY_CHARS).collect()))
+        Ok((!body.is_empty()).then(|| body.to_owned()))
     }
 
     /// The tombstone journal only grows. Capture its length before extraction and
@@ -85,7 +91,13 @@ impl MemoryStore {
                 "Memory was removed during extraction. Discarding the stale summary.".into(),
             ));
         }
-        let body = text.trim();
+        let local;
+        let body = if text == super::VERIFIED_OVERVIEW {
+            local = self.reference_summary_locked()?;
+            local.as_str()
+        } else {
+            text.trim()
+        };
         let mut content = format!("<!-- kiana-memory-summary: {SUMMARY_FORMAT_VERSION} -->\n");
         if !body.is_empty() {
             content.push_str(body);

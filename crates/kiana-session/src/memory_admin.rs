@@ -1,5 +1,7 @@
 //! 持久记忆管理及 TUI、CLI 共用的文本输出。
 mod display;
+mod overview;
+pub use overview::format_overview;
 mod recall_state;
 pub use recall_state::{RecallAction, RecallState};
 pub mod literal_search;

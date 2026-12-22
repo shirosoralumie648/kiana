@@ -105,8 +105,9 @@ pub use service::{
 };
 pub use store::{
     AppliedOperation, ForgetReport, ForgottenEntry, INDEX_FILE_NAME, Manifest, ManifestEntry,
-    MemoryStore, SUMMARY_FILE_NAME, ScanError, StoreRebuildOutcome, StoreSnapshot, TombstoneRecord,
-    WriteBatch, WriteOpKind, WriteOperation, WriteReport, read_tombstones,
+    MemoryStore, OverviewAudit, OverviewClaim, OverviewSource, SUMMARY_FILE_NAME, ScanError,
+    StoreRebuildOutcome, StoreSnapshot, TombstoneRecord, VERIFIED_OVERVIEW, WriteBatch,
+    WriteOpKind, WriteOperation, WriteReport, read_tombstones,
 };
 pub use sync_layers::{
     ENV_CAPABILITY_CARD_TTL, ENV_CAPABILITY_CARD_VERSION, EnvCapabilityCard, EnvCapabilityInput,

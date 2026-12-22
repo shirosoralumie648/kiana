@@ -8,7 +8,7 @@ use kiana_selectors::external_editor::{
 use kiana_session::memory_admin::{
     MemoryAdmin, MemoryAdminError, MemoryAuditView, MemoryEntryView, MemoryRebuildView,
     MemoryScope, MemoryScopeList, MemoryStatus, RecallAction, RecallState, format_audit,
-    format_list, format_rebuild, format_show, format_status,
+    format_list, format_overview, format_rebuild, format_show, format_status,
 };
 use kiana_session::memory_config::resolve_memory_settings_for_session_with_override;
 use serde_json::{Value, json};
@@ -23,6 +23,8 @@ Usage: kiana memory [command]
   status [--json]
   list [--scope user|project|all] [--json]
   show <id> [--scope user|project|all] [--json]
+  overview --scope user|project [--json]
+  source <id>@<revision> --scope user|project [--json]
   edit <id> [--scope user|project]
   withhold <id> --scope user|project [--days N] [--json]
   resume <id> --scope user|project [--json]
@@ -37,6 +39,8 @@ enum Command<'a> {
     Status,
     List(Option<MemoryScope>),
     Show(Option<MemoryScope>, &'a str),
+    Overview(MemoryScope),
+    Source(MemoryScope, &'a str),
     Edit(MemoryScope, &'a str),
     Recall(MemoryScope, &'a str, RecallAction),
     Rebuild(Option<MemoryScope>, bool),
@@ -55,6 +59,8 @@ impl<'a> Command<'a> {
             "status"
                 | "list"
                 | "show"
+                | "overview"
+                | "source"
                 | "edit"
                 | "rebuild"
                 | "audit"
@@ -74,7 +80,7 @@ impl<'a> Command<'a> {
         }
 
         let change = matches!(name, "withhold" | "resume" | "revalidate");
-        let id = if change || matches!(name, "show" | "edit") {
+        let id = if change || matches!(name, "show" | "edit" | "source") {
             Some(args.next().filter(|id| !id.starts_with('-'))?)
         } else {
             None
@@ -110,6 +116,8 @@ impl<'a> Command<'a> {
             "status" => Self::Status,
             "list" => Self::List(scope.flatten()),
             "show" => Self::Show(entry_scope, id?),
+            "overview" => Self::Overview(scope??),
+            "source" => Self::Source(scope??, id?),
             "edit" => Self::Edit(entry_scope?, id?),
             "withhold" => Self::Recall(scope??, id?, RecallAction::Withhold { days }),
             "resume" => Self::Recall(scope??, id?, RecallAction::Resume),
@@ -244,6 +252,22 @@ async fn execute(
                 }
                 result => (scope.unwrap_or(project), result?),
             };
+            if json {
+                kiana_json::stringify(&show_json(scope, &entry))
+            } else {
+                format_show(&entry)
+            }
+        }
+        Command::Overview(scope) => {
+            let audit = admin.overview(scope)?;
+            if json {
+                kiana_json::stringify(&json!({"scope":scope.as_str(),"overview":audit}))
+            } else {
+                format_overview(scope, &audit)
+            }
+        }
+        Command::Source(scope, reference) => {
+            let entry = admin.overview_source(scope, reference)?;
             if json {
                 kiana_json::stringify(&show_json(scope, &entry))
             } else {

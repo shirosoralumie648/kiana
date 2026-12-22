@@ -607,3 +607,39 @@ async fn confirming_a_reviewed_summary_does_not_confirm_the_next_handoff() {
         assert_eq!(view["entry"]["requiresReverification"] == true, expected);
     }
 }
+
+#[tokio::test]
+async fn overview_links_bind_the_selected_scope_and_active_revision() {
+    let ws = Workspace::new();
+    seed_project(&ws);
+    seed(&ws.user, [deploy_rule()]);
+    ws.failure(&["overview"]).await;
+    ws.failure(&["source", "deploy-rule@1", "--scope", "all"])
+        .await;
+    let view = ws.success(&["overview", "--scope", "project"]).await;
+    assert!(
+        view.contains("deploy-rule@1") && view.contains("待核对"),
+        "{view}"
+    );
+    assert!(!view.contains("Fridays"));
+    assert!(
+        ws.success(&["source", "deploy-rule@1", "--scope", "project"])
+            .await
+            .contains("Fridays")
+    );
+    ws.success(&["withhold", "deploy-rule", "--scope", "project"])
+        .await;
+    ws.failure(&["source", "deploy-rule@1", "--scope", "project"])
+        .await;
+    ws.failure(&["source", "deploy-rule@2", "--scope", "project"])
+        .await;
+    let held = ws
+        .success(&["overview", "--scope", "project", "--json"])
+        .await;
+    assert!(!held.contains("deploy-rule"));
+    assert!(
+        ws.success(&["source", "deploy-rule@1", "--scope", "user"])
+            .await
+            .contains("Fridays")
+    );
+}

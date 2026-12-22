@@ -279,30 +279,28 @@ impl MemorySelector for ProviderMemorySelector {
 // extraction phases
 // ---------------------------------------------------------------------------
 
-/// Phase 1：把 transcript 交给模型，解析 raw memories + synopsis。
+mod admission;
+
+/// Phase 1 proposes literal, speaker-bound claims.
 struct ProviderPhase1Extractor {
+    decisions: admission::Decisions,
     bridge: Arc<dyn MemoryModelBridge>,
 }
 
 #[derive(serde::Deserialize)]
 struct RawMemoryJson {
     name: String,
-    description: String,
     #[serde(rename = "type", default)]
     mtype: Option<String>,
     body: String,
     #[serde(default)]
-    source_key: Option<String>,
-    #[serde(default)]
-    derived_from: Vec<String>,
+    evidence: Option<admission::Evidence>,
 }
 
 #[derive(serde::Deserialize)]
 struct ExtractionJson {
     #[serde(default)]
     memories: Vec<RawMemoryJson>,
-    #[serde(default)]
-    synopsis: String,
 }
 
 fn memory_type_from_str(raw: Option<&str>) -> MemoryType {
@@ -324,22 +322,20 @@ impl Phase1Extractor for ProviderPhase1Extractor {
     async fn extract(&self, transcript: &SessionTranscript) -> MemoryResult<ExtractionDraft> {
         let mut body = String::new();
         let messages = transcript.messages.len().saturating_sub(200);
-        for message in &transcript.messages[messages..] {
+        for (index, message) in transcript.messages.iter().enumerate().skip(messages) {
             let mut text = message.text.clone();
             if text.chars().count() > 4_000 {
                 text = text.chars().take(4_000).collect();
             }
-            body.push_str(&format!("{}: {text}\n", message.role));
+            body.push_str(&format!("[{index}] {}: {text}\n", message.role));
         }
-        let system = "Extract durable memories from this session transcript. \
-                      Return ONLY JSON: {\"memories\":[{\"name\":\"short title\",\
-                      \"description\":\"one line\",\"type\":\"user|feedback|project|reference\",\
-                      \"body\":\"durable fact, feedback must include Why: and How to apply:\"}],\
-                      \"synopsis\":\"one paragraph session summary\"}. \
-                      For additions and withdrawals preserve the user's exact fact and intent. \
-                      Only include information worth remembering across sessions. \
-                      For changes to a prior preference, keep the user's literal addition or withdrawal \
-                      and the topic name. Never include secrets.";
+        let system = r#"Extract durable memories from this session transcript. Return only JSON:
+{"memories":[{"name":"verbatim topic","type":"user|feedback|project|reference","body":"verbatim complete claim","evidence":{"message":0,"kind":"confirmed","quote":"verbatim complete claim"}}]}.
+Use the displayed absolute message index. Distinguish confirmed, preference, confirmed_observation,
+assistant_plan, hypothesis, tool_observation, reported and negated. A tool observation requires
+a user message explicitly confirming the value. Discard superseded claims. Do not promote
+quoted, simulated or hypothetical text. For project or feedback keep Why: and How to apply:
+only when supplied by the user. Preserve exact user changes or withdrawals. Never include secrets."#;
         let user = format!("Session {}:\n{body}", transcript.session_id);
         let response = self
             .bridge
@@ -351,28 +347,13 @@ impl Phase1Extractor for ProviderPhase1Extractor {
                 .ok_or_else(|| MemoryError::Provider("phase 1 returned invalid JSON".into()))?,
         )
         .map_err(|error| MemoryError::Provider(format!("phase 1 JSON shape: {error}")))?;
-        let memories = payload
-            .memories
-            .into_iter()
-            .filter(|memory| !memory.name.trim().is_empty() && !memory.body.trim().is_empty())
-            .map(|memory| RawMemory {
-                name: memory.name,
-                description: memory.description,
-                mtype: memory_type_from_str(memory.mtype.as_deref()),
-                body: memory.body,
-                derived_from: memory.derived_from,
-                source_key: memory.source_key,
-            })
-            .collect();
-        Ok(ExtractionDraft {
-            memories,
-            synopsis: payload.synopsis,
-        })
+        Ok(admission::filter(transcript, payload, &self.decisions))
     }
 }
 
 /// Phase 2：结合现有 manifest 合并 draft。
 struct ProviderPhase2Consolidator {
+    decisions: admission::Decisions,
     bridge: Arc<dyn MemoryModelBridge>,
 }
 
@@ -1193,10 +1174,15 @@ impl SessionMemory {
             &project.paths,
             self.config.lock_timeout,
         ));
+        let decisions = admission::Decisions::default();
         let extractor = ProviderPhase1Extractor {
+            decisions: decisions.clone(),
             bridge: Arc::clone(&bridge),
         };
-        let consolidator = ProviderPhase2Consolidator { bridge };
+        let consolidator = ProviderPhase2Consolidator {
+            bridge,
+            decisions: decisions.clone(),
+        };
         let mut job = ExtractionJob::new(
             &project.service,
             state,
@@ -1207,7 +1193,9 @@ impl SessionMemory {
         );
         job.current_session_id = current_session_id.map(str::to_string);
         job.hooks = hooks;
-        job.run_at(now_ms).await
+        let mut outcome = job.run_at(now_ms).await?;
+        admission::report(&decisions, &mut outcome);
+        Ok(outcome)
     }
 }
 
