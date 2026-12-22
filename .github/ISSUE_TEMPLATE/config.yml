@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: 使用问题和想法讨论
+    url: https://github.com/shirosoralumie648/kiana/discussions
+    about: 不确定是不是问题，或者想先聊聊，来这里。
   - name: 私下报告安全漏洞
     url: https://github.com/shirosoralumie648/kiana/security/policy
-    about: 请按 SECURITY.md 的说明使用 GitHub Security Advisories 私有渠道提交漏洞报告。
+    about: 请不要公开提 Issue，按 SECURITY.md 的说明私下报告。

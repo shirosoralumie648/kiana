@@ -38,6 +38,7 @@
 | 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
 | 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
 | 推送前 | `python3 scripts/precheck.py` | 按 `scripts/precheck.json` 挑检查。`--fast` 只跑不用编译的 |
+| 提 issue | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE) | 缺陷报告、功能建议、开发任务三种。GitHub 只用默认分支上的模板 |
 | 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
 | 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
 
