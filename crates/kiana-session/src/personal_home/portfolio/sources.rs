@@ -35,7 +35,7 @@ pub fn source_projects(root: &Path, id: &str) -> Result<Vec<String>> {
 // Keyed by the registration identity, never by a path from model output.
 type Versions = BTreeMap<String, String>;
 
-fn required(state: &Portfolio, ticket: &Ticket) -> Result<Versions> {
+pub(super) fn required(state: &Portfolio, ticket: &Ticket) -> Result<Versions> {
     let mut versions = Versions::new();
     for prior in external(state, ticket) {
         if prior.state != State::Accepted

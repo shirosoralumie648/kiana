@@ -1,11 +1,14 @@
 //! The terminal is a local client of the same Work office as the browser.
 //! Keep navigation, drafts and selection local. The office owns every change.
+mod brief_prompt;
 mod browser;
 mod compare;
 mod composer;
 mod controls;
+mod reminders;
 mod reply;
 mod transcript;
+mod unlocks;
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 mod forms;
 mod keys;
@@ -165,6 +168,9 @@ struct Ui {
     cmd: Option<Editor>,
     drafts: BTreeMap<String, Editor>,
     message: String,
+    reminders: reminders::Reminders,
+    brief_prompt: brief_prompt::BriefPrompt,
+    unlocks: unlocks::Unlocks,
     refresh_error: Option<String>,
     history: Vec<(String, String)>,
     waiting: String,
@@ -201,6 +207,9 @@ impl Ui {
             suspended_controls: None,
             ultra: Default::default(),
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, false),
+            reminders: reminders::Reminders::new(&session),
+            brief_prompt: Default::default(),
+            unlocks: Default::default(),
             session,
             office,
             progress: kiana_session::personal_home::progress::overview(&board, &portfolio),
@@ -331,6 +340,7 @@ impl Ui {
         self.set(p, String::new());
     }
     fn set(&mut self, page: Page, key: String) {
+        self.brief_prompt = Default::default();
         self.suspended_controls = None;
         self.search = None;
         if self.page == Page::Home && page != Page::Home {
@@ -417,8 +427,10 @@ impl Ui {
         Ok(true)
     }
 
-    async fn poll_updates(&mut self) -> bool {
-        let mut draw = false;
+    async fn poll_updates(&mut self, (cols, rows): (usize, usize)) -> bool {
+        let visible = cols >= 24 && rows > 8;
+        let mut draw = visible && self.poll_reminders().await;
+        draw |= visible && rows >= 12 && self.poll_unlocks().await;
         if self
             .quit_confirmation
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
@@ -548,7 +560,7 @@ pub(super) async fn open(
         if screen.eof() {
             break;
         }
-        draw |= ui.poll_updates().await;
+        draw |= ui.poll_updates(screen.size()).await;
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(850);
             if let Err(e) = ui.refresh() {

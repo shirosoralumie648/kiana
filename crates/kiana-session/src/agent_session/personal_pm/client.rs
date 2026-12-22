@@ -69,6 +69,67 @@ impl AgentSession {
         portfolio::overview(&root)
     }
 
+    /// Interactive profile prompts require a local desk and a nonempty report.
+    /// Headless and model tool paths only have the read-only summary.
+    pub fn desk_project_brief(
+        &self,
+        only: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        portfolio::local_brief(&self.client_desk()?, only, true)
+    }
+
+    pub fn after_desk_brief(
+        &self,
+        owner: &str,
+    ) -> Result<Option<crate::personal_home::ReportPreferencePrompt>, String> {
+        crate::personal_home::report_brief_completed(&self.client_desk()?, owner)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn answer_brief_prompt(
+        &self,
+        owner: &str,
+        revision: u64,
+        answer: crate::personal_home::ReportPreferenceAnswer,
+    ) -> Result<(), String> {
+        crate::personal_home::resolve_report_preference_prompt(
+            &self.client_desk()?,
+            owner,
+            revision,
+            answer,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn ticket_watch_command(&self, args: &[&str]) -> Result<String, String> {
+        portfolio::ticket_watch_command(&self.client_desk()?, args)
+    }
+
+    /// A notification is not a ticket claim. This only marks the local
+    /// notification delivered, without dispatching any work.
+    pub async fn take_ticket_notifications(
+        &self,
+        owner: String,
+        visible: std::collections::BTreeSet<String>,
+    ) -> Result<Vec<portfolio::TicketUnlockGroup>, String> {
+        let root = self.client_desk()?;
+        tokio::task::spawn_blocking(move || {
+            portfolio::refresh_ticket_unlocks(&root, None, Some(&owner), &visible)
+        })
+        .await
+        .map_err(|_| "工单提醒读取中断。".to_owned())?
+    }
+
+    /// Recheck a rendered event against this desk before opening the card.
+    pub fn unlocked_ticket_card(
+        &self,
+        ticket: &str,
+        event: &str,
+    ) -> Result<portfolio::DispatchCard, String> {
+        portfolio::review_ticket_unlock(&self.client_desk()?, ticket, event)
+    }
+
     /// Deliver only literal follow-up text to this running desk prompt.
     /// No templates, commands, project switching or new memory lookup.
     pub fn steer_at_desk(&self, session: &str, input: &str) -> Result<PendingMessageId, String> {
@@ -146,6 +207,18 @@ impl AgentSession {
 
     pub(crate) fn personal_agenda(&self, args: &[&str]) -> Result<String, String> {
         agenda::command(&self.client_desk()?, args)
+    }
+
+    /// Only a visible local desk may claim notifications. Use the profile
+    /// observed when the desk opened to fence account changes during polling.
+    pub async fn claim_agenda_reminders(
+        &self,
+        owner: String,
+    ) -> Result<Vec<agenda::AgendaReminderNotice>, String> {
+        let root = self.client_desk()?;
+        tokio::task::spawn_blocking(move || agenda::poll_reminders(&root, &owner))
+            .await
+            .map_err(|_| "本机提醒检查中断。".to_owned())?
     }
 
     pub fn desk_agenda(&self, owner: &str) -> Result<JsonValue, String> {

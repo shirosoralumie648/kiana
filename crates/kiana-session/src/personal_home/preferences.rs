@@ -3,9 +3,16 @@
 
 use super::*;
 
+mod report_prompt;
+use report_prompt::PromptState;
+pub use report_prompt::{
+    ReportPreferenceAnswer, ReportPreferencePrompt, report_brief_completed,
+    resolve_report_preference_prompt,
+};
+
 pub(crate) const MAX_INBOX: u8 = 24;
 const DEFAULT_INBOX: u8 = 8;
-const USAGE: &str = "用法 :work profile [report brief|balanced|detailed | inbox 1..24 | reset]";
+const USAGE: &str = "用法 :work profile [report brief|balanced|detailed | inbox 1..24 | report-prompt on|off | reset]";
 
 /// A user preference for the Personal PM's reporting style.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -36,6 +43,10 @@ pub struct HomePreferences {
     pub inbox: u8,
     pub revision: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    report_explicit: bool,
+    #[serde(default, skip_serializing_if = "PromptState::is_default")]
+    report_prompt: PromptState,
 }
 
 impl Default for HomePreferences {
@@ -45,6 +56,8 @@ impl Default for HomePreferences {
             inbox: DEFAULT_INBOX,
             revision: 0,
             updated_at_ms: 0,
+            report_explicit: false,
+            report_prompt: PromptState::default(),
         }
     }
 }
@@ -52,6 +65,7 @@ impl Default for HomePreferences {
 impl HomePreferences {
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_INBOX).contains(&self.inbox)
+            && self.report_prompt.valid()
             && ((self.revision > 0 && self.updated_at_ms > 0) || self == &Self::default())
     }
 
@@ -60,12 +74,12 @@ impl HomePreferences {
         let mut next = self.clone();
         match parts {
             ["report", style] => {
-                next.report = match *style {
+                next.set_report(match *style {
                     "brief" => ReportStyle::Brief,
                     "balanced" => ReportStyle::Balanced,
                     "detailed" => ReportStyle::Detailed,
                     _ => return Err(invalid()),
-                }
+                });
             }
             ["inbox", count] => {
                 next.inbox = count
@@ -74,29 +88,46 @@ impl HomePreferences {
                     .filter(|value| (1..=MAX_INBOX).contains(value))
                     .ok_or_else(invalid)?;
             }
-            ["reset"] => next = Self::default(),
+            ["report-prompt", mode @ ("on" | "off")] => next.report_prompt.opt_in(*mode == "on"),
+            ["reset"] => {
+                next.report = ReportStyle::default();
+                next.inbox = DEFAULT_INBOX;
+                next.report_explicit = false;
+                next.report_prompt.reset();
+            }
             _ => return Err(invalid()),
         }
-        self.with_choices(next.report, next.inbox)
+        self.versioned(next, timestamp())
     }
 
-    fn with_choices(&self, report: ReportStyle, inbox: u8) -> io::Result<Self> {
-        if !(1..=MAX_INBOX).contains(&inbox) {
+    fn set_report(&mut self, style: ReportStyle) {
+        self.report = style;
+        self.report_explicit = true;
+        self.report_prompt.after_manual_choice();
+    }
+
+    pub(crate) fn public_view(&self) -> Self {
+        Self {
+            report_prompt: PromptState::default(),
+            ..self.clone()
+        }
+    }
+
+    fn has_report_choice(&self) -> bool {
+        self.report_explicit || self.report != ReportStyle::Balanced
+    }
+
+    fn versioned(&self, mut next: Self, now: u64) -> io::Result<Self> {
+        if !(1..=MAX_INBOX).contains(&next.inbox) {
             return Err(io::Error::other("首页条数超出范围。"));
         }
-        if self.report == report && self.inbox == inbox {
-            return Ok(self.clone());
+        if &next != self {
+            next.revision = self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("Personal preference revision exhausted"))?;
+            next.updated_at_ms = now;
         }
-        let mut next = Self {
-            report,
-            inbox,
-            ..self.clone()
-        };
-        next.revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("Personal preference revision exhausted"))?;
-        next.updated_at_ms = timestamp();
         Ok(next)
     }
 }
@@ -105,11 +136,17 @@ impl PersonalPmIdentity {
     /// Human-readable output for clients. This includes local-only identity.
     pub fn display(&self) -> String {
         format!(
-            "Personal PM · 本机档案 {} · 各项目独立保存会话\n汇报风格 {} · 首页最多 {} 项 · 偏好版本 {}\n{}",
+            "Personal PM · 本机档案 {} · 各项目独立保存会话\n汇报风格 {}（{}） · 首页最多 {} 项 · 偏好版本 {}\n简报样式提示 {}\n{}",
             self.profile_id,
             self.preferences.report.as_str(),
+            if self.preferences.has_report_choice() {
+                "已设置"
+            } else {
+                "未设置"
+            },
             self.preferences.inbox,
             self.preferences.revision,
+            self.preferences.report_prompt.state(),
             USAGE
         )
     }
@@ -136,7 +173,12 @@ pub(crate) fn apply_shared(
                 "本机偏好已更新。请用 :work profile shared 重新核对。",
             ));
         }
-        current.preferences.with_choices(report, inbox)
+        let mut next = current.preferences.clone();
+        if next.report != report {
+            next.set_report(report);
+        }
+        next.inbox = inbox;
+        current.preferences.versioned(next, timestamp())
     })
 }
 

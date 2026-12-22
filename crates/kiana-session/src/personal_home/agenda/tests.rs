@@ -135,3 +135,149 @@ fn concurrent_editors_cannot_both_apply_version_zero() {
         1
     );
 }
+
+fn clock(day: u32, hour: u32, minute: u32) -> DateTime<chrono::FixedOffset> {
+    chrono::FixedOffset::east_opt(8 * 3600)
+        .unwrap()
+        .with_ymd_and_hms(2042, 3, day, hour, minute, 0)
+        .single()
+        .unwrap()
+}
+
+fn edit_reminder(root: &Path, owner: &str, id: u32, local_time: &str) -> Result<u32, String> {
+    let version = editor(root, owner)?["version"].as_u64().unwrap() as u32;
+    edit_at(
+        root,
+        AgendaEdit::SetReminder {
+            id,
+            local_time: local_time.into(),
+        },
+        Some((owner, version)),
+        || clock(6, 22, 0),
+    )
+}
+
+fn poll(root: &Path, owner: &str, day: u32, hour: u32, minute: u32) -> Vec<AgendaReminderNotice> {
+    reminders::poll_at(root, owner, || clock(day, hour, minute).timestamp()).unwrap()
+}
+
+#[test]
+fn explicit_reminders_migrate_legacy_data_and_reschedule_across_midnight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let id = edit(root, add("2042-03-06", "取票"), None).unwrap();
+    let quiet = edit(root, add("2042-03-07", "无需提醒"), None).unwrap();
+    let path = directory(root).join(FILE);
+    let legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(legacy["schema_version"], 1);
+    assert!(legacy["items"][0].get("reminder").is_none());
+    assert!(poll(root, &owner, 6, 22, 0).is_empty());
+    for invalid in [
+        "2042-3-06 23:59",
+        "2042-03-06 22:00",
+        "2042-03-07 24:00",
+        "2042-03-07T00:01",
+    ] {
+        assert!(
+            edit_reminder(root, &owner, id, invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    assert_eq!(
+        legacy,
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()
+    );
+    edit_reminder(root, &owner, id, "2042-03-06 23:59").unwrap();
+    let old = editor(root, &owner).unwrap()["items"][0]["reminder"]["revision"]
+        .as_u64()
+        .unwrap();
+    edit_reminder(root, &owner, id, "2042-03-07 00:01").unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()["schema_version"],
+        2
+    );
+    edit(root, AgendaEdit::Done { id: quiet }, None).unwrap();
+    assert!(poll(root, &owner, 6, 23, 59).is_empty());
+    assert!(poll(root, &owner, 7, 0, 0).is_empty());
+    assert!(reminders::poll_at(root, "stale-profile", || clock(7, 0, 1).timestamp()).is_err());
+    let notice = poll(root, &owner, 7, 0, 1);
+    assert_eq!(notice.len(), 1);
+    assert_eq!(notice[0].id, id);
+    assert!(u64::from(notice[0].revision) > old);
+    assert_eq!(notice[0].local_time, "2042-03-07 00:01");
+    assert_eq!(notice[0].status, AgendaReminderStatus::Claimed);
+    assert!(poll(root, &owner, 7, 0, 1).is_empty());
+    assert!(poll(root, &owner, 7, 0, 2).is_empty());
+    assert!(!attachment(root, "我的安排").contains("reminder"));
+    assert!(command(root, &[]).unwrap().contains("已认领提醒"));
+}
+
+#[test]
+fn completed_rescheduled_removed_and_disabled_items_are_quiet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let ids = ["completed", "rescheduled", "removed", "disabled", "other"]
+        .map(|text| edit(root, add("2042-03-07", text), None).unwrap());
+    for id in ids {
+        edit_reminder(root, &owner, id, "2042-03-07 08:00").unwrap();
+    }
+    edit(root, AgendaEdit::Done { id: ids[0] }, None).unwrap();
+    assert!(edit_reminder(root, &owner, ids[0], "2042-03-07 08:00").is_err());
+    edit(root, AgendaEdit::Reopen { id: ids[0] }, None).unwrap();
+    command(
+        root,
+        &["change", &ids[1].to_string(), "2042-03-08", "rescheduled"],
+    )
+    .unwrap();
+    command(root, &["remove", &ids[2].to_string()]).unwrap();
+    command(root, &["remind", &ids[3].to_string(), "off"]).unwrap();
+    // Changing title only still displays the current text.
+    command(
+        root,
+        &["change", &ids[4].to_string(), "2042-03-07", "edited"],
+    )
+    .unwrap();
+    let notices = poll(root, &owner, 7, 8, 0);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].id, ids[4]);
+    assert_eq!(notices[0].text, "edited");
+    assert_eq!(notices[0].status, AgendaReminderStatus::Claimed);
+    assert!(poll(root, &owner, 8, 8, 0).is_empty());
+}
+
+#[test]
+fn restarts_persist_once_only_claims_and_missed_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let timely = edit(root, add("-", "within grace"), None).unwrap();
+    let missed = edit(root, add("-", "past grace"), None).unwrap();
+    edit_reminder(root, &owner, timely, "2042-03-07 08:01").unwrap();
+    edit_reminder(root, &owner, missed, "2042-03-07 08:00").unwrap();
+    let observed = std::thread::scope(|scope| {
+        let concurrent = [0, 1].map(|_| scope.spawn(|| poll(root, &owner, 7, 8, 6)));
+        concurrent
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        observed
+            .iter()
+            .map(|r| (r.id, r.status))
+            .collect::<Vec<_>>(),
+        [
+            (missed, AgendaReminderStatus::Missed),
+            (timely, AgendaReminderStatus::Claimed),
+        ]
+    );
+    assert!(poll(root, &owner, 7, 8, 6).is_empty());
+    assert!(poll(root, &owner, 7, 7, 59).is_empty()); // Clock rollback cannot reactivate a claim.
+    assert!(
+        command(root, &[])
+            .unwrap()
+            .contains("已错过 2042-03-07 08:00")
+    );
+}

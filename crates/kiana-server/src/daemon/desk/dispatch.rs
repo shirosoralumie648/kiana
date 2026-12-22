@@ -50,16 +50,20 @@ impl DispatchReview {
             (Some(id), instructions) => session.ticket_card(id, instructions)?,
             _ => return Err(STALE.into()),
         };
+        Ok(Self::for_card(card, exec, revision))
+    }
+
+    fn for_card(card: DispatchCard, exec: Option<&dyn DeskExecutor>, revision: u64) -> Self {
         let policy = exec
             .filter(|_| card.linked())
             .and_then(|e| e.dispatch_policy(card.project(), card.sources()));
-        Ok(Self {
+        Self {
             card,
             policy,
             token: Uuid::new_v4().simple().to_string(),
             revision,
             issued: Instant::now(),
-        })
+        }
     }
 
     pub fn view(&self) -> Value {
@@ -134,6 +138,21 @@ impl DispatchReview {
 }
 
 impl DeskClient {
+    /// Open an ordinary dispatch confirmation for a still-valid local event.
+    pub fn review_ticket_unlock(
+        &self,
+        exec: Option<&dyn DeskExecutor>,
+        ticket: &str,
+        event: &str,
+    ) -> Result<DispatchReview, String> {
+        let revision = self.revision();
+        if !self.conversation.borrow().idle_at(revision) {
+            return Err(STALE.into());
+        }
+        let card = self.session.unlocked_ticket_card(ticket, event)?;
+        Ok(DispatchReview::for_card(card, exec, revision))
+    }
+
     pub fn review_dispatch(
         &self,
         exec: Option<&dyn DeskExecutor>,

@@ -14,6 +14,8 @@ pub(super) enum Target {
     Block(usize),
     Menu(usize),
     Item(String),
+    Unlocked(String, String),
+    BriefAnswer(usize),
     Ticket(String, &'static str),
     Member(String),
     Step(String, String, String),
@@ -107,6 +109,17 @@ impl Ui {
         }
         Ok(())
     }
+    fn scroll_home(&mut self, up: bool) {
+        if self.home_ready() {
+            let items = self.shortcuts();
+            let i = items
+                .iter()
+                .position(|s| Some(s.command) == self.shortcut)
+                .map_or(0, |i| mouse::step(i, items.len(), up));
+            self.shortcut = items.get(i).map(|s| s.command);
+        }
+    }
+
     fn select_item(&mut self, key: String) {
         self.selected = key;
         self.offset = 0;
@@ -122,6 +135,7 @@ impl Ui {
         use Target::*;
         let up = gesture == Gesture::Up;
         match target {
+            BriefAnswer(i) => return self.choose_brief_answer(i),
             Compose(action) => return self.compose_action(action),
             Key(k) => return self.key(k).await,
             Command(cmd) => {
@@ -147,6 +161,7 @@ impl Ui {
                 self.select_item(id);
                 return self.key("\r").await;
             }
+            Unlocked(id, event) => return self.open_unlock(&id, &event),
             Ticket(id, action) => {
                 self.go(Page::Ticket(id.clone()));
                 self.ticket_action(&id, action)?;
@@ -179,16 +194,7 @@ impl Ui {
                     self.offset.saturating_sub(3)
                 };
             }
-            ScrollHome => {
-                if self.home_ready() {
-                    let items = self.shortcuts();
-                    let i = items
-                        .iter()
-                        .position(|s| Some(s.command) == self.shortcut)
-                        .map_or(0, |i| mouse::step(i, items.len(), up));
-                    self.shortcut = items.get(i).map(|s| s.command);
-                }
-            }
+            ScrollHome => self.scroll_home(up),
             ScrollList => {
                 let list = self.visible_items();
                 let i = list

@@ -159,6 +159,14 @@ impl DispatchCard {
 
     pub(crate) fn existing(root: &Path, id: &str, instructions: Option<&str>) -> Result<Self> {
         let state = projection::snapshot(root)?;
+        Self::existing_in(&state, id, instructions)
+    }
+
+    pub(super) fn existing_in(
+        state: &Portfolio,
+        id: &str,
+        instructions: Option<&str>,
+    ) -> Result<Self> {
         let t = state.tickets.iter().find(|t| t.id == id).ok_or(STALE)?;
         let mut card = Self {
             suggestion: None,
@@ -193,15 +201,15 @@ impl DispatchCard {
             card.parent = Some(id.to_owned());
             card.objective = format!("{}\n\n追加要求：{}", t.objective, note.trim());
             validate_brief(&card.objective, &card.checks)?;
-            dispatch_target(&state, &t.project, &t.after, None)?;
+            dispatch_target(state, &t.project, &t.after, None)?;
         } else {
-            if t.state != State::Queued || !dependencies::waiting_for(&state, t).is_empty() {
+            if t.state != State::Queued || !dependencies::waiting_for(state, t).is_empty() {
                 return Err("请选择前置已通过、尚未接单的工单。".into());
             }
             card.assignment = t.assignment.clone();
             card.ticket = Some(id.to_owned());
         }
-        card.seal(&state)?;
+        card.seal(state)?;
         Ok(card)
     }
 

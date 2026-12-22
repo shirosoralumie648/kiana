@@ -6,14 +6,14 @@ use crate::work_engine::WorkEngine;
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
 pub const WORK_COMMAND_USAGE: &str = concat!(
-    "Usage: /work [home | team [history [export | clear confirm]|list|show|--json|templates|skills|flat|brief|new|delivery|export|import|run|apply]",
+    "Usage: /work [home | team [history [export | clear confirm]|list|show|--json|templates|skills|flat|brief|advise|evidence-preview|evidence|evidence-recheck|new|delivery|export|import|run|apply]",
     " | share <note> | offer <device> <project> <goal> --accept <criterion> | incoming | outbox | receive <id> | share-result <id>",
     " | personal [set <topic> <text> | until <days> <topic> <text> | forget <topic>]",
-    " | agenda [add <date> <text> | change <id> <date> <text> | done <id> | reopen <id> | remove <id>]",
+    " | watch <ticket> | unwatch <ticket> | watches | paired <freeze|verify|show> <work> [JSON] | observe <mark|import|show> <work> <run> [JSON] | agenda [add <date> <text> | change <id> <date> <text> | done <id> | reopen <id> | remove <id> | remind <id> <YYYY-MM-DD HH:MM|off>]",
     " | brief [send <key> | share <key> | discard <key>]",
     " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
-    " | profile [report brief|balanced|detailed | inbox 1..24 | reset | share | shared | apply <id> <local-revision>]",
-    " | set-budget <id> <turns> <tokens> | skills [diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
+    " | profile [report brief|balanced|detailed | inbox 1..24 | report-prompt on|off | reset | share | shared | apply <id> <local-revision>]",
+    " | set-budget <id> <turns> <tokens> | skills [audit [id] | diff|eval|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
@@ -40,6 +40,9 @@ pub(super) async fn execute_desk_command(
         ["profile", rest @ ..] => session.update_pm_preferences(rest),
         ["personal", rest @ ..] => session.personal_facts(rest),
         ["agenda", rest @ ..] => session.personal_agenda(rest),
+        ["watch" | "unwatch" | "watches", ..] => session.ticket_watch_command(parts),
+        ["observe", ..] => observe(session, args).await,
+        ["paired", ..] => paired(session, args).await,
         ["brief", rest @ ..] => session.private_brief_command(rest).await,
         ["offer" | "receive" | "share-result", ..] => session.desk_transfer(parts).await,
         ["share", _, ..] => {
@@ -343,4 +346,62 @@ fn parse_work_create(rest: &[&str]) -> Result<Creation, String> {
         rest = &tail[end..];
     }
     Ok(result)
+}
+
+/// Strip only the command prefix. Splitting the payload on whitespace
+/// would silently rewrite test names, error signatures and receipt IDs.
+fn argument<'a>(args: &mut &'a str) -> Result<&'a str, String> {
+    let text = args.trim_start();
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let word = &text[..end];
+    if word.is_empty() {
+        return Err(WORK_COMMAND_USAGE.into());
+    }
+    *args = text[end..].trim_start();
+    Ok(word)
+}
+
+async fn observe(session: &AgentSession, mut args: &str) -> Result<String, String> {
+    argument(&mut args)?;
+    let mode = argument(&mut args)?;
+    let work = parse_work_id(argument(&mut args)?)?;
+    let run = crate::subagent::RunId::new(argument(&mut args)?);
+    let view = match mode {
+        "mark" => {
+            let request = serde_json::from_str(args)
+                .map_err(|_| "请提供测试、环境、原错误、来源、截止条件和样本量的 JSON 对象。")?;
+            session.mark_work_recurrence(work, &run, request).await?
+        }
+        "import" => {
+            let samples =
+                serde_json::from_str(args).map_err(|_| "请提供已有 CI 观察记录的 JSON 数组。")?;
+            session.import_work_recurrence(work, &run, samples).await?
+        }
+        "show" if args.is_empty() => session.show_work_recurrence(work, &run).await?,
+        _ => {
+            return Err("用法 /work observe mark|import|show <Work 编号> <Run 编号> [JSON]".into());
+        }
+    };
+    Ok(view.render())
+}
+
+async fn paired(session: &AgentSession, mut args: &str) -> Result<String, String> {
+    argument(&mut args)?;
+    let mode = argument(&mut args)?;
+    let work = parse_work_id(argument(&mut args)?)?;
+    let view = match mode {
+        "freeze" => {
+            let plan = serde_json::from_str(args)
+                .map_err(|_| "请提供包含基线、样例、实现路径和断言的 JSON 对象。")?;
+            session.freeze_work_paired_check(work, plan).await?
+        }
+        "verify" => {
+            let receipts =
+                serde_json::from_str(args).map_err(|_| "请提供基线和候选回执引用的 JSON 对象。")?;
+            session.verify_work_paired_check(work, receipts).await?
+        }
+        "show" if args.is_empty() => session.show_work_paired_check(work).await?,
+        _ => return Err("用法 /work paired freeze|verify|show <Work 编号> [JSON]".into()),
+    };
+    Ok(view.render())
 }

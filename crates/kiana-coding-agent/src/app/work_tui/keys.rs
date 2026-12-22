@@ -75,6 +75,9 @@ impl Ui {
             self.cmd = Some(cmd);
             return Ok(());
         }
+        if let Some(result) = self.brief_answer_key(k) {
+            return result;
+        }
         self.page_key(k).await
     }
 
@@ -525,11 +528,23 @@ impl Ui {
                         "当前为个人 Work 首页。其他会话命令请用 kiana work --classic。".into(),
                     );
                 }
+                let words: Vec<_> = args.split_whitespace().collect();
+                match words.as_slice() {
+                    ["unlock", ticket] => return self.open_named_unlock(ticket),
+                    ["unlock", ..] => return Err("用法 /work unlock <工单编号>".into()),
+                    ["portfolio"] => return self.open_project_brief(None),
+                    ["portfolio", target] => return self.open_project_brief(Some(target)),
+                    ["profile", "answer", selection] => return self.answer_brief(selection),
+                    _ => {}
+                }
                 let text = Box::pin(kiana_session::panel_commands::execute_work(
                     &self.session,
                     args,
                 ))
                 .await?;
+                if op == "agenda" {
+                    self.recheck_reminders();
+                }
                 self.go(Page::Document(format!("Work   /   {op}"), text));
                 self.refresh()?;
             }
@@ -548,6 +563,12 @@ fn desk_work_operation(op: &str) -> bool {
         op,
         "team"
             | "agenda"
+            | "unlock"
+            | "watch"
+            | "unwatch"
+            | "watches"
+            | "observe"
+            | "paired"
             | "profile"
             | "personal"
             | "portfolio"

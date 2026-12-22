@@ -38,6 +38,7 @@ pub use sources::{UPSTREAM_REVIEW, source_projects};
 mod planning;
 pub(crate) use planning::planning_context;
 mod projection;
+mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{
     ProjectQuestion, ProjectReply, answer_decision, answer_decision_with_sources, project_reply,
@@ -46,8 +47,13 @@ pub use execution::{
 pub(crate) use projection::{
     DeskTopic, DeskView, OfferBook, desk_attachment, desk_root, desk_scope,
 };
-pub(crate) use projection::{desk_summary, overview};
+pub(crate) use projection::{desk_summary, local_brief, overview};
 pub use projection::{inspect, inspect_filtered};
+pub(crate) use ticket_watch::refresh_ticket_unlocks;
+pub use ticket_watch::{
+    TicketAcceptedVersion, TicketUnlockGroup, TicketUnlockNotice, poll_ticket_unlocks,
+    review_ticket_unlock, ticket_watch_command, watch_ticket,
+};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
@@ -69,6 +75,8 @@ struct Portfolio {
     // Keep only content-bound IDs when the bounded ticket history rotates.
     // Absence is legal only in a pre-v4 file.
     consumed_offers: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ticket_watches: BTreeMap<String, ticket_watch::Watch>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,6 +255,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                 tickets: vec![],
                 activity: BTreeMap::new(),
                 consumed_offers: Some(BTreeSet::new()),
+                ticket_watches: BTreeMap::new(),
             });
         }
         Err(err) => return Err(error(err)),
@@ -288,6 +297,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     if state.profile != owner
         || !matches!(state.version, VERSION | teams::VERSION | activity::VERSION)
         || !activity::valid(&state)
+        || !ticket_watch::valid(&state)
         || state
             .consumed_offers
             .as_ref()
@@ -356,6 +366,7 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;
     site::invalidate(&mut state);
+    ticket_watch::observe(&mut state);
     let data = private_json(&state).map_err(error)?;
     if data.len() as u64 > MAX_BYTES {
         return Err("Personal PM portfolio limit reached.".into());

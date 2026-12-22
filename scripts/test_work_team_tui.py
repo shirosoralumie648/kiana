@@ -236,6 +236,60 @@ class Desk(unittest.TestCase):
 
         return call, key
 
+    def work_document(self, command, marker):
+        return self.key("\x1b[200~/work " + command + "\x1b[201~\r", marker)
+
+    def test_local_reminder_reschedule_restart_and_withdrawal(self):
+        from datetime import datetime, timedelta
+        day = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+        self.work_document("agenda add - collect-pass", "已更新个人安排 #1")
+        self.work_document("agenda", "collect-pass")
+        self.work_document("agenda remind 1 " + day + " 09:00", "已更新个人安排 #1")
+        self.work_document("agenda", "待提醒 " + day + " 09:00")
+        self.work_document("agenda remind 1 off", "已更新个人安排 #1")
+        path, = self.root.rglob("personal-agenda.json")
+        self.assertIsNone(json.loads(path.read_text())["items"][0].get("reminder"))
+        self.work_document("agenda", "collect-pass")
+        self.work_document("agenda remind 1 " + day + " 12:15", "已更新个人安排 #1")
+        self.quit()
+        # Only the isolated profile is touched. Advance its trigger time
+        # without depending on the minute at which this test starts.
+        data = json.loads(path.read_text())
+        reminder = data["items"][0]["reminder"]
+        self.assertEqual(reminder["status"], "pending")
+        reminder["at"] = int(time.time()) - 1
+        path.write_text(json.dumps(data))
+        self.start()
+        self.expect("待办提醒 #1")
+        claimed = path.read_bytes()
+        self.assertEqual(json.loads(claimed)["items"][0]["reminder"]["status"], "claimed")
+        self.quit()
+        self.start()
+        self.work_document("agenda", "已认领提醒")
+        self.assertEqual(path.read_bytes(), claimed)
+        self.work_document("agenda done 1", "已更新个人安排 #1")
+        self.assertIsNone(json.loads(path.read_text())["items"][0].get("reminder"))
+        self.assertFalse(self.requests)
+        self.quit()
+
+    def test_optional_project_brief_prompt_does_not_start_a_turn(self):
+        self.work_document("profile report-prompt on", "简报样式提示 已参加")
+        self.work_document("portfolio", "跨项目工作台")
+        self.setup_site()
+        self.site_cli("dispatch", "gallery", "核对项目", "--accept", "file:README.md exists")
+        for _ in range(2):
+            screen = self.work_document("portfolio gallery", "核对项目")
+            self.assertNotIn("你已经查看过几份项目简报", screen)
+            self.key("\x1b", "跨项目工作台")
+        self.work_document("portfolio gallery", "你已经查看过几份项目简报")
+        self.key("3", "本机汇报风格已保存")
+        self.work_document("portfolio gallery", "验收要求 file:README.md exists")
+        self.work_document("profile", "detailed（已设置）")
+        self.work_document("profile reset", "balanced（未设置）")
+        self.assertEqual(self.tickets()[0]["state"], "queued")
+        self.assertFalse(self.requests)
+        self.quit()
+
     def test_companion_shares_the_report_but_cannot_launch_a_terminal_card(self):
         call, _ = self.open_companion()
         self.key("\x1bOP", "和管家聊聊")

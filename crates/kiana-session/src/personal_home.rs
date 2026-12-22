@@ -17,13 +17,16 @@ use serde::{Deserialize, Serialize};
 mod account;
 pub use account::AccountDesk;
 pub(crate) mod agenda;
-pub use agenda::AgendaEdit;
+pub use agenda::{AgendaEdit, AgendaReminderNotice, AgendaReminderStatus};
 pub(crate) mod memory;
 pub mod portfolio;
 mod preferences;
 pub mod progress;
 pub mod team;
-pub use preferences::{HomePreferences, ReportStyle};
+pub use preferences::{
+    HomePreferences, ReportPreferenceAnswer, ReportPreferencePrompt, ReportStyle,
+    report_brief_completed, resolve_report_preference_prompt,
+};
 pub(crate) use preferences::{MAX_INBOX, apply_shared, change};
 
 fn timestamp() -> u64 {

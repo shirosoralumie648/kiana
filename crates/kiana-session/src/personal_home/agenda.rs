@@ -1,15 +1,20 @@
 //! Private, local errands belong to the user. They never create a project,
-//! grant a tool, send a reminder, or assert an external action happened.
+//! grant a tool or assert an external action happened. Reminders stay local.
 use super::*;
-use chrono::{Local, NaiveDate};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+
+mod reminders;
+use reminders::Reminder;
+pub(crate) use reminders::poll_reminders;
+pub use reminders::{AgendaReminderNotice, AgendaReminderStatus};
 
 const FILE: &str = "personal-agenda.json";
 const BYTES: u64 = 256 * 1024;
 const LIMIT: usize = 128;
 const MAX_SHOWN: usize = 8;
-const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号>]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
+const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号> | remind <编号> YYYY-MM-DD HH:MM | remind <编号> off]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +32,8 @@ struct Item {
     due: Option<String>,
     text: String,
     done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminder: Option<Reminder>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +55,13 @@ pub enum AgendaEdit {
         id: u32,
     },
     Remove {
+        id: u32,
+    },
+    SetReminder {
+        id: u32,
+        local_time: String,
+    },
+    ClearReminder {
         id: u32,
     },
 }
@@ -94,7 +108,7 @@ impl Agenda {
             Err(_) => return Err("无法读取个人安排。".into()),
         };
         let mut ids = BTreeSet::new();
-        if data.schema_version != 1
+        if !matches!(data.schema_version, 1 | 2)
             || data.profile != owner.profile_id
             || data.items.len() > LIMIT
             || data.items.iter().any(|i| {
@@ -103,6 +117,9 @@ impl Agenda {
                     || !ids.insert(i.id)
                     || !valid_text(&i.text)
                     || i.due.as_deref().is_some_and(|d| !absolute(d))
+                    || i.reminder.as_ref().is_some_and(|r| {
+                        data.schema_version != 2 || i.done || !r.valid(i.id, data.version)
+                    })
             })
         {
             return Err("个人安排与当前档案不符或数据有误。".into());
@@ -120,11 +137,19 @@ impl Agenda {
             .ok_or_else(|| "未找到这项安排。".into())
     }
 
-    fn apply(&mut self, action: AgendaEdit, today: NaiveDate) -> Result<u32, String> {
-        let next = self
-            .version
+    fn next_version(&self) -> Result<u32, String> {
+        self.version
             .checked_add(1)
-            .ok_or("个人安排版本已达上限。")?;
+            .ok_or_else(|| "个人安排版本已达上限。".into())
+    }
+
+    fn apply<Tz: TimeZone>(
+        &mut self,
+        action: AgendaEdit,
+        now: DateTime<Tz>,
+    ) -> Result<u32, String> {
+        let today = now.date_naive();
+        let next = self.next_version()?;
         let id = match action {
             AgendaEdit::Add { due, text } => {
                 if self.items.len() >= LIMIT {
@@ -135,12 +160,17 @@ impl Agenda {
                     due: date(due, today)?,
                     text: text.trim().to_owned(),
                     done: false,
+                    reminder: None,
                 });
                 next
             }
             AgendaEdit::Change { id, due, text } => {
                 let row = self.item_mut(id)?;
-                row.due = date(due, today)?;
+                let due = date(due, today)?;
+                if row.due != due {
+                    row.reminder = None;
+                }
+                row.due = due;
                 row.text = text.trim().to_owned();
                 id
             }
@@ -151,6 +181,20 @@ impl Agenda {
                     return Err("状态已更改，请重新核对。".into());
                 }
                 row.done = done;
+                row.reminder = None;
+                id
+            }
+            AgendaEdit::SetReminder { id, local_time } => {
+                let row = self.item_mut(id)?;
+                if row.done {
+                    return Err("只能为待办事项设置提醒。".into());
+                }
+                row.reminder = Some(Reminder::new(next, local_time, &now)?);
+                self.schema_version = 2;
+                id
+            }
+            AgendaEdit::ClearReminder { id } => {
+                self.item_mut(id)?.reminder = None;
                 id
             }
             AgendaEdit::Remove { id } => {
@@ -186,20 +230,40 @@ pub(crate) fn edit(
     action: AgendaEdit,
     seen: Option<(&str, u32)>,
 ) -> Result<u32, String> {
-    let dir = directory(root);
-    let _lock = FileLock::acquire_with_timeout(dir.join("agenda.lock"), Duration::from_secs(5))
-        .map_err(|_| "暂时无法更新个人安排。")?;
+    edit_at(root, action, seen, Local::now)
+}
+
+fn write_lock(root: &Path) -> Result<FileLock, String> {
+    FileLock::acquire_with_timeout(directory(root).join("agenda.lock"), Duration::from_secs(5))
+        .map_err(|_| "暂时无法更新个人安排。".into())
+}
+
+fn save(root: &Path, data: &Agenda) -> Result<(), String> {
+    let bytes = private_json(data).map_err(|_| "无法保存个人安排。")?;
+    if bytes.len() as u64 > BYTES {
+        return Err("个人安排文件已满。".into());
+    }
+    write_atomic(
+        &directory(root).join(FILE),
+        &bytes,
+        AtomicWriteMode::Private,
+    )
+    .map_err(|_| "无法保存个人安排。".into())
+}
+
+fn edit_at<Tz: TimeZone>(
+    root: &Path,
+    action: AgendaEdit,
+    seen: Option<(&str, u32)>,
+    now: impl FnOnce() -> DateTime<Tz>,
+) -> Result<u32, String> {
+    let _lock = write_lock(root)?;
     let mut data = Agenda::read(root)?;
     if seen.is_some_and(|(owner, version)| owner != data.profile || version != data.version) {
         return Err("个人安排已更新，请重新读取。".into());
     }
-    let id = data.apply(action, Local::now().date_naive())?;
-    let bytes = private_json(&data).map_err(|_| "无法保存个人安排。")?;
-    if bytes.len() as u64 > BYTES {
-        return Err("个人安排文件已满。".into());
-    }
-    write_atomic(&dir.join(FILE), &bytes, AtomicWriteMode::Private)
-        .map_err(|_| "无法保存个人安排。")?;
+    let id = data.apply(action, now())?;
+    save(root, &data)?;
     Ok(id)
 }
 
@@ -219,18 +283,25 @@ pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
         [] => {
             let data = Agenda::read(root)?;
             let mut lines = vec![format!(
-                "个人安排 · 本机日期 {} · 仅保存在本机，不会发送提醒",
+                "个人安排 · 本机日期 {} · 提醒仅在本机工作台运行时显示",
                 Local::now().date_naive()
             )];
             for item in data.items {
+                let reminder = item
+                    .reminder
+                    .as_ref()
+                    .map(Reminder::summary)
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "#{}  {}  {}  {}",
+                    "#{}  {}  {}  {}{}",
                     item.id,
                     if item.done { "已完成" } else { "待办" },
                     item.due.as_deref().unwrap_or("日期未定"),
-                    item.text
+                    item.text,
+                    reminder,
                 ));
             }
+            lines.push("重新打开工作台时，已到期 5 分钟内补提醒，超过 5 分钟记为错过。改期待办、完成、删除或关闭提醒会撤销该提醒，重开待办后须重新设置。".into());
             lines.push(USAGE.into());
             return Ok(lines.join("\n"));
         }
@@ -246,11 +317,24 @@ pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
         ["done", id] => AgendaEdit::Done { id: parse(id)? },
         ["reopen", id] => AgendaEdit::Reopen { id: parse(id)? },
         ["remove", id] => AgendaEdit::Remove { id: parse(id)? },
+        ["remind", id, "off"] => AgendaEdit::ClearReminder { id: parse(id)? },
+        ["remind", id, day, time] => AgendaEdit::SetReminder {
+            id: parse(id)?,
+            local_time: format!("{day} {time}"),
+        },
         _ => return Err(USAGE.into()),
+    };
+    let detail = match &action {
+        AgendaEdit::SetReminder { local_time, .. } => {
+            format!("将在本机时间 {local_time} 提醒，需保持工作台运行。")
+        }
+        AgendaEdit::ClearReminder { .. } => "已关闭提醒。".to_owned(),
+        AgendaEdit::Done { .. } => "已完成并取消提醒。".to_owned(),
+        _ => String::new(),
     };
     let id = edit(root, action, None)?;
     Ok(format!(
-        "已更新个人安排 #{id}。用 :work agenda 查看，未发送提醒。"
+        "已更新个人安排 #{id}。{detail}用 :work agenda 查看。"
     ))
 }
 
@@ -307,7 +391,11 @@ pub(crate) fn attachment(root: &Path, query: &str) -> String {
                 .as_ref()
                 .is_none_or(|day| row.due.as_ref() == Some(day))
     });
-    let items = all.by_ref().take(MAX_SHOWN).collect::<Vec<_>>();
+    let items = all
+        .by_ref()
+        .take(MAX_SHOWN)
+        .map(|item| json!({"id":item.id,"due":item.due,"text":item.text,"done":item.done}))
+        .collect::<Vec<_>>();
     let value =
         json!({"today":today.to_string(),"date":filter,"pending":items,"omitted":all.count()});
     let safe = kiana_json::stringify_native(&value)

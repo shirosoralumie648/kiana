@@ -19,7 +19,11 @@ impl Ui {
     pub(super) fn draw_screen(&mut self, screen: &mut Screen) {
         let (cols, rows) = screen.size();
         let old = std::mem::replace(&mut self.hits, Hits::new(0, 0));
-        if screen.show(self.render(cols, rows, screen.mouse_enabled()))
+        let changed = screen.show(self.render(cols, rows, screen.mouse_enabled()));
+        if changed {
+            self.after_brief_paint(cols, rows);
+        }
+        if changed
             && (old != self.hits
                 || self.pending.is_none()
                 || self.page != Page::Home
@@ -359,6 +363,19 @@ impl Ui {
                     choices.len()
                 ),
             ));
+        }
+        if let Some(text) = self.reminders.banner()
+            && rows > 8
+            && !modal
+        {
+            before.push(t.ink(Peach, &clip(text, w)));
+        }
+        if rows >= 12 && !modal && self.form.is_none() && self.page == Page::Home {
+            self.unlocks.lines(t, w, &mut before, &mut composer_hits);
+        }
+        if rows >= 15 && w >= 35 && !modal && self.form.is_none() && self.cmd.is_none() {
+            self.brief_prompt
+                .lines(t, w, &mut before, &mut composer_hits);
         }
         let start = before.len();
         if !choices.is_empty() || self.search.is_some() {
