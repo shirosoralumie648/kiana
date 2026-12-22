@@ -204,6 +204,7 @@ impl super::Core {
         for entry in entries {
             if entry.mtype != MemoryType::Reference
                 || !entry.is_active_at(now)
+                || entry.requires_reverification
                 || entry.source_key.as_deref() != Some(entry.name.as_str())
                 || !entry
                     .name

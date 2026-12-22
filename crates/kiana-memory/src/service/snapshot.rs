@@ -99,6 +99,12 @@ impl MemorySession {
         self.snapshot.prompt_index()
     }
 
+    /// Recheck the frozen view for deletions, suspensions and corrections.
+    /// New topics still enter this view only on an explicit refresh.
+    pub fn visible_prompt_index(&self) -> MemoryResult<Option<String>> {
+        self.service.store().visible_index(&self.snapshot)
+    }
+
     /// 服务引用（只读）。
     pub fn service(&self) -> &MemoryService {
         &self.service

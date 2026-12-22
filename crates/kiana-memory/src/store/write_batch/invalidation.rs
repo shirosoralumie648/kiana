@@ -10,7 +10,7 @@ pub(super) fn mark_changed_sources_for_review(
     batch: &mut BatchChanges,
     store: &MemoryStore,
     now_ms: u64,
-) {
+) -> bool {
     let mut frontier = Vec::new();
     for (id, original) in &batch.original_bodies {
         if batch
@@ -21,6 +21,7 @@ pub(super) fn mark_changed_sources_for_review(
             frontier.push(id.clone());
         }
     }
+    let changed = !frontier.is_empty();
     let mut visited = HashSet::new();
     while let Some(source) = frontier.pop() {
         if !visited.insert(source.clone()) {
@@ -46,4 +47,5 @@ pub(super) fn mark_changed_sources_for_review(
             frontier.push(id);
         }
     }
+    changed
 }

@@ -1,5 +1,7 @@
 //! 持久记忆管理及 TUI、CLI 共用的文本输出。
 mod display;
+mod recall_state;
+pub use recall_state::{RecallAction, RecallState};
 pub mod literal_search;
 mod topics;
 
@@ -79,6 +81,7 @@ pub struct MemoryEntrySummary {
     pub description: String,
     pub mtype: String,
     pub path: PathBuf,
+    pub recall: RecallState,
     /// 正文的 UTF-8 字节数。
     pub bytes: usize,
 }
@@ -101,6 +104,7 @@ pub struct MemoryEntryView {
     pub revision: u64,
     pub body: String,
     pub path: PathBuf,
+    pub recall: RecallState,
     /// 正文的 UTF-8 字节数。
     pub bytes: usize,
 }
@@ -366,6 +370,7 @@ impl MemoryAdmin {
         let path = store.paths().entry_path(id);
         let entry = parse_topic(&path, id, &read_topic(&path, scope, id)?)?;
         Ok(MemoryEntryView {
+            recall: RecallState::for_entry(&entry),
             id: entry.id,
             name: entry.name,
             description: entry.description,
@@ -513,6 +518,7 @@ impl MemoryAdmin {
                 let entries = read_topics(paths)?
                     .into_iter()
                     .map(|(path, entry)| MemoryEntrySummary {
+                        recall: RecallState::for_entry(&entry),
                         id: entry.id,
                         name: entry.name,
                         description: entry.description,

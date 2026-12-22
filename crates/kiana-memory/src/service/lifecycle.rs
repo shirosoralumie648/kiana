@@ -10,6 +10,40 @@ use super::{
 };
 
 impl MemoryService {
+    /// Change recall visibility for one explicitly identified entry. A caller holding
+    /// a prior selection can pass its revision to reject edits made since inspection.
+    /// None releases the hold, Some(0) waits for explicit release.
+    pub fn set_recall_hold(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        until_ms: Option<u64>,
+        now_ms: u64,
+    ) -> MemoryResult<WriteReport> {
+        self.ensure_writes()?;
+        if until_ms.is_some_and(|end| end != 0 && end <= now_ms) {
+            return Err(MemoryError::InvalidArgument(
+                "Recall hold must end in the future".into(),
+            ));
+        }
+        let entry = self.store.read_entry(id)?;
+        if entry.revision != expected_revision {
+            return Err(MemoryError::PinnedEntryChanged {
+                entry: id.to_owned(),
+            });
+        }
+        let batch = WriteBatch::new().replace_if_unchanged(
+            id,
+            content_digest(&entry.to_file_bytes()),
+            entry.to_draft(),
+        );
+        self.apply_with_metadata(
+            batch,
+            WriteSource::User,
+            &BTreeMap::from([(0, EntryMetadataChange::RecallHold(until_ms))]),
+        )
+    }
+
     /// Confirm an entry again, checking its live citations before committing a new revision.
     /// A changed fact can be corrected via `remember` with a replacement and fresh references.
     pub fn revalidate(&self, id: &str, now_ms: u64) -> MemoryResult<WriteReport> {

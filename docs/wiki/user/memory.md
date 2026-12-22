@@ -85,10 +85,19 @@
 | `/memory list` | 按作用域列出条目，显示 id、类型和名称 |
 | `/memory show <id>` | 显示条目的元数据和完整正文 |
 | `/memory edit <id>` | 提示在单独终端使用 `kiana memory edit` 打开外部编辑器 |
+| `/memory withhold <id> --scope user --days 14` | 暂停召回指定个人条目 14 天，省略天数则保持停用直至手动恢复 |
+| `/memory resume <id> --scope user` | 解除这条记忆的停用，保留原有效期和复核条件 |
+| `/memory revalidate <id> --scope project` | 核对内容与当前来源后，确认这条记忆仍然成立 |
 | `/memory rebuild` | 从 topics 重建索引，可用 `--force` 处理未知索引版本 |
 | `/memory audit` | 显示所选作用域最近 20 条写入审计 |
 
 `list`、`show`、`edit`、`rebuild` 和 `audit` 接受 `--scope user` 或 `--scope project`。`list` 默认列出两个范围，`show` 未指定范围时先找项目，再找个人。
+
+### 临时停用与复核
+
+上述三个命令都要求指定条目 ID 和单个范围（`user` 或 `project`），也可将 `/memory` 换成 `kiana memory` 在命令行执行。先用 `/memory list` 核对 ID。停用后，正文和来源留在原处，仍能通过 `/memory show` 查看。新一轮召回会排除该条目的标题、简介和正文。没有逐条出处的旧总览在停用期间也会暂时隐藏。已经进入会话的历史文字不会被清除。停用不自动处理同义记录或派生项，需要时可分别指定。
+
+更正来源正文后，记录了 `derived_from` 的直接和间接依赖项标为待复核。旧总览失效。先检查并编辑过时内容，再对已核实的条目执行 `revalidate`。确认一条不会替其他条目确认。没有来源编号的独立文字无法自动追踪。
 
 ### 检查其他记忆
 

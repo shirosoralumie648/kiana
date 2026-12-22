@@ -39,6 +39,13 @@ impl Core {
 
     pub(super) fn update_dynamic_prompt_sections(&self, sections: &mut IndexMap<String, String>) {
         self.update_output_language_section(sections);
+        if let Some(memory) = &self.memory {
+            if let Some(index) = memory.system_prompt_index() {
+                sections.insert("memory".into(), index);
+            } else {
+                sections.shift_remove("memory");
+            }
+        }
         if self
             .settings_manager
             .get_git_settings()

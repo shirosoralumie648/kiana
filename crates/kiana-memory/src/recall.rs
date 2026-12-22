@@ -114,6 +114,8 @@ pub enum DropReason {
     Corrupt(String),
     /// 条目未生效、已失效或已被替代。
     Inactive,
+    /// User hold, distinct from an inactive validity interval or one-turn dismissal.
+    Withheld,
     /// 超出 token 预算。
     TokenBudget,
     /// 本会话已经注入过。
@@ -133,6 +135,7 @@ impl DropReason {
             Self::MtimeChanged => "mtime_changed",
             Self::Corrupt(_) => "corrupt",
             Self::Inactive => "inactive",
+            Self::Withheld => "withheld",
             Self::TokenBudget => "token_budget",
             Self::AlreadySurfaced => "already_surfaced",
             Self::Dismissed => "dismissed",
@@ -497,6 +500,9 @@ fn read_fresh_entry(entry: &ManifestEntry, now_ms: u64) -> Result<MemoryEntry, D
     let memory = MemoryEntry::from_topic_bytes(&bytes, &entry.id).map_err(DropReason::Corrupt)?;
     if memory.revision != entry.revision {
         return Err(DropReason::MtimeChanged);
+    }
+    if memory.is_withheld_at(now_ms) {
+        return Err(DropReason::Withheld);
     }
     if !memory.is_active_at(now_ms) {
         return Err(DropReason::Inactive);

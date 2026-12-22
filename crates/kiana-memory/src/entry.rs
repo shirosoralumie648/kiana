@@ -247,6 +247,9 @@ pub struct MemoryEntry {
     pub last_verified_at_ms: Option<u64>,
     /// A derived fact whose recorded source changed stays out of ordinary recall until reviewed.
     pub requires_reverification: bool,
+    /// User-controlled recall suspension. Zero means manual release only.
+    /// This is independent of verification age, validity dates and forget tombstones.
+    pub withheld_until_ms: Option<u64>,
     /// Stable start of the grace period for an entry that has never been verified.
     pub ttl_started_at_ms: Option<u64>,
     /// Repository identity for the precise code references below.
@@ -276,6 +279,7 @@ impl MemoryEntry {
             state_anchors: None,
             last_verified_at_ms: None,
             requires_reverification: false,
+            withheld_until_ms: None,
             ttl_started_at_ms: None,
             repo_fingerprint: None,
             references: Vec::new(),
@@ -432,6 +436,7 @@ pub struct MemoryHeader {
     /// 抽取幂等键。
     pub source_key: Option<String>,
     pub(crate) ttl_started_at_ms: Option<u64>,
+    pub(crate) withheld_until_ms: Option<u64>,
     pub(crate) last_verified_at_ms: Option<u64>,
 }
 
@@ -477,6 +482,7 @@ impl MemoryHeader {
             derived_from,
             source_key,
             ttl_started_at_ms: metadata::timestamp(&fields, "ttl_started_at_ms")?,
+            withheld_until_ms: metadata::timestamp(&fields, "withheld_until_ms")?,
             last_verified_at_ms: metadata::timestamp(&fields, "last_verified_at_ms")?,
         })
     }

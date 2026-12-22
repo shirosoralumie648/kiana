@@ -64,6 +64,11 @@ async fn source_correction_marks_the_derived_closure_without_deleting_independen
         )
         .unwrap();
 
+    std::fs::write(
+        &fixture.service.store().paths().summary_path,
+        "PostgreSQL 14",
+    )
+    .unwrap();
     fixture
         .service
         .apply(
@@ -76,6 +81,7 @@ async fn source_correction_marks_the_derived_closure_without_deleting_independen
         .unwrap();
 
     let store = fixture.service.store();
+    assert!(store.read_summary().unwrap().is_none());
     let overview = store.read_entry(&b).unwrap();
     let handoff = store.read_entry(&c).unwrap();
     let backup = store.read_entry(&d).unwrap();
@@ -540,4 +546,79 @@ fn every_operation_gets_one_audit_record() {
     assert!(audit.iter().all(|record| record.outcome == "applied"));
     assert!(audit.iter().all(|record| record.source == "tool"));
     assert_eq!(audit[0].revision, Some(1));
+}
+
+#[test]
+fn denied_hold_or_release_cannot_change_the_source_or_its_derived_facts() {
+    let fixture = fixture();
+    let owner = &fixture.service;
+    let source = slugify("job search");
+    let copy = slugify("related note");
+    owner
+        .apply(
+            WriteBatch::new()
+                .add(user("job search", "private", "save this text"))
+                .add(derived(
+                    "related note",
+                    "leave intact",
+                    std::slice::from_ref(&source),
+                )),
+            WriteSource::User,
+        )
+        .unwrap();
+    let store = owner.store();
+    let blocked = MemoryService::new(store.clone(), Arc::new(DenyAllGate::new("unapproved")));
+    let before = store.read_entry(&source).unwrap();
+    let other = store.read_entry(&copy).unwrap();
+    assert!(matches!(
+        blocked.set_recall_hold(&source, before.revision, Some(0), 10),
+        Err(MemoryError::PermissionDenied { .. })
+    ));
+    assert_eq!(store.read_entry(&source).unwrap(), before);
+    owner
+        .set_recall_hold(&source, before.revision, Some(0), 10)
+        .unwrap();
+    let held = store.read_entry(&source).unwrap();
+    assert!(matches!(
+        blocked.set_recall_hold(&source, held.revision, None, 20),
+        Err(MemoryError::PermissionDenied { .. })
+    ));
+    assert_eq!(store.read_entry(&source).unwrap(), held);
+    assert_eq!(store.read_entry(&copy).unwrap(), other);
+    assert_eq!(held.body, before.body);
+    assert!(held.is_withheld_at(30));
+}
+
+#[test]
+fn another_client_can_revoke_a_cached_prompt_row_without_refreshing_other_rows() {
+    let fixture = fixture();
+    let writer = &fixture.service;
+    writer
+        .apply(
+            WriteBatch::new()
+                .add(user("job search", "private", "private body"))
+                .add(user("travel", "public", "public body")),
+            WriteSource::User,
+        )
+        .unwrap();
+    let frozen = MemorySession::load(writer.clone()).unwrap();
+    let initial = frozen.visible_prompt_index().unwrap().unwrap();
+    assert!(initial.contains("private"));
+    writer
+        .apply(
+            WriteBatch::new().add(user("later", "unseen", "no automatic refresh")),
+            WriteSource::User,
+        )
+        .unwrap();
+    assert_eq!(frozen.visible_prompt_index().unwrap().unwrap(), initial);
+    let id = slugify("job search");
+    let revision = writer.store().read_entry(&id).unwrap().revision;
+    writer.set_recall_hold(&id, revision, Some(0), 100).unwrap();
+    let view = frozen.visible_prompt_index().unwrap().unwrap();
+    assert!(view.contains("public"));
+    assert!(!view.contains("private") && !view.contains("unseen"));
+    writer
+        .set_recall_hold(&id, revision + 1, None, 200)
+        .unwrap();
+    assert_eq!(frozen.visible_prompt_index().unwrap().unwrap(), initial);
 }

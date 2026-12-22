@@ -688,12 +688,7 @@ impl ScopeMemory {
     }
 
     fn prompt_section(&self) -> Option<String> {
-        let prompt = lock(&self.prompt);
-        let snapshot = prompt.snapshot();
-        if snapshot.entries.is_empty() {
-            return None;
-        }
-        Some(snapshot.prompt_index().to_string())
+        lock(&self.prompt).visible_prompt_index().ok().flatten()
     }
 
     fn after_compaction(&self) -> MemoryResult<SnapshotChange> {
@@ -1492,7 +1487,9 @@ impl MemoryToolExecute {
             "list" => {
                 let entries = self.memory.list_entries(scope)?;
                 let mut lines = Vec::with_capacity(entries.len());
-                for entry in entries {
+                for entry in entries.into_iter().filter(|entry| {
+                    !entry.is_withheld_at(now_millis()) && !entry.requires_reverification
+                }) {
                     lines.push(format!(
                         "- [{}]({}) — {} ({})",
                         entry.name,

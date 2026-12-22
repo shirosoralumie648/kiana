@@ -17,6 +17,10 @@ pub const MEMORY_TTL_MS: u64 = 28 * 24 * 60 * 60 * 1_000;
 pub enum MemoryStatus {
     Fresh,
     Inactive,
+    /// Explicit reversible suspension by the user.
+    Withheld,
+    /// A recorded source changed after this summary was created.
+    NeedsReview,
     Expired,
     AnchorDrift,
 }
@@ -36,6 +40,7 @@ pub(crate) enum EntryMetadataChange {
     Write(MemoryWriteMetadata),
     Restore(Box<MemoryEntry>),
     Refresh { now_ms: u64 },
+    RecallHold(Option<u64>),
 }
 
 /// How likely the fact is to depend on changing external state.
@@ -77,6 +82,7 @@ pub(super) fn is_metadata_field(key: &str) -> bool {
             | "last_verified_at_ms"
             | "ttl_started_at_ms"
             | "requires_reverification"
+            | "withheld_until_ms"
             | "repo_fingerprint"
             | "references"
     )
@@ -94,6 +100,7 @@ impl MemoryEntry {
         self.last_verified_at_ms = timestamp(fields, "last_verified_at_ms")?;
         self.ttl_started_at_ms = timestamp(fields, "ttl_started_at_ms")?;
         self.requires_reverification = boolean(fields, "requires_reverification")?;
+        self.withheld_until_ms = timestamp(fields, "withheld_until_ms")?;
         self.superseded_by = fields.get("superseded_by").cloned();
         self.volatility = match fields.get("volatility").map(String::as_str) {
             None | Some("static") => MemoryVolatility::Static,
@@ -124,6 +131,7 @@ impl MemoryEntry {
             ("updated_at_ms", self.updated_at_ms),
             ("valid_from_ms", self.valid_from_ms),
             ("valid_until_ms", self.valid_until_ms),
+            ("withheld_until_ms", self.withheld_until_ms),
             ("last_verified_at_ms", self.last_verified_at_ms),
             ("ttl_started_at_ms", self.ttl_started_at_ms),
         ] {
@@ -197,9 +205,16 @@ impl MemoryEntry {
         Ok(())
     }
 
+    /// Holds do not erase data, advance the evidence clock or renew an expired entry.
+    pub fn is_withheld_at(&self, now_ms: u64) -> bool {
+        self.withheld_until_ms
+            .is_some_and(|end| end == 0 || now_ms < end)
+    }
+
     /// Whether this entry applies at the given Unix time in milliseconds.
     pub fn is_active_at(&self, now_ms: u64) -> bool {
-        self.superseded_by.is_none()
+        !self.is_withheld_at(now_ms)
+            && self.superseded_by.is_none()
             && self.valid_from_ms.is_none_or(|start| start <= now_ms)
             && self.valid_until_ms.is_none_or(|end| now_ms < end)
     }
@@ -229,6 +244,7 @@ impl MemoryEntry {
         next.state_anchors.clone_from(&self.state_anchors);
         next.last_verified_at_ms = self.last_verified_at_ms;
         next.requires_reverification = self.requires_reverification;
+        next.withheld_until_ms = self.withheld_until_ms;
         next.ttl_started_at_ms = self.ttl_started_at_ms;
         next.repo_fingerprint.clone_from(&self.repo_fingerprint);
         next.references.clone_from(&self.references);

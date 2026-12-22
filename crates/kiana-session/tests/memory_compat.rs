@@ -166,6 +166,7 @@ fn v1_fixture_lists_unchanged() {
     assert_eq!(
         scope.entries,
         [MemoryEntrySummary {
+            recall: Default::default(),
             id: "deploy-rule".into(),
             name: "deploy-rule".into(),
             description: "never deploy on Fridays".into(),

@@ -117,6 +117,7 @@ impl MemoryAdmin {
             return Err(MemoryAdminError::PinnedEntryChanged);
         }
         Ok(MemoryEntryView {
+            recall: super::RecallState::for_entry(&entry),
             id: entry.id,
             name: entry.name,
             description: entry.description,

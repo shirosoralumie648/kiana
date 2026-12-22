@@ -7,8 +7,8 @@ use kiana_selectors::external_editor::{
 };
 use kiana_session::memory_admin::{
     MemoryAdmin, MemoryAdminError, MemoryAuditView, MemoryEntryView, MemoryRebuildView,
-    MemoryScope, MemoryScopeList, MemoryStatus, format_audit, format_list, format_rebuild,
-    format_show, format_status,
+    MemoryScope, MemoryScopeList, MemoryStatus, RecallAction, RecallState, format_audit,
+    format_list, format_rebuild, format_show, format_status,
 };
 use kiana_session::memory_config::resolve_memory_settings_for_session_with_override;
 use serde_json::{Value, json};
@@ -24,6 +24,9 @@ Usage: kiana memory [command]
   list [--scope user|project|all] [--json]
   show <id> [--scope user|project|all] [--json]
   edit <id> [--scope user|project]
+  withhold <id> --scope user|project [--days N] [--json]
+  resume <id> --scope user|project [--json]
+  revalidate <id> --scope user|project [--json]
   rebuild [--scope user|project|all] [--force] [--json]
   audit [--scope user|project|all] [--limit N] [--json]";
 const DEFAULT_AUDIT_LIMIT: usize = 20;
@@ -35,6 +38,7 @@ enum Command<'a> {
     List(Option<MemoryScope>),
     Show(Option<MemoryScope>, &'a str),
     Edit(MemoryScope, &'a str),
+    Recall(MemoryScope, &'a str, RecallAction),
     Rebuild(Option<MemoryScope>, bool),
     Audit(Option<MemoryScope>, usize),
 }
@@ -48,7 +52,15 @@ impl<'a> Command<'a> {
         }
         if !matches!(
             name,
-            "status" | "list" | "show" | "edit" | "rebuild" | "audit"
+            "status"
+                | "list"
+                | "show"
+                | "edit"
+                | "rebuild"
+                | "audit"
+                | "withhold"
+                | "resume"
+                | "revalidate"
         ) {
             return None;
         }
@@ -61,7 +73,8 @@ impl<'a> Command<'a> {
             return Some((Self::Help, false));
         }
 
-        let id = if matches!(name, "show" | "edit") {
+        let change = matches!(name, "withhold" | "resume" | "revalidate");
+        let id = if change || matches!(name, "show" | "edit") {
             Some(args.next().filter(|id| !id.starts_with('-'))?)
         } else {
             None
@@ -70,15 +83,19 @@ impl<'a> Command<'a> {
         let mut json = false;
         let mut force = false;
         let mut limit = None;
+        let mut days = None;
         while let Some(arg) = args.next() {
             match arg {
                 "--scope" if scope.is_none() && name != "status" => {
                     scope = Some(match args.next()? {
                         "project" => Some(MemoryScope::Project),
                         "user" => Some(MemoryScope::User),
-                        "all" if name != "edit" => None,
+                        "all" if !change && name != "edit" => None,
                         _ => return None,
                     });
+                }
+                "--days" if days.is_none() && name == "withhold" => {
+                    days = Some(args.next()?.parse::<u32>().ok().filter(|n| *n > 0)?);
                 }
                 "--json" if !json && name != "edit" => json = true,
                 "--force" if !force && name == "rebuild" => force = true,
@@ -94,6 +111,9 @@ impl<'a> Command<'a> {
             "list" => Self::List(scope.flatten()),
             "show" => Self::Show(entry_scope, id?),
             "edit" => Self::Edit(entry_scope?, id?),
+            "withhold" => Self::Recall(scope??, id?, RecallAction::Withhold { days }),
+            "resume" => Self::Recall(scope??, id?, RecallAction::Resume),
+            "revalidate" => Self::Recall(scope??, id?, RecallAction::Revalidate),
             "rebuild" => Self::Rebuild(scope.flatten(), force),
             "audit" => Self::Audit(scope.flatten(), limit.unwrap_or(DEFAULT_AUDIT_LIMIT)),
             _ => return None,
@@ -179,19 +199,28 @@ pub(crate) async fn terminal(
             "{USAGE}\n终端界面使用 /memory check 检查其他记忆，选好范围再输入文字。"
         ));
     }
+    if matches!(command, Command::Recall(..))
+        && session.permission_mode() == Some(kiana_policy::PermissionMode::ReadOnly)
+    {
+        return Err("只读模式不能更改记忆的召回状态。".into());
+    }
     if matches!(command, Command::Rebuild(..))
         && session.permission_mode() == Some(kiana_policy::PermissionMode::ReadOnly)
     {
         return Err("只读模式不能重建记忆。".into());
     }
-    execute(
+    let output = execute(
         command,
         json,
         &session.memory_admin(),
         &session.settings_manager(),
     )
     .await
-    .map_err(|e| format_error(command, &e))
+    .map_err(|e| format_error(command, &e))?;
+    if matches!(command, Command::Recall(..)) {
+        session.refresh_memory();
+    }
+    Ok(output)
 }
 
 async fn execute(
@@ -219,6 +248,27 @@ async fn execute(
                 kiana_json::stringify(&show_json(scope, &entry))
             } else {
                 format_show(&entry)
+            }
+        }
+        Command::Recall(scope, id, action) => {
+            let entry = admin.change_recall(scope, id, action)?;
+            if json {
+                let mut value = json!({"scope":scope.as_str(),"id":id,"revision":entry.revision});
+                add_recall_state(&mut value, entry.recall);
+                kiana_json::stringify(&value)
+            } else {
+                let message = match action {
+                    RecallAction::Withhold { .. } => format!(
+                        "{}。可用 /memory resume {id} --scope {} 恢复。",
+                        entry.recall.label(),
+                        scope.as_str()
+                    ),
+                    RecallAction::Resume => "已解除停用。原有有效期和复核条件仍适用。".to_owned(),
+                    RecallAction::Revalidate => {
+                        "已复核此条记忆，其他依赖项仍需分别复核。".to_owned()
+                    }
+                };
+                format!("{} / {id}  {message}", scope.as_str())
             }
         }
         Command::Edit(scope, id) => edit_entry(admin, settings, scope, id).await?,
@@ -396,6 +446,16 @@ fn status_json(status: &MemoryStatus) -> Value {
     })
 }
 
+fn add_recall_state(value: &mut Value, state: RecallState) {
+    if let Some(until) = state.withheld_until_ms {
+        value["withheld"] = json!(true);
+        value["withheldUntilMs"] = json!((until != 0).then_some(until));
+    }
+    if state.needs_review {
+        value["requiresReverification"] = json!(true);
+    }
+}
+
 fn list_json(scopes: &[MemoryScopeList]) -> Value {
     let scopes: Vec<_> = scopes
         .iter()
@@ -404,14 +464,16 @@ fn list_json(scopes: &[MemoryScopeList]) -> Value {
                 .entries
                 .iter()
                 .map(|entry| {
-                    json!({
+                    let mut item = json!({
                         "id": entry.id,
                         "name": entry.name,
                         "description": entry.description,
                         "type": entry.mtype,
                         "path": entry.path.to_string_lossy(),
                         "bytes": entry.bytes,
-                    })
+                    });
+                    add_recall_state(&mut item, entry.recall);
+                    item
                 })
                 .collect();
             json!({
@@ -427,7 +489,7 @@ fn list_json(scopes: &[MemoryScopeList]) -> Value {
 }
 
 fn show_json(scope: MemoryScope, entry: &MemoryEntryView) -> Value {
-    json!({
+    let mut item = json!({
         "scope": scope.as_str(),
         "path": entry.path.to_string_lossy(),
         "bytes": entry.bytes,
@@ -439,7 +501,9 @@ fn show_json(scope: MemoryScope, entry: &MemoryEntryView) -> Value {
             "revision": entry.revision,
             "body": entry.body,
         },
-    })
+    });
+    add_recall_state(&mut item["entry"], entry.recall);
+    item
 }
 
 fn audit_json(view: &MemoryAuditView) -> Value {

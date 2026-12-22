@@ -85,10 +85,14 @@ pub fn format_list(scopes: &[MemoryScopeList]) -> String {
             Some(revision) => {
                 lines.push(format!("{label} memory (revision {revision}):"));
                 lines.extend(scope.entries.iter().map(|entry| {
-                    format!(
+                    let mut line = format!(
                         "  {}  {}  {}  ({} chars)",
                         entry.id, entry.mtype, entry.name, entry.bytes
-                    )
+                    );
+                    if entry.recall != RecallState::default() {
+                        let _ = write!(line, "  [{}]", entry.recall.label());
+                    }
+                    line
                 }));
             }
         }
@@ -98,8 +102,13 @@ pub fn format_list(scopes: &[MemoryScopeList]) -> String {
 
 /// 格式化条目详情，保留正文原文。
 pub fn format_show(entry: &MemoryEntryView) -> String {
+    let state = if entry.recall == RecallState::default() {
+        String::new()
+    } else {
+        format!("\nrecall: {}", entry.recall.label())
+    };
     format!(
-        "id: {}\nname: {}\ndescription: {}\ntype: {}\nrevision: {}\npath: {}\n\n---\n\n{}",
+        "id: {}\nname: {}\ndescription: {}\ntype: {}\nrevision: {}\npath: {}{state}\n\n---\n\n{}",
         entry.id,
         entry.name,
         entry.description,

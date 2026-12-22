@@ -36,6 +36,35 @@ impl MemoryStore {
         })
     }
 
+    /// Revocations also apply to a session opened before a write by another client.
+    /// The unchanged case requires one bounded index read, without a topic scan.
+    pub(crate) fn visible_index(
+        &self,
+        cached: &crate::service::MemorySnapshot,
+    ) -> MemoryResult<Option<String>> {
+        if cached.entries.is_empty() {
+            return Ok(None);
+        }
+        self.with_read_lock(|_| {
+            let Some(index) = self.read_index_optional(false)? else {
+                return Ok(None);
+            };
+            if index.revision == cached.revision {
+                return Ok(Some(cached.index.clone()));
+            }
+            let visible = self.snapshot_at(now_millis(), true, false)?.entries;
+            let mut retained = cached.entries.clone();
+            retained.retain(|row| visible.contains(row));
+            Ok(if retained.is_empty() {
+                None
+            } else if retained.len() == cached.entries.len() {
+                Some(cached.index.clone())
+            } else {
+                Some(render_index(&retained, cached.revision, &self.config.limits).content)
+            })
+        })
+    }
+
     fn snapshot_at(
         &self,
         now_ms: u64,
@@ -56,9 +85,11 @@ impl MemoryStore {
         entries.retain(|item| {
             match self.read_entry_with_backup(&item.id, back_up_corrupt) {
                 Ok(entry) => {
-                    self.indexable_at(&entry, now_ms)
+                    !entry.is_withheld_at(now_ms)
+                        && self.indexable_at(&entry, now_ms)
                         && (!for_prompt
                             || (entry.is_active_at(now_ms)
+                                && !entry.requires_reverification
                                 && entry.references.is_empty()
                                 && entry.state_anchors.is_none()
                                 && entry.volatility == MemoryVolatility::Static))
@@ -233,6 +264,9 @@ impl MemoryStore {
             .unwrap_or_else(|| self.entry_mtime_ms(&entry.id));
         !entry.is_stale_at(now_ms, fallback)
             && (entry.is_active_at(now_ms)
+                // Keep the administrative index reversible at the exact time boundary.
+                // snapshot_at filters these rows again before any caller sees them.
+                || entry.is_withheld_at(now_ms)
                 || (entry.ttl_started_at_ms.is_none() && entry.last_verified_at_ms.is_none()))
     }
 
@@ -243,6 +277,9 @@ impl MemoryStore {
         now_ms: u64,
         workspace: Option<&Path>,
     ) -> MemoryStatus {
+        if entry.is_withheld_at(now_ms) {
+            return MemoryStatus::Withheld;
+        }
         if entry.valid_until_ms.is_some_and(|until| now_ms >= until)
             || entry.is_stale_at(now_ms, self.entry_mtime_ms(&entry.id))
         {
@@ -250,6 +287,9 @@ impl MemoryStore {
         }
         if !entry.is_active_at(now_ms) {
             return MemoryStatus::Inactive;
+        }
+        if entry.requires_reverification {
+            return MemoryStatus::NeedsReview;
         }
         let fingerprint = workspace
             .is_none()

@@ -521,3 +521,89 @@ async fn memory_rebuild_reports_lock_timeout() {
             .contains("Rebuilt project memory index")
     );
 }
+
+#[tokio::test]
+async fn recall_changes_require_one_explicit_scope_and_do_not_print_the_body() {
+    let workspace = Workspace::new();
+    seed(&workspace.project, [deploy_rule()]);
+    seed(&workspace.user, [deploy_rule()]);
+    for invalid in [
+        vec!["withhold", "deploy-rule"],
+        vec!["resume", "deploy-rule", "--scope", "all"],
+        vec!["withhold", "deploy-rule", "--scope", "user", "--days", "0"],
+        vec!["revalidate", "deploy-rule", "--scope", "all"],
+    ] {
+        workspace.failure(&invalid).await;
+    }
+    let held = workspace
+        .success(&[
+            "withhold",
+            "deploy-rule",
+            "--scope",
+            "user",
+            "--days",
+            "14",
+            "--json",
+        ])
+        .await;
+    let status: Value = serde_json::from_str(&held).unwrap();
+    assert_eq!(status["withheld"], true);
+    assert!(status["withheldUntilMs"].as_u64().unwrap() > kiana_memory::now_millis());
+    assert!(!held.contains("Fridays"));
+    let list = workspace.success(&["list", "--scope", "all"]).await;
+    assert_eq!(list.matches("已停用").count(), 1);
+    let detail = workspace
+        .success(&["show", "deploy-rule", "--scope", "user"])
+        .await;
+    assert!(detail.contains("已停用"));
+    assert!(detail.contains("Fridays"));
+    workspace
+        .success(&["resume", "deploy-rule", "--scope", "user"])
+        .await;
+    let enabled = workspace.success(&["list", "--scope", "all"]).await;
+    assert!(!enabled.contains("已停用"));
+    workspace
+        .success(&["withhold", "deploy-rule", "--scope", "user"])
+        .await;
+    workspace
+        .success(&["revalidate", "deploy-rule", "--scope", "user"])
+        .await;
+    let still_held = workspace
+        .success(&["show", "deploy-rule", "--scope", "user", "--json"])
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&still_held).unwrap()["entry"]["withheld"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn confirming_a_reviewed_summary_does_not_confirm_the_next_handoff() {
+    let ws = Workspace::new();
+    let mut notes = on_call_notes();
+    notes.derived_from = vec!["deploy-rule".into()];
+    let mut handoff =
+        MemoryEntryDraft::new("Handoff", "handoff", MemoryType::User, "Read the notes.");
+    handoff.derived_from = vec!["on-call-notes".into()];
+    seed(&ws.project, [deploy_rule(), notes, handoff]);
+    let store = MemoryStore::open(ws.project.clone(), MemoryConfig::default()).unwrap();
+    let mut rule = deploy_rule();
+    rule.body = rule.body.replace("Fridays", "Saturdays");
+    MemoryService::trusted(store)
+        .apply(
+            WriteBatch::new().replace("deploy-rule", rule),
+            WriteSource::User,
+        )
+        .unwrap();
+    let list = ws.success(&["list", "--scope", "project"]).await;
+    assert_eq!(list.matches("待复核").count(), 2);
+    ws.success(&["revalidate", "on-call-notes", "--scope", "project"])
+        .await;
+    for (id, expected) in [("on-call-notes", false), ("handoff", true)] {
+        let raw = ws
+            .success(&["show", id, "--scope", "project", "--json"])
+            .await;
+        let view: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(view["entry"]["requiresReverification"] == true, expected);
+    }
+}

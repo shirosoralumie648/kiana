@@ -466,3 +466,132 @@ async fn stale_system_time_does_not_panic() {
     // 简单覆盖 system_time_millis 的负时间 clamp。
     assert!(kiana_memory::recall::system_time_millis(SystemTime::now()) > 0);
 }
+
+struct NoHeldMetadata {
+    hidden: String,
+    visible: String,
+}
+
+#[async_trait]
+impl MemorySelector for NoHeldMetadata {
+    async fn select(
+        &self,
+        _: &str,
+        candidates: &[RecallCandidate],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        assert!(
+            !candidates
+                .iter()
+                .any(|c| c.id == self.hidden || c.description.contains("private choice"))
+        );
+        assert!(candidates.iter().any(|c| c.id == self.visible));
+        // A stale provider response cannot restore an entry via its old ID.
+        Ok(vec![self.hidden.clone(), self.visible.clone()])
+    }
+}
+
+#[tokio::test]
+async fn user_recall_hold_survives_reopen_hides_projections_and_releases_on_the_boundary() {
+    use kiana_memory::{MemoryError, MemoryStatus, now_millis};
+    let f = fixture();
+    let a = add(
+        &f.service,
+        "private travel",
+        "private choice",
+        "travel rail A",
+    );
+    let b = add(&f.service, "other travel", "other choice", "travel rail B");
+    let store = f.service.store();
+    let initial = store.read_entry(&a).unwrap();
+    let independent = store.read_entry(&b).unwrap();
+    let old = store.scan_manifest().unwrap();
+    let at = now_millis();
+    let end = at + 86_400_000;
+    fs::write(&store.paths().summary_path, "private choice").unwrap();
+    f.service
+        .set_recall_hold(&a, initial.revision, Some(end), at)
+        .unwrap();
+    let reopened = MemoryStore::open(store.paths().clone(), MemoryConfig::default()).unwrap();
+    let held = reopened.read_entry(&a).unwrap();
+    assert_eq!(held.body, initial.body);
+    assert_eq!(held.last_verified_at_ms, initial.last_verified_at_ms);
+    assert_eq!(held.derived_from, initial.derived_from);
+    assert_eq!(reopened.read_entry(&b).unwrap(), independent);
+    assert_eq!(
+        reopened.entry_status_at(&held, at, None),
+        MemoryStatus::Withheld
+    );
+    assert!(reopened.read_summary().unwrap().is_none());
+    assert!(
+        reopened
+            .load_snapshot()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| e.id != a)
+    );
+    let selector = NoHeldMetadata {
+        hidden: a.clone(),
+        visible: b.clone(),
+    };
+    for provider in [None, Some(&selector as &dyn MemorySelector)] {
+        let report = RecallSession::new()
+            .recall(&reopened, "private travel rail", provider, &config())
+            .await
+            .unwrap();
+        assert_eq!(report.selected.len(), 1);
+        assert_eq!(report.selected[0].id, b);
+        assert!(!report.message.unwrap().content.contains("private choice"));
+    }
+    let cached = RecallSession::new()
+        .recall_from_manifest(old, "private travel rail", Some(&selector), &config())
+        .await
+        .unwrap();
+    assert_eq!(cached.selected.len(), 1);
+    assert_eq!(cached.selected[0].id, b);
+    for (time, expected) in [(end - 1, false), (end, true)] {
+        let report = RecallSession::new()
+            .recall_at(
+                &reopened,
+                "private travel rail",
+                None,
+                &config(),
+                SystemTime::UNIX_EPOCH + Duration::from_millis(time),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.selected.iter().any(|item| item.id == a), expected);
+        assert_eq!(
+            reopened
+                .load_snapshot_at(time)
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.id == a),
+            expected
+        );
+    }
+    assert!(matches!(
+        f.service.set_recall_hold(&a, initial.revision, None, at),
+        Err(MemoryError::PinnedEntryChanged { .. })
+    ));
+    assert!(
+        f.service
+            .set_recall_hold(&a, held.revision, Some(at), at)
+            .is_err()
+    );
+    assert_eq!(store.read_entry(&a).unwrap(), held);
+    f.service
+        .set_recall_hold(&a, held.revision, None, at)
+        .unwrap();
+    assert_eq!(
+        store.read_summary().unwrap().as_deref(),
+        Some("private choice")
+    );
+    let report = RecallSession::new()
+        .recall(&reopened, "private travel rail", None, &config())
+        .await
+        .unwrap();
+    assert!(report.selected.iter().any(|item| item.id == a));
+    assert_eq!(store.read_entry(&b).unwrap(), independent);
+}

@@ -71,6 +71,13 @@ impl MemoryStore {
             match read_prefix_lines(&path, self.config.limits.scan_max_lines) {
                 Ok(prefix) => match MemoryHeader::from_prefix(&prefix, &fallback_id) {
                     Ok(header) => {
+                        // Exclude names and descriptions too, before either selector sees them.
+                        if header
+                            .withheld_until_ms
+                            .is_some_and(|end| end == 0 || system_time_millis(now) < end)
+                        {
+                            continue;
+                        }
                         let relative_path = path
                             .strip_prefix(&self.paths.root)
                             .unwrap_or(&path)

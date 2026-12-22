@@ -445,12 +445,6 @@ impl Core {
             }
             None => skills,
         };
-        // 使用 load-time 记忆快照。压缩成功或显式刷新后，本 section 才能看到会话期间的写入。
-        if let Some(memory) = &self.memory
-            && let Some(index) = memory.system_prompt_index()
-        {
-            sections.insert("memory".to_string(), index);
-        }
         let mut options = normalize_build_system_prompt_options(&BuildSystemPromptOptions {
             cwd: self.workspace_execution_cwd().to_owned(),
             skills: Some(skills),

@@ -87,6 +87,11 @@ pub(super) async fn select_candidates(
     let provider_candidates: Vec<_> = candidates
         .iter()
         .filter(|candidate| now_ms < entries[&candidate.id].expires_at_ms)
+        // A cached manifest may predate a suspension. Recheck before exposing
+        // metadata to the provider as well as when loading the selected body.
+        .filter(|candidate| {
+            selector.is_none() || read_fresh_entry(&entries[&candidate.id], now_ms).is_ok()
+        })
         .cloned()
         .collect();
     let model_selection =

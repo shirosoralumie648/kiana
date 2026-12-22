@@ -136,7 +136,8 @@ impl MemoryStore {
                 now_ms,
             )?;
         }
-        pending.mark_changed_sources_for_review(self, now_ms);
+        let changed_sources =
+            invalidation::mark_changed_sources_for_review(&mut pending, self, now_ms);
         let BatchChanges {
             by_id,
             applied,
@@ -160,7 +161,7 @@ impl MemoryStore {
                 )
             })
             .collect();
-        if !tombstones.is_empty() || invalidate_summary {
+        if !tombstones.is_empty() || invalidate_summary || changed_sources {
             changes.insert(self.paths.summary_path.clone(), None);
         }
         if !tombstones.is_empty() {
@@ -234,10 +235,6 @@ struct BatchChanges {
 }
 
 impl BatchChanges {
-    fn mark_changed_sources_for_review(&mut self, store: &MemoryStore, now_ms: u64) {
-        invalidation::mark_changed_sources_for_review(self, store, now_ms);
-    }
-
     fn apply(
         &mut self,
         store: &MemoryStore,
@@ -420,7 +417,13 @@ fn replacement(
     metadata: Option<&EntryMetadataChange>,
     now_ms: u64,
 ) -> MemoryResult<MemoryEntry> {
-    let mut next = current.with_replacement(draft);
+    // A recall hold is metadata-only, including for legacy entries whose body
+    // would be altered by today's redaction rules on an ordinary replacement.
+    let mut next = if matches!(metadata, Some(EntryMetadataChange::RecallHold(_))) {
+        current.with_replacement(current.to_draft())
+    } else {
+        current.with_replacement(draft)
+    };
     next.ttl_started_at_ms
         .get_or_insert_with(|| store.entry_mtime_ms(&current.id));
     apply_entry_metadata(store, &mut next, metadata, now_ms)?;
@@ -463,6 +466,7 @@ fn apply_entry_metadata(
                 entry.last_verified_at_ms = Some(now_ms);
             }
         }
+        Some(EntryMetadataChange::RecallHold(until)) => entry.withheld_until_ms = *until,
         Some(EntryMetadataChange::Refresh { now_ms }) => {
             let paths = store.paths();
             if !verify_entry_anchors(
@@ -490,6 +494,7 @@ fn apply_entry_metadata(
             entry.ttl_started_at_ms = previous.ttl_started_at_ms.or(entry.ttl_started_at_ms);
             entry.last_verified_at_ms = previous.last_verified_at_ms;
             entry.requires_reverification = previous.requires_reverification;
+            entry.withheld_until_ms = previous.withheld_until_ms;
             entry
                 .repo_fingerprint
                 .clone_from(&previous.repo_fingerprint);

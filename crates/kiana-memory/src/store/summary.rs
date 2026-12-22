@@ -19,6 +19,17 @@ impl MemoryStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error(path, error)),
         };
+        // Legacy summaries have no claim-level provenance. Keep them on disk
+        // but never project one while it could disclose a suspended source.
+        let now = crate::service::now_millis();
+        if self
+            .load_entries_with_backups(false)?
+            .entries
+            .iter()
+            .any(|entry| entry.is_withheld_at(now))
+        {
+            return Ok(None);
+        }
         let (first_line, rest) = text.split_once('\n').unwrap_or((&text, ""));
         let body = if let Some(header) = first_line
             .trim_end()
