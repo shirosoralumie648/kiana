@@ -262,30 +262,17 @@ async fn execute_auth_check(
                         )
                         .await
                         {
-                            Ok(found_credential) => match found_credential {
-                                Some(found_credential) => {
-                                    // TS 用 `if (!credential)` 判断：空串是假值，状态改为
-                                    // `not_ready`，但变量本身仍是 `""`（非 `--json` 输出打印
-                                    // 空行；JSON 的 `credential ? {...} : {}` 省略字段）。
-                                    if found_credential.is_empty() {
-                                        result = AuthCheckResult {
-                                            status: AuthCheckStatus::NotReady,
-                                            provider: result.provider,
-                                            reason: Some(AuthCheckReason::CredentialNotAvailable),
-                                            auth_type: None,
-                                        };
-                                    }
-                                    credential = Some(found_credential);
-                                }
-                                None => {
-                                    result = AuthCheckResult {
-                                        status: AuthCheckStatus::NotReady,
-                                        provider: result.provider,
-                                        reason: Some(AuthCheckReason::CredentialNotAvailable),
-                                        auth_type: None,
-                                    };
-                                }
-                            },
+                            Ok(Some(value)) if !value.is_empty() => credential = Some(value),
+                            Ok(_) => {
+                                // A missing credential always prints the status, even if the
+                                // preceding readiness probe succeeded.
+                                result = AuthCheckResult {
+                                    status: AuthCheckStatus::NotReady,
+                                    provider: result.provider,
+                                    reason: Some(AuthCheckReason::CredentialNotAvailable),
+                                    auth_type: None,
+                                };
+                            }
                             Err(_) => {
                                 // TS 的内层 try/catch 把 getProviderCredential 的**任何**异常
                                 // 映射为 `{status:"invalid", reason:"invalid_state"}`（退出码 2），
@@ -306,17 +293,9 @@ async fn execute_auth_check(
     }
 
     let text = if command.json {
-        crate::cli::auth_check::AuthCheckJson::from_result(
-            &result,
-            credential
-                .as_deref()
-                .filter(|credential| !credential.is_empty()),
-        )
-        .to_json()
+        crate::cli::auth_check::AuthCheckJson::from_result(&result, credential.as_deref()).to_json()
     } else {
-        credential
-            .clone()
-            .unwrap_or_else(|| result.status.as_str().to_string())
+        credential.unwrap_or_else(|| result.status.as_str().to_string())
     };
     output.write_stdout(&format!("{text}\n"));
     Ok(match result.status {

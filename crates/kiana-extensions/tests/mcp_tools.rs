@@ -211,12 +211,15 @@ async fn converts_results_passing_the_call_tool_result_to_scripts_and_flagging_e
             { "type": "text", "text": "[audio audio/wav omitted]" }
         ])
     );
-    assert_eq!(converted.details["server"], "docs");
-    assert_eq!(converted.details["tool"], "t");
-    assert_eq!(
-        converted.details["outputSchemaCheck"]["status"],
-        "not_checked"
-    );
+    let unchecked_details = json!({
+        "server": "docs",
+        "tool": "t",
+        "outputSchemaCheck": {
+            "status": "not_checked",
+            "reason": "no outputSchema was declared"
+        }
+    });
+    assert_eq!(converted.details, unchecked_details);
     // Scripts get the server's blocks as sent, without `_meta`.
     assert_eq!(
         converted.structured_content,
@@ -261,14 +264,7 @@ async fn converts_results_passing_the_call_tool_result_to_scripts_and_flagging_e
         array,
         AgentToolResult {
             content: vec![text_block("[\n  {\n    \"id\": 1\n  }\n]")],
-            details: json!({
-                "server": "docs",
-                "tool": "t",
-                "outputSchemaCheck": {
-                    "status": "not_checked",
-                    "reason": "no outputSchema was declared"
-                }
-            }),
+            details: unchecked_details.clone(),
             structured_content: Some(json!({ "content": [], "structuredContent": [{ "id": 1 }] })),
             usage: None,
             is_error: None,
@@ -294,7 +290,7 @@ async fn converts_results_passing_the_call_tool_result_to_scripts_and_flagging_e
         error,
         AgentToolResult {
             content: vec![text_block("nope")],
-            details: json!({ "server": "docs", "tool": "t" }),
+            details: unchecked_details,
             structured_content: Some(json!({
                 "content": [{ "type": "text", "text": "nope" }],
                 "isError": true

@@ -539,8 +539,7 @@ fn empty_settings_session_dir_still_scans_all_projects_for_session_ids() {
     );
 }
 
-/// `main.ts:183-200`：`if (!credential)` 与 `credential ? {...} : {}` 都按 JS 真值判断，
-/// 返回的空凭据是假值 → `not_ready` / 省略 `credentials` / 退出 1；非 `--json` 仍打印空行。
+/// 空凭据按缺失处理。即使传入 --credentials，纯文本也要输出状态，JSON 省略凭据。
 #[test]
 fn auth_check_treats_an_empty_credential_as_missing() {
     let root = create_workspace();
@@ -585,7 +584,7 @@ fn auth_check_treats_an_empty_credential_as_missing() {
         "auth-empty-plain",
     );
     assert_eq!(plain.code, 1);
-    assert_eq!(plain.stdout_text(), "\n");
+    assert_eq!(plain.stdout_text(), "not_ready\n");
     assert!(plain.stderr.is_empty());
 }
 
