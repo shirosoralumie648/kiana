@@ -75,7 +75,10 @@ test('console browser shell, overview, preferences and expiry', {
     ['/api/devices',{devices:[{online:true,ceiling:{projects:['gallery'],capabilities:['filesystem']}},{online:false,ceiling:{projects:[],capabilities:[]}}]}],
     ['/api/pm',{tickets:[{attention:true,approvals:[]},{approvals:[]}]}],
     ['/api/usage',{limit:100,today:{requests:3}}],
-    ['/api/backups',{items:[]}],
+    ['/api/backups/manage',{latestSuccessAt:null}],
+    ['/api/account/security',{sessions:[],events:[]}],
+    ['/api/notices/settings',{categories:[],preferences:[],delivery:[],emails:[],mailEnabled:false}],
+    ['/api/notices',{items:[],before:null}],
     ['/api/account/preferences',{theme:null,language:null,setupHidden:0}],
     ['/api/requests',{rows:[],latency:[],nextCursor:null}]
   ]);
@@ -136,6 +139,16 @@ test('console browser shell, overview, preferences and expiry', {
   await page.goto(base + '/overview');
   await page.getByText('3 / 100',{exact:true}).waitFor();
   await page.getByRole('link',{name:'Approvals · 1'}).waitFor();
+  const failureCard = page.locator('.console-card').filter({hasText:'Recent failed requests'});
+  const failedLink = new URL(await failureCard.locator('a').getAttribute('href'),base);
+  const dateStart = failedLink.searchParams.get('from');
+  const dateEnd = failedLink.searchParams.get('to');
+  assert.equal(failedLink.pathname,'/requests');
+  assert.equal(failedLink.searchParams.get('finish'),'failed');
+  assert.match(dateStart,/^\d{4}-\d{2}-\d{2}$/u);
+  assert.match(dateEnd,/^\d{4}-\d{2}-\d{2}$/u);
+  assert.equal(requestFilters.at(-1).get('from'),String(Date.parse(dateStart)));
+  assert.equal(requestFilters.at(-1).get('to'),String(Date.parse(dateEnd)+86400000));
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),360);
   await audit(page);
   await screenshot(page,'overview-mobile-light.png',engine);
@@ -210,9 +223,14 @@ test('console browser shell, overview, preferences and expiry', {
   assert.equal(await page.locator('#api').inputValue(),'');
   assert.equal(await page.locator('#status').inputValue(),'');
   assert.equal(await page.locator('#dates input').last().inputValue(),day(0));
-  loggedIn = false;
+  for (const [route,label] of [['account','账号与安全'],['notices','通知中心']]) {
+    await page.goto(base + '/' + route);
+    const nav = page.getByRole('navigation',{name:'控制台'});
+    await nav.locator('summary').click();
+    assert.equal(await nav.getByRole('link',{name:label,exact:true}).getAttribute('aria-current'),'page');
+    assert.equal(await page.getByRole('link',{name:'审批 · 1'}).getAttribute('href'),'/pm#needs');
+  }
   assert.ok(preferenceWrites >= 1);
-  loggedIn = true;
   await page.goto(base + '/setup');
   await page.getByText('已完成 · 配对设备',{exact:true}).waitFor();
   await page.getByText('已完成 · 启动只读执行者',{exact:true}).waitFor();

@@ -1,6 +1,18 @@
 import {describe, loginHref} from './console-api.js';
 import {showState} from './console-components.js';
 
+export const day = 86_400_000;
+export const utcDay = value => new Date(value).toISOString().slice(0,10);
+
+export function recentRequestDays(now = Date.now()) {
+  return {from:utcDay(now - 6 * day), to:utcDay(now)};
+}
+
+/** @param {string} from @param {string} to */
+export function utcRange(from,to) {
+  return {from:Date.parse(`${from}T00:00:00Z`), to:Date.parse(`${to}T00:00:00Z`) + day};
+}
+
 /** @param {HTMLElement} host @param {unknown} error @param {() => void} retry */
 export function failure(host, error, retry) {
   const status = /** @type {{status?:number,code?:string}|null} */ (error);

@@ -6,7 +6,8 @@ const main = document.querySelector('main') ?? document.querySelector('[data-con
 const labels = [
   ['overview','总览','Overview'], ['pm','管家','Assistant'], ['usage','用量','Usage'],
   ['devices','设备','Devices'], ['requests','日志','Requests'], ['models','模型','Models'], ['backups','备份','Backups'],
-  ['pair','配对','Pair device'], ['setup','首次使用','Get started'], ['settings','设置','Settings']
+  ['pair','配对','Pair device'], ['account','账号与安全','Account security'],
+  ['notices','通知中心','Notifications'], ['setup','首次使用','Get started'], ['settings','设置','Settings']
 ];
 const text = (zh, en) => document.documentElement.lang === 'en' ? en : zh;
 let status;

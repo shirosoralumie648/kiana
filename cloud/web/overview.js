@@ -1,5 +1,6 @@
 import {accountStatus, describe, loginHref, request} from './console-api.js';
 import {approvalCount} from './console-shell.js';
+import {recentRequestDays, time, utcRange} from './console-data-page.js';
 
 const heading = document.getElementById('heading');
 const host = document.getElementById('overview-cards');
@@ -8,6 +9,7 @@ const quotaHost = document.getElementById('overview-quota');
 const login = /** @type {HTMLAnchorElement} */ (document.getElementById('signin'));
 const refresh = /** @type {HTMLButtonElement} */ (document.getElementById('overview-refresh'));
 const text = (zh, en) => document.documentElement.lang === 'en' ? en : zh;
+let failedDays = recentRequestDays();
 /** @type {[string, string, string|null, string|null, (value:any)=>number|string|null][]} */
 const cards = [
   ['设备在线数','Online devices','/devices','/api/devices', result =>
@@ -16,11 +18,10 @@ const cards = [
   ['今日用量 / 额度','Today / daily limit','/usage','/api/usage',result =>
     Number.isFinite(result.today?.requests) && Number.isFinite(result.limit)
       ? [result.today.requests,result.limit].map(format).join(' / ') : null],
-  ['最近失败的请求','Recent failed requests','/requests?finish=failed','/api/requests?finish=failed',result =>
+  ['最近失败的请求','Recent failed requests','/requests','/api/requests',result =>
     Array.isArray(result.rows) ? (result.nextCursor ? format(result.rows.length) + '+' : result.rows.length) : null],
-  ['最近一次完整备份','Latest complete backup','/backups','/api/backups',result =>
-    result.items?.[0]?.updatedAt ? new Intl.DateTimeFormat(document.documentElement.lang,{dateStyle:'medium', timeStyle:'short'})
-      .format(new Date(result.items[0].updatedAt)) : null]
+  ['最近一次完整备份','Latest complete backup','/backups','/api/backups/manage',result =>
+    Number.isFinite(result.latestSuccessAt) ? time(result.latestSuccessAt) : null]
 ];
 let generation = 0;
 let values = [];
@@ -43,7 +44,8 @@ function render() {
     section.append(heading,value);
     if (link) {
       const action = document.createElement('a');
-      action.href = link;
+      action.href = link === '/requests'
+        ? link + '?' + new URLSearchParams({...failedDays,finish:'failed'}) : link;
       action.textContent = text('查看','View') + ' ' + heading.textContent;
       section.append(action);
     }
@@ -81,12 +83,16 @@ async function load() {
   status.textContent = text('正在加载…','Loading…');
   try {
     await accountStatus();
+    const requestDays = recentRequestDays();
+    const failedQuery = {...utcRange(requestDays.from,requestDays.to),finish:'failed'};
     const [data, limits] = await Promise.all([
-      Promise.allSettled(cards.map(([, , , path, read]) => path ? request(path).then(read) : null)),
+      Promise.allSettled(cards.map(([, , , path, read]) => path
+        ? request(path,{query:path === '/api/requests' ? failedQuery : undefined}).then(read) : null)),
       request('/api/usage/quota').catch(() => null)
     ]);
     if (ticket !== generation) return;
     quota = limits;
+    failedDays = requestDays;
     values = data.map(record => record.status === 'fulfilled' ? record.value : null);
     if (data.some(record => record.status === 'rejected' && record.reason.status === 401)) {
       values = [];

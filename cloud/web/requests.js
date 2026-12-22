@@ -1,14 +1,12 @@
 import {request} from './console-api.js';
 import {dataTable, dateRange, showState} from './console-components.js';
-import {count, dollars, failure, summary, time} from './console-data-page.js';
+import {count, day, dollars, failure, recentRequestDays, summary, time, utcDay, utcRange} from './console-data-page.js';
 
 const state = document.getElementById('state');
 const results = document.getElementById('results');
 const detail = document.getElementById('detail');
 const latency = document.getElementById('latency');
 const more = document.getElementById('more');
-const day = 86_400_000;
-const calendar = value => new Date(value).toISOString().slice(0,10);
 const fields = ['model','api','device','key','finish','status'];
 const field = name => /** @type {HTMLInputElement|HTMLSelectElement} */ (document.getElementById(name));
 // Keep the applied filters separate from edits. Pagination and detail links
@@ -65,10 +63,7 @@ function rowView(row) {
 }
 
 function filters(cursor) {
-  const values = {
-    from: Date.parse(applied.get('from') + 'T00:00:00Z'),
-    to: Date.parse(applied.get('to') + 'T00:00:00Z') + day
-  };
+  const values = utcRange(applied.get('from'),applied.get('to'));
   for (const name of fields) {
     const value = applied.get(name);
     if (value) values[name] = value;
@@ -145,20 +140,19 @@ async function openDetail(id) {
 function restore() {
   const query = new URLSearchParams(location.search);
   const validDay = value => /^\d{4}-\d{2}-\d{2}$/u.test(value)
-    && Number.isFinite(Date.parse(value)) && calendar(value) === value;
+    && Number.isFinite(Date.parse(value)) && utcDay(value) === value;
   let from = query.get('from');
   let to = query.get('to');
-  if (!validDay(from) || !validDay(to) || to < from || to > calendar(Date.now())
+  if (!validDay(from) || !validDay(to) || to < from || to > utcDay(Date.now())
     || Date.parse(to)-Date.parse(from) >= 31*day) {
-    from = calendar(Date.now()-6*day);
-    to = calendar(Date.now());
+    ({from,to} = recentRequestDays());
   }
   applied = new URLSearchParams({from,to});
   document.getElementById('dates').replaceChildren(dateRange(from,to,()=>{}));
   const [start,end] = document.querySelectorAll('#dates input');
   for (const input of [start,end]) {
     input.setAttribute('required','');
-    input.setAttribute('max', calendar(Date.now()));
+    input.setAttribute('max', utcDay(Date.now()));
   }
   for (const name of fields) {
     const input = field(name);

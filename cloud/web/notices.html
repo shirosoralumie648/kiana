@@ -7,10 +7,11 @@
   <title>通知中心 · Kiana</title>
   <link rel="stylesheet" href="/console.css">
   <script src="/console-theme.js"></script>
+  <script type="module" src="/console-shell.js"></script>
   <script type="module" src="/notices.js"></script>
 </head>
-<body>
-<main class="console-page-content">
+<body data-console-page="notices">
+<main id="console-main" class="console-page-content">
   <p><a href="/settings">返回设置</a></p>
   <h1>通知中心</h1>
   <p id="notice-status" role="status"></p>
