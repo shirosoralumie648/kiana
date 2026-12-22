@@ -379,6 +379,9 @@ impl Ui {
         } else if !self.notice.is_empty() && rows >= 6 {
             before.push(t.ink(Peach, &clip(&self.notice, w)));
         }
+        if self.interruption.is_some() && self.picker.is_none() && rows >= 7 {
+            self.recovery_actions(w, &mut before, &mut menu_hits);
+        }
         if rows >= 14
             && self.picker.is_none()
             && let Some(line) = self.feed.extension_lines().next()

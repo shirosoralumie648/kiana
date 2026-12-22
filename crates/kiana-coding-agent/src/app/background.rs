@@ -74,29 +74,8 @@ pub(super) fn refresh_rpc_catalog(
     }
 }
 
-async fn recover_interrupted_prompt(app_mode: AppMode, session: &AgentSession, output: &Output) {
-    // 43. 分发先前：消费 InterruptedPrompt 的 recovery continuation。
-    //
-    // 用户在 prompt 之后、回答之前杀掉进程时，会话尾部留下一条没有回答的 user entry。
-    // 启动路径在这里按 entry id 去重地重放一次（不新增 canonical user entry）；RPC
-    // 模式由客户端驱动请求，不在此处重放。失败只告警，不阻止启动。
-    if app_mode != AppMode::Rpc {
-        match session.resume_recovery_continuation().await {
-            Ok(true) => {
-                output.write_line_stderr("Replayed the interrupted prompt from the previous run.");
-            }
-            Ok(false) => {}
-            Err(error) => {
-                output.write_line_stderr(&format!(
-                    "Warning: failed to replay the interrupted prompt: {error}"
-                ));
-            }
-        }
-    }
-}
-
-/// Regular sessions may resume a prompt and then run scheduled jobs. A desk
-/// or a handoff is opened for one management action and skips both.
+/// The UI handles interrupted prompts only after rendering the restored
+/// conversation. Batch and RPC clients submit their own explicit input.
 pub(super) async fn start_session_jobs(
     app_mode: AppMode,
     session: &AgentSession,
@@ -104,7 +83,9 @@ pub(super) async fn start_session_jobs(
     args: &Args,
     output: &Output,
 ) -> Option<tokio::sync::watch::Sender<bool>> {
-    recover_interrupted_prompt(app_mode, session, output).await;
+    if matches!(app_mode, AppMode::Print | AppMode::Json) && session.interrupted_task().is_some() {
+        output.write_line_stderr("Previous task was interrupted. No automatic replay. Open the interactive session to review it.");
+    }
     if app_mode == AppMode::Rpc || args.ephemeral {
         return None;
     }

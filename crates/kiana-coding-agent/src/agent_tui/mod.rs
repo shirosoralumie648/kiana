@@ -22,6 +22,7 @@ mod files;
 mod init;
 mod input;
 mod inspector;
+mod interruption;
 mod local_actions;
 mod local_config;
 mod local_reports;
@@ -122,6 +123,7 @@ struct Ui {
     account: account::Account,
     compaction: Option<compact::Pending>,
     context_review: Option<context_review::Review>,
+    interruption: Option<interruption::Pending>,
     restore: rewind::Restore,
     picker: Option<Picker>,
     picker_rows: Vec<Choice>,
@@ -208,6 +210,7 @@ impl Ui {
             account: Default::default(),
             compaction: None,
             context_review: None,
+            interruption: None,
             restore: Default::default(),
             picker: None,
             picker_rows: Vec::new(),
@@ -254,6 +257,7 @@ impl Ui {
             .await?;
         let mut ui = Ui::new(session, opts, can_return_to_desk);
         ui.resources = commands::resources(&resources);
+        ui.show_interruption();
         for update in updates {
             ui.feed.extension_update(&update);
         }
@@ -382,7 +386,7 @@ impl Ui {
         let mut ui = Ui::start(session, rpc, opts, can_return_to_desk).await?;
         let screen = screen.unwrap_or_else(|| Screen::open(inline));
         ui.nav.link = screen.configure_input(&ui.session);
-        if initial {
+        if initial && ui.interruption.is_none() {
             ui.submit_initial(rpc, screen.size().1).await;
         }
         Ok((ui, screen))
@@ -452,6 +456,7 @@ pub(crate) async fn open(
         if benchmark || screen.eof() || rpc.output.is_closed() {
             break;
         }
+        ui.pause_auto_resume(!keys.is_empty());
         for input in keys {
             if was_open && !ui.approvals.active() {
                 break;
@@ -525,6 +530,7 @@ pub(crate) async fn open(
         if ui.exit.is_some() {
             break;
         }
+        dirty |= ui.resume_after_paint(rpc).await;
         dirty |= ui.dispatch(rpc).await;
         // Input runs after the current hit map is painted. Redraw edits
         // immediately, keeping the normal poll interval on idle frames.

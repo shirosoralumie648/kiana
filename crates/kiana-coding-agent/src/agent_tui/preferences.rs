@@ -126,6 +126,16 @@ impl Ui {
             row("ui.tools", "界面 · 工具显示", TOOLS[tools].1, true),
             row("ui.notify", "提醒 · 完成与审批", notify, true),
             row(
+                "ui.resumeInterrupted",
+                "恢复 · 自动继续未回答的问题",
+                if settings.resume_interrupted() {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+                true,
+            ),
+            row(
                 "compaction.enabled",
                 "上下文 · 自动压缩",
                 if settings.get_compaction_enabled() {
@@ -238,6 +248,16 @@ impl Ui {
                 })
                 .await?;
                 self.context_percent.take();
+            }
+            "ui.resumeInterrupted" => {
+                let enabled = !settings.resume_interrupted();
+                settings.set_resume_interrupted(enabled);
+                self.notice = if enabled {
+                    "已开启。工具已运行或状态未知时仍会询问。"
+                } else {
+                    "恢复后等待你确认。"
+                }
+                .into();
             }
             "telemetry.product" => {
                 let value = !crate::product::preference(&settings);

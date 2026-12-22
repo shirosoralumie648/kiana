@@ -553,6 +553,7 @@ impl Core {
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
         home_input: Option<String>,
     ) -> Result<(), AgentSessionError> {
+        let _interruption = self.interruption_scope();
         self.bind_async_hook_dispatch();
         if let Some(refusal) = &self.execution_refusal {
             return Err(AgentSessionError::other(format!(

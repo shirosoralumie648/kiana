@@ -320,6 +320,7 @@ impl_settings_merge!(UiSettings {
     notify: "notify": (scalar),
     notify_command: "notifyCommand": (scalar),
     mouse: "mouse": (scalar),
+    resume_interrupted: "resumeInterrupted": (scalar),
 });
 
 impl_settings_merge!(NotificationsSettings {

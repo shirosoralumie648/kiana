@@ -136,7 +136,7 @@ async fn kill_minus_nine_leaves_valid_session() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let (sent, mut requests) = mpsc::channel(3);
     let provider = tokio::spawn(async move {
-        for delay_ms in [5000, 0, 0] {
+        for delay_ms in [5000, 0] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let body = read_request(&mut stream).await;
             let model = body["model"].clone();
@@ -205,17 +205,12 @@ async fn kill_minus_nine_leaves_valid_session() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("panicked at"), "{stderr}");
-    assert!(
-        stderr.contains("Replayed the interrupted prompt from the previous run."),
-        "{stderr}"
-    );
+    assert!(stderr.contains("No automatic replay."), "{stderr}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("recovered"));
-    let second = requests.try_recv().expect("the interrupted prompt replay");
+    let second = requests.try_recv().expect("the explicit restart prompt");
     assert_eq!(second["model"], "e2e-model");
-    assert_eq!(last_user_text(&second), "crash probe");
-    let third = requests.try_recv().expect("the restart prompt request");
-    assert_eq!(third["model"], "e2e-model");
-    assert_eq!(last_user_text(&third), "restart probe");
+    assert_eq!(last_user_text(&second), "restart probe");
+    assert!(requests.try_recv().is_err());
     provider.await.unwrap();
     assert_eq!(sha256_hex(&fs::read(&settings).unwrap()), before);
     assert_no_temporary_files(&agent);
@@ -237,6 +232,6 @@ async fn kill_minus_nine_leaves_valid_session() {
             })
             .count(),
         1,
-        "replay must reuse the original canonical user entry"
+        "opening a batch session must not append the interrupted user entry again"
     );
 }

@@ -435,6 +435,7 @@ pub(crate) struct Core {
     initial_recovery: Mutex<Option<RecoveryPlan>>,
     /// 尚未消费的恢复 continuation（宿主调用 `take_recovery_continuation` 取走）。
     pending_recovery: Mutex<Option<RecoveryContinuation>>,
+    interruption_guard: Mutex<Option<InterruptedTask>>,
     /// 正在重放的 InterruptedPrompt 尾部 user（entry id + 消息键 + 原消息）。
     ///
     /// `prepare_run` 用它代替新构造的用户消息；`MessageEnd` 用它跳过重复写
@@ -793,8 +794,10 @@ use plan_artifacts::{
     stop_reason_label, transcript_for_context,
 };
 pub use plan_state::{PlanStep, PlanStepStatus};
+mod interruption;
 mod post_run;
 mod project_checks;
+pub use interruption::{InterruptedState, InterruptedStep, InterruptedTask};
 mod recovery_api;
 pub mod recovery_protocol;
 mod request;

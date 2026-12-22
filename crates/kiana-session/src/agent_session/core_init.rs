@@ -5,6 +5,7 @@ mod startup_context;
 mod telemetry_init;
 use startup_context::{read_registry, startup_continuity};
 
+use super::nested_instructions::NestedInstructionState;
 use super::*;
 use crate::agent_session_runtime::TelemetryExportLoop;
 use crate::memory_config::resolve_memory_settings_for_session;
@@ -196,11 +197,10 @@ impl Core {
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
+        let fast_stream =
+            fast_mode::wrap_stream(Arc::clone(&original_stream), Arc::clone(&self_ref));
         let standard_stream_function = wrap_stream_with_session_policy(
-            reject_cancelled_stream(fast_mode::wrap_stream(
-                Arc::clone(&original_stream),
-                Arc::clone(&self_ref),
-            )),
+            reject_cancelled_stream(fast_stream),
             !builtin_stream_function,
             Arc::clone(&pending_stream_error),
             Arc::clone(&pending_attestations),
@@ -474,12 +474,13 @@ impl Core {
             work_recovery: Mutex::new(None),
             initial_recovery: Mutex::new(None),
             pending_recovery: Mutex::new(None),
+            interruption_guard: Mutex::new(None),
             replay_seed: Mutex::new(None),
             execution_refusal,
             run_sequence: AtomicU64::new(1),
             pending_memory_contexts: Mutex::new(Vec::new()),
             pending_instruction_overlays: Mutex::new(Vec::new()),
-            nested_instructions: Mutex::new(nested_instructions::NestedInstructionState::new(
+            nested_instructions: Mutex::new(NestedInstructionState::new(
                 &resource_loader.get_instructions(),
             )),
             hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),

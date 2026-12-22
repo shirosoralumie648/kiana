@@ -230,6 +230,26 @@ impl SettingsManager {
         })
     }
 
+    /// A project must not opt a user into sending an interrupted prompt.
+    pub fn resume_interrupted(&self) -> bool {
+        self.get_global_settings()
+            .ui
+            .and_then(|ui| ui.resume_interrupted)
+            == Some(true)
+    }
+
+    /// Write only the user's default. Keep the rest of the UI object intact.
+    pub fn set_resume_interrupted(&self, enabled: bool) {
+        self.mutate_global_and_save(|state| {
+            let global = &mut state.global_settings.typed;
+            global.extra.shift_remove("ui");
+            let ui = global.ui.get_or_insert_with(Default::default);
+            ui.extra.shift_remove("resumeInterrupted");
+            ui.resume_interrupted = Some(enabled);
+            mark_modified(state, "ui", None);
+        });
+    }
+
     /// `setUiLocale(locale)`：写全局 `ui.locale`，保留 `ui` 的其它字段。
     ///
     /// `ui` 之前是非法原始值（`null`/字符串/数组等）时，它保存在

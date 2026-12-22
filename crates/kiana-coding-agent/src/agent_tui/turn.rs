@@ -69,6 +69,7 @@ impl Ui {
             self.progress = Default::default();
         }
         if !extension {
+            self.interruption = None;
             self.references.retain(|r| !r.included(text));
         }
         let mut label = text.to_owned();
@@ -105,6 +106,9 @@ impl Ui {
                     self.progress = Default::default();
                 }
                 return Ok(());
+            }
+            if self.events.turn_id() == id && packet["success"] == false {
+                self.session.clear_interruption_guard();
             }
             if self.events.turn_id() != id {
                 return Ok(());

@@ -37,6 +37,10 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("attach", "添加图片  ·  /attach 路径"),
     ("detach", "移除待发送的图片"),
     ("copy", "复制最近一次回复"),
+    (
+        "recover",
+        "核对中断状态 · continue 继续 / restart 取回草稿 / discard 不用了",
+    ),
     ("answer brief", "摘录完成的长答，可查看原文"),
     ("answer source", "展开最近完成答复的原文"),
     ("correct sources", "查找可保留的历史段落"),

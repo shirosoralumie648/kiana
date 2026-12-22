@@ -163,6 +163,9 @@ impl Ui {
         }
         crate::product::slash(&self.session.settings_manager(), name);
         self.scroll = 0;
+        if name == "/recover" {
+            return self.recover_task(rpc, args).await;
+        }
         if name == "/correct" {
             return Box::pin(self.correction(rpc, args)).await;
         }

@@ -48,6 +48,8 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 ## Continuity 与交互命令
 
 无头模式、三语言 SDK 和 `kiana exec` 默认关闭 continuity。可在配置中显式启用所需分项。
+`--continue` 选择上一次会话。在 `-p` 或 JSON 输出模式，Kiana 只执行本次显式提供的输入；历史中断会写一条提示到 stderr。要核对之前运行的动作，在原项目进入 [Agent 终端的恢复界面](interactive-mode.md#恢复中断的任务)。
+
 `/restore` 是启用 checkpoints 后可用的文本模式恢复入口。
 
 Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，或在 JSON Lines RPC 中先调用

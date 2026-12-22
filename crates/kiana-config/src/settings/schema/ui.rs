@@ -61,5 +61,6 @@ settings_object! {
         notify: NotifyMode = "notify",
         notify_command: Vec<String> = "notifyCommand",
         mouse: MouseMode = "mouse",
+        resume_interrupted: bool = "resumeInterrupted",
     }
 }

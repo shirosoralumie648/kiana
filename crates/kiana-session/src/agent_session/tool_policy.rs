@@ -115,6 +115,11 @@ impl Core {
         &self,
         context: &BeforeToolCallContext,
     ) -> Result<bool, BeforeToolCallResult> {
+        if self.repeated_interrupted_operation(&context.tool_call.name, &context.args.get()) {
+            return Err(blocked_tool_result(
+                "This operation was already completed or may have run before interruption. Do not repeat it. Verify the current result with a read-only check or ask the user.".into(),
+            ));
+        }
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
         if let Some(reason) = self.outer_tool_confinement_refusal(&request) {
             return Err(blocked_tool_result(reason));
