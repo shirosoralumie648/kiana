@@ -67,6 +67,7 @@ test('console browser shell, overview, preferences and expiry', {
   let loggedIn = true;
   let preferenceWrites = 0;
   let publicRequests = 0;
+  const requestFilters = [];
   const data = new Map([
     ['/api/auth/status',{accountId:'synthetic',deviceId:null,expiresAt:4102444800000}],
     ['/api/devices',{devices:[{online:true,ceiling:{projects:['gallery'],capabilities:['filesystem']}},{online:false,ceiling:{projects:[],capabilities:[]}}]}],
@@ -74,7 +75,7 @@ test('console browser shell, overview, preferences and expiry', {
     ['/api/usage',{limit:100,today:{requests:3}}],
     ['/api/backups',{items:[]}],
     ['/api/account/preferences',{theme:null,language:null,setupHidden:0}],
-    ['/api/requests',{rows:[],nextCursor:null}]
+    ['/api/requests',{rows:[],latency:[],nextCursor:null}]
   ]);
   const server = createServer(async (req,res) => {
     const path = new URL(req.url,'http://127.0.0.1').pathname;
@@ -85,6 +86,7 @@ test('console browser shell, overview, preferences and expiry', {
     }
     if (path.startsWith('/api/')) {
       publicRequests++;
+      if (path === '/api/requests') requestFilters.push(new URL(req.url,'http://127.0.0.1').searchParams);
       if (path === '/api/account/preferences' && req.method === 'PUT') preferenceWrites++;
       res.writeHead(loggedIn ? 200 : 401,{'Content-Type':'application/json'});
       res.end(JSON.stringify(data.get(path) ?? {}));
@@ -144,6 +146,49 @@ test('console browser shell, overview, preferences and expiry', {
   await page.setViewportSize({width:1440,height:900});
   await audit(page);
   await screenshot(page,'overview-desktop-dark.png',engine);
+  const log = {id:'a'.repeat(43),model:'local model+v2',deviceId:'test-device',startedAt:Date.now(),
+    api:'openai-responses',finish:'timeout',status:504,source:'device'};
+  data.set('/api/requests',{rows:[log],latency:[],nextCursor:null});
+  data.set('/api/requests/'+log.id,log);
+  const day = offset => new Date(Date.now()-offset*86400000).toISOString().slice(0,10);
+  const filters = {model:log.model,api:log.api,device:log.deviceId,key:'6c6a54c1-d59b-4407-8d4d-8f30d986ea39',
+    finish:'failed',status:'504',from:day(3),to:day(1)};
+  const verify = async () => {
+    await page.locator('#results a').first().waitFor();
+    const applied = requestFilters.at(-1);
+    for (const name of ['model','api','device','key','finish','status']) {
+      assert.equal(await page.locator('#'+name).inputValue(),filters[name]);
+      assert.equal(applied.get(name),filters[name]);
+    }
+    assert.equal(applied.get('from'),String(Date.parse(filters.from)));
+    assert.equal(applied.get('to'),String(Date.parse(filters.to)+86400000));
+    assert.equal(applied.has('extra'),false);
+  };
+  await page.goto(base + '/requests?' + new URLSearchParams({...filters,extra:'not-a-filter'}));
+  await verify();
+  await page.locator('#model').fill('draft only');
+  await page.locator('#results a').first().click();
+  await page.locator('#detail h2').waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('model'),filters.model);
+  assert.equal(new URL(page.url()).searchParams.has('extra'),false);
+  await page.reload();
+  await verify();
+  await page.locator('#detail h2').waitFor();
+  await page.goBack();
+  await page.locator('#detail h2').waitFor({state:'detached'});
+  await verify();
+  await page.locator('#model').fill('changed');
+  await page.locator('#filters button').click();
+  assert.equal(new URL(page.url()).searchParams.get('model'),'changed');
+  assert.equal(new URL(page.url()).searchParams.get('key'),filters.key);
+  await page.goBack();
+  await verify();
+  await page.goto(base + '/requests?key=invalid&status=abc&api=other&from=invalid&to=invalid');
+  await page.locator('#results a').first().waitFor();
+  assert.equal(await page.locator('#key').inputValue(),'');
+  assert.equal(await page.locator('#api').inputValue(),'');
+  assert.equal(await page.locator('#status').inputValue(),'');
+  assert.equal(await page.locator('#dates input').last().inputValue(),day(0));
   loggedIn = false;
   assert.ok(preferenceWrites >= 1);
   loggedIn = true;

@@ -9,8 +9,11 @@ const latency = document.getElementById('latency');
 const more = document.getElementById('more');
 const day = 86_400_000;
 const calendar = value => new Date(value).toISOString().slice(0,10);
-let from = calendar(Date.now()-6*day);
-let to = calendar(Date.now());
+const fields = ['model','api','device','key','finish','status'];
+const field = name => /** @type {HTMLInputElement|HTMLSelectElement} */ (document.getElementById(name));
+// Keep the applied filters separate from edits. Pagination and detail links
+// belong to the list already on screen, even while another query is typed.
+let applied = new URLSearchParams();
 let next;
 let rows = [];
 let pending;
@@ -45,11 +48,13 @@ function duration(value) { return value == null ? '—' : `${count(value)} ms`; 
 function rowView(row) {
   const link = document.createElement('a');
   link.textContent = row.id.slice(0,10) + '…';
-  link.href = '/requests?' + new URLSearchParams({id:row.id});
+  const query = new URLSearchParams(applied);
+  query.set('id',row.id);
+  link.href = '/requests?' + query;
   link.addEventListener('click', event => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    history.replaceState(null,'',link.href);
+    history.pushState(null,'',link.href);
     search.value = row.id;
     void openDetail(row.id);
   });
@@ -60,9 +65,12 @@ function rowView(row) {
 }
 
 function filters(cursor) {
-  const values = {from: Date.parse(`${from}T00:00:00Z`), to: Date.parse(`${to}T00:00:00Z`) + day};
-  for (const name of ['model','api','device','key','finish']) {
-    const value = (/** @type {HTMLInputElement|HTMLSelectElement} */ (document.getElementById(name))).value.trim();
+  const values = {
+    from: Date.parse(applied.get('from') + 'T00:00:00Z'),
+    to: Date.parse(applied.get('to') + 'T00:00:00Z') + day
+  };
+  for (const name of fields) {
+    const value = applied.get(name);
     if (value) values[name] = value;
   }
   if (cursor) values.cursor = cursor;
@@ -133,27 +141,62 @@ async function openDetail(id) {
   }
 }
 
-document.getElementById('dates').append(dateRange(from,to,(start,end)=>{from=start;to=end;}));
+
+function restore() {
+  const query = new URLSearchParams(location.search);
+  const validDay = value => /^\d{4}-\d{2}-\d{2}$/u.test(value)
+    && Number.isFinite(Date.parse(value)) && calendar(value) === value;
+  let from = query.get('from');
+  let to = query.get('to');
+  if (!validDay(from) || !validDay(to) || to < from || to > calendar(Date.now())
+    || Date.parse(to)-Date.parse(from) >= 31*day) {
+    from = calendar(Date.now()-6*day);
+    to = calendar(Date.now());
+  }
+  applied = new URLSearchParams({from,to});
+  document.getElementById('dates').replaceChildren(dateRange(from,to,()=>{}));
+  const [start,end] = document.querySelectorAll('#dates input');
+  for (const input of [start,end]) {
+    input.setAttribute('required','');
+    input.setAttribute('max', calendar(Date.now()));
+  }
+  for (const name of fields) {
+    const input = field(name);
+    const value = (query.get(name) ?? '').trim();
+    input.value = '';
+    if (value && value.length <= 180 && !/[\u0000-\u001f]/u.test(value)) {
+      input.value = value;
+      if ((input instanceof HTMLInputElement && value.length > input.maxLength) || !input.validity.valid) input.value = '';
+      if (input.value) applied.set(name,input.value);
+    }
+  }
+  detailVersion++;
+  detail.replaceChildren();
+  detail.removeAttribute('aria-busy');
+  results.replaceChildren();
+  latency.replaceChildren();
+  const id = query.get('id');
+  search.value = id && /^[A-Za-z0-9_-]{43}$/u.test(id) ? id : '';
+  if (search.value) void openDetail(search.value);
+  void list();
+}
+
 document.getElementById('filters').addEventListener('submit', event => {
   event.preventDefault();
-  const id = search.value.trim();
-  if (id) {
-    history.replaceState(null,'','/requests?' + new URLSearchParams({id}));
-    void openDetail(id);
-  } else {
-    history.replaceState(null,'','/requests');
-    detailVersion++;
-    detail.replaceChildren();
-    void list();
+  const [start,end] = /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll('#dates input'));
+  if (start.value > end.value || Date.parse(end.value)-Date.parse(start.value) >= 31*day) {
+    showState(state,'error','起始日期应早于或等于结束日期，最多查询 31 天。');
+    return;
   }
+  const query = new URLSearchParams({from:start.value,to:end.value});
+  for (const name of fields) {
+    const value = field(name).value.trim();
+    if (value) query.set(name,value);
+  }
+  if (search.value.trim()) query.set('id',search.value.trim());
+  if (query.toString() !== location.search.slice(1)) history.pushState(null,'','/requests?' + query);
+  restore();
 });
 more.addEventListener('click',()=> { if (next) void list(next); });
-const pageQuery = new URLSearchParams(location.search);
-const keyId=pageQuery.get('key');
-if(keyId&&/^[0-9a-f-]{36}$/u.test(keyId)) (/** @type {HTMLInputElement} */(document.getElementById('key'))).value=keyId;
-const id = pageQuery.get('id');
-const finish = pageQuery.get('finish');
-const finishInput = /** @type {HTMLSelectElement} */ (document.getElementById('finish'));
-if (finish && [...finishInput.options].some(option=>option.value === finish)) finishInput.value=finish;
-if (id && /^[A-Za-z0-9_-]{43}$/u.test(id)) { search.value=id; void openDetail(id); }
-void list();
+window.addEventListener('popstate',restore);
+restore();
