@@ -1,6 +1,6 @@
 //! Mark summaries derived from corrected memory sources for re-verification.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use crate::store::MemoryStore;
 
