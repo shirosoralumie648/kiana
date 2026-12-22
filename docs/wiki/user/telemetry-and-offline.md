@@ -58,17 +58,17 @@ kiana telemetry clear
 
 队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体包含 `version` 和 `events`。第 2 版另含 `release`，仅接受由三个规范整数构成的正式版本号，其他归为 `other`。请求不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按 UTC 日聚合，保留最近 90 天。管理员仪表板将少于 5 个样本的细分合并或隐藏。部署可通过公开的 `/telemetry-privacy` 页面查看字段。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
 
-## 安装遥测
+## 旧版安装上报
 
-安装遥测默认关闭。开启后，交互和非交互启动共用安装版本上报流程，用于统计版本分布。
+新账号服务的安装计数来自上面单独启用的产品事件。给旧服务发送安装版本是兼容功能，默认关闭。开启后，进入非交互会话的启动流程时先读能力清单。如果服务声明停用旧上报，Kiana 记录本地标记并跳过请求。
 
 | 项目 | 行为 |
 | --- | --- |
-| 触发时机 | 启动时当前版本尚未成功上报，成功后写入本地标记 |
+| 触发时机 | 当前版本尚无本地标记时尝试。成功上报后记录标记 |
 | 请求 | `GET {KIANA_API_BASE_URL}/api/report-install?version=<VERSION>` |
 | 请求头 | `User-Agent: kiana/<version> (<platform>; <runtime>; <arch>)` |
 | 请求体 | 无 |
-| 超时 | 5 秒，发送失败后可在后续启动时重试 |
+| 超时 | 能力清单 2 秒，安装上报 5 秒。每个版本跨启动最多尝试三次 |
 | 发送的数据 | 版本号（query）与 User-Agent 中的版本/平台/运行时/架构；不含会话内容、提示词、文件路径或 `trackingId` |
 | 跳过条件 | `--offline`、非空的 `KIANA_OFFLINE`、安装遥测关闭或未配置 `KIANA_API_BASE_URL` |
 
@@ -143,13 +143,14 @@ kiana telemetry clear
 | 功能 | 端点 |
 | --- | --- |
 | 远端模型目录 | `{KIANA_API_BASE_URL}/api/models/providers/<provider-id>?types=chat%2Cimage%2Cclassifier` |
-| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。账号服务仅在运营者配置 `PUBLIC_LATEST_VERSION` 时发布提示。 |
+| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。账号服务提供运营者配置的 `PUBLIC_LATEST_VERSION`。 |
 | 安装遥测 | 新版仅通过明确启用的 `/v1/telemetry/product` 计数。旧 `/api/report-install` 回应 204，无计数。 |
-| MCP Client ID Metadata（CIMD） | 账号服务默认关闭 CIMD。运营者设置 `MCP_CIMD_LOOPBACK_PORT` 后可发布固定回环端口的文档，客户端须用相同端口和默认回调地址。也可选择授权服务支持的 DCR。 |
+| MCP Client ID Metadata（CIMD） | `/oauth/client.json` 或 `/oauth/<callback-id>/client.json`。运营者设置 `MCP_CIMD_LOOPBACK_PORT` 后提供固定回环端口的文档，客户端须用相同端口和默认回调地址。也可选择授权服务支持的 DCR。 |
 | 分享查看器 | 此账号服务不托管分享。需要显式配置 `KIANA_SHARE_VIEWER_URL`。 |
-| 托管安装器 | 账号服务不提供托管制品。显式 `KIANA_INSTALLER_API_BASE` 和旧服务的既有行为保持可用。 |
+| 托管安装器 | `/api/installer/releases` 是旧服务的制品入口。账号服务通过能力清单声明该项关闭。显式 `KIANA_INSTALLER_API_BASE` 仍可指定自己的制品服务。 |
+| 服务能力 | `/api/capabilities` 公开返回 JSON 清单，包含明确关闭的功能。 |
 
-使用 `kiana doctor --cloud-capabilities` 查询能力清单。旧服务没有清单时继续使用原有版本和安装器交互。旧安装统计的失败尝试每版本最多三次。
+使用 `kiana doctor --cloud-capabilities` 查询账号服务。命令使用 `KIANA_API_BASE_URL` 或打包时配置的账号地址。旧服务没有清单时继续使用原有版本检查和安装器交互。
 
 ### 未配置 API base 时的行为
 

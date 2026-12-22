@@ -205,3 +205,16 @@ async fn failure_is_silent() {
     assert!(!workspace.agent.join(STAMP).exists());
     mock.verify().await;
 }
+
+#[tokio::test]
+async fn legacy_service_receives_at_most_three_failed_install_reports() {
+    let workspace = Workspace::new();
+    // The legacy fixture only implements the install endpoint. Its default 404
+    // on discovery must leave legacy reporting enabled within the retry cap.
+    let mock = service(500, 3).await;
+    for _ in 0..4 {
+        start(&workspace, Some(mock.uri()), Some("1"), None).await;
+    }
+    assert!(!workspace.agent.join(STAMP).exists());
+    mock.verify().await;
+}

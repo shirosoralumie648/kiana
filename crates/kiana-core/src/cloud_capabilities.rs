@@ -12,15 +12,26 @@ pub struct CloudCapabilities {
     pub managed_updates: bool,
     pub mcp_client_metadata: bool,
     pub session_viewer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_security: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_center: Option<bool>,
 }
 
 /// Missing or unsupported manifests mean a legacy service. Never send
 /// authentication or follow redirects for this public discovery request.
 pub async fn discover() -> Option<CloudCapabilities> {
+    let origin = crate::config::get_api_base_url()?;
+    discover_at(&origin).await
+}
+
+/// Discover capabilities at the account origin already resolved by a caller.
+/// Callers providing a packaged origin use the same lookup as runtime origins.
+pub async fn discover_at(origin: &str) -> Option<CloudCapabilities> {
     if crate::config::is_offline_mode_nonempty() {
         return None;
     }
-    let url = crate::config::get_api_url("api/capabilities")?;
+    let url = format!("{}/api/capabilities", origin.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))

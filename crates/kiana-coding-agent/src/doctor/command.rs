@@ -34,6 +34,7 @@ session directory, free disk space, the sandbox backend, recent crash records,
 the rolling log setup, and the configuration audit log. Secrets are never printed.
 
 --env lists registered environment variables, their origins, and masked values.
+--cloud-capabilities queries the configured account service for enabled and disabled features.
 --json prints the check results as a single JSON object.
 --offline skips network checks.
 --strict exits with 1 on any warning or failure.
@@ -107,7 +108,10 @@ pub(crate) async fn render_doctor_at(
     cwd: &Path,
 ) -> Result<(String, i32), String> {
     if matches!(rest, [flag] if flag == "--cloud-capabilities") {
-        let report = kiana_core::cloud_capabilities::discover().await;
+        let report = match kiana_config::cloud::cloud_origin() {
+            Ok(Some(origin)) => kiana_core::cloud_capabilities::discover_at(&origin).await,
+            Ok(None) | Err(_) => None,
+        };
         let report = report.map_or_else(
             || "Cloud capabilities unavailable (offline, unconfigured, or legacy service).".into(),
             |manifest| kiana_json::stringify_native(&serde_json::json!(manifest)),
