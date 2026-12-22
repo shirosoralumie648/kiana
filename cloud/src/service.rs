@@ -14,6 +14,7 @@ mod db;
 mod devices;
 mod gateway;
 mod http;
+mod notices;
 mod ops;
 mod pairing;
 mod push;
@@ -49,6 +50,9 @@ pub async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::S
     }
     if account::sweep(&env).await.is_err() {
         worker::console_error!("Account reconciliation failed");
+    }
+    if notices::sweep(&env).await.is_err() {
+        worker::console_error!("Notice reconciliation failed");
     }
     if backups::sweep(env).await.is_err() {
         worker::console_error!("Backup reconciliation failed");
@@ -105,6 +109,10 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
         return response;
     }
     match (&method, path.as_str()) {
+        (Method::Post, "/api/notices/event") => return notices::ingest(req, env, &db).await,
+        (Method::Post, "/api/notices/mail-callback") => {
+            return notices::callback(req, env, &db).await;
+        }
         (Method::Get, "/pm-kit.js") => {
             return shared(
                 include_str!("../../crates/kiana-server/src/daemon/desk/desk-kit.js"),
@@ -164,6 +172,9 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     }
     if method == Method::Get && path == "/api/admin/telemetry" {
         return telemetry::read(req, env, &db, &user, &origin).await;
+    }
+    if path == "/api/notices" || path.starts_with("/api/notices/") {
+        return notices::route(req, env, &db, &user, &origin).await;
     }
     if matches!(path.as_str(), "/api/account/export" | "/api/account/delete")
         || path == "/api/account/security"
@@ -309,8 +320,9 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
             Ok(response)
         }
         (Method::Delete, path) if path.starts_with("/api/devices/") => {
-            auth::require_recent(req, &db, &user).await?;
-            devices::revoke(env, &db, &user, path.trim_start_matches("/api/devices/")).await
+            let target = &path["/api/devices/".len()..];
+            auth::authorize_revoke(req, &db, &user, target).await?;
+            devices::revoke(env, &db, &user, target).await
         }
         (Method::Get, "/api/mesh/relay") => {
             if user.device_id.is_none()

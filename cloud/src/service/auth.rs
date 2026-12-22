@@ -102,6 +102,38 @@ pub(super) async fn renew(db: &D1Database, digest: &str, at: u64) -> Api<()> {
     Ok(())
 }
 
+/// Signing out the current device must remain available after the login
+/// window. Acting on a different device uses the original browser login time.
+pub(super) async fn authorize_revoke(
+    req: &Request,
+    db: &D1Database,
+    user: &Principal,
+    target: &str,
+) -> Api<()> {
+    let Some(device) = user.device_id.as_deref() else {
+        return require_recent(req, db, user).await;
+    };
+    if device == target {
+        return Ok(());
+    }
+    let at = now();
+    one::<serde_json::Value>(
+        db,
+        "SELECT 1 AS ok FROM devices
+        WHERE id=?1 AND account_id=?2 AND persistent=1 AND revoked_at IS NULL AND expires_at>?3
+        AND verified_at BETWEEN ?4 AND ?3",
+        &[
+            device.into(),
+            user.account_id.as_str().into(),
+            ms(at),
+            ms(at.saturating_sub(RECENT_MS)),
+        ],
+    )
+    .await?
+    .map(|_| ())
+    .ok_or(Fault(403, "recent_login_required"))
+}
+
 pub(super) async fn require_recent(req: &Request, db: &D1Database, user: &Principal) -> Api<()> {
     user.browser()?;
     let token = cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?;
@@ -265,6 +297,7 @@ fn console_return(raw: &str) -> Option<&str> {
                 | "/usage"
                 | "/requests"
                 | "/models"
+                | "/notices"
                 | "/devices"
                 | "/backups"
                 | "/settings"

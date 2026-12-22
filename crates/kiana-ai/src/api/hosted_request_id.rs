@@ -26,6 +26,7 @@ impl QuotaWindow {
             return None;
         }
         let name = match single_header(response, "x-kiana-quota-notice")? {
+            "daily" => "daily",
             "five_hour" => "five-hour",
             "weekly" => "weekly",
             "monthly" => "monthly",

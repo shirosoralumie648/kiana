@@ -36,6 +36,7 @@ struct Grant {
     persistent: i32,
     approved_by: Option<String>,
     denied: i32,
+    verified_at: Option<u64>,
 }
 
 pub async fn start(req: &mut Request, db: &D1Database, origin: &str) -> Api {
@@ -86,7 +87,7 @@ pub async fn review(req: &mut Request, db: &D1Database, account: &Principal, dec
     if !decide {
         let grant: Grant = one(
             db,
-            "SELECT id,name,os,persistent,approved_by,denied FROM pairing
+            "SELECT id,name,os,persistent,approved_by,denied,verified_at FROM pairing
             WHERE user_code=? AND approved_by IS NULL AND denied=0 AND expires_at>?",
             &[input.user_code.into(), ms(now())],
         )
@@ -98,16 +99,20 @@ pub async fn review(req: &mut Request, db: &D1Database, account: &Principal, dec
     }
     let approve = input.approve.ok_or(INVALID)?;
     let id = input.id.ok_or(INVALID)?;
+    let browser = digest(&cookie(req, super::auth::COOKIE)?.ok_or(UNAUTHORIZED)?);
     let rows = run(
         db,
-        "UPDATE pairing SET approved_by=?,denied=? WHERE id=? AND user_code=?
-        AND denied=0 AND approved_by IS NULL AND expires_at>?",
+        "UPDATE pairing SET approved_by=?1,denied=?2,verified_at=(
+            SELECT created_at FROM browser_sessions WHERE digest=?6 AND account_id=?1 AND expires_at>?5)
+        WHERE id=?3 AND user_code=?4 AND denied=0 AND approved_by IS NULL AND expires_at>?5
+        AND EXISTS(SELECT 1 FROM browser_sessions WHERE digest=?6 AND account_id=?1 AND expires_at>?5)",
         &[
             account.account_id.as_str().into(),
             i32::from(!approve).into(),
             id.into(),
             input.user_code.into(),
             ms(now()),
+            browser.into(),
         ],
     )
     .await?;
@@ -128,7 +133,7 @@ pub async fn poll(req: &mut Request, db: &D1Database) -> Api {
     let grant: Option<Grant> = one(
         db,
         "DELETE FROM pairing WHERE code_digest=? AND expires_at>?
-        AND approved_by IS NOT NULL RETURNING id,name,os,persistent,approved_by,denied",
+        AND approved_by IS NOT NULL RETURNING id,name,os,persistent,approved_by,denied,verified_at",
         &[hash.as_str().into(), ms(at)],
     )
     .await?;
@@ -163,9 +168,14 @@ pub async fn poll(req: &mut Request, db: &D1Database) -> Api {
     let token = format!("kds1.{}.{}", grant.id, nonce());
     let ceiling = kiana_json::js_object::stringify(&serde_json::to_value(Ceiling::default())?);
     // The security journal trigger writes a second row. Check the device itself.
-    let inserted=one::<serde_json::Value>(db,"INSERT INTO devices(id,account_id,token_digest,name,os,persistent,ceiling,enrolled_at,expires_at)
-        VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",&[grant.id.as_str().into(),account.as_str().into(),digest(&token).into(),
-            grant.name.into(),grant.os.into(),grant.persistent.into(),ceiling.into(),ms(at),ms(at+ttl*1000)]).await?;
+    let inserted = one::<serde_json::Value>(
+        db,
+        "INSERT INTO devices(id,account_id,token_digest,name,os,persistent,ceiling,enrolled_at,expires_at,verified_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
+        &[grant.id.as_str().into(),account.as_str().into(),digest(&token).into(),
+            grant.name.into(),grant.os.into(),grant.persistent.into(),ceiling.into(),ms(at),ms(at+ttl*1000),
+            grant.verified_at.map_or(wasm_bindgen::JsValue::NULL,ms)],
+    ).await?;
     if inserted.is_none() {
         return Err(EXPIRED);
     }

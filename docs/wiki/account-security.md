@@ -15,3 +15,5 @@ python3 cloud/test/account_security_test.py
 cd cloud
 node --test test/account_security.test.mjs
 ```
+
+终端撤销另一台设备时，十分钟从批准配对的浏览器实际登录时算起。配对、轮询和续期不会刷新验证时间。旧设备缺少验证时间时，需要在网页重新登录后撤销其他设备。退出当前终端随时可用。

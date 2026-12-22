@@ -237,11 +237,11 @@ pub(super) async fn notice(
             if used.saturating_mul(100) < limit.saturating_mul(u64::from(percent)) {
                 continue;
             }
-            let inserted = run(db,
-                "INSERT OR IGNORE INTO model_quota_notices(account_id,window,started_ms,percent) VALUES (?,?,?,?)",
+            let inserted = one::<Value>(db,
+                "INSERT OR IGNORE INTO model_quota_notices(account_id,window,started_ms,percent) VALUES (?,?,?,?) RETURNING percent",
                 &[account.into(),window.name.into(),ms(window.start),percent.into()],
             ).await?;
-            if inserted == 1 {
+            if inserted.is_some() {
                 notices.push(format!("{}-{percent}", window.name));
             }
         }

@@ -58,6 +58,21 @@ fn network(raw: &str) -> Option<String> {
 /// A concise first line for recognized errors. Existing local diagnostics
 /// remain intact if the failure was unrelated to an HTTP provider.
 pub fn hint(message: &str) -> Option<String> {
+    if let Some(window) = message
+        .strip_prefix("Kiana Cloud ")
+        .and_then(|s| s.split_once(" quota reached (HTTP 429)"))
+        .and_then(|(name, _)| match name {
+            "daily" => Some("今日请求"),
+            "five-hour" => Some("当前五小时"),
+            "weekly" => Some("本周"),
+            "monthly" => Some("本月"),
+            _ => None,
+        })
+    {
+        return Some(format!(
+            "Kiana 托管模型{window}额度已用完。运行 kiana devices usage 查看用量，或用 /model 改用自己的上游。"
+        ));
+    }
     if message.contains("kiana_daily_limit") || message.contains("Kiana 托管模型今日请求额度已用完")
     {
         return Some("Kiana 托管模型今日请求额度已用完。运行 kiana devices usage 查看用量，或用 /model 改用自己的上游。".into());

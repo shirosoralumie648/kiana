@@ -76,7 +76,10 @@ test('catalog, per-account atomic allowance, streamed accounting and upstream is
   const race=await Promise.all(Array.from({length:4},()=>send(chat,{token,data})));
   assert.deepEqual(race.map(r=>r.status).sort(),[200,429,429,429]);
   assert.equal(calls.length,5);
-  const limited=await race.find(r=>r.status===429).json();
+  const rejected=race.find(r=>r.status===429);
+  assert.equal(rejected.headers.get('x-kiana-quota-notice'),'daily');
+  assert.equal(Number(rejected.headers.get('x-kiana-quota-reset-at'))%86400000,0);
+  const limited=await rejected.json();
   assert.equal(limited.error.code,'kiana_daily_limit');
   assert.match(limited.error.message,/额度已用完/);
   assert.equal((await usage({cookie:accountB.cookie})).requests,0);
@@ -131,6 +134,7 @@ test('the enrolled CLI uses hosted models, honors allowance, and hides them on l
   await waitFor(()=>limited.child.exitCode!==null,28000);
   assert.notEqual(await limited.done,0);
   assert.match(limited.out+limited.err,/额度已用完/);
+  assert.doesNotMatch(limited.out+limited.err,/正在第 .* 次重试/);
   assert.doesNotMatch(limited.out+limited.err,/"error":|kds1\.|operator-key/);
   assert.equal(f.calls.length,2);
   // Exhausting hosted calls must not block local credentials or inject a

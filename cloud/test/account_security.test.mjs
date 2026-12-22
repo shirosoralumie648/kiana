@@ -47,6 +47,12 @@ test('local account session listing, owner-scoped revoke, recent login and expor
   assert.equal((await send('/api/account/delete', {...owner,data:{confirm:'delete'}})).status, 403);
   assert.equal((await send(api + '/renew', {...owner,method:'POST'})).status, 200);
   assert.equal((await send('/api/account/delete', {...owner,data:{confirm:'delete'}})).status, 403);
+  const pairOnOldSession=await fixture.enroll(owner.cookie,'old login');
+  const revoke='/api/devices/'+credentials.id;
+  assert.equal((await send(revoke,{token:pairOnOldSession.token,method:'DELETE'})).status,403);
+  assert.equal((await send(revoke,{...owner,method:'DELETE'})).status,403);
+  assert.equal((await send('/api/auth/status',{token:credentials.token})).status,200);
+  assert.equal((await send('/api/devices/'+pairOnOldSession.id,{token:pairOnOldSession.token,method:'DELETE'})).status,204);
   const fresh = await browser(250);
   const requested = await (await send('/api/account/delete', {...fresh,data:{confirm:'delete'}})).json();
   assert.ok(requested.deletion.dueAt >= Date.now() + 6 * 86400_000);

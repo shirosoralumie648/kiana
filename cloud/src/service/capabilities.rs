@@ -53,6 +53,7 @@ pub(super) fn public(req: &Request, env: &Env) -> Option<Api> {
             "schema":1,"installTelemetry":"product","legacyInstall":false,
             "versionCheck":release(env).is_some(),"managedUpdates":false,
             "mcpClientMetadata":metadata_port(env).is_some(),"sessionViewer":false,"accountSecurity":true,
+            "noticeCenter":true,
         })));
     }
     if req.method() == Method::Get && path == "/api/report-install" {
@@ -92,6 +93,13 @@ pub(super) fn authorized_path(path: &str) -> bool {
             | "/api/account/security/revoke"
             | "/api/account/export"
             | "/api/account/delete"
+            | "/api/notices"
+            | "/api/notices/settings"
+            | "/api/notices/read"
+            | "/api/notices/emails"
+            | "/api/notices/emails/verify"
+            | "/api/notices/emails/resend"
+            | "/api/notices/wake"
             | "/api/usage"
             | "/api/usage/history"
             | "/api/usage/export"

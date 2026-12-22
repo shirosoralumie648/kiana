@@ -212,6 +212,7 @@ async fn rejects_body_ids_and_invalid_headers_preserving_other_providers() {
 #[tokio::test]
 async fn displays_only_known_quota_windows_and_normalized_times() {
     for (window, label) in [
+        ("daily", "daily"),
         ("five_hour", "five-hour"),
         ("weekly", "weekly"),
         ("monthly", "monthly"),

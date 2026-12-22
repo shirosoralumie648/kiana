@@ -11,6 +11,15 @@ self.addEventListener('fetch',event=>{
 });
 async function announce(){
   try{
+    const response=await fetch('/api/notices/wake',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
+    if(response.ok&&(await response.json()).notification===true){
+      await self.registration.showNotification('Kiana',{
+        body:'通知中心有更新。打开后查看。',icon:'/kiana-192.png',tag:'kiana-notices',data:{notices:true}
+      });
+      return;
+    }
+  }catch{}
+  try{
     const response=await fetch('/api/usage/quota/alert',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
     if(response.ok&&(await response.json()).notification===true){
       await self.registration.showNotification('Kiana',{
@@ -42,6 +51,7 @@ self.addEventListener('push',event=>event.waitUntil(announce()));
 self.addEventListener('notificationclick',event=>{
   event.notification.close();
   event.waitUntil((async()=>{
+    if(event.notification.data?.notices===true)return self.clients.openWindow('/notices');
     if(event.notification.data?.quota===true)return self.clients.openWindow('/usage');
     const ticket=event.notification.data?.ticket;
     if(typeof ticket==='string'&&/^[A-Za-z0-9_.-]{1,96}$/u.test(ticket))return self.clients.openWindow('/ticket?'+new URLSearchParams({id:ticket}));

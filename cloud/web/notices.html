@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>通知中心 · Kiana</title>
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console-theme.js"></script>
+  <script type="module" src="/notices.js"></script>
+</head>
+<body>
+<main class="console-page-content">
+  <p><a href="/settings">返回设置</a></p>
+  <h1>通知中心</h1>
+  <p id="notice-status" role="status"></p>
+  <p id="notice-login" hidden><a href="/api/auth/github?return=/notices">通过 GitHub 登录</a></p>
+  <section class="console-card">
+    <h2>站内消息</h2>
+    <label>类别 <select id="notice-category"><option value="">全部</option></select></label>
+    <ul id="notice-items"></ul>
+    <button id="notice-more" type="button" hidden>更早的通知</button>
+  </section>
+  <section class="console-card">
+    <h2>接收方式</h2>
+    <div id="notice-channels"></div>
+    <p>使用浏览器推送前，请在<a href="/pm">管家</a>开启推送。</p>
+    <form id="notice-quiet">
+      <p>免打扰期间延后邮件和推送。留空表示关闭。</p>
+      <label>开始 <input name="start" type="time"></label>
+      <label>结束 <input name="end" type="time"></label>
+      <button>保存免打扰设置</button>
+    </form>
+  </section>
+  <section class="console-card">
+    <h2>邮箱</h2>
+    <p id="notice-mail-disabled" hidden>此部署尚未启用邮件。</p>
+    <ul id="notice-emails"></ul>
+    <form id="notice-add-email">
+      <label>新邮箱 <input name="address" type="email" autocomplete="email" required maxlength="254"></label>
+      <button>发送验证邮件</button>
+    </form>
+    <form id="notice-verify" hidden>
+      <button>验证此邮箱</button>
+    </form>
+  </section>
+  <section class="console-card">
+    <h2>近期投递记录</h2>
+    <ul id="notice-delivery"></ul>
+  </section>
+</main>
+</body>
+</html>

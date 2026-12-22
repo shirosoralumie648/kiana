@@ -1,0 +1,279 @@
+//! Account-scoped notification preferences, inbox, and delivery scheduling.
+mod delivery;
+mod emails;
+mod mail;
+
+pub(super) use delivery::sweep;
+
+use crate::domain::{digest, valid_id};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use worker::{D1Database, Env, Method, Request, Response};
+
+use super::auth::{self, Principal};
+use super::db::{ms, one, rate, run, stmt};
+use super::http::*;
+
+const CATEGORIES: [&str; 5] = ["action", "billing", "security", "progress", "product"];
+
+pub(super) async fn route(
+    req: &mut Request,
+    env: &Env,
+    db: &D1Database,
+    user: &Principal,
+    origin: &str,
+) -> Api {
+    user.browser()?;
+    if req.headers().get("Sec-Fetch-Site")?.as_deref() == Some("cross-site")
+        || req
+            .headers()
+            .get("X-Kiana-Account")?
+            .is_some_and(|id| id != user.account_id)
+        || (req.method() != Method::Get && !is_same_origin(req, origin)?)
+    {
+        return Err(DENIED);
+    }
+    let account = user.account_id.as_str();
+    match (req.method(), req.path().as_str()) {
+        (Method::Get, "/api/notices") => list(req, db, account).await,
+        (Method::Get, "/api/notices/settings") => settings(db, env, account).await,
+        (Method::Put, "/api/notices/settings") => save_settings(req, db, account).await,
+        (Method::Post, "/api/notices/read") => read(req, db, account).await,
+        (Method::Post, "/api/notices/wake") => acknowledge_wake(req, db, account).await,
+        (Method::Post, "/api/notices/emails/verify") => emails::verify(req, db, account).await,
+        (Method::Post, "/api/notices/emails" | "/api/notices/emails/resend") => {
+            auth::require_recent(req, db, user).await?;
+            emails::send_verification(req, env, db, account, origin).await
+        }
+        (Method::Put | Method::Delete, "/api/notices/emails") => {
+            auth::require_recent(req, db, user).await?;
+            emails::edit(req, db, account).await
+        }
+        _ => Err(NOT_FOUND),
+    }
+}
+
+async fn acknowledge_wake(req: &Request, db: &D1Database, account: &str) -> Api {
+    let session = digest(&cookie(req, auth::COOKIE)?.ok_or(UNAUTHORIZED)?);
+    let found = one::<Value>(db,"DELETE FROM notice_push_pending WHERE session_digest=?1
+        AND EXISTS(SELECT 1 FROM browser_sessions WHERE digest=?1 AND account_id=?2) RETURNING at_ms",
+        &[session.into(),account.into()]).await?;
+    let pending = found
+        .and_then(|row| row["at_ms"].as_u64())
+        .is_some_and(|at| now().saturating_sub(at) < 2 * 60 * 60_000);
+    json(json!({"notification":pending}))
+}
+
+async fn list(req: &Request, db: &D1Database, account: &str) -> Api {
+    let url = req.url()?;
+    let category = query(&url, "category").unwrap_or_default();
+    if !category.is_empty() && !CATEGORIES.contains(&category.as_str()) {
+        return Err(INVALID);
+    }
+    let before = query(&url, "before")
+        .map(|v| v.parse::<u64>().map_err(|_| INVALID))
+        .transpose()?
+        .unwrap_or(9_007_199_254_740_991);
+    let mut rows = stmt(
+        db,
+        "SELECT id,category,kind,at_ms AS at,read_at AS readAt
+        FROM notice_events WHERE account_id=?1 AND in_inbox=1 AND id<?2 AND (?3='' OR category=?3)
+        ORDER BY id DESC LIMIT 51",
+        &[account.into(), ms(before), category.into()],
+    )?
+    .all()
+    .await?
+    .results::<Value>()?;
+    let more = rows.len() > 50;
+    rows.truncate(50);
+    let next = if more {
+        rows.last().and_then(|r| r["id"].as_u64())
+    } else {
+        None
+    };
+    json(json!({"items":rows,"before":next}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    id: u64,
+}
+
+async fn read(req: &mut Request, db: &D1Database, account: &str) -> Api {
+    let input: Read = body(req, 128).await?;
+    let found: Option<Value> = one(
+        db,
+        "UPDATE notice_events SET read_at=coalesce(read_at,?3)
+        WHERE account_id=?1 AND id=?2 AND in_inbox=1 RETURNING id",
+        &[account.into(), ms(input.id), ms(now())],
+    )
+    .await?;
+    found.ok_or(NOT_FOUND)?;
+    Ok(Response::empty()?.with_status(204))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Settings {
+    Channels {
+        category: String,
+        inbox: bool,
+        email: bool,
+        push: bool,
+    },
+    Quiet {
+        start: Option<i32>,
+        end: Option<i32>,
+        offset: i32,
+    },
+}
+
+async fn settings(db: &D1Database, env: &Env, account: &str) -> Api {
+    let preferences = stmt(
+        db,
+        "SELECT category,inbox,email,push FROM notice_preferences WHERE account_id=?",
+        &[account.into()],
+    )?
+    .all()
+    .await?
+    .results::<Value>()?;
+    let emails = stmt(
+        db,
+        "SELECT id,address,billing,verified_at AS verifiedAt,blocked_reason AS blockedReason
+        FROM notice_emails WHERE account_id=? ORDER BY created_at,id",
+        &[account.into()],
+    )?
+    .all()
+    .await?
+    .results::<Value>()?;
+    let quiet = one::<Value>(
+        db,
+        "SELECT start_minute AS start,end_minute AS end,offset_minute AS offset
+        FROM notice_quiet WHERE account_id=?",
+        &[account.into()],
+    )
+    .await?;
+    let delivery = stmt(
+        db,
+        "SELECT category,channel,state,last_result AS result,updated_at AS at
+        FROM notice_delivery WHERE account_id=? AND updated_at IS NOT NULL
+        ORDER BY updated_at DESC,id LIMIT 20",
+        &[account.into()],
+    )?
+    .all()
+    .await?
+    .results::<Value>()?;
+    json(
+        json!({"categories":CATEGORIES,"preferences":preferences,"emails":emails,"quiet":quiet,
+        "mailEnabled":mail::client(env).is_some(),"delivery":delivery}),
+    )
+}
+
+async fn save_settings(req: &mut Request, db: &D1Database, account: &str) -> Api {
+    match body(req, 512).await? {
+        Settings::Channels {
+            category,
+            inbox,
+            email,
+            push,
+        } => {
+            if !CATEGORIES.contains(&category.as_str())
+                || (matches!(category.as_str(), "security" | "billing") && !inbox)
+            {
+                return Err(INVALID);
+            }
+            run(db,"INSERT INTO notice_preferences VALUES(?1,?2,?3,?4,?5)
+                ON CONFLICT(account_id,category) DO UPDATE SET inbox=excluded.inbox,email=excluded.email,push=excluded.push",
+                &[account.into(),category.into(),ms(u64::from(inbox)),ms(u64::from(email)),ms(u64::from(push))]).await?;
+        }
+        Settings::Quiet { start, end, offset } => {
+            if !(-840..=840).contains(&offset)
+                || !match (start, end) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        (0..1440).contains(&a) && (0..1440).contains(&b) && a != b
+                    }
+                    _ => false,
+                }
+            {
+                return Err(INVALID);
+            }
+            use wasm_bindgen::JsValue;
+            run(
+                db,
+                "INSERT INTO notice_quiet VALUES(?1,?2,?3,?4)
+                ON CONFLICT(account_id) DO UPDATE SET start_minute=excluded.start_minute,
+                end_minute=excluded.end_minute,offset_minute=excluded.offset_minute",
+                &[
+                    account.into(),
+                    start.map_or(JsValue::NULL, Into::into),
+                    end.map_or(JsValue::NULL, Into::into),
+                    offset.into(),
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(Response::empty()?.with_status(204))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Event {
+    account: String,
+    kind: String,
+    event: String,
+}
+
+pub(super) async fn ingest(req: &mut Request, env: &Env, db: &D1Database) -> Api {
+    authenticate_hook(req, env, "KIANA_NOTICE_EVENT_TOKEN")?;
+    let event: Event = body(req, 512).await?;
+    let category = match event.kind.as_str() {
+        "invitation" => "action",
+        "billing_due" | "balance_low" => "billing",
+        "task_progress" => "progress",
+        "product_announcement" => "product",
+        _ => return Err(INVALID),
+    };
+    if !valid_id(&event.account)
+        || event.event.is_empty()
+        || event.event.len() > 80
+        || !event
+            .event
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(INVALID);
+    }
+    // Source identifiers are hashed before storage. Neither a provider payload
+    // nor a recipient address is accepted in this endpoint.
+    let source = format!("hook_{}", digest(&event.event));
+    run(db,"INSERT OR IGNORE INTO notice_events(account_id,category,kind,source_id,at_ms,in_inbox)
+        SELECT a.id,?2,?3,?4,?5,coalesce(p.inbox,1) FROM accounts a
+        LEFT JOIN notice_preferences p ON p.account_id=a.id AND p.category=?2
+        WHERE a.id=?1 AND NOT EXISTS(SELECT 1 FROM account_deletions d WHERE d.account_id=a.id AND d.started_at IS NOT NULL)",
+        &[event.account.into(),category.into(),event.kind.into(),source.into(),ms(now())]).await?;
+    Ok(Response::empty()?.with_status(204))
+}
+
+fn authenticate_hook(req: &Request, env: &Env, secret: &str) -> Api<()> {
+    let configured = env.secret(secret).map_err(|_| NOT_FOUND)?.to_string();
+    let seen = req
+        .headers()
+        .get("X-Kiana-Notice-Token")?
+        .ok_or(NOT_FOUND)?;
+    if !(32..=512).contains(&configured.len())
+        || seen.len() > 512
+        || digest(&configured)
+            .bytes()
+            .zip(digest(&seen).bytes())
+            .fold(0, |acc, (a, b)| acc | (a ^ b))
+            != 0
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(())
+}
+
+pub(super) use mail::callback;

@@ -117,10 +117,17 @@ pub fn finish(result: Api) -> worker::Result<Response> {
 pub(super) fn finish_response(result: Api, public_catalog: bool) -> worker::Result<Response> {
     let mut response = match result {
         Ok(r) => r,
-        Err(Fault(429,"kiana_daily_limit"))=>{
-            json(json!({"error":{"type":"insufficient_quota","code":"kiana_daily_limit",
+        Err(Fault(429, "kiana_daily_limit")) => {
+            let mut reply = json(json!({"error":{"type":"insufficient_quota","code":"kiana_daily_limit",
                 "message":"Kiana 托管模型今日请求额度已用完，请稍后再试或用 /model 改用自己的上游。"}}))
-                .map_err(|_|worker::Error::RustError("response failure".into()))?.with_status(429)
+                .map_err(|_|worker::Error::RustError("response failure".into()))?.with_status(429);
+            // The CLI keeps only validated headers for hosted failures.
+            reply.headers_mut().set("X-Kiana-Quota-Notice", "daily")?;
+            let reset = (now() / 86_400_000 + 1) * 86_400_000;
+            reply
+                .headers_mut()
+                .set("X-Kiana-Quota-Reset-At", &reset.to_string())?;
+            reply
         }
         Err(Fault(status, code)) => {
             let mut r = json(json!({"error":code}))

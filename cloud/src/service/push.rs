@@ -241,7 +241,9 @@ async fn send(db: D1Database, keys: Keys, targets: Vec<Target>) {
             let delivery = wake(&t.endpoint, &keys.secret, &keys.public, &keys.subject).await;
             super::ops::dependency(
                 super::ops::Dependency::Push,
-                delivery.as_ref().is_ok_and(|status| (200..300).contains(status)),
+                delivery
+                    .as_ref()
+                    .is_ok_and(|status| (200..300).contains(status)),
             );
             if matches!(delivery, Ok(404 | 410)) {
                 let _ = run(
@@ -254,6 +256,13 @@ async fn send(db: D1Database, keys: Keys, targets: Vec<Target>) {
         }
     }))
     .await;
+}
+
+pub(super) enum NoticeWake {
+    Sent,
+    NoTarget,
+    Temporary,
+    Rejected,
 }
 
 pub(super) async fn quota_wake(env: &Env, account: &str, raised_at: u64) -> Api<()> {
@@ -279,6 +288,96 @@ pub(super) async fn quota_wake(env: &Env, account: &str, raised_at: u64) -> Api<
         .collect();
     send(db, keys, targets).await;
     Ok(())
+}
+
+pub(super) async fn notice_wake(env: &Env, account: &str, at: u64) -> Api<NoticeWake> {
+    let Some(keys) = keys(env) else {
+        return Ok(NoticeWake::NoTarget);
+    };
+    let db = env.d1("DB")?;
+    let targets: Vec<Target> = stmt(
+        &db,
+        "SELECT p.session_digest,p.endpoint FROM pm_push p
+        JOIN browser_sessions s ON s.digest=p.session_digest
+        WHERE s.account_id=?1 AND s.expires_at>?2 AND p.expires_at>?2 LIMIT 20",
+        &[account.into(), ms(at)],
+    )?
+    .all()
+    .await?
+    .results()?;
+    let targets: Vec<_> = targets
+        .into_iter()
+        .filter(|target| endpoint(&target.endpoint, env).is_ok())
+        .collect();
+    if targets.is_empty() {
+        return Ok(NoticeWake::NoTarget);
+    }
+    let pending = targets
+        .iter()
+        .map(|target| {
+            stmt(
+                &db,
+                "INSERT INTO notice_push_pending(session_digest,at_ms)
+        SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM pm_push WHERE session_digest=?1)
+        ON CONFLICT(session_digest) DO UPDATE SET at_ms=max(at_ms,excluded.at_ms)",
+                &[target.session_digest.as_str().into(), ms(at)],
+            )
+        })
+        .collect::<Api<Vec<_>>>()?;
+    db.batch(pending).await?;
+    let outcomes = futures::future::join_all(targets.iter().map(|target| async {
+        let delivery = wake(&target.endpoint, &keys.secret, &keys.public, &keys.subject).await;
+        let accepted = delivery
+            .as_ref()
+            .is_ok_and(|status| (200..300).contains(status));
+        super::ops::dependency(super::ops::Dependency::Push, accepted);
+        if !accepted {
+            let _ = run(
+                &db,
+                "DELETE FROM notice_push_pending WHERE session_digest=?1 AND at_ms=?2",
+                &[target.session_digest.as_str().into(), ms(at)],
+            )
+            .await;
+        }
+        match delivery {
+            Ok(200..=299) => NoticeWake::Sent,
+            Ok(404 | 410) => {
+                let _ = run(
+                    &db,
+                    "DELETE FROM pm_push WHERE session_digest=? AND endpoint=?",
+                    &[
+                        target.session_digest.as_str().into(),
+                        target.endpoint.as_str().into(),
+                    ],
+                )
+                .await;
+                NoticeWake::NoTarget
+            }
+            Err(_) | Ok(408 | 425 | 429 | 500..=599) => NoticeWake::Temporary,
+            _ => NoticeWake::Rejected,
+        }
+    }))
+    .await;
+    Ok(
+        if outcomes
+            .iter()
+            .any(|result| matches!(result, NoticeWake::Sent))
+        {
+            NoticeWake::Sent
+        } else if outcomes
+            .iter()
+            .any(|result| matches!(result, NoticeWake::Temporary))
+        {
+            NoticeWake::Temporary
+        } else if outcomes
+            .iter()
+            .any(|result| matches!(result, NoticeWake::Rejected))
+        {
+            NoticeWake::Rejected
+        } else {
+            NoticeWake::NoTarget
+        },
+    )
 }
 
 pub(super) async fn quota_push_settings(req: &mut Request, env: &Env, user: &Principal) -> Api {

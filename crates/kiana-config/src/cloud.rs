@@ -248,7 +248,12 @@ pub async fn account_request(request: RequestBuilder) -> Result<Value, String> {
     match status {
         204 => return Ok(Value::Null),
         200..=299 => {}
-        401 | 403 => return Err("设备登录已过期或被吊销，请运行 kiana login --device-code".into()),
+        401 => return Err("设备登录已过期或被吊销，请运行 kiana login --device-code".into()),
+        403 => {
+            return Err(
+                "当前设备没有操作权限。如需撤销其他设备，请在网页重新登录后打开设备页。".into(),
+            );
+        }
         429 => return Err("请求过于频繁或云端额度已用完，请稍后重试或查看用量".into()),
         _ => return Err(format!("云端请求失败（HTTP {status}）")),
     }
