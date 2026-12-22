@@ -309,6 +309,20 @@ impl AgentSession {
 
     // -- memory -------------------------------------------------------------
 
+    /// 只在同一受信项目的 Agent 中处理用户明确要求的历史会话预览。
+    pub async fn memory_history_command(&self, args: &str) -> Result<String, String> {
+        if !self.is_idle() || self.core.is_pm() || !self.core.settings_manager.is_project_trusted()
+        {
+            return Err("请在空闲且受信的项目 Agent 中查找旧会话。".into());
+        }
+        let memory = self.core.memory.clone().ok_or("请先启用项目记忆。")?;
+        let destination = self.core.history_destination();
+        let args = args.to_owned();
+        tokio::task::spawn_blocking(move || memory.history_command(&destination, &args))
+            .await
+            .map_err(|_| "历史查询未完成。".to_string())?
+    }
+
     /// 当前会话的持久记忆管理入口，禁用记忆时也可查看已有数据。
     pub fn memory_admin(&self) -> crate::memory_admin::MemoryAdmin {
         crate::memory_admin::MemoryAdmin::for_session(
@@ -387,5 +401,38 @@ impl AgentSession {
     /// 配置层加载、严格校验和权限规则诊断，含适用的文件位置与配置键路径。
     pub fn settings_config_diagnostics(&self) -> Vec<String> {
         self.core.config_diagnostics()
+    }
+}
+
+impl Core {
+    pub(super) fn history_destination(&self) -> String {
+        self.with_session(|manager| {
+            format!(
+                "{}:{}",
+                manager.get_session_id(),
+                manager.get_leaf_id().unwrap_or_default()
+            )
+        })
+    }
+
+    pub(super) async fn recall_for_turn(
+        &self,
+        memory: &Arc<SessionMemory>,
+        query: Option<&str>,
+    ) -> Result<Option<String>, AgentSessionError> {
+        let recalled = if let Some(query) = query {
+            memory.recall(query).await
+        } else {
+            None
+        };
+        let destination = self.history_destination();
+        let trusted = !self.is_pm() && self.settings_manager.is_project_trusted();
+        let history = memory
+            .take_history(&destination, trusted)
+            .map_err(AgentSessionError::Other)?;
+        Ok(match (recalled, history) {
+            (Some(regular), Some(archive)) => Some(format!("{regular}\n{archive}")),
+            (left, right) => left.or(right),
+        })
     }
 }

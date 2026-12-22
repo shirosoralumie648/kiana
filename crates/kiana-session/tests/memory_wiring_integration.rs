@@ -534,10 +534,11 @@ async fn extraction_allowed_without_ui_by_default() {
         let paths = ScopePaths::project_at(workspace.path());
         let sessions = workspace.path().join("sessions");
         fs::create_dir_all(&sessions).unwrap();
+        let fact = "Release cadence: Tuesdays.\nWhy: team availability.\nHow to apply: plan Tuesday releases.";
         let mut persisted = SessionManager::create(workspace.path().to_str().unwrap(), sessions.to_str(), None).unwrap();
         persisted.append_message(AgentMessage::Standard(Message::User(UserMessage {
             role: UserRole::User,
-            content: UserContent::Text("Remember our Tuesday release cadence".into()),
+            content: UserContent::Text(fact.into()),
             timestamp: 1,
         }))).unwrap();
         persisted.append_message(AgentMessage::Standard(Message::Assistant(faux_assistant_message(
@@ -562,13 +563,17 @@ async fn extraction_allowed_without_ui_by_default() {
             "name": "release cadence",
             "description": "Tuesday releases",
             "type": "project",
-            "body": "Fact: release on Tuesdays.\nWhy: team availability.\nHow to apply: plan Tuesday releases.",
+            "body": fact,
+            "evidence": {"quote":fact, "kind":"confirmed", "message":0},
         });
         let mut operation = entry.clone();
         operation["action"] = json!("upsert");
+        let unsupported = json!({"name":"unsupported", "type":"user", "body":"Ship on Fridays", "description":"unsupported"});
+        let mut rejected = unsupported.clone();
+        rejected["action"] = json!("upsert");
         harness.set_responses(vec![
-            faux_text_response(json!({"memories": [entry]}).to_string()),
-            faux_text_response(json!({"operations": [operation]}).to_string()),
+            faux_text_response(json!({"memories": [entry, unsupported]}).to_string()),
+            faux_text_response(json!({"operations": [operation, rejected]}).to_string()),
         ]);
 
         let extraction_state = FileExtractionStore::for_scope(&paths, MemoryConfig::default().lock_timeout);
@@ -584,6 +589,8 @@ async fn extraction_allowed_without_ui_by_default() {
             harness.get_pending_response_count(),
         );
         assert_applied_add(&paths, "release-cadence", "extraction");
+        assert!(!paths.entry_path("unsupported").exists());
+        assert!(fs::read_to_string(paths.entry_path("release-cadence")).unwrap().contains(fact));
         let index = fs::read_to_string(paths.root.join("MEMORY.md")).unwrap();
         assert!(index.contains("<!-- revision: 1 -->"), "{index}");
         harness.cleanup();

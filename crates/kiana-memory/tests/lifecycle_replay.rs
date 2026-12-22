@@ -128,7 +128,7 @@ async fn lifecycle_replay_from_reopened_storage() {
                     );
                 }
             }
-            if std::env::var_os("KIANA_EXPORT_MEMORY_FIXTURES").is_some() {
+            if std::env::var_os("KIANA_TEST_EXPORT_MEMORY_FIXTURES").is_some() {
                 let row = json!({"case":case["id"],"condition":condition,"checkpoints":checkpoints,
                     "stored":checkpoints.last().unwrap(),"receipt":receipt,"synthetic_context":context});
                 println!("KIANA_LIFECYCLE {}", kiana_json::stringify_native(&row));

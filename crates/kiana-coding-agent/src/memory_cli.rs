@@ -197,6 +197,12 @@ pub(crate) async fn terminal(
     session: &kiana_session::AgentSession,
     args: &str,
 ) -> Result<String, String> {
+    if matches!(
+        args.split_whitespace().next(),
+        Some("history" | "history-use" | "history-cancel")
+    ) {
+        return session.memory_history_command(args).await;
+    }
     let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
     let (command, json) = Command::parse(&args).ok_or(USAGE)?;
     if matches!(command, Command::Edit(..)) {
@@ -204,7 +210,7 @@ pub(crate) async fn terminal(
     }
     if matches!(command, Command::Help) {
         return Ok(format!(
-            "{USAGE}\n终端界面使用 /memory check 检查其他记忆，选好范围再输入文字。"
+            "{USAGE}\n终端界面使用 /memory check 检查其他记忆，选好范围再输入文字。\n在受信项目 Agent 中可用 /memory history、/memory history-use <预览码> 和 /memory history-cancel。"
         ));
     }
     if matches!(command, Command::Recall(..))

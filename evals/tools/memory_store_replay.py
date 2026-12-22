@@ -15,7 +15,7 @@ def observations(test_args, marker):
     result = subprocess.run(
         ["cargo", "test", "--offline", "--locked", "-p", "kiana-memory", *test_args,
          "--", "--nocapture"], check=True, text=True, stdout=subprocess.PIPE,
-        env=dict(os.environ, KIANA_EXPORT_MEMORY_FIXTURES="1"),
+        env=dict(os.environ, KIANA_TEST_EXPORT_MEMORY_FIXTURES="1"),
     )
     rows = [json.loads(line.removeprefix(marker)) for line in result.stdout.splitlines()
             if line.startswith(marker)]
@@ -80,7 +80,7 @@ def coverage_scores(rows):
 
 
 def coverage(chat):
-    rows = observations(["--lib", "coverage_replay"], "KIANA_COVERAGE ")
+    rows = observations(["--lib", "coverage_replay"], "KIANA_TEST_COVERAGE ")
     cases = {"deploy", "finance", "maintenance", "single", "ambiguous", "conflict"}
     modes = ("bm25", "coverage")
     stats = {}

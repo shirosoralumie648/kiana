@@ -280,6 +280,7 @@ impl MemorySelector for ProviderMemorySelector {
 // ---------------------------------------------------------------------------
 
 mod admission;
+mod history;
 
 /// Phase 1 proposes literal, speaker-bound claims.
 struct ProviderPhase1Extractor {
@@ -712,6 +713,7 @@ pub(crate) struct SessionMemory {
     model: Mutex<Option<Arc<dyn MemoryModelBridge>>>,
     session_source: SessionFileSource,
     last_extraction: Mutex<Option<ExtractionOutcome>>,
+    history: Mutex<Option<history::Pending>>,
 }
 
 impl SessionMemory {
@@ -851,6 +853,7 @@ impl SessionMemory {
             model: Mutex::new(None),
             session_source: SessionFileSource::new(session_dir, Some(cwd.to_string())),
             last_extraction: Mutex::new(None),
+            history: Mutex::new(None),
         })))
     }
 

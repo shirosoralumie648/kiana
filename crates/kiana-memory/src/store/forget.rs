@@ -292,3 +292,25 @@ pub fn read_tombstones(path: &Path) -> MemoryResult<Vec<TombstoneRecord>> {
     }
     Ok(records)
 }
+
+impl MemoryStore {
+    /// 返回允许查找的历史边界。遗忘时间之前的会话没有逐消息排除证明，
+    /// 存在失效或停用条目时也无法安全核对正文，因此返回 `None` 并拒绝查找。
+    pub fn history_cutoff(&self, now: u64) -> MemoryResult<Option<u64>> {
+        self.with_read_lock(|_| {
+            let entries = self.load_entries_with_backups(false)?;
+            if !entries.blocked.is_empty()
+                || entries
+                    .entries
+                    .iter()
+                    .any(|entry| entry.is_withheld_at(now))
+            {
+                return Ok(None);
+            }
+            let removed = read_tombstones(&self.paths.tombstone_path)?;
+            Ok(Some(
+                removed.iter().map(|r| r.forgotten_at_ms).max().unwrap_or(0),
+            ))
+        })
+    }
+}

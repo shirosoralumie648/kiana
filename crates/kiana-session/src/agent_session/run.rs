@@ -482,12 +482,16 @@ impl Core {
             }
         }
         // 自动召回属于当前项目。Home 只接收用户授权的个人偏好和受限的 Work 摘要。
+        // 即使这条消息没有普通召回查询，也要消费一次性历史授权，避免延后到下一轮。
         // 消息在 `handle_agent_event` 的 MessageEnd 分支被识别并跳过持久化；它只
         // 参与当前请求，不会变成用户真实输入。
-        if !self.on_pm_home()
-            && let Some(query) = &recall_query
-            && let Some(memory) = &self.memory
-            && let Some(content) = memory.recall(query).await
+        let query = if self.on_pm_home() {
+            None
+        } else {
+            recall_query.as_deref()
+        };
+        if let Some(memory) = &self.memory
+            && let Some(content) = self.recall_for_turn(memory, query).await?
         {
             let memory_message = AgentMessage::Standard(Message::User(UserMessage {
                 role: UserRole::User,
