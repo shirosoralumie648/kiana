@@ -388,8 +388,10 @@ class Skills(agent.Terminal):
         self.send("/skills", "/skill:foo")
         self.key("\x14", "已停用")
         self.key(ESC,"Ctrl+P 命令")
-        self.send("disabled-check", "确认完成")
+        frame = self.send("disabled-check", "确认完成")
         self.assertNotIn("available-check-foo", json.dumps(self.requests[-1]))
+        if "描述任务" not in frame:
+            self.expect("描述任务")
         self.send("/skills", "已停用")
         self.key("\x14", "已启用")
         self.key("\r", "Enter 执行命令")
