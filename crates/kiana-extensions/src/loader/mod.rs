@@ -228,9 +228,9 @@ pub use runtime_snapshot::{create_extension_runtime, create_extension_runtime_sh
 pub(crate) use runtime_state::cancel_runtime_bridges;
 pub use runtime_state::{
     PendingProviderConfigError, ProviderRuntimeActions, RuntimeCreateContextFn, RuntimeShared,
-    bind_runtime_actions, bind_runtime_create_context, bind_runtime_provider_actions,
-    bind_runtime_refresh_tools, bind_runtime_tool_output_schema, runtime_flag_values,
-    runtime_invalidate, runtime_pending_native_provider_registrations,
+    ToolOutputSchemaLookup, bind_runtime_actions, bind_runtime_create_context,
+    bind_runtime_provider_actions, bind_runtime_refresh_tools, bind_runtime_tool_output_schema,
+    runtime_flag_values, runtime_invalidate, runtime_pending_native_provider_registrations,
     runtime_pending_provider_registrations, runtime_pending_virtual_model_registrations,
     runtime_provider_config_errors, runtime_set_flag_value, runtime_stale_message,
     take_runtime_pending_native_provider_registrations,

@@ -1268,10 +1268,7 @@ impl Drop for ExtensionRunner {
 }
 
 impl ExtensionRunner {
-    pub fn set_tool_output_schema_lookup(
-        &self,
-        lookup: Arc<dyn Fn(String) -> Option<kiana_ai::types::JsonValue> + Send + Sync>,
-    ) {
+    pub fn set_tool_output_schema_lookup(&self, lookup: loader::ToolOutputSchemaLookup) {
         loader::bind_runtime_tool_output_schema(self.core.runtime(), lookup);
     }
 

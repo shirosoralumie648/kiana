@@ -55,7 +55,7 @@ fn build_definition(state: &SharedState, name: &str, entry: &CatalogTool) -> Too
         let state = state_for_client.clone();
         let server = server_for_client.clone();
         let tool = tool_for_client.clone();
-        let schema = schema_for_client.clone();
+        let schema = schema_for_client;
         Box::pin(async move {
             let disabled =
                 || McpTransportError::new(format!("MCP server \"{server}\" is disabled."));

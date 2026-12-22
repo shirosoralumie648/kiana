@@ -22,6 +22,10 @@ use super::loader_messages::{DEFAULT_STALE_MESSAGE, NOT_INITIALIZED_MESSAGE, loc
 /// `runtime.createContext` 的工厂（`Send + Sync`：`ExtensionRuntime` 结构体在 `Arc` 里共享）。
 pub type RuntimeCreateContextFn = Arc<dyn Fn() -> Arc<dyn ExtensionContextApi> + Send + Sync>;
 
+/// Host-owned lookup for a registered tool's current output contract.
+pub type ToolOutputSchemaLookup =
+    Arc<dyn Fn(String) -> Option<kiana_ai::types::JsonValue> + Send + Sync>;
+
 /// 全部可变的 runtime 状态（TS 的 `ExtensionRuntime` 对象本体）。
 ///
 /// 字段与 `kiana-ext-api` 的 [`ExtensionRuntime`] 一一对应；差异在于这里是可共享可变的
@@ -41,8 +45,7 @@ pub struct RuntimeShared {
     next_subscription_id: AtomicU64,
     /// 绑定后的动作（`bindCore` 之前为 `None`）。
     pub(super) actions: Mutex<Option<kiana_ext_api::types::ExtensionActions>>,
-    output_schema_lookup:
-        Mutex<Option<Arc<dyn Fn(String) -> Option<kiana_ai::types::JsonValue> + Send + Sync>>>,
+    output_schema_lookup: Mutex<Option<ToolOutputSchemaLookup>>,
     refresh_tools: Mutex<Option<RefreshToolsHandler>>,
     create_context: Mutex<Option<RuntimeCreateContextFn>>,
     /// MCP server 注册表（`Clone` 是共享别名；TS 的 `runtime.mcpServers` 是同一个对象）。
@@ -454,7 +457,7 @@ pub fn bind_runtime_actions(
 
 pub fn bind_runtime_tool_output_schema(
     runtime: &Arc<ExtensionRuntime>,
-    lookup: Arc<dyn Fn(String) -> Option<kiana_ai::types::JsonValue> + Send + Sync>,
+    lookup: ToolOutputSchemaLookup,
 ) {
     *lock(&shared_of(runtime).output_schema_lookup) = Some(lookup);
 }
