@@ -6,7 +6,7 @@
 
 子代理（subagent）是由父会话派生出的独立代理实例：它有自己的 system prompt、工具集合、transcript、turn/token 预算和终态，运行结束后把结构化结果交回调用方。本页说明 Kiana 当前版本中子代理的定义方式、创建与恢复协议、权限收窄、结果格式、工作区隔离和后台任务边界。
 
-> **当前状态（先读这一节）**：`kiana-session` 已实现子代理运行时（`crates/kiana-session/src/subagent/`）、定义加载器和 opt-in 的 `task` 工具。普通文件操作工具默认激活，但 `task` 默认不激活；在 CLI/TUI 中通过 `--tools +task` 或 settings 的 `defaultTools` 加上 `task` 后，模型可按任务委派子代理。没有独立的子代理 CLI 子命令。下面的“快速开始”先介绍通用宿主 API；只使用 CLI/TUI 时，启用 `task` 即可使用内置或自定义定义。
+> 具备委派能力的本地会话使用默认工具集且没有设置 `defaultTools` 时，默认启用 `task`、`task_send`、`task_wait`、`task_interrupt` 和 `task_resume`。模型可以委派任务、追加消息、等待、停止或恢复子代理。显式工具列表、`--exclude-tools` 和宿主权限仍可限制该组工具。
 
 版本说明：`kiana --version` 输出 workspace 包版本，由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
 
@@ -38,7 +38,7 @@ Host 异常退出后，未结算的执行者只能查看最后保存的检查点
 
 ## 快速开始（宿主 API）
 
-`task` 工具由宿主注册但默认不激活。CLI/TUI 用户可用 `kiana --tools +task` 启用，或在 settings 的 `defaultTools` 中加入 `task`；下面的流程则面向嵌入 `kiana-session` 的 Rust 宿主。
+CLI/TUI 可在普通本地会话中直接委派。如果自行指定 `defaultTools` 或启动工具列表，请按需加入委派工具。以下步骤面向嵌入 `kiana-session` 的 Rust 宿主。
 
 ### 1. 写一个定义文件
 
@@ -118,7 +118,7 @@ let outcome = session
 | `user` | `<agentDir>/agents`（默认 `~/.kiana/agent/agents`） | 是 | 用户级定义 |
 | `project` | `<cwd>/.kiana/agents` | 仅项目受信任时 | 项目级定义 |
 | `policy` | `/etc/kiana/agents` | 仅 Unix | 系统策略目录 |
-| `flag` | 宿主调用 `add_flag_json` | 否 | 代码保留了 `--agents <json>` 形状的库入口（未在 `--help` 中列出，Kiana 核心不解析；可能作为扩展 flag 暂存） |
+| `flag` | `--agents <json>` 或 `--agents @<文件>`，也可由宿主添加 | 否 | 接受以子代理名称为键的 JSON 对象；定义仅在本次启动中生效 |
 
 覆盖优先级固定为 `builtin < plugin < user < project < policy < flag`，与目录添加顺序无关；同名定义以后者为准。
 
@@ -430,8 +430,8 @@ SDK 的 `AgentSession::context_shadow(options)` 仍提供 token 和分段差异�
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 在 TUI/CLI 里模型没有 `task` 工具 | `task` 是 opt-in，默认工具集不包含它 | 启动时加 `--tools +task`，或在 `defaultTools` 中加入 `task`；没有独立的子代理 CLI 子命令 |
-| `kiana --agents ...` 没有加载子代理 | Kiana 核心不解析 `--agents`；只有 `AgentDefinitionLoader::add_flag_json` 这个库入口 | 改用 Markdown 定义文件，或由宿主调用库 API；不要依赖 `--agents` |
+| 在 TUI/CLI 里模型没有 `task` 工具 | 显式工具列表或排除规则限制了委派，或宿主没有提供本地派工能力 | 核对 `defaultTools`、`--tools`、`--exclude-tools` 与宿主权限；在显式列表中加入所需的委派工具 |
+| `kiana --agents ...` 没有加载子代理 | 参数未传给当前会话，或内联 JSON、文件内容没有按名称定义子代理 | 用 `--agents <json>` 或 `--agents @<文件>` 启动，在 `/agents` 查看本会话的定义来源 |
 | 定义文件没有被加载 | 加载器只在宿主调用 `load()`/`spawn_named_subagent` 时读取。未受信时跳过 `<cwd>/.kiana/agents` | 检查定义文件路径及 `AgentDefinitionLoadReport::errors`。项目未受信时用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定。在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源 |
 | 定义文件报 unknown frontmatter field | 解析器只接受上表字段，且大小写敏感 | 删除或改正字段名；多行 `|`/`>` 也要改成单行/行内写法 |
 | `spawn_named_subagent` 报 unknown subagent | 名字不存在或来源目录没有加载 | 错误信息会列出可用名字；内置 `general-purpose`/`explore`/`plan`/`reviewer` 始终可用 |

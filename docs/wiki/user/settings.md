@@ -203,6 +203,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `alwaysThinkingEnabled` | bool | `true` | `false` 将隐式默认思考等级设为 `off`，必需推理的模型使用所支持的最低档。显式思考等级或正数预算优先 |
 | `fallbackModels` | string[] | `[]` | 按顺序尝试的 `provider/model` 引用，连续 3 次过载后进入候选链。CLI 可用 `--fallback-model` 全量覆盖 |
 | `fastMode` | bool | `false` | 为支持快速模式的模型请求更快的服务档位 |
+| `fastModel` | string | 未设置 | `/fast` 可临时切到指定的 `provider/model`。`/fast off` 恢复切换前的模型和推理强度。缺省时使用当前模型支持的快速服务档位。 |
 | `fastModePerSessionOptIn` | bool | `false` | 为 `true` 时，新会话需要显式启用快速模式 |
 | `textVerbosity` | `low` / `medium` / `high` | 未设置 | 支持的 Responses 模型可通过该键设置输出详细程度，缺省按模型及适配器默认值决定 |
 
@@ -288,7 +289,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `prompts` | string[] | — | 额外 prompt template 文件或目录 |
 | `themes` | string[] | — | 额外主题文件或目录 |
 | `enableSkillCommands` | bool | `true` | 控制命令解析器是否将技能注册为 `/skill:<name>` 命令。可用 `/skills` 查看会话提供的候选 |
-| `defaultTools` | string[] | — | 默认工具选择。纯工具名列表替换内置默认（`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`）；纯 `+name` / `-name` 列表在继承列表上增删 |
+| `defaultTools` | string[] | — | 默认工具选择。纯工具名列表替换内置默认，纯 `+name` / `-name` 列表在继承列表上增删。未设置 `defaultTools` 的本地标准会话在可委派时还默认启用 `task`、`task_send`、`task_wait`、`task_interrupt`、`task_resume`。 [子代理](subagents.md) |
 | `tools` | object | 见下表 | 内建工具的单项配置 |
 | `web` | object | 见下表 | 网页抓取与搜索设置 |
 | `sandbox` | object | 见下表 | 操作系统沙箱模式、后端、文件系统与网络 |
@@ -348,6 +349,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `tools.applyPatch.models` | string[] | `[]` | 模型 ID 匹配模式，支持不区分大小写的 `*` |
 | `tools.applyPatch.requireRead` | bool | `false` | 修改已有文件前先读取文件。兼容 `require_read` |
 | `tools.applyPatch.freeform` | bool | `false` | 设为 `true` 会产生诊断，工具继续使用 patch schema |
+| `tools.outputTokenLimit` | 非负整数 | `8000` | 使用本地会话归档时的正文 token 估计上限。超限文本保留首尾预览与 `artifact://` 引用。个人管家使用独立的通用工具输出预算。 |
 | `tools.find.sort` | `mtime` / `path` | `mtime` | 按修改时间从新到旧，或按路径排序 |
 | `tools.find.maxScanEntries` | integer | `10000` | 为 `mtime` 排序读取元数据的匹配条目上限 |
 | `tools.ls.maxEntries` | integer | `500` | 默认最多返回的目录条目 |
@@ -433,7 +435,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 
 ### 弃用键
 
-严格校验读取迁移前的配置文本，用 `deprecated-key` 警告标出旧键的位置，并建议使用下表中的现行键。策略层中的弃用诊断同样是警告，字段类型仍按原有规则校验。`shellPath` 仍是现行键。
+严格校验读取迁移前的配置文本，用 `deprecated-key` 警告标出旧键的位置，并建议使用下表中的现行键。策略层中的弃用诊断同样是警告，字段类型仍按原有规则校验。`shellPath` 和 `shellCommandPrefix` 仍接受为兼容别名。
 
 | 弃用键 | 现行键 | 迁移规则 |
 | --- | --- | --- |
@@ -443,6 +445,60 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | `skills`（对象形式） | `skills`（数组形式） | 非空的 `customDirectories` 数组替换 `skills`，否则移除旧对象。`enableSkillCommands`、`activationTtlSeconds` 和 `activationTtl` 分别填入缺失的顶层 `enableSkillCommands`、`skillActivationTtlSeconds` 和 `skillActivationTtl`。 |
 
 ## 嵌套键参考
+
+### Shell、IDE、Git 与 Review
+
+| 设置 | 类型与默认值 | 当前作用 |
+| --- | --- | --- |
+| `shell.path`、`shell.commandPrefix` | string，未设置 | 指定 shell 和每条命令前缀。没有配置对应 `shell.*` 键时，仍读取旧键 `shellPath` 或 `shellCommandPrefix` |
+| `shell.login`、`shell.persistCwd` | bool，`false`、`true` | login shell 和连续 Bash 调用是否保留工作目录 |
+| `shell.defaultTimeoutMs`、`shell.maxTimeoutMs` | integer，120000、600000 | 单次默认超时和硬上限。默认超时至少 1 毫秒且不能超过上限，上限最大 2147483647 毫秒 |
+| `shell.maxOutputChars` | integer，30000 | Shell 返回输出的字符上限，允许范围 1000–150000 |
+| `shell.snapshot.enabled`、`shell.snapshot.dir`、`shell.snapshot.timeoutMs` | bool、string、integer，`true`、`<agentDir>/shell-snapshots`、10000 | Shell 环境快照及其目录和超时，范围 100–60000 毫秒 |
+| `ide.autoConnect`、`ide.initializeTimeoutMs` | bool、integer，`true`、30000 | 启动时查找并连接匹配当前工作区的 IDE lockfile |
+| `ide.contextSharing.enabled` | bool，`true` | 连接后发送当前文件、选区和信任状态的上下文更新，支持的会话入口在回合前刷新 |
+| `ide.diagnostics.enabled`、`ide.diagnostics.maxSummaryChars` | bool、integer，`true`、4000 | IDE 诊断工具和摘要上限，摘要最多 4000 字符 |
+| `ide.diffTool` | `auto` / `native`，`auto` | `auto` 时内建 `write`、`edit` 可请求 IDE 差异审查。`native` 或未连接时走本地写入路径 |
+| `git.statusContext.enabled` | bool，`true` | 向会话提供 Git 状态上下文 |
+| `git.statusContext.maxChars`、`git.statusContext.recentCommits`、`git.statusContext.maxDirtyFiles` | 非负整数，2000、5、20 | 限制状态摘要长度、最近提交数和已修改文件数 |
+| `git.attribution.commit`、`git.attribution.pr` | string 或 null，未设置 | `/commit` 和 `/pr` 追加归属文本 |
+| `git.worktree.root`、`git.worktree.branchPrefix` | string 或 null、string，未设置、`kiana/` | 工作树默认在主仓库的 `.kiana/worktrees`，相对路径以主仓库为基准。`kiana --worktree` 在未配置前缀时使用 `kiana-worktree-` |
+| `review.defaultEffort`、`review.defaultScope` | `low` / `medium` / `high`、string，`medium`、`uncommitted` | `/review` 的默认审查强度和范围 |
+| `review.fix.enabled`、`review.gate.blockOnError` | bool，`true`、`false` | 是否允许 `--fix`，以及带 `--gate` 时发现错误是否阻塞 Work |
+
+`ide.diffTool` 的审查用于本地内建 `write` 和 `edit`。工具权限先校验，IDE 拒绝时终止写入。未连接时继续本地处理，超时和传输错误还会在结果里记录 `diffFallback`。相关用例见 [IDE 差异审查测试](../../../crates/kiana-session/tests/open_diff_wiring.rs)。
+
+### Work 上下文、派工、备份与会话分享
+
+| 设置 | 类型与默认值 | 当前作用 |
+| --- | --- | --- |
+| `work.context.compiler` | `off` / `shadow` / `on`，`shadow` | Work 上下文编译器关闭、只观察或启用 |
+| `work.context.edits` | `off` / `shadow` / `enforce`，`off` | 不改记录、只显示建议差异，或在可逆记录下应用验证后的提案 |
+| `work.context.manager.enabled`、`work.context.manager.model` | bool、string，`false`、未设置 | 启用附加的上下文整理模型，需给出精确 `provider/model` |
+| `work.context.manager.pmTier` | `strong` / `standard` / `small`，`standard` | 当前 PM 模型的默认干预档位 |
+| `work.context.manager.strongModels`、`work.context.manager.smallModels` | string[]，`[]` | 精确模型引用数组，为列出的模型覆盖档位 |
+| `workEngagement.policy` | `auto` / `direct` / `project`，`auto` | Personal PM 选择直接派工或经过 Project PM，仅用户层有效 |
+| `workEngagement.projectPmBudget` | integer，16000，范围 4000–64000 | Project PM 与 Worker 共用的每次派工 token 预算，仅用户层有效 |
+| `pm.location` | string，`local` | 个人管家位置，可为 `local`、`cloud`、HTTPS 源或使用回环 IP 的 HTTP 源。只从用户设置读取。远端模式需要持久会话与有效认证，并要求在线 |
+| `backup.enabled` | bool，`false` | 加密备份开关，仅用户设置文件可以授权 |
+| `backup.scope` | `sessions` / `sessionsAndArtifacts` / `projects`，`sessions` | 选择会话、会话和产物，或仅备份已登记的指定项目 |
+| `backup.content`、`backup.includeThinking` | `text` / `full`、bool，`text`、`false` | `full` 额外纳入可配对的工具历史与摘要。保留思考正文需另行开启 |
+| `backup.projects`、`backup.artifacts` | string[]，`[]` | `projects` 范围的项目别名，以及 `alias:relative/path` 形式的附加产物 |
+| `sessionShareDestination` | `auto` / `gist` / `radius`，`auto` | 兼容设置键。本地文件导出独立于此设置，三个服务选项暂未接到生产入口 |
+
+`work.context.edits` 和 `work.context.manager` 只从用户设置文件读取。该文件和有效设置都须把 `compiler` 设为 `on`，相关功能用于当前 PM 拥有可写权限且已固定焦点的 Work。强、标准、小模型的干预上限分别为 1、2、4 个已有的助手消息片段，同一模型同时出现在两个覆盖列表时使用 `strongModels`。 [Work 上下文](../08-data-and-memory.md) · [多设备管家](account-pm.md) · [备份范围](backup.md#选择范围)
+
+### Hook 审批与 HTTP 白名单
+
+| 设置 | 类型与默认值 | 当前作用 |
+| --- | --- | --- |
+| `disableAllHooks` | bool，`false` | User、Project、Local 层可停用普通 hooks。管理员强制值还会停用管理员 hooks |
+| `hooksRequireApproval` | bool，`false` | 要求非管理员 hooks 的内容审批，未批准的 hook 会跳过 |
+| `hookTrust` | string[]，`[]` | User 层保存已批准的 hook 内容哈希，每项为 64 个小写十六进制字符。Project、Local 的同名键不作为信任记录 |
+| `security.allowedHttpHookUrls` | string[]，未设置 | HTTP hook URL 白名单的兼容命名空间，和顶层同名设置共同收紧范围 |
+| `security.httpHookAllowedEnvVars` | string[]，未设置 | HTTP hook 请求头环境变量白名单的兼容命名空间，同顶层键及各 hook 的 `allowedEnvVars` 取交集 |
+
+显式空白名单与格式错误的白名单都拒绝该列表中的所有选择。管理员设置优先，各管理员层的已配置列表取交集。 [Hooks](hooks.md)
 
 ### `instructions`
 
@@ -499,11 +555,14 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | 上下文过大时自动压缩 |
-| `reserveTokens` | number | `16384` | 为 prompt 与回复保留的 token |
-| `keepRecentTokens` | number | `20000` | 压缩时保留的最近 token |
+| `trigger` | string | 未设置 | 接受 1%–90% 或正整数 token 数，如 `"80%"`、`"500k"`、`"24000"`。在 Agent 用 `/autocompact 80%` 会同时开启自动压缩 |
+| `reserveTokens` | 非负整数 | 低层读取器默认 `16384` | 显式预留的 token 数影响触发点。已知模型窗口时，`trigger` 优先 |
+| `keepRecentTokens` | 非负整数 | 随模型窗口计算，上限 `20000` | 压缩时保留的最近 token |
 | `modelOverrides` | record<`provider/id`, object> | — | 按模型覆盖 token 设置；键为精确 `${provider}/${id}` |
 | `modelOverrides[].reserveTokens` | number | — | 缺省时沿用父级 |
 | `modelOverrides[].keepRecentTokens` | number | — | 缺省时沿用父级 |
+
+已知模型窗口且未设置 `trigger` 或预留量时，触发点是窗口的 80%。绝对 token 数最多到窗口的 90%。没有显式 `keepRecentTokens` 时，保留最近的四分之一上下文，最多保留 20000 token。 [压缩与会话档案](../08-data-and-memory.md)
 
 ### `branchSummary`
 
@@ -549,7 +608,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
-| `locale` | string | — | 界面语言标识；缺失时回退旧键 `language`，再回退 `"en"` |
+| `locale` | string | — | 配置读取器会回退旧键 `language`，再回退 `"en"`。当前原生终端的生产入口未读取此键，不能在这里切换语言。 [语言设置范围](i18n.md) |
 | `outputLanguage` | string | — | 模型回答语言，顶层 `output_language` 缺省时使用 |
 | `thinking` | string | `"collapsed"` | Agent 中模型返回的思考文本可选 `hidden` 隐藏、`collapsed` 完成后收起或 `expanded` 完成后展开。只影响显示，推理强度在 `/effort` 调整。 |
 | `tools` | `compact` / `grouped` / `detailed` | `compact` | Agent 工具显示：默认仅合并连续读取和搜索并显示修改、命令摘要；`grouped` 按轮合并成功工具；`detailed` 默认展开。也可在 `/settings` 修改。 |
@@ -649,7 +708,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
-| `minimal` / `low` / `medium` / `high` | number | — | 各思考等级的 token 预算 |
+| `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | number | — | 支持按 token 设置预算的模型可读取相应推理等级的预算 |
 
 ### `markdown`
 
@@ -697,6 +756,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
 | `telemetry.enabled` | `true` | OTLP 导出总开关 |
+| `telemetry.product` | `false` | 用户设置文件中的布尔开关，控制匿名产品事件。离线或进程遥测关闭时停止发送。`kiana telemetry show` 查看队列，`kiana telemetry clear` 清空队列。 [产品事件](telemetry-and-offline.md#匿名产品事件) |
 | `telemetry.traces` / `telemetry.metrics` / `telemetry.logs` | 见下文 | 分别为 trace、metric 和 log 设置导出目标与队列 |
 | `telemetry.contentCapture` | `false` | 是否采集消息内容。环境变量 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 存在时优先 |
 | `telemetry.contentCaptureMaxChars` | `4096` | 内容采集的字符上限 |
@@ -750,7 +810,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | 回合/token/墙钟/费用预算；未配置任何 cap 时不启用 |
 | `tools.applyPatch.models` / `tools.apply_patch.models` | string[] | 对指定模型暴露 `apply_patch` 而不是 `edit` |
 | `skillActivationTtlSeconds` / `skillActivationTtl` | number | 技能激活有效期（秒）；也接受 `skills.activationTtlSeconds` |
-| `language` | string | 旧的 UI 语言键；`ui.locale` 缺失时回退读取 |
+| `language` | string | 旧的 UI 语言兼容键，由尚未接到原生终端的 `ui.locale` 读取器使用 |
 
 ### 启用 Work / 审批 / 验收（Preview）
 

@@ -205,7 +205,7 @@ kiana uninstall <source>
 
 1. 按提示路径打开 settings 文件，修正 JSON。
 2. 删除报错的键，先用默认值启动。
-3. `.kiana/settings.local.json` 作为 local 配置层参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键（`theme`、`defaultModel` 等）不从该文件读取，且仅在项目受信任时加载。
+3. 用 `kiana config explain theme` 或 `kiana config explain defaultModel` 核对配置来源。受信项目会从 `.kiana/settings.local.json` 读取对应设置，此层可覆盖项目共享设置。 [完整层序](settings.md#层序与唯一真源)
 4. 检查文件权限：`EACCES: permission denied, ...` 表示当前用户无法读写对应路径。
 
 如果错误信息以 `Error:` 开头且进程直接退出，优先按提示修复；不要在带病设置上继续启动。
@@ -404,8 +404,8 @@ cat ~/.kiana/ide/<port>.lock
 - 没有 lockfile 时是静默跳过（`Ok(None)`），不会打印错误；这属于正常行为。
 - 代码会自动清理无法解析、pid 已死、workspace 不匹配的 lockfile；手动删除陈旧文件也可以。
 - 如果 IDE 插件只支持 WebSocket transport，当前版本无法连接；需要改用 HTTP transport 或关闭 IDE 集成。
-- 没有专门的 IDE CLI flag；只有 `KIANA_IDE` 与 `KIANA_IDE_DIR`。
-- 当前实现只在启动时建立一次 IDE 连接，没有持续的编辑器事件推送；`openDiff` 虽有 broker 与通知路由，但没有工具调用点，不能当作已可用的 diff 功能。
+- 用本地 Agent 的 `/ide status` 查看连接状态，或用 `/ide reconnect` 重新建立连接。设置键见 [Shell、IDE、Git 与 Review](settings.md#shellidegit-与-review)。
+- 本地内建 `write` 和 `edit` 会先通过权限检查。`ide.diffTool=auto` 且 IDE 已连接时可用 `openDiff` 展示建议改动，IDE 拒绝后会停止写入。`native`、未连接、请求超时或传输故障时由工具继续按本地策略处理。远端文件工具和 `apply_patch` 没有此 IDE 审查。
 
 ## 磁盘与日志位置
 
@@ -416,7 +416,7 @@ cat ~/.kiana/ide/<port>.lock
 | agent 目录 | `~/.kiana/agent` | `KIANA_CODING_AGENT_DIR` 覆盖；settings/auth/trust 都在这下面 |
 | 全局设置 | `<agentDir>/settings.json` | 主要设置文件 |
 | 项目设置 | `<cwd>/.kiana/settings.json` | 项目受信任时读取 |
-| 项目本地设置 | `<cwd>/.kiana/settings.local.json` | 参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键不读取；仅项目受信任时加载 |
+| 项目本地设置 | `<cwd>/.kiana/settings.local.json` | 仅在项目受信任时读取，支持 `theme`、`defaultModel` 等类型化设置，并参与 `permissions`、`hooks` 合并 |
 | 凭据 | `<agentDir>/auth.json` | 含密钥，不要公开 |
 | 项目信任 | `<agentDir>/trust.json`、`<agentDir>/trust.json.lock` | 目录 → 信任决定。读写前获取目录锁，遇锁占用最多尝试 10 次（含首次），间隔 20 ms，仍未取到锁则报错中止 |
 | 项目 agents | `<cwd>/.kiana/agents` | 仅项目受信任时加载 |
@@ -662,7 +662,6 @@ curl -sS -i -H "Authorization: Bearer $KIANA_HOST_TOKEN" "$IDE_URL/api/v1/spaces
 - `--verbose` 只影响启动信息的详略；排查 Kiana 进程可使用 `KIANA_LOG=debug` 并运行 `kiana doctor`。
 - `kiana doctor --offline` 和诊断包使用本地检查。普通 doctor 可按更新策略查询版本。用 `kiana auth check` 和 `kiana --list-models` 检查模型配置与凭据，用 `kiana mcp list` 检查 MCP 的实际连接。
 - daemon token 只打印到 stderr，不持久化、不轮换；生产部署需要额外的认证与 TLS 代理。
-- `.kiana/settings.local.json` 作为 local 配置层参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键（`theme`、`defaultModel` 等）不从该文件读取，且仅在项目受信任时加载。
 - **项目 agents 或指令未加载**。检查项目是否受信。用 `--approve` 启动本次运行，或在普通交互启动时通过项目信任选择器保存决定。在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源。
 - **`trust.json.lock` 被占用**。可能有另一个 kiana 进程正在读取或写入信任决定。等待当前操作完成后重试。若持续失败，确认是否仍有进程在读写，再检查是否有残留锁。
 

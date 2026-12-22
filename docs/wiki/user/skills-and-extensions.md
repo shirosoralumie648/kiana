@@ -6,7 +6,7 @@
 
 ## Work 的内置管理技能
 
-在原生个人工作台输入 `/pmp skills`，或运行 `kiana work team skills` 查看团队章程、工作包拆分、进度与阻塞、变更与验收。`kiana work team skills pmp-flow-control` 可读对应的 `SKILL.md` 原文。四份[内置技能](../../../crates/kiana-resources/src/system_prompt/pmp)随二进制发布，按 PM 的职责和当次请求选取。项目里的日常 PM 对话每份只保留一条操作规则，具体的组队、分工和交接回合才使用对应的详细说明。无工具的规划角色不会为此读取项目或用户的技能目录。一般成员单聊、普通 Agent 和独立验收者不会自动加载这组管理技能。
+在原生个人工作台输入 `/pmp skills`，或运行 `kiana work team skills` 查看九项管理技能：团队章程、工作包拆分、进度与阻塞、变更与验收、任务形状、风险登记、干系人沟通、估算与预算、收尾复盘。`kiana work team skills pmp-flow-control` 可读对应的 `SKILL.md` 原文。[内置技能](../../../crates/kiana-resources/src/system_prompt/pmp)随二进制发布，按 PM 的职责和当次请求选取。项目里的日常 PM 对话每份只保留一条操作规则，具体的组队、分工和交接回合才使用对应的详细说明。无工具的规划角色不会为此读取项目或用户的技能目录。一般成员单聊、普通 Agent 和独立验收者不会自动加载这组管理技能。
 
 [组队、补充分工和查看简报](work-teams.md#按交付物组队) · [各角色的输入与边界](../16-work-teams.md#管理技能与分工)
 

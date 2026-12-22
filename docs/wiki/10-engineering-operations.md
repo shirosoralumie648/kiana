@@ -4,7 +4,7 @@
 >
 > **维护责任** 平台工程负责人协调本页。配置、会话、遥测和外部接口由下表对应的代码领域负责人维护。变更相关源目录、协议或工作流时，提交该变更的领域负责人应更新事实与命令。
 >
-> **最后核验** 2026-12-19 更新 CI、安装与发布流程。该版本实际执行的检查见[首版发布记录](13-release-and-compatibility.md#首版发布记录)。配置和运维工具目录沿用 2026-12-14 的核对记录。
+> **最后核验** 2026-12-23 核对模型目录、Kiana IDE 和 Cloud 工作流。首版实际执行的检查见[首版发布记录](13-release-and-compatibility.md#首版发布记录)。
 
 ## 职责分区
 
@@ -22,6 +22,8 @@
 | `crates/kiana-server/`、`crates/kiana-protocol/`、`crates/kiana-sdk/` | 协议与集成负责人 | RPC、headless JSONL、daemon/ACP、控制面协议、schema 和 SDK 兼容性 |
 | `crates/kiana-mcp/`、`crates/kiana-lsp/`、`crates/kiana-env/`、`crates/kiana-host/` | 外部集成负责人 | MCP、LSP、远端执行 daemon、本地 HTTP/stdio/ACP 宿主及相关协议 |
 | `crates/kiana-coding-agent/src/{agent_tui,app/work_tui,terminal_ui}/`、`crates/kiana-tui/`、`crates/kiana-selectors/`、`third_party/codex/`、`desktop/` | 交互界面与桌面接入负责人 | Kiana TUI 组件、交互循环、终端输入与渲染、固定版本的兼容客户端、VS Code 启动扩展 |
+| `ide/`、`crates/kiana-desktop-core/` | Kiana IDE 维护者 | 固定编辑器源、Node-API 桥接、工作区 Host、安装包和原生窗口测试 |
+| `cloud/` | 账号服务维护者 | Rust Worker、控制台、账号与设备、迁移、预览和部署 |
 | `scripts/`、`.github/workflows/`、`sdks/` | 工程效率与发布负责人 | 架构门禁、生成检查、CI、安装、版本同步、发行包和 SDK 发行流程 |
 
 这里的角色是按代码责任划分的维护职责，不代表当前已配置的 GitHub 用户或 CODEOWNERS 名单。实际审查人以 `.github/CODEOWNERS` 和仓库权限配置为准。
@@ -228,6 +230,9 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 | wire/protocol/SDK | `kiana-protocol` 和受影响 SDK 测试、真实二进制 E2E、schema 兼容检查 |
 | 外部进程、权限或沙箱 | 相关 crate 测试、`kiana-env` 构建和协议测试。按目标系统运行 live sandbox gate |
 | VS Code 扩展 | `npm --prefix desktop test`、VSIX 打包与检查 |
+| Kiana IDE | `npm --prefix ide test`、原生桥接、安装程序、已安装窗口与项目 Host 验证，见 [IDE 构建说明](../../ide/README.md) |
+| Cloud 账号服务 | Rust Worker 编译、`npm run console:check`、本地绑定和浏览器回归，见 [Cloud 工作流](../../.github/workflows/cloud.yml) |
+| 公共模型目录 | `python3 -B scripts/catalog_refresh/tool.py verify`、目录生成对照和离线发布契约，见 [模型目录更新与发布](13-release-and-compatibility.md#公共模型目录的更新与发布) |
 | 发布/安装/升级 | 安装器脚本测试、发行物扫描、SBOM/校验和验证、跨平台 CI |
 
 ### CI 中的门禁
@@ -295,9 +300,21 @@ VS Code 扩展没有独立构建脚本。打包 VSIX 时，CI 使用 `@vscode/vs
 
 原生交互终端只需 Kiana CLI。现有发布流程还附带 `kiana-codex` 兼容客户端，构建入口是 `scripts/build_codex_ui.py`。必须提供与 `third_party/codex/REVISION` 匹配的干净上游 checkout。脚本核对 TUI crate 文件和许可证，并只在临时 staged copy 中处理构建输入。不能直接编辑 reference checkout 来绕过 pin 验证。
 
+### IDE 与 Cloud 本地构建
+
+独立 Kiana IDE 的 CLI、环境守护进程和 Node-API 桥接须分别构建。`ide/` 的打包脚本使用固定的编辑器源码与运行时。平台依赖、安装程序和窗口检查见 [IDE 维护说明](../../ide/README.md)。
+
+账号服务在 `cloud/` 使用独立的 Rust 工作区和 Node 工程。准备 Rust 的 `wasm32-unknown-unknown` 目标、Node 和 CI 固定的 `worker-build` 后，从该目录运行 `npm ci`、`npm run build`、`npm run console:check`。要测试双机 Work，在仓库根目录先构建 `kiana`。本地测试的 Worker、浏览器和 CLI 参数见[当前账号服务验证](12-validation.md#当前账号服务)。
+
 ### 发行流程
 
-推送 `release/v*` 分支会构建候选包，推送同一提交的版本标签才会尝试发布。标签任务需要同一 SHA 的完整 CI 验证记录，逐项校验文件，生成 GitHub 构建证明并核对草稿的远端摘要。操作命令、签名选项、兼容性和回退步骤见[发布手册](13-release-and-compatibility.md)。更新版本时一并维护根 `CHANGELOG.md`、包元数据及锁文件。
+推送 `release/v*` 分支会构建候选包，推送同一提交的版本标签才会尝试公开。标签任务需要同一 SHA 的完整 CI 验证记录，逐项校验文件，生成 GitHub 构建证明并核对草稿的远端摘要。更新版本时一并维护根 `CHANGELOG.md`、包元数据及锁文件。操作命令、签名选项和回退步骤见[发布手册](13-release-and-compatibility.md)。
+
+| 产物 | 工作流与验证 |
+| --- | --- |
+| CLI、兼容客户端、VSIX 与 Kiana IDE 安装包 | `release.yml` 为同一提交构建和核对附件。独立 IDE 由 `ide.yml` 执行四个平台的安装和窗口测试。见 [Kiana IDE 的构建与发布](13-release-and-compatibility.md#kiana-ide-的构建与发布) |
+| 公共模型目录 | `catalog-update.yml` 向 `dev` 提交供审查的 PR，`catalog-publish.yml` 从默认分支将已核对的目录发布到配置好的 R2。见[目录流程](13-release-and-compatibility.md#公共模型目录的更新与发布) |
+| Cloud Worker 和控制台 | `cloud.yml` 在本地 Worker 上验证服务。配置独立 Pages 后，`cloud-preview.yml` 可生成同仓库 PR 的静态预览。生产部署和迁移通过 `cloud/` 的部署入口执行。见 [Cloud 的检查、预览与部署](13-release-and-compatibility.md#cloud-的检查预览与部署) |
 
 ## 当前限制与文档维护
 
@@ -307,7 +324,7 @@ VS Code 扩展没有独立构建脚本。打包 VSIX 时，CI 使用 `@vscode/vs
 - Windows、macOS、Linux 的沙箱与进程语义不同。某平台的编译成功不等同于该平台的 live sandbox、PTY、输入法或桌面验证通过。
 - CI 当前仍引用规划和 evidence 目录。整理 Markdown 时要检查 `scripts/check_architecture.py`、`scripts/check_work_command_map.py`、`scripts/check_work_entry_matrix.py`、`scripts/comment_audit.py`、workflows、issue templates 和安装脚本。只删除旧文档而不更新这些消费方会破坏质量门禁或发布流程。
 - [架构参考](reference/ARCHITECTURE.md)仍被 manifest 和 Rust 源码注释按章节引用。修改章节或锚点时，先检查这些引用和 `Cargo.toml` 的说明，并同步 `scripts/check_architecture.py` 的文档检查规则。
-- `reference_project/`、`third_party/`、`schemas/`、SDK 生成输出、许可证、发行说明和测试 fixture 中的 Markdown 不自动属于 Kiana 开发 Wiki。清理文档时按构建依赖、法律义务、对外契约和测试语料分别核实。
+- `third_party/`、`schemas/`、SDK 生成输出、许可证、发行说明和测试 fixture 中的 Markdown 不自动属于 Kiana 开发 Wiki。清理文档时按构建依赖、法律义务、对外契约和测试语料分别核实。
 
 ## 变更检查清单
 
