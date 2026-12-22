@@ -24,6 +24,8 @@ PARTS = re.compile(r"^\s*(?:分块|Parts)\s*[:：]", re.M | re.I)
 LOOSENS = re.compile(r"^\s*(?:放宽|Loosens)\s*[:：]\s*(\S.*)$", re.M | re.I)
 FIX_TITLE = re.compile(r"^(?:fix|修)|\bfix(?:es|ed)?\b|修复|修好", re.I)
 VAGUE = re.compile(r"应该没(?:有)?问题|应该能过|还在跑|should (?:be fine|pass)|still running", re.I)
+# The words GitHub closes an issue for once the commit reaches the default branch.
+CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+#(\d+)", re.I)
 AUTOMATIC = ("Merge ", "Revert ", "fixup! ", "squash! ", "amend! ")
 PRIVATE = (
     (re.compile(r"(?:/Users|/home)/(?!user\b|runner\b|<)[A-Za-z][\w.-]*/|[A-Z]:\\Users\\(?!<)\w"), "本机用户名路径"),
@@ -97,6 +99,15 @@ def problems(message, lines=0, weaker=()):
     return out
 
 
+def still_marked(message, root, *where):
+    """A commit that closes an issue must not leave the wiki saying the work is planned or under way."""
+    done = set() if message.startswith(AUTOMATIC) else {int(n) for n in CLOSES.findall(message)}
+    pages = devloop.git("grep", "-h", "-F", "-e", "**在做**", "-e", "**计划中**", *where, "--", "docs/wiki",
+                        root=root, check=False) if done else ""
+    return [f"说明里写了做完 #{n}，但 Wiki 里它还标着“在做”或“计划中”。在同一个提交里改成实际行为，去掉标记"
+            for n in sorted(done & devloop.unfinished_issues(pages))]
+
+
 def expired_loosening(message, today=None):
     given = LOOSENS.search(message)
     days = [d for d in map(devloop.valid_day, re.findall(r"\d{4}-\d{2}-\d{2}", given[1])) if d] if given else []
@@ -112,8 +123,9 @@ def check_commit(commit, root=devloop.ROOT):
     if not born_with_rules(commit, root):
         return []
     show = lambda *how: devloop.git("show", "--format=", *how, commit, root=root)
-    return problems(devloop.git("log", "-1", "--format=%B", commit, root=root),
-                    added(show("--numstat", "--no-renames")), weakened(show("--unified=0", "--no-renames")))
+    message = devloop.git("log", "-1", "--format=%B", commit, root=root)
+    return (problems(message, added(show("--numstat", "--no-renames")), weakened(show("--unified=0", "--no-renames")))
+            + still_marked(message, root, commit))
 
 
 def main():
@@ -127,6 +139,7 @@ def main():
         return 0
     staged = lambda *how: devloop.git("diff", "--cached", "--no-renames", *how, root=Path.cwd())
     wrong = problems(message, added(staged("--numstat")), weakened(staged("--unified=0")))
+    wrong += still_marked(message, Path.cwd(), "--cached")
     if wrong:
         print("提交说明还差几行：\n" + "\n".join(f"- {text}" for text in wrong), file=sys.stderr)
         print("\n格式见 AGENTS.md。precheck.py 跑完会给出可以直接贴的两行。", file=sys.stderr)

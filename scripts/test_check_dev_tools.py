@@ -85,6 +85,30 @@ class Hooks(Repo):
         self.assertIn("缺“没试：”", stopped.stderr)
         self.commit()
 
+    def test_closing_an_issue_needs_its_wiki_label_gone(self):
+        page = self.root / "docs/wiki/a.md"
+        page.parent.mkdir(parents=True)
+        page.write_text("**在做**（#12，最后核对 2026-12-22）做完能看到乙。\n", encoding="utf-8")
+        self.run_git("add", "-A")
+        closing = GOOD + "\nCloses #12\n"
+        stopped = self.run_git("commit", "-m", closing, ok=False)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("#12", stopped.stderr)
+        for other in (GOOD, GOOD + "\nCloses #1\n", GOOD + "\nRefs #12\n"):
+            self.assertEqual(self.run_git("commit", "--allow-empty", "-m", other, ok=False).returncode, 0, other)
+        page.write_text("在这里能看到乙。\n", encoding="utf-8")
+        self.run_git("add", "-A")
+        self.assertEqual(self.run_git("commit", "-m", closing, ok=False).returncode, 0)
+
+    def test_a_push_also_finds_a_closed_issue_still_marked_in_the_wiki(self):
+        (self.root / "docs/wiki").mkdir(parents=True)
+        (self.root / "docs/wiki/a.md").write_text("**计划中**（#12，最后核对 2026-12-22）乙\n", encoding="utf-8")
+        self.run_git("add", "-A")
+        self.run_git("commit", "--no-verify", "-m", GOOD + "\nFixes #12\n")
+        pushed = self.run_git("push", "origin", "HEAD:feat/x", ok=False)
+        self.assertNotEqual(pushed.returncode, 0)
+        self.assertIn("#12", pushed.stderr)
+
     def test_push_runs_missing_fast_checks_and_blocks_on_failure(self):
         self.write("a.txt", "错字\n")
         self.commit()
