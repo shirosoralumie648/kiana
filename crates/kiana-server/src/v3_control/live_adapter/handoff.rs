@@ -4,9 +4,6 @@ use std::collections::HashMap;
 
 use super::*;
 
-#[allow(dead_code)]
-mod tests;
-
 #[derive(Default)]
 struct SessionTurnHandoff {
     summary: String,
@@ -15,23 +12,12 @@ struct SessionTurnHandoff {
     unknowns: Vec<String>,
 }
 
-struct ToolResultEvidence {
-    index: usize,
-    is_error: bool,
-}
-
 #[derive(Default)]
-struct TurnEvidence {
-    calls: HashMap<String, usize>,
-    results: HashMap<String, ToolResultEvidence>,
-    last_tool_event: Option<usize>,
-    replies: Vec<AssistantReply>,
-}
-
-struct AssistantReply {
-    index: usize,
-    text: String,
-    final_turn: bool,
+struct TurnEvidence<'a> {
+    // Keep completed calls to detect repeated IDs and duplicate receipts.
+    calls: HashMap<&'a str, (&'a str, bool)>,
+    ambiguous: bool,
+    final_reply: Option<String>,
 }
 
 pub(super) fn session_handoff_packet(session: &AgentSession) -> HandoffPacket {
@@ -60,17 +46,15 @@ pub(super) fn session_handoff_packet(session: &AgentSession) -> HandoffPacket {
 }
 
 fn session_turn_handoff(branch: &[SessionEntry]) -> SessionTurnHandoff {
+    // A user message always starts a new turn, even if it only contains images.
     let latest_user = branch.iter().enumerate().rev().find_map(|(index, entry)| {
         let SessionEntry::Message(entry) = entry else {
             return None;
         };
-        let message = entry.message.as_standard()?;
-        match message {
-            Message::User(message) => user_text(&message.content)
-                .and_then(|text| handoff_text(&text))
-                .map(|text| (index, text)),
-            _ => None,
-        }
+        let Message::User(user) = entry.message.as_standard()? else {
+            return None;
+        };
+        Some((index, user_text(&user.content)))
     });
     let Some((user_index, request)) = latest_user else {
         let summary = branch.iter().rev().find_map(|entry| match entry {
@@ -82,77 +66,92 @@ fn session_turn_handoff(branch: &[SessionEntry]) -> SessionTurnHandoff {
             ..Default::default()
         };
     };
-
+    let request = request.unwrap_or_else(|| "User message with no visible text".into());
     let mut handoff = SessionTurnHandoff {
         summary: request.clone(),
         ..Default::default()
     };
-    if let Some(previous_reply) = branch[..user_index].iter().rev().find_map(assistant_text) {
-        handoff.completed.push(format!(
-            "Earlier assistant reply, before the current request: {previous_reply}"
-        ));
+    let evidence = collect_turn_evidence(&branch[user_index + 1..]);
+    let needs_evidence = !informational_question(&request) || !evidence.calls.is_empty();
+    let complete_chain = !evidence.ambiguous
+        && (!needs_evidence || !evidence.calls.is_empty())
+        && evidence.calls.values().all(|(_, success)| *success);
+    let reply = evidence.final_reply.as_deref().filter(|text| {
+        !looks_like_promise(text) && (!needs_evidence || !looks_like_incomplete_status(text))
+    });
+    if let Some(text) = reply.filter(|_| complete_chain) {
+        let basis = if needs_evidence {
+            "Current request has successful tool results and a final reply"
+        } else {
+            "Answer to the current request"
+        };
+        handoff.completed.push(format!("{basis}: {text}"));
+    } else {
+        let reason = if evidence.final_reply.is_some() && reply.is_none() {
+            "The latest assistant message reports preparation, a blocker, or unfinished work"
+        } else if evidence.final_reply.is_none() {
+            "No final reply for this request"
+        } else {
+            "No verified chain of successful tool results for this request"
+        };
+        handoff.outstanding.push(format!("{request}. {reason}."));
+        if needs_evidence || evidence.ambiguous {
+            handoff
+                .unknowns
+                .push("The current operation's outcome is unverified.".into());
+        }
     }
-
-    let evidence = collect_turn_evidence(branch, user_index + 1);
-    let latest_reply = evidence.replies.last();
-    let action_request = looks_like_action_request(&request);
-    let reply_is_incomplete = latest_reply.is_some_and(|reply| {
-        !reply.final_turn || (action_request && looks_like_incomplete_status(&reply.text))
-    });
-    let current_is_complete = latest_reply.is_some_and(|_| {
-        !reply_is_incomplete && request_has_completion_evidence(action_request, &evidence)
-    });
-
-    add_current_outcome(
-        &mut handoff,
-        &request,
-        &evidence,
-        action_request,
-        current_is_complete,
-    );
     handoff
 }
 
-fn collect_turn_evidence(branch: &[SessionEntry], start: usize) -> TurnEvidence {
+fn collect_turn_evidence(entries: &[SessionEntry]) -> TurnEvidence<'_> {
     let mut evidence = TurnEvidence::default();
-    for (index, entry) in branch.iter().enumerate().skip(start) {
+    for entry in entries {
         let SessionEntry::Message(entry) = entry else {
             continue;
         };
-        let Some(message) = entry.message.as_standard() else {
-            continue;
-        };
-        match message {
-            Message::Assistant(message) => {
+        match entry.message.as_standard() {
+            Some(Message::Assistant(message)) => {
                 let mut text = String::new();
+                let mut calls = false;
                 for block in &message.content {
                     match block {
                         AssistantContentBlock::Text(content) => text.push_str(&content.text),
                         AssistantContentBlock::ToolCall(call) => {
-                            evidence.calls.insert(call.id.clone(), index);
-                            evidence.last_tool_event = Some(index);
+                            calls = true;
+                            if call.id.trim().is_empty()
+                                || call.name.trim().is_empty()
+                                || evidence
+                                    .calls
+                                    .insert(&call.id, (&call.name, false))
+                                    .is_some()
+                            {
+                                evidence.ambiguous = true;
+                            }
                         }
                         AssistantContentBlock::Thinking(_) => {}
                     }
                 }
-                if let Some(text) = handoff_text(&text) {
-                    evidence.replies.push(AssistantReply {
-                        index,
-                        text,
-                        final_turn: message.stop_reason == kiana_ai::types::StopReason::Stop
-                            && message.error_message.is_none(),
-                    });
-                }
+                // A later abort, tool call or empty response supersedes earlier prose.
+                evidence.final_reply = if !calls
+                    && message.stop_reason == kiana_ai::types::StopReason::Stop
+                    && message.error_message.is_none()
+                {
+                    handoff_text(&text)
+                } else {
+                    None
+                };
             }
-            Message::ToolResult(result) => {
-                evidence.results.insert(
-                    result.tool_call_id.clone(),
-                    ToolResultEvidence {
-                        index,
-                        is_error: result.is_error,
-                    },
-                );
-                evidence.last_tool_event = Some(index);
+            Some(Message::ToolResult(result)) => {
+                evidence.final_reply = None;
+                match evidence.calls.get_mut(result.tool_call_id.as_str()) {
+                    Some((name, done))
+                        if !*done && !result.is_error && *name == result.tool_name =>
+                    {
+                        *done = true
+                    }
+                    _ => evidence.ambiguous = true,
+                }
             }
             _ => {}
         }
@@ -160,72 +159,11 @@ fn collect_turn_evidence(branch: &[SessionEntry], start: usize) -> TurnEvidence 
     evidence
 }
 
-fn request_has_completion_evidence(action_request: bool, evidence: &TurnEvidence) -> bool {
-    let successful_calls = !evidence.calls.is_empty()
-        && evidence.calls.iter().all(|(id, call_index)| {
-            evidence
-                .results
-                .get(id)
-                .is_some_and(|result| result.index > *call_index && !result.is_error)
-        });
-    let reply_after_tools = evidence.replies.last().is_some_and(|reply| {
-        reply.final_turn
-            && evidence
-                .last_tool_event
-                .is_none_or(|event_index| reply.index > event_index)
-    });
-    if evidence.calls.is_empty() {
-        !action_request && evidence.results.is_empty()
-    } else {
-        successful_calls && reply_after_tools
-    }
-}
-
-fn add_current_outcome(
-    handoff: &mut SessionTurnHandoff,
-    request: &str,
-    evidence: &TurnEvidence,
-    action_request: bool,
-    current_is_complete: bool,
-) {
-    let latest_reply = evidence.replies.last();
-    let reply_is_incomplete = latest_reply.is_some_and(|reply| {
-        !reply.final_turn || (action_request && looks_like_incomplete_status(&reply.text))
-    });
-    if current_is_complete {
-        if let Some(reply) = latest_reply {
-            let basis = if action_request {
-                "Current request has successful tool results and a final reply"
-            } else {
-                "Answer to the current request"
-            };
-            handoff.completed.push(format!("{basis}: {}", reply.text));
-        }
-    } else {
-        let reason = if reply_is_incomplete {
-            "The latest assistant message reports preparation, a blocker, or unfinished work"
-        } else if action_request {
-            "The requested action has no successful tool result followed by a final reply"
-        } else if evidence.replies.is_empty() {
-            "The current request has no reply yet"
-        } else {
-            "The current tool activity has no verified successful result and final reply"
-        };
-        handoff.outstanding.push(format!("{request}. {reason}."));
-        if action_request || !evidence.calls.is_empty() {
-            handoff.unknowns.push(
-                "The current operation's outcome is not confirmed by a successful tool result."
-                    .into(),
-            );
-        }
-    }
-}
-
 fn user_text(content: &UserContent) -> Option<String> {
     match content {
-        UserContent::Text(text) => Some(text.clone()),
-        UserContent::Blocks(blocks) => Some(
-            blocks
+        UserContent::Text(text) => handoff_text(text),
+        UserContent::Blocks(blocks) => handoff_text(
+            &blocks
                 .iter()
                 .filter_map(|block| match block {
                     UserContentBlock::Text(text) => Some(text.text.as_str()),
@@ -237,169 +175,71 @@ fn user_text(content: &UserContent) -> Option<String> {
     }
 }
 
-fn assistant_text(entry: &SessionEntry) -> Option<String> {
-    let SessionEntry::Message(entry) = entry else {
-        return None;
-    };
-    let message = entry.message.as_assistant()?;
-    let text = message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            AssistantContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("");
-    handoff_text(&text)
-}
-
-fn looks_like_action_request(request: &str) -> bool {
-    let request = request.trim().to_lowercase();
-    if action_directives()
-        .iter()
-        .any(|item| request.contains(item))
-    {
-        return true;
-    }
-    if question_markers().iter().any(|item| request.contains(item)) {
-        return false;
-    }
-    action_verbs().iter().any(|item| request.contains(item))
-}
-
-fn action_directives() -> &'static [&'static str] {
-    &[
-        "帮我跑",
-        "帮我运行",
-        "帮我执行",
-        "帮我迁移",
-        "帮我实施",
-        "帮我实现",
-        "帮我修改",
-        "帮我修复",
-        "帮我构建",
-        "帮我编译",
-        "帮我测试",
-        "帮我部署",
-        "帮我删除",
-        "帮我安装",
-        "帮我提交",
-        "帮我推送",
-        "帮我检查",
-        "帮我验证",
+// Only an explicit request for information can be satisfied by prose alone.
+// Ambiguous requests stay outstanding until the turn has execution evidence.
+fn informational_question(request: &str) -> bool {
+    let text = request.trim().to_lowercase();
+    if [
+        "帮我",
+        "麻烦",
+        "请执行",
         "请跑",
         "请运行",
-        "请执行",
-        "请迁移",
-        "请实施",
-        "请实现",
-        "请修改",
-        "请修复",
-        "请构建",
-        "请编译",
-        "请测试",
+        "请修",
+        "请查",
+        "请改",
         "请部署",
-        "请删除",
-        "请安装",
-        "请提交",
-        "请推送",
-        "请检查",
-        "请验证",
-        "麻烦跑",
-        "麻烦运行",
-        "麻烦执行",
-        "麻烦检查",
-        "麻烦修复",
-        "麻烦测试",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please run ",
     ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+    {
+        return false;
+    }
+    [
+        "什么", "为啥", "怎么", "如何", "多少", "哪里", "哪些", "是否", "哪个", "何时", "吗？",
+        "吗?",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+        || [
+            "what ",
+            "why ",
+            "how ",
+            "where ",
+            "when ",
+            "which ",
+            "who ",
+            "is ",
+            "are ",
+            "does ",
+            "explain ",
+            "请解释",
+            "解释一下",
+        ]
+        .iter()
+        .any(|phrase| text.starts_with(phrase))
 }
 
-fn question_markers() -> &'static [&'static str] {
-    &[
-        "是什么",
-        "为什么",
-        "为啥",
-        "怎么",
-        "如何",
-        "什么原因",
-        "什么情况",
-        "什么意思",
-        "怎么样",
-        "what ",
-        "why ",
-        "how ",
-        "where ",
-        "when ",
-        "which ",
+fn looks_like_promise(reply: &str) -> bool {
+    let text = reply.trim().to_lowercase();
+    [
+        "我会",
+        "我准备",
+        "我将",
+        "我打算",
+        "我先",
+        "接下来我",
+        "i will ",
+        "i'll ",
+        "i am going to ",
+        "let me ",
     ]
-}
-
-fn action_verbs() -> &'static [&'static str] {
-    &[
-        "跑",
-        "运行",
-        "执行",
-        "迁移",
-        "实施",
-        "实现",
-        "修改",
-        "修复",
-        "构建",
-        "编译",
-        "测试",
-        "部署",
-        "删除",
-        "安装",
-        "提交",
-        "推送",
-        "打包",
-        "开发",
-        "更新",
-        "写入",
-        "创建",
-        "启动",
-        "继续",
-        "看",
-        "查",
-        "检查",
-        "审查",
-        "分析",
-        "调研",
-        "总结",
-        "整理",
-        "验证",
-        "校验",
-        "确认",
-        "评估",
-        "阅读",
-        "比较",
-        "对比",
-        "run ",
-        "test ",
-        "implement ",
-        "fix ",
-        "build ",
-        "compile ",
-        "deploy ",
-        "delete ",
-        "install ",
-        "commit ",
-        "push ",
-        "update ",
-        "write ",
-        "create ",
-        "start ",
-        "continue ",
-        "inspect ",
-        "review ",
-        "analyze ",
-        "research ",
-        "summarize ",
-        "verify ",
-        "check ",
-        "compare ",
-    ]
+    .iter()
+    .any(|phrase| text.starts_with(phrase))
 }
 
 fn looks_like_incomplete_status(reply: &str) -> bool {
@@ -448,3 +288,6 @@ fn handoff_text(text: &str) -> Option<String> {
     let text = sanitize_text(&text, &[]);
     (!text.is_empty()).then(|| text.chars().take(2_000).collect())
 }
+
+#[cfg(test)]
+mod tests;

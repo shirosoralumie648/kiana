@@ -601,6 +601,30 @@ async fn diagnostics_preview_requires_bearer_and_masks_the_daemon_credential() {
 }
 
 #[tokio::test]
+async fn session_handoff_with_active_work_uses_the_work_evidence_partition() {
+    LocalSet::new().run_until(async {
+        let scratch = Scratch::new();
+        let host = Host::start(&scratch, &scratch.workspace()).await;
+        let space = host.space_id().await;
+        let (status, created) = host.request("POST", "/work", true, json!({
+            "space_id": space, "objective": "Review migration evidence", "acceptance_criteria": ["Tests pass"]
+        })).await;
+        assert_eq!(status, 200, "{created}");
+        let work = &created["work"];
+        let (status, focused) = host.request("POST", "/work/focus", true, json!({"work_id": work["workId"]})).await;
+        assert_eq!(status, 200, "{focused}");
+        let hello = host.v3("hello", v3_hello()).await;
+        let session_id = &hello["result"]["session_id"];
+        let requested = host.v3("session.handoff", json!({
+            "session_id": session_id, "expected_focus_epoch": 0, "idempotency_key": "focused-handoff",
+        })).await;
+        let direct = host.v3("handoff.get", json!({"work_uid": work["workUid"]})).await;
+        assert_eq!(direct["result"]["view"]["summary"], "Review migration evidence", "{direct}");
+        assert_eq!(requested["result"]["handoff"], direct["result"]["view"], "{requested}");
+    }).await;
+}
+
+#[tokio::test]
 async fn context_commands_run_locally_in_an_unfocused_session() {
     use kiana_session::agent_session::AgentSessionEvent;
     use std::sync::Arc;

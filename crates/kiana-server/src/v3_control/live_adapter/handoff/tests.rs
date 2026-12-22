@@ -41,10 +41,14 @@ fn tool_call(id: &str) -> SessionEntry {
 }
 
 fn tool_result(id: &str, is_error: bool) -> SessionEntry {
+    named_result(id, "run_tests", is_error)
+}
+
+fn named_result(id: &str, name: &str, is_error: bool) -> SessionEntry {
     message(Message::ToolResult(ToolResultMessage {
         role: ToolResultRole::default(),
         tool_call_id: id.to_owned(),
-        tool_name: "run_tests".into(),
+        tool_name: name.into(),
         content: Vec::new(),
         details: None,
         usage: None,
@@ -67,7 +71,7 @@ fn message(message: Message) -> SessionEntry {
 }
 
 #[test]
-fn keeps_an_earlier_reply_attributed_and_the_latest_request_outstanding() {
+fn leaves_the_latest_request_outstanding_without_reusing_prior_replies() {
     let handoff = session_turn_handoff(&[
         user("当前版本是多少？"),
         assistant("当前版本为 2.0。"),
@@ -75,8 +79,7 @@ fn keeps_an_earlier_reply_attributed_and_the_latest_request_outstanding() {
     ]);
 
     assert!(handoff.summary.contains("跑一下迁移测试"));
-    assert!(handoff.completed[0].contains("Earlier assistant reply"));
-    assert!(handoff.completed[0].contains("当前版本为 2.0"));
+    assert!(handoff.completed.is_empty());
     assert!(handoff.outstanding[0].contains("跑一下迁移测试"));
 }
 
@@ -142,4 +145,56 @@ fn an_action_claim_without_execution_evidence_is_not_completed() {
     assert!(handoff.completed.is_empty());
     assert_eq!(handoff.outstanding.len(), 1);
     assert_eq!(handoff.unknowns.len(), 1);
+}
+
+#[test]
+fn image_only_request_never_inherits_previous_turn() {
+    let image = message(Message::User(UserMessage {
+        role: UserRole::default(),
+        content: UserContent::Blocks(vec![UserContentBlock::Image(Default::default())]),
+        timestamp: 3,
+    }));
+    let handoff = session_turn_handoff(&[user("当前版本是多少？"), assistant("2.0"), image]);
+    assert!(handoff.completed.is_empty());
+    assert_eq!(handoff.outstanding.len(), 1);
+    assert!(!handoff.summary.contains("版本"));
+}
+
+#[test]
+fn unmatched_duplicate_late_or_interrupted_execution_never_proves_completion() {
+    let call = || tool_call("a");
+    let success = || tool_result("a", false);
+    let claim = || assistant("迁移测试已通过。");
+    for events in [
+        vec![success(), call(), claim()],
+        vec![call(), named_result("a", "another_tool", false), claim()],
+        vec![call(), tool_result("b", false), claim()],
+        vec![call(), success(), success(), claim()],
+        vec![call(), call(), success(), claim()],
+        vec![call(), success(), claim(), tool_call("b")],
+        vec![call(), success(), claim(), assistant("")],
+        vec![
+            call(),
+            success(),
+            claim(),
+            tool_result("other", true),
+            claim(),
+        ],
+        vec![call(), success(), assistant("我准备跑测试。")],
+        vec![assistant("测试没能启动")],
+    ] {
+        let mut branch = vec![user("跑一下迁移测试")];
+        branch.extend(events);
+        let handoff = session_turn_handoff(&branch);
+        assert!(handoff.completed.is_empty());
+        assert_eq!(handoff.outstanding.len(), 1);
+        assert_eq!(handoff.unknowns.len(), 1);
+    }
+}
+
+#[test]
+fn informational_question_with_a_promise_is_not_an_answer() {
+    let handoff = session_turn_handoff(&[user("当前版本是多少？"), assistant("我准备查一下。")]);
+    assert!(handoff.completed.is_empty());
+    assert_eq!(handoff.outstanding.len(), 1);
 }
