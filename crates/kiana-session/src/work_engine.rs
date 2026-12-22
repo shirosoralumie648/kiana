@@ -2,10 +2,12 @@
 
 mod charters;
 pub(crate) mod control;
+mod history;
 mod memory;
 mod orchestration;
 mod read_projection;
 pub(crate) mod records;
+pub(crate) mod rework_handoff;
 mod run_approvals;
 pub(crate) mod storage;
 mod verification;
@@ -34,9 +36,14 @@ use crate::workflow::WorkflowError;
 
 pub use charters::WorkCharter;
 pub use control::WorkRuntime;
+pub use history::{
+    ComparisonField, ComparisonRequest, ComparisonStep, HistoryEvent, HistoryGroup,
+    HistoryLocation, HistoryNote, HistoryOverlay, WorkComparison, WorkHistory,
+};
 pub use orchestration::{FleetTaskMutation, OrchestrationEvent};
 pub use read_projection::project_record_receipts;
 pub use records::WorkEngineRecord;
+pub use rework_handoff::ReworkHandoff;
 pub use run_approvals::RunApprovals;
 pub use workflows::{WorkWorkflowTarget, WorkflowCheck, WorkflowInspection};
 

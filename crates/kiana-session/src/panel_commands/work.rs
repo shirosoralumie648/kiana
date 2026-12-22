@@ -2,6 +2,7 @@
 //! Mutating handlers require an explicit command in a write-capable session.
 
 use super::*;
+mod run_log;
 use crate::work_engine::WorkEngine;
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
@@ -15,7 +16,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | profile [report brief|balanced|detailed | inbox 1..24 | report-prompt on|off | reset | share | shared | apply <id> <local-revision>]",
     " | set-budget <id> <turns> <tokens> | skills [audit [id] | diff|eval|together|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
-    " | status [id] | runs <id> | submit <id> | verify <id>",
+    " | status [id] | runs <id> | run-log <work> [revision] | run-original <work> <run> <sequence> | run-compare <work> <JSON> | run-annotate <work> <revision> <JSON> | rework-brief <work> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
     " | approvals [--all] | approve <approvalId>",
     " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
@@ -88,12 +89,21 @@ async fn change_budget(
     Ok(format_work_header(&written, session.active_work()))
 }
 
+pub(super) async fn execute_log_json(
+    session: &AgentSession,
+    args: &str,
+    parts: &[&str],
+) -> Result<String, String> {
+    run_log::with_json(session, args, parts).await
+}
+
 pub(super) async fn execute_work_read(
     session: &AgentSession,
     parts: &[&str],
 ) -> Result<String, String> {
     let engine = session.work_engine();
     match parts {
+        ["run-log" | "run-original" | "rework-brief", ..] => run_log::read(session, parts).await,
         [] | ["status"] => format_work_status(session).await,
         ["team"] => {
             let base = crate::personal_home::team::command(session, "team").await?;

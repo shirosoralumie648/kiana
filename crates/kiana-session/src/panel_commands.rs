@@ -479,6 +479,8 @@ enum WorkDispatch {
 
 fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
     match subcommand {
+        "run-log" | "run-original" | "rework-brief" | "run-compare" => Some(WorkDispatch::Read),
+        "run-annotate" => Some(WorkDispatch::Write),
         "focus" if has_args => Some(WorkDispatch::Write),
         "profile" | "memory" | "personal" | "agenda" | "team" | "incoming" | "outbox"
             if !has_args =>
@@ -540,6 +542,11 @@ pub async fn execute_work_headless(
 ) -> Result<String, HeadlessWorkError> {
     let mut parts = args.split_whitespace();
     let subcommand = parts.next().unwrap_or("status");
+    if subcommand == "run-compare" {
+        return work::execute_log_json(session, args, &args.split_whitespace().collect::<Vec<_>>())
+            .await
+            .map_err(HeadlessWorkError::Command);
+    }
     match work_dispatch(subcommand, parts.next().is_some()) {
         Some(WorkDispatch::Read) => {
             let parts: Vec<_> = args.split_whitespace().collect();
@@ -568,6 +575,9 @@ pub async fn execute_work_headless(
 pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
     let engine = session.work_engine();
     let parts: Vec<&str> = args.split_whitespace().collect();
+    if matches!(parts.first().copied(), Some("run-compare" | "run-annotate")) {
+        return work::execute_log_json(session, args, &parts).await;
+    }
     if matches!(
         work_dispatch(parts.first().copied().unwrap_or("status"), parts.len() > 1),
         Some(WorkDispatch::Read)

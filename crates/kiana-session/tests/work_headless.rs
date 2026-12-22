@@ -375,3 +375,42 @@ async fn migrated_work_status_runs_and_rework_use_the_same_record() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn work_history_commands_resolve_owner_and_keep_read_views_read_only() {
+    run(async {
+        let harness = persisted_work_harness().await;
+        let session = &harness.session;
+        let snapshot = file_snapshot(harness.temp_dir.path());
+        let rendered = execute_work_headless(session, "run-log 1").await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["revision"], 0);
+        assert_eq!(value["timeline"], serde_json::json!([]));
+        assert!(
+            execute_work_headless(session, "run-log 1 goal unclassified 0")
+                .await
+                .is_ok()
+        );
+        assert!(
+            execute_work_headless(session, "run-log never-owned")
+                .await
+                .is_err()
+        );
+        assert!(
+            execute_work_headless(session, "run-original 1 never-owned 1")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            execute_work_headless(session, "run-annotate 1 0 {}").await,
+            Err(HeadlessWorkError::Unsupported { .. })
+        ));
+        assert!(
+            execute_work_headless(session, "rework-brief 1")
+                .await
+                .is_err()
+        );
+        assert_eq!(file_snapshot(harness.temp_dir.path()), snapshot);
+    })
+    .await;
+}

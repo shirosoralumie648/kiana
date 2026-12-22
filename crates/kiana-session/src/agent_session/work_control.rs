@@ -247,7 +247,7 @@ impl Core {
         }) else {
             return;
         };
-        let text = if let Some(header) = record.projected_header() {
+        let mut text = if let Some(header) = record.projected_header() {
             if self.is_pm() && record.is_writable_by(&session_id) {
                 self.board_attachment(&header)
             } else {
@@ -263,6 +263,19 @@ impl Core {
         } else {
             return;
         };
+        if self.remote_tools.is_none()
+            && record.is_writable_by(&session_id)
+            && let Some(header) = record.projected_header()
+            && let Some(handoff) = crate::work_engine::rework_handoff::project(
+                &header,
+                std::path::Path::new(&self.cwd),
+                &self.settings_manager.agent_dir(),
+                self.artifact_store().as_deref(),
+            )
+        {
+            text.push_str("\n\n");
+            text.push_str(&crate::work_engine::rework_handoff::prompt(&handoff));
+        }
         // P2/D4：Work 内容是 user_data，不提升为 system。
         context
             .messages
@@ -271,5 +284,11 @@ impl Core {
                 content: UserContent::Text(text),
                 timestamp: now_ms(),
             })));
+    }
+}
+
+impl AgentSession {
+    pub(crate) fn has_local_work_history(&self) -> bool {
+        self.core.remote_tools.is_none()
     }
 }
