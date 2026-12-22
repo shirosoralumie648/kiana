@@ -163,11 +163,12 @@ class Gate(unittest.TestCase):
     def api(self, path, method="GET", data=None, raw=False):
         self.calls.append((method, path, data))
         if "/runs?" in path:
-            return {"workflow_runs": self.runs}
+            return {"workflow_runs": next((runs for name, runs in self.others.items() if name in path),
+                                          self.runs if "gate-check" in path else self.RUNS[2:])}
         if path.endswith("/logs"):
             return NEXTEST
         if "/jobs" in path:
-            return {"jobs": [dict(id=9, name="verify", conclusion="failure", steps=[dict(name="Tests", conclusion="failure")])]}
+            return {"jobs": [dict(id=9, name=self.job, conclusion=self.result, steps=[dict(name="Tests", conclusion=self.result)])]}
         if path.startswith("issues?"):
             return self.issues
         if method == "POST" and path == "issues":
@@ -180,7 +181,8 @@ class Gate(unittest.TestCase):
         return {}
 
     def setUp(self):
-        self.calls, self.runs, self.issues = [], list(self.RUNS), []
+        self.calls, self.runs, self.issues, self.others = [], list(self.RUNS), [], {}
+        self.job, self.result = "verify", "failure"
         for patch in (mock.patch.object(gate_status, "api", self.api), contextlib.redirect_stdout(io.StringIO())):
             patch.__enter__()
             self.addCleanup(patch.__exit__, None, None, None)
@@ -194,6 +196,8 @@ class Gate(unittest.TestCase):
         self.assertEqual(failed, ["kiana-config::env_registry every_name", "test_project_checks.py test_moved",
                                   "test_product_telemetry.py test_queue"])
         self.assertEqual(flaky, ["kiana-ai::streaming_json linear_time"])
+        self.assertEqual(gate_status.failed_tests("✖ phone and desktop (23.5ms)\n✖ failing tests:\n✖ phone and desktop (23.5ms)\n"),
+                         (["phone and desktop"], []))
 
     def test_red_branch_only_takes_repairs(self):
         blocked = self.push("再加一个功能")
@@ -209,6 +213,21 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.push("再加一个功能"), "")
         with mock.patch.object(gate_status, "api", lambda *a, **k: None):
             self.assertEqual(gate_status.read("integration-hardening")["state"], "未知")
+
+    def test_red_cloud_counts_even_when_the_main_gate_is_green(self):
+        self.runs, self.others, self.job = self.RUNS[2:], {"cloud.yml": self.RUNS}, "account-mesh"
+        self.assertIn("account-mesh", self.push("再加一个功能"))
+        self.assertEqual(self.push("修\n\nFixes-red: account-mesh"), "")
+        self.report(20, verify="success")
+        self.assertIn("account-mesh", self.issues[0]["body"])
+        self.others = {}
+        self.report(21, verify="success")
+        self.assertEqual(self.issues, [])
+
+    def test_a_cancelled_job_is_unknown_and_blocks_nobody(self):
+        self.result = "cancelled"
+        self.assertEqual(self.push("再加一个功能"), "")
+        self.assertEqual(gate_status.read("integration-hardening")["state"], "未知")
 
     def report(self, number, **results):
         with mock.patch.dict(os.environ, GITHUB_REF_NAME="integration-hardening", GITHUB_REPOSITORY="o/r"):

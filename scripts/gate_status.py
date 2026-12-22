@@ -23,6 +23,7 @@ import devloop
 
 WORKFLOW = "gate-check.yml"
 WORKFLOW_NAME = "gate-check"
+OTHERS = ("cloud.yml", "ide.yml")  # They also run on every push to the shared branch.
 LABEL = "gate-red"
 REPORT_JOB = "gate-red"
 RETRY_JOBS = ("verify",)  # Jobs that run nextest with retries.
@@ -34,7 +35,7 @@ FAILED = (
     re.compile(r"^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|TMT|SIG[A-Z]+) \[ *[\d.]+s\]\s*(?:\([^)]*\)\s*)?(\S+ \S+)\s*$"),
     re.compile(r"^(?:FAIL|ERROR): (?P<test>test\w+) \((?P<file>\w+)\."),
     re.compile(r"^test (\S+) \.\.\. FAILED$"),
-    re.compile(r"^(?:not ok \d+ - |✖ )(.{3,100})$"),
+    re.compile(r"^(?:not ok \d+ - |✖ )(?!failing tests)(.{3,200}?)(?: \([\d.]+ms\))?$"),
 )
 FLAKY = re.compile(r"^\s*FLAKY \d+/\d+ \[ *[\d.]+s\]\s*(?:\([^)]*\)\s*)?(\S+ \S+)\s*$")
 
@@ -134,25 +135,41 @@ def claim(issue):
 
 
 def read(branch):
-    """State of the newest finished run, plus how long the branch has been red."""
-    reply = api(f"actions/workflows/{WORKFLOW}/runs?branch={branch}&event=push&per_page=50")
+    """State of every workflow together. One red makes the branch red, one unknown means it is not green."""
+    found = [read_workflow(branch, name) for name in (WORKFLOW, *OTHERS)]
+    for wanted in ("红", "未知"):
+        same = [state for state in found if state["state"] == wanted]
+        if same:
+            return same[0] | dict(jobs=[job for state in same for job in state.get("jobs") or []])
+    return found[0]
+
+
+def read_workflow(branch, workflow):
+    """State of the newest finished run of one workflow, plus how long it has been red."""
+    reply = api(f"actions/workflows/{workflow}/runs?branch={branch}&event=push&per_page=50")
     runs = reply and reply.get("workflow_runs")
     if not runs:
-        return dict(state="未知", why="读不到 GitHub 的运行记录")
+        return dict(state="未知", why=f"读不到 {workflow} 在 GitHub 的运行记录")
     done = [r for r in runs if r["conclusion"] in ("success", "failure", "timed_out")]
     if not done:
-        return dict(state="未知", why="还没有跑完的检查")
+        return dict(state="未知", why=f"{workflow} 还没有跑完的检查")
     newest = done[0]
     state = dict(branch=branch, sha=newest["head_sha"], at=newest["created_at"], url=newest["html_url"],
                  running=[r["head_sha"] for r in runs if r["status"] != "completed"])
     if newest["conclusion"] == "success":
         return state | dict(state="绿")
+    jobs = failed_jobs(newest["id"])
+    if jobs == []:
+        # GitHub calls a run failed when a job only waited too long for a machine. Nobody can repair that.
+        return state | dict(state="未知", why=f"{workflow} 在 {newest['head_sha'][:8]} 有任务被取消，没有完整结果")
     streak = []
     for run in done:
         if run["conclusion"] == "success":
             break
         streak.append(run)
-    return state | dict(state="红", streak=len(streak), since=streak[-1]["head_sha"], run_id=newest["id"])
+    if jobs is None:
+        jobs = [dict(job=workflow, steps=[], tests=None)]
+    return state | dict(state="红", streak=len(streak), since=streak[-1]["head_sha"], jobs=jobs)
 
 
 def describe(jobs, indent=""):
@@ -185,7 +202,7 @@ def names_real_failure(claimed, jobs, recorded=""):
         if job["tests"] is None and not recorded:
             return True  # The log needs a login, so the name cannot be checked here.
     words = [w for w in re.split(r"[\s`,，、/]+", claimed) if len(w) >= 6]
-    return jobs is None or any(word in known for word in words)
+    return any(word in known for word in words)
 
 
 def push_problems(branch, commits, root=devloop.ROOT):
@@ -200,7 +217,7 @@ def push_problems(branch, commits, root=devloop.ROOT):
         return []
     if state["state"] == "绿":
         return []
-    jobs, issue = failed_jobs(state["run_id"]), record_issue()
+    jobs, issue = state["jobs"], record_issue()
     recorded = (issue["body"] or "") if issue else ""
     blocked = [c for c, text in texts.items() if not free(text)
                and not (FIXES.search(text) and names_real_failure(FIXES.search(text)[1], jobs, recorded))]
@@ -237,7 +254,8 @@ def report(run_id, run_number, sha, results):
         print("已经有更新的结果，这次不改记录。")
         return
     bad = sorted(name for name, item in results.items() if item["result"] == "failure")
-    if not bad:
+    others = [state for state in (read_workflow(branch, name) for name in OTHERS) if state["state"] == "红"]
+    if not bad and not others:
         if any(item["result"] == "cancelled" for item in results.values()):
             print("有任务被取消，不能算绿，记录保持不变。")
         elif issue:
@@ -245,11 +263,16 @@ def report(run_id, run_number, sha, results):
             api(f"issues/{issue['number']}", "PATCH", {"state": "closed", "state_reason": "completed"})
             print(f"变绿，关闭 #{issue['number']}")
         return
-    before = read(branch)
-    red_before = before["state"] == "红"
-    state = dict(sha=sha, url=f"https://github.com/{slug()}/actions/runs/{run_id}",
-                 since=before["since"] if red_before else sha, streak=before.get("streak", 0) + 1 if red_before else 1)
-    jobs = failed_jobs(run_id) or [dict(job=name, steps=[], tests=None) for name in bad]
+    if bad:
+        before = read_workflow(branch, WORKFLOW)
+        red_before = before["state"] == "红"
+        state = dict(sha=sha, url=f"https://github.com/{slug()}/actions/runs/{run_id}",
+                     since=before["since"] if red_before else sha,
+                     streak=before.get("streak", 0) + 1 if red_before else 1)
+        jobs = failed_jobs(run_id) or [dict(job=name, steps=[], tests=None) for name in bad]
+    else:
+        state, jobs = others[0], []
+    jobs = jobs + [job for other in others for job in other["jobs"]]
     body = issue_body(branch, state, jobs, run_number)
     if issue:
         api(f"issues/{issue['number']}", "PATCH", {"body": body})
@@ -289,9 +312,8 @@ def main():
         return 0 if ok else 2
 
     state = read(args.branch)
-    jobs = failed_jobs(state["run_id"]) if state["state"] == "红" else []
     if args.json:
-        print(json.dumps(state | {"jobs": jobs}, ensure_ascii=False, indent=2))
+        print(json.dumps(state, ensure_ascii=False, indent=2))
     elif state["state"] == "未知":
         print(f"{args.branch}：未知。{state['why']}。不能当成绿。")
     elif state["state"] == "绿":
@@ -300,7 +322,7 @@ def main():
         issue = record_issue()
         repair = repair_in_flight(state, devloop.ROOT)
         print(f"{args.branch}：红。从 {state['since'][:8]} 起连续 {state['streak']} 次，最近是 {state['sha'][:8]}。")
-        print("\n".join(describe(jobs)) if jobs is not None else "- 读不到具体是哪里红")
+        print("\n".join(describe(state["jobs"])))
         print(f"谁在修：{(issue and claim(issue)) or '还没有人写'}" + (f"（#{issue['number']}）" if issue else ""))
         print(f"修复 {repair[0]} 已推，正在等结果。" if repair else "先修它，再加新功能。")
     return {"绿": 0, "红": 1}.get(state["state"], 2)
