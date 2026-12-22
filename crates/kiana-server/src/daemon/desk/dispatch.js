@@ -6,6 +6,20 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
   const stream = $('#messages'), review = $('#dispatch-review'), summary = $('#progress-toggle');
   const result = $('#dispatch-result');
   const stamp = n => new Date(n).toLocaleString('zh-CN',{hour12:false});
+  const liveProgress = report => {
+    const status = {
+      starting:'由工具报告 · 准备中',running:'由工具报告 · 运行中',
+      finalizing:'由工具报告 · 收尾中，等待结果',
+      settling:'本次工具调用已结束，等待 Work 结果',
+      inconsistent:'工具回报不一致，当前进度未知',
+      stale:'工具回报已过期，当前进度未知',unknown:'运行中，进度未知'
+    }[report?.status];
+    if (!status) return '';
+    const count = Number.isInteger(report.current) && Number.isInteger(report.total)
+      ? ' · ' + report.current + '/' + report.total : '';
+    const updated = Number.isInteger(report.updatedAtMs) ? ' · 最近更新 ' + stamp(report.updatedAtMs) : '';
+    return status + count + updated;
+  };
   let pending = null, busy = false, previous = '', showing = '', focusId = '', latest = '';
   const labels = {accepted:'已通过验收',needs_review:'需要核对',failed:'派工失败'};
   const button = (text, perform, primary = false) => {
@@ -222,6 +236,8 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     for (const r of row.activity?.reports || []) events.push(stamp(r.atMs) + '  ' + labels[r.state]);
     field('时间线',events.join('\n'));
     if (row.waitingFor.length) field('等待前置验收',row.waitingFor.join('\n'));
+    const reported = liveProgress(row.toolProgress);
+    if (reported) field('执行进度',reported);
     const p = row.receipt?.progress;
     if (p?.operations) {
       const {writes,edits,commands,failed} = p.operations;

@@ -346,7 +346,10 @@ async fn execute_claimed(
         .reserved_run_id
         .as_deref()
         .ok_or("Missing handoff reservation.")?;
-    let options = WorkOptions::default().with_run_id(RunId::new(reserved));
+    let mut options = WorkOptions::default().with_run_id(RunId::new(reserved));
+    if let Some(sink) = super::tool_progress::Sink::open(root, ticket, work.work_id) {
+        options = options.with_event_sink(sink);
+    }
     let device_tools = ticket.device.map(DeviceScope::tools);
     let (outcome, reply) = match Box::pin(run_delegation_and_reply(
         session,

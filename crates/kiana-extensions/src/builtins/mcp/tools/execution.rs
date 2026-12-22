@@ -132,9 +132,11 @@ impl McpToolExecutable {
         let progress_update = on_update;
         Arc::new(move |progress: &Value| {
             if let Some(on_update) = &progress_update {
+                let mut details = details_json(&progress_server, &progress_tool, None);
+                details["workProgress"] = work_progress(progress);
                 on_update(AgentToolResult {
                     content: vec![text_block(progress_text(progress))],
-                    details: details_json(&progress_server, &progress_tool, None),
+                    details,
                     structured_content: None,
                     usage: None,
                     is_error: None,
@@ -273,4 +275,23 @@ impl McpToolExecutable {
         );
         Ok(output)
     }
+}
+
+/// A tool notice shares only typed counts and closed-set phases with Work.
+/// The ordinary tool view still displays the original progress message.
+fn work_progress(update: &Value) -> Value {
+    const LIMIT: u64 = 1_000_000_000;
+    let count = |key: &str| {
+        let value = update[key].as_f64()?;
+        (value.is_finite() && value >= 0.0 && value <= LIMIT as f64 && value.fract() == 0.0)
+            .then_some(value as u64)
+    };
+    let phase = match update["message"].as_str() {
+        Some("setup" | "queued" | "starting") => "starting",
+        Some("finalizing" | "teardown" | "finishing") => "finalizing",
+        _ => "running",
+    };
+    serde_json::json!({
+        "source":"mcp", "phase":phase, "current":count("progress"), "total":count("total")
+    })
 }

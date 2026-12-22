@@ -176,6 +176,9 @@ pub(super) fn ticket_text(t: &Value, log: bool) -> String {
             status(&r["state"])
         ));
     }
+    if let Some(progress) = desk::tool_progress_caption(&t["toolProgress"]) {
+        rows.push(progress);
+    }
     if let Some(o) = p.get("operations") {
         rows.push(format!(
             "改动摘要 · 内置工具成功写入 {} 次、编辑 {} 次、运行命令 {} 次",

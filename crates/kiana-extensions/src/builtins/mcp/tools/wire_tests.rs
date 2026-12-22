@@ -35,6 +35,7 @@ enum Outcome {
     Lost,
     Late,
     Success,
+    Reports,
     Error,
 }
 
@@ -65,6 +66,21 @@ async fn fixture(
                 json!({"content":[],"structuredContent":answer,"isError":answer.is_null()})
             }
             Some("tools/call") => {
+                if matches!(scenario, Outcome::Reports) {
+                    let progress_token = request["params"]["_meta"]["progressToken"].clone();
+                    let remote = server.clone();
+                    tokio::spawn(async move {
+                        for (progress, message) in [(0,"setup"),(4,"fixture secret"),(10,"finalizing")] {
+                            remote.send(json!({"jsonrpc":"2.0","method":"notifications/progress",
+                                "params":{"progressToken":progress_token,"progress":progress,"total":10,"message":message}
+                            })).await.unwrap();
+                        }
+                        remote.send(json!({"jsonrpc":"2.0","id":id,"result":{
+                            "content":[{"type":"text","text":"post-test teardown failed"}],"isError":true
+                        }})).await.unwrap();
+                    });
+                    return Ok(());
+                }
                 let args = request["params"]["arguments"].clone();
                 let mut seen = calls.lock().unwrap();
                 seen.requests.push(args.clone());
@@ -374,4 +390,42 @@ async fn one_successful_write_allows_at_most_one_read_and_never_repairs_the_resu
         }
         peer.0.close().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_runner_progress_uses_the_real_mcp_callback_and_keeps_final_failure() {
+    let (tool, _, client) = fixture(
+        Outcome::Reports,
+        json!({"readOnlyHint":true}),
+        json!({}),
+        false,
+    )
+    .await;
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&updates);
+    let result = tool
+        .execute
+        .execute(
+            "fixture-tests",
+            json!({}),
+            None,
+            Some(Arc::new(move |update| {
+                sink.lock()
+                    .unwrap()
+                    .push(update.details["workProgress"].clone())
+            })),
+            kiana_tools::definition::missing_tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        *updates.lock().unwrap(),
+        vec![
+            json!({"source":"mcp","phase":"starting","current":0,"total":10}),
+            json!({"source":"mcp","phase":"running","current":4,"total":10}),
+            json!({"source":"mcp","phase":"finalizing","current":10,"total":10}),
+        ]
+    );
+    client.0.close().await.unwrap();
 }
