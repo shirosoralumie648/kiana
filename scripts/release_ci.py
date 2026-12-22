@@ -45,6 +45,20 @@ def workflow_runs(sha: str, event: str = "push") -> list[dict]:
     return api("actions/runs?" + q)["workflow_runs"]
 
 
+def kept(run: str, artifact: str) -> bool:
+    return any(a["name"] == artifact and not a["expired"]
+               for a in api(f"actions/runs/{run}/artifacts?per_page=100")["artifacts"])
+
+
+def full_gate(runs: list[dict], sha: str) -> str:
+    """The gate-check run that tested this commit and still has its record.
+
+    A run for a documents-only commit skips the tests, so it is green but has no record. See ci_scope.py.
+    """
+    passed = (trusted_run([run], sha, "gate-check") for run in runs)
+    return next((run for run in passed if run and kept(run, "verify-evidence")), "")
+
+
 def trusted_run(runs: list[dict], sha: str, workflow: str, branch: str | None = None, event: str = "push") -> str:
     # Only a successful push in this repository can produce a promotable
     # candidate or test record. An automatic candidate is the one exception:
@@ -79,8 +93,9 @@ def resolve() -> None:
     if publish:
         require(tag_commit(tag) == sha, "Release tag moved")
         runs = workflow_runs(sha)
-        gate = trusted_run(runs, sha, "gate-check")
-        require(bool(gate), f"No successful gate-check push for {sha}. Run CI on this commit first.")
+        gate = full_gate(runs, sha)
+        require(bool(gate), f"No successful gate-check push with a test record for {sha}. "
+                            "Run CI on this commit first, or tag the newest commit that changed the program.")
         if platform_signing == "false":
             candidate = trusted_run(runs, sha, "release", f"release/{tag}")
             if not candidate and os.environ.get("AUTOMATIC") == "true":
@@ -89,10 +104,8 @@ def resolve() -> None:
                     lambda: trusted_run(workflow_runs(sha, "workflow_dispatch"), sha, "release", f"release/{tag}",
                                         "workflow_dispatch"),
                     bool, "The verified candidate run has not ended", (15,) * 20)
-            if candidate:
-                entries = api(f"actions/runs/{candidate}/artifacts?per_page=100")["artifacts"]
-                if not any(a["name"] == "release-candidate" and not a["expired"] for a in entries):
-                    candidate = ""  # A fresh build is safer than a stale artifact.
+            if candidate and not kept(candidate, "release-candidate"):
+                candidate = ""  # A fresh build is safer than a stale artifact.
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
         print(f"sha={sha}", f"tag={tag}", f"publish={str(publish).lower()}",
               f"gate={gate}", f"candidate={candidate}", sep="\n", file=f)

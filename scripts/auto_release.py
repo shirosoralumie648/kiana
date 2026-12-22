@@ -18,7 +18,7 @@ import sys
 import devloop
 import gate_status
 from release import require, version
-from release_ci import api, gh, gh_git_head, read_after_write
+from release_ci import api, full_gate, gh, gh_git_head, read_after_write, workflow_runs
 
 # False builds and verifies the candidate, then stops: nothing is tagged or public.
 PUBLISH = False
@@ -85,7 +85,7 @@ def unreleased(latest: str, head: str) -> dict[str, list[str]]:
 
 
 def choose(latest: str, waiting: dict[str, list[str]], checks: list[dict[str, str]], runs: list[dict],
-           tagged) -> tuple[str, str] | str:
+           tagged, tested) -> tuple[str, str] | str:
     """Return the version and commit to build next, or say why nothing starts. Older versions go first."""
     said = f"没有比 v{latest} 更新的版本号，不用发布。"
     for number in sorted(waiting, key=key):
@@ -101,7 +101,10 @@ def choose(latest: str, waiting: dict[str, list[str]], checks: list[dict[str, st
                 return f"{tag} 的检查还没跑完。"
             said = f"{tag} 还没有检查全绿的提交。"
             continue
-        sha = green[0]
+        sha = next(filter(tested, green), None)
+        if sha is None:
+            said = f"{tag} 检查全绿的提交都只改了文档，没有完整的测试记录。等下一个改程序的提交。"
+            continue
         before = next((run for run in runs if run["head_sha"] == sha and run["head_branch"] == f"release/{tag}"), None)
         if before is None:
             return number, sha
@@ -153,7 +156,7 @@ def next_release(finished_run: str, plan: bool = False) -> None:
         return
     latest = latest_release()
     picked = choose(latest, unreleased(latest, gh_git_head()), check_results(), runs,
-                    lambda tag: bool(refs(f"tags/{tag}")))
+                    lambda tag: bool(refs(f"tags/{tag}")), lambda sha: bool(full_gate(workflow_runs(sha), sha)))
     if isinstance(picked, str):
         print(picked)
         return

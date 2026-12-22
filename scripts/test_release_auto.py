@@ -29,6 +29,7 @@ class FakeGitHub:
         self.root, self.refs, self.runs, self.issues, self.writes = root, {}, [], [], []
         self.jobs = []
         self.checks = {name: {} for name in WORKFLOWS}
+        self.documents_only = set()
         self.latest = "v0.1.0"
 
     def git(self, *args, check=True):
@@ -94,6 +95,8 @@ class AutoRelease(unittest.TestCase):
         self.hub.git("init", "-q", "-b", "dev")
         real = devloop.git
         for change in (patch.object(auto, "api", self.hub.api), patch.object(auto, "send", self.hub.send),
+                       patch.object(auto, "workflow_runs", lambda sha: [sha]),
+                       patch.object(auto, "full_gate", lambda runs, sha: "" if sha in self.hub.documents_only else "9"),
                        patch.object(auto, "gh", lambda *args: self.hub.writes.append(("gh", args, {}))),
                        patch.object(auto, "gh_git_head", lambda: self.hub.git("rev-parse", "HEAD").strip()),
                        patch.object(devloop, "git", lambda *a, **k: real(*a, **dict(k, root=self.root))),
@@ -126,6 +129,16 @@ class AutoRelease(unittest.TestCase):
         self.hub.runs.insert(0, dict(id=70, head_sha=sha, head_branch=f"release/{tag}", status=status, name="release",
                                      conclusion=conclusion, html_url="run", run_attempt=attempt,
                                      event="workflow_dispatch"))
+
+    def test_a_document_commit_on_top_does_not_replace_the_tested_one(self):
+        tested, page = self.commit("0.2.0"), self.commit("0.2.0")
+        self.hub.documents_only.add(page)
+        self.run_next()
+        self.assertEqual(self.hub.refs["refs/heads/release/v0.2.0"], tested)
+        self.hub.documents_only.add(tested)
+        self.hub.writes.clear()
+        self.assertIn("只改了文档", self.run_next())
+        self.assertEqual(self.hub.writes, [])
 
     def test_ordinary_commits_release_nothing(self):
         self.commit("0.1.0")
@@ -313,7 +326,8 @@ class Candidate(unittest.TestCase):
                 with (patch.dict(os.environ, dict(env, AUTOMATIC=automatic)), patch.object(ci.time, "sleep") as sleep,
                       patch.object(ci, "gh_git_head", return_value=sha), patch.object(ci, "tag_commit", return_value=sha),
                       patch.object(ci, "workflow_runs", listed), contextlib.redirect_stdout(io.StringIO()),
-                      patch.object(ci, "api", return_value={"artifacts": [{"name": "release-candidate", "expired": False}]})):
+                      patch.object(ci, "api", return_value={"artifacts": [
+                          {"name": name, "expired": False} for name in ("release-candidate", "verify-evidence")]})):
                     ci.resolve()
                 self.assertIn(f"candidate={found}\n", output.read_text())
                 self.assertEqual(sleep.call_count, pauses)

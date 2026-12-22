@@ -34,7 +34,7 @@
 | --- | --- | --- | --- |
 | `master` | 用户现在能下载到的版本，默认分支。访客看到的首页、issue 模板和定时任务都用它 | [发布功能版](13-release-and-compatibility.md#自动发布功能版)时自动前进到 `dev` 上检查全绿的提交，不强推 | 用 `dev` 上同一个提交的结果 |
 | `release/v版本号` | 准备发布一个大版本 | 从 `master` 拉出，只修问题，见[发布大版本](13-release-and-compatibility.md#发布大版本)。功能版的同名分支由 CI 建和删 | 每次推送 |
-| `dev` | 开发主线，2026-12-22 前叫 `integration-hardening` | 小修复直接推，其他走 PR | 每次推送 |
+| `dev` | 开发主线，2026-12-22 前叫 `integration-hardening` | 小修复直接推，其他走 PR | 每次推送，[只改文档时只跑文档检查](#只改文档时跑什么) |
 | `feat/…`、`fix/…`、`docs/…` | 一个任务一个分支 | 从 `dev` 拉出，提 PR 合回 `dev`，合完删掉 | 只在 PR 里跑，新推送取消旧的 |
 
 平时不用手动更新 `master`。大版本或自动发布出问题时才这样做：
@@ -255,9 +255,27 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 python3 -m unittest discover -s evals/tools -p 'test_*.py'
 ```
 
+#### 只改文档时跑什么
+
+三个工作流开头都有一个很快的 `changes` 任务，用 [`ci_scope.py`](../../scripts/ci_scope.py) 看改了哪些文件，再决定要不要编译、打安装包和跑多平台测试。它的结论写在运行页面的摘要里。
+
+| 改动 | 跑什么 |
+| --- | --- |
+| 只有 Wiki、`AGENTS.md`、issue 和 PR 模板、钩子，或开发流程用的脚本 | 只跑 `gate-contract`：文档链接、Wiki 状态、开发规则、脚本测试等。其他任务显示为跳过，整次运行仍然是绿的 |
+| 文档会被程序或测试读到，例如 `docs/wiki/user/cli.md` | 全部 |
+| 还有别的文件 | 全部 |
+| `release/**` 分支、发布时调用的 IDE 构建 | 全部 |
+
+- **和谁比**：PR 和它要合进的分支比。推送到 `dev` 时，和同一个工作流最近一次通过的提交比，不和上一个提交比。这样，还没通过的代码后面跟一个文档提交，照样全部跑，不会算绿。
+- **哪些文档会被读到**：脚本每次现查，不用手工登记。代码里写了这个文档的路径就算，只在注释里提到不算。
+- **拿不准就全部跑**：读不到 GitHub 的记录、判断出错时都是这样。
+- **发布**：正式发布要用完整测试留下的 G0 记录。跳过测试的提交没有这份记录，所以自动发布会选它前面最近一个跑过完整测试的提交。
+
+不受影响的文件列在脚本的 `LIGHT` 里。往里加之前，先确认它的检查都在 `gate-contract` 里。
+
 三方评测工具生成的汇总 Markdown 默认写入被 Git 忽略的 `target/kiana-eval-reports/`；支持 `--markdown` 的命令可以指定其他路径。运行清单、回执和 JSON 评测数据仍按对应命令的 `--data-root` 或输出参数保存。注释审计生成的 CSV、报告和分组工作单写入 `target/kiana-comment-audit/`。这些都是可重建的本地工作产物，不属于维护型 Wiki。
 
-`gate-check.yml` 将 CI 运行日志和测试报告写入 `artifacts/gates/kiana-v1/evidence/CI/`，与 G0 记录一起上传为 `verify-evidence`。发布任务按候选提交查找同仓库的成功 push 运行，并从工作区主测试组的报告中[复核计数和耗时](12-validation.md#后续构建如何计数)。首版证据的读取方法见[复核首版 G0](13-release-and-compatibility.md#复核首版-g0)。
+`gate-check.yml` 将 CI 运行日志和测试报告写入 `artifacts/gates/kiana-v1/evidence/CI/`，与 G0 记录一起上传为 `verify-evidence`。发布任务按候选提交查找同仓库里带有这份记录的成功 push 运行，并从工作区主测试组的报告中[复核计数和耗时](12-validation.md#后续构建如何计数)。首版证据的读取方法见[复核首版 G0](13-release-and-compatibility.md#复核首版-g0)。
 
 ## 构建、发行和发布
 
