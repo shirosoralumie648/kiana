@@ -1325,7 +1325,7 @@ async fn only_an_explicit_current_read_only_contract_gets_a_static_example_once(
     }
 }
 
-#[path = "tool_search/coverage.rs"]
-mod coverage;
 #[path = "tool_search/capabilities.rs"]
 mod capabilities;
+#[path = "tool_search/coverage.rs"]
+mod coverage;
