@@ -145,7 +145,7 @@ fn executor_stop_confirmation_is_durable_and_never_an_acceptance() {
             .await
             .unwrap();
         let restored: Desk =
-            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+            serde_json::from_str(&kiana_json::stringify_native(&json!(pending))).unwrap();
         assert_eq!(restored.tickets[0].cancellation_requested_at, Some(2));
         let frame = Frame::TaskResult {
             task_id,
