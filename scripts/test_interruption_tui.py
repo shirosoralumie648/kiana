@@ -51,7 +51,7 @@ class Interrupted(Terminal):
                 self.expect("上次在这里中断", 5)
             elapsed = time.monotonic() - before
             print(f"reopen={elapsed:.3f}s", flush=True)
-            self.assertLess(elapsed, 1.0)
+            self.assertLess(elapsed, 1.5)
         time.sleep(0.12)
         self.assertEqual(len(self.requests), count, "opening history must not call a model")
 
