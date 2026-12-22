@@ -15,6 +15,7 @@ ESC = "\x1b"
 SERVER = r'''
 import json, sys
 from pathlib import Path
+recovery = Path(sys.argv[1]) if len(sys.argv) > 1 else None
 for line in sys.stdin:
     msg = json.loads(line)
     if 'id' not in msg:
@@ -22,6 +23,9 @@ for line in sys.stdin:
     reply = dict(jsonrpc="2.0", id=msg['id'])
     method = msg['method']
     if method == "initialize":
+        if recovery is not None:
+            with (recovery / "handshakes").open("a") as handshakes:
+                handshakes.write("initialize\n")
         if Path(__file__).with_suffix(".fail").exists():
             reply['error'] = dict(code=-32000, message="LOCAL_HANDSHAKE_FAILED")
         else:
@@ -32,6 +36,9 @@ for line in sys.stdin:
              inputSchema=dict(type="object", properties={}), annotations=dict(readOnlyHint=True))])
     elif method == "tools/call":
         assert msg["params"]["name"] == "echo"
+        if recovery is not None and (disconnect := recovery / "disconnect").exists():
+            disconnect.unlink()
+            sys.exit(0)
         reply['result'] = dict(content=[dict(type="text",text="LOCAL_MCP_ECHO")])
     else:
         reply['result'] = {}
@@ -167,6 +174,79 @@ class Startup(ResourceFixture):
         self.quit()
 
 
+class Recovery(ResourceFixture):
+    def setup_resources(self):
+        self.config["args"].append(str(self.project))
+        if "work" not in self.args:
+            self.configure_disconnection()
+
+    def configure_disconnection(self):
+        self.file.write_text(json.dumps(dict(mcpServers=dict(lab=self.config))))
+        (self.project / "disconnect").touch()
+
+    def test_connection_closed_hint_reconnects_the_server_in_the_agent_tab(self):
+        if "work" in self.args:
+            self.configure_disconnection()
+            self.send("/agent", "Kiana Agent")
+        self.send("/mcp", "已连接")
+        self.key(ESC, "Ctrl+P 命令")
+        self.send("SHOW_TOOL", "请求调用 MCP 工具")
+        view = self.key(DOWN + "\r", "已收到工具结果")
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        tool_result = next(msg for msg in self.requests[-1]["messages"] if msg["role"] == "tool")
+        command = "/mcp reconnect lab"
+        self.assertIn(command, tool_result["content"])
+        view = self.key("\x0f", "已展开工具输出")
+        self.assertIn(command, view)
+        handshakes = self.project / "handshakes"
+        self.assertEqual(handshakes.read_text().splitlines(), ["initialize"])
+
+        requests = len(self.requests)
+        self.send(command, "lab · 操作完成")
+        panel = "".join(self.rows().values())
+        self.assertIn("已连接", panel)
+        self.assertIn("echo", panel)
+        self.assertEqual(handshakes.read_text().splitlines(), ["initialize", "initialize"])
+        self.assertEqual(len(self.requests), requests)
+        self.key(ESC, "MCP 服务器")
+        self.key(ESC, "Ctrl+P 命令")
+        self.quit()
+
+
+class RecoveryFromWork(Recovery):
+    args = ["work"]
+
+    def test_switch_to_agent_does_not_start_untrusted_project_mcp(self):
+        config = {**self.config, "args": [str(self.peer), str(self.project)]}
+        project_settings = self.project / ".kiana"
+        project_settings.mkdir()
+        (project_settings / "mcp.json").write_text(json.dumps(dict(mcpServers=dict(lab=config))))
+
+        self.send("/agent", "Kiana Agent")
+        self.send("/mcp", "项目未信任，已跳过")
+        self.assertFalse((self.project / "handshakes").exists())
+        self.key(ESC, "Ctrl+P 命令")
+        self.quit()
+
+
+class McpDisabledFromWork(ResourceFixture):
+    args = ["--no-mcp", "work"]
+
+    def setup_resources(self):
+        self.file.write_text(json.dumps(dict(mcpServers=dict(lab=self.config))))
+
+    def test_switch_to_agent_keeps_mcp_disabled(self):
+        self.send("/agent", "Kiana Agent")
+        self.send("/mcp", "MCP 已关闭")
+        self.key(ESC, "Ctrl+P 命令")
+        self.quit()
+
+
+class ExtensionsDisabledFromWork(McpDisabledFromWork):
+    args = ["--no-extensions", "work"]
+
+
 class OAuthPeer(agent.Model):
     # Serve the same OAuth metadata and MCP JSON envelopes as mcp_oauth_support.
     def answer(self, body=None, status=200, **headers):
@@ -265,6 +345,19 @@ req.urlopen(redirect+"?"+url.urlencode({"code":"approved","state":args["state"][
         self.key(DOWN * 2 + "\r", "需要登录")
         self.key(ESC, "MCP 服务器")
         self.key(ESC,"Ctrl+P 命令")
+        self.quit()
+
+    def test_login_command_opens_the_same_authorization_flow(self):
+        self.send("/mcp", "需要登录")
+        self.key(ESC, "Ctrl+P 命令")
+        self.send("/mcp login login-test", "login-test · 操作完成")
+        panel = "".join(self.rows().values())
+        self.assertIn("已连接", panel)
+        self.assertIn("whoami", panel)
+        self.assertNotIn(b"local-panel-token", self.output)
+        self.assertEqual(self.requests, [])
+        self.key(ESC, "MCP 服务器")
+        self.key(ESC, "Ctrl+P 命令")
         self.quit()
 
 

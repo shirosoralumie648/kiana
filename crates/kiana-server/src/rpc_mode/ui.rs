@@ -64,6 +64,7 @@ pub(super) struct RpcUiContext {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     send_dialog: Option<Arc<SendDialog>>,
     worker: bool,
+    mcp_recovery_commands: bool,
 }
 
 impl RpcUiContext {
@@ -77,6 +78,7 @@ impl RpcUiContext {
             pending,
             send_dialog,
             worker: false,
+            mcp_recovery_commands: false,
         }
     }
 
@@ -85,6 +87,11 @@ impl RpcUiContext {
             worker: true,
             ..self.clone()
         }
+    }
+
+    pub(super) fn with_mcp_recovery_commands(mut self, supported: bool) -> Self {
+        self.mcp_recovery_commands = supported;
+        self
     }
 
     /// Reports whether the transport can receive a response to this request.
@@ -276,6 +283,10 @@ fn warn_timeout_delay(milliseconds: f64) {
 }
 
 impl ExtensionUiContext for RpcUiContext {
+    fn supports_mcp_recovery_commands(&self) -> bool {
+        self.mcp_recovery_commands && !self.worker
+    }
+
     fn supports_shell_retry(&self) -> bool {
         self.send_dialog.is_some() && !self.worker
     }

@@ -117,6 +117,11 @@ pub trait RawStdout: Send + Sync {
         false
     }
 
+    /// The native Agent terminal can execute MCP recovery commands.
+    fn supports_mcp_recovery_commands(&self) -> bool {
+        false
+    }
+
     /// 写一段协议字节；空串直接丢弃，不进入写链。
     fn write_raw(&self, text: &str);
     /// 等到此前排队的写入都完成（TS: `waitForRawStdoutBackpressure`）。

@@ -14,14 +14,22 @@ fn only_visible_host_entrypoints_are_suggested_and_diagnostic_is_preserved() {
     let code = json!({"structuredContent":{"errorCode":"connection_needs_attention"}});
     let resolver: RecoveryEntrypoint =
         Arc::new(|action| (action == HostAction::Reconnect).then(|| "/mcp reconnect tools".into()));
-    for (mode, entry, expected) in [
+    for (mode, accepts_embedded_commands, entry, expected) in [
         (
             ExtensionMode::Tui,
+            false,
             Some(&resolver),
             Some("/mcp reconnect tools"),
         ),
-        (ExtensionMode::Print, Some(&resolver), None),
-        (ExtensionMode::Tui, None, None),
+        (
+            ExtensionMode::Rpc,
+            true,
+            Some(&resolver),
+            Some("/mcp reconnect tools"),
+        ),
+        (ExtensionMode::Rpc, false, Some(&resolver), None),
+        (ExtensionMode::Print, false, Some(&resolver), None),
+        (ExtensionMode::Tui, false, None, None),
     ] {
         let mut output = unknown("fake", "read", external);
         let original = output.content[0].clone();
@@ -29,6 +37,7 @@ fn only_visible_host_entrypoints_are_suggested_and_diagnostic_is_preserved() {
             &mut output,
             contract().structured(Some(&code), true).unwrap(),
             mode,
+            accepts_embedded_commands,
             entry,
         );
         assert_eq!(output.content[0], original);

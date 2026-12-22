@@ -610,6 +610,12 @@ pub trait ExtensionUiContext: Send + Sync {
         false
     }
 
+    /// The host accepts the MCP recovery commands advertised by tool results.
+    fn supports_mcp_recovery_commands(&self) -> bool {
+        self.dialog_delegate()
+            .is_some_and(|delegate| delegate.supports_mcp_recovery_commands())
+    }
+
     /// 给装饰器提供实际处理问答与审批的内层上下文。委托链须终止于实际处理对话框的实现。
     fn dialog_delegate(&self) -> Option<&dyn ExtensionUiContext> {
         None
