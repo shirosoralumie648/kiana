@@ -2,7 +2,7 @@
 //! Callers must provide the same workspace trust they use for execution.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -175,17 +175,43 @@ fn read_declaration(workspace: &Path, path: &Path) -> Option<String> {
     if !regular_file_within(workspace, path) {
         return None;
     }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return None;
+    }
     let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take((LIMIT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take((LIMIT + 1) as u64).read_to_end(&mut bytes).ok()?;
     if bytes.len() > LIMIT {
         return None;
     }
     let text = std::str::from_utf8(&bytes).ok()?;
     Some(text.split('#').next()?.trim().to_owned())
+}
+
+#[cfg(windows)]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    metadata.is_symlink()
 }
 
 fn installed_node(root: &Path, requested: Version, fields: usize) -> Option<(String, PathBuf)> {
