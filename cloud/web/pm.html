@@ -107,6 +107,14 @@
       <label>只读提案<select id="auto-read"><option value="off">确认后派工</option><option value="on">自动派工</option></select></label>
       <p>启用模型后，近期对话、工单摘要、项目别名和简介、在线设备名与权限会发给托管模型，消耗账号额度。设置在账号内同步。写入、执行或联网的提案始终需要确认。</p>
       <button type="button" id="notify" class="action" disabled>检查通知设置…</button>
+      <div id="push-options" hidden>
+        <label>通过验收的工单<select id="delivery-frequency">
+          <option value="immediate">逐项提醒</option>
+          <option value="digest">减少这类提醒，合并两分钟内的交付</option>
+        </select></label>
+        <button type="button" id="delivery-later" class="action">稍后看，普通交付推迟十分钟</button>
+        <p>审批、失败和待复核仍会立即提醒。设置只对本次浏览器登录有效。</p>
+      </div>
       <p id="push-state" role="status">订阅后，本次登录期间可接收审批、完成和复核提醒。</p>
       <p><a href="/usage">账号用量</a> · <a href="/backups">加密备份</a> · <a href="/pair">设备配对</a></p>
     </div>

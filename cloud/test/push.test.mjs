@@ -53,3 +53,77 @@ test('VAPID wake is scoped, payload-free, deduplicated and removed on revocation
   assert.equal((await f.send(path,owner)).status,401);
   assert.equal((await get(await f.browser())).enabled,false);
 });
+
+test('delivery digest has a fixed deadline, preserves approvals and drops unsubscribed batches',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const owner=await f.browser(), other=await f.browser();
+  const device=await f.enroll(owner.cookie,'Builder');
+  const path='/api/pm/push';
+  const send=async(auth,data)=>{
+    const res=await f.send(path,{...auth,data});
+    assert.equal(res.status,200,await res.clone().text());
+    return res.json();
+  };
+  const get=()=>send(owner);
+  const count=key=>f.messages.filter(name=>name===key).length;
+  const phone=()=>count('/device-phone'), desktop=()=>count('/device-phone-desktop');
+  assert.equal((await send(owner,{endpoint:f.endpoint})).combine,false);
+  await send(other,{endpoint:f.endpoint+'-desktop'});
+  assert.equal((await send(owner,{preference:'digest'})).combine,true);
+  assert.equal((await send(other)).combine,false);
+  await f.send('/api/devices/self/executor',{token:device.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const socket=await f.connect(device);
+  const start=async id=>{
+    const res=await f.send('/api/pm',{...owner,data:{id,action:{type:'message',text:'@docs 请检查 README.md 是否存在'}}});
+    assert.equal(res.status,200);
+    return (await socket.read('task_dispatch')).taskId;
+  };
+  const complete=async(id,repeat=false)=>{
+    const taskId=await start(id);
+    const result={type:'task_terminal',taskId,status:'completed',output:{
+      state:'accepted',ticketId:'work-'+id,receipt:{workId:1,runId:'run-'+id,checks:'passed',
+        checkResults:[{family:'file_exists',status:'passed'}]}}};
+    for(let n=0;n<(repeat?2:1);n++){
+      socket.send(result);
+      assert.equal(JSON.parse((await socket.read('stream_chunk')).content).type,'task_ack');
+    }
+  };
+  const began=Date.now();
+  await complete('first',true);
+  await waitFor(()=>desktop()===1);
+  assert.equal(phone(),0);
+  const ask=await start('question');
+  socket.send({type:'stream_chunk',taskId:ask,content:JSON.stringify({
+    type:'approval_request',workId:1,ticketId:'task-ask',requestId:'ask-1',runId:'run-ask',
+    tool:'read',project:'docs',summary:'readme',reason:'read',allowOnce:true,allowTicket:false,expiresAt:Date.now()+60000
+  })});
+  await waitFor(()=>phone()===1&&desktop()===2);
+  assert.equal((await get()).event,'approval');
+  await complete('second');
+  for(const id of ['a','b','c'])await complete('more-'+id);
+  await waitFor(()=>desktop()===6);
+  assert.equal((await get()).event,'approval');
+  await waitFor(()=>phone()===2);
+  const elapsed=Date.now()-began;
+  const status=await get();
+  assert.equal(status.event,'accepted');
+  assert.equal(status.deliveryCount,5);
+  assert.equal(status.urgent,'approval');
+  assert.ok(elapsed>=2900&&elapsed<8000,'fixed digest deadline '+elapsed);
+  socket.send({type:'task_terminal',taskId:ask,status:'failed',errorMessage:'permission_ceiling'});
+  await socket.read('stream_chunk');
+  await waitFor(()=>phone()===3&&desktop()===7);
+  assert.equal((await get()).event,'review');
+  t.diagnostic(JSON.stringify({immediate:desktop(),combined:phone(),missedApprovals:0,elapsed,explicitPreferenceChanges:1}));
+  assert.ok((await send(owner,{preference:'later'})).holdUntil>Date.now());
+  await complete('third');
+  await waitFor(()=>desktop()===8);
+  assert.equal((await send(owner,{endpoint:null})).enabled,false);
+  assert.equal((await f.send(path,{...owner,data:{preference:'digest'}})).status,404);
+  await new Promise(resolve=>setTimeout(resolve,15500));
+  assert.equal(phone(),3);
+  assert.equal((await get()).enabled,false);
+  assert.deepEqual(f.errors,[]);
+});

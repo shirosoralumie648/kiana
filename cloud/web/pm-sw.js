@@ -15,8 +15,13 @@ async function announce(){
     const r=await fetch('/api/pm/push',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
     if(r.ok)status=await r.json();
   }catch{}
-  const category=status?.enabled?status.event:null;
-  const body=({approval:'有一项操作需要你审批。',accepted:'一项工单已完成并通过验收。',review:'有一项工单未通过验收，请复核。'})[category]||'打开管家查看最新进度。';
+  if(status?.enabled===false)return;
+  // Payload-free wakes can arrive out of order. Preserve a recent urgent
+  // category when a normal batch was published before this fetch.
+  const category=status?.enabled?(status.urgent||status.event):null;
+  const delivered=status?.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';
+  let body=({approval:'有一项操作需要你审批。',accepted:delivered,review:'有一项工单未通过验收，请复核。'})[category]||'打开管家查看最新进度。';
+  if(status?.event==='accepted'&&status.urgent)body+=' '+delivered;
   const tab=category==='accepted'?'history':category?'needs':'chat';
   await self.registration.showNotification('Kiana Work',{
     body,icon:'/kiana-192.png',tag:'kiana-work-'+(category||'update'),data:{tab}

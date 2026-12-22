@@ -392,8 +392,18 @@ impl Account {
                 }
             }
         }
-        if alive || !self.state.get_websockets().is_empty() {
-            storage.set_alarm(60_000_i64).await?;
+        let next_digest = crate::service::push::digest::flush(&self.state, &self.env)
+            .await
+            .unwrap_or_else(|_| Some(now() + 60_000));
+        let next = if alive || !self.state.get_websockets().is_empty() {
+            Some(next_digest.unwrap_or(u64::MAX).min(now() + 60_000))
+        } else {
+            next_digest
+        };
+        if let Some(at) = next {
+            storage
+                .set_alarm(at.saturating_sub(now()).max(1) as i64)
+                .await?;
         }
         Ok(())
     }

@@ -1,6 +1,8 @@
 //! Opt-in, payload-free Web Push. A subscription belongs to one browser
 //! session. D1 deletes it with that session. The Worker authenticates each
 //! wake, then the service worker fetches only the latest event category.
+pub(super) mod digest;
+
 use super::auth::{COOKIE, Principal};
 use super::db::{ms, one, rate, run, stmt};
 use super::http::*;
@@ -106,15 +108,21 @@ fn endpoint(raw: &str, env: &Env) -> Api<String> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Change {
-    endpoint: Option<String>,
+#[serde(untagged, deny_unknown_fields)]
+enum Change {
+    Subscription { endpoint: Value },
+    Preference { preference: digest::Preference },
 }
 
 #[derive(Deserialize)]
 struct Status {
     event: Option<String>,
     revision: i64,
+    combine: i64,
+    hold_until: u64,
+    delivered_count: u64,
+    urgent: Option<String>,
+    urgent_until: u64,
 }
 
 pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
@@ -130,30 +138,42 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
         Method::Post => {
             let change = body::<Change>(req, 2400).await?;
             rate(&db, &format!("push/{desk}"), 32).await?;
-            if let Some(raw) = change.endpoint {
-                if keys.is_none() {
-                    return Err(Fault(503, "push_not_configured"));
+            match change {
+                Change::Preference { preference } => {
+                    digest::preference(&db, env, &sid, &desk, preference).await?;
                 }
-                let url = endpoint(&raw, env)?;
-                // Repeated registration of the same subscription is harmless.
-                // A device cannot read another device's endpoint.
-                let changed=run(&db,"INSERT INTO pm_push(session_digest,desk,endpoint,expires_at)
+                Change::Subscription {
+                    endpoint: Value::String(raw),
+                } => {
+                    if keys.is_none() {
+                        return Err(Fault(503, "push_not_configured"));
+                    }
+                    let url = endpoint(&raw, env)?;
+                    // Repeated registration of the same subscription is harmless.
+                    // A device cannot read another device's endpoint.
+                    let changed=run(&db,"INSERT INTO pm_push(session_digest,desk,endpoint,expires_at)
                    SELECT ?,?,?,? WHERE (SELECT count(*) FROM pm_push WHERE desk=? AND expires_at>? AND session_digest!=?)<8
-                   ON CONFLICT(session_digest) DO UPDATE SET endpoint=excluded.endpoint, event=NULL
+                   ON CONFLICT(session_digest) DO UPDATE SET endpoint=excluded.endpoint
                    ON CONFLICT(endpoint) DO UPDATE SET session_digest=excluded.session_digest,
-                        desk=excluded.desk,expires_at=excluded.expires_at,event=NULL,revision=0",
+                        desk=excluded.desk,expires_at=excluded.expires_at,event=NULL,revision=0,
+                        combine=0,hold_until=0,pending='{}',due_at=NULL,delivered_count=0,urgent=NULL,urgent_until=0",
                    &[sid.as_str().into(),desk.as_str().into(),url.into(),ms(user.expires_at),desk.as_str().into(),ms(now()),sid.as_str().into()])
                    .await?;
-                if changed == 0 {
-                    return Err(LIMIT);
+                    if changed == 0 {
+                        return Err(LIMIT);
+                    }
                 }
-            } else {
-                run(
-                    &db,
-                    "DELETE FROM pm_push WHERE session_digest=?",
-                    &[sid.as_str().into()],
-                )
-                .await?;
+                Change::Subscription {
+                    endpoint: Value::Null,
+                } => {
+                    run(
+                        &db,
+                        "DELETE FROM pm_push WHERE session_digest=?",
+                        &[sid.as_str().into()],
+                    )
+                    .await?;
+                }
+                _ => return Err(INVALID),
             }
         }
         Method::Get => {}
@@ -161,20 +181,25 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
     }
     let item: Option<Status> = one(
         &db,
-        "SELECT event,revision FROM pm_push WHERE session_digest=? AND desk=? AND expires_at>?",
+        "SELECT event,revision,combine,hold_until,delivered_count,urgent,urgent_until FROM pm_push WHERE session_digest=? AND desk=? AND expires_at>?",
         &[sid.into(), desk.into(), ms(now())],
     )
     .await?;
     json(
         json!({"publicKey":keys.map(|k|k.public),"enabled":item.is_some(),
-        "event":item.as_ref().and_then(|s|s.event.as_deref()),"revision":item.map(|s|s.revision)}),
+        "event":item.as_ref().and_then(|s|s.event.as_deref()),
+        "combine":item.as_ref().is_some_and(|s|s.combine!=0),
+        "holdUntil":item.as_ref().map(|s|s.hold_until),
+        "deliveryCount":item.as_ref().map(|s|s.delivered_count),
+        "urgent":item.as_ref().filter(|s|s.urgent_until>now()).and_then(|s|s.urgent.as_deref()),
+        "revision":item.map(|s|s.revision)}),
     )
 }
 
-/// Choose a single signal for the revision. Duplicate frames and earlier
-/// approvals must not buzz the phone when unrelated conversation advances.
-fn category(before: &Desk, after: &Desk) -> Option<&'static str> {
-    let mut signal = None;
+/// Collect independent accepted tasks even if the revision also has an approval.
+fn signals(before: &Desk, after: &Desk) -> (Option<&'static str>, Value) {
+    let mut urgent = None;
+    let mut accepted = serde_json::Map::new();
     for task in &after.tickets {
         let old = before.ticket(&task.task_id);
         if task
@@ -182,20 +207,22 @@ fn category(before: &Desk, after: &Desk) -> Option<&'static str> {
             .iter()
             .any(|card| old.is_none_or(|t| !t.approvals.contains(card)))
         {
-            return Some("approval");
+            urgent = Some("approval");
         }
         if old.is_some_and(|t| t.state == task.state) {
             continue;
         }
         match task.state {
             State::Accepted => {
-                signal.get_or_insert("accepted");
+                accepted.insert(digest(&task.task_id), Value::Bool(true));
             }
-            State::NeedsReview | State::Failed => signal = Some("review"),
+            State::NeedsReview | State::Failed => {
+                urgent.get_or_insert("review");
+            }
             _ => {}
         }
     }
-    signal
+    (urgent, Value::Object(accepted))
 }
 
 #[derive(Deserialize)]
@@ -231,27 +258,62 @@ pub(super) async fn notify(
     before: &Desk,
     after: &Desk,
 ) -> Api<()> {
-    let Some(event) = category(before, after) else {
+    let (urgent, ids) = signals(before, after);
+    let count = ids.as_object().map_or(0, |ids| ids.len()) as u64;
+    if urgent.is_none() && count == 0 {
         return Ok(());
-    };
+    }
     let Some(keys) = keys(env) else { return Ok(()) };
     let db = env.d1("DB")?;
     let desk = state.id().to_string();
-    let targets = stmt(
-        &db,
-        "UPDATE pm_push SET event=?,revision=?
-        WHERE desk=? AND expires_at>? AND revision<? RETURNING endpoint,session_digest",
-        &[
-            event.into(),
-            ms(after.revision),
-            desk.into(),
-            ms(now()),
-            ms(after.revision),
-        ],
-    )?
-    .all()
-    .await?
-    .results::<Target>()?;
+    if count != 0 {
+        let result = digest::queue(state, env, &db, &desk, after, &ids, urgent.is_some()).await;
+        // A digest failure must never suppress an approval in the same revision.
+        if urgent.is_none() {
+            result?;
+        }
+    }
+    let at = now();
+    let update = if let Some(event) = urgent {
+        // A pending normal batch must not hide an urgent item. Preserve the
+        // urgent category for the full push TTL even if the batch fires next.
+        stmt(
+            &db,
+            "UPDATE pm_push SET event=?,urgent=?,urgent_until=?,revision=?,delivered_count=0
+             WHERE desk=? AND expires_at>? AND revision<?
+             RETURNING endpoint,session_digest",
+            &[
+                event.into(),
+                event.into(),
+                ms(at + 120_000),
+                ms(after.revision),
+                desk.as_str().into(),
+                ms(at),
+                ms(after.revision),
+            ],
+        )?
+    } else {
+        stmt(
+            &db,
+            "UPDATE pm_push SET event='accepted',revision=?,delivered_count=?
+             WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=?
+             RETURNING endpoint,session_digest",
+            &[
+                ms(after.revision),
+                ms(count),
+                desk.as_str().into(),
+                ms(at),
+                ms(after.revision),
+                ms(at),
+            ],
+        )?
+    };
+    let targets = update.all().await?.results::<Target>()?;
+    deliver(state, env, db, keys, targets);
+    Ok(())
+}
+
+fn deliver(state: &worker::State, env: &Env, db: D1Database, keys: Keys, targets: Vec<Target>) {
     let safe = targets
         .into_iter()
         .filter(|t| endpoint(&t.endpoint, env).is_ok())
@@ -259,5 +321,4 @@ pub(super) async fn notify(
     if !safe.is_empty() {
         state.wait_until(send(db, keys, safe));
     }
-    Ok(())
 }

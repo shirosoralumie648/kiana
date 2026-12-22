@@ -11,11 +11,11 @@ if('serviceWorker' in navigator){
     }
   });
 }
-async function subscription(endpoint) {
+async function subscription(endpoint,preference) {
   const settings={cache:'no-store',headers:accountHeaders(),signal:AbortSignal.timeout(10000)};
-  if(endpoint!==undefined){
+  if(endpoint!==undefined||preference!==undefined){
     settings.headers['Content-Type']='application/json';
-    settings.method='POST';settings.body=JSON.stringify({endpoint});
+    settings.method='POST';settings.body=JSON.stringify(preference?{preference}:{endpoint});
   }
   const response=await fetch('/api/pm/push',settings);
   if(response.status===401||response.status===403)leave('登录已失效，请重新登录。');
@@ -28,6 +28,7 @@ function report(text,label='通知不可用'){
 }
 async function pushSettings(){
   const button=$('#notify'), login=account;
+  $('#push-options').hidden=true;
   button.disabled=true;
   if(!('serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window)){
     report('浏览器未提供推送权限。可以尝试将工作台添加到主屏幕后再打开。');
@@ -41,7 +42,11 @@ async function pushSettings(){
     const actual=await registration.pushManager.getSubscription();
     push={...result,enabled:result.enabled&&!!actual};
     button.disabled=false;
-    report('仅在本次登录期间提醒审批、完成和需要复核的工单。锁屏通知不显示任务内容。',
+    $('#push-options').hidden=!push.enabled;
+    $('#delivery-frequency').value=push.combine?'digest':'immediate';
+    const status=push.holdUntil>Date.now()?'普通交付已推迟至 '+new Date(push.holdUntil).toLocaleTimeString('zh-CN')+'。':
+      '仅在本次登录期间提醒审批、完成和需要复核的工单。锁屏通知不显示任务内容。';
+    report(status,
       push.enabled?'关闭浏览器通知':'开启浏览器通知');
   }catch{report('无法读取通知设置，请稍后重试。');}
 }
@@ -78,3 +83,22 @@ $('#notify').onclick=async()=>{
     }
   }
 };
+
+async function setDeliveryPreference(preference){
+  const login=account, frequency=$('#delivery-frequency'), later=$('#delivery-later');
+  if(!usable()||!push?.enabled||frequency.disabled)return;
+  frequency.disabled=later.disabled=true;
+  try{
+    await subscription(undefined,preference);
+    if(account===login)await pushSettings();
+  }catch{
+    if(account===login){
+      frequency.value=push.combine?'digest':'immediate';
+      $('#push-state').textContent='无法更新交付提醒，请稍后重试。';
+    }
+  }finally{
+    frequency.disabled=later.disabled=false;
+  }
+}
+$('#delivery-frequency').onchange=e=>setDeliveryPreference(e.target.value);
+$('#delivery-later').onclick=()=>setDeliveryPreference('later');
