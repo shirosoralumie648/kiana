@@ -6,9 +6,9 @@ const FILES: [(&str, &str, usize, u64, usize); 4] = [
     (
         "docs/wiki/reference/kiana-env/protocol.md",
         include_str!("../../../docs/wiki/reference/kiana-env/protocol.md"),
-        17_702,
-        0x4430403f10134ce5,
-        228,
+        17_801,
+        0xe7b7885fe608d457,
+        229,
     ),
     (
         "docs/wiki/reference/kiana-env/semantics.md",
@@ -27,9 +27,9 @@ const FILES: [(&str, &str, usize, u64, usize); 4] = [
     (
         "CHANGELOG.md",
         include_str!("../../../docs/wiki/reference/kiana-env/CHANGELOG.md"),
-        2_534,
-        0xec04bc261b11b5e8,
-        30,
+        2_728,
+        0x49446a9192fcf5a0,
+        34,
     ),
 ];
 
