@@ -46,6 +46,15 @@ fn check_release_write_permissions(workflow: &str) {
     writers.sort_unstable();
     assert_eq!(writers, ["promote", "record", "release"]);
     assert_eq!(publishers, ["release"]);
+    // A run started by hand must never move master or tag a commit.
+    for automatic in ["promote", "record"] {
+        let body = jobs.split_once(&format!("\n  {automatic}:\n")).unwrap().1;
+        let condition = body
+            .lines()
+            .find(|line| line.starts_with("    if: "))
+            .unwrap();
+        assert!(condition.starts_with("    if: ${{ inputs.automatic && "));
+    }
 }
 
 #[test]
