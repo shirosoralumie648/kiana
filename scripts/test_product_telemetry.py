@@ -3,13 +3,16 @@
 import json
 import os
 import pty
+import re
 import select
 import subprocess
 import threading
 import time
+import tomllib
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import test_agent_tui as agent
 
@@ -59,7 +62,7 @@ class Profile(agent.Terminal):
 
     def command(self, *args, **extra):
         result = subprocess.run([self.cli[0], *args], cwd=self.root, env=dict(self.env, **extra),
-                                capture_output=True, text=True, timeout=20)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr[-500:])
         return result.stdout
 
@@ -123,7 +126,8 @@ class Profile(agent.Terminal):
     def test_settings_and_queue_privacy_with_real_tool_call(self):
         self.worker.status = 503
         super().start()
-        self.send("/settings", "匿名使用数据")
+        self.send("/settings", "模型 · 默认模型")
+        self.key("\x1b[A", "隐私 · 匿名使用数据")
         self.key("\x1b", "描述任务")
         self.send("/settings telemetry.product true", "已开启")
         self.send("SHOW_TOOL SECRET_PROMPT", "已收到工具结果")
@@ -139,7 +143,10 @@ class Profile(agent.Terminal):
         self.assertEqual(next(e for e in events if e["event"] == "session")["turns"], 2)
         self.assertEqual(len(self.worker.batches), 1)
         headers, payload = self.worker.batches[0]
-        self.assertEqual(payload, {"version": 1, "events": events})
+        # Schema 2 adds the public release number. Every other build reports "other".
+        version = tomllib.loads((Path(__file__).resolve().parents[1] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        release = version if re.fullmatch(r"\d+\.\d+\.\d+", version) else "other"
+        self.assertEqual(payload, {"version": 2, "release": release, "events": events})
         self.assertTrue({"authorization", "cookie"}.isdisjoint(k.lower() for k in headers))
         for secret in ("SECRET_PROMPT", "已收到", "SHOW_TOOL", "README.md", "test-key",
                        "fixture", "LOCAL_READ_RESULT", "127.0.0.1", "SECOND_ROUND", str(self.root)):
