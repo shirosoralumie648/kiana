@@ -78,10 +78,31 @@ impl SandboxHandle {
     }
 }
 
+/// 两档引擎都编译好的模块。
+///
+/// `load_quickjs_wasm` 只编译 default 档，远端后端第一次执行时才编译 inline 档，这段时间算进
+/// 脚本的超时。慢机器上编译超过 20 秒，脚本还没开始就超时，`wait_for` 只能空等。所以先不设
+/// 超时跑一次空脚本。
 async fn wasm() -> CodemodeWasmModule {
-    load_quickjs_wasm(None)
+    static COMPILED: tokio::sync::OnceCell<CodemodeWasmModule> = tokio::sync::OnceCell::const_new();
+    COMPILED
+        .get_or_init(|| async {
+            let wasm = load_quickjs_wasm(None)
+                .await
+                .expect("the embedded quickjs.wasm must load");
+            let sandbox =
+                remote_sandbox_with(wasm.clone(), CodemodeSandboxBaseOptions::default(), false);
+            let untimed = StartOptions {
+                timeout_ms: None,
+                ..Default::default()
+            };
+            let result = start(sandbox.base(), "", untimed).result().await;
+            assert!(result.ok(), "{result:?}");
+            sandbox.close().await;
+            wasm
+        })
         .await
-        .expect("the embedded quickjs.wasm must load")
+        .clone()
 }
 
 /// 远端后端：进程内 serve，每条消息经 `structuredClone`；`delay_first` 把 `seq === 1` 的回答
@@ -154,7 +175,14 @@ async fn remote_sandbox(
     base: CodemodeSandboxBaseOptions,
     delay_first: bool,
 ) -> RemoteCodemodeSandbox {
-    let wasm = wasm().await;
+    remote_sandbox_with(wasm().await, base, delay_first)
+}
+
+fn remote_sandbox_with(
+    wasm: CodemodeWasmModule,
+    base: CodemodeSandboxBaseOptions,
+    delay_first: bool,
+) -> RemoteCodemodeSandbox {
     RemoteCodemodeSandbox::new(RemoteCodemodeSandboxOptions {
         base,
         remote: Arc::new(move || {
