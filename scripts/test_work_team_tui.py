@@ -724,7 +724,7 @@ class Desk(unittest.TestCase):
         self.key("/pmp skills", "Enter 执行")
         self.key("\r", "pmp-flow-control")
         self.key("\x1b[18~", "产品研发组")
-        self.key("p", "PMP 组队")
+        self.key("p", "按交付组队")
         self.key("\x1b[200~发布团队 MASTER_GOAL\x1b[201~\r", "标出用户变化")
         self.key("/adopt", "Enter 执行")
         self.key("\r", "保存 PMP 分工")

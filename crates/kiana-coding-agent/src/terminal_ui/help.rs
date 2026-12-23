@@ -1,5 +1,5 @@
 //! Shared, searchable help overlay for the Agent and Work terminals.
-use super::{Editor, matches_key, style::*};
+use super::{Editor, locale::Locale, matches_key, style::*};
 use kiana_tui::text::{visible_width, wrap_text_with_ansi};
 use std::cell::Cell;
 
@@ -13,352 +13,352 @@ struct Item {
 
 const ITEMS: &[Item] = &[
     Item {
-        group: "通用",
+        group: "native.help.group.general",
         key: "/help · ?",
-        description: "打开帮助；? 在输入为空时",
+        description: "native.help.item.open",
         agent: true,
         work: true,
     },
     Item {
-        group: "通用",
+        group: "native.help.group.general",
         key: "Ctrl+Tab · F12 · Ctrl+6",
-        description: "切换 Agent / Work 标签；/agent、/work 也可切换",
+        description: "native.help.item.tabs",
         agent: true,
         work: true,
     },
     Item {
-        group: "通用",
+        group: "native.help.group.general",
         key: "Ctrl+P · Alt+K",
-        description: "打开命令菜单",
+        description: "native.help.item.commands",
         agent: true,
         work: true,
     },
     Item {
-        group: "通用",
-        key: "鼠标 · 滚轮 · Ctrl+\\",
-        description: "点击选择、滚动；切换终端选字",
+        group: "native.help.group.general",
+        key: "native.help.key.mouse",
+        description: "native.help.item.mouse",
         agent: true,
         work: true,
     },
     Item {
-        group: "对话",
+        group: "native.help.group.chat",
         key: "Enter · Ctrl+J",
-        description: "发送消息；Ctrl+J 换行",
+        description: "native.help.item.send",
         agent: true,
         work: true,
     },
     Item {
-        group: "对话",
+        group: "native.help.group.chat",
         key: "Ctrl+R · Ctrl+S",
-        description: "输入历史；暂存或恢复草稿",
+        description: "native.help.item.history",
         agent: true,
         work: true,
     },
     Item {
-        group: "对话",
+        group: "native.help.group.chat",
         key: "Ctrl+Z · Alt+Z",
-        description: "撤销、重做；Ctrl+W 剪切上个词，Ctrl+Y 粘回",
+        description: "native.help.item.undo",
         agent: true,
         work: true,
     },
     Item {
-        group: "对话",
+        group: "native.help.group.chat",
         key: "Ctrl+U · Ctrl+K",
-        description: "清除光标左侧或右侧的内容",
+        description: "native.help.item.clear",
         agent: true,
         work: true,
     },
     Item {
-        group: "对话",
+        group: "native.help.group.chat",
         key: "Tab · Enter",
-        description: "接受 @ 文件建议",
+        description: "native.help.item.file_suggestions",
         agent: true,
         work: false,
     },
     Item {
-        group: "对话",
+        group: "native.help.group.chat",
         key: "Tab",
-        description: "无补全且空闲时切换 Ultra Code",
+        description: "native.help.item.ultra",
         agent: true,
         work: false,
     },
     Item {
-        group: "运行中",
+        group: "native.help.group.running",
         key: "Enter · Tab",
-        description: "追加到本轮；Tab 排队到下一轮",
+        description: "native.help.item.append",
         agent: true,
         work: true,
     },
     Item {
-        group: "运行中",
+        group: "native.help.group.running",
         key: "Esc · Ctrl+Q",
-        description: "停止本轮；暂停或恢复队列",
+        description: "native.help.item.stop",
         agent: true,
         work: true,
     },
     Item {
-        group: "运行中",
+        group: "native.help.group.running",
         key: "Ctrl+O · Ctrl+↑↓",
-        description: "展开工具详情；浏览工具输出",
+        description: "native.help.item.tool_output",
         agent: true,
         work: true,
     },
     Item {
-        group: "权限",
+        group: "native.help.group.permissions",
         key: "Shift+Tab",
-        description: "切换权限档位",
+        description: "native.help.item.permission_mode",
         agent: true,
         work: true,
     },
     Item {
-        group: "权限",
+        group: "native.help.group.permissions",
         key: "/permissions",
-        description: "查看或设置权限和沙箱",
+        description: "native.help.item.permission_panel",
         agent: true,
         work: true,
     },
     Item {
-        group: "会话",
+        group: "native.help.group.sessions",
         key: "Ctrl+G",
-        description: "打开对话列表",
+        description: "native.help.item.chats",
         agent: true,
         work: true,
     },
     Item {
-        group: "会话",
+        group: "native.help.group.sessions",
         key: "Ctrl+C",
-        description: "清空输入；空输入时连按两次退出",
+        description: "native.help.item.quit",
         agent: true,
         work: true,
     },
     Item {
-        group: "会话",
+        group: "native.help.group.sessions",
         key: "/new · /resume",
-        description: "新建或恢复会话",
+        description: "native.help.item.resume",
         agent: true,
         work: false,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "Ctrl+T",
-        description: "打开项目文件浏览器",
+        description: "native.help.item.files",
         agent: true,
         work: false,
     },
     Item {
-        group: "本标签",
-        key: "粘贴",
-        description: "标记内保留换行，大段折叠。← 后 Enter 展开，退格整段删除",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.paste",
+        description: "native.help.item.paste",
         agent: true,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "Ctrl+V",
-        description: "粘贴截图或图片路径，按 Y 附上、N 保留文字",
+        description: "native.help.item.image",
         agent: true,
         work: false,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/copy",
-        description: "复制最近一次回复",
+        description: "native.help.item.copy",
         agent: true,
         work: false,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/model · /ultra",
-        description: "选择模型、调整思考强度或启动 Ultra",
+        description: "native.help.item.model",
         agent: true,
         work: false,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "Ctrl+X · Alt+1/2/3",
-        description: "轮换或直达管家、进行中、团队；F 键保留",
+        description: "native.help.item.sections",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/next · F9",
-        description: "定位优先事项，先看需要你的工作",
+        description: "native.help.item.next",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "Ctrl+F · PgUp/PgDn",
-        description: "列表查找；翻阅对话、文档或预览",
+        description: "native.help.item.find",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "Home · End",
-        description: "跳到列表或文档的开头与末尾",
+        description: "native.help.item.ends",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
-        key: "@成员名 · @团队/成员",
-        description: "选择或补全收件人；只发名字进入单聊",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.mention",
+        description: "native.help.item.mention",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/work agenda · /work personal",
-        description: "日程、跟进和个人话题；/work profile 查看偏好",
+        description: "native.help.item.agenda",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/model · /runtime · /cost",
-        description: "模型、渠道和会话用量；/settings 更改设置",
+        description: "native.help.item.runtime",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "F7 P/M · /pmp skills",
-        description: "按交付组队、手动分工、查看管理技能",
+        description: "native.help.item.pmp",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/owners · /refine · /adopt",
-        description: "查看分工与阻塞、补充要求、采用建议",
+        description: "native.help.item.division",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/new · /design",
-        description: "设计新团队或当前团队的流程",
+        description: "native.help.item.design",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "F5 A/T/K",
-        description: "委派任务、成员带教、补充成员资料",
+        description: "native.help.item.members",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "F4 R/N/E/D",
-        description: "运行、新建、编辑或设计流程",
+        description: "native.help.item.flows",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "F4 Enter S",
-        description: "选择工作包，邀请 Sub-PM 分工",
+        description: "native.help.item.work_package",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
-        key: "步骤 N/E/X/U",
-        description: "添加、修改、移除步骤或恢复触发器",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.steps",
+        description: "native.help.item.steps",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "F2 Enter · /tasks",
-        description: "查看工单或团队任务",
+        description: "native.help.item.tasks",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/approvals",
-        description: "查看待处理项目审批",
+        description: "native.help.item.approvals",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/dispatch",
-        description: "重开派工卡；开始、修改要求或只出计划",
+        description: "native.help.item.dispatch",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
-        key: "工单 V/A/R/X",
-        description: "查看回执、收下、返工或重试、标为已读",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.ticket",
+        description: "native.help.item.ticket",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
-        key: "步骤 S/I · 验收 Y/E/B",
-        description: "查看简报或交付；确认、编辑通过或退回",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.review",
+        description: "native.help.item.review",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
-        key: "任务 R/P/X · F3 C",
-        description: "重试、暂停或停止；转交交付稿",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.handoff",
+        description: "native.help.item.handoff",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "F6 · F6 A/E/Y/V",
-        description: "项目与连接：定位工单、核对接单和答复",
+        description: "native.help.item.connections",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
-        key: "kiana work link 别名",
-        description: "项目与连接：在现场目录登记项目",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.link",
+        description: "native.help.item.link",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
-        key: "--project-dir 目录",
-        description: "项目与连接：启动时授权项目目录",
+        group: "native.help.group.this_tab",
+        key: "native.help.key.project_dir",
+        description: "native.help.item.project_dir",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/work portfolio · /work incoming",
-        description: "项目与连接：项目进展及跨设备消息",
+        description: "native.help.item.portfolio",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/web · /web stop",
-        description: "项目与连接：打开或关闭本机网页及邀请",
+        description: "native.help.item.web",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "/quit",
-        description: "退出工作台，暂停定时和新步骤",
+        description: "native.help.item.quit_desk",
         agent: false,
         work: true,
     },
     Item {
-        group: "本标签",
+        group: "native.help.group.this_tab",
         key: "kiana work --classic",
-        description: "单独打开个人 PM 会话视图",
+        description: "native.help.item.classic",
         agent: false,
         work: true,
     },
@@ -366,6 +366,7 @@ const ITEMS: &[Item] = &[
 
 pub(crate) struct Help {
     work: bool,
+    locale: Locale,
     query: Editor,
     offset: Cell<usize>,
     capacity: Cell<usize>,
@@ -373,9 +374,15 @@ pub(crate) struct Help {
 }
 
 impl Help {
-    pub(crate) fn new(work: bool) -> Self {
+    #[cfg(test)]
+    fn new(work: bool) -> Self {
+        Self::localized(work, Locale::default())
+    }
+
+    pub(crate) fn localized(work: bool, locale: Locale) -> Self {
         Self {
             work,
+            locale,
             query: Editor::default(),
             offset: Cell::new(0),
             capacity: Cell::new(1),
@@ -445,15 +452,17 @@ impl Help {
         let key_width = ITEMS
             .iter()
             .filter(|item| if self.work { item.work } else { item.agent })
-            .map(|item| visible_width(item.key))
+            .map(|item| visible_width(&self.key_label(item)))
             .max()
             .unwrap_or(0);
         for item in ITEMS
             .iter()
             .filter(|item| if self.work { item.work } else { item.agent })
         {
-            let searchable =
-                format!("{} {} {}", item.group, item.key, item.description).to_lowercase();
+            let key = self.key_label(item);
+            let group = self.locale.text(item.group);
+            let description = self.locale.text(item.description);
+            let searchable = format!("{group} {key} {description}").to_lowercase();
             if !query
                 .split_whitespace()
                 .all(|part| searchable.contains(part))
@@ -463,24 +472,32 @@ impl Help {
             if item.group != last_group {
                 last_group = item.group;
                 let indent = if width >= 4 { "  " } else { "" };
-                for part in wrap_text_with_ansi(item.group, width - indent.len()) {
+                for part in wrap_text_with_ansi(&group, width - indent.len()) {
                     lines.push((true, format!("{indent}{part}")));
                 }
             }
             lines.extend(
-                item_lines(item, width, key_width)
+                item_lines(&key, &description, width, key_width)
                     .into_iter()
                     .map(|line| (false, line)),
             );
         }
         if lines.is_empty() {
             lines.extend(
-                wrap_text_with_ansi("没有匹配项", width)
+                wrap_text_with_ansi(&self.locale.text("native.help.empty"), width)
                     .into_iter()
                     .map(|line| (false, line)),
             );
         }
         lines
+    }
+
+    fn key_label(&self, item: &Item) -> String {
+        if item.key.starts_with("native.help.key.") {
+            self.locale.text(item.key)
+        } else {
+            item.key.to_owned()
+        }
     }
 
     pub(crate) fn render(&self, theme: Theme, width: usize, height: usize) -> Vec<String> {
@@ -490,10 +507,19 @@ impl Help {
         let mut rows = Vec::new();
         let mut push =
             |text: &str, ink| rows.push(theme.paper(Panel, &fill(&theme.ink(ink, text), width)));
-        push("  帮助  ·  输入搜索  ·  ↑↓ 滚动  ·  Esc 关闭", Strong);
+        push(
+            &format!("  {}", self.locale.text("native.help.heading")),
+            Strong,
+        );
         if height > 1 {
             push(
-                &format!("  搜索：{}", self.query.text.replace('\n', " ")),
+                &format!(
+                    "  {}",
+                    self.locale.format(
+                        "native.help.search",
+                        &[("query", &self.query.text.replace('\n', " "))]
+                    )
+                ),
                 Mint,
             );
         }
@@ -515,16 +541,16 @@ impl Help {
 
 // Keep one stable description column when there is room; on narrow screens,
 // give the key and description separate wrapped rows instead of truncating them.
-fn item_lines(item: &Item, width: usize, key_width: usize) -> Vec<String> {
+fn item_lines(key: &str, description: &str, width: usize, key_width: usize) -> Vec<String> {
     let indent = if width >= 8 { 4 } else { 0 };
     let padding = " ".repeat(indent);
-    let key_cells = visible_width(item.key);
+    let key_cells = visible_width(key);
     if width >= indent + key_width + 2 + 12 {
         let column = indent + key_width + 2;
-        let descriptions = wrap_text_with_ansi(item.description, width - column);
+        let descriptions = wrap_text_with_ansi(description, width - column);
         let first = format!(
             "{padding}{}{}  {}",
-            item.key,
+            key,
             " ".repeat(key_width - key_cells),
             descriptions[0]
         );
@@ -537,12 +563,12 @@ fn item_lines(item: &Item, width: usize, key_width: usize) -> Vec<String> {
         );
         lines
     } else {
-        let mut lines: Vec<String> = wrap_text_with_ansi(item.key, width - indent)
+        let mut lines: Vec<String> = wrap_text_with_ansi(key, width - indent)
             .into_iter()
             .map(|line| format!("{padding}{line}"))
             .collect();
         lines.extend(
-            wrap_text_with_ansi(item.description, width - indent)
+            wrap_text_with_ansi(description, width - indent)
                 .into_iter()
                 .map(|line| format!("{padding}{line}")),
         );

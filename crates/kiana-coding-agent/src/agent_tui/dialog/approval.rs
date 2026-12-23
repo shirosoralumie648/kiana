@@ -53,12 +53,12 @@ impl Scope {
         }
     }
 
-    pub(super) fn options(&mut self, reason: &str, source: &Value) -> Vec<Value> {
+    pub(super) fn options(&mut self, reason: &str, source: &Value, locale: Locale) -> Vec<Value> {
         let retry = reason.starts_with("沙箱拦下了这条命令");
         let mut options = vec![if retry {
-            json!({"label":"1 在沙箱外重跑这一次","description":"仅放开标出的限制，保留其他隔离"})
+            json!({"label":locale.text("native.approval.retry"),"description":locale.text("native.approval.retry_detail")})
         } else {
-            json!({"label":"1 仅允许这一次","description":"不会更改权限设置"})
+            json!({"label":locale.text("native.approval.once"),"description":locale.text("native.approval.once_detail")})
         }];
         if source["allowSession"] == true && source["worker"] != true && source["dangerous"] != true
         {
@@ -71,18 +71,18 @@ impl Scope {
                 self.prefix = request.suggested_session_prefix();
             }
             let entry = if retry {
-                json!({"label":"2 本会话允许联网","description":"当前工作区的简单联网命令，切换权限后清除"})
+                json!({"label":locale.text("native.approval.network"),"description":locale.text("native.approval.network_detail")})
             } else if self.prefix.is_some() {
                 self.request = Some(request);
-                json!({"label":"2 本会话允许同类命令","description":"按以上前缀匹配 · e 修改前缀"})
+                json!({"label":locale.text("native.approval.prefix"),"description":locale.text("native.approval.prefix_detail")})
             } else if request.command.is_some() {
-                json!({"label":"2 本会话允许这条命令","description":"仅限当前目录下完全相同的命令"})
+                json!({"label":locale.text("native.approval.exact"),"description":locale.text("native.approval.exact_detail")})
             } else {
-                json!({"label":"2 本会话都允许","description":"同一工具和目标，切换权限后清除"})
+                json!({"label":locale.text("native.approval.session"),"description":locale.text("native.approval.session_detail")})
             };
             options.push(entry);
         }
-        options.push(json!({"label":"3 拒绝并说明原因","description":"不执行本次操作"}));
+        options.push(json!({"label":locale.text("native.approval.decline"),"description":locale.text("native.approval.decline_detail")}));
         options
     }
 }

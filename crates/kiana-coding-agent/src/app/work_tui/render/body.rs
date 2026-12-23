@@ -178,9 +178,7 @@ impl Ui {
         }
         let empty = match self.page {
             Page::Owners(_) => "目前没有未完成的团队分工。按 F4 选择流程，或按 F7 再按 P 组队。",
-            Page::Progress => {
-                "暂无进行中的工作。近期交付会保留 7 天，输入 /tasks 可查看所有团队任务。"
-            }
+            Page::Progress => "native.work.progress_empty",
             Page::Tasks if self.filter > 0 => "这个筛选下暂无任务。按 F 切换。",
             Page::Tasks => "还没有任务。按 F7 选模板，F4 运行流程，或在 F5 选成员按 A 委派。",
             Page::Files => "当前团队还没有交付。文字稿和已验收的项目回执将按版本排列在这里。",
@@ -193,6 +191,10 @@ impl Ui {
             _ => "暂无流程。按 N 手动创建，或按 D 让助理设计。",
         };
 
+        let localized = empty
+            .starts_with("native.")
+            .then(|| self.locale.text(empty));
+        let empty = localized.as_deref().unwrap_or(empty);
         let mut rows = Vec::new();
         if h >= 9 {
             rows.push(String::new())
@@ -269,11 +271,6 @@ impl Ui {
                     None => "只读 · 在已登记目录运行 kiana work --project-dir . 可核对接单".into(),
                 };
                 before.push(self.theme.ink(Hint, &clip(&note, w)));
-            }
-            Page::Teams => {
-                let label = "P 按交付组队   M 手动分工   Enter 选择团队或采用模板";
-                hits.shortcuts(0, before.len(), label, pointer::shortcut);
-                before.push(self.theme.ink(Hint, label));
             }
             Page::Owners(_) => before.push(
                 self.theme

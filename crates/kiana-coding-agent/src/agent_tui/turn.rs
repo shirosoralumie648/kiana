@@ -128,7 +128,8 @@ impl Ui {
             }
             let method = msg["method"].as_str().unwrap_or_default();
             if msg.get("id").is_some() {
-                if let Some(dialog) = Dialog::new(&msg, &packet, &self.feed, &self.cwd) {
+                if let Some(dialog) = Dialog::new(&msg, &packet, &self.feed, &self.cwd, self.locale)
+                {
                     self.notifier.approval(&self.session);
                     self.dialogs.push_back(dialog);
                 } else if let Some(reply) = self

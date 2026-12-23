@@ -78,7 +78,7 @@ class NoSelection(Shell):
             if tab not in "".join(self.rows().values()):
                 self.key(SWITCH, tab)
             frame = "".join(self.rows().values())
-            self.assertIn("未选模型 · /model", frame)
+            self.assertIn("未选择模型 · /model", frame)
             self.assertNotIn("unknown · off", frame)
             self.assertNotIn("另一个标签选择", frame)
         self.assertFalse(self.requests)

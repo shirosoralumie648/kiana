@@ -7,9 +7,6 @@ mod commands;
 mod context_review;
 mod controls;
 pub(crate) use controls::Controls;
-pub(crate) fn permission_name(mode: kiana_policy::PermissionMode) -> &'static str {
-    settings::label(mode)
-}
 mod compact;
 mod composer;
 mod dialog;
@@ -52,6 +49,7 @@ use crate::terminal_ui::events::{Events, content};
 use crate::terminal_ui::mouse::{self, Hits, Input};
 use crate::terminal_ui::{
     Editor, Screen,
+    locale::Locale,
     menu::{self, Choice},
     rpc::{Launch, Rpc},
     style::Theme,
@@ -93,6 +91,7 @@ pub(crate) enum Exit {
 
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
+    locale: Locale,
     ultra: crate::terminal_ui::ultra::Panel,
     ultra_mode: bool,
     notifier: notify::Notifier,
@@ -179,6 +178,7 @@ impl Ui {
         Self {
             hits: Hits::new(0, 0),
             nav: Default::default(),
+            locale: Locale::default(),
             ultra: Default::default(),
             ultra_mode: false,
             notifier: Default::default(),
@@ -386,6 +386,7 @@ impl Ui {
         let mut ui = Ui::start(session, rpc, opts, can_return_to_desk).await?;
         let screen = screen.unwrap_or_else(|| Screen::open(inline));
         ui.nav.link = screen.configure_input(&ui.session);
+        ui.locale = screen.locale();
         if initial && ui.interruption.is_none() {
             ui.submit_initial(rpc, screen.size().1).await;
         }

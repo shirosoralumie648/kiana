@@ -22,7 +22,7 @@ class Navigation(unittest.TestCase):
         self.key("\x1b[5~", "Ctrl+G")
         self.key("\x1b[F", "kiana work --classic")
         self.key("\x1b[H", "打开帮助")
-        self.key("定位", "定位优先事项")
+        self.key("跳到", "跳到等你处理的第一件事")
         self.key("\x1b", "和管家聊聊")
         self.assertFalse(self.requests)
 
@@ -53,8 +53,8 @@ class Navigation(unittest.TestCase):
 
     def test_home_shortcuts_support_keyboard_and_direct_text(self):
         self.key("\x1b[B", "Esc 取消")
-        self.key("\x1b[B", "让主 PM 组队")
-        self.key("\r", "PMP 组队")
+        self.key("\x1b[B", "按交付组队")
+        self.key("\r", "按交付组队")
         self.key("\x1b", "和管家聊聊")
         self.key("\x1b[B", "Esc 取消")
         self.key("继续聊天", "继续聊天")

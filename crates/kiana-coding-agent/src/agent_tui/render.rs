@@ -1,6 +1,9 @@
 use super::*;
-use crate::terminal_ui::style::*;
-use kiana_tui::text::{truncate_to_width, visible_width};
+use crate::terminal_ui::{
+    footer::{self, StatusItem},
+    style::*,
+};
+use kiana_tui::text::visible_width;
 
 impl Ui {
     fn head(&self, w: usize) -> String {
@@ -73,13 +76,13 @@ impl Ui {
         }
         let no_model = readonly_commands::selected_model_id(&self.session).is_none();
         let title = if self.work {
-            "今天想推进哪件事？"
+            "native.agent.prompt_work"
         } else if no_model {
-            "选择模型，开始第一次对话"
+            "native.agent.prompt_no_model"
         } else {
-            "今天想在这个项目里做什么？"
+            "native.agent.prompt_project"
         };
-        out.push(center(&t.ink(Strong, title), w));
+        out.push(center(&t.ink(Strong, &self.locale.text(title)), w));
         if h > 4 {
             out.push(String::new());
             let mut actions = if no_model {
@@ -88,18 +91,28 @@ impl Ui {
                 vec![("/work", "列出工作"), ("/work home", "回到管家")]
             } else {
                 vec![
-                    ("/plan", "先做计划"),
-                    ("/model", "切换模型"),
-                    ("/status", "会话信息"),
+                    ("/plan", "native.agent.plan"),
+                    ("/model", "native.agent.model"),
+                    ("/status", "native.agent.status"),
                 ]
             };
             if !self.work && w >= 76 && self.session.session_file().is_some() {
-                actions.push(("/resume", "最近会话"));
+                actions.push(("/resume", "native.agent.sessions"));
             }
             if self.local_project && w >= 95 {
-                actions.push(("/diff", "查看改动"));
+                actions.push(("/diff", "native.agent.diff"));
             }
-            let items = actions.iter().map(|(k, s)| t.key(k, s)).collect::<Vec<_>>();
+            let items = actions
+                .iter()
+                .map(|(key, label)| {
+                    let text = if label.starts_with("native.") {
+                        self.locale.text(label)
+                    } else {
+                        (*label).to_owned()
+                    };
+                    t.key(key, &text)
+                })
+                .collect::<Vec<_>>();
             if w >= 56 {
                 let line = items.join("     ");
                 let mut x = w.saturating_sub(visible_width(&line)) / 2;
@@ -142,12 +155,20 @@ impl Ui {
                 if origins.context_window == kiana_config::models::runtime::FieldSource::Unknown
                     || model.context_window.is_none_or(|n| n == 0)
                 {
-                    return Some(("上下文长度未知".into(), false));
+                    return Some((self.locale.text("native.agent.context_unknown"), false));
                 }
                 self.session
                     .get_context_usage()
                     .and_then(|u| u.percent)
-                    .map(|p| (format!("会话占用 {p:.0}%"), p > 80.0))
+                    .map(|p| {
+                        (
+                            self.locale.format(
+                                "native.agent.context_use",
+                                &[("percent", &format!("{p:.0}"))],
+                            ),
+                            p > 80.0,
+                        )
+                    })
             })
             .as_ref()
     }
@@ -156,116 +177,48 @@ impl Ui {
         let Some(link) = &self.nav.link else {
             return false;
         };
-        let compact = rows <= 25 && crate::terminal_ui::shell::chrome_enabled((cols, rows + 2));
-        if compact {
-            let caption = format!(
+        let compact = rows <= 25 && crate::terminal_ui::shell::chrome_enabled((cols, rows + 1));
+        let caption = if compact {
+            format!(
                 "Kiana Agent · {} · v{}",
                 self.folder(),
                 env!("CARGO_PKG_VERSION")
-            );
-            let usage = self
-                .context_caption()
-                .map(|v| v.0.clone())
-                .unwrap_or_default();
-            let mode = if self.ultra_mode {
-                "Ultra 开"
-            } else if self.session.plan_state().plan_mode {
-                "计划"
-            } else {
-                ""
-            };
-            link.agent_summary(caption, usage, mode.into());
+            )
         } else {
-            link.agent_summary(String::new(), String::new(), String::new());
-        }
+            String::new()
+        };
+        link.agent_caption(caption);
         compact
     }
 
-    fn status(&self, w: usize, hits: &mut Hits<Target>, y: usize, shared: bool) -> String {
-        let t = self.theme;
-        let (tone, label) = self.permission();
-        let mut items = Vec::new();
-        let mut actions = Vec::new();
-        if !shared {
-            items.push(t.ink(tone, label));
-            actions.push("/permissions");
+    pub(super) fn footer_status(&self) -> Vec<StatusItem> {
+        let mut status = footer::session_status(self.locale, &self.session);
+        let pending = self.approvals.cards.len() + self.dialogs.len();
+        if pending > 0 {
+            status.push(StatusItem::new(
+                self.locale
+                    .format("native.needs", &[("count", &pending.to_string())]),
+                Peach,
+                "/approvals",
+            ));
         }
         if self.manager.failures > 0 {
-            items.insert(
-                0,
-                t.ink(Peach, &format!("MCP {} 个失败", self.manager.failures)),
-            );
-            actions.insert(0, "/mcp");
-        } else if w >= 56
-            && let Some((caption, warn)) = self.context_caption()
-        {
-            actions.push("/context");
-            items.push(t.ink(if *warn { Peach } else { Hint }, caption));
-        }
-        if !self.approvals.cards.is_empty() {
-            actions.push("/approvals");
-            items.push(t.ink(
-                Peach,
-                &format!("需要你 {} · /approvals", self.approvals.cards.len()),
-            ));
-        }
-        let right = items.join("   ");
-        let space = w.saturating_sub(visible_width(&right) + 4);
-        let mut left = vec![];
-        let mut commands = vec![];
-        if self.ultra_mode {
-            commands.push("/ultra");
-            left.push(t.chip("Ultra 开"))
-        }
-        if self.session.plan_state().plan_mode {
-            commands.push("/plan status");
-            left.push(t.chip("计划"))
-        }
-        if let Some(model) = readonly_commands::selected_model_id(&self.session).filter(|_| !shared)
-        {
-            commands.push("/model");
-            left.push(t.ink(
-                Mint,
-                &clip(
-                    &model,
-                    space.saturating_sub(visible_width(&left.join(" "))).max(7),
+            status.push(StatusItem::new(
+                self.locale.format(
+                    "native.mcp_failed",
+                    &[("count", &self.manager.failures.to_string())],
                 ),
+                Peach,
+                "/mcp",
             ));
-            if self.session.supports_thinking()
-                && let Some(v) = json!(self.session.thinking_level()).as_str()
-            {
-                commands.push("/effort");
-                left.push(t.ink(Text, &clip(model_catalog::effort_label(v), 16)));
-            }
-            if w > 72
-                && let Some(model) = self.session.model()
-            {
-                commands.push("/runtime");
-                left.push(t.ink(Hint, &clip(&model.provider, 24)))
-            }
-        } else if !shared {
-            commands.push("/model");
-            left.push(t.ink(Peach, "未选模型"))
+        } else if let Some((caption, warn)) = self.context_caption() {
+            status.push(StatusItem::new(
+                caption.clone(),
+                if *warn { Peach } else { Hint },
+                "/context",
+            ));
         }
-        let text = left.join(&t.ink(Rule, " · "));
-        let text = truncate_to_width(&text, space.max(9), "…", false);
-        if self.picker.is_none() {
-            let mut x = 0;
-            let length = visible_width(&text);
-            for (item, cmd) in left.iter().zip(commands) {
-                let n = visible_width(item);
-                hits.row(x, y, n.min(length.saturating_sub(x)), Target::Command(cmd));
-                x += n + 3;
-            }
-            if let Some(mut x) = right_start(&text, &right, w) {
-                for (item, cmd) in items.iter().zip(actions) {
-                    let n = visible_width(item);
-                    hits.row(x, y, n, Target::Command(cmd));
-                    x += n + 3;
-                }
-            }
-        }
-        pair(&text, &right, w)
+        status
     }
 
     fn hint(&self, w: usize, hits: &mut Hits<Target>, y: usize, mouse_enabled: bool) -> String {
@@ -300,8 +253,40 @@ impl Ui {
                 _ if w < 30 => "Enter 确认  Esc 返回",
                 _ => "↑↓ 选择  Enter 确认  Esc 返回",
             };
-            hits.shortcuts(0, y, keys, pointer::shortcut);
-            return t.ink(Hint, keys);
+            let localized = match (picker, self.locale) {
+                (Picker::Models, Locale::English) => Some("native.agent.model_keys"),
+                (Picker::Sessions, Locale::English) => Some("native.agent.session_keys"),
+                (Picker::Panel(super::Panel::Settings), _) => Some("native.agent.settings_keys"),
+                _ => None,
+            }
+            .map(|key| self.locale.text(key));
+            let mut shortcuts = footer::Shortcut::from_row(localized.as_deref().unwrap_or(keys));
+            if shortcuts.is_empty() || (picker == Picker::Models && w < 38 && localized.is_none()) {
+                hits.shortcuts(0, y, keys, pointer::shortcut);
+                return t.ink(Hint, keys);
+            }
+            if let Some(i) = shortcuts.iter().position(footer::Shortcut::is_escape) {
+                let back = shortcuts.remove(i);
+                shortcuts.insert(0, back);
+            }
+            let status = if picker == Picker::Permissions {
+                vec![StatusItem::new(
+                    self.locale.permission(self.session.permission_mode()),
+                    Mint,
+                    "permissions",
+                )]
+            } else {
+                vec![]
+            };
+            return footer::draw(
+                t,
+                (w, y),
+                hits,
+                &shortcuts,
+                status,
+                pointer::shortcut,
+                |_| None,
+            );
         }
         if self.feed.focused() || self.scroll > 0 {
             return self.reading_hint(w, hits, y);
@@ -328,8 +313,8 @@ impl Ui {
             Some(Picker::Sessions) if self.sessions.renaming.is_some() => {
                 (&self.query, "›", "输入会话名称")
             }
-            Some(Picker::Actions) => (&self.query, "/", "搜索命令或直接输入命令和参数"),
-            Some(_) => (&self.query, "›", "输入关键词筛选"),
+            Some(Picker::Actions) => (&self.query, "/", "native.agent.actions"),
+            Some(_) => (&self.query, "›", "native.agent.filter"),
             None => (
                 &self.draft,
                 "›",
@@ -346,19 +331,22 @@ impl Ui {
                         "告诉管家你想完成什么…"
                     }
                 } else if !self.local_project || w < 34 {
-                    "描述任务或提问…"
+                    "native.agent.prompt"
                 } else if w < 56 {
-                    "描述任务，@ 引用文件…"
+                    "native.agent.prompt_file"
                 } else {
-                    "描述任务或提问，输入 / 查看命令，@ 引用文件…"
+                    "native.agent.prompt_full"
                 },
             ),
         };
+        let localized = placeholder
+            .starts_with("native.")
+            .then(|| self.locale.text(placeholder));
         menu::compose(
             t,
             editor,
             prompt,
-            placeholder,
+            localized.as_deref().unwrap_or(placeholder),
             w,
             if rows < 15 && (!self.queue.is_empty() || self.stash.is_some()) {
                 (rows / 4).max(1)
@@ -522,18 +510,8 @@ impl Ui {
             bottom.push(if rows < 6 && !self.notice.is_empty() {
                 t.ink(Peach, &clip(&self.notice, w))
             } else {
-                self.hint(
-                    w,
-                    &mut hits,
-                    rows - 1 - usize::from(rows >= 7 && !compact),
-                    mouse_enabled,
-                )
+                self.hint(w, &mut hits, rows - 1, mouse_enabled)
             })
-        }
-        if rows >= 7 && !compact {
-            let shared = self.nav.link.is_some()
-                && super::super::terminal_ui::shell::chrome_enabled((cols, rows + 2));
-            bottom.push(self.status(w, &mut hits, rows - 1, shared))
         }
         let room =
             rows.saturating_sub(lines.len() + before.len() + input.lines.len() + bottom.len());
@@ -568,8 +546,13 @@ impl Ui {
         lines.extend(before);
         input.targets(&mut hits, lines.len(), w, Target::Input);
         if self.picker.is_none() && !self.work {
-            input.link(&mut hits, lines.len(), "/ 查看命令", Target::Key("\x10"));
-            input.link(&mut hits, lines.len(), "@ 引用文件", Target::Key("\x14"));
+            let (commands, files) = if self.locale == Locale::English {
+                ("/ for commands", "@ for files")
+            } else {
+                ("/ 查看命令", "@ 引用文件")
+            };
+            input.link(&mut hits, lines.len(), commands, Target::Key("\x10"));
+            input.link(&mut hits, lines.len(), files, Target::Key("\x14"));
         }
         let cursor = (inset + input.cursor.0, lines.len() + input.cursor.1);
         lines.extend(input.lines);

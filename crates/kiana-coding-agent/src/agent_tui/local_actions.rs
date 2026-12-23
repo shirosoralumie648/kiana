@@ -17,7 +17,10 @@ pub(super) struct FastSelection {
 
 impl Ui {
     pub(super) fn show_help(&mut self) {
-        self.help = Some(crate::terminal_ui::help::Help::new(self.work));
+        self.help = Some(crate::terminal_ui::help::Help::localized(
+            self.work,
+            self.locale,
+        ));
     }
 
     pub(super) async fn fast_mode(&mut self, args: &str) -> Result<(), String> {

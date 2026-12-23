@@ -649,7 +649,7 @@ class WorkRegular(Terminal):
 
     def test_work_respects_regular_setting(self):
         self.assertNotIn(b"\x1b[?1049h", self.output)
-        self.key("\x1bk", "定位优先事项")
+        self.key("\x1bk", "跳到等你处理的第一件事")
         self.key("\x1b", "和管家聊聊")
         self.quit()
 

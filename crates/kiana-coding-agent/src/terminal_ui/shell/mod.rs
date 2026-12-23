@@ -50,10 +50,7 @@ struct Status {
     busy: bool,
     needs: usize,
     selected: Option<Selection>,
-    permission: String,
     caption: String,
-    usage: String,
-    mode: String,
 }
 struct State {
     active: Tab,
@@ -197,24 +194,16 @@ impl Navigation {
     ) -> bool {
         let Some(link) = &self.link else { return false };
         let current = Selection::from_session(session);
-        let permission = session
-            .permission_mode()
-            .map(|m| crate::agent_tui::permission_name(m).to_owned())
-            .unwrap_or_else(|| "权限检查已关闭".into());
         let pending = {
             let mut state = link.state.borrow_mut();
             let s = &mut state.status[link.tab as usize];
             let selection_changed = s.selected != current;
-            if selection_changed || s.busy != busy || s.needs != needs || s.permission != permission
-            {
+            if selection_changed || s.busy != busy || s.needs != needs {
                 *s = Status {
                     busy,
                     needs,
                     selected: current.clone(),
-                    permission,
                     caption: std::mem::take(&mut s.caption),
-                    usage: std::mem::take(&mut s.usage),
-                    mode: std::mem::take(&mut s.mode),
                 };
                 state.revision += 1;
             }

@@ -282,14 +282,20 @@ impl Ui {
 
     pub(super) fn page_title(&self) -> String {
         match &self.page {
-            Page::Progress => format!(
-                "进行中   /   需要你 {} · 在做 {} · 近 7 天已交付 {}",
-                self.progress.action + self.approvals.cards.len(),
-                self.progress.working,
-                self.progress
-                    .items
-                    .len()
-                    .saturating_sub(self.progress.action + self.progress.working)
+            Page::Progress => self.locale.format(
+                "native.work.progress_summary",
+                &[
+                    ("active", &self.progress.working.to_string()),
+                    (
+                        "delivered",
+                        &self
+                            .progress
+                            .items
+                            .len()
+                            .saturating_sub(self.progress.action + self.progress.working)
+                            .to_string(),
+                    ),
+                ],
             ),
             Page::Dispatch => "派工卡   /   尚未启动".into(),
             Page::Ticket(_) => "工单详情   /   项目回执".into(),
@@ -299,7 +305,7 @@ impl Ui {
             ),
             Page::Owners(target) if target.is_empty() => "分工与阻塞   /   全部团队".into(),
             Page::Owners(target) => format!("分工与阻塞   /   {target}"),
-            Page::Staff(PlanningScope::Create) => "PMP 组队   /   主 PM".into(),
+            Page::Staff(PlanningScope::Create) => self.locale.text("native.work.pmp"),
             Page::Staff(PlanningScope::Checkpoint { run, step }) => self
                 .board
                 .run(run)

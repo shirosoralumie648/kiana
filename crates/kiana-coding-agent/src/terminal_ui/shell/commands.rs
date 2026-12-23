@@ -76,7 +76,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("quit", "退出终端"),
 ];
 pub(crate) const WORK: &[(&str, &str)] = &[
-    ("next", "定位优先事项  ·  F9"),
+    ("next", "跳到等你处理的第一件事 · F9"),
     ("answer brief", "摘录最近完成的长答"),
     ("pmp", "按交付组队  ·  主 PM"),
     ("flat", "手动分工，无需模型"),

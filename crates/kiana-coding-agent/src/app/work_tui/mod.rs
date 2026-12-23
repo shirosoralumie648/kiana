@@ -138,6 +138,7 @@ impl Item {
 
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
+    locale: crate::terminal_ui::locale::Locale,
     controls: Option<crate::agent_tui::Controls>,
     help: Option<crate::terminal_ui::help::Help>,
     suspended_controls: Option<crate::agent_tui::Controls>,
@@ -202,6 +203,7 @@ impl Ui {
         let (history, _) = client.snapshot();
         Ok(Self {
             nav: Default::default(),
+            locale: Default::default(),
             controls: None,
             help: None,
             suspended_controls: None,
@@ -485,7 +487,7 @@ pub(super) async fn open(
     let engine = tokio::task::spawn_local(async move {
         office.serve(stop).await;
     });
-    ui.nav.link = screen.configure_input(&ui.session);
+    (ui.nav.link, ui.locale) = (screen.configure_input(&ui.session), screen.locale());
     let mut next = Instant::now();
     let mut draw = true;
     while !ui.quit {
