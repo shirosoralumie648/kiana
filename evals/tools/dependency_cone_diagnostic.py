@@ -6,6 +6,7 @@ input or workspace is executed. The subsequent checks read snapshots only.
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,6 +45,13 @@ class Receipt:
     tests: int
 
 
+def _parse_dep_info(line):
+    paths = frozenset(part.replace("\\", "/") for part in line.partition(": ")[2].split())
+    if not paths or SUBJECT not in paths or not paths.issubset(FILES):
+        raise ValueError("unexpected dep-info in fixed fixture")
+    return paths
+
+
 def capture():
     """Produce real dep-info and a passing receipt without accessing Cargo caches."""
     with tempfile.TemporaryDirectory() as folder:
@@ -51,17 +59,16 @@ def capture():
             file = Path(folder, path)
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text, encoding="utf-8")
+        binary = "receipt-test.exe" if os.name == "nt" else "receipt-test"
         command = ("rustc", "--edition=2021", "--test", SUBJECT,
-                   "--emit=dep-info=inputs.d,link=receipt-test")
+                   "--emit=dep-info=inputs.d,link=" + binary)
         subprocess.run(command, cwd=folder, check=True, capture_output=True)
-        test = ("./receipt-test", "--exact", "invoice")
+        test = (str(Path(folder, binary).resolve()), "--exact", "invoice")
         run = subprocess.run(test, cwd=folder, text=True, check=True, capture_output=True)
         if "1 passed; 0 failed" not in run.stdout:
             raise ValueError("test receipt must contain one passing test")
         line = Path(folder, "inputs.d").read_text().splitlines()[0]
-        paths = frozenset(line.partition(": ")[2].split())
-        if not paths or SUBJECT not in paths or not paths.issubset(FILES):
-            raise ValueError("unexpected dep-info in fixed fixture")
+        paths = _parse_dep_info(line)
         deps = paths | METADATA
         return Receipt(SUBJECT, command + ("&&",) + test, deps, {
             "whole": digest(FILES, FILES),

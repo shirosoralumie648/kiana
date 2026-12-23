@@ -5,13 +5,113 @@ import os
 from pathlib import Path
 import re
 import selectors
-import time
 import subprocess
+import threading
+import time
 
 MAX_COMMITS = 30
 MAX_RECORDS = 3
 MAX_BYTES = 6144
 MAX_GIT_BYTES = 128 * 1024
+TIMEOUT_SECONDS = 5
+
+
+def _terminate(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+
+
+def _read_selector(stream, data, deadline, limit):
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise TimeoutError("local history command exceeded its time budget")
+            chunk = os.read(stream.fileno(), 8192)
+            if not chunk:
+                return
+            data += chunk
+            if len(data) > limit:
+                raise ValueError("local history command exceeded its byte budget")
+
+
+def _read_thread(stream, data, limit):
+    while len(data) <= limit:
+        chunk = stream.read1(min(8192, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+
+
+def _wait_windows(proc, data, reader, deadline, limit):
+    while True:
+        if len(data) > limit:
+            raise ValueError("local history command exceeded its byte budget")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("local history command exceeded its time budget")
+        if proc.poll() is not None:
+            reader.join(remaining)
+            if reader.is_alive():
+                raise TimeoutError("local history command exceeded its time budget")
+            return
+        try:
+            proc.wait(timeout=min(0.05, remaining))
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _wait_deadline(proc, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if proc.poll() is None:
+            raise TimeoutError("local history command exceeded its time budget")
+        return
+    try:
+        proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("local history command exceeded its time budget") from None
+
+
+def _run_bounded(command, env, *, limit=MAX_GIT_BYTES, timeout=TIMEOUT_SECONDS):
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    reader = None
+    try:
+        if os.name == "nt":
+            reader = threading.Thread(target=_read_thread, args=(proc.stdout, data, limit),
+                                      daemon=True)
+            reader.start()
+            _wait_windows(proc, data, reader, deadline, limit)
+        else:
+            _read_selector(proc.stdout, data, deadline, limit)
+            _wait_deadline(proc, deadline)
+        if len(data) > limit:
+            raise ValueError("local history command exceeded its byte budget")
+        if proc.returncode:
+            raise ValueError("local history command could not be verified")
+        return bytes(data)
+    finally:
+        if proc.poll() is None:
+            _terminate(proc)
+        if reader is not None:
+            reader.join(1)
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 
 def git(root, *args):
@@ -19,28 +119,7 @@ def git(root, *args):
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
     command = ["git", "--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
                "-C", str(root), *args]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as proc:
-        deadline = time.monotonic() + 5
-        data = bytearray()
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(proc.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        raise TimeoutError("local history command exceeded its time budget")
-                    chunk = os.read(proc.stdout.fileno(), 8192)
-                    if not chunk:
-                        break
-                    data += chunk
-                    if len(data) > MAX_GIT_BYTES:
-                        raise ValueError("local history command exceeded its byte budget")
-            if proc.wait(timeout=max(0.01, deadline - time.monotonic())):
-                raise ValueError("local history command could not be verified")
-            return bytes(data)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+    return _run_bounded(command, env)
 
 
 
