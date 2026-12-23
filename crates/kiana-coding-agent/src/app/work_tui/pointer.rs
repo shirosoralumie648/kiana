@@ -42,6 +42,7 @@ pub(super) fn shortcut(key: &str) -> Option<Target> {
         "F6" => tab(5),
         "F7" => tab(6),
         "F8" | "?" => Target::Command("help"),
+        "F9" => Target::Command("next"),
         "@" => Target::Key("@"),
         "/stop" => Target::Prepare("/stop"),
         "/refine" => Target::Prepare("/refine"),

@@ -30,9 +30,9 @@ impl Ui {
         let reserve = usize::from(cap > 1) + usize::from(show_slider) + usize::from(show_names);
         if cap > reserve + 1 {
             let name = if model {
-                "选择模型"
+                self.locale.text("native.agent.model_title")
             } else {
-                "查看或切换权限"
+                self.locale.text("native.agent.permissions_title")
             };
             // The provider wizard is an action, not a model. Filtering
             // may remove it or move it away from the first position.
@@ -41,7 +41,7 @@ impl Ui {
                     .get(self.selected)
                     .is_some_and(|item| item.id == upstream::ADD)
             {
-                format!("  {name}   渠道管理")
+                format!("  {name} · {}", self.locale.text("native.agent.model_add"))
             } else {
                 let count = |slice: &[Choice]| {
                     slice
@@ -147,24 +147,34 @@ impl Ui {
     fn scope_line(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
         if w < 23 {
             hits.row(0, y, w, Target::Key("\t"));
-            let label = if self.selection.save {
-                "Tab · 设为默认"
+            let scope = if self.selection.save {
+                "native.agent.model_default"
             } else {
-                "Tab · 仅本会话"
+                "native.agent.model_temporary"
             };
-            return self.theme.ink(Peach, &clip(label, w));
+            return self.theme.ink(
+                Peach,
+                &clip(&format!("Tab · {}", self.locale.text(scope)), w),
+            );
         }
         let mut line = match w {
             31.. => "  Tab   ".to_owned(),
             27.. => "Tab ".to_owned(),
             _ => String::new(),
         };
-        for (save, text) in [(false, "仅本会话"), (true, "设为默认")] {
+        for (save, key) in [
+            (false, "native.agent.model_temporary"),
+            (true, "native.agent.model_default"),
+        ] {
             if save {
                 line.push_str("   ");
             }
             let active = save == self.selection.save;
-            let label = format!("{} {text}", if active { "●" } else { "○" });
+            let label = format!(
+                "{} {}",
+                if active { "●" } else { "○" },
+                self.locale.text(key)
+            );
             let x = visible_width(&line);
             if x + visible_width(&label) <= w {
                 hits.row(x, y, visible_width(&label), Target::Scope(save));

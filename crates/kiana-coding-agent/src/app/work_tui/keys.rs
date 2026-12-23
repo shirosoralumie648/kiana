@@ -5,7 +5,7 @@ mod navigate;
 
 impl Ui {
     fn show_help(&mut self) {
-        self.help = Some(crate::terminal_ui::help::Help::new(true));
+        self.help = Some(crate::terminal_ui::help::Help::localized(true, self.locale));
     }
 
     pub(super) async fn key(&mut self, k: &str) -> Result<()> {
@@ -387,7 +387,7 @@ impl Ui {
             self.page,
             Page::Staff(PlanningScope::Create | PlanningScope::Package { .. })
         ) {
-            return Err("请先打开 PMP 组队或 Sub-PM 分工。".into());
+            return Err("请先打开按交付组队或 Sub-PM 分工。".into());
         }
         if args.is_empty() {
             return Err("例如 /refine 由编辑汇总，保留原验收标准。".into());

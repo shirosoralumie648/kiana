@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "u3_terminal_support/layout.rs"]
+mod layout;
 #[path = "u3_terminal_support/provider_login.rs"]
 mod provider_login;
 mod u3_terminal_support;
@@ -244,6 +246,10 @@ fn completion(request: &Request) -> ResponseTemplate {
             "tool_calls",
         )
     };
+    completion_chunk(delta, reason)
+}
+
+fn completion_chunk(delta: Value, reason: &str) -> ResponseTemplate {
     let chunk = json!({
         "id": "chatcmpl-terminal",
         "object": "chat.completion.chunk",

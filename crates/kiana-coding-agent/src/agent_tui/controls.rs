@@ -10,6 +10,7 @@ impl Controls {
         session: AgentSession,
         command: &str,
         args: &str,
+        locale: Locale,
     ) -> Result<Self, String> {
         let opts = Launch {
             cwd: session.session_cwd(),
@@ -21,6 +22,7 @@ impl Controls {
             benchmark: false,
         };
         let mut ui = Box::new(Ui::new(session, opts, false));
+        ui.locale = locale;
         match command {
             "settings" => ui.settings_command(args).await?,
             "model" => ui.model(args).await?,

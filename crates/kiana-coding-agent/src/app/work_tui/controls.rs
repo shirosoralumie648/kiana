@@ -18,7 +18,7 @@ impl Ui {
             ));
             return Ok(());
         }
-        self.controls = Some(Controls::open(self.session.clone(), cmd, args).await?);
+        self.controls = Some(Controls::open(self.session.clone(), cmd, args, self.locale).await?);
         self.close_preferences();
         Ok(())
     }

@@ -18,11 +18,12 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 const NOTIFY: &[(&str, &str)] = &[("bell", "终端响铃"), ("osc9", "桌面提醒"), ("off", "关闭")];
 
-fn scope(default: bool) -> &'static str {
-    if default {
-        "已设为默认"
-    } else {
-        "本会话"
+fn notify_label(mode: NotifyMode) -> &'static str {
+    match mode {
+        NotifyMode::Bell => "native.settings.bell",
+        NotifyMode::Osc9 => "native.settings.desktop",
+        NotifyMode::Off => "native.settings.off",
+        NotifyMode::Command => "native.settings.custom",
     }
 }
 
@@ -78,7 +79,10 @@ impl Ui {
             settings.get_default_model().as_ref() == Some(&m.id)
                 && settings.get_default_provider().as_ref() == Some(&m.provider)
         });
-        let model = model.map_or_else(|| "未选择".into(), |m| format!("{}/{}", m.provider, m.id));
+        let model = model.map_or_else(
+            || self.locale.text("shell.no_model"),
+            |m| format!("{}/{}", m.provider, m.id),
+        );
         let level = self.session.thinking_level();
         let permission = self
             .session
@@ -98,57 +102,87 @@ impl Ui {
             ToolDisplay::Grouped => 1,
             ToolDisplay::Detailed => 2,
         };
-        let notify = match ui.notify.unwrap_or_default() {
-            NotifyMode::Bell => NOTIFY[0].1,
-            NotifyMode::Osc9 => NOTIFY[1].1,
-            NotifyMode::Off => NOTIFY[2].1,
-            NotifyMode::Command => "自定义命令",
+        let locale = self.locale;
+        let notify = notify_label(ui.notify.unwrap_or_default());
+        let toggle = |on| {
+            locale.text(if on {
+                "native.settings.on"
+            } else {
+                "native.settings.off"
+            })
         };
-        let on = crate::product::preference(&settings);
-        let row = |id: &str, title: &str, value: &str, saved: bool| {
-            Choice::new(id, title, &format!("{} · {value}", scope(saved)))
+        let row = |id: &str, title: &str, value: String, saved: bool| {
+            let scope = if saved {
+                "native.settings.saved"
+            } else {
+                "native.agent.model_temporary"
+            };
+            Choice::new(
+                id,
+                &locale.text(title),
+                &format!("{} · {value}", locale.text(scope)),
+            )
         };
         vec![
-            row("model", "模型 · 默认模型", &model, default_model),
+            row("model", "native.settings.model", model, default_model),
             row(
                 "effort",
-                "模型 · 思考强度",
-                model_catalog::effort_label(&format!("{level:?}").to_lowercase()),
+                "native.settings.effort",
+                locale.effort(level),
                 settings.get_default_thinking_level() == Some(level),
             ),
             row(
                 "mode",
-                "权限 · 默认档位",
-                permission.ui_label(),
+                "native.settings.permission",
+                locale.permission(Some(permission)),
                 default_permission,
             ),
-            row("ui.thinking", "界面 · 思考显示", DISPLAY[thought].1, true),
-            row("ui.tools", "界面 · 工具显示", TOOLS[tools].1, true),
-            row("ui.notify", "提醒 · 完成与审批", notify, true),
+            row(
+                "ui.thinking",
+                "native.settings.thinking",
+                locale.text(
+                    [
+                        "native.settings.hidden",
+                        "native.settings.collapsed",
+                        "native.settings.expanded",
+                    ][thought],
+                ),
+                true,
+            ),
+            row(
+                "ui.tools",
+                "native.settings.tools",
+                locale.text(
+                    [
+                        "native.settings.compact",
+                        "native.settings.grouped",
+                        "native.settings.detailed",
+                    ][tools],
+                ),
+                true,
+            ),
+            row(
+                "ui.notify",
+                "native.settings.notifications",
+                locale.text(notify),
+                true,
+            ),
             row(
                 "ui.resumeInterrupted",
-                "恢复 · 自动继续未回答的问题",
-                if settings.resume_interrupted() {
-                    "开启"
-                } else {
-                    "关闭"
-                },
+                "native.settings.resume",
+                toggle(settings.resume_interrupted()),
                 true,
             ),
             row(
                 "compaction.enabled",
-                "上下文 · 自动压缩",
-                if settings.get_compaction_enabled() {
-                    "开启"
-                } else {
-                    "关闭"
-                },
+                "native.settings.compaction",
+                toggle(settings.get_compaction_enabled()),
                 true,
             ),
             row(
                 "telemetry.product",
-                "隐私 · 匿名使用数据",
-                if on { "开启" } else { "关闭" },
+                "native.settings.telemetry",
+                toggle(crate::product::preference(&settings)),
                 true,
             ),
         ]

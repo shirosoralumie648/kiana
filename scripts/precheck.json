@@ -57,6 +57,8 @@
      "run": ["cargo", "clippy", "--locked", "{crates}", "--lib", "--bins", "--no-deps", "--", "-D", "warnings"]},
     {"name": "测试能编译", "tier": "编译", "paths": ["crates/*/tests/**/*.rs", "crates/*/src/**/*.rs"],
      "run": ["cargo", "check", "--locked", "{crates}", "--all-targets"]},
+    {"name": "终端排版矩阵", "tier": "编译", "paths": ["crates/kiana-coding-agent/src/agent_tui/**", "crates/kiana-coding-agent/src/terminal_ui/**", "crates/kiana-coding-agent/src/app/work_tui/**", "crates/kiana-coding-agent/tests/u3_terminal.rs", "crates/kiana-coding-agent/tests/u3_terminal_support/**", "crates/kiana-tui/src/**", "crates/kiana-selectors/assets/locales/**", "scripts/precheck.json"],
+     "run": ["cargo", "test", "--locked", "-p", "kiana-coding-agent", "--test", "u3_terminal", "layout::native_terminal_layout_matrix", "--", "--exact", "--nocapture"]},
     {"name": "设置和变量测试", "tier": "编译", "paths": ["crates/kiana-config/src/settings/**", "schemas/settings.schema.json"],
      "run": ["cargo", "test", "--locked", "-p", "kiana-config", "--test", "env_registry", "--test", "config_validation", "--test", "settings_env", "--test", "config_schemas", "--test", "settings_schema_publish"]},
     {"name": "设置命令和 doctor 快照", "tier": "编译", "paths": ["crates/kiana-config/src/settings/**", "schemas/settings.schema.json", "crates/kiana-coding-agent/tests/snapshots/doctor_env.snap", "crates/kiana-coding-agent/tests/golden/config_schema.json"],

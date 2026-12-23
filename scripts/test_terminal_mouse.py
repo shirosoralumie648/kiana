@@ -156,7 +156,7 @@ class WorkMouse(Mouse):
         self.quit()
 
     def test_pm_and_search_preserve_draft(self):
-        self.point("让主 PM 组队", "PMP 组队")
+        self.point("按交付组队", "按交付组队")
         self.point("Esc", "和管家聊聊", index=-1)
         self.key("保留草稿", "保留草稿")
         self.point("Ctrl+P", "/pmp")

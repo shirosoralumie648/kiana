@@ -46,7 +46,7 @@ pub(super) fn stable(before: &Hits<Target>, after: &Hits<Target>, p: mouse::Poin
 
 pub(super) fn shortcut(key: &str) -> Option<Target> {
     Some(match key {
-        "Shift+拖动" => Target::Key("\x1c"),
+        "Shift+Drag" | "Shift+拖动" => Target::Key("\x1c"),
         "PgDn" | "End" => Target::Latest,
         "Ctrl+↑" => Target::Key("\x1b[1;5A"),
         "Y" => Target::Key("y"),

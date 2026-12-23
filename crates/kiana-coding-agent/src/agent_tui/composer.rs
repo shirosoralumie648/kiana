@@ -152,89 +152,80 @@ impl Ui {
         y: usize,
         mouse: bool,
     ) -> String {
-        let gap = if w < 99 { "  " } else { "   " };
-        let paint = |items: &[(&str, &str)]| {
-            items
-                .iter()
-                .map(|(key, name)| self.theme.key(key, name))
-                .collect::<Vec<_>>()
-                .join(gap)
-        };
-        let mut right = vec![("Enter", "发送")];
-        if w >= 68 && (!mouse || w >= 88) {
-            right.insert(0, ("Ctrl+J", "换行"));
-        }
-        let r = paint(&right);
-        let mut left = if self.scroll > 0 {
-            vec![("PgDn", "回到最新")]
-        } else if w < 48 {
-            vec![("/", "命令")]
-        } else {
-            vec![("Ctrl+P", "命令")]
-        };
+        use crate::terminal_ui::footer::{self, Shortcut};
         let draft = !self.draft.text.is_empty();
-        let ultra =
-            self.local_project && !self.work && self.ultra_keys.iter().any(|key| key == "tab");
-        if self.scroll == 0 {
-            let choices = [
-                (!mouse, "Ctrl+\\", "恢复点击"),
-                (
-                    w >= 48,
-                    "Ctrl+O",
-                    if self.feed.expanded {
-                        "折叠工具"
-                    } else {
-                        "工具输出"
-                    },
-                ),
-                (
-                    ultra,
-                    "Tab",
-                    if self.ultra_mode {
-                        "Ultra 开"
-                    } else {
-                        "Ultra"
-                    },
-                ),
-                (mouse && !draft, "Shift+拖动", "选字"),
-                (draft && self.images.is_empty(), "Ctrl+S", "暂存"),
-                (draft && !self.history.is_empty(), "Ctrl+R", "历史"),
-                (self.local_project, "Ctrl+T", "文件"),
-                (!self.feed.empty(), "Ctrl+↑", "浏览"),
-                (!draft && !self.history.is_empty(), "Ctrl+R", "历史"),
-                (mouse && draft, "Shift+拖动", "选字"),
-                (
-                    !draft && !self.work && self.session.session_file().is_some(),
-                    "Ctrl+G",
-                    "会话",
-                ),
-            ];
-            for (enabled, key, name) in choices {
-                if enabled {
-                    left.push((key, name));
-                    if right_start(&paint(&left), &r, w).is_none() {
-                        left.pop();
-                    }
-                }
-            }
-        }
-        let l = paint(&left);
-        let mut register = |mut x, items: Vec<(&str, &str)>| {
-            for (key, name) in items {
-                let n = visible_width(key) + 1 + visible_width(name);
-                if x + n <= w
-                    && let Some(action) = pointer::shortcut(key)
-                {
-                    hits.row(x, y, n, action)
-                }
-                x += n + gap.len();
-            }
+        let mut hints = vec![Shortcut::new("Enter", self.locale.text("native.key.send"))];
+        let mouse_key = if self.locale == Locale::English {
+            "Shift+Drag"
+        } else {
+            "Shift+拖动"
         };
-        register(0, left);
-        if let Some(x) = right_start(&l, &r, w) {
-            register(x, right)
+        if !mouse {
+            hints.push(Shortcut::new(
+                "Ctrl+\\",
+                self.locale.text("native.key.mouse"),
+            ));
+        } else if !draft {
+            hints.push(Shortcut::new(
+                mouse_key,
+                self.locale.text("native.key.select_text"),
+            ));
         }
-        pair(&l, &r, w)
+        hints.push(Shortcut::new(
+            if w < 48 { "/" } else { "Ctrl+P" },
+            self.locale.text("native.key.commands"),
+        ));
+        let files = (self.local_project, "Ctrl+T", "native.key.files");
+        let tools = (
+            w >= 48,
+            "Ctrl+O",
+            if self.feed.expanded {
+                "native.key.collapse"
+            } else {
+                "native.key.tools"
+            },
+        );
+        let stash = (
+            draft && self.images.is_empty(),
+            "Ctrl+S",
+            "native.key.stash",
+        );
+        let history = (!self.history.is_empty(), "Ctrl+R", "native.key.history");
+        let candidates = if !draft {
+            [tools, history, files, stash]
+        } else if self.history.is_empty() {
+            [files, tools, stash, history]
+        } else {
+            [stash, history, files, tools]
+        };
+        for (enabled, key, label) in candidates {
+            if enabled {
+                hints.push(Shortcut::new(key, self.locale.text(label)));
+            }
+        }
+        hints.push(Shortcut::new(
+            "Ctrl+J",
+            self.locale.text("native.key.newline"),
+        ));
+        footer::draw(
+            self.theme,
+            (w, y),
+            hits,
+            &hints,
+            self.footer_status(),
+            pointer::shortcut,
+            |action| {
+                if action == "/ultra" {
+                    return None;
+                }
+                Some(Target::Command(match action {
+                    "model" => "/model",
+                    "effort" => "/effort",
+                    "permissions" => "/permissions",
+                    other => other,
+                }))
+            },
+        )
     }
 
     pub(super) fn reading_hint(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
@@ -281,7 +272,17 @@ impl Ui {
             self.progress.label(w)
         };
         let mut left = t.ink(Mint, &format!("{phase}  {state}{}s", elapsed.as_secs()));
-        let right = t.key("Esc", "停止");
+        let stop = t.key("Esc", &self.locale.text("native.key.stop"));
+        let permission = t.ink(
+            Hint,
+            &self.locale.permission(self.session.permission_mode()),
+        );
+        let right =
+            if visible_width(&left) + visible_width(&stop) + visible_width(&permission) + 5 <= w {
+                format!("{stop} · {permission}")
+            } else {
+                stop.clone()
+            };
         let gap = visible_width(&right) + 3;
         if self.approval.is_none() {
             for (key, label, input) in [("Tab", "排队", "\t"), ("Enter", "追加", "\r")] {
@@ -296,7 +297,7 @@ impl Ui {
             }
         }
         if let Some(x) = right_start(&left, &right, w) {
-            hits.row(x, y, visible_width(&right), Target::Key("\x1b"));
+            hits.row(x, y, visible_width(&stop), Target::Key("\x1b"));
         }
         pair(&left, &right, w)
     }

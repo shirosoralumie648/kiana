@@ -1,15 +1,16 @@
 //! Work retains the section and team controls inside the shared shell.
 use super::*;
 impl Ui {
-    pub(super) fn masthead(&self, w: usize, hits: &mut Hits<Target>, shared: bool) -> String {
+    pub(super) fn masthead(&self, w: usize, hits: &mut Hits<Target>) -> String {
         let t = self.theme;
         let mut left = t.brand("Work");
         let brand = visible_width(&left);
         hits.row(0, 0, brand, pointer::tab(0));
+        let fallback = self.locale.text("native.work.desk");
         let group = self
             .team()
             .map(|team| team.name.as_str())
-            .unwrap_or("个人工作台");
+            .unwrap_or(&fallback);
         if w >= 38 {
             left.push_str(&format!(
                 "  {}  {}",
@@ -29,40 +30,9 @@ impl Ui {
             actions.push(Target::Command("web"));
             right.push(t.ink(Peach, "网页已开启"))
         }
-        if self.page == Page::Home || self.page == Page::Progress {
-            let p = &self.progress;
-            let action = p.action + self.approvals.cards.len();
-            let summary = if w < 65 {
-                format!("需要你 {} · 在做 {}", action, p.working)
-            } else {
-                format!(
-                    "需要你 {} · 在做 {} · 今天交付 {}",
-                    action, p.working, p.today
-                )
-            };
-            right.push(t.ink(if action > 0 { Peach } else { Hint }, &summary));
-            actions.push(pointer::tab(1));
-        } else if self.progress.action + self.approvals.cards.len() > 0 {
-            actions.push(Target::Command("next"));
-            right.push(t.ink(
-                Peach,
-                &format!(
-                    "{} 需处理",
-                    self.progress.action + self.approvals.cards.len()
-                ),
-            ))
-        }
         if self.client.busy() {
             actions.push(pointer::tab(0));
-            right.push(t.ink(Mint, "管家正在回复…"))
-        }
-        let model = self.model().unwrap_or_else(|| "/model 选择模型".into());
-        if !shared
-            && w > 46
-            && visible_width(&left) + visible_width(&right.join("   ")) + w / 4 + 6 <= w
-        {
-            actions.push(Target::Command("model"));
-            right.push(t.ink(Hint, &clip(&model, w / 4)))
+            right.push(t.ink(Mint, &self.locale.text("native.work.replying")));
         }
         let status = right.join("   ");
         if let Some(mut x) = right_start(&left, &status, w) {
@@ -80,21 +50,31 @@ impl Ui {
         let mut tabs = Vec::new();
         let mut x = 0;
         let gap = if w >= 53 { 2 } else { 1 };
-        for (index, (i, name)) in [(0, "管家"), (1, "进行中"), (6, "团队")]
-            .into_iter()
-            .enumerate()
+        for (index, (i, name)) in [
+            (0, "native.work.home"),
+            (1, "native.work.progress"),
+            (6, "native.work.teams"),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let label = if w >= 42 {
+            let name = self.locale.text(name);
+            let label = if w >= 53 {
                 format!("Alt+{} {name}", index + 1)
             } else {
-                name.to_owned()
+                name
             };
-            let label = if index == active {
+            let label = if t == Theme::Plain {
+                format!("{}{label} ", if index == active { "›" } else { " " })
+            } else if index == active {
                 t.chip(&label)
             } else {
-                t.ink(Hint, &label)
+                t.ink(Hint, &format!(" {label} "))
             };
             let width = visible_width(&label);
+            if x + width > w {
+                break;
+            }
             hits.row(x, y, width, pointer::tab(i));
             x += width + gap;
             tabs.push(label);
@@ -102,17 +82,21 @@ impl Ui {
         let nav = tabs.join(&" ".repeat(gap));
         x = visible_width(&nav) + 2;
         let mut right = Vec::new();
+        let projects = self.locale.text("native.work.projects");
+        let files = self.locale.text("native.work.artifacts");
+        let commands = format!("Ctrl+P {}", self.locale.text("native.key.commands"));
+        let sections = format!("Ctrl+X {}", self.locale.text("native.work.sections"));
         let shortcuts = if w < 66 {
             [
-                ("项目", pointer::tab(5)),
-                ("产物", pointer::tab(2)),
-                ("Ctrl+P 命令", Target::Key("\x10")),
+                (projects.as_str(), pointer::tab(5)),
+                (files.as_str(), pointer::tab(2)),
+                (commands.as_str(), Target::Key("\x10")),
             ]
         } else {
             [
-                ("Ctrl+X 切换", Target::Key("\x18")),
-                ("项目", pointer::tab(5)),
-                ("Ctrl+P 命令", Target::Key("\x10")),
+                (sections.as_str(), Target::Key("\x18")),
+                (projects.as_str(), pointer::tab(5)),
+                (commands.as_str(), Target::Key("\x10")),
             ]
         };
         for (name, action) in shortcuts {
