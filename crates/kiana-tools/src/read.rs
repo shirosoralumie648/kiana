@@ -1285,6 +1285,36 @@ impl ToolDefinitionExecute for ReadExecute {
             // 保留原始 JSON：ReadToolInput 把 offset/limit 折成 Option<f64>，丢失了
             // “键缺省”与“显式 null”的区别，而 TS 的 `!== undefined` 需要区分。
             let raw_params = params.clone();
+            let unknown: Vec<&str> = raw_params
+                .as_object()
+                .map(|object| {
+                    object
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|key| {
+                            !matches!(
+                                *key,
+                                "path" | "offset" | "limit" | "previewVersion" | "pages"
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !unknown.is_empty() {
+                let label = if unknown.len() == 1 {
+                    "parameter"
+                } else {
+                    "parameters"
+                };
+                let names = unknown
+                    .iter()
+                    .map(|key| format!("\"{key}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(invalid_input_error(format!(
+                    "Unknown {label} {names} for read; available parameters: path, offset, limit, previewVersion, pages"
+                )));
+            }
             let input = match serde_json::from_value::<ReadToolInput>(params) {
                 Ok(input) => input,
                 Err(error) => return Err(invalid_input_error(error)),

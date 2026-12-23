@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use file_tools_test_support::{
     TestContext, execute, execute_with_signal, image_blocks, test_model, text_output,
 };
+use kiana_agent_core::{AgentToolError, AgentToolResult};
 use kiana_ai::types::JsonValue;
 use kiana_tools::read::{
     LocalReadOperations, ReadOperations, ReadTextSettings, ReadToolOptions, create_read_tool,
@@ -520,4 +521,138 @@ async fn agent_tool_wrapper_matches_the_definition() {
 #[test]
 fn local_operations_is_the_default() {
     let _ = LocalReadOperations;
+}
+
+fn table_rows(range: std::ops::RangeInclusive<usize>) -> String {
+    range
+        .map(|line| format!("ROW[{line:02}]"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn read_fresh(
+    cwd: &std::path::Path,
+    params: JsonValue,
+) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+    let definition = create_read_tool_definition(cwd.to_string_lossy(), None);
+    execute(&definition, params, &TestContext::new(cwd)).await
+}
+
+#[tokio::test]
+async fn unknown_read_parameters_fail_without_returning_file_content() {
+    let temp = TempDir::new().expect("temp");
+    fs::write(temp.path().join("table.txt"), table_rows(1..=56)).expect("write table");
+
+    let cases = [
+        (
+            json!({ "path": "table.txt", "offset": 21, "lines": 20 }),
+            "Unknown parameter \"lines\" for read; available parameters: path, offset, limit, previewVersion, pages",
+        ),
+        (
+            json!({ "path": "table.txt", "startLine": 21, "limit": 20 }),
+            "Unknown parameter \"startLine\" for read; available parameters: path, offset, limit, previewVersion, pages",
+        ),
+        (
+            json!({ "path": "table.txt", "startLine": 21, "lineCount": 20 }),
+            "Unknown parameters \"startLine\", \"lineCount\" for read; available parameters: path, offset, limit, previewVersion, pages",
+        ),
+    ];
+    for (params, expected_error) in cases {
+        let error = read_fresh(temp.path(), params)
+            .await
+            .expect_err("unknown parameter");
+        assert_eq!(error.message, expected_error);
+        assert!(!error.message.contains("ROW["), "{}", error.message);
+    }
+}
+
+#[tokio::test]
+async fn read_range_parameters_keep_the_existing_selection_and_type_behavior() {
+    let temp = TempDir::new().expect("temp");
+    let all_rows = table_rows(1..=56);
+    fs::write(temp.path().join("table.txt"), &all_rows).expect("write table");
+
+    let result = read_fresh(
+        temp.path(),
+        json!({ "path": "table.txt", "offset": 21, "limit": 20 }),
+    )
+    .await
+    .expect("offset + limit");
+    assert_eq!(
+        text_output(&result),
+        format!(
+            "{}\n\n[16 more lines in file. Use offset=41 to continue.]",
+            table_rows(21..=40)
+        )
+    );
+
+    let result = read_fresh(temp.path(), json!({ "path": "table.txt", "offset": 21 }))
+        .await
+        .expect("offset only");
+    assert_eq!(text_output(&result), table_rows(21..=56));
+
+    let result = read_fresh(temp.path(), json!({ "path": "table.txt" }))
+        .await
+        .expect("path only");
+    assert_eq!(text_output(&result), all_rows);
+
+    // `limit` 值类型错误保持失败且不返回正文。
+    let error = read_fresh(
+        temp.path(),
+        json!({ "path": "table.txt", "offset": 21, "limit": "bad" }),
+    )
+    .await
+    .expect_err("invalid limit type");
+    assert!(!error.message.contains("ROW["), "{}", error.message);
+    assert!(
+        !error.message.contains("Unknown parameter"),
+        "{}",
+        error.message
+    );
+
+    // 数字字符串按现有行为失败，不额外做类型转换。
+    let error = read_fresh(
+        temp.path(),
+        json!({ "path": "table.txt", "offset": "21", "limit": "20" }),
+    )
+    .await
+    .expect_err("numeric strings");
+    assert!(!error.message.contains("ROW["), "{}", error.message);
+    assert!(
+        !error.message.contains("Unknown parameter"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn pages_and_preview_version_remain_known_read_parameters() {
+    let temp = TempDir::new().expect("temp");
+    fs::write(temp.path().join("table.txt"), table_rows(1..=56)).expect("write table");
+    fs::write(temp.path().join("notes.txt"), "notes").expect("write notes");
+
+    let result = read_fresh(temp.path(), json!({ "path": "notes.txt", "pages": "1" }))
+        .await
+        .expect("pages is a known parameter");
+    assert_eq!(result.is_error, Some(true));
+    let text = text_output(&result);
+    assert!(
+        text.contains("pages is only supported for PDF files"),
+        "{text}"
+    );
+    assert!(!text.contains("Unknown parameter"), "{text}");
+
+    let result = read_fresh(
+        temp.path(),
+        json!({ "path": "table.txt", "previewVersion": "0000000000000000" }),
+    )
+    .await
+    .expect("previewVersion is a known parameter");
+    assert_eq!(result.is_error, Some(true));
+    let text = text_output(&result);
+    assert!(
+        text.contains("Use a local Rust preview version with positive integer offset and limit."),
+        "{text}"
+    );
+    assert!(!text.contains("Unknown parameter"), "{text}");
 }
