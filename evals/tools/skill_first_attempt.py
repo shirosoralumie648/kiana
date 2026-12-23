@@ -104,7 +104,7 @@ def attempt(session, source_csv, output):
     tool, parameters = session.respond(request)
     if tool != "write" or parameters.keys() != {"path", "content"} or parameters["path"] != "report.csv":
         raise ValueError("unexpected write request")
-    output.write_text(parameters["content"])
+    output.write_bytes(parameters["content"].encode("utf-8"))
     return session.delivered(output)
 
 
