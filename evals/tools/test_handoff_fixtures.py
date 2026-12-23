@@ -81,6 +81,24 @@ class HandoffFixturesTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "integrity"):
                     fixtures.cards()
 
+    def test_single_character_task_card_change_fails_without_overwriting(self):
+        from unittest.mock import patch
+        original = fixtures.CARDS.read_bytes()
+        altered = original.replace(b'"schema_version": 1', b'"schema_version": 2', 1)
+        self.assertNotEqual(altered, original)
+        self.assertEqual(len(altered), len(original))
+        with TemporaryDirectory() as name:
+            fake = Path(name) / "cards.json"
+            fake.write_bytes(altered)
+            with patch.object(fixtures, "CARDS", fake):
+                with self.assertRaisesRegex(ValueError, "integrity"):
+                    fixtures.cards()
+                with self.assertRaisesRegex(ValueError, "integrity"):
+                    fixtures.materialize(Path(name), "invoice-compat-01", "initial")
+            self.assertEqual(fake.read_bytes(), altered)
+            self.assertEqual(list(Path(name).iterdir()), [fake])
+        self.assertEqual(fixtures.CARDS.read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,8 +5,8 @@ import json
 import tempfile
 import unittest
 
-from skill_first_attempt import Contract, grade_response, recompute, run
-from skill_trial import Session
+from skill_first_attempt import Contract, attempt, grade_response, recompute, run
+from skill_trial import Session, plan
 
 
 class FirstAttempt(unittest.TestCase):
@@ -59,3 +59,21 @@ class FirstAttempt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "grader protocol error"):
             grade_response(frozen, "malformed artifact", True, response)
         self.assertEqual(contract.freeze(), frozen)
+
+    def test_attempt_preserves_exact_bytes_for_chinese_and_crlf_content(self):
+        class Writer(Session):
+            def __init__(self, content):
+                super().__init__(object(), next(iter(plan("budget"))))
+                self.choice = content
+
+            def respond(self, request):
+                return ("write", {"path": "report.csv", "content": self.choice})
+
+        for content in (
+            "姓名,邮箱\n虚拟,person@example.invalid\n",
+            "name,email\r\nFictional,[hidden]\r\nAda,[hidden]\r\nLin,[hidden]\r\n",
+        ):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as scratch:
+                output = Path(scratch) / "report.csv"
+                self.assertEqual(attempt(Writer(content), "source", output), content)
+                self.assertEqual(output.read_bytes(), content.encode("utf-8"))
