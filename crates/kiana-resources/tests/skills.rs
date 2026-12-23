@@ -471,11 +471,19 @@ fn should_detect_name_collisions_and_keep_first_skill() {
         ],
         include_defaults: false,
     });
+    let first_skill = collision_dir
+        .join("first")
+        .join("calendar")
+        .join("SKILL.md");
+    let second_skill = collision_dir
+        .join("second")
+        .join("calendar")
+        .join("SKILL.md");
+    let first_skill = path_string(&first_skill);
+    let second_skill = path_string(&second_skill);
+
     assert_eq!(result.skills.len(), 1);
-    assert_eq!(
-        result.skills[0].file_path,
-        path_string(&collision_dir.join("first/calendar/SKILL.md"))
-    );
+    assert_eq!(result.skills[0].file_path, first_skill);
 
     let collision = result
         .diagnostics
@@ -483,21 +491,12 @@ fn should_detect_name_collisions_and_keep_first_skill() {
         .find(|diagnostic| diagnostic.kind == DiagnosticKind::Collision)
         .expect("collision diagnostic");
     assert_eq!(collision.message, "name \"calendar\" collision");
-    assert_eq!(
-        collision.path.as_deref(),
-        Some(path_string(&collision_dir.join("second/calendar/SKILL.md")).as_str())
-    );
+    assert_eq!(collision.path.as_deref(), Some(second_skill.as_str()));
     let details = collision.collision.as_ref().expect("collision details");
     assert_eq!(details.resource_type, ResourceType::Skill);
     assert_eq!(details.name, "calendar");
-    assert_eq!(
-        details.winner_path,
-        path_string(&collision_dir.join("first/calendar/SKILL.md"))
-    );
-    assert_eq!(
-        details.loser_path,
-        path_string(&collision_dir.join("second/calendar/SKILL.md"))
-    );
+    assert_eq!(details.winner_path, first_skill);
+    assert_eq!(details.loser_path, second_skill);
 
     // 碰撞诊断永远排在最后。
     assert_eq!(result.diagnostics.last(), Some(collision));
@@ -736,9 +735,9 @@ fn load_skills_from_dir_uses_node_path_normalization() {
     assert_eq!(skill.name, "subskill");
     assert_eq!(
         skill.file_path,
-        format!("{}/sub/SKILL.md", path_string(temp.path()))
+        path_string(&temp.path().join("sub").join("SKILL.md"))
     );
-    assert_eq!(skill.base_dir, format!("{}/sub", path_string(temp.path())));
+    assert_eq!(skill.base_dir, path_string(&temp.path().join("sub")));
     assert_eq!(skill.source_info.path, skill.file_path);
     assert_eq!(
         skill.source_info.base_dir.as_deref(),
