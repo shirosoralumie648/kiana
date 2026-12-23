@@ -545,3 +545,35 @@ pub(crate) async fn open(
     ui.finish_screen(&mut screen, benchmark).await;
     Ok(ui.exit.unwrap_or(Exit::Quit))
 }
+
+// Register new picker routes here and add primary ones to the PTY matrix in
+// tests/u3_terminal_support/layout.rs. The exhaustive match runs at compile time.
+#[cfg(test)]
+const _: fn(Picker) = |picker| match picker {
+    Picker::Models | Picker::Sessions | Picker::Panel(Panel::Settings) => (), // PTY matrix
+    Picker::Actions
+    | Picker::Permissions
+    | Picker::Effort
+    | Picker::Skills
+    | Picker::Resources
+    | Picker::History
+    | Picker::Files
+    | Picker::Fork
+    | Picker::Panel(
+        Panel::Rewind
+        | Panel::Restore
+        | Panel::Login
+        | Panel::LoginMethod
+        | Panel::Authorize
+        | Panel::AccountSelect
+        | Panel::Logout
+        | Panel::Remove
+        | Panel::Key
+        | Panel::Memory
+        | Panel::Trust
+        | Panel::Hooks
+        | Panel::Scopes
+        | Panel::Theme
+        | Panel::Tree,
+    ) => (), // Specialized flows use their own fixtures.
+};

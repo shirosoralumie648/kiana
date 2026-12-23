@@ -595,3 +595,27 @@ pub(super) async fn open(
     drop(screen);
     Ok(())
 }
+
+// Register new Work routes here and add primary ones to the PTY matrix in
+// tests/u3_terminal_support/layout.rs. The exhaustive match runs at compile time.
+#[cfg(test)]
+const _: fn(Page) = |page| match page {
+    Page::Home | Page::Progress | Page::Teams => (), // PTY matrix
+    Page::Dispatch
+    | Page::Ticket(_)
+    | Page::Tasks
+    | Page::Files
+    | Page::Flows
+    | Page::People
+    | Page::Projects
+    | Page::Run(_)
+    | Page::Flow(_)
+    | Page::Thread(_)
+    | Page::Design(_)
+    | Page::Staff(_)
+    | Page::Owners(_)
+    | Page::Teach(_)
+    | Page::Document(..)
+    | Page::Site(_)
+    | Page::Browser => (), // Specialized flows use their own fixtures.
+};
