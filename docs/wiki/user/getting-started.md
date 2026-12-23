@@ -358,12 +358,14 @@ kiana doctor --bundle /tmp/kiana-diagnostics.zip
 | 模式 | 行为 |
 | --- | --- |
 | `workspace`（默认） | 工作区内读/写/可静态分析执行允许；区外与不可分析调用询问；MCP 询问；无 UI 时询问转拒绝 |
-| `read-only` | 仅允许工作区内读；写、执行命令、网络、MCP 全部拒绝 |
+| `read-only` | 允许工作区内读取、通过只读分类的内建 Bash、内建网页查询和计划工具。拒绝普通写入和 MCP |
 | `default` | 读自由；写、执行命令、网络、MCP 先询问 |
 | `accept-edits` | 工作区内编辑直接允许；区外写、执行、网络、MCP 先询问 |
 | `bypass` | 放行大部分工具调用（仅在完全受控的可信环境使用） |
 
 非交互模式没有审批 UI，`Ask` 默认按拒绝处理；需要自动放行单次 `Ask` 时可配合 `--yes`（`Deny` 与危险命令规则依然生效），或使用 `--allow` / `--deny` / `--ask` 精细化规则，详见 [权限与审批](permissions.md)。
+
+内建网页查询遵守各自的网络权限规则。会话 shell 的联网能力由沙箱控制，标准只读沙箱默认禁网。
 
 主要配置文件位置（`<agentDir>` 默认 `~/.kiana/agent`，可用 `KIANA_CODING_AGENT_DIR` 覆盖）：
 
