@@ -127,11 +127,13 @@ pub struct ManifestEntry {
 /// 扫描结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
-    /// 最新优先的条目（最多 `scan_max_files`）。
+    /// 最新优先的可用条目（最多 `scan_max_files`）。
     pub entries: Vec<ManifestEntry>,
     /// 磁盘上的 markdown 文件总数（截断前）。
     pub scanned_files: usize,
-    /// 是否因为文件数上限截断。
+    /// 本次实际读取 frontmatter 的文件数（含停用、坏头和读取失败）。
+    pub read_files: usize,
+    /// 停止时排序列表里仍有文件未读取。
     pub truncated: bool,
     /// 被跳过的坏文件。
     pub errors: Vec<ScanError>,

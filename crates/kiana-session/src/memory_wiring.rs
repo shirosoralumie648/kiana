@@ -928,6 +928,7 @@ impl SessionMemory {
         let mut names: HashSet<String> = HashSet::new();
         let mut merged = Vec::new();
         let mut scanned_files = project.scanned_files;
+        let mut read_files = project.read_files;
         let mut truncated = project.truncated;
         let mut errors = project.errors.clone();
         for entry in project.entries {
@@ -937,6 +938,7 @@ impl SessionMemory {
         }
         if let Some(user) = user {
             scanned_files += user.scanned_files;
+            read_files += user.read_files;
             truncated |= user.truncated;
             errors.extend(user.errors);
             for entry in user.entries {
@@ -951,6 +953,7 @@ impl SessionMemory {
         Ok(Manifest {
             entries: merged,
             scanned_files,
+            read_files,
             truncated,
             errors,
         })
@@ -1205,6 +1208,7 @@ fn empty_recall_report() -> RecallReport {
         tokens_estimated: 0,
         manifest_count: 0,
         surfaced_count: 0,
+        manifest_truncated: false,
     }
 }
 
