@@ -29,6 +29,7 @@ FAST, COMPILE = "快", "编译"
 PASS, FAIL, SKIPPED = "通过", "没通过", "没跑"
 ZERO = re.compile(r"0+$")
 KEEP_RECEIPTS = 60
+RUST_TEST = re.compile(r"crates/([\w-]+)/tests/(\w+)\.rs")
 HOOKS = ".githooks"
 
 
@@ -40,6 +41,29 @@ def plan(files, checks):
         if hit:
             picked.append((item, hit))
     return picked
+
+
+def reading_tests(files, root):
+    """Rust tests that name a changed document, workflow or script. Without this only CI would run them."""
+    found = {}
+    for name in files:
+        if name.endswith(".rs") or "/" not in name:
+            continue
+        for line in devloop.git("grep", "-I", "-F", "-e", name, "--", "crates/*/tests/*.rs", root=root,
+                                check=False).splitlines():
+            path, _, text = line.partition(":")
+            test = RUST_TEST.fullmatch(path)
+            if test and not text.lstrip().startswith("//"):
+                tests, hit = found.setdefault(test[1], (set(), set()))
+                tests.add(test[2])
+                hit.add(name)
+    return [({"name": f"{crate} 里读这些文件的测试", "tier": COMPILE,
+              "run": ["cargo", "test", "--locked", "-p", crate, *(w for t in sorted(tests) for w in ("--test", t))]},
+             sorted(hit)) for crate, (tests, hit) in sorted(found.items())]
+
+
+def needed(files, root):
+    return plan(files, devloop.read_checks(root)) + reading_tests(files, root)
 
 
 def command(item, files):
@@ -206,7 +230,7 @@ def hook(remote, root, lines):
         names = sorted({name for commit in commits for name in devloop.git(
             "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit, root=root).splitlines()})
         todo, compile_todo, receipts = [], [], list(load_receipts(root))
-        for item, files in plan(names, devloop.read_checks(root)):
+        for item, files in needed(names, root):
             if not already_done(item, commit_blobs(files, tip, root), receipts):
                 (todo if item["tier"] == FAST else compile_todo).append((item, files))
         if todo:
@@ -217,7 +241,7 @@ def hook(remote, root, lines):
             if any(r["status"] == FAIL for r in execute(todo, root)):
                 problems.append("快档没通过，见上面。")
         if compile_todo:
-            problems.append("改了要编译的代码，但还没自查：" + "、".join(i["name"] for i, _ in compile_todo)
+            problems.append("有要编译的检查，还没自查：" + "、".join(i["name"] for i, _ in compile_todo)
                             + "。先跑 python3 scripts/precheck.py，通过后再推送。")
     if problems:
         print("\n没有推送：\n" + "\n".join(f"- {text}" for text in problems), file=sys.stderr)
@@ -240,7 +264,7 @@ def main():
         return hook(args.hook, root, sys.stdin.read().splitlines())
 
     files = args.files or devloop.changed_files(root, args.base)
-    picked = [p for p in plan(files, devloop.read_checks(root)) if not args.fast or p[0]["tier"] == FAST]
+    picked = [p for p in needed(files, root) if not args.fast or p[0]["tier"] == FAST]
     if args.plan:
         for item, hit in picked:
             print(f"[{item['tier']}] {item['name']}：{shown(item, hit)}")

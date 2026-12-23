@@ -118,6 +118,7 @@ fn command_map_rejects_missing_extra_and_invalid_mappings() {
             .unwrap()
     };
     let fork = row("fork");
+    let contract = row("contract clarify/approve/change");
     let accept = row("accept");
     let reject = row("reject");
     let status = row("status");
@@ -132,12 +133,16 @@ fn command_map_rejects_missing_extra_and_invalid_mappings() {
             "unexpected ['invented']",
         ),
         (
-            source.replace(fork, &fork.replace("；文档 WP21 §6.8", "")),
+            source.replace(contract, &contract.replace("；文档 WP21 §6.8", "")),
             "phase and doc_url",
         ),
         (
-            source.replace(fork, &fork.replace("S4；文档", "S7；文档")),
+            source.replace(contract, &contract.replace("S4；文档", "S7；文档")),
             "phase and doc_url",
+        ),
+        (
+            source.replace(fork, &fork.replace("已接入", "未接入")),
+            "fork: expected the documented local operation",
         ),
         (
             source.replace(status, &status.replace("`work.header`", "`work.get`")),
@@ -150,7 +155,7 @@ fn command_map_rejects_missing_extra_and_invalid_mappings() {
         (
             source.replace(
                 evidence,
-                &evidence.replace("evidence.get", "evidence.unknown"),
+                &evidence.replace("evidence.preview", "evidence.unknown"),
             ),
             "unknown v3 wire name",
         ),

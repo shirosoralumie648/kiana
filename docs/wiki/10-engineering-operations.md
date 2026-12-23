@@ -55,7 +55,7 @@ git push origin origin/dev:refs/heads/master
 | 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
 | 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
 | 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
-| 推送前 | `python3 scripts/precheck.py` | 按 `scripts/precheck.json` 挑检查。`--fast` 只跑不用编译的 |
+| 推送前 | `python3 scripts/precheck.py` | 按 `scripts/precheck.json` 挑检查。改的文档、工作流或脚本有 Rust 测试读它时，也会跑那条测试。`--fast` 只跑不用编译的 |
 | 提 issue | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE) | 缺陷报告、功能建议、开发任务三种。GitHub 只用默认分支上的模板 |
 | 大功能做完 | `python3 scripts/release.py bump minor` | 改好所有版本号和更新说明，合进 `dev` 变绿后[自动发布](13-release-and-compatibility.md#自动发布功能版) |
 | 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
