@@ -66,7 +66,7 @@ impl Ui {
         );
         let model = readonly_commands::selected_model_id(&self.session)
             .and_then(|id| self.session.model().map(|m| format!("{}/{id}", m.provider)))
-            .unwrap_or_else(|| "未选模型   /model 选择".into());
+            .unwrap_or_else(|| format!("{} · /model", self.locale.text("shell.no_model")));
         let home = kiana_core::home_dir();
         let display_path = |path: &Path| status_path(path, home.as_deref(), 56);
         let mut lines = vec![

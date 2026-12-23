@@ -10,32 +10,50 @@ const KEY_GAP: &str = "   ";
 const STATUS_GAP: &str = " · ";
 
 pub(crate) struct Shortcut<'a> {
-    key: &'a str,
+    key: Option<&'a str>,
     label: String,
 }
 
 impl<'a> Shortcut<'a> {
     pub(crate) fn new(key: &'a str, label: String) -> Self {
-        Self { key, label }
+        Self {
+            key: Some(key),
+            label,
+        }
     }
 
     pub(crate) fn from_row(row: &'a str) -> Vec<Self> {
         row.split("  ")
             .map(str::trim)
             .filter_map(|group| {
-                group
-                    .split_once(' ')
-                    .map(|(key, label)| Self::new(key, label.into()))
+                if group.is_empty() {
+                    return None;
+                }
+                if let Some((key, label)) = group.split_once(' ') {
+                    return Some(Self::new(key, label.into()));
+                }
+                if group.chars().all(|c| matches!(c, '↑' | '↓' | '←' | '→')) || group.is_ascii()
+                {
+                    return None;
+                }
+                Some(Self {
+                    key: None,
+                    label: group.into(),
+                })
             })
             .collect()
     }
 
     pub(crate) fn is_escape(&self) -> bool {
-        self.key == "Esc"
+        self.key == Some("Esc")
+    }
+
+    fn is_pointer(&self) -> bool {
+        matches!(self.key, Some("Ctrl+\\" | "Shift+Drag" | "Shift+拖动"))
     }
 
     fn width(&self) -> usize {
-        visible_width(self.key) + 1 + visible_width(&self.label)
+        self.key.map_or(0, |key| visible_width(key) + 1) + visible_width(&self.label)
     }
 }
 
@@ -101,6 +119,15 @@ pub(crate) fn draw<A: Clone + PartialEq>(
         hints.iter().take(count).map(Shortcut::width).sum::<usize>()
             + KEY_GAP.len() * hints.len().min(count).saturating_sub(1)
     };
+    let width_of_core_hints = || {
+        let mut width = 0;
+        let mut count = 0usize;
+        for hint in hints.iter().filter(|hint| !hint.is_pointer()).take(2) {
+            width += hint.width();
+            count += 1;
+        }
+        width + KEY_GAP.len() * count.saturating_sub(1)
+    };
     let width_of_status = |items: &[StatusItem]| {
         items
             .iter()
@@ -109,33 +136,43 @@ pub(crate) fn draw<A: Clone + PartialEq>(
             + visible_width(STATUS_GAP) * items.len().saturating_sub(1)
     };
     while !status.is_empty() && width_of_status(&status) + width_of_hints(reserved) + 2 > width {
-        let optional = status
+        if let Some(optional) = status
             .iter()
             .position(|item| matches!(item.action, "/context" | "effort"))
-            .or_else(|| status.iter().position(|item| item.action == "model"));
-        if let Some(optional) = optional {
+        {
             status.remove(optional);
-        } else if width_of_status(&status) + width_of_hints(2) + 2 <= width {
-            break;
-        } else {
-            status.remove(status.len() - 1);
+            continue;
         }
+        if width_of_status(&status) + width_of_core_hints() + 2 <= width {
+            break;
+        }
+        if let Some(model) = status.iter().position(|item| item.action == "model") {
+            status.remove(model);
+            continue;
+        }
+        status.remove(status.len() - 1);
     }
     let space =
         width.saturating_sub(width_of_status(&status) + if status.is_empty() { 0 } else { 2 });
     let mut x = 0;
-    let mut labels = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut clickable = 0usize;
     for hint in hints {
         let n = hint.width();
-        if labels.len() == 4 {
-            break;
+        if hint.key.is_some() && clickable == 4 {
+            continue;
         }
         if x + n > space {
             continue;
         }
-        let group = format!("{} {}", hint.key, hint.label);
-        hits.shortcuts(x, row, &group, bind_hint);
-        labels.push(theme.key(hint.key, &hint.label));
+        if let Some(key) = hint.key {
+            let group = format!("{key} {}", hint.label);
+            hits.shortcuts(x, row, &group, bind_hint);
+            labels.push(theme.key(key, &hint.label));
+            clickable += 1;
+        } else {
+            labels.push(theme.ink(Hint, &hint.label));
+        }
         x += n + KEY_GAP.len();
     }
     let left = labels.join(KEY_GAP);
@@ -253,5 +290,54 @@ mod tests {
         assert_eq!(at(start - 1), None);
         assert_eq!(at(start), Some("model"));
         assert_eq!(at(29), Some("model"));
+    }
+
+    #[test]
+    fn label_only_hints_are_visible_without_clicks_or_using_clickable_slots() {
+        let hints = Shortcut::from_row("↑↓ 浏览   本轮结束后可切换   Esc 返回");
+        assert_eq!(hints.len(), 3);
+        assert_eq!(hints[1].key, None);
+        assert_eq!(hints[1].label, "本轮结束后可切换");
+        assert!(Shortcut::from_row("Enter  Esc").is_empty());
+        assert!(Shortcut::from_row("↑↓  ←→  Tab  Enter").is_empty());
+        assert!(Shortcut::from_row("↑↓  Tab  Enter  Esc").is_empty());
+
+        let render = |width, hints: &[Shortcut<'_>], bind| {
+            let mut hits = Hits::new(width, 1);
+            let row = draw(
+                Theme::Plain,
+                (width, 0),
+                &mut hits,
+                hints,
+                Vec::new(),
+                bind,
+                |_| None,
+            );
+            (row, hits)
+        };
+        let at = |hits: &Hits<&'static str>, x| {
+            hits.target(Pointer {
+                x,
+                y: 0,
+                gesture: Gesture::Click,
+            })
+            .map(|(target, _)| *target)
+        };
+        let (row, hits) = render(80, &hints, |key| (key == "Esc").then_some("escape"));
+        assert!(row.contains("本轮结束后可切换"));
+        let label_start = visible_width("↑↓ 浏览   ");
+        let escape_start = visible_width("↑↓ 浏览   本轮结束后可切换   ");
+        assert_eq!(at(&hits, label_start), None);
+        assert_eq!(at(&hits, escape_start), Some("escape"));
+
+        let clickable = Shortcut::from_row("A 一   B 二   C 三   D 四   本轮结束后可切换   E 五");
+        let (row, hits) = render(200, &clickable, |_| Some("hit"));
+        assert!(row.starts_with("A 一   B 二   C 三   D 四   本轮结束后可切换"));
+        assert!(!row.contains("E 五"));
+        assert_eq!(
+            at(&hits, visible_width("A 一   B 二   C 三   D 四   ")),
+            None
+        );
+        assert_eq!(at(&hits, 0), Some("hit"));
     }
 }

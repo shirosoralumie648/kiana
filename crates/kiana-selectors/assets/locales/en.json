@@ -397,6 +397,7 @@
     "native.shell.peer_needs": "Other tab needs attention",
     "native.shell.peer_busy": "Other tab running",
     "native.needs": "Needs you {{count}}",
+    "native.ultra_on": "Ultra on",
     "native.mcp_failed": "MCP failures: {{count}}",
     "native.key.send": "Send",
     "native.key.commands": "Commands",

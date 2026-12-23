@@ -397,6 +397,7 @@
     "native.shell.peer_needs": "另一个标签待处理",
     "native.shell.peer_busy": "另一个标签运行中",
     "native.needs": "需要你 {{count}}",
+    "native.ultra_on": "Ultra 开",
     "native.mcp_failed": "MCP {{count}} 个失败",
     "native.key.send": "发送",
     "native.key.commands": "命令",

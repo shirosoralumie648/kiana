@@ -193,6 +193,13 @@ impl Ui {
 
     pub(super) fn footer_status(&self) -> Vec<StatusItem> {
         let mut status = footer::session_status(self.locale, &self.session);
+        if self.ultra_mode {
+            status.push(StatusItem::new(
+                self.locale.text("native.ultra_on"),
+                Peach,
+                "/ultra",
+            ));
+        }
         let pending = self.approvals.cards.len() + self.dialogs.len();
         if pending > 0 {
             status.push(StatusItem::new(

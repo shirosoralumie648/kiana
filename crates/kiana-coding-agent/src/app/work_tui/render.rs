@@ -101,7 +101,7 @@ impl Ui {
                 _ => "Enter 查看   S 简报   ↑↓ 选择   P 暂停或恢复   X 停止或删除   Esc 返回",
             },
             Page::People => {
-                "Enter 单聊   B 分工   A 委派   N 新建   T 带教   V 详情   E 配置   K 资料   X 删除"
+                "Enter 单聊   T 带教   B 分工   A 委派   N 新建   V 详情   E 配置   K 资料   X 删除"
             }
             Page::Projects if self.local.projects().is_some() => {
                 "Enter 详情   A 核对接单或问题   V 现场答复   Esc 返回"

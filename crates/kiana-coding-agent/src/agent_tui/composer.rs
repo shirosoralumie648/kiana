@@ -154,46 +154,59 @@ impl Ui {
     ) -> String {
         use crate::terminal_ui::footer::{self, Shortcut};
         let draft = !self.draft.text.is_empty();
-        let selectable = mouse && !draft;
-        let mut hints = vec![
-            Shortcut::new("Enter", self.locale.text("native.key.send")),
-            Shortcut::new(
-                if w < 48 { "/" } else { "Ctrl+P" },
-                self.locale.text("native.key.commands"),
-            ),
-        ];
+        let mut hints = vec![Shortcut::new("Enter", self.locale.text("native.key.send"))];
         let mouse_key = if self.locale == Locale::English {
             "Shift+Drag"
         } else {
             "Shift+拖动"
         };
-        let candidates = [
-            (!mouse, "Ctrl+\\", "native.key.mouse"),
-            (draft && self.local_project, "Ctrl+T", "native.key.files"),
-            (selectable, mouse_key, "native.key.select_text"),
-            (
-                w >= 48,
-                "Ctrl+O",
-                if self.feed.expanded {
-                    "native.key.collapse"
-                } else {
-                    "native.key.tools"
-                },
-            ),
-            (
-                draft && self.images.is_empty(),
-                "Ctrl+S",
-                "native.key.stash",
-            ),
-            (!draft && self.local_project, "Ctrl+T", "native.key.files"),
-            (!self.history.is_empty(), "Ctrl+R", "native.key.history"),
-            (true, "Ctrl+J", "native.key.newline"),
-        ];
+        if !mouse {
+            hints.push(Shortcut::new(
+                "Ctrl+\\",
+                self.locale.text("native.key.mouse"),
+            ));
+        } else if !draft {
+            hints.push(Shortcut::new(
+                mouse_key,
+                self.locale.text("native.key.select_text"),
+            ));
+        }
+        hints.push(Shortcut::new(
+            if w < 48 { "/" } else { "Ctrl+P" },
+            self.locale.text("native.key.commands"),
+        ));
+        let files = (self.local_project, "Ctrl+T", "native.key.files");
+        let tools = (
+            w >= 48,
+            "Ctrl+O",
+            if self.feed.expanded {
+                "native.key.collapse"
+            } else {
+                "native.key.tools"
+            },
+        );
+        let stash = (
+            draft && self.images.is_empty(),
+            "Ctrl+S",
+            "native.key.stash",
+        );
+        let history = (!self.history.is_empty(), "Ctrl+R", "native.key.history");
+        let candidates = if !draft {
+            [tools, history, files, stash]
+        } else if self.history.is_empty() {
+            [files, tools, stash, history]
+        } else {
+            [stash, history, files, tools]
+        };
         for (enabled, key, label) in candidates {
             if enabled {
                 hints.push(Shortcut::new(key, self.locale.text(label)));
             }
         }
+        hints.push(Shortcut::new(
+            "Ctrl+J",
+            self.locale.text("native.key.newline"),
+        ));
         footer::draw(
             self.theme,
             (w, y),
@@ -202,6 +215,9 @@ impl Ui {
             self.footer_status(),
             pointer::shortcut,
             |action| {
+                if action == "/ultra" {
+                    return None;
+                }
                 Some(Target::Command(match action {
                     "model" => "/model",
                     "effort" => "/effort",
