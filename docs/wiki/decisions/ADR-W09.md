@@ -4,11 +4,13 @@
 
 ## 状态
 
-历史设计记录，当前实施范围与未交付目标见正文。对应 Master PRD §8.3、§10.1、§12 `SEC-03` 与 §14.2。原 Master PRD v2.2 对应章节，仅供历史追溯
+现行实现（2026-12-23 源码核对）支持 Linux bubblewrap 托管代理。需要宿主提供代理配置和可用的隔离网络传输。
+Landlock、macOS Seatbelt 和 Windows relay 不支持托管代理，收到这项隔离要求会拒绝启动。下文保留历史架构约束及
+Master PRD 的 `SEC-03` 发布验收目标。
 
 ## 背景与约束
 
-需要让受控构建工具按需访问包仓，同时约束进程直连外网、DNS、宿主服务及云实例元数据。现有 `NetworkPolicy::ProxyOnly` 已有实际地址分类和 `connect_proxy_destination` 拨号守卫。`ensure_launch_policy` 会拒绝所有 `ProxyOnly` 启动，因为当前后端尚无受管代理传输。`kiana-core` 的 HTTP dispatcher 是应用进程的代理与企业 TLS 配置，子进程的网络隔离仍由沙箱后端执行。[地址政策](../../../crates/kiana-sandbox/src/network_policy.rs) · [沙箱启动守卫](../../../crates/kiana-sandbox/src/lib.rs) · [HTTP dispatcher](../../../crates/kiana-core/src/http_dispatcher.rs)
+需要让受控构建工具按需访问包仓，同时约束进程直连外网、DNS、宿主服务及云实例元数据。当前 `NetworkPolicy::ProxyOnly` 通过 `ensure_launch_policy` 检查隔离端点和宿主配置。Linux bubblewrap 使用独立网络命名空间及受管传输，宿主代理先校验目标再拨号。其他后端或传输无法建立时拒绝启动。`kiana-core` 的 HTTP dispatcher 是应用进程的代理与企业 TLS 配置，子进程的网络隔离仍由沙箱后端执行。[地址政策](../../../crates/kiana-sandbox/src/network_policy.rs) · [沙箱启动守卫](../../../crates/kiana-sandbox/src/lib.rs) · [HTTP dispatcher](../../../crates/kiana-core/src/http_dispatcher.rs)
 
 ## 架构决策
 
@@ -48,12 +50,13 @@
 
 ## 可执行验证门禁
 
-当前仓库回归入口覆盖受管拨号目标拒绝、关闭代理启动及 HTTP dispatcher 既有代理行为。现有回归不能代替 OS 实测。
+现有回归覆盖受管拨号拒绝、Linux bubblewrap 的代理隔离与生命周期，以及应用 HTTP dispatcher。真实 CLI 和 MCP 的发布验收仍需按下列条件运行。
 
 ```bash
 cargo test -p kiana-sandbox --test security_redteam managed_proxy_blocks_internal_and_metadata_addresses_before_dial -- --exact
 cargo test -p kiana-sandbox --test sandbox
+cargo test -p kiana-sandbox --test managed_proxy_launch
 cargo test -p kiana-core --test http_dispatcher
 ```
 
-发布 `SEC-03` 采用受控包仓、TLS 服务、企业上游、DNS 和主机网络日志的隔离夹具，在真实 CLI `bash` 与 stdio MCP 路径逐平台跑。须对每个宣布支持的后端收集进程和宿主的连接/解析记录，验证正常 crates.io/npm/PyPI 安装、TLS 源站校验和受信企业上游级联，同时覆盖禁用预设、未授权的重定向、私网解析、IPv4/IPv6、DNS 查询约束、代理失效的关闭网络行为和无凭据日志。实际设备须验证 `407`、失信私有 CA 与代理超时分类，以及无管理员批准时禁止走沙箱例外。保存命令、退出码、后端探针和经脱敏的网络轨迹。本切片验收为文档检查，这组产品门禁为 `UNVERIFIED`。
+发布 `SEC-03` 采用受控包仓、TLS 服务、企业上游、DNS 和主机网络日志的隔离夹具，在真实 CLI `bash` 与 stdio MCP 路径逐平台跑。须对每个宣布支持的后端收集进程和宿主的连接/解析记录，验证正常 crates.io/npm/PyPI 安装、TLS 源站校验和受信企业上游级联，同时覆盖禁用预设、未授权的重定向、私网解析、IPv4/IPv6、DNS 查询约束、代理失效的关闭网络行为和无凭据日志。实际设备须验证 `407`、失信私有 CA 与代理超时分类，以及无管理员批准时禁止走沙箱例外。保存命令、退出码、后端探针和经脱敏的网络轨迹。这一组完整的产品发布门禁目前为 `UNVERIFIED`。

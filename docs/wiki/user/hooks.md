@@ -158,7 +158,7 @@ Command handler：
 | `command` | string | 是 | — | 交给 `/bin/sh -c`（Windows 为 `cmd /C`）执行，cwd 固定为项目根 |
 | `timeout` | number | 否 | `30` | 秒，可为小数；必须 `> 0` 且 `<= 3600` |
 | `async` | bool | 否 | `false` | 为 `true` 时立即返回，结果只进审计，不参与本轮决策；仅 command 支持 |
-| `asyncRewake` | bool | 否 | `false` | 隐含 `async: true`。退出码 `2` 时唤醒会话。待唤醒提醒最多 100 项，按事件、`tool_use_id` 和 hook 身份去重 |
+| `asyncRewake` | bool | 否 | `false` | 隐含 `async: true`。支持延后通知的事件把退出码 `2` 判为阻断时安排唤醒。待唤醒提醒最多 100 项，按事件、`tool_use_id` 和 hook 身份去重 |
 
 要求在失败时阻断的命令同步执行。
 
@@ -174,14 +174,14 @@ HTTP handler：
 
 HTTP handler 同步执行，有 `if` 时先检查条件。`if`、`statusMessage` 必须是字符串，`once` 必须是布尔值。可省略这些字段，显式 `null` 会导致处理器被跳过。如果配置了 `async` 或 `asyncRewake`，即使值为 `false` 或 `null`，也会产生 `hook_config_unsupported_field`（`UNSUPPORTED_FIELD`）诊断并跳过该处理器。
 
-HTTP hook 的全局策略来自合并后的有效 settings（顶层键优先，其次 `security.*`）：
+HTTP hook 的全局策略来自合并后的有效 settings。
 
 | 键 | 类型 | 语义 |
 | --- | --- | --- |
 | `allowedHttpHookUrls` | string[] | URL 白名单；`*` 匹配任意字符、大小写不敏感、必须整串匹配。缺省不限制；`[]` 表示全部拒绝 |
 | `httpHookAllowedEnvVars` | string[] | 全局变量白名单；存在时与每个 hook 的 `allowedEnvVars` 取交集；缺省不额外限制 |
 
-可在 `security.allowedHttpHookUrls` 和 `security.httpHookAllowedEnvVars` 设置同名回退值。URL 白名单匹配失败时跳过请求，变量白名单仅控制请求头插值。
+也可设置 `security.allowedHttpHookUrls` 和 `security.httpHookAllowedEnvVars`。顶层和 `security` 同时提供对应列表时，按相同的列表项取交集。管理员列表继续约束有效值。URL 白名单匹配失败时跳过请求，变量白名单控制请求头插值。
 
 Prompt handler 用模型评估本次事件。 `prompt` 是必填指令，`$ARGUMENTS` 展开为输入 JSON。未写占位符时会把输入追加到指令末尾。 `model` 缺省选用当前会话模型，可指定其他可用模型。模型须返回含布尔值 `ok` 的 JSON，可用字符串 `reason` 解释拒绝。 `timeout` 默认 30 秒，`statusMessage` 可设置运行期间的提示。配置前请确认输入数据适合发送给该模型。 [模型执行契约](../../../crates/kiana-policy/src/hooks/prompt.rs)
 
@@ -394,8 +394,8 @@ hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler�
 
 ## 限制与排查
 
-- **Hook 配置刷新**：会话配置 watcher 接受并应用受支持的 settings 文件变化后，会重建 hook runner。Agent 可在空闲时用 `/reload` 完整重载会话资源。嵌入宿主可使用 SDK 的 `AgentSession::reload()`。
-- **async 仅 command**：`{"async": true}` 的 command hook 立即返回，结果只进审计，不参与本轮决策；没有全局并发上限；进程立刻退出时最后一条审计可能丢失。运行时返回 `{"async":true}` 再转后台的协议没有实现。
+- **Hook 配置刷新**：会话配置 watcher 接受并应用受支持的 settings 文件变化后，会重建 hook runner。Agent 空闲时执行 `/reload` 会在原会话中重载设置、项目指令、技能、MCP 等扩展资源，并更新命令列表。重载后输入 `/hooks` 核对生效的来源。嵌入宿主可调用 `AgentSession::reload()`。
+- **异步 command hook**：配置 `{"async": true}` 后，本轮不等待 hook 结果。每个 hook runner 最多同时执行 8 项并排队 32 项。队列满时，新任务不会运行，审计会记录警告。正常关闭时取消未完成的后台任务。需要延后唤醒时使用上文的 `asyncRewake`。要启用异步处理，请在配置中声明。
 - **HTTP 代理**：为保证 SSRF 校验可靠，HTTP hook 显式禁用环境代理，企业代理环境下不可用。
 - **Windows**：命令 shell 是 `cmd /C`，但超时杀进程组只在 Unix 实现；Windows 依赖 `kill_on_drop` 杀直接子进程，没有 job object。
 - **SessionEnd 是 best-effort**：只在正常 shutdown 路径触发（reason 为 `shutdown`）；进程被强杀时不保证执行。

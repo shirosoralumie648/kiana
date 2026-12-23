@@ -7,7 +7,7 @@
 | 模式 | 存储行为 |
 | --- | --- |
 | `file`（默认） | 使用 `<agentDir>/auth.json`，默认路径为 `~/.kiana/agent/auth.json` |
-| `keyring` | 使用系统钥匙串。macOS 使用 Keychain，Linux 使用 `secret-tool` 和 Secret Service |
+| `keyring` | 使用系统凭据存储。macOS 使用 Keychain，Linux 使用 `secret-tool` 和 Secret Service，Windows 使用 Credential Manager |
 | `auto` | 钥匙串可用时优先使用。后端不可用时降级至 `file` 并报告原因。成功写入并校验钥匙串后，会移除已迁移的明文文件 |
 | `ephemeral` | 凭据保存在当前进程的内存中，退出进程后丢弃 |
 
@@ -46,5 +46,11 @@ HTTP dispatcher 的 TLS 配置支持以下材料。完整设置键和环境变�
 - **工具权限**检查工具调用、路径和网络目标，决定放行、询问或拒绝。显式拒绝优先。工作区之外的访问仍需
   按权限策略批准。 [权限规则](permissions.md)
 - **操作系统沙箱**限制已获准执行的受管子进程。默认沙箱配置保护工作区内的敏感子路径，并限制可写根。
-  网络访问在支持隔离的后端上默认关闭。请求 `--no-sandbox` 会解除操作系统沙箱约束，工具权限仍按当前规则执行。
+  网络访问在标准工作区沙箱中默认关闭。
   [沙箱与执行隔离](sandbox.md)
+
+默认受保护的路径包括 `~/.ssh`、`~/.aws`、Kiana 凭据文件 `auth.json`、签名密钥目录、
+Docker 配置和已知容器套接字。在需要 OS 隔离的策略下，接入沙箱读取门禁的文件预览和子代理
+还会拦截 `.env`、`*.pem`、`*.key`，返回 `UNREADABLE_PATH`。普通 Agent 工具另有凭据路径检查。
+遇到拦截时，可以核对目标路径与会话沙箱报告。
+[受保护的读取路径](sandbox.md#受保护的读取路径)
