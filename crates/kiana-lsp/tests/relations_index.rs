@@ -750,7 +750,10 @@ fn incremental_index_invalidates_only_changed_or_deleted_files_and_enforces_sand
 
 #[tokio::test]
 async fn enrich_with_lsp_merges_deduplicates_and_degrades_gracefully() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("kiana 关系 ")
+        .tempdir()
+        .unwrap();
     let root = dir.path().canonicalize().unwrap();
     fs::create_dir_all(root.join("src")).unwrap();
     let lib_file = root.join("src/lib.rs");
@@ -761,7 +764,7 @@ async fn enrich_with_lsp_merges_deduplicates_and_degrades_gracefully() {
     index.refresh_file_from_disk(&root, "src/lib.rs").unwrap();
     let mut projection = index.projection();
 
-    let lib_uri = format!("file://{}", lib_file.display());
+    let lib_uri = url::Url::from_file_path(&lib_file).unwrap().to_string();
     let outside_uri = "file:///etc/passwd".to_owned();
 
     let entry_item = CallHierarchyItem {

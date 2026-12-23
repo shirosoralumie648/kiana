@@ -3,10 +3,11 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from git_compat_evidence import git, summarize
+from git_compat_evidence import _run_bounded, git, summarize
 
 
 def fixture(root):
@@ -53,7 +54,7 @@ def evaluate(root, evidence):
             "assert f({'replacement':42})==42;"
             "assert f({'legacy':7})==7"
         )
-        run = subprocess.run(["python3", "-I", "-B", "-c", check, str(candidate)],
+        run = subprocess.run([sys.executable, "-I", "-B", "-c", check, str(candidate)],
                              capture_output=True, check=False)
     return {"missed_compat": int(not known), "passed": run.returncode == 0,
             "context_bytes": len(original.encode()) + len(json.dumps(evidence).encode())}
@@ -101,3 +102,55 @@ class GitEvidence(unittest.TestCase):
             self.assertFalse(r["history_complete"])
             self.assertNotIn("reverts", json.dumps(r["records"]))
             self.assertTrue(r["current_requirement"].startswith("unknown"))
+
+    def test_space_containing_worktree_round_trip(self):
+        with tempfile.TemporaryDirectory(prefix="kiana evidence ") as folder:
+            root = Path(folder).resolve()
+            self.assertIn(" ", str(root))
+            removed, restored = fixture(root)
+            evidence = summarize(root, "reader.py", "legacy")
+            records = evidence["records"]
+            self.assertEqual(len(records), 3)
+            self.assertEqual((records[0]["commit"], records[0]["reverts"]), (restored, removed))
+            baseline, enriched = evaluate(root, []), evaluate(root, records)
+            self.assertFalse(baseline["passed"])
+            self.assertTrue(enriched["passed"])
+
+
+class BoundedRead(unittest.TestCase):
+    @staticmethod
+    def emit(count):
+        return [sys.executable, "-c", f"import sys; sys.stdout.write('x' * {count})"]
+
+    def test_exact_byte_budget_is_returned(self):
+        data = _run_bounded(self.emit(4096), None, limit=4096)
+        self.assertEqual(data, b"x" * 4096)
+
+    def test_one_byte_over_budget_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "byte budget"):
+            _run_bounded(self.emit(4097), None, limit=4096)
+
+    def test_timeout_terminates_and_reaps_process(self):
+        original = subprocess.Popen
+        created = []
+
+        def recording(*args, **kwargs):
+            proc = original(*args, **kwargs)
+            created.append(proc)
+            return proc
+
+        subprocess.Popen = recording
+        try:
+            with self.assertRaisesRegex(TimeoutError, "time budget"):
+                _run_bounded([sys.executable, "-c", "import time; time.sleep(3)"],
+                             None, timeout=0.2)
+        finally:
+            subprocess.Popen = original
+        self.assertEqual(len(created), 1)
+        self.assertIsNotNone(created[0].poll())
+
+    def test_abnormal_exit_is_reported_without_partial_output(self):
+        command = [sys.executable, "-c",
+                   "import sys; sys.stdout.write('partial'); sys.exit(3)"]
+        with self.assertRaisesRegex(ValueError, "could not be verified"):
+            _run_bounded(command, None)
