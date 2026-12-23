@@ -8,17 +8,22 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common::*;
 use kiana_agent_core::types::{
     AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, BoxFuture,
 };
 use kiana_ai::providers::faux::{
-    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
+    FauxAssistantMessageOptions, FauxResponseInput, FauxResponseStep, faux_assistant_message,
+    faux_tool_call,
 };
-use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
+use kiana_ai::types::{
+    JsonObject, JsonValue, Message, StopReason, TextContent, TextKind, UserContent,
+    UserContentBlock,
+};
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::subagent::{
@@ -2032,6 +2037,584 @@ async fn resume_work_rejects_profile_drift_before_touching_the_ledger() {
             "drift rejection must not close the original record: {:?}",
             record.state
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+const TASK_MARKER_ALPHA: &str = "TASK_MARKER_ALPHA";
+const CONTINUE_MARKER_OMEGA: &str = "CONTINUE_MARKER_OMEGA";
+const DRAFT_ONLY_MARKER_BETA: &str = "DRAFT_ONLY_MARKER_BETA";
+const FRESH_ORIGINAL_LABEL: &str = "## Original task";
+const FRESH_CONTINUATION_LABEL: &str = "## Continuation request";
+
+fn user_texts(input: &FauxResponseInput) -> Vec<String> {
+    input
+        .context
+        .as_context()
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some(match &user.content {
+                UserContent::Text(text) => text.clone(),
+                UserContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        UserContentBlock::Text(text) => Some(text.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn capture_request_texts(captured: Arc<Mutex<Vec<Vec<String>>>>) -> FauxResponseStep {
+    FauxResponseStep::message_factory(move |input| {
+        let captured = Arc::clone(&captured);
+        let texts = user_texts(&input);
+        async move {
+            captured.lock().expect("captured").push(texts);
+            faux_assistant_message("captured", FauxAssistantMessageOptions::default())
+        }
+    })
+}
+
+fn fresh_resume_prompt(original_task: &str, continuation: &str) -> String {
+    format!("{FRESH_ORIGINAL_LABEL}\n{original_task}\n\n{FRESH_CONTINUATION_LABEL}\n{continuation}")
+}
+
+async fn begin_interrupted_missing_work(
+    store: &DurableWorkStore,
+    parent_session_id: &str,
+    root: &Path,
+    work_id: i64,
+    run_id: &str,
+    prompt: &str,
+) -> std::path::PathBuf {
+    let missing = root
+        .join("subagent-sessions")
+        .join(format!("missing-{work_id}.jsonl"));
+    let missing_text = missing.to_string_lossy().into_owned();
+    assert!(!missing.exists());
+    let request = build_work_request(
+        &general_purpose(),
+        &SubagentRuntimeOptions::default(),
+        prompt,
+        root,
+        &WorkOptions {
+            work_id: Some(WorkId(work_id)),
+            run_id: Some(RunId::new(run_id)),
+            recovery: WorkRecovery::Resume,
+            ..Default::default()
+        },
+    );
+    store
+        .begin(WorkRecord::new(
+            request.clone(),
+            parent_session_id.to_string(),
+            None,
+            None,
+            100,
+        ))
+        .await
+        .expect("begin");
+    store
+        .attach_session(
+            parent_session_id,
+            WorkId(work_id),
+            &RunId::new(run_id),
+            &missing_text,
+        )
+        .await
+        .expect("attach");
+    store
+        .finish(
+            parent_session_id,
+            &WorkResult::interrupted(&request, "work interrupted", Some(missing_text), 100, 200),
+        )
+        .await
+        .expect("finish");
+    missing
+}
+
+#[tokio::test]
+async fn resume_work_resume_with_transcript_does_not_reinject_original_task() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let state_dir = state.path().join("continuity");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state_dir)),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+        let original_prompt = format!("original task {TASK_MARKER_ALPHA}");
+        let continuation = format!("continue {CONTINUE_MARKER_OMEGA}");
+
+        harness.set_responses(vec![text_message("first")]);
+        let first = harness
+            .session
+            .spawn_subagent_with_work(
+                general_purpose(),
+                SubagentRuntimeOptions {
+                    session_dir: Some(state.path().join("subagent-sessions")),
+                    ..Default::default()
+                },
+                original_prompt.clone(),
+                None,
+                WorkOptions {
+                    work_id: Some(WorkId(101)),
+                    run_id: Some(RunId::new("run-101")),
+                    recovery: WorkRecovery::Resume,
+                    store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first run");
+        let session_file = first
+            .outcome
+            .session_file
+            .clone()
+            .expect("persistent child session");
+        assert!(Path::new(&session_file).is_file());
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![capture_request_texts(Arc::clone(&captured))]);
+        let resumed = harness
+            .session
+            .resume_work(WorkId(101), continuation.clone(), None)
+            .await
+            .expect("resume");
+        assert_eq!(resumed.result.terminal.status(), "success");
+
+        let requests = captured.lock().expect("captured");
+        assert_eq!(requests.len(), 1, "expected one model request");
+        let joined = requests[0].join("\n");
+        assert!(joined.contains(TASK_MARKER_ALPHA), "{joined}");
+        assert!(joined.contains(CONTINUE_MARKER_OMEGA), "{joined}");
+        assert_eq!(joined.matches(TASK_MARKER_ALPHA).count(), 1, "{joined}");
+        assert!(!joined.contains(FRESH_ORIGINAL_LABEL), "{joined}");
+        assert!(!joined.contains(FRESH_CONTINUATION_LABEL), "{joined}");
+        drop(requests);
+
+        assert_eq!(resumed.request.prompt, continuation);
+        let loaded = store
+            .load(&parent_session_id, WorkId(101))
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(loaded.request.prompt, continuation);
+        let runs = store
+            .list_work_runs(&parent_session_id, WorkId(101))
+            .await
+            .expect("runs");
+        assert_eq!(runs.len(), 2);
+        let original_run = runs
+            .iter()
+            .find(|run| run.run_id == RunId::new("run-101"))
+            .expect("original run");
+        assert_eq!(original_run.request.prompt, original_prompt);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_work_fresh_session_includes_original_task_and_continuation() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let state_dir = state.path().join("continuity");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state_dir)),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+        let original_prompt = format!("original task {TASK_MARKER_ALPHA}");
+        let continuation = format!("continue {CONTINUE_MARKER_OMEGA}");
+        let missing = begin_interrupted_missing_work(
+            &store,
+            &parent_session_id,
+            state.path(),
+            102,
+            "run-102",
+            &original_prompt,
+        )
+        .await;
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![capture_request_texts(Arc::clone(&captured))]);
+        let resumed = harness
+            .session
+            .resume_work(WorkId(102), continuation.clone(), None)
+            .await
+            .expect("resume");
+        assert_eq!(resumed.result.terminal.status(), "success");
+
+        let requests = captured.lock().expect("captured");
+        assert_eq!(requests.len(), 1, "expected one model request");
+        assert_eq!(
+            requests[0].len(),
+            1,
+            "expected one user message: {:?}",
+            requests[0]
+        );
+        let expected = fresh_resume_prompt(&original_prompt, &continuation);
+        assert_eq!(requests[0][0], expected);
+        assert!(requests[0][0].contains(FRESH_ORIGINAL_LABEL));
+        assert!(requests[0][0].contains(FRESH_CONTINUATION_LABEL));
+        drop(requests);
+
+        assert_eq!(resumed.request.prompt, continuation);
+        let loaded = store
+            .load(&parent_session_id, WorkId(102))
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(loaded.request.prompt, continuation);
+        let runs = store
+            .list_work_runs(&parent_session_id, WorkId(102))
+            .await
+            .expect("runs");
+        assert_eq!(runs.len(), 2);
+        let original_run = runs
+            .iter()
+            .find(|run| run.run_id == RunId::new("run-102"))
+            .expect("original run");
+        assert_eq!(original_run.request.prompt, original_prompt);
+        assert!(!missing.exists());
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_work_resume_ignores_parent_draft_message() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let state_dir = state.path().join("continuity");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state_dir)),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+        let original_prompt = format!("original task {TASK_MARKER_ALPHA}");
+        let continuation = format!("continue {CONTINUE_MARKER_OMEGA}");
+
+        harness.set_responses(vec![text_message("first")]);
+        let first = harness
+            .session
+            .spawn_subagent_with_work(
+                general_purpose(),
+                SubagentRuntimeOptions {
+                    session_dir: Some(state.path().join("subagent-sessions")),
+                    ..Default::default()
+                },
+                original_prompt.clone(),
+                None,
+                WorkOptions {
+                    work_id: Some(WorkId(103)),
+                    run_id: Some(RunId::new("run-103")),
+                    recovery: WorkRecovery::Resume,
+                    store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first run");
+        let session_file = first
+            .outcome
+            .session_file
+            .clone()
+            .expect("persistent child session");
+        assert!(Path::new(&session_file).is_file());
+        let _ = harness
+            .append_session_message(user_msg(&format!("parent note {DRAFT_ONLY_MARKER_BETA}")));
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![capture_request_texts(Arc::clone(&captured))]);
+        let resumed = harness
+            .session
+            .resume_work(WorkId(103), continuation.clone(), None)
+            .await
+            .expect("resume");
+        assert_eq!(resumed.result.terminal.status(), "success");
+
+        let requests = captured.lock().expect("captured");
+        assert_eq!(requests.len(), 1, "expected one model request");
+        let joined = requests[0].join("\n");
+        assert!(joined.contains(TASK_MARKER_ALPHA), "{joined}");
+        assert!(joined.contains(CONTINUE_MARKER_OMEGA), "{joined}");
+        assert!(!joined.contains(DRAFT_ONLY_MARKER_BETA), "{joined}");
+        assert_eq!(joined.matches(TASK_MARKER_ALPHA).count(), 1, "{joined}");
+        assert!(!joined.contains(FRESH_ORIGINAL_LABEL), "{joined}");
+        assert!(!joined.contains(FRESH_CONTINUATION_LABEL), "{joined}");
+        drop(requests);
+
+        assert_eq!(resumed.request.prompt, continuation);
+        let loaded = store
+            .load(&parent_session_id, WorkId(103))
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(loaded.request.prompt, continuation);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_work_fresh_session_ignores_parent_draft_message() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let state_dir = state.path().join("continuity");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state_dir)),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+        let original_prompt = format!("original task {TASK_MARKER_ALPHA}");
+        let continuation = format!("continue {CONTINUE_MARKER_OMEGA}");
+        let _missing = begin_interrupted_missing_work(
+            &store,
+            &parent_session_id,
+            state.path(),
+            104,
+            "run-104",
+            &original_prompt,
+        )
+        .await;
+        let _ = harness
+            .append_session_message(user_msg(&format!("parent note {DRAFT_ONLY_MARKER_BETA}")));
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![capture_request_texts(Arc::clone(&captured))]);
+        let resumed = harness
+            .session
+            .resume_work(WorkId(104), continuation.clone(), None)
+            .await
+            .expect("resume");
+        assert_eq!(resumed.result.terminal.status(), "success");
+
+        let requests = captured.lock().expect("captured");
+        assert_eq!(requests.len(), 1, "expected one model request");
+        assert_eq!(
+            requests[0].len(),
+            1,
+            "expected one user message: {:?}",
+            requests[0]
+        );
+        let expected = fresh_resume_prompt(&original_prompt, &continuation);
+        assert_eq!(requests[0][0], expected);
+        assert!(!requests[0][0].contains(DRAFT_ONLY_MARKER_BETA));
+        assert!(requests[0][0].contains(FRESH_ORIGINAL_LABEL));
+        assert!(requests[0][0].contains(FRESH_CONTINUATION_LABEL));
+        drop(requests);
+
+        assert_eq!(resumed.request.prompt, continuation);
+        let loaded = store
+            .load(&parent_session_id, WorkId(104))
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(loaded.request.prompt, continuation);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_work_fresh_session_keeps_host_restatement_in_continuation() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let state_dir = state.path().join("continuity");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state_dir)),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+        let original_prompt = format!("original task {TASK_MARKER_ALPHA}");
+        let continuation = format!(
+            "continue {CONTINUE_MARKER_OMEGA}; restate the original {TASK_MARKER_ALPHA} and the parent note {DRAFT_ONLY_MARKER_BETA}"
+        );
+        let _missing = begin_interrupted_missing_work(
+            &store,
+            &parent_session_id,
+            state.path(),
+            105,
+            "run-105",
+            &original_prompt,
+        )
+        .await;
+        let _ = harness.append_session_message(user_msg(&format!(
+            "parent note {DRAFT_ONLY_MARKER_BETA}"
+        )));
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![capture_request_texts(Arc::clone(&captured))]);
+        let resumed = harness
+            .session
+            .resume_work(WorkId(105), continuation.clone(), None)
+            .await
+            .expect("resume");
+        assert_eq!(resumed.result.terminal.status(), "success");
+
+        let requests = captured.lock().expect("captured");
+        assert_eq!(requests.len(), 1, "expected one model request");
+        assert_eq!(requests[0].len(), 1, "expected one user message: {:?}", requests[0]);
+        let expected = fresh_resume_prompt(&original_prompt, &continuation);
+        assert_eq!(requests[0][0], expected);
+        assert!(requests[0][0].contains(FRESH_ORIGINAL_LABEL));
+        assert!(requests[0][0].contains(FRESH_CONTINUATION_LABEL));
+        assert_eq!(requests[0][0].matches(TASK_MARKER_ALPHA).count(), 2);
+        assert_eq!(requests[0][0].matches(DRAFT_ONLY_MARKER_BETA).count(), 1);
+        assert_eq!(requests[0][0].matches(CONTINUE_MARKER_OMEGA).count(), 1);
+        drop(requests);
+
+        assert_eq!(resumed.request.prompt, continuation);
+        let loaded = store
+            .load(&parent_session_id, WorkId(105))
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(loaded.request.prompt, continuation);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_work_rejects_missing_transcript_for_non_interrupted_terminal() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let state_dir = state.path().join("continuity");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state_dir)),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+        let missing = state
+            .path()
+            .join("subagent-sessions")
+            .join("missing-106.jsonl");
+        let missing_text = missing.to_string_lossy().into_owned();
+        assert!(!missing.exists());
+        let request = build_work_request(
+            &general_purpose(),
+            &SubagentRuntimeOptions::default(),
+            "failed work",
+            state.path(),
+            &WorkOptions {
+                work_id: Some(WorkId(106)),
+                run_id: Some(RunId::new("run-106")),
+                recovery: WorkRecovery::Resume,
+                ..Default::default()
+            },
+        );
+        store
+            .begin(WorkRecord::new(
+                request.clone(),
+                parent_session_id.clone(),
+                None,
+                None,
+                100,
+            ))
+            .await
+            .expect("begin");
+        store
+            .attach_session(
+                &parent_session_id,
+                WorkId(106),
+                &RunId::new("run-106"),
+                &missing_text,
+            )
+            .await
+            .expect("attach");
+        let mut result = WorkResult::failure(&request, "failed without transcript", 100, 200);
+        result.session_file = Some(missing_text.clone());
+        store
+            .finish(&parent_session_id, &result)
+            .await
+            .expect("finish");
+
+        let error = harness
+            .session
+            .resume_work_with_options(
+                WorkId(106),
+                "   ",
+                None,
+                WorkOptions {
+                    store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("blank continuation must be rejected");
+        assert!(
+            error.to_string().contains("prompt cannot be empty"),
+            "unexpected error: {error}"
+        );
+
+        let error = harness
+            .session
+            .resume_work_with_options(
+                WorkId(106),
+                "continue please",
+                None,
+                WorkOptions {
+                    store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("non-interrupted terminal without transcript must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("work 106 cannot continue without its transcript"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains(&missing_text),
+            "unexpected error: {message}"
+        );
+        assert!(!missing.exists());
+        let runs = store
+            .list_work_runs(&parent_session_id, WorkId(106))
+            .await
+            .expect("runs");
+        assert_eq!(runs.len(), 1);
+        let record = store
+            .load(&parent_session_id, WorkId(106))
+            .await
+            .expect("load")
+            .expect("record");
+        assert!(matches!(
+            &record.terminal_result().expect("terminal").terminal,
+            WorkTerminal::Failed {
+                stop_reason: None,
+                ..
+            }
+        ));
+
         harness.cleanup();
     })
     .await;

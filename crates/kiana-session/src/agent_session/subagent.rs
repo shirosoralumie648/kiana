@@ -800,7 +800,7 @@ impl AgentSession {
         request.run_id = new_run_id();
         let mut record = WorkRecord::new(
             request.clone(),
-            parent_session_id,
+            parent_session_id.clone(),
             original.parent_turn_id.clone(),
             Some(std::process::id()),
             now,
@@ -821,7 +821,7 @@ impl AgentSession {
             token_budget: request.token_budget,
             isolation: request.isolation,
             isolation_options: crate::subagent::IsolationOptions {
-                state_dir: original.isolation_state_dir,
+                state_dir: original.isolation_state_dir.clone(),
                 ..Default::default()
             },
             acceptance_criteria: request.acceptance_criteria.clone(),
@@ -858,7 +858,9 @@ impl AgentSession {
                 runtime_options,
             }
         };
-        let prompt = request.prompt.clone();
+        let prompt = self
+            .resume_launch_prompt(&launch, &parent_session_id, &original, &request.prompt)
+            .await;
         // 保留宿主传入的事件接收器：恢复出来的新 WorkId 也要发 WorkEvent。
         let mut lifecycle_options = work_options;
         lifecycle_options.work_id = Some(request.work_id);
