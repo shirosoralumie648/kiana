@@ -228,6 +228,17 @@ function render(id, data, create) {
   rendered.set(id, key);
   $(id).replaceChildren(...data.map(create));
 }
+// A message the Host did not run comes back to the input box once, in front of
+// anything typed since.
+const returned = new Map();
+function putBack(s) {
+  const key = draftKey(s);
+  if (!s.unsent || returned.get(key) === s.unsent.id) return;
+  returned.set(key, s.unsent.id);
+  const typed = $('prompt').value;
+  if (typed.trim() === s.unsent.text.trim()) return;
+  $('prompt').value = typed.trim() ? s.unsent.text + '\n\n' + typed : s.unsent.text;
+}
 function update(s) {
   if (draftKey(s) !== draftKey(current)) {
     drafts.set(draftKey(current), $('prompt').value);
@@ -298,6 +309,7 @@ function update(s) {
     (s.settings || []).map((f) => ({ ...f, version: s.version, busy: s.busy })),
     field,
   );
+  putBack(s);
   updateSend();
   if (atBottom)
     requestAnimationFrame(() => {

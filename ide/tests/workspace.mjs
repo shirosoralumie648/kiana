@@ -262,9 +262,25 @@ try {
   page ??= app?.windows()[0];
   await bounded(shot('failure'), 9000, 'No screenshot').catch(() => {});
   if (chat)
-    await bounded(chat.locator('#connection,#catalogStatus,#error').allInnerTexts(), 3000, 'No UI state')
-      .then((texts) => console.log('UI state', texts.map(errorText)))
+    await bounded(
+      chat.locator('body').evaluate((body) =>
+        Object.fromEntries(
+          ['connection', 'catalogStatus', 'error', 'pending', 'messages', 'approvals', 'prompt'].map(
+            (id) => {
+              const node = body.querySelector('#' + id);
+              return [id, node.value ?? node.innerText];
+            },
+          ),
+        ),
+      ),
+      3000,
+      'No UI state',
+    )
+      .then((state) => {
+        for (const [id, text] of Object.entries(state)) console.log('UI', id + ':', errorText(text));
+      })
       .catch(() => {});
+  console.log('Model requests', f.calls.length);
   throw error;
 } finally {
   if (app) {
