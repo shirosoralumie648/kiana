@@ -274,7 +274,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 | `context` | number | 每个匹配前后显示的行数；默认 0 |
 | `limit` | number | 最多返回的匹配数；默认 100 |
 
-- 遵守 `.gitignore`。
+- 遵守 `.gitignore`（Git 仓库外同样生效）。
 - 输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断，并提示用 `read` 查看完整行。
 - 默认实现调用 `rg`（ripgrep）。本地找不到时会尝试下载；仍不可用则报 `ripgrep (rg) is not available and could not be downloaded`。
 

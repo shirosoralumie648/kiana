@@ -1657,7 +1657,7 @@ fn resolve_scoped_path(workdir: &Path, path: &str) -> Option<PathBuf> {
                     return None;
                 }
             }
-            Component::Prefix(_) => return None,
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
         }
     }
     let workdir_normalized = workdir
@@ -1853,28 +1853,4 @@ fn bound_detail(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn report_records_the_resolved_workdir() {
-        let temp = tempfile::tempdir().expect("temp");
-        let context = AcceptanceContext::new(temp.path(), &[]);
-        let report = evaluate_acceptance(&["file:missing.txt exists".to_string()], &context);
-        assert_eq!(
-            report.workdir,
-            temp.path()
-                .canonicalize()
-                .expect("canonical")
-                .to_string_lossy()
-        );
-    }
-
-    #[test]
-    fn legacy_report_without_workdir_decodes() {
-        let legacy = serde_json::json!({"leaves": [], "status": "unverified", "unchecked": []});
-        let report: AcceptanceReport =
-            serde_json::from_value(legacy).expect("legacy report must decode");
-        assert!(report.workdir.is_empty());
-    }
-}
+mod tests;

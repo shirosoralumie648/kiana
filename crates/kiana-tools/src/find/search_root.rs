@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) async fn inside_git_repo(search_path: &Path) -> bool {
+pub(crate) async fn inside_git_repo(search_path: &Path) -> bool {
     let mut current = search_path;
     loop {
         let marker = current.join(".git");

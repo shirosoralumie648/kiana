@@ -2049,6 +2049,10 @@ fn work_d1_e2e_response(body: &serde_json::Value, seq: usize) -> Option<String> 
                 && !content.starts_with("Background task "))
             .then_some((index, content))
         })?;
+    // Fresh 续跑会把账本里的原任务放在前面；脚本只按本次续跑说明匹配。
+    let prompt = prompt
+        .rsplit_once("## Continuation request\n")
+        .map_or(prompt, |(_, continuation)| continuation);
     if prompt.contains("WORK-D1-E2E-COMPACT-A")
         && messages.iter().any(|message| {
             message["role"] == "system"

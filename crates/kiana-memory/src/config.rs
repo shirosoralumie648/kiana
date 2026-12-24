@@ -20,8 +20,8 @@
 //!   .memory.lock           写锁（temp+rename 期间互斥）
 //! ```
 //!
-//! 所有默认值都以「有界」为目标：召回最多 5 条、索引最多 200 行、扫描最多 200 个文件、
-//! 每个文件最多读 30 行。可信工作区默认使用 [`MemoryPreset::Balanced`]。
+//! 所有默认值都以「有界」为目标：召回最多 5 条、索引最多 200 行、扫描最多 200 个可用条目
+//! （读取预算最多 400 个文件）、每个文件最多读 30 行。可信工作区默认使用 [`MemoryPreset::Balanced`]。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,7 +36,7 @@ pub const DEFAULT_MAX_INDEX_LINES: usize = 200;
 pub const DEFAULT_MAX_INDEX_BYTES: usize = 25_000;
 /// 索引单行字符上限（含 `- [name](path) — ` 前缀）。
 pub const DEFAULT_MAX_INDEX_ENTRY_CHARS: usize = 200;
-/// 召回扫描的文件数量上限。
+/// 召回扫描的可用候选数量上限；实际读取文件预算为其两倍。
 pub const DEFAULT_SCAN_MAX_FILES: usize = 200;
 /// 每个文件只读前 30 行来解析 frontmatter。
 pub const DEFAULT_SCAN_MAX_LINES: usize = 30;
@@ -92,7 +92,7 @@ pub struct MemoryLimits {
     pub max_index_bytes: usize,
     /// 索引单条渲染后的字符上限。
     pub max_index_entry_chars: usize,
-    /// 召回扫描最多文件数。
+    /// 召回扫描的可用候选上限；实际读取文件预算为其两倍。
     pub scan_max_files: usize,
     /// 每个文件只读前 N 行解析 frontmatter。
     pub scan_max_lines: usize,

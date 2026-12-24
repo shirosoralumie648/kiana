@@ -128,7 +128,10 @@ fn script_paths_cannot_escape_managed_directory() {
     assert!(resolved.starts_with(fs::canonicalize(&dir).expect("canonical")));
     assert_eq!(
         resolve_script_path(&dir, "nested/missing.sh").expect("lexical"),
-        dir.join("nested/missing.sh")
+        fs::canonicalize(&dir)
+            .expect("canonical script directory")
+            .join("nested")
+            .join("missing.sh")
     );
     assert!(resolve_script_path(&dir, "../escape.sh").is_err());
     assert!(resolve_script_path(&dir, "/etc/passwd").is_err());

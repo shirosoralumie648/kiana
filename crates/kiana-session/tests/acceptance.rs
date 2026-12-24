@@ -1048,3 +1048,84 @@ fn command_matching_parses_the_criterion_instead_of_trusting_text_equality() {
     );
     assert_eq!(report.status, AcceptanceStatus::Unverified, "{report:?}");
 }
+
+#[test]
+fn manifest_four_rounds_keep_human_criteria_unverified() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workdir = temp.path().join("中文 workdir");
+    fs::create_dir_all(&workdir).expect("workdir");
+    let manifest = workdir.join("manifest.json");
+    let file_criteria = vec![
+        "file:manifest.json exists".to_string(),
+        "file:manifest.json json-valid".to_string(),
+        "file:manifest.json json-exact:{\"ready\":true}".to_string(),
+    ];
+    let human_criterion = "a human must review manifest.json".to_string();
+    let evaluate = |criteria: &[String]| evaluate_acceptance(criteria, &context(&workdir, &[]));
+    let mut combined = file_criteria.clone();
+    combined.push(human_criterion.clone());
+
+    // 第一轮：文件不存在，三项确定性检查都可判定为不成立。
+    let report = evaluate(&file_criteria);
+    assert_eq!(report.status, AcceptanceStatus::Failed, "{report:?}");
+    for leaf in &report.leaves {
+        assert!(leaf.checked, "{leaf:?}");
+        assert!(!leaf.holds, "{leaf:?}");
+        assert!(leaf.detail.contains("file does not exist"), "{leaf:?}");
+    }
+    let human = evaluate(std::slice::from_ref(&human_criterion));
+    assert_eq!(human.status, AcceptanceStatus::Unverified, "{human:?}");
+    assert!(!human.leaves[0].checked);
+    assert!(!human.leaves[0].holds);
+    assert_eq!(evaluate(&combined).status, AcceptanceStatus::Failed);
+
+    // 第二轮：非 JSON 内容，exists 成立，另外两项失败。
+    fs::write(&manifest, "pending").expect("write");
+    let report = evaluate(&file_criteria);
+    assert_eq!(report.status, AcceptanceStatus::Failed, "{report:?}");
+    assert!(
+        report.leaves[0].checked && report.leaves[0].holds,
+        "{report:?}"
+    );
+    for leaf in &report.leaves[1..] {
+        assert!(leaf.checked && !leaf.holds, "{leaf:?}");
+    }
+    assert_eq!(evaluate(&combined).status, AcceptanceStatus::Failed);
+
+    // 第三轮：合法 JSON 但内容不匹配，只有精确内容检查失败。
+    fs::write(&manifest, r#"{"ready":false}"#).expect("write");
+    let report = evaluate(&file_criteria);
+    assert_eq!(report.status, AcceptanceStatus::Failed, "{report:?}");
+    assert!(
+        report.leaves[0].checked && report.leaves[0].holds,
+        "{report:?}"
+    );
+    assert!(
+        report.leaves[1].checked && report.leaves[1].holds,
+        "{report:?}"
+    );
+    assert!(
+        report.leaves[2].checked && !report.leaves[2].holds,
+        "{report:?}"
+    );
+    assert_eq!(evaluate(&combined).status, AcceptanceStatus::Failed);
+
+    // 第四轮：三项全部成立；人工项仍不可判定，合并报告保持未验证。
+    fs::write(&manifest, r#"{"ready":true}"#).expect("write");
+    let report = evaluate(&file_criteria);
+    assert_eq!(report.status, AcceptanceStatus::Passed, "{report:?}");
+    for leaf in &report.leaves {
+        assert!(leaf.checked && leaf.holds, "{leaf:?}");
+    }
+    let human = evaluate(std::slice::from_ref(&human_criterion));
+    assert_eq!(human.status, AcceptanceStatus::Unverified, "{human:?}");
+    assert!(!human.leaves[0].checked);
+    let combined_report = evaluate(&combined);
+    assert_eq!(
+        combined_report.status,
+        AcceptanceStatus::Unverified,
+        "{combined_report:?}"
+    );
+    assert_eq!(combined_report.leaves.len(), 4);
+    assert_eq!(combined_report.leaves[3].criterion, human_criterion);
+}

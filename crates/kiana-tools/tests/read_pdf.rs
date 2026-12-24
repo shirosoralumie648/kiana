@@ -5,7 +5,6 @@ use std::fs;
 use std::path::Path;
 
 use file_tools_test_support::{TestContext, execute, text_output};
-#[cfg(unix)]
 use kiana_ai::types::UserContentBlock;
 use kiana_tools::pdf::read_pdf_pages as render_pdf;
 use kiana_tools::pdf::{PageRange, PdfReadSettings, parse_pdf_page_range};
@@ -163,7 +162,49 @@ async fn read_pdf_pages() {
 
 #[tokio::test]
 async fn read_pdf_guards() {
+    use std::process::Command;
+
+    const CHILD: &str = "KIANA_TEST_READ_PDF_GUARDS_CHILD";
     let temp = tempdir().unwrap();
+    if std::env::var_os(CHILD).is_none() {
+        let pdf = temp.path().join("single.PDF");
+        write_pdf(&pdf, 1);
+        let settings = PdfReadSettings::default();
+        match render_pdf(&pdf, Some("1"), &settings, None, None).await {
+            Ok(content) => {
+                assert_eq!(content.len(), 2);
+                assert!(matches!(
+                    content.first(),
+                    Some(UserContentBlock::Text(text)) if text.text == "Read PDF pages 1-1 of 1."
+                ));
+                let UserContentBlock::Image(image) = &content[1] else {
+                    panic!("expected rendered page image");
+                };
+                assert_eq!(image.mime_type, "image/png");
+                assert!(image.data.starts_with("iVBORw0KGgo"));
+            }
+            Err(error) if error.contains("was not found") => {
+                eprintln!("skipping real Poppler PDF render check: {error}");
+            }
+            Err(error) => panic!("real Poppler PDF render failed: {error}"),
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "read_pdf_guards"])
+            .env(CHILD, "1")
+            .env("PATH", temp.path())
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let pdf = temp.path().join("document.PDF");
     let settings = PdfReadSettings::default();
     fs::write(&pdf, "%PDF").unwrap();
@@ -179,16 +220,16 @@ async fn read_pdf_guards() {
     let read = |pages| render_pdf(&pdf, pages, &settings, None, Some(temp.path().as_os_str()));
     #[cfg(unix)]
     {
-        let error = read(Some("1")).await.unwrap_err();
+        let error = expect_render_error(read(Some("1")).await);
         assert!(error.contains("pdfinfo"), "{error}");
         assert_install_hint(&error);
 
         write_command(temp.path(), "pdfinfo", "printf 'Pages:           11\n'");
-        let error = read(None).await.unwrap_err();
+        let error = expect_render_error(read(None).await);
         assert!(error.contains("11 pages"), "{error}");
         assert!(error.contains("Provide the pages parameter"), "{error}");
 
-        let error = read(Some("1")).await.unwrap_err();
+        let error = expect_render_error(read(Some("1")).await);
         assert!(error.contains("pdftoppm"), "{error}");
         assert_install_hint(&error);
 
@@ -200,7 +241,32 @@ async fn read_pdf_guards() {
         );
     }
     #[cfg(not(unix))]
-    assert_install_hint(&read(Some("1")).await.unwrap_err());
+    {
+        let error = expect_render_error(read(Some("1")).await);
+        assert!(error.contains("pdfinfo"), "{error}");
+        assert_install_hint(&error);
+    }
+}
+
+fn expect_render_error(result: Result<Vec<UserContentBlock>, String>) -> String {
+    match result {
+        Err(error) => error,
+        Ok(content) => {
+            let text = content
+                .iter()
+                .filter_map(|block| match block {
+                    UserContentBlock::Text(text) => Some(text.text.as_str()),
+                    UserContentBlock::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let images = content
+                .iter()
+                .filter(|block| matches!(block, UserContentBlock::Image(_)))
+                .count();
+            panic!("expected PDF render error, got text: {text:?}, images: {images}");
+        }
+    }
 }
 
 fn assert_install_hint(error: &str) {
