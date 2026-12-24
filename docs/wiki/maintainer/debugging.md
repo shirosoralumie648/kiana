@@ -71,8 +71,9 @@ cargo check -p kiana-coding-agent --no-default-features
 
 ### 3.4 磁盘
 
-测试二进制非常多。`[profile.test]` 关闭了 debuginfo 以避免 >100 GB 的构建产物。
-如果磁盘吃紧：只跑受影响 crate 的测试；不要反复全量构建。
+日常编译只保留行号，依赖库不带调试信息，崩溃时仍能看到文件和行。要用调试器逐行看变量时，加
+`--profile debugging` 单独编一份。`[profile.test]` 完全不带调试信息。
+如果磁盘吃紧：只跑受影响 crate 的测试，不要反复全量构建，过时的产物用 `cargo clean` 清掉。
 
 ---
 
