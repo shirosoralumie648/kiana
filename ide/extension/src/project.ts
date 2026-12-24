@@ -367,9 +367,12 @@ export class Project {
   // reconnect. The notice that a turn failed to start can be among them.
   private checkStarted(view: Snapshot) {
     const sent = this.waiting;
-    if (!sent?.seq || view.watermark_seq < sent.seq || view.active_turn) return;
+    if (!sent?.seq || view.watermark_seq < sent.seq) return;
+    // A running turn counts too: a reconnect never announces its start again.
+    if (this.lastEntry !== sent.entry) this.waiting = undefined;
+    else if (view.active_turn) return;
     // Commands such as /compact need not leave an entry behind.
-    if (this.lastEntry !== sent.entry || sent.text.startsWith('/')) this.waiting = undefined;
+    else if (sent.text.startsWith('/')) this.waiting = undefined;
     else this.notRun(runFailure(undefined, false));
   }
 
@@ -435,6 +438,7 @@ export class Project {
       return this.refuse('当前任务还没结束，消息没有发出。结束后再发一次。');
     this.submitting = true;
     this.render();
+    let sent: Waiting | undefined;
     try {
       const view = await host.snapshot();
       const start = await this.review.baseline(view.session_id).catch(() => undefined);
@@ -445,13 +449,17 @@ export class Project {
       }
       this.pending = start;
       // The turn can start or fail before this request returns.
-      const sent: Waiting = { text: text.trim(), entry: this.lastEntry };
-      this.waiting = sent;
+      this.waiting = sent = { text: text.trim(), entry: this.lastEntry };
       sent.seq = (await host.prompt(view, text.trim())).accepted_seq;
       this.busy = true;
       if (!start) this.error = '当前无法记录轮前文件状态，请手动审查改动。';
       return true;
     } catch (err) {
+      // Only the reply was lost. The turn's events already told what became of it.
+      if (sent && this.waiting !== sent && !(err instanceof HostError)) {
+        this.busy = true;
+        return true;
+      }
       this.pending = undefined;
       this.waiting = undefined;
       return this.refuse(

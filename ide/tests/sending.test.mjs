@@ -120,6 +120,11 @@ async function open(t) {
       return response.end();
     }
     const body = call ? { result: rpc[call.method](call.params) } : rest[url.pathname];
+    if (call?.method === 'session.prompt' && host.loseReply) {
+      // Late enough for the turn's own events to arrive first.
+      setTimeout(() => response.destroy(), 200);
+      return;
+    }
     response.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(body ?? {}));
   });
@@ -194,6 +199,43 @@ test('a turn that fails after it started is not handed back', async (t) => {
   // Sending it again would repeat work that already began.
   assert.equal(state().unsent, undefined);
   assert.match(state().error, /没有完成/);
+});
+
+test('a turn that started while disconnected is not handed back', async (t) => {
+  const { host, state, send, settled } = await open(t);
+  // The start is never announced again. Only the conversation shows it.
+  host.run = () => {
+    host.drop();
+    host.seq++;
+    host.history.push({ entry_id: 'e1', message: { role: 'user', content: 'Write a note' } });
+  };
+  await send('Write a note');
+  await waitFor(() => state().ready && state().messages.length === 1, 'The turn is missing');
+  host.turn = undefined;
+  host.emit('run.failed', { error: { code: 'prompt_failed' } });
+  await waitFor(() => state().error, 'The failure was not explained');
+  await settled();
+  assert.equal(state().unsent, undefined);
+  assert.match(state().error, /没有完成/);
+});
+
+test('a lost reply does not hand back a turn that is running', async (t) => {
+  const { host, state, send } = await open(t);
+  host.loseReply = true;
+  host.run = () => host.emit('run.started');
+  await send('Write a note');
+  assert.equal(state().unsent, undefined);
+  assert.equal(state().error, '');
+  assert.equal(state().busy, true);
+});
+
+test('a lost reply without any sign of the turn returns the message', async (t) => {
+  const { host, state, send } = await open(t);
+  host.loseReply = true;
+  host.run = () => {};
+  await send('Write a note');
+  assert.equal(state().unsent.text, 'Write a note');
+  assert.match(state().error, /可能没有发出/);
 });
 
 test('stopping before the turn begins returns the message', async (t) => {
