@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   readFileSync,
   writeFileSync,
@@ -14,6 +14,39 @@ import { applyFork, root } from './fork.mjs';
 
 const icon = join(root, '../cloud/web/kiana-512.png');
 const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: 'inherit' });
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+const hdiutil = (...args) => {
+  const { status, stdout, stderr, error } = spawnSync('hdiutil', args, { encoding: 'utf8' });
+  if (error) throw error;
+  process.stdout.write(stdout);
+  process.stderr.write(stderr);
+  return { status, output: stdout + stderr };
+};
+
+// hdiutil mounts a scratch volume while it copies. Spotlight or the malware
+// scanner can still be reading it when hdiutil unmounts it, which fails with
+// "Resource busy". Only that error is worth another try.
+export function diskImage(stage, dest, { create = hdiutil, wait = pause, tries = 5 } = {}) {
+  for (let left = tries; ; left--) {
+    const { status, output } = create(
+      'create',
+      '-ov',
+      '-format',
+      'UDZO',
+      '-volname',
+      'Kiana IDE',
+      '-srcfolder',
+      stage,
+      dest,
+    );
+    if (status === 0) return;
+    if (left === 1 || !output.includes('Resource busy')) {
+      throw Error('hdiutil create failed with status ' + status + ': ' + output.trim());
+    }
+    wait(5000);
+  }
+}
 
 export function attachApp(app, source, bin, platform) {
   applyFork(app, source, bin, true, platform);
@@ -59,7 +92,7 @@ export function macOS({ archive, stage, source, bin, platform, dest, temp }) {
   run('codesign', '--force', '--deep', '--sign', '-', bundle);
   run('codesign', '--verify', '--deep', '--strict', bundle);
   symlinkSync('/Applications', join(stage, 'Applications'));
-  run('hdiutil', 'create', '-ov', '-format', 'UDZO', '-volname', 'Kiana IDE', '-srcfolder', stage, dest);
+  diskImage(stage, dest);
 }
 
 // Git Bash can put GNU tar ahead of System32. It parses a drive letter
