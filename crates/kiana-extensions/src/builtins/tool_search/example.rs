@@ -2,12 +2,14 @@
 //! No server text, live values or user history is ever used as an example.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use kiana_ext_api::types::ToolInfo;
 use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::tool::ToolSearchTools;
+use crate::builtins::mcp::contract::normalize_schema;
 
 /// Only a trusted host can opt in, pin the reviewed service version and allocate space.
 /// Production hosts have no trial by default. Expiry and byte budget apply per search.
@@ -23,7 +25,7 @@ pub struct ReviewedExampleTrial {
     pub budget_bytes: usize,
 }
 
-/// The reviewed contract from the last example shown for one tool in this definition.
+/// The normalized contract from the last example shown for one tool in this definition.
 #[derive(Clone)]
 pub(super) struct ShownReviewedExample {
     service: &'static str,
@@ -61,7 +63,26 @@ fn invalidated(trial: &mut ReviewedExampleTrial) -> ReviewedExample {
 }
 
 /// Per-definition state of reviewed contracts that were actually shown to the model.
-pub(super) type ShownReviewedExamples = Mutex<HashMap<String, ShownReviewedExample>>;
+///
+/// Each tool gets its own async gate so overlapping discoveries of the same tool are
+/// serialized: only one caller can observe the shown record, emit the one-time
+/// invalidation hint, and clear it.
+type ReviewedExampleSlot = Arc<AsyncMutex<Option<ShownReviewedExample>>>;
+
+#[derive(Default)]
+pub(super) struct ShownReviewedExamples {
+    slots: Mutex<HashMap<String, ReviewedExampleSlot>>,
+}
+
+impl ShownReviewedExamples {
+    fn slot(&self, tool_name: &str) -> ReviewedExampleSlot {
+        let mut slots = self.slots.lock().unwrap_or_else(|error| error.into_inner());
+        slots
+            .entry(tool_name.to_owned())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .clone()
+    }
+}
 
 /// Review a candidate and update the session-local record of its last shown example.
 pub(super) async fn review_and_record(
@@ -71,29 +92,28 @@ pub(super) async fn review_and_record(
     tool_name: &str,
     shown_examples: &ShownReviewedExamples,
 ) -> Option<String> {
-    let previous = {
-        let shown = shown_examples
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        shown.get(tool_name).cloned()
-    };
-    match reviewed(tools, candidate, trial, previous.as_ref()).await {
-        ReviewedExample::Current { text, shown } => {
-            shown_examples
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(tool_name.to_owned(), shown);
+    let slot = shown_examples.slot(tool_name);
+    let mut shown = slot.lock().await;
+    match reviewed(tools, candidate, trial, shown.as_ref()).await {
+        ReviewedExample::Current {
+            text,
+            shown: current,
+        } => {
+            *shown = Some(current);
             Some(text)
         }
         ReviewedExample::Invalidated(text) => {
-            shown_examples
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(tool_name);
+            *shown = None;
             Some(text)
         }
         ReviewedExample::NotShown => None,
     }
+}
+
+fn normalized_schema(value: &Value) -> Value {
+    let mut normalized = value.clone();
+    normalize_schema(&mut normalized);
+    normalized
 }
 
 async fn reviewed(
@@ -133,31 +153,33 @@ async fn reviewed(
     {
         return ReviewedExample::NotShown;
     }
-    if previously_shown.is_some_and(|previous| {
-        previous.service == trial.service && candidate.parameters != previous.input
-    }) {
+    let input = normalized_schema(&candidate.parameters);
+    if previously_shown
+        .is_some_and(|previous| previous.service == trial.service && input != previous.input)
+    {
         return invalidated(trial);
     }
-    if candidate.parameters != contract["input"] {
+    if input != normalized_schema(&contract["input"]) {
         return ReviewedExample::NotShown;
     }
     let schema = match tools.output_schema(&candidate.name).await {
         Some(schema) => schema,
         None => return ReviewedExample::NotShown,
     };
-    let output = output_schema(&schema);
+    let output = output_schema(&schema).map(normalized_schema);
     if previously_shown.is_some_and(|previous| {
-        previous.service == trial.service && output != Some(&previous.output)
+        previous.service == trial.service && output.as_ref() != Some(&previous.output)
     }) {
         return invalidated(trial);
     }
     let Some(output) = output else {
         return ReviewedExample::NotShown;
     };
+    if output != normalized_schema(&contract["output"]) {
+        return ReviewedExample::NotShown;
+    }
     let example = &contract["example"];
-    if output != &contract["output"]
-        || !kiana_ai::utils::validation::check_json_schema(output, example)
-    {
+    if !kiana_ai::utils::validation::check_json_schema(&output, example) {
         return ReviewedExample::NotShown;
     }
     let text = format!(
@@ -173,8 +195,8 @@ async fn reviewed(
         shown: ShownReviewedExample {
             service: trial.service,
             version: trial.version,
-            input: candidate.parameters.clone(),
-            output: output.clone(),
+            input,
+            output,
         },
     }
 }

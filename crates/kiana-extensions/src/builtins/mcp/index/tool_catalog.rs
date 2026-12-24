@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::builtins::mcp::config::{
     McpExposure, McpServerScope, config_to_value, get_mcp_tool_exposure,
 };
+use crate::builtins::mcp::contract::normalize_schema;
 use crate::builtins::mcp::filter::McpToolFilter;
 use crate::builtins::mcp::metadata::limit_mcp_metadata;
 use crate::builtins::mcp::tools::effects::EffectContract;
@@ -79,64 +80,6 @@ pub(super) struct CatalogTool {
 /// `description`, and `$comment` are display text and do not change which values are
 /// accepted.
 pub(super) fn tool_contract_fingerprint(tool: &Tool) -> [u8; 32] {
-    fn normalize_data(value: &mut Value) {
-        match value {
-            Value::Object(object) => {
-                for child in object.values_mut() {
-                    normalize_data(child);
-                }
-                object.sort_keys();
-            }
-            Value::Array(items) => items.iter_mut().for_each(normalize_data),
-            _ => {}
-        }
-    }
-
-    fn normalize_schema(value: &mut Value) {
-        match value {
-            Value::Object(object) => {
-                for annotation in ["title", "description", "$comment"] {
-                    object.remove(annotation);
-                }
-                for (key, child) in object.iter_mut() {
-                    match key.as_str() {
-                        "properties" | "patternProperties" | "$defs" | "definitions"
-                        | "dependentSchemas" | "dependencies" => {
-                            if let Value::Object(entries) = child {
-                                for entry in entries.values_mut() {
-                                    normalize_schema(entry);
-                                }
-                                entries.sort_keys();
-                            } else {
-                                normalize_data(child);
-                            }
-                        }
-                        "items"
-                        | "prefixItems"
-                        | "additionalItems"
-                        | "additionalProperties"
-                        | "contains"
-                        | "allOf"
-                        | "anyOf"
-                        | "oneOf"
-                        | "not"
-                        | "if"
-                        | "then"
-                        | "else"
-                        | "propertyNames"
-                        | "unevaluatedItems"
-                        | "unevaluatedProperties"
-                        | "contentSchema" => normalize_schema(child),
-                        _ => normalize_data(child),
-                    }
-                }
-                object.sort_keys();
-            }
-            Value::Array(items) => items.iter_mut().for_each(normalize_schema),
-            _ => {}
-        }
-    }
-
     let mut input = Value::Object(tool.input_schema.clone());
     normalize_schema(&mut input);
     let output = tool
