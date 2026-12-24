@@ -68,26 +68,90 @@ pub(super) struct CatalogTool {
     pub(super) exposure: McpExposure,
     pub(super) auto_deferred: bool,
     schema_tokens: usize,
-    pub(super) input_schema_fingerprint: [u8; 32],
+    pub(super) contract_fingerprint: [u8; 32],
     pub(super) effects: EffectContract,
 }
 
-pub(super) fn input_schema_fingerprint(schema: &Map<String, Value>) -> [u8; 32] {
-    // A JSON object has no significant display order. Preserve array order, including
-    // tuple schemas and literal arrays, where reordering can change the contract.
-    fn normalize(value: &mut Value) {
+/// Fingerprint the live input and output contract of an MCP tool.
+///
+/// JSON object key order is insignificant. Array order is preserved, including tuple
+/// schemas and literal arrays, where reordering can change the contract. Schema `title`,
+/// `description`, and `$comment` are display text and do not change which values are
+/// accepted.
+pub(super) fn tool_contract_fingerprint(tool: &Tool) -> [u8; 32] {
+    fn normalize_data(value: &mut Value) {
         match value {
             Value::Object(object) => {
+                for child in object.values_mut() {
+                    normalize_data(child);
+                }
                 object.sort_keys();
-                object.values_mut().for_each(normalize);
             }
-            Value::Array(items) => items.iter_mut().for_each(normalize),
+            Value::Array(items) => items.iter_mut().for_each(normalize_data),
             _ => {}
         }
     }
-    let mut canonical = Value::Object(schema.clone());
-    normalize(&mut canonical);
-    Sha256::digest(kiana_json::stringify(&canonical).as_bytes()).into()
+
+    fn normalize_schema(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                for annotation in ["title", "description", "$comment"] {
+                    object.remove(annotation);
+                }
+                for (key, child) in object.iter_mut() {
+                    match key.as_str() {
+                        "properties" | "patternProperties" | "$defs" | "definitions"
+                        | "dependentSchemas" | "dependencies" => {
+                            if let Value::Object(entries) = child {
+                                for entry in entries.values_mut() {
+                                    normalize_schema(entry);
+                                }
+                                entries.sort_keys();
+                            } else {
+                                normalize_data(child);
+                            }
+                        }
+                        "items"
+                        | "prefixItems"
+                        | "additionalItems"
+                        | "additionalProperties"
+                        | "contains"
+                        | "allOf"
+                        | "anyOf"
+                        | "oneOf"
+                        | "not"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "propertyNames"
+                        | "unevaluatedItems"
+                        | "unevaluatedProperties"
+                        | "contentSchema" => normalize_schema(child),
+                        _ => normalize_data(child),
+                    }
+                }
+                object.sort_keys();
+            }
+            Value::Array(items) => items.iter_mut().for_each(normalize_schema),
+            _ => {}
+        }
+    }
+
+    let mut input = Value::Object(tool.input_schema.clone());
+    normalize_schema(&mut input);
+    let output = tool
+        .output_schema
+        .as_ref()
+        .map(|schema| Value::Object(schema.clone()))
+        .or_else(|| tool.extra.get("outputSchema").cloned())
+        .map(|mut schema| {
+            normalize_schema(&mut schema);
+            schema
+        });
+    let mut contract = Map::new();
+    contract.insert("input".to_owned(), input);
+    contract.insert("output".to_owned(), output.unwrap_or(Value::Null));
+    Sha256::digest(kiana_json::stringify(&Value::Object(contract)).as_bytes()).into()
 }
 
 impl CatalogTool {
@@ -301,7 +365,7 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
         .filter(move |tool| filter.is_enabled(&tool.name) && seen.insert(tool.name.clone()))
         .map(move |mut tool| {
             let configured = get_mcp_tool_exposure(&entry.config, &tool.name);
-            let input_schema_fingerprint = input_schema_fingerprint(&tool.input_schema);
+            let contract_fingerprint = tool_contract_fingerprint(&tool);
             let (schema_tokens, over_limit) = limit_schema(&mut tool);
             let auto_deferred = over_limit && configured != McpExposure::Hidden;
             let mut effects = contracts
@@ -332,7 +396,7 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
                 },
                 auto_deferred,
                 schema_tokens,
-                input_schema_fingerprint,
+                contract_fingerprint,
                 effects,
             }
         })

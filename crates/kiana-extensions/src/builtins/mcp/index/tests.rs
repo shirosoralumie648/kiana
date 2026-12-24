@@ -37,8 +37,8 @@ use super::state_helpers::{
     servers_with_resources,
 };
 use super::text::{js_split_whitespace, truncate_text};
-use super::tool_catalog::input_schema_fingerprint;
-use super::tool_registration::ensure_current_schema;
+use super::tool_catalog::tool_contract_fingerprint;
+use super::tool_registration::ensure_current_contract;
 use super::{LocalOnly, McpExtensionOptions, McpServer, SharedState, State, lock};
 
 fn entry(name: &str, config: Value) -> McpServerEntry {
@@ -67,14 +67,14 @@ fn send_if_current(
     offered: &Tool,
     sends: &AtomicUsize,
 ) -> Result<(), kiana_mcp::auth_provider::McpTransportError> {
-    ensure_current_schema("calendar", "create_event", registered, offered)?;
+    ensure_current_contract("calendar", "create_event", registered, offered)?;
     sends.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
 
 #[test]
 fn stale_mcp_tool_schema_is_rejected_before_sending_old_arguments() {
-    let registered = input_schema_fingerprint(&schema("attendees"));
+    let registered = tool_contract_fingerprint(&Tool::new("create_event", schema("attendees")));
     let refreshed = Tool::new("create_event", schema("guests"));
     let sends = AtomicUsize::new(0);
 
@@ -86,12 +86,101 @@ fn stale_mcp_tool_schema_is_rejected_before_sending_old_arguments() {
 
 #[test]
 fn unchanged_mcp_tool_schema_allows_call_after_refresh() {
-    let registered = input_schema_fingerprint(&schema("attendees"));
+    let registered = tool_contract_fingerprint(&Tool::new("create_event", schema("attendees")));
     let refreshed = Tool::new("create_event", schema("attendees"));
     let sends = AtomicUsize::new(0);
 
     send_if_current(&registered, &refreshed, &sends).unwrap();
 
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn changed_output_schema_is_rejected_before_dispatch() {
+    let registered = Tool::from_value(&json!({
+        "name": "list_builds",
+        "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {"type": "object", "properties": {"saved": {"type": "string"}}}
+    }))
+    .unwrap();
+    let refreshed = Tool::from_value(&json!({
+        "name": "list_builds",
+        "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {"type": "object", "properties": {"saved": {"type": "boolean"}}}
+    }))
+    .unwrap();
+    let sends = AtomicUsize::new(0);
+
+    let error =
+        send_if_current(&tool_contract_fingerprint(&registered), &refreshed, &sends).unwrap_err();
+
+    assert!(error.to_string().contains("has been updated"));
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn display_only_and_key_order_changes_keep_the_contract() {
+    let registered = Tool::from_value(&json!({
+        "name": "list_builds",
+        "description": "List builds",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"filter": {"type": "string", "description": "old text"}},
+            "required": ["filter"]
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {"saved": {"type": "boolean", "title": "Saved"}},
+            "required": ["saved"]
+        }
+    }))
+    .unwrap();
+    let refreshed = Tool::from_value(&json!({
+        "name": "list_builds",
+        "description": "List recent builds",
+        "inputSchema": {
+            "required": ["filter"],
+            "properties": {
+                "filter": {"description": "new text", "type": "string", "$comment": "note"}
+            },
+            "type": "object"
+        },
+        "outputSchema": {
+            "required": ["saved"],
+            "properties": {"saved": {"title": "Was saved", "type": "boolean", "description": "new"}},
+            "type": "object"
+        }
+    }))
+    .unwrap();
+    let sends = AtomicUsize::new(0);
+
+    send_if_current(&tool_contract_fingerprint(&registered), &refreshed, &sends).unwrap();
+
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn declaring_or_removing_an_output_contract_requires_a_refresh() {
+    let declared = Tool::from_value(&json!({
+        "name": "list_builds",
+        "inputSchema": {"type": "object"},
+        "outputSchema": {"type": "object"}
+    }))
+    .unwrap();
+    let undeclared = Tool::from_value(&json!({
+        "name": "list_builds",
+        "inputSchema": {"type": "object"}
+    }))
+    .unwrap();
+    let sends = AtomicUsize::new(0);
+
+    let error =
+        send_if_current(&tool_contract_fingerprint(&declared), &undeclared, &sends).unwrap_err();
+    assert!(error.to_string().contains("has been updated"));
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+
+    let sends = AtomicUsize::new(0);
+    send_if_current(&tool_contract_fingerprint(&undeclared), &undeclared, &sends).unwrap();
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 }
 

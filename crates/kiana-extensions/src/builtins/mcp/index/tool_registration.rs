@@ -26,8 +26,8 @@ use super::resource_registration::{RESOURCE_TOOLS, resource_registration};
 use super::server_section::configured_exposures;
 use super::state_helpers::find_server;
 use super::tool_catalog::{
-    CatalogTool, DirectBudget, collect_tools, connection_pending, input_schema_fingerprint,
-    ready_servers, tool_order,
+    CatalogTool, DirectBudget, collect_tools, connection_pending, ready_servers,
+    tool_contract_fingerprint, tool_order,
 };
 use super::{
     LocalOnly, SharedState, State, blocked_by_policy, current_policy, lock, policy_block_reason,
@@ -47,13 +47,13 @@ fn build_definition(
     let state_for_client = Arc::downgrade(state);
     let server_for_client = entry.server.clone();
     let tool_for_client = entry.tool.name.clone();
-    let schema_for_client = entry.input_schema_fingerprint;
+    let contract_for_client = entry.contract_fingerprint;
     let annotations = entry.tool.annotations.clone();
     let get_client: McpGetClientFn = Arc::new(move || {
         let state = state_for_client.clone();
         let server = server_for_client.clone();
         let tool = tool_for_client.clone();
-        let schema = schema_for_client;
+        let contract = contract_for_client;
         let annotations = annotations.clone();
         Box::pin(async move {
             let disabled =
@@ -76,7 +76,7 @@ fn build_definition(
                 )));
             }
             Ok(client.registered_caller(move |offered| {
-                ensure_current_schema(&server, &tool, &schema, offered)?;
+                ensure_current_contract(&server, &tool, &contract, offered)?;
                 if hints(annotations.as_ref()) != hints(offered.annotations.as_ref()) {
                     return Err(McpTransportError::new("The MCP tool's effect annotations changed. Refresh the tool before trying again."));
                 }
@@ -102,15 +102,15 @@ fn build_definition(
     )
 }
 
-pub(super) fn ensure_current_schema(
+pub(super) fn ensure_current_contract(
     server: &str,
     tool: &str,
     registered: &[u8; 32],
     offered: &Tool,
 ) -> Result<(), McpTransportError> {
-    if &input_schema_fingerprint(&offered.input_schema) != registered {
+    if &tool_contract_fingerprint(offered) != registered {
         return Err(McpTransportError::new(format!(
-            "MCP tool \"{server}/{tool}\" has been updated. Refresh its parameters and prepare the call again."
+            "MCP tool \"{server}/{tool}\" has been updated. Refresh the tool definition and prepare the call again."
         )));
     }
     Ok(())
