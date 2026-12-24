@@ -606,7 +606,7 @@ fn codemode_description_is_stable_as_the_catalog_changes() {
 struct FakeTools {
     all: Mutex<Vec<kiana_ext_api::types::ToolInfo>>,
     trial: Option<kiana_extensions::builtins::tool_search::tool::ReviewedExampleTrial>,
-    schema: Option<Value>,
+    schema: Mutex<Option<Value>>,
     lookups: Mutex<Vec<String>>,
     active: Mutex<Vec<String>>,
     set_calls: Mutex<Vec<Vec<String>>>,
@@ -618,7 +618,7 @@ impl FakeTools {
         FakeTools {
             all: Mutex::new(all),
             trial: None,
-            schema: None,
+            schema: Mutex::new(None),
             lookups: Mutex::new(Vec::new()),
             active: Mutex::new(active),
             set_calls: Mutex::new(Vec::new()),
@@ -645,7 +645,7 @@ impl kiana_extensions::builtins::tool_search::tool::ToolSearchTools for FakeTool
 
     async fn output_schema(&self, name: &str) -> Option<Value> {
         self.lookups.lock().unwrap().push(name.to_owned());
-        self.schema.clone()
+        self.schema.lock().unwrap().clone()
     }
 
     async fn trusted_search_context(
@@ -1293,7 +1293,7 @@ async fn only_an_explicit_current_read_only_contract_gets_a_static_example_once(
         }
         let mut host = FakeTools::new(vec![info], active);
         host.trial = (case != "disabled").then_some(trial);
-        host.schema = Some(json!({"properties":{"structuredContent":output}}));
+        *host.schema.lock().unwrap() = Some(json!({"properties":{"structuredContent":output}}));
         let host = Arc::new(host);
         let definition = create_tool_search_tool_definition(ToolSearchToolOptions {
             tools: Some(host.clone()),
@@ -1323,6 +1323,89 @@ async fn only_an_explicit_current_read_only_contract_gets_a_static_example_once(
             "{case}"
         );
     }
+}
+
+#[tokio::test]
+async fn reviewed_example_invalidates_once_after_the_output_contract_changes() {
+    use kiana_ext_api::tool_types::{ToolAnnotations, ToolExposure};
+    use kiana_extensions::builtins::tool_search::tool::{
+        ReviewedExampleTrial, ToolSearchToolOptions, create_tool_search_tool_definition,
+    };
+
+    let fixture: Value =
+        serde_json::from_str(include_str!("../src/builtins/tool_search/builds_v1.json")).unwrap();
+    let mut info = tool_info(
+        "mcp__ci__builds",
+        "List recent builds.",
+        ToolExposure::Deferred,
+    );
+    info.annotations = Some(ToolAnnotations {
+        read_only_hint: Some(true),
+        ..Default::default()
+    });
+    let mut host = FakeTools::new(vec![info], Vec::new());
+    host.trial = Some(ReviewedExampleTrial {
+        service: "ci",
+        version: 1,
+        valid_until_ms: u64::MAX,
+        budget_bytes: 512,
+    });
+    *host.schema.lock().unwrap() = Some(json!({
+        "properties": {"structuredContent": fixture["output"]}
+    }));
+    let host = Arc::new(host);
+    let definition = create_tool_search_tool_definition(ToolSearchToolOptions {
+        tools: Some(host.clone()),
+    });
+
+    let first = execute_search(&definition, json!({"query":"recent builds"}))
+        .await
+        .unwrap();
+    let kiana_ai::types::UserContentBlock::Text(first_text) = &first.content[0] else {
+        panic!("expected text")
+    };
+    assert!(first_text.text.contains("Reviewed output example v1"));
+    assert!(first_text.text.contains("<run>"));
+    assert!(!first_text.text.contains("Previous reviewed output example"));
+
+    host.active.lock().unwrap().clear();
+    *host.schema.lock().unwrap() = Some(json!({
+        "properties": {
+            "structuredContent": {
+                "type": "object",
+                "description": "SERVER_SCHEMA_TEXT",
+                "properties": {"runs": {"type": "string"}},
+                "required": ["runs"]
+            }
+        }
+    }));
+    let second = execute_search(&definition, json!({"query":"recent builds"}))
+        .await
+        .unwrap();
+    let kiana_ai::types::UserContentBlock::Text(second_text) = &second.content[0] else {
+        panic!("expected text")
+    };
+    assert!(!second_text.text.contains("Reviewed output example"));
+    assert!(!second_text.text.contains("<run>"));
+    assert!(!second_text.text.contains("SERVER_SCHEMA_TEXT"));
+    assert!(second_text.text.contains(
+        "Previous reviewed output example is no longer valid because the tool contract changed."
+    ));
+    assert!(
+        second_text
+            .text
+            .contains("Use IDs from the live result, not the old example.")
+    );
+
+    host.active.lock().unwrap().clear();
+    let third = execute_search(&definition, json!({"query":"recent builds"}))
+        .await
+        .unwrap();
+    let kiana_ai::types::UserContentBlock::Text(third_text) = &third.content[0] else {
+        panic!("expected text")
+    };
+    assert!(!third_text.text.contains("Reviewed output example"));
+    assert!(!third_text.text.contains("Previous reviewed output example"));
 }
 
 #[path = "tool_search/capabilities.rs"]
