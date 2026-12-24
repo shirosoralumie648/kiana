@@ -59,6 +59,10 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 
 内置工具由 `AgentSession::build_runtime` 相关构造路径准备，主要逻辑见 `crates/kiana-session/src/agent_session/builtin_tools.rs`。会话工具注册、激活名单和模型可见工具表在 `agent_session/tool_registry.rs` 管理。工具成功时返回给模型的 `content`，以及给 UI/调用方消费的 `details` 和可选 `structured_content`，用途不同，不应随意互换。
 
+### 审定工具样例的失效提示
+
+**在做**（#350，最后核对 2026-12-24）`tool_search` 仅在宿主授予有效的限时只读样例，且工具名称、服务、版本与输入/输出约定全部匹配时，才在首次发现中展示固定样例。若本次运行已经展示过该工具的样例，之后工具的输入或返回约定、或已审核版本变化，下一次重新发现会在预算允许时附一条固定的“旧样例已失效”提示，并继续要求使用现场结果中的 ID；它不会复述旧样例或从服务端文本生成提示。提示只出现一次。
+
 ## 模型目录与请求
 
 `kiana-ai` 提供 provider 协议适配和统一流类型。`kiana-config::models::runtime::ModelRuntime` 组合以下来源并实现模型运行时查询：
