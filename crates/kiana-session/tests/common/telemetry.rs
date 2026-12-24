@@ -33,7 +33,7 @@ pub async fn spawn_collector() -> Option<Collector> {
     let listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => listener,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!("loopback collector unavailable: {error}");
+            eprintln!("skipping: loopback TCP is unavailable: {error}");
             return None;
         }
         Err(error) => panic!("bind collector: {error}"),

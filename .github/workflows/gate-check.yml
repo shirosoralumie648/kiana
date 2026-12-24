@@ -218,10 +218,16 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
-      - name: Install search tools
+      # A test that cannot find its tool returns early and counts as passed. Install them all,
+      # and let scripts/check_quiet_skips.py report the ones that still skip.
+      - name: Install the tools that tests look for
         run: |
           sudo apt-get update
-          sudo apt-get install -y fd-find ripgrep
+          sudo apt-get install -y --no-install-recommends fd-find ripgrep bubblewrap poppler-utils openssh-server
+          # This image blocks unprivileged user namespaces, which bubblewrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
+            --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
           mkdir -p "$RUNNER_TEMP/search-tools"
           ln -s "$(command -v fdfind)" "$RUNNER_TEMP/search-tools/fd"
           printf '%s\n' "$RUNNER_TEMP/search-tools" >> "$GITHUB_PATH"
@@ -248,10 +254,11 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --doc --workspace 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/doctest.log
-      - name: Build kiana-env daemon
+      - name: Build the programs that tests start
         run: |
           set -o pipefail
-          cargo build --locked -p kiana-env 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/env-build.log
+          { cargo build --locked -p kiana-env && cargo build --locked -p kiana-codemode --example worker_process_exit; } 2>&1 \
+            | tee artifacts/gates/kiana-v1/evidence/CI/env-build.log
           printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
       - name: Workspace unit tests (all 29 crates)
         run: |
@@ -259,6 +266,7 @@ jobs:
           unset NO_COLOR
           cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/nextest-lib.log
+          python3 -B scripts/check_quiet_skips.py target/nextest/ci/junit.xml
       - name: Workspace integration tests (all 29 crates)
         id: workspace
         run: |
@@ -277,6 +285,7 @@ jobs:
             | tee artifacts/gates/kiana-v1/evidence/CI/nextest.log
           mv target/nextest/ci/junit.xml artifacts/gates/kiana-v1/evidence/CI/nextest.xml
           python3 -B scripts/release_ci.py metrics artifacts/gates/kiana-v1
+          python3 -B scripts/check_quiet_skips.py artifacts/gates/kiana-v1/evidence/CI/nextest.xml
       - name: Prune workspace test executables
         run: |
           find target/debug/deps -maxdepth 1 -type f -executable \
@@ -319,6 +328,7 @@ jobs:
             RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps &&
             cargo test --locked --doc --workspace &&
             cargo build --locked -p kiana-env &&
+            cargo build --locked -p kiana-codemode --example worker_process_exit &&
             export KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env" &&
             unset NO_COLOR &&
             cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 &&

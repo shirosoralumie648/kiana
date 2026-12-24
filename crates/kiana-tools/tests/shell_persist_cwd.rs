@@ -186,7 +186,7 @@ async fn assert_sandbox_cwd_capture(backend: kiana_sandbox::SandboxType) {
     // 保持文件系统隔离，兼容禁止创建网络命名空间的测试环境。
     let policy = SandboxPolicy::workspace_write(&writable).with_network_access(true);
     let Ok(sandbox) = SandboxManager::with_type(backend, policy, &fixture.project) else {
-        eprintln!("Workspace sandbox backend {backend:?} is unavailable");
+        eprintln!("skipping: sandbox backend {backend:?} is unavailable");
         return;
     };
     eprintln!("Testing cwd capture with {backend:?}");

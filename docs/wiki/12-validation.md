@@ -419,6 +419,8 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
 
+很多测试遇到缺少的工具会打印 `skipping` 然后返回，结果算通过。Linux 的 `verify` 装好 `fd`、`ripgrep`、`bubblewrap`、Poppler 和 `sshd`，再用 [check_quiet_skips.py](../../scripts/check_quiet_skips.py) 从通过的测试的输出里找这类情况。没有写进 [quiet_skips.txt](../../scripts/quiet_skips.txt) 的会让任务变红。
+
 ## 按改动选择验证层
 
 | 改动类型 | 至少核对 |
