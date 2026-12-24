@@ -39,9 +39,9 @@
 
 ```bash
 cargo test --locked -p kiana-session --lib profile_hash_tracks_behavior_but_not_source_paths
-cargo test --locked -p kiana-session --test subagent_work_durable resume_work_rejects_profile_drift_before_touching_the_ledger
-cargo test --locked -p kiana-session --test work_d6_recovery_engine f15_changed_tool_schema_requires_a_resume_proposal
-cargo test --locked -p kiana-session-core --test work_d6_recovery_planner f15_resume_and_pending_approval_fail_closed_on_binding_drift
+cargo test --locked -p kiana-session --tests -- subagent_work_durable::resume_work_rejects_profile_drift_before_touching_the_ledger
+cargo test --locked -p kiana-session --tests -- work_d6_recovery_engine::f15_changed_tool_schema_requires_a_resume_proposal
+cargo test --locked -p kiana-session-core --tests -- work_d6_recovery_planner::f15_resume_and_pending_approval_fail_closed_on_binding_drift
 ```
 
 发布 G2 `SDK-01` 时在上述测试入口加入固定 v1/v2 向量及跨平台/跨二进制版本复现。逐项改变行为字段都应改变新哈希，路径迁移及对象键重排应保持一致，顺序有语义的字段应检测漂移。模拟无摘要、未知算法、旧审批和双写进程竞争，断言被拦截时没有新 Run、模型请求或审批消费。接受显式重新规划后只追加一个绑定当前版本的新 Run。

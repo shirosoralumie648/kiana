@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{
     Harness, HarnessOptions, create_harness, faux_text_response, faux_tool_response,

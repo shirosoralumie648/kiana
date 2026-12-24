@@ -228,7 +228,10 @@ fn kernel_releases_lock_when_holder_is_killed() {
     }
     let dir = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "kernel_releases_lock_when_holder_is_killed"])
+        .args([
+            "--exact",
+            test_name!("kernel_releases_lock_when_holder_is_killed"),
+        ])
         .env(FIXTURE, dir.path())
         .spawn()
         .unwrap();

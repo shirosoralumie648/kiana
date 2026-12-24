@@ -198,7 +198,10 @@ fn environment_offline_overrides_online_mode() {
     const CHILD_FLAG: &str = "KIANA_SYNC_ENGINE_OFFLINE_TEST_CHILD";
     if std::env::var_os(CHILD_FLAG).is_none() {
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "environment_offline_overrides_online_mode"])
+            .args([
+                "--exact",
+                test_name!("environment_offline_overrides_online_mode"),
+            ])
             .env(CHILD_FLAG, "1")
             .env("KIANA_OFFLINE", "1")
             .output()

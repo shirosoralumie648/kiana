@@ -5,8 +5,7 @@
 //! `TuiBase` 上（主屏只是子类），因此这些用例直接驱动 `TuiBase` —— 不需要
 //! `tui-main-screen` 单元。`sendInput` 在 TS 里最终调用的就是 `handleTerminalInput`。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::rc::Rc;

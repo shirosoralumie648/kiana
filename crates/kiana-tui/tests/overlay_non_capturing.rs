@@ -18,8 +18,7 @@
 //!    `getMountedRoots()` 只包含一个空 layout root——等价于 `isComponentMounted(child) === false`，
 //!    输入仍按目标下标送达（`setLayoutRoot` 只影响挂载判定，不影响 `children`）。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

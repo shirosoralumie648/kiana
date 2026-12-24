@@ -9,6 +9,7 @@
 //! - `agent-session-model-extension.test.ts` 的 `getSystemPromptOptions` 与
 //!   `6162-extension-active-tools-next-turn.test.ts` 的 `ctx.getSystemPrompt()` 读时新鲜度。
 
+#[path = "support/mod.rs"]
 mod support;
 
 use std::sync::{Arc, Mutex};

@@ -1,6 +1,6 @@
 //! Exercises the local tools against the installed fd and ripgrep executables.
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::fs;
 use std::sync::Arc;

@@ -23,8 +23,7 @@ use kiana_extensions::loader::{create_extension_runtime, load_extension_from_fac
 use kiana_extensions::runner::ExtensionRunner;
 use kiana_session_core::session_manager::SessionManager;
 
-#[path = "mcp_extension_support/mod.rs"]
-mod mcp_extension_support;
+use crate::mcp_extension_support;
 
 use mcp_extension_support::FakeExtensionApi;
 

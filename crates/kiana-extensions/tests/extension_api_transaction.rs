@@ -7,8 +7,7 @@
 // 同 `event_bus_lifecycle.rs`：`Arc<dyn ExtensionApi>` 是冻结签名，不是并发共享。
 #![allow(clippy::arc_with_non_send_sync)]
 
-#[path = "fixtures/extensions/support.rs"]
-mod support;
+use crate::support;
 
 use std::cell::RefCell;
 use std::rc::Rc;

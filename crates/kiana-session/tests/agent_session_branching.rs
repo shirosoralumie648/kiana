@@ -2,7 +2,7 @@
 //! 这里用 faux provider 覆盖同样的行为）。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::agent_session_runtime::ForkSessionOptions;

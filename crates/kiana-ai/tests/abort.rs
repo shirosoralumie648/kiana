@@ -8,7 +8,7 @@
 //! 中止语义本身（`AbortScope`、`operation_signal`、`race_with_abort_signal`）另由
 //! `utils/abort.rs`、`utils/abort_signals.rs` 的模块内单元测试覆盖。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{complete, get_model, stream};
 use kiana_ai::types::{

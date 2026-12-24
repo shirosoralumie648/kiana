@@ -3,7 +3,7 @@
 //! 说明：TS 文件共有 29 个执行（26 个 it + 3 个参数化变体）。本文件覆盖仲裁/排队/结算
 //! 用例；边界用量、压缩链与持久化长度恢复用例在 `agent_session_boundaries_extra.rs`。
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};

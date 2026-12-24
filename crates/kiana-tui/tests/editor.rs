@@ -5,7 +5,7 @@
 //! 请求只排队、由 `tick`/`render` 推进（对应 TS 的微任务边界），未就绪的由后续 tick 继续轮询。
 //! TS 的 `t.mock.timers.tick(...)` 对应 [`FakeClock`] + `Editor::tick`。
 
-mod common;
+use crate::common;
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;

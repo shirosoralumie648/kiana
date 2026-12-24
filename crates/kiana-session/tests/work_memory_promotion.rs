@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use kiana_config::settings::Settings;
 use kiana_memory::{MemoryConfig, MemoryScope, MemoryStore, ScopePaths};

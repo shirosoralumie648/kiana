@@ -1,7 +1,6 @@
 //! 通过内存 HTTP 夹具核验 Anthropic 请求中的前缀缓存断点。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::Arc;
 

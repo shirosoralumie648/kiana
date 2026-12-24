@@ -1,6 +1,6 @@
 //! `BorderedLoader` 的组件级测试。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use std::cell::Cell;
 use std::rc::Rc;

@@ -4,7 +4,7 @@
 //! 一个只读的 `get_theme_setting` 闭包。`await flush()` 对应
 //! `controller.wait_for_terminal_colors(&mut host).await`（见 `theme_controller` 模块文档）。
 
-mod theme_common;
+use crate::theme_common;
 
 use std::cell::RefCell;
 use std::future::Future;

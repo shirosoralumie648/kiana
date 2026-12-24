@@ -114,7 +114,7 @@ cargo check -p kiana-coding-agent --no-default-features
 provider 的流式行为有 `wiremock` 测试与黄金 fixture：
 
 ```bash
-cargo test -p kiana-ai --test <相关测试> -- --nocapture
+cargo test -p kiana-ai --tests -- <相关测试>:: --nocapture
 ```
 
 不要用真实 API key 跑测试；测试禁止真实网络（[架构参考](../reference/ARCHITECTURE.md) §4.8）。
@@ -205,8 +205,8 @@ CLI、RPC 与 Host 二进制都安装了 Kiana 的 stderr subscriber。默认级
 [MCP 进程内传输](../../../crates/kiana-mcp/src/transports/in_memory.rs)用于在测试中连接客户端和模拟服务。监听器里的回复会立刻占据队列位置，等本轮所有监听器退出才交给对端。若对端已经在处理上一条消息，它也要在未就绪的队首停下。排查时同时检查[发送侧的就绪标志](../../../crates/kiana-mcp/src/transports/in_memory/emission.rs)与接收侧的 `front_ready`。这个顺序约定只适用于进程内传输，不能据此推断外部 stdio 或 HTTP 服务的响应时序。
 
 ```sh
-cargo test --locked -p kiana-mcp --test in_memory
-cargo test --locked -p kiana-extensions --test extension_ui_prompt
+cargo test --locked -p kiana-mcp --tests -- in_memory::
+cargo test --locked -p kiana-extensions --tests -- extension_ui_prompt::
 ```
 
 ## 11. 常用命令
@@ -215,7 +215,7 @@ cargo test --locked -p kiana-extensions --test extension_ui_prompt
 # 只检查受影响的 crate
 cargo check -p kiana-agent-core --all-targets
 cargo test -p kiana-json
-cargo test -p kiana-ai --test <name> -- --nocapture
+cargo test -p kiana-ai --tests -- <name>:: --nocapture
 
 # 文档构建（检查 intra-doc link / 私有项链接 / 代码块）
 RUSTDOCFLAGS='-D warnings' cargo doc -p <crate> --no-deps

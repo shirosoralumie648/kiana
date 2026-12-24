@@ -1,5 +1,6 @@
 [package]
 name = "kiana-desktop-core"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -30,3 +31,6 @@ libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[[test]]
+name = "suite"

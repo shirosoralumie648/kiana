@@ -2,7 +2,7 @@
 //! 其余用例（图像归一化、技能/模板展开、压缩中 prompt 等）见 `agent_session_prompt_extra.rs`。
 #![allow(clippy::too_many_arguments)]
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

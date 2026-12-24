@@ -6,7 +6,7 @@
 //! - 同一 `workId` 的第二次调用在子代理运行前被拒绝；
 //! - 崩溃遗留的 Running 记录被 `recover_work` 落定为 `interrupted`。
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};

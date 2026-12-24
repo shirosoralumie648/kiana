@@ -1,7 +1,6 @@
 //! `openrouter-cache-write-repro.test.ts`（真实 OpenRouter API）。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::openai_completions::OpenAICompletionsOptions;
 use kiana_ai::types::{Context, StreamOptions};

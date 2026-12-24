@@ -3,8 +3,7 @@
 //! TS 用 `vi.mock` 注入假的 Anthropic SDK 客户端；Rust 侧注入 [`MockHttpClient`]，
 //! 断言最终消息、事件顺序与转发给 `onProviderStreamEvent` 的原始事件。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::{Arc, Mutex};
 

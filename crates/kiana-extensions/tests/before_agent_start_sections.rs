@@ -20,8 +20,7 @@ use kiana_extensions::runner::{
 use kiana_session_core::session_manager::SessionManager;
 use tokio::task::LocalSet;
 
-#[path = "fixtures/extensions/support.rs"]
-mod support;
+use crate::support;
 
 const JS_HANDLERS: &str = r#"
 export default function(kiana) {

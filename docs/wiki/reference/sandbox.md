@@ -129,7 +129,7 @@ let definition = create_bash_tool_definition(
 
 ```bash
 cargo nextest run -p kiana-sandbox
-cargo nextest run -p kiana-tools --test bash_sandbox
+cargo nextest run -p kiana-tools --tests -- bash_sandbox::
 ```
 
 集成测试会真实启动 `bwrap` / Landlock；后端不可用时打印原因并跳过。

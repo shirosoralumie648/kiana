@@ -3,7 +3,7 @@
 //! 另外用 `tests/fixtures/theme_golden.json`（由 TS 参照实现生成）逐字节校验 56 个 token：
 //! system 主题是**数值**拟合，测试里的阈值断言看不出 ulp 级偏差，黄金文件可以。
 
-mod theme_common;
+use crate::theme_common;
 
 use kiana_tui::theme::{
     SystemThemeInput, THEME_TOKENS, ThemeBg, ThemeColorValue, ThemeStyle, ThemeToken,

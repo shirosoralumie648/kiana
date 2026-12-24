@@ -820,7 +820,7 @@ fn edit_call_header_background_comes_from_the_theme_argument() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "edit_call_header_background_comes_from_the_theme_argument",
+                test_name!("edit_call_header_background_comes_from_the_theme_argument"),
             ])
             .env(COLOR_FIXTURE, "1")
             .env_remove("NO_COLOR")

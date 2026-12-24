@@ -4,6 +4,7 @@
 //! 的 `MockExtensionApi`）直接调用工厂；其余直接驱动 `create_llama_provider` / `LlamaClient` /
 //! `HuggingFaceClient`，HTTP 全部走 [`llama_support`] 的真实回环服务器（无 mock fetch）。
 
+#[path = "llama_support/mod.rs"]
 mod llama_support;
 
 use std::sync::{Arc, Mutex};

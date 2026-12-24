@@ -5,8 +5,7 @@
 //! 可观察保证：中止的调用报告 `aborted`、已发起的 provider 刷新收到取消信号、放弃后可以重新
 //! 启动刷新。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

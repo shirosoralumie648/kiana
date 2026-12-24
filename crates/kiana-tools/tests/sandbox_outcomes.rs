@@ -9,7 +9,7 @@
 //! relay 级的真实 kill 测试在 `kiana-sandbox/tests/execution_policy.rs`
 //! （`relay_killed_after_start_is_unconfirmed`）；这里验证工具层如何消费这些状态。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

@@ -2,7 +2,7 @@
 //! 压缩条目（TS `newEntries.find(...)`），而不是刚追加的那条。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

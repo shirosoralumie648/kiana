@@ -1,7 +1,6 @@
 //! `model-runtime-images.test.ts` 的移植（7 个用例）。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

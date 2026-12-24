@@ -7,7 +7,7 @@
 //! - review 写入/回读失败时整个 Work 被判 reject；
 //! - staged Work 拒绝 resumable 与隔离工作区启动。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::providers::faux::{

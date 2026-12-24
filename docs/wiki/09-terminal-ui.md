@@ -125,7 +125,7 @@ Unix PTY 排版矩阵使用正式终端入口、隔离档案和本机模拟模�
 在构建主程序后，指定 `KIANA_TEST_BIN` 指向刚构建的 `kiana`，运行以下回归。Python 用例使用临时目录和本机模拟模型。Rust 终端用例在 Unix PTY 上运行。单独测量启动速度时使用 `--ignored --nocapture` 并注明构建类型。
 
 ```bash
-cargo test -p kiana-coding-agent --test u3_terminal
+cargo test -p kiana-coding-agent --tests -- u3_terminal::
 python3 scripts/test_agent_tui.py
 python3 scripts/test_agent_preferences.py
 python3 scripts/test_interaction_tui.py

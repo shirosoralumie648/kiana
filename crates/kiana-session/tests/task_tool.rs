@@ -1,6 +1,6 @@
 //! W-01：模型可见 `task` 工具垂直切片（ADR-007）。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

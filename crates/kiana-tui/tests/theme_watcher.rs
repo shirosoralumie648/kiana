@@ -8,7 +8,7 @@
 //!
 //! 一次写入只应产生一次去抖重载；之后回调计数必须保持不变。
 
-mod theme_common;
+use crate::theme_common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

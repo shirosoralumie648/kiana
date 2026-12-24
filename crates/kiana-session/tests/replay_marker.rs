@@ -4,7 +4,7 @@
 //! 旧实现把“已重放”标记写在请求之前，任何失败都会永久抑制重放。成功重放后才写
 //! `kiana.recovery-replay`（dispatched），且重试不会重复写 intent。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::{ReadonlySessionManager, SessionEntry, SessionManager};

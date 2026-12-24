@@ -1,6 +1,6 @@
 //! `regressions/3688-tree-cancel-compacting.test.ts` 的 Rust 移植（issue #3688）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ext_api::events::{ExtensionEventKind, ExtensionEventResult, SessionBeforeTreeResult};

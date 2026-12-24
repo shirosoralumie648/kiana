@@ -3,8 +3,7 @@
 //! TS mock 了 `openai` SDK；Rust 用 [`harness`] 的 mock HTTP 客户端（请求立即 400），
 //! `onPayload` 在发请求前同步捕获 payload。逐模型遍历用例合并为循环（断言不变）。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::{Arc, Mutex};
 

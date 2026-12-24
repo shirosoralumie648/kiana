@@ -1,7 +1,7 @@
 //! `test/agent-session-dynamic-tools.test.ts`：动态工具注册与来源元数据。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::Arc;
 

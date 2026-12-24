@@ -40,9 +40,9 @@
 ## 可执行验证门禁
 
 ```bash
-cargo test --locked -p kiana-session --test task_tool --test subagent_read_scope --test work_ops_and_worktree
+cargo test --locked -p kiana-session --tests -- task_tool:: subagent_read_scope:: work_ops_and_worktree::
 cargo test --locked -p kiana-session --lib subagent::nested_scope
-cargo test --locked -p kiana-sandbox --test execution_policy
+cargo test --locked -p kiana-sandbox --tests -- execution_policy::
 ```
 
 未来发布测试在前述任务及工作树入口验证 A/B 互换工作树、错误 Run 控制、嵌套工具、权限撤回与拒绝、相同信任域缓存命中、跨信任域缓存隔离、构建进程总量上限及活跃分片清理保护。在两种缓存路径分别并发跑至少 3 个 Worker，记录峰值框架 RSS、目录占用和阻塞，验证 §11.1 的参考机预算及组合版本再验收。

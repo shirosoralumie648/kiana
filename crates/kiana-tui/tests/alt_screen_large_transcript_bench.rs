@@ -6,7 +6,7 @@
 //! 本基准只测备用屏渲染管线的帧成本，不依赖具体组件的排版细节），并在无输出终端上跑
 //! 稳态/滚行/流式/宽度变化四种场景。
 //!
-//! 运行：`cargo test -p kiana-tui --test alt_screen_large_transcript_bench -- --ignored --nocapture`
+//! 运行：`cargo test -p kiana-tui --tests -- alt_screen_large_transcript_bench:: --ignored --nocapture`
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

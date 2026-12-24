@@ -1,6 +1,6 @@
 //! 验证集成请求进行中取消时及时收尾并保护写盘状态。
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;

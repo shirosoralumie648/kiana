@@ -1,6 +1,6 @@
 #![cfg(all(unix, any(target_arch = "x86_64", target_os = "macos")))]
 
-mod ops_support;
+use crate::ops_support;
 
 use std::fs;
 use std::io;

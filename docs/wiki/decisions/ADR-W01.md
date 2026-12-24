@@ -49,9 +49,9 @@
 当前基线可运行以下测试，覆盖事务单写、迁移故障点 C1–C4、备份回退以及协议侧双客户端竞争。
 
 ```bash
-cargo test -p kiana-session --test work_d0_ledger_migration
-cargo test -p kiana-server --test protocol_v3_leases_and_cas
-cargo test -p kiana-server --test dual_client_cas_race
+cargo test -p kiana-session --tests -- work_d0_ledger_migration::
+cargo test -p kiana-server --tests -- protocol_v3_leases_and_cas::
+cargo test -p kiana-server --tests -- dual_client_cas_race::
 ```
 
 G0 `DUR-01/03`、G2 `ORCH-01` 与 G5 `COMP-01` 发布时，在上述迁移与双端测试入口补齐真实二进制夹具并重跑。以独立 Desktop/CLI 客户端并发争写，期望一个修订和一个终态事件。提交后应答前停进程，重启后同键返回原收据，改参重发被拒，旧 Owner/旧 Run 的迟到回执只归档。对 legacy 数据演练 dry-run、切换、重开、备份回滚及版本前后的只读访问，核对源摘要、同槽位唯一提交线以及零重复副作用。将测试产物中的请求、修订、事件序号和迁移收据关联存证。原 Master PRD v2.2 对应章节，仅供历史追溯

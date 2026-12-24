@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use crate::u3_terminal_support::{MODEL, Sandbox, Terminal, frames};
+use crate::u3_terminal::u3_terminal_support::{MODEL, Sandbox, Terminal, frames};
 
 const WIDTHS: [u16; 4] = [60, 80, 120, 200];
 const ROWS: u16 = 30;
@@ -353,12 +353,12 @@ fn mock(request: &Request) -> ResponseTemplate {
     let data: Value = request.body_json().expect("terminal fixture request");
     let messages = data["messages"].as_array().unwrap();
     if messages.iter().any(|msg| msg["role"] == "tool") {
-        return crate::completion_chunk(
+        return crate::u3_terminal::completion_chunk(
             json!({"content": format!("{TABLE}\n\nGeometry complete.")}),
             "stop",
         );
     }
-    crate::completion(request)
+    crate::u3_terminal::completion(request)
 }
 
 fn run_case(provider: &str, width: u16, language: Language) {

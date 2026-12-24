@@ -1,7 +1,7 @@
 //! 使用临时的配置文件验证会话沿用 `SettingsManager` 的层栈与合并结果。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::fs;
 use std::path::Path;

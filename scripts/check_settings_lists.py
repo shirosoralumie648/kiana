@@ -99,7 +99,7 @@ def check(root=ROOT):
     body = (root / SNAPSHOT).read_text(encoding="utf-8").split("---\n", 2)[2]
     listed = {line.split()[0] for line in body.splitlines()[1:] if line.strip()}
     refresh = ("运行 INSTA_UPDATE=always cargo test --locked -p kiana-coding-agent "
-               "--test config_env_e2e doctor_env_lists_and_masks，再核对差异")
+               "--tests -- doctor_env_lists_and_masks，再核对差异")
     for name in sorted(n for n, internal in entries.items() if not internal and n not in listed):
         errors.append(f"{name} 已登记，但 {SNAPSHOT} 里没有。{refresh}")
     for name in sorted(listed - set(entries)):

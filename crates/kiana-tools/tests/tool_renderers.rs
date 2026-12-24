@@ -10,7 +10,7 @@
 
 #![cfg(feature = "tui")]
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

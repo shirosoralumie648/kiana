@@ -4,8 +4,7 @@
 //! `{baseUrl}/chat/completions` 的请求（黄金值来自 TS 参考实现的探针：
 //! 请求体、header 集合与错误文本均逐字对齐，只省略 SDK 的 `x-stainless-*` 遥测头）。
 
-#[path = "fixtures/api-classifier-images/mock_http.rs"]
-mod mock_http;
+use crate::mock_http_support as mock_http;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

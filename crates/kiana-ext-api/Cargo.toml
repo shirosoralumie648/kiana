@@ -1,5 +1,6 @@
 [package]
 name = "kiana-ext-api"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,3 +28,6 @@ kiana-tui = { workspace = true, optional = true }
 kiana-session-core = { workspace = true }
 kiana-config = { workspace = true }
 kiana-core = { workspace = true }
+
+[[test]]
+name = "suite"

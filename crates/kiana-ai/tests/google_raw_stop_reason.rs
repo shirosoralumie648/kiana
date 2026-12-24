@@ -1,7 +1,5 @@
 //! `test/google-raw-stop-reason.test.ts` 的移植（wiremock 直接提供 SSE chunk）。
 
-mod common;
-
 use std::sync::{Arc, Mutex};
 
 use kiana_ai::api::google_generative_ai::{GoogleOptions, stream as stream_google_generative_ai};

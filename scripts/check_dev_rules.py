@@ -171,7 +171,9 @@ def check_table_errors(root, names):
         if "--test" in run:
             crate = run[run.index("-p") + 1]
             for at, word in enumerate(run):
-                target = f"crates/{crate}/tests/{run[at + 1]}" if word == "--test" else None
+                # 过滤名 `文件::测试` 写错了会跑 0 条，照样返回成功。
+                name = run[at + 1] if word == "--test" else word.split("::")[0] if "::" in word else None
+                target = name and f"crates/{crate}/tests/{name}"
                 if target and f"{target}.rs" not in names and f"{target}/main.rs" not in names:
                     yield f"{where}：没有测试 {target}.rs"
 

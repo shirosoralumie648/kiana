@@ -1,6 +1,6 @@
 //! TS: `test/cache-stats.test.ts`（11 例）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

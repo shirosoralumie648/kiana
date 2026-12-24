@@ -7,7 +7,7 @@
 //!   UTF-16 码元。
 //! - `{ ...span, metrics: undefined }` 用 [`TracingOnlySpan`] 包装复刻。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::Arc;
 

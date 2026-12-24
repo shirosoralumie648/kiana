@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use kiana_telemetry::capture::{CAPTURE_MESSAGE_CONTENT_ENV, DEFAULT_CONTENT_CAPTURE_MAX_CHARS};
 use kiana_telemetry::otel::{

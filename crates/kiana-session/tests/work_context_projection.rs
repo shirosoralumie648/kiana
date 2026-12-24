@@ -9,9 +9,8 @@
 //! 断言：A 的请求只包含 A 的 canary、不包含 B 的 secret；持久化时间线（agent
 //! history）不被删改；`ContextRevision` 记录本次过滤与其来源条目。
 
-mod common;
-#[path = "common/large_stack.rs"]
-mod large_stack;
+use crate::common;
+use crate::large_stack;
 
 use common::*;
 use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};

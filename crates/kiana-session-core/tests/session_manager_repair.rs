@@ -9,7 +9,7 @@
 //!
 //! 所有用例都在 `tempfile` 临时目录中进行。
 
-mod common;
+use crate::common;
 
 use common::temp_dir;
 use kiana_session_core::session_manager::{

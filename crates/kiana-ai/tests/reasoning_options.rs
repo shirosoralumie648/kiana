@@ -1,7 +1,5 @@
 //! 移植 `packages/ai/test/reasoning-options.test.ts`（`getEffortThinkingLevelMap`）。
 
-mod model_data_support;
-
 use kiana_ai::model_catalog::reasoning_options::{
     ModelsDevReasoningOption, get_effort_thinking_level_map,
 };

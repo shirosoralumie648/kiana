@@ -72,6 +72,8 @@ jobs:
           done
           python3 -B -m unittest discover -s cloud/test -p '*_test.py'
           node --test crates/kiana-evals/docker/*.test.mjs
+      - name: Check that every test file is run somewhere
+        run: python3 -B scripts/check_tests_wired.py
       - name: Check architecture boundaries and size limits (5/5 full suite)
         run: python3 scripts/check_architecture.py
       - name: Check that development rules stay short, sourced and enforced
@@ -505,7 +507,7 @@ jobs:
           export KIANA_TEST_BIN="$KIANA_BIN" KIANA_CHROME="$(command -v google-chrome)"
           export KIANA_PLAYWRIGHT="$GITHUB_WORKSPACE/cloud/node_modules/playwright/index.mjs"
           test -f "$KIANA_PLAYWRIGHT" && test -x "$KIANA_CHROME"
-          # Two of them need files that this repository does not hold.
+          # Two of them need files that this repository does not hold. check_tests_wired.py says why.
           ls scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
             | xargs node --test --test-concurrency=2
       - name: Build and test the TypeScript SDK

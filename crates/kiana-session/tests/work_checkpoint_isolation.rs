@@ -4,9 +4,8 @@
 //! checkpoint 只能回放到 A；B 的请求不得看到 A 的摘要，A 回到焦点后仍以自己的
 //! checkpoint 为基线；LegacyChat 仍写全局 compaction。
 
-mod common;
-#[path = "common/large_stack.rs"]
-mod large_stack;
+use crate::common;
+use crate::large_stack;
 
 use std::sync::{Arc, Mutex};
 

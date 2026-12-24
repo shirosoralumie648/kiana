@@ -13,7 +13,7 @@
 //! 正式用例调用后者；另一个用例用**不依赖 transformMessages** 的等价断言锁定同一批输入在
 //! Rust 类型下的行为（`null`/缺失 `content` 的宽松解析），保证这些回归不会在 Rust 侧悄悄消失。
 
-mod common;
+use crate::common;
 
 use common::messages::minimal_tool_result;
 use kiana_ai::types::{Message, Model, ToolResultMessage};

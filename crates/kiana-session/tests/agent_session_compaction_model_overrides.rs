@@ -4,7 +4,7 @@
 //! 未移植的用例：`captures model identity before awaiting summarization auth` 需要在
 //! `ModelRuntime::getAuth` 上做 spy（Rust 没有等价的可注入点）。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

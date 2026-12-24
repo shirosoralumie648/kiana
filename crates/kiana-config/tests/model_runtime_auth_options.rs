@@ -3,8 +3,7 @@
 //! 另含 `sdk-client-identity.test.ts` 中 2 个 OpenCode session 头用例（改写到
 //! `ModelRuntime::prepare_request`，因为 SDK 会话装配不在本单元范围内）。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

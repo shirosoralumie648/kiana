@@ -1,6 +1,6 @@
 //! Black-box coverage of file operations through the daemon protocol.
 
-mod common;
+use crate::common;
 
 use common::{Daemon, RESULT, TempDir, assert_error};
 use serde_json::json;

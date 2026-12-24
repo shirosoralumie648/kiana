@@ -3,7 +3,7 @@
 //! TS 里这些用例 `skipIf(!API_KEY)`，用真实 provider 生成分支摘要；Rust 版按交付要求
 //! 改用 faux provider（摘要文本由 faux 响应提供），因此全部用例都会运行。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};

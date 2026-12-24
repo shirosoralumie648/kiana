@@ -3,6 +3,7 @@
 //! 这里不依赖 wiremock：一个手写的 tokio TCP collector 足够验证请求行、Content-Type 与
 //! JSON 载荷。gRPC 的帧/路径由 `otel::proto` 与 `otel::exporter` 的单元测试覆盖。
 
+use crate::common;
 use indexmap::IndexMap;
 use kiana_telemetry::index::MetricKind;
 use kiana_telemetry::index::{
@@ -13,7 +14,6 @@ use kiana_telemetry::otel::{ExportTraceServiceRequest, OtlpConfig, OtlpExporter,
 use kiana_telemetry::{ContentCapture, InMemoryTelemetryContext};
 use serde_json::Value;
 use tokio::net::TcpListener;
-mod common;
 
 use common::collector::spawn_collector;
 

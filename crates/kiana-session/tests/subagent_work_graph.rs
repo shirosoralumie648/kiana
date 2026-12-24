@@ -1,6 +1,6 @@
 //! Phase 3：Work Graph 从 durable 账本投影。
 
-mod common;
+use crate::common;
 
 use common::{HarnessOptions, create_harness, run};
 use kiana_session::agent_definition::builtin_agent_definitions;

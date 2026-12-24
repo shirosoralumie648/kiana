@@ -1,5 +1,4 @@
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use base64::Engine as _;
 use harness::{MockHttpClient, MockResponse, context};

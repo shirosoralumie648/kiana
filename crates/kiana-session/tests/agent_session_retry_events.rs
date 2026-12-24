@@ -2,7 +2,7 @@
 //! 其余重试用例见 `agent_session_retry.rs` 与 `agent_session_retry_events_extra.rs`。
 #![allow(clippy::collapsible_if)]
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

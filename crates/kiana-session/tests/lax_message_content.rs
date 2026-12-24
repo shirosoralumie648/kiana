@@ -4,8 +4,8 @@
 //! 归一为 `[]`，保证渲染、压缩与 provider 转换永远不会看到 `null`（issues #6259、#6276）。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-mod session_support;
+use crate::common;
+use crate::session_support;
 
 use std::sync::Arc;
 

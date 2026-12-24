@@ -109,7 +109,7 @@ mod pty {
         let (_master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
         let before = termios(slave.as_raw_fd());
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "pty::panic_child", "--nocapture"])
+            .args(["--exact", test_name!("panic_child"), "--nocapture"])
             .env(CHILD, "1")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .output()

@@ -493,7 +493,7 @@ fn panicking_renderer_produces_no_stderr() {
     let output = std::process::Command::new(std::env::current_exe().expect("current exe"))
         .args([
             "--exact",
-            "panicking_renderer_produces_no_stderr",
+            test_name!("panicking_renderer_produces_no_stderr"),
             "--nocapture",
         ])
         .env(CHILD_ENV, "1")

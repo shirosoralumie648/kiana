@@ -1,6 +1,6 @@
 //! Local-model experiments on the real branch-summary and compaction paths.
 
-mod common;
+use crate::common;
 #[path = "compaction_replay/branch.rs"]
 mod compaction_replay_branch;
 #[path = "compaction_replay/update.rs"]

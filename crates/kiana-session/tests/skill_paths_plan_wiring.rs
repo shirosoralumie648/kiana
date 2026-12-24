@@ -1,8 +1,7 @@
 //! 第 5/6 周：`paths` 技能可见性使用**会话 cwd**；plan 状态恢复与 pruning 保护接线。
 
-mod common;
-#[path = "common/large_stack.rs"]
-mod large_stack;
+use crate::common;
+use crate::large_stack;
 
 use common::*;
 use indexmap::IndexMap;

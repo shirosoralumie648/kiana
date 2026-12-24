@@ -1,6 +1,6 @@
 //! `theme-picker.test.ts` 的逐条移植。
 
-mod theme_common;
+use crate::theme_common;
 
 use kiana_tui::theme::{
     ThemeInfo, get_available_themes, get_available_themes_with_paths, set_registered_themes,

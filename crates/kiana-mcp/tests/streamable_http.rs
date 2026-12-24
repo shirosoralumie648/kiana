@@ -10,7 +10,7 @@
 //! 服务器与请求记录来自 `tests/support/mod.rs`（`test/helpers.ts` 的移植：绑定 127.0.0.1:0、
 //! `readBody`、`closeServers`）。
 
-mod support;
+use crate::support;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,7 +47,6 @@ pub fn id_matches(message: &Value, id: f64) -> bool {
 pub struct Harness {
     messages: Mutex<UnboundedReceiver<Value>>,
     errors: Mutex<UnboundedReceiver<McpTransportError>>,
-    closes: UnboundedReceiver<()>,
     transport: Arc<StreamableHttpTransport>,
 }
 
@@ -55,7 +54,6 @@ impl Harness {
     pub fn new(transport: StreamableHttpTransport) -> Arc<Self> {
         let (message_tx, message_rx) = unbounded_channel();
         let (error_tx, error_rx) = unbounded_channel();
-        let (close_tx, close_rx) = unbounded_channel();
         transport.on_message(Arc::new(move |message: &Value| {
             let _ = message_tx.send(message.clone());
             Ok(())
@@ -64,14 +62,9 @@ impl Harness {
             let _ = error_tx.send(error.clone());
             Ok(())
         }));
-        transport.on_close(Arc::new(move || {
-            let _ = close_tx.send(());
-            Ok(())
-        }));
         Arc::new(Harness {
             messages: Mutex::new(message_rx),
             errors: Mutex::new(error_rx),
-            closes: close_rx,
             transport: Arc::new(transport),
         })
     }
@@ -136,14 +129,6 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-    }
-
-    /// 等 close 事件。
-    pub async fn next_close(&mut self) {
-        tokio::time::timeout(Duration::from_secs(10), self.closes.recv())
-            .await
-            .expect("close event")
-            .expect("close channel");
     }
 }
 

@@ -1,6 +1,6 @@
 //! WP20 集成命令、手动审查记录和 worktree 生命周期验收。
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1,5 +1,6 @@
 [package]
 name = "kiana-session"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -60,3 +61,21 @@ base64 = { workspace = true }
 futures = { workspace = true }
 insta = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "suite_agent"
+
+[[test]]
+name = "suite_rules"
+
+[[test]]
+name = "suite_session"
+
+[[test]]
+name = "suite_work"
+
+[[test]]
+name = "background_limits"
+
+[[test]]
+name = "background_concurrency"

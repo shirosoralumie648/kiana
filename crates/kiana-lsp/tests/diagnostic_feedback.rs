@@ -15,7 +15,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(4);
 async fn start(scenario: &str, root: &Path) -> LspClient {
     let command = std::env::current_exe().unwrap();
     let mut config = LspServerConfig::new(command.to_str().unwrap());
-    config.args = ["--exact", "diagnostic_feedback_server"]
+    config.args = ["--exact", test_name!("diagnostic_feedback_server")]
         .map(str::to_owned)
         .to_vec();
     config.env.insert(

@@ -1,6 +1,6 @@
 //! `keybinding-hints.ts` 的测试。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use kiana_tui::theme::ThemeColor;
 use kiana_tui::ui_kit::{

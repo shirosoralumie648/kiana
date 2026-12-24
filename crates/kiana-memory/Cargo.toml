@@ -1,5 +1,6 @@
 [package]
 name = "kiana-memory"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,3 +24,6 @@ dirs = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 filetime = { workspace = true }
+
+[[test]]
+name = "suite"

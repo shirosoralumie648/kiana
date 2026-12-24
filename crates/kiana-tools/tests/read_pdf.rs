@@ -1,4 +1,4 @@
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -190,7 +190,7 @@ async fn read_pdf_guards() {
         }
 
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "read_pdf_guards"])
+            .args(["--exact", test_name!("read_pdf_guards")])
             .env(CHILD, "1")
             .env("PATH", temp.path())
             .current_dir(temp.path())
@@ -290,7 +290,7 @@ async fn read_pdf_tool_records_non_text() {
         fake_renderer(temp.path());
         // Use a child so this test can set PATH without mutating the test runner's environment.
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "read_pdf_tool_records_non_text"])
+            .args(["--exact", test_name!("read_pdf_tool_records_non_text")])
             .env(CHILD, "1")
             .env("PATH", temp.path())
             .output()

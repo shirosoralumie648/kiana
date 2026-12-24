@@ -1,6 +1,6 @@
 //! `theme-export.test.ts` 的逐条移植。
 
-mod theme_common;
+use crate::theme_common;
 
 use std::path::PathBuf;
 

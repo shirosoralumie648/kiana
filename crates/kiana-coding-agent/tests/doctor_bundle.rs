@@ -1,6 +1,6 @@
 //! Process-level checks for the support ZIP and its redaction boundary.
 
-mod ops_support;
+use crate::ops_support;
 
 use std::collections::BTreeMap;
 use std::fs;

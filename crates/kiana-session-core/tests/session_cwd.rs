@@ -4,7 +4,7 @@
 //! 无法依赖该模块，这里改为直接验证同一路径上的 `assertSessionCwdExists` 抛出
 //! `MissingSessionCwdError`（session-cwd.ts 自身的契约）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_cwd::{

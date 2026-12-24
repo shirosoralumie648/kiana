@@ -90,7 +90,8 @@ class DevRules(unittest.TestCase):
 
     def test_check_table_points_at_real_targets_and_ci(self):
         table = devloop.CHECKS
-        self.assertIn("没有测试", self.errors(table, '"--test", "env_registry"', '"--test", "gone"'))
+        self.assertIn("没有测试", self.errors(table, '"--test", "suite_settings"', '"--test", "gone"'))
+        self.assertIn("没有测试", self.errors(table, '"env_registry::"', '"gone::"'))
         self.assertIn("CI 没有兜底", self.errors(table, "scripts/check_i18n_catalog.py", "scripts/precheck.py"))
         self.assertIn("CI 没有兜底", self.errors(check_dev_rules.GATE, "run: python3 -B scripts/check_settings_lists.py", "run: true"))
 

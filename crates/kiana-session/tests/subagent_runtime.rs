@@ -10,7 +10,7 @@
 //! - terminal 竞争只有一个赢家；
 //! - isolation baseline/delta 用 `git apply` 字节一致重放。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

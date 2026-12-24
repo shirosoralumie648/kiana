@@ -2,7 +2,7 @@
 //!
 //! 三个层级：openai-completions / openai-responses / Bedrock。
 
-mod common;
+use crate::common;
 
 #[path = "fixtures/api-openai/mock_http.rs"]
 mod mock_http;

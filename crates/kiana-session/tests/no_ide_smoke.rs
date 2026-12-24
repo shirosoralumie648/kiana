@@ -1,6 +1,6 @@
 //! 在无 IDE、无 Git 快照时经会话入口运行工具和集成命令。
 
-mod common;
+use crate::common;
 
 use std::fs;
 

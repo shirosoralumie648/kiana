@@ -1,7 +1,6 @@
 //! `openai-responses-cache-affinity-e2e.test.ts`（真实 OpenAI API，需要 `OPENAI_API_KEY`）。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::openai_responses::OpenAIResponsesOptions;
 use kiana_ai::types::StreamOptions;

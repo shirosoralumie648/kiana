@@ -1,5 +1,6 @@
 [package]
 name = "kiana-tools"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -59,3 +60,9 @@ windows-sys.workspace = true
 [dev-dependencies]
 filetime = { workspace = true }
 insta = { workspace = true }
+
+[[test]]
+name = "suite_files"
+
+[[test]]
+name = "suite_shell"

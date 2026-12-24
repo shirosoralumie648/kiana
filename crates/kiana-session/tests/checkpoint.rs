@@ -8,8 +8,6 @@
 //! - nested git repo 拒绝恢复；restore 失败可回滚（用成功恢复后的显式 rollback 验证）；
 //! - retention 不删活跃 checkpoint，用父目录 `(dev, ino)` 区分删除与未挂载。
 
-mod common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

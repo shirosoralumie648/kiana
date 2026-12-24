@@ -2,7 +2,7 @@
 //!
 //! 每个 `it` 的标题原样保留在测试函数文档注释里。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

@@ -112,7 +112,7 @@ async fn bubblewrap_workspace_home_keeps_credentials_masked() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "bubblewrap_workspace_home_keeps_credentials_masked",
+                test_name!("bubblewrap_workspace_home_keeps_credentials_masked"),
             ])
             .env(CHILD, "1")
             .env("HOME", home.path())

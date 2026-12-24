@@ -116,7 +116,7 @@ fn every_kiana_env_literal_is_registered() {
         "Unregistered KIANA environment names:\n{}\n\
          Add each one to ENV_REGISTRY in crates/kiana-config/src/settings/env_registry.rs, in \
          alphabetical order. Public names also need a new doctor_env snapshot:\n\
-         INSTA_UPDATE=always cargo test --locked -p kiana-coding-agent --test config_env_e2e",
+         INSTA_UPDATE=always cargo test --locked -p kiana-coding-agent --tests -- config_env_e2e::",
         missing.join("\n")
     );
 }

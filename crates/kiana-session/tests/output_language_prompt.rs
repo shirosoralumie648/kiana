@@ -1,6 +1,6 @@
 //! Output language overrides and settings are reflected in the dynamic system prompt.
 
-mod common;
+use crate::common;
 
 use common::*;
 

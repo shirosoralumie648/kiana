@@ -1,6 +1,6 @@
 //! `kiana-logo.ts` 的测试。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use kiana_tui::colors::{Color, TerminalColorMode, background_ansi, foreground_ansi, rgb_color};
 use kiana_tui::ui_kit::{kiana_logo_lines, kiana_wordmark, supports_kiana_logo};

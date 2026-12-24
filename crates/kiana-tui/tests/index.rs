@@ -1,6 +1,6 @@
 //! `index.rs` 再导出面的编译/可用性测试。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use kiana_tui::Component;
 use kiana_tui::ui_kit::{

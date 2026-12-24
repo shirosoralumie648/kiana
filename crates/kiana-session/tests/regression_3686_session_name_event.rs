@@ -1,7 +1,7 @@
 //! `regressions/3686-session-name-event.test.ts` 的 Rust 移植（regression #3686）。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

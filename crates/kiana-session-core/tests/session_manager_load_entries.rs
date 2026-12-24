@@ -1,6 +1,6 @@
 //! TS: `test/session-manager/load-entries.test.ts`（13 例）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

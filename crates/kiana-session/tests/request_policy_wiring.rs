@@ -4,7 +4,7 @@
 //! `AgentSession` + **自定义 stream_fn**（SDK/嵌入路径），验证
 //! `standard_stream_function` 没有绕过 `apply_session_request_policy`。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

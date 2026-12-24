@@ -17,7 +17,7 @@
 
 #[path = "remote_common/env_conformance/mod.rs"]
 mod env_conformance;
-mod remote_common;
+use crate::remote_common;
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;

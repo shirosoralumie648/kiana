@@ -1,7 +1,7 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)] // TestEnv serializes mutation of shared process variables.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;

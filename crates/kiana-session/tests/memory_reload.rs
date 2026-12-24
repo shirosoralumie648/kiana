@@ -1,6 +1,6 @@
 //! WP11-AC12 的会话记忆快照刷新。
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 

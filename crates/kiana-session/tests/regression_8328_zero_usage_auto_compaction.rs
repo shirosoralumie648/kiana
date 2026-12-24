@@ -1,6 +1,6 @@
 //! `test/suite/regressions/8328-zero-usage-auto-compaction.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::types::AgentMessage;

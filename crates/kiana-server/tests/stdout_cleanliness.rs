@@ -9,7 +9,7 @@
 //!
 //! Rust 侧等价的被测对象是 stage-8 的 `kiana` 二进制（ca-cli），因此这些用例 `#[ignore]`，
 //! 设置 `KIANA_BIN=/path/to/kiana` 后可用
-//! `cargo test -p kiana-server --test stdout_cleanliness -- --ignored` 验证。
+//! `cargo test -p kiana-server --tests -- stdout_cleanliness:: --ignored` 验证。
 //!
 //! **有意省略的断言**：TS 通过临时 `settings.json` 的 `packages` + `npmCommand` 伪造
 //! `changed 1 package in 471ms` / `found 0 vulnerabilities` 两行 npm chatter，用来证明

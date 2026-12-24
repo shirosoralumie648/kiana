@@ -1,6 +1,6 @@
 //! `test/suite/regressions/11227-recovery-omits-tool-results.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

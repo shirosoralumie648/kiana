@@ -11,7 +11,7 @@
 //! 因此“JSON 兼容值”集合天然成立；“非 JSON 类型不可表达”由类型系统保证（函数 / `Date` 无法变成
 //! `Value`）。下面把每条**运行期**断言逐条移植，并把类型级断言写成等价的编译期/运行期检查。
 
-mod common;
+use crate::common;
 
 use common::messages::{minimal_tool_result, tool_result_base};
 use kiana_ai::types::{Message, ToolResultMessage, Usage};

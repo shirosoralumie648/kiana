@@ -1,6 +1,6 @@
 //! 验证会话公开的 cwd 读取接口跟随内建 bash 工具。
 
-mod common;
+use crate::common;
 
 use std::fs;
 

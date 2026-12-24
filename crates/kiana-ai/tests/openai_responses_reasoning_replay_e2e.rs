@@ -1,7 +1,6 @@
 //! `openai-responses-reasoning-replay-e2e.test.ts`（真实 OpenAI/Anthropic API）。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use std::sync::{Arc, Mutex};
 

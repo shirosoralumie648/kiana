@@ -1,6 +1,6 @@
 //! 第 8 周深度接线：context report API 与手动压缩的 CondensationEvent。
 
-mod common;
+use crate::common;
 
 use common::{HarnessOptions, create_harness, faux_text_response, run, settings_from_json};
 use kiana_agent_core::context_report::{

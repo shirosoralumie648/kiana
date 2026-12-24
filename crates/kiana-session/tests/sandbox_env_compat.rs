@@ -23,7 +23,12 @@ fn run_case(case: &str, workspace: &Path, vars: &[(&str, &OsStr)]) -> Value {
             "sandbox-env-worker",
         ])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "legacy_env_worker", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            test_name!("legacy_env_worker"),
+            "--ignored",
+            "--nocapture",
+        ])
         .env_clear()
         .env("KIANA_WP08_WORKER", case)
         .current_dir(workspace)

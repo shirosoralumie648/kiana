@@ -3,7 +3,7 @@
 //! 差异：TS 的 `{...chatModel, type: "embedding"}` 在 Rust 的 [`AnyModel`] 枚举里无法表示
 //! （见 `models/store.rs` 的说明）；用 serde 反序列化断言未知类型的处理替代。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::Arc;
 

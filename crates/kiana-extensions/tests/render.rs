@@ -11,8 +11,7 @@
 //!   原有 49 项来自 Node 运行 TS 参考实现的 `getThemeByName("dark").getFgAnsi(token)`。
 //!   新增的 5 个驾驶舱 token 使用内置 dark 主题的 fallback 颜色字节。
 
-#[path = "support/truecolor.rs"]
-mod truecolor;
+use crate::truecolor;
 
 use std::rc::Rc;
 
@@ -167,7 +166,9 @@ fn editor_subclass_super_render_and_border_color() {
 
 #[test]
 fn theme_tokens_match_the_dark_fixture_and_the_rust_theme() {
-    if !truecolor::run_in_truecolor("theme_tokens_match_the_dark_fixture_and_the_rust_theme") {
+    if !truecolor::run_in_truecolor(test_name!(
+        "theme_tokens_match_the_dark_fixture_and_the_rust_theme"
+    )) {
         return;
     }
     let _guard = theme_guard();
@@ -525,7 +526,7 @@ fn scroll_view_defaults_and_update_layout_request_render() {
 /// `BorderedLoader` / `DynamicBorder` 的组合面（`bordered-loader.ts`、`dynamic-border.ts`）。
 #[test]
 fn bordered_loader_and_dynamic_border_compose() {
-    if !truecolor::run_in_truecolor("bordered_loader_and_dynamic_border_compose") {
+    if !truecolor::run_in_truecolor(test_name!("bordered_loader_and_dynamic_border_compose")) {
         return;
     }
     let fixture = Fixture::new();
@@ -676,7 +677,7 @@ fn component_callbacks_run_with_the_component_as_this() {
 /// 缓存的主题引用跟随全局主题切换（TS 的模块 `Proxy`，`theme.ts:648-663`）。
 #[test]
 fn cached_theme_references_follow_theme_switches() {
-    if !truecolor::run_in_truecolor("cached_theme_references_follow_theme_switches") {
+    if !truecolor::run_in_truecolor(test_name!("cached_theme_references_follow_theme_switches")) {
         return;
     }
     let _guard = theme_guard();
@@ -832,7 +833,9 @@ fn box_clear_does_not_dispose_children() {
 /// `Proxy` 语义），`setTheme` 之后立即生效。
 #[test]
 fn dynamic_border_default_color_follows_theme_switches() {
-    if !truecolor::run_in_truecolor("dynamic_border_default_color_follows_theme_switches") {
+    if !truecolor::run_in_truecolor(test_name!(
+        "dynamic_border_default_color_follows_theme_switches"
+    )) {
         return;
     }
     let _guard = theme_guard();

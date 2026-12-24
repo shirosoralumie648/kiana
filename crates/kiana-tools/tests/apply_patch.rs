@@ -8,7 +8,7 @@
 //! - 写失败回滚；
 //! - `tools.apply_patch.models` 的模型路由（只对配置的模型暴露 apply_patch）。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::collections::BTreeMap;
 use std::fs;

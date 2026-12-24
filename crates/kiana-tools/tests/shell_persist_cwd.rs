@@ -1,6 +1,6 @@
 //! WP05-S4a：通过真实 shell 验证持久 cwd、目录重置和退出码。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

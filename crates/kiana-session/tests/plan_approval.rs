@@ -1,6 +1,6 @@
 //! WP09 plan exit, approval facts, and replay.
 
-mod common;
+use crate::common;
 
 use std::any::Any;
 use std::fs::{self, OpenOptions};

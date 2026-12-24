@@ -9,8 +9,7 @@
 //! 实现，直接测底层契约 `clear_extension_cache()`。
 #![cfg(feature = "runtime")]
 
-#[path = "fixtures/extensions/support.rs"]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

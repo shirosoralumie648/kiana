@@ -2,7 +2,7 @@
 //!
 //! TS 用普通对象 + `vi.fn()`；Rust 用 [`models_support::TestProvider`] 与闭包捕获。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

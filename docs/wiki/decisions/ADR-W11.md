@@ -57,11 +57,11 @@ CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-server::acp::ru
 当前仓库回归入口分别覆盖 v1/v2 stdio、真实 `kiana-host` 初始化、v3 调度、CAS 及旧控制面兼容。
 
 ```bash
-cargo test -p kiana-server --test acp_stdio
-cargo test -p kiana-host --test host_acp
-cargo test -p kiana-server --test protocol_v3_dispatch
-cargo test -p kiana-server --test protocol_v3_leases_and_cas
-cargo test -p kiana-server --test protocol_v3_legacy_compat
+cargo test -p kiana-server --tests -- acp_stdio::
+cargo test -p kiana-host --tests -- host_acp::
+cargo test -p kiana-server --tests -- protocol_v3_dispatch::
+cargo test -p kiana-server --tests -- protocol_v3_leases_and_cas::
+cargo test -p kiana-server --tests -- protocol_v3_legacy_compat::
 ```
 
 发布 `ACP-01` 须使用真实 `kiana --acp` 与标准 v1/v2 客户端测试，并在 Zed、JetBrains、Neovim、VS Code 的已声明组合实机验证。跨重连重放同一 v2 prompt、旧键与冲突键、审批等待期间按粒度取消、跨端并发 Focus CAS、子会话权限边界、终端/文件回调、Follow `locations` 和真实外部 Agent Worktree 执行逐项检查。`DESK-01` 在同一宿主验证 Sidecar 断连后的只读与按水位恢复，同时从 ACP 观察同一 Turn 与 Work 的投影。记录真实二进制、客户端版本、运行命令、退出码及无密钥事件轨迹。本切片验收为文档检查，这组产品门禁为 `UNVERIFIED`。

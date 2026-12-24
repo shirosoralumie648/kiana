@@ -1,8 +1,8 @@
 //! WP05-AC19：无 UI 启动下的 shell 执行、诊断与 sweep 接口。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-mod session_support;
+use crate::common;
+use crate::session_support;
 
 use common::{
     HarnessOptions, create_harness, faux_text_response, get_tool_result, settings_from_json,

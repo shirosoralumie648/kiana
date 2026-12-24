@@ -141,7 +141,7 @@ fn profile_is_not_written_to_disk() {
 
     let scratch = tempdir().unwrap();
     let result = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "profile_is_not_written_to_disk"])
+        .args(["--exact", test_name!("profile_is_not_written_to_disk")])
         .env(WORKER_TEMP, scratch.path())
         .env("TMPDIR", scratch.path())
         .env("PATH", "/nonexistent")

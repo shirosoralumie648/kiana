@@ -9,7 +9,7 @@
 //! `AgentMessage = Standard | Custom(JsonObject)` 与公开 typed 字段限制，无法逐值表达；
 //! 见 `session_entry_to_context_messages` 的表示能力边界文档。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::types::{AssistantMessage, Usage, UsageCost};

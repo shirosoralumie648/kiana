@@ -559,7 +559,7 @@ fn sandbox_setup_failure_preserves_host_auth() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "sandbox_setup_failure_preserves_host_auth",
+            test_name!("sandbox_setup_failure_preserves_host_auth"),
             "--nocapture",
         ])
         .env(marker, "1")

@@ -1,7 +1,7 @@
 //! Node 内建 shim（设计 §6.1、§6.3、§7.3）：path/fs/child_process/os/url/util/
 //! zlib/readline/module/events/net/http，以及 §10.4 的四个 npm 回归。
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

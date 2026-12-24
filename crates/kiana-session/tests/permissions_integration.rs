@@ -5,7 +5,7 @@
 //! `set_permission_mode` 立即生效；`Deny` 规则永远优先于 `bypass`；结构化审批
 //! （AllowOnce / AllowAlways{Session|Local|Project} / Reject）与事件流。
 
-mod common;
+use crate::common;
 
 use common::*;
 use indexmap::IndexMap;

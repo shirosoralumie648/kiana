@@ -3,8 +3,7 @@
 //! TS 的 `streamSimple` + `onPayload` 抛错用于在发出请求前捕获 payload；Rust 的
 //! `onPayload` 不能抛错，因此用 mock HTTP 客户端让请求立即失败，payload 仍被同步捕获。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::{Arc, Mutex};
 

@@ -3,7 +3,7 @@
 //!
 //! 验证会话工厂透传配置、硬停后的 JSONL 配对，以及下一条用户输入能继续运行。
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::{Arc, Mutex};
 

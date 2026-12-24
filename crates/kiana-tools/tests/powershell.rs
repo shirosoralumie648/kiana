@@ -6,7 +6,7 @@
 //! `The powershell tool is only available on Windows.`），因此执行成功路径只在
 //! Windows 上断言；包装层（UTF-8 前缀、KIANA_* 注入）用脚本化操作跨平台覆盖。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::sync::{Arc, Mutex};
 

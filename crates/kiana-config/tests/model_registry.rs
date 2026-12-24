@@ -3,8 +3,7 @@
 //! TS 源：`packages/coding-agent/test/model-registry.test.ts`。规范：
 //! `docs/wiki/reference/spec/ca-config-models.md` §2.22（ModelRegistry）、§7.2（测试映射）。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::Arc;
 

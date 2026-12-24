@@ -3,7 +3,7 @@
 //! TS: `session-manager.ts#SessionManager.appendSessionInfo` / `#getSessionName` /
 //! `#newSession`（验收清单 §2.2.10、§9.2.2、§9.2.3）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::{

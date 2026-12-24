@@ -3,7 +3,7 @@
 //! 期望值由 TS 参考实现生成（node probe：`SessionManager.appendCompaction` /
 //! `appendUsage` 的对象字面量）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager, entry_json_string};

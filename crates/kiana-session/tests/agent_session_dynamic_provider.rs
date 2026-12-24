@@ -4,7 +4,7 @@
 //! 真正发往 provider 的 `model.baseUrl`（等价断言）。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::{Arc, Mutex};
 

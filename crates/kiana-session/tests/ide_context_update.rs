@@ -1,6 +1,6 @@
 //! 验证普通用户回合的 IDE 上下文更新时序。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

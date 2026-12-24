@@ -8,8 +8,6 @@
 //! - 文件 exists/non-empty/json-valid/json-exact/csv-columns 用代码判定；
 //! - 不可判定的 criterion 一律 `UNVERIFIED`，绝不静默通过。
 
-mod common;
-
 use std::fs;
 
 use kiana_session::acceptance::{

@@ -16,6 +16,7 @@
 //! `std::env::set_var` 在 Rust 2024 是 `unsafe`，且测试并行运行；所有用例用进程级互斥锁
 //! 串行化，并在结束时恢复环境变量。
 
+#[path = "codemode_support/mod.rs"]
 mod codemode_support;
 
 use std::sync::{Mutex, MutexGuard};

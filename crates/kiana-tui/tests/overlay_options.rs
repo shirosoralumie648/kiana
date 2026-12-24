@@ -9,8 +9,7 @@
 //!
 //! 参考实现：`tui.ts` 的 `resolveOverlayLayout` / `compositeOverlays`（本文件不改行为）。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::cell::Cell;
 use std::rc::Rc;

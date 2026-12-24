@@ -1,6 +1,6 @@
 //! 第 9 周：输入预检的零请求保证与 run summary 的 canonical 费用一致性。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::providers::faux::FauxModelDefinition;

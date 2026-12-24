@@ -1,6 +1,6 @@
 //! `test/suite/regressions/8935-parallel-preflight-abort.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

@@ -1,5 +1,6 @@
 [package]
 name = "kiana-lsp"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -30,3 +31,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[test]]
+name = "suite"

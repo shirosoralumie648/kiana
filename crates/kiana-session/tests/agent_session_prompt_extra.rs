@@ -6,7 +6,7 @@
 //!   `event.systemPromptOptions.sections`（对象身份）；Rust 事件按值传递，无等价语义。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

@@ -1,8 +1,8 @@
 //! `test/suite/agent-session-runtime.test.ts`：AgentSessionRuntime 的特征测试。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-mod session_support;
+use crate::common;
+use crate::session_support;
 
 use std::sync::{Arc, Mutex};
 
@@ -1024,7 +1024,11 @@ async fn refusing_a_busy_resume_keeps_the_current_session_usable() {
         let release_file = target_dir.path().join("writer-release");
         let mut child = WriterLeaseChild(
             std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .args(["--exact", "hold_session_writer_lease_child", "--nocapture"])
+                .args([
+                    "--exact",
+                    test_name!("hold_session_writer_lease_child"),
+                    "--nocapture",
+                ])
                 .env(WRITER_LEASE_CHILD_PATH, &target_session_file)
                 .env(WRITER_LEASE_CHILD_READY, &ready_file)
                 .env(WRITER_LEASE_CHILD_RELEASE, &release_file)

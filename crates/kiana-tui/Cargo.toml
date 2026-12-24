@@ -1,5 +1,6 @@
 [package]
 name = "kiana-tui"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -45,5 +46,13 @@ win32 = ["kiana-core/win32"]
 native = ["x11", "darwin", "win32"]
 
 [[test]]
-name = "native_clipboard"
-path = "tests/native_clipboard.rs"
+name = "suite_editor"
+
+[[test]]
+name = "suite_screen"
+
+[[test]]
+name = "suite_theme"
+
+[[test]]
+name = "uninitialized_theme"

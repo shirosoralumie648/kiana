@@ -884,8 +884,7 @@ fn requests_a_repaint_when_the_transient_scrollbar_hide_deadline_expires() {
 // 静默丢弃（reviewer finding：critical）。
 // ---------------------------------------------------------------------------
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use common::TestTerminal;
 use kiana_tui::tui::{

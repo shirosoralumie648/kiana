@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::run;
 use kiana_config::settings::SettingsManager;

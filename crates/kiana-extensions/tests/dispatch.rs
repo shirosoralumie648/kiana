@@ -2022,8 +2022,7 @@ fn extension_runner_is_send_and_sync() {
 // 端到端：真实 loader + JS 扩展（共享事件对象的就地修改、user_bash 桥、晚快照）
 // ===========================================================================
 
-#[path = "fixtures/extensions/support.rs"]
-mod support;
+use crate::support;
 
 use support::{LoaderHarness, temp_root, write_file};
 

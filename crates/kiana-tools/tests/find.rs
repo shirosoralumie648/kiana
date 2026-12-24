@@ -6,7 +6,7 @@
 //! （真实 `fd` 的 gitignore 行为由外部二进制的黄金用例覆盖）。
 //! 黄金文件由 TS 参考生成（`tests/fixtures/search-shell/behavior.golden.json`）。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::Path;
 use std::sync::Arc;

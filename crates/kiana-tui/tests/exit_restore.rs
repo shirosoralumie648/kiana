@@ -13,8 +13,7 @@
 //! 与 Kitty 弹出各恰好一次、Kitty 弹出先于 `?1049l`、输出以 `?1049l?25h` 结尾。
 //! 真正 `TuiAltScreen` 落地后，其 fixture 会用真实实现复跑同一组断言。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 #[path = "fixtures/exit_without_stop.rs"]
 mod exit_without_stop;
@@ -42,7 +41,7 @@ fn run_fixture(mode: FixtureMode) -> String {
     let output = Command::new(executable)
         .args([
             "--exact",
-            "exit_without_stop::exit_fixture_child",
+            test_name!("exit_without_stop::exit_fixture_child"),
             "--nocapture",
         ])
         .env("KIANA_EXIT_FIXTURE_MODE", mode.as_str())

@@ -63,7 +63,7 @@ fn sensitive_host_environment_is_not_visible_to_bash() {
     let exe = std::env::current_exe().expect("current test binary");
     let output = Command::new(exe)
         .arg("--exact")
-        .arg("child_reports_scrubbed_env")
+        .arg(test_name!("child_reports_scrubbed_env"))
         .arg("--nocapture")
         .env(CHILD_ENV, "1")
         .envs(

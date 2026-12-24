@@ -127,7 +127,7 @@ fn spawn(case: &str) -> (Sandbox, Terminal) {
         .env("NO_PROXY", "localhost,127.0.0.1")
         .env(CHILD, case)
         .current_dir(sandbox.project())
-        .args(["--exact", &format!("provider_login::{case}"), "--nocapture"]);
+        .args(["--exact", test_name!(case), "--nocapture"]);
     (sandbox, Terminal::spawn(command, 112, 30))
 }
 

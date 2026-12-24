@@ -17,7 +17,7 @@
 //!
 //! TS: packages/env/test/differential.test.ts
 
-mod remote_common;
+use crate::remote_common;
 
 use std::sync::Arc;
 use std::time::Duration;

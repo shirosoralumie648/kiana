@@ -1,6 +1,6 @@
 //! WP05-S3：验证 login shell、快照失败回退和旧 WSL stdin 的诊断通道。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -80,7 +80,7 @@ fn file_mode_0600() {
     const CHILD: &str = "KIANA_TEST_PASTE_MODE_0600";
     if std::env::var_os(CHILD).is_none() {
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "file_mode_0600", "--nocapture"])
+            .args(["--exact", test_name!("file_mode_0600"), "--nocapture"])
             .env(CHILD, "1")
             .output()
             .unwrap();

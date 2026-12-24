@@ -1,8 +1,7 @@
 //! `test/sdk-skills.test.ts`：resourceLoader 的技能暴露。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-mod session_support;
+use crate::session_support;
 
 use std::sync::Arc;
 

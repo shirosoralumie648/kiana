@@ -7,7 +7,7 @@
 //! - 两个并行写同一文件被串行化；
 //! - 成功写入后旧快照失效（按写出的字节重建基线）。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};

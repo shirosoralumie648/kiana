@@ -150,9 +150,9 @@ IndexedDB 与 Cloudflare Durable Objects 是移植阶段的浏览器和云运行
 
 ## 16. “`cargo test --workspace` 是最稳妥的验证方式吧？”
 
-它非常昂贵：测试二进制数量极多，`[profile.test]` 专门关闭了调试信息以避免占满磁盘。
-日常改动先用 `cargo test -p <crate>`；只有在合并/发布前才跑全量。
-证据：根 `Cargo.toml` 的 `[profile.test]` 注释、`docs/wiki/maintainer/onboarding.md`。
+它很贵，也不是 CI 的跑法。CI 用 nextest，每条测试一个进程。`cargo test` 把一个入口里的测试放在同一个进程，
+改环境变量的测试可能互相影响。日常改动先用 `cargo nextest run -p <crate>`；只有在合并/发布前才跑全量。
+证据：根 `Cargo.toml` 的 `[profile.test]` 注释、[验证说明](../12-validation.md#测试放在哪里怎么只跑一个)。
 
 ---
 

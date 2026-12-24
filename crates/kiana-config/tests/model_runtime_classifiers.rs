@@ -1,7 +1,6 @@
 //! `model-runtime-classifiers.test.ts` 的移植（3 个用例）。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use indexmap::IndexMap;
 use kiana_ai::types::{

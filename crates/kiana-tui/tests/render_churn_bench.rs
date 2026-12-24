@@ -4,7 +4,7 @@
 //! TS 用 V8 采样堆分析器估算分配量；Rust 侧没有等价物，因此只打印每帧耗时与写出字节数
 //! （分配量属于实现语言差异，不在移植目标内）。
 //!
-//! 运行：`cargo test -p kiana-tui --test render_churn_bench -- --ignored --nocapture`
+//! 运行：`cargo test -p kiana-tui --tests -- render_churn_bench:: --ignored --nocapture`
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

@@ -8,7 +8,7 @@
 //! UTF-16 码元（TS `text.length`）时取消，语义相同。Xiaomi 的 4 个用例在 TS 里是 `it.skip`（上游在 abort 时不报 usage），
 //! 这里用 `KIANA_RUN_KNOWN_BROKEN` 环境变量控制是否执行。`retry: 3` 没有对应物（由调用方重试）。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{get_model, get_models, stream};
 use kiana_ai::types::*;

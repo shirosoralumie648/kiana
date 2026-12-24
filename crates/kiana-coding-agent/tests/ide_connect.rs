@@ -260,7 +260,7 @@ async fn env_disables_auto_connect_but_allows_manual_connect() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "env_disables_auto_connect_but_allows_manual_connect",
+                test_name!("env_disables_auto_connect_but_allows_manual_connect"),
                 "--nocapture",
             ])
             .env(CHILD, "1")

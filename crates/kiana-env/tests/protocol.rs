@@ -1,6 +1,6 @@
 //! 线协议与文件操作（docs/wiki/reference/control-protocol-v3.md）：hello 形状、未知/畸形操作、每个文件操作、句柄上限、帧长度限制。
 
-mod common;
+use crate::common;
 
 use common::{Daemon, ERROR, REQUEST, RESULT, TOKEN, TempDir, assert_error, error, hello};
 use serde_json::json;

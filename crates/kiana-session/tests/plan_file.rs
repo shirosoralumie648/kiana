@@ -1,6 +1,6 @@
 //! WP09-AC18 plan file publication and editor readback.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

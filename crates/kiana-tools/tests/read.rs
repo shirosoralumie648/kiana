@@ -5,7 +5,7 @@
 //! BMP→PNG、逐字的截断脚注与 `details`/`structuredContent`。另覆盖 `tools.test.ts` 的
 //! cwd 解析、`block-images`、`image-resize-callers` 的语义与中止行为。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::sync::Arc;

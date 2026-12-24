@@ -5,7 +5,7 @@
 //! `createVirtualModel`、`unroutedStream` 与 `withVirtualModels` 的目录合并/过滤/委托行为
 //! （spec `ca-config-models.md` §2.23/§7.4）。
 
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::pin::Pin;

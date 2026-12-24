@@ -1,5 +1,6 @@
 [package]
 name = "kiana-server"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -57,3 +58,9 @@ rustix = { workspace = true, features = ["event", "fs", "net", "process", "pty",
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[test]]
+name = "suite_rpc"
+
+[[test]]
+name = "suite_server"

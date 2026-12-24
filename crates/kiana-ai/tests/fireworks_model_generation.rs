@@ -7,8 +7,6 @@
 //! 只走目录生成，不涉及 `streamSimple`/`normalizeContext` 那条断言的网络路径（那条断言验证的是
 //! provider 适配层，属于其它单元）。
 
-mod model_data_support;
-
 use kiana_ai::model_catalog::generator::{
     GeneratorInputs, GeneratorOptions, GeneratorState, generate_catalog,
 };

@@ -7,7 +7,7 @@
 //!
 //! 证据对应 `EVIDENCE-MATRIX.md` DUR-02 / REC-01。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,6 +1,6 @@
 //! 第 11 周后半接线：恢复分类/修复、continuity（checkpoint/ledger/验收）的会话级测试。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

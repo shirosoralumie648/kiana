@@ -4,8 +4,7 @@
 //! 请求仍经过同一条 `anthropic-messages` 构建路径，响应是空 SSE（与 TS 的
 //! `writeEmptySseResponse` 一致）。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::{Arc, Mutex};
 

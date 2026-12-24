@@ -6,7 +6,7 @@
 //! `send_message_checked`/`send_user_message_checked`。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::types::UserContent;

@@ -1,6 +1,6 @@
 //! Recovery is exercised through the session's planner adapter, JSONL, and Work ledger.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

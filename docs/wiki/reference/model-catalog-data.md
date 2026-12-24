@@ -52,5 +52,5 @@ cargo test --locked -p kiana-config --lib public_catalog
 
 - 更新快照时一起提交配套清单和所有发生变化的分片。只改一个 JSON 的模型价格会导致文件校验失败。增加渠道还要核对构建顺序、渠道工厂注册和目录测试。
 - 从仓库根目录运行 `cargo check --locked -p kiana-ai`，再运行 `cargo test --locked -p kiana-ai --lib providers::catalog`。同时核对未知渠道、空表、三类模型的查询结果与枚举顺序。
-- `kiana-config/data/offline-model-preferences.json` 随程序打包，与渠道分片独立。运行 `cargo test --locked -p kiana-config --test model_resolver` 可检查回退顺序和内置型号的一致性。日常添加、调整模型只需改本机配置或刷新账号目录。
+- `kiana-config/data/offline-model-preferences.json` 随程序打包，与渠道分片独立。运行 `cargo test --locked -p kiana-config --tests -- model_resolver::` 可检查回退顺序和内置型号的一致性。日常添加、调整模型只需改本机配置或刷新账号目录。
 - 若只是验证另一份快照，构建前设置 `KIANA_MODEL_DATA_DIR`。切回内置快照后清除该变量并重新构建。已启动的二进制不会重新读取这批文件。

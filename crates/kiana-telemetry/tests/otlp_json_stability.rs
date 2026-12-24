@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use kiana_telemetry::otel::{
     ExportLogsServiceRequest, OtlpSignal, ResourceLogs, ScopeLogs, SeverityNumber,

@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-mod remote_common;
+use crate::remote_common;
 
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::{Arc, Mutex};

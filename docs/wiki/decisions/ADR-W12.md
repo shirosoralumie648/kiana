@@ -52,8 +52,8 @@
 当前源码已有以下回归入口，覆盖锚点、旧格式、CJK、同步和本地存储。本切片以文档验收为准。
 
 ```bash
-cargo test --locked -p kiana-memory --test index_and_validation --test entry_v2 --test recall_cjk --test sync_layers --test sync_engine
-cargo test --locked -p kiana-session --test memory_compat --test memory_wiring_integration
+cargo test --locked -p kiana-memory --tests -- index_and_validation:: entry_v2:: recall_cjk:: sync_layers:: sync_engine::
+cargo test --locked -p kiana-session --tests -- memory_compat:: memory_wiring_integration::
 ```
 
 发布门禁 `CTX-01` / `CJK-01` 用两个拥有不同工作树的授权设备，在同一账号下运行真实会话并捕获 Provider 请求。有效记忆在单轮只出现一次，落盘时间线中为零次。改写引用、撤换引用路径、用测试时钟推进 28 天后，分别观察 `[STALE]`、拒绝注入和可恢复归档。将高敏候选置为 Pending，验证未审及旧基础修订的审批均不会改变索引。再检查合法审批只生成一个回执，撤回后旧修订不能复活。对 CLI/SDK 和云端接收接口分别断言设备原件和临时正文均为零条，能力卡只显示允许字段。以上属于实现阶段验收。

@@ -1,5 +1,6 @@
 [package]
 name = "kiana-evals"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -60,3 +61,6 @@ path = "src/main.rs"
 [[bin]]
 name = "kiana-context-trial"
 path = "src/context_trial/main.rs"
+
+[[test]]
+name = "suite"

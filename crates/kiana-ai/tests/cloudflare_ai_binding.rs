@@ -5,9 +5,6 @@
 //! 占位鉴权头带上线。同目录的 `test/cloudflare-stream.test.ts` 由 `tests/cloudflare_stream.rs`
 //! 覆盖（`providers/cloudflare_stream.rs`）。
 
-#[path = "fixtures/api-classifier-images/mock_http.rs"]
-mod mock_http;
-
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;

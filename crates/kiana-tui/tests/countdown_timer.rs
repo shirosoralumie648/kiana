@@ -1,6 +1,6 @@
 //! `CountdownTimer` 的测试（对应 TS `status-indicator.test.ts` 里倒计时的行为参考）。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

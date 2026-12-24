@@ -4,7 +4,7 @@
 //! 的 `prepareArguments` 兼容行为、`file-mutation-queue.test.ts` 的共享队列与中止语义、
 //! 以及 diff 预览（`computeEditsDiff`）的错误文案。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::path::Path;

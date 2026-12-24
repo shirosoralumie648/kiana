@@ -3,7 +3,7 @@
 //! 每个测试对应一条评审 finding；期望值来自 TS 参考实现的探针（`/home/ctyun/kiana-work/upstream-reference`
 //! 下的 `session-manager.ts` / `cache-stats.ts` / `usage-totals.ts` / `nested-tool-calls.ts`）。
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 
