@@ -137,10 +137,11 @@ export class Work {
     void this.refresh();
     this.timer = setInterval(() => void this.refresh(), this.location === 'local' ? 10000 : 1400);
   }
+  /** True once the message is in the conversation, even if no reply comes. */
   async send(text: string) {
-    if (this.busy) return;
+    if (this.busy) return false;
     if (!this.location) await this.refresh();
-    if (!this.location) return;
+    if (!this.location) return false;
     this.busy = true;
     this.warning = '';
     this.version++;
@@ -163,6 +164,7 @@ export class Work {
       this.busy = false;
       this.update();
     }
+    return true;
   }
   decisions(ticket: Ticket): Decision[] {
     if (this.location === 'local') return [];

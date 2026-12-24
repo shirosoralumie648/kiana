@@ -3,7 +3,17 @@ import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Panel } from './extension';
 import { modelPatch, providerId, providerPatch, publicCatalog, type Catalog } from './providers';
-import { Host, HostError, asMessage, displayArgs, withTurnUsage, reviewable, executable } from './host';
+import {
+  Host,
+  HostError,
+  asMessage,
+  displayArgs,
+  withTurnUsage,
+  reviewable,
+  executable,
+  runFailure,
+  settledCommand,
+} from './host';
 import type { Active, Approval, Cursor, Frame, Message, Snapshot, Settings } from './host';
 import { Review, changedLine, projectPath } from './review';
 import type { Baseline } from './review';
@@ -14,8 +24,14 @@ import { restoreCheckpoint, undoCheckpoint } from './review_checkpoints';
 import { ConversationTerminal } from './conversation_terminal';
 import { planningAction, type Dialog } from './planning';
 
+// `entry` is the end of the conversation when the message was sent, `seq` the
+// Host's receipt. Together they tell whether the turn left any trace.
+type Waiting = { text: string; entry: string | undefined; seq?: number };
+
 const command = vscode.commands.executeCommand;
 const isText = (value: unknown): value is string => typeof value === 'string';
+const reason = (err: unknown) =>
+  err instanceof HostError ? err.message : '操作未完成，请核对当前项目和 Host 状态。';
 
 export class Project {
   readonly scope = randomBytes(12).toString('hex');
@@ -49,6 +65,17 @@ export class Project {
   private partial = '';
   private paint: NodeJS.Timeout | undefined;
   private error = '';
+  // Why the last message did not run. Reconnecting must not hide it.
+  private failure = '';
+  // A message that never ran. The panel puts it back into the input box.
+  private unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
+  private unsentCount = 0;
+  // Handed to the Host, which has not started the turn yet.
+  private waiting: Waiting | undefined;
+  private lastEntry: string | undefined;
+  private rereadError = '';
+  private rereadDelay = 500;
+  private rereadTimer: NodeJS.Timeout | undefined;
   private status = '正在连接 Host';
   private tool = '';
   private toolOutput = '';
@@ -84,7 +111,7 @@ export class Project {
     try {
       await action();
     } catch (err) {
-      this.error = err instanceof HostError ? err.message : '操作未完成，请核对当前项目和 Host 状态。';
+      this.error = reason(err);
       this.render();
     }
   }
@@ -167,6 +194,15 @@ export class Project {
   private event(frame: Frame, cursor: Cursor) {
     this.cursor = cursor;
     const p = frame.payload;
+    const code = p?.error?.code;
+    const started = !this.waiting;
+    if (frame.type === 'run.started' || frame.type === 'run.finished' || settledCommand(code))
+      this.waiting = undefined;
+    // A failed model request already has its own row in the conversation.
+    if (frame.type === 'run.failed' && code !== 'provider_error') this.notRun(runFailure(code, started));
+    // The user pressed stop before the turn began.
+    if (frame.type === 'run.settled' && p?.aborted && this.waiting)
+      this.notRun('已停止。这条消息还没有开始处理。');
     if (frame.type === 'message.delta' && p?.role === 'assistant' && p.update === 'text_delta') {
       this.partial = (this.partial + (p.delta ?? '')).slice(-64000);
       if (!this.paint)
@@ -223,8 +259,57 @@ export class Project {
     if (this.disposed || this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.safe(() => this.refresh());
+      void this.reread();
     }, 80);
+  }
+
+  // A turn waiting for approval sends no further events. After one failed
+  // read, its card would stay out of sight, so keep trying while connected.
+  private async reread() {
+    try {
+      await this.refresh();
+      this.rereadDelay = 500;
+    } catch (err) {
+      this.rereadError = this.error = reason(err);
+      this.render();
+      if (this.disposed || this.rereadTimer) return;
+      this.rereadTimer = setTimeout(() => {
+        this.rereadTimer = undefined;
+        this.schedule();
+      }, this.rereadDelay);
+      this.rereadDelay = Math.min(this.rereadDelay * 2, 8000);
+    }
+  }
+
+  /** Explains a failed turn. A message that never started goes back to the user. */
+  private notRun(why: string) {
+    this.failure = why;
+    if (this.waiting) this.giveBack(this.waiting.text, 'agent');
+    this.waiting = undefined;
+    this.render();
+  }
+
+  private giveBack(text: string, mode: 'agent' | 'work') {
+    this.unsent = { id: ++this.unsentCount, mode, text };
+    this.render();
+  }
+
+  // The panel empties its input box as soon as the user presses send.
+  private async submit(text: string) {
+    if (!text.trim()) return;
+    const mode = this.mode;
+    let taken = false;
+    try {
+      taken = await this.send(text);
+    } finally {
+      if (!taken) this.giveBack(text, mode);
+    }
+  }
+
+  private refuse(why: string) {
+    this.failure = why;
+    this.render();
+    return false;
   }
 
   private async refresh(initial?: Snapshot) {
@@ -245,6 +330,10 @@ export class Project {
       this.terminal?.refresh();
       this.messages = withTurnUsage(history.flatMap(asMessage));
       this.busy = Boolean(view.active_turn);
+      if (this.error === this.rereadError) this.error = '';
+      this.rereadError = '';
+      this.lastEntry = history.at(-1)?.entry_id;
+      this.checkStarted(view);
       if (!this.busy) {
         this.partial = '';
         this.tool = '';
@@ -252,9 +341,10 @@ export class Project {
         if (start && !this.submitting && this.review) {
           this.pending = undefined;
           if (start.session === view.session_id) {
-            const result = await this.review.collect(start);
-            if (result.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
-            if (result.open) this.reviewPath = result.open;
+            const result = await this.review.collect(start).catch(() => undefined);
+            if (!result) this.error = '没有读到本轮的文件改动，请手动核对。';
+            if (result?.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
+            if (result?.open) this.reviewPath = result.open;
             this.editor?.changed();
           }
         }
@@ -271,6 +361,16 @@ export class Project {
         this.schedule();
       }
     }
+  }
+
+  // A snapshot drops events the stream has not delivered yet, and so does a
+  // reconnect. The notice that a turn failed to start can be among them.
+  private checkStarted(view: Snapshot) {
+    const sent = this.waiting;
+    if (!sent?.seq || view.watermark_seq < sent.seq || view.active_turn) return;
+    // Commands such as /compact need not leave an entry behind.
+    if (this.lastEntry !== sent.entry || sent.text.startsWith('/')) this.waiting = undefined;
+    else this.notRun(runFailure(undefined, false));
   }
 
   private async pollPlanning() {
@@ -315,25 +415,24 @@ export class Project {
     }
   }
 
-  private async send(text: string) {
+  /** True once the Host, or the assistant in Work mode, has the message. */
+  private async send(text: string): Promise<boolean> {
     const host = this.host;
-    if (!host?.ready || !text.trim() || text.length > 32000) return;
+    if (!text.trim()) return false;
     this.error = '';
-    if (this.mode === 'work') {
-      await this.work?.send(text.trim());
-      return;
-    }
+    this.failure = '';
+    this.unsent = undefined;
+    if (!host?.ready) return this.refuse('还没连上 Host，消息没有发出。连上后再发一次。');
+    if (text.length > 32000) return this.refuse('消息超过 32000 个字符，没有发出。请分成几条发。');
+    if (this.mode === 'work') return (await this.work?.send(text.trim())) === true;
     if (/^\/plan(?:\s|$)/.test(text.trim()) && this.snapshot?.planning) {
       const action = { '/plan': 'enter', '/plan off': 'leave' }[text.trim()];
-      if (!action) {
-        this.error = '使用顶部计划控件查看、编辑或批准计划。';
-        this.render();
-        return;
-      }
+      if (!action) return this.refuse('使用顶部计划控件查看、编辑或批准计划。');
       await this.planning({ action: 'planningMode', value: action });
-      return;
+      return true;
     }
-    if (this.submitting || this.busy || !this.review) return;
+    if (this.submitting || this.busy || !this.review)
+      return this.refuse('当前任务还没结束，消息没有发出。结束后再发一次。');
     this.submitting = true;
     this.render();
     try {
@@ -345,13 +444,21 @@ export class Project {
         if (path) start?.exclusions.add(path);
       }
       this.pending = start;
-      await host.prompt(view, text.trim());
+      // The turn can start or fail before this request returns.
+      const sent: Waiting = { text: text.trim(), entry: this.lastEntry };
+      this.waiting = sent;
+      sent.seq = (await host.prompt(view, text.trim())).accepted_seq;
       this.busy = true;
       if (!start) this.error = '当前无法记录轮前文件状态，请手动审查改动。';
       return true;
     } catch (err) {
       this.pending = undefined;
-      throw err;
+      this.waiting = undefined;
+      return this.refuse(
+        err instanceof HostError
+          ? '消息没有发出。' + err.message
+          : '没有收到 Host 的确认，消息可能没有发出。请先看对话里有没有开始处理，再决定要不要重发。',
+      );
     } finally {
       this.submitting = false;
       this.render();
@@ -739,12 +846,11 @@ export class Project {
           this.context.workspaceState,
           this.messages,
           async (text) => {
-            if (this.mode === 'agent' && this.host?.ready && !this.busy && !this.submitting)
-              await this.send(text);
+            if (this.mode === 'agent') await this.send(text);
           },
         );
       case 'send':
-        if (isText(m.text)) await this.send(m.text);
+        if (isText(m.text)) await this.submit(m.text);
         return;
       case 'stop':
         if (
@@ -865,7 +971,8 @@ export class Project {
       planning: agent ? this.snapshot?.planning : undefined,
       dialogs: agent ? this.planningDialogs : [],
       turnId: agent ? this.snapshot?.active_turn?.turn_id : undefined,
-      error: this.error || (!agent ? work?.warning : ''),
+      error: [this.error, this.failure].filter(Boolean).join(' ') || (!agent ? work?.warning : ''),
+      unsent: this.unsent?.mode === this.mode ? { id: this.unsent.id, text: this.unsent.text } : undefined,
       partial: agent ? this.partial : '',
       tool: agent ? this.tool : '',
       toolOutput: agent ? this.toolOutput : '',
@@ -926,6 +1033,7 @@ export class Project {
   async close() {
     this.disposed = true;
     if (this.timer) clearTimeout(this.timer);
+    if (this.rereadTimer) clearTimeout(this.rereadTimer);
     if (this.paint) clearTimeout(this.paint);
     if (this.planningPoll) clearTimeout(this.planningPoll);
     this.work?.dispose();
