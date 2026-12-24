@@ -269,16 +269,17 @@ def main():
         for item, hit in picked:
             print(f"[{item['tier']}] {item['name']}：{shown(item, hit)}")
         return 0
+    hints = [hint["text"] for hint in json.loads((root / devloop.CHECKS).read_text(encoding="utf-8"))["提醒"]
+             if any(devloop.matches(f, hint["paths"]) for f in files)]
     if not picked:
-        print("没有改动，或者这些文件不需要检查。")
+        print("没有改动，或者这些文件不需要检查。" + "".join(f"\n  ! {hint}" for hint in hints))
         return 0
     print(f"改了 {len(files)} 个文件，要跑 {len(picked)} 项：")
     started = time.monotonic()
     results = execute(picked, root)
     seconds = time.monotonic() - started
-    for hint in json.loads((root / devloop.CHECKS).read_text(encoding="utf-8"))["提醒"]:
-        if any(devloop.matches(f, hint["paths"]) for f in files):
-            print(f"  ! {hint['text']}")
+    for hint in hints:
+        print(f"  ! {hint}")
     gap = toolchain_gap(root) if any(item["run"][0] == "cargo" for item, _ in picked) else None
     if gap:
         print(f"  ! {gap}")

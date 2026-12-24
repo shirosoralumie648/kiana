@@ -63,6 +63,15 @@ jobs:
           python3 -B scripts/check_wiki_status.py --output target/gate-check/wiki-plans.md | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run offline evaluation tooling tests
         run: python3 -m unittest discover -s evals/tools -p 'test_*.py'
+      # The suite folders are not packages, so each one is discovered on its own.
+      - name: Test the evaluation suites, their credential broker and the cloud SQL helpers
+        run: |
+          for dir in evals/suites/engineering/heldout evals/suites/engineering/heldout/ablation \
+              evals/suites/engineering/swe-evo evals/suites/swe-pro; do
+            python3 -B -m unittest discover -s "$dir" -p 'test_*.py'
+          done
+          python3 -B -m unittest discover -s cloud/test -p '*_test.py'
+          node --test crates/kiana-evals/docker/*.test.mjs
       - name: Check architecture boundaries and size limits (5/5 full suite)
         run: python3 scripts/check_architecture.py
       - name: Check that development rules stay short, sourced and enforced
@@ -455,7 +464,9 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: sdks/typescript/package-lock.json
+          cache-dependency-path: |
+            sdks/typescript/package-lock.json
+            cloud/package-lock.json
       - name: Install the isolated Agent and Work repair test dependencies
         run: |
           sudo apt-get -o Acquire::Retries=3 update
@@ -487,6 +498,16 @@ jobs:
         run: |
           python3 -c 'import tomllib'
           KIANA_TEST_BIN="$KIANA_BIN" python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+      # Playwright comes from the cloud lockfile and drives the Chrome that the image ships.
+      - name: Exercise Work and its web pages against the compiled CLI
+        run: |
+          npm ci --prefix cloud --ignore-scripts --no-fund --no-audit
+          export KIANA_TEST_BIN="$KIANA_BIN" KIANA_CHROME="$(command -v google-chrome)"
+          export KIANA_PLAYWRIGHT="$GITHUB_WORKSPACE/cloud/node_modules/playwright/index.mjs"
+          test -f "$KIANA_PLAYWRIGHT" && test -x "$KIANA_CHROME"
+          # Two of them need files that this repository does not hold.
+          ls scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
+            | xargs node --test --test-concurrency=2
       - name: Build and test the TypeScript SDK
         working-directory: sdks/typescript
         run: npm ci && npm run build && npm test

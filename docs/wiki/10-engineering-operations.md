@@ -239,12 +239,12 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 
 `.github/workflows/gate-check.yml` 是普通 push 和 pull request 的主要质量门禁。检查范围如下。
 
-- Python 工程脚本、离线评测工具和 gate record 自检。
+- Python 工程脚本、离线评测工具、评测题目自带的测试和 gate record 自检。
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
-- Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。
+- Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
 
 以下命令对应仓库质量门禁中的常用检查。
 

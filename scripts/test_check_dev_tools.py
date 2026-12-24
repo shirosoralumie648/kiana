@@ -143,6 +143,12 @@ class Hooks(Repo):
         self.assertEqual(self.tool("precheck.py", "--plan", "--fast", "docs/read.md").stdout, "")
         self.assertIn("还没自查：x 里读这些文件的测试", self.push(ok=False).stderr)
 
+    def test_a_reminder_is_shown_even_without_any_check(self):
+        checks = json.loads((self.root / "scripts/precheck.json").read_text(encoding="utf-8"))
+        checks["提醒"] = [{"paths": ["ide/**"], "text": "在 ide/ 里跑 npm test"}]
+        self.write("scripts/precheck.json", json.dumps(checks))
+        self.assertIn("在 ide/ 里跑 npm test", self.tool("precheck.py", "ide/x.ts").stdout)
+
     def test_unchecked_commit_cannot_reach_the_stable_branch(self):
         self.write("a.txt", "好\n")
         self.commit()

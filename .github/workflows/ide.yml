@@ -114,6 +114,11 @@ jobs:
         working-directory: ide
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
+          # The panel tests open real pages, and are skipped without a browser.
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export KIANA_CHROME="$(command -v google-chrome)"
+            test -x "$KIANA_CHROME"
+          fi
           npm test
           npm run package
           node scripts/verify.mjs

@@ -17,6 +17,9 @@ const assertSkills=(req,...expected)=>{
   assert.equal(req.tools?.length??0,0);
 };
 const pkg=(owner,output,check)=>({owner,output,check});
+// Each planning step gets its own part of the nine skills. See docs/wiki/16-work-teams.md.
+const forTeam=['task-shape','team-charter','work-packages','estimate-budget','risk-register'];
+const forHandoff=['flow-control','change-control','stakeholder-comms','retro'];
 const plan={name:'发布小组',goal:'给用户一份简明的更新说明',lead:'编辑',
   packages:[pkg('编辑','更新公告','逐项说明用户影响'),pkg('质量工程师','风险清单','有可复现的触发条件')]};
 const proposed={reply:'分两项独立准备，由编辑汇总。',plan};
@@ -67,7 +70,7 @@ test('a reviewed Sub-PM proposal can travel via stdin with no project grants, se
 test('PMP commands and manual teams are genuinely offline, reusable and on the legacy schema',async t=>{
   const app=await fixture(t,()=>assert.fail('unexpected model turn'));
   const list=await app.cli('team','skills');
-  for (const name of ['pmp-team-charter','pmp-work-packages','pmp-flow-control','pmp-change-control']) {
+  for (const name of [...forTeam,...forHandoff].map(x=>'pmp-'+x)) {
     assert.ok(list.includes(name));
     assert.ok((await app.cli('team','skills',name)).includes('name: '+name));
   }
@@ -78,7 +81,7 @@ test('PMP commands and manual teams are genuinely offline, reusable and on the l
   await app.cli('team','flat','并行','做攻略','--member','小林','交通','有车次',
     '--member','小吴','酒店','有价格','--lead','小吴');
   const data=JSON.parse(await app.cli('team','--json'));
-  assert.equal(data.pmp.length,4);
+  assert.equal(data.pmp.length,9);
   assert.deepEqual(data.teams.map(x=>x.flows[0].steps.length),[1,3,3]);
   assert.equal(data.teams[2].flows[0].steps.at(-1).role,data.teams[2].roles[1].id);
   assert.equal(data.teams[0].flows[0].steps[0].review,true);
@@ -114,7 +117,7 @@ test('PM and Sub-PM produce reviewable flat proposals; live peer work joins and 
   let web=await app.open();
   const id=await act(web,create);
   const turn=await done(web,id);
-  assertSkills(app.requests.at(-1),'team-charter','work-packages');
+  assertSkills(app.requests.at(-1),...forTeam);
   assert.equal((await savedBoard(app)).version,2);
   assert.equal(turn.proposal.roles.length,2);
   assert.ok(turn.staffingPreview.some(x=>x.includes('由 编辑 汇总')));
@@ -131,7 +134,7 @@ test('PM and Sub-PM produce reviewable flat proposals; live peer work joins and 
   const sub=await done(web,second);
   const msg2=textContent(app.requests.at(-1));
   assert.match(msg2,/Sub-PM/);
-  assertSkills(app.requests.at(-1),'team-charter','work-packages','flow-control','change-control');
+  assertSkills(app.requests.at(-1),...forTeam,...forHandoff);
   assert.match(msg2,/逐项说明用户影响/);
   assert.doesNotMatch(msg2,/PMP_CREATE|有可复现的触发条件/);
   assert.ok(sub.staffingPreview.join(' ').includes('版本表'));
@@ -186,7 +189,7 @@ test('PM and Sub-PM produce reviewable flat proposals; live peer work joins and 
   await reject(web,adopt(note.id));
   await reject(web,refine(note.id,'不能从简报派工'));
   const req=app.requests.at(-1);
-  assertSkills(req,'flow-control','change-control');
+  assertSkills(req,...forHandoff);
   assert.doesNotMatch(textContent(req),/版本表|RISK_OUT|PARALLEL_TEST|MERGED_OUT|上报原文|ILLEGAL_REPORT|逐项说明用户影响/);
   await done(web,await act(web,{action:'talk',team,role:'pm',input:'PM_STATUS'}));
   assertSkills(app.requests.at(-1),'team-charter','flow-control');
