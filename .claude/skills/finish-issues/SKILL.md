@@ -13,7 +13,8 @@ description: 把 Kiana 开着的 issue 一批一批做完。用户说“继续�
 
 1. `python3 scripts/gate_status.py`。`dev` 红了，先修。
 2. 看开着的 PR、`git worktree list` 和 `git status`。别人的 PR 和改动不碰。
-3. `.claude/worktrees/batch` 上有没推的分支，就用同样的 `issues` 和 `branch` 再跑一次 `kiana-batch`，收好的会跳过，做到一半的会接着做。
+3. 这个会话里有没跑完的 Workflow（额度用完、退出过），就接着跑那一次运行，不要新开：做完的步骤会直接用上次的结果。
+4. 换了会话，上次的运行接不上。先告诉用户：用 `claude --resume` 回到原来的会话能省下重来的部分。他说不用，或者原来的会话没了，再看 `.claude/worktrees/batch`：上面有没推的分支，就用同样的 `issues` 和 `branch` 再跑一次 `kiana-batch`，收好的会跳过，写到一半的会接着写，方案要重新定。
 
 ## 2. 分拣
 
@@ -30,7 +31,7 @@ description: 把 Kiana 开着的 issue 一批一批做完。用户说“继续�
 
 做完以后：
 
-1. `needsUser` 和 `unfinished` 记进 `queue.json`，没做完的写上原因，排到后面，不要丢。
+1. `needsUser` 和 `unfinished` 记进 `queue.json`，没做完的写上原因，排到后面，不要丢。因为额度用完才停的，再记下这次运行的编号：恢复后先用 `resumeFromRunId` 接着跑它，它已经返回了也能接，只重跑没做完的步骤。接不上再用同样的参数重跑这一批。
 2. `pr.ok` 是真的，就在 `.claude/worktrees/batch` 里推送这个分支，照给的标题和正文提草稿 PR 到 `dev`。同时只开一个 PR：上一个没合并时，先留在本地。
 3. 盯着检查。红了找根因修，推送前跑 `python3 scripts/precheck.py`。
 4. 全绿后转成可以评审，问用户要不要合并。没点头不合并，没有全绿不合并。
