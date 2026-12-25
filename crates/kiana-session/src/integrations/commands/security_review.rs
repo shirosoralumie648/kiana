@@ -7,10 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::integrations::git::{GitError, GitRunner};
 use crate::integrations::review::prompt::ReviewScope;
 
-pub const RUBRIC: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../kiana-resources/src/prompts/security_review.md"
-));
+pub const RUBRIC: &str = include_str!("../../../../kiana-resources/src/prompts/security_review.md");
 
 pub(super) async fn default_scope(
     runner: &dyn GitRunner,

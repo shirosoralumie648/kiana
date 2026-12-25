@@ -1127,10 +1127,10 @@ fn transpile_error(_name: &str, error: transpile::TranspileError) -> PrepareErro
 
 /// `Require stack` 里的调用方路径。
 ///
-/// Node 的 jiti 错误打印的是 loader 模块的安装路径；Rust 没有对应的运行时文件，使用本模块的
-/// 编译期源码路径作为稳定等价物（查找该扩展入口的用户可据此定位加载器）。
+/// Node 的 jiti 错误打印的是 loader 模块的安装路径；Rust 没有对应的运行时文件，用仓库里的
+/// 源码路径代替。不带编译目录：那是别人机器上的路径，写进程序还会让换个目录就得重编。
 pub fn loader_require_stack_path() -> &'static str {
-    concat!(env!("CARGO_MANIFEST_DIR"), "/src/loader/mod.rs")
+    "crates/kiana-extensions/src/loader/mod.rs"
 }
 
 /// 给 `.js`/`.mjs` ESM 源补上 jiti 包装器提供的 CJS 绑定（自由 `require` 等）。

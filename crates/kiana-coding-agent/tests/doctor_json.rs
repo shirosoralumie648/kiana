@@ -71,6 +71,11 @@ fn json_matches_cli() {
         run(workspace
             .command()
             .env("ANTHROPIC_API_KEY", "private-provider-token")
+            // The repository holds the same protocol/ folder that a package installs.
+            .env(
+                "KIANA_PACKAGE_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )
             .args(args))
     };
     let cli = doctor(&["doctor", "--json"]);
