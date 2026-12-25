@@ -8,9 +8,7 @@
 //!
 //! 每个用例分别发送纯红与纯蓝两张 PNG，服务若丢图就无法蒙混过关。
 
-#[path = "common/credentials.rs"]
-#[allow(dead_code)]
-mod credentials;
+use crate::credentials;
 
 use kiana_ai::models::ClassifierOptions;
 use kiana_ai::types::{

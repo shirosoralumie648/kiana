@@ -4,8 +4,7 @@
 //! `wiremock` 复刻 kiana.dev 的「无版本 URL → 307 → 带 `kiana-version` URL」协商，并断言客户端
 //! 最终命中的 provider 请求路径。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::Arc;
 

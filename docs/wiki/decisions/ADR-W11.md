@@ -1,6 +1,6 @@
 # ADR-W11 双向 ACP 与 Protocol v3 的统一控制面
 
-> 当前模块归属。RPC、ACP 与 v3 控制实现位于 `kiana-server`。`kiana-desktop-core` 是遗留 workspace 库，不属于当前 VS Code 扩展的终端启动路径。本 ADR 保留外部客户端控制面设计与已实现 ACP 路径。
+> 当前模块归属。RPC、ACP 与 v3 控制实现位于 `kiana-server`。[ADR-021](ADR-021-KIANA-IDE.md) 的 Kiana IDE 原生模块复用 `kiana-desktop-core` 的本地 Host 监督与事件恢复。VS Code 启动扩展通过集成终端启动 CLI。本 ADR 保留外部客户端控制面设计与已实现 ACP 路径。
 
 ## 状态
 
@@ -57,11 +57,11 @@ CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-server::acp::ru
 当前仓库回归入口分别覆盖 v1/v2 stdio、真实 `kiana-host` 初始化、v3 调度、CAS 及旧控制面兼容。
 
 ```bash
-cargo test -p kiana-server --test acp_stdio
-cargo test -p kiana-host --test host_acp
-cargo test -p kiana-server --test protocol_v3_dispatch
-cargo test -p kiana-server --test protocol_v3_leases_and_cas
-cargo test -p kiana-server --test protocol_v3_legacy_compat
+cargo test -p kiana-server --tests -- acp_stdio::
+cargo test -p kiana-host --tests -- host_acp::
+cargo test -p kiana-server --tests -- protocol_v3_dispatch::
+cargo test -p kiana-server --tests -- protocol_v3_leases_and_cas::
+cargo test -p kiana-server --tests -- protocol_v3_legacy_compat::
 ```
 
 发布 `ACP-01` 须使用真实 `kiana --acp` 与标准 v1/v2 客户端测试，并在 Zed、JetBrains、Neovim、VS Code 的已声明组合实机验证。跨重连重放同一 v2 prompt、旧键与冲突键、审批等待期间按粒度取消、跨端并发 Focus CAS、子会话权限边界、终端/文件回调、Follow `locations` 和真实外部 Agent Worktree 执行逐项检查。`DESK-01` 在同一宿主验证 Sidecar 断连后的只读与按水位恢复，同时从 ACP 观察同一 Turn 与 Work 的投影。记录真实二进制、客户端版本、运行命令、退出码及无密钥事件轨迹。本切片验收为文档检查，这组产品门禁为 `UNVERIFIED`。

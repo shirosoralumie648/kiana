@@ -4,7 +4,7 @@
 //! `child_writer_attempt`，父进程已持有 lease，子进程的 append 必须得到 `SessionBusy`
 //! 且不修改文件。另一个测试确认子进程跳过析构直接退出后，内核释放锁，残留锁文件可回收。
 
-mod common;
+use crate::common;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -68,7 +68,7 @@ fn cross_process_writer_gets_busy_without_touching_the_file() {
     let exe = std::env::current_exe().unwrap();
     let output = std::process::Command::new(exe)
         .arg("--exact")
-        .arg("child_writer_attempt")
+        .arg(test_name!("child_writer_attempt"))
         .arg("--nocapture")
         .env(CHILD_ENV, "expect-busy")
         .env(PATH_ENV, &path)
@@ -105,7 +105,7 @@ fn cross_process_exit_releases_kernel_lock_and_next_writer_cleans_sidecar() {
     assert!(!sidecar.exists());
 
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_writer_attempt"])
+        .args(["--exact", test_name!("child_writer_attempt")])
         .env(CHILD_ENV, "exit-with-lock")
         .env(PATH_ENV, &path)
         .status()

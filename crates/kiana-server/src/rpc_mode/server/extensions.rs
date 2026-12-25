@@ -154,7 +154,8 @@ impl RpcServer {
                         .is_some_and(|server| server.write_legacy(|io| write_record(io, request)))
                 }) as Arc<super::super::ui::SendDialog>
             }),
-        );
+        )
+        .with_mcp_recovery_commands(self.io.supports_mcp_recovery_commands());
         if self.io.structured_permissions() {
             self.interactive_work_approval.store(true, Ordering::SeqCst);
             session

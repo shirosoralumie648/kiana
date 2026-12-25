@@ -1,6 +1,6 @@
 //! 通过资源重载入口验证指令发现、视图与诊断，所有指令和设置均来自临时目录。
 
-mod resource_loader_support;
+use crate::resource_loader_support;
 
 use std::path::Path;
 

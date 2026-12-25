@@ -2,7 +2,7 @@
 
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

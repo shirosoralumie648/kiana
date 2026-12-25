@@ -2,7 +2,7 @@
 //!
 //! 覆盖：空账本、列表、切换 active Work、非法 id、clear、无账本会话。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session::panel_commands::{RESTORE_COMMAND_USAGE, WORK_COMMAND_USAGE, execute_headless};

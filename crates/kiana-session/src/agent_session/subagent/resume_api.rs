@@ -146,4 +146,35 @@ impl AgentSession {
         }
         Ok(Some(path))
     }
+
+    pub(super) async fn resume_launch_prompt(
+        &self,
+        launch: &WorkLaunch,
+        parent_session_id: &str,
+        original: &crate::subagent::WorkRecord,
+        continuation_prompt: &str,
+    ) -> String {
+        if !matches!(launch, WorkLaunch::Fresh { .. }) {
+            return continuation_prompt.to_string();
+        }
+        const ORIGINAL_TASK_LABEL: &str = "## Original task";
+        const CONTINUATION_LABEL: &str = "## Continuation request";
+        let original_task = match self.durable_work_store() {
+            Some(store) => match store
+                .list_work_runs(parent_session_id, original.work_id)
+                .await
+            {
+                Ok(runs) => runs
+                    .into_iter()
+                    .min_by_key(|run| (run.run_seq, run.attempts))
+                    .map(|run| run.request.prompt)
+                    .unwrap_or_else(|| original.request.prompt.clone()),
+                Err(_) => original.request.prompt.clone(),
+            },
+            None => original.request.prompt.clone(),
+        };
+        format!(
+            "{ORIGINAL_TASK_LABEL}\n{original_task}\n\n{CONTINUATION_LABEL}\n{continuation_prompt}"
+        )
+    }
 }

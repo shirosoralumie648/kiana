@@ -1,6 +1,6 @@
 //! TS: `test/session-info-modified-timestamp.test.ts`（1 例）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::{FileEntry, SessionManager, entry_json_string};

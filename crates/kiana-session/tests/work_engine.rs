@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 #[path = "work_engine/context_edits.rs"]
 mod context_edits;
 #[path = "work_engine/home_context.rs"]

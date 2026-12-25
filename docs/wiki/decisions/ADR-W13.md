@@ -13,7 +13,7 @@ PRD 的 `cloud/kiana-worker` 指历史部署路径。该记录形成时，云服
 ## 架构决策
 
 1. **每账号一个可写云主 PM。** Cloudflare 形态以账号级 Durable Object 持有主 PM 与协议状态，单容器形态用 Node 服务及持久卷 SQLite 提供等价的事务、重放与重启语义。两形态共用业务契约和主 PM 逻辑，单一账号只在一种部署中持有有效写入纪元。Work/会话等对象可形成独立分区，统一由账号 Owner 提交并分配单调 `seq`。Protocol v3 客户端以水位续流，快照与后续事件在同一提交水位衔接。离线本机模式用独立暂存分支，重连时经确认并带当前修订提交，避免本地形成第二个云 Owner。
-2. **云 PM 编译目标为 `wasm32-unknown-unknown`。** 优先从现有领域与编译纯逻辑中形成受 `cfg` 和 feature 约束的构建面。保持 37 crate DAG 和 `kiana-core::storage` 的现有平台边界。纯模块接受结构化 Work 状态、上下文输入和设备能力投影，返回转移与派单建议。时钟、随机、外部调用、持久化和签发由对应 Worker/Node 宿主注入。两形态都以宿主的标准 WebAssembly 实例化运行，以相同 fixture 验证本地 Rust、两种云宿主的决定和编码一致。新逻辑启用前，既有 TypeScript 会话 Worker 作为迁移基线。
+2. **云 PM 编译目标为 `wasm32-unknown-unknown`。** 优先从现有领域与编译纯逻辑中形成受 `cfg` 和 feature 约束的构建面。保持[工作区的依赖方向](../03-architecture.md)和 `kiana-core::storage` 的平台边界。纯模块接受结构化 Work 状态、上下文输入和设备能力投影，返回转移与派单建议。时钟、随机、外部调用、持久化和签发由对应 Worker/Node 宿主注入。两形态都以宿主的标准 WebAssembly 实例化运行，以相同 fixture 验证本地 Rust、两种云宿主的决定和编码一致。新逻辑启用前，既有 TypeScript 会话 Worker 作为迁移基线。
 3. **原版 `new-api` 独立按账号计费。** 云账号经认证后绑定其专属 `new-api` User Token，以加密存储保存，查询与转发均从当前账号的绑定解析。全局转发密钥限既有受控兼容路径，已纳入独立计费的账号缺绑定时显式中止且不消耗共享余额。原版 `new-api` 处理聚合、支付、扣费、渠道限流和余额，云端按 Work 的预估区间、80% 提示、100% 体面暂停收紧预算，同时支持经明确选择的 BYOK 和本机模型。网关鉴权材料只在服务端解析，不进入模型、设备同步或审计正文。
 4. **443 出站 WSS 负责控制和中继。** 设备使用 RFC 8628 配对流程建立带账号、设备、权限和有效期的绑定，再凭短期设备授权从内网向配置的服务发起 WSS。对话、审批、Work 状态与移动端走云端权威控制面，`decision_seq` 用于审批 CAS。设备派单、回执及中继数据使用已登记端点密钥的 X25519 + ChaCha20-Poly1305 信封，校验目标、有效期、关联工作标识、`aad_seq` 和动作摘要。云 PM 处理用户授权提交的对话和结构化状态，Mesh 中继仅传输端到端密文。设备沿用 `device_hello.heartbeatIntervalMs` 通告的 20 秒心跳，断线以退避和抖动重连，更新授权并从上次确认水位续传。幂等记录以 `(owner, device, task_id, attempt)` 为唯一键，在同一事务中保存并比较不可变的 `action_digest`。键与摘要相同的重试返回既有结果或运行态，同键不同摘要和旧写入纪元均拒绝。即使设备睡眠或服务重启，重复送达也不能重复触发副作用。
 5. **EasyTier 是可选的本地托管侧车。** 绑定设备经本机授权才启动 `--no-tun` 用户态模式，支持 `smoltcp` 并只向受管客户端暴露最小端口转发或受限代理接口。侧车无需 root，保持系统路由表和 VPN 配置，局部使用仓库批准的对端发现和连接能力。大型 Diff、PTY 流、`WIP Patch Bundle` 和协作产物可走已认证的 P2P 数据通道。侧车缺失、关闭、超时、严格对称 NAT 或策略拒绝时，可在同一 ACL 与加密规则下使用 443 WSS 中继。启用直连需符合部署的出站策略，要求仅 443 出站的企业部署关闭直连并使用受管中继。P2P 或中继均不改变快照身份、数据接收方、权限及预算。
@@ -48,8 +48,8 @@ PRD 的 `cloud/kiana-worker` 指历史部署路径。该记录形成时，云服
 以下是现有的线契约和云测试入口。`npm run test:worker` 在独立云仓执行。
 
 ```bash
-cargo test --locked -p kiana-sdk --test cloud_mesh_contracts
-cargo test --locked -p kiana-server --test mesh_client --test mesh_live_e2e
+cargo test --locked -p kiana-sdk --tests -- cloud_mesh_contracts::
+cargo test --locked -p kiana-server --tests -- mesh_client:: mesh_live_e2e::
 在独立的 `kiana-cloud` 工作区运行 `npm run test:worker`。
 ```
 

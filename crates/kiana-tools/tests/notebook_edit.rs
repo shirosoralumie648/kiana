@@ -1,4 +1,4 @@
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::path::PathBuf;

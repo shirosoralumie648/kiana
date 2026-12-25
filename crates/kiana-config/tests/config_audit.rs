@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use kiana_config::settings::audit::{
     self, ACTOR_CLI, AuditAction, AuditResult, AuditStatus, ConfigAuditEntry,
@@ -247,6 +248,7 @@ fn concurrent_appends_keep_lines_intact() {
     let root = tempfile::tempdir().unwrap();
     let start = Barrier::new(2);
     let keys = ["first", "second"];
+    let deadline = Instant::now() + Duration::from_secs(30);
     thread::scope(|scope| {
         for key in keys {
             let agent = root.path();
@@ -255,15 +257,18 @@ fn concurrent_appends_keep_lines_intact() {
                 let entry =
                     ConfigAuditEntry::new(ACTOR_CLI, AuditAction::Write, None, AuditResult::Ok)
                         .with_key(Some(key.into()));
-                let mut errors = Vec::new();
                 for _ in 0..50 {
                     // 每轮都同时争用锁，避免一个线程连续重取锁耗尽另一侧的重试时间。
                     start.wait();
-                    if let Err(error) = audit::append(agent, &entry) {
-                        errors.push(error);
+                    // 磁盘慢时，对方落盘可能超过锁的等待上限。这里只验证内容完整，不验证磁盘速度。
+                    while let Err(error) = audit::append(agent, &entry) {
+                        assert!(
+                            matches!(error, audit::AuditError::LockTimeout { .. })
+                                && Instant::now() < deadline,
+                            "{error:?}"
+                        );
                     }
                 }
-                assert!(errors.is_empty(), "{errors:?}");
             });
         }
     });

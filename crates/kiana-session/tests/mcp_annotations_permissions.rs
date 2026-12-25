@@ -9,7 +9,7 @@
 //! - 显式 deny 规则优先于任何 hint；
 //! - destructive 工具的 `AllowAlways` 被拒绝（不产生持久授权）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use indexmap::IndexMap;

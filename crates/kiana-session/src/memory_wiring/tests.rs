@@ -807,15 +807,17 @@ impl MemoryModelBridge for PhaseBridge {
 
 fn write_session(dir: &std::path::Path, id: &str, parent: Option<&str>, cwd: &str) {
     std::fs::create_dir_all(dir).unwrap();
-    let mut lines = vec![format!(
-        "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"{cwd}\"}}"
-    )];
+    let mut header = json!({
+        "type": "session",
+        "version": 3,
+        "id": id,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "cwd": cwd,
+    });
     if let Some(parent) = parent {
-        // 重新写 header，带上 parentSession。
-        lines[0] = format!(
-            "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"{cwd}\",\"parentSession\":\"{parent}\"}}"
-        );
+        header["parentSession"] = json!(parent);
     }
+    let mut lines = vec![header.to_string()];
     lines.push(format!(
         "{{\"type\":\"message\",\"id\":\"{id}-u\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"I confirm: deployment policy is Tuesday releases\"}}],\"timestamp\":1}}}}"
     ));
@@ -823,6 +825,20 @@ fn write_session(dir: &std::path::Path, id: &str, parent: Option<&str>, cwd: &st
         "{{\"type\":\"message\",\"id\":\"{id}-a\",\"parentId\":\"{id}-u\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"we deploy on Tuesdays\"}}],\"api\":\"openai-completions\",\"provider\":\"faux\",\"model\":\"faux-1\",\"usage\":{{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}},\"stopReason\":\"stop\",\"timestamp\":2}}}}"
     ));
     std::fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn write_session_header_round_trips_escaped_paths() {
+    let dir = tempdir().unwrap();
+    let cwd = r"C:\Work\测试 目录\new";
+    let parent = r"C:\Work\parent.jsonl";
+    write_session(dir.path(), "roundtrip", Some(parent), cwd);
+    let source = SessionFileSource::new(dir.path().to_path_buf(), None);
+    let header = source
+        .read_header(&dir.path().join("roundtrip.jsonl"))
+        .expect("session header parses");
+    assert_eq!(header.cwd.as_deref(), Some(cwd));
+    assert_eq!(header.parent_session.as_deref(), Some(parent));
 }
 
 fn extraction_options(root: &std::path::Path, sessions: &std::path::Path) -> MemoryWiringOptions {

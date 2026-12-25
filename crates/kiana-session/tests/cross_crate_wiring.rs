@@ -5,7 +5,7 @@
 //! - 第 6 周：手动压缩在摘要失败时使用确定性 fallback（严格更小的结构化摘要）；
 //! - 第 9 周：run collector 在真实 AgentEvent 流上产出 chat/model 汇总。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

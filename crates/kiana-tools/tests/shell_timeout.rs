@@ -3,7 +3,7 @@
 //! 记录型 ops 包装真实的 `create_local_bash_operations(None)`，避开默认沙箱路径，
 //! 直接观察 spawn 前收到的生效秒数。显式超限须在进入 ops 前失败，直连 ops 仍只校验协议。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

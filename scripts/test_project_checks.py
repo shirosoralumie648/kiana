@@ -108,12 +108,14 @@ class MovedProjectChecks(ProjectTerminal):
         self.assertIn("tests/unit", view)
         def discover(entry):
             # The empty legacy parent still exists, so a stale discovery glob
-            # can exit zero without ever exercising the moved suite.
+            # can finish without a failure and without exercising the moved suite.
             result = subprocess.run(
                 [sys.executable, "-B", "-m", "unittest", "discover", "-s",
                  str(entry.parent), "-p", "test_*.py"],
-                cwd=self.project, capture_output=True, text=True, check=True,
+                cwd=self.project, capture_output=True, text=True, check=False,
             )
+            # Python 3.12 and later exit 5 when discovery finds no tests.
+            self.assertIn(result.returncode, (0, 5), result.stderr)
             return int(re.search(r"Ran (\d+) tests?", result.stderr).group(1))
         (current / "__init__.py").touch()
         self.assertEqual(discover(old), 0)

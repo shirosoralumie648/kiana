@@ -1,5 +1,5 @@
 //! The same local Personal PM can manage two isolated project journals.
-mod ops_support;
+use crate::ops_support;
 
 use std::fs;
 use std::path::Path;

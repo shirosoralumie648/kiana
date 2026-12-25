@@ -3,10 +3,7 @@
 //! OpenAI Responses 生成的 tool call id 形如 `{call_id}|{id}`；切到其他 provider 时必须归一化，
 //! 不能出现 "call_id too long" 或 ID 校验错误。`it.skipIf(!key)` 由测试开头的凭据检查复刻。
 
-mod common;
-
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::common;
 
 use indexmap::IndexMap;
 use kiana_ai::compat::{complete_simple, get_env_api_key, get_model};

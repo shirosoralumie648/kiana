@@ -5,7 +5,7 @@
 //! 之后必须看到新数据。Rust 修复前在构造期缓存快照，reload 之后仍是旧数据。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::Arc;
 

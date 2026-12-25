@@ -1,6 +1,6 @@
 //! 移植 `packages/ai/test/image-model-data.test.ts`（`buildOpenRouterCatalog` 的图像/分类器分支）。
 
-mod model_data_support;
+use crate::model_data_support;
 
 use kiana_ai::model_catalog::openrouter_catalog::build_open_router_catalog;
 use model_data_support::{assert_contains, assert_js_eq};

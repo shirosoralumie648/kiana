@@ -15,8 +15,7 @@
 //! - Azure SDK 在带 `api-key` 头时 `redirect: "manual"`：不跟随重定向。
 //! - `if (sessionId)`：空字符串不发送会话亲和头。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use std::sync::Arc;
 use std::time::Duration;

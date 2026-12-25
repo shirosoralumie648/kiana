@@ -5,7 +5,7 @@
 //! 每个已知条目类型都必须 `parse(serialize(x)) == x` 且写出字节保持稳定（当前稳定契约，
 //! 改动需同步测试）。
 
-mod common;
+use crate::common;
 
 use kiana_session_core::session_manager::{
     FileEntry, SessionEntry, SessionManager, entry_json_string, parse_session_entries,

@@ -6,7 +6,7 @@
 //! [`generate_catalog`]（strict 门禁与失败前的原子性由 `generate_models` 承担），断言同一段
 //! 错误文本，并断言已有生成物未被改写。
 
-mod model_data_support;
+use crate::model_data_support;
 
 use std::path::Path;
 

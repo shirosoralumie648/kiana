@@ -33,8 +33,10 @@
   {app} worktree                  Manage project worktrees
   {app} auth device-code          Sign in using a device code
   {app} login --device-code       Alias for device authorization
+  {app} devices <command>         List devices, inspect usage, revoke, or sign out
+  {app} backup <command>          Check, run, or restore backups and manage recovery keys
   {app} telemetry show|clear      Inspect or discard pending product telemetry
-  {app} daemon [--executor|status|pause|resume]  Manage this device executor
+  {app} daemon [--executor|status|pause|resume|stop]  Manage this device executor
   {app} rpc / {app} host          Start a local protocol service
   {app} auth <command>            Print credentials or check provider readiness
   {app} mcp <command>             Manage MCP servers
@@ -146,7 +148,7 @@
 
 {bold_open}Built-in Tools:{bold_close}
   Default tools: read, bash, edit, write, grep, find, ls
-  notebook_edit is also enabled with the default tool set
+  notebook_edit is also enabled for local sessions using default tool selection
   apply_patch replaces edit for selected models
   lsp is off by default
 
@@ -156,7 +158,7 @@ Extensions can register additional flags.{extension_flags_text}
   # Start Agent in this directory. Use /model to select a model
   {app}
 
-  # Open Work and use Ctrl+G to find a delivery needing attention
+  # Open Work and use F9 or /next to find a delivery needing attention
   {app} work
 
   # Inspect the current project's work list without a model request
@@ -285,6 +287,6 @@ Extensions can register additional flags.{extension_flags_text}
   powershell - Execute PowerShell commands on Windows
   edit       - Edit files with find/replace
   write      - Write files (creates/overwrites)
-  grep       - Search file contents (read-only, off by default)
-  find       - Find files by glob pattern (read-only, off by default)
-  ls         - List directory contents (read-only, off by default)
+  grep       - Search file contents (read-only, enabled by default)
+  find       - Find files by glob pattern (read-only, enabled by default)
+  ls         - List directory contents (read-only, enabled by default)

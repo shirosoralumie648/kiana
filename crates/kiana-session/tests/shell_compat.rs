@@ -1,8 +1,8 @@
 //! WP05-AC16：旧 settings、旧 session、旧 journal 的兼容性回归。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-mod session_support;
+use crate::common;
+use crate::session_support;
 
 use std::io::ErrorKind;
 use std::path::Path;

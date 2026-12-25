@@ -22,7 +22,7 @@ fn rerun_in_color(test: &str) -> bool {
         return false;
     }
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", test_name!(test), "--nocapture"])
         .env_remove("NO_COLOR")
         .output()
         .unwrap();
@@ -71,7 +71,7 @@ fn default_matches_legacy() {
     let output = render_diff_with_options("-1 foo bar\n+1 foo baz", &options);
     assert_snapshot(
         &output,
-        include_str!("snapshots/diff_golden__default_matches_legacy.snap"),
+        include_str!("snapshots/suite_theme__diff_golden__default_matches_legacy.snap"),
     );
 }
 
@@ -102,7 +102,7 @@ fn syntax_highlight() {
     assert!(!output.contains("\x1b[39m\x1b[39m"), "{output:?}");
     assert_snapshot(
         &output,
-        include_str!("snapshots/diff_golden__syntax_highlight.snap"),
+        include_str!("snapshots/suite_theme__diff_golden__syntax_highlight.snap"),
     );
 }
 
@@ -129,7 +129,7 @@ fn word_level() {
     );
     assert_snapshot(
         &output,
-        include_str!("snapshots/diff_golden__word_level.snap"),
+        include_str!("snapshots/suite_theme__diff_golden__word_level.snap"),
     );
 }
 
@@ -167,7 +167,7 @@ fn context_lines() {
     assert_eq!(output.lines().filter(|line| *line == "...").count(), 2);
     assert_snapshot(
         &output,
-        include_str!("snapshots/diff_golden__context_lines.snap"),
+        include_str!("snapshots/suite_theme__diff_golden__context_lines.snap"),
     );
 }
 

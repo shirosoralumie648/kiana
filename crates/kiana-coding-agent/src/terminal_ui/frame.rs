@@ -1,5 +1,8 @@
 //! One owner for raw input, resize polling and terminal restoration.
-use super::mouse::{self, Capture, Input};
+use super::{
+    locale::Locale,
+    mouse::{self, Capture, Input},
+};
 use kiana_tui::{keys::is_key_release, terminal::ProcessTerminal, terminal_colors::Terminal};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
@@ -11,6 +14,7 @@ struct Device {
     inline: bool,
     focused: bool,
     mouse: Capture,
+    locale: Option<Locale>,
 }
 
 impl Device {
@@ -40,6 +44,7 @@ impl Device {
         Self {
             term,
             mouse,
+            locale: None,
             focused: true,
             pending,
             last: String::new(),
@@ -174,6 +179,10 @@ impl Screen {
         session: &kiana_session::AgentSession,
     ) -> Option<super::shell::Link> {
         if self.active() {
+            self.device
+                .borrow_mut()
+                .locale
+                .get_or_insert_with(|| Locale::from_session(session));
             let term = std::env::var("TERM").unwrap_or_default();
             let settings = session.settings_manager();
             let delay = settings.unframed_paste_delay(&term);
@@ -190,6 +199,9 @@ impl Screen {
         }
         self.link()
     }
+    pub(crate) fn locale(&self) -> Locale {
+        self.device.borrow().locale.unwrap_or_default()
+    }
     pub(crate) fn link(&self) -> Option<super::shell::Link> {
         self.link.clone()
     }
@@ -203,7 +215,7 @@ impl Screen {
     pub(crate) fn size(&self) -> (usize, usize) {
         let size = self.device.borrow().size();
         if self.link.is_some() && super::shell::chrome::enabled(size) {
-            (size.0, size.1 - 2)
+            (size.0, size.1 - 1)
         } else {
             size
         }
@@ -225,7 +237,9 @@ impl Screen {
             }
             match input {
                 Input::Pointer(p) => {
-                    if let Some(p) = link.pointer(p, size, !resized) {
+                    if let Some(p) =
+                        link.pointer(p, size, device.locale.unwrap_or_default(), !resized)
+                    {
                         keys.push(Input::Pointer(p))
                     }
                 }
@@ -251,9 +265,10 @@ impl Screen {
     pub(crate) fn cancel_if_moved(&mut self, same: impl FnOnce(mouse::Pointer) -> bool) {
         if self.active() {
             let size = self.device.borrow().size();
+            let locale = self.locale();
             self.device.borrow_mut().cancel_if_moved(|p| {
                 let translated = if let Some(link) = &self.link {
-                    link.pointer(p, size, false)
+                    link.pointer(p, size, locale, false)
                 } else {
                     Some(p)
                 };
@@ -279,7 +294,7 @@ impl Screen {
         let mut device = self.device.borrow_mut();
         let frame = if let Some(link) = &self.link {
             self.revision = link.revision();
-            link.decorate(frame, device.size())
+            link.decorate(frame, device.size(), device.locale.unwrap_or_default())
         } else {
             frame
         };

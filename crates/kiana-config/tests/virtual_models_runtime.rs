@@ -2,8 +2,7 @@
 //!
 //! `createAgentSession` 相关的用例属于会话单元，不在此文件。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::{Arc, Mutex};
 

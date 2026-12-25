@@ -218,7 +218,7 @@ fn trust_store_write_error_aborts_startup() {
         Command::new(std::env::current_exe().expect("test executable")),
         &[
             "--exact",
-            "trust_store_write_error_aborts_startup",
+            test_name!("trust_store_write_error_aborts_startup"),
             "--nocapture",
         ],
         &root,

@@ -4,8 +4,7 @@
 //! `models.json` 的自定义 `radius-dev` + 本地 `baseUrl` 表达，`create()` 关闭初始网络刷新后
 //! 用 provider 作用域的 `refresh({ allowNetwork: true, providers: [id] })` 触发目录抓取。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::Arc;
 

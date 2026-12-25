@@ -1,5 +1,6 @@
 [package]
 name = "kiana-session-core"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -33,3 +34,12 @@ insta = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
 tokio-util = { workspace = true }
+
+[[test]]
+name = "suite_export"
+
+[[test]]
+name = "suite_history"
+
+[[test]]
+name = "export_html_package_override"

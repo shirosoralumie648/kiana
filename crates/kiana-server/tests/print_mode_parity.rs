@@ -1935,7 +1935,7 @@ fn run_signal_child(scenario: &str) -> std::process::Output {
     let executable = std::env::current_exe().expect("current test executable");
     std::process::Command::new(executable)
         .arg("--exact")
-        .arg(SIGNAL_CHILD_TEST)
+        .arg(test_name!(SIGNAL_CHILD_TEST))
         .arg("--nocapture")
         .arg("--test-threads=1")
         .env(SIGNAL_CHILD_ENV, scenario)

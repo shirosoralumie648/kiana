@@ -1,7 +1,6 @@
 # CLI 参考
 
-本页讲什么：`kiana` 与 `kiana-host` 命令行的完整参考。先说明启动模式和最常用命令，再按会话、模型、工具、权限、
-扩展资源、输出模式、daemon / `kiana-host --protocol http`、诊断分组列出 flag，然后给出 `config` / `doctor` / `connect` / `sync` / `install` / `remove` / `update` / `list` / `packages` / `auth` / `mcp` / `memory` / `sessions` / `stats` / `protocol` 子命令、退出码和 stdin/stdout 约定。
+本页是 `kiana` 与 `kiana-host` 的命令行参考。按用途列出启动选项、模式、子命令以及退出码与输入输出约定。
 
 第一次使用请先看 [快速开始](getting-started.md)。个人档案、章程、登记、派工、批量接单、对账和跨设备分享见 [Agent 与 Work](agent-and-work.md)。[浏览器工作台](personal-desk-web.md)提供本机界面。
 
@@ -78,7 +77,8 @@ kiana [options] [--] [@files...] [messages...]
 | Print（文本） | 有效输出为 `text`，且满足任一无头条件（`-p`、隐含无头模式的参数，或 stdin/stdout 任一不是 TTY） | 最终 assistant 文本 |
 | JSON 结果 | `--output-format json` | 每条提示一行 `result` |
 | JSON 事件流 | `--output-format stream-json`，或未显式指定输出格式时使用 `--mode json` | 会话头、事件、控制消息与逐提示 `result` |
-| RPC | `--mode rpc`，或使用 `kiana-rpc` 二进制 | RPC 协议字节 |
+| RPC | `--mode rpc`、`kiana rpc` 或 `kiana-rpc` | RPC 协议字节 |
+| ACP | `--mode acp` 或 `--acp` | Agent Client Protocol 的 stdio 数据 |
 
 补充约定：
 
@@ -96,6 +96,7 @@ kiana [options] [--] [@files...] [messages...]
 | `--version`, `-v`, `-V` | 无 | 打印 workspace 包版本并退出 `0`（见 [快速开始](getting-started.md#版本说明)） |
 | `--app <agent\|work>` | `agent` / `work` | 选择[产品入口](agent-and-work.md)。`--app work` 在当前项目内恢复 PM 会话，需要本地持久化账本。显式会话选择优先。私人管家工作台请运行 `kiana work` |
 | `--tui-mode <mode>` | `regular` / `fullscreen` | 覆盖 `tuiMode`。两者都未指定时，Agent 用普通屏幕，Work 用全屏 |
+| `--worktree[=<name>]` | 可选 Git 工作树名。命名必须用等号 | 在项目的托管 Git 工作树中启动。无名时自动命名。要把紧随其后的参数作为提示，在前面加 `--`。也可用 [`kiana worktree`](#kiana-worktree) 管理工作树 |
 | `--remote <ssh-location>` | `ssh://user@host[:port][/path]` 或 `user@host:/path` | 通过 SSH 在目标机器执行工作区工具 |
 | `--remote-cwd <dir>` | 远端目录 | 要求 `--remote`，覆盖地址中的工作目录 |
 | `--ephemeral` | 无 | 零落盘内存模式：凭据与会话状态仅保留在进程内存中，禁用落盘类子命令（如 `work`/`sessions`/`doctor`/`config`） |
@@ -176,6 +177,7 @@ kiana --export session.jsonl output.html
 | `--model <pattern>` | 模型 pattern 或 ID | 支持 `provider/id` 与可选 `:<thinking>`，例如 `sonnet:high`、`openai/gpt-4o` |
 | `--fallback-model <provider/model>` | 完整模型引用 | 可重复，按声明顺序完整覆盖 settings 的 `fallbackModels` |
 | `--api-key <key>` | 字符串 | 本次运行的 API key；默认从 provider 环境变量读取，不写入磁盘 |
+| `--api-key-stdin` | 无 | 从 stdin 读本次 API key。用参数提供提示内容，不能与 `--api-key`、RPC、ACP、`--input-format stream-json` 或 `--settings -` 一起使用 |
 | `--thinking <level>` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 设置思考级别；非法值只打印 `Warning`，不中止启动 |
 | `--models <patterns>` | 逗号分隔的 pattern | 为会话指定候选模型范围，支持 glob 与模糊匹配。`Ctrl+P` 打开命令面板，输入 `/model` 选择模型 |
 | `--list-models [search]` | 可选搜索串 | 列出可用模型后退出；搜索串不能以 `-` 或 `@` 开头，否则退化为无搜索 |
@@ -207,8 +209,9 @@ kiana --list-models sonnet
 | `--tools`, `-t <tools>` | 逗号分隔的 allowlist / pattern | 只启用匹配的工具；MCP 工具默认保留，除非条目以 `mcp__` 开头；`+name` / `-name` 用于在默认集合上增删 |
 | `--exclude-tools`, `-xt <tools>` | 逗号分隔的 denylist / pattern | 禁用匹配的工具；作用于所有工具，包括 MCP |
 | `--no-mcp` | 无 | 关闭内建 MCP 支持：不连接服务器，也不暴露 MCP 工具 |
+| `--agents <json\|@file>` | 内联 JSON 或 `@文件路径` | 为本次会话定义[子 Agent 配置](subagents.md)。JSON 对象用名称作键，JSON 数组中每项填写 `name` |
 
-内建工具名（`kiana --help=full` 的 Built-in Tool Names）：
+内建工具名（`kiana --help=full` 的 Built-in Tools）：
 
 | 名称 | 作用 | 默认 |
 | --- | --- | --- |
@@ -217,9 +220,12 @@ kiana --list-models sonnet
 | `powershell` | 执行 PowerShell 命令（Windows） | Windows 工具；默认集合不含，需显式启用 |
 | `edit` | 查找/替换编辑 | 启用 |
 | `write` | 写文件（创建/覆盖） | 启用 |
-| `grep` | 搜索文件内容 | 只读，默认不启用 |
-| `find` | 按 glob 查找文件 | 只读，默认不启用 |
-| `ls` | 列出目录 | 只读，默认不启用 |
+| `grep` | 搜索文件内容 | 只读，默认启用 |
+| `find` | 按 glob 查找文件 | 只读，默认启用 |
+| `ls` | 列出目录 | 只读，默认启用 |
+| `notebook_edit` | 编辑 Notebook | 在本地会话使用默认工具且未设置 `defaultTools` 时启用 |
+| `apply_patch` | 应用补丁 | 在指定模型上替代 `edit` |
+| `lsp` | 查询语言服务器 | 默认关闭 |
 
 说明：
 
@@ -414,7 +420,8 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
 | `--print`, `-p` | 无 | 进入非交互模式 |
-| `--mode <mode>` | `text`（默认）/ `json` / `rpc` | `json` 是 `stream-json` 输出的旧入口，`rpc` 启动独立协议 |
+| `--mode <mode>` | `text`（默认）/ `json` / `rpc` / `acp` | `json` 是 `stream-json` 输出的旧入口，`rpc` 启动独立协议，`acp` 启动编辑器协议 |
+| `--acp` | 无 | 等同于 `--mode acp` |
 | `--output-format <format>` | `text` / `json` / `stream-json` | 显式值优先于 `--mode json`，两者均省略时默认为 `text` |
 | `--input-format <format>` | `text`（默认）/ `stream-json` | `stream-json` 要求有效输出为 `stream-json`，与位置提示和 `@file` 互斥 |
 | `--json-schema <schema-or-file>` | 内联 JSON 对象 / `@path` / 文件路径 | 默认无 schema。只支持 `json` 或 `stream-json` 输出，启动时校验 |
@@ -452,6 +459,10 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
   退出 `1`。
 - 外部客户端可以使用 `kiana-rpc` 强制以 RPC 启动；本页不展开 RPC 协议帧。
 
+### acp
+
+`kiana --mode acp` 与 `kiana --acp` 使用 stdin/stdout 和外部编辑器的 Agent Client Protocol 客户端通信。由客户端建立会话、提供提示、处理权限请求。普通位置提示、`@file`、`--print`、打印输入输出选项和单独权限回调均不适用于 ACP。集成方式见[无头模式](headless.md#agent-client-protocolacp)。
+
 ### export
 
 `--export` 在创建会话之前处理，因此不要求模型可用：
@@ -480,26 +491,31 @@ kiana --serve --serve-addr 127.0.0.1:8787
 
 `--serve-control` 开启 `POST /pair` 和 `POST /rpc`。可以在无 TTY 或尚未配置模型时启动事件服务。模型请求需要可用模型和凭据。 [Daemon 端点与示例](daemon.md) · [安全边界](../../../SECURITY.md#daemon-与-host)
 
-### `kiana-host --protocol http`（外部集成宿主）
+### `kiana-host`（外部集成宿主）
 
-独立二进制 `kiana-host` 为外部 IDE、ACP 客户端与其他宿主集成提供本地服务。当前 VS Code 扩展直接启动 Kiana CLI，并不启动此 HTTP 宿主：
+独立二进制 `kiana-host` 为外部 IDE、ACP 客户端与其他宿主集成提供本地服务。VS Code 的 Kiana 启动扩展直接打开 CLI。
 
 ```text
+kiana-host [--protocol wp21] --session <path> [--token-env <VAR>]
+                           [--cwd <path>] [--log <path>] [--offline] [--no-extensions]
 kiana-host --protocol http [--listen 127.0.0.1:0] [--token-env <VAR>]
                            [--print-ready-json] [--cwd <path>] [--log <path>]
                            [--offline] [--no-extensions]
 kiana-host --protocol acp [--cwd <path>] [--log <path>] [--offline] [--no-extensions]
+kiana-host pm [--listen 127.0.0.1:8788]
 kiana-host --print-schema
 ```
 
 | 选项 | 说明 |
 | --- | --- |
+| `--protocol wp21` / `--session <path>` | 默认协议，使用 stdio 并打开指定的会话文件。HTTP 和 ACP 模式由各自的会话入口管理 |
 | `--protocol http` | 启动本地回环 HTTP / SSE / WebSocket 宿主（IDE Daemon API `v1`），仅允许绑定回环地址 |
 | `--listen <host:port>` | 回环监听地址，默认 `127.0.0.1:0`（仅 `--protocol http`） |
-| `--token-env <VAR>` | 读取会话鉴权 Bearer Token 的环境变量名（默认 `KIANA_HOST_TOKEN`） |
+| `--token-env <VAR>` | 读取鉴权令牌的环境变量名，默认 `KIANA_HOST_TOKEN`。HTTP 必须预先配置，WP21 stdio 缺省时生成，ACP 由协议管理 |
 | `--print-ready-json` | 监听就绪后向 stdout 打印单行 JSON 就绪握手信息，供宿主客户端读取监听地址等信息 |
 | `--cwd <path>` | 指定工作区根目录，强制限制文件、LSP 与终端边界 |
 | `--protocol acp` | 以 Agent Client Protocol（ACP）stdio 模式运行 |
+| `pm [--listen <host:port>]` | 启动独立的本地 PM 服务，默认 `127.0.0.1:8788`。先用 `kiana login --device-code` 登录并保持在线。就绪后 stdout 输出含 `mode` 和 `origin` 的单行 JSON |
 | `--print-schema` | 输出宿主控制面 JSON Schema 并退出 `0` |
 
 所有 HTTP 请求均校验 Origin 与会话 Bearer Token，并结合工作区信任（Workspace Trust）隔离未受信仓库。VS Code 扩展的使用方式见 [VS Code 扩展与外部 IDE 集成](ide.md)。
@@ -516,14 +532,17 @@ kiana-host --print-schema
 ```text
 kiana doctor [--help]
 kiana doctor --env
-kiana doctor --json [--strict]
-kiana doctor --strict
+kiana doctor --cloud-capabilities
+kiana doctor --json [--strict] [--offline]
+kiana doctor --strict [--offline]
 kiana doctor --bundle <path>
 kiana doctor --bundle-preview [--bundle <path>]
 ```
 
 - 默认运行只读环境体检：检查版本/平台、终端能力、`settings.json` / `models.json` / `models.d` / `auth.json`、会话目录、磁盘余量、沙箱后端、最近崩溃记录、滚动日志与配置审计日志。全部为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`；加上 `--strict` 时任何 WARN 或 FAIL 均退出 `1`。
 - `kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，凭据值脱敏为 `***`，未设置且无常量默认值的项显示为 `-`，退出 `0`。
+- `kiana doctor --cloud-capabilities` 输出当前配置的云服务能力 JSON。离线、未配置或旧版服务没有能力清单时，输出不可用提示，退出 `0`。
+- `kiana doctor --offline` 跳过网络检查。
 - `kiana doctor --json` 输出紧凑 JSON（顶层 `ok`、`checks`、`config`），报告中主目录路径前缀替换为 `~`。
 - **`kiana doctor --bundle-preview`**：全程离线采集并向 stdout 输出 JSON，列出拟写入 ZIP 的文件清单与脱敏统计，不写磁盘，退出 `0`。
 - **`kiana doctor --bundle <path.zip>`**：全程离线采集并将脱敏后的诊断包写入指定新路径的 ZIP 归档（自动脱敏 API Key、Bearer Token、代理凭据和隐私路径，不导出 `auth.json` 原始凭据），成功退出 `0`。
@@ -555,17 +574,59 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 ## 子命令
 
+### `kiana doctor`
+
+`kiana doctor` 检查当前环境。环境变量、诊断包和机器可读输出见[诊断](#诊断)。
+
+### `kiana work`
+
+`kiana work` 先打开个人 Work 标签，`kiana work --web` 启动本机网页。`kiana work --help` 列出团队、项目和派工操作。该项目自己的 PM 会话用 `kiana --app work` 打开。见[使用 Agent 和 Work](agent-and-work.md)。
+
+### `kiana daemon`
+
+`kiana daemon --executor --allow-root <目录>... [--project <别名>]... [--project-description <别名=简介>]...` 在当前设备启动执行者。默认只读取已登记项目。`--allow-write`、`--allow-execute`、`--allow-network` 逐级扩大本次执行上限。`kiana daemon status [--json]` 查看状态，`pause` 暂停接新任务，`resume` 恢复，`stop` 停止并中断未完成的派工。详情见[设备上接单](daemon.md#在另一台电脑上接单)。
+
+### `kiana backup`
+
+`kiana backup status [--json] [--offline]` 查看加密备份设置、登录和云端分片。`now [--json]` 立即备份，`restore [目标] [--copy|--skip-existing] [--json]` 可按会话 ID、项目别名或备份 ID 恢复。`kiana backup key export <新文件>`、`key import <私密文件>` 和 `key rotate <旧密钥归档文件> --confirm-empty-cloud` 管理恢复密钥。轮换要求该账号云端没有备份。默认关闭，用户设置 `backup.enabled` 控制是否启用。见[加密备份与跨设备恢复](backup.md)。
+
+### `kiana login` / `kiana devices`
+
+`kiana login` 或 `kiana login --device-code [--name <设备名>]` 登记并登录设备。`kiana auth device-code` 和 `kiana login --device-code --ephemeral` 仅在本次进程做临时配对。离线模式不发起设备认证。用 `kiana auth login --provider <渠道>` 配置模型渠道。
+
+`kiana devices list [--json]` 查看设备，`usage [--json]` 查看额度，`revoke <ID>` 吊销设备，`logout [--local]` 退出本机设备登录。`--local` 只移除本机凭据。见[账号服务](cloud.md)。
+
+### `kiana terminal`
+
+`kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出。
+
+### `kiana worktree`
+
+`kiana worktree create [name] [--carry-dirty] [--json]`、`list [--json]`、`remove <name> [--force] [--delete-branch] [--json]`、`sweep [--dry-run] [--force] [--json]` 管理项目工作树。主命令的 `--worktree[=<name>]` 会在启动前选择工作树。
+
+### `kiana telemetry`
+
+`kiana telemetry show` 查看待发送的产品事件，`clear` 丢弃队列。用 `kiana config set telemetry.product true|false` 修改开关。
+
+### `kiana rpc` / `kiana host`
+
+`kiana rpc` 启动 RPC，等同于 `kiana-rpc` 或在参数前加入 `--mode rpc`。`kiana host` 启动 `kiana-host` 本地协议服务。它们占用自己的协议 stdout，诊断写 stderr。
+
+### `kiana packages`
+
+`kiana packages` 打开终端资源配置，默认编辑用户设置。用 `-l` 或 `--local` 从项目作用域开始，也可在面板按 `Tab` 切换。项目必须受信，启动时可用 `--approve` 或 `--no-approve` 明确决定。无子命令的 `kiana config` 仍是弃用别名。
+
 ### `kiana sessions`
 
 ```text
 kiana sessions list [--all] [--json]
 kiana sessions doctor [<file-or-directory> | --all]
-kiana sessions repair [<file-or-directory> | --all] [--dry-run | --apply]
+kiana sessions repair [<file-or-directory>] [--dry-run | --apply]
 kiana sessions purge [--dry-run | --apply]
 ```
 
 `list` 默认列当前项目，可用 `--all` 查看全部项目。`doctor` 只读诊断，遇到不可修复的损坏
-时退出 `1`。`repair` 默认只预览，`--apply` 在备份后写入。`purge` 使用
+时退出 `1`。`repair` 默认预览当前项目，可传一个文件或目录，`--apply` 在备份后写入。`purge` 使用
 `sessionRetention` 策略，默认预览，实际清理默认移入 `.trash/<run-id>/`。
 详见 [会话维护](sessions.md#会话维护与保留)。
 
@@ -573,21 +634,21 @@ kiana sessions purge [--dry-run | --apply]
 
 ```text
 kiana stats [--days <n>] [--since <date>] [--until <date>]
-            [--model <model>] [--project <project>] [--no-cache] [--json]
+            [--model <model>] [--project <project>] [--no-cache] [--json] [--pretty]
 ```
 
 统计本地会话数据，包括每日消息数、各模型 token、会话数和连续活跃天数。
 `--days` 限定最近天数，`--since` / `--until` 限定日期范围，`--model` 和 `--project`
-按模型和项目过滤。`--no-cache` 跳过缓存读写。`--json` 输出结构化结果，日期范围非法时
+按模型和项目过滤。`--no-cache` 跳过缓存读写。`--json` 输出紧凑 JSON，`--pretty` 输出缩进 JSON。日期范围非法时
 退出 `2`，错误码为 `invalid_range`。
 
 ### `kiana protocol migrate`
 
 ```text
-kiana protocol migrate [--rollback] [--dry-run]
+kiana protocol migrate [--dir <agentDir>] [--rollback] [--dry-run]
 ```
 
-预览或迁移控制面事件日志。`--rollback` 撤销 v3 迁移，组合 `--dry-run` 可先查看涉及的文件。
+预览或迁移控制面事件日志。`--dir` 指定 agent 数据目录，省略时使用当前 agent 目录。`--rollback` 撤销 v3 迁移，组合 `--dry-run` 可先查看涉及的文件。
 详见 [迁移与回滚](../reference/control-protocol-v3.md#迁移与回滚)。
 
 ### `kiana install`
@@ -753,6 +814,7 @@ kiana config rollback --scope user --to 1
 kiana connect [--relay <wss://...>] [--device-id <id>] [--allow-root <dir>]...
               [--ceiling-readonly] [--allow-write] [--allow-execute] [--allow-network]
               [--require-e2ee] [--ephemeral] [--dry-run] [--json] [--help]
+              [--token-env <name>] [--max-reconnects <n>] [--auto-approve-readonly]
 ```
 
 | 选项 | 说明 |
@@ -764,7 +826,13 @@ kiana connect [--relay <wss://...>] [--device-id <id>] [--allow-root <dir>]...
 | `--allow-write` / `--allow-execute` / `--allow-network` | 在连接计划中显式放开写、执行或网络上限 |
 | `--require-e2ee` | 要求端到端加密 |
 | `--ephemeral` | 禁止本地持久化设备身份 |
-| `--dry-run` / `--json` | 仅校验并打印连接计划而不建立连接 |
+| `--dry-run` | 仅校验并打印连接计划 |
+| `--json` | 将预演计划或实际连接结束后的摘要输出为单个 JSON 对象 |
+| `--token-env <name>` | 从指定环境变量读取设备凭据，默认 `KIANA_MESH_TOKEN` |
+| `--max-reconnects <n>` | 限制实际连接的重连次数，接受非负整数 |
+| `--auto-approve-readonly` | 允许授权目录内符合条件的只读请求直接执行 |
+
+当前实际连接提供只读工作区工具。写入、执行、联网与端到端加密选项描述连接计划，可用 `--dry-run` 查看。
 
 ### `kiana sync`
 
@@ -779,6 +847,8 @@ kiana sync <status|plan|check-isolation> [--json] [--offline] [--ephemeral]
 - `check-isolation`：验证配置隔离状态并报告全部四层记忆策略。
 
 ### `kiana auth`
+
+`kiana auth device-code` 命令用于[临时配对设备](#kiana-login--kiana-devices)，其余命令用于管理和检查模型渠道认证。
 
 ```text
 kiana auth status [--provider <provider>] [--model <model>] [--json] [--text]
@@ -865,20 +935,32 @@ kiana auth check --provider anthropic --no-refresh --credentials
 ### `kiana memory`
 
 ```text
+kiana memory status [--json]
 kiana memory list [--scope user|project|all] [--json]
 kiana memory show <id> [--scope user|project|all] [--json]
-kiana memory edit <id> [--scope user|project|all]
+kiana memory overview --scope user|project [--json]
+kiana memory source <id>@<revision> --scope user|project [--json]
+kiana memory edit <id> [--scope user|project]
+kiana memory withhold <id> --scope user|project [--days <n>] [--json]
+kiana memory resume <id> --scope user|project [--json]
+kiana memory revalidate <id> --scope user|project [--json]
 kiana memory rebuild [--scope user|project|all] [--json] [--force]
-kiana memory audit [--scope user|project|all] [--json]
+kiana memory audit [--scope user|project|all] [--limit <n>] [--json]
 ```
 
 | 子命令 | 操作 | 默认 scope |
 | --- | --- | --- |
+| `status` | 显示记忆配置与存储状态。裸 `kiana memory` 也运行此操作 | — |
 | `list` | 列出已保存的记忆 | `all` |
-| `show <id>` | 显示指定记忆 | `project` |
+| `show <id>` | 显示指定记忆。`all` 先在项目中查找，找不到时查用户记忆 | `project` |
+| `overview` | 查看指定作用域的记忆概览 | 必填 |
+| `source <id>@<revision>` | 查看概览引用的具体记忆版本 | 必填 |
 | `edit <id>` | 用外部编辑器打开指定记忆 | `project` |
+| `withhold <id>` | 暂停召回，可用正整数 `--days` 指定天数 | 必填 |
+| `resume <id>` | 解除暂停，原有有效期与复核条件继续生效 | 必填 |
+| `revalidate <id>` | 重新确认这条记忆，关联记忆需各自复核 | 必填 |
 | `rebuild` | 重建记忆索引。遇到不受支持的索引版本时，可用 `--force` 重建 | `all` |
-| `audit` | 检查记忆索引与存储内容 | `all` |
+| `audit` | 检查记忆索引与存储内容。`--limit` 默认 `20` | `all` |
 
 `--json` 让机器可读的操作输出 JSON。成功退出 `0`。用法错误、I/O 错误、记忆未初始化或
 不受支持的索引版本会退出 `1`。会话记忆的开关、限额和写入审批见 [设置](settings.md#持久记忆)。
@@ -888,9 +970,11 @@ kiana memory audit [--scope user|project|all] [--json]
 ```text
 kiana mcp add <server> [options] -- <command> [args...]
 kiana mcp add <server> [options] --url <url>
-kiana mcp remove <server> [-l]
+kiana mcp remove <server> [--scope user|project|local]
 kiana mcp list [--json]
-kiana mcp login <server> [--timeout <seconds>]
+kiana mcp get <server> [--json]
+kiana mcp login <server> [--timeout <seconds>] [--oauth-scope <scope>]
+                         [--oauth-callback-url <url>] [--oauth-auth-server-metadata-url <url>]
 kiana mcp logout <server>
 ```
 
@@ -901,6 +985,7 @@ kiana mcp logout <server>
 | `add <server>` | 新增或替换 `mcp.json` 中的服务器 |
 | `remove <server>` | 从 `mcp.json` 移除服务器 |
 | `list` | 显示状态、工具与错误；有失败时退出 `1` |
+| `get <server>` | 显示合并后的服务器配置，可用 `--json` 输出 |
 | `login <server>` | 通过浏览器完成 OAuth 登录 |
 | `logout <server>` | 删除已保存的 OAuth 凭证 |
 
@@ -908,12 +993,14 @@ kiana mcp logout <server>
 
 | 选项 | 说明 |
 | --- | --- |
-| `-l`, `--local` | 使用当前项目的 `.kiana/mcp.json`，而不是全局文件 |
+| `--scope <scope>` | `user`（默认）写 `<agentDir>/mcp.json`，`project` 写项目的 `.kiana/mcp.json`，`local` 将当前项目条目写入 `<agentDir>/mcp.local.json` |
+| `-l`, `--local` | `--scope project` 的已弃用别名，仍接受并打印弃用提示 |
 
 `add` 专用：
 
 | 选项 | 说明 |
 | --- | --- |
+| `--transport <type>` | `stdio` 或 `http`，省略时从命令或 URL 推断 |
 | `--url <url>` | Streamable HTTP 服务器 URL（代替命令） |
 | `--env <KEY=VALUE>` | stdio 服务器的环境变量；可重复 |
 | `--cwd <dir>` | stdio 服务器的工作目录 |
@@ -927,8 +1014,8 @@ kiana mcp logout <server>
 | `--description <text>` | 写入 system prompt 的服务器说明 |
 
 `add` 必须恰好提供一种传输：`--url <url>` 或 `-- <command> [args...]`。`--env` / `--cwd` 只适用于
-stdio 服务器；`--header`、`--bearer-token-env-var` 和全部 `--oauth-*` 只适用于 `--url` 的 HTTP
-服务器，混用会报错并退出 `1`。
+stdio 服务器；`--header`、`--bearer-token-env-var` 和上表的 `--oauth-*` 只适用于 HTTP 服务器。
+无效的作用域或传输选项退出 `2`。
 
 `mcp list` 的 `--json` 顶层字段是 `servers` 和 `errors`；空配置时输出：
 
@@ -936,23 +1023,25 @@ stdio 服务器；`--header`、`--bearer-token-env-var` 和全部 `--oauth-*` �
 {"servers":[],"errors":[]}
 ```
 
-`mcp login` 的 `--timeout` 是整次登录的时限，默认 `300` 秒。
+`mcp login` 的 `--timeout` 指定整次登录的时限，默认 `300` 秒。`--oauth-scope`、`--oauth-callback-url`、
+`--oauth-auth-server-metadata-url` 可为本次登录分别覆盖申请的授权范围、回调地址和授权服务器元数据地址。
 
 示例：
 
 ```bash
 kiana mcp add myserver -- /path/to/mcp-server /tmp/data
 kiana mcp add myhttp --url https://example.com/mcp
-kiana mcp add myserver -l -- /path/to/mcp-server
+kiana mcp add myserver --scope project -- /path/to/mcp-server
 kiana mcp list
 kiana mcp list --json
+kiana mcp get myserver --json
 kiana mcp login myserver --timeout 120
 kiana mcp logout myserver
 kiana mcp remove myserver
 ```
 
-读取位置：全局 `<agentDir>/mcp.json`（默认 `~/.kiana/agent/mcp.json`）；项目受信时再读
-`<cwd>/.kiana/mcp.json`。`-l` 的 add/remove 直接写项目文件。
+先读取全局 `<agentDir>/mcp.json`（默认 `~/.kiana/agent/mcp.json`），再读取受信项目的
+`<cwd>/.kiana/mcp.json`，最后读取 `<agentDir>/mcp.local.json` 中当前项目的条目。
 
 ## 退出码
 

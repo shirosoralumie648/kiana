@@ -7,7 +7,7 @@
 - Kiana 的公开 API、事件和格式遵循原生产品契约。已发布的协议和持久化格式按版本及迁移规则演进。 [ADR-015](../decisions/ADR-015-KIANA-NATIVE-PI-EXIT.md) · [ADR-016](../decisions/ADR-016-PORT-COMPLETE-OWN-PRODUCT.md)
 - 移植单元的历史规范在 [`reference/spec/`](spec/)（含当时的单元规范与差距记录）。这些文件保留设计历史，不是当前行为契约。本文只做**跨单元**决策：crate 划分、依赖方向、共享约定、模块树、二进制、实施顺序与所有权边界。
   crate 划分、依赖方向、共享约定、模块树、二进制、实施顺序与所有权边界。
-- 根 workspace 包含控制面宿主 `kiana-host` 和遗留的 `kiana-desktop-core` 库。`desktop/` 是独立的 VS Code 扩展，不在 Cargo workspace 内。扩展通过集成终端启动 Agent 或 Work，不使用 `kiana-desktop-core` 的 HTTP sidecar 接口。
+- 根 workspace 包含控制面宿主 `kiana-host`，以及供 Kiana IDE 的 Node-API 模块复用的 `kiana-desktop-core` 库。`desktop/` 是独立的 VS Code 扩展，通过集成终端启动 Agent 或 Work。
 - `kiana-session::WorkEngine` 承载 Work 变更、集群派发、工作流、角色授权书和验收规则。
   TUI、daemon 与宿主 v3 控制面通过会话共享这套入口。
 - 持久化基础设施位于 `kiana-core::storage`，本地与远端执行环境及其取消上下文位于
@@ -40,7 +40,7 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 | `packages/env/daemon`（16 个 `.rs` / 4,998） | `kiana-env`（bin） | `env-evals-durable-testing.md` |
 | `packages/env/src`（8 / 2,346） | `kiana-tools::remote` | `env-evals-durable-testing.md` |
 | `packages/evals/src`（5 / 1,446） | `kiana-evals`（bin） | `env-evals-durable-testing.md` |
-| `packages/coding-agent`（252 / 76,372） | 12 个 crate（见下表） | `ca-*.md` 共 10 份 |
+| `packages/coding-agent`（252 / 76,372） | 按启动、会话、工具、TUI 等职责拆分（见下表） | `ca-*.md` 共 10 份 |
 | （无 TS 对应，新增） | `kiana-json` | 本文 §3.2 |
 | （无 TS 对应，新增） | `kiana-policy` | 本 crate 模块文档 |
 | （无 TS 对应，新增） | `kiana-sandbox` | 本 crate 模块文档 |
@@ -53,7 +53,7 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 | （WP21 原生控制面） | `kiana-host` | 本地 HTTP、WP21 v3 stdio 与 ACP 宿主，见 §4.15 |
 | （WP22/WP23 桌面核心） | `kiana-desktop-core` | 宿主通信、sidecar 监管和桌面状态，见 §5 |
 
-`packages/coding-agent/src` 对应到 12 个 crate，按所属模块列出（行数为实际统计）：
+`packages/coding-agent/src` 按所属模块列在下表。文件数与行数沿用移植时对 TS 源码的统计：
 
 | crate / 模块 | TS 源 | 文件 / 行 |
 |---|---|---|
@@ -70,12 +70,12 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 | `kiana-extensions` | `core/extensions/{index,loader,runner,wrapper,virtual-modules,jiti-loader,jiti-static-loader}.ts`（`types.ts` 在 `kiana-ext-api`，不重复计） | 7 / 2,745 |
 | `kiana-session` | `core/{agent-session,agent-session-runtime,agent-session-services,sdk}.ts` | 4 / 5,617 |
 | `kiana-extensions::builtins` | `extensions/**`（mcp / codemode / llama / tool-search，含 3 个 `.lazy.ts`） | 25 / 7,585 |
-| `kiana-interactive` | `modes/interactive/**`（主题与 9 个共用组件归 `kiana-tui`）+ `modes/index.ts` | 49 / 19,342 |
+| `kiana-coding-agent` 的原生终端、`kiana-selectors` 的选择器 | `modes/interactive/**`（主题与 9 个共用组件归 `kiana-tui`）+ `modes/index.ts` | 49 / 19,342 |
 | `kiana-server` | `modes/{index,json-event,print-mode}.ts` + `modes/rpc/**` | 7 / 2,047 |
 | `kiana-coding-agent` | `cli.ts`、`main.ts`、`migrations.ts`、`index.ts`、`package-manager-cli.ts`、`rpc-entry.ts`、`cli/**`、`bun/**`、`experimental/source-resolver.ts` | 23 / 4,584 |
 
 （表中数字为该 crate 负责的 TS 源 `wc -l` 实测值（不含 `.d.ts`）。文件数列和为 252：`modes/index.ts`
-在 `kiana-interactive` 与 `kiana-server` 各计一次、`core/index.ts`（97 行）不单列，两者抵消；行数列和为
+在交互与服务两行各计一次、`core/index.ts`（97 行）不单列，两者抵消；行数列和为
 76,291 = 76,372 − 97 + 16，拆分口径见 §3。`core/index.ts` 的再导出面按来源分到 `kiana-session-core`、
 `kiana-session`、`kiana-coding-agent::sdk_exports` 三处。`utils/highlight-js.d.ts` 与 `providers/data-json.d.ts`
 是纯类型声明，无运行期代码，不占 `.rs` 文件。
@@ -149,9 +149,9 @@ kiana-server           -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, 
                           kiana-extensions, kiana-json, kiana-pm-core, kiana-protocol, kiana-session, kiana-session-core,
                           kiana-tools, kiana-tui
 kiana-coding-agent     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api,
-                          kiana-extensions, kiana-selectors, kiana-json, kiana-pm-core, kiana-policy, kiana-protocol,
+                          kiana-extensions, kiana-host, kiana-selectors, kiana-json, kiana-pm-core, kiana-policy, kiana-protocol,
                           kiana-resources, kiana-sandbox, kiana-server, kiana-session, kiana-session-core,
-                          kiana-tools, kiana-tui
+                          kiana-telemetry, kiana-tools, kiana-tui
 kiana-host             -> kiana-config, kiana-core, kiana-ext-api, kiana-extensions, kiana-json,
                           kiana-resources, kiana-server, kiana-session, kiana-session-core
 kiana-evals            -> kiana-agent-core, kiana-ai, kiana-coding-agent, kiana-core, kiana-ext-api,
@@ -185,6 +185,8 @@ coding-agent -> agent, ai, codemode, mcp, tui
 ---
 
 ## 3. 拆分依据与每一处偏离的理由
+
+本节保留 TypeScript 移植时的分层编号、crate 名称与拆分决定。现行依赖见 §2，原生终端入口见 §5。
 
 ### 3.0 方法：SCC 分析
 
@@ -450,7 +452,7 @@ VS Code 扩展负责转发 Agent 和 Work 命令到集成终端。Host 诊断与
 | `KIANA_RADIUS_GATEWAY` | `/bug` 上传的网关源 |
 | `KIANA_EXPERIMENTAL` | `"1"` 启用实验特性 |
 | `KIANA_TIMING` | `"1"` 启用启动计时（`kiana_core::timings`） |
-| `KIANA_CLEAR_ON_SHRINK` / `KIANA_HARDWARE_CURSOR` / `KIANA_CLIPBOARD_OSC52` / `KIANA_HYPERLINKS` / `KIANA_PROGRAM_STATUS` / `KIANA_IMAGE_PROTOCOL` / `KIANA_TRUE_COLOR` / `KIANA_TUI_ESC_TIMEOUT` | 终端行为覆盖（细节见 `packages/coding-agent/docs/environment-variables.md`，由 `kiana-tui`/`kiana-interactive` 消费） |
+| `KIANA_CLEAR_ON_SHRINK` / `KIANA_HARDWARE_CURSOR` / `KIANA_CLIPBOARD_OSC52` / `KIANA_HYPERLINKS` / `KIANA_PROGRAM_STATUS` / `KIANA_IMAGE_PROTOCOL` / `KIANA_TRUE_COLOR` / `KIANA_TUI_ESC_TIMEOUT` | 覆盖[终端](../09-terminal-ui.md)的输入、渲染和显示行为 |
 | `VISUAL` / `EDITOR` | 外部编辑器回退 |
 | `HTTP_PROXY` / `HTTPS_PROXY` | 出站 HTTP 代理 |
 
@@ -462,7 +464,7 @@ Kiana 自建服务不内置上游域名。`KIANA_API_BASE_URL` 未配置时：�
 `KIANA_SESSION_ID`、`KIANA_SESSION_FILE`、`KIANA_PROVIDER`、`KIANA_MODEL`、`KIANA_REASONING_LEVEL`（仅注入
 `bash`/`powershell` 工具，`!`/`!!` 命令不注入）。
 
-构建期的 `KIANA_ENV_VERSION` 可覆盖远端 daemon 的工作区包版本，默认 `1.0.0`。 `KIANA_MODEL_DATA_DIR` 可为 `kiana-ai` 指定模型目录，缺省读取仓库中的 `crates/kiana-ai/data/`。版本常量 `KIANA_AI_VERSION` 与 `VERSION` 从各自 crate 的包版本编译得来。 [Env 构建](../../../crates/kiana-env/build.rs) · [模型目录](model-catalog-data.md)
+远端 daemon 默认使用根 workspace 包版本，2026-12-23 为 `0.1.0`。构建时可用 `KIANA_ENV_VERSION` 覆盖。 `KIANA_MODEL_DATA_DIR` 可为 `kiana-ai` 指定模型目录，缺省读取仓库中的 `crates/kiana-ai/data/`。版本常量 `KIANA_AI_VERSION` 与 `VERSION` 从各自 crate 的包版本编译得来。 [Env 构建](../../../crates/kiana-env/build.rs) · [模型目录](model-catalog-data.md)
 
 测试期：`KIANA_ENV_DAEMON`（`packages/env/test/daemon.ts` 的等价物）、`KIANA_TEST_*` 只在测试里使用。
 
@@ -589,7 +591,7 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
   各自最高 8 MiB，diff 默认 100 KiB。
 - **命令与持久化**。`kiana-session` 提供 TUI 和文本 Print 共用的集成命令路由。结果为
   `IntegrationCommandOutcome::{Output, Prompt, NotHandled}`，分别交给宿主展示并处理退出码、
-  提交到正常会话输入路径或继续分发。TUI（`kiana-interactive`）与文本/单结果 Print（`kiana-server`）均已接入该分发入口。手动 `review.json` v1 保存在会话工作目录的
+  提交到正常会话输入路径或继续分发。[原生 Agent TUI](../../../crates/kiana-coding-agent/src/agent_tui/local_actions.rs)与文本/单结果 Print（`kiana-server`）均已接入该分发入口。手动 `review.json` v1 保存在会话工作目录的
   `.kiana/reviews/<session-key>/manual/<review-id>/`，独立于 Work 阶段审查与其 gate 读取路径。
   主会话 worktree 由主仓库 `.kiana/worktrees/ownership/<name>.json` 的记录界定，读取时校验
   仓库和路径归属。两类记录均在状态目录内原子写入，并拒绝状态路径中的符号链接。
@@ -605,18 +607,16 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
   WP21 stdio JSONL 与本地 HTTP 宿主把 v3 路由交给 `kiana-server::v3_control`，共享
   `kiana-session-core::work_protocol` 的类型和 `kiana-json` 出站编码。连接取消结束该连接的
   分发，会话 Run 的取消有独立入口。宿主支持独立的 ACP stdio 入口，诊断走脱敏 stderr。
-  宿主使用关闭默认 UI feature 的依赖，常规构建闭包不包含 `kiana-coding-agent`、
-  `kiana-interactive` 或 `kiana-tui`。
-  `desktop/` 是独立的 VS Code 扩展，直接在集成终端启动 Kiana CLI。`kiana-desktop-core` 仍登记在 workspace，但当前扩展不调用它；它不是 Agent 或 Work 的用户入口。
+  独立构建的宿主使用关闭默认 UI feature 的依赖，编译闭包限于宿主与下层 crate。Kiana 主程序也通过 `kiana host` 和安装生成的 `kiana-host` 入口调用同一个宿主库。Kiana IDE 的 Node-API 模块使用 `kiana-desktop-core` 管理宿主，`desktop/` 的 VS Code 扩展在集成终端启动 Kiana CLI。
   [控制面协议](control-protocol-v3.md) · [安全模型](../../../SECURITY.md)
 
 ---
 
 ## 5. 每个 crate 的模块树
 
-本节记录模块的职责及对应的 TS 来源。后续工作包引入的 Rust 模块按其职责列出。
+本节保留移植时的模块树与 TS 对照，并列出后续工作包的入口。Agent、Work 与共享终端的现行路径见 [`kiana-coding-agent`](#kiana-coding-agent) 小节。
 
-映射规则（全部 crate 一致）：
+移植时的映射规则：
 
 1. **一个 TS 文件 → 一个 `.rs` 文件**，路径把 `-` 换成 `_`、目录保留。例外只有下面列出的几处。
 2. **目录级 `mod.rs` 只放 `pub mod` 声明与一段目录说明**；实现代码都在具体文件里，
@@ -643,14 +643,10 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 - `kiana-resources/src/loader/mod.rs` 与 `kiana-extensions/src/loader/mod.rs`：对应 1,000 行以上的
   单个 TS 文件（`resource-loader.ts` 1,322 行、`extensions/loader.ts` 879 行）的门面 +
   按职责拆出的子模块；拆分的每个 `.rs` 头部写明自己负责的符号。
-- `kiana-coding-agent/src/app/`：`main.ts`（1,001 行）的编排主体；`src/main.rs` 只是 `cli.ts` 的
-  等价入口（`setup_cli()` + `app::main(argv, None)`）。
+- `kiana-coding-agent/src/app/`：`main.ts`（1,001 行）的编排主体。当前 `src/main.rs` 先分派 Host、RPC 和 CLI 入口；CLI 与 RPC 的运行时在 `src/entrypoint.rs`。
 - `kiana-env/src/sys/{mod,unix,windows}.rs`：daemon 自身就是 Rust；`sys/` 是平台层（原
   `daemon/src/main.rs` 里的 `#[cfg]` 分支），其余文件与 `daemon/src/*.rs` 一一对应。
-- `kiana-tui/src/image.rs` 与 `keys.rs`：分别**再导出** `native/**`（不是“一 TS 一 `.rs`”）。
-  `spec/tui-core.md` §2.16/§2.17 的 `NativeClipboard`/`getNativeClipboard()` 的 trait 契约与三态
-  语义在 `src/native/mod.rs`（§4.9 已登记），平台实现按 feature 放在 `native/{linux_x11,darwin,win32}.rs`；
-  `native-module-path.ts` 的候选路径语义在 `native/module_path.rs`。决策见 §8 第 17 条。
+- `kiana-core/src/native/`：平台剪贴板和输入的实现。 `kiana-tui/src/native/` 重新导出底层接口，`module_path.rs` 保留旧原生模块的候选路径规则。移植初期的决定见 §8 第 17 条。
 - `kiana-codemode/Cargo.toml` 的 feature 已固定为 `default = []` / `wasm` / `quickjs` / `cloudflare`
   （§8 第 22 条）；`js/prelude.js` 已从 `spec/agent-codemode.md` 附录 A 逐字导出（17,233 字节，
   FNV-1a `8c6c9242`），`runtime/prelude_source.rs` 用 `include_str!` 引用；`cloudflare.rs` 是
@@ -1268,7 +1264,7 @@ messages.rs           core/messages.ts。
 nested_tool_calls.rs  core/nested-tool-calls.ts。
 session_cwd.rs        core/session-cwd.ts。
 session_export.rs     core/session-export.ts。
-session_manager.rs    core/session-manager.ts。
+session_manager/      JSONL 读写、会话树与分支、投影、迁移和会话发现。
 usage_totals.rs       core/usage-totals.ts。
 virtual_models.rs     core/virtual-models.ts。
 ```
@@ -1429,7 +1425,7 @@ diff.rs              diff.ts（行级 diff 着色）。
 dynamic_border.rs    dynamic-border.ts。
 index.rs             再导出面。
 keybinding_hints.rs  keybinding-hints.ts（keyHint/keyText）。
-mod.rs               共用渲染组件：供 kiana-tools 渲染器与 kiana-interactive 复用。
+mod.rs               工具渲染器和终端使用的共用渲染组件。
 kiana_logo.rs           kiana-logo.ts。
 themed_text.rs       themed-text.ts。
 visual_truncate.rs   visual-truncate.ts（VisualLinePreview）。
@@ -1618,67 +1614,6 @@ tool_search/mod.rs    `extensions/tool-search/`（2 个文件）。
 tool_search/tool.rs   extensions/tool-search/tool.ts。
 ```
 
-#### `kiana-interactive`（阶段 7，含会话命令）
-
-> 本节记录早期迁移设计。当前选择器位于 `kiana-selectors`，SDK 组件位于
-> `kiana-coding-agent/src/sdk_widgets`（现已按 [ADR-022](../decisions/ADR-022-LEGACY-WIDGETS.md) 移除）。Agent 和 Work 的运行入口见[现行架构](../03-architecture.md)。
-
-```
-assets/mod.rs                             modes/interactive/assets/。
-bug_report.rs                             modes/interactive/bug-report.ts。
-chat_viewport.rs                          modes/interactive/chat-viewport.ts。
-components/armin.rs                       components/armin.ts。
-components/assistant_message.rs           components/assistant-message.ts。
-components/bash_execution.rs              components/bash-execution.ts（bash 执行的行内展示壳）。
-components/branch_summary_message.rs      components/branch-summary-message.ts。
-components/compaction_summary_message.rs  components/compaction-summary-message.ts。
-components/config_selector.rs             components/config-selector.ts。
-components/custom_editor.rs               components/custom-editor.ts（扩展可替换的编辑器）。
-components/custom_entry.rs                components/custom-entry.ts。
-components/custom_message.rs              components/custom-message.ts。
-components/earendil_announcement.rs       components/earendil-announcement.ts。
-components/easter_egg_3d.rs               components/easter-egg-3d.ts。
-components/extension_editor.rs            components/extension-editor.ts。
-components/extension_input.rs             components/extension-input.ts。
-components/extension_selector.rs          components/extension-selector.ts。
-components/first_time_setup.rs            components/first-time-setup.ts。
-components/footer.rs                      components/footer.ts。
-components/index.rs                       components/index.ts。
-components/login_dialog.rs                components/login-dialog.ts。
-components/markdown_transform.rs          components/markdown-transform.ts。
-components/mermaid.rs                     components/mermaid.ts。
-components/mod.rs                         `modes/interactive/components` 目录（48 个文件）。
-components/model_selector.rs              components/model-selector.ts。
-components/oauth_selector.rs              components/oauth-selector.ts。
-components/radius_login_selector.rs       components/radius-login-selector.ts。
-components/scoped_models_selector.rs      components/scoped-models-selector.ts。
-components/session_selector.rs            components/session-selector.ts。
-components/session_selector_search.rs     components/session-selector-search.ts。
-components/settings_selector.rs           components/settings-selector.ts。
-components/settings_submenu.rs            components/settings-submenu.ts。
-components/show_images_selector.rs        components/show-images-selector.ts。
-components/skill_invocation_message.rs    components/skill-invocation-message.ts。
-components/status_indicator.rs            components/status-indicator.ts。
-components/theme_selector.rs              components/theme-selector.ts。
-components/thinking_selector.rs           components/thinking-selector.ts。
-components/tool_execution.rs              components/tool-execution.ts。
-components/tree_selector.rs               components/tree-selector.ts。
-components/trust_selector.rs              components/trust-selector.ts。
-components/user_message.rs                components/user-message.ts。
-components/user_message_selector.rs       components/user-message-selector.ts。
-external_editor.rs                        modes/interactive/external-editor.ts。
-index.rs                                  modes/index.ts 的交互侧再导出。
-interactive_mode.rs                       modes/interactive/interactive-mode.ts 的门面。
-interactive_mode/commands/fast.rs         /fast 命令与快速模式三态展示。
-interactive_mode/commands/memory.rs       /memory 命令与记忆管理对话。
-lib.rs                                    对应 ca-interactive-mode + ca-interactive-components。
-model_catalog_refresh.rs                  modes/interactive/model-catalog-refresh.ts。
-model_search.rs                           modes/interactive/model-search.ts。
-program_status_reporter.rs                modes/interactive/program-status-reporter.ts。
-session_share.rs                          modes/interactive/session-share.ts。
-tui_renderer.rs                           modes/interactive/tui-renderer.ts。
-```
-
 #### `kiana-server`（阶段 7，含 WP21 控制面接线）
 
 ```
@@ -1719,50 +1654,34 @@ crates/kiana-desktop-core/src/
   update_policy.rs  校验更新清单并管理更新回滚。
 ```
 
-#### `kiana-coding-agent`（阶段 8，含 Web 工具）
+#### `kiana-coding-agent`
 
+```text
+crates/kiana-coding-agent/src/
+  main.rs                  按程序名与子命令分派 CLI、RPC 或 Host。
+  entrypoint.rs            CLI/RPC 的进程设置、单线程运行时与 LocalSet。
+  bin/kiana-rpc.rs         保留独立的开发目标，复用 entrypoint.rs。
+  cli/                     参数、帮助、认证、设置及启动选择器。
+  app/                     启动编排、会话选择及模式分发。
+    modes.rs               交互、文本、JSON 与 RPC 的模式分发。
+    modes/interactive.rs   原生终端入口与外部客户端兼容分支。
+    modes/unified.rs       装配 Agent 和 Work 标签，首次切换时分别创建会话。
+    work_tui/              Work 对话、工单、团队、派工与进度界面。
+  agent_tui/               Agent 输入、消息流、工具结果、审批与会话操作。
+  terminal_ui/             共享屏幕、输入、快捷键、标签外壳及进程内 RPC 适配。
+  codex_ui/                显式启用时，启动并桥接外部 Codex 兼容客户端。
+  work_cli/                Work CLI 子命令与接单、批次执行入口。
+  package_manager_cli/     包管理、配置与安装命令的装配。
+  self_update/             原生更新清单、验证、暂存、切换与回滚。
+  sessions_cli.rs          会话列表、诊断、修复和清理。
+  memory_cli.rs            本地记忆维护命令。
+  stats_cli.rs             本地会话统计。
+  protocol_cli.rs          控制面日志迁移与回滚。
+  sdk_exports.rs           SDK 再导出。
+  web/                     Web 工具、抓取、缓存、搜索与传输。
 ```
-app/                     main.ts（1001 行）：启动编排、会话选择、模式分发、迁移调用。
-bin/kiana-rpc.rs            `packages/coding-agent/src/rpc-entry.ts`（13 行）：设置进程标题/标记后转 `--mode rpc`。
-bun/mod.rs               `bun/**` 的等价启动逻辑（`bun/{cli,runtime-setup,restore-sandbox-env,sandbox-env-setup}.ts`；`quickjs-wasm.d.ts` 是类型垫片）。原生二进制下全部为 no-op，但 `restoreSandboxEnv` 的 `/proc/self/environ` 语义见 `spec/ca-cli.md` §2.20。
-cli/args.rs              `cli/args.ts`（479 行）：`Args` / `Diagnostic` / `parse_args` / `print_help` / thinking 校验。
-cli/auth_check.rs        `cli/auth-check.ts`：`checkProviderAuth` / `createAuthCheckModelRuntime`。
-cli/auth_command.rs      `cli/auth-command.ts`：`parseAuthCommand` / `status|login|logout` 参数与登出。
-cli/auth_status.rs       `AuthStatus` 值对象、15 稳定错误码与 `auth.json` 只读校验。
-cli/config_selector.rs   `cli/config-selector.ts`：`kiana config` 选择器。
-cli/credential_print.rs  `cli/credential-print.ts`：`print-api-key` / `print-bearer-token`。
-cli/file_processor.rs    `cli/file-processor.ts`：`@file` 参数处理。
-cli/initial_message.rs   `cli/initial-message.ts`：初始消息拼接。
-cli/list_models.rs       `cli/list-models.ts`：`--list-models` 表格。
-cli/mod.rs               `cli/**`（15 个文件）：参数解析、认证子命令、启动期 UI。
-cli/project_trust.rs     `cli/project-trust.ts`：启动期 `ProjectTrustContext`（选择器版）。
-cli/session_picker.rs    `cli/session-picker.ts`：`--resume` 选择器。
-cli/setup.rs             `cli/setup.ts`（13 行）：`setupCli()`——进程标题、`KIANA_CODING_AGENT`/`AI_AGENT` 标记、HTTP dispatcher、警告抑制。
-cli/startup_ui.rs        `cli/startup-ui.ts`（253 行）：启动期 TUI、首次设置。
-credential_store_factory.rs  按生效设置构造 CLI 凭据存储。
-lib.rs                   对应 ca-cli：启动编排、参数解析、CLI 子命令、迁移、SDK 导出面；二进制 `kiana` 与 `kiana-rpc`。
-main.rs                  `packages/coding-agent/src/cli.ts`（6 行；bin.kiana = dist/bundle/cli.js）——只调 `setup_cli()` 与 `app::run`。
-memory_cli.rs            `kiana memory` 独立 CLI 子命令与稳定 JSON 输出。
-sessions_cli.rs          会话列表、诊断、修复和清理（WP14 接线）。
-stats_cli.rs             本地会话统计与 JSON 输出（WP19 接线）。
-protocol_cli.rs          控制面日志迁移与回滚（WP21 接线）。
-ops_status.rs            运维状态汇总及状态行投影（WP19 接线）。
-install_context.rs       分辨安装方式和可用的更新动作（WP19 接线）。
-self_update/             原生更新清单、SHA256 校验、暂存、切换与回滚（WP19 接线）。
-migrations.rs            migrations.ts。
-package_manager_cli.rs   package-manager-cli.ts：install/remove/update/list/config（kiana config 入口）。
-sdk_exports.rs           index.ts：SDK 公共导出面（498 行，只 re-export）。
-web/
-  mod.rs                 Web 工具和传输的公开入口。
-  cache.rs               进程内抓取 LRU 与 TTL。
-  fetch.rs               抓取编排、文本转换、响应上限与缓存。
-  http.rs                HTTP 传输、charset 解码与逐跳重定向处理。
-  markdown.rs            HTML 转 Markdown 和实体解码。
-  rules.rs               域权限辅助函数及预批准主机列表。
-  search.rs              搜索引擎适配、域过滤与引擎回退。
-  ssrf.rs                URL、DNS 和目标地址校验。
-  tools.rs               工具注册、搜索配额、可注入抽取器与二进制落盘。
-```
+
+通用终端绘制、主题和控件在 `kiana-tui`。配置、会话和扩展选择器在 `kiana-selectors/src/components/`。早期独立交互 crate 的迁移草案见[交互模式规格](spec/ca-interactive-mode.md)与[交互组件规格](spec/ca-interactive-components.md)。
 
 #### `kiana-evals`（阶段 8，7 文件）
 
@@ -1780,7 +1699,7 @@ report.rs   evals/src/report.ts。
 
 ## 6. 二进制目标
 
-根 workspace 的 7 个核心二进制如下。
+下表列出根 workspace 的主要 Cargo 二进制目标。开发目标与安装包入口见[发布分包](../13-release-and-compatibility.md#开发分支的分包格式)。
 
 | 二进制 | TS 源 | Rust 位置 | 说明 |
 |---|---|---|---|

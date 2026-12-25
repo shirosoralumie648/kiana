@@ -1,6 +1,6 @@
 //! 验证启动时 Git 快照的系统提示段和重载行为。
 
-mod common;
+use crate::common;
 
 use std::{fs, path::Path};
 

@@ -1,6 +1,6 @@
 //! `regressions/tree-during-streaming.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::providers::faux::FauxResponseStep;

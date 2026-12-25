@@ -61,18 +61,18 @@ impl Ui {
         let t = self.theme;
         let items = self.choices();
         if self.sessions.loading() {
-            return vec![t.ink(Hint, "  正在读取本项目会话…")];
+            return vec![t.ink(Hint, &self.locale.text("native.agent.sessions_loading"))];
         }
         if items.is_empty()
             && self.query.text.is_empty()
             && matches!(kind, Picker::Sessions | Picker::Fork)
         {
-            let tip = if kind == Picker::Fork {
-                "还没有可用的分支起点"
+            let key = if kind == Picker::Fork {
+                "native.agent.fork_empty"
             } else {
-                "当前项目还没有保存的会话"
+                "native.agent.sessions_empty"
             };
-            return vec![t.ink(Hint, &format!("  {tip}  ·  Esc 返回"))];
+            return vec![t.ink(Hint, &self.locale.text(key))];
         }
         if items.is_empty() && kind == Picker::Models && self.query.text.is_empty() {
             return self.empty_catalog(w, cap, hits, y);
@@ -97,18 +97,21 @@ impl Ui {
             return self.settings_lines(kind, &items, w, cap, hits, y);
         }
         let name = match kind {
+            Picker::Panel(super::Panel::Settings) => "native.agent.settings",
             Picker::Panel(panel) => panel.title(),
             Picker::Actions => "命令",
-            Picker::Models => "选择模型",
+            Picker::Models => "native.agent.model_title",
             Picker::Permissions => "权限",
             Picker::Effort => "推理强度",
             Picker::Skills => "当前会话技能",
             Picker::Resources => self.manager.title(),
             Picker::History => "输入历史",
             Picker::Files => "项目文件",
-            Picker::Sessions => "本项目会话",
+            Picker::Sessions => "native.agent.sessions_title",
             Picker::Fork => "从问题之前创建分支 · 文件保持原状",
         };
+        let localized = name.starts_with("native.").then(|| self.locale.text(name));
+        let name = localized.as_deref().unwrap_or(name);
         let mut title = format!(
             "  {name}   {} / {}",
             (self.selected + 1).min(items.len()),

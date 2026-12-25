@@ -1,7 +1,6 @@
 //! `test/openai-decisions.test.ts` 的 Rust 移植。
 
-#[path = "fixtures/api-classifier-images/mock_http.rs"]
-mod mock_http;
+use crate::mock_http_support as mock_http;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -40,17 +40,33 @@ def tag_commit(tag: str) -> str:
     return ref["sha"]
 
 
-def workflow_runs(sha: str) -> list[dict]:
-    q = urlencode(dict(head_sha=sha, event="push", status="success", per_page=100))
+def workflow_runs(sha: str, event: str = "push") -> list[dict]:
+    q = urlencode(dict(head_sha=sha, event=event, status="success", per_page=100))
     return api("actions/runs?" + q)["workflow_runs"]
 
 
-def trusted_run(runs: list[dict], sha: str, workflow: str, branch: str | None = None) -> str:
+def kept(run: str, artifact: str) -> bool:
+    return any(a["name"] == artifact and not a["expired"]
+               for a in api(f"actions/runs/{run}/artifacts?per_page=100")["artifacts"])
+
+
+def full_gate(runs: list[dict], sha: str) -> str:
+    """The gate-check run that tested this commit and still has its record.
+
+    A run for a documents-only commit skips the tests, so it is green but has no record. See ci_scope.py.
+    """
+    passed = (trusted_run([run], sha, "gate-check") for run in runs)
+    return next((run for run in passed if run and kept(run, "verify-evidence")), "")
+
+
+def trusted_run(runs: list[dict], sha: str, workflow: str, branch: str | None = None, event: str = "push") -> str:
     # Only a successful push in this repository can produce a promotable
-    # candidate or test record. Never select by artifact name alone.
+    # candidate or test record. An automatic candidate is the one exception:
+    # its branch was made by the workflow token, which starts no push run.
+    # Never select by artifact name alone.
     for run in runs:
         if (run["path"] == f".github/workflows/{workflow}.yml"
-                and run["head_sha"] == sha and run["event"] == "push"
+                and run["head_sha"] == sha and run["event"] == event
                 and run["conclusion"] == "success"
                 and (run.get("head_repository") or {}).get("full_name") == os.environ["GITHUB_REPOSITORY"]
                 and (branch is None or run["head_branch"] == branch)):
@@ -77,14 +93,19 @@ def resolve() -> None:
     if publish:
         require(tag_commit(tag) == sha, "Release tag moved")
         runs = workflow_runs(sha)
-        gate = trusted_run(runs, sha, "gate-check")
-        require(bool(gate), f"No successful gate-check push for {sha}. Run CI on this commit first.")
+        gate = full_gate(runs, sha)
+        require(bool(gate), f"No successful gate-check push with a test record for {sha}. "
+                            "Run CI on this commit first, or tag the newest commit that changed the program.")
         if platform_signing == "false":
             candidate = trusted_run(runs, sha, "release", f"release/{tag}")
-            if candidate:
-                entries = api(f"actions/runs/{candidate}/artifacts?per_page=100")["artifacts"]
-                if not any(a["name"] == "release-candidate" and not a["expired"] for a in entries):
-                    candidate = ""  # A fresh build is safer than a stale artifact.
+            if not candidate and os.environ.get("AUTOMATIC") == "true":
+                # The candidate run starts this one from its last job and may need a moment to end.
+                candidate = read_after_write(
+                    lambda: trusted_run(workflow_runs(sha, "workflow_dispatch"), sha, "release", f"release/{tag}",
+                                        "workflow_dispatch"),
+                    bool, "The verified candidate run has not ended", (15,) * 20)
+            if candidate and not kept(candidate, "release-candidate"):
+                candidate = ""  # A fresh build is safer than a stale artifact.
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
         print(f"sha={sha}", f"tag={tag}", f"publish={str(publish).lower()}",
               f"gate={gate}", f"candidate={candidate}", sep="\n", file=f)
@@ -147,10 +168,11 @@ def evidence(root: Path, run: str) -> None:
             "G0 counts or duration disagree with nextest")
 
 
-def read_after_write(read: Callable[[], T], ready: Callable[[T], bool], message: str) -> T:
+def read_after_write(read: Callable[[], T], ready: Callable[[T], bool], message: str,
+                     delays: tuple[int, ...] = (1, 2, 4, 8, 16)) -> T:
     """Retry stale list results only. Never replay a write or suppress a validation error."""
     result = read()
-    for delay in (1, 2, 4, 8, 16):
+    for delay in delays:
         if ready(result):
             return result
         print(f"{message}. Checking again in {delay}s.", flush=True)

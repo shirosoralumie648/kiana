@@ -77,12 +77,16 @@ pub(super) fn append(
     result: &mut AgentToolResult<Value>,
     recovery: Recovery,
     mode: ExtensionMode,
+    accepts_embedded_commands: bool,
     entrypoint: Option<&RecoveryEntrypoint>,
 ) {
     let (details, text) = match recovery {
         Recovery::Host(action) => {
             let entry = entrypoint
-                .filter(|_| mode == ExtensionMode::Tui)
+                .filter(|_| {
+                    mode == ExtensionMode::Tui
+                        || (mode == ExtensionMode::Rpc && accepts_embedded_commands)
+                })
                 .and_then(|entrypoint| entrypoint(action));
             let text = recommendation(action, entry.as_deref());
             let details = match entry {

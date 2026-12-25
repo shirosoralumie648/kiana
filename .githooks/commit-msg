@@ -1,0 +1,6 @@
+#!/bin/sh
+# 检查提交说明。安装：python3 scripts/precheck.py --install-hooks
+root=$(git rev-parse --show-toplevel) || exit 1
+[ -f "$root/scripts/commit_record.py" ] || exit 0
+python=$(command -v python3 || command -v python) || { echo "没有找到 Python，提交说明没有检查" >&2; exit 0; }
+exec "$python" -B "$root/scripts/commit_record.py" "$1"

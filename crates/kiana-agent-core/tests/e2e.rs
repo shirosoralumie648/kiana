@@ -7,6 +7,7 @@
 //!
 //! 不访问网络、不读凭证：faux provider 是纯进程内的脚本化流。
 
+#[path = "util/mod.rs"]
 mod util;
 
 use std::sync::{Arc, Mutex};

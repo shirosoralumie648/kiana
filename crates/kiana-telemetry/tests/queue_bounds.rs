@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::collector::spawn_collector;
 use kiana_telemetry::metrics::{DropReason, TELEMETRY_DROPPED};

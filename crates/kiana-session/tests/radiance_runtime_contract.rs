@@ -5,7 +5,7 @@
 //! 4. `FleetEvent` & `WorkflowEvent` live push delivery without polling + in-process `WorkEngine` live ops.
 //! 5. Nullable host-issued `ExecutionIdentity`, canonical `kiana-json` 7 projections, and v3 verified acceptance.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::sync::Arc;

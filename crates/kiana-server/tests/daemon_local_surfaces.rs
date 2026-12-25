@@ -288,7 +288,7 @@ async fn local_http_does_not_print_a_pairing_code_with_a_bearer() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "local_http_does_not_print_a_pairing_code_with_a_bearer",
+            test_name!("local_http_does_not_print_a_pairing_code_with_a_bearer"),
             "--nocapture",
         ])
         .env(CHILD, "1")

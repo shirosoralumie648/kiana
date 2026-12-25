@@ -344,41 +344,53 @@ fn lists_only_namespaces_with_a_zero_budget() {
     assert!(!description.contains("codemode tool declaration:"));
 }
 
+fn normalize_docs_path(text: &str) -> String {
+    static DOCS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(^|[\s(])(?:[A-Za-z]:[\\/]|[\\/]+)(?:[^\\/\n]+[\\/]+)*docs[\\/]codemode\.md",
+        )
+        .expect("valid docs regex")
+    });
+    DOCS.replace_all(text, "${1}<docs>").into_owned()
+}
+
 /// `tests/fixtures/codemode_descriptions.json` 使用 TS 参考测试的输入，另有输出 schema 和指引样例。
 /// 工具签名遵循当前声明生成器的可选参数规则。比较前将安装相关的文档路径替换为 `<docs>`。
 #[test]
 fn matches_the_typescript_golden_codemode_descriptions() {
     let golden: Value = serde_json::from_str(include_str!("fixtures/codemode_descriptions.json"))
         .expect("valid golden fixture");
-    let normalize = |text: &str| -> String {
-        static DOCS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"[^\n]*docs/codemode\.md").expect("valid docs regex")
-        });
-        DOCS.replace_all(text, "<docs>").into_owned()
-    };
+    assert_eq!(
+        normalize_docs_path("Read /opt/my tools/docs/codemode.md first."),
+        "Read <docs> first."
+    );
+    assert_eq!(
+        normalize_docs_path(r"Read C:\Program Files\kiana\docs\codemode.md first."),
+        "Read <docs> first."
+    );
 
     assert_eq!(
-        normalize(&create_codemode_description(
+        normalize_docs_path(&create_codemode_description(
             &[],
             &CodemodeDescriptionOptions::default()
         )),
-        normalize(golden["empty"].as_str().unwrap())
+        normalize_docs_path(golden["empty"].as_str().unwrap())
     );
 
     let all = catalog_tools();
     let namespaces = catalog_namespaces(&all);
     assert_eq!(
-        normalize(&create_codemode_description(
+        normalize_docs_path(&create_codemode_description(
             &all,
             &CodemodeDescriptionOptions {
                 namespaces: Some(namespaces.clone()),
                 ..CodemodeDescriptionOptions::default()
             },
         )),
-        normalize(golden["all"].as_str().unwrap())
+        normalize_docs_path(golden["all"].as_str().unwrap())
     );
     assert_eq!(
-        normalize(&create_codemode_description(
+        normalize_docs_path(&create_codemode_description(
             &all,
             &CodemodeDescriptionOptions {
                 namespaces: Some(namespaces.clone()),
@@ -386,10 +398,10 @@ fn matches_the_typescript_golden_codemode_descriptions() {
                 ..CodemodeDescriptionOptions::default()
             },
         )),
-        normalize(golden["budget170"].as_str().unwrap())
+        normalize_docs_path(golden["budget170"].as_str().unwrap())
     );
     assert_eq!(
-        normalize(&create_codemode_description(
+        normalize_docs_path(&create_codemode_description(
             &all,
             &CodemodeDescriptionOptions {
                 namespaces: Some(namespaces),
@@ -397,7 +409,7 @@ fn matches_the_typescript_golden_codemode_descriptions() {
                 ..CodemodeDescriptionOptions::default()
             },
         )),
-        normalize(golden["budget0"].as_str().unwrap())
+        normalize_docs_path(golden["budget0"].as_str().unwrap())
     );
 
     let echo = tool(
@@ -420,7 +432,7 @@ fn matches_the_typescript_golden_codemode_descriptions() {
     let mut guidelines = IndexMap::new();
     guidelines.insert("echo".to_string(), vec!["Use it.".to_string()]);
     assert_eq!(
-        normalize(&create_codemode_description(
+        normalize_docs_path(&create_codemode_description(
             &[echo, stats],
             &CodemodeDescriptionOptions {
                 guidelines: Some(guidelines),
@@ -428,7 +440,7 @@ fn matches_the_typescript_golden_codemode_descriptions() {
                 ..CodemodeDescriptionOptions::default()
             },
         )),
-        normalize(golden["withDeclaration"].as_str().unwrap())
+        normalize_docs_path(golden["withDeclaration"].as_str().unwrap())
     );
 }
 

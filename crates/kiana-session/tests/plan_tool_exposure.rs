@@ -1,6 +1,6 @@
 //! WP09-AC29 tool exposure at the model and subagent boundaries.
 
-mod common;
+use crate::common;
 
 use common::{
     HarnessOptions, create_harness, faux_text_response, faux_tool_response, run, settings_from_json,

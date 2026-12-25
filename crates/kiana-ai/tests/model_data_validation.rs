@@ -6,7 +6,7 @@
 //! `kiana_ai::model_catalog::{model_data, hydrate}`，并复用与生产一致的目录布局，确保
 //! fixture 覆盖的就是真实读取路径。
 
-mod model_data_support;
+use crate::model_data_support;
 
 use std::path::{Path, PathBuf};
 

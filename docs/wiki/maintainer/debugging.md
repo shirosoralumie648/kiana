@@ -66,12 +66,14 @@ cargo check -p kiana-coding-agent --no-default-features
 
 `kiana-ai/build.rs` 读取模型目录数据：优先 `KIANA_MODEL_DATA_DIR`，否则用仓库内
 `crates/kiana-ai/data/`。因此普通 `cargo build` 不需要 Node。若报找不到数据，
-检查该目录是否存在、`data/README.md` 的校验方式。
+按 [build.rs](../../../crates/kiana-ai/build.rs) 检查所选目录及其 `.manifest.json`。
+清单必须覆盖目录中的模型 JSON，且各文件摘要要匹配。
 
 ### 3.4 磁盘
 
-测试二进制非常多。`[profile.test]` 关闭了 debuginfo 以避免 >100 GB 的构建产物。
-如果磁盘吃紧：只跑受影响 crate 的测试；不要反复全量构建。
+日常编译只保留行号，依赖库不带调试信息，崩溃时仍能看到文件和行。要用调试器逐行看变量时，加
+`--profile debugging` 单独编一份。`[profile.test]` 完全不带调试信息。
+如果磁盘吃紧：只跑受影响 crate 的测试，不要反复全量构建，过时的产物用 `cargo clean` 清掉。
 
 ---
 
@@ -83,10 +85,10 @@ cargo check -p kiana-coding-agent --no-default-features
 |---|---|---|
 | `Error: ...` + 退出码 1 | 参数诊断或启动期致命错误 | 看 stderr 原文；`FatalStartupError` 由 panic 钩子映射成 Node 风格 |
 | `no models available` | 未配置凭据/模型，或远端目录不可用 | 配置 auth；或用 `--model`；离线时用内置/缓存模型 |
-| 一直询问信任 | 项目未受信任 | 用交互确认，或检查 `ProjectTrustStore` / `--project-trust` 覆盖 |
+| 一直询问信任 | 项目未受信任 | 交互确认并检查 `ProjectTrustStore`。也可通过 `--trust-project` / `--no-trust-project` 显式选择 |
 | `Extension runtime engine is not installed` | `ExtensionHost` 未创建/创建太晚/被提前 drop | 确认入口先创建宿主；不要在 `main` 前做扩展加载 |
 | 会话 cwd 不存在 | 会话文件记录的目录被移动/删除 | 交互模式会提示重选；非交互模式报错退出 |
-| 端点相关报错 | `KIANA_API_BASE_URL` 未配置 | 这是有意的：不内置上游域名；按 README 配置 |
+| 端点相关报错 | `KIANA_API_BASE_URL` 未配置 | 按[模型、凭据和环境变量](../10-engineering-operations.md#模型凭据和环境变量)配置 |
 
 `--offline` / `KIANA_OFFLINE=1` 会设置 `KIANA_SKIP_VERSION_CHECK=1` 并跳过网络刷新。
 
@@ -112,7 +114,7 @@ cargo check -p kiana-coding-agent --no-default-features
 provider 的流式行为有 `wiremock` 测试与黄金 fixture：
 
 ```bash
-cargo test -p kiana-ai --test <相关测试> -- --nocapture
+cargo test -p kiana-ai --tests -- <相关测试>:: --nocapture
 ```
 
 不要用真实 API key 跑测试；测试禁止真实网络（[架构参考](../reference/ARCHITECTURE.md) §4.8）。
@@ -135,9 +137,9 @@ cargo test -p kiana-ai --test <相关测试> -- --nocapture
 ## 7. TUI 问题
 
 1. 先检查是否重定向了标准输入或输出。打印、JSON 和 RPC 模式不启动 TUI。临时终端使用逐行输入。
-2. 以相同参数分别尝试 `--tui-mode regular` 和 `--tui-mode fullscreen`。Agent 默认普通屏，Work 默认全屏。记录 `TERM`、`COLORTERM`、终端尺寸和是否经过 tmux 或 SSH，避免附上整个环境变量表。
+2. 以相同参数分别尝试 `--tui-mode regular` 和 `--tui-mode fullscreen`。在合一终端里，两种标签共用同一个终端设备。记录 `TERM`、`COLORTERM`、终端尺寸和是否经过 tmux 或 SSH，避免附上整个环境变量表。
 3. 点击异常时查看[鼠标解析](../../../crates/kiana-coding-agent/src/terminal_ui/mouse.rs)和对应视图的 `pointer.rs`。先缩放窗口再复现一次，区分命中区域过期和输入事件未送达。
-4. 正常退出由 [`Screen::drop`](../../../crates/kiana-coding-agent/src/terminal_ui/frame.rs) 关闭鼠标、恢复光标和屏幕模式，并停止终端。强制终止进程可能跳过清理。在 Unix 终端执行 `reset` 可恢复显示。
+4. 正常退出由 [`Device::drop`](../../../crates/kiana-coding-agent/src/terminal_ui/frame.rs) 关闭鼠标、恢复光标和屏幕模式，并停止终端。强制终止进程可能跳过清理。在 Unix 终端执行 `reset` 可恢复显示。
 5. 排查崩溃时可用 `RUST_BACKTRACE=1` 在本地复现，分享前移除用户名、路径、提示词和凭据。仅当宿主调用过 [crash_log](../../../crates/kiana-resources/src/crash_log.rs) 的记录接口时，才会有相应的 `crashes.json`。不要把缺少记录当作没有崩溃的证据。
 
 ---
@@ -203,8 +205,8 @@ CLI、RPC 与 Host 二进制都安装了 Kiana 的 stderr subscriber。默认级
 [MCP 进程内传输](../../../crates/kiana-mcp/src/transports/in_memory.rs)用于在测试中连接客户端和模拟服务。监听器里的回复会立刻占据队列位置，等本轮所有监听器退出才交给对端。若对端已经在处理上一条消息，它也要在未就绪的队首停下。排查时同时检查[发送侧的就绪标志](../../../crates/kiana-mcp/src/transports/in_memory/emission.rs)与接收侧的 `front_ready`。这个顺序约定只适用于进程内传输，不能据此推断外部 stdio 或 HTTP 服务的响应时序。
 
 ```sh
-cargo test --locked -p kiana-mcp --test in_memory
-cargo test --locked -p kiana-extensions --test extension_ui_prompt
+cargo test --locked -p kiana-mcp --tests -- in_memory::
+cargo test --locked -p kiana-extensions --tests -- extension_ui_prompt::
 ```
 
 ## 11. 常用命令
@@ -213,7 +215,7 @@ cargo test --locked -p kiana-extensions --test extension_ui_prompt
 # 只检查受影响的 crate
 cargo check -p kiana-agent-core --all-targets
 cargo test -p kiana-json
-cargo test -p kiana-ai --test <name> -- --nocapture
+cargo test -p kiana-ai --tests -- <name>:: --nocapture
 
 # 文档构建（检查 intra-doc link / 私有项链接 / 代码块）
 RUSTDOCFLAGS='-D warnings' cargo doc -p <crate> --no-deps

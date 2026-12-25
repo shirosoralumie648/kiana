@@ -4,8 +4,7 @@
 //! `deploy:2`）：本 crate 只负责加载，命令解析归 `kiana-extensions::runner`，因此这里断言
 //! 「两个扩展都保留、各自注册的命令内容正确」这一等价事实（见 deviations）。
 
-#[path = "resource_loader_support/mod.rs"]
-mod support;
+use crate::resource_loader_support as support;
 
 use std::cell::RefCell;
 use std::path::Path;

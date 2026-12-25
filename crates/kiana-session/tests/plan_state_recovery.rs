@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,7 +57,7 @@ async fn plan_state_folds_legacy_and_new_entries() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "plan_state_folds_legacy_and_new_entries",
+                test_name!("plan_state_folds_legacy_and_new_entries"),
                 "--nocapture",
             ])
             .env(LOG_DIR, log_dir.path())

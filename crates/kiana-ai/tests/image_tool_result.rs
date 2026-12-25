@@ -8,7 +8,7 @@
 //! 不支持图片输入的模型与 TS 一样直接返回（console.log 跳过）；环境变量缺失时与
 //! `skipIf` 一样跳过。图片取自 `tests/fixtures/compat-entrypoints/red-circle.png`。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{complete, get_model};
 use kiana_ai::types::*;

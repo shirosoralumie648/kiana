@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::settings_from_json;
 use kiana_config::settings::{SettingsManager, schema::Settings};

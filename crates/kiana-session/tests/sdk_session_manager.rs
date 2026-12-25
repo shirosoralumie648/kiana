@@ -1,7 +1,7 @@
 //! `test/sdk-session-manager.test.ts`：createAgentSession 的 session manager 默认值与 cwd。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use kiana_ai::types::{UserContent, UserContentBlock};
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};

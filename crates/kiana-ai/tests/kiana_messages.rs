@@ -2,7 +2,7 @@
 //!
 //! TS 用 `node:http` 起本地服务器；Rust 侧用 wiremock（错误体/响应头/流式事件都走真实 HTTP）。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

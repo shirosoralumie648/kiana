@@ -1,5 +1,6 @@
 [package]
 name = "kiana-tui"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +12,6 @@ description = "终端渲染、输入、主题与共用 UI 组件。"
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
-unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
 # CJK 词典引擎的 NFKC 归一化（ICU `CjkBreakEngine` 对词典段先做 NFKC）；见 src/word_dict.rs。
 unicode-normalization = { workspace = true }
@@ -33,6 +33,7 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+unicode-width = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = { workspace = true }
@@ -45,5 +46,13 @@ win32 = ["kiana-core/win32"]
 native = ["x11", "darwin", "win32"]
 
 [[test]]
-name = "native_clipboard"
-path = "tests/native_clipboard.rs"
+name = "suite_editor"
+
+[[test]]
+name = "suite_screen"
+
+[[test]]
+name = "suite_theme"
+
+[[test]]
+name = "uninitialized_theme"

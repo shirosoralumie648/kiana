@@ -1,5 +1,6 @@
 [package]
 name = "kiana-core"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -87,3 +88,12 @@ x11 = ["dep:x11rb"]
 darwin = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
 win32 = ["dep:windows-sys"]
 native = ["x11", "darwin", "win32"]
+
+[[test]]
+name = "suite"
+
+[[test]]
+name = "http_dispatcher"
+
+[[test]]
+name = "output_guard"

@@ -7,9 +7,8 @@
 //! Rust 的 `SessionManager` 是具体类型，没有可监视的 mock 层（见报告）。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-#[path = "common/large_stack.rs"]
-mod large_stack;
+use crate::common;
+use crate::large_stack;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

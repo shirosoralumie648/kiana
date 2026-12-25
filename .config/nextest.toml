@@ -26,6 +26,8 @@ slow-timeout = { period = "120s", terminate-after = 2 }
 path = "junit.xml"
 report-skipped = "all"
 store-failure-output = false
+# scripts/check_quiet_skips.py 从通过的测试的输出里找“缺工具就算过”的。
+store-success-output = true
 
 # 两项测试用墙钟时间检查线性增长。20,000 层和 200,000 层的解析若受到不同的
 # 并发负载，耗时比就会失真。和 16,000 次增量解析一样，独占默认测试线程池。

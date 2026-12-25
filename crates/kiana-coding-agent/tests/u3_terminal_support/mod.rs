@@ -58,6 +58,10 @@ impl Sandbox {
         self.0.path().join("project")
     }
 
+    pub fn agent_file(&self, name: &str) -> PathBuf {
+        self.0.path().join("agent").join(name)
+    }
+
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(BINARY);
         cmd.env_clear()

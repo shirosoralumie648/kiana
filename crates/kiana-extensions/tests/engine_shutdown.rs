@@ -8,9 +8,7 @@
 //! 所以 `Drop` 必须先清空 pending/handles/persistents/errors，再运行 GC，
 //! 最后按字段顺序析构 `ctx` → `rt`（`engine/shutdown.rs`）。
 
-#[path = "native_lifecycle.rs"]
-mod native_lifecycle;
-mod support;
+use crate::support;
 
 use kiana_extensions::engine::{HostValue, JsEngine};
 use rquickjs::{Function, Object, Persistent};

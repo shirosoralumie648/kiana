@@ -47,10 +47,10 @@
 当前回归入口，从仓库根执行。
 
 ```bash
-cargo test --locked -p kiana-coding-agent --test startup_project_trust --test doctor_sandbox_parity --test headless_permission --test mcp_governance_e2e
-cargo test --locked -p kiana-sandbox --test env_policy --test platform_support
-cargo test --locked -p kiana-tools --test bash_sandbox
-cargo test --locked -p kiana-server --test print_mode_parity --test jsonl_parity --test rpc_dispatch_parity --test json_event_parity
+cargo test --locked -p kiana-coding-agent --tests -- startup_project_trust:: doctor_sandbox_parity:: headless_permission:: mcp_governance_e2e::
+cargo test --locked -p kiana-sandbox --tests -- env_policy:: platform_support::
+cargo test --locked -p kiana-tools --tests -- bash_sandbox::
+cargo test --locked -p kiana-server --tests -- print_mode_parity:: jsonl_parity:: rpc_dispatch_parity:: json_event_parity::
 ```
 
 发布 G0 `SEC-01` 必须在上述现有入口新增并执行“Server A/B + Bash”“硬拒不可覆盖”“默认无配置模式”“平台降级”矩阵。使用哑凭据，验证被拦截动作零副作用且诊断可读。Linux 与 macOS 需跑真实后端，Windows 需跑支持能力与保守降级断言。

@@ -1,6 +1,6 @@
 //! TS: `test/session-manager/labels.test.ts`（9 例）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::{

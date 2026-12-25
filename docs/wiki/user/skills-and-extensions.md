@@ -6,7 +6,7 @@
 
 ## Work 的内置管理技能
 
-在原生个人工作台输入 `/pmp skills`，或运行 `kiana work team skills` 查看团队章程、工作包拆分、进度与阻塞、变更与验收。`kiana work team skills pmp-flow-control` 可读对应的 `SKILL.md` 原文。四份[内置技能](../../../crates/kiana-resources/src/system_prompt/pmp)随二进制发布，按 PM 的职责和当次请求选取。项目里的日常 PM 对话每份只保留一条操作规则，具体的组队、分工和交接回合才使用对应的详细说明。无工具的规划角色不会为此读取项目或用户的技能目录。一般成员单聊、普通 Agent 和独立验收者不会自动加载这组管理技能。
+在原生个人工作台输入 `/pmp skills`，或运行 `kiana work team skills` 查看九项管理技能：团队章程、工作包拆分、进度与阻塞、变更与验收、任务形状、风险登记、干系人沟通、估算与预算、收尾复盘。`kiana work team skills pmp-flow-control` 可读对应的 `SKILL.md` 原文。[内置技能](../../../crates/kiana-resources/src/system_prompt/pmp)随二进制发布，按 PM 的职责和当次请求选取。项目里的日常 PM 对话每份只保留一条操作规则，具体的组队、分工和交接回合才使用对应的详细说明。无工具的规划角色不会为此读取项目或用户的技能目录。一般成员单聊、普通 Agent 和独立验收者不会自动加载这组管理技能。
 
 [组队、补充分工和查看简报](work-teams.md#按交付物组队) · [各角色的输入与边界](../16-work-teams.md#管理技能与分工)
 
@@ -206,7 +206,7 @@ Kiana `AgentSession::prompt()` 和 CLI 的 prompt 提交路径可将 `/<模板�
 - 参数按 bash 风格引号分组：`"..."` / `'...'` 保留为单个参数，空引号产生空参数；**不支持反斜杠转义**。
 - 模板名精确、大小写敏感。同名模板以第一个为准。Agent 命令面板保留内置命令，未知斜杠命令会留在本地并提示检查。
 - 替换只做一遍，代入的参数值不会被再次展开。
-- 当前交互会话没有 `/reload` 命令。CLI 新会话会重新加载模板；嵌入宿主或 SDK 可调用 `AgentSession::reload()` 刷新会话资源。
+- Agent 空闲时用 `/reload` 刷新模板和技能。CLI 新会话也会重新加载模板；嵌入宿主或 SDK 可调用 `AgentSession::reload()` 刷新会话资源。
 
 ## 主题（Themes）
 
@@ -382,7 +382,7 @@ kiana install ./local/path
 }
 ```
 
-各字段是字符串数组；字段缺失或不是字符串数组时按“没有声明”处理，继续尝试约定的目录布局。扩展还可以处理 `resources_discover` 事件并返回技能、prompt 模板和主题路径，会话会把这些路径并入资源加载。SDK 宿主调用 `AgentSession::reload()` 时会重新加载资源并触发该事件；交互会话没有 `/reload` 命令。
+各字段是字符串数组；字段缺失或不是字符串数组时按“没有声明”处理，继续尝试约定的目录布局。扩展还可以处理 `resources_discover` 事件并返回技能、prompt 模板和主题路径，会话会把这些路径并入资源加载。SDK 宿主调用 `AgentSession::reload()` 时会重新加载资源并触发该事件；Agent 的 `/reload` 使用同一套资源重载路径。
 
 ### 网络与离线
 
@@ -408,7 +408,7 @@ kiana install ./local/path
 - 模板名精确、大小写敏感，不支持命名空间或子目录名；交互界面和 print 入口会先检查命令是否已注册，未命中时保留在本地并提示纠错。SDK 直接调用 `AgentSession::prompt` 仍可发送字面文本。
 - 参数没有反斜杠转义；引号未闭合时剩余内容仍作为当前参数。
 - 目录不递归扫描；嵌套目录里的模板需要单独加入 `--prompt-template` 或 `prompts` 数组。
-- 要在当前会话中刷新资源，SDK 宿主可等待回合空闲后调用 `AgentSession::reload()`。Kiana 终端没有对应的 Kiana 斜杠命令；普通用户修改资源后应启动新会话。
+- 修改资源后，可在 Agent 空闲时执行 `/reload` 刷新。SDK 宿主可等待回合空闲后调用 `AgentSession::reload()`。
 
 ### Themes
 

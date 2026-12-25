@@ -512,7 +512,7 @@ class OfflineExtension(ExtensionTerminal):
     configured = False
 
     def test_local_command_works_without_model_and_leaves_images_queued(self):
-        self.assertIn("未选模型".encode(), self.output)
+        self.assertIn("未选择模型".encode(), self.output)
         (self.project / "pixel.png").write_bytes(base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
         ))
@@ -592,7 +592,7 @@ class Offline(Terminal):
     configured = False
 
     def test_unconfigured_prompts_are_preserved_and_status_works(self):
-        self.assertIn("未选模型".encode(), self.output)
+        self.assertIn("未选择模型".encode(), self.output)
         self.send("等我选好模型", "尚未选择对话模型")
         self.key("\x10", "/model")
         self.key("\r", "尚无可用模型")
@@ -649,7 +649,7 @@ class WorkRegular(Terminal):
 
     def test_work_respects_regular_setting(self):
         self.assertNotIn(b"\x1b[?1049h", self.output)
-        self.key("\x1bk", "定位优先事项")
+        self.key("\x1bk", "跳到等你处理的第一件事")
         self.key("\x1b", "和管家聊聊")
         self.quit()
 

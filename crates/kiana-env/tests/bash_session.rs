@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use common::{Daemon, EVENT, RESULT, TempDir};
 use kiana_env::bash_session::{
@@ -197,8 +197,10 @@ fn stops_and_kills_an_interrupt_resistant_job_without_killing_an_earlier_job() {
     let result = shell.interrupt(2, Duration::from_millis(250)).unwrap();
     assert_eq!(result.exit_code, 128 + libc::SIGTSTP as u8);
     // The killed job is reaped by the interactive shell. Only the earlier background job survives.
+    // Bash can miss the job's own SIGCHLD and leave a zombie, which `kill -0` still finds. The
+    // subshell sends another one, and Bash then reaps every child that has ended.
     let deadline = Instant::now() + TIMEOUT;
-    let still_running = format!("kill -0 {pid} 2>/dev/null");
+    let still_running = format!("(:); kill -0 {pid} 2>/dev/null");
     while shell.run(&still_running, TIMEOUT).unwrap().exit_code == 0 {
         assert!(Instant::now() < deadline, "foreground job {pid} survived");
         std::thread::sleep(Duration::from_millis(5));

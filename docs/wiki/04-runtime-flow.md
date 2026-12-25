@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | CLI 启动、运行时组装、模式分发、Agent 请求、事件流和关闭清理 |
 | 负责维护者 | `kiana-coding-agent`、`kiana-session`、`kiana-server` 模块维护者 |
-| 最后核对 | 2026-12-15，核对个人 Work 团队入口和相关边界 |
+| 最后核对 | 2026-12-23，核对合一终端的模式分发 |
 | 权威性 | 本页以当前 Rust 调用链为准；具体 CLI flags 以参数定义和 `kiana --help` 为准 |
 
 ## 进程入口
@@ -48,7 +48,7 @@ kiana main
 
 显式 Work 缺少可持久化的账本时，应用分派返回退出码 2。打开目标失败时返回 1。这两个分支都发生在启动常规终端客户端之前。
 
-Interactive Agent 与 Work 分别由 `--app agent` 和 `--app work` 选择。它们具有独立入口，不是运行中切换同一聊天对象。启动细节见[产品模式](02-product-modes.md)与[终端 UI](09-terminal-ui.md)。
+常规本地交互中，`kiana`（含 `--app agent`）和 `kiana work` 进入同一个[终端外壳](../../crates/kiana-coding-agent/src/app/modes/unified.rs)，分别以 Agent 和个人 Work 为首个标签。首次切换才启动另一个标签，两边各自持有会话、输入和审批。项目 `--app work`、`kiana work --classic` 和临时、远程或外部客户端会话使用各自的启动路径。详见[产品模式](02-product-modes.md)和[终端 UI](09-terminal-ui.md)。
 
 ## 一次模型请求
 

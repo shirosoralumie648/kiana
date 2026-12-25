@@ -5,7 +5,7 @@
 //! Unix 上的外部 `rg` 由 `with_fake_tool` 放进 `KIANA_CODING_AGENT_DIR/bin`；黄金文件由 TS
 //! 参考生成（`tests/fixtures/search-shell/behavior.golden.json`）。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 #[cfg(unix)]
 use std::path::Path;
@@ -421,6 +421,77 @@ async fn passes_ignore_case_fixed_strings_and_glob() {
     assert!(argv.contains("--ignore-case\n"));
     assert!(argv.contains("--fixed-strings\n"));
     assert!(argv.contains("--glob\n*.txt\n"));
+}
+
+#[cfg(unix)]
+async fn capture_grep_argv(temp: &TempDir, search_path: &Path) -> Vec<String> {
+    let argv_file = temp.path().join("argv.txt");
+    let definition = grep_definition("/", None);
+    with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[
+            ("FAKE_RG_MODE", "argv".to_string()),
+            (
+                "FAKE_RG_ARGV_FILE",
+                argv_file.to_string_lossy().into_owned(),
+            ),
+        ],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "needle", "path": search_path.to_string_lossy() }),
+                &TestContext::new(search_path),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+    std::fs::read_to_string(&argv_file)
+        .expect("argv file")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_argv_applies_no_require_git_outside_a_git_repository() {
+    let temp = TempDir::new().expect("temp");
+    let nested = temp.path().join("nested");
+    std::fs::create_dir(&nested).expect("mkdir");
+    for search_path in [temp.path(), nested.as_path()] {
+        let argv = capture_grep_argv(&temp, search_path).await;
+        assert_eq!(argv[0], "--no-config");
+        let separator = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("-- separator");
+        let flag = argv
+            .iter()
+            .position(|arg| arg == "--no-require-git")
+            .expect("--no-require-git");
+        assert!(flag < separator, "{argv:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_argv_omits_no_require_git_inside_a_git_repository() {
+    let temp = TempDir::new().expect("temp");
+    std::fs::create_dir(temp.path().join(".git")).expect("mkdir .git");
+    std::fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("git HEAD");
+    let nested = temp.path().join("nested");
+    std::fs::create_dir(&nested).expect("mkdir");
+    for search_path in [temp.path(), nested.as_path()] {
+        let argv = capture_grep_argv(&temp, search_path).await;
+        assert_eq!(argv[0], "--no-config");
+        assert!(
+            !argv.iter().any(|arg| arg == "--no-require-git"),
+            "{argv:?}"
+        );
+    }
 }
 
 #[cfg(unix)]

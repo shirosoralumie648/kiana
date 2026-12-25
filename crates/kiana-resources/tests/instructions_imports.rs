@@ -1,6 +1,6 @@
 //! 经资源重载入口验证导入顺序、文件边界和提示视图，所有导入目标均来自临时夹具。
 
-mod resource_loader_support;
+use crate::resource_loader_support;
 
 use std::path::Path;
 
@@ -51,7 +51,7 @@ fn fixture_home(test_name: &str) -> Option<std::path::PathBuf> {
     }
     let home = tempfile::tempdir().expect("temporary home");
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", test_name])
+        .args(["--exact", test_name!(test_name)])
         .env(FIXTURE, home.path())
         .env("HOME", home.path())
         .output()

@@ -1,7 +1,7 @@
 //! `watch`（docs/wiki/reference/control-protocol-v3.md、docs/semantics.md）：`ready`/`change` 事件、polling 模式、取消后正常结束、
 //! error 事件、目录预算。
 
-mod common;
+use crate::common;
 
 use common::{Daemon, EVENT, TempDir, assert_error, error};
 use serde_json::json;

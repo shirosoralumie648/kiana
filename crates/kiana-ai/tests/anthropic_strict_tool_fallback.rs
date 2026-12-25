@@ -3,8 +3,7 @@
 //! 省略了 `kiana-messages` 网关用例（另一个单元的实现）与“onPayload 抛错”用例
 //! （Rust 回调不能抛错）。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::{Arc, Mutex};
 

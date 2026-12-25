@@ -34,6 +34,7 @@ use kiana_tui::autocomplete::{
 use kiana_tui::terminal_colors::{ProgramStatus, Terminal};
 use kiana_tui::theme::theme::Theme;
 use kiana_tui::tui::{FocusTarget, OverlayBounds, OverlayHandle, OverlayUnfocusOptions};
+#[path = "support/mod.rs"]
 mod support;
 use kiana_config::keybindings::KeybindingsManager;
 use kiana_extensions::engine::{self, EngineConfig, JsEngine};

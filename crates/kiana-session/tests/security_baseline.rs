@@ -4,7 +4,7 @@
 //! `permissions` 配置，验证 always-on 的 `Workspace` 引擎、工作区读边界、
 //! headless `Ask → Deny`、执行沙箱与路径注入防护。
 
-mod common;
+use crate::common;
 
 use common::*;
 use indexmap::IndexMap;

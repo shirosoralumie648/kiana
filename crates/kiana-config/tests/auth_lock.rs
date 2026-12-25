@@ -150,7 +150,7 @@ fn retains_the_file_and_releases_the_lock_when_holder_is_killed() {
     let target = directory.path().join("auth.json");
     let ready = directory.path().join("ready");
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "hold_lock_in_child_process"])
+        .args(["--exact", test_name!("hold_lock_in_child_process")])
         .env("KIANA_TEST_KERNEL_LOCK_TARGET", &target)
         .stdin(Stdio::piped())
         .spawn()

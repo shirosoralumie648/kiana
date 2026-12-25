@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use std::fs::{self, File, FileTimes};
 use std::path::Path;

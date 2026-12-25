@@ -4,7 +4,7 @@
 //! 条目、标签留在目标条目上、`session_tree.summaryEntry`/`fromExtension` 为 undefined。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

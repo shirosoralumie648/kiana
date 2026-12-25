@@ -223,6 +223,8 @@ pub struct RecallReport {
     pub manifest_count: usize,
     /// 被 already-surfaced 过滤掉的候选数。
     pub surfaced_count: usize,
+    /// 传入的 manifest 是否仍有未读取的文件。
+    pub manifest_truncated: bool,
 }
 
 /// 会话级召回状态：记录已经注入过的 id。
@@ -346,6 +348,7 @@ impl RecallSession {
             fingerprint.as_deref(),
             &manifest,
         );
+        let manifest_truncated = manifest.truncated;
         let (eligible, outside): (Vec<_>, Vec<_>) =
             manifest.entries.into_iter().partition(|entry| {
                 !matches!(
@@ -452,6 +455,7 @@ impl RecallSession {
             tokens_estimated,
             manifest_count,
             surfaced_count,
+            manifest_truncated,
         })
     }
 }

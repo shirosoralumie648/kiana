@@ -8,8 +8,12 @@ use crate::error::{MemoryResult, io_error};
 
 use super::{INDEX_FILE_NAME, Manifest, ManifestEntry, MemoryStore, SUMMARY_FILE_NAME, ScanError};
 
+/// 扫描读取文件数的预算倍数：停用项和坏文件不占可用候选名额，但仍受读取硬上限约束。
+const MANIFEST_READ_BUDGET_FACTOR: usize = 2;
+
 impl MemoryStore {
-    /// 扫描召回 manifest：最多 200 个文件，每个只读前 30 行。
+    /// 扫描召回 manifest：最多 `scan_max_files` 个可用条目，实际读取至多
+    /// `MANIFEST_READ_BUDGET_FACTOR × scan_max_files` 个文件，每个只读前 `scan_max_lines` 行。
     pub fn scan_manifest(&self) -> MemoryResult<Manifest> {
         self.scan_manifest_at(SystemTime::now())
     }
@@ -57,12 +61,18 @@ impl MemoryStore {
         }
         // 最新优先；同一 mtime 按路径稳定排序。
         stamped.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-        let truncated = stamped.len() > self.config.limits.scan_max_files;
-        stamped.truncate(self.config.limits.scan_max_files);
+        let sorted_total = stamped.len();
+        let scan_max_files = self.config.limits.scan_max_files;
+        let read_limit = scan_max_files.saturating_mul(MANIFEST_READ_BUDGET_FACTOR);
 
         let mut entries = Vec::new();
         let mut errors = Vec::new();
+        let mut read_files = 0usize;
         for (path, mtime) in stamped {
+            if entries.len() >= scan_max_files || read_files >= read_limit {
+                break;
+            }
+            read_files += 1;
             let fallback_id = path
                 .file_stem()
                 .and_then(|value| value.to_str())
@@ -113,9 +123,11 @@ impl MemoryStore {
                 }),
             }
         }
+        let truncated = read_files < sorted_total;
         Ok(Manifest {
             entries,
             scanned_files,
+            read_files,
             truncated,
             errors,
         })

@@ -9,7 +9,7 @@
 //! **不要**把夹具与原始字节比较：参照 daemon 的 serde_json 未开 `preserve_order`（键按字典序），
 //! 本工作区开了 `preserve_order`（键按插入序），客户端解析 JSON，因此两者都合法。
 
-mod common;
+use crate::common;
 
 use common::{Daemon, EVENT, TempDir};
 use serde_json::{Value, json};

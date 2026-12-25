@@ -15,7 +15,7 @@
 | 查看已经验收的委托实际回答了什么 | 在原项目运行 [`kiana work result <派工编号>`](agent-and-work.md#查看执行者答复)，或[从网页按需查看](personal-desk-web.md#查看执行者答复) |
 | 处理项目端的审批、执行和对账 | 在项目中运行 [`kiana --app work`](agent-and-work.md#让个人-pm-跟进一项目标) |
 
-[VS Code 扩展](ide.md)也可打开这些终端入口。命令行选项以当前二进制的 `kiana --help` 为准。
+[VS Code 扩展](ide.md)也可打开这些终端入口。命令行选项以当前二进制的 `kiana --help=full` 和对应子命令的帮助为准。
 
 跨设备使用 Work 前请先阅读[账号与设备](cloud.md)，再[让多台设备共用一个管家](account-pm.md)。换设备继续对话时请参阅[加密备份与跨设备恢复](backup.md)。
 
@@ -27,8 +27,8 @@ Kiana 管理模型与会话。模型回答语言和终端界面语言相互独�
 # 查看版本号
 kiana --version
 
-# 查看全部 flag、子命令与内建工具说明
-kiana --help
+# 查看完整帮助，包括启动选项和默认内建工具
+kiana --help=full
 
 # 运行只读环境自检
 kiana doctor
@@ -58,11 +58,12 @@ kiana doctor
 | [Work 团队与交付](work-teams.md) | 原生终端、角色带教、可复用流程、项目交付和本机邀请 |
 | [Agent 与 Work](agent-and-work.md) | 两个入口、个人 PM、工作流比较、独立核验、项目记忆及可选的跨设备对话 |
 | [快速开始](getting-started.md) | 安装 CLI 和 VS Code 扩展，认证模型，检查运行环境。 |
-| [CLI 参考](cli.md) | `kiana` 命令行与 `kiana-host` 的完整参考：全部 flag、`config` / `doctor` / `connect` / `sync` / `auth` / `mcp` / `memory` / `sessions` / `packages` 子命令、`--ephemeral`、退出码与 stdin/stdout 约定。 |
+| [CLI 参考](cli.md) | 查询 `kiana` 与 `kiana-host` 的启动选项、子命令、退出码和标准输入输出约定。 |
 | [交互模式（TUI）](interactive-mode.md) | 使用 Kiana 的 Agent 会话和 Work 工作台。 |
 | [终端快捷键表](keybindings.md) | 对照 Agent 和 Work 的输入、会话、权限与导航按键。 |
 | [Kiana IDE](kiana-ide.md) | 安装 Linux 编辑器，核对审批、Git 差异和会话恢复。 |
 | [VS Code 扩展与外部 IDE 集成](ide.md) | 使用集成终端，了解可选的 MCP 集成。 |
+| [网页控制台](cloud-console.md) | 登录账号服务，在浏览器完成设备配对引导或查看托管模型用量。 |
 | [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/compact` 和本地导出。 |
 
 ### 配置
@@ -71,6 +72,8 @@ kiana doctor
 | --- | --- |
 | [设置（settings）](settings.md) | settings 文件与配置层级、`kiana config` 的结构化编辑方式、交互会话的模型选择，以及顶层/嵌套键参考。 |
 | [模型与 provider](models-and-providers.md) | M0 三层动态模型配置（内置目录、`/v1/models` 动态发现 Ollama/LM Studio/vLLM/OpenAI 兼容网关、`models.json` 与 `models.d/*.json` 叠加）、关闭思考（`off`）与 6 档思考级别（`minimal` 至 `max`）、按模型能力收窄档位，以及 `kiana auth`。 |
+| [账号与设备](cloud.md) | 登录账号、配对设备及配置自托管账号服务。 |
+| [为脚本和编辑器签发 API 密钥](cloud-api-keys.md) | 用控制台创建受限密钥，配置可用模型与请求上限，以及轮换或停用密钥。 |
 | [国际化（i18n）](i18n.md) | `ui.locale` 展示层语言与动态区 `output_language` 模型回答语言两套机制，以及内置与自定义语言包的加载和回退。 |
 
 ### 安全与权限
@@ -78,8 +81,10 @@ kiana doctor
 | 页面 | 这页讲什么 |
 | --- | --- |
 | [权限与审批](permissions.md) | 权限模式、工具动作分类、规则语法、审批交互、规则持久化与项目信任；回答“这次调用允不允许”。 |
+| [凭据与执行安全](security.md) | 选择本地凭据后端，了解诊断脱敏和执行环境边界。 |
+| [账号和登录会话](account-security.md) | 查看、续期或撤销浏览器会话，以及导出账号数据和申请注销。 |
 | [沙箱与执行隔离](sandbox.md) | 沙箱策略与后端（bubblewrap / Landlock / seatbelt）、`workspace-write` / `read-only`、网络限制与 fail-closed 行为；回答“允许之后在什么环境里执行”。 |
-| [Hooks（钩子）](hooks.md) | 用 settings 配置 15 类生命周期事件的命令、HTTP 或 Prompt handler，以及相关的权限、执行和排查方式。当前会话没有 `/hooks` 状态面板。 |
+| [Hooks（钩子）](hooks.md) | 配置生命周期事件的命令、HTTP 或 Prompt 处理器，用 `/hooks` 查看来源和状态。 |
 
 ### 能力
 
@@ -87,8 +92,18 @@ kiana doctor
 | --- | --- |
 | [内置工具](tools.md) | `read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls` 的行为与默认激活状态，工具选择和过滤规则，Web 工具，以及工具审批与沙箱的关系。 |
 | [MCP 服务器](mcp.md) | 用 `kiana mcp` 管理 MCP 服务器、`mcp.json` 的字段与作用域、stdio 与 Streamable HTTP 两种传输、OAuth 登录，以及 MCP 子进程的沙箱与环境变量规则。 |
+| [MCP 写入结果与读回](mcp-write-outcomes.md) | 核对结果未知的写入，配置幂等键、只读回查与恢复提示。 |
 | [Skills 与扩展](skills-and-extensions.md) | Markdown 技能、prompt 模板、主题，以及扩展与包的安装、启用、禁用和排查；`kiana install` 如何把包写进 settings。 |
+| [IDE、Git 与审查集成](integrations.md) | 在 Agent 会话读取编辑器上下文，核对 Git 差异、工作树和审查结果。 |
 | [子代理](subagents.md) | 子代理集群、可编辑 `RoleCharter`、Git Worktree 隔离、运行期热编辑 DAG 工作流与后台任务权限收窄边界。 |
+| [Fleet 交接中的代码定位清单](fleet-localization.md) | 从搜索与读取回执生成候选位置，供接手成员核对源码和版本。 |
+| [团队文字步骤的必需输入](team-required-inputs.md) | 声明步骤依赖的数据范围、版本和字段，查看阻塞与超时。 |
+| [团队文字交付的证据与交接](team-evidence.md) | 追查合稿采用了哪些材料及版本，核对尚未解决的冲突。 |
+| [关注前置验收](work-ticket-watch.md) | 关注排队工单，在前置验收通过后复核派工。 |
+| [Work 返工交接](work-rework-handoff.md) | 查看待处理验收条件、旧测试证据以及需要重查的结果。 |
+| [Work 执行历史和并排比较](work-run-history.md) | 按运行回查工具记录、证据原件与终态对照。 |
+| [用同一条样例核对 Work 修复前后的行为](work-paired-check.md) | 冻结一个样例，再比较两个独立运行的回执。 |
+| [观察 Work 的间歇故障是否复发](work-recurrence.md) | 为已验收的运行导入已有 CI 结果，跟踪原错误是否复现。 |
 | [项目指令](project-instructions.md) | `AGENTS.md` / `CLAUDE.md` 的加载顺序、设置、导入与子目录行为，以及 `/init`、`/context` 与 Context X-Ray。 |
 | [持久记忆](memory.md) | 作用域、召回与写入审批。用 `memory.enabled` 或 `--memory` 启用，用 `/memory` 或 `kiana memory` 管理已有条目。 |
 | [Web 抓取与搜索](web.md) | `web_fetch` 和 `web_search` 的用法、搜索凭据与权限规则。 |
@@ -97,14 +112,18 @@ kiana doctor
 
 | 页面 | 这页讲什么 |
 | --- | --- |
-| [无头模式（`-p`、`--mode json`、RPC）](headless.md) | 在脚本、CI 和官方三语言 SDK（Rust / TypeScript / Python）中非交互运行：`-p` 文本输出、`stream-json` JSONL 协议、`--mode rpc`、结构化输出、权限回调与标准化 CI 退出码。 |
+| [无头模式与三语言 SDK](headless.md) | 在脚本和 CI 使用文本输出、JSON 事件流、RPC 或 ACP，了解权限回调与退出码。 |
 | [Daemon 事件服务（`--serve`）](daemon.md) | 用 `kiana --serve` 或 `kiana-host --protocol http` 把会话事件暴露成本机回环服务：启动参数、Bearer Token、SSE/WebSocket/REST 端点与控制面安全边界。 |
+| [在多台设备上使用同一个管家](account-pm.md) | 登记接单设备，从另一台设备安排项目任务、审批和查看回执。 |
 
 ### 运维
 
 | 页面 | 这页讲什么 |
 | --- | --- |
 | [遥测、离线与外部服务](telemetry-and-offline.md) | Kiana 会访问哪些外部服务、安装遥测与 `enableAnalytics` 分别控制什么，以及离线模式与 OpenTelemetry 导出。 |
+| [加密备份与跨设备恢复](backup.md) | 按项目保存和恢复会话，管理恢复密钥与备份范围。 |
+| [Cloud 设备、用量与请求记录](cloud-usage-devices.md) | 核对已登记设备、请求记录、模型用量和费用。 |
+| [通知中心和邮件](notification-center.md) | 在控制台管理通知、浏览器推送和邮件设置。 |
 | [故障排查](troubleshooting.md) | 按“现象 → 原因 → 处理”整理启动、权限、沙箱、MCP、外部 Host、IDE 与磁盘/日志问题，以及 `kiana doctor --bundle` 诊断包流程。 |
 
 ## 能力状态速览

@@ -1,7 +1,7 @@
 //! `test/sdk-stream-options.test.ts`：createAgentSession 的请求选项与 cache warming。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::{Arc, Mutex};
 

@@ -1,6 +1,6 @@
 //! `DynamicBorder` 的测试。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use kiana_tui::Component;
 use kiana_tui::theme::ThemeColor;

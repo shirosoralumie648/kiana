@@ -4,7 +4,7 @@
 //! `ExtensionCommandContextApi` 返回按值 clone 的 `BuildSystemPromptOptions`（跨 crate 契约），
 //! 无法表达对象身份，因此该用例只断言内容（cwd/selectedTools），不复制身份语义。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

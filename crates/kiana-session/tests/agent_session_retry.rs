@@ -3,7 +3,7 @@
 //! 瞬态错误重试/耗尽两个用例已由 `agent_session_retry_events.rs` 覆盖；本文件补齐：
 //! 延迟上限、message_end 延迟时 prompt 等待、network_error 分类、重试后工具循环等待。
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

@@ -2,7 +2,7 @@
 //!
 //! 错误消息、条目顺序、默认值折叠与重写字节都按 TS 源锁定。
 
-mod mcp_core_support;
+use crate::mcp_core_support;
 
 use std::fs;
 

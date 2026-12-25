@@ -1,5 +1,5 @@
 //! The skill query goes through a normal, permission-checked model tool call.
-mod common;
+use crate::common;
 
 use common::*;
 use indexmap::IndexMap;

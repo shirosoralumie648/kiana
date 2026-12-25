@@ -1,6 +1,6 @@
 //! 验证 `/init` 在会话中的展开、排队和用户模板覆盖。
 
-mod common;
+use crate::common;
 
 use common::{HarnessOptions, create_harness, faux_text_response, get_user_texts, run};
 use kiana_resources::loader::PromptsResult;

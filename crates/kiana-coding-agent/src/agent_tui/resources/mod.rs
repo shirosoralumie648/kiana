@@ -81,6 +81,23 @@ impl Manager {
     pub(super) fn form(&self) -> bool {
         self.login.is_some() || matches!(self.page, Page::Name | Page::Transport | Page::Install)
     }
+    fn server_actions(s: &ServerRow) -> Vec<Choice> {
+        let mut items = Vec::new();
+        if s.paused {
+            items.push(Choice::new("resume", "恢复连接", "仅本会话"));
+        } else if s.state != "disabled" {
+            if s.state == "needs_auth" {
+                items.push(Choice::new("login", "登录", "OAuth · 浏览器授权"));
+            }
+            items.push(Choice::new("reconnect", "重连", "重新获取工具"));
+            if s.oauth && s.state != "needs_auth" {
+                items.push(Choice::new("login", "登录", "OAuth · 重新授权"));
+                items.push(Choice::new("logout", "退出登录", "清除此服务器的凭据"));
+            }
+            items.push(Choice::new("pause", "本会话停用", "保留配置"));
+        }
+        items
+    }
     pub(super) fn rows(&self) -> Vec<Choice> {
         let mut items = Vec::new();
         match self.page {
@@ -110,19 +127,7 @@ impl Manager {
             }
             Page::Server => {
                 if let Some(s) = self.current() {
-                    if s.paused {
-                        items.push(Choice::new("resume", "恢复连接", "仅本会话"))
-                    } else if s.state != "disabled" {
-                        if s.state == "needs_auth" {
-                            items.push(Choice::new("login", "登录", "OAuth · 浏览器授权"))
-                        }
-                        items.push(Choice::new("reconnect", "重连", "重新获取工具"));
-                        if s.oauth && s.state != "needs_auth" {
-                            items.push(Choice::new("login", "登录", "OAuth · 重新授权"));
-                            items.push(Choice::new("logout", "退出登录", "清除此服务器的凭据"));
-                        }
-                        items.push(Choice::new("pause", "本会话停用", "保留配置"));
-                    }
+                    items.extend(Self::server_actions(s));
                     if s.error.is_some() {
                         items.push(Choice::new("error", "查看完整错误", "保留在本地记录"))
                     }

@@ -4,7 +4,7 @@
 //! 需要 `ANTHROPIC_API_KEY`。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

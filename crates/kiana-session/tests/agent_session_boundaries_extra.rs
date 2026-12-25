@@ -5,7 +5,7 @@
 //! 非可重试错误的 retry 记账、recoverable replacement 省略、显式 overflow 恢复、
 //! follow-up 与错误重试的先后、耗尽重试标记 final。
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

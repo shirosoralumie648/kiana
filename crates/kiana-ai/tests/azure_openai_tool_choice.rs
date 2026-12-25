@@ -1,7 +1,6 @@
 //! `azure-openai-tool-choice.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::azure_openai_responses::{AzureOpenAIResponsesOptions, stream, stream_simple};
 use kiana_ai::types::{Context, Model, SimpleStreamOptions, StreamOptions, Tool, ToolChoice};

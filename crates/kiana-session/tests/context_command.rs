@@ -1,6 +1,6 @@
 //! 用 faux 会话验证 `/context` 的文本输出和只读行为。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

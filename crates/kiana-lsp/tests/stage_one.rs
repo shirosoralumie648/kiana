@@ -14,7 +14,7 @@ const DEADLINE: Duration = Duration::from_secs(8);
 
 fn config(label: &str) -> LspServerConfig {
     let mut config = LspServerConfig::new(std::env::current_exe().unwrap().to_str().unwrap());
-    config.args = vec!["--exact".into(), "stage_one_server".into()];
+    config.args = vec!["--exact".into(), test_name!("stage_one_server").into()];
     config
         .env
         .insert("KIANA_LSP_STAGE_ONE_SCENARIO".into(), label.into());
@@ -262,7 +262,14 @@ async fn restart_revalidates_a_local_install_and_watchers_match_the_project_root
         let bin = project.join(venv).join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let command = bin.join("pyright-langserver");
-        std::fs::write(&command, format!("#!/bin/sh\nKIANA_LSP_STAGE_ONE_SCENARIO={label} exec '{fixture}' --exact stage_one_server\n")).unwrap();
+        std::fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\nKIANA_LSP_STAGE_ONE_SCENARIO={label} exec '{fixture}' --exact {}\n",
+                test_name!("stage_one_server")
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let manager = LspServerManager::new(LspConfig::default(), root.path())

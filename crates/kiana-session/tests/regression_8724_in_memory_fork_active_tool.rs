@@ -2,8 +2,7 @@
 //! to the replacement session.
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-mod session_support;
+use crate::common;
 
 use std::sync::Arc;
 

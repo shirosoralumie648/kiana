@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -646,7 +646,7 @@ async fn hook_depth_includes_subagent_depth() {
             tokio::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "hook_depth_includes_subagent_depth",
+                    test_name!("hook_depth_includes_subagent_depth"),
                     "--nocapture",
                 ])
                 .env(WORKER, depth)

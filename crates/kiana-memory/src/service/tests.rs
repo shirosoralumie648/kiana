@@ -3,9 +3,13 @@ use crate::config::ScopePaths;
 use crate::entry::MemoryType;
 
 fn service() -> (tempfile::TempDir, MemoryService) {
+    service_with(MemoryConfig::default())
+}
+
+fn service_with(config: MemoryConfig) -> (tempfile::TempDir, MemoryService) {
     let dir = tempfile::tempdir().unwrap();
     let paths = ScopePaths::at_root(MemoryScope::Project, dir.path().join("memory"));
-    let store = MemoryStore::open(paths, MemoryConfig::default()).unwrap();
+    let store = MemoryStore::open(paths, config).unwrap();
     (dir, MemoryService::trusted(store))
 }
 
@@ -96,7 +100,12 @@ fn forget_store_error_is_audited() {
 
 #[test]
 fn concurrent_audit_appends_stay_well_formed() {
-    let (_dir, service) = service();
+    // 八个写入排队落盘，慢磁盘会超过默认的 2 秒等锁上限。这里只验证记录完整，
+    // 超时行为由 tests/lock_timeout.rs 验证。
+    let (_dir, service) = service_with(MemoryConfig {
+        lock_timeout: std::time::Duration::from_secs(60),
+        ..MemoryConfig::default()
+    });
     std::thread::scope(|scope| {
         for index in 0..8 {
             let service = service.clone();

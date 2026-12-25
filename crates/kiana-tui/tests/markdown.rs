@@ -9,8 +9,7 @@
 //! 主题用与 `test-themes.ts` 相同的 `chalk`（level 3）闭包；[`chalk_apply`] 逐行复刻
 //! chalk 的 `applyStyle`（close → close+open、换行包裹、openAll/closeAll）。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

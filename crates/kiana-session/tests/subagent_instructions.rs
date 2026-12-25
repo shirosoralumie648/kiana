@@ -1,6 +1,6 @@
 //! 验证子代理从父会话的资源快照继承项目指令，以及定义中的继承开关。
 
-mod common;
+use crate::common;
 
 use common::{HarnessOptions, create_harness, run};
 use kiana_ext_api::system_prompt::ContextFile;

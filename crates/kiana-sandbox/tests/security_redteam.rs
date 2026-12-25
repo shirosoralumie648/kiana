@@ -112,7 +112,7 @@ async fn bubblewrap_workspace_home_keeps_credentials_masked() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "bubblewrap_workspace_home_keeps_credentials_masked",
+                test_name!("bubblewrap_workspace_home_keeps_credentials_masked"),
             ])
             .env(CHILD, "1")
             .env("HOME", home.path())
@@ -158,7 +158,9 @@ async fn bubblewrap_workspace_home_keeps_credentials_masked() {
     ) {
         Ok(manager) => manager,
         Err(SandboxError::Unavailable { reason, .. }) => {
-            eprintln!("bubblewrap runtime unavailable after argument assertions: {reason}");
+            eprintln!(
+                "skipping the real bubblewrap reads, only its arguments were checked: {reason}"
+            );
             return;
         }
         Err(error) => panic!("preparing bubblewrap: {error}"),
@@ -273,7 +275,7 @@ async fn landlock_enforces_unreadable_paths_in_normal_spawn() {
     let manager = match SandboxManager::with_type(SandboxType::LinuxLandlock, policy, &writable) {
         Ok(manager) => manager,
         Err(SandboxError::Unavailable { reason, .. }) if reason.contains("running kernel") => {
-            eprintln!("Landlock kernel ABI unavailable: {reason}");
+            eprintln!("skipping: the kernel has no usable Landlock: {reason}");
             return;
         }
         Err(error) => panic!("preparing Landlock: {error}"),

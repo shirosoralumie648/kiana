@@ -2,6 +2,7 @@
 
 - 状态：Accepted（阶段 A 默认裁定，2026-11-28）
 - 范围：WP08 的平台后端、Seatbelt 临时目录与会话降级事件
+- 最后核对：2026-12-23（源码核对）
 
 ## macOS 采用 Seatbelt
 
@@ -15,24 +16,25 @@ Kiana 用固定路径 `/usr/bin/sandbox-exec` 启动 Seatbelt。profile 对可�
 
 ## Windows 使用 WSL2
 
-Kiana v1 没有原生 Windows 沙箱。需要 OS 隔离时，Windows 原生运行会拒绝执行，
-Doctor 给出 WSL2 指引。在 WSL2 中运行 Linux 版 Kiana 可使用 Linux 后端。
-显式选择 `--no-sandbox` 可以关闭 OS 隔离，权限层的约束继续生效。
+Windows relay 通过 Job Object 监督子进程生命周期和退出状态。原生 Windows 在需要 OS 沙箱时拒绝执行，
+Doctor 给出 WSL2 指引。WSL1 拒绝需要隔离的启动。WSL2 使用 Linux 后端，并限制访问宿主互操作和 WSLg
+的受保护挂载。权限引擎独立执行其规则。
 
-## Seatbelt 使用共享 scratch
+## Seatbelt 使用会话私有 scratch
 
-Seatbelt 允许写入共享的 `/private/tmp` 和 `/private/var/tmp`。这保留了工具对系统临时目录
-的预期。其他进程仍可访问共享目录中其权限允许访问的文件，进程退出也不会自动清理它们。
-相比 bubblewrap 的私有 tmpfs，这一选择提供的临时目录隔离较弱。私有 scratch 与
-`TMPDIR` 注入留待后续版本。
+最初方案曾开放共享的 `/private/tmp` 与 `/private/var/tmp`。当前 Seatbelt 管理器在 `/private/tmp` 懒创建
+`.kiana-sandbox-XXXXXX` 会话私有目录，使用 `TMPDIR`、`TMP`、`TEMP` 告知子进程，释放时尝试移除。
+共享临时根受读写与连接规则约束，适用的工作目录和授权根保有各自的规则。实现见
+[私有临时目录](../../../crates/kiana-sandbox/src/seatbelt/scratch.rs)与
+[Seatbelt profile](../../../crates/kiana-sandbox/src/seatbelt/profile.rs)。
 
 ## Linux 自动降级的可见性
 
-自动选择仅在 bubblewrap 不可用且 Landlock 可用时降级。命令继续执行，进程打印一次
-stderr 警告。Landlock 无法在可写根中保护只读子路径，也不覆盖 UDP、ICMP 和 Unix socket。
+自动选择仅在 bubblewrap 不可用且 Landlock 可用时降级。沙箱状态报告列出原后端、当前后端和
+可写根内失去只读保护的子路径。Landlock 共享宿主挂载与 PID 命名空间。其网络规则覆盖 TCP，
+禁网策略另有 seccomp 限制。
 
 显式配置了 `sandbox.*` 或沙箱 CLI 参数的会话在降级时广播 `sandbox_degraded`。会话记住
-上一次广播的负载，仅在负载变化时再次广播。未显式配置的会话只收到 stderr 警告。事件
-属于运行时通知，会话 JSONL 格式保持原样。
+上一次广播的负载，仅在负载变化时再次广播。事件属于运行时通知，会话 JSONL 格式保持原样。
 
 [沙箱实现与配置参考](../reference/sandbox.md)

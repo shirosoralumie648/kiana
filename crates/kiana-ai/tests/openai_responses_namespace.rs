@@ -1,7 +1,6 @@
 //! `openai-responses-namespace.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::openai_responses_shared::{
     ConvertResponsesMessagesOptions, convert_responses_messages, process_responses_stream,

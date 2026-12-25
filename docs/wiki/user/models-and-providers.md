@@ -1,6 +1,6 @@
 # 模型与 provider
 
-本页介绍 Kiana 的模型目录、七档思考强度、provider 配置，以及 CLI、原生终端和 VS Code 扩展中的模型选择。
+本页介绍 Kiana 的模型目录、关闭思考和六档推理强度、provider 配置，以及 CLI、原生终端和 VS Code 扩展中的模型选择。
 
 > 版本与平台口径见 [快速开始](getting-started.md#版本说明)。
 
@@ -15,18 +15,19 @@ Agent 显示中文建议。按 Ctrl+O 展开错误详情，复制前检查服务
 | 429 或 5xx | 重试时查看当前次数和预计等待时间。仍失败时稍后再试或切换渠道 |
 | 网络、代理或 TLS 出错 | 检查提示中的服务地址、代理和证书。连接时间与等待模型输出的时间分开计算 |
 
-## M0 动态模型架构概览（三层配置 + 实时发现 + 预检）
+## 模型目录的来源
 
 先用 `kiana --list-models` 看当前账号的可选模型。在 Agent 或 Work 输入 `/model info` 能查看当前会话采用的接口、限制和推理档位，以及哪些信息来自服务端、用户配置和本地参考值。
 
 | 来源 | 作用 |
-| --- | --- | --- |
-| 用户配置 | `<agentDir>/models.json` 和同级 `<agentDir>/models.d/*.json` 可添加模型、覆盖模型信息，并按条目校验及输出诊断 |
-| 账号模型目录 | 从当前渠道的模型列表接口读取可见 ID 和能力。`discoverModels: false` 可按渠道关闭 |
-| Kiana 远程目录 | 设置 `KIANA_API_BASE_URL` 后，从 `/api/models/providers/{provider}` 获取目录更新，使用本地缓存、ETag 和四小时刷新间隔 |
-| 编译内置目录 | 随 Kiana 分发的生成数据，为初始加载和离线回退提供基础目录 |
+| --- | --- |
+| 用户配置 | `<agentDir>/models.json` 和同级 `<agentDir>/models.d/*.json` 可添加模型、覆盖模型信息，并按条目校验及输出诊断。 |
+| 账号模型目录 | 从当前渠道的模型列表接口读取可见 ID 和能力，托管模型由账号服务提供。`discoverModels: false` 可按渠道关闭自动发现。 |
+| 签名公共模型目录 | 从 Kiana 账号服务的 `/api/models/catalog/` 获取公开参考资料，核验后补充账号目录缺失的字段。无需登录。 |
+| 旧目录接口（SDK 兼容） | 嵌入端显式设置 `ModelRuntimeOptions.catalog_base_url` 时，支持的内置渠道可从 `/api/models/providers/{provider}` 获取参考资料并校验缓存。 |
+| 编译内置目录 | 随 Kiana 分发的生成数据，为初始加载和离线回退提供基础目录。 |
 
-Kiana 自建服务的目录更新和模型渠道的账号发现各自独立。即使未设置 `KIANA_API_BASE_URL`，已配置渠道也可以更新账号目录。使用 `--offline` 会关闭目录网络请求。
+即使未设置 `KIANA_API_BASE_URL`，已配置渠道也可以直接查询各自的账号模型列表。使用 `--offline` 会关闭目录网络请求。
 
 ### 使用账号中的托管模型
 
@@ -229,7 +230,7 @@ kiana auth print-api-key --provider openai
 
 ## 支持的 provider
 
-内置 provider 共 42 个（顺序固定为 `docs/wiki/reference/spec/ai-core.md` §2.3.1）。下表的环境变量来自
+内置模型目录的 [构建顺序](../../../crates/kiana-ai/build.rs) 共列出 40 个 provider，包含用于清理旧凭据的 `openai-codex`。下表的环境变量来自
 `kiana --help` 的 Environment Variables 段；带 `†` 的变量**不在 `--help` 清单里**，但已在
 provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复查。
 
@@ -386,7 +387,7 @@ kiana --list-models "openai gpt-4.1"
 kiana --provider openai --list-models
 ```
 
-- 只列出**当前认证就绪**的模型，不是全部 42 个 provider 的完整目录。
+- 列出**当前认证就绪**的模型。要查看编译目录里的渠道列表，见[支持的 provider](#支持的-provider)。
 - 六列：`provider`、`model`、`context`、`max-out`、`thinking`、`images`；上下文/输出用
   `K`/`M` 缩写。账号目录中 `~` 表示本地参考预算，`?` 表示缺少明确的能力声明。
 - 可选搜索词按 `"<provider> <id>"` 做模糊匹配；空白或 `/` 分隔的多个 token 必须全部命中。
@@ -428,9 +429,12 @@ kiana --model anthropic/claude-sonnet-4-6 \
   --fallback-model openai/gpt-5.6-mini
 ```
 
-`fastMode` 默认为 `false`。支持快速模式的模型可以申请更快的服务档位，价格及账户权限受 provider 约束。
-当前终端没有修改 `fastMode` 的 `/fast` 命令。需要持久更改时使用设置文件。
-`fastModePerSessionOptIn: true` 要求每个新会话显式启用。过载切换仍按 `fallbackModels` 处理。
+在 Agent 终端输入 `/fast on` 开启快速模式，`/fast off` 关闭，`/fast status` 查看状态。直接输入 `/fast` 可以切换。在会话空闲并已选择模型时执行这些命令。
+
+- 配置 `fastModel` 后，`/fast on` 临时切到指定模型。`/fast off` 恢复原模型与思考等级。手动切到其他模型后，再用 `/fast` 会以新模型为起点。这些操作只影响当前会话，保留已保存的默认模型。
+- 省略 `fastModel` 时，`/fast` 控制当前模型的供应商快速档位。模型必须支持该档位，价格和启用权限由供应商决定。`fastMode` 默认为 `false`，配置 `fastModePerSessionOptIn: true` 会让新会话从关闭状态开始，可用 `/fast on` 显式启用。
+
+从 `kiana --list-models` 选择已配置的型号，在系统终端运行 `kiana config set fastModel 渠道/型号`，或将 `"fastModel": "渠道/型号"` 写入 `settings.json`。Agent 空闲时可用 `/reload` 重新读取设置。
 
 `textVerbosity` 接受 `low`、`medium`、`high`。响应适配器按显式请求值、settings、模型
 `compat.defaultVerbosity` 和适配器默认值依次解析。Codex Responses 默认 `low`。其他 Responses
@@ -671,9 +675,11 @@ kiana auth print-api-key --provider openai --model gpt-4o
 
 ### `auth print-bearer-token`
 
+以下示例使用通过 ChatGPT 登录的 `openai` 渠道。
+
 ```bash
-kiana auth print-bearer-token --provider openai-codex
-kiana auth print-bearer-token --provider openai-codex --min-expiry 1h
+kiana auth print-bearer-token --provider openai
+kiana auth print-bearer-token --provider openai --min-expiry 1h
 ```
 
 - 只打印**已保存 OAuth 凭据**的 bearer token；环境变量中的 OAuth token 不会被它导出。
@@ -713,7 +719,8 @@ Agent 里可用 `/login` 和 `/logout` 管理渠道凭据。使用 `kiana auth l
 | `defaultThinkingLevel` | 7 个等级之一 | 全局默认思考等级 |
 | `modelThinkingLevels` | record<string, 等级> | 按精确 `provider/id` 覆盖思考等级，不做 glob |
 | `enabledModels` | string[] | Kiana 运行时模型范围和初始候选；当前 Agent 会话的 `/model` 列表不按此键过滤 |
-| `thinkingBudgets` | object | `minimal` / `low` / `medium` / `high` 四档 token 预算 |
+| `thinkingBudgets` | object | `minimal`、`low`、`medium`、`high`、`xhigh`、`max` 六档 token 预算 |
+| `fastModel` | string | `/fast` 临时使用的 `provider/model` |
 
 settings 的分层与写入方式见 [设置（settings）](settings.md)。
 
@@ -740,6 +747,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 | `/model info [渠道/型号]` | 查看模型详情和本地观测 |
 | `/model refresh [渠道]` | 重读配置和刷新模型目录 |
 | `/effort [level]` | 在当前模型支持的范围内调整思考等级 |
+| `/fast`、`/fast on`、`/fast off`、`/fast status` | 在 Agent 会话切换或查看快速模式 |
 
 默认模型、默认思考等级和逐模型思考覆盖可通过 `kiana config set` 或设置文件持久化。provider 凭据使用 `kiana auth login` / `kiana auth logout` 管理。
 

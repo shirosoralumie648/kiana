@@ -3,8 +3,8 @@
 use super::MainOptions;
 use super::acp_runtime::run_acp_mode;
 use super::auth_dispatch::run_auth_command;
-use super::modes::ModeStartup;
 use super::modes::run_modes;
+use super::modes::{AgentTabExtensions, ModeStartup};
 use super::runtime_models::TemporaryApiKey;
 use super::startup_args::StartupArgs;
 use super::startup_args::StartupMode;
@@ -68,6 +68,11 @@ pub(super) async fn run_main(
         cli_layer,
         settings_from_stdin,
     } = parse_startup_args(&args, &cwd, &output)?;
+    // Work forces these settings off for its own session after argument parsing.
+    let agent_tab_extensions = AgentTabExtensions {
+        no_mcp: parsed.no_mcp,
+        no_extensions: parsed.no_extensions,
+    };
     let cwd =
         super::personal_desk::workspace(&mut parsed, cwd, &agent_dir, settings_policy, &output)?;
     let temporary_api_key = TemporaryApiKey::take_from_args(&mut parsed, &mut args);
@@ -143,6 +148,7 @@ pub(super) async fn run_main(
     let offline_mode = offline_mode || parsed.offline;
     Box::pin(run_modes(ModeStartup {
         parsed,
+        agent_tab_extensions,
         runtime,
         migrations,
         app_mode,

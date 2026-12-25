@@ -1,7 +1,6 @@
 //! `azure-openai-base-url.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use std::sync::Arc;
 

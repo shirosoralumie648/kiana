@@ -1,6 +1,6 @@
 //! 验证会话设置通过工具注册表传到内建 bash 的输出预算。
 
-mod common;
+use crate::common;
 
 use common::{HarnessOptions, create_harness, run, settings_from_json};
 use kiana_ai::types::UserContentBlock;

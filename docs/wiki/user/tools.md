@@ -7,7 +7,7 @@
 ## 快速开始
 
 ```bash
-# 默认启动包含 read、bash、edit、write、grep、find、ls、notebook_edit
+# 默认启动包含基础文件工具与子代理任务工具
 kiana
 
 # 只启用一组只读工具
@@ -42,7 +42,12 @@ kiana --no-builtin-tools
 | `grep` | 按正则或字面量搜索文件内容 | 是 |
 | `find` | 按 glob 模式查找文件 | 是 |
 | `ls` | 列出目录内容 | 是 |
-| `notebook_edit` | 修改 Jupyter Notebook 单元格 | 是，沿用默认工具集且未设置 `defaultTools` 时 |
+| `notebook_edit` | 修改 Jupyter Notebook 单元格 | 是，本地会话沿用默认工具集且未设置 `defaultTools` 时 |
+| `task` | 派发独立任务给指定子代理 | 是，见[子代理任务工具](#子代理任务工具) |
+| `task_send` | 给运行中的子代理发消息或追加要求 | 同上 |
+| `task_wait` | 等待指定运行完成，超时后任务仍可继续 | 同上 |
+| `task_interrupt` | 请求停止指定运行 | 同上 |
+| `task_resume` | 为可恢复的 Work 启动后续运行 | 同上 |
 | `apply_patch` | 用补丁修改一个或多个文件 | 当前模型命中配置时替换 `edit` |
 | `lsp` | 查询语言服务器的符号、位置和调用关系 | 否 |
 
@@ -122,13 +127,21 @@ kiana --tools +find,-bash
 
 | 输入 | 结果 |
 | --- | --- |
-| 未设置 | `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`、`notebook_edit` |
+| 未设置 | `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`、`notebook_edit`，以及符合条件的[子代理任务工具](#子代理任务工具) |
 | `defaultTools` 普通名单 | 该名单 |
 | `--tools` 普通名单 | 该名单（覆盖 `defaultTools` 的选择） |
 | `--tools +name/-name` | 在 `defaultTools` 或内建默认集合上增删 |
 | `--exclude-tools` | 从最终集合中删除匹配项 |
 | `--no-tools` | 空起点；显式 `--tools` 仍可点名 |
 | `--no-builtin-tools` | 无内建起点；扩展工具按自身默认激活，显式 `--tools` 仍可点名 |
+
+## 子代理任务工具
+
+标准本地会话使用默认工具集且未设置 `defaultTools` 时，`task`、`task_send`、
+`task_wait`、`task_interrupt`、`task_resume` 自动启用。有显式的 `defaultTools` 时，
+在名单或修饰符中点名需要的工具。`--tools` 普通名单会限制可用工具，`--exclude-tools`
+可以排除其中某项。宿主还须提供派工能力，具体调用继续按权限和 Work 状态检查。
+接续已有工作需要相应的持久 Work 记录。见[子代理](subagents.md)。
 
 ## Web 工具
 
@@ -261,7 +274,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 | `context` | number | 每个匹配前后显示的行数；默认 0 |
 | `limit` | number | 最多返回的匹配数；默认 100 |
 
-- 遵守 `.gitignore`。
+- 遵守 `.gitignore`（Git 仓库外同样生效）。
 - 输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断，并提示用 `read` 查看完整行。
 - 默认实现调用 `rg`（ripgrep）。本地找不到时会尝试下载；仍不可用则报 `ripgrep (rg) is not available and could not be downloaded`。
 
@@ -399,7 +412,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 
 标准会话默认启用 `workspace` 权限模式与 `workspace-write` 沙箱。权限层检查工作区内外的访问，执行层限制 shell 和文件工具的写入，并对 shell 应用网络隔离。
 
-### 启用审批
+### 设置审批模式
 
 | 来源 | 示例 |
 | --- | --- |
@@ -415,7 +428,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 
 | 模式 | `read`/`ls`/`grep`/`find` | `edit`/`write` | `bash`/`powershell` | MCP / 其它 |
 | --- | --- | --- | --- | --- |
-| `read-only` | 工作区内允许，区外拒绝 | 拒绝 | 内建 Bash 通过只读分类后允许 | 见[计划模式与只读命令](permissions.md#计划模式与只读命令) |
+| `read-only` | 工作区内允许，区外拒绝 | 拒绝 | 内建 Bash 通过只读分类后允许 | 允许内建网页查询和计划工具。MCP 拒绝 |
 | `workspace`（默认） | 工作区内允许；区外询问 | 工作区内允许；区外询问 | 区内且可分析时允许；否则询问 | MCP 询问；非文件系统工具允许 |
 | `default` | 允许 | 询问 | 询问 | 询问 |
 | `accept-edits` | 允许 | 工作区内允许，区外询问 | 询问 | 询问 |
@@ -427,7 +440,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 - 内建工具按名字归类；扩展/SDK 工具一般归为 `Other`，同名 `bash`/`powershell` 仍归为执行类。
 - `accept-edits` 的“工作区内”按工作区根判断；`.git` 与 `.kiana` 的写入不会因为“在工作区内”而自动放行。
 - 决策顺序大致为：灾难性命令拒绝 → 显式 Deny 规则 → 受保护目录检查 → “总是允许”的批准 → 会话批准 → Ask 规则 → Allow 规则 → 模式默认。
-- 用户批准有“只允许一次”“总是允许（本会话 / 本项目 / 本机）”“拒绝并填写原因”三种；`总是允许` 生成的规则仍是 Allow，Deny 规则与灾难性命令检查优先。
+- 原生 Agent 实时审批提供「仅允许这一次」和拒绝选项。支持复用时还会出现会话许可。显式拒绝规则和灾难性命令检查优先。
 - 需要更细的规则语法、审批作用域与持久化位置，见[权限与审批](permissions.md)。
 
 ### 启用沙箱
@@ -463,7 +476,7 @@ Linux 自动选择优先使用 bubblewrap，不可用时选择 `Backend::Landloc
 | 工具明明写了却不可用 | 检查是否被 `--exclude-tools` 删除；检查 `--no-tools`、`--no-builtin-tools` 的默认起点；检查普通 allowlist 是否漏掉该工具 |
 | `grep`/`find` 报 `... is not available and could not be downloaded` | 默认分别需要 `rg`、`fd`；安装对应工具或允许启动期下载 |
 | `bash` 报 `BackendUnavailable` 或沙箱启动失败 | 沙箱策略要求隔离但后端不可用；安装 bubblewrap，或显式设置 `KIANA_SANDBOX=none` 接受无沙箱 |
-| `read-only` 模式下 `edit`/`write`/`bash` 被拒 | `read-only` 默认只允许读；切换 `--permission-mode`、调整 `permissions.mode`，或为确需放行的操作写显式 `allow` 规则 |
+| `read-only` 模式下 `edit`/`write`/`bash` 被拒 | 只读模式拒绝写入。内建 Bash 还须通过路径检查和只读分类，显式 `allow` 不会覆盖这道门禁 |
 | `workspace-write` 下写 `.git`/`.kiana` 被拒 | 执行策略默认保护这些目录；这不是审批问题，改写到工作区其它位置 |
 | 编辑被要求先读文件 | `edit`/`write` 有先读后写门禁；先用 `read` 完整读取（`edit` 至少读到要改的行） |
 | 编辑报内容已变化 | 读取后文件被外部修改；重新 `read` 再编辑 |
@@ -474,9 +487,9 @@ Linux 自动选择优先使用 bubblewrap，不可用时选择 `Backend::Landloc
 
 当前实现边界：
 
-- 仅验证 Linux x86_64；没有 macOS/Windows 产物。`powershell` 的 Windows 路径未在本机验证。
+- 本节工具行为在 Linux x86_64 核对。`powershell` 的 Windows 路径未在本机验证。跨平台产物见[版本与发布](../13-release-and-compatibility.md)。
 - `BashExecutionStatus` 的三种错误状态（`unconfirmed`、`backendUnavailable`、`interrupted`）仍以错误文本返回，没有结构化结果字段。
-- 审批引擎默认关闭，这是当前行为；不要假定“没有配置也会自动询问”。
+- 标准会话默认启用权限引擎。是否询问取决于权限档位、规则、目标路径和动作类别。
 - 工具输出还有会话级的输出预算处理，超长输出可能被截断并落盘；本页列出的上限是各工具自身的上限。
 
 ## 相关页面

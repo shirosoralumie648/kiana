@@ -3,7 +3,7 @@
 //! 断言语义与 TS 用例一致；`vi.spyOn(_runAutoCompaction)` 无法直接移植的用例改为断言可观察
 //! 事件（`compaction_start` / `compaction_end`）与持久化结果。
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

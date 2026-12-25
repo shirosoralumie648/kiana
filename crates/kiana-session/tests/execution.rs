@@ -8,8 +8,6 @@
 //! - 崩溃 sweep durably 计数 attempt，超限 terminalize 且有原因；
 //! - 文件存储重开后 attempt 仍保留。
 
-mod common;
-
 use std::sync::{Arc, Barrier};
 
 use kiana_session::execution::{

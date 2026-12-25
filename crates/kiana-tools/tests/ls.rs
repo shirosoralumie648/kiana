@@ -5,7 +5,7 @@
 //! `Not a directory`、500 条上限。另覆盖 50KB 字节截断、分数 limit 的 JS 数值语义、
 //! 自定义操作、中途中止与定义形状。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::path::Path;

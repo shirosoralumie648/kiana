@@ -5,8 +5,7 @@
 //! `packages/ai/src/utils/validation.ts` 同款调用生成黄金夹具（`fixtures/virtual/typebox_cases.json`，
 //! 由 upstream-reference 里的真实包产出），逐字比较 JSON（对象键顺序也属于可观察行为）。
 
-#[path = "fixtures/virtual/support.rs"]
-mod virtual_support;
+use crate::virtual_support;
 
 use serde_json::Value;
 use virtual_support::VirtualHarness;

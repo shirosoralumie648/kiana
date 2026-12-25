@@ -1,0 +1,15 @@
+mod acp_stdio;
+mod headless_host_tools;
+mod json_event_parity;
+mod jsonl_parity;
+mod protocol_security_and_perf;
+mod protocol_v3_dispatch;
+mod protocol_v3_leases_and_cas;
+mod protocol_v3_legacy_compat;
+mod rpc_client_commands;
+mod rpc_dispatch_parity;
+mod rpc_signal_parity;
+mod rpc_ui_parity;
+mod stdio_control;
+mod work_d1_event_golden;
+mod work_d4_rpc_approval;

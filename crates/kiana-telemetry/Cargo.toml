@@ -1,5 +1,6 @@
 [package]
 name = "kiana-telemetry"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -32,3 +33,6 @@ uuid = { workspace = true, features = ["js"] }
 [dev-dependencies]
 insta = { workspace = true }
 tempfile = { workspace = true }
+
+[[test]]
+name = "suite"

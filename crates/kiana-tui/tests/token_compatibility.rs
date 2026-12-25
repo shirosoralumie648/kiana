@@ -1,4 +1,4 @@
-mod theme_common;
+use crate::theme_common;
 
 use kiana_json::{parse, stringify};
 use kiana_tui::TerminalColorScheme;

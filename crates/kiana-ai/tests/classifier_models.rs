@@ -3,8 +3,8 @@
 //! `builtinModels()` → [`kiana_ai::providers::all::builtin_models`]；`models.classify` 的
 //! 运行时校验、auth 应用与目录过滤均由 models 运行时完成，本测试只断言其可观察行为。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
+#[path = "models_support/mod.rs"]
 mod models_support;
 
 use std::sync::Arc;

@@ -1,7 +1,7 @@
 //! 移植 `packages/ai/test/model-cost-tiers.test.ts`：
 //! OpenRouter 的 `overrides` 与 Vercel AI Gateway 的 bracket 定价如何变成 `cost.tiers`。
 
-mod model_data_support;
+use crate::model_data_support;
 
 use kiana_ai::model_catalog::gateway_pricing::get_ai_gateway_cost;
 use kiana_ai::model_catalog::openrouter_catalog::build_open_router_catalog;

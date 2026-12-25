@@ -5,7 +5,7 @@
 //! - `images.autoResize=false` 时不做尺寸缩放（仅格式转换）；
 //! - 打开 autoResize 后，模型 `inputLimits.images.resize` 的 10x10 限额生效。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

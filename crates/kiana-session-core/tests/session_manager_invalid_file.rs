@@ -3,7 +3,7 @@
 //! CLI 的进程/退出码部分属于 CLI unit；本 crate 验证同一失败路径的
 //! `session-manager` 契约：友好错误文本，且绝不改动非会话文件内容。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::SessionManager;

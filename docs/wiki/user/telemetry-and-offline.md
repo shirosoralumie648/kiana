@@ -120,8 +120,8 @@ kiana telemetry clear
 当前实现与限制：
 
 - 本仓库只有“保存开关 + 生成 `trackingId`”的实现；没有发现读取 `enableAnalytics` 并向服务端上传匿名用量数据的代码路径。因此当前版本不应期待该开关产生可见的上报行为。
-- Kiana 的设置管理器仍提供 `enableAnalytics` 写入接口，启用时可生成 `trackingId`；通用 `kiana config set` 和直接编辑文件只写设置值，不触发该接口的生成副作用。当前交互会话没有 `/settings` 面板。即使设置为 `true`，当前版本也没有匿名用量上传路径。
-- 当前交互会话没有 `/bug` 报告入口。`deviceId` 用于部分 provider 的 OAuth 设备流程，不是分析标识；本仓库当前也没有匿名用量上传路径。
+- Kiana 的设置管理器仍提供 `enableAnalytics` 写入接口，启用时可生成 `trackingId`；通用 `kiana config set` 和直接编辑文件只写设置值，不触发该接口的生成副作用。终端的 `/settings` 产品遥测项使用 `telemetry.product`。
+- 在 Agent 输入 `/bug [描述]` 会在本地生成脱敏的问题报告草稿，不会自动上传。`deviceId` 用于部分 provider 的 OAuth 设备流程。
 
 ## 外部服务端点
 
@@ -129,7 +129,7 @@ kiana telemetry clear
 
 | 环境变量 | 作用 | 默认 | 自身未配置或为空时 |
 | --- | --- | --- | --- |
-| `KIANA_API_BASE_URL` | Kiana 自建服务的根地址 | 无 | 设备登录和产品遥测可用编译时指定的账号地址，其他功能见下文 |
+| `KIANA_API_BASE_URL` | Kiana 自建服务的根地址 | 无 | 设备登录、产品遥测和公共模型目录可用编译时指定的账号地址，其他功能见下文 |
 | `KIANA_INSTALLER_API_BASE` | 托管更新的 release API | `KIANA_API_BASE_URL` + `/api/installer/releases` | 回退到派生值；`KIANA_API_BASE_URL` 也没有时托管更新报“不可用” |
 
 取值细节：
@@ -142,8 +142,8 @@ kiana telemetry clear
 
 | 功能 | 端点 |
 | --- | --- |
-| 远端模型目录 | `{KIANA_API_BASE_URL}/api/models/providers/<provider-id>?types=chat%2Cimage%2Cclassifier` |
-| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。账号服务提供运营者配置的 `PUBLIC_LATEST_VERSION`。 |
+| 签名公共模型目录 | 账号服务的 `/api/models/catalog/manifest.json` 和清单指定的数据对象。每个渠道的账号发现使用各自的模型接口。详见[目录来源](models-and-providers.md#模型目录的来源)。 |
+| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。账号服务仅在运营者配置 `PUBLIC_LATEST_VERSION` 时发布提示。 |
 | 安装遥测 | 新版仅通过明确启用的 `/v1/telemetry/product` 计数。旧 `/api/report-install` 回应 204，无计数。 |
 | MCP Client ID Metadata（CIMD） | `/oauth/client.json` 或 `/oauth/<callback-id>/client.json`。运营者设置 `MCP_CIMD_LOOPBACK_PORT` 后提供固定回环端口的文档，客户端须用相同端口和默认回调地址。也可选择授权服务支持的 DCR。 |
 | 分享查看器 | 此账号服务不托管分享。需要显式配置 `KIANA_SHARE_VIEWER_URL`。 |
@@ -156,7 +156,7 @@ kiana telemetry clear
 
 | 功能 | 行为 |
 | --- | --- |
-| 远端模型目录刷新 | 只使用内置目录与 `models-store.json` 缓存 |
+| 公共模型目录刷新 | 如有打包时指定的账号地址和目录公钥，使用该地址并校验本地 `model-catalog-*.cache`。没有有效地址或公钥时使用内置快照。渠道账号目录单独管理。 |
 | 最新版本检查 | 跳过，不显示新版本提示 |
 | 安装遥测 | 跳过上报 |
 | MCP OAuth CIMD | 明确报错，提示配置端点或改用 DCR（`oauth.clientRegistration: "dcr"`） |
@@ -164,7 +164,7 @@ kiana telemetry clear
 
 ## 会话导出
 
-用 `/export` 或命令行 `--export` 将会话保存到本地文件。导出不会触发上传。文件中的命令输出和路径可能包含私人信息，请在转发前检查。[查看导出方式](sessions.md#导出会话)。
+用 `/export` 或命令行 `--export` 将会话保存到本地文件。导出不会触发上传。文件中的命令输出和路径可能包含私人信息，请在转发前检查。旧设置 `sessionShareDestination` 仍可读取，当前终端导出使用本地文件。[查看导出方式](sessions.md#导出会话)。
 
 ## 离线模式
 
@@ -236,7 +236,7 @@ kiana
 
 限制与说明：
 
-- 导出发生在会话收尾 `flush` 时，失败只记录在导出结果里，不影响 agent 主流程。
+- 导出启用且端点已配置时，会话默认每 30 秒尝试发送积累的追踪、指标和已接入的日志。首次导出等待一个完整周期，正常关闭时也会刷新待发数据。可用 `telemetry.exportIntervalMs` 设置周期，范围 1000–600000 毫秒。导出失败会记录诊断，Agent 主流程继续执行。
 - 默认不记录提示词与工具内容；只有显式设置捕获变量才记录，开启前请确认数据敏感性。该开关在会话遥测构造时读取一次，修改后需要重启会话。
 - OTLP 编码是子集，当前没有 gRPC 端到端测试；需要严格验证时优先使用 `http/protobuf`。
 - `--offline` 或 `KIANA_OFFLINE=1` 会停用已配置的 OTLP 导出。
@@ -257,9 +257,7 @@ OTLP 默认对本地路径做脱敏处理。显式设置 `KIANA_OTLP_REDACT_LOCA
 | 安装遥测从未发出 | 当前版本已上报、离线、遥测关闭或未配置 `KIANA_API_BASE_URL` | 检查启动参数和服务端点，可临时设 `KIANA_TELEMETRY=1` 验证设置 |
 | 想只关遥测但保留其他联网 | 需要区分两个开关 | 使用 `KIANA_TELEMETRY=0`，不要用 `KIANA_OFFLINE` |
 | 离线启动后仍有网络请求 | 模型请求、MCP 和 web 工具属于独立的网络路径 | 按功能检查相关端点和命令 |
-| 自建服务下模型目录不更新 | `KIANA_API_BASE_URL` 未配置、URL 不可达，或依赖 RPC 后台刷新时处于离线模式 | 检查端点；显式运行 `kiana update --models` 会主动联网刷新 |
-| Radius 分享提示未登录 | 目标为 `radius` 或 `auto` 且没有 Radius 凭据 | 运行 `kiana auth login --provider radius` 或配置 `RADIUS_API_KEY`，也可把 `sessionShareDestination` 设为 `gist` |
-| gist 分享提示未登录 | `gh` 未安装或未登录 | 安装 GitHub CLI 并运行 `gh auth login` |
+| 自建服务下公共模型目录不更新 | 账号服务地址或对应目录配置缺失、服务不可达，或启动处于离线模式 | 检查账号地址和目录发布状态；显式运行 `kiana update --models` 会主动联网刷新 |
 | MCP OAuth 提示 CIMD 不可用 | 未配置 `KIANA_API_BASE_URL` | 配置 API base，或改用 DCR 注册方式 |
 | 托管更新提示不可用 | 未配置 `KIANA_INSTALLER_API_BASE` 与 `KIANA_API_BASE_URL` | 设置其中任意一个 |
 | `enableAnalytics` 打开后没有效果 | 当前实现没有匿名用量上传路径 | 这是已知限制；不要把它当作已生效的上报开关 |

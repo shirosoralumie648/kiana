@@ -3,8 +3,7 @@
 //! TS 的 `fakeServer` 是一个按路径分派的假 `fetch`；Rust 侧用同一形状的
 //! [`MockHttpClient`] handler（`/tokenize`、`/apply-template`、`/completion`）。
 
-#[path = "fixtures/api-classifier-images/mock_http.rs"]
-mod mock_http;
+use crate::mock_http_support as mock_http;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

@@ -27,7 +27,7 @@
 
 | 责任层 | 当前源码锚点与实施不变量 |
 | --- | --- |
-| 本地 Worker 与恢复 | `AgentSession::spawn_subagent_with_work_in_background`、`BackgroundTaskManager::{start_local, cancel, sweep}` 与 `DurableTaskJournal` 已分离 Work 终态、任务输出与通知。`WorkerTools` 拥有嵌套 Bash 任务并在退出后送出取消。`kiana-core::storage` 的 `harness::scheduler` 及 `Session`/`Tx` 复用持久能力。可 detached 的 Work 应由受管宿主拥有 `LocalSet`，Work-backed 记录在 `AgentSession::recover_work` 对账，普通 sweep 不抢写。当前 background 并发默认值是 8，日志默认 8 MiB，恢复 attempt 默认上限为 3。这些既有值仍受有效机器预算约束。 [入口](../../../crates/kiana-session/src/agent_session/subagent.rs) · [管理器](../../../crates/kiana-session/src/background/mod.rs) · [子进程追踪](../../../crates/kiana-session/src/background/worker.rs) · [日志上限](../../../crates/kiana-session/src/background/output.rs) · [调度](../../../crates/kiana-session/src/workflow/run.rs) |
+| 本地 Worker 与恢复 | `AgentSession::spawn_subagent_with_work_in_background`、`BackgroundTaskManager::{start_local, cancel, sweep}` 与 `DurableTaskJournal` 已分离 Work 终态、任务输出与通知。`WorkerTools` 拥有嵌套 Bash 任务并在退出后送出取消。Work 流程调度在 `kiana-session::workflow::run`，持久基础复用 `kiana-core::storage` 的 `Session`、`Tx` 和工作流检查点。可 detached 的 Work 应由受管宿主拥有 `LocalSet`，Work-backed 记录在 `AgentSession::recover_work` 对账，普通 sweep 不抢写。当前 background 并发默认值是 8，日志默认 8 MiB，恢复 attempt 默认上限为 3。这些既有值仍受有效机器预算约束。 [入口](../../../crates/kiana-session/src/agent_session/subagent.rs) · [管理器](../../../crates/kiana-session/src/background/mod.rs) · [子进程追踪](../../../crates/kiana-session/src/background/worker.rs) · [日志上限](../../../crates/kiana-session/src/background/output.rs) · [调度](../../../crates/kiana-session/src/workflow/run.rs) |
 | 远程启动与握手 | `kiana-tools::remote::deployment::{Deployment, SshDeployment}`、`ssh::connect_ssh` 和 `Connection` 支持当前传输及生命周期。已有协议中的 `request_detached` 只是发帧无需等待。持久 Run 的重连和水位由受管上层及协商扩展实现。`kiana-env::session_loop` 当前心跳为 5 秒，30 秒 stdin 静默触发该连接的所有进程组清理。新受管模式将该语义保留给连接绑定的任务，并将持久任务的启动与归属置于独立监管服务。 [部署](../../../crates/kiana-tools/src/remote/deployment.rs) · [SSH](../../../crates/kiana-tools/src/remote/ssh/connection.rs) · [客户端连接](../../../crates/kiana-tools/src/remote/connection/client.rs) · [daemon 会话循环](../../../crates/kiana-env/src/session_loop.rs) |
 | 进程隔离、回收与输出 | `kiana-env::exec::Groups`、Unix 进程组、Windows Job Object 处理当前进程树生命周期，`exec::spill` 有 256 MiB 上界。持久模式需在溢出后用截断标记保存可用摘要，进程继续受 Run 总预算约束。`kiana-session::process_identity::process_is_alive` 用进程启动时间核对记录，缺少 token 且 PID 仍可能存活时保守保护。Worktree sweep 使用保存的所有权记录及 keep-set。 [组回收](../../../crates/kiana-env/src/exec/groups.rs) · [Unix](../../../crates/kiana-env/src/sys/unix/process.rs) · [Windows](../../../crates/kiana-env/src/sys/windows/process.rs) · [Spill](../../../crates/kiana-env/src/exec/spill.rs) · [进程身份](../../../crates/kiana-session/src/process_identity.rs) · [工作区](../../../crates/kiana-session/src/subagent/isolation.rs) |
 
@@ -38,10 +38,11 @@
 ## 可执行验证门禁
 
 ```bash
-cargo test --locked -p kiana-session --test background_durable --test background_concurrency --test background_limits --test w18_worker_resilience
+cargo test --locked -p kiana-session --tests -- background_durable:: w18_worker_resilience::
+cargo nextest run --locked -p kiana-session --test background_concurrency --test background_limits
 cargo test --locked -p kiana-core --lib storage::workflow_checkpoint::tests
-cargo test --locked -p kiana-env --test exec --test hardening --test pty
-cargo test --locked -p kiana-tools --test remote --test resource_lifecycle
+cargo test --locked -p kiana-env --tests -- exec:: hardening:: pty::
+cargo test --locked -p kiana-tools --tests -- remote:: resource_lifecycle::
 ```
 
 发布门禁在对应 integration targets 覆盖主控进程退出、SSH 断线超过旧版 30 秒阈值后的重复重连、宿主崩溃、取消与晚到终态竞争、输出尾端重传、PID 复用、额度耗尽与截断、含孙进程树回收。检查有效租约下任务持续且只运行一次，租约/授权终止后进程不残留，不明副作用进入人工对账，终态及通知只提交一次。三平台分别收集真实进程退出与资源记录，并按 `REM-01` 在真实 SSH 链路断网超过 60 秒后确认任务仍在运行且输出可按水位续传。

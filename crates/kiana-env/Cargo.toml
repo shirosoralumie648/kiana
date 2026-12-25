@@ -1,5 +1,6 @@
 [package]
 name = "kiana-env"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,3 +24,6 @@ windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
 [[bin]]
 name = "kiana-env"
 path = "src/main.rs"
+
+[[test]]
+name = "suite"

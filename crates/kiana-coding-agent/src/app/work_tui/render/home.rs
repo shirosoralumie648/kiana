@@ -106,22 +106,21 @@ impl Ui {
         if h >= 14 {
             lines.push(String::new())
         }
-        let mut title = "今天想从哪件事开始？".to_owned();
+        let mut title = self.locale.text("native.work.greeting");
         let duties = self.board.responsibilities("").unwrap_or_default();
         let mut intro = if self.team().is_ok() {
-            "交代一个目标，或直接找成员聊。".to_owned()
+            self.locale.text("native.work.greeting_team")
         } else {
-            "直接交代一件事，也可以一起组个团队。".to_owned()
+            self.locale.text("native.work.greeting_solo")
         };
         if let Some(d) = duties.first() {
             hits.row(0, lines.len(), w, Target::Command("next"));
-            title = match d.phase {
-                Phase::Review => "有交付等你确认",
-                Phase::Failed => "有任务需要处理",
-                _ => "继续跟进工作",
-            }
-            .into();
-            intro = format!("{}   ·   {}   ·   {}", d.output, d.owner, d.next);
+            title = self.locale.text(match d.phase {
+                Phase::Review => "native.work.greeting_review",
+                Phase::Failed => "native.work.greeting_failed",
+                _ => "native.work.greeting_followup",
+            });
+            intro = format!("{} · {} · {}", d.output, d.owner, d.next);
         }
         lines.push(format!(
             " {} {}",
@@ -131,7 +130,7 @@ impl Ui {
         if self.model().is_none() {
             let first = lines.len();
             lines.extend(
-                wrap("尚未选择模型。输入 /model 查看，团队和项目可先管理。", w)
+                wrap(&self.locale.text("native.work.no_model"), w)
                     .into_iter()
                     .map(|s| t.ink(Peach, &s)),
             );
@@ -173,7 +172,10 @@ impl Ui {
             let title = format!(
                 " {}  {}",
                 t.ink(Mint, prefix),
-                t.ink(if on { Mint } else { Strong }, item.name)
+                t.ink(
+                    if on { Mint } else { Strong },
+                    &self.home_shortcut_name(item.command, item.name)
+                )
             );
             let key = t.ink(if on { Mint } else { Blue }, &format!("{}  ", item.key));
             let header = pair(&title, &key, w);
@@ -218,6 +220,21 @@ impl Ui {
         lines.truncate(h);
         lines
     }
+    fn home_shortcut_name(&self, command: &str, fallback: &str) -> String {
+        let key = match command {
+            "next" => "native.work.open_next",
+            "teams" => "native.work.team_templates",
+            "pmp" => "native.work.pmp",
+            "flat" => "native.work.assign_manually",
+            "flows" => "native.work.run_flow",
+            "people" => "native.work.people",
+            "owners" => "native.work.division",
+            "work agenda" => "native.work.agenda",
+            _ => return fallback.into(),
+        };
+        self.locale.text(key)
+    }
+
     fn sidebar(&self, w: usize, h: usize, hits: &mut Hits<Target>) -> Vec<String> {
         let t = self.theme;
         let duties = self.board.responsibilities("").unwrap_or_default();
@@ -354,7 +371,7 @@ impl Ui {
         } else {
             hits.row(0, lines.len(), w, pointer::tab(6));
             hits.row(0, lines.len() + 2, w, pointer::tab(6));
-            lines.push(t.ink(Strong, "我的团队"));
+            lines.push(t.ink(Strong, &self.locale.text("native.work.teams_title")));
             lines.push(String::new());
             lines.push(t.key("Alt+3", "浏览团队模板"));
             for team in templates().iter().take(3) {

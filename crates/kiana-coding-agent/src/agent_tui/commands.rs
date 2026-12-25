@@ -214,7 +214,7 @@ impl Ui {
             Action::Tools => self.notice = self.feed.toggle_all(),
             Action::Files => return self.start_files().await,
             Action::Diff => return self.show_diff(args),
-            Action::Mcp if args.is_empty() => self.mcp_menu(),
+            Action::Mcp => return self.mcp_command(args),
             Action::Browse => return self.browse_resources(name, args).await,
             Action::Approvals => return self.approvals.open(args),
             Action::Report if name == "/permissions" && !self.work => {
@@ -298,7 +298,6 @@ impl Ui {
             | Action::Trust
             | Action::Rewind
             | Action::New
-            | Action::Mcp
             | Action::Home => return Err(format!("请检查 {name} 的参数或当前标签。")),
         }
         Ok(())

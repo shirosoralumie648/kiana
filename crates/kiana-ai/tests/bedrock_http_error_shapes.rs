@@ -7,7 +7,7 @@
 //! - `$response.body` 是流：status/body 折不进 errorMessage，只有 JSON 里的
 //!   `body`/`error` 字段会被 `decorateServiceException` 复制出来。
 
-mod common;
+use crate::common;
 
 use kiana_ai::api::bedrock_converse_stream::{BedrockOptions, stream};
 use kiana_ai::types::{

@@ -1,5 +1,6 @@
 [package]
 name = "kiana-host"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -28,3 +29,6 @@ windows-sys = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[test]]
+name = "suite"

@@ -22,8 +22,7 @@ use kiana_codemode::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-#[path = "support/json.rs"]
-mod test_json;
+use crate::json as test_json;
 
 // ---------------------------------------------------------------------------
 // 假 launcher：记录宿主发出的消息，暴露 events 让测试注入 VM 消息。

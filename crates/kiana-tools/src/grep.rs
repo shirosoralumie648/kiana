@@ -17,7 +17,8 @@
 //!    `path` 缺省 `"."`，经 `resolve_to_cwd` 规范化；再用 [`GrepOperations::is_directory`]
 //!    判断它是目录还是单文件。该调用的**任何**错误都会变成 `Path not found: {path}`。
 //! 4. 拼 argv：固定 `--no-config --json --line-number --color=never --hidden`，按需追加
-//!    `--ignore-case`、`--fixed-strings`、`--glob <glob>`，最后是 `--`、pattern、搜索
+//!    `--ignore-case`、`--fixed-strings`、`--glob <glob>`；本地搜索根在 Git 仓库外时
+//!    追加 `--no-require-git` 让 `.gitignore` 同样生效，最后是 `--`、pattern、搜索
 //!    路径。`--` 保证以 `-` 开头的 pattern 不会被 ripgrep 当成选项。
 //! 5. spawn 之后由独立任务读空 stderr（避免子进程因 stderr 管道写满而阻塞），主循环用
 //!    `LossyLines`（Node readline 语义）逐行读 stdout；只有 `type == "match"` 的事件
@@ -70,6 +71,7 @@ use kiana_ext_api::types::ExtensionToolContextApi;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
+use crate::find::search_root::inside_git_repo;
 use crate::find::{PathFilter, path_passes_filter};
 use crate::path_utils::resolve_to_cwd;
 use crate::read::ToolOperationError;
@@ -551,6 +553,11 @@ impl GrepExecute {
         if let Some(glob) = input.glob.as_ref().filter(|glob| !glob.is_empty()) {
             args.push("--glob".to_string());
             args.push(glob.clone());
+        }
+        // 本地搜索根在 Git 仓库外时追加 `--no-require-git`，让 `.gitignore` 同样生效；
+        // 仓库内保持 rg 的层级 gitignore 语义，远端不加。
+        if remote.is_none() && !inside_git_repo(&search_path).await {
+            args.push("--no-require-git".to_string());
         }
         args.push("--".to_string());
         args.push(input.pattern.clone());

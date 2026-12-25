@@ -33,7 +33,7 @@
 
 用过个人事实的派工草稿只在当前会话内存中保留五分钟，确认编号不从历史重建。核对和确认时重查会话、最近答复、匹配事实、项目绑定、章程和依赖。原始模型输入和工具调用仍受会话保留规则约束。参见[草稿实现](../../crates/kiana-session/src/agent_session/personal_pm/brief.rs)。
 
-账号时间线使用现有的首页文本事件。`KIANA-DESK-OFFER/1` 和 `KIANA-DESK-PROFILE/1` 分别封装定向提议和可选偏好。新版在注入模型前排除协议消息，旧端可能把它们当普通文字。确认编号绑定消息内容，不能作为设备认证。个人事实和项目章程不会作为偏好共享。
+旧版工作台通过兼容服务的 `/api/v1/timeline/events` 发送首页文本事件。仓库内的 `cloud/` 账号 PM 使用独立协议，详见[工作台跨设备交接](user/agent-and-work.md#工作台跨设备交接)。`KIANA-DESK-OFFER/1` 和 `KIANA-DESK-PROFILE/1` 分别封装定向提议和可选偏好。新版在注入模型前排除协议消息，旧端可能把它们当普通文字。确认编号绑定消息内容，不能作为设备认证。个人事实和项目章程不会作为偏好共享。
 
 同目录的 `project-paths.json` v1 保存档案标识和别名对应的本机绝对路径。只在用户执行 `work link` 或 `work unlink` 时持项目组合锁更新，采用私有权限和原子写入。路径不会写入委托、浏览器、模型上下文或账号频道。旧登记可重新 `link`。索引缺失、目录被替换或绑定不符时，终端不得据此启动执行。网页只使用本次显式授权的目录。备份时按敏感本机数据处理。
 
@@ -78,6 +78,24 @@
 
 缺少实例字段的历史会话继续读原布局。[启动检查](../../crates/kiana-coding-agent/src/app/session_runtime/legacy_work.rs)发现归属冲突或无法查明归属时，通过会话层覆盖关闭 Work 和验收，保留其他连续性设置。[离线查询](../../crates/kiana-coding-agent/src/work_cli.rs)针对存在歧义的单项报错，聚合查询将其列入 `skipped` 并标记 `ambiguous_legacy_owner`。排查时先保留原会话头和账本，不要仅凭相同名称合并记录。
 
+## 上下文压缩与工具输出存档
+
+会话层在每轮结束时检查模型窗口和当前压缩边界。达到配置的触发线时，`kiana-session::agent_session::compaction` 使用 `kiana-session-core::compaction` 生成摘要并保留最近消息。发送前的窗口预检发现输入将超限时，会先按同一作用域运行压缩，再用新的投影重建请求。若关闭自动压缩或重建后仍然超限，预检返回窗口错误。工具调用链中的未完成调用不会被轮末压缩切开。
+
+压缩参数由 `compaction.enabled`、`compaction.trigger`、`reserveTokens`、`keepRecentTokens` 和精确的 provider/model 覆盖共同决定。已知窗口时，默认在 80% 触发，最高为 90%，隐式近期保留量为窗口的四分之一且最多 20,000 token。近期消息选择和 Work checkpoint 都按当前可见作用域计算。本地估算分别计量字符宽度与图片，并在有可用的上游 usage 时校准。压缩会在会话里留下边界和摘要记录，UI 通过 `/compact`、`/autocompact` 和 `/context` 显示状态，细节见[会话、分支与恢复](user/sessions.md#上下文压缩)。
+
+有持久会话存储的 Agent 在工具结果第一次进入历史前应用 `tools.outputTokenLimit`。超过默认 8,000 个估算 token 的文本会保留开头和结尾预览、行数及 `artifact://` 引用，完整内容写入当前会话的 artifact store。`read` 以该引用和从第 1 行开始的行号区间分页取回，取回内容作为新的工具结果追加，原先的工具结果不改写。引用绑定会话、当前 Work 和执行者范围，PM 或替换了 `read` 工具的运行时不会自动获得 Agent 存档读取器。界面展开只在本机显示当前页，`/context` 汇总归档数量与估算大小。这两种查看都不会把原文附加到模型请求。
+
+实现入口为 [`output_archive.rs`](../../crates/kiana-session/src/agent_session/output_archive.rs)、[`archive.rs`](../../crates/kiana-tools/src/definition/archive.rs) 和 [`read.rs`](../../crates/kiana-tools/src/read.rs)。存档前按已知密钥格式脱敏，临时会话或存储不可用时不产生可取回的持久引用。该保护限制历史增长，并不替代工具自身的输出上限或人工核对。
+
+## Work 请求编译与缓存报告
+
+PM、Project PM、Worker 和 Reviewer 的请求在会话边界经过 `request_compile`。`work.context.compiler` 可设为 `off`、`shadow` 或 `on`，默认 `shadow`。`shadow` 生成作用域、预算、工具遮蔽和前缀摘要的对照结果，但发送原请求。`on` 发送经过校验的编译结果，编译失败、Work/Run/权限/版本绑定变化或最终摘要不一致时拒绝发送。普通 Agent 请求不因该设置自动变成 Work 编译请求。
+
+编译器分别计算共享前缀和含冻结目标、约束的 Work 前缀摘要，并记录策略、估算 token、遮蔽数量和上游 usage 中的缓存命中及未命中 token。成功收到 usage 的非内部请求可将报告写为 `kiana.work.compile`，其中不含完整请求正文。Host 的 [`compile.report`](reference/control-protocol-v3.md) 只返回当前会话分支内 Work 与 Run 匹配的报告。未收到 usage、未成功持久化或请求超出编译范围时，可能查不到报告。
+
+`/status` 显示本会话累计缓存命中率，`/usage` 显示输入、输出、缓存读取和缓存写入，`/context` 显示下一次请求估算、归档数量和最近一次请求的缓存读取量。`/context all` 可查看详细分段及其来源。缓存命中数字来自上游 usage。实现参见 [`request_compile/report.rs`](../../crates/kiana-session/src/agent_session/request_compile/report.rs)、[`inspector.rs`](../../crates/kiana-coding-agent/src/agent_tui/inspector.rs) 和 [Work 上下文编译决定](decisions/ADR-W03.md)。
+
 ## Work 数据
 
 Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保留自己的状态和尝试、审批及证据关联。Run 序号、request identity、worktree/environment、状态与检查点不能只存在于聊天文本里。
@@ -96,9 +114,19 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 ## 记忆边界
 
-`kiana-memory` 管理跨会话 User 与 Project 记忆。Project memory 应与具体项目和可见信任边界相关联，并在仓库外的专用数据根维护。记忆提取候选和写入决定不是模型对话，也不等同于未经用户审核的自动训练。
+`kiana-memory` 管理跨会话的 `user` 和 `project` 记忆。项目记忆按项目和信任状态加载，默认存于 `<项目>/.kiana/memory`，个人记忆默认存于 `~/.kiana/memory`。两者分别保存主题、索引和审计。详见[记忆作用域与文件](user/memory.md#作用域与文件)。
 
-设备局部状态、临时记忆和账号同步能力要按实现状态说明。若存在尚未交付的 API 或协议类型，不应描述成已支持跨设备同步。
+### 本轮预览与范围
+
+在启用记忆的受信项目中，空闲 Agent 可用 `/memory preview start <消息>` 查看候选。用 `/memory preview add <编号>`、`remove <编号>`、`summary on/off` 或 `clear` 调整选择，再用 `/memory preview send` 确认这一条纯文本消息。预览只在本机计算，不调用模型。发送前会重新核对消息、会话分支、选中的摘要和条目版本，变化时要求重新预览。选择只影响本轮新附加的参考资料，已有的会话内容仍保留。
+
+`/memory scope` 可给已确认的偏好设置 `scene`、`topic`、`audience` 和 `goal` 条件。候选按本轮明确标记的交付物匹配，条件不齐或不符时跳过该项。多项交付中，匹配的偏好只用于相应部分。含有范围偏好的存储区会暂停附加普通摘要，避免摘要把偏好带入其他任务。命令和示例见[本轮记忆预览](user/memory.md#本轮记忆预览)与[明确的偏好范围](user/memory.md#明确的偏好范围)。
+
+### 停用与来源失效
+
+`/memory withhold` 暂停选定条目进入后续召回，原正文和来源仍可查看。修改来源正文时，写入批次沿 `derived_from` 标记直接和间接的派生条目待复核，并让旧摘要失效。此时普通召回可显示复核提示，无可用的派生正文可附加。记忆预览会排除待复核条目。核对当前内容和出处后，使用 `/memory revalidate` 恢复对应条目的有效性。预览和召回会重查文件状态及来源，已发送内容和历史记录按各自保留规则处理。
+
+相关实现见 [`memory_wiring/preview.rs`](../../crates/kiana-session/src/memory_wiring/preview.rs)、[`recall.rs`](../../crates/kiana-memory/src/recall.rs)、[`invalidation.rs`](../../crates/kiana-memory/src/store/write_batch/invalidation.rs)。
 
 ## 迁移和恢复清单
 

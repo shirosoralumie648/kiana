@@ -1,5 +1,4 @@
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::time::Duration;
 

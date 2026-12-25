@@ -1,4 +1,4 @@
-mod theme_common;
+use crate::theme_common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

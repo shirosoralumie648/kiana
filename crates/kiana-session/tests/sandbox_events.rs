@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-mod session_support;
+use crate::session_support;
 
 use std::path::Path;
 
@@ -172,7 +172,7 @@ async fn event_is_not_persisted() {
     if std::env::var_os(WORKER).is_none() {
         let empty_path = tempfile::tempdir().unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "event_is_not_persisted"])
+            .args(["--exact", test_name!("event_is_not_persisted")])
             .env(WORKER, "1")
             .env("PATH", empty_path.path())
             .env_remove("KIANA_SANDBOX")

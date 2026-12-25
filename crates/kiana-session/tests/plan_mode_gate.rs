@@ -1,8 +1,7 @@
 //! WP09-AC11 与 AC13 的会话入口和文件系统验收。
 
-mod common;
-#[path = "common/large_stack.rs"]
-mod large_stack;
+use crate::common;
+use crate::large_stack;
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -3,8 +3,7 @@
 //! All providers and credentials are local, in-memory test doubles.
 #![cfg(feature = "runtime")]
 
-#[path = "fixtures/extensions/support.rs"]
-mod support;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 

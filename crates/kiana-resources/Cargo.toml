@@ -1,5 +1,6 @@
 [package]
 name = "kiana-resources"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -50,3 +51,9 @@ windows-sys = { workspace = true }
 tempfile = { workspace = true }
 insta = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "suite"
+
+[[test]]
+name = "footer_data_provider"

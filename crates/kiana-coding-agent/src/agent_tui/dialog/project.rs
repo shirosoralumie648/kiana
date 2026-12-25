@@ -34,6 +34,7 @@ impl Card {
         let question =
             json!({"question":format!("原因  {}",feed::literal(&card.reason)),"options":options});
         let dialog = Dialog {
+            locale: Locale::default(),
             id: json!(card.request_id),
             action: Some((
                 format!("需要你 · 项目审批 · {}", feed::literal(&card.tool)),

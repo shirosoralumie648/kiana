@@ -1,7 +1,6 @@
 //! `openai-completions-retry.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use indexmap::IndexMap;
 use kiana_ai::types::{SimpleStreamOptions, StopReason, StreamOptions};

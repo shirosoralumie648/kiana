@@ -1032,20 +1032,32 @@ async fn the_thread_spawner_wires_the_default_worker_backend() {
 // 进程生命周期（TS: `describe.each(runtimes)("$name process lifetime")`）
 // ---------------------------------------------------------------------------
 
+/// `CARGO_BIN_EXE_*` 只对 `[[bin]]` 生成，示例程序要从测试程序往上找。
+/// 先运行 `cargo build -p kiana-codemode --example worker_process_exit`。
+fn process_fixture() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().expect("test executable");
+    let name = format!(
+        "examples/worker_process_exit{}",
+        std::env::consts::EXE_SUFFIX
+    );
+    let found = exe
+        .ancestors()
+        .map(|dir| dir.join(&name))
+        .find(|path| path.exists());
+    if found.is_none() {
+        eprintln!("skipping: the worker_process_exit example is not built");
+    }
+    found
+}
+
 /// 跑 `examples/worker_process_exit` 子进程并返回它输出的两行 JSON。
 fn run_process_fixture(how: &str) -> Option<(Value, Value, Duration)> {
-    // `CARGO_BIN_EXE_*` 只对 `[[bin]]` 生成；示例用 `cargo run` 的路径推算：先按 target 目录找。
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.parent()?;
-    let fixture = dir.join("examples").join("worker_process_exit");
-    if !fixture.exists() {
-        return None;
-    }
+    let fixture = process_fixture()?;
     let started = Instant::now();
     let output = std::process::Command::new(&fixture)
         .arg(how)
         .output()
-        .ok()?;
+        .expect("run the fixture");
     assert!(
         output.status.success(),
         "fixture failed: {}",
@@ -1053,8 +1065,8 @@ fn run_process_fixture(how: &str) -> Option<(Value, Value, Duration)> {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines();
-    let result: Value = serde_json::from_str(lines.next()?).ok()?;
-    let exit: Value = serde_json::from_str(lines.next()?).ok()?;
+    let mut event = || serde_json::from_str(lines.next().expect("a line")).expect("JSON");
+    let (result, exit) = (event(), event());
     Some((result, exit, started.elapsed()))
 }
 
@@ -1070,8 +1082,6 @@ fn the_process_fixture_prints_two_json_lines_and_exits_promptly() {
     // 在所有 feature 组合下都走真实的取消路径，不受 debug 构建的 wasm 编译时间影响。
     for how in ["abort", "timeout", "close"] {
         let Some((result, exit, wall)) = run_process_fixture(how) else {
-            // 示例未构建（`cargo test` 默认会构建 examples；直接用 `--test` 时可能没有）。
-            eprintln!("skipping: the worker_process_exit example is not built");
             return;
         };
         assert_eq!(result["type"], "result", "{how}");
@@ -1101,17 +1111,9 @@ fn the_process_fixture_prints_two_json_lines_and_exits_promptly() {
 
 #[test]
 fn the_process_fixture_rejects_unknown_stop_modes() {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(_) => return,
-    };
-    let Some(dir) = exe.parent().and_then(|path| path.parent()) else {
+    let Some(fixture) = process_fixture() else {
         return;
     };
-    let fixture = dir.join("examples").join("worker_process_exit");
-    if !fixture.exists() {
-        return;
-    }
     let output = std::process::Command::new(&fixture)
         .arg("nonsense")
         .output()

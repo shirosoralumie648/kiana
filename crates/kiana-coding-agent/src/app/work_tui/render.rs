@@ -2,6 +2,7 @@
 //! the rest for one focused surface or a list and its live preview.
 use super::*;
 use crate::terminal_ui::{
+    footer::{self, Shortcut, StatusItem},
     menu::{self, Composer},
     prose,
     style::*,
@@ -37,7 +38,7 @@ impl Ui {
 
     fn hints(&self) -> &str {
         if self.form.is_some() {
-            return "↑↓ 切换字段   ←→ 选项   Enter 下一项或保存   Ctrl+S 保存   Esc 放弃";
+            return "Enter 下一项或保存   Ctrl+S 保存   Esc 放弃   ↑↓ 切换字段";
         }
         if self.cmd.is_some() {
             return "Enter 执行   ↑↓ 选择   Tab 补全   Esc 取消";
@@ -73,7 +74,7 @@ impl Ui {
             Page::Progress => "Enter 详情   ↑↓ 选择   F9 需要你   B 分工   Esc 返回",
             Page::Tasks => "Enter 详情   B 分工与阻塞   F 筛选   A 委派   ↑↓ 选择",
             Page::Teams => {
-                "P PMP 组队   M 手动分工   Enter 选择   N 新建   D 设计   E 配置   X 删除"
+                "P 按交付组队   M 手动分工   Enter 选择   N 新建   D 设计   E 配置   X 删除"
             }
             Page::Files => "Enter 阅读   C 用产物继续   F7 切换团队",
             Page::Flows => "Enter 步骤   R 运行   N 新建   E 编辑   D 助理设计   X 删除",
@@ -83,7 +84,7 @@ impl Ui {
                     "F6 定位工单   S 简报   Enter 详情   P 暂停或恢复   X 停止   Esc 返回"
                 }
                 Ok(s) if s.phase == Phase::Review && s.ticket.is_some() => {
-                    "Enter 回执   F6 查看工单   Y 确认   B 退回   Esc 返回"
+                    "Y 确认   B 退回   Enter 回执   F6 查看工单   Esc 返回"
                 }
                 Ok(s)
                     if s.phase == Phase::Review
@@ -92,7 +93,7 @@ impl Ui {
                     "Enter 评审意见   B 退回   E 写入定稿   Esc 返回"
                 }
                 Ok(s) if s.phase == Phase::Review => {
-                    "Enter 查看   S 简报   Y 确认   B 退回   E 编辑后通过   Esc 返回"
+                    "Y 确认   B 退回   Enter 查看   E 编辑后通过   S 简报   Esc 返回"
                 }
                 Ok(s) if s.phase == Phase::Failed => {
                     "Enter 原因   S 简报   R 重试   X 停止   Esc 返回"
@@ -100,7 +101,7 @@ impl Ui {
                 _ => "Enter 查看   S 简报   ↑↓ 选择   P 暂停或恢复   X 停止或删除   Esc 返回",
             },
             Page::People => {
-                "Enter 单聊   B 分工   A 委派   N 新建   T 带教   V 详情   E 配置   K 资料   X 删除"
+                "Enter 单聊   T 带教   B 分工   A 委派   N 新建   V 详情   E 配置   K 资料   X 删除"
             }
             Page::Projects if self.local.projects().is_some() => {
                 "Enter 详情   A 核对接单或问题   V 现场答复   Esc 返回"
@@ -112,7 +113,7 @@ impl Ui {
         }
     }
 
-    fn placeholder(&self, w: usize) -> &str {
+    fn placeholder(&self, w: usize) -> String {
         if w < 56 {
             return match &self.page {
                 Page::Teach(_) => "补充要求或范例…",
@@ -120,8 +121,9 @@ impl Ui {
                 Page::Staff(_) => "说明交付与验收条件…",
                 Page::Design(_) => "描述团队目标…",
                 Page::Thread(_) => "发送消息…",
-                _ => "和管家聊聊…",
-            };
+                _ => return self.locale.text("native.work.composer_short"),
+            }
+            .into();
         }
         match &self.page {
             Page::Teach(_) => "说明需要调整的标准，或提供要记住的范例…",
@@ -133,8 +135,9 @@ impl Ui {
             Page::Design(_) => "例如，帮我组建一个负责产品发布的三人团队…",
             Page::Thread(id) if id == "pm" => "交代一件事，或询问团队进展…",
             Page::Thread(_) => "单聊只使用这位成员的资料与近期消息…",
-            _ => "和管家聊聊，或 @成员名 发消息…",
+            _ => return self.locale.text("native.work.composer"),
         }
+        .into()
     }
 
     fn compose(&self, w: usize, rows: usize) -> Option<Composer> {
@@ -202,7 +205,7 @@ impl Ui {
                 t,
                 e,
                 "›",
-                self.placeholder(w),
+                &self.placeholder(w),
                 w,
                 cap,
                 rows >= 18,
@@ -253,65 +256,114 @@ impl Ui {
         } else {
             self.hints()
         };
-        // On a narrow screen retain the way out of a form or nested page.
-        let mut labels = keys.split("   ").collect::<Vec<_>>();
-        while labels.len() > 1 && visible_width(&labels.join("   ")) > w {
-            let end = labels.len() - 1;
-            let index = end - usize::from(labels[end].starts_with("Esc "));
-            labels.remove(index);
-        }
-        hits.shortcuts(0, y, &labels.join("   "), pointer::shortcut);
-        let left = labels
-            .iter()
-            .map(|label| match label.split_once(' ') {
-                Some((key, hint)) => t.key(key, hint),
-                None => t.ink(Hint, label),
-            })
-            .collect::<Vec<_>>()
-            .join("   ");
-        if self.search.is_some()
+        let editing = self.search.is_some()
             || self.form.is_some()
             || self.cmd.is_some()
             || self.find.is_some()
             || mention
-        {
-            return left;
+            || self.shortcut.is_some();
+        let mut hints = if editing {
+            Shortcut::from_row(keys)
+        } else {
+            self.primary_shortcuts(mouse_enabled)
+                .unwrap_or_else(|| Shortcut::from_row(keys))
+        };
+        if let Some(i) = hints.iter().position(Shortcut::is_escape) {
+            let escape = hints.remove(i);
+            hints.insert(0, escape);
         }
-        let (right, action) = if !self.page.chat()
+        if !editing
+            && !self.page.chat()
             && !matches!(
                 self.page,
                 Page::Document(..)
                     | Page::Browser
                     | Page::Site(_)
                     | Page::Dispatch
+                    | Page::Run(_)
                     | Page::Ticket(_)
-            ) {
-            (t.key("Ctrl+F", "查找"), Target::Key("\x06"))
-        } else if w >= 70 {
-            (t.key("Ctrl+X", "切换栏目"), Target::Key("\x18"))
-        } else {
-            return left;
-        };
-        let Some(x) = right_start(&left, &right, w) else {
-            return pair(&left, &right, w);
-        };
-        hits.row(x, y, visible_width(&right), action);
-        let mouse = t.key(
-            "Ctrl+\\",
-            if mouse_enabled {
-                "选字"
-            } else {
-                "恢复点击"
-            },
-        );
-        let both = format!("{mouse}   {right}");
-        if let Some(start) = right_start(&left, &both, w) {
-            hits.row(start, y, visible_width(&mouse), Target::Key("\x1c"));
-            pair(&left, &both, w)
-        } else {
-            pair(&left, &right, w)
+            )
+        {
+            hints.insert(
+                hints.len().min(3),
+                Shortcut::new("Ctrl+F", self.locale.text("native.key.find")),
+            );
         }
+        let display_status = !editing
+            && !matches!(
+                self.page,
+                Page::Dispatch | Page::Ticket(_) | Page::Run(_) | Page::Site(_)
+            );
+        let status = if display_status {
+            self.footer_status()
+        } else {
+            vec![]
+        };
+        footer::draw(t, (w, y), hits, &hints, status, pointer::shortcut, |cmd| {
+            Some(Target::Command(cmd))
+        })
     }
+
+    fn primary_shortcuts(&self, mouse_enabled: bool) -> Option<Vec<Shortcut<'static>>> {
+        let keys: &[(&str, &str)] = match self.page {
+            Page::Home if self.pending.is_some() => &[
+                ("Esc", "native.key.stop"),
+                ("Enter", "native.key.append"),
+                ("Tab", "native.key.queue"),
+            ],
+            Page::Home if self.home_ready() => &[
+                ("Enter", "native.key.open"),
+                ("?", "native.key.help"),
+                ("↑↓", "native.key.choose"),
+            ],
+            Page::Home => &[
+                ("Enter", "native.key.send"),
+                ("?", "native.key.help"),
+                ("Ctrl+G", "native.key.conversations"),
+            ],
+            Page::Progress => &[
+                ("Enter", "native.key.details"),
+                ("F9", "native.key.next"),
+                ("Esc", "native.key.back"),
+            ],
+            Page::Teams => &[
+                ("P", "native.work.pmp"),
+                ("M", "native.work.assign_manually"),
+                ("Enter", "native.key.choose"),
+            ],
+            _ => return None,
+        };
+        let mut shortcuts = keys
+            .iter()
+            .map(|(key, label)| Shortcut::new(key, self.locale.text(label)))
+            .collect::<Vec<_>>();
+        if self.page == Page::Home {
+            let label = if mouse_enabled {
+                "native.key.select_text"
+            } else {
+                "native.key.mouse"
+            };
+            shortcuts.insert(1, Shortcut::new("Ctrl+\\", self.locale.text(label)));
+        }
+        Some(shortcuts)
+    }
+
+    fn footer_status(&self) -> Vec<StatusItem> {
+        let mut status = footer::session_status(self.locale, &self.session);
+        let pending = self.progress.action
+            + self.approvals.cards.len()
+            + usize::from(self.session.has_dispatch_card() || self.session.has_private_brief());
+        if matches!(self.page, Page::Home | Page::Progress) || pending > 0 {
+            status.push(StatusItem::new(
+                self.locale
+                    .format("native.needs", &[("count", &pending.to_string())]),
+                if pending > 0 { Peach } else { Hint },
+                "next",
+            ));
+        }
+        status
+    }
+
     fn alert(&self, w: usize) -> Option<String> {
         let diagnostic = self.office.diagnostic();
         // A timer tick can coincide with a keypress, before the first paint
@@ -446,9 +498,7 @@ impl Ui {
         let mut hits = Hits::new(w, rows);
         let mut lines = vec![];
         if rows > 5 {
-            let shared = self.nav.link.is_some()
-                && crate::terminal_ui::shell::chrome_enabled((cols, rows + 2));
-            lines.push(self.masthead(w, &mut hits, shared))
+            lines.push(self.masthead(w, &mut hits));
         }
         if rows > 8 {
             lines.push(self.tabs(w, &mut hits, lines.len()))

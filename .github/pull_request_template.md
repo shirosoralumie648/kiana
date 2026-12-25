@@ -4,15 +4,17 @@
 
 ## 验证记录
 
-<!-- 记录运行过的命令、结果和 CI 链接。未运行、失败或不适用的检查请在此说明原因。 -->
+<!-- 和提交说明一样写。只写跑完的结果，不写“应该没问题”。 -->
+
+- 跑过：
+- 反证（修问题时填）：撤掉修复后，哪个测试失败，报了什么
+- 没试：
 
 ## 提交前自查
 
-- [ ] 工作区及测试目标通过编译。`cargo check --workspace --all-targets`
-- [ ] 使用 nextest 验证受影响的 crate。`cargo nextest run -p <crate> --profile ci`
-- [ ] 全工作区库与二进制目标通过 Clippy。`cargo clippy --workspace --lib --bins --no-deps -- -D warnings`
-- [ ] 架构检查 5/5 通过（代码规模、依赖 DAG、JSON 序列化、文档、仓库卫生）。`python3 scripts/check_architecture.py`
-- [ ] CPO 红线检查通过。`python3 scripts/check_cpo_redlines.py --check`
-- [ ] Desktop 与根 workspace 的隔离检查通过。`python3 scripts/check_desktop_isolation.py`
-- [ ] 中英文 i18n 目录检查通过。`python3 scripts/check_i18n_catalog.py`
-- [ ] 已在 `CHANGELOG.md` 的 `[Unreleased]` 记录用户可见变更，或在变更说明中注明此次无需更新的原因。
+- [ ] `python3 scripts/precheck.py` 通过，它会按改动挑选格式、架构、清单、Clippy 和测试
+- [ ] 改动的 crate 跑过测试。`cargo nextest run -p <crate> --profile ci`
+- [ ] 从用户入口走到看得见的结果，确认真的能用
+- [ ] Wiki 写的是实际行为，做完的已经去掉“在做”标记
+- [ ] 用户能看到的变化写进了 `CHANGELOG.md` 的 `[Unreleased]`，或者说明了为什么不用写
+- [ ] 如果一个大功能到这里就做完了，跑过 `python3 scripts/release.py bump minor`。合并变绿后会自动发布

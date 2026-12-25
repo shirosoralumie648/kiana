@@ -9,7 +9,7 @@ pub(super) fn command() -> Command {
     let mut command = Command::new(std::env::current_exe().expect("test executable"));
     command.args([
         "--exact",
-        "settings_probe::embedded_child",
+        test_name!("embedded_child"),
         "--ignored",
         "--nocapture",
         "--color",

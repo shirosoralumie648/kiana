@@ -3,7 +3,7 @@
 //! 未移植：`cancels summarization authentication`（需要 mock `ModelRuntime::getAuth`，
 //! 在 Rust 中没有等价的注入点）；其余 5 个用例按可观察行为移植。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

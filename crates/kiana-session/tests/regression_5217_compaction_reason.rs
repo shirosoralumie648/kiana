@@ -1,6 +1,6 @@
 //! `test/suite/regressions/5217-compaction-reason.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

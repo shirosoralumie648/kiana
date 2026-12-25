@@ -1,6 +1,6 @@
 //! 验证普通用户回合的 IDE 上下文更新时序。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -124,6 +124,28 @@ fn hook_settings(command: &str) -> Value {
     ]}]}})
 }
 
+fn blocked_hook_command() -> &'static str {
+    #[cfg(windows)]
+    {
+        "echo Blocked by submit hook 1>&2 & exit /b 2"
+    }
+    #[cfg(not(windows))]
+    {
+        "echo 'Blocked by submit hook' >&2; exit 2"
+    }
+}
+
+fn marker_hook_command() -> &'static str {
+    #[cfg(windows)]
+    {
+        ">submit-hook.txt <nul set /p =done& exit /b 0"
+    }
+    #[cfg(not(windows))]
+    {
+        "printf done > submit-hook.txt"
+    }
+}
+
 #[tokio::test]
 async fn disconnected_is_silent() {
     run(async {
@@ -175,7 +197,7 @@ async fn disabled_skips_the_runtime() {
 #[tokio::test]
 async fn blocked_hook_prevents_context_update() {
     run(async {
-        let harness = setup(hook_settings("echo 'Blocked by submit hook' >&2; exit 2")).await;
+        let harness = setup(hook_settings(blocked_hook_command())).await;
         let ide = Arc::new(ContextIde::new(Ok(true)));
         harness.session.set_ide_runtime(Some(ide.clone()));
         let error = harness
@@ -197,7 +219,7 @@ async fn blocked_hook_prevents_context_update() {
 #[tokio::test]
 async fn context_update_runs_between_submit_hook_and_model() {
     run(async {
-        let harness = setup(hook_settings("printf done > submit-hook.txt")).await;
+        let harness = setup(hook_settings(marker_hook_command())).await;
         let marker = harness.temp_dir.path().join("submit-hook.txt");
         let faux = harness.faux.clone();
         let mut ide = ContextIde::new(Ok(true));

@@ -1,6 +1,6 @@
 //! 验证 shell 字符预算与 Bash 行截断的叠加，以及 grep 的独立预算。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::Path;
 use std::sync::Arc;

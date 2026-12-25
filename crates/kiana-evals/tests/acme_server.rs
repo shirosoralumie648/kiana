@@ -3,8 +3,7 @@
 //! 每个 Rust 测试名对应 TS 的 `it` 标题（保留在 doc comment 里）；`describe.each(fixtures)`
 //! 的 2 个 fixture × 5 个用例逐条展开。
 
-#[path = "support/acme_server.rs"]
-mod acme_server;
+use crate::acme_server_support as acme_server;
 
 use acme_server::{
     AcmeServer, OPENAI_MODEL_ID, OPENAI_PROBE_PROMPT, OPENAI_PROBE_RESPONSE, STREAM_MODEL_ID,

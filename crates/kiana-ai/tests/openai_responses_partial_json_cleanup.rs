@@ -1,7 +1,6 @@
 //! `openai-responses-partial-json-cleanup.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::openai_responses_shared::process_responses_stream;
 use kiana_ai::event_stream::AssistantMessageEventStream;

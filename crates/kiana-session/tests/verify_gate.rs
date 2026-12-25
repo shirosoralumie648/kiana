@@ -3,9 +3,8 @@
 //! 这些测试只证明机制行为（证据复核、冻结 criteria、workspace revision 绑定、
 //! 用户覆盖审计）；真实模型任务质量由 `docs/.../product-e2e` 另行验证。
 
-mod common;
-#[path = "common/large_stack.rs"]
-mod large_stack;
+use crate::common;
+use crate::large_stack;
 #[path = "verify_gate/protection.rs"]
 mod protection;
 #[path = "verify_gate/skills.rs"]

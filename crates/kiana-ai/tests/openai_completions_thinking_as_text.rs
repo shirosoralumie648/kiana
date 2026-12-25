@@ -1,7 +1,6 @@
 //! `openai-completions-thinking-as-text.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::openai_completions::{convert_messages, detect_compat};
 use kiana_ai::types::{

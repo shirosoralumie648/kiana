@@ -1,7 +1,6 @@
 //! `model-runtime-modify-models-compat.test.ts` 的移植（6 个用例）。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::{Arc, Mutex};
 

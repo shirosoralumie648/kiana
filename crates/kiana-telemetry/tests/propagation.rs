@@ -132,7 +132,7 @@ fn continues_a_parent_in_another_node_process_without_shared_recorder_state() {
     let exe = std::env::current_exe().expect("current exe");
     let output = std::process::Command::new(exe)
         .arg("--exact")
-        .arg("propagation_worker")
+        .arg(test_name!("propagation_worker"))
         .arg("--nocapture")
         .arg("--test-threads=1")
         .env("KIANA_TELEMETRY_PROPAGATION_CARRIER", &carrier_json)

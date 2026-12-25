@@ -1,7 +1,6 @@
 //! `anthropic-auth-token.test.ts` 的 Rust 移植：Bearer / x-api-key / 头自有鉴权与 UA。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use harness::{MockHttpClient, MockResponse, context, model};
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, stream, stream_simple};

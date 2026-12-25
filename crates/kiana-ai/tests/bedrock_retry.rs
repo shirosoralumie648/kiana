@@ -4,7 +4,7 @@
 //! THROTTLING（429 或错误码在列表里）与 TRANSIENT（500/502/503/504、超时类错误码、
 //! 传输失败）重试，最多 3 次尝试；403 等 CLIENT_ERROR 不重试。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

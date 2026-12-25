@@ -53,7 +53,7 @@
 //! - `FIND_TOOL_DESCRIPTION`、schema 与通知文案都是逐字契约，改动会破坏与 TS 的
 //!   输出对齐（集成测试与黄金文件会失败）。
 
-mod search_root;
+pub(crate) mod search_root;
 
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};

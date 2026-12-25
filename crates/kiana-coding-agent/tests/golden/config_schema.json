@@ -555,6 +555,9 @@
             "maxChars": 2000
           }
         },
+        "resumeInterrupted": {
+          "type": "boolean"
+        },
         "thinking": {
           "type": "string",
           "enum": [

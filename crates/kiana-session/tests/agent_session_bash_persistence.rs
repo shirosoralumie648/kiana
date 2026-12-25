@@ -1,6 +1,6 @@
 //! `test/suite/agent-session-bash-persistence.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

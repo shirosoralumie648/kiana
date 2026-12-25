@@ -1,7 +1,6 @@
 //! `anthropic-federation-sdk.test.ts` 的 Rust 移植：OIDC token 交换缓存与头自有鉴权。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

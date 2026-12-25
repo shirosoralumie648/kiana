@@ -8,7 +8,7 @@
 //! Rust 侧的目录数据是 vendored 的 `crates/kiana-ai/data/*.json`（`MODELS` 的等价物），
 //! 因此第 2 点直接对生成数据断言。
 
-mod model_data_support;
+use crate::model_data_support;
 
 use kiana_ai::model_catalog::{
     flatten_chat_model_catalog, flatten_classifier_model_catalog, flatten_image_model_catalog,

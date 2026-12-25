@@ -1,4 +1,4 @@
-mod session_support;
+use crate::session_support;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

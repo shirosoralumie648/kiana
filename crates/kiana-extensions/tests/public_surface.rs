@@ -17,8 +17,7 @@
 #![cfg(feature = "runtime")]
 #![allow(unused_imports)]
 
-#[path = "support/truecolor.rs"]
-mod truecolor;
+use crate::truecolor;
 
 use kiana_extensions::{
     AfterProviderResponseEvent, AgentActivityOutcome, AgentBeforeSettleEvent,
@@ -480,9 +479,9 @@ static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 已知语言交给当前 Rust 语法高亮器，缺失或无效的语言逐行使用 `mdCodeBlock`。
 #[test]
 fn kiana_tui_markdown_theme_highlight_code_uses_the_native_grammar() {
-    if !truecolor::run_in_truecolor(
-        "kiana_tui_markdown_theme_highlight_code_uses_the_native_grammar",
-    ) {
+    if !truecolor::run_in_truecolor(test_name!(
+        "kiana_tui_markdown_theme_highlight_code_uses_the_native_grammar"
+    )) {
         return;
     }
     let _guard = THEME_TEST_LOCK

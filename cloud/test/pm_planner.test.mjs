@@ -82,7 +82,7 @@ test('account PM settings and proposal confirmation from a phone',
     const browser=await chromium.launch(process.env.KIANA_CHROME
       ? {executablePath:process.env.KIANA_CHROME} : {channel:'chromium'});
     t.after(()=>browser.close());
-    const ctx=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+    const ctx=await browser.newContext({viewport:{width:390,height:844},locale:'zh-CN',isMobile:true,hasTouch:true});
     const p=await ctx.newPage();
     p.setDefaultTimeout(14000);
     const errors=[];

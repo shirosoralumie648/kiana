@@ -118,7 +118,7 @@ async fn wp20_git_runner_scrubs_env_enforces_timeout_cancel_and_output_cap() {
     let result = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "wp20_git_runner_scrubs_env_enforces_timeout_cancel_and_output_cap",
+            test_name!("wp20_git_runner_scrubs_env_enforces_timeout_cancel_and_output_cap"),
         ])
         .env(ENV_PROBE, "1")
         .envs([

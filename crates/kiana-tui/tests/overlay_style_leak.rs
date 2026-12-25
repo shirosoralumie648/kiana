@@ -7,8 +7,7 @@
 //! 管线与 `TuiMainScreen.render` 一致：`compositeOverlays` → `applyLineResets`
 //! （`tui-main-screen.ts:264-275`）。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use common::TestTerminal;
 use kiana_tui::text::strip_terminal_sequences;

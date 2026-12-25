@@ -47,6 +47,8 @@ export type Frame = {
     session_id?: string;
     tool_name?: string;
     output?: string;
+    error?: { code?: string };
+    aborted?: boolean;
   };
 };
 export type Snapshot = {
@@ -142,6 +144,31 @@ export class HostError extends Error {
       )[code] ?? 'Host 未能完成此操作。请刷新后重试。',
     );
   }
+}
+
+// The command ran and there was nothing to do, so nobody needs it back.
+export const settledCommand = (code: string | undefined) =>
+  ['nothing_to_compact', 'already_compacted', 'compaction_cancelled'].includes(code ?? '');
+
+/** What to tell the user when a turn failed before or after it started. */
+export function runFailure(code: string | undefined, started: boolean) {
+  const command = {
+    nothing_to_compact: '对话还很短，不需要压缩。',
+    already_compacted: '对话刚压缩过，不需要再压缩。',
+    compaction_cancelled: '压缩已取消。',
+    compaction_failed: '压缩没有完成，请重试。',
+    handoff_incomplete: '交接内容没有生成，请重试。',
+  }[code ?? ''];
+  if (command) return command;
+  const why = {
+    no_model_selected: '还没有选好模型。',
+    authentication_failed: '当前上游没有可用的凭据，请检查上游设置。',
+    session_busy: '当前任务还没结束。',
+    context_scope: '没能确认当前的 Work 任务，请先在终端里核对。',
+  }[code ?? ''];
+  return started
+    ? '这一轮没有完成。' + (why ?? '请到终端里看具体原因。')
+    : '这条消息没有开始处理。' + (why ?? '请重发一次，仍不行时到终端里看具体原因。');
 }
 
 export function asMessage(entry: Entry): Message[] {
@@ -447,7 +474,7 @@ export class Host {
   prompt(view: Snapshot, text: string) {
     if (!this.ready || view.incomplete || view.active_turn || view.focus.resolution !== 'none')
       throw new HostError('E_CONFLICT');
-    return this.rpc<{ turn_id: string }>('session.prompt', {
+    return this.rpc<{ turn_id: string; accepted_seq: number }>('session.prompt', {
       session_id: view.session_id,
       text,
       attachments: [],

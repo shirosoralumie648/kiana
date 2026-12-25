@@ -1,9 +1,15 @@
 name: gate-check
 
 on:
+  # A task branch is checked through its pull request, so nothing runs twice.
   push:
-    branches: ["**"]
+    branches: [dev, "release/**"]
   pull_request:
+
+# A newer push to a pull request replaces its unfinished run. Runs on dev and release branches always finish.
+concurrency:
+  group: gate-check-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -15,6 +21,26 @@ env:
   CARGO_PROFILE_DEV_STRIP: debuginfo
 
 jobs:
+  # Skips the compiled checks when nothing in the program changed. See scripts/ci_scope.py.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci_scope.py gate-check.yml
+
   gate-contract:
     runs-on: ubuntu-24.04
     steps:
@@ -37,8 +63,23 @@ jobs:
           python3 -B scripts/check_wiki_status.py --output target/gate-check/wiki-plans.md | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run offline evaluation tooling tests
         run: python3 -m unittest discover -s evals/tools -p 'test_*.py'
+      # The suite folders are not packages, so each one is discovered on its own.
+      - name: Test the evaluation suites, their credential broker and the cloud SQL helpers
+        run: |
+          for dir in evals/suites/engineering/heldout evals/suites/engineering/heldout/ablation \
+              evals/suites/engineering/swe-evo evals/suites/swe-pro; do
+            python3 -B -m unittest discover -s "$dir" -p 'test_*.py'
+          done
+          python3 -B -m unittest discover -s cloud/test -p '*_test.py'
+          node --test crates/kiana-evals/docker/*.test.mjs
+      - name: Check that every test file is run somewhere
+        run: python3 -B scripts/check_tests_wired.py
       - name: Check architecture boundaries and size limits (5/5 full suite)
         run: python3 scripts/check_architecture.py
+      - name: Check that development rules stay short, sourced and enforced
+        run: python3 -B scripts/check_dev_rules.py
+      - name: Check settings lists without compiling
+        run: python3 -B scripts/check_settings_lists.py
       - name: Check CPO release redlines
         run: python3 scripts/check_cpo_redlines.py --strict
       - name: Check WASM portability of the 7 core crates
@@ -47,6 +88,10 @@ jobs:
         run: python3 scripts/check_desktop_isolation.py
       - name: Check i18n catalogs
         run: python3 scripts/check_i18n_catalog.py
+      - name: Compare documented terminal shortcuts with Rust bindings
+        run: python3 -B scripts/check_terminal_shortcuts.py
+      - name: Compare the CLI reference with option parsing and command dispatch
+        run: python3 -B scripts/check_cli_reference.py
       - name: Check the Work command map
         run: python3 scripts/check_work_command_map.py
       - name: Check Work structured errors
@@ -73,6 +118,8 @@ jobs:
             target/gate-check/wiki-plans.md
 
   usage-report:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -115,6 +162,8 @@ jobs:
           if-no-files-found: warn
 
   wasm-core:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -140,6 +189,8 @@ jobs:
           node scripts/test_wasm_agent.cjs target/js/wasm_roundtrip.js
 
   verify:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     # Controlled CI verification produces the G0 certification.
     runs-on: ubuntu-24.04
     timeout-minutes: 125
@@ -167,10 +218,16 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
-      - name: Install search tools
+      # A test that cannot find its tool returns early and counts as passed. Install them all,
+      # and let scripts/check_quiet_skips.py report the ones that still skip.
+      - name: Install the tools that tests look for
         run: |
           sudo apt-get update
-          sudo apt-get install -y fd-find ripgrep
+          sudo apt-get install -y --no-install-recommends fd-find ripgrep bubblewrap poppler-utils openssh-server
+          # This image blocks unprivileged user namespaces, which bubblewrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
+            --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
           mkdir -p "$RUNNER_TEMP/search-tools"
           ln -s "$(command -v fdfind)" "$RUNNER_TEMP/search-tools/fd"
           printf '%s\n' "$RUNNER_TEMP/search-tools" >> "$GITHUB_PATH"
@@ -197,10 +254,11 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --doc --workspace 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/doctest.log
-      - name: Build kiana-env daemon
+      - name: Build the programs that tests start
         run: |
           set -o pipefail
-          cargo build --locked -p kiana-env 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/env-build.log
+          { cargo build --locked -p kiana-env && cargo build --locked -p kiana-codemode --example worker_process_exit; } 2>&1 \
+            | tee artifacts/gates/kiana-v1/evidence/CI/env-build.log
           printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
       - name: Workspace unit tests (all 29 crates)
         run: |
@@ -208,6 +266,7 @@ jobs:
           unset NO_COLOR
           cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/nextest-lib.log
+          python3 -B scripts/check_quiet_skips.py target/nextest/ci/junit.xml
       - name: Workspace integration tests (all 29 crates)
         id: workspace
         run: |
@@ -226,6 +285,7 @@ jobs:
             | tee artifacts/gates/kiana-v1/evidence/CI/nextest.log
           mv target/nextest/ci/junit.xml artifacts/gates/kiana-v1/evidence/CI/nextest.xml
           python3 -B scripts/release_ci.py metrics artifacts/gates/kiana-v1
+          python3 -B scripts/check_quiet_skips.py artifacts/gates/kiana-v1/evidence/CI/nextest.xml
       - name: Prune workspace test executables
         run: |
           find target/debug/deps -maxdepth 1 -type f -executable \
@@ -268,6 +328,7 @@ jobs:
             RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps &&
             cargo test --locked --doc --workspace &&
             cargo build --locked -p kiana-env &&
+            cargo build --locked -p kiana-codemode --example worker_process_exit &&
             export KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env" &&
             unset NO_COLOR &&
             cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 &&
@@ -320,6 +381,8 @@ jobs:
             artifacts/gates/kiana-v1/gate-records/
 
   check-windows:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -348,6 +411,8 @@ jobs:
         run: cargo nextest run --locked -p kiana-coding-agent --test install_scripts --run-ignored all --profile ci
 
   verify-seatbelt-macos:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -368,6 +433,8 @@ jobs:
         run: cargo nextest run --locked -p kiana-coding-agent --test install_scripts --profile ci
 
   desktop:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -392,6 +459,8 @@ jobs:
           if-no-files-found: error
 
   sdk-real-binary:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     # Match the Linux release image. The 24.04 runner denies loopback setup
     # in the probe's private network namespace. Never fall back to host networking.
     runs-on: ubuntu-22.04
@@ -407,7 +476,9 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: sdks/typescript/package-lock.json
+          cache-dependency-path: |
+            sdks/typescript/package-lock.json
+            cloud/package-lock.json
       - name: Install the isolated Agent and Work repair test dependencies
         run: |
           sudo apt-get -o Acquire::Retries=3 update
@@ -439,6 +510,16 @@ jobs:
         run: |
           python3 -c 'import tomllib'
           KIANA_TEST_BIN="$KIANA_BIN" python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+      # Playwright comes from the cloud lockfile and drives the Chrome that the image ships.
+      - name: Exercise Work and its web pages against the compiled CLI
+        run: |
+          npm ci --prefix cloud --ignore-scripts --no-fund --no-audit
+          export KIANA_TEST_BIN="$KIANA_BIN" KIANA_CHROME="$(command -v google-chrome)"
+          export KIANA_PLAYWRIGHT="$GITHUB_WORKSPACE/cloud/node_modules/playwright/index.mjs"
+          test -f "$KIANA_PLAYWRIGHT" && test -x "$KIANA_CHROME"
+          # Two of them need files that this repository does not hold. check_tests_wired.py says why.
+          ls scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
+            | xargs node --test --test-concurrency=2
       - name: Build and test the TypeScript SDK
         working-directory: sdks/typescript
         run: npm ci && npm run build && npm test
@@ -470,6 +551,8 @@ jobs:
         run: cargo nextest run -p kiana-coding-agent --test sdk_real_binary_e2e --locked --profile ci
 
   supply-chain-audit:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -494,3 +577,23 @@ jobs:
       - name: Audit the TypeScript SDK production dependencies
         if: ${{ !cancelled() && steps.audit-node.outcome == 'success' }}
         run: npm --prefix sdks/typescript audit --omit=dev
+
+  # Keeps one open issue while the shared branch is red and closes it when green.
+  gate-red:
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    needs: [changes, gate-contract, usage-report, wasm-core, verify, check-windows, verify-seatbelt-macos, desktop, sdk-real-binary, supply-chain-audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update the red branch record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_RESULTS: ${{ toJSON(needs) }}
+        run: python3 -B scripts/gate_status.py --report

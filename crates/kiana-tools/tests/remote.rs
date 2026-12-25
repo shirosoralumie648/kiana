@@ -7,7 +7,7 @@
 //! - 另有回归用例 `cleanup_kills_running_commands_without_aborting_them`：TS 没有覆盖
 //!   `cleanup()` 的 kill 语义（CANCEL 帧的 `{mode:"kill"}`）。
 
-mod remote_common;
+use crate::remote_common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

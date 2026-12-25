@@ -1,3 +1,4 @@
+#[path = "support/mod.rs"]
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ impl Fake {
         let path = root.path().join("source file.rs");
         std::fs::write(&path, "fn main() {}\n").unwrap();
         let mut config = LspServerConfig::new(std::env::current_exe().unwrap().to_str().unwrap());
-        config.args = ["--exact", "fake_lsp_server_entry"]
+        config.args = ["--exact", test_name!("fake_lsp_server_entry")]
             .map(str::to_owned)
             .to_vec();
         config

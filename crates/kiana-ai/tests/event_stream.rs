@@ -14,7 +14,7 @@
 //! | `iterator.next()` → `{value, done}` | `recv()` → `Option<event>` |
 //! | 多个并发迭代器各得一个事件（注册序） | 多个并发 `recv()` 各注册一个等待者，按注册序各得一个事件 |
 
-mod common;
+use crate::common;
 
 use common::event_stream::{drain, kinds, message, now_ms, push_done, push_error, sleep};
 use kiana_ai::event_stream::{

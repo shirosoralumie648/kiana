@@ -1,4 +1,4 @@
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::path::Path;
@@ -81,7 +81,7 @@ fn notebook_edit_atomic_crash_keeps_original_and_leaves_no_staging_file() {
     let path = dir.path().join(NAME);
     fs::write(&path, BEFORE).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "notebook_edit_atomic_crash_child"])
+        .args(["--exact", test_name!("notebook_edit_atomic_crash_child")])
         .current_dir(dir.path())
         .env(CRASH, "1")
         .output()

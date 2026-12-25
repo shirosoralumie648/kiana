@@ -3,7 +3,7 @@
 //! 未移植：`registers codemode and tool_search inactive until they are named`——两个扩展位于
 //! `kiana-codemode` crate（kiana-session 不依赖它），属于该单元的集成测试范围。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

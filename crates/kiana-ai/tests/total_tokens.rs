@@ -6,7 +6,7 @@
 //!
 //! 环境变量缺失时与 vitest 的 `skipIf` 一样直接返回；`retry: 3` 由调用方重试。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{complete, get_model};
 use kiana_ai::types::*;

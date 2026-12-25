@@ -3,8 +3,8 @@
 | 页面字段 | 内容 |
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
-| 负责维护者 | 发布负责人协调流程；CLI 与原生终端、Host、兼容客户端、VS Code 扩展和 SDK 维护者分别维护自己的版本及工件 |
-| 最后核对 | 2026-12-19 |
+| 负责维护者 | 发布负责人协调流程。CLI、Host、兼容客户端、VS Code 扩展、Kiana IDE、Cloud 和 SDK 维护者负责各自的交付物 |
+| 最后核对 | 2026-12-23，核对模型目录、IDE 和 Cloud 工作流 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
@@ -77,7 +77,7 @@ tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 
 ## 版本一致性
 
-以根 `Cargo.toml` 的 `workspace.package.version` 为程序版本。所有成员必须以相同版本出现在 `Cargo.lock`。同步修改 `desktop/package.json`、`sdks/python/pyproject.toml`、`sdks/typescript/package.json` 和 TypeScript 锁文件的两处根版本。包版本和协议协商版本分别演进。
+以根 `Cargo.toml` 的 `workspace.package.version` 为程序版本。`release.py bump` 同步工作区、独立 IDE、IDE 内置扩展与原生桥、VS Code 扩展、Python 和 TypeScript SDK 的版本，并更新相应锁文件。`cloud/Cargo.lock` 中使用的 Kiana 库版本一起更新，Cloud Worker 自身使用独立的包版本。包版本和协议协商版本分别演进。
 
 VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop/README.md`、`sdks/python/README.md` 和 `sdks/typescript/README.md` 时，把 Wiki 链接固定到将要发布的完整标签，包括预发行后缀。版本检查会在本地核对标签、目标页面和小节标题，并确认上述三个包内的 `LICENSE` 与根目录一致。
 
@@ -96,11 +96,68 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 在 Linux x86_64 上按发布工作流的参数重新打包，原 v0.1.0 归档为 332,930,060 字节。分包改动的本地验证中，默认归档为 69,106,846 字节，兼容归档为 145,855,672 字节。主程序已剥离符号，解压后为 177,085,000 字节。主要节省来自移出可选客户端，且 RPC、Host 与 CLI 共享同一份依赖和程序文件。安装时创建的入口指向同一份文件。后续版本以实际归档和上表的检查上限为准。
 
-## 当前发布流程
+## Kiana IDE 的构建与发布
+
+独立 IDE 的 [ide.yml](../../.github/workflows/ide.yml) 运行在 Linux x86_64、Apple Silicon、Intel Mac 和 Windows x86_64，产物为 `.deb`、两种架构的 `.dmg` 和 `.exe`，每份配套 `.sha256`。先构建 CLI、`kiana-env` 和 Node-API 桥接，再通过 `ide/` 的锁定输入组装 Code - OSS 安装包，运行包格式检查和已安装窗口的多项目 Host 回归。Linux 还核对 Debian 依赖和跨终端审批。分支构建产物在 `kiana-ide-package-<平台>` 中。
+
+构建新候选时，[release.yml](../../.github/workflows/release.yml) 用 `workflow_call` 把候选提交的 SHA 传给 `ide.yml`。候选核验任务收集四份安装包和摘要文件，检查格式和逐包 SHA-256，并写入综合发布清单。复用同一提交的有效候选时，也复用其中的 IDE 文件。正式发布随 CLI 和 VSIX 一起生成构建证明。[已有的 v0.1.0](#首版发布记录) 仍只有当时的附件。各平台依赖和签名现状见[维护说明](../../ide/README.md)，下载与安装见[用户指南](user/kiana-ide.md)。
+
+## 公共模型目录的更新与发布
+
+1. [catalog-update.yml](../../.github/workflows/catalog-update.yml) 在默认分支上每周运行或由维护者手动启动，从 `dev` 检出目录，收集公开资料并更新对照夹具。有变化且没有待审的每周目录 PR 时，先跑目录契约测试，再向 `dev` 提交 PR。审阅渠道、参考费用、模型上限和来源记录。
+2. [catalog-publish.yml](../../.github/workflows/catalog-publish.yml) 只在默认分支发布。`crates/kiana-ai/data/` 或 `crates/kiana-ai/catalog-sources.json` 变更可触发它，也可手动启动。自动发布程序推进 `master` 且目录变更时会显式触发这个工作流。工作流先检查目录、对照结果和 Rust 读取，再由 `model-catalog` 环境签名并上传到 R2。发布配置全部缺失时，仍执行目录验证，上传步骤记录未发布。配置只有一部分时，发布任务报错。[R2 与签名配置](../../cloud/README.md#发布模型目录)
+3. `release.yml` 核对随包目录。设置 `KIANA_CATALOG_PUBLIC_KEY` 后，它还从 `KIANA_DEFAULT_CLOUD_ORIGIN` 的公开入口验证目录签名，并比较目录版本、大小和 SHA-256。公开目录与随包目录不一致时，候选核验会停止。未配置公钥时随包使用仓库内审阅通过的目录。客户端更新行为见[签名公共模型目录](05-agent-model-and-tools.md)。
+
+模型目录的上传由上述环境单独执行。目录资料更新也独立于账号服务中的托管模型、实际配额与上游配置。
+
+## Cloud 的检查、预览与部署
+
+[cloud.yml](../../.github/workflows/cloud.yml) 对 `dev`、`release/**` 的推送和 PR 运行。完整检查构建账号 Worker 和 CLI，在本机运行账号与设备、托管接口、已编译公钥的目录读取及控制台浏览器测试。PR 使用[文档改动范围判断](10-engineering-operations.md#只改文档时跑什么)。
+
+[cloud-preview.yml](../../.github/workflows/cloud-preview.yml) 在独立 Pages 项目配置好后，从可信 PR 基线运行部署脚本，只为同仓库的非 Dependabot PR 提取 `cloud/web/` 的静态文件并加上模拟服务。创建或更新 PR 时部署 `pr-N`，关闭后清理。预览使用合成账号和固定响应，验证真实 Worker 和绑定时使用前述本地测试。配置和回滚见 [Cloud 运维](maintainer/cloud-operations.md)。
+
+生产账号服务通过 `cloud/` 的 `npm run deploy:setup` 或运维部署步骤更新。先核对目标账号、D1 迁移和绑定，部署后运行 `npm run doctor`。Worker 部署独立于 CLI 与 IDE 安装包发布。见[部署指南](../../cloud/README.md#从零部署)。
+
+## 自动发布功能版
+
+大功能使用 minor 版本，例如 v0.2.0。只修问题的使用 patch 版本，例如 v0.2.1。当前 `auto_release.py` 的 `PUBLISH` 为 `False`，自动流程会构建并验证候选包。推进 `master`、打标签和公开附件需要启用自动公开。
+
+在交付该功能的最后一个 PR 中提升版本号，触发候选流程。
+
+```bash
+python3 scripts/release.py bump minor   # 只修问题用 patch
+```
+
+它会一起改好所有包的版本、三份锁文件、随包说明里的链接，并把 `CHANGELOG.md` 的 `[Unreleased]` 变成这个版本的说明。没写说明时会停下，什么都不改。普通小改动不改版本号，也就不会发布。
+
+合进 `dev` 以后，[release-auto.yml](../../.github/workflows/release-auto.yml) 和 [`auto_release.py`](../../scripts/auto_release.py) 接着做：
+
+| 步骤 | 做什么 | 停在这里会怎样 |
+| --- | --- | --- |
+| 1. 等变绿 | `gate-check`、`cloud` 和 `Kiana IDE` 在同一个提交上都通过，而且[跑过完整测试](10-engineering-operations.md#只改文档时跑什么) | 不开始。修好后的新提交会接上 |
+| 2. 构建 | 建 `release/v版本号` 分支，构建全部平台，真实安装一遍 | 不公开。同一个提交不会反复重试 |
+| 3. 更新 `master`（启用自动公开后） | 再核对一次检查结果，只前进，不强推。目录数据有变化时另行触发模型目录工作流 | 不打标签 |
+| 4. 发布（启用自动公开后） | 打标签，复用刚验证过的文件，生成构建证明后公开 | 保留草稿，可以重跑失败的任务 |
+
+任何一步失败，会开一条带 `release-failed` 标签的 issue，写明停在哪里，发布成功后自动关闭。
+
+- **没排到机器**：GitHub 的 macOS 机器常常不够，任务一步没跑就被取消。这种会自动重跑，最多跑 4 次，PR 和 `dev` 上也一样。真正失败的任务不会自动重跑。
+- **排队**：一次只发一个，旧版本先发。上次最慢的 Intel Mac 用了 3 小时 47 分。
+- **大版本不会自动发**：第一位数字变了就停下，等用户确认后走下面的步骤。
+- **先看会发什么**：`python3 scripts/auto_release.py next --plan`，只查看，不改任何东西。
+- **自动公开开关**：修改 `auto_release.py` 的 `PUBLISH` 并合进 `dev`。只有 `True` 才执行候选验证后的公开步骤。
+- **工作流文件以 `master` 为准**：GitHub 只用 `master` 上的 `release-auto.yml`，改了它要等下次发布才生效。脚本用 `dev` 上的。
+- **分支保护**：给 `master` 只开“禁止删除”和“禁止强推”。如果还要求必须经过 PR，自动更新会被拦下。
+
+## 发布大版本
+
+用户决定发大版本后才开始。先从 `master` 拉出 `release/v1.0.0`，只修问题，用 `python3 scripts/release.py bump major` 改版本号。要先给人试用时，在更新日志里加一节 `[1.0.0-rc.1]`，对验证通过的提交打 `v1.0.0-rc.1` 标签。试用版不会成为默认下载。
+
+正式发布前，先把发布分支合回 `dev`，再把 `master` 前进到这个提交，见[分支](10-engineering-operations.md#分支)。自动发布停用或出问题时，功能版也可以按这些步骤手动发。
 
 维护者在仓库根目录操作。下面使用 `v0.1.0` 演示命名，发布新版本时改用尚未占用的版本号。不要移动或重建已公开的标签。
 
-1. **检查提交。** 先合入要发行的功能，更新各包的版本、变更记录、当前安装示例和本页平台表。用 Python 3.11 以上版本检查。修正锁文件差异并提交，确保没有未跟踪的构建输入或未提交的修复。
+1. **检查提交。** 先合入要发行的功能，用 `release.py bump` 更新版本和变更记录，再更新当前安装示例和本页平台表。用 Python 3.11 以上版本检查。修正锁文件差异并提交，确保没有未跟踪的构建输入或未提交的修复。
 
    ```bash
    tag=v0.1.0
@@ -135,7 +192,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
    上述两个运行编号取自上一步的列表。失败时用 `gh run view "$ci_run" --log-failed` 查询问题，候选构建失败时换成对应编号。`dist` 应为新目录，避免混入旧包。若两项都成功，再标记刚才核对过的提交。
 
-4. **推送标签。** 把标签精确地指向已验证的 SHA。标签任务重新核对远端引用、仓库、工作流、G0 运行编号、提交与文件树。只复用同仓库、同 SHA、同名候选分支成功 push 产生的有效候选。缺少候选时重新构建，缺少通过的 G0 时停止。
+4. **推送标签。** 确认提交已经合回 `dev`，`master` 也前进到了这里，再把标签精确地指向已验证的 SHA。标签任务重新核对远端引用、仓库、工作流、G0 运行编号、提交与文件树。只复用同仓库、同 SHA、同名候选分支成功 push 产生的有效候选。自动发布时，候选来自 `release-auto` 启动的运行。缺少候选时重新构建，缺少通过的 G0 时停止。
 
    ```bash
    git tag -a "$tag" "$sha" -m "Kiana $tag"
@@ -164,7 +221,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 | 现象 | 如何处理 |
 | --- | --- |
-| 找不到 G0 或记录已过期 | 核对 SHA、push 事件和 `verify-evidence`。在同一提交重跑 CI，确认整条 gate-check 成功后再重跑标签任务 |
+| 找不到 G0 或记录已过期 | 核对 SHA、push 事件和 `verify-evidence`。在同一提交重跑 CI，确认整条 gate-check 成功后再重跑标签任务。只改了文档的提交[不跑测试](10-engineering-operations.md#只改文档时跑什么)，没有这份记录，改用它前面最近一个跑过完整测试的提交 |
 | 编译前获取 `rusty_v8` 失败 | 兼容客户端解析 Cargo 依赖时需要这份源码。遇到连接被拒绝时，下载器会间隔 5 秒重试，最多 3 次。网络恢复后可重跑失败的构建。若报 `source checksum mismatch`，核查上游固定提交的 `Cargo.lock` 和 `MODULE.bazel`，保留原校验值 |
 | 兼容客户端报 `Pinned Codex file differs` | 先比对 `third_party/codex/REVISION`、两边的 Git 对象和工作区字节。Windows 检出时保留该目录的 `-text` 规则。即使 `core.autocrlf=false`，其他 `text=auto` 文件仍受 `core.eol` 影响。不要绕过字节校验 |
 | 版本或清单不匹配 | 检查锁文件、更新日志标题、扩展版本和签名策略。不要在下载目录手改清单 |
@@ -190,7 +247,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 | 本机工作台网页 | `kiana-server`、`kiana-coding-agent` | 页面和 Host 随同一可执行文件更新。独立回环监听，临时链接，项目接单、个人设置分别在启动时授权。没有并入通用 daemon 或远程协议 |
 | SDK 公共 API | `crates/kiana-sdk/`、`sdks/python/`、`sdks/typescript/` | 三语言语义与错误类型保持可比，分别更新版本与发布说明 |
 | Codex TUI 上游 | `scripts/build_codex_ui.py` 与固定 `third_party/codex/REVISION` | 更新 pin 后重新核对构建补丁、协议边界、许可证和各平台产物 |
-| Kiana IDE | `ide/`、`kiana-desktop-core` | [独立 Linux CI](../../.github/workflows/ide.yml) 生成 Debian 包和摘要，详情见[安装说明](user/kiana-ide.md)。未包含在 v0.1.0 附件中 |
+| Kiana IDE | `ide/`、`kiana-desktop-core` | [四平台 IDE 工作流](#kiana-ide-的构建与发布) 生成安装包与校验文件。核对原生模块、平台依赖和已安装窗口，见[安装说明](user/kiana-ide.md) |
 | VS Code 扩展 | `desktop/` | 校验命令入口、受信工作区要求、配置项和 VSIX 内容 |
 
 Manifest 的当前兼容声明包括 IDE daemon API `v1`、headless `1.x` 和协议 schema `3`。代码支持的实际协议范围应以 schema、manifest 和版本协商逻辑为准；不要仅修改发布 manifest 来宣称兼容。

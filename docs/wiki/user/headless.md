@@ -1,6 +1,6 @@
 # 无头模式与三语言 SDK
 
-脚本、CI 和编辑器插件可以用文本、JSONL 或 RPC 非交互地运行 Kiana。完整参数见 [CLI 参考](cli.md)。
+脚本和 CI 可用文本、JSONL 或 RPC 非交互地运行 Kiana。支持 Agent Client Protocol 的编辑器也可通过 ACP 连接。完整参数见 [CLI 参考](cli.md)。
 
 ## 快速开始
 
@@ -37,6 +37,7 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 | `json` | 每条已处理的提示一行 `result`，省略会话头和事件。可本地执行的面板命令（如 `/permissions`）把文本放进成功结果 |
 | `stream-json` | 可用的会话头、会话事件、控制消息，以及每条已处理提示对应的一行 `result` |
 | `--mode rpc` | 独立的 RPC 命令响应和会话事件 |
+| `--mode acp` / `--acp` | ACP 客户端与 Kiana 交换的逐行 JSON-RPC 消息 |
 
 - `--output-format`、`--input-format`、`--json-schema`、`--permission-prompt-tool` 和
   `-o/--output-last-message` 都隐含非交互，并与 `--mode rpc` 互斥。
@@ -45,9 +46,15 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 - 两种 JSON 输出都以 LF 分隔紧凑的 JSON 对象，每条记录结尾恰好一个 LF。日志和诊断写入 stderr。
 - `--serve` 使用独立的入口。见 [Daemon 事件服务](daemon.md)。
 
+## Agent Client Protocol（ACP）
+
+把 `kiana --mode acp` 或 `kiana --acp` 配为编辑器 ACP 客户端启动的进程。ACP 通过 stdin/stdout 交换逐行 JSON-RPC，普通诊断写到 stderr。客户端先发送 `initialize`，再通过 `session/new` 为已有的绝对路径工作目录打开内存会话。提示和工具授权由 ACP 客户端传入。
+
+ACP 启动命令中省略位置提示词和 `@文件`，并省略 `--input-format`、`--output-format`、`--output-last-message`、`--json-schema`、`--permission-prompt-tool` 和 `--serve`。宿主二进制也可通过 `kiana host --protocol acp` 启动。参见 [CLI 参考](cli.md)和[会话适配器](../../../crates/kiana-server/src/acp/mod.rs)。
+
 ## Continuity 与交互命令
 
-无头模式、三语言 SDK 和 `kiana exec` 默认关闭 continuity。可在配置中显式启用所需分项。
+除 `--serve` 的本地主机默认值外，无头模式和三语言 SDK 默认关闭 continuity。可在配置中显式启用所需分项。
 `--continue` 选择上一次会话。在 `-p` 或 JSON 输出模式，Kiana 只执行本次显式提供的输入；历史中断会写一条提示到 stderr。要核对之前运行的动作，在原项目进入 [Agent 终端的恢复界面](interactive-mode.md#恢复中断的任务)。
 
 `/restore` 是启用 checkpoints 后可用的文本模式恢复入口。
@@ -619,15 +626,15 @@ RPC 供编辑器插件和长生命周期脚本使用。进程保持运行，stdi
 
 | 项 | `kiana --mode rpc` | `kiana-rpc` |
 | --- | --- | --- |
-| 入口 | 主二进制 | 独立二进制 `kiana-rpc`（随 CLI 发布包分发） |
+| 入口 | 主二进制 | 可执行入口 `kiana-rpc` 或子命令 `kiana rpc` |
 | 参数处理 | 按你给的参数 | 在用户参数前自动追加 `--mode rpc` |
 | 进程标题 | `kiana` | `kiana-rpc`（Linux 写在 `/proc/self/comm`） |
 | `--help` / `--version` | 正常 | 与 `kiana` 相同 |
-| `--mode` 覆盖 | 按最后一次 `--mode` | 用户再传 `--mode text` / `json` 会覆盖强制的 `rpc`；需要 RPC 的调用方不要传 `--mode` |
+| `--mode` 覆盖 | 按最后一次 `--mode` | 用户另传 `--mode text`、`--mode json` 或 `--mode acp` 会覆盖先插入的 `rpc` |
 | stdout | 协议字节 | 协议字节 |
 | stderr | 日志、诊断、扩展错误 | 日志、诊断、扩展错误 |
 
-两者都把普通输出改道 stderr，真实 stdout 只留给协议记录。`kiana-rpc` 同样拒绝 `@file`。
+启动为 RPC 时，普通输出改道 stderr，stdout 只留给协议记录。三个入口均拒绝 `@file`。
 
 ### 协议帧
 
@@ -684,7 +691,7 @@ print("exit", proc.wait())
 
 关闭 stdin 会立即触发关停，并中止在途命令；要等一次 `prompt` 完成，请先读到 `agent_settled`，再关闭 stdin。
 
-### 命令表（33 个 `type`）
+### 命令表（36 个会话 `type`）
 
 | 分组 | 命令 | 主要字段 |
 | --- | --- | --- |
@@ -706,6 +713,9 @@ print("exit", proc.wait())
 | 会话 | `fork` | `entryId` |
 | 会话 | `clone` | — |
 | 会话 | `set_session_name` | `name` |
+| 检查点 | `list_checkpoints` | `sessionId?`、`expectedLeafId?`。列出当前分支的回退点 |
+| 检查点 | `preview_checkpoint` | `entryId`、`checkpoint?`、`sessionId?`、`expectedLeafId?`。预览代码回退 |
+| 检查点 | `restore_checkpoint` | `entryId`、`mode`（`code`、`conversation` 或 `both`）、`checkpoint?`、`sessionId?`、`expectedLeafId?` |
 | 模型 | `set_model` | `provider`、`modelId` |
 | 模型 | `cycle_model` | — |
 | 模型 | `get_available_models` | — |
@@ -722,7 +732,9 @@ print("exit", proc.wait())
 | 执行与导出 | `abort_retry` | — |
 | 执行与导出 | `export_html` | `outputPath?` |
 
-所有命令都可以带 `id`。每条命令的 `id` 是响应回带的唯一依据；并发发送多条命令时按 `id` 匹配。
+所有命令都可以带 `id`。并发发送多条命令时按响应中的 `id` 匹配。代码回退应把列表响应中的会话、分支和快照值带回，详见[检查点使用顺序](sessions.md#json-lines-rpc)。
+
+原生 Work 宿主专用的派工审批命令单独处理。
 
 ### 事件与扩展 UI
 
@@ -750,7 +762,7 @@ print("exit", proc.wait())
 - **文本模式只输出最后一条 assistant 消息**。中间的工具调用、思考块、前几轮消息都不会出现在 stdout。
 - **RPC 模式不接受 `@file`**，且 stdin 是命令通道，管道内容不会作为提示词。
 - **信号退出码只覆盖 Unix 的 `SIGTERM` / `SIGHUP`**；当前验证平台是 Linux x86_64。
-- `--mode` 非法时输出 `Error: Invalid mode "<value>". Valid values: text, json, rpc`；缺值时输出 `Error: --mode requires text, json, or rpc`，两者都退出 `1`。
+- `--mode` 非法时输出 `Error: Invalid mode "<value>". Valid values: text, json, rpc, acp`。缺值时输出 `Error: --mode requires text, json, rpc, or acp`。两者都退出 `1`。
 
 ### 项目信任
 

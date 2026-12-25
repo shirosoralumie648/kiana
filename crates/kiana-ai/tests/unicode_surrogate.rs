@@ -8,7 +8,7 @@
 //! 本文件移植另外两个用例（emoji 与真实 LinkedIn 评论数据），第三个用例在
 //! `remainingGaps` 中记录。`retry: 3` 由调用方重试。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{complete, get_model};
 use kiana_ai::types::*;

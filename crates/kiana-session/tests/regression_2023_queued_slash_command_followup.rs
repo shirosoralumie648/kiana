@@ -1,6 +1,6 @@
 //! `test/suite/regressions/2023-queued-slash-command-followup.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

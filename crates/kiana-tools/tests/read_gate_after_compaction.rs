@@ -5,7 +5,7 @@
 //! - 未恢复路径的 write/edit 被 read-before-write 门禁拒绝；
 //! - 文件被外部修改时恢复返回 `Changed`，不会伪装成“读过新版本”。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};

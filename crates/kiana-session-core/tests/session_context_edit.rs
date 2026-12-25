@@ -3,7 +3,7 @@
 //! 原移植交付将依赖 `prepareCompaction` 和 `estimateProjectedContextTokens` 的其余 9 例
 //! 单独记录。本文件包含直接通过会话管理器执行的 9 例。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

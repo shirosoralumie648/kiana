@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Rust/JavaScript/Python 检查、集成场景、真实渠道证据和发布验收界限 |
 | 负责维护者 | 变更所属 crate 维护者；门禁由 `scripts/` 与 `.github/workflows/` 维护者负责 |
-| 最后核对 | 2026-12-21，补充 Wiki 计划条目核对与终端入口验证 |
+| 最后核对 | 2026-12-23，核对终端回归入口和当前账号服务 |
 | 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
 
 查看 [v0.1.0 发布核验](13-release-and-compatibility.md#首版发布记录)可找到标签与测试结果。要复查新构建的通过数和重试数，见[门禁记录](#gate-记录当前快照)。
@@ -20,6 +20,17 @@ python3 -B scripts/check_wiki_status.py --output target/gate-check/wiki-plans.md
 ```
 
 第一份清单保留状态词命中的段落及行号，包括示例和普通叙述，供维护者结合源码逐条核对。第二份只检查标明状态的计划项。`gate-contract` 会在步骤摘要和 `gate-check-log` 附件中提供计划报告。见[本次核对记录](../reviews/wiki-status-2026-12-21.md)和[本机终端切换检查](../../scripts/smoke_gnome_terminal.py)。
+
+## 开发规则和设置清单
+
+`gate-contract` 运行下面两项，都不需要编译。
+
+```bash
+python3 -B scripts/check_dev_rules.py
+python3 -B scripts/check_settings_lists.py
+```
+
+`check_dev_rules.py` 核对 `AGENTS.md` 的长度、教训的证据和例子、[规则表](maintainer/rules.md)里的每个检查是否存在并且会跑。只有最近提交的浅克隆不核对提交号，会明确说出来。`check_settings_lists.py` 核对 `KIANA_` 变量登记、`kiana doctor --env` 快照和两份配置格式文件，权威测试仍是 `kiana-config::env_registry`、`config_env_e2e` 和 `config_settings_cli`。
 
 ## 检查未使用的依赖和公开函数
 
@@ -38,17 +49,18 @@ cargo machete --skip-target-dir --json crates > target/gate-check/unused-depende
 
 ## 原生团队工作台
 
-[使用示例](user/work-teams.md)与[架构和验收边界](16-work-teams.md)使用同一组入口。用当前源码构建，保证浏览器测试读取二进制内嵌的页面。`KIANA_PLAYWRIGHT` 指向本机安装的 Playwright 模块入口，`KIANA_CHROME` 可以指定 Chromium 兼容程序。缺少 Playwright 时浏览器用例会显示跳过，不能计为通过。旧版个人工作台的本机频道测试还会从相邻目录 `../kiana-cloud` 读取服务代码，可用 `KIANA_CLOUD_DIR` 更改。运行隔离试验需要 Linux、bubblewrap 和系统 pytest。
+[使用示例](user/work-teams.md)与[架构和验收边界](16-work-teams.md)使用同一组入口。用当前源码构建，保证浏览器测试读取二进制内嵌的页面。`KIANA_PLAYWRIGHT` 指向本机安装的 Playwright 模块入口，`KIANA_CHROME` 可以指定 Chromium 兼容程序。缺少 Playwright 时浏览器用例会显示跳过，不能计为通过。运行隔离试验需要 Linux、bubblewrap 和系统 pytest。
 
 ```bash
 cargo check --locked --workspace --all-targets
-cargo test --locked -p kiana-resources --lib --test system_prompt_modes
+cargo test --locked -p kiana-resources --lib
+cargo test --locked -p kiana-resources --tests -- system_prompt_modes::
 cargo test --locked -p kiana-session --lib
-cargo test --locked -p kiana-session --test task_tool --test acceptance
-cargo test --locked -p kiana-session --test subagent_read_scope --test subagent_nested_authz --test subagent_work_graph --test work_context_projection --test pm_v2_m0_hardening
+cargo test --locked -p kiana-session --tests -- task_tool:: acceptance::
+cargo test --locked -p kiana-session --tests -- subagent_read_scope:: subagent_nested_authz:: subagent_work_graph:: work_context_projection:: pm_v2_m0_hardening::
 cargo test --locked -p kiana-server --lib
 cargo test --locked -p kiana-coding-agent --lib
-cargo test --locked -p kiana-coding-agent --test personal_home --test work_product_cli --test cli_smoke --test work_matrix_scripts --test u3_terminal
+cargo test --locked -p kiana-coding-agent --tests -- personal_home:: work_product_cli:: cli_smoke:: work_matrix_scripts:: u3_terminal::
 build_dir=$(cargo metadata --locked --no-deps --format-version 1 |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 export KIANA_TEST_BIN="$build_dir/debug/kiana"
@@ -85,8 +97,8 @@ bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
 [运行时测试](../../crates/kiana-config/tests/gateway_model_catalog.rs)另行验证分页、缓存条件请求、认证失败和凭据切换期间迟到的响应。[Host 测试](../../crates/kiana-host/tests/http_models.rs)通过回环服务核对配置和预检。可独立运行以下两组。
 
 ```bash
-cargo test --locked -p kiana-config --test gateway_model_catalog --test model_resolver
-cargo test --locked -p kiana-host --test http_models
+cargo test --locked -p kiana-config --tests -- gateway_model_catalog:: model_resolver::
+cargo test --locked -p kiana-host --tests -- http_models::
 ```
 
 ### PMP 组队与工作包验收
@@ -212,8 +224,8 @@ Linux x86_64，Rust 1.99.1、Node.js 26.12.1、Python 3.10.12。在 `integration
 | [同话题续聊](../../scripts/test_personal_desk_agenda.mjs) | 在终端聊出行、切换相册项目、另聊出行预算，再到网页接着聊出行。核对实际请求中的选中问答、四组上限、只读权限、无权限的网页请求和重新启动时的显示历史。更正后、删除后、重录同样文字后，均未取回旧问答 |
 | [个人安排](../../scripts/test_personal_desk_agenda.mjs) | 没有项目也能操作个人待办。小屏增删改、版本冲突和草稿确认。只在指定日期的安排回合提供相关内容，模型即使自行要求派工也无法生成任务或草稿，切回项目时恢复工具 |
 | [浏览器](../../scripts/test_personal_desk_web.mjs) | 真实二进制和无头 Chrome，回环鉴权、两个窗口、断开与重连、取消、私人话题、个人设置授权、含私人事实的委托草稿、项目进展、答复现场问题、单次批次确认、拒绝过期预览 |
-| [账号交接](../../scripts/test_personal_desk_cloud.mjs) | 临时账号与 SQLite，独立发送端和两个接收端，使用配套服务和 PWA 的 API 客户端。检测两个 Worker 的模型请求实际重叠，以及目标设备匹配、重复导入、跨账号隔离、偏好应用、服务重启后查询。另在小屏网页起草定向委托，桌面端核对后入队、接单、验收并分享状态。覆盖频道重放和接收前章程变更。所有档案运行在同一台机器 |
-| [同名项目](../../scripts/test_personal_desk_cloud.mjs) | 按设备与项目筛选“设备进展”，无匹配时不借用本机同名项目。对照实际模型请求，检查没有个人事实、委托原文、旧问答和派工工具。带有 `docs/wiki` 等路径的本地委托仍按本地项目处理 |
+| [旧版时间线频道的账号交接](../../scripts/test_personal_desk_cloud.mjs) | 临时账号与 SQLite，独立发送端和两个接收端，使用配套服务和 PWA 的 API 客户端。检测两个 Worker 的模型请求实际重叠，以及目标设备匹配、重复导入、跨账号隔离、偏好应用、服务重启后查询。另在小屏网页起草定向委托，桌面端核对后入队、接单、验收并分享状态。覆盖频道重放和接收前章程变更。所有档案运行在同一台机器 |
+| [旧版时间线频道的同名项目](../../scripts/test_personal_desk_cloud.mjs) | 按设备与项目筛选“设备进展”，无匹配时不借用本机同名项目。对照实际模型请求，检查没有个人事实、委托原文、旧问答和派工工具。带有 `docs/wiki` 等路径的本地委托仍按本地项目处理 |
 
 ### 可重复的功能回归
 
@@ -271,7 +283,6 @@ node --test scripts/test_personal_desk_agenda.mjs
 node --test scripts/test_personal_desk_report.mjs
 node --test scripts/test_personal_desk_reply.mjs
 node --test scripts/test_personal_desk_web.mjs
-node --test scripts/test_personal_desk_cloud.mjs
 node --test desktop/test/extension.test.js
 python3 scripts/test_agent_research.py
 python3 scripts/test_agent_publications.py
@@ -285,7 +296,6 @@ python3 scripts/check_architecture.py
 - [切换对照脚本](../../scripts/test_personal_desk_context.mjs)输出每组的字节统计。更换工具、模型描述、系统提示或序列化方式后，数值可能变化。断言针对每轮实际选择的上下文。
 - 执行与集成脚本中的两项真实测试命令用例需要 PATH 下有 `pytest-3` 或 `pytest`，缺少时单独跳过。本轮使用 `pytest-3`。[分页修复](reference/desk-model-probe.md#代码修复能通过额外检查吗)与对应的边界值单测需要 `/usr/bin/pytest-3`。重放真实 CLI 的一项 Python 用例还需要 `KIANA_TEST_BIN` 和 `bwrap`，缺少时跳过。临时项目在提交初始版本时已忽略 Python 字节码，pytest 不写缓存。运行测试本身改变工作区版本也会影响验收，详见[同时验收文件和测试](user/agent-and-work.md#同时验收文件和测试)。
 - 浏览器用例需将 `KIANA_PLAYWRIGHT` 指向 Playwright 的 `index.mjs`，将 `KIANA_CHROME` 指向本机浏览器。未提供 Playwright 会跳过界面测试。本轮使用 Playwright 1.65.2 和 Chrome 158.0.8127.107。
-- 账号交接需要相邻的 `../kiana-cloud` 源码，或通过 `KIANA_CLOUD_DIR` 指向对应目录。本轮使用的 `worker/src/self_host/server.ts` SHA-256 为 `82364bc3cdf9f4cd2825aa6fa1ad4405d2975e9008ed96bbe3cae30b4a485ce6`，`web/src/api.ts` 为 `4d6f6502ae71cb6475f6f6f20279ae4b89ba38cecf28dd65853ad125e592924b`。测试不修改配套服务源码。
 - 此处没有调用付费推理、生产账号或真实移动设备。没有验证持续多周的工程交接、跨主机租约、外部私人事务的真实副作用或发布包。论文 PDF 要在本机 `reference_paper/pdf/` 与 `reference_paper/agent-survey/acl/` 中存在才能复核哈希。离线检索页的生成步骤见[候选检索](reference/agent-survey.md)。
 
 <details>
@@ -296,25 +306,22 @@ python3 scripts/check_architecture.py
 ```bash
 cargo test --locked --offline -p kiana-telemetry --lib --tests \
   --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-config --lib --test client_identity --test defaults \
-  --test gateway_model_catalog --test model_catalog_protocol --test model_catalog_refresh \
-  --test model_config --test model_overlays --test model_resolver \
-  --test model_runtime_auth_options --test model_runtime_credential_sync --test models_store \
-  --test remote_catalog_provider \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-agent-core --lib --test agent_loop \
-  --test loop_guard_budget \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-resources --lib --test system_prompt \
-  --test system_prompt_modes --test system_prompt_updates \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-ai --test compat_env --test compat_schema \
-  --test openai_completions_empty_tools --test openai_completions_provider_stream_event \
-  --test openai_completions_tool_choice --test openai_responses_compat \
-  --test openai_responses_empty_tool_result --test openai_responses_foreign_toolcall_id \
-  --test anthropic_sse_parsing --test anthropic_strict_tool_fallback \
-  --test anthropic_temperature_compat \
-  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-config --no-fail-fast --lib
+cargo test --locked --offline -p kiana-config --no-fail-fast --tests -- client_identity:: defaults:: \
+  gateway_model_catalog:: model_catalog_protocol:: model_catalog_refresh:: model_config:: model_overlays:: \
+  model_resolver:: model_runtime_auth_options:: model_runtime_credential_sync:: models_store:: \
+  remote_catalog_provider:: --test-threads=1
+cargo test --locked --offline -p kiana-agent-core --no-fail-fast --lib
+cargo test --locked --offline -p kiana-agent-core --no-fail-fast --tests -- agent_loop:: loop_guard_budget:: \
+  --test-threads=1
+cargo test --locked --offline -p kiana-resources --no-fail-fast --lib
+cargo test --locked --offline -p kiana-resources --no-fail-fast --tests -- system_prompt:: \
+  system_prompt_modes:: system_prompt_updates:: --test-threads=1
+cargo test --locked --offline -p kiana-ai --no-fail-fast --tests -- compat_env:: compat_schema:: \
+  openai_completions_empty_tools:: openai_completions_provider_stream_event:: \
+  openai_completions_tool_choice:: openai_responses_compat:: openai_responses_empty_tool_result:: \
+  openai_responses_foreign_toolcall_id:: anthropic_sse_parsing:: anthropic_strict_tool_fallback:: \
+  anthropic_temperature_compat:: --test-threads=1
 env -u COLORTERM -u FORCE_COLOR TERM=xterm-256color NO_COLOR=1 cargo test --locked --offline -p kiana-coding-agent \
   --lib \
   --no-fail-fast -- --test-threads=1
@@ -324,42 +331,68 @@ do
     cargo test --locked --offline -p kiana-coding-agent --lib \
       --no-fail-fast -- --test-threads=1 || exit 1
 done
-cargo test --locked --offline -p kiana-tools --test read --test read_text --test read_large \
-  --test read_scopes --test tool_definitions_golden \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-tools --test read_before_write --test read_gate_after_compaction \
-  --test read_notebook --test read_pdf \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-session --lib --test work_engine --test task_tool \
-  --test work_d0_intent --test work_d0_verification --test signed_tool_receipt \
-  --test acceptance --test work_zero_run_header --test subagent_work_durable \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-session --test work_d6_recovery_engine \
-  --test verify_gate --test radiance_runtime_contract --test readonly_status \
-  --test work_headless --test telemetry_settings --test telemetry_wiring \
-  --test work_context_projection \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-session --test subagent_read_scope --test work_checkpoint_isolation \
-  --test work_command --test work_ops_and_worktree --test pm_v2_m0_hardening \
-  --test context_invariants --test agent_session_compaction --test context_report_wiring \
-  --test agent_session_boundaries_extra \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-server --lib --test print_integration_commands \
-  --test print_mode_parity --test daemon_local_surfaces \
-  --test daemon_post_rpc \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-server --test daemon_prompt_lifecycle \
-  --test work_d4_rpc_approval --test rpc_dispatch_parity --test rpc_client_commands \
-  --test work_d1_event_golden \
-  --no-fail-fast -- --test-threads=1
-cargo test --locked --offline -p kiana-coding-agent --lib --test args --test doctor \
-  --test doctor_json --test personal_home --test ops_status --test work_product_cli \
-  --test work_matrix_scripts --test install_telemetry \
-  --test regressions_gate_fixes --test ephemeral_zero_trace \
-  --no-fail-fast -- --test-threads=2
+cargo test --locked --offline -p kiana-tools --no-fail-fast --tests -- read:: read_text:: read_large:: \
+  read_scopes:: tool_definitions_golden:: --test-threads=1
+cargo test --locked --offline -p kiana-tools --no-fail-fast --tests -- read_before_write:: \
+  read_gate_after_compaction:: read_notebook:: read_pdf:: --test-threads=1
+cargo test --locked --offline -p kiana-session --no-fail-fast --lib
+cargo test --locked --offline -p kiana-session --no-fail-fast --tests -- work_engine:: task_tool:: \
+  work_d0_intent:: work_d0_verification:: signed_tool_receipt:: acceptance:: work_zero_run_header:: \
+  subagent_work_durable:: --test-threads=1
+cargo test --locked --offline -p kiana-session --no-fail-fast --tests -- work_d6_recovery_engine:: \
+  verify_gate:: radiance_runtime_contract:: readonly_status:: work_headless:: telemetry_settings:: \
+  telemetry_wiring:: work_context_projection:: --test-threads=1
+cargo test --locked --offline -p kiana-session --no-fail-fast --tests -- subagent_read_scope:: \
+  work_checkpoint_isolation:: work_command:: work_ops_and_worktree:: pm_v2_m0_hardening:: \
+  context_invariants:: agent_session_compaction:: context_report_wiring:: agent_session_boundaries_extra:: \
+  --test-threads=1
+cargo test --locked --offline -p kiana-server --no-fail-fast --lib
+cargo test --locked --offline -p kiana-server --no-fail-fast --tests -- print_integration_commands:: \
+  print_mode_parity:: daemon_local_surfaces:: daemon_post_rpc:: --test-threads=1
+cargo test --locked --offline -p kiana-server --no-fail-fast --tests -- daemon_prompt_lifecycle:: \
+  work_d4_rpc_approval:: rpc_dispatch_parity:: rpc_client_commands:: work_d1_event_golden:: --test-threads=1
+cargo test --locked --offline -p kiana-coding-agent --no-fail-fast --lib
+cargo test --locked --offline -p kiana-coding-agent --no-fail-fast --tests -- args:: doctor:: doctor_json:: \
+  personal_home:: ops_status:: work_product_cli:: work_matrix_scripts:: install_telemetry:: \
+  regressions_gate_fixes:: ephemeral_zero_trace:: --test-threads=2
 ```
 
 </details>
+
+## 2026-12-19 至 12-22 新增和更新的回归入口
+
+下表列出当前源码的检查入口。执行终端脚本前，按上文构建 `kiana` 并设置 `KIANA_TEST_BIN`。结果需另记所用提交、平台与通过数。
+
+| 检查入口 | 核对范围 |
+| --- | --- |
+| [`python3 scripts/test_unified_terminal.py`](../../scripts/test_unified_terminal.py) | `kiana` 与 `kiana work` 启动到对应标签、两段对话和草稿独立、传统与扩展终端切换键、断线重接和第二写入端限制 |
+| [`python3 scripts/test_local_commands_tui.py`](../../scripts/test_local_commands_tui.py) | 终端搜索命令、补全、设置落盘、主题保存或取消、`/reload` 重新加载技能与配置 |
+| [`python3 scripts/test_provider_login.py`](../../scripts/test_provider_login.py) | 不同渠道的登录选项、离线停止、SSH 粘贴隐藏、短屏授权链接与取消后的界面恢复 |
+| [`python3 scripts/test_interruption_tui.py`](../../scripts/test_interruption_tui.py) | 异常退出后先恢复为可选操作、审批状态重新核对、已完成命令不重发 |
+| [`cargo test --locked -p kiana-extensions --lib builtins::mcp::tools::`](user/mcp-write-outcomes.md#这次实际测到什么) | MCP 写入超时、结果未知、显式重试、幂等键、读回和连接恢复提示；用本地 JSON-RPC 夹具 |
+
+### 当前账号服务
+
+[仓库内的 Cloud 服务](../../cloud/README.md)使用 Rust Worker。按 Cloud 工作流安装依赖、构建 Worker 和 CLI，准备浏览器后，在 `cloud/` 执行下列检查。测试使用本机 Wrangler、D1、Durable Object 和 R2，模型与外部 OAuth 使用本地夹具。浏览器场景需要 Playwright 和受支持的浏览器。
+
+```bash
+KIANA_TEST_BIN=/path/to/kiana KIANA_PLAYWRIGHT=playwright \
+  node --test --test-concurrency=1 test/pm_cli.test.mjs test/pm_planner.test.mjs \
+  test/pm_wire.test.mjs test/pm_web.test.mjs
+```
+
+这组检查覆盖当前账号 PM 的设备选择、两个实际执行者、确认后派工、重复决定、账号隔离、离线执行者取消、手机与桌面同步。详见[双机操作与验证](17-account-pm.md#可复现检查)。
+
+### 旧版 Work 时间线频道的回放
+
+上面的历史账号交接记录使用旧 TypeScript 服务的 `/api/v1/timeline/` 和 PWA 客户端。仓库内 `cloud/` 是当前账号服务，使用 `/api/pm` 与 Mesh 中继。要重放旧实验，请选用对应的 CLI，并将 `KIANA_CLOUD_DIR` 显式指向含 `worker/src/self_host/server.ts` 和 `web/src/api.ts` 的历史检出。脚本默认检查仓库内 `cloud/`，缺少旧模块时会提示切换到当前测试或提供历史检出。
+
+```bash
+KIANA_TEST_BIN=/path/to/legacy-kiana KIANA_CLOUD_DIR=/path/to/legacy-checkout \
+  node --test scripts/test_personal_desk_cloud.mjs
+```
+
+历史执行的 `worker/src/self_host/server.ts` SHA-256 为 `82364bc3cdf9f4cd2825aa6fa1ad4405d2975e9008ed96bbe3cae30b4a485ce6`，`web/src/api.ts` 为 `4d6f6502ae71cb6475f6f6f20279ae4b89ba38cecf28dd65853ad125e592924b`。测试使用临时账号和项目，不改配套服务源码。
 
 ## 文档、注释与发行前检查
 
@@ -367,6 +400,26 @@ cargo test --locked --offline -p kiana-coding-agent --lib --test args --test doc
 - 只改注释时，先按[注释规范](maintainer/comment-standards.md)保存原文件，再用 `scripts/check_comment_only_diff.py` 比较代码。文档链接还需用 `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` 检查。
 - 升级 Wasmtime 后，核对 [Cargo.lock](../../Cargo.lock) 中的 `cranelift-codegen` 与[本机代码缓存指纹](../../crates/kiana-codemode/src/wasm/disk_cache.rs)。即使输入的 Wasm 字节未变，编译器补丁也可能改变生成的原生代码。Linux 上运行 `cargo test --locked -p kiana-codemode --lib wasm::disk_cache` 验证。
 - 变更版本、安装脚本或发布流水线后，按[候选构建、验证和发布](13-release-and-compatibility.md)的顺序操作。候选包可以先下载验收，标签只指向通过检查的提交。
+
+## 测试放在哪里，怎么只跑一个
+
+每个 crate 的 `tests/*.rs` 合成少量程序，不再一个文件编一个。入口叫 `suite.rs`，文件多的 crate 按主题分成 `suite_….rs`，里面用 `mod 文件名;` 列出测试文件。测试的全名是 `文件名::测试名`。
+
+```bash
+cargo nextest run --locked -p kiana-config model_resolver::   # 只跑一个文件，每条测试一个进程
+cargo test --locked -p kiana-config --tests -- model_resolver::   # 没装 nextest 时，多条测试共用一个进程
+python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入口
+```
+
+- 新加的文件没有挂进入口就不会跑。`check_tests_wired.py` 在推送前和 CI 里检查，`--fix` 会挑名字最接近的入口补上。
+- 公用的辅助代码在入口里声明一次，测试文件里写 `use crate::common;`。
+- 测试要重新启动自己时，用 `test_name!("测试名")` 取全名。写旧名字会匹配不到任何测试，而程序照样返回成功。
+- CI 用 `cargo nextest`，每条测试一个进程。普通 `cargo test` 里它们共用主题、模型接口登记表这些整个进程只有一份的东西，同时跑会互相影响。跑 `kiana-session`、`kiana-tui`、`kiana-extensions` 时加 `-- --test-threads=1`。
+- 会改掉整个进程的状态、又不还原的测试单独编成程序，要单独跑的也是。名单和原因在 [check_tests_wired.py](../../scripts/check_tests_wired.py) 的 `ALONE`，跑它们用 `--test 文件名`。
+
+脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
+
+很多测试遇到缺少的工具会打印 `skipping` 然后返回，结果算通过。Linux 的 `verify` 装好 `fd`、`ripgrep`、`bubblewrap`、Poppler 和 `sshd`，再用 [check_quiet_skips.py](../../scripts/check_quiet_skips.py) 从通过的测试的输出里找这类情况。没有写进 [quiet_skips.txt](../../scripts/quiet_skips.txt) 的会让任务变红。
 
 ## 按改动选择验证层
 
@@ -383,7 +436,7 @@ cargo test --locked --offline -p kiana-coding-agent --lib --test args --test doc
 | 跨平台/sandbox | 各目标 OS 的真实后端、能力限制、降级和 fail-closed |
 | 发布安装/更新 | 构建归档清单、摘要/签名、安装布局、升级/回滚和发行元数据 |
 
-Work 命令与协议方法的回归脚本读取[Work 命令映射与交互验收记录](reference/work-command-matrix.md)。该记录中的 UI 列是历史设计快照。当前界面能力以[Agent 和 Work 终端界面](09-terminal-ui.md)及 Work 产品页面为准。
+Work 命令与协议方法的回归脚本读取[Work 命令映射与交互验收记录](reference/work-command-matrix.md)。其中的历史验收表说明记录范围，当前界面能力以[Agent 和 Work 终端界面](09-terminal-ui.md)及 Work 产品页面为准。
 
 ## 基础工程检查
 
@@ -437,7 +490,8 @@ node scripts/test_wasm_agent.cjs "$out/js/wasm_roundtrip.js"
 本次 PM/Work 路由核对实际运行了以下四条命令：
 
 - cargo check --locked --offline -p kiana-session
-- cargo test --locked --offline -p kiana-session --lib --test task_tool --test radiance_runtime_contract --test work_context_projection
+- cargo test --locked --offline -p kiana-session --lib
+- cargo test --locked --offline -p kiana-session --tests -- task_tool:: radiance_runtime_contract:: work_context_projection::
 - python3 scripts/check_architecture.py
 - git diff --check
 
@@ -462,8 +516,8 @@ opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自
 
 ### Personal PM 身份和模型请求
 
-- `cargo test --locked --offline -p kiana-coding-agent --test personal_home` 用独立临时目录运行二进制，覆盖只读查询、Agent 启动、同档案不同项目、不同档案之间的隔离。
-- `cargo test --locked --offline -p kiana-session --test work_engine --test work_headless --test work_context_projection` 覆盖实际请求投影、聚焦、同名工作区和续接歧义。2026-12-14 的 `home-wire-2.log` 记录 35 项通过。
+- `cargo test --locked --offline -p kiana-coding-agent --tests -- personal_home::` 用独立临时目录运行二进制，覆盖只读查询、Agent 启动、同档案不同项目、不同档案之间的隔离。
+- `cargo test --locked --offline -p kiana-session --tests -- work_engine:: work_headless:: work_context_projection::` 覆盖实际请求投影、聚焦、同名工作区和续接歧义。2026-12-14 的 `home-wire-2.log` 记录 35 项通过。
 - `work_engine/home_context.rs` 在 Faux provider 前截取 5 个实际请求。先证明独有消息标记确实出现在 Agent 和已聚焦的请求中，再证明 Home 看不到这些标记、项目路径、项目指令和档案 ID。调整和重置偏好均在下一轮生效，摘要没有写回会话历史。这项检查不衡量真实模型的执行质量。
 
 ### 2026-12-14 跨目录派工验收
@@ -481,9 +535,9 @@ opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自
 
 ## 固定故障与前置工具
 
-`cargo test -p kiana-agent-core --test agent startup_diagnosis -- --nocapture` 让同一套脚本响应策略走实际的 Agent 循环。关闭和开启循环保护各跑一次工具链缺失，再各跑一次不同的断言失败。按同一轮本地记录，两组都能在检查环境后恢复，首次诊断前的无效调用由 5 次减至 3 次，断言组均未误报。两组各跑完一对样例分别耗时约 11 和 17 毫秒。时间只用于复查该次模拟开销。提醒只发给下一次请求，用户改变目标、执行成功或错误原因改变会重新计数。
+`cargo test -p kiana-agent-core --tests -- agent::startup_diagnosis --nocapture` 让同一套脚本响应策略走实际的 Agent 循环。关闭和开启循环保护各跑一次工具链缺失，再各跑一次不同的断言失败。按同一轮本地记录，两组都能在检查环境后恢复，首次诊断前的无效调用由 5 次减至 3 次，断言组均未误报。两组各跑完一对样例分别耗时约 11 和 17 毫秒。时间只用于复查该次模拟开销。提醒只发给下一次请求，用户改变目标、执行成功或错误原因改变会重新计数。
 
-`cargo test -p kiana-extensions --test tool_search same_query -- --nocapture` 固定只给一个候选位，分别记录正确工具入选、实际调用、任务通过、轮次、估计输入费用。缺少 `run_id` 时，原排序在测试策略下三项都失败，2 轮后退出。宿主提供可信的字段约定后，脚本先列构建，再取回日志，三项通过，用了 4 轮。给定 ID 时两组均 2 轮通过。以模拟价格每百万输入 token 1 美元计，这三种路径分别估算为 0.000025、0.000076 和 0.000031 美元。该实验检验模拟目录和真实加载路径。未提供可信约定的宿主继续沿用原排序，工具描述不能提供权限或字段证明。
+`cargo test -p kiana-extensions --tests -- tool_search::same_query --nocapture` 固定只给一个候选位，分别记录正确工具入选、实际调用、任务通过、轮次、估计输入费用。缺少 `run_id` 时，原排序在测试策略下三项都失败，2 轮后退出。宿主提供可信的字段约定后，脚本先列构建，再取回日志，三项通过，用了 4 轮。给定 ID 时两组均 2 轮通过。以模拟价格每百万输入 token 1 美元计，这三种路径分别估算为 0.000025、0.000076 和 0.000031 美元。该实验检验模拟目录和真实加载路径。未提供可信约定的宿主继续沿用原排序，工具描述不能提供权限或字段证明。
 
 ## 离线核算换模费用
 

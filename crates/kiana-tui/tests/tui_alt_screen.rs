@@ -16,8 +16,7 @@
 //! 组件必须在测试里继续可变时，用 `Rc<RefCell<…>>` + [`TuiAltScreen::add_child_shared`]
 //! 或 `StackChild::Shared`（TS 的 `const text = new Text(...); tui.addChild(text)` 语义）。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

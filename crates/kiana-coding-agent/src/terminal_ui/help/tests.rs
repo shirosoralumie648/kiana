@@ -8,25 +8,28 @@ fn compact(text: &str) -> String {
 #[test]
 fn descriptions_share_display_column_with_chinese_and_long_keys() {
     for work in [false, true] {
+        let rendered = Help::new(work);
         let key_width = ITEMS
             .iter()
             .filter(|i| if work { i.work } else { i.agent })
-            .map(|i| visible_width(i.key))
+            .map(|i| visible_width(&rendered.key_label(i)))
             .max()
             .unwrap();
         for item in ITEMS.iter().filter(|i| if work { i.work } else { i.agent }) {
-            let rows = item_lines(item, 80, key_width);
+            let key = rendered.key_label(item);
+            let description = rendered.locale.text(item.description);
+            let rows = item_lines(&key, &description, 80, key_width);
             let prefix = format!(
                 "    {}{}  ",
-                item.key,
-                " ".repeat(key_width - visible_width(item.key))
+                key,
+                " ".repeat(key_width - visible_width(&key))
             );
             assert!(rows[0].starts_with(&prefix), "{}: {}", item.key, rows[0]);
             assert_eq!(visible_width(&prefix), 4 + key_width + 2);
             assert!(rows.iter().all(|row| visible_width(row) <= 80));
             assert_eq!(
                 compact(&rows.join("")),
-                compact(&format!("{}{}", item.key, item.description))
+                compact(&format!("{key}{description}"))
             );
         }
     }
@@ -35,15 +38,18 @@ fn descriptions_share_display_column_with_chinese_and_long_keys() {
 #[test]
 fn narrow_rows_wrap_every_key_and_description_and_scroll_to_end() {
     for work in [false, true] {
+        let rendered = Help::new(work);
         for width in [2, 8, 12, 20, 40] {
             let key_width = ITEMS
                 .iter()
                 .filter(|i| if work { i.work } else { i.agent })
-                .map(|i| visible_width(i.key))
+                .map(|i| visible_width(&rendered.key_label(i)))
                 .max()
                 .unwrap();
             for item in ITEMS.iter().filter(|i| if work { i.work } else { i.agent }) {
-                let rows = item_lines(item, width, key_width);
+                let key = rendered.key_label(item);
+                let description = rendered.locale.text(item.description);
+                let rows = item_lines(&key, &description, width, key_width);
                 assert!(
                     rows.iter().all(|row| visible_width(row) <= width),
                     "{} {width}: {rows:?}",
@@ -51,7 +57,7 @@ fn narrow_rows_wrap_every_key_and_description_and_scroll_to_end() {
                 );
                 assert_eq!(
                     compact(&rows.join("")),
-                    compact(&format!("{}{}", item.key, item.description)),
+                    compact(&format!("{key}{description}")),
                     "{} at {width}",
                     item.key
                 );

@@ -3,7 +3,7 @@
 //! catalog/auth/provider-runtime 断言逐条对应；`compat.getModel/getModels`（compat 单元已合入）
 //! 的未知 provider 空结果断言也在本文件内。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

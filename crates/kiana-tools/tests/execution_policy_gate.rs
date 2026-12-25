@@ -9,7 +9,7 @@
 //!
 //! bwrap / Landlock 不可用时 shell 部分显式跳过并打印原因，不假装通过。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};

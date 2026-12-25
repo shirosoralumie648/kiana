@@ -19,7 +19,7 @@
 //! - memory：写入 → 召回 → forget，secret 不落盘（索引/主题/审计/墓碑全部扫描）；
 //! - 子代理：父权限运行期收窄后，子代理不能调用未授权工具，只读工具仍可用。
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -479,7 +479,7 @@ fn invalid_sandbox_policy_fails_closed_without_running_the_command() {
     let executable = std::env::current_exe().expect("current test executable");
     let output = std::process::Command::new(executable)
         .arg("--exact")
-        .arg("invalid_policy_sandbox_worker")
+        .arg(test_name!("invalid_policy_sandbox_worker"))
         .arg("--nocapture")
         .arg("--test-threads=1")
         .env("KIANA_E2E_SANDBOX_WORKSPACE", workspace.path())

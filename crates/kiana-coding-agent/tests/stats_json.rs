@@ -1,4 +1,4 @@
-mod ops_support;
+use crate::ops_support;
 
 use kiana_session_core::stats::{StatsFilter, report_to_json, scan_sessions_stats};
 use ops_support::{Workspace, code, json_output, session};

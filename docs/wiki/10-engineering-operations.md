@@ -4,7 +4,7 @@
 >
 > **维护责任** 平台工程负责人协调本页。配置、会话、遥测和外部接口由下表对应的代码领域负责人维护。变更相关源目录、协议或工作流时，提交该变更的领域负责人应更新事实与命令。
 >
-> **最后核验** 2026-12-19 更新 CI、安装与发布流程。该版本实际执行的检查见[首版发布记录](13-release-and-compatibility.md#首版发布记录)。配置和运维工具目录沿用 2026-12-14 的核对记录。
+> **最后核验** 2026-12-23 核对模型目录、Kiana IDE 和 Cloud 工作流。首版实际执行的检查见[首版发布记录](13-release-and-compatibility.md#首版发布记录)。
 
 ## 职责分区
 
@@ -22,11 +22,93 @@
 | `crates/kiana-server/`、`crates/kiana-protocol/`、`crates/kiana-sdk/` | 协议与集成负责人 | RPC、headless JSONL、daemon/ACP、控制面协议、schema 和 SDK 兼容性 |
 | `crates/kiana-mcp/`、`crates/kiana-lsp/`、`crates/kiana-env/`、`crates/kiana-host/` | 外部集成负责人 | MCP、LSP、远端执行 daemon、本地 HTTP/stdio/ACP 宿主及相关协议 |
 | `crates/kiana-coding-agent/src/{agent_tui,app/work_tui,terminal_ui}/`、`crates/kiana-tui/`、`crates/kiana-selectors/`、`third_party/codex/`、`desktop/` | 交互界面与桌面接入负责人 | Kiana TUI 组件、交互循环、终端输入与渲染、固定版本的兼容客户端、VS Code 启动扩展 |
+| `ide/`、`crates/kiana-desktop-core/` | Kiana IDE 维护者 | 固定编辑器源、Node-API 桥接、工作区 Host、安装包和原生窗口测试 |
+| `cloud/` | 账号服务维护者 | Rust Worker、控制台、账号与设备、迁移、预览和部署 |
 | `scripts/`、`.github/workflows/`、`sdks/` | 工程效率与发布负责人 | 架构门禁、生成检查、CI、安装、版本同步、发行包和 SDK 发行流程 |
 
 这里的角色是按代码责任划分的维护职责，不代表当前已配置的 GitHub 用户或 CODEOWNERS 名单。实际审查人以 `.github/CODEOWNERS` 和仓库权限配置为准。
 
 ## 开发工作流
+
+### 分支
+
+| 分支 | 用途 | 怎么更新 | 检查 |
+| --- | --- | --- | --- |
+| `master` | 用户现在能下载到的版本，默认分支。访客看到的首页、issue 模板和定时任务都用它 | [发布功能版](13-release-and-compatibility.md#自动发布功能版)时自动前进到 `dev` 上检查全绿的提交，不强推 | 用 `dev` 上同一个提交的结果 |
+| `release/v版本号` | 准备发布一个大版本 | 从 `master` 拉出，只修问题，见[发布大版本](13-release-and-compatibility.md#发布大版本)。功能版的同名分支由 CI 建和删 | 每次推送 |
+| `dev` | 开发主线，2026-12-22 前叫 `integration-hardening` | 小修复直接推，其他走 PR | 每次推送，[只改文档时只跑文档检查](#只改文档时跑什么) |
+| `feat/…`、`fix/…`、`docs/…` | 一个任务一个分支 | 从 `dev` 拉出，提 PR 合回 `dev`，合完删掉 | 只在 PR 里跑，新推送取消旧的 |
+
+平时不用手动更新 `master`。大版本或自动发布出问题时才这样做：
+
+```bash
+git fetch origin
+git push origin origin/dev:refs/heads/master
+```
+
+推送钩子会核对这个提交在 `dev` 上，而且 `gate-check`、`cloud` 和 `Kiana IDE` 都是绿的。有任务因为排不到机器被取消时也不算绿，先重跑那个任务。`master` 上的目录数据有变化时，会触发模型目录发布。
+
+### 规则、自查和复盘
+
+[AGENTS.md](../../AGENTS.md) 是唯一的开发规则入口，`CLAUDE.md` 只引用它。下面这些脚本只用 Python 标准库，不改源代码。
+
+| 什么时候 | 命令 | 作用 |
+| --- | --- | --- |
+| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
+| 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
+| 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
+| 推送前 | `python3 scripts/precheck.py` | 按 `scripts/precheck.json` 挑检查。改的文档、工作流或脚本有 Rust 测试读它时，也会跑那条测试。`--fast` 只跑不用编译的 |
+| 提 issue | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE) | 缺陷报告、功能建议、开发任务三种。GitHub 只用默认分支上的模板 |
+| 大功能做完 | `python3 scripts/release.py bump minor` | 改好所有版本号和更新说明，合进 `dev` 变绿后[自动发布](13-release-and-compatibility.md#自动发布功能版) |
+| 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
+| 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
+
+推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；改动需要的检查必须在同样的文件内容上跑过。读不到 CI 状态时会提醒，但不拦。
+
+`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
+
+钩子只管本机，`--no-verify` 能绕过。要在服务器端强制，需要仓库管理员在 GitHub 上给共享分支加保护规则。
+
+### 先写文档，再写代码
+
+要改行为的任务，先在 Wiki 对应的小节写清楚做完以后用户怎么用、能看到什么，再写代码。文档先定下来，几个人同时干才不会各做各的。
+
+| 什么时候 | Wiki 里怎么写 |
+| --- | --- |
+| 想好了，还没人做 | 开头加上计划中标记，写 issue 编号和日期 |
+| 有人开始做 | 换成在做标记，日期改成当天 |
+| 做完 | 在写代码的同一个提交里，按实际行为改正文，去掉标记。提交说明写 `Closes #编号` |
+| 不做了 | 删掉这一段，在 issue 里写原因 |
+
+```text
+**计划中**（#编号，最后核对 2026-12-22）做完能看到什么。
+**在做**（#编号，最后核对 2026-12-22）做完能看到什么。
+```
+
+- 没有标记就表示现在能用。已有功能要改时，原来的说明先留着，新行为另起一段加标记，做完再合成一段。
+- 纯粹修正文档错误、修缺陷让代码回到文档说的样子、不影响行为的整理，不用先写。
+- `check_wiki_status.py` 会拦下没写日期的标记，和没写 issue 编号的在做标记。在做超过 7 天没更新会提醒。
+- 提交说明写了 `Closes #编号`，Wiki 里它却还有标记时，提交和推送钩子都会拦。
+- PR 合进 `dev` 时 issue 不会马上关。GitHub 只认默认分支，要等 `master` 更新到这个提交。
+
+### 几个 Agent 一起干
+
+一个协调者拆活和收活，其他 Agent 各做一条 issue，最后合成一个 PR。
+
+1. **分批**。一批三到六条，最好是同一个主题。先列出每条会改哪些文件，改同一个文件的排成先后，或者交给同一个 Agent。
+2. **先提交文档**。协调者从最新的 `dev` 拉出批次分支，例如 `feat/work-inbox`。第一个提交只写 Wiki，把这批要改的行为都标成在做。
+3. **一条一个工作树**。从批次分支拉出：`git worktree add ../kiana-310 -b task/310 feat/work-inbox`。Agent 只改自己那条的文件，跑对应的测试，做完留一个本地提交，不推送。提交里包括改好的 Wiki 小节。
+4. **公用文件最后改**。`CHANGELOG.md`、版本号、Wiki 目录页和依赖版本由协调者统一改，其他 Agent 只在交活时说明需要改什么。
+5. **换一个 Agent 核对**。没写这段代码的 Agent 对着 issue 的验收标准看改动，并亲自做一次反证。没通过就退回去。
+6. **一条一条收**。协调者用 `git cherry-pick` 按依赖顺序拿过来，每拿一条就跑 `python3 scripts/precheck.py`。有冲突时，让写的人在最新的批次分支上重做，不要猜着合。
+7. **推一次，提一个 PR**。全部收完后从用户入口走一遍，再推送批次分支，提 PR 到 `dev`。每条 issue 保留自己的提交，合并时不要压成一个，出问题才能单独撤回。
+8. **收拾**。合并后用 `git worktree remove` 清掉工作树，删掉本地的 `task/…` 分支。
+
+能同时开多少，要看做什么：
+
+- 改文档、查代码、写方案和核对不用编译，可以多开。
+- 改 Rust 的先开三四个，机器不卡再加。每个工作树都有自己的 `target/`，编译后能占十几 GB。不要让它们共用一个 `target/`，会互相等锁。
+- 一批只推一次。每个 PR 都要跑一整轮检查，macOS 机器经常排不上，拆成很多小 PR 反而更慢。
 
 ### 工作区与工具链
 
@@ -42,20 +124,21 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
 ```
 
-改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。整工作区测试会创建大量测试可执行文件。运行前检查磁盘空间，避免多个全量 Cargo 构建共用同一 target 目录。需要把构建结果放到单独盘时可设置 `CARGO_TARGET_DIR`，例如 `CARGO_TARGET_DIR=/data/cargo-target`。
+改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。新增测试文件要挂进入口，见[测试放在哪里](12-validation.md#测试放在哪里怎么只跑一个)。避免多个全量 Cargo 构建共用同一 target 目录。需要把构建结果放到单独盘时可设置 `CARGO_TARGET_DIR`，例如 `CARGO_TARGET_DIR=/data/cargo-target`。
 
-### 分别启动 Agent 与 Work
+### 启动 Agent 与 Work
 
-交互式入口由 `--app` 选择。Agent 面向直接与编程 Agent 对话的工作区，Work 打开个人 PM 工作区。VS Code 扩展提供两个独立命令，并分别在集成终端启动 `--app agent` 与 `--app work`。`kiana work` 是查询和审计持久 Work 的 CLI 子命令，不会启动 Work 交互界面。
+普通本地交互使用同一个终端。`kiana` 或 `kiana --app agent` 先打开项目 Agent，`kiana work` 先打开私人管家。用 `Ctrl+Tab`、`F12`、`Ctrl+6` 或点击顶栏切换。项目侧 PM 会话仍用 `kiana --app work` 打开。VS Code 的启动扩展提供三个命令，分别打开 Agent、个人 Work 和项目 Work。
 
 在仓库根目录运行开发版本。
 
 ```bash
 cargo run --locked -p kiana-coding-agent --bin kiana -- --app agent
+cargo run --locked -p kiana-coding-agent --bin kiana -- work
 cargo run --locked -p kiana-coding-agent --bin kiana -- --app work
 ```
 
-构建 `kiana` 后，运行 `kiana --app agent` 进入项目对话，或用 `kiana work` 打开私人管家。两种界面都在本机进程内运行。启动分发见 `crates/kiana-coding-agent/src/app/modes/interactive.rs`，原生界面见 `agent_tui/`、`app/work_tui/` 和 `terminal_ui/`。仅在验证旧客户端兼容性时为标准会话视图设置 `KIANA_TERMINAL_CLIENT=external`。此时依次查找 `KIANA_CODEX_BIN` 指定的文件、同目录 `kiana-codex` 和 PATH 中的 `codex`。团队工作台保持原生。
+两个标签各自持有会话和权限。启动分发见 `crates/kiana-coding-agent/src/app/modes/interactive.rs`，原生界面见 `agent_tui/`、`app/work_tui/` 和 `terminal_ui/`。仅在验证旧客户端兼容性时为标准会话视图设置 `KIANA_TERMINAL_CLIENT=external`。此时依次查找 `KIANA_CODEX_BIN` 指定的文件、同目录 `kiana-codex` 和 PATH 中的 `codex`。团队工作台保持原生。
 
 ### 调试与问题定位
 
@@ -147,18 +230,21 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 | wire/protocol/SDK | `kiana-protocol` 和受影响 SDK 测试、真实二进制 E2E、schema 兼容检查 |
 | 外部进程、权限或沙箱 | 相关 crate 测试、`kiana-env` 构建和协议测试。按目标系统运行 live sandbox gate |
 | VS Code 扩展 | `npm --prefix desktop test`、VSIX 打包与检查 |
+| Kiana IDE | `npm --prefix ide test`、原生桥接、安装程序、已安装窗口与项目 Host 验证，见 [IDE 构建说明](../../ide/README.md) |
+| Cloud 账号服务 | Rust Worker 编译、`npm run console:check`、本地绑定和浏览器回归，见 [Cloud 工作流](../../.github/workflows/cloud.yml) |
+| 公共模型目录 | `python3 -B scripts/catalog_refresh/tool.py verify`、目录生成对照和离线发布契约，见 [模型目录更新与发布](13-release-and-compatibility.md#公共模型目录的更新与发布) |
 | 发布/安装/升级 | 安装器脚本测试、发行物扫描、SBOM/校验和验证、跨平台 CI |
 
 ### CI 中的门禁
 
 `.github/workflows/gate-check.yml` 是普通 push 和 pull request 的主要质量门禁。检查范围如下。
 
-- Python 工程脚本、离线评测工具和 gate record 自检。
+- Python 工程脚本、离线评测工具、评测题目自带的测试和 gate record 自检，并核对每个测试文件都有人跑。
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
-- Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。
+- Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
 
 以下命令对应仓库质量门禁中的常用检查。
 
@@ -171,13 +257,32 @@ python3 scripts/check_i18n_catalog.py
 python3 scripts/check_work_command_map.py
 python3 scripts/check_work_structured_errors.py
 python3 scripts/check_work_entry_matrix.py --plan wp15 --governance
+python3 scripts/check_tests_wired.py
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 python3 -m unittest discover -s evals/tools -p 'test_*.py'
 ```
 
+#### 只改文档时跑什么
+
+三个工作流开头都有一个很快的 `changes` 任务，用 [`ci_scope.py`](../../scripts/ci_scope.py) 看改了哪些文件，再决定要不要编译、打安装包和跑多平台测试。它的结论写在运行页面的摘要里。
+
+| 改动 | 跑什么 |
+| --- | --- |
+| 只有 Wiki、`AGENTS.md`、issue 和 PR 模板、钩子，或开发流程用的脚本 | 只跑 `gate-contract`：文档链接、Wiki 状态、开发规则、脚本测试等。其他任务显示为跳过，整次运行仍然是绿的 |
+| 文档会被程序或测试读到，例如 `docs/wiki/user/cli.md` | 全部 |
+| 还有别的文件 | 全部 |
+| `release/**` 分支、发布时调用的 IDE 构建 | 全部 |
+
+- **和谁比**：PR 和它要合进的分支比。推送到 `dev` 时，和同一个工作流最近一次通过的提交比，不和上一个提交比。这样，还没通过的代码后面跟一个文档提交，照样全部跑，不会算绿。
+- **哪些文档会被读到**：脚本每次现查，不用手工登记。代码里写了这个文档的路径就算，只在注释里提到不算。
+- **拿不准就全部跑**：读不到 GitHub 的记录、判断出错时都是这样。
+- **发布**：正式发布要用完整测试留下的 G0 记录。跳过测试的提交没有这份记录，所以自动发布会选它前面最近一个跑过完整测试的提交。
+
+不受影响的文件列在脚本的 `LIGHT` 里。往里加之前，先确认它的检查都在 `gate-contract` 里。
+
 三方评测工具生成的汇总 Markdown 默认写入被 Git 忽略的 `target/kiana-eval-reports/`；支持 `--markdown` 的命令可以指定其他路径。运行清单、回执和 JSON 评测数据仍按对应命令的 `--data-root` 或输出参数保存。注释审计生成的 CSV、报告和分组工作单写入 `target/kiana-comment-audit/`。这些都是可重建的本地工作产物，不属于维护型 Wiki。
 
-`gate-check.yml` 将 CI 运行日志和测试报告写入 `artifacts/gates/kiana-v1/evidence/CI/`，与 G0 记录一起上传为 `verify-evidence`。发布任务按候选提交查找同仓库的成功 push 运行，并从工作区主测试组的报告中[复核计数和耗时](12-validation.md#后续构建如何计数)。首版证据的读取方法见[复核首版 G0](13-release-and-compatibility.md#复核首版-g0)。
+`gate-check.yml` 将 CI 运行日志和测试报告写入 `artifacts/gates/kiana-v1/evidence/CI/`，与 G0 记录一起上传为 `verify-evidence`。发布任务按候选提交查找同仓库里带有这份记录的成功 push 运行，并从工作区主测试组的报告中[复核计数和耗时](12-validation.md#后续构建如何计数)。首版证据的读取方法见[复核首版 G0](13-release-and-compatibility.md#复核首版-g0)。
 
 ## 构建、发行和发布
 
@@ -196,9 +301,21 @@ VS Code 扩展没有独立构建脚本。打包 VSIX 时，CI 使用 `@vscode/vs
 
 原生交互终端只需 Kiana CLI。现有发布流程还附带 `kiana-codex` 兼容客户端，构建入口是 `scripts/build_codex_ui.py`。必须提供与 `third_party/codex/REVISION` 匹配的干净上游 checkout。脚本核对 TUI crate 文件和许可证，并只在临时 staged copy 中处理构建输入。不能直接编辑 reference checkout 来绕过 pin 验证。
 
+### IDE 与 Cloud 本地构建
+
+独立 Kiana IDE 的 CLI、环境守护进程和 Node-API 桥接须分别构建。`ide/` 的打包脚本使用固定的编辑器源码与运行时。平台依赖、安装程序和窗口检查见 [IDE 维护说明](../../ide/README.md)。
+
+账号服务在 `cloud/` 使用独立的 Rust 工作区和 Node 工程。准备 Rust 的 `wasm32-unknown-unknown` 目标、Node 和 CI 固定的 `worker-build` 后，从该目录运行 `npm ci`、`npm run build`、`npm run console:check`。要测试双机 Work，在仓库根目录先构建 `kiana`。本地测试的 Worker、浏览器和 CLI 参数见[当前账号服务验证](12-validation.md#当前账号服务)。
+
 ### 发行流程
 
-推送 `release/v*` 分支会构建候选包，推送同一提交的版本标签才会尝试发布。标签任务需要同一 SHA 的完整 CI 验证记录，逐项校验文件，生成 GitHub 构建证明并核对草稿的远端摘要。操作命令、签名选项、兼容性和回退步骤见[发布手册](13-release-and-compatibility.md)。更新版本时一并维护根 `CHANGELOG.md`、包元数据及锁文件。
+推送 `release/v*` 分支会构建候选包，推送同一提交的版本标签才会尝试公开。标签任务需要同一 SHA 的完整 CI 验证记录，逐项校验文件，生成 GitHub 构建证明并核对草稿的远端摘要。更新版本时一并维护根 `CHANGELOG.md`、包元数据及锁文件。操作命令、签名选项和回退步骤见[发布手册](13-release-and-compatibility.md)。
+
+| 产物 | 工作流与验证 |
+| --- | --- |
+| CLI、兼容客户端、VSIX 与 Kiana IDE 安装包 | `release.yml` 为同一提交构建和核对附件。独立 IDE 由 `ide.yml` 执行四个平台的安装和窗口测试。见 [Kiana IDE 的构建与发布](13-release-and-compatibility.md#kiana-ide-的构建与发布) |
+| 公共模型目录 | `catalog-update.yml` 向 `dev` 提交供审查的 PR，`catalog-publish.yml` 从默认分支将已核对的目录发布到配置好的 R2。见[目录流程](13-release-and-compatibility.md#公共模型目录的更新与发布) |
+| Cloud Worker 和控制台 | `cloud.yml` 在本地 Worker 上验证服务。配置独立 Pages 后，`cloud-preview.yml` 可生成同仓库 PR 的静态预览。生产部署和迁移通过 `cloud/` 的部署入口执行。见 [Cloud 的检查、预览与部署](13-release-and-compatibility.md#cloud-的检查预览与部署) |
 
 ## 当前限制与文档维护
 
@@ -208,7 +325,7 @@ VS Code 扩展没有独立构建脚本。打包 VSIX 时，CI 使用 `@vscode/vs
 - Windows、macOS、Linux 的沙箱与进程语义不同。某平台的编译成功不等同于该平台的 live sandbox、PTY、输入法或桌面验证通过。
 - CI 当前仍引用规划和 evidence 目录。整理 Markdown 时要检查 `scripts/check_architecture.py`、`scripts/check_work_command_map.py`、`scripts/check_work_entry_matrix.py`、`scripts/comment_audit.py`、workflows、issue templates 和安装脚本。只删除旧文档而不更新这些消费方会破坏质量门禁或发布流程。
 - [架构参考](reference/ARCHITECTURE.md)仍被 manifest 和 Rust 源码注释按章节引用。修改章节或锚点时，先检查这些引用和 `Cargo.toml` 的说明，并同步 `scripts/check_architecture.py` 的文档检查规则。
-- `reference_project/`、`third_party/`、`schemas/`、SDK 生成输出、许可证、发行说明和测试 fixture 中的 Markdown 不自动属于 Kiana 开发 Wiki。清理文档时按构建依赖、法律义务、对外契约和测试语料分别核实。
+- `third_party/`、`schemas/`、SDK 生成输出、许可证、发行说明和测试 fixture 中的 Markdown 不自动属于 Kiana 开发 Wiki。清理文档时按构建依赖、法律义务、对外契约和测试语料分别核实。
 
 ## 变更检查清单
 

@@ -8,7 +8,7 @@
 
 ## 背景与约束
 
-`kiana-memory` 已有带修订的 Markdown 主题、可重建索引、基于 `git_head` 和文件 SHA-256 的召回校验，以及分域同步信封和冲突提案。会话接线当前采用显式启用，`MemorySharingPolicy` 的共享许可独立且默认关闭。现有本地 `MemoryScope::{User, Project}` 是存储范围，`MemoryLayer` 是数据生命周期和同步边界，两者的迁移必须保留旧文件可读性。`EnvCapabilityCard`、细粒度引用索引、28 天归档和统一写入回执属于本 ADR 的目标契约。 [本地配置](../../../crates/kiana-memory/src/config.rs) · [会话接线](../../../crates/kiana-session/src/memory_wiring.rs) · [同步分层](../../../crates/kiana-memory/src/sync_layers.rs)
+`kiana-memory` 已有带修订的 Markdown 主题、可重建索引、基于 `git_head` 和文件 SHA-256 的召回校验，以及分域同步信封和冲突提案。会话接线当前采用显式启用，`MemorySharingPolicy` 的共享许可独立且默认关闭。现有本地 `MemoryScope::{User, Project}` 是存储范围，`MemoryLayer` 是数据生命周期和同步边界，两者的迁移必须保留旧文件可读性。已实现 [`EnvCapabilityCard` 投影](../../../crates/kiana-memory/src/sync_layers/capability_card.rs)，只保留允许披露的字段，有效期为五分钟。跨设备投递仍按本 ADR 的目标阅读。记忆主题自上次核验满 28 天后退出活跃召回。缺少核验时间时从保存的计时起点算起，两者都缺失的旧条目按文件修改时间起算。`/dream` 重建索引时保留已过期的主题文件。细粒度引用索引和统一写入回执按下文的目标契约阅读。 [本地配置](../../../crates/kiana-memory/src/config.rs) · [会话接线](../../../crates/kiana-session/src/memory_wiring.rs) · [同步分层](../../../crates/kiana-memory/src/sync_layers.rs)
 
 ## 架构决策
 
@@ -45,15 +45,15 @@
 
 ## 兼容性与回滚
 
-双读旧 `MEMORY.md` 与 `topics/*.md`，通过现有索引重建能力补齐适用的元数据，未知归属留本机，缺引用的工程事实待核验。第一次迁移备份各域，按范围和修订核对后切换新 writer，保留空旧库与姓名/Slug 冲突样本。关闭共享或停用抽取时，仍可读本地条目和处理已记录墓碑。发现迁移错误时停新 writer，保存新版本及同步水位，恢复备份或按修订向前修复。兼容旧二进制以只读或独立数据目录运行，避免旧 writer 丢失域标签和墓碑。当前 CLI 已有 `--no-memory`，PRD 要求的 `KIANA_DISABLE_MEMORY=1` 作为发布后的显式关闭开关。 [CLI 解析](../../../crates/kiana-coding-agent/src/cli/args.rs)
+双读旧 `MEMORY.md` 与 `topics/*.md`，通过现有索引重建能力补齐适用的元数据，未知归属留本机，缺引用的工程事实待核验。第一次迁移备份各域，按范围和修订核对后切换新 writer，保留空旧库与姓名/Slug 冲突样本。关闭共享或停用抽取时，仍可读本地条目和处理已记录墓碑。发现迁移错误时停新 writer，保存新版本及同步水位，恢复备份或按修订向前修复。兼容旧二进制以只读或独立数据目录运行，避免旧 writer 丢失域标签和墓碑。当前可用 `--no-memory` 关闭 CLI 会话中的记忆。进程级 `KIANA_DISABLE_MEMORY=1` 停用会话召回、记忆服务写入和自动抽取，并阻止记忆同步联网。用户仍可用 `kiana memory list` 和 `kiana memory show` 查看已有条目。 [CLI 解析](../../../crates/kiana-coding-agent/src/cli/args.rs) · [本地开关](../../../crates/kiana-memory/src/config.rs) · [同步开关](../../../crates/kiana-memory/src/sync_engine.rs)
 
 ## 可执行验证门禁
 
 当前源码已有以下回归入口，覆盖锚点、旧格式、CJK、同步和本地存储。本切片以文档验收为准。
 
 ```bash
-cargo test --locked -p kiana-memory --test index_and_validation --test entry_v2 --test recall_cjk --test sync_layers --test sync_engine
-cargo test --locked -p kiana-session --test memory_compat --test memory_wiring_integration
+cargo test --locked -p kiana-memory --tests -- index_and_validation:: entry_v2:: recall_cjk:: sync_layers:: sync_engine::
+cargo test --locked -p kiana-session --tests -- memory_compat:: memory_wiring_integration::
 ```
 
 发布门禁 `CTX-01` / `CJK-01` 用两个拥有不同工作树的授权设备，在同一账号下运行真实会话并捕获 Provider 请求。有效记忆在单轮只出现一次，落盘时间线中为零次。改写引用、撤换引用路径、用测试时钟推进 28 天后，分别观察 `[STALE]`、拒绝注入和可恢复归档。将高敏候选置为 Pending，验证未审及旧基础修订的审批均不会改变索引。再检查合法审批只生成一个回执，撤回后旧修订不能复活。对 CLI/SDK 和云端接收接口分别断言设备原件和临时正文均为零条，能力卡只显示允许字段。以上属于实现阶段验收。

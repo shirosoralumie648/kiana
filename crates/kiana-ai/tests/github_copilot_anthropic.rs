@@ -1,7 +1,6 @@
 //! `github-copilot-anthropic.test.ts` 的 Rust 移植。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use harness::{MockHttpClient, MockResponse, context};
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, stream};

@@ -8,7 +8,7 @@
 | --- | --- |
 | 页面范围 | 仓库开发、运行架构、产品模式、接口、安全、数据、验证和发布的唯一维护型工程知识库 |
 | 总维护责任 | 变更所属模块的代码维护者负责技术事实；仓库维护者负责页面结构、交叉链接和过期内容清理 |
-| 最后核对 | 2026-12-20 |
+| 最后核对 | 2026-12-23 |
 | 权威性 | 本 Wiki 说明仓库当前实现和明确的产品约束。源代码、公开协议与持久化迁移定义是事实依据。页面里标为“目标”或“未实现”的内容不能当作已交付功能 |
 
 ## 先读这些
@@ -71,14 +71,20 @@
 | [产品契约](product/agent-and-work-contract.md) 与[本地验收](product/acceptance.md) | Agent 与 Work 的职责、差距、验收状态和历史证据边界 | `kiana-coding-agent`、`kiana-session`、`kiana-host`、界面集成 |
 | [架构决策记录](decisions/README.md) | 已接受的 ADR、Work 历史决策和 Durable 设计记录 | 决策提出者维护状态，受影响模块维护者核对实现 |
 | [维护者索引](maintainer/README.md) | 新成员导览、代码阅读、调试、常见陷阱和注释标准 | 仓库维护者及对应模块维护者 |
+| [Cloud 账号服务](../../cloud/README.md)、[使用云端](user/cloud.md)与[控制台](user/cloud-console.md) | 账号、设备绑定、模型网关与云端入口 | `cloud/`、账号与设备维护者 |
+| [账号和登录会话](user/account-security.md)与[通知中心和邮件](user/notification-center.md) | 登录状态、数据处理和通知设置 | `cloud/web/`、账号服务 |
+| [Cloud 发布与运维](maintainer/cloud-operations.md) | 探针、日志、状态页、预览与恢复 | `cloud/`、发布运维维护者 |
+| [Fleet 交接中的代码定位](user/fleet-localization.md) | 源码定位清单和版本复核 | `crates/kiana-session/src/fleet/` |
+| [团队交付证据](user/team-evidence.md)与[团队步骤的必需输入](user/team-required-inputs.md) | 合稿证据、来源和步骤阻塞条件 | Work 团队维护者 |
+| [Work 返工交接](user/work-rework-handoff.md)与[运行历史](user/work-run-history.md) | 失败证据回查与运行结果对照 | Work Engine 维护者 |
 
 ## 仓库现状快照
 
 跨设备派工请参阅[账号管家架构](17-account-pm.md)、[设计决定](decisions/ADR-020-ACCOUNT-PM.md)和[双机与手机操作](user/account-pm.md)。
 
 - 根 Cargo workspace 有 29 个 crate。开发入口是 `kiana-coding-agent`，它装配配置、模型运行时、会话、工具、资源和接口。
-- Agent 与 Work 是两个独立交互入口。两者共用模型和安全基础，但 PM 责任与任务数据不同。
-- `kiana --app agent` 在当前目录打开编程会话。`kiana work` 打开私人管家和团队工作台，`/web` 同时打开同一管家的本机网页。项目 Work 和 `kiana work --classic` 复用 Kiana 会话视图。
+- 原生终端同时提供 Agent 和 Work 两个标签。两者共用模型和安全基础，各自维护对话与任务数据。
+- `kiana` 默认打开当前目录的 Agent 对话。`kiana work` 默认打开私人管家和团队工作台，`/web` 同时打开同一管家的本机网页。项目 Work 和 `kiana work --classic` 复用 Kiana 会话视图。
 - [Kiana IDE](user/kiana-ide.md) 提供独立的 Linux 编辑器，内置 Agent、Work、审批和 Git 差异审查。另有 [VS Code 集成终端扩展](user/ide.md)和[本机浏览器工作台](user/personal-desk-web.md)。
 - Work 个人首页提供团队、成员、任务、产物、工作流程与项目进展。文字交付由工作台调度，项目委托在登记目录接单、执行和验收。
 - 模型元数据包含编译时离线目录、运行时发现/目录缓存以及用户配置。遥测与模型目录是两个独立接口。

@@ -1,6 +1,6 @@
 //! `renderDiff` 的集成测试（对应 TS `diff.ts` 的行为；算法黄金样张在 `src/diff.rs` 单测里）。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use kiana_tui::theme::ThemeColor;
 use kiana_tui::ui_kit::{RenderDiffOptions, render_diff};

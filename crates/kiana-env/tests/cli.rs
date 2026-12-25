@@ -1,6 +1,6 @@
 //! CLI 行为（spec §3.1）：`--version`、usage、退出码、多余参数、stdin EOF。
 
-mod common;
+use crate::common;
 
 use common::{Daemon, TOKEN, TempDir};
 use serde_json::Value;

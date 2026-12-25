@@ -1,4 +1,4 @@
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::fs;
 use std::path::Path;

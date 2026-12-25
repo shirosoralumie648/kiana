@@ -4,25 +4,25 @@
 | --- | --- |
 | 页面范围 | Agent 会话、Work 个人工作台、共享终端组件和可选外部客户端 |
 | 负责维护者 | `kiana-coding-agent`、`kiana-tui`、`kiana-server`、`kiana-session` |
-| 最后核对 | 2026-12-18 |
+| 最后核对 | 2026-12-23，核对合一终端、共享快捷键和原生审批 |
 | 操作指南 | [Agent 与 Work](user/interactive-mode.md) · [团队交付](user/work-teams.md) |
 
 ## 当前界面拓扑
 
 ```text
-kiana work
-  └─ PM Home → app/work_tui → DeskClient + Office → 团队、工作包、交付和项目票据
-       └─ /web → 同进程的本机网页
+kiana / kiana --app agent → 合一终端，先打开 Agent
+kiana work                → 合一终端，先打开 Work
+  ├─ Agent → agent_tui → 进程内 Kiana RPC → 项目会话
+  └─ Work  → 个人 Work 会话
+       ├─ PM Home → app/work_tui → DeskClient + Office
+       │    └─ /web → 同进程的本机网页
+       └─ 已选中的个人工作 → agent_tui → 进程内 Kiana RPC
 
-kiana / kiana --app agent
-kiana --app work / kiana work --classic / 已选中一项个人 Work
-  └─ agent_tui → terminal_ui::rpc → 进程内 Kiana RPC → AgentSessionRuntime
-                      └─ 会话事件、工具结果、交互请求与单次决定
-
-两种入口 → terminal_ui → kiana_tui::terminal::ProcessTerminal
+kiana --app work / kiana work --classic → 独立会话视图
+原生视图 → terminal_ui → kiana_tui::terminal::ProcessTerminal
 ```
 
-[交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)先创建相应的会话。在个人首页，未指定 `--classic`、未携带初始消息和图片的普通交互启动进入个人工作台。若已经选中工作，保留焦点并打开会话视图。此时显式执行 `/work home`，由原进程打开团队工作台。已有会话仍由进程内 RPC 持有，工作台通过 `DeskClient` 对话。镜像事件会被消费，额外的交互请求默认取消。工作台不继承项目执行授权。`--classic` 保持会话视图。项目 Work 使用项目自己的 PM 记录。打印模式、独立 RPC 与 ACP 保持原有入口。
+[交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)先创建首个标签的会话。[合一终端](../../crates/kiana-coding-agent/src/app/modes/unified.rs)在首次切换时启动另一个标签，各自保留项目或个人目录、会话和审批。点击顶栏或按 `Ctrl+Tab`、`F12`、`Ctrl+6` 切换。未指定 `--classic`、未携带初始消息和图片的普通个人 Work 启动可进入个人工作台。若已经选中工作，保留焦点并打开会话视图。此时显式执行 `/work home`，由原进程打开团队工作台。已有会话仍由进程内 RPC 持有，工作台通过 `DeskClient` 对话。镜像事件会被消费，额外的交互请求默认取消。工作台不继承项目执行授权。`--classic` 保持会话视图。项目 Work 使用项目自己的 PM 记录。打印模式、独立 RPC 与 ACP 保持原有入口。
 
 ## 哪一层拥有什么
 
@@ -57,7 +57,7 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 
 原生会话在读取命令目录和进入事件循环后都会接收扩展消息。`notify` 生成本地通知，`setStatus` 和 `setWidget` 分别按键更新或清除文本，在 `/status` 展开。它们不参与输入历史、回复复制和模型请求。
 
-[事件适配](../../crates/kiana-coding-agent/src/terminal_ui/events.rs)将工具调用、结果和请求关联到当前回合。[交互卡](../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)一次只处理队首。命令呈现完整文本和工作目录，文件写入呈现目标和内容，长内容分页查看。编辑预览复用 `kiana_tui` 的词级差异计算。对照原文逐段核对后，只采用反色标记，保留终端主题的行色。内容不一致、禁用颜色或超出高亮预算时仍保留原文。审批默认拒绝，选择与提交分两次按键。拒绝理由仅绑定对应请求。未知、过期、重复或已撤销的请求不能得到额外授权。常规审批不提供永久放行。
+[事件适配](../../crates/kiana-coding-agent/src/terminal_ui/events.rs)将工具调用、结果和请求关联到当前回合。[交互卡](../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)一次只处理队首。命令呈现完整文本和工作目录，文件写入呈现目标和内容，长内容分页查看。编辑预览复用 `kiana_tui` 的词级差异计算。对照原文逐段核对后，只采用反色标记，保留终端主题的行色。内容不一致、禁用颜色或超出高亮预算时仍保留原文。普通命令默认选中「仅允许这一次」。高风险命令、非命令许可和沙箱拦截后的重跑默认选中拒绝。按 `1`、`y` 或 `Y` 立即批准一次。卡片提供第 2 项时，按 `2` 立即授予所示范围的本会话许可。`3`、`n`、`N` 或 `Tab` 打开拒绝理由输入框。`Enter` 提交当前选项或拒绝理由。理由仅绑定对应请求。未知、过期、重复或已撤销的请求不能得到额外授权。
 
 [权限选择器](../../crates/kiana-coding-agent/src/agent_tui/settings/permissions.rs)在原生 Agent 中接管 `/permissions`，保留 `/permissions report`。主输入框的 `Shift+Tab` 只循环工作区权限、自动编辑、只读和默认权限。运行中也调用同一个会话权限引擎。计划模式禁止切换。跳过权限检查受策略限制，必须完整显示警告后再按 `Y`。保存默认档位时对照用户设置原值，只改 `permissions.mode`，写入冲突时保留当前权限。
 
@@ -67,13 +67,32 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 
 ### 个人工作台
 
-首页可以直接与管家对话。空白首页的操作根据实际团队和待办生成。右栏显示当前团队与待处理交付，窗口变窄后折为单栏。`F1–F7` 分别是管家、进行中、产物、流程、成员、项目和团队。`F8` 查看按键。`Ctrl+P` 或 `Alt+K` 打开命令面板，`Ctrl+F` 在列表检索。`Ctrl+G`、`F9` 或 `/next` 优先选择“需要你”的第一项。原团队任务列表仍可用 `/tasks` 打开。
+首页可以直接与管家对话。空白首页的操作根据实际团队和待办生成。右栏显示当前团队与待处理交付，窗口变窄后折为单栏。`F1–F7` 分别是管家、进行中、产物、流程、成员、项目和团队。`F8` 查看按键。`Ctrl+P` 或 `Alt+K` 打开命令面板，`Ctrl+F` 在列表检索。`Ctrl+G` 打开管家和成员对话列表。`F9` 或 `/next` 优先选择“需要你”的第一项。原团队任务列表仍可用 `/tasks` 打开。
 
 [回复预览](../../crates/kiana-coding-agent/src/app/work_tui/reply.rs)只在本终端持有管家对话的当前回合时订阅事件。预览使用助手公开的文本增量和操作阶段，完成后从工作台同步正式记录。失败或停止会暂停队列。原输入可以填回空输入框，已有草稿时通过 `Ctrl+R` 找回。离开首页会暂停待发消息，成员和组队对话不会接收这些消息。
 
 列表按稳定编号选择，显示与执行分开。`@` 候选可以明确团队和成员，补全不会发送。流程预览从步骤依赖计算可并行的分组。任务详情显示实际进度、当前版本、负责人、交接和验收标准。普通本机派工卡在完整答复后提供核对，可用 `/dispatch` 再看。`Enter` 开始，`E` 修改，`P` 只出计划，`Esc` 放弃。终端单次接单使用已登记并复核的目录。F6 的批次和原文读取另需显式目录授权。F2 合看项目与团队。仅在收到真实回执后显示验收、用量和改动摘要。重新显示工单不会启动项目 Agent。计划、单聊、委派和验收的区别见[团队工作台](user/work-teams.md)。
 
 ### 显示与输入
+
+切换 Work 栏目时，标签和鼠标点击范围保持原位。普通界面的底栏显示最多四组可点击的当前按键和当前模型、思考强度与权限。Ultra 开启时显示「Ultra 开」。窗口变窄时，底栏按整组收起次要内容。先按顺序为前几组提示预留空间，优先显示发送、鼠标选字或恢复点击和命令入口，并按需收起思考强度、上下文占用和模型名。会话列表在回合活跃时显示「本轮结束后可切换」。审批和填写表单使用自己的按键提示。
+
+### 终端用语与间距
+
+- 先写结果，再说明用户下一步能做什么。每句话只说一件事。命令名、路径、模型名和用户输入原样显示。
+- 一组提示写成 `Enter 发送`，组间由底栏组件留三列。并列状态用 ` · ` 分开。表格按终端显示列对齐。
+- 句子用标点分隔，中文和英文单词、数字之间留一格。标签的选中态只改变样式，无色终端在预留位置显示选中符号。
+- 固定界面文字用内建中英文语言包，先翻译再计算显示宽度和点击范围。
+- 底栏的纯说明文字不加按键前缀，不登记点击。可点击快捷键最多四组，说明文字不占名额。
+
+| 功能 | 终端用语 |
+| --- | --- |
+| `/pmp` | 按交付组队 |
+| `F9` 或 `/next` | 跳到等你处理的第一件事 |
+| `off` | 关闭思考 |
+| `workspace` | 工作区权限 |
+
+**在做**（#284，最后核对 2026-12-23）继续迁移其余终端文案，检查旧称、手写间距和写死的中文。请五位第一次使用 Kiana 的用户解释 30 条常见提示和报错，目标每位理解至少 27 条。主要页面的宽度回归由 #309 覆盖。
 
 `--tui-mode` 优先于显式 `tuiMode`。未设置时 Agent 使用普通屏幕，Work 使用全屏。主题根据当前明暗外观和终端色深选择，支持真彩色、256 色、16 色和无色。编辑器按字形簇和显示列处理中文、组合字符和多行粘贴。`Enter` 提交和 `Ctrl+J` 换行分开。屏幕渲染在右侧保留一列，避免终端自动折行滚屏。
 
@@ -91,6 +110,12 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 
 ## 界面与动效检查点
 
+Unix PTY 排版矩阵使用正式终端入口、隔离档案和本机模拟模型，在 60、80、120、200 列各检查中英文的 Agent、设置、帮助、会话列表、模型、命令审批、Work 管家、进行中和团队。测试读取每次绘制的行和显示列，检查右侧留白、完整快捷键、Work 待处理数、标签点击位置、分栏、帮助列与中英文混排表格。单独的 25×19 场景验证思考强度、保存范围与确认键在窄窗口里可点，并读取写入的设置确认结果。
+
+新增 Work 主页面、Agent Picker 或子面板时，编译会要求在各自 `mod.rs` 文件末尾登记。需要纳入主要排版回归的路由同时加到 [`layout.rs`](../../crates/kiana-coding-agent/tests/u3_terminal_support/layout.rs) 的 `Surface` 和操作路径。专题面板继续由对应的功能测试验证。相关改动会触发 `precheck.py` 编译档中的排版矩阵，Linux CI 的工作区集成测试也运行该用例。
+
+历史回归分别提取了 `8fd47d25` 和 `35bf28bc` 修复前后的渲染代码，使用同一份现行 `kiana-tui` 依赖做隔离验证。修复前的 25 列模型范围行出现多余的省略号，表格标题行仍是 Markdown 原文。修复后的源码通过了保存范围、点击坐标和表格列对齐检查。当前矩阵另外用最新构建的可执行文件从正常入口验证这些场景。
+
 - [ ] 使用隔离档案打开 Agent 和 Work，检查目录、身份、模型以及无模型时的操作。默认路径不执行外部客户端。
 - [ ] 在宽屏、窄屏、无色、tmux 和 screen 中检查中文输入、粘贴、光标、缩放、停止和退出。
 - [ ] 检查左右分栏滚动、鼠标选字切换、按下后缩放、重复点选审批选项和退出后的终端恢复。
@@ -100,7 +125,7 @@ kiana --app work / kiana work --classic / 已选中一项个人 Work
 在构建主程序后，指定 `KIANA_TEST_BIN` 指向刚构建的 `kiana`，运行以下回归。Python 用例使用临时目录和本机模拟模型。Rust 终端用例在 Unix PTY 上运行。单独测量启动速度时使用 `--ignored --nocapture` 并注明构建类型。
 
 ```bash
-cargo test -p kiana-coding-agent --test u3_terminal
+cargo test -p kiana-coding-agent --tests -- u3_terminal::
 python3 scripts/test_agent_tui.py
 python3 scripts/test_agent_preferences.py
 python3 scripts/test_interaction_tui.py

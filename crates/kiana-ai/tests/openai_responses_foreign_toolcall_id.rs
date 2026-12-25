@@ -1,7 +1,6 @@
 //! `openai-responses-foreign-toolcall-id.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::openai_responses_shared::convert_responses_messages;
 use kiana_ai::types::{

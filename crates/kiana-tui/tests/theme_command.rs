@@ -1,4 +1,4 @@
-mod theme_common;
+use crate::theme_common;
 
 use kiana_tui::TerminalColorMode;
 use kiana_tui::colors::color_to_hex;
@@ -66,7 +66,7 @@ fn resolve_and_apply() {
     }
     assert_eq!(
         snapshot,
-        include_str!("snapshots/theme_command__missing_token_inheritance.snap")
+        include_str!("snapshots/suite_theme__theme_command__missing_token_inheritance.snap")
             .split_once("\n---\n")
             .unwrap()
             .1

@@ -1,7 +1,7 @@
 //! `regressions/3982-message-end-cost-override.test.ts` 的 Rust 移植（regression #3982）。
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::types::AgentMessage;

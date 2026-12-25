@@ -1,7 +1,6 @@
 //! `7027-credential-refresh-hang.test.ts` 的 ModelRuntime 级用例（仅第 1 个）。
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::Arc;
 use std::time::Duration;

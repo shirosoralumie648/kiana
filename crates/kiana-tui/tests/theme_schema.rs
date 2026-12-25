@@ -3,7 +3,7 @@
 //!
 //! 其余 12 个用例由 `kiana-config` 的设置与认证测试覆盖。
 
-mod theme_common;
+use crate::theme_common;
 
 use kiana_tui::theme::{ThemeJson, load_theme_from_path, validate_theme_json};
 use serde_json::{Value, json};

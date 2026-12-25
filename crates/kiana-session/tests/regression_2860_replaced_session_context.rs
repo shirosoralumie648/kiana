@@ -6,7 +6,7 @@
 //! 装配方式）。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;

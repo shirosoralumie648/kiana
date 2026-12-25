@@ -3,6 +3,8 @@
 下面每一条都是**新人读这个仓库时最容易产生的误解**。每条给出正确理解与证据位置。
 若你发现某条已经过时，请修正本文，并更新对应的实现主题页或验证矩阵。
 
+真的出过错、有提交和 CI 记录的，记在[教训](lessons/README.md)里，这里不重复。
+
 ---
 
 ## 1. “源码里到处写 `TS 源：packages/...`，是不是移植没清理干净？”
@@ -49,7 +51,7 @@ JS 的字符串按 **UTF-16 code unit** 计数与切片，Rust 的 `str` 是 UTF
 投递回会话线程）；`tokio::spawn` 只适用于 `Send` future（仓库里确实也有这种用法）。
 放错地方会直接编译失败，或迫使你错误地给状态加锁。注意：在 current-thread runtime 上
 `tokio::spawn` 仍在本线程执行，选错 API 的代价是 `Send` 约束，不是线程切换。
-证据：`crates/kiana-coding-agent/src/main.rs`、[架构参考](../reference/ARCHITECTURE.md) §4.2。
+证据：[进程运行时](../../../crates/kiana-coding-agent/src/entrypoint.rs)、[架构参考](../reference/ARCHITECTURE.md) §4.2。
 
 ---
 
@@ -64,15 +66,11 @@ pending。这与 TS 没有 `catch` 的行为一致。调用方必须同时处理
 
 ## 6. “并行工具调用的结果顺序应该和事件顺序一致吧？”
 
-并行批次的语义是：
-
-- `tool_execution_start` / prepare 按**源顺序**；
-- 真正执行并发；
-- 结果消息按**源顺序**收集；
-- `tool_execution_end` 事件按**完成顺序**发出。
-
-这是刻意保留的 TS 语义，不要“顺手”统一顺序。
-证据：`agent_loop.rs` 的 `execute_tool_calls_parallel` 与 `docs/wiki/reference/spec/agent-codemode.md` §8.2。
+[工具调度器](../../../crates/kiana-agent-core/src/agent_loop/tool_scheduler.rs)按源顺序发送
+`tool_execution_start` 并准备调用。相邻的 `Shared` 调用组成并发组，默认每组最多 8 个。
+`Exclusive` 调用单独运行，未声明并发能力的工具属于这一类。组内
+`tool_execution_end` 随完成发出，工具结果和用量仍按源顺序写入批次。
+[并发分类](../../../crates/kiana-agent-core/src/tool_concurrency.rs)定义默认值和分类规则。
 
 ---
 
@@ -127,8 +125,8 @@ IndexedDB 与 Cloudflare Durable Objects 是移植阶段的浏览器和云运行
 ## 13. “`KIANA_API_BASE_URL` 不设置应该会回退到官方服务吧？”
 
 不会。Kiana 不内置任何上游服务域名。未配置时：远端模型目录只用缓存、版本检查跳过、
-安装遥测跳过、MCP CIMD 明确报错、托管更新要求显式端点。证据：根 `README.md`
-“网络端点与品牌隔离”一节。
+安装遥测跳过、MCP CIMD 明确报错、托管更新要求显式端点。配置见
+[模型、凭据和环境变量](../10-engineering-operations.md#模型凭据和环境变量)。
 
 ---
 
@@ -152,9 +150,9 @@ IndexedDB 与 Cloudflare Durable Objects 是移植阶段的浏览器和云运行
 
 ## 16. “`cargo test --workspace` 是最稳妥的验证方式吧？”
 
-它非常昂贵：测试二进制数量极多，`[profile.test]` 专门关闭了调试信息以避免占满磁盘。
-日常改动先用 `cargo test -p <crate>`；只有在合并/发布前才跑全量。
-证据：根 `Cargo.toml` 的 `[profile.test]` 注释、`docs/wiki/maintainer/onboarding.md`。
+它很贵，也不是 CI 的跑法。CI 用 nextest，每条测试一个进程。`cargo test` 把一个入口里的测试放在同一个进程，
+改环境变量的测试可能互相影响。日常改动先用 `cargo nextest run -p <crate>`；只有在合并/发布前才跑全量。
+证据：根 `Cargo.toml` 的 `[profile.test]` 注释、[验证说明](../12-validation.md#测试放在哪里怎么只跑一个)。
 
 ---
 

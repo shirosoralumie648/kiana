@@ -2,6 +2,7 @@
 //!
 //! 共享同一个 `InMemoryAuthStorageBackend` 与锁目录的多个 store 实例代表不同的 kiana 进程。
 
+#[path = "mcp_oauth_support/mod.rs"]
 mod mcp_oauth_support;
 
 use std::sync::{Arc, Mutex};

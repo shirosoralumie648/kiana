@@ -15,6 +15,48 @@ fn check_release_fixtures() -> Output {
         .unwrap()
 }
 
+fn check_release_write_permissions(workflow: &str) {
+    assert!(!workflow.contains("permissions: write-all"));
+    let (header, jobs) = workflow.split_once("\njobs:\n").unwrap();
+    assert!(!header.contains("contents: write"));
+
+    let mut job = "";
+    let mut writers = Vec::new();
+    let mut publishers = Vec::new();
+    for line in jobs.lines() {
+        // Job IDs start two spaces into the jobs mapping. Their settings are nested.
+        if let Some(id) = line
+            .strip_prefix("  ")
+            .and_then(|line| line.strip_suffix(':'))
+            && !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            job = id;
+        }
+        if line.contains("contents: write") {
+            writers.push(job);
+        }
+        if !line.trim_start().starts_with('#') && line.contains("scripts/release_ci.py publish") {
+            publishers.push(job);
+        }
+    }
+    // Promotion writes verified refs and recording deletes the completed candidate ref.
+    writers.sort_unstable();
+    assert_eq!(writers, ["promote", "record", "release"]);
+    assert_eq!(publishers, ["release"]);
+    // A run started by hand must never move master or tag a commit.
+    for automatic in ["promote", "record"] {
+        let body = jobs.split_once(&format!("\n  {automatic}:\n")).unwrap().1;
+        let condition = body
+            .lines()
+            .find(|line| line.starts_with("    if: "))
+            .unwrap();
+        assert!(condition.starts_with("    if: ${{ inputs.automatic && "));
+    }
+}
+
 #[test]
 fn manifest_matches_workflow() {
     let matrix = [
@@ -45,18 +87,10 @@ fn manifest_matches_workflow() {
         "uses: actions/attest@",
         "sha256sum --strict -c SHA256SUMS",
         "scripts/release.py verify",
-        "scripts/release_ci.py publish",
     ] {
         assert!(WORKFLOW.contains(required), "missing {required}");
     }
-    assert_eq!(WORKFLOW.matches("contents: write").count(), 1);
-    assert!(
-        WORKFLOW
-            .split("  release:\n")
-            .last()
-            .unwrap()
-            .contains("contents: write")
-    );
+    check_release_write_permissions(WORKFLOW);
 }
 
 #[test]

@@ -6,10 +6,12 @@ use crate::terminal_ui::{
     prose,
     style::*,
 };
+use kiana_tui::text::visible_width;
 
 pub(super) struct Dialog {
     pub(super) id: Value,
     action: Option<(String, String, String)>,
+    locale: Locale,
     plan: bool,
     feedback: bool,
     scope: Scope,
@@ -31,55 +33,29 @@ pub(crate) mod project;
 use approval::{Scope, permission_reason};
 
 impl Dialog {
-    pub(super) fn new(packet: &Value, source: &Value, feed: &Feed, cwd: &str) -> Option<Self> {
+    pub(super) fn new(
+        packet: &Value,
+        source: &Value,
+        feed: &Feed,
+        cwd: &str,
+        locale: Locale,
+    ) -> Option<Self> {
         let p = &packet["params"];
-        let mut action: Option<(String, String, String)> = match packet["method"].as_str()? {
-            "item/commandExecution/requestApproval" => {
-                let header = if source["worker"] == true {
-                    "成员请求运行命令"
-                } else {
-                    "请求运行命令"
-                };
-                Some((
-                    header.into(),
-                    p["cwd"].as_str()?.to_owned(),
-                    p["command"].as_str()?.to_owned(),
-                ))
-            }
-            "item/fileChange/requestApproval" => {
-                Some(("请求修改文件".into(), cwd.into(), feed.diff(&p["itemId"])?))
-            }
-            "item/mcp/requestApproval" => {
-                let tool = p["tool"].as_str()?;
-                Some((
-                    format!("请求调用 MCP 工具 · {tool}"),
-                    cwd.into(),
-                    kiana_json::js_object::stringify(&p["arguments"]),
-                ))
-            }
-            "item/network/requestApproval" => {
-                let header = match p["tool"].as_str()? {
-                    "web_search" => "请求搜索网页",
-                    "web_fetch" => "请求读取网页",
-                    _ => return None,
-                };
-                Some((
-                    header.into(),
-                    cwd.into(),
-                    kiana_json::js_object::stringify(&p["arguments"]),
-                ))
-            }
-            "item/tool/requestUserInput" => None,
-            _ => return None,
-        };
+        let method = packet["method"].as_str()?;
+        let mut action = Self::approval_action(method, p, source, feed, cwd, locale)?;
         let mut scope = Scope::default();
         let mut questions = p["questions"].as_array().cloned().unwrap_or_default();
         if let Some((header, _, _)) = &mut action {
             if source["dangerous"] == true {
-                header.insert_str(0, "高风险 · ");
+                *header = locale.format("native.approval.danger", &[("title", header)]);
             }
             let reason = permission_reason(&p["reason"], &source["toolName"]);
-            let options = scope.options(&reason, source);
+            let options = scope.options(&reason, source, locale);
+            let reason = if locale == Locale::English {
+                p["reason"].as_str().map(str::to_owned).unwrap_or(reason)
+            } else {
+                reason
+            };
             questions.push(json!({"header":"需要你的许可","question":reason,"options":options}));
         }
         if questions.is_empty() {
@@ -128,6 +104,7 @@ impl Dialog {
             .map(|v| v["multiSelect"] == true)
             .collect();
         Some(Self {
+            locale,
             id: packet["id"].clone(),
             action,
             plan: source["method"] == "plan_approval",
@@ -150,6 +127,58 @@ impl Dialog {
             answers: json!({}),
         })
     }
+    fn approval_action(
+        method: &str,
+        p: &Value,
+        source: &Value,
+        feed: &Feed,
+        cwd: &str,
+        locale: Locale,
+    ) -> Option<Option<(String, String, String)>> {
+        let action = match method {
+            "item/commandExecution/requestApproval" => {
+                let header = if source["worker"] == true {
+                    "native.approval.worker_command"
+                } else {
+                    "native.approval.command"
+                };
+                Some((
+                    locale.text(header),
+                    p["cwd"].as_str()?.to_owned(),
+                    p["command"].as_str()?.to_owned(),
+                ))
+            }
+            "item/fileChange/requestApproval" => Some((
+                locale.text("native.approval.file"),
+                cwd.into(),
+                feed.diff(&p["itemId"])?,
+            )),
+            "item/mcp/requestApproval" => {
+                let tool = p["tool"].as_str()?;
+                Some((
+                    locale.format("native.approval.mcp", &[("tool", tool)]),
+                    cwd.into(),
+                    kiana_json::js_object::stringify(&p["arguments"]),
+                ))
+            }
+            "item/network/requestApproval" => {
+                let header = match p["tool"].as_str()? {
+                    "web_search" => "native.approval.search",
+                    "web_fetch" => "native.approval.fetch",
+                    _ => return None,
+                };
+                Some((
+                    locale.text(header),
+                    cwd.into(),
+                    kiana_json::js_object::stringify(&p["arguments"]),
+                ))
+            }
+            "item/tool/requestUserInput" => None,
+            _ => return None,
+        };
+        Some(action)
+    }
+
     fn q(&self) -> &Value {
         &self.questions[self.index]
     }
@@ -277,11 +306,14 @@ impl Dialog {
         let mut body = vec![];
         if let Some((_, cwd, operation)) = &self.action {
             let label = if self.scope.project {
-                "项目"
+                "native.approval.project"
             } else {
-                "目录"
+                "native.approval.dir"
             };
-            body.extend(wrap(&format!("{label}  {}", feed::literal(cwd)), w));
+            body.extend(wrap(
+                &format!("{} {}", self.locale.text(label), feed::literal(cwd)),
+                w,
+            ));
             body.extend(prose::code(t, &feed::literal(operation), w));
         }
         if let Some(q) = self.q()["question"].as_str().filter(|s| !s.is_empty()) {
@@ -411,6 +443,30 @@ impl Dialog {
         }
     }
 
+    fn display_hint(&self, width: usize) -> String {
+        if self.locale != Locale::English
+            || self.action.is_none()
+            || self.scope.project
+            || self.scope.editing
+        {
+            return self.hint(width).into();
+        }
+        let key = if self.feedback {
+            "native.approval.reason_keys"
+        } else {
+            "native.approval.shortcut"
+        };
+        let text = self.locale.text(key);
+        if visible_width(&text) <= width {
+            return text;
+        }
+        if self.feedback {
+            self.locale.text("native.approval.reason_keys_short")
+        } else {
+            self.locale.text("native.approval.shortcut_short")
+        }
+    }
+
     pub(super) fn render_into(
         &mut self,
         t: Theme,
@@ -436,7 +492,10 @@ impl Dialog {
             }
             screen.row(0, 1, 8, Target::Key("\x1b"));
             return t.frame(
-                &[t.ink(Peach, "放大终端查看请求"), t.key("Esc", "取消")],
+                &[
+                    t.ink(Peach, &self.locale.text("native.approval.reveal")),
+                    t.key("Esc", &self.locale.text("native.key.cancel")),
+                ],
                 cols,
                 total_rows,
                 None,
@@ -459,6 +518,7 @@ impl Dialog {
                 rows.saturating_sub(7).clamp(1, 7),
             )
         };
+        let reason_input = self.locale.text("native.approval.reason_input");
         let writing = self.writing().then(|| {
             menu::compose(
                 t,
@@ -469,7 +529,7 @@ impl Dialog {
                 } else if self.feedback && self.scope.project {
                     "填写拒绝说明，限 512 字节"
                 } else if self.feedback {
-                    "填写拒绝理由，发送给模型"
+                    &reason_input
                 } else {
                     &self.placeholder
                 },
@@ -512,10 +572,10 @@ impl Dialog {
             cursor = Some((2 + input.cursor.0, top + lines.len() + input.cursor.1));
             lines.extend(input.lines);
         }
-        let hint = self.hint(w);
-        hits.shortcuts(0, lines.len(), hint, pointer::shortcut);
+        let hint = self.display_hint(w);
+        hits.shortcuts(0, lines.len(), &hint, pointer::shortcut);
         screen.place(2, top, hits);
-        lines.push(t.ink(Hint, hint));
+        lines.push(t.ink(Hint, &hint));
         for s in &mut lines {
             s.insert_str(0, "  ")
         }
@@ -534,7 +594,14 @@ mod tests {
         client.set_cwd("/project");
         client.start("session", "turn");
         let req = client.event(&event);
-        let dialog = Dialog::new(&req[0], &event, &Feed::default(), "/project").unwrap();
+        let dialog = Dialog::new(
+            &req[0],
+            &event,
+            &Feed::default(),
+            "/project",
+            Locale::default(),
+        )
+        .unwrap();
         (client, dialog)
     }
     #[test]

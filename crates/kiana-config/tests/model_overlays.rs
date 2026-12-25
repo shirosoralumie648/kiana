@@ -1,5 +1,4 @@
-#[path = "fixtures/model_runtime/mod.rs"]
-mod harness;
+use crate::model_runtime as harness;
 
 use std::fs;
 

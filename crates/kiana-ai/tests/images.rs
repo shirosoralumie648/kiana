@@ -7,8 +7,6 @@
 //!
 //! 图片输入用例在模型不支持 image 输入时与 TS 一样直接返回。
 
-mod common;
-
 use kiana_ai::image_models::{generate_images, get_image_model};
 use kiana_ai::types::{
     ImageContent, ImageKind, ImagesContext, ImagesStopReason, ModelInputModality, TextContent,

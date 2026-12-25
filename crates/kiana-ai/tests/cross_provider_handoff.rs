@@ -13,7 +13,7 @@
 //!
 //! 环境变量/凭据缺失的 pair 与 `skipIf` 一样跳过。
 
-mod common;
+use crate::common;
 
 use indexmap::IndexMap;
 
