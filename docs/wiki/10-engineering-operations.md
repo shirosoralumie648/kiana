@@ -110,6 +110,45 @@ git push origin origin/dev:refs/heads/master
 - 改 Rust 的先开三四个，机器不卡再加。每个工作树都有自己的 `target/`，编译后能占十几 GB。
 - 一批只推一次。每个 PR 都要跑一整轮检查，macOS 机器经常排不上，拆成很多小 PR 反而更慢。
 
+### 用 Claude Code 一批一批做 issue
+
+上面的分工写成了三个 Workflow，入口是一条命令。在仓库根目录启动 Claude Code，第一次先接受信任这个目录：
+
+```bash
+CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS=32 claude --effort ultracode --permission-mode auto
+```
+
+然后输入 `/finish-issues`。中断后重新启动，再输入一次就接着做。想让它做完一批自动接下一批，再输入 `/goal queue.json 里能做的都做完并提了 PR，或者只剩要我决定的`。
+
+| Workflow | 做什么 |
+| --- | --- |
+| `/kiana-triage` | 把开着的 issue 全部过一遍。说“已经做完”“重复”或“要问用户”的，都有另一个 Agent 去反驳，站不住就算没做。剩下的排成每批最多 8 条 |
+| `/kiana-batch {"issues": [472, 434], "branch": "fix/undo"}` | 做完一批。一批最多 10 条 |
+| `/kiana-polish` | 像挑剔的老用户一样把每块功能真的用一遍，连续两轮没有新发现才停。找到的提成新 issue |
+
+一条 issue 在 `kiana-batch` 里要过这几关：
+
+1. 三个 Agent 从不同角度摸底，三个 Agent 各出一个方案，再定一个，由别人挑毛病。
+2. 一个 Agent 在自己的工作树里写，先有会失败的测试或复现步骤。
+3. 六个 Agent 分别从做全、对错、数据和安全、测试、体验、整洁几个角度挑错，三个 Agent 反驳，站得住的都要修。
+4. 连续两轮没人挑得出，再用真的程序走一遍，并做反证。这时又有问题，从第 3 步重来。最多 8 轮，还不干净就如实报告没做完。
+5. 一条一条接到批次分支上，每条都跑完整自查。接的时候改过代码，要重新挑错。
+6. 整批合在一起再挑一次，跑完整自查，写好 PR 的标题和正文。
+
+怎么保证不乱：
+
+- 写代码的只在 `.claude/worktrees/` 下的 `lane-*` 里干，批次分支在 `batch` 里，主目录不动，你可以照常用。`scripts/lane_guard.py` 在每次调用工具前检查，写到主目录、推送、提 PR 和改 issue 都会被拦。它只管 Workflow 里的 Agent，防的是手滑，不是安全边界。
+- 会改同一个文件的 issue 不会同时做，有先后要求的按先后做。
+- 写代码的条数按核数、内存和硬盘算，4 核 16GB 大约两条。读代码和挑错的不占名额，由上面命令里的 32 限制。
+- 推送、提 PR 和看检查由主对话做，合并要等用户同意。
+- Workflow 只能在同一个会话里接着跑。换了会话会重新开始，但收好的 issue 会跳过，写到一半的会从 `task/…` 分支接着写。
+
+改了 `.claude/workflows/` 后，用假的 Agent 跑一遍流程，不花 token：
+
+```bash
+python3 -B -m unittest discover -s scripts -p 'test_check_claude_workflows.py'
+```
+
 ### 新工作树不从头编
 
 先在当前目录编一次，再用脚本开工作树。没改过的代码沿用编好的结果，改过的和用到它的部分才重编：

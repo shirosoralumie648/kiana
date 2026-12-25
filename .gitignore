@@ -17,8 +17,11 @@ __pycache__/
 # 发布产物（各约 81MB）
 /dist/
 
-# 本地 harness 配置与审计证据（不入库）
-/.claude/
+# 本地 harness 配置与审计证据（不入库）。只有一起用的 Workflow、入口和把关脚本的设置入库。
+/.claude/*
+!/.claude/settings.json
+!/.claude/skills/
+!/.claude/workflows/
 /reports/
 
 # 本地生成的注释审计报告、CSV 与分片工作单

@@ -14,12 +14,13 @@ import devloop
 import gate_status
 
 # Files whose only checks run in the gate-contract job, which is never skipped.
-LIGHT = ("docs/**", "AGENTS.md", "CLAUDE.md", "README.md", "SECURITY.md", ".githooks/*",
+LIGHT = ("docs/**", "AGENTS.md", "CLAUDE.md", "README.md", "SECURITY.md", ".githooks/*", ".claude/**",
          ".github/ISSUE_TEMPLATE/*", ".github/pull_request_template.md", ".github/CODEOWNERS",
          "scripts/devloop.py", "scripts/precheck.py", "scripts/precheck.json", "scripts/gate_status.py",
          "scripts/commit_record.py", "scripts/rules_for.py", "scripts/daily_review.py", "scripts/replay_lessons.py",
-         "scripts/check_dev_rules.py", "scripts/check_wiki_status.py", "scripts/test_check_dev_*.py",
-         "scripts/test_check_wiki_status.py")
+         "scripts/lane.py", "scripts/lane_guard.py", "scripts/workflow_simulation.mjs", "scripts/check_dev_rules.py",
+         "scripts/check_wiki_status.py", "scripts/test_check_dev_*.py", "scripts/test_check_wiki_status.py",
+         "scripts/test_check_lane.py", "scripts/test_check_claude_workflows.py")
 # These may name a document too. They also run in gate-contract, or do not run at all.
 READERS_ALWAYS_RUN = LIGHT + ("**/*.md", "scripts/ci_scope.py", "scripts/check_*.py", "scripts/test_check_*.py",
                               "scripts/comment_audit.py", "scripts/release.py", "scripts/test_release*.py",
