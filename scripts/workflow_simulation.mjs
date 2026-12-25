@@ -185,6 +185,22 @@ test('questions for the user and finished work are reported, not built', async (
   assert.equal(of(/^收/).length, 0)
 })
 
+test('what is found along the way comes back as new issues', async () => {
+  const { result } = await run('kiana-batch', { issues: [1], branch: 'fix/x' }, batch({
+    change: ({ label }) => (label === '#1 定方案' ? { state: 'go', why: '好', plan: '改', acceptance: ['能用'], files: ['a.rs'], after: [], newIssues: [problem('布尔太多')] }
+      : label === '写 #1' ? { summary: '写好了', newIssues: [problem('旧标记')] } : undefined),
+  }))
+  assert.deepEqual(result.newIssues.map(p => p.title), ['布尔太多', '旧标记'])
+})
+
+test('only the agent that owns a directory may build; the many that run at once only read', async () => {
+  const { calls } = await run('kiana-batch', { issues: [1, 2], branch: 'fix/x' }, batch({
+    change: ({ label }) => (label === '#1 对不对 1' ? { problems: [problem('会崩')] } : undefined),
+  }))
+  const builds = /^准备|^写 #|用真程序试$| 修第 |^收 #|^收尾$/
+  for (const { label, prompt } of calls) assert.equal(prompt.includes('不编译仓库'), !builds.test(label), label)
+})
+
 test('a fix that needs a decision goes to the user instead of being guessed', async () => {
   const { result, of } = await run('kiana-batch', { issues: [1], branch: 'fix/x' }, batch({
     change: ({ label }) => (label === '#1 对不对 1' ? { problems: [problem('会崩')] } : / 修第 /.test(label) ? { refused: [], question: '删旧数据吗' } : undefined),
