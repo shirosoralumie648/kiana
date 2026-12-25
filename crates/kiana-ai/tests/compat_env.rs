@@ -7,7 +7,7 @@
 //! （`reset_api_providers()`）；注册表是进程全局状态，因此本文件只有一个测试，避免并行
 //! 测试互相覆盖。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

@@ -8,7 +8,7 @@
 //! - 流中途的失败由 bedrock 自己的 for-await 抛出：不补 hint、不补 `$metadata`，
 //!   诊断里的 requestId 来自 onResponse 记录的 fallback。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

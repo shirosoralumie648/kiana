@@ -3,7 +3,7 @@
 //! 对应 packages/env/test/terminal.test.ts（7 个用例，逐条移植）；另有一条不经过行规程缓冲的
 //! 全速输入顺序回归（`delivers_input_in_arrival_order_at_full_speed`），理由见 `keeps_input_in_order`。
 
-mod common;
+use crate::common;
 
 use common::{Daemon, TempDir, assert_error};
 use serde_json::json;

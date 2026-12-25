@@ -7,7 +7,7 @@
 //! * yield 契约的装配输出进入终态；
 //! * `spawn_named_subagent` 能从内建定义加载并完成一次 run。
 
-mod common;
+use crate::common;
 #[path = "subagent_runner/worker_background.rs"]
 mod worker_background;
 

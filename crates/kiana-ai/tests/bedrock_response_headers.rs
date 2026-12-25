@@ -3,8 +3,6 @@
 //! TS 用 `node:http` 返回 200 + `application/vnd.amazon.eventstream` 空 body；Rust 侧用
 //! wiremock。服务器故意返回空事件流：断言 onResponse 在消费流之前仍然触发。
 
-mod common;
-
 use std::sync::{Arc, Mutex};
 
 use kiana_ai::api::bedrock_converse_stream::{BedrockOptions, stream};

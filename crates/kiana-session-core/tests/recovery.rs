@@ -9,7 +9,7 @@
 //! - 分类先于修复，分类/计划不修改 transcript；
 //! - 非尾部悬挂调用只在请求视图补结果。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

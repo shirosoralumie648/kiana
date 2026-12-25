@@ -16,7 +16,7 @@ async fn session(root: &Path, patch: bool, enabled: Option<bool>) -> AgentSessio
     let cwd = root.to_str().unwrap();
     let mut lsp = json!({"servers": {"fixture": {
         "command": std::env::current_exe().unwrap(),
-        "args": ["--exact", "edit_diagnostic_server"],
+        "args": ["--exact", test_name!("edit_diagnostic_server")],
         "env": {(SERVER_ENV): "1"},
         "fileExtensions": [".kianadiag"],
     }}});

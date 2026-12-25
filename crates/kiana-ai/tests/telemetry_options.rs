@@ -5,7 +5,7 @@
 //! `registerImagesApiProvider` / 全局 `generateImages`（images registry 单元已合入）与
 //! `Models.generateImages` 两条分派路径都覆盖。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::{Arc, Mutex};
 

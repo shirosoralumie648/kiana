@@ -4,8 +4,6 @@
 //! 它们验证的是 openai-completions 适配层发出的 `reasoning.effort`；`src/api/openai-completions.ts`
 //! 属于 provider 适配器单元，本单元只移植目录侧的映射函数。
 
-mod model_data_support;
-
 use kiana_ai::model_catalog::reasoning_options::{
     OpenRouterReasoningMetadata, get_openrouter_thinking_level_map,
 };

@@ -1,4 +1,4 @@
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::cell::RefCell;
 use std::fs;
@@ -329,7 +329,11 @@ async fn read_token_env_override() {
     const CHILD: &str = "READ_TEXT_TOKEN_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "read_token_env_override", "--nocapture"])
+            .args([
+                "--exact",
+                test_name!("read_token_env_override"),
+                "--nocapture",
+            ])
             .env(CHILD, "1")
             .env("KIANA_FILE_READ_MAX_OUTPUT_TOKENS", "1")
             .output()

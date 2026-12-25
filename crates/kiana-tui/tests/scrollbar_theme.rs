@@ -1,5 +1,6 @@
 //! `scrollbar-theme.test.ts` 的逐条移植（`it.each` 展开成两条用例）。
 
+#[path = "theme_common/mod.rs"]
 mod theme_common;
 
 use std::sync::Arc;

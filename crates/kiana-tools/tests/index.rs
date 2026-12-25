@@ -4,7 +4,7 @@
 //! contribution 对齐、session 环境提示条件化）、`test/builtin-tool-strict-mode.test.ts`
 //! （严格采样集合与显式 opt-out 在 wrap 后保留）、以及工具集合的成员/键序。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use kiana_ai::types::ConstrainedSampling;
 use kiana_tools::definition::wrap_tool_definition;

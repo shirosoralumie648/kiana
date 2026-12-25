@@ -7,7 +7,7 @@
 //! 4. 未启用时不会创建 `.kiana/memory`。
 #![allow(clippy::too_many_arguments)]
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::time::{Duration, SystemTime};

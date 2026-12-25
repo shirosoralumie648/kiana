@@ -1,6 +1,6 @@
 //! WP05-S4a：通过真实 shell 验证持久 cwd、目录重置和退出码。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -186,7 +186,7 @@ async fn assert_sandbox_cwd_capture(backend: kiana_sandbox::SandboxType) {
     // 保持文件系统隔离，兼容禁止创建网络命名空间的测试环境。
     let policy = SandboxPolicy::workspace_write(&writable).with_network_access(true);
     let Ok(sandbox) = SandboxManager::with_type(backend, policy, &fixture.project) else {
-        eprintln!("Workspace sandbox backend {backend:?} is unavailable");
+        eprintln!("skipping: sandbox backend {backend:?} is unavailable");
         return;
     };
     eprintln!("Testing cwd capture with {backend:?}");

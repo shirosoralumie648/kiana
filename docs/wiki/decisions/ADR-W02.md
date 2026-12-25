@@ -43,9 +43,9 @@
 下列现有回归覆盖第二写者、进程退出、旧快照、重写与宿主入口，其中跨进程测试使用真实子进程。
 
 ```bash
-cargo test -p kiana-session-core --test session_writer_lease
-cargo test -p kiana-session-core --test session_atomic_write
-cargo test -p kiana-host --test host_second_writer
+cargo test -p kiana-session-core --tests -- session_writer_lease::
+cargo test -p kiana-session-core --tests -- session_atomic_write::
+cargo test -p kiana-host --tests -- host_second_writer::
 cargo test -p kiana-session --lib durable_store::tests
 cargo test -p kiana-core --lib storage::file_durability::tests::writer_lock_is_exclusive_across_processes
 ```

@@ -3,8 +3,7 @@
 //! TS 的断言是真实 API 上的多轮工具调用（需要 Anthropic/Bedrock 凭据），因此标为
 //! `#[ignore]`；离线部分断言 `interleaved-thinking-2025-05-14` beta 的发送条件。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use harness::{MockHttpClient, MockResponse, context};
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, stream};

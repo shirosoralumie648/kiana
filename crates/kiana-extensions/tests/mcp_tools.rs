@@ -1,7 +1,7 @@
 //! 移植 TS `test/mcp-extension.test.ts` 的 `describe("MCP tools")`（6 个 it），
 //! 并直接锁定 §8.4 第 5/6 条的 $ref 重定位、工具名冲突与 20KB 截断细节。
 
-mod mcp_core_support;
+use crate::mcp_core_support;
 
 use std::sync::{Arc, Mutex};
 

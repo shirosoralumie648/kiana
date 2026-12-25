@@ -1,6 +1,6 @@
 //! WP09 的提问工具输入、结果和会话生命周期契约。
 
-mod common;
+use crate::common;
 
 use std::any::Any;
 use std::sync::Arc;

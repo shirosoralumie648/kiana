@@ -1,5 +1,6 @@
 [package]
 name = "kiana-agent-core"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -63,3 +64,6 @@ kiana-ai = { workspace = true }
 icu_datetime = { workspace = true }
 icu_time = { workspace = true }
 icu_locale = { workspace = true }
+
+[[test]]
+name = "suite"

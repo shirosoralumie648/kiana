@@ -4,8 +4,6 @@
 //! （`/model/<encoded>/converse-stream`）；旧实现把整个命令输入 stringify 成 body，
 //! 于是每个请求体都以 `{"modelId":...}` 开头。
 
-mod common;
-
 use kiana_ai::api::bedrock_converse_stream::{BedrockOptions, stream};
 use kiana_ai::types::{
     Context, Message, Model, ModelInputModality, StreamOptions, UserContent, UserMessage, UserRole,

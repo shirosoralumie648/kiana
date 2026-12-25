@@ -1,7 +1,6 @@
 //! `anthropic-opus-4-8-smoke.test.ts` 的 Rust 移植（真实 API，`#[ignore]`）。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, stream};
 use kiana_ai::types::{Model, UserMessage, UserRole};

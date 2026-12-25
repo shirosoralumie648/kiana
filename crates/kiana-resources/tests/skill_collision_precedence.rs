@@ -3,8 +3,7 @@
 //!
 //! 用户/项目的自动发现技能必须优先于包内技能；冲突诊断把包内技能记为 loser。
 
-#[path = "resource_loader_support/mod.rs"]
-mod support;
+use crate::resource_loader_support as support;
 
 use std::path::Path;
 

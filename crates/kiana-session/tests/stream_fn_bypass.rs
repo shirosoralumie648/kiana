@@ -3,7 +3,7 @@
 //! 守卫在 Agent 层重包装宿主函数；恢复会话自己的包装不重复包装。所有失败用例
 //! 断言 provider 零请求。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

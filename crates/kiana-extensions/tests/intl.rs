@@ -4,7 +4,7 @@
 //! ja/ko/de/da/es/pl/tr/nl 的零填充/分隔符差异记录在 §7.4（见
 //! [`KNOWN_LOCALE_DIFFERENCES`]），不比字节。
 
-mod support;
+use crate::support;
 
 use kiana_extensions::loader::js_host;
 use support::Harness;

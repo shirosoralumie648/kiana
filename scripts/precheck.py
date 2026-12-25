@@ -43,6 +43,14 @@ def plan(files, checks):
     return picked
 
 
+def program_of(crate, test, root):
+    """The compiled program that holds tests/<test>.rs, and the test name prefix in it."""
+    for entry in sorted((root / "crates" / crate / "tests").glob("suite*.rs")):
+        if re.search(rf"^mod {test};", entry.read_text(encoding="utf-8"), re.M):
+            return entry.stem, test + "::"
+    return test, None
+
+
 def reading_tests(files, root):
     """Rust tests that name a changed document, workflow or script. Without this only CI would run them."""
     found = {}
@@ -57,9 +65,17 @@ def reading_tests(files, root):
                 tests, hit = found.setdefault(test[1], (set(), set()))
                 tests.add(test[2])
                 hit.add(name)
-    return [({"name": f"{crate} 里读这些文件的测试", "tier": COMPILE,
-              "run": ["cargo", "test", "--locked", "-p", crate, *(w for t in sorted(tests) for w in ("--test", t))]},
-             sorted(hit)) for crate, (tests, hit) in sorted(found.items())]
+    picked = []
+    for crate, (tests, hit) in sorted(found.items()):
+        programs = sorted({program_of(crate, t, root) for t in tests}, key=lambda p: (p[0], p[1] or ""))
+        # A filter applies to every program in the command, so programs that run whole get their own.
+        for title, group in (("", [p for p in programs if not p[1]]), ("（入口里的）", [p for p in programs if p[1]])):
+            if group:
+                names = [w for name in sorted({p[0] for p in group}) for w in ("--test", name)]
+                filters = ["--", *(p[1] for p in group)] if group[0][1] else []
+                picked.append(({"name": f"{crate} 里读这些文件的测试{title}", "tier": COMPILE,
+                                "run": ["cargo", "test", "--locked", "-p", crate, *names, *filters]}, sorted(hit)))
+    return picked
 
 
 def needed(files, root):
@@ -269,16 +285,17 @@ def main():
         for item, hit in picked:
             print(f"[{item['tier']}] {item['name']}：{shown(item, hit)}")
         return 0
+    hints = [hint["text"] for hint in json.loads((root / devloop.CHECKS).read_text(encoding="utf-8"))["提醒"]
+             if any(devloop.matches(f, hint["paths"]) for f in files)]
     if not picked:
-        print("没有改动，或者这些文件不需要检查。")
+        print("没有改动，或者这些文件不需要检查。" + "".join(f"\n  ! {hint}" for hint in hints))
         return 0
     print(f"改了 {len(files)} 个文件，要跑 {len(picked)} 项：")
     started = time.monotonic()
     results = execute(picked, root)
     seconds = time.monotonic() - started
-    for hint in json.loads((root / devloop.CHECKS).read_text(encoding="utf-8"))["提醒"]:
-        if any(devloop.matches(f, hint["paths"]) for f in files):
-            print(f"  ! {hint['text']}")
+    for hint in hints:
+        print(f"  ! {hint}")
     gap = toolchain_gap(root) if any(item["run"][0] == "cargo" for item, _ in picked) else None
     if gap:
         print(f"  ! {gap}")

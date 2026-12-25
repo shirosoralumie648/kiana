@@ -1,4 +1,4 @@
-mod session_support;
+use crate::session_support;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

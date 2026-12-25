@@ -44,7 +44,7 @@ impl Fixture {
     fn config(&self, scenario: &str) -> LspServerConfig {
         let executable = std::env::current_exe().unwrap();
         let mut config = LspServerConfig::new(executable.to_str().unwrap());
-        config.args = vec!["--exact".into(), "fake_lsp_server_entry".into()];
+        config.args = vec!["--exact".into(), test_name!("fake_lsp_server_entry").into()];
         config.file_extensions = vec![".rs".into()];
         config.env.insert(SCENARIO.to_owned(), scenario.to_owned());
         config

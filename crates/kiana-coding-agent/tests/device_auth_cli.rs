@@ -290,7 +290,7 @@ async fn cli_pairs_over_loopback_without_printing_or_persisting_secrets() {
         Ok(listener) => listener,
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
             eprintln!(
-                "loopback TCP bind unavailable ({error}). In-memory protocol tests cover the pairing state machine."
+                "skipping: loopback TCP is unavailable ({error}). In-memory protocol tests cover the pairing state machine."
             );
             return;
         }

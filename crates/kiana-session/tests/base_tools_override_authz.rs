@@ -3,7 +3,7 @@
 //! 授权决策不能只看工具名。一个被宿主覆盖的 `read` 仍是外部实现，必须按
 //! 非内建分类走 Ask/Deny；未覆盖的内建 `read` 在工作区内仍应正常允许。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,7 +1,6 @@
 //! Request-boundary checks for the Work context compiler using the faux provider.
-mod common;
-#[path = "common/large_stack.rs"]
-mod large_stack;
+use crate::common;
+use crate::large_stack;
 
 use std::sync::{Arc, Mutex};
 

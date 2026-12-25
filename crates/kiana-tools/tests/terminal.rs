@@ -9,7 +9,7 @@
 //!
 //! TS: packages/env/test/terminal.test.ts
 
-mod remote_common;
+use crate::remote_common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

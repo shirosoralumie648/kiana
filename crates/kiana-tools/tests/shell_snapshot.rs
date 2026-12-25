@@ -1,6 +1,6 @@
 //! WP05-S3：通过真实 Bash 验证快照生成、复用与重建。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

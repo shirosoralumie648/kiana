@@ -1,4 +1,4 @@
-mod ops_support;
+use crate::ops_support;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

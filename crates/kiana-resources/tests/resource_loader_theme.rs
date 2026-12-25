@@ -6,8 +6,7 @@
 
 #![cfg(feature = "tui")]
 
-#[path = "resource_loader_support/mod.rs"]
-mod support;
+use crate::resource_loader_support as support;
 
 use std::path::Path;
 

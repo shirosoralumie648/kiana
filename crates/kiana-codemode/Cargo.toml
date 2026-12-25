@@ -1,5 +1,6 @@
 [package]
 name = "kiana-codemode"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -46,3 +47,6 @@ quickjs = []
 # not supported 错误的构造入口。本 feature 保留为空开关，供阶段 8 之后引入 wasm32 目标时
 # 替换实现；打开与否不改变公开面。
 cloudflare = []
+
+[[test]]
+name = "suite"

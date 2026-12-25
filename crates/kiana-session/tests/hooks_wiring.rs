@@ -4,7 +4,7 @@
 //! PreToolUse 改写先于权限判断、hook deny 只出现一次、PostToolUse feedback 合并、
 //! Stop deny 续回合、审计记录，以及 `tools.applyPatch.models` 的工具路由。
 
-mod common;
+use crate::common;
 
 use common::{
     Harness, HarnessOptions, create_harness, faux_text_response, run, settings_from_json,

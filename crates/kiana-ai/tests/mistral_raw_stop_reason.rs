@@ -1,7 +1,5 @@
 //! `test/mistral-raw-stop-reason.test.ts` 的移植。
 
-mod common;
-
 use kiana_ai::api::mistral_conversations::{MistralOptions, stream};
 use kiana_ai::types::{
     Context, Message, Model, ModelInputModality, StreamOptions, UserContent, UserMessage, UserRole,

@@ -10,7 +10,7 @@
 //!
 //! `createHash("sha256").digest("base64url")` 的 PKCE 断言用 `sha2` + `base64` 复刻。
 
-mod support;
+use crate::support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

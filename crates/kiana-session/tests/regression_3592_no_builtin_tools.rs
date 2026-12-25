@@ -1,7 +1,7 @@
 //! regression #3592: `noTools: "builtin"` 保留扩展工具启用。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::Arc;
 

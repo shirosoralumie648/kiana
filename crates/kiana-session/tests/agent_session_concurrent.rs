@@ -4,7 +4,7 @@
 //! 的可观察状态。用例 6/7（tool_call 事件等待 message_end 结算、慢 handler 的持久化顺序）
 //! 由 `regression_1717_2113_event_settlement.rs` 的两个同名断言覆盖。
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

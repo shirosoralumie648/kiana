@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use common::{Daemon, EVENT, RESULT, TempDir};
 use kiana_env::bash_session::{

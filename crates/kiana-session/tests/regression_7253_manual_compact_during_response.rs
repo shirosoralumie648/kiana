@@ -1,6 +1,6 @@
 //! `test/suite/regressions/7253-manual-compact-during-response.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

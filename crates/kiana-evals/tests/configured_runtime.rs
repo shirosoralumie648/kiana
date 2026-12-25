@@ -3,8 +3,7 @@
 //! 使用 `tempfile` 创建 agentDir（models.json / auth.json / models-store.json 都落在其中），
 //! 并只与 127.0.0.1 上的 acme fixture 通信，不使用真实 key。
 
-#[path = "support/acme_server.rs"]
-mod acme_server;
+use crate::acme_server_support as acme_server;
 #[path = "support/configured_runtime.rs"]
 mod configured_runtime;
 

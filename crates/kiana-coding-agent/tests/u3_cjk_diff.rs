@@ -12,7 +12,7 @@ fn highlights_only_changed_chinese_tokens_and_aligns_numbered_rows() {
             child
                 .args([
                     "--exact",
-                    "highlights_only_changed_chinese_tokens_and_aligns_numbered_rows",
+                    test_name!("highlights_only_changed_chinese_tokens_and_aligns_numbered_rows"),
                 ])
                 .env(MODE, mode)
                 .env_remove("FORCE_COLOR")

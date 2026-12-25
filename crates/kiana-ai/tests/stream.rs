@@ -16,7 +16,7 @@
 //! 已知跳过：TS 的 `it.skip`（Xiaomi 的流式 usage 上游缺陷、图片多模态融合缺陷）在这里
 //! 由 `KIANA_RUN_KNOWN_BROKEN` 环境变量控制——未设置时与 `it.skip` 一样不执行。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{complete, get_model, stream};
 use kiana_ai::types::*;

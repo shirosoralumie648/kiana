@@ -1,7 +1,7 @@
 //! Exercise reconnect through two independent daemon launches and real child processes.
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use common::{Daemon, EVENT, RESULT, TempDir};
 use serde_json::{Value, json};

@@ -55,9 +55,9 @@
 
 ```bash
 cargo test -p kiana-codemode --lib wasm::cache_tests
-cargo test -p kiana-codemode --test vm
-cargo test -p kiana-codemode --test execution
-cargo test -p kiana-extensions --test codemode_worker_admission
+cargo test -p kiana-codemode --tests -- vm::
+cargo test -p kiana-codemode --tests -- execution::
+cargo test -p kiana-extensions --tests -- codemode_worker_admission::
 ```
 
 发布 `PTC-01` 通过真实 CLI/Provider 记录比较同一任务的 20 次以上读/搜聚合与原子工具调用，PRD 门槛为输入 token 至少减少 50%，典型批处理规格目标为 70%。另验证冷启动独立计时、跨进程命中小于 50 ms、双档指纹、文件篡改和并发原子填充、OS 边界拒绝、真实 `PreToolUse` 与交互审批等待/取消、旧审批拒绝、连续两次有效脚本错误后降级，以及内存、CPU 和回调次数上限。检查最终 Provider 载荷仅含允许的有界输出，记录命令、真实环境、退出码和脱敏审计。文档验收不计为产品通过，这组产品门禁为 `UNVERIFIED`。

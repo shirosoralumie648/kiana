@@ -9,8 +9,7 @@
 //! 为 `undefined`。本测试按 Rust 架构断言（无错误、无警告、成功加载），并在交付报告中单列。
 #![cfg(feature = "runtime")]
 
-#[path = "fixtures/extensions/support.rs"]
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 

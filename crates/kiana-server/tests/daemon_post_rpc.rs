@@ -355,7 +355,7 @@ async fn endpoint_reports_local_writer_unavailable_and_rejects_wildcard_listener
                 std::env::var("KIANA_TEST_REQUIRE_DAEMON_SOCKET").as_deref(),
                 Ok("1")
             );
-            eprintln!("kernel pre-bound wildcard listener check unavailable: {error}");
+            eprintln!("skipping the pre-bound wildcard listener check: {error}");
         }
         Err(error) => panic!("{error}"),
     }

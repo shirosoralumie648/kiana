@@ -4,7 +4,7 @@
 //! `tools` 只允许 `nested_probe`，`disallowedTools` 明确禁止 `echo`。嵌套调用必须
 //! 被拒绝，而不是落到父会话工具表执行。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

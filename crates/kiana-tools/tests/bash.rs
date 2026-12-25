@@ -8,7 +8,7 @@
 //! 这样节流、脚注、structuredContent 都是确定性的。黄金文件由 TS 参考生成
 //! （`tests/fixtures/search-shell/behavior.golden.json`）。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1002,7 +1002,9 @@ fn bash_spawn_context_scrubs_sensitive_host_environment() {
     let exe = std::env::current_exe().expect("current test binary");
     let output = std::process::Command::new(exe)
         .arg("--exact")
-        .arg("child_bash_spawn_context_scrubs_sensitive_host_environment")
+        .arg(test_name!(
+            "child_bash_spawn_context_scrubs_sensitive_host_environment"
+        ))
         .arg("--nocapture")
         .env(ENV_SCRUB_CHILD, "1")
         .env("ACME_API_TOKEN", "token-value")

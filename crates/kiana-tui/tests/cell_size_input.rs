@@ -7,8 +7,7 @@
 //! [`get_cell_dimensions`]。断言与 TS 相同：启动时的 cell-size 查询不影响裸 ESC 的转发；
 //! `CSI 6;h;w t` 被消费、**全局单元格尺寸**更新为 10x20，且后续输入照常到达聚焦组件。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::rc::Rc;

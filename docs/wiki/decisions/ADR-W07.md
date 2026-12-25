@@ -38,10 +38,11 @@
 ## 可执行验证门禁
 
 ```bash
-cargo test --locked -p kiana-session --test background_durable --test background_concurrency --test background_limits --test w18_worker_resilience
+cargo test --locked -p kiana-session --tests -- background_durable:: w18_worker_resilience::
+cargo nextest run --locked -p kiana-session --test background_concurrency --test background_limits
 cargo test --locked -p kiana-core --lib storage::workflow_checkpoint::tests
-cargo test --locked -p kiana-env --test exec --test hardening --test pty
-cargo test --locked -p kiana-tools --test remote --test resource_lifecycle
+cargo test --locked -p kiana-env --tests -- exec:: hardening:: pty::
+cargo test --locked -p kiana-tools --tests -- remote:: resource_lifecycle::
 ```
 
 发布门禁在对应 integration targets 覆盖主控进程退出、SSH 断线超过旧版 30 秒阈值后的重复重连、宿主崩溃、取消与晚到终态竞争、输出尾端重传、PID 复用、额度耗尽与截断、含孙进程树回收。检查有效租约下任务持续且只运行一次，租约/授权终止后进程不残留，不明副作用进入人工对账，终态及通知只提交一次。三平台分别收集真实进程退出与资源记录，并按 `REM-01` 在真实 SSH 链路断网超过 60 秒后确认任务仍在运行且输出可按水位续传。

@@ -313,7 +313,7 @@ async fn stale_while_error_serves_previous_value() {
         let output = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "stale_while_error_serves_previous_value",
+                test_name!("stale_while_error_serves_previous_value"),
                 "--nocapture",
             ])
             .env(CHILD, "1")

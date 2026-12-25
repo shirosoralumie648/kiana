@@ -1,6 +1,6 @@
 //! `regressions/5109-exclude-tools.test.ts` 的 Rust 移植（regression #5109）。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

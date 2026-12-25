@@ -2,7 +2,7 @@
 //!
 //! TS 仓库没有直接对应测试文件；这里的断言来自导出格式的冻结契约。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

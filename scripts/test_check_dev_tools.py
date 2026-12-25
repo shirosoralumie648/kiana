@@ -143,6 +143,24 @@ class Hooks(Repo):
         self.assertEqual(self.tool("precheck.py", "--plan", "--fast", "docs/read.md").stdout, "")
         self.assertIn("还没自查：x 里读这些文件的测试", self.push(ok=False).stderr)
 
+    def test_a_rust_test_inside_an_entry_file_runs_by_its_prefix(self):
+        (self.root / "docs").mkdir()
+        (self.root / "crates/x/tests").mkdir(parents=True)
+        self.write("docs/read.md", "one\n")
+        for name in ("a", "b", "alone"):
+            self.write(f"crates/x/tests/{name}.rs", 'const T: &str = include_str!("../../../docs/read.md");\n')
+        self.write("crates/x/tests/suite_one.rs", "mod a;\nmod b;\n")
+        self.commit()
+        plan = self.tool("precheck.py", "--plan", "docs/read.md").stdout
+        self.assertIn("cargo test --locked -p x --test suite_one -- a:: b::\n", plan)
+        self.assertIn("cargo test --locked -p x --test alone\n", plan)
+
+    def test_a_reminder_is_shown_even_without_any_check(self):
+        checks = json.loads((self.root / "scripts/precheck.json").read_text(encoding="utf-8"))
+        checks["提醒"] = [{"paths": ["ide/**"], "text": "在 ide/ 里跑 npm test"}]
+        self.write("scripts/precheck.json", json.dumps(checks))
+        self.assertIn("在 ide/ 里跑 npm test", self.tool("precheck.py", "ide/x.ts").stdout)
+
     def test_unchecked_commit_cannot_reach_the_stable_branch(self):
         self.write("a.txt", "好\n")
         self.commit()

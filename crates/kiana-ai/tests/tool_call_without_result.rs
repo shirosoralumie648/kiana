@@ -7,7 +7,7 @@
 //! 文本或新的 toolCall 至少有一个，且 `stopReason ∈ {stop, toolUse}`。
 //! 环境变量缺失时与 `skipIf` 一样跳过；`retry: 3` 由调用方重试。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{complete, get_model};
 use kiana_ai::types::*;

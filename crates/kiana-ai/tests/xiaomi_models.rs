@@ -3,8 +3,7 @@
 //! `getModels(provider)` → `providers::all::get_builtin_models`；
 //! `streamSimple` + `onPayload` 的 payload 捕获同 `baseten-models.test.ts`（mock HTTP）。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::{Arc, Mutex};
 

@@ -24,7 +24,7 @@ use kiana_extensions::{loader, runner::ExtensionRunner};
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::{Value, json};
 
-mod mcp_extension_support;
+use crate::mcp_extension_support;
 
 struct Project {
     _root: tempfile::TempDir,

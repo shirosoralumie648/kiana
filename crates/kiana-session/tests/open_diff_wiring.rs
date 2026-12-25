@@ -1,6 +1,6 @@
 //! 验证内建写入工具的 IDE 差异确认和权限顺序。
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::sync::{Arc, Mutex};

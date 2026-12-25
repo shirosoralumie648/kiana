@@ -3,7 +3,7 @@
 //! TS 源：`test/agent-session-auto-compaction-queue.test.ts` 与
 //! `test/suite/regressions/9340-9777-auto-compaction-cancellation.test.ts` 的关键路径。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ext_api::events::{

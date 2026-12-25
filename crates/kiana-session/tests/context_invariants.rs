@@ -2,7 +2,7 @@
 //!
 //! 全部用例断言“失败时零 provider 请求”，且不依赖 `--permission-mode bypass`。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::types::AgentMessage;

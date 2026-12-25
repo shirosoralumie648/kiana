@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use kiana_telemetry::otel::{
     AnyValue, ArrayValue, KeyValue, KvlistValue, OtlpExporter, OtlpSignalConfig, TelemetrySettings,

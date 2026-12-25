@@ -58,11 +58,11 @@ Worker 回执证明某次执行作了哪些尝试。验收须由独立验证者�
 当前仓库回归入口，分别检查旧会话验收、裁决写权、组合候选和协议 CAS。
 
 ```bash
-cargo test -p kiana-session --test verify_gate
-cargo test -p kiana-session --test work_d0_verification
-cargo test -p kiana-evals --test work_d3_incumbent_composite
-cargo test -p kiana-session-core --test work_protocol_contract
-cargo test -p kiana-server --test protocol_v3_leases_and_cas
+cargo test -p kiana-session --tests -- verify_gate::
+cargo test -p kiana-session --tests -- work_d0_verification::
+cargo test -p kiana-evals --tests -- work_d3_incumbent_composite::
+cargo test -p kiana-session-core --tests -- work_protocol_contract::
+cargo test -p kiana-server --tests -- protocol_v3_leases_and_cas::
 ```
 
 发布 `WORK-01` / `VER-01` 须在真实 CLI/Protocol v3 和独立验证进程上，以三个隔离 Worktree 构造各自通过、无冲突合并后断言失败的组合，提交通过的修复组合并重验。另走缺环境、主动跳过、证据补齐、晚到旧回执、CAS 冲突、同键重试、合规特批与政策拒绝场景。逐次检查 `work.command` 响应、`acceptance` 读视图和持久化事件，断言仅当前组合机器证据全绿可到 `Accepted`，修复与外部阻塞投影和表格一致，特批与撤销有完整审计。发布证据保留实际命令、退出码、环境和脱敏记录指针。本切片验收为文档检查，这组产品门禁为 `UNVERIFIED`。

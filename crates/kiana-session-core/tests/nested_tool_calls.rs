@@ -4,7 +4,7 @@
 //! 结果，host 在返回前逐个转交给 runner 的 `onUpdate`（与 TS host 调用 `tool.execute` 的
 //! 可观察行为一致）。
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

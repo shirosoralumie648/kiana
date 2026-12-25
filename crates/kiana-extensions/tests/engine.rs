@@ -3,7 +3,7 @@
 //! 设计文档 §2.0–§2.7、§10.5；`docs/wiki/reference/ARCHITECTURE.md` §5 的 `engine/mod.rs` / `engine/limits.rs`。
 //! TS 对应物：无（Node/jiti 由 V8 提供这些能力）。
 
-mod support;
+use crate::support;
 
 use std::time::{Duration, Instant};
 

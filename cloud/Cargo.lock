@@ -871,7 +871,6 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "ryu",
- "serde",
  "serde_json",
  "thiserror",
 ]

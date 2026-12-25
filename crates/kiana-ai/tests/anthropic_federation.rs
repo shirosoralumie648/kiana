@@ -3,8 +3,7 @@
 //! TS 用 mock SDK 断言构造参数；Rust 侧没有 SDK，直接断言 [`get_anthropic_federation`]
 //! 的配置与请求头（federation 的 token 交换由本模块自行实现，见 `anthropic_federation_sdk.rs`）。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use harness::{MockHttpClient, MockResponse, context};
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, get_anthropic_federation, stream};

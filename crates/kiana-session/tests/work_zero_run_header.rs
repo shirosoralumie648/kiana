@@ -4,7 +4,7 @@
 //! objective、constraints 与 acceptance criteria。这里用 faux provider 捕获真实
 //! 组装后的请求体，断言它是 `source="user_data"` 的 user 消息，而不是 system。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

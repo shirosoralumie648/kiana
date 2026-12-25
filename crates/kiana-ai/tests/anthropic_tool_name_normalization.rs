@@ -3,8 +3,7 @@
 //! 使用本地 HTTP 夹具检查开发者密钥调用的工具名称，
 //! 并把真正的联网用例标为 `#[ignore]`。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use harness::{MockHttpClient, MockResponse, context_with_tools};
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, stream};

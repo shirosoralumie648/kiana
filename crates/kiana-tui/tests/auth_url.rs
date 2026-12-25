@@ -1,6 +1,6 @@
 //! `AuthUrlComponent` 的组件级测试（对应 TS `auth-url-copy.test.ts` 的相关断言）。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use std::cell::RefCell;
 use std::rc::Rc;

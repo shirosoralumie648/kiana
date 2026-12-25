@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-mod session_support;
+use crate::session_support;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

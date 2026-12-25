@@ -893,8 +893,7 @@ async fn allows_a_shortcut_when_the_reserved_action_no_longer_uses_the_default_k
 // 回归：loader 的 command / shortcut 错误上报器
 // ===========================================================================
 
-#[path = "fixtures/extensions/support.rs"]
-mod support;
+use crate::support;
 
 /// 回归（major）：`ExtensionRunner::new` 必须安装 loader 的错误上报器；命令 handler 的
 /// rejection 到达 `onError` 时带 TS 的 `extensionPath: "command:<name>"` / `event: "command"`

@@ -4,7 +4,7 @@
 //! 子代理调用一次 shell 工具，`tests_passed` 验收从运行时执行记录判定为 `Passed`，
 //! 同时验证 WorkEvent 顺序、MemoryWorkStore 持久化与 WorkResult 终态。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

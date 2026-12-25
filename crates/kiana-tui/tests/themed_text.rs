@@ -1,6 +1,6 @@
 //! `ThemedText` 的测试：直接移植 TS `themed-text.test.ts`。
 
-mod ui_kit_common;
+use crate::ui_kit_common;
 
 use std::cell::Cell;
 use std::rc::Rc;

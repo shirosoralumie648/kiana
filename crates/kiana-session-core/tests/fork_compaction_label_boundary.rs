@@ -1,6 +1,6 @@
 //! TS: `test/suite/regressions/8989-fork-compaction-label-boundary.test.ts`（1 例）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};

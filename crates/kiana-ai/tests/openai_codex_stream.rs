@@ -4,8 +4,7 @@
 //! [`harness::MockHttpClient`]（SSE）与本地 TCP 服务器（同一端口上按算法处理 HTTP 与
 //! WebSocket 升级），因此测试不依赖外网。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;

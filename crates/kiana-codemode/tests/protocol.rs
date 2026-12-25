@@ -13,10 +13,7 @@ use kiana_codemode::runtime::protocol::{
 use kiana_codemode::{CodemodeDuring, CodemodeOutputItem};
 use serde_json::json;
 
-#[path = "support/json.rs"]
-mod test_json;
-
-use crate::test_json::serialize_json;
+use crate::json::serialize_json;
 
 // 守卫只检查对象与 `type` 标签（TS 的 `isWorkerToHostMessage`）。
 #[test]
@@ -320,7 +317,7 @@ fn worker_data_wraps_start_data() {
 // 写入 journal / wire 的文本；这是当前稳定契约，改动需同步黄金值。
 // ---------------------------------------------------------------------------
 mod json_text_golden {
-    use crate::test_json::serialize_json;
+    use crate::json::serialize_json;
     use kiana_codemode::runtime::protocol::{
         HostResult, HostToWorkerMessage, VmDeterministic, VmStartData,
     };
@@ -540,7 +537,7 @@ mod json_text_golden {
     // `1e21`、`2^53` 附近、次正规数、最大有限数；键集合覆盖整数索引、前导零、`4294967295`、
     // 负数、非 ASCII 与插入序。
     mod differential_corpus {
-        use crate::test_json::serialize_json;
+        use crate::json::serialize_json;
         use kiana_codemode::runtime::protocol::{HostResult, HostToWorkerMessage, VmStartData};
         use kiana_codemode::types::CodemodeOutcomeErr;
         use kiana_codemode::{CodemodeCall, CodemodeCallStatus, CodemodeStoreWrites};

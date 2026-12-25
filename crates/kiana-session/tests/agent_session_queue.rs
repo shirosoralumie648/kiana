@@ -5,7 +5,7 @@
     clippy::collapsible_if
 )]
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

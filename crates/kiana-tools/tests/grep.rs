@@ -5,7 +5,7 @@
 //! Unix 上的外部 `rg` 由 `with_fake_tool` 放进 `KIANA_CODING_AGENT_DIR/bin`；黄金文件由 TS
 //! 参考生成（`tests/fixtures/search-shell/behavior.golden.json`）。
 
-mod search_shell_test_support;
+use crate::search_shell_test_support;
 
 #[cfg(unix)]
 use std::path::Path;

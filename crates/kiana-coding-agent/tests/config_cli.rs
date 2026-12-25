@@ -134,7 +134,7 @@ async fn invalid_config_exits_one() {
     let provider = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => Some(MockServer::builder().listener(listener).start().await),
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            eprintln!("mock provider request count unavailable: {error}");
+            eprintln!("skipping the mock provider request count: {error}");
             None
         }
         Err(error) => panic!("bind mock provider: {error}"),

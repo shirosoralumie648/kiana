@@ -48,8 +48,8 @@ PRD 的 `cloud/kiana-worker` 指历史部署路径。该记录形成时，云服
 以下是现有的线契约和云测试入口。`npm run test:worker` 在独立云仓执行。
 
 ```bash
-cargo test --locked -p kiana-sdk --test cloud_mesh_contracts
-cargo test --locked -p kiana-server --test mesh_client --test mesh_live_e2e
+cargo test --locked -p kiana-sdk --tests -- cloud_mesh_contracts::
+cargo test --locked -p kiana-server --tests -- mesh_client:: mesh_live_e2e::
 在独立的 `kiana-cloud` 工作区运行 `npm run test:worker`。
 ```
 

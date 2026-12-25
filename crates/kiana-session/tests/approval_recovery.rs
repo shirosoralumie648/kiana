@@ -3,7 +3,7 @@
 //! 模拟“已批准、dispatch 已写、进程在执行中崩溃”的持久状态：恢复必须写
 //! `outcome_unknown`、把 Work 置为 `NeedsManualReconciliation`，且不自动重放。
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 

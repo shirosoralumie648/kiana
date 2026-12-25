@@ -3,7 +3,7 @@
 //! 全部用例走真实子代理 Work 路径（durable WorkStore + PermissionEngine Ask），
 //! 不依赖 `--permission-mode bypass`，并断言拒绝/过期时工具不执行。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

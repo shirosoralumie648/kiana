@@ -1,5 +1,6 @@
 [package]
 name = "kiana-policy"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -32,3 +33,6 @@ insta = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = { workspace = true }
+
+[[test]]
+name = "suite"

@@ -4,8 +4,7 @@
 //! fixture 由 `/home/ctyun/kiana-work/upstream-reference` 的 node 直接运行 TS 源生成
 //! （`JSON.stringify(payload)` 的结果），因此同时校验键序与数字格式。
 
-#[path = "support/api_anthropic_codex.rs"]
-mod harness;
+use crate::api_anthropic_codex as harness;
 
 use std::sync::{Arc, Mutex};
 

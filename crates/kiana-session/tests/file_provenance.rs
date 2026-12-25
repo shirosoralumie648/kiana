@@ -269,7 +269,7 @@ fn ephemeral_and_in_memory_ledgers_enforce_zero_disk_guarantee() {
     let status = Command::new(std::env::current_exe().expect("test binary"))
         .args([
             "--exact",
-            "ephemeral_and_in_memory_ledgers_enforce_zero_disk_guarantee",
+            test_name!("ephemeral_and_in_memory_ledgers_enforce_zero_disk_guarantee"),
         ])
         .env(EPHEMERAL_CHILD_ENV, "1")
         .env("KIANA_EPHEMERAL", "1")

@@ -3,8 +3,6 @@
 //! TS 用可注入的 `fetch` 构造 Response/ReadableStream；Rust 侧实现一个可编程的
 //! [`HttpClient`]（返回任意状态/头/字节块，或永不返回）。
 
-mod common;
-
 use std::collections::VecDeque;
 #[allow(unused_imports)]
 use std::sync::atomic::AtomicUsize;

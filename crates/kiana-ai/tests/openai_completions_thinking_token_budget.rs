@@ -1,7 +1,6 @@
 //! `openai-completions-thinking-token-budget.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::types::{
     Context, Model, ModelInputModality, ModelThinkingLevel, SimpleStreamOptions, StreamOptions,

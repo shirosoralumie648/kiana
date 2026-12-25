@@ -6,7 +6,7 @@
 //! - "applies in-place edits to event.messages without a return value"：TS 依赖 JS 数组的就地
 //!   splice；Rust 的 Standard handler 收到的是 JSON 化副本，就地修改不会回传。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

@@ -1,6 +1,6 @@
 //! TS: `test/usage-totals.test.ts`（1 例）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::types::Usage;

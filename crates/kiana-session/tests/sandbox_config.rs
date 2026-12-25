@@ -1,4 +1,4 @@
-mod session_support;
+use crate::session_support;
 
 use std::path::{Path, PathBuf};
 
@@ -237,7 +237,7 @@ fn typed_disable_matrix() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "typed_disable_worker",
+            test_name!("typed_disable_worker"),
             "--ignored",
             "--nocapture",
         ])

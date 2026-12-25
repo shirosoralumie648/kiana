@@ -3,7 +3,7 @@
 //! 覆盖 `tools.test.ts` 的 write 用例、`file-mutation-queue.test.ts` 的
 //! 「中止的写入仍锁住队列」语义，以及 `tool-system-prompt-contributions` 的定义一致性。
 
-mod file_tools_test_support;
+use crate::file_tools_test_support;
 
 use std::fs;
 use std::sync::Arc;

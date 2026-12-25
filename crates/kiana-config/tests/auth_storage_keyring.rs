@@ -69,7 +69,7 @@ impl Fixture {
     fn child(&self, name: &str) -> Command {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
-            .args(["--exact", name])
+            .args(["--exact", test_name!(name)])
             .current_dir(self.dir.path())
             .env("KIANA_TEST_AUTH_PATH", &self.path)
             .env("KIANA_TEST_KEYRING_DIR", self.dir.path().join("keyring"));

@@ -4,8 +4,7 @@
 //! `test/extensions-discovery.test.ts` 的 `import ... from "@earendil-works/kiana-*"` 用例；
 //! 类型断言部分见 `virtual_module_identity.rs`，typebox 语义见 `typebox.rs`。
 
-#[path = "fixtures/virtual/support.rs"]
-mod virtual_support;
+use crate::virtual_support;
 
 use kiana_extensions::engine::JsEngine;
 use kiana_extensions::loader::js_host::JsHostConfig;
@@ -2134,7 +2133,7 @@ fn virtual_env_helpers_keep_process_credentials_out_of_extension_scope() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "virtual_env_helpers_keep_process_credentials_out_of_extension_scope",
+                test_name!("virtual_env_helpers_keep_process_credentials_out_of_extension_scope"),
             ])
             .env(CHILD_CASE, "1")
             .env("OPENAI_API_KEY", "test-process-value")

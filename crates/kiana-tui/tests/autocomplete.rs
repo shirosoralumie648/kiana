@@ -2021,7 +2021,7 @@ async fn invalid_process_locale_yields_no_file_suggestions() {
     let status = std::process::Command::new(exe)
         .args([
             "--exact",
-            "invalid_process_locale_yields_no_file_suggestions",
+            test_name!("invalid_process_locale_yields_no_file_suggestions"),
             "--nocapture",
         ])
         .env(CHILD_ENV, "1")

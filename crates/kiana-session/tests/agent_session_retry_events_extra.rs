@@ -2,7 +2,7 @@
 //!
 //! 已由 `agent_session_retry.rs` 覆盖：延迟 message_end 时 prompt 等待、重试后工具循环等待。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

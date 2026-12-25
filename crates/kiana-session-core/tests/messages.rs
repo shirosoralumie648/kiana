@@ -1,6 +1,6 @@
 //! `core/messages.ts` 的契约测试（spec `ca-session.md` §2.1/§2.2 与 ARCHITECTURE §4.9）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

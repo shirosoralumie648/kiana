@@ -3,8 +3,7 @@
 // `ModelRuntimeError`/`CredentialSynchronizationError` 的 Err 变体由冻结类型决定其大小。
 #![allow(clippy::result_large_err)]
 
-#[path = "fixtures/model_runtime/mod.rs"]
-mod support;
+use crate::model_runtime as support;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

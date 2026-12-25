@@ -1,4 +1,4 @@
-mod session_support;
+use crate::session_support;
 
 use std::fs;
 use std::sync::{Arc, Mutex};

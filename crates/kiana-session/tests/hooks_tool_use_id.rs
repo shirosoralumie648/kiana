@@ -1,4 +1,4 @@
-mod session_support;
+use crate::session_support;
 
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::providers::faux::{

@@ -1,6 +1,6 @@
 //! The real CLI must resolve a selected Go model without a generated models.json.
 
-mod ops_support;
+use crate::ops_support;
 
 use ops_support::{Workspace, code};
 use serde_json::json;

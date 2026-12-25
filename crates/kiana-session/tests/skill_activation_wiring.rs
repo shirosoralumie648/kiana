@@ -1,6 +1,6 @@
 //! 第 5 周：`/skill:<name>` 用户路径的激活、撤销与 TTL（会话级验收）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use indexmap::IndexMap;

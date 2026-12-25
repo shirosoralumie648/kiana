@@ -1,5 +1,5 @@
-mod common;
-mod session_support;
+use crate::common;
+use crate::session_support;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

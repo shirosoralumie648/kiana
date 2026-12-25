@@ -1,5 +1,6 @@
 [package]
 name = "kiana-mcp"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -45,3 +46,6 @@ kiana-sandbox = { workspace = true }
 # `tokio::time::pause`/`advance`（TS 的 `vi.useFakeTimers`）只在测试里用；
 # `features = ["test-util"]` 不会泄漏进库依赖（dev-dependencies 只在测试目标里参与特性合并）。
 tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "suite"

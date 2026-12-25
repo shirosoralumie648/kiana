@@ -3,7 +3,7 @@
 //!
 //! 每个用例先 `install_intl`（§9.2 第 3 步）再 `install`（第 4 步）。
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

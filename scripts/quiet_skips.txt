@@ -1,0 +1,6 @@
+# CI 里允许“说自己跳过了，但算通过”的测试。每行：测试全名，空格，原因。
+# scripts/check_quiet_skips.py 读这份清单。能在工作流里装好工具的，不要写在这里。
+kiana-extensions::suite_engine::ts_transpile::strips_the_example_corpus_without_diagnostics 对照用的 TypeScript 原版不在仓库里
+kiana-sandbox::suite::execution_policy::unavailable_bubblewrap_is_backend_unavailable_or_explicitly_skipped 测的是没有 bubblewrap 的机器，CI 装了
+kiana-tools::suite_shell::ssh_external::reaches_the_remote_system_through_its_default_shell 要一台外部 SSH 主机（KIANA_ENV_SSH_HOST）
+kiana-tools::suite_shell::ssh_external::remote_execution_env_over_ssh 要一台外部 SSH 主机（KIANA_ENV_SSH_HOST）

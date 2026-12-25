@@ -68,7 +68,7 @@ fn telemetry_and_updates_respect_their_own_offline_parsers() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "telemetry_and_updates_respect_their_own_offline_parsers",
+            test_name!("telemetry_and_updates_respect_their_own_offline_parsers"),
         ])
         .env(PROBE, "1")
         .env("KIANA_OFFLINE", "0")

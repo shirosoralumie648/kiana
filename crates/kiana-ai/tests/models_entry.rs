@@ -4,7 +4,7 @@
 //! 所有模块在编译期链接，因此那部分不可表达；这里保留其行为断言：
 //! `createModels()` 初始为空、`createProvider` 构建的 provider 能完成一次简单请求。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::Arc;
 

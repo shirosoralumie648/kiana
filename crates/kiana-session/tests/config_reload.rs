@@ -1,6 +1,6 @@
 //! WP03-S7b：外部配置变更的会话侧热加载（hooks 准入、信任门、事件与审计）。
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -3,7 +3,7 @@
 //! 覆盖：落盘回读后复核通过；篡改原始参数 → Mismatch；缺原始输出 → Unverifiable；
 //! 空证据 → 不算通过；旧账本（无原始引用）→ Unverifiable。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_ai::types::JsonValue;

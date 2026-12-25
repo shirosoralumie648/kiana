@@ -12,7 +12,7 @@
 //! - setup 失败 → `error` 事件 + `stopReason: "error"` 的合成消息（消息文本是稳定契约）；
 //! - `lazy_api` 在第一次 `stream` / `streamSimple` 之前不调用 `load()`，每次流都调用一次。
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

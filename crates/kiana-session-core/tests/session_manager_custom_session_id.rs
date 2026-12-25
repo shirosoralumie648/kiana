@@ -1,6 +1,6 @@
 //! TS: `test/session-manager/custom-session-id.test.ts`（13 例）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

@@ -1,6 +1,6 @@
 //! 第 9 周：telemetry 父子关系、flush 的 traces/logs/metrics 导出与 bash TRACEPARENT。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

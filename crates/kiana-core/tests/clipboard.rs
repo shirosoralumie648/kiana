@@ -865,7 +865,7 @@ fn osc52_writes_reach_stdout_immediately() {
 
     let executable = std::env::current_exe().expect("test executable");
     let mut child = std::process::Command::new(executable)
-        .args(["--exact", TEST_NAME, "--nocapture"])
+        .args(["--exact", test_name!(TEST_NAME), "--nocapture"])
         .env(HELPER_ENV, "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

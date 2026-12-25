@@ -1,5 +1,6 @@
 [package]
 name = "kiana-ai"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -103,3 +104,24 @@ chrono = { workspace = true }
 [[bin]]
 name = "kiana-ai"
 path = "src/bin/kiana-ai.rs"
+
+[[test]]
+name = "suite_anthropic"
+
+[[test]]
+name = "suite_models"
+
+[[test]]
+name = "suite_openai"
+
+[[test]]
+name = "suite_stream"
+
+[[test]]
+name = "build_script"
+
+[[test]]
+name = "catalog"
+
+[[test]]
+name = "streaming_tool_arguments_memory"

@@ -67,11 +67,11 @@
 以下是相关回归入口。是否通过需以对应提交的实际运行结果为准，faux provider 测试不等同于真实二进制或网络适配器验收。
 
 ```bash
-cargo test -p kiana-session --test work_compiler
-cargo test -p kiana-evals --test work_d2_compiler_concord --test work_d2_invalidation_strategies
-cargo test -p kiana-session --test work_context_projection --test memory_wiring_integration --test context_invariants
-cargo test -p kiana-server --test acp_stdio --test daemon_prompt_lifecycle
-cargo test -p kiana-sdk --test lifecycle
+cargo test -p kiana-session --tests -- work_compiler::
+cargo test -p kiana-evals --tests -- work_d2_compiler_concord:: work_d2_invalidation_strategies::
+cargo test -p kiana-session --tests -- work_context_projection:: memory_wiring_integration:: context_invariants::
+cargo test -p kiana-server --tests -- acp_stdio:: daemon_prompt_lifecycle::
+cargo test -p kiana-sdk --tests -- lifecycle::
 ```
 
 G2 `CTX-01/02/03` 发布需要在现有入口回归增补真实二进制与本地受控 Provider 的 HTTP 请求捕获，逐一覆盖上表入口、内部摘要、Worker/Reviewer、自定义流和故障重试。为 A/B 分别植入唯一私密标记和共享可见对照，分别执行创建、切换、工具续轮、压缩/满窗、模型回退、返回 A 和显式授权比较。逐请求核对私密标记零跨 Work、相同有效临时条目恰出现一次、过期条目无发送、修改 attestation 时零请求，并校验完整时间线的原有条目 ID/内容及新增合法事件。证据绑定真实入口、请求/焦点、最终载荷摘要和 Session 快照摘要。现有 faux 或渲染器测试只能作为回归基线。原 Master PRD v2.2 对应章节，仅供历史追溯

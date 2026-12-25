@@ -3,7 +3,7 @@
 //! TS 对应物：无（Node 的原生 Promise + 宿主回调）。这里覆盖：JS 建 Promise、Rust 存
 //! waiter、`__kiana.settle` 回填、完成队列、未知 kind 的【逐字】错误、以及 `Invoke` 回调。
 
-mod support;
+use crate::support;
 
 use kiana_extensions::engine::{HostCall, HostValue, JsEngine};
 use rquickjs::{Function, Persistent};

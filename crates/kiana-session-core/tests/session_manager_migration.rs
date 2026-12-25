@@ -1,6 +1,6 @@
 //! TS: `test/session-manager/migration.test.ts`（2 例）。
 
-mod common;
+use crate::common;
 
 use kiana_session_core::session_manager::{
     FileEntry, SessionManager, migrate_session_entries, parse_session_entries,

@@ -1,6 +1,6 @@
 //! WP11-S5 管理面验收。
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;

@@ -5,7 +5,7 @@
 //! - 预检失败在创建后台任务之前同步返回；
 //! - 启动恢复把 Work 账本的权威终态对账回 background attempt（成功与可恢复两条路径）。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -619,7 +619,7 @@ async fn resolve_model_scope_preserves_cli_warning_output() {
         command
             .args([
                 "--exact",
-                "resolve_model_scope_preserves_cli_warning_output",
+                test_name!("resolve_model_scope_preserves_cli_warning_output"),
                 "--nocapture",
                 "--test-threads",
                 "1",

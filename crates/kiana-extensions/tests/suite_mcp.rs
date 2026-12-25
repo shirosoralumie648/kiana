@@ -1,0 +1,24 @@
+mod mcp_core_support;
+mod mcp_extension_support;
+
+mod builtin_registry;
+mod codemode_store;
+mod codemode_worker_admission;
+mod llama_extension;
+mod mcp_approval;
+mod mcp_command;
+mod mcp_config;
+mod mcp_connections;
+mod mcp_extension;
+mod mcp_local_scope;
+mod mcp_log;
+mod mcp_oauth_flags;
+mod mcp_oauth_refresh;
+mod mcp_oauth_store;
+mod mcp_policy;
+mod mcp_redaction;
+mod mcp_registration;
+mod mcp_system_prompt;
+mod mcp_tools;
+mod project_trust;
+mod tool_search;

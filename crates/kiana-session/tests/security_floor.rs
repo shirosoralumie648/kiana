@@ -7,7 +7,7 @@
 //!   被拒绝；
 //! - 显式 `bypass` 是唯一的关闭方式。
 
-mod common;
+use crate::common;
 
 use common::*;
 use indexmap::IndexMap;

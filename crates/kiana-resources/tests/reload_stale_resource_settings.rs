@@ -5,8 +5,7 @@
 //! `reload()` 必须重新读取 settings，顶层的 `prompts` 过滤设置要在第二次 reload 后生效。
 //! 会话层断言（`session.promptTemplates` / `services.settingsManager`）属于 `kiana-session`。
 
-#[path = "resource_loader_support/mod.rs"]
-mod support;
+use crate::resource_loader_support as support;
 
 use std::path::Path;
 

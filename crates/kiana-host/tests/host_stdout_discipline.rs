@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-mod support;
+use crate::support;
 
 use std::fs::{self, File};
 use std::os::fd::AsFd;
@@ -130,7 +130,11 @@ fn panic_hook_writes_redacted_stderr() {
     }
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "panic_hook_writes_redacted_stderr", "--quiet"])
+        .args([
+            "--exact",
+            test_name!("panic_hook_writes_redacted_stderr"),
+            "--quiet",
+        ])
         .env(CHILD, "1")
         .env("HOME", home.path())
         .output()

@@ -1,0 +1,16 @@
+mod api_golden;
+mod canonical;
+mod diagnostic;
+mod js_number;
+mod js_object;
+mod js_string;
+mod json_prefix;
+mod json_repair;
+mod llm_repair;
+mod native_parse;
+mod parse_streaming;
+mod parse_v8;
+mod partial_diagnostics_and_native;
+mod partial_json;
+mod properties;
+mod serialization_dx;

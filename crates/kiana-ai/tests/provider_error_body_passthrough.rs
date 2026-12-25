@@ -7,7 +7,7 @@
 //! [`HttpClient`]，因此这里用 wiremock 返回真实的 403 + JSON body，经过同一条
 //! `normalizeProviderError` → `formatProviderError` 路径。
 
-mod common;
+use crate::common;
 
 use kiana_ai::image_models::generate_images;
 use kiana_ai::types::{

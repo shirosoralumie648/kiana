@@ -1,6 +1,6 @@
 //! Exercise settings-backed model auth through both session factories.
 
-mod session_support;
+use crate::session_support;
 
 use std::path::Path;
 

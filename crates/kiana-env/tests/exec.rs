@@ -2,7 +2,7 @@
 //!
 //! 对应 packages/env/test/remote.test.ts 里依赖 daemon 的断言（窗口 5 MB、20 次立即取消、无输出超时）。
 
-mod common;
+use crate::common;
 
 use common::{Daemon, EVENT, TempDir, assert_error, error};
 use serde_json::{Value, json};

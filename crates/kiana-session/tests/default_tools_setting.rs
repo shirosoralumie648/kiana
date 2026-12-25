@@ -1,8 +1,8 @@
 //! `test/default-tools-setting.test.ts`：defaultTools 设置在会话层的用例。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod common;
-mod session_support;
+use crate::common;
+use crate::session_support;
 
 use std::sync::Arc;
 

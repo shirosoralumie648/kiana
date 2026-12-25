@@ -3,7 +3,7 @@
 //! 各 provider 的响应必须带非空字符串 `responseId`，且 `stopReason !== "error"`。
 //! 环境变量缺失时与 `skipIf` 一样跳过；`timeout: 30000` 由调用方决定。
 
-mod common;
+use crate::common;
 
 use kiana_ai::compat::{complete, get_model};
 use kiana_ai::types::*;

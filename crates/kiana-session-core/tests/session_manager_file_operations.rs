@@ -1,6 +1,6 @@
 //! TS: `test/session-manager/file-operations.test.ts`（35 例，含 `it.each` 的 3 个参数化用例）。
 
-mod common;
+use crate::common;
 
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;

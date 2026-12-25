@@ -16,8 +16,7 @@ use kiana_extensions::builtins::mcp::index::{
     McpServerListing, create_mcp_extension, render_servers_section,
 };
 
-#[path = "mcp_extension_support/mod.rs"]
-mod mcp_extension_support;
+use crate::mcp_extension_support;
 
 use mcp_extension_support::FakeExtensionApi;
 

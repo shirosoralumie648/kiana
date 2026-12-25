@@ -2,7 +2,7 @@
 //!
 //! 该文件的其余用例经由 CLI / `createSessionManager`（其它 unit），不在本 crate 范围。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::SessionManager;

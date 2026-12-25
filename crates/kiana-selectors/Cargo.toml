@@ -1,5 +1,6 @@
 [package]
 name = "kiana-selectors"
+autotests = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,3 +23,6 @@ kiana-config.workspace = true
 kiana-tui.workspace = true
 kiana-session-core.workspace = true
 kiana-resources = { workspace = true, features = ["tui"] }
+
+[[test]]
+name = "suite"

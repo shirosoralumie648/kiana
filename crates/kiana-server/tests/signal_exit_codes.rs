@@ -497,7 +497,7 @@ fn print_signal_seams_match_the_ts_exit_code_matrix() {
 // ============================================================================
 
 /// 子进程场景需要 kiana-coding-agent stage 8 产出的 `kiana` 二进制。默认不运行；设置
-/// `KIANA_BIN=/path/to/kiana` 后可用 `cargo test -p kiana-server --test signal_exit_codes -- --ignored`
+/// `KIANA_BIN=/path/to/kiana` 后可用 `cargo test -p kiana-server --tests -- signal_exit_codes:: --ignored`
 /// 验证。断言 TS 的 `process.exit(143/129)` 语义（信号 -> 主动退出码，而不是被信号杀死）。
 #[cfg(unix)]
 mod real_os_signals {
@@ -661,7 +661,7 @@ mod real_os_signals {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "real_os_signals::headless_json_signal_child",
+                test_name!("headless_json_signal_child"),
                 "--nocapture",
             ])
             .env(SIGNAL_CHILD, "1")

@@ -1,6 +1,6 @@
 //! `test/suite/regressions/1717-2113-agent-session-event-settlement.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -1,6 +1,6 @@
 //! WP09-AC30 planning prompt policy at the model request boundary.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

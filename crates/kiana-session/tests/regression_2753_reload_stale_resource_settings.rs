@@ -1,7 +1,7 @@
 //! regression #2753: reload 读取更新后的顶层 prompt 设置。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::Arc;
 

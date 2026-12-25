@@ -1,7 +1,7 @@
 //! `test/agent-session-runtime-events.test.ts`：runtime 生命周期事件与失效顺序。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::{Arc, Mutex};
 

@@ -3,7 +3,7 @@
 //! 前 3 例经由 extension harness / 会话运行时（其它 unit），这里无法构造；纯
 //! `sessionEntryToContextMessages` 的 3 例完整移植。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_agent_core::AgentMessage;

@@ -4,8 +4,7 @@
 //! 且 `typeof models.clampThinkingLevel === "function"`。Rust 侧同时覆盖注册表对象身份与 ESM
 //! namespace 身份（多个公开键别名到同一规范模块名）。
 
-#[path = "fixtures/virtual/support.rs"]
-mod virtual_support;
+use crate::virtual_support;
 
 use kiana_extensions::loader::resolver::VIRTUAL_MODULE_KEYS;
 use kiana_extensions::virtual_modules;

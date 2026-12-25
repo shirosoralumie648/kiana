@@ -4,7 +4,7 @@
 //! `ModelsImagesOptions` 的头变换在 Rust 中是 [`kiana_ai::models::ModelsRequestTransforms`]。
 //! TS 的 `getCompatModels("openrouter")` 对应 [`kiana_ai::compat::get_models`]（compat 单元已合入）。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::{Arc, Mutex};
 

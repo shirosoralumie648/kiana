@@ -4,7 +4,7 @@
 //! 这里只移植通过真实会话的 User-Agent / attribution 三例。
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::{Arc, Mutex, OnceLock};
 

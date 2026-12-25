@@ -1,4 +1,4 @@
-mod ops_support;
+use crate::ops_support;
 
 use std::fs;
 
@@ -187,7 +187,7 @@ async fn embedded_offline_skips_report_without_mutating_environment() {
         .stdin(std::process::Stdio::null())
         .args([
             "--exact",
-            "embedded_offline_skips_report_without_mutating_environment",
+            test_name!("embedded_offline_skips_report_without_mutating_environment"),
         ]);
     let result = tokio::task::spawn_blocking(move || run(&mut command))
         .await

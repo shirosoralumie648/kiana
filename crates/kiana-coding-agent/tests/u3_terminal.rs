@@ -4,6 +4,7 @@
 mod layout;
 #[path = "u3_terminal_support/provider_login.rs"]
 mod provider_login;
+#[path = "u3_terminal_support/mod.rs"]
 mod u3_terminal_support;
 
 use std::process::Command;

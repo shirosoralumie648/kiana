@@ -1,7 +1,7 @@
 #![cfg(unix)]
 #![allow(clippy::arc_with_non_send_sync)]
 
-mod session_support;
+use crate::session_support;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -1,6 +1,6 @@
 //! Verify the daemon version is reported consistently by the CLI and relay.
 
-mod common;
+use crate::common;
 
 use common::{Daemon, hello};
 use serde_json::Value;

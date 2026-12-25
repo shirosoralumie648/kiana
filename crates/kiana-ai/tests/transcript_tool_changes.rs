@@ -19,8 +19,7 @@ use kiana_ai::utils::transcript::{
 };
 use serde_json::{Value, json};
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 fn tool(name: &str) -> Tool {
     tool_with_description(name, &format!("{name} tool"))

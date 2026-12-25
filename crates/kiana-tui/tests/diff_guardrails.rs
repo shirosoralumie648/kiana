@@ -13,7 +13,7 @@ fn setup_color(test: &str) -> bool {
     let dumb_terminal = std::env::var_os("TERM").is_some_and(|value| value == "dumb");
     if no_color || dumb_terminal {
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
+            .args(["--exact", test_name!(test), "--nocapture"])
             .env_remove("NO_COLOR")
             .env("TERM", "xterm-256color")
             .output()

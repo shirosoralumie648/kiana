@@ -1,6 +1,6 @@
 //! `theme-detection.test.ts` 的逐条移植。
 
-mod theme_common;
+use crate::theme_common;
 
 use kiana_tui::theme::{
     TerminalColorMode, ThemeBg, ThemeColor, ThemeStyle, detect_color_fg_bg_theme_from,

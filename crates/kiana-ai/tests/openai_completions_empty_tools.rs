@@ -1,7 +1,6 @@
 //! `openai-completions-empty-tools.test.ts`（adapter 层用例）。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use std::sync::Arc;
 

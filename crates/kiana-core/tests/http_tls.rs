@@ -53,7 +53,7 @@ fn mtls_settings() -> TlsSettingsInput {
 
 fn child(name: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", name, "--nocapture"]);
+    command.args(["--exact", test_name!(name), "--nocapture"]);
     for key in [
         "http_proxy",
         "HTTP_PROXY",

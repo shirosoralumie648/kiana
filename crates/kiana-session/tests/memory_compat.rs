@@ -1,6 +1,6 @@
 //! WP11-AC14 compatibility for environment settings, v1 storage and prompt bytes.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,7 +27,7 @@ async fn check_legacy_environment(test_name: &str, env_value: &str, settings: Se
         // Set the real environment in an isolated process so parallel tests cannot see it.
         let home = tempfile::tempdir().unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture"])
+            .args(["--exact", test_name!(test_name), "--nocapture"])
             .env(ENV_TEST, test_name)
             .env("HOME", home.path())
             .env("KIANA_CODING_AGENT_DIR", home.path().join("agent"))
@@ -242,7 +242,7 @@ async fn system_prompt_bytes_unchanged_without_summary() {
     run(async {
         let baseline = system_prompt_index(None).await;
         // Captured before summary support with project memory seeded from this
-        // v1 entry and INSTA_UPDATE=always cargo nextest run -p kiana-session --test memory_compat.
+        // v1 entry and INSTA_UPDATE=always cargo nextest run -p kiana-session --tests -- memory_compat::.
         // Keep the exact-byte assertion because Insta normalizes the final newline.
         assert_eq!(baseline.as_bytes(), BASELINE_INDEX.as_bytes());
         insta::assert_snapshot!("memory_prompt_without_summary", baseline);

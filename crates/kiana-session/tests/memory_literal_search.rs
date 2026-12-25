@@ -1,5 +1,5 @@
 //! Local-only literal inspection: all fixtures live under tempfile roots.
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;

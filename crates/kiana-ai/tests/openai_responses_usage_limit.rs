@@ -1,7 +1,6 @@
 //! `openai-responses-usage-limit.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::api::openai_responses::OpenAIResponsesOptions;
 use kiana_ai::types::{Model, StreamOptions};

@@ -4,7 +4,7 @@
 //! `describe.skipIf(!env)` 在这里是测试开头的环境检查（缺凭据时直接返回）。
 //! `isContextOverflow` 本身的分类逻辑另由 `tests/overflow.rs` 用静态样本覆盖。
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

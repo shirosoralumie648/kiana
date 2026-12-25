@@ -222,8 +222,20 @@ lto = true
 codegen-units = 1
 strip = true
 
+# 日常编译只留行号：崩溃时仍能看到文件和行，改一行后链接更快，程序也更小。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.dev.package.wasmtime]
 opt-level = 3
+
+# 要用调试器看变量时：cargo build --profile debugging
+[profile.debugging]
+inherits = "dev"
+debug = true
 
 # 工作区测试会链接大量测试二进制，默认 dev debuginfo 会显著增加磁盘用量。
 # 测试保留 debug assertions，丢弃调试信息。

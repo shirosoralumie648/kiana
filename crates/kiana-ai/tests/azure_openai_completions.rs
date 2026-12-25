@@ -5,8 +5,7 @@
 //! 把 deployment 名称注入 `onPayload`），直接驱动 `openai-completions` 适配器。
 //! 纯 provider 分派（api map）与 `createProvider` 相关的用例标记为 `#[ignore]`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use std::sync::Arc;
 

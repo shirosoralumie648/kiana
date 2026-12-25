@@ -8,8 +8,7 @@
 //! 未移植：`exposes Jev only through classifier catalog accessors`（断言的是
 //! `Models`/provider 的目录访问器，属于 providers 单元；`tests/catalog.rs` 已覆盖目录本身）。
 
-#[path = "fixtures/api-classifier-images/mock_http.rs"]
-mod mock_http;
+use crate::mock_http_support as mock_http;
 
 use kiana_ai::api::cloudflare_workers_ai_system_one::classify;
 use kiana_ai::http::HttpRequest;

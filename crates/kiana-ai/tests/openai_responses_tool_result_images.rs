@@ -3,10 +3,9 @@
 //! 断言 tool result 的图片必须留在 `function_call_output` 的 content 数组中，而不是被改写
 //! 成后续 user 消息；请求体通过 `on_payload` 捕获后检查。
 
-mod common;
+use crate::common;
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use std::sync::{Arc, Mutex};
 

@@ -53,9 +53,9 @@ Master PRD 的 `SEC-03` 发布验收目标。
 现有回归覆盖受管拨号拒绝、Linux bubblewrap 的代理隔离与生命周期，以及应用 HTTP dispatcher。真实 CLI 和 MCP 的发布验收仍需按下列条件运行。
 
 ```bash
-cargo test -p kiana-sandbox --test security_redteam managed_proxy_blocks_internal_and_metadata_addresses_before_dial -- --exact
-cargo test -p kiana-sandbox --test sandbox
-cargo test -p kiana-sandbox --test managed_proxy_launch
+cargo test -p kiana-sandbox --tests -- security_redteam::managed_proxy_blocks_internal_and_metadata_addresses_before_dial --exact
+cargo test -p kiana-sandbox --tests -- sandbox::
+cargo test -p kiana-sandbox --tests -- managed_proxy_launch::
 cargo test -p kiana-core --test http_dispatcher
 ```
 

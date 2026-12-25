@@ -1,5 +1,6 @@
 [package]
 name = "kiana-coding-agent"
+autotests = false
 default-run = "kiana"
 version.workspace = true
 edition.workspace = true
@@ -77,3 +78,18 @@ tempfile = { workspace = true }
 insta = { workspace = true }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "suite_cli"
+
+[[test]]
+name = "suite_terminal"
+
+[[test]]
+name = "install_scripts"
+
+[[test]]
+name = "product_e2e"
+
+[[test]]
+name = "sdk_real_binary_e2e"

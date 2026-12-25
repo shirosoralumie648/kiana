@@ -124,7 +124,7 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
 ```
 
-改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。整工作区测试会创建大量测试可执行文件。运行前检查磁盘空间，避免多个全量 Cargo 构建共用同一 target 目录。需要把构建结果放到单独盘时可设置 `CARGO_TARGET_DIR`，例如 `CARGO_TARGET_DIR=/data/cargo-target`。
+改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。新增测试文件要挂进入口，见[测试放在哪里](12-validation.md#测试放在哪里怎么只跑一个)。避免多个全量 Cargo 构建共用同一 target 目录。需要把构建结果放到单独盘时可设置 `CARGO_TARGET_DIR`，例如 `CARGO_TARGET_DIR=/data/cargo-target`。
 
 ### 启动 Agent 与 Work
 
@@ -239,12 +239,12 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 
 `.github/workflows/gate-check.yml` 是普通 push 和 pull request 的主要质量门禁。检查范围如下。
 
-- Python 工程脚本、离线评测工具和 gate record 自检。
+- Python 工程脚本、离线评测工具、评测题目自带的测试和 gate record 自检，并核对每个测试文件都有人跑。
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
-- Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。
+- Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
 
 以下命令对应仓库质量门禁中的常用检查。
 
@@ -257,6 +257,7 @@ python3 scripts/check_i18n_catalog.py
 python3 scripts/check_work_command_map.py
 python3 scripts/check_work_structured_errors.py
 python3 scripts/check_work_entry_matrix.py --plan wp15 --governance
+python3 scripts/check_tests_wired.py
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 python3 -m unittest discover -s evals/tools -p 'test_*.py'
 ```

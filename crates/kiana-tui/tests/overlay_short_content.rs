@@ -4,8 +4,7 @@
 //! `TuiBase` 的合成管线（`composite_overlays` + `apply_line_resets`），并断言
 //! "内容短于终端高度时 overlay 仍然可见"。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use kiana_tui::text::strip_terminal_sequences;
 use kiana_tui::tui::{Component, OverlayOptions, TuiBase};

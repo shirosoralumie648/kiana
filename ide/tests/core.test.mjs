@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { Review, projectPath } from '../extension/out/review.js';
 import { asMessage, reviewable } from '../extension/out/host.js';
 import { productDefaults, patchSource } from '../scripts/fork.mjs';
-import { windowsTools } from '../scripts/platforms.mjs';
+import { diskImage, windowsTools } from '../scripts/platforms.mjs';
 
 test('Windows packaging bypasses Git Bash tar for native drive paths', () => {
   assert.deepEqual(windowsTools('D:\\Win Dir'), {
@@ -13,6 +13,33 @@ test('Windows packaging bypasses Git Bash tar for native drive paths', () => {
   });
   assert.throws(() => windowsTools('D:relative'), /SystemRoot/);
   assert.throws(() => windowsTools(''), /SystemRoot/);
+});
+
+test('The macOS disk image waits out a busy scratch volume, and only that', () => {
+  const attempt = (...results) => {
+    const waits = [];
+    const run = () =>
+      diskImage('stage', 'out.dmg', {
+        create: () => results.shift(),
+        wait: (ms) => waits.push(ms),
+        tries: 3,
+      });
+    return { run, waits, left: results };
+  };
+  const busy = { status: 1, output: 'hdiutil: create failed - Resource busy\n' };
+  const done = { status: 0, output: 'created: out.dmg\n' };
+
+  const recovers = attempt(busy, busy, done);
+  recovers.run();
+  assert.equal(recovers.waits.length, 2);
+
+  const stuck = attempt(busy, busy, busy, done);
+  assert.throws(stuck.run, /Resource busy/);
+  assert.equal(stuck.left.length, 1);
+
+  const full = attempt({ status: 1, output: 'hdiutil: create failed - No space left on device\n' }, done);
+  assert.throws(full.run, /No space left/);
+  assert.equal(full.waits.length, 0);
 });
 
 const entry = (message) => ({ entry_id: 'fixture', message });

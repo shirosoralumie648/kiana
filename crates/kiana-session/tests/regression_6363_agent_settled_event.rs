@@ -1,6 +1,6 @@
 //! `test/suite/regressions/6363-agent-settled-event.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

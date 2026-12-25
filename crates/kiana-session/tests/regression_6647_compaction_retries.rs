@@ -1,6 +1,6 @@
 //! `test/suite/regressions/6647-compaction-retries-transient-stream-drop.test.ts` 的 Rust 移植。
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

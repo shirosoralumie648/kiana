@@ -4,7 +4,7 @@
 //! 全局 `AbortController`/`AbortSignal`。关键回归：`setTimeout` **必须真的等 delay**
 //! （`@anthropic-ai/sdk` 的 `fetchWithTimeout` 事故，§2.5）。
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

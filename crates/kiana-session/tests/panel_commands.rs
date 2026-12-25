@@ -222,7 +222,7 @@ async fn memory_journal_lists_only_the_requested_session_in_time_order() {
     );
 }
 
-mod session_support;
+use crate::session_support;
 
 use std::sync::Arc;
 

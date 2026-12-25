@@ -4,8 +4,7 @@
 //! TUI），见 [`mounted_editor`]。视口断言同样改读 [`TuiAltScreen::get_screen_lines`]
 //! （见 `tui_alt_screen.rs` 的说明）。
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::rc::Rc;

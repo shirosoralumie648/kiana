@@ -3,7 +3,7 @@
 //! TS: `test/sdk-session-manager.test.ts`（"uses agentDir for the default persisted session
 //! path"）与 `session-manager.ts` §2.2.7。期望值由 TS 参考实现生成（vitest/node probe）。
 
-mod common;
+use crate::common;
 
 use common::*;
 use kiana_session_core::session_manager::{get_default_session_dir, get_default_session_dir_path};

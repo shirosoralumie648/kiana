@@ -4,7 +4,7 @@
 //! identity 头最低，`model.headers` 次之（由 `Models.getAuth(model)` 合入 `options.headers`），
 //! 请求 `options.headers` 最高，`null` 抑制同名默认头。
 
-mod models_support;
+use crate::models_support;
 
 use std::sync::{Arc, Mutex};
 

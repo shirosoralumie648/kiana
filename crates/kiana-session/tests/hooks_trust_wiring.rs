@@ -1,5 +1,5 @@
-mod common;
-mod session_support;
+use crate::common;
+use crate::session_support;
 
 use std::fs;
 use std::path::PathBuf;

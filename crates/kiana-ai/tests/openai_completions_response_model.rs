@@ -1,7 +1,6 @@
 //! `openai-completions-response-model.test.ts`。
 
-#[path = "fixtures/api-openai/mock_http.rs"]
-mod mock_http;
+use crate::mock_http;
 
 use kiana_ai::types::StopReason;
 use serde_json::json;

@@ -2003,7 +2003,7 @@ async fn fallback_model_flag_is_repeatable_and_overrides_settings() {
             .env(CHILD, "1")
             .args([
                 "--exact",
-                "fallback_model_flag_is_repeatable_and_overrides_settings",
+                test_name!("fallback_model_flag_is_repeatable_and_overrides_settings"),
                 "--nocapture",
             ])
             .output(),
