@@ -60,7 +60,7 @@ fn apply_environment(
         .find(|key| environment_key(key, "PATH"))
         .cloned()
         .unwrap_or_else(|| "PATH".to_owned());
-    let inherited = context.env.get(&base).map(|value| OsStr::new(value));
+    let inherited = context.env.get(&base).map(OsStr::new);
     let value = environment
         .path(inherited)
         .map_err(|error| tool_error(error.to_string()))?;
