@@ -100,10 +100,12 @@ test('a batch lands every issue, one lane each, and joins them one at a time', a
 })
 
 test('issues that touch the same file wait for each other', async () => {
-  const { result, of } = await run('kiana-batch', { issues: [1, 2, 3], branch: 'fix/x' }, batch({ lanes: 3, files: n => (n < 3 ? ['same.rs'] : ['own.rs']) }))
-  assert.equal(result.landed.length, 3)
-  const [one, two] = [1, 2].map(n => ({ start: of(new RegExp(`^写 #${n}$`))[0].start, end: of(new RegExp(`^收 #${n}$`))[0].end }))
-  assert.equal(overlaps([one, two]), false)
+  for (const [first, second, apart] of [['src/a.rs', 'src/a.rs', true], ['src/undo/', 'src/undo/a.rs', true], ['src/undo/a.rs', 'src/undo/**', true], ['src/undo', 'src/undone.rs', false]]) {
+    const { result, of } = await run('kiana-batch', { issues: [1, 2, 3], branch: 'fix/x' }, batch({ lanes: 3, files: n => [[first, second, 'own.rs'][n - 1]] }))
+    assert.equal(result.landed.length, 3)
+    const [one, two] = [1, 2].map(n => ({ start: of(new RegExp(`^写 #${n}$`))[0].start, end: of(new RegExp(`^收 #${n}$`))[0].end }))
+    assert.equal(overlaps([one, two]), !apart, `${first} and ${second}`)
+  }
 })
 
 test('an issue waits for the one it needs, and a circle does not hang', async () => {

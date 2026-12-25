@@ -61,7 +61,7 @@ const ready = await work(`为一批 issue 准备好目录。只做下面这些�
    从头编要十几分钟，放到后台跑，等它结束。
 4. 算能同时开几条写代码的线，取三个数里最小的，去掉小数，至少 1，最多 8：核数 ÷ 2；（可用内存 GB − 4）÷ 5；（剩余硬盘 GB − 20）÷ 20。
 5. 看 ${base}..${branch} 之间的提交说明，这几条里已经写了 Closes 的列进 landed：${issues.join('、')}。
-root 填 ROOT 的绝对路径，head 填批次分支现在的提交。`, {
+root 填 ROOT 的绝对路径，head 填批次分支现在的提交。每条线大约占 15GB，硬盘连一条都放不下时 ok 也填 false。`, {
   label: '准备批次目录', phase: '准备', effort: 'medium',
   schema: object({
     ok: { type: 'boolean' }, problem: text, root: text, head: text,
@@ -70,7 +70,7 @@ root 填 ROOT 的绝对路径，head 填批次分支现在的提交。`, {
 })
 if (!ready.ok) throw new Error(`没有开始：${ready.problem}`)
 const batchDir = `${ready.root}/.claude/worktrees/batch`
-log(`同时开 ${ready.lanes} 条写代码的线，批次目录 ${batchDir}`)
+log(`同时开 ${ready.lanes} 条写代码的线，批次目录 ${batchDir}${ready.problem ? `。${ready.problem}` : ''}`)
 
 const HOUSE = `你在 Kiana 仓库里干活，返回值交给脚本，不是给用户看的。
 - cd 不会保留到下一条命令，每条命令都以 cd 绝对路径 && 开头，读写文件都用绝对路径。
@@ -257,6 +257,10 @@ for (const n of todo) {
   planning.set(n, plan(n).catch(error => ({ state: 'unfinished', why: error.message })).then(p => { plans.set(n, p); planning.delete(n) }))
 }
 
+// Plans name files, folders or patterns, so a folder also covers what is in it.
+const folder = path => path.replace(/\/?\**$/, '')
+const sameFile = (a, b) => folder(a) === folder(b) || a.startsWith(`${folder(b)}/`) || b.startsWith(`${folder(a)}/`)
+
 // Issues that touch the same files, or need each other, never run side by side.
 function pick() {
   for (const n of [...todo]) {
@@ -265,7 +269,7 @@ function pick() {
     results.push({ issue: n, state: plans.get(n).state, why: plans.get(n).why })
   }
   const busy = [...running.values()].flatMap(r => r.files)
-  const free = todo.filter(n => plans.has(n) && !plans.get(n).files?.some(f => busy.includes(f)))
+  const free = todo.filter(n => plans.has(n) && !plans.get(n).files?.some(f => busy.some(b => sameFile(f, b))))
   const unmet = n => plans.get(n).after?.some(m => m !== n && (todo.includes(m) || running.has(m)))
   return free.find(n => !unmet(n)) ?? (running.size || planning.size ? undefined : free[0])
 }
