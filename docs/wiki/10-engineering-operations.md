@@ -118,7 +118,13 @@ git push origin origin/dev:refs/heads/master
 CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS=32 claude --effort ultracode --permission-mode auto
 ```
 
-然后输入 `/finish-issues`。中断后重新启动，再输入一次就接着做。想让它做完一批自动接下一批，再输入 `/goal queue.json 里能做的都做完并提了 PR，或者只剩要我决定的`。
+然后输入 `/finish-issues`。中断或退出后，回到同一个会话再输入一次，做完的步骤不会重来：
+
+```bash
+CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS=32 claude --resume --effort ultracode --permission-mode auto
+```
+
+想让它做完一批自动接下一批，再输入 `/goal queue.json 里能做的都做完并提了 PR，或者只剩要我决定的`。
 
 | Workflow | 做什么 |
 | --- | --- |
@@ -141,7 +147,8 @@ CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS=32 claude --effort ultracode --permis
 - 会改同一个文件的 issue 不会同时做，有先后要求的按先后做。
 - 写代码的条数按核数、内存和硬盘算，4 核 16GB 大约两条。读代码和挑错的不占名额，由上面命令里的 32 限制。
 - 推送、提 PR 和看检查由主对话做，合并要等用户同意。
-- Workflow 只能在同一个会话里接着跑。换了会话会重新开始，但收好的 issue 会跳过，写到一半的会从 `task/…` 分支接着写。
+- 开了新会话就接不上原来那次运行：收好的 issue 会跳过，写到一半的从 `task/…` 分支接着写，方案和挑错要重来。
+- 很费额度。一条很小的 issue，光定方案就用了约 1400 万 token，大部分是重复读缓存，还碰上了 5 小时上限。用订阅登录、在终端或桌面版的本地会话里跑，碰到上限会自己等到恢复，最多等两次。云端会话和 `claude -p` 不会等，要在恢复后回到同一个会话接着跑。
 
 改了 `.claude/workflows/` 后，用假的 Agent 跑一遍流程，不花 token：
 
