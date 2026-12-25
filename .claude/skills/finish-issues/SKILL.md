@@ -31,7 +31,7 @@ description: 把 Kiana 开着的 issue 一批一批做完。用户说“继续�
 
 做完以后：
 
-1. `unfinished` 里是因为额度用完才停的，等额度恢复，接着跑同一次运行，不算没做完。其他的和 `needsUser` 一起记进 `queue.json`，没做完的写上原因，排到后面，不要丢。
+1. `needsUser` 和 `unfinished` 记进 `queue.json`，没做完的写上原因，排到后面，不要丢。因为额度用完才停的，再记下这次运行的编号：恢复后先用 `resumeFromRunId` 接着跑它，它已经返回了也能接，只重跑没做完的步骤。接不上再用同样的参数重跑这一批。
 2. `pr.ok` 是真的，就在 `.claude/worktrees/batch` 里推送这个分支，照给的标题和正文提草稿 PR 到 `dev`。同时只开一个 PR：上一个没合并时，先留在本地。
 3. 盯着检查。红了找根因修，推送前跑 `python3 scripts/precheck.py`。
 4. 全绿后转成可以评审，问用户要不要合并。没点头不合并，没有全绿不合并。
