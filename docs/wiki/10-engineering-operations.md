@@ -97,7 +97,7 @@ git push origin origin/dev:refs/heads/master
 
 1. **分批**。一批三到六条，最好是同一个主题。先列出每条会改哪些文件，改同一个文件的排成先后，或者交给同一个 Agent。
 2. **先提交文档**。协调者从最新的 `dev` 拉出批次分支，例如 `feat/work-inbox`。第一个提交只写 Wiki，把这批要改的行为都标成在做。
-3. **一条一个工作树**。从批次分支拉出：`git worktree add ../kiana-310 -b task/310 feat/work-inbox`。Agent 只改自己那条的文件，跑对应的测试，做完留一个本地提交，不推送。提交里包括改好的 Wiki 小节。
+3. **一条一个工作树**。用 `python3 scripts/lane.py ../kiana-310 -b task/310` 拉出，编过的部分直接沿用，见[新工作树不从头编](#新工作树不从头编)。Agent 只改自己那条的文件，跑对应的测试，做完留一个本地提交，不推送。提交里包括改好的 Wiki 小节。
 4. **公用文件最后改**。`CHANGELOG.md`、版本号、Wiki 目录页和依赖版本由协调者统一改，其他 Agent 只在交活时说明需要改什么。
 5. **换一个 Agent 核对**。没写这段代码的 Agent 对着 issue 的验收标准看改动，并亲自做一次反证。没通过就退回去。
 6. **一条一条收**。协调者用 `git cherry-pick` 按依赖顺序拿过来，每拿一条就跑 `python3 scripts/precheck.py`。有冲突时，让写的人在最新的批次分支上重做，不要猜着合。
@@ -107,8 +107,75 @@ git push origin origin/dev:refs/heads/master
 能同时开多少，要看做什么：
 
 - 改文档、查代码、写方案和核对不用编译，可以多开。
-- 改 Rust 的先开三四个，机器不卡再加。每个工作树都有自己的 `target/`，编译后能占十几 GB。不要让它们共用一个 `target/`，会互相等锁。
+- 改 Rust 的先开三四个，机器不卡再加。每个工作树都有自己的 `target/`，编译后能占十几 GB。
 - 一批只推一次。每个 PR 都要跑一整轮检查，macOS 机器经常排不上，拆成很多小 PR 反而更慢。
+
+### 用 Claude Code 一批一批做 issue
+
+上面的分工写成了三个 Workflow，入口是一条命令。在仓库根目录启动 Claude Code，第一次先接受信任这个目录：
+
+```bash
+CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS=32 claude --effort ultracode --permission-mode auto
+```
+
+然后输入 `/finish-issues`。中断后重新启动，再输入一次就接着做。想让它做完一批自动接下一批，再输入 `/goal queue.json 里能做的都做完并提了 PR，或者只剩要我决定的`。
+
+| Workflow | 做什么 |
+| --- | --- |
+| `/kiana-triage` | 把开着的 issue 全部过一遍。说“已经做完”“重复”或“要问用户”的，都有另一个 Agent 去反驳，站不住就算没做。剩下的排成每批最多 8 条 |
+| `/kiana-batch {"issues": [472, 434], "branch": "fix/undo"}` | 做完一批。一批最多 10 条 |
+| `/kiana-polish` | 像挑剔的老用户一样把每块功能真的用一遍，连续两轮没有新发现才停。找到的提成新 issue |
+
+一条 issue 在 `kiana-batch` 里要过这几关：
+
+1. 三个 Agent 从不同角度摸底，三个 Agent 各出一个方案，再定一个，由别人挑毛病。
+2. 一个 Agent 在自己的工作树里写，先有会失败的测试或复现步骤。
+3. 六个 Agent 分别从做全、对错、数据和安全、测试、体验、整洁几个角度挑错，三个 Agent 反驳，站得住的都要修。
+4. 连续两轮没人挑得出，再用真的程序走一遍，并做反证。这时又有问题，从第 3 步重来。最多 8 轮，还不干净就如实报告没做完。
+5. 一条一条接到批次分支上，每条都跑完整自查。接的时候改过代码，要重新挑错。
+6. 整批合在一起再挑一次，跑完整自查，写好 PR 的标题和正文。
+
+怎么保证不乱：
+
+- 写代码的只在 `.claude/worktrees/` 下的 `lane-*` 里干，批次分支在 `batch` 里，主目录不动，你可以照常用。`scripts/lane_guard.py` 在每次调用工具前检查，写到主目录、推送、提 PR 和改 issue 都会被拦。它只管 Workflow 里的 Agent，防的是手滑，不是安全边界。
+- 会改同一个文件的 issue 不会同时做，有先后要求的按先后做。
+- 写代码的条数按核数、内存和硬盘算，4 核 16GB 大约两条。读代码和挑错的不占名额，由上面命令里的 32 限制。
+- 推送、提 PR 和看检查由主对话做，合并要等用户同意。
+- Workflow 只能在同一个会话里接着跑。换了会话会重新开始，但收好的 issue 会跳过，写到一半的会从 `task/…` 分支接着写。
+
+改了 `.claude/workflows/` 后，用假的 Agent 跑一遍流程，不花 token：
+
+```bash
+python3 -B -m unittest discover -s scripts -p 'test_check_claude_workflows.py'
+```
+
+### 新工作树不从头编
+
+先在当前目录编一次，再用脚本开工作树。没改过的代码沿用编好的结果，改过的和用到它的部分才重编：
+
+```bash
+cargo build --locked -p kiana-coding-agent --bin kiana
+python3 scripts/lane.py ../kiana-310 -b task/310
+python3 scripts/lane.py ../kiana-311 -b task/311 --from feat/work-inbox
+```
+
+4 核 16GB 的 Linux 上，从零编到能跑程序和 `kiana-session` 的测试，对比是这样：
+
+| | 用时 | 占硬盘 |
+| --- | --- | --- |
+| 直接 `git worktree add` 再编 | 10 分 48 秒 | 16GB |
+| 用脚本 | 35 秒 | 8GB |
+
+进新工作树后，头一回改 `kiana-session` 再编程序要 2 分 11 秒，之后每次约 28 秒。Rust 编译器的增量缓存绑定目录，搬不过来，所以每个改到的 crate 头一回要整个编。
+
+- 从哪个目录运行脚本，就沿用哪个目录的结果。要改哪个 crate 的测试，先在这里用 `cargo test --no-run -p <crate>` 编一次，后面每个工作树都省下这一步。编过的会全部复制，编得多，每个工作树也占得多。
+- 分支或工作树已经有了就接着用。中断后再跑一遍同一条命令，还没编过的工作树会补上编好的结果。
+- 脚本按文件内容判断改没改。没提交的改动不会带过去，用到它们的部分会重编。
+- 测试里用 `env!("CARGO_MANIFEST_DIR")` 会把目录写进程序，脚本会让它们重编，改读新工作树自己的文件。正式代码不要这样写，否则每开一个工作树，它和用到它的 crate 都要重编。
+- 没重编的部分报错时，调用栈里还是原来目录的路径。
+- 当前目录没编过、硬盘不够，或者脚本看不懂这个版本的 Cargo 怎么存放结果时，只建工作树，并说明要从头编。
+
+不要手动复制 `target/`，也不要让几个工作树共用一个，包括给它们设同一个 `CARGO_TARGET_DIR`。Cargo 只看文件时间，不看内容，会把别的分支编出来的旧程序当成最新的，而且不报错。设了共用目录时脚本会停下。
 
 ### 工作区与工具链
 
@@ -124,7 +191,7 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
 ```
 
-改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。新增测试文件要挂进入口，见[测试放在哪里](12-validation.md#测试放在哪里怎么只跑一个)。避免多个全量 Cargo 构建共用同一 target 目录。需要把构建结果放到单独盘时可设置 `CARGO_TARGET_DIR`，例如 `CARGO_TARGET_DIR=/data/cargo-target`。
+改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。新增测试文件要挂进入口，见[测试放在哪里](12-validation.md#测试放在哪里怎么只跑一个)。只有一个工作树时，可以用 `CARGO_TARGET_DIR` 把构建结果放到单独的盘。有几个工作树时不要设，它们会用到彼此的旧代码。
 
 ### 启动 Agent 与 Work
 

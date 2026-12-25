@@ -61,11 +61,10 @@ fn validate_work_protocol_fixture() -> Result<&'static str, &'static str> {
         return Err("unexpected v3 protocol manifest shape");
     }
 
-    let package = kiana_core::config::get_package_dir().join("protocol");
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol");
-    let Some(protocol) = [package, workspace].into_iter().find(|root| root.exists()) else {
+    let protocol = kiana_core::config::get_package_dir().join("protocol");
+    if !protocol.exists() {
         return Ok("embedded v3 manifest validated (golden fixtures are not installed)");
-    };
+    }
     let installed: Value = serde_json::from_slice(
         &std::fs::read(protocol.join("manifest.json"))
             .map_err(|_| "unreadable protocol manifest")?,

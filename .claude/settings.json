@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "python3 -B \"$CLAUDE_PROJECT_DIR\"/scripts/lane_guard.py" }]
+      }
+    ]
+  }
+}
