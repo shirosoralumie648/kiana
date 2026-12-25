@@ -248,6 +248,29 @@ fn completed_rescheduled_removed_and_disabled_items_are_quiet() {
 }
 
 #[test]
+fn changing_title_after_claim_keeps_the_claim_without_a_second_poll() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let id = edit(root, add("2042-03-07", "到北门取票"), None).unwrap();
+    edit_reminder(root, &owner, id, "2042-03-07 08:00").unwrap();
+    let claimed = poll(root, &owner, 7, 8, 0);
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].text, "到北门取票");
+    assert_eq!(claimed[0].status, AgendaReminderStatus::Claimed);
+
+    command(
+        root,
+        &["change", &id.to_string(), "2042-03-07", "到东门取票"],
+    )
+    .unwrap();
+    assert!(poll(root, &owner, 7, 8, 1).is_empty());
+    let view = editor(root, &owner).unwrap();
+    assert_eq!(view["items"][0]["text"], "到东门取票");
+    assert_eq!(view["items"][0]["reminder"]["status"], "claimed");
+}
+
+#[test]
 fn restarts_persist_once_only_claims_and_missed_status() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

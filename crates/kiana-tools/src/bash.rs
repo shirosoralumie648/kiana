@@ -341,6 +341,10 @@ pub type TraceContextProvider = Arc<dyn Fn() -> Option<(String, Option<String>)>
 /// 因为它运行在异步执行路径上，hook 应快速返回，不能阻塞等待。
 pub type BashSpawnHook = Arc<dyn Fn(BashSpawnContext) -> BashSpawnContext + Send + Sync>;
 
+/// Validate and prepare a local child environment after applying user settings.
+pub type BashEnvironmentHook =
+    Arc<dyn Fn(&mut BashSpawnContext) -> Result<(), AgentToolError> + Send + Sync>;
+
 /// `BashToolOptions`。
 ///
 /// 所有字段都可缺省；`Default` 等价于“本地 bash 操作、无命令前缀、暴露会话环境、无 hook”。
@@ -360,6 +364,8 @@ pub struct BashToolOptions {
     pub settings_env: IndexMap<String, String>,
     /// spawn 前调整命令/cwd/env 的 hook。
     pub spawn_hook: Option<BashSpawnHook>,
+    /// Validate and prepare the environment for a trusted local child.
+    pub prepare_environment: Option<BashEnvironmentHook>,
     /// 本地 shell 的沙箱。`None` 时由 `KIANA_SANDBOX_POLICY` 决定（见
     /// [`kiana_sandbox::SandboxManager::from_env`]，在第一次 exec 时才解析）；两者都
     /// 未设置时保持原有行为。
@@ -391,6 +397,7 @@ impl Default for BashToolOptions {
             expose_session_environment: true,
             settings_env: IndexMap::new(),
             spawn_hook: None,
+            prepare_environment: None,
             sandbox: None,
             trace_context: None,
             timeout_policy: None,
@@ -1623,6 +1630,7 @@ struct ShellExecute {
     expose_session_environment: bool,
     settings_env: IndexMap<String, String>,
     spawn_hook: Option<BashSpawnHook>,
+    prepare_environment: Option<BashEnvironmentHook>,
     trace_context: Option<TraceContextProvider>,
     temp_file_prefix: String,
     timeout_policy: TimeoutPolicy,
@@ -1711,6 +1719,12 @@ impl ToolDefinitionExecute for ShellExecute {
                 None => base_cwd,
             };
             let mut spawn_context = self.spawn_context(resolved_command, cwd, &ctx);
+            if self.operations.uses_local_environment()
+                && ctx.is_project_trusted()
+                && let Some(prepare) = &self.prepare_environment
+            {
+                prepare(&mut spawn_context)?;
+            }
             let mut capture_diagnostic = None;
             let cwd_capture = if active_shell_cwd.is_some() {
                 let capture = if let Some(dir) = &self.cwd_capture_temp_dir {
@@ -2095,6 +2109,7 @@ pub fn create_shell_tool_definition(
             expose_session_environment,
             settings_env: options.settings_env,
             spawn_hook: options.spawn_hook,
+            prepare_environment: options.prepare_environment,
             trace_context: options.trace_context,
             temp_file_prefix: config.temp_file_prefix,
             timeout_policy,

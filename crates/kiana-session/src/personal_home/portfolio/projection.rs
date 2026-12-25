@@ -161,6 +161,9 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 // `delivery` already names the delivery state in desk clients.
                 value["deliverySpec"] = json!(plan);
             }
+            if let Some(report) = tool_progress::view(root, t, timestamp()) {
+                value["toolProgress"] = report;
+            }
             fields::attach(&mut value, t);
             value
         })
@@ -469,7 +472,8 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
     state.tickets.sort_by_key(priority);
     let rows = state.tickets.iter()
         .filter(|t| state.projects.get(&t.project) == Some(&t.binding))
-        .map(|ticket| json!({
+        .map(|ticket| {
+            let mut row = json!({
             "id": ticket.id, "project": ticket.project, "state": ticket.state,
             "delivery": ticket.delivery(),
             "takeHint": take_hint(&state, ticket),
@@ -482,7 +486,12 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,
             "coverage":coverage::for_ticket(&state,ticket),
-        })).collect::<Vec<_>>();
+            });
+            if let Some(report) = tool_progress::view(root, ticket, timestamp()) {
+                row["toolProgress"] = report;
+            }
+            row
+        }).collect::<Vec<_>>();
     Ok(json!({
         "projects":state.projects.keys().collect::<Vec<_>>(),
         "preferences":identity.preferences.public_view(), "charters":state.charters, "tickets":rows

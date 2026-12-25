@@ -136,6 +136,7 @@ pub mod output_files;
 pub mod output_guard;
 pub mod paths;
 pub mod process;
+pub mod project_environment;
 pub mod provider_diagnostic;
 pub mod redact;
 pub mod release_notes;

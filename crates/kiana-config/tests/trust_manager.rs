@@ -560,3 +560,16 @@ fn writes_despite_an_abandoned_nonempty_legacy_lock_directory() {
     assert_eq!(store.get(&cwd).unwrap(), Some(true));
     assert_eq!(fs::read(marker).unwrap(), b"legacy marker");
 }
+
+#[test]
+fn project_runtime_markers_require_the_existing_trust_decision() {
+    let temp = TempDir::new().unwrap();
+    let cwd = path_string(temp.path());
+    assert!(!has_trust_requiring_project_resources(&cwd));
+    let venv = temp.path().join(".venv");
+    fs::create_dir(&venv).unwrap();
+    assert!(has_trust_requiring_project_resources(&cwd));
+    fs::remove_dir(&venv).unwrap();
+    fs::write(temp.path().join(".nvmrc"), "22").unwrap();
+    assert!(has_trust_requiring_project_resources(&cwd));
+}

@@ -30,6 +30,7 @@ mod checks;
 mod coverage;
 mod dependencies;
 mod execution;
+mod tool_progress;
 pub use dependencies::{BatchStep, ProjectLink, project_link, review_batch};
 mod site;
 pub use site::{SiteCheck, SiteReport, report_site};

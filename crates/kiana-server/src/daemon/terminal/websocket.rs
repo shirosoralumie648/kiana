@@ -33,6 +33,17 @@ pub(super) async fn connect(plan: LaunchPlan, socket: Socket) {
         finish(&mut output, 126).await;
         return;
     };
+    let environment = plan.environment_summary();
+    if !environment.is_empty()
+        && send(
+            &mut output,
+            Message::Binary((environment.join("\r\n") + "\r\n").into_bytes().into()),
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
     let (master, child) = terminal.master();
     let status = tokio::select! {
         status = child.wait() => {

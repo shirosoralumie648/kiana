@@ -15,8 +15,9 @@
 //!
 //! # 负责的边界
 //!
-//! 本文件不持有会话状态、不做 IO：输入是查询字符串与工具元数据，输出是排名结果和
-//! `tool_search` 的 `ToolDefinition`。真正的工具集合由 [`ToolSearchTools`] 注入：生产实现
+//! 本文件不读取会话正文、不做 IO：输入是查询字符串与工具元数据，输出是排名结果和
+//! `tool_search` 的 `ToolDefinition`。执行器只保留本定义已展示过的样例契约，用于提示旧样例失效。
+//! 真正的工具集合由 [`ToolSearchTools`] 注入：生产实现
 //! 见 `crate::builtins::tool_search::index`，测试用 `tests/tool_search.rs` 的 `FakeTools`。codemode 的
 //! `searchTools()` 复用本文件的 [`Bm25Ranker`] 与 [`create_tool_search_document`]。
 //!
@@ -531,7 +532,12 @@ fn is_searchable(exposure: ToolExposure) -> bool {
 /// - 读 active 与写 active 不是原子操作：期间其它来源的激活会被这份快照覆盖。
 /// - 不校验 `set_active_tools` 是否真的接受了名字；若实现忽略了某个名字（未知或 `hidden`），
 ///   返回文本仍会声称它已加载。
-async fn search_and_load(tools: &dyn ToolSearchTools, query: &str, limit: f64) -> Vec<LoadedTool> {
+async fn search_and_load(
+    tools: &dyn ToolSearchTools,
+    query: &str,
+    limit: f64,
+    shown_examples: &super::example::ShownReviewedExamples,
+) -> Vec<LoadedTool> {
     let active = tools.get_active_tools().await;
     let all = tools.get_all_tools().await;
     let candidates: Vec<_> = all
@@ -561,7 +567,14 @@ async fn search_and_load(tools: &dyn ToolSearchTools, query: &str, limit: f64) -
         let candidate = candidates.iter().find(|tool| tool.name == matched.name);
         let example = match (candidate, trial.as_mut()) {
             (Some(candidate), Some(trial)) => {
-                super::example::reviewed(tools, candidate, trial).await
+                super::example::review_and_record(
+                    tools,
+                    candidate,
+                    trial,
+                    &matched.name,
+                    shown_examples,
+                )
+                .await
             }
             _ => None,
         };
@@ -720,7 +733,10 @@ pub fn create_tool_search_tool_definition(options: ToolSearchToolOptions) -> Too
         default_active: None,
         prepare_loadout: None,
         execution_mode: None,
-        execute: Arc::new(ToolSearchExecutable { options }),
+        execute: Arc::new(ToolSearchExecutable {
+            options,
+            shown_examples: Default::default(),
+        }),
         #[cfg(feature = "tui")]
         render_call: None,
         #[cfg(feature = "tui")]
@@ -731,10 +747,12 @@ pub fn create_tool_search_tool_definition(options: ToolSearchToolOptions) -> Too
 /// `tool_search` 的执行器。
 ///
 /// 每次执行先克隆 [`ToolSearchToolOptions`]（只增加 `Arc` 引用计数），让返回的 future 持有
-/// 所需数据。`_signal` / `_on_update` / `_ctx` 都不使用：搜索是短时的内存查询，没有增量
-/// 更新，也不读工具上下文；因此取消信号**不会**中断正在进行的搜索。
+/// 所需数据。执行器保留本定义已展示过的样例契约，用于重新发现时提示旧样例失效。
+/// `_signal` / `_on_update` / `_ctx` 都不使用：搜索是短时的内存查询，没有增量更新，也不读
+/// 工具上下文；因此取消信号**不会**中断正在进行的搜索。
 struct ToolSearchExecutable {
     options: ToolSearchToolOptions,
+    shown_examples: super::example::ShownReviewedExamples,
 }
 
 impl ToolDefinitionExecute for ToolSearchExecutable {
@@ -747,13 +765,16 @@ impl ToolDefinitionExecute for ToolSearchExecutable {
         _ctx: Arc<dyn ExtensionToolContextApi>,
     ) -> BoxFuture<'a, Result<AgentToolResult<Value>, AgentToolError>> {
         let options = self.options.clone();
+        let shown_examples = &self.shown_examples;
         Box::pin(async move {
             // 校验失败直接以 AgentToolError 结束；agent loop 负责把它转成错误结果。
             let input = read_input(&params)?;
             let max = input.limit;
             // 未注入工具视图时视作空集合（TS: `options.tools ? searchAndLoad(...) : []`）。
             let tools = match &options.tools {
-                Some(tools) => search_and_load(tools.as_ref(), &input.query, max).await,
+                Some(tools) => {
+                    search_and_load(tools.as_ref(), &input.query, max, shown_examples).await
+                }
                 None => Vec::new(),
             };
             // 文本形状是 TS 的可观察输出：空结果固定一句；非空时拼数量与复数，再为每个

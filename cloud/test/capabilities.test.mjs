@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 import {startCloud} from './fixture.mjs';
+import {terminal} from './terminal.mjs';
 
 test('public capability report accounts for formerly derived client routes', {timeout:120000},async t=>{
   const {send}=await startCloud(t,{PUBLIC_LATEST_VERSION:'2.1.0'});
@@ -26,22 +28,30 @@ test('public capability report accounts for formerly derived client routes', {ti
 });
 
 test('capability contract covers paths derived by current clients',async()=>{
-  const {readFile}=await import('node:fs/promises');
   const root=new URL('../../',import.meta.url);
   const derived=[
-    ['crates/kiana-config/src/defaults.rs','api/report-install'],
-    ['crates/kiana-core/src/changelog/version_check.rs','api/latest-version'],
-    ['crates/kiana-coding-agent/src/package_manager_cli.rs','api/installer/releases'],
-    ['crates/kiana-extensions/src/builtins/mcp/oauth.rs','/client.json'],
-    ['crates/kiana-core/src/config.rs','KIANA_SHARE_VIEWER_URL']
+    {file:'crates/kiana-config/src/defaults.rs', client:'api/report-install', capability:'legacyInstall', doc:'/api/report-install'},
+    {file:'crates/kiana-core/src/changelog/version_check.rs', client:'api/latest-version', capability:'versionCheck', doc:'/api/latest-version'},
+    {file:'crates/kiana-coding-agent/src/package_manager_cli.rs', client:'api/installer/releases', capability:'managedUpdates', doc:'/api/installer/releases'},
+    {file:'crates/kiana-extensions/src/builtins/mcp/oauth.rs', client:'/client.json', capability:'mcpClientMetadata', doc:'/oauth/client.json'},
+    {file:'crates/kiana-core/src/config.rs', client:'KIANA_SHARE_VIEWER_URL', capability:'sessionViewer', doc:'KIANA_SHARE_VIEWER_URL'}
   ];
-  for(const [file,needle] of derived) {
-    assert.ok((await readFile(new URL(file,root),'utf8')).includes(needle),file);
-  }
   const routes=await readFile(new URL('cloud/src/service/capabilities.rs',root),'utf8');
-  for(const key of ['legacyInstall','versionCheck','managedUpdates','mcpClientMetadata','sessionViewer']) {
-    assert.ok(routes.includes('"'+key+'"'),key);
+  const docs=await readFile(new URL('docs/wiki/user/telemetry-and-offline.md',root),'utf8');
+  for(const {file,client,capability,doc} of derived) {
+    assert.ok((await readFile(new URL(file,root),'utf8')).includes(client),file);
+    assert.ok(routes.includes('"'+capability+'"'),capability);
+    assert.ok(docs.includes(doc),doc);
   }
+});
+
+test('doctor reports the account Worker capabilities including disabled features',
+  {skip:!process.env.KIANA_TEST_BIN,timeout:120000},async t=>{
+  const worker=await startCloud(t,{PUBLIC_LATEST_VERSION:'2.1.0'});
+  const cli=terminal(t,worker.origin,'Cloud diagnostics');
+  const manifest=await (await worker.send('/api/capabilities')).json();
+  assert.deepEqual(JSON.parse(await cli.call(['doctor','--cloud-capabilities'])),manifest);
+  assert.match(await cli.call(['--offline','doctor','--cloud-capabilities']),/Cloud capabilities unavailable/);
 });
 
 test('operator-configured CIMD publishes only the fixed loopback callback', {timeout:120000},async t=>{

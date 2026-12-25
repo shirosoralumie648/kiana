@@ -72,6 +72,28 @@ pub fn usage(row: &Value) -> Option<u64> {
         .reduce(u64::saturating_add)
 }
 
+/// Local desk caption only. This is independent of the Worker verdict.
+pub fn tool_progress_caption(report: &Value) -> Option<String> {
+    let status = match report["status"].as_str()? {
+        "starting" => "由工具报告 · 准备中",
+        "running" => "由工具报告 · 运行中",
+        "finalizing" => "由工具报告 · 收尾中，等待结果",
+        "settling" => "本次工具调用已结束，等待 Work 结果",
+        "inconsistent" => "工具回报不一致，当前进度未知",
+        "stale" => "工具回报已过期，当前进度未知",
+        "unknown" => "运行中，进度未知",
+        _ => return None,
+    };
+    let mut text = status.to_owned();
+    if let Some((current, total)) = report["current"].as_u64().zip(report["total"].as_u64()) {
+        text.push_str(&format!(" · {current}/{total}"));
+    }
+    if let Some(at) = report["updatedAtMs"].as_u64().and_then(local) {
+        text.push_str(&format!(" · 最近更新 {}", at.format("%m-%d %H:%M:%S")));
+    }
+    Some(text)
+}
+
 fn project(t: &Value) -> Option<Item> {
     let status = t["state"].as_str()?;
     let activity = &t["activity"];
@@ -104,7 +126,13 @@ fn project(t: &Value) -> Option<Item> {
             .into();
             Group::Action
         }
-        "running" | "queued" => Group::Working,
+        "running" => {
+            if let Some(progress) = tool_progress_caption(&t["toolProgress"]) {
+                state = progress;
+            }
+            Group::Working
+        }
+        "queued" => Group::Working,
         _ => return None,
     };
     Some(Item {

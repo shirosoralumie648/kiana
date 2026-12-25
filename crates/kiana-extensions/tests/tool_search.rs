@@ -615,12 +615,20 @@ fn codemode_description_is_stable_as_the_catalog_changes() {
     }
 }
 
+struct SchemaGate {
+    first: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct FakeTools {
     all: Mutex<Vec<kiana_ext_api::types::ToolInfo>>,
-    trial: Option<kiana_extensions::builtins::tool_search::tool::ReviewedExampleTrial>,
-    schema: Option<Value>,
+    trial: Mutex<Option<kiana_extensions::builtins::tool_search::tool::ReviewedExampleTrial>>,
+    schema: Mutex<Option<Value>>,
+    schema_gate: Mutex<Option<Arc<SchemaGate>>>,
     lookups: Mutex<Vec<String>>,
     active: Mutex<Vec<String>>,
+    active_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     set_calls: Mutex<Vec<Vec<String>>>,
     trusted: Mutex<Option<kiana_extensions::builtins::tool_search::tool::TrustedSearchContext>>,
 }
@@ -629,10 +637,12 @@ impl FakeTools {
     fn new(all: Vec<kiana_ext_api::types::ToolInfo>, active: Vec<String>) -> Self {
         FakeTools {
             all: Mutex::new(all),
-            trial: None,
-            schema: None,
+            trial: Mutex::new(None),
+            schema: Mutex::new(None),
+            schema_gate: Mutex::new(None),
             lookups: Mutex::new(Vec::new()),
             active: Mutex::new(active),
+            active_barrier: Mutex::new(None),
             set_calls: Mutex::new(Vec::new()),
             trusted: Mutex::new(None),
         }
@@ -646,18 +656,29 @@ impl kiana_extensions::builtins::tool_search::tool::ToolSearchTools for FakeTool
     }
 
     async fn get_active_tools(&self) -> Vec<String> {
+        let barrier = self.active_barrier.lock().unwrap().clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
         self.active.lock().unwrap().clone()
     }
 
     fn reviewed_example_trial(
         &self,
     ) -> Option<kiana_extensions::builtins::tool_search::tool::ReviewedExampleTrial> {
-        self.trial
+        *self.trial.lock().unwrap()
     }
 
     async fn output_schema(&self, name: &str) -> Option<Value> {
         self.lookups.lock().unwrap().push(name.to_owned());
-        self.schema.clone()
+        let gate = self.schema_gate.lock().unwrap().clone();
+        if let Some(gate) = gate
+            && !gate.first.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        self.schema.lock().unwrap().clone()
     }
 
     async fn trusted_search_context(
@@ -1303,9 +1324,9 @@ async fn only_an_explicit_current_read_only_contract_gets_a_static_example_once(
             "different-input" => info.parameters["required"] = json!(["project"]),
             _ => {}
         }
-        let mut host = FakeTools::new(vec![info], active);
-        host.trial = (case != "disabled").then_some(trial);
-        host.schema = Some(json!({"properties":{"structuredContent":output}}));
+        let host = FakeTools::new(vec![info], active);
+        *host.trial.lock().unwrap() = (case != "disabled").then_some(trial);
+        *host.schema.lock().unwrap() = Some(json!({"properties":{"structuredContent":output}}));
         let host = Arc::new(host);
         let definition = create_tool_search_tool_definition(ToolSearchToolOptions {
             tools: Some(host.clone()),
@@ -1335,6 +1356,250 @@ async fn only_an_explicit_current_read_only_contract_gets_a_static_example_once(
             "{case}"
         );
     }
+}
+
+fn result_text(result: &AgentToolResult<JsonValue>) -> &str {
+    let kiana_ai::types::UserContentBlock::Text(text) = &result.content[0] else {
+        panic!("expected text")
+    };
+    &text.text
+}
+
+fn reviewed_example_fixture() -> (Arc<FakeTools>, kiana_ext_api::tool_types::ToolDefinition) {
+    use kiana_ext_api::tool_types::{ToolAnnotations, ToolExposure};
+    use kiana_extensions::builtins::tool_search::tool::{
+        ReviewedExampleTrial, ToolSearchToolOptions, create_tool_search_tool_definition,
+    };
+
+    let fixture: Value =
+        serde_json::from_str(include_str!("../src/builtins/tool_search/builds_v1.json")).unwrap();
+    let mut info = tool_info(
+        "mcp__ci__builds",
+        "List recent builds.",
+        ToolExposure::Deferred,
+    );
+    info.annotations = Some(ToolAnnotations {
+        read_only_hint: Some(true),
+        ..Default::default()
+    });
+    let host = FakeTools::new(vec![info], Vec::new());
+    *host.trial.lock().unwrap() = Some(ReviewedExampleTrial {
+        service: "ci",
+        version: 1,
+        valid_until_ms: u64::MAX,
+        budget_bytes: 512,
+    });
+    *host.schema.lock().unwrap() = Some(json!({
+        "properties": {"structuredContent": fixture["output"]}
+    }));
+    let host = Arc::new(host);
+    let definition = create_tool_search_tool_definition(ToolSearchToolOptions {
+        tools: Some(host.clone()),
+    });
+    (host, definition)
+}
+
+async fn rediscover_reviewed_example(
+    host: &FakeTools,
+    definition: &kiana_ext_api::tool_types::ToolDefinition,
+) -> String {
+    host.active.lock().unwrap().clear();
+    let result = execute_search(definition, json!({"query":"recent builds"}))
+        .await
+        .unwrap();
+    result_text(&result).to_owned()
+}
+
+fn changed_output_schema() -> Value {
+    json!({
+        "properties": {
+            "structuredContent": {
+                "type": "object",
+                "description": "SERVER_SCHEMA_TEXT",
+                "properties": {"runs": {"type": "string"}},
+                "required": ["runs"]
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn reviewed_example_invalidates_once_after_the_output_contract_changes() {
+    let (host, definition) = reviewed_example_fixture();
+    let first = rediscover_reviewed_example(&host, &definition).await;
+    assert!(first.contains("Reviewed output example v1"));
+    assert!(first.contains("<run>"));
+    assert!(!first.contains("Previous reviewed output example"));
+
+    *host.schema.lock().unwrap() = Some(changed_output_schema());
+    let second = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!second.contains("Reviewed output example"));
+    assert!(!second.contains("<run>"));
+    assert!(!second.contains("SERVER_SCHEMA_TEXT"));
+    assert!(second.contains(
+        "Previous reviewed output example is no longer valid because the tool contract changed."
+    ));
+    assert!(second.contains("Use IDs from the live result, not the old example."));
+
+    let third = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!third.contains("Reviewed output example"));
+    assert!(!third.contains("Previous reviewed output example"));
+}
+
+#[tokio::test]
+async fn reviewed_example_invalidates_once_after_the_input_contract_changes() {
+    let (host, definition) = reviewed_example_fixture();
+    let first = rediscover_reviewed_example(&host, &definition).await;
+    assert!(first.contains("Reviewed output example v1"));
+
+    host.all.lock().unwrap()[0].parameters["required"] = json!(["project"]);
+    let second = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!second.contains("Reviewed output example"));
+    assert!(!second.contains("<run>"));
+    assert!(second.contains(
+        "Previous reviewed output example is no longer valid because the tool contract changed."
+    ));
+
+    let third = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!third.contains("Reviewed output example"));
+    assert!(!third.contains("Previous reviewed output example"));
+}
+
+#[tokio::test]
+async fn reviewed_example_invalidates_once_after_the_reviewed_version_changes() {
+    let (host, definition) = reviewed_example_fixture();
+    let first = rediscover_reviewed_example(&host, &definition).await;
+    assert!(first.contains("Reviewed output example v1"));
+
+    host.trial.lock().unwrap().as_mut().unwrap().version = 2;
+    let second = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!second.contains("Reviewed output example"));
+    assert!(second.contains(
+        "Previous reviewed output example is no longer valid because the tool contract changed."
+    ));
+
+    let third = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!third.contains("Reviewed output example"));
+    assert!(!third.contains("Previous reviewed output example"));
+}
+
+#[tokio::test]
+async fn insufficient_budget_keeps_the_record_for_a_later_single_invalidation_hint() {
+    let (host, definition) = reviewed_example_fixture();
+    let first = rediscover_reviewed_example(&host, &definition).await;
+    assert!(first.contains("Reviewed output example v1"));
+
+    host.trial.lock().unwrap().as_mut().unwrap().budget_bytes = 16;
+    *host.schema.lock().unwrap() = Some(changed_output_schema());
+    let second = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!second.contains("Previous reviewed output example"));
+    assert!(!second.contains("Reviewed output example"));
+
+    host.trial.lock().unwrap().as_mut().unwrap().budget_bytes = 512;
+    let third = rediscover_reviewed_example(&host, &definition).await;
+    assert!(third.contains(
+        "Previous reviewed output example is no longer valid because the tool contract changed."
+    ));
+    assert!(!third.contains("Reviewed output example"));
+
+    let fourth = rediscover_reviewed_example(&host, &definition).await;
+    assert!(!fourth.contains("Previous reviewed output example"));
+    assert!(!fourth.contains("Reviewed output example"));
+}
+
+#[tokio::test]
+async fn display_only_contract_fields_and_key_order_do_not_invalidate_the_example() {
+    let (host, definition) = reviewed_example_fixture();
+    let first = rediscover_reviewed_example(&host, &definition).await;
+    assert!(first.contains("Reviewed output example v1"));
+    assert!(first.contains("<run>"));
+
+    host.all.lock().unwrap()[0].parameters = json!({
+        "$comment": "input note",
+        "description": "display only input",
+        "properties": {},
+        "title": "Builds",
+        "type": "object"
+    });
+    let fixture: Value =
+        serde_json::from_str(include_str!("../src/builtins/tool_search/builds_v1.json")).unwrap();
+    let mut output = fixture["output"].clone();
+    output["title"] = json!("Build runs");
+    output["description"] = json!("display only output");
+    output["$comment"] = json!("note");
+    output["properties"]["runs"]["description"] = json!("run list");
+    output["properties"]["runs"]["items"]["title"] = json!("One run");
+    output["properties"]["runs"]["items"]["properties"]["run_id"]["$comment"] =
+        json!("run id note");
+    let mut reordered = Map::new();
+    for key in [
+        "$comment",
+        "required",
+        "description",
+        "type",
+        "properties",
+        "title",
+    ] {
+        reordered.insert(key.to_owned(), output[key].clone());
+    }
+    *host.schema.lock().unwrap() = Some(json!({
+        "properties": {"structuredContent": Value::Object(reordered)}
+    }));
+
+    let second = rediscover_reviewed_example(&host, &definition).await;
+    assert!(second.contains("Reviewed output example v1"));
+    assert!(second.contains("<run>"));
+    assert!(!second.contains("Previous reviewed output example"));
+    assert!(!second.contains("display only"));
+}
+
+#[tokio::test]
+async fn overlapping_rediscovery_shows_the_invalidation_hint_once() {
+    let (host, definition) = reviewed_example_fixture();
+    let first = rediscover_reviewed_example(&host, &definition).await;
+    assert!(first.contains("Reviewed output example v1"));
+
+    *host.schema.lock().unwrap() = Some(changed_output_schema());
+    let gate = Arc::new(SchemaGate {
+        first: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    *host.schema_gate.lock().unwrap() = Some(gate.clone());
+    *host.active_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    host.active.lock().unwrap().clear();
+
+    let first_search = {
+        let definition = definition.clone();
+        tokio::spawn(async move {
+            execute_search(&definition, json!({"query":"recent builds"}))
+                .await
+                .unwrap()
+        })
+    };
+    let second_search = {
+        let definition = definition.clone();
+        tokio::spawn(async move {
+            execute_search(&definition, json!({"query":"recent builds"}))
+                .await
+                .unwrap()
+        })
+    };
+    gate.entered.notified().await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    gate.release.notify_one();
+    let first = first_search.await.unwrap();
+    let second = second_search.await.unwrap();
+    let texts = [result_text(&first), result_text(&second)];
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("Previous reviewed output example"))
+            .count(),
+        1
+    );
 }
 
 #[path = "tool_search/capabilities.rs"]

@@ -24,6 +24,10 @@ test(
       const cli = terminal(t, cloud.origin, plain ? 'Kiana · ' + process.platform : 'Device code');
       delete cli.env.KIANA_API_BASE_URL;
       assert.ok(!Object.hasOwn(cli.env, 'KIANA_DEFAULT_CLOUD_ORIGIN'));
+      const capabilities = JSON.parse(await cli.call(['doctor', '--cloud-capabilities']));
+      assert.equal(capabilities.legacyInstall, false);
+      assert.equal(capabilities.managedUpdates, false);
+      assert.equal(capabilities.accountSecurity, true);
       const device = await cli.login(cloud, user, plain);
       const listing = JSON.parse(await cli.call(['devices', 'list', '--json']));
       assert.ok(listing.devices.some((row) => row.id === device.id));

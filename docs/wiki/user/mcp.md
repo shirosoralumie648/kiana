@@ -443,6 +443,10 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 | `--no-mcp` | 不连接任何 MCP 服务器，不暴露 MCP 工具 |
 | `--no-extensions` | 关闭扩展发现与内置扩展，包括 MCP（`--no-mcp` 只关 MCP）；显式 `-e` 加载的扩展仍会运行 |
 
+### 工具定义刷新与结果校验
+
+调用 MCP 工具前会核对当前连接的输入与返回约定。服务器通过 `notifications/tools/list_changed` 更新参数或 `outputSchema` 后，刷新前取得的旧工具定义会在派发前被拒绝，需要按新定义重新准备调用；已经发出的调用仍按派发时那一版定义校验结果。新定义返回的类型确实不符合自己的 `outputSchema` 时仍会报校验失败；只修改工具说明、schema 标题/描述或 JSON 键序不会触发。未声明 `outputSchema` 时保持 `not_checked`。写工具不会为了修正校验而自动重放。
+
 ### 结果形态
 
 - MCP 工具文本结果超过 20 KiB 时保留首尾、切掉中间，全文写入模型可读的临时文件。
@@ -464,6 +468,7 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 | 项目服务器显示 `pending approval` | 在 User 或 Local settings 中检查 `permissions.enabledMcpjsonServers`、`permissions.disabledMcpjsonServers` 与 `permissions.enableAllProjectMcpServers` |
 | 服务器显示 `blocked by policy` | 查看 `mcp list` 中的规则标签和冲突诊断 |
 | `config error: server "..." ...` | JSON 形状或字段校验失败；按本页“校验规则”修正 |
+| MCP 工具调用报 `has been updated` | 服务器通过 `notifications/tools/list_changed` 更新了参数或返回约定；按刷新后的工具定义重新准备调用，不要自动重放写操作 |
 | MCP 工具不出现在模型工具表 | `codemode` 服务器的工具本来就不直接声明，要经 codemode 脚本调用；`autoEnableCodemode: false` 时还要手动启用 `codemode`。要直接声明给模型，改用 `--exposure direct`；`deferred` 工具由 `tool_search` 按需加载 |
 | MCP 工具被过滤 | 检查 `--exclude-tools`、`--no-tools`；使用普通 `--tools` 名单时确认 `codemode`/`tool_search` 也在名单里，并检查名单中是否出现了 `mcp__` 条目 |
 | 服务器连接被沙箱拒绝 | 后端不可用会 fail-closed；安装 bubblewrap，或显式设置 `KIANA_SANDBOX=none`（仅在你接受无沙箱时） |

@@ -346,7 +346,11 @@ async fn execute_claimed(
         .reserved_run_id
         .as_deref()
         .ok_or("Missing handoff reservation.")?;
-    let options = WorkOptions::default().with_run_id(RunId::new(reserved));
+    let mut options = WorkOptions::default().with_run_id(RunId::new(reserved));
+    let display = super::tool_progress::Writer::open(root, ticket, work.work_id);
+    if let Some(display) = &display {
+        options = options.with_event_sink(display.event_sink());
+    }
     let device_tools = ticket.device.map(DeviceScope::tools);
     let (outcome, reply) = match Box::pin(run_delegation_and_reply(
         session,
@@ -407,7 +411,11 @@ async fn execute_claimed(
     {
         reply::save(session, ticket, &latest, &text);
     }
-    record(root, ticket, status, Some(summary))?;
+    let persisted = record(root, ticket, status, Some(summary));
+    if let Some(display) = display {
+        display.finish().await;
+    }
+    persisted?;
     let message = format!(
         "Handoff {id} · Work {} · {}",
         work.work_id.0,
