@@ -600,11 +600,10 @@ impl ToolDefinitionExecute for EditExecute {
                 let plan = match plan_file_edits(&path, &normalized_content, &edits) {
                     FileEditOutcome::Applied(plan) => plan,
                     FileEditOutcome::Rejected(rejection) => {
-                        return Err(AgentToolError {
-                            message: rejection.message(),
-                            name: Some("EditError".to_string()),
-                            stack: None,
-                        });
+                        let message = rejection.message();
+                        let mut error = multi_edit_error(rejection.error);
+                        error.message = message;
+                        return Err(error);
                     }
                 };
                 if let Some(record) = &record {
