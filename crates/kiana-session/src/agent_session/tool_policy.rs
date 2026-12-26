@@ -59,6 +59,12 @@ impl Core {
         if let Some(reason) = self.admit_pm_tool(&context) {
             return Some(blocked_tool_result(reason));
         }
+        if parent_tool_call_id.is_none() {
+            self.refresh_rejection_batch(&context);
+            if let Some(reason) = self.same_batch_rejection_block(&context) {
+                return Some(blocked_tool_result(reason));
+            }
+        }
         let mut hook_allow = match self.pre_tool_hook_with_safety_floor(&context).await {
             Ok(allow) => allow,
             Err(result) => return Some(result),
@@ -133,6 +139,39 @@ impl Core {
         }
 
         extension_result
+    }
+
+    /// 记录本次进入工具调用时所在的 assistant 工具批次；换批时清掉上一批的拒绝记录。
+    fn refresh_rejection_batch(&self, context: &BeforeToolCallContext) {
+        let key = structured_output::tool_batch_key(&context.assistant_message);
+        let mut state = lock(&self.invocation);
+        if state.current_batch.as_ref() != Some(&key) {
+            state.rejected_batch = None;
+            state.current_batch = Some(key);
+        }
+    }
+
+    /// 同一批前面已有用户拒绝、当前调用不是只读、且未开启「拒绝后继续」时，
+    /// 不再自动执行后面的非只读调用；只读调用照常。
+    fn same_batch_rejection_block(&self, context: &BeforeToolCallContext) -> Option<String> {
+        if self.continue_after_reject.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (step, tool_name) = {
+            let state = lock(&self.invocation);
+            let rejected = state.rejected_batch.as_ref()?;
+            if state.current_batch.as_ref() != Some(&rejected.key) {
+                return None;
+            }
+            (rejected.step, rejected.tool_name.clone())
+        };
+        let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
+        if request.action == kiana_policy::ActionKind::Read {
+            return None;
+        }
+        Some(format!(
+            "因为前一步被拒绝，没有执行：第 {step} 步 {tool_name} 已被用户拒绝，同一批后面会改东西的调用不再自动执行；只读调用照常。"
+        ))
     }
 
     /// Recheck the interruption repeat guard after a hook, extension, or approval

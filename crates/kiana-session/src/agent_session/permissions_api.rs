@@ -38,6 +38,21 @@ impl AgentSession {
         self.core.auto_approve_ask.store(enabled, Ordering::SeqCst);
     }
 
+    /// 设置会话级「拒绝后继续」开关。
+    ///
+    /// 默认关闭：用户拒绝且没写理由时停本轮、跳过同批后续非只读调用。开启后拒绝不跳过、
+    /// 不停本轮，只把拒绝和理由交回模型。只影响当前会话，不写入设置文件。
+    pub fn set_continue_after_reject(&self, enabled: bool) {
+        self.core
+            .continue_after_reject
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// 当前会话是否开启「拒绝后继续」。
+    pub fn continue_after_reject(&self) -> bool {
+        self.core.continue_after_reject.load(Ordering::SeqCst)
+    }
+
     /// 运行期切换权限模式。
     ///
     /// 模式在下一个工具调用立即生效；切换会清空本会话的「总是允许」记录。引擎尚未启用

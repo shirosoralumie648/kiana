@@ -253,6 +253,13 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
             serde_json::json!({ "command": "printf denied > denied.txt" }),
         );
     }
+    if prompt.contains("E2E-APPROVAL-REASON") {
+        return tool_sse(
+            seq,
+            "bash",
+            serde_json::json!({ "command": "printf reason > reason.txt" }),
+        );
+    }
     if prompt.contains("E2E-NESTED") {
         return tool_sse(
             seq,
@@ -1511,13 +1518,18 @@ fn e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect() {
 
     let exit = rpc.shutdown();
     assert_eq!(exit, 0, "rpc exit code");
+    // 没写理由的拒绝会停下本轮，不再自动请求模型：allow 2 次 + deny 1 次。
     workspace
         .provider
-        .wait_for_requests(4, Duration::from_secs(10));
+        .wait_for_requests(3, Duration::from_secs(10));
     let text = workspace.session_text();
     assert!(
         text.contains("Permission denied"),
         "rejection must be visible in the persisted session: {text}"
+    );
+    assert!(
+        text.contains("本轮已停止"),
+        "rejection without reason must record the stopped turn: {text}"
     );
     println!(
         "E2E-C evidence: allow_file={} deny_file={} requests={} session_sha256={}",
@@ -1525,6 +1537,74 @@ fn e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect() {
         workspace.project().join("denied.txt").exists(),
         workspace.provider.request_count(),
         session_digest(&workspace),
+    );
+}
+
+#[test]
+fn e2e_c_rpc_reject_with_reason_continues_same_turn() {
+    let workspace = Workspace::new();
+    workspace.install_default_permission_mode();
+    let mut rpc = workspace.spawn_rpc(&["--model", "e2e/e2e-model"]);
+
+    // 写理由拒绝：不停本轮，理由交给模型，模型同一条消息里继续到终态。
+    rpc.send(serde_json::json!({
+        "type": "prompt",
+        "id": "p-reason",
+        "message": "E2E-APPROVAL-REASON",
+    }));
+    let select = rpc.wait_ui_request("select");
+    rpc.respond(&select, serde_json::json!("Reject"));
+    let reason = rpc.wait_ui_request("input");
+    rpc.respond(&reason, serde_json::json!("改用回收站"));
+    rpc.wait_agent_settled();
+    assert!(
+        !workspace.project().join("reason.txt").exists(),
+        "rejected bash must not execute"
+    );
+
+    let exit = rpc.shutdown();
+    assert_eq!(exit, 0, "rpc exit code");
+    // 第一次请求返回工具调用，第二次请求带着拒绝结果和理由继续，不需要再发消息。
+    workspace
+        .provider
+        .wait_for_requests(2, Duration::from_secs(10));
+    let requests = workspace.provider.taken();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let continued = kiana_json::stringify(&requests[1]["messages"]);
+    assert!(
+        continued.contains("Permission denied by the user: 改用回收站"),
+        "{continued}"
+    );
+    assert!(
+        continued.contains("Do not try to accomplish the same thing"),
+        "{continued}"
+    );
+    assert!(
+        continued.contains("The user rejected this action"),
+        "{continued}"
+    );
+    let last_user = requests[1]["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| kiana_json::stringify(&message["content"]))
+        .unwrap_or_default();
+    assert!(
+        last_user.contains("E2E-APPROVAL-REASON"),
+        "reason rejection must continue without another user message: {last_user}"
+    );
+    let text = workspace.session_text();
+    assert!(
+        text.contains("Permission denied by the user: 改用回收站"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("本轮已停止"),
+        "reason rejection must not stop the turn: {text}"
     );
 }
 

@@ -312,17 +312,10 @@ impl Core {
                 )
                 .await
             }
-            ApprovalDecision::Reject { reason } => {
-                let message = match reason.as_deref().map(str::trim) {
-                    Some(reason) if !reason.is_empty() => {
-                        format!("Permission denied by the user: {reason}")
-                    }
-                    _ => "Permission denied by the user.".to_string(),
-                };
-                self.report_permission_denial(request, "user-reject", &message)
-                    .await;
-                Some(self.permission_denied_message(request, message).await)
-            }
+            ApprovalDecision::Reject { reason } => Some(
+                self.finish_user_rejection(request, reason.as_deref(), tool_call_id)
+                    .await,
+            ),
         }
     }
 

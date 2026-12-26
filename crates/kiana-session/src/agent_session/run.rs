@@ -635,6 +635,12 @@ impl Core {
         self.take_persistence_error();
         // 上一次 run 若在 MessageEnd 前中止，未消费的召回消息不能留到下一轮。
         lock(&self.pending_memory_contexts).clear();
+        {
+            // 新 run 不复用上一轮的工具批次与拒绝记录。
+            let mut invocation = lock(&self.invocation);
+            invocation.current_batch = None;
+            invocation.rejected_batch = None;
+        }
         let rewake_trigger = matches!(
             &trigger,
             BeforeAgentStartTrigger::Custom { message }

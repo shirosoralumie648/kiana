@@ -133,14 +133,39 @@ impl Core {
         let signal_cancelled = signal_flag.as_ref().is_some_and(|s| s.is_cancelled());
         let resolution =
             read_prompt::classify_outcome(outcome, signal_cancelled || session_flag.is_cancelled());
-        self.apply_prompt_resolution(
-            engine,
-            request,
-            target,
-            resolution,
-            network_card.then_some(tool_call),
-        )
-        .await
+        self.apply_prompt_resolution(engine, request, target, resolution, tool_call, network_card)
+            .await
+    }
+
+    /// 用户拒绝的统一收尾：记事件与审计、记录本批拒绝、构造给模型的说明。
+    /// 无理由且未开启「拒绝后继续」时在最终文本前加内部停本轮标记。
+    pub(in crate::agent_session) async fn finish_user_rejection(
+        &self,
+        request: &PermissionRequest,
+        reason: Option<&str>,
+        tool_call_id: Option<&str>,
+    ) -> String {
+        let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
+        let base = match reason {
+            Some(reason) => format!("Permission denied by the user: {reason}"),
+            None => "Permission denied by the user.".to_string(),
+        };
+        self.report_permission_denial(request, "user-reject", &base)
+            .await;
+        let step = self.record_user_rejection(tool_call_id, &request.tool_name);
+        let continue_after_reject = self.continue_after_reject.load(Ordering::SeqCst);
+        let stop_turn = reason.is_none() && !continue_after_reject;
+        let mut message =
+            read_prompt::user_denial_text(request, reason, stop_turn, continue_after_reject, step);
+        let with_hook = self.permission_denied_message(request, base.clone()).await;
+        if let Some(suffix) = with_hook.strip_prefix(&base) {
+            message.push_str(suffix);
+        }
+        if stop_turn {
+            read_prompt::mark_stop_turn(message)
+        } else {
+            message
+        }
     }
 
     async fn apply_prompt_resolution(
@@ -149,8 +174,9 @@ impl Core {
         request: &PermissionRequest,
         target: String,
         resolution: PromptResolution,
-        // 联网卡才有值，里面是要放行的那次工具调用。
-        network_call: Option<Option<(&str, &ToolArguments)>>,
+        // 发起本次审批的工具调用；联网卡与普通卡都带。
+        tool_call: Option<(&str, &ToolArguments)>,
+        network_card: bool,
     ) -> Option<String> {
         let (decision, prefix) = match resolution {
             PromptResolution::AllowOnce => (ApprovalDecision::AllowOnce, None),
@@ -196,6 +222,17 @@ impl Core {
                     target,
                     approval_id: None,
                 });
+                if source == "user-reject" {
+                    let reason = decision.reject_reason().map(str::to_owned);
+                    return Some(
+                        self.finish_user_rejection(
+                            request,
+                            reason.as_deref(),
+                            tool_call.map(|(id, _)| id),
+                        )
+                        .await,
+                    );
+                }
                 self.report_permission_denial(request, source, &message)
                     .await;
                 return Some(self.permission_denied_message(request, message).await);
@@ -209,7 +246,7 @@ impl Core {
             target,
             approval_id: None,
         });
-        if let Some(tool_call) = network_call {
+        if network_card {
             return self
                 .finish_network_card(engine, request, decision, tool_call)
                 .await;

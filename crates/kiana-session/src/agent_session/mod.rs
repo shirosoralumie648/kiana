@@ -447,6 +447,8 @@ pub(crate) struct Core {
     permissions_disabled: bool,
     /// CLI `--yes`：没有外部审批处理器时自动批准 `Ask`。
     auto_approve_ask: AtomicBool,
+    /// 会话级「拒绝后继续」：开启后用户拒绝不跳过同批后续调用、也不停本轮。
+    continue_after_reject: AtomicBool,
     external_permission_handler: Mutex<Option<Arc<dyn ExternalPermissionHandler>>>,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
@@ -496,7 +498,6 @@ pub(crate) struct Core {
     subscription: Mutex<Option<Subscription>>,
 
     // -- 运行状态标志 ------------------------------------------------------
-    //
     // 以下原子量只表达布尔/计数，不保护其它数据；它们用 `SeqCst` 读写，跨线程可见。
     /// 是否有 run（由 `prompt` / `continue_` 驱动）在执行；`is_streaming` 直接读它。
     is_agent_run_active: AtomicBool,
@@ -537,7 +538,6 @@ pub(crate) struct Core {
     pending_bash_messages: Mutex<Vec<BashExecutionMessage>>,
 
     // -- 取消令牌 ----------------------------------------------------------
-    //
     // 这些槽位“有值”同时表示对应操作正在进行（`is_compacting` 就依赖这一点）。
     /// 手动 `compact()` 的取消令牌。
     compaction_abort: Mutex<Option<CancellationToken>>,

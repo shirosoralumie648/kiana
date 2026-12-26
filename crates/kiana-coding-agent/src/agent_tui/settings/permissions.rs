@@ -77,6 +77,18 @@ impl Ui {
                     &format!("{active}{description}"),
                 )
             })
+            .chain(std::iter::once({
+                let active = if self.session.continue_after_reject() {
+                    "✓ 当前  "
+                } else {
+                    ""
+                };
+                Choice::new(
+                    "continue-after-reject",
+                    "拒绝后继续",
+                    &format!("{active}拒绝后不停本轮，把拒绝和理由交回模型继续（仅本会话）"),
+                )
+            }))
             .chain(
                 self.session
                     .session_permission_rules()
@@ -131,6 +143,17 @@ impl Ui {
     }
 
     pub(super) async fn choose_permission(&mut self, id: &str) -> Result<(), String> {
+        if id == "continue-after-reject" {
+            let enabled = !self.session.continue_after_reject();
+            self.session.set_continue_after_reject(enabled);
+            self.pick(Picker::Permissions);
+            self.notice = if enabled {
+                "已开启「拒绝后继续」：拒绝后不停本轮，把拒绝和理由交回模型（仅本会话）".into()
+            } else {
+                "已关闭「拒绝后继续」：拒绝且没写理由时停本轮（仅本会话）".into()
+            };
+            return Ok(());
+        }
         if let Some(host) = id.strip_prefix("revoke-domain:") {
             self.session.revoke_project_domain(host)?;
             self.pick(Picker::Permissions);

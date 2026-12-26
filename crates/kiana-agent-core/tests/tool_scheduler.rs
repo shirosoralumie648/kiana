@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiana_agent_core::agent_loop::{AgentEventSink, run_agent_loop};
-use kiana_agent_core::types::{BoxFuture, JsonValue};
+use kiana_agent_core::types::{BeforeToolCallResult, BoxFuture, JsonValue};
 use kiana_agent_core::{
     AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool, AgentToolError,
     AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, ConcurrencySafety, StreamFn,
@@ -84,7 +84,7 @@ async fn run_tool_calls(
     calls: Vec<(String, String, JsonValue)>,
     config: AgentLoopConfig,
     signal: Option<CancellationToken>,
-) -> (Vec<ToolResultMessage>, Vec<AgentEvent>) {
+) -> (Vec<ToolResultMessage>, Vec<AgentEvent>, usize) {
     let content = calls
         .into_iter()
         .map(|(id, name, args)| {
@@ -105,9 +105,10 @@ async fn run_tool_calls(
             })
         })
         .collect::<Vec<_>>();
-    let requests = AtomicUsize::new(0);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_for_fn = Arc::clone(&requests);
     let stream_fn: StreamFn = Arc::new(move |_model, _context, _options| {
-        let (reason, message) = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+        let (reason, message) = if requests_for_fn.fetch_add(1, Ordering::SeqCst) == 0 {
             (
                 DoneReason::ToolUse,
                 AssistantMessage {
@@ -170,7 +171,7 @@ async fn run_tool_calls(
         })
         .collect();
     let events = std::mem::take(&mut *events.lock().unwrap());
-    (results, events)
+    (results, events, requests.load(Ordering::SeqCst))
 }
 
 async fn run_tools(
@@ -178,7 +179,7 @@ async fn run_tools(
     ids: &[&str],
     config: AgentLoopConfig,
     signal: Option<CancellationToken>,
-) -> (Vec<ToolResultMessage>, Vec<AgentEvent>) {
+) -> (Vec<ToolResultMessage>, Vec<AgentEvent>, usize) {
     let name = tool.name.clone();
     let calls = ids.iter().map(|id| call(*id, &name)).collect();
     run_tool_calls(vec![tool], calls, config, signal).await
@@ -232,7 +233,7 @@ async fn reclassifies_final_arguments_and_fences_writes_between_bounded_read_gro
         ..Default::default()
     };
     let ids = ["read-a", "read-b", "read-c", "rewrite", "read-d", "read-e"];
-    let (results, _) = run_tools(tool, &ids, config, None).await;
+    let (results, _, _) = run_tools(tool, &ids, config, None).await;
     assert!(results.iter().all(|result| !result.is_error));
     assert_eq!(
         results
@@ -261,7 +262,7 @@ async fn an_unannotated_tool_stays_exclusive_even_with_a_builtin_read_name() {
         tool_execution: Some(ToolExecutionMode::Parallel),
         ..Default::default()
     };
-    let (results, _) = run_tools(tool, &["one", "two"], config, None).await;
+    let (results, _, _) = run_tools(tool, &["one", "two"], config, None).await;
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|result| !result.is_error));
 }
@@ -281,7 +282,7 @@ async fn a_panicking_tool_does_not_drop_shared_siblings_or_the_next_group() {
         ..Default::default()
     };
     let ids = ["panic", "sibling", "next"];
-    let (results, events) = run_tools(tool, &ids, config, None).await;
+    let (results, events, _) = run_tools(tool, &ids, config, None).await;
     assert_eq!(
         results
             .iter()
@@ -330,7 +331,7 @@ async fn cancelled_tool_keeps_the_error_from_cooperative_cleanup() {
         })),
         ..Default::default()
     };
-    let (results, _) = tokio::join!(
+    let (results, _, _) = tokio::join!(
         run_tools(tool, &["call"], config, Some(signal.clone())),
         async {
             started.notified().await;
@@ -374,7 +375,7 @@ async fn tool_usage_counts_in_the_run_budget_once() {
             })
         })
     });
-    let (results, _) = run_tools(
+    let (results, _, _) = run_tools(
         tool,
         &["prepaid", "reported"],
         AgentLoopConfig::default().with_budget(budget.clone()),
@@ -418,7 +419,7 @@ async fn three_shared_read_only_calls_run_at_the_same_time() {
         max_tool_concurrency: 3,
         ..Default::default()
     };
-    let (results, events) = run_tool_calls(vec![tool], calls, config, None).await;
+    let (results, events, _) = run_tool_calls(vec![tool], calls, config, None).await;
     assert_eq!(peak.load(Ordering::SeqCst), 3);
     assert_eq!(
         results
@@ -484,7 +485,7 @@ async fn read_write_read_on_the_same_file_sees_the_new_content() {
         max_tool_concurrency: 4,
         ..Default::default()
     };
-    let (results, _) = run_tool_calls(vec![read_tool, write_tool], calls, config, None).await;
+    let (results, _, _) = run_tool_calls(vec![read_tool, write_tool], calls, config, None).await;
     assert_eq!(
         results
             .iter()
@@ -536,7 +537,7 @@ async fn a_failing_shared_call_does_not_cancel_siblings() {
         max_tool_concurrency: 3,
         ..Default::default()
     };
-    let (results, events) = run_tool_calls(vec![tool], calls, config, None).await;
+    let (results, events, _) = run_tool_calls(vec![tool], calls, config, None).await;
     assert_eq!(
         results
             .iter()
@@ -590,7 +591,7 @@ async fn cancellation_stops_running_and_waiting_shared_calls() {
         max_tool_concurrency: 8,
         ..Default::default()
     };
-    let (results, events) = tokio::join!(
+    let (results, events, _) = tokio::join!(
         run_tool_calls(vec![tool], calls, config, Some(signal.clone())),
         async {
             while active.load(Ordering::SeqCst) < 4 {
@@ -653,7 +654,7 @@ async fn same_service_shared_calls_are_capped_at_four() {
         max_tool_concurrency: 8,
         ..Default::default()
     };
-    let (results, _) = tokio::join!(run_tool_calls(vec![tool], calls, config, None), async {
+    let (results, _, _) = tokio::join!(run_tool_calls(vec![tool], calls, config, None), async {
         while active.load(Ordering::SeqCst) < 4 {
             tokio::task::yield_now().await;
         }
@@ -704,7 +705,49 @@ async fn different_services_do_not_share_the_service_cap() {
         max_tool_concurrency: 16,
         ..Default::default()
     };
-    let (results, _) = run_tool_calls(tools, calls, config, None).await;
+    let (results, _, _) = run_tool_calls(tools, calls, config, None).await;
     assert_eq!(results.len(), 16);
     assert!(results.iter().all(|result| !result.is_error));
+}
+
+#[tokio::test]
+async fn stop_turn_marker_stops_after_blocked_call_and_keeps_sibling_result() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let tool = test_tool("bash", {
+        let executed = Arc::clone(&executed);
+        move |id, _params| {
+            let executed = Arc::clone(&executed);
+            Box::pin(async move {
+                executed.lock().unwrap().push(id);
+                Ok(successful_tool())
+            })
+        }
+    });
+    let config = AgentLoopConfig {
+        before_tool_call: Some(Arc::new(|context, _signal| {
+            Box::pin(async move {
+                if context.tool_call.id == "reject" {
+                    return Some(BeforeToolCallResult {
+                        block: Some(true),
+                        reason: Some(
+                            "\0kiana-stop-turn\0Permission denied by the user.".to_string(),
+                        ),
+                        terminate: Some(false),
+                    });
+                }
+                None
+            })
+        })),
+        ..Default::default()
+    };
+    let (results, _, requests) = run_tools(tool, &["reject", "later"], config, None).await;
+    assert_eq!(requests, 1, "stop_turn 后不应再请求模型");
+    assert_eq!(results.len(), 2, "同批每个调用都要有结果");
+    assert!(results[0].is_error);
+    assert_eq!(
+        kiana_agent_core::loop_guard::tool_result_text(&results[0]),
+        "Permission denied by the user."
+    );
+    assert!(!results[1].is_error);
+    assert_eq!(*executed.lock().unwrap(), ["later"]);
 }

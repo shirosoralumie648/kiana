@@ -525,7 +525,7 @@ impl Run<'_> {
         self.pending_messages = batch.steering_messages;
         (
             batch.messages,
-            timed_out || stopped.is_some(),
+            timed_out || stopped.is_some() || batch.stop_turn,
             !batch.terminate,
         )
     }

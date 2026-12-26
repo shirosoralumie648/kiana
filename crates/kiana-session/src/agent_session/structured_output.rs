@@ -21,6 +21,42 @@ pub const STRUCTURED_OUTPUT_REMINDER: &str =
 pub const STRUCTURED_OUTPUT_MAX_RETRIES_ERROR: &str =
     "Error: Failed to provide valid structured output after 5 attempts";
 
+/// 同一条 assistant 消息里一批工具调用的身份，用来判断拒绝是否发生在同一批。
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ToolBatchKey {
+    /// assistant 消息里 toolCall 的 id，按出现顺序排列。
+    pub(super) tool_call_ids: Vec<String>,
+    pub(super) timestamp: i64,
+    pub(super) response_id: Option<String>,
+}
+
+/// 本批里被用户拒绝的那次调用，以及它在 assistant 消息中的位置。
+#[derive(Clone)]
+pub(super) struct RejectedToolBatch {
+    pub(super) key: ToolBatchKey,
+    pub(super) tool_call_id: String,
+    pub(super) tool_name: String,
+    /// 1-based 步骤序号；找不到时为 1。
+    pub(super) step: usize,
+}
+
+/// 从当前 assistant 消息提取批次身份。
+pub(super) fn tool_batch_key(message: &AssistantMessage) -> ToolBatchKey {
+    let tool_call_ids = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::ToolCall(call) => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect();
+    ToolBatchKey {
+        tool_call_ids,
+        timestamp: message.timestamp,
+        response_id: message.response_id.clone(),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct InvocationState {
     pub(super) permission_denials: Vec<PermissionDenial>,
@@ -28,6 +64,10 @@ pub(super) struct InvocationState {
     pub(super) last_stop_reason: Option<StopReason>,
     pub(super) structured_output: Option<JsonValue>,
     pub(super) invalid_attempts: u32,
+    /// 最近一次进入 `before_tool_call` 时看到的工具批次。
+    pub(super) current_batch: Option<ToolBatchKey>,
+    /// 本批最近一次用户拒绝；换批或新 run 时清空。
+    pub(super) rejected_batch: Option<RejectedToolBatch>,
 }
 
 impl InvocationState {
