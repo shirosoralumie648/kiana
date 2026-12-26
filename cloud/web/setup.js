@@ -157,10 +157,9 @@ async function refresh() {
     const next = [desk,devices];
     id('signin').hidden = true;
     id('hide-setup').hidden = false;
-    if (!snapshot || JSON.stringify(list(...snapshot)) !== JSON.stringify(list(...next))) {
-      snapshot = next;
-      render();
-    }
+    const changed = !snapshot || JSON.stringify(list(...snapshot)) !== JSON.stringify(list(...next));
+    snapshot = next;
+    if (changed) render();
   } catch (error) {
     snapshot = null;
     id('steps').replaceChildren();
