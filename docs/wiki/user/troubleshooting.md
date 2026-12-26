@@ -603,8 +603,8 @@ curl -sS -i -H "Authorization: Bearer $KIANA_HOST_TOKEN" "$IDE_URL/api/v1/spaces
 - 不扫描全目录的显式 `path` 查询只检查指定文件；其余不带 `path` 的查询把已有修改记录、文件触碰记录和固定上下文文件放入候选集，并在候选集为空或带 `symbol` 时补充目录发现。
 - 目录发现保持固定预算：最多收集 64 个文件、最多向下发现 6 层子目录（根目录记为第 0 层），跳过 `.git`、`.kiana`、`target`、`node_modules` 等目录以及符号链接；候选集中已占用的文件数同样计入 64 的上限。达到 64 文件上限后的剩余条目由前瞻检查（peek，最多检查 256 个文件/子目录条目）判断是否还有漏查文件。
 - 扫描发现预算内确实还有未检查的文件（达到 64 文件上限）、更深目录含有未检查文件（达到深度上限）或目录无法读取时，响应设置 `degraded: true`，并在 `notes` 中写入 `partial workspace scan` 汇总说明以及 `discovery_truncated reason=file_limit`、`discovery_truncated reason=depth_limit` 或 `discovery_incomplete reason=unreadable` 原因。即使已经命中部分同名符号也会标明不完整。
-- 前瞻检查不沿用深度上限，且必须确认剩余子树为空才算查完：例如恰好 64 个根目录文件占满额度、剩余源文件位于深度 7 的子目录里时，前瞻仍能跨深度发现它并报 `reason=file_limit`；若 64 个文件已把剩余目录全部收集、只是深层空目录链太深，或前瞻预算（256 项）在确认子树为空之前耗尽、仍有条目未检查，则报 `discovery_incomplete reason=lookahead_incomplete`（若同时确认命中文件上限，也会一并报 `reason=file_limit`），响应同样 `degraded: true`。
-- 恰好 64 个文件且已全部收集（前瞻确认剩余目录确实没有未收集文件）、超深目录链在深度与前瞻预算内确认为空、或仅因单文件超过 1 MiB 跳过 AST 索引时，不报告目录扫描截断（超大文件仍按原有规则写入自身的 `skipped AST indexing` 说明并置 `degraded`）。提示只说明停止原因，不列出未扫描文件或目录的具体路径，也不自动扩大扫描预算。
+- 前瞻检查不沿用深度上限，且必须确认剩余子树为空才算查完：例如恰好 64 个根目录文件占满额度、剩余源文件位于深度 7 的子目录里时，前瞻仍能跨深度发现它并报 `reason=file_limit`；若某次前瞻的预算（256 项）在确认子树为空之前耗尽、仍有条目未检查（例如超出预算的深层空目录链），则报 `discovery_incomplete reason=lookahead_incomplete`（截断的这次前瞻不另报 `reason=file_limit` 或 `reason=depth_limit`），响应同样 `degraded: true`。
+- 恰好 64 个文件且已全部收集（前瞻确认剩余目录确实没有未收集文件）、超深目录链在前瞻预算内确认为空、或仅因单文件超过 1 MiB 跳过 AST 索引时，不报告目录扫描截断（超大文件仍按原有规则写入自身的 `skipped AST indexing` 说明并置 `degraded`）。提示只说明停止原因，不列出未扫描文件或目录的具体路径，也不自动扩大扫描预算。
 - 旧客户端无需新增字段：只读既有的 `degraded` 与 `notes` 即可识别“本次只查了部分文件”；查到目标文件时可改用带 `path` 的精确查询确认。
 
 #### 模型、Fleet、Work 和工作流
