@@ -267,6 +267,10 @@ impl ResourceLoader for HostedResources {
         self.inner.load_nested_instructions(dirs)
     }
 
+    fn load_path_rules(&self, paths: &[PathBuf]) -> InstructionsResult {
+        self.inner.load_path_rules(paths)
+    }
+
     fn instruction_escape(&self) -> InstructionEscape {
         self.inner.instruction_escape()
     }

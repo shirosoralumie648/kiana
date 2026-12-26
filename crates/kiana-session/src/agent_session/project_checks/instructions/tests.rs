@@ -11,6 +11,7 @@ fn loaded(path: &Path, content: &str) -> InstructionFile {
         original_bytes: content.len(),
         truncated: false,
         depth: 0,
+        rule_trigger: None,
     }
 }
 

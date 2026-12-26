@@ -479,6 +479,7 @@ impl Core {
             nested_instructions: Mutex::new(NestedInstructionState::new(
                 &resource_loader.get_instructions(),
             )),
+            rules: Mutex::new(super::rules::rule_state(&resource_loader)),
             hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),
             hook_audit,
             read_state: read_registry(remote_tools.is_some()),
@@ -657,6 +658,7 @@ impl Core {
                 context.messages.push(overlay);
             }
         }
+        lock(&self.rules).pending_visible.clear();
     }
 
     // -- 会话访问 -----------------------------------------------------------

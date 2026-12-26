@@ -558,9 +558,7 @@ impl AgentSession {
 
     /// 返回根指令和本会话已注入的子目录指令原文及诊断。
     pub fn instruction_snapshot(&self) -> InstructionsResult {
-        let mut result = self.loader().get_instructions();
-        lock(&self.core.nested_instructions).append_to(&mut result);
-        result
+        self.core.instruction_snapshot()
     }
 
     /// `get extensionRunner()`。

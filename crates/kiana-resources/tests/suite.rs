@@ -17,6 +17,7 @@ mod git_update;
 mod instructions_config;
 mod instructions_imports;
 mod instructions_loader;
+mod instructions_rules;
 mod malformed_package_manifest;
 mod package_manager;
 mod package_manager_ssh;

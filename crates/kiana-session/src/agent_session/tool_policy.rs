@@ -108,6 +108,9 @@ impl Core {
         {
             return Some(result);
         }
+        if let Some(result) = self.before_tool_call_rules(&context) {
+            return Some(result);
+        }
 
         if let Some(result) = self
             .permission_before_tool_call(&context, hook_allow, signal)

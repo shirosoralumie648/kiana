@@ -50,6 +50,7 @@ fn instruction(path: &Path, content: &str, origin: InstructionOrigin) -> Instruc
         original_bytes: content.len(),
         truncated: false,
         depth: 0,
+        rule_trigger: None,
     }
 }
 

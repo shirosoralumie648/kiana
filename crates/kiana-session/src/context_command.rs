@@ -177,6 +177,19 @@ pub fn tool_history(report: &ContextReport) -> Option<String> {
 }
 
 /// 渲染 token 摘要与指令清单。`all` 同时显示请求分段与指令诊断。
+fn origin_label(origin: InstructionOrigin) -> &'static str {
+    match origin {
+        InstructionOrigin::Managed => "managed",
+        InstructionOrigin::User => "user",
+        InstructionOrigin::Project => "project",
+        InstructionOrigin::AdditionalDir => "additional",
+        InstructionOrigin::Import => "import",
+        InstructionOrigin::Subdirectory => "subdirectory",
+        InstructionOrigin::Rule => "rule",
+        InstructionOrigin::UserRule => "user-rule",
+    }
+}
+
 /// `cwd` 只用于缩短展示路径，格式化过程无需访问文件系统。
 pub fn format_context_report(
     report: &ContextReport,
@@ -224,14 +237,7 @@ pub fn format_context_report(
     if !instructions.files.is_empty() {
         let _ = writeln!(text, "\nInstruction Files ({})", instructions.files.len());
         for file in &instructions.files {
-            let origin = match file.origin {
-                InstructionOrigin::Managed => "managed",
-                InstructionOrigin::User => "user",
-                InstructionOrigin::Project => "project",
-                InstructionOrigin::AdditionalDir => "additional",
-                InstructionOrigin::Import => "import",
-                InstructionOrigin::Subdirectory => "subdirectory",
-            };
+            let origin = origin_label(file.origin);
             let _ = write!(
                 text,
                 "  {}  {} bytes  ~{} tokens  {origin}",
@@ -241,6 +247,9 @@ pub fn format_context_report(
             );
             if let Some(parent) = &file.import_parent {
                 let _ = write!(text, " (from {})", display_path(parent, cwd));
+            }
+            if let Some(trigger) = &file.rule_trigger {
+                let _ = write!(text, " (matched by {})", display_path(trigger, cwd));
             }
             text.push('\n');
         }

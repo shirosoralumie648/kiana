@@ -441,6 +441,7 @@ pub(crate) struct Core {
     /// 子目录指令随会话保留，`reload` 后重新发现。
     pending_instruction_overlays: Mutex<Vec<PendingMemoryContext>>,
     nested_instructions: Mutex<nested_instructions::NestedInstructionState>,
+    rules: Mutex<rules::RuleState>,
     /// settings/env 是否显式关闭了权限检查（`permissions.off`）。
     permissions_disabled: bool,
     /// CLI `--yes`：没有外部审批处理器时自动批准 `Ask`。
@@ -796,6 +797,7 @@ mod plan_artifacts;
 mod plan_state;
 mod plan_tools;
 mod pm_tools;
+mod rules;
 use plan_artifacts::{
     assistant_error_is_retryable, plan_state_from_entries, skill_reader_for_tools,
     stop_reason_label, transcript_for_context,

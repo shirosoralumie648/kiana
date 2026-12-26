@@ -132,7 +132,7 @@ use kiana_ext_api::types::{
 
 use self::instructions::{
     InstructionEscape, InstructionFile, InstructionOrigin, InstructionsConfig, InstructionsResult,
-    load_nested_instructions, load_root_instructions,
+    PathRuleSet, load_nested_instructions, load_root_instructions,
 };
 
 use crate::package::{
@@ -451,6 +451,7 @@ struct LoaderState {
     #[cfg(feature = "tui")]
     theme_diagnostics: Vec<ResourceDiagnostic>,
     instructions: InstructionsResult,
+    path_rules: PathRuleSet,
     agents_files: Vec<ContextFile>,
     system_prompt: Option<String>,
     // 只记录“来源字符串指向存在的路径”的情形；与文件能否读出、override 是否保留正文无关。
@@ -489,6 +490,7 @@ impl LoaderState {
             #[cfg(feature = "tui")]
             theme_diagnostics: Vec::new(),
             instructions: InstructionsResult::default(),
+            path_rules: PathRuleSet::default(),
             agents_files: Vec::new(),
             system_prompt: None,
             system_prompt_source_path: None,
@@ -564,6 +566,10 @@ pub trait ResourceLoader {
     }
     /// 返回按需加载的子目录指令。兼容实现默认不发现子目录指令。
     fn load_nested_instructions(&self, _dirs: &[PathBuf]) -> InstructionsResult {
+        InstructionsResult::default()
+    }
+    /// 返回匹配给定目标路径的按路径规则。兼容实现默认不发现按路径规则。
+    fn load_path_rules(&self, _paths: &[PathBuf]) -> InstructionsResult {
         InstructionsResult::default()
     }
     /// 返回模型指令视图的正文转义方式。
@@ -844,6 +850,14 @@ impl DefaultResourceLoader {
             dirs,
             &config,
         )
+    }
+
+    /// 匹配给定目标路径的按路径规则，返回未转义原文。文件尚不存在时也按目标路径匹配。
+    pub fn load_path_rules(&self, paths: &[PathBuf]) -> InstructionsResult {
+        if self.no_context_files || paths.is_empty() {
+            return InstructionsResult::default();
+        }
+        read_lock(&self.state).path_rules.match_paths(paths)
     }
 
     /// `getSystemPrompt()`。
@@ -1975,7 +1989,7 @@ impl ResourceLoader for DefaultResourceLoader {
     fn refresh_project_instructions(&self) {
         let (config, diagnostics) = InstructionsConfig::from_settings(&self.settings_manager);
         let escape = config.escape;
-        let instructions = if !self.no_context_files && config.enabled {
+        let (instructions, path_rules) = if !self.no_context_files && config.enabled {
             load_root_instructions(
                 &self.cwd,
                 &self.agent_dir,
@@ -1985,7 +1999,7 @@ impl ResourceLoader for DefaultResourceLoader {
                 diagnostics,
             )
         } else {
-            InstructionsResult::default()
+            (InstructionsResult::default(), PathRuleSet::default())
         };
         let agents_files = instructions.prompt_view(escape);
         let agents_files = match &self.agents_files_override {
@@ -1995,6 +2009,7 @@ impl ResourceLoader for DefaultResourceLoader {
         {
             let mut state = write_lock(&self.state);
             state.instructions = instructions;
+            state.path_rules = path_rules;
             state.agents_files = agents_files.agents_files;
         }
     }
@@ -2005,6 +2020,10 @@ impl ResourceLoader for DefaultResourceLoader {
 
     fn load_nested_instructions(&self, dirs: &[PathBuf]) -> InstructionsResult {
         DefaultResourceLoader::load_nested_instructions(self, dirs)
+    }
+
+    fn load_path_rules(&self, paths: &[PathBuf]) -> InstructionsResult {
+        DefaultResourceLoader::load_path_rules(self, paths)
     }
 
     fn instruction_escape(&self) -> InstructionEscape {
