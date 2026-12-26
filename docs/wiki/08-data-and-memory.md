@@ -104,6 +104,8 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 [执行者答复](../../crates/kiana-session/src/personal_home/portfolio/execution/reply.rs)保存在项目会话的自定义记录 `kiana.work.handoff_reply.v1`，限于已验收的委托。仅保留最后正常结束的可见文本，去除终端控制序列并限制在 8192 字节内。它可能包含项目内容和敏感数据。原始会话的备份、文件复制或原样导出可能包含这份记录。删除网页显示不会删除项目记录。自动项目回执、个人记忆和账号回报不带这份文本。
 
+项目检查候选批准后的记忆正文在 `Summary reference:` 和 `Source references:` 之后可附带 `Work context:`，记录规范化逻辑工作目录和验收时的 `workspace revision`。进入具体 Work 时，只引用与当前验收条件中的 `tests_passed:` 命令、逻辑工作目录和验收版本严格匹配的已审核检查，按当前验收条件顺序去重、最多六条；没有匹配或纯人工审阅时不注入。PM Home 沿用旧的六条项目级规则，旧格式正文没有工作上下文，只对 Home 生效。
+
 详细状态机见[Work 与 PM 生命周期](06-work-pm-lifecycle.md)。
 
 ## 配置和 secret
@@ -114,7 +116,7 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 ## 记忆边界
 
-`kiana-memory` 管理跨会话的 `user` 和 `project` 记忆。项目记忆按项目和信任状态加载，默认存于 `<项目>/.kiana/memory`，个人记忆默认存于 `~/.kiana/memory`。两者分别保存主题、索引和审计。详见[记忆作用域与文件](user/memory.md#作用域与文件)。
+`kiana-memory` 管理跨会话的 `user` 和 `project` 记忆。项目记忆按项目和信任状态加载，默认存于 `<项目>/.kiana/memory`，个人记忆默认存于 `~/.kiana/memory`。两者分别保存主题、索引和审计。项目检查候选批准后在正文来源引用之后记录 `Work context:`（逻辑工作目录与验收版本），具体 Work 按当前验收命令、逻辑工作目录和验收版本复用；详见[记忆作用域与文件](user/memory.md#作用域与文件)。
 
 ### 本轮预览与范围
 

@@ -195,6 +195,8 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 
 `verify_submission(work_id, run_id)` 是 PM 可用的 Host 工具，会重新检查确切提交及 Run。PM 不能传入 verdict、证据或新的验收标准。`/work verify <id>` 调用同一类宿主验收。验收代码见 [verification.rs](../../crates/kiana-session/src/agent_session/work_api/verification.rs)、[work_engine/verification.rs](../../crates/kiana-session/src/work_engine/verification.rs) 和 [acceptance_proof.rs](../../crates/kiana-session/src/work_d0/control/acceptance_proof.rs)。
 
+已审核的项目测试检查作为历史参考注入 PM 上下文时，具体 Work 只看到与当前验收条件中的 `tests_passed:` 命令、规范化逻辑工作目录和验收时 `workspace revision` 严格匹配的条目，按当前验收条件顺序去重、最多六条；没有匹配或只有人工审阅条件时不注入。PM Home 保留旧的六条项目级规则。批准记忆候选时，条目正文记录逻辑工作目录和验收版本；旧格式条目不会注入具体 Work。
+
 **部分实现**。账本包含用户未验证接受、变更控制、记忆候选、预算和审查状态等更丰富字段，但不能据此推断这些状态都有对应的终端交互或完整跨端验收。Acceptance 数据模型与用户可用命令必须分别核对。
 
 ## 持久化与恢复

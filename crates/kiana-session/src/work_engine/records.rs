@@ -1,12 +1,21 @@
 //! Work records and control history projected for the current session.
 
-use crate::subagent::work_store::{DurableWorkStore, WorkHeader};
-use crate::work_d0::control::WorkControlChange;
+use std::path::Path;
+
+use crate::subagent::work_store::{DurableWorkStore, WorkHeader, WorkRecord};
+use crate::work_d0::control::{WorkAcceptanceProof, WorkControl, WorkControlChange};
 use crate::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerEvent, WorkLedgerV3};
 use crate::work_d0::types::JournalSeq;
 use crate::work_d0::{CommitError, WorkUid};
 
 use super::{WorkEngine, WorkEngineError};
+
+/// Matching context for previously reviewed test checks of one Work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WorkCheckContext {
+    pub workdir: Option<String>,
+    pub workspace_revision: Option<String>,
+}
 
 /// A Work and any compatible legacy data retained after ledger adoption.
 /// When present, `current` is authoritative for ownership, revision and lifecycle.
@@ -54,6 +63,124 @@ impl WorkEngineRecord {
             .as_ref()
             .is_some_and(|legacy| legacy.is_writable_by(session_id))
     }
+
+    /// Frozen acceptance criteria that belong to this Work.
+    pub(crate) fn check_acceptance_criteria(&self) -> Vec<String> {
+        if let Some(criteria) = self
+            .legacy
+            .as_ref()
+            .map(|work| &work.acceptance_criteria)
+            .filter(|criteria| !criteria.is_empty())
+        {
+            return criteria.clone();
+        }
+        self.current
+            .as_ref()
+            .map(|work| &work.control)
+            .or_else(|| self.legacy.as_ref().map(|work| &work.control))
+            .map(contract_criteria)
+            .unwrap_or_default()
+    }
+
+    /// Logical working directory of the verified Run, never an isolation path.
+    pub(crate) fn check_workdir(&self) -> Option<String> {
+        let header = self.legacy.as_ref()?;
+        let run = proof_run(header, self.check_proof())?;
+        let workdir = run.request.workdir.as_deref()?.trim();
+        (!workdir.is_empty()).then(|| crate::receipt::canonical_workdir(Path::new(workdir)))
+    }
+
+    /// Workspace fingerprint observed when this Work was verified.
+    pub(crate) fn check_workspace_revision(&self) -> Option<String> {
+        let current = self
+            .current
+            .as_ref()
+            .and_then(|work| work.control.acceptance.proof.as_ref());
+        let legacy = self
+            .legacy
+            .as_ref()
+            .and_then(|work| work.control.acceptance.proof.as_ref());
+        if let Some(revision) = current
+            .and_then(|proof| proof.workspace_revision.as_deref())
+            .map(str::trim)
+            .filter(|revision| !revision.is_empty())
+        {
+            return Some(revision.to_owned());
+        }
+        if let Some(revision) = legacy
+            .and_then(|proof| proof.workspace_revision.as_deref())
+            .map(str::trim)
+            .filter(|revision| !revision.is_empty())
+        {
+            return Some(revision.to_owned());
+        }
+        let header = self.legacy.as_ref()?;
+        let run = proof_run(header, legacy.or(current))?;
+        run.terminal_result()?
+            .receipt_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| {
+                scope
+                    .context
+                    .workspace_revision
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|revision| !revision.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    pub(crate) fn check_context(&self) -> WorkCheckContext {
+        WorkCheckContext {
+            workdir: self.check_workdir(),
+            workspace_revision: self.check_workspace_revision(),
+        }
+    }
+
+    fn check_proof(&self) -> Option<&WorkAcceptanceProof> {
+        self.current
+            .as_ref()
+            .and_then(|work| work.control.acceptance.proof.as_ref())
+            .or_else(|| {
+                self.legacy
+                    .as_ref()
+                    .and_then(|work| work.control.acceptance.proof.as_ref())
+            })
+    }
+}
+
+fn proof_run<'a>(
+    header: &'a WorkHeader,
+    proof: Option<&WorkAcceptanceProof>,
+) -> Option<&'a WorkRecord> {
+    match proof.and_then(|proof| proof.run_id.as_deref()) {
+        Some(run_id) => header.runs.get(run_id),
+        None => header.tip_run(),
+    }
+}
+
+fn contract_criteria(control: &WorkControl) -> Vec<String> {
+    let Some(goal) = control.goal_contract.as_ref() else {
+        return Vec::new();
+    };
+    let mut clauses: Vec<_> = goal
+        .clauses()
+        .values()
+        .filter(|clause| clause.id.as_str().starts_with("criterion-"))
+        .collect();
+    clauses.sort_by_key(|clause| {
+        clause
+            .id
+            .as_str()
+            .strip_prefix("criterion-")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
+    clauses
+        .into_iter()
+        .map(|clause| clause.text.clone())
+        .collect()
 }
 
 impl WorkEngine {

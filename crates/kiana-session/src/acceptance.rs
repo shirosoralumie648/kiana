@@ -1861,7 +1861,7 @@ fn parse_csv_header_record(bytes: &[u8], complete: bool) -> (Option<Vec<String>>
     (Some(columns), consumed as u64, false, false)
 }
 
-fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     let head = value.get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix) {
         value.get(prefix.len()..)
