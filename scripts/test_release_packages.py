@@ -4043,6 +4043,42 @@ class TestCrossDocumentContracts(unittest.TestCase):
         self.assertIn("分支 feat/x\t提交 eeeeeeee", out_lines[1])
         self.assertTrue(out_lines[1].endswith("/actions/runs/105"))
 
+    def test_manual_seeding_layout_runs_generate_with_sibling_out(self):
+        blocks = [b for b in self.fenced_blocks(self.rel) if "release_packages.py generate" in b]
+        self.assertEqual(len(blocks), 1)
+        block = blocks[0]
+        curl_targets = re.findall(r'-o "([^"]+)"', block)
+        self.assertEqual(len(curl_targets), 2, block)
+        gen_lines = [line for line in block.splitlines() if "release_packages.py generate" in line]
+        self.assertEqual(len(gen_lines), 1, block)
+        argv = shlex.split(gen_lines[0])
+        self.assertEqual(argv[:3], ["python3", "scripts/release_packages.py", "generate"])
+        checksums = argv[argv.index("--checksums") + 1]
+        out = argv[argv.index("--out") + 1]
+        self.assertIn(checksums, curl_targets)
+        self.assertEqual(Path(checksums).parent, Path(curl_targets[0]).parent)
+        self.assertEqual(Path(checksums).parent.parent, Path(out).parent)
+        self.assertNotEqual(Path(checksums).parent, Path(out))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for target in curl_targets:
+                dest = root / target.removeprefix("$WORK/").replace("${TAG}", TAG)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.name == "SHA256SUMS":
+                    dest.write_text(fake_sums(), encoding="ascii")
+                else:
+                    inner = f"kiana-{TAG}-windows-x86_64"
+                    make_zip(dest, [f"{inner}/kiana.exe", f"{inner}/KIANA-MULTICALL"])
+            expanded = [arg.replace("${TAG}", TAG).replace("$TAG", TAG).replace("$WORK", str(root))
+                        for arg in argv[2:]]
+            with mock.patch.dict(os.environ, clean_env(), clear=True), \
+                    mock.patch.object(rp, "_http_text", side_effect=AssertionError("local zip must suffice")), \
+                    mock.patch.object(rp, "_http_json", side_effect=AssertionError("no network")):
+                rc = rp.main(expanded)
+            self.assertEqual(rc, 0)
+            self.assertTrue((root / "pkg-out/Formula/kiana.rb").is_file())
+            self.assertTrue((root / "pkg-out/bucket/kiana.json").is_file())
+
     def test_no_leftover_551_wip_marker_and_links_resolve(self):
         docs = [ROOT / "README.md", ROOT / "desktop/README.md", ROOT / "docs/download.html"]
         docs.extend((ROOT / "docs/wiki").rglob("*.md"))

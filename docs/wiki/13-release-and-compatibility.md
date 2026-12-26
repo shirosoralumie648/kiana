@@ -126,14 +126,15 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 维护者一次性手动播种（在干净的临时目录进行，使用有仓库内容写权限的 `GH_TOKEN` 或 `GITHUB_TOKEN`；推荐直接用已发布正式版 `vX.Y.Z` 的真实附件）：
 
-1. 下载该正式 Release 的 `SHA256SUMS`（以及 Windows 主归档 zip 供 `--layout auto` 本地识别布局；不带 zip 时脚本会按 tag 读取 `check_release_artifacts.py`），然后生成清单：
+1. 下载该正式 Release 的 `SHA256SUMS`（以及 Windows 主归档 zip 供 `--layout auto` 本地识别布局；不带 zip 时脚本会按 tag 读取 `check_release_artifacts.py`）到 `$WORK/sums`，再把清单生成到兄弟目录 `$WORK/pkg-out`（脚本会拒绝与 `SHA256SUMS` 所在目录相同或互相包含的 `--out`）：
 
 ```bash
 TAG=v0.2.0   # 换成已发布的正式 tag
 WORK="$(mktemp -d)"
-curl -fsSL "https://github.com/shirosoralumie648/kiana/releases/download/${TAG}/SHA256SUMS" -o "$WORK/SHA256SUMS"
-curl -fsSL "https://github.com/shirosoralumie648/kiana/releases/download/${TAG}/kiana-${TAG}-windows-x86_64.zip" -o "$WORK/kiana-${TAG}-windows-x86_64.zip"
-python3 scripts/release_packages.py generate --tag "$TAG" --checksums "$WORK/SHA256SUMS" --zip "$WORK/kiana-${TAG}-windows-x86_64.zip" --out "$WORK/pkg-out"
+mkdir -p "$WORK/sums"
+curl -fsSL "https://github.com/shirosoralumie648/kiana/releases/download/${TAG}/SHA256SUMS" -o "$WORK/sums/SHA256SUMS"
+curl -fsSL "https://github.com/shirosoralumie648/kiana/releases/download/${TAG}/kiana-${TAG}-windows-x86_64.zip" -o "$WORK/sums/kiana-${TAG}-windows-x86_64.zip"
+python3 scripts/release_packages.py generate --tag "$TAG" --checksums "$WORK/sums/SHA256SUMS" --zip "$WORK/sums/kiana-${TAG}-windows-x86_64.zip" --out "$WORK/pkg-out"
 ```
 
 2. 写入远端 `packages` 分支（首次写入创建无父提交的 orphan commit，之后非强制追加提交）并核对远端：
