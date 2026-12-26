@@ -4,22 +4,24 @@
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
 | 负责维护者 | 发布负责人协调流程。CLI、Host、兼容客户端、VS Code 扩展、Kiana IDE、Cloud 和 SDK 维护者负责各自的交付物 |
-| 最后核对 | 2026-12-23，核对模型目录、IDE 和 Cloud 工作流 |
+| 最后核对 | 2026-12-26，核对下载入口、包管理器元数据与模型目录 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
 
-[下载 v0.1.0](https://github.com/shirosoralumie648/kiana/releases/tag/v0.1.0) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
+[最新 Release](https://github.com/shirosoralumie648/kiana/releases/latest) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
 
 这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不会向 crates.io、PyPI、npm 或 VS Code Marketplace 推送包。
 
+下表 `{tag}` 是带 `v` 的完整发布标签（如 `v0.1.0`），`{版本}` 是不带 `v` 的三段式版本号。仓库内轻量下载引导页 `docs/download.html` 与终端 / IDE 的区分说明会随发布文档一起更新。
+
 | 系统与架构 | 文件 |
 | --- | --- |
-| Linux x86_64 | `kiana-v0.1.0-linux-x86_64.tar.gz` |
-| macOS Apple 芯片 | `kiana-v0.1.0-macos-aarch64.tar.gz` |
-| macOS Intel | `kiana-v0.1.0-macos-x86_64.tar.gz` |
-| Windows x86_64 | `kiana-v0.1.0-windows-x86_64.zip` |
-| VS Code | `kiana-vscode-0.1.0.vsix`，需要另装 CLI |
+| Linux x86_64 | `kiana-{tag}-linux-x86_64.tar.gz` |
+| macOS Apple 芯片 | `kiana-{tag}-macos-aarch64.tar.gz` |
+| macOS Intel | `kiana-{tag}-macos-x86_64.tar.gz` |
+| Windows x86_64 | `kiana-{tag}-windows-x86_64.zip` |
+| VS Code | `kiana-vscode-{版本}.vsix`，需要另装 CLI（历史首版 `v0.1.0` 对应 `kiana-vscode-0.1.0.vsix`） |
 
 平台归档中的 `kiana` 自带 Agent 和 Work。另有 `kiana-rpc`、`kiana-host`、显式兼容模式使用的 `kiana-codex`、两套许可说明、固定的兼容客户端源码版本与本版更新摘要。原生桌面原型不在本次发行范围。
 
@@ -117,6 +119,58 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 [cloud-preview.yml](../../.github/workflows/cloud-preview.yml) 在独立 Pages 项目配置好后，从可信 PR 基线运行部署脚本，只为同仓库的非 Dependabot PR 提取 `cloud/web/` 的静态文件并加上模拟服务。创建或更新 PR 时部署 `pr-N`，关闭后清理。预览使用合成账号和固定响应，验证真实 Worker 和绑定时使用前述本地测试。配置和回滚见 [Cloud 运维](maintainer/cloud-operations.md)。
 
 生产账号服务通过 `cloud/` 的 `npm run deploy:setup` 或运维部署步骤更新。先核对目标账号、D1 迁移和绑定，部署后运行 `npm run doctor`。Worker 部署独立于 CLI 与 IDE 安装包发布。见[部署指南](../../cloud/README.md#从零部署)。
+
+## 包管理器清单元数据
+
+正式发布成功后（`release` job 成功且不是候选预检时），`release.yml` 的 `packages` job 会把 Homebrew formula、Scoop manifest 写好并发布到专门的 `packages` 分支，并向外部 `microsoft/winget-pkgs` 提交 winget 三份清单的 PR（未配置 `WINGET_TOKEN` 时打印中文手动步骤并跳过），不改 `master`、`main` 或 `dev` 的代码与分支保护，也不改变默认分支 `master`。仓库根目录只保留种子文件 `Formula/kiana.rb` 和 `bucket/kiana.json`（来自 `v0.1.0` 真实 `SHA256SUMS` 哈希）供审阅与手动播种参考，用户安装时指向 `packages` 分支上的实时文件。**当前就绪状态（本段核对时）：GitHub 远端尚未创建 `refs/heads/packages`**（查询该分支返回 404，`git ls-remote --heads https://github.com/shirosoralumie648/kiana.git` 只有 `dev` 与 `master`）。因此用户文档里 Homebrew 与 Scoop 标为「`packages` 分支首次播种后可用」，winget 标为「上架后可用」。合并到 `dev`、跑 `publish=false` 的候选发布或 `auto_release.py`（`PUBLISH = False`）都**不会**创建 `packages`；它只会被下面两种事件之一创建：① 触发 `release.yml` 手动运行并设 `publish=true` 且正式非预发布 Release 发布成功；② 维护者按下面步骤手动播种一次。播种完成前，用户执行 Homebrew 块会在 `git clone` / `git fetch` 非零退出（不会执行 `brew install` 或 `brew upgrade`），Scoop 拉取清单 URL 会得到 HTTP 404。
+
+维护者一次性手动播种（在干净的临时目录进行，使用有仓库内容写权限的 `GH_TOKEN` 或 `GITHUB_TOKEN`；推荐直接用已发布正式版 `vX.Y.Z` 的真实附件）：
+
+1. 下载该正式 Release 的 `SHA256SUMS`（以及 Windows 主归档 zip 供 `--layout auto` 本地识别布局；不带 zip 时脚本会按 tag 读取 `check_release_artifacts.py`），然后生成清单：
+
+```bash
+TAG=v0.2.0   # 换成已发布的正式 tag
+WORK="$(mktemp -d)"
+curl -fsSL "https://github.com/shirosoralumie648/kiana/releases/download/${TAG}/SHA256SUMS" -o "$WORK/SHA256SUMS"
+curl -fsSL "https://github.com/shirosoralumie648/kiana/releases/download/${TAG}/kiana-${TAG}-windows-x86_64.zip" -o "$WORK/kiana-${TAG}-windows-x86_64.zip"
+python3 scripts/release_packages.py generate --tag "$TAG" --checksums "$WORK/SHA256SUMS" --zip "$WORK/kiana-${TAG}-windows-x86_64.zip" --out "$WORK/pkg-out"
+```
+
+2. 写入远端 `packages` 分支（首次写入创建无父提交的 orphan commit，之后非强制追加提交）并核对远端：
+
+```bash
+GH_TOKEN="<有 contents:write 权限的 token>" python3 scripts/release_packages.py publish-packages --tag "$TAG" --manifest-dir "$WORK/pkg-out"
+git ls-remote https://github.com/shirosoralumie648/kiana.git refs/heads/packages
+```
+
+   若只想先用 git 播种最小占位分支让 CI 后续自动接管，也可以在临时克隆里建 orphan 分支放入从仓库根目录复制的 `Formula/` 与 `bucket/`（注意占位种子里的版本号若高于后续正式发布会触发防降级跳过，所以正式播种应优先用上面第 1、2 步按真实 Release 生成）：`git switch --orphan packages` 后提交 `Formula/kiana.rb` 与 `bucket/kiana.json` 并推送 `packages` 分支。播种后再次确认 `git ls-remote` 能看到 `refs/heads/packages`，再宣布 Homebrew / Scoop 可用。
+
+用户侧入口分三类：
+
+- **Homebrew（macOS arm64 / x86_64、Linux x86_64）**：预配置 tap 克隆 `packages` 分支，按 CPU 架构选择归档，非支持架构明确报错，安装 `kiana` 并提供 `kiana-rpc`、`kiana-host` 入口。
+- **Scoop（Windows x86_64）**：通过 `packages` 分支上的 `bucket/kiana.json` URL 安装，不写 `extract_dir`，`bin` 保留归档内层目录 `kiana-<tag>-windows-x86_64\`。
+- **winget（Windows x86_64）**：目标是外部仓库 `microsoft/winget-pkgs`（清单 ID `Shirosoralumie648.Kiana`，三文件 YAML）。只有配置 `WINGET_TOKEN` 时才由 CI 提交 PR；未配置或上游拒绝时优雅跳过并打印中文手动步骤（含 `wingetcreate` 与 `WINGET_CREATE_GITHUB_TOKEN` 的区别），绝不让已发布的 Release 变红。winget 在 PR 被上游合并前标注「上架后可用」。
+
+`packages` 分支是 orphan（无父提交、不基于 `master`/`dev` 的 tree）分支，根目录只放 `Formula/kiana.rb` 与 `bucket/kiana.json`。这样 `packages` 分支不会触发 `dev`/`master` 的 CI、不改变仓库默认分支 `master`，也不受默认分支保护规则约束；分支 HEAD 历史随每次正式发布追加（非强制更新），公式和桶文件才始终保持最新标签对应的内容。
+
+`scripts/release_packages.py` 三个子命令（纯标准库，兼容 Python 3.10 和 3.12）：
+
+- `generate --tag <tag> --checksums <SHA256SUMS> --out <目录> [--layout auto|multicall|legacy] [--zip <zip>] [--non-blocking]`：先用 `release.version(tag)` 校验标签，再按 `SUM_LINE` 逐行解析 `SHA256SUMS`（非空格式错或文件名重复直接报错，哈希统一转成小写），校验四个平台归档都在 `SHA256SUMS` 里且哈希是 64 位十六进制；只写指定 `--out` 目录（拒绝与 `SHA256SUMS` 所在目录相同或互相包含，避免覆盖哈希清单）。不写 `extract_dir`、`checkver`、`autoupdate`、`persist`、`depends`：包管理器升级统一由重新生成的清单负责，不让 Scoop 的自动更新解析错 multicall 文件名。`--layout auto` 优先看 `--zip` 或 `SHA256SUMS` 同目录下对应标签的 Windows zip（压缩包根目录或任意子目录下有 `KIANA-MULTICALL` 文件判为 multicall；同一前缀目录下同时有 `kiana-rpc.exe` 和 `kiana-host.exe` 判为 legacy；两者都不满足则报错），本地没有 zip 时读取 `https://raw.githubusercontent.com/<repo>/<tag>/scripts/check_release_artifacts.py`（含 `MULTICALL_MARKER` 判 multicall，含 `kiana-rpc` 判 legacy），不拿当前工作树去猜旧标签布局。默认（不加 `--non-blocking`）遇到 `ValueError`/`OSError`/`KeyError`/`TypeError` 向 stderr 打印原因并退出 2，其他异常继续抛出，方便本地和 CI 严格发现问题。`release.yml` 的 `packages` 作业显式传 `--non-blocking`：任何 `Exception` 都向 stderr 和 `GITHUB_STEP_SUMMARY` 输出 `::warning::`（原始错误详情截断到 600 字符，后面的 4 步手动生成与发布指引完整不截断）并返回 0；工作流本身不加 `continue-on-error`、不写 `|| true`（`gates` 作业也跑 `test_release*.py`，`packages` 作业不重复跑单测）。
+- `publish-packages --tag <tag> --manifest-dir <generate 的输出目录>`：先做零网络的本地校验——`release.version(tag)` 标签格式、`Formula/kiana.rb`（正则同时支持单引号和双引号 `version '...'` / `version "..."`）与 `bucket/kiana.json` 的 `version` 都等于 `base`（`tag[1:].partition('-')[0]`），以及 `GITHUB_REPOSITORY`（未设置时默认 `shirosoralumie648/kiana`）格式合法；任一项失败都在发出任何网络请求前返回 0，向 stderr 和 `GITHUB_STEP_SUMMARY` 输出 `::warning::` 与完整不截断的 `PUBLISH_TOKEN_GUIDE`（只有原始错误详情截断到 600 字符）。本地校验通过后，若 `tag != "v" + base`（带预发布后缀）直接打印跳过并退出 0；没有 `GH_TOKEN`（或 `GITHUB_TOKEN`）时打印指引、写 `GITHUB_STEP_SUMMARY` 并退出 0（不发网络请求）。首次写分支用无父提交、无 `base_tree`（`parents=[]`、`base_tree=None`）的 commit 创建 orphan `packages`；后续写入统一走共享的 `_write_git_commit`，带 `base_tree=head_tree` 和 `parents: [head]` 提交、`PATCH` `force: false` 更新引用（分支名 URL 编码）。只有 HTTP 409/422 引用冲突会带递增退避（1.5s、3s、4.5s）重试整个「读 head → 比较 → 写 commit → 更新 ref」循环（整个循环最多尝试 4 次、最多重试 3 次）。远端 `Formula` 与 Scoop 字节与本地完全一致时先按幂等跳过（不做版本比较）；否则分别解析远端 Formula 与 Scoop JSON 的版本并取能解析成严格 `x.y.z` 数字元组的最大值 `remote_max`：`remote_max` 高于本地时，若两侧都等于 `remote_max` 则防降级跳过退出 0；若一侧缺失/损坏/版本不等于 `remote_max`，先从 `https://github.com/<repo>/releases/download/v<remote_max>/SHA256SUMS` 拉该远端标签真实 `SHA256SUMS`（拒绝重复文件名、坏行、非 64 位哈希）并从该 tag 的 `check_release_artifacts.py` 判定布局，只重建缺失/损坏的一侧生成 heal commit（`base_tree`/`parents` 指向当前 `head`，`force=False`，健康一侧逐字节不动、绝不降级）；拉取或布局判定失败则不碰分支、发 `::warning::` 和完整指引返回 0。`remote_max` 不高于本地时把本地清单提交到 `head` 上（版本相同但内容不同即在此覆盖自愈）。所有网络错误（超时、`URLError`、HTTP 错误、非 JSON 响应）与 `ValueError`/`OSError` 等未预期异常都被捕获：Token 脱敏后向 stderr 和 `GITHUB_STEP_SUMMARY` 输出 `::warning::` 与完整不截断的手动指引并返回 0（`main` 外层还有兜底 `except Exception`），不影响已发布的 Release。
+- `submit-winget --tag <tag> --manifest-dir <generate 的输出目录>`：先做零网络的本地校验——`release.version(tag)`、`winget_target_dir(base)`（由 `WINGET_ID` 推出 `<owner>` 首字母小写路径并校验每段字符合法，不合法抛 `ValueError` 而不是 `KeyError`）、三份 YAML 都存在且含 `PackageVersion: <base>` 与 `ManifestVersion:`；校验失败在任何网络请求前返回 0，向 stderr 和 `GITHUB_STEP_SUMMARY` 输出 `::warning::` 和完整不截断的中文指南（原始错误详情最多 600 字符）。预发布标签（`tag != "v" + base`）或未设置 `WINGET_TOKEN` 时同样不发任何网络请求直接退出 0，无 token 时打印并写入 `GITHUB_STEP_SUMMARY` 的中文指南，包含 `wingetcreate` 安装（`winget install --id Microsoft.WingetCreate -e`）、`wingetcreate new` 与 `wingetcreate update <包标识> --version ... --urls "<url>|x64" --submit`、`WINGET_CREATE_GITHUB_TOKEN`（wingetcreate 工具在本机读取的个人 PAT 环境变量，区别于本仓库 `packages` 分支用的 `GH_TOKEN`/`GITHUB_TOKEN` 和仅给 `submit-winget` 用的 Actions Secret `WINGET_TOKEN`）、微软 CLA 签署说明，以及直接使用 `winget/` 下三份 YAML 向上游提 PR 的步骤。有 `WINGET_TOKEN` 时按顺序执行：`GET /user` 拿 `login`（校验字符集）和上游默认分支（取不到回退 `master`）→ 上游已有 `winget_target_dir(base)` 目录（HTTP 200 跳过，404 继续）直接跳过 → 查 `state=all` 并严格筛 `state == "open"` 且 `head.label` 等于 `<login>:kiana-<版本>` 的已开 PR（有则复用其链接并退出 0）→ fork `microsoft/winget-pkgs`（fork 不存在才 `POST /forks` 并轮询仓库与默认分支 ref，最多 10 次、每次间隔 2 秒；已存在同名仓库时必须 `fork == True` 且 `parent.full_name == "microsoft/winget-pkgs"`，否则拒绝向该仓库推送）→ 读上游默认分支 head commit 的 tree 作为 `base_tree`、`parents=[upstream_head]`，用共享的 `_write_git_commit` 在 fork 的 `kiana-<版本>` 主题分支提交（主题分支不存在时 `create_ref=True`、`force=False`；只有更新 fork 上已存在的自己的 `kiana-<版本>` 主题分支才传 `force=True`）。`POST /pulls` 最多只尝试一次（`POST` 本身绝不重试，防止 5xx 实际已建 PR 造成重复 PR）；失败后重新查 `state=all` 并严格筛 `open` 同 head PR，查到就复用并返回 0，查不到或任何 API/分支准备失败只发 `::warning::`（Token 脱敏、原始错误详情限 600 字符，手动指引与 compare 链接完整不截断）并写入 `GITHUB_STEP_SUMMARY`，返回 0。
+
+自包含下载引导页 [docs/download.html](../download.html) 存放在仓库里，不托管到 GitHub Pages、不改仓库默认分支 `master`、不加载任何外部脚本、样式、字体或图片，也不伪造 Kiana IDE 截图（仓库现有桌面截图是 Web 工作台）。它的静态下载按钮指向 `releases/latest`（不能写成 `releases/latest/download/kiana-...`，因为带版本号的归档名拼在 `latest/download/` 下会跳到不存在的 `latest` tag 而 404），联网且未触发 GitHub API 匿名限流时再由原生 JS 请求一次 `https://api.github.com/repos/shirosoralumie648/kiana/releases/latest`（8 秒 `AbortController` 超时、只校验 `https://github.com/` 前缀和精确文件名、只写 `textContent`/`setAttribute`），把按钮升级为精确文件直链；失败时保留静态按钮和中文说明。页面脚本加载时同步读取 `navigator.userAgent` / `navigator.platform`（Mac 上辅助参考 `navigator.userAgentData.architecture`；Safari/Firefox 只报 `MacIntel` 时默认按 Apple Silicon `macos-aarch64` 推荐并在提示里说明 Intel Mac 改选方法，Windows 推荐 `windows-x86_64`，其余默认 `linux-x86_64`），给对应的 `data-asset-kind="archive"` 按钮加唯一 `.primary` 样式类和 `aria-current="true"`（不等 fetch 返回），同步写入 `#recommended-install` 一行安装命令（POSIX `curl ... install.sh | bash` 或 Windows 下载到临时 `.ps1` 后执行的 PowerShell 单行命令）并给第 3 节对应的 `<pre>` 加推荐框线；`.primary` 不随 fetch 成败改变。页头有 `<nav aria-label="本页目录">` 跳转到全部 9 个 `<section>` 锚点；复制按钮逐个闭包绑定，优先 `navigator.clipboard.writeText`，无剪贴板权限或 reject 时用临时 `textarea` + `execCommand("copy") === true` 判定兜底并 `finally` 移除临时节点，只有真正成功才显示「已复制」，失败显示「复制失败，请手动选中命令复制」，两种情况都把焦点恢复到按钮并用一个可清理的 1500ms 定时器还原原始按钮文字。从 GitHub 网页或 Raw 链接访问时（仓库未开 Pages，`raw.githubusercontent.com` 返回 `text/plain` 且带 `x-content-type-options: nosniff`），页头、第 9 节、`README.md`、`desktop/README.md`、`user/getting-started.md`、`user/ide.md`、`user/kiana-ide.md` 都在链接处提示先保存到本地：Raw 页 `Ctrl+S`（macOS `Cmd+S`）另存为 `kiana-download.html`（保留 `.html` 后缀）或 `Code → Download ZIP` 解压后再双击打开，页内也给出 `curl ... -o kiana-download.html` 下载块。IDE 产物查询命令统一用 `gh api --paginate 'repos/shirosoralumie648/kiana/actions/workflows/ide.yml/artifacts?per_page=100' --jq ...` 按 `ide.yml` 工作流过滤并拉全分页，避免全仓库其他工作流新 artifact 超过 100 个把没过期的 `kiana-ide-package-*` 挤出第一页（`package` 任务受 `needs.changes.outputs.full == 'true'` 门控，`kiana-ide-ui-*` 上传带 `if: always()`）。页面内说明三种本地打开方式（双击 / `open` / `xdg-open` 走 `file://`、仓库根目录 `python3 -m http.server 8000` 后开 `http://127.0.0.1:8000/docs/download.html`、单文件拷走打开）、`raw.githubusercontent.com` 返回 `text/plain` 供 Scoop 直接读取所以不受浏览器 CORS 影响，以及 IDE 三种替代获取方式（Release 若附带的 `kiana-ide-{版本}-...`、分支构建的 `kiana-ide-package-<平台>` Actions artifact（默认保留期，GitHub 默认 90 天；界面截图 `kiana-ide-ui-` 设了 `retention-days: 7` 只留 7 天，用 `gh api` 查 `expires_at` 与 `gh run download` 下载）、自行构建）。注意 `ide.yml` 自身没有 `workflow_dispatch`（触发器是 `dev`/`release/**` push、PR 和 `workflow_call`），带 `workflow_dispatch` 与 `publish` 输入项的是 `release.yml`。
+
+安装侧契约（`README.md`、[首次上手](user/getting-started.md) 与 [下载引导页](../download.html) 三处一致）：
+
+- Homebrew（`packages` 分支首次播种后可用）不用 `brew install --formula <URL>`（Homebrew `formulary.rb` 已拒绝通过 URL 加载 formula），而是运行统一的预配置 tap 子 shell 块（`README.md`、`getting-started.md` 与 `download.html` 逐字一致，测试锁死三处相同并对真实 git 仓库跑行为测试）：把 `https://github.com/shirosoralumie648/kiana.git` 的 `packages` 分支克隆到 `$(brew --repository)/Library/Taps/shirosoralumie648/homebrew-kiana`（新克隆用 `--branch packages --single-branch`）；若 `$TAP_DIR` 已存在，必须同时满足 `git rev-parse --git-dir` 可用、`git rev-parse --verify HEAD` 有有效提交、`--show-toplevel` 物理路径等于 `$TAP_DIR` 的物理路径、且 `--git-dir` 等于 `--git-common-dir`（排除残缺 `.git` 目录与 git worktree 的 `.git` 链接文件），才原地复用——复用时把 `origin` URL 指回上游、写入 `+refs/heads/packages:refs/remotes/origin/packages` 抓取 refspec（兼容先前只抓 `master` 或 `--single-branch packages` 的仓库）、`git fetch` 后 `checkout -B packages refs/remotes/origin/packages` 并设置上游跟踪。切分支失败或不满足复用条件时，用 `mv` 把整个原路径移到同级唯一的 `$TAP_DIR.backup.<时间戳>.<PID>`（重名循环追加 `.1`，绝不嵌套进已有备份），块内永不执行 `rm -rf`，也不用 Homebrew 的 untap 子命令；备份留在磁盘上供用户核对后自行删除具体路径。随后固定 `origin/HEAD` 为 `refs/remotes/origin/packages` 并执行 `git remote set-head origin packages`（禁止用 `--auto` 让它去探测默认分支 `master`，否则 `brew update` 的 `fetch` + `reset --hard refs/remotes/origin/HEAD` 会退回 `master` 种子）。`brew trust --tap https://github.com/shirosoralumie648/kiana` 失败只打印提示不中断（兼容无该子命令的旧 Homebrew），最后按是否已安装执行 `brew upgrade shirosoralumie648/kiana/kiana` 或 `brew install shirosoralumie648/kiana/kiana`。所有 git/安装关键步骤显式 `|| exit 1`（不依赖子 shell 在 `if`/`||` 条件里会被禁用的 `set -e`）：远端 `packages` 不存在或 fetch 失败时非零退出，绝不执行 `brew install`/`brew upgrade`。
+- Scoop（`packages` 分支首次播种后可用）官方桶默认分支固定是仓库默认分支，因此推荐用 URL 直接安装（Scoop 会把来源 URL 写进该应用的 `install.json`，`scoop update kiana` 会按这个 URL 重新拉取清单与归档）：
+  `scoop install https://raw.githubusercontent.com/shirosoralumie648/kiana/packages/bucket/kiana.json`
+  升级**只**执行 `scoop update kiana`：上游 `scoop-install.ps1` 对已安装的 URL 应用（未指定 `@版本`）只打印 `'kiana' (<版本>) is already installed. Use 'scoop update kiana' to install a new version.` 警告并 `exit 0`，不下载新清单、不改版本；`scoop-update.ps1` 才会读取 `install.json` 里的 URL 更新。若 `scoop update kiana` 报错，排查 `packages` 分支是否已播种（URL 是否 404）与网络，不要退回重跑安装命令。注意两点上游行为：不要用 `scoop bucket add kiana .../tree/packages/bucket`——Scoop 的 `add_bucket` 只做 `git clone <repo>`，不认 `tree/packages` 子路径；即便克隆仓库 URL，它克隆的也是默认分支 `master` 而不是 `packages` 分支，而且不允许同一 git 远端 URL 再加第二个 bucket。
+
+```powershell
+scoop install https://raw.githubusercontent.com/shirosoralumie648/kiana/packages/bucket/kiana.json
+```
 
 ## 自动发布功能版
 

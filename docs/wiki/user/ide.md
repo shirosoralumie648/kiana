@@ -1,16 +1,28 @@
 # VS Code 扩展与外部 IDE 集成
 
-需要独立编辑器和内置会话面板，请看 [Kiana IDE 安装与使用](kiana-ide.md)。
+需要独立编辑器和内置会话面板，请看 [Kiana IDE 安装与使用](kiana-ide.md)。分不清终端 CLI、独立 Kiana IDE 与 VS Code 扩展，或想直接双击打开离线安装页时，用仓库里的[下载引导页](../../download.html)（需先保存到本地再双击打开的离线 HTML：在 GitHub 网页点链接只看得到源码；仓库未开 GitHub Pages，Raw 地址 `https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html` 也返回 `text/plain` 并带 `nosniff` 头、只显示纯文本源码。请在 Raw 页按 `Ctrl+S`（macOS `Cmd+S`）另存为 `kiana-download.html` 后本地双击，或用仓库主页 `Code → Download ZIP` 下载解压后打开）。
 
 ## 一、VS Code 扩展
 
-扩展在 VS Code 集成终端中启动 Kiana CLI。VSIX 只包含扩展本身，不包含 Kiana CLI 或模型。使用扩展不需要配置本页后半部分介绍的 MCP 锁文件服务。
+扩展在 VS Code 集成终端中启动 Kiana CLI。VSIX 只包含扩展本身，**不含** Kiana CLI 或模型，也不提供模型凭据。使用扩展不需要配置本页后半部分介绍的 MCP 锁文件服务。扩展目前未上架 VS Code Marketplace，不能从扩展商店直接搜索安装。
 
 ### 安装与要求
 
-从 [GitHub 发布页](https://github.com/shirosoralumie648/kiana/releases/tag/v0.1.0)取得 `kiana-vscode-<版本>.vsix`，在 VS Code 扩展视图的「更多操作」中选择「从 VSIX 安装」。扩展要求 VS Code 1.85 或更新版本。
+1. 先在工作区所在主机安装并配置好 `kiana` CLI 和模型渠道（没有 CLI 时扩展的命令会找不到可执行文件）。CLI 安装见[快速开始](getting-started.md#1-安装)或[下载引导页](../../download.html)（需先保存到本地双击的离线 HTML，GitHub 网页链接只看源码；可在 Raw 页 `Ctrl+S`/`Cmd+S` 另存为 `.html`，方法见本文开头）。
+2. 从 [GitHub 最新发布页](https://github.com/shirosoralumie648/kiana/releases/latest)取得 `kiana-vscode-<版本>.vsix`（文件名里是 `<版本>`，不带 `v`，例如 `kiana-vscode-0.1.0.vsix`）。历史 `v0.1.0` 发布页已附带 VSIX；后续正式版由发布流水线一并上传。
+3. 扩展要求 VS Code **1.85** 或更新版本。在 VS Code 扩展视图的「更多操作」（右上角 `…`）中选择「从 VSIX 安装…」，选中刚下载的文件；也可以在终端运行 `code --install-extension kiana-vscode-0.1.0.vsix`（把文件名换成实际下载的版本）。
 
 在工作区所在主机安装 `kiana` 即可打开 Agent、[个人工作台](work-teams.md)和项目 Work。还没有配置模型时，在个人工作台输入 `:work agenda` 就能查看[本机安排](agent-and-work.md#管理自己的安排)。要对话或委派执行，再配置模型渠道。
+
+**装了扩展后提示找不到 `kiana`（常见排查）**：
+
+- 先在启动 VS Code 的那个环境里跑 `kiana --version`（Linux/macOS）或 `Get-Command kiana`（Windows）。注意 VS Code 图形界面启动时不一定加载了你 `.zshrc`/`.bashrc` 里后来才加的 `PATH`（尤其是 `~/.kiana/bin`），终端里能跑不代表扩展宿主进程能找到。Windows 上用 `Get-Command kiana` 查到的一般是 `kiana.cmd` 启动脚本，不是同目录下的 `kiana.exe`。
+- Windows 上官方 `install.ps1`（包括线上 `v0.1.0`）只在 `$HOME\.kiana\bin`（通常是 `C:\Users\你的用户名\.kiana\bin`）放 `kiana.cmd` 等 `.cmd` 启动器，**不会**在该目录生成 `kiana.exe`；真正的可执行文件在 `$HOME\.kiana\releases\{版本}\bin\kiana.exe`，当前版本号写在 `$HOME\.kiana\current` 文本文件里。留空 `kiana.executablePath` 时，扩展会先在扩展宿主 `PATH` 的各绝对目录里找 `kiana.exe`，找不到再按顺序找 `kiana.cmd` 并解析成上面的真实 `kiana.exe` 再启动终端；手动把 `kiana.executablePath` 填成 `...\bin\kiana.cmd` 绝对路径也会同样解析。
+- 若自动查找仍失败，打开 VS Code 用户设置（`settings.json`），把 `kiana.executablePath` 设为真实可执行文件的绝对路径（JSON 字符串里 Windows 反斜杠要写成两个，也可以直接用正斜杠）：
+  - Windows：`C:/Users/你的用户名/.kiana/releases/{版本}/bin/kiana.exe`（把 `{版本}` 换成 `current` 文件里的版本号；PowerShell 可用 `$v = (Get-Content "$HOME\.kiana\current" -Raw).Trim(); Join-Path $HOME ".kiana\releases\$v\bin\kiana.exe"` 直接算出真实路径）。**不要**填 `C:\Users\你的用户名\.kiana\bin\kiana.exe`，安装器不会生成这个文件。
+  - macOS：`/Users/你的用户名/.kiana/bin/kiana`（在「关于本机」里核对用户名；也可在用户目录终端运行 `echo "$HOME/.kiana/bin/kiana"` 查看完整路径）。
+  - Linux：`/home/你的用户名/.kiana/bin/kiana`（同样可用 `echo "$HOME/.kiana/bin/kiana"` 核对实际路径）。
+- 使用 Remote SSH、WSL 或 Dev Container 时，`kiana` 和 `kiana.executablePath` 都必须配在**远程那一侧**（扩展运行在远程扩展宿主里，而不是你本地笔记本的 Windows 目录里）。
 
 ### 命令与终端
 
@@ -32,7 +44,7 @@
 
 | 设置 | 用途 |
 | --- | --- |
-| `kiana.executablePath` | Kiana 可执行文件的绝对路径。留空时，扩展从扩展宿主 `PATH` 查找 `kiana`。 |
+| `kiana.executablePath` | Kiana 可执行文件的绝对路径。留空时，扩展从扩展宿主 `PATH` 查找（Windows 先找 `kiana.exe`，再找 `kiana.cmd` 并解析到 `releases\<版本>\bin\kiana.exe`；手动填 Windows 的 `kiana.cmd` 绝对路径也会解析成真实 `kiana.exe`）。 |
 | `kiana.model` | 可选的启动模型，格式为 `渠道/模型名`。留空时沿用 Kiana 配置。 |
 
 例如：

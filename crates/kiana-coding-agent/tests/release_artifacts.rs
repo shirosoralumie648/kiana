@@ -43,8 +43,9 @@ fn check_release_write_permissions(workflow: &str) {
         }
     }
     // Promotion writes verified refs and recording deletes the completed candidate ref.
+    // Package metadata publishes to the dedicated orphan packages branch only.
     writers.sort_unstable();
-    assert_eq!(writers, ["promote", "record", "release"]);
+    assert_eq!(writers, ["packages", "promote", "record", "release"]);
     assert_eq!(publishers, ["release"]);
     // A run started by hand must never move master or tag a commit.
     for automatic in ["promote", "record"] {
