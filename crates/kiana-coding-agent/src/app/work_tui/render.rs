@@ -421,7 +421,7 @@ impl Ui {
             && rows > 8
             && !modal
         {
-            before.push(t.ink(Peach, &clip(text, w)));
+            before.push(t.ink(Peach, &clip(&text, w)));
         }
         if rows >= 12 && !modal && self.form.is_none() && self.page == Page::Home {
             self.unlocks.lines(t, w, &mut before, &mut composer_hits);

@@ -7,6 +7,7 @@ mod check;
 mod display;
 mod source;
 pub(super) use check::command;
+pub(crate) use check::poll_replies;
 pub(super) use display::list;
 
 const FILE: &str = "personal-reply-waits.json";

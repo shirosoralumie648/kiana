@@ -1,4 +1,4 @@
-use super::display::{format_notice, format_report};
+use super::display::{format_banner, format_notice, format_report};
 use super::source::*;
 use super::*;
 
@@ -212,7 +212,14 @@ pub(super) fn trigger_candidates(
     Ok(notices)
 }
 
-pub(in crate::personal_home::agenda) fn poll_at(
+/// Check the waits that are due and return one line for each that needs the user. Every wait
+/// is reported once. A visible local desk calls this, so nobody has to run `check` by hand.
+pub(crate) fn poll_replies(root: &Path, owner: &str) -> Result<Vec<String>, String> {
+    let notices = poll_at(root, owner, || Utc::now().timestamp())?;
+    Ok(notices.iter().map(format_banner).collect())
+}
+
+pub(super) fn poll_at(
     root: &Path,
     owner: &str,
     now: impl FnOnce() -> i64,

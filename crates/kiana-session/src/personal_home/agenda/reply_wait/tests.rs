@@ -1,5 +1,5 @@
 use super::check::{
-    add_at, cancel_at, check_at, command_at, poll_at, reschedule_at, set_prefer_at,
+    add_at, cancel_at, check_at, command_at, poll_at, poll_replies, reschedule_at, set_prefer_at,
     trigger_candidates,
 };
 use super::display::{format_notice, format_report};
@@ -267,6 +267,39 @@ fn late_sync_is_inconclusive_then_corrects_by_source_time() {
             .unwrap()
             .contains("已回复，无需再核查")
     );
+}
+
+#[test]
+fn a_running_desk_reports_a_missing_reply_once_without_a_manual_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let source = root.join("thread.json");
+    write_json(
+        &source,
+        &json!({
+            "schema_version": 1, "account": "me@example.com", "thread_id": "T1", "subject": "合同",
+            "synced_until": "2020-03-06T17:00:00+08:00", "complete": true, "error": null,
+            "messages": []
+        }),
+    );
+    let before = ts(6, 16, 0) - 22 * 366 * 86_400;
+    add_wait(
+        root,
+        &source,
+        "T1",
+        "alice@example.com",
+        "2020-03-06 17:00",
+        before,
+    );
+
+    let lines = poll_replies(root, &owner).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("alice@example.com 到截止时间还没回信") && lines[0].contains("合同"),
+        "{lines:?}"
+    );
+    assert!(poll_replies(root, &owner).unwrap().is_empty());
 }
 
 #[test]

@@ -2,13 +2,19 @@
 use super::*;
 use kiana_session::personal_home::{AgendaReminderNotice, AgendaReminderStatus};
 
+const SHOWN: Duration = Duration::from_secs(30);
+
+type Claimed = (Result<Vec<AgendaReminderNotice>>, Result<Vec<String>>);
+
 #[derive(Default)]
 pub(super) struct Reminders {
     pub(super) owner: Option<String>,
     next: Option<Instant>,
-    pending: Option<tokio::task::JoinHandle<Result<Vec<AgendaReminderNotice>>>>,
+    pending: Option<tokio::task::JoinHandle<Claimed>>,
     shown: Option<(Instant, String)>,
     visible: Vec<(Instant, AgendaReminderNotice)>,
+    /// Replies that did not arrive in time, or that could not be checked.
+    replies: Vec<(Instant, String)>,
     failed: bool,
 }
 
@@ -23,8 +29,30 @@ impl Reminders {
             ..Default::default()
         }
     }
-    pub(super) fn banner(&self) -> Option<&str> {
-        self.shown.as_ref().map(|(_, text)| text.as_str())
+    pub(super) fn banner(&self) -> Option<String> {
+        let mut parts: Vec<String> = self.shown.iter().map(|(_, text)| text.clone()).collect();
+        match self.replies.as_slice() {
+            [] => (),
+            [(_, one)] => parts.push(one.clone()),
+            many => parts.push(format!("{} 件回信要看 · :work agenda 查看", many.len())),
+        }
+        (!parts.is_empty()).then(|| parts.join("  ·  "))
+    }
+
+    fn add_replies(&mut self, lines: Vec<String>) -> bool {
+        let added = !lines.is_empty();
+        self.replies.extend(
+            lines
+                .iter()
+                .map(|line| (Instant::now(), crate::terminal_ui::clean(line))),
+        );
+        added
+    }
+
+    fn drop_old_replies(&mut self) -> bool {
+        let before = self.replies.len();
+        self.replies.retain(|(at, _)| at.elapsed() <= SHOWN);
+        self.replies.len() != before
     }
 
     fn display(
@@ -33,8 +61,7 @@ impl Reminders {
         owner: &str,
         notices: Vec<AgendaReminderNotice>,
     ) -> Result<bool> {
-        self.visible
-            .retain(|(at, _)| at.elapsed() < Duration::from_secs(30));
+        self.visible.retain(|(at, _)| at.elapsed() < SHOWN);
         self.visible.extend(
             notices
                 .into_iter()
@@ -103,6 +130,8 @@ fn refresh_banner(
 
 impl Ui {
     pub(super) fn recheck_reminders(&mut self) {
+        // The user has just seen or changed the list this line points to.
+        self.reminders.replies.clear();
         if let Some(owner) = self.reminders.owner.clone()
             && self
                 .reminders
@@ -115,12 +144,12 @@ impl Ui {
     }
 
     pub(super) async fn poll_reminders(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.reminders.drop_old_replies();
         if self
             .reminders
             .shown
             .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(30))
+            .is_some_and(|(at, _)| at.elapsed() > SHOWN)
         {
             self.reminders.shown = None;
             self.reminders.visible.clear();
@@ -150,9 +179,12 @@ impl Ui {
                 .pending
                 .take()
                 .expect("finished reminder poll");
+            // A broken reply file must not hide a reminder that was already claimed.
             let result = match job.await {
-                Ok(Ok(notices)) => self.reminders.display(&self.session, &owner, notices),
-                _ => Err("个人安排暂不可用。".into()),
+                Ok((notices, replies)) => notices
+                    .and_then(|notices| self.reminders.display(&self.session, &owner, notices))
+                    .and_then(|drawn| Ok(drawn | self.reminders.add_replies(replies?))),
+                Err(_) => Err("个人安排暂不可用。".into()),
             };
             match result {
                 Ok(drawn) => {
@@ -177,7 +209,8 @@ impl Ui {
             self.reminders.next = Some(Instant::now() + Duration::from_secs(5));
             let session = self.session.clone();
             self.reminders.pending = Some(tokio::task::spawn_local(async move {
-                session.claim_agenda_reminders(owner).await
+                let notices = session.claim_agenda_reminders(owner.clone()).await;
+                (notices, session.claim_reply_reminders(owner).await)
             }));
         }
         changed
@@ -196,6 +229,23 @@ mod tests {
             local_time: "2042-03-07 08:00".into(),
             status: AgendaReminderStatus::Claimed,
         }
+    }
+
+    #[test]
+    fn a_reply_that_did_not_arrive_shows_next_to_a_due_reminder() {
+        let mut reminders = Reminders::default();
+        assert_eq!(reminders.banner(), None);
+        assert!(!reminders.add_replies(Vec::new()));
+
+        assert!(reminders.add_replies(vec!["alice 还没回信\x07 #1".into()]));
+        assert_eq!(reminders.banner().unwrap(), "alice 还没回信 #1");
+        reminders.shown = Some((Instant::now(), "待办提醒 #7".into()));
+        assert_eq!(
+            reminders.banner().unwrap(),
+            "待办提醒 #7  ·  alice 还没回信 #1"
+        );
+        reminders.add_replies(vec!["bob 还没回信 #2".into()]);
+        assert!(reminders.banner().unwrap().contains("2 件回信要看"));
     }
 
     fn agenda(items: serde_json::Value) -> serde_json::Value {
