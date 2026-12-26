@@ -166,8 +166,13 @@ fn parameters_schema() -> JsonValue {
         .map(|&operation| {
             let mut required = vec!["operation"];
             required.extend(required_fields(operation));
+            let encoded = kiana_json::stringify(&json!(operation));
+            let operation_name = encoded.trim_matches('"');
             json!({
-                "properties": {"operation": {"const": operation}},
+                "properties": {"operation": {
+                    "const": operation,
+                    "description": (format!("Run the {operation_name} language server operation."))
+                }},
                 "required": required,
             })
         })
@@ -175,7 +180,11 @@ fn parameters_schema() -> JsonValue {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": OPERATIONS},
+            "operation": {
+                "type": "string",
+                "enum": OPERATIONS,
+                "description": "Language server operation to run. Required fields depend on the operation: workspaceSymbol needs query; documentSymbol needs filePath; position operations need filePath, line, and character."
+            },
             "filePath": {"type": "string", "minLength": 1, "description": "Absolute or workspace-relative file path. For workspaceSymbol, optionally selects the language server."},
             "line": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "One-based line number."},
             "character": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "One-based character offset in the server's position encoding."},

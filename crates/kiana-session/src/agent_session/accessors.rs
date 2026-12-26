@@ -99,7 +99,6 @@ impl AgentSession {
     }
 
     /// TS 的公开 `agent` 字段（`session.agent`）。
-    ///
     /// `modes/rpc/rpc-mode.ts` 与 `modes/print-mode.ts` 额外订阅 `session.agent`，在每个
     /// agent 事件后 `await waitForRawStdoutBackpressure()`（stdout 背压）；没有这个访问器
     /// 时 `kiana-server` 无法复刻该订阅。
@@ -180,7 +179,6 @@ impl AgentSession {
 
     /// `dispose()`。
     /// 第 9 周：把内存遥测交给 OTLP exporter；没有 exporter 时 no-op。
-    ///
     /// 应在 tokio runtime 退出前调用（`AgentSessionRuntime::dispose` 已接线）。
     pub async fn flush_telemetry(&self) {
         let _ = self.core.telemetry.flush().await;
@@ -262,7 +260,6 @@ impl AgentSession {
     }
 
     /// 当前会话的 shell cwd，随内建 bash 工具中的 `cd` 更新。
-    ///
     /// bash 工具发现目录越界或失效时，会将它重置为会话启动目录。
     pub fn session_cwd(&self) -> String {
         self.core.session_cwd()
@@ -434,9 +431,12 @@ impl AgentSession {
         if !self.core.visible_in_tool_catalog(name) {
             return None;
         }
-        lock(&self.core.tool_definitions)
-            .get(name)
-            .map(|entry| entry.definition.clone())
+        let mut definition = lock(&self.core.tool_definitions)
+            .get(name)?
+            .definition
+            .clone();
+        self.core.apply_dynamic_tool_definition(&mut definition);
+        Some(definition)
     }
 
     /// 更新宿主专用工具名单，并立即重建模型端的工具清单。

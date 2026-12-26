@@ -26,7 +26,7 @@ pub fn ide_tools_extension(
     let factory: ExtensionFactory = Arc::new(move |api: Arc<dyn ExtensionApi>| {
         let runtime = Arc::clone(&runtime);
         Box::pin(async move {
-            if diagnostics_enabled {
+            if diagnostics_enabled && runtime.status().await.connected {
                 api.register_tool(ide_diagnostics_tool_definition(runtime, max_summary_chars));
             }
         })

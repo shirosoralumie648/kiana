@@ -286,7 +286,7 @@ pub fn build_system_prompt_sections(
         sections.insert("preamble".into(), custom_prompt.clone());
     } else {
         sections.insert("preamble".into(), DEFAULT_PREAMBLE.into());
-        insert_tool_sections(&mut sections, &options, &declared_tools, true);
+        insert_tool_sections(&mut sections, &options, &declared_tools);
         sections.insert("docs".into(), DEFAULT_DOCS.into());
     }
 
@@ -340,30 +340,25 @@ fn insert_tool_sections(
     sections: &mut SystemPromptSections,
     options: &NormalizedBuildSystemPromptOptions,
     declared_tools: &[&str],
-    legacy_format: bool,
 ) {
     let visible_tools: Vec<_> = declared_tools
         .iter()
-        .filter_map(|&name| {
+        .map(|&name| {
             match options
                 .tool_snippets
                 .get(name)
                 .filter(|text| !text.is_empty())
             {
-                Some(snippet) => Some(format!("- {name}: {snippet}")),
-                None if legacy_format => None,
-                None => Some(format!("- {name}")),
+                Some(snippet) => format!("- {name}: {snippet}"),
+                None => format!("- {name}"),
             }
         })
         .collect();
-    let mut tools = if visible_tools.is_empty() {
+    let tools = if visible_tools.is_empty() {
         "(none)".to_string()
     } else {
         visible_tools.join("\n")
     };
-    if legacy_format {
-        tools.push_str("\n\nIn addition to the tools above, you may have access to other custom tools depending on the project.");
-    }
     sections.insert("tools".into(), tools);
     sections.insert(
         "rules".into(),

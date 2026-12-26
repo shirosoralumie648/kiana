@@ -83,7 +83,10 @@ pub(super) fn web_fetch_tool_definition_with_runtime(runtime: WebToolRuntime) ->
                 },
                 "urls": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {
+                        "type": "string",
+                        "description": "One HTTP(S) URL to fetch."
+                    },
                     "maxItems": crate::web::fetch::MAX_FETCH_URLS,
                     "description": "Up to 20 HTTP(S) URLs fetched in parallel. A non-empty array overrides url; omit, pass [], or pass null to use url."
                 }

@@ -108,16 +108,19 @@ impl Core {
         definitions
             .into_iter()
             .filter(|(name, _)| !self.is_host_only_tool(name) && self.visible_in_tool_catalog(name))
-            .map(|(name, entry)| ToolInfo {
-                exposure: self.tool_exposure(&name),
-                name: entry.definition.name.clone(),
-                description: entry.definition.description.clone(),
-                parameters: entry.definition.parameters.clone(),
-                prompt_guidelines: entry.definition.prompt_guidelines.clone(),
-                reaches_tools: entry.definition.reaches_tools.clone(),
-                namespace: entry.definition.namespace.clone(),
-                annotations: entry.definition.annotations.clone(),
-                source_info: entry.source_info.clone(),
+            .map(|(name, mut entry)| {
+                self.apply_dynamic_tool_definition(&mut entry.definition);
+                ToolInfo {
+                    exposure: self.tool_exposure(&name),
+                    name: entry.definition.name.clone(),
+                    description: entry.definition.description.clone(),
+                    parameters: entry.definition.parameters.clone(),
+                    prompt_guidelines: entry.definition.prompt_guidelines.clone(),
+                    reaches_tools: entry.definition.reaches_tools.clone(),
+                    namespace: entry.definition.namespace.clone(),
+                    annotations: entry.definition.annotations.clone(),
+                    source_info: entry.source_info.clone(),
+                }
             })
             .collect()
     }

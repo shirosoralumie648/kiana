@@ -227,6 +227,7 @@ pub fn edit_parameters_schema() -> JsonValue {
                 "type": "array",
                 "items": {
                     "type": "object",
+                    "description": "One replacement pair: the exact text to find and the text that replaces it.",
                     "required": ["oldText", "newText"],
                     "properties": {
                         "oldText": { "type": "string", "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call." },

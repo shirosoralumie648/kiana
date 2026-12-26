@@ -301,6 +301,9 @@ impl Core {
                 .collect();
         }
         *lock(&self.hidden_declarations) = hidden;
+        for tool in &mut declared {
+            self.apply_dynamic_tool_parameters(tool);
+        }
         self.agent.set_tools(declared.clone());
         declared
     }
@@ -474,14 +477,6 @@ impl Core {
         let sections = input.sections.get_or_insert_with(IndexMap::new);
         sections.retain(|name, _| CacheTier::for_section(name) == Some(CacheTier::Dynamic));
         self.update_output_language_section(sections);
-        // A session tool without a prompt snippet is callable but omitted from the prompt.
-        input.hidden_tools.get_or_insert_with(Vec::new).extend(
-            options
-                .selected_tools
-                .iter()
-                .filter(|name| !options.tool_snippets.contains_key(*name))
-                .cloned(),
-        );
         if self.is_pm() && self.in_personal_workspace() {
             return prompts::build_personal_desk_system_prompt(&input, !self.on_pm_home()).ok();
         }

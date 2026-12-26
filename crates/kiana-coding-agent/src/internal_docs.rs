@@ -142,6 +142,16 @@ mod tests {
         assert!(props.get("file_path").is_none());
         assert!(props.get("topic").is_some());
         assert!(props.get("query").is_some());
+        for (name, property) in props.as_object().expect("properties object") {
+            let description = property
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                !description.trim().is_empty(),
+                "internal_docs parameter {name} is missing a non-empty description"
+            );
+        }
     }
 
     #[test]

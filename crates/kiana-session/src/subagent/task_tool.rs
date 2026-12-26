@@ -17,7 +17,10 @@
 
 mod delegation;
 mod engagement;
+mod schema;
 mod sub_pm;
+
+pub use schema::{task_parameters_schema, task_parameters_schema_for};
 
 pub(crate) fn project_route(goal: &str, checks: &[String]) -> bool {
     engagement::classify("", goal, checks, true, false, false, false).is_project()
@@ -117,7 +120,7 @@ pub struct TaskRequest {
     pub run_in_background: bool,
     /// Store the child transcript so terminal runs can receive continuations.
     pub resumable: bool,
-    /// 验收标准（与 Work acceptance 同一词汇）；为空时拒绝委派。
+    /// 验收标准（与 Work acceptance 同一词汇）；非 PM 可留空，留空时结果记 Unverified。
     pub acceptance_criteria: Vec<String>,
 }
 
@@ -237,11 +240,6 @@ fn parse_request(params: &Value) -> Result<TaskRequest, AgentToolError> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if acceptance_criteria.is_empty() {
-        return Err(tool_error(
-            "acceptance_criteria is required: state deterministic checks (e.g.              `tests_passed:cargo test`, `file:src/lib.rs exists`) so the result can be verified",
-        ));
-    }
     let thoroughness = params
         .get("thoroughness")
         .and_then(Value::as_str)
@@ -369,24 +367,46 @@ fn parse_control(name: &str, params: &Value) -> Result<(TaskHandle, TaskControl)
 
 pub(crate) fn create_task_tool_family(
     delegator: Arc<dyn TaskDelegator>,
+    pm: bool,
+    background: bool,
 ) -> impl Iterator<Item = ToolDefinition> {
     TASK_TOOL_FAMILY
         .into_iter()
-        .map(move |name| create_definition(name, Arc::clone(&delegator)))
+        .map(move |name| create_definition(name, Arc::clone(&delegator), pm, background))
 }
 
-fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> ToolDefinition {
+fn create_definition(
+    name: &'static str,
+    delegator: Arc<dyn TaskDelegator>,
+    pm: bool,
+    background: bool,
+) -> ToolDefinition {
     let (description, parameters) = match name {
-        TASK_TOOL_NAME => (TASK_TOOL_DESCRIPTION, task_parameters_schema()),
+        TASK_TOOL_NAME => (
+            TASK_TOOL_DESCRIPTION,
+            task_parameters_schema_for(pm, background),
+        ),
         TASK_SEND_TOOL_NAME => (
             "Send a message to a running delegated task or continue a terminal, resumable Work.",
             control_schema(&[
                 (
                     "mode",
-                    json!({"type":"string","enum":["steer","follow_up"]}),
+                    json!({
+                        "type":"string",
+                        "enum":["steer","follow_up"],
+                        "description":"How to deliver the message: steer interrupts the current turn, follow_up queues it for after the current turn."
+                    }),
                     true,
                 ),
-                ("message", json!({"type":"string","minLength":1}), true),
+                (
+                    "message",
+                    json!({
+                        "type":"string",
+                        "minLength":1,
+                        "description":"Message text to send to the delegated task."
+                    }),
+                    true,
+                ),
             ]),
         ),
         TASK_WAIT_TOOL_NAME => (
@@ -394,7 +414,8 @@ fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> T
             control_schema(&[(
                 "timeout_ms",
                 json!({
-                    "type":"integer","minimum":0,"default":30000
+                    "type":"integer","minimum":0,"default":30000,
+                    "description":"Maximum time to wait in milliseconds. Defaults to 30000. A timeout leaves the run active; 0 returns immediately."
                 }),
                 false,
             )]),
@@ -405,7 +426,14 @@ fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> T
         ),
         TASK_RESUME_TOOL_NAME => (
             "Continue a resumable Work in a new run.",
-            control_schema(&[("prompt", json!({"type":"string","minLength":1}), true)]),
+            control_schema(&[(
+                "prompt",
+                json!({
+                    "type":"string","minLength":1,
+                    "description":"Instruction for the new run of the resumable Work."
+                }),
+                true,
+            )]),
         ),
         _ => unreachable!("task definition requested for {name}"),
     };
@@ -450,9 +478,18 @@ fn control_schema(fields: &[(&str, Value, bool)]) -> Value {
         "type": "object",
         "required": ["work_id", "run_id"],
         "properties": {
-            "work_id": {"type":"integer","minimum":1},
-            "run_id": {"type":"string","minLength":1},
-            "generation": {"type":"integer","minimum":1,"maximum":u32::MAX}
+            "work_id": {
+                "type":"integer","minimum":1,
+                "description":"Numeric Work ID returned by task."
+            },
+            "run_id": {
+                "type":"string","minLength":1,
+                "description":"Run ID returned by task or task_wait."
+            },
+            "generation": {
+                "type":"integer","minimum":1,"maximum":u32::MAX,
+                "description":"Optional positive attempt fence returned with the run handle; pass it to ensure the control operation targets the same attempt."
+            }
         }
     });
     for (key, property, required) in fields {
@@ -467,65 +504,6 @@ fn control_schema(fields: &[(&str, Value, bool)]) -> Value {
     schema
 }
 
-/// 工具参数 schema（ADR-007 M0）。
-pub fn task_parameters_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["description", "prompt", "acceptance_criteria"],
-        "properties": {
-            "work_id": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "Project PM only. At Home, pass an existing numeric Work ID to continue that assignment. Omit for a new assignment or the currently focused Work."
-            },
-            "final_submission": {
-                "type": "boolean",
-                "description": "Project PM only. Request independent host verification of the final worker against the stored acceptance criteria, after its run is saved. Defaults to true for a non-resumable general-purpose PM task with tests_passed or file_written criteria. Set false for drafts and intermediate work. A queued background task has no verdict yet."
-            },
-            "description": {
-                "type": "string",
-                "description": "Short (3-5 word) description of the delegated task for logs and UI."
-            },
-            "prompt": {
-                "type": "string",
-                "description": "The complete task for the subagent. It starts with no conversation context, so state the goal, constraints, relevant file paths and what to report back."
-            },
-            "subagent_type": {
-                "type": "string",
-                "description": "Agent profile name to run. Defaults to general-purpose. Built-in profiles: general-purpose (full inherited tool set for research or implementation), explore (read-only codebase search; accepts thoroughness), plan (read-only implementation planning), reviewer (read-only review with git_diff/git_status and severity-tagged findings). Custom profiles loaded from agent definition files are also accepted."
-            },
-            "thoroughness": {
-                "type": "string",
-                "enum": ["quick", "medium", "thorough"],
-                "description": "Explore thoroughness level: quick for fast direct hits, medium (default) for definitions plus direct callers, thorough for exhaustive cross-module search. Only valid with subagent_type explore."
-            },
-            "sub_pm": {
-                "type": "object", "additionalProperties": false,
-                "description": "Project PM only. Set subagent_type to sub-pm and authorize one foreground worker with a package token budget shared by lead and worker. Use only for a separable sub-goal.",
-                "required": ["worker", "token_budget"],
-                "properties": {
-                    "worker": { "type": "string", "enum": ["explore", "reviewer", "general-purpose"] },
-                    "token_budget": { "type": "integer", "minimum": 1 }
-                }
-            },
-            "run_in_background": {
-                "type": "boolean",
-                "description": "Run the Worker as a bounded background task and return immediately with task/work identities. Completion arrives as a background notification; requires continuity.background and a durable Work ledger."
-            },
-            "resumable": {
-                "type": "boolean",
-                "description": "Persist the child transcript for later task_resume or task_send. Requires a durable Work ledger."
-            },
-            "acceptance_criteria": {
-                "type": "array",
-                "minItems": 1,
-                "items": {"type": "string"},
-                "description": "Only these deterministic forms are supported: tests_passed:<exact test command>, file_written:<relative path>, file:<relative path> exists, file:<relative path> non-empty, file:<relative path> json-valid (syntax only), file:<relative path> json-exact:<JSON> (literal, ignores whitespace outside strings), file:<relative path> csv-columns:<columns>. List only the applicable checks. Include qualitative constraints in prompt. Natural language here is unverifiable and rejects the submission."
-            }
-        }
-    })
-}
-
 const TASK_TOOL_DESCRIPTION: &str = "Delegate a self-contained task to a named subagent Worker. \
 The Worker runs with its own context and tool loop, then returns its final report. Use it for \
 independent research or implementation work whose intermediate output should not flood the \
@@ -534,7 +512,7 @@ parent conversation. The Worker cannot call task itself.";
 const TASK_TOOL_GUIDELINES: &[&str] = &[
     "Write the prompt as a complete brief: the subagent has not seen the parent conversation",
     "Give the subagent concrete success criteria and say what to report back",
-    "Always pass deterministic acceptance_criteria; without them the delegation is rejected",
+    "Pass deterministic acceptance_criteria for implementation or verification work; read-only helpers (explore, plan, reviewer) may omit them and are then recorded as Unverified. Project PM assignments always require acceptance_criteria",
     "Pick subagent_type by task nature: explore for read-only retrieval (set thoroughness quick/medium/thorough), plan for implementation \
      planning, reviewer for review, general-purpose when the task needs write or execution tools",
     "Do not delegate understanding of your own task; delegate a well-scoped piece of work",

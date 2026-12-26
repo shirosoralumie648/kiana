@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Agent 多轮执行、模型/provider 调用与目录、工具注册和执行边界 |
 | 负责维护者 | `kiana-agent-core`、`kiana-ai`、`kiana-config`、`kiana-session`、`kiana-tools` 模块维护者，按各自源码目录维护对应章节 |
-| 最后核对 | 2026-12-26，补充打断回答的历史重放规则 |
+| 最后核对 | 2026-12-27，补充工具参数说明、动态工具表与验收策略 |
 | 权威性 | 描述当前 Rust 实现。遇到文档和实现冲突时，以对应源码与协议契约为准，并更新本页 |
 
 ## 当前行为
@@ -70,6 +70,12 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 - `AgentTool` 是 Agent loop 执行所需的精简表示。会话使用 `kiana-extensions` 的适配逻辑将定义包装为 Agent 工具，并将执行连接到会话上下文和策略。
 
 内置工具由 `AgentSession::build_runtime` 相关构造路径准备，主要逻辑见 `crates/kiana-session/src/agent_session/builtin_tools.rs`。会话工具注册、激活名单和模型可见工具表在 `agent_session/tool_registry.rs` 管理。工具成功时返回给模型的 `content`，以及给 UI/调用方消费的 `details` 和可选 `structured_content`，用途不同，不应随意互换。
+
+模型可见工具的参数说明必须完整：每个 `properties` 参数（包括嵌套对象属性与数组 `items`）都要有非空 `description`，写清填什么、何时填、默认值和多个参数之间的关系。`crates/kiana-session/tests/agent_session_dynamic_tools.rs` 会递归检查默认会话可见的全部工具参数，`web_search`、`web_fetch`、`internal_docs`、`git_status`、`git_diff` 与 `ide_diagnostics` 也有对应检查。`task` 家族的 schema 按当前角色和宿主能力生成：普通 Agent 不暴露 `work_id`、`final_submission`、`sub_pm` 等 Work 专用参数，没有后台任务管理器时不暴露 `run_in_background`，Project PM 的 `acceptance_criteria` 仍为必填。`get_tool_definition`、`get_all_tools`、请求投影和工具装载都在同一份动态 schema 上应用这些裁剪。
+
+系统提示词 `<tools>` 段与发给模型的工具清单由同一份 `declared_tools` 生成：没有 `prompt_snippet` 的已声明工具也以 `- <name>` 列出，不再追加“In addition to the tools above…”占位句；隐藏工具仍不列出，规则也只引用已声明工具。`ide_diagnostics` 只在诊断启用且 IDE 已连接时注册；IDE 连接或断开后，非流式会话会重建扩展，使工具表随连接状态更新。
+
+子代理验收按角色区分：Project PM 派工仍要求 `acceptance_criteria` 非空并采用 `RequirePassed`；普通 Agent 委派采用 `AllowUnverified`，只读助手（`explore`、`plan`、`reviewer`）以及没有可自动检查条件的任务可以省略 `acceptance_criteria`，结果记为 `Unverified` 而不是失败。Work 的独立验收要求不变。
 
 ### 审定工具样例的失效提示
 

@@ -111,7 +111,9 @@ impl Core {
                         // The provider reconstructs declarations from system
                         // messages. Keep these schemas separate from runtime
                         // validation and the persisted session entries.
-                        crate::agent_session::plan_tools::describe_steps(added);
+                        for tool in added.iter_mut() {
+                            self.apply_dynamic_tool_declaration(tool);
+                        }
                         if let Some(description) = &structured_output_description {
                             for tool in added
                                 .iter_mut()
