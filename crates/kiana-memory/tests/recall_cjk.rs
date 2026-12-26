@@ -375,3 +375,83 @@ async fn generic_only_query_is_conservative_deterministic_and_subject_context_st
     let contextual = heuristic_recall_one(&service, "出差住宿那个上限").await;
     assert_eq!(contextual.selected[0].id, lodging);
 }
+
+#[tokio::test]
+async fn fallback_matches_english_words_on_token_boundaries_not_substrings() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let notes = add(&service, "工作笔记", "日常记录", "I use Rust daily.");
+    let trusted = add(&service, "Trusted contacts", "常用联系人", "常用联系人。");
+
+    let report = heuristic_recall_one(&service, "rust").await;
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, notes);
+    assert_ne!(report.selected[0].id, trusted);
+}
+
+#[tokio::test]
+async fn fallback_associates_direction_marker_with_requested_subject() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let beijing = add(
+        &service,
+        "北京住宿报销标准",
+        "北京住宿报销标准",
+        "北京住宿每晚不超过五百元，酒店最低评级为三星。",
+    );
+    let shanghai = add(
+        &service,
+        "上海住宿上限",
+        "华东财务制度",
+        "上海住宿每晚最多六百元。",
+    );
+
+    let report = heuristic_recall_one(&service, "北京住宿上限").await;
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, beijing);
+    assert_ne!(report.selected[0].id, shanghai);
+}
+
+#[tokio::test]
+async fn fallback_does_not_treat_synonym_alias_as_extra_missing_fact() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let process = add(&service, "出差报销流程", "说明", "内容。");
+    let invoice = add(&service, "出差报销发票", "说明", "内容。");
+    let trip = add(&service, "差旅安排", "说明", "内容。");
+    let config = RecallConfig {
+        max_selected: 2,
+        ..RecallConfig::default()
+    };
+
+    let report = RecallSession::new()
+        .recall(
+            service.store(),
+            "出差报销",
+            Some(&UnavailableSelector),
+            &config,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    let ids: Vec<_> = report.selected.iter().map(|memory| &memory.id).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&&process));
+    assert!(ids.contains(&&invoice));
+    assert!(!ids.contains(&&trip));
+}
+
+#[tokio::test]
+async fn fallback_still_matches_long_cjk_synonym_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let equipment = add(&service, "办公设备", "采购记录", "计算机 采购清单。");
+    add(&service, "餐饮安排", "后勤", "午餐菜单。");
+
+    let report = heuristic_recall_one(&service, "电脑").await;
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, equipment);
+}

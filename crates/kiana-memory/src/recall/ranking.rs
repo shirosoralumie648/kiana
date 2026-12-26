@@ -39,7 +39,9 @@ const LOWER_MARKERS: &[&str] = &["下限", "最低", "起付", "不少于"];
 struct QueryPlan {
     terms: HashMap<String, usize>,
     term_weights: Vec<f64>,
+    expansion_terms: Vec<usize>,
     long_terms: Vec<(usize, String)>,
+    subject_terms: HashSet<String>,
     query_upper: bool,
     query_lower: bool,
 }
@@ -62,29 +64,56 @@ impl QueryPlan {
         let mut expansions = Vec::new();
         for group in SYNONYM_GROUPS {
             if group.iter().any(|member| query.contains(member)) {
+                expansions.extend(group.iter().copied());
+            }
+        }
+        let mut expansion_terms = Vec::new();
+        let mut long_terms = Vec::new();
+        for member in expansions {
+            if terms.contains_key(member) {
+                continue;
+            }
+            let index = term_weights.len();
+            term_weights.push(token_weight(member) * EXPANSION_WEIGHT_FACTOR);
+            expansion_terms.push(index);
+            // The tokenizer emits at most CJK bigrams, so only longer CJK
+            // expansion terms need the extra substring scan. Ordinary words
+            // keep whole-token boundaries.
+            if member.chars().count() > 2 && member.chars().any(is_cjk) {
+                long_terms.push((index, member.to_owned()));
+            }
+            terms.insert(member.to_owned(), index);
+        }
+        let mut subject_query = query.to_owned();
+        for &marker in UPPER_MARKERS
+            .iter()
+            .chain(LOWER_MARKERS)
+            .chain(GENERIC_MEASURE_TERMS)
+        {
+            subject_query = subject_query.replace(marker, " ");
+        }
+        let mut subject_terms = HashSet::new();
+        visit_tokens(&subject_query, |token| {
+            let single_cjk = token.chars().count() == 1 && token.chars().any(is_cjk);
+            if !is_stop_word(token) && !single_cjk {
+                subject_terms.insert(token.to_owned());
+            }
+        });
+        for group in SYNONYM_GROUPS {
+            if group.iter().any(|member| query.contains(member)) {
                 for &member in *group {
-                    expansions.push(member);
+                    subject_terms.insert(member.to_owned());
                 }
             }
         }
-        for member in expansions {
-            terms.entry(member.to_owned()).or_insert_with(|| {
-                let index = term_weights.len();
-                term_weights.push(token_weight(member) * EXPANSION_WEIGHT_FACTOR);
-                index
-            });
-        }
-        let long_terms = terms
-            .iter()
-            .filter(|(term, _)| term.chars().count() > 2)
-            .map(|(term, &index)| (index, term.clone()))
-            .collect();
         let query_upper = UPPER_MARKERS.iter().any(|marker| query.contains(marker));
         let query_lower = LOWER_MARKERS.iter().any(|marker| query.contains(marker));
         Self {
             terms,
             term_weights,
+            expansion_terms,
             long_terms,
+            subject_terms,
             query_upper,
             query_lower,
         }
@@ -133,13 +162,13 @@ impl<'a> DocumentMatches<'a> {
             .iter()
             .filter(|term| fields[2].contains(**term))
             .count();
-        let searchable = format!("{} {} {}", fields[0], fields[1], fields[3]);
-        let doc_upper = UPPER_MARKERS
+        let searchable_fields = [fields[0].as_str(), fields[1].as_str(), fields[3].as_str()];
+        let doc_upper = searchable_fields
             .iter()
-            .any(|marker| searchable.contains(marker));
-        let doc_lower = LOWER_MARKERS
+            .any(|&field| contains_associated_marker(field, UPPER_MARKERS, &plan.subject_terms));
+        let doc_lower = searchable_fields
             .iter()
-            .any(|marker| searchable.contains(marker));
+            .any(|&field| contains_associated_marker(field, LOWER_MARKERS, &plan.subject_terms));
         let opposite = (plan.query_lower && !plan.query_upper && doc_upper && !doc_lower)
             || (plan.query_upper && !plan.query_lower && doc_lower && !doc_upper);
         Self {
@@ -247,8 +276,14 @@ pub(super) fn rank_documents<'a>(
         .map(|(weight, &count)| if count > 0 { *weight } else { 0.0 })
         .sum();
     if covered_original <= 0.0 {
-        // No literal subject matched anywhere; do not let synonym expansions guess.
-        return Vec::new();
+        // No term matched anywhere. Explicit path queries can still score, but
+        // unrelated term matches must not add noise to their path bonus.
+        if !documents.iter().any(|document| document.path_bonus > 0.0) {
+            return Vec::new();
+        }
+        for weight in &mut plan.term_weights {
+            *weight = 0.0;
+        }
     }
     for (term, &index) in &plan.terms {
         let absent = document_frequencies[index] == 0;
@@ -275,6 +310,10 @@ pub(super) fn rank_documents<'a>(
     });
     if complement && ordered.len() > 1 {
         // A term absent from the entire pool cannot be recovered by changing order.
+        // Synonym expansions also must not earn missing-fact coverage credit.
+        for &index in &plan.expansion_terms {
+            plan.term_weights[index] = 0.0;
+        }
         for (weight, count) in plan.term_weights.iter_mut().zip(document_frequencies) {
             if count == 0 {
                 *weight = 0.0;
@@ -328,6 +367,53 @@ fn prefer_missing_terms(
         // Keep the base order of all remaining alternatives.
         documents[position..=best].rotate_right(1);
     }
+}
+
+fn contains_associated_marker(
+    text: &str,
+    markers: &[&str],
+    subject_terms: &HashSet<String>,
+) -> bool {
+    if subject_terms.is_empty() {
+        return false;
+    }
+    text.split(is_clause_break).any(|clause| {
+        markers.iter().any(|marker| clause.contains(*marker))
+            && mentions_subject(clause, subject_terms)
+    })
+}
+
+fn mentions_subject(clause: &str, subject_terms: &HashSet<String>) -> bool {
+    let mut matched = false;
+    visit_tokens(clause, |token| {
+        if subject_terms.contains(token) {
+            matched = true;
+        }
+    });
+    matched
+        || subject_terms.iter().any(|term| {
+            term.chars().count() > 2 && term.chars().any(is_cjk) && clause.contains(term.as_str())
+        })
+}
+
+fn is_clause_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r'
+            | '\t'
+            | '，'
+            | '。'
+            | '；'
+            | '：'
+            | ','
+            | '.'
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '！'
+            | '？'
+    )
 }
 
 /// Emit Unicode words and CJK characters with adjacent bigrams, without copying token text.
@@ -508,5 +594,62 @@ mod tests {
             3,
         );
         assert_eq!(result, ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn english_words_match_on_token_boundaries_not_substrings() {
+        let notes = candidate("notes", "工作笔记");
+        let trusted = candidate("trusted", "Trusted contacts");
+        let pool = [
+            (notes, "I use Rust daily.".to_owned()),
+            (trusted, String::new()),
+        ];
+        let selected = select_scored(
+            "rust",
+            pool.iter()
+                .map(|(candidate, body)| (candidate, body.clone())),
+            2,
+        );
+        let ids: Vec<_> = selected.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["notes"]);
+    }
+
+    #[test]
+    fn path_only_query_with_stop_word_components_keeps_path_matches() {
+        let mut policy = candidate("policy", "Policy");
+        policy.relative_path = "a/policy.md".into();
+        let other = candidate("other", "Other");
+        let pool = [(policy, String::new()), (other, String::new())];
+        let selected = select_scored(
+            "/a/",
+            pool.iter()
+                .map(|(candidate, body)| (candidate, body.clone())),
+            5,
+        );
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0, "policy");
+        assert!((selected[0].1 - 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn synonym_expansion_does_not_earn_missing_fact_coverage() {
+        let process = candidate("process", "出差报销流程");
+        let invoice = candidate("invoice", "出差报销发票");
+        let trip = candidate("trip", "差旅安排");
+        let pool = [
+            (process, String::new()),
+            (invoice, String::new()),
+            (trip, String::new()),
+        ];
+        let selected = select_scored(
+            "出差报销",
+            pool.iter()
+                .map(|(candidate, body)| (candidate, body.clone())),
+            2,
+        );
+        let ids: Vec<_> = selected.into_iter().map(|(id, _)| id).collect();
+        assert!(ids.contains(&"process".to_owned()));
+        assert!(ids.contains(&"invoice".to_owned()));
+        assert!(!ids.contains(&"trip".to_owned()));
     }
 }
