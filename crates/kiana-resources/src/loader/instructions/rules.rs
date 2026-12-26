@@ -30,7 +30,7 @@ struct PathRule {
 
 /// 一次根指令加载得到的按路径规则快照。
 #[derive(Debug, Clone)]
-pub(super) struct PathRuleSet {
+pub(in crate::loader) struct PathRuleSet {
     rules: Vec<PathRule>,
     config: InstructionsConfig,
     cwd: String,
