@@ -277,9 +277,11 @@ impl Ui {
                 shortcuts.insert(0, back);
             }
             let status = if picker == Picker::Permissions {
+                let mode = self.session.permission_mode();
+                let (symbol, ink) = permission_badge(mode);
                 vec![StatusItem::new(
-                    self.locale.permission(self.session.permission_mode()),
-                    Mint,
+                    format!("{symbol} {}", self.locale.permission(mode)),
+                    ink,
                     "permissions",
                 )]
             } else {
@@ -361,7 +363,12 @@ impl Ui {
         let localized = placeholder
             .starts_with("native.")
             .then(|| self.locale.text(placeholder));
-        menu::compose(
+        let accent = if self.picker.is_none() && !self.bash.mode {
+            permission_badge(self.session.permission_mode()).1
+        } else {
+            Mint
+        };
+        menu::compose_accented(
             t,
             editor,
             prompt,
@@ -373,6 +380,7 @@ impl Ui {
                 rows.saturating_sub(6).clamp(1, rows.max(1) / 3 + 1)
             },
             rows > 25 && self.picker.is_none(),
+            accent,
         )
     }
 
@@ -587,5 +595,37 @@ impl Ui {
         }
         self.hits.place(inset, 0, hits);
         t.frame(&lines, cols, rows, Some(cursor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_follows_state_and_can_be_disabled() {
+        assert_eq!(
+            Locale::Chinese.agent_title(true, true, true, 2).as_deref(),
+            Some("Kiana · 等你确认")
+        );
+        assert_eq!(
+            Locale::Chinese.agent_title(true, false, true, 0).as_deref(),
+            Some("Kiana · 在做")
+        );
+        assert_eq!(
+            Locale::Chinese.agent_title(true, false, true, 2).as_deref(),
+            Some("Kiana · 在做 · 2 分钟")
+        );
+        assert_eq!(
+            Locale::Chinese
+                .agent_title(true, false, false, 2)
+                .as_deref(),
+            Some("Kiana · 做完了")
+        );
+        assert_eq!(Locale::Chinese.agent_title(false, true, true, 2), None);
+        assert_eq!(
+            Locale::English.agent_title(true, false, true, 2).as_deref(),
+            Some("Kiana · Working · 2 min")
+        );
     }
 }

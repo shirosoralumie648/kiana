@@ -100,7 +100,7 @@ impl Ui {
                 lines[start + i - first] = t.ink(
                     Rule,
                     &clip(
-                        &format!(" {icon} 跳过权限检查  已禁用 · disableBypassPermissionsMode"),
+                        &format!(" {icon} ! 跳过权限检查  已禁用 · disableBypassPermissionsMode"),
                         w,
                     ),
                 );

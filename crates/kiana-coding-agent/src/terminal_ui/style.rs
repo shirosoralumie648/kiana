@@ -11,7 +11,7 @@ pub(crate) enum Theme {
     Dark(Depth),
     Light(Depth),
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ink {
     Text,
     Strong,
@@ -202,6 +202,20 @@ impl Theme {
     }
 }
 
+/// One symbol and color per permission mode so monochrome terminals can
+/// still tell the modes apart and every surface uses the same pairing.
+pub(crate) fn permission_badge(mode: Option<kiana_policy::PermissionMode>) -> (&'static str, Ink) {
+    use kiana_policy::PermissionMode::*;
+    match mode {
+        Some(Workspace) => ("+", Blue),
+        Some(AcceptEdits) => ("~", Peach),
+        Some(ReadOnly) => ("-", Hint),
+        Some(Default) => ("?", Mint),
+        Some(BypassPermissions) => ("!", Red),
+        None => ("x", Red),
+    }
+}
+
 pub(crate) fn clip(text: &str, width: usize) -> String {
     // The generic truncator adds SGR resets around an ellipsis even on
     // bare text. Raw labels must not reset the enclosing selection.
@@ -270,6 +284,33 @@ mod tests {
         assert!(!view.contains("\x1b[0m"));
         assert!(visible_width(&label) <= 6);
     }
+    #[test]
+    fn permission_badges_are_distinct_and_keep_symbol_without_color() {
+        use kiana_policy::PermissionMode::*;
+        let modes = [Workspace, AcceptEdits, ReadOnly, Default, BypassPermissions];
+        let mut symbols = std::collections::BTreeSet::new();
+        let mut tones = std::collections::BTreeSet::new();
+        for mode in modes {
+            let (symbol, ink) = permission_badge(Some(mode));
+            assert!(visible_width(symbol) == 1);
+            assert!(symbols.insert(symbol));
+            tones.insert(match ink {
+                Blue => "blue",
+                Peach => "peach",
+                Hint => "hint",
+                Mint => "mint",
+                Red => "red",
+                _ => "other",
+            });
+            let painted = Theme::Plain.ink(ink, symbol);
+            assert_eq!(painted, symbol);
+            assert!(!painted.contains('\x1b'));
+        }
+        assert_eq!(symbols.len(), 5);
+        assert_eq!(tones.len(), 5);
+        assert_eq!(permission_badge(None), ("x", Red));
+    }
+
     #[test]
     fn cell_windows_are_clamped() {
         let items = [0, 1, 2, 3];

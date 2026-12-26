@@ -175,7 +175,7 @@ class WorkControls(unittest.TestCase):
         self.quit("\x03")
 
     def test_shift_tab_changes_permission_not_section(self):
-        first = self.key("\x1b[Z", "已切到自动编辑")
+        first = self.key("\x1b[Z", "已切到改文件不问")
         self.assertIn("私人管家", first)
         second = self.key("\x1b[Z", "已切到只读")
         self.assertIn("私人管家", second)

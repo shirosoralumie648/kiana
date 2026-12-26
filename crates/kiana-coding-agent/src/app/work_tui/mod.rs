@@ -185,6 +185,7 @@ struct Ui {
     handoff: handoff::Desk,
     quit: bool,
     quit_confirmation: Option<Instant>,
+    busy_since: Option<Instant>,
 }
 
 impl Ui {
@@ -254,6 +255,7 @@ impl Ui {
             handoff: Default::default(),
             quit: false,
             quit_confirmation: None,
+            busy_since: None,
         })
     }
 

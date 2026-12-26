@@ -252,7 +252,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `workbench` | object | 见下表 | Work 工作台开关和只读模式 |
 | `diff` | object | 见下表 | 原生审批卡直接按新增、删除和分块着色，未使用这些差异参数 |
 | `statusLine` | object | 见下表 | Kiana 附加页脚状态栏设置；当前 Agent 会话未接入此配置 |
-| `terminalTitle` | object | 见下表 | 终端标签标题模板。当前原生界面的页眉不读取该模板 |
+| `terminalTitle` | object | 见下表 | 终端标签标题设置。`enabled` 控制原生 Agent/Work 的状态标题，`template` 仍未应用 |
 | `accessibility` | object | 见下表 | 线性阅读模式 |
 | `notifications` | object | 见下表 | 终端通知和可选的 OSC 9 通道 |
 | `markdown` | object | 见下表 | Markdown 渲染 |
@@ -683,7 +683,7 @@ WP15 的命令模式要求当前目录在项目信任存储中的有效决定为
 | `enabled` | bool | `true` | 开启终端标题更新 |
 | `template` | string | `"{app} - {model} - {cwd}"` | 标题模板，支持应用名、模型和工作目录占位符 |
 
-两个键均可省略。设置管理器保留标题配置，当前原生终端没有应用此模板。
+两个键均可省略。`enabled` 默认开启，原生 Agent 与 Work 会把当前状态写入终端标签标题（Agent：等你确认 / 在做 / 做完了；Work 有待处理时显示需要你 N），退出或清除标题时恢复原标签；设为 `false` 后不再写入。设置管理器保留标题配置，当前原生终端没有应用 `template` 模板。
 
 ### `accessibility`
 

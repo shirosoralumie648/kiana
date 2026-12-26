@@ -1,6 +1,7 @@
 //! A small common editor. Keep high-risk choices (bypass, shell commands) in
 //! the existing dedicated confirmation and user configuration flows.
 use super::*;
+use crate::terminal_ui::style::permission_badge;
 use kiana_ai::models::thinking::get_supported_thinking_levels;
 use kiana_config::settings::schema::{NotifyMode, ThinkingDisplay, ToolDisplay};
 use kiana_policy::PermissionMode;
@@ -103,6 +104,7 @@ impl Ui {
             ToolDisplay::Detailed => 2,
         };
         let locale = self.locale;
+        let badge = permission_badge(Some(permission)).0;
         let notify = notify_label(ui.notify.unwrap_or_default());
         let toggle = |on| {
             locale.text(if on {
@@ -134,7 +136,7 @@ impl Ui {
             row(
                 "mode",
                 "native.settings.permission",
-                locale.permission(Some(permission)),
+                format!("{badge} {}", locale.permission(Some(permission))),
                 default_permission,
             ),
             row(

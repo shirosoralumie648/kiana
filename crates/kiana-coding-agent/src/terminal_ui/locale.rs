@@ -70,6 +70,69 @@ impl Locale {
         self.text(key)
     }
 
+    pub(crate) fn title_waiting(self) -> String {
+        self.text("native.title.waiting")
+    }
+
+    pub(crate) fn title_working(self, minutes: u64) -> String {
+        if minutes == 0 {
+            self.text("native.title.working")
+        } else {
+            self.format(
+                "native.title.working_minutes",
+                &[("minutes", &minutes.to_string())],
+            )
+        }
+    }
+
+    pub(crate) fn title_done(self) -> String {
+        self.text("native.title.done")
+    }
+
+    pub(crate) fn title_needs(self, count: usize) -> String {
+        self.format("native.title.needs", &[("count", &count.to_string())])
+    }
+
+    /// Agent 标签标题：等你确认优先于后台仍在运行的工作。
+    pub(crate) fn agent_title(
+        self,
+        enabled: bool,
+        waiting: bool,
+        busy: bool,
+        minutes: u64,
+    ) -> Option<String> {
+        if !enabled {
+            return None;
+        }
+        Some(if waiting {
+            self.title_waiting()
+        } else if busy {
+            self.title_working(minutes)
+        } else {
+            self.title_done()
+        })
+    }
+
+    /// Work 标签标题：待处理决定优先于正在做的工作。
+    pub(crate) fn work_title(
+        self,
+        enabled: bool,
+        pending: usize,
+        working: bool,
+        minutes: u64,
+    ) -> Option<String> {
+        if !enabled {
+            return None;
+        }
+        Some(if pending > 0 {
+            self.title_needs(pending)
+        } else if working {
+            self.title_working(minutes)
+        } else {
+            self.title_done()
+        })
+    }
+
     pub(crate) fn effort(self, effort: ModelThinkingLevel) -> String {
         use ModelThinkingLevel::*;
         let key = match effort {

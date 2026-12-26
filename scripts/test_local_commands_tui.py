@@ -40,7 +40,7 @@ class NativeCommands(Mouse):
 
     def test_settings_immediate_permission_and_persistence(self):
         self.send("/settings", "默认档位")
-        self.key(DOWN * 2 + RIGHT, "自动编辑")
+        self.key(DOWN * 2 + RIGHT, "改文件不问")
         self.assertTrue(all(cells(row) <= 80 for row in self.rows().values()))
         self.key(DOWN + RIGHT, "展开")
         self.key(DOWN + RIGHT, "按轮分组")

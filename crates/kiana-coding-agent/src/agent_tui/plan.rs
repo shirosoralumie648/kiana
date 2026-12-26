@@ -65,7 +65,7 @@ pub(super) fn prompt(session: &AgentSession, source: &Value) -> Option<Value> {
             .is_none_or(|mode| mode.as_str() != "read-only");
     let note = if allow_auto {
         options.push("accept_auto");
-        "批准当前版本会恢复原权限。选择自动编辑会将本次会话切换到自动编辑模式。"
+        "批准当前版本会恢复原权限。选择「改文件不问」会将本次会话切换到该档位。"
     } else {
         "批准后退出计划模式，恢复之前的权限。"
     };

@@ -20,6 +20,31 @@ impl Ui {
     pub(super) fn draw_screen(&mut self, screen: &mut Screen) {
         let (cols, rows) = screen.size();
         let old = std::mem::replace(&mut self.hits, Hits::new(0, 0));
+        let pending = self.progress.action
+            + self.approvals.cards.len()
+            + usize::from(self.session.has_dispatch_card() || self.session.has_private_brief());
+        let working = self.pending.is_some()
+            || self.client.busy()
+            || self.local.busy()
+            || self.progress.working > 0;
+        if working {
+            self.busy_since.get_or_insert_with(Instant::now);
+        } else {
+            self.busy_since = None;
+        }
+        let minutes = self
+            .busy_since
+            .map_or(0, |since| since.elapsed().as_secs() / 60);
+        let enabled = self
+            .session
+            .settings_manager()
+            .get_terminal_title_settings()
+            .enabled;
+        screen.set_title(
+            self.locale
+                .work_title(enabled, pending, working, minutes)
+                .as_deref(),
+        );
         let changed = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         if changed {
             self.after_brief_paint(cols, rows);
@@ -201,7 +226,7 @@ impl Ui {
         if self.page.chat() {
             let blank = Editor::default();
             let e = self.drafts.get(&self.draft_key()).unwrap_or(&blank);
-            return Some(menu::compose(
+            return Some(menu::compose_accented(
                 t,
                 e,
                 "›",
@@ -209,6 +234,7 @@ impl Ui {
                 w,
                 cap,
                 rows >= 18,
+                permission_badge(self.session.permission_mode()).1,
             ));
         }
         None
@@ -567,5 +593,32 @@ impl Ui {
         self.hits = Hits::new(cols.saturating_sub(1), rows);
         self.hits.place(inset, 0, hits);
         t.frame(&lines, cols, rows, cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_ui::locale::Locale;
+
+    #[test]
+    fn work_title_prefers_pending_and_can_be_disabled() {
+        assert_eq!(
+            Locale::Chinese.work_title(true, 2, true, 3).as_deref(),
+            Some("Kiana · 需要你 2")
+        );
+        assert_eq!(
+            Locale::Chinese.work_title(true, 0, true, 2).as_deref(),
+            Some("Kiana · 在做 · 2 分钟")
+        );
+        assert_eq!(
+            Locale::Chinese.work_title(true, 0, false, 0).as_deref(),
+            Some("Kiana · 做完了")
+        );
+        assert_eq!(Locale::Chinese.work_title(false, 2, true, 3), None);
+        assert_eq!(
+            Locale::English.work_title(true, 1, false, 0).as_deref(),
+            Some("Kiana · Needs you 1")
+        );
     }
 }

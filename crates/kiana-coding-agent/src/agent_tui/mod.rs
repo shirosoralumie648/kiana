@@ -343,6 +343,22 @@ impl Ui {
         // a stationary control. A new dialog or a relayout always does.
         let old = std::mem::replace(&mut self.hits, Hits::new(cols.saturating_sub(1), rows));
         let dialog = self.dialogs.front().map(|d| d.id.clone());
+        let waiting = !self.dialogs.is_empty()
+            || !self.approvals.cards.is_empty()
+            || self.approvals.active()
+            || self.approval.is_some()
+            || !self.events.pending_ids().is_empty();
+        let minutes = self.started.elapsed().as_secs() / 60;
+        let enabled = self
+            .session
+            .settings_manager()
+            .get_terminal_title_settings()
+            .enabled;
+        screen.set_title(
+            self.locale
+                .agent_title(enabled, waiting, self.busy(), minutes)
+                .as_deref(),
+        );
         let painted = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         stale |= dialog != *last_dialog
             || (painted && dialog.is_some())
