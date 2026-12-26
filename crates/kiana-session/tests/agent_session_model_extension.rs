@@ -53,6 +53,7 @@ fn usage(input: f64, output: f64, total: f64) -> Usage {
             total,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 

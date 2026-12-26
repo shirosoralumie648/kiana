@@ -451,7 +451,7 @@ fn handle_content_block_stop(
                 partial: Box::new(output.clone()),
             });
         }
-        None => {}
+        _ => {}
     }
 }
 

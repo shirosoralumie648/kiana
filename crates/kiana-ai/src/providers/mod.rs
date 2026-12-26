@@ -39,6 +39,7 @@ pub mod cloudflare_auth;
 pub mod cloudflare_stream;
 pub mod compat_schema;
 pub mod faux;
+mod faux_text;
 pub mod images;
 pub mod mock;
 pub mod model_schema;

@@ -20,6 +20,7 @@ fn seeded_usage() -> Usage {
         reasoning: None,
         total_tokens: 100,
         cost: UsageCost::default(),
+        web_search_requests: 0,
     }
 }
 

@@ -111,6 +111,8 @@ use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
 
 mod routing;
+mod stream_failure;
+mod web_search;
 use crate::utils::transcript::{
     TranscriptToolSupport, resolve_transcript, resolve_transcript_tools,
 };
@@ -1740,6 +1742,13 @@ pub fn convert_responses_messages(
                                 }
                             }
                         }
+                        AssistantContentBlock::WebSearchCall(call) => {
+                            web_search::push_replay_item(&mut output, call);
+                        }
+                        // Anthropic 服务端搜索块与引用不属于 Responses 输入项。
+                        AssistantContentBlock::ServerToolUse(_)
+                        | AssistantContentBlock::WebSearchToolResult(_)
+                        | AssistantContentBlock::Citation(_) => {}
                     }
                 }
                 if output.is_empty() {
@@ -1834,6 +1843,7 @@ enum SlotKind {
     Thinking,
     Text,
     ToolCall,
+    WebSearch,
 }
 
 /// 一个 `output_index` 对应的流式状态：内容块下标 + 工具调用的解析器状态。
@@ -2039,6 +2049,9 @@ fn create_slot(
             });
             Ok(Some(content_index))
         }
+        // 服务端联网搜索条目：只记录到内容块里（不推本地工具 start 事件），
+        // 后续 `response.web_search_call.*` 与 `output_item.done` 更新状态和 action。
+        Some("web_search_call") => Ok(web_search::create_slot(item, key, output, slots)),
         _ => Ok(None),
     }
 }
@@ -2182,6 +2195,7 @@ fn finalize_response(
         .cloned()
         .unwrap_or_default();
     backfill_reasoning_signatures(&response_output, output, reasoning_blocks_by_id);
+    web_search::apply_web_search_response_output(&response_output, output);
     if let Some(id) = field(response, "id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
@@ -2212,6 +2226,7 @@ fn finalize_response(
             )),
             total_tokens: usage_count(field(usage, "total_tokens")),
             cost: UsageCost::default(),
+            web_search_requests: web_search::responses_web_search_requests(usage),
         };
     }
     calculate_cost(model, &mut output.usage);
@@ -2347,6 +2362,14 @@ pub async fn process_responses_stream(
                     output_index(&event),
                     &item,
                 )?;
+            }
+            // 服务端搜索状态事件：更新对应 web_search_call 块；缺少槽位时按 item_id 补建。
+            t if t.starts_with("response.web_search_call.") => {
+                web_search::handle_status_event(t, &event, output, &mut output_slots);
+            }
+            // 引用增量与内容项完成：把 url_citation / web_search_result_location 记成 Citation 块。
+            "response.output_text.annotation.added" | "response.content_part.done" => {
+                web_search::handle_annotation_event(event_type, &event, output);
             }
             // delta 类事件要求槽位已存在且类型匹配；不匹配时 continue（静默忽略）。
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -2678,6 +2701,7 @@ pub async fn process_responses_stream(
                             Some(AssistantContentBlock::Text(block)) => block.text.clone(),
                             _ => String::new(),
                         };
+                        web_search::collect_message_annotations(&item, output);
                         let _ = stream.push(AssistantMessageEvent::TextEnd {
                             content_index,
                             content,
@@ -2794,6 +2818,10 @@ pub async fn process_responses_stream(
                         });
                         output_slots.remove(&key);
                     }
+                    "web_search_call" if slot_kind == SlotKind::WebSearch => {
+                        web_search::finish_item(&item, output, content_index);
+                        output_slots.remove(&key);
+                    }
                     _ => {}
                 }
             }
@@ -2819,27 +2847,10 @@ pub async fn process_responses_stream(
                 output.raw_stop_reason = field(&response, "status")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let error = field(&response, "error");
-                let details = field(&response, "incomplete_details");
-                let message = if let Some(error) = error.filter(|value| truthy(Some(value))) {
-                    let code = match field(error, "code").filter(|value| truthy(Some(value))) {
-                        Some(value) => js_string(Some(value)),
-                        None => "unknown".to_string(),
-                    };
-                    let detail = match field(error, "message").filter(|value| truthy(Some(value))) {
-                        Some(value) => js_string(Some(value)),
-                        None => "no message".to_string(),
-                    };
-                    format!("{code}: {detail}")
-                } else if let Some(reason) = details
-                    .and_then(|details| field(details, "reason"))
-                    .filter(|value| truthy(Some(value)))
-                {
-                    format!("incomplete: {}", js_string(Some(reason)))
-                } else {
-                    "Unknown error (no error details in response)".to_string()
-                };
-                return Err(AiError::new(AiErrorKind::Other, message));
+                return Err(AiError::new(
+                    AiErrorKind::Other,
+                    stream_failure::failed_response_message(&response),
+                ));
             }
             _ => {}
         }

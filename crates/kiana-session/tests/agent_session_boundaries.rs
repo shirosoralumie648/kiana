@@ -953,6 +953,7 @@ fn boundary_usage(input: u64, output: u64) -> kiana_ai::types::Usage {
         reasoning: None,
         total_tokens: input + output,
         cost: kiana_ai::types::UsageCost::default(),
+        web_search_requests: 0,
     }
 }
 

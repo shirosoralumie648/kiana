@@ -363,6 +363,7 @@ fn convert_assistant_content(assistant: &AssistantMessage, model: &Model) -> Vec
                     )]));
                 }
             }
+            _ => {}
         }
     }
     content_blocks

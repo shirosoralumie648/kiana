@@ -23,6 +23,7 @@ mod anthropic_temperature_compat;
 mod anthropic_thinking_binding_e2e;
 mod anthropic_thinking_disable;
 mod anthropic_tool_name_normalization;
+mod anthropic_web_search;
 mod api_anthropic_codex_payloads;
 mod baseten_models;
 mod bedrock_cache_write_1h_cost;

@@ -130,6 +130,8 @@ fn collect_turn_evidence(entries: &[SessionEntry]) -> TurnEvidence<'_> {
                             }
                         }
                         AssistantContentBlock::Thinking(_) => {}
+                        // 服务端搜索过程与引用不算最终回答文本。
+                        _ => {}
                     }
                 }
                 // A later abort, tool call or empty response supersedes earlier prose.

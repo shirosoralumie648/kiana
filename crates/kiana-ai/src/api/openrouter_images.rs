@@ -490,6 +490,7 @@ fn parse_usage(raw_usage: &Value, model: &Model) -> Usage {
             total: cost_input + cost_output + cost_cache_read + cost_cache_write,
             total_from_provider: Some(false),
         },
+        web_search_requests: 0,
     }
 }
 

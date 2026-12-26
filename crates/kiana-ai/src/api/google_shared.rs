@@ -517,7 +517,6 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
     let collapsed = collapse_system_messages(context);
     let conversation = without_initial_system_message(&collapsed.0.messages);
     let mut contents: Vec<Value> = Vec::new();
-
     // Gemini 3+ 的 tool call id 只允许 `[A-Za-z0-9_-]`、最长 64 字符；这里的清洗规则
     // 必须与结果消息一侧一致，transform_messages_with 会把映射同时套到两边。
     let normalize_ref: &NormalizeToolCallIdFn =
@@ -668,6 +667,7 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
                             }
                             parts.push(Value::Object(part));
                         }
+                        _ => {}
                     }
                 }
                 if parts.is_empty() {
@@ -4140,11 +4140,9 @@ pub fn handle_google_chunk(
             input: (prompt - cached) as u64,
             output: (candidates + thoughts) as u64,
             cache_read: cached as u64,
-            cache_write: 0,
-            cache_write1h: None,
             reasoning: Some(thoughts as u64),
             total_tokens: json_number(usage.get("totalTokenCount")) as u64,
-            cost: crate::types::UsageCost::default(),
+            ..crate::types::Usage::default()
         };
         crate::models::calculate_cost(model, &mut output.usage);
     }

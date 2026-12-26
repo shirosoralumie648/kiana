@@ -74,6 +74,7 @@ fn assistant_texts_and_thinking(message: &AssistantMessage) -> Vec<(String, Stri
                 ("thinking".to_string(), thinking.thinking.clone())
             }
             AssistantContentBlock::ToolCall(call) => ("toolCall".to_string(), call.id.clone()),
+            _ => ("other".to_string(), String::new()),
         })
         .collect()
 }

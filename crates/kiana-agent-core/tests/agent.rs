@@ -68,6 +68,7 @@ fn create_usage() -> Usage {
             total: 0.0,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 

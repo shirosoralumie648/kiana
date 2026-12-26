@@ -158,6 +158,7 @@ fn lenient_usage(value: &Value) -> Usage {
                 .and_then(|c| c.get("totalFromProvider"))
                 .and_then(Value::as_bool),
         },
+        web_search_requests: 0,
     }
 }
 

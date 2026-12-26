@@ -65,6 +65,7 @@ mod openai_responses_reasoning_replay_e2e;
 mod openai_responses_terminal_event;
 mod openai_responses_tool_result_images;
 mod openai_responses_usage_limit;
+mod openai_responses_web_search;
 mod openai_sdk_transport_semantics;
 mod openrouter_cache_control_models;
 mod openrouter_cache_write_repro;

@@ -41,6 +41,7 @@ fn create_length_stop_message(options: LengthOptions) -> AssistantMessage {
             reasoning: None,
             total_tokens: options.input + options.cache_read + cache_write + options.output,
             cost: UsageCost::default(),
+            web_search_requests: 0,
         },
         stop_reason: StopReason::Length,
         timestamp: 0,

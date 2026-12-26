@@ -918,6 +918,7 @@ fn lenient_usage(value: Option<&JsonValue>) -> Usage {
                 .and_then(|cost| cost.get("totalFromProvider"))
                 .and_then(JsonValue::as_bool),
         },
+        web_search_requests: usage_token(object, "webSearchRequests").min(u32::MAX as u64) as u32,
     }
 }
 

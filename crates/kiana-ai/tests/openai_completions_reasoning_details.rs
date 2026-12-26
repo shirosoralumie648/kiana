@@ -397,6 +397,7 @@ async fn places_thinking_before_text_when_one_delta_carries_reasoning_details_an
             AssistantContentBlock::Text(_) => "text",
             AssistantContentBlock::Thinking(_) => "thinking",
             AssistantContentBlock::ToolCall(_) => "toolCall",
+            _ => "other",
         })
         .collect();
     assert_eq!(kinds, ["thinking", "text"]);

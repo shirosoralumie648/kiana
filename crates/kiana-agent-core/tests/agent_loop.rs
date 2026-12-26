@@ -61,6 +61,7 @@ fn create_usage() -> Usage {
             total: 0.0,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 
@@ -603,6 +604,7 @@ async fn should_handle_tool_calls_and_results() {
             total: 1.0,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     };
     let patched_tool_usage = Usage {
         input: 5,
@@ -620,6 +622,7 @@ async fn should_handle_tool_calls_and_results() {
             total: 2.6,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     };
     let observed_usage: Arc<Mutex<Option<Usage>>> = Arc::new(Mutex::new(None));
 

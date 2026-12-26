@@ -71,6 +71,8 @@ pub fn classify_empty_reply(message: &AssistantMessage) -> Option<EmptyReplyKind
             AssistantContentBlock::ToolCall(_) => return None,
             AssistantContentBlock::Thinking(_) => has_thinking = true,
             AssistantContentBlock::Text(content) => text.push_str(&content.text),
+            // 服务端搜索与引用块不构成正文；没有正文时仍按空回复判定。
+            _ => {}
         }
     }
     classify_text(&text, has_thinking)

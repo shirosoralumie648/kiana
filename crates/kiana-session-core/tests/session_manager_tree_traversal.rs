@@ -40,6 +40,7 @@ fn test_usage() -> Usage {
             total: 1.0,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 

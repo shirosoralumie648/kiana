@@ -78,6 +78,7 @@ fn fold<'a>(
                             activity.record_tool(&call.name);
                         }
                         AssistantContentBlock::Thinking(_) => {}
+                        _ => {}
                     }
                 }
                 if !text.trim().is_empty() {

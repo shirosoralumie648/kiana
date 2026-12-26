@@ -170,6 +170,9 @@ fn usage_from_json_lenient(value: &JsonValue) -> Option<Usage> {
                 .and_then(|cost| cost.get("totalFromProvider"))
                 .and_then(JsonValue::as_bool),
         },
+        web_search_requests: json_token_count(object.get("webSearchRequests"))
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32,
     })
 }
 
@@ -440,5 +443,20 @@ mod tests {
         assert_eq!(calibrated_tokens(300, 1300, 1000), 300);
         assert_eq!(calibrated_tokens(300, 1000, 2000), 600);
         assert_eq!(calibrated_tokens(300, 1000, u64::MAX), 1200);
+    }
+
+    #[test]
+    fn lenient_usage_reads_web_search_requests() {
+        let value = kiana_json::js_parse::parse(
+            r#"{"totalTokens":120,"input":100,"output":20,"webSearchRequests":4}"#,
+        )
+        .expect("valid usage json");
+        let usage = super::usage_from_json_lenient(&value).expect("valid usage");
+        assert_eq!(usage.web_search_requests, 4);
+
+        let legacy = kiana_json::js_parse::parse(r#"{"totalTokens":120,"input":100,"output":20}"#)
+            .expect("valid legacy usage json");
+        let usage = super::usage_from_json_lenient(&legacy).expect("valid legacy usage");
+        assert_eq!(usage.web_search_requests, 0);
     }
 }

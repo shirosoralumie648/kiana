@@ -1614,7 +1614,6 @@ pub fn select_messages(messages: &[AgentMessage], token_budget: f64) -> Vec<Agen
 fn ceil_div4(chars: f64) -> f64 {
     (chars / 4.0).ceil()
 }
-
 fn utf16_len(text: &str) -> f64 {
     text.encode_utf16().count() as f64
 }
@@ -1838,6 +1837,7 @@ fn estimate_tokens_local(message: &AgentMessage) -> f64 {
                                     .collect(),
                             ));
                         }
+                        _ => chars += crate::estimate_text::assistant_block_chars(block),
                     }
                 }
                 ceil_div4(chars)

@@ -40,6 +40,7 @@ fn seed_compactable_session(harness: &Harness) {
         reasoning: None,
         total_tokens: 100,
         cost: UsageCost::default(),
+        web_search_requests: 0,
     };
     harness.append_session_message(AgentMessage::Standard(Message::Assistant(assistant)));
 }
