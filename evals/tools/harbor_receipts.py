@@ -22,6 +22,13 @@ def terminal_status(exception_type, termination):
         return 'product_error'
     if exception_type:
         return 'unclassified_error'
+    # Kiana 评测档记录的中文终止原因（做完/时间/花费/循环/报错）。
+    if termination == '做完':
+        return 'completed'
+    if termination in ('时间', '花费'):
+        return 'budget_exhausted'
+    if termination in ('循环', '报错'):
+        return 'product_error'
     if termination in ('turnCapped', 'tokenCapped', 'costCapped', 'timeCapped', 'budget_exhausted', 'error_budget'):
         return 'budget_exhausted'
     if isinstance(termination, str) and (
@@ -72,8 +79,14 @@ def receipt_for(trial: dict, job_dir: Path, dataset: Path) -> dict | None:
         row['finished_at'] = result.get('finished_at')
         exc_type = (result.get('exception_info') or {}).get('exception_type')
         row['exception_type'] = exc_type
-        termination = (agent_result.get('metadata') or {}).get('termination_reason')
+        metadata = agent_result.get('metadata') or {}
+        termination = metadata.get('termination_reason')
         row['termination_reason'] = termination
+        row['eval_tier'] = metadata.get('eval_tier') or trial.get('eval_tier')
+        if metadata.get('raw_termination_reason') is not None:
+            row['raw_termination_reason'] = metadata.get('raw_termination_reason')
+        if metadata.get('stop_reason') is not None:
+            row['stop_reason'] = metadata.get('stop_reason')
         rewards = (result.get('verifier_result') or {}).get('rewards') or {}
         score = rewards.get('reward')
         if score is not None:
