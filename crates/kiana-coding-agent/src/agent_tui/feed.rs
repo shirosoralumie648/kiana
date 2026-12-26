@@ -3,6 +3,7 @@
 mod archive;
 pub(crate) mod desk;
 mod groups;
+mod hooks;
 mod preview;
 use kiana_config::settings::schema::ToolDisplay;
 mod compaction;
@@ -40,6 +41,11 @@ enum Entry {
     Group(groups::Group),
     Thinking(thinking::Block),
     Notice(bool, String),
+    HookNotice {
+        key: String,
+        body: String,
+        count: usize,
+    },
 }
 
 fn text(value: &Value) -> &str {
@@ -510,5 +516,43 @@ mod tests {
         assert!(feed.extension_lines().next().unwrap().ends_with("测试"));
         assert!(feed.extension_update(&widget(None)));
         assert_eq!(feed.extension_lines().count(), 0);
+    }
+
+    #[test]
+    fn repeated_hook_failures_merge_into_one_line_while_normal_hooks_add_nothing() {
+        let mut feed = Feed::default();
+        for i in 0..20 {
+            let _ = feed.hook_notification(&json!({
+                "type": "hook_notification",
+                "hookEvent": "PreToolUse",
+                "level": "warning",
+                "message": format!("project command hook `sh missing.sh` exited with status 127: attempt {i}")
+            }));
+        }
+        let screen = feed
+            .viewport(Theme::Plain, 120, 40, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("PreToolUse"), "{screen}");
+        assert!(screen.contains("status 127"), "{screen}");
+        assert!(screen.contains("20 次"), "{screen}");
+        let lines: Vec<_> = screen
+            .lines()
+            .filter(|l| l.contains("钩子 PreToolUse"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+
+        // info 通知或正常钩子事件不在 Feed 里多出任何提示行。
+        assert!(
+            feed.hook_notification(
+                &json!({"type":"hook_notification","level":"info","message":"ok"})
+            )
+            .is_none()
+        );
+        assert!(
+            feed.hook_notification(&json!({"type":"hook_started","hookEvent":"PreToolUse"}))
+                .is_none()
+        );
+        assert_eq!(feed.rows.len(), 1);
     }
 }

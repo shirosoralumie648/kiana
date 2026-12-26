@@ -2174,3 +2174,91 @@ fn text_mode_kiana_quota_and_fallback_keep_goldens() {
         }
     });
 }
+
+#[test]
+fn hook_failure_warnings_reach_stderr_in_text_and_json_result_but_not_json_stdout() {
+    run(async {
+        for mode in [PrintOutputMode::Text, PrintOutputMode::JsonResult] {
+            let session = MockSession::new(
+                None,
+                vec![assistant_message(Some("done"), StopReason::Stop, None)],
+            );
+            for _ in 0..20 {
+                session.queue_event(AgentSessionEvent::HookNotification {
+                    message: "project command hook `./missing.sh` exited with status 127"
+                        .to_string(),
+                    level: "warning".to_string(),
+                    hook_event: "PreToolUse".to_string(),
+                });
+            }
+            session.queue_event(AgentSessionEvent::HookNotification {
+                message: "just an info notice".to_string(),
+                level: "info".to_string(),
+                hook_event: "PreToolUse".to_string(),
+            });
+            session.queue_event(AgentSessionEvent::AgentSettled { aborted: false });
+            let host = MockHost::new(session.clone());
+            let io = Arc::new(CaptureStdout::default());
+            let errors = Arc::new(CaptureErrors::default());
+            let mut options = text_options(Some("go"));
+            options.mode = mode;
+
+            let exit_code = run_print_mode_with_host_and_error_sink(
+                Arc::new(host),
+                options,
+                io.clone(),
+                errors.clone(),
+            )
+            .await;
+            assert_eq!(exit_code, 0);
+            let stderr_lines = errors.lines();
+            let hook_lines: Vec<_> = stderr_lines
+                .iter()
+                .filter(|line| line.contains("PreToolUse"))
+                .collect();
+            assert_eq!(hook_lines.len(), 1, "{stderr_lines:?}");
+            assert!(hook_lines[0].contains("missing.sh"));
+            assert!(hook_lines[0].contains("status 127"));
+            assert_eq!(stderr_lines.len(), 2, "{stderr_lines:?}");
+            assert!(
+                stderr_lines
+                    .iter()
+                    .all(|l| !l.contains("just an info notice"))
+            );
+            if mode == PrintOutputMode::JsonResult {
+                let stdout = io.writes().join("");
+                assert!(!stdout.contains("hook_notification"), "{stdout}");
+            }
+        }
+
+        // stream-json 模式：JSON 行里本来就带 hook_notification。
+        let session = MockSession::new(
+            Some(session_header()),
+            vec![assistant_message(Some("done"), StopReason::Stop, None)],
+        );
+        session.queue_event(AgentSessionEvent::HookNotification {
+            message: "project command hook `sh missing.sh` timed out after 2s".to_string(),
+            level: "warning".to_string(),
+            hook_event: "PreToolUse".to_string(),
+        });
+        let host = MockHost::new(session.clone());
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            json_options(vec!["hi"]),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        assert_eq!(exit_code, 0);
+        assert!(
+            io.writes()
+                .iter()
+                .any(|line| line.contains("hook_notification")
+                    && line.contains("timed out after 2s")),
+            "{:?}",
+            io.writes()
+        );
+    });
+}

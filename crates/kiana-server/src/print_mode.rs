@@ -1809,17 +1809,21 @@ async fn rebind_session(
                 }
             })
         }
-        // Only plain-text users need progress on stderr. Keep both JSON
-        // formats and the final message on stdout byte-for-byte compatible.
-        PrintOutputMode::Text => {
+        // Plain-text and JSON-result print modes forward hook failure warnings to stderr.
+        PrintOutputMode::Text | PrintOutputMode::JsonResult => {
             let errors = errors.clone();
+            let forward_retry = matches!(mode, PrintOutputMode::Text);
+            let hook_gate = crate::print_hook_warnings::HookStderrGate::default();
+            let hook_gate = std::sync::Arc::new(hook_gate);
             Arc::new(move |event: &AgentSessionEvent| {
-                if let AgentSessionEvent::AutoRetryStart {
-                    attempt,
-                    delay_ms,
-                    error_message,
-                    ..
-                } = event
+                hook_gate.handle(event, &*errors);
+                if forward_retry
+                    && let AgentSessionEvent::AutoRetryStart {
+                        attempt,
+                        delay_ms,
+                        error_message,
+                        ..
+                    } = event
                 {
                     errors.write_line(&kiana_core::provider_diagnostic::retry(
                         error_message,
@@ -1829,7 +1833,6 @@ async fn rebind_session(
                 }
             })
         }
-        PrintOutputMode::JsonResult => return,
     };
     // TS 的 `session` 是共享变量：`bindExtensions` 期间扩展命令可能再次 rebind，
     // 因此订阅必须读取最新会话（而不是本次 rebind 开始时的那一个）。

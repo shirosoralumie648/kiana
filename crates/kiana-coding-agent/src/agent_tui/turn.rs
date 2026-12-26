@@ -89,6 +89,7 @@ impl Ui {
         if self.feed.extension_update(&packet) {
             return Ok(());
         }
+        let _ = self.feed.hook_notification(&packet);
         if packet["type"] == "response" {
             if self.compact_reply(&packet) {
                 return Ok(());

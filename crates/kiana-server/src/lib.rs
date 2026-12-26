@@ -69,6 +69,7 @@ mod logging;
 pub mod mcp_permission;
 pub mod mesh_client;
 pub mod personal_pm;
+mod print_hook_warnings;
 pub mod print_mode;
 pub mod protocol_migration;
 pub mod rpc_client;

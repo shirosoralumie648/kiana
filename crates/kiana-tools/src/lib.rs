@@ -152,6 +152,7 @@ pub mod output_accumulator;
 mod output_clean;
 pub mod path_utils;
 pub mod pdf;
+mod placeholder_guard;
 pub mod powershell;
 pub mod read;
 pub mod remote;

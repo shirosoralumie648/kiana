@@ -72,6 +72,7 @@ impl Feed {
     pub(super) fn block_text(&self, id: usize) -> Option<String> {
         match self.rows.get(id)? {
             Entry::User(s) | Entry::Message(_, s) | Entry::Notice(_, s) => Some(s.to_owned()),
+            Entry::HookNotice { body, .. } => Some(body.to_owned()),
             Entry::Tool(item) => Some(format!("{}\n{}", tool_title(item), tool_output(item))),
             Entry::Group(group) => Some(group.title()),
             Entry::Thinking(block) if block.visible() => Some(block.body.clone()),
