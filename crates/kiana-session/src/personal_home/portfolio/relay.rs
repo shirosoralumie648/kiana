@@ -82,6 +82,7 @@ pub fn enqueue_relay(
             view: None,
             team: None,
             device: Some(scope),
+            origin: Vec::new(),
         },
     )
 }

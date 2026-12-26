@@ -11,6 +11,7 @@ pub(super) struct Request<'a> {
     pub(super) after: Vec<String>,
     pub(super) view: Option<&'a DeskView>,
     pub(super) team: Option<AssignedTicket<'a>>,
+    pub(super) origin: Vec<Quote>,
 }
 
 pub(super) fn queue_request(root: &Path, request: Request<'_>) -> Result<String> {
@@ -28,9 +29,13 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         view,
         team,
         device,
+        mut origin,
     } = request;
     let objective = objective.trim();
     validate_brief(objective, &checks)?;
+    if !origin.is_empty() && !origin.iter().all(Quote::valid) {
+        return Err("Invalid origin quote.".into());
+    }
     after.sort_unstable();
     let target = dispatch_target(state, alias, &after, view)?;
     if let Some(job) = &team {
@@ -61,25 +66,17 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
             return Err("This request has already been received. See work portfolio.".into());
         }
     }
-    if let Some(ticket) = state.tickets.iter().find(|ticket| {
-        ticket.binding == target
-            && ticket.state.active()
-            && ticket.objective == objective
-            && ticket.acceptance_criteria == checks
-            && ticket.delivery == delivery
-    }) {
-        if ticket.outdated {
-            return Err(
-                "An earlier handoff needs a charter review. Cancel it before reissuing.".into(),
-            );
-        }
-        if ticket.after != after {
-            return Err("An equivalent handoff already exists with different prerequisites. Review the original.".into());
-        }
-        if incoming.is_some() || ticket.assignment.is_some() {
-            return Err("An equivalent task is already queued or running.".into());
-        }
-        return Ok(ticket.id.clone());
+    if let Some(id) = merge_active_ticket(
+        state,
+        &target,
+        objective,
+        &checks,
+        delivery.as_ref(),
+        &after,
+        incoming,
+        &mut origin,
+    )? {
+        return Ok(id);
     }
     if state.tickets.len() == MAX_TICKETS {
         let index = state
@@ -100,6 +97,9 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
     let id = incoming
         .map(str::to_owned)
         .unwrap_or_else(create_session_id);
+    if !origin.is_empty() {
+        state.version = state.version.max(origin::VERSION);
+    }
     let now = timestamp();
     state.tickets.push(Ticket {
         id: id.clone(),
@@ -109,6 +109,7 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         updated_at_ms: now,
         objective: objective.into(),
         acceptance_criteria: checks,
+        origin,
         delivery,
         after,
         charter: state.charters.get(alias).map(|c| c.stamp.clone()),
@@ -121,4 +122,54 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         assignment: team.map(|job| job.assignment),
     });
     Ok(id)
+}
+
+fn merge_active_ticket(
+    state: &mut Portfolio,
+    target: &str,
+    objective: &str,
+    checks: &[String],
+    delivery: Option<&plan::Delivery>,
+    after: &[String],
+    incoming: Option<&str>,
+    origin: &mut Vec<Quote>,
+) -> Result<Option<String>> {
+    let Some(index) = state.tickets.iter().position(|ticket| {
+        ticket.binding == target
+            && ticket.state.active()
+            && ticket.objective == objective
+            && ticket.acceptance_criteria.as_slice() == checks
+            && ticket.delivery.as_ref() == delivery
+    }) else {
+        return Ok(None);
+    };
+    let (id, changed) = {
+        let ticket = &mut state.tickets[index];
+        if ticket.outdated {
+            return Err(
+                "An earlier handoff needs a charter review. Cancel it before reissuing.".into(),
+            );
+        }
+        if ticket.after.as_slice() != after {
+            return Err("An equivalent handoff already exists with different prerequisites. Review the original.".into());
+        }
+        if incoming.is_some() || ticket.assignment.is_some() {
+            return Err("An equivalent task is already queued or running.".into());
+        }
+        let mut changed = false;
+        for quote in origin.drain(..) {
+            if !ticket.origin.contains(&quote) {
+                ticket.origin.push(quote);
+                changed = true;
+            }
+        }
+        if changed {
+            ticket.updated_at_ms = timestamp();
+        }
+        (ticket.id.clone(), changed)
+    };
+    if changed {
+        state.version = state.version.max(origin::VERSION);
+    }
+    Ok(Some(id))
 }

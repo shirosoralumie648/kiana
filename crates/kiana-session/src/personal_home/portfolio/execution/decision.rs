@@ -285,6 +285,7 @@ pub async fn answer_decision_with_sources(
         claimed.objective,
         kiana_json::stringify_native(&response)
     );
+    let prompt = super::super::origin::append_prompt(prompt, &claimed.origin);
     execute_claimed(
         session,
         &root,

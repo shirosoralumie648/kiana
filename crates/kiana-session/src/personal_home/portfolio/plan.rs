@@ -39,6 +39,7 @@ pub(crate) struct Proposal {
     pub request: WorkProposal,
     pub delivery: Delivery,
     pub parallel: Vec<Peer>,
+    pub(crate) origin: Vec<Quote>,
 }
 
 impl std::ops::Deref for Proposal {
@@ -160,6 +161,7 @@ impl Proposal {
             request,
             delivery,
             parallel,
+            origin: Vec::new(),
         })
     }
 
@@ -179,6 +181,7 @@ impl Proposal {
                 team: None,
                 device: None,
                 delivery: Some(self.delivery.clone()),
+                origin: self.origin.clone(),
             },
         )
     }

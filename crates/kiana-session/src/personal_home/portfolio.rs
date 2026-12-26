@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod approvals;
 mod cards;
+mod origin;
+pub(crate) use origin::{Quote, capture, message_time, task_text};
 pub(crate) mod plan;
 pub(crate) use cards::check_proposal;
 pub use cards::{ConfirmedDispatch, DispatchCard};
@@ -65,7 +67,7 @@ pub use ticket_watch::{
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
-const VERSION: u32 = 5;
+const VERSION: u32 = origin::VERSION;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +98,9 @@ struct Ticket {
     updated_at_ms: u64,
     objective: String,
     acceptance_criteria: Vec<String>,
+    // Verbatim user quotes, redacted and never paraphrased.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    origin: Vec<Quote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<plan::Delivery>,
     // References are local, append-only, and always point to older tickets.
@@ -275,7 +280,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     };
     let mut state: Portfolio = serde_json::from_slice(&data).map_err(error)?;
     // Upgrade only in memory during reads. The next successful locked
-    // mutation atomically writes v5, v6 (teams), or v7 (desk activity), leaving legacy receipts without progress.
+    // mutation atomically writes the current version (v8 adds origin quotes), leaving legacy receipts without progress.
     if state.version == 1
         && state
             .tickets
@@ -308,7 +313,8 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     }
     let mut ids = std::collections::HashSet::new();
     if state.profile != owner
-        || !matches!(state.version, VERSION | teams::VERSION | activity::VERSION)
+        || state.version < 5
+        || state.version > VERSION
         || !activity::valid(&state)
         || !ticket_watch::valid(&state)
         || state
@@ -349,6 +355,8 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                         .is_some_and(|r| r.run_id.is_some() && r.lifecycle == "accepted"))
                 || uuid::Uuid::parse_str(&t.id).is_err()
                 || validate_brief(&t.objective, &t.acceptance_criteria).is_err()
+                || (!t.origin.is_empty() && state.version < origin::VERSION)
+                || !t.origin.iter().all(Quote::valid)
                 || t.delivery.as_ref().is_some_and(|d| !d.valid())
         })
     {
@@ -517,6 +525,7 @@ pub(crate) fn queue(
             team: None,
             delivery: None,
             device: None,
+            origin: Vec::new(),
         },
     )
 }

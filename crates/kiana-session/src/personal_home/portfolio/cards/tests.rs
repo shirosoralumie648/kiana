@@ -1,4 +1,6 @@
 //! The desktop and browser share these trust and receipt boundaries.
+use super::super::origin;
+use super::super::queue::{Request, queue_request};
 use super::*;
 use serde_json::json;
 
@@ -106,13 +108,45 @@ fn failure_acknowledgement_and_retry_never_rewrite_the_original_verdict() {
     acknowledge(root, &id, "failed").unwrap();
     assert_eq!(view()["reports"][0]["read"], true);
     let card = DispatchCard::existing(root, &id, Some("Try again")).unwrap();
+    let card_json = serde_json::to_value(&card).unwrap();
+    assert_eq!(card_json["ticket"], id);
+    assert!(card_json["parent"].is_null());
+    assert_eq!(card_json["objective"], original.objective);
+    assert_eq!(card_json["origin"][0]["source"], "follow-up");
+    assert_eq!(card_json["origin"][0]["text"], "Try again");
+    assert!(card_json["origin"][0]["atMs"].as_u64().unwrap() > 0);
+    assert!(card_json["origin"][0].get("excerpt").is_none());
+    assert!(
+        card_json["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["requirement"] == "Try again")
+    );
     assert_eq!(projection::snapshot(root).unwrap().tickets.len(), 1);
     let retry = card.confirm(root, None, false).unwrap();
-    assert_ne!(retry.id, id);
+    assert_eq!(retry.id, id);
+    assert!(retry.review_key.is_some());
+    assert!(retry.parallel_ids.is_empty());
     let state = projection::snapshot(root).unwrap();
-    assert_eq!(state.tickets[0], original);
-    assert_eq!(state.tickets[1].state, State::Queued);
-    assert_eq!(state.activity[&retry.id].parent.as_ref(), Some(&id));
+    assert_eq!(state.tickets.len(), 1);
+    let ticket = &state.tickets[0];
+    assert_eq!(ticket.state, State::Queued);
+    assert_eq!(ticket.objective, original.objective);
+    assert_eq!(ticket.acceptance_criteria, original.acceptance_criteria);
+    assert_eq!(ticket.origin.len(), 1);
+    assert_eq!(ticket.origin[0].source, "follow-up");
+    assert_eq!(ticket.origin[0].text, "Try again");
+    assert!(ticket.receipt.is_none());
+    assert!(ticket.site_check.is_none());
+    assert!(ticket.reserved_run_id.is_none());
+    assert!(state.activity[&id].parent.is_none());
+    let activity = view();
+    assert_eq!(
+        activity["reports"],
+        json!([{"state":"failed","read":true,"atMs":original.updated_at_ms}])
+    );
+    assert!(activity.get("confirmRequested").is_none());
 }
 
 #[test]
@@ -136,4 +170,259 @@ fn change_summary_counts_only_builtin_successes_without_private_arguments() {
     );
     assert!(summary.valid(4));
     assert!(!summary.valid(2));
+}
+
+#[test]
+fn queued_follow_up_appends_only_the_new_quote_and_rejects_a_stale_card() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let id = enqueue(
+        root,
+        "photos",
+        "Check",
+        vec!["file:index.txt exists".into()],
+    )
+    .unwrap();
+    let original = projection::snapshot(root).unwrap().tickets[0].clone();
+    let card = DispatchCard::existing(root, &id, Some("同时检查 README")).unwrap();
+    let stale = DispatchCard::existing(root, &id, Some("顺便跑测试")).unwrap();
+    let confirmed = card.confirm(root, None, false).unwrap();
+    assert_eq!(confirmed.id, id);
+    assert!(confirmed.review_key.is_some());
+    assert!(confirmed.parallel_ids.is_empty());
+    let state = projection::snapshot(root).unwrap();
+    assert_eq!(state.tickets.len(), 1);
+    let ticket = &state.tickets[0];
+    assert_eq!(ticket.state, State::Queued);
+    assert_eq!(ticket.objective, original.objective);
+    assert_eq!(ticket.acceptance_criteria, original.acceptance_criteria);
+    assert_eq!(ticket.created_at_ms, original.created_at_ms);
+    assert_eq!(ticket.origin.len(), 1);
+    assert_eq!(ticket.origin[0].source, "follow-up");
+    assert_eq!(ticket.origin[0].text, "同时检查 README");
+    assert!(ticket.origin[0].at_ms > 0);
+    assert!(stale.confirm(root, None, false).is_err());
+    assert_eq!(
+        projection::snapshot(root).unwrap().tickets[0].origin.len(),
+        1
+    );
+}
+
+#[test]
+fn running_follow_up_appends_only_and_does_not_launch() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let id = enqueue(
+        root,
+        "photos",
+        "Check",
+        vec!["file:index.txt exists".into()],
+    )
+    .unwrap();
+    update(root, |state| {
+        let ticket = &mut state.tickets[0];
+        ticket.state = State::Running;
+        ticket.updated_at_ms += 1;
+        Ok(())
+    })
+    .unwrap();
+    let before = projection::snapshot(root).unwrap().tickets[0].clone();
+    let card = DispatchCard::existing(root, &id, Some("继续处理边界情况")).unwrap();
+    let confirmed = card.confirm(root, None, true).unwrap();
+    assert_eq!(confirmed.id, id);
+    assert!(confirmed.review_key.is_none());
+    assert!(confirmed.parallel_ids.is_empty());
+    let state = projection::snapshot(root).unwrap();
+    assert_eq!(state.tickets.len(), 1);
+    let ticket = &state.tickets[0];
+    assert_eq!(ticket.state, State::Running);
+    assert_eq!(ticket.objective, before.objective);
+    assert_eq!(ticket.origin.len(), 1);
+    assert_eq!(ticket.origin[0].source, "follow-up");
+    assert_eq!(ticket.origin[0].text, "继续处理边界情况");
+    assert!(ticket.updated_at_ms >= before.updated_at_ms);
+    let row = &inspect(root).unwrap()["tickets"][0];
+    assert!(row["activity"].get("confirmRequested").is_none());
+}
+
+#[test]
+fn cancelled_follow_up_is_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let id = enqueue(
+        root,
+        "photos",
+        "Check",
+        vec!["file:index.txt exists".into()],
+    )
+    .unwrap();
+    cancel(root, &id).unwrap();
+    let error = DispatchCard::existing(root, &id, Some("再试一次"))
+        .err()
+        .unwrap();
+    assert!(error.contains("取消"), "{error}");
+    assert!(
+        projection::snapshot(root).unwrap().tickets[0]
+            .origin
+            .is_empty()
+    );
+}
+
+#[test]
+fn queued_handoffs_store_origin_quotes_and_reject_invalid_ones() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let request = |origin: Vec<Quote>| Request {
+        delivery: None,
+        device: None,
+        alias: "photos",
+        objective: "Check",
+        checks: vec!["file:index.txt exists".into()],
+        incoming: None,
+        after: vec![],
+        view: None,
+        team: None,
+        origin,
+    };
+    let quote = Quote {
+        at_ms: 123,
+        source: "entry-1".into(),
+        text: "把标题改成蓝色".into(),
+        excerpt: None,
+    };
+    let id = queue_request(root, request(vec![quote.clone()])).unwrap();
+    let state = projection::snapshot(root).unwrap();
+    assert_eq!(state.version, 8);
+    assert_eq!(state.tickets[0].origin, vec![quote.clone()]);
+
+    let same = queue_request(root, request(vec![quote.clone()])).unwrap();
+    assert_eq!(same, id);
+    assert_eq!(projection::snapshot(root).unwrap().tickets.len(), 1);
+    let extra = Quote {
+        at_ms: 456,
+        source: "entry-2".into(),
+        text: "同时把宽度设为 10".into(),
+        excerpt: None,
+    };
+    let same = queue_request(root, request(vec![quote.clone(), extra.clone()])).unwrap();
+    assert_eq!(same, id);
+    let state = projection::snapshot(root).unwrap();
+    assert_eq!(state.tickets.len(), 1);
+    assert_eq!(state.tickets[0].origin, vec![quote, extra]);
+
+    let path = crate::personal_home::directory(root).join("portfolio.json");
+    let before = fs::read(&path).unwrap();
+    let invalid = Quote {
+        at_ms: 1,
+        source: "".into(),
+        text: "x".into(),
+        excerpt: None,
+    };
+    assert!(queue_request(root, request(vec![invalid])).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn origin_quotes_keep_time_source_redaction_and_verbatim_excerpts() {
+    let timestamp = "2026-12-26T08:30:00+08:00";
+    let at = origin::message_time(timestamp);
+    assert_eq!(
+        at,
+        u64::try_from(
+            chrono::DateTime::parse_from_rfc3339(timestamp)
+                .unwrap()
+                .timestamp_millis()
+        )
+        .unwrap()
+    );
+    assert_eq!(origin::message_time("not a timestamp"), 0);
+
+    let quote = origin::capture(
+        at,
+        "entry-1",
+        "  请修好登录，token=sk-xyz123，然后跑测试  ",
+        "修复登录",
+    )
+    .unwrap();
+    assert_eq!(quote.at_ms, at);
+    assert_eq!(quote.source, "entry-1");
+    assert_eq!(quote.excerpt, None);
+    assert!(quote.text.starts_with("请修好登录"));
+    assert!(quote.text.ends_with("然后跑测试"));
+    assert!(quote.text.contains("[redacted]"));
+    assert!(!quote.text.contains("sk-xyz123"));
+    assert_eq!(quote.text, quote.text.trim());
+
+    assert!(origin::capture(at, "entry-1", " \n\t ", "task").is_none());
+    assert!(origin::capture(at, "", "hello", "task").is_none());
+    assert!(origin::capture(at, "bad\nsource", "hello", "task").is_none());
+
+    let filler = "这是一段与任务无关的说明文字。".repeat(300);
+    let target = "manifest.json 的 ready 字段必须为 true。";
+    let long = format!("{filler}{target}{filler}");
+    let selected = origin::capture(
+        at,
+        "entry-2",
+        &long,
+        "生成 manifest.json，ready 必须为 true",
+    )
+    .unwrap();
+    let before = filler.chars().count();
+    let target_chars = target.chars().count();
+    let expected = format!(
+        "截取第 {}–{} 个字符（原文共 {} 个字符）",
+        before + 1,
+        before + target_chars,
+        before * 2 + target_chars
+    );
+    assert_eq!(selected.text, target);
+    assert_eq!(selected.excerpt.as_deref(), Some(expected.as_str()));
+    assert!(long.contains(&selected.text));
+    assert!(selected.text.len() <= 4096);
+
+    let plain = "甲".repeat(5000);
+    let fallback = origin::capture(at, "entry-3", &plain, "zzz").unwrap();
+    assert_eq!(fallback.text, "甲".repeat(1365));
+    assert_eq!(
+        fallback.excerpt.as_deref(),
+        Some("截取第 1–1365 个字符（原文共 5000 个字符）")
+    );
+}
+
+#[test]
+fn execution_prompt_appends_verbatim_quotes_with_conflict_rule() {
+    assert_eq!(origin::append_prompt("任务".into(), &[]), "任务");
+    let quote = Quote {
+        at_ms: 0,
+        source: "entry-1".into(),
+        text: "原文内容".into(),
+        excerpt: Some("截取第 1–4 个字符（原文共 8 个字符）".into()),
+    };
+    let prompt = origin::append_prompt("任务书".into(), &[quote]);
+    assert!(prompt.starts_with("任务书\n\n用户原话"));
+    assert!(prompt.contains("以原话为准"));
+    assert!(prompt.contains("在结果中指出"));
+    assert!(prompt.contains("时间：时间未知"));
+    assert!(prompt.contains("出处：entry-1"));
+    assert!(prompt.contains("截取第 1–4 个字符（原文共 8 个字符）"));
+    assert!(prompt.ends_with("\n原文内容"));
+    let timed = origin::append_prompt(
+        "任务书".into(),
+        &[Quote {
+            at_ms: 1,
+            source: "s".into(),
+            text: "x".into(),
+            excerpt: None,
+        }],
+    );
+    assert!(timed.contains("时间："));
+    assert!(!timed.contains("时间未知"));
 }
