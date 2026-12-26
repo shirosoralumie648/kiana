@@ -41,6 +41,7 @@ fn ticket(run: &str) -> Ticket {
         updated_at_ms: 100,
         objective: "Use the fixture".into(),
         acceptance_criteria: vec![],
+        origin: Vec::new(),
         delivery: None,
         after: vec![],
         charter: None,

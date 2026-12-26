@@ -379,6 +379,7 @@ pub async fn take_reviewed_with_sources(
         || ticket.objective.clone(),
         |plan| plan.prompt(&ticket.objective),
     );
+    let prompt = super::origin::append_prompt(prompt, &ticket.origin);
     execute_claimed(session, &root, &ticket, policy.as_ref(), &work, prompt).await
 }
 

@@ -68,22 +68,15 @@ fn reportable(state: State) -> bool {
 }
 
 pub(super) fn valid(state: &Portfolio) -> bool {
-    (state.version == VERSION || state.activity.is_empty())
+    (state.version >= VERSION || state.activity.is_empty())
         && state.activity.iter().all(|(id, a)| {
-            let Some(ticket) = state.tickets.iter().find(|t| &t.id == id) else {
-                return false;
-            };
-            a.parent.as_ref().is_none_or(|p| valid_offer(p) && p != id)
+            state.tickets.iter().any(|t| &t.id == id)
+                && a.parent.as_ref().is_none_or(|p| valid_offer(p) && p != id)
                 && a.reports.len() <= 3
                 && a.reports.iter().enumerate().all(|(i, r)| {
-                    let valid = match r.state {
-                        State::Accepted | State::Failed => ticket.state == r.state,
-                        State::NeedsReview => {
-                            !matches!(ticket.state, State::Queued | State::Cancelled)
-                        }
-                        _ => false,
-                    };
-                    valid && !a.reports[..i].iter().any(|old| old.state == r.state)
+                    // A follow-up can reset a finished ticket to queued, so an
+                    // older terminal report may no longer match the ticket state.
+                    reportable(r.state) && !a.reports[..i].iter().any(|old| old.state == r.state)
                 })
         })
 }
@@ -130,7 +123,7 @@ pub(super) fn sync(state: &mut Portfolio, previous: Option<&BTreeMap<String, Sta
         }
     }
     if !state.activity.is_empty() {
-        state.version = VERSION;
+        state.version = state.version.max(VERSION);
     }
 }
 

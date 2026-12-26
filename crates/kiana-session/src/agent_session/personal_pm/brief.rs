@@ -33,14 +33,22 @@ enum Release {
 
 impl Core {
     fn local_proposal(&self, args: Value) -> Result<Proposal, String> {
-        let request = {
-            let recall = lock(&self.pm_recall);
-            let user = recall
-                .as_ref()
-                .and_then(|turn| turn.query.as_deref())
-                .unwrap_or_default();
-            Proposal::parse(args, user)?
-        };
+        let recall = lock(&self.pm_recall).clone();
+        let user = recall
+            .as_ref()
+            .and_then(|turn| turn.query.as_deref())
+            .unwrap_or_default();
+        let mut request = Proposal::parse(args, user)?;
+        if let Some(turn) = recall.as_ref().filter(|turn| turn.query.is_some()) {
+            let message =
+                self.with_session(|manager| super::history::current_message(manager, turn));
+            let (id, timestamp) =
+                message.ok_or("The original user message is unavailable. Do not dispatch.")?;
+            let task = portfolio::task_text(&request.objective, &request.acceptance_criteria);
+            let quote = portfolio::capture(portfolio::message_time(&timestamp), &id, user, &task)
+                .ok_or("The original user message is unavailable. Do not dispatch.")?;
+            request.origin.push(quote);
+        }
         // A single local dispatch cannot resolve account routing or select a
         // different device. The user-selected channel remains authoritative.
         if !request.candidate_projects.is_empty() || request.device.is_some() {
@@ -332,7 +340,7 @@ impl AgentSession {
     pub fn preview_private_brief(&self) -> Result<Value, String> {
         self.access_brief(None, |d, root| {
             let p = &d.proposal;
-            let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,"delivery":p.delivery,
+            let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,"origin":p.origin,"delivery":p.delivery,
                 "checks":p.acceptance_criteria,"after":p.after,"reason":p.reason,"access":p.access,"network":p.network});
             match &d.release {
                 Release::Desk(_) => return Err(STALE.into()),

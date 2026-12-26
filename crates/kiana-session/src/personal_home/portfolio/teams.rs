@@ -74,6 +74,7 @@ pub(crate) fn enqueue_team(
             incoming: Some(job.id),
             view: None,
             team: Some(job),
+            origin: Vec::new(),
         },
     )
 }

@@ -1,6 +1,6 @@
 //! Read-only comparison between the original brief and the current receipt.
 //! Do not persist these rows or pass them to the acceptance reducer.
-use super::{State, Ticket, charter::Charter, checks::CheckResult};
+use super::{Quote, State, Ticket, charter::Charter, checks::CheckResult};
 use crate::acceptance::{AcceptanceFamily, AcceptanceStatus};
 use serde::Serialize;
 
@@ -141,16 +141,8 @@ fn reason(status: Status, requirement: &str) -> &'static str {
     }
 }
 
-fn compare(
-    objective: &str,
-    checks: &[String],
-    charter: Option<&Charter>,
-    delivery: Option<&super::plan::Delivery>,
-    evidence: Evidence<'_>,
-) -> Vec<Row> {
-    let implicit = matching::mentioned_json(objective);
-    let mut clauses = Vec::new();
-    for sentence in objective.split(['\n', '。', '；', ';', '，']) {
+fn sentence_clauses<'a>(text: &'a str, clauses: &mut Vec<(&'a str, bool)>) {
+    for sentence in text.split(['\n', '。', '；', ';', '，']) {
         let sentence = sentence.trim().trim_start_matches("追加要求：").trim();
         if sentence.is_empty() {
             continue;
@@ -166,6 +158,26 @@ fn compare(
         } else {
             clauses.push((sentence, false));
         }
+    }
+}
+
+fn compare(
+    objective: &str,
+    origin: &[Quote],
+    checks: &[String],
+    charter: Option<&Charter>,
+    delivery: Option<&super::plan::Delivery>,
+    evidence: Evidence<'_>,
+) -> Vec<Row> {
+    let implicit = matching::mentioned_json(objective).or_else(|| {
+        origin
+            .iter()
+            .find_map(|quote| matching::mentioned_json(&quote.text))
+    });
+    let mut clauses = Vec::new();
+    sentence_clauses(objective, &mut clauses);
+    for quote in origin {
+        sentence_clauses(&quote.text, &mut clauses);
     }
     if let Some(d) = delivery
         && !clauses.iter().any(|(s, _)| *s == d.deliverable)
@@ -217,12 +229,14 @@ fn compare(
 
 pub(super) fn preview(
     objective: &str,
+    origin: &[Quote],
     checks: &[String],
     charter: Option<&Charter>,
     delivery: Option<&super::plan::Delivery>,
 ) -> Vec<Row> {
     compare(
         objective,
+        origin,
         checks,
         charter,
         delivery,
@@ -252,6 +266,7 @@ pub(super) fn for_ticket(state: &super::Portfolio, ticket: &Ticket) -> Vec<Row> 
         && progress.is_some_and(|p| p.checks == Some(AcceptanceStatus::Passed));
     compare(
         &ticket.objective,
+        &ticket.origin,
         &ticket.acceptance_criteria,
         state
             .charters
