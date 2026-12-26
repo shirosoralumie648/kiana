@@ -357,7 +357,10 @@ export function describeModelError(raw: string): string {
   if (code === 400 || code === 415 || code === 422) {
     return `模型拒绝了本次请求的内容或参数（HTTP ${code}）；请调整输入或换用其他模型后重试。`;
   }
-  if (code === 404 || (code !== undefined && code >= 500 && code <= 599)) {
+  if (code === 404) {
+    return '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。';
+  }
+  if (code !== undefined && code >= 500 && code <= 599) {
     return `模型服务返回错误（HTTP ${code}）；请确认服务可用后重试，或换用其他模型。`;
   }
   if (code !== undefined) {

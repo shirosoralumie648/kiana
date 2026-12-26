@@ -97,7 +97,10 @@ test('model error explanations mirror the shared classification and never leak s
     ],
     ['422: {"code": 500}', '模型拒绝了本次请求的内容或参数（HTTP 422）；请调整输入或换用其他模型后重试。'],
     ['400: {"code": 500}', '模型拒绝了本次请求的内容或参数（HTTP 400）；请调整输入或换用其他模型后重试。'],
-    ['404 model not found', '模型服务返回错误（HTTP 404）；请确认服务可用后重试，或换用其他模型。'],
+    [
+      '404 model not found',
+      '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。',
+    ],
     ['HTTP 503 upstream down', '模型服务返回错误（HTTP 503）；请确认服务可用后重试，或换用其他模型。'],
     ['500 internal error', '模型服务返回错误（HTTP 500）；请确认服务可用后重试，或换用其他模型。'],
     ['418 teapot', '模型服务返回错误（HTTP 418）；请稍后重试或换用其他模型。'],

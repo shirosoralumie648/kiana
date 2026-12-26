@@ -2094,7 +2094,9 @@ fn text_mode_401_explains_key_without_secret() {
         assert_eq!(exit_code, 1);
         assert_eq!(
             errors.lines(),
-            vec!["密钥无效或没有权限；请重新填写 API 密钥后重试。"]
+            vec![
+                "密钥无效或没有权限；请重新填写 API 密钥后重试。上游原话：401 Unauthorized: invalid key sk-*** image model does not support",
+            ]
         );
         assert!(io.writes().is_empty());
     });
@@ -2158,11 +2160,8 @@ fn text_mode_kiana_quota_and_fallback_keep_goldens() {
             assert_eq!(exit_code, 1);
             let lines = errors.lines();
             assert_eq!(lines.len(), expected_len, "{raw} -> {lines:?}");
-            assert!(
-                !lines[0].contains("LIVESECRET")
-                    && !lines[0].contains("/model")
-                    && !lines[0].contains("/login")
-            );
+            assert!(!lines.join("\n").contains("LIVESECRET"), "{lines:?}");
+            assert!(!lines[0].contains("/model") && !lines[0].contains("/login"));
             if raw.starts_with("Kiana Cloud") {
                 assert!(
                     lines[0].contains("本周") && lines[0].contains("kiana devices usage"),

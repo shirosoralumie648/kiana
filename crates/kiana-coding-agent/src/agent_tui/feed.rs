@@ -192,7 +192,7 @@ impl Feed {
                         feed.rows.push(Entry::Message(String::new(), body))
                     }
                     if value["stopReason"] == "error" {
-                        feed.replay_provider_failure(&value["errorMessage"]);
+                        feed.provider_failure(&value["errorMessage"]);
                     }
                     for call in value["content"]
                         .as_array()
@@ -337,17 +337,9 @@ impl Feed {
         })
     }
     fn provider_failure(&mut self, message: &Value) {
-        self.show_provider_failure(message, false);
-    }
-
-    fn replay_provider_failure(&mut self, message: &Value) {
-        self.show_provider_failure(message, true);
-    }
-
-    fn show_provider_failure(&mut self, message: &Value, replay: bool) {
         use kiana_core::provider_diagnostic::{
-            classified_request_failure, endpoint_network_hint, explain_request_failure, hint,
-            is_vision_capability_error, kiana_quota_hint, status_code,
+            classified_request_failure, endpoint_network_hint, hint, is_vision_capability_error,
+            kiana_quota_hint, safe_detail, status_code,
         };
         let raw = message.as_str().unwrap_or("请求失败");
         if raw.contains("input exceeds the context window before dispatch") {
@@ -357,11 +349,8 @@ impl Feed {
             );
             return;
         }
-        let detail = if replay {
-            explain_request_failure(raw)
-        } else {
-            literal(raw)
-        };
+        // 当场失败和重开会话看到的一样：上游原话留着，密钥遮掉。
+        let detail = safe_detail(raw);
         let classified = if let Some(quota) = kiana_quota_hint(raw) {
             Some(quota)
         } else if let Some(net) = endpoint_network_hint(raw) {

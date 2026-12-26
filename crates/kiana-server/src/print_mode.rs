@@ -1607,14 +1607,21 @@ fn standard_assistant_exit_code(
                 Some(error_message) if !error_message.is_empty() => error_message,
                 _ => fallback,
             };
-            if let Some(quota) = kiana_core::provider_diagnostic::kiana_quota_hint(message) {
+            use kiana_core::provider_diagnostic as diagnostic;
+            if let Some(quota) = diagnostic::kiana_quota_hint(message) {
                 errors.write_line(&quota);
-            } else if let Some(explained) =
-                kiana_core::provider_diagnostic::classified_request_failure(message)
-            {
+            } else if let Some(network) = diagnostic::endpoint_network_hint(message) {
+                errors.write_line(&network);
+            } else if let Some(mut explained) = diagnostic::classified_request_failure(message) {
+                // 上游自己说的原因才能区分“没开通这个模型”和“密钥错了”。仍写成一行，脚本好处理。
+                if diagnostic::status_code(message).is_some() {
+                    let detail = diagnostic::safe_detail(message);
+                    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+                    explained.push_str(&format!("上游原话：{detail}"));
+                }
                 errors.write_line(&explained);
             } else {
-                if let Some(hint) = kiana_core::provider_diagnostic::hint(message) {
+                if let Some(hint) = diagnostic::hint(message) {
                     errors.write_line(&hint);
                 }
                 errors.write_line(message);
