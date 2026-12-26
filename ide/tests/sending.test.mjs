@@ -85,6 +85,8 @@ async function open(t) {
     'session.planning.get': () => null,
     'config.get': () => ({ values: { editor: [] }, version: 1 }),
     'sessions.messages': () => ({ items: host.history }),
+    'sessions.list': () => ({ items: [] }),
+    get_session_stats: () => ({}),
     'detail.read': () => ({ view: { data: approval } }),
     'session.prompt': ({ text }) => {
       host.prompts.push(text);

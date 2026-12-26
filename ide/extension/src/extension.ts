@@ -43,6 +43,7 @@ export class Panel implements vscode.WebviewViewProvider {
         webviewOptions: { retainContextWhenHidden: true },
       }),
       register('focus', focus),
+      register('newConversation', (p) => p.newConversation()),
       register('activityView', () => command('kiana.activity.focus')),
       register('refresh', (p) => p.reconnect()),
       register('approvals', (p) => p.openApprovals()),
@@ -141,7 +142,7 @@ export class Panel implements vscode.WebviewViewProvider {
     if (!input || typeof input !== 'object') return;
     const m = input as Record<string, unknown>;
     const project = this.current;
-    if (m.action === 'ready') return project.render();
+    if (m.action === 'ready') return project.webviewReady();
     if (m.scope !== project.scope) return;
     if (m.action === 'selectProject') {
       const next = this.items().find((p) => p.scope === m.value);

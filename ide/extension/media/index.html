@@ -16,9 +16,12 @@
         <button id="agent" aria-pressed="true">Agent</button
         ><button id="work" aria-pressed="false">Work</button>
       </nav>
+      <button id="newConversation" class="ghost" title="新对话 (Ctrl+Alt+N)">新对话</button>
+      <button id="history" class="ghost" aria-expanded="false" title="历史对话">历史</button>
       <button id="activity" class="ghost" title="显示底部面板">进行中</button>
       <button id="settings" class="ghost" aria-expanded="false" title="设置和权限">设置</button>
     </header>
+    <nav id="tabs" aria-label="打开的对话" hidden></nav>
     <label id="projectPicker" hidden>当前项目<select id="project"></select></label>
     <section id="config" hidden aria-label="设置和权限">
       <div class="row"><strong>设置和权限</strong><button class="ghost" id="close">完成</button></div>
@@ -111,8 +114,27 @@
       <p>更改个人默认值时会再次确认。跳过权限检查需在终端单独确认。</p>
       <button id="restart">重连 Host</button>
     </section>
+    <section id="conversations" hidden aria-label="历史对话">
+      <div class="row">
+        <strong>历史对话</strong>
+        <button id="historyClose" class="ghost">关闭</button>
+      </div>
+      <label id="historySearchLabel"
+        >搜索<input id="historySearch" type="search" placeholder="标题或对话 ID" autocomplete="off"
+      /></label>
+      <label class="history-toggle"><input id="historyArchived" type="checkbox" /> 显示已归档</label>
+      <div id="historyList"></div>
+      <button id="historyMore" hidden>显示更多</button>
+    </section>
     <section id="planning" aria-label="Agent 模式" hidden></section>
     <section id="todo" aria-label="待办清单" hidden></section>
+    <section id="contextNotice" hidden aria-label="上下文用量">
+      <span id="contextText"></span>
+      <div class="actions">
+        <button id="compact">压缩</button>
+        <button id="newWithSummary" class="positive">带摘要开新对话</button>
+      </div>
+    </section>
     <main id="scroll">
       <section id="welcome">
         <img src="$MEDIA/kiana.svg" width="36" height="36" alt="" />

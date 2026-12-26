@@ -69,6 +69,29 @@ export type RecoverResult = {
   draft?: string | null;
   last_message?: string | null;
 };
+export type SessionHeader = {
+  session_id: string;
+  name?: string | null;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+};
+export type ContextUsage = {
+  tokens: number;
+  context_window?: number;
+  contextWindow?: number;
+  percent: number;
+};
+export type SessionStats = {
+  sessionId?: string;
+  userMessages?: number;
+  assistantMessages?: number;
+  toolCalls?: number;
+  toolResults?: number;
+  totalMessages?: number;
+  tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
+  cost?: number;
+  contextUsage?: ContextUsage | null;
+};
 export type Snapshot = {
   session_id: string;
   watermark_seq: number;
@@ -587,6 +610,7 @@ export class Host {
   private link: Endpoint | undefined;
   private space = '';
   private synced = false;
+  private resyncController: AbortController | undefined;
   constructor(
     readonly bin: string,
     readonly root: string,
@@ -604,7 +628,13 @@ export class Host {
     await this.supervisor.start(executable(this.bin, 'kiana-host'), this.root);
   }
 
-  private async request(path: string, body?: object, stream = false, method: 'POST' | 'PUT' = 'POST') {
+  private async request(
+    path: string,
+    body?: object,
+    stream = false,
+    method: 'POST' | 'PUT' = 'POST',
+    signal?: AbortSignal,
+  ) {
     const link = this.link;
     if (!link || !path.startsWith('/') || path.startsWith('//')) throw new HostError('E_UNAVAILABLE');
     const lifetime = this.lifetime.signal;
@@ -616,7 +646,7 @@ export class Host {
     const options: RequestInit = {
       headers,
       redirect: 'error',
-      signal: stream ? lifetime : AbortSignal.any([lifetime, AbortSignal.timeout(15000)]),
+      signal: signal ?? (stream ? lifetime : AbortSignal.any([lifetime, AbortSignal.timeout(15000)])),
     };
     if (body) {
       options.method = method;
@@ -747,6 +777,44 @@ export class Host {
     const page = await this.rpc<{ items: Entry[] }>('sessions.messages', { session_id, limit: 100 });
     return page.items;
   }
+  async sessions(): Promise<SessionHeader[]> {
+    const page = await this.rpc<{ items?: SessionHeader[] }>('sessions.list', {});
+    return Array.isArray(page?.items) ? page.items : [];
+  }
+  async newSession() {
+    const result = await this.rpc<{ cancelled?: boolean }>('new_session', {});
+    if (result?.cancelled) throw new HostError('E_CONFLICT');
+  }
+  async switchSession(sessionPath: string) {
+    const result = await this.rpc<{ cancelled?: boolean }>('switch_session', { sessionPath });
+    if (result?.cancelled) throw new HostError('E_CONFLICT');
+  }
+  async fork(entryId: string) {
+    const result = await this.rpc<{ text?: string | null; cancelled?: boolean }>('fork', { entryId });
+    if (result?.cancelled) throw new HostError('E_CONFLICT');
+    return result ?? {};
+  }
+  setSessionName(name: string) {
+    return this.rpc('set_session_name', { name });
+  }
+  async sessionStats(): Promise<SessionStats | undefined> {
+    try {
+      return await this.rpc<SessionStats>('get_session_stats', {});
+    } catch {
+      return undefined;
+    }
+  }
+  compact(view: Snapshot, instructions?: string) {
+    return this.rpc<{ summary?: string; tokens_before?: number; estimated_tokens_after?: number }>(
+      'session.compact',
+      {
+        session_id: view.session_id,
+        expected_focus_epoch: view.focus.focus_epoch ?? 0,
+        idempotency_key: randomUUID(),
+        ...(instructions ? { custom_instructions: instructions } : {}),
+      },
+    );
+  }
   async active() {
     return (await (await this.request('/api/v1/models/active')).json()) as Active;
   }
@@ -857,6 +925,11 @@ export class Host {
   // HTTP hosts can restart with the same journal but a fresh event counter.
   // A cursor belongs to one session. History, approval state and turn fences
   // always come from the latest snapshot, never inferred from cached text.
+  /** 切换会话后重新订阅，让事件流跟上新的 session_id。 */
+  resync() {
+    this.resyncController?.abort();
+  }
+
   async watch(
     cursor: Cursor | undefined,
     connected: (view: Snapshot) => Promise<void>,
@@ -866,6 +939,10 @@ export class Host {
     const { signal } = this.lifetime;
     let delay = 250;
     while (!signal.aborted) {
+      const resync = new AbortController();
+      this.resyncController = resync;
+      const streamSignal = AbortSignal.any([signal, resync.signal]);
+      let interrupted = false;
       try {
         this.link = validatedEndpoint(await this.supervisor.endpoint());
         const hello = await this.rpc<{ protocol: number }>('hello', {
@@ -895,6 +972,8 @@ export class Host {
             since,
           }),
           true,
+          'POST',
+          streamSignal,
         );
         if (!response.body) throw new HostError('E_UNAVAILABLE');
         const reader = response.body.getReader();
@@ -931,6 +1010,14 @@ export class Host {
         // Reconnect with a full snapshot on gaps, a changed endpoint, a
         // malformed stream, or a stale cursor. Never retry a mutation.
         cursor = undefined;
+        interrupted = resync.signal.aborted && !signal.aborted;
+      } finally {
+        if (this.resyncController === resync) this.resyncController = undefined;
+      }
+      if (interrupted) {
+        // 主动切换会话：保留 ready 和当前连接，立刻用新会话重新订阅。
+        delay = 250;
+        continue;
       }
       this.synced = false;
       this.link = undefined;

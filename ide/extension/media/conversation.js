@@ -199,6 +199,13 @@ function conversationView(host, post) {
         button.onclick = () => action(kind, kind === 'copy' ? row.text : undefined);
         toolbar.append(button);
       }
+      if (row.id) {
+        const fork = document.createElement('button');
+        fork.type = 'button';
+        fork.textContent = '从这里分支';
+        fork.onclick = () => post('forkConversation', { entry: row.id });
+        toolbar.append(fork);
+      }
       const usage = row.usage;
       if (usage) {
         const detail = document.createElement('small');
@@ -224,7 +231,20 @@ function conversationView(host, post) {
         button.type = 'button';
         button.textContent = '回到这里';
         button.onclick = () => post('returnToCheckpoint', { entry: row.id });
-        article.append(button);
+        const fork = document.createElement('span');
+        fork.className = 'message-action';
+        fork.setAttribute('role', 'button');
+        fork.tabIndex = 0;
+        fork.textContent = '从这里分支';
+        const branch = () => post('forkConversation', { entry: row.id });
+        fork.onclick = branch;
+        fork.onkeydown = (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            branch();
+          }
+        };
+        article.append(button, fork);
       }
     }
     if (Array.isArray(row.images) && row.images.length > 0) {

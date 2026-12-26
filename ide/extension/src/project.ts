@@ -19,11 +19,13 @@ import type {
   Active,
   Approval,
   Cursor,
+  Entry,
   Frame,
   Message,
   ProjectEnvironment,
   RecoverResult,
   SessionModelInfo,
+  SessionStats,
   Snapshot,
   Settings,
 } from './host';
@@ -35,10 +37,59 @@ import { conversationAction } from './conversation_actions';
 import { restoreCheckpoint, undoCheckpoint } from './review_checkpoints';
 import { ConversationTerminal } from './conversation_terminal';
 import { planningAction, type Dialog } from './planning';
+import {
+  DEFAULT_TITLE,
+  addTab,
+  autoTitle,
+  closeTab,
+  emptyStore,
+  ensureConversation,
+  findConversation,
+  mergeHostSessions,
+  parseStore,
+  removeConversation as removeRecord,
+  renameConversation as renameRecord,
+  serializeStore,
+  setArchived,
+  type ConversationRecord,
+  type ConversationStatus,
+  type ConversationStore,
+} from './conversations';
 
 // `entry` is the end of the conversation when the message was sent, `seq` the
 // Host's receipt. Together they tell whether the turn left any trace.
 type Waiting = { text: string; entry: string | undefined; seq?: number };
+
+// 每个对话各自保存草稿、审批、待审改动和滚动所需的现场，切走再切回来不丢。
+type ConversationState = {
+  messages: Message[];
+  approvals: Approval[];
+  busy: boolean;
+  partial: string;
+  tool: string;
+  toolOutput: string;
+  reviewPath: string | undefined;
+  pending: Baseline | undefined;
+  unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
+  failure: string;
+  error: string;
+  planningDialogs: Dialog[];
+  snapshot: Snapshot | undefined;
+  lastEntry: string | undefined;
+  waiting: Waiting | undefined;
+  notifiedInterruption: string | undefined;
+  stats: SessionStats | undefined;
+};
+
+type ConversationItem = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  changedFiles: number;
+  status: ConversationStatus;
+  archived: boolean;
+  source: 'ide' | 'terminal';
+};
 
 const command = vscode.commands.executeCommand;
 const isText = (value: unknown): value is string => typeof value === 'string';
@@ -57,7 +108,7 @@ export class Project {
   private snapshot: Snapshot | undefined;
   private planningDialogs: Dialog[] = [];
   private planningPoll: NodeJS.Timeout | undefined;
-  private review: Review | undefined;
+  private reviews = new Map<string, Review>();
   private editor: EditorReview | undefined;
   private terminal: ApprovalTerminal | undefined;
   private approvals: Approval[] = [];
@@ -113,6 +164,19 @@ export class Project {
   private toolOutput = '';
   private readonly outputTerminal = new ConversationTerminal();
   private mode: 'agent' | 'work' = 'agent';
+  private readonly storeKey: string;
+  private store: ConversationStore = emptyStore();
+  private states = new Map<string, ConversationState>();
+  private stats: SessionStats | undefined;
+  private compacting = false;
+  private switching = false;
+  private restoreChecked = false;
+  // 每次主动切会话递增；旧的 watch 回调看到 generation 变了就不再用过期快照覆盖。
+  private sessionGeneration = 0;
+  private refreshWait: Promise<void> | undefined;
+  private pendingView: Snapshot | undefined;
+  private postedConversationsKey = '';
+  private postedConversations: ConversationItem[] = [];
 
   constructor(
     private panel: Panel,
@@ -120,7 +184,9 @@ export class Project {
     public name: string,
   ) {
     this.storageKey = 'foreground.' + createHash('sha256').update(root).digest('hex');
+    this.storeKey = this.storageKey + '.conversations';
     this.cursor = this.context.workspaceState.get<Cursor>(this.storageKey);
+    this.store = parseStore(this.context.workspaceState.get(this.storeKey));
     this.environmentStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 19);
     this.environmentStatus.command = 'kiana.projectEnvironment';
     this.disposables.push(
@@ -141,6 +207,22 @@ export class Project {
   }
   private get view() {
     return this.selected ? this.panel.view : undefined;
+  }
+  private get review(): Review | undefined {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) return undefined;
+    let review = this.reviews.get(id);
+    if (!review) {
+      const root = host.root;
+      review = new Review(host, (path) =>
+        vscode.workspace.textDocuments.some(
+          (d) => d.isDirty && d.uri.scheme === 'file' && projectPath(root, d.fileName) === path,
+        ),
+      );
+      this.reviews.set(id, review);
+    }
+    return review;
   }
   visible(visible: boolean) {
     this.work?.show(this.mode === 'work' && visible);
@@ -174,12 +256,7 @@ export class Project {
     this.status = '正在连接 Host';
     const root = this.root;
     const host = (this.host = new Host(this.context.asAbsolutePath('bin'), root));
-    this.review = new Review(host, (path) =>
-      vscode.workspace.textDocuments.some(
-        (d) => d.isDirty && d.uri.scheme === 'file' && projectPath(root, d.fileName) === path,
-      ),
-    );
-    this.editor = new EditorReview(root, this.review, this.scope);
+    this.editor = new EditorReview(root, () => this.review, this.scope);
     this.work = new Work(host, () => this.render());
     try {
       await host.start();
@@ -197,11 +274,14 @@ export class Project {
     void host.watch(
       this.cursor,
       async (view) => {
+        const generation = this.sessionGeneration;
         this.error = '';
         this.status = '已连接';
         this.settings = await host.settings();
         this.active = await host.active().catch(() => undefined);
+        if (generation !== this.sessionGeneration) return;
         await this.refresh(view);
+        await this.restoreActive();
         void this.refreshEnvironment();
       },
       (frame, cursor) => this.event(frame, cursor),
@@ -210,6 +290,7 @@ export class Project {
         this.planningDialogs = [];
         this.partial = '';
         this.approvals = [];
+        this.busy = false;
         this.settings = undefined;
         this.active = undefined;
         this.environment = undefined;
@@ -233,6 +314,381 @@ export class Project {
     this.active = undefined;
     this.render();
     await this.host.restart();
+  }
+
+  private persistStore(): Promise<void> {
+    this.store.version = 1;
+    return Promise.resolve(this.context.workspaceState.update(this.storeKey, serializeStore(this.store)));
+  }
+
+  private saveCurrentState() {
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!id) return;
+    this.states.set(id, {
+      messages: this.messages,
+      approvals: this.approvals,
+      busy: this.busy,
+      partial: this.partial,
+      tool: this.tool,
+      toolOutput: this.toolOutput,
+      reviewPath: this.reviewPath,
+      pending: this.pending,
+      unsent: this.unsent,
+      failure: this.failure,
+      error: this.error,
+      planningDialogs: this.planningDialogs,
+      snapshot: this.snapshot,
+      lastEntry: this.lastEntry,
+      waiting: this.waiting,
+      notifiedInterruption: this.notifiedInterruption,
+      stats: this.stats,
+    });
+  }
+
+  private loadState(id: string) {
+    const saved = this.states.get(id);
+    if (saved) {
+      this.messages = saved.messages;
+      this.approvals = saved.approvals;
+      this.busy = saved.busy;
+      this.partial = saved.partial;
+      this.tool = saved.tool;
+      this.toolOutput = saved.toolOutput;
+      this.reviewPath = saved.reviewPath;
+      this.pending = saved.pending;
+      this.unsent = saved.unsent;
+      this.failure = saved.failure;
+      this.error = saved.error;
+      this.planningDialogs = saved.planningDialogs;
+      this.snapshot = saved.snapshot;
+      this.lastEntry = saved.lastEntry;
+      this.waiting = saved.waiting;
+      this.notifiedInterruption = saved.notifiedInterruption;
+      this.stats = saved.stats;
+    } else {
+      this.messages = [];
+      this.approvals = [];
+      this.busy = false;
+      this.partial = '';
+      this.tool = '';
+      this.toolOutput = '';
+      this.reviewPath = undefined;
+      this.pending = undefined;
+      this.unsent = undefined;
+      this.failure = '';
+      this.error = '';
+      this.planningDialogs = [];
+      this.snapshot = undefined;
+      this.lastEntry = undefined;
+      this.waiting = undefined;
+      this.notifiedInterruption = undefined;
+      this.stats = undefined;
+    }
+    if (this.planningPoll) {
+      clearTimeout(this.planningPoll);
+      this.planningPoll = undefined;
+    }
+  }
+
+  /** 采纳 Host 当前会话；返回 true 表示首次连接时先保留上次持久化的活动标签，等 restoreActive 切换。 */
+  private adoptSession(view: Snapshot): boolean {
+    const previous = this.snapshot?.session_id;
+    const persisted = this.store.active;
+    const keepActive =
+      previous === undefined &&
+      persisted !== '' &&
+      persisted !== view.session_id &&
+      findConversation(this.store, persisted) !== undefined;
+    if (previous !== undefined && previous !== view.session_id) {
+      this.saveCurrentState();
+      this.loadState(view.session_id);
+      this.snapshot = view;
+      ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+      addTab(this.store, view.session_id);
+      this.store.active = view.session_id;
+      this.editor?.changed();
+      return false;
+    }
+    if (previous === undefined && !keepActive) {
+      this.loadState(view.session_id);
+      this.snapshot = view;
+      ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+      addTab(this.store, view.session_id);
+      this.store.active = view.session_id;
+      return false;
+    }
+    this.snapshot = view;
+    ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+    if (keepActive) return true;
+    if (!this.store.tabs.includes(view.session_id)) addTab(this.store, view.session_id);
+    this.store.active = view.session_id;
+    return false;
+  }
+
+  private updateActiveRecord(view: Snapshot, history: Entry[], setActive: boolean) {
+    const record = ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+    if (!record.customTitle) {
+      const firstUser = history.flatMap(asMessage).find((m) => m.role === 'user' && m.text.trim());
+      if (firstUser) record.title = autoTitle(firstUser.text);
+    }
+    const review = this.reviews.get(view.session_id);
+    if (review) {
+      record.changedFiles = new Set(review.turns.flatMap((turn) => [...turn.changes.keys()])).size;
+    }
+    record.status = record.archived
+      ? 'archived'
+      : this.busy
+        ? 'running'
+        : this.approvals.length
+          ? 'waiting'
+          : 'idle';
+    record.contextTokens = this.stats?.contextUsage?.tokens ?? record.contextTokens;
+    record.updatedAt = Math.max(record.updatedAt, Date.now());
+    if (setActive) this.store.active = view.session_id;
+  }
+
+  private async restoreActive() {
+    if (this.restoreChecked || this.disposed) return;
+    this.restoreChecked = true;
+    const host = this.host;
+    const active = this.store.active;
+    if (!host?.ready || !active || active === this.snapshot?.session_id) return;
+    const record = findConversation(this.store, active);
+    if (!record) return;
+    try {
+      this.sessionGeneration++;
+      await host.switchSession(record.sessionPath || record.id);
+      const view = await host.snapshot();
+      await this.refresh(view);
+      host.resync();
+    } catch {
+      // Host 没有这个会话，或它正在终端里被占用：保留当前会话，标签列表照常恢复。
+      if (this.snapshot?.session_id) {
+        this.store.active = this.snapshot.session_id;
+        await this.persistStore();
+        this.render();
+      }
+    }
+  }
+
+  /** 新开一个空白对话；当前任务在跑时也允许，旧对话的状态先保存。 */
+  async newConversation() {
+    const host = this.host;
+    if (!host?.ready) {
+      this.error = '还没连上 Host，无法新开对话。';
+      this.render();
+      return;
+    }
+    try {
+      this.error = '';
+      this.failure = '';
+      this.sessionGeneration++;
+      await host.newSession();
+      const view = await host.snapshot();
+      await this.refresh(view);
+      host.resync();
+      this.editor?.changed();
+      this.render();
+    } catch (err) {
+      this.error = '无法新开对话：' + reason(err);
+      this.render();
+    }
+  }
+
+  private async selectConversation(id: string) {
+    const record = findConversation(this.store, id);
+    if (!record) return;
+    const host = this.host;
+    if (!host?.ready) {
+      this.error = '还没连上 Host，无法切换对话。';
+      this.render();
+      return;
+    }
+    if (record.archived) {
+      record.archived = false;
+      record.status = 'idle';
+      record.updatedAt = Date.now();
+    }
+    if (this.snapshot?.session_id === id) {
+      addTab(this.store, id);
+      this.store.active = id;
+      await this.persistStore();
+      this.render();
+      return;
+    }
+    if (this.switching) return;
+    this.switching = true;
+    try {
+      this.error = '';
+      this.sessionGeneration++;
+      await host.switchSession(record.sessionPath || record.id);
+      const view = await host.snapshot();
+      await this.refresh(view);
+      host.resync();
+      addTab(this.store, id);
+      await this.persistStore();
+      this.render();
+    } catch (err) {
+      if (err instanceof HostError && ['E_SESSION_BUSY', 'E_CONFLICT', 'E_BUSY'].includes(err.code)) {
+        this.error = '这个对话正在终端或其他窗口打开，不能在这里切换；当前对话没有改动。';
+      } else {
+        this.error = '无法切换对话：' + reason(err);
+      }
+      this.render();
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private async closeConversation(id: string) {
+    const wasActive = this.store.active === id;
+    closeTab(this.store, id);
+    await this.persistStore();
+    if (
+      wasActive &&
+      this.store.active &&
+      this.store.active !== id &&
+      this.store.active !== this.snapshot?.session_id
+    ) {
+      await this.selectConversation(this.store.active);
+    } else {
+      this.render();
+    }
+  }
+
+  private async renameConversation(id: string, name: string) {
+    const title = name.replace(/\s+/g, ' ').trim();
+    if (!title) {
+      this.error = '对话标题不能为空。';
+      this.render();
+      return;
+    }
+    if (!renameRecord(this.store, id, title, Date.now())) return;
+    await this.persistStore();
+    const host = this.host;
+    if (host?.ready && this.snapshot?.session_id === id) {
+      await host.setSessionName(title).catch(() => undefined);
+    }
+    this.error = '';
+    this.render();
+  }
+
+  private async archiveConversation(id: string, archived: boolean) {
+    if (!setArchived(this.store, id, archived, Date.now())) return;
+    await this.persistStore();
+    if (archived && this.snapshot?.session_id === id) {
+      const next = this.store.tabs[0] ?? this.store.items.find((c) => !c.archived && c.id !== id)?.id;
+      if (next) await this.selectConversation(next);
+      else await this.newConversation();
+    } else {
+      this.render();
+    }
+  }
+
+  private async deleteConversation(id: string) {
+    const wasActive = this.snapshot?.session_id === id || this.store.active === id;
+    removeRecord(this.store, id);
+    this.states.delete(id);
+    this.reviews.delete(id);
+    await this.persistStore();
+    if (wasActive) {
+      const next = this.store.tabs[0] ?? this.store.items.find((c) => !c.archived)?.id;
+      if (next) await this.selectConversation(next);
+      else await this.newConversation();
+    } else {
+      this.render();
+    }
+  }
+
+  private async forkConversation(entry: string) {
+    const host = this.host;
+    const parent = this.snapshot?.session_id;
+    if (!host?.ready || !parent) {
+      this.error = '还没连上 Host，无法从这条消息分支。';
+      this.render();
+      return;
+    }
+    if (this.busy || this.submitting) {
+      this.error = '当前任务还没结束，结束后再分支。';
+      this.render();
+      return;
+    }
+    try {
+      this.error = '';
+      this.sessionGeneration++;
+      const result = await host.fork(entry);
+      const view = await host.snapshot();
+      await this.refresh(view);
+      const id = this.snapshot?.session_id;
+      if (id && id !== parent) {
+        const record = ensureConversation(this.store, id, Date.now(), { source: 'ide', parentId: parent });
+        record.parentId = parent;
+        if (!record.customTitle && record.title === DEFAULT_TITLE && result.text) {
+          record.title = autoTitle(result.text);
+        }
+        addTab(this.store, id);
+        this.store.active = id;
+        await this.persistStore();
+      }
+      host.resync();
+      this.editor?.changed();
+      this.render();
+    } catch (err) {
+      this.error = '无法从这条消息分支：' + reason(err);
+      this.render();
+    }
+  }
+
+  private async compactConversation() {
+    const host = this.host;
+    const view = this.snapshot;
+    if (!host?.ready || !view) {
+      this.error = '还没连上 Host，无法压缩上下文。';
+      this.render();
+      return;
+    }
+    if (this.busy || this.submitting || this.compacting) return;
+    this.compacting = true;
+    this.render();
+    try {
+      await host.compact(view);
+      this.error = '';
+      await this.refresh();
+    } catch (err) {
+      this.error = '压缩没有完成：' + reason(err);
+    } finally {
+      this.compacting = false;
+      this.render();
+    }
+  }
+
+  private summaryDraft(): string {
+    const rows = this.messages.filter((m) => m.role === 'user' || m.role === 'assistant').slice(-12);
+    if (!rows.length) return '';
+    const lines = rows.map(
+      (m) => (m.role === 'user' ? '用户：' : '助手：') + m.text.replace(/\s+/g, ' ').trim().slice(0, 300),
+    );
+    return ('以下是上一个对话的摘要，请在此基础上继续：\n' + lines.join('\n')).slice(0, 2400);
+  }
+
+  private async newConversationWithSummary() {
+    const before = this.snapshot?.session_id;
+    const summary = this.summaryDraft();
+    await this.newConversation();
+    if (this.disposed) return;
+    const id = this.snapshot?.session_id;
+    if (!id || id === before || !summary) return;
+    this.unsent = { id: ++this.unsentCount, mode: 'agent', text: summary };
+    const record = ensureConversation(this.store, id, Date.now(), { source: 'ide' });
+    if (!record.customTitle) record.title = '续：' + autoTitle(summary.split('\n')[1] ?? '');
+    await this.persistStore();
+    this.render();
+  }
+
+  /** Webview 重新加载后要求下一次渲染带上完整历史列表。 */
+  webviewReady() {
+    this.postedConversationsKey = '';
+    this.render();
   }
 
   private event(frame: Frame, cursor: Cursor) {
@@ -451,58 +907,97 @@ export class Project {
     return false;
   }
 
-  private async refresh(initial?: Snapshot) {
+  private refresh(initial?: Snapshot): Promise<void> {
     const host = this.host;
-    if (!host?.ready || this.disposed) return;
+    if (!host?.ready || this.disposed) return Promise.resolve();
     if (this.refreshing) {
       this.requested = true;
-      return;
+      if (initial) this.pendingView = initial;
+      return this.refreshWait ?? Promise.resolve();
     }
     this.refreshing = true;
+    const run = this.refreshLoop(initial);
+    this.refreshWait = run;
+    return run;
+  }
+
+  private async refreshLoop(initial?: Snapshot) {
+    let next = initial;
     try {
-      const view = initial ?? (await host.snapshot());
-      const cards = await host.approvals(view);
-      const history = await host.history(view.session_id);
-      this.messages = withTurnUsage(history.flatMap(asMessage));
-      this.snapshot = view;
-      this.syncSessionModel();
-      await this.pollPlanning();
-      this.approvals = cards;
-      this.terminal?.refresh();
-      this.scheduleThumbnails();
-      this.busy = Boolean(view.active_turn);
-      if (this.error === this.rereadError) this.error = '';
-      this.rereadError = '';
-      this.lastEntry = history.at(-1)?.entry_id;
-      this.checkStarted(view);
-      if (!this.busy) {
-        this.partial = '';
-        this.tool = '';
-        const start = this.pending;
-        if (start && !this.submitting && this.review) {
-          this.pending = undefined;
-          if (start.session === view.session_id) {
-            const result = await this.review.collect(start).catch(() => undefined);
-            if (!result) this.error = '没有读到本轮的文件改动，请手动核对。';
-            if (result?.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
-            if (result?.open) this.reviewPath = result.open;
-            this.editor?.changed();
-          }
-        }
+      for (;;) {
+        await this.refreshOnce(next);
+        next = undefined;
+        if (this.disposed || !this.requested) break;
+        this.requested = false;
+        next = this.pendingView;
+        this.pendingView = undefined;
       }
-      await this.context.workspaceState.update(this.storageKey, {
-        session: view.session_id,
-        seq: view.watermark_seq,
-      });
-      this.render();
-      this.notifyInterruption(view);
     } finally {
       this.refreshing = false;
+      this.refreshWait = undefined;
       if (this.requested) {
         this.requested = false;
+        this.pendingView = undefined;
         this.schedule();
       }
     }
+  }
+
+  private async refreshOnce(initial?: Snapshot) {
+    const host = this.host;
+    if (!host?.ready || this.disposed) return;
+    const view = initial ?? (await host.snapshot());
+    const keepActive = this.adoptSession(view);
+    const cards = await host.approvals(view);
+    const history = await host.history(view.session_id);
+    if (this.snapshot?.session_id !== view.session_id) {
+      this.requested = true;
+      return;
+    }
+    const headers = await host.sessions().catch(() => []);
+    const stats = await host.sessionStats();
+    if (this.snapshot?.session_id !== view.session_id) {
+      this.requested = true;
+      return;
+    }
+    mergeHostSessions(this.store, headers, Date.now());
+    this.messages = withTurnUsage(history.flatMap(asMessage));
+    this.snapshot = view;
+    this.stats = stats;
+    this.syncSessionModel();
+    await this.pollPlanning();
+    this.approvals = cards;
+    this.terminal?.refresh();
+    this.scheduleThumbnails();
+    this.busy = Boolean(view.active_turn);
+    if (this.error === this.rereadError) this.error = '';
+    this.rereadError = '';
+    this.lastEntry = history.at(-1)?.entry_id;
+    this.checkStarted(view);
+    if (!this.busy) {
+      this.partial = '';
+      this.tool = '';
+      const start = this.pending;
+      const review = this.review;
+      if (start && !this.submitting && review) {
+        this.pending = undefined;
+        if (start.session === view.session_id) {
+          const result = await review.collect(start).catch(() => undefined);
+          if (!result) this.error = '没有读到本轮的文件改动，请手动核对。';
+          if (result?.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
+          if (result?.open) this.reviewPath = result.open;
+          this.editor?.changed();
+        }
+      }
+    }
+    this.updateActiveRecord(view, history, !keepActive);
+    await this.persistStore();
+    await this.context.workspaceState.update(this.storageKey, {
+      session: view.session_id,
+      seq: view.watermark_seq,
+    });
+    this.render();
+    this.notifyInterruption(view);
   }
 
   // A snapshot drops events the stream has not delivered yet, and so does a
@@ -1449,6 +1944,30 @@ export class Project {
       case 'returnToCheckpoint':
         if (isText(m.entry)) await this.returnToCheckpoint(m.entry);
         return;
+      case 'newConversation':
+        return this.newConversation();
+      case 'selectConversation':
+        if (isText(m.id)) await this.selectConversation(m.id);
+        return;
+      case 'closeConversation':
+        if (isText(m.id)) await this.closeConversation(m.id);
+        return;
+      case 'renameConversation':
+        if (isText(m.id) && isText(m.name)) await this.renameConversation(m.id, m.name);
+        return;
+      case 'archiveConversation':
+        if (isText(m.id)) await this.archiveConversation(m.id, m.archived !== false);
+        return;
+      case 'deleteConversation':
+        if (isText(m.id)) await this.deleteConversation(m.id);
+        return;
+      case 'forkConversation':
+        if (isText(m.entry)) await this.forkConversation(m.entry);
+        return;
+      case 'compactConversation':
+        return this.compactConversation();
+      case 'newConversationWithSummary':
+        return this.newConversationWithSummary();
       case 'conversationAction':
         return conversationAction(
           m,
@@ -1544,6 +2063,44 @@ export class Project {
     const work = this.work;
     const running = this.busy || this.submitting;
     const changes = [...(this.review?.changes.values() ?? [])];
+    const conversationId = this.snapshot?.session_id || this.store.active;
+    const activeRecord = findConversation(this.store, conversationId);
+    const convKey =
+      this.store.items
+        .map((c) =>
+          [c.id, c.title, c.updatedAt, c.changedFiles, c.status, c.archived ? 1 : 0, c.source].join(':'),
+        )
+        .join('|') +
+      '#' +
+      this.store.tabs.join(',') +
+      '#' +
+      this.store.active;
+    let conversations: ConversationItem[] | undefined;
+    if (convKey !== this.postedConversationsKey) {
+      this.postedConversationsKey = convKey;
+      this.postedConversations = this.store.items.map((c) => ({
+        id: c.id,
+        title: c.title,
+        updatedAt: c.updatedAt,
+        changedFiles: c.changedFiles,
+        status: c.status,
+        archived: c.archived,
+        source: c.source,
+      }));
+      conversations = this.postedConversations;
+    }
+    const tabs = this.store.tabs
+      .map((id) => findConversation(this.store, id))
+      .filter((item): item is ConversationRecord => item !== undefined)
+      .map((item) => ({ id: item.id, title: item.title, status: item.status }));
+    const usage = this.stats?.contextUsage;
+    const contextUsage = usage
+      ? {
+          tokens: usage.tokens ?? 0,
+          contextWindow: usage.context_window ?? usage.contextWindow ?? 0,
+          percent: usage.percent ?? 0,
+        }
+      : undefined;
     this.panel.activity.render([
       ...(running ? [{ icon: 'sync~spin', label: 'Agent', detail: this.tool || '处理中' }] : []),
       ...this.approvals.map((a) => ({ icon: 'shield', label: '等待审批', detail: a.risk })),
@@ -1582,6 +2139,13 @@ export class Project {
       folder: this.name,
       scope: this.scope,
       projects: this.panel.projects,
+      conversationId,
+      conversationTitle: activeRecord?.title ?? DEFAULT_TITLE,
+      activeConversation: this.store.active,
+      conversationTabs: tabs,
+      ...(conversations ? { conversations } : {}),
+      contextUsage: agent ? contextUsage : undefined,
+      compacting: this.compacting,
       busy: agent ? running : work?.busy,
       planning: agent ? this.snapshot?.planning : undefined,
       dialogs: agent ? this.planningDialogs : [],
