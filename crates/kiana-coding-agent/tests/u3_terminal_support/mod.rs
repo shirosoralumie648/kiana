@@ -247,7 +247,7 @@ impl Terminal {
     }
 
     fn read_until(&mut self, deadline: Instant) -> bool {
-        let (master, output) = match self.master.as_ref() {
+        let (mut master, output) = match self.master.as_ref() {
             Some(master) => (master, &mut self.output),
             None => return false,
         };
