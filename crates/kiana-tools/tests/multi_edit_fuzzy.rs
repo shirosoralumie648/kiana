@@ -181,10 +181,12 @@ fn fuzzy_replacement_keeps_nesting_when_the_block_gets_simpler_or_deeper() {
         "def run():\n    if ready:\n        work_all(items)\n    finish()\n"
     );
 
-    let flat = "def run():\n    if ready:\n        work_all(items)   \n    finish()\n";
+    // 单独一行时，行尾多的空格不影响原样匹配；行中间多一个空格才会走模糊匹配。
+    let flat = "def run():\n    if ready:\n        work_all( items)\n    finish()\n";
     let FileEditOutcome::Applied(edit) = plan(flat, single, nested) else {
-        panic!("should match despite the trailing spaces");
+        panic!("should match despite the extra space");
     };
+    assert_eq!(edit.strategy, EditStrategy::Fuzzy);
     assert_eq!(
         edit.new_content,
         "def run():\n    if ready:\n        for item in items:\n            work(item)\n    finish()\n"
