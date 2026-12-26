@@ -171,8 +171,9 @@ impl AgentSession {
         kiana_ai::compat::reset_api_providers();
         let loader = self.loader();
         if loader.reload(None).await.is_ok() {
-            self.core
-                .reset_instruction_state(&loader.get_instructions());
+            let instructions = loader.get_instructions();
+            self.core.reset_instruction_state(&instructions);
+            self.core.reset_rule_state(&instructions);
         }
         let added_default_tools: Vec<String> = get_default_tools(&self.core)
             .into_iter()

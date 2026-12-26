@@ -301,14 +301,23 @@ impl Core {
                 tool_call_id,
                 tool_name,
                 args,
-            } if tool_name == "read" => self.remember_instruction_read(tool_call_id, args),
+            } if tool_name == "read" => {
+                self.remember_instruction_read(tool_call_id, args);
+                self.remember_rule_read(tool_call_id, args);
+            }
             AgentEvent::ToolExecutionEnd {
                 tool_call_id,
                 tool_name,
                 is_error,
                 ..
-            } if tool_name == "read" => self.finish_instruction_read(tool_call_id, *is_error),
-            AgentEvent::AgentEnd { .. } => self.clear_instruction_reads(),
+            } if tool_name == "read" => {
+                self.finish_instruction_read(tool_call_id, *is_error);
+                self.finish_rule_read(tool_call_id, *is_error);
+            }
+            AgentEvent::AgentEnd { .. } => {
+                self.clear_instruction_reads();
+                self.clear_rule_reads();
+            }
             _ => {}
         }
         // run 启动期间请求的 abort 在这里生效（before_agent_start 期间）。

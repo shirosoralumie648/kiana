@@ -404,6 +404,7 @@ impl Core {
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
         startup.phase("session").await;
+        let root_instructions = resource_loader.get_instructions();
         Ok(Core {
             provenance_sink: Mutex::default(),
             orchestration: Mutex::default(),
@@ -476,9 +477,8 @@ impl Core {
             run_sequence: AtomicU64::new(1),
             pending_memory_contexts: Mutex::new(Vec::new()),
             pending_instruction_overlays: Mutex::new(Vec::new()),
-            nested_instructions: Mutex::new(NestedInstructionState::new(
-                &resource_loader.get_instructions(),
-            )),
+            nested_instructions: Mutex::new(NestedInstructionState::new(&root_instructions)),
+            rules: Mutex::new(super::rules::rule_state(&root_instructions)),
             hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),
             hook_audit,
             read_state: read_registry(remote_tools.is_some()),
@@ -657,6 +657,7 @@ impl Core {
                 context.messages.push(overlay);
             }
         }
+        lock(&self.rules).clear_pending_visible();
     }
 
     // -- 会话访问 -----------------------------------------------------------

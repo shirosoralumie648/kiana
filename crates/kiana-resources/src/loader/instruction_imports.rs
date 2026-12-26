@@ -213,7 +213,8 @@ impl ImportRoots {
     }
 
     fn allows_private_path(&self, path: &Path, scope: InstructionOrigin) -> bool {
-        (scope == InstructionOrigin::User || !is_under(path, &self.agent))
+        let user_scope = matches!(scope, InstructionOrigin::User | InstructionOrigin::UserRule);
+        (user_scope || !is_under(path, &self.agent))
             && (scope == InstructionOrigin::Managed || !is_under(path, &self.managed))
     }
 
@@ -225,7 +226,11 @@ impl ImportRoots {
 
     fn child_scope(&self, parent: InstructionOrigin, path: &Path) -> InstructionOrigin {
         match parent {
-            InstructionOrigin::User if is_under(path, &self.agent) => InstructionOrigin::User,
+            InstructionOrigin::User | InstructionOrigin::UserRule
+                if is_under(path, &self.agent) =>
+            {
+                parent
+            }
             InstructionOrigin::Managed if is_under(path, &self.managed) => {
                 InstructionOrigin::Managed
             }

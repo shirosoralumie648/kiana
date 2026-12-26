@@ -441,6 +441,7 @@ pub(crate) struct Core {
     /// 子目录指令随会话保留，`reload` 后重新发现。
     pending_instruction_overlays: Mutex<Vec<PendingMemoryContext>>,
     nested_instructions: Mutex<nested_instructions::NestedInstructionState>,
+    rules: Mutex<rules::RuleState>,
     /// settings/env 是否显式关闭了权限检查（`permissions.off`）。
     permissions_disabled: bool,
     /// CLI `--yes`：没有外部审批处理器时自动批准 `Ask`。
@@ -741,10 +742,8 @@ pub use setup::session_config_diagnostics;
 pub(crate) use setup::{
     PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
 };
-use setup::{
-    PendingRecoveryAttachment, SessionHookAudit, output_language_from,
-    wrap_stream_with_session_policy,
-};
+use setup::{PendingRecoveryAttachment, SessionHookAudit};
+use setup::{output_language_from, wrap_stream_with_session_policy};
 
 mod accessors;
 mod agent_events;
@@ -796,6 +795,7 @@ mod plan_artifacts;
 mod plan_state;
 mod plan_tools;
 mod pm_tools;
+mod rules;
 use plan_artifacts::{
     assistant_error_is_retryable, plan_state_from_entries, skill_reader_for_tools,
     stop_reason_label, transcript_for_context,
