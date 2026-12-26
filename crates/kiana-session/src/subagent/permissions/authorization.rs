@@ -2,8 +2,31 @@
 
 use kiana_policy::PermissionEngine;
 use kiana_policy::cedar_engine::CedarPrincipal;
+use kiana_policy::{PermissionRule, RuleDecision};
 
-use super::SubagentPermissionContext;
+use super::{SubagentPermissionContext, ToolPattern, ToolPermissionSet};
+
+/// 内置只读扩展工具（如 `git_diff`、`git_status`）在权限引擎里属于
+/// `ActionKind::Other`：`ReadOnly` 兜底拒绝，`Default` 转 `Ask`（headless 子代理再转
+/// 拒绝）。对已经在子代理 allowlist 内、且未被 `disallowedTools` 排除的这类工具
+/// 追加普通 Allow 规则，让只读审查助手真正能读到 diff。
+/// 父/策略的显式 Deny 与 Ask 规则仍然优先，工具集合检查也照旧执行。
+pub(super) fn read_only_extension_allow_rules(
+    tools: &ToolPermissionSet,
+    denied: &[ToolPattern],
+) -> Vec<PermissionRule> {
+    ["git_diff", "git_status"]
+        .into_iter()
+        .map(super::CanonicalToolId::parse)
+        .filter(|id| tools.allows(id))
+        .filter(|id| !denied.iter().any(|p| p.matches(id, &id.raw_name())))
+        .map(|id| PermissionRule::Tool {
+            pattern: id.raw_name(),
+            decision: RuleDecision::Allow,
+            reason: Some("Read-only subagent git inspection tool".to_owned()),
+        })
+        .collect()
+}
 
 impl SubagentPermissionContext {
     pub(in crate::subagent) fn with_tool_authorization(

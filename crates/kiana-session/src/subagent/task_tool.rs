@@ -242,6 +242,39 @@ fn parse_request(params: &Value) -> Result<TaskRequest, AgentToolError> {
             "acceptance_criteria is required: state deterministic checks (e.g.              `tests_passed:cargo test`, `file:src/lib.rs exists`) so the result can be verified",
         ));
     }
+    let thoroughness = params
+        .get("thoroughness")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|level| !level.is_empty())
+        .map(|level| match level {
+            "quick" | "medium" | "thorough" => Ok(level.to_string()),
+            other => Err(tool_error(format!(
+                "thoroughness must be quick, medium, or thorough (got `{other}`)"
+            ))),
+        })
+        .transpose()?;
+    let prompt = if let Some(level) = thoroughness {
+        let label = match subagent_type.as_deref() {
+            Some("explore") | None => level.as_str(),
+            Some(other) => {
+                return Err(tool_error(format!(
+                    "thoroughness is only supported by the explore subagent, not `{other}`"
+                )));
+            }
+        };
+        let trimmed = prompt.trim_start();
+        let body = trimmed
+            .strip_prefix("Thoroughness: ")
+            .map_or(trimmed, |rest| {
+                rest.split_once('\n')
+                    .map_or("", |(_, tail)| tail)
+                    .trim_start()
+            });
+        format!("Thoroughness: {label}\n\n{body}")
+    } else {
+        prompt
+    };
     Ok(TaskRequest {
         sub_pm: params
             .get("sub_pm")
@@ -459,7 +492,12 @@ pub fn task_parameters_schema() -> Value {
             },
             "subagent_type": {
                 "type": "string",
-                "description": "Agent profile name to run. Defaults to general-purpose. Built-in profiles: general-purpose (full inherited tool set for research or implementation), explore (read-only codebase search), plan (read-only implementation planning), reviewer (read-only review with severity-tagged findings). Custom profiles loaded from agent definition files are also accepted."
+                "description": "Agent profile name to run. Defaults to general-purpose. Built-in profiles: general-purpose (full inherited tool set for research or implementation), explore (read-only codebase search; accepts thoroughness), plan (read-only implementation planning), reviewer (read-only review with git_diff/git_status and severity-tagged findings). Custom profiles loaded from agent definition files are also accepted."
+            },
+            "thoroughness": {
+                "type": "string",
+                "enum": ["quick", "medium", "thorough"],
+                "description": "Explore thoroughness level: quick for fast direct hits, medium (default) for definitions plus direct callers, thorough for exhaustive cross-module search. Only valid with subagent_type explore."
             },
             "sub_pm": {
                 "type": "object", "additionalProperties": false,
@@ -497,7 +535,7 @@ const TASK_TOOL_GUIDELINES: &[&str] = &[
     "Write the prompt as a complete brief: the subagent has not seen the parent conversation",
     "Give the subagent concrete success criteria and say what to report back",
     "Always pass deterministic acceptance_criteria; without them the delegation is rejected",
-    "Pick subagent_type by task nature: explore for read-only retrieval, plan for implementation \
+    "Pick subagent_type by task nature: explore for read-only retrieval (set thoroughness quick/medium/thorough), plan for implementation \
      planning, reviewer for review, general-purpose when the task needs write or execution tools",
     "Do not delegate understanding of your own task; delegate a well-scoped piece of work",
 ];

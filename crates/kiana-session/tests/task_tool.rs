@@ -1234,3 +1234,164 @@ async fn idle_pm_delivers_a_background_verdict_once_only_in_the_originating_home
     })
     .await;
 }
+
+#[tokio::test]
+async fn explore_thoroughness_and_builtin_prompts_reach_child_requests() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let user_texts = Arc::new(Mutex::new(Vec::new()));
+        let system_prompts = Arc::new(Mutex::new(Vec::new()));
+        let stream = kiana_session::agent_session::stream_simple_stream_fn();
+        let (u_record, s_record) = (Arc::clone(&user_texts), Arc::clone(&system_prompts));
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string(), "read".to_string()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            stream_fn: Some(Arc::new(move |model, context, options| {
+                u_record
+                    .lock()
+                    .unwrap()
+                    .push(user_texts_in_context(&context.0));
+                s_record
+                    .lock()
+                    .unwrap()
+                    .push(get_current_system_prompt(&context.0.messages));
+                stream(model, context, options)
+            })),
+            ..Default::default()
+        })
+        .await;
+        std::fs::write(harness.temp_dir.path().join("acceptance.txt"), "ok")
+            .expect("acceptance fixture");
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "quick search",
+                    "prompt": "Find where settings are loaded.",
+                    "subagent_type": "explore",
+                    "thoroughness": "quick",
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
+                }),
+            ),
+            text_message("explore child result"),
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "review changes",
+                    "prompt": "Review the change.",
+                    "subagent_type": "reviewer",
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
+                }),
+            ),
+            text_message("review child result"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let user_texts = user_texts.lock().unwrap();
+        assert!(
+            user_texts.iter().flatten().any(|text| {
+                text.starts_with("Thoroughness: quick\n\n")
+                    && text.contains("Find where settings are loaded.")
+            }),
+            "explore user prompt must carry the requested thoroughness: {user_texts:?}"
+        );
+        let systems = system_prompts.lock().unwrap();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        for marker in [
+            "You are the built-in `explore` subagent",
+            "You are the built-in `reviewer` subagent",
+        ] {
+            let prompt = systems
+                .iter()
+                .find(|prompt| prompt.contains(marker))
+                .unwrap_or_else(|| panic!("missing child system prompt for {marker}"));
+            assert!(prompt.starts_with("<environment>\n"));
+            assert!(prompt.contains(&format!(
+                "Working directory: {}",
+                harness.session.session_manager().get_cwd()
+            )));
+            assert!(prompt.contains(&format!("Current date: {today}\n")));
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[test]
+#[test]
+fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
+    use kiana_policy::{PermissionMode, PermissionPolicy, RuleDecision};
+    use serde_json::json;
+
+    let cwd = std::env::temp_dir();
+    let request = |tool: &str| {
+        kiana_policy::PermissionRequest::from_tool_call_with(
+            tool,
+            &json!({"scope": "all"}),
+            cwd.clone(),
+            false,
+        )
+    };
+    let tools = kiana_session::subagent::ToolPermissionSet::from_ids(
+        ["read", "git_status", "git_diff"]
+            .into_iter()
+            .map(kiana_session::subagent::CanonicalToolId::parse)
+            .collect::<Vec<_>>(),
+    );
+    let context = kiana_session::subagent::SubagentPermissionContext::new(
+        None,
+        PermissionMode::Default,
+        Some(PermissionMode::ReadOnly),
+        cwd.clone(),
+        tools.clone(),
+        Vec::new(),
+        kiana_session::subagent::SubagentApprovalMode::Headless,
+    );
+    for tool in ["git_status", "git_diff"] {
+        assert!(context.evaluate(&request(tool)).is_allow(), "{tool}");
+    }
+    for tool in ["write", "edit", "bash"] {
+        assert!(context.evaluate(&request(tool)).is_deny(), "{tool}");
+    }
+
+    // 不在 allowlist 或被 disallowedTools 排除时不注入规则、也不能调用。
+    let narrowed = kiana_session::subagent::SubagentPermissionContext::new(
+        None,
+        PermissionMode::Default,
+        Some(PermissionMode::ReadOnly),
+        cwd.clone(),
+        kiana_session::subagent::ToolPermissionSet::from_ids([
+            kiana_session::subagent::CanonicalToolId::parse("git_diff"),
+        ]),
+        vec![kiana_session::subagent::ToolPattern::new("git_diff")],
+        kiana_session::subagent::SubagentApprovalMode::Headless,
+    );
+    assert!(narrowed.evaluate(&request("git_diff")).is_deny());
+    assert!(narrowed.evaluate(&request("git_status")).is_deny());
+
+    // 父策略的显式 Deny / Ask 规则优先于注入的普通 Allow。
+    let mut parent_policy = PermissionPolicy::new(PermissionMode::ReadOnly, cwd.clone());
+    parent_policy
+        .rules
+        .push(kiana_policy::PermissionRule::Tool {
+            pattern: "git_diff".to_string(),
+            decision: RuleDecision::Deny,
+            reason: Some("parent denies diff".to_string()),
+        });
+    let denied_by_parent = kiana_session::subagent::SubagentPermissionContext::new(
+        Some(&parent_policy),
+        PermissionMode::ReadOnly,
+        Some(PermissionMode::ReadOnly),
+        cwd,
+        tools,
+        Vec::new(),
+        kiana_session::subagent::SubagentApprovalMode::Headless,
+    );
+    assert!(denied_by_parent.evaluate(&request("git_diff")).is_deny());
+    assert!(denied_by_parent.evaluate(&request("git_status")).is_allow());
+}

@@ -123,17 +123,22 @@ impl SubagentPermissionContext {
     ) -> Self {
         let workspace_root = workspace_root.into();
         let mode = stricter_mode(parent_mode, requested_mode.unwrap_or(parent_mode));
-        let engine = match parent_policy {
-            Some(policy) => {
-                let mut policy = policy.clone();
-                policy.mode = mode;
-                if policy.workspace_roots.is_empty() {
-                    policy.workspace_roots.push(workspace_root.clone());
-                }
-                Some(PermissionEngine::new(policy))
+        let allow_rules = authorization::read_only_extension_allow_rules(&tools, &denied);
+        let policy_with_rules = |mut policy: PermissionPolicy| {
+            policy.mode = mode;
+            if policy.workspace_roots.is_empty() {
+                policy.workspace_roots.push(workspace_root.clone());
             }
+            policy.rules.extend(allow_rules.clone());
+            policy
+        };
+        let engine = match parent_policy {
+            Some(policy) => Some(PermissionEngine::new(policy_with_rules(policy.clone()))),
             None => requested_mode.map(|_| {
-                PermissionEngine::new(PermissionPolicy::new(mode, workspace_root.clone()))
+                PermissionEngine::new(policy_with_rules(PermissionPolicy::new(
+                    mode,
+                    workspace_root.clone(),
+                )))
             }),
         };
         Self {

@@ -26,7 +26,7 @@ IDE 集成用于编辑器上下文、差异确认和诊断。Git 集成提供本
 /security-review [--scope uncommitted|base:<ref>|commit:<sha>|path:<spec>] [--effort low|medium|high] [--fix] [--gate]
 ```
 
-两条命令都在本地会话启动只读的内置 `reviewer` 子代理，把有上限的 Git 状态和补丁放进提示。子代理使用 `read`、`ls`、`grep`、`find`。`--effort` 控制检查深度，省略时使用 `review.defaultEffort`。参数无效、Git 查询失败或子代理结果无法解析时返回错误。审查期间取消会报告 `review cancelled`，并跳过记录写入。
+两条命令都在本地会话启动只读的内置 `reviewer` 子代理，把有上限的 Git 状态和补丁放进提示。子代理使用 `read`、`ls`、`grep`、`find`，并在会话提供时加上只读 `git_status` 和 `git_diff`。`--effort` 控制检查深度，省略时使用 `review.defaultEffort`。参数无效、Git 查询失败或子代理结果无法解析时返回错误。审查期间取消会报告 `review cancelled`，并跳过记录写入。
 
 | 范围 | 审查内容 |
 | --- | --- |
