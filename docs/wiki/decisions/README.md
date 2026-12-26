@@ -16,6 +16,7 @@
 | [ADR-020](ADR-020-ACCOUNT-PM.md) | 账号管家、设备派工、存储和审批 | 对照[多设备运行路径](../17-account-pm.md)和两套部署测试 |
 | [ADR-021](ADR-021-KIANA-IDE.md) | Kiana IDE 的 Code - OSS 上游、桌面核心、审批和事件恢复 | 对照 [Linux 安装包与真实窗口测试](../../../.github/workflows/ide.yml) |
 | [ADR-022](ADR-022-LEGACY-WIDGETS.md) | 移除未承诺的旧界面组件兼容层 | 独立 UI 基础控件和 headless SDK 保留 |
+| [ADR-023](ADR-023-CLOUD-EPHEMERAL-EXECUTION.md) | 云端临时执行环境（提议设计稿，默认关闭） | 仅设计稿，未批准实装、未实装；修订 ADR-020 与开通付费预算均待用户拍板（关联 #187、#552） |
 
 ## Work 领域决策记录
 
