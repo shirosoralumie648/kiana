@@ -1,5 +1,6 @@
 //! The live preview never replaces the actual tool result in history.
 use super::*;
+use crate::terminal_ui::diff_preview;
 
 fn search_summary(body: &str) -> String {
     let mut files = HashSet::new();
@@ -26,49 +27,22 @@ fn search_summary(body: &str) -> String {
 }
 
 fn diff(item: &Value, t: Theme, width: usize, lines: &mut Vec<String>) {
-    let (mut added, mut removed, mut total) = (0usize, 0usize, 0usize);
-    let mut preview = Vec::new();
-    for change in item["changes"].as_array().into_iter().flatten() {
-        let new = change["kind"]["type"] == "add";
-        for line in text(&change["diff"]).lines() {
-            // Unified-diff metadata is not a source line. Added files carry
-            // raw content instead, where the same text may be literal.
-            if !new && line == "\\ No newline at end of file" {
-                continue;
-            }
-            total += 1;
-            let color = if new || line.starts_with('+') {
-                added += 1;
-                Mint
-            } else if line.starts_with('-') {
-                removed += 1;
-                Red
-            } else {
-                Hint
-            };
-            if preview.len() < 8 {
-                let raw = if new {
-                    format!("+{line}")
-                } else {
-                    line.to_owned()
-                };
-                preview.push(format!("   {}", t.ink(color, &clip(&literal(&raw), width))));
-            }
-        }
-    }
-    if total == 0 {
+    let changes = diff_preview::parse_changes(item);
+    let has_error = changes.iter().any(|change| change.error.is_some());
+    let has_diff = changes.iter().any(|change| change.diff.is_some());
+    if !has_error && !has_diff {
         return;
     }
-    lines.push(format!(
-        "   {}",
-        t.ink(Hint, &clip(&format!("+{added} −{removed}"), width))
-    ));
-    lines.extend(preview);
-    if total > 8 {
+    let rendered = diff_preview::render_compact(t, &changes, width, false, false);
+    let (added, removed) = diff_preview::counts(&changes);
+    if has_diff {
         lines.push(format!(
             "   {}",
-            t.ink(Hint, &clip(&format!("还有 {} 行 ▸", total - 8), width))
+            t.ink(Hint, &clip(&format!("+{added} −{removed}"), width))
         ));
+    }
+    for line in rendered {
+        lines.push(format!("   {line}"));
     }
 }
 

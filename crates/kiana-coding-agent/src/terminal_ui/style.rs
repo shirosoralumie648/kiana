@@ -107,6 +107,18 @@ impl Theme {
         )
     }
 
+    /// 行内改动标记：有色终端用反显，无色终端用下划线，不只靠颜色。
+    pub(crate) fn changed(self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        if self == Self::Plain {
+            format!("\x1b[4m{text}\x1b[24m")
+        } else {
+            format!("\x1b[7m{text}\x1b[27m")
+        }
+    }
+
     fn bg(self, paper: Paper) -> String {
         let (dark, light) = match paper {
             Base => ((0x10141a, 233, 30), (0xffffff, 231, 97)),

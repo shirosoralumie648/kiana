@@ -2,6 +2,7 @@
 //! id and decision scope even with concurrent tools or a late cancellation.
 use super::*;
 use crate::terminal_ui::{
+    diff_preview,
     menu::{self, Choice},
     prose,
     style::*,
@@ -24,6 +25,10 @@ pub(super) struct Dialog {
     pub(super) input: Editor,
     scroll: usize,
     max_scroll: usize,
+    page_height: usize,
+    preview: Option<Vec<diff_preview::FileChange>>,
+    preview_full: bool,
+    preview_overflow: bool,
     visible: bool,
     answers: Value,
     guard: ApprovalGuard,
@@ -31,6 +36,7 @@ pub(super) struct Dialog {
 
 mod approval;
 mod hints;
+mod preview;
 pub(crate) mod project;
 use approval::{ApprovalGuard, Scope, permission_reason, read_action};
 pub(in crate::agent_tui) use approval::{DraftRoute, IDLE_HOLD, draft_typing_key, type_draft_key};
@@ -45,7 +51,7 @@ impl Dialog {
     ) -> Option<Self> {
         let p = &packet["params"];
         let method = packet["method"].as_str()?;
-        let mut action = Self::approval_action(method, p, source, feed, cwd, locale)?;
+        let (mut action, preview) = Self::approval_action(method, p, source, feed, cwd, locale)?;
         let mut scope = Scope::default();
         let mut questions = p["questions"].as_array().cloned().unwrap_or_default();
         if let Some((header, _, _)) = &mut action {
@@ -126,6 +132,10 @@ impl Dialog {
                 .into(),
             scroll: 0,
             max_scroll: 0,
+            page_height: 0,
+            preview,
+            preview_full: false,
+            preview_overflow: false,
             visible: false,
             answers: json!({}),
             guard: ApprovalGuard::default(),
@@ -138,7 +148,21 @@ impl Dialog {
         feed: &Feed,
         cwd: &str,
         locale: Locale,
-    ) -> Option<Option<(String, String, String)>> {
+    ) -> Option<(
+        Option<(String, String, String)>,
+        Option<Vec<diff_preview::FileChange>>,
+    )> {
+        if method == "item/fileChange/requestApproval" {
+            let changes = feed.diff(&p["itemId"])?;
+            return Some((
+                Some((
+                    locale.text("native.approval.file"),
+                    cwd.into(),
+                    String::new(),
+                )),
+                Some(changes),
+            ));
+        }
         let action = match method {
             "item/commandExecution/requestApproval" => {
                 let header = if source["worker"] == true {
@@ -152,11 +176,6 @@ impl Dialog {
                     p["command"].as_str()?.to_owned(),
                 ))
             }
-            "item/fileChange/requestApproval" => Some((
-                locale.text("native.approval.file"),
-                cwd.into(),
-                feed.diff(&p["itemId"])?,
-            )),
             "item/mcp/requestApproval" => {
                 let tool = p["tool"].as_str()?;
                 Some((
@@ -189,7 +208,7 @@ impl Dialog {
             "item/tool/requestUserInput" => None,
             _ => return None,
         };
-        Some(action)
+        Some((action, None))
     }
 
     fn q(&self) -> &Value {
@@ -235,12 +254,27 @@ impl Dialog {
             return None;
         }
         if is("pageUp") || is("pageDown") {
-            let step = rows.saturating_sub(13).max(1);
-            self.scroll = if is("pageUp") {
-                self.scroll.saturating_sub(step)
+            let step = if self.page_height > 0 {
+                self.page_height
             } else {
-                self.scroll.saturating_add(step).min(self.max_scroll)
+                rows.saturating_sub(13).max(1)
             };
+            if is("pageDown")
+                && self.preview.is_some()
+                && self.preview_overflow
+                && !self.preview_full
+            {
+                // 首屏只是按块压缩的概览，翻页后从完整内容的第一行开始，
+                // 之后每次按可见高度前进，保证能翻到完整内容的每一页。
+                self.preview_full = true;
+                self.scroll = 0;
+            } else {
+                self.scroll = if is("pageUp") {
+                    self.scroll.saturating_sub(step)
+                } else {
+                    self.scroll.saturating_add(step).min(self.max_scroll)
+                };
+            }
         } else if self.action.is_some() {
             return self.approval_key(key, now);
         } else if is("up") || is("down") || is("tab") || is("shift+tab") {
@@ -319,7 +353,7 @@ impl Dialog {
         choices
     }
 
-    fn body(&self, t: Theme, w: usize, choices: &[Choice]) -> Vec<String> {
+    fn body(&self, t: Theme, w: usize, choices: &[Choice], preview: &[String]) -> Vec<String> {
         let mut body = vec![];
         if let Some((_, cwd, operation)) = &self.action {
             let label = if self.scope.project {
@@ -331,7 +365,11 @@ impl Dialog {
                 &format!("{} {}", self.locale.text(label), feed::literal(cwd)),
                 w,
             ));
-            body.extend(prose::code(t, &feed::literal(operation), w));
+            if self.preview.is_some() {
+                body.extend(preview.iter().cloned());
+            } else {
+                body.extend(prose::code(t, &feed::literal(operation), w));
+            }
         }
         if let Some(q) = self.q()["question"].as_str().filter(|s| !s.is_empty()) {
             if self.plan {
@@ -446,11 +484,6 @@ impl Dialog {
         mut context: Vec<String>,
     ) -> String {
         let total_rows = rows;
-        let rows = if self.action.is_some() {
-            rows.min(12)
-        } else {
-            rows
-        };
         let top = total_rows - rows;
         self.visible = cols >= 24 && rows >= 9;
         if self.visible && self.action.is_some() {
@@ -478,7 +511,6 @@ impl Dialog {
         hits.wheel(0, 0, w, rows, Target::DialogBody);
         let mut lines = self.heading(t, w, pending);
         let choices = self.list();
-        let body = self.body(t, w, &choices);
         let list = if choices.is_empty() || self.feedback || self.scope.editing {
             vec![]
         } else {
@@ -513,6 +545,9 @@ impl Dialog {
         let height = rows.saturating_sub(
             lines.len() + list.len() + writing.as_ref().map_or(0, |v| v.lines.len()) + 2,
         );
+        self.page_height = height;
+        let (body, overflow) = preview::body(self, t, w, &choices, height);
+        self.preview_overflow = overflow;
         self.max_scroll = body.len().saturating_sub(height);
         self.scroll = self.scroll.min(self.max_scroll);
         let start = self.scroll;
@@ -521,7 +556,7 @@ impl Dialog {
             format!(
                 " PgUp/PgDn 翻页   {}–{} / {} ",
                 start + 1,
-                start + height,
+                (start + height).min(body.len()),
                 body.len()
             )
         } else {

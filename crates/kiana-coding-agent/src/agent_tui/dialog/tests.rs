@@ -240,3 +240,262 @@ fn domain_approval_keys_pick_session_project_and_feedback() {
         json!({"decision":"decline","reason":"不"})
     );
 }
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn frame_rows(raw: &str, rows: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(rows);
+    for index in 1..=rows {
+        let marker = format!("\x1b[{index};1H");
+        let start = raw
+            .find(&marker)
+            .map(|at| at + marker.len())
+            .unwrap_or(raw.len());
+        let end = if index == rows {
+            raw[start..]
+                .find("\x1b[?2026l")
+                .map(|at| start + at)
+                .unwrap_or(raw.len())
+        } else {
+            let next = format!("\x1b[{};1H", index + 1);
+            raw[start..]
+                .find(&next)
+                .map(|at| start + at)
+                .unwrap_or(raw.len())
+        };
+        out.push(strip_ansi(&raw[start..end]));
+    }
+    out
+}
+
+/// 准备一个带真实文件的审批卡：工具启动事件同时进入 Events 和 Feed，
+/// 这样 fileChange 请求能拿到按整份文件算出来的预览。
+fn file_dialog(files: &[(&str, &str)], tool: &str, args: Value) -> (tempfile::TempDir, Dialog) {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in files {
+        let path = dir.path().join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+    let cwd = dir.path().to_str().unwrap();
+    let mut client = Events::default();
+    client.set_cwd(cwd);
+    client.start("session", "turn");
+    let start = client.event(&json!({
+        "type":"tool_execution_start","toolCallId":"call-1","toolName":tool,"args":args.clone()
+    }));
+    let mut feed = Feed::default();
+    feed.update("item/started", &start[0]["params"]);
+    let event = json!({
+        "type":"extension_ui_request","method":"permission_card","id":"approve",
+        "toolName":tool,"args":args,"cwd":cwd,"decisionReason":"Ask"
+    });
+    let request = client.event(&event);
+    let dialog = Dialog::new(&request[0], &event, &feed, cwd, Locale::default()).unwrap();
+    (dir, dialog)
+}
+
+fn assert_frame_fits(raw: &str, rows: usize, cols: usize) {
+    for line in frame_rows(raw, rows) {
+        assert!(
+            kiana_tui::text::visible_width(&line) <= cols,
+            "{cols} 列超宽：{line:?}"
+        );
+    }
+}
+
+#[test]
+fn readme_example_preview_shows_real_lines_at_25_60_and_120_columns() {
+    let args = json!({
+        "path":"README.md",
+        "edits":[{"oldText":"Hello","newText":"Hello Kiana"}]
+    });
+    for (cols, rows) in [(25, 24), (60, 16), (120, 16)] {
+        let (_dir, mut dialog) = file_dialog(
+            &[("README.md", "# Hello Kiana Kiana\n")],
+            "edit",
+            args.clone(),
+        );
+        let raw = dialog.render(Theme::Plain, cols, rows, 1);
+        assert!(raw.contains("\x1b[4m"), "{cols} 列应给改动的字加下划线");
+        assert!(raw.contains("\x1b[24m"), "{cols} 列下划线应结束");
+        let screen = strip_ansi(&raw);
+        if cols == 25 {
+            // 窄屏会把长行折成多行，但新增行和删除行的内容都不能被截掉。
+            assert!(screen.contains("1   - # Hello"), "{screen}");
+            assert!(screen.contains("  1 + # Hello"), "{screen}");
+            assert!(screen.contains("Kiana Kiana Kiana"), "{screen}");
+        } else {
+            assert!(screen.contains("1   - # Hello Kiana Kiana"), "{screen}");
+            assert!(
+                screen.contains("  1 + # Hello Kiana Kiana Kiana"),
+                "{screen}"
+            );
+        }
+        assert_frame_fits(&raw, rows, cols);
+    }
+}
+
+#[test]
+fn long_change_keeps_one_removed_and_added_line_per_page_at_25_60_and_120_columns() {
+    let old: String = (0..40).map(|i| format!("line-{i:02}-000000\n")).collect();
+    let new = old.to_uppercase();
+    let args = json!({
+        "path":"long.txt",
+        "edits":[{"oldText":old,"newText":new}]
+    });
+    for (cols, rows) in [(25, 24), (60, 16), (120, 16)] {
+        let (_dir, mut dialog) = file_dialog(&[("long.txt", old.as_str())], "edit", args.clone());
+        let raw = dialog.render(Theme::Plain, cols, rows, 1);
+        let screen = strip_ansi(&raw);
+        assert!(screen.contains("line-00-000000"), "{cols}: {screen}");
+        assert!(screen.contains("LINE-00-000000"), "{cols}: {screen}");
+        assert!(screen.contains("还有"), "{cols}: {screen}");
+        assert!(screen.contains("PgDn"), "{cols}: {screen}");
+        assert_eq!(dialog.page_height, rows - 6, "{cols}");
+        assert!(dialog.preview_overflow, "{cols}");
+        assert!(!dialog.preview_full, "{cols}");
+        assert_frame_fits(&raw, rows, cols);
+
+        // 第一次 PgDn 从完整内容的开头看起，之后按可见高度翻页。
+        dialog.key("\x1b[6~", rows);
+        assert!(dialog.preview_full, "{cols}");
+        assert_eq!(dialog.scroll, 0, "{cols}");
+        let raw = dialog.render(Theme::Plain, cols, rows, 1);
+        let screen = strip_ansi(&raw);
+        if cols == 25 {
+            assert!(screen.contains("1–"), "{cols}: {screen}");
+        } else {
+            assert!(
+                screen.contains(&format!("1–{} /", rows - 6)),
+                "{cols}: {screen}"
+            );
+        }
+        assert_frame_fits(&raw, rows, cols);
+
+        dialog.key("\x1b[6~", rows);
+        assert_eq!(dialog.scroll, rows - 6, "{cols}");
+        let raw = dialog.render(Theme::Plain, cols, rows, 1);
+        let screen = strip_ansi(&raw);
+        if cols == 25 {
+            assert!(screen.contains("19–"), "{cols}: {screen}");
+        } else {
+            assert!(
+                screen.contains(&format!("{}–{} /", rows - 5, 2 * (rows - 6))),
+                "{cols}: {screen}"
+            );
+        }
+        assert_frame_fits(&raw, rows, cols);
+
+        // 一直翻到最后一页，末尾新增行必须能看到。
+        let mut raw = dialog.render(Theme::Plain, cols, rows, 1);
+        for _ in 0..200 {
+            if dialog.scroll >= dialog.max_scroll {
+                break;
+            }
+            dialog.key("\x1b[6~", rows);
+            raw = dialog.render(Theme::Plain, cols, rows, 1);
+        }
+        let screen = strip_ansi(&raw);
+        assert!(screen.contains("LINE-39-000000"), "{cols}: {screen}");
+        assert_eq!(dialog.scroll, dialog.max_scroll, "{cols}");
+        assert_frame_fits(&raw, rows, cols);
+    }
+}
+
+#[test]
+fn multi_block_preview_keeps_both_blocks_visible_at_25_60_and_120_columns() {
+    let mut lines: Vec<String> = (0..40).map(|i| format!("line-{i:02}-000000\n")).collect();
+    lines[1] = "old-first-0000\n".into();
+    lines[30] = "old-second-000\n".into();
+    let content = lines.concat();
+    let args = json!({
+        "path":"blocks.txt",
+        "edits":[
+            {"oldText":"old-first-0000","newText":"new-first-0000"},
+            {"oldText":"old-second-000","newText":"new-second-000"}
+        ]
+    });
+    for (cols, rows) in [(25, 24), (60, 16), (120, 16)] {
+        let (_dir, mut dialog) =
+            file_dialog(&[("blocks.txt", content.as_str())], "edit", args.clone());
+        let raw = dialog.render(Theme::Plain, cols, rows, 1);
+        let screen = strip_ansi(&raw);
+        for text in [
+            "old-first-0000",
+            "new-first-0000",
+            "old-second-000",
+            "new-second-000",
+        ] {
+            assert!(screen.contains(text), "{cols} 列缺少 {text}: {screen}");
+        }
+        assert!(screen.contains("还有"), "{cols}: {screen}");
+        assert!(screen.contains("PgDn"), "{cols}: {screen}");
+        assert_frame_fits(&raw, rows, cols);
+    }
+}
+
+#[test]
+fn preview_failure_is_stated_on_the_card_without_a_fake_fragment() {
+    let args = json!({
+        "path":"notes.md",
+        "edits":[{"oldText":"absent","newText":"changed"}]
+    });
+    let (_dir, mut dialog) = file_dialog(&[("notes.md", "actual\n")], "edit", args);
+    let raw = dialog.render(Theme::Plain, 80, 24, 1);
+    let screen = strip_ansi(&raw);
+    assert!(screen.contains("无法预览：匹配失败："), "{screen}");
+    assert!(screen.contains("修改  notes.md"), "{screen}");
+    assert!(!screen.contains("@@"), "{screen}");
+    assert!(!screen.contains("1   -"), "{screen}");
+    assert!(!screen.contains("1   +"), "{screen}");
+    assert_frame_fits(&raw, 24, 80);
+}
+
+#[test]
+fn changed_words_are_underlined_without_color_and_reversed_with_color() {
+    let args = json!({
+        "path":"words.txt",
+        "edits":[{"oldText":"one","newText":"six"}]
+    });
+    let (_dir, mut plain) = file_dialog(&[("words.txt", "alpha one two\n")], "edit", args.clone());
+    let raw = plain.render(Theme::Plain, 60, 16, 1);
+    assert!(raw.contains("\x1b[4mone\x1b[24m"), "{raw}");
+    assert!(raw.contains("\x1b[4msix\x1b[24m"), "{raw}");
+    assert!(!raw.contains("\x1b[7m"), "{raw}");
+    let screen = strip_ansi(&raw);
+    assert!(screen.contains("1   - alpha one two"), "{screen}");
+    assert!(screen.contains("  1 + alpha six two"), "{screen}");
+    assert_frame_fits(&raw, 16, 60);
+
+    let (_dir, mut colored) = file_dialog(&[("words.txt", "alpha one two\n")], "edit", args);
+    let theme = Theme::Dark(kiana_tui::theme::TerminalColorMode::Ansi16);
+    let raw = colored.render(theme, 60, 16, 1);
+    assert!(raw.contains("\x1b[7mone\x1b[27m"), "{raw}");
+    assert!(raw.contains("\x1b[7msix\x1b[27m"), "{raw}");
+    let screen = strip_ansi(&raw);
+    assert!(screen.contains("1   - alpha one two"), "{screen}");
+    assert!(screen.contains("  1 + alpha six two"), "{screen}");
+    assert_frame_fits(&raw, 16, 60);
+}

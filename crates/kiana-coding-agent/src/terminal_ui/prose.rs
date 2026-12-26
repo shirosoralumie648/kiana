@@ -30,9 +30,9 @@ fn inline(theme: Theme, mut s: &str) -> String {
     out
 }
 
-// Reuse the diff engine's word boundaries, retaining Kiana's own line
-// colors. Reject any overlay which hides, rewrites or inserts visible text.
-fn word_overlay(mut plain: &str, mut styled: &str) -> Option<String> {
+// Keep only line-internal change markers on diff rows. Reject any overlay
+// which hides, rewrites or inserts visible text or uses other ANSI codes.
+pub(super) fn word_overlay(mut plain: &str, mut styled: &str) -> Option<String> {
     let mut result = String::with_capacity(plain.len());
     while let Some(at) = styled.find('\x1b') {
         let (visible, rest) = styled.split_at(at);
@@ -43,7 +43,7 @@ fn word_overlay(mut plain: &str, mut styled: &str) -> Option<String> {
             return None;
         }
         let (code, tail) = rest.split_at(len);
-        if matches!(code, "\x1b[7m" | "\x1b[27m") {
+        if matches!(code, "\x1b[7m" | "\x1b[27m" | "\x1b[4m" | "\x1b[24m") {
             result.push_str(code);
         }
         styled = tail;
@@ -55,23 +55,22 @@ fn word_overlay(mut plain: &str, mut styled: &str) -> Option<String> {
     Some(result)
 }
 
+fn is_diff(text: &str) -> bool {
+    let has_hunk = text.lines().any(|line| line.starts_with("@@ -"));
+    let has_row = text
+        .lines()
+        .any(|line| line.starts_with('+') || line.starts_with('-') || line.starts_with(' '));
+    has_hunk && has_row
+}
+
 pub(crate) fn code(theme: Theme, text: &str, width: usize) -> Vec<String> {
     let text = clean(text);
-    // Preserve all visible characters in a permission preview. The generic
-    // renderer can fold binary sections, so only accept a lossless overlay.
-    let text = if theme != Theme::Plain && text.contains("@@ -") && text.len() <= 512 * 1024 {
-        use kiana_tui::ui_kit::diff::{ConfigurableDiffOptions, render_diff_with_options};
-        let options = ConfigurableDiffOptions {
-            word_level: true,
-            context_lines: text.lines().count(),
-            show_line_numbers: false,
-            ..Default::default()
-        };
-        let overlay = render_diff_with_options(&text, &options);
-        word_overlay(&text, &overlay).unwrap_or(text)
-    } else {
-        text
-    };
+    // Preserve all visible characters in a permission preview. Unified diffs
+    // render through the shared preview renderer; every other text keeps the
+    // original gutter layout.
+    if is_diff(&text) && text.len() <= 512 * 1024 {
+        return super::diff_preview::render_text(theme, &text, width);
+    }
     text.split('\n')
         .flat_map(|line| {
             let tone = match line.chars().next() {
@@ -260,6 +259,51 @@ mod tests {
         assert!(word_overlay("-请输入密码继续\n+别隐藏本行", &styled).is_none());
         assert!(word_overlay("-请输入密码继续", &format!("{styled}...")).is_none());
         assert!(word_overlay("文件", "文\x1b").is_none());
+    }
+
+    #[test]
+    fn diff_style_accepts_underline_marks_for_no_color_terminals() {
+        let word = "\x1b[4m密码\x1b[24m";
+        let styled = format!("\x1b[31m-请输入{word}继续\x1b[39m");
+        assert_eq!(
+            word_overlay("-请输入密码继续", &styled).unwrap(),
+            format!("-请输入{word}继续")
+        );
+    }
+
+    #[test]
+    fn diff_code_shows_line_numbers_hides_headers_and_explains_newline_change() {
+        use kiana_tui::text::strip_terminal_sequences;
+
+        let diff = "--- notes.md\n+++ notes.md\n@@ -1,3 +1,3 @@\n one\n-two\n-three\n+TWO\n+three\n\\ No newline at end of file\n";
+        let rows = code(Theme::Plain, diff, 60);
+        let plain = strip_terminal_sequences(&rows.join("\n"));
+        assert!(plain.contains("1 1   one"), "{plain}");
+        assert!(plain.contains("2   - two"), "{plain}");
+        assert!(plain.contains(" 2 + TWO"), "{plain}");
+        assert!(plain.contains("3   - three"), "{plain}");
+        assert!(plain.contains(" 3 + three"), "{plain}");
+        assert!(plain.contains("文件末尾换行有变化"), "{plain}");
+        assert!(!plain.contains("@@"), "{plain}");
+        assert!(!plain.contains("--- notes.md"), "{plain}");
+        assert!(!plain.contains("+++ notes.md"), "{plain}");
+        assert!(!plain.contains("\\ No newline at end of file"), "{plain}");
+
+        let added =
+            "--- added.txt\n+++ added.txt\n@@ -0,0 +1,2 @@\n+\\ No newline at end of file\n+next\n";
+        let rows = code(Theme::Plain, added, 60);
+        let plain = strip_terminal_sequences(&rows.join("\n"));
+        assert!(plain.contains("+ \\ No newline at end of file"), "{plain}");
+        assert!(plain.contains("+ next"), "{plain}");
+    }
+
+    #[test]
+    fn non_diff_code_keeps_the_original_gutter_layout() {
+        let rows = code(Theme::Plain, "plain\ntext", 40);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("plain"));
+        assert!(rows[1].contains("text"));
+        assert!(!rows.join("").contains('\x1b'));
     }
 
     #[test]
