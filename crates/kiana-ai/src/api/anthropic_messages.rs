@@ -2049,11 +2049,11 @@ fn zero_usage() -> Usage {
 /// 判断 400 错误是否属于 strict 工具容量限制，且本次请求确实带了 strict:prefer 工具。
 fn strict_tools_exceeded(
     disable_preferred_strict_tools: bool,
-    built: &BuiltParams,
+    has_preferred_strict_tools: bool,
     message: &str,
 ) -> bool {
     !disable_preferred_strict_tools
-        && built.has_preferred_strict_tools
+        && has_preferred_strict_tools
         && [
             "The compiled grammar is too large",
             "Too many strict tools (",
@@ -2387,7 +2387,7 @@ async fn run_stream_inner(
                 // 时才降级；已降级过则跳过。
                 if strict_tools_exceeded(
                     disable_preferred_strict_tools,
-                    &built,
+                    built.has_preferred_strict_tools,
                     &last_error.message,
                 ) {
                     disable_preferred_strict_tools = true;
@@ -3896,9 +3896,7 @@ fn build_params(
             }
         } else if minimum_supported {
             let budget = lowest_reasoning_level(model)
-                .and_then(|level| {
-                    thinking_budget_for_model_level(model, level, options.thinking_budgets.as_ref())
-                })
+                .map(|level| thinking_budget_for_model_level(model, level, None))
                 .filter(|budget| *budget != 0)
                 .unwrap_or(1024);
             push(
