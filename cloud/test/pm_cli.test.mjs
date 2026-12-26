@@ -66,7 +66,9 @@ for(const storage of ['cloud','host']){
     assert.equal(missing.tickets[0].attention,'device_unavailable');
     assert.equal(a.model.workers,1);
     const chosen=await call(a,'choose',missing.tickets[0].taskId,'Builder','gallery','--wait');
-    assert.equal(chosen.tickets[0].state,'needs_review');
+    // Read-only questions get the shared answer criterion when no planner model runs.
+    assert.equal(chosen.tickets[0].state,'accepted');
+    assert.deepEqual(chosen.tickets[0].acceptanceCriteria,['run_answered:non_empty']);
     assert.equal(a.model.workers,2);
     await call(b,'prefer','gallery');
 
