@@ -27,11 +27,13 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -102,6 +104,30 @@ def discover_task_names(dataset: Path, limit: int | None, tasks_arg: list[str]) 
     return names
 
 
+def read_task_timeout(dataset: Path, task: str) -> int | float | None:
+    """读取任务自带的 [agent] timeout_sec，task 档据此计算总时间上限。"""
+    path = dataset / task / "task.toml"
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    agent = data.get("agent")
+    if not isinstance(agent, dict):
+        return None
+    value = agent.get("timeout_sec")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0:
+        return None
+    return int(numeric) if numeric.is_integer() else numeric
+
+
+def _format_timeout(value: int | float) -> str:
+    numeric = float(value)
+    return str(int(numeric)) if numeric.is_integer() else format(numeric, "g")
+
+
 def build_harbor_cmd(
     agent: str,
     dataset: Path,
@@ -118,6 +144,10 @@ def build_harbor_cmd(
     reasoning_effort: str,
     max_turns: int,
     trial_id: str | None = None,
+    eval_tier: str = "short",
+    task_timeout_sec: int | float | None = None,
+    max_cost_usd: float | None = None,
+    wiretap_dir: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
     for proxy_var in ("ALL_PROXY", "all_proxy"):
@@ -155,7 +185,22 @@ def build_harbor_cmd(
         env.setdefault("KIANA_BINARY", "/data/cargo-target/release/kiana")
         env.setdefault("KIANA_WIRETAP_TAG", "1")
         env["KIANA_THINKING"] = "off" if reasoning_effort == "none" else reasoning_effort
-        env["KIANA_MAX_TURNS"] = str(max_turns)
+        env["KIANA_TIER"] = eval_tier
+        if eval_tier == "task":
+            if task_timeout_sec is None:
+                raise ValueError(
+                    f"task tier requires task.toml [agent] timeout_sec for {agent} "
+                    f"on {task_names}"
+                )
+            env.pop("KIANA_MAX_TURNS", None)
+            env["KIANA_TASK_TIMEOUT_SEC"] = _format_timeout(task_timeout_sec)
+        else:
+            env["KIANA_MAX_TURNS"] = str(max_turns)
+            env.pop("KIANA_TASK_TIMEOUT_SEC", None)
+        if max_cost_usd is not None:
+            env["KIANA_MAX_COST_USD"] = str(max_cost_usd)
+        if wiretap_dir is not None:
+            env["KIANA_WIRETAP_DIR"] = str(wiretap_dir)
         cmd.extend(
             [
                 "-a",
@@ -228,7 +273,19 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=4, help="Tasks per Harbor batch")
     parser.add_argument("--timeout-multiplier", type=float, default=1.5)
     parser.add_argument("--reasoning-effort", default="low", help="Model-supported reasoning level, or ultra for its highest configured level")
-    parser.add_argument("--max-turns", type=int, default=60, help="Shared max turns budget")
+    parser.add_argument("--max-turns", type=int, default=60, help="Shared max turns budget for short tier")
+    parser.add_argument(
+        "--eval-tier",
+        choices=("short", "task"),
+        default="short",
+        help="Kiana evaluation tier: short keeps fixed budgets; task uses the task's own timeout",
+    )
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Optional Kiana cost budget in USD (--max-cost-usd); stop cleanly when reached",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Optional max number of tasks")
     parser.add_argument("--task", action="append", default=[], help="Explicit task name (repeatable)")
     parser.add_argument("--prune-images-each-batch", action="store_true", help="Deprecated compatibility flag (no effect)")
@@ -286,9 +343,21 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
         parser.error(f"unsupported reasoning effort {args.reasoning_effort!r} for {args.model}")
     if effective_effort == "none" and "claude-code" in agents:
         parser.error("the Harbor Claude Code adapter cannot set --effort none")
+    if args.max_cost_usd is not None and (
+        not math.isfinite(args.max_cost_usd) or args.max_cost_usd <= 0
+    ):
+        parser.error("--max-cost-usd must be a finite positive number")
     tasks = discover_task_names(dataset, args.limit, args.task)
     if not tasks:
         raise RuntimeError(f"No Harbor tasks discovered under {dataset}")
+    task_timeouts = {task: read_task_timeout(dataset, task) for task in tasks}
+    if args.eval_tier == "task" and "kiana" in agents:
+        missing_timeouts = [task for task in tasks if task_timeouts[task] is None]
+        if missing_timeouts:
+            parser.error(
+                "--eval-tier task requires [agent] timeout_sec in task.toml for: "
+                + ", ".join(missing_timeouts)
+            )
 
     trial_plan = generate_plan({
         "run_id": args.run_id,
@@ -297,6 +366,8 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
             "suite": dataset.name, "tasks": tasks, "conditions": ["standard"], "repeats": args.k,
         }],
     })
+    for trial in trial_plan["trials"]:
+        trial["eval_tier"] = args.eval_tier
     plan_path = run_root / "trial_plan.json"
     # Reusing a preview ID for the real run is fine if its trial matrix matches.
     if plan_path.exists():
@@ -321,6 +392,9 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
         "reasoning_effort_requested": args.reasoning_effort,
         "reasoning_effort_effective": effective_effort,
         "reasoning_effort": effective_effort,
+        "eval_tier": args.eval_tier,
+        "max_cost_usd": args.max_cost_usd,
+        "task_timeouts": task_timeouts,
         "max_turns": args.max_turns,
         "timeout_multiplier": args.timeout_multiplier,
         "codex_api_format": args.codex_api_format,
@@ -347,7 +421,12 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
         return build_harbor_cmd(
             trial["product"], dataset, [trial["task"]], job_directory(trial), args.model,
             args.wiretap_container_url, 1, 1, args.api_key_name, args.codex_api_key_name,
-            args.codex_api_format, args.timeout_multiplier, effective_effort, args.max_turns, trial["trial_id"],
+            args.codex_api_format, args.timeout_multiplier, effective_effort, args.max_turns,
+            trial["trial_id"],
+            eval_tier=args.eval_tier,
+            task_timeout_sec=task_timeouts.get(trial["task"]),
+            max_cost_usd=args.max_cost_usd,
+            wiretap_dir=wiretap_root,
         )
 
     def report():
@@ -355,10 +434,18 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
         for trial in trials:
             job_dir = job_directory(trial)
             if not job_dir.exists():
-                records.append(dict(trial_id=trial["trial_id"], attempt=1, status="not_started"))
+                records.append(
+                    dict(
+                        trial_id=trial["trial_id"],
+                        attempt=1,
+                        status="not_started",
+                        eval_tier=args.eval_tier,
+                    )
+                )
                 continue
             receipt = receipt_for(trial, job_dir, dataset)
             if receipt is not None:
+                receipt.setdefault("eval_tier", args.eval_tier)
                 records.append(receipt)
         payload = reconcile(trial_plan, records)
         for row in payload["trials"]:

@@ -80,6 +80,10 @@ class TrialOutcome:
     exception_type: str | None
     mast_codes: list[str] = field(default_factory=list)
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    eval_tier: str = "未标注"
+
+
+UNKNOWN_TIER = "未标注"
 
 
 def extract_reward(verifier_result: dict[str, Any] | None) -> float | None:
@@ -122,7 +126,15 @@ def classify_kiana_trial(
         return codes, {"wiretap": bool(wiretap_summary), "kiana_diag": kiana_diag}
 
     # L1 Harness & Infra probes
-    if "Timeout" in exc_type or "timed out" in exc_msg.lower() or kiana_diag.get("termination_reason") == "wall_clock_budget":
+    raw_term = str(kiana_diag.get("raw_termination_reason") or "")
+    stop_reason = str(kiana_diag.get("stop_reason") or "")
+    if (
+        "Timeout" in exc_type
+        or "timed out" in exc_msg.lower()
+        or kiana_diag.get("termination_reason") in ("wall_clock_budget", "时间")
+        or raw_term in ("wall_clock_budget", "wallClock", "timeCapped")
+        or stop_reason == "timeCapped"
+    ):
         codes.append("H2_TIMEOUT_ORPHAN_PROC")
     if "fetch failed" in stderr_text.lower() or "connection refused" in stderr_text.lower() or "502" in stderr_text:
         codes.append("H4_GATEWAY_RETRY_ERR")
@@ -145,10 +157,34 @@ def classify_kiana_trial(
 
     # L4 Planning & Loop probes
     term_reason = str(kiana_diag.get("termination_reason") or "")
-    if term_reason in ("loop_guard", "loop_detected") or kiana_diag.get("loop_guard_triggered"):
+    if (
+        term_reason in ("loop_guard", "loop_detected", "循环")
+        or raw_term in ("loop_guard", "loop_detected", "loopDetected")
+        or stop_reason == "loopDetected"
+        or kiana_diag.get("loop_guard_triggered")
+    ):
         codes.append("P1_NO_PROGRESS_LOOP")
-    if term_reason in ("max_turns", "error_max_turns", "budget_exhausted", "error_budget") or (
-        bash_calls >= 25 and status != "Passed"
+    if (
+        term_reason
+        in (
+            "max_turns",
+            "error_max_turns",
+            "budget_exhausted",
+            "error_budget",
+            "花费",
+        )
+        or raw_term
+        in (
+            "max_turns",
+            "error_max_turns",
+            "budget_exhausted",
+            "error_budget",
+            "turnCapped",
+            "tokenCapped",
+            "costCapped",
+        )
+        or stop_reason in ("turnCapped", "tokenCapped", "costCapped")
+        or (bash_calls >= 25 and status != "Passed")
     ):
         codes.append("P2_INFINITE_SELFTEST")
 
@@ -177,7 +213,7 @@ def classify_kiana_trial(
     if (
         status == "AgentFailed"
         and not exc_type
-        and term_reason in ("", "completed", "stop", "end_turn")
+        and term_reason in ("", "completed", "stop", "end_turn", "做完")
         and int(kiana_diag.get("assistant_messages") or 0) > 0
     ):
         codes.append("P3_FALSE_COMPLETION")
@@ -188,13 +224,32 @@ def classify_kiana_trial(
         deduped.append("U0_UNCLASSIFIED_VERIFIER_FAIL")
 
     diag["termination_reason"] = term_reason
+    diag["raw_termination_reason"] = raw_term
+    diag["stop_reason"] = stop_reason
     diag["tool_calls_by_name"] = tool_calls
     diag["tool_errors"] = tool_errors
     diag["exception_type"] = exc_type
+    if kiana_diag.get("eval_tier"):
+        diag["eval_tier"] = kiana_diag["eval_tier"]
     if wiretap_summary:
         diag["cache_hit_ratio"] = wiretap_summary.get("cache_hit_ratio")
         diag["kv_break_count"] = len(wiretap_summary.get("kv_breaks") or [])
     return deduped, diag
+
+
+def _manifest_eval_tier(path: Path) -> str | None:
+    """从 trial 上层的 run_manifest.json 读取评测档位（旧结果没有 metadata 时）。"""
+    for parent in list(path.parents)[:6]:
+        manifest = parent / "run_manifest.json"
+        if not manifest.is_file():
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        tier = data.get("eval_tier")
+        return str(tier) if tier else None
+    return None
 
 
 def discover_trials(agent: str, root: Path, wiretap_root: Path | None) -> list[TrialOutcome]:
@@ -218,7 +273,9 @@ def discover_trials(agent: str, root: Path, wiretap_root: Path | None) -> list[T
         reward = extract_reward(data.get("verifier_result"))
 
         agent_res = data.get("agent_result") or {}
-        termination = (agent_res.get("metadata") or {}).get("termination_reason")
+        meta = agent_res.get("metadata") or {}
+        termination = meta.get("termination_reason")
+        eval_tier = str(meta.get("eval_tier") or _manifest_eval_tier(res_path) or UNKNOWN_TIER)
         terminal = terminal_status(exc_type, termination)
         if terminal in ("budget_exhausted", "product_error", "agent_timeout"):
             status = "AgentFailed"
@@ -239,7 +296,6 @@ def discover_trials(agent: str, root: Path, wiretap_root: Path | None) -> list[T
 
         # Compute wall-clock duration from agent_execution timestamps if available
         duration_sec = None
-        meta = agent_res.get("metadata") or {}
         if isinstance(meta.get("latency_sec"), (int, float)):
             duration_sec = float(meta["latency_sec"])
 
@@ -275,6 +331,7 @@ def discover_trials(agent: str, root: Path, wiretap_root: Path | None) -> list[T
                 exception_type=exc_type,
                 mast_codes=codes,
                 diagnostics=diag,
+                eval_tier=eval_tier,
             )
         )
     return outcomes
@@ -347,7 +404,11 @@ def load_counterfactuals(cf_path: Path | None) -> dict[str, dict[str, bool]]:
     return json.loads(cf_path.read_text(encoding="utf-8"))
 
 
-def build_triage(
+def _tier_of(outcome: TrialOutcome) -> str:
+    return outcome.eval_tier or UNKNOWN_TIER
+
+
+def _build_tier_triage(
     agent_outcomes: dict[str, list[TrialOutcome]],
     primary: str,
     k: int,
@@ -450,16 +511,52 @@ def build_triage(
     }
 
 
-def render_markdown(report: dict[str, Any]) -> str:
-    lines: list[str] = ["# Differential Benchmark Diagnostics", ""]
-    lines.append("## 1. Agent Head-to-Head Summary")
+def build_triage(
+    agent_outcomes: dict[str, list[TrialOutcome]],
+    primary: str,
+    k: int,
+    counterfactuals: dict[str, dict[str, bool]],
+) -> dict[str, Any]:
+    """按评测档位分组汇总；short 与 task 的成绩不会放进同一张表。"""
+    tiers = sorted(
+        {_tier_of(o) for outs in agent_outcomes.values() for o in outs}
+    ) or [UNKNOWN_TIER]
+    tier_reports: dict[str, dict[str, Any]] = {}
+    for tier in tiers:
+        subset: dict[str, list[TrialOutcome]] = {}
+        for agent, outs in agent_outcomes.items():
+            filtered = [o for o in outs if _tier_of(o) == tier]
+            if filtered:
+                subset[agent] = filtered
+        tier_reports[tier] = _build_tier_triage(subset, primary, k, counterfactuals)
+
+    report: dict[str, Any] = {
+        "primary_agent": primary,
+        "reference_agents": [a for a in agent_outcomes if a != primary],
+        "eval_tiers": tiers,
+        "tier_reports": tier_reports,
+        "agent_summaries_by_tier": {
+            tier: rep["agent_summaries"] for tier, rep in tier_reports.items()
+        },
+    }
+    if len(tiers) == 1:
+        report["eval_tier"] = tiers[0]
+        report.update(tier_reports[tiers[0]])
+    return report
+
+
+def _render_tier_sections(
+    lines: list[str], report: dict[str, Any], tier: str, prefix: str
+) -> None:
+    fmt_pct = lambda v: f"{v*100:.1f}%" if isinstance(v, (int, float)) else "UNVERIFIED"
+    fmt_num = lambda v: f"{v:.1f}" if isinstance(v, (int, float)) else "—"
+    fmt_usd = lambda v: f"${v:.4f}" if isinstance(v, (int, float)) else "—"
+
+    lines.append(f"{prefix} 1. Agent Head-to-Head Summary (eval_tier: `{tier}`)")
     lines.append("")
     lines.append("| Agent | Tasks | Valid Trials | pass@1 | pass^k | InfraErr | Cache Hit | P50 Lat (s) | $/Passed |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for agent, s in report["agent_summaries"].items():
-        fmt_pct = lambda v: f"{v*100:.1f}%" if isinstance(v, (int, float)) else "UNVERIFIED"
-        fmt_num = lambda v: f"{v:.1f}" if isinstance(v, (int, float)) else "—"
-        fmt_usd = lambda v: f"${v:.4f}" if isinstance(v, (int, float)) else "—"
         lines.append(
             f"| `{agent}` | {s['tasks']} | {s['valid_trials']} | {fmt_pct(s['pass_at_1'])} | "
             f"{fmt_pct(s['pass_pow_k'])} | {fmt_pct(s['infra_error_rate'])} | "
@@ -470,13 +567,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     dc = report["differential_counts"]
     lines += [
         "",
-        "## 2. Differential Partition",
+        f"{prefix} 2. Differential Partition (eval_tier: `{tier}`)",
         f"- **Total tasks**: {dc['total_tasks']}",
         f"- **`Ref_PASS ∩ Kiana_FAIL` (higher observed reference pass rate)**: **{dc['kiana_only_regressions']}**",
         f"- **`Kiana_PASS ∩ Ref_FAIL` (Kiana wins)**: {dc['kiana_only_wins']}",
         f"- **`All_FAIL` (all scored products had zero passes)**: {dc['all_fail']}",
         "",
-        "## 3. Diagnostic hypotheses (`Kiana-MAST-18`)",
+        f"{prefix} 3. Diagnostic hypotheses (`Kiana-MAST-18`, eval_tier: `{tier}`)",
         "",
         "| Priority | Code | Layer | Reg Tasks | All Fails | CF Flip | Sample Tasks |",
         "|---:|---|---|---:|---:|---:|---|",
@@ -490,14 +587,34 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
 
     if report["kiana_only_regressions"]:
-        lines += ["", "## 4. `Ref_PASS ∩ Kiana_FAIL` Detailed Task List", ""]
+        lines += [
+            "",
+            f"{prefix} 4. `Ref_PASS ∩ Kiana_FAIL` Detailed Task List (eval_tier: `{tier}`)",
+            "",
+        ]
         for item in report["kiana_only_regressions"]:
             refs = ", ".join(f"{a}={r*100:.0f}%" for a, r in item["ref_passers"].items())
             codes = ", ".join(f"`{c}`" for c in item["mast_codes"])
             lines.append(
                 f"- **`{item['task_id']}`** (Kiana={item['primary_pass_rate']*100:.0f}%, {refs}) — {codes}"
             )
-    return "\n".join(lines) + "\n"
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    lines: list[str] = ["# Differential Benchmark Diagnostics", ""]
+    tiers = report.get("eval_tiers") or [report.get("eval_tier", UNKNOWN_TIER)]
+    tier_reports = report.get("tier_reports") or {tiers[0]: report}
+    multi = len(tiers) > 1
+    for tier in tiers:
+        if multi:
+            lines.append(f"## 评测档位：`{tier}`")
+            lines.append("")
+        _render_tier_sections(
+            lines, tier_reports.get(tier, report), tier, "###" if multi else "##"
+        )
+        if multi:
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def main() -> int:

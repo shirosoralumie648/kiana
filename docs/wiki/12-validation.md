@@ -464,6 +464,23 @@ python3 -B evals/tools/wiretap_proxy.py serve \
 
 很多测试遇到缺少的工具会打印 `skipping` 然后返回，结果算通过。Linux 的 `verify` 装好 `fd`、`ripgrep`、`bubblewrap`、Poppler 和 `sshd`，再用 [check_quiet_skips.py](../../scripts/check_quiet_skips.py) 从通过的测试的输出里找这类情况。没有写进 [quiet_skips.txt](../../scripts/quiet_skips.txt) 的会让任务变红。
 
+## 长任务评测档（short / task）
+
+[`evals/adapters/harbor/kiana_agent.py`](../../evals/adapters/harbor/kiana_agent.py) 和 [`evals/tools/run_differential_harbor.py`](../../evals/tools/run_differential_harbor.py) 用 `eval_tier` 区分两档，`--eval-tier short|task`（默认 `short`）：
+
+| 档位 | 轮数上限 | 总时间上限 | 循环保护 | 用途 |
+| --- | --- | --- | --- | --- |
+| `short` | 60（`KIANA_MAX_TURNS` 可改） | 720000ms（12 分钟，`KIANA_MAX_WALL_CLOCK_MS` 可改） | 命中阈值即停（`--loop-guard-stop`） | 短任务回归，保持原行为 |
+| `task` | 不设上限（不传 `--max-turns`） | 题目自带 `[agent] timeout_sec` 减 120 秒（至少留 2 分钟收尾），由 `KIANA_TASK_TIMEOUT_SEC` 传入 | 只提醒不停（`settings.json` 的 `loopGuard.stopOnDetection=false`，所有阈值 `stopAt=4294967295`、`softToolCallsPerTurn=4294967295`） | 按题目时限跑长任务 |
+
+- **题目时限来源**：runner 用 `tomllib` 读 `dataset/<task>/task.toml` 的 `[agent] timeout_sec`，写进 manifest 的 `task_timeouts` 并传给适配器；`task` 档遇到没有该字段的题直接拒绝开跑（`--dry-run` 也报错）。适配器拿到小于等于 120 秒的值同样拒绝启动。
+- **花费上限**：用 runner 的 `--max-cost-usd`（必须为正数），通过 `KIANA_MAX_COST_USD` 传给适配器并加到 `--max-cost-usd`；到达上限时 Kiana 自己停，工作区保留，判分程序照常运行。
+- **思考强度**：适配器不再默认 `low`，必须由 `KIANA_THINKING` 显式给出（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），缺失或非法时在启动前拒绝并说明写法。runner 通过 `--reasoning-effort`（默认 `low`）设置该变量。
+- **终止原因**：适配器把结果归一成 `做完`、`时间`、`花费`、`循环`、`报错` 五类，写进 metadata/diagnostics 的 `termination_reason`，同时保留 `raw_termination_reason`、`stop_reason`、`budget_kind`；`harbor_receipts.terminal_status` 把它们映射为 `completed`、`budget_exhausted`、`product_error`。到达时间或花费上限属于正常收尾，不抛异常。
+- **循环提醒次数**：`task` 档的提醒只注入发给模型的临时请求，不进会话 JSONL；适配器从 wiretap 的 `turn-*.req.json`/`turn-*.req.raw` 统计 `<loop-guard` 次数写入 `loop_guard_reminders`，没有 wiretap 录制时回退统计 JSONL user 消息。
+- **成绩分档**：`eval_tier` 写入适配器 metadata/diagnostics、runner 的 manifest/trial_plan/attempts/receipt，以及 [`triage_engine.py`](../../evals/tools/triage_engine.py) 的 `TrialOutcome`。`build_triage` 按 `eval_tier` 分组，`render_markdown` 每个档单独输出一张 Agent Head-to-Head 表和分节；`short` 与 `task` 的成绩不放在同一张表里比较。
+- **已知问题影响**：长任务报告需要注明是否受 #426（循环保护误停被记成成功，`task` 档已改为只提醒，`short` 档仍可能受影响，终止原因按真实 raw 信号区分）、#399（长命令到时间被杀）、#433（上下文快满时发无效请求）影响。
+
 ## 按改动选择验证层
 
 | 改动类型 | 至少核对 |

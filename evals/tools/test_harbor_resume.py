@@ -174,6 +174,11 @@ class FakeEnvironment:
         self.probe_unknown = False
         self.mismatch_result_session_id: str | None = None
         self.omit_result_session_id = False
+        self.result_overrides: dict = {}
+        self.assistant_overrides: dict = {}
+        self.loop_guard_reminder_turns = 0
+        self.exec_return_code = 0
+        self.kiana_timeouts: list[int | None] = []
         self._run_count = 0
 
     async def upload_file(self, source_path: str, target_path: str) -> None:
@@ -263,6 +268,7 @@ class FakeEnvironment:
             return FakeExecResult(stdout="kiana test 0.1\n")
 
         if "--mode json" in command and "--session-id" in command:
+            self.kiana_timeouts.append(timeout_sec)
             return self._run_kiana(command)
 
         return FakeExecResult()
@@ -323,6 +329,7 @@ class FakeEnvironment:
                 "cost": {"total": cost},
             },
         }
+        assistant_message.update(self.assistant_overrides)
         assistant_event = {
             "type": "message_end",
             "message": assistant_message,
@@ -359,20 +366,40 @@ class FakeEnvironment:
             },
             "stop_reason": "end_turn",
         }
+        result_event.update(self.result_overrides)
         if self.omit_result_session_id:
             result_event.pop("session_id")
 
+        reminder_events = [
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f'<loop-guard detector="consecutiveToolCalls" '
+                                f'count="{index + 1}">reminder</loop-guard>'
+                            ),
+                        }
+                    ],
+                },
+            }
+            for index in range(self.loop_guard_reminder_turns)
+        ]
         jsonl_lines = [
             session_lines[0],
             json.dumps(user_event),
             json.dumps(assistant_event),
+            *[json.dumps(event) for event in reminder_events],
             json.dumps(result_event),
         ]
         self.files[remote_jsonl] = ("\n".join(jsonl_lines) + "\n").encode("utf-8")
         self.files[remote_stderr] = stderr.encode("utf-8")
         session_lines.extend([json.dumps(user_event), json.dumps(assistant_event)])
         self.files[session_path] = ("\n".join(session_lines) + "\n").encode("utf-8")
-        return FakeExecResult()
+        return FakeExecResult(return_code=self.exec_return_code)
 
 
 def _read_events(path: Path) -> list[dict]:
@@ -439,6 +466,7 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
                 "KIANA_ALLOW_KEYLESS": "1",
                 "KIANA_WIRETAP_TAG": "0",
                 "KIANA_EXEC_TIMEOUT_SEC": "30",
+                "KIANA_THINKING": "low",
             },
         )
         env_patcher.start()
@@ -681,8 +709,11 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
             "gateway",
             "permission_mode",
             "thinking",
+            "eval_tier",
+            "task_timeout_sec",
             "max_turns",
             "max_wall_clock_ms",
+            "max_cost_usd",
             "loop_guard_stop",
             "latency_sec",
             "exit_code",
@@ -694,7 +725,11 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
             "tool_errors",
             "compactions",
             "loop_guard_triggered",
+            "loop_guard_reminders",
             "termination_reason",
+            "raw_termination_reason",
+            "stop_reason",
+            "budget_kind",
             "uncached_input_tokens",
             "cache_read_tokens",
             "cache_write_tokens",
@@ -706,7 +741,10 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diagnostics["jsonl"], str(self.logs_dir / "kiana.jsonl"))
         self.assertEqual(diagnostics["stderr"], str(self.logs_dir / "kiana.stderr.log"))
         self.assertEqual(diagnostics["assistant_messages"], 1)
-        self.assertEqual(diagnostics["termination_reason"], "success")
+        self.assertEqual(diagnostics["eval_tier"], "short")
+        self.assertEqual(diagnostics["thinking"], "low")
+        self.assertEqual(diagnostics["termination_reason"], "做完")
+        self.assertEqual(diagnostics["raw_termination_reason"], "success")
 
         trajectory = json.loads((self.logs_dir / "trajectory.json").read_text())
         self.assertEqual(set(trajectory), {"agent", "model", "metadata", "messages"})
@@ -755,6 +793,150 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
             state["total_usage"]["n_input_tokens"],
             first.n_input_tokens + second.n_input_tokens,
         )
+
+    def make_agent(self, **env):
+        provided = {key: value for key, value in env.items() if value is not None}
+        missing = [key for key, value in env.items() if value is None]
+        with patch.dict(os.environ, provided):
+            for key in missing:
+                os.environ.pop(key, None)
+            return kiana_agent.KianaAgent(
+                logs_dir=self.logs_dir, model_name="test-model"
+            )
+
+    async def test_task_tier_uses_task_timeout_without_turn_cap(self):
+        agent = self.make_agent(
+            KIANA_TIER="task",
+            KIANA_TASK_TIMEOUT_SEC="3600",
+            KIANA_MAX_TURNS="60",
+            KIANA_LOOP_GUARD_STOP="1",
+        )
+        context = self.new_context()
+        await agent.run("long task", self.env, context)
+
+        command = self.env.kiana_commands[0]
+        self.assertIn("--max-wall-clock-ms 3480000", command)
+        self.assertNotIn("--max-turns", command)
+        self.assertNotIn("--loop-guard-stop", command)
+        self.assertIn("--thinking low", command)
+        self.assertGreaterEqual(self.env.kiana_timeouts[0], 3660)
+
+        settings = json.loads(
+            self.env.files["/logs/agent/kiana/settings.json"].decode("utf-8")
+        )
+        loop_guard = settings["loopGuard"]
+        self.assertTrue(loop_guard["enabled"])
+        self.assertFalse(loop_guard["stopOnDetection"])
+        self.assertEqual(loop_guard["softToolCallsPerTurn"], 4294967295)
+        self.assertEqual(len(loop_guard["thresholds"]), 12)
+        for name, threshold in loop_guard["thresholds"].items():
+            self.assertEqual(threshold["stopAt"], 4294967295, name)
+            self.assertLess(threshold["reminderAt"], 4294967295, name)
+
+        diagnostics = json.loads((self.logs_dir / "diagnostics.json").read_text())
+        self.assertEqual(diagnostics["eval_tier"], "task")
+        self.assertEqual(diagnostics["task_timeout_sec"], 3600)
+        self.assertIsNone(diagnostics["max_turns"])
+        self.assertEqual(diagnostics["max_wall_clock_ms"], "3480000")
+        self.assertFalse(diagnostics["loop_guard_stop"])
+        self.assertEqual(diagnostics["termination_reason"], "做完")
+
+    async def test_task_tier_self_stops_at_time_and_keeps_workspace(self):
+        self.env.result_overrides = {
+            "subtype": "error_budget",
+            "is_error": True,
+            "stop_reason": "timeCapped",
+            "budget": {"kind": "wallClock", "limit": 3480000, "used": 3480000},
+        }
+        self.env.exec_return_code = 1
+        agent = self.make_agent(
+            KIANA_TIER="task", KIANA_TASK_TIMEOUT_SEC="3600"
+        )
+        context = self.new_context()
+        await agent.run("long task", self.env, context)
+
+        diagnostics = json.loads((self.logs_dir / "diagnostics.json").read_text())
+        self.assertEqual(diagnostics["termination_reason"], "时间")
+        self.assertEqual(diagnostics["stop_reason"], "timeCapped")
+        self.assertEqual(diagnostics["budget_kind"], "wallClock")
+        self.assertFalse(diagnostics["loop_guard_triggered"])
+        self.assertEqual(context.metadata["termination_reason"], "时间")
+        self.assertTrue((self.logs_dir / "kiana.jsonl").is_file())
+
+    async def test_cost_limit_stops_cleanly_and_reports_cost(self):
+        self.env.result_overrides = {
+            "subtype": "error_budget",
+            "is_error": True,
+            "stop_reason": "costCapped",
+            "budget": {"kind": "cost", "limit": 0.01, "used": 0.01},
+        }
+        self.env.exec_return_code = 1
+        agent = self.make_agent(KIANA_MAX_COST_USD="0.01")
+        context = self.new_context()
+        await agent.run("costly task", self.env, context)
+
+        command = self.env.kiana_commands[0]
+        self.assertIn("--max-cost-usd 0.01", command)
+        diagnostics = json.loads((self.logs_dir / "diagnostics.json").read_text())
+        self.assertEqual(diagnostics["termination_reason"], "花费")
+        self.assertEqual(diagnostics["budget_kind"], "cost")
+        self.assertEqual(diagnostics["max_cost_usd"], 0.01)
+        self.assertEqual(context.metadata["termination_reason"], "花费")
+
+    async def test_task_tier_loop_guard_only_reminds_and_counts_reminders(self):
+        self.env.loop_guard_reminder_turns = 20
+        agent = self.make_agent(
+            KIANA_TIER="task", KIANA_TASK_TIMEOUT_SEC="3600"
+        )
+        await agent.run("repeat the same command", self.env, self.new_context())
+
+        diagnostics = json.loads((self.logs_dir / "diagnostics.json").read_text())
+        self.assertFalse(diagnostics["loop_guard_triggered"])
+        self.assertEqual(diagnostics["loop_guard_reminders"], 20)
+        self.assertEqual(diagnostics["termination_reason"], "做完")
+        self.assertEqual(diagnostics["eval_tier"], "task")
+
+    async def test_wiretap_reminders_take_precedence_over_jsonl_fallback(self):
+        wiretap = self.root / "wiretap" / "kiana__trial"
+        wiretap.mkdir(parents=True)
+        (wiretap / "turn-0001.req.json").write_text(
+            json.dumps({"messages": [{"role": "user", "content": "<loop-guard>1"}]})
+        )
+        (wiretap / "turn-0002.req.raw").write_text("<loop-guard>2 <loop-guard>3")
+        self.env.loop_guard_reminder_turns = 5
+        agent = self.make_agent(
+            KIANA_TIER="task",
+            KIANA_TASK_TIMEOUT_SEC="3600",
+            KIANA_WIRETAP_DIR=str(self.root / "wiretap"),
+        )
+        await agent.run("loop", self.env, self.new_context())
+
+        diagnostics = json.loads((self.logs_dir / "diagnostics.json").read_text())
+        self.assertEqual(diagnostics["loop_guard_reminders"], 3)
+        self.assertFalse(diagnostics["loop_guard_triggered"])
+
+    async def test_missing_thinking_refuses_to_start_and_explains_how(self):
+        for env in ({"KIANA_THINKING": None}, {"KIANA_THINKING": ""}):
+            agent = self.make_agent(**env)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"KIANA_THINKING must be set explicitly.*KIANA_THINKING=medium",
+            ):
+                await agent.run("no thinking", self.env, self.new_context())
+        self.assertEqual(self.env.kiana_commands, [])
+        self.assertEqual(self.env.commands, [])
+        self.assertFalse((self.logs_dir / "diagnostics.json").exists())
+
+    async def test_invalid_thinking_and_missing_task_timeout_refuse_to_start(self):
+        bad_thinking = self.make_agent(KIANA_THINKING="turbo")
+        with self.assertRaisesRegex(RuntimeError, "KIANA_THINKING must be one of"):
+            await bad_thinking.run("bad", self.env, self.new_context())
+        missing_timeout = self.make_agent(
+            KIANA_TIER="task", KIANA_TASK_TIMEOUT_SEC=""
+        )
+        with self.assertRaisesRegex(RuntimeError, "KIANA_TASK_TIMEOUT_SEC"):
+            await missing_timeout.run("no timeout", self.env, self.new_context())
+        self.assertEqual(self.env.kiana_commands, [])
 
 
 if __name__ == "__main__":
