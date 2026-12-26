@@ -49,11 +49,13 @@ use serde::{Deserialize, Serialize};
 
 use super::schedule::CompiledSchedule;
 use super::store::{
-    CronError, CronExecution, CronJob, CronStore, CronStoreError, DeliveryRecord, ExecutionStatus,
+    CronError, CronExecution, CronJob, CronJobReason, CronJobStatus, CronStore, CronStoreError,
+    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionStatus, JobNotice,
     ProcessFingerprint,
 };
 use super::time::now_secs;
 
+mod lifecycle;
 mod maintenance;
 
 /// missed 原因：扫描时已超宽限，或扫描时尚在宽限内、排队等待后被拖过截止时间。
@@ -125,6 +127,19 @@ pub struct DispatchRequest {
 pub trait JobDispatcher: Send + Sync {
     /// 执行一次；`Err` 会写进 execution 的 `error` 并标 `failed`。
     async fn dispatch(&self, request: DispatchRequest) -> Result<(), String>;
+
+    /// 与 [`Self::dispatch`] 相同，但可返回脚本的跳过/结束结果。
+    ///
+    /// 默认实现把 [`Self::dispatch`] 的结果当作普通模型回合，兼容只实现
+    /// `dispatch` 的测试或自定义执行器。
+    async fn dispatch_with_outcome(
+        &self,
+        request: DispatchRequest,
+    ) -> Result<DispatchOutcome, String> {
+        self.dispatch(request)
+            .await
+            .map(|()| DispatchOutcome::default())
+    }
 }
 
 /// 一次 tick 的摘要。
@@ -145,6 +160,9 @@ pub struct TickReport {
     pub failed: Vec<String>,
     /// 因并发竞争/其他 owner 持有而跳过的 job。
     pub skipped: Vec<String>,
+    /// 本次 tick 需要发给用户的通知（停止、自动暂停等，已按任务去重）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<JobNotice>,
 }
 
 /// cron 调度器。
@@ -210,6 +228,7 @@ impl<S: CronStore> CronScheduler<S> {
 
         for job in jobs {
             if !job.enabled {
+                self.classify_disabled_job(&job).await?;
                 report.skipped.push(job.id);
                 continue;
             }
@@ -220,6 +239,9 @@ impl<S: CronStore> CronScheduler<S> {
                     continue;
                 }
             };
+            if self.enforce_stop_conditions(&job, now, &mut report).await? {
+                continue;
+            }
             if job.pending_slot.is_some() {
                 self.recover_pending(job, &compiled, now, &mut report)
                     .await?;
@@ -305,62 +327,23 @@ impl<S: CronStore> CronScheduler<S> {
         recovered: bool,
     ) -> Result<(), CronError> {
         let execution_id = self.execution_id(&job.id, slot, now);
-        let mut execution =
-            CronExecution::claimed(execution_id.clone(), job, slot, self.owner.clone(), now);
-        let start_time = self.now();
         let execution = self
-            .store
-            .run_async(move |store| {
-                store.save_execution(&execution)?;
-                execution.status = ExecutionStatus::Running;
-                // Use the actual start time for the runtime duration.
-                execution.started_at = Some(start_time);
-                execution.attempts = 1;
-                store.save_execution(&execution)?;
-                Ok(execution)
-            })
+            .start_execution(job, slot, now, execution_id.clone())
             .await?;
-
         report.dispatched.push(job.id.clone());
         if recovered {
             report.recovered.push(job.id.clone());
         }
-
         let result = self
             .dispatcher
-            .dispatch(DispatchRequest {
+            .dispatch_with_outcome(DispatchRequest {
                 job: job.clone(),
                 slot,
-                execution_id: execution_id.clone(),
+                execution_id,
             })
             .await;
-        let mut finished = execution;
-        match result {
-            Ok(()) => finished.status = ExecutionStatus::Completed,
-            Err(error) => {
-                finished.status = ExecutionStatus::Failed;
-                finished.error = Some(error);
-                report.failed.push(job.id.clone());
-            }
-        }
-        finished.finished_at = Some(self.now());
-        self.save_execution(finished).await?;
-
-        let mut cleared = job.clone();
-        cleared.pending_slot = None;
-        cleared.pending_owner = None;
-        cleared.last_run_at = Some(now);
-        // one-shot 完成后停用，否则下一次 tick 会把过去的 at 重新初始化为 next_run_at，
-        // 在 grace 窗口内再次触发。
-        if job
-            .compile()
-            .map(|compiled| compiled.is_one_shot())
-            .unwrap_or(false)
-        {
-            cleared.enabled = false;
-        }
-        self.compare_and_swap_job(cleared).await?;
-        Ok(())
+        self.finish_dispatch(job, execution, now, result, report)
+            .await
     }
 
     async fn record_missed(
@@ -386,6 +369,9 @@ impl<S: CronStore> CronScheduler<S> {
         updated.next_run_at = self.advance(&compiled, slot, now);
         if compiled.is_one_shot() {
             updated.enabled = false;
+            updated.status = CronJobStatus::Finished;
+            updated.status_reason = Some(CronJobReason::Missed);
+            updated.stop_notified = true;
         }
         if self.compare_and_swap_job(updated).await?.is_some() {
             report.missed.push(job.id.clone());

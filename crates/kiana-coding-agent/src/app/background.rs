@@ -254,11 +254,13 @@ async fn start_cron_background(
     )
     .with_settings_source(&services.settings_manager);
 
+    let state_root = root.join("state");
     let (runner, receiver) = cron_turn_channel();
     let dispatcher = Arc::new(
         SessionJobDispatcher::new(runner, Some(root.join("scripts")))
             .with_sandbox_layers(layers)
-            .with_default_workdir(PathBuf::from(&services.cwd)),
+            .with_default_workdir(PathBuf::from(&services.cwd))
+            .with_state_root(state_root),
     );
     let scheduler = build_cron_scheduler_async(root, dispatcher)
         .await
@@ -270,24 +272,35 @@ async fn start_cron_background(
         scheduler,
         interval,
         shutdown_rx,
-        move |report| match report {
-            Ok(report)
-                if !report.dispatched.is_empty()
-                    || !report.failed.is_empty()
-                    || !report.recovered.is_empty() =>
+        move |report| report_cron_tick(report, &output),
+    ));
+    Ok(shutdown_tx)
+}
+
+fn report_cron_tick(
+    report: Result<crate::cron::TickReport, crate::cron::CronError>,
+    output: &Output,
+) {
+    match report {
+        Ok(report) => {
+            for notice in &report.notices {
+                output.write_line_stderr(&format!(
+                    "cron notice: {} ({:?})",
+                    notice.message, notice.reason
+                ));
+            }
+            if !report.dispatched.is_empty()
+                || !report.failed.is_empty()
+                || !report.recovered.is_empty()
             {
                 output.write_line_stderr(&format!(
                     "cron tick: dispatched {:?}, failed {:?}, recovered {:?}",
                     report.dispatched, report.failed, report.recovered
                 ));
             }
-            Ok(_) => {}
-            Err(error) => {
-                output.write_line_stderr(&format!("cron tick failed: {error}"));
-            }
-        },
-    ));
-    Ok(shutdown_tx)
+        }
+        Err(error) => output.write_line_stderr(&format!("cron tick failed: {error}")),
+    }
 }
 
 /// `--serve`：把 `AgentSessionEvent` 暴露成 daemon 事件服务。

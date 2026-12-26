@@ -1,9 +1,11 @@
 use super::*;
-use crate::cron::ScheduleSpec;
 use crate::cron::security_fs::write_test_script;
-use crate::cron::store::{CronStore, ExecutionStatus, FileCronStore};
+use crate::cron::store::{
+    CronJobReason, CronJobStatus, CronStore, ExecutionOutcome, ExecutionStatus, FileCronStore,
+};
+use crate::cron::{DryRunSample, ScheduleSpec, ScriptDecision};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 #[derive(Default)]
 struct RecordingRunner {
@@ -19,7 +21,16 @@ impl CronTurnRunner for RecordingRunner {
 }
 
 fn test_script_sandbox(workdir: &Path) -> Result<SandboxManager, String> {
-    resolve_cron_script_sandbox(&restrict_sandbox_layers(ConfigLayers::new()), workdir)
+    let state = workdir.join("state");
+    #[cfg(unix)]
+    crate::cron::security_fs::ensure_private_directory(&state).expect("state dir");
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&state).expect("state dir");
+    resolve_cron_script_sandbox(
+        &restrict_sandbox_layers(ConfigLayers::new()),
+        workdir,
+        &state,
+    )
 }
 
 fn job_due_now(store: &FileCronStore, now: i64) -> CronJob {
@@ -64,7 +75,7 @@ async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
         Arc::new(dispatcher),
     );
     let report = scheduler.tick(now + 1).await.expect("tick");
-    if test_script_sandbox(&std::env::temp_dir()).is_err() {
+    if test_script_sandbox(temp.path()).is_err() {
         assert_eq!(report.failed, ["daily"]);
         assert!(runner.requests.lock().expect("requests").is_empty());
         return;
@@ -382,6 +393,7 @@ fn cron_scheduler_secures_the_ledger_and_rejects_linked_directories() {
         root.join("jobs"),
         root.join("executions"),
         root.join("scripts"),
+        root.join("state"),
     ] {
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
@@ -396,4 +408,372 @@ fn cron_scheduler_secures_the_ledger_and_rejects_linked_directories() {
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::set_permissions(root.join("scripts"), std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(build_cron_scheduler(&root, dispatcher).is_err());
+}
+
+/// 一个带受管脚本、可控时钟和真实沙箱的任务，供脚本协议与生命周期测试复用。
+struct ScriptHarness {
+    temp: tempfile::TempDir,
+    store: Arc<FileCronStore>,
+    job: CronJob,
+    runner: Arc<RecordingRunner>,
+    scheduler: CronScheduler<FileCronStore>,
+    clock: Arc<AtomicI64>,
+    now: i64,
+}
+
+impl ScriptHarness {
+    async fn tick_at(&self, time: i64) -> TickReport {
+        self.clock.store(time, Ordering::SeqCst);
+        self.scheduler.tick(time).await.expect("tick")
+    }
+}
+
+fn script_harness(content: &str, schedule: ScheduleSpec) -> Option<ScriptHarness> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let scripts = temp.path().join("scripts");
+    crate::cron::security_fs::ensure_private_directory(&scripts).expect("scripts dir");
+    write_test_script(&scripts.join("run.sh"), content).expect("script");
+    if test_script_sandbox(temp.path()).is_err() {
+        return None;
+    }
+    let store = Arc::new(FileCronStore::new(temp.path()).expect("store"));
+    let now = now_secs();
+    let mut job = CronJob::new("daily", "review open PRs", schedule);
+    job.grace_minutes = 0;
+    job.workdir = Some(temp.path().to_string_lossy().into_owned());
+    job.script = Some("run.sh".to_string());
+    job.next_run_at = Some(now);
+    store.save_job(&job).expect("save job");
+    let runner = Arc::new(RecordingRunner::default());
+    let dispatcher = SessionJobDispatcher::new(runner.clone(), Some(scripts.clone()));
+    let clock = Arc::new(AtomicI64::new(now));
+    let clock_handle = clock.clone();
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        crate::cron::store::ProcessFingerprint::current(),
+        CronConfig {
+            managed_script_dir: Some(scripts),
+            ..Default::default()
+        },
+        Arc::new(dispatcher),
+    )
+    .with_clock(move || clock_handle.load(Ordering::SeqCst));
+    Some(ScriptHarness {
+        temp,
+        store,
+        job,
+        runner,
+        scheduler,
+        clock,
+        now,
+    })
+}
+
+#[tokio::test]
+async fn script_skip_json_skips_model_and_records_no_change() {
+    let Some(harness) = script_harness(
+        "printf '%s\\n' '{\"decision\":\"skip\",\"reason\":\"没有新提交\"}'\n",
+        ScheduleSpec::duration("10m"),
+    ) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.failed.is_empty());
+    assert!(report.notices.is_empty());
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Completed);
+    assert_eq!(
+        executions[0].outcome,
+        Some(ExecutionOutcome::SkippedNoChange)
+    );
+    assert_eq!(executions[0].reason.as_deref(), Some("没有新提交"));
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert_eq!(stored.run_count, 1);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert!(stored.enabled);
+}
+
+#[tokio::test]
+async fn script_wake_payload_is_only_model_input() {
+    let Some(harness) = script_harness(
+        r#"printf '%s\n' '{"decision":"wake","payload":{"count":2,"title":"新情况"},"reason":"changed"}'"#,
+        ScheduleSpec::duration("10m"),
+    ) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.notices.is_empty());
+    let requests = harness.runner.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 1);
+    let output = requests[0].script_output.as_deref().expect("script output");
+    assert!(!output.contains("decision"), "{output}");
+    assert!(!output.contains("payload"), "{output}");
+    let payload = kiana_json::parse(output).expect("payload json");
+    assert_eq!(payload["count"].as_i64(), Some(2));
+    assert_eq!(payload["title"].as_str(), Some("新情况"));
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].outcome, Some(ExecutionOutcome::ModelTurn));
+    assert_eq!(executions[0].reason.as_deref(), Some("changed"));
+}
+
+#[tokio::test]
+async fn script_non_json_keeps_old_script_output_behavior() {
+    let Some(harness) = script_harness("echo plain-output\n", ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    let requests = harness.runner.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .script_output
+            .as_deref()
+            .is_some_and(|output| output.contains("plain-output")),
+        "{:?}",
+        requests[0].script_output
+    );
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].outcome, Some(ExecutionOutcome::ModelTurn));
+    assert_eq!(executions[0].reason, None);
+}
+
+#[tokio::test]
+async fn script_finish_true_stops_job_and_notifies_once() {
+    let Some(harness) = script_harness(
+        "printf '%s\\n' '{\"decision\":\"skip\",\"finish\":true,\"reason\":\"没有更多了\"}'\n",
+        ScheduleSpec::duration("10m"),
+    ) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.failed.is_empty());
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].job_id, "daily");
+    assert_eq!(report.notices[0].reason, CronJobReason::ScriptFinished);
+    assert!(report.notices[0].message.contains("daily"));
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Finished);
+    assert_eq!(stored.status_reason, Some(CronJobReason::ScriptFinished));
+    assert_eq!(stored.next_run_at, None);
+    assert!(stored.stop_notified);
+
+    let report = harness.tick_at(harness.now + 60).await;
+    assert!(report.notices.is_empty());
+    assert!(report.dispatched.is_empty());
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+}
+
+#[tokio::test]
+async fn script_state_directory_is_writable_but_workdir_is_not() {
+    let content = r#"printf 'seen\n' > "$KIANA_CRON_STATE_DIR/seen" || exit 8
+if touch "$(pwd)/blocked" 2>/dev/null; then exit 9; fi
+printf '%s\n' '{"decision":"skip","reason":"没有新提交"}'"#;
+    let Some(harness) = script_harness(content, ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.failed.is_empty());
+    assert!(
+        harness
+            .temp
+            .path()
+            .join("state")
+            .join("daily")
+            .join("seen")
+            .is_file(),
+        "script must write into KIANA_CRON_STATE_DIR"
+    );
+    assert!(
+        !harness.temp.path().join("blocked").exists(),
+        "workdir must stay read-only"
+    );
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Completed);
+    assert_eq!(
+        executions[0].outcome,
+        Some(ExecutionOutcome::SkippedNoChange)
+    );
+}
+
+#[tokio::test]
+async fn ten_minute_job_skips_model_for_24_hours_without_changes() {
+    let content = r#"if [ -f "$KIANA_CRON_STATE_DIR/last" ]; then
+  printf '%s\n' '{"decision":"skip","reason":"没有变化"}'
+else
+  printf 'checked\n' > "$KIANA_CRON_STATE_DIR/last" || exit 8
+  printf '%s\n' '{"decision":"skip","reason":"首次检查"}'
+fi"#;
+    let Some(harness) = script_harness(content, ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    for index in 0..144_i64 {
+        let time = harness.now + index * 600;
+        let report = harness.tick_at(time).await;
+        assert_eq!(report.dispatched, vec!["daily"], "tick {index}");
+        assert!(report.failed.is_empty(), "tick {index}");
+        assert!(report.notices.is_empty(), "tick {index}");
+    }
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 144);
+    assert!(executions.iter().all(|execution| {
+        execution.status == ExecutionStatus::Completed
+            && execution.outcome == Some(ExecutionOutcome::SkippedNoChange)
+    }));
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert_eq!(stored.run_count, 144);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert!(stored.enabled);
+    assert_eq!(stored.next_run_at, Some(harness.now + 144 * 600));
+    assert!(
+        harness
+            .temp
+            .path()
+            .join("state")
+            .join("daily")
+            .join("last")
+            .is_file()
+    );
+}
+
+#[tokio::test]
+async fn failed_script_three_times_pauses_job_and_notifies_once() {
+    let Some(harness) = script_harness("echo boom >&2\nexit 7\n", ScheduleSpec::duration("10m"))
+    else {
+        return;
+    };
+    for index in 0..2_i64 {
+        let time = harness.now + index * 600;
+        let report = harness.tick_at(time).await;
+        assert_eq!(report.failed, vec!["daily"]);
+        assert!(report.notices.is_empty());
+        let stored = harness.store.get_job("daily").expect("get").expect("some");
+        assert!(stored.enabled);
+        assert_eq!(stored.status, CronJobStatus::Failed);
+        assert_eq!(stored.consecutive_failures, index as u32 + 1);
+    }
+    let report = harness.tick_at(harness.now + 1_200).await;
+    assert_eq!(report.failed, vec!["daily"]);
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].reason, CronJobReason::ConsecutiveFailures);
+    assert!(report.notices[0].message.contains("连续失败 3 次"));
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Paused);
+    assert_eq!(
+        stored.status_reason,
+        Some(CronJobReason::ConsecutiveFailures)
+    );
+    assert_eq!(stored.consecutive_failures, 3);
+    assert!(stored.last_error.is_some());
+    assert!(stored.stop_notified);
+
+    let report = harness.tick_at(harness.now + 1_800).await;
+    assert!(report.notices.is_empty());
+    assert!(report.failed.is_empty());
+}
+
+#[tokio::test]
+async fn dry_run_samples_reports_decisions_and_cleans_state() {
+    let content = r#"if [ "$KIANA_CRON_DRY_RUN_SAMPLE" = "wake" ]; then
+  printf '%s\n' '{"decision":"wake","payload":"有新评论"}'
+else
+  printf '%s\n' '{"decision":"skip","reason":"没有变化"}'
+fi"#;
+    let Some(harness) = script_harness(content, ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    let dispatcher = SessionJobDispatcher::new(
+        harness.runner.clone(),
+        Some(harness.temp.path().join("scripts")),
+    );
+    let samples = [
+        DryRunSample::wake("wake", "有新评论"),
+        DryRunSample::skip("skip", "没有变化"),
+    ];
+    let report = dispatcher
+        .dry_run_samples(&harness.job, &samples)
+        .await
+        .expect("dry run");
+    assert!(report.all_correct);
+    assert_eq!(report.samples.len(), 2);
+    assert_eq!(report.samples[0].name, "wake");
+    assert_eq!(
+        report.samples[0].actual_decision,
+        Some(ScriptDecision::Wake)
+    );
+    assert_eq!(report.samples[0].payload.as_deref(), Some("有新评论"));
+    assert!(report.samples[0].correct);
+    assert_eq!(
+        report.samples[1].actual_decision,
+        Some(ScriptDecision::Skip)
+    );
+    assert!(report.samples[1].correct);
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let state_root = harness.temp.path().join("state");
+    let leftovers: Vec<_> = std::fs::read_dir(&state_root)
+        .expect("state root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("dry-run-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    let swapped = [
+        DryRunSample {
+            name: "wake".to_string(),
+            expected_decision: ScriptDecision::Skip,
+            context: String::new(),
+        },
+        DryRunSample {
+            name: "skip".to_string(),
+            expected_decision: ScriptDecision::Wake,
+            context: String::new(),
+        },
+    ];
+    let report = dispatcher
+        .dry_run_samples(&harness.job, &swapped)
+        .await
+        .expect("swapped dry run");
+    assert!(!report.all_correct);
+    assert!(report.samples.iter().all(|sample| !sample.correct));
+    assert_eq!(
+        report.samples[0].actual_decision,
+        Some(ScriptDecision::Wake)
+    );
+    assert_eq!(
+        report.samples[1].actual_decision,
+        Some(ScriptDecision::Skip)
+    );
+
+    let one = [DryRunSample::wake("only", "")];
+    assert!(
+        dispatcher
+            .dry_run_samples(&harness.job, &one)
+            .await
+            .is_err()
+    );
+    let both_wake = [DryRunSample::wake("a", ""), DryRunSample::wake("b", "")];
+    assert!(
+        dispatcher
+            .dry_run_samples(&harness.job, &both_wake)
+            .await
+            .is_err()
+    );
 }

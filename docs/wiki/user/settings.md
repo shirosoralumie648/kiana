@@ -823,6 +823,10 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 - 错过的槽位不会在下一次 tick 或重启后补发；下一次正常计划时间照常计算（仍按 `next_run_at` 与 catch-up 规则推进，不会把后一次正常任务一并跳过）。
 - 执行历史里 `status = "missed"` 的记录的 `error` 字段会区分两种情况：`exceeded grace at scan (...)` 表示扫描时就已经超过宽限，`exceeded grace after queueing (...)` 表示扫描时未过期、排队等待时被前一个任务拖过了截止时间。
 
+### 定时任务的脚本约定与结束条件
+
+定时任务可以用 `script` 运行受管脚本，按 `{"decision":"wake"|"skip","payload":...,"finish":...,"reason":...}` 约定决定是否叫模型，脚本还能通过 `KIANA_CRON_STATE_DIR` 使用每任务状态目录。任务可选字段 `deadline`（截止时间）和 `max_runs`（运行次数上限）与脚本的 `finish: true` 一起作为结束条件；停止、失败和暂停都会在任务记录里写明 `status` / `status_reason`，连续失败 3 次会自动暂停并只通知一次。完整约定、原因表和试跑用法见[后台任务与对话结束后的收尾](background-tasks.md#定时任务)。
+
 ### 启用 Work / 审批 / 验收（Preview）
 
 本地交互和 `--serve` 通常已经启用 Work 账本和验收记录。后台任务与执行所有权需要显式开启。

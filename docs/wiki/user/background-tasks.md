@@ -1,6 +1,6 @@
 # 后台任务与对话结束后的收尾
 
-本页讲什么：`bash` 工具以后台方式启动的命令如何归类扣费来源，主轮结束后怎样列出相关后台任务、选择继续/做完已开始的/停止，以及扣费回执、剩余额度和停止入口分别表示什么。
+本页讲什么：`bash` 工具以后台方式启动的命令如何归类扣费来源，主轮结束后怎样列出相关后台任务、选择继续/做完已开始的/停止，以及扣费回执、剩余额度和停止入口分别表示什么；也说明定时任务的脚本输出约定、状态目录、结束条件和试跑方式。
 
 ## 启动后台任务
 
@@ -77,9 +77,77 @@ Work 预算状态提供剩余额度：`limit_usd - spent_usd - reserved_usd`，�
 
 收尾选择目前通过后台任务运行时接口提供：`begin_closeout` 进入等待选择并返回摘要，`apply_closeout` 应用「继续 / 做完已开始的 / 停止」并返回摘要，`closeout_summary` 只读查看当前摘要，`clear_closeout` 清除会话策略。终端界面的收尾选择提示还未接入。
 
+## 定时任务
+
+定时任务可以先运行一个受管脚本判断有没有新情况，脚本明确说没有变化时不调用模型。脚本是可执行文件，放在定时任务根目录下的 `scripts/` 里，任务用 `script` 字段填写文件名；沙箱限制见[沙箱](sandbox.md#cron-受管脚本)。
+
+### 脚本输出约定
+
+脚本向标准输出写 JSON 对象，并带上 `decision` 字段：
+
+| 字段 | 取值 | 含义 |
+| --- | --- | --- |
+| `decision` | `"wake"` / `"skip"` | `skip` 表示没有变化，不调用模型；`wake` 表示需要模型处理 |
+| `payload` | 字符串或 JSON 对象 | 仅 `wake` 时生效，模型只收到这份内容，而不是整段脚本输出 |
+| `finish` | bool，默认 `false` | `true` 表示本次执行后结束任务 |
+| `reason` | 字符串，可选 | 记录到执行历史和停止通知里的原因 |
+
+例如：
+
+```json
+{"decision":"wake","payload":{"pr":"123","title":"修复登录"},"reason":"有新评论"}
+```
+
+- 脚本输出不是符合约定的 JSON 对象（例如普通文本、缺少 `decision` 或 `decision` 不是 `wake`/`skip`）时，保持原有行为：整段输出作为 `script_output` 交给模型。
+- `skip` 不调用模型，但会写一条执行记录：`status` 为 `completed`，`outcome` 为 `skipped_no_change`，`reason` 为脚本给的 `reason`，没给时记为「已检查，无变化」。
+- `wake` 时模型拿到的 `<managed-script-output>` 只包含 `payload` 的内容；没有 `payload` 时为空。
+- 脚本非零退出、超时仍按失败处理；标准输出超过上限时按原有上限截断，并且不解析约定 JSON，按原有截断结果交给模型或报失败。
+
+### 任务状态目录
+
+每个任务有一个可写状态目录：定时任务根目录下的 `state/<任务 id>`。调度器启动脚本前会创建并校验该目录，通过环境变量 `KIANA_CRON_STATE_DIR` 把绝对路径传给脚本；脚本可以在这里保存上次检查结果和排重记录。除这个状态目录外，受管脚本仍然只能读取工作目录，不能写入工作目录，也不能联网。状态目录随定时任务数据目录一起创建为私有目录。
+
+### 结束条件与状态原因
+
+任务除了 `enabled = false` 的手动暂停，还可以设置结束条件：
+
+- `deadline`：截止日期或时间，接受 Unix 秒或 ISO 8601 日期/时间字符串；到点后任务停止。
+- `max_runs`：运行次数上限，每执行一次（包括脚本判断跳过）计数一次，达到后停止。
+- 脚本返回 `finish: true`：本次执行后停止。
+
+任务停止时会把 `enabled` 置为 `false`、清空 `next_run_at`，并记录状态与原因：
+
+| 状态 | 原因 | 触发 |
+| --- | --- | --- |
+| `paused` | `user_paused` | 用户手动停用 |
+| `paused` | `consecutive_failures` | 连续失败达到 3 次 |
+| `finished` | `deadline_reached` | 到达 `deadline` |
+| `finished` | `max_runs_reached` | 达到 `max_runs` |
+| `finished` | `script_finished` | 脚本返回 `finish: true` |
+| `finished` | `one_shot_completed` | 一次性任务完成 |
+| `finished` | `missed` | 一次性任务错过槽位 |
+| `failed` | `script_failed` | 最近一次执行失败 |
+| `failed` | `unknown` | 执行结果未知 |
+
+停止通知只发一次：任务记录里的 `stop_notified` 标记保证同一个停止原因不会在后续 tick 重复通知；手动停用和一次性任务正常完成不额外通知。旧格式任务没有这些新字段时按 `status = active`、`run_count = 0`、`consecutive_failures = 0` 处理，不需要改配置也能继续运行。
+
+### 连续失败自动暂停
+
+脚本非零退出、超时、无法启动，或模型回合失败，都算一次执行失败。失败后任务记录 `last_error` 并增加 `consecutive_failures`；成功执行一次会清零。连续失败达到 3 次时，任务自动暂停（`enabled = false`，`status = paused`，`status_reason = consecutive_failures`），并通知用户一次。之后调度器不再运行该任务，也不会重复通知。重新启用任务时，`consecutive_failures` 保留到下次成功执行。
+
+### 建任务时试跑
+
+试跑接口接收两个样例：一个应当叫醒（`wake`）的输入和一个应当跳过（`skip`）的输入。每个样例各运行一次脚本，使用独立的临时状态目录（位于 `state/` 下，跑完清理），并通过环境变量传入样例：
+
+- `KIANA_CRON_DRY_RUN_SAMPLE`：样例名称；
+- `KIANA_CRON_DRY_RUN_CONTEXT`：样例的输入或上下文。
+
+结果返回每个样例实际得到的 `decision`、`payload`、`finish`、`reason` 和是否与预期一致，不调用模型，也不改动任务真实状态目录。当前入口是后台任务运行时接口 `SessionJobDispatcher::dry_run_samples`；终端里建任务的交互试跑入口尚未接入。非交互调用可以跳过试跑。
+
 ## 相关页面
 
 - [会话、分支与恢复](sessions.md)
 - [内置工具](tools.md)
 - [用量、额度与扣费回执](usage.md)
 - [子代理](subagents.md)
+- [沙箱](sandbox.md)

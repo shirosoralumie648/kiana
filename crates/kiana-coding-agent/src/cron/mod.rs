@@ -71,14 +71,19 @@
 //! - `cron` 的 catch-up 半周期取相邻两次计划时间的一半。
 
 mod context;
+mod dry_run;
+mod job_state;
 pub mod runner;
 pub mod schedule;
 pub mod scheduler;
+mod script_protocol;
+mod script_sandbox;
 mod security_fs;
 pub mod store;
 pub mod time;
 mod turn;
 
+pub use dry_run::{DryRunReport, DryRunSample, DryRunSampleResult};
 pub use runner::{
     ChannelTurnRunner, CronTurnEnvelope, CronTurnHost, CronTurnRequest, CronTurnRunner,
     DEFAULT_MAX_SCRIPT_OUTPUT_BYTES, DEFAULT_SCRIPT_TIMEOUT_SECS, DEFAULT_TICK_INTERVAL_SECS,
@@ -94,9 +99,11 @@ pub use scheduler::{
     CATCH_UP_MAX_SECS, CATCH_UP_MIN_SECS, CronConfig, CronScheduler, DispatchRequest,
     JobDispatcher, TickReport,
 };
+pub use script_protocol::{ScriptDecision, ScriptProtocol, parse_script_protocol};
 pub use store::{
-    CronError, CronExecution, CronJob, CronStore, CronStoreError, DeliveryRecord, ExecutionStatus,
-    FileCronStore, MemoryCronStore, ProcessFingerprint, resolve_script_path,
+    CronError, CronExecution, CronJob, CronJobReason, CronJobStatus, CronStore, CronStoreError,
+    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionStatus, FileCronStore, JobNotice,
+    MemoryCronStore, ProcessFingerprint, resolve_script_path,
 };
 pub use time::{FixedOffset, TimeError, format_iso8601, now_secs, parse_iso8601};
 

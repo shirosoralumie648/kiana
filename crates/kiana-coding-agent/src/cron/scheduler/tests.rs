@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::super::schedule::ScheduleSpec;
-use super::super::store::{MemoryCronStore, resolve_script_path};
+use super::super::store::{FileCronStore, MemoryCronStore, resolve_script_path};
 use super::*;
 
 fn at(text: &str) -> i64 {
@@ -652,4 +652,362 @@ async fn pending_recovery_also_rechecks_grace_before_claim() {
     assert!(report.recovered.is_empty());
     assert_eq!(dispatcher.seen(), vec!["a-slow"]);
     assert!(missed_error(&store, "b-pending").contains("exceeded grace after queueing"));
+}
+
+/// 返回预设结果的 dispatcher，用来模拟脚本 skip / finish 和失败。
+struct OutcomeDispatcher {
+    result: Result<DispatchOutcome, String>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl OutcomeDispatcher {
+    fn new(result: Result<DispatchOutcome, String>) -> Arc<Self> {
+        Arc::new(Self {
+            result,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().expect("seen").clone()
+    }
+}
+
+#[async_trait]
+impl JobDispatcher for OutcomeDispatcher {
+    async fn dispatch(&self, request: DispatchRequest) -> Result<(), String> {
+        self.dispatch_with_outcome(request).await.map(|_| ())
+    }
+
+    async fn dispatch_with_outcome(
+        &self,
+        request: DispatchRequest,
+    ) -> Result<DispatchOutcome, String> {
+        self.seen.lock().expect("seen").push(request.job.id);
+        self.result.clone()
+    }
+}
+
+/// 前若干次失败、之后成功的 dispatcher，用来验证成功会清零连续失败计数。
+struct FlakyDispatcher {
+    failures: usize,
+    calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl JobDispatcher for FlakyDispatcher {
+    async fn dispatch(&self, _request: DispatchRequest) -> Result<(), String> {
+        let mut calls = self.calls.lock().expect("calls");
+        *calls += 1;
+        if *calls <= self.failures {
+            Err("dispatch failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn deadline_stops_enabled_job_and_notifies_once() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let mut due = job("deadline", ScheduleSpec::duration("10m"), base);
+    due.deadline = Some(base + 600);
+    store.save_job(&due).expect("save");
+    let clock = Arc::new(AtomicI64::new(base));
+    let scheduler = scheduler(store.clone(), dispatcher.clone(), clock.clone());
+
+    let report = scheduler.tick(base).await.expect("first tick");
+    assert_eq!(report.dispatched, vec!["deadline"]);
+    assert!(report.notices.is_empty());
+    let stored = store.get_job("deadline").expect("get").expect("some");
+    assert_eq!(stored.run_count, 1);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert_eq!(stored.next_run_at, Some(base + 600));
+
+    clock.store(base + 600, Ordering::SeqCst);
+    let report = scheduler.tick(base + 600).await.expect("deadline tick");
+    assert!(report.dispatched.is_empty());
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].job_id, "deadline");
+    assert_eq!(report.notices[0].reason, CronJobReason::DeadlineReached);
+    assert!(report.notices[0].message.contains("截止时间"));
+    let stored = store.get_job("deadline").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Finished);
+    assert_eq!(stored.status_reason, Some(CronJobReason::DeadlineReached));
+    assert_eq!(stored.next_run_at, None);
+    assert!(stored.stop_notified);
+    assert_eq!(stored.run_count, 1);
+
+    clock.store(base + 1_200, Ordering::SeqCst);
+    let report = scheduler.tick(base + 1_200).await.expect("later tick");
+    assert!(report.notices.is_empty());
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
+}
+
+#[tokio::test]
+async fn max_runs_stops_after_limit_and_notifies_once() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let mut capped = job("max", ScheduleSpec::duration("10m"), base);
+    capped.max_runs = Some(2);
+    store.save_job(&capped).expect("save");
+    let clock = Arc::new(AtomicI64::new(base));
+    let scheduler = scheduler(store.clone(), dispatcher.clone(), clock.clone());
+
+    let report = scheduler.tick(base).await.expect("first tick");
+    assert_eq!(report.dispatched, vec!["max"]);
+    assert!(report.notices.is_empty());
+    let stored = store.get_job("max").expect("get").expect("some");
+    assert_eq!(stored.run_count, 1);
+    assert_eq!(stored.status, CronJobStatus::Active);
+
+    clock.store(base + 600, Ordering::SeqCst);
+    let report = scheduler.tick(base + 600).await.expect("second tick");
+    assert_eq!(report.dispatched, vec!["max"]);
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].reason, CronJobReason::MaxRunsReached);
+    let stored = store.get_job("max").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Finished);
+    assert_eq!(stored.status_reason, Some(CronJobReason::MaxRunsReached));
+    assert_eq!(stored.run_count, 2);
+    assert_eq!(stored.next_run_at, None);
+    assert!(stored.stop_notified);
+
+    clock.store(base + 1_200, Ordering::SeqCst);
+    let report = scheduler.tick(base + 1_200).await.expect("later tick");
+    assert!(report.notices.is_empty());
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 2);
+}
+
+#[tokio::test]
+async fn three_consecutive_failures_pause_and_notify_once() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher {
+        seen: Mutex::new(Vec::new()),
+        fail: true,
+    });
+    store
+        .save_job(&job("fails", ScheduleSpec::duration("10m"), base))
+        .expect("save");
+    let clock = Arc::new(AtomicI64::new(base));
+    let scheduler = scheduler(store.clone(), dispatcher.clone(), clock.clone());
+
+    for index in 0..2_i64 {
+        let at_time = base + index * 600;
+        clock.store(at_time, Ordering::SeqCst);
+        let report = scheduler.tick(at_time).await.expect("failure tick");
+        assert_eq!(report.failed, vec!["fails"]);
+        assert!(report.notices.is_empty());
+        let stored = store.get_job("fails").expect("get").expect("some");
+        assert!(stored.enabled);
+        assert_eq!(stored.status, CronJobStatus::Failed);
+        assert_eq!(stored.status_reason, Some(CronJobReason::ScriptFailed));
+        assert_eq!(stored.consecutive_failures, index as u32 + 1);
+    }
+
+    clock.store(base + 1_200, Ordering::SeqCst);
+    let report = scheduler.tick(base + 1_200).await.expect("third tick");
+    assert_eq!(report.failed, vec!["fails"]);
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].job_id, "fails");
+    assert_eq!(report.notices[0].reason, CronJobReason::ConsecutiveFailures);
+    assert!(report.notices[0].message.contains("连续失败 3 次"));
+    let stored = store.get_job("fails").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Paused);
+    assert_eq!(
+        stored.status_reason,
+        Some(CronJobReason::ConsecutiveFailures)
+    );
+    assert_eq!(stored.consecutive_failures, 3);
+    assert_eq!(stored.last_error.as_deref(), Some("dispatch failed"));
+    assert_eq!(stored.run_count, 3);
+    assert_eq!(stored.next_run_at, None);
+    assert!(stored.stop_notified);
+
+    clock.store(base + 1_800, Ordering::SeqCst);
+    let report = scheduler.tick(base + 1_800).await.expect("later tick");
+    assert!(report.notices.is_empty());
+    assert!(report.failed.is_empty());
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 3);
+    let executions = store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 3);
+    assert!(
+        executions
+            .iter()
+            .all(|execution| execution.status == ExecutionStatus::Failed)
+    );
+}
+
+#[tokio::test]
+async fn success_resets_consecutive_failures() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(FlakyDispatcher {
+        failures: 2,
+        calls: Mutex::new(0),
+    });
+    store
+        .save_job(&job("flaky", ScheduleSpec::duration("1h"), base))
+        .expect("save");
+    let clock = Arc::new(AtomicI64::new(base));
+    let scheduler = scheduler(store.clone(), dispatcher, clock.clone());
+
+    for index in 0..3_i64 {
+        let at_time = base + index * 3_600;
+        clock.store(at_time, Ordering::SeqCst);
+        let report = scheduler.tick(at_time).await.expect("tick");
+        assert!(report.notices.is_empty());
+    }
+    let stored = store.get_job("flaky").expect("get").expect("some");
+    assert_eq!(stored.consecutive_failures, 0);
+    assert_eq!(stored.last_error, None);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert_eq!(stored.status_reason, None);
+    assert!(stored.enabled);
+    assert_eq!(stored.run_count, 3);
+}
+
+#[tokio::test]
+async fn skipped_outcome_records_no_change_with_default_reason() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = OutcomeDispatcher::new(Ok(DispatchOutcome {
+        skipped: true,
+        finish: false,
+        reason: None,
+    }));
+    store
+        .save_job(&job("skip", ScheduleSpec::duration("1h"), base))
+        .expect("save");
+    let scheduler = fixed_scheduler(store.clone(), dispatcher.clone(), base);
+
+    let report = scheduler.tick(base).await.expect("tick");
+    assert_eq!(report.dispatched, vec!["skip"]);
+    assert!(report.failed.is_empty());
+    assert!(report.notices.is_empty());
+    let executions = store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Completed);
+    assert_eq!(
+        executions[0].outcome,
+        Some(ExecutionOutcome::SkippedNoChange)
+    );
+    assert_eq!(executions[0].reason.as_deref(), Some("已检查，无变化"));
+    let stored = store.get_job("skip").expect("get").expect("some");
+    assert_eq!(stored.run_count, 1);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert_eq!(dispatcher.seen(), vec!["skip"]);
+}
+
+#[tokio::test]
+async fn finish_outcome_stops_job_and_notifies_once() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = OutcomeDispatcher::new(Ok(DispatchOutcome {
+        skipped: false,
+        finish: true,
+        reason: Some("完成".to_string()),
+    }));
+    store
+        .save_job(&job("finish", ScheduleSpec::duration("1h"), base))
+        .expect("save");
+    let scheduler = fixed_scheduler(store.clone(), dispatcher.clone(), base);
+
+    let report = scheduler.tick(base).await.expect("tick");
+    assert_eq!(report.dispatched, vec!["finish"]);
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].reason, CronJobReason::ScriptFinished);
+    assert!(report.notices[0].message.contains("finish"));
+    let stored = store.get_job("finish").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Finished);
+    assert_eq!(stored.status_reason, Some(CronJobReason::ScriptFinished));
+    assert_eq!(stored.next_run_at, None);
+    assert_eq!(stored.run_count, 1);
+    assert!(stored.stop_notified);
+    let executions = store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Completed);
+    assert_eq!(executions[0].outcome, Some(ExecutionOutcome::ModelTurn));
+    assert_eq!(executions[0].reason.as_deref(), Some("完成"));
+
+    let report = scheduler.tick(base + 3_600).await.expect("later tick");
+    assert!(report.notices.is_empty());
+    assert!(report.dispatched.is_empty());
+    assert_eq!(dispatcher.seen(), vec!["finish"]);
+}
+
+#[tokio::test]
+async fn legacy_disabled_job_is_classified_as_paused_without_notice() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let mut legacy = job("legacy", ScheduleSpec::duration("1h"), base + 3_600);
+    legacy.enabled = false;
+    store.save_job(&legacy).expect("save");
+    let scheduler = fixed_scheduler(store.clone(), dispatcher.clone(), base);
+
+    let report = scheduler.tick(base).await.expect("tick");
+    assert_eq!(report.skipped, vec!["legacy"]);
+    assert!(report.notices.is_empty());
+    let stored = store.get_job("legacy").expect("get").expect("some");
+    assert_eq!(stored.status, CronJobStatus::Paused);
+    assert_eq!(stored.status_reason, Some(CronJobReason::UserPaused));
+    assert!(stored.stop_notified);
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 0);
+}
+
+#[tokio::test]
+async fn legacy_job_json_without_new_fields_loads_and_runs() {
+    let base = at("2026-11-07T10:00:00Z");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FileCronStore::new(temp.path()).expect("store"));
+    let legacy = format!(
+        r#"{{"id":"legacy","prompt":"check legacy","schedule":{{"duration":"10m"}},"enabled":true,"timezone":"UTC","graceMinutes":0,"nextRunAt":{base},"createdAt":{base},"version":0}}"#
+    );
+    std::fs::write(temp.path().join("jobs").join("legacy.json"), legacy).expect("write legacy");
+
+    let loaded = store.get_job("legacy").expect("get").expect("some");
+    assert_eq!(loaded.deadline, None);
+    assert_eq!(loaded.max_runs, None);
+    assert_eq!(loaded.run_count, 0);
+    assert_eq!(loaded.consecutive_failures, 0);
+    assert_eq!(loaded.status, CronJobStatus::Active);
+    assert_eq!(loaded.status_reason, None);
+    assert!(!loaded.stop_notified);
+
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let clock = Arc::new(AtomicI64::new(base));
+    let clock_handle = clock.clone();
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher.clone(),
+    )
+    .with_clock(move || clock_handle.load(Ordering::SeqCst));
+    let report = scheduler.tick(base).await.expect("tick");
+    assert_eq!(report.dispatched, vec!["legacy"]);
+    assert!(report.notices.is_empty());
+
+    let stored = store.get_job("legacy").expect("get").expect("some");
+    assert!(stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert_eq!(stored.run_count, 1);
+    assert_eq!(stored.consecutive_failures, 0);
+    assert!(!stored.stop_notified);
+    assert_eq!(stored.next_run_at, Some(base + 600));
+    let executions = store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Completed);
+    assert_eq!(executions[0].outcome, Some(ExecutionOutcome::ModelTurn));
+    assert_eq!(executions[0].reason, None);
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
 }

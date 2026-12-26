@@ -110,12 +110,14 @@ impl<S: CronStore> CronScheduler<S> {
 
         if let Some(existing) = existing {
             let mut execution = existing.clone();
+            let mut final_status = execution.status;
             if execution.status.is_active() {
                 if execution.owner.is_alive() {
                     report.skipped.push(job.id);
                     return Ok(());
                 }
                 execution.status = ExecutionStatus::Unknown;
+                final_status = ExecutionStatus::Unknown;
                 execution.finished_at = Some(now);
                 execution.error = Some("owner process died".to_string());
                 if let Some(delivery) = execution.delivery.as_mut() {
@@ -132,6 +134,10 @@ impl<S: CronStore> CronScheduler<S> {
             updated.next_run_at = self.advance(compiled, slot, now);
             if compiled.is_one_shot() {
                 updated.enabled = false;
+                let (status, reason) = super::lifecycle::one_shot_terminal_state(final_status);
+                updated.status = status;
+                updated.status_reason = Some(reason);
+                updated.stop_notified = true;
             }
             if self.compare_and_swap_job(updated).await?.is_some() {
                 report.recovered.push(job.id);

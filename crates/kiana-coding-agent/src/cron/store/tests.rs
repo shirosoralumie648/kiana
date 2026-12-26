@@ -163,3 +163,73 @@ fn job_validation_rejects_bad_ids_and_relative_workdirs() {
     job.context_from = vec!["session-123".into(), "managed-session.jsonl".into()];
     assert!(job.validate(None).is_ok());
 }
+
+fn parse_job(json: &str) -> CronJob {
+    let value = kiana_json::parse(json).expect("json");
+    serde_json::from_value(value).expect("cron job")
+}
+
+#[test]
+fn legacy_job_and_execution_json_default_new_fields() {
+    let legacy = parse_job(r#"{"id":"old","prompt":"p","schedule":{"duration":"10m"}}"#);
+    assert!(legacy.enabled);
+    assert_eq!(legacy.timezone, "UTC");
+    assert_eq!(legacy.deadline, None);
+    assert_eq!(legacy.max_runs, None);
+    assert_eq!(legacy.run_count, 0);
+    assert_eq!(legacy.consecutive_failures, 0);
+    assert_eq!(legacy.status, CronJobStatus::Active);
+    assert_eq!(legacy.status_reason, None);
+    assert_eq!(legacy.last_error, None);
+    assert!(!legacy.stop_notified);
+
+    let execution: CronExecution = serde_json::from_value(
+        kiana_json::parse(
+            r#"{"id":"old-run","jobId":"old","slot":10,"status":"completed","owner":{"pid":1},"claimedAt":10}"#,
+        )
+        .expect("json"),
+    )
+    .expect("cron execution");
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert_eq!(execution.outcome, None);
+    assert_eq!(execution.reason, None);
+}
+
+#[test]
+fn deadline_accepts_seconds_and_iso8601_and_max_runs_must_be_positive() {
+    let seconds =
+        parse_job(r#"{"id":"a","prompt":"p","schedule":{"duration":"10m"},"deadline":1700000000}"#);
+    assert_eq!(seconds.deadline, Some(1_700_000_000));
+
+    let text = parse_job(
+        r#"{"id":"b","prompt":"p","schedule":{"duration":"10m"},"deadline":"2026-12-31T00:00:00Z"}"#,
+    );
+    assert_eq!(
+        text.deadline,
+        Some(super::super::time::parse_iso8601("2026-12-31T00:00:00Z").expect("time"))
+    );
+
+    let mut zero = job("zero");
+    zero.max_runs = Some(0);
+    let error = zero.validate(None).expect_err("max_runs=0 must fail");
+    assert!(
+        matches!(&error, CronError::InvalidJob(message) if message.contains("max_runs")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn job_state_fields_round_trip_through_json() {
+    let mut job = job("stateful");
+    job.deadline = Some(1_700_000_000);
+    job.max_runs = Some(5);
+    job.run_count = 2;
+    job.consecutive_failures = 1;
+    job.status = CronJobStatus::Paused;
+    job.status_reason = Some(CronJobReason::ConsecutiveFailures);
+    job.last_error = Some("boom".to_string());
+    job.stop_notified = true;
+    let value = serde_json::to_value(&job).expect("serialize");
+    let restored: CronJob = serde_json::from_value(value).expect("deserialize");
+    assert_eq!(restored, job);
+}
