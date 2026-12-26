@@ -49,6 +49,14 @@ async fn harness(exporter: &Arc<OtlpExporter>) -> (Harness, Arc<SessionTelemetry
         ..Default::default()
     })
     .await;
+    // 启动阶段在后台写三条 span 和指标；这里只数测试自己记的，先等它们写完再清掉。
+    let memory = telemetry.memory().expect("in-memory telemetry");
+    while memory.get_metrics().len() < 3 {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(memory.drain_spans().len(), 3);
+    assert_eq!(memory.drain_metrics().len(), 3);
     (harness, telemetry)
 }
 
