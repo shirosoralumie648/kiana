@@ -2613,9 +2613,14 @@ WINDOWS_ONE_LINER = (
     "& $p; Remove-Item $p -Force -ErrorAction SilentlyContinue\""
 )
 GH_API_ARTIFACTS_CMD = (
-    "gh api --paginate 'repos/shirosoralumie648/kiana/actions/workflows/ide.yml/artifacts?per_page=100' --jq "
+    "gh api --paginate 'repos/shirosoralumie648/kiana/actions/artifacts?per_page=100' --jq "
     "'.artifacts[] | select((.name | startswith(\"kiana-ide-package-\")) and (.expired | not)) | "
-    "\"\\(.name)\\t到期 \\(.expires_at)\\thttps://github.com/shirosoralumie648/kiana/actions/runs/\\(.workflow_run.id)\"'"
+    "\"\\(.name)\\t到期 \\(.expires_at)\\t分支 \\(.workflow_run.head_branch)\\t提交 \\(.workflow_run.head_sha[0:8])\\t"
+    "https://github.com/shirosoralumie648/kiana/actions/runs/\\(.workflow_run.id)\"'"
+)
+GH_API_RUN_ARTIFACTS_CMD = (
+    "gh api --paginate 'repos/shirosoralumie648/kiana/actions/runs/{run_id}/artifacts?per_page=100' --jq "
+    "'.artifacts[] | select(.expired | not) | \"\\(.name)\\t到期 \\(.expires_at)\"'"
 )
 
 
@@ -3946,18 +3951,97 @@ class TestCrossDocumentContracts(unittest.TestCase):
                 self.assertIn("另存", ln, f"{name}: link line lacks save-as instruction: {ln[:80]}")
 
         self.assertIn("--paginate", GH_API_ARTIFACTS_CMD)
-        self.assertIn("repos/shirosoralumie648/kiana/actions/workflows/ide.yml/artifacts?per_page=100",
+        self.assertIn("repos/shirosoralumie648/kiana/actions/artifacts?per_page=100",
                       GH_API_ARTIFACTS_CMD)
-        self.assertIn("workflows/ide.yml/artifacts", self.html)
-        self.assertIn("workflows/ide.yml/artifacts", self.kide)
+        self.assertIn("repos/shirosoralumie648/kiana/actions/artifacts?per_page=100", self.html)
+        self.assertIn("repos/shirosoralumie648/kiana/actions/artifacts?per_page=100", self.kide)
+        self.assertIn("repos/shirosoralumie648/kiana/actions/artifacts?per_page=100", self.rel)
+        self.assertNotIn("workflows/ide.yml/artifacts", self.html)
+        self.assertNotIn("workflows/ide.yml/artifacts", self.kide)
+        self.assertNotIn("workflows/ide.yml/artifacts", self.rel)
+        self.assertNotRegex(self.html, r"actions/workflows/[^/\s'\"]+/artifacts")
+        self.assertNotRegex(self.kide, r"actions/workflows/[^/\s'\"]+/artifacts")
+        self.assertNotRegex(self.rel, r"actions/workflows/[^/\s'\"]+/artifacts")
         self.assertIn("--paginate", self.html)
         self.assertIn("--paginate", self.kide)
-        self.assertNotIn("actions/artifacts?", self.html)
-        self.assertNotIn("actions/artifacts?", self.kide)
+        self.assertIn("workflow_run.head_branch", GH_API_ARTIFACTS_CMD)
+        self.assertIn("workflow_run.head_sha", GH_API_ARTIFACTS_CMD)
+        self.assertIn("workflow_run.head_branch", self.html)
+        self.assertIn("workflow_run.head_branch", self.kide)
+        self.assertIn("repos/shirosoralumie648/kiana/actions/runs/{run_id}/artifacts", self.html)
+        self.assertIn(GH_API_RUN_ARTIFACTS_CMD, self.kide)
         self.assertIn(GH_API_ARTIFACTS_CMD, self.kide)
         self.assertEqual(self.pres.get("cmd-gh-artifacts"), GH_API_ARTIFACTS_CMD)
         self.assertEqual(self.pres.get("cmd-save-local"), f"curl -fsSL {raw_url} -o kiana-download.html")
         self.assertIn(POSIX_ONE_LINER, self.html)
+
+    def test_gh_artifacts_command_uses_supported_endpoint_and_filters_fixture(self):
+        # GitHub REST API exposes repo-level actions/artifacts and run-level actions/runs/{id}/artifacts,
+        # never a workflow-level actions/workflows/{wf}/artifacts endpoint.
+        for doc_name, text in (("download.html", self.html), ("kiana-ide.md", self.kide),
+                               ("13-release-and-compatibility.md", self.rel)):
+            with self.subTest(doc=doc_name):
+                gh_paths = re.findall(r"gh api[^\n'\"]*'([^']+)'", text)
+                self.assertTrue(gh_paths, doc_name)
+                for path in gh_paths:
+                    self.assertFalse(
+                        re.match(r"^repos/[^/]+/[^/]+/actions/workflows/[^/]+/artifacts(?:\?|$)", path),
+                        f"{doc_name} uses nonexistent workflow-level artifacts endpoint: {path}",
+                    )
+        argv = shlex.split(GH_API_ARTIFACTS_CMD)
+        self.assertEqual(argv[:2], ["gh", "api"])
+        self.assertIn("--paginate", argv)
+        endpoint = next(a for a in argv if a.startswith("repos/"))
+        self.assertEqual(endpoint, "repos/shirosoralumie648/kiana/actions/artifacts?per_page=100")
+        jq_prog = argv[argv.index("--jq") + 1]
+
+        pages = [
+            {"total_count": 6, "artifacts": [
+                {"name": "gate-check-log", "expired": False,
+                 "expires_at": "2027-01-01T00:00:00Z",
+                 "workflow_run": {"id": 101, "head_branch": "dev", "head_sha": "a" * 40}},
+                {"name": "kiana-ide-ui-linux-x86_64", "expired": False,
+                 "expires_at": "2026-12-31T00:00:00Z",
+                 "workflow_run": {"id": 102, "head_branch": "dev", "head_sha": "b" * 40}},
+                {"name": "kiana-ide-package-linux-x86_64", "expired": True,
+                 "expires_at": "2026-10-01T00:00:00Z",
+                 "workflow_run": {"id": 103, "head_branch": "dev", "head_sha": "c" * 40}},
+            ]},
+            {"total_count": 6, "artifacts": [
+                {"name": "kiana-ide-package-linux-x86_64", "expired": False,
+                 "expires_at": "2027-03-01T00:00:00Z",
+                 "workflow_run": {"id": 104, "head_branch": "dev", "head_sha": "d" * 40}},
+            ]},
+            {"total_count": 6, "artifacts": [
+                {"name": "kiana-ide-package-macos-aarch64", "expired": False,
+                 "expires_at": "2027-03-02T00:00:00Z",
+                 "workflow_run": {"id": 105, "head_branch": "feat/x", "head_sha": "e" * 40}},
+            ]},
+        ]
+        jq_bin = shutil.which("jq")
+        if jq_bin is not None:
+            out_lines = []
+            for page in pages:
+                proc = subprocess.run([jq_bin, "-r", jq_prog], input=json.dumps(page),
+                                      capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out_lines.extend(line for line in proc.stdout.splitlines() if line)
+        else:
+            # Minimal equivalent for the documented jq expression when jq is absent in CI.
+            out_lines = []
+            for page in pages:
+                for a in page["artifacts"]:
+                    if a["name"].startswith("kiana-ide-package-") and not a["expired"]:
+                        wr = a["workflow_run"]
+                        out_lines.append(
+                            f"{a['name']}\t到期 {a['expires_at']}\t分支 {wr['head_branch']}\t"
+                            f"提交 {wr['head_sha'][:8]}\thttps://github.com/shirosoralumie648/kiana/actions/runs/{wr['id']}"
+                        )
+        self.assertEqual(len(out_lines), 2)
+        self.assertTrue(out_lines[0].startswith("kiana-ide-package-linux-x86_64\t到期 2027-03-01T00:00:00Z\t分支 dev\t提交 dddddddd\t"))
+        self.assertTrue(out_lines[0].endswith("/actions/runs/104"))
+        self.assertIn("分支 feat/x\t提交 eeeeeeee", out_lines[1])
+        self.assertTrue(out_lines[1].endswith("/actions/runs/105"))
 
     def test_no_leftover_551_wip_marker_and_links_resolve(self):
         docs = [ROOT / "README.md", ROOT / "desktop/README.md", ROOT / "docs/download.html"]

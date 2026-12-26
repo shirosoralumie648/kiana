@@ -23,13 +23,19 @@ Kiana IDE 是一个独立的桌面编辑器，不是 VS Code 扩展（VS Code �
 | `kiana-ide-package-<平台>` | 四个平台目录分别是 `linux-x86_64`、`macos-aarch64`、`macos-x86_64`、`windows-x86_64`；压缩包里是 `.deb` / `.dmg` / `.exe` 与同名 `.sha256` | 未单独指定 `retention-days`，走 GitHub 默认保留期（一般为 90 天；若仓库/组织管理员改过仓库级默认保留期设置，以设置值为准）。精确到期时间以下方命令输出的「到期」字段 `expires_at` 为准 |
 | `kiana-ide-ui-<平台>` | `ide/test-results/*.png` 界面测试截图（真实 IDE 界面截图，本页不伪造截图） | 工作流设了 `retention-days: 7`，只保留 **7 天** |
 
-GitHub 规定下载 Actions artifacts 必须登录 GitHub 账号（匿名浏览器直接下载会跳到登录页），已过期（`expired` 为 `true`）的产物也不能下载。用 GitHub CLI 查询当前所有未过期的 IDE 安装包产物及其到期时间（只读命令；用 `actions/workflows/ide.yml/artifacts` 端点只查 `ide.yml` 工作流的产物，并加 `--paginate` 拉取全部分页，避免其他 CI/PR 工作流最近产生超过 100 个 artifact 把没过期的 IDE 安装包挤出第一页而误判为没有构建）：
+GitHub 规定下载 Actions artifacts 必须登录 GitHub 账号（匿名浏览器直接下载会跳到登录页），已过期（`expired` 为 `true`）的产物也不能下载。用 GitHub CLI 查询当前所有未过期的 IDE 安装包产物及其到期时间（只读命令；用仓库级 `actions/artifacts` 端点加 `--paginate` 拉取全部分页，再按产物名前缀筛选，避免其他 CI/PR 工作流最近产生大量 artifact 把没过期的 IDE 安装包挤出前面几页而误判为没有构建）：
 
 ```bash
-gh api --paginate 'repos/shirosoralumie648/kiana/actions/workflows/ide.yml/artifacts?per_page=100' --jq '.artifacts[] | select((.name | startswith("kiana-ide-package-")) and (.expired | not)) | "\(.name)\t到期 \(.expires_at)\thttps://github.com/shirosoralumie648/kiana/actions/runs/\(.workflow_run.id)"'
+gh api --paginate 'repos/shirosoralumie648/kiana/actions/artifacts?per_page=100' --jq '.artifacts[] | select((.name | startswith("kiana-ide-package-")) and (.expired | not)) | "\(.name)\t到期 \(.expires_at)\t分支 \(.workflow_run.head_branch)\t提交 \(.workflow_run.head_sha[0:8])\thttps://github.com/shirosoralumie648/kiana/actions/runs/\(.workflow_run.id)"'
 ```
 
-`ide.yml` 里安装包上传步骤在 `package` 任务中，受 `needs.changes.outputs.full == 'true'` 门控（见上段），所以并不是每次 `dev` 推送都会生成新的 `kiana-ide-package-*`；而 `kiana-ide-ui-*` 截图上传步骤写了 `if: always()`，即使某些构建/测试步骤未产出安装包也可能上传截图。上面命令带 `--paginate`（未加 `--slurp`），`gh api` 会对每一页 JSON 分别执行 `--jq` 过滤再合并打印行，因此分页不会漏掉第 2 页以后的未过期安装包。若命令输出为空，说明默认保留期（通常 90 天，以 `expires_at` 为准）内确实没有未过期的 `kiana-ide-package-*` 产物，请打开上方工作流链接查看最近一次全量构建是否成功，或改用方式一、方式三。
+`ide.yml` 里安装包上传步骤在 `package` 任务中，受 `needs.changes.outputs.full == 'true'` 门控（见上段），所以并不是每次 `dev` 推送都会生成新的 `kiana-ide-package-*`；而 `kiana-ide-ui-*` 截图上传步骤写了 `if: always()`，即使某些构建/测试步骤未产出安装包也可能上传截图。GitHub REST API 只提供仓库级 artifacts 列表接口和单次运行（run）级 artifacts 列表接口，没有按工作流文件直接列产物的接口。上面命令用的是受支持的仓库级 `actions/artifacts` 接口（按创建时间倒序），带 `--paginate`（未加 `--slurp`），`gh api` 会对每一页 JSON 分别执行 `--jq` 过滤再合并打印行，因此分页不会漏掉第 2 页以后的未过期安装包；每行末尾同时打印 `workflow_run` 里的分支名、前 8 位提交 SHA 和 run ID，方便你确认是哪次构建（比如找 `dev` 分支、对应提交或某次 PR 构建的产物）。如果只想查某一次运行的产物（例如已知 run ID 的那次 `ide.yml` 构建），可以直接查该 run 的 artifacts 端点（也可用 `actions/workflows/ide.yml/runs` 先查 `ide.yml` 的运行列表拿 run ID）：
+
+```bash
+gh api --paginate 'repos/shirosoralumie648/kiana/actions/runs/{run_id}/artifacts?per_page=100' --jq '.artifacts[] | select(.expired | not) | "\(.name)\t到期 \(.expires_at)"'
+```
+
+若上面两条命令输出为空（第二条请先把 `{run_id}` 换成数字 run ID），说明默认保留期（通常 90 天，以 `expires_at` 为准）内没有未过期的 `kiana-ide-package-*` 产物，请打开上方工作流链接查看最近一次全量构建是否成功，或改用方式一、方式三。
 
 上面每行最后一个斜杠后面那串数字就是 `run_id`（它旁边的 `到期` 时间就是保留期截止点，超过这个时间 GitHub 会自动清理）。也可以在浏览器打开那行 URL 对应的 Actions 运行页面，登录后拉到页面最下方 **Artifacts** 区域点击 `kiana-ide-package-<平台>` 下载。用命令下载则把 `{run_id}` 换成这串数字、`{平台}` 换成上表的平台名（不要保留花括号）：
 
