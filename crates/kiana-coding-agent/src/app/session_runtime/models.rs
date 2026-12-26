@@ -239,41 +239,47 @@ fn apply_startup_model_guard(
 ) {
     let interactive = app_mode == AppMode::Interactive;
     if js_truthy(parsed.model.as_deref()).is_some() {
+        let mut found_in_runtime = false;
+        let mut warning = None;
         if let Some(model) = built.model.as_mut() {
             if runtime.get_model(&model.provider, &model.id).is_some() {
+                found_in_runtime = true;
                 let requested = parsed
                     .thinking
                     .or(built.thinking_level)
                     .unwrap_or(ModelThinkingLevel::Off);
                 if !runtime.has_account_catalog(&model.provider) {
                     let sent = thinking_level_sent(model, requested);
-                    push_warning_once(built, unverified_model_notice(&model.id, sent, requested));
+                    warning = Some(unverified_model_notice(&model.id, sent, requested));
                 } else if !thinking_level_sent(model, requested) {
-                    push_warning_once(
-                        built,
-                        format!(
-                            "Model \"{}\" does not support thinking level {requested:?}; {UNMAPPED_THINKING_NOTICE}.",
-                            model.id
-                        ),
-                    );
+                    warning = Some(format!(
+                        "Model \"{}\" does not support thinking level {requested:?}; {UNMAPPED_THINKING_NOTICE}.",
+                        model.id
+                    ));
                 }
-                return;
+            } else {
+                let candidates = runtime.get_models(None);
+                let template = family_thinking_template(&model.provider, &model.id, &candidates);
+                let inferred = template.is_some();
+                if let Some(template) = template {
+                    apply_family_thinking(template, model);
+                }
+                let requested = parsed
+                    .thinking
+                    .or(built.thinking_level)
+                    .unwrap_or(ModelThinkingLevel::Off);
+                if requested != ModelThinkingLevel::Off && !inferred {
+                    model.reasoning = Some(false);
+                }
+                let sent = inferred && thinking_level_sent(model, requested);
+                warning = Some(unverified_model_notice(&model.id, sent, requested));
             }
-            let candidates = runtime.get_models(None);
-            let template = family_thinking_template(&model.provider, &model.id, &candidates);
-            let inferred = template.is_some();
-            if let Some(template) = template {
-                apply_family_thinking(template, model);
-            }
-            let requested = parsed
-                .thinking
-                .or(built.thinking_level)
-                .unwrap_or(ModelThinkingLevel::Off);
-            if requested != ModelThinkingLevel::Off && !inferred {
-                model.reasoning = Some(false);
-            }
-            let sent = inferred && thinking_level_sent(model, requested);
-            push_warning_once(built, unverified_model_notice(&model.id, sent, requested));
+        }
+        if let Some(message) = warning {
+            push_warning_once(built, message);
+        }
+        if found_in_runtime {
+            return;
         }
         if built.model.is_none() && interactive {
             built.defer_model_selection = true;
