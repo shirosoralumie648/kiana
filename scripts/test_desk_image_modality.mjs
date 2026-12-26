@@ -578,13 +578,29 @@ test('desk VM: Send stays disabled while a model switch is in flight', async () 
   assert.equal(api.getState().modelSwitching, false);
   assert.equal($('#send').disabled, false, 'Send re-enabled after the switch settles');
 
-  // Snapshot-reported in-flight switch from another page also disables Send.
+  // Snapshot-reported in-flight switch from another page also locks every
+  // model control and ignores competing switch requests.
   api.setView({ ...baseDeskView(), modelSwitching: true });
   api.controls();
   assert.equal($('#send').disabled, true, 'server-reported modelSwitching disables Send');
+  assert.equal($('#model-select').disabled, true, 'server-reported modelSwitching disables model select');
+  assert.equal($('#model-vision').hidden, true, 'server-reported modelSwitching hides vision switch');
+  assert.equal($('#model-back').hidden, true, 'server-reported modelSwitching hides model back');
+  let serverSwitchFetches = 0;
+  sandbox.fetchImpl = async () => {
+    serverSwitchFetches += 1;
+    return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+  };
+  await api.switchDeskModel('fixture', 'pm-vision');
+  await api.switchBackDeskModel();
+  assert.equal(serverSwitchFetches, 0, 'switch requests are ignored while another page is switching');
+  assert.equal(api.getState().modelSwitching, false, 'ignored switch does not set local switching state');
   api.setView({ ...baseDeskView(), modelSwitching: false });
   api.controls();
   assert.equal($('#send').disabled, false);
+  assert.equal($('#model-select').disabled, false, 'model select re-enabled after server switch settles');
+  assert.equal($('#model-vision').hidden, false);
+  assert.equal($('#model-back').hidden, false);
 
   // A rejected switch (409) also releases the Send lock.
   sandbox.fetchImpl = async () => ({

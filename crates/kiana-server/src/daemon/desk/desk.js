@@ -384,9 +384,10 @@ function renderModelControls() {
   }
   const curIdx = options.findIndex(o => view?.modelInfo && o.provider === view.modelInfo.provider && o.id === view.modelInfo.id);
   if (document.activeElement !== select) select.value = curIdx >= 0 ? String(curIdx) : '';
-  select.disabled = modelSwitching || view?.pending != null || !view?.modelInfo;
-  $('#model-vision').hidden = modelSwitching || !view?.modelInfo || view.modelInfo.vision === true || !options.some(o => o.vision);
-  $('#model-back').hidden = modelSwitching || !previousDeskModel;
+  const switching = modelSwitching || view?.modelSwitching === true;
+  select.disabled = switching || view?.pending != null || !view?.modelInfo;
+  $('#model-vision').hidden = switching || !view?.modelInfo || view.modelInfo.vision === true || !options.some(o => o.vision);
+  $('#model-back').hidden = switching || !previousDeskModel;
   const errEl = $('#model-switch-error');
   errEl.hidden = !modelSwitchError;
   errEl.textContent = modelSwitchError;
@@ -405,7 +406,7 @@ function sendModelChange(payload) {
 }
 
 async function performDeskSwitch(target, isBack) {
-  if (modelSwitching || !view || view.pending != null || !target) return;
+  if (modelSwitching || view?.modelSwitching === true || !view || view.pending != null || !target) return;
   const before = view.modelInfo ? { provider: view.modelInfo.provider, id: view.modelInfo.id } : null;
   let switched = false;
   let uncertain = false;
