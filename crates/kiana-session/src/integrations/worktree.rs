@@ -1,19 +1,20 @@
 //! 主会话 worktree 的生命周期和 ownership 记录。
 
 mod carry_dirty;
+mod ownership;
 
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use kiana_config::settings::integrations::GitWorktreeSettings;
 use kiana_config::trust::manager::ProjectTrustStore;
-use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::commands::git_error;
 use super::git::{GitError, GitRunner, detect_repository_identity};
 use crate::subagent::isolation::{IsolationBackend, IsolationMode, WorkspaceOwnership};
+use ownership::{read_ownership_at, write_ownership_at};
 
 const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -233,44 +234,22 @@ impl<'a> ManagedWorktrees<'a> {
 
         self.preflight_carry_dirty(options.carry_dirty, cancel)
             .await?;
-        let ownership_dir = self.state.join("ownership");
-        ensure_directories(&ownership_dir, true).map_err(fs_error)?;
-        let _lock = lock_directory(&ownership_dir).map_err(fs_error)?;
-        ensure_directories(&self.root, true).map_err(fs_error)?;
         let path = self.root.join(name);
-        let ownership = WorkspaceOwnership {
-            id: name.to_owned(),
-            mode: IsolationMode::Worktree,
-            backend: IsolationBackend::GitWorktree,
-            original_root: self.repository.clone(),
-            workspace_root: path.clone(),
-            worktree_path: Some(path.clone()),
-            state_dir: self.state.clone(),
-            git_root: Some(self.repository.clone()),
-            branch: Some(branch.clone()),
-            head: Some(head.to_owned()),
-            nested_repos: Vec::new(),
-            created_at_ms,
-            pid: Some(std::process::id()),
-            process_start_token: crate::process_identity::current_process_start_token(),
-            // 主会话显式创建的 worktree 独立于当前进程的生命周期。
-            retained: options.retained,
-        };
-        if path_metadata(&ownership.record_path())
-            .map_err(fs_error)?
-            .is_some()
-            || path_metadata(&path).map_err(fs_error)?.is_some()
-        {
-            return Err(format!("worktree already exists: {name}"));
-        }
+        let ownership =
+            self.ownership_for(name, &path, &branch, head, created_at_ms, options.retained);
+        let _lock = self.lock_new_worktree(&ownership, cancel).await?;
         let git_path = git_path(&path)?;
         if cancel.is_cancelled() {
             return Err(git_error(GitError::Cancelled));
         }
         // 预留空目录，使失败后的清理仅作用于本次创建的目录。
-        fs::create_dir(&path).map_err(fs_error)?;
+        let create_path = path.clone();
+        blocking_cancellable(cancel, move || {
+            fs::create_dir(&create_path).map_err(fs_error)
+        })
+        .await?;
         let mut branch_created = false;
-        let result = async {
+        let result: Result<(), String> = async {
             self.git
                 .run(
                     &self.repository,
@@ -278,16 +257,25 @@ impl<'a> ManagedWorktrees<'a> {
                     4096,
                     cancel,
                 )
-                .await?
-                .checked()?;
+                .await
+                .map_err(git_error)?
+                .checked()
+                .map_err(git_error)?;
             branch_created = true;
             if options.carry_dirty {
-                self.carry_dirty(&path, head, cancel).await?;
+                self.carry_dirty(&path, head, cancel)
+                    .await
+                    .map_err(git_error)?;
             }
             if cancel.is_cancelled() {
-                return Err(GitError::Cancelled);
+                return Err(git_error(GitError::Cancelled));
             }
-            self.write_ownership(&ownership)?;
+            let state = self.state.clone();
+            let record = ownership.clone();
+            blocking_cancellable(cancel, move || {
+                write_ownership_at(&state, &record).map_err(fs_error)
+            })
+            .await?;
             Ok(())
         }
         .await;
@@ -300,36 +288,110 @@ impl<'a> ManagedWorktrees<'a> {
                 )
                 .await
             {
-                return Err(format!(
-                    "{}; worktree cleanup failed: {cleanup}",
-                    git_error(error)
-                ));
+                return Err(format!("{error}; worktree cleanup failed: {cleanup}"));
             }
-            return Err(git_error(error));
+            return Err(error);
         }
         Ok(ownership)
     }
 
+    fn ownership_for(
+        &self,
+        name: &str,
+        path: &Path,
+        branch: &str,
+        head: &str,
+        created_at_ms: u64,
+        retained: bool,
+    ) -> WorkspaceOwnership {
+        WorkspaceOwnership {
+            id: name.to_owned(),
+            mode: IsolationMode::Worktree,
+            backend: IsolationBackend::GitWorktree,
+            original_root: self.repository.clone(),
+            workspace_root: path.to_path_buf(),
+            worktree_path: Some(path.to_path_buf()),
+            state_dir: self.state.clone(),
+            git_root: Some(self.repository.clone()),
+            branch: Some(branch.to_owned()),
+            head: Some(head.to_owned()),
+            nested_repos: Vec::new(),
+            created_at_ms,
+            pid: Some(std::process::id()),
+            process_start_token: crate::process_identity::current_process_start_token(),
+            // 主会话显式创建的 worktree 独立于当前进程的生命周期。
+            retained,
+        }
+    }
+
+    async fn lock_new_worktree(
+        &self,
+        ownership: &WorkspaceOwnership,
+        cancel: &CancellationToken,
+    ) -> Result<File, String> {
+        // 建目录、加锁和存在性检查都会碰磁盘，放到阻塞线程池，锁句柄随结果返回并持有到创建结束。
+        let ownership_dir = self.state.join("ownership");
+        let root = self.root.clone();
+        let record_path = ownership.record_path();
+        let check_path = ownership.workspace_root.clone();
+        let name_owned = ownership.id.clone();
+        blocking_cancellable(cancel, move || {
+            ensure_directories(&ownership_dir, true).map_err(fs_error)?;
+            let lock = lock_directory(&ownership_dir).map_err(fs_error)?;
+            ensure_directories(&root, true).map_err(fs_error)?;
+            if path_metadata(&record_path).map_err(fs_error)?.is_some()
+                || path_metadata(&check_path).map_err(fs_error)?.is_some()
+            {
+                return Err(format!("worktree already exists: {name_owned}"));
+            }
+            Ok(lock)
+        })
+        .await
+    }
+
     pub async fn list(&self, cancel: &CancellationToken) -> Result<Vec<WorktreeEntry>, String> {
         let directory = self.state.join("ownership");
-        if !ensure_directories(&directory, false).map_err(fs_error)? {
+        let scan_dir = directory.clone();
+        let scan_cancel = cancel.clone();
+        let records = blocking_cancellable(cancel, move || {
+            if !ensure_directories(&scan_dir, false).map_err(fs_error)? {
+                return Ok(None);
+            }
+            if scan_cancel.is_cancelled() {
+                return Err(git_error(GitError::Cancelled));
+            }
+            let mut records = fs::read_dir(&scan_dir)
+                .map_err(fs_error)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(fs_error)?;
+            records.sort_unstable();
+            Ok(Some(records))
+        })
+        .await?;
+        let Some(records) = records else {
             return Ok(Vec::new());
-        }
-        let mut records = fs::read_dir(directory)
-            .map_err(fs_error)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(fs_error)?;
-        records.sort_unstable();
+        };
         let mut entries = Vec::new();
         for path in records {
+            if cancel.is_cancelled() {
+                return Err(git_error(GitError::Cancelled));
+            }
             let Some(name) = path.file_stem().and_then(|name| name.to_str()).filter(|_| {
                 path.extension()
                     .is_some_and(|extension| extension == "json")
             }) else {
                 continue;
             };
-            let Some(ownership) = self.read_ownership(name)? else {
+            let state = self.state.clone();
+            let repository = self.repository.clone();
+            let root = self.root.clone();
+            let name_owned = name.to_owned();
+            let Some(ownership) = blocking_cancellable(cancel, move || {
+                read_ownership_at(&state, &repository, &root, &name_owned)
+            })
+            .await?
+            else {
                 continue;
             };
             let status = self.status(&ownership.workspace_root, cancel).await?;
@@ -347,12 +409,27 @@ impl<'a> ManagedWorktrees<'a> {
         validate_worktree_name(name)?;
         let directory = self.state.join("ownership");
         let missing = || format!("worktree not found: {name}");
-        if !ensure_directories(&directory, false).map_err(fs_error)? {
+        let state = self.state.clone();
+        let repository = self.repository.clone();
+        let root = self.root.clone();
+        let name_owned = name.to_owned();
+        // 加锁、读记录和租约放在同一次阻塞调用里，锁与租约句柄随结果返回并持有到删除结束。
+        let found = blocking_cancellable(cancel, move || {
+            if !ensure_directories(&directory, false).map_err(fs_error)? {
+                return Ok(None);
+            }
+            let lock = lock_directory(&directory).map_err(fs_error)?;
+            let Some(ownership) = read_ownership_at(&state, &repository, &root, &name_owned)?
+            else {
+                return Ok(None);
+            };
+            let lease = lease(&ownership, true)?;
+            Ok(Some((ownership, lock, lease)))
+        })
+        .await?;
+        let Some((ownership, _lock, _lease)) = found else {
             return Err(missing());
-        }
-        let _lock = lock_directory(&directory).map_err(fs_error)?;
-        let ownership = self.read_ownership(name)?.ok_or_else(missing)?;
-        let _lease = lease(&ownership, true)?;
+        };
         self.remove_owned(&ownership, force, cancel).await
     }
 
@@ -383,11 +460,13 @@ impl<'a> ManagedWorktrees<'a> {
         {
             output.checked().map_err(git_error)?;
         }
-        match fs::remove_file(ownership.record_path()) {
+        let record_path = ownership.record_path();
+        blocking_cancellable(cancel, move || match fs::remove_file(&record_path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(fs_error(error)),
-        }
+        })
+        .await
     }
 
     /// 调用方提供会话和 Work 的完整活跃引用；读取失败时传入错误以保留所有候选项。
@@ -399,16 +478,28 @@ impl<'a> ManagedWorktrees<'a> {
     ) -> Result<SweepReport, String> {
         let mut report = SweepReport::default();
         let directory = self.state.join("ownership");
-        if !ensure_directories(&directory, false).map_err(fs_error)? {
+        let scan_dir = directory.clone();
+        let scan_cancel = cancel.clone();
+        let scanned = blocking_cancellable(cancel, move || {
+            if !ensure_directories(&scan_dir, false).map_err(fs_error)? {
+                return Ok(None);
+            }
+            let lock = lock_directory(&scan_dir);
+            if scan_cancel.is_cancelled() {
+                return Err(git_error(GitError::Cancelled));
+            }
+            let mut records = fs::read_dir(&scan_dir)
+                .map_err(fs_error)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(fs_error)?;
+            records.sort_unstable();
+            Ok(Some((records, lock)))
+        })
+        .await?;
+        let Some((records, lock)) = scanned else {
             return Ok(report);
-        }
-        let lock = lock_directory(&directory);
-        let mut records = fs::read_dir(&directory)
-            .map_err(fs_error)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(fs_error)?;
-        records.sort_unstable();
+        };
         for record in records {
             if cancel.is_cancelled() {
                 return Err(git_error(GitError::Cancelled));
@@ -435,21 +526,37 @@ impl<'a> ManagedWorktrees<'a> {
                 report.kept.push(kept(SweepReason::LockUnavailable));
                 continue;
             };
-            let Ok(Some(ownership)) = self.read_ownership(name) else {
+            let state = self.state.clone();
+            let repository = self.repository.clone();
+            let root = self.root.clone();
+            let name_owned = name.to_owned();
+            let ownership = blocking_cancellable(cancel, move || {
+                Ok(read_ownership_at(&state, &repository, &root, &name_owned))
+            })
+            .await?;
+            let Ok(Some(ownership)) = ownership else {
                 report.kept.push(kept(SweepReason::CorruptMetadata));
                 continue;
             };
-            let Ok(_lease) = lease(&ownership, true) else {
+            let lease_ownership = ownership.clone();
+            let lease_result =
+                blocking_cancellable(cancel, move || Ok(lease(&lease_ownership, true))).await?;
+            let Ok(_lease) = lease_result else {
                 report.kept.push(kept(SweepReason::LiveSession));
                 continue;
             };
-            let reason = if active.iter().any(|reference| {
-                reference.starts_with(&path)
-                    || reference
-                        .canonicalize()
-                        .is_ok_and(|resolved| resolved.starts_with(&path))
-            }) || ownership.owner_is_alive()
-            {
+            let active_paths: Vec<PathBuf> = active.to_vec();
+            let active_root = path.clone();
+            let active_owned = blocking_cancellable(cancel, move || {
+                Ok(active_paths.iter().any(|reference| {
+                    reference.starts_with(&active_root)
+                        || reference
+                            .canonicalize()
+                            .is_ok_and(|resolved| resolved.starts_with(&active_root))
+                }))
+            })
+            .await?;
+            let reason = if active_owned || ownership.owner_is_alive() {
                 SweepReason::LiveSession
             } else {
                 match self.status(&path, cancel).await {
@@ -491,7 +598,12 @@ impl<'a> ManagedWorktrees<'a> {
         path: &Path,
         cancel: &CancellationToken,
     ) -> Result<WorktreeStatus, String> {
-        if !ensure_directories(path, false).map_err(fs_error)? {
+        let status_path = path.to_path_buf();
+        let exists = blocking_cancellable(cancel, move || {
+            ensure_directories(&status_path, false).map_err(fs_error)
+        })
+        .await?;
+        if !exists {
             return Ok(WorktreeStatus::Missing);
         }
         let output = self
@@ -553,8 +665,17 @@ impl<'a> ManagedWorktrees<'a> {
         let removed = tokio::time::timeout(CLEANUP_TIMEOUT, remove)
             .await
             .is_ok_and(|result| result.is_ok_and(|output| output.success()));
-        if !removed && ensure_directories(path, false).map_err(fs_error)? {
-            fs::remove_dir_all(path).map_err(fs_error)?;
+        // 失败清理不能被调用方取消打断：去掉 `select!` 直接等待，确保半成品目录被删掉。
+        if !removed {
+            let cleanup_path = path.to_path_buf();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                if ensure_directories(&cleanup_path, false).map_err(fs_error)? {
+                    fs::remove_dir_all(&cleanup_path).map_err(fs_error)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| format!("blocking task failed: {error}"))??;
         }
         if let Some((reference, head)) = created_branch {
             self.git
@@ -570,72 +691,27 @@ impl<'a> ManagedWorktrees<'a> {
         }
         Ok(())
     }
+}
 
-    fn read_ownership(&self, name: &str) -> Result<Option<WorkspaceOwnership>, String> {
-        validate_worktree_name(name)?;
-        let path = self.state.join("ownership").join(format!("{name}.json"));
-        let Some(metadata) = path_metadata(&path).map_err(fs_error)? else {
-            return Ok(None);
-        };
-        if !metadata.is_file() {
-            return Err(format!(
-                "invalid worktree ownership file: {}",
-                path.display()
-            ));
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = options.open(&path).map_err(fs_error)?;
-        let record: WorkspaceOwnership = serde_json::from_reader(io::BufReader::new(file))
-            .map_err(|error| format!("invalid worktree ownership: {error}"))?;
-        if record.id != name
-            || record.mode != IsolationMode::Worktree
-            || record.backend != IsolationBackend::GitWorktree
-            || record.state_dir != self.state
-            || record.original_root != self.repository
-            || record.git_root.as_ref() != Some(&self.repository)
-            || record.workspace_root != self.root.join(name)
-            || record.worktree_path.as_ref() != Some(&record.workspace_root)
-            || record.branch.as_deref().is_none_or(str::is_empty)
-        {
-            return Err(format!("invalid worktree ownership: {}", path.display()));
-        }
-        Ok(Some(record))
+/// 把同步磁盘操作放进阻塞线程池，并在等待期间响应取消。
+///
+/// `spawn_blocking` 一旦开始就不会因等待方被取消而停止；进入前与等待时检查 `cancel`，
+/// 让调用方尽快返回 `Cancelled`，已经开始的那一步会在后台跑完。
+async fn blocking_cancellable<T, F>(cancel: &CancellationToken, work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(git_error(GitError::Cancelled));
     }
-
-    fn write_ownership(&self, record: &WorkspaceOwnership) -> io::Result<()> {
-        let path = record.record_path();
-        let directory = self.state.join("ownership");
-        ensure_directories(&directory, false)?;
-        let mut value = json!({
-            "id": record.id,
-            "mode": record.mode,
-            "backend": record.backend,
-            "originalRoot": record.original_root.to_string_lossy(),
-            "workspaceRoot": record.workspace_root.to_string_lossy(),
-            "worktreePath": record.worktree_path.as_deref().map(Path::to_string_lossy),
-            "stateDir": record.state_dir.to_string_lossy(),
-            "gitRoot": record.git_root.as_deref().map(Path::to_string_lossy),
-            "branch": record.branch,
-            "head": record.head,
-            "nestedRepos": record.nested_repos,
-            "createdAtMs": record.created_at_ms,
-            "pid": record.pid,
-            "processStartToken": record.process_start_token,
-            "retained": record.retained,
-        });
-        value = kiana_json::sort_js_keys(&kiana_json::normalize_numbers(value));
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(kiana_json::stringify(&value).as_bytes())?;
-        temporary.as_file().sync_all()?;
-        temporary.persist_noclobber(path)?;
-        Ok(())
-    }
+    let handle = tokio::task::spawn_blocking(work);
+    let joined = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(git_error(GitError::Cancelled)),
+        joined = handle => joined,
+    };
+    joined.map_err(|error| format!("blocking task failed: {error}"))?
 }
 
 fn git_path(path: &Path) -> Result<&str, String> {

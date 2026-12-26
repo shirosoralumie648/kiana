@@ -13,6 +13,8 @@
 - 后台任务收尾：起 `tokio::spawn` 就保存它的 `JoinHandle`（多个同类任务放进 `JoinSet`），提供 `finish()` 先取消 `CancellationToken` 再 `await` 句柄、并在 `Drop` 里取消兜底，不让任务变成没人等的孤儿、在调用方结束后还覆写状态（靠人看，R22）。
 - 起任务的方式：`LocalSet` 里的 `!Send` 任务用 `tokio::task::spawn_local` 并同样持有句柄，跨线程 `Send` 任务才用 `tokio::spawn`；不为了塞进 `tokio::spawn` 把本可单线程共享的状态包成层层 `Arc<Mutex<_>>`（靠人看，R22；`LocalSet` 边界本身见 R03）。
 - 阻塞操作：async 代码里做耗时磁盘读写、解压或子进程等待用 `tokio::fs`、`tokio::process` 或 `spawn_blocking` 并 `await` 句柄，不直接跑阻塞调用卡住执行器线程（靠人看，R22）。
+- 磁盘批处理：删目录、复制、遍历目录、读大文件，以及会话列表的目录扫描/`metadata`、迁移备份与回滚、worktree 的建目录/加锁/ownership 读写，整段放进 `spawn_blocking`；等待句柄时用 `tokio::select! { biased; ... }` 响应 `CancellationToken`，闭包内长循环也检查取消，`JoinError` 映射成具体错误不吞掉。失败清理和回滚不接取消，避免被打断后留下半截状态。
+- 小文件例外：读很小的配置、单个刚创建的临时补丁做一次 `metadata`、或者公开同步函数内部的 `read_dir`，可以留在主线程，但必须在调用点写清“只 stat 一个文件/不遍历目录/不会慢”的原因；需要异步调用时由调用方放进 `spawn_blocking` 或另开异步版本。
 
 ## 改存盘格式前（R02 管迁移，这条管每个字段怎么改）
 

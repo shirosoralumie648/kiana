@@ -407,6 +407,80 @@ impl Ui {
     }
 }
 
+async fn handle_work_inputs(
+    ui: &mut Ui,
+    screen: &mut Screen,
+    batch: Vec<Input>,
+    mut stale: bool,
+    mut draw: bool,
+) -> bool {
+    for input in batch {
+        if ui.approvals.active() {
+            ui.approvals
+                .input(input, stale || draw, &mut ui.message)
+                .await;
+            draw = true;
+            if !ui.approvals.active() {
+                ui.sync_selection();
+                break;
+            }
+            continue;
+        }
+        if let (Some(help), Input::Pointer(p)) = (&mut ui.help, &input) {
+            help.wheel(p.gesture);
+            draw = true;
+            continue;
+        }
+        if ui.controls.is_some() {
+            if !(matches!(input, Input::Pointer(_)) && (stale || draw)) {
+                ui.control_input(input).await;
+                draw = true;
+            }
+            if ui.controls.is_none() {
+                break;
+            }
+            continue;
+        }
+        let result = match input {
+            Input::Pointer(p) => {
+                if stale || draw && p.gesture == mouse::Gesture::Click {
+                    continue;
+                }
+                let Some((target, x)) = ui.hits.target(p) else {
+                    continue;
+                };
+                let target = target.clone();
+                ui.begin_pointer_action();
+                stale = p.gesture == mouse::Gesture::Click;
+                if let Target::Key("\x1c") = target {
+                    ui.message = screen.select_text();
+                    Ok(())
+                } else {
+                    Box::pin(ui.pointer(target, x, p.gesture)).await
+                }
+            }
+            Input::Key(key) => {
+                stale = true;
+                ui.message.clear();
+                Box::pin(ui.key(&key)).await
+            }
+            Input::Capture(on) => {
+                stale = true;
+                ui.message = mouse::notice(on).into();
+                Ok(())
+            }
+        };
+        draw = true;
+        if let Err(e) = result {
+            ui.message = e;
+        }
+        if ui.quit || !screen.active() {
+            break;
+        }
+    }
+    draw
+}
+
 pub(super) async fn open(
     session: AgentSession,
     executor: Option<Rc<dyn kiana_server::daemon::DeskExecutor>>,
@@ -420,80 +494,22 @@ pub(super) async fn open(
         office.serve(stop).await;
     });
     (ui.nav.link, ui.locale) = (screen.configure_input(&ui.session), screen.locale());
+    // 开发构建下监测主线程卡顿：UI 初始化完成后才启动。
+    let stall_monitor = crate::app::MainThreadStallMonitor::start("work_idle");
     let mut next = Instant::now();
     let mut draw = true;
     while !ui.quit {
+        stall_monitor.beat("work_updates");
         draw |= ui.shared_updates().await;
+        stall_monitor.beat("work_input");
         let (resized, batch) = screen.poll();
         draw |= resized;
-        let mut stale = draw;
-        for input in batch {
-            if ui.approvals.active() {
-                ui.approvals
-                    .input(input, stale || draw, &mut ui.message)
-                    .await;
-                draw = true;
-                if !ui.approvals.active() {
-                    ui.sync_selection();
-                    break;
-                }
-                continue;
-            }
-            if let (Some(help), Input::Pointer(p)) = (&mut ui.help, &input) {
-                help.wheel(p.gesture);
-                draw = true;
-                continue;
-            }
-            if ui.controls.is_some() {
-                if !(matches!(input, Input::Pointer(_)) && (stale || draw)) {
-                    ui.control_input(input).await;
-                    draw = true;
-                }
-                if ui.controls.is_none() {
-                    break;
-                }
-                continue;
-            }
-            let result = match input {
-                Input::Pointer(p) => {
-                    if stale || draw && p.gesture == mouse::Gesture::Click {
-                        continue;
-                    }
-                    let Some((target, x)) = ui.hits.target(p) else {
-                        continue;
-                    };
-                    let target = target.clone();
-                    ui.begin_pointer_action();
-                    stale = p.gesture == mouse::Gesture::Click;
-                    if let Target::Key("\x1c") = target {
-                        ui.message = screen.select_text();
-                        Ok(())
-                    } else {
-                        Box::pin(ui.pointer(target, x, p.gesture)).await
-                    }
-                }
-                Input::Key(key) => {
-                    stale = true;
-                    ui.message.clear();
-                    Box::pin(ui.key(&key)).await
-                }
-                Input::Capture(on) => {
-                    stale = true;
-                    ui.message = mouse::notice(on).into();
-                    Ok(())
-                }
-            };
-            draw = true;
-            if let Err(e) = result {
-                ui.message = e;
-            }
-            if ui.quit || !screen.active() {
-                break;
-            }
-        }
+        let stale = draw;
+        draw = handle_work_inputs(&mut ui, &mut screen, batch, stale, draw).await;
         if screen.eof() {
             break;
         }
+        stall_monitor.beat("work_poll");
         draw |= ui.poll_updates(screen.size()).await;
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(850);
@@ -502,10 +518,12 @@ pub(super) async fn open(
             }
             draw = true;
         }
+        stall_monitor.beat("work_draw");
         if (draw || screen.repaint_requested()) && !ui.quit {
             ui.draw_screen(&mut screen);
             draw = false;
         }
+        stall_monitor.beat("work_idle");
         tokio::time::sleep(Duration::from_millis(17)).await;
     }
     _guard.disarm().cancel();

@@ -56,7 +56,7 @@ mod work_tui;
 pub use session_runtime::default_interactive_continuity;
 pub use session_selection::create_session_manager;
 pub(crate) use session_selection::{all_sessions_root, resolve_session_dir};
-pub(crate) use support::is_truthy_env_flag;
+pub(crate) use support::{MainThreadStallMonitor, is_truthy_env_flag};
 
 fn offline_requested(args: &[String]) -> bool {
     (args.iter().any(|arg| arg == "--offline") && parse_args(args).offline)

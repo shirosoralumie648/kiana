@@ -21,6 +21,63 @@ use super::super::{
 };
 use super::SessionManager;
 
+/// 扫描默认 sessions 根目录的直接子项，返回项目子目录（含符号链接）的路径。
+///
+/// 根目录可能有很多项目子目录：`exists` + `read_dir` + `file_type` 一起放进阻塞线程池，
+/// 遍历时检查取消；根目录不可读仍按空列表处理。
+async fn scan_session_root_dirs(
+    sessions_dir: &str,
+    signal: Option<&AbortScope>,
+) -> Result<Vec<String>, SessionListError> {
+    let scan_dir = sessions_dir.to_owned();
+    let scan_signal = signal.cloned();
+    let scanned = tokio::task::spawn_blocking(move || -> Result<Vec<String>, ()> {
+        if scan_signal.as_ref().is_some_and(AbortScope::is_aborted) {
+            return Err(());
+        }
+        if !Path::new(&scan_dir).exists() {
+            return Ok(Vec::new());
+        }
+        let Ok(read_dir) = std::fs::read_dir(&scan_dir) else {
+            return Ok(Vec::new());
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        for entry in read_dir.flatten() {
+            if scan_signal.as_ref().is_some_and(AbortScope::is_aborted) {
+                return Err(());
+            }
+            let file_type = entry.file_type();
+            let is_dir = file_type
+                .as_ref()
+                .map(|file_type| file_type.is_dir())
+                .unwrap_or(false);
+            let is_symlink = file_type
+                .as_ref()
+                .map(|file_type| file_type.is_symlink())
+                .unwrap_or(false);
+            if is_dir || is_symlink {
+                dirs.push(path_join(&[
+                    &scan_dir,
+                    &entry.file_name().to_string_lossy(),
+                ]));
+            }
+        }
+        Ok(dirs)
+    })
+    .await;
+    match scanned {
+        Ok(Ok(dirs)) => Ok(dirs),
+        Ok(Err(())) => {
+            throw_if_aborted(signal)?;
+            Ok(Vec::new())
+        }
+        Err(join_error) => Err(SessionListError {
+            name: "Error".to_string(),
+            message: format!("session root scan task failed: {join_error}"),
+        }),
+    }
+}
+
 impl SessionManager {
     /// `SessionManager.findById(cwd, id, sessionDir?)`。
     ///
@@ -32,6 +89,9 @@ impl SessionManager {
     /// 取决于底层 `read_dir`，同 id 的多个文件会返回先遇到的那个。
     ///
     /// TS: session-manager.ts#SessionManager.findById
+    ///
+    /// 注意：这是同步公开函数，内部 `read_dir` 与 header 读取仍是同步磁盘操作；调用方
+    /// 在异步路径上应放进 `spawn_blocking`（见 issue #525 遗留项：改造调用方或新增异步版本）。
     pub fn find_by_id(
         cwd: &str,
         id: &str,
@@ -83,11 +143,23 @@ impl SessionManager {
     ) -> Result<Vec<SessionInfo>, SessionListError> {
         listing_call_probe::LIST.fetch_add(1, Ordering::SeqCst);
         // TS 在 try/catch 之外计算 `dir`：目录解析/创建失败会让 list() 的 promise 拒绝，
-        // 而不是返回空列表。
-        let dir = resolve_session_dir(cwd, session_dir).map_err(|error| SessionListError {
-            name: "Error".to_string(),
-            message: error.to_string(),
-        })?;
+        // 而不是返回空列表。默认目录解析可能 `create_dir_all`，放进阻塞线程池。
+        let dir = {
+            let cwd_owned = cwd.to_owned();
+            let session_dir_owned = session_dir.map(str::to_owned);
+            tokio::task::spawn_blocking(move || {
+                resolve_session_dir(&cwd_owned, session_dir_owned.as_deref())
+            })
+            .await
+            .map_err(|join_error| SessionListError {
+                name: "Error".to_string(),
+                message: format!("session dir resolution task failed: {join_error}"),
+            })?
+            .map_err(|error| SessionListError {
+                name: "Error".to_string(),
+                message: error.to_string(),
+            })?
+        };
         let resolved_cwd = resolve_path_default(cwd);
         let include_cwd = resolved_cwd.clone();
         let include = move |session: &SessionInfo| -> bool {
@@ -141,30 +213,7 @@ impl SessionManager {
         let sessions_dir = kiana_core::config::get_sessions_dir()
             .to_string_lossy()
             .into_owned();
-        if !Path::new(&sessions_dir).exists() {
-            return Ok(Vec::new());
-        }
-        let Ok(read_dir) = std::fs::read_dir(&sessions_dir) else {
-            return Ok(Vec::new());
-        };
-        let mut dirs: Vec<String> = Vec::new();
-        for entry in read_dir.flatten() {
-            let file_type = entry.file_type();
-            let is_dir = file_type
-                .as_ref()
-                .map(|file_type| file_type.is_dir())
-                .unwrap_or(false);
-            let is_symlink = file_type
-                .as_ref()
-                .map(|file_type| file_type.is_symlink())
-                .unwrap_or(false);
-            if is_dir || is_symlink {
-                dirs.push(path_join(&[
-                    &sessions_dir,
-                    &entry.file_name().to_string_lossy(),
-                ]));
-            }
-        }
+        let dirs = scan_session_root_dirs(&sessions_dir, signal).await?;
 
         let mut all_files: Vec<String> = Vec::new();
         let signal_owned = signal.cloned();

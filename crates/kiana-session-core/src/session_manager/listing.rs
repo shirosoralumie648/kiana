@@ -156,28 +156,60 @@ pub(super) async fn list_sessions_from_dir(
     signal: Option<&AbortScope>,
 ) -> Result<Vec<SessionInfo>, SessionListError> {
     throw_if_aborted(signal)?;
-    if !Path::new(dir).exists() {
-        return Ok(Vec::new());
-    }
-
-    let read_dir = match std::fs::read_dir(dir) {
-        Ok(read_dir) => read_dir,
-        Err(_) => {
+    // 目录可能挂在慢盘/网络盘上：`exists` + `read_dir` + 收集文件名一起放进阻塞线程池。
+    // 闭包拥有目录路径和 signal，遍历每个条目时检查取消。
+    let dir_owned = dir.to_owned();
+    let scan_signal = signal.cloned();
+    let scanned = tokio::task::spawn_blocking(move || -> Result<Vec<String>, ()> {
+        if scan_signal.as_ref().is_some_and(AbortScope::is_aborted) {
+            return Err(());
+        }
+        if !Path::new(&dir_owned).exists() {
+            return Ok(Vec::new());
+        }
+        let read_dir = match std::fs::read_dir(&dir_owned) {
+            Ok(read_dir) => read_dir,
+            Err(_) => {
+                return if scan_signal.as_ref().is_some_and(AbortScope::is_aborted) {
+                    Err(())
+                } else {
+                    Ok(Vec::new())
+                };
+            }
+        };
+        let mut files: Vec<String> = Vec::new();
+        for entry in read_dir {
+            let Ok(entry) = entry else {
+                return if scan_signal.as_ref().is_some_and(AbortScope::is_aborted) {
+                    Err(())
+                } else {
+                    Ok(Vec::new())
+                };
+            };
+            if scan_signal.as_ref().is_some_and(AbortScope::is_aborted) {
+                return Err(());
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".jsonl") {
+                files.push(path_join(&[&dir_owned, &name]));
+            }
+        }
+        Ok(files)
+    })
+    .await;
+    let mut files = match scanned {
+        Ok(Ok(files)) => files,
+        Ok(Err(())) => {
             throw_if_aborted(signal)?;
             return Ok(Vec::new());
+        }
+        Err(join_error) => {
+            return Err(SessionListError {
+                name: "Error".to_string(),
+                message: format!("session listing task failed: {join_error}"),
+            });
         }
     };
-    let mut files: Vec<String> = Vec::new();
-    for entry in read_dir {
-        let Ok(entry) = entry else {
-            throw_if_aborted(signal)?;
-            return Ok(Vec::new());
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".jsonl") {
-            files.push(path_join(&[dir, &name]));
-        }
-    }
     files.sort_by(|a, b| kiana_ai::model_catalog::locale_compare(b, a));
 
     let total = files.len() as u64;
@@ -268,9 +300,18 @@ pub(super) async fn stat_candidates(
             let signal = signal_owned.clone();
             Box::pin(async move {
                 throw_if_aborted(signal.as_ref())?;
-                let mtime = std::fs::metadata(&path)
-                    .ok()
-                    .map(|metadata| mtime_ms(&metadata));
+                // 一次 stat 也可能在慢盘上阻塞，放进阻塞线程池；失败仍保留 path、mtime=None。
+                let stat_path = path.clone();
+                let mtime = tokio::task::spawn_blocking(move || {
+                    std::fs::metadata(&stat_path)
+                        .ok()
+                        .map(|metadata| mtime_ms(&metadata))
+                })
+                .await
+                .map_err(|join_error| SessionListError {
+                    name: "Error".to_string(),
+                    message: format!("session stat task failed: {join_error}"),
+                })?;
                 Ok(SessionFileCandidate { path, mtime })
             })
         });
@@ -297,16 +338,30 @@ pub(super) async fn read_jsonl_files(
             let signal = signal_owned.clone();
             Box::pin(async move {
                 throw_if_aborted(signal.as_ref())?;
-                let Ok(read_dir) = std::fs::read_dir(&dir) else {
-                    return Ok(Vec::new());
-                };
-                let mut files = Vec::new();
-                for entry in read_dir.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.ends_with(".jsonl") {
-                        files.push(path_join(&[&dir, &name]));
+                // 子目录枚举放进阻塞线程池，遍历时检查取消；读取失败仍视为空列表。
+                let scan_signal = signal.clone();
+                let scan_dir = dir.clone();
+                let files = tokio::task::spawn_blocking(move || -> Vec<String> {
+                    let Ok(read_dir) = std::fs::read_dir(&scan_dir) else {
+                        return Vec::new();
+                    };
+                    let mut files = Vec::new();
+                    for entry in read_dir.flatten() {
+                        if scan_signal.as_ref().is_some_and(AbortScope::is_aborted) {
+                            break;
+                        }
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.ends_with(".jsonl") {
+                            files.push(path_join(&[&scan_dir, &name]));
+                        }
                     }
-                }
+                    files
+                })
+                .await
+                .map_err(|join_error| SessionListError {
+                    name: "Error".to_string(),
+                    message: format!("session directory scan task failed: {join_error}"),
+                })?;
                 Ok(files)
             })
         });

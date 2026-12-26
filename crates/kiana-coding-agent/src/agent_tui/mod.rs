@@ -50,7 +50,7 @@ mod upstream;
 
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 use crate::terminal_ui::events::{Events, content};
-use crate::terminal_ui::mouse::{self, Hits, Input};
+use crate::terminal_ui::mouse::Hits;
 use crate::terminal_ui::{
     Editor, Screen,
     locale::Locale,
@@ -469,10 +469,13 @@ pub(crate) async fn open(
     let benchmark = opts.benchmark;
     let (mut ui, mut screen) =
         Ui::open_screen(session, rpc, opts, can_return_to_desk, screen).await?;
+    // 开发构建下监测主线程卡顿：UI 初始化完成后才启动。
+    let stall_monitor = crate::app::MainThreadStallMonitor::start("agent_idle");
     let mut dirty = true;
     let mut last_dialog = None;
     let mut last = Instant::now();
     loop {
+        stall_monitor.beat("agent_poll");
         ui.notifier.focus(screen.focused());
         let was_open = ui.approvals.active();
         dirty |= ui.poll_updates(rpc).await?;
@@ -483,6 +486,7 @@ pub(crate) async fn open(
         let mut stale = resized;
         let mut changed = None;
         if dirty || resized || ui.busy() && last.elapsed() >= Duration::from_millis(250) {
+            stall_monitor.beat("agent_draw");
             (stale, changed) = ui.draw(&mut screen, &mut last_dialog, resized);
             last = Instant::now();
             dirty = false;
@@ -491,83 +495,28 @@ pub(crate) async fn open(
             break;
         }
         ui.pause_auto_resume(!keys.is_empty());
-        for input in keys {
-            if was_open && !ui.approvals.active() {
-                break;
-            }
-            if ui.approvals.active() {
-                ui.approvals
-                    .input(input, stale || dirty, &mut ui.notice)
-                    .await;
-                dirty = true;
-                if !ui.approvals.active() {
-                    break;
-                }
-                continue;
-            }
-            if !matches!(&input, Input::Key(_)) {
-                ui.pending_key = None;
-            }
-            let modal = ui.dialogs.front().map(|d| d.id.clone());
-            let result = match input {
-                Input::Pointer(p) => {
-                    if let Some(help) = &mut ui.help {
-                        help.wheel(p.gesture);
-                        dirty = true;
-                        continue;
-                    }
-                    // A wheel movement can change the decision under Enter.
-                    // Show the new selection before accepting a click.
-                    if ui.image_prompt.is_some()
-                        || stale
-                        || p.gesture == mouse::Gesture::Click
-                            && (dirty
-                                || changed
-                                    .as_ref()
-                                    .is_some_and(|old| !pointer::stable(old, &ui.hits, p)))
-                    {
-                        continue;
-                    }
-                    let Some((target, x)) = ui.hits.target(p) else {
-                        continue;
-                    };
-                    let target = *target;
-                    stale = p.gesture == mouse::Gesture::Click;
-                    if let Target::Key("\x1c") = target {
-                        ui.notice = screen.select_text();
-                        Ok(())
-                    } else {
-                        Box::pin(ui.pointer(rpc, target, x, p.gesture, rows)).await
-                    }
-                }
-                Input::Key(k) => {
-                    stale = true;
-                    Box::pin(ui.follower_key(rpc, &k, rows)).await
-                }
-                Input::Capture(on) => {
-                    stale = true;
-                    ui.notice = mouse::notice(on).into();
-                    Ok(())
-                }
-            };
-            if let Err(error) = result {
-                ui.notice = error
-            }
-            dirty = true;
-            if !screen.active()
-                || ui.exit.is_some()
-                || modal.is_some() && modal.as_ref() != ui.dialogs.front().map(|d| &d.id)
-            {
-                break;
-            }
-        }
+        stall_monitor.beat("agent_input");
+        dirty = ui
+            .handle_inputs(
+                &mut screen,
+                rpc,
+                keys,
+                stale,
+                dirty,
+                changed,
+                was_open,
+                rows,
+            )
+            .await;
         if ui.exit.is_some() {
             break;
         }
+        stall_monitor.beat("agent_dispatch");
         dirty |= ui.resume_after_paint(rpc).await;
         dirty |= ui.dispatch(rpc).await;
         // Input runs after the current hit map is painted. Redraw edits
         // immediately, keeping the normal poll interval on idle frames.
+        stall_monitor.beat("agent_idle");
         if dirty {
             tokio::task::yield_now().await;
         } else {

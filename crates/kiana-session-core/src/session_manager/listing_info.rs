@@ -135,12 +135,25 @@ pub(super) async fn build_session_info(
     signal: Option<&AbortScope>,
     mtime: Option<f64>,
 ) -> Result<Option<SessionInfo>, SessionListError> {
-    match build_session_info_inner(file_path, signal, mtime) {
-        Ok(info) => Ok(info),
-        Err(_) => {
-            throw_if_aborted(signal)?;
+    // 读取和解析整份会话文件可能很大（超过 1MiB 时还会多次 seek 扫描），放到阻塞线程池，
+    // 避免卡住主运行时线程。闭包拥有路径和 signal，取消检查仍在 `read_lines` 的每个检查点。
+    let owned_path = file_path.to_owned();
+    let owned_signal = signal.cloned();
+    let worker_signal = owned_signal.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        build_session_info_inner(&owned_path, worker_signal.as_ref(), mtime)
+    })
+    .await;
+    match joined {
+        Ok(Ok(info)) => Ok(info),
+        Ok(Err(_)) => {
+            throw_if_aborted(owned_signal.as_ref())?;
             Ok(None)
         }
+        Err(join_error) => Err(SessionListError {
+            name: "Error".to_string(),
+            message: format!("session info task failed: {join_error}"),
+        }),
     }
 }
 
