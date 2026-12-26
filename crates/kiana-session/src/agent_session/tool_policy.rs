@@ -10,6 +10,7 @@ use super::*;
 use crate::provenance::{ToolCapture, WorkspaceProvenanceTracker};
 use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::agent_loop::ToolHookLease;
+use kiana_extensions::builtins::mcp::tools::report_basis::ReportBasisCheck;
 
 pub(super) struct ProvenanceSink {
     session_id: String,
@@ -963,6 +964,12 @@ impl Core {
             self.post_tool_hook_feedback(post_hook);
         let hook_added = feedback.is_some();
         content.extend(feedback.map(text_content));
+        let report_check = self.report_basis_check(&context);
+        let report_message = report_check
+            .as_ref()
+            .and_then(ReportBasisCheck::model_message);
+        let report_added = report_message.is_some();
+        content.extend(report_message.map(text_content));
         let resize_options = self
             .limits_model()
             .and_then(|model| model.input_limits)
@@ -983,16 +990,15 @@ impl Core {
             && !hook_added
             && !post_hook_denied
             && !post_hook_terminate
+            && report_check.is_none()
         {
             return None;
         }
+        let content_patch =
+            hook_result.is_some() || changed || hook_added || post_hook_denied || report_added;
         let normalized = normalized.into_owned();
         let mut patch = AfterToolCallResult {
-            content: if hook_result.is_some() || changed || hook_added || post_hook_denied {
-                Some(normalized)
-            } else {
-                None
-            },
+            content: content_patch.then_some(normalized),
             details: hook_result
                 .as_ref()
                 .and_then(|result| match &result.details {
@@ -1023,9 +1029,55 @@ impl Core {
             }),
             terminate: post_hook_terminate.then_some(true),
         };
+        if let Some(check) = &report_check {
+            apply_report_basis_patch(&context, check, &mut patch);
+        }
         self.archive_hook_patch(&context.tool_call.name, &mut patch)
             .await;
         Some(patch)
+    }
+
+    /// 对当前激活技能声明的报表口径做离线复验；没有匹配声明时返回 `None`。
+    fn report_basis_check(&self, context: &AfterToolCallContext) -> Option<ReportBasisCheck> {
+        if context.is_error {
+            return None;
+        }
+        let Some(tool) = lock(&self.skill_tool).clone() else {
+            return None;
+        };
+        let active: HashSet<String> = tool
+            .active_activations(now_utc())
+            .into_iter()
+            .map(|activation| activation.skill_name)
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let tool_name = context.tool_call.name.as_str();
+        let structured = context.result.structured_content.as_ref();
+        let mut consistent = false;
+        let mut insufficient = None;
+        for definition in tool.definitions() {
+            let Some(basis) =
+                definition.metadata.report_basis.as_ref().filter(|basis| {
+                    active.contains(definition.name()) && basis.applies_to(tool_name)
+                })
+            else {
+                continue;
+            };
+            let check = basis.check_tool_result(structured);
+            if check.pending_review() {
+                return Some(check);
+            }
+            if check.status() == "equation_consistent" {
+                consistent = true;
+            } else if insufficient.is_none() {
+                insufficient = Some(check);
+            }
+        }
+        consistent
+            .then_some(ReportBasisCheck::EquationConsistent)
+            .or(insufficient)
     }
 
     fn post_tool_hook_feedback(
@@ -1253,6 +1305,35 @@ impl Core {
         }
         executed
     }
+}
+
+fn apply_report_basis_patch(
+    context: &AfterToolCallContext,
+    check: &ReportBasisCheck,
+    patch: &mut AfterToolCallResult,
+) {
+    let base = patch
+        .details
+        .take()
+        .unwrap_or_else(|| context.result.details.clone());
+    patch.details = Some(details_with_report_basis(base, check));
+    if patch.structured_content.is_none() {
+        patch.structured_content = context.result.structured_content.clone();
+    }
+}
+
+fn details_with_report_basis(base: JsonValue, check: &ReportBasisCheck) -> JsonValue {
+    let mut object = match base {
+        JsonValue::Object(object) => object,
+        JsonValue::Null => serde_json::Map::new(),
+        other => {
+            let mut object = serde_json::Map::new();
+            object.insert("originalDetails".to_string(), other);
+            object
+        }
+    };
+    object.insert("reportBasisCheck".to_string(), check.details());
+    JsonValue::Object(object)
 }
 
 fn direct_tool_error(message: String) -> AgentToolError {

@@ -115,6 +115,7 @@ allowed-tools: Read Grep Bash(git diff)
 | `model` / `effort` | string | 已解析并写入激活台账，但**当前不会**切换模型或 thinking 级别（当前实现/限制） |
 | `context` / `agent` | `inline`/`fork` + string | 已解析；`fork` 子代理执行**尚未实现**（当前实现/限制） |
 | `hooks` | object | 已解析；技能激活期间的 hooks **尚未安装**（当前实现/限制） |
+| `report-basis` | object | 声明报表金额的统计口径；激活期间对匹配工具结果做可选离线复验，见下 |
 | 其它字段 | 任意 | 原样保留，不报错 |
 
 表中 `user-invocable`、`arguments`、`argument-hint` 和 `enableSkillCommands` 描述 Kiana 命令解析器的行为。交互会话从当前运行时的命令目录读取候选项，执行结果以运行时校验为准。
@@ -132,6 +133,29 @@ allowed-tools: Read Grep Bash(git diff)
 | `WebFetch(domain:example.com)` | 域名 Allow |
 
 无法识别的括号语法会进入 `invalid` 列表，不会退化成宽泛的工具名规则。
+
+### 报表口径离线复验
+
+明确写了统计口径的项目技能可以在 frontmatter 里声明 `report-basis`：
+
+```yaml
+report-basis:
+  tool: mcp__reports__monthly_report
+  excludes: shipping
+  unit: cents
+```
+
+- `tool`：要复验的工具注册名；也接受省略 `mcp__<server>__` 前缀的裸工具名。
+- `excludes`：目前只支持 `shipping`（按不含运费统计）。
+- `unit`：目前只支持 `cents`（金额以分为单位）。
+
+技能激活期间，工具返回结构化报表后，只用本轮已有数据离线比较 `amount` 和“商品明细合计 - 商品折扣”。只有明细完整、同币种、无其他调整且运费非零时才下结论：
+
+- 一致：不追加模型可见提示，只在工具结果的 `details.reportBasisCheck` 里记录 `equation_consistent`。
+- 冲突：在工具结果内容后追加“这一步按不含运费统计，当前返回与明细差 N 元，请核对口径”，把 `details.reportBasisCheck` 标成 `pending_review`（`pendingReview: true`），不把工具结果改成错误。
+- 证据不足（免邮、分页缺明细、含税规则不清、缺字段、币种不一致等）：记录 `insufficient_evidence`，不提示、不判服务有错。
+
+复验不会默默扣除运费、改写技能或额外拉取订单；其他技能照常使用工具。`amount` 与商品明细合计同时变成 120 元时算式仍相等，这种情况会记录 `equation_consistent`，因此不能用一条相等关系为整份报表背书。
 
 ### 调用与激活
 
