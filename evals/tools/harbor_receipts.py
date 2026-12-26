@@ -18,6 +18,8 @@ def terminal_status(exception_type, termination):
         return 'agent_timeout'
     if exception_type in ('VerifierTimeoutError', 'EnvironmentStartTimeoutError'):
         return 'infra_error'
+    if exception_type == 'McpInfrastructureError':
+        return 'infra_error'
     if exception_type in ('NonZeroAgentExitCodeError', 'AgentSafetyRefusalError'):
         return 'product_error'
     if exception_type:
@@ -87,6 +89,17 @@ def receipt_for(trial: dict, job_dir: Path, dataset: Path) -> dict | None:
             row['raw_termination_reason'] = metadata.get('raw_termination_reason')
         if metadata.get('stop_reason') is not None:
             row['stop_reason'] = metadata.get('stop_reason')
+        for key in (
+            'mcp_exposure',
+            'mcp_server_count',
+            'mcp_tool_count',
+            'mcp_only_tools',
+            'mcp_servers',
+            'mcp_error',
+            'web_tools_disabled_by_policy',
+        ):
+            if key in metadata:
+                row[key] = metadata.get(key)
         rewards = (result.get('verifier_result') or {}).get('rewards') or {}
         score = rewards.get('reward')
         if score is not None:

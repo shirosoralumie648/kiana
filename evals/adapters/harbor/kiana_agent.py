@@ -12,11 +12,13 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import time
 import urllib.parse
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, override
 
@@ -69,6 +71,83 @@ DEFAULT_COST = {
     "cacheRead": 0.02,
     "cacheWrite": 0.0125,
 }
+
+MCP_EXPOSURE_DIRECT = "direct"
+MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# 题目带 MCP 服务器时不能传 --no-extensions（会连 MCP 一起关掉），改用 settings
+# 负向名单逐个关掉其他内建扩展，保留 mcp。
+MCP_DISABLED_BUILTIN_EXTENSIONS = (
+    "llama.cpp",
+    "codemode",
+    "tool-search",
+    "ide-tools",
+    "git-tools",
+    "internal-docs",
+)
+# web-tools 是内联扩展，不在 builtin 扩展名单里，只能用工具名单排除。
+MCP_EXCLUDED_TOOL_NAMES = ("web_search", "web_fetch")
+MCP_STEP_METADATA_KEYS = (
+    "mcp_exposure",
+    "mcp_server_count",
+    "mcp_tool_count",
+    "mcp_only_tools",
+)
+
+
+class McpInfrastructureError(RuntimeError):
+    """题目自带的 MCP 服务器无法按适配器要求启动或连接。"""
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _sanitize_mcp_tool_name(raw: str) -> str:
+    """按 Kiana 的 UTF-16 码元规则清洗 MCP 工具名。"""
+    units = raw.encode("utf-16-le")
+    out: list[str] = []
+    for index in range(0, len(units), 2):
+        unit = int.from_bytes(units[index : index + 2], "little")
+        if (
+            0x30 <= unit <= 0x39
+            or 0x41 <= unit <= 0x5A
+            or 0x61 <= unit <= 0x7A
+            or unit == 0x5F
+        ):
+            out.append(chr(unit))
+        else:
+            out.append("_")
+    return "".join(out)
+
+
+def _visible_mcp_tool_name(server: str, tool: str) -> str:
+    """按 Kiana 的 create_mcp_tool_name 规则计算模型看到的工具名。"""
+    name = _sanitize_mcp_tool_name(f"mcp__{server}__{tool}")
+    if len(name) <= 64:
+        return name
+    suffix = hashlib.sha256(f"{server}\0{tool}".encode("utf-8")).hexdigest()[:8]
+    keep = 64 - len(suffix) - 1
+    return f"{name[:keep]}_{suffix}"
+
+
+def _parse_mcp_list_payload(stdout: str) -> dict[str, Any] | None:
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        try:
+            payload = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _tail(path: Path, limit: int = 4000) -> str:
@@ -135,7 +214,12 @@ def _session_identity(jsonl_path: Path) -> tuple[str | None, str | None]:
 class KianaAgent(BaseAgent):
     """Run the Kiana Native CLI as a Harbor agent."""
 
-    capabilities = AgentCapabilities(base_url=True, resume=True)
+    capabilities = AgentCapabilities(
+        base_url=True,
+        resume=True,
+        mcp_servers=True,
+        mcp_http_headers=True,
+    )
     MODEL_CONNECTION = ModelConnectionSpec(
         supported_api_formats=[
             ModelApiFormat.ANTHROPIC_MESSAGES,
@@ -172,6 +256,9 @@ class KianaAgent(BaseAgent):
         self._wiretap_dir = os.environ.get("KIANA_WIRETAP_DIR", "").strip()
         self._wiretap_tag = os.environ.get("KIANA_WIRETAP_TAG", "1") == "1"
         self._extra_cli = os.environ.get("KIANA_EXTRA_CLI", "")
+        self._mcp_only_tools = os.environ.get("KIANA_MCP_ONLY_TOOLS", "0") == "1"
+        if not hasattr(self, "_web_tools_disabled_by_policy"):
+            self._web_tools_disabled_by_policy = False
         self._binary_sha256: str | None = None
         self._parsed = False
         self._step_index = 0
@@ -381,6 +468,386 @@ class KianaAgent(BaseAgent):
             }
         }
 
+    def _mcp_server_configs(self) -> list[dict[str, Any]]:
+        """把 Harbor 传入的 MCP 服务器校验并转换成 Kiana mcp.json 条目。"""
+        raw_servers = getattr(self, "mcp_servers", None) or []
+        configs: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for index, raw in enumerate(raw_servers):
+            name = _field(raw, "name")
+            if not isinstance(name, str) or not name:
+                raise McpInfrastructureError(f"MCP server #{index} has no name")
+            if not MCP_SERVER_NAME_RE.fullmatch(name):
+                raise McpInfrastructureError(
+                    f"MCP server name {name!r} is invalid; Kiana only accepts [A-Za-z0-9_-]+"
+                )
+            if name in seen:
+                raise McpInfrastructureError(f"duplicate MCP server name {name!r}")
+            seen.add(name)
+            transport = _field(raw, "transport")
+            if transport is None:
+                transport = _field(raw, "type")
+            if isinstance(transport, str):
+                transport = transport.strip().lower()
+            else:
+                transport = None
+            url = _field(raw, "url")
+            command = _field(raw, "command")
+            if not transport:
+                if isinstance(command, str) and command:
+                    transport = "stdio"
+                elif isinstance(url, str) and url:
+                    transport = "streamable-http"
+                else:
+                    raise McpInfrastructureError(
+                        f"MCP server '{name}' has neither command nor url"
+                    )
+            if transport == "http":
+                transport = "streamable-http"
+            if transport == "sse":
+                raise McpInfrastructureError(
+                    f"MCP server '{name}' uses legacy sse transport; "
+                    "Kiana only supports stdio and streamable-http"
+                )
+            if transport == "stdio":
+                if not isinstance(command, str) or not command:
+                    raise McpInfrastructureError(
+                        f"MCP server '{name}' uses stdio but has no command"
+                    )
+                args = _field(raw, "args", []) or []
+                if not isinstance(args, (list, tuple)) or any(
+                    not isinstance(arg, str) for arg in args
+                ):
+                    raise McpInfrastructureError(
+                        f"MCP server '{name}' args must be a list of strings"
+                    )
+                headers = _field(raw, "headers")
+                if headers:
+                    raise McpInfrastructureError(
+                        f"MCP server '{name}' uses stdio and cannot carry HTTP headers"
+                    )
+                entry: dict[str, Any] = {
+                    "type": "stdio",
+                    "command": command,
+                    "args": list(args),
+                    "exposure": MCP_EXPOSURE_DIRECT,
+                }
+                env = _field(raw, "env")
+                if env is not None:
+                    if not isinstance(env, Mapping) or any(
+                        not isinstance(key, str) or not isinstance(value, str)
+                        for key, value in env.items()
+                    ):
+                        raise McpInfrastructureError(
+                            f"MCP server '{name}' env must map strings to strings"
+                        )
+                    entry["env"] = dict(env)
+                cwd = _field(raw, "cwd")
+                if cwd is not None:
+                    if not isinstance(cwd, str) or not cwd:
+                        raise McpInfrastructureError(
+                            f"MCP server '{name}' cwd must be a non-empty string"
+                        )
+                    entry["cwd"] = cwd
+            elif transport == "streamable-http":
+                if not isinstance(url, str) or not url:
+                    raise McpInfrastructureError(
+                        f"MCP server '{name}' uses streamable-http but has no url"
+                    )
+                parsed = urllib.parse.urlparse(url)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    raise McpInfrastructureError(
+                        f"MCP server '{name}' url must be an http(s) URL"
+                    )
+                headers = _field(raw, "headers", {}) or {}
+                if not isinstance(headers, Mapping) or any(
+                    not isinstance(key, str) or not isinstance(value, str)
+                    for key, value in headers.items()
+                ):
+                    raise McpInfrastructureError(
+                        f"MCP server '{name}' headers must map strings to strings"
+                    )
+                entry = {
+                    "type": "streamable-http",
+                    "url": url,
+                    "exposure": MCP_EXPOSURE_DIRECT,
+                }
+                if headers:
+                    entry["headers"] = dict(headers)
+            else:
+                raise McpInfrastructureError(
+                    f"MCP server '{name}' has unsupported transport {transport!r}"
+                )
+            configs.append({"name": name, "transport": transport, "entry": entry})
+        return configs
+
+    @staticmethod
+    def _mcp_empty_summary(
+        name: Any, transport: Any, *, error: str | None = None
+    ) -> dict[str, Any]:
+        return {
+            "name": name if isinstance(name, str) else "",
+            "transport": transport if isinstance(transport, str) else None,
+            "state": "unknown",
+            "exposure": None,
+            "enabled": None,
+            "tool_count": 0,
+            "tools": [],
+            "visible_tools": [],
+            "error": error,
+        }
+
+    def _mcp_declared_summaries(self) -> list[dict[str, Any]]:
+        raw_servers = getattr(self, "mcp_servers", None) or []
+        summaries: list[dict[str, Any]] = []
+        for raw in raw_servers:
+            name = _field(raw, "name")
+            transport = _field(raw, "transport")
+            if transport is None:
+                transport = _field(raw, "type")
+            if isinstance(transport, str):
+                transport = transport.strip().lower()
+                if transport == "http":
+                    transport = "streamable-http"
+            else:
+                transport = None
+            summaries.append(self._mcp_empty_summary(name, transport))
+        return summaries
+
+    def _prepare_mcp_headers(self, configs: list[dict[str, Any]]) -> dict[str, str]:
+        """把 Harbor 解析出的 HTTP 头环境变量引用写进 mcp.json 并返回注入环境。"""
+        if not any(
+            cfg["transport"] == "streamable-http" and cfg["entry"].get("headers")
+            for cfg in configs
+        ):
+            return {}
+        try:
+            header_env = self.mcp_header_env
+        except AttributeError:
+            return {}
+        except ValueError as exc:
+            raise McpInfrastructureError(
+                f"MCP header environment resolution failed: {exc}"
+            ) from exc
+        if header_env is None:
+            return {}
+        refs = getattr(header_env, "refs", None) or {}
+        env = getattr(header_env, "env", None) or {}
+        if isinstance(refs, Mapping):
+            for cfg in configs:
+                if cfg["transport"] != "streamable-http":
+                    continue
+                headers = cfg["entry"].get("headers")
+                if not isinstance(headers, dict):
+                    continue
+                server_refs = refs.get(cfg["name"])
+                if isinstance(server_refs, Mapping):
+                    cfg["entry"]["headers"] = {
+                        key: f"${{{server_refs[key]}}}"
+                        if key in server_refs
+                        else value
+                        for key, value in headers.items()
+                    }
+        if not isinstance(env, Mapping):
+            return {}
+        return {str(key): str(value) for key, value in env.items()}
+
+    def _mcp_metadata(
+        self,
+        summaries: list[dict[str, Any]],
+        *,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "mcp_exposure": MCP_EXPOSURE_DIRECT,
+            "mcp_server_count": len(summaries),
+            "mcp_tool_count": sum(
+                int(item.get("tool_count") or 0) for item in summaries
+            ),
+            "mcp_only_tools": bool(self._mcp_only_tools),
+            "mcp_servers": summaries,
+            "web_tools_disabled_by_policy": bool(
+                getattr(self, "_web_tools_disabled_by_policy", False)
+            ),
+        }
+        if error:
+            metadata["mcp_error"] = error
+        return metadata
+
+    def _record_mcp_failure(
+        self,
+        context: AgentContext,
+        summaries: list[dict[str, Any]],
+        error: str,
+    ) -> None:
+        context.metadata = {
+            "eval_tier": self._eval_tier,
+            **self._mcp_metadata(summaries, error=error),
+        }
+        context.model_usage = {}
+        self._parsed = True
+
+    @staticmethod
+    def _mcp_summary(
+        config: dict[str, Any], report: Any
+    ) -> dict[str, Any]:
+        name = config["name"]
+        if not isinstance(report, Mapping):
+            return {
+                "name": name,
+                "transport": config["transport"],
+                "state": "unknown",
+                "exposure": None,
+                "enabled": None,
+                "tool_count": 0,
+                "tools": [],
+                "visible_tools": [],
+                "error": "missing from mcp list output",
+            }
+        raw_tools = report.get("tools")
+        tools = (
+            [item for item in raw_tools if isinstance(item, str)]
+            if isinstance(raw_tools, list)
+            else []
+        )
+        return {
+            "name": name,
+            "transport": config["transport"],
+            "state": report.get("state"),
+            "exposure": report.get("exposure"),
+            "enabled": report.get("enabled"),
+            "tool_count": len(tools),
+            "tools": tools,
+            "visible_tools": [_visible_mcp_tool_name(name, tool) for tool in tools],
+            "error": report.get("error"),
+        }
+
+    def _write_mcp_preflight_log(self, result: Any, error: str | None) -> None:
+        if result is None:
+            text = f"error={error}\n"
+        else:
+            text = (
+                f"return_code={getattr(result, 'return_code', None)}\n"
+                f"stdout=\n{getattr(result, 'stdout', '')}\n"
+                f"stderr=\n{getattr(result, 'stderr', '')}\n"
+            )
+            if error:
+                text += f"error={error}\n"
+        try:
+            (self.logs_dir / "adapter-mcp-preflight.log").write_text(
+                text, encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+    async def _preflight_mcp(
+        self,
+        environment: BaseEnvironment,
+        container_kiana_home: Path,
+        agent_env: dict[str, str],
+        configs: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """真实连接每个 MCP 服务器；失败时不进入主运行。"""
+        command = (
+            f"KIANA_CODING_AGENT_DIR={shlex.quote(str(container_kiana_home))} "
+            f"{shlex.quote(REMOTE_BINARY)} mcp list --json"
+        )
+        try:
+            result = await environment.exec(command, env=agent_env, timeout_sec=120)
+        except Exception as exc:
+            error = f"MCP preflight command failed to run: {exc}"
+            self._write_mcp_preflight_log(None, error)
+            summaries = [
+                {
+                    **self._mcp_empty_summary(cfg["name"], cfg["transport"]),
+                    "error": error,
+                }
+                for cfg in configs
+            ]
+            return summaries, error
+
+        errors: list[str] = []
+        payload = _parse_mcp_list_payload(result.stdout or "")
+        reports: dict[str, Mapping[str, Any]] = {}
+        if payload is None:
+            detail = (result.stderr or result.stdout or "").strip()[-500:]
+            errors.append(f"MCP preflight did not return JSON: {detail}")
+        else:
+            raw_servers = payload.get("servers")
+            if isinstance(raw_servers, list):
+                for item in raw_servers:
+                    if isinstance(item, Mapping) and isinstance(item.get("name"), str):
+                        reports[item["name"]] = item
+            else:
+                errors.append("MCP preflight JSON has no servers list")
+            raw_errors = payload.get("errors")
+            if raw_errors:
+                if isinstance(raw_errors, list):
+                    errors.append(
+                        "MCP preflight reported errors: "
+                        + "; ".join(str(item) for item in raw_errors)
+                    )
+                else:
+                    errors.append(f"MCP preflight reported errors: {raw_errors}")
+
+        expected_names = [cfg["name"] for cfg in configs]
+        for name in expected_names:
+            if name not in reports:
+                errors.append(f"MCP server '{name}' is missing from mcp list output")
+        for name in reports:
+            if name not in expected_names:
+                errors.append(f"unexpected MCP server '{name}' in mcp list output")
+
+        summaries: list[dict[str, Any]] = []
+        for cfg in configs:
+            report = reports.get(cfg["name"])
+            summaries.append(self._mcp_summary(cfg, report))
+            if report is None:
+                continue
+            state = report.get("state")
+            if state != "connected":
+                detail = report.get("error")
+                message = f"MCP server '{cfg['name']}' did not connect (state={state!r})"
+                if detail:
+                    message += f": {detail}"
+                errors.append(message)
+            if report.get("enabled") is False:
+                errors.append(f"MCP server '{cfg['name']}' is disabled")
+            exposure = report.get("exposure")
+            if exposure != MCP_EXPOSURE_DIRECT:
+                errors.append(
+                    f"MCP server '{cfg['name']}' exposure is {exposure!r}, "
+                    f"expected '{MCP_EXPOSURE_DIRECT}'"
+                )
+            tool_exposure = report.get("toolExposure")
+            if isinstance(tool_exposure, Mapping):
+                for tool_name, value in tool_exposure.items():
+                    if value != MCP_EXPOSURE_DIRECT:
+                        errors.append(
+                            f"MCP tool '{tool_name}' on server '{cfg['name']}' exposure is "
+                            f"{value!r}, expected '{MCP_EXPOSURE_DIRECT}'"
+                        )
+            tools = report.get("tools")
+            if not isinstance(tools, list) or any(
+                not isinstance(item, str) for item in tools
+            ):
+                errors.append(f"MCP server '{cfg['name']}' tools list is malformed")
+        if result.return_code != 0 and not errors:
+            errors.append(f"MCP preflight exited with code {result.return_code}")
+        error = "; ".join(errors) if errors else None
+        self._write_mcp_preflight_log(result, error)
+        return summaries, error
+
+    def _run_settings(self, mcp_configs: list[dict[str, Any]]) -> dict[str, Any] | None:
+        settings: dict[str, Any] = {}
+        if self._eval_tier == "task":
+            settings.update(self._task_loop_guard_settings())
+        if mcp_configs:
+            settings["extensions"] = [
+                f"-builtin:{name}" for name in MCP_DISABLED_BUILTIN_EXTENSIONS
+            ]
+        return settings or None
+
     def _wiretap_trial_dir(self) -> Path | None:
         if not self._wiretap_dir:
             return None
@@ -477,6 +944,13 @@ class KianaAgent(BaseAgent):
         if normal_raw and normal_stop and exit_code in (None, 0):
             return TERMINATION_DONE
         return TERMINATION_ERROR
+
+    @override
+    async def set_web_tools_disabled(
+        self, disabled: bool, environment: BaseEnvironment
+    ) -> None:
+        """记录 Harbor 的联网工具策略；带 MCP 时联网工具已从工具名单排除。"""
+        self._web_tools_disabled_by_policy = bool(disabled)
 
     @override
     async def setup(self, environment: BaseEnvironment) -> None:
@@ -604,6 +1078,15 @@ class KianaAgent(BaseAgent):
 
         self._step_index = step
 
+        mcp_configs: list[dict[str, Any]] = []
+        mcp_header_env: dict[str, str] = {}
+        try:
+            mcp_configs = self._mcp_server_configs()
+            mcp_header_env = self._prepare_mcp_headers(mcp_configs)
+        except McpInfrastructureError as exc:
+            self._record_mcp_failure(context, self._mcp_declared_summaries(), str(exc))
+            raise
+
         instruction_path = self.logs_dir / "instruction.md"
         instruction_path.write_text(instruction, encoding="utf-8")
         remote_instruction = container_agent_dir / "instruction.md"
@@ -615,10 +1098,24 @@ class KianaAgent(BaseAgent):
         remote_models = container_kiana_home / "models.json"
         await environment.upload_file(str(models_path), str(remote_models))
 
-        if self._eval_tier == "task":
+        if mcp_configs:
+            mcp_payload = {
+                "mcpServers": {cfg["name"]: cfg["entry"] for cfg in mcp_configs}
+            }
+            mcp_path = host_kiana_home / "mcp.json"
+            mcp_path.write_text(
+                json.dumps(mcp_payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            await environment.upload_file(
+                str(mcp_path), str(container_kiana_home / "mcp.json")
+            )
+
+        settings = self._run_settings(mcp_configs)
+        if settings is not None:
             settings_path = host_kiana_home / "settings.json"
             settings_path.write_text(
-                json.dumps(self._task_loop_guard_settings(), indent=2) + "\n",
+                json.dumps(settings, indent=2) + "\n",
                 encoding="utf-8",
             )
             remote_settings = container_kiana_home / "settings.json"
@@ -639,6 +1136,8 @@ class KianaAgent(BaseAgent):
             bypass = "host.docker.internal,127.0.0.1,localhost,172.17.0.1"
             agent_env.setdefault("NO_PROXY", bypass)
             agent_env.setdefault("no_proxy", bypass)
+        for name, value in mcp_header_env.items():
+            agent_env.setdefault(name, value)
         if key_env not in agent_env and not os.environ.get("KIANA_ALLOW_KEYLESS"):
             raise RuntimeError(
                 f"no API key resolved for {key_env}; pass --api-key-name {key_env} "
@@ -660,15 +1159,38 @@ class KianaAgent(BaseAgent):
             encoding="utf-8",
         )
 
-        cli_flags = [
-            f"--provider harbor",
-            f"--model {shlex.quote(model)}",
-            f"--permission-mode {shlex.quote(self._permission_mode)}",
-            "--no-extensions --no-mcp --no-skills --no-context-files --offline",
-            "--mode json",
-            f"--session-id {shlex.quote(session_id)}",
-            f"--session-dir {shlex.quote(session_dir)}",
-        ]
+        mcp_summaries: list[dict[str, Any]] = []
+        if mcp_configs:
+            mcp_summaries, mcp_error = await self._preflight_mcp(
+                environment, container_kiana_home, agent_env, mcp_configs
+            )
+            if mcp_error:
+                self._record_mcp_failure(context, mcp_summaries, mcp_error)
+                raise McpInfrastructureError(mcp_error)
+
+        if mcp_configs:
+            cli_flags = [
+                f"--provider harbor",
+                f"--model {shlex.quote(model)}",
+                f"--permission-mode {shlex.quote(self._permission_mode)}",
+                "--no-skills --no-context-files --offline",
+                f"--exclude-tools {shlex.quote(','.join(MCP_EXCLUDED_TOOL_NAMES))}",
+                "--mode json",
+                f"--session-id {shlex.quote(session_id)}",
+                f"--session-dir {shlex.quote(session_dir)}",
+            ]
+            if self._mcp_only_tools:
+                cli_flags.append("--no-builtin-tools")
+        else:
+            cli_flags = [
+                f"--provider harbor",
+                f"--model {shlex.quote(model)}",
+                f"--permission-mode {shlex.quote(self._permission_mode)}",
+                "--no-extensions --no-mcp --no-skills --no-context-files --offline",
+                "--mode json",
+                f"--session-id {shlex.quote(session_id)}",
+                f"--session-dir {shlex.quote(session_dir)}",
+            ]
         if self._thinking:
             cli_flags.append(f"--thinking {shlex.quote(self._thinking)}")
         max_turns = self._effective_max_turns()
@@ -736,6 +1258,8 @@ class KianaAgent(BaseAgent):
             "jsonl": str(jsonl_path),
             "stderr": str(stderr_path),
         }
+        if mcp_configs:
+            metadata.update(self._mcp_metadata(mcp_summaries))
         diag = self._populate_from_logs(context, jsonl_path, metadata)
         self._record_step(
             context,
@@ -885,6 +1409,9 @@ class KianaAgent(BaseAgent):
                 "cost_usd": round(float(cost), 12),
             },
         }
+        for key in MCP_STEP_METADATA_KEYS:
+            if key in context.metadata:
+                record[key] = context.metadata[key]
         self._session_steps = [
             item
             for item in self._session_steps
@@ -920,6 +1447,11 @@ class KianaAgent(BaseAgent):
             "steps": self._session_steps,
             "total_usage": total,
         }
+        if self._session_steps:
+            latest = self._session_steps[-1]
+            for key in MCP_STEP_METADATA_KEYS:
+                if key in latest:
+                    state[key] = latest[key]
         (self.logs_dir / "session.json").write_text(
             json.dumps(state, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -1117,6 +1649,8 @@ class KianaAgent(BaseAgent):
             "max_cost_usd": self._max_cost_value(),
             "loop_guard_stop": self._effective_loop_guard_stop(),
         }
+        if getattr(self, "mcp_servers", None):
+            metadata.update(self._mcp_metadata(self._mcp_declared_summaries()))
         diag = self._populate_from_logs(context, jsonl_path, metadata)
         stderr_path = self._current_stderr_path or (self.logs_dir / "kiana.stderr.log")
         self._record_step(
