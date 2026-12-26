@@ -555,4 +555,19 @@ mod tests {
         );
         assert_eq!(feed.rows.len(), 1);
     }
+
+    #[test]
+    fn a_finished_batch_is_news_and_not_a_hook_warning() {
+        let mut feed = Feed::default();
+        feed.hook_notification(&json!({
+            "type":"hook_notification","hookEvent":"work_batch","level":"info",
+            "message":"Batch m 完成 · 已保存 2"
+        }));
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("Batch m 完成"), "{screen}");
+        assert!(!screen.contains("钩子"), "{screen}");
+    }
 }

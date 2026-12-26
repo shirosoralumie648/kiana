@@ -110,9 +110,22 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
             } else {
                 RunMode::Pending
             };
-            let run = BatchRun::new(store, spec, Rc::new(worker), BatchControl::new());
-            let report = run.execute(mode).await.map_err(|error| error.to_string())?;
-            Ok(format_run_report(&report))
+            let claim = store
+                .claim(batch_id)
+                .ok_or_else(|| format!("Batch {batch_id} 正在后台运行。"))?;
+            let control = BatchControl::bound_to(session.lifetime());
+            let run = BatchRun::new(store, spec, Rc::new(worker), control);
+            session.run_beside_conversation("work_batch", async move {
+                let report = run.execute(mode).await;
+                drop(claim);
+                match report {
+                    Ok(report) => (format_run_report(&report), "info"),
+                    Err(error) => (format!("Batch 没有跑完：{error}"), "warning"),
+                }
+            });
+            Ok(format!(
+                "Batch {batch_id} 已在后台开始，可以继续别的事。\n/work batch status {batch_id} 看进度，/work batch pause {batch_id} 暂停，跑完会在这里说一声。"
+            ))
         }
         ["status", batch_id] => format_status(&store, batch_id).map_err(|error| error.to_string()),
         ["export", batch_id] => {
@@ -140,6 +153,9 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
                 .map_err(|error| error.to_string())?;
             Ok(format!("Batch {batch_id} 已恢复。"))
         }
+        ["recheck", batch_id, _] if store.is_running(batch_id) => Err(format!(
+            "Batch {batch_id} 正在后台运行。先 /work batch pause {batch_id}，等已派出的做完再复核。"
+        )),
         ["recheck", batch_id, manifest] => {
             let spec = store
                 .load_spec(batch_id)

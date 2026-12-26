@@ -791,3 +791,69 @@ fn json_manifest_imports_rows_and_options_parse() {
     assert!(parse_limits(&["--concurrency", "0"]).is_err());
     assert!(parse_limits(&["--bogus"]).is_err());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_source_changed_after_import_waits_for_a_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["same.txt", "edited.txt", "gone.txt"] {
+        write_file(dir.path(), name, "as imported");
+    }
+    let manifest = manifest_rows(
+        dir.path(),
+        "m.csv",
+        &[
+            row("same", "same.txt", "read"),
+            row("edited", "edited.txt", "read"),
+            row("gone", "gone.txt", "read"),
+        ],
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    write_file(dir.path(), "edited.txt", "a newer text");
+    std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = |spec: &super::manifest::BatchSpec| {
+        BatchRun::new(
+            store.clone(),
+            spec.clone(),
+            mock_worker(&state, None),
+            BatchControl::new(),
+        )
+    };
+    let report = run(&spec).execute(RunMode::Pending).await.unwrap();
+    assert_eq!(state.borrow().calls, ["same"]);
+    assert_eq!(
+        (report.dispatched, report.outdated, report.pending),
+        (1, 2, 2)
+    );
+    assert!(format_run_report(&report).contains("2 项的材料在导入后改过"));
+    let status = format_status(&store, &spec.batch_id).unwrap();
+    assert!(
+        status.contains("材料在导入后改过或读不到了：edited.txt"),
+        "{status}"
+    );
+
+    // The recheck records the new versions; only then may the item run.
+    write_file(dir.path(), "gone.txt", "as imported");
+    store.recheck(&spec, &manifest).unwrap();
+    let status = format_status(&store, &spec.batch_id).unwrap();
+    assert!(!status.contains("读不到了：edited.txt"), "{status}");
+    let spec = store.load_spec(&spec.batch_id).unwrap();
+    let report = run(&spec).execute(RunMode::Pending).await.unwrap();
+    assert_eq!(state.borrow().calls, ["same", "edited", "gone"]);
+    assert_eq!((report.outdated, report.saved), (0, 3));
+}
+
+#[test]
+fn a_batch_has_one_run_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BatchStore::new(dir.path());
+    let claim = store.claim("one").unwrap();
+    assert!(store.is_running("one"));
+    assert!(store.claim("one").is_none());
+    assert!(store.claim("two").is_some());
+    drop(claim);
+    assert!(!store.is_running("one"));
+    assert!(store.claim("one").is_some());
+}

@@ -424,3 +424,29 @@ impl Core {
         }
     }
 }
+
+impl AgentSession {
+    /// Ends when the session closes.
+    pub(crate) fn lifetime(&self) -> CancellationToken {
+        self.core.config_watch_cancel.child_token()
+    }
+
+    /// Run something the user started without holding the conversation, and
+    /// say how it ended once it is done. `task` returns the text and level.
+    pub(crate) fn run_beside_conversation<F>(&self, event: &'static str, task: F)
+    where
+        F: Future<Output = (String, &'static str)> + 'static,
+    {
+        let core = lock(&self.core.self_ref).clone();
+        spawn_on_session_thread(async move {
+            let (message, level) = task.await;
+            if let Some(core) = core.upgrade() {
+                core.emit(AgentSessionEvent::HookNotification {
+                    message,
+                    level: level.to_owned(),
+                    hook_event: event.to_owned(),
+                });
+            }
+        });
+    }
+}
