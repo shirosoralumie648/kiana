@@ -1,7 +1,16 @@
-too-many-lines-threshold = 120
-cognitive-complexity-threshold = 25
-max-struct-bools = 4
-
+# 函数长度由 scripts/check_architecture.py --check-ratchet 检查（新函数 120 行，
+# 现有超限函数记在 .config/arch-ratchet.json），不在这里配 clippy::too_many_lines：
+# 那条 lint 属于 pedantic 组、默认关闭，写 too-many-lines-threshold 不会让它生效。
+#
+# 同样删掉的还有：
+# - cognitive-complexity-threshold：clippy::cognitive_complexity 在 nursery 组，
+#   默认关闭，官方标为试验性且误报多。
+# - max-struct-bools：clippy::struct_excessive_bools 在 pedantic 组，默认关闭；
+#   生产代码有 31 个结构体超过 4 个 bool 字段，多为协议、配置或相互独立的开关，
+#   仓库没有打开这个 lint，阈值写了也不起作用。
+#
+# 只保留默认开启、会实际报错的设置：disallowed-methods 由 style 组的
+# clippy::disallowed_methods（warn-by-default）消费，CI 的 -D warnings 会把它变成错误。
 disallowed-methods = [
     { path = "serde_json::to_string", reason = "Use kiana-json for stable JSON serialization (AGENTS.md, rule R01)." },
     { path = "serde_json::to_string_pretty", reason = "Use kiana-json for stable JSON serialization (AGENTS.md, rule R01)." },
