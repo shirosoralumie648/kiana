@@ -1,5 +1,6 @@
 //! `session.recover` RPC、快照投影、CAS、并发与幂等契约（#257）。
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use kiana_ai::types::{
 };
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
+use kiana_extensions::engine::JsEngine;
 use kiana_server::v3_control::{Connection, LiveAdapter, V3Dispatcher};
 use kiana_session::agent_session::AgentSession;
 use kiana_session::continuity::ContinuityOptions;
@@ -121,7 +123,20 @@ async fn handshake(
     reply
 }
 
+/// A real turn dispatches extension events, so the engine has to exist before the model is asked.
+fn install_extension_engine() -> Rc<JsEngine> {
+    let engine = Rc::new(JsEngine::new().unwrap());
+    {
+        let _deadline = engine.deadline_guard(Duration::from_secs(2));
+        kiana_extensions::engine::install(&engine).unwrap();
+        kiana_extensions::runner::context::install(&engine).unwrap();
+        kiana_extensions::runner::dispatch::install(Rc::clone(&engine)).unwrap();
+    }
+    engine
+}
+
 struct Fixture {
+    _engine: Rc<JsEngine>,
     root: PathBuf,
     session: AgentSession,
     file: PathBuf,
@@ -148,6 +163,7 @@ impl Fixture {
         interrupted: bool,
         with_steps: bool,
     ) -> Self {
+        let engine = install_extension_engine();
         let root = std::env::temp_dir().join(format!("kiana-session-recover-{}", Uuid::new_v4()));
         let cwd = root.join("project");
         let agent = root.join("agent");
@@ -173,6 +189,10 @@ impl Fixture {
         })
         .await
         .unwrap();
+        model_runtime
+            .set_runtime_api_key("openai", "fixture-only", Default::default())
+            .await
+            .unwrap();
         let continuity = if local_host {
             ContinuityOptions::local_host(root.join("state"))
         } else {
@@ -192,6 +212,8 @@ impl Fixture {
                 provider: "openai".into(),
                 api: "openai-completions".into(),
                 input: vec![ModelInputModality::Text],
+                context_window: Some(32_768),
+                max_tokens: Some(1_024),
                 ..Default::default()
             }),
             session_manager: Some(
@@ -266,6 +288,7 @@ impl Fixture {
         let connection = Connection::stdio(cancel.clone());
         let hello = handshake(&dispatcher, &connection, &cancel).await;
         Self {
+            _engine: engine,
             root,
             session,
             file,
@@ -393,12 +416,13 @@ async fn session_recover_discard_is_idempotent_and_byte_preserving() {
             );
 
             let clean = Fixture::new(false, false, false).await;
-            let clean_bytes = clean.file_bytes();
+            // A session without messages has no file yet, and a no-op discard must not create one.
+            let clean_bytes = std::fs::read(&clean.file).ok();
             let noop = clean
                 .recover("discard", Some("none"), "discard-clean")
                 .await;
             assert_eq!(noop["result"]["applied"], false, "{noop}");
-            assert_eq!(clean.file_bytes(), clean_bytes);
+            assert_eq!(std::fs::read(&clean.file).ok(), clean_bytes);
         })
         .await;
 }

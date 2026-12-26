@@ -400,7 +400,7 @@ async fn run_outside_tool_once(
     terminal.wait_for_text("只读这个文件");
     terminal.wait_for_text("本会话可以读这个文件夹");
     terminal.wait_for_text(expected_card_label);
-    terminal.send(keys_after_card);
+    terminal.choose(keys_after_card, "只读这个文件");
     terminal.wait_for_text(final_text);
     terminal.quit();
 
@@ -443,7 +443,7 @@ async fn outside_read_prompts_in_real_terminal() {
         !String::from_utf8_lossy(&terminal.output).contains("Permission denied by the user"),
         "must prompt before reporting denial"
     );
-    terminal.send("1");
+    terminal.choose("1", "只读这个文件");
     terminal.wait_for_text("READ_APPROVED_DONE");
     terminal.quit();
     let requests = provider.received_requests().await.unwrap();
@@ -537,7 +537,7 @@ async fn outside_directory_grant_and_mentioned_label_in_real_terminal() {
     terminal.submit(&format!("请读一下 {a_str}"));
     terminal.wait_for_text("你提到的文件");
     terminal.wait_for_text("本会话可以读这个文件夹");
-    terminal.send("2");
+    terminal.choose("2", "本会话可以读这个文件夹");
     terminal.wait_for_text("BOTH_READS_DONE");
     terminal.quit();
 
