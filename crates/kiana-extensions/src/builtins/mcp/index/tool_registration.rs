@@ -12,94 +12,24 @@ use kiana_mcp::auth_provider::McpTransportError;
 use kiana_mcp::protocol::types::Tool;
 
 use crate::builtins::codemode::tool::CODEMODE_TOOL_NAME;
-use crate::builtins::mcp::config::{McpExposure, get_mcp_tool_exposure};
-use crate::builtins::mcp::filter::check_tool_enabled;
+use crate::builtins::mcp::config::McpExposure;
+use crate::builtins::mcp::tools::create_mcp_tool_name;
 use crate::builtins::mcp::tools::effects::Effects;
-use crate::builtins::mcp::tools::{
-    McpGetClientFn, McpToolDefinitionOptions, create_mcp_tool_definition_with_effects,
-    create_mcp_tool_name,
-};
+use crate::builtins::mcp::tools::write_contract::{DIAGNOSTIC_PREFIX, WriteReceipts};
 use crate::builtins::tool_search::tool::TOOL_SEARCH_TOOL_NAME;
 
-use super::effect_entrypoints::{hints, read_resolver, recovery_resolver, resource_resolver};
 use super::resource_registration::{RESOURCE_TOOLS, resource_registration};
 use super::server_section::configured_exposures;
-use super::state_helpers::find_server;
 use super::tool_catalog::{
     CatalogTool, DirectBudget, collect_tools, connection_pending, ready_servers,
     tool_contract_fingerprint, tool_order,
 };
-use super::{
-    LocalOnly, SharedState, State, blocked_by_policy, current_policy, lock, policy_block_reason,
-};
+use super::tool_definition::build_definition;
+use super::{LocalOnly, SharedState, State, lock};
 
 pub(super) struct RegisteredTool {
     pub(super) catalog: CatalogTool,
     definition: ToolDefinition,
-}
-
-fn build_definition(
-    state: &SharedState,
-    name: &str,
-    entry: &CatalogTool,
-    effects: Effects,
-) -> ToolDefinition {
-    let state_for_client = Arc::downgrade(state);
-    let server_for_client = entry.server.clone();
-    let tool_for_client = entry.tool.name.clone();
-    let contract_for_client = entry.contract_fingerprint;
-    let annotations = entry.tool.annotations.clone();
-    let get_client: McpGetClientFn = Arc::new(move || {
-        let state = state_for_client.clone();
-        let server = server_for_client.clone();
-        let tool = tool_for_client.clone();
-        let contract = contract_for_client;
-        let annotations = annotations.clone();
-        Box::pin(async move {
-            let disabled =
-                || McpTransportError::new(format!("MCP server \"{server}\" is disabled."));
-            let state = state.upgrade().ok_or_else(disabled)?;
-            let current = find_server(&state, &server).ok_or_else(disabled)?;
-            if let Some(reason) = policy_block_reason(&current_policy(&state), &current.entry) {
-                return Err(McpTransportError::new(blocked_by_policy(&reason)));
-            }
-            if !current.is_available() {
-                return Err(disabled());
-            }
-            check_tool_enabled(&current.entry, &server, &tool)?;
-            let client = current.connection.ok_or_else(|| {
-                McpTransportError::new(format!("MCP server \"{server}\" is still starting."))
-            })?;
-            if get_mcp_tool_exposure(&current.entry.config, &tool) == McpExposure::Hidden {
-                return Err(McpTransportError::new(format!(
-                    "MCP tool \"{server}/{tool}\" is no longer available."
-                )));
-            }
-            Ok(client.registered_caller(move |offered| {
-                ensure_current_contract(&server, &tool, &contract, offered)?;
-                if hints(annotations.as_ref()) != hints(offered.annotations.as_ref()) {
-                    return Err(McpTransportError::new("The MCP tool's effect annotations changed. Refresh the tool before trying again."));
-                }
-                Ok(())
-            }))
-        })
-    });
-    create_mcp_tool_definition_with_effects(
-        McpToolDefinitionOptions {
-            server: entry.server.clone(),
-            tool: entry.tool.clone(),
-            name: name.to_owned(),
-            exposure: entry.exposure,
-            namespace: entry.namespace.clone(),
-            timeout_ms: entry.timeout_ms,
-            get_client,
-            readable_resources: Some(resource_resolver(state, &entry.server)),
-        },
-        entry.effects.clone(),
-        Some(read_resolver(state, &entry.server)),
-        effects,
-        Some(recovery_resolver(state, &entry.server)),
-    )
 }
 
 pub(super) fn ensure_current_contract(
@@ -174,13 +104,27 @@ pub(super) fn register_tools(kiana: &Arc<dyn ExtensionApi>, state: &SharedState)
     let mut budget = DirectBudget::from_host();
     let (resources, resources_retired, resources_deferred) =
         resource_registration(state, &servers, &mut budget);
-    let catalog = collect_tools(servers);
+    let (catalog, diagnostics) = collect_tools(servers);
     let (mut updates, retired, auto_deferred) = {
         let mut guard = lock(state);
+        guard
+            .config_errors
+            .retain(|error| !error.starts_with(DIAGNOSTIC_PREFIX));
+        for diagnostic in diagnostics {
+            if !guard.config_errors.contains(&diagnostic) {
+                guard.config_errors.push(diagnostic);
+            }
+        }
         let mut previous = std::mem::take(&mut guard.registered_tools);
         let names = allocate_names(&mut guard, catalog, &mut budget);
-        let (next, updates, retired) =
-            reconcile_tools(state, names, &mut previous, &mut guard.effect_trackers);
+        let write_receipts = guard.write_receipts.clone();
+        let (next, updates, retired) = reconcile_tools(
+            state,
+            names,
+            &mut previous,
+            &mut guard.effect_trackers,
+            &write_receipts,
+        );
         let auto_deferred =
             resources_deferred || next.values().any(|entry| entry.catalog.auto_deferred);
         guard.registered_tools = next;
@@ -222,6 +166,7 @@ fn reconcile_tools(
     names: Vec<(String, CatalogTool)>,
     previous: &mut IndexMap<String, RegisteredTool>,
     effects: &mut HashMap<String, Effects>,
+    write_receipts: &WriteReceipts,
 ) -> CatalogUpdates {
     let mut next = IndexMap::new();
     let mut updates = Vec::new();
@@ -244,7 +189,7 @@ fn reconcile_tools(
             retired.push(name.clone());
         }
         let tracker = effects.entry(name.clone()).or_default().clone();
-        let definition = build_definition(state, &name, &catalog, tracker);
+        let definition = build_definition(state, &name, &catalog, tracker, write_receipts);
         updates.push(definition.clone());
         next.insert(
             name,

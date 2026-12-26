@@ -115,6 +115,7 @@ mod output_schema;
 pub(super) mod recovery;
 pub mod report_basis;
 mod tool_definition_schema;
+pub(super) mod write_contract;
 use conversion::convert_mcp_result_with_schema;
 use execution::McpToolExecutable;
 pub use output::{MCP_OUTPUT_MAX_BYTES, limit_mcp_content};
@@ -1134,6 +1135,7 @@ pub fn create_mcp_tool_definition(options: McpToolDefinitionOptions) -> ToolDefi
         None,
         effects::Effects::default(),
         None,
+        None,
     )
 }
 
@@ -1143,6 +1145,7 @@ pub(super) fn create_mcp_tool_definition_with_effects(
     resolve_read: Option<effects::ResolveRead>,
     effects: effects::Effects,
     recovery_entrypoint: Option<recovery::RecoveryEntrypoint>,
+    write_guard: Option<write_contract::WriteGuard>,
 ) -> ToolDefinition {
     let server = options.server.clone();
     let tool = options.tool.clone();
@@ -1194,6 +1197,7 @@ pub(super) fn create_mcp_tool_definition_with_effects(
             resolve_read,
             effects,
             recovery_entrypoint,
+            write_guard,
         }),
         #[cfg(feature = "tui")]
         render_call: renderers.render_call,

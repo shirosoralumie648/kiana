@@ -281,6 +281,7 @@ kiana mcp logout <server>
 | `timeout` | number | `60` | 每次请求的超时秒数，必须为正数 |
 | `enabledTools` / `enabled_tools` | string[] | — | 只启用匹配 glob 的工具（支持 `*`、`?`、`[]`、`**`；非法模式按字面量匹配） |
 | `disabledTools` / `disabled_tools` | string[] | — | 禁用匹配 glob 的工具；exclude 优先于 include |
+| `writeContracts` | object[] | — | 写合同声明：把读工具返回的对象 ID/版本与写工具的条件参数连起来。仅在全局或本机作用域的配置条目生效；字段与行为见[协作文档：写入前带上读取版本](mcp-write-outcomes.md#协作文档写入前带上读取版本) |
 
 `oauth` 对象字段：
 
@@ -308,6 +309,7 @@ kiana mcp logout <server>
 - `oauth.clientRegistration` 为 `cimd` 且设置了 `callbackUrl` 时，主机必须是 `localhost` 或 `127.0.0.1`（不能是 `[::1]`），路径必须是 `/callback`。
 
 加载 `mcp.json` 时还会检查顶层 `autoEnableCodemode` 是否为布尔；类型错误只记一条配置错误，同一文件里的服务器条目仍会继续加载。
+- `writeContracts` 由 MCP 扩展在工具列表就绪后校验：必须是数组，读/写工具必须在该服务器的 `tools/list` 中且未被过滤或隐藏，对应输入 schema 必须真的声明了对象 ID 与条件版本参数；不满足时拒绝启用该条合同，并在配置错误中给出 `writeContracts:` 开头的中文提示。字段格式与限制见[协作文档：写入前带上读取版本](mcp-write-outcomes.md#协作文档写入前带上读取版本)。
 
 ## stdio 与 Streamable HTTP
 
@@ -477,6 +479,9 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 | 服务器显示 `blocked by policy` | 查看 `mcp list` 中的规则标签和冲突诊断 |
 | `config error: server "..." ...` | JSON 形状或字段校验失败；按本页“校验规则”修正 |
 | MCP 工具调用报 `has been updated` | 服务器通过 `notifications/tools/list_changed` 更新了参数或返回约定；按刷新后的工具定义重新准备调用，不要自动重放写操作 |
+| 写入被拦截，提示缺少或过期的读取回执 | 先用合同声明的读工具读取该对象；冲突后自动重读失败或写入结果未知都会让旧回执过期。检查读工具是否可用、结果是否带版本 |
+| 写入冲突后提示重读失败 | 旧写入未重发，旧回执已过期；修复读工具或等其可用后重新读取对象，再基于新版本重新起草并确认 |
+| 配置错误里有 `writeContracts:` | 按本页“校验规则”和[协作文档：写入前带上读取版本](mcp-write-outcomes.md#协作文档写入前带上读取版本)修正合同；不满足条件的合同不会启用，也不会把写工具标成已防覆盖 |
 | MCP 工具不出现在模型工具表 | `codemode` 服务器的工具本来就不直接声明，要经 codemode 脚本调用；`autoEnableCodemode: false` 时还要手动启用 `codemode`。要直接声明给模型，改用 `--exposure direct`；`deferred` 工具由 `tool_search` 按需加载 |
 | MCP 工具被过滤 | 检查 `--exclude-tools`、`--no-tools`；使用普通 `--tools` 名单时确认 `codemode`/`tool_search` 也在名单里，并检查名单中是否出现了 `mcp__` 条目 |
 | 服务器连接被沙箱拒绝 | 后端不可用会 fail-closed；安装 bubblewrap，或显式设置 `KIANA_SANDBOX=none`（仅在你接受无沙箱时） |
@@ -501,4 +506,5 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 - [沙箱](sandbox.md)：bubblewrap / Landlock 后端、策略与 fail-closed 行为。
 - [配置与设置](settings.md)：`KIANA_CODING_AGENT_DIR`、项目信任与 settings 分层。
 - [交互模式（TUI）](interactive-mode.md)介绍当前会话操作。可在 Agent 标签用 `/mcp` 管理和登录服务器，也可以在终端用 `kiana mcp` 管理配置和登录。
+- [MCP 写入结果与读回](mcp-write-outcomes.md)：`kianaEffects`、`writeContracts`、读取回执、冲突差异与重确认。
 - [CLI 参考](cli.md)：`--no-mcp`、`--no-extensions` 等启动选项。

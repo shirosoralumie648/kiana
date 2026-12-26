@@ -15,6 +15,7 @@ use crate::builtins::mcp::contract::normalize_schema;
 use crate::builtins::mcp::filter::McpToolFilter;
 use crate::builtins::mcp::metadata::limit_mcp_metadata;
 use crate::builtins::mcp::tools::effects::EffectContract;
+use crate::builtins::mcp::tools::write_contract::{WriteContract, parse_write_contracts};
 use crate::builtins::mcp::tools::{
     create_mcp_tool_name, normalized_mcp_tool_name, normalized_tool_output_schema, to_parameters,
 };
@@ -71,6 +72,7 @@ pub(super) struct CatalogTool {
     schema_tokens: usize,
     pub(super) contract_fingerprint: [u8; 32],
     pub(super) effects: EffectContract,
+    pub(super) write_contracts: Vec<WriteContract>,
 }
 
 /// Fingerprint the live input and output contract of an MCP tool.
@@ -269,7 +271,7 @@ pub(super) fn resource_schema_tokens(definitions: &[ToolDefinition]) -> usize {
         .sum()
 }
 
-fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> {
+fn collect_server_tools(server: McpServer) -> (Vec<CatalogTool>, Vec<String>) {
     let entry = server.entry;
     let namespace = ToolNamespace {
         name: mcp_namespace(&entry.name),
@@ -292,65 +294,89 @@ fn collect_server_tools(server: McpServer) -> impl Iterator<Item = CatalogTool> 
         .as_ref()
         .map_or(0.0, |connection| connection.timeout_ms());
     let filter = McpToolFilter::from_config(&entry.config);
-    let contracts = matches!(
+    let config_value = config_to_value(&entry.config);
+    let scope_allowed = matches!(
         entry.scope,
         Some(McpServerScope::Global | McpServerScope::Local)
-    )
-    .then(|| config_to_value(&entry.config).remove("kianaEffects"))
-    .flatten()
-    .and_then(|value| value.as_object().cloned())
-    .unwrap_or_default();
-    let mut seen = HashSet::new();
-    server
+    );
+    let contracts = scope_allowed
+        .then(|| config_value.get("kianaEffects").cloned())
+        .flatten()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let raw_tools = server
         .connection
-        .map_or_else(Vec::new, |connection| connection.tools())
-        .into_iter()
-        .filter(move |tool| filter.is_enabled(&tool.name) && seen.insert(tool.name.clone()))
-        .map(move |mut tool| {
-            let configured = get_mcp_tool_exposure(&entry.config, &tool.name);
-            let contract_fingerprint = tool_contract_fingerprint(&tool);
-            let (schema_tokens, over_limit) = limit_schema(&mut tool);
-            let auto_deferred = over_limit && configured != McpExposure::Hidden;
-            let mut effects = contracts
-                .get(&tool.name)
-                .cloned()
-                .and_then(|value| serde_json::from_value::<EffectContract>(value).ok())
-                .unwrap_or_default();
-            effects.idempotency_argument = effects.idempotency_argument.filter(|name| {
-                tool.input_schema
-                    .get("properties")
-                    .and_then(|map| map.get(name))
-                    .and_then(|schema| schema.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("string")
-            });
-            effects.readback = effects
-                .readback
-                .filter(|read| read.valid() && read.tool != tool.name);
-            CatalogTool {
-                server: entry.name.clone(),
-                tool,
-                namespace: namespace.clone(),
-                timeout_ms,
-                exposure: if auto_deferred {
-                    McpExposure::Deferred
-                } else {
-                    configured
-                },
-                auto_deferred,
-                schema_tokens,
-                contract_fingerprint,
-                effects,
-            }
-        })
+        .as_ref()
+        .map_or_else(Vec::new, |connection| connection.tools());
+    let tools_known = server.connection.is_some();
+    // 写合同在限制 schema 之前校验：limit_schema 会清掉超大工具的 input_schema。
+    let (enabled_contracts, diagnostics) = parse_write_contracts(
+        &entry.name,
+        config_value.get("writeContracts").cloned(),
+        scope_allowed,
+        tools_known.then_some(raw_tools.as_slice()),
+        &|name| filter.is_enabled(name),
+        &|name| get_mcp_tool_exposure(&entry.config, name),
+    );
+    let mut seen = HashSet::new();
+    let mut catalog = Vec::new();
+    for mut tool in raw_tools {
+        if !filter.is_enabled(&tool.name) || !seen.insert(tool.name.clone()) {
+            continue;
+        }
+        let configured = get_mcp_tool_exposure(&entry.config, &tool.name);
+        let contract_fingerprint = tool_contract_fingerprint(&tool);
+        let (schema_tokens, over_limit) = limit_schema(&mut tool);
+        let auto_deferred = over_limit && configured != McpExposure::Hidden;
+        let mut effects = contracts
+            .get(&tool.name)
+            .cloned()
+            .and_then(|value| serde_json::from_value::<EffectContract>(value).ok())
+            .unwrap_or_default();
+        effects.idempotency_argument = effects.idempotency_argument.filter(|name| {
+            tool.input_schema
+                .get("properties")
+                .and_then(|map| map.get(name))
+                .and_then(|schema| schema.get("type"))
+                .and_then(Value::as_str)
+                == Some("string")
+        });
+        effects.readback = effects
+            .readback
+            .filter(|read| read.valid() && read.tool != tool.name);
+        let write_contracts = enabled_contracts
+            .iter()
+            .filter(|contract| contract.read_tool == tool.name || contract.write_tool == tool.name)
+            .cloned()
+            .collect();
+        catalog.push(CatalogTool {
+            server: entry.name.clone(),
+            tool,
+            namespace: namespace.clone(),
+            timeout_ms,
+            exposure: if auto_deferred {
+                McpExposure::Deferred
+            } else {
+                configured
+            },
+            auto_deferred,
+            schema_tokens,
+            contract_fingerprint,
+            effects,
+            write_contracts,
+        });
+    }
+    (catalog, diagnostics)
 }
 
-pub(super) fn collect_tools(servers: Vec<McpServer>) -> Vec<CatalogTool> {
-    let mut tools: Vec<_> = servers
-        .into_iter()
-        .filter(|server| server.is_available())
-        .flat_map(collect_server_tools)
-        .collect();
+pub(super) fn collect_tools(servers: Vec<McpServer>) -> (Vec<CatalogTool>, Vec<String>) {
+    let mut tools = Vec::new();
+    let mut diagnostics = Vec::new();
+    for server in servers.into_iter().filter(|server| server.is_available()) {
+        let (server_tools, server_diagnostics) = collect_server_tools(server);
+        tools.extend(server_tools);
+        diagnostics.extend(server_diagnostics);
+    }
     tools.sort_by_cached_key(|entry| tool_order(&entry.server, &entry.tool.name));
-    tools
+    (tools, diagnostics)
 }
