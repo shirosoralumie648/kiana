@@ -94,7 +94,7 @@ pub(super) fn tool_result(object: &JsonObject) -> Option<Message> {
         return Some(Message::ToolResult(tr));
     }
     let string_or_empty = |key: &str| match object.get(key) {
-        None => String::new(),
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.clone(),
         Some(value) => kiana_json::js_string(Some(value)),
     };
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(tr.tool_call_id, "keep");
         assert!(tr.is_error);
         assert!(!tr.content.is_empty());
-        let fallback = tool_result(&obj(json!({"role":"toolResult","toolCallId":123,"toolName":null,"isError":1,"timestamp":"42","usage":{"input":7,"totalTokens":11,"cost":{"total":0.5}},"nestedCalls":[{"id":"n1","name":"calc"}],"content":[{"type":"input_audio"}]}))).unwrap();
+        let fallback = tool_result(&obj(json!({"role":"toolResult","toolCallId":123,"toolName":null,"isError":1,"timestamp":"42","usage":{"input":7,"totalTokens":11,"cost":{"total":0.5}},"nestedCalls":{"calls":[{"id":"n1","name":"calc"}],"complete":true},"content":[{"type":"input_audio"}]}))).unwrap();
         let Message::ToolResult(t) = fallback else {
             panic!()
         };
