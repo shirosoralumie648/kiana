@@ -51,7 +51,46 @@ const yes = (answer) => /^(y|yes|是)$/i.test(answer);
 const getText = (bindings, name) => bindings?.get(name)?.text;
 const findDb = (run, name) => run(['d1', 'list', '--json']).find((db) => db.name === name)?.uuid;
 
-function render({ name, database, bucket, catalog }, uuid, origin, subject) {
+function workspaceVersion() {
+  let source;
+  try {
+    source = readFileSync(join(root, '..', 'Cargo.toml'), 'utf8');
+  } catch {
+    throw new SetupError('无法读取仓库根目录的 Cargo.toml 中的 [workspace.package] version。');
+  }
+  let inWorkspace = false;
+  for (const line of source.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
+      inWorkspace = trimmed === '[workspace.package]';
+      continue;
+    }
+    if (!inWorkspace) continue;
+    const match = trimmed.match(/^version\s*=\s*"([^"]*)"\s*(?:#.*)?$/);
+    if (match) return match[1];
+  }
+  throw new SetupError('无法从仓库根目录的 Cargo.toml 读取 [workspace.package] 的 version。');
+}
+
+// Keep the same rules as cloud/src/service/capabilities.rs release().
+export function latestVersion(env = process.env) {
+  const override = env.PUBLIC_LATEST_VERSION;
+  const version = override === undefined || override === '' ? workspaceVersion() : override;
+  if (
+    typeof version !== 'string' ||
+    Buffer.byteLength(version, 'utf8') > 64 ||
+    version.split('.').length < 3 ||
+    !/^[0-9]/.test(version) ||
+    /[^0-9A-Za-z.+-]/.test(version)
+  ) {
+    throw new SetupError(
+      'PUBLIC_LATEST_VERSION 必须是至少三段点分的版本号（例如 1.2.3），不超过 64 字节，以 ASCII 数字开头，只含 ASCII 字母数字和 .-+。',
+    );
+  }
+  return version;
+}
+
+function render({ name, database, bucket, catalog }, uuid, origin, subject, version) {
   if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(uuid ?? '')) {
     throw new SetupError('D1 没有返回有效的数据库 ID。');
   }
@@ -68,6 +107,8 @@ function render({ name, database, bucket, catalog }, uuid, origin, subject) {
     config +
     '\n[vars]\nPUBLIC_ORIGIN = ' +
     JSON.stringify(origin) +
+    '\nPUBLIC_LATEST_VERSION = ' +
+    JSON.stringify(version) +
     '\n' +
     (subject ? 'PM_VAPID_SUBJECT = ' + JSON.stringify(subject) + '\n' : '')
   );
@@ -148,6 +189,7 @@ export async function setup(
 ) {
   const target = resourceNames(options.name);
   const { name, database, bucket, catalog, config } = target;
+  const latest = latestVersion(env);
   const { api, wrangler: run, id } = cloud;
   const registered = await api('/workers/subdomain', { missing: [10007] });
   const subdomain =
@@ -202,7 +244,7 @@ export async function setup(
   }
   if (!storage) run(['r2', 'bucket', 'create', bucket, '--no-update-config']);
   if (!metadata) run(['r2', 'bucket', 'create', catalog, '--no-update-config']);
-  const text = render(target, db, origin, subject);
+  const text = render(target, db, origin, subject, latest);
   const revision = digest(text);
   write(config, text + 'KIANA_DEPLOY_REV = ' + JSON.stringify(revision) + '\n');
   const flags = ['--config', config, '--remote'];
@@ -214,6 +256,7 @@ export async function setup(
     options.force ||
     !current?.has('CATALOG') ||
     getText(current, 'KIANA_DEPLOY_REV') !== revision ||
+    latest !== getText(current, 'PUBLIC_LATEST_VERSION') ||
     subject !== getText(current, 'PM_VAPID_SUBJECT') ||
     Object.keys(secrets).length > 0;
   if (deploy) {
