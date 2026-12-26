@@ -563,6 +563,7 @@ async fn prepare_initial_message(
             file_images,
             stdin_content,
             available_tools,
+            remote_workspace: parsed.remote.is_some(),
         },
     )
     .map_err(|error| {

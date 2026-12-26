@@ -156,6 +156,114 @@ fn oversized_stdin_without_read_tools_fails_without_consuming_question() {
 }
 
 #[test]
+fn oversized_stdin_with_only_find_or_ls_fails_without_consuming_question() {
+    for tools in [
+        vec!["find".to_string()],
+        vec!["ls".to_string()],
+        vec!["find".to_string(), "ls".to_string()],
+    ] {
+        let mut parsed = create_args(&["count ERRORs"]);
+        let error = build_initial_message(
+            &mut parsed,
+            InitialMessageInput {
+                stdin_content: Some("x".repeat(MAX_INLINE_STDIN_BYTES + 1)),
+                available_tools: tools.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                InitialMessageError::OversizedStdinWithoutTools { bytes, limit }
+                    if bytes == MAX_INLINE_STDIN_BYTES + 1 && limit == MAX_INLINE_STDIN_BYTES
+            ),
+            "{tools:?}: {error:?}"
+        );
+        assert_eq!(parsed.messages, vec!["count ERRORs".to_string()]);
+    }
+}
+
+#[test]
+fn oversized_stdin_accepts_tools_that_read_or_search_file_contents() {
+    for tool in ["grep", "search", "bash", "powershell", "read_file"] {
+        let mut parsed = create_args(&["count ERRORs"]);
+        let result = build_initial_message(
+            &mut parsed,
+            InitialMessageInput {
+                stdin_content: Some("x".repeat(MAX_INLINE_STDIN_BYTES + 1)),
+                available_tools: vec![tool.to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{tool} should be able to read oversized stdin: {error}"));
+
+        let path = result.external_stdin_file.expect("temp file path");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (MAX_INLINE_STDIN_BYTES + 1) as u64
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn oversized_stdin_with_remote_workspace_fails_without_advertising_local_file() {
+    let mut parsed = create_args(&["count ERRORs"]);
+    let error = build_initial_message(
+        &mut parsed,
+        InitialMessageInput {
+            stdin_content: Some("x".repeat(MAX_INLINE_STDIN_BYTES + 1)),
+            available_tools: vec!["read".to_string(), "bash".to_string()],
+            remote_workspace: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        InitialMessageError::OversizedStdinWithRemoteWorkspace { bytes, limit }
+            if bytes == MAX_INLINE_STDIN_BYTES + 1 && limit == MAX_INLINE_STDIN_BYTES
+    ));
+    let message = error.to_string();
+    assert!(
+        message.contains("remote"),
+        "error should mention remote: {message}"
+    );
+    assert!(
+        message.contains(&(MAX_INLINE_STDIN_BYTES + 1).to_string()),
+        "error should state byte size: {message}"
+    );
+    assert!(
+        !message.contains("<stdin-file"),
+        "error must not advertise a local temp file: {message}"
+    );
+    assert_eq!(parsed.messages, vec!["count ERRORs".to_string()]);
+}
+
+#[test]
+fn small_stdin_with_remote_workspace_stays_inline() {
+    let mut parsed = create_args(&["count ERRORs"]);
+    let result = build_initial_message(
+        &mut parsed,
+        InitialMessageInput {
+            stdin_content: Some("small log".to_string()),
+            remote_workspace: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        result.initial_message.as_deref(),
+        Some("<stdin>\nsmall log\n</stdin>\n\ncount ERRORs")
+    );
+    assert_eq!(result.external_stdin_file, None);
+}
+
+#[test]
 fn oversized_stdin_with_read_tools_saves_temp_file_and_keeps_prompt_small() {
     let mut parsed = create_args(&["How many ERROR lines?"]);
     let mut log = String::new();

@@ -260,6 +260,8 @@ kiana --remote user@build-host:/srv/project
 
 `--remote` 通过 SSH 启动目标机器上的 `kiana-env`。内建文件与 shell 工具操作远端工作区，
 会话、模型请求和模型凭据保留在本地。`--remote` 与 `--worktree`、`--ephemeral` 互斥。
+由于远端工具读不到本机文件，超过 64 KiB 的管道 stdin 会被拒绝并以退出码 `1` 退出，
+见 [无头模式 stdin](headless.md#stdin)。
 通过 `--offline` 或 `KIANA_OFFLINE=1` 启用离线模式时，Kiana 会在建立 SSH 连接前拒绝 `--remote`。
 有关主机密钥、守护进程选择和诊断，见 [kiana-env](../reference/kiana-env/README.md)。
 
@@ -1073,7 +1075,8 @@ kiana mcp remove myserver
   超时无数据则提示后直接开始）；没给位置问题时一直等到 EOF。详见 [无头模式 stdin](headless.md#stdin)。
 - 初始消息的顺序固定为：管道 stdin（包在 `<stdin>` 标签里放最前）→ `@file` 展开文本 → 第一条位置消息，
   各段用空行分隔，用户问题放在最后。超过 64 KiB 的管道内容落临时文件并在提示里给路径与首尾预览；
-  无读文件工具时 stderr 报错并以退出码 `1` 退出。详见 [无头模式 stdin](headless.md#stdin)。
+  没有能读/搜文件内容的工具（如 `--no-tools`，或只有 `find`/`ls`）时 stderr 报错并以退出码 `1` 退出；
+  使用 `--remote` 时远端工具读不到本机临时文件，超大管道输入同样报错退出。详见 [无头模式 stdin](headless.md#stdin)。
 - 管道 stdin 会把交互模式降级为 Print。
 - 文本输入下 `@file` 展开为文件内容，图片文件作为图片附件。RPC 和流式输入均拒绝 `@file`。
 - `--input-format stream-json` 逐行读取用户和控制消息，stdin 专供协议使用。

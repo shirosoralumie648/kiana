@@ -9,8 +9,11 @@
 //! - 拼接顺序：`<stdin>` 块 → `@file` 文本（若有）→ 第一条 CLI 消息（用户原话在最后）。
 //! - 管道内容里出现的 `<stdin` / `</stdin`（含大小写和属性变体）转义成 `&lt;...`，防止提前闭合标签。
 //! - 超过 [`MAX_INLINE_STDIN_BYTES`] 的管道输入不全量内联：完整内容写入系统临时目录的私有文件，
-//!   提示里给出绝对路径、字节数、行数和首尾各一小段预览，模型用读文件/搜索工具自行检索。
-//! - 超大管道输入且没有任何读文件/命令工具可用时，返回 [`InitialMessageError::OversizedStdinWithoutTools`]。
+//!   提示里给出绝对路径、字节数、行数和首尾各一小段预览，模型用读文件/搜索内容的工具自行检索。
+//! - 超大管道输入且没有任何能读/搜文件内容的工具可用时（只有 `find`/`ls` 这类列路径工具也不算），
+//!   返回 [`InitialMessageError::OversizedStdinWithoutTools`]。
+//! - 远端工作区（`--remote`）的文件与 shell 工具操作 SSH 主机，读不到本机临时文件；
+//!   超大管道输入直接返回 [`InitialMessageError::OversizedStdinWithRemoteWorkspace`]，不广告本机路径。
 //! - 第一条 CLI 消息会被从 `parsed.messages` 中**移除**（对应 TS 的 `shift()`）；
 //!   其余消息原地保留。
 //! - 空 `file_images` 归一化为 `None`，避免下游把“没有图片”当成空附件列表处理。
@@ -32,14 +35,15 @@ pub const MAX_INLINE_STDIN_BYTES: usize = 64 * 1024;
 /// 落临时文件时放进 prompt 的首尾预览字节数（各一段）。
 const STDIN_PREVIEW_BYTES: usize = 2 * 1024;
 
-/// 能从临时文件读取/检索管道内容的内建或扩展工具名。
-const STDIN_READ_TOOL_NAMES: &[&str] = &[
+/// 能读取或检索文件内容（从而能读取落盘 stdin 文件）的内建或扩展工具名。
+///
+/// 只列目录/路径的 `find`、`ls` 不能读取文件内容，不算在内。
+const STDIN_CONTENT_TOOL_NAMES: &[&str] = &[
     "read",
     "bash",
     "powershell",
     "grep",
-    "find",
-    "ls",
+    "search",
     "shell",
     "exec",
 ];
@@ -55,6 +59,8 @@ pub struct InitialMessageInput {
     pub stdin_content: Option<String>,
     /// 当前会话可用的工具名（判断超大 stdin 能否交给模型自行读取）。
     pub available_tools: Vec<String>,
+    /// 当前会话是否使用远端 SSH 工作区（`--remote`）；远端工具读不到本机临时文件。
+    pub remote_workspace: bool,
 }
 
 /// `InitialMessageResult`。
@@ -68,11 +74,18 @@ pub struct InitialMessageResult {
     pub external_stdin_file: Option<PathBuf>,
 }
 
-/// 超大管道输入但无读文件工具可用时的错误。
+/// 超大管道输入无法交给模型读取时的错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitialMessageError {
-    /// stdin 大小超过内联上限且没有可用工具读取落盘文件。
+    /// stdin 大小超过内联上限且没有能读/搜文件内容的工具可用。
     OversizedStdinWithoutTools {
+        /// 管道内容的字节数。
+        bytes: usize,
+        /// 允许直接内联的字节上限。
+        limit: usize,
+    },
+    /// stdin 大小超过内联上限且会话使用远端工作区，本机临时文件对远端工具不可见。
+    OversizedStdinWithRemoteWorkspace {
         /// 管道内容的字节数。
         bytes: usize,
         /// 允许直接内联的字节上限。
@@ -89,6 +102,10 @@ impl fmt::Display for InitialMessageError {
                 f,
                 "Piped stdin is too large to include inline ({bytes} bytes, inline limit {limit} bytes), and no file-reading tools are available to read it from a temporary file. Re-run with file-reading tools enabled (remove --no-tools / adjust --tools) or provide a smaller input."
             ),
+            Self::OversizedStdinWithRemoteWorkspace { bytes, limit } => write!(
+                f,
+                "Piped stdin is too large to include inline ({bytes} bytes, inline limit {limit} bytes), and remote workspace tools (--remote) run on the SSH host, so they cannot read a temporary file saved on the local client. Provide a smaller input, or copy the input to the remote workspace and reference its path in your prompt."
+            ),
             Self::PersistFailed(reason) => {
                 write!(
                     f,
@@ -99,11 +116,11 @@ impl fmt::Display for InitialMessageError {
     }
 }
 
-/// 判断工具列表里是否有能读取或检索落盘日志文件的工具。
+/// 判断工具列表里是否有能读取或检索文件内容的工具（只列路径的 `find`/`ls` 不算）。
 fn has_stdin_file_tools(available_tools: &[String]) -> bool {
     available_tools.iter().any(|name| {
         let lower = name.to_ascii_lowercase();
-        STDIN_READ_TOOL_NAMES.contains(&lower.as_str()) || lower.starts_with("read")
+        STDIN_CONTENT_TOOL_NAMES.contains(&lower.as_str()) || lower.starts_with("read")
     })
 }
 
@@ -208,8 +225,12 @@ Use your file reading / search tools (for example `grep -n ERROR {path_display}`
 /// `buildInitialMessage`：合并 stdin（`<stdin>` 包裹）、`@file` 文本与第一条 CLI 消息（问题在最后）。
 ///
 /// # 错误
-/// 当 stdin 超过 [`MAX_INLINE_STDIN_BYTES`] 且 `input.available_tools` 中没有能读文件的工具时，
-/// 返回 [`InitialMessageError::OversizedStdinWithoutTools`]；此时**不会**消费 `parsed.messages`。
+/// 当 stdin 超过 [`MAX_INLINE_STDIN_BYTES`] 时：
+/// - 会话使用远端工作区（`remote_workspace`）返回 [`InitialMessageError::OversizedStdinWithRemoteWorkspace`]；
+/// - 否则 `input.available_tools` 中没有能读/搜文件内容的工具时返回
+///   [`InitialMessageError::OversizedStdinWithoutTools`]。
+///
+/// 两种错误都不会消费 `parsed.messages`，也不会先写本机临时文件。
 pub fn build_initial_message(
     parsed: &mut Args,
     input: InitialMessageInput,
@@ -219,12 +240,19 @@ pub fn build_initial_message(
 
     if let Some(content) = &input.stdin_content
         && content.len() > MAX_INLINE_STDIN_BYTES
-        && !has_stdin_file_tools(&input.available_tools)
     {
-        return Err(InitialMessageError::OversizedStdinWithoutTools {
-            bytes: content.len(),
-            limit: MAX_INLINE_STDIN_BYTES,
-        });
+        if input.remote_workspace {
+            return Err(InitialMessageError::OversizedStdinWithRemoteWorkspace {
+                bytes: content.len(),
+                limit: MAX_INLINE_STDIN_BYTES,
+            });
+        }
+        if !has_stdin_file_tools(&input.available_tools) {
+            return Err(InitialMessageError::OversizedStdinWithoutTools {
+                bytes: content.len(),
+                limit: MAX_INLINE_STDIN_BYTES,
+            });
+        }
     }
     if let Some(content) = input.stdin_content {
         let block = if content.len() > MAX_INLINE_STDIN_BYTES {
