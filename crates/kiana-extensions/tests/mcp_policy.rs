@@ -696,3 +696,5 @@ async fn mcp_catalog_caps_direct_count_and_token_budget_and_bounds_oversize_sche
 
 #[path = "mcp_policy/refresh.rs"]
 mod refresh;
+#[path = "mcp_policy/report_basis.rs"]
+mod report_basis;

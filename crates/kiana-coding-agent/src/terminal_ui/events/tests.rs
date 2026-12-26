@@ -79,6 +79,39 @@ fn approval_carries_full_command_and_replies_only_once() {
 }
 
 #[test]
+fn project_approval_requires_a_live_offer_and_maps_to_allow_project() {
+    let mut events = running();
+    let args = json!({"command":"npm install left-pad"});
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"command2",
+        "toolName":"bash","args":args}),
+    );
+    let request = json!({"type":"extension_ui_request","id":"p","method":"permission_card",
+        "toolName":"bash","args":args,"dangerous":false,"cwd":"/repo",
+        "allowSession":true,"allowProject":true,"decisionReason":"command may access the network"});
+    assert_eq!(
+        events.event(&request)[0]["method"],
+        "item/commandExecution/requestApproval"
+    );
+    let reply = events.answer(&json!({"id":"p","result":{"decision":"acceptForProject"}}));
+    assert_eq!(reply.unwrap()["value"], "Allow project");
+    let mut events = running();
+    let args = json!({"command":"curl https://example.com | head"});
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"command3",
+        "toolName":"bash","args":args}),
+    );
+    let request = json!({"type":"extension_ui_request","id":"p2","method":"permission_card",
+        "toolName":"bash","args":args,"dangerous":false,"cwd":"/repo",
+        "allowSession":true,"allowProject":false,"decisionReason":"command may access the network"});
+    events.event(&request);
+    assert_eq!(
+        events.answer(&json!({"id":"p2","result":{"decision":"acceptForProject"}})),
+        Some(cancelled("p2"))
+    );
+}
+
+#[test]
 fn network_decision_is_bound_to_the_complete_live_call() {
     let mut events = running();
     let mut request = json!({"type":"extension_ui_request","method":"permission_card",
@@ -86,7 +119,7 @@ fn network_decision_is_bound_to_the_complete_live_call() {
     let args = json!({"query":"one & two", "limit":5});
     events.event(&json!({"type":"tool_execution_start","toolCallId":"s",
         "toolName":"web_search","args":args}));
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     request["args"] = args.clone();
     let packet = events.event(&request);
     assert_eq!(packet[0]["method"], "item/network/requestApproval");
@@ -103,12 +136,12 @@ fn mcp_decision_requires_exact_server_tool_and_arguments_once() {
         "id":"m","toolName":"mcp__issue__write","args":{"id":3}});
     let start = json!({"type":"tool_execution_start","toolCallId":"s",
         "toolName":"mcp__issue__write","args":{"id":4}});
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     events.event(&start);
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     request["args"] = start["args"].clone();
     request["toolName"] = json!("mcp__Issue__write");
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     request["toolName"] = start["toolName"].clone();
     let packet = events.event(&request);
     assert_eq!(packet[0]["method"], "item/mcp/requestApproval");
@@ -137,7 +170,7 @@ fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
     assert_eq!(packet[0]["params"]["itemId"], "edit1");
     assert_eq!(
         events.answer(&json!({"id":"r","result":{"decision":"decline"}})),
-        Some(cancelled("r"))
+        Some(json!({"type":"extension_ui_response","id":"r","value":"Reject"}))
     );
 }
 
@@ -166,7 +199,7 @@ fn unmatched_malformed_or_broader_approvals_are_cancelled() {
     let mut events = running();
     let mut request = shell(&mut events, "echo hello");
     request["args"]["command"] = json!("echo something else");
-    assert_eq!(events.event(&request), vec![cancelled("r")]);
+    assert_eq!(events.event(&request), vec![unavailable("r")]);
     assert!(
         events
             .answer(&json!({"id":"r","result":{"decision":"accept"}}))
@@ -182,7 +215,7 @@ fn unmatched_malformed_or_broader_approvals_are_cancelled() {
         events.event(&json!({"type":"tool_execution_end","toolCallId":"command1","isError":true}));
     assert_eq!(failed[0]["params"]["item"]["status"], "declined");
     let old = json!({"type":"extension_ui_request","id":"t","method":"select","title":"Permission required\nTool: bash\nCommand: echo …","options":["Allow once","Reject"]});
-    assert_eq!(events.event(&old), vec![cancelled("t")]);
+    assert_eq!(events.event(&old), vec![unavailable("t")]);
 }
 
 #[test]
@@ -290,4 +323,162 @@ fn prompt_error_and_model_failure_settle_as_errors() {
     let failed = events.event(&json!({"type":"agent_settled","aborted":false}));
     assert_eq!(failed[0]["params"]["error"]["message"], "offline");
     assert_eq!(failed[1]["params"]["turn"]["status"], "failed");
+}
+
+#[test]
+fn tool_result_image_count_reaches_item_without_polluting_text() {
+    let mut events = running();
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"read1","toolName":"read","args":{"path":"pic.png"},
+    }));
+    let end = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"read1","toolName":"read","isError":false,
+        "result":{"content":[
+            {"type":"text","text":"Read image"},
+            {"type":"image","data":"AAAA","mimeType":"image/png"},
+            {"type":"image","data":"BBBB","mimeType":"image/png"},
+        ]},
+    }));
+    let item = &end.last().expect("completed tool item")["params"]["item"];
+    assert_eq!(item["status"], "completed");
+    assert_eq!(item["imageCount"], 2);
+    assert_eq!(item["contentItems"][0]["text"], "Read image");
+    assert!(
+        item.get("contentItems")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["type"] != "image")
+    );
+
+    let mut text_events = running();
+    text_events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"read2","toolName":"read","args":{"path":"a.txt"},
+    }));
+    let text_end = text_events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"read2","toolName":"read","isError":false,
+        "result":{"content":[{"type":"text","text":"hello"}]},
+    }));
+    let text_item = &text_end.last().expect("completed text item")["params"]["item"];
+    assert!(text_item.get("imageCount").is_none());
+}
+
+fn completed_text(events: &mut Events, text: &str) -> String {
+    let out = events.event(&json!({"type":"message_end","message":{"role":"assistant",
+        "content":[{"type":"text","text":text}]}}));
+    out.iter()
+        .filter_map(|n| n["params"]["item"]["text"].as_str())
+        .last()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn unbacked_memory_claim_is_flagged_and_real_write_is_not() {
+    let mut events = running();
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"m1","toolName":"memory","args":{"action":"add"}}));
+    events.event(&json!({"type":"tool_execution_end","toolCallId":"m1","isError":true,
+        "result":{"content":[{"type":"text","text":"memory write denied: memory approval was cancelled"}]}}));
+    let flagged = completed_text(&mut events, "已经帮你记好了，已记住。");
+    assert!(flagged.contains("本轮没有成功的记忆写入"), "{flagged}");
+    let plain = completed_text(&mut events, "这部分我们稍后再记住讨论点。");
+    assert!(!plain.contains("本轮没有成功的记忆写入"));
+
+    events.start("thread", "turn2");
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"m2","toolName":"memory","args":{"action":"add"}}));
+    events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"m2","isError":false,
+        "result":{"content":[{"type":"text","text":"Saved"}]}}),
+    );
+    let saved = completed_text(&mut events, "已记住：提交信息写英文");
+    assert!(!saved.contains("本轮没有成功的记忆写入"), "{saved}");
+
+    events.start("thread", "turn3");
+    let normal = completed_text(&mut events, "我已经记住了这道题的解法。");
+    assert!(!normal.contains("本轮没有成功的记忆写入"));
+}
+
+#[test]
+fn outside_read_approvals_cover_four_tools_and_distinct_outcomes() {
+    for name in ["read", "grep", "find", "ls"] {
+        let mut events = running();
+        let args = json!({"path":"/outside/dir/a.txt"});
+        events.event(
+            &json!({"type":"tool_execution_start","toolCallId":"t1","toolName":name,"args":args}),
+        );
+        let request = json!({"type":"extension_ui_request","method":"permission_card","id":"r",
+            "toolName":name,"args":args,"cwd":"/repo","decisionReason":"outside workspace",
+            "allowSession":true,"readDirectory":"/outside/dir","readMentioned":true});
+        let packet = events.event(&request);
+        assert_eq!(packet[0]["method"], "item/read/requestApproval", "{name}");
+        assert_eq!(packet[0]["params"]["readDirectory"], "/outside/dir");
+        assert_eq!(packet[0]["params"]["readMentioned"], true);
+        let once = events
+            .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+            .unwrap();
+        assert_eq!(once["value"], "Allow once");
+        assert_eq!(once["cancelled"], Value::Null);
+
+        events.event(&request);
+        let dir = events
+            .answer(
+                &json!({"id":"r","result":{"decision":"acceptForSession","readDirectory":true}}),
+            )
+            .unwrap();
+        assert_eq!(dir["value"], "Allow read directory");
+
+        events.event(&request);
+        let reject = events
+            .answer(&json!({"id":"r","result":{"decision":"decline"}}))
+            .unwrap();
+        assert_eq!(reject["value"], "Reject");
+        assert!(reject.get("cancelled").is_none());
+
+        events.event(&request);
+        let esc = events
+            .answer(&json!({"id":"r","error":{"message":"cancelled"}}))
+            .unwrap();
+        assert_eq!(esc["cancelled"], true);
+        assert!(esc.get("unavailable").is_none());
+    }
+}
+
+#[test]
+fn overridden_read_tools_use_generic_card_with_full_arguments() {
+    for name in ["read", "grep", "find", "ls"] {
+        let mut events = running();
+        let args = json!({"file_path":"/outside/secret.txt","limit":5});
+        events.event(
+            &json!({"type":"tool_execution_start","toolCallId":"t1","toolName":name,"args":args}),
+        );
+        let request = json!({"type":"extension_ui_request","method":"permission_card","id":"r",
+            "toolName":name,"builtin":false,"args":args,"cwd":"/repo",
+            "decisionReason":"custom tool requires approval",
+            "allowSession":true,"readDirectory":"/outside","readMentioned":true});
+        let packet = events.event(&request);
+        assert_eq!(packet[0]["method"], "item/tool/requestApproval", "{name}");
+        assert_eq!(packet[0]["params"]["tool"], name);
+        assert_eq!(packet[0]["params"]["arguments"], args);
+        assert_eq!(packet[0]["params"]["readDirectory"], Value::Null);
+        assert_eq!(packet[0]["params"]["readMentioned"], Value::Null);
+        let once = events
+            .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+            .unwrap();
+        assert_eq!(once["value"], "Allow once");
+        assert_eq!(once["cancelled"], Value::Null);
+    }
+}
+
+#[test]
+fn loop_guard_turn_end_keeps_reason_when_turn_failed_message_was_not_emitted() {
+    let mut events = running();
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","rawStopReason":"loopDetected","errorMessage":"The loop guard (loopDetected) stopped this run: bash(make check) repeated 6 times"}}));
+    let done = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(done[0]["method"], "error");
+    assert_eq!(
+        done[0]["params"]["error"]["message"],
+        "The loop guard (loopDetected) stopped this run: bash(make check) repeated 6 times"
+    );
+    assert_eq!(done[1]["params"]["turn"]["status"], "failed");
 }

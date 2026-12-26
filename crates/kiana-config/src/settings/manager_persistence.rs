@@ -263,11 +263,7 @@ impl Shared {
 
     pub(super) fn backup_before_shell_migration(&self, scope: SettingsScope) {
         if let Err(error) = self.storage.backup_before_shell_migration(scope) {
-            crate::logging::log(
-                crate::logging::LogLevel::Warn,
-                "settings",
-                &format!("Failed to back up {scope} settings before shell migration: {error}"),
-            );
+            kiana_core::tracing::warn!(target: "settings", "Failed to back up {scope} settings before shell migration: {error}");
         }
     }
 }

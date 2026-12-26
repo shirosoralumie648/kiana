@@ -1,0 +1,419 @@
+//! Batch execution: recovery, pause/budget gating, and per-item persistence.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+
+use futures::stream::{FuturesUnordered, StreamExt};
+use tokio_util::sync::CancellationToken;
+
+use super::BatchError;
+use super::manifest::BatchSpec;
+use super::store::{BatchItemRecord, BatchItemStatus, BatchStore, confirm_received, now_ms};
+use super::worker::{BatchItem, BatchWorkOutput, BatchWorker, BatchWorkerError};
+
+type ItemFuture =
+    Pin<Box<dyn Future<Output = (usize, String, Result<BatchWorkOutput, BatchWorkerError>)>>>;
+
+/// In-memory pause and cancellation control shared with running workers.
+#[derive(Clone)]
+pub struct BatchControl {
+    paused: Rc<Cell<bool>>,
+    cancel: CancellationToken,
+}
+
+impl BatchControl {
+    /// Creates an unpaused, uncancelled control handle.
+    pub fn new() -> Self {
+        Self {
+            paused: Rc::new(Cell::new(false)),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Stops dispatching new items while letting in-flight items finish.
+    #[cfg(test)]
+    pub fn pause(&self) {
+        self.paused.set(true);
+    }
+
+    /// Returns whether pause was requested.
+    pub fn is_paused(&self) -> bool {
+        self.paused.get()
+    }
+
+    /// Returns the cancellation token passed to workers.
+    pub fn token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Returns whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+}
+
+impl Default for BatchControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Which items a run selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    Pending,
+    FailedOnly,
+}
+
+/// Why a run stopped dispatching before exhausting its candidate list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchStopReason {
+    Paused,
+    BudgetExhausted,
+    Cancelled,
+}
+
+/// Totals and stop reason returned after a run finishes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchRunReport {
+    pub batch_id: String,
+    pub dispatched: usize,
+    pub saved: usize,
+    pub failed: usize,
+    pub needs_reconciliation: usize,
+    pub pending: usize,
+    pub recovered_saved: usize,
+    pub recovered_reconciliation: usize,
+    pub stop: Option<BatchStopReason>,
+    pub spent_cost_usd: f64,
+    pub spent_tokens: u64,
+}
+
+impl BatchRunReport {
+    fn empty(batch_id: &str) -> Self {
+        Self {
+            batch_id: batch_id.to_string(),
+            dispatched: 0,
+            saved: 0,
+            failed: 0,
+            needs_reconciliation: 0,
+            pending: 0,
+            recovered_saved: 0,
+            recovered_reconciliation: 0,
+            stop: None,
+            spent_cost_usd: 0.0,
+            spent_tokens: 0,
+        }
+    }
+
+    fn fill_totals(&mut self, spec: &BatchSpec, records: &[BatchItemRecord]) {
+        for (row, record) in spec.rows.iter().zip(records.iter()) {
+            if row.removed || record.removed {
+                continue;
+            }
+            match record.status {
+                BatchItemStatus::Saved => self.saved += 1,
+                BatchItemStatus::Failed => self.failed += 1,
+                BatchItemStatus::NeedsReconciliation => self.needs_reconciliation += 1,
+                BatchItemStatus::Pending => self.pending += 1,
+                BatchItemStatus::Running | BatchItemStatus::Received => {}
+            }
+        }
+        let (cost, tokens) = spent(records);
+        self.spent_cost_usd = cost;
+        self.spent_tokens = tokens;
+    }
+}
+
+/// Executes a batch spec against a worker while persisting each item independently.
+pub struct BatchRun {
+    store: BatchStore,
+    spec: BatchSpec,
+    worker: Rc<dyn BatchWorker>,
+    control: BatchControl,
+}
+
+impl BatchRun {
+    /// Creates a run for one stored batch spec.
+    pub fn new(
+        store: BatchStore,
+        spec: BatchSpec,
+        worker: Rc<dyn BatchWorker>,
+        control: BatchControl,
+    ) -> Self {
+        Self {
+            store,
+            spec,
+            worker,
+            control,
+        }
+    }
+
+    /// Recovers prior state, then runs selected items up to the concurrency and budget limits.
+    pub async fn execute(&self, mode: RunMode) -> Result<BatchRunReport, BatchError> {
+        let batch_id = self.spec.batch_id.clone();
+        let mut records = self.store.load_items(&self.spec)?;
+        let mut report = BatchRunReport::empty(&batch_id);
+        self.recover(&mut records, &mut report)?;
+        self.mark_missing(&mut records)?;
+        let positions = self
+            .spec
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(position, row)| (row.index, position))
+            .collect::<BTreeMap<_, _>>();
+        let candidates = self
+            .spec
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(position, row)| {
+                if row.removed || row.missing {
+                    return None;
+                }
+                let status = records[position].status;
+                let selected = match mode {
+                    RunMode::Pending => status == BatchItemStatus::Pending,
+                    RunMode::FailedOnly => status == BatchItemStatus::Failed,
+                };
+                selected.then_some(position)
+            })
+            .collect::<Vec<_>>();
+        let concurrency = self.spec.limits.concurrency.clamp(1, 32);
+        let mut pending: FuturesUnordered<ItemFuture> = FuturesUnordered::new();
+        let mut next = 0usize;
+        let mut stop = None;
+        loop {
+            while pending.len() < concurrency && stop.is_none() {
+                if next >= candidates.len() {
+                    break;
+                }
+                if let Some(reason) = self.gate(&records)? {
+                    stop = Some(reason);
+                    break;
+                }
+                let position = candidates[next];
+                next += 1;
+                let item = self.item(position);
+                self.begin_attempt(&batch_id, &mut records[position])?;
+                report.dispatched += 1;
+                let worker = self.worker.clone();
+                let cancel = self.control.token();
+                pending.push(Box::pin(async move {
+                    let result = worker.run(&item, &cancel).await;
+                    (item.index, item.id, result)
+                }));
+            }
+            let Some((index, id, result)) = pending.next().await else {
+                break;
+            };
+            let position = positions
+                .get(&index)
+                .copied()
+                .ok_or_else(|| BatchError::State(format!("unknown batch item index {index}")))?;
+            if records[position].id != id {
+                return Err(BatchError::State(format!(
+                    "item {id} does not match record {}",
+                    records[position].id
+                )));
+            }
+            apply_result(&self.store, &batch_id, &mut records[position], result)?;
+        }
+        report.stop = stop;
+        report.fill_totals(&self.spec, &records);
+        Ok(report)
+    }
+
+    fn gate(&self, records: &[BatchItemRecord]) -> Result<Option<BatchStopReason>, BatchError> {
+        if self.control.is_cancelled() {
+            return Ok(Some(BatchStopReason::Cancelled));
+        }
+        if self.control.is_paused() || self.store.is_paused(&self.spec.batch_id)? {
+            return Ok(Some(BatchStopReason::Paused));
+        }
+        let (cost, tokens) = spent(records);
+        if budget_exhausted(&self.spec.limits, cost, tokens) {
+            return Ok(Some(BatchStopReason::BudgetExhausted));
+        }
+        Ok(None)
+    }
+
+    fn item(&self, position: usize) -> BatchItem {
+        let row = &self.spec.rows[position];
+        BatchItem {
+            index: row.index,
+            id: row.id.clone(),
+            source: row.source.clone(),
+            source_path: std::path::PathBuf::from(&row.source_path),
+            task: row.task.clone(),
+            source_version: row.source_version.clone(),
+            task_version: row.task_version.clone(),
+            input_version: row.input_version.clone(),
+        }
+    }
+
+    fn begin_attempt(
+        &self,
+        batch_id: &str,
+        record: &mut BatchItemRecord,
+    ) -> Result<(), BatchError> {
+        record.status = BatchItemStatus::Running;
+        record.attempts += 1;
+        record.attempt_cost_usd = 0.0;
+        record.attempt_tokens = 0;
+        record.receipt = None;
+        record.error = None;
+        record.updated_at_ms = now_ms();
+        self.store.save_item(batch_id, record)
+    }
+
+    fn mark_missing(&self, records: &mut [BatchItemRecord]) -> Result<(), BatchError> {
+        for (position, row) in self.spec.rows.iter().enumerate() {
+            if row.removed || !row.missing {
+                continue;
+            }
+            let record = &mut records[position];
+            if record.status == BatchItemStatus::Pending {
+                record.status = BatchItemStatus::Failed;
+                record.error = Some(format!("missing source file: {}", row.source_path));
+                record.updated_at_ms = now_ms();
+                self.store.save_item(&self.spec.batch_id, record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recover(
+        &self,
+        records: &mut [BatchItemRecord],
+        report: &mut BatchRunReport,
+    ) -> Result<(), BatchError> {
+        for record in records.iter_mut() {
+            match record.status {
+                BatchItemStatus::Running => {
+                    record.status = BatchItemStatus::NeedsReconciliation;
+                    record.error = Some(
+                        "dispatch outcome unknown after restart; reconcile before retrying".into(),
+                    );
+                    record.updated_at_ms = now_ms();
+                    self.store.save_item(&self.spec.batch_id, record)?;
+                    report.recovered_reconciliation += 1;
+                }
+                BatchItemStatus::Received => {
+                    match confirm_received(record) {
+                        Ok(()) => report.recovered_saved += 1,
+                        Err(error) => {
+                            record.status = BatchItemStatus::NeedsReconciliation;
+                            record.error = Some(format!("receipt check failed: {error}"));
+                            report.recovered_reconciliation += 1;
+                        }
+                    }
+                    record.updated_at_ms = now_ms();
+                    self.store.save_item(&self.spec.batch_id, record)?;
+                }
+                BatchItemStatus::Failed
+                    if record
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.external_write) =>
+                {
+                    record.status = BatchItemStatus::NeedsReconciliation;
+                    record.error =
+                        Some("external write outcome unknown; reconcile before retrying".into());
+                    record.updated_at_ms = now_ms();
+                    self.store.save_item(&self.spec.batch_id, record)?;
+                    report.recovered_reconciliation += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spent(records: &[BatchItemRecord]) -> (f64, u64) {
+    let mut cost = 0.0;
+    let mut tokens = 0u64;
+    for record in records {
+        cost += record.cost_usd;
+        tokens = tokens.saturating_add(record.tokens);
+    }
+    (cost, tokens)
+}
+
+fn budget_exhausted(limits: &super::manifest::BatchLimits, cost: f64, tokens: u64) -> bool {
+    limits.max_cost_usd.is_some_and(|max| cost + 1e-9 >= max)
+        || limits.max_tokens.is_some_and(|max| tokens >= max)
+}
+
+fn apply_result(
+    store: &BatchStore,
+    batch_id: &str,
+    record: &mut BatchItemRecord,
+    result: Result<BatchWorkOutput, BatchWorkerError>,
+) -> Result<(), BatchError> {
+    match result {
+        Ok(output) => apply_success(record, output),
+        Err(error) => apply_error(record, error),
+    }
+    record.updated_at_ms = now_ms();
+    store.save_item(batch_id, record)
+}
+
+fn apply_success(record: &mut BatchItemRecord, output: BatchWorkOutput) {
+    let receipt = output.receipt;
+    if let Err(error) = receipt.validate() {
+        record.status = BatchItemStatus::NeedsReconciliation;
+        record.receipt = Some(receipt);
+        record.error = Some(format!("invalid receipt: {error}"));
+        return;
+    }
+    record.cost_usd += receipt.cost_usd;
+    record.tokens = record.tokens.saturating_add(receipt.tokens);
+    record.attempt_cost_usd = receipt.cost_usd;
+    record.attempt_tokens = receipt.tokens;
+    record.receipt = Some(receipt);
+    record.result = Some(output.result);
+    record.citations = output.citations;
+    record.result_input_version = Some(record.input_version.clone());
+    record.status = BatchItemStatus::Received;
+    record.error = None;
+    if let Err(error) = confirm_received(record) {
+        record.status = BatchItemStatus::NeedsReconciliation;
+        record.error = Some(format!("receipt check failed: {error}"));
+    } else {
+        record.needs_review = false;
+        record.review_reason = None;
+    }
+}
+
+fn apply_error(record: &mut BatchItemRecord, error: BatchWorkerError) {
+    let receipt = error.receipt;
+    let external = error.external_write
+        || receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.external_write);
+    if let Some(receipt) = receipt {
+        if receipt.validate().is_ok() {
+            record.cost_usd += receipt.cost_usd;
+            record.tokens = record.tokens.saturating_add(receipt.tokens);
+            record.attempt_cost_usd = receipt.cost_usd;
+            record.attempt_tokens = receipt.tokens;
+        }
+        record.receipt = Some(receipt);
+    }
+    if external {
+        record.status = BatchItemStatus::NeedsReconciliation;
+        record.error = Some(format!(
+            "{} (external write outcome unknown; reconcile before retrying)",
+            error.message
+        ));
+    } else {
+        record.status = BatchItemStatus::Failed;
+        record.error = Some(error.message);
+    }
+}

@@ -61,6 +61,8 @@ pub struct SidecarConfig {
     pub diagnostic_secrets: Vec<String>,
     /// Opt in to the separate, project-scoped local terminal approval channel.
     pub terminal_approvals: bool,
+    /// Apply the trusted project's resolved runtime environment to the host process.
+    pub project_environment: bool,
 }
 
 impl SidecarConfig {
@@ -75,6 +77,7 @@ impl SidecarConfig {
             stable_ready_after: Duration::from_secs(15),
             diagnostic_secrets: vec![],
             terminal_approvals: false,
+            project_environment: false,
         }
     }
 }

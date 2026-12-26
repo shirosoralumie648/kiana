@@ -100,7 +100,7 @@ impl LspServerManager {
     fn configured_servers_for_file(&self, path: &Path) -> Vec<(String, Launch)> {
         self.config
             .servers_for_file(path)
-            .map(|(name, config)| (name.to_owned(), Launch::configured(config.clone())))
+            .map(|(name, config)| (name.to_owned(), self.configured_launch(config.clone())))
             .collect()
     }
 
@@ -116,7 +116,7 @@ impl LspServerManager {
         run: impl Fn(Arc<LspClient>) -> F + Send + Sync + Clone + 'static,
     ) -> Vec<ServerResult<T>> {
         let mut configs = self.configured_servers_for_file(path);
-        let discovered = discovery::discover_all_for_file(
+        let discovered = discovery::discover_all_for_file_on_path(
             path,
             &self.workspace_root,
             self.discovery_policy,
@@ -129,20 +129,14 @@ impl LspServerManager {
                         .values()
                         .any(|server| discovery::command_matches_name(&server.command, name))
             },
+            self.project_search_path(),
         )
         .await;
-        configs.extend(discovered.into_iter().map(|(name, config)| {
-            (
-                name.to_owned(),
-                Launch::discovered(
-                    config,
-                    name,
-                    path,
-                    self.discovery_policy,
-                    Arc::clone(&self.config),
-                ),
-            )
-        }));
+        configs.extend(
+            discovered.into_iter().map(|(name, config)| {
+                (name.to_owned(), self.discovered_launch(config, name, path))
+            }),
+        );
         self.run_for_file(path, configs, cancellation, timeout, run)
             .await
     }
@@ -213,7 +207,7 @@ impl LspServerManager {
                         name: name.clone(),
                         project_root: self.workspace_root.clone(),
                     },
-                    Launch::configured(config.clone()),
+                    self.configured_launch(config.clone()),
                 ));
             }
         }

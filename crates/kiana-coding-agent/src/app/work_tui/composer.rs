@@ -43,16 +43,26 @@ impl Ui {
 
     pub(super) fn compose_action(&mut self, action: ComposeAction) -> Result<()> {
         let key = self.draft_key();
+        if self.page == Page::Home {
+            let cleared = self.drafts.get(&key).is_none_or(|e| e.was_cleared());
+            self.queue.sync_edit(cleared);
+        }
         match action {
             ComposeAction::Toggle => return self.queue.toggle(),
             ComposeAction::Swap => {
-                let draft = self.drafts.entry(key.clone()).or_default();
-                let mut saved = self.stashes.remove(&key);
-                let outcome = composer::swap(draft, &mut saved);
-                if let Some(text) = saved {
-                    self.stashes.insert(key, text);
-                }
+                let outcome = {
+                    let draft = self.drafts.entry(key.clone()).or_default();
+                    let mut saved = self.stashes.remove(&key);
+                    let outcome = composer::swap(draft, &mut saved);
+                    if let Some(text) = saved {
+                        self.stashes.insert(key, text);
+                    }
+                    outcome
+                };
                 outcome?;
+                if self.page == Page::Home {
+                    self.queue.finish_edit();
+                }
             }
             ComposeAction::Take(id) => {
                 let draft = self.drafts.entry(key).or_default();
@@ -242,6 +252,39 @@ impl Ui {
     pub(super) fn draft(&mut self) -> &mut Editor {
         let key = self.draft_key();
         self.drafts.entry(key).or_default()
+    }
+    pub(super) fn clear_home_draft(&mut self) {
+        self.drafts.remove(&self.draft_key());
+        if self.page == Page::Home {
+            self.queue.cancel_edit();
+        }
+    }
+    pub(super) fn edit_send_input(&mut self, key: &str) -> Option<(String, bool)> {
+        if self.page == Page::Home {
+            let cleared = self.drafts.get(key).is_none_or(|e| e.was_cleared());
+            self.queue.sync_edit(cleared);
+            if self.queue.is_editing()
+                && self
+                    .drafts
+                    .get(key)
+                    .is_some_and(|e| e.text.trim().is_empty())
+            {
+                self.queue.delete_edit();
+                self.drafts.remove(key);
+                self.offset = 0;
+                self.message = "已删除排队的消息。".into();
+                return None;
+            }
+        }
+        let input = self.draft().text.trim().to_owned();
+        let editing = self.page == Page::Home && self.queue.is_editing();
+        Some((input, editing))
+    }
+    pub(super) fn finish_send_draft(&mut self, key: &str, editing: bool) {
+        self.drafts.remove(key);
+        if editing {
+            self.queue.finish_edit();
+        }
     }
     pub(super) fn mention(&self, name: &str) -> Result<Page> {
         if matches!(name, "管家" | "Kiana") {

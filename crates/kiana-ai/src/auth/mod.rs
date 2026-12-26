@@ -42,6 +42,12 @@
 //!   provider 调用同一 store 的 `modify` / `delete`。
 
 // --- 子模块 ---
+pub mod account_binding;
+pub mod account_redact;
+pub mod account_registry;
+pub mod account_runtime;
+pub mod account_store;
+pub mod accounts;
 pub mod context;
 pub mod credential_store;
 pub mod helpers;
@@ -91,3 +97,7 @@ mod tests {
         assert!(OAuthCredentials::default().refresh.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/account_binding_tests.rs"]
+mod account_binding_tests;

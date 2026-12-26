@@ -155,7 +155,11 @@ impl Board {
                     continue;
                 }
                 let text_only = r.flow.steps[i].project.is_empty();
-                if !r.ready(i) || (text_only && claimed.len() == slots) {
+                if !r.ready(i) {
+                    r.note_agreement_block(i);
+                    continue;
+                }
+                if text_only && claimed.len() == slots {
                     continue;
                 }
                 r.start(i)?;

@@ -90,4 +90,78 @@ impl<S: CronStore> CronScheduler<S> {
         }
         Ok(())
     }
+
+    pub(super) async fn recover_pending(
+        &self,
+        job: CronJob,
+        compiled: &CompiledSchedule,
+        now: i64,
+        report: &mut TickReport,
+    ) -> Result<(), CronError> {
+        let Some(slot) = job.pending_slot else {
+            return Ok(());
+        };
+        let store = &self.store;
+        let executions = store.run_async(|store| store.list_executions()).await?;
+        let existing = executions
+            .iter()
+            .filter(|execution| execution.job_id == job.id && execution.slot == slot)
+            .max_by_key(|execution| execution.claimed_at);
+
+        if let Some(existing) = existing {
+            let mut execution = existing.clone();
+            if execution.status.is_active() {
+                if execution.owner.is_alive() {
+                    report.skipped.push(job.id);
+                    return Ok(());
+                }
+                execution.status = ExecutionStatus::Unknown;
+                execution.finished_at = Some(now);
+                execution.error = Some("owner process died".to_string());
+                if let Some(delivery) = execution.delivery.as_mut() {
+                    delivery.unknown = true;
+                }
+                let id = execution.id.clone();
+                self.save_execution(execution).await?;
+                report.unknown.push(id);
+            }
+            // 已有 execution（无论刚才标 unknown 还是终态）都绝不重派。
+            let mut updated = job.clone();
+            updated.pending_slot = None;
+            updated.pending_owner = None;
+            updated.next_run_at = self.advance(compiled, slot, now);
+            if compiled.is_one_shot() {
+                updated.enabled = false;
+            }
+            if self.compare_and_swap_job(updated).await?.is_some() {
+                report.recovered.push(job.id);
+            }
+            return Ok(());
+        }
+
+        if Self::exceeded_grace(&job, slot, now) {
+            self.record_missed(&job, slot, now, MissedReason::AtScan, report)
+                .await?;
+            return Ok(());
+        }
+        if let Some(owner) = &job.pending_owner
+            && owner.is_alive()
+        {
+            report.skipped.push(job.id);
+            return Ok(());
+        }
+        // 崩在“持久化 pending”与“写 execution”之间：claim owner 后恰好 dispatch 一次。
+        // 认领前先重新核对宽限，避免被前面的慢任务拖过截止时间。
+        let Some(claim_now) = self.check_claim_grace(&job, slot, now, report).await? else {
+            return Ok(());
+        };
+        let mut updated = job.clone();
+        updated.pending_owner = Some(self.owner.clone());
+        let Some(updated) = self.compare_and_swap_job(updated).await? else {
+            report.skipped.push(job.id);
+            return Ok(());
+        };
+        self.dispatch_claimed(&updated, slot, claim_now, report, true)
+            .await
+    }
 }

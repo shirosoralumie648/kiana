@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kiana_config::logging::{LogLevel, log};
 use kiana_config::settings::SettingsManager;
 use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::source_info::BUILTIN_PATH_PREFIX;
@@ -112,11 +111,7 @@ impl ExtensionSources {
         match slot.as_mut() {
             Some(engine) if reload && exclusive => {
                 if let Err(error) = engine.reload() {
-                    log(
-                        LogLevel::Warn,
-                        "kiana::extension_host",
-                        &format!("operation=reload error={error}"),
-                    );
+                    kiana_core::tracing::warn!(target: "kiana::extension_host", "operation=reload error={error}");
                 }
             }
             None if self.may_load_js() => {
@@ -187,6 +182,7 @@ pub(super) struct HostedResources {
     sources: ExtensionSources,
     host: Host,
     inner: Arc<dyn ResourceLoader>,
+    logged_errors: std::cell::RefCell<std::collections::HashSet<(String, String)>>,
 }
 
 impl HostedResources {
@@ -203,14 +199,36 @@ impl HostedResources {
             sources,
             host,
             inner,
+            logged_errors: std::cell::RefCell::new(std::collections::HashSet::new()),
         });
         loader
+    }
+
+    fn log_load_errors(&self, errors: &[kiana_ext_api::types::LoadError]) {
+        if errors.is_empty() {
+            self.logged_errors.borrow_mut().clear();
+            return;
+        }
+        let mut seen = self.logged_errors.borrow_mut();
+        for error in errors {
+            let key = (error.path.clone(), error.error.clone());
+            if seen.insert(key) {
+                kiana_core::tracing::warn!(
+                    target: "kiana::extension_host",
+                    "extension_load_failed path={} error={}",
+                    error.path,
+                    error.error
+                );
+            }
+        }
     }
 }
 
 impl ResourceLoader for HostedResources {
     fn get_extensions(&self) -> LoadExtensionsResult {
-        self.inner.get_extensions()
+        let result = self.inner.get_extensions();
+        self.log_load_errors(&result.errors);
+        result
     }
 
     fn skill_inventory(&self) -> Vec<kiana_resources::package::ResolvedResource> {
@@ -316,6 +334,7 @@ mod tests {
                     inner,
                     sources,
                     host,
+                    logged_errors: std::cell::RefCell::new(std::collections::HashSet::new()),
                 };
                 loader.reload(None).await.unwrap();
                 assert!(loader.host.borrow().is_none());
@@ -335,6 +354,73 @@ mod tests {
                 assert_eq!(loader.get_extensions().extensions.len(), 1);
             })
             .await;
+    }
+
+    struct CapturingWriter(std::sync::Mutex<Vec<String>>);
+    impl kiana_core::tracing_init::LogWriter for CapturingWriter {
+        fn write(&self, level: kiana_core::tracing::Level, target: &str, message: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{level} {target} {message}"));
+        }
+    }
+
+    #[test]
+    fn load_errors_log_path_and_error_once_per_distinct_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(agent_dir.join("extensions")).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let agent_dir = agent_dir.to_str().unwrap();
+        let settings = SettingsManager::create(cwd, agent_dir);
+        let sources = ExtensionSources::new(cwd, agent_dir, settings.clone(), true, &[]);
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "resources stay on this LocalSet"
+        )]
+        let inner = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+            cwd: cwd.to_owned(),
+            agent_dir: agent_dir.to_owned(),
+            settings_manager: Some(settings),
+            ..Default::default()
+        }));
+        let loader = HostedResources {
+            inner,
+            sources,
+            host: host_handle(),
+            logged_errors: std::cell::RefCell::new(std::collections::HashSet::new()),
+        };
+        let writer = Arc::new(CapturingWriter(std::sync::Mutex::new(Vec::new())));
+        kiana_core::tracing_init::set_log_writer(
+            Some(writer.clone()),
+            kiana_core::tracing::level_filters::LevelFilter::INFO,
+        );
+        let error = kiana_ext_api::types::LoadError {
+            path: "/tmp/broken-extension.ts".to_owned(),
+            error: "load failed".to_owned(),
+        };
+        loader.log_load_errors(std::slice::from_ref(&error));
+        loader.log_load_errors(std::slice::from_ref(&error));
+        loader.log_load_errors(&[]);
+        loader.log_load_errors(std::slice::from_ref(&error));
+        kiana_core::tracing_init::set_log_writer(
+            None,
+            kiana_core::tracing::level_filters::LevelFilter::OFF,
+        );
+        let captured = writer.0.lock().unwrap();
+        let matching: Vec<&String> = captured
+            .iter()
+            .filter(|line| line.contains("extension_load_failed"))
+            .collect();
+        assert_eq!(matching.len(), 2, "{captured:?}");
+        for line in matching {
+            assert!(line.contains("WARN kiana::extension_host"), "{line}");
+            assert!(line.contains("path=/tmp/broken-extension.ts"), "{line}");
+            assert!(line.contains("error=load failed"), "{line}");
+        }
     }
 
     #[test]

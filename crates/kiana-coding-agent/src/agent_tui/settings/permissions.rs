@@ -26,7 +26,10 @@ impl Ui {
                 let sandbox = panel_commands::format_sandbox_status(&self.session.sandbox_status());
                 self.feed.note(false, format!("{policy}\n\n{sandbox}"));
             }
-            _ => return Err("用 /permissions 切换权限，/permissions report 查看报告。".into()),
+            _ => {
+                let text = self.session.permissions_command(args)?;
+                self.feed.note(false, text)
+            }
         }
         Ok(())
     }
@@ -86,6 +89,18 @@ impl Ui {
                         )
                     }),
             )
+            .chain(
+                self.session
+                    .project_network_domain_rows()
+                    .into_iter()
+                    .map(|(host, detail)| {
+                        Choice::new(
+                            format!("revoke-domain:{host}"),
+                            &format!("撤销 · 本项目允许网站 · {}", feed::literal(&host)),
+                            &format!("Enter 撤销本项目网站放行（{detail}）"),
+                        )
+                    }),
+            )
             .collect()
     }
 
@@ -116,6 +131,12 @@ impl Ui {
     }
 
     pub(super) async fn choose_permission(&mut self, id: &str) -> Result<(), String> {
+        if let Some(host) = id.strip_prefix("revoke-domain:") {
+            self.session.revoke_project_domain(host)?;
+            self.pick(Picker::Permissions);
+            self.notice = format!("已撤销本项目的网站放行：{host}");
+            return Ok(());
+        }
         if let Some(key) = id
             .strip_prefix("revoke:")
             .and_then(|value| value.parse().ok())

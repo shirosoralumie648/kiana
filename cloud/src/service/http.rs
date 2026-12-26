@@ -129,6 +129,35 @@ pub(super) fn finish_response(result: Api, public_catalog: bool) -> worker::Resu
                 .set("X-Kiana-Quota-Reset-At", &reset.to_string())?;
             reply
         }
+        Err(Fault(413, "payload_too_large")) => json(json!({"error":"payload_too_large",
+                "message":"请求内容超过大小上限，请压缩对话或减少附带内容后再试。"}))
+        .map_err(|_| worker::Error::RustError("response failure".into()))?
+        .with_status(413),
+        Err(Fault(
+            status,
+            code @ ("web_search_unavailable"
+            | "web_search_disabled"
+            | "web_search_user_disabled"
+            | "web_search_not_allowed"
+            | "web_search_tool_denied"),
+        )) => {
+            let message = match code {
+                "web_search_unavailable" => "这个模型不能联网搜索，或者还没有填写搜索价格。",
+                "web_search_disabled" => "管理员没有为这个模型开启联网搜索。",
+                "web_search_user_disabled" => "你已在账号设置里关闭了联网搜索。",
+                "web_search_not_allowed" => "这个接口密钥没有开启联网搜索。",
+                _ => {
+                    "请求里包含不支持的联网工具或参数，只允许联网搜索及其次数上限、网站名单和大致地区。"
+                }
+            };
+            let mut r = json(json!({"error":code,"message":message}))
+                .map_err(|_| worker::Error::RustError("response failure".into()))?
+                .with_status(status);
+            if status == 429 {
+                r.headers_mut().set("Retry-After", "2")?;
+            }
+            r
+        }
         Err(Fault(status, code)) => {
             let mut r = json(json!({"error":code}))
                 .map_err(|_| worker::Error::RustError("response failure".into()))?

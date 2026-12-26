@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -118,6 +119,43 @@ class Scope(unittest.TestCase):
                 self.green = []
                 self.assertEqual(self.full("gate-check.yml", "pull_request", "refs/pull/1/merge"), full)
 
+    def pull(self, workflow, *changes):
+        """What a pull request with these changes runs: (the program checks, the scarce machines too)."""
+        self.git("checkout", "-q", "-B", "dev", self.start)
+        self.git("checkout", "-q", "-B", "task")
+        for change in changes:
+            self.commit(change)
+        self.git("checkout", "-q", "dev")
+        self.git("merge", "-q", "--no-ff", "-m", "m", "task")
+        full, scarce, self.why = ci_scope.decide(workflow, "pull_request", "refs/pull/1/merge", root=self.root)
+        return full, scarce
+
+    def test_a_pull_request_uses_the_scarce_machines_only_for_what_they_check(self):
+        gate, ide = "gate-check.yml", "ide.yml"
+        for workflow, name, scarce in (
+                (gate, "src/main.rs", False), (ide, "src/main.rs", False),
+                (gate, "crates/kiana-sandbox/src/a.rs", True), (ide, "crates/kiana-sandbox/src/a.rs", False),
+                (gate, "crates/kiana-config/src/a.rs", True), (gate, "scripts/install.sh", True),
+                (gate, "ide/src/a.mjs", False), (ide, "ide/src/a.mjs", True),
+                (ide, "crates/kiana-desktop-core/src/a.rs", True), (ide, "cloud/web/kiana-512.png", True),
+                (gate, "Cargo.lock", True), (ide, "crates/x/Cargo.toml", True), (ide, "rust-toolchain.toml", True)):
+            with self.subTest(workflow=workflow, name=name):
+                self.assertEqual(self.pull(workflow, {"docs/a.md": "b", name: "changed"}), (True, scarce))
+                self.assertEqual("合进 dev 后再跑" in self.why, not scarce)
+        self.assertEqual(self.pull(gate, {"docs/a.md": "b"}), (False, False))
+
+    def test_mac_code_anywhere_runs_the_mac_tests_even_when_it_is_removed(self):
+        mac = '#[cfg(target_os = "macos")]\nfn f() {}\n'
+        self.assertEqual(self.pull("gate-check.yml", {"crates/x/src/new.rs": mac}), (True, True))
+        self.start = self.commit({"crates/x/src/old.rs": mac})
+        self.assertEqual(self.pull("gate-check.yml", {"crates/x/src/old.rs": "fn f() {}"}), (True, True))
+        self.assertEqual(self.pull("gate-check.yml", {"src/main.rs": "changed"}), (True, False))
+
+    def test_dev_runs_the_scarce_machines_for_every_program_change(self):
+        self.commit({"src/main.rs": "changed"})
+        for workflow in ("gate-check.yml", "ide.yml"):
+            self.assertEqual(ci_scope.decide(workflow, "push", "refs/heads/dev", root=self.root)[:2], (True, True))
+
     def test_an_error_runs_everything_and_says_so(self):
         output, summary = self.root / "output", self.root / "summary"
         with mock.patch.object(ci_scope, "decide", side_effect=OSError("offline")), \
@@ -125,7 +163,7 @@ class Scope(unittest.TestCase):
                                                  GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary))), \
                 mock.patch("sys.argv", ["ci_scope.py", "gate-check.yml"]), contextlib.redirect_stdout(io.StringIO()):
             ci_scope.main()
-        self.assertEqual(output.read_text(), "full=true\n")
+        self.assertEqual(output.read_text(), "full=true\nscarce=true\n")
         self.assertIn("offline", summary.read_text(encoding="utf-8"))
 
 
@@ -143,7 +181,7 @@ class Workflows(unittest.TestCase):
             self.assertIn(f"scripts/ci_scope.py {name}\n", jobs["changes"])
             for job, body in jobs.items():
                 with self.subTest(workflow=name, job=job):
-                    skips = "    needs: changes\n    if: needs.changes.outputs.full == 'true'\n" in body
+                    skips = "    needs: changes\n    if: needs.changes.outputs.full == 'true'" in body
                     self.assertEqual(skips, job not in always)
                     if skips:
                         used = set(re.findall(r"scripts/[\w./-]+", body))
@@ -152,8 +190,38 @@ class Workflows(unittest.TestCase):
         needs = re.search(r"needs: \[(.+)\]", jobs["gate-red"])[1].split(", ")
         self.assertEqual(set(needs), set(jobs) - {"gate-red"})
 
+    def test_only_the_mac_and_installer_jobs_can_wait_for_dev(self):
+        asks = "needs.changes.outputs.scarce"
+        gate, ide, cloud = map(self.jobs, ("gate-check.yml", "ide.yml", "cloud.yml"))
+        self.assertEqual([job for job, body in gate.items() if asks in body], ["verify-seatbelt-macos"])
+        # Not knowing must run the job, so only an exact "false" may skip it.
+        self.assertIn(f"    if: needs.changes.outputs.full == 'true' && {asks} != 'false'\n",
+                      gate["verify-seatbelt-macos"])
+        self.assertEqual([job for job, body in cloud.items() if asks in body], [])
+        few, every = re.search(rf"fromJSON\({asks} == 'false' && '(.+?)' \|\| '(.+?)'\)", ide["package"], re.S).groups()
+        self.assertEqual([row["target"] for row in json.loads(few)], ["linux-x86_64"])
+        self.assertEqual([row["target"] for row in json.loads(every)],
+                         ["linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"])
+        for jobs in (gate, ide):
+            self.assertIn("      scarce: ${{ steps.scope.outputs.scarce }}\n", jobs["changes"])
+
+    def test_a_pull_request_compiles_before_any_other_job_starts(self):
+        jobs = self.jobs("gate-check.yml")
+        steps = jobs["changes"].split("\n      - ")
+        compile_step = next(step for step in steps if "cargo check" in step)
+        only = "if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'"
+        self.assertIn(only, compile_step)
+        # The same commands as verify, so what passes here does not fail there for style.
+        for command in re.findall(r"cargo (?:fmt|clippy|check) .+", compile_step):
+            self.assertIn(command, jobs["verify"])
+        self.assertEqual(len(re.findall(r"cargo \w+", compile_step)), 3)
+        self.assertEqual(steps.index(compile_step), len(steps) - 1)
+
     def test_every_listed_file_exists_and_can_be_skipped(self):
         names = devloop.git("ls-files", root=devloop.ROOT).splitlines()
+        for pattern in {pattern for _, patterns in ci_scope.SCARCE.values() for pattern in patterns}:
+            with self.subTest(pattern=pattern):
+                self.assertTrue(any(devloop.matches(name, [pattern]) for name in names))
         for pattern in ci_scope.LIGHT:
             with self.subTest(pattern=pattern):
                 self.assertTrue(any(devloop.matches(name, [pattern]) for name in names))

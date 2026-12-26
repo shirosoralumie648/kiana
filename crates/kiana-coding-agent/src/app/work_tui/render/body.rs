@@ -64,7 +64,12 @@ impl Ui {
                     }
                     Page::Ticket(id) => self
                         .ticket(id)
-                        .map(|row| wrap(&progress::ticket_text(row, false), w))
+                        .map(|row| {
+                            wrap(
+                                &handoff::card(row, self.handoff_extra(id), self.handoff.details),
+                                w,
+                            )
+                        })
                         .unwrap_or_else(|| wrap("工单已变化，请返回列表。", w)),
                     Page::Site(review) => review_lines(t, review, w),
                     _ => unreachable!("document page"),

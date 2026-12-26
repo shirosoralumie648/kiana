@@ -3,6 +3,7 @@
 mod archive;
 pub(crate) mod desk;
 mod groups;
+mod hooks;
 mod preview;
 use kiana_config::settings::schema::ToolDisplay;
 mod compaction;
@@ -19,6 +20,7 @@ pub(super) struct Feed {
     archive: archive::Pages,
     speaker: Option<String>,
     pub(super) model_list: model_list::ModelList,
+    pub(super) model_text_only: bool,
     extensions: std::collections::BTreeMap<(&'static str, String), String>,
     pub(super) expanded: bool,
     display: ToolDisplay,
@@ -39,6 +41,11 @@ enum Entry {
     Group(groups::Group),
     Thinking(thinking::Block),
     Notice(bool, String),
+    HookNotice {
+        key: String,
+        body: String,
+        count: usize,
+    },
 }
 
 fn text(value: &Value) -> &str {
@@ -184,6 +191,9 @@ impl Feed {
                     if !body.trim().is_empty() {
                         feed.rows.push(Entry::Message(String::new(), body))
                     }
+                    if value["stopReason"] == "error" {
+                        feed.replay_provider_failure(&value["errorMessage"]);
+                    }
                     for call in value["content"]
                         .as_array()
                         .into_iter()
@@ -203,7 +213,7 @@ impl Feed {
                     &mut tools,
                     json!({
                         "type":"tool_execution_end", "toolCallId":value["toolCallId"],
-                        "isError":value["isError"], "result": {"content":body,"details":value["details"]}
+                        "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
                     }),
                 ),
                 _ => {}
@@ -327,21 +337,60 @@ impl Feed {
         })
     }
     fn provider_failure(&mut self, message: &Value) {
+        self.show_provider_failure(message, false);
+    }
+
+    fn replay_provider_failure(&mut self, message: &Value) {
+        self.show_provider_failure(message, true);
+    }
+
+    fn show_provider_failure(&mut self, message: &Value, replay: bool) {
+        use kiana_core::provider_diagnostic::{
+            classified_request_failure, endpoint_network_hint, explain_request_failure, hint,
+            is_vision_capability_error, kiana_quota_hint, status_code,
+        };
         let raw = message.as_str().unwrap_or("请求失败");
         if raw.contains("input exceeds the context window before dispatch") {
             self.note(
                 true,
                 "输入超出上下文窗口。请先 /compact、缩短本次消息或换更大窗口的模型。",
             );
-        } else if let Some(hint) = kiana_core::provider_diagnostic::hint(raw) {
-            self.note(true, hint);
-            let id = format!("provider-failure-{}", self.rows.len());
-            self.rows.push(Entry::Tool(
-                json!({"type":"providerFailure","id":id,"status":"failed","detail":literal(raw)}),
-            ));
-        } else {
-            self.note(true, literal(raw));
+            return;
         }
+        let detail = if replay {
+            explain_request_failure(raw)
+        } else {
+            literal(raw)
+        };
+        let classified = if let Some(quota) = kiana_quota_hint(raw) {
+            Some(quota)
+        } else if let Some(net) = endpoint_network_hint(raw) {
+            Some(net)
+        } else {
+            classified_request_failure(raw)
+        };
+        if let Some(explained) = classified {
+            let extra = if is_vision_capability_error(raw) || explained.contains("拒绝了图片输入")
+            {
+                " 输入 /model vision 换一个能看图的模型。"
+            } else if matches!(status_code(raw), Some(401 | 403)) {
+                " 输入 /login 重新填写。"
+            } else if status_code(raw) == Some(404) {
+                " 输入 /model 换一个模型。"
+            } else {
+                ""
+            };
+            self.note(true, format!("{explained}{extra}"));
+        } else if let Some(hint) = hint(raw) {
+            self.note(true, hint);
+        } else {
+            self.note(true, detail.clone());
+            return;
+        }
+        let id = format!("provider-failure-{}", self.rows.len());
+        self.rows.push(Entry::Tool(
+            json!({"type":"providerFailure","id":id,"status":"failed","detail":detail}),
+        ));
     }
 
     pub(super) fn update(&mut self, method: &str, params: &Value) {
@@ -467,5 +516,43 @@ mod tests {
         assert!(feed.extension_lines().next().unwrap().ends_with("测试"));
         assert!(feed.extension_update(&widget(None)));
         assert_eq!(feed.extension_lines().count(), 0);
+    }
+
+    #[test]
+    fn repeated_hook_failures_merge_into_one_line_while_normal_hooks_add_nothing() {
+        let mut feed = Feed::default();
+        for i in 0..20 {
+            let _ = feed.hook_notification(&json!({
+                "type": "hook_notification",
+                "hookEvent": "PreToolUse",
+                "level": "warning",
+                "message": format!("project command hook `sh missing.sh` exited with status 127: attempt {i}")
+            }));
+        }
+        let screen = feed
+            .viewport(Theme::Plain, 120, 40, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("PreToolUse"), "{screen}");
+        assert!(screen.contains("status 127"), "{screen}");
+        assert!(screen.contains("20 次"), "{screen}");
+        let lines: Vec<_> = screen
+            .lines()
+            .filter(|l| l.contains("钩子 PreToolUse"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+
+        // info 通知或正常钩子事件不在 Feed 里多出任何提示行。
+        assert!(
+            feed.hook_notification(
+                &json!({"type":"hook_notification","level":"info","message":"ok"})
+            )
+            .is_none()
+        );
+        assert!(
+            feed.hook_notification(&json!({"type":"hook_started","hookEvent":"PreToolUse"}))
+                .is_none()
+        );
+        assert_eq!(feed.rows.len(), 1);
     }
 }

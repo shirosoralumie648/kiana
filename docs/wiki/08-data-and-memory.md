@@ -80,7 +80,7 @@
 
 ## 上下文压缩与工具输出存档
 
-会话层在每轮结束时检查模型窗口和当前压缩边界。达到配置的触发线时，`kiana-session::agent_session::compaction` 使用 `kiana-session-core::compaction` 生成摘要并保留最近消息。发送前的窗口预检发现输入将超限时，会先按同一作用域运行压缩，再用新的投影重建请求。若关闭自动压缩或重建后仍然超限，预检返回窗口错误。工具调用链中的未完成调用不会被轮末压缩切开。
+会话层在每轮结束时检查模型窗口和当前压缩边界。达到配置的触发线时，`kiana-session::agent_session::compaction` 使用 `kiana-session-core::compaction` 生成摘要并保留最近消息。发送前的窗口预检发现输入将超限时，会先按同一作用域运行压缩，再用新的投影重建请求。若关闭自动压缩或重建后仍然超限，预检返回窗口错误。发送前还会用同一套估算和 4096 token 输出安全余量计算剩余回答空间：低于最低值（窗口的八分之一，最高 4096 token；模型自身 `max_tokens` 更小时以模型为准）时同样先按作用域压缩。压缩后仍不足或自动压缩关闭时不发送只能输出极少 token 的请求，而是返回包含窗口、输入、系统提示词、工具说明、历史消息、安全余量、剩余空间、最低值和差额的说明，并建议减少启用的工具（精简模式）、换更大窗口的模型或新开会话；系统提示词与工具说明合计超过窗口一半时优先提示精简工具。实现入口为 [`answer_room.rs`](../../crates/kiana-session-core/src/compaction/answer_room.rs) 和 [`request.rs`](../../crates/kiana-session/src/agent_session/request.rs)。工具调用链中的未完成调用不会被轮末压缩切开。
 
 压缩参数由 `compaction.enabled`、`compaction.trigger`、`reserveTokens`、`keepRecentTokens` 和精确的 provider/model 覆盖共同决定。已知窗口时，默认在 80% 触发，最高为 90%，隐式近期保留量为窗口的四分之一且最多 20,000 token。近期消息选择和 Work checkpoint 都按当前可见作用域计算。本地估算分别计量字符宽度与图片，并在有可用的上游 usage 时校准。压缩会在会话里留下边界和摘要记录，UI 通过 `/compact`、`/autocompact` 和 `/context` 显示状态，细节见[会话、分支与恢复](user/sessions.md#上下文压缩)。
 
@@ -118,13 +118,15 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 ### 本轮预览与范围
 
-在启用记忆的受信项目中，空闲 Agent 可用 `/memory preview start <消息>` 查看候选。用 `/memory preview add <编号>`、`remove <编号>`、`summary on/off` 或 `clear` 调整选择，再用 `/memory preview send` 确认这一条纯文本消息。预览只在本机计算，不调用模型。发送前会重新核对消息、会话分支、选中的摘要和条目版本，变化时要求重新预览。选择只影响本轮新附加的参考资料，已有的会话内容仍保留。
+在启用记忆的受信项目中，空闲 Agent 可用 `/memory preview start <消息>` 查看候选。用 `/memory preview add <编号>`、`remove <编号>`、`summary on/off` 或 `clear` 调整选择，再用 `/memory preview send` 确认这一条纯文本消息。预览只在本机计算，不调用模型。发送前会重新核对消息、会话分支、选中的摘要和条目版本，变化时要求重新预览。选择只影响本轮新附加的参考资料，已有的会话内容仍保留。预览会分别说明本轮手动关闭摘要、尚未生成总览、引用过期或范围偏好导致的暂停附加；没有发送回执前不显示已发送。
 
-`/memory scope` 可给已确认的偏好设置 `scene`、`topic`、`audience` 和 `goal` 条件。候选按本轮明确标记的交付物匹配，条件不齐或不符时跳过该项。多项交付中，匹配的偏好只用于相应部分。含有范围偏好的存储区会暂停附加普通摘要，避免摘要把偏好带入其他任务。命令和示例见[本轮记忆预览](user/memory.md#本轮记忆预览)与[明确的偏好范围](user/memory.md#明确的偏好范围)。
+`/memory scope` 可给已确认的偏好设置 `scene`、`topic`、`audience` 和 `goal` 条件。候选按本轮明确标记的交付物匹配，条件不齐或不符时跳过该项。多项交付中，匹配的偏好只用于相应部分。含有范围偏好的存储区会暂停附加普通摘要，避免摘要把偏好带入其他任务。`/memory overview` 与 `kiana memory overview --json` 分开报告「总览是否收录」和「当前能否附加」：核对条目仍只列编号与覆盖状态，新增的 `summary_attached` 和 `summary_attachment` 说明能否附加及原因。清除最后一项范围限制并重建总览后恢复附加。命令和示例见[本轮记忆预览](user/memory.md#本轮记忆预览)与[明确的偏好范围](user/memory.md#明确的偏好范围)。
 
 ### 停用与来源失效
 
 `/memory withhold` 暂停选定条目进入后续召回，原正文和来源仍可查看。修改来源正文时，写入批次沿 `derived_from` 标记直接和间接的派生条目待复核，并让旧摘要失效。此时普通召回可显示复核提示，无可用的派生正文可附加。记忆预览会排除待复核条目。核对当前内容和出处后，使用 `/memory revalidate` 恢复对应条目的有效性。预览和召回会重查文件状态及来源，已发送内容和历史记录按各自保留规则处理。
+
+整理重复条目时，只有类型和正文相同、且 `preference_scope` 与 `derived_from` 也一致的条目才会合并。受众范围不同（包括无范围与限定受众）的偏好、来自不同合同或不同来源组合的结论各自保留，不会被归档成另一条。
 
 相关实现见 [`memory_wiring/preview.rs`](../../crates/kiana-session/src/memory_wiring/preview.rs)、[`recall.rs`](../../crates/kiana-memory/src/recall.rs)、[`invalidation.rs`](../../crates/kiana-memory/src/store/write_batch/invalidation.rs)。
 

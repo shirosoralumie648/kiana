@@ -2,13 +2,15 @@
 //! suggestions for a future session. Match literal argv, tool origin and cwd.
 use super::PermissionEngine;
 use super::rule_matching::precise_allow_rule_blocked;
-use crate::{ActionKind, PermissionRequest, ShellKind, ShellRuleSuggestion};
+use crate::{
+    ActionKind, PermissionRequest, ShellKind, ShellRuleSuggestion, resolve_permission_path,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
-#[derive(Debug, PartialEq, Eq)]
-enum Grant {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Grant {
     Exact {
         key: String,
         label: String,
@@ -19,6 +21,14 @@ enum Grant {
         words: Vec<String>,
     },
     Network(PathBuf),
+    ReadDirectory {
+        root: PathBuf,
+    },
+    Domains {
+        patterns: Vec<String>,
+        label: String,
+        created_ms: u64,
+    },
 }
 
 #[derive(Default, Debug)]
@@ -40,6 +50,12 @@ impl SessionRules {
 }
 
 impl PermissionRequest {
+    /// 标记请求来自远端工作区执行后端。
+    pub fn with_remote(mut self) -> Self {
+        self.remote = true;
+        self
+    }
+
     /// Restricted control flow can only be replayed as an exact session grant.
     pub fn session_control_flow(&self) -> bool {
         self.builtin
@@ -104,6 +120,29 @@ impl PermissionRequest {
         (tokens.len() >= 2 && words.starts_with(tokens)).then(|| tokens.join(" "))
     }
 
+    /// Directory offered for a session-scoped read grant on an outside-workspace read.
+    ///
+    /// `read` authorizes its parent directory; `grep`/`find`/`ls` authorize the
+    /// target directory itself when it is a directory, otherwise its parent.
+    pub fn session_read_directory(&self) -> Option<PathBuf> {
+        if !self.builtin
+            || self.remote
+            || self.action != ActionKind::Read
+            || self.analysis_incomplete
+            || !matches!(self.tool_name.as_str(), "read" | "grep" | "find" | "ls")
+        {
+            return None;
+        }
+        let raw = self.args.get("path").and_then(|v| v.as_str())?;
+        let target = resolve_permission_path(&self.cwd, raw);
+        let root = if self.tool_name != "read" && target.is_dir() {
+            target
+        } else {
+            target.parent()?.to_path_buf()
+        };
+        read_paths_within(self, &root).then_some(root)
+    }
+
     /// Check both the suggested minimum scope and the actual invocation.
     pub fn accepts_session_prefix(&self, prefix: &str) -> bool {
         let Some(minimum) = self.suggested_session_prefix() else {
@@ -161,6 +200,18 @@ impl PermissionEngine {
         });
     }
 
+    /// Record that the user allowed session-wide reads inside one directory.
+    pub fn record_session_read_directory(&self, request: &PermissionRequest) -> bool {
+        if !self.approval_can_persist(request) {
+            return false;
+        }
+        let Some(root) = request.session_read_directory() else {
+            return false;
+        };
+        self.grants().add(Grant::ReadDirectory { root });
+        true
+    }
+
     /// Only a client that explicitly supplied this validated prefix may
     /// create it. The normal deny and protected-path checks still run first.
     pub fn record_session_prefix(&self, request: &PermissionRequest, prefix: &str) -> bool {
@@ -191,7 +242,11 @@ impl PermissionEngine {
                     match rule {
                         Grant::Prefix { words, .. } => format!("命令前缀 · {}", words.join(" ")),
                         Grant::Network(cwd) => format!("工作区联网 · {}", cwd.display()),
+                        Grant::Domains { label, .. } => format!("本会话允许网站 · {label}"),
                         Grant::Exact { label, .. } => label.clone(),
+                        Grant::ReadDirectory { root } => {
+                            format!("会话可读目录 · {}", root.display())
+                        }
                     },
                 )
             })
@@ -216,12 +271,38 @@ impl PermissionEngine {
             .any(|g| matches!(g,Grant::Network(path) if path==cwd))
     }
 
+    pub(super) fn grants_snapshot(&self) -> Vec<(u64, Grant)> {
+        self.grants()
+            .rules
+            .iter()
+            .map(|(id, grant)| (*id, grant.clone()))
+            .collect()
+    }
+
+    /// Store per-domain network approval for this session only.
+    pub fn record_session_network_domains(
+        &self,
+        patterns: Vec<String>,
+        label: String,
+        created_ms: u64,
+    ) {
+        if patterns.is_empty() {
+            return;
+        }
+        self.grants().add(Grant::Domains {
+            patterns,
+            label,
+            created_ms,
+        });
+    }
+
     /// Evaluate an exact request or a previously confirmed argv prefix.
     pub fn is_session_allowed(&self, request: &PermissionRequest) -> bool {
         let key = request.approval_key();
         self.grants().rules.values().any(|g| match g {
             Grant::Exact { key: stored, .. } => stored == &key,
-            Grant::Network(_) => false,
+            Grant::Network(_) | Grant::Domains { .. } => false,
+            Grant::ReadDirectory { root } => read_paths_within(request, root),
             Grant::Prefix { tool, cwd, words } => {
                 request.tool_name == *tool
                     && request.cwd == *cwd
@@ -231,6 +312,27 @@ impl PermissionEngine {
             }
         })
     }
+}
+
+fn read_paths_within(request: &PermissionRequest, root: &Path) -> bool {
+    if !request.builtin
+        || request.remote
+        || request.action != ActionKind::Read
+        || request.analysis_incomplete
+        || !matches!(request.tool_name.as_str(), "read" | "grep" | "find" | "ls")
+        || request.paths.is_empty()
+    {
+        return false;
+    }
+    let roots = [root.to_path_buf()];
+    request
+        .paths
+        .iter()
+        .all(|p| crate::request::path_is_inside(p, &roots))
+        && request
+            .read_paths
+            .iter()
+            .all(|p| crate::request::path_is_inside(p, &roots))
 }
 
 #[cfg(test)]
@@ -285,5 +387,20 @@ mod tests {
         assert!(!r.is_dangerous());
         assert_eq!(r.suggested_session_prefix(), None);
         assert!(cmd("for i in 1; do rm x; done").is_dangerous());
+    }
+
+    #[test]
+    fn domain_grants_are_session_scoped_and_revocable() {
+        let policy = PermissionPolicy::new(PermissionMode::Workspace, "/repo");
+        let engine = PermissionEngine::new(policy.clone());
+        engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 42);
+        let rows = engine.session_network_domain_grants();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, vec!["registry.npmjs.org"]);
+        assert!(engine.session_rules()[0].1.contains("registry.npmjs.org"));
+        assert!(engine.network_domains_allow_request(&cmd("npm install left-pad"), &policy));
+        assert!(!engine.network_domains_allow_request(&cmd("curl https://other.example"), &policy));
+        assert!(engine.revoke_session_rule(rows[0].0));
+        assert!(!engine.network_domains_allow_request(&cmd("npm install left-pad"), &policy));
     }
 }

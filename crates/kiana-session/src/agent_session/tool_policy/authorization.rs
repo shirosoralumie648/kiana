@@ -11,7 +11,7 @@ impl Core {
     /// 拒绝原因产生后运行 `PermissionDenied` hook：`retry: true` 只追加“可以重试”的
     /// 提示，feedback 追加为模型可见文本；**绝不**把 deny 改成 allow，也不会自动重放
     /// 工具调用。
-    pub(super) async fn refusal_for(
+    pub(in crate::agent_session) async fn refusal_for(
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,
@@ -21,8 +21,9 @@ impl Core {
     ) -> Option<String> {
         let decision = self.tool_permission_decision(engine, request);
         let requires_approval = decision.is_ask();
+        let space_once = self.is_high_risk_space_approval(request);
         if requires_approval {
-            if hook_allowed {
+            if hook_allowed && !space_once {
                 return None;
             }
             if let Some((tool_use_id, args)) = tool_call {
@@ -39,7 +40,7 @@ impl Core {
                             .await;
                         return Some(self.permission_denied_message(request, reason).await);
                     }
-                    if outcome.decision == kiana_policy::hooks::HookDecision::Allow {
+                    if outcome.decision == kiana_policy::hooks::HookDecision::Allow && !space_once {
                         return self
                             .apply_approved_input(
                                 engine,
@@ -55,7 +56,7 @@ impl Core {
             // 会话内建 `memory` 工具对每条写入意图有独立的门状态机（autoApproveSources、
             // requireApproval、Session 级 AllowAlways、无 UI 拒绝文案），因此通用入口保留
             // 安全地板、显式 `Deny` 与 hook，把 `Ask` 交给 `MemoryToolExecute` 精细审批。
-            if self.memory.is_some() && request.tool_name == "memory" {
+            if self.active_memory().is_some() && request.tool_name == "memory" {
                 return None;
             }
         }

@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use kiana_ai::api::mistral_conversations::stream;
+use kiana_ai::api::mistral_conversations::{stream, to_function_tools};
 use kiana_ai::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 use kiana_ai::types::{
     Context, Message, Model, ModelInputModality, StreamOptions, Tool, UserContent, UserMessage,
@@ -101,5 +101,34 @@ async fn serializes_tool_schemas_with_strict_mode() {
             .as_deref()
             .unwrap_or_default()
             .contains("Input validation failed")
+    );
+}
+
+/// #375：Mistral 本地转换保留 `properties` 键顺序，两种声明转换后仍可区分。
+///
+/// 只证明请求体构造没有归一化顺序；服务端实际如何处理顺序不在离线测试范围内。
+#[test]
+fn preserves_read_property_order_after_mistral_tool_conversion() {
+    use crate::common::read_parameters;
+
+    let base = read_parameters::read_parameters();
+    let reversed = read_parameters::reversed_properties(&base);
+    let (original_order, reversed_order) = read_parameters::expected_property_orders();
+    let base_tools = to_function_tools(&[read_parameters::read_tool(base)]).expect("mistral tools");
+    let reversed_tools =
+        to_function_tools(&[read_parameters::read_tool(reversed)]).expect("mistral tools");
+    assert_eq!(base_tools[0]["function"]["strict"], json!(true));
+    assert_eq!(reversed_tools[0]["function"]["strict"], json!(true));
+    let base_schema = &base_tools[0]["function"]["parameters"];
+    let reversed_schema = &reversed_tools[0]["function"]["parameters"];
+    assert_eq!(read_parameters::property_keys(base_schema), original_order);
+    assert_eq!(
+        read_parameters::property_keys(reversed_schema),
+        reversed_order
+    );
+    assert_ne!(
+        serde_json::to_string(base_schema).unwrap(),
+        serde_json::to_string(reversed_schema).unwrap(),
+        "转换后顺序差异消失"
     );
 }

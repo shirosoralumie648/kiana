@@ -3,14 +3,17 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
+use std::time::Duration;
 
 use futures::future::LocalBoxFuture;
+use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointStore;
 use kiana_policy::PermissionMode;
 use kiana_session::fleet::registry::RoleRegistry;
 use kiana_session::fleet::{
     AgentId, AgentPatch, AgentStatus, AuditKind, CancelPolicy, ExecCell, Fleet, FleetAuthority,
     FleetContext, FleetError, FleetExecutor, FleetMessage, FleetProgress, FleetRead, FleetReceipt,
-    HandoffSnapshot, MessageAnchor, PatchOutcome, SpawnRequest, TaskSpec,
+    HandoffSnapshot, MessageAnchor, MessageDeliveryState, MessageKind, PatchOutcome, SpawnRequest,
+    TaskSpec,
 };
 use kiana_session::role_charter::{
     RoleCharter, RoleCharterAuthority, RoleCharterDeliverable, RoleCharterOverrides,
@@ -320,6 +323,277 @@ async fn maw_06_conflicting_batch_and_bounded_mailbox() {
             for id in agents {
                 fleet.cancel(id, CancelPolicy::Cleanup).await.unwrap();
             }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_message_delivery_reports_waiting_full_and_terminal() {
+    LocalSet::new()
+        .run_until(async {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("repo");
+            create_repo(&workspace);
+            let (fleet, mut observations) = new_fleet(temp.path(), &workspace);
+            let lead = fleet
+                .spawn(writer("lead", "coordinate", "src/**", None))
+                .await
+                .unwrap();
+            assert_configuration(&mut observations, lead, "lead/model", "high").await;
+            fleet.pause(lead).await.unwrap();
+
+            let first = fleet.send_tracked(None, lead, "first", Vec::new()).unwrap();
+            let second = fleet
+                .steer_tracked(None, lead, "second", Vec::new())
+                .unwrap();
+            let third = fleet.send_tracked(None, lead, "third", Vec::new()).unwrap();
+            assert_eq!(first.state, MessageDeliveryState::Queued);
+            assert_eq!(first.kind, MessageKind::Send);
+            assert_eq!(first.to, lead);
+            assert_eq!(first.from, None);
+            assert!(first.queued_at_ms.is_some());
+            assert!(first.agent_queued_at_ms.is_none());
+            assert!(first.sent_at_ms.is_none());
+            assert!(first.request_turn.is_none());
+            assert!(first.reply.is_none());
+            assert_eq!(second.state, MessageDeliveryState::Queued);
+            assert_eq!(second.kind, MessageKind::Steer);
+            assert!(first.sequence < second.sequence);
+            assert!(second.sequence < third.sequence);
+            assert_eq!(
+                fleet.message_delivery(first.message_id).unwrap().message_id,
+                first.message_id
+            );
+            assert_eq!(fleet.message_deliveries(Some(lead)).len(), 3);
+            let waiting = fleet.message_waiting(lead).unwrap();
+            assert_eq!(
+                (waiting.waiting, waiting.queued, waiting.agent_queued),
+                (3, 3, 0)
+            );
+            assert_eq!(waiting.oldest_queued_at_ms, first.queued_at_ms);
+            assert!(waiting.oldest_waiting_ms.is_some());
+
+            for index in 0..29 {
+                fleet
+                    .send(None, lead, format!("queue {index}"), Vec::new())
+                    .unwrap();
+            }
+            let full = fleet
+                .send_tracked(None, lead, "overflow tracked", Vec::new())
+                .unwrap();
+            assert_eq!(full.state, MessageDeliveryState::MailboxFull);
+            assert_eq!(full.kind, MessageKind::Send);
+            assert!(full.queued_at_ms.is_none());
+            assert!(full.agent_queued_at_ms.is_none());
+            assert!(full.sent_at_ms.is_none());
+            assert_eq!(
+                fleet.message_delivery(full.message_id).unwrap().state,
+                MessageDeliveryState::MailboxFull
+            );
+            let full_steer = fleet
+                .steer_tracked(None, lead, "overflow steer", Vec::new())
+                .unwrap();
+            assert_eq!(full_steer.state, MessageDeliveryState::MailboxFull);
+            assert_eq!(full_steer.kind, MessageKind::Steer);
+            assert!(matches!(
+                fleet.send(None, lead, "overflow legacy", Vec::new()),
+                Err(FleetError::MailboxFull)
+            ));
+            assert!(matches!(
+                fleet.steer(None, lead, "overflow legacy steer", Vec::new()),
+                Err(FleetError::MailboxFull)
+            ));
+            assert_eq!(fleet.message_waiting(lead).unwrap().waiting, 32);
+            assert_eq!(fleet.message_deliveries(Some(lead)).len(), 36);
+            assert_eq!(fleet.message_deliveries(None).len(), 36);
+            assert!(matches!(
+                fleet.message_delivery(uuid::Uuid::new_v4()),
+                Err(FleetError::Invalid(_))
+            ));
+            assert!(matches!(
+                fleet.message_waiting(AgentId::new_v4()),
+                Err(FleetError::Invalid(_))
+            ));
+
+            fleet.cancel(lead, CancelPolicy::Cleanup).await.unwrap();
+            for id in [first.message_id, second.message_id, third.message_id] {
+                let status = fleet.message_delivery(id).unwrap();
+                assert_eq!(status.state, MessageDeliveryState::AgentEnded);
+                assert!(status.sent_at_ms.is_none());
+                assert!(status.reply.is_none());
+            }
+            assert_eq!(
+                fleet.message_delivery(full.message_id).unwrap().state,
+                MessageDeliveryState::MailboxFull
+            );
+            let waiting = fleet.message_waiting(lead).unwrap();
+            assert_eq!(
+                (waiting.waiting, waiting.queued, waiting.agent_queued),
+                (0, 0, 0)
+            );
+            assert!(waiting.oldest_queued_at_ms.is_none());
+            assert!(waiting.oldest_waiting_ms.is_none());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_durable_restore_deduplicates_mail_and_keeps_order() {
+    LocalSet::new()
+        .run_until(async {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("repo");
+            let durable = temp.path().join("durable");
+            create_repo(&workspace);
+            let (fleet, mut observations) = new_fleet(temp.path(), &workspace);
+            fleet.attach_durable(&durable, "maw-delivery").unwrap();
+            let id = fleet
+                .spawn(writer("lead", "coordinate", "src/**", None))
+                .await
+                .unwrap();
+            assert_configuration(&mut observations, id, "lead/model", "high").await;
+            fleet.pause(id).await.unwrap();
+            let ids: Vec<uuid::Uuid> = ["first", "second", "third"]
+                .into_iter()
+                .map(|text| {
+                    fleet
+                        .send_tracked(None, id, text, Vec::new())
+                        .unwrap()
+                        .message_id
+                })
+                .collect();
+
+            let store = WorkflowCheckpointStore::new(durable.join("fleet"));
+            let record = store.load("maw-delivery", "fleet-state").unwrap().unwrap();
+            let mut artifact = record.artifact.clone();
+            let duplicate = artifact["agents"][0]["mailbox"].as_array().unwrap()[1].clone();
+            artifact["agents"][0]["mailbox"]
+                .as_array_mut()
+                .unwrap()
+                .push(duplicate);
+            store
+                .save(
+                    "maw-delivery",
+                    "fleet-state",
+                    record.graph_revision,
+                    &artifact,
+                )
+                .unwrap();
+            drop(fleet);
+
+            let (reopened, mut restored) = new_fleet(temp.path(), &workspace);
+            reopened.attach_durable(&durable, "maw-delivery").unwrap();
+            assert_eq!(reopened.inspect(id).unwrap().status, AgentStatus::Paused);
+            let deliveries = reopened.message_deliveries(Some(id));
+            assert_eq!(deliveries.len(), 3);
+            let restored_ids: Vec<_> = deliveries.iter().map(|status| status.message_id).collect();
+            assert_eq!(restored_ids, ids);
+            assert!(
+                deliveries
+                    .iter()
+                    .all(|status| status.state == MessageDeliveryState::Queued)
+            );
+            let waiting = reopened.message_waiting(id).unwrap();
+            assert_eq!(
+                (waiting.waiting, waiting.queued, waiting.agent_queued),
+                (3, 3, 0)
+            );
+            assert!(waiting.oldest_queued_at_ms.is_some());
+
+            reopened.resume(id).unwrap();
+            assert_configuration(&mut restored, id, "lead/model", "high").await;
+            for expected in &ids {
+                let Observation::Message(message) = next(&mut restored).await else {
+                    panic!("restored message was not delivered")
+                };
+                assert_eq!(message.id, *expected);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), restored.recv())
+                    .await
+                    .is_err()
+            );
+            reopened.cancel(id, CancelPolicy::Cleanup).await.unwrap();
+            assert!(
+                reopened
+                    .message_deliveries(Some(id))
+                    .iter()
+                    .all(|status| status.state == MessageDeliveryState::AgentEnded)
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_v1_checkpoint_rebuilds_delivery_status_from_mailbox() {
+    LocalSet::new()
+        .run_until(async {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("repo");
+            let durable = temp.path().join("durable");
+            create_repo(&workspace);
+            let (fleet, mut observations) = new_fleet(temp.path(), &workspace);
+            fleet.attach_durable(&durable, "maw-v1").unwrap();
+            let id = fleet
+                .spawn(writer("lead", "coordinate", "src/**", None))
+                .await
+                .unwrap();
+            assert_configuration(&mut observations, id, "lead/model", "high").await;
+            fleet.pause(id).await.unwrap();
+            let ids: Vec<uuid::Uuid> = ["alpha", "beta"]
+                .into_iter()
+                .map(|text| {
+                    fleet
+                        .send_tracked(None, id, text, Vec::new())
+                        .unwrap()
+                        .message_id
+                })
+                .collect();
+
+            let store = WorkflowCheckpointStore::new(durable.join("fleet"));
+            let record = store.load("maw-v1", "fleet-state").unwrap().unwrap();
+            let mut artifact = record.artifact.clone();
+            let object = artifact.as_object_mut().unwrap();
+            object.insert("version".into(), serde_json::json!(1));
+            object.remove("deliveries");
+            store
+                .save("maw-v1", "fleet-state", record.graph_revision, &artifact)
+                .unwrap();
+            drop(fleet);
+
+            let (reopened, mut restored) = new_fleet(temp.path(), &workspace);
+            reopened.attach_durable(&durable, "maw-v1").unwrap();
+            let deliveries = reopened.message_deliveries(Some(id));
+            assert_eq!(deliveries.len(), 2);
+            let restored_ids: Vec<_> = deliveries.iter().map(|status| status.message_id).collect();
+            assert_eq!(restored_ids, ids);
+            assert!(
+                deliveries
+                    .iter()
+                    .all(|status| status.state == MessageDeliveryState::Queued
+                        && status.queued_at_ms.is_some())
+            );
+            let waiting = reopened.message_waiting(id).unwrap();
+            assert_eq!(
+                (waiting.waiting, waiting.queued, waiting.agent_queued),
+                (2, 2, 0)
+            );
+            assert!(waiting.oldest_queued_at_ms.is_some());
+
+            reopened.resume(id).unwrap();
+            assert_configuration(&mut restored, id, "lead/model", "high").await;
+            for expected in &ids {
+                let Observation::Message(message) = next(&mut restored).await else {
+                    panic!("v1 mailbox message was not delivered")
+                };
+                assert_eq!(message.id, *expected);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), restored.recv())
+                    .await
+                    .is_err()
+            );
+            reopened.cancel(id, CancelPolicy::Cleanup).await.unwrap();
         })
         .await;
 }

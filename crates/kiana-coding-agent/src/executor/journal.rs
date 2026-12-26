@@ -18,6 +18,15 @@ pub(super) struct Journal {
     pub updated_at: u64,
     pub projects: Vec<String>,
     pub last_error: Option<String>,
+    /// 执行者当前使用的模型 `provider/model`，跟随设备默认设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `false` 表示未就绪、暂不接单；旧状态文件缺省视为已就绪。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    /// 未就绪的固定原因类别，对应 `kiana_pm_core::reasons`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub tasks: Vec<Entry>,
 }
 
@@ -158,6 +167,7 @@ impl Files {
         let active = self.lock()?.is_none();
         let online = active && state.online && now_ms().saturating_sub(state.updated_at) < 30_000;
         let paused = self.paused()?;
+        let ready = state.ready.unwrap_or(true);
         let tasks: Vec<_> = state
             .tasks
             .iter()
@@ -173,6 +183,7 @@ impl Files {
             return Ok(kiana_json::js_object::stringify(&json!({
                 "online":online,"running":active,"paused":paused,"projects":state.projects,
                 "updatedAt":state.updated_at,"lastError":state.last_error,"tasks":tasks,
+                "model":state.model,"ready":ready,"reason":state.reason,
             })));
         }
         let mut lines = vec![
@@ -185,7 +196,9 @@ impl Files {
                 } else {
                     "离线"
                 },
-                if paused {
+                if !ready {
+                    "未就绪"
+                } else if paused {
                     "暂停接单"
                 } else if online {
                     "接单中"
@@ -193,9 +206,33 @@ impl Files {
                     "未接单"
                 }
             ),
+            match &state.model {
+                Some(model) => format!("执行者使用 {model} 模型"),
+                None => "执行者使用 未设置 的模型".into(),
+            },
             format!("登记项目  {}", state.projects.join("、")),
-            format!("最近错误  {}", state.last_error.as_deref().unwrap_or("无")),
         ];
+        if !ready {
+            let label = state
+                .reason
+                .as_deref()
+                .and_then(kiana_pm_core::reasons::label)
+                .unwrap_or("原因未知");
+            lines.push(format!("就绪状态  未就绪：{label}"));
+        }
+        lines.push(format!(
+            "最近错误  {}",
+            state
+                .last_error
+                .as_deref()
+                .map(
+                    |error| match kiana_pm_core::reasons::not_ready_reason(error) {
+                        Some(reason) => kiana_pm_core::reasons::not_ready_message(reason),
+                        None => error.to_owned(),
+                    }
+                )
+                .unwrap_or_else(|| "无".into())
+        ));
         for entry in state.tasks.iter().rev().take(20) {
             lines.push(format!(
                 "{}  {}  {}  {}{}",

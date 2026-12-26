@@ -186,6 +186,10 @@ fn equivalent_state(left: &MemoryEntry, right: &MemoryEntry) -> bool {
         && left.state_anchors == right.state_anchors
         && left.repo_fingerprint == right.repo_fingerprint
         && left.references == right.references
+        // 受众范围或来源不同的约定不能互相取代：合并会写入 superseded_by，
+        // 随后范围过滤或来源更正会漏掉原本仍有效的条目。
+        && left.preference_scope == right.preference_scope
+        && left.derived_from == right.derived_from
 }
 
 fn body_digest(entry: &MemoryEntry) -> String {

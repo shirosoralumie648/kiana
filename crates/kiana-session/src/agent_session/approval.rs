@@ -537,6 +537,12 @@ impl Core {
         scope: ApprovalScope,
         prefix: Option<&str>,
     ) -> Result<(), String> {
+        if self.is_space_unverified_command(request) {
+            return Err(
+                "Commands whose file effects cannot be verified require one-time approval and cannot be remembered."
+                    .to_string(),
+            );
+        }
         // MCP annotations 是不可信提示：destructive/open-world 工具只允许“本次批准”，
         // 不能写成 session/local/user 规则。非 MCP 工具没有 annotations，恒为允许。
         let annotations = self.tool_annotations(&request.tool_name);

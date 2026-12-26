@@ -645,3 +645,139 @@ fn pm_recovers_only_its_own_compacted_observations() {
         harness.cleanup();
     });
 }
+
+/// Text-only models receive placeholders instead of images. The Work compiler
+/// must budget the projected request: a raw image-bearing transcript that does
+/// not fit must still dispatch when the projected placeholders do fit.
+#[test]
+fn compiler_budgets_projected_images_for_text_only_models() {
+    use kiana_ai::types::{ImageContent, ImageKind, ModelInputModality, TranscriptContext};
+    use kiana_session::subagent::WorkId;
+
+    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    const IMAGES: usize = 3;
+    const IMAGE_TOKENS: u64 = 1_200;
+    const WINDOW_MARGIN: u64 = 512;
+    // `OUTPUT_RESERVE_TOKENS` (1024) plus the minimum visible output token.
+    const OUTPUT_RESERVE: u64 = 1_025;
+    const PLACEHOLDER: &str = "当前模型看不到";
+
+    fn image_settings() -> kiana_config::settings::Settings {
+        settings_from_json(json!({
+            "work": {"context": {"compiler": "on"}},
+            "compaction": {"enabled": false},
+            "images": {"autoResize": false}
+        }))
+    }
+
+    fn prompt_with_images() -> PromptOptions {
+        PromptOptions {
+            images: Some(
+                (0..IMAGES)
+                    .map(|_| ImageContent {
+                        kind_image: ImageKind::Image,
+                        data: TINY_PNG.to_string(),
+                        mime_type: "image/png".to_string(),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    async fn run_image_turn(window: u64, requests: Arc<Mutex<Vec<TranscriptContext>>>) -> Harness {
+        let harness = create_harness(HarnessOptions {
+            models: Some(vec![FauxModelDefinition {
+                id: "text-only-work".into(),
+                input: Some(vec![ModelInputModality::Text]),
+                context_window: Some(window),
+                max_tokens: Some(16),
+                ..Default::default()
+            }]),
+            settings: Some(image_settings()),
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_active_work(Some(WorkId(1)));
+        let sink = Arc::clone(&requests);
+        let reply = FauxResponseStep::message_factory(move |input| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.lock().unwrap().push(input.context);
+                faux_assistant_message("ok", Default::default())
+            }
+        });
+        harness.set_responses(vec![reply]);
+        harness
+            .session
+            .prompt("look at these".into(), prompt_with_images())
+            .await
+            .expect("prompt");
+        harness
+    }
+
+    large_stack::run(|| async {
+        // Phase 1: measure the request a text-only model actually receives.
+        let projected_requests = Arc::new(Mutex::new(Vec::<TranscriptContext>::new()));
+        let measured = run_image_turn(64_000, Arc::clone(&projected_requests)).await;
+        assert_eq!(measured.faux.state().call_count(), 1);
+        let projected_requests = projected_requests.lock().unwrap().clone();
+        assert_eq!(projected_requests.len(), 1, "one request per turn");
+        let projected = projected_requests[0].as_context().messages.clone();
+        let projected_tokens: u64 = projected
+            .iter()
+            .map(|message| {
+                kiana_session_core::compaction::estimate_tokens(&AgentMessage::Standard(
+                    message.clone(),
+                ))
+            })
+            .sum();
+        let body = json_text(&projected).unwrap();
+        assert_eq!(
+            body.matches(PLACEHOLDER).count(),
+            IMAGES,
+            "text-only models must see one placeholder per image: {body}"
+        );
+        assert!(
+            !body.contains(TINY_PNG),
+            "image payload leaked into a text-only request"
+        );
+        measured.cleanup();
+
+        // Phase 2: the window fits the projected request but not the raw images.
+        let input_limit = projected_tokens + WINDOW_MARGIN;
+        let window = input_limit + OUTPUT_RESERVE;
+        let unprojected_tokens = projected_tokens + IMAGES as u64 * IMAGE_TOKENS;
+        assert!(
+            unprojected_tokens > input_limit,
+            "fixture must exceed the compiler budget before projection"
+        );
+        let captured = Arc::new(Mutex::new(Vec::<TranscriptContext>::new()));
+        let tight = run_image_turn(window, Arc::clone(&captured)).await;
+        let errors: Vec<_> = tight
+            .events_of_type("message_end")
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentSessionEvent::MessageEnd {
+                    message: AgentMessage::Standard(Message::Assistant(message)),
+                } if message.stop_reason == StopReason::Error => message.error_message,
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !format!("{errors:?}").contains("Work 上下文编译失败"),
+            "compiler must budget the projected request, not raw images: {errors:?}"
+        );
+        assert_eq!(
+            tight.faux.state().call_count(),
+            1,
+            "projected request fits the window and must dispatch"
+        );
+        let captured = captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        let sent = json_text(&captured[0].as_context().messages).unwrap();
+        assert_eq!(sent.matches(PLACEHOLDER).count(), IMAGES);
+        assert!(!sent.contains(TINY_PNG));
+        tight.cleanup();
+    });
+}

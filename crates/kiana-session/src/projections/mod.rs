@@ -9,7 +9,10 @@ mod identity;
 mod types;
 
 pub use crate::subagent::result::ArtifactRef;
-pub use builders::{build_context_projection, build_fleet_projection};
+pub use builders::{
+    BackgroundObservation, build_background_projection, build_context_projection,
+    build_fleet_projection,
+};
 pub use identity::{
     ClientOperatingMode, EventDurability, ExecutionIdentity, ProjectionEnvelope, RelationSource,
     to_canonical_json,
@@ -17,10 +20,11 @@ pub use identity::{
 pub use types::{
     AcceptanceEvidenceRow, AcceptanceProjection, AcceptanceReceiptLayer, AcceptanceRunLayer,
     AcceptanceSettlementLayer, AcceptanceVerificationLayer, ActivityExecCell, ActivityProjection,
-    AttributedHunk, CacheLedgerView, CacheMissCountView, ChangedFileEntry, ChangesProjection,
-    ContextBucketView, ContextItemView, ContextProjection, FileChangeKind, FileTouchKind,
-    FleetAgentView, FleetProjection, FleetTaskView, GoalMustNotClause, PulseStatus, RelationEdge,
-    RelationKind, RelationNode, RelationNodeKind, RelationNodeRef, RelationsProjection,
-    SpecTestConflictView, SystemPromptLayerView, TimelineEntryKind, TimelineEntryView,
-    TimelineEvidenceLink, TimelineProjection, WorkerPill, WorkflowRunSummary,
+    AttributedHunk, BackgroundKnowledge, BackgroundProjection, BackgroundWorkItem, CacheLedgerView,
+    CacheMissCountView, ChangedFileEntry, ChangesProjection, ContextBucketView, ContextItemView,
+    ContextProjection, FileChangeKind, FileTouchKind, FleetAgentView, FleetProjection,
+    FleetTaskView, GoalMustNotClause, PulseStatus, RelationEdge, RelationKind, RelationNode,
+    RelationNodeKind, RelationNodeRef, RelationsProjection, SpecTestConflictView,
+    SystemPromptLayerView, TimelineEntryKind, TimelineEntryView, TimelineEvidenceLink,
+    TimelineProjection, WorkerPill, WorkflowRunSummary,
 };

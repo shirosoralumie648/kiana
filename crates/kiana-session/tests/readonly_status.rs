@@ -106,10 +106,14 @@ async fn status_keys_exact() {
         assert!(runtime["model"]["catalogSource"].is_string());
         assert!(runtime["telemetry"]["exportSignals"].is_array());
         assert!(runtime["telemetry"]["contentCapture"].is_boolean());
+        assert!(runtime["telemetry"]["contentCaptureMaxChars"].is_u64());
         assert!(runtime["workEngagement"]["projectPmBudget"].is_number());
         assert!(!runtime.to_string().contains("baseUrl"));
         assert!(!runtime.to_string().contains(&session.session_id()));
-        assert!(command(session, "/status --runtime").contains("OTLP signals"));
+        let runtime_text = command(session, "/status --runtime");
+        assert!(runtime_text.contains("OTLP signals"));
+        assert!(runtime_text.contains("content capture:"));
+        assert!(runtime_text.contains("max 4096 chars"));
         assert_eq!(value["model"], model.id);
         assert_eq!(value["provider"], model.provider);
         assert_eq!(

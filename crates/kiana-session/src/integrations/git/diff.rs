@@ -46,7 +46,9 @@ pub async fn collect_git_diff(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
-        "--no-relative",
+        // 子代理可以在仓库子目录里调用；`--relative` 让 Git 只输出当前目录下的改动，
+        // 不把工作区外的兄弟目录 diff 带进结果。
+        "--relative",
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ];

@@ -297,7 +297,8 @@ pub(super) fn build_profile_with_scratch(
         .chain(&git.read_only)
         .cloned()
         .collect::<Vec<_>>();
-    let protected = protected_path_variants(&protected, &aliases)?;
+    let protected = path_variants(&protected, &aliases)?;
+    let readable = path_variants(policy.readable_paths(), &aliases)?;
     let unreadable = policy
         .unreadable_path_variants(cwd)
         .map_err(|source| SeatbeltProfileError::UnreadablePathUnresolved {
@@ -348,7 +349,7 @@ pub(super) fn build_profile_with_scratch(
     let cwd =
         resolve_real_path(cwd).map_err(|source| SeatbeltProfileError::unresolved(cwd, source))?;
     let cwd = normalize_with_aliases(&cwd, &aliases)?;
-    add_host_scratch_denies(&mut text, &roots, &cwd);
+    add_host_scratch_denies(&mut text, &roots, &cwd, &readable);
     add_unreadable_denies(&mut text, &roots, &unreadable);
     text.push_str("(deny system-fcntl (fcntl-command 80 110))\n");
     text.push_str(&format!(
@@ -407,28 +408,36 @@ fn validate_writable_root(
     Ok(())
 }
 
-fn protected_path_variants(
+fn path_variants(
     paths: &[PathBuf],
     aliases: &[(PathBuf, PathBuf)],
 ) -> Result<BTreeSet<PathBuf>, SeatbeltProfileError> {
-    let mut protected = BTreeSet::new();
+    let mut variants = BTreeSet::new();
     for path in paths {
-        protected.insert(normalize_with_aliases(path, aliases)?);
+        variants.insert(normalize_with_aliases(path, aliases)?);
         let real = resolve_real_path(path)
             .map_err(|source| SeatbeltProfileError::unresolved(path, source))?;
-        protected.insert(normalize_with_aliases(&real, aliases)?);
+        variants.insert(normalize_with_aliases(&real, aliases)?);
     }
-    Ok(protected)
+    Ok(variants)
 }
 
-fn add_host_scratch_denies(text: &mut String, roots: &BTreeSet<PathBuf>, cwd: &Path) {
+fn add_host_scratch_denies(
+    text: &mut String,
+    roots: &BTreeSet<PathBuf>,
+    cwd: &Path,
+    readable: &BTreeSet<PathBuf>,
+) {
     for host_root in HOST_SCRATCH_ROOTS.map(Path::new) {
         let exceptions = roots.iter().map(PathBuf::as_path);
         add_scratch_deny(
             text,
             "file-read*",
             host_root,
-            exceptions.clone().chain([cwd]),
+            exceptions
+                .clone()
+                .chain([cwd])
+                .chain(readable.iter().map(PathBuf::as_path)),
         );
         add_scratch_deny(text, "file-write*", host_root, exceptions.clone());
         add_scratch_deny(text, "network-outbound", host_root, exceptions);

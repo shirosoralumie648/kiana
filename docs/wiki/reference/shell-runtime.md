@@ -98,3 +98,14 @@ Bash 工具把快照回退等运行时警告写入 `details.shellDiagnostics`。
   "isError": false
 }
 ```
+
+## 11. 给模型的输出清理
+
+写入模型历史前，`bash` 工具与 `bash_executor` 对命令输出做一次清理，清理逻辑在 `crates/kiana-tools/src/output_clean.rs`。终端界面与存档保留清理前的内容：
+
+- 去掉 ANSI 颜色码和除换行、制表符以外的控制字符；中文、表情和普通换行保持原样。
+- 进度条用回车符覆盖同一行时只保留最后一次状态。
+- 连续重复三次及以上的非空行合并成一行，并注明重复次数。
+- 二进制输出（含 NUL 或控制字符/替换字符占比过高）换成一句说明，写明大小和存成文件查看的方法；`bash_executor` 会保留原始输出到临时文件并给出路径。
+- 命令执行完成且运行超过 1 秒时在结果末尾写明用时；超时保留原有 `Command timed out after N seconds`，并提示可以加长 `timeout` 或使用 `background=true`。
+- 完整输出临时文件和 `structuredContent.output` 保持原文，供存档和用户查看；界面仍由主题给输出上色。

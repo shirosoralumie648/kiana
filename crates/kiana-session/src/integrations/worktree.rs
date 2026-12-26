@@ -1,5 +1,7 @@
 //! 主会话 worktree 的生命周期和 ownership 记录。
 
+mod carry_dirty;
+
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -229,6 +231,8 @@ impl<'a> ManagedWorktrees<'a> {
             .and_then(|output| output.checked())
             .map_err(git_error)?;
 
+        self.preflight_carry_dirty(options.carry_dirty, cancel)
+            .await?;
         let ownership_dir = self.state.join("ownership");
         ensure_directories(&ownership_dir, true).map_err(fs_error)?;
         let _lock = lock_directory(&ownership_dir).map_err(fs_error)?;
@@ -304,135 +308,6 @@ impl<'a> ManagedWorktrees<'a> {
             return Err(git_error(error));
         }
         Ok(ownership)
-    }
-
-    async fn carry_dirty(
-        &self,
-        destination: &Path,
-        head: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), GitError> {
-        const CARRY_LIMIT: usize = super::git::GIT_OUTPUT_LIMIT_BYTES;
-        let patch = tempfile::NamedTempFile::new()?;
-        let patch_path = patch
-            .path()
-            .to_str()
-            .ok_or_else(|| io::Error::other("Invalid patch path"))?;
-        let patch_output = format!("--output={patch_path}");
-        for staged in [true, false] {
-            let mut diff = vec![
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "diff",
-                "--binary",
-                "--full-index",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--ignore-submodules=none",
-                &patch_output,
-            ];
-            if staged {
-                diff.extend(["--cached", head]);
-            }
-            diff.push("--");
-            self.git
-                .run(&self.source, &diff, 4096, cancel)
-                .await?
-                .checked()?;
-            if fs::metadata(patch.path())?.len() == 0 {
-                continue;
-            }
-            let mut apply = vec!["apply", "--whitespace=nowarn"];
-            if staged {
-                apply.push("--index");
-            }
-            apply.extend(["--", patch_path]);
-            self.git
-                .run(destination, &apply, 4096, cancel)
-                .await?
-                .checked()?;
-        }
-        let files = self
-            .git
-            .run(
-                &self.source,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-                CARRY_LIMIT,
-                cancel,
-            )
-            .await?
-            .checked()?;
-        if files.truncated {
-            return Err(io::Error::other("Untracked worktree paths exceed the carry limit").into());
-        }
-        for entry in files
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|entry| !entry.is_empty())
-        {
-            if cancel.is_cancelled() {
-                return Err(GitError::Cancelled);
-            }
-            #[cfg(unix)]
-            let relative = {
-                use std::os::unix::ffi::OsStrExt as _;
-                Path::new(std::ffi::OsStr::from_bytes(entry))
-            };
-            #[cfg(not(unix))]
-            let relative = Path::new(std::str::from_utf8(entry).map_err(io::Error::other)?);
-            if relative
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
-            {
-                return Err(io::Error::other("Invalid untracked worktree path").into());
-            }
-            let source = self.source.join(relative);
-            if source.starts_with(&self.root) || source.starts_with(&self.state) {
-                continue;
-            }
-            if relative.components().any(|component| matches!(component, Component::Normal(part) if part.eq_ignore_ascii_case(".git"))) {
-                return Err(io::Error::other("Invalid untracked Git metadata path").into());
-            }
-            let target = destination.join(relative);
-            if let Some(parent) = source.parent() {
-                ensure_directories(parent, false)?;
-            }
-            if let Some(parent) = target.parent() {
-                ensure_directories(parent, true)?;
-            }
-            let metadata = source.symlink_metadata()?;
-            if metadata.is_file() {
-                let mut options = fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                }
-                let mut input = options.open(&source)?;
-                if !input.metadata()?.is_file() {
-                    return Err(io::Error::other("Untracked path changed during carry").into());
-                }
-                let mut output = File::create_new(&target)?;
-                io::copy(&mut input, &mut output)?;
-                output.set_permissions(metadata.permissions())?;
-            } else if metadata.is_symlink() {
-                let link = fs::read_link(source)?;
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(link, target)?;
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_file(link, target)?;
-                #[cfg(not(any(unix, windows)))]
-                return Err(
-                    io::Error::other("Cannot carry symbolic links on this platform").into(),
-                );
-            } else {
-                return Err(io::Error::other("Cannot carry a non-regular untracked file").into());
-            }
-        }
-        Ok(())
     }
 
     pub async fn list(&self, cancel: &CancellationToken) -> Result<Vec<WorktreeEntry>, String> {

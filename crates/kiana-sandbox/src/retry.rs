@@ -77,6 +77,52 @@ impl SandboxManager {
         Ok(self.scoped_manager(policy.clone().with_network_access(true)))
     }
 
+    /// Build a manager that keeps the current filesystem boundary and routes
+    /// network traffic through a managed proxy restricted to `patterns`.
+    /// `http_domains` must be exact members of `patterns`; plaintext HTTP is
+    /// otherwise refused. Non-bubblewrap backends never fake per-domain rules.
+    pub fn approved_domain_proxy(
+        &self,
+        patterns: &[String],
+        http_domains: &[String],
+    ) -> Result<Self, SandboxError> {
+        let policy = self.policy();
+        if self.sandbox_type() != SandboxType::LinuxBubblewrap || !policy.requires_sandbox() {
+            return Err(self.unavailable_reason(
+                "per-domain network approval requires Linux bubblewrap isolation",
+            ));
+        }
+        if patterns.is_empty() {
+            return Err(self.unavailable_reason("at least one domain is required"));
+        }
+        let mut proxy = policy
+            .managed_proxy()
+            .cloned()
+            .unwrap_or_else(crate::proxy::ManagedProxyConfig::default);
+        for pattern in patterns {
+            proxy.add_allowed_domain(pattern).map_err(|_| {
+                self.unavailable_reason("invalid or non-DNS domain in network approval")
+            })?;
+        }
+        for domain in http_domains {
+            let canonical = crate::proxy::canonical_domain(domain)
+                .map_err(|_| self.unavailable_reason("http approval requires an exact domain"))?;
+            if !patterns.iter().any(|pattern| pattern == &canonical) {
+                return Err(self.unavailable_reason(
+                    "http approval requires the exact domain in allowed patterns",
+                ));
+            }
+            proxy.allow_http(&canonical).map_err(|_| {
+                self.unavailable_reason("http approval requires a valid exact domain")
+            })?;
+        }
+        let next = policy.clone().with_managed_proxy(proxy);
+        if !matches!(next.network_policy(), NetworkPolicy::ProxyOnly { .. }) {
+            return Err(self.unavailable_reason("managed proxy policy is not active"));
+        }
+        Ok(self.scoped_manager(next))
+    }
+
     /// Apply a single approved writable directory with the same checks as
     /// the relayed child path. Retain the original network and read limits.
     pub fn approved_directory_retry(&self, directory: &Path) -> Result<Self, SandboxError> {
@@ -263,6 +309,73 @@ mod tests {
                 .unwrap()
                 .allowed_domains()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn approved_domain_proxy_limits_domains_and_http() {
+        let root = tempfile::tempdir().unwrap();
+        let mut base_proxy = crate::proxy::ManagedProxyConfig::default();
+        base_proxy.add_denied_domain("blocked.example").unwrap();
+        let policy = SandboxPolicy::workspace_write(root.path()).with_managed_proxy(base_proxy);
+        let manager = manager(policy, root.path());
+        assert!(manager.approved_domain_proxy(&[], &[]).is_err());
+        for bad in ["127.0.0.1", "localhost", "*.other"] {
+            let patterns = vec![bad.to_string()];
+            assert!(manager.approved_domain_proxy(&patterns, &[]).is_err());
+        }
+        let patterns = vec![
+            "registry.npmjs.org".to_string(),
+            "*.example.com".to_string(),
+            "http.example".to_string(),
+        ];
+        let http = vec!["http.example".to_string()];
+        let proxy = manager.approved_domain_proxy(&patterns, &http).unwrap();
+        assert!(matches!(
+            proxy.policy().network_policy(),
+            NetworkPolicy::ProxyOnly { .. }
+        ));
+        assert!(proxy.sandbox_type() == SandboxType::LinuxBubblewrap);
+        assert_eq!(
+            proxy.policy().writable_roots(),
+            manager.policy().writable_roots()
+        );
+        let cfg = proxy.policy().managed_proxy().unwrap();
+        assert!(cfg.allows_domain("registry.npmjs.org"));
+        assert!(cfg.allows_domain("cdn.example.com"));
+        assert!(!cfg.allows_domain("example.com"));
+        assert!(!cfg.allows_domain("other.com"));
+        assert!(!cfg.allows_domain("blocked.example"));
+        assert!(cfg.allows_http("http.example"));
+        assert!(!cfg.allows_http("registry.npmjs.org"));
+        assert!(
+            manager
+                .approved_domain_proxy(&patterns, &["http.example".into()])
+                .is_ok()
+        );
+        assert!(
+            manager
+                .approved_domain_proxy(&["example.com".into()], &["other.com".into()])
+                .is_err()
+        );
+        assert!(
+            manager
+                .approved_domain_proxy(&patterns, &["*.example.com".into()])
+                .is_err()
+        );
+        // Original offline policy and network Access stay Disabled.
+        assert!(matches!(
+            manager.policy().network_policy(),
+            NetworkPolicy::Disabled
+        ));
+        // FullAccess policies are tightened to ProxyOnly by with_managed_proxy;
+        // pure IP literals and non-bubblewrap backends never gain a domain proxy.
+        let full = manager.policy().clone().with_network_access(true);
+        let full_manager = self::manager(full, root.path());
+        assert!(
+            full_manager
+                .approved_domain_proxy(&["example.com".into()], &[])
+                .is_ok()
         );
     }
 

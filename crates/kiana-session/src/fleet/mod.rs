@@ -4,6 +4,7 @@ mod activity;
 mod authority;
 mod context;
 mod control;
+mod delivery;
 mod durability;
 mod lifecycle;
 mod localization;
@@ -67,6 +68,7 @@ struct FleetInner {
     executor: Rc<dyn FleetExecutor>,
     entries: RefCell<BTreeMap<AgentId, AgentEntry>>,
     audit: RefCell<Vec<FleetAuditEvent>>,
+    deliveries: RefCell<delivery::DeliveryLog>,
     tasks: TaskBoard,
     durability: RefCell<Option<durability::Durability>>,
     events: broadcast::Sender<FleetEvent>,
@@ -163,6 +165,7 @@ impl Fleet {
             executor,
             entries: RefCell::new(BTreeMap::new()),
             audit: RefCell::new(Vec::new()),
+            deliveries: RefCell::new(delivery::DeliveryLog::default()),
             tasks: TaskBoard::default(),
             durability: RefCell::new(None),
             events: broadcast::channel(FLEET_EVENT_CHANNEL_CAPACITY).0,
@@ -532,11 +535,12 @@ impl Fleet {
             finalize(&entry, &tasks, outcome);
             if let Some(fleet) = fleet.upgrade() {
                 let fleet = Fleet(fleet);
-                let _ = fleet.flush_checkpoint();
                 let (agent_id, status, agent_revision) = {
                     let state = entry.state.borrow();
                     (state.id, state.status, state.revision)
                 };
+                fleet.settle_terminal(agent_id);
+                let _ = fleet.flush_checkpoint();
                 if status.is_terminal() {
                     fleet.emit(FleetEvent::Completed { agent_id, status });
                 } else {

@@ -15,6 +15,15 @@ use kiana_config::settings::audit::{
 use kiana_config::settings::watch::{ConfigChange, SettingsWatcher};
 use kiana_policy::hooks::{HookDecision, POLICY_SETTINGS_SOURCE};
 
+/// 可在运行期整体替换的配置快照（外部配置变更后重建）。
+///
+/// 不含 effective env、profile 选择与执行策略，这些不随热加载变化。
+pub(super) struct ConfigSnapshot {
+    pub(super) fingerprint: String,
+    pub(super) origins: std::collections::BTreeMap<String, ConfigLayerSource>,
+    pub(super) diagnostics: Vec<String>,
+}
+
 /// 配置来源对应的 `ConfigChange` hook stdin `source`。
 fn config_change_source(scope: ConfigLayerSource) -> Option<&'static str> {
     match scope {

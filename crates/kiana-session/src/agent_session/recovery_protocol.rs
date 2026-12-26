@@ -504,105 +504,12 @@ impl<'a> RecoveryEngine<'a> {
         }
 
         facts.transcript.works = works.into_values().collect();
-        self.add_chat_facts(snapshot, &mut facts, &owned_calls);
         Ok(facts)
     }
 
-    fn add_chat_facts(
-        &self,
-        snapshot: &Snapshot,
-        facts: &mut RecoveryFacts,
-        owned_calls: &HashSet<&str>,
-    ) {
-        let classification = protocol::classify_recovery(&snapshot.branch);
-        let chat_run = self.session.session_id();
-        if let Some(turn) = classification.interrupted_turn {
-            let mut transcript = WorkTranscriptFacts {
-                work_uid: CHAT_SCOPE.to_owned(),
-                work_id: CHAT_SCOPE.to_owned(),
-                ..Default::default()
-            };
-            for call in turn.dangling_calls {
-                if owned_calls.contains(call.call_id.as_str()) {
-                    continue;
-                }
-                let Some(call) = snapshot.chat_call(&call.call_id) else {
-                    continue;
-                };
-                let key = ExecutionKey {
-                    work_uid: CHAT_SCOPE.to_owned(),
-                    work_id: CHAT_SCOPE.to_owned(),
-                    run_id: chat_run.clone(),
-                    tool_call_id: call.call.id.clone(),
-                    args_digest: broker::args_digest(&serde_json::json!(call.call.arguments)),
-                };
-                transcript.calls.push(call_fact(key, call));
-            }
-            if !transcript.calls.is_empty() {
-                facts.transcript.works.push(transcript);
-                facts.runs.push(RunFact {
-                    work_uid: CHAT_SCOPE.to_owned(),
-                    work_id: CHAT_SCOPE.to_owned(),
-                    run_id: chat_run.clone(),
-                    run_seq: 1,
-                    revision: 0,
-                    owner_epoch: facts.lease.current_owner_epoch,
-                    terminal: None,
-                    plan_hash: String::new(),
-                    resume_binding: None,
-                    provider_network_attempts: 0,
-                    dead_letter: None,
-                    evidence: EvidenceLocator::new(EvidenceSource::Transcript, &chat_run),
-                    created_at_ms: 0,
-                    finished_at_ms: None,
-                });
-            }
-        }
-    }
-
     pub(super) fn initialize_chat(&self) -> Result<(), RecoveryError> {
-        let mut snapshot = Snapshot {
-            branch: self.session.core.branch(),
-            ..Default::default()
-        };
-        observe_calls(&snapshot.branch, None, &mut snapshot.calls);
-        let approvals = broker::fold_approvals(&snapshot.branch, broker::now_ms());
-        let owned_calls = approvals
-            .iter()
-            .map(|view| view.record.tool_call_id.as_str())
-            .collect();
-        let mut facts = RecoveryFacts {
-            now_ms: broker::now_ms(),
-            trigger: RecoveryTrigger::Startup { process_lost: true },
-            approvals: Vec::new(),
-            executions: Vec::new(),
-            runs: Vec::new(),
-            transcript: protocol::TranscriptFacts::default(),
-            background: Vec::new(),
-            lease: LeaseView {
-                owned: self.owned(),
-                owner_epoch: 1,
-                current_owner_epoch: 1,
-            },
-        };
-        self.add_chat_facts(&snapshot, &mut facts, &owned_calls);
-        let plan = plan_work_recovery(&facts);
-        if plan.write_epoch.is_some() && self.session.durable_work_store().is_none() {
-            for action in &plan.actions {
-                if let RecoveryAction::SynthesizeToolResult {
-                    key,
-                    outcome,
-                    effect,
-                    reason,
-                    ..
-                } = action
-                {
-                    self.synthesize(key, *outcome, *effect, *reason, &snapshot)?;
-                }
-            }
-            self.record_interrupted_turn(&snapshot.branch)?;
-        }
-        self.rebuild_session_context(&snapshot.branch);
+        let branch = self.session.core.branch();
+        self.rebuild_session_context(&branch);
         Ok(())
     }
 
@@ -922,7 +829,9 @@ impl<'a> RecoveryEngine<'a> {
             self.decide_locked(decision, cancel).await?;
         }
         if session_run {
-            self.record_interrupted_turn(&snapshot.branch)?;
+            if self.session.durable_work_store().is_some() {
+                self.record_interrupted_turn(&snapshot.branch)?;
+            }
             self.rebuild_session_context(&snapshot.branch);
         }
         plan.report.dead_letters.dedup();

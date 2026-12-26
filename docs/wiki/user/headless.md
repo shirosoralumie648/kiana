@@ -11,7 +11,7 @@ kiana -p "总结这个仓库的目录结构"
 # 管道输入作为初始消息
 cat error.log | kiana -p "分析这个错误"
 
-# 管道输入 + 提示词（两者直接拼接，没有自动分隔符；需要时自己加换行）
+# 管道输入 + 提示词（管道内容包在 <stdin> 标签里放在最前，问题原样放在最后，段落间用空行分隔）
 { git diff; printf '\n请审查上面的 diff\n'; } | kiana -p
 
 # 附带文件
@@ -55,7 +55,20 @@ ACP 启动命令中省略位置提示词和 `@文件`，并省略 `--input-forma
 ## Continuity 与交互命令
 
 除 `--serve` 的本地主机默认值外，无头模式和三语言 SDK 默认关闭 continuity。可在配置中显式启用所需分项。
-`--continue` 选择上一次会话。在 `-p` 或 JSON 输出模式，Kiana 只执行本次显式提供的输入；历史中断会写一条提示到 stderr。要核对之前运行的动作，在原项目进入 [Agent 终端的恢复界面](interactive-mode.md#恢复中断的任务)。
+`--continue` 选择上一次会话。在 `-p` 或 JSON 输出模式（未指定 `--recover`），Kiana 只执行本次显式提供的输入（`--continue -p "新指令"` 只为新指令运行，不重放中断尾部，也不启动 cron），历史中断会在 stderr 写一条 `Previous task was interrupted. No automatic replay. Open the interactive session to review it.`。要交互选择继续、取回草稿或忽略，在原项目进入 [Agent 终端的恢复界面](interactive-mode.md#恢复中断的任务)。
+
+不带 `--recover` 时，stdin 不是 TTY 会读尽整个流（读到 EOF）并拼进初始输入（规则见下文 [stdin](#stdin)）；若管道写端一直不关闭，进程会等 stdin EOF 才开始运行。传了 `--recover` 则完全不读 stdin、不等 EOF。
+
+### `--recover` 脚本恢复
+
+脚本或自动化任务可以用 `kiana --continue --recover continue` 或 `kiana --continue --recover discard` 显式处理中断任务。
+
+- 取值只接受 `continue` 和 `discard`（`restart` 只改编辑框草稿、不启动模型，仅交互终端与 RPC 支持），且必须同时传 `--continue` 或 `-c`。`--recover` 隐含非交互模式，不要求再写 `-p`。
+- `--recover` 从不读取 stdin（管道打开但不关闭也不会阻塞），并忽略管道里的文字，不把它拼进提示词。与 `--help` 一起给出合法的 `--recover`（如 `kiana --recover continue --help`）正常打印帮助并退出 `0`；`--version` 同理退出 `0`。但 `--recover` 自身参数错误（如 `--recover bogus --help` 或重复指定）仍退出 `2`。
+- 以下参数错误在读取 stdin、打开会话或调用模型之前失败：退出码为 `2`（不是 `1` 或 `5`），stdout 为 0 字节，stderr 含 `Error` 与 `--recover`，模型请求为 0，磁盘零写入：非法值或重复 `--recover`、缺少 `--continue`、与 `--resume`/`-r`、`--session`/`--session-id`、`--fork`、`--worktree`、`--ephemeral`、`--serve`/`--serve-control`、`@文件`、位置消息、`--input-format stream-json`、`--mode rpc`/`--mode acp`/`--acp`、`--settings -`、`--api-key-stdin` 同时使用。
+- 无事可做的 `--recover discard`（当前没有待恢复中断，或已经 discard 过）和无事可做的 `--recover continue`（没有待恢复中断）：退出 `0`，stderr 为空（不写中断警告，也不启动 cron），`.jsonl` 字节不变，模型调用为 0。stdout 按输出格式输出：默认 `text` 为 0 字节；`--output-format json` 和 `--output-format stream-json` 都输出恰好一行紧凑 ResultObject JSON 并带一个 `\n`（不写 session 头或事件行），含 `"type":"result"`、`"result":""`、`"num_turns":0` 以及当前会话 `session_id`。
+- `--recover discard` 遇到待恢复中断时：幂等追加一条 `DISMISSED` 记录（数据为上次消息 id 字符串），不调用模型、不发请求，按上面无事可做的 stdout 规则输出并以 `0` 退出。
+- `--recover continue` 遇到待恢复中断时：先核对步骤状态并装载续跑守卫、按正常上下文继续上次任务（提示词与交互模式「继续」一致），随后完全走常规无头输出、权限与退出码路径。需要 Ask 审批的操作若未加 `--yes` 会按普通无头权限拒绝处理（不会因为没有交互界面而崩溃，也不会自动放行）；已完成与结果未知的写入/命令同样受「先核对、不盲目重做」守卫约束，工具参数被扩展或审批改写后按最终参数重新核对，未改写的调用不重复计入结果未知的预算。若准备续跑时会话持久化失败，退出 `1`，stderr 以 `Error` 开头说明原因，模型请求为 0。
 
 `/restore` 是启用 checkpoints 后可用的文本模式恢复入口。
 
@@ -152,8 +165,17 @@ JSON 作为文本写入 stdout，退出 `0`。无参默认等同 `status`。读�
 
 - `--input-format text` 是默认值。流式输入和 RPC 各自使用 stdin 作为协议通道。
 - stdin 是 TTY 时不读取；不是 TTY 时读尽整个流并做 JS 语义的 `trim()`。
+- stdin 是还没关闭、也暂时没有数据的非 TTY 管道时，先在 stderr 写一句提示（`Reading additional input from stdin. Close stdin to start the turn (or redirect with < /dev/null).`），只走 stderr，不混进 stdout 的文本、JSON 或流式 JSON 结果。
+  - 已经给了命令行问题（如 `kiana -p "hi"`）：等第一个字节最多 3 秒；3 秒内来了数据或收到 EOF，就照原样读尽整个流再开始（后续慢慢写入也不会中途截断）；3 秒内一个字节都没有，stderr 再写一句提示并直接开始，不再等。
+  - 没给命令行问题、只靠 stdin 提供输入：一直等到 EOF 再开始，但同样会写等待提示。
+  - 管道已经有关闭或已有数据（含 `< file` 重定向）：照常立即读取，不额外写提示。`--input-format stream-json` 不在此列。
 - 空内容按“没有 stdin 输入”处理。
-- 初始消息的拼接顺序固定为：**管道 stdin → `@file` 展开文本 → 第一条位置消息**。三者用空字符串直接拼接，不自动插入换行。
+- 初始消息的顺序固定为：**管道 stdin → `@file` 展开文本 → 第一条位置消息（用户问题）**，各段用空行（`\n\n`）分隔，用户问题放在最后并原样保留，不会被日志淹没或截断。
+  - 不超过 64 KiB 的管道内容包在 `<stdin>...</stdin>` 标签里放在最前；内容里伪造的 `<stdin>` / `</stdin>` 边界标签会转义成 `&lt;stdin>` / `&lt;/stdin>`，因此即使问题以 `/` 开头或日志里带同名标签也不会弄乱边界或误判斜杠命令。把问题单独写进标签外，还能让压缩保留这条原话。
+  - 超过 64 KiB 的管道内容写入系统临时文件（Unix 权限 `0600`，交操作系统临时目录回收），提示里改放 `<stdin-file path="..." bytes="..." lines="...">`：给出文件路径、字节数、行数以及开头和结尾各 2 KiB 预览，模型用 `bash`/`grep`/`read` 等能读/搜文件内容的工具检索全文。即使沙箱使用私有 `/tmp`，命令也能只读访问这个临时文件，不会因此开放整个宿主临时目录。此时 stderr 会写一行 `Note:` 说明提示词只内联了首尾片段、完整内容保存在哪个路径。
+  - 超过 64 KiB 且当前没有能读/搜文件内容的工具（例如加了 `--no-tools`，或只启用了 `find`/`ls` 这类只列目录与路径、不读文件内容的工具）时，在调用模型之前直接往 stderr 报错（说明输入字节数、64 KiB 上限和解决办法）并以退出码 `1` 退出，不返回成功也不静默丢弃内容。
+  - 使用 `--remote` 远端工作区时，文件与 shell 工具操作 SSH 主机，读不到本机临时文件；因此超过 64 KiB 的管道输入同样在调用模型之前往 stderr 报错并以退出码 `1` 退出，不会把本机临时文件路径写进提示。请提供更小的输入，或把文件放到远端工作区后在提示里引用其路径。
+  - 压缩保留原话的保证：无论 `keepRecentTokens` 配多小、走哪个入口（无头、交互或 RPC），最近一次压缩之前的**最新一条用户消息**始终原样保留在上下文里，不进摘要。
 - 第一条位置消息会被并入初始 prompt；其余位置消息在初始 prompt 之后**逐条**串行执行。
 - 在文本模式下，无论中间执行了多少轮工具或消息，stdout 只输出**最后一条** assistant 消息的 text 块；需要中间过程请用 `--mode json`。
 
@@ -281,13 +303,15 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 
 ### 文本输出与诊断
 
+`-p` 文本模式下，assistant 的 `errorMessage` 先匹配 Kiana Cloud 额度指引（单行提示窗口与 `kiana devices usage`，不附 `/login`/`/model`），再匹配已分类原因（401/403 密钥权限、429 限流、图片能力、图片输入拒绝、附件类型、网络超时/拒绝连接、HTTP 4xx/5xx 等），命中任一分类时 stderr 只写一行中文原因与下一步并以退出码 `1` 结束，不打印原始错误体也不附 `/login`/`/model`；未命中分类时保持原有行为：有 `hint` 先写 `hint`（401/403 含 `/login`、404 含 `/model` 等），再写原始 `errorMessage`（为空时 `Request error`）。分类与兜底文案均剥离控制字符、JSON 体和常见密钥形态（`sk-`、`api_key=`、`Bearer`、`ghp_`/`gho_`、`AIzaSy` 等），兜底最长保留前 120 字符。纯文字模型读到工具图片或扫描 PDF 图片时，发给模型的请求自动把图片投影为占位文字，后续纯文字提问不再失败，原图保留在会话文件中供切到视觉模型后使用。IDE 中工具图片显示缩略图（无法预览时显示原因；缩略图缓存上限 64 项，淘汰最旧项后该图显示「图片预览已超出缓存上限，暂不显示，原图仍保留在会话中。」而不是一直停在加载中，重新进入会话后按需再取）与「当前模型看不到这张图」提示，并提供「换一个能看图的模型」和「切回原模型」按钮；即使没有配置任何视觉模型也会显示切换入口，点击后提示先配置支持图片的模型；切换仅对当前会话生效，顶栏模型名随会话模型同步更新。
+
 文本模式只检查会话中的**最后一条**消息：
 
 | 场景 | stdout | stderr | 退出码 |
 | --- | --- | --- | --- |
 | assistant 正常结束（`stop` / `toolUse` 等） | 每个 text 块后跟一个换行 | — | `0` |
 | 没有消息，或最后一条不是 assistant | 不输出 | — | `0` |
-| assistant `stopReason` 为 `error` | 不输出文本 | `errorMessage`，为空时 `Request error` | `1` |
+| assistant `stopReason` 为 `error` | 不输出文本 | 命中 Kiana 额度或分类原因时为单行中文说明（不附 `/login`/`/model`）；否则为 `hint`（如有）加 `errorMessage`（为空时 `Request error`） | `1` |
 | assistant `stopReason` 为 `aborted` | 不输出文本 | `errorMessage`，为空时 `Request aborted` | `1` |
 | assistant `stopReason` 为 `length` | 已生成的 text 块照常输出 | `Response was truncated: the model reached its output token limit.` | `1` |
 | 本地预算耗尽（turn / token / cost / wall-clock） | 已生成的 text 块照常输出 | `Request stopped: the <kind> budget was exhausted.` | `1` |

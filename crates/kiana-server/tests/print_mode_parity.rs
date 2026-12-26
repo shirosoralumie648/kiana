@@ -2069,3 +2069,363 @@ fn json_mode_awaits_stdout_backpressure_for_agent_events() {
         assert_eq!(host.state().dispose_calls, 1);
     });
 }
+
+#[test]
+fn text_mode_401_explains_key_without_secret() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![assistant_message(
+                None,
+                StopReason::Error,
+                Some("401 Unauthorized: invalid key sk-LIVESECRET123 image model does not support"),
+            )],
+        );
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            text_options(None),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        assert_eq!(
+            errors.lines(),
+            vec!["密钥无效或没有权限；请重新填写 API 密钥后重试。"]
+        );
+        assert!(io.writes().is_empty());
+    });
+}
+
+#[test]
+fn text_mode_vision_capability_error_explains_model_without_slash_commands() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![assistant_message(
+                None,
+                StopReason::Error,
+                Some(
+                    "model local-chat does not support the request: missing manifest:vision, adapter:vision",
+                ),
+            )],
+        );
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            text_options(None),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        let lines = errors.lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("当前模型不支持图片输入"));
+        assert!(!lines[0].contains("/model") && !lines[0].contains("请检查上游"));
+    });
+}
+
+#[test]
+fn text_mode_kiana_quota_and_fallback_keep_goldens() {
+    run(async {
+        for (raw, expected_len) in [
+            ("Kiana Cloud weekly quota reached (HTTP 429)", 1usize),
+            (
+                r#"{"error":{"code":401,"message":"Invalid API key sk-LIVESECRET"}}"#,
+                1,
+            ),
+        ] {
+            let session = MockSession::new(
+                None,
+                vec![assistant_message(None, StopReason::Error, Some(raw))],
+            );
+            let host = MockHost::new(session);
+            let io = Arc::new(CaptureStdout::default());
+            let errors = Arc::new(CaptureErrors::default());
+            let exit_code = run_print_mode_with_host_and_error_sink(
+                Arc::new(host),
+                text_options(None),
+                io.clone(),
+                errors.clone(),
+            )
+            .await;
+            assert_eq!(exit_code, 1);
+            let lines = errors.lines();
+            assert_eq!(lines.len(), expected_len, "{raw} -> {lines:?}");
+            assert!(
+                !lines[0].contains("LIVESECRET")
+                    && !lines[0].contains("/model")
+                    && !lines[0].contains("/login")
+            );
+            if raw.starts_with("Kiana Cloud") {
+                assert!(
+                    lines[0].contains("本周") && lines[0].contains("kiana devices usage"),
+                    "{}",
+                    lines[0]
+                );
+            }
+            assert!(io.writes().is_empty());
+        }
+    });
+}
+
+#[test]
+fn hook_failure_warnings_reach_stderr_in_text_and_json_result_but_not_json_stdout() {
+    run(async {
+        for mode in [PrintOutputMode::Text, PrintOutputMode::JsonResult] {
+            let session = MockSession::new(
+                None,
+                vec![assistant_message(Some("done"), StopReason::Stop, None)],
+            );
+            for _ in 0..20 {
+                session.queue_event(AgentSessionEvent::HookNotification {
+                    message: "project command hook `./missing.sh` exited with status 127"
+                        .to_string(),
+                    level: "warning".to_string(),
+                    hook_event: "PreToolUse".to_string(),
+                });
+            }
+            session.queue_event(AgentSessionEvent::HookNotification {
+                message: "just an info notice".to_string(),
+                level: "info".to_string(),
+                hook_event: "PreToolUse".to_string(),
+            });
+            session.queue_event(AgentSessionEvent::AgentSettled { aborted: false });
+            let host = MockHost::new(session.clone());
+            let io = Arc::new(CaptureStdout::default());
+            let errors = Arc::new(CaptureErrors::default());
+            let mut options = text_options(Some("go"));
+            options.mode = mode;
+
+            let exit_code = run_print_mode_with_host_and_error_sink(
+                Arc::new(host),
+                options,
+                io.clone(),
+                errors.clone(),
+            )
+            .await;
+            assert_eq!(exit_code, 0);
+            let stderr_lines = errors.lines();
+            let hook_lines: Vec<_> = stderr_lines
+                .iter()
+                .filter(|line| line.contains("PreToolUse"))
+                .collect();
+            assert_eq!(hook_lines.len(), 1, "{stderr_lines:?}");
+            assert!(hook_lines[0].contains("missing.sh"));
+            assert!(hook_lines[0].contains("status 127"));
+            assert_eq!(stderr_lines.len(), 2, "{stderr_lines:?}");
+            assert!(
+                stderr_lines
+                    .iter()
+                    .all(|l| !l.contains("just an info notice"))
+            );
+            if mode == PrintOutputMode::JsonResult {
+                let stdout = io.writes().join("");
+                assert!(!stdout.contains("hook_notification"), "{stdout}");
+            }
+        }
+
+        // stream-json 模式：JSON 行里本来就带 hook_notification。
+        let session = MockSession::new(
+            Some(session_header()),
+            vec![assistant_message(Some("done"), StopReason::Stop, None)],
+        );
+        session.queue_event(AgentSessionEvent::HookNotification {
+            message: "project command hook `sh missing.sh` timed out after 2s".to_string(),
+            level: "warning".to_string(),
+            hook_event: "PreToolUse".to_string(),
+        });
+        let host = MockHost::new(session.clone());
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            json_options(vec!["hi"]),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        assert_eq!(exit_code, 0);
+        assert!(
+            io.writes()
+                .iter()
+                .any(|line| line.contains("hook_notification")
+                    && line.contains("timed out after 2s")),
+            "{:?}",
+            io.writes()
+        );
+    });
+}
+
+// ============================================================================
+// loopDetected 硬停：-p 不能静默成功（#426）
+// ============================================================================
+
+fn loop_detected_assistant() -> AgentMessage {
+    let mut message = assistant_message(
+        Some("I will run one more check"),
+        StopReason::Error,
+        Some(
+            "The loop guard (loopDetected) stopped this run because tool `bash` called with identical arguments 6 times in a row. Stopped action: bash(make check) (repeated 6 times). Reply \"继续\" (continue) to allow this action and keep going.",
+        ),
+    );
+    if let AgentMessage::Standard(Message::Assistant(assistant)) = &mut message {
+        assistant.raw_stop_reason = Some("loopDetected".to_string());
+    }
+    message
+}
+
+#[test]
+fn text_mode_loop_guard_stop_exits_nonzero_and_writes_reason_to_stderr() {
+    run(async {
+        let session = MockSession::new(None, vec![loop_detected_assistant()]);
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            text_options(Some("check CI")),
+            io.clone() as Arc<dyn RawStdout>,
+            errors.clone() as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_ne!(exit_code, 0, "loopDetected stop must not exit 0");
+        assert_eq!(exit_code, 1);
+        let stderr = errors.lines().join("\n");
+        assert!(stderr.contains("loop guard"), "{stderr}");
+        assert!(stderr.contains("6 times"), "{stderr}");
+    });
+}
+
+#[test]
+fn json_result_mode_loop_guard_stop_reports_error_subtype_and_reason() {
+    run(async {
+        let session = MockSession::new(None, vec![loop_detected_assistant()]);
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            PrintModeOptions {
+                mode: PrintOutputMode::JsonResult,
+                initial_message: Some("check CI".to_string()),
+                ..Default::default()
+            },
+            io.clone() as Arc<dyn RawStdout>,
+            errors as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        let lines = io.writes();
+        let result: serde_json::Value =
+            kiana_json::parse_native(lines.last().expect("result line")).expect("result json");
+        assert_eq!(result["subtype"], "error_during_execution");
+        assert_ne!(result["subtype"], "success");
+        assert_eq!(result["stop_reason"], "error");
+        let text = result["result"].as_str().unwrap_or_default();
+        assert!(text.contains("loop guard"), "{text}");
+        assert!(text.contains("loopDetected"), "{text}");
+        assert!(text.contains("bash(make check)"), "{text}");
+    });
+}
+
+#[test]
+fn text_mode_recovers_after_a_historical_loop_guard_stop() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![
+                loop_detected_assistant(),
+                assistant_message(Some("recovered"), StopReason::Stop, None),
+            ],
+        );
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            text_options(Some("继续")),
+            io.clone() as Arc<dyn RawStdout>,
+            errors.clone() as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 0, "a later successful turn must not stay failed");
+        assert_eq!(io.writes(), vec!["recovered\n"]);
+        assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+    });
+}
+
+#[test]
+fn json_result_mode_recovers_after_a_historical_loop_guard_stop() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![
+                loop_detected_assistant(),
+                assistant_message(Some("recovered"), StopReason::Stop, None),
+            ],
+        );
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            PrintModeOptions {
+                mode: PrintOutputMode::JsonResult,
+                initial_message: Some("继续".to_string()),
+                ..Default::default()
+            },
+            io.clone() as Arc<dyn RawStdout>,
+            errors as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 0, "a later successful turn must not stay failed");
+        let lines = io.writes();
+        let result: serde_json::Value =
+            kiana_json::parse_native(lines.last().expect("result line")).expect("result json");
+        assert_eq!(result["subtype"], "success");
+        assert_eq!(result["stop_reason"], "stop");
+        assert_eq!(result["result"], "recovered");
+    });
+}
+
+#[test]
+fn text_mode_loop_guard_stop_with_trailing_tool_result_still_exits_one() {
+    run(async {
+        let tool_result =
+            AgentMessage::Standard(Message::ToolResult(kiana_ai::types::ToolResultMessage {
+                role: kiana_ai::types::ToolResultRole::ToolResult,
+                tool_call_id: "call_1".to_string(),
+                tool_name: "bash".to_string(),
+                content: Vec::new(),
+                details: None,
+                usage: None,
+                nested_calls: None,
+                is_error: true,
+                timestamp: 0,
+                duration_ms: None,
+            }));
+        let session = MockSession::new(None, vec![loop_detected_assistant(), tool_result]);
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            text_options(Some("继续")),
+            io.clone() as Arc<dyn RawStdout>,
+            errors.clone() as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        assert!(io.writes().is_empty());
+        let stderr = errors.lines().join("\n");
+        assert!(stderr.contains("loop guard"), "{stderr}");
+        assert!(stderr.contains("loopDetected"), "{stderr}");
+    });
+}

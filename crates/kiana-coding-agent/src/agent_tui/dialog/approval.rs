@@ -2,6 +2,58 @@
 //! truncated preview, a worker card or a generic extension question.
 use super::*;
 use kiana_policy::PermissionRequest;
+use kiana_tui::keys::decode_printable_key;
+
+pub(super) const APPROVE_COOLDOWN: Duration = Duration::from_millis(400);
+pub(in crate::agent_tui) const IDLE_HOLD: Duration = Duration::from_millis(700);
+const PASTE_HOLD: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+pub(super) struct ApprovalGuard {
+    start: Option<Instant>,
+    pub(super) engaged: bool,
+    paste_at: Option<Instant>,
+    pub(super) draft_preview: String,
+    pub(super) banner: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::agent_tui) enum DraftRoute {
+    Card,
+    Draft,
+    Engage,
+    Swallow,
+}
+
+fn is_paste(key: &str) -> bool {
+    key.contains("\x1b[200~")
+}
+
+fn is_approve_key(key: &str) -> bool {
+    matches!(key, "1" | "2" | "y" | "Y") || matches_key(key, "enter")
+}
+
+pub(in crate::agent_tui) fn draft_typing_key(key: &str) -> bool {
+    is_paste(key)
+        || decode_printable_key(key).is_some()
+        || !key.chars().any(char::is_control)
+        || [
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "ctrl+u",
+            "ctrl+w",
+            "home",
+            "end",
+        ]
+        .iter()
+        .any(|name| matches_key(key, name))
+}
+
+pub(in crate::agent_tui) fn type_draft_key(draft: &mut Editor, key: &str) {
+    draft.key(key);
+}
 
 // Translate only complete policy messages that we recognize. A custom policy
 // can add conditions, so an approximate match must never replace the reason.
@@ -26,6 +78,7 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
     }
     match raw {
         "write is outside the workspace" => "将写入工作区以外的文件。",
+        "read is outside the workspace" => "将读取工作区以外的路径。",
         "write targets a protected subdirectory (.git/.kiana)" => "将写入受保护的目录（.git 或 .kiana）。",
         "write analysis is incomplete, so the target cannot be proven to be inside the workspace" => "无法确认所有写入路径都在工作区内。",
         "shell command is dangerous or its analysis is incomplete; it cannot be proven to stay inside the workspace" => "命令可能有危险或无法完整分析，无法确认操作范围仅限工作区。",
@@ -40,9 +93,17 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
 pub(super) struct Scope {
     pub(super) project: bool,
     pub(super) prefix: Option<String>,
+    pub(super) network: bool,
     request: Option<PermissionRequest>,
     pub(super) editing: bool,
     pub(super) invalid: bool,
+    pub(super) read_directory: Option<String>,
+}
+
+fn domain_summary(reason: &str) -> Option<&str> {
+    let rest = reason.split_once("将访问的网站：")?.1;
+    let summary = rest.split(['。', '\n']).next().unwrap_or_default().trim();
+    (!summary.is_empty()).then_some(summary)
 }
 
 impl Scope {
@@ -55,11 +116,38 @@ impl Scope {
 
     pub(super) fn options(&mut self, reason: &str, source: &Value, locale: Locale) -> Vec<Value> {
         let retry = reason.starts_with("沙箱拦下了这条命令");
+        if source["allowProject"] == true
+            && source["allowSession"] == true
+            && source["worker"] != true
+            && source["dangerous"] != true
+            && !retry
+            && let Some(summary) = domain_summary(reason)
+        {
+            self.network = true;
+            return vec![
+                json!({"label":locale.text("native.approval.domain_once"),"description":locale.text("native.approval.domain_once_detail")}),
+                json!({"label":locale.format("native.approval.domain_session", &[("summary", summary)]),"description":locale.text("native.approval.domain_session_detail")}),
+                json!({"label":locale.format("native.approval.domain_project", &[("summary", summary)]),"description":locale.text("native.approval.domain_project_detail")}),
+                json!({"label":locale.text("native.approval.domain_decline"),"description":locale.text("native.approval.decline_detail")}),
+            ];
+        }
         let mut options = vec![if retry {
             json!({"label":locale.text("native.approval.retry"),"description":locale.text("native.approval.retry_detail")})
         } else {
             json!({"label":locale.text("native.approval.once"),"description":locale.text("native.approval.once_detail")})
         }];
+        if let Some(dir) = source["readDirectory"].as_str().filter(|d| !d.is_empty())
+            && source["worker"] != true
+            && source["dangerous"] != true
+            && source["builtin"] != false
+        {
+            self.read_directory = Some(dir.to_owned());
+            return vec![
+                json!({"label":"只读这个文件","description":"仅允许本次读取这个目标，不记住授权"}),
+                json!({"label":"本会话可以读这个文件夹","description":format!("本次会话内读取 {dir} 下的文件不再询问；切换权限档位或退出会清除")}),
+                json!({"label":locale.text("native.approval.decline"),"description":locale.text("native.approval.decline_detail")}),
+            ];
+        }
         if source["allowSession"] == true && source["worker"] != true && source["dangerous"] != true
         {
             let request = PermissionRequest::from_tool_call(
@@ -111,7 +199,48 @@ impl Dialog {
         }
     }
 
-    pub(super) fn approval_key(&mut self, key: &str) -> Option<Value> {
+    pub(super) fn present(&mut self, now: Instant) {
+        self.guard.start.get_or_insert(now);
+    }
+
+    pub(in crate::agent_tui) fn engage(&mut self, now: Instant) {
+        self.guard.engaged = true;
+        self.guard.start = Some(now.checked_sub(APPROVE_COOLDOWN).unwrap_or(now));
+    }
+
+    pub(in crate::agent_tui) fn deferred_route(
+        &self,
+        key: &str,
+        last_typed: Option<Instant>,
+        now: Instant,
+    ) -> DraftRoute {
+        if self.action.is_none()
+            || self.scope.project
+            || self.feedback
+            || self.scope.editing
+            || self.guard.engaged
+        {
+            return DraftRoute::Card;
+        }
+        if matches_key(key, "escape") || matches_key(key, "ctrl+c") {
+            return DraftRoute::Card;
+        }
+        if is_paste(key) {
+            return DraftRoute::Draft;
+        }
+        if !last_typed.is_some_and(|t| now.saturating_duration_since(t) < IDLE_HOLD) {
+            return DraftRoute::Card;
+        }
+        if matches_key(key, "tab") {
+            DraftRoute::Engage
+        } else if draft_typing_key(key) {
+            DraftRoute::Draft
+        } else {
+            DraftRoute::Swallow
+        }
+    }
+
+    pub(super) fn approval_key(&mut self, key: &str, now: Instant) -> Option<Value> {
         let is = |s| matches_key(key, s);
         if self.scope.editing {
             self.edit_prefix(key);
@@ -130,27 +259,54 @@ impl Dialog {
             }
             return None;
         }
+        let start = *self.guard.start.get_or_insert(now);
+        if is_paste(key) {
+            self.guard.paste_at = Some(now);
+            return None;
+        }
+        let cooling = now.saturating_duration_since(start) < APPROVE_COOLDOWN;
+        // 按网站放行的卡有四个选项，“3”是“这个项目一直允许”，也要等一会儿才收。
+        let network = self.scope.network && self.count() == 4;
+        if cooling && (is_approve_key(key) || (network && key == "3")) {
+            return None;
+        }
+        if !cooling
+            && is("enter")
+            && self
+                .guard
+                .paste_at
+                .is_some_and(|t| now.saturating_duration_since(t) < PASTE_HOLD)
+        {
+            return None;
+        }
         let end = self.count().saturating_sub(1);
         if is("up") || is("down") || is("shift+tab") {
             self.selected = menu::cycle(self.selected, self.count(), is("down"));
-        } else if is("tab") || matches!(key, "3" | "n" | "N") {
+        } else if is("tab") || matches!(key, "n" | "N") || key == (if network { "4" } else { "3" })
+        {
             self.feedback = true;
             self.selected = end;
         } else if key == "e"
             && let Some(prefix) = &self.scope.prefix
         {
             self.scope.editing = true;
-            self.input = Editor::new(prefix);
-        } else {
-            let choice = match key {
-                "1" | "y" | "Y" => 0,
-                "2" if end == 2 => 1,
-                _ if is("enter") => self.selected,
-                _ => return None,
-            };
+            self.input = Editor::new(prefix.clone());
+        } else if matches!(key, "1" | "y" | "Y") {
+            self.selected = 0;
+        } else if key == "2" && (end == 2 || network) {
+            self.selected = 1;
+        } else if key == "3" && network {
+            self.selected = 2;
+        } else if is("enter") {
+            let choice = self.selected;
             let mut result = match choice {
-                0 => json!({"decision":"accept"}),
+                0 if end > 0 => json!({"decision":"accept"}),
+                1 if end == 2 && self.scope.read_directory.is_some() => {
+                    json!({"decision":"acceptForSession","readDirectory":true})
+                }
                 1 if end == 2 => json!({"decision":"acceptForSession"}),
+                1 if network => json!({"decision":"acceptForSession"}),
+                2 if network => json!({"decision":"acceptForProject"}),
                 _ => json!({"decision":"decline"}),
             };
             if choice == 1
@@ -163,4 +319,74 @@ impl Dialog {
         }
         None
     }
+
+    pub(in crate::agent_tui) fn note_draft(&mut self, text: &str) {
+        if self.action.is_none() || self.scope.project {
+            return;
+        }
+        self.guard.banner = true;
+        self.guard.draft_preview = text.replace('\n', " ");
+    }
+
+    pub(super) fn finish_frame(
+        &self,
+        mut context: Vec<String>,
+        lines: Vec<String>,
+        top: usize,
+        width: usize,
+        t: Theme,
+    ) -> Vec<String> {
+        if self.guard.banner && !self.scope.project {
+            let w = width.saturating_sub(4).max(2);
+            let note = t.ink(
+                Hint,
+                &clip("有一条等你批准：打字先记入输入框，Tab 切到审批卡", w),
+            );
+            let mut banner = vec![];
+            if !self.guard.draft_preview.is_empty() {
+                banner.push(t.ink(
+                    Hint,
+                    &format!("  草稿：{}", clip(&self.guard.draft_preview, w)),
+                ));
+            }
+            banner.push(note);
+            let excess = banner.len().saturating_sub(top);
+            banner.drain(..excess);
+            let keep = top - banner.len();
+            context.truncate(keep);
+            while context.len() < keep {
+                context.push(String::new());
+            }
+            context.extend(banner);
+        } else {
+            context.resize(top, String::new());
+        }
+        context.extend(lines);
+        context
+    }
 }
+
+pub(super) fn read_action(
+    p: &Value,
+    source: &Value,
+    cwd: &str,
+) -> Option<(String, String, String)> {
+    let tool = p["tool"].as_str()?;
+    let target = p["arguments"]["path"].as_str().unwrap_or(".");
+    let op = match tool {
+        "grep" | "find" => format!(
+            "{target}\n{}",
+            kiana_json::js_object::stringify(&p["arguments"])
+        ),
+        _ => target.to_owned(),
+    };
+    let header = if p["readMentioned"] == true || source["readMentioned"] == true {
+        format!("你提到的文件 · {tool}")
+    } else {
+        format!("读取工作区外路径 · {tool}")
+    };
+    Some((header, p["cwd"].as_str().unwrap_or(cwd).to_owned(), op))
+}
+
+#[cfg(test)]
+mod tests;

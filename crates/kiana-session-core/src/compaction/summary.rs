@@ -361,6 +361,7 @@ pub async fn complete_summarization(
     // Result 表达：错误写入旁路，返回一条 aborted 哨兵消息终止重试。
     let produce_options = clone_simple_stream_options(&request_options);
     let produce_model = model.clone();
+    let context = kiana_ai::api::input_projection::project_transcript_for_model(model, context);
     let produce_context = context.clone();
     let produce_stream_fn = stream_fn.clone();
     let produce_hard_error = Arc::clone(&hard_error);

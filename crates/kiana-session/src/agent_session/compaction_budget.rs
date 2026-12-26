@@ -227,7 +227,7 @@ fn retain_requests(
     if from_extension {
         return HashSet::new();
     }
-    let ids: Vec<_> = projection
+    let candidates: Vec<_> = projection
         .entries
         .iter()
         .rev()
@@ -238,18 +238,21 @@ fn retain_requests(
                 })
         })
         .take(3)
-        // A deliberate small keepRecentTokens or a giant single paste
-        // must not put the whole prefix back after a successful summary.
-        .take_while(|e| {
-            let cost = estimate_tokens(&e.messages[0]);
-            let Some(left) = remaining.checked_sub(cost) else {
-                return false;
-            };
-            remaining = left;
-            true
-        })
-        .map(|e| e.source_entry.id().to_owned())
         .collect();
+    // #475: the most recent user message is never summarized away by compaction,
+    // regardless of keepRecentTokens. Older requests still respect that budget.
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(latest) = candidates.first() {
+        ids.push(latest.source_entry.id().to_owned());
+    }
+    for entry in candidates.iter().skip(1) {
+        let cost = estimate_tokens(&entry.messages[0]);
+        let Some(left) = remaining.checked_sub(cost) else {
+            break;
+        };
+        remaining = left;
+        ids.push(entry.source_entry.id().to_owned());
+    }
     if work.is_none()
         && !ids.is_empty()
         && let Some(details) = result.details.as_mut().and_then(|d| d.as_object_mut())

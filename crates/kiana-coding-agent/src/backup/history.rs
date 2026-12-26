@@ -19,7 +19,7 @@ use std::{
 pub(super) struct Call {
     id: String,
     name: String,
-    arguments: Value,
+    pub(super) arguments: Value,
 }
 
 #[derive(Serialize, Deserialize)]

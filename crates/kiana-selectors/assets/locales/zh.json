@@ -464,6 +464,7 @@
     "native.approval.worker_command": "成员请求运行命令",
     "native.approval.file": "请求修改文件",
     "native.approval.mcp": "请求调用 MCP 工具 · {{tool}}",
+    "native.approval.tool": "请求调用工具 · {{tool}}",
     "native.approval.search": "请求搜索网页",
     "native.approval.fetch": "请求读取网页",
     "native.approval.danger": "高风险 · {{title}}",
@@ -483,7 +484,14 @@
     "native.approval.session_detail": "同一工具和目标，切换权限后清除",
     "native.approval.decline": "3 拒绝并说明原因",
     "native.approval.decline_detail": "不执行本次操作",
-    "native.approval.shortcut": "1/Y 允许   3/N 说明   Enter 确认   Esc 拒绝",
+    "native.approval.domain_once": "1 仅这一次",
+    "native.approval.domain_once_detail": "本次按这些网站放行，不记住规则",
+    "native.approval.domain_session": "2 本会话允许 {{summary}}",
+    "native.approval.domain_session_detail": "只记在当前会话，可在 /permissions 撤销",
+    "native.approval.domain_project": "3 这个项目一直允许 {{summary}}",
+    "native.approval.domain_project_detail": "写入项目 .kiana/settings.local.json，可在 /permissions 撤销",
+    "native.approval.domain_decline": "4 拒绝并说明原因",
+    "native.approval.shortcut": "1/Y 选中   3/N 说明   Enter 确认   Esc 拒绝",
     "native.approval.reason_input": "填写拒绝理由，发送给模型",
     "native.approval.reason_keys": "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
     "native.approval.reveal": "放大终端查看请求",
@@ -600,6 +608,6 @@
     "native.work.division": "查看分工",
     "native.work.agenda": "个人待办",
     "native.approval.reason_keys_short": "Enter 拒绝   Tab 返回",
-    "native.approval.shortcut_short": "1/Y 允许   3/N 说明   Enter   Esc"
+    "native.approval.shortcut_short": "1/Y 选中   3/N 说明   Enter   Esc"
   }
 }

@@ -663,6 +663,7 @@ async fn run_azure_inner(
         options.base.max_retries,
         options.base.max_retry_delay_ms,
         true,
+        options.base.on_retry.clone(),
     )
     .await;
     let response = response.map_err(|error| AzureRunError {

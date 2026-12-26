@@ -211,11 +211,21 @@ fn domain_rule_matches(host: &str, decision: &RuleDecision, request: &Permission
         return *decision != RuleDecision::Allow && is_web_fetch_tool(&request.tool_name);
     };
     let content_host = domain_content_host(request);
+    let inferred = (*decision != RuleDecision::Allow
+        && request.action == ActionKind::Execute
+        && request.network)
+        .then(|| super::network_domains::suggest_network_domains(request))
+        .flatten();
     let mut hosts = request
         .hosts
         .iter()
         .map(String::as_str)
-        .chain(content_host.as_deref());
+        .chain(content_host.as_deref())
+        .chain(
+            inferred
+                .iter()
+                .flat_map(|suggestion| suggestion.patterns.iter().map(String::as_str)),
+        );
     let matches = |target| domain_matches(&pattern, target);
     match (decision, request.action) {
         (RuleDecision::Allow, ActionKind::Network) => {

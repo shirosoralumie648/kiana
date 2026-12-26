@@ -58,6 +58,9 @@ pub(super) fn apply_budget(
     max_chars: Option<usize>,
     source_path: Option<&Path>,
 ) {
+    if tool_name == "web_fetch" {
+        return;
+    }
     if result.content.is_empty()
         || result
             .content

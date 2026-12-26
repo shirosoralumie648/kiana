@@ -8,11 +8,37 @@ pub(super) struct Progress {
     retry: Option<String>,
     running: usize,
     calls: usize,
+    hook_running: usize,
+    hook_wait: Option<String>,
 }
 
 impl Progress {
     pub(super) fn update(&mut self, packet: &Value) {
         let kind = packet["type"].as_str().unwrap_or_default();
+        match kind {
+            "hook_started" => {
+                self.hook_running += 1;
+                let label = packet["statusMessage"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let event = packet["hookEvent"].as_str().unwrap_or("hook");
+                        format!("{event} 钩子")
+                    });
+                self.hook_wait = Some(format!("正在等钩子 {label}"));
+                return;
+            }
+            "hook_finished" => {
+                self.hook_running = self.hook_running.saturating_sub(1);
+                if self.hook_running == 0 {
+                    self.hook_wait = None;
+                }
+                return;
+            }
+            _ => {}
+        }
         let phase = match kind {
             "message_update" => match packet["assistantMessageEvent"]["type"].as_str() {
                 Some("thinking_start" | "thinking_delta") => "正在思考",
@@ -49,6 +75,11 @@ impl Progress {
     pub(super) fn label(&self, width: usize) -> String {
         if width < 40 {
             return String::new();
+        }
+        if self.hook_running > 0
+            && let Some(wait) = &self.hook_wait
+        {
+            return format!("{wait}  ");
         }
         if let Some(label) = &self.retry {
             return format!("{label}  ");
@@ -91,5 +122,17 @@ mod tests {
             "上游限流，正在第 2 次重试，约 2 秒后再请求"
         );
         assert!(progress.label(35).is_empty());
+    }
+
+    #[test]
+    fn long_running_hook_shows_waiting_label_until_finished() {
+        let mut progress = Progress::default();
+        progress.update(&json!({"type":"hook_started","hookEvent":"PreToolUse","statusMessage":"running linters"}));
+        assert_eq!(progress.label(80).trim(), "正在等钩子 running linters");
+        progress.update(&json!({"type":"hook_started","hookEvent":"PostToolUse"}));
+        progress.update(&json!({"type":"hook_finished","hookEvent":"PreToolUse"}));
+        assert!(progress.label(80).contains("正在等钩子 PostToolUse 钩子"));
+        progress.update(&json!({"type":"hook_finished","hookEvent":"PostToolUse"}));
+        assert!(!progress.label(80).contains("正在等钩子"));
     }
 }

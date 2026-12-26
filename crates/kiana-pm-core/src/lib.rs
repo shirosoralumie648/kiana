@@ -10,8 +10,10 @@ pub use advice::{Advice, Proposal};
 pub use brief::WorkProposal;
 pub use planner::PlanReview;
 mod conversation;
+mod criteria;
 mod delivery;
 mod history;
+pub mod reasons;
 mod routing;
 mod store;
 
@@ -145,6 +147,10 @@ pub enum Action {
         project: String,
         #[serde(default)]
         confirmed: bool,
+        /// Only used to supply criteria for a queued ticket waiting on
+        /// `needs_criteria`; ignored or rejected for ordinary dispatches.
+        #[serde(default)]
+        acceptance_criteria: Vec<String>,
     },
     ClearHistory {
         project: String,
@@ -211,6 +217,12 @@ pub struct Ticket {
     pub ticket_id: Option<String>,
     pub approvals: Vec<WorkApproval>,
     pub receipt: Option<Value>,
+    /// 固定失败原因类别，例如 `model_auth_failed`；不保存上游原始报错。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    /// 与 `reason_code` 对应的固定中文文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Set only for a PM stop sent to an assigned device. An executor can also
     /// terminate a run itself, in which case there is no outstanding cancellation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +287,14 @@ impl Desk {
                 if t.state == State::Queued && t.device.is_none() {
                     view["choices"] = json!(t.choices(devices));
                 }
+                view["criteriaAuto"] = json!(
+                    t.acceptance_criteria
+                        .iter()
+                        .map(
+                            |c| kiana_protocol::mesh_sync::relay::work::criterion_auto_checkable(c)
+                        )
+                        .collect::<Vec<_>>()
+                );
                 view
             })
             .collect();

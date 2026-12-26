@@ -16,6 +16,7 @@ use kiana_ai::types::{
     Context, ImageContent, ImageKind, Message, Model, ModelInputModality, SimpleStreamOptions,
     UserContent, UserContentBlock, UserMessage, UserRole,
 };
+use kiana_ai::utils::estimate::estimate_text_tokens;
 use kiana_ai::utils::transcript::normalize_context;
 use kiana_session::agent_session::stream_simple_stream_fn;
 use tokio_util::sync::CancellationToken;
@@ -181,6 +182,216 @@ async fn session_wrapper_applies_policy_to_custom_stream_fn() {
             seen,
             Some(Some(777)),
             "the wrapper must run the request policy and write the planned output budget"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 记录自定义 stream_fn 调用次数与 wrapper 写回的 `max_tokens`。
+fn recording_stream() -> (
+    kiana_agent_core::types::StreamFn,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Option<Option<u64>>>>,
+) {
+    use kiana_ai::event_stream::{
+        AssistantMessageEventStream, create_assistant_message_event_stream,
+    };
+    use kiana_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    use kiana_ai::types::{AssistantMessageEvent, DoneReason};
+
+    fn message_stream(text: &str) -> AssistantMessageEventStream {
+        let message = faux_assistant_message(text, FauxAssistantMessageOptions::default());
+        let stream = create_assistant_message_event_stream();
+        let _ = stream.push(AssistantMessageEvent::Done {
+            reason: DoneReason::Stop,
+            message: Box::new(message.clone()),
+        });
+        stream.end(message);
+        stream
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_max_tokens = Arc::new(std::sync::Mutex::new(None));
+    let calls_for_stream = Arc::clone(&calls);
+    let max_tokens_for_stream = Arc::clone(&seen_max_tokens);
+    let stream: kiana_agent_core::types::StreamFn = Arc::new(move |_model, _context, options| {
+        calls_for_stream.fetch_add(1, Ordering::SeqCst);
+        *max_tokens_for_stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(options.and_then(|options| options.base.max_tokens));
+        Box::pin(async move { Ok(message_stream("ok")) })
+    });
+    (stream, calls, seen_max_tokens)
+}
+
+fn room_model() -> kiana_ai::providers::faux::FauxModelDefinition {
+    kiana_ai::providers::faux::FauxModelDefinition {
+        id: "room-model".to_string(),
+        context_window: Some(16_000),
+        max_tokens: Some(777),
+        ..Default::default()
+    }
+}
+
+/// 16K 窗口下让输入估算恰好为 14975 token（16000 - 14975 - 1024 = 1）的提示词。
+///
+/// 会话启动后会编译系统提示词并计入输入估算，所以用户文本长度要按系统提示词的估算
+/// token 动态扣减，不能写死字符数。
+fn prompt_filling_input(harness: &common::Harness, target_input_tokens: u64) -> (String, u64, u64) {
+    let system_prompt = harness.session.system_prompt();
+    let system_tokens = estimate_text_tokens(&system_prompt);
+    let user_tokens = target_input_tokens
+        .checked_sub(system_tokens)
+        .expect("system prompt must leave room for user text");
+    // ASCII 'x' 每字符 20 units、70 units/token：estimate_text_tokens("x" * n) = ceil(20n/70)；
+    // 要得到恰好 user_tokens，最少字符数是 floor(7 * (user_tokens - 1) / 2) + 1。
+    let chars = (7 * (user_tokens - 1)) / 2 + 1;
+    let prompt = "x".repeat(chars as usize);
+    assert_eq!(estimate_text_tokens(&prompt), user_tokens);
+    (prompt, system_tokens, user_tokens)
+}
+
+/// 16K 窗口、输入估算 14975 token：预检只剩 1 个输出 token，旧行为会把 `max_tokens`
+/// 压到 1 仍发出请求。新行为先尝试自动压缩，仍放不下就零请求失败并说明占用构成。
+#[tokio::test]
+async fn insufficient_answer_room_compacts_before_sending_instead_of_tiny_max_tokens() {
+    use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+
+    run(async {
+        let (custom_stream, calls, seen_max_tokens) = recording_stream();
+        let harness = create_harness(HarnessOptions {
+            provider: Some("mock".to_string()),
+            models: Some(vec![room_model()]),
+            // 不启用内建工具，避免工具定义 token 随工具集变化影响输入估算。
+            initial_active_tool_names: Some(vec![]),
+            stream_fn: Some(custom_stream),
+            ..Default::default()
+        })
+        .await;
+        let (prompt, system_tokens, user_tokens) = prompt_filling_input(&harness, 14_975);
+
+        harness
+            .session
+            .prompt(prompt, PromptOptions::default())
+            .await
+            .expect("the run fails via an error assistant message, not a prompt error");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "must not send a request whose answer room is below the minimum"
+        );
+        let seen = *seen_max_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(seen, None, "custom stream must not be called at all");
+
+        let errors: Vec<String> = harness
+            .events_of_type("message_end")
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentSessionEvent::MessageEnd { message } => match message {
+                    kiana_agent_core::types::AgentMessage::Standard(
+                        kiana_ai::types::Message::Assistant(assistant),
+                    ) if assistant.stop_reason == kiana_ai::types::StopReason::Error => {
+                        assistant.error_message
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("context window")
+                    && error.contains(&format!("系统提示词 {system_tokens}"))
+                    && error.contains("工具说明 0")
+                    && error.contains(&format!("历史消息 {user_tokens}"))
+                    && error.contains("最低需要 777")
+                    && error.contains("已尝试自动压缩")
+            }),
+            "error must explain what fills the window: {errors:?}"
+        );
+        let compaction_ends = harness.events_of_type("compaction_end");
+        assert!(
+            compaction_ends.iter().any(|event| matches!(
+                event,
+                AgentSessionEvent::CompactionEnd {
+                    error_message: Some(message),
+                    ..
+                } if message.contains("上下文快满了")
+            )),
+            "must attempt auto-compaction before rejecting: {compaction_ends:?}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 自动压缩关闭且回答空间不足时：不压缩、不发请求，错误里说明压缩已关闭和占用构成。
+#[tokio::test]
+async fn insufficient_answer_room_with_compaction_disabled_reports_reason_without_request() {
+    use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+    use serde_json::json;
+
+    run(async {
+        let (custom_stream, calls, seen_max_tokens) = recording_stream();
+        let harness = create_harness(HarnessOptions {
+            provider: Some("mock".to_string()),
+            models: Some(vec![room_model()]),
+            settings: Some(common::settings_from_json(json!({
+                "permissions": {"mode": "bypass"},
+                "compaction": {"enabled": false}
+            }))),
+            initial_active_tool_names: Some(vec![]),
+            stream_fn: Some(custom_stream),
+            ..Default::default()
+        })
+        .await;
+        let (prompt, system_tokens, user_tokens) = prompt_filling_input(&harness, 14_975);
+
+        harness
+            .session
+            .prompt(prompt, PromptOptions::default())
+            .await
+            .expect("the run fails via an error assistant message, not a prompt error");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let seen = *seen_max_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(seen, None, "custom stream must not be called at all");
+
+        let errors: Vec<String> = harness
+            .events_of_type("message_end")
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentSessionEvent::MessageEnd { message } => match message {
+                    kiana_agent_core::types::AgentMessage::Standard(
+                        kiana_ai::types::Message::Assistant(assistant),
+                    ) if assistant.stop_reason == kiana_ai::types::StopReason::Error => {
+                        assistant.error_message
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("context window")
+                    && error.contains(&format!("系统提示词 {system_tokens}"))
+                    && error.contains(&format!("历史消息 {user_tokens}"))
+                    && error.contains("自动压缩已关闭")
+                    && error.contains("最低需要 777")
+            }),
+            "error must explain compaction is disabled and what fills the window: {errors:?}"
+        );
+        assert!(
+            harness.events_of_type("compaction_end").is_empty(),
+            "compaction disabled must not run compaction"
         );
         harness.cleanup();
     })

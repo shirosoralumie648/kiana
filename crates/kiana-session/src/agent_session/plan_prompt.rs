@@ -8,6 +8,7 @@ use kiana_ext_api::system_prompt::NormalizedBuildSystemPromptOptions;
 
 use super::super::{PlanStepStatus, SessionPlanState};
 use super::{EXIT_PLAN_MODE_NAME, TODO_WRITE_NAME, UPDATE_PLAN_NAME};
+use crate::agent_definition::builtin_prompts::PLAN_DRAFT_REQUIREMENTS;
 use crate::subagent::task_tool::TASK_TOOL_NAME;
 
 pub(in crate::agent_session) fn update_section(
@@ -78,9 +79,9 @@ pub(in crate::agent_session) fn reminder(
     let active = settings.plan_mode != PlanMode::Off && state.plan_mode;
     let mut section = String::new();
     if active {
-        section.push_str(
-            "You are in plan mode. Explore the workspace with read-only tools and draft an actionable plan. Include the files to change and how to verify the result.\n",
-        );
+        section.push_str(&format!(
+            "You are in plan mode. {PLAN_DRAFT_REQUIREMENTS}\n"
+        ));
         if declared(EXIT_PLAN_MODE_NAME) {
             section.push_str("Call `ExitPlanMode` when the plan is ready.\n");
         }

@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; img-src $CSP; style-src $CSP; script-src 'nonce-$NONCE'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; img-src $CSP data:; style-src $CSP; script-src 'nonce-$NONCE'; base-uri 'none'; form-action 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="stylesheet" href="$MEDIA/panel.css" />
@@ -121,6 +121,11 @@
         <button id="start" hidden></button>
       </section>
       <section id="planning-dialogs" aria-label="计划批准和问题" hidden></section>
+      <div class="row model-vision-buttons">
+        <button id="visionModel" type="button" hidden>换一个能看图的模型</button>
+        <button id="modelBack" type="button" hidden>切回原模型</button>
+      </div>
+      <div id="modelSwitchError" role="alert" hidden></div>
       <section id="messages" aria-label="对话"></section>
       <p id="stream" hidden></p>
       <div id="pending" role="status" hidden></div>

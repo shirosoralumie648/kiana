@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 
 use crate::fleet::{
     AgentId, AgentPatch, AgentSnapshot, CancelPolicy, Fleet, FleetEvent, FleetTask, MessageAnchor,
-    MessageKind, PatchOutcome, SpawnRequest, TaskSpec,
+    MessageDeliveryStatus, MessageKind, MessageWaitSummary, PatchOutcome, SpawnRequest, TaskSpec,
 };
 use crate::workflow::{GraphEdit, WorkflowEvent, WorkflowRun};
 
@@ -114,6 +114,47 @@ impl WorkEngine {
             MessageKind::Steer => fleet.steer(from, to, text, anchors)?,
         };
         Ok(id)
+    }
+
+    /// Queues a `Send` or `Steer` message and returns its delivery status,
+    /// including when the recipient mailbox is full.
+    pub fn fleet_send_tracked(
+        &self,
+        from: Option<AgentId>,
+        to: AgentId,
+        kind: MessageKind,
+        text: impl Into<String>,
+        anchors: Vec<MessageAnchor>,
+    ) -> Result<MessageDeliveryStatus, WorkEngineError> {
+        self.ensure_execution()?;
+        let fleet = self.fleet()?;
+        self.check_fleet_target(&fleet, to)?;
+        if let Some(sender) = from {
+            self.check_fleet_target(&fleet, sender)?;
+        }
+        let status = match kind {
+            MessageKind::Send => fleet.send_tracked(from, to, text, anchors)?,
+            MessageKind::Steer => fleet.steer_tracked(from, to, text, anchors)?,
+        };
+        Ok(status)
+    }
+
+    /// Returns delivery progress for a Fleet message by its original message ID.
+    pub fn fleet_message_status(
+        &self,
+        message_id: uuid::Uuid,
+    ) -> Result<MessageDeliveryStatus, WorkEngineError> {
+        Ok(self.fleet()?.message_delivery(message_id)?)
+    }
+
+    /// Returns the number of waiting messages and the oldest wait for a Fleet agent.
+    pub fn fleet_message_waiting(
+        &self,
+        agent: AgentId,
+    ) -> Result<MessageWaitSummary, WorkEngineError> {
+        let fleet = self.fleet()?;
+        self.check_fleet_target(&fleet, agent)?;
+        Ok(fleet.message_waiting(agent)?)
     }
 
     /// Applies or stages a configuration patch on a live Fleet agent.

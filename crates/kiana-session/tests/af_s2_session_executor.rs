@@ -1,19 +1,37 @@
 use crate::common;
 
-use std::{collections::BTreeSet, fs, path::Path, process::Command, rc::Rc};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::Path,
+    process::Command,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use kiana_ai::providers::faux::{FauxModelDefinition, FauxResponseStep, faux_tool_call};
-use kiana_ai::types::{ModelCost, StopReason};
+use kiana_agent_core::types::StreamFn;
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxModelDefinition, FauxResponseStep, faux_assistant_message,
+    faux_tool_call,
+};
+use kiana_ai::types::{AssistantMessage, ModelCost, StopReason};
 use kiana_ai::utils::transcript::get_current_system_prompt;
 use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_resources::system_prompt::PromptMode;
+use kiana_session::agent_session::AgentSession;
 use kiana_session::fleet::registry::RoleRegistry;
 use kiana_session::fleet::{
-    AgentStatus, Fleet, FleetAuthority, SessionFleetExecutor, SpawnRequest,
+    AgentStatus, Fleet, FleetAuthority, MessageDeliveryState, MessageDeliveryStatus, MessageKind,
+    SessionFleetExecutor, SpawnRequest,
 };
 use kiana_session::role_charter::RoleCharterAuthority;
 use kiana_session::subagent::{IsolationMode, ToolPermissionSet};
 use serde_json::json;
+use tokio::sync::Notify;
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_fleet_enforces_scope_and_inherits_parent_tool_rules() {
@@ -204,6 +222,649 @@ async fn maw_04_native_work_budget_rejects_an_unaffordable_request_before_provid
             fleet.read(admitted)
         );
         assert_eq!(harness.faux.state().call_count(), 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+fn message_of(step: FauxResponseStep) -> AssistantMessage {
+    let FauxResponseStep::Message(message) = step else {
+        unreachable!("expected a fixed faux response");
+    };
+    message
+}
+
+fn faux_error_response(message: &str) -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message(
+        "",
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some(message.into()),
+            ..Default::default()
+        },
+    ))
+}
+
+fn recording_factory(
+    seen: Arc<Mutex<Vec<Vec<String>>>>,
+    reply: AssistantMessage,
+) -> FauxResponseStep {
+    FauxResponseStep::message_factory(move |input| {
+        let reply = reply.clone();
+        let seen = seen.clone();
+        async move {
+            seen.lock()
+                .unwrap()
+                .push(common::user_texts_in_context(input.context.as_context()));
+            reply
+        }
+    })
+}
+
+async fn wait_delivery_state(
+    fleet: &Fleet,
+    message_id: uuid::Uuid,
+    expected: MessageDeliveryState,
+) -> MessageDeliveryStatus {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = fleet.message_delivery(message_id).unwrap();
+            if status.state == expected {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn gated_stream(
+    session: &AgentSession,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    calls: Arc<AtomicUsize>,
+) -> StreamFn {
+    let models = session.model_runtime().clone();
+    let base: StreamFn = Arc::new(move |model, context, options| {
+        let stream = models.stream_simple(
+            &model,
+            context.as_context(),
+            options.unwrap_or_default().into(),
+        );
+        Box::pin(async move { Ok(stream) })
+    });
+    Arc::new(move |model, context, options| {
+        let base = base.clone();
+        let started = started.clone();
+        let release = release.clone();
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if first {
+                started.notify_one();
+                release.notified().await;
+            }
+            base(model, context, options).await
+        })
+    })
+}
+
+async fn create_fleet_harness() -> common::Harness {
+    let harness = common::create_harness(common::HarnessOptions {
+        initial_active_tool_names: Some(vec!["read".into()]),
+        ..Default::default()
+    })
+    .await;
+    harness
+        .session
+        .set_permission_mode(PermissionMode::Workspace);
+    create_repository(harness.temp_dir.path());
+    harness
+}
+
+fn write_fleet_role(workspace: &Path, role: &str) {
+    let definitions = workspace.join(".kiana/agents");
+    fs::create_dir_all(&definitions).unwrap();
+    fs::write(
+        definitions.join(format!("{role}.md")),
+        format!(
+            "---\nid: {role}\npermission_mode: workspace\nisolation: shared\ntools: [read]\nwrite_scope: [seed.txt]\n---\nHandle follow-up messages.\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn fleet_authority() -> FleetAuthority {
+    FleetAuthority {
+        issuer: "test-session".into(),
+        model: "inherit".into(),
+        thinking: "off".into(),
+        rules: RoleCharterAuthority {
+            tools: ToolPermissionSet::all(),
+            write_scope: vec!["**".into()],
+            permission_mode: PermissionMode::Workspace,
+            max_turns: Some(8),
+            max_tokens: None,
+            max_budget_usd: None,
+            verification_checks: BTreeSet::new(),
+        },
+    }
+}
+
+fn fleet_with_stream(harness: &common::Harness, stream: StreamFn) -> Fleet {
+    let workspace = harness.temp_dir.path();
+    Fleet::new(
+        RoleRegistry::new(workspace, workspace.join("user-roles"), true),
+        workspace,
+        fleet_authority(),
+        Rc::new(SessionFleetExecutor::with_stream(
+            harness.session.clone(),
+            stream,
+        )),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_delivery_tracks_agent_queue_sent_and_reply() {
+    common::run(async {
+        let harness = create_fleet_harness().await;
+        let workspace = harness.temp_dir.path();
+        write_fleet_role(workspace, "helper");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stream = gated_stream(
+            &harness.session,
+            started.clone(),
+            release.clone(),
+            calls.clone(),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![
+            common::faux_text_response("first answer"),
+            recording_factory(
+                seen.clone(),
+                message_of(common::faux_text_response("second answer")),
+            ),
+        ]);
+        let fleet = fleet_with_stream(&harness, stream);
+        let agent = fleet
+            .spawn(SpawnRequest::new("helper", "initial task"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let queued = fleet
+            .send_tracked(None, agent, "follow-up please", Vec::new())
+            .unwrap();
+        assert_eq!(queued.state, MessageDeliveryState::Queued);
+        assert!(queued.queued_at_ms.is_some());
+        let agent_queued =
+            wait_delivery_state(&fleet, queued.message_id, MessageDeliveryState::AgentQueued).await;
+        assert!(agent_queued.agent_queued_at_ms.is_some());
+        assert!(agent_queued.sent_at_ms.is_none());
+        let waiting = fleet.message_waiting(agent).unwrap();
+        assert_eq!(waiting.waiting, 1);
+        assert_eq!(waiting.queued, 0);
+        assert_eq!(waiting.agent_queued, 1);
+        assert_eq!(waiting.oldest_queued_at_ms, queued.queued_at_ms);
+        assert!(waiting.oldest_waiting_ms.is_some());
+        assert_eq!(harness.faux.state().call_count(), 0);
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            fleet.message_delivery(queued.message_id).unwrap().state,
+            MessageDeliveryState::AgentQueued
+        );
+        assert_eq!(fleet.message_waiting(agent).unwrap().waiting, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        assert_eq!(harness.faux.state().call_count(), 0);
+        release.notify_one();
+        let state = tokio::time::timeout(Duration::from_secs(10), fleet.wait(agent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.status,
+            AgentStatus::Completed,
+            "{:?}",
+            fleet.read(agent)
+        );
+        let final_status = fleet.message_delivery(queued.message_id).unwrap();
+        assert_eq!(final_status.state, MessageDeliveryState::SentWithRequest);
+        assert!(final_status.queued_at_ms.is_some());
+        assert!(final_status.agent_queued_at_ms.is_some());
+        assert!(final_status.sent_at_ms.is_some());
+        assert_eq!(final_status.request_turn, Some(2));
+        let reply = final_status
+            .reply
+            .expect("assistant reply linked to the message");
+        assert_eq!(reply.turn, 2);
+        assert_eq!(reply.excerpt, "second answer");
+        assert!(reply.replied_at_ms > 0);
+        let waiting = fleet.message_waiting(agent).unwrap();
+        assert_eq!(waiting.waiting, 0);
+        assert!(waiting.oldest_waiting_ms.is_none());
+        let texts = seen.lock().unwrap().clone();
+        assert_eq!(texts.len(), 1);
+        assert!(
+            texts[0]
+                .iter()
+                .any(|text| text.contains("follow-up please"))
+        );
+        assert_eq!(harness.faux.state().call_count(), 2);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_steer_delivered_before_ordinary_follow_up() {
+    common::run(async {
+        let harness = create_fleet_harness().await;
+        let workspace = harness.temp_dir.path();
+        write_fleet_role(workspace, "helper");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stream = gated_stream(
+            &harness.session,
+            started.clone(),
+            release.clone(),
+            calls.clone(),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![
+            common::faux_text_response("first answer"),
+            recording_factory(
+                seen.clone(),
+                message_of(common::faux_text_response("steer acknowledged")),
+            ),
+            recording_factory(
+                seen.clone(),
+                message_of(common::faux_text_response("follow-up handled")),
+            ),
+        ]);
+        let fleet = fleet_with_stream(&harness, stream);
+        let agent = fleet
+            .spawn(SpawnRequest::new("helper", "initial task"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let ordinary = fleet
+            .send_tracked(None, agent, "ordinary follow-up", Vec::new())
+            .unwrap();
+        let steer = fleet
+            .steer_tracked(None, agent, "steer now", Vec::new())
+            .unwrap();
+        wait_delivery_state(
+            &fleet,
+            ordinary.message_id,
+            MessageDeliveryState::AgentQueued,
+        )
+        .await;
+        wait_delivery_state(&fleet, steer.message_id, MessageDeliveryState::AgentQueued).await;
+        let waiting = fleet.message_waiting(agent).unwrap();
+        assert_eq!(waiting.waiting, 2);
+        assert_eq!(waiting.queued, 0);
+        assert_eq!(waiting.agent_queued, 2);
+        assert_eq!(
+            waiting.oldest_queued_at_ms,
+            Some(
+                ordinary
+                    .queued_at_ms
+                    .unwrap()
+                    .min(steer.queued_at_ms.unwrap())
+            )
+        );
+        assert!(waiting.oldest_waiting_ms.is_some());
+        release.notify_one();
+        let state = tokio::time::timeout(Duration::from_secs(10), fleet.wait(agent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.status,
+            AgentStatus::Completed,
+            "{:?}",
+            fleet.read(agent)
+        );
+        let texts = seen.lock().unwrap().clone();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].iter().any(|text| text.contains("steer now")));
+        assert!(
+            !texts[0]
+                .iter()
+                .any(|text| text.contains("ordinary follow-up"))
+        );
+        let steer_position = texts[1]
+            .iter()
+            .position(|text| text.contains("steer now"))
+            .expect("steer message in the third request");
+        let ordinary_position = texts[1]
+            .iter()
+            .position(|text| text.contains("ordinary follow-up"))
+            .expect("ordinary message in the third request");
+        assert!(steer_position < ordinary_position);
+        let steer_status = fleet.message_delivery(steer.message_id).unwrap();
+        assert_eq!(steer_status.state, MessageDeliveryState::SentWithRequest);
+        assert_eq!(steer_status.request_turn, Some(2));
+        let steer_reply = steer_status.reply.expect("steer reply");
+        assert_eq!(steer_reply.turn, 2);
+        assert_eq!(steer_reply.excerpt, "steer acknowledged");
+        let ordinary_status = fleet.message_delivery(ordinary.message_id).unwrap();
+        assert_eq!(ordinary_status.state, MessageDeliveryState::SentWithRequest);
+        assert_eq!(ordinary_status.request_turn, Some(3));
+        let ordinary_reply = ordinary_status.reply.expect("ordinary reply");
+        assert_eq!(ordinary_reply.turn, 3);
+        assert_eq!(ordinary_reply.excerpt, "follow-up handled");
+        assert_eq!(fleet.message_waiting(agent).unwrap().waiting, 0);
+        assert_eq!(harness.faux.state().call_count(), 3);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_delivery_marks_connection_interrupted_after_request_sent() {
+    common::run(async {
+        let harness = create_fleet_harness().await;
+        let workspace = harness.temp_dir.path();
+        write_fleet_role(workspace, "helper");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stream = gated_stream(
+            &harness.session,
+            started.clone(),
+            release.clone(),
+            calls.clone(),
+        );
+        harness.set_responses(vec![
+            common::faux_text_response("first answer"),
+            faux_error_response("connection dropped"),
+        ]);
+        let fleet = fleet_with_stream(&harness, stream);
+        let agent = fleet
+            .spawn(SpawnRequest::new("helper", "initial task"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let queued = fleet
+            .send_tracked(None, agent, "follow-up after error", Vec::new())
+            .unwrap();
+        wait_delivery_state(&fleet, queued.message_id, MessageDeliveryState::AgentQueued).await;
+        release.notify_one();
+        let state = tokio::time::timeout(Duration::from_secs(10), fleet.wait(agent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status, AgentStatus::Failed, "{:?}", fleet.read(agent));
+        let interrupted = wait_delivery_state(
+            &fleet,
+            queued.message_id,
+            MessageDeliveryState::ConnectionInterrupted,
+        )
+        .await;
+        assert!(interrupted.agent_queued_at_ms.is_some());
+        assert!(interrupted.sent_at_ms.is_some());
+        assert_eq!(interrupted.request_turn, Some(2));
+        assert!(interrupted.reply.is_none());
+        assert_eq!(fleet.message_waiting(agent).unwrap().waiting, 0);
+        assert_eq!(harness.faux.state().call_count(), 2);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_delivery_marks_agent_ended_when_agent_exits_before_request() {
+    common::run(async {
+        let harness = create_fleet_harness().await;
+        let workspace = harness.temp_dir.path();
+        write_fleet_role(workspace, "helper");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stream = gated_stream(
+            &harness.session,
+            started.clone(),
+            release.clone(),
+            calls.clone(),
+        );
+        harness.set_responses(vec![faux_error_response("connection dropped")]);
+        let fleet = fleet_with_stream(&harness, stream);
+        let agent = fleet
+            .spawn(SpawnRequest::new("helper", "initial task"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let queued = fleet
+            .send_tracked(None, agent, "never sent", Vec::new())
+            .unwrap();
+        wait_delivery_state(&fleet, queued.message_id, MessageDeliveryState::AgentQueued).await;
+        release.notify_one();
+        let state = tokio::time::timeout(Duration::from_secs(10), fleet.wait(agent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status, AgentStatus::Failed, "{:?}", fleet.read(agent));
+        let ended =
+            wait_delivery_state(&fleet, queued.message_id, MessageDeliveryState::AgentEnded).await;
+        assert!(ended.queued_at_ms.is_some());
+        assert!(ended.agent_queued_at_ms.is_some());
+        assert!(ended.sent_at_ms.is_none());
+        assert!(ended.request_turn.is_none());
+        assert!(ended.reply.is_none());
+        assert_eq!(fleet.message_waiting(agent).unwrap().waiting, 0);
+        assert_eq!(harness.faux.state().call_count(), 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_pause_reclaims_agent_queued_messages_in_order_and_resumes_once() {
+    common::run(async {
+        let harness = create_fleet_harness().await;
+        let workspace = harness.temp_dir.path();
+        write_fleet_role(workspace, "helper");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stream = gated_stream(
+            &harness.session,
+            started.clone(),
+            release.clone(),
+            calls.clone(),
+        );
+        let fleet = fleet_with_stream(&harness, stream);
+        let agent = fleet
+            .spawn(SpawnRequest::new("helper", "initial task"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let alpha = fleet
+            .send_tracked(None, agent, "alpha follow-up", Vec::new())
+            .unwrap();
+        let beta = fleet
+            .send_tracked(None, agent, "beta follow-up", Vec::new())
+            .unwrap();
+        wait_delivery_state(&fleet, alpha.message_id, MessageDeliveryState::AgentQueued).await;
+        wait_delivery_state(&fleet, beta.message_id, MessageDeliveryState::AgentQueued).await;
+        tokio::time::timeout(Duration::from_secs(10), fleet.pause(agent))
+            .await
+            .unwrap()
+            .unwrap();
+        let alpha_queued =
+            wait_delivery_state(&fleet, alpha.message_id, MessageDeliveryState::Queued).await;
+        let beta_queued =
+            wait_delivery_state(&fleet, beta.message_id, MessageDeliveryState::Queued).await;
+        assert!(alpha_queued.agent_queued_at_ms.is_none());
+        assert!(beta_queued.agent_queued_at_ms.is_none());
+        assert!(alpha_queued.queued_at_ms.is_some());
+        assert!(beta_queued.queued_at_ms.is_some());
+        let waiting = fleet.message_waiting(agent).unwrap();
+        assert_eq!(waiting.waiting, 2);
+        assert_eq!(waiting.queued, 2);
+        assert_eq!(waiting.agent_queued, 0);
+        assert_eq!(
+            waiting.oldest_queued_at_ms,
+            Some(alpha.queued_at_ms.unwrap().min(beta.queued_at_ms.unwrap()))
+        );
+        assert!(waiting.oldest_waiting_ms.is_some());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![
+            recording_factory(
+                seen.clone(),
+                message_of(common::faux_text_response("resumed")),
+            ),
+            recording_factory(
+                seen.clone(),
+                message_of(common::faux_text_response("alpha reply")),
+            ),
+            recording_factory(
+                seen.clone(),
+                message_of(common::faux_text_response("beta reply")),
+            ),
+        ]);
+        fleet.resume(agent).unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(10), fleet.wait(agent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.status,
+            AgentStatus::Completed,
+            "{:?}",
+            fleet.read(agent)
+        );
+        assert_eq!(harness.faux.state().call_count(), 3);
+        let texts = seen.lock().unwrap().clone();
+        assert_eq!(texts.len(), 3);
+        assert!(!texts[0].iter().any(|text| text.contains("alpha follow-up")));
+        assert!(!texts[0].iter().any(|text| text.contains("beta follow-up")));
+        assert!(texts[1].iter().any(|text| text.contains("alpha follow-up")));
+        assert!(!texts[1].iter().any(|text| text.contains("beta follow-up")));
+        let alpha_position = texts[2]
+            .iter()
+            .position(|text| text.contains("alpha follow-up"))
+            .expect("alpha message in the third resumed request");
+        let beta_position = texts[2]
+            .iter()
+            .position(|text| text.contains("beta follow-up"))
+            .expect("beta message in the third resumed request");
+        assert!(alpha_position < beta_position);
+        let alpha_status = fleet.message_delivery(alpha.message_id).unwrap();
+        assert_eq!(alpha_status.state, MessageDeliveryState::SentWithRequest);
+        assert_eq!(alpha_status.request_turn, Some(3));
+        assert!(alpha_status.queued_at_ms.is_some());
+        assert!(alpha_status.agent_queued_at_ms.is_some());
+        assert!(alpha_status.sent_at_ms.is_some());
+        let alpha_reply = alpha_status.reply.expect("alpha reply");
+        assert_eq!(alpha_reply.turn, 3);
+        assert_eq!(alpha_reply.excerpt, "alpha reply");
+        let beta_status = fleet.message_delivery(beta.message_id).unwrap();
+        assert_eq!(beta_status.state, MessageDeliveryState::SentWithRequest);
+        assert_eq!(beta_status.request_turn, Some(4));
+        assert!(beta_status.queued_at_ms.is_some());
+        assert!(beta_status.agent_queued_at_ms.is_some());
+        assert!(beta_status.sent_at_ms.is_some());
+        let beta_reply = beta_status.reply.expect("beta reply");
+        assert_eq!(beta_reply.turn, 4);
+        assert_eq!(beta_reply.excerpt, "beta reply");
+        assert_eq!(fleet.message_waiting(agent).unwrap().waiting, 0);
+        let ids = fleet
+            .message_deliveries(Some(agent))
+            .into_iter()
+            .map(|status| status.message_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![alpha.message_id, beta.message_id]);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_engine_exposes_fleet_delivery_status_and_waiting() {
+    common::run(async {
+        let harness = create_fleet_harness().await;
+        let workspace = harness.temp_dir.path();
+        write_fleet_role(workspace, "helper");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_gate = started.clone();
+        let release_gate = release.clone();
+        harness.set_responses(vec![
+            FauxResponseStep::message_factory(move |_input| {
+                let started = started_gate.clone();
+                let release = release_gate.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    message_of(common::faux_text_response("first answer"))
+                }
+            }),
+            common::faux_text_response("second answer"),
+        ]);
+        let engine = harness.session.work_engine();
+        let fleet = engine.fleet().unwrap();
+        let agent = engine
+            .fleet_spawn(SpawnRequest::new("helper", "initial task"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let queued = engine
+            .fleet_send_tracked(
+                None,
+                agent,
+                MessageKind::Send,
+                "follow-up please",
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(queued.state, MessageDeliveryState::Queued);
+        let agent_queued =
+            wait_delivery_state(&fleet, queued.message_id, MessageDeliveryState::AgentQueued).await;
+        assert!(agent_queued.agent_queued_at_ms.is_some());
+        let status = engine.fleet_message_status(queued.message_id).unwrap();
+        assert_eq!(status.state, MessageDeliveryState::AgentQueued);
+        let waiting = engine.fleet_message_waiting(agent).unwrap();
+        assert_eq!(waiting.waiting, 1);
+        assert_eq!(waiting.queued, 0);
+        assert_eq!(waiting.agent_queued, 1);
+        assert_eq!(waiting.oldest_queued_at_ms, queued.queued_at_ms);
+        assert!(waiting.oldest_waiting_ms.is_some());
+        assert_eq!(harness.faux.state().call_count(), 0);
+        release.notify_one();
+        let state = tokio::time::timeout(Duration::from_secs(10), fleet.wait(agent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.status,
+            AgentStatus::Completed,
+            "{:?}",
+            fleet.read(agent)
+        );
+        let final_status = engine.fleet_message_status(queued.message_id).unwrap();
+        assert_eq!(final_status.state, MessageDeliveryState::SentWithRequest);
+        assert_eq!(final_status.request_turn, Some(2));
+        assert_eq!(final_status.reply.expect("reply").excerpt, "second answer");
+        let waiting = engine.fleet_message_waiting(agent).unwrap();
+        assert_eq!(waiting.waiting, 0);
+        assert!(waiting.oldest_waiting_ms.is_none());
+        assert_eq!(harness.faux.state().call_count(), 2);
         harness.cleanup();
     })
     .await;

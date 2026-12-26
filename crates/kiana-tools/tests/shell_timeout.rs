@@ -141,7 +141,10 @@ async fn missing_timeout_uses_default() {
         .await
         .expect_err("must time out");
     // AC04 的 `timeout:1` 是 ops 协议串，工具层把它映射成用户可见的文案。
-    assert_eq!(error.message, "Command timed out after 1 seconds");
+    assert_eq!(
+        error.message,
+        "Command timed out after 1 seconds\n\nIncrease the timeout parameter or run the command in the background (background=true) if it needs more time."
+    );
     assert!(!error.message.contains("timeout:0"));
     assert_eq!(recorded.timeouts(), vec![Some(1.0)]);
     assert_eq!(recorded.calls(), 1);

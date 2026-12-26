@@ -17,27 +17,6 @@ pub(super) struct Draft {
     pub timeout_seconds: u32,
 }
 
-fn default_check(text: &str) -> String {
-    // A concrete check is only inferred for an explicit existence request.
-    let lower = text.to_lowercase();
-    if ["存在", "有没有", "exists", "existence", "is present"]
-        .iter()
-        .any(|s| lower.contains(s))
-    {
-        for token in text.split(|c: char| !c.is_ascii_alphanumeric() && !"-._/".contains(c)) {
-            if token.len() <= 220
-                && !token.starts_with(['.', '/'])
-                && token.contains('.')
-                && !token.contains("..")
-                && !token.ends_with('.')
-            {
-                return format!("file:{token} exists");
-            }
-        }
-    }
-    "请人工确认交付内容符合本次要求".to_owned()
-}
-
 impl Draft {
     fn steps<'a>(&self, text: &'a str) -> Vec<&'a str> {
         // Explicit @project lines can be handled independently.
@@ -124,6 +103,8 @@ impl Ticket {
         self.project = Some(choice.project.clone());
         self.device = Some(choice.device.clone());
         self.attention = None;
+        self.reason_code = None;
+        self.reason = None;
         let mut capabilities = vec![MeshCapability::Filesystem];
         if self.access == Access::Execute {
             capabilities.push(MeshCapability::Shell);
@@ -231,25 +212,36 @@ impl Desk {
                 };
                 let id = format!("pm-{}-0", request.id);
                 let mut ticket = self.new_ticket(&id, &objective, &draft, now)?;
-                ticket.attention = Some("choose_device".into());
+                let needs_criteria = ticket.attention.as_deref() == Some("needs_criteria");
+                if !needs_criteria {
+                    ticket.attention = Some("choose_device".into());
+                }
+                let notice = if needs_criteria {
+                    planner::explain("needs_criteria")
+                } else {
+                    "已建立新的工单，核对要求并选择设备后再派工。"
+                };
                 self.tickets.push(ticket);
-                self.record(
-                    now,
-                    "pm",
-                    "已建立新的工单，核对要求并选择设备后再派工。".into(),
-                    Some(&id),
-                );
+                self.record(now, "pm", notice.into(), Some(&id));
             }
             Action::Choose {
                 task_id,
                 device,
                 project,
                 confirmed,
+                acceptance_criteria,
             } => {
-                if !confirmed && self.ticket(&task_id).is_some_and(|t| t.plan.is_some()) {
+                if !confirmed && self.requires_confirmation(&task_id) {
                     return Err(Error::Conflict);
                 }
-                out.push(self.choose(&task_id, &device, &project, devices, now)?);
+                out.push(self.choose(
+                    &task_id,
+                    &device,
+                    &project,
+                    &acceptance_criteria,
+                    devices,
+                    now,
+                )?);
             }
             Action::ClearHistory { project, confirmed } => {
                 self.clear_history(project, confirmed, now)?
@@ -360,16 +352,33 @@ impl Desk {
         Ok(out)
     }
 
+    fn requires_confirmation(&self, task_id: &str) -> bool {
+        self.ticket(task_id).is_some_and(|t| {
+            t.plan.is_some()
+                || t.acceptance_criteria.is_empty()
+                || t.attention.as_deref() == Some("needs_criteria")
+        })
+    }
+
     fn choose(
         &mut self,
         task_id: &str,
         device: &str,
         project: &str,
+        extra_criteria: &[String],
         devices: &[Device],
         now: u64,
     ) -> Result<Outbound, Error> {
         let ticket = self.active(task_id, now)?;
         if ticket.device.is_some() || ticket.state != State::Queued || !ticket.candidate(project) {
+            return Err(Error::Conflict);
+        }
+        if ticket.attention.as_deref() == Some("needs_criteria")
+            || ticket.acceptance_criteria.is_empty()
+        {
+            validate_brief(&ticket.objective, extra_criteria).map_err(|_| Error::Invalid)?;
+            ticket.acceptance_criteria = extra_criteria.to_vec();
+        } else if !extra_criteria.is_empty() {
             return Err(Error::Conflict);
         }
         let choice = select(
@@ -420,12 +429,24 @@ impl Desk {
         if self.tickets.iter().filter(|t| t.state.active()).count() >= 12 {
             return Err(Error::Full);
         }
+        let needs_criteria = draft.acceptance_criteria.is_empty()
+            && super::criteria::needs_explicit_criteria(draft.access, text);
         let checks = if draft.acceptance_criteria.is_empty() {
-            vec![default_check(text)]
+            if needs_criteria {
+                Vec::new()
+            } else {
+                vec![super::criteria::default_check(text)]
+            }
         } else {
             draft.acceptance_criteria.clone()
         };
-        validate_brief(text, &checks).map_err(|_| Error::Invalid)?;
+        if checks.is_empty() {
+            if !text_ok(text, 4096) {
+                return Err(Error::Invalid);
+            }
+        } else {
+            validate_brief(text, &checks).map_err(|_| Error::Invalid)?;
+        }
         Ok(Ticket {
             task_id: id.into(),
             project: draft.project.clone(),
@@ -436,12 +457,14 @@ impl Desk {
             access: draft.access,
             network: draft.network,
             state: State::Queued,
-            attention: None,
+            attention: needs_criteria.then(|| "needs_criteria".into()),
             expires_at: now + u64::from(draft.timeout_seconds) * 1000,
             updated_at: now,
             ticket_id: None,
             approvals: Vec::new(),
             receipt: None,
+            reason_code: None,
+            reason: None,
             cancellation_requested_at: None,
             late_result: None,
             answered: Vec::new(),
@@ -460,6 +483,16 @@ impl Desk {
         let (project, selected) =
             draft.route(text, devices, &self.preferences, &self.outcomes())?;
         ticket.project = project;
+        if ticket.attention.as_deref() == Some("needs_criteria") {
+            self.record(
+                now,
+                "pm",
+                planner::explain("needs_criteria").into(),
+                Some(id),
+            );
+            self.tickets.push(ticket);
+            return Ok(None);
+        }
         let (reply, out) = match selected {
             Ok(choice) => {
                 let info = format!("已将 {} 交给 {}，等待接单。", choice.project, choice.name);

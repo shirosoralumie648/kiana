@@ -67,18 +67,19 @@ async fn loop_guard_and_budget_are_attached_to_the_agent() {
     .await;
 }
 
-/// 端到端：连续 5 次相同的 bash 调用触发 reminder（第 3 次后的请求里）与硬停（第 5 次）。
+/// 端到端：连续相同 bash 调用触发 reminder（第 3 次后的请求里），第 5 次到停止线先发最后提醒，
+/// 第 6 次再重复才硬停并把终态写回会话与 JSONL。
 #[tokio::test]
 async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
     run(async {
         let fixture = sdk_fixture(None).await;
         let admin = MockLlmAdmin::new();
         let mut trajectory = MockTrajectory::new();
-        for index in 0..5 {
+        for index in 0..6 {
             let arguments = [("command".to_string(), json!("true"))]
                 .into_iter()
                 .collect::<serde_json::Map<_, _>>();
-            let response = if index == 4 {
+            let response = if index == 5 {
                 MockResponse::tool_calls(vec![("bash", arguments), ("read", Default::default())])
             } else {
                 MockResponse::tool_call("bash", arguments)
@@ -113,7 +114,7 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
         let sessions = fixture.temp_dir.path().join("sessions");
         let session_manager = SessionManager::create(&fixture.cwd, sessions.to_str(), None)
             .expect("file-backed session manager");
-        // 让相同调用在第五条 assistant 消息中熔断，覆盖从未开始执行的整批调用。
+        // 让相同调用在第六条 assistant 消息中熔断，覆盖从未开始执行的整批调用。
         let loop_guard = Arc::new(Mutex::new(LoopGuard::new(
             LoopGuardConfig::default().with_threshold(
                 LoopDetectorKind::ShellStagnation,
@@ -147,19 +148,24 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             .cloned()
             .expect("loop guard should hard-stop at the fifth identical call");
         assert_eq!(stopped.kind, LoopDetectorKind::ConsecutiveToolCalls);
-        assert_eq!(stopped.count, 5);
+        assert_eq!(stopped.count, 6);
+        assert_eq!(
+            created.session.last_invocation_stop_reason(),
+            Some(kiana_ai::types::StopReason::Error)
+        );
         let messages = created.session.messages();
         let assistant = messages
             .iter()
             .rev()
             .find_map(|message| message.as_assistant())
             .expect("hard-stop assistant response");
-        assert_eq!(assistant.stop_reason, kiana_ai::types::StopReason::ToolUse);
+        assert_eq!(assistant.stop_reason, kiana_ai::types::StopReason::Error);
         assert_eq!(assistant.raw_stop_reason.as_deref(), Some("loopDetected"));
         let stop_message = assistant
             .error_message
             .as_deref()
             .expect("loop stop message");
+        assert!(stop_message.contains("loop guard") && stop_message.contains("6 times"));
         let skipped_message = format!("Tool call was not executed. {stop_message}");
         let requests = admin.requests("loop").expect("request records");
         assert!(
@@ -176,11 +182,16 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
         let raw = std::fs::read_to_string(file).expect("read session JSONL");
         let mut pending = std::collections::HashSet::new();
         let mut skipped = 0;
+        let mut last_persisted_stop = None;
         for line in raw.lines() {
             let entry: serde_json::Value = serde_json::from_str(line).expect("session entry");
             let message = &entry["message"];
             match message["role"].as_str() {
                 Some("assistant") => {
+                    last_persisted_stop = Some((
+                        message["stopReason"].as_str().unwrap_or("").to_string(),
+                        message["errorMessage"].as_str().unwrap_or("").to_string(),
+                    ));
                     assert!(pending.is_empty(), "unpaired tool calls: {pending:?}");
                     for block in message["content"].as_array().expect("assistant content") {
                         if block["type"] == "toolCall" {
@@ -203,12 +214,20 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
         }
         assert!(pending.is_empty(), "unpaired tool calls: {pending:?}");
         assert_eq!(skipped, 2);
+        assert_eq!(
+            last_persisted_stop.as_ref().map(|item| item.0.as_str()),
+            Some("error")
+        );
+        assert_eq!(
+            last_persisted_stop.as_ref().map(|item| item.1.as_str()),
+            Some(stop_message)
+        );
 
         created
             .session
-            .prompt("try again".to_string(), PromptOptions::default())
+            .prompt("继续".to_string(), PromptOptions::default())
             .await
-            .expect("second prompt");
+            .expect("continue after loop stop");
         let messages = created.session.messages();
         let assistant = messages
             .last()

@@ -5,7 +5,9 @@
 //! 2. 跨模型时丢弃 thinking（签名只对产出它的模型有效）、`textSignature`、`thoughtSignature`，
 //!    并按需归一化 tool call id；
 //! 3. 给没有结果的 tool call 合成 `"No result provided"` 结果；
-//! 4. system 消息对 tool call 记账透明（夹在调用与结果之间的 system 消息延后到结果之后）。
+//! 4. system 消息对 tool call 记账透明（夹在调用与结果之间的 system 消息延后到结果之后）；
+//! 5. 重放被打断（`stop_reason = aborted`）回答的可见文本并附加固定说明，丢弃未完成的
+//!    思考块、工具调用及其对应工具结果；停止的命令结果也附加固定说明。
 //!
 //! TS: `packages/ai/src/api/transform-messages.ts`。
 //!
@@ -42,7 +44,8 @@
 //!    归一化 tool call id；旧 id → 新 id 的映射记在 `toolCallIdMap`，供后面的 toolResult
 //!    复用，保证调用与结果仍然配对；
 //! 3. 第二遍重排并补全：为没有结果的 tool call 合成 `"No result provided"` 的 `isError`
-//!    结果；夹在 tool call 与结果之间的 system 消息延后到结果之后发出。
+//!    结果；重放 aborted 回答的可见文本并附加固定说明，跳过被丢弃调用的工具结果并给
+//!    停止的命令结果加说明；夹在 tool call 与结果之间的 system 消息延后到结果之后发出。
 //!
 //! # 重要约束
 //!
@@ -50,9 +53,22 @@
 //!   单遍建立的）；序列错乱或缺失的历史不会被重新排序。
 //! - `isSameModel` 的判定是 `provider`、`api`、`model` 三个字段都相同；provider 返回的
 //!   `responseModel` 不参与判定。
-//! - 已经以 `stop_reason = error/aborted` 结束的 assistant 消息不会被重放，也不参与
-//!   孤儿 tool call 记账；它前面的待处理调用仍会在它出现时被补上合成结果。
+//! - `stop_reason = error` 的 assistant 整条不重放，不冒充用户打断；`aborted` 只保留可见
+//!   文本并附加固定说明，未完成的思考块、工具调用及其对应工具结果不带上；它前面的待处理
+//!   调用仍会在它出现时被补上合成结果。唯一例外是 loop guard 硬停
+//!   （`raw_stop_reason = "loopDetected"`）且带 tool call 的 assistant：它的真实或合成
+//!   toolResult 已经留在历史里，必须保留这条调用才能成对重放，用户回复“继续”后请求才不会
+//!   出现孤立 toolResult。
 //! - 函数返回全新的 `Vec<Message>`，不修改入参；所有变换都是 clone 后改写。
+
+mod images;
+mod interrupted;
+pub use self::images::{downgrade_unsupported_images, replace_images_with_placeholder};
+
+use self::interrupted::{
+    annotate_tool_result, record_dropped_tool_calls, replay_aborted_assistant,
+    should_skip_tool_result,
+};
 
 use std::collections::HashMap;
 
@@ -61,7 +77,7 @@ use serde_json::Value;
 use crate::cache_engineering::{normalize_reasoning_for_model_switch, same_reasoning_model};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, ImageContent, Message, Model, ModelInputModality,
-    TextContent, TextKind, ToolCall, ToolResultMessage, ToolResultRole, UserContent,
+    StopReason, TextContent, TextKind, ToolCall, ToolResultMessage, ToolResultRole, UserContent,
     UserContentBlock, UserMessage,
 };
 
@@ -146,53 +162,6 @@ pub fn split_error_tool_result_images(msg: &ToolResultMessage) -> Option<SplitEr
     })
 }
 
-/// `replaceImagesWithPlaceholder(content, placeholder)`。
-///
-/// 连续多张图片只插入**一个**占位文本块；若原文本块内容恰好等于占位文本，也视为
-/// 「上一个已经是占位」，从而抑制重复占位。
-///
-/// 返回值是 `TextContent` 列表而不是原来的块联合：调用方（不支持图片的降级、错误结果
-/// 拆分）都只能发送纯文本。文本块是 clone 的，因此原有 `textSignature` 等字段保留；
-/// 被替换的图片（MIME 与 base64）完全丢弃。
-///
-/// 算法只有一个状态 `previous_was_placeholder`：图片块后置真，文本块后重新按
-/// 「文本是否等于占位符」计算。因此「图片、恰好等于占位符的文本、图片」中第二张图片
-/// 不会再追加占位符（那段原文本身仍会保留），与 TS 的实现逐分支一致。
-///
-/// TS 里这是模块私有函数；Rust 侧公开给其它 api 适配器复用（`downgradeUnsupportedImages`
-/// 与 `splitErrorToolResultImages` 的共用实现）。
-/// 当前 crate 内只有本模块的两个调用方（共三处调用）。
-pub fn replace_images_with_placeholder(
-    content: &[UserContentBlock],
-    placeholder: &str,
-) -> Vec<TextContent> {
-    let mut result: Vec<TextContent> = Vec::new();
-    let mut previous_was_placeholder = false;
-    for block in content {
-        match block {
-            UserContentBlock::Image(_) => {
-                if !previous_was_placeholder {
-                    result.push(TextContent {
-                        kind_text: TextKind::Text,
-                        text: placeholder.to_string(),
-                        text_signature: None,
-                    });
-                }
-                previous_was_placeholder = true;
-            }
-            UserContentBlock::Text(text) => {
-                result.push(text.clone());
-                previous_was_placeholder = text.text == placeholder;
-            }
-        }
-    }
-    result
-}
-
-fn blocks_from_text(content: Vec<TextContent>) -> Vec<UserContentBlock> {
-    content.into_iter().map(UserContentBlock::Text).collect()
-}
-
 /// TS `transformMessages` 的预处理：把 `content: null` / 缺失的 `content` 归一成 `[]`。
 ///
 /// 无类型调用方（自定义工具、手工拼接的历史、旧会话文件）会在 JSON 里写 `content: null` 或
@@ -226,51 +195,6 @@ pub fn normalize_message_content(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// `downgradeUnsupportedImages(messages, model)`。
-///
-/// `model.input` 含 `"image"` 时原样返回；否则 `user` / `toolResult` 的图片替换为占位文本。
-///
-/// 具体改写（Rust 侧的「原样返回」是 `messages.to_vec()`，即逐条 clone）：
-/// - `user` 且 `content` 是块数组：图片替换为 [`NON_VISION_USER_IMAGE_PLACEHOLDER`]，
-///   结果仍是块数组（但只剩文本块）；`UserContent::Text` 形态没有图片，保持不变。
-/// - `toolResult`：内容整体替换为纯文本块，图片替换为
-///   [`NON_VISION_TOOL_IMAGE_PLACEHOLDER`]；其余字段（id/name/details/usage 等）通过
-///   `..result.clone()` 保留。
-/// - `system` / `assistant`：原样 clone（本层不改它们的内容）。
-///
-/// 不修改入参；没有图片的块数组也会被重建，但内容与顺序不变。是否支持图片只看
-/// `model.input`，不看消息里实际有没有图片。
-///
-/// TS: `src/api/transform-messages.ts#downgradeUnsupportedImages`
-pub fn downgrade_unsupported_images(messages: &[Message], model: &Model) -> Vec<Message> {
-    if model.input.contains(&ModelInputModality::Image) {
-        return messages.to_vec();
-    }
-    messages
-        .iter()
-        .map(|message| match message {
-            Message::User(user) => match &user.content {
-                UserContent::Blocks(blocks) => Message::User(UserMessage {
-                    role: user.role,
-                    content: UserContent::Blocks(blocks_from_text(
-                        replace_images_with_placeholder(blocks, NON_VISION_USER_IMAGE_PLACEHOLDER),
-                    )),
-                    timestamp: user.timestamp,
-                }),
-                UserContent::Text(_) => message.clone(),
-            },
-            Message::ToolResult(result) => Message::ToolResult(ToolResultMessage {
-                content: blocks_from_text(replace_images_with_placeholder(
-                    &result.content,
-                    NON_VISION_TOOL_IMAGE_PLACEHOLDER,
-                )),
-                ..result.clone()
-            }),
-            Message::System(_) | Message::Assistant(_) => message.clone(),
-        })
-        .collect()
-}
-
 /// `normalizeToolCallId?(id, model, source)` 的回调类型。
 ///
 /// 参数：原始 id、本次请求的目标模型、产生该 id 的 assistant 消息。返回新的 id；
@@ -296,8 +220,10 @@ pub type NormalizeToolCallIdFn = dyn Fn(&str, &Model, &AssistantMessage) -> Stri
 /// # 参数与返回
 ///
 /// `messages` 是原始 JSON 数组，逐条先补 `content`，再按 [`Message`] 的 serde 形状解析。
-/// 解析阶段与原数组逐项对应；随后的 transform 可能延后 system 消息、追加合成结果或丢弃
-/// `stop_reason` 为 `error`/`aborted` 的 assistant，因此返回值不保证与输入等长同序。
+/// 解析阶段与原数组逐项对应；随后的 transform 可能延后 system 消息、追加合成结果、改写
+/// 被打断回答与停止的命令结果，或丢弃 `stop_reason` 为 `error` 的 assistant（loop guard
+/// 硬停且带 tool call 的例外，见 [`transform_messages_with`] 的不变量），因此返回值不保证
+/// 与输入等长同序。
 ///
 /// # 错误
 ///
@@ -342,14 +268,17 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
 /// - 之后出现的 toolResult 在归一化结果非空时同步替换 `tool_call_id`；空串映射会被忽略
 ///   （与 TS 的 `if (normalizedId && ...)` 一致），此时调用与原结果 id 可能不再配对；
 /// - 追加合成的 `isError` toolResult（文本固定 `"No result provided"`，时间戳为当前时间）；
-/// - system 消息相对 toolResult 的位置可能后移。
+/// - system 消息相对 toolResult 的位置可能后移；
+/// - `aborted` 的 assistant 保留可见文本并附加固定说明，停止的命令结果附加固定说明。
 ///
 /// # 不变量
 ///
 /// - 每个进入待处理集合且没有结果的 tool call 都会补一条合成结果；每条待处理 tool call
 ///   至多一条（`error`/`aborted` 的 assistant 见下一条）。
-/// - `stop_reason` 为 `error`/`aborted` 的 assistant 消息整条丢弃，它自己的 tool call
-///   不进入待处理集合，也不会产生合成结果。
+/// - `stop_reason` 为 `error` 的 assistant 整条丢弃；`aborted` 只保留可见文本（清空签名）
+///   并附加固定说明。两者的 tool call 都不进入待处理集合，其对应工具结果被跳过。但 loop
+///   guard 硬停（`raw_stop_reason = "loopDetected"`）且带 tool call 的 assistant 原样重放，
+///   与它已有的真实/合成 toolResult 配对（缺失结果仍补 `"No result provided"`）。
 /// - 合成的 toolResult 角色固定为 `toolResult`，`isError = true`，其余可选字段为 `None`。
 ///
 /// TS: `src/api/transform-messages.ts#transformMessages`
@@ -458,6 +387,9 @@ pub fn transform_messages_with(
     let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
     let mut existing_tool_result_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // 被丢弃的 error/aborted 回答留下的工具调用 id；它们对应的结果也不能发出。
+    let mut dropped_tool_call_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     // System messages are transparent to tool-call accounting: one that lands between a tool call
     // and its results is held back and emitted after the results (synthetic ones included).
     let mut held_system_messages: Vec<Message> = Vec::new();
@@ -511,17 +443,25 @@ pub fn transform_messages_with(
                     &mut held_system_messages,
                 );
 
-                // 收尾之后再判断本条是否参与记账：error/aborted 的 assistant 整条跳过，
-                // 且它自己的 tool call 不进入 pending（不完整的一轮不能重放）。
-                // Skip errored/aborted assistant messages entirely: incomplete turns must not be
-                // replayed.
-                if matches!(
-                    assistant.stop_reason,
-                    crate::types::StopReason::Error | crate::types::StopReason::Aborted
-                ) {
+                // 收尾之后再判断本条是否参与记账：error 整条跳过；aborted 只保留可见文本。
+                // 例外：loop guard 因重复动作硬停的 assistant 带着已落盘的真实/合成
+                // toolResult；保留它的 tool call 才能与后面的结果成对重放，否则用户回复
+                // “继续”后请求里只剩孤立 toolResult。
+                let loop_guard_stop = is_replayable_loop_guard_stop(assistant);
+                if assistant.stop_reason == StopReason::Error && !loop_guard_stop {
+                    record_dropped_tool_calls(assistant, &mut dropped_tool_call_ids);
+                    continue;
+                }
+                if assistant.stop_reason == StopReason::Aborted && !loop_guard_stop {
+                    record_dropped_tool_calls(assistant, &mut dropped_tool_call_ids);
+                    if let Some(replayed) = replay_aborted_assistant(assistant) {
+                        result.push(Message::Assistant(replayed));
+                    }
                     continue;
                 }
 
+                // 正常回答开启新回合，之前被丢弃调用的 id 不再需要跳过，避免后续复用同 id 时误伤。
+                dropped_tool_call_ids.clear();
                 let tool_calls: Vec<ToolCall> = assistant
                     .content
                     .iter()
@@ -540,9 +480,13 @@ pub fn transform_messages_with(
                 result.push(message.clone());
             }
             Message::ToolResult(tool_result) => {
+                // 被丢弃调用对应的结果和“未执行”结果没有对应调用，跳过以免成为孤儿结果。
+                if should_skip_tool_result(tool_result, &dropped_tool_call_ids) {
+                    continue;
+                }
                 // 只记录 id 用于去重，位置原样保留；孤立结果（没有对应调用）也照常输出。
                 existing_tool_result_ids.insert(tool_result.tool_call_id.clone());
-                result.push(message.clone());
+                result.push(annotate_tool_result(tool_result));
             }
             Message::System(_) => {
                 // 系统消息对 tool call 记账透明：pending 非空时暂存，等结果（含合成结果）
@@ -577,6 +521,20 @@ pub fn transform_messages_with(
     );
 
     result
+}
+
+/// loop guard 硬停写入 `raw_stop_reason` 的协议值（与 `kiana-agent-core` 的
+/// `LOOP_STOP_REASON` 一致）。
+const LOOP_GUARD_STOP_REASON: &str = "loopDetected";
+
+/// loop guard 因重复动作硬停且带 tool call 的 assistant：真实或合成的 toolResult 已留在
+/// 历史里，重放时必须保留这条调用才能成对。
+fn is_replayable_loop_guard_stop(assistant: &AssistantMessage) -> bool {
+    assistant.raw_stop_reason.as_deref() == Some(LOOP_GUARD_STOP_REASON)
+        && assistant
+            .content
+            .iter()
+            .any(|block| matches!(block, AssistantContentBlock::ToolCall(_)))
 }
 
 /// `Date.now()`。

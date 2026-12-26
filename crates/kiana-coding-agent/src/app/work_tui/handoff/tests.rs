@@ -1,0 +1,241 @@
+use super::*;
+use serde_json::{Value, json};
+
+fn example() -> Value {
+    json!({
+        "id": "01a2a67c-1111-2222-3333-444455556666",
+        "project": "demo",
+        "state": "needs_review",
+        "delivery": "待核对，尚未确认验收",
+        "outdated": false,
+        "waitingFor": [],
+        "objective": "把 README 标题改成 Hi 并跑测试",
+        "checks": ["README 标题改成 Hi"],
+        "coverage": [{
+            "requirement": "README 标题改成 Hi",
+            "status": "uncovered",
+            "label": "未覆盖",
+            "reason": "未找到可确定对应的条件，请补充明确检查或人工核对。"
+        }],
+        "activity": {
+            "parent": null,
+            "reports": [{"atMs": 1, "state": "needs_review", "read": false}]
+        },
+        "receipt": {
+            "workId": 1,
+            "workUid": "work-uid-12345678",
+            "runId": "run-12345678",
+            "revision": 3,
+            "lifecycle": "submitted",
+            "evidence": 0,
+            "progress": {
+                "revision": 3,
+                "checks": "passed",
+                "workspaceRevision": "git:9ebdd7b5deadbeef+dirty:95b20dc1cafebabe",
+                "operations": {"writes": 0, "edits": 0, "commands": 0, "failed": 0},
+                "checkResults": [{"family": "file_exists", "status": "passed"}]
+            }
+        }
+    })
+}
+
+fn accepted() -> Value {
+    let mut t = example();
+    t["state"] = json!("accepted");
+    t["delivery"] = json!("该次版本已通过验收");
+    t["coverage"] = json!([{
+        "requirement": "README 标题改成 Hi",
+        "status": "verified",
+        "label": "已验证",
+        "reason": "所列条件已通过，证据仅对应本次交付的记录版本。"
+    }]);
+    t["receipt"]["progress"]["checks"] = json!("passed");
+    t["receipt"]["progress"]["operations"] = json!({
+        "writes": 1, "edits": 0, "commands": 1, "failed": 0
+    });
+    t["receipt"]["progress"]["checkResults"] =
+        json!([{"family": "file_exists", "status": "passed"}]);
+    t
+}
+
+fn failed() -> Value {
+    let mut t = example();
+    t["state"] = json!("failed");
+    t["delivery"] = json!("未通过验收，需核对");
+    t["coverage"] = json!([{
+        "requirement": "README 标题改成 Hi",
+        "status": "failed",
+        "label": "对应检查失败",
+        "reason": "请核对所列条件、文件和本次执行记录。"
+    }]);
+    t["receipt"]["progress"]["checks"] = json!("failed");
+    t["receipt"]["progress"]["operations"] = json!({
+        "writes": 1, "edits": 0, "commands": 1, "failed": 0
+    });
+    t["receipt"]["progress"]["checkResults"] =
+        json!([{"family": "tests_passed", "status": "failed"}]);
+    t
+}
+
+fn files_extra() -> Extra {
+    Extra {
+        files: vec![ChangedFile {
+            path: "README.md".into(),
+            old_path: None,
+            added: 2,
+            removed: 1,
+            kind: FileKind::Modified,
+        }],
+        files_known: true,
+        assistant: Some("我已经把标题改成 Hi，并跑了测试。".into()),
+        terminal: Some(Terminal {
+            status: "success".into(),
+            stop_reason: None,
+            error: None,
+            reason: None,
+            acceptance_failed: false,
+        }),
+        ..Extra::default()
+    }
+}
+
+#[test]
+fn example_first_screen_hides_internal_ids_and_reads_plainly() {
+    let extra = Extra::default();
+    let screen = card(&example(), Some(&extra), false);
+    assert!(screen.contains("结论\n没做成：助手说改好了，但没有改任何文件，测试也没跑。"));
+    assert!(screen.contains("改了什么\n没有改任何文件"));
+    assert!(screen.contains("怎么验证的\n自动检查：文件存在（通过）。"));
+    assert!(screen.contains("风险\n"));
+    assert!(screen.contains("要你做什么\n"));
+    assert!(screen.contains("助手说\n"));
+    assert!(screen.contains("技术细节（已收起，按 T 展开）"));
+    for leaked in [
+        "01a2a67c",
+        "run-12345678",
+        "work-uid-12345678",
+        "git:9ebdd7b5",
+        "workspaceRevision",
+        "checkResults",
+        "needs_review",
+        "file_exists",
+    ] {
+        assert!(
+            !screen.contains(leaked),
+            "第一屏泄露了内部信息 {leaked}：\n{screen}"
+        );
+    }
+}
+
+#[test]
+fn technical_details_are_collapsed_until_opened() {
+    let extra = Extra::default();
+    let closed = card(&example(), Some(&extra), false);
+    let opened = card(&example(), Some(&extra), true);
+    assert!(!closed.contains("01a2a67c-1111-2222-3333-444455556666"));
+    assert!(opened.contains("技术细节（已展开，按 T 收起）"));
+    assert!(opened.contains("01a2a67c-1111-2222-3333-444455556666"));
+    assert!(opened.contains("run-12345678"));
+    assert!(opened.contains("工作区版本"));
+    assert!(opened.contains("git:9ebdd7b5"));
+}
+
+#[test]
+fn assistant_words_stay_separate_from_the_verdict() {
+    let mut extra = Extra::default();
+    extra.assistant = Some("我把 README 改好了，测试也通过了。".into());
+    let screen = card(&example(), Some(&extra), false);
+    let conclusion_end = screen.find("\n\n改了什么").unwrap();
+    assert!(!screen[..conclusion_end].contains("我把 README 改好了"));
+    let said = screen.find("助手说\n").unwrap();
+    assert!(screen[said..].contains("我把 README 改好了，测试也通过了。"));
+}
+
+#[test]
+fn record_puts_raw_json_after_technical_details() {
+    let extra = files_extra();
+    let raw = "{\"id\":\"01a2a67c-1111-2222-3333-444455556666\"}";
+    let text = record(&accepted(), Some(&extra), raw);
+    let technical = text.find("技术细节（已展开，按 T 收起）").unwrap();
+    let json = text.find("原始 JSON").unwrap();
+    assert!(technical < json);
+    assert!(text.ends_with(raw));
+}
+
+#[test]
+fn accepted_ticket_fills_all_five_sections() {
+    let extra = files_extra();
+    let screen = card(&accepted(), Some(&extra), false);
+    assert!(screen.contains("结论\n做成了：改了 1 个文件，自动检查通过。"));
+    assert!(screen.contains("改了什么\nREADME.md  +2 −1"));
+    assert!(screen.contains("怎么验证的\n自动检查：文件存在（通过）。"));
+    assert!(!screen.contains("\n\n风险\n"));
+    assert!(screen.contains("要你做什么\n"));
+    assert!(screen.contains("管家推荐：按 A 收下。"));
+}
+
+#[test]
+fn failed_ticket_explains_why_and_offers_row_actions() {
+    let mut extra = files_extra();
+    extra.terminal = Some(Terminal {
+        status: "failed".into(),
+        stop_reason: Some("turn_capped".into()),
+        error: Some("acceptance criteria failed".into()),
+        reason: None,
+        acceptance_failed: true,
+    });
+    extra.assistant = None;
+    let screen = card(&failed(), Some(&extra), false);
+    assert!(screen.contains("结论\n没做成：自动检查没有通过：测试命令。"));
+    assert!(screen.contains("改了什么\nREADME.md  +2 −1"));
+    assert!(screen.contains("怎么验证的\n自动检查：测试命令（未通过）。"));
+    assert!(screen.contains("未通过的要求：README 标题改成 Hi。"));
+    assert!(screen.contains("风险\n"));
+    let next = screen.find("要你做什么\n").unwrap();
+    assert!(screen[next..].contains("按 R 重试"));
+    assert!(screen[next..].contains("按 S 换人"));
+    assert!(screen[next..].contains("按 D 标成完成"));
+    assert!(screen[next..].contains("按 L 看记录"));
+    assert!(screen[next..].contains("已经做好的部分也会重做"));
+}
+
+#[test]
+fn timeout_card_says_where_it_stopped_and_what_was_saved() {
+    let mut t = example();
+    t["state"] = json!("failed");
+    t["receipt"]["progress"]["operations"] = json!({
+        "writes": 1, "edits": 0, "commands": 1, "failed": 0
+    });
+    let mut extra = files_extra();
+    extra.steps = vec![
+        Step {
+            tool: "write".into(),
+            label: "写入文件",
+            ok: true,
+            status: "succeeded".into(),
+            tool_call_id: Some("call-1".into()),
+            args_sha256: "args-hash".into(),
+            output_sha256: "out-hash".into(),
+        },
+        Step {
+            tool: "bash".into(),
+            label: "运行命令",
+            ok: false,
+            status: "timed_out".into(),
+            tool_call_id: Some("call-2".into()),
+            args_sha256: "args-hash-2".into(),
+            output_sha256: "out-hash-2".into(),
+        },
+    ];
+    extra.terminal = Some(Terminal {
+        status: "timed_out".into(),
+        stop_reason: Some("time_capped".into()),
+        error: None,
+        reason: None,
+        acceptance_failed: false,
+    });
+    let screen = card(&t, Some(&extra), false);
+    assert!(screen.contains("结论\n没做成：助手超时了，没能在规定时间内做完。"));
+    assert!(screen.contains("做到了哪一步，已保存：共 2 步（写入文件 1 次、运行命令 1 次）。"));
+    assert!(!screen.contains("args-hash"));
+}

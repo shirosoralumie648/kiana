@@ -242,7 +242,7 @@ class Errors(agent.Terminal):
         # The final content delta precedes agent_end. Wait for the idle
         # composer before sending a new request, not a steering message.
         label = f"处理完毕{number}"
-        view = self.key(key, label)
+        view = self.approve(key, label)
         if "描述任务" not in view.split(label, 1)[-1]:
             self.expect("描述任务")
 
@@ -264,13 +264,13 @@ class Errors(agent.Terminal):
     def test_network(self):
         self.server.action = "curl"
         self.send("一次", "仅允许这一次")
-        self.key("1", "在沙箱外重跑这一次")
+        self.approve("1", "在沙箱外重跑这一次")
         self.assertIn("不允许联网", self.output.decode(errors="replace"))
         self.assertEqual(self.server.urls, [])
         self.finished("1", 1)
         self.assertEqual(self.server.urls, ["/check1"])
         self.send("二次", "仅允许这一次")
-        self.key("1", "本会话允许联网")
+        self.approve("1", "本会话允许联网")
         self.finished("2", 2)
         self.send("三次", "处理完毕3")
         self.assertEqual(self.server.urls, ["/check1", "/check2", "/check3"])
@@ -284,7 +284,7 @@ class Errors(agent.Terminal):
         folder.mkdir()
         self.server.target = folder / "result"
         self.send("写入", "仅允许这一次")
-        self.key("1", "不允许写入目录")
+        self.approve("1", "不允许写入目录")
         self.assertFalse(self.server.target.exists())
         self.finished("1", 1)
         self.assertTrue(self.server.target.exists())

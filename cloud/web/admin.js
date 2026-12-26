@@ -3,7 +3,7 @@ import {confirmAction,dataTable,showState} from './console-components.js';
 
 const id = name => document.getElementById(name);
 const status=id('admin-status');
-let revision, account, eventRows=[];
+let revision, account, eventRows=[], searchModels=[];
 const display=(value)=>String(value ?? '—');
 const split=(value)=>value.split(',').map(item=>item.trim()).filter(Boolean);
 const write=(path,method,body)=>request(path,{method,body,headers:{'X-Kiana-Account':account}});
@@ -19,14 +19,44 @@ function report(error) {
   }
 }
 
+function searchPrice(model) {
+  if (model.webSearch !== true) return '不支持';
+  return Number.isFinite(model.searchCostPer1000) ? `$${model.searchCostPer1000} / 1000 次` : '未提供价格';
+}
+
 function renderConfig(data) {
   revision=data.revision;
   id('register').value=data.config.registration;
   id('admin-allowlist').value=data.config.allowlist.join(',');
   id('daily-limit').value=data.config.dailyLimit ?? '';
   id('admin-models').value=data.config.models?.join(',') ?? '';
-  id('admin-model-list').replaceChildren(dataTable('环境中的模型',['ID','名称','协议','密钥'],
-    data.availableModels.map(model=>[model.id,model.name,model.api,model.keyConfigured?'已配置':'缺失'])));
+  const webSearch=data.config.webSearch ?? {};
+  id('web-search-disabled').checked=Boolean(webSearch.disabled);
+  id('web-search-max-uses').value=webSearch.maxUses ?? '';
+  searchModels=[];
+  const searchRows=data.availableModels.filter(model=>model.webSearch===true).map(model=>{
+    const entry=webSearch.models?.[model.id] ?? {};
+    const enabled=document.createElement('input');
+    enabled.type='checkbox';
+    enabled.checked=entry.enabled!==false;
+    enabled.setAttribute('aria-label',model.name+' 允许联网搜索');
+    const limit=document.createElement('input');
+    limit.type='number';
+    limit.min='1';
+    limit.max='100';
+    limit.value=entry.maxUses ?? '';
+    limit.setAttribute('aria-label',model.name+' 每次请求搜索上限');
+    searchModels.push({id:model.id,enabled,limit});
+    const label=document.createElement('label');
+    label.append(enabled,' 允许 ',document.createTextNode(model.name));
+    return [model.id,label,limit];
+  });
+  id('admin-web-search-models').replaceChildren(searchRows.length
+    ? dataTable('按模型控制联网搜索',['ID','允许搜索','每次请求上限'],searchRows)
+    : document.createTextNode('当前没有支持联网搜索的模型。'));
+  id('admin-model-list').replaceChildren(dataTable('环境中的模型',['ID','名称','协议','密钥','联网搜索','搜索单价'],
+    data.availableModels.map(model=>[model.id,model.name,model.api,model.keyConfigured?'已配置':'缺失',
+      model.webSearch===true?'支持':'不支持',searchPrice(model)])));
   id('rollback').disabled=!revision;
 }
 
@@ -91,8 +121,15 @@ id('admin-config').addEventListener('submit',async event=>{
   event.preventDefault();
   const models=split(id('admin-models').value);
   try {
+    const searchConfig={};
+    for(const entry of searchModels) {
+      const maxUses=Number(entry.limit.value)||null;
+      searchConfig[entry.id]={enabled:entry.enabled.checked,maxUses};
+    }
     const config={models:models.length ? models : null,dailyLimit:Number(id('daily-limit').value)||null,
-      registration:id('register').value,allowlist:split(id('admin-allowlist').value)};
+      registration:id('register').value,allowlist:split(id('admin-allowlist').value),
+      webSearch:{disabled:id('web-search-disabled').checked,
+        maxUses:Number(id('web-search-max-uses').value)||null,models:searchConfig}};
     renderConfig(await write('/api/admin/config','PUT',{revision,config}));
     await loadAudit();
   } catch(error) { report(error); }

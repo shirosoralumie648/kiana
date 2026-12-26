@@ -203,11 +203,18 @@ impl DeviceSession {
         capabilities: &[MeshCapability],
         allow_write: bool,
         allow_network: bool,
+        not_ready: Option<&str>,
     ) -> Result<(), String> {
         let mut body = json!({ "projects": projects, "capabilities": capabilities,
             "allowWrite": allow_write, "allowNetwork": allow_network });
         if !descriptions.is_empty() {
             body["descriptions"] = json!(descriptions);
+        }
+        // 就绪时不上报这两个字段，旧云端仍按已就绪处理；未就绪时只传固定原因类别，
+        // 不传本地路径或上游报错原文。
+        if let Some(reason) = not_ready {
+            body["ready"] = json!(false);
+            body["reason"] = json!(reason);
         }
         let request = self
             .request(Method::PUT, "/api/devices/self/executor")?

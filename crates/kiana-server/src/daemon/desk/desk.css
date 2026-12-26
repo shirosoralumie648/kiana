@@ -56,6 +56,17 @@ article .signature { font: 600 19px Georgia,serif }
 article .signature::before { content: "✦"; color: var(--pine); font-weight: normal; margin-right: 10px; font-size: 21px }
 .wait { color: var(--muted); font-size: 14px }
 #notice { color: var(--rust); font-size: 14px; margin: 12px 2px }
+#model-card { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 2px 8px; font-size: 13px; color: var(--muted) }
+#model-card label { flex: none }
+#model-select { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid #cfd7ca; border-radius: 10px; padding: 4px 8px; min-width: 0; max-width: 100%; flex: 1 1 200px; text-overflow: ellipsis }
+#model-select:focus-visible { outline: 3px solid #d78156; outline-offset: 2px }
+#model-card button { background: var(--wash); color: var(--pine); border-radius: 10px; padding: 4px 10px; font-size: 13px }
+#model-switch-error { color: var(--rust); font-size: 13px; line-height: 1.5; margin: 4px 2px 8px; overflow-wrap: anywhere }
+#desk-images { margin: 4px 0 10px }
+.desk-image-count { font-size: 13px; color: var(--muted); margin: 4px 0 }
+.desk-image-warning { font-size: 13px; color: var(--rust); margin: 4px 0; overflow-wrap: anywhere }
+.desk-image-note { font-size: 13px; color: var(--muted); margin: 4px 0; overflow-wrap: anywhere }
+.desk-image-thumb { max-width: 220px; max-height: 160px; object-fit: contain; display: block; margin: 6px 0; border-radius: 6px; border: 1px solid var(--line) }
 .bottom { padding-top: 14px; flex: none }
 #composer { border: 1px solid #cfd7ca; background: white; padding: 14px 14px 12px 18px; border-radius: 22px; box-shadow: 0 5px 24px #273b2b09, 0 1px 4px #273b2b06 }
 #composer:focus-within { border-color: #7eaa96; box-shadow: 0 0 0 3px #2e66500b, 0 8px 28px #273b2b0b }

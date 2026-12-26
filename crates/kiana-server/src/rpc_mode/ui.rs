@@ -585,11 +585,14 @@ mod tests {
     fn card() -> PermissionCardRequest {
         PermissionCardRequest {
             tool_name: "bash".into(),
+            builtin: true,
             args: json!({"command": "x".repeat(500)}),
             cwd: "/work".into(),
             decision_reason: "Work #2".into(),
             dangerous: true,
             always_scopes: vec![],
+            read_directory: None,
+            read_mentioned: false,
         }
     }
 
@@ -606,6 +609,7 @@ mod tests {
         assert!(futures::poll!(&mut prompt).is_pending());
         let packet = received.try_recv().unwrap();
         assert_eq!(packet["worker"], true);
+        assert_eq!(packet["builtin"], true);
         assert_eq!(packet["args"], card().args);
         drop(prompt);
         assert!(lock(&ui.pending).is_empty());

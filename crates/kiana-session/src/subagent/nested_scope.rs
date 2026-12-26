@@ -32,6 +32,8 @@ pub struct NestedToolScope {
     permissions: SubagentPermissionContext,
     cwd: PathBuf,
     custom_tool_names: HashSet<String>,
+    /// 确认来自内置扩展工厂的工具名；同名 SDK/扩展工具不算。
+    bundled_extension_tools: HashSet<String>,
     shell_prefix: Option<String>,
     hooks: Option<SubagentToolHooks>,
     approval: SubagentToolApproval,
@@ -58,6 +60,7 @@ impl NestedToolScope {
             permissions,
             cwd,
             custom_tool_names,
+            bundled_extension_tools: HashSet::new(),
             shell_prefix,
             hooks: None,
             approval: SubagentToolApproval::default(),
@@ -73,6 +76,11 @@ impl NestedToolScope {
     ) -> Self {
         self.hooks = hooks;
         self.approval = approval;
+        self
+    }
+
+    pub(super) fn with_bundled_extension_tools(mut self, tools: HashSet<String>) -> Self {
+        self.bundled_extension_tools = tools;
         self
     }
 

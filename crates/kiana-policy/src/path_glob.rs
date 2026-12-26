@@ -128,6 +128,38 @@ impl PathGlobPattern {
             .is_some_and(|compiled| !compiled.invalid)
     }
 
+    /// 模式中第一个通配符之前的固定绝对前缀。
+    ///
+    /// 供只读 Git 检查判断限制规则是否可能覆盖结果中的文件。未锚定且不含斜杠的
+    /// 模式可匹配根下任意深度，返回根目录本身（保守重叠）。根不可用时返回 `None`。
+    pub(crate) fn literal_prefix(&self, roots: &GlobRoots<'_>) -> Option<PathBuf> {
+        let root = match self.root {
+            GlobRoot::HostAbsolute => {
+                #[cfg(not(windows))]
+                let root = Path::new("/");
+                #[cfg(windows)]
+                let root = self
+                    .source
+                    .strip_prefix("//")
+                    .and_then(split_drive_root)
+                    .map(|(drive, _)| Path::new(drive))?;
+                root
+            }
+            GlobRoot::Home => roots.home.filter(|root| root.is_absolute())?,
+            GlobRoot::Workspace => roots.workspace_root.filter(|root| root.is_absolute())?,
+        };
+        if !self.anchored && !self.pattern.contains('/') {
+            return Some(normalize_path(root));
+        }
+        let prefix: PathBuf = Path::new(&self.pattern)
+            .components()
+            .take_while(|component| {
+                matches!(component, Component::Normal(name) if !name.to_string_lossy().contains(['*', '?', '[', '{']))
+            })
+            .collect();
+        Some(normalize_path(&root.join(prefix)))
+    }
+
     pub(crate) fn is_unparsed(&self) -> bool {
         self.compiled.is_none()
     }
@@ -444,5 +476,64 @@ mod tests {
         assert!(!cs_secrets.matches_path(Path::new("/Workspace/Repo/SECRETS/Token.txt")));
         assert!(ci_env.matches_path(Path::new("/WORKSPACE/REPO/.ENV.LOCAL")));
         assert!(!ci_secrets.matches_path(Path::new("/workspace/repo/src/main.rs")));
+    }
+
+    #[test]
+    fn literal_prefix_reports_the_fixed_absolute_root_for_restriction_checks() {
+        #[cfg(not(windows))]
+        let (workspace, home) = (Path::new("/Workspace/Repo"), Path::new("/home/tester"));
+        #[cfg(windows)]
+        let (workspace, home) = (
+            Path::new("C:\\Workspace\\Repo"),
+            Path::new("C:\\Users\\tester"),
+        );
+        let roots = GlobRoots {
+            workspace_root: Some(workspace),
+            home: Some(home),
+        };
+        let prefix = |source: &str| {
+            parse_glob(source, vec![ActionKind::Read])
+                .expect(source)
+                .literal_prefix(&roots)
+        };
+
+        // 未锚定且不含斜杠的模式可以匹配根下任意深度，保守返回根本身。
+        assert_eq!(prefix(".env*"), Some(workspace.to_path_buf()));
+        assert_eq!(prefix("private.txt"), Some(workspace.to_path_buf()));
+        assert_eq!(prefix("./*.txt"), Some(workspace.to_path_buf()));
+        assert_eq!(prefix("**/private.txt"), Some(workspace.to_path_buf()));
+        assert_eq!(prefix("./private.txt"), Some(workspace.join("private.txt")));
+        assert_eq!(prefix("./secrets/**"), Some(workspace.join("secrets")));
+        assert_eq!(prefix("src/*.rs"), Some(workspace.join("src")));
+        assert_eq!(
+            prefix("nested/dir/**/*.rs"),
+            Some(workspace.join("nested").join("dir"))
+        );
+        assert_eq!(prefix("~/.ssh/*"), Some(home.join(".ssh")));
+        let host = parse_glob("//tmp/private*/**", vec![ActionKind::Read]).expect("host glob");
+        #[cfg(not(windows))]
+        assert_eq!(host.literal_prefix(&roots), Some(PathBuf::from("/tmp")));
+        #[cfg(windows)]
+        assert_eq!(host.literal_prefix(&roots), None);
+
+        let no_workspace = GlobRoots {
+            workspace_root: None,
+            home: Some(home),
+        };
+        let workspace_glob =
+            parse_glob("./secrets/**", vec![ActionKind::Read]).expect("workspace glob");
+        assert_eq!(workspace_glob.literal_prefix(&no_workspace), None);
+        let relative_workspace = GlobRoots {
+            workspace_root: Some(Path::new("relative")),
+            home: Some(home),
+        };
+        assert_eq!(workspace_glob.literal_prefix(&relative_workspace), None);
+
+        let no_home = GlobRoots {
+            workspace_root: Some(workspace),
+            home: None,
+        };
+        let home_glob = parse_glob("~/.ssh/*", vec![ActionKind::Read]).expect("home glob");
+        assert_eq!(home_glob.literal_prefix(&no_home), None);
     }
 }

@@ -97,7 +97,9 @@ impl InvocationBaseline {
         };
         ResultObject {
             subtype,
-            result: session.last_assistant_text().unwrap_or_default(),
+            result: loop_guard_stop_message(session)
+                .or_else(|| session.last_assistant_text())
+                .unwrap_or_default(),
             session_id: session.session_id(),
             num_turns: after
                 .assistant_messages
@@ -200,6 +202,13 @@ impl InvocationTerminal {
                 stop_reason = Some(reason.stop_reason());
                 budget = Some(result_budget(session, reason, snapshot.as_ref()));
             }
+        }
+        if !interrupted
+            && budget.is_none()
+            && stop_reason != Some(StopReason::Aborted)
+            && loop_guard_stop_message(session).is_some()
+        {
+            stop_reason = Some(StopReason::Error);
         }
         let structured_output = session.structured_output().or_else(|| {
             per_turn_schema.and_then(|schema| {
@@ -326,5 +335,40 @@ fn result_budget(
         kind,
         limit: finite_or_zero(limit),
         used: finite_or_zero(used),
+    }
+}
+
+/// 这条消息是不是 loop guard 硬停写下的 assistant 消息。
+pub(super) fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessage) -> bool {
+    matches!(
+        message,
+        kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(assistant))
+            if assistant.raw_stop_reason.as_deref() == Some("loopDetected")
+    )
+}
+
+/// 最新一条 assistant 消息若是 loop guard 硬停，返回给用户看的原因。
+///
+/// 只看最新 assistant，允许其后跟着本次硬停补写的 toolResult：用户回复“继续”并成功
+/// 之后，历史里的 `loopDetected` 消息不应再让当前调用失败。
+fn loop_guard_stop_message(session: &dyn PrintSession) -> Option<String> {
+    let messages = session.messages();
+    let latest = messages
+        .iter()
+        .rev()
+        .find(|message| message.role() == "assistant")?;
+    if !is_loop_guard_stop_message(latest) {
+        return None;
+    }
+    match latest {
+        kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(
+            assistant,
+        )) => Some(
+            assistant
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "Stopped by the loop guard (loopDetected).".to_string()),
+        ),
+        _ => None,
     }
 }

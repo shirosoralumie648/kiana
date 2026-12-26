@@ -4,6 +4,10 @@
 
 > 版本说明：`kiana --version` 输出 workspace 包版本，该值在编译期取自 `CARGO_PKG_VERSION`。
 
+## 内置只读工具
+
+内置 `internal-docs` 扩展注册的 `internal_docs` 工具在权限层按只读（`Read`）分类，不读写任何文件路径，因此在 `default`、`workspace`、`read-only` 和 `accept-edits` 模式下都直接放行（显式的 Deny/Ask 规则仍然优先）。该豁免只认经校验的内置扩展来源；SDK 或其它扩展注册的同名 `internal_docs` 工具按普通 `Other` 工具处理，不会自动放行。
+
 ## 快速开始
 
 不写任何权限配置时，会话默认使用 `workspace` 模式：工作区内读/写/可分析执行
@@ -47,12 +51,63 @@ kiana --permission-mode default \
 
 ## 在终端批准和重跑
 
-Agent 实时工具审批中的普通命令默认选中「仅允许这一次」。高风险命令、文件或其他非命令许可，以及沙箱拦截后的重跑默认选中拒绝。按 `1`、`y` 或 `Y` 会立即批准一次。用方向键移动选中项，按 `Enter` 提交。按 `Tab` 可先填写拒绝理由。
+Agent 实时工具审批中的普通命令默认选中「仅允许这一次」。高风险命令、文件或其他非命令许可，以及沙箱拦截后的重跑默认选中拒绝。审批卡本身不会一键放行：按 `1`、`y` 或 `Y`（以及第 2 项存在时的 `2`）只会把选项切过去，核对选中项后按 `Enter` 才提交；不在打字时批准一次只需「选中键 + `Enter`」两步。按方向键或 `Shift+Tab` 也可以移动选中项，`3` / `n` / `N` 或 `Tab` 进入填写拒绝理由（填写时 `Tab` 返回选择），`Esc` 随时立即拒绝。
+
+防误触规则：
+
+- **正在打字时不抢键盘**：如果弹卡前 700ms 内你还在往主输入框打字，卡片上方会提示「有一条等你批准」。此后打出的字（包括中文输入法上屏和 `y` 字母）继续记入原输入框草稿，一个字符都不丢；打字途中的 `Enter` 和方向键会被拦下，不会发送或覆盖草稿，等处理完审批草稿仍在输入框里。
+- **切换回审批卡**：停手约 700ms 后按键恢复对卡片生效；按 `Tab` 或鼠标点一下选项会立即切到卡片，且 `Tab` 不会误开拒绝理由输入框。切回卡片后核对选中项，直接按 `Enter` 确认即可。
+- **刚出现的冷却期**：每张审批卡首次显示后的 400ms 内，`1` / `2` / `y` / `Y`、按网站放行卡上的 `3` 和 `Enter` 都不生效，连续弹出的下一张卡同样重新计时。粘贴后的 150ms 内紧跟着的回车也不算确认。
+- **粘贴永不批准**：括号粘贴的内容不会触发选中或放行。填写拒绝理由的输入框内可以正常粘贴文字并按 `Enter` 提交拒绝。
+- **其他界面**：VS Code 集成终端审批卡同样先按 `Y` 选中、再按 `Enter` 确认，出现后 400ms 冷却且多字符粘贴忽略；IDE 侧边面板、Desk 网页和手机页只提供显式按钮点击，不监听全局单键；Work 工单审批卡同样先选中再按 `Enter` 确认。
 
 - 「仅允许这一次」只批准屏幕上这次工具调用。可安全记住的操作还会出现第 2 项，授权范围以卡片显示为准。文件操作按工具和目标区分，命令授权可按前缀或完整命令与工作目录区分。
-- 打开 `/permissions` 可以查看会话授权数量及是否包含联网。切换权限档位、换会话或退出会清除临时授权。受保护目录的写入和高风险操作仍要单独确认。
-- 已批准的本地命令仍受系统沙箱限制。默认禁网时，简单的 `curl` 命令可能遇到第二张卡。选「在沙箱外重跑这一次」只给原命令放开网络，保留文件隔离。选「本会话允许联网」还可让当前工作区内可完整分析、不读写文件的简单联网命令复用网络权限。显式询问与拒绝规则仍生效。
+- 打开 `/permissions` 可以查看会话授权数量、是否包含联网，以及已放行的网站、范围和放行时间。切换权限档位、换会话或退出会清除临时授权（包括本会话放行的网站）。受保护目录的写入和高风险操作仍要单独确认。
+- 区外读取（`read`、`grep`、`find`、`ls`）在 `workspace` 模式下会弹出原生审批卡，默认选中「拒绝」。卡片提供三个选项：
+  - 「只读这个文件」：只放行本次调用（按 `1` 选中，再按 `Enter` 确认）。
+  - 「本会话可以读这个文件夹」：在选项描述里给出实际授权的目录完整路径；按 `2` 选中，再按 `Enter` 批准。`read` 授权目标所在的目录；`grep`、`find`、`ls` 在目标是目录时授权该目录本身，目标是文件时授权其父目录。之后同一会话里内建只读工具读取该目录（含子目录）下的文件不再询问，读其他目录仍会询问。目录授权只在内存中生效，不写配置文件，只对这四种内建只读工具生效；同名扩展工具、写操作、执行操作、显式 Deny 规则和安全地板都不受此放行影响。`/permissions` 可以查看和撤销这条授权，切换权限档位、换会话或退出也会清除。远端工作区会话不提供「本会话可以读这个文件夹」：客户端拿不到远端文件系统信息，无法判断远端目标是文件还是目录。
+  - 用户最近一条输入里出现了目标路径字符串时，卡片标题会标注「你提到的文件」；否则显示「读取工作区外路径」。扩展或宿主覆盖同名 `read`/`grep`/`find`/`ls` 工具时，审批卡按工具名和完整参数展示，不套用内建只读工具的路径预览与目录授权。
+- 已批准的本地命令仍受系统沙箱限制，文件隔离不会因为联网批准而取消。
+- 未走按站卡的简单联网命令若先遇到断网拦截，仍可能显示「在沙箱外重跑这一次」重试卡：选「在沙箱外重跑这一次」只给这次命令放开网络，保留文件隔离；选「本会话允许联网」可让当前工作区内可完整分析、不读写文件的简单联网命令复用网络权限。显式询问与拒绝规则仍生效。
 - 写入被拦时，只有命令分析和失败路径一致，且后端能保留受保护子目录，才可单次放开显示的目录。不能用该卡绕过托管代理或只读模式。重跑可能重复之前的操作，无法确定是否安全时请选「不用了」。
+
+### 按网站放行联网
+
+Linux bubblewrap 沙箱支持托管网络代理，可以把联网限制在明确放行的网站，而不是一次放开全部网络。
+
+- 一条联网命令需要确认时（例如 `curl https://example.com/...`、`curl 地址 | head`、`npm install left-pad`），确认框会写明要访问的网站：放行的精确域名列表、默认只允许 HTTPS（443 端口）、只有命令明确使用 `http://` 时才对该命令中写出的域名放行 80 端口明文 HTTP、未列出的网站会被代理拒绝、记录保存在哪里、以及可在 `/permissions` 撤销。
+- 三种放行范围和拒绝选项（确认框下方展示完整规则）：
+  - `仅这一次`：只给这次工具调用发放一次性放行凭证。命令首次执行就在允许访问这些网站的代理环境里运行，不再先断网失败再重跑，也不会再问第二次。
+  - `本会话允许 <网站>`：把这条规则记入本会话（`/permissions` 里可见、可撤销，切换权限档位或退出时清除），同时本次调用立即在放行环境里运行。
+  - `这个项目一直允许 <网站>`：把展开后的精确域名（只存精确域名，不存通配）追加写入 `<项目>/.kiana/settings.local.json` 的 `permissions.rules`，带 `kiana-domain-grant:v1:<时间戳>` 原因标记，并立即在本次调用生效。只有项目受信任、能正常写入该文件时才提供并生效；写盘失败则本次也不放行。项目不受信任时即使磁盘上留有记录也不会加载。
+  - `拒绝并说明原因`：拒绝这次调用，可以填写拒绝理由；不会放行任何网站。
+- 常用包源从命令推导：`npm` / `pnpm` / `yarn` / `bun` 安装对应 `registry.npmjs.org`；`pip` 对应 `pypi.org` 与 `files.pythonhosted.org`；`cargo` 对应 `crates.io`、`static.crates.io`、`index.crates.io`；`git` / `gh` 对应 `github.com`、`api.github.com`、`objects.githubusercontent.com`。推不出明确网站、或命令含危险/不可完整分析内容时不提供持久按站档。
+- 只放行了 `registry.npmjs.org` 时，`npm install` 可以完成；同一条或后续命令尝试访问其他网站会被代理拒绝，管道命令在 bash/zsh 下带 `pipefail` 会非零退出并标记为失败（不显示为「完成」）。如果命令里还能静态识别出尚未放行的网站（例如再执行 `curl https://other.example`），失败后会弹出重跑卡，写明「重跑将按网站放行：<列表>」，重跑时同时放行已开启规则和这次识别出的网站；如果识别不出新网站（例如已放行 npm 源，但安装脚本访问了别的域名），不会重复弹卡，命令按失败返回，可用 `/permissions allow-domain <域名>` 放行后重试。
+- 无法静态解析出网站或已批准规则之外的联网失败（例如换 IP、跳转其他域名、脚本内访问别的域名被拦下），命令非零退出，不会显示为「完成」。
+
+#### `/permissions` 查看、预设与撤销
+
+终端里可以直接用 `/permissions` 或带参数的子命令（headless 文本命令 `kiana -p '/permissions …'` 同样支持）：
+
+- 原生 TUI 不带参数执行 `/permissions` 打开权限面板：除了切换权限档位，还会把本会话授权和本项目放行过的网站作为「撤销 · …」选项列出（显示范围和时间，Enter 直接撤销）；按 `Ctrl+O` 或执行 `/permissions report` 打印完整报告，报告末尾列出已放行网站、范围、放行时间和撤销命令。
+- headless 文本模式不带参数执行 `/permissions` 直接打印完整报告（含网站列表、范围、时间）。
+
+```text
+/permissions                                  报告末尾列出已放行网站、范围、放行时间
+/permissions allow npm [--project]            放行 npm 源（registry.npmjs.org）
+/permissions allow pypi [--project]           放行 PyPI 源（pypi.org、files.pythonhosted.org）
+/permissions allow crates [--project]         放行 crates.io 源（crates.io、static.crates.io、index.crates.io）
+/permissions allow github [--project]         放行 GitHub（github.com、api.github.com、objects.githubusercontent.com）
+/permissions allow-domain <域名> [--project]  放行一个精确域名（默认本会话；--project 写入项目本地设置）
+/permissions revoke-domain <域名>             撤销本项目的这个域名放行记录
+/permissions revoke-session <id>              按 /permissions 列表中的 id 撤销一条会话放行
+```
+
+不加 `--project` 的包源放行只记入本会话；四个包源**默认都不开启**，需要用户显式执行上面的命令或在确认框批准。`--project` 的包源放行展开成精确域名写入 `.kiana/settings.local.json`（要求项目受信任）。会话授权（含 `Grant::Domains` 域名规则）和本项目放行记录都会在原生 TUI `/permissions` 面板里作为「撤销 · …」选项出现，并显示范围和时间。
+
+#### Landlock 与 macOS Seatbelt
+
+托管代理按站隔离只在 Linux bubblewrap 后端生效。Landlock 和 macOS Seatbelt 不支持按网站代理，界面和报告会明确写出这一点，不假装按站隔离：批准后提供的是整次允许联网（`FullAccess` 直连，文件系统隔离继续生效），初始确认卡只提供「仅这一次」，断网失败后的重跑卡按命令类型提供「仅这一次」和「本会话允许联网」（只对可完整分析的简单命令），不提供按网站放行。如果在非 bubblewrap 后端执行 `/permissions allow <包源>` 或 `allow-domain` 持久按站规则，会明确返回“当前沙箱后端不支持按网站隔离”，不会写入看似按站的规则。
 
 ## 权限层什么时候启用
 
@@ -153,9 +208,10 @@ Agent 实时工具审批中的普通命令默认选中「仅允许这一次」�
 | --- | --- |
 | `PgUp` / `PgDn` | 滚动查看命令、理由和变更。窗口过小时先放大 |
 | `↑` / `↓` 或点击选项 | 更改选中项。仍需确认 |
-| `1` / `y` / `Y` | 立即批准一次，包括卡片显示的沙箱重跑 |
-| `2` | 卡片提供第 2 项时，立即按显示的范围授予本会话许可 |
+| `1` / `y` / `Y` | 选中「仅允许这一次」，包括卡片显示的沙箱重跑；仍需按 `Enter` 确认 |
+| `2` | 卡片提供第 2 项时，选中按显示范围的本会话许可；仍需按 `Enter` 确认 |
 | `Enter` 或点击确认 | 提交当前选项。高风险操作也会执行已选中的单次许可，请先核对 |
+| `3`（只在按网站放行的卡上） | 选中「这个项目一直允许」；仍需按 `Enter` 确认。这张卡用 `4` 填拒绝理由 |
 | `3` / `n` / `N` / `Tab` | 打开拒绝理由输入框。`Enter` 拒绝并发送理由，再按 `Tab` 返回选择 |
 | `Esc` / `Ctrl+C` | 取消请求，本次操作不会执行 |
 
@@ -509,6 +565,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **非交互模式默认不自动批准**：`--print`、`--mode json` 没有审批通道时，「询问」一律转为拒绝。可以显式加 `--yes` / `-y` 把这种 `Ask` 当作 Allow once（每次都有 `permission_decided` 审计事件），或用 `--allow` / `--permission-mode` 预先放行。`--yes` 不是 bypass，`Deny` 仍然优先；RPC 有自己的审批通道，不受影响。
 - **「总是允许」有边界**：`.git` / `.kiana` 写入、`destructiveHint` / `openWorldHint` 的 MCP 工具只能逐次批准；`Project` / `Local` 作用域要求项目受信任。
 - **动态展开按不可静态判定处理**：`$VAR` / `${VAR}` / `$(...)` / 反引号、`xargs` / `eval` / `exec`，以及命令位置上的解释器脚本（`python3 script.py`、`bash run.sh`、`node -e '…'`、`find -exec`）会让 `analysis_incomplete` 为真：Allow 规则（含「总是允许」）不能放行，只能询问或拒绝。这是保守判定，真正的隔离仍由沙箱负责。
+- **IDE Space 中的不可静态判定命令**：在 IDE Host 调用 `confine_tools_to_root` 绑定的 Space 内，cwd 仍在项目内且 `analysis_incomplete` 的 shell 命令不再被 Space 层一律硬拒。本机沙箱可用时在仅限 Space 根可写的项目沙箱里执行（普通 Ask 自动转为沙箱内放行，显式 Ask 规则与 `.git`/`.kiana` 保护写仍会询问，Deny 保持拒绝）；沙箱不可用时转为只允许「允许一次」的高风险审批（`--yes` 不自动放行，也不能持久化记住）。只读模式、`Deny` 规则、`denyInsteadOfPrompting` 拒绝这类命令时会在原因后追加策略说明与处理方法。终端版 CLI 不调用 `confine_tools_to_root`，权限规则不变。
 - **解释器只在命令位置识别**：分析先按 `;` / `|` / `&&` 与换行切段，再剥掉 `sudo` / `env` / `xargs` 等包装器，因此参数位置的同名词（`git commit -m "fix python script"`、`grep -rn node src/`）与引号内的词不会触发；`python3 -m pytest` 的 `-m` 会加载可执行模块，仍按不可分析处理。`python3 script.py`、`bash run.sh`、`cat f | python3 -` 这类在命令位置执行脚本的命令仍按不可分析处理。
 - **精确 argv 规则**可写入设置，也可由 SDK 通过 `PermissionRule::exact_argv_for` 生成。默认终端的会话批准不会自动生成持久规则。
 - **持久授权的作用范围**可能大于一次调用。保存前核对具体工具、命令和匹配条件。其他宿主写入项目授权后也可能需要重新确认先前的会话操作。
@@ -528,7 +585,13 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 1. 用 `kiana --help` 确认启动参数拼写，包括 `--permission-mode`、`--allow`、`--deny`、`--ask`、`--add-dir`、`--approve`、`--no-approve`。
 2. 检查 `settings.json` 里是否有合法的 `permissions` 对象。JSON 错误会让该层被跳过，单条规则的 `decision` 有误时查看[规则诊断](#规则诊断)。
 3. 确认项目是否受信任：未受信任时项目与本地配置完全不加载。
-4. 被拒绝时先区分来源：拒绝信息带 `Permission denied by rule...` 表示规则命中；带 `Permission denied by the user...` 表示审批被拒绝；带 `Project is not trusted...` 表示写回作用域失败。
+4. 被拒绝或无法执行时先看模型收到的说明来区分来源：
+   - `Permission denied by rule...`：命中了拒绝规则（`Deny`），不会弹出审批卡。
+   - `Permission denied by the user.` 或 `Permission denied by the user: 理由`：用户在审批卡上显式选了拒绝，可以带拒绝理由。
+   - `Permission prompt could not be shown...`：审批界面没能显示或没能给出有效审批决定（例如卡片无法与当前工具调用对应、界面关闭或超时）。模型会被告知这不是用户拒绝。
+   - `No interactive UI is available to approve this action.`：当前运行根本没有交互式界面（例如无审批通道的 print/RPC headless）。这也不是用户拒绝。
+   - `Permission check was cancelled...`：审批在作出决定前被取消（例如用户按 `Esc` 关闭审批框、会话中止）。模型同样会被告知这不是用户拒绝。
+   - `Project is not trusted...`：写回项目作用域时项目未受信任。
 5. 权限放行后仍失败时，检查 [沙箱与执行隔离](sandbox.md) 的策略与错误码；两层是独立检查。
 
 ## 相关页面

@@ -1,20 +1,8 @@
 //! 在审批等待期间协调外部提示与取消信号，释放等待任务时同步处理未完成的交互。
 
+use super::read_prompt::{self, PromptOutcome, PromptResolution};
 use super::*;
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
-
-fn card_decision(choice: Option<PermissionCardChoice>) -> (ApprovalDecision, Option<String>) {
-    let prefix = match &choice {
-        Some(PermissionCardChoice::AllowSessionPrefix(value)) => Some(value.clone()),
-        _ => None,
-    };
-    let decision = choice
-        .map(permission_card_choice_to_decision)
-        .unwrap_or_else(|| ApprovalDecision::Reject {
-            reason: Some("Approval was cancelled.".to_string()),
-        });
-    (decision, prefix)
-}
 
 async fn permission_prompt_cancelled(
     signal: Option<&CancellationToken>,
@@ -95,7 +83,9 @@ impl Core {
         let ui_context = lock(&self.extension_ui_context).clone();
         let Some(ui_context) = ui_context else {
             // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
-            if self.auto_approve_ask.load(Ordering::SeqCst) {
+            if self.auto_approve_ask.load(Ordering::SeqCst)
+                && !self.is_high_risk_space_approval(request)
+            {
                 self.emit(AgentSessionEvent::PermissionDecided {
                     tool_name: request.tool_name.clone(),
                     decision: ApprovalDecision::AllowOnce.as_str().to_string(),
@@ -121,8 +111,7 @@ impl Core {
         // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
         // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
         // 不进入 `PermissionRequested` 事件。
-        let always_scopes = self.approval_scopes(engine, request);
-        let card_request = build_permission_card_request(request, reason.clone(), always_scopes);
+        let (card_request, network_card) = approval_card_request(self, engine, request, reason);
         self.permission_prompt_notification(&request.tool_name)
             .await;
         let signal = signal.cloned();
@@ -130,50 +119,137 @@ impl Core {
             .agent
             .signal()
             .unwrap_or_else(|| self.config_watch_cancel.clone());
-        let choice = dispatch_local_abortable(async move {
+        let session_flag = session_signal.clone();
+        let signal_flag = signal.clone();
+        let outcome = dispatch_local_abortable(async move {
             tokio::select! {
                 biased;
-                () = permission_prompt_cancelled(signal.as_ref(), &session_signal) => None,
-                choice = ui_context.permission_card(card_request) => choice,
+                () = permission_prompt_cancelled(signal.as_ref(), &session_signal) => PromptOutcome::Cancelled,
+                choice = ui_context.permission_card(card_request) => PromptOutcome::Choice(choice),
             }
         })
         .await
-        .ok()
-        .flatten();
-        let (decision, prefix) = card_decision(choice);
+        .unwrap_or(PromptOutcome::Cancelled);
+        let signal_cancelled = signal_flag.as_ref().is_some_and(|s| s.is_cancelled());
+        let resolution =
+            read_prompt::classify_outcome(outcome, signal_cancelled || session_flag.is_cancelled());
+        self.apply_prompt_resolution(
+            engine,
+            request,
+            target,
+            resolution,
+            network_card.then_some(tool_call),
+        )
+        .await
+    }
+
+    async fn apply_prompt_resolution(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        target: String,
+        resolution: PromptResolution,
+        // 联网卡才有值，里面是要放行的那次工具调用。
+        network_call: Option<Option<(&str, &ToolArguments)>>,
+    ) -> Option<String> {
+        let (decision, prefix) = match resolution {
+            PromptResolution::AllowOnce => (ApprovalDecision::AllowOnce, None),
+            PromptResolution::AllowSessionDirectory => {
+                let allowed = engine.record_session_read_directory(request);
+                let decision = if allowed {
+                    ApprovalDecision::AllowAlways {
+                        scope: ApprovalScope::Session,
+                    }
+                } else {
+                    ApprovalDecision::Reject {
+                        reason: Some(read_prompt::UNAVAILABLE_TEXT.to_string()),
+                    }
+                };
+                self.emit(AgentSessionEvent::PermissionDecided {
+                    tool_name: request.tool_name.clone(),
+                    decision: decision.as_str().to_string(),
+                    scope: decision.scope().map(|scope| scope.as_str().to_string()),
+                    reason: decision.reject_reason().map(str::to_string),
+                    target,
+                    approval_id: None,
+                });
+                if allowed {
+                    return None;
+                }
+                let message =
+                    "Directory approval could not be recorded for this session.".to_string();
+                self.report_permission_denial(request, "approval-ui-unavailable", &message)
+                    .await;
+                return Some(self.permission_denied_message(request, message).await);
+            }
+            PromptResolution::Persist(d, p) => (d, p),
+            PromptResolution::Deny {
+                source,
+                message,
+                decision,
+            } => {
+                self.emit(AgentSessionEvent::PermissionDecided {
+                    tool_name: request.tool_name.clone(),
+                    decision: decision.as_str().to_string(),
+                    scope: None,
+                    reason: decision.reject_reason().map(str::to_string),
+                    target,
+                    approval_id: None,
+                });
+                self.report_permission_denial(request, source, &message)
+                    .await;
+                return Some(self.permission_denied_message(request, message).await);
+            }
+        };
         self.emit(AgentSessionEvent::PermissionDecided {
             tool_name: request.tool_name.clone(),
             decision: decision.as_str().to_string(),
             scope: decision.scope().map(|scope| scope.as_str().to_string()),
             reason: decision.reject_reason().map(str::to_string),
-            target: target.clone(),
+            target,
             approval_id: None,
         });
+        if let Some(tool_call) = network_call {
+            return self
+                .finish_network_card(engine, request, decision, tool_call)
+                .await;
+        }
         let refusal = match decision {
-            ApprovalDecision::AllowOnce => None,
+            ApprovalDecision::AllowOnce => return None,
             ApprovalDecision::AllowAlways { scope } => {
                 match self.persist_approval(engine, request, scope, prefix.as_deref()) {
-                    Ok(()) => None,
+                    Ok(()) => return None,
                     Err(error) => {
                         self.report_permission_denial(request, "persist-approval", &error)
                             .await;
-                        Some(error)
+                        error
                     }
                 }
             }
-            ApprovalDecision::Reject { reason } => {
-                let message = match reason.as_deref().map(str::trim) {
-                    Some(reason) if !reason.is_empty() => {
-                        format!("Permission denied by the user: {reason}")
-                    }
-                    _ => "Permission denied by the user.".to_string(),
-                };
-                self.report_permission_denial(request, "user-reject", &message)
-                    .await;
-                Some(message)
-            }
-        }?;
+            ApprovalDecision::Reject { reason } => reason.unwrap_or_default(),
+        };
         Some(self.permission_denied_message(request, refusal).await)
+    }
+
+    pub(super) fn adjust_network_card(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        reason: String,
+    ) -> (String, Vec<PermissionScopeKind>, bool) {
+        let scopes = self.approval_scopes(engine, request);
+        self.network_card_adjustment(engine, request, reason, scopes)
+    }
+
+    async fn finish_network_card(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        decision: ApprovalDecision,
+        tool_call: Option<(&str, &ToolArguments)>,
+    ) -> Option<String> {
+        self.finish_network_domain_card(engine, request, decision, tool_call.map(|(id, _)| id))
+            .await
     }
 
     // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的规则一致。
@@ -236,6 +312,7 @@ impl Core {
             outcome = handler.decide(prompt_request, child_cancel.clone()) => outcome,
         };
         cancellation.pending = false;
+        let cancelled = matches!(outcome, Err(ExternalPermissionError::Aborted));
         let (reason, interrupt) = match outcome {
             Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
                 let updated_input = updated_input?;
@@ -256,7 +333,17 @@ impl Core {
             }) => (message, interrupt),
             Err(error) => (error.to_string(), false),
         };
-        self.report_permission_denial(request, "external-permission", &reason)
+        let source = if cancelled {
+            "prompt-cancelled"
+        } else {
+            "external-permission"
+        };
+        let reason = if cancelled {
+            read_prompt::CANCELLED_TEXT.to_string()
+        } else {
+            reason
+        };
+        self.report_permission_denial(request, source, &reason)
             .await;
         if interrupt {
             lock(&self.invocation).permission_interrupted = true;
@@ -264,4 +351,24 @@ impl Core {
         }
         Some(self.permission_denied_message(request, reason).await)
     }
+}
+
+/// 审批卡的内容，以及它是不是按网站放行的联网卡。
+fn approval_card_request(
+    core: &Core,
+    engine: &PermissionEngine,
+    request: &PermissionRequest,
+    reason: String,
+) -> (kiana_ext_api::ui::PermissionCardRequest, bool) {
+    // Space 里无法确认范围的命令只能放行这一次，不提供按网站或按会话的长期许可。
+    if core.is_space_unverified_command(request) {
+        let mut card_request = build_permission_card_request(request, reason, Vec::new());
+        card_request.dangerous = true;
+        return (card_request, false);
+    }
+    let (reason, always_scopes, network_card) = core.adjust_network_card(engine, request, reason);
+    let mut card_request = build_permission_card_request(request, reason, always_scopes);
+    card_request.read_directory = read_prompt::directory_offer(request, engine);
+    card_request.read_mentioned = read_prompt::mentioned_in_user_input(core, request);
+    (card_request, network_card)
 }

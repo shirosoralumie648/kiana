@@ -51,11 +51,30 @@ export type Frame = {
     aborted?: boolean;
   };
 };
+export type Interruption = {
+  v: number;
+  last_message: string;
+  user_id: string;
+  original: string;
+  has_images: boolean;
+  partial?: string | null;
+  steps?: { tool: string; state: string; summary: string }[];
+};
+export type RecoverResult = {
+  accepted: boolean;
+  action: string;
+  has_images: boolean;
+  applied: boolean;
+  turn_id?: string | null;
+  draft?: string | null;
+  last_message?: string | null;
+};
 export type Snapshot = {
   session_id: string;
   watermark_seq: number;
   incomplete: boolean;
   planning?: Planning;
+  interruption?: Interruption | null;
   focus: { resolution: string; focus_epoch?: number };
   active_turn: { turn_id: string; conversation_scope: object } | null;
   approvals: { binding: { approval_id: string }; status: string; decision_seq: number }[];
@@ -78,6 +97,25 @@ export type Setting = {
   options?: { label: string; description: string; value: string; disabled: boolean }[];
 };
 export type Settings = { version: number; values: { editor: Setting[] } };
+export type EnvironmentChoice = {
+  runtime: string;
+  id: string;
+  label: string;
+  source: string;
+  version?: string | null;
+  root: string;
+  bin: string;
+};
+export type ProjectEnvironment = {
+  trusted: boolean;
+  cwd: string;
+  summary: string[];
+  problems: string[];
+  choices: EnvironmentChoice[];
+  selection_required: boolean;
+  envrc_present: boolean;
+  envrc_preview?: string | null;
+};
 export type Approval = {
   approval_id: string;
   decision_seq: number;
@@ -86,8 +124,14 @@ export type Approval = {
   actions: string[];
   affected_resources: string[];
   args?: unknown;
+  reason?: string;
   decision_scope?: object;
   payload: { truncated: boolean };
+};
+export type ModelInfo = { provider: string; id: string; name?: string; input: string[] };
+export type SessionModelInfo = {
+  model: ModelInfo | null;
+  visionModels: { provider: string; id: string; name: string }[];
 };
 export type Message = {
   id?: string;
@@ -96,6 +140,9 @@ export type Message = {
   failed?: boolean;
   timestamp?: number | undefined;
   purpose?: string | undefined;
+  images?: { entryId: string; blockIndex: number; dataUrl?: string; note?: string }[];
+  imageNotice?: string;
+  canSwitchVision?: boolean;
   usage?:
     | {
         input: number | undefined;
@@ -112,11 +159,20 @@ export type Entry = {
     role: string;
     content?:
       | string
-      | { type: string; text?: string; name?: string; id?: string; arguments?: { path?: string } }[];
+      | {
+          type: string;
+          text?: string;
+          name?: string;
+          id?: string;
+          data?: string;
+          mimeType?: string;
+          arguments?: { path?: string };
+        }[];
     toolName?: string;
     toolCallId?: string;
     isError?: boolean;
     errorMessage?: string;
+    rawStopReason?: string;
     usage?: { input?: number; output?: number; cost?: { total?: number }; totalTokens?: number };
     durationMs?: number;
     elapsedMs?: number;
@@ -125,23 +181,38 @@ export type Entry = {
   };
 };
 
+function humanDetail(value: unknown): string | undefined {
+  const cleaned = safeReason(value);
+  if (!cleaned) return undefined;
+  if (/^[a-z0-9_:-]+$/.test(cleaned)) return undefined;
+  return cleaned;
+}
+
 export class HostError extends Error {
-  constructor(public readonly code: string) {
+  constructor(
+    public readonly code: string,
+    detail?: string,
+  ) {
     super(
-      (
-        {
-          E_CONFLICT: '操作状态已变化，可能已在另一端处理。请查看最新结果。',
-          E_CAPABILITY_DENIED: '当前权限不允许此操作。',
-          E_NOT_FOUND: '操作已结束或资源已移除。',
-          E_UNAVAILABLE: 'Host 暂时不可用。',
-          E_BUSY: '当前仍有任务正在处理。',
-          E_PROVIDER_EXISTS: '上游 ID 已使用，请编辑已有上游或改用另一个 ID。',
-          E_MODEL_AUTH: '未找到该上游的凭据，请检查认证方式。',
-          E_MODEL_DISCOVERY: '无法拉取模型，请检查网络、地址和认证，或手动填写模型 ID。',
-          E_MODEL_NOT_FOUND: '没有找到该模型。请先保存模型配置。',
-          E_MODEL_CONFIG_UNREADABLE: '无法读取 models.json，请先检查配置文件。',
-        } as Record<string, string>
-      )[code] ?? 'Host 未能完成此操作。请刷新后重试。',
+      humanDetail(detail) ||
+        (
+          {
+            E_CONFLICT: '操作状态已变化，可能已在另一端处理。请查看最新结果。',
+            E_CAPABILITY_DENIED: '当前权限不允许此操作。',
+            E_NOT_FOUND: '操作已结束或资源已移除。',
+            E_UNAVAILABLE: 'Host 暂时不可用。',
+            E_BUSY: '当前仍有任务正在处理。',
+            E_SESSION_BUSY: '当前仍有任务正在处理。',
+            E_PROVIDER_EXISTS: '上游 ID 已使用，请编辑已有上游或改用另一个 ID。',
+            E_MODEL_AUTH: '未找到该上游的凭据，请检查认证方式。',
+            E_MODEL_DISCOVERY: '无法拉取模型，请检查网络、地址和认证，或手动填写模型 ID。',
+            E_MODEL_NOT_FOUND: '没有找到该模型。请先保存模型配置。',
+            E_MODEL_CONFIG_UNREADABLE: '无法读取 models.json，请先检查配置文件。',
+            E_WORKSPACE_UNTRUSTED: '信任此工作区后才能查看或修改项目环境。',
+            E_INVALID_ENV_CHOICE: '这个运行时环境选择不可用，请重新识别后再选。',
+          } as Record<string, string>
+        )[code] ||
+        'Host 未能完成此操作。请刷新后重试。',
     );
   }
 }
@@ -171,9 +242,201 @@ export function runFailure(code: string | undefined, started: boolean) {
     : '这条消息没有开始处理。' + (why ?? '请重发一次，仍不行时到终端里看具体原因。');
 }
 
+function safeReason(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+  return cleaned || undefined;
+}
+
+// Mirror crates/kiana-core/src/provider_diagnostic.rs: status digits must sit in
+// the leading header, never inside a port, model name or JSON body.
+export function httpStatusOf(raw: string): number | undefined {
+  const trimmed = raw.trimStart();
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      const code = obj?.error?.code ?? obj?.code;
+      if (typeof code === 'number' && Number.isInteger(code) && code >= 100 && code <= 599) return code;
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const leading = (raw.split(/[{[\n]/)[0] ?? '').trim();
+  const words = leading.split(/\s+/).filter(Boolean);
+  const prior = words.slice(0, 8);
+  for (let n = 0; n < prior.length; n++) {
+    const digits = (prior[n] ?? '').replace(/^[:,().]+|[:,().]+$/g, '');
+    if (
+      n !== 0 &&
+      !words
+        .slice(0, n)
+        .some((w) =>
+          ['api', 'error', 'http', 'status', 'response', 'code', 'failed'].includes(
+            w.toLowerCase().replace(/^:+|:+$/g, ''),
+          ),
+        )
+    ) {
+      continue;
+    }
+    if (digits.length === 3 && /^\d{3}$/.test(digits) && Number(digits) <= 65535) return Number(digits);
+  }
+  return undefined;
+}
+
+function bedrockStatus(lower: string): number | undefined {
+  if (
+    ['unrecognizedclientexception', 'invalidclienttokenid', 'expiredtokenexception'].some((n) =>
+      lower.includes(n),
+    )
+  )
+    return 401;
+  if (['accessdeniedexception', 'accessdenied'].some((n) => lower.includes(n))) return 403;
+  if (
+    ['throttlingexception', 'throttling error', 'toomanyrequestsexception', 'rate exceeded'].some((n) =>
+      lower.includes(n),
+    )
+  )
+    return 429;
+  return undefined;
+}
+
+function effectiveStatusOf(raw: string): number | undefined {
+  return httpStatusOf(raw) ?? bedrockStatus(raw.toLowerCase());
+}
+
+function hasWord(lower: string, word: string): boolean {
+  const re = new RegExp(`(^|[^a-z0-9_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^a-z0-9_])`);
+  return re.test(lower);
+}
+
+export function isVisionCapabilityError(raw: string): boolean {
+  const code = effectiveStatusOf(raw);
+  if (code === 401 || code === 403 || code === 429) return false;
+  if (raw.includes('manifest:vision') || raw.includes('adapter:vision')) return true;
+  const lower = raw.toLowerCase();
+  const sizeIssue = ['dimension', 'pixel', 'resolution', 'image size', 'too large', 'file size'].some((w) =>
+    lower.includes(w),
+  );
+  return (
+    !sizeIssue &&
+    (lower.includes('does not support') || lower.includes('unsupported')) &&
+    (lower.includes('image') || lower.includes('vision'))
+  );
+}
+
+export function describeModelError(raw: string): string {
+  const code = effectiveStatusOf(raw);
+  if (code === 401 || code === 403) return '密钥无效或没有权限；请重新填写 API 密钥后重试。';
+  if (code === 429) return '模型请求被限流或额度不足；请稍后重试或检查套餐额度。';
+  if (isVisionCapabilityError(raw)) {
+    return '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
+  }
+  const lower = raw.toLowerCase();
+  if (
+    (code === 400 || code === 415 || code === 422) &&
+    (lower.includes('image') || lower.includes('vision'))
+  ) {
+    return IMAGE_REJECTED_TEXT;
+  }
+  if (code === undefined || code === 400 || code === 415 || code === 422) {
+    const modality =
+      ['audio', 'sound', 'voice', 'pdf', 'attachment', 'modality'].some((w) => lower.includes(w)) ||
+      hasWord(lower, 'file');
+    const rejected = ['not support', 'unsupported', 'not allowed', 'invalid', 'cannot process'].some((w) =>
+      lower.includes(w),
+    );
+    if (modality && rejected) {
+      return '当前模型不支持该附件类型（如声音或文件）；对话中的内容已保留，可换用支持该类型的模型或改用文字描述后重试。';
+    }
+  }
+  if (code === 400 || code === 415 || code === 422) {
+    return `模型拒绝了本次请求的内容或参数（HTTP ${code}）；请调整输入或换用其他模型后重试。`;
+  }
+  if (code === 404 || (code !== undefined && code >= 500 && code <= 599)) {
+    return `模型服务返回错误（HTTP ${code}）；请确认服务可用后重试，或换用其他模型。`;
+  }
+  if (code !== undefined) {
+    return `模型服务返回错误（HTTP ${code}）；请稍后重试或换用其他模型。`;
+  }
+  if (!lower.includes('aborted')) {
+    const networkWords = [
+      'timed out',
+      'timeout',
+      'connection refused',
+      'refused connection',
+      'connection reset',
+      'dns',
+      'error sending request',
+      'network error',
+      'network is unreachable',
+      'tls certificate',
+      'tls negotiation',
+    ];
+    if (networkWords.some((word) => lower.includes(word))) {
+      return '网络连接失败或超时；请检查网络连接、代理和服务地址后重试。';
+    }
+  }
+  return sanitizedModelFallback(raw);
+}
+
+const IMAGE_REJECTED_TEXT =
+  '当前模型或上游拒绝了图片输入；原图已保留，可换用支持图片的模型重试，或调整图片尺寸/格式后重试。';
+
+function sanitizedModelFallback(message: string): string {
+  const cleaned = message.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+  const cBraces = [cleaned.indexOf('{'), cleaned.indexOf('[')].filter((n) => n >= 0);
+  const cCut = cBraces.length ? Math.min(...cBraces) : cleaned.length;
+  const tokens = cleaned.slice(0, cCut).split(/\s+/).filter(Boolean);
+  const kept: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i] ?? '';
+    const t = token.replace(/^["'()[\]<>{};,]+|["'()[\]<>{};,]+$/g, '');
+    const tl = t.toLowerCase();
+    if (tl === 'bearer' || tl === 'bearer:') {
+      kept.push('Bearer ***');
+      i += 2;
+      continue;
+    }
+    if (tl.startsWith('bearer:') || tl.startsWith('bearer=')) {
+      kept.push('Bearer ***');
+    } else if (tl.includes('sk-')) {
+      kept.push('sk-***');
+    } else if (
+      ['ghp_', 'gho_', 'ghs_', 'github_pat_', 'aizasy', 'xoxb-', 'xoxp-'].some((p) => tl.includes(p))
+    ) {
+      kept.push('***');
+    } else if (
+      ['api_key', 'apikey', 'token=', 'secret=', 'password='].some((p) => tl.includes(p)) ||
+      hasWord(tl, 'key=')
+    ) {
+      kept.push('***');
+    } else {
+      kept.push(token);
+    }
+    i++;
+  }
+  const joined = kept.join(' ');
+  const braces = [joined.indexOf('{'), joined.indexOf('[')].filter((n) => n >= 0);
+  const cut = braces.length ? Math.min(...braces) : joined.length;
+  const trimmed = joined.slice(0, cut).trimEnd();
+  const head = Array.from(trimmed).slice(0, 120).join('').trim();
+  const base = head || '模型请求未完成';
+  return `${base}；请根据上述原因调整后重试，或换用其他模型`;
+}
+
 export function asMessage(entry: Entry): Message[] {
   const { role, content } = entry.message;
   const blocks = Array.isArray(content) ? content : [];
+  const imageRefs = blocks
+    .map((block, index) => ({ block, index }))
+    .filter(({ block }) => block.type === 'image');
+  const images = imageRefs.map(({ index }) => ({ entryId: entry.entry_id, blockIndex: index }));
   const text =
     typeof content === 'string'
       ? content
@@ -189,17 +452,23 @@ export function asMessage(entry: Entry): Message[] {
         purpose: entry.message.toolName,
         text: text.slice(0, 16000),
         failed: entry.message.isError === true,
+        ...(imageRefs.length ? { images } : {}),
       },
     ];
   }
   if (role !== 'user' && role !== 'assistant') return [];
+  const loopStopError =
+    role === 'assistant' && entry.message.rawStopReason === 'loopDetected' && entry.message.errorMessage
+      ? String(entry.message.errorMessage)
+      : '';
   const body =
+    loopStopError ||
     text ||
     (role === 'assistant' && entry.message.errorMessage
-      ? '模型请求未完成。请检查上游、凭据和当前模型。'
+      ? describeModelError(entry.message.errorMessage)
       : '');
   const messages: Message[] = [];
-  if (body) {
+  if (body || imageRefs.length > 0) {
     const raw = entry.message;
     const usage =
       role === 'assistant'
@@ -211,13 +480,15 @@ export function asMessage(entry: Entry): Message[] {
             context: raw.contextUsage ?? raw.usage?.totalTokens,
           }
         : undefined;
-    messages.push({
+    const msg: Message = {
       id: entry.entry_id,
       role,
       text: body.slice(0, 64000),
       usage,
       timestamp: entry.message.timestamp,
-    });
+    };
+    if (imageRefs.length) msg.images = images;
+    messages.push(msg);
   }
   if (role === 'assistant') {
     for (const block of blocks.filter((block) => ['toolCall', 'tool_call'].includes(block.type))) {
@@ -232,14 +503,49 @@ export function asMessage(entry: Entry): Message[] {
   return messages;
 }
 
+const SPACE_UNVERIFIED_TAG = 'space-unverified-command';
+
 export function displayArgs(item: Approval) {
-  if (item.payload.truncated || !item.args) return '参数已隐藏或过长，无法放行。';
+  const notice = spaceUnverifiedNotice(item);
+  if (item.payload.truncated || !item.args)
+    return notice + (item.reason ? item.reason + '\n\n' : '') + '参数已隐藏或过长，无法放行。';
   const value = item.args as Record<string, unknown>;
-  return Object.keys(value).length === 1 &&
+  const body =
+    Object.keys(value).length === 1 &&
     typeof value.arguments_json === 'string' &&
     item.affected_resources.some((r) => r.includes('"edit_preview_json":true'))
-    ? value.arguments_json
-    : JSON.stringify(value, null, 2);
+      ? value.arguments_json
+      : JSON.stringify(value, null, 2);
+  return notice ? notice + '\n\n' + body : body;
+}
+
+function spaceUnverifiedNotice(item: Approval): string {
+  const scope = parseResourceScope(item.affected_resources[0]);
+  const reason = typeof item.reason === 'string' ? item.reason : '';
+  if (!reason.includes(SPACE_UNVERIFIED_TAG)) return '';
+  const args = item.args && typeof item.args === 'object' ? (item.args as Record<string, unknown>) : {};
+  const cwd = typeof scope.cwd === 'string' ? scope.cwd : '';
+  const argsCommand = typeof args.command === 'string' ? args.command : '';
+  const preview = typeof scope.command_preview === 'string' ? scope.command_preview : '';
+  const command = argsCommand || preview;
+  return [
+    '无法确认会影响哪些文件：这条命令的读写范围无法静态确认，可能读写项目以外的文件。',
+    cwd ? '工作目录：' + cwd : '',
+    command ? '完整命令：\n' + command : '',
+    '风险：高（只允许“允许一次”，不能选择以后都允许）',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function parseResourceScope(raw: string | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const value: unknown = JSON.parse(raw);
+    return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 export function reviewable(detail: Approval): boolean {
@@ -318,8 +624,14 @@ export class Host {
     }
     const response = await fetch(link.base_url + path, options);
     if (!response.ok) {
-      const error = (await response.json().catch(() => null)) as { code?: string } | null;
-      throw new HostError(error?.code ?? (response.status === 409 ? 'E_CONFLICT' : 'E_UNAVAILABLE'));
+      const error = (await response.json().catch(() => null)) as {
+        code?: string;
+        error?: { code?: string; data?: { reason?: unknown } };
+        data?: { reason?: unknown };
+      } | null;
+      const code =
+        error?.error?.code ?? error?.code ?? (response.status === 409 ? 'E_CONFLICT' : 'E_UNAVAILABLE');
+      throw new HostError(code, safeReason(error?.error?.data?.reason ?? error?.data?.reason));
     }
     return response;
   }
@@ -327,9 +639,9 @@ export class Host {
   async rpc<T>(method: string, params: object = {}): Promise<T> {
     const result = (await (await this.request('/rpc', envelope(method, params))).json()) as {
       result: T;
-      error?: { code: string };
+      error?: { code: string; data?: { reason?: unknown } };
     };
-    if (result.error) throw new HostError(result.error.code);
+    if (result.error) throw new HostError(result.error.code, safeReason(result.error.data?.reason));
     return result.result;
   }
   async planningDialogs(session: string): Promise<Dialog[]> {
@@ -351,9 +663,49 @@ export class Host {
       ...values,
     });
   }
+  // Session-scoped model queries/switches never touch the saved default model.
+  // space_id is omitted because the Host gateway already routes these to the
+  // initial space and model.rs rejects unknown parameters.
+  sessionModel(sessionId: string): Promise<SessionModelInfo> {
+    return this.rpc<SessionModelInfo>('session.model.get', { session_id: sessionId });
+  }
+  setSessionModel(sessionId: string, provider: string, id: string) {
+    return this.rpc<{
+      model: ModelInfo | null;
+      previous: { provider: string; id: string } | null;
+    }>('session.model.set', { session_id: sessionId, provider, id });
+  }
+  imagePreview(sessionId: string, entryId: string, blockIndex: number) {
+    return this.rpc<{
+      status: string;
+      dataUrl?: string;
+      reason?: string;
+      width?: number;
+      height?: number;
+      originalWidth?: number;
+      originalHeight?: number;
+    }>('session.image.preview', { session_id: sessionId, entry_id: entryId, block_index: blockIndex });
+  }
   async project<T>(route: string, body?: object): Promise<T> {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     return (await (await this.request('/api/v1/spaces/' + this.space + '/' + route, body)).json()) as T;
+  }
+  async environment(cwd = '') {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = cwd ? '?cwd=' + encodeURIComponent(cwd) : '';
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/environment' + query)
+    ).json()) as ProjectEnvironment;
+  }
+  async selectEnvironment(runtime: string, choice: string | null, cwd = '') {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/environment/select', {
+        runtime,
+        choice,
+        cwd,
+      })
+    ).json()) as ProjectEnvironment;
   }
   async writes(since = 0) {
     type Write = {
@@ -479,6 +831,16 @@ export class Host {
       text,
       attachments: [],
       expected_focus_epoch: view.focus.focus_epoch ?? 0,
+      idempotency_key: randomUUID(),
+    });
+  }
+  recover(view: Snapshot, action: 'continue' | 'discard' | 'restart', interruption: Interruption) {
+    if (!this.ready || !interruption.last_message) throw new HostError('E_CONFLICT');
+    return this.rpc<RecoverResult>('session.recover', {
+      session_id: view.session_id,
+      action,
+      expected_focus_epoch: view.focus.focus_epoch ?? 0,
+      expected_last_message: interruption.last_message,
       idempotency_key: randomUUID(),
     });
   }

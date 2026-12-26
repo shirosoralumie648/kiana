@@ -134,7 +134,9 @@ mod result;
 
 pub use guidance::{NO_MODELS_HELP, terminal_prompt_error};
 
-use self::result::{InvocationBaseline, InvocationTerminal, ResultContext, panel_result};
+use self::result::{
+    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
+};
 
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -442,6 +444,18 @@ impl From<PrintSignal> for crate::signal::SignalKind {
             PrintSignal::Hup => crate::signal::SignalKind::Hup,
         }
     }
+}
+
+/// `--recover` 无中断任务可恢复时输出的一行 `ResultObject`（Text 模式为 `None`）。
+pub fn session_recover_noop_line(mode: PrintOutputMode, session_id: String) -> Option<String> {
+    if matches!(mode, PrintOutputMode::Text) {
+        return None;
+    }
+    let mut line = panel_result(session_id, String::new(), None).to_json_line();
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    Some(line)
 }
 
 /// 信号对应的退出码：SIGTERM 143、SIGHUP 129。
@@ -1515,9 +1529,18 @@ fn text_exit_code(
             .find(|message| message.role() == "assistant"),
         // 轮次与时间上限在请求发起前截停，本轮没有新的 assistant 文本。
         Some(BudgetStopReason::TurnCapped | BudgetStopReason::TimeCapped) => None,
+        // 只看最新 assistant（允许后面跟着硬停补写的 toolResult）；更早的
+        // loopDetected 消息在用户“继续”并成功后不应再让当前调用失败。
         None => messages
-            .last()
-            .filter(|message| message.role() == "assistant"),
+            .iter()
+            .rev()
+            .find(|message| message.role() == "assistant")
+            .filter(|message| is_loop_guard_stop_message(message))
+            .or_else(|| {
+                messages
+                    .last()
+                    .filter(|message| message.role() == "assistant")
+            }),
     };
     let message_exit = match target {
         Some(AgentMessage::Custom(object)) => custom_assistant_exit_code(object, io, errors)?,
@@ -1584,10 +1607,18 @@ fn standard_assistant_exit_code(
                 Some(error_message) if !error_message.is_empty() => error_message,
                 _ => fallback,
             };
-            if let Some(hint) = kiana_core::provider_diagnostic::hint(message) {
-                errors.write_line(&hint);
+            if let Some(quota) = kiana_core::provider_diagnostic::kiana_quota_hint(message) {
+                errors.write_line(&quota);
+            } else if let Some(explained) =
+                kiana_core::provider_diagnostic::classified_request_failure(message)
+            {
+                errors.write_line(&explained);
+            } else {
+                if let Some(hint) = kiana_core::provider_diagnostic::hint(message) {
+                    errors.write_line(&hint);
+                }
+                errors.write_line(message);
             }
-            errors.write_line(message);
             1
         }
         _ => {
@@ -1801,17 +1832,21 @@ async fn rebind_session(
                 }
             })
         }
-        // Only plain-text users need progress on stderr. Keep both JSON
-        // formats and the final message on stdout byte-for-byte compatible.
-        PrintOutputMode::Text => {
+        // Plain-text and JSON-result print modes forward hook failure warnings to stderr.
+        PrintOutputMode::Text | PrintOutputMode::JsonResult => {
             let errors = errors.clone();
+            let forward_retry = matches!(mode, PrintOutputMode::Text);
+            let hook_gate = crate::print_hook_warnings::HookStderrGate::default();
+            let hook_gate = std::sync::Arc::new(hook_gate);
             Arc::new(move |event: &AgentSessionEvent| {
-                if let AgentSessionEvent::AutoRetryStart {
-                    attempt,
-                    delay_ms,
-                    error_message,
-                    ..
-                } = event
+                hook_gate.handle(event, &*errors);
+                if forward_retry
+                    && let AgentSessionEvent::AutoRetryStart {
+                        attempt,
+                        delay_ms,
+                        error_message,
+                        ..
+                    } = event
                 {
                     errors.write_line(&kiana_core::provider_diagnostic::retry(
                         error_message,
@@ -1821,7 +1856,6 @@ async fn rebind_session(
                 }
             })
         }
-        PrintOutputMode::JsonResult => return,
     };
     // TS 的 `session` 是共享变量：`bindExtensions` 期间扩展命令可能再次 rebind，
     // 因此订阅必须读取最新会话（而不是本次 rebind 开始时的那一个）。

@@ -66,6 +66,11 @@ impl AgentSession {
         self.core.add_permission_directories(paths);
     }
 
+    /// 显式允许当前会话的沙箱读取单个宿主路径（例如超大 stdin 的临时文件）。
+    pub fn add_sandbox_readable_path(&self, path: impl Into<PathBuf>) {
+        self.core.add_sandbox_readable_path(path);
+    }
+
     /// Settings and CLI sources retained from the active session configuration.
     pub fn workspace_directory_sources(&self) -> Vec<(ConfigLayerSource, PathBuf)> {
         let cwd = Path::new(&self.core.cwd);
@@ -274,7 +279,27 @@ impl AgentSession {
     pub fn session_permission_rules(&self) -> Vec<(u64, String)> {
         lock(&self.core.permissions)
             .as_ref()
-            .map(|engine| engine.session_rules())
+            .map(|engine| {
+                let domains: std::collections::BTreeMap<u64, String> = engine
+                    .session_network_domain_grants()
+                    .into_iter()
+                    .map(|(id, patterns, created_ms)| {
+                        (
+                            id,
+                            format!(
+                                "本会话允许网站 · {} · 范围: 本会话 · 时间: {}",
+                                patterns.join("、"),
+                                crate::agent_session::network_panel::format_time(created_ms)
+                            ),
+                        )
+                    })
+                    .collect();
+                engine
+                    .session_rules()
+                    .into_iter()
+                    .map(|(id, label)| (id, domains.get(&id).cloned().unwrap_or(label)))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -315,7 +340,7 @@ impl AgentSession {
         {
             return Err("请在空闲且受信的项目 Agent 中查找旧会话。".into());
         }
-        let memory = self.core.memory.clone().ok_or("请先启用项目记忆。")?;
+        let memory = self.core.active_memory().ok_or("请先启用项目记忆。")?;
         let destination = self.core.history_destination();
         let args = args.to_owned();
         tokio::task::spawn_blocking(move || memory.history_command(&destination, &args))
@@ -326,9 +351,9 @@ impl AgentSession {
     /// 当前会话的持久记忆管理入口，禁用记忆时也可查看已有数据。
     pub fn memory_admin(&self) -> crate::memory_admin::MemoryAdmin {
         crate::memory_admin::MemoryAdmin::for_session(
-            self.core.memory_resolution.clone(),
+            self.core.memory_resolution_now(),
             &self.core.cwd,
-            self.core.memory.as_ref().map(Arc::clone),
+            self.core.active_memory(),
         )
     }
 
@@ -353,7 +378,22 @@ impl AgentSession {
 
     /// 第 10 周：持久记忆是否启用。
     pub fn memory_enabled(&self) -> bool {
-        self.core.memory.is_some()
+        self.core.active_memory().is_some()
+    }
+
+    /// `/memory on` / `/memory off`：持久切换记忆开关并立即刷新工具与提示。
+    pub fn set_memory_enabled(&self, enabled: bool) -> Result<String, String> {
+        self.core.set_memory_enabled(enabled)
+    }
+
+    /// `/memory undo`：撤销本会话最近一次保存并刷新快照。
+    pub fn undo_last_memory(&self) -> Result<String, String> {
+        self.core.undo_last_memory()
+    }
+
+    /// 最近召回用到的记忆名称。
+    pub fn memory_recent_used(&self) -> Vec<String> {
+        self.core.recent_memory_names()
     }
 
     /// 从磁盘刷新记忆快照，快照变化时更新 system prompt 并返回 `true`。
@@ -364,8 +404,7 @@ impl AgentSession {
     /// 当前 load-time 记忆索引（诊断/测试；不含 topic 正文）。
     pub fn memory_prompt_index(&self) -> Option<String> {
         self.core
-            .memory
-            .as_ref()
+            .active_memory()
             .and_then(|memory| memory.system_prompt_index())
     }
 
@@ -395,7 +434,7 @@ impl AgentSession {
 
     /// 会话启动时解析的记忆设置，禁用记忆时也可读取。
     pub fn memory_resolution(&self) -> MemoryResolution {
-        self.core.memory_resolution.clone()
+        self.core.memory_resolution_now()
     }
 
     /// Prepare an optional local preview for the active project prompt.
@@ -425,18 +464,17 @@ impl AgentSession {
 
     /// Abandon preview without sending or editing memory.
     pub fn discard_memory_preview(&self) {
-        if let Some(memory) = &self.core.memory {
+        if let Some(memory) = self.core.active_memory() {
             memory.discard_preview();
         }
     }
 
-    fn preview_memory(&self) -> Result<&SessionMemory, String> {
+    fn preview_memory(&self) -> Result<std::sync::Arc<SessionMemory>, String> {
         if !self.is_idle() || self.on_pm_home() || !self.settings_manager().is_project_trusted() {
             return Err("记忆预览只用于受信项目中空闲的对话。".into());
         }
         self.core
-            .memory
-            .as_deref()
+            .active_memory()
             .ok_or_else(|| "此会话未启用记忆。".into())
     }
 
