@@ -158,8 +158,26 @@ impl Desk {
         devices: &[Device],
     ) -> Result<Value, u16> {
         let sender = self.gate.lock().await;
-        let (state, jobs) = if let Some(cmd) = request {
-            if sender.is_none() {
+        let (state, jobs) = if let Some(mut cmd) = request {
+            if let core::Action::Review {
+                actor,
+                actor_kind,
+                actor_device,
+                ..
+            } = &mut cmd.action
+            {
+                *actor = Some(self.user.account_id.clone());
+                *actor_kind = Some("device".into());
+                *actor_device = Some(self.user.device_id.clone());
+            }
+            let review_accept = matches!(
+                &cmd.action,
+                core::Action::Review {
+                    decision: core::ReviewDecision::Accept,
+                    ..
+                }
+            );
+            if sender.is_none() && !review_accept {
                 return Err(503);
             }
             if let core::Action::Decide { task_id, .. } = &cmd.action {

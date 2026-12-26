@@ -371,6 +371,9 @@ fn apply_follow_up(
             state.version = state.version.max(origin::VERSION);
             Ok(FollowUp::Running)
         }
+        State::AcceptedManual | State::Reworked => {
+            Err("已人工验收或退回返工的工单不能在这里追加要求。".into())
+        }
         State::Accepted | State::NeedsReview | State::Failed => {
             let now = timestamp();
             {

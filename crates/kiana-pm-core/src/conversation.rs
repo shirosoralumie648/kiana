@@ -195,34 +195,17 @@ impl Desk {
                 network,
                 confirmed,
             } => {
-                if !confirmed
-                    || !super::store::valid_id(&task_id)
-                    || !valid_alias(&project)
-                    || network && access != Access::Execute
-                {
-                    return Err(Error::Invalid);
-                }
-                let draft = Draft {
-                    project: Some(project),
-                    device: None,
+                self.redispatch(
+                    &request.id,
+                    &task_id,
+                    objective,
+                    project,
                     acceptance_criteria,
                     access,
                     network,
-                    timeout_seconds: 3600,
-                };
-                let id = format!("pm-{}-0", request.id);
-                let mut ticket = self.new_ticket(&id, &objective, &draft, now)?;
-                let needs_criteria = ticket.attention.as_deref() == Some("needs_criteria");
-                if !needs_criteria {
-                    ticket.attention = Some("choose_device".into());
-                }
-                let notice = if needs_criteria {
-                    planner::explain("needs_criteria")
-                } else {
-                    "已建立新的工单，核对要求并选择设备后再派工。"
-                };
-                self.tickets.push(ticket);
-                self.record(now, "pm", notice.into(), Some(&id));
+                    confirmed,
+                    now,
+                )?;
             }
             Action::Choose {
                 task_id,
@@ -256,18 +239,32 @@ impl Desk {
             } => {
                 out.push(self.decide(&task_id, &request_id, decision, reason, confirmed, now)?);
             }
+            Action::Review {
+                task_id,
+                decision,
+                reason,
+                confirmed,
+                actor,
+                actor_kind,
+                actor_device,
+            } => {
+                out.extend(self.review(
+                    &request.id,
+                    &task_id,
+                    decision,
+                    reason,
+                    confirmed,
+                    actor,
+                    actor_kind,
+                    actor_device,
+                    devices,
+                    now,
+                )?);
+            }
             Action::Cancel { task_id } => {
                 out.extend(self.cancel_ticket(&task_id, now)?);
             }
-            Action::Model { model } => {
-                if model
-                    .as_deref()
-                    .is_some_and(|m| !text_ok(m, 128) || m.chars().any(char::is_whitespace))
-                {
-                    return Err(Error::Invalid);
-                }
-                self.preferences.model = model;
-            }
+            Action::Model { model } => self.set_model(model)?,
             Action::Preferences { project } => {
                 if project.as_deref().is_some_and(|name| !valid_alias(name)) {
                     return Err(Error::Invalid);
@@ -276,6 +273,61 @@ impl Desk {
             }
         }
         Ok(out)
+    }
+
+    fn set_model(&mut self, model: Option<String>) -> Result<(), Error> {
+        if model
+            .as_deref()
+            .is_some_and(|m| !text_ok(m, 128) || m.chars().any(char::is_whitespace))
+        {
+            return Err(Error::Invalid);
+        }
+        self.preferences.model = model;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn redispatch(
+        &mut self,
+        request_id: &str,
+        task_id: &str,
+        objective: String,
+        project: String,
+        acceptance_criteria: Vec<String>,
+        access: Access,
+        network: bool,
+        confirmed: bool,
+        now: u64,
+    ) -> Result<(), Error> {
+        if !confirmed
+            || !super::store::valid_id(task_id)
+            || !valid_alias(&project)
+            || network && access != Access::Execute
+        {
+            return Err(Error::Invalid);
+        }
+        let draft = Draft {
+            project: Some(project),
+            device: None,
+            acceptance_criteria,
+            access,
+            network,
+            timeout_seconds: 3600,
+        };
+        let id = format!("pm-{request_id}-0");
+        let mut ticket = self.new_ticket(&id, &objective, &draft, now)?;
+        let needs_criteria = ticket.attention.as_deref() == Some("needs_criteria");
+        if !needs_criteria {
+            ticket.attention = Some("choose_device".into());
+        }
+        let notice = if needs_criteria {
+            planner::explain("needs_criteria")
+        } else {
+            "已建立新的工单，核对要求并选择设备后再派工。"
+        };
+        self.tickets.push(ticket);
+        self.record(now, "pm", notice.into(), Some(&id));
+        Ok(())
     }
 
     fn cancel_ticket(&mut self, task_id: &str, now: u64) -> Result<Vec<Outbound>, Error> {
@@ -467,6 +519,8 @@ impl Desk {
             reason: None,
             cancellation_requested_at: None,
             late_result: None,
+            manual_review: None,
+            rework_of: None,
             answered: Vec::new(),
         })
     }

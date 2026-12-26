@@ -432,7 +432,7 @@ impl Account {
         json(json!({"revision":desk.revision,"payload":desk.planning_request(&command,&devices)}))
     }
     pub(super) async fn pm_request(&self, mut req: Request, account: &str) -> Api {
-        let (request, proposal, expected_revision) = if req.method() == Method::Post {
+        let (mut request, proposal, expected_revision) = if req.method() == Method::Post {
             let s: Submission = serde_json::from_str(&req.text().await?)?;
             (Some(s.action), s.proposal, s.expected_revision)
         } else {
@@ -459,6 +459,34 @@ impl Account {
         } else {
             None
         };
+        let actor_device = req.headers().get("X-Kiana-Device")?;
+        let mut review_redispatch = None;
+        if let Some(command) = &mut request {
+            let request_id = command.id.clone();
+            if let core::Action::Review {
+                task_id,
+                decision,
+                actor,
+                actor_kind,
+                actor_device: target,
+                ..
+            } = &mut command.action
+            {
+                *actor = Some(account.to_owned());
+                *actor_kind = Some(
+                    if actor_device.is_some() {
+                        "device"
+                    } else {
+                        "browser"
+                    }
+                    .to_owned(),
+                );
+                *target = actor_device.clone();
+                if *decision == core::ReviewDecision::Rework {
+                    review_redispatch = Some((task_id.clone(), format!("pm-{request_id}-0")));
+                }
+            }
+        }
         let redispatch = if let Some(command) = &request
             && let core::Action::Redispatch { task_id, .. } = &command.action
         {
@@ -500,7 +528,6 @@ impl Account {
                 }
             }
         }
-        let actor_device = req.headers().get("X-Kiana-Device")?;
         let applied = if let Some(cmd) = request {
             core::apply_advised(self, &devices, cmd, now(), proposal).await
         } else {
@@ -535,6 +562,9 @@ impl Account {
                 .await;
         }
         if let Some((parent, child)) = redispatch {
+            self.link_redispatch(&parent, &child).await?;
+        }
+        if let Some((parent, child)) = review_redispatch {
             self.link_redispatch(&parent, &child).await?;
         }
         if let Some(operation) = planned_operation {

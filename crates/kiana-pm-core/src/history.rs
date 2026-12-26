@@ -178,6 +178,7 @@ impl super::Desk {
                 }
                 let passed = match (ticket.state, receipt["checks"].as_str()) {
                     (super::State::Accepted, Some("passed")) => true,
+                    (super::State::AcceptedManual, _) => true,
                     (super::State::NeedsReview | super::State::Failed, Some("failed")) => false,
                     _ => return None,
                 };

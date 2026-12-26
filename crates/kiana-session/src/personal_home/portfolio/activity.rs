@@ -64,7 +64,10 @@ struct Report {
 }
 
 fn reportable(state: State) -> bool {
-    matches!(state, State::Accepted | State::NeedsReview | State::Failed)
+    matches!(
+        state,
+        State::Accepted | State::AcceptedManual | State::NeedsReview | State::Failed
+    )
 }
 
 pub(super) fn valid(state: &Portfolio) -> bool {
@@ -135,6 +138,8 @@ pub(crate) fn acknowledge(root: &Path, id: &str, status: &str) -> Result<()> {
             .and_then(|a| {
                 a.reports.iter_mut().find(|r| match r.state {
                     State::Accepted => status == "accepted",
+                    State::AcceptedManual => status == "accepted_manual",
+                    State::Reworked => status == "reworked",
                     State::NeedsReview => status == "needs_review",
                     State::Failed => status == "failed",
                     _ => false,
@@ -164,6 +169,8 @@ impl Ticket {
             State::NeedsReview => "待核对，尚未确认验收",
             State::Failed => "派工失败，未交付",
             State::Accepted => "该次版本已通过验收",
+            State::AcceptedManual => "该次版本已人工验收通过",
+            State::Reworked => "已退回返工，未交付",
             State::Cancelled => "已取消，未交付",
         };
         let reason = receipt

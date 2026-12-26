@@ -95,7 +95,7 @@ function retain(next){
   document.dispatchEvent(new CustomEvent("console-approvals",{detail:next}));
   $('#access').hidden=true;
   $('#pm-setup').hidden=next.devices.some(d=>d.online && d.ceiling.projects.length)
-    || next.tickets.some(t=>t.state==='accepted');
+    || next.tickets.some(t=>t.state==='accepted'||t.state==='accepted_manual');
   $('#pm-setup a').textContent=pmText('配置第一台执行设备','Set up your first executor');
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=false;
   connection(pmText("已同步","Connected"),true);

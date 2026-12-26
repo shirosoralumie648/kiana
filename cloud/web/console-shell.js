@@ -198,7 +198,7 @@ if (page && main) {
       const desk = await request('/api/pm');
       if (token !== generation) return;
       count = approvalCount(desk);
-      finishedSetup = !!desk.tickets?.some(row => row.state === 'accepted');
+      finishedSetup = !!desk.tickets?.some(row => ['accepted','accepted_manual'].includes(row.state));
       if (setupAdvice && finishedSetup) setupAdvice.hidden = true;
       updateCounter();
     } catch (error) {

@@ -14,6 +14,7 @@ mod criteria;
 mod delivery;
 mod history;
 pub mod reasons;
+mod review;
 mod routing;
 mod store;
 
@@ -42,7 +43,9 @@ pub enum State {
     Queued,
     Running,
     Accepted,
+    AcceptedManual,
     NeedsReview,
+    Reworked,
     Cancelled,
     Failed,
 }
@@ -168,6 +171,21 @@ pub enum Action {
         #[serde(default)]
         confirmed: bool,
     },
+    /// Human acceptance of a ticket that the executor left for review.
+    Review {
+        task_id: String,
+        decision: ReviewDecision,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        confirmed: bool,
+        #[serde(default)]
+        actor: Option<String>,
+        #[serde(default)]
+        actor_kind: Option<String>,
+        #[serde(default)]
+        actor_device: Option<String>,
+    },
     Cancel {
         task_id: String,
     },
@@ -231,8 +249,39 @@ pub struct Ticket {
     /// only and must never change the cancelled ticket into an active outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_result: Option<LateResult>,
+    /// Human acceptance or return decision for a ticket left for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_review: Option<ManualReview>,
+    /// Set on a rework ticket created by a human return; points at the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     answered: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Accept,
+    Rework,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManualReview {
+    pub decision: ReviewDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub actor: String,
+    pub actor_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_device: Option<String>,
+    pub at: u64,
+    pub executor_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

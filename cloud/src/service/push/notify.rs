@@ -44,7 +44,7 @@ fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
             continue;
         }
         match task.state {
-            State::Accepted => found.push(Signal {
+            State::Accepted | State::AcceptedManual => found.push(Signal {
                 kind: "accepted",
                 ticket_id: task.task_id.clone(),
                 request_id: None,
@@ -127,7 +127,7 @@ fn hint(before: &Desk, after: &Desk) -> Option<String> {
                 .is_none_or(|past| past.state != ticket.state || past.approvals != ticket.approvals)
                 && (matches!(
                     ticket.state,
-                    State::Accepted | State::NeedsReview | State::Failed
+                    State::Accepted | State::AcceptedManual | State::NeedsReview | State::Failed
                 ) || !ticket.approvals.is_empty())
         })
         .map(|ticket| ticket.task_id.clone())

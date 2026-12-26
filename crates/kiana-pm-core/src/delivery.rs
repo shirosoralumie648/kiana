@@ -196,6 +196,11 @@ impl Ticket {
         if let Some(code) = reason_code {
             receipt["reasonCode"] = json!(code);
         }
+        if let Some(rows) = r["checkResults"].as_array() {
+            if let Some(clean) = clean_check_results(rows, self.acceptance_criteria.len()) {
+                receipt["checkResults"] = json!(clean);
+            }
+        }
         self.receipt = Some(receipt);
         self.state = State::after_run(verified, false, false);
         self.attention = (!verified).then(|| "needs_review".into());
@@ -374,4 +379,37 @@ impl Desk {
         }
         (changed, out)
     }
+}
+
+fn clean_check_results(rows: &[Value], expected: usize) -> Option<Vec<Value>> {
+    if rows.len() != expected {
+        return None;
+    }
+    let clean: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let family = row["family"].as_str().filter(|family| {
+                matches!(
+                    *family,
+                    "file_exists"
+                        | "file_non_empty"
+                        | "file_json_valid"
+                        | "file_json_exact"
+                        | "file_csv_columns"
+                        | "file_written"
+                        | "tests_passed"
+                        | "run_answered"
+                        | "undecidable"
+                )
+            });
+            let status = row["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "passed" | "failed" | "unverified"));
+            json!({"family": family, "status": status})
+        })
+        .collect();
+    clean
+        .iter()
+        .all(|row| row["family"].is_string() && row["status"].is_string())
+        .then_some(clean)
 }

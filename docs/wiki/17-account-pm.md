@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | 账号管家、执行者、设备选择、回执和通知 |
 | 负责维护者 | PM 核心、账号服务、宿主和终端维护者 |
-| 最后核对 | 2026-12-26 |
+| 最后核对 | 2026-12-27 |
 | 权威性 | 协议以 Rust 类型和端到端测试为准，页面描述当前实现 |
 
 [从双机示例开始](user/account-pm.md) · [设计选择](decisions/ADR-020-ACCOUNT-PM.md) · [本机工作台](15-personal-pm-and-work-architecture.md)
@@ -42,6 +42,14 @@ flowchart TD
 4. [存储接口](../../crates/kiana-pm-core/src/store.rs)以单个版本写入对话、偏好和工单。云端由 [Account 对象](../../cloud/src/service/relay/pm.rs)串行处理，自托管由[本机宿主](../../crates/kiana-server/src/personal_pm/mod.rs)和[独占文件锁](../../crates/kiana-session/src/personal_home/account.rs)保证单写者。最近 128 个请求编号用于去重。跨进程断线后先读工单，避免使用新编号重复提交。
 5. [中继](../../cloud/src/route.rs)将 `taskId`、发起者、接收者和有效期绑定。设备通过 [Work 消息](../../crates/kiana-protocol/src/mesh_sync/relay/work.rs)回报项目工单号及审批。每个审批决定绑定到请求号。允许操作需要二次确认，过期或已经处理的决定失效。
 6. [执行者](../../crates/kiana-coding-agent/src/executor/tickets.rs)以项目为单位核对目录、信任和额度。只有当项目实际验收通过且回执有效时，管家才记录 `accepted`。检查无法判定时为 `needs_review`。连接层的成功和模型的总结都不足以通过验收。
+
+## 人工验收与返工
+
+- `needs_review` 工单可由用户人工处理：`Action::Review` 带 `decision`（`accept` 或 `rework`）、可选的返工要求 `reason` 和确认标记 `confirmed`。云端由[账号对象](../../cloud/src/service/relay/pm.rs)从已认证账号和请求头 `X-Kiana-Device` 记录操作人、来源（`device`/`browser`）和设备；自托管记录服务器设备。决定和人工验收记录写入工单并追加到[时间线](../../cloud/src/service/relay/pm_history/timeline.rs)的 `manual_review` 事件。
+- 人工通过进入 `accepted_manual`（已验收（人工）），与自动通过的 `accepted` 区分；保留原回执和原因类别供审计。执行设备离线或已撤销时仍可人工通过，`manualReview.executorChecked` 为 `false`，并注明“执行结果未在设备上复查”。
+- 人工退回把原单标为 `reworked`，原单的目标、验收条件、回执和记录不改写；[人工验收状态机](../../crates/kiana-pm-core/src/review.rs)生成子单 `pm-{请求编号}-0`，通过 `reworkOf` 关联原单，派回原设备（原设备未知时回到设备选择），并把原单回执和用户这句话按 [Work 返工交接](user/work-rework-handoff.md)的 `rework-handoff` 格式附在子单目标后。
+- 同一工单并发验收由账本单写者和 `needs_review` 且尚未人工处理的检查串行判定：先到的生效，后到的返回冲突，云端映射为 HTTP 409 `pm_state_changed`，网页和终端提示“该工单已处理或状态已变化”。网页提交同时带 `X-Kiana-Pm-Revision`，版本落后同样返回 409。
+- 已知限制：`kiana-pm-core` 不依赖会话层的秘密脱敏，交接和回执内容只去控制字符并按预算截断，不保证剔除用户写进目标或回执里的敏感文本；执行设备离线或撤销时退回生成的子单可能直接进入派工失败（`dispatch_unavailable`）。
 
 ## 进度、失效与隐私
 

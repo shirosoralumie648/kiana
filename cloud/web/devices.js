@@ -12,7 +12,8 @@ let detailVersion = 0;
 
 const labels = {
   revoked:'已撤销', expired:'已过期', active:'已登记',
-  running:'执行中', queued:'排队中', accepted:'已验收', failed:'失败',
+  running:'执行中', queued:'排队中', accepted:'已验收', accepted_manual:'已验收（人工）',
+  reworked:'已退回返工', failed:'失败',
   needs_review:'待确认', cancelled:'已取消'
 };
 
