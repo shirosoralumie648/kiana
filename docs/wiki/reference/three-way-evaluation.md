@@ -1374,6 +1374,12 @@ kiana pass_at_1 = 0.0
 - 题目断网（Harbor 的 `network_mode != public`）时，Harbor 调用 `set_web_tools_disabled(True, ...)`，适配器记录该策略并写入 metadata；联网工具已被排除。
 - 带服务器时，metadata、`diagnostics.json`、`session.json` 步骤记录与 `harbor_receipts.py` 回执记录 `mcp_exposure`、`mcp_server_count`、`mcp_tool_count`、`mcp_only_tools`、`mcp_servers`（每个服务器的状态、工具名与模型可见名）和 `web_tools_disabled_by_policy`；预检失败时另有 `mcp_error`。`run_differential_harbor.py` 的 manifest 记录 `mcp_exposure`、`mcp_only_tools` 与每道题的 `task_mcp_servers`。默认暴露方式（#432）的对照另行安排。
 
+## 15. Harbor 轨迹格式改为 ATIF（#485）
+
+（#485，最后核对 2026-12-27）
+
+`evals/adapters/harbor/kiana_agent.py` 现在把 `agent/trajectory.json` 写成 Harbor ATIF（`ATIF-v1.8`）并用 Harbor 的 `Trajectory` 模型校验，`capabilities.atif=True`；旧自家格式改名保留为 `agent/kiana-trajectory.json`。转换、压缩/多步/Work 子轨迹/坏尾行的具体规则和补转脚本 `evals/tools/convert_trajectory.py` 的用法见[验证页的 Harbor 轨迹格式一节](../12-validation.md#harbor-轨迹格式atif-485)。
+
 ---
 
 本页只描述已核实的证据现状与不可比边界，所有状态与链接均通过仓库 Wiki 检查。

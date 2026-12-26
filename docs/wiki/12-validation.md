@@ -481,6 +481,20 @@ python3 -B evals/tools/wiretap_proxy.py serve \
 - **成绩分档**：`eval_tier` 写入适配器 metadata/diagnostics、runner 的 manifest/trial_plan/attempts/receipt，以及 [`triage_engine.py`](../../evals/tools/triage_engine.py) 的 `TrialOutcome`。`build_triage` 按 `eval_tier` 分组，`render_markdown` 每个档单独输出一张 Agent Head-to-Head 表和分节；`short` 与 `task` 的成绩不放在同一张表里比较。
 - **已知问题影响**：长任务报告需要注明是否受 #426（循环保护误停被记成成功，`task` 档已改为只提醒，`short` 档仍可能受影响，终止原因按真实 raw 信号区分）、#399（长命令到时间被杀）、#433（上下文快满时发无效请求）影响。
 
+### Harbor 轨迹格式（ATIF， #485）
+
+（#485，最后核对 2026-12-27）
+
+适配器写出的 `agent/trajectory.json` 是 Harbor 通用 ATIF 格式（`schema_version: "ATIF-v1.8"`），`KianaAgent.capabilities.atif = True`；原来的自家 `trajectory.json` 原样改名成 `agent/kiana-trajectory.json`，旧格式字段和读取脚本不用变。转换逻辑在 [`evals/adapters/harbor/kiana_atif.py`](../../evals/adapters/harbor/kiana_atif.py)，适配器在每步结束后调用它，用 Harbor 的 `harbor.models.trajectories.Trajectory.model_validate` 校验通过后再写盘；没有安装 Harbor 的环境退回内置的同规则严格校验。Harbor 的 `harbor.utils.trajectory_utils.load_model_usage_from_trajectory` 能直接读出 token 和花费。
+
+- **步骤**：用户消息、助手消息、压缩摘要各成一步，`step_id` 从 1 连续；工具调用放在助手 step 的 `tool_calls`，结果放在同一步 `observation.results`（`source_call_id` 对应 `tool_call_id`），孤立工具结果单独成一步并带 `extra.kiana_orphan_tool_result`。
+- **压缩**：持久化会话里的 `compaction` 条目或 CLI 的 `compaction_end` 转成 `source="system"` step，`message` 是摘要，`extra.context_management` 标 `{"type": "compaction", "boundary": "replace"}`；从 `firstKeptEntryId`（以及 `details.keptUserEntryIds`）起的已保留步骤标 `is_copied_context=True`，压缩前步骤不丢。找不到 `firstKeptEntryId` 对应步骤时在 `extra.kiana.compactions` 里标 `copied_context_resolved=false` 和原因。
+- **多步题**：续会话的多次运行合并成同一条轨迹，每次运行的起点步骤带 `extra.kiana_run_start=true`、`kiana_run_index`、`kiana_run_jsonl`、`kiana_resumed`；根 `extra.kiana.runs` 记录每步的 `start_step_id` 和是否续会话。
+- **Work 执行者**：每个子会话写成 `agent/subagents/<session_id>.trajectory.json`，同时嵌入根轨迹的 `subagent_trajectories`（带唯一 `trajectory_id`）。管家派工 step 的 `observation.results[].subagent_trajectory_ref` 指向子轨迹的相对路径，子轨迹的 `extra.kiana_parent` 指回父 `session_id`/`trajectory_id`/`trajectory_path`/`step_id`/`tool_call_id`，`extra.kiana_work` 记录 `workId`、`runId`、`sessionFile` 等派工信息。适配器把子轨迹一并上传到容器 `agent/subagents/`，Harbor 下载日志时一起带回。
+- **用量与坏尾行**：根 `final_metrics` 优先取 `diagnostics.json`（与 `diagnostics.json` 的 token 和花费一致），没有 diagnostics 时从步内 usage 推导并在 `extra.kiana.diagnostics` 标注 `provided=false` 或 `metrics_source="default_zero"`；子轨迹用量汇总放在 `final_metrics.extra.kiana_subagent_totals`。JSONL 最后一行截断或损坏时跳过坏行，前面的步骤照常导出，并在 `extra.incomplete=true`、`extra.bad_json_lines` 和 `notes` 里标出不完整。
+- **补转已有结果**：`python3 -B evals/tools/convert_trajectory.py --session logs/agent/kiana.jsonl --diagnostics logs/agent/diagnostics.json --output logs/agent/trajectory.json` 可转换单次 CLI JSONL；给 `--session-state logs/agent/session.json` 时按步骤找各次运行和宿主目录里的 `sessions/`、`continuity/` 子会话，自动发现同目录的 `diagnostics.json`，并写出根轨迹与 `subagents/*.trajectory.json`。没有 diagnostics 时用量从会话推导，缺省为 0 并标注。
+- **查看器**：Harbor 查看器 `/api/jobs/{job}/trials/{trial}/trajectory` 直接读 `<trial>/agent/trajectory.json`，输出字段（`steps`、`step_id`、`timestamp`、`source`、`message`、`tool_calls`、`observation.results`、`final_metrics.total_cost_usd`）保持兼容。假模型验收测试见 [`evals/tools/test_kiana_atif.py`](../../evals/tools/test_kiana_atif.py)。
+
 ## 按改动选择验证层
 
 | 改动类型 | 至少核对 |

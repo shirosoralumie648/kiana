@@ -1,14 +1,16 @@
 """Harbor custom agent adapter for Kiana Native (Phase 1 upgraded).
 
 Runs the real Kiana release binary inside the task container with explicit budget,
-loop-guard, and optional wiretap tagging. Preserves raw JSONL trajectory, rich
-per-tool/error diagnostics, token/cache breakdown, and allows Harbor's official
+loop-guard, and optional wiretap tagging. Writes Harbor ATIF ``trajectory.json`` (validated with Harbor's own model),
+preserves the legacy raw JSONL trajectory as ``kiana-trajectory.json``, keeps rich
+per-tool/error diagnostics and token/cache breakdown, and allows Harbor's official
 verifier to evaluate the workspace even when Kiana exits via budget/turn/loop cap.
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -30,6 +32,16 @@ from harbor.models.agent.context import AgentContext, ModelUsage
 from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.task.config import TaskOS
 from harbor.models.trial.paths import EnvironmentPaths
+
+try:
+    from . import kiana_atif
+except ImportError:
+    _atif_path = Path(__file__).with_name("kiana_atif.py")
+    _atif_spec = importlib.util.spec_from_file_location("kiana_atif", _atif_path)
+    if _atif_spec is None or _atif_spec.loader is None:
+        raise
+    kiana_atif = importlib.util.module_from_spec(_atif_spec)
+    _atif_spec.loader.exec_module(kiana_atif)
 
 REMOTE_BINARY = "/opt/kiana/kiana"
 DEFAULT_MODEL = "workbuddy/deepseek-v4.1-flash"
@@ -219,6 +231,7 @@ class KianaAgent(BaseAgent):
         resume=True,
         mcp_servers=True,
         mcp_http_headers=True,
+        atif=True,
     )
     MODEL_CONNECTION = ModelConnectionSpec(
         supported_api_formats=[
@@ -265,6 +278,8 @@ class KianaAgent(BaseAgent):
         self._current_jsonl_path: Path | None = None
         self._current_stderr_path: Path | None = None
         self._current_resume = False
+        self._current_session_entries_path: Path | None = None
+        self._current_subagent_paths: list[Path] = []
         self._session_id: str | None = None
         self._session_dir: str | None = None
         self._session_steps: list[dict[str, Any]] = []
@@ -1236,6 +1251,9 @@ class KianaAgent(BaseAgent):
                 await environment.download_file(str(remote), str(local))
             except Exception:
                 pass
+        await self._collect_session_files(
+            environment, session_dir, container_kiana_home, session_id
+        )
 
         metadata = {
             "kiana_version": self.version(),
@@ -1270,10 +1288,10 @@ class KianaAgent(BaseAgent):
             resume=resume,
         )
         self._write_session_state()
+        # 每步都上传当前诊断/轨迹/会话状态；resume 时容器里还留着上一步的同名文件，
+        # 先覆盖掉，避免 Harbor 随后下载整个 agent 目录时用旧文件覆盖。
+        await self._upload_session_artifacts(environment, container_agent_dir)
         if resume:
-            # resume 时容器里还留着上一步的同名诊断文件；先上传当前步的，
-            # 避免 Harbor 随后下载整个 agent 目录时用旧文件覆盖。
-            await self._upload_session_artifacts(environment, container_agent_dir)
             self._validate_resumed_session(jsonl_path, stderr_path, session_id)
 
         # Critical Phase 1 fix: WP13 returns exit_code=1 when Kiana stops due to
@@ -1359,17 +1377,107 @@ class KianaAgent(BaseAgent):
                     f"expected {session_id!r}"
                 )
 
+    async def _collect_session_files(
+        self,
+        environment: BaseEnvironment,
+        session_dir: str,
+        container_kiana_home: Any,
+        session_id: str,
+    ) -> None:
+        """把容器里的持久化主会话和 Work/子代理会话 JSONL 拉回 host 供 ATIF 转换。"""
+        self._current_session_entries_path = None
+        self._current_subagent_paths = []
+        session_root = str(session_dir).rstrip("/")
+        continuity_root = str(container_kiana_home / "continuity").rstrip("/")
+        command = (
+            f"find {shlex.quote(session_root)} {shlex.quote(continuity_root)} "
+            "-type f -name '*.jsonl' -print 2>/dev/null"
+        )
+        try:
+            listed = await environment.exec(command, timeout_sec=60)
+        except Exception:
+            return
+        downloaded: list[Path] = []
+        seen: set[str] = set()
+        for raw in (listed.stdout or "").splitlines():
+            remote = raw.strip()
+            if not remote or remote in seen or not remote.endswith(".jsonl"):
+                continue
+            seen.add(remote)
+            if remote.startswith(session_root + "/"):
+                relative = remote[len(session_root) + 1 :]
+                local = self.logs_dir / "sessions" / relative
+            elif remote.startswith(continuity_root + "/"):
+                relative = remote[len(continuity_root) + 1 :]
+                local = self.logs_dir / "continuity" / relative
+            else:
+                local = self.logs_dir / "sessions" / Path(remote).name
+            try:
+                local.parent.mkdir(parents=True, exist_ok=True)
+                await environment.download_file(remote, str(local))
+            except Exception:
+                continue
+            if local.is_file():
+                downloaded.append(local)
+        main_path, subagent_paths = self._classify_session_files(downloaded, session_id)
+        self._current_session_entries_path = main_path
+        self._current_subagent_paths = subagent_paths
+
+    @staticmethod
+    def _classify_session_files(
+        paths: list[Path], session_id: str | None
+    ) -> tuple[Path | None, list[Path]]:
+        main_path: Path | None = None
+        subagents: list[Path] = []
+        for path in paths:
+            if not kiana_atif.has_persisted_entries(path):
+                continue
+            header = kiana_atif.read_session_header(path)
+            link = kiana_atif._read_subagent_link(path)
+            header_id = header.get("id") or header.get("session_id")
+            parent_id = (
+                header.get("parentSession")
+                or header.get("parent_session")
+                or link.get("parentSessionId")
+            )
+            if parent_id and session_id and str(parent_id) == str(session_id):
+                subagents.append(path)
+            elif header_id and session_id and str(header_id) == str(session_id):
+                if main_path is None:
+                    main_path = path
+        return main_path, subagents
+
+    def _local_session_inputs(self) -> tuple[Path | None, list[Path]]:
+        if self._current_session_entries_path is not None or self._current_subagent_paths:
+            return self._current_session_entries_path, list(self._current_subagent_paths)
+        candidates: list[Path] = []
+        for root in (self.logs_dir / "sessions", self.logs_dir / "continuity"):
+            if root.is_dir():
+                candidates.extend(sorted(root.rglob("*.jsonl")))
+        return self._classify_session_files(candidates, self._session_id)
+
     async def _upload_session_artifacts(
         self, environment: BaseEnvironment, container_agent_dir: Any
     ) -> None:
-        for name in ("diagnostics.json", "trajectory.json", "session.json"):
+        names = (
+            "diagnostics.json",
+            "trajectory.json",
+            "kiana-trajectory.json",
+            "session.json",
+        )
+        uploads: list[tuple[Path, Any]] = []
+        for name in names:
             local = self.logs_dir / name
-            if not local.is_file():
-                continue
+            if local.is_file():
+                uploads.append((local, container_agent_dir / name))
+        subagents_dir = self.logs_dir / "subagents"
+        if subagents_dir.is_dir():
+            for local in sorted(subagents_dir.rglob("*.json")):
+                relative = local.relative_to(self.logs_dir)
+                uploads.append((local, container_agent_dir / relative))
+        for local, remote in uploads:
             try:
-                await environment.upload_file(
-                    str(local), str(container_agent_dir / name)
-                )
+                await environment.upload_file(str(local), str(remote))
             except Exception:
                 pass
 
@@ -1597,6 +1705,7 @@ class KianaAgent(BaseAgent):
             "cache_read_tokens": cache_tokens,
             "cache_write_tokens": cache_write_tokens,
             "output_tokens": output_tokens,
+            "cost_usd": round(cost, 12),
             "cache_hit_ratio": (cache_tokens / total_in) if total_in > 0 else None,
             "last_result_event": last_result_event,
         }
@@ -1605,21 +1714,103 @@ class KianaAgent(BaseAgent):
             **{k: v for k, v in diag.items() if k != "last_result_event"},
         }
 
+        diagnostics_payload = {**metadata, **diag}
         (self.logs_dir / "diagnostics.json").write_text(
-            json.dumps({**metadata, **diag}, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(diagnostics_payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        trajectory = {
+        legacy_trajectory = {
             "agent": "kiana",
             "model": model,
             "metadata": context.metadata,
             "messages": messages,
         }
-        (self.logs_dir / "trajectory.json").write_text(
-            json.dumps(trajectory, indent=2, ensure_ascii=False),
+        (self.logs_dir / "kiana-trajectory.json").write_text(
+            json.dumps(legacy_trajectory, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+        self._write_atif_trajectory(
+            jsonl_path=jsonl_path,
+            model=model,
+            diagnostics_payload=diagnostics_payload,
+            current_usage={
+                "prompt_tokens": input_tokens + cache_tokens + cache_write_tokens,
+                "completion_tokens": output_tokens,
+                "cached_tokens": cache_tokens,
+                "cost_usd": round(cost, 12),
+            },
+        )
         return diag
+
+    def _write_atif_trajectory(
+        self,
+        *,
+        jsonl_path: Path,
+        model: str,
+        diagnostics_payload: dict[str, Any],
+        current_usage: dict[str, Any],
+    ) -> None:
+        run_paths: list[Path] = []
+        run_metadata: list[dict[str, Any]] = []
+        seen: set[Path] = set()
+        for record in self._session_steps:
+            name = record.get("jsonl")
+            if not isinstance(name, str) or not name:
+                continue
+            path = self.logs_dir / name
+            if not path.is_file() or path.resolve() in seen:
+                continue
+            seen.add(path.resolve())
+            run_paths.append(path)
+            run_metadata.append(
+                {
+                    "run_index": int(record.get("step") or len(run_paths)),
+                    "jsonl": name,
+                    "resume": bool(record.get("resume")),
+                }
+            )
+        if jsonl_path.is_file() and jsonl_path.resolve() not in seen:
+            run_paths.append(jsonl_path)
+            run_metadata.append(
+                {
+                    "run_index": int(self._step_index or (len(run_paths) + 1)),
+                    "jsonl": jsonl_path.name,
+                    "resume": bool(self._current_resume),
+                }
+            )
+        totals = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "cost_usd": 0.0,
+        }
+        for record in self._session_steps:
+            usage = record.get("usage") or {}
+            totals["prompt_tokens"] += int(usage.get("n_input_tokens") or 0)
+            totals["completion_tokens"] += int(usage.get("n_output_tokens") or 0)
+            totals["cached_tokens"] += int(usage.get("n_cache_tokens") or 0)
+            totals["cost_usd"] += float(usage.get("cost_usd") or 0.0)
+        totals["prompt_tokens"] += int(current_usage.get("prompt_tokens") or 0)
+        totals["completion_tokens"] += int(current_usage.get("completion_tokens") or 0)
+        totals["cached_tokens"] += int(current_usage.get("cached_tokens") or 0)
+        totals["cost_usd"] = round(
+            totals["cost_usd"] + float(current_usage.get("cost_usd") or 0.0), 12
+        )
+        session_entries_path, subagent_paths = self._local_session_inputs()
+        trajectory = kiana_atif.build_trajectory(
+            run_paths,
+            session_entries_path=session_entries_path,
+            subagent_paths=subagent_paths,
+            diagnostics=diagnostics_payload,
+            totals=totals,
+            agent_version=str(diagnostics_payload.get("kiana_version") or "unknown"),
+            model_name=model,
+            session_id=self._session_id,
+            session_dir=self._session_dir,
+            run_metadata=run_metadata,
+            source_label=jsonl_path.name,
+        )
+        kiana_atif.write_bundle(trajectory, self.logs_dir / "trajectory.json")
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
@@ -1628,8 +1819,8 @@ class KianaAgent(BaseAgent):
         jsonl_path = self._current_jsonl_path or (self.logs_dir / "kiana.jsonl")
         if not jsonl_path.is_file():
             if self._current_resume:
-                # 续会话在启动前就失败时容器里还留着上一步的 trajectory.json；
-                # 显式给空用量，避免 Harbor 回填上一步用量造成重复计算。
+                # 续会话在启动前就失败时容器里还留着上一步的 trajectory.json /
+                # kiana-trajectory.json；显式给空用量，避免 Harbor 回填上一步用量。
                 context.model_usage = {}
             return
         model, fmt = self._effective_model()
