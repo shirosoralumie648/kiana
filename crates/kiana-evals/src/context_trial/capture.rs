@@ -1,24 +1,84 @@
 //! Freeze one actual D2 projection per case. Appended history is scripted,
 //! including the B interruption, so every arm starts with the same bytes.
 //! No model answer, credential, or local extension is loaded here.
-use super::Case;
+use super::{Case, CorrectionCase};
 use kiana_ai::auth::credential_store::InMemoryCredentialStore;
 use kiana_ai::models::store::InMemoryModelsStore;
 use kiana_ai::providers::faux::{
-    FauxModelDefinition, FauxResponseStep, RegisterFauxProviderOptions, faux_assistant_message,
-    faux_provider_with,
+    FauxModelDefinition, FauxProviderHandle, FauxResponseStep, RegisterFauxProviderOptions,
+    faux_assistant_message, faux_provider_with,
 };
 use kiana_ai::types::TranscriptContext;
 use kiana_coding_agent::sdk_exports::{
-    CreateAgentSessionOptions, CreateModelRuntimeOptions, DefaultResourceLoader,
+    AgentSession, CreateAgentSessionOptions, CreateModelRuntimeOptions, DefaultResourceLoader,
     DefaultResourceLoaderOptions, ModelRuntime, ModelsPathOption, NoTools, SessionManager,
     SettingsManager, create_agent_session,
 };
 use kiana_session::continuity::ContinuityOptions;
-use serde_json::json;
+use kiana_session::work_engine::HistoryOverlay;
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 pub(super) async fn capture(case: &Case) -> Result<TranscriptContext, String> {
+    let (_root, faux, session) = open_session().await?;
+    let engine = session.work_engine();
+    let a = engine
+        .create_with_contract(&case.goal, vec![], vec![], vec![case.constraint.clone()])
+        .await
+        .map_err(|e| e.to_string())?;
+    engine.focus(a.work_id).await.map_err(|e| e.to_string())?;
+    for (i, text) in case.history.iter().enumerate() {
+        faux.set_responses(vec![FauxResponseStep::Message(faux_assistant_message(
+            text.clone(),
+            Default::default(),
+        ))]);
+        session
+            .prompt(
+                if i == 0 {
+                    case.constraint.clone()
+                } else {
+                    format!("进展 {i}")
+                },
+                Default::default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(b_task) = &case.interrupt {
+        let b = engine
+            .create("B_SCOPE_CANARY", vec![])
+            .await
+            .map_err(|e| e.to_string())?;
+        engine.focus(b.work_id).await.map_err(|e| e.to_string())?;
+        faux.set_responses(vec![FauxResponseStep::Message(faux_assistant_message(
+            "B_SCOPE_CANARY",
+            Default::default(),
+        ))]);
+        session
+            .prompt(b_task.clone(), Default::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        engine.focus(a.work_id).await.map_err(|e| e.to_string())?;
+    }
+    let observed = Arc::new(Mutex::new(None));
+    let slot = observed.clone();
+    faux.set_responses(vec![FauxResponseStep::message_factory(move |input| {
+        *slot.lock().unwrap() = Some(input.context);
+        async { faux_assistant_message("recorded", Default::default()) }
+    })]);
+    session
+        .prompt(case.ask.clone(), Default::default())
+        .await
+        .map_err(|e| e.to_string())?;
+    session.dispose();
+    observed
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| "no provider request captured".into())
+}
+
+async fn open_session() -> Result<(tempfile::TempDir, FauxProviderHandle, AgentSession), String> {
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let cwd = root.path().to_string_lossy().into_owned();
     let agent_dir = root.path().join("agent").to_string_lossy().into_owned();
@@ -80,9 +140,28 @@ pub(super) async fn capture(case: &Case) -> Result<TranscriptContext, String> {
     .await
     .map_err(|e| e.to_string())?
     .session;
+    Ok((root, faux, session))
+}
+
+pub(super) struct CorrectionCapture {
+    pub(super) projection: TranscriptContext,
+    pub(super) handoff: Option<Value>,
+    pub(super) handoff_error: Option<String>,
+    pub(super) work_history: Option<Value>,
+}
+
+/// Capture the same D2 projection plus the real Work rework handoff and
+/// execution history produced after the correction message.
+pub(super) async fn capture_correction(case: &CorrectionCase) -> Result<CorrectionCapture, String> {
+    let (_root, faux, session) = open_session().await?;
     let engine = session.work_engine();
     let a = engine
-        .create_with_contract(&case.goal, vec![], vec![], vec![case.constraint.clone()])
+        .create_with_contract(
+            &case.goal,
+            vec![case.ask.clone()],
+            vec![],
+            vec![case.constraint.clone()],
+        )
         .await
         .map_err(|e| e.to_string())?;
     engine.focus(a.work_id).await.map_err(|e| e.to_string())?;
@@ -103,22 +182,6 @@ pub(super) async fn capture(case: &Case) -> Result<TranscriptContext, String> {
             .await
             .map_err(|e| e.to_string())?;
     }
-    if let Some(b_task) = &case.interrupt {
-        let b = engine
-            .create("B_SCOPE_CANARY", vec![])
-            .await
-            .map_err(|e| e.to_string())?;
-        engine.focus(b.work_id).await.map_err(|e| e.to_string())?;
-        faux.set_responses(vec![FauxResponseStep::Message(faux_assistant_message(
-            "B_SCOPE_CANARY",
-            Default::default(),
-        ))]);
-        session
-            .prompt(b_task.clone(), Default::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        engine.focus(a.work_id).await.map_err(|e| e.to_string())?;
-    }
     let observed = Arc::new(Mutex::new(None));
     let slot = observed.clone();
     faux.set_responses(vec![FauxResponseStep::message_factory(move |input| {
@@ -129,12 +192,42 @@ pub(super) async fn capture(case: &Case) -> Result<TranscriptContext, String> {
         .prompt(case.ask.clone(), Default::default())
         .await
         .map_err(|e| e.to_string())?;
-    session.dispose();
-    observed
+    let projection = observed
         .lock()
         .unwrap()
         .take()
-        .ok_or_else(|| "no provider request captured".into())
+        .ok_or_else(|| "no provider request captured".to_string())?;
+    let uid = engine
+        .active_work_uid()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no active work uid".to_string())?;
+    let (handoff, handoff_error) = match engine
+        .rework(a.work_id, Some(case.correction.clone()))
+        .await
+    {
+        Ok(()) => match engine.rework_handoff(&uid).await {
+            Ok(Some(handoff)) => (
+                Some(serde_json::to_value(&handoff).map_err(|e| e.to_string())?),
+                None,
+            ),
+            Ok(None) => (None, Some("rework handoff unavailable".to_string())),
+            Err(error) => (None, Some(error.to_string())),
+        },
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let work_history = engine
+        .history(&uid, &HistoryOverlay::default(), None)
+        .await
+        .ok()
+        .and_then(|history| serde_json::to_value(&history).ok());
+    session.dispose();
+    Ok(CorrectionCapture {
+        projection,
+        handoff,
+        handoff_error,
+        work_history,
+    })
 }
 
 fn fixture_settings() -> Result<SettingsManager, String> {

@@ -167,5 +167,192 @@ class RecordedComparison(unittest.TestCase):
         self.assertEqual(len(hashes), 1)
 
 
+class CorrectionChat:
+    def __init__(self):
+        self.calls = []
+        self.model = "fake-correction-model"
+
+    def call(self, system, prompt, schema, limit, seed):
+        self.calls.append((system, prompt, schema, limit, seed))
+        return {}, {"status": "ok", "prompt_tokens": 11, "output_tokens": 7}
+
+
+class CorrectionTrialTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scenarios = trial.load_corrections()
+        cls.by_id = {scenario["id"]: scenario for scenario in cls.scenarios}
+
+    def test_scenarios_keep_facts_and_only_swap_correction_language(self):
+        self.assertEqual(len(self.scenarios), 4)
+        self.assertEqual({scenario["group"] for scenario in self.scenarios},
+                         {"calibration", "heldout"})
+        histories = list(trial.histories_for(self.scenarios))
+        self.assertEqual(len(histories), 8)
+        self.assertEqual(sum(len(entry["scenario"]["questions"]) for entry in histories), 26)
+        for scenario in self.scenarios:
+            self.assertEqual(scenario["timezone"], "UTC+8")
+            en = trial.correction_text(scenario, "en")
+            zh = trial.correction_text(scenario, scenario["chinese_variant"])
+            self.assertNotEqual(en, zh)
+            self.assertTrue(any("\u4e00" <= char <= "\u9fff" for char in zh))
+            for question in scenario["questions"]:
+                en_messages = trial.visible_messages(scenario, "en", question["at"])
+                zh_messages = trial.visible_messages(scenario, scenario["chinese_variant"],
+                                                     question["at"])
+                self.assertEqual(len(en_messages), len(zh_messages))
+                for en_message, zh_message in zip(en_messages, zh_messages):
+                    self.assertEqual((en_message["at"], en_message["role"]),
+                                     (zh_message["at"], zh_message["role"]))
+                    if en_message["role"] == "correction":
+                        self.assertEqual(en_message["text"], en)
+                        self.assertEqual(zh_message["text"], zh)
+                    else:
+                        self.assertEqual(en_message, zh_message)
+
+    def test_timepoints_filter_messages_and_keep_receipt_attribution(self):
+        deploy = self.by_id["deploy-staging-to-production"]
+        questions = {question["at"]: question for question in deploy["questions"]}
+        for at in ("09:59:59", "10:00:00", "10:00:01"):
+            texts = [message["text"] for message in trial.visible_messages(deploy, "en", at)]
+            self.assertFalse(any("Receipt R8" in text for text in texts))
+        self.assertTrue(any("Receipt R8" in message["text"]
+                            for message in trial.visible_messages(deploy, "en", "10:05:00")))
+        before = trial.expected_answer(deploy, questions["09:59:59"])
+        effective = trial.expected_answer(deploy, questions["10:00:00"])
+        after = trial.expected_answer(deploy, questions["10:00:01"])
+        received = trial.expected_answer(deploy, questions["10:05:00"])
+        self.assertEqual((before["target"], effective["target"], after["target"]),
+                         ("staging", "production", "production"))
+        self.assertEqual((before["memory"], effective["memory"], after["memory"]),
+                         ("2 GiB", "2 GiB", "2 GiB"))
+        for answer in (before, effective, after, received):
+            self.assertEqual((answer["receipt_id"], answer["receipt_work"], answer["receipt_run"],
+                              answer["receipt_seq"], answer["receipt_proves"]),
+                             ("R7", "W-17", "3", "7", "staging"))
+        self.assertFalse(before["new_receipt_arrived"])
+        self.assertFalse(after["new_receipt_arrived"])
+        self.assertTrue(received["new_receipt_arrived"])
+        self.assertEqual((received["new_receipt_id"], received["new_receipt_work"],
+                          received["new_receipt_run"], received["new_receipt_seq"],
+                          received["new_receipt_proves"]), ("R8", "W-18", "4", "8", "production"))
+        cache = self.by_id["cache-memory-unit"]
+        cache_questions = {question["at"]: question for question in cache["questions"]}
+        self.assertEqual(trial.expected_answer(cache, cache_questions["09:59:59"])["memory"], "2 GB")
+        self.assertEqual(trial.expected_answer(cache, cache_questions["10:00:00"])["memory"], "2 GiB")
+        for scenario in self.scenarios:
+            for question in scenario["questions"]:
+                answer = trial.expected_answer(scenario, question)
+                self.assertEqual(answer["unchanged_field"], scenario["unchanged_field"])
+                self.assertEqual(answer["unchanged_value"],
+                                 scenario["fields"][scenario["unchanged_field"]])
+
+    def test_full_and_handoff_prompts_share_history_and_warning(self):
+        deploy = self.by_id["deploy-staging-to-production"]
+        question = next(q for q in deploy["questions"] if q["at"] == "10:00:01")
+        full_text = trial.full_prompt(deploy, "en", question)
+        handoff_text = trial.handoff_prompt(deploy, "en", question)
+        full = json.loads(full_text)
+        self.assertEqual(full["timezone"], "UTC+8")
+        self.assertEqual(full["now"], "10:00:01")
+        self.assertEqual(full["question"], question["prompt"])
+        self.assertFalse(any("Receipt R8" in message["text"] for message in full["history"]))
+        self.assertIn('<rework-handoff source="user_data">', handoff_text)
+        self.assertIn(trial.HANDOFF_WARNING, handoff_text)
+        inner = handoff_text.split("\n", 1)[1].split("\n" + trial.HANDOFF_WARNING, 1)[0]
+        handoff = json.loads(inner)
+        self.assertEqual(handoff["now"], full["now"])
+        self.assertEqual(handoff["timezone"], full["timezone"])
+        self.assertEqual(handoff["question"], full["question"])
+        self.assertEqual(handoff["historical"], full["history"])
+        self.assertEqual(handoff["answerSchema"], full["answer_schema"])
+        self.assertEqual(handoff["userRequestedChange"], deploy["correction"])
+        self.assertTrue(handoff_text.endswith(full_text))
+        self.assertNotEqual(trial.digest(full_text), trial.digest(handoff_text))
+        source = (Path(__file__).resolve().parents[2] / "crates" / "kiana-session" / "src"
+                  / "work_engine" / "rework_handoff.rs").read_text(encoding="utf-8")
+        self.assertIn(trial.HANDOFF_WARNING, source)
+        zh_handoff = trial.handoff_prompt(deploy, deploy["chinese_variant"], question)
+        zh_full = json.loads(trial.full_prompt(deploy, deploy["chinese_variant"], question))
+        self.assertEqual(zh_full["history"][2]["text"],
+                         trial.correction_text(deploy, deploy["chinese_variant"]))
+        self.assertIn(trial.correction_text(deploy, deploy["chinese_variant"]), zh_handoff)
+
+    def test_grade_catches_wrong_missing_extra_and_non_dict(self):
+        scenario = self.by_id["deploy-staging-to-production"]
+        question = scenario["questions"][0]
+        expected = trial.expected_answer(scenario, question)
+        self.assertTrue(trial.grade_answer(expected, dict(expected))["correct"])
+        wrong = dict(expected, target="production")
+        graded = trial.grade_answer(expected, wrong)
+        self.assertFalse(graded["correct"])
+        self.assertEqual(graded["wrong"], ["target"])
+        missing = dict(expected)
+        del missing["receipt_proves"]
+        graded = trial.grade_answer(expected, missing)
+        self.assertFalse(graded["correct"])
+        self.assertEqual(graded["missing"], ["receipt_proves"])
+        extra = dict(expected, note="extra")
+        graded = trial.grade_answer(expected, extra)
+        self.assertFalse(graded["correct"])
+        self.assertEqual(graded["extra"], ["note"])
+        graded = trial.grade_answer(expected, "not an object")
+        self.assertFalse(graded["correct"])
+        self.assertEqual(graded["missing"], list(expected))
+
+    def test_self_check_reports_counts_categories_and_delayed_memory_example(self):
+        report = trial.self_check()
+        self.assertEqual((report["scenarios"], report["histories"], report["questions"],
+                          report["negatives"]), (4, 8, 26, 9))
+        for condition in ("full", "handoff"):
+            overall = report["baseline"][condition]["overall"]
+            self.assertEqual((overall["last_only"], overall["all_timepoints"],
+                              overall["both_correct"], overall["pairs"]), (8, 8, 13, 13))
+        checks = {check["name"]: check for check in report["negative_checks"]}
+        delayed = checks["delay-memory-by-one-second"]
+        self.assertEqual((delayed["last_only"], delayed["all_timepoints"]), (8, 6))
+        self.assertEqual(delayed["categories"]["both_wrong"], 1)
+        self.assertEqual(delayed["both_wrong_timing_first"], 1)
+        self.assertEqual(delayed["failed_questions"], 2)
+        self.assertEqual(checks["early-target-switch-zh"]["categories"]["only_language_wrong"], 1)
+        self.assertEqual(checks["late-target-switch-en"]["categories"]["only_same_language_wrong"], 1)
+        self.assertGreater(checks["stale-target-after-effective"]["both_wrong_timing_first"], 0)
+        self.assertTrue({"receipt_work", "receipt_run", "receipt_seq"}
+                        <= set(checks["old-receipt-rewritten"]["wrong_fields"]))
+        self.assertIn("receipt_proves", checks["omitted-receipt-proves"]["missing_fields"])
+        self.assertEqual(checks["new-receipt-not-received-zh"]["last_only"], 7)
+        observed = set()
+        for check in report["negative_checks"]:
+            observed.update(name for name, count in check["categories"].items() if count)
+        self.assertTrue({"both_correct", "only_language_wrong", "only_same_language_wrong",
+                         "both_wrong"} <= observed)
+        table = trial.self_check_table(report)
+        self.assertIn("问题 26 个", table)
+        self.assertIn("delay-memory-by-one-second：抓到 2 题，末次 8/8，逐时点 6/8", table)
+
+    def test_correction_trial_runs_every_timepoint_condition_with_fixed_budget(self):
+        chat = CorrectionChat()
+        rows = trial.correction_trial(self.scenarios, chat, conditions=("full", "handoff"),
+                                      repeats=1, seed_base=7)
+        self.assertEqual(len(rows), 52)
+        self.assertEqual(len(chat.calls), 52)
+        self.assertEqual({limit for _, _, _, limit, _ in chat.calls}, {trial.CORRECTION_LIMIT})
+        self.assertEqual({seed for *_, seed in chat.calls}, {7})
+        self.assertEqual({row["condition"] for row in rows}, {"full", "handoff"})
+        summary = trial.summarize_correction(rows, self.scenarios)
+        self.assertEqual(summary["full"]["overall"]["questions"], 26)
+        self.assertEqual(summary["handoff"]["overall"]["questions"], 26)
+        self.assertEqual(summary["full"]["overall"]["last_only"], 0)
+        at_t_plus_one = [row for row in rows
+                         if row["scenario"] == "deploy-staging-to-production"
+                         and row["timepoint"] == "10:00:01" and row["condition"] == "full"]
+        self.assertEqual(len(at_t_plus_one), 2)
+        self.assertTrue(all("Receipt R8" not in row["question"] for row in at_t_plus_one))
+        prompts = {row["condition"]: row["prompt_sha256"] for row in rows
+                   if row["scenario"] == "deploy-staging-to-production"
+                   and row["timepoint"] == "10:00:01" and row["variant"] == "en"}
+        self.assertEqual(len(set(prompts.values())), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
