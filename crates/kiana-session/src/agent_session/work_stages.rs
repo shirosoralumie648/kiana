@@ -468,13 +468,6 @@ impl AgentSession {
         session_file: Option<String>,
         review_gate: &crate::subagent::stages::ReviewGateSummary,
     ) -> crate::subagent::SubagentRunOutcome {
-        let acceptance = crate::acceptance::evaluate_acceptance(
-            &request.acceptance_criteria,
-            &crate::acceptance::AcceptanceContext::new(
-                std::path::Path::new(&self.core.cwd),
-                executions,
-            ),
-        );
         let mut outcome = outcome.unwrap_or_else(|| crate::subagent::SubagentRunOutcome {
             terminal: crate::subagent::SubagentTerminalState::failed("staged workflow failed"),
             messages: Vec::new(),
@@ -499,6 +492,21 @@ impl AgentSession {
             None => outcome.terminal.usage = usage,
         }
         outcome.usage = usage;
+        let answer_value = outcome.output.clone().or_else(|| {
+            outcome
+                .terminal
+                .result
+                .clone()
+                .map(serde_json::Value::String)
+        });
+        let acceptance = crate::acceptance::evaluate_acceptance(
+            &request.acceptance_criteria,
+            &crate::acceptance::AcceptanceContext::new(
+                std::path::Path::new(&self.core.cwd),
+                executions,
+            )
+            .with_answer(answer_value.as_ref()),
+        );
         outcome.receipts = receipts.entries;
         outcome.receipt_scopes = receipts.scopes;
         outcome.acceptance = Some(acceptance);

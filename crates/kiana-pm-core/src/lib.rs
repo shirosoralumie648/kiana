@@ -10,6 +10,7 @@ pub use advice::{Advice, Proposal};
 pub use brief::WorkProposal;
 pub use planner::PlanReview;
 mod conversation;
+mod criteria;
 mod delivery;
 mod history;
 mod routing;
@@ -145,6 +146,10 @@ pub enum Action {
         project: String,
         #[serde(default)]
         confirmed: bool,
+        /// Only used to supply criteria for a queued ticket waiting on
+        /// `needs_criteria`; ignored or rejected for ordinary dispatches.
+        #[serde(default)]
+        acceptance_criteria: Vec<String>,
     },
     ClearHistory {
         project: String,
@@ -275,6 +280,14 @@ impl Desk {
                 if t.state == State::Queued && t.device.is_none() {
                     view["choices"] = json!(t.choices(devices));
                 }
+                view["criteriaAuto"] = json!(
+                    t.acceptance_criteria
+                        .iter()
+                        .map(
+                            |c| kiana_protocol::mesh_sync::relay::work::criterion_auto_checkable(c)
+                        )
+                        .collect::<Vec<_>>()
+                );
                 view
             })
             .collect();
