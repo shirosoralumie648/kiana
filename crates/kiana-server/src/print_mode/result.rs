@@ -97,7 +97,9 @@ impl InvocationBaseline {
         };
         ResultObject {
             subtype,
-            result: session.last_assistant_text().unwrap_or_default(),
+            result: loop_guard_stop_message(session)
+                .or_else(|| session.last_assistant_text())
+                .unwrap_or_default(),
             session_id: session.session_id(),
             num_turns: after
                 .assistant_messages
@@ -200,6 +202,13 @@ impl InvocationTerminal {
                 stop_reason = Some(reason.stop_reason());
                 budget = Some(result_budget(session, reason, snapshot.as_ref()));
             }
+        }
+        if !interrupted
+            && budget.is_none()
+            && stop_reason != Some(StopReason::Aborted)
+            && loop_guard_stop_message(session).is_some()
+        {
+            stop_reason = Some(StopReason::Error);
         }
         let structured_output = session.structured_output().or_else(|| {
             per_turn_schema.and_then(|schema| {
@@ -327,4 +336,22 @@ fn result_budget(
         limit: finite_or_zero(limit),
         used: finite_or_zero(used),
     }
+}
+
+fn loop_guard_stop_message(session: &dyn PrintSession) -> Option<String> {
+    session
+        .messages()
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(
+                assistant,
+            )) if assistant.raw_stop_reason.as_deref() == Some("loopDetected") => Some(
+                assistant
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "Stopped by the loop guard (loopDetected).".to_string()),
+            ),
+            _ => None,
+        })
 }

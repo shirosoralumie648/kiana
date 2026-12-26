@@ -117,6 +117,7 @@ export type Entry = {
     toolCallId?: string;
     isError?: boolean;
     errorMessage?: string;
+    rawStopReason?: string;
     usage?: { input?: number; output?: number; cost?: { total?: number }; totalTokens?: number };
     durationMs?: number;
     elapsedMs?: number;
@@ -193,11 +194,14 @@ export function asMessage(entry: Entry): Message[] {
     ];
   }
   if (role !== 'user' && role !== 'assistant') return [];
+  const loopStopError =
+    role === 'assistant' && entry.message.rawStopReason === 'loopDetected' && entry.message.errorMessage
+      ? String(entry.message.errorMessage)
+      : '';
   const body =
+    loopStopError ||
     text ||
-    (role === 'assistant' && entry.message.errorMessage
-      ? '模型请求未完成。请检查上游、凭据和当前模型。'
-      : '');
+    (role === 'assistant' && entry.message.errorMessage ? String(entry.message.errorMessage) : '');
   const messages: Message[] = [];
   if (body) {
     const raw = entry.message;

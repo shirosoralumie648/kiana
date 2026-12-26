@@ -95,7 +95,7 @@ fn repeat_key_is_canonical_and_ignores_description_and_display() {
 }
 
 #[test]
-fn consecutive_tool_calls_warn_at_three_and_stop_at_five() {
+fn consecutive_tool_calls_warn_at_three_and_final_warn_at_five_stop_at_six() {
     let mut guard = LoopGuard::new(only(LoopDetectorKind::ConsecutiveToolCalls, 3, 5));
     let arguments = args(json!({"command": "echo hi"}));
     assert_eq!(
@@ -113,7 +113,13 @@ fn consecutive_tool_calls_warn_at_three_and_stop_at_five() {
     assert!(guard.take_reminder().is_none());
     guard.observe_tool_call("bash", &arguments);
     let fifth = guard.observe_tool_call("bash", &arguments);
-    assert!(matches!(fifth, LoopGuardOutcome::Stop(detection) if detection.count == 5));
+    assert!(matches!(fifth, LoopGuardOutcome::Warn(_)), "{fifth:?}");
+    let final_reminder = guard
+        .take_reminder()
+        .expect("final warning before hard stop");
+    assert!(final_reminder.contains("WILL be stopped the next time it repeats"));
+    let sixth = guard.observe_tool_call("bash", &arguments);
+    assert!(matches!(sixth, LoopGuardOutcome::Stop(detection) if detection.count == 6));
     assert!(guard.stopped().is_some());
 }
 
@@ -205,8 +211,12 @@ fn read_file_loop_counts_equivalent_and_contained_ranges() {
     let third = guard.observe_tool_call("read_file", &contained);
     assert!(matches!(third, LoopGuardOutcome::Warn(detection) if detection.count == 3));
     guard.observe_tool_call("read_file", &contained);
-    let fifth = guard.observe_tool_call("read_file", &contained);
-    assert!(matches!(fifth, LoopGuardOutcome::Stop(detection) if detection.count == 5));
+    assert!(matches!(
+        guard.observe_tool_call("read_file", &contained),
+        LoopGuardOutcome::Warn(_)
+    ));
+    let sixth = guard.observe_tool_call("read_file", &contained);
+    assert!(matches!(sixth, LoopGuardOutcome::Stop(detection) if detection.count == 6));
 }
 
 #[test]
@@ -332,21 +342,27 @@ fn tool_result_detectors_follow_the_first_call_across_tool_batches() {
     ] {
         let target = args(json!({"target": "project"}));
         let mut guard = LoopGuard::new(only(kind, 2, 3));
-        for index in 0..3 {
+        for index in 0..4 {
             let companion = args(json!({"path": format!("different-{index}.rs")}));
             let reply = assistant(vec![
                 tool_call(tool, target.clone()),
                 tool_call("read", companion.clone()),
             ]);
-            assert_eq!(guard.observe_assistant(&reply), LoopGuardOutcome::Continue);
-            let outcome = guard.observe_tool_result(tool, &target, output, is_error);
+            let observed = guard.observe_assistant(&reply);
+            if index < 3 {
+                assert_eq!(observed, LoopGuardOutcome::Continue);
+            }
+            let outcome =
+                observed.merge(guard.observe_tool_result(tool, &target, output, is_error));
             match index {
                 0 => assert_eq!(outcome, LoopGuardOutcome::Continue),
-                1 => assert!(
-                    matches!(outcome, LoopGuardOutcome::Warn(detection) if detection.kind == kind && detection.count == 2)
+                1 | 2 => assert!(
+                    matches!(outcome, LoopGuardOutcome::Warn(detection) if detection.kind == kind && (detection.count == 2 || detection.count == 3)),
+                    "{outcome:?}"
                 ),
                 _ => assert!(
-                    matches!(outcome, LoopGuardOutcome::Stop(detection) if detection.kind == kind && detection.count == 3)
+                    matches!(outcome, LoopGuardOutcome::Stop(detection) if detection.kind == kind && (detection.count == 3 || detection.count == 4)),
+                    "{outcome:?}"
                 ),
             }
             guard.observe_tool_result("read", &companion, "contents", false);
@@ -627,4 +643,91 @@ fn turn_tool_call_limit_warns_and_stops() {
         .collect();
     let outcome = guard.observe_assistant(&assistant(calls));
     assert!(matches!(outcome, LoopGuardOutcome::Stop(_)));
+}
+
+#[test]
+fn ci_in_progress_polls_ten_times_then_succeeds_without_stopping() {
+    let mut guard = LoopGuard::new(LoopGuardConfig::default());
+    let ci = args(json!({"command": "check-ci-status --json status"}));
+    let mut outcome = LoopGuardOutcome::Continue;
+    for _ in 0..10 {
+        outcome = outcome.merge(guard.observe_tool_call("bash", &ci));
+        outcome = outcome.merge(guard.observe_tool_result(
+            "bash",
+            &ci,
+            r#"{"status":"in_progress"}"#,
+            false,
+        ));
+    }
+    assert!(
+        !outcome.is_stop(),
+        "polling CI must not hard-stop: {outcome:?}"
+    );
+    outcome = outcome.merge(guard.observe_tool_call("bash", &ci));
+    outcome = outcome.merge(guard.observe_tool_result(
+        "bash",
+        &ci,
+        r#"{"status":"completed","conclusion":"success"}"#,
+        false,
+    ));
+    assert_eq!(outcome, LoopGuardOutcome::Continue);
+    assert!(guard.stopped().is_none());
+    if let Some(reminder) = guard.take_reminder() {
+        assert!(reminder.contains("background: true"), "{reminder}");
+    }
+}
+
+#[test]
+fn thirty_edits_between_same_silent_command_never_stop() {
+    let mut guard = LoopGuard::new(LoopGuardConfig::default());
+    let command = args(json!({"command": "make test"}));
+    for index in 0..30 {
+        let edit = args(
+            json!({"path": "src/lib.rs", "oldText": format!("{index}"), "newText": format!("{}", index + 1)}),
+        );
+        guard.observe_tool_call("edit", &edit);
+        assert_eq!(
+            guard.observe_tool_result("edit", &edit, "Updated src/lib.rs", false),
+            LoopGuardOutcome::Continue
+        );
+        guard.observe_tool_call("bash", &command);
+        assert_eq!(
+            guard.observe_tool_result("bash", &command, "", false),
+            LoopGuardOutcome::Continue
+        );
+    }
+    assert!(guard.stopped().is_none());
+}
+
+#[test]
+fn reset_for_new_run_lets_user_continue_the_same_action_without_immediate_stop() {
+    let mut guard = LoopGuard::new(only(LoopDetectorKind::ConsecutiveToolCalls, 2, 3));
+    let command = args(json!({"command": "make check"}));
+    let mut stopped = false;
+    for _ in 0..5 {
+        if guard.observe_tool_call("bash", &command).is_stop() {
+            stopped = true;
+            break;
+        }
+        guard.observe_tool_result("bash", &command, "failed again", true);
+    }
+    assert!(stopped, "unchanged repeat must eventually hard-stop");
+    let stopped_info = guard.stopped().cloned().expect("stopped info");
+    assert_eq!(
+        stopped_info.action_summary.as_deref(),
+        Some("bash(make check)")
+    );
+    guard.reset_for_new_run();
+    guard.reset_for_new_run();
+    assert!(guard.stopped().is_none());
+    for _ in 0..4 {
+        let outcome = guard.observe_tool_call("bash", &command);
+        assert_eq!(
+            outcome,
+            LoopGuardOutcome::Continue,
+            "user-approved continue must not immediately stop"
+        );
+        guard.observe_tool_result("bash", &command, "failed again", true);
+    }
+    assert!(guard.stopped().is_none());
 }

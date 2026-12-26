@@ -2069,3 +2069,75 @@ fn json_mode_awaits_stdout_backpressure_for_agent_events() {
         assert_eq!(host.state().dispose_calls, 1);
     });
 }
+
+// ============================================================================
+// loopDetected 硬停：-p 不能静默成功（#426）
+// ============================================================================
+
+fn loop_detected_assistant() -> AgentMessage {
+    let mut message = assistant_message(
+        Some("I will run one more check"),
+        StopReason::Error,
+        Some(
+            "The loop guard (loopDetected) stopped this run because tool `bash` called with identical arguments 6 times in a row. Stopped action: bash(make check) (repeated 6 times). Reply \"继续\" (continue) to allow this action and keep going.",
+        ),
+    );
+    if let AgentMessage::Standard(Message::Assistant(assistant)) = &mut message {
+        assistant.raw_stop_reason = Some("loopDetected".to_string());
+    }
+    message
+}
+
+#[test]
+fn text_mode_loop_guard_stop_exits_nonzero_and_writes_reason_to_stderr() {
+    run(async {
+        let session = MockSession::new(None, vec![loop_detected_assistant()]);
+        let host = Arc::new(MockHost::new(session));
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            text_options(Some("check CI")),
+            io.clone() as Arc<dyn RawStdout>,
+            errors.clone() as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_ne!(exit_code, 0, "loopDetected stop must not exit 0");
+        assert_eq!(exit_code, 1);
+        let stderr = errors.lines().join("\n");
+        assert!(stderr.contains("loop guard"), "{stderr}");
+        assert!(stderr.contains("6 times"), "{stderr}");
+    });
+}
+
+#[test]
+fn json_result_mode_loop_guard_stop_reports_error_subtype_and_reason() {
+    run(async {
+        let session = MockSession::new(None, vec![loop_detected_assistant()]);
+        let host = Arc::new(MockHost::new(session));
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            PrintModeOptions {
+                mode: PrintOutputMode::JsonResult,
+                initial_message: Some("check CI".to_string()),
+                ..Default::default()
+            },
+            io.clone() as Arc<dyn RawStdout>,
+            errors as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        let lines = io.writes();
+        let result: serde_json::Value =
+            kiana_json::parse_native(lines.last().expect("result line")).expect("result json");
+        assert_eq!(result["subtype"], "error_during_execution");
+        assert_ne!(result["subtype"], "success");
+        assert_eq!(result["stop_reason"], "error");
+        let text = result["result"].as_str().unwrap_or_default();
+        assert!(text.contains("loop guard"), "{text}");
+        assert!(text.contains("loopDetected"), "{text}");
+        assert!(text.contains("bash(make check)"), "{text}");
+    });
+}

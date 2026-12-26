@@ -648,9 +648,39 @@ impl Core {
         }
 
         // turn 结束后冲刷上下文型自定义消息。
-        if matches!(event, AgentEvent::TurnEnd { .. }) {
+        if let AgentEvent::TurnEnd { message, .. } = &event {
+            self.sync_terminal_assistant_message(message);
             self.flush_pending_custom_messages();
         }
+    }
+
+    /// 防死循环硬停发生在工具执行后，`message_end` 落盘的 assistant 还是 `toolUse`；
+    /// 这里把终态字段原位回填到已落盘条目，并同步会话层的 `last_stop_reason`。
+    fn sync_terminal_assistant_message(&self, message: &AgentMessage) {
+        let Some(assistant) = as_assistant(message) else {
+            return;
+        };
+        if assistant.raw_stop_reason.as_deref() != Some("loopDetected") {
+            return;
+        }
+        let entry_id = self.find_persisted_message_entry_id(message).or_else(|| {
+            self.branch().iter().rev().find_map(|entry| match entry {
+                SessionEntry::Message(item)
+                    if item.message.timestamp() == Some(assistant.timestamp) =>
+                {
+                    Some(entry.id().to_string())
+                }
+                _ => None,
+            })
+        });
+        if let Some(entry_id) = entry_id {
+            self.with_session_mut(|manager| {
+                let _ = manager.replace_message(&entry_id, message.clone());
+            });
+            lock(&self.entry_ids_by_message).insert(message_key(message), entry_id);
+        }
+        lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
+        *lock(&self.last_assistant_message) = Some(assistant.clone());
     }
 
     /// 把 run 内记录的消息替换应用到一组快照消息（对应 TS 原地替换后的可见性）。

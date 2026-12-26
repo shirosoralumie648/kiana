@@ -1516,8 +1516,20 @@ fn text_exit_code(
         // 轮次与时间上限在请求发起前截停，本轮没有新的 assistant 文本。
         Some(BudgetStopReason::TurnCapped | BudgetStopReason::TimeCapped) => None,
         None => messages
-            .last()
-            .filter(|message| message.role() == "assistant"),
+            .iter()
+            .rev()
+            .find(|message| {
+                matches!(
+                    message,
+                    AgentMessage::Standard(Message::Assistant(assistant))
+                        if assistant.raw_stop_reason.as_deref() == Some("loopDetected")
+                )
+            })
+            .or_else(|| {
+                messages
+                    .last()
+                    .filter(|message| message.role() == "assistant")
+            }),
     };
     let message_exit = match target {
         Some(AgentMessage::Custom(object)) => custom_assistant_exit_code(object, io, errors)?,
