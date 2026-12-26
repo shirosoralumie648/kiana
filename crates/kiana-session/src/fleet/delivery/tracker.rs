@@ -76,7 +76,7 @@ enum TrackerEvent {
 
 /// Tracks the local turn number and timestamp fingerprints that confirm which
 /// messages were included in each request without issuing any extra model call.
-pub(super) struct RequestTracker {
+pub(in crate::fleet) struct RequestTracker {
     turn: u32,
     fingerprints: BTreeMap<i64, (uuid::Uuid, String)>,
     sent_ids: BTreeSet<uuid::Uuid>,
@@ -85,7 +85,7 @@ pub(super) struct RequestTracker {
 }
 
 impl RequestTracker {
-    pub(super) fn new(base_turn: u32) -> Self {
+    pub(in crate::fleet) fn new(base_turn: u32) -> Self {
         Self {
             turn: base_turn.saturating_add(1),
             fingerprints: BTreeMap::new(),
@@ -96,12 +96,12 @@ impl RequestTracker {
     }
 }
 
-pub(super) fn record_turn_start(tracker: &Mutex<RequestTracker>) {
+pub(in crate::fleet) fn record_turn_start(tracker: &Mutex<RequestTracker>) {
     let mut tracker = tracker.lock().unwrap_or_else(|error| error.into_inner());
     tracker.turn = tracker.turn.saturating_add(1);
 }
 
-pub(super) fn record_turn_end(tracker: &Mutex<RequestTracker>, message: &AgentMessage) {
+pub(in crate::fleet) fn record_turn_end(tracker: &Mutex<RequestTracker>, message: &AgentMessage) {
     let assistant = message.as_assistant();
     let stop_reason = assistant.map_or(StopReason::Stop, |assistant| assistant.stop_reason);
     let excerpt = assistant.and_then(assistant_excerpt);
@@ -161,7 +161,7 @@ fn record_sent_messages(tracker: &Mutex<RequestTracker>, context: &Context) {
 }
 
 /// Wraps the provider stream to confirm message inclusion right before dispatch.
-pub(super) fn tracked_stream(inner: StreamFn, tracker: Arc<Mutex<RequestTracker>>) -> StreamFn {
+pub(in crate::fleet) fn tracked_stream(inner: StreamFn, tracker: Arc<Mutex<RequestTracker>>) -> StreamFn {
     Arc::new(move |model, context, options| {
         record_sent_messages(&tracker, context.as_context());
         inner(model, context, options)
@@ -169,7 +169,7 @@ pub(super) fn tracked_stream(inner: StreamFn, tracker: Arc<Mutex<RequestTracker>
 }
 
 /// Seeds timestamp fingerprints for messages still pending in the agent transcript.
-pub(super) fn seed_delivery_tracker(
+pub(in crate::fleet) fn seed_delivery_tracker(
     fleet: &Fleet,
     agent: AgentId,
     tracker: &Mutex<RequestTracker>,
@@ -198,7 +198,7 @@ pub(super) fn seed_delivery_tracker(
 
 /// Hands queued messages to the agent, steering first, and records their local
 /// queue state. Returns false only when no live agent exists yet.
-pub(super) fn deliver_pending(
+pub(in crate::fleet) fn deliver_pending(
     fleet: Option<&Fleet>,
     live: &Mutex<Option<WeakAgent>>,
     pending: &mut VecDeque<FleetMessage>,
@@ -347,7 +347,7 @@ fn reclaim_paused_deliveries(
 
 /// Applies confirmed request events and, when pausing or reconfiguring, returns
 /// messages that never reached the transcript to the waiting queue in order.
-pub(super) fn reconcile_deliveries(
+pub(in crate::fleet) fn reconcile_deliveries(
     fleet: Option<&Fleet>,
     tracker: &Mutex<RequestTracker>,
     agent: AgentId,
@@ -366,7 +366,7 @@ pub(super) fn reconcile_deliveries(
 }
 
 /// Applies tracker events observed mid-run so status queries stay current.
-pub(super) fn flush_tracker(fleet: Option<&Fleet>, tracker: &Mutex<RequestTracker>) {
+pub(in crate::fleet) fn flush_tracker(fleet: Option<&Fleet>, tracker: &Mutex<RequestTracker>) {
     if let Some(fleet) = fleet
         && sync_delivery_tracker(fleet, tracker)
     {

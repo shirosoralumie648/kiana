@@ -312,6 +312,7 @@ impl Core {
             outcome = handler.decide(prompt_request, child_cancel.clone()) => outcome,
         };
         cancellation.pending = false;
+        let cancelled = matches!(outcome, Err(ExternalPermissionError::Aborted));
         let (reason, interrupt) = match outcome {
             Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
                 let updated_input = updated_input?;
@@ -332,12 +333,12 @@ impl Core {
             }) => (message, interrupt),
             Err(error) => (error.to_string(), false),
         };
-        let source = if matches!(outcome, Err(ExternalPermissionError::Aborted)) {
+        let source = if cancelled {
             "prompt-cancelled"
         } else {
             "external-permission"
         };
-        let reason = if source == "prompt-cancelled" {
+        let reason = if cancelled {
             read_prompt::CANCELLED_TEXT.to_string()
         } else {
             reason

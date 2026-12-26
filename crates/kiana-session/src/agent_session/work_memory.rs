@@ -196,8 +196,7 @@ impl super::Core {
         }
         let mut checks = Vec::new();
         let entries = self
-            .memory
-            .as_ref()?
+            .active_memory()?
             .list_entries(MemoryScope::Project)
             .ok()?;
         let now = super::now_ms().max(0) as u64;

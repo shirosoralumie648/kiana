@@ -272,7 +272,7 @@ fn go_candidates(roots: &InstallRoots) -> Vec<Candidate> {
             continue;
         };
         let version = read_version_file(&home, "VERSION");
-        if let Some(candidate) = go_candidate("goroot", &home, home, bin, version) {
+        if let Some(candidate) = go_candidate("goroot", &home.clone(), home, bin, version) {
             candidates.push(candidate);
         }
     }

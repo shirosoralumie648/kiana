@@ -215,7 +215,7 @@ impl MemoryToolExecute {
                     source,
                     format!("写入{}：{preview}", scope_label(scope)),
                 );
-                let choice = fallback_card(ctx, card).await?;
+                let choice = Self::fallback_card(ctx, card).await?;
                 match choice {
                     Some(PermissionCardChoice::AllowOnce) => SaveDecision::Approved,
                     Some(PermissionCardChoice::AllowAlways(kind)) => {
@@ -232,7 +232,11 @@ impl MemoryToolExecute {
                         SaveDecision::Approved
                     }
                     Some(PermissionCardChoice::Reject { reason }) => return Err(denied(reason)),
-                    None | Some(PermissionCardChoice::AllowSessionPrefix(_)) => {
+                    None
+                    | Some(
+                        PermissionCardChoice::AllowSessionPrefix(_)
+                        | PermissionCardChoice::AllowReadDirectory,
+                    ) => {
                         return Err(MemoryError::PermissionDenied {
                             reason: NO_UI_REASON.to_string(),
                         });
@@ -276,9 +280,10 @@ impl MemoryToolExecute {
             "改一下再记（原文：{}）",
             initial.chars().take(400).collect::<String>()
         );
+        let prefill = initial.clone();
         let value = crate::agent_session::run_on_session_thread(async move {
             ctx.ui()
-                .input(&title, Some(initial.as_str()), Some(opts))
+                .input(&title, Some(prefill.as_str()), Some(opts))
                 .await
         })
         .await
@@ -297,6 +302,7 @@ impl MemoryToolExecute {
     ) -> PermissionCardRequest {
         PermissionCardRequest {
             tool_name: "memory".to_string(),
+            builtin: true,
             args: json!({
                 "scope": scope.as_str(),
                 "source": source.as_str(),
@@ -309,6 +315,8 @@ impl MemoryToolExecute {
                 Vec::new()
             },
             dangerous: false,
+            read_directory: None,
+            read_mentioned: false,
         }
     }
 

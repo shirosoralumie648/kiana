@@ -63,7 +63,14 @@ pub(super) async fn run(mut dispatch: ModeDispatch) -> CliResult<i32> {
     let prompt = interrupted_continuation_prompt(&task);
     dispatch.parsed.messages = vec![prompt];
     dispatch.parsed.file_args.clear();
-    match prepare_initial_message(&mut dispatch.parsed, None).await {
+    let initial = prepare_initial_message(
+        &mut dispatch.parsed,
+        None,
+        session.get_active_tool_names(),
+        &dispatch.output,
+    )
+    .await;
+    match initial {
         Ok(initial) => dispatch.initial = initial,
         Err(exit) => {
             session.clear_interruption_guard();

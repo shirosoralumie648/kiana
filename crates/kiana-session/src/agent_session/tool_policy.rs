@@ -77,7 +77,7 @@ impl Core {
         let pre_extension_args = guarded_args.clone();
         let provenance_parent = parent_tool_call_id.clone();
         let extension_result = self
-            .extension_before_tool_call(&context, parent_tool_call_id)
+            .extension_before_tool_call(&context, parent_tool_call_id.clone())
             .await;
         if extension_result
             .as_ref()

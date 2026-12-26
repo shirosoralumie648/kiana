@@ -441,7 +441,7 @@ async fn execute_claimed(
     }
     let mut summary = receipt(session, &latest, ticket);
     if let (Err(error), Some(progress)) = (&outcome, &mut summary.progress)
-        && let Some(code) = classify_failure(error, None)
+        && let Some(code) = classify_failure(&error.to_string(), None)
     {
         progress.reason_code = Some(code.to_owned());
     }
