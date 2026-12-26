@@ -18,7 +18,7 @@
 //! 1. `validate_edit_input` 校验 `edits`（必须是数组且非空，逐项可反序列化），失败时统一
 //!    返回 [`INVALID_EDIT_INPUT_MESSAGE`]；`path` 缺失或不是字符串时退化为空串，不在此
 //!    报错。此时**还没有**任何文件系统访问；
-//! 2. 用 `ctx.cwd()` 解析绝对路径；占位上下文或空 cwd 时回落到工具构造时的 `cwd`；
+//! 2. 始终用工具构造时的 `cwd`（项目根）解析绝对路径，不跟随 `ctx.cwd()`；
 //! 3. 进入 [`try_with_file_mutation_queue`]：同一真实路径的编辑串行，排队期间可被取消；
 //! 4. 队列内依次：中止检查 → `access` 预检 → `read_file` → WHATWG UTF-8 解码 →
 //!    `split_bom` → 检测行尾 → 归一为 LF → [`crate::edit_diff::apply_edits_to_normalized_content`] →
@@ -63,12 +63,12 @@ use crate::file_mutation_queue::try_with_file_mutation_queue;
 use crate::index::multi_edit::{
     EditError as MultiEditError, EditStrategyEvent, FileEditOutcome, plan_file_edits,
 };
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::{display_path_relative_to, resolve_to_cwd};
 use crate::read::{
     PriorReadStatus, R_OK, ReadRecord, ReadScope, ReadStateRegistry, ToolOperationError, W_OK,
-    access_path, effective_cwd, fingerprint_bytes, prior_read_verification_error,
-    read_before_write_error, read_file_bytes, read_not_text_error, read_range_not_seen_error,
-    sandbox_denied_error, write_file_bytes,
+    access_path, fingerprint_bytes, prior_read_verification_error, read_before_write_error,
+    read_file_bytes, read_not_text_error, read_range_not_seen_error, sandbox_denied_error,
+    write_file_bytes,
 };
 #[cfg(feature = "tui")]
 pub use crate::renderers::edit::EditRenderState;
@@ -206,7 +206,7 @@ pub fn edit_parameters_schema() -> JsonValue {
         "type": "object",
         "required": ["path", "edits"],
         "properties": {
-            "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
+            "path": { "type": "string", "description": "Path to the file to edit (relative to the project root or absolute)" },
             "edits": {
                 "type": "array",
                 "items": {
@@ -488,7 +488,7 @@ impl ToolDefinitionExecute for EditExecute {
             // 校验在队列之外完成：非法参数不会占用队列，也不会产生任何文件系统副作用。
             let (path, edits) = validate_edit_input(&params)?;
             let read_state = self.read_state.for_context(ctx.as_ref());
-            let cwd = effective_cwd(&ctx, &self.cwd);
+            let cwd = self.cwd.clone();
             let remote = self.operations.remote();
             let absolute_path = if let Some(remote) = remote {
                 remote.resolve_path(&path).await.map_err(operation_error)?
@@ -695,8 +695,9 @@ impl ToolDefinitionExecute for EditExecute {
                 // 注意：写入已经完成。这里被取消会返回 Operation aborted，但文件保留新内容。
                 throw_if_aborted()?;
 
+                let display_path = display_path_relative_to(&absolute_path, &cwd);
                 let mut result = result::format_edit_result(
-                    &path,
+                    &display_path,
                     edits.len(),
                     plan,
                     &normalized_content,
@@ -735,7 +736,7 @@ impl ToolDefinitionExecute for EditExecute {
 ///
 /// TS: `createEditToolDefinition(cwd, options?)`。
 ///
-/// `cwd` 只在没有真实上下文（或上下文 cwd 为空）时作为路径解析基准；`options.operations`
+/// `cwd` 是路径解析基准（项目根），不跟随上下文里的 shell cwd；`options.operations`
 /// 缺省为 [`LocalEditOperations`]。`RenderShell::SelfRender` 表示调用/结果由
 /// `crate::renderers::edit` 自己渲染完整外壳。
 pub fn create_edit_tool_definition(
@@ -791,8 +792,7 @@ pub fn create_edit_tool_definition(
 /// 创建 `edit` 的 [`AgentTool`]（`wrapToolDefinition` 投影）。
 ///
 /// 注意：`wrapToolDefinition` 会复制 `prepareArguments`，因此 `AgentTool` 上仍有兼容 shim。
-/// 这里不传上下文工厂，执行时使用占位上下文；edit 的 `effective_cwd` 在占位上下文下回落到
-/// 构造时的 `cwd`，因此 `cwd` 会生效。
+/// 这里不传上下文工厂，执行时使用占位上下文；edit 始终使用构造时的 `cwd` 作为项目根。
 pub fn create_edit_tool(cwd: impl Into<String>, options: Option<EditToolOptions>) -> AgentTool {
     wrap_tool_definition(create_edit_tool_definition(cwd, options), None)
 }

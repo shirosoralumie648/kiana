@@ -1171,6 +1171,66 @@ async fn bash_uses_ctx_cwd_when_provided() {
 }
 
 #[tokio::test]
+async fn bash_workdir_resolves_relative_to_definition_cwd() {
+    let temp = TempDir::new().expect("temp");
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    let override_cwd = temp.path().join("context");
+    std::fs::create_dir_all(&sub).expect("sub directory");
+    std::fs::create_dir(&override_cwd).expect("context directory");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_script = Arc::clone(&seen);
+    let definition = create_bash_tool_definition(
+        project.to_string_lossy().into_owned(),
+        Some(BashToolOptions {
+            operations: Some(scripted(move |_command, cwd, _on_data| {
+                seen_for_script
+                    .lock()
+                    .expect("recorded cwds")
+                    .push(cwd.to_string());
+                Ok(Some(0))
+            })),
+            expose_session_environment: false,
+            ..BashToolOptions::default()
+        }),
+    );
+    assert!(
+        definition.description.contains("workdir"),
+        "description must mention workdir"
+    );
+    assert!(
+        definition.parameters["properties"]["workdir"]["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("project root")),
+        "workdir schema must be documented"
+    );
+    assert_eq!(definition.parameters["required"], json!(["command"]));
+    let ctx = TestContext::new(&override_cwd);
+
+    let result = execute(
+        &definition,
+        json!({ "command": "pwd", "workdir": "sub" }),
+        &ctx,
+    )
+    .await
+    .expect("execute");
+    assert_eq!(result.is_error, None);
+    assert!(!text_output(&result).contains("Shell cwd is now"));
+
+    execute(&definition, json!({ "command": "pwd" }), &ctx)
+        .await
+        .expect("execute");
+    let recorded = seen.lock().expect("recorded cwds").clone();
+    assert_eq!(
+        recorded,
+        [
+            sub.to_string_lossy().into_owned(),
+            override_cwd.to_string_lossy().into_owned()
+        ]
+    );
+}
+
+#[tokio::test]
 async fn session_keys_win_over_settings_env() {
     let temp = TempDir::new().expect("temp");
     let manager = SessionManager::in_memory(&temp.path().to_string_lossy(), None, None)

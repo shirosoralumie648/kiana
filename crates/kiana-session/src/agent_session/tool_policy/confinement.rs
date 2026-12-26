@@ -173,7 +173,14 @@ impl Core {
         if self.remote_tools.is_some() {
             return None;
         }
-        let request = PermissionRequest::from_tool_call("bash", args, self.bash_cwd_for_spawn());
+        let cwd = Self::permission_shell_workdir(
+            "bash",
+            true,
+            args,
+            Path::new(self.workspace_execution_cwd()),
+        )
+        .unwrap_or_else(|| self.bash_cwd_for_spawn());
+        let request = PermissionRequest::from_tool_call("bash", args, cwd);
         if !self.is_space_unverified_command(&request) {
             return None;
         }

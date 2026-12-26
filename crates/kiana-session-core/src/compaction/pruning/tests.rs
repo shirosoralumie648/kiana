@@ -169,6 +169,14 @@ fn useless_classification() {
         classify_useless("grep", "No matches found", None),
         Some(UselessKind::ZeroResultGrep)
     );
+    assert_eq!(
+        classify_useless("grep", "No matches found in src", None),
+        Some(UselessKind::ZeroResultGrep)
+    );
+    assert_eq!(
+        classify_useless("grep", "No matches found in .", None),
+        Some(UselessKind::ZeroResultGrep)
+    );
     assert_eq!(classify_useless("bash", "No matches found", None), None);
     assert_eq!(
         classify_useless("wait", "Waited 2s, process finished", None),

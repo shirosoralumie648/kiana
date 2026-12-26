@@ -72,11 +72,11 @@ fn descriptions_match_the_expected_texts() {
         ),
         (
             ToolName::Bash,
-            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
+            "Execute a bash command. Commands run in the shell's current directory, which starts at the project root; if a command changes it, the new directory is reported. Use workdir to run one command in another directory without changing the shell's current directory; prefer workdir over cd. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
         ),
         (
             ToolName::PowerShell,
-            "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
+            "Execute a PowerShell command in the project root. Use workdir to run one command in another directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
         ),
         (
             ToolName::Edit,

@@ -29,6 +29,7 @@ use search_shell_test_support::{TestContext, execute, golden, text_output};
 #[derive(Debug, Default)]
 struct RecordingOps {
     commands: Mutex<Vec<String>>,
+    cwds: Mutex<Vec<String>>,
     env: Mutex<IndexMap<String, String>>,
 }
 
@@ -36,10 +37,11 @@ impl BashOperations for RecordingOps {
     fn exec<'a>(
         &'a self,
         command: &'a str,
-        _cwd: &'a str,
+        cwd: &'a str,
         options: BashExecOptions<'a>,
     ) -> BoxFuture<'a, Result<BashExecResult, Box<dyn std::error::Error + Send + Sync>>> {
         self.commands.lock().unwrap().push(command.to_string());
+        self.cwds.lock().unwrap().push(cwd.to_string());
         *self.env.lock().unwrap() = options.env.unwrap_or_default();
         Box::pin(async move {
             Ok(BashExecResult {
@@ -159,6 +161,16 @@ fn definition_matches_the_ts_metadata() {
     );
     assert_eq!(definition.prompt_guidelines, None);
     assert_eq!(definition.parameters["required"], json!(["command"]));
+    assert!(
+        definition.description.contains("workdir"),
+        "description must mention workdir"
+    );
+    assert!(
+        definition.parameters["properties"]["workdir"]["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("project root")),
+        "workdir schema must be documented"
+    );
     #[cfg(feature = "tui")]
     assert!(definition.render_call.is_some());
     #[cfg(feature = "tui")]
@@ -177,6 +189,50 @@ fn definition_matches_the_ts_metadata() {
     assert_eq!(
         exposed.prompt_snippet.as_deref(),
         Some(contribution.snippet)
+    );
+}
+
+#[tokio::test]
+async fn powershell_runs_in_project_root_and_honors_workdir() {
+    let temp = TempDir::new().expect("temp");
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    let context = temp.path().join("context");
+    std::fs::create_dir_all(&sub).expect("sub directory");
+    std::fs::create_dir(&context).expect("context directory");
+    let operations = Arc::new(RecordingOps::default());
+    let definition = create_power_shell_tool_definition(
+        project.to_string_lossy().into_owned(),
+        Some(PowerShellToolOptions {
+            operations: Some(operations.clone()),
+            expose_session_environment: false,
+            ..PowerShellToolOptions::default()
+        }),
+    );
+    let ctx = TestContext::new(&context);
+
+    let plain = execute(&definition, json!({ "command": "pwd" }), &ctx)
+        .await
+        .expect("execute");
+    assert_eq!(plain.is_error, None);
+    assert!(!text_output(&plain).contains("Shell cwd is now"));
+
+    let with_workdir = execute(
+        &definition,
+        json!({ "command": "pwd", "workdir": "sub" }),
+        &ctx,
+    )
+    .await
+    .expect("execute");
+    assert_eq!(with_workdir.is_error, None);
+    assert!(!text_output(&with_workdir).contains("Shell cwd is now"));
+
+    assert_eq!(
+        operations.cwds.lock().unwrap().as_slice(),
+        [
+            project.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned()
+        ]
     );
 }
 

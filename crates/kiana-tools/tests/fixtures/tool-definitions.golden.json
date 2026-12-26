@@ -15,7 +15,7 @@
       "properties": {
         "path": {
           "type": "string",
-          "description": "Path to the file to read (relative or absolute)"
+          "description": "Path to the file to read (relative to the project root or absolute)"
         },
         "offset": {
           "type": "number",
@@ -74,10 +74,11 @@
   "bash": {
     "name": "bash",
     "label": "bash",
-    "description": "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
+    "description": "Execute a bash command. Commands run in the shell's current directory, which starts at the project root; if a command changes it, the new directory is reported. Use workdir to run one command in another directory without changing the shell's current directory; prefer workdir over cd. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
     "promptSnippet": "Execute bash commands (builds, tests, git, etc.)",
     "promptGuidelines": [
-      "You can inspect KIANA_* environment variables for current model and session details."
+      "You can inspect KIANA_* environment variables for current model and session details.",
+      "Use the workdir parameter to run a command in another directory instead of cd; the shell's current directory persists between commands."
     ],
     "parameters": {
       "type": "object",
@@ -92,6 +93,10 @@
         "timeout": {
           "type": "number",
           "description": "Timeout in seconds (optional, default 120, maximum 600)"
+        },
+        "workdir": {
+          "type": "string",
+          "description": "Directory to run this command in (relative to the project root or absolute). Applies to this call only; the shell's current directory for later commands does not change."
         }
       }
     },
@@ -131,7 +136,7 @@
   "powershell": {
     "name": "powershell",
     "label": "powershell",
-    "description": "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
+    "description": "Execute a PowerShell command in the project root. Use workdir to run one command in another directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
     "promptSnippet": "Execute PowerShell commands",
     "promptGuidelines": [
       "You can inspect KIANA_* environment variables for current model and session details."
@@ -149,6 +154,10 @@
         "timeout": {
           "type": "number",
           "description": "Timeout in seconds (optional, default 120, maximum 600)"
+        },
+        "workdir": {
+          "type": "string",
+          "description": "Directory to run this command in (relative to the project root or absolute). Applies to this call only; the shell's current directory for later commands does not change."
         }
       }
     },
@@ -205,7 +214,7 @@
       "properties": {
         "path": {
           "type": "string",
-          "description": "Path to the file to edit (relative or absolute)"
+          "description": "Path to the file to edit (relative to the project root or absolute)"
         },
         "edits": {
           "type": "array",
@@ -252,7 +261,7 @@
       "properties": {
         "path": {
           "type": "string",
-          "description": "Path to the file to write (relative or absolute)"
+          "description": "Path to the file to write (relative to the project root or absolute)"
         },
         "content": {
           "type": "string",
@@ -282,7 +291,7 @@
         },
         "path": {
           "type": "string",
-          "description": "Directory or file to search (default: current directory)"
+          "description": "Directory or file to search (default: project root)"
         },
         "glob": {
           "type": "string",
@@ -324,7 +333,7 @@
         },
         "path": {
           "type": "string",
-          "description": "Directory to search in (default: current directory)"
+          "description": "Directory to search in (default: project root)"
         },
         "limit": {
           "type": "number",
@@ -343,7 +352,7 @@
       "properties": {
         "path": {
           "type": "string",
-          "description": "Directory to list (default: current directory)"
+          "description": "Directory to list (default: project root)"
         },
         "limit": {
           "type": "number",
@@ -362,7 +371,7 @@
       "properties": {
         "notebook_path": {
           "type": "string",
-          "description": "Path to the Jupyter notebook."
+          "description": "Path to the Jupyter notebook (relative to the project root or absolute)."
         },
         "cell_id": {
           "type": "string",

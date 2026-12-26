@@ -710,10 +710,13 @@ async fn abort_interrupts_pending_custom_operations() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn uses_ctx_cwd_when_provided() {
+async fn resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir");
     let argv_file = temp.path().join("argv.txt");
-    let definition = find_definition("/", None);
+    let definition = find_definition(project.to_string_lossy(), None);
     with_fake_tool(
         "fd",
         FAKE_FD,
@@ -725,7 +728,7 @@ async fn uses_ctx_cwd_when_provided() {
             execute(
                 &definition,
                 json!({ "pattern": "ctx-cwd-find.txt" }),
-                &TestContext::new(temp.path()),
+                &TestContext::new(&sub),
             )
             .await
             .expect("execute")
@@ -735,7 +738,7 @@ async fn uses_ctx_cwd_when_provided() {
     let argv = argv(&argv_file);
     assert_eq!(
         argv.last().map(String::as_str),
-        Some(temp.path().to_string_lossy().as_ref())
+        Some(project.to_string_lossy().as_ref())
     );
     // 默认输出（alpha.txt/beta.txt）相对搜索目录展示。
     assert_eq!(argv[argv.len() - 3], "--");
@@ -928,7 +931,7 @@ esac
         let result = execute(&rg_def, json!({ "pattern": "*.ts" }), &ctx)
             .await
             .expect("ripgrep exit 1 with empty stderr means no files found");
-        assert_eq!(text_output(&result), "No files found matching pattern");
+        assert_eq!(text_output(&result), "No files found matching pattern in .");
         assert_eq!(result.details, json!(null));
 
         // 路径过滤开启时同样按空结果处理。
@@ -950,7 +953,7 @@ esac
             .expect("filtered rg exit 1 with empty stderr is also an empty result");
         assert_eq!(
             text_output(&filtered_result),
-            "No files found matching pattern"
+            "No files found matching pattern in ."
         );
 
         // fd 退出码 1 即使 stderr 为空仍然报错，不能跟着放宽。
@@ -1122,7 +1125,7 @@ printf '%s\n' "$last/src/main.rs" "$last/src/lib.rs" "$last/src/nested/deep.rs" 
         let result = execute(&definition, json!({ "pattern": missing }), &ctx)
             .await
             .unwrap();
-        assert_eq!(text_output(&result), "No files found matching pattern");
+        assert_eq!(text_output(&result), "No files found matching pattern in .");
     }
 
     #[tokio::test]

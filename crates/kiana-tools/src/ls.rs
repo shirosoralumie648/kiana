@@ -17,20 +17,21 @@
 //! # notices 顺序（逐字）
 //!
 //! `[{limit} entries limit reached. Use limit={2*limit} for more]. [50.0KB limit reached]`
-//! ——两条用 `. ` 连接后包在 `[...]` 里；空目录（含 `limit: 0`）直接是 `(empty directory)`。
+//! ——两条用 `. ` 连接后包在 `[...]` 里；空目录（含 `limit: 0`）直接是
+//! `(empty directory: {目录})`，目录相对项目根显示。
 //!
 //! # 执行流程
 //!
 //! 1. `LsExecute::execute` 先看 `signal` 是否已经取消（是则 `Operation aborted`），
 //!    再把 JSON 反序列化为 `LsToolInput`；反序列化失败直接作为工具错误返回。
-//! 2. `run` 解析目录：`ctx.cwd()` 优先（占位上下文或空 cwd 时回落到创建工具时的
-//!    `cwd`），`path` 缺省为 `"."`，经 [`resolve_to_cwd`] 规范化。
+//! 2. `run` 解析目录：始终相对创建工具时的项目根 `cwd`（不跟随会话 shell cwd），
+//!    `path` 缺省为 `"."`，经 [`resolve_to_cwd`] 规范化。
 //! 3. 依次检查 [`LsOperations::exists`]（`Ok(false)` → `Path not found`）与
 //!    [`LsOperations::stat_is_directory`]（`Ok(false)` → `Not a directory`）；两个方法
 //!    返回的 `Err` 则只取 message 作为工具错误。
 //! 4. [`LsOperations::readdir`] 取回文件名后做大小写不敏感的稳定排序，再逐条 `stat`
 //!    决定是否加 `/`。条目数上限在 `stat` **之前**判断，达到上限后不会再触碰剩余条目。
-//! 5. 结果为空 → `(empty directory)`（`limit <= 0` 也走这里）。非空则 `join("\n")`，
+//! 5. 结果为空 → `(empty directory: {目录})`（`limit <= 0` 也走这里）。非空则 `join("\n")`，
 //!    用 [`truncate_head`] 按 50 KiB 字节上限截断（行数上限是 `MAX_SAFE_INTEGER`），
 //!    最后拼 notices 与 `details`。
 //!
@@ -40,7 +41,7 @@
 //!   错误也表现为 `Path not found`；`stat_is_directory` 的错误不会被这样吞掉，而是
 //!   原样成为工具错误。
 //! - 单个条目 `stat` 失败时该条目被静默跳过（不进入结果、不占用条目上限）；若所有
-//!   条目都失败，输出是 `(empty directory)` 而不是错误。
+//!   条目都失败，输出是 `(empty directory: {目录})` 而不是错误。
 //! - `limit` 不做 `max(1, …)` 归一化：0/负数直接得到空输出；小数用
 //!   `results.len() as f64 >= limit` 比较，`limit: 2.5` 会返回 3 条并触发通知
 //!   （`tests/ls.rs` 的 `fractional_limits_use_js_number_semantics`）。
@@ -69,8 +70,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
 use crate::find::PathFilter;
-use crate::path_utils::{path_exists, resolve_to_cwd};
-use crate::read::{ToolOperationError, effective_cwd};
+use crate::path_utils::{display_path_relative_to, path_exists, resolve_to_cwd};
+use crate::read::ToolOperationError;
 #[cfg(feature = "tui")]
 use crate::renderers::ls::ls_renderers;
 use crate::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, format_size, truncate_head};
@@ -235,7 +236,7 @@ pub fn ls_parameters_schema() -> JsonValue {
     serde_json::json!({
         "type": "object",
         "properties": {
-            "path": { "type": "string", "description": "Directory to list (default: current directory)" },
+            "path": { "type": "string", "description": "Directory to list (default: project root)" },
             "limit": { "type": "number", "description": "Maximum number of entries to return (default: 500)" }
         }
     })
@@ -281,8 +282,7 @@ fn js_number_text(value: f64) -> String {
 
 /// `ls` 的 `execute` 实现。
 struct LsExecute {
-    /// 创建工具时绑定的工作目录；占位上下文（`wrap_tool_definition` 无工厂）或
-    /// `ctx.cwd()` 为空时作为回退值。
+    /// 创建工具时绑定的项目根；所有相对路径都相对它解析，不跟随会话 shell cwd。
     cwd: String,
     /// 目录枚举实现；缺省时使用 `LocalLsOperations`。
     operations: Option<Arc<dyn LsOperations>>,
@@ -301,7 +301,7 @@ impl ToolDefinitionExecute for LsExecute {
         params: JsonValue,
         signal: Option<&'a CancellationToken>,
         _on_update: Option<kiana_agent_core::AgentToolUpdateCallback>,
-        ctx: Arc<dyn ExtensionToolContextApi>,
+        _ctx: Arc<dyn ExtensionToolContextApi>,
     ) -> kiana_agent_core::types::BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>>
     {
         Box::pin(async move {
@@ -322,9 +322,9 @@ impl ToolDefinitionExecute for LsExecute {
             match signal {
                 Some(token) => tokio::select! {
                     _ = token.cancelled() => Err(aborted_error()),
-                    result = self.run(input, &ctx) => result,
+                    result = self.run(input) => result,
                 },
-                None => self.run(input, &ctx).await,
+                None => self.run(input).await,
             }
         })
     }
@@ -335,15 +335,11 @@ impl LsExecute {
     ///
     /// 所有错误都是 [`AgentToolError`]（`message` 即模型可见文本）；成功时 `details`
     /// 只在命中条目上限或字节截断时非 `Null`。
-    async fn run(
-        &self,
-        input: LsToolInput,
-        ctx: &Arc<dyn ExtensionToolContextApi>,
-    ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+    async fn run(&self, input: LsToolInput) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
         // 阶段 1：解析目录与上限。`path` 缺省 "."；显式 `limit` 优先于配置默认值。
         let operations = self.operations.as_deref().unwrap_or(&LocalLsOperations);
         let dir_path =
-            path::resolve_directory(operations, input.path.as_deref(), ctx, &self.cwd).await?;
+            path::resolve_directory(operations, input.path.as_deref(), &self.cwd).await?;
         let effective_limit = input.limit.unwrap_or(self.max_entries as f64);
         if self
             .path_filter
@@ -419,13 +415,14 @@ impl LsExecute {
             results.push(format!("{entry}{suffix}"));
         }
 
-        // 阶段 5：空结果（空目录、limit <= 0，或所有条目都被 stat 跳过）返回固定文本；
+        // 阶段 5：空结果（空目录、limit <= 0，或所有条目都被 stat 跳过）写明目录；
         // 此时 `details` 为 `Null`。
         if results.is_empty() {
+            let display_dir = display_path_relative_to(&dir_path, &self.cwd);
             return Ok(AgentToolResult {
                 content: vec![UserContentBlock::Text(TextContent {
                     kind_text: TextKind::Text,
-                    text: "(empty directory)".to_string(),
+                    text: format!("(empty directory: {display_dir})"),
                     text_signature: None,
                 })],
                 details: JsonValue::Null,

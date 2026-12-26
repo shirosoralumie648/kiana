@@ -561,9 +561,18 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 会话通过 `BashToolOptions.shell_cwd` 将状态注入内建 `bash`，并通过
 `ExtensionRunner::set_shell_cwd` 绑定到扩展的 `RunnerCore::cwd()`。
 
-工具调用优先采用显式指定的作用域 cwd，其次是 `ShellCwdState` 的当前目录，最后是构造时的 cwd。
-会话 cwd 超出允许根或已失效时重置为会话启动目录。`shell.persistCwd=false` 时每条命令独立处理目录变化。
+文件工具（`read`、`write`、`edit`、`notebook_edit`、`apply_patch`、`grep`、`find`、`ls`）在构造时
+记录项目根，之后始终相对该目录解析路径，不跟随 `ShellCwdState` 的当前目录。子代理按子代理
+工作区构造这些工具并设置同值的作用域 cwd。权限检查对文件工具使用同一项目根；对 `bash` 使用
+本次调用的 `workdir`（相对项目根解析），未指定时使用 `ShellCwdState` 的当前目录。
+
+内建 `bash` 和 `powershell` 接受一次性的 `workdir` 参数，只影响本次命令，不写回持久 cwd。
+`bash` 命令改变持久 cwd 时，结果末尾注明新的当前目录；超出允许根或已失效时重置为会话启动目录并提示
+已重置。`powershell` 始终在项目根运行，不保持持久目录。`shell.persistCwd=false` 时每条命令独立处理目录变化。
 恢复会话时以会话记录的启动目录新建 cwd 状态。
+
+扩展和 SDK 通过 `RunnerCore::cwd()` / `ctx.cwd()` 观察到的目录仍跟随 `ShellCwdState`，不受
+内置文件工具改动影响。切换整个会话的工作目录不在该机制范围内。
 
 ### 4.12 Hook 内容审批
 

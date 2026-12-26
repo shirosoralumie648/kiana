@@ -1,7 +1,7 @@
 //! core/tools/write.ts。
 //!
 //! `write` 工具：在 [`crate::file_mutation_queue::try_with_file_mutation_queue`] 里
-//! `mkdir -p` + 覆盖写，成功文案使用**原始** `path` 参数（不是绝对路径）。
+//! `mkdir -p` + 覆盖写，成功文案使用相对项目根的实际路径（项目外保持绝对路径）。
 //!
 //! `realpath` key 计算失败（TS 里 `getMutationQueueKey` 的 rethrow）会在 `mkdir` 之前
 //! 直接以 Node 的原始文案失败。
@@ -23,13 +23,12 @@
 //!
 //! 1. 把参数反序列化成 [`WriteToolInput`]（`path`/`content` 都是必填字符串），失败文本原样
 //!    成为工具错误消息；
-//! 2. `effective_cwd` 优先取扩展上下文里的 cwd；占位上下文或空 cwd 回落到创建工具时传入的
-//!    cwd；
+//! 2. 始终使用创建工具时传入的项目根，不跟随扩展上下文里的 shell cwd；
 //! 3. `resolve_to_cwd` 把 `path` 解析成绝对路径（`~` 展开、Unicode 空格归一、去 `@` 前缀），
 //!    `dirname` 取父目录；
 //! 4. 在 [`try_with_file_mutation_queue`] 里按该绝对路径排队：mkdir → 写文件；在第一次
 //!    mkdir 之前、mkdir 之后与写文件之后各检查一次取消信号；
-//! 5. 成功结果只有一条文本 `Successfully wrote to {原始 path}`，`details` 为 JSON `null`。
+//! 5. 成功结果只有一条文本 `Successfully wrote to {相对项目根的实际路径}`，`details` 为 JSON `null`。
 //!
 //! # 失败模式
 //!
@@ -45,9 +44,9 @@
 //!
 //! # 注意事项
 //!
-//! 成功文案使用的是**原始** `path` 参数而不是解析后的绝对路径；改动它会让测试与 TS 输出
-//! 不一致。默认实现（[`LocalWriteOperations`]）的写文件是全量覆盖（`File::create` 截断已有
-//! 内容），不是增量编辑；自定义 [`WriteOperations`] 可以自行决定语义。
+//! 成功文案使用解析后相对项目根的实际路径，项目外路径保持绝对路径。默认实现
+//! （[`LocalWriteOperations`]）的写文件是全量覆盖（`File::create` 截断已有内容），不是增量
+//! 编辑；自定义 [`WriteOperations`] 可以自行决定语义。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,9 +62,9 @@ use tokio_util::sync::CancellationToken;
 use crate::definition::wrap_tool_definition;
 use crate::diff_presenter::{DiffPresentRequest, DiffPresenter, confirm_diff};
 use crate::file_mutation_queue::try_with_file_mutation_queue;
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::{display_path_relative_to, resolve_to_cwd};
 use crate::read::{
-    PriorReadStatus, ReadScope, ReadStateRegistry, ToolOperationError, effective_cwd,
+    PriorReadStatus, ReadScope, ReadStateRegistry, ToolOperationError,
     file_changed_since_read_error, fingerprint_bytes, prior_read_verification_error,
     read_before_write_error, read_not_text_error, sandbox_denied_error, write_file_bytes,
 };
@@ -185,7 +184,7 @@ pub fn write_parameters_schema() -> JsonValue {
         "type": "object",
         "required": ["path", "content"],
         "properties": {
-            "path": { "type": "string", "description": "Path to the file to write (relative or absolute)" },
+            "path": { "type": "string", "description": "Path to the file to write (relative to the project root or absolute)" },
             "content": { "type": "string", "description": "Content to write to the file" }
         }
     })
@@ -419,7 +418,7 @@ impl ToolDefinitionExecute for WriteExecute {
             let content = input.content;
             // 阶段 2：确定 cwd 与目标绝对路径。resolve_to_cwd 是纯词法解析，不要求文件存在。
             let read_state = self.read_state.for_context(ctx.as_ref());
-            let cwd = effective_cwd(&ctx, &self.cwd);
+            let cwd = self.cwd.clone();
             let remote = self.operations.remote();
             let absolute_path = if let Some(remote) = remote {
                 remote.resolve_path(&path).await.map_err(operation_error)?
@@ -487,8 +486,9 @@ impl ToolDefinitionExecute for WriteExecute {
                 read_state.record_write(&real_path, content.as_bytes(), true);
                 check_abort(signal)?;
 
+                let display_path = display_path_relative_to(&absolute_path, &cwd);
                 let mut result =
-                    crate::placeholder_guard::build_write_result(&path, fallback, &extra);
+                    crate::placeholder_guard::build_write_result(&display_path, fallback, &extra);
                 crate::lsp::edit_diagnostics::append_diagnostics(
                     self.diagnostics_on_edit.as_ref(),
                     &mut result,

@@ -30,7 +30,14 @@ impl AgentSession {
         move |tool, args, resolved_command| {
             let core = core.upgrade()?;
             Some(if resolved_command && tool == "bash" {
-                PermissionRequest::from_tool_call(tool, &args, core.bash_cwd_for_spawn())
+                let cwd = Core::permission_shell_workdir(
+                    tool,
+                    true,
+                    &args,
+                    &core.permission_project_root(),
+                )
+                .unwrap_or_else(|| core.bash_cwd_for_spawn());
+                PermissionRequest::from_tool_call(tool, &args, cwd)
             } else {
                 core.tool_permission_request(tool, args)
             })
@@ -285,8 +292,10 @@ impl Core {
             .flatten();
         let args = Self::tool_permission_args(tool_name, builtin, args, shell_prefix.as_deref());
         if let Some(remote) = self.remote_tools.as_ref().filter(|_| builtin) {
-            let mut request =
-                PermissionRequest::from_tool_call_with(tool_name, &args, remote.cwd(), true);
+            let cwd =
+                Self::permission_shell_workdir(tool_name, true, &args, Path::new(remote.cwd()))
+                    .unwrap_or_else(|| PathBuf::from(remote.cwd()));
+            let mut request = PermissionRequest::from_tool_call_with(tool_name, &args, cwd, true);
             if matches!(
                 tool_name,
                 "read" | "write" | "edit" | "ls" | "find" | "grep"
@@ -296,12 +305,57 @@ impl Core {
             }
             return request.with_remote();
         }
-        let cwd = if builtin {
+        let cwd = self.permission_request_cwd(tool_name, builtin, &args);
+        PermissionRequest::from_tool_call_with(tool_name, &args, cwd, builtin)
+    }
+
+    /// 文件工具和权限检查使用的项目根：活动作用域覆盖优先，否则为会话工作区执行目录。
+    pub(crate) fn permission_project_root(&self) -> PathBuf {
+        kiana_extensions::current_cwd_override()
+            .unwrap_or_else(|| PathBuf::from(self.workspace_execution_cwd()))
+    }
+
+    /// 内建 shell 工具本次调用的 `workdir`（相对项目根解析）；未指定时返回 `None`。
+    pub(crate) fn permission_shell_workdir(
+        tool_name: &str,
+        builtin: bool,
+        args: &JsonValue,
+        project_root: &Path,
+    ) -> Option<PathBuf> {
+        if !builtin || !matches!(tool_name, "bash" | "powershell") {
+            return None;
+        }
+        let workdir = args
+            .get("workdir")
+            .and_then(JsonValue::as_str)
+            .filter(|workdir| !workdir.is_empty())?;
+        Some(kiana_tools::path_utils::resolve_to_cwd(
+            workdir,
+            &project_root.to_string_lossy(),
+        ))
+    }
+
+    /// 权限请求解析出的实际执行目录：文件工具固定项目根，bash 无 `workdir` 时跟随 shell 当前目录。
+    pub(crate) fn permission_request_cwd(
+        &self,
+        tool_name: &str,
+        builtin: bool,
+        args: &JsonValue,
+    ) -> PathBuf {
+        let project_root = self.permission_project_root();
+        if let Some(workdir) =
+            Self::permission_shell_workdir(tool_name, builtin, args, &project_root)
+        {
+            return workdir;
+        }
+        if !builtin {
+            return PathBuf::from(&self.cwd);
+        }
+        if tool_name == "bash" {
             kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())
         } else {
-            PathBuf::from(&self.cwd)
-        };
-        PermissionRequest::from_tool_call_with(tool_name, &args, cwd, builtin)
+            project_root
+        }
     }
 
     /// 合并后检查由会话自己的内建 shell 执行，不经过可能覆盖 `bash` 的扩展工具。
