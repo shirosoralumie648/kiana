@@ -1076,4 +1076,140 @@ esac
             assert_eq!(fd_out, expected, "fd fixture pattern={pattern}");
         }
     }
+
+    #[tokio::test]
+    async fn ripgrep_fallback_matches_absolute_globs_against_full_paths() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        for file in [
+            "src/main.rs",
+            "src/lib.rs",
+            "src/nested/deep.rs",
+            "other/readme.md",
+        ] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+
+        let rg_script = r#"#!/bin/sh
+for last; do :; done
+printf '%s\n' "$last/src/main.rs" "$last/src/lib.rs" "$last/src/nested/deep.rs" "$last/other/readme.md"
+"#;
+        let bin_dir = root.join("bin-rg");
+        write_bin(&bin_dir, "rg", rg_script);
+
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(root);
+        let definition = find_with_tools_env(root, &bin_dir);
+
+        let direct = format!("{}/src/*.rs", root.display());
+        let result = execute(&definition, json!({ "pattern": direct }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(text_output(&result), "src/lib.rs\nsrc/main.rs");
+
+        let recursive = format!("{}/src/**/*.rs", root.display());
+        let result = execute(&definition, json!({ "pattern": recursive }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            text_output(&result),
+            "src/lib.rs\nsrc/main.rs\nsrc/nested/deep.rs"
+        );
+
+        let missing = format!("{}/missing/*.rs", root.display());
+        let result = execute(&definition, json!({ "pattern": missing }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(text_output(&result), "No files found matching pattern");
+    }
+
+    #[tokio::test]
+    async fn ripgrep_fallback_matches_bang_and_hash_prefixed_literal_filenames() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let all_files = [
+            "!note.txt",
+            "#note.txt",
+            "note.txt",
+            "other.txt",
+            "sub/!note.txt",
+            "sub/#note.txt",
+        ];
+        for file in all_files {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+
+        let rg_script = format!(
+            "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' {}\n",
+            all_files
+                .iter()
+                .map(|file| format!("\"$last/{file}\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let bin_dir = root.join("bin-rg");
+        write_bin(&bin_dir, "rg", &rg_script);
+
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(root);
+        let definition = find_with_tools_env(root, &bin_dir);
+
+        for (pattern, expected) in [
+            ("!note.txt", "!note.txt\nsub/!note.txt"),
+            ("#note.txt", "#note.txt\nsub/#note.txt"),
+        ] {
+            let result = execute(&definition, json!({ "pattern": pattern }), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(text_output(&result), expected, "pattern={pattern}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ripgrep_fallback_lists_symlinked_files_without_following_symlinked_dirs() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("dir_target")).unwrap();
+        std::fs::write(root.join("target.txt"), "x").unwrap();
+        std::fs::write(root.join("dir_target/secret.json"), "x").unwrap();
+        std::os::unix::fs::symlink("target.txt", root.join("config.json")).unwrap();
+        std::os::unix::fs::symlink("../target.txt", root.join("dir_target/nested_link.json"))
+            .unwrap();
+        std::os::unix::fs::symlink("dir_target", root.join("linked_dir")).unwrap();
+
+        // 真实 `rg --files` 不列出符号链接条目，也不会进入符号链接目录。
+        let rg_script = r#"#!/bin/sh
+for last; do :; done
+printf '%s\n' "$last/target.txt" "$last/dir_target/secret.json"
+"#;
+        let bin_dir = root.join("bin-rg");
+        write_bin(&bin_dir, "rg", rg_script);
+
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(root);
+        let definition = find_with_tools_env(root, &bin_dir);
+
+        let result = execute(&definition, json!({ "pattern": "*.json" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            text_output(&result),
+            "config.json\ndir_target/nested_link.json\ndir_target/secret.json"
+        );
+
+        // rg 没有任何常规文件输出时以 1 退出，补充扫描到的符号链接仍要返回。
+        let exit_one_bin = root.join("bin-rg-exit1");
+        write_bin(&exit_one_bin, "rg", "#!/bin/sh\nexit 1\n");
+        let exit_one_def = find_with_tools_env(root, &exit_one_bin);
+        let exit_one_result = execute(&exit_one_def, json!({ "pattern": "*.json" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            text_output(&exit_one_result),
+            "config.json\ndir_target/nested_link.json"
+        );
+    }
 }

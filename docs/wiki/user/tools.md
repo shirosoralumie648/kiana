@@ -294,7 +294,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 - 默认按修改时间倒序返回，mtime 相同时按路径排序。`tools.find.sort` 支持 `mtime`（默认）和 `path`（路径顺序）。
 - `tools.find.maxScanEntries` 默认是 10000，用于限制 mtime 排序前收集的匹配项。超过阈值时退回按路径排序并给出提示。提高调用的 `limit` 可扩大候选收集范围。
 - 排序后应用 `limit`（默认 1000），文本输出另受 50 KiB 上限限制。
-- 默认实现优先调用 `fd`（本地找不到时尝试下载）。没有 `fd` 时自动改用 `rg`（ripgrep）列文件（`rg --files`，遵守 `.gitignore` 并排除 `.git` 内部文件），再按文件名 glob 匹配，忽略规则与排序、截断结果同 `fd` 一致；大小写规则也与 `fd` 默认一致（模式不含大写字母时大小写不敏感，含大写字母时大小写敏感）；没有匹配文件时返回 `No files found matching pattern`（`rg` 此时退出码为 1、stderr 为空，不当作错误）。有 `fd` 和只有 `rg` 两种环境下同一 glob 的结果相同。
+- 默认实现优先调用 `fd`（本地找不到时尝试下载）。没有 `fd` 时自动改用 `rg`（ripgrep）列文件（`rg --files`，遵守 `.gitignore` 并排除 `.git` 内部文件），再按文件名 glob 匹配，忽略规则与排序、截断结果同 `fd` 一致；大小写规则也与 `fd` 默认一致（模式不含大写字母时大小写不敏感，含大写字母时大小写敏感）；以 `/` 开头的绝对 glob 按完整路径匹配，以 `!` 或 `#` 开头的模式按字面文件名匹配；回退会补上 `rg --files` 不列出的符号链接条目，但不会进入符号链接目录；没有匹配文件时返回 `No files found matching pattern`（`rg` 此时退出码为 1、stderr 为空，不当作错误）。有 `fd` 和只有 `rg` 两种环境下同一 glob 的结果相同。
 - `fd` 和 `rg` 都没有（且无法下载）时，错误里给出安装方法（如 `apt install fd-find ripgrep`、`brew install fd ripgrep`、`cargo install fd-find ripgrep`）并提示可以先使用 `ls` 工具列目录。
 
 **迁移**　旧脚本若依赖路径顺序，设置 `"tools": {"find": {"sort": "path"}}`。默认改为 mtime 倒序后，即使 glob 和 `limit` 相同，第一页也可能含不同文件。

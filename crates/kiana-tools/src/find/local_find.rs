@@ -92,6 +92,174 @@ fn retain_limit(options: &FindToolOptions, effective_limit: f64) -> usize {
     }
 }
 
+/// 返回 `path` 所在的文件系统根（Unix 为 `/`，Windows 为盘符根）。
+fn filesystem_root(path: &Path) -> PathBuf {
+    path.ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.is_absolute())
+        .last()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// `OverrideBuilder` 按 gitignore 行语法解析 glob：行首 `!` 表示排除、`#` 表示注释；
+/// 文件名 glob 里它们是字面量，转义后 `ignore` 会去掉反斜杠并按普通 glob 匹配。
+fn escape_override_glob(glob: &str) -> String {
+    if glob.starts_with('!') || glob.starts_with('#') {
+        format!("\\{glob}")
+    } else {
+        glob.to_string()
+    }
+}
+
+fn build_override_matcher(
+    root: &Path,
+    glob: &str,
+    case_insensitive: bool,
+) -> Result<ignore::overrides::Override, AgentToolError> {
+    let invalid = |error: ignore::Error| tool_error(format!("Invalid glob pattern: {error}"));
+    let mut builder = ignore::overrides::OverrideBuilder::new(root);
+    // Find 工具不暴露 `-s`/`-i` 参数；与 fd 默认 smart-case 保持一致：模式含大写字母时
+    // 区分大小写，否则不区分。必须在 add 之前设置，case_insensitive 只影响之后加入的 glob。
+    builder
+        .case_insensitive(case_insensitive)
+        .map_err(invalid)?;
+    builder.add(&escape_override_glob(glob)).map_err(invalid)?;
+    builder.build().map_err(invalid)
+}
+
+fn push_candidate(
+    search_path: &Path,
+    retain_limit: usize,
+    candidates: &mut BinaryHeap<FindMatch>,
+    path: &str,
+    original: &std::ffi::OsStr,
+) {
+    let search_path_text = search_path.to_string_lossy();
+    let candidate = FindMatch {
+        display: relativize_find_result_path(path, &search_path_text, platform_path_module()),
+        absolute: search_path.join(original),
+    };
+    if candidates.len() < retain_limit {
+        candidates.push(candidate);
+    } else if let Some(mut largest) = candidates.peek_mut()
+        && candidate < *largest
+    {
+        *largest = candidate;
+    }
+}
+
+fn record_line_candidate(
+    execute: &FindExecute,
+    search_path: &Path,
+    matcher: &PathMatcher<'_>,
+    retain_limit: usize,
+    candidates: &mut BinaryHeap<FindMatch>,
+    matched: &mut usize,
+    line: &[u8],
+) {
+    let raw = String::from_utf8_lossy(line);
+    if !matcher.accepts(&raw, search_path) {
+        return;
+    }
+    let path = if let Some(filter) = &execute.options.path_filter {
+        if std::str::from_utf8(line).is_err()
+            || !path_passes_filter(filter, search_path, Path::new(raw.as_ref()))
+        {
+            return;
+        }
+        raw.as_ref()
+    } else {
+        kiana_json::js_string::js_trim(&raw)
+    };
+    if path.is_empty() {
+        return;
+    }
+    *matched += 1;
+    #[cfg(unix)]
+    let original = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(line)
+    };
+    #[cfg(not(unix))]
+    let original = std::ffi::OsStr::new(raw.as_ref());
+    push_candidate(search_path, retain_limit, candidates, path, original);
+}
+
+fn record_supplemental_candidate(
+    execute: &FindExecute,
+    search_path: &Path,
+    matcher: &PathMatcher<'_>,
+    retain_limit: usize,
+    candidates: &mut BinaryHeap<FindMatch>,
+    matched: &mut usize,
+    path: &Path,
+) {
+    let raw = path.to_string_lossy();
+    if !matcher.accepts(&raw, search_path) {
+        return;
+    }
+    let text = if let Some(filter) = &execute.options.path_filter {
+        let Some(text) = path.to_str() else {
+            return;
+        };
+        if !path_passes_filter(filter, search_path, Path::new(text)) {
+            return;
+        }
+        text
+    } else {
+        raw.as_ref()
+    };
+    if text.is_empty() {
+        return;
+    }
+    *matched += 1;
+    let original = path.as_os_str();
+    push_candidate(search_path, retain_limit, candidates, text, original);
+}
+
+/// `rg --files` 默认不列出符号链接文件；单独用 `ignore` 的遍历补上链接条目。
+/// `follow_links(false)` 只报告链接本身，不进入链接指向的目录；隐藏文件、忽略规则和
+/// `--no-require-git` 与传给 `rg` 的参数保持一致。
+async fn collect_symlink_entries(
+    search_path: &Path,
+    inside_git_repo: bool,
+    signal: Option<&CancellationToken>,
+) -> Result<Vec<PathBuf>, AgentToolError> {
+    let root = search_path.to_path_buf();
+    let cancel = signal.cloned();
+    let task = tokio::task::spawn_blocking(move || {
+        let walk = ignore::WalkBuilder::new(&root)
+            .hidden(false)
+            .follow_links(false)
+            .require_git(inside_git_repo)
+            .add_custom_ignore_filename(".rgignore")
+            .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
+            .build();
+        let mut symlinks = Vec::new();
+        for entry in walk {
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return None;
+            }
+            let Ok(entry) = entry else { continue };
+            if entry.depth() > 0
+                && entry
+                    .file_type()
+                    .is_some_and(|file_type| file_type.is_symlink())
+            {
+                symlinks.push(entry.into_path());
+            }
+        }
+        Some(symlinks)
+    });
+    match abortable(task, signal).await {
+        Some(Ok(Some(symlinks))) => Ok(symlinks),
+        Some(Ok(None)) | None => Err(tool_error("Operation aborted")),
+        Some(Err(error)) => Err(tool_error(format!(
+            "Failed to scan symlinked files: {error}"
+        ))),
+    }
+}
+
 struct Collected {
     candidates: Vec<FindMatch>,
     matched: usize,
@@ -102,21 +270,33 @@ struct Collected {
 
 enum PathMatcher<'a> {
     Fd,
-    Rg(&'a ignore::overrides::Override),
+    Rg {
+        matcher: &'a ignore::overrides::Override,
+        absolute: bool,
+    },
 }
 
 impl PathMatcher<'_> {
-    /// 判断一行输出是否是应保留的候选；返回原始路径（供 `absolute` / `display` 使用）。
+    /// 判断一条候选路径是否应保留。
     fn accepts(&self, raw: &str, search_path: &Path) -> bool {
         match self {
             Self::Fd => true,
-            Self::Rg(matcher) => {
+            Self::Rg { matcher, absolute } => {
                 let candidate = Path::new(raw);
                 let relative = candidate.strip_prefix(search_path).unwrap_or(candidate);
                 if relative.components().any(|part| part.as_os_str() == ".git") {
                     return false;
                 }
-                matcher.matched(relative, false).is_whitelist()
+                let matched = if *absolute {
+                    if candidate.is_absolute() {
+                        matcher.matched(candidate, false)
+                    } else {
+                        matcher.matched(search_path.join(candidate), false)
+                    }
+                } else {
+                    matcher.matched(relative, false)
+                };
+                matched.is_whitelist()
             }
         }
     }
@@ -125,7 +305,8 @@ impl PathMatcher<'_> {
 /// spawn 子进程并收集 stdout（fd 与 rg 回退共用）。
 ///
 /// `filtered` 为真时按 NUL 分隔并用 `path_filter` 检查（含父目录）；stderr 由独立任务
-/// 同时读空；取消时 `start_kill` 后仍等待 `wait()` 回收子进程。
+/// 同时读空；取消时 `start_kill` 后仍等待 `wait()` 回收子进程。`supplemental` 是
+/// 子进程没有枚举到的候选路径（rg 不列出符号链接文件），同样经过 matcher 和过滤器。
 async fn spawn_and_collect(
     program: &str,
     binary: &str,
@@ -133,6 +314,7 @@ async fn spawn_and_collect(
     execute: &FindExecute,
     search_path: &Path,
     matcher: PathMatcher<'_>,
+    supplemental: &[PathBuf],
     effective_limit: f64,
     signal: Option<&CancellationToken>,
 ) -> Result<Collected, AgentToolError> {
@@ -172,49 +354,15 @@ async fn spawn_and_collect(
             }
             line = lines.next_bytes(filtered) => {
                 match line {
-                    Ok(Some(line)) => {
-                        let raw = String::from_utf8_lossy(&line);
-                        if !matcher.accepts(&raw, search_path) {
-                            continue;
-                        }
-                        let path = if let Some(filter) = &execute.options.path_filter {
-                            if std::str::from_utf8(&line).is_err()
-                                || !path_passes_filter(filter, search_path, Path::new(raw.as_ref()))
-                            {
-                                continue;
-                            }
-                            raw.as_ref()
-                        } else {
-                            kiana_json::js_string::js_trim(&raw)
-                        };
-                        if path.is_empty() {
-                            continue;
-                        }
-                        matched += 1;
-                        #[cfg(unix)]
-                        let original = {
-                            use std::os::unix::ffi::OsStrExt;
-                            std::ffi::OsStr::from_bytes(&line)
-                        };
-                        #[cfg(not(unix))]
-                        let original = std::ffi::OsStr::new(raw.as_ref());
-                        let search_path_text = search_path.to_string_lossy();
-                        let path = FindMatch {
-                            display: relativize_find_result_path(
-                                path,
-                                &search_path_text,
-                                platform_path_module(),
-                            ),
-                            absolute: search_path.join(original),
-                        };
-                        if candidates.len() < retain_limit {
-                            candidates.push(path);
-                        } else if let Some(mut largest) = candidates.peek_mut()
-                            && path < *largest
-                        {
-                            *largest = path;
-                        }
-                    }
+                    Ok(Some(line)) => record_line_candidate(
+                        execute,
+                        search_path,
+                        &matcher,
+                        retain_limit,
+                        &mut candidates,
+                        &mut matched,
+                        &line,
+                    ),
                     Ok(None) | Err(_) => break,
                 }
             }
@@ -233,11 +381,34 @@ async fn spawn_and_collect(
         Some(task) => task.await.unwrap_or_default(),
         None => String::new(),
     };
+    let exit_code = status.ok().and_then(|status| status.code());
+    // rg 只有正常结束（0，或空 stderr 的 1=没有常规文件匹配）时才补符号链接；
+    // 出错时不拿补充结果掩盖 rg 的失败。
+    let supplement_ok = program != "ripgrep"
+        || exit_code == Some(0)
+        || (exit_code == Some(1) && kiana_json::js_string::js_trim(&stderr).is_empty());
+    if !aborted && supplement_ok {
+        for path in supplemental {
+            if signal.is_some_and(CancellationToken::is_cancelled) {
+                aborted = true;
+                break;
+            }
+            record_supplemental_candidate(
+                execute,
+                search_path,
+                &matcher,
+                retain_limit,
+                &mut candidates,
+                &mut matched,
+                path,
+            );
+        }
+    }
     Ok(Collected {
         candidates: candidates.into_vec(),
         matched,
         stderr,
-        exit_code: status.ok().and_then(|status| status.code()),
+        exit_code,
         aborted,
     })
 }
@@ -323,6 +494,7 @@ async fn run_fd(
         execute,
         search_path,
         PathMatcher::Fd,
+        &[],
         effective_limit,
         signal,
     )
@@ -346,24 +518,21 @@ async fn run_rg_fallback(
     signal: Option<&CancellationToken>,
     effective_limit: f64,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-    let mut builder = ignore::overrides::OverrideBuilder::new(search_path);
     let glob = if input.pattern.contains('/') {
         full_path_glob(&input.pattern)
     } else {
         input.pattern.clone()
     };
-    // Find 工具不暴露 `-s`/`-i` 参数；与 fd 默认 smart-case 保持一致：模式含大写字母时
-    // 区分大小写，否则不区分。必须在 add 之前设置，case_insensitive 只影响之后加入的 glob。
+    // 绝对 glob 按完整路径匹配（与 fd --full-path 一致）；以文件系统根为 matcher root，
+    // 这样 candidate 的前缀不会被 search_path 截掉。相对 glob 仍按搜索根相对路径匹配。
+    let absolute = glob.starts_with('/');
+    let matcher_root = if absolute {
+        filesystem_root(search_path)
+    } else {
+        search_path.to_path_buf()
+    };
     let case_insensitive = !input.pattern.chars().any(char::is_uppercase);
-    builder
-        .case_insensitive(case_insensitive)
-        .map_err(|error| tool_error(format!("Invalid glob pattern: {error}")))?;
-    builder
-        .add(&glob)
-        .map_err(|error| tool_error(format!("Invalid glob pattern: {error}")))?;
-    let glob_matcher = builder
-        .build()
-        .map_err(|error| tool_error(format!("Invalid glob pattern: {error}")))?;
+    let glob_matcher = build_override_matcher(&matcher_root, &glob, case_insensitive)?;
 
     let mut args: Vec<String> = [
         "--no-config",
@@ -390,6 +559,7 @@ async fn run_rg_fallback(
     // rg --files 不支持位置 pattern 参数，只把搜索根传给它；文件名 glob 在本地匹配。
     args.push("--".to_string());
     args.push(search_path.to_string_lossy().into_owned());
+    let supplemental = collect_symlink_entries(search_path, inside_git_repo, signal).await?;
 
     let collected = spawn_and_collect(
         "ripgrep",
@@ -397,7 +567,11 @@ async fn run_rg_fallback(
         &args,
         execute,
         search_path,
-        PathMatcher::Rg(&glob_matcher),
+        PathMatcher::Rg {
+            matcher: &glob_matcher,
+            absolute,
+        },
+        &supplemental,
         effective_limit,
         signal,
     )
