@@ -96,7 +96,7 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 | Flag | 取值 | 行为 |
 | --- | --- | --- |
 | `--continue`, `-c` | 无 | 打开会话目录中属于当前 cwd 且 mtime 最新的会话。没有匹配项则新建 |
-| `--resume`, `-r` | 无 | 打开会话选择器；取消时打印 `No session selected` 并以 `0` 退出 |
+| `--resume`, `-r` | 无 | 打开会话选择器；取消时打印 `No session selected` 并以 `0` 退出。stdout 不是终端时改为输出当前项目的会话文字清单（`ID`、`TITLE`、`UPDATED`、`MESSAGES`），并提示用 `kiana --session <id>` 打开 |
 | `--session <path 或 id>` | 会话文件路径或部分 UUID | 按下面“解析顺序”打开 |
 | `--session-id <id>` | 精确的项目会话 ID | 已存在则打开；不存在则警告后按该 ID 新建 |
 | `--fork <path 或 id>` | 会话文件路径或部分 UUID | 复制源会话为新会话 |

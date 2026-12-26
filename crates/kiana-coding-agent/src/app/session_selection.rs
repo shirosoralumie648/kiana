@@ -7,8 +7,9 @@ use crate::cli::session_picker::select_session;
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use kiana_config::settings::SettingsManager;
 use kiana_core::config::ENV_SESSION_DIR;
-use kiana_session_core::session_manager::{NewSessionOptions, SessionManager};
+use kiana_session_core::session_manager::{NewSessionOptions, SessionInfo, SessionManager};
 use kiana_tui::theme::stop_theme_watcher;
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 /// `ResolvedSession`。
@@ -318,6 +319,11 @@ async fn resume_session(
     settings_manager: &SettingsManager,
     output: &Output,
 ) -> CliResult<SessionManager> {
+    // stdout 不是终端（或测试捕获输出）时打不开会话选择 TUI，改输出当前项目的文字
+    // 会话清单；`--mode json/rpc` 下 stdout 已被协议接管，清单会写到 stderr。
+    if output.is_capture() || !std::io::stdout().is_terminal() {
+        return resume_session_without_tty(cwd, session_dir, output).await;
+    }
     let current_cwd = cwd.to_string();
     let current_session_dir = session_dir.map(str::to_string);
     let current_loader_cwd = current_cwd.clone();
@@ -361,6 +367,60 @@ async fn resume_session(
         return Err(CliExit::new(0));
     };
     open_session_or_exit(&selected_path, session_dir, output)
+}
+
+/// 非终端下的 `--resume`：列出当前项目会话后以退出码 0 结束，不创建选择器。
+async fn resume_session_without_tty(
+    cwd: &str,
+    session_dir: Option<&str>,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    let sessions = SessionManager::list(cwd, session_dir, None, None)
+        .await
+        .map_err(|error| report_list_error(output, &error))?;
+    write_session_list(&sessions, output);
+    output.write_line_stdout("Use \"kiana --session <id>\" to open a session.");
+    Err(CliExit::new(0))
+}
+
+/// 把会话信息渲染成纯文字表格；控制字符会转义，避免破坏终端/日志。
+fn write_session_list(sessions: &[SessionInfo], output: &Output) {
+    if sessions.is_empty() {
+        output.write_line_stdout("No sessions");
+        return;
+    }
+    output.write_line_stdout("ID\tTITLE\tUPDATED\tMESSAGES");
+    for session in sessions {
+        let title = session
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(session.first_message.as_str());
+        let updated = if session.modified.is_finite() {
+            kiana_ai::model_catalog::js_date_to_iso_string(session.modified as i64)
+        } else {
+            "-".to_string()
+        };
+        output.write_line_stdout(&format!(
+            "{}\t{}\t{}\t{}",
+            escape_cell(&session.id),
+            escape_cell(title),
+            updated,
+            session.message_count,
+        ));
+    }
+}
+
+fn escape_cell(value: &str) -> String {
+    let mut text = String::new();
+    for character in value.chars() {
+        if character.is_control() {
+            text.extend(character.escape_default());
+        } else {
+            text.push(character);
+        }
+    }
+    text
 }
 
 /// `Error: {message}` 并返回退出码 1。

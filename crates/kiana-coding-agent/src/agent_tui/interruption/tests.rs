@@ -225,6 +225,59 @@ async fn narrow_36x9_and_36x7_show_and_hit_all_three_buttons() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn turn_completion_clears_stopping_notice_only() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let (session, _file) = open_interrupted_session(dir.path()).await;
+            let services = AgentSessionServices {
+                cwd: session.session_cwd(),
+                agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+                model_runtime: session.model_runtime().clone(),
+                settings_manager: session.settings_manager(),
+                effective_env: None,
+                resource_loader: session.resource_loader(),
+                diagnostics: Vec::new(),
+            };
+            let runtime = Rc::new(
+                kiana_session::agent_session_runtime::AgentSessionRuntime::new(
+                    session.clone(),
+                    services,
+                    std::sync::Arc::new(|_| unreachable!()),
+                    Vec::new(),
+                    None,
+                ),
+            );
+            let mut rpc = Rpc::detached_for_test(runtime);
+            let mut ui = Ui::new(
+                session.clone(),
+                launch_for(session.session_cwd().as_str()),
+                false,
+            );
+
+            ui.events.start("session-under-test", "turn-1");
+            ui.notice = "正在停止…".into();
+            ui.receive(&mut rpc, json!({"type":"agent_settled","aborted":true}))
+                .await
+                .unwrap();
+            assert!(
+                ui.notice.is_empty(),
+                "stopping notice was not cleared: {}",
+                ui.notice
+            );
+
+            ui.events.start("session-under-test", "turn-2");
+            ui.notice = "别的提示".into();
+            ui.receive(&mut rpc, json!({"type":"agent_settled","aborted":true}))
+                .await
+                .unwrap();
+            assert_eq!(ui.notice, "别的提示");
+            session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn auto_resume_ready_respects_pause_draft_and_elapsed() {
     let dir = tempfile::tempdir().unwrap();
     LocalSet::new()

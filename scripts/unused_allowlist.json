@@ -185,11 +185,6 @@
     },
     {
       "path": "crates/kiana-coding-agent/src/cli/setup.rs",
-      "name": "is_capture",
-      "reason": "Output 经 coding-agent/src/lib.rs 根导出，提供嵌入式 CLI 捕获模式判定。保留具体的宿主输出接口。"
-    },
-    {
-      "path": "crates/kiana-coding-agent/src/cli/setup.rs",
       "name": "with_enabled",
       "reason": "Style 经 coding-agent/src/lib.rs 根导出。显式控制宿主输出是否着色，是已文档化构造接口。"
     },

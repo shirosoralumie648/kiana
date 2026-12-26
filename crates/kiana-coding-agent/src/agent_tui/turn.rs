@@ -262,6 +262,10 @@ impl Ui {
                             self.feed.note(false, "本轮已停止");
                         }
                     }
+                    // 只清停止提示；期间出现的其它提示（错误、状态消息等）保持不动。
+                    if self.notice == "正在停止…" {
+                        self.notice.clear();
+                    }
                     self.context_percent.take();
                 }
                 self.feed.update(method, &msg["params"]);

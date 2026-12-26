@@ -128,7 +128,7 @@ kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
 | --- | --- | --- |
 | `--continue`, `-c` | 无 | 继续当前目录最近的会话 |
 | `--recover <action>` | `continue` / `discard` | 非交互恢复上次中断任务（需同时指定 `--continue`/`-c`，隐含无头运行且不读 stdin；`restart` 仅限交互界面） |
-| `--resume`, `-r` | 无 | 打开会话选择器；未选择时打印 `No session selected` 并以 `0` 退出 |
+| `--resume`, `-r` | 无 | 打开会话选择器；未选择时打印 `No session selected` 并以 `0` 退出。stdout 不是终端时不开选择器，改为输出当前项目的会话文字清单，并用 `kiana --session <id>` 提示如何打开 |
 | `--session <path\|id>` | 会话文件路径或部分 UUID | 打开指定会话 |
 | `--session-id <id>` | 精确的项目会话 ID | 已存在则打开；不存在时打印 `Warning` 并以该 ID 新建；只允许字母数字与 `-` `_` `.`，且首尾必须是字母数字 |
 | `--fork <path\|id>` | 会话文件路径或部分 UUID | 复制源会话为新会话 |
@@ -622,6 +622,8 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 `kiana packages` 打开终端资源配置，默认编辑用户设置。用 `-l` 或 `--local` 从项目作用域开始，也可在面板按 `Tab` 切换。项目必须受信，启动时可用 `--approve` 或 `--no-approve` 明确决定。无子命令的 `kiana config` 仍是弃用别名。
 
+stdout 不是终端时（例如管道、重定向或脚本里）不打开选择界面，改为向 stdout 输出一份文字清单：按 `Global resources:` / `Project resources:` 分组（项目作用域只列出项目自己的资源），列出 Extensions、Skills、Prompts、Themes 的条目、启用状态（`[x]` 已启用、`[ ]` 已停用）和路径；没有资源时输出 `No resources found.`。`kiana config`（无子命令）在同样情况下也输出这份清单，弃用提示仍写 stderr。
+
 ### `kiana sessions`
 
 ```text
@@ -736,6 +738,7 @@ kiana update [source|self|kiana] [--self|--extensions|--models|--all]
 | `--models` | 只刷新模型目录 |
 | `--all` | 更新 kiana 和已安装包（不包含模型目录） |
 | `--extension <source>` | 只更新一个包 |
+| `--check` | 只检查 Kiana 是否有新版本并说明怎么更新，不安装 |
 | `--force` | 即使当前已是最新版本也重新安装 kiana |
 | `--approve`, `-a` | 本次命令信任项目本地文件 |
 | `--no-approve`, `-na` | 本次命令忽略项目本地文件 |
@@ -743,8 +746,11 @@ kiana update [source|self|kiana] [--self|--extensions|--models|--all]
 目标之间互斥；例如 `--all` 与具体 source、`--models` 与 source、`--extension` 与 `--self`
 混用会报错并退出 `1`。
 
+`kiana update --check` 不需要 `--self`，所有安装方式都能直接运行：查询最新版本后向 stdout 输出当前版本、最新版本和对应的更新方式（独立安装给出 `kiana update --self`，npm/bun/pnpm/vp/brew 给出对应包管理器升级命令，识别不出安装方式时给出发布页链接）。已是最新版本时只说明当前版本和最新版本。检查失败（例如离线或无法确定最新版本）写 stderr 并退出 `1`。`--check` 不能和 `--force`、`--yes`、`--dry-run` 或其他更新目标一起用。
+
 ```bash
 kiana update                    # 只更新 kiana
+kiana update --check            # 检查 Kiana 是否有新版本并给出更新命令
 kiana update --all              # 更新 kiana 和所有已安装包
 kiana update --models           # 只刷新模型目录
 kiana update npm:@foo/bar       # 更新指定包
@@ -1077,7 +1083,7 @@ kiana mcp remove myserver
 - `--mode json` / `--output-format stream-json` 在最后一条 `result.is_error` 为 `true` 时退出 `1`（或对应的标准化 CI 退出码），为 `false` 时退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。见 [无头退出码](headless.md#退出码)。
 - `kiana mcp list` 在任一服务器连接失败时退出 `1`（即使部分服务器正常）。
 - 包管理路径的 `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。
-- 原生 `kiana update --self --check` 发现可用更新时退出 `10`。检查无更新或安装成功退出 `0`，失败退出 `1`。
+- `kiana update --check` 发现可用更新时退出 `10`（独立安装的原生 `kiana update --self --check` 同样如此）。已是最新版本退出 `0`；无法查询或检查失败退出 `1`。原生独立安装更新成功退出 `0`，失败退出 `1`。
 - `kiana stats --json` 的日期范围非法时退出 `2`。
 
 ## 标准输入/输出约定
