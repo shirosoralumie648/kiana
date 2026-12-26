@@ -5,7 +5,10 @@
 //! - 新内容里出现了原文件已有的占位行不拦（本来就写这句话的文件照常可改）；
 //! - 散文句（如“这里的规则是其余不变即可”）不是整行占位短语，不拦。
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// 英文整行占位短语（小写、剥掉注释符号和首尾省略号后的精确文本）。
 const EN_PLACEHOLDER_PHRASES: &[&str] = &[
@@ -66,8 +69,8 @@ const ZH_PLACEHOLDER_PHRASES: &[&str] = &[
     "原有代码保留",
 ];
 
-/// 去掉整行外层的注释符号（`//`、`#`、`--`、`<!--`、`/*` 等）与首尾空白/省略号。
-fn placeholder_core(line: &str) -> (String, bool) {
+/// 去掉整行外层的注释符号（`//`、`#`、`--`、`<!--`、`/*` 等）与首尾空白，返回 `(正文, 是否带注释符号)`。
+fn strip_comment_wrappers(line: &str) -> (String, bool) {
     let mut text = line.trim();
     let mut had_comment = false;
     for prefix in ["<!--", "//", "/*", "--", "#"] {
@@ -90,17 +93,34 @@ fn placeholder_core(line: &str) -> (String, bool) {
         text = rest.trim_start();
         had_comment = true;
     }
+    (text.to_string(), had_comment)
+}
+
+/// 去掉注释符号与首尾空白/省略号后的核心短语。
+fn placeholder_core(line: &str) -> (String, bool) {
+    let (text, had_comment) = strip_comment_wrappers(line);
     let trimmed_phrase = text.trim_matches(|c: char| {
         c == '.' || c == '…' || c == '。' || c == '，' || c == ',' || c.is_whitespace()
     });
     (trimmed_phrase.to_string(), had_comment)
 }
 
-fn is_bare_ellipsis(core: &str) -> bool {
-    if core.len() >= 3 && core.bytes().all(|b| b == b'.') {
-        return true;
+/// 整行只有省略号（可带注释包裹），如 `// ...`、`<!-- ... -->`、`…`。
+/// 注意必须在剥掉省略号之前判断，不能对 `placeholder_core` 的结果调用。
+fn is_bare_ellipsis(line: &str) -> bool {
+    let (body, _) = strip_comment_wrappers(line);
+    let body = body.trim_matches(|c: char| c == '。' || c == '，' || c == ',' || c.is_whitespace());
+    let mut dots = 0usize;
+    let mut ellipses = 0usize;
+    for ch in body.chars() {
+        match ch {
+            '.' => dots += 1,
+            '…' => ellipses += 1,
+            ch if ch.is_whitespace() => {}
+            _ => return false,
+        }
     }
-    core.chars().count() >= 1 && core.chars().all(|c| c == '…')
+    dots >= 3 || ellipses >= 1
 }
 
 /// 判断某一行是否是“语义占位短语行”（整行精确匹配，不含散文句）。
@@ -160,12 +180,7 @@ pub(crate) fn find_placeholder_line(
         if semantic_placeholder(line, is_doc).is_some() {
             return Some(format_placeholder_error(idx + 1, trimmed));
         }
-        let (core, had_comment) = placeholder_core(line);
-        if is_bare_ellipsis(&core)
-            && !is_doc
-            && shrunk_below_half
-            && (had_comment || trimmed == core)
-        {
+        if is_bare_ellipsis(line) && !is_doc && shrunk_below_half {
             return Some(format_placeholder_error(idx + 1, trimmed));
         }
     }
@@ -177,7 +192,9 @@ fn format_placeholder_error(line_no: usize, line: &str) -> String {
         "Refusing to write: line {line_no} is a placeholder omission (`{line}`) that is not in the \
          original file; writing it would silently delete the remaining code. Write the complete \
          content with all original code included, or use edit to replace only the sections you want \
-         to change. (Placeholder lines already present in the original file are allowed.)"
+         to change. (Placeholder lines already present in the original file are allowed.) If you \
+         intentionally need this exact placeholder line, re-submit the same call unchanged once to \
+         confirm."
     )
 }
 
@@ -201,16 +218,87 @@ pub(crate) fn significant_line_loss(
     }
 }
 
-/// `edit` / `apply_patch` 共用的写盘前占位检查：命中即返回错误文案，不写盘。
+/// 一次“原样重提”确认：按目标路径 + 新内容指纹记录被拦过的写入。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfirmKey {
+    path_hash: u64,
+    content_hash: u64,
+    content_len: usize,
+}
+
+fn confirm_key(path: &Path, new_content: &str) -> ConfirmKey {
+    let mut path_hasher = DefaultHasher::new();
+    path.hash(&mut path_hasher);
+    let mut content_hasher = DefaultHasher::new();
+    new_content.hash(&mut content_hasher);
+    ConfirmKey {
+        path_hash: path_hasher.finish(),
+        content_hash: content_hasher.finish(),
+        content_len: new_content.len(),
+    }
+}
+
+/// 最多记住的待确认写入条数，防止长会话里无限增长。
+const MAX_CONFIRMED_PLACEHOLDERS: usize = 256;
+
+fn confirmed_placeholders() -> &'static Mutex<Vec<ConfirmKey>> {
+    static CONFIRMED: OnceLock<Mutex<Vec<ConfirmKey>>> = OnceLock::new();
+    CONFIRMED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn lock_confirmed() -> std::sync::MutexGuard<'static, Vec<ConfirmKey>> {
+    confirmed_placeholders()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `edit` 写盘前占位检查：命中即返回错误文案，不写盘。
+/// 被拒后把同一调用原样再提交一次即确认写入（仅放行一次，随后从确认表移除）。
 pub(crate) fn reject_new_placeholders(
     path: &Path,
     old_content: &str,
     new_content: &str,
 ) -> Result<(), String> {
-    match find_placeholder_line(path, old_content, new_content) {
-        Some(message) => Err(message),
-        None => Ok(()),
+    reject_new_placeholders_batch(&[(path, old_content, new_content)])
+}
+
+/// 多文件（`apply_patch`）批量占位检查：任意文件命中即整体拒绝且不写盘；
+/// 原样再提交一次时，之前已确认的同一写入放行并消费确认记录。
+pub(crate) fn reject_new_placeholders_batch(items: &[(&Path, &str, &str)]) -> Result<(), String> {
+    let mut confirmed = lock_confirmed();
+    let mut first_error: Option<String> = None;
+    let mut remember: Vec<ConfirmKey> = Vec::new();
+    let mut consume: Vec<ConfirmKey> = Vec::new();
+    for &(path, old_content, new_content) in items {
+        let Some(message) = find_placeholder_line(path, old_content, new_content) else {
+            continue;
+        };
+        let key = confirm_key(path, new_content);
+        if confirmed.contains(&key) {
+            consume.push(key);
+        } else {
+            remember.push(key);
+            if first_error.is_none() {
+                first_error = Some(message);
+            }
+        }
     }
+    if let Some(message) = first_error {
+        for key in remember {
+            if confirmed.contains(&key) {
+                continue;
+            }
+            if confirmed.len() >= MAX_CONFIRMED_PLACEHOLDERS {
+                confirmed.remove(0);
+            }
+            confirmed.push(key);
+        }
+        return Err(message);
+    }
+    if !consume.is_empty() {
+        confirmed.retain(|key| !consume.contains(key));
+    }
+    Ok(())
 }
 
 /// `write` 工具：先做占位防护再落盘，返回拼到成功文案末尾的行数提示后缀。
@@ -221,10 +309,13 @@ pub(crate) async fn guarded_write_file(
     check_prior: bool,
 ) -> Result<String, kiana_agent_core::AgentToolError> {
     let old_text = if check_prior {
-        tokio::fs::read(real_path)
-            .await
-            .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        let bytes = match operations.remote() {
+            Some(remote) => crate::read::ReadOperations::read_file(remote, real_path)
+                .await
+                .ok(),
+            None => tokio::fs::read(real_path).await.ok(),
+        };
+        bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     } else {
         None
     };

@@ -555,6 +555,9 @@ impl ApplyPatchExecute {
             }
         }
 
+        // 占位省略行防护：先整批检查，任意文件命中即整体拒绝，不写盘、不生成 diff。
+        reject_placeholder_additions(&state)?;
+
         // 生成 diff / details。
         let mut files: Vec<JsonValue> = Vec::new();
         let mut combined_patch = String::new();
@@ -566,15 +569,6 @@ impl ApplyPatchExecute {
             let new_text = entry.current.clone().unwrap_or_default();
             if entry.original == entry.current && !matches!(entry.change, ChangeKind::MoveTo) {
                 continue;
-            }
-            if let Some(new_text) = &entry.current
-                && let Err(message) = crate::placeholder_guard::reject_new_placeholders(
-                    Path::new(&entry.display_path),
-                    entry.original.as_deref().unwrap_or(""),
-                    new_text,
-                )
-            {
-                return Err(ApplyPatchError::Apply(message));
             }
             let diff = generate_unified_patch(
                 &entry.display_path,
@@ -724,6 +718,29 @@ impl ApplyPatchExecute {
         .await;
         Ok(result)
     }
+}
+
+/// 整批检查补丁新增内容里的占位省略行，任意文件命中就整体拒绝。
+///
+/// 用 state 的绝对路径（而不是补丁里的相对 display_path）做确认键，
+/// 避免不同工作区里同名文件互相“确认”。
+fn reject_placeholder_additions(
+    state: &IndexMap<PathBuf, PlannedEntry>,
+) -> Result<(), ApplyPatchError> {
+    let mut items: Vec<(&Path, &str, &str)> = Vec::new();
+    for (path, entry) in state {
+        if entry.original == entry.current && !matches!(entry.change, ChangeKind::MoveTo) {
+            continue;
+        }
+        if let Some(new_text) = entry.current.as_deref() {
+            items.push((
+                path.as_path(),
+                entry.original.as_deref().unwrap_or(""),
+                new_text,
+            ));
+        }
+    }
+    crate::placeholder_guard::reject_new_placeholders_batch(&items).map_err(ApplyPatchError::Apply)
 }
 
 fn applied_patch_result(

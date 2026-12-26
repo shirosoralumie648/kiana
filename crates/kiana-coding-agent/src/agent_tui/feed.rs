@@ -479,7 +479,7 @@ mod tests {
     fn repeated_hook_failures_merge_into_one_line_while_normal_hooks_add_nothing() {
         let mut feed = Feed::default();
         for i in 0..20 {
-            feed.hook_notification(&json!({
+            let _ = feed.hook_notification(&json!({
                 "type": "hook_notification",
                 "hookEvent": "PreToolUse",
                 "level": "warning",

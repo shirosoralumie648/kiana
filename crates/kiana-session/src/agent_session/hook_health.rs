@@ -106,10 +106,14 @@ pub(super) fn check_command_script(command: &str, cwd: &Path) -> Option<String> 
     let interpreter = is_interpreter(first);
     let script = if interpreter {
         index += 1;
-        while tokens
-            .get(index)
-            .is_some_and(|token| token.starts_with('-') || token.contains('='))
-        {
+        while let Some(token) = tokens.get(index) {
+            if !token.starts_with('-') && !token.contains('=') {
+                break;
+            }
+            if is_inline_code_flag(first, token) {
+                // `sh -c '...'`、`python3 -c '...'`、`node -e '...'` 等内联代码参数后面是代码而不是脚本路径。
+                return None;
+            }
             index += 1;
         }
         tokens.get(index)?
@@ -154,6 +158,34 @@ fn is_interpreter(token: &str) -> bool {
             | "ruby"
             | "pwsh"
     )
+}
+
+/// 解释器的内联代码参数（`-c`、`-e`、`--eval` 等）后面跟的是代码而不是脚本路径。
+fn is_inline_code_flag(interpreter: &str, flag: &str) -> bool {
+    if !flag.starts_with('-') || flag == "-" || flag == "--" {
+        return false;
+    }
+    let base = Path::new(interpreter)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(long) = flag.strip_prefix("--") {
+        return match base.as_str() {
+            "node" => matches!(long, "eval" | "print"),
+            "pwsh" => long.eq_ignore_ascii_case("command"),
+            _ => false,
+        };
+    }
+    let letters = &flag[1..];
+    match base.as_str() {
+        "node" => letters.contains('e') || letters.contains('p'),
+        "perl" | "ruby" => letters.contains('e'),
+        "pwsh" => {
+            let lower = letters.to_ascii_lowercase();
+            matches!(lower.as_str(), "c" | "cmd" | "command")
+        }
+        _ => letters.contains('c'),
+    }
 }
 
 fn is_script_extension(token: &str) -> bool {
@@ -292,6 +324,27 @@ mod tests {
                 "unexpected warning for {command}"
             );
         }
+    }
+
+    #[test]
+    fn inline_code_flags_are_not_checked_as_script_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        for command in [
+            "sh -c 'cat /etc/hostname'",
+            "bash -ec 'ls /tmp'",
+            "python3 -c 'x = 1/2'",
+            "node -e 'let x = \"/tmp/x\"'",
+            "node --eval 'let x = \"/tmp/x\"'",
+            "pwsh -c 'Get-Item /tmp/x'",
+        ] {
+            assert!(
+                check_command_script(command, dir.path()).is_none(),
+                "inline code must not be treated as script path: {command}"
+            );
+        }
+        // 非内联代码的选项仍然会继续找后面的脚本路径。
+        assert!(check_command_script("sh -e ./missing-flag-script.sh", dir.path()).is_some());
+        assert!(check_command_script("node --check ./missing.js", dir.path()).is_some());
     }
 
     #[test]

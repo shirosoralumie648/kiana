@@ -157,7 +157,7 @@ echo "exit=$?"
   - `-p`（纯文本与 `--output-format json`）：警告写到 stderr，不改 stdout 的最终文本或结果 JSON；`--output-format stream-json` 输出里带 `{"type":"hook_notification","level":"warning",...}` 事件。
   - `stream-json` 的 `hook_notification` 消息文本包含来源、命令、失败原因与是否拦截；更细的退出码与结果类别在 `AgentSession::hook_audit_records()` 里。
 - **反复失败合并**：同一个钩子（同事件、同来源、同命令）连续失败时，界面把重复警告原地合并成一行并标注“连续失败 N 次”；`-p` 的 stderr 第一次写全文，同一回合后续失败最多在回合结束补一行汇总，连续失败 20 次也不刷屏。正常运行的钩子不多出任何持久提示。
-- **启动脚本检查**：会话构建钩子配置和 `/reload` 重建时，会对 command 里指向工作区/绝对路径的脚本文件做只读检查：文件不存在，或 Unix 下没有可执行权限且未通过解释器（如 `sh script.sh`）调用时，提醒会进入配置诊断（`settings_config_diagnostics()`），并在会话首次执行钩子时通过 `HookNotification` 警告投递一次，确保终端界面和 `-p` 用户看到。
+- **启动脚本检查**：会话构建钩子配置和 `/reload` 重建时，会对 command 里指向工作区/绝对路径的脚本文件做只读检查：文件不存在，或 Unix 下没有可执行权限且未通过解释器（如 `sh script.sh`）调用时，提醒会进入配置诊断（`settings_config_diagnostics()`），并在会话首次执行钩子时通过 `HookNotification` 警告投递一次，确保终端界面和 `-p` 用户看到。`sh -c '...'`、`python3 -c '...'`、`node -e '...'` 这类解释器内联代码参数不当脚本路径检查。
 - **`/hooks` 最近结果**：`/hooks` 面板列出每个钩子的来源、处理器类型、命令摘要、启用状态，以及最近一次运行的结果（成功 / 拦截 / 失败类别与退出码 / 超时 / 启动失败）和耗时（毫秒或秒）；还没运行过的显示“尚未运行”。
 
 Command handler：

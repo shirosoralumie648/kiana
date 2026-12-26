@@ -480,7 +480,7 @@ impl ToolDefinitionExecute for WriteExecute {
                     &*self.operations,
                     &real_path,
                     &content,
-                    prior_hash.is_some() && remote.is_none(),
+                    prior_hash.is_some(),
                 )
                 .await?;
                 // 写成功后旧读快照立即失效；用写出的字节建立新基线（见 read 模块文档）。

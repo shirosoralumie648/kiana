@@ -8,7 +8,7 @@ pub(super) enum HookNoticeMerge {
 
 impl Feed {
     /// 收到 `hook_notification` 时合并或插入一行警告提示，返回插入/更新所在行号。
-    pub(super) fn hook_notification(&mut self, packet: &Value) -> Option<usize> {
+    pub(in crate::agent_tui) fn hook_notification(&mut self, packet: &Value) -> Option<usize> {
         if packet["type"] != "hook_notification"
             || packet["level"].as_str().unwrap_or_default() != "warning"
         {

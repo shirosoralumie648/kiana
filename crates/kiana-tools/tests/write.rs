@@ -543,3 +543,76 @@ async fn write_allows_existing_bare_ellipsis_and_doc_prose_and_reports_shrinkage
     assert!(text.contains("200") && text.contains('2'), "{text}");
     assert!(text.contains("Successfully wrote to"), "{text}");
 }
+
+#[tokio::test]
+async fn write_rejects_new_bare_ellipsis_lines_when_shrinking_code() {
+    let temp = TempDir::new().expect("temp");
+    let definition = create_write_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    let original: String = (0..8).map(|i| format!("fn f{i}() {{}}\n")).collect();
+
+    for (i, ellipsis) in [
+        "// ...",
+        "# ...",
+        "...",
+        "…",
+        "<!-- ... -->",
+        "/* ... */",
+        "-- ...",
+        "* ...",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = temp.path().join(format!("ellipsis_{i}.rs"));
+        fs::write(&file, &original).expect("seed");
+        let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&file);
+        let content = format!("fn f0() {{}}\n{ellipsis}\n");
+        let error = execute(
+            &definition,
+            json!({ "path": file.to_string_lossy(), "content": content }),
+            &ctx,
+        )
+        .await
+        .expect_err("bare ellipsis line must be rejected");
+        assert!(error.message.contains("placeholder"), "{}", error.message);
+        assert_eq!(fs::read(&file).expect("read"), original.as_bytes());
+    }
+
+    // 文档文件里整行省略号不算代码占位，照常放行。
+    let md = temp.path().join("shrink.md");
+    fs::write(&md, &original).expect("seed md");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&md);
+    execute(
+        &definition,
+        json!({ "path": md.to_string_lossy(), "content": "段落一\n...\n" }),
+        &ctx,
+    )
+    .await
+    .expect("doc bare ellipsis must not be rejected");
+}
+
+#[tokio::test]
+async fn write_confirms_new_placeholder_only_after_identical_resubmit() {
+    let temp = TempDir::new().expect("temp");
+    let file = temp.path().join("confirm.py");
+    let original = "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n";
+    fs::write(&file, original).expect("seed");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&file);
+    let definition = create_write_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    let content = "def a():\n    return 42\n\n# ... rest of code unchanged ...\n";
+    let request = json!({ "path": file.to_string_lossy(), "content": content });
+
+    let error = execute(&definition, request.clone(), &ctx)
+        .await
+        .expect_err("first submit must be rejected");
+    assert!(error.message.contains("placeholder"), "{}", error.message);
+    assert!(error.message.contains("re-submit"), "{}", error.message);
+    assert_eq!(fs::read(&file).expect("read"), original.as_bytes());
+
+    execute(&definition, request, &ctx)
+        .await
+        .expect("identical resubmit confirms the write");
+    assert_eq!(fs::read_to_string(&file).expect("read back"), content);
+}
