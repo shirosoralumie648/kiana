@@ -339,7 +339,7 @@ test('triage goes on without the product manager', async () => {
 })
 
 const road = id => ({ id, who: '写代码的人', goal: '退回去', finished: '文件回来了', target: '2 步' })
-const trip = (steps, more) => ({ done: true, steps: Array(steps).fill('按一下'), waits: [], words: [], stops: [], source: '真的用过', ...more })
+const trip = (fewest, more) => ({ done: true, steps: Array(30).fill('按一下'), fewest, waits: [], words: [], stops: [], source: '真的用过', ...more })
 const wish = title => ({ title, path: 'U1 第 2 步', evidence: '原文', better: '一步', issues: [] })
 const trial = (change = () => undefined) => call => {
   const other = change(call)
@@ -352,10 +352,11 @@ const trial = (change = () => undefined) => call => {
 test('a trial walks every road with three people and counts by itself', async () => {
   const { result, of } = await run('kiana-product', undefined, trial(({ label }) =>
     label === 'U1 第一次用' ? trip(9, { waits: [{ what: '启动', seconds: 2.5 }, { what: '打开', seconds: 1 }], words: ['off'], stops: [{ where: '1', saw: 'a', wanted: 'b' }] })
-      : label === 'U1 用同类产品' ? trip(4) : label === 'U1 出点岔子' ? trip(9, { done: false }) : undefined))
+      : label === 'U1 用同类产品' ? trip(4) : label === 'U2 用同类产品' ? trip(-1, { done: false }) : label === 'U1 出点岔子' ? trip(9, { done: false }) : undefined))
   assert.equal(of(/^U\d /).length, 6)
   assert.deepEqual(result.scores[0], { id: 'U1', goal: '退回去', target: '2 步', done: false, steps: 9, bestElsewhere: 4, longestWait: 2.5, unknownWords: 1, stops: 1 })
-  assert.equal(result.scores[1].done, true)
+  assert.deepEqual([result.scores[1].done, result.scores[1].bestElsewhere], [true, -1])
+  assert.match(of(/^U1 第一次用$/)[0].prompt, /目标：2 步/)
   assert.match(of(/^定先改什么$/)[0].prompt, /"steps":9,"bestElsewhere":4/)
   assert.deepEqual([result.top.length, result.cut.length, result.unwalked, result.unchecked], [3, 1, [], []])
   const one = await run('kiana-product', { paths: ['U2'] }, trial())
