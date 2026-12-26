@@ -5,6 +5,7 @@ use kiana_resources::system_prompt::OutputLanguage;
 
 use super::*;
 
+mod environment_prompt;
 mod prompt;
 
 impl Core {
@@ -48,6 +49,7 @@ impl Core {
         } else {
             sections.shift_remove("memory");
         }
+        self.update_environment_section(sections);
         if self
             .settings_manager
             .get_git_settings()
@@ -60,6 +62,13 @@ impl Core {
         } else {
             sections.shift_remove("git_status");
         }
+    }
+
+    pub(super) fn update_environment_section(&self, sections: &mut IndexMap<String, String>) {
+        sections.insert(
+            "environment".into(),
+            environment_prompt::environment_prompt_section(self),
+        );
     }
 
     pub(super) fn update_project_environment_section(

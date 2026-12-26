@@ -482,6 +482,7 @@ impl Core {
         sections.retain(|name, _| CacheTier::for_section(name) == Some(CacheTier::Dynamic));
         self.update_output_language_section(sections);
         self.update_unattended_section(sections);
+        self.update_environment_section(sections);
         if self.is_pm() && self.in_personal_workspace() {
             return prompts::build_personal_desk_system_prompt(&input, !self.on_pm_home()).ok();
         }
