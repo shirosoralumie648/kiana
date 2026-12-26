@@ -34,21 +34,17 @@ impl Feed {
     }
 
     fn merge_hook_notice(&mut self, key: &str, body: &str) -> HookNoticeMerge {
-        let target = self.rows.iter().rposition(|row| match row {
-            Entry::HookNotice { key: k, .. } if k == key => true,
-            // 一旦后面出现其它钩子的行或新步骤，就不再并回更早的位置，避免“隔空改行”。
-            Entry::HookNotice { .. } | Entry::Message(..) | Entry::Tool(_) => false,
-            Entry::User(_) => false,
-            _ => true,
-        });
-        if let Some(index) = target.filter(|i| self.has_gapless_hook_slot(*i)) {
-            let count = match &mut self.rows[index] {
-                Entry::HookNotice { count, .. } => {
-                    *count += 1;
-                    *count
-                }
-                _ => 1,
-            };
+        // 只找同一个钩子自己的行；中间出现其它钩子的行或新步骤就不再并回去，
+        // 避免“隔空改行”，也绝不覆盖普通的 Notice/Group/Thinking 行。
+        let target = self
+            .rows
+            .iter()
+            .rposition(|row| matches!(row, Entry::HookNotice { key: k, .. } if k == key));
+        if let Some(index) = target
+            && self.has_gapless_hook_slot(index)
+            && let Some(&Entry::HookNotice { count, .. }) = self.rows.get(index)
+        {
+            let count = count + 1;
             self.rows[index] = Entry::HookNotice {
                 key: key.to_owned(),
                 body: notice_with_count(body, count),
@@ -56,7 +52,6 @@ impl Feed {
             };
             return HookNoticeMerge::Updated;
         }
-        // 若当前最后一行就是 HookNotice 但没匹配 key，直接 push 在其后（只增一行）。
         self.rows.push(Entry::HookNotice {
             key: key.to_owned(),
             body: notice_with_count(body, 1),
@@ -69,7 +64,7 @@ impl Feed {
         self.rows[index + 1..].iter().all(|row| {
             matches!(
                 row,
-                Entry::HookNotice { .. } | Entry::Notice(..) | Entry::Group(_) | Entry::Thinking(_)
+                Entry::Notice(..) | Entry::Group(_) | Entry::Thinking(_)
             )
         })
     }
@@ -93,4 +88,111 @@ fn notice_key(message: &str) -> String {
         }
     }
     message.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_warning_does_not_overwrite_a_trailing_notice_row() {
+        let mut feed = Feed::default();
+        feed.note(false, "本地提示");
+        let index = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "PreToolUse",
+            "level": "warning",
+            "message": "project command hook `sh missing.sh` exited with status 127: No such file"
+        }));
+        assert_eq!(index, Some(1));
+        assert_eq!(feed.rows.len(), 2);
+        assert!(matches!(&feed.rows[0], Entry::Notice(false, body) if body == "本地提示"));
+        assert!(
+            matches!(&feed.rows[1], Entry::HookNotice { count: 1, body, .. } if body.contains("钩子 PreToolUse"))
+        );
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("本地提示"), "{screen}");
+        assert!(screen.contains("钩子 PreToolUse"), "{screen}");
+    }
+
+    #[test]
+    fn hook_warnings_do_not_merge_across_another_hook_row() {
+        let mut feed = Feed::default();
+        let warning = |event: &str, script: &str| {
+            json!({
+                "type": "hook_notification",
+                "hookEvent": event,
+                "level": "warning",
+                "message": format!("project command hook `sh {script}` exited with status 127: No such file")
+            })
+        };
+        assert_eq!(
+            feed.hook_notification(&warning("PreToolUse", "first.sh")),
+            Some(0)
+        );
+        assert_eq!(
+            feed.hook_notification(&warning("PostToolUse", "second.sh")),
+            Some(1)
+        );
+        assert_eq!(
+            feed.hook_notification(&warning("PreToolUse", "first.sh")),
+            Some(2)
+        );
+        assert_eq!(feed.rows.len(), 3);
+        for row in &feed.rows {
+            assert!(matches!(row, Entry::HookNotice { count: 1, .. }));
+        }
+
+        // 同一钩子再失败一次，只更新它自己最后那一行，不隔空改前面那一行。
+        assert_eq!(
+            feed.hook_notification(&warning("PreToolUse", "first.sh")),
+            Some(2)
+        );
+        assert_eq!(feed.rows.len(), 3);
+        assert!(matches!(&feed.rows[0], Entry::HookNotice { count: 1, .. }));
+        assert!(matches!(&feed.rows[1], Entry::HookNotice { count: 1, .. }));
+        assert!(
+            matches!(&feed.rows[2], Entry::HookNotice { count: 2, body, .. } if body.contains("2 次"))
+        );
+    }
+
+    #[test]
+    fn hook_warning_keeps_a_notice_between_two_hook_rows() {
+        let mut feed = Feed::default();
+        let warning = |event: &str, script: &str| {
+            json!({
+                "type": "hook_notification",
+                "hookEvent": event,
+                "level": "warning",
+                "message": format!("project command hook `sh {script}` exited with status 127: No such file")
+            })
+        };
+        assert_eq!(
+            feed.hook_notification(&warning("PreToolUse", "first.sh")),
+            Some(0)
+        );
+        feed.note(false, "本地提示");
+        assert_eq!(
+            feed.hook_notification(&warning("PostToolUse", "second.sh")),
+            Some(2)
+        );
+        assert_eq!(
+            feed.hook_notification(&warning("PreToolUse", "first.sh")),
+            Some(3)
+        );
+        assert_eq!(feed.rows.len(), 4);
+        assert!(matches!(&feed.rows[0], Entry::HookNotice { count: 1, .. }));
+        assert!(matches!(&feed.rows[1], Entry::Notice(false, body) if body == "本地提示"));
+        assert!(matches!(&feed.rows[2], Entry::HookNotice { count: 1, .. }));
+        assert!(matches!(&feed.rows[3], Entry::HookNotice { count: 1, .. }));
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("本地提示"), "{screen}");
+        assert!(screen.contains("钩子 PostToolUse"), "{screen}");
+    }
 }
