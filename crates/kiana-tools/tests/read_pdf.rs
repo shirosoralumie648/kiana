@@ -6,11 +6,20 @@ use std::path::Path;
 
 use file_tools_test_support::{TestContext, execute, text_output};
 use kiana_ai::types::UserContentBlock;
-use kiana_tools::pdf::read_pdf_pages as render_pdf;
 use kiana_tools::pdf::{PageRange, PdfReadSettings, parse_pdf_page_range};
 use kiana_tools::read::create_read_tool_definition;
 use serde_json::json;
 use tempfile::tempdir;
+
+async fn render_pdf(
+    path: &Path,
+    pages: Option<&str>,
+    settings: &PdfReadSettings,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Vec<UserContentBlock>, String> {
+    kiana_tools::pdf::read_pdf_pages(path, pages, settings, signal, path_env).await
+}
 
 fn write_pdf(path: &Path, page_count: usize) {
     let kids = (3..3 + page_count)

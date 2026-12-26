@@ -371,6 +371,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 文本读取器的内建默认值依次为 `true`、`true`、256 KiB、50 KiB、25,000 token 和 `auto`。`encoding` 只是读取提示，只影响当前文件；默认 `auto` 会逐个文件识别 UTF-8、UTF-16、GBK/GB18030。
 标准会话会把这些值交给[内置 read 工具](tools.md#read)。显式设置的正数 `maxOutputTokens` 优先于环境变量。PDF 读取器默认每次最多 20 页，最多内联 10 页。当前标准会话只传入这两项页数设置，不能依赖 `pdf.extractThresholdBytes` 改变读取方式。
 
+在持久化会话中读取 PDF 时，页码、逐页状态和文字片段会另外记录在会话旁的 `<会话文件名>.pdf-reads.jsonl`，不写入会话 JSONL；该记录按文件版本区分，文件换版后旧记录标 `stale`，可用 `kiana_tools::read::clear_pdf_records` 清除。`pdf.maxPages` 与 `pdf.inlinePages` 会影响一次能选中/内联的页数，也会记入资料记录的 `settings`。
+
 ### 网页抓取与搜索
 
 | 键 | 类型 | 默认 | 说明 |

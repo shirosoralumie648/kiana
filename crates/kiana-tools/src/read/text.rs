@@ -192,6 +192,7 @@ impl ReadExecute {
                 content,
                 Some(ReadToolDetails {
                     truncation: Some(outline),
+                    pdf: None,
                 }),
             )
         })
@@ -231,6 +232,7 @@ fn format_buffered_output(
         );
         details = Some(ReadToolDetails {
             truncation: Some(truncation),
+            pdf: None,
         });
     } else if truncation.first_line_exceeds_limit {
         // TS: `Buffer.byteLength(allLines[startLine], "utf-8")`。小数索引不是数组
@@ -254,6 +256,7 @@ fn format_buffered_output(
         );
         details = Some(ReadToolDetails {
             truncation: Some(truncation),
+            pdf: None,
         });
     } else if truncation.truncated {
         // 按行或按字节触顶：按字节时脚注额外标注 50.0KB 上限，其余文案逐字对齐 TS。
@@ -281,6 +284,7 @@ fn format_buffered_output(
         }
         details = Some(ReadToolDetails {
             truncation: Some(truncation),
+            pdf: None,
         });
     } else if !line_numbers
         && let Some(user_limited_lines) = user_limited_lines

@@ -369,6 +369,7 @@ fn finish(
         text::text_blocks(output),
         details.map(|truncation| ReadToolDetails {
             truncation: Some(truncation),
+            pdf: None,
         }),
     )
 }
