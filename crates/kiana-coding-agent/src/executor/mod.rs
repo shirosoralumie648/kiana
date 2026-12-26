@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 mod journal;
 use kiana_server::mesh_client::channel as link;
+mod readiness;
 mod service;
 mod tickets;
 
@@ -78,8 +79,21 @@ async fn run(args: &[&str], blocked: bool, output: &Output) -> Result<String, St
             );
             let session = load_device_session()?.ok_or("请先运行 kiana login --device-code。")?;
             let _guard = files.lock()?.ok_or("本机执行者已经启动。")?;
-            let mut supervisor = service::Supervisor::open(files, config, Arc::new(session))?;
-            output.write_line_stdout("已启动本机执行者。使用 kiana daemon status 查看接单状态。");
+            let report = readiness::preflight(&config).await;
+            if report.ready() {
+                output.write_line_stdout(&format!(
+                    "已启动本机执行者。执行者使用 {} 模型。使用 kiana daemon status 查看接单状态。",
+                    report.model.as_deref().unwrap_or("当前默认")
+                ));
+            } else {
+                output.write_line_stdout("本机执行者未就绪，暂不接单：");
+                for line in report.lines() {
+                    output.write_line_stdout(&line);
+                }
+                output.write_line_stdout("使用 kiana daemon status 查看接单状态。");
+            }
+            let mut supervisor =
+                service::Supervisor::open(files, config, Arc::new(session), report)?;
             supervisor.run().await?;
             Ok("执行者已停止。".into())
         }
@@ -92,6 +106,7 @@ struct Config {
     custom: Option<PathBuf>,
     root: PathBuf,
     ceiling: MeshLocalCeiling,
+    names: Vec<String>,
     projects: BTreeMap<String, PathBuf>,
     descriptions: BTreeMap<String, String>,
 }
@@ -153,22 +168,7 @@ impl Config {
         }
         let (agent, custom) = crate::work_cli::portfolio::profile(Default::default());
         let root = kiana_session::workspace_home::root(&agent, custom.as_deref());
-        let all = portfolio::inspect(&root)?;
-        let projects = all["projects"]
-            .as_array()
-            .ok_or("无法读取项目登记。")?
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|alias| names.is_empty() || names.iter().any(|s| s == alias))
-            .filter_map(|alias| {
-                let site = portfolio::terminal_location(&root, alias).ok()?;
-                ceiling
-                    .allowed_workspace_roots
-                    .iter()
-                    .any(|p| site.starts_with(p))
-                    .then(|| (alias.to_owned(), site))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let projects = Self::scan(&root, &ceiling, &names)?;
         if descriptions
             .keys()
             .any(|alias| !projects.contains_key(alias))
@@ -189,15 +189,56 @@ impl Config {
             custom,
             root,
             ceiling,
+            names,
             projects,
             descriptions,
         })
     }
 
-    async fn advertise(&self, session: &DeviceSession, available: bool) -> Result<(), String> {
+    /// 重新扫描已登记项目，让新 `work link` 的项目无需重启执行者就能接单。
+    fn refresh(&mut self) -> Result<bool, String> {
+        let projects = Self::scan(&self.root, &self.ceiling, &self.names)?;
+        if projects.len() > 64 {
+            return Err("最多开放 64 个项目，请用 --project 限定范围。".into());
+        }
+        let changed = projects != self.projects;
+        self.projects = projects;
+        Ok(changed)
+    }
+
+    fn scan(
+        root: &Path,
+        ceiling: &MeshLocalCeiling,
+        names: &[String],
+    ) -> Result<BTreeMap<String, PathBuf>, String> {
+        let all = portfolio::inspect(root)?;
+        Ok(all["projects"]
+            .as_array()
+            .ok_or("无法读取项目登记。")?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|alias| names.is_empty() || names.iter().any(|s| s == alias))
+            .filter_map(|alias| {
+                let site = portfolio::terminal_location(root, alias).ok()?;
+                ceiling
+                    .allowed_workspace_roots
+                    .iter()
+                    .any(|p| site.starts_with(p))
+                    .then(|| (alias.to_owned(), site))
+            })
+            .collect::<BTreeMap<_, _>>())
+    }
+
+    async fn advertise(
+        &self,
+        session: &DeviceSession,
+        available: bool,
+        not_ready: Option<&str>,
+    ) -> Result<(), String> {
         let mut caps = Vec::new();
         let mut names = Vec::new();
-        if available {
+        let ready = not_ready.is_none();
+        if available && ready {
             names.extend(self.projects.keys().cloned());
             caps.push(MeshCapability::Filesystem);
             if self.ceiling.allow_execute {
@@ -209,18 +250,24 @@ impl Config {
             }
         }
         let empty = BTreeMap::new();
+        let descriptions: BTreeMap<_, _> = if available && ready {
+            self.descriptions
+                .iter()
+                .filter(|(alias, _)| self.projects.contains_key(*alias))
+                .map(|(alias, about)| (alias.clone(), about.clone()))
+                .collect()
+        } else {
+            empty
+        };
         tokio::time::timeout(
             Duration::from_secs(4),
             session.update_executor(
                 &names,
-                if available {
-                    &self.descriptions
-                } else {
-                    &empty
-                },
+                &descriptions,
                 &caps,
-                available && self.ceiling.allow_write,
-                available && self.ceiling.allow_network,
+                available && ready && self.ceiling.allow_write,
+                available && ready && self.ceiling.allow_network,
+                not_ready,
             ),
         )
         .await

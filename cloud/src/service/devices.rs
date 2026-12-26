@@ -35,9 +35,11 @@ pub async fn list(env: &Env, db: &D1Database, account: &Principal) -> Api {
     let mut items = Vec::new();
     for d in devices {
         let ceiling: Ceiling = serde_json::from_str(&d.ceiling)?;
+        let ready = ceiling.ready != Some(false);
         items.push(
             json!({"id":d.id,"name":d.name,"os":d.os,"online":online.contains(&d.id),
-            "ceiling":ceiling,"expiresAt":d.expires_at}),
+            "ceiling":ceiling,"expiresAt":d.expires_at,"ready":ready,
+            "readyReason":ceiling.reason.as_deref().and_then(kiana_pm_core::reasons::label)}),
         );
     }
     json(json!({"devices":items}))
@@ -115,12 +117,15 @@ fn presentation(row: HistoryDevice, online: bool, at: u64) -> Api<serde_json::Va
         "active"
     };
     let online = status == "active" && online;
+    let ready = ceiling.ready != Some(false);
     Ok(json!({
         "id":row.id,"name":row.name,"os":row.os,"ceiling":ceiling,
         "online":online,"status":status,"enrolledAt":row.enrolled_at,"expiresAt":row.expires_at,
         "lastSeenAt":row.last_seen_at,"revokedAt":row.revoked_at,
         "expiresSoon":status == "active" && row.expires_at.saturating_sub(at) <= 14*DAY,
-        "canAccept":online && !ceiling.projects.is_empty() && !ceiling.capabilities.is_empty()
+        "ready":ready,
+        "readyReason":ceiling.reason.as_deref().and_then(kiana_pm_core::reasons::label),
+        "canAccept":online && ready && !ceiling.projects.is_empty() && !ceiling.capabilities.is_empty()
     }))
 }
 

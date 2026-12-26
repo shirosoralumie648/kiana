@@ -32,6 +32,8 @@ impl Ticket {
                 }
                 self.state = State::Running;
                 self.attention = None;
+                self.reason_code = None;
+                self.reason = None;
                 Ok(Some(format!("{project} 已接单，正在执行。")))
             }
             WorkMessage::ApprovalRequest(card) => {
@@ -82,6 +84,34 @@ impl Ticket {
         }
     }
 
+    fn reject(&mut self, project: &str, error: Option<&str>) -> String {
+        // 设备未就绪的拒绝不消耗这张单：放回“需要你”，清空设备，
+        // 让管家可以选择另一台设备重派。
+        if let Some(reason) = error.and_then(super::reasons::not_ready_reason) {
+            let label = super::reasons::label(reason).unwrap_or("原因未知");
+            self.state = State::Queued;
+            self.device = None;
+            self.attention = Some("device_unavailable".into());
+            self.reason_code = Some(reason.to_owned());
+            self.reason = Some(label.to_owned());
+            return format!("{project} 派工未完成，设备未就绪：{label}。");
+        }
+        self.state = State::Failed;
+        self.attention = Some("rejected".into());
+        let reason = match error {
+            Some("project_busy") => "项目正在执行其他工单",
+            Some("executor_paused") => "执行者已暂停接单",
+            Some("permission_ceiling" | "permission_policy_disabled") => "设备权限不足",
+            Some("project_binding_changed" | "project_not_registered_or_outside_root") => {
+                "项目登记已改变或超出允许范围"
+            }
+            Some("duplicate_or_invalid_contract") => "已有同一派工或任务说明不合规",
+            Some("timeout") => "执行超时",
+            _ => "未获得有效的执行回执",
+        };
+        format!("{project} 派工未完成，{reason}。")
+    }
+
     fn finish(
         &mut self,
         status: MeshTaskStatus,
@@ -98,19 +128,7 @@ impl Ticket {
             .as_ref()
             .and_then(|o| serde_json::from_value::<WorkResult>(o.clone()).ok())
         else {
-            self.state = State::Failed;
-            self.attention = Some("rejected".into());
-            let reason = match error {
-                Some("project_busy") => "项目正在执行其他工单",
-                Some("executor_paused") => "执行者已暂停接单",
-                Some("permission_ceiling" | "permission_policy_disabled") => "设备权限不足",
-                Some("project_binding_changed" | "project_not_registered_or_outside_root") => {
-                    "项目登记已改变或超出允许范围"
-                }
-                Some("duplicate_or_invalid_contract") => "已有同一派工或任务说明不合规",
-                _ => "未获得有效的执行回执",
-            };
-            return Ok(format!("{project} 派工未完成，{reason}。"));
+            return Ok(self.reject(&project, error));
         };
         self.bind(&result.ticket_id)?;
         let r = result.receipt.unwrap_or(Value::Null);
@@ -167,20 +185,36 @@ impl Ticket {
                             )
                     })
             });
-        self.receipt = Some(
-            json!({"workId":work,"runId":run,"checks":if verified{"passed"}else if failed{"failed"}else{"unverified"},
-            "evidence":r["evidence"].as_u64(),"toolCalls":r["toolCalls"].as_u64(),"revision":r["revision"].as_u64()}),
-        );
+        let reason_code = r["reasonCode"]
+            .as_str()
+            .filter(|code| super::reasons::is_known(code))
+            .or_else(|| {
+                (r["checks"] == "unverified").then_some(super::reasons::CHECKS_UNVERIFIABLE)
+            });
+        let mut receipt = json!({"workId":work,"runId":run,"checks":if verified{"passed"}else if failed{"failed"}else{"unverified"},
+            "evidence":r["evidence"].as_u64(),"toolCalls":r["toolCalls"].as_u64(),"revision":r["revision"].as_u64()});
+        if let Some(code) = reason_code {
+            receipt["reasonCode"] = json!(code);
+        }
+        self.receipt = Some(receipt);
         self.state = State::after_run(verified, false, false);
         self.attention = (!verified).then(|| "needs_review".into());
-        Ok(if verified {
-            format!(
+        if verified {
+            self.reason_code = None;
+            self.reason = None;
+            Ok(format!(
                 "{project} 已完成，{} 项验收通过。",
                 self.acceptance_criteria.len()
-            )
+            ))
         } else {
-            format!("{project} 需要复核，请在项目中查看未完成的验收或审批。")
-        })
+            let label = reason_code.and_then(super::reasons::label);
+            self.reason_code = reason_code.map(str::to_owned);
+            self.reason = label.map(str::to_owned);
+            Ok(match label {
+                Some(label) => format!("{project} 需要复核：{label}。"),
+                None => format!("{project} 需要复核，请在项目中查看未完成的验收或审批。"),
+            })
+        }
     }
 }
 

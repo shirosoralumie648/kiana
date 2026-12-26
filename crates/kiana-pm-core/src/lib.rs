@@ -13,6 +13,7 @@ mod conversation;
 mod criteria;
 mod delivery;
 mod history;
+pub mod reasons;
 mod routing;
 mod store;
 
@@ -216,6 +217,12 @@ pub struct Ticket {
     pub ticket_id: Option<String>,
     pub approvals: Vec<WorkApproval>,
     pub receipt: Option<Value>,
+    /// 固定失败原因类别，例如 `model_auth_failed`；不保存上游原始报错。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    /// 与 `reason_code` 对应的固定中文文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Set only for a PM stop sent to an assigned device. An executor can also
     /// terminate a run itself, in which case there is no outstanding cancellation.
     #[serde(default, skip_serializing_if = "Option::is_none")]

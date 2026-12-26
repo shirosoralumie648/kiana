@@ -30,6 +30,22 @@ pub(super) fn conclusion(t: &Value, extra: Option<&Extra>) -> String {
     }
 }
 
+/// 执行设备或上游给出的失败原因。只用固定中文文案，不显示原始报错或项目内容。
+fn reported_reason(t: &Value) -> Option<String> {
+    let reason = t["reason"].as_str().or_else(|| {
+        [
+            &t["reasonCode"],
+            &t["receipt"]["reasonCode"],
+            &t["receipt"]["progress"]["reasonCode"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find_map(kiana_pm_core::reasons::label)
+    })?;
+    let reason = reason.trim().trim_end_matches('。');
+    (!reason.is_empty()).then(|| reason.to_owned())
+}
+
 fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
     let state = state(t);
     if outdated(t) {
@@ -49,6 +65,9 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
         "running" => return "助手还在执行，暂时没有最终结论".into(),
         "cancelled" => return "这件事已经取消，没有交付".into(),
         _ => {}
+    }
+    if let Some(reason) = reported_reason(t) {
+        return reason;
     }
     if let Some(blocker) = blocker(t) {
         return blocker_reason(&blocker);

@@ -5,6 +5,7 @@ use super::*;
 use super::{
     journal::{Entry, Files, Journal},
     link::Event,
+    readiness::{self, Report},
     tickets::{self, Active},
 };
 use kiana_session::subagent::result::sha256_hex;
@@ -20,10 +21,18 @@ pub(super) struct Supervisor {
     registration_due: u64,
     replay_at: Option<u64>,
     identity_due: u64,
+    readiness: Report,
+    refresh_due: u64,
+    readiness_due: u64,
 }
 
 impl Supervisor {
-    pub fn open(files: Files, config: Config, user: Arc<DeviceSession>) -> Result<Self, String> {
+    pub fn open(
+        files: Files,
+        config: Config,
+        user: Arc<DeviceSession>,
+        readiness: Report,
+    ) -> Result<Self, String> {
         let owner = sha256_hex(
             format!("{}\0{}\0{}", user.origin, user.account_id, user.device_id).as_bytes(),
         );
@@ -52,7 +61,11 @@ impl Supervisor {
         files.begin()?;
         journal.online = false;
         journal.projects = config.projects.keys().cloned().collect();
+        journal.model = readiness.model.clone();
+        journal.ready = Some(readiness.ready());
+        journal.reason = readiness.reason().map(str::to_owned);
         files.save(&mut journal)?;
+        let now = now_ms();
         Ok(Self {
             files,
             config,
@@ -64,6 +77,9 @@ impl Supervisor {
             identity_due: 0,
             registration_due: 0,
             replay_at: None,
+            readiness,
+            refresh_due: 0,
+            readiness_due: now + 5_000,
         })
     }
 
@@ -85,7 +101,10 @@ impl Supervisor {
             let _ = self.finish(&id, Some("interrupted")).await;
         }
         self.flush();
-        let _ = self.config.advertise(&self.user, false).await;
+        let _ = self
+            .config
+            .advertise(&self.user, false, self.readiness.reason())
+            .await;
         transport.abort();
         let _ = transport.await;
         self.journal.online = false;
@@ -157,11 +176,63 @@ impl Supervisor {
         Ok(())
     }
 
+    /// 重新检查模型、凭据和允许目录；启动时发现的沙箱问题保留到重启执行者。
+    async fn recheck_readiness(&mut self) -> Result<(), String> {
+        let mut report = readiness::recheck(&self.config).await;
+        if let Some(sandbox) = self
+            .readiness
+            .problems
+            .iter()
+            .find(|problem| problem.code == kiana_pm_core::reasons::SANDBOX_FAILED)
+        {
+            report.problems.push(sandbox.clone());
+        }
+        report.problems.sort_by_key(|problem| match problem.code {
+            kiana_pm_core::reasons::MODEL_AUTH_FAILED | kiana_pm_core::reasons::NO_MODEL => 0,
+            kiana_pm_core::reasons::SANDBOX_FAILED => 1,
+            _ => 2,
+        });
+        self.apply_readiness(report)
+    }
+
+    fn apply_readiness(&mut self, report: Report) -> Result<(), String> {
+        let changed = self.readiness != report;
+        let model_changed = self.journal.model != report.model;
+        self.journal.model = report.model.clone();
+        self.journal.ready = Some(report.ready());
+        self.journal.reason = report.reason().map(str::to_owned);
+        self.readiness = report;
+        if changed {
+            self.registration_due = 0;
+            self.files.save(&mut self.journal)?;
+        } else if model_changed {
+            self.files.save(&mut self.journal)?;
+        }
+        Ok(())
+    }
+
     async fn tick(&mut self) -> Result<(), String> {
         let now = now_ms();
         if now >= self.identity_due {
             self.verify_user()?;
             self.identity_due = now + 3000;
+        }
+        // 新登记的项目无需重启执行者：定期重扫登记，变化后重新上报能力。
+        if now >= self.refresh_due {
+            self.refresh_due = now + 2_000;
+            if let Ok(true) = self.config.refresh() {
+                let names: Vec<_> = self.config.projects.keys().cloned().collect();
+                if names != self.journal.projects {
+                    self.journal.projects = names;
+                    self.registration_due = 0;
+                    self.files.save(&mut self.journal)?;
+                }
+            }
+        }
+        // 模型、凭据或允许目录变化后自动更新就绪状态，无需重启。
+        if now >= self.readiness_due {
+            self.readiness_due = now + 5_000;
+            self.recheck_readiness().await?;
         }
         let paused = self.files.paused()?;
         if self.paused != paused {
@@ -169,7 +240,12 @@ impl Supervisor {
             self.paused = paused;
         }
         if self.journal.online && now >= self.registration_due {
-            if self.config.advertise(&self.user, !paused).await.is_err() {
+            if self
+                .config
+                .advertise(&self.user, !paused, self.readiness.reason())
+                .await
+                .is_err()
+            {
                 self.journal.last_error = Some("executor_registration_failed".into());
                 self.registration_due = now + 10_000;
                 kiana_core::tracing::warn!(
@@ -226,7 +302,7 @@ impl Supervisor {
 
     async fn on_frame(&mut self, frame: Frame) -> Result<(), String> {
         match frame {
-            Frame::TaskDispatch(task) => self.dispatch(task)?,
+            Frame::TaskDispatch(task) => self.dispatch(task).await?,
             Frame::TaskCancel { task_id } => self.finish(&task_id, Some("cancelled")).await?,
             Frame::StreamChunk { task_id, content } => match WorkMessage::parse(&content) {
                 Ok(WorkMessage::TaskAck {}) => {
@@ -294,25 +370,37 @@ impl Supervisor {
         Ok(())
     }
 
-    fn dispatch(&mut self, task: MeshTaskDispatch) -> Result<(), String> {
+    async fn dispatch(&mut self, task: MeshTaskDispatch) -> Result<(), String> {
         self.verify_user()?;
         let id = task.task_id.clone();
         kiana_core::tracing::info!(
             target: "kiana::executor",
             "executor_dispatch_received task_id={id}"
         );
-        if let Some(entry) = self.journal.find(&id) {
+        if let Some(index) = self.journal.tasks.iter().position(|e| e.task_id == id) {
             if let Some(active) = self.active.get(&id) {
+                log_duplicate(&id, true);
                 stream(&self.socket, &id, active.running());
-            } else if entry.expires_at == task.expires_at {
-                entry.sent_at = 0;
+                return Ok(());
             }
-            kiana_core::tracing::info!(
-                target: "kiana::executor",
-                "executor_dispatch_duplicate task_id={id} active={}",
-                self.active.contains_key(&id)
+            // 因设备未就绪被拒绝的派工可以在修复后重新检查、再次接单；
+            // 其它已拒绝或已完成的派工保持幂等。
+            let rejected_not_ready = matches!(
+                &self.journal.tasks[index].terminal,
+                Some(Frame::TaskResult {
+                    error_message: Some(error),
+                    ..
+                }) if kiana_pm_core::reasons::not_ready_reason(error).is_some()
             );
-            return Ok(());
+            if rejected_not_ready {
+                self.journal.tasks.remove(index);
+            } else {
+                if self.journal.tasks[index].expires_at == task.expires_at {
+                    self.journal.tasks[index].sent_at = 0;
+                }
+                log_duplicate(&id, false);
+                return Ok(());
+            }
         }
         if !self.journal.room() {
             if let Some(tx) = &self.socket {
@@ -334,24 +422,32 @@ impl Supervisor {
             sent_at: 0,
         };
         let plan = if self.files.paused()? || self.files.stopping()? {
-            Err("executor_paused")
+            Err("executor_paused".to_owned())
         } else {
-            self.config
-                .plan(&task, &self.user.device_id)
-                .and_then(|plan| {
-                    if self.active.len() >= 4
-                        || self.active.values().any(|a| a.project == plan.project())
-                    {
-                        return Err("project_busy");
-                    }
-                    plan.reserve(&self.config, &mut entry, &self.journal.owner)?;
-                    Ok(plan)
-                })
+            // 接单前再查一次：凭据过期或模型被删时拒绝接单，让管家换设备。
+            self.recheck_readiness().await?;
+            if let Some(reason) = self.readiness.reason() {
+                Err(kiana_pm_core::reasons::not_ready_code(reason))
+            } else {
+                self.config
+                    .plan(&task, &self.user.device_id)
+                    .map_err(str::to_owned)
+                    .and_then(|plan| {
+                        if self.active.len() >= 4
+                            || self.active.values().any(|a| a.project == plan.project())
+                        {
+                            return Err("project_busy".to_owned());
+                        }
+                        plan.reserve(&self.config, &mut entry, &self.journal.owner)
+                            .map_err(str::to_owned)?;
+                        Ok(plan)
+                    })
+            }
         };
         self.journal.tasks.push(entry);
         self.files.save(&mut self.journal)?;
         let entry = self.journal.tasks.last_mut().ok_or("执行者状态丢失。")?;
-        match plan.and_then(|p| p.launch(&self.config, entry)) {
+        match plan.and_then(|p| p.launch(&self.config, entry).map_err(str::to_owned)) {
             Ok(job) => {
                 kiana_core::tracing::info!(
                     target: "kiana::executor",
@@ -367,8 +463,8 @@ impl Supervisor {
                     target: "kiana::executor",
                     "executor_dispatch_rejected task_id={id} error={code}"
                 );
-                entry.terminal = Some(tickets::reject(id, code));
-                self.journal.last_error = Some(code.into());
+                entry.terminal = Some(tickets::reject(id, &code));
+                self.journal.last_error = Some(code);
                 self.files.save(&mut self.journal)?;
             }
         }
@@ -446,4 +542,11 @@ fn stream(socket: &Option<mpsc::Sender<Frame>>, id: &str, update: WorkMessage) {
     {
         let _ = tx.try_send(frame);
     }
+}
+
+fn log_duplicate(id: &str, active: bool) {
+    kiana_core::tracing::info!(
+        target: "kiana::executor",
+        "executor_dispatch_duplicate task_id={id} active={active}"
+    );
 }

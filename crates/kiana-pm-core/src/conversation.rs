@@ -103,6 +103,8 @@ impl Ticket {
         self.project = Some(choice.project.clone());
         self.device = Some(choice.device.clone());
         self.attention = None;
+        self.reason_code = None;
+        self.reason = None;
         let mut capabilities = vec![MeshCapability::Filesystem];
         if self.access == Access::Execute {
             capabilities.push(MeshCapability::Shell);
@@ -461,6 +463,8 @@ impl Desk {
             ticket_id: None,
             approvals: Vec::new(),
             receipt: None,
+            reason_code: None,
+            reason: None,
             cancellation_requested_at: None,
             late_result: None,
             answered: Vec::new(),

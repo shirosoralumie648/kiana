@@ -598,8 +598,12 @@ impl Account {
         let socket = self.socket(&job.device)?;
         if let Frame::TaskDispatch(task) = &job.frame {
             let key = format!("route/{}", digest(&task.task_id));
-            if storage.get::<Route>(&key).await?.is_some() {
-                return Err(EXPIRED);
+            if let Some(existing) = storage.get::<Route>(&key).await? {
+                // 管家派出的任务已经结束时，允许同一张工单重新派给当前设备
+                //（例如设备未就绪后恢复或换设备）。其它重复派工仍然拒绝。
+                if !(existing.finished && existing.from == PM && existing.work) {
+                    return Err(EXPIRED);
+                }
             }
             let route = Route::start(PM, task, now())
                 .filter(|r| r.work && r.to == job.device)

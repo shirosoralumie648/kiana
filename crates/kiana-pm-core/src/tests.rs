@@ -147,3 +147,154 @@ fn split_explicit_steps_and_advance_time_without_execution() {
         );
     })
 }
+
+#[test]
+fn not_ready_rejection_keeps_ticket_in_needs_attention_with_fixed_reason() {
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let (_, frames) = apply(
+            &store,
+            &devices,
+            say("read", "@gallery 请检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        let task_id = store.0.borrow().tickets[0].task_id.clone();
+        let frame = Frame::TaskResult {
+            task_id: task_id.clone(),
+            status: MeshTaskStatus::Failed,
+            output: None,
+            error_message: Some("device_not_ready:model_auth_failed".into()),
+        };
+        let desk = receive(&store, "runner", &frame, 2).await.unwrap();
+        let ticket = &desk.tickets[0];
+        assert_eq!(ticket.state, State::Queued);
+        assert!(ticket.device.is_none());
+        assert_eq!(ticket.attention.as_deref(), Some("device_unavailable"));
+        assert_eq!(ticket.reason_code.as_deref(), Some("model_auth_failed"));
+        assert_eq!(ticket.reason.as_deref(), Some("模型鉴权失败"));
+        assert!(ticket.receipt.is_none());
+        let view = desk.snapshot(&devices);
+        let row = &view["tickets"][0];
+        assert_eq!(row["reasonCode"], "model_auth_failed");
+        assert_eq!(row["reason"], "模型鉴权失败");
+        assert_eq!(row["choices"][0]["device"], "runner");
+        let message = desk.conversation.last().unwrap().text.clone();
+        assert!(message.contains("设备未就绪：模型鉴权失败"), "{message}");
+        // 换设备或恢复后重新选择，会清掉旧原因并重新派工。
+        let choose: Request = serde_json::from_value(json!({
+            "id":"retry",
+            "action":{"type":"choose","taskId":task_id,"device":"runner","project":"gallery","confirmed":true}
+        }))
+        .unwrap();
+        let (_, out) = apply(&store, &devices, choose, 3).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].frame, Frame::TaskDispatch(_)));
+        let retried = store.0.borrow();
+        assert_eq!(retried.tickets[0].reason_code, None);
+        assert_eq!(retried.tickets[0].reason, None);
+        assert_eq!(retried.tickets[0].device.as_deref(), Some("runner"));
+    });
+}
+
+#[test]
+fn unknown_not_ready_reason_is_not_forwarded_or_requeued() {
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        apply(
+            &store,
+            &devices,
+            say("read", "@gallery 检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        let task_id = store.0.borrow().tickets[0].task_id.clone();
+        let frame = Frame::TaskResult {
+            task_id,
+            status: MeshTaskStatus::Failed,
+            output: None,
+            error_message: Some("device_not_ready:UPSTREAM_SECRET_TEXT".into()),
+        };
+        let desk = receive(&store, "runner", &frame, 2).await.unwrap();
+        assert_eq!(desk.tickets[0].state, State::Failed);
+        assert_eq!(desk.tickets[0].attention.as_deref(), Some("rejected"));
+        assert!(desk.tickets[0].reason_code.is_none());
+        let view = kiana_json::stringify_native(&desk.snapshot(&devices));
+        assert!(!view.contains("UPSTREAM_SECRET_TEXT"), "{view}");
+    });
+}
+
+#[test]
+fn unready_device_is_not_offered_and_receipt_reason_is_classified() {
+    block_on(async {
+        let mut unready = device("runner", "gallery");
+        unready.ceiling.ready = Some(false);
+        unready.ceiling.reason = Some("model_auth_failed".into());
+        let devices = [unready];
+        assert!(!devices[0].permits(Access::Read, false));
+        assert_eq!(
+            select(&devices, Some("gallery"), None, Access::Read, false),
+            Err("no_eligible_device")
+        );
+        let store = Memory::default();
+        let (desk, out) = apply(
+            &store,
+            &devices,
+            say("read", "@gallery 检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            desk.tickets[0].attention.as_deref(),
+            Some("no_eligible_device")
+        );
+
+        let ready = [device("runner", "gallery")];
+        let (_, frames) = apply(
+            &store,
+            &ready,
+            say("run", "@gallery 检查 README.md 是否存在"),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        let task_id = store.0.borrow().tickets.last().unwrap().task_id.clone();
+        let frame = Frame::TaskResult {
+            task_id,
+            status: MeshTaskStatus::Failed,
+            output: Some(json!({
+                "ticketId":"local","state":"needs_review",
+                "receipt":{"checks":"unverified","reasonCode":"model_auth_failed",
+                    "rawError":"UPSTREAM_SECRET_TEXT"}
+            })),
+            error_message: None,
+        };
+        let desk = receive(&store, "runner", &frame, 3).await.unwrap();
+        let ticket = desk.tickets.last().unwrap();
+        assert_eq!(ticket.state, State::NeedsReview);
+        assert_eq!(ticket.attention.as_deref(), Some("needs_review"));
+        assert_eq!(ticket.reason_code.as_deref(), Some("model_auth_failed"));
+        assert_eq!(ticket.reason.as_deref(), Some("模型鉴权失败"));
+        assert_eq!(
+            ticket.receipt.as_ref().unwrap()["reasonCode"],
+            "model_auth_failed"
+        );
+        let view = kiana_json::stringify_native(&desk.snapshot(&ready));
+        assert!(!view.contains("UPSTREAM_SECRET_TEXT"), "{view}");
+        assert!(
+            desk.conversation
+                .last()
+                .unwrap()
+                .text
+                .contains("需要复核：模型鉴权失败")
+        );
+    });
+}
