@@ -275,18 +275,18 @@ fn sum_items(items: &[Value], currency: &str) -> Result<i64, &'static str> {
         let Some(object) = item.as_object() else {
             return Err("商品明细不是对象");
         };
-        if let Some(item_currency) = object.get("currency") {
-            if !item_currency.is_null() {
-                let Some(item_currency) = item_currency
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|item_currency| !item_currency.is_empty())
-                else {
-                    return Err("商品明细币种无效");
-                };
-                if item_currency != currency {
-                    return Err("商品明细币种与报表不一致");
-                }
+        if let Some(item_currency) = object.get("currency")
+            && !item_currency.is_null()
+        {
+            let Some(item_currency) = item_currency
+                .as_str()
+                .map(str::trim)
+                .filter(|item_currency| !item_currency.is_empty())
+            else {
+                return Err("商品明细币种无效");
+            };
+            if item_currency != currency {
+                return Err("商品明细币种与报表不一致");
             }
         }
         let Some(amount) = non_negative_int(object.get("amount")) else {
