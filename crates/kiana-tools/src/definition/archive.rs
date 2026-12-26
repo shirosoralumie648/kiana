@@ -166,6 +166,11 @@ impl OutputArchive {
 
     /// Replace only text blocks and preserve non-text blocks and tool status.
     pub fn budget(&self, tool: &str, result: &mut AgentToolResult<JsonValue>) -> bool {
+        // `web_fetch` applies its own inline budgets and saves full page text itself;
+        // archiving here would replace it with redacted artifact:// previews.
+        if tool == "web_fetch" {
+            return false;
+        }
         let mut blocks = result.content.iter().filter_map(|block| match block {
             UserContentBlock::Text(t) => Some(t.text.as_str()),
             _ => None,
