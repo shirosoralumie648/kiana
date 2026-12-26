@@ -383,9 +383,10 @@ pub(crate) async fn maybe_auto_apply(
         match prepared {
             Ok((scope, id)) => {
                 let session = session.clone();
+                let ids = [id];
                 let apply = apply_isolated_copies_with(
                     &scope,
-                    &[id],
+                    &ids,
                     &[],
                     cancel,
                     move |request, cancel| {
