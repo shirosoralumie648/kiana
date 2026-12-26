@@ -77,7 +77,7 @@ class Interrupted(Terminal):
         self.server.release.set()
         self.send("/recover continue", "MUST_NOT_BE_WRITTEN")
         self.assertFalse((self.project / "delayed.txt").exists())
-        self.key("1", "已收到工具结果")
+        self.approve("1", "已收到工具结果")
         self.assertEqual((self.project / "delayed.txt").read_text(), "MUST_NOT_BE_WRITTEN")
         self.assertEqual(len(self.requests), 3)
         self.quit()
@@ -104,7 +104,7 @@ class Interrupted(Terminal):
     def test_completed_command_is_not_dispatched_again(self):
         self.server.RequestHandlerClass = CompletedCommandModel
         self.send("执行一次本地命令", "请求运行命令")
-        self.key("1", "已收到第一次命令结果")
+        self.approve("1", "已收到第一次命令结果")
         result = self.project / "completed.txt"
         self.assertEqual(result.read_text(), "one\n")
         self.reopen()

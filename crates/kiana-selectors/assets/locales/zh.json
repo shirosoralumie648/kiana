@@ -483,7 +483,7 @@
     "native.approval.session_detail": "同一工具和目标，切换权限后清除",
     "native.approval.decline": "3 拒绝并说明原因",
     "native.approval.decline_detail": "不执行本次操作",
-    "native.approval.shortcut": "1/Y 允许   3/N 说明   Enter 确认   Esc 拒绝",
+    "native.approval.shortcut": "1/Y 选中   3/N 说明   Enter 确认   Esc 拒绝",
     "native.approval.reason_input": "填写拒绝理由，发送给模型",
     "native.approval.reason_keys": "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
     "native.approval.reveal": "放大终端查看请求",
@@ -600,6 +600,6 @@
     "native.work.division": "查看分工",
     "native.work.agenda": "个人待办",
     "native.approval.reason_keys_short": "Enter 拒绝   Tab 返回",
-    "native.approval.shortcut_short": "1/Y 允许   3/N 说明   Enter   Esc"
+    "native.approval.shortcut_short": "1/Y 选中   3/N 说明   Enter   Esc"
   }
 }

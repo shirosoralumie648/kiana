@@ -45,7 +45,7 @@ class Restore(Mouse):
 
     def edit(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        answer = self.key("1", "已收到工具结果")
+        answer = self.approve("1", "已收到工具结果")
         self.assertEqual(self.path.read_text(), "APPROVAL_SENTINEL", self.requests[-1]["messages"][-1])
         if "Esc 停止" in answer:
             self.expect("描述任务")

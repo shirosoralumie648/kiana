@@ -55,6 +55,7 @@ impl Card {
             max_scroll: 0,
             visible: false,
             answers: json!({}),
+            guard: ApprovalGuard::default(),
         };
         Self {
             request: card.clone(),

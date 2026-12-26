@@ -26,11 +26,13 @@ pub(super) struct Dialog {
     max_scroll: usize,
     visible: bool,
     answers: Value,
+    guard: ApprovalGuard,
 }
 
 mod approval;
 pub(crate) mod project;
-use approval::{Scope, permission_reason};
+use approval::{ApprovalGuard, Scope, permission_reason};
+pub(in crate::agent_tui) use approval::{DraftRoute, IDLE_HOLD, draft_typing_key, type_draft_key};
 
 impl Dialog {
     pub(super) fn new(
@@ -125,6 +127,7 @@ impl Dialog {
             max_scroll: 0,
             visible: false,
             answers: json!({}),
+            guard: ApprovalGuard::default(),
         })
     }
     fn approval_action(
@@ -208,6 +211,10 @@ impl Dialog {
         }
     }
     pub(super) fn key(&mut self, key: &str, rows: usize) -> Option<Value> {
+        self.key_at(key, rows, Instant::now())
+    }
+
+    pub(super) fn key_at(&mut self, key: &str, rows: usize, now: Instant) -> Option<Value> {
         let is = |s| matches_key(key, s);
         if is("escape") || is("ctrl+c") {
             return Some(json!({"id":self.id,"error":{"message":"cancelled"}}));
@@ -225,7 +232,7 @@ impl Dialog {
                 self.scroll.saturating_add(step).min(self.max_scroll)
             };
         } else if self.action.is_some() {
-            return self.approval_key(key);
+            return self.approval_key(key, now);
         } else if is("up") || is("down") || is("tab") || is("shift+tab") {
             self.selected = menu::cycle(self.selected, self.count(), is("down") || is("tab"));
         } else if is("enter") {
@@ -360,6 +367,7 @@ impl Dialog {
     pub(super) fn pointer(&mut self, target: Target, up: bool) {
         match target {
             Target::DialogChoice(i) if !self.input.rejected && i < self.count() => {
+                self.engage(Instant::now());
                 self.selected = i;
                 if self.multi() && !self.writing() {
                     self.toggle();
@@ -436,8 +444,8 @@ impl Dialog {
             (true, _, _, _) => "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
             (_, _, _, 0..=19) => "Enter 确认  Esc",
             (_, _, _, 0..=29) => "Enter 确认  Esc 取消",
-            (_, true, _, 68..) => "1/Y 允许   3/N 说明   Tab 填写拒绝理由   Enter 确认   Esc 拒绝",
-            (_, true, _, _) => "1/Y 允许   3/N 说明   Enter 确认   Esc 拒绝",
+            (_, true, _, 68..) => "1/Y 选中   3/N 说明   Tab 填写拒绝理由   Enter 确认   Esc 拒绝",
+            (_, true, _, _) => "1/Y 选中   3/N 说明   Enter 确认   Esc 拒绝",
             (_, _, true, _) => "↑↓ 选择   空格 多选   Enter 确认   Esc 取消",
             _ => "↑↓ 选择   Enter 确认   Esc 取消",
         }
@@ -484,6 +492,9 @@ impl Dialog {
         };
         let top = total_rows - rows;
         self.visible = cols >= 24 && rows >= 9;
+        if self.visible && self.action.is_some() {
+            self.present(Instant::now());
+        }
         if !self.visible {
             if self.action.is_some() {
                 self.selected = self.count().saturating_sub(1);
@@ -579,8 +590,7 @@ impl Dialog {
         for s in &mut lines {
             s.insert_str(0, "  ")
         }
-        context.resize(top, String::new());
-        context.extend(lines);
+        context = self.finish_frame(context, lines, top, cols, t);
         t.frame(&context, cols, total_rows, cursor)
     }
 }
@@ -659,7 +669,8 @@ mod tests {
             assert!(dialog.key(key, 7).is_none());
         }
         assert!(dialog.render(Theme::Plain, 80, 24, 1).contains("拒绝"));
-        let answer = dialog.key("\r", 24).unwrap();
+        let now = Instant::now() + Duration::from_secs(2);
+        let answer = dialog.key_at("\r", 24, now).unwrap();
         assert_eq!(answer["result"]["decision"], "decline");
         assert_eq!(client.answer(&answer).unwrap()["cancelled"], true);
     }
