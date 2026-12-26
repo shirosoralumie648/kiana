@@ -45,6 +45,7 @@ impl ManagedWorktrees<'_> {
                 .run(&self.source, &diff, 4096, cancel)
                 .await?
                 .checked()?;
+            // 只 stat 本次新建的本地临时补丁文件，不遍历目录；放在主线程上不会慢。
             if fs::metadata(patch.path())?.len() == 0 {
                 continue;
             }
@@ -82,74 +83,29 @@ impl ManagedWorktrees<'_> {
         if files.truncated {
             return Err(io::Error::other("Untracked worktree paths exceed the carry limit").into());
         }
-        for entry in files
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|entry| !entry.is_empty())
-        {
-            if cancel.is_cancelled() {
-                return Err(GitError::Cancelled);
-            }
-            #[cfg(unix)]
-            let relative = {
-                use std::os::unix::ffi::OsStrExt as _;
-                Path::new(std::ffi::OsStr::from_bytes(entry))
-            };
-            #[cfg(not(unix))]
-            let relative = Path::new(std::str::from_utf8(entry).map_err(io::Error::other)?);
-            if relative
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
-            {
-                return Err(io::Error::other("Invalid untracked worktree path").into());
-            }
-            let source = self.source.join(relative);
-            if source.starts_with(&self.root) || source.starts_with(&self.state) {
-                continue;
-            }
-            if relative
-                .components()
-                .any(|component| matches!(component, Component::Normal(part) if part.eq_ignore_ascii_case(".git")))
-            {
-                return Err(io::Error::other("Invalid untracked Git metadata path").into());
-            }
-            let target = destination.join(relative);
-            if let Some(parent) = source.parent() {
-                ensure_directories(parent, false)?;
-            }
-            if let Some(parent) = target.parent() {
-                ensure_directories(parent, true)?;
-            }
-            let metadata = source.symlink_metadata()?;
-            if metadata.is_file() {
-                let mut options = fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                }
-                let mut input = options.open(&source)?;
-                if !input.metadata()?.is_file() {
-                    return Err(io::Error::other("Untracked path changed during carry").into());
-                }
-                let mut output = File::create_new(&target)?;
-                io::copy(&mut input, &mut output)?;
-                output.set_permissions(metadata.permissions())?;
-            } else if metadata.is_symlink() {
-                let link = fs::read_link(source)?;
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(link, target)?;
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_file(link, target)?;
-                #[cfg(not(any(unix, windows)))]
-                return Err(
-                    io::Error::other("Cannot carry symbolic links on this platform").into(),
-                );
-            } else {
-                return Err(io::Error::other("Cannot carry a non-regular untracked file").into());
-            }
-        }
+        // 逐个复制未跟踪文件可能很慢，整段放进阻塞线程池；闭包内每轮检查取消。
+        let source = self.source.clone();
+        let root = self.root.clone();
+        let state = self.state.clone();
+        let destination = destination.to_path_buf();
+        let entries = files.stdout;
+        let cancel_owned = cancel.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            copy_untracked_entries(
+                &source,
+                &root,
+                &state,
+                &destination,
+                &entries,
+                &cancel_owned,
+            )
+        });
+        let joined = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(GitError::Cancelled),
+            joined = handle => joined,
+        };
+        joined.map_err(|error| GitError::Io(io::Error::other(error.to_string())))??;
         Ok(())
     }
 
@@ -188,6 +144,7 @@ impl ManagedWorktrees<'_> {
             let sub_root = self.source.join(&relative);
             // 未初始化（目录不存在或没有 .git）的子模块没有本地工作区改动可携带；
             // 同时避免 status 向上冒泡读到父仓库。
+            // 每个子模块只做两次小 stat，不遍历目录，留在主线程上不会明显卡顿。
             let initialized = sub_root.join(".git").symlink_metadata().is_ok()
                 && sub_root
                     .symlink_metadata()
@@ -227,6 +184,83 @@ impl ManagedWorktrees<'_> {
         }
         Ok(())
     }
+}
+
+/// 复制 `ls-files --others` 列出的未跟踪文件与符号链接（在阻塞线程池里执行）。
+fn copy_untracked_entries(
+    source_root: &Path,
+    root: &Path,
+    state: &Path,
+    destination: &Path,
+    entries: &[u8],
+    cancel: &CancellationToken,
+) -> Result<(), GitError> {
+    for entry in entries
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        if cancel.is_cancelled() {
+            return Err(GitError::Cancelled);
+        }
+        #[cfg(unix)]
+        let relative = {
+            use std::os::unix::ffi::OsStrExt as _;
+            Path::new(std::ffi::OsStr::from_bytes(entry))
+        };
+        #[cfg(not(unix))]
+        let relative = Path::new(std::str::from_utf8(entry).map_err(io::Error::other)?);
+        if relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(io::Error::other("Invalid untracked worktree path").into());
+        }
+        let source = source_root.join(relative);
+        if source.starts_with(root) || source.starts_with(state) {
+            continue;
+        }
+        if relative
+            .components()
+            .any(|component| matches!(component, Component::Normal(part) if part.eq_ignore_ascii_case(".git")))
+        {
+            return Err(io::Error::other("Invalid untracked Git metadata path").into());
+        }
+        let target = destination.join(relative);
+        if let Some(parent) = source.parent() {
+            ensure_directories(parent, false)?;
+        }
+        if let Some(parent) = target.parent() {
+            ensure_directories(parent, true)?;
+        }
+        let metadata = source.symlink_metadata()?;
+        if metadata.is_file() {
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut input = options.open(&source)?;
+            if !input.metadata()?.is_file() {
+                return Err(io::Error::other("Untracked path changed during carry").into());
+            }
+            let mut output = File::create_new(&target)?;
+            io::copy(&mut input, &mut output)?;
+            output.set_permissions(metadata.permissions())?;
+        } else if metadata.is_symlink() {
+            let link = fs::read_link(source)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link, target)?;
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(link, target)?;
+            #[cfg(not(any(unix, windows)))]
+            return Err(io::Error::other("Cannot carry symbolic links on this platform").into());
+        } else {
+            return Err(io::Error::other("Cannot carry a non-regular untracked file").into());
+        }
+    }
+    Ok(())
 }
 
 const MAX_PENDING_ENTRY_BYTES: usize = 1024 * 1024;

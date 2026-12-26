@@ -4,7 +4,7 @@ use super::*;
 use crate::terminal_ui::{
     diff_preview,
     menu::{self, Choice},
-    prose,
+    mouse, prose,
     style::*,
 };
 use kiana_tui::text::visible_width;

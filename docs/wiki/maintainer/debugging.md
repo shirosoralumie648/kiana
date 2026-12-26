@@ -40,6 +40,10 @@ KIANA_TIMING=1 kiana --help 2>&1 | tail -40
 | 卡死/不返回 | 事件流未 end、取消未传播、锁重入 | `agent_loop.rs`、`local` set |
 | 崩溃 | panic 钩子、崩溃日志 | `setup.rs`、`kiana-resources/src/crash_log.rs` |
 
+### 2.1 主线程卡顿日志
+
+开发构建（`cfg!(debug_assertions)`）下，Agent 与 Work 的 TUI 启动 `MainThreadStallMonitor`：后台线程每 10ms 查看主线程心跳，主线程超过 50ms 没打点就向 `kiana::tui::stall` 记录一条 `warn`，字段为 `main_thread_stalled_ms` 和 `phase`（`agent_poll`/`agent_draw`/`agent_input`/`agent_dispatch`/`agent_idle` 等）。同一段卡顿只报一次，下一次打点后重新计时；release 构建不启动该线程。它不需要也不会读取新的环境变量。
+
 ---
 
 ## 3. 构建问题

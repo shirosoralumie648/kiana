@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal_ui::mouse;
 
 fn command_card(id: &str, dangerous: bool) -> Dialog {
     let packet = json!({

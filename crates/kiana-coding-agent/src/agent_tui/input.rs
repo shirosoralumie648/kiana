@@ -1,6 +1,7 @@
 //! Input dispatch keeps pending confirmations separate from typed text.
 use super::dialog::{DraftRoute, draft_typing_key, type_draft_key};
 use super::*;
+use crate::terminal_ui::mouse::{self, Input};
 use crate::terminal_ui::shortcuts::{self, Action as Chat};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,5 +345,91 @@ impl Ui {
             self.draft.key(key)
         }
         Ok(())
+    }
+}
+
+impl Ui {
+    pub(super) async fn handle_inputs(
+        &mut self,
+        screen: &mut Screen,
+        rpc: &mut Rpc,
+        keys: Vec<Input>,
+        mut stale: bool,
+        mut dirty: bool,
+        changed: Option<Hits<Target>>,
+        was_open: bool,
+        rows: usize,
+    ) -> bool {
+        for input in keys {
+            if was_open && !self.approvals.active() {
+                break;
+            }
+            if self.approvals.active() {
+                self.approvals
+                    .input(input, stale || dirty, &mut self.notice)
+                    .await;
+                dirty = true;
+                if !self.approvals.active() {
+                    break;
+                }
+                continue;
+            }
+            if !matches!(&input, Input::Key(_)) {
+                self.pending_key = None;
+            }
+            let modal = self.dialogs.front().map(|d| d.id.clone());
+            let result = match input {
+                Input::Pointer(p) => {
+                    if let Some(help) = &mut self.help {
+                        help.wheel(p.gesture);
+                        dirty = true;
+                        continue;
+                    }
+                    // A wheel movement can change the decision under Enter.
+                    // Show the new selection before accepting a click.
+                    if self.image_prompt.is_some()
+                        || stale
+                        || p.gesture == mouse::Gesture::Click
+                            && (dirty
+                                || changed
+                                    .as_ref()
+                                    .is_some_and(|old| !pointer::stable(old, &self.hits, p)))
+                    {
+                        continue;
+                    }
+                    let Some((target, x)) = self.hits.target(p) else {
+                        continue;
+                    };
+                    let target = *target;
+                    stale = p.gesture == mouse::Gesture::Click;
+                    if let Target::Key("\x1c") = target {
+                        self.notice = screen.select_text();
+                        Ok(())
+                    } else {
+                        Box::pin(self.pointer(rpc, target, x, p.gesture, rows)).await
+                    }
+                }
+                Input::Key(k) => {
+                    stale = true;
+                    Box::pin(self.follower_key(rpc, &k, rows)).await
+                }
+                Input::Capture(on) => {
+                    stale = true;
+                    self.notice = mouse::notice(on).into();
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                self.notice = error
+            }
+            dirty = true;
+            if !screen.active()
+                || self.exit.is_some()
+                || modal.is_some() && modal.as_ref() != self.dialogs.front().map(|d| &d.id)
+            {
+                break;
+            }
+        }
+        dirty
     }
 }

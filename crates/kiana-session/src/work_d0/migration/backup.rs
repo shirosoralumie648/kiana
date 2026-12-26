@@ -24,20 +24,54 @@ pub(super) fn backup_manifest(
     store: &DurableWorkLedgerV3,
     receipt: &AdoptionReceipt,
 ) -> BackupManifest {
+    backup_manifest_at(store.slot(), receipt)
+}
+
+/// 阻塞线程池任务 panic/取消时的统一错误包装（`JoinError` 不是 `io::Error`）。
+pub(super) fn join_error(error: tokio::task::JoinError) -> MigrationError {
+    MigrationError::Io(io::Error::other(format!(
+        "migration blocking task failed: {error}"
+    )))
+}
+
+pub(super) fn backup_manifest_at(slot: &str, receipt: &AdoptionReceipt) -> BackupManifest {
     BackupManifest {
-        slot: store.slot().to_owned(),
+        slot: slot.to_owned(),
         migration_id: receipt.migration_id.clone(),
         source_fingerprint: receipt.source_fingerprint.clone(),
     }
 }
 
+/// 旧签名薄转发：保留给同步调用方；异步路径用 [`write_backup_at`] 把参数搬进
+/// `spawn_blocking`（`&DurableWorkLedgerV3` 不能跨线程借用）。
+#[expect(
+    dead_code,
+    reason = "retain the store-taking forwarding form for sync callers"
+)]
 pub(super) fn write_backup(
     store: &DurableWorkLedgerV3,
     dir: &Path,
     receipt: &AdoptionReceipt,
     source: &str,
 ) -> Result<(), MigrationError> {
-    if let Some(slot) = store.storage_path()
+    write_backup_at(
+        store.slot(),
+        store.storage_path().as_deref(),
+        dir,
+        receipt,
+        source,
+    )
+}
+
+/// 写备份的核心实现：只依赖拥有的 slot 与存储路径，便于整体放进阻塞线程池。
+pub(super) fn write_backup_at(
+    slot: &str,
+    storage_path: Option<&Path>,
+    dir: &Path,
+    receipt: &AdoptionReceipt,
+    source: &str,
+) -> Result<(), MigrationError> {
+    if let Some(slot) = storage_path
         && let Some(ancestor) = dir.ancestors().find(|path| path.is_dir())
         && ancestor.canonicalize()?.starts_with(slot.canonicalize()?)
     {
@@ -46,7 +80,7 @@ pub(super) fn write_backup(
         ));
     }
     fs::create_dir_all(dir)?;
-    let manifest = backup_manifest(store, receipt);
+    let manifest = backup_manifest_at(slot, receipt);
     persist_backup_file(dir, SOURCE_FILE, source.as_bytes())?;
     persist_backup_file(dir, MANIFEST_FILE, canonical(&manifest)?.as_bytes())?;
     let (verified, bytes) = read_backup(dir)?;

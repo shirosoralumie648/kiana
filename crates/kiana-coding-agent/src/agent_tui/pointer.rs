@@ -1,6 +1,9 @@
 //! Controls mapped by the currently displayed Agent view.
 use super::*;
-use crate::terminal_ui::{Caret, mouse::Gesture};
+use crate::terminal_ui::{
+    Caret,
+    mouse::{self, Gesture},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
