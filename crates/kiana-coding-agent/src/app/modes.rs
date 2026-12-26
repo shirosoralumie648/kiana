@@ -366,6 +366,11 @@ async fn initialize_mode_input(
     )
     .await?;
     reject_ephemeral_print_command(parsed, app_mode, &initial)?;
+    // 超大 stdin 保存在宿主临时目录；只把这个文件加入沙箱读取边界，让模型调用
+    // bash/grep/read 时不会因为私有 /tmp 覆盖而看不到它。
+    if let Some(path) = &initial.external_stdin_file {
+        session.add_sandbox_readable_path(path.clone());
+    }
     time("prepareInitialMessage", TimingLabel::Main);
 
     init_theme(

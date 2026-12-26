@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -182,11 +182,13 @@ import json, subprocess, sys
 cmd = [sys.argv[1]] + json.loads(sys.argv[2])
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 try:
-    out, err = p.communicate(timeout=5)
+    p.wait(timeout=5)
 except subprocess.TimeoutExpired:
     p.kill()
+    p.wait()
     print("kiana timed out with open stdin", file=sys.stderr)
     sys.exit(99)
+out, err = p.communicate()
 print(json.dumps({"code": p.returncode, "stdout": out, "stderr": err}))
 "#,
         ),
@@ -374,6 +376,29 @@ async fn questionless_stdin_waits_past_three_seconds_for_eof() {
     command.stdin(Stdio::piped());
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
+
+    // 写端保持打开且不写数据，先确认进程真的在等 stdin，再写入内容。
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut observed_stderr = String::new();
+    let saw_hint = tokio::time::timeout(WAIT, async {
+        loop {
+            let mut line = String::new();
+            if stderr.read_line(&mut line).await.unwrap() == 0 {
+                return observed_stderr.contains("stdin");
+            }
+            observed_stderr.push_str(&line);
+            if observed_stderr.contains("stdin") {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_hint,
+        "questionless kiana -p must announce waiting on stdin while the pipe is open and empty: {observed_stderr}"
+    );
+
     stdin.write_all(b"only from stdin\n").await.unwrap();
     stdin.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(3500)).await;
@@ -384,12 +409,17 @@ async fn questionless_stdin_waits_past_three_seconds_for_eof() {
     assert!(requests(&server).await.is_empty());
     drop(stdin);
 
-    let output = tokio::time::timeout(Duration::from_secs(8), child.wait_with_output())
-        .await
-        .expect("questionless run did not start after stdin closed")
-        .unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("stdin"));
+    let (output, rest_stderr) = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut rest_stderr = String::new();
+        stderr.read_to_string(&mut rest_stderr).await.unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        (output, rest_stderr)
+    })
+    .await
+    .expect("questionless run did not start after stdin closed");
+    let stderr = format!("{observed_stderr}{rest_stderr}");
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("stdin"));
     let serialized = serde_json::to_string(&requests(&server).await).unwrap();
     assert!(serialized.contains("only from stdin"));
 }
@@ -583,6 +613,7 @@ async fn oversized_stdin_with_no_tools_exits_nonzero_with_clear_error() {
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let log = make_log(4 * 1024 * 1024, 5);
+    let expected_bytes = log.trim().len();
     let writer = tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let mut file_stdin = stdin.into_std().unwrap();
@@ -598,8 +629,8 @@ async fn oversized_stdin_with_no_tools_exits_nonzero_with_clear_error() {
     assert!(!output.status.success(), "expected non-zero exit");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("4194304"),
-        "error should state byte size: {stderr}"
+        stderr.contains(&expected_bytes.to_string()),
+        "error should state byte size {expected_bytes}: {stderr}"
     );
     assert!(
         stderr.contains("65536"),
