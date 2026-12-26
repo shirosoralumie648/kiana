@@ -4,9 +4,12 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
+use crate::checkpoint::undo::apply_restore_undo_with_sync;
 use crate::checkpoint::{
-    AgentWriteLedger, CheckpointManager, CheckpointOptions, TakeOutcome, apply_restore_undo,
+    AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, TakeOutcome,
+    apply_restore_undo,
 };
 use crate::provenance::FileChangeKind;
 
@@ -411,15 +414,11 @@ fn apply_restore_undo_keeps_finished_files_when_a_later_file_fails() {
     let paths: Vec<&str> = undo_files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(paths, vec!["check.py", "src/a.py"]);
 
-    // A directory where the temp file must go makes the second undo fail.
-    let blocker = fx
-        .workdir
-        .canonicalize()
-        .unwrap()
-        .join("src")
-        .join(format!("a.py.kiana-tmp.{}", std::process::id()));
-    fs::create_dir(&blocker).unwrap();
-    let error = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap_err();
+    // Inject an fsync failure while undoing the second file.
+    let error = apply_restore_undo_with_sync(&fx.workdir, &mut undo_files, |_| {
+        Err(std::io::Error::other("injected fsync failure"))
+    })
+    .unwrap_err();
     assert!(error.to_string().contains("io error"), "{error}");
     assert!(!fx.workdir.join("check.py").exists());
     assert_eq!(
@@ -429,8 +428,7 @@ fn apply_restore_undo_keeps_finished_files_when_a_later_file_fails() {
     assert_eq!(undo_files.len(), 1);
     assert_eq!(undo_files[0].path, "src/a.py");
 
-    // Once the obstacle is gone, retrying only undoes the remaining file.
-    fs::remove_dir(&blocker).unwrap();
+    // Retrying only undoes the remaining file.
     let restored = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
     assert_eq!(restored, vec!["src/a.py".to_string()]);
     assert!(undo_files.is_empty());
@@ -532,8 +530,12 @@ fn apply_restore_undo_refuses_symlink_parent_directory() {
         fs::read_to_string(outside.path().join("a.py")).unwrap(),
         "a=1\n"
     );
-    let temp = format!("a.py.kiana-tmp.{}", std::process::id());
-    assert!(!outside.path().join(temp).exists());
+    let leftovers: Vec<_> = fs::read_dir(outside.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     assert_eq!(undo_files.len(), 1);
 }
 
@@ -565,4 +567,253 @@ fn apply_restore_undo_refuses_symlink_parent_when_recreating_file() {
             .is_symlink()
     );
     assert_eq!(undo_files.len(), 1);
+}
+
+fn temp_files_in(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != ".git" {
+                    pending.push(path);
+                }
+            } else if name.starts_with(".tmp.") {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn restore_one_keeps_original_file_when_fsync_fails() {
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::write(fx.workdir.join("src/a.py"), "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let error = fx
+        .manager
+        .restore_inner_with_sync(&fx.workdir, Some(&commit), &ledger, false, |_| {
+            Err(std::io::Error::other("injected fsync failure"))
+        })
+        .unwrap_err();
+    match error {
+        CheckpointError::RestoreFailed {
+            path,
+            message,
+            rolled_back,
+        } => {
+            assert_eq!(path, "src/a.py");
+            assert!(message.contains("injected fsync failure"), "{message}");
+            assert!(rolled_back, "rollback should succeed after restore failure");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
+        "agent edit\n"
+    );
+    assert!(temp_files_in(&fx.workdir).is_empty());
+}
+
+#[test]
+fn rollback_keeps_restored_file_when_fsync_fails() {
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::write(fx.workdir.join("src/a.py"), "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    let error = report
+        .transaction
+        .rollback_with_sync(|_| Err(std::io::Error::other("injected fsync failure")))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("injected fsync failure"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
+        "a=1\n"
+    );
+    assert!(temp_files_in(&fx.workdir).is_empty());
+}
+
+#[test]
+fn undo_keeps_restored_file_when_fsync_fails() {
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::write(fx.workdir.join("src/a.py"), "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    let mut undo_files = report.into_undo_files();
+    let error = apply_restore_undo_with_sync(&fx.workdir, &mut undo_files, |_| {
+        Err(std::io::Error::other("injected fsync failure"))
+    })
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("injected fsync failure"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
+        "a=1\n"
+    );
+    assert_eq!(undo_files.len(), 1);
+    assert_eq!(undo_files[0].path, "src/a.py");
+    assert!(temp_files_in(&fx.workdir).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_and_undo_preserve_executable_script() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture(1);
+    let script = fx.workdir.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho restored\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let commit = fx.snapshot();
+    fs::write(&script, "#!/bin/sh\necho agent\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "run.sh", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    assert_eq!(report.restored, vec!["run.sh".to_string()]);
+    let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755, "existing executable bit must be preserved");
+    let output = Command::new(&script).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "restored\n");
+
+    let mut undo_files = report.into_undo_files();
+    let restored = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+    assert_eq!(restored, vec!["run.sh".to_string()]);
+    let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755, "undo must keep the previous executable bit");
+    assert_eq!(
+        fs::read_to_string(&script).unwrap(),
+        "#!/bin/sh\necho agent\n"
+    );
+
+    // A deleted executable script is recreated with 0755 from the git mode.
+    let fx = fixture(1);
+    let script = fx.workdir.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho recreated\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let commit = fx.snapshot();
+    fs::remove_file(&script).unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Delete, "run.sh", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    assert_eq!(report.restored, vec!["run.sh".to_string()]);
+    let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755, "new executable script must be created 0755");
+    let output = Command::new(&script).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "recreated\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_keeps_existing_restrictive_mode_and_undo_accepts_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture(1);
+    let file = fx.workdir.join("src/a.py");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    let commit = fx.snapshot();
+    fs::write(&file, "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(
+        mode, 0o700,
+        "restore must preserve the existing target mode"
+    );
+    let mut undo_files = report.into_undo_files();
+    assert_eq!(undo_files.len(), 1);
+    assert_eq!(
+        undo_files[0].installed.as_ref().and_then(|rev| rev.mode),
+        Some(0o700)
+    );
+    let restored = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+    assert_eq!(restored, vec!["src/a.py".to_string()]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "agent edit\n");
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o700, "undo must keep the previous target mode");
+}
+
+#[test]
+fn restore_1000_files_reports_atomic_and_baseline_timing() {
+    let fx = fixture(0);
+    let bulk = fx.workdir.join("bulk");
+    fs::create_dir_all(&bulk).unwrap();
+    for index in 0..1000 {
+        fs::write(
+            bulk.join(format!("file-{index}.txt")),
+            format!("old {index}\n"),
+        )
+        .unwrap();
+    }
+    let commit = fx.snapshot();
+    let mut ledger = fx.ledger();
+    let mut observed = Vec::new();
+    for index in 0..1000 {
+        let relative = format!("bulk/file-{index}.txt");
+        fs::write(fx.workdir.join(&relative), format!("new {index}\n")).unwrap();
+        observed.push((FileChangeKind::Modify, relative, None));
+    }
+    let observed_refs: Vec<_> = observed
+        .iter()
+        .map(|(kind, path, summary)| (*kind, path.as_str(), *summary))
+        .collect();
+    observe(&mut ledger, &observed_refs);
+
+    let started = Instant::now();
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    let atomic_elapsed = started.elapsed();
+    assert_eq!(report.restored.len(), 1000);
+    for index in 0..1000 {
+        assert_eq!(
+            fs::read_to_string(bulk.join(format!("file-{index}.txt"))).unwrap(),
+            format!("old {index}\n")
+        );
+    }
+
+    let baseline = tempfile::tempdir().unwrap();
+    let baseline_started = Instant::now();
+    for index in 0..1000 {
+        let target = baseline.path().join(format!("file-{index}.txt"));
+        let temp = baseline.path().join(format!(".file-{index}.tmp"));
+        fs::write(&temp, format!("old {index}\n")).unwrap();
+        fs::rename(&temp, &target).unwrap();
+    }
+    let baseline_elapsed = baseline_started.elapsed();
+    eprintln!(
+        "restore 1000 files: atomic={atomic_elapsed:?}, old_write_rename={baseline_elapsed:?}"
+    );
 }

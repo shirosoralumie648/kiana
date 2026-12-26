@@ -14,7 +14,7 @@
 //!   `(turn_id, workdir)` 去重；同一 turn 的后续 mutating tool 不会重复提交。
 //! - **跳过规则**：root/home（及 home 的祖先）、`node_modules`/`target`/`.git`
 //!   等目录、文件数/总大小超限、树未变化时不产生 commit。
-//! - **原子 metadata**：临时文件 + rename，崩溃后最多留下一个孤儿临时文件。
+//! - **原子 metadata**：临时文件落盘后 rename，失败时清理临时文件。
 //!
 //! 参考设计（只借鉴行为，不复制代码）：
 //! - `reference_project/gemini-cli/packages/core/src/services/gitService.ts` 的
@@ -39,6 +39,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kiana_core::atomic_file::{AtomicWriteMode, WritePolicy, write_atomic_with};
 use serde::{Deserialize, Serialize};
 
 use crate::subagent::result::sha256_hex;
@@ -502,6 +503,17 @@ impl CheckpointManager {
         ledger: &AgentWriteLedger,
         preview: bool,
     ) -> Result<RestoreReport, CheckpointError> {
+        self.restore_inner_with_sync(workdir, commit, ledger, preview, |file| file.sync_all())
+    }
+
+    fn restore_inner_with_sync(
+        &self,
+        workdir: &Path,
+        commit: Option<&str>,
+        ledger: &AgentWriteLedger,
+        preview: bool,
+        sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
+    ) -> Result<RestoreReport, CheckpointError> {
         let workdir = canonical_workdir(workdir)?;
         if let Some(reason) = self.too_broad_reason(&workdir) {
             return Err(match reason {
@@ -631,7 +643,14 @@ impl CheckpointManager {
         let to_restore = plan.to_restore;
 
         for relative in to_restore {
-            if let Err(error) = self.restore_one(&git, &commit, &workdir, &relative, &mut report) {
+            if let Err(error) = self.restore_one_with_sync(
+                &git,
+                &commit,
+                &workdir,
+                &relative,
+                &mut report,
+                |file| sync_file(file),
+            ) {
                 let rolled_back = report.transaction.rollback().is_ok();
                 return Err(CheckpointError::RestoreFailed {
                     path: relative,
@@ -1070,7 +1089,14 @@ pub struct RestoreTransaction {
 
 impl RestoreTransaction {
     /// 回滚到恢复前。
-    pub fn rollback(mut self) -> Result<RollbackReport, CheckpointError> {
+    pub fn rollback(self) -> Result<RollbackReport, CheckpointError> {
+        self.rollback_with_sync(|file| file.sync_all())
+    }
+
+    fn rollback_with_sync(
+        mut self,
+        sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
+    ) -> Result<RollbackReport, CheckpointError> {
         let mut report = RollbackReport::default();
         for backup in self.backups.drain(..) {
             let absolute = self.workdir.join(&backup.relative);
@@ -1079,20 +1105,11 @@ impl RestoreTransaction {
                     if let Some(parent) = absolute.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let temp = temp_path(&absolute);
-                    fs::write(&temp, bytes)?;
-                    if let Some(mode) = backup.mode {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(mode));
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            let _ = mode;
-                        }
-                    }
-                    fs::rename(&temp, &absolute)?;
+                    let policy = match backup.mode {
+                        Some(mode) => WritePolicy::Exact(mode & 0o7777),
+                        None => WritePolicy::Mode(AtomicWriteMode::PreserveOrPrivate),
+                    };
+                    write_atomic_with(&absolute, &bytes, policy, &sync_file)?;
                     report.restored.push(backup.relative);
                 }
                 None => {
@@ -1466,12 +1483,6 @@ fn ensure_parent(path: &Path, created: &mut Vec<PathBuf>) -> Result<(), Checkpoi
     fs::create_dir_all(parent)?;
     created.extend(missing);
     Ok(())
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".kiana-tmp.{}", std::process::id()));
-    path.with_file_name(name)
 }
 
 #[cfg(unix)]

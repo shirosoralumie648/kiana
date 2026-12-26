@@ -7,6 +7,7 @@ macro_rules! test_name {
 
 mod abort;
 mod ansi_utils;
+mod atomic_file;
 mod changelog;
 mod child_process;
 mod clipboard;

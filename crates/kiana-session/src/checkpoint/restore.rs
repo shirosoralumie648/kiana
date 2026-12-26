@@ -383,13 +383,14 @@ pub(super) fn remove_empty_ancestors(workdir: &Path, mut dir: Option<&Path>) {
 }
 
 impl CheckpointManager {
-    pub(super) fn restore_one(
+    pub(super) fn restore_one_with_sync(
         &self,
         git: &GitRunner<'_>,
         commit: &str,
         workdir: &Path,
         relative: &str,
         report: &mut RestoreReport,
+        sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
     ) -> Result<(), CheckpointError> {
         let in_commit = git.run_allow_status(
             &["cat-file", "-e", &format!("{commit}:{relative}")],
@@ -400,29 +401,17 @@ impl CheckpointManager {
             let blob = git.run(&["cat-file", "blob", &format!("{commit}:{relative}")])?;
             let mode = git.file_mode(commit, relative)?;
             ensure_parent(&absolute, &mut report.transaction.created_dirs)?;
-            let temp = temp_path(&absolute);
-            fs::write(&temp, &blob.stdout)?;
-            if let Some(mode) = mode {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let permissions = if mode == 0o100755 {
-                        fs::Permissions::from_mode(0o755)
-                    } else {
-                        fs::Permissions::from_mode(0o644)
-                    };
-                    fs::set_permissions(&temp, permissions)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = mode;
-                }
-            }
-            fs::rename(&temp, &absolute)?;
+            let new_mode = if mode == Some(0o100755) { 0o755 } else { 0o644 };
+            kiana_core::atomic_file::write_atomic_with(
+                &absolute,
+                &blob.stdout,
+                kiana_core::atomic_file::WritePolicy::PreserveOr(new_mode),
+                sync_file,
+            )?;
             Some(super::RestoredFileRevision {
                 sha256: super::sha256_hex(&blob.stdout),
                 size: blob.stdout.len() as u64,
-                mode: mode.map(|mode| if mode == 0o100755 { 0o755 } else { 0o644 }),
+                mode: super::file_mode(&absolute).map(|mode| mode & 0o7777),
             })
         } else {
             // checkpoint 里没有这个文件：agent 在 checkpoint 之后创建了它，删除即恢复。

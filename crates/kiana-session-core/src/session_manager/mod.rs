@@ -64,9 +64,6 @@
 //! `SessionManager` 的构造/追加/投影/树遍历 → 会话发现（`list*`）。
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicUsize;
-
-#[cfg(not(target_arch = "wasm32"))]
 mod discovery;
 #[cfg(not(target_arch = "wasm32"))]
 mod doctor;
@@ -183,9 +180,6 @@ const MAX_CONCURRENT_SESSION_DISCOVERY_LOADS: usize = 64;
 /// 迁移备份保留数量：新建备份后只保留最近这么多个 `.bak-*` 文件，更旧的删除。
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SESSION_FILE_BACKUPS: usize = 5;
-/// 原子写盘用的临时文件序号（同一进程内避免并发创建同名临时文件）。
-#[cfg(not(target_arch = "wasm32"))]
-static NEXT_SESSION_TEMP_FILE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(target_arch = "wasm32"))]
 const CURRENT_SESSION_LIST_PUBLISH_INTERVAL: u64 = 10;
 #[cfg(not(target_arch = "wasm32"))]

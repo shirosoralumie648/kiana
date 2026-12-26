@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -418,21 +418,15 @@ fn write_artifact(path: &Path, content: &str, key: &str) -> Result<()> {
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    let directory = parent(path);
-    let temp = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let file = OpenOptions::new().write(true).create_new(true).open(&temp);
-    let mut file = io_at(&temp, file)?;
-    let result = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let result =
-        io_at(&temp, result).and_then(|()| io_at(path, file_durability::replace_file(&temp, path)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result?;
-    io_at(directory, file_durability::sync_directory(directory))
+    crate::atomic_file::write_atomic(
+        path,
+        content.as_bytes(),
+        crate::atomic_file::AtomicWriteMode::ProjectShared,
+    )
+    .map_err(|source| WorkflowCheckpointError::Io {
+        path: path.into(),
+        source,
+    })
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {

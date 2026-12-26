@@ -569,33 +569,47 @@ fn now_millis() -> u128 {
 
 /// `activateManagedRelease(managedRoot, version)`。
 fn activate_managed_release(managed_root: &str, version: &str) -> Result<(), String> {
+    activate_managed_release_with_sync(managed_root, version, |file| file.sync_all())
+}
+
+fn activate_managed_release_with_sync(
+    managed_root: &str,
+    version: &str,
+    sync_file: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let current_path = join_path(&[managed_root, "current-version"]);
-    let temporary_path = join_path(&[
-        managed_root,
-        &format!(
-            "current-version.tmp.{}-{}",
-            std::process::id(),
-            now_millis()
+    let bytes = format!("{version}\n");
+    let map_error = |phase: kiana_core::atomic_file::WritePhase, error: std::io::Error| match phase
+    {
+        kiana_core::atomic_file::WritePhase::Open => {
+            node_fs_error_message(&error, "open", Some(Path::new(&current_path)), None)
+        }
+        kiana_core::atomic_file::WritePhase::Write => node_fs_error_message(
+            &error,
+            "rename",
+            Some(Path::new(&current_path)),
+            Some(Path::new(&current_path)),
         ),
-    ]);
-    let result = (|| {
-        // 先写临时文件再 rename（而不是原地覆写）：避免 current-version 被读到写了一半的
-        // 内容。临时名带 pid 与毫秒时间戳，避免重入时互相覆盖。
-        std::fs::write(&temporary_path, format!("{version}\n")).map_err(|error| {
-            node_fs_error_message(&error, "open", Some(Path::new(&temporary_path)), None)
-        })?;
-        std::fs::rename(&temporary_path, &current_path).map_err(|error| {
-            node_fs_error_message(
-                &error,
-                "rename",
-                Some(Path::new(&temporary_path)),
-                Some(Path::new(&current_path)),
-            )
-        })
-    })();
-    // 失败也要清掉临时文件；清理错误与 `rmSync(..., {force:true})` 一样忽略。
-    let _ = std::fs::remove_file(&temporary_path);
-    result
+    };
+    match kiana_core::atomic_file::replace_atomic_with(
+        Path::new(&current_path),
+        bytes.as_bytes(),
+        kiana_core::atomic_file::WritePolicy::Mode(
+            kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+        ),
+        || Ok(()),
+        map_error,
+        sync_file,
+    ) {
+        Err(message) => Err(message),
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(node_fs_error_message(
+            &error,
+            "rename",
+            Some(Path::new(&current_path)),
+            Some(Path::new(&current_path)),
+        )),
+    }
 }
 
 /// 递归删除（`rmSync(..., {force:true, recursive:true})`），错误忽略。
@@ -3213,3 +3227,6 @@ mod tests {
         assert_eq!(signal_name(34), "SIG34");
     }
 }
+#[cfg(test)]
+#[path = "package_manager_cli/tests/atomic_release.rs"]
+mod atomic_release_tests;

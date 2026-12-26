@@ -564,9 +564,11 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), BatchError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path)?;
+    kiana_core::atomic_file::write_atomic(
+        path,
+        text.as_bytes(),
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    )?;
     Ok(())
 }
 

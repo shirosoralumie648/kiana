@@ -130,6 +130,21 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 相关实现见 [`memory_wiring/preview.rs`](../../crates/kiana-session/src/memory_wiring/preview.rs)、[`recall.rs`](../../crates/kiana-memory/src/recall.rs)、[`invalidation.rs`](../../crates/kiana-memory/src/store/write_batch/invalidation.rs)。
 
+## 统一原子写入
+
+覆盖写入本地状态、会话和执行记录时使用 [`kiana_core::atomic_file`](../../crates/kiana-core/src/atomic_file.rs)：在目标同目录创建临时文件并写入，设置最终权限后对文件调用 `sync_all`，再原子替换目标并同步父目录。替换前会再次检查目标，拒绝符号链接目标、非常规目标和符号链接父目录；临时文件在失败返回时清理，不删除其他进程留下的临时文件。父目录同步失败会返回错误，但此时新内容已经可见。`kiana-config` 保留原来的重导出，旧调用方行为不变。
+
+权限策略分 `Private`（新旧均 `0600`）、`ProjectShared`（保留已有权限，新建 `0644`）、`PreserveOrPrivate`（保留已有权限，新建 `0600`），以及恢复、回滚和撤销使用的 `WritePolicy`（按指定权限新建或精确设置）。checkpoint 恢复对已有文件保留原权限和可执行位，新文件按 git 权限位创建（`100755` 为 `0755`，其余 `0644`）；回滚使用备份权限；撤销使用恢复前的权限位（`& 0o777`）。测试可经 `write_atomic_with` 或 `replace_atomic_with` 注入落盘失败，确认原文件字节不变且不留下 `.tmp.` 文件。
+
+以下写入有意不走该实现：
+
+- [`kiana-tools/src/atomic_write.rs`](../../crates/kiana-tools/src/atomic_write.rs)：异步写入、no-clobber 语义和自定义错误码。
+- [`kiana-server/src/daemon/ide/files.rs`](../../crates/kiana-server/src/daemon/ide/files.rs)：需要 ETag、显式权限和专用错误。
+- [`kiana-memory/src/store/persistence.rs`](../../crates/kiana-memory/src/store/persistence.rs)、[`kiana-ai/src/cli.rs`](../../crates/kiana-ai/src/cli.rs)、[`kiana-codemode/src/wasm/disk_cache.rs`](../../crates/kiana-codemode/src/wasm/disk_cache.rs)：所在 crate 不依赖 `kiana-core`，补依赖需要改依赖方向。
+- no-clobber、流式写入、目录创建、自更新替换、日志轮转和远程对象存储不是同目录普通文件覆盖写。
+
+验收覆盖 `kiana-core/tests/atomic_file.rs`（权限策略、符号链接和非常规目标拒绝、失败注入与临时文件清理）、`checkpoint/tests/undo.rs`（恢复、回滚、撤销的落盘失败注入，可执行位与权限保留，1,000 个文件恢复与旧 `fs::write` + `fs::rename` 的计时对比；计时只打印不设阈值），以及 `checkpoint/metadata.rs`、`checkpoint/ledger.rs`、`execution.rs`、`package_manager_cli.rs` 内的失败注入测试。1,000 个文件的改前/改后耗时需在目标机器运行测试查看。
+
 ## 迁移和恢复清单
 
 - [ ] 新数据包含可识别 schema/version，旧版仍可读取或迁移失败可诊断。

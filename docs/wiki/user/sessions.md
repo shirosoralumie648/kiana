@@ -381,6 +381,7 @@ settings 未启用的分项）；settings 显式 `continuity: false` 是整体�
 - 跳过 root/home（及 home 祖先）、`node_modules`、`target`、`.git`、`.kiana`；超过 20,000 个文件或
   256 MiB 时跳过该次快照。
 - 恢复会核对 agent 最后一次写入的内容。只有明确记录为 agent 删除的路径才会因缺失而还原。重命名还会核对目标文件，避免覆盖用户后续编辑。用户自行修改或删除的文件、符号链接和嵌套仓库等会被跳过。
+- 恢复、回滚和撤销写文件时先在目标目录写临时文件并落盘，再原子替换并同步目录；写入失败时原文件保持不变，也不留下临时文件。已有文件保留原权限和可执行位；新建文件按快照记录的 git 权限位创建（可执行文件 0755，其余 0644）。回滚按备份时的权限还原，撤销按恢复前的权限写回，但只保留 `0777` 权限位，不恢复 setuid、setgid 或 sticky 位。
 - **恢复入口需要 continuity**：启用 continuity 后，TUI 与 `-p` 文本模式的 `/restore` 会预览最新
   checkpoint，只有 `/restore confirm` 才真正写回工作区；未启用时输出
   `Checkpoints are not enabled for this session.`。没有对应 CLI flag；Rust SDK 也可用

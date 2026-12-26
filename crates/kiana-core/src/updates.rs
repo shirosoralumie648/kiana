@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions, TryLockError};
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -258,18 +258,9 @@ pub(crate) fn settings_check_enabled(agent_dir: &Path) -> bool {
 
 pub(crate) fn write_json_atomically(dir: &Path, name: &str, value: &Value) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    let result = file
-        .write_all(kiana_json::js_object::stringify(value).as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&temp, dir.join(name)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    crate::atomic_file::write_atomic(
+        &dir.join(name),
+        kiana_json::js_object::stringify(value).as_bytes(),
+        crate::atomic_file::AtomicWriteMode::ProjectShared,
+    )
 }
