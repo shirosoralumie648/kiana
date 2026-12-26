@@ -572,6 +572,14 @@ async fn password_pdf_fails_without_rendering_images() {
 }
 
 #[cfg(unix)]
+/// One page holding `chars` letters, wrapped in small type: pdftotext skips text past the page edge.
+fn full_page(page: usize, chars: usize) -> String {
+    const PER_LINE: usize = 100;
+    let lines = "A".repeat(PER_LINE);
+    let body = format!("({lines}) Tj T* ").repeat(chars / PER_LINE);
+    format!("BT /F1 5 Tf 6 TL 36 760 Td (page {page}) Tj T* {body}ET")
+}
+
 fn write_stream_pdf(path: &Path, streams: &[String]) {
     let count = streams.len();
     let font_id = 3 + count * 2;
@@ -735,14 +743,7 @@ async fn pdfinfo_password_error_returns_chinese_password_message() {
 async fn text_budget_exhaustion_reports_actual_pages_and_truncation() {
     let temp = tempdir().unwrap();
     let pdf = temp.path().join("long-pages.pdf");
-    let streams: Vec<String> = (1..=20)
-        .map(|p| {
-            format!(
-                "BT /F1 12 Tf 72 720 Td (page {p} {}) Tj ET",
-                "A".repeat(6400)
-            )
-        })
-        .collect();
+    let streams: Vec<String> = (1..=20).map(|p| full_page(p, 6400)).collect();
     write_stream_pdf(&pdf, &streams);
     let content = render_pdf(&pdf, Some("1-20"), &PdfReadSettings::default(), None, None)
         .await
@@ -768,14 +769,7 @@ async fn text_budget_exhaustion_reports_actual_pages_and_truncation() {
 async fn mixed_text_budget_reports_actual_pages_and_skips_pages_after_budget() {
     let temp = tempdir().unwrap();
     let pdf = temp.path().join("long-mixed.pdf");
-    let mut streams: Vec<String> = (1..=19)
-        .map(|p| {
-            format!(
-                "BT /F1 12 Tf 72 720 Td (page {p} {}) Tj ET",
-                "A".repeat(7000)
-            )
-        })
-        .collect();
+    let mut streams: Vec<String> = (1..=19).map(|p| full_page(p, 7000)).collect();
     streams.push(String::new());
     write_stream_pdf(&pdf, &streams);
     let content = render_pdf(&pdf, Some("1-20"), &PdfReadSettings::default(), None, None)

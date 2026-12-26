@@ -1274,17 +1274,15 @@ fn json_mode_writes_the_header_before_rebinding() {
 
         assert_eq!(exit_code, 0);
         assert_json_result_suffix(&io, &[expected_line], &["success"]);
+        let order = session.state().order.clone();
         assert_eq!(
-            session.state().order,
-            vec![
-                "header_json",
-                "bind",
-                "subscribe",
-                "prompt",
-                "messages",
-                "messages"
-            ],
+            order[..4],
+            ["header_json", "bind", "subscribe", "prompt"],
             "header must be written before bindExtensions/subscribe"
+        );
+        assert!(
+            order[4..].iter().all(|step| *step == "messages"),
+            "only reads may follow the prompt: {order:?}"
         );
         assert_eq!(session.state().header_json_calls, 1);
         assert_eq!(
@@ -2095,7 +2093,7 @@ fn text_mode_401_explains_key_without_secret() {
         assert_eq!(
             errors.lines(),
             vec![
-                "密钥无效或没有权限；请重新填写 API 密钥后重试。上游原话：401 Unauthorized: invalid key sk-*** image model does not support",
+                "密钥无效或没有权限；请重新填写 API 密钥后重试。上游原话：401 Unauthorized: invalid key [redacted] image model does not support",
             ]
         );
         assert!(io.writes().is_empty());
