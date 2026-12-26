@@ -62,6 +62,12 @@ pub(crate) fn api_call_attributes(record: &ApiCallRecord) -> SpanAttributes {
     if let Some(ttfm) = record.ttfm_ms {
         attributes.insert("kiana.api.ttfm_ms".into(), AttributeValue::Number(ttfm));
     }
+    if let Some(error_type) = &record.error_type {
+        attributes.insert(
+            "error.type".into(),
+            AttributeValue::String(error_type.clone()),
+        );
+    }
     attributes
 }
 
@@ -264,6 +270,10 @@ pub(crate) fn tool_call_attributes(record: &ToolCallRecord, kind: &str) -> SpanA
     if let Some(error_type) = &record.error_type {
         attributes.insert(
             "kiana.tool.error_type".into(),
+            AttributeValue::String(error_type.clone()),
+        );
+        attributes.insert(
+            "error.type".into(),
             AttributeValue::String(error_type.clone()),
         );
     }

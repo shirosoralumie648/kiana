@@ -59,7 +59,7 @@ impl Core {
                 )
                 .await;
             }
-            AgentEvent::AgentEnd { .. } => self.observe_agent_end_telemetry().await,
+            AgentEvent::AgentEnd { messages } => self.observe_agent_end_telemetry(messages).await,
             _ => {}
         }
     }
@@ -86,6 +86,8 @@ impl Core {
     }
 
     fn observe_message_update_telemetry(&self, assistant_message_event: &AssistantMessageEvent) {
+        self.telemetry
+            .record_sse_event_current(assistant_message_event.kind());
         let meaningful = match assistant_message_event {
             AssistantMessageEvent::TextDelta { delta, .. } if !delta.is_empty() => {
                 !delta.trim().is_empty()
@@ -115,7 +117,27 @@ impl Core {
     }
 
     async fn observe_assistant_end_telemetry(&self, assistant: &AssistantMessage) {
-        let is_error = assistant.stop_reason == StopReason::Error;
+        let (error_type, error_message) = match assistant.stop_reason {
+            StopReason::Error => {
+                let message = assistant
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "provider call failed".to_string());
+                let error_type =
+                    kiana_telemetry::error_class::classify_error(None, &message).to_string();
+                (Some(error_type), Some(message))
+            }
+            StopReason::Aborted => (
+                Some("cancelled".to_string()),
+                Some(
+                    assistant
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "operation aborted".to_string()),
+                ),
+            ),
+            _ => (None, None),
+        };
         let (usage, cost_source) = match self.model_for_message(assistant) {
             Some(model) => {
                 let accounted = account_provider_usage(&model, &assistant.usage, None);
@@ -142,12 +164,8 @@ impl Core {
                     usage,
                     cost_source,
                     stop_reason: Some(stop_reason_label(assistant.stop_reason).to_string()),
-                    error_type: is_error.then(|| {
-                        assistant
-                            .error_message
-                            .clone()
-                            .unwrap_or_else(|| "provider_error".to_string())
-                    }),
+                    error_type,
+                    error_message,
                 },
                 Some(assistant),
             )
@@ -178,11 +196,73 @@ impl Core {
             .await;
     }
 
-    async fn observe_agent_end_telemetry(&self) {
+    /// 整次运行的停止原因：正常、取消、轮数上限、预算上限、循环保护、报错。
+    fn run_stop_reason(&self, messages: &[AgentMessage]) -> (&'static str, String) {
+        if self
+            .agent
+            .loop_guard()
+            .is_some_and(|guard| lock(&guard).snapshot().stopped.is_some())
+        {
+            return ("loop_guard", "loop guard stopped the run".to_string());
+        }
+        if let Some(assistant) = messages
+            .iter()
+            .rev()
+            .find_map(|message| message.as_assistant())
+        {
+            match assistant.stop_reason {
+                StopReason::Aborted => return ("cancelled", "run cancelled".to_string()),
+                StopReason::Error => {
+                    let message = assistant
+                        .error_message
+                        .as_deref()
+                        .unwrap_or("provider call failed");
+                    return ("error", self.telemetry.scrub_error_message(message));
+                }
+                StopReason::TurnCapped => {
+                    return ("turn_limit", "turn budget exhausted".to_string());
+                }
+                StopReason::TokenCapped
+                | StopReason::CostCapped
+                | StopReason::TimeCapped
+                | StopReason::Length => {
+                    return ("budget_limit", "budget exhausted".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(budget) = self.agent.budget() {
+            if let Some(reason) = lock(&budget).stop_reason() {
+                return match reason {
+                    kiana_agent_core::budget::BudgetStopReason::TurnCapped => {
+                        ("turn_limit", "turn budget exhausted".to_string())
+                    }
+                    _ => ("budget_limit", "budget exhausted".to_string()),
+                };
+            }
+        }
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            return ("cancelled", "run cancelled".to_string());
+        }
+        ("normal", String::new())
+    }
+
+    async fn observe_agent_end_telemetry(&self, messages: &[AgentMessage]) {
         self.telemetry.interrupt_open_spans().await;
         let agent_run_span = lock(&self.agent_run_span).take();
+        let (reason, message) = self.run_stop_reason(messages);
         if let Some(span) = agent_run_span {
-            span.finish().await;
+            let mut attributes = kiana_telemetry::SpanAttributes::new();
+            attributes.insert(
+                "kiana.run.stop_reason".into(),
+                kiana_telemetry::AttributeValue::String(reason.to_string()),
+            );
+            span.span().set_attributes(attributes);
+            if reason == "normal" {
+                span.finish().await;
+            } else {
+                span.finish_with_error(reason, &message).await;
+            }
         }
         self.telemetry.end_agent_run();
     }

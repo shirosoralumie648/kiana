@@ -3,18 +3,30 @@
 use crate::common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::telemetry::{INVALID_HEADER, spawn_collector};
 use common::*;
 use indexmap::IndexMap;
 use kiana_agent_core::SessionTelemetry;
-use kiana_ai::providers::faux::{FauxAssistantMessageOptions, FauxResponseStep, faux_tool_call};
-use kiana_ai::types::StopReason;
+use kiana_agent_core::budget::{BudgetConfig, budget_handle};
+use kiana_agent_core::types::StreamFn;
+use kiana_ai::event_stream::{AssistantMessageEventStream, create_assistant_message_event_stream};
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
+};
+use kiana_ai::types::{AssistantMessageEvent, DoneReason, StopReason};
+use kiana_ai::utils::provider_retry::{
+    HeaderLookup, ProviderError, ProviderRetryOptions, retry_provider_request,
+};
 use kiana_session::agent_session::PromptOptions;
-use kiana_telemetry::ContentCapture;
 use kiana_telemetry::metrics::DropReason;
-use kiana_telemetry::names::{SESSION_TURNS, TURN_TTFM_MS, TURN_TTFT_MS};
+use kiana_telemetry::names::{
+    API_RETRIES, HOOK_RUNS, SESSION_TURNS, SSE_EVENTS, STARTUP_PHASE_DURATION_MS, TURN_TTFM_MS,
+    TURN_TTFT_MS,
+};
 use kiana_telemetry::otel::{OtlpConfig, OtlpExporter, OtlpProtocol, OtlpSignal};
+use kiana_telemetry::{AttributeValue, ContentCapture, SpanStatus};
 use serde_json::json;
 
 fn bash_step(command: &str) -> FauxResponseStep {
@@ -279,7 +291,7 @@ async fn bash_traceparent_uses_the_tool_span_id() {
             "TRACEPARENT span id must not be the run root span id"
         );
         assert!(
-            tool.ended_ms.is_some(),
+            tool.ended_ms >= tool.started_ms,
             "tool span must be settled on normal completion"
         );
         harness.cleanup();
@@ -490,6 +502,641 @@ async fn tool_result_fake_secret_is_redacted() {
         );
         let dump = format!("{spans:?}");
         assert!(!dump.contains("sk-testsecret1234567890abc"));
+        harness.cleanup();
+    })
+    .await;
+}
+
+fn error_response(message: &str) -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message(
+        "",
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some(message.to_string()),
+            ..Default::default()
+        },
+    ))
+}
+
+fn bash_timeout_step(command: &str, timeout_secs: f64) -> FauxResponseStep {
+    let mut args = IndexMap::new();
+    args.insert("command".to_string(), json!(command));
+    args.insert("timeout".to_string(), json!(timeout_secs));
+    FauxResponseStep::Message(faux_assistant_message(
+        faux_tool_call("bash", args),
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        },
+    ))
+}
+
+fn message_stream(text: &str) -> AssistantMessageEventStream {
+    let message = faux_assistant_message(text, FauxAssistantMessageOptions::default());
+    let stream = create_assistant_message_event_stream();
+    let _ = stream.push(AssistantMessageEvent::Done {
+        reason: DoneReason::Stop,
+        message: Box::new(message.clone()),
+    });
+    stream.end(message);
+    stream
+}
+
+/// 轮数预算用完的运行要标成失败，并写清停止原因是轮数上限；启动阶段也留下 span 和指标。
+#[tokio::test]
+async fn turn_limit_run_is_marked_failed_and_startup_phases_are_recorded() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        let budget = budget_handle(
+            BudgetConfig::default().with_max_turns(1),
+            &harness.agent.model(),
+        );
+        harness.agent.set_budget(Some(budget));
+        harness.set_responses(vec![bash_step("echo turn one"), faux_text_response("done")]);
+        harness
+            .session
+            .prompt("budget".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let root = spans
+            .iter()
+            .find(|span| span.name.starts_with("invoke_agent"))
+            .expect("root span");
+        assert_eq!(attr_text(root, "kiana.run.stop_reason"), Some("turn_limit"));
+        assert!(
+            matches!(
+                &root.status,
+                SpanStatus::Error { error: Some(error) }
+                    if error.name == "turn_limit" && error.message == "turn budget exhausted"
+            ),
+            "{:?}",
+            root.status
+        );
+
+        let startup_spans: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name.starts_with("kiana.session.startup "))
+            .collect();
+        let mut phases: Vec<&str> = startup_spans
+            .iter()
+            .filter_map(|span| attr_text(span, "kiana.startup.phase"))
+            .collect();
+        phases.sort_unstable();
+        assert_eq!(phases.as_slice(), ["config", "hooks", "session"]);
+        for span in &startup_spans {
+            assert!(
+                matches!(
+                    span.attributes.get("kiana.startup.duration_ms"),
+                    Some(AttributeValue::Number(duration)) if *duration >= 0.0
+                ),
+                "{:?}",
+                span.attributes
+            );
+        }
+        let metrics = telemetry
+            .memory()
+            .expect("in-memory telemetry")
+            .get_metrics();
+        let mut metric_phases: Vec<&str> = metrics
+            .iter()
+            .filter(|metric| metric.name == STARTUP_PHASE_DURATION_MS)
+            .filter_map(|metric| match metric.attributes.get("phase") {
+                Some(AttributeValue::String(phase)) => Some(phase.as_str()),
+                _ => None,
+            })
+            .collect();
+        metric_phases.sort_unstable();
+        assert_eq!(metric_phases.as_slice(), ["config", "hooks", "session"]);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 模拟服务回 400 且正文带假密钥：chat span 的 error.type 是固定的“请求无效”，
+/// 内存记录和 OTLP 导出里都不能出现密钥。
+#[tokio::test]
+async fn invalid_request_error_type_is_fixed_and_export_scrubs_secret() {
+    run(async {
+        let secret = "sk-fake-secret-123456";
+        let mut collector = spawn_collector().await;
+        let mut config = OtlpConfig::default().with_protocol(OtlpProtocol::HttpJson);
+        if let Some(collector) = &collector {
+            config.endpoint.clone_from(&collector.endpoint);
+        } else {
+            config = config.with_header(INVALID_HEADER, "invalid");
+        }
+        let exporter = Arc::new(OtlpExporter::new(config).expect("exporter"));
+        let telemetry = Arc::new(
+            SessionTelemetry::new()
+                .with_capture(ContentCapture::enabled())
+                .with_exporter(Arc::clone(&exporter)),
+        );
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![error_response(&format!(
+            "400 bad request: invalid api key {secret}"
+        ))]);
+        harness
+            .session
+            .prompt("trigger".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let chat = spans
+            .iter()
+            .find(|span| span.name.starts_with("chat "))
+            .expect("chat span");
+        assert_eq!(attr_text(chat, "error.type"), Some("invalid_request"));
+        assert!(
+            matches!(
+                &chat.status,
+                SpanStatus::Error { error: Some(error) }
+                    if error.name == "invalid_request"
+                        && error.message.contains("[REDACTED]")
+                        && !error.message.contains(secret)
+            ),
+            "{:?}",
+            chat.status
+        );
+        let root = spans
+            .iter()
+            .find(|span| span.name.starts_with("invoke_agent"))
+            .expect("root span");
+        assert_eq!(attr_text(root, "kiana.run.stop_reason"), Some("error"));
+        assert!(
+            matches!(
+                &root.status,
+                SpanStatus::Error { error: Some(error) }
+                    if error.name == "error"
+                        && error.message.contains("[REDACTED]")
+                        && !error.message.contains(secret)
+            ),
+            "{:?}",
+            root.status
+        );
+        let dump = format!(
+            "{spans:?}{:?}{:?}",
+            telemetry.recorded_logs(),
+            telemetry.memory().map(|memory| memory.get_metrics())
+        );
+        assert!(
+            !dump.contains(secret),
+            "in-memory telemetry leaked the secret"
+        );
+        assert!(dump.contains("[REDACTED]"), "expected redaction marker");
+
+        let outcome = telemetry.flush().await;
+        if let Some(collector) = &mut collector {
+            assert!(outcome.is_success(), "{outcome:?}");
+            let bodies: Vec<String> = collector
+                .take_requests()
+                .into_iter()
+                .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+                .collect();
+            assert_eq!(bodies.len(), 3, "traces/logs/metrics must all be exported");
+            let exported = bodies.concat();
+            assert!(
+                !exported.contains(secret),
+                "OTLP export leaked the secret: {exported}"
+            );
+            assert!(
+                exported.contains("[REDACTED]"),
+                "OTLP export missing redaction marker"
+            );
+        } else {
+            assert_eq!(outcome.failures.len(), 3, "{outcome:?}");
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 工具超时要记成 tool_timeout；模型调用的 SSE 事件挂在 chat span 上并记指标。
+#[tokio::test]
+async fn tool_timeout_has_its_own_error_type_and_sse_events_attach_to_chat() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            bash_timeout_step("sleep 5", 0.1),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("timeout".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let tool = spans
+            .iter()
+            .find(|span| span.name == "execute_tool bash")
+            .expect("tool span");
+        assert_eq!(attr_text(tool, "kiana.tool.status"), Some("timeout"));
+        assert_eq!(attr_text(tool, "error.type"), Some("tool_timeout"));
+        assert!(
+            matches!(
+                &tool.status,
+                SpanStatus::Error { error: Some(error) } if error.name == "tool_timeout"
+            ),
+            "{:?}",
+            tool.status
+        );
+        let root = spans
+            .iter()
+            .find(|span| span.name.starts_with("invoke_agent"))
+            .expect("root span");
+        assert_eq!(attr_text(root, "kiana.run.stop_reason"), Some("normal"));
+        assert_eq!(root.status, SpanStatus::Ok);
+
+        let chats: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name.starts_with("chat "))
+            .collect();
+        assert_eq!(chats.len(), 2);
+        assert!(
+            chats
+                .iter()
+                .flat_map(|span| span.events.iter())
+                .any(|event| event.name.starts_with("sse.")),
+            "expected SSE events on chat spans"
+        );
+        let sse_metrics: Vec<_> = telemetry
+            .memory()
+            .expect("in-memory telemetry")
+            .get_metrics()
+            .into_iter()
+            .filter(|metric| metric.name == SSE_EVENTS)
+            .collect();
+        assert!(!sse_metrics.is_empty());
+        assert!(sse_metrics.iter().all(|metric| metric.value == 1.0));
+        assert!(sse_metrics.iter().all(|metric| {
+            matches!(
+                metric.attributes.get("event.type"),
+                Some(AttributeValue::String(kind)) if !kind.is_empty()
+            )
+        }));
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 权限规则拦下的工具调用要记成 tool_blocked，与超时和用户取消区分开。
+#[tokio::test]
+async fn permission_blocked_tool_has_its_own_error_type() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(json!({
+                "permissions": {
+                    "mode": "bypass",
+                    "rules": [{"tool": "bash", "decision": "deny", "reason": "managed deny"}]
+                }
+            }))),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![bash_step("echo blocked"), faux_text_response("done")]);
+        harness
+            .session
+            .prompt("blocked".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let tool = spans
+            .iter()
+            .find(|span| span.name == "execute_tool bash")
+            .expect("tool span");
+        assert_eq!(attr_text(tool, "kiana.tool.status"), Some("blocked"));
+        assert_eq!(attr_text(tool, "error.type"), Some("tool_blocked"));
+        assert!(
+            matches!(
+                &tool.status,
+                SpanStatus::Error { error: Some(error) } if error.name == "tool_blocked"
+            ),
+            "{:?}",
+            tool.status
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 用户取消正在执行的工具时，工具记成 tool_aborted，整次运行记成 cancelled。
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_tool_has_its_own_error_type_and_run_is_marked_cancelled() {
+    use std::time::Duration;
+
+    use kiana_policy::PermissionMode;
+
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        session.set_permission_mode(PermissionMode::BypassPermissions);
+        let ready = harness.temp_dir.path().join("bash-running");
+        harness.set_responses(vec![faux_tool_response(
+            faux_tool_call(
+                "bash",
+                [(
+                    "command".into(),
+                    json!(
+                        "printf 'output before cancellation\\n'; touch bash-running; exec sleep 30"
+                    ),
+                )]
+                .into(),
+            ),
+            StopReason::ToolUse,
+        )]);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                session.prompt(
+                    "Run the cancellation fixture".into(),
+                    PromptOptions::default()
+                ),
+                async {
+                    while !ready.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    session.abort().await;
+                }
+            )
+        })
+        .await
+        .expect("Running bash tool did not settle after cancellation");
+        result.expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let tool = spans
+            .iter()
+            .find(|span| span.name == "execute_tool bash")
+            .expect("tool span");
+        assert_eq!(attr_text(tool, "kiana.tool.status"), Some("aborted"));
+        assert_eq!(attr_text(tool, "error.type"), Some("tool_aborted"));
+        assert!(
+            matches!(
+                &tool.status,
+                SpanStatus::Error { error: Some(error) } if error.name == "tool_aborted"
+            ),
+            "{:?}",
+            tool.status
+        );
+        let root = spans
+            .iter()
+            .find(|span| span.name.starts_with("invoke_agent"))
+            .expect("root span");
+        assert_eq!(attr_text(root, "kiana.run.stop_reason"), Some("cancelled"));
+        assert!(
+            matches!(
+                &root.status,
+                SpanStatus::Error { error: Some(error) }
+                    if error.name == "cancelled" && error.message == "run cancelled"
+            ),
+            "{:?}",
+            root.status
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 模拟服务先回两次 429 再成功：只有一个模型调用 span，下面挂两个重试事件，等待时长来自响应头。
+#[tokio::test]
+async fn retries_attach_to_the_single_chat_span_with_delay_from_headers() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_stream = Arc::clone(&calls);
+        let custom_stream: StreamFn = Arc::new(move |_model, _context, options| {
+            let on_retry = options.and_then(|options| options.base.on_retry);
+            let calls = Arc::clone(&calls_for_stream);
+            Box::pin(async move {
+                retry_provider_request(
+                    move || {
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            let index = calls.fetch_add(1, Ordering::SeqCst);
+                            if index < 2 {
+                                let delay: &'static str = if index == 0 { "10" } else { "20" };
+                                let header: HeaderLookup = Some(Arc::new(move |name: &str| {
+                                    name.eq_ignore_ascii_case("retry-after-ms")
+                                        .then(|| delay.to_string())
+                                }));
+                                Err(ProviderError {
+                                    message: format!("429 rate limited attempt {}", index + 1),
+                                    status: Some(429),
+                                    header,
+                                })
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    },
+                    ProviderRetryOptions {
+                        max_retries: Some(2),
+                        max_retry_delay_ms: Some(100),
+                        on_retry,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok(message_stream("ok"))
+            })
+        });
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            stream_fn: Some(custom_stream),
+            ..Default::default()
+        })
+        .await;
+        harness
+            .session
+            .prompt("hello".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "two retries then success");
+        let spans = telemetry.recorded_spans().await;
+        let chats: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name.starts_with("chat "))
+            .collect();
+        assert_eq!(
+            chats.len(),
+            1,
+            "retries must stay under one model call span"
+        );
+        let chat = chats[0];
+        assert_eq!(chat.status, SpanStatus::Ok);
+        let retries: Vec<_> = chat
+            .events
+            .iter()
+            .filter(|event| event.name == "kiana.api.retry")
+            .collect();
+        assert_eq!(retries.len(), 2, "{:?}", chat.events);
+        for (event, (attempt, delay_ms)) in retries.iter().zip([(1.0, 10.0), (2.0, 20.0)]) {
+            assert!(
+                matches!(
+                    event.attributes.get("kiana.retry.attempt"),
+                    Some(AttributeValue::Number(value)) if *value == attempt
+                ),
+                "{:?}",
+                event.attributes
+            );
+            assert!(
+                matches!(
+                    event.attributes.get("kiana.retry.reason"),
+                    Some(AttributeValue::String(reason)) if reason.as_str() == "rate_limit"
+                ),
+                "{:?}",
+                event.attributes
+            );
+            assert!(
+                matches!(
+                    event.attributes.get("kiana.retry.delay_ms"),
+                    Some(AttributeValue::Number(value)) if *value == delay_ms
+                ),
+                "{:?}",
+                event.attributes
+            );
+            assert!(
+                matches!(
+                    event.attributes.get("kiana.retry.model_switched"),
+                    Some(AttributeValue::Boolean(false))
+                ),
+                "{:?}",
+                event.attributes
+            );
+        }
+        let retry_metrics: Vec<_> = telemetry
+            .memory()
+            .expect("in-memory telemetry")
+            .get_metrics()
+            .into_iter()
+            .filter(|metric| metric.name == API_RETRIES)
+            .collect();
+        assert_eq!(retry_metrics.len(), 2);
+        for metric in retry_metrics {
+            assert_eq!(metric.value, 1.0);
+            assert!(
+                matches!(
+                    metric.attributes.get("reason"),
+                    Some(AttributeValue::String(reason)) if reason.as_str() == "rate_limit"
+                ),
+                "{:?}",
+                metric.attributes
+            );
+            assert!(
+                matches!(
+                    metric.attributes.get("model_switched"),
+                    Some(AttributeValue::String(switched)) if switched.as_str() == "false"
+                ),
+                "{:?}",
+                metric.attributes
+            );
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// hook 执行要留下 `kiana.hook.run` span 和计数指标。
+#[cfg(unix)]
+#[tokio::test]
+async fn hook_runs_are_recorded_as_spans_and_metrics() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(json!({
+                "permissions": {"mode": "bypass"},
+                "hooks": {
+                    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "exit 0"}]}]
+                }
+            }))),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![faux_text_response("done")]);
+        harness
+            .session
+            .prompt("hook".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let hook = spans
+            .iter()
+            .find(|span| span.name == "kiana.hook.run")
+            .expect("hook span");
+        assert_eq!(
+            attr_text(hook, "kiana.hook.event"),
+            Some("UserPromptSubmit")
+        );
+        assert_eq!(attr_text(hook, "kiana.hook.outcome"), Some("success"));
+        assert_eq!(attr_text(hook, "kiana.hook.name"), Some("command"));
+        let hook_metrics: Vec<_> = telemetry
+            .memory()
+            .expect("in-memory telemetry")
+            .get_metrics()
+            .into_iter()
+            .filter(|metric| metric.name == HOOK_RUNS)
+            .collect();
+        assert_eq!(hook_metrics.len(), 1, "{hook_metrics:?}");
+        assert_eq!(hook_metrics[0].value, 1.0);
+        assert!(
+            matches!(
+                hook_metrics[0].attributes.get("hook.event"),
+                Some(AttributeValue::String(event)) if event.as_str() == "UserPromptSubmit"
+            ),
+            "{:?}",
+            hook_metrics[0].attributes
+        );
+        assert!(
+            matches!(
+                hook_metrics[0].attributes.get("outcome"),
+                Some(AttributeValue::String(outcome)) if outcome.as_str() == "success"
+            ),
+            "{:?}",
+            hook_metrics[0].attributes
+        );
         harness.cleanup();
     })
     .await;

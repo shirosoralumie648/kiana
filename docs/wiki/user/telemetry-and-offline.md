@@ -244,13 +244,21 @@ kiana
 
 ### 追踪 span 与耗时
 
-一次会话运行会在根 `invoke_agent` span 下记录 turn（`kiana.session.turn`）、模型请求（`chat <model>`）和工具调用（`execute_tool <tool>`）span：
+一次会话运行会在根 `invoke_agent` span 下记录 turn（`kiana.session.turn`）、模型请求（`chat <model>`）和工具调用（`execute_tool <tool>`）span；hook 与启动阶段也会留下 `kiana.hook.run`、`kiana.session.startup <phase>` span：
 
 - 模型请求发出时立即建立 `chat` span，收到最终回答（成功或失败）时写入响应模型、用量、耗时等属性并结束；工具开始执行时按 `tool_call_id` 建立 `execute_tool` span，执行结束后补状态和耗时收尾，并发执行的多个工具各自成 span 且时间区间可以重叠。
 - 工具执行期间，工具启动的子进程（例如 bash）拿到的 `TRACEPARENT` 指向该次工具 span，而不是会话根 span。
 - 压缩、hook 与启动阶段按真实起止时间记录 span，不把耗时整体记到收尾时刻。
 - 会话被取消或中途退出时，尚未结束的模型与工具 span 会被收尾，状态记为 `interrupted` 并带 `kiana.span.interrupted=true` 属性。
 - 没有配置 OTLP 端点时 span 只留在内存，不产生额外网络请求。
+
+### 错误类型、运行状态与重试
+
+- 模型调用失败的 `error.type` 归到固定 10 类：`authentication`、`rate_limit`、`overloaded`、`timeout`、`network`、`context_length`、`invalid_request`、`content_refusal`、`cancelled`、`other`。渠道返回的原始报错先按内容脱敏规则清理（例如 `sk-…` 换成 `[REDACTED]`）、压缩空白并截断到 500 字符，只放进 span 状态说明，不写进 `error.type`。
+- 工具调用的 `error.type`（同时写入 `kiana.tool.error_type`）复用 `run_collector` 的分类：`tool_error`、`tool_skipped`、`tool_blocked`（权限拦截）、`tool_timeout`（超时）、`tool_aborted`（用户取消）。
+- 整次运行的根 `invoke_agent` span 按最后结果收尾，并写 `kiana.run.stop_reason`：`normal`（正常结束，状态成功）、`cancelled`（取消）、`turn_limit`（轮数上限）、`budget_limit`（预算上限）、`loop_guard`（循环保护）、`error`（报错）。除 `normal` 外状态记为失败，原因写入状态说明（报错原因同样脱敏）。
+- 每次自动重试在当前 `chat` span 上记一个 `kiana.api.retry` 事件，带 `kiana.retry.attempt`（从 1 开始）、`kiana.retry.reason`（同上固定错误类型）、`kiana.retry.delay_ms`（实际等待毫秒数）、`kiana.retry.model_switched`；同时累计 `kiana.api.retries` 计数（标签 `reason`、`model_switched`）。当前重试路径在同一模型内重试，`model_switched` 为 `false`。
+- hook 执行记录 `kiana.hook.run` span（`kiana.hook.event`、`kiana.hook.outcome`、`kiana.hook.name`）以及 `kiana.hook.runs`、`kiana.hook.run.duration` 指标；启动阶段记录 `kiana.session.startup <phase>` span（当前为 `config`、`hooks`、`session`）和 `kiana.startup.phase.duration` 指标；模型流事件按有界类别挂到当前 `chat` span 的 `sse.<类型>` 事件上，并累计 `kiana.api.sse.events` 计数（标签 `event.type`）。
 
 ### 内容捕获记录什么
 

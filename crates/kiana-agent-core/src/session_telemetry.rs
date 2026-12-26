@@ -80,6 +80,8 @@ pub struct ApiCallRecord {
     pub stop_reason: Option<String>,
     /// 失败类型。
     pub error_type: Option<String>,
+    /// 失败原文（写入状态说明前会脱敏、压缩空白并截断）。
+    pub error_message: Option<String>,
 }
 
 /// 一次工具调用的埋点输入。
@@ -686,8 +688,78 @@ impl SessionTelemetry {
         Ok(())
     }
 
+    /// 清理错误原文（脱敏、压缩空白、截断）后作为状态说明。
+    pub fn scrub_error_message(&self, message: &str) -> String {
+        kiana_telemetry::error_class::sanitize_error_message(&self.capture, message)
+    }
+
+    /// 记录一次重试：事件挂在当前打开的模型调用 span 上（没有则挂根 span），并记指标。
+    pub fn record_retry_event(&self, event: &kiana_telemetry::error_class::RetryEvent) {
+        let span = lifecycle::lock_state(&self.lifecycle)
+            .open_models
+            .back()
+            .map(|open| Arc::clone(open.span.span()))
+            .or_else(|| self.active_parent());
+        let mut attributes = SpanAttributes::new();
+        attributes.insert(
+            "kiana.retry.attempt".into(),
+            AttributeValue::Number(event.attempt as f64),
+        );
+        attributes.insert(
+            "kiana.retry.reason".into(),
+            AttributeValue::String(event.reason.clone()),
+        );
+        attributes.insert(
+            "kiana.retry.delay_ms".into(),
+            AttributeValue::Number(event.delay_ms as f64),
+        );
+        attributes.insert(
+            "kiana.retry.model_switched".into(),
+            AttributeValue::Boolean(event.model_switched),
+        );
+        if let Some(span) = &span {
+            span.add_event("kiana.api.retry", Some(attributes.clone()));
+        }
+        let mut metric_attributes = SpanAttributes::new();
+        metric_attributes.insert(
+            "reason".into(),
+            AttributeValue::String(event.reason.clone()),
+        );
+        metric_attributes.insert(
+            "model_switched".into(),
+            AttributeValue::String(event.model_switched.to_string()),
+        );
+        self.record_counter(names::API_RETRIES, 1.0, metric_attributes);
+        self.record_log(
+            SeverityNumber::Info,
+            "INFO",
+            format!(
+                "api retry attempt={} reason={} delay_ms={} model_switched={}",
+                event.attempt, event.reason, event.delay_ms, event.model_switched
+            ),
+            attributes,
+        );
+    }
+
     /// 记录一个 SSE 事件（span event + 计数）。`event_type` 必须是有界类别。
     pub fn record_sse_event(&self, span: Option<&SessionSpan>, event_type: &str) {
+        self.record_sse_event_on(span.map(|span| &**span.span()), event_type);
+    }
+
+    /// 把 SSE 事件挂到当前打开的模型调用 span 上（没有打开 span 时只记计数）。
+    pub fn record_sse_event_current(&self, event_type: &str) {
+        let span = lifecycle::lock_state(&self.lifecycle)
+            .open_models
+            .back()
+            .map(|open| Arc::clone(open.span.span()));
+        self.record_sse_event_on(span.as_deref(), event_type);
+    }
+
+    fn record_sse_event_on(
+        &self,
+        span: Option<&dyn kiana_telemetry::TelemetrySpan>,
+        event_type: &str,
+    ) {
         let mut attributes = SpanAttributes::new();
         attributes.insert(
             "event.type".into(),
@@ -695,8 +767,7 @@ impl SessionTelemetry {
         );
         self.record_counter(names::SSE_EVENTS, 1.0, attributes.clone());
         if let Some(span) = span {
-            span.span()
-                .add_event(&format!("sse.{event_type}"), Some(attributes));
+            span.add_event(&format!("sse.{event_type}"), Some(attributes));
         }
     }
 

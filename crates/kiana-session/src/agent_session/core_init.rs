@@ -91,6 +91,7 @@ impl Core {
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
         background_probe: bool,
     ) -> Result<Self, String> {
+        let startup_started = std::time::Instant::now();
         let AgentSessionConfig {
             agent,
             mut session_manager,
@@ -172,7 +173,6 @@ impl Core {
             let matcher = create_owned_tool_matcher(names.clone());
             Arc::new(matcher) as Arc<dyn Fn(&str) -> bool + Send + Sync>
         });
-
         // 虚拟模型路由失败没有钩子错误通道：在流函数入口注入一次失败，复刻 TS 里
         // `prepareRequest` reject 后 `handleRunFailure` 生成的错误 assistant 消息。
         let original_stream = agent.stream_function();
@@ -199,6 +199,8 @@ impl Core {
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
         let (telemetry, export_enabled, log_sink) =
             telemetry_init::create(&settings, telemetry_override);
+        let mut startup =
+            telemetry_init::StartupTimer::start_at(startup_started, Arc::clone(&telemetry));
         let fast_stream =
             fast_mode::wrap_stream(Arc::clone(&original_stream), Arc::clone(&self_ref));
         let policy_stream = wrap_stream_with_session_policy(
@@ -254,7 +256,6 @@ impl Core {
                 )
             })));
         }
-
         // 权限和工作区根来自设置管理器的有效配置。环境、钩子和目录来源使用同一快照的
         // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行
         // 权限选项。
@@ -286,7 +287,7 @@ impl Core {
                 permission_cwd,
             ))));
         }
-
+        startup.phase("config").await;
         // 第 10 周：持久记忆。默认关闭；只有显式配置/环境变量才创建目录与 service。
         // 构造失败（目录不可写、快照损坏）不让会话启动失败：记忆是增强能力，不是
         // 主循环的依赖；失败通过诊断可见，下一次显式 `/memory` 操作会重新报错。
@@ -327,7 +328,6 @@ impl Core {
                 memory,
             )));
         }
-
         let sandbox_override = SandboxSessionOverride::default();
         let resolve_sandbox = {
             let layers = config_layers.clone();
@@ -391,7 +391,6 @@ impl Core {
                 effective_config.diagnostics(),
             );
         }
-
         // Hooks：逐层注册以保留 local > project > user 的来源优先级。初始化失败只记
         // 诊断，不阻断会话启动。
         let event_listeners = Arc::new(Mutex::new(Vec::new()));
@@ -409,9 +408,10 @@ impl Core {
             origins: config_origins,
             diagnostics: config_diagnostics,
         };
-
+        startup.phase("hooks").await;
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
+        startup.phase("session").await;
         Ok(Core {
             provenance_sink: Mutex::default(),
             orchestration: Mutex::default(),

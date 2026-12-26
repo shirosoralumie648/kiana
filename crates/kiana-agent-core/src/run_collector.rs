@@ -782,7 +782,7 @@ fn tool_result_text(result: &serde_json::Value) -> String {
 /// - `duration_ms == None` 表示工具**没有真正执行**（未知工具、参数校验失败、
 ///   `beforeToolCall` 拦截、abort、length 截断）。其中 `is_error` 为真的归为
 ///   [`ToolStatus::Blocked`]（被前置门禁拦下），为假的归为 [`ToolStatus::Skipped`]；
-/// - 结果文本是 `"Operation aborted"`（事件取消）时归为 [`ToolStatus::Aborted`]；
+/// - 结果文本含 `"Operation aborted"` 或 `"Command aborted"`（用户取消）时归为 [`ToolStatus::Aborted`]；
 /// - 已执行（`duration_ms` 有值）且失败、错误文本含 `timed out`/`timeout` 的归为
 ///   [`ToolStatus::Timeout`]（bash 等工具的超时错误）；
 /// - 其余按 `is_error` 落 `Ok`/`Error`。
@@ -793,7 +793,7 @@ pub fn tool_status_from_event(
 ) -> ToolStatus {
     let text = tool_result_text(result);
     let lower = text.to_ascii_lowercase();
-    if lower.contains("operation aborted") {
+    if lower.contains("operation aborted") || lower.contains("command aborted") {
         return ToolStatus::Aborted;
     }
     match duration_ms {

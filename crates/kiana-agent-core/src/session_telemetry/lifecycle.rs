@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_ai::types::{AssistantMessage, TranscriptContext};
+use kiana_telemetry::error_class;
 use kiana_telemetry::otel::{derive_span_id, derive_trace_id};
 use kiana_telemetry::w3c::{SpanId, TraceContext, TraceId, TraceParent};
 use kiana_telemetry::{AttributeValue, SpanAttributes, names};
@@ -134,12 +135,17 @@ impl SessionTelemetry {
         if let Some(assistant) = assistant {
             attributes.extend(content::api_output_attributes(self.capture, assistant));
         }
+        let error_message = record
+            .error_message
+            .as_deref()
+            .map(|message| error_class::sanitize_error_message(&self.capture, message))
+            .unwrap_or_else(|| "provider call failed".to_string());
         if let Some(open) = open {
             open.span.span().set_attributes(attributes);
             match &record.error_type {
                 Some(error_type) => {
                     open.span
-                        .finish_with_error(error_type, "provider call failed")
+                        .finish_with_error(error_type, &error_message)
                         .await
                 }
                 None => open.span.finish().await,
@@ -154,10 +160,7 @@ impl SessionTelemetry {
                 .await;
             if let Ok(span) = span {
                 match &record.error_type {
-                    Some(error_type) => {
-                        span.finish_with_error(error_type, "provider call failed")
-                            .await
-                    }
+                    Some(error_type) => span.finish_with_error(error_type, &error_message).await,
                     None => span.finish().await,
                 }
             }

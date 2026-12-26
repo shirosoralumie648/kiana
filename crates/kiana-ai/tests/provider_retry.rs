@@ -216,3 +216,47 @@ async fn aborts_a_provider_requested_retry_delay() {
     assert_eq!(error.name, "AbortError");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn notifies_retry_observer_for_each_retry_with_delay_and_reason() {
+    use kiana_telemetry::error_class::{RetryEvent, RetryObserver};
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<RetryEvent>::new()));
+    let sink = Arc::clone(&events);
+    let observer = RetryObserver::new(move |event| {
+        sink.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = {
+        let calls = Arc::clone(&calls);
+        move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                let index = calls.fetch_add(1, Ordering::SeqCst);
+                if index < 2 {
+                    Err(provider_error(Some(429), vec![("retry-after-ms", "10")]))
+                } else {
+                    Ok("ok")
+                }
+            }
+        }
+    };
+    let mut opts = options(2);
+    opts.on_retry = Some(observer);
+    let result = retry_provider_request(request, opts).await.expect("ok");
+    assert_eq!(result, "ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let recorded = events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    for (event, attempt) in recorded.iter().zip([1, 2]) {
+        assert_eq!(event.attempt, attempt);
+        assert_eq!(event.reason, "rate_limit");
+        assert_eq!(event.delay_ms, 10);
+        assert!(!event.model_switched);
+    }
+}

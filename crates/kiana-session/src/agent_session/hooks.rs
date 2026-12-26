@@ -168,7 +168,19 @@ impl Core {
         &self,
         input: &HookInput,
     ) -> Result<Option<HookOutcome>, kiana_policy::hooks::HookError> {
-        self.hook_runtime.run_event(input).await
+        let outcome = self.hook_runtime.run_event(input).await?;
+        if let Some(outcome) = &outcome {
+            for run in &outcome.runs {
+                let record = kiana_agent_core::HookRunRecord {
+                    hook_event: run.event.as_str().to_string(),
+                    hook_name: Some(run.handler.to_string()),
+                    duration_ms: run.duration.as_secs_f64() * 1_000.0,
+                    outcome: run.outcome.as_str().to_string(),
+                };
+                let _ = self.telemetry.record_hook_run(&record).await;
+            }
+        }
+        Ok(outcome)
     }
 
     /// 暂存 hook 的 `additionalContext`，等下一次 provider 请求时注入。

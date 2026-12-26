@@ -39,6 +39,7 @@ async fn records_turn_api_tool_compaction_hook_and_startup() {
             cost_source: Some("canonical".into()),
             stop_reason: Some("toolUse".into()),
             error_type: None,
+            error_message: None,
         })
         .await;
     chat.expect("api call");
@@ -400,6 +401,7 @@ async fn record_api_and_tool_without_live_span_use_duration_window() {
             cost_source: None,
             stop_reason: Some("stop".into()),
             error_type: None,
+            error_message: None,
         })
         .await
         .expect("api");
@@ -510,6 +512,7 @@ async fn live_model_and_tool_spans_pair_by_start_and_end() {
             cost_source: None,
             stop_reason: Some("toolUse".into()),
             error_type: None,
+            error_message: None,
         })
         .await;
     let spans = telemetry.recorded_spans().await;
@@ -577,6 +580,7 @@ fn api_record() -> ApiCallRecord {
         cost_source: None,
         stop_reason: Some("stop".into()),
         error_type: None,
+        error_message: None,
     }
 }
 
@@ -747,4 +751,159 @@ async fn content_capture_disabled_writes_no_content_or_hashes() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn failed_api_call_uses_fixed_error_type_and_scrubs_secret() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::disabled());
+    let context = content_context("prompt", "hi");
+    telemetry.begin_api_call(&context, "openai", "gpt-5").await;
+    let mut record = api_record();
+    record.stop_reason = Some("error".into());
+    record.error_type = Some("invalid_request".into());
+    record.error_message = Some("400 bad request: invalid api key sk-fake-secret-123456".into());
+    telemetry
+        .finish_api_call_with_assistant(&record, None)
+        .await;
+
+    let spans = telemetry.recorded_spans().await;
+    let chat = spans.iter().find(|s| s.name == "chat gpt-5").expect("chat");
+    assert_eq!(string_attr(chat, "error.type"), "invalid_request");
+    let SpanStatus::Error { error: Some(error) } = &chat.status else {
+        panic!("expected error status: {:?}", chat.status);
+    };
+    assert_eq!(error.name, "invalid_request");
+    assert!(error.message.contains("[REDACTED]"), "{}", error.message);
+    assert!(
+        !error.message.contains("sk-fake-secret-123456"),
+        "{}",
+        error.message
+    );
+    let dump = format!("{:?}{:?}", spans, telemetry.recorded_logs());
+    assert!(!dump.contains("sk-fake-secret-123456"), "{dump}");
+}
+
+#[tokio::test]
+async fn tool_timeout_blocked_and_aborted_have_distinct_error_types() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::disabled());
+    for status in [
+        ToolStatus::Timeout,
+        ToolStatus::Blocked,
+        ToolStatus::Aborted,
+    ] {
+        telemetry
+            .record_tool_call(&ToolCallRecord {
+                tool_name: "bash".into(),
+                tool_call_id: format!("call-{}", status.as_str()),
+                status,
+                duration_ms: 5.0,
+                error_type: crate::run_collector::tool_status_error_type(status)
+                    .map(str::to_string),
+            })
+            .await
+            .expect("tool");
+    }
+    let spans = telemetry.recorded_spans().await;
+    let tools: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == "execute_tool bash")
+        .collect();
+    assert_eq!(tools.len(), 3, "{spans:?}");
+    let mut types: Vec<&str> = tools
+        .iter()
+        .map(|span| string_attr(span, "error.type"))
+        .collect();
+    types.sort_unstable();
+    assert_eq!(types, ["tool_aborted", "tool_blocked", "tool_timeout"]);
+    for span in tools {
+        let error_type = string_attr(span, "error.type");
+        assert!(
+            matches!(&span.status, SpanStatus::Error { error: Some(error) } if error.name == error_type),
+            "{:?}",
+            span.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn retry_and_sse_events_attach_to_open_model_span() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::disabled());
+    let context = content_context("prompt", "hi");
+    telemetry.begin_api_call(&context, "openai", "gpt-5").await;
+    telemetry.record_retry_event(&kiana_telemetry::error_class::RetryEvent {
+        attempt: 1,
+        reason: "rate_limit".into(),
+        delay_ms: 100,
+        model_switched: false,
+    });
+    telemetry.record_retry_event(&kiana_telemetry::error_class::RetryEvent {
+        attempt: 2,
+        reason: "overloaded".into(),
+        delay_ms: 250,
+        model_switched: true,
+    });
+    telemetry.record_sse_event_current("text_delta");
+    telemetry.finish_api_call(&api_record()).await;
+
+    let spans = telemetry.recorded_spans().await;
+    let chat = spans.iter().find(|s| s.name == "chat gpt-5").expect("chat");
+    let retries: Vec<_> = chat
+        .events
+        .iter()
+        .filter(|event| event.name == "kiana.api.retry")
+        .collect();
+    assert_eq!(retries.len(), 2, "{:?}", chat.events);
+    assert_eq!(
+        retries[0].attributes.get("kiana.retry.attempt"),
+        Some(&AttributeValue::Number(1.0))
+    );
+    assert_eq!(
+        retries[0].attributes.get("kiana.retry.reason"),
+        Some(&AttributeValue::String("rate_limit".into()))
+    );
+    assert_eq!(
+        retries[0].attributes.get("kiana.retry.delay_ms"),
+        Some(&AttributeValue::Number(100.0))
+    );
+    assert_eq!(
+        retries[0].attributes.get("kiana.retry.model_switched"),
+        Some(&AttributeValue::Boolean(false))
+    );
+    assert_eq!(
+        retries[1].attributes.get("kiana.retry.attempt"),
+        Some(&AttributeValue::Number(2.0))
+    );
+    assert_eq!(
+        retries[1].attributes.get("kiana.retry.reason"),
+        Some(&AttributeValue::String("overloaded".into()))
+    );
+    assert_eq!(
+        retries[1].attributes.get("kiana.retry.delay_ms"),
+        Some(&AttributeValue::Number(250.0))
+    );
+    assert_eq!(
+        retries[1].attributes.get("kiana.retry.model_switched"),
+        Some(&AttributeValue::Boolean(true))
+    );
+    assert!(
+        chat.events
+            .iter()
+            .any(|event| event.name == "sse.text_delta")
+    );
+    let retry_metrics: Vec<_> = telemetry
+        .memory()
+        .expect("memory")
+        .get_metrics()
+        .into_iter()
+        .filter(|measurement| measurement.name == names::API_RETRIES)
+        .collect();
+    assert_eq!(retry_metrics.len(), 2);
+    assert_eq!(
+        retry_metrics[0].attributes.get("reason"),
+        Some(&AttributeValue::String("rate_limit".into()))
+    );
+    assert_eq!(
+        retry_metrics[0].attributes.get("model_switched"),
+        Some(&AttributeValue::String("false".into()))
+    );
 }

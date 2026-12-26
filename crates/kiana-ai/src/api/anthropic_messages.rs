@@ -2225,6 +2225,7 @@ async fn run_stream_inner(
             max_retry_delay_ms: options.base.max_retry_delay_ms,
             signal: signal.clone().map(crate::utils::abort::AbortScope::from),
             no_retry_statuses: Vec::new(),
+            on_retry: options.base.on_retry.clone(),
         };
         let request_result = retry_provider_request(
             || {
