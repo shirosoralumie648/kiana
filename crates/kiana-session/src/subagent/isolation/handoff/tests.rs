@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::apply::ownership_in;
+use super::apply::{ownership_in, run_shell_command};
 use super::ops::{
     HandoffScope, apply_isolated_copies, isolated_auto_apply_from_value, run_tasks_argv,
     split_command_args,
@@ -376,4 +376,36 @@ fn tasks_argv_parsing_keeps_quoted_check_commands() {
         ]
     );
     assert!(split_command_args(r#"apply alpha --check "unclosed"#).is_none());
+}
+
+/// 取消检查时，`sh` 启动的测试进程也要停：它在项目外继续跑会占着机器和文件。
+#[cfg(unix)]
+#[test]
+fn cancelling_a_check_stops_the_programs_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let survived = dir.path().join("survived");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    let seen = started.clone();
+    let waiter = std::thread::spawn(move || {
+        for _ in 0..250 {
+            if seen.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        stop.cancel();
+    });
+    let (ok, detail) = run_shell_command(
+        dir.path(),
+        "(touch started; sleep 2; touch survived) & wait",
+        Some(&cancel),
+    );
+    waiter.join().unwrap();
+    assert!(!ok);
+    assert_eq!(detail, "检查被取消");
+    assert!(started.exists());
+    std::thread::sleep(std::time::Duration::from_millis(2_500));
+    assert!(!survived.exists(), "取消后子进程还在跑");
 }

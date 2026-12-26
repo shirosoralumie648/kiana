@@ -340,7 +340,7 @@ pub(crate) fn run_post_merge_checks(
     Ok(())
 }
 
-fn run_shell_command(
+pub(super) fn run_shell_command(
     work_dir: &Path,
     command: &str,
     cancel: Option<&CancellationToken>,
@@ -350,13 +350,17 @@ fn run_shell_command(
         return (false, "无法创建检查日志临时文件".to_string());
     };
     let stderr_file = log_file.try_clone().ok();
-    let child = Command::new("sh")
+    let mut shell = Command::new("sh");
+    shell
         .arg("-c")
         .arg(command)
         .current_dir(work_dir)
         .stdout(Stdio::from(log_file))
-        .stderr(stderr_file.map_or_else(Stdio::null, Stdio::from))
-        .spawn();
+        .stderr(stderr_file.map_or_else(Stdio::null, Stdio::from));
+    // 自成一组，取消时才能连它启动的测试进程一起停掉。
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut shell, 0);
+    let child = shell.spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
@@ -382,6 +386,7 @@ fn run_shell_command(
             }
             Ok(None) => {}
             Err(error) => {
+                kiana_core::shell::kill_process_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&log_path);
@@ -390,6 +395,7 @@ fn run_shell_command(
         }
         let cancelled = cancel.is_some_and(CancellationToken::is_cancelled);
         if start.elapsed() > CHECK_TIMEOUT || cancelled {
+            kiana_core::shell::kill_process_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&log_path);
