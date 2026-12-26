@@ -1301,6 +1301,7 @@ impl SessionMemoryGate {
                     "name": intent.name,
                 }),
                 builtin: false,
+                remote: false,
                 reason: Some("memory write".to_string()),
             };
             match self.engine.evaluate(&permission) {
@@ -1646,6 +1647,7 @@ impl MemoryToolExecute {
             GateResolution::NeedsApproval { reason } => {
                 let card = PermissionCardRequest {
                     tool_name: "memory".to_string(),
+                    builtin: false,
                     args: json!({
                         "scope": request.scope.as_str(),
                         "source": request.source.as_str(),

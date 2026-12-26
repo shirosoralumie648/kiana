@@ -38,7 +38,8 @@ impl RpcUiContext {
                         send(&json!({
                             "type":"extension_ui_request", "method":"permission_card", "id":id,
                             "worker":self.worker, "allowSession":session,
-                            "toolName":request.tool_name, "args":request.args, "cwd":request.cwd,
+                            "toolName":request.tool_name, "builtin":request.builtin,
+                            "args":request.args, "cwd":request.cwd,
                             "decisionReason":request.decision_reason, "dangerous":request.dangerous,
                             "readDirectory":read_dir_value, "readMentioned":read_mentioned,
                         }))

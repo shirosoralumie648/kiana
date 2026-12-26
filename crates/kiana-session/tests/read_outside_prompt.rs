@@ -294,6 +294,7 @@ async fn four_read_tools_offer_outside_directory_and_mark_mentioned_path() {
             let seen = ui.seen.lock().unwrap();
             assert_eq!(seen.len(), 1, "{tool}");
             assert_eq!(seen[0].tool_name, tool);
+            assert!(seen[0].builtin, "{tool}");
             assert_eq!(
                 seen[0].read_directory.as_deref(),
                 Some(expected_dir.to_string_lossy().as_ref()),

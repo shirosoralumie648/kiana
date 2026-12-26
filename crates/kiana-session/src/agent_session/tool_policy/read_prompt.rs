@@ -116,7 +116,12 @@ pub(super) fn classify_outcome(outcome: PromptOutcome, signal_cancelled: bool) -
             }
         }
         PromptOutcome::Choice(Some(choice)) => match choice {
-            PermissionCardChoice::AllowReadDirectory => PromptResolution::AllowSessionDirectory,
+            PermissionCardChoice::AllowReadDirectory => {
+                if signal_cancelled {
+                    return non_user_deny("prompt-cancelled", CANCELLED_TEXT);
+                }
+                PromptResolution::AllowSessionDirectory
+            }
             PermissionCardChoice::Reject { reason } => {
                 if reason.as_deref() == Some(APPROVAL_UI_UNAVAILABLE_REASON) {
                     if signal_cancelled {
@@ -145,5 +150,52 @@ pub(super) fn classify_outcome(outcome: PromptOutcome, signal_cancelled: bool) -
                 }
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn denial(resolution: PromptResolution) -> Option<(&'static str, String)> {
+        match resolution {
+            PromptResolution::Deny {
+                source,
+                message,
+                decision,
+            } => {
+                match decision {
+                    ApprovalDecision::Reject { reason } => {
+                        assert_eq!(reason.as_deref(), Some(message.as_str()));
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+                Some((source, message))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn cancelled_signal_overrides_directory_allow_choice() {
+        let resolution = classify_outcome(
+            PromptOutcome::Choice(Some(PermissionCardChoice::AllowReadDirectory)),
+            true,
+        );
+        let (source, message) = denial(resolution).expect("cancelled signal must deny");
+        assert_eq!(source, "prompt-cancelled");
+        assert_eq!(message, CANCELLED_TEXT);
+    }
+
+    #[test]
+    fn uncancelled_directory_allow_choice_still_grants_directory() {
+        let resolution = classify_outcome(
+            PromptOutcome::Choice(Some(PermissionCardChoice::AllowReadDirectory)),
+            false,
+        );
+        assert!(matches!(
+            resolution,
+            PromptResolution::AllowSessionDirectory
+        ));
     }
 }

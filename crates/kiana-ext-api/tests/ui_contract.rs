@@ -471,6 +471,7 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
     let choice = mock
         .permission_card(PermissionCardRequest {
             tool_name: "bash".to_string(),
+            builtin: true,
             args: json!({"command": "rm -rf /tmp/important"}),
             cwd: "/workspace".to_string(),
             decision_reason: "default mode asks before execute actions".to_string(),
@@ -502,6 +503,7 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
     let choice = mock
         .permission_card(PermissionCardRequest {
             tool_name: "write".to_string(),
+            builtin: true,
             args: json!({"path": "/workspace/src/lib.rs"}),
             cwd: "/workspace".to_string(),
             decision_reason: "write targets a protected subdirectory (.git/.kiana)".to_string(),
@@ -527,6 +529,7 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
 fn dangerous_write_request() -> PermissionCardRequest {
     PermissionCardRequest {
         tool_name: "write".into(),
+        builtin: true,
         args: json!({"path": "/workspace/report.md"}),
         cwd: "/workspace".into(),
         decision_reason: "Write requires confirmation".into(),
@@ -810,6 +813,7 @@ fn replaced_session_context_api_is_object_safe_with_two_async_methods() {
 fn permission_summary_uses_js_key_order_and_number_spelling() {
     let request = PermissionCardRequest {
         tool_name: "custom".into(),
+        builtin: false,
         args: json!({"10": 1.0, "2": 2.0}),
         cwd: String::new(),
         decision_reason: String::new(),

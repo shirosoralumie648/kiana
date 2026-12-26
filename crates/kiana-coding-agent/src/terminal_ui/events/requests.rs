@@ -49,12 +49,17 @@ impl Events {
                     .any(|d| matches!(d,Dialog::Approval(pending, _) if pending == *id))
         })?;
         let reason = &event["decisionReason"];
+        // Older hosts omit provenance; only an explicit `false` marks an
+        // extension/host override with a different argument schema.
+        let builtin = event["builtin"] != false;
         let request = match tool.item["type"].as_str()? {
             "commandExecution" => self.command_approval(event, id)?,
             // Only offer a decision for this exact live network call. A
             // translated select title cannot stand in for its arguments.
             "dynamicToolCall"
-                if matches!(name, "read" | "grep" | "find" | "ls") && args.is_object() =>
+                if builtin
+                    && matches!(name, "read" | "grep" | "find" | "ls")
+                    && args.is_object() =>
             {
                 self.notification(
                     "item/read/requestApproval",
@@ -76,6 +81,16 @@ impl Events {
                 self.notification("item/mcp/requestApproval",
                     json!({"itemId":id,"startedAtMs":now_ms(),"tool":name,"arguments":args,"reason":reason}))
             }
+            // A builtin-named tool overridden by an extension/host may use a
+            // different argument schema; show every argument instead of the
+            // specialized read preview that assumes `path`.
+            "dynamicToolCall" if !builtin => self.notification(
+                "item/tool/requestApproval",
+                json!({
+                    "itemId":id,"startedAtMs":now_ms(),"tool":name,"arguments":args,
+                    "cwd":event["cwd"],"reason":reason,
+                }),
+            ),
             "fileChange" => self.notification(
                 "item/fileChange/requestApproval",
                 json!({

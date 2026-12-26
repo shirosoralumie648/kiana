@@ -45,6 +45,12 @@ impl SessionRules {
 }
 
 impl PermissionRequest {
+    /// 标记请求来自远端工作区执行后端。
+    pub fn with_remote(mut self) -> Self {
+        self.remote = true;
+        self
+    }
+
     /// Restricted control flow can only be replayed as an exact session grant.
     pub fn session_control_flow(&self) -> bool {
         self.builtin
@@ -115,6 +121,7 @@ impl PermissionRequest {
     /// target directory itself when it is a directory, otherwise its parent.
     pub fn session_read_directory(&self) -> Option<PathBuf> {
         if !self.builtin
+            || self.remote
             || self.action != ActionKind::Read
             || self.analysis_incomplete
             || !matches!(self.tool_name.as_str(), "read" | "grep" | "find" | "ls")
@@ -278,6 +285,7 @@ impl PermissionEngine {
 
 fn read_paths_within(request: &PermissionRequest, root: &Path) -> bool {
     if !request.builtin
+        || request.remote
         || request.action != ActionKind::Read
         || request.analysis_incomplete
         || !matches!(request.tool_name.as_str(), "read" | "grep" | "find" | "ls")

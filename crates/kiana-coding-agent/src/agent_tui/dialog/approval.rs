@@ -65,6 +65,7 @@ impl Scope {
         if let Some(dir) = source["readDirectory"].as_str().filter(|d| !d.is_empty())
             && source["worker"] != true
             && source["dangerous"] != true
+            && source["builtin"] != false
         {
             self.read_directory = Some(dir.to_owned());
             return vec![

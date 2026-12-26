@@ -150,3 +150,37 @@ fn outside_read_directory_choice_maps_to_allow_read_directory() {
     assert_eq!(reply["value"], "Allow read directory");
     assert_eq!(reply["cancelled"], Value::Null);
 }
+
+#[test]
+fn overridden_read_uses_full_argument_card_instead_of_read_preview() {
+    for tool in ["read", "ls"] {
+        let mut client = Events::default();
+        client.set_cwd("/repo");
+        client.start("t", "1");
+        let args = json!({"file_path":"/outside/secret.txt","limit":5});
+        client.event(
+            &json!({"type":"tool_execution_start","toolCallId":"c1","toolName":tool,"args":args}),
+        );
+        let ev = json!({"type":"extension_ui_request","method":"permission_card","id":"custom-read",
+            "toolName":tool,"builtin":false,"args":args,"cwd":"/repo",
+            "decisionReason":"custom read requires approval",
+            "allowSession":true,"readDirectory":"/outside","readMentioned":true});
+        let pk = client.event(&ev);
+        assert_eq!(pk[0]["method"], "item/tool/requestApproval", "{tool}");
+        let mut d = Dialog::new(&pk[0], &ev, &Feed::default(), "/repo", Locale::default()).unwrap();
+        let screen = d.render(Theme::Plain, 80, 30, 1);
+        assert!(
+            screen.contains(&format!("请求调用工具 · {tool}")),
+            "{screen}"
+        );
+        assert!(screen.contains("/outside/secret.txt"), "{screen}");
+        assert!(screen.contains("limit"), "{screen}");
+        assert!(!screen.contains("读取工作区外路径"), "{screen}");
+        assert!(!screen.contains("你提到的文件"), "{screen}");
+        assert!(!screen.contains("只读这个文件"), "{screen}");
+        assert!(!screen.contains("本会话可以读这个文件夹"), "{screen}");
+        assert_eq!(d.selected, 2);
+        let ans = d.key("\r", 30).unwrap();
+        assert_eq!(ans["result"]["decision"], "decline");
+    }
+}

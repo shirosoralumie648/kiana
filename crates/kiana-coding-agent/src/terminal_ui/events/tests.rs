@@ -336,3 +336,29 @@ fn outside_read_approvals_cover_four_tools_and_distinct_outcomes() {
         assert!(esc.get("unavailable").is_none());
     }
 }
+
+#[test]
+fn overridden_read_tools_use_generic_card_with_full_arguments() {
+    for name in ["read", "grep", "find", "ls"] {
+        let mut events = running();
+        let args = json!({"file_path":"/outside/secret.txt","limit":5});
+        events.event(
+            &json!({"type":"tool_execution_start","toolCallId":"t1","toolName":name,"args":args}),
+        );
+        let request = json!({"type":"extension_ui_request","method":"permission_card","id":"r",
+            "toolName":name,"builtin":false,"args":args,"cwd":"/repo",
+            "decisionReason":"custom tool requires approval",
+            "allowSession":true,"readDirectory":"/outside","readMentioned":true});
+        let packet = events.event(&request);
+        assert_eq!(packet[0]["method"], "item/tool/requestApproval", "{name}");
+        assert_eq!(packet[0]["params"]["tool"], name);
+        assert_eq!(packet[0]["params"]["arguments"], args);
+        assert_eq!(packet[0]["params"]["readDirectory"], Value::Null);
+        assert_eq!(packet[0]["params"]["readMentioned"], Value::Null);
+        let once = events
+            .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+            .unwrap();
+        assert_eq!(once["value"], "Allow once");
+        assert_eq!(once["cancelled"], Value::Null);
+    }
+}

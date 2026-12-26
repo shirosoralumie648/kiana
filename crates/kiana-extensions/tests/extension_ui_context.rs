@@ -2203,6 +2203,7 @@ async fn prompt_wrapper_forwards_structured_dialogs_to_the_real_ui() {
     let permission = wrapped
         .permission_card(PermissionCardRequest {
             tool_name: "test-tool".into(),
+            builtin: false,
             args: serde_json::Value::Null,
             cwd: ".".into(),
             decision_reason: "test".into(),

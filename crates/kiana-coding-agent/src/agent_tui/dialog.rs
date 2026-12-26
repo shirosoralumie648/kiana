@@ -174,6 +174,14 @@ impl Dialog {
                 ))
             }
             "item/read/requestApproval" => read_action(p, source, cwd),
+            "item/tool/requestApproval" => {
+                let tool = p["tool"].as_str()?;
+                Some((
+                    locale.format("native.approval.tool", &[("tool", tool)]),
+                    p["cwd"].as_str().unwrap_or(cwd).to_owned(),
+                    kiana_json::js_object::stringify(&p["arguments"]),
+                ))
+            }
             "item/tool/requestUserInput" => None,
             _ => return None,
         };

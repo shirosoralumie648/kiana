@@ -85,6 +85,8 @@ pub struct PermissionRequest {
     /// 区分，否则一条为自定义工具写下的批准会在之后放行真正的内建工具。`mcp__*` 工具
     /// 由外部服务器提供，恒为 `false`。
     pub builtin: bool,
+    /// 请求来自远端工作区执行后端；远端路径无法在本地判断文件或目录。
+    pub remote: bool,
     /// 调用方补充的原因（例如“用户点击了运行”）。
     pub reason: Option<String>,
 }
@@ -244,6 +246,7 @@ impl PermissionRequest {
             // MCP 工具由外部服务器提供，名字也带 `mcp__` 前缀，不属于内建工具集：
             // 记录为 `false`，让审批规则按「非内建」来源匹配。
             builtin: builtin && !tool_name.starts_with("mcp__"),
+            remote: false,
             reason: None,
         }
     }

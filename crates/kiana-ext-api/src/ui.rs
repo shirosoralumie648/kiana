@@ -142,6 +142,8 @@ pub enum PermissionScopeKind {
 pub struct PermissionCardRequest {
     /// 工具名。
     pub tool_name: String,
+    /// 工具是否来自内建工具集；被扩展/宿主覆盖的同名工具参数契约不同。
+    pub builtin: bool,
     /// 完整工具参数（卡片据此渲染命令/diff/域名）。
     pub args: serde_json::Value,
     /// 会话工作目录。

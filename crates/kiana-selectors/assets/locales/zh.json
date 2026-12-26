@@ -464,6 +464,7 @@
     "native.approval.worker_command": "成员请求运行命令",
     "native.approval.file": "请求修改文件",
     "native.approval.mcp": "请求调用 MCP 工具 · {{tool}}",
+    "native.approval.tool": "请求调用工具 · {{tool}}",
     "native.approval.search": "请求搜索网页",
     "native.approval.fetch": "请求读取网页",
     "native.approval.danger": "高风险 · {{title}}",

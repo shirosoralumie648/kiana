@@ -117,6 +117,47 @@ fn grep_ls_target_directory_vs_file_parent_and_revocation() {
 }
 
 #[test]
+fn remote_requests_never_offer_or_reuse_directory_grants() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let dir = outside.path().join("logs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("app.log");
+    std::fs::write(&file, "log line").unwrap();
+
+    let eng = engine(PermissionMode::Workspace, ws.path());
+    // Local sessions keep inferring the target directory from the local filesystem.
+    let local_ls =
+        PermissionRequest::from_tool_call("ls", &json!({"path":dir.to_str().unwrap()}), ws.path());
+    assert_eq!(
+        local_ls.session_read_directory().as_deref(),
+        Some(dir.as_path())
+    );
+
+    // Remote sessions cannot inspect the remote filesystem, so no directory grant is inferred.
+    let remote_ls =
+        PermissionRequest::from_tool_call("ls", &json!({"path":dir.to_str().unwrap()}), ws.path())
+            .with_remote();
+    assert_eq!(remote_ls.session_read_directory(), None);
+    assert!(!eng.record_session_read_directory(&remote_ls));
+    assert!(eng.session_rules().is_empty());
+    let remote_grep = PermissionRequest::from_tool_call(
+        "grep",
+        &json!({"pattern":"log","path":dir.to_str().unwrap()}),
+        ws.path(),
+    )
+    .with_remote();
+    assert_eq!(remote_grep.session_read_directory(), None);
+
+    // A local directory grant must not authorize remote reads at the same path.
+    let local_read = PermissionRequest::from_tool_call("read", &json!({"path":file}), ws.path());
+    assert!(eng.record_session_read_directory(&local_read));
+    let remote_read =
+        PermissionRequest::from_tool_call("read", &json!({"path":file}), ws.path()).with_remote();
+    assert!(!eng.is_session_allowed(&remote_read));
+}
+
+#[test]
 fn explicit_deny_rule_still_beats_session_directory_grant() {
     let ws = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

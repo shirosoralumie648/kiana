@@ -99,6 +99,7 @@ pub(in crate::agent_session) fn build_permission_card_request(
 ) -> PermissionCardRequest {
     PermissionCardRequest {
         tool_name: request.tool_name.clone(),
+        builtin: request.builtin,
         args: request.args.clone(),
         cwd: request.cwd.display().to_string(),
         decision_reason: reason,
@@ -134,6 +135,7 @@ impl Core {
         };
         let card = PermissionCardRequest {
             tool_name: input.tool.clone(),
+            builtin: input.resource_scope["builtin"].as_bool().unwrap_or(false),
             args,
             cwd: input.resource_scope["cwd"]
                 .as_str()
