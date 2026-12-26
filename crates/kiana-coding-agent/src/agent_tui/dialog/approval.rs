@@ -59,6 +59,14 @@ pub(in crate::agent_tui) fn type_draft_key(draft: &mut Editor, key: &str) {
 // can add conditions, so an approximate match must never replace the reason.
 pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
     let raw = reason.as_str().unwrap_or_default();
+    // Network cards append their own lines after the policy message.
+    match raw.split_once('\n') {
+        Some((policy, details)) => format!("{}\n{details}", policy_message(policy, tool)),
+        None => policy_message(raw, tool),
+    }
+}
+
+fn policy_message(raw: &str, tool: &Value) -> String {
     if let Some(tool) = tool.as_str() {
         for (mode, label) in [
             ("default", "默认权限"),

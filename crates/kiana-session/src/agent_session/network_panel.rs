@@ -278,10 +278,10 @@ impl AgentSession {
         };
         refresh_project_domains(&self.core, &engine);
         let session = engine.session_network_domain_grants();
-        lines.push("    本会话:".to_string());
-        if session.is_empty() {
-            lines.push("      (none)".to_string());
-        }
+        lines.push(format!(
+            "    本会话:{}",
+            if session.is_empty() { " (none)" } else { "" }
+        ));
         for (id, patterns, created_ms) in session {
             lines.push(format!(
                 "      {} · 范围: 本会话 · 时间: {} · id: {}（/permissions revoke-session {}）",
@@ -294,10 +294,10 @@ impl AgentSession {
         let project = engine.project_network_domains();
         let has_project = !project.is_empty();
         let local_path = local_settings_path(Path::new(&self.core.cwd));
-        lines.push("    本项目:".to_string());
-        if !has_project {
-            lines.push("      (none)".to_string());
-        }
+        lines.push(format!(
+            "    本项目:{}",
+            if !has_project { " (none)" } else { "" }
+        ));
         for grant in project {
             lines.push(format!(
                 "      {} · 范围: 本项目（{}）· 时间: {}（/permissions revoke-domain {}）",
@@ -307,9 +307,9 @@ impl AgentSession {
                 grant.host
             ));
         }
-        lines.push("    包源预设（默认不开启）:".to_string());
         let active = engine.all_network_domain_patterns();
         let session_patterns = engine.session_network_domain_patterns();
+        let mut closed = Vec::new();
         for name in ["npm", "pypi", "crates", "github"] {
             let Some((label, patterns)) = package_preset(name) else {
                 continue;
@@ -322,13 +322,20 @@ impl AgentSession {
                 })
             };
             let state = if !covered(&active) {
-                "未开启"
+                closed.push(name);
+                continue;
             } else if covered(&session_patterns) {
                 "已开启（本会话）"
             } else {
                 "已开启（本项目）"
             };
-            lines.push(format!("      {name} = {label}: {state}"));
+            lines.push(format!("    包源 {name} = {label}: {state}"));
+        }
+        if !closed.is_empty() {
+            lines.push(format!(
+                "    没放行的包源: {}（/permissions allow <名字>）",
+                closed.join("、")
+            ));
         }
         if !supported && (has_project || !engine.session_network_domain_grants().is_empty()) {
             lines.push(

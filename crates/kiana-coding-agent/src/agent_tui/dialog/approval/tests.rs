@@ -443,3 +443,21 @@ fn non_domain_cards_keep_the_old_options() {
     assert!(!scope.network);
     assert!(!options[0]["label"].as_str().unwrap().contains("仅这一次"));
 }
+
+#[test]
+fn a_network_card_translates_its_first_line_and_keeps_the_rest() {
+    let details = "将访问的网站：crates.io。\n规则：默认只允许这些网站的 HTTPS";
+    for (raw, first) in [
+        (
+            "default mode asks before execute actions (tool 'bash').",
+            "默认权限要求在运行命令前确认。工具 bash",
+        ),
+        ("command may access the network", "命令可能访问网络。"),
+        ("a custom policy message", "a custom policy message"),
+    ] {
+        assert_eq!(
+            permission_reason(&json!(format!("{raw}\n{details}")), &json!("bash")),
+            format!("{first}\n{details}")
+        );
+    }
+}
