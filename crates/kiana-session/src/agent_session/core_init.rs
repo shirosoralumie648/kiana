@@ -120,7 +120,8 @@ impl Core {
             continuity_disabled,
             telemetry: telemetry_override,
         } = config;
-        let (layers, effective_config, profile) = settings_manager.resolved_with_layers();
+        let (config_layers, effective_config, config_profile) =
+            settings_manager.resolved_with_layers();
         Self::check_policy_version(&settings_manager).map_err(|error| error.to_string())?;
         let memory_resolution = resolve_session_memory_resolution(
             &settings_manager,
@@ -262,8 +263,8 @@ impl Core {
         // 权限选项。
         let effective_env = effective_env.unwrap_or_else(|| {
             Arc::new(EffectiveEnv::from_layers(
-                &layers,
-                profile.as_ref().map(|(_, source)| *source),
+                &config_layers,
+                config_profile.as_ref().map(|(_, source)| *source),
                 &EnvSnapshot::from_process(),
             ))
         });
@@ -330,7 +331,7 @@ impl Core {
         }
         let sandbox_override = SandboxSessionOverride::default();
         let resolve_sandbox = sandbox_config::deferred_host_resolver(
-            layers.clone(),
+            config_layers.clone(),
             permissions.clone(),
             cwd.clone(),
             sandbox_override.clone(),
@@ -386,7 +387,7 @@ impl Core {
         let event_listeners = Arc::new(Mutex::new(Vec::new()));
         let hook_audit = Arc::new(SessionHookAudit::new());
         let (hook_runner, hook_diagnostics) = build_hook_runner(
-            &layers,
+            &config_layers,
             &effective_config,
             &settings_manager,
             &cwd,
@@ -403,6 +404,7 @@ impl Core {
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
         startup.phase("session").await;
+        let root_instructions = resource_loader.get_instructions();
         Ok(Core {
             provenance_sink: Mutex::default(),
             orchestration: Mutex::default(),
@@ -454,7 +456,7 @@ impl Core {
             external_permission_handler: Mutex::new(None),
             additional_writable_roots: Mutex::new(Vec::new()),
             additional_readable_paths: Mutex::new(Vec::new()),
-            workspace_config_layers: Mutex::new(layers),
+            workspace_config_layers: Mutex::new(config_layers),
             effective_env,
             workspace_edit_lock: Mutex::new(()),
             memory: Mutex::new(memory),
@@ -475,10 +477,8 @@ impl Core {
             run_sequence: AtomicU64::new(1),
             pending_memory_contexts: Mutex::new(Vec::new()),
             pending_instruction_overlays: Mutex::new(Vec::new()),
-            nested_instructions: Mutex::new(NestedInstructionState::new(
-                &resource_loader.get_instructions(),
-            )),
-            rules: Mutex::new(super::rules::rule_state(&resource_loader)),
+            nested_instructions: Mutex::new(NestedInstructionState::new(&root_instructions)),
+            rules: Mutex::new(super::rules::rule_state(&root_instructions)),
             hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),
             hook_audit,
             read_state: read_registry(remote_tools.is_some()),
@@ -488,7 +488,7 @@ impl Core {
             sandbox_resolution: Mutex::new(sandbox_resolution),
             sandbox_override: Mutex::new(sandbox_override),
             config_snapshot: Mutex::new(config_snapshot),
-            profile,
+            config_profile,
             config_diagnostics_tail,
             config_watch_cancel: CancellationToken::new(),
             extension_mode: Mutex::new(ExtensionMode::Print),
@@ -657,7 +657,7 @@ impl Core {
                 context.messages.push(overlay);
             }
         }
-        lock(&self.rules).pending_visible.clear();
+        lock(&self.rules).clear_pending_visible();
     }
 
     // -- 会话访问 -----------------------------------------------------------

@@ -51,11 +51,16 @@ impl RuleState {
             }
         }
     }
+
+    /// 规则已随请求加入上下文，清空待展示集合。
+    pub(super) fn clear_pending_visible(&mut self) {
+        self.pending_visible.clear();
+    }
 }
 
 /// 用根指令初始化规则状态（供 `Core::new` 单行接线）。
-pub(super) fn rule_state(loader: &Arc<dyn ResourceLoader>) -> RuleState {
-    RuleState::new(&loader.get_instructions())
+pub(super) fn rule_state(instructions: &InstructionsResult) -> RuleState {
+    RuleState::new(instructions)
 }
 
 impl Core {

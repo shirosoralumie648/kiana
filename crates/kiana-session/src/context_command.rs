@@ -176,7 +176,6 @@ pub fn tool_history(report: &ContextReport) -> Option<String> {
     ))
 }
 
-/// 渲染 token 摘要与指令清单。`all` 同时显示请求分段与指令诊断。
 fn origin_label(origin: InstructionOrigin) -> &'static str {
     match origin {
         InstructionOrigin::Managed => "managed",
@@ -190,6 +189,7 @@ fn origin_label(origin: InstructionOrigin) -> &'static str {
     }
 }
 
+/// 渲染 token 摘要与指令清单。`all` 同时显示请求分段与指令诊断。
 /// `cwd` 只用于缩短展示路径，格式化过程无需访问文件系统。
 pub fn format_context_report(
     report: &ContextReport,
