@@ -657,7 +657,7 @@ impl BackgroundTaskManager {
             },
         };
         let outcome = if permit.is_some() {
-            work(context).await
+            kiana_tools::bash::with_background_task(work(context)).await
         } else {
             TaskOutcome::cancelled()
         };

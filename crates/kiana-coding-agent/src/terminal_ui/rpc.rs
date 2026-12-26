@@ -160,6 +160,9 @@ pub(crate) async fn run(
     let runtime = std::rc::Rc::new(runtime);
     let session = runtime.session();
     let external = external();
+    let stop_watch = CancellationToken::new();
+    let watch_guard = stop_watch.clone().drop_guard();
+    super::signals::watch(&session, stop_watch);
     let runner = tokio::task::spawn_local(kiana_server::rpc_mode::run_rpc_mode_with_io(
         runtime.clone(),
         reader,
@@ -182,7 +185,7 @@ pub(crate) async fn run(
         crate::codex_ui::launch(&session, rpc, opts).await
     } else {
         use crate::agent_tui::{self, Exit};
-        match agent_tui::open(session, &mut rpc, opts, desk.is_some(), screen).await {
+        match agent_tui::open(session.clone(), &mut rpc, opts, desk.is_some(), screen).await {
             Ok(Exit::Desk) => match desk {
                 Some(office) => run_desk(rpc, office).await,
                 None => Err(io::Error::other("此会话没有个人工作台。")),
@@ -191,6 +194,8 @@ pub(crate) async fn run(
             Err(error) => Err(error),
         }
     };
+    drop(watch_guard);
+    super::signals::settle(&session).await;
     stop.cancel();
     let exit_code = runner.await.map_err(io::Error::other)?;
     result.map(|status| if status == 0 { exit_code } else { status })

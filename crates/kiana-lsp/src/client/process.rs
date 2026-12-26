@@ -98,6 +98,22 @@ impl Connection {
         environment::configure(&mut command, &config.env, removed_env);
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let parent_pid = std::process::id() as libc::pid_t;
+            // SAFETY: prctl/getppid are async-signal-safe in the forked child.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = command
             .args(&config.args)
             .current_dir(root)

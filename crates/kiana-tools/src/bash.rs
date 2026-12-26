@@ -106,6 +106,7 @@ mod cwd;
 mod network_guard;
 pub(crate) mod security;
 
+pub use security::with_background_task;
 use security::{
     ChildCleanupGuard, RunningChild, SHELL_INVOCATION, ShellInvocation, ShellStartup,
     prepare_shell_startup, scrub_process_env, shell_invocation,
@@ -835,6 +836,7 @@ impl BashOperations for LocalShellOperations {
                         extglob_guard: self.shell_name == "bash",
                     },
                 );
+                let script = security::guard_parent_death(&script, sandbox.is_some());
                 args.push(network_guard::with_pipefail(
                     &shell_config.shell,
                     &script,
@@ -844,6 +846,7 @@ impl BashOperations for LocalShellOperations {
 
             // Unix 上 detached 让子进程成为新进程组的组长，kill_process_tree 的 -pid 才能
             // 覆盖整棵进程树；Windows 用 taskkill /T，不依赖这个标志，但仍隐藏窗口。
+            security::apply_relay_parent(&mut env, sandbox.as_deref());
             let spawn_options = SpawnOptions {
                 cwd: Some(std::path::PathBuf::from(cwd)),
                 stdin: if command_from_stdin {

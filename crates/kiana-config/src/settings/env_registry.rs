@@ -264,6 +264,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_REASONING_LEVEL", EnvClass::Internal),
     EnvVarSpec::new("KIANA_REDUCED_MOTION", EnvClass::B),
     fallback("KIANA_REDUCE_MOTION", None),
+    EnvVarSpec::new("KIANA_RELAY_PARENT", EnvClass::Internal).without_wiring(),
     EnvVarSpec::new("KIANA_RELEASE_UPDATE_KEYS", EnvClass::B),
     EnvVarSpec::new("KIANA_RPC_CLIENT_TEST_VAR", EnvClass::Internal),
     fallback("KIANA_SANDBOX", None).with_default("auto"),

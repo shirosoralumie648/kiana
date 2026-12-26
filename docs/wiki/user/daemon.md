@@ -81,7 +81,7 @@ kiana daemon status
 kiana terminal --name dev
 ```
 
-按 `Ctrl+]` 分离，或直接断开 SSH。Agent 和 Work 都留在原主机，正在生成的回答会继续。重新登录同一台主机的同一系统账户后，运行下面的命令。若使用一行 SSH 远程命令，需要给 SSH 加上 `-t`。
+按 `Ctrl+]` 分离，或直接断开 SSH。Agent 和 Work 都留在原主机，正在生成的回答会继续。常驻终端里的任务和命令不随客户端断开而终止。重新登录同一台主机的同一系统账户后，运行下面的命令。若使用一行 SSH 远程命令，需要给 SSH 加上 `-t`。
 
 ```bash
 kiana terminal --name dev --attach

@@ -7,13 +7,14 @@ mod provider_login;
 #[path = "u3_terminal_support/mod.rs"]
 mod u3_terminal_support;
 
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use kiana_tui::text::{strip_terminal_sequences, visible_width};
 use regex::Regex;
 use serde_json::{Value, json};
-use u3_terminal_support::{Sandbox, Terminal, frames};
+use u3_terminal_support::{MODEL, Sandbox, Terminal, frames};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -722,4 +723,211 @@ fn executable_cache_pages() -> std::io::Result<(usize, usize)> {
         pages.iter().filter(|page| **page & 1 != 0).count(),
         pages.len(),
     ))
+}
+
+fn bypass_sandbox(provider_uri: &str) -> Sandbox {
+    let fixture = Sandbox::new(&format!("{provider_uri}/v1"));
+    let settings = json!({
+        "permissions": {"mode": "bypass"},
+        "showHardwareCursor": true
+    });
+    std::fs::write(
+        fixture.agent_file("settings.json"),
+        kiana_json::stringify(&settings),
+    )
+    .expect("bypass settings");
+    fixture
+}
+
+fn interactive_session(fixture: &Sandbox, sessions: &Path, extra: &[&str]) -> Command {
+    let mut cmd = fixture.command();
+    cmd.args([
+        "--approve",
+        "--model",
+        &format!("fixture/{MODEL}"),
+        "--use-theme",
+        "dark",
+        "--session-dir",
+    ]);
+    cmd.arg(sessions);
+    cmd.args(extra);
+    cmd
+}
+
+fn slow_command(pids: &Path, late: &Path) -> String {
+    format!(
+        "sleep 2 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > '{}'\nwait \"$child\"\nprintf late > '{}'",
+        pids.display(),
+        late.display()
+    )
+}
+
+fn process_is_running(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, tail)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        !matches!(tail.trim_start().chars().next(), Some('Z' | 'X' | 'x'))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: signal 0 only probes whether the process still exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+}
+
+fn wait_until_gone(pids: &[i32], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pids.iter().all(|pid| !process_is_running(*pid)) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_pids(terminal: &mut Terminal, path: &Path) -> (i32, i32) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let mut fields = text.split_whitespace();
+            if let (Some(shell), Some(child)) = (fields.next(), fields.next())
+                && let (Ok(shell), Ok(child)) = (shell.parse::<i32>(), child.parse::<i32>())
+            {
+                return (shell, child);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "command did not write pids; recent output: {:?}",
+            String::from_utf8_lossy(&terminal.output[terminal.output.len().saturating_sub(4096)..])
+        );
+        terminal.pump(Duration::from_millis(20));
+    }
+}
+
+async fn assert_tui_signal_stops_command(signal: Option<i32>) {
+    let provider = MockServer::start().await;
+    let fixture = bypass_sandbox(&provider.uri());
+    let sessions = tempfile::tempdir().expect("session directory");
+    let pids = fixture.project().join("tui-pids.txt");
+    let late = fixture.project().join("tui-late.txt");
+    let command = slow_command(&pids, &late);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(scripted_completion(
+            ("bash", json!({"command": command})),
+            None,
+            "TUI_DONE",
+        ))
+        .mount(&provider)
+        .await;
+    let mut terminal =
+        Terminal::spawn_controlling(interactive_session(&fixture, sessions.path(), &[]), 100, 30);
+    terminal.first_frame();
+    terminal.submit("run slow command");
+    let (shell, child) = wait_for_pids(&mut terminal, &pids);
+    let started = Instant::now();
+    match signal {
+        Some(signal) => terminal.signal(signal),
+        None => terminal.close_master(),
+    }
+    let status = terminal.wait_exit(Duration::from_secs(15));
+    assert!(status.success(), "terminal did not exit cleanly: {status}");
+    assert!(
+        wait_until_gone(&[shell, child], Duration::from_secs(1)),
+        "command or child survived signal {signal:?}: shell={shell} child={child}"
+    );
+    let remaining = Duration::from_millis(2600).saturating_sub(started.elapsed());
+    std::thread::sleep(remaining);
+    assert!(
+        !late.exists(),
+        "command kept running after signal {signal:?}"
+    );
+    drop(terminal);
+
+    let mut resumed = Terminal::spawn(
+        interactive_session(&fixture, sessions.path(), &["--continue"]),
+        100,
+        30,
+    );
+    resumed.wait_for_text("上次在这里中断");
+    resumed.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_sighup_stops_running_command_and_records_interruption() {
+    assert_tui_signal_stops_command(Some(libc::SIGHUP)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_sigterm_stops_running_command_and_records_interruption() {
+    assert_tui_signal_stops_command(Some(libc::SIGTERM)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_window_close_stops_running_command_and_records_interruption() {
+    assert_tui_signal_stops_command(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_pty_ctrl_c_stops_command_and_continue_shows_interruption() {
+    let provider = MockServer::start().await;
+    let fixture = bypass_sandbox(&provider.uri());
+    let sessions = tempfile::tempdir().expect("session directory");
+    let pids = fixture.project().join("headless-pids.txt");
+    let late = fixture.project().join("headless-late.txt");
+    let command = slow_command(&pids, &late);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(scripted_completion(
+            ("bash", json!({"command": command})),
+            None,
+            "HEADLESS_DONE",
+        ))
+        .mount(&provider)
+        .await;
+    let mut cmd = fixture.command();
+    cmd.args([
+        "--yes",
+        "--model",
+        &format!("fixture/{MODEL}"),
+        "--session-dir",
+    ]);
+    cmd.arg(sessions.path());
+    cmd.args(["-p", "run slow command"]);
+    let mut terminal = Terminal::spawn_controlling(cmd, 100, 30);
+    let (shell, child) = wait_for_pids(&mut terminal, &pids);
+    let started = Instant::now();
+    terminal.send("\x03");
+    let status = terminal.wait_exit(Duration::from_secs(15));
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "recent output: {:?}",
+        String::from_utf8_lossy(&terminal.output[terminal.output.len().saturating_sub(4096)..])
+    );
+    assert!(
+        wait_until_gone(&[shell, child], Duration::from_secs(1)),
+        "command or child survived Ctrl+C: shell={shell} child={child}"
+    );
+    let remaining = Duration::from_millis(2600).saturating_sub(started.elapsed());
+    std::thread::sleep(remaining);
+    assert!(!late.exists(), "command kept running after Ctrl+C");
+    drop(terminal);
+
+    let mut resumed = Terminal::spawn(
+        interactive_session(&fixture, sessions.path(), &["--continue"]),
+        100,
+        30,
+    );
+    resumed.wait_for_text("上次在这里中断");
+    resumed.quit();
 }

@@ -238,7 +238,31 @@ impl RpcSessionHost for MockHost {
 
 type RebindCallback = Arc<dyn Fn() -> LocalBoxFuture<'static, ()> + Send + Sync>;
 
-/// [`PrintRuntimeHost`] 的 mock：纯信号路径只调用 `dispose()`。
+/// 信号路径记录会话控制调用顺序的替身（其余方法不会被调用）。
+struct RecordingSession {
+    order: OrderLog,
+}
+
+#[async_trait(?Send)]
+impl PrintSession for RecordingSession {
+    fn agent_session(&self) -> AgentSession {
+        unreachable!("the print signal path only controls the session")
+    }
+
+    fn request_abort(&self) {
+        self.order.push("request_abort");
+    }
+
+    fn abort_bash(&self) {
+        self.order.push("abort_bash");
+    }
+
+    async fn wait_for_idle(&self) {
+        self.order.push("wait_for_idle");
+    }
+}
+
+/// [`PrintRuntimeHost`] 的 mock：纯信号路径调用 session 控制方法与 `dispose()`。
 struct MockPrintHost {
     session: Option<Arc<dyn PrintSession>>,
     dispose_calls: AtomicUsize,
@@ -248,7 +272,9 @@ struct MockPrintHost {
 impl MockPrintHost {
     fn new(order: OrderLog) -> Self {
         Self {
-            session: None,
+            session: Some(Arc::new(RecordingSession {
+                order: order.clone(),
+            })),
             dispose_calls: AtomicUsize::new(0),
             order,
         }
@@ -264,7 +290,7 @@ impl PrintRuntimeHost for MockPrintHost {
     fn session(&self) -> Arc<dyn PrintSession> {
         self.session
             .clone()
-            .expect("the print signal path does not read the session")
+            .expect("the print signal path reads the session")
     }
 
     fn set_rebind_session(&self, _callback: RebindCallback) {}
@@ -452,15 +478,16 @@ fn reentrant_signal_shutdown_keeps_its_own_exit_code_without_second_dispose() {
 // print：同一退出码矩阵
 // ============================================================================
 
-/// print 的纯映射与 `run_print_mode_signal_for_test`：退出码与 RPC 相同（143/129），
+/// print 的纯映射与 `run_print_mode_signal_for_test`：退出码与 RPC 相同（143/129/130），
 /// 但 flush 规则不同——TS `print-mode.ts` 的 handler 只做 kill -> dispose ->
-/// `process.exit(129|143)`，两条信号路径都**不** flush（spec §2.3.2、§4.7）。
+/// `process.exit(129|143)`，信号路径都**不** flush（spec §2.3.2、§4.7）。
 #[test]
 fn print_signal_seams_match_the_ts_exit_code_matrix() {
     run(async {
         for (signal, expected_code, expected_flushes) in [
             (PrintSignal::Term, 143i32, 0usize),
             (PrintSignal::Hup, 129i32, 0usize),
+            (PrintSignal::Int, 130i32, 0usize),
         ] {
             let order = OrderLog::default();
             let host = Arc::new(MockPrintHost::new(order.clone()));
@@ -487,7 +514,16 @@ fn print_signal_seams_match_the_ts_exit_code_matrix() {
             // 回归（review finding，major）：SIGHUP 不得 flush——TS 的 handler 只做
             // kill -> dispose -> process.exit(129)，等待中的 raw stdout 写入直接丢弃。
             // 修复前 HUP 会多一条 "flush"（且 flushRawStdout 的错误可能把 129 变成 1）。
-            assert_eq!(order.events(), vec!["dispose", "returned"]);
+            assert_eq!(
+                order.events(),
+                vec![
+                    "request_abort",
+                    "abort_bash",
+                    "wait_for_idle",
+                    "dispose",
+                    "returned"
+                ]
+            );
         }
     });
 }
@@ -571,8 +607,9 @@ mod real_os_signals {
 
     #[test]
     #[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
-    fn print_sighup_exits_with_129() {
+    fn print_sighup_and_sigint_exit_codes() {
         wait_for_signal_exit(&["--print", "hi"], libc::SIGHUP, 129);
+        wait_for_signal_exit(&["--print", "hi"], libc::SIGINT, 130);
     }
     const SIGNAL_CHILD: &str = "KIANA_WP13_SIGNAL_CHILD";
 
@@ -595,6 +632,12 @@ mod real_os_signals {
         }
 
         async fn bind_extensions(&self, _bindings: ExtensionBindings) {}
+
+        fn request_abort(&self) {}
+
+        fn abort_bash(&self) {}
+
+        async fn wait_for_idle(&self) {}
 
         async fn prompt(
             &self,
@@ -690,8 +733,9 @@ mod real_os_signals {
 
     #[test]
     #[ignore = "sends SIGTERM to a child process"]
-    fn headless_json_sigterm_exits_without_result() {
+    fn headless_json_sigterm_and_sigint_exit_without_result() {
         assert_headless_signal(libc::SIGTERM, 143);
+        assert_headless_signal(libc::SIGINT, 130);
     }
 
     #[test]

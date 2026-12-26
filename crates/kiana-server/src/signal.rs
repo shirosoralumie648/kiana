@@ -17,6 +17,8 @@ pub(crate) enum SignalKind {
     Term,
     /// SIGHUP（非 win32）。
     Hup,
+    /// SIGINT（非 win32，终端 Ctrl+C）。
+    Int,
 }
 
 impl SignalKind {
@@ -25,11 +27,12 @@ impl SignalKind {
         match self {
             SignalKind::Term => libc::SIGTERM,
             SignalKind::Hup => libc::SIGHUP,
+            SignalKind::Int => libc::SIGINT,
         }
     }
 }
 
-/// SIGHUP(1)/SIGTERM(15) 都落在这个范围内；槽位按信号号索引。
+/// SIGHUP(1)/SIGINT(2)/SIGTERM(15) 都落在这个范围内；槽位按信号号索引。
 const WAKE_FD_SLOTS: usize = 32;
 
 /// 每个信号号一个写端 fd（-1 = 未注册）。信号处理器只能访问静态数据。
