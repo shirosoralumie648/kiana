@@ -41,6 +41,8 @@ impl Card {
                 card.project.clone(),
                 card.summary.clone(),
             )),
+            // Work 工单的审批属于另一个会话，不在这里当作当前轮被拒绝。
+            worker: true,
             plan: false,
             feedback: false,
             scope: Scope::project(),
