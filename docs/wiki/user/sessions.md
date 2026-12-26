@@ -436,6 +436,9 @@ The task continues after this turn; its terminal status is delivered to this ses
   才会真正重跑。
 - 启用 continuity 后，TUI 的 `/tasks` 面板可列出后台任务并取消 Running 任务；`-p` 文本模式的
   `/tasks` 只输出列表。未启用时输出 `Background tasks are not enabled for this session.`；
+  若还有子代理隔离副本未放进项目，`/tasks` 会在列表后追加「未放进项目的隔离副本」段落（含占用空间和编号），
+  并支持 `/tasks diff <编号>`、`/tasks apply <编号>`（可多个编号或 `--all`，可加 `--check "<命令>"`）与
+  `/tasks discard <编号>` 来预览、合回或丢弃子代理保留副本，详见[子代理](subagents.md#工作区隔离与清理)；
   取消也可用 Rust API `AgentSession::cancel_background_task`。
 - continuity 未启用或 background 子功能关闭时，`background: true` 会报
   `background execution requires continuity (set the continuity setting or KIANA_CONTINUITY=1)`；

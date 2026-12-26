@@ -58,12 +58,14 @@
 //! - 所有来自任务记录的自由文本先经 [`sanitize_status_text`] 去 ANSI/控制字符并折叠成
 //!   单行，避免终端注入。
 
+mod tasks;
 mod work;
 mod work_format;
 
 pub use work::WORK_COMMAND_USAGE;
 use work::execute_work_read;
 
+pub use tasks::{format_task_records, format_tasks};
 pub use work_format::format_run_details;
 use work_format::{format_work_approvals, format_work_verification};
 
@@ -78,7 +80,6 @@ use crate::agent_definition::{
 };
 use crate::agent_session::sandbox_config::{SandboxBackend, SandboxMode, SandboxStatus};
 use crate::agent_session::{PlanStep, PlanStepStatus};
-use crate::background::BackgroundTaskRecord;
 use crate::command_registry::HeadlessPolicy;
 
 /// 面板命令的元数据。
@@ -116,7 +117,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
     PanelCommandInfo {
         name: "tasks",
         description: "List and cancel background tasks",
-        argument_hint: None,
+        argument_hint: Some("diff <id> | apply <id>... [--check <cmd>] | discard <id>..."),
         tui: true,
     },
     PanelCommandInfo {
@@ -270,6 +271,9 @@ pub async fn execute_headless(
     }
     if name == "restore" {
         return Some(execute_restore(session, args));
+    }
+    if name == "tasks" && !args.is_empty() {
+        return Some(tasks::execute_tasks_args(session, args).await);
     }
     if !args.is_empty() {
         return Some(Err(format!("Usage: /{name}")));
@@ -1077,63 +1081,6 @@ pub fn format_permissions(session: &AgentSession) -> String {
         session.permission_session_allow_count()
     ));
     lines.join("\n")
-}
-
-/// `/tasks` 的 headless 文本。
-pub async fn format_tasks(session: &AgentSession) -> Result<String, String> {
-    if session.background_task_manager().is_none() {
-        return Ok("Background tasks are not enabled for this session.".to_string());
-    }
-    let records = session
-        .list_background_tasks()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(format_task_records(&records))
-}
-
-/// 把任务记录格式化成稳定文本（供 [`format_tasks`] 与测试复用）。
-pub fn format_task_records(records: &[BackgroundTaskRecord]) -> String {
-    let mut records: Vec<&BackgroundTaskRecord> = records.iter().collect();
-    records.sort_by(|left, right| {
-        left.created_at_ms
-            .cmp(&right.created_at_ms)
-            .then_with(|| left.task_id.cmp(&right.task_id))
-    });
-    if records.is_empty() {
-        return "No background tasks.".to_string();
-    }
-
-    let mut lines = vec![format!("Background tasks ({}):", records.len())];
-    for record in records {
-        let status = record.status.as_str();
-        let kind = task_kind_label(&record.tool);
-        let description = sanitize_status_text(record.description.as_deref().unwrap_or(""));
-        let task_id = sanitize_status_text(&record.task_id);
-        let output = if shows_output_path(&record.tool) {
-            format!("  output: {}", sanitize_status_text(&record.output_path))
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "  [{status}] {kind}  \"{description}\"  {task_id}{output}"
-        ));
-    }
-    lines.join("\n")
-}
-
-/// `BackgroundTaskRecord.tool` → 展示类别。
-fn task_kind_label(tool: &str) -> &str {
-    match tool {
-        "agent" | "task" | "subagent" => "agent",
-        "bash" | "shell" | "execute_bash" | "powershell" => "shell",
-        "monitor" | "monitors" => "monitor",
-        other => other,
-    }
-}
-
-/// 是否在文本里输出路径（与 qwen 的 tasksCommand 一致：只对 agent/shell）。
-fn shows_output_path(tool: &str) -> bool {
-    matches!(task_kind_label(tool), "agent" | "shell")
 }
 
 /// 规则的稳定展示文本。
