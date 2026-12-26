@@ -901,6 +901,7 @@ impl BashOperations for LocalShellOperations {
             // 之后才能读取 relay 状态文件。
             let (exit, timed_out, _abort_observed) = network_guard::wait_for_child(
                 cleanup.child_mut(),
+                command,
                 options.on_data,
                 timeout_ms,
                 options.signal.as_ref(),

@@ -6,13 +6,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use kiana_core::shell::kill_process_tree;
+use kiana_sandbox::proxy::package_tools;
 use kiana_sandbox::{NetworkPolicy, SandboxManager};
 use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
 use super::{ChildExit, wait_for_child_streaming};
 
-pub(super) const OFFLINE_HINT: &str = "\n[沙箱] 沙箱不允许联网：命令仍在等待网络或重试。可中止后重新运行并在批准卡选择放行网站，或执行 /permissions allow npm|pypi|crates|github 或 /permissions allow-domain <域名> 放行。\n";
+pub(super) const OFFLINE_HINT: &str = "\n[沙箱] 现在不能联网。如果这条命令一直没进展，多半是在等网络：可以中止后重新运行，在批准卡里放行网站；或先执行 /permissions allow npm|pypi|crates|github、/permissions allow-domain <域名>。\n";
 const OFFLINE_HINT_DELAY: Duration = Duration::from_secs(6);
 
 /// Enable pipefail for sandboxed bash/zsh scripts so a failed first stage fails the job.
@@ -28,14 +29,27 @@ pub(super) fn with_pipefail(shell: &str, script: &str, sandboxed: bool) -> Strin
     }
 }
 
-fn watches_offline_sandbox(sandbox: Option<&SandboxManager>) -> bool {
-    sandbox
-        .is_some_and(|manager| matches!(manager.policy().network_policy(), NetworkPolicy::Disabled))
+/// 只盯着可能联网的命令。编译、测试、`sleep` 跑几分钟是常事，提示它们“不能联网”
+/// 会误导人，也会误导读输出的模型。
+fn watches_offline_sandbox(command: &str, sandbox: Option<&SandboxManager>) -> bool {
+    may_use_network(command)
+        && sandbox.is_some_and(|manager| {
+            matches!(manager.policy().network_policy(), NetworkPolicy::Disabled)
+        })
+}
+
+fn may_use_network(command: &str) -> bool {
+    command.contains("://")
+        || !package_tools(command).is_empty()
+        || command
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '('))
+            .any(|word| matches!(word, "curl" | "wget" | "ssh" | "scp" | "rsync"))
 }
 
 /// Wait for child exit while still honouring timeout and cancellation.
 pub(super) async fn wait_for_child(
     child: &mut Child,
+    command: &str,
     on_data: &(dyn Fn(&[u8]) + Send + Sync),
     timeout_ms: Option<f64>,
     signal: Option<&CancellationToken>,
@@ -63,7 +77,7 @@ pub(super) async fn wait_for_child(
     };
     let mut abort = std::pin::pin!(abort);
     let offline_sleep = async {
-        if watches_offline_sandbox(sandbox) {
+        if watches_offline_sandbox(command, sandbox) {
             tokio::time::sleep(OFFLINE_HINT_DELAY).await
         } else {
             std::future::pending::<()>().await
@@ -118,8 +132,26 @@ mod tests {
 
     #[test]
     fn offline_hint_contains_guidance_without_network_error_markers() {
-        assert!(OFFLINE_HINT.contains("沙箱不允许联网"));
-        assert!(!crate::bash::network_guard::OFFLINE_HINT.contains("curl: (7)"));
+        assert!(OFFLINE_HINT.contains("现在不能联网"));
+        assert!(!OFFLINE_HINT.contains("curl: (7)"));
         assert_eq!(OFFLINE_HINT_DELAY.as_secs(), 6);
+    }
+    #[test]
+    fn only_commands_that_may_use_the_network_get_the_offline_hint() {
+        for local in [
+            "sleep 60",
+            "for i in 1 2 3; do echo $i; sleep 1; done",
+            "make -j4",
+        ] {
+            assert!(!may_use_network(local), "{local}");
+        }
+        for remote in [
+            "npm install",
+            "cd web && pip install -r requirements.txt",
+            "curl example.com",
+            "python3 fetch.py https://example.com/data.json",
+        ] {
+            assert!(may_use_network(remote), "{remote}");
+        }
     }
 }

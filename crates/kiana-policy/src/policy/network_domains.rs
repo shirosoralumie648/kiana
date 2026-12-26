@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use kiana_sandbox::proxy::{ManagedProxyConfig, ProxyPreset};
+use kiana_sandbox::proxy::{ManagedProxyConfig, ProxyPreset, package_tools};
 
 use super::PermissionEngine;
 use super::mode_decision::paths_within_workspace;
@@ -150,39 +150,6 @@ fn url_literals(command: &str) -> Vec<(&str, &str)> {
         }
     }
     found
-}
-
-fn package_tools(command: &str) -> Vec<String> {
-    let mut tools = Vec::new();
-    for segment in command.split([';', '\n', '|', '&']) {
-        let mut words = segment.split_whitespace().peekable();
-        while let Some(word) = words.next() {
-            if word == "env" || (word.contains('=') && !word.starts_with('-')) {
-                continue;
-            }
-            if word == "-m"
-                && let Some(module) = words.peek()
-            {
-                let module = (*module).to_string();
-                tools.push(module);
-                break;
-            }
-            let base = word
-                .rsplit('/')
-                .next()
-                .unwrap_or(word)
-                .trim_end_matches(".cmd")
-                .to_ascii_lowercase();
-            if matches!(
-                base.as_str(),
-                "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "cargo" | "git" | "gh"
-            ) {
-                tools.push(base);
-            }
-            break;
-        }
-    }
-    tools
 }
 
 /// Whether a stored pattern matches an exact host (same semantics as DomainRule).
@@ -455,7 +422,7 @@ mod tests {
             "npm ERR! ENOTFOUND registry.npmjs.org"
         ));
         assert!(!looks_like_network_failure(
-            "[沙箱] 沙箱不允许联网：命令仍在等待网络或重试。"
+            "[沙箱] 现在不能联网。如果这条命令一直没进展，多半是在等网络。"
         ));
 
         let policy = PermissionPolicy::new(PermissionMode::Workspace, "/repo");
