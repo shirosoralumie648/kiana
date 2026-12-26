@@ -87,7 +87,8 @@ pub(in crate::fleet) struct RequestTracker {
 impl RequestTracker {
     pub(in crate::fleet) fn new(base_turn: u32) -> Self {
         Self {
-            turn: base_turn.saturating_add(1),
+            // 每一轮开始时 `record_turn_start` 会加 1。
+            turn: base_turn,
             fingerprints: BTreeMap::new(),
             sent_ids: BTreeSet::new(),
             turn_ids: BTreeMap::new(),

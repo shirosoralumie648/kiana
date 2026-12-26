@@ -412,7 +412,7 @@ async fn fleet_message_delivery_reports_waiting_full_and_terminal() {
             ));
             assert!(matches!(
                 fleet.message_waiting(AgentId::new_v4()),
-                Err(FleetError::Invalid(_))
+                Err(FleetError::UnknownAgent(_))
             ));
 
             fleet.cancel(lead, CancelPolicy::Cleanup).await.unwrap();
