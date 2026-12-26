@@ -60,6 +60,7 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
     let local = Rc::new(LocalOnly {
         panel: RefCell::default(),
         announced_instructions: RefCell::default(),
+        announced_servers: RefCell::default(),
         token,
         kiana: Arc::downgrade(&kiana),
         lifetime: stop.clone(),
@@ -92,6 +93,7 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
                 let options = Arc::clone(&options);
                 async move {
                     local.announced_instructions.borrow_mut().clear();
+                    *local.announced_servers.borrow_mut() = None;
                     session_start(&local, &state, &options, ctx).await;
                     no_result()
                 }

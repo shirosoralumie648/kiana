@@ -38,7 +38,7 @@ use super::{
     policy_block_reason,
 };
 
-/// 首个 prompt 等待 direct 服务器的默认上限（毫秒）。TS: `DEFAULT_STARTUP_WAIT_MS`。
+/// 首个 prompt 等待服务器启动连接的默认上限（毫秒）。TS: `DEFAULT_STARTUP_WAIT_MS`。
 pub(super) const DEFAULT_STARTUP_WAIT_MS: u64 = 10_000;
 
 /// 触达 `reach` 的调用是否需要该服务器：触达全部工具，或某个词包含服务器命名空间。
@@ -268,7 +268,8 @@ pub(super) async fn session_start(
             lock(state).config_errors.push(error);
         }
     }
-    // Codemode/tool_search 从配置激活：首个 prompt 不等非 direct 服务器。
+    // Codemode/tool_search 从配置激活：TUI/RPC 首个 prompt 不等非 direct 服务器；
+    // Print/Json 由 wait_for_direct_servers 在首个 prompt 等全部可用服务器。
     register_tools(&local.api(), state);
     ensure_discovery_active(local, state, ctx.as_ref());
     let enabled: Vec<String> = lock(state)

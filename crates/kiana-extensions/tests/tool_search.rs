@@ -612,6 +612,8 @@ fn codemode_description_is_stable_as_the_catalog_changes() {
         }
         assert!(definition.description.contains("searchTools"));
         assert!(!definition.description.contains("mcp__docs__find"));
+        // 系统提示里不一定有 `codemode` 段（MCP 默认 deferred 暴露时没有），不能留下悬空引用。
+        assert!(!definition.description.contains("`codemode` section"));
     }
 }
 

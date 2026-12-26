@@ -348,7 +348,15 @@ kiana mcp logout <server>
 
 ### 系统提示中的服务器摘要
 
-内置 MCP 扩展在 `BeforeAgentStart` 通过 `systemPromptSections` 写入 `mcp_servers`。该段列出已启用、通过治理检查且配置了 `codemode` 或 `deferred` 暴露方式的服务器，包括经 `toolExposure` 配置的方式。每台取非空 `description` 的首行，缺省时取已收到的 `initialize` 响应中 instructions 的首行。每台摘要最多 250 个 UTF-16 码元，整段最多 4096 个码元。纯 `direct` 或 `hidden` 服务器不出现在此段。
+内置 MCP 扩展在 `BeforeAgentStart` 通过 `systemPromptSections` 写入 `mcp_servers`。该段列出已启用、通过治理检查且配置了 `codemode` 或 `deferred` 暴露方式的服务器，包括经 `toolExposure` 配置的方式。
+
+每台服务器占一行：`- mcp__<命名空间> (<codemode|tool_search>)[: 摘要]`。摘要取非空 `description` 的首行，缺省时取已收到的 `initialize` 响应中 instructions 的首行。已连上的服务器在服务器行下列出可经 codemode 或 `tool_search` 调用的工具，每行 `  - mcp__<服务器>__<工具>[: 一句用途]`；用途取工具 `description` 的首行，没有时取 `title`。`direct` 和 `hidden` 工具不列在此段。
+
+工具少时同时列出全部工具名和一句用途；空间不够时先省略用途、保留全部工具名。整段放不下时从后省略整台服务器，并写 `- … N more servers; find their tools with searchTools()`；连第一台服务器的工具名都放不下时保留该服务器行、尽量列出工具名，剩下的写 `  - … N more tools; use searchTools() to find them`。每条摘要最多 250 个 UTF-16 码元，整段最多 4096 个 UTF-16 码元。纯 `direct` 或 `hidden` 服务器不出现在此段。
+
+在 `-p`（文本与 JSON 输出）下，第一次模型请求前会等待已启用的 MCP 服务器连上，最多等 10 秒（内置扩展的 `startup_wait_ms` 选项，默认 10000）。等待期间连上的服务器，其工具和 instructions 会出现在第一次请求里；超时仍未连上的服务器会被告知模型尚未连上，任务继续执行。交互界面（TUI）只等待 `direct` 服务器，避免拖慢首屏。
+
+服务器自己写的 instructions 不论使用哪种 exposure，都会在服务器连上后通过一条 `mcp-instructions` 自定义消息交给模型一次。之后服务器中途连上、断开、重新连上或工具列表变化时，会在之后的轮次（下一次用户请求前）通过追加的提示消息告知模型，不改写之前已发送的消息或系统提示段落。
 
 扩展可以通过 `systemPromptSections` 设置命名段落。值为 `null` 时删除对应段落。没有符合条件的 MCP 服务器时，扩展会删除 `mcp_servers` 段落。
 

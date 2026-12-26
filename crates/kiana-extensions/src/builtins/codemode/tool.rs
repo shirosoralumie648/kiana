@@ -586,10 +586,9 @@ pub fn create_codemode_description(
 }
 
 fn fixed_codemode_description(models: bool) -> String {
-    format!(
-        "{DESCRIPTION_INTRO}\n\n{}\n\nThe `codemode` section of the system prompt lists the tools scripts can call, by namespace, as far as space allows.",
-        describe_globals(models)
-    )
+    // 系统提示里的 `codemode` 段只在存在可列出的非 deferred 工具时生成；MCP 默认
+    // codemode 暴露的工具是 deferred，此时没有该段，所以这里不能引用它。
+    format!("{DESCRIPTION_INTRO}\n\n{}", describe_globals(models))
 }
 
 /// 受 `inlineBudget` 限制的工具目录。候选排除 Codemode 自身和 deferred 工具。

@@ -1,5 +1,5 @@
 //! 内建 MCP 扩展的公开入口、扩展选项和共享状态，对应 `extensions/mcp/index.ts`。
-//! 会话先登记连接并在后台启动，首个提示只等待直接暴露工具的服务器。
+//! 会话先登记连接并在后台启动，首个提示按运行模式等待服务器连接（`-p`/JSON 等全部，TUI/RPC 等 direct 前缀）。
 //! 连接回调通过通道交给本地任务注册工具和更新界面，连接尝试标识用于丢弃过期事件。
 //! 子模块分别负责连接、会话生命周期、工具与提示注册，以及 `/mcp` 命令和管理器。
 
@@ -88,7 +88,9 @@ pub struct McpExtensionOptions {
     pub open_url: Option<OpenUrlFn>,
     /// 保存 `/mcp` 的改动（`override` 优先，否则 `source`）。缺省编辑该 `mcp.json`。
     pub update_config: Option<McpUpdateConfigFn>,
-    /// 首个 prompt 等待 direct 服务器的毫秒数。缺省 10000。
+    /// 首个 prompt 等待服务器启动连接的毫秒数。缺省 10000。
+    ///
+    /// `Print`/`Json` 等待全部可用服务器；`Tui`/`Rpc` 等待到最后一个 direct 服务器为止。
     pub startup_wait_ms: Option<u64>,
     /// 注入会话策略快照；缺省在会话启动时读取标准设置层。
     pub policy: Option<Arc<McpGovernance>>,
@@ -381,6 +383,8 @@ enum ConnectionEvent {
 struct LocalOnly {
     panel: RefCell<Option<panel::Binding>>,
     announced_instructions: RefCell<HashMap<String, String>>,
+    /// 上次 prompt 告知模型的服务器连接与工具状态，用于生成后续变化通知。
+    announced_servers: RefCell<Option<HashMap<String, prompt_updates::ServerStatusSnapshot>>>,
     /// 线程本地表里的标识（[`show_mcp_manager`] 的 `Send` 闭包用它取回本值）。
     token: u64,
     /// 扩展 API；`!Send`，因此只能在本线程使用。
