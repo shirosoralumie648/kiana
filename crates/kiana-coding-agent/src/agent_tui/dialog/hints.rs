@@ -43,19 +43,22 @@ impl Dialog {
         {
             return self.hint(width).into();
         }
-        let key = if self.feedback {
-            "native.approval.reason_keys"
+        let keys = if self.feedback {
+            [
+                "native.approval.reason_keys",
+                "native.approval.reason_keys_short",
+                "native.approval.reason_keys_compact",
+            ]
         } else {
-            "native.approval.shortcut"
+            [
+                "native.approval.shortcut",
+                "native.approval.shortcut_short",
+                "native.approval.shortcut_compact",
+            ]
         };
-        let text = self.locale.text(key);
-        if visible_width(&text) <= width {
-            return text;
-        }
-        if self.feedback {
-            self.locale.text("native.approval.reason_keys_short")
-        } else {
-            self.locale.text("native.approval.shortcut_short")
-        }
+        keys.into_iter()
+            .map(|key| self.locale.text(key))
+            .find(|text| visible_width(text) <= width)
+            .unwrap_or_else(|| "Enter  Esc".to_owned())
     }
 }
