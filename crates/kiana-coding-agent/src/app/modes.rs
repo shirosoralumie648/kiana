@@ -4,8 +4,10 @@
 //! 启动校验用 `CliExit` 返回失败。模式处理器返回退出码，无界面及守护进程路径负责恢复 stdout。
 
 mod application;
+mod initial;
 mod recover;
 use application::dispatch_mode;
+use initial::prepare_initial_message;
 
 use super::background::{
     collect_startup_doctor_checks, connect_startup_ide, refresh_rpc_catalog, run_daemon_mode,
@@ -15,10 +17,7 @@ use super::session_runtime::IdeRuntimes;
 use super::stdin::{PipedStdin, read_piped_stdin};
 use super::support::{abort_scope_with_timeout, is_truthy_env_flag, report_diagnostics};
 use crate::cli::args::{Args, InputFormat, ListModelsArg, OutputFormat, print_help};
-use crate::cli::file_processor::{ProcessFileOptions, process_file_arguments};
-use crate::cli::initial_message::{
-    InitialMessageInput, InitialMessageResult, build_initial_message,
-};
+use crate::cli::initial_message::InitialMessageResult;
 use crate::cli::list_models::list_provider_models;
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use crate::migrations::{
@@ -550,47 +549,6 @@ async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult<i32> {
         );
     }
     Ok(exit_code)
-}
-
-async fn prepare_initial_message(
-    parsed: &mut Args,
-    stdin_content: Option<String>,
-    available_tools: Vec<String>,
-    output: &Output,
-) -> CliResult<InitialMessageResult> {
-    let (file_text, file_images) = if parsed.file_args.is_empty() {
-        (None, None)
-    } else {
-        let processed = process_file_arguments(
-            &parsed.file_args,
-            ProcessFileOptions {
-                auto_resize_images: Some(false),
-            },
-        )
-        .await?;
-        (Some(processed.text), Some(processed.images))
-    };
-    let result = build_initial_message(
-        parsed,
-        InitialMessageInput {
-            file_text,
-            file_images,
-            stdin_content,
-            available_tools,
-            remote_workspace: parsed.remote.is_some(),
-        },
-    )
-    .map_err(|error| {
-        output.write_line_stderr(&format!("Error: {error}"));
-        CliExit::new(1)
-    })?;
-    if let Some(path) = &result.external_stdin_file {
-        output.write_line_stderr(&format!(
-            "Note: only the first and last excerpts of piped stdin were included in the prompt; the complete input is saved at {} for the model to read with tools.",
-            path.display()
-        ));
-    }
-    Ok(result)
 }
 
 /// `toPrintOutputMode(appMode)`。

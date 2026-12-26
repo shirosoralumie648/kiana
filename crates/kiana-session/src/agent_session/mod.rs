@@ -330,11 +330,6 @@ struct MessageReplacement {
     replacement: AgentMessage,
 }
 
-/// 会话核心状态。所有字段都是 `Send + Sync`，因此 [`Agent`] 钩子用 `Weak<Core>` 引用它。
-///
-/// 字段按功能分组（运行状态原子量 / 队列与待写消息 / 取消令牌 / 消息身份与替换 /
-/// 工具表），每组前的注释说明该组的共同约束；单个字段的语义见字段文档。锁的约定：
-/// 所有 `Mutex` 临界区都是短同步段，绝不在 `.await` 期间持有（见文件级文档）。
 /// 一次 run 使用的 Work 作用域快照。
 #[derive(Debug, Clone, Default)]
 struct WorkScopeSnapshot {
@@ -347,15 +342,11 @@ struct WorkScopeSnapshot {
     contracts: HashMap<String, request_compile::Contract>,
 }
 
-/// 可在运行期整体替换的配置快照（外部配置变更后重建）。
+/// 会话核心状态。所有字段都是 `Send + Sync`，因此 [`Agent`] 钩子用 `Weak<Core>` 引用它。
 ///
-/// 不含 effective env、profile 选择与执行策略，这些不随热加载变化。
-struct ConfigSnapshot {
-    fingerprint: String,
-    origins: std::collections::BTreeMap<String, ConfigLayerSource>,
-    diagnostics: Vec<String>,
-}
-
+/// 字段按功能分组（运行状态原子量 / 队列与待写消息 / 取消令牌 / 消息身份与替换 /
+/// 工具表），每组前的注释说明该组的共同约束；单个字段的语义见字段文档。锁的约定：
+/// 所有 `Mutex` 临界区都是短同步段，绝不在 `.await` 期间持有（见文件级文档）。
 pub(crate) struct Core {
     provenance_sink: Mutex<Option<tool_policy::ProvenanceSink>>,
     orchestration: Mutex<
@@ -779,6 +770,7 @@ mod commands;
 mod compaction;
 mod compaction_budget;
 mod config_watch;
+use config_watch::ConfigSnapshot;
 mod core_init;
 mod core_model;
 mod extension_api;

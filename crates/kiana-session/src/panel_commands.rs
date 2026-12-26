@@ -1156,7 +1156,6 @@ pub fn sanitize_status_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::tasks::task_kind_label;
     use super::*;
 
     #[test]
@@ -1176,9 +1175,9 @@ mod tests {
 
     #[test]
     fn task_kind_mapping_matches_panel() {
-        assert_eq!(task_kind_label("bash"), "shell");
-        assert_eq!(task_kind_label("agent"), "agent");
-        assert_eq!(task_kind_label("monitor"), "monitor");
-        assert_eq!(task_kind_label("custom"), "custom");
+        assert_eq!(tasks::task_kind_label("bash"), "shell");
+        assert_eq!(tasks::task_kind_label("agent"), "agent");
+        assert_eq!(tasks::task_kind_label("monitor"), "monitor");
+        assert_eq!(tasks::task_kind_label("custom"), "custom");
     }
 }
