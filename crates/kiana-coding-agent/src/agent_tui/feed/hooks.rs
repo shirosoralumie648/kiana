@@ -20,7 +20,11 @@ impl Feed {
         }
         let event = text(&packet["hookEvent"]).to_string();
         let key = format!("{event}\u{0}{}", notice_key(message));
-        let body = format!("钩子 {event}：{message}");
+        let body = if event == "Skill" {
+            format!("技能：{message}")
+        } else {
+            format!("钩子 {event}：{message}")
+        };
         self.mark_changed();
         self.groups.current = None;
         Some(match self.merge_hook_notice(&key, &body) {
@@ -194,5 +198,23 @@ mod tests {
             .join("\n");
         assert!(screen.contains("本地提示"), "{screen}");
         assert!(screen.contains("钩子 PostToolUse"), "{screen}");
+    }
+
+    #[test]
+    fn skill_notifications_are_labelled_as_skill_messages() {
+        let mut feed = Feed::default();
+        let index = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "Skill",
+            "level": "warning",
+            "message": "技能 fork-bad-effort 的 context: fork 不支持 effort `minimal`"
+        }));
+        assert_eq!(index, Some(0));
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("技能：技能 fork-bad-effort"), "{screen}");
+        assert!(!screen.contains("钩子 Skill"), "{screen}");
     }
 }

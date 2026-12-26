@@ -7,6 +7,7 @@ mod pm;
 mod prompt;
 mod provenance;
 mod read_prompt;
+mod skill_activation;
 
 use super::*;
 use crate::provenance::ToolCapture;
@@ -793,14 +794,7 @@ impl Core {
         request: &PermissionRequest,
     ) -> PermissionDecision {
         // 活动技能的规则在权限引擎内评估，MCP annotations 再应用工具提示。
-        let decision = match lock(&self.skill_tool).as_ref() {
-            Some(tool) => {
-                let now = now_utc();
-                tool.activations().prune_expired(now);
-                evaluate_with_activations(engine, tool.activations(), request, now)
-            }
-            None => engine.evaluate(request),
-        };
+        let decision = self.skill_activation_decision(engine, request);
         let decision = if request.action == kiana_policy::ActionKind::Mcp {
             let annotations = self.tool_annotations(&request.tool_name);
             let explicit_deny = engine.policy().rules.iter().any(|rule| {
@@ -926,6 +920,7 @@ impl Core {
         // 第 11 周后半：先按运行时看到的完整结果采集验收证据并记录 agent 写入，
         // 再做 PostToolUse / 扩展钩子（钩子只影响反馈，不能撤销副作用）。
         self.record_tool_effects(&context, lease).await;
+        self.sync_skill_runtime();
         // PostToolUse / PostToolUseFailure：在扩展 `tool_result` 之前看到执行结果，
         // 其结果只做反馈合并（不能撤销已执行的副作用）。
         let post_hook = self

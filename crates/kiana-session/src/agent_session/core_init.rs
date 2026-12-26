@@ -392,6 +392,7 @@ impl Core {
             &settings_manager,
             &cwd,
             Arc::clone(&hook_audit),
+            &[],
         );
         config_diagnostics.extend(hook_diagnostics);
         let config_snapshot = ConfigSnapshot {
@@ -549,6 +550,7 @@ impl Core {
             skill_comparison: Mutex::new(None),
             skill_tool: Mutex::new(None),
             skill_lookup: Mutex::default(),
+            skill_state: Mutex::default(),
             touched_paths: Mutex::new(HashSet::new()),
             plan_state: Mutex::new(plan_state),
             artifact_store: Mutex::new(None),

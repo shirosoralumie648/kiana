@@ -28,6 +28,7 @@ mod resource_loader_theme;
 mod skill_collision_precedence;
 mod skill_lint;
 mod skill_selection_report;
+mod skill_support;
 mod skills;
 mod skills_extended;
 mod system_prompt;

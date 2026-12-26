@@ -250,6 +250,14 @@ impl Ui {
         previous: Option<PendingKey>,
     ) -> Result<(), String> {
         let is = |s| matches_key(key, s);
+        if self
+            .extension_keys
+            .dispatch(&self.session, key)
+            .await
+            .is_some()
+        {
+            return Ok(());
+        }
         let action = shortcuts::resolve(key);
         if !self.work && action == Some(Chat::Permissions) {
             return self.cycle_permission();

@@ -373,6 +373,7 @@ pub(super) fn build_hook_runner(
     settings_manager: &SettingsManager,
     cwd: &str,
     audit: Arc<SessionHookAudit>,
+    skill_hooks: &[(String, JsonValue)],
 ) -> (Option<Arc<HookRunner>>, Vec<String>) {
     let mut diagnostics = Vec::new();
     let disable_all = effective.value()["disableAllHooks"] == true;
@@ -386,14 +387,18 @@ pub(super) fn build_hook_runner(
 
     let managed_only = effective.policy().allow_managed_hooks_only || disable_all;
     let trusted = settings_manager.is_project_trusted();
+    let approved_hashes: Vec<&str> = effective.value()["hookTrust"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(JsonValue::as_str)
+        .collect();
     let content_trust = HookTrust::new(
         effective.value()["hooksRequireApproval"] == true,
-        effective.value()["hookTrust"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(JsonValue::as_str),
+        approved_hashes.iter().copied(),
     );
+    // 技能附带的 hooks 无论 hooksRequireApproval 如何都逐条要求用户同意。
+    let skill_trust = HookTrust::new(true, approved_hashes.iter().copied());
     let mut registry = HookRegistry::new();
     let mut ordered_layers: Vec<_> = layers.layers().iter().collect();
     ordered_layers.sort_by_key(|layer| layer.source.precedence());
@@ -424,6 +429,18 @@ pub(super) fn build_hook_runner(
                 .into_iter()
                 .map(|diagnostic| diagnostic.message),
         );
+    }
+
+    if !managed_only {
+        for (_skill, hooks) in skill_hooks {
+            let load = skill_trust.load(HookSource::User, hooks);
+            diagnostics.extend(
+                registry
+                    .add_source(HookSource::User, load, true)
+                    .into_iter()
+                    .map(|diagnostic| diagnostic.message),
+            );
+        }
     }
 
     if registry.is_empty() {

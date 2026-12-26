@@ -1042,7 +1042,7 @@ async fn asynchronous_hook_reminders_are_deduplicated_bounded_and_session_local(
             let workspace = tempfile::tempdir().unwrap();
             let cwd = workspace.path().to_str().unwrap();
             let (runner, diagnostics) =
-                build_hook_runner(&layers, &effective, &settings, cwd, audit.clone());
+                build_hook_runner(&layers, &effective, &settings, cwd, audit.clone(), &[]);
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
             let overflow = Arc::new(tokio::sync::Notify::new());
             let overflow_notice = overflow.clone();

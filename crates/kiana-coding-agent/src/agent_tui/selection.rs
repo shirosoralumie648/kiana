@@ -276,17 +276,14 @@ impl Ui {
                     format!("/{typed}")
                 }
                 Picker::Actions => {
-                    let id = &choice.unwrap().id;
-                    if matches!(id.as_str(), "attach" | "rename" | "ultra")
-                        || (id == "quit" && typed != "quit")
-                        || (self.resources.iter().any(|r| r.id == *id)
-                            && !self.query.text.ends_with(' '))
-                    {
-                        self.query = Editor::new(format!("{id} "));
-                        self.selected = 0;
-                        return Ok(());
+                    match action_enter(&self.query.text, &typed, choice, &self.resources) {
+                        ActionEnter::Wait(query) => {
+                            self.query = Editor::new(query);
+                            self.selected = 0;
+                            return Ok(());
+                        }
+                        ActionEnter::Run(command) => command,
                     }
-                    format!("/{id}")
                 }
                 Picker::Skills
                 | Picker::Resources
@@ -314,5 +311,131 @@ impl Ui {
             self.selected = 0;
         }
         Ok(())
+    }
+}
+
+/// 命令菜单按回车时的决定：直接执行，或先把完整 id 填进输入框等用户补参数。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ActionEnter {
+    Run(String),
+    Wait(String),
+}
+
+/// 输入已经是完整 id 且选中项匹配时一次回车直接执行；需要参数的命令仍先补参数。
+pub(super) fn action_enter(
+    query: &str,
+    typed: &str,
+    choice: Option<&Choice>,
+    resources: &[Choice],
+) -> ActionEnter {
+    let Some(choice) = choice else {
+        return ActionEnter::Run(format!("/{typed}"));
+    };
+    let id = &choice.id;
+    if matches!(id.as_str(), "attach" | "rename" | "ultra") || (id == "quit" && typed != "quit") {
+        return ActionEnter::Wait(format!("{id} "));
+    }
+    if !resources.iter().any(|r| r.id == *id) {
+        return ActionEnter::Run(format!("/{id}"));
+    }
+    // 资源/扩展命令：完整输入（带不带前导 `/` 都算）且与选中项一致，或用户
+    // 主动以空格结尾表示要补参数时，按当前行为执行；否则先把 id 填好等参数。
+    let complete = typed == id || typed == choice.label || typed == format!("/{id}");
+    if complete || query.ends_with(' ') {
+        ActionEnter::Run(format!("/{id}"))
+    } else {
+        ActionEnter::Wait(format!("{id} "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resource(id: &str) -> Choice {
+        Choice::new(id, &format!("/{id}"), "")
+    }
+
+    fn action(id: &str) -> Choice {
+        Choice::new(id, &format!("/{id}"), "")
+    }
+
+    #[test]
+    fn complete_resource_command_runs_on_first_enter() {
+        let resources = vec![resource("skill:check"), resource("ext:hello")];
+        assert_eq!(
+            action_enter(
+                "skill:check",
+                "skill:check",
+                Some(&resources[0]),
+                &resources
+            ),
+            ActionEnter::Run("/skill:check".into())
+        );
+        assert_eq!(
+            action_enter(
+                "/skill:check",
+                "/skill:check",
+                Some(&resources[0]),
+                &resources
+            ),
+            ActionEnter::Run("/skill:check".into())
+        );
+        assert_eq!(
+            action_enter("ext:hello", "ext:hello", Some(&resources[1]), &resources),
+            ActionEnter::Run("/ext:hello".into())
+        );
+    }
+
+    #[test]
+    fn partial_resource_command_still_waits_for_arguments() {
+        let resources = vec![resource("skill:check")];
+        assert_eq!(
+            action_enter("skill:ch", "skill:ch", Some(&resources[0]), &resources),
+            ActionEnter::Wait("skill:check ".into())
+        );
+    }
+
+    #[test]
+    fn commands_that_take_arguments_keep_waiting() {
+        for id in ["attach", "rename", "ultra"] {
+            let item = action(id);
+            assert_eq!(
+                action_enter(id, id, Some(&item), &[]),
+                ActionEnter::Wait(format!("{id} "))
+            );
+        }
+        let quit = action("quit");
+        assert_eq!(
+            action_enter("qui", "qui", Some(&quit), &[]),
+            ActionEnter::Wait("quit ".into())
+        );
+        assert_eq!(
+            action_enter("quit", "quit", Some(&quit), &[]),
+            ActionEnter::Run("/quit".into())
+        );
+    }
+
+    #[test]
+    fn builtin_and_argument_commands_run_as_before() {
+        let agents = action("agents");
+        assert_eq!(
+            action_enter("agents", "agents", Some(&agents), &[]),
+            ActionEnter::Run("/agents".into())
+        );
+        let resources = vec![resource("skill:check")];
+        assert_eq!(
+            action_enter(
+                "skill:check 参数",
+                "skill:check 参数",
+                Some(&resources[0]),
+                &resources
+            ),
+            ActionEnter::Run("/skill:check 参数".into())
+        );
+        assert_eq!(
+            action_enter("", "", None, &resources),
+            ActionEnter::Run("/".into())
+        );
     }
 }

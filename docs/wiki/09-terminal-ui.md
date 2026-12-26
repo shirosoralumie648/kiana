@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Agent 会话、Work 个人工作台、共享终端组件和可选外部客户端 |
 | 负责维护者 | `kiana-coding-agent`、`kiana-tui`、`kiana-server`、`kiana-session` |
-| 最后核对 | 2026-12-26，核对合一终端、共享快捷键、原生审批和对话内命令 |
+| 最后核对 | 2026-12-27，核对合一终端、共享快捷键、原生审批、对话内命令、技能执行、一次回车执行和扩展快捷键 |
 | 操作指南 | [Agent 与 Work](user/interactive-mode.md) · [团队交付](user/work-teams.md) |
 
 ## 当前界面拓扑
@@ -41,6 +41,8 @@ kiana --app work / kiana work --classic → 独立会话视图
 
 启动时先用 `get_commands` 获取运行时注册的扩展、模板和技能。内置命令保留自己的名称。命令面板检索和[文件补全](../../crates/kiana-coding-agent/src/agent_tui/paths.rs)只操作本地输入。文件名索引在后台按项目目录建立，遵守忽略规则，略过符号链接。只插入可编辑的路径文本，目录浏览仍可用 `Ctrl+T` 打开。
 
+命令面板里，如果输入的已是完整命令、完整 `/skill:<name>` 或完整扩展命令且不需要参数，按一次 Enter 直接执行；需要参数的命令仍先补参数。`/skills` 面板显示每个技能未生效的 frontmatter 项。技能附带的 hooks 在 `/hooks` 面板按 Enter 同意后才会运行，行内展示脚本内容。
+
 [发送逻辑](../../crates/kiana-coding-agent/src/agent_tui/composer.rs)区分当前任务的补充和下一轮请求。新消息使用 `prompt`，运行中按 `Enter` 时附带 `streamingBehavior=steer`。如果消息抵达时旧任务已经结束，按服务返回的 `started` 开始跟踪新回合。最后一段正文到达后还可能有工具、重试和收尾工作。队列要等回合成功结束、追加请求得到响应、审批卡和交互面板关闭后再发送下一条。
 
 [会话选择](../../crates/kiana-coding-agent/src/agent_tui/sessions.rs)按当前项目列出会话，允许在任务运行时浏览。切换前重新核对本项目的会话编号，等待任务和审批结束。由 RPC 运行时创建、恢复或分支，然后重新读取会话句柄、命令、历史和模型目录。未发送的输入、暂存、图片和暂停的队列按会话编号及工作焦点分别留在内存中。分支从历史提问之前开始，待编辑的原问题不会自动发送，项目文件保持原状。
@@ -52,6 +54,8 @@ kiana --app work / kiana work --classic → 独立会话视图
 [Git 差异面板](../../crates/kiana-coding-agent/src/agent_tui/diff.rs)仅在本地 Agent 可用。用户打开时按当前目录读取已跟踪文件，复用有输出上限、超时和取消能力的 Git 接口。切换范围或关闭面板时取消旧请求。审批对话框优先于面板，面板打开时后续消息留在队列。快照不会写入会话。
 
 [扩展注册](../../crates/kiana-config/src/models/runtime/registration.rs)在启动时合并为一批，本地刷新完成后再绑定临时密钥、读取指定渠道目录。运行时新增或移除单个渠道仍会触发后台刷新。
+
+扩展注册的快捷键在 Agent 和 Work 的输入路径中派发；与内置按键冲突时启动提示列出冲突按键和对应动作，可在当前 Agent 数据目录的 `keybindings.json` 改掉占用的按键后执行 `/reload`。
 
 `/context peek` 查看下一次请求的分段、字节和受保护范围。显式开启 [PM 编辑](user/subagents.md) 后，`/context` 显示最近的变更与请求状态，`/context undo` 在下一次请求恢复原投影。
 

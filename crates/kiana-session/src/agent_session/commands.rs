@@ -38,6 +38,7 @@ impl Core {
                     .as_ref()
                     .is_some_and(|tool| tool.deactivate(name));
                 if deactivated {
+                    self.sync_skill_runtime();
                     return format!("Skill \"{name}\" deactivated.");
                 }
                 return text.to_string();
@@ -100,12 +101,22 @@ impl Core {
         };
         // 用户路径与模型 `skill` 工具共用同一套 activation/参数校验：`allowed-tools` 只在
         // 激活存活期间生效，`arguments` 的必填/未知校验也在这里执行。
-        if definition.is_some() {
+        if let Some(definition) = definition.as_ref() {
+            // `context: fork` 需要起子代理，同步路径原样返回，交给异步入口处理。
+            if definition.metadata.context == kiana_resources::skills::SkillContext::Fork {
+                return text.to_string();
+            }
+            if let Err(error) = self.validate_skill_overrides(definition) {
+                self.emit_skill_failure(&skill.file_path, error.clone());
+                return error;
+            }
+            self.emit_skill_support_notice(definition);
             let tool = self.ensure_skill_tool();
             if let Err(error) = tool.activate_user(&skill.name, &args) {
                 self.emit_skill_expansion_error(&skill.file_path, error);
                 return text.to_string();
             }
+            self.sync_skill_runtime();
         }
         let skill_block = format!(
             "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
@@ -119,7 +130,7 @@ impl Core {
     }
 
     /// `_extensionRunner.emitError({ extensionPath, event: "skill_expansion", error })`。
-    fn emit_skill_expansion_error(&self, extension_path: &str, error: String) {
+    pub(super) fn emit_skill_expansion_error(&self, extension_path: &str, error: String) {
         if let Some(runner) = self.runner() {
             runner.emit_error(ExtensionError {
                 extension_path: extension_path.to_string(),
@@ -285,7 +296,7 @@ impl Core {
         else {
             return Ok(QueuedInputDisposition::Handled);
         };
-        let mut expanded = self.expand_skill_command(&text);
+        let mut expanded = self.expand_skill_command_async(&text).await;
         expanded = kiana_resources::prompts::expand_prompt_template(
             &expanded,
             &self.prompt_templates_snapshot(),

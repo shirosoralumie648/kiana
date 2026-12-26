@@ -113,6 +113,8 @@ echo "exit=$?"
 
 `hooksRequireApproval: true` 为受信来源的普通 hook 启用逐条内容审批，默认值为 `false`。未批准的 hook 标记为 `pendingApproval`，会话跳过该 hook 后继续。管理员 hook 免内容审批。批准记录写到 User 层 settings 顶层的 `hookTrust`，其值为小写十六进制 SHA-256 哈希数组。v2 哈希覆盖事件、matcher、处理器类型、`if`、命令、URL 或 prompt，以及超时、失败策略、HTTP 请求头和环境变量白名单等执行选项。修改这些配置或沿用 v1 批准记录时需要重新批准。 [配置分层](../../../crates/kiana-config/src/settings/layers.rs) · [信任哈希](../../../crates/kiana-policy/src/hooks/trust.rs)
 
+技能 frontmatter 里的 `hooks` 无论 `hooksRequireApproval` 是否开启都需要逐条审批。技能激活期间，这些 hooks 会出现在 `/hooks` 面板，行首标 `技能 <name>`，并显示脚本内容和 `pendingApproval`；在面板按 Enter 同意后哈希写入 User 层 `hookTrust`，之后该技能执行期间运行。未同意时不运行；技能停用、TTL 到期或会话结束后不再运行。`context: fork` 的技能不运行附带 hooks，并在执行前提示。
+
 ### 顶层结构
 
 ```json
@@ -381,7 +383,7 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析。语
 
 ### 在当前终端里看什么
 
-在 Agent 输入 `/hooks` 查看每个钩子的配置来源、处理器类型、命令摘要、启用状态，以及最近一次运行的结果和耗时（未运行过显示“尚未运行”）。策略允许时，可在面板中切换用户和项目钩子的总开关。
+在 Agent 输入 `/hooks` 查看每个钩子的配置来源、处理器类型、命令摘要、启用状态，以及最近一次运行的结果和耗时（未运行过显示“尚未运行”）。策略允许时，可在面板中切换用户和项目钩子的总开关。待批准的钩子（含技能附带的 hooks）会显示脚本内容和 `pendingApproval`，按 Enter 同意当前选中的钩子。
 
 钩子运行期间底部状态栏会显示“正在等钩子 …”，结束后恢复。脚本缺失、退出码非 0 非 2、超时或启动失败时，警告直接出现在对话流里（重复失败合并计数）；`-p` 模式写到 stderr，`stream-json` 输出里也有 `hook_notification` 事件。
 

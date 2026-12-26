@@ -347,22 +347,35 @@ impl AgentSession {
     /// 等价于用户 `/skill:<name>`：校验 `user-invocable` 并登记激活，`allowed-tools`
     /// 立即生效。没有加载技能或名字未知时返回可操作错误。
     pub fn activate_skill(&self, name: &str) -> Result<(), String> {
+        let definition = self.core.skill_definition(name);
+        if let Some(definition) = definition.as_ref() {
+            self.core.validate_skill_overrides(definition)?;
+        }
         let guard = lock(&self.core.skill_tool);
         let Some(tool) = guard.as_ref() else {
             return Err("no skills are loaded for this session".to_string());
         };
         tool.activate_user(name, "")
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        drop(guard);
+        self.core.sync_skill_runtime();
+        if let Some(definition) = definition.as_ref() {
+            self.core.emit_skill_support_notice(definition);
+        }
+        Ok(())
     }
 
     /// 撤销一个技能的激活（`allowed-tools` 立即失效，同一请求重新回到 `Ask`）。
     ///
     /// 返回是否找到并撤销。用户入口是 `/skill:deactivate <name>`；宿主也可以直接调用。
     pub fn deactivate_skill(&self, name: &str) -> bool {
-        lock(&self.core.skill_tool)
+        let deactivated = lock(&self.core.skill_tool)
             .as_ref()
-            .is_some_and(|tool| tool.deactivate(name))
+            .is_some_and(|tool| tool.deactivate(name));
+        if deactivated {
+            self.core.sync_skill_runtime();
+        }
+        deactivated
     }
 
     /// 设置技能激活 TTL（`None` 表示直到显式撤销/会话结束）。

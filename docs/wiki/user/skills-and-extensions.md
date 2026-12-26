@@ -31,7 +31,7 @@
 
 ### 会话内管理
 
-输入 `/skills` 看到技能来源、启用状态、路径和加载诊断。用关键词筛选，↑↓ 选择，Enter 将可用技能放进命令框。补充要求后再按 Enter 发送。Ctrl+O 在本机打开技能目录，远程终端可直接查看路径。
+输入 `/skills` 看到技能来源、启用状态、路径、加载诊断和未生效的 frontmatter 项（行尾显示“未生效 N 项”，详情列出每项原因）。用关键词筛选，↑↓ 选择。从列表选中技能会先把 `skill:<name> ` 放进命令框，补充要求后再按 Enter 发送；直接输入完整的 `/skill:<name>` 或完整扩展命令且不需要参数时，按一次 Enter 直接执行。需要参数的命令（如 `/agent`、`/rename`）仍先补参数。Ctrl+O 在本机打开技能目录，远程终端可直接查看路径。
 
 Ctrl+T 切换当前技能。Kiana 在原作用域保存筛选规则，只刷新技能和命令索引。会话中的 MCP 连接保持原状。临时注入的技能只能查看，项目技能受项目信任限制。
 
@@ -111,15 +111,15 @@ allowed-tools: Read Grep Bash(git diff)
 | `disable-model-invocation` | bool | 为 `true` 时模型不能通过 `skill` 工具加载；用户 `/skill:` 仍可调用 |
 | `user-invocable` | bool | 默认 `true`；为 `false` 时 `/skill:` 调用被拒绝 |
 | `arguments` | 数组/映射 | 声明命名参数；`/skill:` 参数会按声明校验 |
-| `argument-hint` | string | 斜杠命令补全/帮助里的参数提示 |
+| `argument-hint` | string | 当前不会显示在命令列表或补全里；执行 `/skill:` 和 `/skills` 面板会提示该项未生效 |
 | `paths` | string/string[] | glob 条件可见性：本会话触达过匹配路径后，技能才进入模型索引 |
 | `version` | string | 可选；技能版本，用于会话中途文件变化提醒；缺省时按“未写版本”处理 |
 | `requires` | object | 可选；声明需要的 MCP 服务、命令行工具和 Kiana 工具；缺项会在索引标出且模型不能选择 |
-| `model` / `effort` | string | 已解析并写入激活台账，但**当前不会**切换模型或 thinking 级别（当前实现/限制） |
-| `context` / `agent` | `inline`/`fork` + string | 已解析；`fork` 子代理执行**尚未实现**（当前实现/限制） |
-| `hooks` | object | 已解析；技能激活期间的 hooks **尚未安装**（当前实现/限制） |
+| `model` / `effort` | string | 激活期间生效：`model` 切换当前会话模型，`effort` 切换思考强度（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。inline 技能在撤销、TTL 到期或会话结束时恢复原值；`context: fork` 交给子代理。找不到模型、未知 effort 会报错并列出可用值 |
+| `context` / `agent` | `inline`/`fork` + string | `context: fork` 交给子代理单独执行，主对话只收到结果；`agent` 指定助手，缺省用 `general-purpose`；找不到助手会报错并列出可用名。inline 写 `agent` 会提示不会生效 |
+| `hooks` | object | 技能激活期间安装；第一次运行前需在 `/hooks` 面板看到脚本内容并按 Enter 同意（写入 `hookTrust`），未同意不运行；停用、TTL 到期或会话结束后不再运行；`context: fork` 不运行技能 hooks |
 | `report-basis` | object | 声明报表金额的统计口径；激活期间对匹配工具结果做可选离线复验，见下 |
-| 其它字段 | 任意 | 原样保留，不报错 |
+| 其它字段 | 任意 | 原样保留，不报错；执行 `/skill:` 和 `/skills` 面板会提示未知字段不会生效 |
 
 表中 `user-invocable`、`arguments`、`argument-hint` 和 `enableSkillCommands` 描述 Kiana 命令解析器的行为。交互会话从当前运行时的命令目录读取候选项，执行结果以运行时校验为准。
 
@@ -170,6 +170,13 @@ report-basis:
 - `enableSkillCommands`（默认 `true`）：控制 `/skill:` 是否出现在斜杠命令列表与自动补全里。会话对用户手输 `/skill:<name>` 的展开不依赖该开关（当前实现）。
 
 `allowed-tools` 的授权只存在于内存激活台账，不会写入 settings，也不能覆盖 deny、只读模式或灾难性命令检查。
+
+### 单独执行、模型与强度、附带 hooks
+
+- `context: fork`：技能不注入主对话，而是交给助手在单独的子代理里执行，主对话只收到子代理的最终结果。助手由 `agent` 指定，缺省用 `general-purpose`；找不到助手、模型或 `context: fork` 不支持的 `effort`（`off`、`minimal`）时，主对话收到明确失败文本并留下技能警告。进度沿用现有工具/子代理进度显示，不单独新造界面。
+- `model` / `effort`：inline 技能激活后立即生效（当前会话模型和思考强度），撤销、TTL 到期、会话结束时恢复原值，恢复也会在出错或取消路径执行；fork 技能把 `model` / `effort` 交给子代理，主会话模型不变。模型名按 id、`provider/id` 或显示名匹配；找不到模型会报错并列出可用模型，不会静默回退。
+- `hooks`：技能激活期间安装到 hooks 列表，只在技能执行期间有效。第一次使用前必须在 `/hooks` 面板（行首标 `技能 <name>`）看到脚本内容和 `pendingApproval`，按 Enter 同意后才写入 `hookTrust` 并运行；未同意不会运行。技能停用、TTL 到期或会话结束后 hooks 随之移除。`context: fork` 不运行技能附带的 hooks，并在执行前提示。
+- 不支持的写法不会静默忽略：执行 `/skill:<name>` 前会提示一次（对话流警告），`/skills` 面板逐行标明未生效项，`kiana skill lint` 以“未支持写法”报告；未知 frontmatter 字段仍不报错，但会提示会被忽略。`argument-hint` 目前不会显示在命令列表或补全里。
 
 ### 版本与依赖
 
@@ -478,14 +485,15 @@ kiana install ./local/path
 
 ### Skills
 
-- `context: fork`、技能激活 `hooks`、`model` / `effort` 覆盖当前只解析、不生效（当前实现/限制）；不要依赖这些字段改变运行行为。
+- `context: fork` 的进度沿用现有工具/子代理显示；`context: fork` 不运行技能 `hooks`，`effort: off` / `minimal` 不被 fork 助手支持，会在执行前报错。inline 的 `model` / `effort` 只在激活期间生效，停用、TTL 到期或会话结束恢复。
+- 技能 `hooks` 必须逐条在 `/hooks` 面板同意后才会运行；未同意或技能停用后都不执行。
 - `allowed-tools` 只产生 Allow 规则，且只在激活存活期间有效；`Deny`、只读模式和灾难性命令检查始终优先。
 - `allowed-tools` 只按工具名授权，不表达“某技能的数据可以交给哪个接收方”；跨技能交接的数据来源边界见[安全与协议边界](../07-safety-and-protocol.md#跨技能交接与数据来源边界)。
 - 激活是内存状态，不会持久化；会话结束、显式停用或 TTL 到期后重新回到正常权限判断。
 - 同名技能冲突只保留先加载者；资源加载器的逐文件诊断当前没有专门的 TUI 面板，排查时请直接检查文件与 frontmatter。
 - `requires` 只做静态检查：MCP 服务从当前会话可见的 `mcp__<server>__*` 工具推断，命令从 `PATH` 检查，工具从当前可见工具名检查；不会为满足依赖而自动安装或连接任何东西。
 - 会话中途的技能变更提醒只针对版本或正文；改描述、权限等其它 frontmatter 不会触发提醒。提醒不会热替换当前会话已加载的正文，需 `/reload` 或新会话。
-- `kiana skill lint` 只做静态文件检查，不执行技能、不验证链接目标内容；默认阈值是正文 8000 字符、重复素材 32 KiB。
+- `kiana skill lint` 只做静态文件检查，不执行技能、不验证链接目标内容；会以“未支持写法”报告当前不会生效的 frontmatter 项（例如找不到的模型/助手、未知 `effort`、`context: fork` 搭配 hooks 等），未知字段不报错；默认阈值是正文 8000 字符、重复素材 32 KiB。
 - `--no-skills` 不影响显式 `--skill`；如果技能“消失”，先确认它是否只存在于被关闭的自动发现目录或 settings 数组里。
 
 ### Prompt 模板

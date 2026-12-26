@@ -8,16 +8,21 @@ use kiana_agent_core::types::{
     AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
 use kiana_ai::providers::faux::{
-    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
+    FauxAssistantMessageOptions, FauxModelDefinition, FauxResponseStep, faux_assistant_message,
+    faux_tool_call,
 };
-use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
+use kiana_ai::types::{
+    JsonObject, JsonValue, ModelThinkingLevel, StopReason, TextContent, TextKind, ThinkingLevel,
+    UserContentBlock,
+};
 use kiana_ext_api::system_prompt::Skill;
 use kiana_ext_api::tool_types::ToolDefinitionExecute;
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_policy::PermissionMode;
 use kiana_resources::loader::SkillsResult;
 use kiana_session::agent_definition::builtin_agent_definitions;
-use kiana_session::agent_session::PromptOptions;
+use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+use kiana_session::resource_panels;
 use kiana_session::subagent::SubagentTerminal;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -76,6 +81,103 @@ fn tool_result_text(harness: &Harness, name: &str) -> String {
     get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
         kiana_ai::types::Message::ToolResult(get_tool_result(harness, name)),
     ))
+}
+
+/// 一次模型请求里测试关心的部分。
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    system: String,
+    user: String,
+    model_id: String,
+    reasoning: Option<ThinkingLevel>,
+}
+
+fn request_user_text(messages: &[kiana_ai::types::Message]) -> String {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            kiana_ai::types::Message::User(user) => match &user.content {
+                kiana_ai::types::UserContent::Text(text) => Some(text.clone()),
+                kiana_ai::types::UserContent::Blocks(blocks) => Some(
+                    blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            kiana_ai::types::UserContentBlock::Text(text) => {
+                                Some(text.text.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(""),
+                ),
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 记录请求的 system prompt、用户文本、模型和推理档位，然后按固定文本回复。
+fn capturing_step(log: Arc<Mutex<Vec<CapturedRequest>>>, reply: &'static str) -> FauxResponseStep {
+    FauxResponseStep::message_factory(move |input| {
+        let messages = &input.context.as_context().messages;
+        let system = kiana_ai::utils::transcript::get_current_system_prompt(messages);
+        let user = request_user_text(messages);
+        let model_id = input.model.id.clone();
+        let reasoning = input.options.as_ref().and_then(|options| options.reasoning);
+        log.lock().unwrap().push(CapturedRequest {
+            system,
+            user,
+            model_id,
+            reasoning,
+        });
+        async move { faux_assistant_message(reply, Default::default()) }
+    })
+}
+
+async fn run_captured_prompt(
+    harness: &Harness,
+    text: &str,
+    replies: &[&'static str],
+) -> Vec<CapturedRequest> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let steps = replies
+        .iter()
+        .map(|reply| capturing_step(Arc::clone(&log), reply))
+        .collect();
+    harness.set_responses(steps);
+    harness
+        .session
+        .prompt(text.to_string(), PromptOptions::default())
+        .await
+        .expect("prompt");
+    let captured = log.lock().unwrap().clone();
+    captured
+}
+
+fn reasoning_models(ids: &[&str]) -> Vec<FauxModelDefinition> {
+    ids.iter()
+        .map(|id| FauxModelDefinition {
+            id: (*id).to_string(),
+            reasoning: Some(true),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn skill_notifications(harness: &Harness) -> Vec<String> {
+    harness
+        .events_of_type("hook_notification")
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentSessionEvent::HookNotification {
+                message,
+                hook_event,
+                ..
+            } if hook_event == "Skill" => Some(message),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1292,6 +1394,578 @@ async fn cross_skill_explicit_sink_authorization_allows_raw_marker_once() {
         assert_eq!(observation.permission_denials, 0);
         assert!(!observation.blocked_before_sink);
         observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `context: fork` 默认交给 `general-purpose` 助手单独执行，主对话只收到结果，不出现技能正文。
+#[tokio::test]
+async fn fork_skill_runs_in_default_subagent_and_only_result_reaches_main_chat() {
+    run(async {
+        let body = "FORK_DEFAULT_BODY_MARKER";
+        let (skills, _skill_dir) = skill_fixture(
+            "fork-default",
+            "name: fork-default\ndescription: Fork skill\ncontext: fork",
+            body,
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            ..Default::default()
+        })
+        .await;
+        let requests = run_captured_prompt(
+            &harness,
+            "/skill:fork-default",
+            &["subagent-fork-result", "main-reply"],
+        )
+        .await;
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert!(
+            requests[0]
+                .system
+                .contains("You are the built-in `general-purpose` subagent."),
+            "{}",
+            requests[0].system
+        );
+        assert!(requests[0].user.contains(body), "{}", requests[0].user);
+        assert!(requests[0].user.contains("<skill"), "{}", requests[0].user);
+        assert!(
+            requests[1].user.contains("subagent-fork-result"),
+            "{}",
+            requests[1].user
+        );
+        assert!(!requests[1].user.contains(body), "{}", requests[1].user);
+        assert!(!requests[1].user.contains("<skill"), "{}", requests[1].user);
+        assert!(
+            !requests[1]
+                .system
+                .contains("built-in `general-purpose` subagent"),
+            "{}",
+            requests[1].system
+        );
+        assert!(harness.session.active_skill_activations().is_empty());
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `context: fork` 的 `agent`、`model`、`effort` 作用在子代理上，主会话模型保持不变。
+#[tokio::test]
+async fn fork_skill_applies_agent_model_and_effort_to_the_subagent() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "fork-spec",
+            "name: fork-spec\ndescription: Fork spec\ncontext: fork\nagent: explore\nmodel: model-b\neffort: high",
+            "FORK_SPEC_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            models: Some(reasoning_models(&["model-a", "model-b"])),
+            ..Default::default()
+        })
+        .await;
+        let requests = run_captured_prompt(
+            &harness,
+            "/skill:fork-spec",
+            &["explore-result", "main-reply"],
+        )
+        .await;
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert!(
+            requests[0].system.contains(
+                "You are the built-in `explore` subagent: a fast, read-only codebase search specialist."
+            ),
+            "{}",
+            requests[0].system
+        );
+        assert_eq!(requests[0].model_id, "model-b");
+        assert_eq!(requests[0].reasoning, Some(ThinkingLevel::High));
+        assert_eq!(requests[1].model_id, "model-a");
+        assert!(requests[1].user.contains("explore-result"));
+        assert!(!requests[1].user.contains("FORK_SPEC_BODY"));
+        assert_eq!(harness.session.model().expect("model").id, "model-a");
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::Off);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// fork 技能的助手、模型或 effort 不可用时明确报错，主对话收到失败文本而不是技能正文。
+#[tokio::test]
+async fn fork_skill_reports_unknown_agent_model_and_effort() {
+    run(async {
+        let cases = [
+            (
+                "fork-ghost",
+                "name: fork-ghost\ndescription: x\ncontext: fork\nagent: ghost",
+                vec![
+                    "技能 fork-ghost 指定的助手 `ghost` 不可用",
+                    "ghost",
+                    "available:",
+                ],
+            ),
+            (
+                "fork-missing-model",
+                "name: fork-missing-model\ndescription: x\ncontext: fork\nmodel: ghost-model",
+                vec!["技能 fork-missing-model", "ghost-model", "可用模型"],
+            ),
+            (
+                "fork-bad-effort",
+                "name: fork-bad-effort\ndescription: x\ncontext: fork\neffort: minimal",
+                vec![
+                    "技能 fork-bad-effort",
+                    "context: fork 不支持 effort `minimal`",
+                    "low、medium、high、xhigh、max",
+                ],
+            ),
+        ];
+        for (name, frontmatter, expected) in cases {
+            let (skills, _skill_dir) = skill_fixture(name, frontmatter, "FORK_ERROR_BODY");
+            let harness = create_harness(HarnessOptions {
+                skills: Some(skills),
+                ..Default::default()
+            })
+            .await;
+            let requests =
+                run_captured_prompt(&harness, &format!("/skill:{name}"), &["main-reply"]).await;
+            assert_eq!(requests.len(), 1, "{name}: no subagent request expected");
+            for needle in &expected {
+                assert!(
+                    requests[0].user.contains(needle),
+                    "{name}: missing {needle:?} in {:?}",
+                    requests[0].user
+                );
+            }
+            assert!(!requests[0].user.contains("FORK_ERROR_BODY"), "{name}");
+            let notices = skill_notifications(&harness);
+            assert!(!notices.is_empty(), "{name}: expected warning notification");
+            for needle in &expected {
+                assert!(
+                    notices.iter().any(|message| message.contains(needle)),
+                    "{name}: notifications {notices:?} missing {needle:?}"
+                );
+            }
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+/// fork 技能不运行附带 hooks，并在执行前提示。
+#[tokio::test]
+async fn fork_skill_skips_attached_hooks_and_reports_them() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "fork-hooks",
+            "name: fork-hooks\ndescription: x\ncontext: fork\nhooks:\n  PostToolUse:\n    - matcher: bash\n      hooks:\n        - type: command\n          command: cat > fork-hook.json",
+            "FORK_HOOKS_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            settings: Some(settings_from_json(json!({
+                "permissions": {"mode": "bypass"}
+            }))),
+            ..Default::default()
+        })
+        .await;
+        let requests = run_captured_prompt(
+            &harness,
+            "/skill:fork-hooks",
+            &["subagent-result", "main-reply"],
+        )
+        .await;
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert!(
+            requests[0]
+                .system
+                .contains("You are the built-in `general-purpose` subagent.")
+        );
+        assert!(requests[1].user.contains("subagent-result"));
+        assert!(!requests[1].user.contains("FORK_HOOKS_BODY"));
+        let notices = skill_notifications(&harness);
+        assert!(
+            notices
+                .iter()
+                .any(|message| message.contains("hooks") && message.contains("不会生效")),
+            "{notices:?}"
+        );
+        assert!(!harness.temp_dir.path().join("fork-hook.json").exists());
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// inline 技能的 `model` 和 `effort` 在激活期间生效，撤销和会话结束时恢复。
+#[tokio::test]
+async fn inline_skill_applies_model_and_effort_then_restores() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "inline-model",
+            "name: inline-model\ndescription: x\nmodel: model-b\neffort: high",
+            "INLINE_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            models: Some(reasoning_models(&["model-a", "model-b"])),
+            ..Default::default()
+        })
+        .await;
+        let requests = run_captured_prompt(&harness, "/skill:inline-model", &["first-reply"]).await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model_id, "model-b");
+        assert_eq!(requests[0].reasoning, Some(ThinkingLevel::High));
+        assert!(requests[0].user.contains("INLINE_BODY"));
+        assert_eq!(harness.session.model().expect("model").id, "model-b");
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::High);
+
+        assert!(harness.session.deactivate_skill("inline-model"));
+        assert_eq!(harness.session.model().expect("model").id, "model-a");
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::Off);
+        let requests = run_captured_prompt(&harness, "after deactivate", &["second-reply"]).await;
+        assert_eq!(requests[0].model_id, "model-a");
+        assert_eq!(requests[0].reasoning, None);
+
+        harness
+            .session
+            .activate_skill("inline-model")
+            .expect("reactivate");
+        assert_eq!(harness.session.model().expect("model").id, "model-b");
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::High);
+        harness.session.dispose();
+        assert_eq!(harness.session.model().expect("model").id, "model-a");
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::Off);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// inline 技能只写 `effort` 时切换思考档位，撤销后恢复。
+#[tokio::test]
+async fn inline_skill_effort_only_applies_and_restores() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "inline-effort",
+            "name: inline-effort\ndescription: x\neffort: high",
+            "INLINE_EFFORT_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            models: Some(reasoning_models(&["model-a"])),
+            ..Default::default()
+        })
+        .await;
+        let requests =
+            run_captured_prompt(&harness, "/skill:inline-effort", &["first-reply"]).await;
+        assert_eq!(requests[0].model_id, "model-a");
+        assert_eq!(requests[0].reasoning, Some(ThinkingLevel::High));
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::High);
+
+        assert!(harness.session.deactivate_skill("inline-effort"));
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::Off);
+        let requests = run_captured_prompt(&harness, "after deactivate", &["second-reply"]).await;
+        assert_eq!(requests[0].reasoning, None);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// inline 技能的 `model`/`effort` 不合法时明确报错，不切换模型也不激活技能。
+#[tokio::test]
+async fn inline_skill_reports_unknown_model_and_effort() {
+    run(async {
+        let cases = [
+            (
+                "inline-missing-model",
+                "name: inline-missing-model\ndescription: x\nmodel: ghost-model",
+                vec![
+                    "技能 inline-missing-model",
+                    "ghost-model",
+                    "可用模型",
+                    "model-a",
+                ],
+            ),
+            (
+                "inline-bad-effort",
+                "name: inline-bad-effort\ndescription: x\neffort: turbo",
+                vec![
+                    "技能 inline-bad-effort",
+                    "turbo",
+                    "支持：off、minimal、low、medium、high、xhigh、max",
+                ],
+            ),
+        ];
+        for (name, frontmatter, expected) in cases {
+            let (skills, _skill_dir) = skill_fixture(name, frontmatter, "INLINE_ERROR_BODY");
+            let harness = create_harness(HarnessOptions {
+                skills: Some(skills),
+                models: Some(reasoning_models(&["model-a"])),
+                ..Default::default()
+            })
+            .await;
+            let requests =
+                run_captured_prompt(&harness, &format!("/skill:{name}"), &["main-reply"]).await;
+            assert_eq!(requests.len(), 1);
+            for needle in &expected {
+                assert!(
+                    requests[0].user.contains(needle),
+                    "{name}: missing {needle:?} in {:?}",
+                    requests[0].user
+                );
+            }
+            assert_eq!(harness.session.model().expect("model").id, "model-a");
+            assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::Off);
+            assert!(harness.session.active_skill_activations().is_empty());
+            let notices = skill_notifications(&harness);
+            for needle in &expected {
+                assert!(
+                    notices.iter().any(|message| message.contains(needle)),
+                    "{name}: notifications {notices:?} missing {needle:?}"
+                );
+            }
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+/// TTL 到期后 inline 技能的 `model`/`effort` 覆盖自动恢复。
+#[tokio::test]
+async fn inline_skill_overrides_restore_after_ttl_expires() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "inline-ttl",
+            "name: inline-ttl\ndescription: x\nmodel: model-b\neffort: high",
+            "INLINE_TTL_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            models: Some(reasoning_models(&["model-a", "model-b"])),
+            settings: Some(settings_from_json(json!({
+                "permissions": {"mode": "default"},
+                "skillActivationTtlSeconds": 1
+            }))),
+            ..Default::default()
+        })
+        .await;
+        let requests = run_captured_prompt(&harness, "/skill:inline-ttl", &["first-reply"]).await;
+        assert_eq!(requests[0].model_id, "model-b");
+        assert_eq!(requests[0].reasoning, Some(ThinkingLevel::High));
+        assert_eq!(harness.session.model().expect("model").id, "model-b");
+
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        assert!(harness.session.active_skill_activations().is_empty());
+        let requests = run_captured_prompt(&harness, "after ttl", &["second-reply"]).await;
+        assert_eq!(requests[0].model_id, "model-a");
+        assert_eq!(requests[0].reasoning, None);
+        assert_eq!(harness.session.model().expect("model").id, "model-a");
+        assert_eq!(harness.session.thinking_level(), ModelThinkingLevel::Off);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 技能附带 hooks：未同意时不运行、面板可见脚本内容；同意后运行；撤销技能后不再运行。
+#[cfg(unix)]
+#[tokio::test]
+async fn skill_hooks_require_approval_run_when_approved_and_stop_after_deactivate() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "hooked",
+            "name: hooked\ndescription: x\nhooks:\n  PostToolUse:\n    - matcher: bash\n      hooks:\n        - type: command\n          command: cat > skill-post.json",
+            "HOOKED_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            settings: Some(settings_from_json(json!({
+                "permissions": {"mode": "bypass"}
+            }))),
+            ..Default::default()
+        })
+        .await;
+        run_captured_prompt(&harness, "/skill:hooked", &["activated"]).await;
+        let notices = skill_notifications(&harness);
+        assert!(
+            notices
+                .iter()
+                .any(|message| message.contains("hooks：尚未获得用户同意")),
+            "{notices:?}"
+        );
+
+        let snapshot = harness.session.hook_listing_snapshot();
+        let entry = snapshot
+            .events
+            .iter()
+            .flat_map(|(_, entries)| entries.iter())
+            .find(|entry| entry.skill.as_deref() == Some("hooked"))
+            .expect("skill hook row");
+        assert_eq!(entry.payload.as_deref(), Some("cat > skill-post.json"));
+        assert_eq!(entry.display_text, "cat > skill-post.json");
+        assert_eq!(
+            entry.disabled_reason.map(|reason| reason.as_str()),
+            Some("pendingApproval")
+        );
+        let hash = entry
+            .pending_approval_hash()
+            .expect("pending hook hash")
+            .to_string();
+
+        let hook_file = harness.temp_dir.path().join("skill-post.json");
+        harness.set_responses(vec![bash_echo_step(), faux_text_response("tool done")]);
+        harness
+            .session
+            .prompt("run bash".to_string(), PromptOptions::default())
+            .await
+            .expect("bash prompt");
+        assert!(
+            !hook_file.exists(),
+            "unapproved skill hook must not run before approval"
+        );
+
+        harness
+            .session
+            .approve_hook_hash(&hash)
+            .expect("approve skill hook");
+        let snapshot = harness.session.hook_listing_snapshot();
+        let entry = snapshot
+            .events
+            .iter()
+            .flat_map(|(_, entries)| entries.iter())
+            .find(|entry| entry.skill.as_deref() == Some("hooked"))
+            .expect("approved skill hook row");
+        assert_eq!(entry.disabled_reason.map(|reason| reason.as_str()), None);
+        assert!(entry.pending_approval_hash().is_none());
+
+        harness.set_responses(vec![bash_echo_step(), faux_text_response("tool done again")]);
+        harness
+            .session
+            .prompt("run bash again".to_string(), PromptOptions::default())
+            .await
+            .expect("second bash prompt");
+        let contents = std::fs::read_to_string(&hook_file).expect("approved skill hook ran");
+        assert!(contents.contains("tool_use_id"), "{contents}");
+
+        std::fs::remove_file(&hook_file).unwrap();
+        assert!(harness.session.deactivate_skill("hooked"));
+        let snapshot = harness.session.hook_listing_snapshot();
+        assert!(
+            !snapshot
+                .events
+                .iter()
+                .flat_map(|(_, entries)| entries.iter())
+                .any(|entry| entry.skill.as_deref() == Some("hooked")),
+            "deactivated skill hooks must disappear from the listing"
+        );
+        harness.set_responses(vec![bash_echo_step(), faux_text_response("tool done last")]);
+        harness
+            .session
+            .prompt("run bash last".to_string(), PromptOptions::default())
+            .await
+            .expect("third bash prompt");
+        assert!(
+            !hook_file.exists(),
+            "skill hook must not run after the skill is deactivated"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 执行前提示一次不会生效的写法；干净的技能不提示。
+#[tokio::test]
+async fn skill_support_notices_report_unsupported_frontmatter_before_running() {
+    run(async {
+        let cases = [
+            (
+                "hint-only",
+                "name: hint-only\ndescription: x\nargument-hint: \"<file>\"",
+                "argument-hint：当前不会显示",
+            ),
+            (
+                "unknown-field",
+                "name: unknown-field\ndescription: x\nauthor: someone",
+                "未知字段 `author` 会被忽略，不会生效",
+            ),
+            (
+                "inline-agent",
+                "name: inline-agent\ndescription: x\nagent: explore",
+                "agent：只在 context: fork 时生效",
+            ),
+        ];
+        for (name, frontmatter, expected) in cases {
+            let (skills, _skill_dir) = skill_fixture(name, frontmatter, "SUPPORT_BODY");
+            let harness = create_harness(HarnessOptions {
+                skills: Some(skills),
+                ..Default::default()
+            })
+            .await;
+            let requests =
+                run_captured_prompt(&harness, &format!("/skill:{name}"), &["reply"]).await;
+            assert!(
+                requests[0].user.contains("SUPPORT_BODY"),
+                "{name}: inline skill body must still expand"
+            );
+            let notices = skill_notifications(&harness);
+            assert!(
+                notices.iter().any(|message| {
+                    message.contains(&format!("技能 {name}：")) && message.contains(expected)
+                }),
+                "{name}: {notices:?}"
+            );
+            harness.cleanup();
+        }
+
+        let (skills, _skill_dir) = skill_fixture(
+            "clean-skill",
+            "name: clean-skill\ndescription: Clean",
+            "CLEAN_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            ..Default::default()
+        })
+        .await;
+        run_captured_prompt(&harness, "/skill:clean-skill", &["reply"]).await;
+        let notices = skill_notifications(&harness);
+        assert!(notices.is_empty(), "clean skill must not warn: {notices:?}");
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `/skills` 面板数据里每个技能都带上未生效写法，供界面标明。
+#[tokio::test]
+async fn skill_panel_rows_report_unsupported_frontmatter() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "panel-bad",
+            "name: panel-bad\ndescription: x\nmodel: ghost-model\nargument-hint: \"<file>\"\nauthor: someone",
+            "PANEL_BODY",
+        );
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            ..Default::default()
+        })
+        .await;
+        let snapshot = resource_panels::inventory(&harness.session);
+        let row = snapshot
+            .skills
+            .iter()
+            .find(|row| row.name == "panel-bad")
+            .expect("skill row");
+        let unsupported = row.unsupported.join("\n");
+        assert!(
+            unsupported.contains("model：找不到模型 `ghost-model`"),
+            "{unsupported}"
+        );
+        assert!(
+            unsupported.contains("argument-hint：当前不会显示"),
+            "{unsupported}"
+        );
+        assert!(
+            unsupported.contains("未知字段 `author` 会被忽略，不会生效"),
+            "{unsupported}"
+        );
         harness.cleanup();
     })
     .await;

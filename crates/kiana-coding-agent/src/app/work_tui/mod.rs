@@ -12,6 +12,7 @@ mod unlocks;
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 mod forms;
 mod keys;
+mod nav;
 mod pages;
 mod palette;
 mod pointer;
@@ -140,6 +141,7 @@ struct Ui {
     ultra: crate::terminal_ui::ultra::Panel,
     hits: Hits<Target>,
     session: AgentSession,
+    extension_keys: crate::agent_tui::ExtensionKeys,
     office: Office,
     client: kiana_server::daemon::DeskClient,
     chat_revision: u64,
@@ -197,6 +199,8 @@ impl Ui {
             .unwrap_or_default();
         let portfolio = session.desk_overview()?;
         let (history, _) = client.snapshot();
+        let extension_keys = crate::agent_tui::ExtensionKeys::load(&session);
+        let extension_notice = extension_keys.notice().to_owned();
         Ok(Self {
             nav: Default::default(),
             locale: Default::default(),
@@ -209,6 +213,7 @@ impl Ui {
             brief_prompt: Default::default(),
             unlocks: Default::default(),
             session,
+            extension_keys,
             office,
             progress: kiana_session::personal_home::progress::overview(&board, &portfolio),
             card: None,
@@ -232,7 +237,7 @@ impl Ui {
             form: None,
             cmd: None,
             drafts: BTreeMap::new(),
-            message: String::new(),
+            message: extension_notice,
             refresh_error: None,
             waiting: String::new(),
             pending: None,
@@ -318,79 +323,6 @@ impl Ui {
         list.sort_by_key(|(_, _, d)| std::cmp::Reverse(d.at));
         list
     }
-    fn choose_team(&mut self, id: String) {
-        self.team = id;
-        self.back.clear();
-        self.root(Page::Flows);
-    }
-    fn root(&mut self, p: Page) {
-        self.back.clear();
-        self.set(p, String::new());
-    }
-    fn go(&mut self, p: Page) {
-        if self.page == Page::Dispatch {
-            self.set(p, String::new());
-            return;
-        }
-        if self.back.len() >= 12 {
-            self.back.remove(0);
-        }
-        self.back.push((self.page.clone(), self.selected.clone()));
-        self.set(p, String::new());
-    }
-    fn set(&mut self, page: Page, key: String) {
-        self.brief_prompt = Default::default();
-        self.suspended_controls = None;
-        self.search = None;
-        if self.page == Page::Home && page != Page::Home {
-            self.queue.pause();
-        }
-        self.card_painted = false;
-        if self.page == Page::Dispatch && page != Page::Dispatch {
-            self.card = None;
-        }
-        self.reader.leave();
-        self.page = page;
-        self.chat_size = None;
-        self.selected = key;
-        self.offset = 0;
-        self.max_offset = usize::MAX;
-        self.form = None;
-        self.cmd = None;
-        self.pick = 0;
-        self.shortcut = None;
-        self.find = None;
-        self.handoff.details = false;
-        self.sync_selection();
-    }
-
-    // Several keys can arrive between frames. Clamp each step to the
-    // last measured viewport so a key past the end never swallows the
-    // next key in the opposite direction.
-    fn measure_scroll(&mut self, total: usize, height: usize) {
-        self.max_offset = total.saturating_sub(height);
-        self.offset = self.offset.min(self.max_offset);
-    }
-    fn previous(&mut self) {
-        let controls = self.suspended_controls.take();
-        if let Some((p, key)) = self.back.pop() {
-            self.set(p, key);
-        } else {
-            self.root(Page::Home);
-        }
-        self.controls = controls;
-    }
-    fn sync_selection(&mut self) {
-        let list = self.visible_items();
-        if !list.iter().any(|item| item.key == self.selected) {
-            self.selected = list.first().map(|i| i.key.clone()).unwrap_or_default();
-        }
-    }
-    fn begin_pointer_action(&mut self) {
-        self.quit_confirmation = None;
-        self.message.clear();
-    }
-
     fn sync_chat(&mut self) {
         if self.chat_revision != self.client.revision() {
             self.chat_revision = self.client.revision();

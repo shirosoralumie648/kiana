@@ -116,10 +116,12 @@ impl Core {
                 }
             }
         }
-        HookListingSnapshot::from_settings(&layers, &effective, trusted)
+        HookListingSnapshot::from_settings(&layers, &effective, trusted, &self.active_skill_hooks())
     }
 
-    fn rebuild_hooks_from_settings(&self) -> Option<Arc<hook_runtime::ConfiguredHookRunner>> {
+    pub(super) fn rebuild_hooks_from_settings(
+        &self,
+    ) -> Option<Arc<hook_runtime::ConfiguredHookRunner>> {
         let (layers, effective, _) = self.settings_manager.resolved_with_layers();
         let (runner, hook_diagnostics) = build_hook_runner(
             &layers,
@@ -127,6 +129,7 @@ impl Core {
             &self.settings_manager,
             &self.cwd,
             Arc::clone(&self.hook_audit),
+            &self.active_skill_hooks(),
         );
         let mut diagnostics: Vec<_> = self
             .settings_manager
@@ -168,6 +171,7 @@ impl Core {
         &self,
         input: &HookInput,
     ) -> Result<Option<HookOutcome>, kiana_policy::hooks::HookError> {
+        self.sync_skill_runtime();
         let outcome = self.hook_runtime.run_event(input).await?;
         if let Some(outcome) = &outcome {
             for run in &outcome.runs {
@@ -411,5 +415,29 @@ impl Core {
 
     pub(super) fn hook_audit_records(&self) -> Vec<HookAuditRecord> {
         self.hook_audit.records()
+    }
+}
+
+/// 把当前激活技能附带的 hooks 按用户信任（`hookTrust`）加载后追加进 hook 配置表。
+pub(super) fn append_skill_hook_configs(
+    effective: &MergedConfig,
+    skill_hooks: &[(String, JsonValue)],
+    configs: &mut Vec<(u8, HooksConfig)>,
+) {
+    if effective.policy().allow_managed_hooks_only || effective.value()["disableAllHooks"] == true {
+        return;
+    }
+    let approved: Vec<&str> = effective.value()["hookTrust"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    let trust = kiana_policy::hooks::HookTrust::new(true, approved);
+    for (_, hooks) in skill_hooks {
+        let load = trust.load(HookSource::User, hooks);
+        if !load.config.is_empty() {
+            configs.push((HookSource::User.priority(), load.config));
+        }
     }
 }

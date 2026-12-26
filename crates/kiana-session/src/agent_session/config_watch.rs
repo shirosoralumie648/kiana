@@ -139,6 +139,7 @@ impl Core {
             &self.settings_manager,
             &self.cwd,
             Arc::clone(&self.hook_audit),
+            &self.active_skill_hooks(),
         );
         let snapshot = ConfigSnapshot {
             fingerprint: effective.fingerprint().to_string(),
