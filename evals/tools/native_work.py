@@ -13,8 +13,6 @@ import uuid
 
 
 MODEL_CATALOG = Path(__file__).resolve().parents[1] / "adapters/harbor/gateway_models.json"
-# Non-secret placeholder placed inside the container when the host proxy injects auth.
-PROXY_KEY_PLACEHOLDER = "eval-proxy-injected"
 
 
 def gateway_profile(model):
@@ -137,8 +135,7 @@ class DockerTrial:
     """The only host directories exposed to the actor are this trial's seed copy and fresh HOME."""
 
     def __init__(self, seed: Path, output: Path, product: str, model: str, image: str, base_url: str,
-                 timeout: int = 600, network: str = "bridge", reasoning_effort: str = "low",
-                 key_via_proxy: bool = False, proxy_key_placeholder: str = PROXY_KEY_PLACEHOLDER):
+                 timeout: int = 600, network: str = "bridge", reasoning_effort: str = "low"):
         if network in ("host", "none") or network.startswith("container:"):
             raise ValueError("the model network must be an isolated Docker bridge")
         if not base_url.startswith(("https://", "http://")):
@@ -156,8 +153,6 @@ class DockerTrial:
         self.deadline = None
         self.counter = 0
         self.extra_env = {}
-        self.key_via_proxy = key_via_proxy
-        self.key_placeholder = proxy_key_placeholder
         self.key = "OPENAI_API_KEY" if product == "codex" else "ANTHROPIC_AUTH_TOKEN"
         base_url = base_url.rstrip("/")
         if product == "kiana":
@@ -184,7 +179,7 @@ class DockerTrial:
             )
 
     def _run(self, command, data, *, agent, timeout=None):
-        if agent and not self.key_via_proxy and not os.environ.get(self.key):
+        if agent and not os.environ.get(self.key):
             raise ValueError(f"missing {self.key} in runner environment")
         uid, gid = os.getuid(), os.getgid()
         if not uid:
@@ -198,11 +193,8 @@ class DockerTrial:
             argv.append("-i")
         argv.extend(["--mount", f"type=bind,src={self.work},dst=/workspace" + ("" if agent else ",readonly")])
         if agent:
-            # In proxy-injected mode pass the literal placeholder (`--env KEY=value`) so
-            # Docker never copies the host's real secret env var into the container.
-            key_arg = f"{self.key}={self.key_placeholder}" if self.key_via_proxy else self.key
             argv.extend(["--mount", f"type=bind,src={self.home},dst=/eval-home", "--env", "HOME=/eval-home",
-                         "--add-host", "host.docker.internal:host-gateway", "--env", key_arg])
+                         "--add-host", "host.docker.internal:host-gateway", "--env", self.key])
             for key, value in self.extra_env.items():
                 argv.extend(["--env", f"{key}={value}"])
         argv.extend([self.image, *command[1:]])
