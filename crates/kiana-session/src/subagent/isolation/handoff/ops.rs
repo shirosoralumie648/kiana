@@ -383,11 +383,18 @@ pub(crate) async fn maybe_auto_apply(
         match prepared {
             Ok((scope, id)) => {
                 let session = session.clone();
-                apply_isolated_copies_with(&scope, &[id], &[], cancel, move |request, cancel| {
-                    let session = session.clone();
-                    async move { session.run_merge_check_command(request, cancel).await }
-                })
-                .await
+                let apply = apply_isolated_copies_with(
+                    &scope,
+                    &[id],
+                    &[],
+                    cancel,
+                    move |request, cancel| {
+                        let session = session.clone();
+                        async move { session.run_merge_check_command(request, cancel).await }
+                    },
+                );
+                // 装箱把检查这一段 future 从外层布局里隔开，否则测试 target 会撞 rustc 查询深度上限。
+                Box::pin(apply).await
             }
             Err(error) => Err(error),
         }
@@ -441,11 +448,13 @@ pub(crate) async fn execute_tasks_subcommand(
             .await
             .map_err(|error| format!("执行任务子命令失败：{error}"))?;
         let session = session.clone();
-        return apply_isolated_copies_with(&scope, &ids, &checks, None, move |request, cancel| {
-            let session = session.clone();
-            async move { session.run_merge_check_command(request, cancel).await }
-        })
-        .await;
+        let apply =
+            apply_isolated_copies_with(&scope, &ids, &checks, None, move |request, cancel| {
+                let session = session.clone();
+                async move { session.run_merge_check_command(request, cancel).await }
+            });
+        // 同上：装箱，避免 `/tasks apply` 的调用链把外层 future 布局深度推过上限。
+        return Box::pin(apply).await;
     }
     let cwd = PathBuf::from(session.session_manager().get_cwd());
     tokio::task::spawn_blocking(move || {
