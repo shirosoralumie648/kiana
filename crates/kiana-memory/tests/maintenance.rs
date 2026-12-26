@@ -309,7 +309,18 @@ async fn assert_scoped_recall(
             .find(|memory| memory.id.as_str() == *id)
             .unwrap_or_else(|| panic!("query {query:?} 缺少条目 {id}"));
         assert_eq!(selected.body.as_str(), *body);
-        assert_eq!(selected.applicability, Some(PreferenceUse::Entire));
+        let scoped = service
+            .store()
+            .read_entry(*id)
+            .unwrap()
+            .preference_scope
+            .is_some();
+        let expected_applicability = if scoped {
+            Some(PreferenceUse::Entire)
+        } else {
+            None
+        };
+        assert_eq!(selected.applicability, expected_applicability);
         assert!(!selected.requires_reverification);
         assert!(!selected.expired);
     }
