@@ -326,23 +326,13 @@ impl Core {
         }
 
         let sandbox_override = SandboxSessionOverride::default();
-        let resolve_sandbox = {
-            let layers = config_layers.clone();
-            let permissions = permissions.clone();
-            let cwd = cwd.clone();
-            let overrides = sandbox_override.clone();
-            let agent_dir = settings_manager.agent_dir();
-            move || {
-                sandbox_config::resolve_on_host(
-                    &layers,
-                    permissions.as_deref(),
-                    &cwd,
-                    &[],
-                    &overrides,
-                    Some(&agent_dir),
-                )
-            }
-        };
+        let resolve_sandbox = sandbox_config::deferred_host_resolver(
+            config_layers.clone(),
+            permissions.clone(),
+            cwd.clone(),
+            sandbox_override.clone(),
+            settings_manager.agent_dir(),
+        );
         let sandbox_resolution = if background_probe {
             tokio::task::spawn_blocking(resolve_sandbox)
                 .await
@@ -459,6 +449,7 @@ impl Core {
             auto_approve_ask: AtomicBool::new(false),
             external_permission_handler: Mutex::new(None),
             additional_writable_roots: Mutex::new(Vec::new()),
+            additional_readable_paths: Mutex::new(Vec::new()),
             workspace_config_layers: Mutex::new(config_layers),
             effective_env,
             workspace_edit_lock: Mutex::new(()),

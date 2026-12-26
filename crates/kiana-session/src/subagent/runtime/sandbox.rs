@@ -179,7 +179,9 @@ impl SandboxSnapshot {
                 None => child,
             }
         };
-        child.with_inherited_unreadable_paths(parent_policy, remap)
+        child
+            .with_readable_paths(parent_policy.readable_paths().to_vec())
+            .with_inherited_unreadable_paths(parent_policy, remap)
     }
 
     fn bind(

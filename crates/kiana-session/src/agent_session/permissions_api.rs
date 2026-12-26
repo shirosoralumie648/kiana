@@ -66,6 +66,11 @@ impl AgentSession {
         self.core.add_permission_directories(paths);
     }
 
+    /// 显式允许当前会话的沙箱读取单个宿主路径（例如超大 stdin 的临时文件）。
+    pub fn add_sandbox_readable_path(&self, path: impl Into<PathBuf>) {
+        self.core.add_sandbox_readable_path(path);
+    }
+
     /// Settings and CLI sources retained from the active session configuration.
     pub fn workspace_directory_sources(&self) -> Vec<(ConfigLayerSource, PathBuf)> {
         let cwd = Path::new(&self.core.cwd);

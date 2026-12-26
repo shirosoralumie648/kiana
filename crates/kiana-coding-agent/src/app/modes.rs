@@ -114,6 +114,7 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         &mut app_mode,
         settings_from_stdin,
         &settings_manager,
+        (&session, &output),
     )
     .await?;
     let startup_benchmark = validate_mode_startup(
@@ -161,7 +162,6 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
     {
         let _ = connection.await;
     }
-
     if parsed.serve {
         return run_startup_daemon(runtime, session, &parsed, output).await;
     }
@@ -307,11 +307,32 @@ struct ModeInput {
     initial: InitialMessageResult,
 }
 
+fn reject_ephemeral_print_command(
+    parsed: &Args,
+    app_mode: &AppMode,
+    initial: &InitialMessageResult,
+) -> CliResult<()> {
+    if parsed.ephemeral
+        && matches!(app_mode, AppMode::Print | AppMode::Json)
+        && to_print_output_mode(parsed, *app_mode) != PrintOutputMode::Json
+        && let Some(command) = initial
+            .initial_message
+            .iter()
+            .chain(&parsed.messages)
+            .find_map(|text| crate::ephemeral::EphemeralPolicy::blocked_print_command(text))
+    {
+        Output::process().write_line_stderr(&format!("/{command} is unavailable with --ephemeral"));
+        return Err(CliExit::new(2));
+    }
+    Ok(())
+}
+
 async fn initialize_mode_input(
     parsed: &mut Args,
     app_mode: &mut AppMode,
     settings_from_stdin: bool,
     settings_manager: &SettingsManager,
+    (session, output): (&AgentSession, &Output),
 ) -> CliResult<ModeInput> {
     let stream_input = parsed.input_format == Some(InputFormat::StreamJson);
     let mut stdin_content = None;
@@ -323,7 +344,7 @@ async fn initialize_mode_input(
         && !stream_input
         && !settings_from_stdin
     {
-        match read_piped_stdin().await {
+        match read_piped_stdin(&Output::process(), !parsed.messages.is_empty()).await {
             // TS: `promptConfirm` 的 `rl.close()` 已经关闭 stdin；之后调用 `readPipedStdin`
             // 时 `end` 不会再触发，promise 永不 resolve，Node 事件循环耗尽后静默退出 0。
             PipedStdin::ClosedByPrompt => return Err(CliExit::new(0)),
@@ -337,18 +358,18 @@ async fn initialize_mode_input(
     }
     time("readPipedStdin", TimingLabel::Main);
 
-    let initial = prepare_initial_message(parsed, stdin_content).await?;
-    if parsed.ephemeral
-        && matches!(*app_mode, AppMode::Print | AppMode::Json)
-        && to_print_output_mode(parsed, *app_mode) != PrintOutputMode::Json
-        && let Some(command) = initial
-            .initial_message
-            .iter()
-            .chain(&parsed.messages)
-            .find_map(|text| crate::ephemeral::EphemeralPolicy::blocked_print_command(text))
-    {
-        Output::process().write_line_stderr(&format!("/{command} is unavailable with --ephemeral"));
-        return Err(CliExit::new(2));
+    let initial = prepare_initial_message(
+        parsed,
+        stdin_content,
+        session.get_active_tool_names(),
+        output,
+    )
+    .await?;
+    reject_ephemeral_print_command(parsed, app_mode, &initial)?;
+    // 超大 stdin 保存在宿主临时目录；只把这个文件加入沙箱读取边界，让模型调用
+    // bash/grep/read 时不会因为私有 /tmp 覆盖而看不到它。
+    if let Some(path) = &initial.external_stdin_file {
+        session.add_sandbox_readable_path(path.clone());
     }
     time("prepareInitialMessage", TimingLabel::Main);
 
@@ -525,32 +546,42 @@ async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
 async fn prepare_initial_message(
     parsed: &mut Args,
     stdin_content: Option<String>,
+    available_tools: Vec<String>,
+    output: &Output,
 ) -> CliResult<InitialMessageResult> {
-    if parsed.file_args.is_empty() {
-        return Ok(build_initial_message(
-            parsed,
-            InitialMessageInput {
-                file_text: None,
-                file_images: None,
-                stdin_content,
+    let (file_text, file_images) = if parsed.file_args.is_empty() {
+        (None, None)
+    } else {
+        let processed = process_file_arguments(
+            &parsed.file_args,
+            ProcessFileOptions {
+                auto_resize_images: Some(false),
             },
-        ));
-    }
-    let processed = process_file_arguments(
-        &parsed.file_args,
-        ProcessFileOptions {
-            auto_resize_images: Some(false),
-        },
-    )
-    .await?;
-    Ok(build_initial_message(
+        )
+        .await?;
+        (Some(processed.text), Some(processed.images))
+    };
+    let result = build_initial_message(
         parsed,
         InitialMessageInput {
-            file_text: Some(processed.text),
-            file_images: Some(processed.images),
+            file_text,
+            file_images,
             stdin_content,
+            available_tools,
+            remote_workspace: parsed.remote.is_some(),
         },
-    ))
+    )
+    .map_err(|error| {
+        output.write_line_stderr(&format!("Error: {error}"));
+        CliExit::new(1)
+    })?;
+    if let Some(path) = &result.external_stdin_file {
+        output.write_line_stderr(&format!(
+            "Note: only the first and last excerpts of piped stdin were included in the prompt; the complete input is saved at {} for the model to read with tools.",
+            path.display()
+        ));
+    }
+    Ok(result)
 }
 
 /// `toPrintOutputMode(appMode)`。

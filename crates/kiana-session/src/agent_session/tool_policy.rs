@@ -635,6 +635,25 @@ impl Core {
         self.refresh_execution_policy_and_tools();
     }
 
+    /// 显式允许当前会话的沙箱读取单个宿主路径（例如超大 stdin 的临时文件）。
+    pub(super) fn add_sandbox_readable_path(&self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        let path = if path.is_absolute() {
+            path
+        } else {
+            Path::new(&self.cwd).join(path)
+        };
+        let _workspace_edit = lock(&self.workspace_edit_lock);
+        {
+            let mut readable = lock(&self.additional_readable_paths);
+            if readable.contains(&path) {
+                return;
+            }
+            readable.push(path);
+        }
+        self.refresh_execution_policy_and_tools();
+    }
+
     /// 为父会话和子代理派生权限检查参数，执行器继续使用原始参数。
     pub(crate) fn tool_permission_args(
         tool_name: &str,

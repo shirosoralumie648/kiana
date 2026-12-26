@@ -631,6 +631,44 @@ async fn manually_compacts_with_a_custom_stream_fn_when_registry_auth_is_absent(
     .await;
 }
 
+/// #475: 即使 keepRecentTokens 极小，压缩也必须原样保留用户最近一句话。
+#[tokio::test]
+async fn compaction_keeps_latest_user_message_even_with_tiny_keep_recent_tokens() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_from_json(json!({
+                "compaction": { "keepRecentTokens": 1 }
+            }))),
+            ..Default::default()
+        })
+        .await;
+        let question = "最近这一句用户问题必须原样保留：日志里有多少 ERROR？";
+        harness.append_session_message(AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Blocks(vec![UserContentBlock::Text(TextContent {
+                kind_text: TextKind::Text,
+                text: question.to_string(),
+                text_signature: None,
+            })]),
+            timestamp: now_ms() - 1000,
+        })));
+        let mut assistant = create_assistant(&harness, StopReason::Stop, None, 100, now_ms() - 500);
+        assistant.content = vec![AssistantContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: "assistant response".to_string(),
+            text_signature: None,
+        })];
+        harness.append_session_message(AgentMessage::Standard(Message::Assistant(assistant)));
+        let _ = use_summary_stream_fn(&harness, "summary without the user question", None);
+
+        harness.session.compact(None).await.unwrap();
+
+        assert!(user_texts(&harness).contains(&question.to_string()));
+        harness.cleanup();
+    })
+    .await;
+}
+
 /// TS: "uses the standalone compaction request context"
 #[tokio::test]
 async fn uses_the_standalone_compaction_request_context() {

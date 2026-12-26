@@ -159,6 +159,7 @@ bubblewrap 通过挂载命名空间构造环境，参数顺序大致为：
 - `--tmpfs /tmp`：默认给命令私有临时目录；cwd 位于 `/tmp` 时会再把真实目录挂回。
 - `--bind <root> <root>`：逐个打开可写根。
 - `--ro-bind <subpath> <subpath>`：重新保护 `.git` / `.kiana`；目标不存在时用只读 tmpfs 占位。
+- `--ro-bind <readable> <readable>`：把策略显式允许读取的单个宿主路径（例如超大 stdin 的临时文件）在私有 `/tmp` 之后只读挂回，不开放整个宿主 `/tmp`。
 - `--unshare-user`、`--unshare-pid`、`--unshare-ipc`；禁止网络时追加 `--unshare-net`。
 - `--new-session`、`--die-with-parent`、`--cap-drop ALL`、`--chdir <cwd>`。
 
