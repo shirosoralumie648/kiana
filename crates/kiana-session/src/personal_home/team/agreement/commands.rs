@@ -90,7 +90,7 @@ impl Run {
     }
 }
 
-pub(super) fn local(root: &Path, parts: &[&str]) -> Result<String> {
+pub(in crate::personal_home::team) fn local(root: &Path, parts: &[&str]) -> Result<String> {
     match parts {
         ["agree-check", run, step] | ["agreement-check", run, step] => {
             let board = Board::read(root)?;
