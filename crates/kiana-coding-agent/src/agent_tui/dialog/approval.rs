@@ -301,7 +301,9 @@ impl Dialog {
                 banner.push(t.ink(Hint, &format!("  草稿：{}", clip(&self.draft_preview, w))));
             }
             banner.push(note);
-            let keep = top.saturating_sub(banner.len());
+            let excess = banner.len().saturating_sub(top);
+            banner.drain(..excess);
+            let keep = top - banner.len();
             context.truncate(keep);
             while context.len() < keep {
                 context.push(String::new());

@@ -158,7 +158,7 @@ class ApprovalHistory(mouse.Mouse):
 
     def test_execution_card_shows_prior_edit_and_exact_scope(self):
         self.send("fix main.py", "仅允许这一次")
-        self.key("1", "请求运行命令")
+        self.approve("1", "请求运行命令")
         view = "\n".join(self.rows().values())
         self.assertIn("先检查现场，再运行测试", view)
         self.assertIn("print(17)", view)

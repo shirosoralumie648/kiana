@@ -274,6 +274,15 @@ pub(crate) fn step(index: usize, len: usize, up: bool) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn click(x: usize, y: usize) -> Pointer {
+    Pointer {
+        gesture: Gesture::Click,
+        x,
+        y,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -265,3 +265,137 @@ fn escape_and_decline_reason_are_never_blocked_by_approval_guards() {
     assert_eq!(answer["result"]["decision"], "decline");
     assert_eq!(answer["result"]["reason"], "Allow once");
 }
+
+fn frame_rows(frame: &str, rows: usize) -> Vec<String> {
+    (1..=rows)
+        .map(|i| {
+            let marker = format!("\x1b[{i};1H\x1b[2K");
+            let start = frame
+                .find(&marker)
+                .unwrap_or_else(|| panic!("row {i} missing from frame: {frame:?}"))
+                + marker.len();
+            let end = frame[start..]
+                .find("\x1b[")
+                .map(|offset| start + offset)
+                .unwrap_or(frame.len());
+            frame[start..end].to_owned()
+        })
+        .collect()
+}
+
+fn cursor_cell(frame: &str) -> Option<(usize, usize)> {
+    let end = frame.find("\x1b[?25h")?;
+    let before = &frame[..end];
+    let start = before.rfind("\x1b[")?;
+    let position = before[start + 2..].strip_suffix('H')?;
+    let (row, col) = position.split_once(';')?;
+    Some((row.parse().ok()?, col.parse().ok()?))
+}
+
+#[test]
+fn small_terminals_keep_the_banner_and_hit_targets_inside_the_card() {
+    let cols = 100;
+    for total_rows in [9usize, 10, 11, 12, 13, 14] {
+        let top = total_rows.saturating_sub(12);
+        let mut dialog = command_card("req-short", false);
+        dialog.note_draft("正在写的草稿");
+        let mut hits = Hits::new(cols.saturating_sub(1), total_rows);
+        let frame = dialog.render_into(
+            Theme::Plain,
+            cols,
+            total_rows,
+            1,
+            &mut hits,
+            vec!["上文".to_owned(); top],
+        );
+        let rows = frame_rows(&frame, total_rows);
+        assert!(
+            rows[top].contains("请求运行命令"),
+            "rows={total_rows} top={top} rows={rows:?}"
+        );
+        let text = rows.join("\n");
+        match top {
+            0 => {
+                assert!(
+                    !text.contains("有一条等你批准"),
+                    "rows={total_rows}: {rows:?}"
+                );
+                assert!(!text.contains("草稿："), "rows={total_rows}: {rows:?}");
+            }
+            1 => {
+                assert!(
+                    rows[0].contains("有一条等你批准"),
+                    "rows={total_rows}: {rows:?}"
+                );
+                assert!(!text.contains("草稿："), "rows={total_rows}: {rows:?}");
+            }
+            _ => {
+                assert!(rows[0].contains("草稿："), "rows={total_rows}: {rows:?}");
+                assert!(
+                    rows[1].contains("有一条等你批准"),
+                    "rows={total_rows}: {rows:?}"
+                );
+            }
+        }
+        let option = rows
+            .iter()
+            .position(|row| row.contains("仅允许这一次"))
+            .unwrap_or_else(|| panic!("option missing rows={total_rows}: {rows:?}"));
+        assert_eq!(
+            hits.target(mouse::click(12, option))
+                .map(|(target, _)| *target),
+            Some(Target::DialogChoice(0)),
+            "rows={total_rows} top={top} option={option} rows={rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("Enter 确认")),
+            "hint missing rows={total_rows} top={top} rows={rows:?}"
+        );
+    }
+}
+
+#[test]
+fn feedback_cursor_stays_on_the_composer_in_small_terminals() {
+    let cols = 100;
+    for total_rows in [9usize, 10, 11, 12, 13, 14] {
+        let top = total_rows.saturating_sub(12);
+        let mut dialog = command_card("req-feedback-short", false);
+        dialog.note_draft("正在写的草稿");
+        let mut hits = Hits::new(cols.saturating_sub(1), total_rows);
+        dialog.render_into(
+            Theme::Plain,
+            cols,
+            total_rows,
+            1,
+            &mut hits,
+            vec!["上文".to_owned(); top],
+        );
+        assert!(
+            dialog
+                .key_at("\t", total_rows, Instant::now() + Duration::from_secs(1))
+                .is_none(),
+            "rows={total_rows}"
+        );
+        assert!(dialog.feedback, "rows={total_rows}");
+        let mut hits = Hits::new(cols.saturating_sub(1), total_rows);
+        let frame = dialog.render_into(
+            Theme::Plain,
+            cols,
+            total_rows,
+            1,
+            &mut hits,
+            vec!["上文".to_owned(); top],
+        );
+        let rows = frame_rows(&frame, total_rows);
+        let (row, _) = cursor_cell(&frame)
+            .unwrap_or_else(|| panic!("cursor missing rows={total_rows}: {frame:?}"));
+        assert!(
+            row <= total_rows && rows[row - 1].contains("›"),
+            "rows={total_rows} top={top} cursor={row} rows={rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("Enter 拒绝")),
+            "feedback hint missing rows={total_rows} top={top} rows={rows:?}"
+        );
+    }
+}

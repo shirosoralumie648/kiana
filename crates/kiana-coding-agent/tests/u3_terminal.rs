@@ -288,6 +288,8 @@ async fn non_csi_u_tab_rejects_approval_with_feedback() {
     terminal.first_frame();
     terminal.submit("Request a shell action");
     terminal.wait_for_text("Tab 填写拒绝理由");
+    // Typing in the main composer keeps keys routed to the draft for 700ms.
+    std::thread::sleep(Duration::from_millis(800));
     terminal.send("\t");
     terminal.wait_for_text("Enter 拒绝并发送理由");
     terminal.submit(DENY_REASON);
