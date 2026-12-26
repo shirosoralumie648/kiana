@@ -92,7 +92,7 @@ fn ancestor_scopes(
     let mut frontier = entry.derived_from.clone();
     let mut visited = HashSet::new();
     while let Some(id) = frontier.pop() {
-        if !visited.insert(id) {
+        if !visited.insert(id.clone()) {
             continue;
         }
         if let Some(source) = by_id.get(&id) {
