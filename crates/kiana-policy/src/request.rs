@@ -439,6 +439,10 @@ pub fn classify_with(tool_name: &str, builtin: bool) -> ActionKind {
     if matches!(tool_name, "web_fetch" | "web_search") {
         return ActionKind::Network;
     }
+    // 内置文档查询是纯内存只读工具，不碰文件系统也不联网；参数不用 path，paths 恒为空。
+    if tool_name == "internal_docs" {
+        return ActionKind::Read;
+    }
     if builtin {
         return match tool_name {
             "read" | "ls" | "grep" | "find" | "lsp" => ActionKind::Read,
@@ -901,6 +905,20 @@ mod tests {
             "/workspace",
         );
         assert!(!mcp.builtin);
+    }
+
+    #[test]
+    fn internal_docs_classifies_as_pathless_read() {
+        assert_eq!(classify_with("internal_docs", true), ActionKind::Read);
+        assert_eq!(classify_with("internal_docs", false), ActionKind::Read);
+        let req = PermissionRequest::from_tool_call_with(
+            "internal_docs",
+            &json!({"query": "怎么改快捷键"}),
+            "/workspace",
+            false,
+        );
+        assert_eq!(req.action, ActionKind::Read);
+        assert!(req.paths.is_empty());
     }
 
     #[test]

@@ -263,6 +263,10 @@ fn runtime_extensions(
     ) {
         extension_factories.extend(factories);
     }
+    extension_factories.push(integration_tool_factory(
+        "internal-docs",
+        crate::internal_docs::internal_docs_extension,
+    ));
     (
         extension_factories,
         RuntimeIntegrations {

@@ -4,6 +4,10 @@
 
 > 版本说明：`kiana --version` 输出 workspace 包版本，该值在编译期取自 `CARGO_PKG_VERSION`。
 
+## 内置只读工具
+
+查询内置用户文档的 `internal_docs` 工具在权限层按只读（`Read`）分类，不读写任何文件路径，因此在 `default`、`workspace`、`read-only` 和 `accept-edits` 模式下都直接放行（显式的 Deny/Ask 规则仍然优先）。
+
 ## 快速开始
 
 不写任何权限配置时，会话默认使用 `workspace` 模式：工作区内读/写/可分析执行
