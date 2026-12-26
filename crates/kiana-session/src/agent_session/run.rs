@@ -511,6 +511,7 @@ impl Core {
         if let Some(memory) = self.active_memory()
             && let Some(content) = self.recall_for_turn(&memory, query).await?
         {
+            self.record_personal_memory("个人/项目记忆");
             let memory_message = AgentMessage::Standard(Message::User(UserMessage {
                 role: UserRole::User,
                 content: UserContent::Blocks(vec![text_content(content)]),

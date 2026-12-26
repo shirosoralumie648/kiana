@@ -394,12 +394,13 @@ impl Core {
             return Some(blocked_tool_result(reason));
         }
         let Some(engine) = lock(&self.permissions).clone() else {
+            let refusal = self.space_no_engine_refusal(&request);
             return self
-                .space_no_engine_refusal(&request)
+                .record_private_after(&request, refusal, true)
                 .map(blocked_tool_result);
         };
         crate::agent_session::network_approval::refresh_project_domains(self, &engine);
-        self.refusal_for(
+        self.refusal_for_recorded(
             &engine,
             &request,
             hook_allowed,
@@ -652,11 +653,14 @@ impl Core {
             return Some(reason);
         }
         let Some(engine) = lock(&self.permissions).clone() else {
-            return self.space_no_engine_refusal(&request);
+            let refusal = self.space_no_engine_refusal(&request);
+            return self.record_private_after(&request, refusal, !user_initiated);
         };
         crate::agent_session::network_approval::refresh_project_domains(self, &engine);
         if !user_initiated {
-            return self.refusal_for(&engine, &request, false, None, None).await;
+            return self
+                .refusal_for_recorded(&engine, &request, false, None, None)
+                .await;
         }
         let decision = self.tool_permission_decision(&engine, &request);
         let decision = if decision.is_ask() {
@@ -812,7 +816,8 @@ impl Core {
         } else {
             decision
         };
-        self.space_decision(engine, request, decision)
+        let decision = self.space_decision(engine, request, decision);
+        self.gate_tool_permission_decision(engine, request, decision)
     }
 
     async fn permission_refusal_inner(
@@ -1318,11 +1323,9 @@ fn details_with_report_basis(base: JsonValue, check: &ReportBasisCheck) -> JsonV
     let mut object = match base {
         JsonValue::Object(object) => object,
         JsonValue::Null => serde_json::Map::new(),
-        other => {
-            let mut object = serde_json::Map::new();
-            object.insert("originalDetails".to_string(), other);
-            object
-        }
+        other => [("originalDetails".to_string(), other)]
+            .into_iter()
+            .collect(),
     };
     object.insert("reportBasisCheck".to_string(), check.details());
     JsonValue::Object(object)
@@ -1378,10 +1381,7 @@ fn tool_result_payload(
     });
     if let Some(object) = value.as_object_mut() {
         if let Some(parent) = &parent_tool_call_id {
-            object.insert(
-                "parentToolCallId".to_string(),
-                serde_json::Value::String(parent.clone()),
-            );
+            object.insert("parentToolCallId".into(), parent.clone().into());
         }
         if !context.result.details.is_null() {
             object.insert("details".to_string(), context.result.details.clone());

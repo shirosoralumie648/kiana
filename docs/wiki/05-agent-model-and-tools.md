@@ -172,6 +172,8 @@ AgentSession
 
 `kiana-policy` 返回规则允许、拒绝或需要询问等决策。`Ask` 是否展示给用户由会话审批层处理。[会话审批](../../crates/kiana-session/src/agent_session/approval.rs)和[审批代理](../../crates/kiana-session/src/approval_broker.rs) 管理待批准操作、决定及 Work 状态关联。审批存储失败时必须保持 fail-closed，不能静默继续执行。
 
+任务读过工作区外/敏感文件、个人或项目记忆、邮件/聊天 MCP 后，联网或写外部服务的工具请求会被再确认一次，不能授予长期范围；子代理继承父会话的标记。实现见 [`private_content.rs`](../../crates/kiana-session/src/agent_session/private_content.rs)，规则和边界见[安全与协议边界](07-safety-and-protocol.md#私人内容保护)。
+
 `kiana-sandbox` 包装需隔离的进程。Linux 自动选择通常优先 bubblewrap，必要时可以回退 Landlock；macOS 走 Seatbelt。Landlock 不支持在可写根中表达所有 bubblewrap 可表达的只读子路径约束，因此降级信息应纳入运行诊断。沙箱不负责审批，审批系统也不负责创建隔离环境。
 
 改动 shell 或文件工具时，分别检查：
@@ -199,7 +201,7 @@ Work 模式的路由偏好由用户层 `workEngagement` 设置提供。`kiana-co
 - [ ] Agent loop 的正常完成、工具循环、模型错误、预算停止、steering 和取消都能生成闭合且可解释的事件/消息。
 - [ ] 工具 schema、模型可见名称、暴露级别、提示片段、渲染 `details` 与执行结果结构同步更新。
 - [ ] 并发/顺序分类正确，文件写入和其他排他工具不会因并行分组产生竞争。
-- [ ] 权限最终判定针对经过 hook/扩展改写后的参数执行；安全地板、deny 优先级和角色边界仍有效。
+- [ ] 权限最终判定针对经过 hook/扩展改写后的参数执行；安全地板、deny 优先级和角色边界仍有效。读过私人内容后的联网/MCP 写入再确认只对当前调用生效，子代理与父会话共享标记。
 - [ ] 审批决定绑定当前调用、Work 和 Run。拒绝、过期、取消及持久化失败不会执行未授权操作。
 - [ ] 沙箱实现与实际配置一致；后端选择、能力差异、降级和 fail-closed 行为有明确诊断。
 - [ ] provider 目录配置、目录刷新、认证、请求协议、事件解析、usage/cost 和错误阶段一致。

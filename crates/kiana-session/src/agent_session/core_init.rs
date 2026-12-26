@@ -280,9 +280,8 @@ impl Core {
             &PermissionFlags::default(),
         )
         .map(Arc::new);
-        // S0-A（I-03 Stage 2）：没有任何配置时安装 always-on 的工作区默认策略，
-        // 不再回退到“没有权限层 = 全部放行”。`mode: "off"`（settings/env）是用户
-        // 显式关闭，保留旧行为；这是唯一的关闭授权。
+        // S0-A（I-03 Stage 2）：无配置时安装 always-on 工作区默认策略，不再回退到“无权限层 = 全部放行”。
+        // `mode: "off"`（settings/env）是用户显式关闭，保留旧行为；这是唯一的关闭授权。
         if permissions.is_none() && !permissions_disabled {
             permissions = Some(Arc::new(PermissionEngine::new(PermissionPolicy::new(
                 PermissionMode::Workspace,
@@ -553,6 +552,7 @@ impl Core {
             skill_lookup: Mutex::default(),
             skill_state: Mutex::default(),
             touched_paths: Mutex::new(HashSet::new()),
+            private_content: Arc::new(Mutex::new(private_content::PrivateTouchState::default())),
             plan_state: Mutex::new(plan_state),
             artifact_store: Mutex::new(None),
             request_notes: Mutex::default(),

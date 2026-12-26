@@ -14,6 +14,7 @@
 3. **验证与执行分离**：Worker 只能把 Work 置为 Submitted；Accepted 只能由独立
    Verifier 写入。
 4. **不可信证据不通过**：Worker 写入的日志、哈希、测试摘要不能单独作为通过依据。
+5. **私人内容外传需再确认**：任务读过工作区外/敏感文件、个人/项目记忆或邮件/聊天 MCP 后，联网或写外部服务必须再次询问；这次批准只对当前调用生效，不能持久记住，子代理与父会话共享标记。当前实现见 [`private_content.rs`](../../../../crates/kiana-session/src/agent_session/private_content.rs)，不构成逐字段的数据来源追踪。
 
 ## 2. Approval Broker
 

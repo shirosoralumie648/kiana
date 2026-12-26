@@ -633,9 +633,10 @@ pub(crate) struct Core {
     ///
     /// 权限请求构造时记录 `paths` 与 `read_paths`（bash 的虚拟读写路径也在其中）。
     touched_paths: Mutex<HashSet<PathBuf>>,
+    /// 本任务读过的私人内容（区外/敏感文件、记忆、邮件/聊天 MCP），联网或写外部前再确认；与子代理共享。
+    private_content: Arc<Mutex<private_content::PrivateTouchState>>,
     /// 当前 plan / plan-mode 状态（第 6 周 pruning 保护与压缩恢复）。
     plan_state: Mutex<SessionPlanState>,
-
     /// 会话级 artifact 存储（工具输出落盘 / JSON outline / 聚合预算）。
     ///
     /// 惰性创建：内存会话（session dir 为空）没有可写目录时保持 `None`，预算层退化为
@@ -663,10 +664,8 @@ pub(crate) struct Core {
     agent_run_span: Mutex<Option<SessionSpan>>,
     turn_span: Mutex<Option<SessionSpan>>,
     turn_tracker: Mutex<Option<TurnTracker>>,
-
     base_system_prompt_options: Mutex<Option<NormalizedBuildSystemPromptOptions>>,
     run_system_prompt_options: Mutex<Option<NormalizedBuildSystemPromptOptions>>,
-
     nested_tool_calls: Mutex<Option<Arc<NestedToolCallRunner<SessionNestedHost>>>>,
     /// `message_start` 时为 toolResult 算好的替换消息（`nestedCalls` + 合并 usage），
     /// 等 `message_end` 把消息放进 agent state 后再应用；按 `tool_call_id` 索引。
@@ -795,6 +794,7 @@ mod plan_artifacts;
 mod plan_state;
 mod plan_tools;
 mod pm_tools;
+pub(crate) mod private_content;
 mod rules;
 use plan_artifacts::{
     assistant_error_is_retryable, plan_state_from_entries, skill_reader_for_tools,
