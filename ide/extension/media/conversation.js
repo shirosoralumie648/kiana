@@ -154,6 +154,18 @@ function conversationMarkdown(root, text, navigate, codeAction) {
   }
 }
 
+function toolSummaryTitle(row) {
+  const text = typeof row.text === 'string' ? row.text : '';
+  const denied =
+    row.failed === true &&
+    (text.includes('Permission denied') ||
+      text.includes('权限策略不允许') ||
+      text.includes('当前权限策略不允许') ||
+      text.includes('policy denied'));
+  const label = row.failed ? (denied ? '已拒绝（策略或权限未放行）' : '执行失败') : '执行步骤';
+  return label + ' · ' + (row.purpose || '工具');
+}
+
 function conversationView(host, post) {
   const entries = new Map();
   const message = (row) => {
@@ -165,7 +177,7 @@ function conversationView(host, post) {
       const details = document.createElement('details');
       details.open = row.failed === true;
       const title = document.createElement('summary');
-      title.textContent = (row.failed ? '执行失败' : '执行步骤') + ' · ' + (row.purpose || '工具');
+      title.textContent = toolSummaryTitle(row);
       const output = document.createElement('pre');
       output.textContent = row.text;
       details.append(title, output);

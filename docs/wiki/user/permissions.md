@@ -509,6 +509,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **非交互模式默认不自动批准**：`--print`、`--mode json` 没有审批通道时，「询问」一律转为拒绝。可以显式加 `--yes` / `-y` 把这种 `Ask` 当作 Allow once（每次都有 `permission_decided` 审计事件），或用 `--allow` / `--permission-mode` 预先放行。`--yes` 不是 bypass，`Deny` 仍然优先；RPC 有自己的审批通道，不受影响。
 - **「总是允许」有边界**：`.git` / `.kiana` 写入、`destructiveHint` / `openWorldHint` 的 MCP 工具只能逐次批准；`Project` / `Local` 作用域要求项目受信任。
 - **动态展开按不可静态判定处理**：`$VAR` / `${VAR}` / `$(...)` / 反引号、`xargs` / `eval` / `exec`，以及命令位置上的解释器脚本（`python3 script.py`、`bash run.sh`、`node -e '…'`、`find -exec`）会让 `analysis_incomplete` 为真：Allow 规则（含「总是允许」）不能放行，只能询问或拒绝。这是保守判定，真正的隔离仍由沙箱负责。
+- **IDE Space 中的不可静态判定命令**：在 IDE Host 调用 `confine_tools_to_root` 绑定的 Space 内，cwd 仍在项目内且 `analysis_incomplete` 的 shell 命令不再被 Space 层一律硬拒。本机沙箱可用时在仅限 Space 根可写的项目沙箱里执行（普通 Ask 自动转为沙箱内放行，显式 Ask 规则与 `.git`/`.kiana` 保护写仍会询问，Deny 保持拒绝）；沙箱不可用时转为只允许「允许一次」的高风险审批（`--yes` 不自动放行，也不能持久化记住）。只读模式、`Deny` 规则、`denyInsteadOfPrompting` 拒绝这类命令时会在原因后追加策略说明与处理方法。终端版 CLI 不调用 `confine_tools_to_root`，权限规则不变。
 - **解释器只在命令位置识别**：分析先按 `;` / `|` / `&&` 与换行切段，再剥掉 `sudo` / `env` / `xargs` 等包装器，因此参数位置的同名词（`git commit -m "fix python script"`、`grep -rn node src/`）与引号内的词不会触发；`python3 -m pytest` 的 `-m` 会加载可执行模块，仍按不可分析处理。`python3 script.py`、`bash run.sh`、`cat f | python3 -` 这类在命令位置执行脚本的命令仍按不可分析处理。
 - **精确 argv 规则**可写入设置，也可由 SDK 通过 `PermissionRule::exact_argv_for` 生成。默认终端的会话批准不会自动生成持久规则。
 - **持久授权的作用范围**可能大于一次调用。保存前核对具体工具、命令和匹配条件。其他宿主写入项目授权后也可能需要重新确认先前的会话操作。

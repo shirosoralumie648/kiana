@@ -41,7 +41,7 @@ impl Core {
         Some(remote.bash_operations(sandbox))
     }
 
-    pub(super) fn builtin_shell_options(
+    pub(in crate::agent_session) fn builtin_shell_options(
         &self,
         sandbox: Option<Arc<SandboxManager>>,
     ) -> (BashToolOptions, PowerShellToolOptions) {

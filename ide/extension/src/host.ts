@@ -86,6 +86,7 @@ export type Approval = {
   actions: string[];
   affected_resources: string[];
   args?: unknown;
+  reason?: string;
   decision_scope?: object;
   payload: { truncated: boolean };
 };
@@ -232,14 +233,49 @@ export function asMessage(entry: Entry): Message[] {
   return messages;
 }
 
+const SPACE_UNVERIFIED_TAG = 'space-unverified-command';
+
 export function displayArgs(item: Approval) {
-  if (item.payload.truncated || !item.args) return '参数已隐藏或过长，无法放行。';
+  const notice = spaceUnverifiedNotice(item);
+  if (item.payload.truncated || !item.args)
+    return notice + (item.reason ? item.reason + '\n\n' : '') + '参数已隐藏或过长，无法放行。';
   const value = item.args as Record<string, unknown>;
-  return Object.keys(value).length === 1 &&
+  const body =
+    Object.keys(value).length === 1 &&
     typeof value.arguments_json === 'string' &&
     item.affected_resources.some((r) => r.includes('"edit_preview_json":true'))
-    ? value.arguments_json
-    : JSON.stringify(value, null, 2);
+      ? value.arguments_json
+      : JSON.stringify(value, null, 2);
+  return notice ? notice + '\n\n' + body : body;
+}
+
+function spaceUnverifiedNotice(item: Approval): string {
+  const scope = parseResourceScope(item.affected_resources[0]);
+  const reason = typeof item.reason === 'string' ? item.reason : '';
+  if (!reason.includes(SPACE_UNVERIFIED_TAG)) return '';
+  const args = item.args && typeof item.args === 'object' ? (item.args as Record<string, unknown>) : {};
+  const cwd = typeof scope.cwd === 'string' ? scope.cwd : '';
+  const argsCommand = typeof args.command === 'string' ? args.command : '';
+  const preview = typeof scope.command_preview === 'string' ? scope.command_preview : '';
+  const command = argsCommand || preview;
+  return [
+    '无法确认会影响哪些文件：这条命令的读写范围无法静态确认，可能读写项目以外的文件。',
+    cwd ? '工作目录：' + cwd : '',
+    command ? '完整命令：\n' + command : '',
+    '风险：高（只允许“允许一次”，不能选择以后都允许）',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function parseResourceScope(raw: string | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const value: unknown = JSON.parse(raw);
+    return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 export function reviewable(detail: Approval): boolean {

@@ -95,7 +95,9 @@ impl Core {
         let ui_context = lock(&self.extension_ui_context).clone();
         let Some(ui_context) = ui_context else {
             // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
-            if self.auto_approve_ask.load(Ordering::SeqCst) {
+            if self.auto_approve_ask.load(Ordering::SeqCst)
+                && !self.is_high_risk_space_approval(request)
+            {
                 self.emit(AgentSessionEvent::PermissionDecided {
                     tool_name: request.tool_name.clone(),
                     decision: ApprovalDecision::AllowOnce.as_str().to_string(),
@@ -121,8 +123,7 @@ impl Core {
         // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
         // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
         // 不进入 `PermissionRequested` 事件。
-        let always_scopes = self.approval_scopes(engine, request);
-        let card_request = build_permission_card_request(request, reason.clone(), always_scopes);
+        let card_request = space_card_request(self, engine, request, reason);
         self.permission_prompt_notification(&request.tool_name)
             .await;
         let signal = signal.cloned();
@@ -264,4 +265,23 @@ impl Core {
         }
         Some(self.permission_denied_message(request, reason).await)
     }
+}
+
+fn space_card_request(
+    core: &Core,
+    engine: &PermissionEngine,
+    request: &PermissionRequest,
+    reason: String,
+) -> kiana_ext_api::ui::PermissionCardRequest {
+    let space_once = core.is_space_unverified_command(request);
+    let always_scopes = if space_once {
+        Vec::new()
+    } else {
+        core.approval_scopes(engine, request)
+    };
+    let mut card_request = build_permission_card_request(request, reason, always_scopes);
+    if space_once {
+        card_request.dangerous = true;
+    }
+    card_request
 }

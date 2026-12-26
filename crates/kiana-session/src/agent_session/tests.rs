@@ -1,6 +1,7 @@
 //! AgentSession 的模块内测试。
 //! 直接调用会话内部辅助函数，验证配置、上下文与执行策略等行为。
 
+mod space_confinement;
 mod workspace_tools;
 
 use super::plan_artifacts::provider_status_from_message;
@@ -1109,7 +1110,7 @@ async fn asynchronous_hook_reminders_are_deduplicated_bounded_and_session_local(
 #[tokio::test]
 async fn space_confinement_applies_to_host_nested_direct_shell_and_subagent_calls() {
     use crate::sdk::{CreateAgentSessionOptions, create_agent_session};
-    use crate::workspace_confinement::{SPACE_COMMAND_DENIAL, SPACE_PATH_DENIAL};
+    use crate::workspace_confinement::{SPACE_COMMAND_SCOPE_NOTICE, SPACE_PATH_DENIAL};
     use kiana_ai::types::Message;
     use serde_json::json;
 
@@ -1163,14 +1164,56 @@ async fn space_confinement_applies_to_host_nested_direct_shell_and_subagent_call
                         .as_deref(),
                     Some(SPACE_PATH_DENIAL),
                 );
-                for (command, refusal) in [
-                    (format!("cat '{}'", target.display()), SPACE_PATH_DENIAL),
-                    ("cat \"$FIXTURE_PATH\"".into(), SPACE_COMMAND_DENIAL),
-                ] {
+                let known_escape = format!("cat '{}'", target.display());
+                assert_eq!(
+                    session
+                        .bash_permission_refusal(&known_escape)
+                        .await
+                        .as_deref(),
+                    Some(SPACE_PATH_DENIAL),
+                    "{known_escape}",
+                );
+                // 未知范围命令：沙箱可用或 bypass 模式直接放行；沙箱不可用且 mode=off 时说明是策略不允许。
+                let stub_probe = kiana_sandbox::SandboxProbe {
+                    platform: kiana_sandbox::SandboxPlatform::Linux,
+                    bwrap: Some(PathBuf::from("/nonexistent/bwrap")),
+                    landlock_supported: false,
+                    seatbelt: None,
+                };
+                session
+                    .core
+                    .set_space_command_sandbox_override(Some(Arc::new(
+                        kiana_sandbox::SandboxManager::from_config(
+                            kiana_sandbox::SandboxPolicy::workspace_write(root.clone()),
+                            root.clone(),
+                            kiana_sandbox::SandboxLaunchConfig {
+                                requested_backend: kiana_sandbox::SandboxBackend::Bubblewrap,
+                                bwrap_path: None,
+                                probe: Some(stub_probe),
+                            },
+                        ),
+                    )));
+                assert_eq!(
+                    session
+                        .bash_permission_refusal("cat \"$FIXTURE_PATH\"")
+                        .await,
+                    None,
+                );
+                session.core.set_space_command_sandbox_override(None);
+                if mode == "off" {
+                    let refusal = session
+                        .bash_permission_refusal("cat \"$FIXTURE_PATH\"")
+                        .await
+                        .expect("mode=off without sandbox must explain policy refusal");
+                    assert!(refusal.contains(SPACE_COMMAND_SCOPE_NOTICE), "{refusal}");
+                    assert!(refusal.contains("permissions.mode"), "{refusal}");
+                    assert!(!refusal.contains("the Host cannot verify"), "{refusal}");
+                } else {
                     assert_eq!(
-                        session.bash_permission_refusal(&command).await.as_deref(),
-                        Some(refusal),
-                        "{command}",
+                        session
+                            .bash_permission_refusal("cat \"$FIXTURE_PATH\"")
+                            .await,
+                        None,
                     );
                 }
 
