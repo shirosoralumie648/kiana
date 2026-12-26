@@ -33,6 +33,8 @@ pub(crate) struct Events {
     pending: BTreeMap<String, Dialog>,
     failure: Option<String>,
     interrupted: bool,
+    memory_context: bool,
+    memory_writes: usize,
 }
 
 struct Tool {
@@ -159,6 +161,18 @@ impl Events {
     }
 
     fn end_message(&mut self, complete: &str, output: &mut Vec<Value>) {
+        let claimed_unsaved = self.memory_context
+            && self.memory_writes == 0
+            && kiana_session::memory_intent::claims_memory_saved(complete);
+        let noted;
+        let complete = if claimed_unsaved {
+            noted = format!(
+                "{complete}\n\n> 提示：本轮没有成功的记忆写入，“已记住”并未保存到记忆。可输入 /memory 查看。"
+            );
+            noted.as_str()
+        } else {
+            complete
+        };
         if let Some(rest) = complete.strip_prefix(&self.text) {
             self.append(rest, output);
         }
@@ -307,6 +321,9 @@ impl Events {
         let Some(name) = event["toolName"].as_str() else {
             return;
         };
+        if name == "memory" {
+            self.memory_context = true;
+        }
         self.announced.remove(id);
         // The scheduler emits raw input before the tool normalizes provider
         // aliases. Match the same canonical arguments used by the policy hook.
@@ -385,6 +402,9 @@ impl Events {
             tool.item["outputArchive"] = archive.clone();
         }
         let success = event["isError"] != true && !tool.declined;
+        if tool.name == "memory" && success {
+            self.memory_writes += 1;
+        }
         let item = &mut tool.item;
         item["status"] = json!(if success {
             "completed"

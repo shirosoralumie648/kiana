@@ -5,10 +5,10 @@ mod startup_context;
 mod telemetry_init;
 use startup_context::{read_registry, startup_continuity};
 
+use super::memory_runtime::resolve_session_memory_resolution;
 use super::nested_instructions::NestedInstructionState;
 use super::*;
 use crate::agent_session_runtime::TelemetryExportLoop;
-use crate::memory_config::resolve_memory_settings_for_session;
 use kiana_config::logging::LogSinkGuard;
 use kiana_config::settings::ConfigLayersError;
 
@@ -123,12 +123,13 @@ impl Core {
         let (config_layers, effective_config, config_profile) =
             settings_manager.resolved_with_layers();
         Self::check_policy_version(&settings_manager).map_err(|error| error.to_string())?;
-        let memory_resolution = resolve_memory_settings_for_session(
+        let memory_resolution = resolve_session_memory_resolution(
             &settings_manager,
             &cwd,
             memory_enabled_override,
             memory_options.as_ref(),
             memory_writes.as_ref(),
+            session_manager.is_persisted(),
         );
         let output_language_override = output_language.filter(|value| !value.trim().is_empty());
         let settings = settings_manager.get_settings();
@@ -324,9 +325,8 @@ impl Core {
         };
         let mut custom_tools = custom_tools;
         if let Some(memory) = &memory {
-            custom_tools.push(crate::memory_wiring::memory_tool_definition(Arc::clone(
-                memory,
-            )));
+            let memory = Arc::clone(memory);
+            custom_tools.push(crate::memory_wiring::memory_tool_definition(memory));
         }
         let sandbox_override = SandboxSessionOverride::default();
         let resolve_sandbox = sandbox_config::deferred_host_resolver(
@@ -454,8 +454,8 @@ impl Core {
             workspace_config_layers: Mutex::new(config_layers),
             effective_env,
             workspace_edit_lock: Mutex::new(()),
-            memory,
-            memory_resolution,
+            memory: Mutex::new(memory),
+            memory_resolution: Mutex::new(memory_resolution),
             output_language_override,
             continuity,
             pending_checkpoints: Mutex::new(Vec::new()),

@@ -330,3 +330,38 @@ fn tool_result_image_count_reaches_item_without_polluting_text() {
     let text_item = &text_end.last().expect("completed text item")["params"]["item"];
     assert!(text_item.get("imageCount").is_none());
 }
+
+fn completed_text(events: &mut Events, text: &str) -> String {
+    let out = events.event(&json!({"type":"message_end","message":{"role":"assistant",
+        "content":[{"type":"text","text":text}]}}));
+    out.iter()
+        .filter_map(|n| n["params"]["item"]["text"].as_str())
+        .last()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn unbacked_memory_claim_is_flagged_and_real_write_is_not() {
+    let mut events = running();
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"m1","toolName":"memory","args":{"action":"add"}}));
+    events.event(&json!({"type":"tool_execution_end","toolCallId":"m1","isError":true,
+        "result":{"content":[{"type":"text","text":"memory write denied: memory approval was cancelled"}]}}));
+    let flagged = completed_text(&mut events, "已经帮你记好了，已记住。");
+    assert!(flagged.contains("本轮没有成功的记忆写入"), "{flagged}");
+    let plain = completed_text(&mut events, "这部分我们稍后再记住讨论点。");
+    assert!(!plain.contains("本轮没有成功的记忆写入"));
+
+    events.start("thread", "turn2");
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"m2","toolName":"memory","args":{"action":"add"}}));
+    events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"m2","isError":false,
+        "result":{"content":[{"type":"text","text":"Saved"}]}}),
+    );
+    let saved = completed_text(&mut events, "已记住：提交信息写英文");
+    assert!(!saved.contains("本轮没有成功的记忆写入"), "{saved}");
+
+    events.start("thread", "turn3");
+    let normal = completed_text(&mut events, "我已经记住了这道题的解法。");
+    assert!(!normal.contains("本轮没有成功的记忆写入"));
+}

@@ -121,7 +121,7 @@ impl AgentSession {
     /// Consolidate this session's configured persistent stores after a direct user request.
     /// Refresh recall snapshots when a layer was processed, even if the other layer fails.
     pub async fn run_dream(&self) -> Result<DreamSummary, DreamError> {
-        let resolution = &self.core.memory_resolution;
+        let resolution = self.core.memory_resolution_now();
         if !resolution.enabled || !resolution.config.reads_enabled() {
             return Err(DreamError::Disabled);
         }
@@ -130,7 +130,7 @@ impl AgentSession {
         {
             return Err(DreamError::ReadOnly);
         }
-        let memory = self.core.memory.as_ref().ok_or(DreamError::NoStore)?;
+        let memory = self.core.active_memory().ok_or(DreamError::NoStore)?;
         let project_allowed =
             resolution.options.root.is_some() || self.core.settings_manager.is_project_trusted();
         let service = |scope| memory.scope(scope).ok().map(|scope| scope.service.clone());
@@ -157,17 +157,21 @@ impl AgentSession {
         policy: MemorySharingPolicy,
         mode: SyncRuntimeMode,
     ) -> MemorySyncBoundary {
-        let resolution = &self.core.memory_resolution;
-        let memory = self.core.memory.as_ref();
+        let resolution = self.core.memory_resolution_now();
+        let memory = self.core.active_memory();
         let outbound_enabled = mode == SyncRuntimeMode::Online
             && resolution.enabled
             && resolution.config.writes_enabled()
             && self.permission_mode() != Some(PermissionMode::ReadOnly)
             && !kiana_core::config::is_offline_mode_enabled();
-        let user_scope = memory.is_some_and(|memory| memory.scope(MemoryScope::User).is_ok());
+        let user_scope = memory
+            .as_ref()
+            .is_some_and(|memory| memory.scope(MemoryScope::User).is_ok());
         let project_id = (outbound_enabled
             && self.core.settings_manager.is_project_trusted()
-            && memory.is_some_and(|memory| memory.scope(MemoryScope::Project).is_ok()))
+            && memory
+                .as_ref()
+                .is_some_and(|memory| memory.scope(MemoryScope::Project).is_ok()))
         .then(|| {
             ScopePaths::project_at(&self.core.cwd)
                 .repo_fingerprint()

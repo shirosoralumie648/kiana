@@ -409,8 +409,8 @@ pub(crate) struct Core {
     workspace_confinement: Mutex<Option<crate::workspace_confinement::WorkspaceConfinement>>,
     /// 第 10 周持久记忆运行时；默认关闭，`AgentSessionConfig::memory`/`KIANA_MEMORY=1`
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
-    memory: Option<Arc<SessionMemory>>,
-    memory_resolution: MemoryResolution,
+    memory: Mutex<Option<Arc<SessionMemory>>>,
+    memory_resolution: Mutex<MemoryResolution>,
     /// Launcher override for the model's output language. Settings are read live otherwise.
     output_language_override: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
@@ -792,6 +792,7 @@ mod lsp;
 mod mcp_sampling;
 #[path = "../memory_dream.rs"]
 pub mod memory_dream;
+mod memory_runtime;
 mod navigation;
 mod nested_instructions;
 mod permissions_api;

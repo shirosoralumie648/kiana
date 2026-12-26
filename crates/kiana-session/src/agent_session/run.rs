@@ -103,6 +103,15 @@ impl Core {
             return Err(AgentSessionError::CompactionInProgress);
         }
         let streaming = self.is_agent_run_active.load(Ordering::SeqCst);
+        let direct_memory_intent = !streaming
+            && replay_session_id.is_none()
+            && options.source != Some(InputSource::Extension)
+            && options.images.as_ref().is_none_or(Vec::is_empty)
+            && !text.trim_start().starts_with('/')
+            && lock(&self.replay_seed).is_none()
+            && !self.on_pm_home()
+            && !self.is_pm();
+        let raw_memory_text = direct_memory_intent.then(|| text.clone());
         // Only the original, unexpanded text of a manual Home turn is eligible.
         let home_input = (!streaming
             && replay_session_id.is_none()
@@ -173,6 +182,14 @@ impl Core {
         };
         if deliver_while_streaming {
             return self.queue_streaming_prompt(expanded, current_images, &options);
+        }
+        if let Some(raw) = raw_memory_text
+            && self.handle_explicit_memory_intent(&raw).await
+        {
+            if let Some(preflight) = &preflight {
+                preflight(PromptDisposition::Handled);
+            }
+            return Ok(());
         }
         if ide_cancel
             .as_ref()
@@ -490,8 +507,8 @@ impl Core {
         } else {
             recall_query.as_deref()
         };
-        if let Some(memory) = &self.memory
-            && let Some(content) = self.recall_for_turn(memory, query).await?
+        if let Some(memory) = self.active_memory()
+            && let Some(content) = self.recall_for_turn(&memory, query).await?
         {
             let memory_message = AgentMessage::Standard(Message::User(UserMessage {
                 role: UserRole::User,

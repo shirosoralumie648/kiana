@@ -15,6 +15,7 @@ use kiana_tools::read::{
     FILE_UNCHANGED_STUB, PriorReadStatus, ReadStateRegistry, ReadTextSettings, ReadToolOptions,
     create_read_tool_definition,
 };
+use kiana_tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -201,13 +202,40 @@ async fn read_line_numbers() {
 #[test]
 fn read_description_uses_the_selected_text_limits() {
     let temp = TempDir::new().unwrap();
+    let default = definition(&temp, ReadTextSettings::default());
+    assert!(default.description.contains(&format!(
+        "{DEFAULT_MAX_LINES} lines or {}KB",
+        DEFAULT_MAX_BYTES / 1024
+    )));
     for numbers in [false, true] {
         let options = settings(json!({"lineNumbers": numbers, "maxOutputBytes": 8192}));
         let tool = definition(&temp, options);
-        assert!(tool.description.contains("8192 bytes"));
+        assert!(tool.description.contains("2000 lines or 8192 bytes"));
         assert!(!tool.description.contains("50KB"));
         assert_eq!(tool.description.contains("after the first TAB"), numbers);
     }
+    let token_limited = definition(&temp, settings(json!({"maxOutputTokens": 2})));
+    assert!(token_limited.description.contains("2000 lines or 8 bytes"));
+    assert!(!token_limited.description.contains("50KB"));
+}
+
+#[tokio::test]
+async fn read_line_limit_page_reports_total_and_next_offset() {
+    let temp = TempDir::new().unwrap();
+    let source = (1..=2001)
+        .map(|line| format!("line {line:04}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(temp.path().join("many.txt"), &source).unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+    let first = text_output(&read(&tool, &temp, json!({"path": "many.txt"})).await);
+    assert!(first.starts_with("1\tline 0001"));
+    assert!(
+        first.ends_with("\n\n[Showing lines 1-2000 of 2001. Use offset=2001 to continue.]"),
+        "{first}"
+    );
+    let last = text_output(&read(&tool, &temp, json!({"path": "many.txt", "offset": 2001})).await);
+    assert_eq!(last, "2001\tline 2001");
 }
 
 #[tokio::test]
@@ -330,9 +358,14 @@ async fn read_size_limits() {
     );
     let result = read(&bytes, &temp, json!({"path": "size.txt"})).await;
     assert_eq!(result.is_error, None);
-    assert_eq!(
-        text_output(&result),
-        format!("{}\n\n[... truncated ...]", "中".repeat(341))
+    let text = text_output(&result);
+    assert!(text.starts_with(&"中".repeat(341)));
+    assert!(text.contains(
+        "Showing lines 1-1 of 1 (1.0KB limit). Read another byte slice of line 1 before offset=2."
+    ));
+    assert!(
+        text.contains("Line 1 is 1.2KB. This page showed its first 1023 bytes"),
+        "{text}"
     );
     assert_eq!(result.details["truncation"]["maxBytes"], 1024);
     assert_eq!(result.details["truncation"]["outputBytes"], 1023);
