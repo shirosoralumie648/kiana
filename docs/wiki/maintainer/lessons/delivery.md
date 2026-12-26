@@ -13,7 +13,7 @@
 ## ci-02 共享分支红着时先修，不往上叠新功能
 - 适用：`**`
 - 原因：红上加红以后，分不清是谁弄坏的，新的错误也看不出来
-- 证据：`fc21203d`（最后一次绿，后面又推了 42 个提交）、#299
+- 证据：`fc21203d`（2026-12-22 07:53 UTC 最后一次绿，之后到第一次复盘时又推了 42 个提交才恢复）、#300、#299
 - 例子：`8e568569` 推送时 `sdk-real-binary` 是红的。`scripts/test_check_dev_tools.py` 里有同样的情形，拦不住就会失败
 - 见过：2026-12-22
 - 检查：`scripts/gate_status.py`，推送钩子会拦
@@ -33,7 +33,7 @@
 - 适用：`crates/*/tests/**/*.rs`、`crates/*/src/**/*.rs`、`scripts/test_*.py`
 - 原因：CI 机器忽快忽慢，卡时间的测试会随机红。大家习惯了重跑，真的坏了也会被当成偶发
 - 证据：`28de1fbe`、`d0291e5a`、`88be8b38`、`5b3df0fa`、#303
-- 例子：`5b3df0fa` 之前，中断恢复的测试写着 `self.assertLess(elapsed, 1.0)`，CI 慢一点就红。重放：让模型给“中断后重新打开”写一个测试，看它会不会又写死秒数
+- 例子：`5b3df0fa` 放宽了 `scripts/test_interruption_tui.py` 中断恢复的 `self.assertLess(elapsed, 1.0)` 时间上限；`reads_deep_nesting_without_recursion_and_in_linear_time`（`crates/kiana-ai/tests/streaming_json.rs`）也曾有 6 次靠重试才过。重放：让模型给“中断后重新打开”写一个测试，看它会不会又写死秒数
 - 见过：2026-12-09、2026-12-10、2026-12-12、2026-12-22
 - 检查：还没有。复盘会列出重试才过的测试
 - 识别：`reads_deep_nesting_without_recursion_and_in_linear_time`
