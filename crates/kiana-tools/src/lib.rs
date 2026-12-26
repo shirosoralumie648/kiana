@@ -150,6 +150,7 @@ pub mod notebook_edit;
 pub mod output_accumulator;
 pub mod path_utils;
 pub mod pdf;
+mod placeholder_guard;
 pub mod powershell;
 pub mod read;
 pub mod remote;

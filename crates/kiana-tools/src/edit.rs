@@ -597,6 +597,17 @@ impl ToolDefinitionExecute for EditExecute {
                 if let Some(record) = &record {
                     check_edit_coverage(record, &plan, &real_path)?;
                 }
+                if let Err(message) = crate::placeholder_guard::reject_new_placeholders(
+                    &real_path,
+                    &normalized_content,
+                    &plan.new_content,
+                ) {
+                    return Err(AgentToolError {
+                        message,
+                        name: Some("EditError".to_string()),
+                        stack: None,
+                    });
+                }
                 throw_if_aborted()?;
 
                 // 恢复 BOM 与检测到的行尾风格后整文件写回。

@@ -567,6 +567,15 @@ impl ApplyPatchExecute {
             if entry.original == entry.current && !matches!(entry.change, ChangeKind::MoveTo) {
                 continue;
             }
+            if let Some(new_text) = &entry.current
+                && let Err(message) = crate::placeholder_guard::reject_new_placeholders(
+                    Path::new(&entry.display_path),
+                    entry.original.as_deref().unwrap_or(""),
+                    new_text,
+                )
+            {
+                return Err(ApplyPatchError::Apply(message));
+            }
             let diff = generate_unified_patch(
                 &entry.display_path,
                 &normalize_to_lf(&old_text),

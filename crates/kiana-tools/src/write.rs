@@ -54,7 +54,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
-use kiana_ai::types::{ConstrainedSampling, JsonValue, TextContent, TextKind, UserContentBlock};
+use kiana_ai::types::{ConstrainedSampling, JsonValue};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, WriteToolInput};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_sandbox::ExecutionPolicy;
@@ -476,15 +476,19 @@ impl ToolDefinitionExecute for WriteExecute {
                     crate::atomic_write::reject_terminal_link(&absolute_path)
                         .map_err(operation_error)?;
                 }
-                self.operations
-                    .write_file(&real_path, &content)
-                    .await
-                    .map_err(operation_error)?;
+                let extra = crate::placeholder_guard::guarded_write_file(
+                    &*self.operations,
+                    &real_path,
+                    &content,
+                    prior_hash.is_some() && remote.is_none(),
+                )
+                .await?;
                 // 写成功后旧读快照立即失效；用写出的字节建立新基线（见 read 模块文档）。
                 read_state.record_write(&real_path, content.as_bytes(), true);
                 check_abort(signal)?;
 
-                let mut result = written_result(&path, fallback);
+                let mut result =
+                    crate::placeholder_guard::build_write_result(&path, fallback, &extra);
                 crate::lsp::edit_diagnostics::append_diagnostics(
                     self.diagnostics_on_edit.as_ref(),
                     &mut result,
@@ -506,24 +510,6 @@ impl ToolDefinitionExecute for WriteExecute {
                     .map_err(operation_error)?
             }
         })
-    }
-}
-
-fn written_result(path: &str, fallback: Option<&'static str>) -> AgentToolResult<JsonValue> {
-    AgentToolResult {
-        content: vec![UserContentBlock::Text(TextContent {
-            kind_text: TextKind::Text,
-            text: format!("Successfully wrote to {path}"),
-            text_signature: None,
-        })],
-        details: fallback.map_or(
-            JsonValue::Null,
-            |reason| serde_json::json!({ "diffFallback": reason }),
-        ),
-        structured_content: None,
-        usage: None,
-        is_error: None,
-        terminate: None,
     }
 }
 
