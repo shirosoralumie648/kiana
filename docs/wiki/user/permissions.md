@@ -6,7 +6,7 @@
 
 ## 内置只读工具
 
-查询内置用户文档的 `internal_docs` 工具在权限层按只读（`Read`）分类，不读写任何文件路径，因此在 `default`、`workspace`、`read-only` 和 `accept-edits` 模式下都直接放行（显式的 Deny/Ask 规则仍然优先）。
+内置 `internal-docs` 扩展注册的 `internal_docs` 工具在权限层按只读（`Read`）分类，不读写任何文件路径，因此在 `default`、`workspace`、`read-only` 和 `accept-edits` 模式下都直接放行（显式的 Deny/Ask 规则仍然优先）。该豁免只认经校验的内置扩展来源；SDK 或其它扩展注册的同名 `internal_docs` 工具按普通 `Other` 工具处理，不会自动放行。
 
 ## 快速开始
 

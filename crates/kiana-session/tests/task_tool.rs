@@ -1323,7 +1323,6 @@ async fn explore_thoroughness_and_builtin_prompts_reach_child_requests() {
 }
 
 #[test]
-#[test]
 fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
     use kiana_policy::{PermissionMode, PermissionPolicy, RuleDecision};
     use serde_json::json;
@@ -1343,6 +1342,7 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
             .map(kiana_session::subagent::CanonicalToolId::parse)
             .collect::<Vec<_>>(),
     );
+    let bundled = ["git_status".to_owned(), "git_diff".to_owned()];
     let context = kiana_session::subagent::SubagentPermissionContext::new(
         None,
         PermissionMode::Default,
@@ -1351,7 +1351,8 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
         tools.clone(),
         Vec::new(),
         kiana_session::subagent::SubagentApprovalMode::Headless,
-    );
+    )
+    .with_bundled_extension_tools(bundled.clone());
     for tool in ["git_status", "git_diff"] {
         assert!(context.evaluate(&request(tool)).is_allow(), "{tool}");
     }
@@ -1359,7 +1360,23 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
         assert!(context.evaluate(&request(tool)).is_deny(), "{tool}");
     }
 
-    // 不在 allowlist 或被 disallowedTools 排除时不注入规则、也不能调用。
+    // 只有确认来自内置扩展工厂的同名工具才能自动放行；SDK/扩展注册的同名工具按普通
+    // `Other` 工具处理，headless 只读子代理里被拒绝。
+    let unverified = kiana_session::subagent::SubagentPermissionContext::new(
+        None,
+        PermissionMode::Default,
+        Some(PermissionMode::ReadOnly),
+        cwd.clone(),
+        tools.clone(),
+        Vec::new(),
+        kiana_session::subagent::SubagentApprovalMode::Headless,
+    )
+    .with_bundled_extension_tools(["unrelated_tool".to_owned()]);
+    for tool in ["git_status", "git_diff"] {
+        assert!(unverified.evaluate(&request(tool)).is_deny(), "{tool}");
+    }
+
+    // 不在 allowlist 或被 disallowedTools 排除时不能调用。
     let narrowed = kiana_session::subagent::SubagentPermissionContext::new(
         None,
         PermissionMode::Default,
@@ -1370,11 +1387,12 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
         ]),
         vec![kiana_session::subagent::ToolPattern::new("git_diff")],
         kiana_session::subagent::SubagentApprovalMode::Headless,
-    );
+    )
+    .with_bundled_extension_tools(bundled.clone());
     assert!(narrowed.evaluate(&request("git_diff")).is_deny());
     assert!(narrowed.evaluate(&request("git_status")).is_deny());
 
-    // 父策略的显式 Deny / Ask 规则优先于注入的普通 Allow。
+    // 父策略的显式 Deny / Ask 规则优先于内置 Git 审查工具的自动放行。
     let mut parent_policy = PermissionPolicy::new(PermissionMode::ReadOnly, cwd.clone());
     parent_policy
         .rules
@@ -1391,7 +1409,8 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
         tools,
         Vec::new(),
         kiana_session::subagent::SubagentApprovalMode::Headless,
-    );
+    )
+    .with_bundled_extension_tools(bundled);
     assert!(denied_by_parent.evaluate(&request("git_diff")).is_deny());
     assert!(denied_by_parent.evaluate(&request("git_status")).is_allow());
 }

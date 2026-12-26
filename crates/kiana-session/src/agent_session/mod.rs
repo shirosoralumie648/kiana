@@ -601,6 +601,10 @@ pub(crate) struct Core {
     tool_registry: Mutex<IndexMap<String, AgentTool>>,
     /// 来自扩展/SDK 的工具名（可能覆盖内建名）。权限层据此判定「不能凭名字自动放行」。
     custom_tool_names: Mutex<HashSet<String>>,
+    /// 其中已确认来自内置扩展（`builtin:<name>` 来源）的工具名。只有这份名单里的
+    /// `internal_docs` 能获得内建只读豁免，`git_diff`/`git_status` 也只在这份名单里
+    /// 才参与子代理只读审查自动放行。
+    bundled_extension_tools: Mutex<HashSet<String>>,
     /// 扩展在派发期间调用 `refreshTools()` 时置位；真正的刷新推迟到安全的读取点，
     /// 避免重入 `kiana-extensions` 正在可变借用的扩展表（regression #5109）。
     pending_tool_refresh: AtomicBool,

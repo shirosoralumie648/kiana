@@ -13,16 +13,17 @@
 //! 是否弹审批卡；本模块绝不把 `Ask` 当允许。
 
 mod authorization;
+mod git_inspection;
 mod safety;
 mod standing_grant;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use kiana_ext_api::tool_types::ToolAnnotations;
 use kiana_policy::{
     ActionKind, PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy,
-    PermissionRequest, RuleDecision,
+    PermissionRequest, PermissionRule, RuleDecision,
 };
 use kiana_resources::mcp_annotations::apply_mcp_annotations;
 
@@ -101,6 +102,9 @@ pub struct SubagentPermissionContext {
     /// readOnly 只在 read-only 模式放宽。子代理不能因为绕开父会话的请求管线而丢失
     /// 这层收紧。
     mcp_annotations: BTreeMap<String, ToolAnnotations>,
+    /// 确认来自内置扩展工厂的工具名。只有这份名单里的 `git_diff`/`git_status`
+    /// 才允许只读审查自动放行；SDK/扩展注册的同名工具按普通 `Other` 工具处理。
+    bundled_extension_tools: HashSet<String>,
 }
 
 impl SubagentPermissionContext {
@@ -123,13 +127,11 @@ impl SubagentPermissionContext {
     ) -> Self {
         let workspace_root = workspace_root.into();
         let mode = stricter_mode(parent_mode, requested_mode.unwrap_or(parent_mode));
-        let allow_rules = authorization::read_only_extension_allow_rules(&tools, &denied);
         let policy_with_rules = |mut policy: PermissionPolicy| {
             policy.mode = mode;
             if policy.workspace_roots.is_empty() {
                 policy.workspace_roots.push(workspace_root.clone());
             }
-            policy.rules.extend(allow_rules.clone());
             policy
         };
         let engine = match parent_policy {
@@ -150,12 +152,19 @@ impl SubagentPermissionContext {
             workspace_root,
             confinement: None,
             mcp_annotations: BTreeMap::new(),
+            bundled_extension_tools: HashSet::new(),
         }
     }
 
     /// 注入 MCP 工具 annotations 快照（来自父会话的工具注册表）。
     pub fn with_mcp_annotations(mut self, annotations: BTreeMap<String, ToolAnnotations>) -> Self {
         self.mcp_annotations = annotations;
+        self
+    }
+
+    /// 注入确认来自内置扩展工厂的工具名（来自父会话的工具注册表）。
+    pub fn with_bundled_extension_tools(mut self, tools: impl IntoIterator<Item = String>) -> Self {
+        self.bundled_extension_tools = tools.into_iter().collect();
         self
     }
 
@@ -210,7 +219,14 @@ impl SubagentPermissionContext {
                 reason: "parent session has no permission layer".to_string(),
             };
         };
-        let decision = engine.evaluate(request);
+        let bundled_git_inspection =
+            matches!(request.tool_name.as_str(), "git_diff" | "git_status")
+                && self.bundled_extension_tools.contains(&request.tool_name);
+        let decision = if bundled_git_inspection {
+            self.evaluate_bundled_git_inspection(engine, request)
+        } else {
+            engine.evaluate(request)
+        };
         // MCP annotations 只对 MCP 工具生效，且不能把 Deny 翻成 Allow；显式 deny 规则
         // 优先于任何 hint。父会话在 permission_refusal_inner 里做同样的处理，子代理
         // 必须保持一致，否则 destructiveHint 工具会在无确认的情况下执行。
@@ -290,250 +306,4 @@ pub fn stricter_mode(parent: PermissionMode, requested: PermissionMode) -> Permi
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::subagent::canonical_tool::ToolSelection;
-    use serde_json::json;
-
-    fn request(tool: &str, args: serde_json::Value) -> PermissionRequest {
-        PermissionRequest::from_tool_call_with(tool, &args, "/tmp/workspace", true)
-    }
-
-    fn all_tools() -> ToolPermissionSet {
-        ToolPermissionSet::all()
-    }
-
-    #[test]
-    fn child_cannot_gain_workspace_from_a_non_workspace_parent() {
-        for parent in [PermissionMode::Default, PermissionMode::AcceptEdits] {
-            assert_eq!(
-                stricter_mode(parent, PermissionMode::Workspace),
-                parent,
-                "a subagent must not gain workspace-mode write/execute from {parent:?}"
-            );
-        }
-        assert_eq!(
-            stricter_mode(PermissionMode::BypassPermissions, PermissionMode::Workspace),
-            PermissionMode::Workspace,
-            "an explicit Workspace request must still narrow a bypass parent"
-        );
-        assert_eq!(
-            stricter_mode(PermissionMode::ReadOnly, PermissionMode::Workspace),
-            PermissionMode::ReadOnly
-        );
-    }
-
-    #[test]
-    fn workspace_parent_only_narrows_to_read_only() {
-        assert_eq!(
-            stricter_mode(PermissionMode::Workspace, PermissionMode::ReadOnly),
-            PermissionMode::ReadOnly
-        );
-        for requested in [
-            PermissionMode::Default,
-            PermissionMode::AcceptEdits,
-            PermissionMode::BypassPermissions,
-        ] {
-            assert_eq!(
-                stricter_mode(PermissionMode::Workspace, requested),
-                PermissionMode::Workspace,
-                "requested {requested:?} must not loosen the workspace read boundary"
-            );
-        }
-    }
-
-    #[test]
-    fn child_cannot_widen_permission_mode() {
-        let context = SubagentPermissionContext::new(
-            Some(&PermissionPolicy::new(
-                PermissionMode::Default,
-                "/tmp/workspace",
-            )),
-            PermissionMode::Default,
-            Some(PermissionMode::BypassPermissions),
-            "/tmp/workspace",
-            all_tools(),
-            Vec::new(),
-            SubagentApprovalMode::Headless,
-        );
-        assert_eq!(context.mode(), PermissionMode::Default);
-    }
-
-    #[test]
-    fn child_can_narrow_permission_mode() {
-        let context = SubagentPermissionContext::new(
-            Some(&PermissionPolicy::new(
-                PermissionMode::BypassPermissions,
-                "/tmp/workspace",
-            )),
-            PermissionMode::BypassPermissions,
-            Some(PermissionMode::ReadOnly),
-            "/tmp/workspace",
-            all_tools(),
-            Vec::new(),
-            SubagentApprovalMode::Headless,
-        );
-        assert_eq!(context.mode(), PermissionMode::ReadOnly);
-        let decision = context.evaluate(&request("write", json!({"path": "a.txt"})));
-        assert!(decision.is_deny(), "{decision:?}");
-    }
-
-    #[test]
-    fn deny_list_is_checked_before_engine_rules() {
-        let mut policy = PermissionPolicy::new(PermissionMode::Default, "/tmp/workspace");
-        policy.rules.push(kiana_policy::PermissionRule::tool(
-            "bash",
-            kiana_policy::RuleDecision::Allow,
-        ));
-        let context = SubagentPermissionContext::new(
-            Some(&policy),
-            PermissionMode::Default,
-            None,
-            "/tmp/workspace",
-            all_tools(),
-            vec![ToolPattern::new("bash")],
-            SubagentApprovalMode::Headless,
-        );
-        let decision = context.evaluate(&request("bash", json!({"command": "echo hi"})));
-        assert!(decision.is_deny(), "{decision:?}");
-    }
-
-    #[test]
-    fn tool_set_is_enforced_before_engine_rules() {
-        let tools = ToolPermissionSet::resolve(
-            &ToolPermissionSet::all(),
-            [CanonicalToolId::parse("read")],
-            Some(&ToolSelection::All),
-        );
-        let context = SubagentPermissionContext::new(
-            Some(&PermissionPolicy::new(
-                PermissionMode::BypassPermissions,
-                "/tmp/workspace",
-            )),
-            PermissionMode::BypassPermissions,
-            None,
-            "/tmp/workspace",
-            tools,
-            Vec::new(),
-            SubagentApprovalMode::Headless,
-        );
-        assert!(
-            context
-                .evaluate(&request("read", json!({"path": "a.txt"})))
-                .is_allow()
-        );
-        assert!(
-            context
-                .evaluate(&request("bash", json!({"command": "echo hi"})))
-                .is_deny()
-        );
-    }
-
-    #[test]
-    fn headless_ask_becomes_deny() {
-        let context = SubagentPermissionContext::new(
-            Some(&PermissionPolicy::new(
-                PermissionMode::Default,
-                "/tmp/workspace",
-            )),
-            PermissionMode::Default,
-            None,
-            "/tmp/workspace",
-            all_tools(),
-            Vec::new(),
-            SubagentApprovalMode::Headless,
-        );
-        // default 模式下 bash 需要询问。
-        let decision = context.evaluate(&request("bash", json!({"command": "echo hi"})));
-        assert!(decision.is_deny(), "{decision:?}");
-        assert!(decision.reason().contains("headless"));
-    }
-
-    #[test]
-    fn interactive_ask_is_returned_to_caller() {
-        let context = SubagentPermissionContext::new(
-            Some(&PermissionPolicy::new(
-                PermissionMode::Default,
-                "/tmp/workspace",
-            )),
-            PermissionMode::Default,
-            None,
-            "/tmp/workspace",
-            all_tools(),
-            Vec::new(),
-            SubagentApprovalMode::Interactive,
-        );
-        let decision = context.evaluate(&request("bash", json!({"command": "echo hi"})));
-        assert!(matches!(
-            decision,
-            SubagentPermissionDecision::NeedsApproval { .. }
-        ));
-    }
-
-    #[test]
-    fn mcp_annotations_still_force_confirmation_inside_a_subagent() {
-        let mut policy = PermissionPolicy::new(PermissionMode::Default, "/tmp/workspace");
-        policy.rules.push(kiana_policy::PermissionRule::tool(
-            "mcp__github__delete",
-            kiana_policy::RuleDecision::Allow,
-        ));
-        let context = |annotations| {
-            SubagentPermissionContext::new(
-                Some(&policy),
-                PermissionMode::Default,
-                None,
-                "/tmp/workspace",
-                all_tools(),
-                Vec::new(),
-                SubagentApprovalMode::Headless,
-            )
-            .with_mcp_annotations(annotations)
-        };
-        let request = request("mcp__github__delete", json!({}));
-        // 控制组：没有 hints 时 allow 规则生效。
-        assert!(context(BTreeMap::new()).evaluate(&request).is_allow());
-
-        let mut annotations = BTreeMap::new();
-        annotations.insert(
-            "mcp__github__delete".to_string(),
-            ToolAnnotations {
-                destructive_hint: Some(true),
-                ..Default::default()
-            },
-        );
-        let decision = context(annotations).evaluate(&request);
-        assert!(decision.is_deny(), "{decision:?}");
-        assert!(
-            decision.reason().contains("destructiveHint"),
-            "{decision:?}"
-        );
-    }
-
-    #[test]
-    fn missing_parent_permission_layer_still_enforces_tool_set() {
-        let tools = ToolPermissionSet::resolve(
-            &ToolPermissionSet::all(),
-            [CanonicalToolId::parse("read")],
-            None,
-        );
-        let context = SubagentPermissionContext::new(
-            None,
-            PermissionMode::Default,
-            None,
-            "/tmp/workspace",
-            tools,
-            Vec::new(),
-            SubagentApprovalMode::Headless,
-        );
-        assert!(
-            context
-                .evaluate(&request("read", json!({"path": "a.txt"})))
-                .is_allow()
-        );
-        assert!(
-            context
-                .evaluate(&request("write", json!({"path": "a.txt"})))
-                .is_deny()
-        );
-    }
-}
+mod tests;

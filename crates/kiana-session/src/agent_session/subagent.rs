@@ -128,11 +128,11 @@ impl AgentSession {
         context.get_api_key = self.core.agent.get_api_key();
         context.shared_budget = self.core.agent.budget();
         context.output_language = Some(self.output_language());
-        context.custom_tools = lock(&self.core.custom_tool_names).iter().cloned().collect();
+        self.core.flush_pending_tool_refresh();
+        (context.custom_tools, context.bundled_extension_tools) = self.core.subagent_tool_names();
         context.shell_command_prefix = self.settings_manager().get_shell_command_prefix();
         // MCP annotations 是权限决策的一部分：子代理走自己的权限上下文，必须拿到
         // 同一份 hints，否则 destructive/openWorld 工具会绕过强制确认。
-        self.core.flush_pending_tool_refresh();
         context.mcp_annotations = lock(&self.core.tool_definitions)
             .iter()
             .filter_map(|(name, entry)| {

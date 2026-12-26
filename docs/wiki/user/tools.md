@@ -55,7 +55,7 @@ kiana --no-builtin-tools
 
 `web_fetch` 与 `web_search` 不是内建工具，而是由 `web-tools` 内联扩展注册的扩展工具，默认激活规则见[Web 工具](#web-工具)。
 
-`internal_docs` 由内置的 `internal-docs` 内联扩展注册，默认激活，用于离线查询编译进程序的用户文档（与当前程序版本一致）。参数有 `topic`（主题名，如 `mcp`、`keybindings`、`permissions`，可带 `.md`）、`query`（关键词或问题，不传 `topic` 时按内容搜索）、`offset` 和 `max_chars`（长文分页）；`topic` 和 `query` 都不传时列出全部可查阅的主题。它只读内存里的内置文档、不访问磁盘也不联网。
+`internal_docs` 由内置的 `internal-docs` 内联扩展注册，默认激活，用于离线查询编译进程序的用户文档（与当前程序版本一致）。参数有 `topic`（主题名，如 `mcp`、`keybindings`、`permissions`，可带 `.md`）、`query`（关键词或问题，不传 `topic` 时按内容搜索）、`offset` 和 `max_chars`（长文分页）；`topic` 和 `query` 都不传时列出全部可查阅的主题。它只读内存里的内置文档、不访问磁盘也不联网。只有这个内置实现按只读工具放行；SDK 或其它扩展注册的同名 `internal_docs` 工具不获得该权限分类。
 
 ### 工具名与匹配规则
 

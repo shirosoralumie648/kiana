@@ -104,7 +104,10 @@ pub use policy::{
 pub use read_only::{
     ReadOnlyShellConfig, ReadOnlyShellDecision, ReadOnlyShellDenyReason, classify_read_only_shell,
 };
-pub use request::{ActionKind, PERMISSION_PATHS_ARG, PermissionRequest, resolve_permission_path};
+pub use request::{
+    ActionKind, PERMISSION_PATHS_ARG, PermissionRequest, resolve_literal_relative_path,
+    resolve_permission_path,
+};
 pub use rule_parse::{
     RuleDiagnostic, RuleDisposition, RuleParseOutcome, RuleSeverity, parse_rule_spec,
 };
