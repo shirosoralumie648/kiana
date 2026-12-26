@@ -1,4 +1,4 @@
-//! 第 9 周：请求策略在发网络前执行（能力门/预检）。
+//! 第 9 周：请求策略在发网络前执行（图片换成说明/预检）。
 //!
 //! 前半部分直接调用内建 `stream_simple_stream_fn`；最后一个测试走完整
 //! `AgentSession` + **自定义 stream_fn**（SDK/嵌入路径），验证
@@ -6,8 +6,8 @@
 
 use crate::common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common::{HarnessOptions, create_harness, run};
 use kiana_agent_core::types::BoxFuture;
@@ -66,10 +66,28 @@ fn normalized(messages: Vec<Message>) -> kiana_ai::types::TranscriptContext {
     })
 }
 
-/// 文本模型收到图片：能力门在 HTTP 前返回 `Unsupported`，请求数为 0。
+/// 记下发出去的请求正文，然后报网络错误。
+#[derive(Default)]
+struct RecordingClient {
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl HttpClient for RecordingClient {
+    fn execute<'a>(
+        &'a self,
+        request: HttpRequest,
+        _signal: Option<&'a CancellationToken>,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        let body = String::from_utf8(request.body.unwrap_or_default()).expect("UTF-8 body");
+        self.bodies.lock().unwrap().push(body);
+        Box::pin(async { Err(HttpError::new("recorded")) })
+    }
+}
+
+/// 文本模型收到图片：照常发请求，图片换成一句说明，图片数据不发出去（#244）。
 #[tokio::test]
-async fn unsupported_vision_fails_before_any_http_request() {
-    let calls = Arc::new(AtomicUsize::new(0));
+async fn text_only_model_gets_a_note_instead_of_the_image() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
     let context = normalized(vec![user_message(UserContent::Blocks(vec![
         UserContentBlock::Image(ImageContent {
             kind_image: ImageKind::Image,
@@ -78,16 +96,19 @@ async fn unsupported_vision_fails_before_any_http_request() {
         }),
     ]))]);
     let mut options = SimpleStreamOptions::default();
-    options.base.fetch = Some(Arc::new(CountingClient {
-        calls: Arc::clone(&calls),
+    options.base.fetch = Some(Arc::new(RecordingClient {
+        bodies: Arc::clone(&bodies),
     }));
     options.base.api_key = Some("fake".to_string());
-    let error = match stream_simple_stream_fn()(text_model(), context, Some(options)).await {
-        Ok(_) => panic!("vision must be rejected before dispatch"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind, kiana_ai::AiErrorKind::Unsupported, "{error:?}");
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    options.base.max_retries = Some(0);
+    let stream = stream_simple_stream_fn()(text_model(), context, Some(options))
+        .await
+        .expect("an image must not block a text-only model");
+    stream.result().await.expect("stream result");
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("当前模型看不到"), "{}", bodies[0]);
+    assert!(!bodies[0].contains("AAAA"), "{}", bodies[0]);
 }
 
 /// 超窗上下文：预检在 HTTP 前返回 typed `ContextWindowExceeded`，请求数为 0。
@@ -125,7 +146,6 @@ async fn session_wrapper_applies_policy_to_custom_stream_fn() {
     };
     use kiana_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
     use kiana_ai::types::{AssistantMessageEvent, DoneReason};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn message_stream(text: &str) -> AssistantMessageEventStream {
