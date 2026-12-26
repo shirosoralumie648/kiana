@@ -47,6 +47,12 @@ class MemoryStore:
         self.written.append(path.name)
 
 
+def ed25519_pair():
+    pem = openssl("genpkey", "-algorithm", "Ed25519")
+    key = openssl("pkey", "-pubout", "-outform", "DER", data=pem)[-32:].hex()
+    return pem, key
+
+
 class CatalogTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -168,11 +174,12 @@ class CatalogTest(unittest.TestCase):
                 "AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret"}
         summary = self.root / "summary.md"
 
-        def run(env):
+        def run(env, store=None):
             # GitHub passes a setting nobody saved as an empty string.
             env = {name: "" for name in full} | {"CATALOG_R2_BUCKET": "kiana-model-catalog",
                                                 "GITHUB_STEP_SUMMARY": str(summary), "PATH": os.environ["PATH"]} | env
-            printed, store = io.StringIO(), MemoryStore()
+            printed = io.StringIO()
+            store = store if store is not None else MemoryStore()
             with patch.dict(os.environ, env, clear=True), patch("tool.R2", return_value=store), \
                     patch("sys.argv", ["tool.py", "publish", "--data", str(self.catalog.path)]), \
                     contextlib.redirect_stdout(printed):
@@ -187,12 +194,141 @@ class CatalogTest(unittest.TestCase):
         for name in full:
             with self.assertRaisesRegex(ValueError, "配置不全.*" + tool.SETTINGS[name]):
                 run({other: value for other, value in full.items() if other != name})
-        with self.assertRaisesRegex(ValueError, "does not match"):
-            run(full | {"CATALOG_PUBLIC_KEY": "0" * 64})
+        store = MemoryStore()
+        with self.assertRaises(ValueError) as caught:
+            run(full | {"CATALOG_PUBLIC_KEY": "0" * 64}, store=store)
+        message = str(caught.exception)
+        self.assertIn("CATALOG_SIGNING_KEY", message)
+        self.assertIn("KIANA_CATALOG_PUBLIC_KEY", message)
+        self.assertNotIn("0" * 64, message)
+        self.assertEqual(store.written, [])
         said, store = run(full)
         self.assertIn("Published", said)
         self.assertNotIn("::notice", said)
         self.assertEqual(store.written[-1], MANIFEST)
+
+    def publish_settings(self, pem, key, **extra):
+        return {"CATALOG_SIGNING_KEY": pem.decode() if isinstance(pem, bytes) else pem,
+                "CATALOG_PUBLIC_KEY": key, "CATALOG_R2_ACCOUNT": "a" * 32,
+                "AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret"} | extra
+
+    def run_publish(self, settings, store=None, summary=None, fresh=True):
+        summary = summary or (self.root / "summary.md")
+        if fresh and summary.exists():
+            summary.unlink()
+        env = {name: "" for name in tool.SETTINGS} | {
+            "CATALOG_R2_BUCKET": "kiana-model-catalog",
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "PATH": os.environ["PATH"],
+        } | settings
+        printed = io.StringIO()
+        store = store if store is not None else MemoryStore()
+        with patch.dict(os.environ, env, clear=True), patch("tool.R2", return_value=store), \
+                patch("sys.argv", ["tool.py", "publish", "--data", str(self.catalog.path)]), \
+                contextlib.redirect_stdout(printed):
+            tool.main()
+        return printed.getvalue(), store, summary
+
+    def test_public_key_must_be_raw_hex_before_signing(self):
+        pem, _ = ed25519_pair()
+        text = pem.decode()
+        store = MemoryStore()
+        with patch("publish.openssl") as openssl_mock, patch("tool.package") as package_mock:
+            with self.assertRaises(ValueError) as caught:
+                self.run_publish(self.publish_settings(pem, text), store=store)
+        message = str(caught.exception)
+        self.assertIn("KIANA_CATALOG_PUBLIC_KEY", message)
+        self.assertIn("64 位小写十六进制", message)
+        self.assertIn(f"现在是 {len(text)} 个字符", message)
+        self.assertNotIn("-----BEGIN", message)
+        self.assertNotIn(text.splitlines()[1][:16], message)
+        openssl_mock.assert_not_called()
+        package_mock.assert_not_called()
+        self.assertEqual(store.written, [])
+
+    def test_public_key_format_variants_report_length_only(self):
+        pem, key = ed25519_pair()
+        variants = {
+            "uppercase": "A" * 64,
+            "short": key[:-1],
+            "trailing newline": key + "\n",
+            "leading space": " " + key,
+            "trailing space": key + " ",
+            "both spaces": " " + key + " ",
+        }
+        for label, value in variants.items():
+            with self.subTest(label=label):
+                store = MemoryStore()
+                with patch("publish.openssl") as openssl_mock:
+                    with self.assertRaises(ValueError) as caught:
+                        self.run_publish(self.publish_settings(pem, value), store=store)
+                message = str(caught.exception)
+                self.assertIn("KIANA_CATALOG_PUBLIC_KEY", message)
+                self.assertIn("64 位小写十六进制", message)
+                self.assertIn(f"现在是 {len(value)} 个字符", message)
+                self.assertNotIn(value, message)
+                openssl_mock.assert_not_called()
+                self.assertEqual(store.written, [])
+
+    def test_mismatched_keypair_fails_before_signing(self):
+        pem, key = ed25519_pair()
+        _, other_key = ed25519_pair()
+        store = MemoryStore()
+        with patch("publish.openssl", wraps=openssl) as openssl_mock, patch("tool.package") as package_mock:
+            with self.assertRaises(ValueError) as caught:
+                self.run_publish(self.publish_settings(pem, other_key), store=store)
+        message = str(caught.exception)
+        self.assertIn("CATALOG_SIGNING_KEY", message)
+        self.assertIn("KIANA_CATALOG_PUBLIC_KEY", message)
+        self.assertIn("对不上", message)
+        self.assertNotIn("-----BEGIN", message)
+        self.assertNotIn(pem.decode().splitlines()[1], message)
+        self.assertNotIn(other_key, message)
+        self.assertNotIn(key, message)
+        self.assertTrue(openssl_mock.called)
+        self.assertFalse(any("pkeyutl" in call.args for call in openssl_mock.call_args_list))
+        package_mock.assert_not_called()
+        self.assertEqual(store.written, [])
+
+    def test_signing_key_must_be_usable_pem(self):
+        _, key = ed25519_pair()
+        secret = "这不是一份 PEM 私钥，只是一段随便写的文字"
+        store = MemoryStore()
+        with patch("tool.package") as package_mock:
+            with self.assertRaises(ValueError) as caught:
+                self.run_publish(self.publish_settings(secret, key), store=store)
+        message = str(caught.exception)
+        self.assertIn("CATALOG_SIGNING_KEY", message)
+        self.assertIn("不是可用的无口令 Ed25519 PEM 私钥", message)
+        self.assertNotIn(secret, message)
+        package_mock.assert_not_called()
+        self.assertEqual(store.written, [])
+
+    def test_publish_reports_manifest_address_and_version_in_summary(self):
+        pem, key = ed25519_pair()
+        settings = self.publish_settings(pem, key, KIANA_DEFAULT_CLOUD_ORIGIN="https://kiana.example.org/")
+        said, store, summary = self.run_publish(settings)
+        self.assertIn("Published", said)
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("https://kiana.example.org/api/models/catalog/manifest.json", text)
+        self.assertIn(str(self.catalog.version), text)
+        said, store, summary = self.run_publish(settings, store=store, summary=summary, fresh=False)
+        self.assertIn("Already current", said)
+        text = summary.read_text(encoding="utf-8")
+        self.assertEqual(text.count("https://kiana.example.org/api/models/catalog/manifest.json"), 2)
+        self.assertIn("Already current", text)
+
+    def test_publish_summary_without_origin_does_not_invent_url(self):
+        pem, key = ed25519_pair()
+        said, _, summary = self.run_publish(self.publish_settings(pem, key))
+        self.assertIn("Published", said)
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn(str(self.catalog.version), text)
+        self.assertIn("KIANA_DEFAULT_CLOUD_ORIGIN", text)
+        self.assertNotIn("/api/models/catalog/manifest.json", text)
+        _, _, summary = self.run_publish(self.publish_settings(pem, key, CATALOG_ORIGIN="https://catalog.example.org/"))
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("https://catalog.example.org/api/models/catalog/manifest.json", text)
 
     def test_signed_publication_is_atomic_and_monotonic(self):
         pem = openssl("genpkey", "-algorithm", "Ed25519")
