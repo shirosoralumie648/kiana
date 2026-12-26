@@ -62,7 +62,7 @@ fn compact_mode_keeps_the_first_patch_lines_and_the_shell_tail() {
     }
     feed.end_tool(
         &json!({"id":7,"type":"commandExecution","status":"completed","command":"run",
-        "aggregatedOutput":"row1\nrow2\nrow3\nrow4\nrow5\nrow6\n","exitCode":0,"durationMs":10.25}),
+        "aggregatedOutput":"row1\nrow2\nrow3\nrow4\nrow5\nrow6\n\n\nCommand took 6.0 seconds","exitCode":0,"durationMs":10.25}),
     );
     let s = view(&mut feed);
     for part in [
@@ -81,6 +81,7 @@ fn compact_mode_keeps_the_first_patch_lines_and_the_shell_tail() {
         assert!(s.contains(part), "{part} missing in {s}");
     }
     assert!(!s.contains("+8") && !s.contains("row3"));
+    assert!(!s.contains("Command took"), "{s}");
     feed.toggle_tool(0, 0);
     let s = view(&mut feed);
     assert_eq!(s.matches(".txt").count(), 6);
