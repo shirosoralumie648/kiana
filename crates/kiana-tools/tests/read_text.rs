@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use file_tools_test_support::{TestContext, execute, image_blocks, text_output};
 use kiana_agent_core::AgentToolResult;
+use kiana_ai::types::{Tool, ToolCall};
+use kiana_ai::utils::validation::validate_tool_arguments;
 use kiana_ext_api::tool_types::ToolDefinition;
 use kiana_tools::read::{
     FILE_UNCHANGED_STUB, PriorReadStatus, ReadStateRegistry, ReadTextSettings, ReadToolOptions,
@@ -46,6 +48,121 @@ fn assert_failure(result: &AgentToolResult) -> String {
     let message = text_output(result);
     assert!(!message.contains('\u{fffd}'));
     message
+}
+
+/// #375 固定的 `read` 参数声明文案。
+fn fixed_read_parameters() -> Value {
+    json!({
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+            "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
+            "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
+            "limit": { "type": "number", "description": "Maximum number of lines to read" },
+            "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
+            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
+        }
+    })
+}
+
+/// 只把顶层 `properties` 键顺序倒过来，其它内容原样复制。
+fn reversed_properties(schema: &Value) -> Value {
+    let mut reordered = schema.clone();
+    let object = reordered.as_object_mut().expect("schema object");
+    let properties = object
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("properties object");
+    let mut entries: Vec<(String, Value)> = properties
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    entries.reverse();
+    let reversed: serde_json::Map<String, Value> = entries.into_iter().collect();
+    object.insert("properties".into(), Value::Object(reversed));
+    reordered
+}
+
+fn property_keys(schema: &Value) -> Vec<String> {
+    schema["properties"]
+        .as_object()
+        .expect("properties object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// 递归排序对象键，用来忽略键顺序比较两份 schema 的内容。
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map
+                .iter()
+                .map(|(key, value)| (key.clone(), canonical_json(value)))
+                .collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            Value::Object(entries.into_iter().collect())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 两份声明是否只差顶层 `properties` 的键顺序（倒序），内容完全相同。
+fn only_properties_order_differs(left: &Value, right: &Value) -> bool {
+    if canonical_json(left) != canonical_json(right) {
+        return false;
+    }
+    let (Some(left_props), Some(right_props)) = (
+        left.get("properties").and_then(Value::as_object),
+        right.get("properties").and_then(Value::as_object),
+    ) else {
+        return false;
+    };
+    let left_keys: Vec<&String> = left_props.keys().collect();
+    let right_keys: Vec<&String> = right_props.keys().collect();
+    let mut reversed = left_keys.clone();
+    reversed.reverse();
+    left_keys != right_keys && reversed == right_keys
+}
+
+fn read_declaration(definition: &ToolDefinition) -> Tool {
+    Tool {
+        name: definition.name.clone(),
+        description: definition.description.clone(),
+        parameters: definition.parameters.clone(),
+        constrained_sampling: definition.constrained_sampling.clone(),
+    }
+}
+
+fn read_args(entries: &[(&str, Value)]) -> Value {
+    Value::Object(
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect(),
+    )
+}
+
+fn read_call(args: &Value) -> ToolCall {
+    ToolCall {
+        name: "read".into(),
+        id: "call-read".into(),
+        arguments: args
+            .as_object()
+            .expect("arguments object")
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn expected_lines(start: usize, count: usize) -> String {
+    (start..start + count)
+        .map(|line| format!("{line}\tline {line:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[tokio::test]
@@ -382,5 +499,188 @@ async fn read_blocks_devices_and_aliases() {
         .await
         .expect("device read must complete promptly");
         assert!(assert_failure(&result).contains("blocked device"), "{path}");
+    }
+}
+
+/// #375：固定 `read` 声明，只倒序 `properties` 键，核对参数校验和实际读出的行。
+///
+/// 六个范围 × 两种具名参数顺序，两份声明逐对相同；漏传 `path` 两边都拒绝；
+/// 同时反证 `offset=21, limit=20` 互换后会多读第 20 行，测试能发现语义差异。
+#[tokio::test]
+async fn property_order_does_not_change_read_validation_or_lines() {
+    let temp = TempDir::new().unwrap();
+    let source: String = (1..=56).map(|line| format!("line {line:02}\n")).collect();
+    fs::write(temp.path().join("range.txt"), source).unwrap();
+
+    // 关闭重复读取折叠，避免同一范围第二次读到 FILE_UNCHANGED_STUB，影响逐对比较。
+    let base = definition(&temp, settings(json!({"unchangedStub": false})));
+    assert_eq!(base.parameters, fixed_read_parameters());
+    let reversed_schema = reversed_properties(&base.parameters);
+    assert!(only_properties_order_differs(
+        &base.parameters,
+        &reversed_schema
+    ));
+    assert_eq!(
+        property_keys(&base.parameters),
+        vec![
+            "path".to_string(),
+            "offset".to_string(),
+            "limit".to_string(),
+            "previewVersion".to_string(),
+            "pages".to_string(),
+        ]
+    );
+    assert_eq!(
+        property_keys(&reversed_schema),
+        vec![
+            "pages".to_string(),
+            "previewVersion".to_string(),
+            "limit".to_string(),
+            "offset".to_string(),
+            "path".to_string(),
+        ]
+    );
+
+    // 排除说明串错和增加必填的变体：它们不是“只差键顺序”。
+    let mut swapped_description = reversed_schema.clone();
+    swapped_description["properties"]["path"]["description"] =
+        json!("Line number to start reading from (1-indexed)");
+    assert!(!only_properties_order_differs(
+        &base.parameters,
+        &swapped_description
+    ));
+    let mut extra_required = reversed_schema.clone();
+    extra_required["required"] = json!(["path", "offset"]);
+    assert!(!only_properties_order_differs(
+        &base.parameters,
+        &extra_required
+    ));
+
+    let mut reversed = base.clone();
+    reversed.parameters = reversed_schema;
+    let base_tool = read_declaration(&base);
+    let reversed_tool = read_declaration(&reversed);
+    let context = TestContext::new(temp.path());
+
+    let ranges = [
+        (1usize, 1usize),
+        (1, 20),
+        (11, 20),
+        (21, 20),
+        (37, 20),
+        (41, 16),
+    ];
+    for (offset, limit) in ranges {
+        for order in 0..2 {
+            let entries = if order == 0 {
+                vec![
+                    ("path", json!("range.txt")),
+                    ("offset", json!(offset)),
+                    ("limit", json!(limit)),
+                ]
+            } else {
+                vec![
+                    ("path", json!("range.txt")),
+                    ("limit", json!(limit)),
+                    ("offset", json!(offset)),
+                ]
+            };
+            let args = read_args(&entries);
+            let call = read_call(&args);
+            let base_validated =
+                validate_tool_arguments(&base_tool, &call).unwrap_or_else(|error| {
+                    panic!(
+                        "原声明校验失败 offset={offset} limit={limit} order={order}: {}",
+                        error.message
+                    )
+                });
+            let reversed_validated =
+                validate_tool_arguments(&reversed_tool, &call).unwrap_or_else(|error| {
+                    panic!(
+                        "倒序声明校验失败 offset={offset} limit={limit} order={order}: {}",
+                        error.message
+                    )
+                });
+            assert_eq!(base_validated, reversed_validated);
+            assert_eq!(base_validated["offset"], json!(offset));
+            assert_eq!(base_validated["limit"], json!(limit));
+
+            let base_result = execute(&base, base_validated, &context)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "原声明读取失败 offset={offset} limit={limit} order={order}: {}",
+                        error.message
+                    )
+                });
+            let reversed_result = execute(&reversed, reversed_validated, &context)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "倒序声明读取失败 offset={offset} limit={limit} order={order}: {}",
+                        error.message
+                    )
+                });
+            assert_eq!(base_result, reversed_result);
+            let text = text_output(&base_result);
+            assert_eq!(text, expected_lines(offset, limit));
+            assert_eq!(text_output(&reversed_result), text);
+        }
+    }
+
+    // 漏传 path：参数校验和读取工具两边都拒绝，且错误信息一致。
+    for args in [
+        read_args(&[("offset", json!(21)), ("limit", json!(20))]),
+        read_args(&[("limit", json!(20)), ("offset", json!(21))]),
+    ] {
+        let call = read_call(&args);
+        let base_error =
+            validate_tool_arguments(&base_tool, &call).expect_err("原声明漏传 path 必须被拒绝");
+        let reversed_error = validate_tool_arguments(&reversed_tool, &call)
+            .expect_err("倒序声明漏传 path 必须被拒绝");
+        assert_eq!(base_error.message, reversed_error.message);
+        assert!(
+            base_error.message.contains("path"),
+            "{}",
+            base_error.message
+        );
+
+        let base_exec = execute(&base, args.clone(), &context)
+            .await
+            .expect_err("原声明漏传 path 执行必须失败");
+        let reversed_exec = execute(&reversed, args, &context)
+            .await
+            .expect_err("倒序声明漏传 path 执行必须失败");
+        assert_eq!(base_exec.message, reversed_exec.message);
+        assert!(base_exec.message.contains("path"), "{}", base_exec.message);
+    }
+
+    // 反证：offset=21, limit=20 读第 21-40 行；互换后 offset=20, limit=21 读第
+    // 20-40 行，两边都能读且多读一行，证明上面的逐对比较确实能发现语义差异。
+    let target_args = read_args(&[
+        ("path", json!("range.txt")),
+        ("offset", json!(21)),
+        ("limit", json!(20)),
+    ]);
+    let swapped_args = read_args(&[
+        ("path", json!("range.txt")),
+        ("offset", json!(20)),
+        ("limit", json!(21)),
+    ]);
+    let target = execute(&base, target_args, &context)
+        .await
+        .expect("目标范围读取");
+    assert_eq!(text_output(&target), expected_lines(21, 20));
+    assert!(!text_output(&target).contains("20\tline 20"));
+    for definition in [&base, &reversed] {
+        let swapped = execute(definition, swapped_args.clone(), &context)
+            .await
+            .expect("互换范围读取");
+        assert_eq!(text_output(&swapped), expected_lines(20, 21));
+        assert!(text_output(&swapped).contains("20\tline 20"));
+        assert_eq!(
+            text_output(&swapped).lines().count(),
+            text_output(&target).lines().count() + 1
+        );
     }
 }

@@ -22,5 +22,6 @@ pub mod event_stream;
 pub mod memory;
 pub mod messages;
 pub mod oauth;
+pub mod read_parameters;
 pub mod sse;
 pub mod wiremock_util;
