@@ -74,7 +74,7 @@ pub(super) fn preserve_prerequisite(
     let Some(target_contract) = contracts.get(target.name.as_str()) else {
         return;
     };
-    if has_cycle(&specs) {
+    if specs_has_cycle_reachable_from(&specs, target_contract.name.as_str()) {
         return;
     }
     let known: HashSet<_> = context.known_fields.iter().map(String::as_str).collect();
@@ -188,7 +188,10 @@ fn validate<'a>(
     Some(contracts)
 }
 
-fn has_cycle(specs: &[&TrustedToolFields]) -> bool {
+// Only cycles on the input-producer chain of the first BM25 target can block
+// its prerequisite replacement. Unrelated cycles elsewhere in the namespace
+// must not evict a producer chain that is usable for this target.
+fn specs_has_cycle_reachable_from(specs: &[&TrustedToolFields], target: &str) -> bool {
     fn visit(index: usize, specs: &[&TrustedToolFields], marks: &mut [u8]) -> bool {
         if marks[index] == 1 {
             return true;
@@ -210,6 +213,9 @@ fn has_cycle(specs: &[&TrustedToolFields]) -> bool {
         marks[index] = 2;
         false
     }
+    let Some(start) = specs.iter().position(|spec| spec.name == target) else {
+        return true;
+    };
     let mut marks = vec![0; specs.len()];
-    (0..specs.len()).any(|index| visit(index, specs, &mut marks))
+    visit(start, specs, &mut marks)
 }

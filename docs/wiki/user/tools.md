@@ -121,6 +121,12 @@ kiana --tools +find,-bash
 - `defaultTools` 的普通名单决定初始激活集合：列出的内建工具会替换内建默认集合，列出的扩展工具名也会被点名激活。没有列出的扩展工具是否激活仍由扩展自己的 `default_active` 决定（例如 `web_fetch` 在默认情况下仍会激活）。要一并关闭扩展工具，使用 `--exclude-tools` 或 `--no-tools`。
 - 例外：只要对应 MCP 服务器启用，且 `codemode`/`tool_search` 没有被工具过滤排除，内置 MCP 扩展会自动激活它们（前者可用 `mcp.json` 顶层 `autoEnableCodemode: false` 关闭），见 [MCP 服务器](mcp.md)。
 
+### `tool_search` 的可信字段前置提示
+
+宿主通过 SDK 提供可信输入/输出字段约定（`trusted_search_context`）时，`tool_search` 会在候选上限较小、首名工具缺少必填字段的情况下，尝试用最后一个候选位换入能直接产出缺失字段的前置工具（例如用 `build_list` 换掉缺 `run_id` 的 `build_log`）。宿主未提供可信字段（默认实现返回 `None`）时保持原 BM25 顺序，工具描述不参与字段推断。
+
+判断是否成环时，只检查从这次首名工具出发沿输入字段反查能到达的工具依赖链：命名空间内其他无关工具之间成环（例如一对互相依赖的标签工具）不会挤掉原本可用的前置工具。首名工具自身依赖链成环、字段名/类型不一致、工具名重名有歧义或目录过大时，仍回退到原 BM25 顺序。
+
 设置文件位置与信任规则见[配置与设置](settings.md)：全局为 `<agentDir>/settings.json`（默认 `~/.kiana/agent/settings.json`），项目为 `<cwd>/.kiana/settings.json`，项目文件只在项目受信任时读取。
 
 ### 组合优先级
