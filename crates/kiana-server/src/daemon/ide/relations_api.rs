@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use hyper::{Response, StatusCode};
@@ -35,20 +35,6 @@ const MAX_CONTEXT_SCAN_EVENTS: usize = 4096;
 const MAX_PROVENANCE_LIST_LIMIT: usize = 1000;
 const DEFAULT_PROVENANCE_LIST_LIMIT: usize = 200;
 const MAX_FILE_INSPECT_BYTES: u64 = 1024 * 1024;
-const MAX_DISCOVERY_FILES: usize = 64;
-const MAX_DISCOVERY_DEPTH: usize = 6;
-
-const SKIP_DISCOVERY_DIRS: &[&str] = &[
-    ".git",
-    ".kiana",
-    "target",
-    "targets",
-    "node_modules",
-    "dist",
-    "build",
-    ".venv",
-    "__pycache__",
-];
 
 /// Routes `GET /api/v1/spaces/:id/{relations,provenance,context}` requests.
 pub(in crate::daemon) async fn route(
@@ -127,6 +113,7 @@ enum RefreshStatus {
     Unavailable,
 }
 
+mod discovery;
 mod edges;
 mod projection;
 use edges::{edges_from_provenance_record, line_symbol_range};
@@ -384,53 +371,6 @@ fn refresh_current(
         Ok(_) => Ok(RefreshStatus::Unavailable),
         Err(IndexPathError::OutsideWorkspace { .. }) => Err(IdeError::outside()),
         Err(IndexPathError::Io { .. }) => Ok(RefreshStatus::Unavailable),
-    }
-}
-
-fn discover_workspace_files(root: &Path, out: &mut BTreeSet<String>) {
-    discover_workspace_dir(root, root, 0, out);
-}
-
-fn discover_workspace_dir(root: &Path, current: &Path, depth: usize, out: &mut BTreeSet<String>) {
-    if depth > MAX_DISCOVERY_DEPTH || out.len() >= MAX_DISCOVERY_FILES {
-        return;
-    }
-    let Ok(read_dir) = fs::read_dir(current) else {
-        return;
-    };
-    let mut entries: Vec<PathBuf> = read_dir
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
-        if out.len() >= MAX_DISCOVERY_FILES {
-            break;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if meta.is_dir() {
-            if SKIP_DISCOVERY_DIRS.contains(&name) {
-                continue;
-            }
-            discover_workspace_dir(root, &path, depth + 1, out);
-        } else if meta.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            // Include oversized candidates so refresh can explain the missing
-            // symbols to both workspace and per-file callers without reading them.
-            let wire = paths::wire_path(rel);
-            if !wire.is_empty() {
-                out.insert(wire);
-            }
-        }
     }
 }
 
