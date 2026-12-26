@@ -7,6 +7,7 @@ const rights = t => t.network ? pmText("写入、执行和联网","Writes, comma
   ({read:pmText("只读","Read-only"),write:pmText("写入","Write"),execute:pmText("写入和执行","Write and run commands")})[t.access];
 const attention = {
   confirm_dispatch:'请核对目标、权限与验收条件，选择设备后确认派工。',
+  needs_criteria:'写入或执行类工单需要明确的验收标准。请补充验收条件后确认派工。',
   choose_project:'请选择项目与设备。', choose_device:'请选择接单设备。',
   device_unavailable:'指定设备不可用，请选择其他设备。',
   no_eligible_device:'没有满足要求的在线设备。请检查执行者和权限。',
@@ -34,7 +35,11 @@ function contract(task) {
     if(task.plan.suggestedDevice)content.push(fact(pmText("建议设备 ","Suggested device ")+task.plan.suggestedDevice,true));
   }
   const list=node('ul');
-  for (const check of task.acceptanceCriteria) list.append(node('li',check));
+  for (const [i, check] of task.acceptanceCriteria.entries()) {
+    const auto = task.criteriaAuto?.[i];
+    const tag = auto === undefined ? '' : auto ? '（自动验收）' : '（需人工核对）';
+    list.append(node('li',check+tag));
+  }
   content.push(node('strong',pmText("验收条件","Acceptance criteria")),list);
   return content;
 }
@@ -68,7 +73,23 @@ function ticket(task,opened) {
   summary.append(top,node('p',task.objective,'objective'),node('span',time+' · '+rights(task),'stamp'));
   const detail=node('div',undefined,'detail');
   if(task.attention&&(!task.plan||attention[task.attention]))detail.append(node('p',attention[task.attention]||'请核对设备和权限。'));
-  for(const option of task.choices||[]){
+  if(task.attention==='needs_criteria'){
+    const area=document.createElement('textarea');
+    area.rows=3; area.className='criteria-input';
+    area.placeholder='每行一条验收条件，例如 file:README.md exists';
+    area.setAttribute('aria-label','验收条件');
+    detail.append(area);
+    for(const option of task.choices||[]){
+      const label=pmText("补条件后派给 ","Add criteria and dispatch to ")+option.name+' · '+option.project;
+      detail.append(button(label,()=>{
+        const acceptanceCriteria=area.value.split('\n').map(v=>v.trim()).filter(Boolean);
+        if(!acceptanceCriteria.length)return warn(pmText("请先填写至少一条验收条件。","Add at least one acceptance criterion first."));
+        review(task,{type:'choose',taskId:task.taskId,device:option.device,project:option.project,acceptanceCriteria,confirmed:true},
+          label,[fact(label),...contract({...task,...option,acceptanceCriteria,criteriaAuto:undefined}),
+            fact(pmText("确认后才会发送到执行设备。","Sent to the executor only after confirmation."))]);
+      }));
+    }
+  }else for(const option of task.choices||[]){
     const title=pmText("派给 ","Dispatch to ")+option.name+' · '+option.project;
     detail.append(button(title,()=>review(task,
       {type:'choose',taskId:task.taskId,device:option.device,project:option.project,confirmed:true},

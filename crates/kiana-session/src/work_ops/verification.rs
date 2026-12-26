@@ -343,7 +343,14 @@ fn verify_work_header_inner(
         .any(|item| item.verdict == EvidenceVerdict::Verified);
     report.evidence = Some(verification);
     report.workdir = root.map(Path::to_path_buf);
-    verify_positive_criteria(work, root, &executions, unattested_shell, &mut report);
+    verify_positive_criteria(
+        work,
+        root,
+        &executions,
+        unattested_shell,
+        &mut report,
+        crate::acceptance::terminal_answer(&result.terminal),
+    );
     crate::work_d0::control::protection::verify(
         &work.control,
         &mut report,
@@ -439,8 +446,27 @@ fn evaluate_criterion(
     criterion: &str,
     root: Option<&Path>,
     executions: &[ExecutionRecord],
+    answer: Option<&Value>,
 ) -> CriterionResult {
+    use kiana_protocol::mesh_sync::relay::work::{
+        RUN_ANSWERED_CRITERION, is_run_answered_criterion,
+    };
     let criterion = criterion.trim();
+    if is_run_answered_criterion(criterion) {
+        // 与 worker 终态验收共用同一个判定器，不在独立验收里另写规则。
+        let context = AcceptanceContext::new(root.unwrap_or_else(|| Path::new("")), executions)
+            .with_answer(answer);
+        let report = evaluate_acceptance(&[RUN_ANSWERED_CRITERION.to_owned()], &context);
+        if let Some(leaf) = report.leaves.into_iter().next() {
+            return if !leaf.checked {
+                ("unchecked", "answer_unverifiable", leaf.detail)
+            } else if leaf.holds {
+                ("holds", "run_answered", leaf.detail)
+            } else {
+                ("failed", "run_answer_empty", leaf.detail)
+            };
+        }
+    }
     if criterion.starts_with("tests_passed:") {
         let context = AcceptanceContext::new(root.unwrap_or_else(|| Path::new("")), executions);
         let report = evaluate_acceptance(&[criterion.to_owned()], &context);
@@ -466,6 +492,7 @@ fn verify_positive_criteria(
     executions: &[ExecutionRecord],
     unattested_shell: bool,
     report: &mut CheckWorkReport,
+    answer: Option<&Value>,
 ) {
     for criterion in work
         .acceptance_criteria
@@ -481,7 +508,7 @@ fn verify_positive_criteria(
                     .into(),
             )
             } else {
-                evaluate_criterion(criterion, root, executions)
+                evaluate_criterion(criterion, root, executions, answer)
             };
         if status != "holds" {
             report
@@ -499,5 +526,108 @@ fn verify_positive_criteria(
         report
             .failures
             .push(json!({"code": "no_criteria", "detail": "Work has no acceptance criteria"}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_protocol::mesh_sync::relay::work::RUN_ANSWERED_CRITERION;
+    use serde_json::json;
+
+    #[test]
+    fn run_answered_criterion_is_checked_independently_against_final_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let criterion = RUN_ANSWERED_CRITERION.to_owned();
+        assert_eq!(
+            evaluate_criterion(
+                &criterion,
+                Some(temp.path()),
+                &[],
+                Some(&json!("README 说明了构建步骤")),
+            ),
+            (
+                "holds",
+                "run_answered",
+                "Run succeeded with a non-empty answer".into()
+            )
+        );
+        let empty = evaluate_criterion(&criterion, Some(temp.path()), &[], Some(&json!("  ")));
+        assert_eq!((empty.0, empty.1), ("failed", "run_answer_empty"));
+        let missing = evaluate_criterion(&criterion, Some(temp.path()), &[], None);
+        assert_eq!((missing.0, missing.1), ("unchecked", "answer_unverifiable"));
+        // 占位文案仍未接入确定性检查，绝不静默通过。
+        assert_eq!(
+            evaluate_criterion(
+                "请人工确认交付内容符合本次要求",
+                Some(temp.path()),
+                &[],
+                None
+            )
+            .0,
+            "unchecked"
+        );
+    }
+
+    #[test]
+    fn require_passed_run_answered_keeps_success_terminal() {
+        use crate::subagent::{
+            SubagentRunOutcome, SubagentTerminalState, WorkRequest, WorkTerminal,
+        };
+        use kiana_protocol::mesh_sync::relay::work::RUN_ANSWERED_CRITERION;
+        let request: WorkRequest = serde_json::from_value(json!({
+            "protocol": 1,
+            "workId": 42,
+            "runId": "run-1",
+            "profile": "general-purpose",
+            "prompt": "看看 README 写了什么",
+            "mode": "task",
+            "approval": "headless",
+            "recovery": "fail",
+            "acceptancePolicy": "require_passed",
+            "acceptanceCriteria": [RUN_ANSWERED_CRITERION],
+            "depth": 1
+        }))
+        .unwrap_or_else(|_| panic!("request fixture must decode"));
+        for (answer, should_succeed) in [
+            (Some(Value::String("已读取 README：项目说明".into())), true),
+            (Some(Value::String("   ".into())), false),
+            (None, false),
+        ] {
+            let mut terminal = SubagentTerminalState::completed("placeholder");
+            terminal.result = answer.as_ref().and_then(Value::as_str).map(str::to_owned);
+            let answer_value = answer
+                .clone()
+                .or_else(|| terminal.result.clone().map(Value::String));
+            let acceptance = crate::acceptance::evaluate_acceptance(
+                &request.acceptance_criteria,
+                &crate::acceptance::AcceptanceContext::new(Path::new("/tmp"), &[])
+                    .with_answer(answer_value.as_ref()),
+            );
+            let outcome = SubagentRunOutcome {
+                terminal,
+                messages: Vec::new(),
+                usage: Default::default(),
+                receipts: Vec::new(),
+                receipt_scopes: Vec::new(),
+                output: None,
+                acceptance: Some(acceptance),
+                session_file: None,
+                isolation: None,
+                link: crate::subagent::transcript::SubagentLink::new(
+                    "p",
+                    "c",
+                    "s",
+                    "general-purpose",
+                    1,
+                ),
+                review_gate: None,
+            };
+            let result = WorkResult::from_outcome(&request, &outcome, 0, 1);
+            assert_eq!(
+                matches!(result.terminal, WorkTerminal::Success { .. }),
+                should_succeed
+            );
+        }
     }
 }

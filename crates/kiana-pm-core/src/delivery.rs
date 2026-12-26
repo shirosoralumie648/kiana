@@ -129,6 +129,7 @@ impl Ticket {
                                     | "file_csv_columns"
                                     | "file_written"
                                     | "tests_passed"
+                                    | "run_answered"
                             )
                         )
                 })
@@ -161,6 +162,7 @@ impl Ticket {
                                         | "file_csv_columns"
                                         | "file_written"
                                         | "tests_passed"
+                                        | "run_answered"
                                 )
                             )
                     })

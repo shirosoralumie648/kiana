@@ -24,7 +24,7 @@ kiana work
 ```
 
 - 在 **F1 对话** 里输入 `进度`、`有哪些项目` 或 `@gallery 请检查 README.md 是否存在`。多项独立任务可以分行写，每行用 `@项目名` 开头，最多四行。消息默认只读，`/write ` 和 `/exec ` 前缀分别请求写入或执行。
-- **F2 进行中** 显示工单和验收条件。**F3 需要你** 可以挑设备或处理审批。支持鼠标、Tab、方向键和 Enter。按第二次 Enter 才会提交决定。请先核对任务、工具及操作内容。看不全时扩大窗口或运行 `kiana work pm status --json`。
+- **F2 进行中** 显示工单和验收条件。**F3 需要你** 的派工候选行会列出每条条件能否自动验收，也可以挑设备、补充验收条件或处理审批。支持鼠标、Tab、方向键和 Enter。按第二次 Enter 才会提交决定。请先核对任务、工具及操作内容。看不全时扩大窗口或运行 `kiana work pm status --json`。
 - 也可在工作机上执行 `kiana config set pm.location cloud` 后打开 `kiana work`，会看到同一条对话和回执。Ctrl+D 退出终端。已派出的任务继续运行。
 
 PM 优先采用指定的设备，在符合项目、在线状态和权限条件的候选中选出唯一一台。指定的设备离线、能力不足、项目不明确或同名时，先向你确认。不会自行换到另一份项目副本。可以用 `kiana work pm prefer gallery` 设置账号默认项目，传 `-` 清除。
@@ -59,6 +59,7 @@ kiana work pm status --json
 
 ```sh
 kiana work pm choose TASK_ID Builder gallery
+kiana work pm choose TASK_ID Builder gallery --accept "file:README.md exists" --confirm
 kiana work pm approve TASK_ID REQUEST_ID --confirm
 kiana work pm deny TASK_ID REQUEST_ID "请先说明用途"
 kiana work pm cancel TASK_ID
@@ -68,7 +69,12 @@ kiana work pm cancel TASK_ID
 
 ## 可选的对话模型
 
-在网页的 **管家设置 → 管家规划模型** 选择支持 Chat Completions 的[托管模型](models-and-providers.md#使用账号中的托管模型)，或运行 `kiana work pm model 模型编号`。设置在同一账号内同步。未选择模型时，PM 保留固定问答和按项目、设备、验收条件派工的规则，回复会提示“当前未启用规划模型”。运行 `kiana work pm model -` 可随时关闭。
+在网页的 **管家设置 → 管家规划模型** 选择支持 Chat Completions 的[托管模型](models-and-providers.md#使用账号中的托管模型)，或运行 `kiana work pm model 模型编号`。设置在同一账号内同步。运行 `kiana work pm model -` 可随时关闭。
+
+未选择模型时，PM 保留固定问答和按项目、设备、验收条件派工的规则：
+
+- **只读工单**（默认只读且没有明确的写文件、执行动作）：未填验收条件时自动用 `run_answered:non_empty`（执行成功并给出非空回答），机器可直接验收，满足回执核验后工单自动变为 `accepted`。若回复本身为空或缺少可核验回执，仍会进入 `needs_review`。
+- **写入或执行类工单**（`access` 为 `write`/`execute`，或只读指令中明确要求写文件、修改、创建、删除、运行命令等）且未给验收条件：工单停在派工前，进入 `needs_criteria`（`queued`、未派设备、不发派工帧），PM 请你补 1–8 条验收标准。可在网页“需要你”卡片里逐行输入后点“补条件后派给 …”，或在终端 F3 选“补验收标准并派给 …”按 Enter 输入，也可运行 `kiana work pm choose TASK_ID 设备 项目 --accept "条件" --confirm`（每条 `--accept` 一项）。补条件必须带确认（`confirmed`），条件写入后才会派出；派工卡上的 `criteriaAuto`（网页列表项和终端 F3 的“自动验收/需人工核对”标注）会提前告诉你每条条件能否自动通过。
 
 ### 一句话交代两个项目
 
