@@ -536,7 +536,7 @@ async fn matches_unicode_dashes_and_nbsp() {
     )
     .await
     .expect("fuzzy dashes");
-    assert!(read(&dashes).contains("10-50"));
+    assert!(read(&dashes).contains("10\u{2013}50"));
 
     let nbsp = temp.path().join("nbsp.txt");
     write(&nbsp, "hello\u{00a0}world\n");
@@ -709,7 +709,10 @@ async fn supports_fuzzy_matching_in_multi_edit_mode() {
     )
     .await
     .expect("fuzzy multi");
-    assert_eq!(read(&file), "console.log('world');\nhello universe\n");
+    assert_eq!(
+        read(&file),
+        "console.log(\u{2018}world\u{2019});\nhello universe\n"
+    );
 }
 
 #[tokio::test]

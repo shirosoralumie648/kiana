@@ -2,7 +2,6 @@
 
 use super::{CandidateMatch, EditStrategy, LineRange, content_lines, levenshtein_chars};
 use crate::edit_diff::{normalize_for_fuzzy_match, normalize_to_lf};
-use kiana_ext_api::tool_types::ReplaceEdit;
 
 /// 模糊匹配的阈值（gemini-cli 的 `FUZZY_MATCH_THRESHOLD`）。
 const FUZZY_MATCH_THRESHOLD: f64 = 0.1;
@@ -103,40 +102,255 @@ fn non_whitespace(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars().filter(|character| !character.is_whitespace())
 }
 
-/// Shift the replacement as a block, preserving relative indentation and the target newline.
-pub(super) fn align(target: &str, edit: &ReplaceEdit, new_text: &str) -> String {
-    let old_text = normalize_to_lf(&edit.old_text);
-    let common_indent = old_text
-        .lines()
-        .chain(new_text.lines())
-        .filter(|line| !line.trim().is_empty())
-        .map(leading_indent)
-        .reduce(|common, indent| {
-            let shared = common
-                .bytes()
-                .zip(indent.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            &common[..shared]
-        })
-        .unwrap_or_default();
-    let first_indent = |text: &str| leading_indent(text.lines().next().unwrap_or_default()).len();
-    let first_extra = first_indent(&old_text).saturating_sub(common_indent.len());
-    let target_indent = leading_indent(target.lines().next().unwrap_or_default());
-    let baseline = &target_indent[..target_indent.len().saturating_sub(first_extra)];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndentUnit {
+    Tabs,
+    Spaces(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndentError;
+
+/// 把替换文本按文件实际的缩进单位换算到目标块所在层级。
+///
+/// 文件缩进单位（Tab / 空格宽度）或 oldText/newText 的缩进单位无法确定、
+/// 混用缩进风格、或某行缩进无法整除时返回 `Err`，调用方不写盘并给出最近原文。
+pub(super) fn align(
+    target: &str,
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<String, IndentError> {
+    let old_text = normalize_to_lf(old_text);
+    let new_text = normalize_to_lf(new_text);
+    let file_unit = detect_indent_unit(content)?;
+    let old_unit = detect_indent_unit(&old_text)?;
+    let new_unit = detect_indent_unit(&new_text)?;
+    let target_prefix = leading_indent(target.lines().next().unwrap_or_default());
+    let target_first_level = indent_level(target_prefix, file_unit).ok_or(IndentError)?;
+    let old_first_prefix = leading_indent(old_text.lines().next().unwrap_or_default());
+    let old_first_level = indent_level(old_first_prefix, old_unit).ok_or(IndentError)?;
+
     let mut text = String::with_capacity(new_text.len());
     for line in new_text.split_inclusive('\n') {
         if line.trim().is_empty() {
             text.push_str(line);
-        } else {
-            text.push_str(baseline);
-            text.push_str(&line[common_indent.len()..]);
+            continue;
         }
+        let prefix = leading_indent(line);
+        let level = indent_level(prefix, new_unit).ok_or(IndentError)?;
+        let delta = level as isize - old_first_level as isize;
+        let target_level = (target_first_level as isize + delta).max(0) as usize;
+        let rendered = indent_prefix(file_unit, target_level).ok_or(IndentError)?;
+        text.push_str(&rendered);
+        text.push_str(&line[prefix.len()..]);
     }
     if target.ends_with('\n') && !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text
+    Ok(text)
+}
+
+fn detect_indent_unit(text: &str) -> Result<Option<IndentUnit>, IndentError> {
+    let mut saw_tabs = false;
+    let mut saw_spaces = false;
+    let mut widths = Vec::new();
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let prefix = leading_indent(line);
+        if prefix.is_empty() {
+            continue;
+        }
+        let tabs = prefix.bytes().filter(|byte| *byte == b'\t').count();
+        let spaces = prefix.len() - tabs;
+        if tabs > 0 && spaces > 0 {
+            return Err(IndentError);
+        }
+        if tabs > 0 {
+            saw_tabs = true;
+        } else {
+            saw_spaces = true;
+            widths.push(spaces);
+        }
+    }
+    if saw_tabs && saw_spaces {
+        return Err(IndentError);
+    }
+    if saw_tabs {
+        return Ok(Some(IndentUnit::Tabs));
+    }
+    if !saw_spaces {
+        return Ok(None);
+    }
+    let width = widths.into_iter().fold(0usize, gcd);
+    if width <= 1 {
+        return Err(IndentError);
+    }
+    Ok(Some(IndentUnit::Spaces(width)))
+}
+
+fn indent_level(prefix: &str, unit: Option<IndentUnit>) -> Option<usize> {
+    if prefix.is_empty() {
+        return Some(0);
+    }
+    match unit? {
+        IndentUnit::Tabs => prefix
+            .bytes()
+            .all(|byte| byte == b'\t')
+            .then_some(prefix.len()),
+        IndentUnit::Spaces(width) => (width > 0
+            && prefix.bytes().all(|byte| byte == b' ')
+            && prefix.len().is_multiple_of(width))
+        .then_some(prefix.len() / width),
+    }
+}
+
+fn indent_prefix(unit: Option<IndentUnit>, level: usize) -> Option<String> {
+    if level == 0 {
+        return Some(String::new());
+    }
+    match unit? {
+        IndentUnit::Tabs => Some("\t".repeat(level)),
+        IndentUnit::Spaces(width) => Some(" ".repeat(level * width)),
+    }
+}
+
+fn gcd(mut left: usize, mut right: usize) -> usize {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+/// 保留原文里没有被要求改动的引号、破折号：按字符对齐 oldText → 原文，再对齐
+/// oldText → newText，只把两边都视为未改动位置的标点还原成原文写法。
+pub(super) fn preserve_original_punctuation(
+    old_text: &str,
+    original: &str,
+    new_text: &str,
+) -> String {
+    if new_text.is_empty() || original.is_empty() {
+        return new_text.to_string();
+    }
+    let old_chars: Vec<char> = old_text.chars().collect();
+    let original_chars: Vec<char> = original.chars().collect();
+    let mut origin_map: Vec<Option<char>> = vec![None; old_chars.len()];
+    for (old_index, original_index) in lcs_char_pairs(&old_chars, &original_chars, chars_equivalent)
+    {
+        origin_map[old_index] = original_chars.get(original_index).copied();
+    }
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let mut result = new_chars.clone();
+    for (old_index, new_index) in lcs_char_pairs(&old_chars, &new_chars, chars_identical) {
+        let Some(original_char) = origin_map.get(old_index).copied().flatten() else {
+            continue;
+        };
+        if punctuation_class(original_char).is_some() {
+            result[new_index] = original_char;
+        }
+    }
+    result.into_iter().collect()
+}
+
+fn punctuation_class(character: char) -> Option<u8> {
+    match character {
+        '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' | '\u{2032}' => Some(1),
+        '"' | '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{2033}' => Some(2),
+        '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' => Some(3),
+        _ => None,
+    }
+}
+
+fn chars_equivalent(left: char, right: char) -> bool {
+    left == right
+        || (is_inline_space(left) && is_inline_space(right))
+        || matches!(
+            (punctuation_class(left), punctuation_class(right)),
+            (Some(left_class), Some(right_class)) if left_class == right_class
+        )
+}
+
+fn is_inline_space(character: char) -> bool {
+    character != '\n' && character != '\r' && character.is_whitespace()
+}
+
+fn chars_identical(left: char, right: char) -> bool {
+    left == right
+}
+
+fn lcs_char_pairs(
+    left: &[char],
+    right: &[char],
+    equivalent: fn(char, char) -> bool,
+) -> Vec<(usize, usize)> {
+    if left.is_empty() || right.is_empty() {
+        return Vec::new();
+    }
+    if left.len().saturating_mul(right.len()) > 1_000_000 {
+        return prefix_suffix_pairs(left, right, equivalent);
+    }
+    let width = right.len() + 1;
+    let mut table = vec![0u32; (left.len() + 1) * width];
+    for left_index in (0..left.len()).rev() {
+        for right_index in (0..right.len()).rev() {
+            table[left_index * width + right_index] =
+                if equivalent(left[left_index], right[right_index]) {
+                    table[(left_index + 1) * width + right_index + 1] + 1
+                } else {
+                    table[(left_index + 1) * width + right_index]
+                        .max(table[left_index * width + right_index + 1])
+                };
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut left_index, mut right_index) = (0usize, 0usize);
+    while left_index < left.len() && right_index < right.len() {
+        if equivalent(left[left_index], right[right_index])
+            && table[left_index * width + right_index]
+                == table[(left_index + 1) * width + right_index + 1] + 1
+        {
+            pairs.push((left_index, right_index));
+            left_index += 1;
+            right_index += 1;
+        } else if table[(left_index + 1) * width + right_index]
+            >= table[left_index * width + right_index + 1]
+        {
+            left_index += 1;
+        } else {
+            right_index += 1;
+        }
+    }
+    pairs
+}
+
+fn prefix_suffix_pairs(
+    left: &[char],
+    right: &[char],
+    equivalent: fn(char, char) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let mut prefix = 0usize;
+    while prefix < left.len() && prefix < right.len() && equivalent(left[prefix], right[prefix]) {
+        pairs.push((prefix, prefix));
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < left.len().saturating_sub(prefix)
+        && suffix < right.len().saturating_sub(prefix)
+        && equivalent(
+            left[left.len() - 1 - suffix],
+            right[right.len() - 1 - suffix],
+        )
+    {
+        pairs.push((left.len() - 1 - suffix, right.len() - 1 - suffix));
+        suffix += 1;
+    }
+    pairs
 }
 
 fn leading_indent(line: &str) -> &str {
