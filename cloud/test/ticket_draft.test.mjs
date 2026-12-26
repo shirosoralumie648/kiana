@@ -431,6 +431,87 @@ test('不绕过现有版本校验：服务端返回 409 版本冲突时提示且
   assert.equal(page.navigated, null, 'did not navigate to a new ticket');
 });
 
+test('网页人工验收：需复核工单可通过，提交后显示已验收（人工）与人工验收记录', async t => {
+  const page = await openPage(t, fixture());
+  await page.ready();
+  const buttons = page.host.querySelectorAll('button').map(b => b.textContent);
+  assert.ok(buttons.includes('确认通过'), 'accept button rendered');
+  assert.ok(buttons.includes('退回返工'), 'rework button rendered');
+
+  page.setDetail(fixture({
+    revision: 13,
+    ticket: {
+      state: 'accepted_manual',
+      manualReview: {
+        decision: 'accept', actor: 'account-a', actorKind: 'browser', actorDevice: null,
+        at: 1700000200000, executorChecked: true, executorNote: null, reworkTaskId: null
+      }
+    }
+  }));
+  page.host.querySelectorAll('button').find(b => b.textContent === '确认通过').click();
+  await until(() => page.posts.length === 1, 'review accept posted');
+  const post = page.posts[0];
+  assert.equal(post.revision, '12');
+  assert.deepEqual(post.body.action, {type: 'review', taskId: 't1', decision: 'accept', confirmed: true});
+  await until(() => page.host.textContent.includes('已验收（人工）'), 'manual acceptance shown');
+  assert.ok(page.host.textContent.includes('人工验收记录'));
+  assert.equal(page.host.querySelectorAll('button').some(b => b.textContent === '确认通过'), false,
+    'review buttons hidden after decision');
+});
+
+test('网页人工验收：退回需附一句返工要求，提交后显示返工单和未复查说明', async t => {
+  const page = await openPage(t, fixture());
+  await page.ready();
+  page.host.querySelectorAll('button').find(b => b.textContent === '退回返工').click();
+  const dialog = await until(() => page.doc.querySelector('dialog[open]'), 'rework dialog opened');
+  const area = dialog.querySelector('textarea');
+  assert.ok(area, 'rework reason input exists');
+  const confirm = dialog.querySelectorAll('button').find(b => b.textContent === '确认退回返工');
+  confirm.click();
+  assert.match(dialog.textContent, /请先写一句返工要求/u, 'empty reason rejected locally');
+  assert.equal(page.posts.length, 0);
+
+  page.setDetail(fixture({
+    revision: 13,
+    ticket: {
+      state: 'reworked',
+      manualReview: {
+        decision: 'rework', actor: 'account-a', actorKind: 'browser', actorDevice: null,
+        reason: '请补充测试', at: 1700000200000, executorChecked: false,
+        executorNote: '执行结果未在设备上复查', reworkTaskId: 'pm-t1-0'
+      },
+      reworkOf: null
+    }
+  }));
+  area.value = '  请补充测试  ';
+  confirm.click();
+  await until(() => page.posts.length === 1, 'review rework posted');
+  assert.deepEqual(page.posts[0].body.action, {
+    type: 'review', taskId: 't1', decision: 'rework', reason: '请补充测试', confirmed: true
+  });
+  await until(() => page.host.textContent.includes('已退回返工'), 'reworked state shown');
+  const text = page.host.textContent;
+  assert.ok(text.includes('执行结果未在设备上复查'));
+  assert.ok(text.includes('查看返工单'));
+  assert.equal(page.host.querySelectorAll('button').some(b => b.textContent === '退回返工'), false);
+});
+
+test('网页人工验收：另一台设备先处理返回 409 时提示已处理，不重复提交', async t => {
+  const page = await openPage(t, fixture());
+  await page.ready();
+  globalThis.fetch = (original => async (url, options = {}) => {
+    if (String(new URL(String(url)).pathname) === '/api/pm' && options.method === 'POST') {
+      page.posts.push({body: JSON.parse(options.body), revision: new Headers(options.headers).get('x-kiana-pm-revision')});
+      return new Response(JSON.stringify({error: 'pm_state_changed'}), {status: 409, headers: {'content-type': 'application/json'}});
+    }
+    return original(url, options);
+  })(globalThis.fetch);
+  page.host.querySelectorAll('button').find(b => b.textContent === '确认通过').click();
+  await until(() => page.doc.getElementById('state').textContent.includes('该工单已处理或状态已变化'),
+    'conflict surfaced as already handled');
+  assert.equal(page.posts.length, 1, 'only the first attempt is sent');
+});
+
 function docHasText(doc, needle) {
   return doc.body.textContent.includes(needle);
 }

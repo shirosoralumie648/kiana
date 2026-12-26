@@ -97,7 +97,7 @@
       <label>起始日期<input id="pm-history-from" type="date"></label>
       <label>结束日期<input id="pm-history-to" type="date"></label>
       <label>设备编号<input id="pm-history-device" maxlength="36"></label>
-      <label>工单状态<select id="pm-history-state"><option value="">全部</option><option value="queued">排队</option><option value="running">运行中</option><option value="accepted">已验收</option><option value="needs_review">待核对</option><option value="cancelled">已取消</option><option value="failed">失败</option></select></label>
+      <label>工单状态<select id="pm-history-state"><option value="">全部</option><option value="queued">排队</option><option value="running">运行中</option><option value="accepted">已验收</option><option value="accepted_manual">已验收（人工）</option><option value="needs_review">待核对</option><option value="reworked">已退回返工</option><option value="cancelled">已取消</option><option value="failed">失败</option></select></label>
       <button type="submit">搜索</button>
     </form>
     <div id="pm-history-output" aria-live="polite"></div>

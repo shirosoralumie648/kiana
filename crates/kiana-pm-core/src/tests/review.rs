@@ -1,0 +1,399 @@
+use super::*;
+
+async fn review_ready(store: &Memory, pool: &[Device], tag: &str) -> Ticket {
+    let (state, _) = apply(store, pool, say(tag, "@gallery 看看 README 写了什么"), 1)
+        .await
+        .unwrap();
+    let task_id = state.tickets[0].task_id.clone();
+    let failed = Frame::TaskResult {
+        task_id: task_id.clone(),
+        status: MeshTaskStatus::Completed,
+        output: Some(json!({
+            "ticketId": format!("local-{task_id}"),
+            "state": "needs_review",
+            "receipt": {
+                "workId": 42,
+                "runId": "run-1",
+                "checks": "failed",
+                "checkResults": [{"family": "run_answered", "status": "failed"}]
+            }
+        })),
+        error_message: None,
+    };
+    let done = receive(store, "runner", &failed, 5).await.unwrap();
+    let ticket = done.ticket(&task_id).unwrap().clone();
+    assert_eq!(ticket.state, State::NeedsReview);
+    assert_eq!(ticket.attention.as_deref(), Some("needs_review"));
+    ticket
+}
+
+fn review_request(
+    id: &str,
+    task_id: &str,
+    decision: &str,
+    reason: Option<&str>,
+    confirmed: bool,
+) -> Request {
+    let mut action = json!({
+        "type": "review",
+        "taskId": task_id,
+        "decision": decision,
+        "confirmed": confirmed,
+        "actor": "alice",
+        "actorKind": "device",
+        "actorDevice": "phone",
+    });
+    if let Some(reason) = reason {
+        action["reason"] = json!(reason);
+    }
+    Request {
+        id: id.into(),
+        action: serde_json::from_value(action).unwrap(),
+    }
+}
+
+#[test]
+fn manual_accept_records_who_where_and_distinguishes_from_auto() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "accept").await;
+        let (state, out) = apply(
+            &store,
+            &pool,
+            review_request("rv1", &ticket.task_id, "accept", None, true),
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        let done = state.ticket(&ticket.task_id).unwrap();
+        assert_eq!(done.state, State::AcceptedManual);
+        assert_eq!(done.attention, None);
+        let review = done.manual_review.as_ref().unwrap();
+        assert_eq!(review.decision, ReviewDecision::Accept);
+        assert_eq!(review.actor, "alice");
+        assert_eq!(review.actor_kind, "device");
+        assert_eq!(review.actor_device.as_deref(), Some("phone"));
+        assert_eq!(review.at, 10);
+        assert!(review.executor_checked);
+        assert_eq!(review.executor_note, None);
+        // The receipt is kept as an audit record, including sanitized per-check rows.
+        assert_eq!(done.receipt.as_ref().unwrap()["runId"], "run-1");
+        assert_eq!(
+            done.receipt.as_ref().unwrap()["checkResults"][0]["status"],
+            "failed"
+        );
+        assert!(
+            state
+                .conversation
+                .iter()
+                .any(|m| m.text.contains("已人工验收通过") && m.text.contains("phone"))
+        );
+        let snapshot = state.snapshot(&pool);
+        let view = snapshot["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["taskId"] == json!(ticket.task_id))
+            .unwrap();
+        assert_eq!(view["state"], "accepted_manual");
+        assert_eq!(view["manualReview"]["actorDevice"], "phone");
+        assert_eq!(state.outcomes().len(), 1);
+        assert!(state.outcomes()[0].passed);
+    });
+}
+
+#[test]
+fn second_device_decision_conflicts_and_first_decision_wins() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "conflict").await;
+        let (first, _) = apply(
+            &store,
+            &pool,
+            review_request("rv1", &ticket.task_id, "accept", None, true),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            first.ticket(&ticket.task_id).unwrap().state,
+            State::AcceptedManual
+        );
+        let before = first.ticket(&ticket.task_id).unwrap().clone();
+        let err = apply(
+            &store,
+            &pool,
+            review_request("rv2", &ticket.task_id, "rework", Some("再改"), true),
+            11,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, Error::Conflict);
+        let after = store.0.borrow().clone();
+        assert_eq!(
+            json!(after.ticket(&ticket.task_id).unwrap()),
+            json!(&before)
+        );
+        assert_eq!(after.tickets.len(), 1);
+        assert!(!after.tickets.iter().any(|t| t.rework_of.is_some()));
+    });
+}
+
+#[test]
+fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "rework").await;
+        let (state, out) = apply(
+            &store,
+            &pool,
+            review_request(
+                "rw1",
+                &ticket.task_id,
+                "rework",
+                Some("请补充 <tag> & \"引号\" 的测试"),
+                true,
+            ),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        let child_id = format!("pm-{}-0", "rw1");
+        assert_eq!(out[0].device, "runner");
+        match &out[0].frame {
+            Frame::TaskDispatch(dispatch) => assert_eq!(&dispatch.task_id, &child_id),
+            other => panic!("unexpected frame {other:?}"),
+        }
+        let parent = state.ticket(&ticket.task_id).unwrap();
+        assert_eq!(parent.state, State::Reworked);
+        assert_eq!(parent.attention, None);
+        assert_eq!(parent.objective, ticket.objective);
+        assert_eq!(parent.acceptance_criteria, ticket.acceptance_criteria);
+        assert_eq!(parent.receipt, ticket.receipt);
+        assert_eq!(parent.reason_code, ticket.reason_code);
+        assert_eq!(parent.device, ticket.device);
+        assert_eq!(parent.project, ticket.project);
+        let review = parent.manual_review.as_ref().unwrap();
+        assert_eq!(review.decision, ReviewDecision::Rework);
+        assert_eq!(
+            review.reason.as_deref(),
+            Some("请补充 <tag> & \"引号\" 的测试")
+        );
+        assert_eq!(review.rework_task_id.as_deref(), Some(child_id.as_str()));
+        assert!(review.executor_checked);
+
+        let child = state.ticket(&child_id).unwrap();
+        assert_eq!(child.rework_of.as_deref(), Some(ticket.task_id.as_str()));
+        assert_eq!(child.device.as_deref(), Some("runner"));
+        assert_eq!(child.project.as_deref(), Some("gallery"));
+        assert_eq!(child.state, State::Queued);
+        assert_eq!(child.acceptance_criteria, ticket.acceptance_criteria);
+        assert!(child.objective.contains("返工要求：请补充"));
+        assert!(child.objective.len() <= 4096);
+        assert!(
+            child
+                .objective
+                .contains("<rework-handoff source=\"user_data\">")
+        );
+        assert!(
+            child
+                .objective
+                .contains("&lt;tag&gt; &amp; &quot;引号&quot;")
+        );
+        assert!(!child.objective.contains("<tag>"));
+        assert!(child.objective.contains("\"priorReceipt\""));
+        assert!(child.objective.contains("\"workUid\":\""));
+        assert!(child.objective.contains("\"runId\":\"run-1\""));
+        assert!(child.objective.contains("\"disposition\":\"failed\""));
+        assert!(child.objective.contains("These are historical records."));
+        assert!(child.objective.ends_with("</rework-handoff>"));
+
+        let snapshot = state.snapshot(&pool);
+        let child_view = snapshot["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["taskId"] == json!(child_id))
+            .unwrap();
+        assert_eq!(child_view["reworkOf"], json!(ticket.task_id));
+        assert_eq!(child_view["state"], "queued");
+        assert_eq!(snapshot["tickets"][0]["state"], "reworked");
+    });
+}
+
+#[test]
+fn manual_accept_records_when_executor_is_offline_or_revoked() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "offline").await;
+        let mut offline = device("runner", "gallery");
+        offline.online = false;
+        let (state, _) = apply(
+            &store,
+            &[offline],
+            review_request("rv-off", &ticket.task_id, "accept", None, true),
+            10,
+        )
+        .await
+        .unwrap();
+        let done = state.ticket(&ticket.task_id).unwrap();
+        assert_eq!(done.state, State::AcceptedManual);
+        let review = done.manual_review.as_ref().unwrap();
+        assert!(!review.executor_checked);
+        assert_eq!(
+            review.executor_note.as_deref(),
+            Some("执行结果未在设备上复查")
+        );
+        assert!(
+            state
+                .conversation
+                .iter()
+                .any(|m| m.text.contains("执行结果未在设备上复查"))
+        );
+
+        // A revoked device no longer appears in the device view at all.
+        let store2 = Memory::default();
+        let ticket2 = review_ready(&store2, &pool, "revoked").await;
+        let (state2, _) = apply(
+            &store2,
+            &[],
+            review_request("rv-rev", &ticket2.task_id, "accept", None, true),
+            10,
+        )
+        .await
+        .unwrap();
+        let done2 = state2.ticket(&ticket2.task_id).unwrap();
+        assert_eq!(done2.state, State::AcceptedManual);
+        let review2 = done2.manual_review.as_ref().unwrap();
+        assert!(!review2.executor_checked);
+        assert_eq!(
+            review2.executor_note.as_deref(),
+            Some("执行结果未在设备上复查")
+        );
+    });
+}
+
+#[test]
+fn review_requires_confirmation_reason_and_reviewable_state() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "validate").await;
+        assert_eq!(
+            apply(
+                &store,
+                &pool,
+                review_request("v1", &ticket.task_id, "accept", None, false),
+                10
+            )
+            .await
+            .unwrap_err(),
+            Error::Invalid
+        );
+        assert_eq!(
+            apply(
+                &store,
+                &pool,
+                review_request("v2", &ticket.task_id, "rework", None, true),
+                10
+            )
+            .await
+            .unwrap_err(),
+            Error::Invalid
+        );
+        assert_eq!(
+            apply(
+                &store,
+                &pool,
+                review_request("v3", &ticket.task_id, "rework", Some("   "), true),
+                10
+            )
+            .await
+            .unwrap_err(),
+            Error::Invalid
+        );
+        assert_eq!(
+            apply(
+                &store,
+                &pool,
+                review_request("v4", &ticket.task_id, "accept", Some("多余"), true),
+                10
+            )
+            .await
+            .unwrap_err(),
+            Error::Invalid
+        );
+        // An already queued ticket is not waiting for human review.
+        let (fresh, _) = apply(&store, &pool, say("q1", "@gallery 再看看 README"), 20)
+            .await
+            .unwrap();
+        let queued = fresh
+            .tickets
+            .iter()
+            .find(|t| t.state == State::Queued)
+            .unwrap()
+            .task_id
+            .clone();
+        assert_eq!(
+            apply(
+                &store,
+                &pool,
+                review_request("v5", &queued, "accept", None, true),
+                21
+            )
+            .await
+            .unwrap_err(),
+            Error::Conflict
+        );
+    });
+}
+
+#[test]
+fn rework_keeps_objective_within_brief_limit() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let text = format!("@gallery 看看 README 写了什么 {}", "a".repeat(3800));
+        let (state, _) = apply(&store, &pool, say("long", &text), 1).await.unwrap();
+        let task_id = state.tickets[0].task_id.clone();
+        let failed = Frame::TaskResult {
+            task_id: task_id.clone(),
+            status: MeshTaskStatus::Completed,
+            output: Some(json!({
+                "ticketId": format!("local-{task_id}"),
+                "state": "needs_review",
+                "receipt": {
+                    "workId": 42,
+                    "runId": "run-1",
+                    "checks": "failed",
+                    "checkResults": [{"family": "run_answered", "status": "failed"}]
+                }
+            })),
+            error_message: None,
+        };
+        receive(&store, "runner", &failed, 5).await.unwrap();
+        let (done, out) = apply(
+            &store,
+            &pool,
+            review_request("rw-long", &task_id, "rework", Some(&"改".repeat(200)), true),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        let child = done
+            .tickets
+            .iter()
+            .find(|t| t.rework_of.as_deref() == Some(task_id.as_str()))
+            .unwrap();
+        assert!(child.objective.len() <= 4096);
+        assert!(child.objective.contains("返工要求："));
+        assert!(child.objective.ends_with("</rework-handoff>"));
+    });
+}

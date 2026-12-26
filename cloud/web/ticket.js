@@ -7,7 +7,8 @@ const state=document.getElementById('state');
 const host=document.getElementById('ticket');
 let current,loading=false,socket,owner='',timer,draft;
 const labels={
-  queued:'排队',running:'运行中',accepted:'通过验收',needs_review:'待核对',
+  queued:'排队',running:'运行中',accepted:'通过验收',accepted_manual:'已验收（人工）',
+  needs_review:'待核对',reworked:'已退回返工',
   failed:'失败',cancelled:'已取消', passed:'通过',unverified:'未验证'
 };
 
@@ -40,8 +41,23 @@ function draw(next){
     late.textContent='已取消后收到补报 · '+time(ticket.lateResult.receivedAt)+' · '+ticket.lateResult.status;
     host.append(late);
   }
+  if(ticket.manualReview){
+    const review=ticket.manualReview;
+    const actors={browser:'网页',device:'受信任设备'};
+    const decisions={accept:'通过',rework:'退回返工'};
+    const source=(actors[review.actorKind]??'—')+(review.actorDevice?' · '+review.actorDevice:'');
+    host.append(heading('人工验收记录'),dataTable('人工验收',['发生时间','决定','操作人','来源','说明'],[
+      [time(review.at),decisions[review.decision]??'—',review.actor??'—',source,review.reason??'—']
+    ]));
+    if(review.executorChecked===false){
+      const note=document.createElement('p');
+      note.textContent=review.executorNote??'执行结果未在设备上复查';
+      host.append(note);
+    }
+    if(review.reworkTaskId)host.append(link(review.reworkTaskId,'查看返工单'));
+  }
   host.append(heading('执行时间线'));
-  const accuracy={created:'创建',assigned:'派给设备',execution_acknowledged:'设备接单',state_changed:'状态变化',approval_changed:'审批变化',receipt_recorded:'验收回执',late_result:'取消后补报'};
+  const accuracy={created:'创建',assigned:'派给设备',execution_acknowledged:'设备接单',state_changed:'状态变化',approval_changed:'审批变化',receipt_recorded:'验收回执',manual_review:'人工验收',late_result:'取消后补报'};
   if(timeline.length){
     host.append(dataTable('宿主记录',['发生时间','事件','设备','说明'],timeline.map(event=>[
       time(event.at),accuracy[event.kind]??event.kind,event.device??'—',labels[event.detail]??event.detail??'—'
@@ -64,7 +80,9 @@ function draw(next){
         item.executorDevice??'—',item.tool,decisions[item.outcome]??'待确认'])));
   }
   if(next.redispatchedFrom?.taskId)host.append(link(next.redispatchedFrom.taskId,'查看原工单'));
+  else if(ticket.reworkOf)host.append(link(ticket.reworkOf,'查看原工单'));
   for(const item of next.redispatchedTo??[])host.append(document.createTextNode(' · '),link(item.taskId,'查看重派工单'));
+  if(ticket.state==='needs_review'&&!ticket.manualReview)host.append(reviewControls(next));
   if(['queued','running'].includes(ticket.state))host.append(control('取消派工',()=>cancel()));
   if(['failed','needs_review','cancelled'].includes(ticket.state)&&ticket.project)host.append(rerun(next));
   if(ticket.state==='queued'){const a=document.createElement('a');a.href='/pm#active';a.textContent='返回管家选择或更换设备';host.append(a);}
@@ -77,6 +95,49 @@ function draw(next){
 function control(text,handle){
   const button=document.createElement('button');button.type='button';button.textContent=text;
   button.addEventListener('click',handle);return button;
+}
+
+function reviewControls(next){
+  const section=document.createElement('section');
+  const hint=document.createElement('p');
+  hint.textContent='执行端离线或已撤销时仍可验收，会注明“执行结果未在设备上复查”。';
+  const actions=document.createElement('div');
+  const accept=control('确认通过',()=>{
+    if(current&&current.revision===next.revision)
+      void send(current,{type:'review',taskId:id,decision:'accept',confirmed:true});
+  });
+  const rework=control('退回返工',()=>openRework(next));
+  actions.append(accept,rework);
+  section.append(heading('人工验收'),hint,actions);
+  return section;
+}
+
+function openRework(target){
+  const dialog=document.createElement('dialog');
+  const form=document.createElement('form');
+  form.method='dialog';
+  const title=document.createElement('h2');title.textContent='退回返工';
+  const label=document.createElement('p');
+  label.textContent='写一句返工要求，会连同上一轮回执一起派回原设备，原工单记录不改写。';
+  const reason=document.createElement('textarea');
+  reason.setAttribute('aria-label','返工要求');
+  reason.maxLength=512;
+  const note=document.createElement('p');note.setAttribute('role','status');
+  const cancel=control('取消',()=>dialog.close('cancel'));
+  const confirm=control('确认退回返工',async()=>{
+    const text=reason.value.trim();
+    if(!text){note.textContent='请先写一句返工要求。';return;}
+    if(new TextEncoder().encode(text).length>512){note.textContent='返工要求不能超过 512 字节。';return;}
+    dialog.close('confirm');
+    if(current&&current.revision===target.revision)
+      await send(current,{type:'review',taskId:id,decision:'rework',reason:text,confirmed:true});
+  });
+  form.append(title,label,reason,note,cancel,confirm);
+  dialog.append(form);
+  dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+  document.body.append(dialog);
+  dialog.showModal();
+  reason.focus();
 }
 
 async function send(next,action){
@@ -93,7 +154,10 @@ async function send(next,action){
       const newest=current?.redispatchedTo?.find(row=>!previous.has(row.taskId));
       if(newest)location.assign(link(newest.taskId,'').href);
     }else if(result)await load();
-  }catch(error){failure(state,error,()=>void load());}
+  }catch(error){
+    if(error?.status===409)showState(state,'error','该工单已处理或状态已变化，请刷新核对。',()=>void load());
+    else failure(state,error,()=>void load());
+  }
 }
 
 async function cancel(){

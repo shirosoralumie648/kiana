@@ -4,7 +4,7 @@ use crate::cli::setup::Output;
 use crate::terminal_ui::clean;
 use kiana_config::cloud::pm::{PmClient, location};
 use kiana_json::js_object::stringify;
-use kiana_pm_core::{Action, Request};
+use kiana_pm_core::{Action, Request, ReviewDecision};
 use serde_json::{Value, json};
 use std::{io::IsTerminal, time::Duration};
 use uuid::Uuid;
@@ -19,6 +19,8 @@ kiana work pm auto-read <on|off>
 kiana work pm history <project> [clear --confirm]
 kiana work pm approve <派工号> <请求号> [--ticket] --confirm
 kiana work pm deny <派工号> <请求号> [原因]
+kiana work pm accept <派工号>
+kiana work pm rework <派工号> <返工要求>
 kiana work pm cancel <派工号>
 kiana work pm prefer <项目或 ->
 kiana work pm model <托管模型编号或 ->
@@ -140,6 +142,10 @@ fn command(words: &[&str]) -> Result<Action, String> {
         ["deny", id, req, why @ ..] => {
             json!({"type":"decide","taskId":id,"requestId":req,"decision":"deny","reason":(!why.is_empty()).then(||why.join(" "))})
         }
+        ["accept", id] => json!({"type":"review","taskId":id,"decision":"accept","confirmed":true}),
+        ["rework", id, why @ ..] if !why.is_empty() => {
+            json!({"type":"review","taskId":id,"decision":"rework","reason":why.join(" "),"confirmed":true})
+        }
         ["cancel", id] => json!({"type":"cancel","taskId":id}),
         ["model", name] => json!({"type":"model","model":(*name!="-").then_some(name)}),
         ["prefer", name] => json!({"type":"preferences","project":(*name!="-").then_some(name)}),
@@ -227,7 +233,9 @@ async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> 
         _ => {
             let request = new_request(command(&words)?);
             let selector = match &request.action {
-                Action::Choose { task_id, .. } | Action::Decide { task_id, .. } => task_id.clone(),
+                Action::Choose { task_id, .. }
+                | Action::Decide { task_id, .. }
+                | Action::Review { task_id, .. } => task_id.clone(),
                 _ => format!("pm-{}-", request.id),
             };
             let mut result = client.request(Some(&json!(request))).await?;
@@ -282,6 +290,19 @@ fn planning_details(task: &Value) -> String {
     )
 }
 
+fn state_label(state: &str) -> &str {
+    match state {
+        "queued" => "等待接单",
+        "running" => "执行中",
+        "accepted" => "已验收",
+        "accepted_manual" => "已验收（人工）",
+        "needs_review" => "需复核",
+        "reworked" => "已退回返工",
+        "cancelled" => "已取消",
+        _ => "未完成",
+    }
+}
+
 fn lines(view: &Value) -> Vec<String> {
     let mut out = vec!["Kiana Work · 私人管家".into()];
     for line in array(view, "conversation").iter().rev().take(6).rev() {
@@ -296,7 +317,7 @@ fn lines(view: &Value) -> Vec<String> {
             "{}  {}  {}  {}",
             val(item, "taskId"),
             val(item, "project"),
-            val(item, "state"),
+            state_label(val(item, "state")),
             val(item, "objective")
         )));
         let checks = array(item, "acceptanceCriteria")
@@ -340,6 +361,39 @@ fn lines(view: &Value) -> Vec<String> {
                 val(card, "reason")
             )));
         }
+        if let Some(rework) = item["reworkOf"].as_str() {
+            out.push(clean(&format!("  返工自  {rework}")));
+        }
+        let review = &item["manualReview"];
+        if review.is_object() {
+            let decision = match review["decision"].as_str() {
+                Some("accept") => "通过",
+                Some("rework") => "退回返工",
+                _ => "人工验收",
+            };
+            let source = match review["actorKind"].as_str() {
+                Some("browser") => "网页",
+                _ => "设备",
+            };
+            let device = review["actorDevice"]
+                .as_str()
+                .map(|value| format!(" {value}"))
+                .unwrap_or_default();
+            let mut text = format!(
+                "  人工验收  {decision} · {} · {source}{device}",
+                val(review, "actor")
+            );
+            if let Some(reason) = review["reason"].as_str() {
+                text.push_str(&format!(" · 返工要求 {reason}"));
+            }
+            if let Some(child) = review["reworkTaskId"].as_str() {
+                text.push_str(&format!(" · 返工单 {child}"));
+            }
+            if let Some(note) = review["executorNote"].as_str() {
+                text.push_str(&format!(" · {note}"));
+            }
+            out.push(clean(&text));
+        }
     }
     out
 }
@@ -373,5 +427,37 @@ mod tests {
         assert!(confirmed);
         assert_eq!(acceptance_criteria.len(), 2);
         assert!(command(&["choose", "pm-1-0", "dev", "gallery", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn review_commands_carry_decision_reason_and_confirmation() {
+        let Action::Review {
+            task_id,
+            decision,
+            reason,
+            confirmed,
+            ..
+        } = command(&["accept", "pm-1-0"]).unwrap()
+        else {
+            panic!("expected review");
+        };
+        assert_eq!(task_id, "pm-1-0");
+        assert_eq!(decision, ReviewDecision::Accept);
+        assert_eq!(reason, None);
+        assert!(confirmed);
+
+        let Action::Review {
+            decision,
+            reason,
+            confirmed,
+            ..
+        } = command(&["rework", "pm-1-0", "请补充", "测试"]).unwrap()
+        else {
+            panic!("expected rework");
+        };
+        assert_eq!(decision, ReviewDecision::Rework);
+        assert_eq!(reason.as_deref(), Some("请补充 测试"));
+        assert!(confirmed);
+        assert!(command(&["rework", "pm-1-0"]).is_err());
     }
 }
