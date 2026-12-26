@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use kiana_ext_api::tool_types::ToolAnnotations;
 use kiana_policy::{
     ActionKind, PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy,
-    PermissionRequest, PermissionRule, RuleDecision,
+    PermissionRequest, RuleDecision,
 };
 use kiana_resources::mcp_annotations::apply_mcp_annotations;
 

@@ -1405,7 +1405,7 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
         Some(&parent_policy),
         PermissionMode::ReadOnly,
         Some(PermissionMode::ReadOnly),
-        cwd,
+        cwd.clone(),
         tools,
         Vec::new(),
         kiana_session::subagent::SubagentApprovalMode::Headless,

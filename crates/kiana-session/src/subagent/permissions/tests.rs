@@ -1,5 +1,6 @@
 use super::*;
 use crate::subagent::canonical_tool::ToolSelection;
+use kiana_policy::PermissionRule;
 use serde_json::json;
 
 fn request(tool: &str, args: serde_json::Value) -> PermissionRequest {
