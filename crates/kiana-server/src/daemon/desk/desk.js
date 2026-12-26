@@ -63,7 +63,8 @@ function welcome() {
 function controls() {
   const busy = view?.pending != null;
   $('#send').hidden = busy;
-  $('#send').disabled = !secret || !view?.model || !input.value.trim() || changePending;
+  $('#send').disabled = !secret || !view?.model || !input.value.trim() || changePending ||
+    modelSwitching || view?.modelSwitching === true;
   $('#stop').hidden = !busy;
   $('#stop').disabled = changePending || !!view?.stopping;
   const warning = view?.problem || localWarning || '';

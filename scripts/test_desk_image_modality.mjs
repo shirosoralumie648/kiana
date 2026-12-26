@@ -326,6 +326,7 @@ globalThis.__deskTest = {
   setView: (v) => { view = v; },
   getState: () => ({ localWarning, previousDeskModel, modelSwitchError, modelSwitching }),
   setWarning: (w) => { localWarning = w; },
+  setSecret: (v) => { secret = v; },
   setRefreshImpl: (fn) => { refreshImpl = fn; },
 };
 `;
@@ -546,6 +547,55 @@ test('desk VM: failed model switches keep previous model and local warning isola
   st = api.getState();
   assert.equal(st.modelSwitchError, '');
   assert.deepEqual(JSON.parse(JSON.stringify(st.previousDeskModel)), { provider: 'fixture', id: 'pm-vision' });
+});
+
+test('desk VM: Send stays disabled while a model switch is in flight', async () => {
+  const { api, $, sandbox } = deskVmSandbox();
+  api.setView(baseDeskView());
+  api.setSecret('a'.repeat(64));
+  const ta = $('#composer textarea');
+  ta.value = 'hello';
+  api.controls();
+  assert.equal($('#send').disabled, false, 'baseline Send is enabled with a draft');
+
+  const gate = deferred();
+  sandbox.fetchImpl = () => gate.promise;
+  api.setRefreshImpl(async () => {});
+  const pending = api.switchDeskModel('fixture', 'pm-vision');
+  assert.equal(api.getState().modelSwitching, true);
+  assert.equal($('#send').disabled, true, 'Send disabled while model switch is in flight');
+  assert.equal($('#model-select').disabled, true);
+  await api.switchDeskModel('fixture', 'pm-vision');
+  assert.equal($('#send').disabled, true, 'second switch attempt does not unlock Send');
+
+  gate.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ revision: 6, model: 'pm-vision', previous: { provider: 'fixture', id: 'pm-test' } }),
+    text: async () => '',
+  });
+  await pending;
+  assert.equal(api.getState().modelSwitching, false);
+  assert.equal($('#send').disabled, false, 'Send re-enabled after the switch settles');
+
+  // Snapshot-reported in-flight switch from another page also disables Send.
+  api.setView({ ...baseDeskView(), modelSwitching: true });
+  api.controls();
+  assert.equal($('#send').disabled, true, 'server-reported modelSwitching disables Send');
+  api.setView({ ...baseDeskView(), modelSwitching: false });
+  api.controls();
+  assert.equal($('#send').disabled, false);
+
+  // A rejected switch (409) also releases the Send lock.
+  sandbox.fetchImpl = async () => ({
+    ok: false,
+    status: 409,
+    text: async () => '当前会话正忙',
+    json: async () => ({}),
+  });
+  await api.switchDeskModel('fixture', 'pm-vision');
+  assert.equal(api.getState().modelSwitching, false);
+  assert.equal($('#send').disabled, false, 'Send re-enabled after a rejected switch');
 });
 
 test('desk VM: image thumbnails render full data URL, counts, and capability notice', () => {

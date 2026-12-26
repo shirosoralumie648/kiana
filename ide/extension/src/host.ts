@@ -247,10 +247,18 @@ export function httpStatusOf(raw: string): number | undefined {
 }
 
 function bedrockStatus(lower: string): number | undefined {
-  if (['unrecognizedclientexception', 'invalidclienttokenid', 'expiredtokenexception'].some((n) => lower.includes(n)))
+  if (
+    ['unrecognizedclientexception', 'invalidclienttokenid', 'expiredtokenexception'].some((n) =>
+      lower.includes(n),
+    )
+  )
     return 401;
   if (['accessdeniedexception', 'accessdenied'].some((n) => lower.includes(n))) return 403;
-  if (['throttlingexception', 'throttling error', 'toomanyrequestsexception', 'rate exceeded'].some((n) => lower.includes(n)))
+  if (
+    ['throttlingexception', 'throttling error', 'toomanyrequestsexception', 'rate exceeded'].some((n) =>
+      lower.includes(n),
+    )
+  )
     return 429;
   return undefined;
 }
@@ -287,7 +295,10 @@ export function describeModelError(raw: string): string {
     return '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
   }
   const lower = raw.toLowerCase();
-  if ((code === 400 || code === 415 || code === 422) && (lower.includes('image') || lower.includes('vision'))) {
+  if (
+    (code === 400 || code === 415 || code === 422) &&
+    (lower.includes('image') || lower.includes('vision'))
+  ) {
     return IMAGE_REJECTED_TEXT;
   }
   if (code === undefined || code === 400 || code === 415 || code === 422) {
@@ -354,9 +365,14 @@ function sanitizedModelFallback(message: string): string {
       kept.push('Bearer ***');
     } else if (tl.includes('sk-')) {
       kept.push('sk-***');
-    } else if (['ghp_', 'gho_', 'ghs_', 'github_pat_', 'aizasy', 'xoxb-', 'xoxp-'].some((p) => tl.includes(p))) {
+    } else if (
+      ['ghp_', 'gho_', 'ghs_', 'github_pat_', 'aizasy', 'xoxb-', 'xoxp-'].some((p) => tl.includes(p))
+    ) {
       kept.push('***');
-    } else if (['api_key', 'apikey', 'token=', 'secret=', 'password='].some((p) => tl.includes(p)) || hasWord(tl, 'key=')) {
+    } else if (
+      ['api_key', 'apikey', 'token=', 'secret=', 'password='].some((p) => tl.includes(p)) ||
+      hasWord(tl, 'key=')
+    ) {
       kept.push('***');
     } else {
       kept.push(token);

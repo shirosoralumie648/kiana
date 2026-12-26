@@ -730,6 +730,7 @@ async fn pdfinfo_password_error_returns_chinese_password_message() {
     assert!(!marker.exists(), "pdftoppm must not run");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn text_budget_exhaustion_reports_actual_pages_and_truncation() {
     let temp = tempdir().unwrap();
@@ -759,6 +760,60 @@ async fn text_budget_exhaustion_reports_actual_pages_and_truncation() {
         !t.contains("pages 1-20 of 20 as text"),
         "header must not claim all 20 pages: {}",
         &t[..t.len().min(120)]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_text_budget_reports_actual_pages_and_skips_pages_after_budget() {
+    let temp = tempdir().unwrap();
+    let pdf = temp.path().join("long-mixed.pdf");
+    let mut streams: Vec<String> = (1..=19)
+        .map(|p| {
+            format!(
+                "BT /F1 12 Tf 72 720 Td (page {p} {}) Tj ET",
+                "A".repeat(7000)
+            )
+        })
+        .collect();
+    streams.push(String::new());
+    write_stream_pdf(&pdf, &streams);
+    let content = render_pdf(&pdf, Some("1-20"), &PdfReadSettings::default(), None, None)
+        .await
+        .unwrap();
+    let (texts, images) = texts_and_images(&content);
+    assert_eq!(
+        images, 0,
+        "page 20 must be omitted after the text budget is spent"
+    );
+    let header = &texts[0];
+    assert!(
+        header.contains("已截断，请用 pages 参数分段读取"),
+        "missing truncation note: {header}"
+    );
+    assert!(
+        !header.contains("Read PDF pages 1-20 of 20."),
+        "header must not claim all 20 pages: {header}"
+    );
+    let written = texts.len() - 1;
+    assert!(
+        written > 0 && written < 20,
+        "unexpected included page count {written}"
+    );
+    assert!(
+        header.starts_with(&format!(
+            "Read PDF pages 1-{written} of 20 ({written} pages)."
+        )),
+        "header must report the included pages: {header}"
+    );
+    assert!(
+        texts[1..].iter().all(|text| text.starts_with("--- Page ")),
+        "only text page blocks may follow the header"
+    );
+    let total_chars: usize = texts.iter().map(|text| text.chars().count()).sum();
+    assert!(
+        total_chars <= 120_000,
+        "mixed PDF text exceeded the shared budget: {total_chars}"
     );
 }
 

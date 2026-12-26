@@ -9,7 +9,9 @@ use kiana_ai::types::{
 use kiana_session::agent_session::ModelMutationOptions;
 use kiana_session::readonly_commands::selected_model_id;
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,7 +47,22 @@ pub(super) struct Conversation {
     pub(super) local_session: Option<String>,
     pub(super) steering: Vec<(kiana_session::agent_session::PendingMessageId, usize)>,
     pub(super) stopping: bool,
+    // Set while `select_model` awaits authentication so turns and switches cannot race it.
+    pub(super) model_switching: bool,
     pub(super) problem: Option<String>,
+}
+
+/// Releases the model-switch reservation on success, error, or cancellation.
+struct ModelSwitchReservation {
+    chat: Rc<RefCell<Conversation>>,
+}
+
+impl Drop for ModelSwitchReservation {
+    fn drop(&mut self) {
+        if let Ok(mut chat) = self.chat.try_borrow_mut() {
+            chat.model_switching = false;
+        }
+    }
 }
 
 impl Conversation {
@@ -63,12 +80,16 @@ impl Conversation {
             local_session: None,
             steering: Vec::new(),
             stopping: false,
+            model_switching: false,
             problem: None,
         })
     }
 
     pub(super) fn idle_at(&self, revision: u64) -> bool {
-        self.revision == revision && self.pending.is_none() && !self.stopping
+        self.revision == revision
+            && self.pending.is_none()
+            && !self.stopping
+            && !self.model_switching
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -182,7 +203,7 @@ impl Desk {
             StatusCode::OK,
             &json!({
                 "revision":chat.revision, "messages":chat.pairs, "messageTimes":chat.times, "pending":chat.pending,
-                "stopping":chat.stopping, "problem":chat.problem,
+                "stopping":chat.stopping, "modelSwitching":chat.model_switching, "problem":chat.problem,
                 "model":selected_model_id(&self.session),
                 "modelInfo":model_info, "modelOptions":model_options,
                 "imageCount":image_count, "imageItems":image_items,
@@ -209,6 +230,7 @@ impl Desk {
             || chat.revision != change.revision
             || chat.pending.is_some() != stop
             || chat.stopping
+            || chat.model_switching
         {
             return text_response(StatusCode::CONFLICT, "refresh desk");
         }
@@ -274,17 +296,24 @@ impl Desk {
         let Ok(edit) = serde_json::from_slice::<ModelChange>(bytes) else {
             return text_response(StatusCode::BAD_REQUEST, "请求参数无效。");
         };
-        let busy = !self.conversation.borrow().idle_at(edit.revision)
-            || self.session.is_streaming()
-            || self.session.is_compacting()
-            || !self.session.is_idle()
-            || self.shutdown.is_cancelled();
-        if busy {
-            return text_response(
-                StatusCode::CONFLICT,
-                "当前会话正忙或页面状态已过期，请刷新后重试。",
-            );
-        }
+        let reservation = {
+            let mut chat = self.conversation.borrow_mut();
+            if !chat.idle_at(edit.revision)
+                || self.session.is_streaming()
+                || self.session.is_compacting()
+                || !self.session.is_idle()
+                || self.shutdown.is_cancelled()
+            {
+                return text_response(
+                    StatusCode::CONFLICT,
+                    "当前会话正忙或页面状态已过期，请刷新后重试。",
+                );
+            }
+            chat.model_switching = true;
+            ModelSwitchReservation {
+                chat: Rc::clone(&self.conversation),
+            }
+        };
         let is_chat = |m: &Model| m.model_type.unwrap_or_default() == ModelType::Chat;
         let Some(target) = self
             .session
@@ -308,6 +337,7 @@ impl Desk {
                 },
             )
             .await;
+        drop(reservation);
         if let Err(error) = changed {
             let reason =
                 kiana_core::provider_diagnostic::explain_request_failure(&error.to_string());
@@ -397,7 +427,7 @@ impl Desk {
                 for (idx, block) in blocks.iter().enumerate() {
                     if let UserContentBlock::Image(img) = block {
                         total += 1;
-                        recent.push_back((format!("{}:{}", entry.id(), idx), img.data.as_str()));
+                        recent.push_back((format!("{}:{}", entry.id(), idx), img.data.clone()));
                         while recent.len() > 4 {
                             recent.pop_front();
                         }
@@ -411,7 +441,7 @@ impl Desk {
             let mut value = match cached {
                 Some(value) => value,
                 None => {
-                    let value = crate::daemon::image_preview::thumbnail_value(data).await;
+                    let value = crate::daemon::image_preview::thumbnail_value(&data).await;
                     let mut cache = self.image_cache.borrow_mut();
                     if cache.len() >= 16 {
                         if let Some(oldest) = cache.keys().next().cloned() {
@@ -430,3 +460,7 @@ impl Desk {
         (total, items)
     }
 }
+
+#[cfg(test)]
+#[path = "turns/tests.rs"]
+mod tests;

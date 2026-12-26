@@ -413,17 +413,53 @@ async fn extract_pages(
         rendered.extend(images);
         temps.push(temp);
     }
-    let mut content = vec![text_block(format!(
-        "Read PDF pages {start}-{end} of {total}."
-    ))];
+    let mut body = Vec::new();
+    // Keep room for the header line so the whole text stays within MAX_TEXT_CHARS.
+    let mut budget = MAX_TEXT_CHARS.saturating_sub(128);
+    let mut last_page = start.saturating_sub(1);
+    let mut written = 0usize;
+    let mut truncated = false;
     for (i, part) in parts.iter().enumerate() {
         let page = start + i;
+        if budget == 0 {
+            truncated = true;
+            break;
+        }
         if usable[i] {
-            content.push(text_block(format!("--- Page {page} ---\n{}", part.trim())));
+            let prefix = format!("--- Page {page} ---\n");
+            let prefix_len = prefix.chars().count();
+            let remaining = budget.saturating_sub(prefix_len);
+            let text = part.trim();
+            let taken: String = text.chars().take(remaining).collect();
+            let full = taken.chars().count() == text.chars().count() && prefix_len <= budget;
+            budget = budget.saturating_sub(prefix_len + taken.chars().count());
+            body.push(text_block(format!("{prefix}{taken}")));
+            last_page = page;
+            written += 1;
+            if !full {
+                truncated = true;
+                break;
+            }
         } else if let Some((_, image)) = rendered.iter().find(|(p, _)| *p == page) {
-            push_image(&mut content, image).await?;
+            push_image(&mut body, image).await?;
+            last_page = page;
+            written += 1;
         }
     }
+    let header = if truncated {
+        let range_label = if written == 0 {
+            format!("{start}-{start}")
+        } else {
+            format!("{start}-{last_page}")
+        };
+        format!(
+            "Read PDF pages {range_label} of {total} ({written} pages).\n…(已截断，请用 pages 参数分段读取)"
+        )
+    } else {
+        format!("Read PDF pages {start}-{end} of {total}.")
+    };
+    let mut content = vec![text_block(header)];
+    content.extend(body);
     drop(temps);
     Ok(content)
 }

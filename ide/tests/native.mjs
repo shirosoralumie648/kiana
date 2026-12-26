@@ -73,7 +73,8 @@ if (process.argv[2] !== '--isolated' && process.argv[2] !== '--isolated-vision')
     assert(backReqs.length >= 1, 'expected at least one request after switching back');
     assert(
       backReqs.every((r) => !r.hasImage),
-      'switched-back text model requests must carry 0 images: ' + JSON.stringify(backReqs.map((r) => r.hasImage)),
+      'switched-back text model requests must carry 0 images: ' +
+        JSON.stringify(backReqs.map((r) => r.hasImage)),
     );
     assert(
       backReqs.some((r) => r.raw.includes('当前模型看不到')),

@@ -109,10 +109,7 @@ test('model error explanations mirror the shared classification and never leak s
     ['request timed out', NET_TEXT],
     ['{"error":{"code":401,"message":"Invalid image input"}}', AUTH_TEXT],
     ['{"error":{"code":429,"message":"quota"}}', QUOTA_TEXT],
-    [
-      'AccessDeniedException: User: arn:aws:iam::123456789012:user/bob is not authorized',
-      AUTH_TEXT,
-    ],
+    ['AccessDeniedException: User: arn:aws:iam::123456789012:user/bob is not authorized', AUTH_TEXT],
     ['UnrecognizedClientException: security token invalid', AUTH_TEXT],
     ['Throttling error: Rate exceeded', QUOTA_TEXT],
     ['400 Invalid image file format', IMAGE_REJECTED],
@@ -134,7 +131,10 @@ test('model error explanations mirror the shared classification and never leak s
   assert(!isVisionCapabilityError('400 Unsupported image size: dimensions exceed maximum of 8192 pixels'));
   assert(isVisionCapabilityError('manifest:vision unsupported image size'));
   assert(new HostError('E_CONFLICT', 'focus_epoch_mismatch').message.includes('操作状态已变化'));
-  assert.equal(new HostError('unknown_command', 'unknown_command').message, 'Host 未能完成此操作。请刷新后重试。');
+  assert.equal(
+    new HostError('unknown_command', 'unknown_command').message,
+    'Host 未能完成此操作。请刷新后重试。',
+  );
   assert.equal(new HostError('E_CONFLICT', '缺少 API 密钥').message, '缺少 API 密钥');
   for (const raw of [
     'Invalid api_key=sk-liveSecret123456',
@@ -436,7 +436,11 @@ async function openVision(t) {
         if (!entry || block?.type !== 'image') {
           return json(400, {
             id: call.id,
-            error: { code: 'E_NOT_FOUND', message: 'no image at entry_id', data: { reason: '图片已不在当前上下文' } },
+            error: {
+              code: 'E_NOT_FOUND',
+              message: 'no image at entry_id',
+              data: { reason: '图片已不在当前上下文' },
+            },
           });
         }
         if (call.params.block_index === 3) {
@@ -571,6 +575,76 @@ test('session model fetch never blocks refresh and decorates images once loaded'
   assert.equal(row().canSwitchVision, true);
 });
 
+test('evicted thumbnails show a cache-limit note instead of loading forever', async (t) => {
+  const { project, hostState, state, row } = await openVision(t);
+  await waitFor(
+    () => row()?.images?.[0]?.dataUrl === LONG_DATA_URL && row()?.images?.[1]?.note?.includes(SVG_REASON),
+    'initial thumbnails never settled',
+    5000,
+  );
+
+  const originalHistory = hostState.history;
+  hostState.sessionId = 's2';
+  hostState.history = Array.from({ length: 65 }, (_, i) => ({
+    entry_id: 'img-' + i,
+    message: {
+      role: 'toolResult',
+      toolName: 'read',
+      content: [{ type: 'image', data: 'AAA', mimeType: 'image/png' }],
+      timestamp: i + 1,
+    },
+  }));
+  const before = hostState.previewCalls.length;
+  await project.safe(() => project.refresh());
+  const imageRows = () => state().messages.flatMap((m) => m.images ?? []);
+  await waitFor(
+    () => {
+      const imgs = imageRows();
+      return (
+        imgs.length === 65 &&
+        imgs.filter((im) => im.dataUrl).length === 64 &&
+        imgs.some((im) => !im.dataUrl && im.note?.includes('缓存上限'))
+      );
+    },
+    '65 images did not settle to 64 cached thumbnails: ' +
+      JSON.stringify(imageRows().map((im) => [im.entryId, !!im.dataUrl, im.note])),
+    10000,
+  );
+  const imgs = imageRows();
+  assert.equal(hostState.previewCalls.length - before, 65);
+  const evicted = imgs.filter((im) => !im.dataUrl);
+  assert.equal(evicted.length, 1);
+  assert.match(evicted[0].entryId, /^img-[0-3]$/, 'oldest batch image should be evicted first');
+  assert.ok(evicted[0].note && evicted[0].note !== '图片预览加载中…', String(evicted[0].note));
+  assert.ok(evicted[0].note.includes('缓存上限'), evicted[0].note);
+  for (const im of imgs) {
+    if (im === evicted[0]) continue;
+    assert.equal(im.dataUrl, LONG_DATA_URL, im.entryId);
+    assert.equal(im.note, undefined, im.entryId);
+  }
+
+  // Evicted keys stay requested, so rescheduling must not spin on them.
+  project.scheduleThumbnails();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hostState.previewCalls.length - before, 65);
+
+  // Switching sessions drops the eviction state together with the cache.
+  hostState.history = originalHistory;
+  hostState.sessionId = 's1';
+  await project.safe(() => project.refresh());
+  await waitFor(
+    () => {
+      const first = state().messages.find((m) => m.id === 'e-img');
+      return (
+        first?.images?.[0]?.dataUrl === LONG_DATA_URL && first?.images?.[1]?.note?.includes(SVG_REASON)
+      );
+    },
+    'session switch did not reload thumbnails',
+    5000,
+  );
+});
+
 test('switching to a vision model and back is session-scoped and keeps original images', async (t) => {
   const { project, hostState, state, row } = await openVision(t);
   await waitFor(() => row()?.imageNotice === '当前模型看不到这张图', 'initial imageNotice missing', 5000);
@@ -608,7 +682,12 @@ test('switching to a vision model and back is session-scoped and keeps original 
     JSON.stringify(hostState.previewCalls),
   );
   assert.equal(
-    (await project.host.imagePreview('s1', 'missing-entry', 1).then(() => null, (e) => e.message)).includes('图片已不在当前上下文'),
+    (
+      await project.host.imagePreview('s1', 'missing-entry', 1).then(
+        () => null,
+        (e) => e.message,
+      )
+    ).includes('图片已不在当前上下文'),
     true,
   );
   assert.equal(row().images.length, 2);
@@ -710,6 +789,7 @@ test('provider_error run.failed keeps its row and does not hand back the prompt'
   };
   await send('draft text');
   await waitFor(() => state().unsent, 'auth failure did not return the draft', 5000);
+  await waitFor(() => !state().busy, 'auth failure did not settle the turn', 5000);
   assert.equal(state().unsent.text, 'draft text');
   assert.match(state().error, /没有可用的凭据/);
 
@@ -947,10 +1027,17 @@ test('visionAvailable stays true with empty visionModels and switch reports conf
   const getsBefore = hostState.modelGetCalls;
   await project.host.sessionModel('s1').catch(() => {});
   await project.safe(() => project.refresh());
-  await waitFor(() => hostState.modelGetCalls > getsBefore, 'refresh fetched updated session model', 5000);
-  await waitFor(() => state().visionAvailable === true, 'visionAvailable dropped with empty visionModels', 5000);
+  await waitFor(
+    () =>
+      hostState.modelGetCalls > getsBefore &&
+      state().visionAvailable === true &&
+      project.sessionModel?.visionModels?.length === 0,
+    'visionAvailable dropped with empty visionModels',
+    5000,
+  );
   await project.safe(() => project.receive({ action: 'switchVisionModel' }));
   assert.ok(state().modelSwitchError.includes('配置支持图片的模型'), state().modelSwitchError);
+  assert.equal(hostState.modelSetCalls.length, 0);
 });
 
 test('panel.js shows vision switch buttons, error text and posts actions (vm)', () => {
@@ -1009,11 +1096,9 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
     },
   };
   vm.createContext(sandbox);
-  vm.runInContext(
-    readFileSync(new URL('../extension/media/panel.js', import.meta.url), 'utf8'),
-    sandbox,
-    { filename: 'panel.js' },
-  );
+  vm.runInContext(readFileSync(new URL('../extension/media/panel.js', import.meta.url), 'utf8'), sandbox, {
+    filename: 'panel.js',
+  });
   const emit = (extra) =>
     messageHandler({
       data: {

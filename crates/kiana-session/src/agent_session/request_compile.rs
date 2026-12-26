@@ -283,6 +283,9 @@ pub(super) fn verify_dispatch_attestation(
     let Some(binding) = current else {
         return Ok((project_for_model(model, context), None));
     };
+    // The attestation above covers the raw transcript. Budgets must see the
+    // request the model will actually receive, so project images first.
+    let context = project_for_model(model, context);
     let store = if child {
         worker_archive
     } else {

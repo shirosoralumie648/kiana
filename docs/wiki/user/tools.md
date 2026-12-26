@@ -179,7 +179,7 @@ kiana --tools +find,-bash
 
 SDK 自定义工具可以传入 `ReadToolOptions.text`。兼容旧版的 `create_read_tool_definition(cwd, None)` 默认不显示行号。用 `encoding_rs` 支持的 `gbk` 可读取无 BOM 文本，未知编码标签会产生诊断并回退 UTF-8。
 
-PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先用 `pdftotext -layout` 提取文字，只对连续无文字/乱码页区间（含纯页码或短图注不足 20 个非空白字符的图表页）调用 `pdftoppm` 渲染 PNG 附件，并按页码交错排列文字块与图片；整份都没有可用文字时渲染全部选中页。文字输出受字符预算限制，超出时按实际写入页标注截断并提示用 `pages` 分段读取。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。`pdfinfo` 或 `pdftotext` 因密码失败时返回中文密码提示且不渲染图片；只缺 `pdftotext` 时回退整段渲染图片，只缺 `pdftoppm` 时纯文字 PDF 仍返回文字、遇到无字页才返回 Poppler 安装提示（Debian/Ubuntu 的 `poppler-utils`）。
+PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先用 `pdftotext -layout` 提取文字，只对连续无文字/乱码页区间（含纯页码或短图注不足 20 个非空白字符的图表页）调用 `pdftoppm` 渲染 PNG 附件，并按页码交错排列文字块与图片；整份都没有可用文字时渲染全部选中页。文字与混排输出共用字符预算（先留出标题行）：预算耗尽或某页未写全时停止输出后续页，后续无字页也不再渲染图片，并把标题改为实际写入范围 `Read PDF pages 起-止 of 总页数 (已写入页数 pages).`，另起一行提示「…(已截断，请用 pages 参数分段读取)」；未截断时保持原范围标题。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。`pdfinfo` 或 `pdftotext` 因密码失败时返回中文密码提示且不渲染图片；只缺 `pdftotext` 时回退整段渲染图片，只缺 `pdftoppm` 时纯文字 PDF 仍返回文字、遇到无字页才返回 Poppler 安装提示（Debian/Ubuntu 的 `poppler-utils`）。
 
 `.ipynb` 分支读取 UTF-8 Notebook JSON，返回带 ID 的单元格源码、保存的文本输出、错误输出和 PNG 附件。缺失 ID 的单元格显示为从 0 开始的 `cell-N`。过长的单元格输出以提示代替。
 

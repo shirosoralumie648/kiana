@@ -76,6 +76,7 @@ export class Project {
   private thumbnailNotes = new Map<string, string>();
   private thumbnailInflight = new Set<string>();
   private thumbnailRequested = new Set<string>();
+  private thumbnailEvicted = new Set<string>();
   private thumbnailRunning = false;
   private pending: Baseline | undefined;
   private timer: NodeJS.Timeout | undefined;
@@ -598,6 +599,7 @@ export class Project {
       this.thumbnailNotes.clear();
       this.thumbnailInflight.clear();
       this.thumbnailRequested.clear();
+      this.thumbnailEvicted.clear();
     }
     // Only conversations with image references need the current model's modalities.
     if (this.messages.some((row) => row.images?.length)) this.scheduleSessionModelSync();
@@ -671,7 +673,10 @@ export class Project {
       const images = row.images.map((im) => {
         const key = im.entryId + ':' + im.blockIndex;
         const dataUrl = this.thumbnails.get(key);
-        const note = this.thumbnailNotes.get(key);
+        const evictedNote = this.thumbnailEvicted.has(key)
+          ? '图片预览已超出缓存上限，暂不显示，原图仍保留在会话中。'
+          : undefined;
+        const note = this.thumbnailNotes.get(key) || evictedNote;
         return {
           entryId: im.entryId,
           blockIndex: im.blockIndex,
@@ -731,17 +736,25 @@ export class Project {
                     if (res.status === 'ok' && typeof res.dataUrl === 'string') {
                       if (this.thumbnails.size >= 64) {
                         const first = this.thumbnails.keys().next().value;
-                        if (first !== undefined) this.thumbnails.delete(first);
+                        if (first !== undefined) {
+                          this.thumbnails.delete(first);
+                          this.thumbnailEvicted.add(first);
+                        }
                       }
                       this.thumbnails.set(key, res.dataUrl);
                       this.thumbnailNotes.delete(key);
+                      this.thumbnailEvicted.delete(key);
                       updated = true;
                     } else {
                       if (this.thumbnailNotes.size >= 64) {
                         const first = this.thumbnailNotes.keys().next().value;
-                        if (first !== undefined) this.thumbnailNotes.delete(first);
+                        if (first !== undefined) {
+                          this.thumbnailNotes.delete(first);
+                          this.thumbnailEvicted.add(first);
+                        }
                       }
                       this.thumbnailNotes.set(key, res.reason || '图片预览暂不可用，原图仍保留在会话中。');
+                      this.thumbnailEvicted.delete(key);
                       updated = true;
                     }
                   }
