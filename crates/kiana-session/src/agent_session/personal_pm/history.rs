@@ -15,16 +15,26 @@ const PERSONAL_ENTRY: &str = "kiana.pm.personal_turn.v1";
 const MAX_PAIRS: usize = 4;
 const HISTORY_BYTES: usize = 8192;
 
-fn user_text(message: &AgentMessage) -> Option<&str> {
+fn user_text(message: &AgentMessage) -> Option<String> {
     let AgentMessage::Standard(Message::User(user)) = message else {
         return None;
     };
     match &user.content {
-        UserContent::Text(s) => Some(s),
-        UserContent::Blocks(parts) => match parts.as_slice() {
-            [UserContentBlock::Text(text)] => Some(&text.text),
-            _ => None,
-        },
+        UserContent::Text(s) => Some(s.clone()),
+        UserContent::Blocks(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    UserContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if texts.is_empty() {
+                None
+            } else {
+                Some(texts.concat())
+            }
+        }
     }
 }
 
@@ -35,7 +45,7 @@ fn current(manager: &SessionManager, recall: &Recall) -> Option<String> {
     work_branch_rev(manager)
         .take_while(|e| Some(e.id()) != recall.anchor.as_deref())
         .filter_map(|entry| match entry {
-            SessionEntry::Message(item) if user_text(&item.message) == Some(query) => {
+            SessionEntry::Message(item) if user_text(&item.message).as_deref() == Some(query) => {
                 Some(item.id.clone())
             }
             _ => None,
@@ -86,7 +96,7 @@ pub(super) fn previous(manager: &SessionManager) -> Option<(String, String, Stri
     };
     Some((
         user.id.clone(),
-        user_text(&user.message)?.into(),
+        user_text(&user.message)?,
         data["key"].as_str()?.into(),
     ))
 }
@@ -107,13 +117,13 @@ impl Core {
         let pair = self.with_session(|manager| {
             let user = current(manager, &recall)?;
             let mut answer = None;
-            let mut extra = Vec::new();
+            let mut extra: Vec<(String, String)> = Vec::new();
             for entry in work_branch_rev(manager) {
                 if entry.id() == user {
                     extra.reverse();
                     if !extra
                         .iter()
-                        .map(|(_, text)| *text)
+                        .map(|(_, text)| text.as_str())
                         .eq(recall.steering.iter().map(String::as_str))
                     {
                         return None;
@@ -350,14 +360,14 @@ pub(super) fn recent(manager: &SessionManager) -> Vec<(String, String, u64)> {
             let SessionEntry::Message(answer) = manager.get_entry(data["answer"].as_str()?)? else {
                 return None;
             };
-            let mut input = user_text(&user.message)?.to_owned();
+            let mut input = user_text(&user.message)?;
             if tag.custom_type == STEERED {
                 for id in data["steering"].as_array()?.iter().take(32) {
                     let SessionEntry::Message(entry) = manager.get_entry(id.as_str()?)? else {
                         return None;
                     };
                     input.push('\n');
-                    input.push_str(user_text(&entry.message)?);
+                    input.push_str(&user_text(&entry.message)?);
                 }
             }
             let reply = as_assistant(&answer.message)?;
@@ -380,15 +390,33 @@ pub(super) fn recent(manager: &SessionManager) -> Vec<(String, String, u64)> {
     pairs
 }
 
-pub(super) fn final_text(manager: &SessionManager, anchor: Option<&str>) -> Option<String> {
+pub(super) fn desk_reply(manager: &SessionManager, anchor: Option<&str>) -> Result<String, String> {
     for entry in work_branch_rev(manager).take_while(|e| Some(e.id()) != anchor) {
         if let SessionEntry::Message(item) = entry {
-            let reply = as_assistant(&item.message)?;
-            if reply.stop_reason == StopReason::Stop {
-                return crate::subagent::runner::assistant_text(Some(reply));
-            }
-            break;
+            let Some(reply) = as_assistant(&item.message) else {
+                break;
+            };
+            return match reply.stop_reason {
+                StopReason::Stop => crate::subagent::runner::assistant_text(Some(reply))
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| {
+                        "模型本轮没有返回完整文字答复；请重试或换用其他模型。".to_owned()
+                    }),
+                StopReason::Aborted => Err("本轮已停止，未生成完整答复。".to_owned()),
+                StopReason::Error => Err(kiana_core::provider_diagnostic::explain_request_failure(
+                    reply
+                        .error_message
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("模型请求失败"),
+                )),
+                _ => Err("模型本轮未正常结束；请重试或换用其他模型。".to_owned()),
+            };
         }
     }
-    None
+    Err("没有收到完整答复，请重试或换用其他模型。".to_owned())
 }
+
+#[cfg(test)]
+#[path = "history/tests.rs"]
+mod tests;

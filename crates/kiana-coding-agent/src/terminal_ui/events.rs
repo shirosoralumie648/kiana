@@ -411,6 +411,15 @@ impl Events {
             item["success"] = json!(success);
             item["durationMs"] = event["durationMs"].clone();
         }
+        let image_count = result["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "image")
+            .count();
+        if image_count > 0 {
+            item["imageCount"] = json!(image_count);
+        }
         output.push(self.item(item, true));
     }
 }

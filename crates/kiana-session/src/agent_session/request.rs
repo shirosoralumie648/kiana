@@ -198,7 +198,10 @@ impl Core {
                 content: UserContent::Text(attachment.text),
                 timestamp: now_ms(),
             })));
-        let transcript = transcript_for_context(&candidate);
+        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
+            model,
+            transcript_for_context(&candidate),
+        );
         if precheck_input_with_defaults(&transcript, model).is_err() {
             return;
         }
@@ -245,7 +248,10 @@ impl Core {
         if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
             return (None, None);
         }
-        let transcript = transcript_for_context(context);
+        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
+            model,
+            transcript_for_context(context),
+        );
         let error = match precheck_input_with_defaults(&transcript, model) {
             Ok(_) => return (None, None),
             Err(_) if self.compiled_history_fits(model, &transcript) => return (None, None),
@@ -271,7 +277,10 @@ impl Core {
         self.select_desk_history(&projection, &mut refreshed);
         context.messages = refreshed.messages.clone();
         declare_scoped_tools(context, &refreshed);
-        let transcript = transcript_for_context(context);
+        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
+            model,
+            transcript_for_context(context),
+        );
         match precheck_input_with_defaults(&transcript, model) {
             Ok(_) => (None, Some(refreshed)),
             Err(_) if self.compiled_history_fits(model, &transcript) => (None, Some(refreshed)),

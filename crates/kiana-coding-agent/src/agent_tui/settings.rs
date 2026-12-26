@@ -56,6 +56,13 @@ impl Efforts {
     }
 }
 
+pub(super) const EMPTY_VISION_PICKER_MESSAGE: &str =
+    "当前没有配置支持图片的模型。按 Esc 返回后可输入 /model add 添加上游和视觉模型。";
+
+fn effort_slider_shown(cap: usize, has_model: bool, vision_only: bool) -> bool {
+    cap > 2 && has_model && !vision_only
+}
+
 impl Selection {
     pub(super) fn add_model(
         &mut self,
@@ -125,7 +132,13 @@ impl Ui {
         self.choices()
             .get(self.selected)
             .map(|row| row.id.clone())
-            .ok_or_else(|| "没有匹配项。按 Esc 返回。".to_owned())
+            .ok_or_else(|| {
+                if self.feed.model_list.vision_only {
+                    EMPTY_VISION_PICKER_MESSAGE.to_owned()
+                } else {
+                    "没有匹配项。按 Esc 返回。".to_owned()
+                }
+            })
     }
 
     pub(super) fn select_effort(
@@ -133,6 +146,9 @@ impl Ui {
         index: Option<usize>,
         forward: bool,
     ) -> Result<(), String> {
+        if self.feed.model_list.vision_only {
+            return Ok(());
+        }
         let id = self.selected_key()?;
         let Some(efforts) = self.selection.efforts.get_mut(&id) else {
             return Ok(());
@@ -154,6 +170,16 @@ impl Ui {
     /// Model and permission panels use Tab to select persistence scope.
     pub(super) async fn setting_key(&mut self, kind: Picker, key: &str) -> Result<bool, String> {
         let is = |s| matches_key(key, s);
+        if self.feed.model_list.vision_only
+            && (is("tab")
+                || is("shift+tab")
+                || is("left")
+                || is("right")
+                || is("home")
+                || is("end"))
+        {
+            return Ok(true);
+        }
         if self.selection.confirming() {
             self.confirm_bypass(key).await?;
         } else if is("tab") || is("shift+tab") {
@@ -209,8 +235,13 @@ impl Ui {
         {
             return Err("模型能力有变化，请按 Ctrl+R 刷新后再选。".into());
         }
-        let persist = self.selection.save;
-        self.preview_model_switch(model, Some(level), persist).await
+        let persist = self.selection.save && !self.feed.model_list.vision_only;
+        let effort = if self.feed.model_list.vision_only {
+            None
+        } else {
+            Some(level)
+        };
+        self.preview_model_switch(model, effort, persist).await
     }
 
     async fn commit_model_switch(
@@ -307,6 +338,10 @@ impl Ui {
 
     pub(super) async fn model(&mut self, key: &str) -> Result<(), String> {
         self.idle()?;
+        self.feed.model_list.vision_only = false;
+        if matches!(key.trim(), "vision" | "图片") {
+            return self.open_vision_models();
+        }
         let (action, arg) = key.split_once(' ').unwrap_or((key, ""));
         if action == "add" && !self.work {
             return self.add_upstream();
@@ -328,6 +363,15 @@ impl Ui {
         }
         let model = model_catalog::lookup(&self.session, key)?;
         self.preview_model_switch(model, None, false).await
+    }
+
+    pub(super) fn open_vision_models(&mut self) -> Result<(), String> {
+        self.idle()?;
+        self.feed.model_list.vision_only = true;
+        self.pick(Picker::Models);
+        self.selection.save = false;
+        self.notice = "选择支持图片的模型后确认切换（仅本会话）；原图保留在会话中。".into();
+        Ok(())
     }
     pub(super) fn effort(&mut self, key: &str) -> Result<(), String> {
         self.idle()?;
@@ -351,4 +395,16 @@ impl Ui {
 
 fn level_name(level: Level) -> String {
     model_catalog::effort_label(&format!("{level:?}").to_lowercase()).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vision_picker_hides_effort_slider_and_explains_empty_state() {
+        assert!(!super::effort_slider_shown(20, true, true));
+        assert!(super::effort_slider_shown(20, true, false));
+        assert!(!super::effort_slider_shown(2, true, false));
+        let msg = super::EMPTY_VISION_PICKER_MESSAGE;
+        assert!(msg.contains("支持图片") && msg.contains("/model add") && msg.contains("Esc"));
+    }
 }

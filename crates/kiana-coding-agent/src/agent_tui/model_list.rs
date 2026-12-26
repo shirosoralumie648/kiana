@@ -6,6 +6,7 @@ use selection::SHOW_ALL;
 #[derive(Default)]
 pub(super) struct ModelList {
     pub(super) all: bool,
+    pub(super) vision_only: bool,
     recent: VecDeque<String>,
 }
 
@@ -36,10 +37,11 @@ impl Ui {
             self.feed.model_list.remember(id(model));
         }
         self.feed.model_list.all = all;
+        let vision_only = self.feed.model_list.vision_only;
         let mut models = model_catalog::available(&self.session);
         self.feed.model_list.rank(&mut models);
         let mut items = Vec::new();
-        if !self.work {
+        if !self.work && !vision_only {
             let hint = if models.is_empty() {
                 "尚无可用模型 · 管理渠道"
             } else {
@@ -49,6 +51,13 @@ impl Ui {
         }
         let mut ready = HashSet::new();
         for model in models {
+            if vision_only
+                && !model
+                    .input
+                    .contains(&kiana_ai::types::ModelInputModality::Image)
+            {
+                continue;
+            }
             let key = id(&model);
             if !ready.insert(key.clone()) {
                 continue;
@@ -71,9 +80,14 @@ impl Ui {
                 model_catalog::label(runtime, &model),
                 model.api
             );
+            let hint = if vision_only {
+                format!("{hint}  ·  支持图片")
+            } else {
+                hint
+            };
             items.push(Choice::new(key, &model.id, &hint));
         }
-        if self.work {
+        if self.work || vision_only {
             return items;
         }
         let catalog = runtime.get_models(None);
@@ -100,6 +114,7 @@ impl Ui {
     }
 
     pub(super) fn set_all_models(&mut self, all: bool) {
+        self.feed.model_list.vision_only = false;
         self.query = Editor::default();
         self.picker_rows = self.model_rows(all);
         self.selected = self

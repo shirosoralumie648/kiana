@@ -5,6 +5,9 @@ use std::sync::Arc;
 #[path = "ide/checkpoints.rs"]
 mod checkpoints;
 
+#[path = "ide/model.rs"]
+mod model;
+
 #[path = "ide/planning.rs"]
 mod planning;
 
@@ -249,6 +252,12 @@ impl LocalControl {
             Some(planning::GET | planning::UPDATE)
         ) {
             return self.planning_rpc(client, &frame, cancel).await;
+        }
+        if matches!(
+            frame["method"].as_str(),
+            Some(model::GET_MODEL | model::SET_MODEL | model::PREVIEW_IMAGE)
+        ) {
+            return self.model_rpc(client, &frame, cancel).await;
         }
         if let Some(method) = checkpoints::method(&frame) {
             return self.checkpoint_rpc(client, method, &frame, cancel).await;

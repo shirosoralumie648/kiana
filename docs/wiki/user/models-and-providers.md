@@ -6,6 +6,8 @@
 
 ## 模型请求失败时
 
+会话内切换模型（如 `/model vision`、IDE 或 Desk 的「换一个能看图的模型」）使用 `persist: false`，只改当前会话，不改全局默认 `settings.json`。模型请求失败按真实原因分类说明下一步：401/403 为密钥无效或权限不足（含 Google 风格 JSON `error.code` 与 Bedrock `AccessDeniedException`/`UnrecognizedClientException` 等错误码识别），429 为限流或额度不足，模型不支持图片（排除图片尺寸/像素超限类报错）提示换用支持图片的模型，图片被 400/415/422 拒绝时提示「当前模型或上游拒绝了图片输入」并可调整尺寸/格式或换模型重试（不指引去掉图片），声音或文件等附件类型不支持（`file` 按独立单词匹配，`file_id` 不误判）提示换模型或改用文字，网络连接失败或超时提示检查网络与代理。分类文案本身不含 `/login` 或 `/model`；TUI 会按场景额外附上「输入 `/login` 重新填写」（401/403）、「输入 `/model` 换一个」（404）或「输入 `/model vision` 换一个能看图的模型」（图片能力错误/图片拒绝），Kiana Cloud 额度与带 `Target endpoint` 的网络错误保留查看用量命令、origin 与代理环境变量细节；`-p` 文本模式不附 `/login`/`/model`。TUI 与 `-p` 回放历史错误时对未分类原文做脱敏兜底，TUI 实时未分类本地错误详情行保留原文以便排查。脱敏覆盖 `sk-`、`api_key=`、`token=`、`password=`、`Bearer`、`ghp_`/`gho_`/`ghs_`、`AIzaSy`、`xoxb-` 等形态并截断 JSON 响应体。
+
 Agent 显示中文建议。按 Ctrl+O 展开错误详情，复制前检查服务端原文里是否有敏感信息。`kiana -p` 的文本模式把重试进度、最终建议和原文写到标准错误，保留标准输出给脚本。JSON 模式继续输出原有结构。
 
 | 提示 | 下一步 |

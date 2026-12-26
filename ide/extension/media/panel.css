@@ -469,3 +469,42 @@ body.vscode-high-contrast .message-file {
   margin: 0;
   padding-inline-start: 16px;
 }
+.message-images {
+  margin-top: 6px;
+}
+.message-images-count {
+  font-size: 12px;
+  opacity: 0.85;
+  margin-bottom: 4px;
+}
+.message-image-thumb {
+  max-width: 240px;
+  max-height: 180px;
+  object-fit: contain;
+  display: block;
+  margin: 6px 0;
+  border-radius: 6px;
+}
+.message-image-note {
+  font-size: 12px;
+  opacity: 0.85;
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.message-image-notice {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--vscode-editorWarning-foreground, inherit);
+}
+.message-vision-switch {
+  margin-top: 4px;
+}
+#modelSwitchError {
+  color: var(--vscode-errorForeground);
+  font-size: 12px;
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.model-vision-buttons {
+  margin: 4px 0;
+}

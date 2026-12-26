@@ -58,9 +58,24 @@ impl Host {
     }
 
     async fn start_with_feed(scratch: &Scratch, workspace: &Path, feed: EventFeed) -> Self {
+        Self::start_with_models(scratch, workspace, feed, None, None, None).await
+    }
+
+    async fn start_with_models(
+        scratch: &Scratch,
+        workspace: &Path,
+        feed: EventFeed,
+        models_json: Option<String>,
+        initial_model: Option<Model>,
+        register_models: Option<Vec<kiana_config::models::composer::ProviderModelConfig>>,
+    ) -> Self {
         let cwd = workspace.to_str().unwrap();
         let agent = scratch.0.join("agent");
         fs::create_dir_all(&agent).unwrap();
+        let has_fixture_models = models_json.is_some();
+        if let Some(raw) = models_json {
+            fs::write(agent.join("models.json"), raw).unwrap();
+        }
         let mut continuity = ContinuityOptions::new(scratch.0.join("state"));
         continuity.background = false;
         continuity.checkpoints = false;
@@ -75,17 +90,46 @@ impl Host {
         })
         .await
         .unwrap();
+        if has_fixture_models {
+            model_runtime
+                .set_runtime_api_key("local-fixture", "fixture-local-key", Default::default())
+                .await
+                .unwrap();
+        }
+        if let Some(models) = register_models {
+            let base_url = models
+                .iter()
+                .find_map(|entry| match entry {
+                    kiana_config::models::composer::ProviderModelConfig::Chat(chat) => {
+                        chat.base.base_url.clone()
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| "http://127.0.0.1:9/v1".into());
+            model_runtime
+                .register_provider(
+                    "local-fixture",
+                    kiana_config::models::composer::ProviderConfigInput {
+                        base_url: Some(base_url),
+                        api: Some("openai-completions".into()),
+                        models: Some(models),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let model = initial_model.unwrap_or(Model {
+            id: "gpt-4o".into(),
+            provider: "openai".into(),
+            api: "openai-completions".into(),
+            input: vec![ModelInputModality::Text],
+            ..Default::default()
+        });
         let session = create_agent_session(CreateAgentSessionOptions {
             cwd: Some(cwd.into()),
             agent_dir: Some(agent.to_string_lossy().into_owned()),
             model_runtime: Some(model_runtime),
-            model: Some(Model {
-                id: "gpt-4o".into(),
-                provider: "openai".into(),
-                api: "openai-completions".into(),
-                input: vec![ModelInputModality::Text],
-                ..Default::default()
-            }),
+            model: Some(model),
             session_manager: Some(SessionManager::create(cwd, agent.to_str(), None).unwrap()),
             settings_manager: Some(SettingsManager::create(cwd, agent.to_str().unwrap())),
             continuity: Some(continuity),
@@ -1574,4 +1618,421 @@ async fn local_events_latest_keeps_the_cursor_when_only_volatile_events_exist() 
         body,
         json!({"events": [], "since": heartbeat.seq(), "has_more": false})
     );
+}
+
+fn local_fixture_models_json(base_url: &str) -> String {
+    let value = json!({
+        "schemaVersion": 2,
+        "providers": {
+            "local-fixture": {
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                "models": [
+                    {"id": "local-text", "mode": "define", "input": ["text"], "contextWindow": 32768, "maxTokens": 1024},
+                    {"id": "local-vision", "mode": "define", "input": ["text", "image"], "contextWindow": 32768, "maxTokens": 1024}
+                ]
+            }
+        }
+    });
+    kiana_json::stringify(&value)
+}
+
+async fn start_local_fixture_host(
+    scratch: &Scratch,
+    base_url: &str,
+    extra_models: Vec<kiana_config::models::composer::ProviderModelConfig>,
+) -> Host {
+    use kiana_config::models::composer::{
+        ProviderChatModelConfig, ProviderModelConfig, ProviderModelConfigBase,
+    };
+    let mut models = vec![
+        ProviderModelConfig::Chat(ProviderChatModelConfig {
+            base: ProviderModelConfigBase {
+                id: "local-text".into(),
+                name: "Local Text".into(),
+                api: Some("openai-completions".into()),
+                base_url: Some(base_url.to_string()),
+                input: vec![ModelInputModality::Text],
+                ..Default::default()
+            },
+            context_window: 32768.0,
+            max_tokens: 1024.0,
+            ..Default::default()
+        }),
+        ProviderModelConfig::Chat(ProviderChatModelConfig {
+            base: ProviderModelConfigBase {
+                id: "local-vision".into(),
+                name: "Local Vision".into(),
+                api: Some("openai-completions".into()),
+                base_url: Some(base_url.to_string()),
+                input: vec![ModelInputModality::Text, ModelInputModality::Image],
+                ..Default::default()
+            },
+            context_window: 32768.0,
+            max_tokens: 1024.0,
+            ..Default::default()
+        }),
+    ];
+    models.extend(extra_models);
+    let initial_model = Model {
+        id: "local-text".into(),
+        name: "Local Text".into(),
+        provider: "local-fixture".into(),
+        api: "openai-completions".into(),
+        base_url: base_url.into(),
+        input: vec![ModelInputModality::Text],
+        context_window: Some(32768),
+        max_tokens: Some(1024),
+        ..Default::default()
+    };
+    let host = Host::start_with_models(
+        scratch,
+        &scratch.workspace(),
+        EventFeed::new(),
+        Some(local_fixture_models_json(base_url)),
+        Some(initial_model),
+        Some(models),
+    )
+    .await;
+    let hello = host.v3("hello", v3_hello()).await;
+    assert!(hello["result"]["session_id"].is_string(), "{hello}");
+    host
+}
+
+async fn raw_rpc(host: &Host, method: &str, params: Value) -> (u16, Value) {
+    host.request(
+        "POST",
+        "/rpc",
+        true,
+        json!({
+            "v": 1, "schema_version": 3, "id": Uuid::new_v4().to_string(),
+            "method": method, "params": params,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn local_session_model_get_and_set_switch_only_this_session() {
+    use kiana_config::models::composer::{ProviderImageModelConfig, ProviderModelConfig};
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let image_model = ProviderModelConfig::Image(ProviderImageModelConfig {
+                base: kiana_config::models::composer::ProviderModelConfigBase {
+                    id: "local-img-gen".into(),
+                    name: "Local Image Generator".into(),
+                    api: Some("openai-completions".into()),
+                    base_url: Some("http://127.0.0.1:9/v1".into()),
+                    input: vec![ModelInputModality::Text],
+                    ..Default::default()
+                },
+                output: vec![ModelInputModality::Image],
+            });
+            let host =
+                start_local_fixture_host(&scratch, "http://127.0.0.1:9/v1", vec![image_model])
+                    .await;
+            let sid = host.session.session_id();
+            let settings_path = scratch.0.join("agent/settings.json");
+            let settings_before = fs::read(&settings_path).ok();
+            let model_changes_before = host
+                .session
+                .foreground_entries()
+                .into_iter()
+                .filter(|entry| entry.kind() == "model_change")
+                .count();
+
+            let got = host
+                .v3("session.model.get", json!({"session_id": sid}))
+                .await;
+            assert_eq!(got["result"]["model"]["id"], "local-text", "{got}");
+            assert_eq!(got["result"]["model"]["provider"], "local-fixture");
+            let vision = got["result"]["visionModels"].as_array().unwrap();
+            assert!(
+                vision
+                    .iter()
+                    .any(|m| m["id"] == "local-vision" && m["provider"] == "local-fixture"),
+                "{got}"
+            );
+            assert!(vision.iter().all(|m| m["id"] != "local-text"), "{got}");
+            assert!(vision.iter().all(|m| m["id"] != "local-img-gen"), "{got}");
+
+            let wrong_session = host
+                .v3("session.model.get", json!({"session_id": "other-session"}))
+                .await;
+            assert_eq!(
+                wrong_session["error"]["code"], "E_NOT_FOUND",
+                "{wrong_session}"
+            );
+
+            let (status, extra) = raw_rpc(
+                &host,
+                "session.model.get",
+                json!({"session_id": sid, "unexpected": 1}),
+            )
+            .await;
+            assert_eq!(status, 400, "{extra}");
+            assert_eq!(extra["error"]["code"], "E_INVALID_PARAMS", "{extra}");
+
+            for target in ["local-img-gen", "missing-model"] {
+                let denied = host
+                    .v3(
+                        "session.model.set",
+                        json!({"session_id": sid, "provider": "local-fixture", "id": target}),
+                    )
+                    .await;
+                assert_eq!(denied["error"]["code"], "E_INVALID_PARAMS", "{denied}");
+                assert!(
+                    denied["error"]["data"]["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("对话模型")),
+                    "{denied}"
+                );
+            }
+
+            let changed = host
+                .v3(
+                    "session.model.set",
+                    json!({"session_id": sid, "provider": "local-fixture", "id": "local-vision"}),
+                )
+                .await;
+            assert_eq!(
+                changed["result"]["model"]["id"], "local-vision",
+                "{changed}"
+            );
+            assert_eq!(
+                changed["result"]["previous"]["id"], "local-text",
+                "{changed}"
+            );
+            assert!(
+                host.session
+                    .model()
+                    .unwrap()
+                    .input
+                    .contains(&ModelInputModality::Image)
+            );
+
+            let back = host
+                .v3(
+                    "session.model.set",
+                    json!({"session_id": sid, "provider": "local-fixture", "id": "local-text"}),
+                )
+                .await;
+            assert_eq!(back["result"]["model"]["id"], "local-text", "{back}");
+            assert_eq!(back["result"]["previous"]["id"], "local-vision", "{back}");
+            assert_eq!(fs::read(&settings_path).ok(), settings_before);
+            let changes = host
+                .session
+                .foreground_entries()
+                .into_iter()
+                .filter(|entry| entry.kind() == "model_change")
+                .count();
+            assert_eq!(changes, model_changes_before + 2);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn local_session_model_set_is_busy_while_a_turn_is_running() {
+    use kiana_ai::{
+        event_stream::AssistantMessageEventStream,
+        providers::faux::faux_assistant_message,
+        types::{AssistantMessageEvent, DoneReason},
+    };
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    let engine = Rc::new(kiana_extensions::engine::JsEngine::new().unwrap());
+    {
+        let _deadline = engine.deadline_guard(Duration::from_secs(2));
+        kiana_extensions::engine::install(&engine).unwrap();
+        kiana_extensions::runner::context::install(&engine).unwrap();
+        kiana_extensions::runner::dispatch::install(Rc::clone(&engine)).unwrap();
+    }
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host =
+                start_local_fixture_host(&scratch, "http://127.0.0.1:9/v1", Vec::new()).await;
+            let sid = host.session.session_id();
+            let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (entered_slot, release_slot) =
+                (Arc::new(Mutex::new(Some(entered_tx))), Arc::clone(&gate));
+            host.session
+                .agent()
+                .set_stream_function(Arc::new(move |_, _context, _options| {
+                    if let Some(tx) = entered_slot.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let gate = Arc::clone(&release_slot);
+                    Box::pin(async move {
+                        gate.notified().await;
+                        let message = faux_assistant_message("DONE", Default::default());
+                        let stream = AssistantMessageEventStream::new();
+                        stream
+                            .push(AssistantMessageEvent::Done {
+                                reason: DoneReason::Stop,
+                                message: Box::new(message.clone()),
+                            })
+                            .unwrap();
+                        stream.end(message);
+                        Ok(stream)
+                    })
+                }));
+            let mut events = host.session_events(&json!(sid)).await;
+            let prompt = host
+                .v3(
+                    "session.prompt",
+                    json!({
+                        "session_id": sid, "expected_focus_epoch": 0,
+                        "idempotency_key": "busy-model-switch", "attachments": [], "text": "hi",
+                    }),
+                )
+                .await;
+            assert!(prompt["result"]["turn_id"].is_string(), "{prompt}");
+            tokio::time::timeout(EVENT_TIMEOUT, entered_rx.recv())
+                .await
+                .expect("stream function was not called")
+                .expect("entered sender dropped");
+
+            let (status, body) = raw_rpc(
+                &host,
+                "session.model.set",
+                json!({"session_id": sid, "provider": "local-fixture", "id": "local-vision"}),
+            )
+            .await;
+            assert_eq!(status, 503, "{body}");
+            assert_eq!(body["error"]["code"], "E_SESSION_BUSY", "{body}");
+            assert_eq!(host.session.model().unwrap().id, "local-text");
+
+            gate.notify_waiters();
+            let settled = tokio::time::timeout(EVENT_TIMEOUT, event(&mut events, "run.settled"))
+                .await
+                .unwrap();
+            assert_eq!(settled["payload"]["aborted"], false, "{settled}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn local_session_image_preview_returns_thumbnails_and_reasons() {
+    use kiana_agent_core::AgentMessage;
+    use kiana_ai::types::{
+        ImageContent, Message, TextContent, ToolResultMessage, ToolResultRole, UserContent,
+        UserContentBlock, UserMessage,
+    };
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host =
+                start_local_fixture_host(&scratch, "http://127.0.0.1:9/v1", Vec::new()).await;
+            let sid = host.session.session_id();
+            let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+            let svg_b64 = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=";
+            let junk_b64 = "AAECAwQFBgc=";
+            let entry_id = host
+                .session
+                .with_session_manager_mut(|manager| {
+                    manager
+                        .append_message(AgentMessage::Standard(Message::ToolResult(
+                            ToolResultMessage {
+                                role: ToolResultRole::ToolResult,
+                                tool_call_id: "call_img".into(),
+                                tool_name: "read".into(),
+                                content: vec![
+                                    UserContentBlock::Text(TextContent {
+                                        text: "screenshot".into(),
+                                        ..Default::default()
+                                    }),
+                                    UserContentBlock::Image(ImageContent {
+                                        data: png.into(),
+                                        mime_type: "image/png".into(),
+                                        ..Default::default()
+                                    }),
+                                    UserContentBlock::Image(ImageContent {
+                                        data: svg_b64.into(),
+                                        mime_type: "image/svg+xml".into(),
+                                        ..Default::default()
+                                    }),
+                                    UserContentBlock::Image(ImageContent {
+                                        data: junk_b64.into(),
+                                        mime_type: "application/octet-stream".into(),
+                                        ..Default::default()
+                                    }),
+                                ],
+                                is_error: false,
+                                timestamp: 1_700_000_000_000,
+                                duration_ms: None,
+                                details: None,
+                                usage: None,
+                                nested_calls: None,
+                            },
+                        )))
+                        .unwrap()
+                });
+            let text_only_id = host
+                .session
+                .with_session_manager_mut(|manager| {
+                    manager
+                        .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                            role: kiana_ai::types::UserRole::User,
+                            content: UserContent::Text("plain".into()),
+                            timestamp: 1_700_000_000_001,
+                        })))
+                        .unwrap()
+                });
+
+            let ok = host
+                .v3(
+                    "session.image.preview",
+                    json!({"session_id": sid, "entry_id": entry_id, "block_index": 1}),
+                )
+                .await;
+            assert_eq!(ok["result"]["status"], "ok", "{ok}");
+            let data_url = ok["result"]["dataUrl"].as_str().unwrap_or_default();
+            assert!(
+                data_url.starts_with("data:image/png;base64,")
+                    || data_url.starts_with("data:image/jpeg;base64,"),
+                "{ok}"
+            );
+            assert!(ok["result"]["width"].as_u64().unwrap() >= 1, "{ok}");
+            assert!(ok["result"]["width"].as_u64().unwrap() <= 1024, "{ok}");
+            assert!(ok["result"]["height"].as_u64().unwrap() <= 1024, "{ok}");
+
+            let svg = host
+                .v3(
+                    "session.image.preview",
+                    json!({"session_id": sid, "entry_id": entry_id, "block_index": 2}),
+                )
+                .await;
+            assert_eq!(svg["result"]["status"], "unsupported_format", "{svg}");
+            assert!(svg["result"]["dataUrl"].is_null(), "{svg}");
+            assert!(svg["result"]["reason"].as_str().is_some_and(|s| !s.is_empty()));
+
+            let junk = host
+                .v3(
+                    "session.image.preview",
+                    json!({"session_id": sid, "entry_id": entry_id, "block_index": 3}),
+                )
+                .await;
+            assert_eq!(junk["result"]["status"], "undecodable", "{junk}");
+            assert!(junk["result"]["dataUrl"].is_null(), "{junk}");
+            assert!(junk["result"]["reason"].as_str().is_some_and(|s| !s.is_empty()));
+
+            for (entry, index) in [
+                ("missing-entry".to_string(), 1),
+                (entry_id.clone(), 0),
+                (entry_id.clone(), 99),
+                (text_only_id, 0),
+            ] {
+                let missing = host
+                    .v3(
+                        "session.image.preview",
+                        json!({"session_id": sid, "entry_id": entry, "block_index": index}),
+                    )
+                    .await;
+                assert_eq!(missing["error"]["code"], "E_NOT_FOUND", "{missing}");
+            }
+        })
+        .await;
 }

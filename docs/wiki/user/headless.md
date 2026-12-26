@@ -281,13 +281,15 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 
 ### 文本输出与诊断
 
+`-p` 文本模式下，assistant 的 `errorMessage` 先匹配 Kiana Cloud 额度指引（单行提示窗口与 `kiana devices usage`，不附 `/login`/`/model`），再匹配已分类原因（401/403 密钥权限、429 限流、图片能力、图片输入拒绝、附件类型、网络超时/拒绝连接、HTTP 4xx/5xx 等），命中任一分类时 stderr 只写一行中文原因与下一步并以退出码 `1` 结束，不打印原始错误体也不附 `/login`/`/model`；未命中分类时保持原有行为：有 `hint` 先写 `hint`（401/403 含 `/login`、404 含 `/model` 等），再写原始 `errorMessage`（为空时 `Request error`）。分类与兜底文案均剥离控制字符、JSON 体和常见密钥形态（`sk-`、`api_key=`、`Bearer`、`ghp_`/`gho_`、`AIzaSy` 等），兜底最长保留前 120 字符。纯文字模型读到工具图片或扫描 PDF 图片时，发给模型的请求自动把图片投影为占位文字，后续纯文字提问不再失败，原图保留在会话文件中供切到视觉模型后使用。IDE 中工具图片显示缩略图（无法预览时显示原因；缩略图缓存上限 64 项，淘汰最旧项后该图显示「图片预览已超出缓存上限，暂不显示，原图仍保留在会话中。」而不是一直停在加载中，重新进入会话后按需再取）与「当前模型看不到这张图」提示，并提供「换一个能看图的模型」和「切回原模型」按钮；即使没有配置任何视觉模型也会显示切换入口，点击后提示先配置支持图片的模型；切换仅对当前会话生效，顶栏模型名随会话模型同步更新。
+
 文本模式只检查会话中的**最后一条**消息：
 
 | 场景 | stdout | stderr | 退出码 |
 | --- | --- | --- | --- |
 | assistant 正常结束（`stop` / `toolUse` 等） | 每个 text 块后跟一个换行 | — | `0` |
 | 没有消息，或最后一条不是 assistant | 不输出 | — | `0` |
-| assistant `stopReason` 为 `error` | 不输出文本 | `errorMessage`，为空时 `Request error` | `1` |
+| assistant `stopReason` 为 `error` | 不输出文本 | 命中 Kiana 额度或分类原因时为单行中文说明（不附 `/login`/`/model`）；否则为 `hint`（如有）加 `errorMessage`（为空时 `Request error`） | `1` |
 | assistant `stopReason` 为 `aborted` | 不输出文本 | `errorMessage`，为空时 `Request aborted` | `1` |
 | assistant `stopReason` 为 `length` | 已生成的 text 块照常输出 | `Response was truncated: the model reached its output token limit.` | `1` |
 | 本地预算耗尽（turn / token / cost / wall-clock） | 已生成的 text 块照常输出 | `Request stopped: the <kind> budget was exhausted.` | `1` |

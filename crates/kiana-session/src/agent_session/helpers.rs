@@ -125,6 +125,9 @@ pub fn stream_simple_stream_fn() -> StreamFn {
                     // 第 9 周：发网络前执行能力门 → 预检 → 输出预算 → cache 语义。
                     // 任何失败都返回 `Err`，由 agent loop 生成 error assistant 消息，
                     // provider 侧零请求。
+                    let context = kiana_ai::api::input_projection::project_transcript_for_model(
+                        &model, context,
+                    );
                     apply_session_request_policy(&model, &context, &mut options)?;
                     Ok(kiana_ai::compat::stream_simple(
                         &model,

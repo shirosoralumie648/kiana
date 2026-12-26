@@ -291,3 +291,42 @@ fn prompt_error_and_model_failure_settle_as_errors() {
     assert_eq!(failed[0]["params"]["error"]["message"], "offline");
     assert_eq!(failed[1]["params"]["turn"]["status"], "failed");
 }
+
+#[test]
+fn tool_result_image_count_reaches_item_without_polluting_text() {
+    let mut events = running();
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"read1","toolName":"read","args":{"path":"pic.png"},
+    }));
+    let end = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"read1","toolName":"read","isError":false,
+        "result":{"content":[
+            {"type":"text","text":"Read image"},
+            {"type":"image","data":"AAAA","mimeType":"image/png"},
+            {"type":"image","data":"BBBB","mimeType":"image/png"},
+        ]},
+    }));
+    let item = &end.last().expect("completed tool item")["params"]["item"];
+    assert_eq!(item["status"], "completed");
+    assert_eq!(item["imageCount"], 2);
+    assert_eq!(item["contentItems"][0]["text"], "Read image");
+    assert!(
+        item.get("contentItems")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["type"] != "image")
+    );
+
+    let mut text_events = running();
+    text_events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"read2","toolName":"read","args":{"path":"a.txt"},
+    }));
+    let text_end = text_events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"read2","toolName":"read","isError":false,
+        "result":{"content":[{"type":"text","text":"hello"}]},
+    }));
+    let text_item = &text_end.last().expect("completed text item")["params"]["item"];
+    assert!(text_item.get("imageCount").is_none());
+}

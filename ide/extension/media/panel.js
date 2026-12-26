@@ -274,6 +274,10 @@ function update(s) {
     post(s.ready ? 'model' : s.canConnect ? 'reconnect' : s.trusted ? 'open' : 'trust');
   $('model').textContent = s.model || '选择或配置模型';
   $('model').disabled = s.busy || !s.ready;
+  $('visionModel').hidden = !s.visionAvailable || !!s.modelSwitching;
+  $('modelBack').hidden = !s.canSwitchBack || !!s.modelSwitching;
+  $('modelSwitchError').hidden = !s.modelSwitchError;
+  $('modelSwitchError').textContent = s.modelSwitchError || '';
   $('thinking').textContent = '思考 · ' + (s.thinking || '默认');
   $('thinking').disabled = s.busy || !s.hasLevels;
   $('prompt').placeholder = agent ? '给 Agent 发消息' : '告诉管家要做什么';
@@ -334,6 +338,8 @@ $('activity').onclick = () => post('activity');
 $('settings').onclick = () => settings($('config').hidden);
 $('close').onclick = () => settings(false);
 $('model').onclick = () => post('model');
+$('visionModel').onclick = () => post('switchVisionModel');
+$('modelBack').onclick = () => post('switchModelBack');
 $('thinking').onclick = () => post('thinking');
 $('restart').onclick = () => {
   settings(false);
