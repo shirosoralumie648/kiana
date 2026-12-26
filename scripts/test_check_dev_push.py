@@ -26,7 +26,7 @@ def compile_item():
     return {"name": "Clippy", "tier": precheck.COMPILE, "run": ["cargo", "clippy"]}
 
 
-def run_hook_mock(branch, items, fast_status=precheck.PASS, today="2026-12-26", done=None, commits=None):
+def run_hook_mock(branch, items, fast_status=precheck.PASS, done=None, commits=None):
     commits = commits or ["a" * 40]
     lines = [f"refs/heads/{branch} {'b' * 40} refs/heads/{branch} {ZERO_SHA}"]
     results = []
@@ -49,46 +49,26 @@ def run_hook_mock(branch, items, fast_status=precheck.PASS, today="2026-12-26", 
             mock.patch.object(precheck, "execute", side_effect=fake_execute), \
             contextlib.redirect_stdout(io.StringIO()), \
             contextlib.redirect_stderr(stderr):
-        failed = precheck.hook("origin", Path("/nonexistent"), lines, today=today)
+        failed = precheck.hook("origin", Path("/nonexistent"), lines)
     return failed, results, stderr.getvalue(), push_problems
 
 
 class PushHookTiers(unittest.TestCase):
-    def run_hook(self, branch, items, fast_status=precheck.PASS, today="2026-12-26"):
-        failed, results, _, _ = run_hook_mock(branch, items, fast_status=fast_status, today=today)
+    def run_hook(self, branch, items, fast_status=precheck.PASS):
+        failed, results, _, _ = run_hook_mock(branch, items, fast_status=fast_status)
         return failed, results
 
     def test_task_branch_pushes_without_local_compile(self):
-        for branch in ("chore/pr-ci", "fix/123", "feat/x", "docs/y"):
+        for branch in ("chore/pr-ci", "fix/123", "feat/x", "docs/y", "next", "batch/2026-12-26"):
             with self.subTest(branch=branch):
-                failed, tiers = self.run_hook(branch, [fast_item(), compile_item()], today="2026-12-26")
+                failed, tiers = self.run_hook(branch, [fast_item(), compile_item()])
                 self.assertFalse(failed)
                 self.assertEqual(tiers, [precheck.FAST])
-
-    def test_task_branch_compile_deferral_expires_after_deadline(self):
-        self.assertEqual(precheck.DEFER_COMPILE_UNTIL, "2026-12-28")
-        for today, expect_failed, expect_tiers in (
-                ("2026-12-26", False, [precheck.FAST]),
-                ("2026-12-28", False, [precheck.FAST]),
-                ("2026-12-29", True, [precheck.FAST])):
-            with self.subTest(today=today):
-                failed, tiers, err, _ = run_hook_mock("fix/123", [fast_item(), compile_item()], today=today)
-                self.assertEqual(failed, expect_failed)
-                self.assertEqual(tiers, expect_tiers)
-                if expect_failed:
-                    self.assertIn("Clippy", err)
-
-    def test_expired_deferral_still_accepts_existing_compile_receipt(self):
-        failed, tiers, _, _ = run_hook_mock(
-            "fix/123", [fast_item(), compile_item()], today="2026-12-29",
-            done=lambda item: {"name": item["name"]} if item["tier"] == precheck.COMPILE else None)
-        self.assertFalse(failed)
-        self.assertEqual(tiers, [precheck.FAST])
 
     def test_shared_and_release_branches_still_need_local_compile(self):
         for branch in ("dev", "master", "release/v0.2"):
             with self.subTest(branch=branch):
-                failed, tiers = self.run_hook(branch, [fast_item(), compile_item()], today="2026-12-26")
+                failed, tiers = self.run_hook(branch, [fast_item(), compile_item()])
                 self.assertTrue(failed)
                 self.assertEqual(tiers, [precheck.FAST])
 
@@ -200,7 +180,7 @@ class RealBareRemotePush(unittest.TestCase):
     def rev(self, ref):
         return self.git("rev-parse", ref).strip()
 
-    def hook_with_fake_checks(self, line, today="2026-12-26", needed=None):
+    def hook_with_fake_checks(self, line, needed=None):
         executed, pushed_calls = [], []
 
         def fake_execute(picked, root):
@@ -221,7 +201,7 @@ class RealBareRemotePush(unittest.TestCase):
                 mock.patch.object(precheck, "commit_blobs", return_value={}), \
                 mock.patch.object(precheck, "execute", side_effect=fake_execute), \
                 contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-            failed = precheck.hook("origin", self.root, [line], today=today)
+            failed = precheck.hook("origin", self.root, [line])
         return failed, executed, pushed_calls, stderr.getvalue()
 
     def drop_remote_shared_refs(self):
@@ -246,7 +226,7 @@ class RealBareRemotePush(unittest.TestCase):
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed, [("dev", tip, [tip])])
 
-        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line)
         self.assertTrue(failed, "直推 dev 不能因提交已推到 feat/x 而跳过编译档")
         self.assertIn("Clippy", err)
         self.assertEqual(executed, [precheck.FAST], "编译档缺失时只先跑快档，不在这里编译")
@@ -257,23 +237,20 @@ class RealBareRemotePush(unittest.TestCase):
         line = f"refs/heads/release/v0.2 {tip} refs/heads/release/v0.2 {self.dev_old}"
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed, [("release/v0.2", tip, [tip])])
-        failed, _, _, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, _, _, err = self.hook_with_fake_checks(line)
         self.assertTrue(failed)
         self.assertIn("Clippy", err)
 
-    def test_task_branch_push_still_defers_compile_before_deadline_and_not_after(self):
+    def test_task_branch_push_never_compiles_locally(self):
         self.make_task_commit_already_on_origin()
         # 在 feat/x 上继续推一个新提交（尚未出现在任何远端分支上），走任务分支原有逻辑。
         old_tip = self.rev("origin/feat/x")
         self.write("crates/kiana-core/src/lib.rs", "pub fn next_change() {}\n")
         tip = self.commit()
         line = f"refs/heads/feat/x {tip} refs/heads/feat/x {old_tip}"
-        failed, executed, _, _ = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, executed, _, _ = self.hook_with_fake_checks(line)
         self.assertFalse(failed)
         self.assertEqual(executed, [precheck.FAST])
-        failed, executed, _, err = self.hook_with_fake_checks(line, today="2026-12-29")
-        self.assertTrue(failed)
-        self.assertIn("Clippy", err)
 
     def test_new_release_branch_lists_only_commits_after_baseline(self):
         self.git("checkout", "-q", "-b", "release/v0.3", self.dev_old)
@@ -287,7 +264,7 @@ class RealBareRemotePush(unittest.TestCase):
         self.assertEqual(pushed, [("release/v0.3", n2, [n1, n2])])
         self.assertTrue(set(self.history).isdisjoint(pushed[0][2]))
 
-        failed, _, _, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, _, _, err = self.hook_with_fake_checks(line)
         self.assertTrue(failed)
         self.assertIn("Clippy", err)
 
@@ -332,7 +309,7 @@ class RealBareRemotePush(unittest.TestCase):
                         (compile_item(), ["crates/kiana-core/src/lib.rs"])]
             return []
 
-        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26", needed=needed)
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, needed=needed)
         self.assertTrue(failed, "新建 dev 时 A 的 Rust 改动必须进入检查，缺编译档应拦下")
         self.assertIn("Clippy", err)
         self.assertEqual(executed, [precheck.FAST])
@@ -349,7 +326,7 @@ class RealBareRemotePush(unittest.TestCase):
         self.assertEqual(pushed[0][2][-1], tip)
         self.assertIn(self.history[0], pushed[0][2], "远端任务分支引用不能当新建共享分支的排除基准")
 
-        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line)
         self.assertTrue(failed, "已推到远端任务分支的提交提升到 dev 时仍要求编译档")
         self.assertIn("Clippy", err)
         self.assertEqual(executed, [precheck.FAST])
@@ -392,7 +369,7 @@ class RealBareRemotePush(unittest.TestCase):
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed, [("release/v0.9", published, [])])
 
-        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line)
         self.assertFalse(failed, err)
         self.assertEqual(executed, [])
         self.assertEqual(pushed_calls, [])
@@ -409,7 +386,7 @@ class RealBareRemotePush(unittest.TestCase):
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed, [("release/v0.8", self.dev_old, [])])
 
-        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line)
         self.assertFalse(failed, err)
         self.assertEqual(executed, [])
         self.assertEqual(pushed_calls, [])
@@ -427,7 +404,7 @@ class RealBareRemotePush(unittest.TestCase):
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed, [("release/v1.0", new, [new])])
 
-        failed, executed, _, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        failed, executed, _, err = self.hook_with_fake_checks(line)
         self.assertTrue(failed, "共享分支缺少编译档自查应拦下")
         self.assertIn("Clippy", err)
         self.assertNotIn(published[:8], err, "已发布历史提交不应被当成新提交检查")

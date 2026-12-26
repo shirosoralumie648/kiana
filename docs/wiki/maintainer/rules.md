@@ -16,7 +16,7 @@
 | R08 | 改协议时，格式文件、三个 SDK 和说明一起改，旧客户端还要能用 | `protocol/**` `sdks/**` `crates/kiana-protocol/**` | `scripts/check_work_command_map.py` `scripts/check_work_structured_errors.py` | 推送前、CI |
 | R09 | 新增 `KIANA_` 变量要登记，公开的还要更新 `kiana doctor --env` 快照 | `crates/*/src/**/*.rs` | `scripts/check_settings_lists.py` `crates/kiana-config/tests/env_registry.rs` `crates/kiana-config/tests/env_registry.rs::every_kiana_env_literal_is_registered` `crates/kiana-coding-agent/tests/config_env_e2e.rs::doctor_env_lists_and_masks` | 推送前、CI |
 | R10 | 改设置后，两份配置格式文件一起更新 | `crates/kiana-config/src/settings/**` `crates/kiana-config/tests/**` `crates/kiana-coding-agent/tests/*settings*.rs` `crates/kiana-coding-agent/tests/*config*.rs` `schemas/settings.schema.json` `crates/kiana-coding-agent/tests/golden/config_schema.json` | `scripts/check_settings_lists.py` `crates/kiana-coding-agent/tests/config_settings_cli.rs` `crates/kiana-coding-agent/tests/config_settings_cli.rs::schema_json_is_deterministic_and_complete` | 推送前、CI |
-| R11 | 推送前跑快档自查；任务分支编译档暂交 PR CI（省本地编译资源，用户 2026-12-26 同意，2026-12-28 到期自动恢复，见 `DEFER_COMPILE_UNTIL`），直推 dev、release、master 始终本地跑完 | `**` | `scripts/precheck.py` `scripts/test_check_dev_push.py` | 推送前、CI |
+| R11 | 推送前跑快档自查。任务分支不在本机编译，合进 `next` 或 `dev` 前由 PR 的 CI 编（用户 2026-12-26 定的）；直推 `dev`、`release`、`master` 要在本机跑完整自查 | `**` | `scripts/precheck.py` `scripts/test_check_dev_push.py` | 推送前、CI |
 | R12 | 共享分支红着时只推修复 | `**` | `scripts/gate_status.py` | 推送前 |
 | R13 | 提交说明写跑过什么、没试什么，修问题要有反证 | `**` | `scripts/commit_record.py` | 推送前 |
 | R14 | 放宽检查要写原因、谁同意、哪天到期 | `scripts/**` `.github/**` `.config/**` `deny.toml` `crates/**/tests/**` | `scripts/commit_record.py` | 推送前 |
@@ -34,7 +34,7 @@
 | R26 | 纯逻辑写单元测试，跨模块和入口写流程测试（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
 | R27 | 界面用组件样式表不拼裸 ANSI，不可信文本先 clean（[细则](rust-style.md)） | `crates/kiana-coding-agent/src/agent_tui/**` `crates/kiana-coding-agent/src/terminal_ui/**` | 靠人看 | 评审 |
 | R28 | 依赖版本固定，不随意升级依赖或改动 `Cargo.lock` | `Cargo.lock` `**/Cargo.toml` | 靠人看 | 评审 |
-| R29 | 分支分四类：`master` 只接全绿的 `dev`，`release/v…` 只修问题且先合回 `dev`，日常改动进 `dev`，任务分支合完删掉 | `.github/**` `scripts/devloop.py` `scripts/release.py` | 靠人看 | 评审 |
+| R29 | 日常改动提 PR 到 `next`，编过就合；攒够一批再进 `dev`，跑全部检查；`master` 只接全绿的 `dev`；`release/v…` 只修问题且先合回 `dev`；任务分支合完删掉 | `.github/**` `scripts/devloop.py` `scripts/release.py` `scripts/land_next.py` | `scripts/test_check_land_next.py`；其余靠人看 | 推送前、CI |
 
 ## 规则怎么来，怎么走
 

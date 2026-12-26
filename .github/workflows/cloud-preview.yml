@@ -2,6 +2,8 @@ name: cloud-preview
 on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
+    # next only compiles. See next.yml.
+    branches-ignore: [next]
 permissions:
   contents: read
 concurrency:

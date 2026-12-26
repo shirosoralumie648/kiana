@@ -36,8 +36,10 @@
 | --- | --- | --- | --- |
 | `master` | 用户现在能下载到的版本，默认分支。访客看到的首页、issue 模板和定时任务都用它 | [发布功能版](13-release-and-compatibility.md#自动发布功能版)时自动前进到 `dev` 上检查全绿的提交，不强推 | 用 `dev` 上同一个提交的结果 |
 | `release/v版本号` | 准备发布一个大版本 | 从 `master` 拉出，只修问题，见[发布大版本](13-release-and-compatibility.md#发布大版本)。功能版的同名分支由 CI 建和删 | 每次推送 |
-| `dev` | 开发主线，2026-12-22 前叫 `integration-hardening` | 小修复直接推，其他走 PR | 每次推送，[只改文档时只跑文档检查](#只改文档时跑什么) |
-| `feat/…`、`fix/…`、`docs/…` | 一个任务一个分支 | 从 `dev` 拉出，提 PR 合回 `dev`，合完删掉 | 只在 PR 里跑，新推送取消旧的 |
+| `dev` | 开发主线，跑过全部检查的改动 | [一批一批从 `next` 过来](#一批一批进-dev) | 每次推送，[只改文档时只跑文档检查](#只改文档时跑什么) |
+| `next` | 攒改动用：编译过，还没测过 | PR [编过就自动合](#合进-next)，不等测试 | 只编译 |
+| `batch/日期` | 从 `next` 切出来、准备进 `dev` 的一批 | 从 `next` 拉出，提 PR 到 `dev`，合完删掉 | PR 里跑全部检查 |
+| `feat/…`、`fix/…`、`docs/…` | 一个任务一个分支 | 从 `next` 拉出，提 PR 到 `next`，合完删掉 | 只编译，新推送取消旧的 |
 
 平时不用手动更新 `master`。大版本或自动发布出问题时才这样做：
 
@@ -48,6 +50,26 @@ git push origin origin/dev:refs/heads/master
 
 推送钩子会核对这个提交在 `dev` 上，而且 `gate-check`、`cloud` 和 `Kiana IDE` 都是绿的。有任务因为排不到机器被取消时也不算绿，先重跑那个任务。`master` 上的目录数据有变化时，会触发模型目录发布。
 
+#### 合进 `next`
+
+一轮完整检查要两个多小时，一条一条等太慢，所以测试留到攒够一批再跑。
+
+1. `git fetch origin next && git switch -c fix/123 origin/next`。一条 issue 一个分支。
+2. 写完跑 `python3 scripts/precheck.py --fast`，推送，提 PR 到 `next`。标题带 `#编号`，说明里写清没试什么。不要用草稿，草稿只编译不合。
+3. [`next.yml`](../../.github/workflows/next.yml) 把这个 PR 和最新的 `next` 合在一起编译，Rust、云端和 IDE 改到哪个编哪个。编过就自动合。别人先合了会带上新的再编一次，所以 `next` 一直能编译。
+4. 不用等，接着做下一条。回头看到没合进去，只会是两种情况：编不过，看任务里的错误；冲突了，把 `origin/next` 合进自己的分支。一开始就有冲突的 PR，GitHub 不会启动检查，要先解决冲突。
+5. 改了 `.github/workflows/` 的 PR 编过以后要手动点合并，GitHub 不让自动程序改工作流。
+
+#### 一批一批进 `dev`
+
+一个大功能做完，或者攒了十条左右，就切一批：
+
+1. `git fetch origin && git switch -c batch/2026-12-26 origin/next`，提 PR 到 `dev`。别人照常往 `next` 合，不影响这一批。
+2. PR 上跑全部检查。同时把这批碰到的功能[从用户入口真的走一遍](product/users-and-experience.md)，不能只看测试。
+3. 有问题就在这个分支上修，不退回去重做。修一条是一个提交。
+4. 全绿、走通以后，把结果告诉用户，问过再合。用合并提交，不要压成一个：每条改动才能单独撤回，原来的 PR 也才会显示已合并。
+5. 合完把 `dev` 合回 `next` 推上去，这批里修的东西后面的人才拿得到。这一次是直接推送，会把 `next` 整个编一遍。
+
 ### 规则、自查和复盘
 
 [AGENTS.md](../../AGENTS.md) 是唯一的开发规则入口，`CLAUDE.md` 只引用它。下面这些脚本只用 Python 标准库，不改源代码。
@@ -57,7 +79,7 @@ git push origin origin/dev:refs/heads/master
 | 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
 | 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
 | 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
-| 推送前 | `python3 scripts/precheck.py --fast` | 任务分支推送钩子暂只要求快档；编译、全量测试和 Windows/macOS 检查由任务分支 PR 的 CI 跑，全绿才能合入 `dev`。直推 `dev`/`release` 仍跑全量 `precheck.py` |
+| 推送前 | `python3 scripts/precheck.py --fast` | 不编译，一两分钟。编译在 PR 的 CI 里做，全部测试在进 `dev` 的 PR 里跑。直接推 `dev` 或 `release` 的，要先在本机跑完整的 `precheck.py` |
 | 提 issue | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE) | 缺陷报告、功能建议、开发任务三种。GitHub 只用默认分支上的模板 |
 | 大功能做完 | `python3 scripts/release.py bump minor` | 改好所有版本号和更新说明，合进 `dev` 变绿后[自动发布](13-release-and-compatibility.md#自动发布功能版) |
 | 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
@@ -65,7 +87,7 @@ git push origin origin/dev:refs/heads/master
 
 推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
 
-任务分支编译档放宽的原因、批准与期限（R14）：本地不跑编译档，编译与全量测试交给云端 PR CI，以释放本机资源、加快限时冲刺期的任务分支迭代。批准人是用户本人（2026-12-26 原话：“能不能这样，本地不跑编译，开pr让云端跑，多释放点资源干的快一点，我现在token不限量但是限时啊”），到期日 **2026-12-28**（含当天）。代码常量 `scripts/precheck.py` 的 `DEFER_COMPILE_UNTIL` 在 2026-12-28 之后自动失效，任务分支推送恢复要求本地跑过编译档（已有同样文件内容的有效 receipt 仍按原规则放行）；续期须用户重新同意并更新该日期。直推共享分支始终按“推入该分支新增的提交”检查，不会因同一提交已在远端任务分支上而跳过编译档和 `gate_status` 检查。新建共享分支（old 全零）只拿远端已存在的共享分支（`dev`、`master`、`release/*`，不含目标分支自身）当排除基准；本地分支和远端任务分支都不算，没有可用基准时 tip 的全部提交都进入检查。
+任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
 `gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
 
@@ -95,22 +117,24 @@ git push origin origin/dev:refs/heads/master
 
 ### 几个 Agent 一起干
 
-一个协调者拆活和收活，其他 Agent 各做一条 issue，最后合成一个 PR。
+互不相干的 issue 不用协调：各拉各的分支，各提各的 PR [到 `next`](#合进-next)。
+
+几条 issue 要改同一块、必须一起设计时，才由一个协调者拆活和收活，其他 Agent 各做一条，最后合成一个 PR：
 
 1. **分批**。一批三到六条，最好是同一个主题。先列出每条会改哪些文件，改同一个文件的排成先后，或者交给同一个 Agent。
-2. **先提交文档**。协调者从最新的 `dev` 拉出批次分支，例如 `feat/work-inbox`。第一个提交只写 Wiki，把这批要改的行为都标成在做。
+2. **先提交文档**。协调者从最新的 `next` 拉出批次分支，例如 `feat/work-inbox`。第一个提交只写 Wiki，把这批要改的行为都标成在做。
 3. **一条一个工作树**。用 `python3 scripts/lane.py ../kiana-310 -b task/310` 拉出，编过的部分直接沿用，见[新工作树不从头编](#新工作树不从头编)。Agent 只改自己那条的文件，跑对应的测试，做完留一个本地提交，不推送。提交里包括改好的 Wiki 小节。
 4. **公用文件最后改**。`CHANGELOG.md`、版本号、Wiki 目录页和依赖版本由协调者统一改，其他 Agent 只在交活时说明需要改什么。
 5. **换一个 Agent 核对**。没写这段代码的 Agent 对着 issue 的验收标准看改动，并亲自做一次反证。没通过就退回去。
 6. **一条一条收**。协调者用 `git cherry-pick` 按依赖顺序拿过来，每拿一条就跑 `python3 scripts/precheck.py`。有冲突时，让写的人在最新的批次分支上重做，不要猜着合。
-7. **推一次，提一个 PR**。全部收完后从用户入口走一遍，再推送批次分支，提 PR 到 `dev`。每条 issue 保留自己的提交，合并时不要压成一个，出问题才能单独撤回。
+7. **推一次，提一个 PR**。全部收完后从用户入口走一遍，再推送批次分支，提 PR 到 `next`。每条 issue 保留自己的提交，合并时不要压成一个，出问题才能单独撤回。
 8. **收拾**。合并后用 `git worktree remove` 清掉工作树，删掉本地的 `task/…` 分支。
 
 能同时开多少，要看做什么：
 
 - 改文档、查代码、写方案和核对不用编译，可以多开。
 - 改 Rust 的先开三四个，机器不卡再加。每个工作树都有自己的 `target/`，编译后能占十几 GB。
-- 一批只推一次。每个 PR 都要跑一整轮检查，macOS 机器经常排不上，拆成很多小 PR 反而更慢。
+- 进 `next` 的 PR 只占一台机器编译，可以多开。进 `dev` 的 PR 要跑一整轮检查，同时只开一个。
 
 ### 用 Claude Code 一批一批做 issue
 
@@ -149,7 +173,8 @@ CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS=32 claude --resume --effort ultracode
 - 写代码的只在 `.claude/worktrees/` 下的 `lane-*` 里干，批次分支在 `batch` 里，主目录不动，你可以照常用。`scripts/lane_guard.py` 在每次调用工具前检查，写到主目录、推送、提 PR 和改 issue 都会被拦。它只管 Workflow 里的 Agent，防的是手滑，不是安全边界。
 - 会改同一个文件的 issue 不会同时做，有先后要求的按先后做。
 - 写代码的条数按核数、内存和硬盘算，4 核 16GB 大约两条。读代码和挑错的不占名额，由上面命令里的 32 限制。
-- 推送、提 PR 和看检查由主对话做，合并要等用户同意。
+- 推送和提 PR 由主对话做，提到 `next`，编过自动合。进 `dev` 要等用户同意。
+- 这套流程每条都在本机编译、跑测试和走查，做得细，但占电脑。想让电脑空着，就不用它，直接[一条一条合进 `next`](#合进-next)。
 - 开了新会话就接不上原来那次运行：收好的 issue 会跳过，写到一半的从 `task/…` 分支接着写，方案和挑错要重来。
 - 很费额度。一条很小的 issue，光定方案就用了约 1400 万 token，大部分是重复读缓存，还碰上了 5 小时上限。用订阅登录、在终端或桌面版的本地会话里跑，碰到上限会自己等到恢复，最多等两次。云端会话和 `claude -p` 不会等，要在恢复后回到同一个会话接着跑。
 
@@ -325,7 +350,9 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 
 ### CI 中的门禁
 
-`.github/workflows/gate-check.yml` 是普通 push 和 pull request 的主要质量门禁。检查范围如下。
+提到 `next` 的 PR 只跑 [`next.yml`](../../.github/workflows/next.yml)，一台机器，[只编译，编过就合](#合进-next)。下面说的都是推送到 `dev`，和提到 `dev` 的 PR。
+
+`.github/workflows/gate-check.yml` 是主要质量门禁。检查范围如下。
 
 - Python 工程脚本、离线评测工具、评测题目自带的测试和 gate record 自检，并核对每个测试文件都有人跑。
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。

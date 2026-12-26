@@ -12,7 +12,6 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import datetime
 import json
 import os
 from pathlib import Path
@@ -32,11 +31,6 @@ ZERO = re.compile(r"0+$")
 KEEP_RECEIPTS = 60
 RUST_TEST = re.compile(r"crates/([\w-]+)/tests/(\w+)\.rs")
 HOOKS = ".githooks"
-# R14 放宽期限（DEFER_COMPILE_UNTIL 当天及以前有效，次日自动恢复本地编译档自查）：
-# 原因：本地不跑编译档，编译与全量测试交给云端 PR CI，释放本机资源、加快任务分支迭代。
-# 批准人：用户本人，2026-12-26 原话：“能不能这样，本地不跑编译，开pr让云端跑，多释放点资源干的快一点，
-# 我现在token不限量但是限时啊”。到期后续期须用户重新同意并修改此日期。
-DEFER_COMPILE_UNTIL = "2026-12-28"
 
 
 def plan(files, checks):
@@ -228,11 +222,6 @@ def _is_shared(branch):
     return branch in devloop.SHARED_BRANCHES or branch.startswith("release/")
 
 
-def _defer_until(today):
-    """YYYY-MM-DD 字符串按字典序比较即可判断日期先后；到期日当天仍有效。"""
-    return today <= DEFER_COMPILE_UNTIL
-
-
 def _remote_shared(remote, ref):
     prefix = f"refs/remotes/{remote}/"
     return ref.startswith(prefix) and _is_shared(ref.removeprefix(prefix))
@@ -281,8 +270,7 @@ def pushed_commits(lines, remote, root):
         yield branch, tip, out
 
 
-def hook(remote, root, lines, today=None):
-    today = today or datetime.date.today().isoformat()
+def hook(remote, root, lines):
     problems = []
     for branch, tip, commits in pushed_commits(lines, remote, root):
         if branch == devloop.STABLE:
@@ -296,7 +284,8 @@ def hook(remote, root, lines, today=None):
             problems += [f"{commit[:8]} {text}" for text in wrong]
         names = sorted({name for commit in commits for name in devloop.git(
             "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit, root=root).splitlines()})
-        defer_compile = not _is_shared(branch) and _defer_until(today)
+        # 用户不想在自己的电脑上编译（2026-12-26）。任务分支合进 next 或 dev 前，GitHub 上一定会编。
+        defer_compile = not _is_shared(branch)
         todo, compile_todo, deferred, receipts = [], [], [], list(load_receipts(root))
         for item, files in needed(names, root):
             if defer_compile and item["tier"] == COMPILE:
@@ -314,8 +303,7 @@ def hook(remote, root, lines, today=None):
             problems.append("有要编译的检查，还没自查：" + "、".join(i["name"] for i, _ in compile_todo)
                             + "。先跑 python3 scripts/precheck.py，通过后再推送。")
         if deferred:
-            print("任务分支推送：编译档交给 PR 的 CI（" + "、".join(i["name"] for i in deferred) + "）。"
-                  + f"仅至 {DEFER_COMPILE_UNTIL}（含当天），之后恢复本地自查；合进 dev 前 CI 必须全绿。")
+            print("任务分支不在本机编译，交给 PR 的 CI：" + "、".join(i["name"] for i in deferred) + "。")
     if problems:
         print("\n没有推送：\n" + "\n".join(f"- {text}" for text in problems), file=sys.stderr)
     return bool(problems)

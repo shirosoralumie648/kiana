@@ -20,7 +20,7 @@ const issues = [...new Set(input.issues.map(Number))]
 // A run may start 1,000 agents. Ten issues that all need every round still fit.
 if (issues.length > 10) throw new Error(`一批最多 10 条，这里有 ${issues.length} 条，拆成几批跑`)
 const branch = input.branch
-const base = input.base ?? 'origin/dev'
+const base = input.base ?? 'origin/next'
 const MAX_ROUNDS = 8
 const DEEP = 'xhigh'
 
@@ -345,9 +345,9 @@ if (landed.length) {
     const closing = await work(`${HOUSE}\n整批已经核对过，来收尾。只在 ${batchDir} 里改。
 1. 把说明以“fixup! ”开头的提交合成正式提交，按 AGENTS.md 的格式写说明，查过再用。已经收好的每条 issue 保留自己的提交。
 2. 统一更新 CHANGELOG.md，只写用户能感觉到的变化。不改版本号。
-3. git fetch origin dev 后 git merge --no-edit origin/dev，有冲突就弄懂两边再合。
+3. git fetch origin next 后 git merge --no-edit origin/next，有冲突就弄懂两边再合。
 4. 跑完整的 python3 scripts/precheck.py，红了从根上修，直到全部通过。
-5. 按 .github/pull_request_template.md 写 PR 的标题和正文，合到 dev。跑过、反证和没试只写真有的：${JSON.stringify({ issues: landed, batch: checked })}
+5. 按 .github/pull_request_template.md 写 PR 的标题和正文，合到 next。跑过、反证和没试只写真有的：${JSON.stringify({ issues: landed, batch: checked })}
 不推送，把标题和正文交回来。没有全部通过就 ok 填 false，problem 写清楚。`, {
       label: '收尾', phase: '整批核对',
       schema: object({ ok: { type: 'boolean' }, problem: text, head: text, title: text, body: text }, ['problem']),

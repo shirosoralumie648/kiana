@@ -13,7 +13,7 @@
 | D05 | 用户能直接看到 Agent 每一步实际做了什么，不只听它自己说 | 2026-12-22 | #236、#242 | `crates/kiana-coding-agent/src/**` `ide/**` `cloud/web/**` | 用户提出 |
 | D06 | 云端按 token 用量计费，不按次数；例外：上游按次收费的模型自带搜索按实际次数 × 目录单价单列计入费用和额度（用户批准，#277） | 2026-12-22 | #174、#180、#277 | `cloud/**` | 用户提出 |
 | D07 | IDE 在 VS Code 的基础上做，操作习惯学 JetBrains | 2026-12-22 | #223 | `ide/**` | VS Code 上游不能满足必需功能 |
-| D08 | 分支分四类：`master` 正式版，`release/v…` 发布，`dev` 开发主线，任务分支合完就删 | 2026-12-22 | [分支](../10-engineering-operations.md#分支) | `.github/workflows/**` `scripts/devloop.py` | 用户提出 |
+| D08 | 做完的改动先合进 `next`，只编译不测试；攒够一批再进 `dev` 跑全部检查；`master` 是正式版，`release/v…` 发布，任务分支合完就删 | 2026-12-26 | [分支](../10-engineering-operations.md#分支) | `.github/workflows/**` `scripts/devloop.py` `scripts/land_next.py` | 用户提出 |
 | D09 | 大功能做完就自动发一个功能版，包括更新 `master` 和公开下载，不再问用户。大版本由用户决定 | 2026-12-22 | [自动发布](../13-release-and-compatibility.md#自动发布功能版) | `scripts/auto_release.py` `scripts/release.py` `.github/workflows/release*.yml` | 用户提出 |
 | D10 | 先写好 Wiki 再写代码，写明还没做、在做还是做完了；做完要把内容和状态一起改对 | 2026-12-22 | [先写文档](../10-engineering-operations.md#先写文档再写代码) | `docs/wiki/**` `crates/**` `cloud/**` `ide/**` | 用户提出 |
 | D11 | 先照顾自己写代码的人，其次是把事情交代给管家的人；团队和企业的新功能往后放 | 2026-12-26 | [给谁用](../product/users-and-experience.md#给谁用) | `docs/wiki/product/**` `.claude/workflows/**` | 用户提出 |

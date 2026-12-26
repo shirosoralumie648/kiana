@@ -4,6 +4,8 @@ on:
   push:
     branches: [dev, "release/**"]
   pull_request:
+    # next only compiles. See next.yml.
+    branches-ignore: [next]
   workflow_call:
     inputs:
       revision:

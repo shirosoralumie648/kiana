@@ -21,7 +21,7 @@ const object = (properties, optional = []) => ({
 phase('准备')
 const ready = await agent(`为试用准备好程序，不改代码，不推送。
 1. 仓库主目录 ROOT 是 git worktree list 的第一行。先在那里 git fetch origin dev。
-2. 试用目录是 ROOT/.claude/worktrees/polish，放 origin/dev 的最新代码，不占分支：不存在就 git worktree add --detach，存在就 git switch --detach origin/dev。里面有没提交的改动就停下，ok 填 false，problem 写清楚。
+2. 试用目录是 ROOT/.claude/worktrees/polish，放 origin/next 的最新代码，不占分支：不存在就 git worktree add --detach，存在就 git switch --detach origin/next。里面有没提交的改动就停下，ok 填 false，problem 写清楚。
 3. 在里面 cargo build --locked -p kiana-coding-agent --bin kiana，放到后台跑，等它结束。
 4. 读里面的 ${PAGE}，把“要走的几条路”那张表照抄进 paths，一条不少，不改字。
 binary 填编好的程序的绝对路径，directory 填试用目录的绝对路径。`, {

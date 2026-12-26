@@ -34,18 +34,18 @@ description: 把 Kiana 开着的 issue 一批一批做完。用户说“继续�
 用 `queue.json` 里最前面还没做的一批跑 `kiana-batch`，参数是 `{"issues": […], "branch": "…"}`。
 
 - 第一次只放三条最重要的，做完告诉用户用了多久、哪里不顺，再按正常大小做。
-- 上一批的 PR 还没合并，就把 `base` 设成上一批的分支，不要干等。
+- 上一批的 PR 还没合进 `next`，就把 `base` 设成上一批的分支，不要干等。
 
 做完以后：
 
 1. `needsUser` 和 `unfinished` 记进 `queue.json`，没做完的写上原因，排到后面，不要丢。因为额度用完才停的，再记下这次运行的编号：恢复后先用 `resumeFromRunId` 接着跑它，它已经返回了也能接，只重跑没做完的步骤。接不上再用同样的参数重跑这一批。
-2. `pr.ok` 是真的，就在 `.claude/worktrees/batch` 里推送这个分支，照给的标题和正文提草稿 PR 到 `dev`。同时只开一个 PR：上一个没合并时，先留在本地。
-3. 盯着检查。红了找根因修，推送前跑 `python3 scripts/precheck.py`。
-4. 全绿后转成可以评审，问用户要不要合并。没点头不合并，没有全绿不合并。
+2. `pr.ok` 是真的，就在 `.claude/worktrees/batch` 里推送这个分支，照给的标题和正文提 PR 到 `next`，不要用草稿。GitHub 上只编译，编过自动合，红了找根因修。
+3. 做完一个大功能，或者 `next` 比 `dev` 多了十条左右，就照 Wiki 的[一批一批进 `dev`](../../../docs/wiki/10-engineering-operations.md#一批一批进-dev)切一批：跑全部检查，把相关功能真的走一遍，有问题就在这一批里修。同时只开一个。
+4. 全绿以后问用户要不要合。没点头不合并，没有全绿不合并。
 5. `newIssues` 查重后，照 `.github/ISSUE_TEMPLATE/` 的格式提成 issue，标明是哪一批发现的，加进 `queue.json`。
 6. 合并后用 `git worktree remove` 清掉 `lane-*`，删掉已经合并的 `task/…` 分支。
 
-等检查的时候接着做下一批。
+不用等检查，接着做下一批。
 
 ## 4. 打磨
 
