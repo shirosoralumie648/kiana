@@ -9,6 +9,35 @@ use kiana_policy::PermissionRequest;
 pub(crate) const SPACE_PATH_DENIAL: &str = "Permission denied: path leaves the authorized Space";
 pub(crate) const SPACE_COMMAND_DENIAL: &str = "Permission denied: the Host cannot verify that this command stays within the authorized Space. No approval was requested.";
 
+tokio::task_local! {
+    /// 合并后检查在临时 worktree 里执行时，临时把工具边界重映射到检查所在目录。
+    static TOOL_ROOT_OVERRIDE: PathBuf;
+    /// 合并后检查的工作区根，用于安全地板等不经过 Space 限制的路径判断。
+    static WORKSPACE_ROOT_OVERRIDE: PathBuf;
+}
+
+pub(crate) async fn with_tool_root_override<F>(root: PathBuf, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TOOL_ROOT_OVERRIDE.scope(root, future).await
+}
+
+pub(crate) fn current_tool_root_override() -> Option<PathBuf> {
+    TOOL_ROOT_OVERRIDE.try_with(Clone::clone).ok()
+}
+
+pub(crate) async fn with_workspace_root_override<F>(root: PathBuf, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    WORKSPACE_ROOT_OVERRIDE.scope(root, future).await
+}
+
+pub(crate) fn current_workspace_root_override() -> Option<PathBuf> {
+    WORKSPACE_ROOT_OVERRIDE.try_with(Clone::clone).ok()
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkspaceConfinement {
     root: PathBuf,

@@ -11,7 +11,7 @@ impl Core {
     /// 拒绝原因产生后运行 `PermissionDenied` hook：`retry: true` 只追加“可以重试”的
     /// 提示，feedback 追加为模型可见文本；**绝不**把 deny 改成 allow，也不会自动重放
     /// 工具调用。
-    pub(super) async fn refusal_for(
+    pub(in crate::agent_session) async fn refusal_for(
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,

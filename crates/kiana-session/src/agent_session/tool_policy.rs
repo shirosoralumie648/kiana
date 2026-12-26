@@ -444,6 +444,20 @@ impl Core {
         PermissionRequest::from_tool_call_with(tool_name, &args, cwd, builtin)
     }
 
+    /// 合并后检查由会话自己的内建 shell 执行，不经过可能覆盖 `bash` 的扩展工具。
+    ///
+    /// 因此权限请求固定按内建 bash 和检查所在目录构造，不能沿用会话原始 cwd。
+    pub(super) fn merge_check_permission_request(
+        &self,
+        command: &str,
+        cwd: &Path,
+    ) -> PermissionRequest {
+        let args = serde_json::json!({ "command": command });
+        let shell_prefix = self.settings_manager.get_shell_command_prefix();
+        let args = Self::tool_permission_args("bash", true, args, shell_prefix.as_deref());
+        PermissionRequest::from_tool_call_with("bash", &args, cwd, true)
+    }
+
     /// 权限层：`Allow` 放行，`Deny` 阻止，`Ask` 通过交互式 UI 确认（无 UI 时失败关闭）。
     async fn permission_before_tool_call(
         &self,
@@ -716,7 +730,7 @@ impl Core {
     ///
     /// 显式 `bypass` 模式是用户关闭全部检查的授权；没有权限引擎的默认会话仍受地板
     /// 保护。地板的拒绝同样运行 `PermissionDenied` hook 并写结构化审计。
-    async fn safety_floor_refusal(&self, request: &PermissionRequest) -> Option<String> {
+    pub(super) async fn safety_floor_refusal(&self, request: &PermissionRequest) -> Option<String> {
         let allow_bypass = lock(&self.permissions)
             .as_ref()
             .is_some_and(|engine| engine.mode().is_bypass());

@@ -782,6 +782,7 @@ mod lsp;
 mod mcp_sampling;
 #[path = "../memory_dream.rs"]
 pub mod memory_dream;
+mod merge_check;
 mod navigation;
 mod nested_instructions;
 mod permissions_api;

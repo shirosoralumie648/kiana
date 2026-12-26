@@ -379,6 +379,7 @@ impl Assignment {
         let is_pm = runtime_options.pm_assignment;
         let persisted = work_options.store.is_some();
         let parent_turn_id = session.current_turn_id();
+        let auto_apply_cancel = cancel.clone();
         let (outcome, lead) = launch_foreground(
             session,
             (&agent, tools, turn_cap),
@@ -412,6 +413,7 @@ impl Assignment {
             session,
             &mut report,
             retained_isolation,
+            auto_apply_cancel,
         )
         .await;
         if is_pm {

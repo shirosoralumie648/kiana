@@ -198,6 +198,12 @@ impl Core {
 
     /// 从会话启动目录和当前权限配置收集 bash cwd 可以停留的根目录。
     pub(super) fn bash_cwd_roots(&self) -> Vec<PathBuf> {
+        if let Some(root) = crate::workspace_confinement::current_workspace_root_override() {
+            return vec![root];
+        }
+        if let Some(root) = crate::workspace_confinement::current_tool_root_override() {
+            return vec![root];
+        }
         let mut roots = vec![PathBuf::from(self.workspace_execution_cwd())];
         roots.extend(lock(&self.additional_writable_roots).iter().cloned());
         if let Some(engine) = lock(&self.permissions).as_ref() {

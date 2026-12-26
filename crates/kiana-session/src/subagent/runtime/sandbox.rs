@@ -135,8 +135,24 @@ impl SandboxSnapshot {
         effective_mode: PermissionMode,
         remapped: bool,
     ) -> SandboxPolicy {
+        self.child_policy_from(
+            &self.parent_source_cwd,
+            root,
+            parent_mode,
+            effective_mode,
+            remapped,
+        )
+    }
+
+    fn child_policy_from(
+        &self,
+        source: &Path,
+        root: &Path,
+        parent_mode: PermissionMode,
+        effective_mode: PermissionMode,
+        remapped: bool,
+    ) -> SandboxPolicy {
         let parent_policy = self.execution.policy();
-        let source = &self.parent_source_cwd;
         let canonical_source = source.canonicalize().ok();
         let remap = |path: &Path| {
             remap_unreadable_path(path, source, source, canonical_source.as_deref(), root)
@@ -205,6 +221,29 @@ impl SandboxSnapshot {
             launch,
         ));
         (execution, manager)
+    }
+
+    /// 为合并后检查构造绑定到临时合并树的沙箱管理器，沿用父会话的沙箱策略与启动配置。
+    ///
+    /// `source_root` 是父会话里的仓库根，`root` 是临时合并树里对应的根；只读子路径和
+    /// 不可读路径都按同一映射换算，避免检查写到原项目。
+    pub(crate) fn bind_workspace_root(
+        &self,
+        source_root: &Path,
+        root: &Path,
+        parent_mode: PermissionMode,
+        effective_mode: PermissionMode,
+    ) -> Arc<SandboxManager> {
+        let policy = self.child_policy_from(source_root, root, parent_mode, effective_mode, true);
+        let mut launch = self.launch.clone();
+        if self.shell_blocked {
+            launch.requested_backend = SandboxBackend::None;
+        }
+        Arc::new(SandboxManager::from_config(
+            policy,
+            root.to_path_buf(),
+            launch,
+        ))
     }
 
     pub(super) fn rebuild_tools(

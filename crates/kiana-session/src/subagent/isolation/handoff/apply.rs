@@ -1,22 +1,58 @@
 //! 合回执行：冲突预检、临时 worktree 组合验证、合并后检查与原子写回。
 
 use std::collections::BTreeSet;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::super::repository::run_git;
 use super::super::{
     IsolationOptions, WorkspaceBaseline, WorkspaceOwnership, apply_patch, capture_delta,
     list_ownership_records, repository_root,
 };
 use super::store::{HandoffSidecar, check_commands_from_criteria, load_handoff_sidecar};
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const MERGE_CANCELLED_MESSAGE: &str = "已取消合并，项目未做任何修改，副本已保留。";
 const MAX_UNTRACKED_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 一条合并后检查：命令和它原本所在的仓库相对目录（相对 git 顶层）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckCommand {
+    pub(crate) dir: PathBuf,
+    pub(crate) command: String,
+}
+
+/// 合并后检查在受权限和沙箱控制的执行路径里的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CheckOutcome {
+    Passed,
+    Failed(String),
+    Cancelled,
+    Blocked(String),
+}
+
+/// 交给会话执行器的一次合并后检查请求。
+#[derive(Debug, Clone)]
+pub(crate) struct MergeCheckRequest {
+    /// 用户项目里的 git 顶层，权限规则和沙箱只读路径都以它为源根。
+    pub(crate) source_root: PathBuf,
+    /// 临时合并树的 git 顶层，检查只能在这个目录树里执行和写入。
+    pub(crate) merged_root: PathBuf,
+    /// 检查在临时合并树里的工作目录。
+    pub(crate) cwd: PathBuf,
+    pub(crate) command: String,
+}
+
+/// 取消时统一返回的提示，调用方据此保留副本且不写入项目。
+pub(crate) fn ensure_not_cancelled(cancel: Option<&CancellationToken>) -> Result<(), String> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        Err(MERGE_CANCELLED_MESSAGE.to_string())
+    } else {
+        Ok(())
+    }
+}
 
 /// 单个副本捕获出的补丁集合。
 pub(crate) struct DeltaBundle {
@@ -24,7 +60,7 @@ pub(crate) struct DeltaBundle {
     pub root_patch: Vec<u8>,
     pub nested: Vec<(PathBuf, Vec<u8>)>,
     pub files: Vec<String>,
-    pub check_commands: Vec<String>,
+    pub check_commands: Vec<CheckCommand>,
 }
 
 impl DeltaBundle {
@@ -40,6 +76,14 @@ impl DeltaBundle {
         }
         list
     }
+
+    fn combined_patches(&self) -> Vec<u8> {
+        let mut combined = Vec::new();
+        for (_, patch) in self.all_patches() {
+            combined.extend_from_slice(patch);
+        }
+        combined
+    }
 }
 
 /// 保留副本对应的用户仓库顶层目录。
@@ -53,6 +97,17 @@ fn copy_repo_root(ownership: &WorkspaceOwnership) -> PathBuf {
         .worktree_path
         .clone()
         .unwrap_or_else(|| ownership.workspace_root.clone())
+}
+
+/// 源工作目录相对 git 顶层的路径；无法相对化时退回顶层。
+pub(crate) fn origin_subdir(git_root: &Path, original_root: &Path) -> PathBuf {
+    let git_root = std::fs::canonicalize(git_root).unwrap_or_else(|_| git_root.to_path_buf());
+    let original_root =
+        std::fs::canonicalize(original_root).unwrap_or_else(|_| original_root.to_path_buf());
+    original_root
+        .strip_prefix(&git_root)
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
 }
 
 pub(crate) fn capture_bundle(ownership: &WorkspaceOwnership) -> Result<DeltaBundle, String> {
@@ -78,10 +133,19 @@ pub(crate) fn capture_bundle(ownership: &WorkspaceOwnership) -> Result<DeltaBund
             (PathBuf::from(&n.path), patch)
         })
         .collect();
+    let check_dir = target_git_root(ownership)
+        .map(|git_root| origin_subdir(&git_root, &ownership.original_root))
+        .unwrap_or_default();
     let check_commands = sidecar
         .as_ref()
         .map(|s| check_commands_from_criteria(&s.acceptance_criteria))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .map(|command| CheckCommand {
+            dir: check_dir.clone(),
+            command,
+        })
+        .collect();
     Ok(DeltaBundle {
         id: ownership.id.clone(),
         root_patch,
@@ -163,9 +227,16 @@ fn apply_bundle(target_root: &Path, bundle: &DeltaBundle) -> Result<(), String> 
     Ok(())
 }
 
-pub(crate) fn apply_all_to_target(git_root: &Path, bundles: &[DeltaBundle]) -> Result<(), String> {
+pub(crate) fn apply_all_to_target(
+    git_root: &Path,
+    bundles: &[DeltaBundle],
+    cancel: Option<&CancellationToken>,
+) -> Result<(), String> {
     // 先全部 check 再一次 apply；apply_bundle 内 git apply 本身原子。
+    ensure_not_cancelled(cancel)?;
     precheck_target(git_root, bundles)?;
+    // 一旦开始写项目就不再中途取消，避免留下半合入状态。
+    ensure_not_cancelled(cancel)?;
     for bundle in bundles {
         apply_bundle(git_root, bundle)?;
     }
@@ -196,215 +267,96 @@ pub(crate) fn workspace_fingerprint(git_root: &Path) -> String {
     )
 }
 
-pub(crate) struct TempWorktree {
-    git_root: PathBuf,
-    pub(crate) path: PathBuf,
-}
+mod ignored;
+mod nested;
 
-impl Drop for TempWorktree {
-    fn drop(&mut self) {
-        let path = self.path.to_string_lossy().into_owned();
-        let _ = run_git(
-            &self.git_root,
-            &["worktree", "remove", "--force", path.as_str()],
-        );
-        if self.path.exists() {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-        let _ = run_git(&self.git_root, &["worktree", "prune"]);
-    }
-}
+pub(crate) use ignored::ensure_no_unrepresented_deliverables;
+pub(crate) use nested::{TempWorktree, prepare_merged_tree};
 
-/// 在临时 worktree 里重建「用户当前工作区 + 各副本补丁」并逐个应用。
-///
-/// 返回 `(临时 worktree 根, 各副本应用的相对子目录)`；失败时临时目录自动清理。
-pub(crate) fn prepare_merged_tree(
-    git_root: &Path,
-    original_root: &Path,
-    bundles: &[DeltaBundle],
-) -> Result<(TempWorktree, PathBuf), String> {
-    let subdir = original_root
-        .strip_prefix(git_root)
-        .unwrap_or_else(|_| Path::new(""))
-        .to_path_buf();
-    let path = std::env::temp_dir().join(format!("kiana-merge-{}", uuid::Uuid::new_v4()));
-    let path_str = path.to_string_lossy().into_owned();
-    run_git(
-        git_root,
-        &["worktree", "add", "--detach", path_str.as_str(), "HEAD"],
-    )
-    .map_err(|e| format!("无法创建临时合并副本：{e}"))?;
-    let guard = TempWorktree {
-        git_root: git_root.to_path_buf(),
-        path,
-    };
-    sync_uncommitted_to_tree(git_root, &guard.path)?;
-    for (index, bundle) in bundles.iter().enumerate() {
-        if let Err(stderr) = apply_bundle_checked(&guard.path, bundle) {
-            let files = describe_patch_files(&bundle.root_patch, &stderr);
-            if index == 0 {
+pub(crate) fn resolve_check_dir(merged_root: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let mut cleaned = PathBuf::new();
+    for component in dir.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => cleaned.push(part),
+            _ => {
                 return Err(format!(
-                    "副本 `{}` 合不进来（与项目当前状态冲突，冲突位置：{files}）。\n{stderr}\n项目未做任何修改，副本已保留。",
-                    bundle.id
+                    "合并后检查的工作目录无效：{}\n项目未做任何修改，副本已保留。",
+                    dir.display()
                 ));
             }
-            let previous: Vec<&str> = bundles[..index]
-                .iter()
-                .filter(|prev| prev.files.iter().any(|f| bundle.files.contains(f)))
-                .map(|prev| prev.id.as_str())
-                .collect();
-            let partner = if previous.is_empty() {
-                bundles[index - 1].id.as_str()
-            } else {
-                previous[0]
-            };
-            return Err(format!(
-                "两份改动合不来：副本 `{partner}` 与副本 `{}` 冲突（冲突位置：{files}）。\n\
-                 项目未做任何修改，两个副本都已保留。可以把冲突交给助手协调后再合。\n详情：{stderr}",
-                bundle.id
-            ));
         }
     }
-    Ok((guard, subdir))
+    let candidate = merged_root.join(&cleaned);
+    let canonical = std::fs::canonicalize(&candidate).map_err(|error| {
+        format!(
+            "合并后检查的工作目录 {} 不存在或无法访问：{error}\n项目未做任何修改，副本已保留。",
+            candidate.display()
+        )
+    })?;
+    if !canonical.starts_with(merged_root) || !canonical.is_dir() {
+        return Err(format!(
+            "合并后检查的工作目录 {} 不在临时合并目录内或不是目录；项目未做任何修改，副本已保留。",
+            candidate.display()
+        ));
+    }
+    Ok(canonical)
 }
 
-fn apply_bundle_checked(root: &Path, bundle: &DeltaBundle) -> Result<(), String> {
-    for (rel, patch) in bundle.all_patches() {
-        check_patch(&root.join(rel), patch)?;
-    }
-    apply_bundle(root, bundle)
-}
-
-fn sync_uncommitted_to_tree(git_root: &Path, temp_root: &Path) -> Result<(), String> {
-    let diff = run_git(git_root, &["diff", "--binary", "--full-index", "HEAD"])
-        .map_err(|e| e.to_string())?;
-    if !diff.is_empty() {
-        apply_patch(temp_root, &diff).map_err(|e| e.to_string())?;
-    }
-    let untracked = run_git(
-        git_root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )
-    .map_err(|e| e.to_string())?;
-    for raw in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-        let rel = PathBuf::from(String::from_utf8_lossy(raw).into_owned());
-        if rel.starts_with(".kiana/subagents") {
-            continue;
-        }
-        let src = git_root.join(&rel);
-        let Ok(meta) = std::fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if meta.is_dir() || meta.len() > MAX_UNTRACKED_COPY_BYTES {
-            continue;
-        }
-        let dst = temp_root.join(&rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        if meta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::symlink;
-                if let Ok(target) = std::fs::read_link(&src) {
-                    let _ = symlink(target, &dst);
-                }
-            }
-        } else if meta.is_file() {
-            std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-/// 在合并后的临时目录中依次执行检查命令；任一失败即返回「合并后没有通过」。
-pub(crate) fn run_post_merge_checks(
-    work_dir: &Path,
-    commands: &[String],
+/// 在临时合并树里按每条检查原来的目录依次执行检查。
+///
+/// 检查由调用方传入的异步执行器运行（生产路径是会话的权限/审批/沙箱入口）。
+pub(crate) async fn run_post_merge_checks_async<F, Fut>(
+    original_git_root: &Path,
+    merged_root: &Path,
+    checks: &[CheckCommand],
     participating_ids: &[String],
     cancel: Option<&CancellationToken>,
-) -> Result<(), String> {
-    for command in commands {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err("已取消合并，项目未做任何修改，副本已保留。".to_string());
-        }
-        let (ok, detail) = run_shell_command(work_dir, command, cancel);
-        if !ok {
-            let joined = participating_ids.join("` 与 `");
-            return Err(format!(
-                "合并后没有通过：参与合并的改动（`{joined}`）合在一起后，检查命令 `{command}` 未通过。\n\
-                 项目保持原样，所有副本已保留，可以先让助手修好再继续。\n检查输出：{detail}"
-            ));
+    mut run_check: F,
+) -> Result<(), String>
+where
+    F: FnMut(MergeCheckRequest, Option<CancellationToken>) -> Fut,
+    Fut: std::future::Future<Output = CheckOutcome>,
+{
+    ensure_not_cancelled(cancel)?;
+    let merged_root = std::fs::canonicalize(merged_root).map_err(|error| {
+        format!("无法访问临时合并目录：{error}\n项目未做任何修改，副本已保留。")
+    })?;
+    let original_git_root = std::fs::canonicalize(original_git_root)
+        .unwrap_or_else(|_| original_git_root.to_path_buf());
+    for check in checks {
+        ensure_not_cancelled(cancel)?;
+        let cwd = resolve_check_dir(&merged_root, &check.dir)?;
+        let request = MergeCheckRequest {
+            source_root: original_git_root.clone(),
+            merged_root: merged_root.clone(),
+            cwd,
+            command: check.command.clone(),
+        };
+        let outcome = run_check(request, cancel.cloned()).await;
+        ensure_not_cancelled(cancel)?;
+        match outcome {
+            CheckOutcome::Passed => {}
+            CheckOutcome::Cancelled => return Err(MERGE_CANCELLED_MESSAGE.to_string()),
+            CheckOutcome::Blocked(reason) => {
+                return Err(format!(
+                    "合并后检查没有执行：{reason}\n项目未做任何修改，副本已保留。"
+                ));
+            }
+            CheckOutcome::Failed(detail) => {
+                let joined = participating_ids.join("` 与 `");
+                return Err(format!(
+                    "合并后没有通过：参与合并的改动（`{joined}`）合在一起后，检查命令 `{}` 未通过。\n\
+                     项目保持原样，所有副本已保留，可以先让助手修好再继续。\n检查输出：{detail}",
+                    check.command
+                ));
+            }
         }
     }
     Ok(())
 }
 
-fn run_shell_command(
-    work_dir: &Path,
-    command: &str,
-    cancel: Option<&CancellationToken>,
-) -> (bool, String) {
-    let log_path = std::env::temp_dir().join(format!("kiana-check-{}.log", uuid::Uuid::new_v4()));
-    let Ok(log_file) = std::fs::File::create(&log_path) else {
-        return (false, "无法创建检查日志临时文件".to_string());
-    };
-    let stderr_file = log_file.try_clone().ok();
-    let child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(work_dir)
-        .stdout(Stdio::from(log_file))
-        .stderr(stderr_file.map_or_else(Stdio::null, Stdio::from))
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = std::fs::remove_file(&log_path);
-            return (false, format!("无法启动检查命令：{error}"));
-        }
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = String::new();
-                if let Ok(mut file) = std::fs::File::open(&log_path) {
-                    let _ = file.read_to_string(&mut out);
-                }
-                let _ = std::fs::remove_file(&log_path);
-                let body = tail_text(&out, 4000);
-                return if status.success() {
-                    (true, body)
-                } else {
-                    (false, format!("退出码 {:?}。{body}", status.code()))
-                };
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&log_path);
-                return (false, format!("检查进程状态读取失败：{error}"));
-            }
-        }
-        let cancelled = cancel.is_some_and(CancellationToken::is_cancelled);
-        if start.elapsed() > CHECK_TIMEOUT || cancelled {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&log_path);
-            let reason = if cancelled {
-                "检查被取消"
-            } else {
-                "检查超时"
-            };
-            return (false, reason.to_string());
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-}
-
-fn tail_text(text: &str, max: usize) -> String {
+pub(crate) fn tail_text(text: &str, max: usize) -> String {
     let trimmed = text.trim();
     if trimmed.len() <= max {
         return trimmed.to_string();
