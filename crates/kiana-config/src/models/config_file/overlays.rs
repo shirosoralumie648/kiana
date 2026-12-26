@@ -560,10 +560,14 @@ pub async fn read_models_json(path: &Path) -> Result<Option<Value>, String> {
     kiana_json::js_parse::parse(&json)
         .map(Some)
         .map_err(|error| {
-            format!(
-                "{PARSE_ERROR_PREFIX}{}\n\nFile: {}",
-                error.message,
-                path.display()
-            )
+            let message = if error.message.contains("(line ") {
+                error.message
+            } else {
+                // 空文件、少括号等输入结束错误只有位置字段，没有写进 message；
+                // 用户需要直接看到哪一行哪一列。
+                let (line, column) = error.position.unwrap_or((1, 1));
+                format!("{} (line {line} column {column})", error.message)
+            };
+            format!("{PARSE_ERROR_PREFIX}{message}\n\nFile: {}", path.display())
         })
 }

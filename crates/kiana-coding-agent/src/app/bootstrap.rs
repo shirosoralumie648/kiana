@@ -117,6 +117,7 @@ pub(super) async fn run_main(
         output: &output,
     })
     .await?;
+    cleanup_expired_output_files(&startup_settings_manager);
     let runtime_options = StartupRuntimeOptions {
         parsed: &parsed,
         temporary_api_key,
@@ -163,6 +164,26 @@ pub(super) async fn run_main(
         last_message,
     }))
     .await
+}
+
+// 启动时顺手清理过保留期的完整输出文件；被锁（正在使用）的文件由清理函数跳过。
+fn cleanup_expired_output_files(settings_manager: &kiana_config::settings::SettingsManager) {
+    let retention_days = settings_manager
+        .resolved()
+        .value()
+        .get("sessionRetention")
+        .map(kiana_session_core::session_retention::parse_session_retention)
+        .and_then(Result::ok)
+        .map(|settings| settings.cleanup_period_days)
+        .unwrap_or(kiana_core::output_files::DEFAULT_OUTPUT_RETENTION_DAYS);
+    if retention_days == 0 {
+        return;
+    }
+    let max_age = std::time::Duration::from_secs(u64::from(retention_days) * 86_400);
+    let _ = kiana_core::output_files::cleanup_old_output_files(
+        &kiana_core::output_files::output_files_dir(),
+        max_age,
+    );
 }
 
 struct Bootstrap {

@@ -543,7 +543,7 @@ kiana doctor --bundle <path>
 kiana doctor --bundle-preview [--bundle <path>]
 ```
 
-- 默认运行只读环境体检：检查版本/平台、终端能力、`settings.json` / `models.json` / `models.d` / `auth.json`、会话目录、磁盘余量、沙箱后端、最近崩溃记录、滚动日志与配置审计日志。全部为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`；加上 `--strict` 时任何 WARN 或 FAIL 均退出 `1`。
+- 默认运行只读环境体检：检查版本/平台、终端能力、`settings.json` / `models.json` / `models.d` / `auth.json`、会话目录、磁盘余量、沙箱后端、最近崩溃记录、滚动日志与配置审计日志。`models.json` 语法或字段错误会报告坏文件与行列。全部为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`；加上 `--strict` 时任何 WARN 或 FAIL 均退出 `1`。
 - `kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，凭据值脱敏为 `***`，未设置且无常量默认值的项显示为 `-`，退出 `0`。
 - `kiana doctor --cloud-capabilities` 输出当前配置的云服务能力 JSON。离线、未配置或旧版服务没有能力清单时，输出不可用提示，退出 `0`。
 - `kiana doctor --offline` 跳过网络检查。

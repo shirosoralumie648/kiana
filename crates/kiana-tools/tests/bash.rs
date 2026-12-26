@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use indexmap::IndexMap;
 use kiana_agent_core::{AgentToolError, AgentToolUpdateCallback, ThinkingLevel};
 use kiana_ai::types::JsonValue;
+use kiana_core::output_files::{DEFAULT_FULL_OUTPUT_MAX_BYTES, output_files_dir};
 use kiana_core::shell::{CommandTransport, ShellConfig};
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations};
@@ -1025,6 +1026,95 @@ async fn should_persist_full_output_when_truncation_happens_by_line_count_only()
     let full = std::fs::read_to_string(full_output_path).expect("read");
     assert!(full.contains("1\n2\n3"));
     assert!(full.contains("2998\n2999\n3000"));
+}
+
+#[tokio::test]
+async fn full_output_is_written_under_the_kiana_output_directory() {
+    let temp = TempDir::new().expect("temp");
+    let operations = scripted(|_command, _cwd, on_data| {
+        for index in 1..=3000 {
+            on_data(format!("{index}\n").as_bytes());
+        }
+        Ok(Some(0))
+    });
+    let definition = bash_definition(temp.path(), operations);
+    let result = execute(
+        &definition,
+        json!({ "command": "seq 3000" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect("execute");
+
+    let full_output_path = result.details["fullOutputPath"].as_str().expect("path");
+    let path = std::path::Path::new(full_output_path);
+    assert_eq!(path.parent(), Some(output_files_dir().as_path()));
+    assert_eq!(
+        output_files_dir()
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("outputs")
+    );
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("name");
+    assert!(file_name.starts_with("kiana-bash-"));
+    assert!(file_name.ends_with(".log"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn huge_output_stays_within_the_file_limit_and_keeps_head_tail_and_exit_code() {
+    let temp = TempDir::new().expect("temp");
+    let operations = scripted(|_command, _cwd, on_data| {
+        on_data(b"HEAD-MARKER\n");
+        let chunk = vec![b'x'; 64 * 1024];
+        // 64 MiB 上限之外再多写一些，确认文件被限制在上限内且保留首尾。
+        let repeats = DEFAULT_FULL_OUTPUT_MAX_BYTES / chunk.len() + 2;
+        for _ in 0..repeats {
+            on_data(&chunk);
+        }
+        on_data(b"TAIL-MARKER\n");
+        Ok(Some(7))
+    });
+    let definition = bash_definition(temp.path(), operations);
+    let result = execute(
+        &definition,
+        json!({ "command": "yes" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect("execute");
+
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.as_ref().expect("structured");
+    assert_eq!(structured["exit_code"], 7);
+    assert_eq!(structured["truncated"], true);
+    let output = structured["output"].as_str().expect("output");
+    assert!(output.starts_with("HEAD-MARKER\n"));
+    assert!(output.ends_with("TAIL-MARKER\n"));
+
+    let full_output_path = structured["full_output_path"].as_str().expect("path");
+    let path = std::path::Path::new(full_output_path);
+    assert_eq!(path.parent(), Some(output_files_dir().as_path()));
+    let metadata = std::fs::metadata(path).expect("metadata");
+    assert!(
+        metadata.len() <= DEFAULT_FULL_OUTPUT_MAX_BYTES as u64,
+        "output file size {} exceeds limit {}",
+        metadata.len(),
+        DEFAULT_FULL_OUTPUT_MAX_BYTES
+    );
+    let mut file = std::fs::File::open(path).expect("open");
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut head = vec![0u8; 12];
+    file.read_exact(&mut head).expect("read head");
+    assert_eq!(&head, b"HEAD-MARKER\n");
+    file.seek(SeekFrom::End(-12)).expect("seek tail");
+    let mut tail = vec![0u8; 12];
+    file.read_exact(&mut tail).expect("read tail");
+    assert_eq!(&tail, b"TAIL-MARKER\n");
+    let _ = std::fs::remove_file(path);
 }
 
 // ===========================================================================

@@ -290,10 +290,13 @@ async fn dispatch_matrix() {
                                 );
                             }
                             _ => {
-                                assert_eq!(outcome.exit, 0, "{input}: {outcome:?}");
-                                assert_eq!(outcome.prompts, [input]);
-                                assert_eq!(outcome.stdout, "Assistant response\n");
-                                assert!(outcome.stderr.is_empty());
+                                assert_eq!(outcome.exit, 2, "{input}: {outcome:?}");
+                                assert!(outcome.stdout.is_empty(), "{input}: {outcome:?}");
+                                assert_eq!(
+                                    outcome.stderr,
+                                    format!("{input} is not available in non-interactive mode\n")
+                                );
+                                assert!(outcome.prompts.is_empty(), "{input}: {outcome:?}");
                             }
                         }
                     }
@@ -393,7 +396,7 @@ async fn unregistered_commands_do_not_start_turns_or_echo_arguments() {
             for literal in [
                 "/tmp/project/source.rs",
                 "Explain /unregistered",
-                "/init instructions",
+                "Explain /init",
             ] {
                 let outcome = text(&session, literal).await;
                 assert_eq!(outcome.prompts, [literal]);
@@ -509,6 +512,45 @@ async fn doctor_via_host_hook() {
             assert!(bogus.stdout.is_empty());
             assert!(bogus.doctor_args.is_empty());
             assert!(bogus.prompts.is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn builtin_commands_never_reach_the_model_in_print_mode() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            for command in builtin_slash_commands() {
+                let input = match command.name.as_str() {
+                    "ide" => "/ide status".to_owned(),
+                    "worktree" => "/worktree list".to_owned(),
+                    name => format!("/{name}"),
+                };
+                let outcome = text(&session, &input).await;
+                assert!(
+                    outcome
+                        .prompts
+                        .iter()
+                        .all(|prompt| !prompt.starts_with('/')),
+                    "{input} sent a builtin slash command to the model: {outcome:?}"
+                );
+                if lookup_command_metadata(&command.name)
+                    .unwrap()
+                    .headless_policy
+                    != HeadlessPolicy::Prompt
+                    || !matches!(
+                        command.name.as_str(),
+                        "ide" | "review" | "commit" | "pr" | "worktree" | "security-review"
+                    )
+                {
+                    assert!(
+                        outcome.prompts.is_empty(),
+                        "{input} unexpectedly prompted the model: {outcome:?}"
+                    );
+                }
+            }
         })
         .await;
 }

@@ -3,7 +3,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use kiana_config::models::config_file::{ModelConfig, read_models_json};
+use kiana_config::models::config_file::{
+    ModelConfig, format_models_error_with_location, format_validation_path, read_models_json,
+    validate_models_config,
+};
 use kiana_config::settings::audit::{self, AuditStatus};
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers, ConfigPaths};
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
@@ -107,7 +110,10 @@ fn json_syntax_summary(line: &str) -> Option<String> {
     };
     Some(match extract_position_suffix(line) {
         Some(position) => format!("JSON syntax error: {kind} at {position}"),
-        None => format!("JSON syntax error: {kind}"),
+        None => match extract_line_column_suffix(line) {
+            Some(location) => format!("JSON syntax error: {kind} {location}"),
+            None => format!("JSON syntax error: {kind}"),
+        },
     })
 }
 
@@ -123,6 +129,24 @@ fn extract_position_suffix(line: &str) -> Option<&str> {
         .chars()
         .all(|ch| ch.is_ascii_digit() || ch == ' ' || "linecolumn()".contains(ch));
     safe.then_some(suffix)
+}
+
+/// 抽出 ` (line L column C)` 后缀（空输入/少括号等没有 `at position` 的解析错误）。
+fn extract_line_column_suffix(line: &str) -> Option<&str> {
+    let start = line.rfind(" (line ")?;
+    let suffix = &line[start + 1..];
+    let rest = suffix.strip_prefix("(line ")?;
+    let mut parts = rest.split(' ');
+    let line_number = parts.next()?;
+    let column_keyword = parts.next()?;
+    let column_number = parts.next()?.strip_suffix(')')?;
+    if column_keyword != "column"
+        || !line_number.chars().all(|ch| ch.is_ascii_digit())
+        || !column_number.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(suffix)
 }
 
 /// 把 serde 文案里的字符串值（Debug 输出，引号已转义）替换成省略号。
@@ -345,6 +369,21 @@ pub(super) async fn probe_models(path: &Path) -> ModelsState {
         Ok(Some(document)) => document,
         Err(error) => return ModelsState::Invalid(sanitize_error_text(&error)),
     };
+    let schema_errors = validate_models_config(&document);
+    if !schema_errors.is_empty() {
+        let messages = schema_errors
+            .iter()
+            .map(|error| format!("  - {}: {}", format_validation_path(error), error.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = format!(
+            "Invalid models.json schema:\n{messages}\n\nFile: {}",
+            path.display()
+        );
+        return ModelsState::Invalid(sanitize_error_text(&format_models_error_with_location(
+            &error,
+        )));
+    }
     let diagnostics = ModelConfig::validate_overlay_document(&document);
     if !diagnostics.is_empty() {
         let message = diagnostics

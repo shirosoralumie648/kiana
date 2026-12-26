@@ -35,23 +35,42 @@
 //!
 //! ## 调用方
 //!
-//! - `kiana-tools/src/output_accumulator.rs`：用 [`create_output_file_stream`] 落盘完整命令
-//!   输出（`.log`），随后把 tokio `File` 转回 `std::fs::File` 做同步 `BufWriter` 写入；
+//! - `kiana-tools/src/output_accumulator.rs`：用 [`create_bounded_output_file`] 落盘完整命令
+//!   输出（`.log`），写入量有上限；
+//! - `kiana-tools/src/bash_executor.rs`：同样用 [`create_bounded_output_file`] 保存完整输出；
 //! - `kiana-extensions::builtins` 的 MCP `save_to_temp_file` 与 codemode 执行器：用
-//!   [`write_output_file`] 保存工具结果全文/二进制。
+//!   [`write_output_file`] 保存工具结果全文/二进制（仍写系统临时目录）。
+//!
+//! ## 完整命令输出文件
+//!
+//! [`create_bounded_output_file`] 写到 Kiana 自己的 `<agentDir>/outputs` 目录（见
+//! [`kiana_core::config::get_outputs_dir`]），不再写 `/tmp`。文件在打开后持有独占文件锁，
+//! 写入超过 `max_bytes` 时只保留头部、省略说明和尾部，最终大小不超过上限。启动流程和
+//! `sessions purge` 通过 [`cleanup_old_output_files`] 按保留期清理，清理时跳过仍持有锁的
+//! 文件（正在被另一个 Kiana 使用）。
 //!
 //! ## 约束与失败模式
 //!
 //! - 文件名随机部分来自 `getrandom`，调用方不能假设可复现；`create_new` 一旦发现同名文件
 //!   就返回错误，本模块不重试、不覆盖（16 位 hex 碰撞概率极低，但确实是失败路径）。
-//! - 只创建文件，不创建目录：临时目录不存在或不可写时错误原样返回。
+//! - [`write_output_file`] / [`create_output_file_stream`] 只创建文件，不创建目录：临时目录
+//!   不存在或不可写时错误原样返回。[`create_bounded_output_file`] 会创建 `<agentDir>/outputs`，
+//!   但 `prefix` 里的子目录（例如 `missing/prefix`）不会自动创建，仍按原样失败。
 //! - 返回的 `io::Error` 不携带尝试过的路径；需要 Node `error.message` 形状的调用方要自行
 //!   补路径（见 `kiana-extensions/src/builtins/mcp/tools.rs` 的 `save_to_temp_file`）。
-//! - 本模块不清理文件：临时文件的生命周期由调用方或会话负责。
+//! - 系统临时目录里的文件（[`write_output_file`] / [`create_output_file_stream`]）不由本模块
+//!   清理；完整命令输出文件由 [`cleanup_old_output_files`] 清理。
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+
+mod bounded;
+pub use bounded::{
+    BoundedOutputFile, DEFAULT_FULL_OUTPUT_MAX_BYTES, DEFAULT_OUTPUT_RETENTION_DAYS,
+    OutputCleanupSummary, cleanup_old_output_files, cleanup_old_output_files_at,
+    create_bounded_output_file, create_bounded_output_file_in, output_files_dir,
+};
 
 /// TS: `OUTPUT_FILE_MODE = 0o600` —— 输出可能含私有数据，只允许本人读。
 #[cfg(unix)]

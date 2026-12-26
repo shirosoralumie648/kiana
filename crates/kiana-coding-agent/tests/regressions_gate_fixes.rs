@@ -746,3 +746,80 @@ fn zero_byte_trust_store_aborts_and_recovers_after_delete() {
     );
     assert!(!trust_path.exists(), "stderr was: {stderr}");
 }
+
+/// `models.json` 损坏时先报文件和行列，再说明没有模型；不能把用户引到登录。
+#[test]
+fn broken_models_json_reports_file_and_line_without_login_guidance() {
+    let root = create_workspace();
+    let models_path = root.join("agent/models.json");
+    let parse_error = run_cli_with_broken_models(
+        &root,
+        &models_path,
+        "{\n  \"providers\": {\n",
+        "broken-parse",
+    );
+    assert_eq!(parse_error.code, 1, "stderr: {}", parse_error.stderr_text());
+    let stderr = parse_error.stderr_text();
+    assert!(stderr.contains("Failed to parse models.json:"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("File: {}", models_path.display())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("(line 3 column "), "{stderr}");
+    assert!(
+        stderr.contains("No models available. Fix models.json and retry."),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("Sign in with kiana auth login"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("No API key found"), "{stderr}");
+
+    let schema_error = run_cli_with_broken_models(
+        &root,
+        &models_path,
+        "{\n  \"providers\": {\n    \"demo\": {\"models\": \"nope\"}\n  }\n}\n",
+        "broken-schema",
+    );
+    assert_eq!(
+        schema_error.code,
+        1,
+        "stderr: {}",
+        schema_error.stderr_text()
+    );
+    let stderr = schema_error.stderr_text();
+    assert!(stderr.contains("Invalid models.json schema:"), "{stderr}");
+    assert!(
+        stderr.contains("providers.demo.models: must be object (line 3 column "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("No models available. Fix models.json and retry."),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("Sign in with kiana auth login"),
+        "{stderr}"
+    );
+
+    let empty_error = run_cli_with_broken_models(&root, &models_path, "", "broken-empty");
+    assert_eq!(empty_error.code, 1, "stderr: {}", empty_error.stderr_text());
+    let stderr = empty_error.stderr_text();
+    assert!(stderr.contains("Failed to parse models.json:"), "{stderr}");
+    assert!(stderr.contains("(line 1 column "), "{stderr}");
+    assert!(
+        !stderr.contains("Sign in with kiana auth login"),
+        "{stderr}"
+    );
+}
+
+fn run_cli_with_broken_models(
+    root: &Path,
+    models_path: &Path,
+    content: &str,
+    name: &str,
+) -> ChildResult {
+    fs::write(models_path, content).expect("write models.json");
+    run_cli(&["-p", "hello"], root, None, name)
+}
