@@ -487,8 +487,8 @@ async fn grace_one_minute_is_checked_again_before_each_claim() {
     let mut slow = job("b-slow", ScheduleSpec::duration("1h"), base);
     slow.grace_minutes = 1;
     store.save_job(&slow).expect("save slow");
-    let scheduler = scheduler(store, dispatcher.clone(), clock);
-    let report = scheduler.tick(base).await.expect("tick");
+    let first = scheduler(store, dispatcher.clone(), clock);
+    let report = first.tick(base).await.expect("tick");
     assert!(report.missed.is_empty());
     assert_eq!(dispatcher.seen(), vec!["a-target", "b-slow"]);
 
@@ -565,9 +565,9 @@ async fn started_job_finishes_past_grace_and_missed_slot_is_not_replayed_after_r
     queued.grace_minutes = 0;
     store.save_job(&runner).expect("save runner");
     store.save_job(&queued).expect("save queued");
-    let scheduler = scheduler(store.clone(), dispatcher.clone(), clock.clone());
+    let initial = scheduler(store.clone(), dispatcher.clone(), clock.clone());
 
-    let report = scheduler.tick(base).await.expect("tick");
+    let report = initial.tick(base).await.expect("tick");
     assert_eq!(report.dispatched, vec!["a-runner"]);
     assert_eq!(report.missed, vec!["b-queued"]);
     let executions = store.list_executions().expect("executions");
