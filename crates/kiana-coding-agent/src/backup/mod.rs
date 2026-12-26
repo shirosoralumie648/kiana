@@ -27,6 +27,7 @@ type Result<T> = std::result::Result<T, String>;
 const USAGE: &str = "kiana backup status [--json] [--offline]
 kiana backup now [--json]
 kiana backup restore [会话 ID、项目别名或备份 ID] [--copy|--skip-existing] [--json]
+kiana backup restore --dry-run [会话 ID、项目别名或备份 ID] [--json]
 kiana backup key export <新文件>
 kiana backup key import <私密文件>
 kiana backup key rotate <旧密钥归档文件> --confirm-empty-cloud
@@ -34,9 +35,142 @@ kiana backup key rotate <旧密钥归档文件> --confirm-empty-cloud
 默认关闭。使用 kiana config set backup.enabled true 后会自动备份对话文本。
 backup.content 可选 text 或 full，full 另存工具记录与压缩摘要。
 backup.includeThinking 单独控制思考正文，默认关闭。
+试还原会在隔离临时目录中真实读取、解密并解析备份，逐项报告可恢复、冲突、缺失、
+版本不兼容和无法打开，并列出未包含内容；不改动现有会话、工作目录和恢复目录，
+不执行历史命令、不启动定时任务、不重发外部请求。正式恢复仍需另行运行 kiana backup restore。
 恢复到另一台设备前，先安全转移密钥文件。云端不能替你找回密钥。";
 const NEED_SESSION: &str = "请先执行 kiana login --device-code 登录。";
 const BUSY: &str = "本机已有备份或恢复任务。";
+const NOTES: &[&str] = &[
+    "试还原只在隔离临时目录中读取、解密和解析，没有修改现有会话、工作目录或正式恢复目录。",
+    "不会执行历史命令、不会启动定时任务、不会重发外部请求。",
+    "文件能打开不代表外部动作曾经成功，也不代表任务可以直接续跑；正式恢复后仍需自行核对并重新选择。",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Status {
+    Restorable,
+    Conflict,
+    Missing,
+    Incompatible,
+    Failed,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Restorable => "restorable",
+            Self::Conflict => "conflict",
+            Self::Missing => "missing",
+            Self::Incompatible => "incompatible",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Restorable => "可恢复",
+            Self::Conflict => "冲突",
+            Self::Missing => "缺失",
+            Self::Incompatible => "版本不兼容",
+            Self::Failed => "无法打开",
+        }
+    }
+}
+
+pub(super) struct Check {
+    pub(super) stream: String,
+    pub(super) label: Option<String>,
+    pub(super) kind: Option<&'static str>,
+    pub(super) project: Option<String>,
+    pub(super) status: Status,
+    pub(super) detail: String,
+    pub(super) hint: String,
+}
+
+pub(super) struct Report {
+    pub(super) items: Vec<Check>,
+    pub(super) not_included: Vec<String>,
+    pub(super) hints: Vec<String>,
+    pub(super) temp_cleaned: bool,
+    pub(super) notes: Vec<String>,
+}
+
+impl Report {
+    pub(super) fn json(&self) -> String {
+        let items = self
+            .items
+            .iter()
+            .map(|check| {
+                json!({
+                    "stream": &check.stream,
+                    "label": &check.label,
+                    "kind": check.kind,
+                    "project": &check.project,
+                    "status": check.status.as_str(),
+                    "statusLabel": check.status.label(),
+                    "detail": &check.detail,
+                    "hint": &check.hint,
+                })
+            })
+            .collect::<Vec<_>>();
+        stringify(&json!({
+            "items": items,
+            "notIncluded": &self.not_included,
+            "hints": &self.hints,
+            "tempCleaned": self.temp_cleaned,
+            "notes": &self.notes,
+        }))
+    }
+
+    pub(super) fn text(&self) -> String {
+        let mut lines = vec![format!(
+            "试还原结果：共 {} 项（未写入现有会话、工作目录或恢复目录）。",
+            self.items.len()
+        )];
+        for check in &self.items {
+            let kind = match check.kind {
+                Some("session") => "会话",
+                Some("artifact") => "交付文件",
+                _ => "备份",
+            };
+            let label = check.label.as_deref().unwrap_or("无法识别");
+            let project = check.project.as_deref().unwrap_or("未知");
+            lines.push(format!(
+                "- [{}] {} {} · 备份 {} · 项目 {}",
+                check.status.label(),
+                kind,
+                label,
+                check.stream,
+                project
+            ));
+            if !check.detail.is_empty() {
+                lines.push(format!("  说明：{}", check.detail));
+            }
+            if !check.hint.is_empty() {
+                lines.push(format!("  下一步：{}", check.hint));
+            }
+        }
+        if !self.not_included.is_empty() {
+            lines.push(format!("未包含：{}", self.not_included.join("、")));
+        }
+        for hint in &self.hints {
+            lines.push(format!("提示：{hint}"));
+        }
+        lines.push(format!(
+            "临时文件：{}",
+            if self.temp_cleaned {
+                "已清理"
+            } else {
+                "未能确认清理，请手动检查临时目录"
+            }
+        ));
+        for note in &self.notes {
+            lines.push(format!("注意：{note}"));
+        }
+        lines.join("\n")
+    }
+}
 
 fn lock(dir: &Path) -> Result<FileLock> {
     FileLock::try_acquire_exclusive(dir.join(".backup.lock"))
@@ -200,6 +334,15 @@ async fn command(words: &[&str], offline: bool, as_json: bool, output: &Output) 
             }
             keys::rotate(&dir, &keys::account(&server.session), Path::new(archive))?;
             Ok("已创建新备份密钥。请导出新的恢复密钥，并执行 kiana backup now。".into())
+        }
+        ["restore", args @ ..] if args.contains(&"--dry-run") => {
+            let server = Remote::connect(device()?).await?;
+            let keys = restore::load_keys(&dir, &server)?;
+            let report = restore::trial(&dir, &server, &keys, args).await?;
+            if as_json {
+                return Ok(report.json());
+            }
+            Ok(report.text())
         }
         ["restore", args @ ..] => {
             let _guard = lock(&dir)?;

@@ -263,3 +263,73 @@ pub(super) fn restore_session(id: &str, created: &str, cwd: &Path, data: &[u8]) 
     }
     Ok(out)
 }
+
+/// 试还原用：只读判断对象里是否有当前版本不认识的字段。
+pub(super) fn extra(map: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    map.keys().any(|key| !allowed.contains(&key.as_str()))
+}
+
+/// 试还原用：条目头带未知字段或未知类型时，通常说明备份来自更新版本。
+/// 缺少必要字段或不是合法 JSON 时不算“更新版本”，由调用方按无法打开处理。
+pub(super) fn newer_item(bytes: &[u8]) -> bool {
+    let Some(split) = bytes.iter().take(4096).position(|&c| c == b'\n') else {
+        return false;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_slice(&bytes[..split]) else {
+        return false;
+    };
+    if extra(&map, &["kind", "project", "id", "created", "name"]) {
+        return true;
+    }
+    match map.get("kind") {
+        Some(Value::String(kind)) => !matches!(kind.as_str(), "session" | "artifact"),
+        _ => false,
+    }
+}
+
+/// 试还原用：会话正文里的记录或历史扩展带未知字段/未知类型。
+pub(super) fn newer_body(payload: &[u8]) -> bool {
+    payload
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .any(|line| {
+            let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(line) else {
+                return false;
+            };
+            if extra(&map, &["id", "parent", "time", "user", "text", "history"]) {
+                return true;
+            }
+            let Some(Value::Object(history)) = map.get("history") else {
+                return false;
+            };
+            let kind = history.get("kind").and_then(Value::as_str);
+            let allowed = match kind {
+                Some("assistant") => &["kind", "calls", "thinking"][..],
+                Some("tool") => &["kind", "id", "name", "failed"][..],
+                Some("compaction") => &["kind", "first", "tokens"][..],
+                Some("branch") => &["kind", "from"][..],
+                Some(_) => return true,
+                None => return false,
+            };
+            if extra(history, allowed) {
+                return true;
+            }
+            if kind == Some("assistant")
+                && let Some(Value::Array(calls)) = history.get("calls")
+            {
+                return calls.iter().any(|call| {
+                    call.as_object()
+                        .is_some_and(|call| extra(call, &["id", "name", "arguments"]))
+                });
+            }
+            false
+        })
+}
+
+/// 试还原用：正文里是否有可解析的扩展历史（工具记录、压缩摘要等）。
+pub(super) fn has_history(payload: &[u8]) -> bool {
+    payload
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .any(|line| serde_json::from_slice::<Turn>(line).is_ok_and(|turn| turn.history.is_some()))
+}
