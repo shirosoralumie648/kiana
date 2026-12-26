@@ -36,7 +36,7 @@
 ## 收工
 
 1. 从用户入口走到看得见的结果，确认真的能用。同一个提交里把 Wiki 改成实际行为，去掉“在做”标记，说明里写 `Closes #编号`。
-2. `python3 scripts/precheck.py`，按改动挑检查，红了就修。
+2. 跑 `python3 scripts/precheck.py --fast`，编译交给 PR CI（直推 `dev` 仍跑全量）。
 3. 一个提交只做一件事。提交说明写三行，跑完的才算跑过：
 
    ```text

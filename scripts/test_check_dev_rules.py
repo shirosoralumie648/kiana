@@ -78,7 +78,7 @@ class DevRules(unittest.TestCase):
 
     def test_rules_must_point_at_checks_that_exist_and_run(self):
         self.assertIn("不存在", self.errors(devloop.RULES, "scripts/check_i18n_catalog.py", "scripts/check_gone.py"))
-        self.assertIn("写着在 CI 跑", self.errors(devloop.RULES, "`scripts/precheck.py` | 推送前 |", "`scripts/precheck.py` | 推送前、CI |"))
+        self.assertIn("写着在 CI 跑", self.errors(devloop.RULES, "`scripts/commit_record.py` | 推送前 |", "`scripts/commit_record.py` | 推送前、CI |"))
         # CI names script tests by pattern. A test elsewhere does not run just because its name fits.
         self.assertIn("写着在 CI 跑", self.errors(devloop.RULES, "`scripts/test_release.py` `scripts/test_release_auto.py`",
                                                "`evals/suites/engineering/heldout/ablation/test_execute.py`"))
@@ -107,6 +107,39 @@ class Brief(unittest.TestCase):
         everything = rules_for.brief(check_dev_rules.files_in(ROOT))
         self.assertLessEqual(len(everything.encode("utf-8")), rules_for.LIMIT)
         self.assertIn("条范围更宽的没列", everything)
+
+    def test_rust_style_rules_survive_and_stay_in_rust_scope(self):
+        rust_files = [
+            "crates/kiana-tools/src/lib.rs",
+            "crates/kiana-session/src/agent_session/mod.rs",
+            "crates/kiana-config/src/settings/env_registry.rs",
+            "crates/kiana-policy/src/lib.rs",
+            "crates/kiana-policy/src/hooks/runner/execute.rs",
+            "crates/kiana-sandbox/src/lib.rs",
+            "crates/kiana-coding-agent/src/agent_tui/mod.rs",
+            "crates/kiana-memory/src/store/manifest.rs",
+            "crates/kiana-extensions/src/builtins/mcp/contract.rs",
+            "crates/kiana-ai/src/lib.rs",
+            "crates/kiana-protocol/src/lib.rs",
+            "crates/kiana-server/src/lib.rs",
+            "crates/kiana-core/src/lib.rs",
+            "crates/kiana-env/src/lib.rs",
+            "crates/kiana-session/tests/subagent_work_durable.rs",
+        ]
+        general_ids = [f"R{n}" for n in range(20, 27)]
+        for path in rust_files:
+            self.assertTrue((ROOT / path).is_file(), path)
+            brief = rules_for.brief([path])
+            self.assertLessEqual(len(brief.encode("utf-8")), rules_for.LIMIT, path)
+            for rule_id in general_ids:
+                self.assertIn(f"- {rule_id} ", brief, f"{path} 缺 {rule_id}")
+            tui = "agent_tui" in path
+            self.assertEqual("- R27 " in brief, tui, path)
+        for non_rust in (["cloud/web/app.js"], ["crates/kiana-config/Cargo.toml"]):
+            brief = rules_for.brief(non_rust)
+            self.assertLessEqual(len(brief.encode("utf-8")), rules_for.LIMIT)
+            self.assertNotIn("- R27 ", brief)
+            self.assertFalse(any(f"- {rule_id} " in brief for rule_id in general_ids), non_rust)
 
     def test_globs(self):
         self.assertTrue(devloop.matches("a/b/c.rs", ["a/**/*.rs"]))

@@ -3,7 +3,7 @@
 
 用法：
   python3 scripts/precheck.py                 快档和编译档，推送前跑这条
-  python3 scripts/precheck.py --fast          只跑不用编译的，一分钟内
+  python3 scripts/precheck.py --fast          只跑不用编译的，一分钟内（任务分支推送前跑这档）
   python3 scripts/precheck.py --plan          只列出会跑什么
   python3 scripts/precheck.py --install-hooks 装好推送和提交钩子，每个克隆装一次
 
@@ -245,9 +245,12 @@ def hook(remote, root, lines):
             problems += [f"{commit[:8]} {text}" for text in wrong]
         names = sorted({name for commit in commits for name in devloop.git(
             "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit, root=root).splitlines()})
-        todo, compile_todo, receipts = [], [], list(load_receipts(root))
+        shared = branch in devloop.SHARED_BRANCHES or branch.startswith("release/")
+        todo, compile_todo, deferred, receipts = [], [], [], list(load_receipts(root))
         for item, files in needed(names, root):
-            if not already_done(item, commit_blobs(files, tip, root), receipts):
+            if not shared and item["tier"] == COMPILE:
+                deferred.append(item)
+            elif not already_done(item, commit_blobs(files, tip, root), receipts):
                 (todo if item["tier"] == FAST else compile_todo).append((item, files))
         if todo:
             print(f"推送前自查：{len(todo)} 项还没跑过，现在跑。")
@@ -259,6 +262,8 @@ def hook(remote, root, lines):
         if compile_todo:
             problems.append("有要编译的检查，还没自查：" + "、".join(i["name"] for i, _ in compile_todo)
                             + "。先跑 python3 scripts/precheck.py，通过后再推送。")
+        if deferred:
+            print("任务分支推送：编译档交给 PR 的 CI（" + "、".join(i["name"] for i in deferred) + "）。合进 dev 前 CI 必须全绿。")
     if problems:
         print("\n没有推送：\n" + "\n".join(f"- {text}" for text in problems), file=sys.stderr)
     return bool(problems)
