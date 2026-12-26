@@ -126,6 +126,8 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 `/memory withhold` 暂停选定条目进入后续召回，原正文和来源仍可查看。修改来源正文时，写入批次沿 `derived_from` 标记直接和间接的派生条目待复核，并让旧摘要失效。此时普通召回可显示复核提示，无可用的派生正文可附加。记忆预览会排除待复核条目。核对当前内容和出处后，使用 `/memory revalidate` 恢复对应条目的有效性。预览和召回会重查文件状态及来源，已发送内容和历史记录按各自保留规则处理。
 
+整理重复条目时，只有类型和正文相同、且 `preference_scope` 与 `derived_from` 也一致的条目才会合并。受众范围不同（包括无范围与限定受众）的偏好、来自不同合同或不同来源组合的结论各自保留，不会被归档成另一条。
+
 相关实现见 [`memory_wiring/preview.rs`](../../crates/kiana-session/src/memory_wiring/preview.rs)、[`recall.rs`](../../crates/kiana-memory/src/recall.rs)、[`invalidation.rs`](../../crates/kiana-memory/src/store/write_batch/invalidation.rs)。
 
 ## 迁移和恢复清单
