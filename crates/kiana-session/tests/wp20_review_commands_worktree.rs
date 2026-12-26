@@ -162,7 +162,9 @@ impl ReviewSubagentRunner for Reviewer {
                 .iter()
                 .copied()
                 .collect::<std::collections::BTreeSet<_>>(),
-            ["read", "ls", "grep", "find"].into_iter().collect()
+            ["read", "ls", "grep", "find", "git_status", "git_diff"]
+                .into_iter()
+                .collect()
         );
         self.prompts.lock().unwrap().push(request.prompt.to_owned());
         Ok(self.reply.to_owned())

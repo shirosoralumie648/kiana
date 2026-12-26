@@ -45,6 +45,9 @@ pub async fn collect_git_status_snapshot(
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=normal",
+                // 只报告当前目录下的改动，避免从仓库子目录读取工作区外的路径。
+                "--",
+                ".",
             ],
             GIT_OUTPUT_LIMIT_BYTES,
             cancel,

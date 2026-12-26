@@ -26,7 +26,7 @@ IDE 集成用于编辑器上下文、差异确认和诊断。Git 集成提供本
 /security-review [--scope uncommitted|base:<ref>|commit:<sha>|path:<spec>] [--effort low|medium|high] [--fix] [--gate]
 ```
 
-两条命令都在本地会话启动只读的内置 `reviewer` 子代理，把有上限的 Git 状态和补丁放进提示。子代理使用 `read`、`ls`、`grep`、`find`。`--effort` 控制检查深度，省略时使用 `review.defaultEffort`。参数无效、Git 查询失败或子代理结果无法解析时返回错误。审查期间取消会报告 `review cancelled`，并跳过记录写入。
+两条命令都在本地会话启动只读的内置 `reviewer` 子代理，把有上限的 Git 状态和补丁放进提示。子代理使用 `read`、`ls`、`grep`、`find`，并在会话提供时加上只读 `git_status` 和 `git_diff`。`--effort` 控制检查深度，省略时使用 `review.defaultEffort`。参数无效、Git 查询失败或子代理结果无法解析时返回错误。审查期间取消会报告 `review cancelled`，并跳过记录写入。
 
 | 范围 | 审查内容 |
 | --- | --- |
@@ -101,10 +101,10 @@ ownership 记录保存在主仓库的 `.kiana/worktrees/ownership/<name>.json`�
 | 工具 | 参数和结果 |
 | --- | --- |
 | `ide_diagnostics` | 可选 `uri`，省略时查询 IDE 的全部诊断。文本摘要最多 20 个文件、4000 字符，结构化列表在 `details.files`。 |
-| `git_status` | 读取分支、默认分支、Git 用户、工作树状态和近期提交。干净时状态为 `(clean)`。状态列表按文件数和字符数截断。 |
-| `git_diff` | `scope` 支持 `working`（工作区对暂存区）、`staged`（暂存区对 HEAD）和 `all`（工作区已跟踪文件对 HEAD），可用 `path` 限定路径。输出统一 diff，无匹配时返回空文本，超过默认 100 KiB 时在字符边界截断并标记 `details.truncated`。 |
+| `git_status` | 读取分支、默认分支、Git 用户、工作树状态和近期提交。干净时状态为 `(clean)`。状态列表只包含当前工作目录（会话 cwd）下的改动，按文件数和字符数截断。 |
+| `git_diff` | `scope` 支持 `working`（工作区对暂存区）、`staged`（暂存区对 HEAD）和 `all`（工作区已跟踪文件对 HEAD），可用 `path` 限定路径。只输出当前工作目录（会话 cwd）内的改动，路径相对该目录显示；`path` 必须是该目录内的字面相对路径，不接受通配符、`..` 或绝对路径。输出统一 diff，无匹配时返回空文本，超过默认 100 KiB 时在字符边界截断并标记 `details.truncated`。 |
 
-`git.statusContext.enabled` 启用时，Git 仓库会话应在系统提示的 `<cwd>` 段之后加入 `<git_status>`。该段取会话启动时的快照，会话期间固定。需要当前状态时调用 `git_status`。非 Git 目录省略快照。
+`git.statusContext.enabled` 启用时，Git 仓库会话应在系统提示的 `<cwd>` 段之后加入 `<git_status>`。该段取会话启动时的快照，会话期间固定。需要当前状态时调用 `git_status`。非 Git 目录省略快照；会话 cwd 是仓库子目录时，状态列表只包含该子目录下的改动。
 
 ## 设置参考
 

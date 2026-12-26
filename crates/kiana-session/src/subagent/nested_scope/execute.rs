@@ -25,7 +25,8 @@ impl NestedToolScope {
                 "not present in the subagent tool pool",
             ));
         };
-        let builtin = !self.custom_tool_names.contains(tool_name);
+        let builtin = !self.custom_tool_names.contains(tool_name)
+            || (tool_name == "internal_docs" && self.bundled_extension_tools.contains(tool_name));
         let permission_args = crate::agent_session::Core::tool_permission_args(
             tool_name,
             builtin,

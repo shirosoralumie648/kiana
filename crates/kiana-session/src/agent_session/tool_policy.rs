@@ -419,12 +419,20 @@ impl Core {
 
     /// 工具是否可按“内建”分类。宿主通过 `base_tools_override` 接管的工具名不算内建：
     /// 授权决策不能只看名字，未经信任的覆盖实现不得继承内建工具特权。
+    /// `internal_docs` 是扩展工厂注册的，只有确认来自内置扩展的注册才算内建；
+    /// SDK/扩展注册的同名工具按普通自定义工具处理。
     fn tool_is_builtin(&self, tool_name: &str) -> bool {
+        if self
+            .base_tools_override
+            .as_ref()
+            .is_some_and(|overrides| overrides.contains_key(tool_name))
+        {
+            return false;
+        }
+        if tool_name == "internal_docs" {
+            return lock(&self.bundled_extension_tools).contains(tool_name);
+        }
         !lock(&self.custom_tool_names).contains(tool_name)
-            && !self
-                .base_tools_override
-                .as_ref()
-                .is_some_and(|overrides| overrides.contains_key(tool_name))
     }
 
     /// 按实际工具启动目录解析权限请求中的相对路径。

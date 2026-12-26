@@ -105,6 +105,15 @@ let outcome = session
 
 `spawn_named_subagent` 从默认目录（用户、项目、策略，加上内置定义）按名字查找。项目目录仅在项目受信任时参与查找。名字不存在时错误信息会列出可用名字。内置定义始终包含 `general-purpose`、`explore`、`plan`、`reviewer`。
 
+内置助手各有固定职责和交结果格式（先结论，再列 `文件:行号` 依据，最后列没查到/不确定的内容，不贴大段文件内容）：
+
+| 内置助手 | 默认工具与权限 | 默认项目指令 | 说明 |
+| --- | --- | --- | --- |
+| `general-purpose` | 继承父工具表；继承父权限模式 | 继承 | 完成完整委派任务（调研或实现），按验收标准自检后交结果 |
+| `explore` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读查代码。委派时用 `task` 的可选参数 `thoroughness`（`quick`/`medium`/`thorough`，默认 `medium`）指定快速、中等或彻底三档细致程度；只在 `subagent_type` 为 `explore`（或省略）时可传，传给其他类型会报错 |
+| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划，计划要求与主会话 plan mode 一致，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
+| `reviewer` | `read`、`ls`、`grep`、`find`、`git_status`、`git_diff`；只读 | 继承 | 用 `git_status`/`git_diff` 和只读工具审查改动，审查重点与严重程度与 `/review` 一致；默认按结论 + 带严重程度的依据汇报，任务要求 JSON 时返回 `/review` 可解析的 findings JSON。仍在允许列表内且确认来自内置 `git-tools` 扩展的只读 git 工具按子代理当前工作目录受限放行（见“权限继承与收窄”），写文件和执行 shell 仍被拒绝。若父会话未激活 `git_status`/`git_diff`（如 `--tools` 限制、非 Git 目录无 `git_status` 或远端会话），则退回只用文件只读工具审查 |
+
 ## 定义子代理
 
 ### 文件位置与覆盖顺序
@@ -176,7 +185,7 @@ You are a read-only code review subagent. Report concrete problems with file pat
 | `background` | bool | `false` | 已解析，但不会自动转成后台任务（见“后台任务与通知”） |
 | `isolation` | `shared`/`worktree`/`cow-clone` | `shared` | 工作区隔离模式 |
 | `initialPrompt` | string | 无 | 子会话 transcript 为空时先写入的文本 |
-| `omitClaudeMd` | bool | `false` | 设为 `true` 时省略从父会话继承的项目指令。内置 `explore`、`plan`、`reviewer` 默认开启此标志 |
+| `omitClaudeMd` | bool | `false` | 设为 `true` 时省略从父会话继承的项目指令。内置 `explore`、`plan` 默认开启此标志，`reviewer` 默认继承项目指令 |
 
 接受的值和别名：
 
@@ -231,7 +240,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - `allowed_tools`：`ToolPermissionSet::all()`；真正的收窄发生在与子代理定义求交时。
 - `permission_policy` / `permission_mode`：取当前权限引擎的策略与模式；父会话的“总是允许”记录**不**复制。
 - `model`：父会话当前模型；`model: inherit` 使用它。
-- `project_context` 是父会话系统提示指令的快照。子代理默认将其追加到自己的系统提示，`omitClaudeMd: true` 时跳过整段。按需子目录指令保留在父会话的请求 overlay 中。[项目指令](project-instructions.md#子目录与子代理)
+- `project_context` 是父会话系统提示指令的快照。所有子代理（包括自定义助手）的 system prompt 开头都会先注入 `<environment>` 段（当前工作目录、日期 `YYYY-MM-DD`、操作系统与架构），再接原助手提示词，原内容不改动。子代理默认将 `project_context` 追加到自己的系统提示，`omitClaudeMd: true` 时跳过整段。按需子目录指令保留在父会话的请求 overlay 中。[项目指令](project-instructions.md#子目录与子代理)
 - `provider_capabilities`：默认全 false；`AgentSession` 当前没有声明 prompt cache 能力。
 
 ### 入口方法
@@ -311,6 +320,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - 交互模式（`SubagentApprovalMode::Interactive`）遇到 `Ask` 时，[运行时](../../../crates/kiana-session/src/subagent/runtime.rs)通过审批代理等待决定。批准只对发起请求的那次工具调用有效。执行前会再次核对参数摘要、授权范围和策略。缺少审批代理或有效绑定时不会执行。
 - 隔离模式下，权限策略的 `workspace_roots` 会被替换为子代理工作区；相对路径规则按子代理 cwd 重新解析，依赖绝对路径的规则不受影响。
 - 父会话工具注册表里的 MCP annotations 会随父上下文快照传给子代理：`destructiveHint`/`openWorldHint` 仍强制 `Ask`（headless 下转 `Deny`），`readOnlyHint` 只收紧、不放行；显式 deny 规则优先于任何 hint。
+- 子代理调用 `git_status`/`git_diff` 时，只有确认来自内置 `git-tools` 扩展的工具才获得临时 `Allow`。结果范围限定在子代理当前工作目录内（Git 只输出该目录的改动），并检查覆盖该范围的路径 Deny/Ask 规则；`git_diff` 的 `path` 必须是工作目录内的字面相对路径，不接受通配符、`..` 或绝对路径。SDK 或其它扩展注册的同名工具按普通 `Other` 工具处理；父策略显式 Deny/Ask 规则仍优先，headless 下 `Ask` 仍转 `Deny`。
 - 扩展在子代理中通过 `ctx.executeTool` 或 `ctx.tools[i].execute` 发起嵌套调用时，[嵌套调用检查](../../../crates/kiana-session/src/subagent/nested_scope/execute.rs)仍使用该子代理的工具范围和权限。即使父会话能执行某个工具，子代理也可能被拒绝。
 
 ## 并发、取消与队列

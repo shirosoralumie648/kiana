@@ -2,6 +2,8 @@ use crate::command;
 use crate::mode::PermissionMode;
 use crate::request::{ActionKind, PermissionRequest};
 
+mod path_scope;
+
 use super::mode_decision::{
     base_decision, is_protected_subpath, paths_strictly_within_workspace, paths_within_workspace,
     read_only_decision,
@@ -50,7 +52,22 @@ impl PermissionEngine {
         request: &PermissionRequest,
         extra: &[(&str, &[PermissionRule])],
     ) -> PermissionDecision {
-        self.enforce_prompt_policy(self.evaluate_with_boundaries(request, extra))
+        self.enforce_prompt_policy(self.evaluate_with_boundaries(request, extra, None))
+    }
+
+    /// Evaluates a request with a temporary allow rule for a verified bundled read-only
+    /// inspection tool. Configured Deny/Ask rules still win over the temporary allow.
+    pub fn evaluate_with_temporary_allow_rules(
+        &self,
+        request: &PermissionRequest,
+        temporary_allow: &[PermissionRule],
+        reason: &str,
+    ) -> PermissionDecision {
+        self.enforce_prompt_policy(self.evaluate_with_boundaries(
+            request,
+            &[],
+            Some((temporary_allow, reason)),
+        ))
     }
 
     /// Returns a veto from the host-configured OAP and Cedar gates.
@@ -85,6 +102,7 @@ impl PermissionEngine {
         &self,
         request: &PermissionRequest,
         extra: &[(&str, &[PermissionRule])],
+        temporary_allow: Option<(&[PermissionRule], &str)>,
     ) -> PermissionDecision {
         let policy = self
             .policy
@@ -142,7 +160,9 @@ impl PermissionEngine {
             };
         }
 
-        if let Some(decision) = self.rules_and_approval_decision(&policy, mode, request, extra) {
+        if let Some(decision) =
+            self.rules_and_approval_decision(&policy, mode, request, extra, temporary_allow)
+        {
             return decision;
         }
 
@@ -237,6 +257,7 @@ impl PermissionEngine {
         mode: PermissionMode,
         request: &PermissionRequest,
         extra: &[(&str, &[PermissionRule])],
+        temporary_allow: Option<(&[PermissionRule], &str)>,
     ) -> Option<PermissionDecision> {
         // 用户显式「总是允许」生成的规则先于 Ask 规则与 shell 分析检查，但**晚于**
         // Deny/灾难性命令与 .git/.kiana 安全检查：后者每次都必须重新确认。没有这一步，
@@ -320,32 +341,7 @@ impl PermissionEngine {
             });
         }
 
-        let matches_allow = |rule: &PermissionRule| {
-            rule.decision() == RuleDecision::Allow
-                // 完整复合命令可通过上面的显式审批放行。普通精确 Allow 只适用简单命令。
-                && (request.simple_command || !matches!(rule, PermissionRule::ExactCommand { .. }))
-                && rule.matches(request)
-        };
-        if let Some(rule) = policy.rules.iter().find(|rule| matches_allow(rule)) {
-            return Some(PermissionDecision::Allow {
-                reason: rule.reason().map_or_else(
-                    || {
-                        format!(
-                            "Allowed by rule for tool '{}' ({}).",
-                            request.tool_name,
-                            request.action.as_str()
-                        )
-                    },
-                    str::to_string,
-                ),
-            });
-        }
-        extra
-            .iter()
-            .find(|(_, rules)| rules.iter().any(matches_allow))
-            .map(|(label, _)| PermissionDecision::Allow {
-                reason: format!("Allowed by active skill \"{label}\"."),
-            })
+        allow_rules_decision(policy, request, temporary_allow, extra)
     }
 
     fn boundary_denial(
@@ -427,4 +423,45 @@ impl PermissionEngine {
                 .iter()
                 .any(|path| is_protected_subpath(path, &policy.workspace_roots)))
     }
+}
+
+fn allow_rules_decision(
+    policy: &PermissionPolicy,
+    request: &PermissionRequest,
+    temporary_allow: Option<(&[PermissionRule], &str)>,
+    extra: &[(&str, &[PermissionRule])],
+) -> Option<PermissionDecision> {
+    let matches_allow = |rule: &PermissionRule| {
+        rule.decision() == RuleDecision::Allow
+            // 完整复合命令可通过显式审批放行。普通精确 Allow 只适用简单命令。
+            && (request.simple_command || !matches!(rule, PermissionRule::ExactCommand { .. }))
+                && rule.matches(request)
+    };
+    if let Some(rule) = policy.rules.iter().find(|rule| matches_allow(rule)) {
+        return Some(PermissionDecision::Allow {
+            reason: rule.reason().map_or_else(
+                || {
+                    format!(
+                        "Allowed by rule for tool '{}' ({}).",
+                        request.tool_name,
+                        request.action.as_str()
+                    )
+                },
+                str::to_string,
+            ),
+        });
+    }
+    if let Some((temporary_allow, reason)) = temporary_allow
+        && temporary_allow.iter().any(matches_allow)
+    {
+        return Some(PermissionDecision::Allow {
+            reason: reason.to_owned(),
+        });
+    }
+    extra
+        .iter()
+        .find(|(_, rules)| rules.iter().any(matches_allow))
+        .map(|(label, _)| PermissionDecision::Allow {
+            reason: format!("Allowed by active skill \"{label}\"."),
+        })
 }

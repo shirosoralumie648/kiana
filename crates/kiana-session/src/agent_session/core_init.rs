@@ -324,7 +324,6 @@ impl Core {
                 memory,
             )));
         }
-
         let sandbox_override = SandboxSessionOverride::default();
         let resolve_sandbox = sandbox_config::deferred_host_resolver(
             config_layers.clone(),
@@ -531,6 +530,7 @@ impl Core {
             edit_tool_name: Mutex::new("edit".to_string()),
             tool_registry: Mutex::new(IndexMap::new()),
             custom_tool_names: Mutex::new(HashSet::new()),
+            bundled_extension_tools: Mutex::new(HashSet::new()),
             pending_tool_refresh: AtomicBool::new(false),
             pending_tool_names: Mutex::new(IndexSet::new()),
             hidden_declarations: Mutex::new(HashSet::new()),
