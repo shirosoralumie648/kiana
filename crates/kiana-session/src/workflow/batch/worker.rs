@@ -48,6 +48,7 @@ impl BatchWorkerError {
 }
 
 /// Runs one read-only batch item. Implementations must not write files.
+#[allow(clippy::double_must_use)] // async_trait adds must_use to the boxed future.
 #[async_trait::async_trait(?Send)]
 pub trait BatchWorker {
     async fn run(
