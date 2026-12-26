@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, override
 
@@ -75,10 +76,38 @@ def _git_head() -> str | None:
         return None
 
 
+def _session_identity(jsonl_path: Path) -> tuple[str | None, str | None]:
+    """读取 Kiana JSONL 里的 session header 编号和 result 事件返回的编号。"""
+    header_id: str | None = None
+    result_id: str | None = None
+    if not jsonl_path.is_file():
+        return header_id, result_id
+    for line in jsonl_path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "session" and header_id is None:
+            value = event.get("id") or event.get("session_id")
+            if value:
+                header_id = str(value)
+        elif kind == "result":
+            value = event.get("session_id") or event.get("id")
+            if value:
+                result_id = str(value)
+    return header_id, result_id
+
+
 class KianaAgent(BaseAgent):
     """Run the Kiana Native CLI as a Harbor agent."""
 
-    capabilities = AgentCapabilities(base_url=True)
+    capabilities = AgentCapabilities(base_url=True, resume=True)
     MODEL_CONNECTION = ModelConnectionSpec(
         supported_api_formats=[
             ModelApiFormat.ANTHROPIC_MESSAGES,
@@ -113,6 +142,14 @@ class KianaAgent(BaseAgent):
         self._extra_cli = os.environ.get("KIANA_EXTRA_CLI", "")
         self._binary_sha256: str | None = None
         self._parsed = False
+        self._step_index = 0
+        self._current_jsonl_path: Path | None = None
+        self._current_stderr_path: Path | None = None
+        self._current_resume = False
+        self._session_id: str | None = None
+        self._session_dir: str | None = None
+        self._session_steps: list[dict[str, Any]] = []
+        self._state_loaded = False
 
     @staticmethod
     @override
@@ -241,17 +278,90 @@ class KianaAgent(BaseAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
+        self._load_session_state()
+        env_paths = EnvironmentPaths.for_os(environment.os)
+        session_id = str(uuid.uuid4())
+        session_dir = str(env_paths.agent_dir / "sessions")
+        self._session_id = session_id
+        self._session_dir = session_dir
+        await self._run_step(
+            instruction,
+            environment,
+            context,
+            resume=False,
+            session_id=session_id,
+            session_dir=session_dir,
+        )
+
+    @override
+    async def resume(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        self._load_session_state()
+        env_paths = EnvironmentPaths.for_os(environment.os)
+        session_dir = self._session_dir or str(env_paths.agent_dir / "sessions")
+        self._session_dir = session_dir
+        if not self._session_id:
+            raise RuntimeError(
+                "Kiana resume infrastructure error: no prior session id is recorded"
+            )
+        await self._run_step(
+            instruction,
+            environment,
+            context,
+            resume=True,
+            session_id=self._session_id,
+            session_dir=session_dir,
+        )
+
+    async def _run_step(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+        *,
+        resume: bool,
+        session_id: str,
+        session_dir: str,
+    ) -> None:
         env_paths = EnvironmentPaths.for_os(environment.os)
         container_agent_dir = env_paths.agent_dir
         container_kiana_home = container_agent_dir / "kiana"
         host_kiana_home = self.logs_dir / "kiana"
         host_kiana_home.mkdir(parents=True, exist_ok=True)
 
+        step = self._step_index + 1
+        self._parsed = False
+        self._current_resume = resume
+        if step <= 1:
+            jsonl_name = "kiana.jsonl"
+            stderr_name = "kiana.stderr.log"
+        else:
+            jsonl_name = f"kiana.step-{step:02d}.jsonl"
+            stderr_name = f"kiana.step-{step:02d}.stderr.log"
+        jsonl_path = self.logs_dir / jsonl_name
+        stderr_path = self.logs_dir / stderr_name
+        remote_jsonl = container_agent_dir / jsonl_name
+        remote_stderr = container_agent_dir / stderr_name
+        self._current_jsonl_path = jsonl_path
+        self._current_stderr_path = stderr_path
+        self._session_id = session_id
+        self._session_dir = session_dir
+
         made = await environment.exec(
-            f"mkdir -p {shlex.quote(str(container_kiana_home))}"
+            f"mkdir -p {shlex.quote(str(container_kiana_home))} "
+            f"{shlex.quote(session_dir)}"
         )
         if made.return_code != 0:
             raise RuntimeError(f"cannot create Kiana config dir: {made.stderr}")
+
+        if resume:
+            await self._require_session_file(environment, session_dir, session_id)
+
+        self._step_index = step
 
         instruction_path = self.logs_dir / "instruction.md"
         instruction_path.write_text(instruction, encoding="utf-8")
@@ -265,10 +375,6 @@ class KianaAgent(BaseAgent):
         await environment.upload_file(str(models_path), str(remote_models))
 
         model, _fmt = self._effective_model()
-        jsonl_path = self.logs_dir / "kiana.jsonl"
-        stderr_path = self.logs_dir / "kiana.stderr.log"
-        remote_jsonl = container_agent_dir / "kiana.jsonl"
-        remote_stderr = container_agent_dir / "kiana.stderr.log"
 
         agent_env = self._agent_env(key_env)
         agent_env.setdefault(
@@ -310,6 +416,8 @@ class KianaAgent(BaseAgent):
             f"--permission-mode {shlex.quote(self._permission_mode)}",
             "--no-extensions --no-mcp --no-skills --no-context-files --offline",
             "--mode json",
+            f"--session-id {shlex.quote(session_id)}",
+            f"--session-dir {shlex.quote(session_dir)}",
         ]
         if self._thinking:
             cli_flags.append(f"--thinking {shlex.quote(self._thinking)}")
@@ -363,6 +471,20 @@ class KianaAgent(BaseAgent):
             "stderr": str(stderr_path),
         }
         diag = self._populate_from_logs(context, jsonl_path, metadata)
+        self._record_step(
+            context,
+            diag,
+            jsonl_name=jsonl_name,
+            stderr_name=stderr_name,
+            exit_code=result.return_code,
+            resume=resume,
+        )
+        self._write_session_state()
+        if resume:
+            # resume 时容器里还留着上一步的同名诊断文件；先上传当前步的，
+            # 避免 Harbor 随后下载整个 agent 目录时用旧文件覆盖。
+            await self._upload_session_artifacts(environment, container_agent_dir)
+            self._validate_resumed_session(jsonl_path, stderr_path, session_id)
 
         # Critical Phase 1 fix: WP13 returns exit_code=1 when Kiana stops due to
         # max-turns / wall-clock budget / loop-guard. If Kiana actually ran model
@@ -374,6 +496,166 @@ class KianaAgent(BaseAgent):
                     f"Kiana startup/infra failure (exit {result.return_code}, 0 assistant turns): "
                     f"{_tail(stderr_path)}"
                 )
+
+    def _load_session_state(self) -> None:
+        if self._state_loaded:
+            return
+        self._state_loaded = True
+        path = self.logs_dir / "session.json"
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        if self._session_id is None and isinstance(data.get("session_id"), str):
+            self._session_id = data["session_id"]
+        if self._session_dir is None and isinstance(data.get("session_dir"), str):
+            self._session_dir = data["session_dir"]
+        steps = data.get("steps")
+        if isinstance(steps, list) and not self._session_steps:
+            self._session_steps = [s for s in steps if isinstance(s, dict)]
+        if self._step_index == 0:
+            step = data.get("step")
+            if isinstance(step, int) and step > 0:
+                self._step_index = step
+
+    async def _require_session_file(
+        self, environment: BaseEnvironment, session_dir: str, session_id: str
+    ) -> None:
+        """续会话前确认容器里的会话文件还在；缺失按基础设施错误处理。"""
+        command = (
+            f"if grep -qF -- {shlex.quote(session_id)} {shlex.quote(session_dir)}/*.jsonl "
+            "2>/dev/null || "
+            f"ls {shlex.quote(session_dir)}/*{shlex.quote(session_id)}*.jsonl >/dev/null 2>&1; "
+            "then echo KIANA_SESSION_PRESENT; else echo KIANA_SESSION_MISSING; fi"
+        )
+        try:
+            checked = await environment.exec(command, timeout_sec=60)
+        except Exception:
+            # 探测命令失败时继续跑；后面还会用 stderr 警告和返回编号再核对。
+            return
+        output = f"{checked.stdout or ''}\n{checked.stderr or ''}"
+        if "KIANA_SESSION_PRESENT" in output:
+            return
+        if "KIANA_SESSION_MISSING" in output:
+            raise RuntimeError(
+                "Kiana resume infrastructure error: session file for "
+                f"{session_id} is missing from {session_dir}"
+            )
+
+    def _validate_resumed_session(
+        self, jsonl_path: Path, stderr_path: Path, session_id: str
+    ) -> None:
+        stderr_text = ""
+        try:
+            stderr_text = stderr_path.read_text(errors="replace")
+        except OSError:
+            pass
+        if "No project session found with id" in stderr_text:
+            raise RuntimeError(
+                "Kiana resume infrastructure error: session "
+                f"{session_id} was not found and Kiana created a new session; "
+                f"stderr tail: {stderr_text[-1000:]}"
+            )
+        header_id, result_id = _session_identity(jsonl_path)
+        for source, returned in (("header", header_id), ("result", result_id)):
+            if returned is not None and returned != session_id:
+                raise RuntimeError(
+                    "Kiana resume infrastructure error: "
+                    f"{source} returned session id {returned!r}, "
+                    f"expected {session_id!r}"
+                )
+
+    async def _upload_session_artifacts(
+        self, environment: BaseEnvironment, container_agent_dir: Any
+    ) -> None:
+        for name in ("diagnostics.json", "trajectory.json", "session.json"):
+            local = self.logs_dir / name
+            if not local.is_file():
+                continue
+            try:
+                await environment.upload_file(
+                    str(local), str(container_agent_dir / name)
+                )
+            except Exception:
+                pass
+
+    def _record_step(
+        self,
+        context: AgentContext,
+        diag: dict[str, Any],
+        *,
+        jsonl_name: str,
+        stderr_name: str,
+        exit_code: int | None,
+        resume: bool,
+    ) -> None:
+        if not self._session_id or self._step_index <= 0:
+            return
+        uncached = int(diag.get("uncached_input_tokens") or 0)
+        cache_read = int(diag.get("cache_read_tokens") or 0)
+        cache_write = int(diag.get("cache_write_tokens") or 0)
+        output = int(diag.get("output_tokens") or 0)
+        cost = context.cost_usd if context.cost_usd is not None else 0.0
+        record = {
+            "step": self._step_index,
+            "resume": resume,
+            "session_id": self._session_id,
+            "session_dir": self._session_dir,
+            "jsonl": jsonl_name,
+            "stderr": stderr_name,
+            "exit_code": exit_code,
+            "assistant_messages": int(diag.get("assistant_messages") or 0),
+            "usage": {
+                "n_input_tokens": uncached + cache_read + cache_write,
+                "n_cache_tokens": cache_read,
+                "uncached_input_tokens": uncached,
+                "cache_write_tokens": cache_write,
+                "n_output_tokens": output,
+                "cost_usd": round(float(cost), 12),
+            },
+        }
+        self._session_steps = [
+            item
+            for item in self._session_steps
+            if int(item.get("step") or 0) != self._step_index
+        ]
+        self._session_steps.append(record)
+        self._session_steps.sort(key=lambda item: int(item.get("step") or 0))
+
+    def _write_session_state(self) -> None:
+        if not self._session_id:
+            return
+        total = {
+            "n_input_tokens": 0,
+            "n_cache_tokens": 0,
+            "uncached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "n_output_tokens": 0,
+            "cost_usd": 0.0,
+        }
+        for record in self._session_steps:
+            usage = record.get("usage") or {}
+            for key in total:
+                if key == "cost_usd":
+                    total[key] += float(usage.get(key) or 0.0)
+                else:
+                    total[key] += int(usage.get(key) or 0)
+        total["cost_usd"] = round(total["cost_usd"], 12)
+        state = {
+            "session_id": self._session_id,
+            "session_dir": self._session_dir,
+            "step": self._step_index,
+            "steps": self._session_steps,
+            "total_usage": total,
+        }
+        (self.logs_dir / "session.json").write_text(
+            json.dumps(state, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
     def _populate_from_logs(
         self, context: AgentContext, jsonl_path: Path, metadata: dict[str, Any]
@@ -498,20 +780,31 @@ class KianaAgent(BaseAgent):
     def populate_context_post_run(self, context: AgentContext) -> None:
         if self._parsed:
             return
-        jsonl_path = self.logs_dir / "kiana.jsonl"
+        jsonl_path = self._current_jsonl_path or (self.logs_dir / "kiana.jsonl")
         if not jsonl_path.is_file():
+            if self._current_resume:
+                # 续会话在启动前就失败时容器里还留着上一步的 trajectory.json；
+                # 显式给空用量，避免 Harbor 回填上一步用量造成重复计算。
+                context.model_usage = {}
             return
         model, fmt = self._effective_model()
-        self._populate_from_logs(
+        metadata = {
+            "kiana_version": self.version(),
+            "kiana_binary": str(self._binary),
+            "kiana_binary_sha256": self._binary_sha256,
+            "model_id": model,
+            "api_format": fmt.value,
+            "gateway": self._gateway_url(fmt),
+            "permission_mode": self._permission_mode,
+        }
+        diag = self._populate_from_logs(context, jsonl_path, metadata)
+        stderr_path = self._current_stderr_path or (self.logs_dir / "kiana.stderr.log")
+        self._record_step(
             context,
-            jsonl_path,
-            {
-                "kiana_version": self.version(),
-                "kiana_binary": str(self._binary),
-                "kiana_binary_sha256": self._binary_sha256,
-                "model_id": model,
-                "api_format": fmt.value,
-                "gateway": self._gateway_url(fmt),
-                "permission_mode": self._permission_mode,
-            },
+            diag,
+            jsonl_name=jsonl_path.name,
+            stderr_name=stderr_path.name,
+            exit_code=None,
+            resume=self._current_resume,
         )
+        self._write_session_state()
