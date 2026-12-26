@@ -44,6 +44,7 @@ mod tool_call_id_normalization;
 mod tool_call_without_result;
 mod total_tokens;
 mod transcript_tool_changes;
+mod transform_messages_aborted;
 mod transform_messages_copilot_openai_to_anthropic;
 mod transform_messages_cross_model_thinking;
 mod unicode_surrogate;
