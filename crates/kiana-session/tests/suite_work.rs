@@ -64,6 +64,7 @@ mod work_d1_task_control;
 mod work_d6_recovery_engine;
 mod work_engine;
 mod work_headless;
+mod work_memory_checks;
 mod work_memory_promotion;
 mod work_ops_and_worktree;
 mod work_zero_run_header;

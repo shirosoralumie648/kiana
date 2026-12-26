@@ -610,7 +610,7 @@ Host 运行时可以接收后台任务的完成通知。系统会按工作和运
 项目记忆需要单独启用，例如 `kiana --app work --memory`。退出交互终端后，用 `kiana --app work --memory -p '/work memory'` 查看当前工作拟保存的检查。只有满足来源与校验要求的项目检查才会成为可复用建议。
 
 - 用 `kiana --app work --memory -p '/work memory approve <id> confirm'` 确认保存，或用 `kiana --app work --memory -p '/work memory discard <id>'` 放弃候选。请将 `<id>` 换成实际候选编号。
-- 同一受信项目的 PM 最多引用六条仍存在的已审核检查作为历史参考。过去的记录无法授权新命令。删除已保存条目请参阅[持久记忆](memory.md)。
+- 进入具体 Work 时，已审核检查只保留与当前验收条件中的 `tests_passed:` 命令、规范化逻辑工作目录和验收时 `workspace revision` 严格匹配的条目，按当前验收条件顺序去重、最多六条；PM Home 仍保留旧规则。同一受信项目的 PM 最多引用六条仍存在的已审核检查作为历史参考。批准候选时，条目正文在来源引用之后保存 `Work context:`，记录规范化逻辑工作目录和验收版本；旧格式条目对具体 Work 不注入。过去的记录无法授权新命令。删除已保存条目请参阅[持久记忆](memory.md)。
 
 ## 工作台跨设备交接
 
