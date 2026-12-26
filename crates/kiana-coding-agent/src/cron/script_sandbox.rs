@@ -138,17 +138,15 @@ pub(super) fn spawn_managed_script_with_env(
     super::security_fs::validate_file(&metadata)
         .and_then(|()| super::security_fs::validate_trusted_permissions(&metadata))
         .map_err(|error| error.to_string())?;
-    let mut env = vec![
-        (
-            "PATH".to_string(),
-            "/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
-        ),
-        (
-            "KIANA_CRON_STATE_DIR".to_string(),
-            state_dir_arg.to_string(),
-        ),
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+        ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        ("KIANA_CRON_STATE_DIR".into(), state_dir_arg.into()),
     ];
-    env.extend(extra_env.iter().cloned());
+    env.extend(
+        extra_env
+            .iter()
+            .map(|(key, value)| (key.as_str().into(), value.as_str().into())),
+    );
     let options = SpawnOptions {
         cwd: Some(manager.cwd().to_owned()),
         detached: cfg!(unix),
