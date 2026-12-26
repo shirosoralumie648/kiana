@@ -217,7 +217,7 @@ impl AgentSession {
     pub fn undo_rewind_conversation(
         &self,
         expected_leaf: Option<&str>,
-        previous_leaf: &str,
+        previous_leaf: Option<&str>,
     ) -> Result<(), RewindError> {
         self.check_rewind_ready()?;
         self.core.with_session_mut(|manager| {
@@ -226,9 +226,14 @@ impl AgentSession {
                     "conversation changed after rewind".into(),
                 ));
             }
-            manager
-                .branch(previous_leaf)
-                .map_err(|error| RewindError::SessionRefused(error.to_string()))
+            match previous_leaf {
+                Some(leaf) => manager.branch(leaf),
+                None => {
+                    manager.reset_leaf();
+                    Ok(())
+                }
+            }
+            .map_err(|error| RewindError::SessionRefused(error.to_string()))
         })?;
         self.core.refresh_finalized_context();
         self.restore_tools_from_transcript(&[]);

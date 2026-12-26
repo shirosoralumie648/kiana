@@ -364,9 +364,28 @@ impl Core {
                 }
             },
         );
-        if context.is_error {
+        let black_box = self.tool_is_builtin(&context.tool_call.name)
+            && !crate::provenance::is_structured_file_tool(&context.tool_call.name)
+            && crate::provenance::is_black_box_mutating_tool(&context.tool_call.name);
+        if context.is_error && !black_box {
             return;
         }
+        if !context.is_error {
+            self.record_write_ledger(continuity, &workdir, context, &provenance_records);
+        }
+        if black_box {
+            let changes = observed_black_box_changes(&provenance_records);
+            continuity.record_observed_tool_changes(&workdir, changes);
+        }
+    }
+
+    fn record_write_ledger(
+        &self,
+        continuity: &crate::continuity::ContinuityRuntime,
+        workdir: &Path,
+        context: &AfterToolCallContext,
+        provenance_records: &[crate::provenance::FileProvenanceRecord],
+    ) {
         let mut ledger_paths = written_paths_from_args(&context.tool_call.name, &context.args);
         for extra in crate::provenance::extract_mutated_paths_from_args(
             &context.tool_call.name,
@@ -1280,6 +1299,34 @@ fn direct_tool_error(message: String) -> AgentToolError {
         name: None,
         stack: None,
     }
+}
+
+/// Changes a black-box tool call may claim in the restore ledger. Only records the
+/// tracker attributed to this call count: `UnknownConcurrent` belongs to a concurrent
+/// actor, so recording it would make this session's checkpoints treat someone else's
+/// writes as agent writes.
+pub(super) fn observed_black_box_changes(
+    records: &[crate::provenance::FileProvenanceRecord],
+) -> Vec<(crate::provenance::FileChangeKind, String, Option<String>)> {
+    use crate::provenance::{AttributionSource, FileChangeKind};
+    records
+        .iter()
+        .filter_map(|record| {
+            if !matches!(record.source, AttributionSource::RecordedTool)
+                || !matches!(
+                    record.kind,
+                    FileChangeKind::Create | FileChangeKind::Modify | FileChangeKind::Delete
+                )
+            {
+                return None;
+            }
+            Some((
+                record.kind,
+                record.path.clone(),
+                record.before_sha256.clone(),
+            ))
+        })
+        .collect()
 }
 
 fn tool_result_payload(

@@ -110,6 +110,90 @@ class Restore(Mouse):
         self.quit()
 
 
+class ShellUndoModel(agent.Model):
+    command = "mv check.py renamed.py"
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if len(self.server.requests) >= 2:
+            self.chunk({"content": "命令已完成"}, "stop")
+        else:
+            self.tool("bash", {"command": self.command})
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class ShellUndoRestore(Mouse):
+    args = ["--app", "agent", "--permission-mode", "default"]
+    command = "mv check.py renamed.py"
+
+    def launch_agent(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        self.check = self.project / "check.py"
+        self.check.write_text("print('ok')\n")
+        self.renamed = self.project / "renamed.py"
+        subprocess.run(["git", "add", "."], cwd=self.project, check=True)
+        subprocess.run(["git", "-c", "user.name=Local", "-c", "user.email=local@example.invalid",
+                        "commit", "-q", "-m", "initial"], cwd=self.project, check=True)
+        super().launch_agent()
+        self.server.requests.clear()
+        self.server.RequestHandlerClass = self.make_model(self.command)
+
+    @staticmethod
+    def make_model(command):
+        return type("BoundShellUndoModel", (ShellUndoModel,), {"command": command})
+
+    def run_command(self, prompt):
+        self.send(prompt, "请求运行命令")
+        view = self.key("1", "命令已完成")
+        self.expect("描述任务")
+
+    def test_undo_restores_bash_rename_and_second_undo_restores_after_undo(self):
+        self.run_command("CHECK_RENAME")
+        self.assertFalse(self.check.exists())
+        self.assertEqual(self.renamed.read_text(), "print('ok')\n")
+        self.send("/undo", "已恢复 2 个文件")
+        self.assertTrue(self.check.is_file())
+        self.assertEqual(self.check.read_text(), "print('ok')\n")
+        self.assertFalse(self.renamed.exists())
+        self.send("/undo", "已撤回上次撤销")
+        self.assertFalse(self.check.exists())
+        self.assertTrue(self.renamed.is_file())
+        self.quit()
+
+    def test_undo_keeps_user_edit_on_renamed_file_and_lists_name(self):
+        self.run_command("CHECK_RENAME")
+        self.renamed.write_text("USER_EDIT_CONTENT\n")
+        self.send("/undo", "没恢复")
+        self.expect("renamed.py")
+        self.assertEqual(self.renamed.read_text(), "USER_EDIT_CONTENT\n")
+        self.assertFalse(self.check.exists())
+        self.quit()
+
+
+class GitMvUndoRestore(ShellUndoRestore):
+    command = "git mv check.py renamed.py"
+
+
+class RemoveUndoRestore(ShellUndoRestore):
+    command = "rm check.py"
+
+    def test_undo_restores_bash_rename_and_second_undo_restores_after_undo(self):
+        self.run_command("CHECK_REMOVE")
+        self.assertFalse(self.check.exists())
+        self.send("/undo", "已恢复 1 个文件")
+        self.assertEqual(self.check.read_text(), "print('ok')\n")
+        self.send("/undo", "已撤回上次撤销")
+        self.assertFalse(self.check.exists())
+        self.quit()
+
+    def test_undo_keeps_user_edit_on_renamed_file_and_lists_name(self):
+        pass
+
+
 class Trust(agent.ProjectTrust):
     def test_loads_previous_denial_after_trust(self):
         self.press(DOWN * 2 + "\r")

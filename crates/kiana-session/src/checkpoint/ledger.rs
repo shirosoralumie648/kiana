@@ -286,6 +286,64 @@ impl AgentWriteLedger {
         Ok(())
     }
 
+    /// Record deletions, writes and renames observed by a before/after workspace diff
+    /// (black-box commands such as `bash`). Same-content delete/create pairs are linked
+    /// with `moved_with` so neither end of a rename can be restored alone.
+    pub fn record_observed_changes(
+        &mut self,
+        changes: &[(crate::provenance::FileChangeKind, String, Option<String>)],
+    ) -> Result<(), LedgerError> {
+        use crate::provenance::FileChangeKind;
+        for (kind, path, before_sha) in changes {
+            if !matches!(kind, FileChangeKind::Delete) {
+                self.record_agent_write_file(path)?;
+            }
+        }
+        let mut deleted = Vec::new();
+        for (kind, path, before_sha) in changes {
+            if matches!(kind, FileChangeKind::Delete) {
+                self.record_agent_deletion(Path::new(path), None)?;
+                deleted.push((path.as_str(), before_sha.as_deref()));
+            }
+        }
+        let mut used = std::collections::HashSet::new();
+        for (kind, path, _) in changes {
+            if !matches!(kind, FileChangeKind::Create) {
+                continue;
+            }
+            let Some(sha) = self
+                .entry_by_relative(path)
+                .map(|entry| entry.sha256.clone())
+            else {
+                continue;
+            };
+            if let Some((old, _)) = deleted
+                .iter()
+                .find(|(old, before_sha)| **before_sha == Some(sha.as_str()) && !used.contains(old))
+            {
+                used.insert(*old);
+                self.link_move(old, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn link_move(&mut self, source: &str, destination: &str) -> Result<(), LedgerError> {
+        let source = normalize_relative(&self.workdir, Path::new(source))?;
+        let destination = normalize_relative(&self.workdir, Path::new(destination))?;
+        let source_entry = self
+            .entries
+            .get_mut(&source)
+            .ok_or_else(|| LedgerError::Io(std::io::Error::other("missing source entry")))?;
+        source_entry.moved_with = Some(destination.clone());
+        let dest_entry = self
+            .entries
+            .get_mut(&destination)
+            .ok_or_else(|| LedgerError::Io(std::io::Error::other("missing destination entry")))?;
+        dest_entry.moved_with = Some(source);
+        Ok(())
+    }
+
     /// 查询某路径最后一次 agent 写入。
     pub fn entry(&self, path: impl AsRef<Path>) -> Option<&AgentWriteEntry> {
         let relative = normalize_relative(&self.workdir, path.as_ref()).ok()?;
