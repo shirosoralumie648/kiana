@@ -63,9 +63,18 @@ pub fn git_tools_extension(
                 json!({
                     "type": "object",
                     "properties": {
-                        "scope": {"type": "string", "enum": ["working", "staged", "all"], "default": "working"},
+                        "scope": {
+                            "type": "string",
+                            "enum": ["working", "staged", "all"],
+                            "default": "working",
+                            "description": "Which changes to include: working (unstaged tracked changes), staged (index changes), or all (working plus staged). Defaults to working."
+                        },
                         "path": {"type": "string", "minLength": 1, "description": "Optional relative path"},
-                        "maxBytes": {"type": "integer", "minimum": 0},
+                        "maxBytes": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Optional output size limit in bytes; values above the configured maximum are clamped to it. Omit to use the configured maximum."
+                        },
                     },
                     "additionalProperties": false,
                 }),

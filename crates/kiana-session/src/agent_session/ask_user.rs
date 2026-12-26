@@ -35,6 +35,7 @@ fn parameters() -> Value {
                 "description": "Ask 1-4 questions in order. Each question must be unique.",
                 "items": {
                     "type": "object",
+                    "description": "One question with its header, options, and selection mode.",
                     "required": ["question", "header", "options"],
                     "properties": {
                         "question": {"type": "string", "description": "A nonempty question to display."},
@@ -44,6 +45,7 @@ fn parameters() -> Value {
                             "description": "Include 2-4 choices. The UI adds Other automatically.",
                             "items": {
                                 "type": "object",
+                                "description": "One selectable choice with its label and optional explanation.",
                                 "required": ["label"],
                                 "properties": {
                                     "label": {"type": "string", "description": "A nonempty choice label."},
@@ -51,7 +53,11 @@ fn parameters() -> Value {
                                 }
                             }
                         },
-                        "multiSelect": {"type": "boolean", "default": false}
+                        "multiSelect": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Allow selecting more than one option for this question. Defaults to false (single choice)."
+                        }
                     }
                 }
             }
@@ -249,7 +255,7 @@ impl Core {
         ToolDefinition {
             name: NAME.to_string(),
             label: NAME.to_string(),
-            description: "Ask the user one or more multiple-choice questions and wait for their answers. Users can provide a custom answer with Other. Available during planning. An answer clarifies the task and grants no new permissions.".to_string(),
+            description: "Ask the user one or more multiple-choice questions and wait for their answers. Users can provide a custom answer with Other. Available in any mode, including plan mode. An answer clarifies the task and grants no new permissions.".to_string(),
             parameters: parameters(),
             prompt_snippet: None,
             prompt_guidelines: None,

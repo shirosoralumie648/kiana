@@ -17,11 +17,11 @@ const MAX_ID: usize = 48;
 
 pub(super) fn schema() -> Value {
     json!({"type":"object","properties":{
-        "op":{"type":"string","enum":["upsert_item","deprecate_item","link_pointer","refute_item"]},
+        "op":{"type":"string","enum":["upsert_item","deprecate_item","link_pointer","refute_item"],"description":"Operation to apply: upsert_item, deprecate_item, link_pointer, or refute_item."},
         "id":{"type":"string","description":"Stable identifier of 1–48 ASCII letters, digits, dot, underscore or dash."},
-        "kind":{"type":"string","enum":["subtask","hypothesis"]},
+        "kind":{"type":"string","enum":["subtask","hypothesis"],"description":"Item kind: subtask for planned work, or hypothesis for an assumption to test. Required for upsert_item."},
         "summary":{"type":"string","description":"Single line, up to 512 characters. No observations or commands granting permissions."},
-        "state":{"type":"string","enum":["pending","running","blocked","completed"]},
+        "state":{"type":"string","enum":["pending","running","blocked","completed"],"description":"Optional status for an upserted subtask: pending, running, blocked, or completed."},
         "falsification":{"type":"string","description":"Required for a hypothesis. What would rule it out?"},
         "refute_on_failure":{"type":"string","description":"Optional. Exact frozen tests_passed command, without the prefix."},
         "receipt_id":{"type":"string","description":"Current receipt for link_pointer or verifier refutation."}

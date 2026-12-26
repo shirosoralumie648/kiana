@@ -121,7 +121,8 @@ pub(super) fn connect_startup_ide(
         .and_then(|(_, runtime)| runtime.upgrade())?;
     let project_trusted = settings_manager.is_project_trusted();
     let output = output.clone();
-    Some(tokio::spawn(async move {
+    let session = session.clone();
+    Some(tokio::task::spawn_local(async move {
         match ide_runtime.auto_connect(&cancel).await {
             Ok(Some(_)) => {
                 if let Err(error) = ide_runtime
@@ -132,6 +133,9 @@ pub(super) fn connect_startup_ide(
                     output.write_line_stderr(&format!(
                         "Warning: failed to send IDE context update: {error}"
                     ));
+                }
+                if !session.is_streaming() {
+                    let _ = session.reload(None).await;
                 }
             }
             Ok(None) => {}

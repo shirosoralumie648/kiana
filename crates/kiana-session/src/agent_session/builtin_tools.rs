@@ -542,7 +542,7 @@ impl Core {
             return Vec::new();
         };
         let configured = self.settings_manager.get_default_tools();
-        create_task_tool_family(delegator)
+        create_task_tool_family(delegator, self.is_pm(), self.background_available())
             .map(|definition| {
                 let name = definition.name.clone();
                 // The SDK has already applied explicit defaultTools to its initial selection.

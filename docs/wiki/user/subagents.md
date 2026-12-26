@@ -10,6 +10,8 @@
 
 版本说明：`kiana --version` 输出 workspace 包版本，由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
 
+验收策略按调用角色区分。普通 Agent 委派使用 `AllowUnverified`：`explore`、`plan`、`reviewer` 等只读助手和没有可自动检查条件的任务可以省略 `acceptance_criteria`，结果记为 `Unverified`，不算失败；只有明确失败的检查才会判失败。Project PM 派工仍使用 `RequirePassed`，`acceptance_criteria` 必须非空且全部通过，Work 的独立验收要求不变。`task` 的参数 schema 也会按当前角色裁剪：普通 Agent 不显示 Work 专用的 `work_id`、`final_submission`、`sub_pm`，没有后台任务管理器时不显示 `run_in_background`。
+
 ## Work 中的 Fleet、RoleCharter 与工作流
 
 WorkEngine 的 [Fleet 实现](../../../crates/kiana-session/src/fleet/mod.rs)维护代理树、派工与回执。各个子代理持有独立的运行身份、记录和结束状态。旧版面板的 `/fleet`、`/charter`、`/workflow` 在交互会话和无头模式中均不可用。VS Code 扩展只负责启动终端。
@@ -109,10 +111,10 @@ let outcome = session
 
 | 内置助手 | 默认工具与权限 | 默认项目指令 | 说明 |
 | --- | --- | --- | --- |
-| `general-purpose` | 继承父工具表；继承父权限模式 | 继承 | 完成完整委派任务（调研或实现），按验收标准自检后交结果 |
-| `explore` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读查代码。委派时用 `task` 的可选参数 `thoroughness`（`quick`/`medium`/`thorough`，默认 `medium`）指定快速、中等或彻底三档细致程度；只在 `subagent_type` 为 `explore`（或省略）时可传，传给其他类型会报错 |
-| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划，与主会话 plan mode 共用基础计划要求，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
-| `reviewer` | `read`、`ls`、`grep`、`find`、`git_status`、`git_diff`；只读 | 继承 | 用 `git_status`/`git_diff` 和只读工具审查改动，审查重点与严重程度与 `/review` 一致；默认按结论 + 带严重程度的依据汇报，任务要求 JSON 时返回 `/review` 可解析的 findings JSON。仍在允许列表内且确认来自内置 `git-tools` 扩展的只读 git 工具按子代理当前工作目录受限放行（见“权限继承与收窄”），写文件和执行 shell 仍被拒绝。若父会话未激活 `git_status`/`git_diff`（如 `--tools` 限制、非 Git 目录无 `git_status` 或远端会话），则退回只用文件只读工具审查 |
+| `general-purpose` | 继承父工具表；继承父权限模式 | 继承 | 完成完整委派任务（调研或实现）；有验收标准时按标准自检，没有自动检查条件时可省略并记为 `Unverified` |
+| `explore` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读查代码，可省略 `acceptance_criteria`。委派时用 `task` 的可选参数 `thoroughness`（`quick`/`medium`/`thorough`，默认 `medium`）指定快速、中等或彻底三档细致程度；只在 `subagent_type` 为 `explore`（或省略）时可传，传给其他类型会报错 |
+| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划（可省略 `acceptance_criteria`），与主会话 plan mode 共用基础计划要求，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
+| `reviewer` | `read`、`ls`、`grep`、`find`、`git_status`、`git_diff`；只读 | 继承 | 可省略 `acceptance_criteria`。用 `git_status`/`git_diff` 和只读工具审查改动，审查重点与严重程度与 `/review` 一致；默认按结论 + 带严重程度的依据汇报，任务要求 JSON 时返回 `/review` 可解析的 findings JSON。仍在允许列表内且确认来自内置 `git-tools` 扩展的只读 git 工具按子代理当前工作目录受限放行（见“权限继承与收窄”），写文件和执行 shell 仍被拒绝。若父会话未激活 `git_status`/`git_diff`（如 `--tools` 限制、非 Git 目录无 `git_status` 或远端会话），则退回只用文件只读工具审查 |
 
 ## 定义子代理
 
@@ -288,7 +290,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 
 成功结果的文本按以下优先级产生：yield 装配输出的 JSON 字符串 → 最后一条 assistant 文本。两者都没有时不会兜底成 `"completed"`：运行时会追问一次结论，仍为空则写 `failed` + `error`，错误文本包含“没有给出结果”、执行步数与读过的文件。
 
-`acceptance` 支持 `file:<path> exists`、`file:<path> non-empty`、`file:<path> json-valid`、[`file:<path> json-exact:<JSON>`](agent-and-work.md#让验收检查-json-内容)、`file:<path> csv-columns:[...]`、`file_written:<path>`、`tests_passed:<command>` 等 criterion；无法用代码判定的条目会记为 `unverified`，criteria 为空时报告也是显式的 `unverified`，不会静默通过。
+`acceptance` 支持 `file:<path> exists`、`file:<path> non-empty`、`file:<path> json-valid`、[`file:<path> json-exact:<JSON>`](agent-and-work.md#让验收检查-json-内容)、`file:<path> csv-columns:[...]`、`file_written:<path>`、`tests_passed:<command>` 等 criterion；无法用代码判定的条目会记为 `unverified`，criteria 为空时报告也是显式的 `unverified`，不会静默通过。普通 Agent 委派（`AllowUnverified`）下 `unverified` 不使运行失败；Project PM 派工（`RequirePassed`）要求非空 criteria，未通过或无法验证都不能算通过。
 
 终态槽只允许写入一次（`TerminalCell::try_set_terminal`）：完成、超时、取消同时发生时先到者赢，后到者不会覆盖，`seq` 从 1 开始。
 

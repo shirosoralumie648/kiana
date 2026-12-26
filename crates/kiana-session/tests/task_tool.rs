@@ -14,6 +14,7 @@ use kiana_resources::system_prompt::OutputLanguage;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::subagent::WorkStore;
+use kiana_session::subagent::task_tool::task_parameters_schema;
 use serde_json::json;
 
 fn tool_call_message(name: &str, arguments: serde_json::Value) -> FauxResponseStep {
@@ -496,7 +497,7 @@ async fn background_delegation_returns_work_identity_and_runs_to_terminal() {
 }
 
 #[tokio::test]
-async fn task_without_acceptance_criteria_is_rejected() {
+async fn task_without_acceptance_criteria_succeeds_as_unverified_for_non_pm() {
     run(async {
         let harness = create_harness(HarnessOptions {
             initial_active_tool_names: Some(vec!["task".to_string()]),
@@ -508,6 +509,7 @@ async fn task_without_acceptance_criteria_is_rejected() {
                 "task",
                 json!({"description": "no criteria", "prompt": "do work"}),
             ),
+            text_message("child result"),
             text_message("parent done"),
         ]);
         harness
@@ -516,19 +518,57 @@ async fn task_without_acceptance_criteria_is_rejected() {
             .await
             .expect("prompt");
         let result = get_tool_result(&harness, "task");
-        assert!(result.is_error);
-        assert!(
-            tool_result_text(&harness, "task").contains("acceptance_criteria"),
-            "{}",
-            tool_result_text(&harness, "task")
-        );
+        assert!(!result.is_error, "{result:?}");
+        let details = result.details.expect("details");
+        assert_eq!(details["status"], "success", "{details}");
+        assert_eq!(details["acceptance"]["policy"], "allow_unverified");
+        assert_eq!(details["acceptance"]["report"]["status"], "unverified");
         harness.cleanup();
     })
     .await;
 }
 
 #[tokio::test]
-async fn unverifiable_acceptance_fails_the_delegated_work() {
+async fn read_only_helpers_can_omit_acceptance_criteria() {
+    run(async {
+        for helper in ["explore", "plan", "reviewer"] {
+            let harness = create_harness(HarnessOptions {
+                initial_active_tool_names: Some(vec!["task".to_string()]),
+                ..Default::default()
+            })
+            .await;
+            harness.set_responses(vec![
+                tool_call_message(
+                    "task",
+                    json!({
+                        "description": format!("{helper} lookup"),
+                        "prompt": "Report what you find.",
+                        "subagent_type": helper,
+                    }),
+                ),
+                text_message("helper report"),
+                text_message("parent done"),
+            ]);
+            harness
+                .session
+                .prompt("delegate".to_string(), PromptOptions::default())
+                .await
+                .expect("prompt");
+            let result = get_tool_result(&harness, "task");
+            assert!(!result.is_error, "{helper}: {result:?}");
+            let details = result.details.expect("details");
+            assert_eq!(details["agent"], helper);
+            assert_eq!(details["status"], "success", "{helper}: {details}");
+            assert_eq!(details["acceptance"]["policy"], "allow_unverified");
+            assert_eq!(details["acceptance"]["report"]["status"], "unverified");
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unverifiable_acceptance_is_allowed_for_non_pm_delegation() {
     run(async {
         let harness = create_harness(HarnessOptions {
             initial_active_tool_names: Some(vec!["task".to_string()]),
@@ -554,14 +594,126 @@ async fn unverifiable_acceptance_fails_the_delegated_work() {
             .expect("prompt");
         let result = get_tool_result(&harness, "task");
         assert!(
-            result.is_error,
-            "Unverified acceptance must fail under RequirePassed: {result:?}"
+            !result.is_error,
+            "Unverified acceptance must not fail a non-PM delegation: {result:?}"
         );
-        let text = tool_result_text(&harness, "task");
-        assert!(text.contains("task failed"), "{text}");
         let details = result.details.expect("details");
-        assert_eq!(details["acceptance"]["policy"], "require_passed");
+        assert_eq!(details["status"], "success", "{details}");
+        assert_eq!(details["acceptance"]["policy"], "allow_unverified");
+        assert_eq!(details["acceptance"]["report"]["status"], "unverified");
         harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn project_pm_still_requires_acceptance_criteria() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string(), "read".to_string()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work = harness
+            .session
+            .create_work("ship release", vec!["file:fixture.txt exists".into()])
+            .await
+            .expect("create work");
+        harness
+            .session
+            .work_engine()
+            .focus(work.work_id)
+            .await
+            .unwrap();
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({"description": "no criteria", "prompt": "do work"}),
+            ),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "task");
+        assert!(result.is_error, "{result:?}");
+        assert!(
+            tool_result_text(&harness, "task").contains("acceptance_criteria"),
+            "{}",
+            tool_result_text(&harness, "task")
+        );
+        let definition = harness
+            .session
+            .get_tool_definition("task")
+            .expect("task definition");
+        assert_eq!(
+            definition.parameters["required"],
+            json!(["description", "prompt", "acceptance_criteria"])
+        );
+        for field in ["work_id", "final_submission", "sub_pm"] {
+            assert!(
+                definition.parameters["properties"].get(field).is_some(),
+                "PM schema must expose {field}"
+            );
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn task_schema_hides_pm_only_fields_and_unavailable_background() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let definition = harness
+            .session
+            .get_tool_definition("task")
+            .expect("task definition");
+        let properties = &definition.parameters["properties"];
+        for field in ["work_id", "final_submission", "sub_pm", "run_in_background"] {
+            assert!(
+                properties.get(field).is_none(),
+                "ordinary Agent schema must omit {field}: {properties}"
+            );
+        }
+        assert_eq!(
+            definition.parameters["required"],
+            json!(["description", "prompt"])
+        );
+        assert!(
+            !definition
+                .parameters
+                .to_string()
+                .contains("Project PM only")
+        );
+        harness.cleanup();
+
+        let state = tempfile::tempdir().expect("state");
+        let background = create_harness(HarnessOptions {
+            continuity: Some(ContinuityOptions {
+                background: true,
+                ..work_continuity(&state.path().join("continuity"))
+            }),
+            ..Default::default()
+        })
+        .await;
+        let definition = background
+            .session
+            .get_tool_definition("task")
+            .expect("task definition");
+        assert!(
+            definition.parameters["properties"]
+                .get("run_in_background")
+                .is_some(),
+            "background-capable sessions must expose run_in_background"
+        );
+        assert!(definition.parameters["properties"].get("work_id").is_none());
+        assert_eq!(definition.parameters, task_parameters_schema());
+        background.cleanup();
     })
     .await;
 }

@@ -133,7 +133,7 @@ pub enum WorkAcceptancePolicy {
     /// ADR-009：UNVERIFIED 不能当成成功。需要兼容旧宿主时显式选择
     /// [`Self::AllowUnverified`]。
     RequirePassed,
-    /// `Failed` 使 Work 失败，但 `Unverified` 放行（旧 `RequirePassed` 语义）。
+    /// `Failed` 使 Work 失败，但 `Unverified`（包括未提供验收条件）放行（旧 `RequirePassed` 语义）。
     AllowUnverified,
 }
 
@@ -226,13 +226,11 @@ impl WorkRequest {
             Some("profile cannot be empty".to_string())
         } else if self.prompt.trim().is_empty() {
             Some("prompt cannot be empty".to_string())
-        } else if matches!(
-            self.acceptance_policy,
-            WorkAcceptancePolicy::RequirePassed | WorkAcceptancePolicy::AllowUnverified
-        ) && self
-            .acceptance_criteria
-            .iter()
-            .all(|criterion| criterion.trim().is_empty())
+        } else if self.acceptance_policy == WorkAcceptancePolicy::RequirePassed
+            && self
+                .acceptance_criteria
+                .iter()
+                .all(|criterion| criterion.trim().is_empty())
         {
             Some("require_passed needs at least one acceptance criterion".to_string())
         } else if self.timeout_seconds == Some(0) {
@@ -1369,12 +1367,14 @@ mod tests {
         value.approval = WorkApproval::Interactive;
         assert!(value.validate().is_ok());
 
-        let mut value = request();
         value.acceptance_policy = WorkAcceptancePolicy::RequirePassed;
         value.acceptance_criteria = vec!["   ".to_string()];
         assert!(value.validate().is_err());
 
-        let mut value = request();
+        value.acceptance_policy = WorkAcceptancePolicy::AllowUnverified;
+        value.acceptance_criteria = Vec::new();
+        assert!(value.validate().is_ok());
+
         value.timeout_seconds = Some(0);
         assert!(value.validate().is_err());
     }

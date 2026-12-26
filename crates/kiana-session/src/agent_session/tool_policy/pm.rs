@@ -87,7 +87,50 @@ impl Core {
         }
     }
 
+    pub(in crate::agent_session) fn background_available(&self) -> bool {
+        self.continuity
+            .as_ref()
+            .and_then(|continuity| continuity.background_manager())
+            .is_some()
+    }
+
+    pub(in crate::agent_session) fn task_parameters_schema_now(&self) -> serde_json::Value {
+        crate::subagent::task_tool::task_parameters_schema_for(
+            self.is_pm(),
+            self.background_available(),
+        )
+    }
+
+    pub(in crate::agent_session) fn apply_dynamic_tool_parameters(&self, tool: &mut AgentTool) {
+        if tool.name == crate::subagent::task_tool::TASK_TOOL_NAME {
+            tool.parameters = self.task_parameters_schema_now();
+        }
+    }
+
+    pub(in crate::agent_session) fn apply_dynamic_tool_declaration(
+        &self,
+        tool: &mut kiana_ai::types::Tool,
+    ) {
+        if tool.name == crate::subagent::task_tool::TASK_TOOL_NAME {
+            tool.parameters = self.task_parameters_schema_now();
+        }
+    }
+
+    pub(in crate::agent_session) fn apply_dynamic_tool_definition(
+        &self,
+        definition: &mut ToolDefinition,
+    ) {
+        if definition.name == crate::subagent::task_tool::TASK_TOOL_NAME {
+            definition.parameters = self.task_parameters_schema_now();
+        }
+    }
+
     pub(in crate::agent_session) fn restrict_pm_request(&self, context: &mut AgentContext) {
+        if let Some(tools) = &mut context.tools {
+            for tool in tools.iter_mut() {
+                self.apply_dynamic_tool_parameters(tool);
+            }
+        }
         if self.is_pm() {
             // Apply before scoped system declarations are rebuilt. The
             // second pass also covers tools added by a preparation hook.

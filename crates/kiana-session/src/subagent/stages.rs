@@ -110,45 +110,52 @@ pub fn artifact_schema(artifact: StageArtifact) -> JsonValue {
         // 计划必须有至少一步；`notes` 可选，方便 owner 补充约束。
         StageArtifact::Plan => serde_json::json!({
             "type": "object",
+            "description": "Ordered plan for this stage.",
             "required": ["steps"],
             "properties": {
                 "steps": {
                     "type": "array",
+                    "description": "Ordered nonempty plan steps.",
                     "minItems": 1,
-                    "items": {"type": "string"}
+                    "items": {"type": "string", "description": "One plan step."}
                 },
-                "notes": {"type": "string"}
+                "notes": {"type": "string", "description": "Optional constraints or context for the plan."}
             }
         }),
         // 改动文件用相对路径；runner 不负责验证路径是否存在（隔离语义由 Work 决定）。
         StageArtifact::ChangedFiles => serde_json::json!({
             "type": "array",
-            "items": {"type": "string"}
+            "description": "Workspace-relative paths of files changed by this stage.",
+            "items": {"type": "string", "description": "One workspace-relative file path."}
         }),
         // 测试证据只记录命令与结论，不复制完整输出（输出仍是工具凭证的一部分）。
         StageArtifact::TestEvidence => serde_json::json!({
             "type": "array",
+            "description": "Commands run and their outcomes.",
             "items": {
                 "type": "object",
+                "description": "One test command result.",
                 "required": ["command", "status"],
                 "properties": {
-                    "command": {"type": "string"},
-                    "status": {"type": "string", "enum": ["passed", "failed", "skipped"]},
-                    "summary": {"type": "string"}
+                    "command": {"type": "string", "description": "Command that was run."},
+                    "status": {"type": "string", "enum": ["passed", "failed", "skipped"], "description": "Outcome of the command."},
+                    "summary": {"type": "string", "description": "Optional short summary or relevant output."}
                 }
             }
         }),
         // 评审发现：severity/summary 必填，file/line 可选。
         StageArtifact::ReviewFindings => serde_json::json!({
             "type": "array",
+            "description": "Review findings produced by this stage.",
             "items": {
                 "type": "object",
+                "description": "One review finding.",
                 "required": ["severity", "summary"],
                 "properties": {
-                    "severity": {"type": "string", "enum": ["info", "warning", "error"]},
-                    "summary": {"type": "string"},
-                    "file": {"type": "string"},
-                    "line": {"type": "integer"}
+                    "severity": {"type": "string", "enum": ["info", "warning", "error"], "description": "Severity: info, warning, or error. Error blocks the work."},
+                    "summary": {"type": "string", "description": "Short description of the finding."},
+                    "file": {"type": "string", "description": "Optional workspace-relative file path."},
+                    "line": {"type": "integer", "description": "Optional one-based line number in file."}
                 }
             }
         }),

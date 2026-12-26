@@ -37,58 +37,6 @@ const EXIT_PLAN_MODE_NAME: &str = "ExitPlanMode";
 const ENTER_SUCCESS: &str = "Entered plan mode. Explore the workspace and design a plan.";
 const TODO_SUCCESS: &str = "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable";
 
-/// Give the provider an explicit array schema. Some compatible endpoints
-/// infer a string from a description-only property and quote the whole plan.
-/// The executor retains its own strict parser so invalid inputs are never
-/// coerced into a plan or persisted before validation.
-pub(super) fn describe_steps(tools: &mut [kiana_ai::types::Tool]) {
-    for tool in tools {
-        let (key, label, required, statuses) = match tool.name.as_str() {
-            UPDATE_PLAN_NAME => (
-                "plan",
-                "step",
-                json!(["step", "status"]),
-                json!(["pending", "in_progress", "completed", "blocked"]),
-            ),
-            TODO_WRITE_NAME => (
-                "todos",
-                "content",
-                json!(["content", "status", "activeForm"]),
-                json!(["pending", "in_progress", "completed"]),
-            ),
-            _ => continue,
-        };
-        let Some(fields) = tool
-            .parameters
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-        else {
-            continue;
-        };
-        let Some(steps) = fields.get_mut(key).and_then(Value::as_object_mut) else {
-            continue;
-        };
-        if steps.contains_key("type") {
-            continue;
-        }
-        steps.insert("type".into(), json!("array"));
-        steps.insert(
-            "items".into(),
-            json!({
-                "type": "object", "additionalProperties": false, "required": required,
-                "properties": {
-                    (label): {"type":"string","minLength":1},
-                    "status": {"type":"string", "enum":statuses},
-                    "activeForm": {"type":"string"}
-                }
-            }),
-        );
-        if let Some(explanation) = fields.get_mut("explanation").and_then(Value::as_object_mut) {
-            explanation.insert("type".into(), json!("string"));
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum PlanTool {
     UpdatePlan,
@@ -116,10 +64,22 @@ impl PlanTool {
                 "required": ["plan"],
                 "properties": {
                     "plan": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "One ordered plan step.",
+                            "required": ["step", "status"],
+                            "properties": {
+                                "step": {"type": "string", "minLength": 1, "description": "Short nonempty description of the plan step."},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"], "description": "Current status: pending, in_progress, completed, or blocked."},
+                                "activeForm": {"type": "string", "description": "Present-continuous label shown while the item is in progress, for example \"Reviewing the requirements\". Optional for update_plan steps."}
+                            }
+                        },
                         "description": "Required array of steps, in order. Each item has a nonempty step string, a status (pending, in_progress, completed, or blocked), and optionally an activeForm string. Use [] to clear the plan.",
                         "examples": [[{"step": "Review the requirements", "status": "in_progress"}]]
                     },
-                    "explanation": {"description": "Optional string explaining the plan update."}
+                    "explanation": {"type": "string", "description": "Optional string explaining the plan update."}
                 }
             }),
             Self::TodoWrite => json!({
@@ -127,6 +87,18 @@ impl PlanTool {
                 "required": ["todos"],
                 "properties": {
                     "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "One ordered todo item.",
+                            "required": ["content", "status", "activeForm"],
+                            "properties": {
+                                "content": {"type": "string", "minLength": 1, "description": "Short nonempty description of the todo item."},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Current status: pending, in_progress, or completed."},
+                                "activeForm": {"type": "string", "description": "Present-continuous label shown while the item is in progress, for example \"Reviewing the requirements\". Required for TodoWrite items."}
+                            }
+                        },
                         "description": "Required array of todos, in order. Each item has nonempty content and activeForm strings and a status (pending, in_progress, or completed). Use [] to clear the list.",
                         "examples": [[{"content": "Review the requirements", "activeForm": "Reviewing the requirements", "status": "in_progress"}]]
                     }

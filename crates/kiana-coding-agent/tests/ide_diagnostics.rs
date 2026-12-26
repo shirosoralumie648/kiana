@@ -180,9 +180,57 @@ async fn diagnostics_defaults_to_all_files_and_limits_summary_to_twenty() {
 }
 
 #[tokio::test]
-async fn diagnostics_disconnected_is_a_tool_error_with_guidance() {
+async fn diagnostics_disconnected_is_not_registered_until_connected() {
     let fixture = Fixture::new(Ok(json!([])), false).await;
-    let result = fixture.call(json!({})).await;
+    let extension = fixture.extension(true).await;
+    assert!(!extension.tools.contains_key("ide_diagnostics"));
+}
+
+#[tokio::test]
+async fn diagnostics_connected_registers_the_tool() {
+    let fixture = Fixture::new(Ok(json!([])), true).await;
+    let extension = fixture.extension(true).await;
+    assert!(extension.tools.contains_key("ide_diagnostics"));
+}
+
+#[tokio::test]
+async fn diagnostics_parameters_have_non_empty_descriptions() {
+    let fixture = Fixture::new(Ok(json!([])), true).await;
+    let extension = fixture.extension(true).await;
+    let parameters = &extension.tools["ide_diagnostics"].definition.parameters;
+    let properties = parameters
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("properties");
+    assert!(properties.contains_key("uri"));
+    for (name, property) in properties {
+        let description = property
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "ide_diagnostics.{name} is missing a non-empty description"
+        );
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_disconnected_after_registration_is_a_tool_error_with_guidance() {
+    let fixture = Fixture::new(Ok(json!([])), true).await;
+    let mut extension = fixture.extension(true).await;
+    fixture.runtime.disconnect().await.unwrap();
+    let definition = extension
+        .tools
+        .shift_remove("ide_diagnostics")
+        .unwrap()
+        .definition;
+    let tool = wrap_tool_definition(definition, None);
+    let result = tool
+        .execute
+        .execute("ide-test", json!({}), None, None)
+        .await
+        .unwrap();
     assert_eq!(result.is_error, Some(true));
     assert!(text(&result).contains("IDE not connected"));
     assert!(text(&result).contains("Launch an IDE with the Kiana/Claude extension"));

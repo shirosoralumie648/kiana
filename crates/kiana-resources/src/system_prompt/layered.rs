@@ -137,7 +137,7 @@ fn build_layered(
         "truth_and_cockpit".into(),
         templates::TRUTH_AND_COCKPIT.into(),
     );
-    insert_tool_sections(&mut sections, &options, &declared_tools, false);
+    insert_tool_sections(&mut sections, &options, &declared_tools);
     if include_docs {
         sections.insert("docs".into(), DEFAULT_DOCS.into());
     }

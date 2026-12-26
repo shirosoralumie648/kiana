@@ -1435,27 +1435,31 @@ fn memory_tool_schema() -> JsonValue {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["add", "replace", "remove", "patch", "forget", "list", "batch"]
+                "enum": ["add", "replace", "remove", "patch", "forget", "list", "batch"],
+                "description": "Operation to perform: add, replace, remove, patch, forget, list, or batch."
             },
             "target": {
                 "type": "string",
                 "enum": ["project", "user"],
-                "default": "project"
+                "default": "project",
+                "description": "Memory scope: project for this repository, or user for cross-project preferences. Defaults to project."
             },
-            "id": { "type": "string" },
-            "name": { "type": "string" },
-            "description": { "type": "string" },
+            "id": { "type": "string", "description": "Entry id for replace, remove, patch, forget, or batch operations. Provide id or name." },
+            "name": { "type": "string", "description": "Unique entry name for add or replace, or a lookup key when id is omitted." },
+            "description": { "type": "string", "description": "One-line summary shown in memory lists and system prompts." },
             "type": {
                 "type": "string",
-                "enum": ["user", "feedback", "project", "reference"]
+                "enum": ["user", "feedback", "project", "reference"],
+                "description": "Memory kind: user, feedback, project, or reference. Defaults to project."
             },
-            "body": { "type": "string" },
-            "old_text": { "type": "string" },
-            "new_text": { "type": "string" },
-            "reason": { "type": "string" },
+            "body": { "type": "string", "description": "Full memory content. feedback and project entries need a rule or fact line plus Why: and How to apply: lines." },
+            "old_text": { "type": "string", "description": "Exact existing text to replace for patch." },
+            "new_text": { "type": "string", "description": "Replacement text for patch." },
+            "reason": { "type": "string", "description": "Short reason recorded when forgetting an entry." },
             "operations": {
                 "type": "array",
-                "items": { "type": "object" }
+                "description": "For batch: ordered operations, each with action plus the fields that action needs (add, replace, remove, or patch).",
+                "items": { "type": "object", "description": "One memory operation with action and its fields." }
             }
         },
         "required": ["action"],

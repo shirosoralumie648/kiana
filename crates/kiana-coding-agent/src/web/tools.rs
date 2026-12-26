@@ -319,18 +319,27 @@ fn web_search_tool_definition_with_executor(executor: WebSearchExecutor) -> Tool
         parameters: object_schema(
             serde_json::json!({
                 "query": {"type": "string", "description": "Search query"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Maximum number of results to return (1-20). Defaults to 10; values outside 1-20 are clamped."
+                },
                 "allowed_domains": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {"type": "string", "description": "Domain to allow, including its subdomains."},
                     "description": "Only include results from these domains and their subdomains"
                 },
                 "blocked_domains": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {"type": "string", "description": "Domain to exclude, including its subdomains."},
                     "description": "Exclude results from these domains and their subdomains"
                 },
-                "recency": {"type": "string", "enum": ["day", "week", "month", "year"]},
+                "recency": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "year"],
+                    "description": "Restrict results to the recent past: day, week, month, or year. Omit for no time filter."
+                },
             }),
             vec!["query"],
         ),

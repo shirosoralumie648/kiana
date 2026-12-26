@@ -220,6 +220,7 @@
           "type": "array",
           "items": {
             "type": "object",
+            "description": "One replacement pair: the exact text to find and the text that replaces it.",
             "required": [
               "oldText",
               "newText"
@@ -427,7 +428,8 @@
             "prepareCallHierarchy",
             "incomingCalls",
             "outgoingCalls"
-          ]
+          ],
+          "description": "Language server operation to run. Required fields depend on the operation: workspaceSymbol needs query; documentSymbol needs filePath; position operations need filePath, line, and character."
         },
         "filePath": {
           "type": "string",
@@ -464,7 +466,8 @@
         {
           "properties": {
             "operation": {
-              "const": "goToDefinition"
+              "const": "goToDefinition",
+              "description": "Run the goToDefinition language server operation."
             }
           },
           "required": [
@@ -477,7 +480,8 @@
         {
           "properties": {
             "operation": {
-              "const": "findReferences"
+              "const": "findReferences",
+              "description": "Run the findReferences language server operation."
             }
           },
           "required": [
@@ -490,7 +494,8 @@
         {
           "properties": {
             "operation": {
-              "const": "hover"
+              "const": "hover",
+              "description": "Run the hover language server operation."
             }
           },
           "required": [
@@ -503,7 +508,8 @@
         {
           "properties": {
             "operation": {
-              "const": "documentSymbol"
+              "const": "documentSymbol",
+              "description": "Run the documentSymbol language server operation."
             }
           },
           "required": [
@@ -514,7 +520,8 @@
         {
           "properties": {
             "operation": {
-              "const": "workspaceSymbol"
+              "const": "workspaceSymbol",
+              "description": "Run the workspaceSymbol language server operation."
             }
           },
           "required": [
@@ -525,7 +532,8 @@
         {
           "properties": {
             "operation": {
-              "const": "goToImplementation"
+              "const": "goToImplementation",
+              "description": "Run the goToImplementation language server operation."
             }
           },
           "required": [
@@ -538,7 +546,8 @@
         {
           "properties": {
             "operation": {
-              "const": "prepareCallHierarchy"
+              "const": "prepareCallHierarchy",
+              "description": "Run the prepareCallHierarchy language server operation."
             }
           },
           "required": [
@@ -551,7 +560,8 @@
         {
           "properties": {
             "operation": {
-              "const": "incomingCalls"
+              "const": "incomingCalls",
+              "description": "Run the incomingCalls language server operation."
             }
           },
           "required": [
@@ -564,7 +574,8 @@
         {
           "properties": {
             "operation": {
-              "const": "outgoingCalls"
+              "const": "outgoingCalls",
+              "description": "Run the outgoingCalls language server operation."
             }
           },
           "required": [

@@ -16,6 +16,55 @@ fn tool_definitions_have_object_schemas() {
     }
 }
 
+fn assert_parameter_descriptions(tool: &str, schema: &Value, path: &str) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, property) in properties {
+            let child = format!("{path}.{name}");
+            let description = property
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                !description.trim().is_empty(),
+                "{tool}: parameter {child} is missing a non-empty description"
+            );
+            assert_parameter_descriptions(tool, property, &child);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        let child = format!("{path}[]");
+        let description = items
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{tool}: array items {child} are missing a non-empty description"
+        );
+        assert_parameter_descriptions(tool, items, &child);
+    }
+    for keyword in ["oneOf", "anyOf", "allOf"] {
+        if let Some(variants) = schema.get(keyword).and_then(Value::as_array) {
+            for (index, variant) in variants.iter().enumerate() {
+                assert_parameter_descriptions(tool, variant, &format!("{path}.{keyword}[{index}]"));
+            }
+        }
+    }
+    if let Some(additional) = schema
+        .get("additionalProperties")
+        .filter(|value| value.is_object())
+    {
+        assert_parameter_descriptions(tool, additional, &format!("{path}.additionalProperties"));
+    }
+}
+
+#[test]
+fn tool_parameter_descriptions_are_non_empty() {
+    for tool in [web_search_tool_definition(), web_fetch_tool_definition()] {
+        assert_parameter_descriptions(&tool.name, &tool.parameters, &tool.name);
+    }
+}
+
 #[test]
 fn web_tools_are_shared_for_concurrent_queries() {
     use kiana_agent_core::ConcurrencySafety::Shared;

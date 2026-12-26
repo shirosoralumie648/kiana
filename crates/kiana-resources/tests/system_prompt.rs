@@ -318,7 +318,7 @@ fn includes_custom_tools_when_prompt_snippet_is_provided() {
 }
 
 #[test]
-fn omits_custom_tools_without_prompt_snippet() {
+fn lists_custom_tools_without_prompt_snippet() {
     let prompt = build_system_prompt(&BuildSystemPromptOptions {
         selected_tools: Some(strings(&["read", "dynamic_tool"])),
         context_files: Some(Vec::new()),
@@ -326,7 +326,9 @@ fn omits_custom_tools_without_prompt_snippet() {
         ..options()
     })
     .expect("prompt");
-    assert!(!prompt.contains("dynamic_tool"));
+    assert!(prompt.contains("<tools>\n- read:"));
+    assert!(prompt.contains("\n- dynamic_tool\n"));
+    assert!(!prompt.contains("In addition to the tools above"));
 }
 
 #[test]

@@ -151,7 +151,7 @@ kiana --offline
 
 #### 诊断
 
-宿主接入诊断扩展后，`ide.diagnostics.enabled` 控制 `ide_diagnostics` 的注册。工具通过 `ide/getDiagnostics` 查询诊断，可传 `uri` 限定单个文件，省略时查询全部。文本摘要最多列 20 个文件，字符上限取 `ide.diagnostics.maxSummaryChars` 和 4000 中的较小值。
+宿主接入诊断扩展后，只有 `ide.diagnostics.enabled` 为真且 IDE 已连接时才注册 `ide_diagnostics`。未连接时该工具不出现在模型可见的工具表中；IDE 连接或断开后，空闲会话会重建扩展以刷新工具表。工具通过 `ide/getDiagnostics` 查询诊断，可传 `uri` 限定单个文件，省略时查询全部。文本摘要最多列 20 个文件，字符上限取 `ide.diagnostics.maxSummaryChars` 和 4000 中的较小值。若连接在注册后断开，调用会返回带连接指引的工具错误。
 
 ### 外部 IDE 设置键
 
@@ -161,7 +161,7 @@ kiana --offline
 | `ide.initializeTimeoutMs` | 正整数 | `30000` | MCP 握手超时，单位为毫秒。 |
 | `ide.diffTool` | 字符串 | `"auto"` | `"auto"` 使用可用的 IDE 差异确认，`"native"` 走常规写入流程。 |
 | `ide.contextSharing.enabled` | 布尔值 | `true` | 控制逐轮上下文推送。 |
-| `ide.diagnostics.enabled` | 布尔值 | `true` | 控制宿主诊断工具的注册。 |
+| `ide.diagnostics.enabled` | 布尔值 | `true` | 允许宿主在 IDE 已连接时注册诊断工具；未连接时不注册。 |
 | `ide.diagnostics.maxSummaryChars` | 正整数 | `4000` | 文本摘要的字符上限，运行时最高取 4000。 |
 
 ## 相关页面

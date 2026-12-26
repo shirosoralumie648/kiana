@@ -266,23 +266,24 @@ impl Delivery {
 }
 
 pub(crate) fn schema(checks: &Value) -> Value {
-    let list = json!({"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512}});
     let mut item = json!({"type":"object","additionalProperties":false,"required":["project","objective","deliverable","out_of_scope"],
     "properties":{
-        "project":{"type":"string","minLength":1,"maxLength":40},
-        "objective":{"type":"string","minLength":1,"maxLength":4096},
+        "project":{"type":"string","minLength":1,"maxLength":40,"description":"Registered local project alias that owns this work."},
+        "objective":{"type":"string","minLength":1,"maxLength":4096,"description":"What to achieve, stated as a clear outcome."},
         "deliverable":{"type":"string","minLength":1,"maxLength":512,"description":"Concrete output form or artifact."},
-        "out_of_scope":list,
-        "sources":list,
+        "out_of_scope":{"type":"array","description":"Things explicitly not included; may be an empty array.","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One excluded item."}},
+        "sources":{"type":"array","description":"Optional reference sources; they grant no access or execution.","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One reference source."}},
         "acceptanceCriteria":checks,"acceptance_criteria":checks
     }});
-    let peer = item.clone();
+    let mut peer = item.clone();
+    peer["description"] =
+        json!("One additional independent local project entry in a parallel handoff.");
     let props = &mut item["properties"];
     props["reason"] = json!({"type":"string","minLength":1,"maxLength":512,"description":"Why this project and execution shape."});
     props["access"] = json!({"type":"string","enum":["read","write","execute"],"description":"Advisory only. Existing approvals still apply."});
     props["network"] = json!({"type":"boolean","description":"Cannot grant network access."});
-    props["after"] = json!({"type":"array","maxItems":8,"items":{"type":"string","minLength":36,"maxLength":36}});
-    props["shape"] = json!({"type":"string","enum":["direct","sequential","coupled","parallel"]});
+    props["after"] = json!({"type":"array","description":"Run IDs that must finish before this work starts.","maxItems":8,"items":{"type":"string","minLength":36,"maxLength":36,"description":"One prerequisite Run ID."}});
+    props["shape"] = json!({"type":"string","enum":["direct","sequential","coupled","parallel"],"description":"Execution shape: direct (one owner), sequential (ordered steps), coupled (one owner for shared files), or parallel (independent projects)."});
     props["parallel"] = json!({"type":"array","maxItems":3,"items":peer,"description":"Additional independent local projects only, each with distinct ownership. No dependencies."});
     item
 }

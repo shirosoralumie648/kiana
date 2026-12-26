@@ -19,14 +19,14 @@ pub use manager::{ContextManager, ManagerInput, ManagerUsage};
 /// The host independently validates the typed proposal and binding.
 pub(crate) fn tool_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","additionalProperties":false,"required":["action"],
-    "properties":{"action":{"type":"string","enum":["peek","propose"]},
-        "base":{"type":"string","maxLength":64},
-        "changes":{"type":"array","maxItems":4,"items":{"type":"object","additionalProperties":false,
+    "properties":{"action":{"type":"string","enum":["peek","propose"],"description":"peek lists editable replies and returns a base token; propose submits changes for review."},
+        "base":{"type":"string","maxLength":64,"description":"Base token returned by peek. Required for propose."},
+        "changes":{"type":"array","maxItems":4,"description":"Ordered proposed edits; required for propose. At most 4 changes.","items":{"type":"object","additionalProperties":false,"description":"One proposed edit to earlier PM replies.",
             "required":["op","targets","reason"],"properties":{
-                "op":{"type":"string","enum":["delete","rewrite","merge","pin"]},
-                "targets":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","maxLength":64}},
-                "text":{"type":"string","maxLength":4096},
-                "reason":{"type":"string","minLength":1,"maxLength":160}
+                "op":{"type":"string","enum":["delete","rewrite","merge","pin"],"description":"Edit operation: delete, rewrite, merge, or pin."},
+                "targets":{"type":"array","minItems":1,"maxItems":4,"description":"Ordered reply IDs to edit. Rewrite uses one; merge and pin combine 1-4 targets.","items":{"type":"string","maxLength":64,"description":"One editable reply ID returned by peek."}},
+                "text":{"type":"string","maxLength":4096,"description":"Replacement text for rewrite or merge; optional for other operations."},
+                "reason":{"type":"string","minLength":1,"maxLength":160,"description":"Short reason shown to the user for this change."}
             }}}}})
 }
 

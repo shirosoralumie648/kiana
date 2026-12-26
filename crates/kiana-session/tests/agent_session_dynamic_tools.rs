@@ -336,7 +336,7 @@ async fn returns_source_metadata_for_sdk_custom_tools() {
 }
 
 #[tokio::test]
-async fn keeps_custom_tools_active_but_omits_them_from_available_tools_without_prompt_snippet() {
+async fn keeps_custom_tools_active_and_lists_them_without_prompt_snippet() {
     run(async {
         let _engine = install_engine();
         let temp = tempfile::tempdir().expect("temp");
@@ -374,7 +374,7 @@ async fn keeps_custom_tools_active_but_omits_them_from_available_tools_without_p
                 .get_active_tool_names()
                 .contains(&"hidden_tool".to_string())
         );
-        assert!(!session.system_prompt().contains("hidden_tool"));
+        assert!(session.system_prompt().contains("\n- hidden_tool\n"));
         assert!(
             !session
                 .system_prompt()
@@ -434,6 +434,75 @@ async fn get_tool_definition_flushes_tools_registered_by_an_extension_command() 
             .expect("late tool definition");
         assert_eq!(definition.name, "late_tool");
         assert_eq!(definition.description, "Registered late");
+        session.dispose();
+    })
+    .await;
+}
+
+fn assert_parameter_descriptions(tool: &str, schema: &serde_json::Value, path: &str) {
+    if let Some(properties) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (name, property) in properties {
+            let child = format!("{path}.{name}");
+            let description = property
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                !description.trim().is_empty(),
+                "{tool}: parameter {child} is missing a non-empty description"
+            );
+            assert_parameter_descriptions(tool, property, &child);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        let child = format!("{path}[]");
+        let description = items
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{tool}: array items {child} are missing a non-empty description"
+        );
+        assert_parameter_descriptions(tool, items, &child);
+    }
+    for keyword in ["oneOf", "anyOf", "allOf"] {
+        if let Some(variants) = schema.get(keyword).and_then(serde_json::Value::as_array) {
+            for (index, variant) in variants.iter().enumerate() {
+                assert_parameter_descriptions(tool, variant, &format!("{path}.{keyword}[{index}]"));
+            }
+        }
+    }
+    if let Some(additional) = schema
+        .get("additionalProperties")
+        .filter(|value| value.is_object())
+    {
+        assert_parameter_descriptions(tool, additional, &format!("{path}.additionalProperties"));
+    }
+}
+
+#[tokio::test]
+async fn default_visible_tools_describe_every_parameter() {
+    run(async {
+        let _engine = install_engine();
+        let temp = tempfile::tempdir().expect("temp");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let agent_dir = temp.path().join("agent").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&agent_dir).expect("agent");
+        let session = create_session(&cwd, &agent_dir, Vec::new(), Vec::new()).await;
+        let tools = session.get_all_tools();
+        for name in ["read", "bash", "edit", "write", "task", "AskUserQuestion"] {
+            assert!(
+                tools.iter().any(|tool| tool.name == name),
+                "default visible tools are missing {name}"
+            );
+        }
+        for tool in &tools {
+            assert_parameter_descriptions(&tool.name, &tool.parameters, &tool.name);
+        }
         session.dispose();
     })
     .await;

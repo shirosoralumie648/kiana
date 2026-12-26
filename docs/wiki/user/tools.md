@@ -151,6 +151,14 @@ kiana --tools +find,-bash
 可以排除其中某项。宿主还须提供派工能力，具体调用继续按权限和 Work 状态检查。
 接续已有工作需要相应的持久 Work 记录。见[子代理](subagents.md)。
 
+`task` 的参数说明随调用角色和宿主能力变化，模型只会看到当前可用的字段：
+
+- 普通 Agent 只看到通用字段（`description`、`prompt`、`subagent_type`、`thoroughness`、`resumable`、`acceptance_criteria`，以及可用时的 `run_in_background`），不暴露 Work 专用的 `work_id`、`final_submission` 和 `sub_pm`，schema 中也不会出现 “Project PM only” 说明。
+- `run_in_background` 只在 `continuity.background` 提供后台任务管理器时出现；关闭后台任务时不展示该参数。
+- Project PM 额外看到 `work_id`、`final_submission` 与 `sub_pm`（含 `worker`、`token_budget`），并且 `acceptance_criteria` 必填。
+- `acceptance_criteria` 对普通 Agent 可选：只读助手（`explore`、`plan`、`reviewer`）和无自动检查条件的任务可以省略，结果记为 `Unverified` 而不是失败；Project PM 派工仍必须提供非空验收标准。
+- `task_send`、`task_wait`、`task_interrupt`、`task_resume` 的定位和消息/超时/提示参数也都有说明，`task_wait` 超时后任务仍可继续。
+
 ## Web 工具
 
 `web-tools` 内联扩展默认激活 `web_fetch`，并在至少一个搜索引擎具备凭据时默认激活 `web_search`。抓取参数、域级权限和搜索引擎配置见 [Web 工具指南](web.md)。
