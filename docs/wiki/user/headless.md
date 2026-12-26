@@ -68,7 +68,7 @@ ACP 启动命令中省略位置提示词和 `@文件`，并省略 `--input-forma
 - 以下参数错误在读取 stdin、打开会话或调用模型之前失败：退出码为 `2`（不是 `1` 或 `5`），stdout 为 0 字节，stderr 含 `Error` 与 `--recover`，模型请求为 0，磁盘零写入：非法值或重复 `--recover`、缺少 `--continue`、与 `--resume`/`-r`、`--session`/`--session-id`、`--fork`、`--worktree`、`--ephemeral`、`--serve`/`--serve-control`、`@文件`、位置消息、`--input-format stream-json`、`--mode rpc`/`--mode acp`/`--acp`、`--settings -`、`--api-key-stdin` 同时使用。
 - 无事可做的 `--recover discard`（当前没有待恢复中断，或已经 discard 过）和无事可做的 `--recover continue`（没有待恢复中断）：退出 `0`，stderr 为空（不写中断警告，也不启动 cron），`.jsonl` 字节不变，模型调用为 0。stdout 按输出格式输出：默认 `text` 为 0 字节；`--output-format json` 和 `--output-format stream-json` 都输出恰好一行紧凑 ResultObject JSON 并带一个 `\n`（不写 session 头或事件行），含 `"type":"result"`、`"result":""`、`"num_turns":0` 以及当前会话 `session_id`。
 - `--recover discard` 遇到待恢复中断时：幂等追加一条 `DISMISSED` 记录（数据为上次消息 id 字符串），不调用模型、不发请求，按上面无事可做的 stdout 规则输出并以 `0` 退出。
-- `--recover continue` 遇到待恢复中断时：先核对步骤状态并装载续跑守卫、按正常上下文继续上次任务（提示词与交互模式「继续」一致），随后完全走常规无头输出、权限与退出码路径。需要 Ask 审批的操作若未加 `--yes` 会按普通无头权限拒绝处理（不会因为没有交互界面而崩溃，也不会自动放行）；已完成与结果未知的写入/命令同样受「先核对、不盲目重做」守卫约束。若准备续跑时会话持久化失败，退出 `1`，stderr 以 `Error` 开头说明原因，模型请求为 0。
+- `--recover continue` 遇到待恢复中断时：先核对步骤状态并装载续跑守卫、按正常上下文继续上次任务（提示词与交互模式「继续」一致），随后完全走常规无头输出、权限与退出码路径。需要 Ask 审批的操作若未加 `--yes` 会按普通无头权限拒绝处理（不会因为没有交互界面而崩溃，也不会自动放行）；已完成与结果未知的写入/命令同样受「先核对、不盲目重做」守卫约束，工具参数被扩展或审批改写后按最终参数重新核对，未改写的调用不重复计入结果未知的预算。若准备续跑时会话持久化失败，退出 `1`，stderr 以 `Error` 开头说明原因，模型请求为 0。
 
 `/restore` 是启用 checkpoints 后可用的文本模式恢复入口。
 

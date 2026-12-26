@@ -73,10 +73,11 @@ const interruptionFor = (id) => ({
   steps: [],
 });
 
-async function open(t, { recoverError } = {}) {
+async function open(t, { recoverError, failAfterRecover } = {}) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'kiana-recover-')));
   recoveryPrompts.length = 0;
   infoMessages.length = 0;
+  vscode.workspace.textDocuments.length = 0;
   let stream;
   const host = {
     seq: 0,
@@ -86,26 +87,44 @@ async function open(t, { recoverError } = {}) {
     promptCalls: 0,
     snapshots: 0,
     recoverError,
+    failAfterRecover,
+    failNext: undefined,
+    turn: null,
+    events: [],
+    reviewFiles: [],
+    reviewStarts: 0,
+    reviewFinishes: 0,
+    afterContinue: undefined,
   };
   const view = () => ({
     session_id: host.sessionId,
     watermark_seq: host.seq,
     incomplete: false,
-    active_turn: null,
+    active_turn: host.turn,
     approvals: [],
     focus: { resolution: 'none', focus_epoch: 3 },
     interruption: host.interruption,
   });
   const rpcMethods = [];
+  const calls = [];
+  const fail = (method) => {
+    if (host.failNext !== method) return;
+    host.failNext = undefined;
+    throw Object.assign(new Error(method + ' failed'), { code: 'E_UNAVAILABLE' });
+  };
   const rpc = {
     hello: () => ({ protocol: 1 }),
     'foreground.snapshot': () => {
       host.snapshots++;
+      fail('foreground.snapshot');
       return view();
     },
     'session.planning.get': () => null,
     'config.get': () => ({ values: { editor: [] }, version: 1 }),
-    'sessions.messages': () => ({ items: [] }),
+    'sessions.messages': () => {
+      fail('sessions.messages');
+      return { items: [] };
+    },
     'session.prompt': () => {
       host.promptCalls++;
       return {};
@@ -117,8 +136,11 @@ async function open(t, { recoverError } = {}) {
       if (action === 'discard') host.interruption = null;
       if (action === 'restart') {
         host.interruption = null;
+        host.failNext = host.failAfterRecover;
         return { accepted: true, applied: true, action, draft: original };
       }
+      host.interruption = null;
+      host.afterContinue?.();
       return { accepted: true, applied: true, action, turn_id: 'turn-recover' };
     },
   };
@@ -126,6 +148,15 @@ async function open(t, { recoverError } = {}) {
     '/api/v1/spaces': [{ space_id: 'space', root_path: root }],
     '/api/v1/models/active': { configured: true, provider: 'p', model_id: 'm' },
     '/extension/ui/pending': { requests: [] },
+    '/events/latest': () => ({ events: host.events }),
+    '/api/v1/spaces/space/review/start': () => {
+      host.reviewStarts++;
+      return { turn: 'r' + host.reviewStarts };
+    },
+    '/api/v1/spaces/space/review/finish': () => {
+      host.reviewFinishes++;
+      return { files: host.reviewFiles, preexisting: {}, incomplete: false, git: true };
+    },
   };
   const server = createServer(async (request, response) => {
     let raw = '';
@@ -138,7 +169,12 @@ async function open(t, { recoverError } = {}) {
       return;
     }
     const call = url.pathname === '/rpc' ? JSON.parse(raw) : undefined;
-    if (call) rpcMethods.push(call.method);
+    if (call) {
+      rpcMethods.push(call.method);
+      calls.push('rpc:' + call.method);
+    } else if (url.pathname.includes('/review/')) {
+      calls.push('rest:' + url.pathname.split('/').pop());
+    }
     let body;
     if (call) {
       try {
@@ -147,7 +183,8 @@ async function open(t, { recoverError } = {}) {
         body = { error: { code: err.code || 'E_INTERNAL', message: err.message } };
       }
     } else {
-      body = rest[url.pathname];
+      const entry = rest[url.pathname];
+      body = typeof entry === 'function' ? entry() : entry;
     }
     response.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(body ?? {}));
@@ -174,6 +211,7 @@ async function open(t, { recoverError } = {}) {
     stream?.end();
     server.closeAllConnections();
     server.close();
+    vscode.workspace.textDocuments.length = 0;
     rmSync(root, { recursive: true, force: true });
   });
   await project.safe(() => project.connect());
@@ -182,9 +220,11 @@ async function open(t, { recoverError } = {}) {
     'Recovery prompt did not appear after connecting',
   );
   return {
+    root,
     host,
     project,
     rpcMethods,
+    calls,
     state: () => state,
     prompt: () => recoveryPrompts[0],
     infoMessages,
@@ -234,6 +274,90 @@ test('continue choice only calls session.recover continue and never session.prom
   assert.ok(!ctx.rpcMethods.includes('session.prompt'));
 });
 
+test('continue captures a review baseline before recover and collects after the recovered turn ends', async (t) => {
+  const ctx = await open(t);
+  const dirty = { isDirty: true, uri: { scheme: 'file' }, fileName: join(ctx.root, 'dirty.txt') };
+  vscode.workspace.textDocuments.push(dirty);
+  ctx.host.reviewFiles = [
+    {
+      path: 'edited.txt',
+      status: 'modified',
+      kind: 'text',
+      etag: 'etag-edited',
+      restorable: true,
+      preexisting: false,
+    },
+    {
+      path: 'dirty.txt',
+      status: 'modified',
+      kind: 'text',
+      etag: 'etag-dirty',
+      restorable: true,
+      preexisting: false,
+    },
+  ];
+  ctx.host.afterContinue = () => {
+    dirty.isDirty = false;
+    ctx.host.turn = { turn_id: 'turn-recover' };
+    ctx.host.events.push(
+      {
+        type: 'workspace.fs_changed',
+        space_id: 'space',
+        op: 'write',
+        path: 'edited.txt',
+        seq: 1,
+        etag: 'etag-edited',
+        source: 'agent',
+      },
+      {
+        type: 'workspace.fs_changed',
+        space_id: 'space',
+        op: 'write',
+        path: 'dirty.txt',
+        seq: 2,
+        etag: 'etag-dirty',
+        source: 'agent',
+      },
+    );
+    ctx.host.seq = 2;
+  };
+  ctx.prompt().resolve('继续');
+  await waitFor(
+    () => ctx.host.recoverCalls.length === 1 && ctx.state().turnId === 'turn-recover',
+    'Recovered turn did not become active',
+  );
+  await delay(20);
+  const startAt = ctx.calls.indexOf('rest:review/start');
+  const recoverAt = ctx.calls.indexOf('rpc:session.recover');
+  assert.ok(startAt >= 0 && startAt < recoverAt, 'review baseline must be captured before session.recover');
+  assert.equal(ctx.host.reviewStarts, 1);
+  assert.equal(ctx.host.reviewFinishes, 0, 'baseline must stay pending while the recovered turn is active');
+  assert.deepEqual(ctx.state().reviewTurns, []);
+  assert.equal(ctx.state().busy, true);
+
+  ctx.host.turn = null;
+  await ctx.refresh();
+  await waitFor(() => ctx.state().reviewTurns?.length === 1, 'Recovered changes were not collected');
+  assert.equal(ctx.host.reviewStarts, 1);
+  assert.equal(ctx.host.reviewFinishes, 1);
+  assert.ok(ctx.calls.indexOf('rest:review/finish') > recoverAt, 'review must finish after recover');
+  assert.equal(ctx.host.recoverCalls[0].action, 'continue');
+  assert.equal(ctx.host.promptCalls, 0);
+  assert.ok(!ctx.rpcMethods.includes('session.prompt'));
+  const changes = ctx.state().changes;
+  const edited = changes.find((item) => item.path === 'edited.txt');
+  const dirtyChange = changes.find((item) => item.path === 'dirty.txt');
+  assert.ok(edited && dirtyChange);
+  assert.equal(edited.source, 'agent');
+  assert.equal(edited.restorable, true);
+  assert.equal(dirtyChange.source, 'agent');
+  assert.equal(
+    dirtyChange.restorable,
+    false,
+    'dirty documents at baseline must stay excluded after they are saved',
+  );
+});
+
 test('restart choice puts returned draft in unsent input without sending or extra recover', async (t) => {
   const ctx = await open(t);
   ctx.prompt().resolve('重新来');
@@ -244,6 +368,28 @@ test('restart choice puts returned draft in unsent input without sending or extr
   assert.equal(ctx.state().unsent.text, original);
   assert.equal(ctx.host.promptCalls, 0);
   assert.equal(ctx.host.recoverCalls.length, 1);
+});
+
+test('restart delivers the returned draft even when the follow-up refresh fails', async (t) => {
+  for (const method of ['foreground.snapshot', 'sessions.messages']) {
+    const ctx = await open(t, { failAfterRecover: method });
+    ctx.prompt().resolve('重新来');
+    await waitFor(
+      () => ctx.state().unsent?.text === original && ctx.state().error.includes('Host 暂时不可用'),
+      `${method} failure stranded the restart draft`,
+    );
+    assert.equal(ctx.host.recoverCalls.length, 1);
+    assert.equal(ctx.host.recoverCalls[0].action, 'restart');
+    assert.equal(ctx.host.promptCalls, 0);
+    assert.equal(ctx.host.reviewStarts, 0);
+    assert.equal(recoveryPrompts.length, 1);
+    await ctx.refresh();
+    await delay(80);
+    assert.equal(ctx.state().unsent?.text, original, 'refresh must not clear the returned draft');
+    assert.equal(ctx.host.recoverCalls.length, 1, 'recovery must not be sent twice');
+    assert.equal(recoveryPrompts.length, 1, 'dismissed interruption must not prompt again');
+    await ctx.project.close();
+  }
 });
 
 test('stale dialog after switching to s2 sends zero session.recover for both discard and continue', async (t) => {

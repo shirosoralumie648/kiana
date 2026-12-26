@@ -64,14 +64,15 @@ impl Core {
             Ok(allow) => allow,
             Err(result) => return Some(result),
         };
+        let mut guarded_args = context.args.get();
         if parent_tool_call_id.is_none()
             && let Some(reason) =
-                self.interrupted_repeat_block(&context.tool_call.name, &context.args.get())
+                self.interrupted_repeat_block(&context.tool_call.name, &guarded_args)
         {
             return Some(blocked_tool_result(reason));
         }
 
-        let pre_extension_args = context.args.get();
+        let pre_extension_args = guarded_args.clone();
         let provenance_parent = parent_tool_call_id.clone();
         let extension_result = self
             .extension_before_tool_call(&context, parent_tool_call_id)
@@ -88,10 +89,22 @@ impl Core {
                 return Some(result);
             }
         }
+        if parent_tool_call_id.is_none()
+            && let Some(result) =
+                self.recheck_rewritten_interruption_args(&context, &mut guarded_args)
+        {
+            return Some(result);
+        }
 
         if let Some(result) = self
             .permission_before_tool_call(&context, hook_allow, signal)
             .await
+        {
+            return Some(result);
+        }
+        if parent_tool_call_id.is_none()
+            && let Some(result) =
+                self.recheck_rewritten_interruption_args(&context, &mut guarded_args)
         {
             return Some(result);
         }
@@ -121,6 +134,23 @@ impl Core {
         }
 
         extension_result
+    }
+
+    /// Recheck the interruption repeat guard after a hook, extension, or approval
+    /// rewrites arguments. Unchanged invocations were already checked and must not
+    /// consume another unknown-operation attempt.
+    fn recheck_rewritten_interruption_args(
+        &self,
+        context: &BeforeToolCallContext,
+        guarded_args: &mut JsonValue,
+    ) -> Option<BeforeToolCallResult> {
+        let args = context.args.get();
+        if args == *guarded_args {
+            return None;
+        }
+        *guarded_args = args.clone();
+        self.interrupted_repeat_block(&context.tool_call.name, &args)
+            .map(blocked_tool_result)
     }
 
     async fn pre_tool_hook_with_safety_floor(

@@ -18,7 +18,7 @@ use crate::v3_control::{
 };
 
 pub(super) fn interruption_projection(session: &AgentSession) -> Value {
-    if session.durable_work_store().is_some() {
+    if session.is_work_session() {
         return Value::Null;
     }
     let Some(task) = session.interrupted_task() else {
@@ -59,7 +59,7 @@ impl LiveAdapter {
             return Err(wire_error(ErrorCode::InvalidParams));
         }
         let session = self.session()?;
-        if session.durable_work_store().is_some() {
+        if session.is_work_session() {
             return Err(wire_error(ErrorCode::InvalidParams));
         }
         if req.session_id != session.session_id() {

@@ -76,6 +76,19 @@ impl AgentSession {
         self.core.prompt_mode()
     }
 
+    /// True when the current branch is a Work conversation (an active Work,
+    /// PM Home, or another Work role) rather than an ordinary Agent chat.
+    ///
+    /// A durable Work store can also be configured for Agent sessions by the
+    /// local Host, so capability alone does not identify a Work session.
+    pub fn is_work_session(&self) -> bool {
+        use kiana_resources::system_prompt::PromptMode;
+        matches!(
+            self.prompt_mode(),
+            PromptMode::WorkMasterPm | PromptMode::WorkSubPm | PromptMode::IndependentVerifier
+        )
+    }
+
     /// True only for a personal PM conversation without an active Work.
     pub fn on_pm_home(&self) -> bool {
         self.core.on_pm_home()

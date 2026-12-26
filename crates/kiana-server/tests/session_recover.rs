@@ -135,6 +135,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new(work_store: bool, interrupted: bool, with_steps: bool) -> Self {
+        Self::with_continuity(false, work_store, interrupted, with_steps).await
+    }
+
+    async fn local_host(interrupted: bool, with_steps: bool) -> Self {
+        Self::with_continuity(true, true, interrupted, with_steps).await
+    }
+
+    async fn with_continuity(
+        local_host: bool,
+        work_store: bool,
+        interrupted: bool,
+        with_steps: bool,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!("kiana-session-recover-{}", Uuid::new_v4()));
         let cwd = root.join("project");
         let agent = root.join("agent");
@@ -160,10 +173,15 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let mut continuity = ContinuityOptions::new(root.join("state"));
-        continuity.background = false;
-        continuity.checkpoints = false;
-        continuity.work = work_store;
+        let continuity = if local_host {
+            ContinuityOptions::local_host(root.join("state"))
+        } else {
+            let mut continuity = ContinuityOptions::new(root.join("state"));
+            continuity.background = false;
+            continuity.checkpoints = false;
+            continuity.work = work_store;
+            continuity
+        };
 
         let session = create_agent_session(CreateAgentSessionOptions {
             cwd: Some(cwd_str.clone()),
@@ -391,6 +409,11 @@ async fn session_recover_work_session_is_rejected_and_snapshot_is_null() {
         .run_until(async {
             let fx = Fixture::new(true, true, false).await;
             assert!(fx.session.durable_work_store().is_some());
+            fx.session.work_engine().open_pm_home().unwrap();
+            assert!(
+                fx.session.is_work_session(),
+                "PM Home is a Work conversation"
+            );
             let snap = fx.snapshot().await;
             assert_eq!(snap["result"]["interruption"], Value::Null, "{snap}");
 
@@ -401,6 +424,54 @@ async fn session_recover_work_session_is_rejected_and_snapshot_is_null() {
             let discard = fx.recover("discard", None, "work-discard").await;
             assert_eq!(discard["error"]["code"], "E_INVALID_PARAMS");
             assert_eq!(fx.model_calls.load(Ordering::SeqCst), 0);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn session_recover_local_host_agent_session_is_visible_and_recoverable() {
+    LocalSet::new()
+        .run_until(async {
+            let fx = Fixture::local_host(true, false).await;
+            assert!(
+                fx.session.durable_work_store().is_some(),
+                "local Host configures a durable Work store"
+            );
+            assert!(
+                !fx.session.is_work_session(),
+                "an ordinary Agent conversation is not a Work session"
+            );
+
+            let snap = fx.snapshot().await;
+            let interruption = &snap["result"]["interruption"];
+            assert_eq!(interruption["v"], 1, "{snap}");
+            assert_eq!(interruption["original"], ORIGINAL);
+            let last = fx.last_message();
+            assert_eq!(interruption["last_message"], last);
+
+            let reply = fx
+                .recover("continue", Some(&last), "local-agent-continue")
+                .await;
+            assert_eq!(reply["result"]["accepted"], true, "{reply}");
+            assert_eq!(reply["result"]["applied"], true);
+            assert!(
+                reply["result"]["turn_id"]
+                    .as_str()
+                    .is_some_and(|turn| !turn.is_empty()),
+                "{reply}"
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fx.model_calls.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("model stream function should be entered once");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fx.model_calls.load(Ordering::SeqCst), 1);
+
+            fx.finish_turn.notify_waiters();
+            tokio::task::yield_now().await;
         })
         .await;
 }

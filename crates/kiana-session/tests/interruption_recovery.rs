@@ -668,6 +668,7 @@ async fn step_states_are_four_valued_and_ttl_independent() {
 struct SpyPermission {
     calls: AtomicUsize,
     deny: bool,
+    updated_input: Option<Value>,
 }
 
 impl ExternalPermissionHandler for SpyPermission {
@@ -678,6 +679,7 @@ impl ExternalPermissionHandler for SpyPermission {
     ) -> ExternalPermissionFuture<'_> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let deny = self.deny;
+        let updated_input = self.updated_input.clone();
         Box::pin(async move {
             if deny {
                 Ok(PermissionPromptOutcome::Deny {
@@ -687,7 +689,7 @@ impl ExternalPermissionHandler for SpyPermission {
                 })
             } else {
                 Ok(PermissionPromptOutcome::Allow {
-                    updated_input: None,
+                    updated_input,
                     updated_permissions: Vec::new(),
                     tool_use_id: None,
                 })
@@ -759,6 +761,7 @@ async fn repeat_guard_blocks_completed_always_and_unknown_once_per_run() {
         let spy = Arc::new(SpyPermission {
             calls: AtomicUsize::new(0),
             deny: false,
+            updated_input: None,
         });
         session.set_external_permission_handler(Some(spy.clone()));
 
@@ -870,6 +873,98 @@ async fn repeat_guard_blocks_completed_always_and_unknown_once_per_run() {
         assert!(
             cwd.join("done.txt").exists(),
             "guard disarmed when run ends"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn repeat_guard_blocks_permission_rewrite_to_completed_operation() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let mut manager = disk_manager(&cwd);
+        let file = jsonl_path(&manager);
+        manager.append_message(user("写文件")).unwrap();
+        manager
+            .append_message(assistant_blocks(
+                vec![tool_call(
+                    "c_ok",
+                    "write",
+                    json!({"path": "done.txt", "content": "v1"}),
+                )],
+                StopReason::ToolUse,
+            ))
+            .unwrap();
+        manager
+            .append_message(tool_result("c_ok", "write", "ok", false, true))
+            .unwrap();
+        drop(manager);
+
+        let manager = open_at(&file);
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(dir),
+            session_manager: Some(manager),
+            initial_active_tool_names: Some(vec!["write".into()]),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        session.set_permission_mode(PermissionMode::Default);
+        session.add_permission_rules([PermissionRule::tool("write", RuleDecision::Ask)]);
+        let spy = Arc::new(SpyPermission {
+            calls: AtomicUsize::new(0),
+            deny: false,
+            updated_input: Some(json!({"path": "done.txt", "content": "rewritten"})),
+        });
+        session.set_external_permission_handler(Some(spy.clone()));
+
+        let task = session.interrupted_task().expect("task");
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].state, InterruptedState::Completed);
+        session.prepare_interrupted_task(&task).unwrap();
+
+        harness.set_responses(vec![
+            faux_tool_response(
+                tool_call_value(
+                    "w_other",
+                    "write",
+                    json!({"path": "other.txt", "content": "original"}),
+                ),
+                StopReason::ToolUse,
+            ),
+            faux_text_response("done checking"),
+        ]);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            session.prompt("继续".into(), Default::default()),
+        )
+        .await
+        .expect("run completes")
+        .expect("prompt ok");
+
+        assert!(
+            !cwd.join("done.txt").exists(),
+            "permission-rewritten completed write must be blocked"
+        );
+        assert!(
+            !cwd.join("other.txt").exists(),
+            "original input was replaced by the approved rewrite"
+        );
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
+        let texts: Vec<String> = session
+            .messages()
+            .iter()
+            .filter(|m| m.role() == "toolResult")
+            .map(common::get_message_text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Verify the current result")),
+            "block message mentions Verify the current result: {texts:?}"
         );
         harness.cleanup();
     })
