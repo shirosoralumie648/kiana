@@ -8,8 +8,10 @@ import os
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -247,6 +249,37 @@ def make_pdf(content_ops: bytes) -> bytes:
     return bytes(out)
 
 
+def fake_poppler_dir(root: Path) -> Path:
+    """Small Poppler stand-ins so the PDF CLI test still exercises Kiana without poppler-utils."""
+    bin_dir = root / "fake-poppler"
+    bin_dir.mkdir()
+    (bin_dir / "page.png").write_bytes(sample_png())
+    scripts = {
+        "pdfinfo": "print('Pages: 1')\n",
+        "pdftotext": (
+            "import sys\n"
+            "data = open(sys.argv[-2], 'rb').read()\n"
+            "text = 'Hello PDF AlphaBeta 244\\n\\f' if b'Hello PDF AlphaBeta 244' in data else '\\f'\n"
+            "sys.stdout.write(text)\n"
+        ),
+        "pdftoppm": (
+            "import os, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            "start = int(args[args.index('-f') + 1])\n"
+            "end = int(args[args.index('-l') + 1])\n"
+            "prefix = args[-1]\n"
+            "source = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'page.png')\n"
+            "for page in range(start, end + 1):\n"
+            "    shutil.copyfile(source, f'{prefix}-{page}.png')\n"
+        ),
+    }
+    for name, body in scripts.items():
+        script = bin_dir / name
+        script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        script.chmod(0o755)
+    return bin_dir
+
+
 def has_image_part(value) -> bool:
     if isinstance(value, dict):
         if value.get("type") in ("image", "image_url"):
@@ -449,8 +482,11 @@ class ImageInputTest(unittest.TestCase):
         )
         (self.project / "scan.pdf").write_bytes(make_pdf(b""))
 
+        path = os.environ["PATH"]
+        if not all(shutil.which(tool) for tool in ("pdfinfo", "pdftotext", "pdftoppm")):
+            path = f"{fake_poppler_dir(root)}{os.pathsep}{path}"
         self.env = dict(
-            PATH=os.environ["PATH"],
+            PATH=path,
             HOME=str(root),
             USERPROFILE=str(root),
             LANG="C.UTF-8",
