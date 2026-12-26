@@ -69,7 +69,7 @@ kiana --app work / kiana work --classic → 独立会话视图
 
 [模型面板](../../crates/kiana-coding-agent/src/agent_tui/settings.rs)同时处理 `/model` 和 `/effort`。后者聚焦强度行。面板按模型能力列出可选档位，`←→` 调整，`Tab` 切换保存范围。保存范围按当前语言两个选项文案的实际宽度排版：放得下时并列显示「仅本会话 / 设为默认」，放不下时收成单开关 `Tab · …`，整行可点。提交时重新核对目录，选择「设为默认」后通过会话调用 [set_default_model_with_thinking](../../crates/kiana-config/src/settings/manager_model.rs) 一起保存渠道、型号和逐模型强度。Work、经典界面和非交互式命令保留各自的入口。
 
-[计划编辑](../../crates/kiana-coding-agent/src/agent_tui/plan.rs)持有打开时的版本快照。保存前检测版本是否变化。计划审批走[专用请求](../../crates/kiana-server/src/rpc_mode/ui/plan.rs)，由会话核对版本和有效期。用户可继续规划或批准当前版本。普通审批允许显式选择自动编辑，严格模式和进入计划前只读的会话不提供该选项。预选项取自 `planning.approval.defaultChoice`，严格模式固定预选继续规划。普通 RPC 的交互格式不变。退出时取消未决请求、停止活跃回合、恢复终端并收束运行时。
+[计划编辑](../../crates/kiana-coding-agent/src/agent_tui/plan.rs)持有打开时的版本快照。保存前检测版本是否变化。计划审批走[专用请求](../../crates/kiana-server/src/rpc_mode/ui/plan.rs)，由会话核对版本和有效期。用户可继续规划或批准当前版本。普通审批允许显式选择自动编辑，严格模式和进入计划前只读的会话不提供该选项。预选项取自 `planning.approval.defaultChoice`，严格模式固定预选继续规划。普通 RPC 的交互格式不变。回合正常结束但计划仍有未完成步骤时，界面提示「计划还有 N 步没完成」，会话同时发出同文案的 info 事件。退出时取消未决请求、停止活跃回合、恢复终端并收束运行时。
 
 ### 个人工作台
 

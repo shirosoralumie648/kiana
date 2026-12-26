@@ -27,6 +27,8 @@ mod plan_approval;
 mod plan_file;
 #[path = "plan_prompt.rs"]
 pub(super) mod plan_prompt;
+#[path = "plan_reminder.rs"]
+pub(super) mod plan_reminder;
 
 pub(super) const UPDATE_PLAN_NAME: &str = "update_plan";
 pub(super) const TODO_WRITE_NAME: &str = "TodoWrite";

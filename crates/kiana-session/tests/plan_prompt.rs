@@ -8,12 +8,16 @@ use common::{
     Harness, HarnessOptions, create_harness, run, settings_from_json, simple_tool_definition,
 };
 use indexmap::IndexMap;
-use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
-use kiana_ai::types::{Message, SystemMessage, UserContent};
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
+};
+use kiana_ai::types::{AssistantContentBlock, Message, StopReason, SystemMessage, UserContent};
 use kiana_ai::utils::{text::get_system_message_text, transcript::get_current_system_message};
 use kiana_ext_api::system_prompt::BuildSystemPromptOptions;
 use kiana_resources::system_prompt::build_system_prompt_sections;
-use kiana_session::agent_session::{PlanStep, PlanStepStatus, PromptOptions, SessionPlanState};
+use kiana_session::agent_session::{
+    AgentSessionEvent, PlanStep, PlanStepStatus, PromptOptions, SessionPlanState,
+};
 use serde_json::json;
 
 fn plan(active: bool) -> SessionPlanState {
@@ -328,4 +332,227 @@ fn planning_section_name_uses_the_existing_section_validation() {
             .name,
         "Planning!"
     );
+}
+
+fn completed_plan() -> SessionPlanState {
+    SessionPlanState {
+        plan_mode: true,
+        steps: plan(true)
+            .steps
+            .into_iter()
+            .map(|mut step| {
+                step.status = PlanStepStatus::Completed;
+                step
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn reminder_texts(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => match &user.content {
+                UserContent::Text(text) if text.starts_with("<plan-reminder ") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn captured_step(
+    captured: &Arc<Mutex<Vec<Vec<Message>>>>,
+    tool_call: bool,
+    call_index: usize,
+) -> FauxResponseStep {
+    let captured = Arc::clone(captured);
+    FauxResponseStep::message_factory(move |input| {
+        let messages = input.context.as_context().messages.clone();
+        captured.lock().unwrap().push(messages);
+        async move {
+            if tool_call {
+                faux_assistant_message(
+                    AssistantContentBlock::ToolCall(faux_tool_call(
+                        "ping",
+                        [("n".to_string(), json!(call_index))].into(),
+                    )),
+                    FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::ToolUse),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                faux_assistant_message("done", Default::default())
+            }
+        }
+    })
+}
+
+async fn ping_harness() -> Harness {
+    let mut ping = simple_tool_definition("ping", "Ping", None);
+    ping.default_active = Some(true);
+    create_harness(HarnessOptions {
+        custom_tools: vec![ping],
+        ..Default::default()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stale_plan_reminds_once_then_wraps_up_once() {
+    run(async {
+        let harness = ping_harness().await;
+        harness.session.set_plan_state(plan(true));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut responses = Vec::new();
+        for index in 0..14 {
+            responses.push(captured_step(&captured, true, index));
+        }
+        for _ in 0..2 {
+            responses.push(captured_step(&captured, false, 0));
+        }
+        harness.set_responses(responses);
+        harness
+            .session
+            .prompt("Continue the plan".into(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            16,
+            "stale + wrap-up reminders must not loop"
+        );
+        for (index, request) in requests.iter().enumerate() {
+            let reminders = reminder_texts(request);
+            if index < 8 {
+                assert!(reminders.is_empty(), "unexpected early reminder at {index}");
+                continue;
+            }
+            let expected = if index == 15 { 2 } else { 1 };
+            assert_eq!(reminders.len(), expected, "unexpected reminders at {index}");
+            assert!(reminders[0].starts_with("<plan-reminder kind=\"stale\""));
+            assert!(reminders[0].contains("Replace test fixtures"));
+            assert!(reminders[0].contains("Verify test fixtures"));
+            if index == 15 {
+                assert!(reminders[1].starts_with("<plan-reminder kind=\"wrap-up\""));
+                assert!(reminders[1].contains("Replace test fixtures"));
+                assert!(reminders[1].contains("Verify test fixtures"));
+            }
+        }
+
+        let stale_request = &requests[8];
+        assert!(stale_request.starts_with(&requests[7]));
+        assert_eq!(stale_request.len(), requests[7].len() + 3);
+        assert!(stale_request.last().is_some_and(|message| {
+            matches!(message, Message::User(user)
+                if matches!(&user.content, UserContent::Text(text)
+                    if text.starts_with("<plan-reminder kind=\"stale\"")))
+        }));
+
+        let wrap_up_request = &requests[15];
+        assert!(wrap_up_request.starts_with(&requests[14]));
+        assert_eq!(wrap_up_request.len(), requests[14].len() + 2);
+        let tail = &wrap_up_request[requests[14].len()..];
+        assert!(matches!(
+            &tail[0],
+            Message::Assistant(assistant)
+                if assistant.content.iter().any(|block| matches!(
+                    block,
+                    AssistantContentBlock::Text(text) if text.text == "done"
+                ))
+        ));
+        assert!(matches!(
+            &tail[1],
+            Message::User(user)
+                if matches!(&user.content, UserContent::Text(text)
+                    if text.starts_with("<plan-reminder kind=\"wrap-up\""))
+        ));
+
+        let notices = harness.events_of_type("hook_notification");
+        assert_eq!(notices.len(), 1);
+        assert!(matches!(
+            &notices[0],
+            AgentSessionEvent::HookNotification { message, level, hook_event }
+                if message == "计划还有 2 步没完成"
+                    && level == "info"
+                    && hook_event == "plan_reminder"
+        ));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn topic_change_resets_stale_plan_state() {
+    run(async {
+        let harness = ping_harness().await;
+        harness.session.set_plan_state(plan(true));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![
+            captured_step(&captured, true, 0),
+            captured_step(&captured, false, 0),
+            captured_step(&captured, false, 0),
+        ]);
+        harness
+            .session
+            .prompt("Start the plan".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        harness
+            .session
+            .prompt("Different topic".into(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            3,
+            "new topic must not trigger old plan wrap-up"
+        );
+        for request in &requests {
+            assert!(reminder_texts(request).is_empty());
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_plan_or_finished_plan_adds_no_plan_reminder() {
+    run(async {
+        for finished in [false, true] {
+            let harness = ping_harness().await;
+            if finished {
+                harness.session.set_plan_state(completed_plan());
+            }
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let mut responses = Vec::new();
+            for index in 0..10 {
+                responses.push(captured_step(&captured, true, index));
+            }
+            responses.push(captured_step(&captured, false, 0));
+            harness.set_responses(responses);
+            harness
+                .session
+                .prompt("Keep working".into(), PromptOptions::default())
+                .await
+                .unwrap();
+
+            let requests = captured.lock().unwrap().clone();
+            assert_eq!(requests.len(), 11);
+            for request in &requests {
+                assert!(reminder_texts(request).is_empty());
+            }
+            assert!(harness.events_of_type("hook_notification").is_empty());
+            harness.cleanup();
+        }
+    })
+    .await;
 }

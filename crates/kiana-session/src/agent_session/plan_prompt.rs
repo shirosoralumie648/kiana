@@ -21,13 +21,7 @@ pub(in crate::agent_session) fn update_section(
         options.selected_tools.iter().any(|name| name == tool)
             && !options.hidden_tools.iter().any(|name| name == tool)
     };
-    let tracking_tool = match settings.tracking {
-        PlanTracking::UpdatePlan => Some(UPDATE_PLAN_NAME),
-        PlanTracking::TodoWrite => Some(TODO_WRITE_NAME),
-        PlanTracking::TaskTools => Some(TASK_TOOL_NAME),
-        PlanTracking::Off => None,
-    };
-    let Some(tool) = tracking_tool.filter(|tool| declared(tool)) else {
+    let Some(tool) = tracking_tool(settings).filter(|tool| declared(tool)) else {
         options.sections.shift_remove("planning");
         return;
     };
@@ -62,6 +56,16 @@ pub(in crate::agent_session) fn update_section(
         .insert("planning".into(), section.trim_end().to_owned());
 }
 
+/// 返回当前配置用于跟踪计划的工具名。
+pub(in crate::agent_session) fn tracking_tool(settings: &PlanningSettings) -> Option<&'static str> {
+    match settings.tracking {
+        PlanTracking::UpdatePlan => Some(UPDATE_PLAN_NAME),
+        PlanTracking::TodoWrite => Some(TODO_WRITE_NAME),
+        PlanTracking::TaskTools => Some(TASK_TOOL_NAME),
+        PlanTracking::Off => None,
+    }
+}
+
 /// Emit a note only for a tracking tool this request can actually see.
 /// Plan text is user data and never promoted to system instructions.
 pub(in crate::agent_session) fn reminder(
@@ -69,12 +73,7 @@ pub(in crate::agent_session) fn reminder(
     state: &SessionPlanState,
     declared: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    let tracking = match settings.tracking {
-        PlanTracking::UpdatePlan => UPDATE_PLAN_NAME,
-        PlanTracking::TodoWrite => TODO_WRITE_NAME,
-        PlanTracking::TaskTools => TASK_TOOL_NAME,
-        PlanTracking::Off => return None,
-    };
+    let tracking = tracking_tool(settings)?;
     if !declared(tracking) {
         return None;
     }
