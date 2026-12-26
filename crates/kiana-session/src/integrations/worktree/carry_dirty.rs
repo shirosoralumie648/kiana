@@ -17,7 +17,6 @@ impl ManagedWorktrees<'_> {
         cancel: &CancellationToken,
     ) -> Result<(), GitError> {
         const CARRY_LIMIT: usize = GIT_OUTPUT_LIMIT_BYTES;
-        self.ensure_no_dirty_submodules(CARRY_LIMIT, cancel).await?;
         let patch = tempfile::NamedTempFile::new()?;
         let patch_path = patch
             .path()
@@ -152,6 +151,20 @@ impl ManagedWorktrees<'_> {
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn preflight_carry_dirty(
+        &self,
+        carry_dirty: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        if !carry_dirty {
+            return Ok(());
+        }
+        // 只读预检放在创建目录和 worktree 之前，拒绝时不在源仓库留下 .kiana。
+        self.ensure_no_dirty_submodules(GIT_OUTPUT_LIMIT_BYTES, cancel)
+            .await
+            .map_err(crate::integrations::commands::git_error)
     }
 
     async fn ensure_no_dirty_submodules(

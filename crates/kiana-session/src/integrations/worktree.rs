@@ -231,6 +231,8 @@ impl<'a> ManagedWorktrees<'a> {
             .and_then(|output| output.checked())
             .map_err(git_error)?;
 
+        self.preflight_carry_dirty(options.carry_dirty, cancel)
+            .await?;
         let ownership_dir = self.state.join("ownership");
         ensure_directories(&ownership_dir, true).map_err(fs_error)?;
         let _lock = lock_directory(&ownership_dir).map_err(fs_error)?;
