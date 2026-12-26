@@ -249,9 +249,8 @@ impl AgentSession {
     }
 
     /// 运行一个已准备的子代理。
-    ///
     /// 隔离收尾与 acceptance 判定在 `run_subagent` 内部完成（工作区必须先于
-    /// `Drop` 清理被读取），这里只负责注入生产环境的 stream 函数。
+    /// `Drop` 清理被读取），这里只负责注入遥测与生产环境的 stream 函数。
     pub(super) async fn run_prepared_subagent(
         &self,
         runtime: std::sync::Arc<crate::subagent::SubagentRuntime>,
@@ -259,6 +258,7 @@ impl AgentSession {
         prompt: String,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<crate::subagent::SubagentRunOutcome, crate::subagent::SubagentError> {
+        crate::subagent::runner::telemetry::attach(&self.core.telemetry, &runtime);
         let archive = runtime.parent().archive.clone();
         let stream = self.core.attested_subagent_stream_fn(archive);
         crate::subagent::run_subagent(

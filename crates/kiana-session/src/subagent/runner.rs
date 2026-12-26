@@ -48,6 +48,7 @@ mod events;
 mod isolation_outcome;
 mod limits;
 mod request;
+pub(crate) mod telemetry;
 
 const MAX_STOP_HOOK_RERUNS: usize = 3;
 
@@ -279,11 +280,7 @@ pub async fn run_subagent(
     let (loop_guard, prepare_next_turn) = limits::loop_guard_and_turn_reminder(&runtime);
     let agent = Agent::new(AgentOptions {
         initial_state: Some(state),
-        stream_fn: Some(request::resilient_stream(
-            stream,
-            runtime.output_language().map(str::to_owned),
-            runtime.work_control.get().cloned(),
-        )),
+        stream_fn: Some(telemetry::stream(stream, &runtime)),
         budget: shared_budget,
         // 子 Agent 是独立实例：父会话的凭据解析器（轮换/过期 token）必须一并继承。
         get_api_key: runtime.parent().get_api_key.clone(),
@@ -302,6 +299,7 @@ pub async fn run_subagent(
     })?;
 
     let subscription = events::subscribe(&agent, &runtime);
+    let telemetry_subscription = telemetry::subscribe(&agent, &runtime, &options.model);
 
     let cancel = options.cancel.unwrap_or_default();
     let mut prompt = options.prompt;
@@ -420,6 +418,7 @@ pub async fn run_subagent(
         break (messages, output);
     };
     subscription.unsubscribe();
+    telemetry_subscription.finish().await;
     runtime.worker_tools.close().await;
 
     let terminal = runtime

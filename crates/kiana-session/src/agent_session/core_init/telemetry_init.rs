@@ -20,6 +20,7 @@ fn otlp_environment_configured() -> bool {
 pub(super) fn create(
     settings: &Settings,
     telemetry_override: Option<Arc<SessionTelemetry>>,
+    session_id: &str,
 ) -> (Arc<SessionTelemetry>, bool, Option<LogSinkGuard>) {
     let otlp_settings = telemetry_settings::from_settings(settings);
     let lookup_env = |key: &str| std::env::var(key).ok();
@@ -64,6 +65,10 @@ pub(super) fn create(
             ),
         }
     };
+    if !session_id.is_empty() {
+        // 会话编号写进每个 span 的 `gen_ai.conversation.id`，用来在 OTLP 后端按会话分组。
+        telemetry.set_conversation_id(session_id);
+    }
     let log_sink = (telemetry_settings::log_bridge_enabled(settings)
         && kiana_telemetry::otel::settings::recording_enabled(&otlp_settings, &lookup_env))
     .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));

@@ -751,7 +751,7 @@ mod accessors;
 mod agent_events;
 mod background_events;
 mod checkpoint;
-mod telemetry_stream;
+pub(crate) mod telemetry_stream;
 use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;
 mod ask_user;

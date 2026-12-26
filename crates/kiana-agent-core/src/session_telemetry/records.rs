@@ -2,84 +2,18 @@
 
 use kiana_telemetry::{AttributeValue, SpanAttributes, names};
 
+use super::gen_ai;
 use super::{ApiCallRecord, CompactionRecord, HookRunRecord, SessionTelemetry, ToolCallRecord};
-
-pub(crate) fn api_call_attributes(record: &ApiCallRecord) -> SpanAttributes {
-    let mut attributes = SpanAttributes::new();
-    attributes.insert(
-        "gen_ai.operation.name".into(),
-        AttributeValue::String("chat".into()),
-    );
-    attributes.insert(
-        "gen_ai.provider.name".into(),
-        AttributeValue::String(record.provider.clone()),
-    );
-    attributes.insert(
-        "gen_ai.request.model".into(),
-        AttributeValue::String(record.model.clone()),
-    );
-    if let Some(response_model) = &record.response_model {
-        attributes.insert(
-            "gen_ai.response.model".into(),
-            AttributeValue::String(response_model.clone()),
-        );
-    }
-    if let Some(stop_reason) = &record.stop_reason {
-        attributes.insert(
-            "gen_ai.response.finish_reasons".into(),
-            AttributeValue::String(stop_reason.clone()),
-        );
-    }
-    attributes.insert(
-        "gen_ai.usage.input_tokens".into(),
-        AttributeValue::Number(record.usage.input as f64),
-    );
-    attributes.insert(
-        "gen_ai.usage.output_tokens".into(),
-        AttributeValue::Number(record.usage.output as f64),
-    );
-    attributes.insert(
-        "gen_ai.usage.cache_read.input_tokens".into(),
-        AttributeValue::Number(record.usage.cache_read as f64),
-    );
-    attributes.insert(
-        "gen_ai.usage.cache_creation.input_tokens".into(),
-        AttributeValue::Number(record.usage.cache_write as f64),
-    );
-    attributes.insert(
-        "kiana.api.duration_ms".into(),
-        AttributeValue::Number(record.duration_ms),
-    );
-    if let Some(cost_source) = &record.cost_source {
-        attributes.insert(
-            "kiana.cost.source".into(),
-            AttributeValue::String(cost_source.clone()),
-        );
-    }
-    if let Some(ttft) = record.ttft_ms {
-        attributes.insert("kiana.api.ttft_ms".into(), AttributeValue::Number(ttft));
-    }
-    if let Some(ttfm) = record.ttfm_ms {
-        attributes.insert("kiana.api.ttfm_ms".into(), AttributeValue::Number(ttfm));
-    }
-    if let Some(error_type) = &record.error_type {
-        attributes.insert(
-            "error.type".into(),
-            AttributeValue::String(error_type.clone()),
-        );
-    }
-    attributes
-}
 
 impl SessionTelemetry {
     pub(crate) fn record_api_log(&self, record: &ApiCallRecord) {
         let mut attributes = SpanAttributes::new();
         attributes.insert(
-            "gen_ai.provider.name".into(),
+            gen_ai::PROVIDER_NAME.into(),
             AttributeValue::String(record.provider.clone()),
         );
         attributes.insert(
-            "gen_ai.request.model".into(),
+            gen_ai::REQUEST_MODEL.into(),
             AttributeValue::String(record.model.clone()),
         );
         attributes.insert(
@@ -101,6 +35,16 @@ impl SessionTelemetry {
             record.duration_ms,
             SpanAttributes::new(),
         );
+        // OTel GenAI 约定的首 token 延迟直方图（毫秒）；旧的 `kiana.api.ttft_ms`
+        // 属性保留一个版本做过渡。
+        if let Some(ttft_ms) = record.ttft_ms {
+            self.record_histogram(
+                names::GEN_AI_TIME_TO_FIRST_CHUNK,
+                gen_ai::TIME_TO_FIRST_CHUNK_UNIT,
+                ttft_ms,
+                SpanAttributes::new(),
+            );
+        }
         for (token_type, value) in [
             ("input", record.usage.input),
             ("output", record.usage.output),
@@ -239,43 +183,4 @@ impl SessionTelemetry {
         );
         attributes
     }
-}
-
-pub(crate) fn tool_call_attributes(record: &ToolCallRecord, kind: &str) -> SpanAttributes {
-    let mut attributes = SpanAttributes::new();
-    attributes.insert(
-        "gen_ai.operation.name".into(),
-        AttributeValue::String("execute_tool".into()),
-    );
-    attributes.insert(
-        "gen_ai.tool.name".into(),
-        AttributeValue::String(record.tool_name.clone()),
-    );
-    attributes.insert(
-        "gen_ai.tool.call.id".into(),
-        AttributeValue::String(record.tool_call_id.clone()),
-    );
-    attributes.insert(
-        "kiana.tool.kind".into(),
-        AttributeValue::String(kind.to_string()),
-    );
-    attributes.insert(
-        "kiana.tool.status".into(),
-        AttributeValue::String(record.status.as_str().to_string()),
-    );
-    attributes.insert(
-        "kiana.tool.duration_ms".into(),
-        AttributeValue::Number(record.duration_ms),
-    );
-    if let Some(error_type) = &record.error_type {
-        attributes.insert(
-            "kiana.tool.error_type".into(),
-            AttributeValue::String(error_type.clone()),
-        );
-        attributes.insert(
-            "error.type".into(),
-            AttributeValue::String(error_type.clone()),
-        );
-    }
-    attributes
 }

@@ -27,6 +27,7 @@ mod prompt;
 mod receipts;
 mod resume_workspace;
 mod sandbox;
+mod telemetry;
 mod tool_scope;
 
 use resume_workspace::resume_workspace;
@@ -490,15 +491,14 @@ pub struct SubagentRuntime {
     /// `resume` 接管了已有的隔离工作区：它不属于本次运行，Drop 不得清理。
     adopted_isolation: bool,
     prompt_cache_sharing: bool,
-    /// 本次 Run 是否仍可执行嵌套工具调用。
-    ///
-    /// `NestedToolScope` 会被扩展上下文捕获并在延迟回调里使用；Run 结束后必须
-    /// fail-closed，不能再用旧的子代理权限快照执行工具。
+    /// 本次 Run 是否仍可执行嵌套工具调用。`NestedToolScope` 会被扩展上下文捕获并在
+    /// 延迟回调里使用；Run 结束后必须 fail-closed，不能再用旧的子代理权限快照执行工具。
     scope_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 子代理 `Agent` 创建后的回调（用于将弱句柄挂回 `WorkEventSink` 以支持 `task_send`）。
     on_agent_ready: Mutex<Option<AgentReadyCallback>>,
     pub(crate) work_control: std::sync::OnceLock<Arc<crate::work_engine::control::RuntimeControl>>,
     pub(super) worker_tools: crate::background::worker::WorkerTools,
+    telemetry_state: telemetry::RuntimeTelemetry, // 子代理遥测句柄与 Work 工单编号，默认都为空
 }
 
 /// 低层运行时 API 同样拒绝声明式 stages：prepare+run/resume+run 没有 Work 身份，
@@ -801,6 +801,7 @@ impl SubagentRuntime {
             on_agent_ready: Mutex::new(None),
             work_control: std::sync::OnceLock::new(),
             worker_tools,
+            telemetry_state: telemetry::RuntimeTelemetry::default(),
         }
     }
 
