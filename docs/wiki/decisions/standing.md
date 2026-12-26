@@ -17,4 +17,4 @@
 | D09 | 大功能做完就自动发一个功能版，包括更新 `master` 和公开下载，不再问用户。大版本由用户决定 | 2026-12-22 | [自动发布](../13-release-and-compatibility.md#自动发布功能版) | `scripts/auto_release.py` `scripts/release.py` `.github/workflows/release*.yml` | 用户提出 |
 | D10 | 先写好 Wiki 再写代码，写明还没做、在做还是做完了；做完要把内容和状态一起改对 | 2026-12-22 | [先写文档](../10-engineering-operations.md#先写文档再写代码) | `docs/wiki/**` `crates/**` `cloud/**` `ide/**` | 用户提出 |
 
-新决定只在用户明确说了以后才加。Agent 自己的判断写在 issue 或 [ADR](README.md) 里，不写在这里。
+新决定只在用户明确说了以后才加。Agent 自己的判断写在 issue 或 [ADR](README.md) 里，不写在这里。想改已有决定时写明原因、影响和证据，提进当天复盘的“要用户决定的”，同意后才更新对应行；不再成立或已被替代的旧决定和原日期移到[已退役或替代的决定](retired.md)。
