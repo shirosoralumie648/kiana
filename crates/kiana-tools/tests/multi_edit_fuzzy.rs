@@ -159,6 +159,48 @@ fn fuzzy_replacement_converts_four_space_old_and_two_space_new_into_the_file_uni
     );
 }
 
+/// 换掉整个嵌套块时，新旧两段的深度种类不同，不能各猜各的缩进单位：
+/// 只剩一行 8 格的 newText 是两级，写成一级就跑出 `if` 之外了。
+#[test]
+fn fuzzy_replacement_keeps_nesting_when_the_block_gets_simpler_or_deeper() {
+    let original = concat!(
+        "def run():\n",
+        "    if ready:\n",
+        "        for item in items:   \n",
+        "            work(item)\n",
+        "    finish()\n",
+    );
+    let nested = "        for item in items:\n            work(item)";
+    let single = "        work_all(items)";
+    let FileEditOutcome::Applied(edit) = plan(original, nested, single) else {
+        panic!("should match despite the trailing spaces");
+    };
+    assert_eq!(edit.strategy, EditStrategy::Fuzzy);
+    assert_eq!(
+        edit.new_content,
+        "def run():\n    if ready:\n        work_all(items)\n    finish()\n"
+    );
+
+    let flat = "def run():\n    if ready:\n        work_all(items)   \n    finish()\n";
+    let FileEditOutcome::Applied(edit) = plan(flat, single, nested) else {
+        panic!("should match despite the trailing spaces");
+    };
+    assert_eq!(
+        edit.new_content,
+        "def run():\n    if ready:\n        for item in items:\n            work(item)\n    finish()\n"
+    );
+
+    // 模型少写了一层外部缩进时，仍按相对层级换算。
+    let shifted = "    for item in items:\n        work(item)";
+    let FileEditOutcome::Applied(edit) = plan(original, shifted, "    work_all(items)") else {
+        panic!("should match a block written one level shallower");
+    };
+    assert_eq!(
+        edit.new_content,
+        "def run():\n    if ready:\n        work_all(items)\n    finish()\n"
+    );
+}
+
 /// Makefile 的 recipe 行必须用 Tab；模型用空格写 oldText/newText 时也要换算回 Tab。
 #[test]
 fn fuzzy_replacement_converts_spaces_back_to_makefile_recipe_tabs() {
