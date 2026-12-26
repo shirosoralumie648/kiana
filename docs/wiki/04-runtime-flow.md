@@ -91,6 +91,8 @@ sequenceDiagram
 
 提示词中的 `<cron-session-context>` 以 `cron-context` 报告开头：逐来源标明 `included`、`empty`、`read_failed` 或 `not_selected`，选中的记录范围（如 `records=2-51/51`），完整与不完整条数，以及因条数或字节上限省略的数量。空会话、读取失败（只给出不含路径的错误类别）和读取成功但未选入分别表示；报告本身不写入本机路径或私聊正文。任一来源未选入、有省略或有不完整记录时，报告标为 `material_incomplete`（材料不全），提示模型仍可生成普通摘要，但不能把缺失材料说成“没有变化”，并给出用 `kiana sessions list --all --json` 回看、调整 `contextFrom` 后重跑的入口。来源完整时报告标为 `material_complete=true`。运行详情的持久化与界面展示尚未接入这份结构化报告。
 
+定时任务配置了 `script` 时，调度器先在受管沙箱里运行脚本（只允许写 `KIANA_CRON_STATE_DIR` 指向的每任务状态目录）。脚本输出符合约定 JSON 时，`decision = "skip"` 直接记为一条 `skipped_no_change` 执行记录并跳过模型回合，`decision = "wake"` 只把 `payload` 放进 `<managed-script-output>`；不是约定 JSON 时仍把整段脚本输出交给模型。调度器在每次派发前后检查 `deadline`、`max_runs` 和脚本 `finish: true`，连续失败 3 次自动暂停；停止与暂停写入任务状态和原因，并通过 tick 报告的通知列表只通知一次。脚本输出约定和状态原因见[后台任务与对话结束后的收尾](user/background-tasks.md#定时任务)。
+
 ## 流式和结束语义
 
 模型内容以事件流进入 Agent loop。单次工具结果可以晚于其他并行工具结果到达，但并入模型历史时遵守 Agent loop 为调用设置的顺序。取消、预算停止、模型流失败、工具拒绝和正常完成属于不同终态。

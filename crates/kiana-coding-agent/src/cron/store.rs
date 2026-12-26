@@ -33,6 +33,12 @@ use thiserror::Error;
 
 use kiana_core::storage::record_store::JsonRecordStoreError;
 
+pub use super::job_state::{
+    CronJobReason, CronJobStatus, DispatchOutcome, ExecutionOutcome, JobNotice,
+};
+use super::job_state::{
+    deserialize_optional_deadline, is_active_status, is_false, is_zero_u32, is_zero_u64,
+};
 use super::schedule::{CompiledSchedule, ScheduleError, ScheduleSpec};
 use super::time::now_secs;
 
@@ -191,6 +197,34 @@ pub struct CronJob {
     /// 严格按槽位，晚一秒启动就记 `missed`。
     #[serde(default)]
     pub grace_minutes: u64,
+    /// 截止时间（epoch 秒或 ISO 8601 字符串）；到期后任务停止。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_deadline"
+    )]
+    pub deadline: Option<i64>,
+    /// 运行次数上限（含脚本跳过和失败）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u64>,
+    /// 已运行次数。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub run_count: u64,
+    /// 连续失败次数；成功一次清零。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
+    /// 生命周期状态。
+    #[serde(default, skip_serializing_if = "is_active_status")]
+    pub status: CronJobStatus,
+    /// 暂停、结束或失败的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<CronJobReason>,
+    /// 最近一次失败的错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// 是否已经通知过本次停止。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_notified: bool,
     /// 下一次计划时间（epoch 秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<i64>,
@@ -234,6 +268,14 @@ impl CronJob {
             workdir: None,
             timezone: default_timezone(),
             grace_minutes: 0,
+            deadline: None,
+            max_runs: None,
+            run_count: 0,
+            consecutive_failures: 0,
+            status: CronJobStatus::Active,
+            status_reason: None,
+            last_error: None,
+            stop_notified: false,
             next_run_at: None,
             pending_slot: None,
             pending_owner: None,
@@ -260,6 +302,11 @@ impl CronJob {
     /// 校验 job 字段、受管脚本和会话引用。
     pub fn validate(&self, managed_script_dir: Option<&Path>) -> Result<(), CronError> {
         self.validate_identity()?;
+        if self.max_runs == Some(0) {
+            return Err(CronError::InvalidJob(
+                "max_runs must be greater than zero".to_string(),
+            ));
+        }
         super::context::validate_context_sources(&self.context_from)
             .map_err(CronError::InvalidJob)?;
         self.compile()?;
@@ -373,6 +420,12 @@ pub struct CronExecution {
     /// 失败原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 成功执行的实际结果（调用模型或脚本跳过）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ExecutionOutcome>,
+    /// 跳过或结束原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// delivery 记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryRecord>,
@@ -400,6 +453,8 @@ impl CronExecution {
             started_at: None,
             finished_at: None,
             error: None,
+            outcome: None,
+            reason: None,
             delivery: None,
             attempts: 0,
         }
