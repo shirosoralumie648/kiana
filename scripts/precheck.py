@@ -3,7 +3,7 @@
 
 用法：
   python3 scripts/precheck.py                 快档和编译档，推送前跑这条
-  python3 scripts/precheck.py --fast          只跑不用编译的，一分钟内（任务分支推送前跑这档）
+  python3 scripts/precheck.py --fast          只跑不用编译的，一分钟内（任务分支推送暂跑这档，至 2026-12-28）
   python3 scripts/precheck.py --plan          只列出会跑什么
   python3 scripts/precheck.py --install-hooks 装好推送和提交钩子，每个克隆装一次
 
@@ -12,6 +12,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import datetime
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,11 @@ ZERO = re.compile(r"0+$")
 KEEP_RECEIPTS = 60
 RUST_TEST = re.compile(r"crates/([\w-]+)/tests/(\w+)\.rs")
 HOOKS = ".githooks"
+# R14 放宽期限（DEFER_COMPILE_UNTIL 当天及以前有效，次日自动恢复本地编译档自查）：
+# 原因：本地不跑编译档，编译与全量测试交给云端 PR CI，释放本机资源、加快任务分支迭代。
+# 批准人：用户本人，2026-12-26 原话：“能不能这样，本地不跑编译，开pr让云端跑，多释放点资源干的快一点，
+# 我现在token不限量但是限时啊”。到期后续期须用户重新同意并修改此日期。
+DEFER_COMPILE_UNTIL = "2026-12-28"
 
 
 def plan(files, checks):
@@ -218,20 +224,65 @@ def install_hooks(root):
     return 0
 
 
+def _is_shared(branch):
+    return branch in devloop.SHARED_BRANCHES or branch.startswith("release/")
+
+
+def _defer_until(today):
+    """YYYY-MM-DD 字符串按字典序比较即可判断日期先后；到期日当天仍有效。"""
+    return today <= DEFER_COMPILE_UNTIL
+
+
+def _remote_shared(remote, ref):
+    prefix = f"refs/remotes/{remote}/"
+    return ref.startswith(prefix) and _is_shared(ref.removeprefix(prefix))
+
+
+def _shared_base(remote, branch, root):
+    """新建共享分支（old 全零）时的排除基准：只认远端已存在的共享分支。
+
+    远端共享分支（dev、master、release/*）上的提交已经在共享分支上检查过，
+    即使等于或包含 tip 也保留为基准，新建 release 分支指向远端 dev 时不会把历史当成新推。
+    不选被推送的目标分支自身；本地分支和远端任务分支没有经过共享分支检查，
+    一律不拿来排除，找不到可用的远端共享分支就不排除，让 tip 的全部提交进入校验。
+    """
+    prefix = f"refs/remotes/{remote}/"
+    target_ref = f"{prefix}{branch}"
+    remote_refs = devloop.git("for-each-ref", "--format=%(refname)", prefix, root=root, check=False).splitlines()
+    candidates = [f"{prefix}{name}" for name in (devloop.DEV, devloop.STABLE) if name != branch]
+    candidates += [ref for ref in remote_refs
+                   if ref != target_ref and _remote_shared(remote, ref) and ref not in candidates]
+    for ref in candidates:
+        sha = devloop.git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", root=root, check=False).strip()
+        if sha:
+            return ref
+    return None
+
+
 def pushed_commits(lines, remote, root):
     """Read git's pre-push stdin and return (remote branch, tip, new commits)."""
     for line in lines:
         _, tip, target, old = line.split()
         if ZERO.match(tip) or not target.startswith("refs/heads/"):
             continue
-        # Commits merged in from another branch on this remote were checked when they were pushed there.
+        branch = target.removeprefix("refs/heads/")
         known = [] if ZERO.match(old) else [f"^{old}"]
-        out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *known, "--not", f"--remotes={remote}",
-                          root=root, check=False).split()
-        yield target.removeprefix("refs/heads/"), tip, out
+        if _is_shared(branch):
+            # 共享分支按“推入该分支新增的提交”算：提交即使已推到任务分支，直推 dev/release 也要查。
+            exclude = known
+            if not exclude:
+                base = _shared_base(remote, branch, root)
+                exclude = [f"^{base}"] if base else []
+            out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *exclude, root=root, check=False).split()
+        else:
+            # 任务分支从远端其它分支合进来的提交在那边推时查过，这里不重复算。
+            out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *known, "--not", f"--remotes={remote}",
+                              root=root, check=False).split()
+        yield branch, tip, out
 
 
-def hook(remote, root, lines):
+def hook(remote, root, lines, today=None):
+    today = today or datetime.date.today().isoformat()
     problems = []
     for branch, tip, commits in pushed_commits(lines, remote, root):
         if branch == devloop.STABLE:
@@ -245,10 +296,10 @@ def hook(remote, root, lines):
             problems += [f"{commit[:8]} {text}" for text in wrong]
         names = sorted({name for commit in commits for name in devloop.git(
             "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit, root=root).splitlines()})
-        shared = branch in devloop.SHARED_BRANCHES or branch.startswith("release/")
+        defer_compile = not _is_shared(branch) and _defer_until(today)
         todo, compile_todo, deferred, receipts = [], [], [], list(load_receipts(root))
         for item, files in needed(names, root):
-            if not shared and item["tier"] == COMPILE:
+            if defer_compile and item["tier"] == COMPILE:
                 deferred.append(item)
             elif not already_done(item, commit_blobs(files, tip, root), receipts):
                 (todo if item["tier"] == FAST else compile_todo).append((item, files))
@@ -263,7 +314,8 @@ def hook(remote, root, lines):
             problems.append("有要编译的检查，还没自查：" + "、".join(i["name"] for i, _ in compile_todo)
                             + "。先跑 python3 scripts/precheck.py，通过后再推送。")
         if deferred:
-            print("任务分支推送：编译档交给 PR 的 CI（" + "、".join(i["name"] for i in deferred) + "）。合进 dev 前 CI 必须全绿。")
+            print("任务分支推送：编译档交给 PR 的 CI（" + "、".join(i["name"] for i in deferred) + "）。"
+                  + f"仅至 {DEFER_COMPILE_UNTIL}（含当天），之后恢复本地自查；合进 dev 前 CI 必须全绿。")
     if problems:
         print("\n没有推送：\n" + "\n".join(f"- {text}" for text in problems), file=sys.stderr)
     return bool(problems)
