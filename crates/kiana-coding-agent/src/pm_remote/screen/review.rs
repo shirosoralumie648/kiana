@@ -1,7 +1,7 @@
 //! Review card rows and actions for the terminal PM screen.
 use super::*;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ReviewChoice {
     Open,
     Accept,

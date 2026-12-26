@@ -151,7 +151,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
         }
         if task["attention"].is_string() && array(task, "choices").is_empty() {
             let review = (task["state"] == "needs_review" && task["manualReview"].is_null())
-                .then(|| (id.to_owned(), ReviewChoice::Open));
+                .then(|| (id.to_owned(), review::ReviewChoice::Open));
             items.push(Row {
                 title: format!("请核对 · {title}"),
                 details: format!(
