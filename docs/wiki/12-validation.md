@@ -419,6 +419,49 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
 
+### Wiretap 缓存前缀检查与容器密钥隔离
+
+[`evals/tools/wiretap_proxy.py`](../../evals/tools/wiretap_proxy.py) 的前缀检查比较相邻请求的 `(system_hash, tools_hash, [message_hashes])`（口径修正见 #511），`analyze_trial_dir` 把断点写进 `wiretap_summary.json` 的 `kv_breaks` 与 `turns[].prefix_status`，`triage_engine.py` 再把 `system`、`tools` 或 `messages[i]` 变化归为 `C3_KV_CACHE_BUST`。当前规则：
+
+- **哈希前归一化**：递归去掉消息、`system`、`tools` 里的 `cache_control` 提示字段；在消息 `content`（或 `system`）层把「只含一个 `text`/`input_text`/`output_text` block 的数组」与「同文本的字符串」视为等价。多段 block 数组、`tool_result`/`tool_use` 等结构不会被压平。因此 Claude Code / Kiana 每轮把 `cache_control` 标记从 `messages[1]` 移到 `messages[2]`、同时把单段 text 数组写成字符串时，`prefix_status` 保持 `prefix_preserved`；真正修改历史消息文本或顺序仍报 `messages[i]`（`first_diff_index` 给出下标），历史缩短仍报 `messages_shrunk`。
+- **Responses API（Codex，`/responses`）**：请求带 `instructions` 或 `input` 时，`instructions` 与 `input` 里的 `developer`/`system` 角色项一起归入 `system` 哈希，剩余 `input` 项作为对话消息序列参与逐条比较；`instructions` 或 `developer` 提示词变化报 `system_changed`，用户输入或后续项变化报 `messages[i]`。OpenAI Chat 的 `messages[0].role == "system"` 原有处理保持不变。
+
+#### 用录好的请求重算已有结果
+
+对还留有 `turn-*.req.json` 的 trial 目录，离线重算不会覆盖原 `wiretap_summary.json`：
+
+```bash
+# 单目录重算，默认写 <trial-dir>/prefix-recompute.json，也可 --output 指定输出路径
+python3 -B evals/tools/wiretap_proxy.py recompute-prefix --trial-dir /path/to/trial
+
+# 多目录重算（每个目录各写一份 prefix-recompute.json，stdout 输出汇总数组）
+python3 -B evals/tools/wiretap_proxy.py recompute-prefix \
+  --trial-dir /path/to/trial-a --trial-dir /path/to/trial-b
+```
+
+报告按同一批 `turn-*.req.json` 同时重算旧规则（不归一化、只读 `system`/`messages`）与新规则，列出：
+
+- `false_positive_turns` / `false_positive_turn_count`：旧规则报断、新规则判为未断的 turn（`cache_control` 移动和单段 text 包装导致的假阳性）。
+- `newly_detected_turns` / `newly_detected_turn_count`：旧规则漏报、新规则检出的断点 turn（Codex `instructions` 或 `input` 真被改动而旧规则只读 `messages` 漏掉的断点）。
+- `metrics_changed`：`kv_break_count`、`kv_break_turns`、`c3_kv_cache_bust`（是否有触发 `C3_KV_CACHE_BUST` 的断点）以及 `turns_prefix_status`（`prefix_status` 发生变化的 turn 列表）前后对比。
+
+仓库 Git 内没有历史评测的原始 `turn-*.req.json` 录制包，本次**未重算线上历史实验的具体误报百分比**（不编造数字）。修正历史报告时，需要从当时的评测数据根（如运行机上的 `wiretap` 数据目录）取回对应 trial 目录执行 `recompute-prefix`，再用新报告的断点重算 `C3_KV_CACHE_BUST` 等汇总指标；没有录制包的 turn 只能用当时的 `wiretap_summary.json` 作为未经修正的记录并注明口径。
+
+#### 容器内 `env` 看不到真密钥
+
+在启用 `wiretap_proxy.py serve` 密钥注入时，容器只拿占位密钥、真密钥留在宿主机代理进程：
+
+```bash
+python3 -B evals/tools/wiretap_proxy.py serve \
+  --bind 172.17.0.1:3426 --upstream https://upstream-gateway.example \
+  --out-dir /data/kiana-evals/wiretap \
+  --inject-auth-env OPENAI_API_KEY --inject-auth-header Authorization
+```
+
+`--inject-auth-env <ENV_NAME>` 指定宿主机环境变量名，`--inject-auth-header` 选 `Authorization`（默认，配 `--inject-auth-scheme` 前缀 `Bearer `）或 `x-api-key`。代理在 `_proxy_request` 里只改转发用的 `out_headers`：删掉容器发来的占位或客户端 `Authorization`/`x-api-key`，写入上游真值。落盘的 `turn-*.req.json` 只存请求体 JSON，`turn-*.meta.json` 里的 `request_headers` 记录的是 `self.headers` 且经 `redact_headers` 把 `Authorization`/`x-api-key` 写成 `<REDACTED>`，所以真密钥不会写进录制文件。宿主机缺少该环境变量时代理直接返回 500，不带空密钥打到上游。
+
+[`evals/tools/native_work.py`](../../evals/tools/native_work.py) 的 `DockerTrial(..., key_via_proxy=True)` 开启配合模式：容器内对应产品的 `ANTHROPIC_AUTH_TOKEN`（Kiana、Claude Code）或 `OPENAI_API_KEY`（Codex）通过 `--env KEY=eval-proxy-injected` 设为字面占位值（即使宿主机有同名真密钥也不会传进容器），也不要求宿主 runner 环境必须设置该密钥。默认 `key_via_proxy=False` 保持原行为（宿主必须提供真密钥并透传变量名），因此 `run_native_switch.py`、`run_engineering_calibration.py`、`probe_efforts.py` 等现有调用不用改；要让容器内 `env` 无真密钥，调用方需显式传 `key_via_proxy=True` 并把 `base_url` 指向上述带 `--inject-auth-env` 的本地 wiretap 代理。若上游网关本身已有鉴权注入而不需要 wiretap 转发，也可以直接让容器走网关并传 `key_via_proxy=True`（占位值仅用于让客户端不因空 key 报错，鉴权由网关侧处理）。
+
 很多测试遇到缺少的工具会打印 `skipping` 然后返回，结果算通过。Linux 的 `verify` 装好 `fd`、`ripgrep`、`bubblewrap`、Poppler 和 `sshd`，再用 [check_quiet_skips.py](../../scripts/check_quiet_skips.py) 从通过的测试的输出里找这类情况。没有写进 [quiet_skips.txt](../../scripts/quiet_skips.txt) 的会让任务变红。
 
 ## 按改动选择验证层

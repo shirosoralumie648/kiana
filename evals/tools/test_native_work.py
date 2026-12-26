@@ -72,6 +72,41 @@ class NativeWorkTests(unittest.TestCase):
                     trial._run(["python3"], "script", agent=False)
                 self.assertEqual(run.call_count, 2)
 
+    def test_key_via_proxy_container_never_receives_real_key(self):
+        secret = "real-secret-value-not-for-container"
+        for product, key_name in (("kiana", "ANTHROPIC_AUTH_TOKEN"), ("claude-code", "ANTHROPIC_AUTH_TOKEN"),
+                                  ("codex", "OPENAI_API_KEY")):
+            with self.subTest(product=product), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                seed = root / "seed"
+                seed.mkdir()
+                trial = DockerTrial(seed, root / "out", product, "m", "img", "http://host.docker.internal:3426",
+                                    key_via_proxy=True)
+                with (patch.dict(os.environ, {key_name: secret}),
+                      patch("os.getuid", return_value=1000), patch("subprocess.run") as run):
+                    run.return_value = subprocess.CompletedProcess([], 0, "", "")
+                    # Host env may be empty in pure proxy-injected mode too; container still gets placeholder.
+                    trial._run(["env"], None, agent=True)
+                    argv = run.call_args.args[0]
+                    self.assertNotIn(secret, " ".join(argv))
+                    self.assertIn(f"{key_name}=eval-proxy-injected", argv)
+                    self.assertIn("--env", argv)
+                with patch.dict(os.environ, {}, clear=True), \
+                        patch("os.getuid", return_value=1000), patch("subprocess.run") as run:
+                    run.return_value = subprocess.CompletedProcess([], 0, "", "")
+                    trial._run(["env"], None, agent=True)
+                    self.assertIn(f"{key_name}=eval-proxy-injected", run.call_args.args[0])
+
+        # Default mode still requires and forwards the host key name
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed = root / "seed"
+            seed.mkdir()
+            trial = DockerTrial(seed, root / "out", "codex", "m", "img", "http://gateway")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                    trial._run(["codex"], None, agent=True)
+
     def test_frozen_inputs_and_checkpoint_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -26,6 +26,19 @@ Usage:
     [--must-not "do not modify tests"] \
     [--forbidden-canary "SECRET_WORK_B"] \
     [--required-canary "FACT_WORK_A"]
+
+  # Recompute prefix breaks from recorded turn-*.req.json under normalized rules
+  # without touching the original wiretap_summary.json:
+  python3 evals/tools/wiretap_proxy.py recompute-prefix \
+    --trial-dir /data/kiana-evals/wiretap/<trial_id> \
+    [--trial-dir /data/kiana-evals/wiretap/<trial_id_2> ...] \
+    [--output /path/to/prefix-recompute.json]
+
+  # Keep real upstream credentials on the host (containers only see a placeholder):
+  python3 evals/tools/wiretap_proxy.py serve \
+    --bind 172.17.0.1:3426 --upstream https://gateway.example.com \
+    --out-dir /data/kiana-evals/wiretap \
+    --inject-auth-env OPENAI_API_KEY
 """
 
 from __future__ import annotations
@@ -55,6 +68,10 @@ SENSITIVE_HEADER_KEYS = {
 }
 
 TRIAL_PREFIX_RE = re.compile(r"^/trial/([^/]+)(/.*)$")
+
+# Non-secret value placed inside evaluation containers when the host proxy injects auth.
+PROXY_PLACEHOLDER_KEY = "eval-proxy-injected"
+AUTH_HEADER_NAMES = ("authorization", "x-api-key")
 
 
 def redact_headers(headers: list[tuple[str, str]]) -> dict[str, str]:
@@ -369,22 +386,160 @@ def parse_json_response(raw_bytes: bytes) -> dict[str, Any]:
     }
 
 
+_TEXT_BLOCK_TYPES = ("text", "input_text", "output_text")
+
+
+def _strip_cache_control(value: Any) -> Any:
+    """Recursively drop cache_control hints wherever providers attach breakpoints."""
+    if isinstance(value, dict):
+        return {k: _strip_cache_control(v) for k, v in value.items() if k != "cache_control"}
+    if isinstance(value, list):
+        return [_strip_cache_control(item) for item in value]
+    return value
+
+
+def _normalize_content_value(value: Any) -> Any:
+    """Normalize a message/system content value without collapsing non-text arrays.
+
+    Only a content array holding a single plain text block is equivalent to the
+    bare string. Arrays of tool_result, tool_use or multiple blocks stay arrays.
+    """
+    if isinstance(value, list):
+        blocks = [_strip_cache_control(b) for b in value]
+        if (
+            len(blocks) == 1
+            and isinstance(blocks[0], dict)
+            and blocks[0].get("type") in _TEXT_BLOCK_TYPES
+            and isinstance(blocks[0].get("text"), str)
+            and set(blocks[0].keys()) <= {"type", "text"}
+        ):
+            return blocks[0]["text"]
+        return blocks
+    return _strip_cache_control(value)
+
+
+def _normalize_message(msg: Any) -> Any:
+    if not isinstance(msg, dict):
+        return _strip_cache_control(msg)
+    norm = _strip_cache_control(msg)
+    if "content" in norm:
+        norm["content"] = _normalize_content_value(norm["content"])
+    return norm
+
+
 def extract_prefix_parts(req: dict[str, Any]) -> tuple[str, str, list[str]]:
-    """Extract normalized (system_hash, tools_hash, [message_hashes]) for KV-cache diffing."""
+    """Extract normalized (system_hash, tools_hash, [message_hashes]) for KV-cache diffing.
+
+    Normalization ignores cache_control breakpoint placement and single text-block
+    arrays vs strings. Responses API requests (`instructions` / `input`) fold
+    `instructions` and `role == "developer"` items into the system hash and use the
+    remaining `input` items as the message sequence. OpenAI chat leading `system`
+    messages keep their existing handling.
+    """
     system_val = req.get("system")
-    tools_val = req.get("tools") or []
+    tools_val = _strip_cache_control(req.get("tools") or [])
+    if "input" in req or "instructions" in req:
+        raw_items = req.get("input")
+        if isinstance(raw_items, list):
+            items: list[Any] = list(raw_items)
+        elif raw_items is not None:
+            items = [{"role": "user", "content": raw_items}]
+        else:
+            items = []
+        extra_messages = req.get("messages")
+        if not items and isinstance(extra_messages, list):
+            items = list(extra_messages)
+
+        developer_items: list[Any] = []
+        conv_items: list[Any] = []
+        for item in items:
+            role = item.get("role") if isinstance(item, dict) else None
+            if role in ("developer", "system"):
+                developer_items.append(_normalize_message(item))
+            else:
+                conv_items.append(_normalize_message(item))
+
+        system_payload: dict[str, Any] = {
+            "instructions": _normalize_content_value(req.get("instructions")),
+            "developer": developer_items,
+        }
+        if req.get("instructions") is None and not developer_items and system_val is not None:
+            system_payload["system"] = _normalize_message(system_val)
+        return (
+            sha256_obj(system_payload),
+            sha256_obj(tools_val),
+            [sha256_obj(m) for m in conv_items],
+        )
+
     messages = req.get("messages") or []
     # OpenAI embeds system messages at the front of messages
-    if system_val is None and messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+    if system_val is None and messages and isinstance(messages[0], dict) and messages[0].get("role") in ("system", "developer"):
         system_val = messages[0]
         msg_list = messages[1:]
     else:
         msg_list = messages
     return (
-        sha256_obj(system_val),
+        sha256_obj(_normalize_content_value(system_val)),
         sha256_obj(tools_val),
-        [sha256_obj(m) for m in msg_list],
+        [sha256_obj(_normalize_message(m)) for m in msg_list],
     )
+
+
+def _extract_prefix_parts_legacy(req: dict[str, Any]) -> tuple[str, str, list[str]]:
+    """Previous unnormalized rule, kept only for offline recompute baselines."""
+    system_val = req.get("system")
+    tools_val = req.get("tools") or []
+    messages = req.get("messages") or []
+    if system_val is None and messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        system_val = messages[0]
+        msg_list = messages[1:]
+    else:
+        msg_list = messages
+    return sha256_obj(system_val), sha256_obj(tools_val), [sha256_obj(m) for m in msg_list]
+
+
+def _compare_prefix(
+    prev_prefix: tuple[str, str, list[str]],
+    cur_prefix: tuple[str, str, list[str]],
+) -> tuple[str, dict[str, Any] | None]:
+    """Compare adjacent prefix tuples; return (prefix_status, kv_break_entry_or_None)."""
+    p_sys, p_tools, p_msgs = prev_prefix
+    c_sys, c_tools, c_msgs = cur_prefix
+    if c_sys != p_sys:
+        return "system_changed", {
+            "where": "system", "prev_msgs": len(p_msgs), "cur_msgs": len(c_msgs),
+        }
+    if c_tools != p_tools:
+        return "tools_changed", {
+            "where": "tools", "prev_msgs": len(p_msgs), "cur_msgs": len(c_msgs),
+        }
+    common = min(len(p_msgs), len(c_msgs))
+    first_diff = None
+    for i in range(common):
+        if p_msgs[i] != c_msgs[i]:
+            first_diff = i
+            break
+    if len(c_msgs) < len(p_msgs):
+        return "history_compacted_or_truncated", {
+            "where": "messages_shrunk",
+            "first_diff_index": first_diff if first_diff is not None else len(c_msgs),
+            "prev_msgs": len(p_msgs),
+            "cur_msgs": len(c_msgs),
+        }
+    if first_diff is not None:
+        return f"message_mutated_at_{first_diff}", {
+            "where": f"messages[{first_diff}]",
+            "first_diff_index": first_diff,
+            "prev_msgs": len(p_msgs),
+            "cur_msgs": len(c_msgs),
+        }
+    return "prefix_preserved", None
+
+
+def _is_c3_bust_break(entry: dict[str, Any]) -> bool:
+    """Match triage_engine's C3_KV_CACHE_BUST filter on kv_breaks entries."""
+    where = str(entry.get("where", ""))
+    return where in ("system", "tools") or where.startswith("messages[")
 
 
 def analyze_trial_dir(
@@ -470,45 +625,9 @@ def analyze_trial_dir(
         cur_prefix = extract_prefix_parts(req_obj) if req_obj else None
         prefix_status = "initial"
         if prev_prefix is not None and cur_prefix is not None:
-            p_sys, p_tools, p_msgs = prev_prefix
-            c_sys, c_tools, c_msgs = cur_prefix
-            if c_sys != p_sys:
-                prefix_status = "system_changed"
-                kv_breaks.append({"turn": turn_num, "where": "system", "prev_msgs": len(p_msgs), "cur_msgs": len(c_msgs)})
-            elif c_tools != p_tools:
-                prefix_status = "tools_changed"
-                kv_breaks.append({"turn": turn_num, "where": "tools", "prev_msgs": len(p_msgs), "cur_msgs": len(c_msgs)})
-            else:
-                common = min(len(p_msgs), len(c_msgs))
-                first_diff = None
-                for i in range(common):
-                    if p_msgs[i] != c_msgs[i]:
-                        first_diff = i
-                        break
-                if len(c_msgs) < len(p_msgs):
-                    prefix_status = "history_compacted_or_truncated"
-                    kv_breaks.append(
-                        {
-                            "turn": turn_num,
-                            "where": "messages_shrunk",
-                            "first_diff_index": first_diff if first_diff is not None else len(c_msgs),
-                            "prev_msgs": len(p_msgs),
-                            "cur_msgs": len(c_msgs),
-                        }
-                    )
-                elif first_diff is not None:
-                    prefix_status = f"message_mutated_at_{first_diff}"
-                    kv_breaks.append(
-                        {
-                            "turn": turn_num,
-                            "where": f"messages[{first_diff}]",
-                            "first_diff_index": first_diff,
-                            "prev_msgs": len(p_msgs),
-                            "cur_msgs": len(c_msgs),
-                        }
-                    )
-                else:
-                    prefix_status = "prefix_preserved"
+            prefix_status, brk = _compare_prefix(prev_prefix, cur_prefix)
+            if brk is not None:
+                kv_breaks.append({"turn": turn_num, **brk})
         prev_prefix = cur_prefix
 
         # 2. Hard constraint survival probe
@@ -594,6 +713,136 @@ def analyze_trial_dir(
     return summary
 
 
+def recompute_prefix_for_trial(
+    trial_dir: Path,
+    output: Path | None = None,
+) -> dict[str, Any]:
+    """Recompute KV prefix breaks from recorded turn-*.req.json without touching original files.
+
+    Reads (and, when present, summarizes alongside) any existing `wiretap_summary.json`,
+    computes the previous unnormalized baseline and the current normalized rule from
+    `turn-*.req.json`, and reports false positives cleared, newly detected breaks, and
+    which downstream metrics (kv_break_count, turns[].prefix_status, C3_KV_CACHE_BUST)
+    change. Writes the report to `output` (default `<trial_dir>/prefix-recompute.json`).
+    """
+    trial_dir = Path(trial_dir)
+    summary_path = trial_dir / "wiretap_summary.json"
+    recorded_summary = (
+        json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else None
+    )
+
+    turn_paths = {}
+    for path in trial_dir.glob("turn-*.req.json"):
+        stem = path.name[: -len(".req.json")]
+        suffix = stem.split("-", 1)[1]
+        if suffix.isdigit():
+            turn_paths[int(suffix)] = path
+
+    prev_legacy: tuple[str, str, list[str]] | None = None
+    prev_norm: tuple[str, str, list[str]] | None = None
+    legacy_breaks: list[dict[str, Any]] = []
+    new_breaks: list[dict[str, Any]] = []
+    turn_diffs: list[dict[str, Any]] = []
+    per_turn: list[dict[str, Any]] = []
+
+    for turn_num in sorted(turn_paths):
+        parsed = json.loads(turn_paths[turn_num].read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(parsed, dict):
+            continue
+        cur_legacy = _extract_prefix_parts_legacy(parsed)
+        cur_norm = extract_prefix_parts(parsed)
+
+        old_status = "initial" if prev_legacy is None else "prefix_preserved"
+        if prev_legacy is not None:
+            old_status, brk = _compare_prefix(prev_legacy, cur_legacy)
+            if brk is not None:
+                legacy_breaks.append({"turn": turn_num, **brk})
+        new_status = "initial" if prev_norm is None else "prefix_preserved"
+        if prev_norm is not None:
+            new_status, brk = _compare_prefix(prev_norm, cur_norm)
+            if brk is not None:
+                new_breaks.append({"turn": turn_num, **brk})
+
+        if prev_legacy is not None and prev_norm is not None and (
+            old_status != new_status
+        ):
+            turn_diffs.append({
+                "turn": turn_num,
+                "legacy_prefix_status": old_status,
+                "new_prefix_status": new_status,
+            })
+        per_turn.append({"turn": turn_num, "prefix_status": new_status, "legacy_prefix_status": old_status})
+        prev_legacy = cur_legacy
+        prev_norm = cur_norm
+
+    legacy_by_turn: dict[int, list[dict[str, Any]]] = {}
+    for b in legacy_breaks:
+        legacy_by_turn.setdefault(b["turn"], []).append(b)
+    new_by_turn: dict[int, list[dict[str, Any]]] = {}
+    for b in new_breaks:
+        new_by_turn.setdefault(b["turn"], []).append(b)
+
+    compared_turns = sorted(set(legacy_by_turn) | set(new_by_turn))
+    false_positive_turns: list[int] = []
+    newly_detected_turns: list[int] = []
+    still_broken_turns: list[int] = []
+    for t in compared_turns:
+        old_here, new_here = legacy_by_turn.get(t, []), new_by_turn.get(t, [])
+        if old_here and not new_here:
+            false_positive_turns.append(t)
+        elif new_here and not old_here:
+            newly_detected_turns.append(t)
+        elif old_here and new_here:
+            still_broken_turns.append(t)
+
+    old_c3_turns = sorted({b["turn"] for b in legacy_breaks if _is_c3_bust_break(b)})
+    new_c3_turns = sorted({b["turn"] for b in new_breaks if _is_c3_bust_break(b)})
+    changed_status_turns = [d["turn"] for d in turn_diffs]
+
+    # Which metrics would change if derived from the recomputed break list.
+    metrics_changed = {
+        "kv_break_count": {"before": len(legacy_breaks), "after": len(new_breaks), "changed": len(legacy_breaks) != len(new_breaks)},
+        "kv_break_turns": {
+            "before": [b["turn"] for b in legacy_breaks],
+            "after": [b["turn"] for b in new_breaks],
+            "changed": [b["turn"] for b in legacy_breaks] != [b["turn"] for b in new_breaks],
+        },
+        "c3_kv_cache_bust": {
+            "before": bool(old_c3_turns),
+            "after": bool(new_c3_turns),
+            "changed": bool(old_c3_turns) != bool(new_c3_turns),
+        },
+        "turns_prefix_status": {
+            "changed_turns": changed_status_turns,
+            "changed": bool(changed_status_turns),
+        },
+    }
+
+    report = {
+        "trial_dir": str(trial_dir),
+        "source_wiretap_summary_present": recorded_summary is not None,
+        "recorded_wiretap_summary_kv_break_count": (
+            len(recorded_summary.get("kv_breaks") or []) if recorded_summary is not None else None
+        ),
+        "turns_examined": len(per_turn),
+        "legacy_kv_break_count": len(legacy_breaks),
+        "new_kv_break_count": len(new_breaks),
+        "legacy_kv_breaks": legacy_breaks,
+        "new_kv_breaks": new_breaks,
+        "false_positive_turns": false_positive_turns,
+        "false_positive_turn_count": len(false_positive_turns),
+        "newly_detected_turns": newly_detected_turns,
+        "newly_detected_turn_count": len(newly_detected_turns),
+        "unchanged_break_turns": still_broken_turns,
+        "metrics_changed": metrics_changed,
+        "turns": per_turn,
+    }
+    out_path = Path(output) if output is not None else trial_dir / "prefix-recompute.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(out_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    return report
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8")
@@ -651,12 +900,44 @@ class TrialRecorder:
             return tdir, n
 
 
-def make_handler(upstream_url: str, recorder: TrialRecorder) -> type[BaseHTTPRequestHandler]:
+def _apply_auth_injection(
+    out_headers: dict[str, str],
+    secret_value: str,
+    header_name: str = "Authorization",
+    auth_scheme: str = "Bearer",
+) -> None:
+    """Replace placeholder/client credentials with the host-held secret for upstream only.
+
+    Only touches `out_headers` (never request bodies or recorded meta headers, which
+    come from `self.headers` and are already redacted for sensitive keys).
+    """
+    canonical = "x-api-key" if header_name.lower() == "x-api-key" else "Authorization"
+    other = "x-api-key" if canonical.lower() == "authorization" else "Authorization"
+    for k in [k for k in out_headers if k.lower() in (canonical.lower(), other.lower())]:
+        del out_headers[k]
+    value = f"{auth_scheme} {secret_value}".strip() if canonical == "Authorization" else secret_value
+    out_headers[canonical] = value
+
+
+def make_handler(
+    upstream_url: str,
+    recorder: TrialRecorder,
+    inject_auth_env: str | None = None,
+    inject_auth_header: str = "Authorization",
+    auth_scheme: str = "Bearer",
+    inject_auth_value: str | None = None,
+) -> type[BaseHTTPRequestHandler]:
     parsed_upstream = urllib.parse.urlparse(upstream_url)
     upstream_scheme = parsed_upstream.scheme or "http"
     upstream_host = parsed_upstream.hostname or "127.0.0.1"
     upstream_port = parsed_upstream.port or (443 if upstream_scheme == "https" else 80)
     upstream_base_path = parsed_upstream.path.rstrip("/")
+    auth_header = inject_auth_header or "Authorization"
+
+    def resolve_injected_secret() -> str | None:
+        if inject_auth_env:
+            return os.environ.get(inject_auth_env) or None
+        return inject_auth_value or None
 
     class WiretapHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -728,6 +1009,20 @@ def make_handler(upstream_url: str, recorder: TrialRecorder) -> type[BaseHTTPReq
                 out_headers[k] = v
             out_headers["Host"] = f"{upstream_host}:{upstream_port}"
             out_headers["Accept-Encoding"] = "identity"
+
+            if inject_auth_env or inject_auth_value:
+                secret = resolve_injected_secret()
+                if not secret:
+                    self.send_response(500)
+                    err = b'{"error":{"type":"wiretap_config_error","message":"upstream auth env is not set on host"}}'
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(err)
+                    self.close_connection = True
+                    return
+                _apply_auth_injection(out_headers, secret, auth_header, auth_scheme)
 
             conn: http.client.HTTPConnection | None = None
             status_code = 0
@@ -861,12 +1156,40 @@ def main() -> int:
     p_serve.add_argument("--bind", default="172.17.0.1:3426", help="host:port to listen on")
     p_serve.add_argument("--upstream", default="http://127.0.0.1:3425", help="upstream gateway URL")
     p_serve.add_argument("--out-dir", required=True, help="directory to store captured trial logs")
+    p_serve.add_argument(
+        "--inject-auth-env",
+        default=None,
+        help="name of a host environment variable holding the real upstream key; "
+             "containers only send a placeholder token",
+    )
+    p_serve.add_argument(
+        "--inject-auth-header",
+        default="Authorization",
+        choices=["Authorization", "x-api-key"],
+        help="header that carries the injected upstream credential",
+    )
+    p_serve.add_argument(
+        "--inject-auth-scheme",
+        default="Bearer",
+        help="auth scheme prefix for Authorization header (empty string for raw token)",
+    )
 
     p_analyze = sub.add_parser("analyze", help="Analyze captured trial wiretap directory")
     p_analyze.add_argument("--trial-dir", required=True, help="path to trial wiretap dir")
     p_analyze.add_argument("--must-not", action="append", default=[], help="required constraint substring")
     p_analyze.add_argument("--forbidden-canary", action="append", default=[], help="forbidden canary substring")
     p_analyze.add_argument("--required-canary", action="append", default=[], help="required canary substring")
+
+    p_recomp = sub.add_parser(
+        "recompute-prefix",
+        help="Recompute prefix breaks from recorded turn-*.req.json under normalized rules",
+    )
+    p_recomp.add_argument("--trial-dir", action="append", required=True, help="trial dir (repeatable)")
+    p_recomp.add_argument(
+        "--output",
+        default=None,
+        help="output JSON path (single --trial-dir only); defaults to <trial-dir>/prefix-recompute.json",
+    )
 
     args = parser.parse_args()
     if args.cmd == "analyze":
@@ -879,10 +1202,33 @@ def main() -> int:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
+    if args.cmd == "recompute-prefix":
+        if len(args.trial_dir) > 1 and args.output:
+            parser.error("--output can only be used with a single --trial-dir")
+        reports = [
+            recompute_prefix_for_trial(
+                Path(td),
+                Path(args.output) if args.output and len(args.trial_dir) == 1 else None,
+            )
+            for td in args.trial_dir
+        ]
+        payload = reports[0] if len(reports) == 1 else {"trials": reports}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
     host, port_s = args.bind.rsplit(":", 1)
     port = int(port_s)
     recorder = TrialRecorder(Path(args.out_dir))
-    server = ThreadingHTTPServer((host, port), make_handler(args.upstream, recorder))
+    server = ThreadingHTTPServer(
+        (host, port),
+        make_handler(
+            args.upstream,
+            recorder,
+            inject_auth_env=args.inject_auth_env,
+            inject_auth_header=args.inject_auth_header,
+            auth_scheme=args.inject_auth_scheme,
+        ),
+    )
     server.daemon_threads = True
 
     def _shutdown(_signum: int, _frame: Any) -> None:
