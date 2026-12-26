@@ -506,13 +506,29 @@ impl Core {
                         .store(false, Ordering::SeqCst);
                 }
                 let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
-                if assistant.stop_reason != StopReason::Error && retry_attempt > 0 {
+                let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
+                // 空回答/纯思考/文字工具调用的 Stop 不是重试成功：不能把计数归零，
+                // 否则第二次内容重试会被当成第一次（#415）。
+                let empty_reply = kiana_core::content_retry::classify_empty_reply(assistant);
+                let succeeded = assistant.stop_reason != StopReason::Error && empty_reply.is_none();
+                let error_retry_succeeded = succeeded && retry_attempt > 0;
+                let content_retry_succeeded = succeeded
+                    && assistant.stop_reason != StopReason::Aborted
+                    && content_retry_attempt > 0;
+                if error_retry_succeeded || content_retry_succeeded {
+                    let attempt = if error_retry_succeeded {
+                        retry_attempt
+                    } else {
+                        content_retry_attempt
+                    };
                     self.emit(AgentSessionEvent::AutoRetryEnd {
                         success: true,
-                        attempt: retry_attempt,
+                        attempt,
                         final_error: None,
                     });
                     self.retry_attempt.store(0, Ordering::SeqCst);
+                    self.content_retry_attempt.store(0, Ordering::SeqCst);
+                    lock(&self.pending_content_retry_reminder).take();
                 }
             }
         }
@@ -770,13 +786,19 @@ impl Core {
             return false;
         }
         let settings = self.settings_manager.get_retry_settings();
-        let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
-        if !settings.enabled || retry_attempt as f64 >= settings.max_retries {
+        if !settings.enabled {
             return false;
         }
+        let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
+        let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
         for message in messages.iter().rev() {
             if let Some(assistant) = as_assistant(message) {
-                return self.is_retryable_error(assistant);
+                if kiana_core::content_retry::classify_empty_reply(assistant).is_some() {
+                    return content_retry_attempt
+                        < kiana_core::content_retry::MAX_CONTENT_RETRY_ATTEMPTS;
+                }
+                return (retry_attempt as f64) < settings.max_retries
+                    && self.is_retryable_error(assistant);
             }
         }
         false

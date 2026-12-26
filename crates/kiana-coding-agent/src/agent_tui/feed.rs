@@ -356,6 +356,15 @@ impl Feed {
             is_vision_capability_error, kiana_quota_hint, status_code,
         };
         let raw = message.as_str().unwrap_or("请求失败");
+        if kiana_core::content_retry::is_no_answer_failure(raw) {
+            let body = if raw.contains("/model") {
+                raw.to_owned()
+            } else {
+                kiana_core::content_retry::no_answer_failure_message(0)
+            };
+            self.note(true, body);
+            return;
+        }
         if raw.contains("input exceeds the context window before dispatch") {
             self.note(
                 true,

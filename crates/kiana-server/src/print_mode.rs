@@ -1595,6 +1595,10 @@ fn standard_assistant_exit_code(
     io: &Arc<dyn RawStdout>,
     errors: &Arc<dyn PrintErrorSink>,
 ) -> i32 {
+    if kiana_core::content_retry::classify_empty_reply(assistant).is_some() {
+        errors.write_line(&kiana_core::content_retry::no_answer_failure_message(0));
+        return 1;
+    }
     match assistant.stop_reason {
         StopReason::Error | StopReason::Aborted => {
             // TS: `errorMessage || `Request ${stopReason}``；空串是 falsy。

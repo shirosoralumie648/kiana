@@ -60,6 +60,10 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 
 失败的命令工具结果若以 `Command aborted`、`Command timed out after … seconds`、`Command terminated without an exit code` 或 `Operation aborted` 结束，请求变换会追加固定说明，区分用户停止、超时与程序未提供退出码退出；成功输出、普通失败输出和带退出码的退出不加说明。
 
+### 空回答、纯思考与文字工具调用的重试
+
+模型以正常结束（`StopReason::Stop`）给出回答、没有工具调用，且正文去掉空白后为空、只有思考块，或整段正文只由顶层的 `<tool_call>…</tool_call>`、`<tool_calls>…</tool_calls>`、`<function=…>` 标记组成时，会话不把它当成完成。正文里夹带示例、代码围栏或前后有说明文字的标记不算；解析出的内容只用于识别，绝不执行。会话用独立的内容重试计数自动重试，最多 2 次，沿用错误重试的退避、取消和失败回答省略；只省略这次无效回答及其未执行的工具结果，之前已执行工具的结果保留，工具不会重复执行。提醒作为一次性用户消息只加到下一次请求副本，不写入历史，也不改系统提示词；取消或开始新一轮时清理。重试原因写入 `AutoRetryStart.error_message` 和 `RetryEvent.reason`。重试耗尽后发出 `AutoRetryEnd{success:false}`，说明“模型没有给出回答”并提示重试或换模型；非交互 `-p` 返回非 0，JSON 结果 `is_error:true`。请求超时（`The network request timed out. Target endpoint …`）按断线走既有重试并保留已执行工具结果；不可达端点仍不重试。
+
 ### 工具定义和可执行实例
 
 - `ToolDefinition` 是工具目录定义，包含名称、JSON Schema、提示贡献、暴露级别、渲染器和执行逻辑。类型由 `kiana-ext-api` 定义，工具通过 `kiana-tools` 或扩展注册提供。

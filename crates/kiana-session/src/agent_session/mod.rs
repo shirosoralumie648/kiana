@@ -514,6 +514,7 @@ pub(crate) struct Core {
     overflow_recovery_attempted: AtomicBool,
     /// 当前自动重试次数（0 表示不在重试中），与 `retry_abort` 配合。
     retry_attempt: AtomicU64,
+    content_retry_attempt: AtomicU64, // 内容重试次数（空回答、纯思考、文字工具调用），独立于 retry_attempt
     fallback_models_override: Mutex<Option<Vec<String>>>,
     fallback_turn: Mutex<post_run::FallbackTurn>,
     fast_mode: Mutex<kiana_ai::api::fast_mode::FastModeRuntime>,
@@ -646,9 +647,9 @@ pub(crate) struct Core {
     compaction_gate: Mutex<CompactionGate>,
     /// 压缩后待注入下一次 provider 请求的 hidden context（非 tool result）。
     pending_recovery_attachment: Mutex<Option<PendingRecoveryAttachment>>,
-    /// hook 的 `additionalContext`（`PreToolUse` / `SessionStart` / `PostCompact`），
-    /// 待注入下一次 provider 请求；每个元素已 XML 转义并包好 `<hook-context>`。
+    /// hook 的 `additionalContext`（`PreToolUse` / `SessionStart` / `PostCompact`），待注入下一次 provider 请求；每个元素已 XML 转义并包好 `<hook-context>`。
     pending_hook_contexts: Mutex<Vec<String>>,
+    pending_content_retry_reminder: Mutex<Option<String>>, // 内容重试提醒：只进下一份请求副本，不落历史、不改系统提示词
     /// 最近一次手动压缩的收敛观测（`compact()` 成功提交后写入）。
     last_condensation: Mutex<Option<CondensationEvent>>,
     /// 最近一次已组装请求的上下文版本（W-02；只读诊断，不含请求正文）。

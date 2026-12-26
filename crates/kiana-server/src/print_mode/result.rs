@@ -95,11 +95,16 @@ impl InvocationBaseline {
         } else {
             (None, None, None)
         };
+        let result = if terminal.no_answer.is_some() {
+            kiana_core::content_retry::no_answer_failure_message(0)
+        } else {
+            loop_guard_stop_message(session)
+                .or_else(|| session.last_assistant_text())
+                .unwrap_or_default()
+        };
         ResultObject {
             subtype,
-            result: loop_guard_stop_message(session)
-                .or_else(|| session.last_assistant_text())
-                .unwrap_or_default(),
+            result,
             session_id: session.session_id(),
             num_turns: after
                 .assistant_messages
@@ -176,6 +181,7 @@ pub(super) struct InvocationTerminal {
     structured_output: Option<serde_json::Value>,
     max_retries: bool,
     interrupted: bool,
+    no_answer: Option<kiana_core::content_retry::EmptyReplyKind>,
 }
 
 impl InvocationTerminal {
@@ -203,12 +209,19 @@ impl InvocationTerminal {
                 budget = Some(result_budget(session, reason, snapshot.as_ref()));
             }
         }
-        if !interrupted
-            && budget.is_none()
-            && stop_reason != Some(StopReason::Aborted)
-            && loop_guard_stop_message(session).is_some()
-        {
-            stop_reason = Some(StopReason::Error);
+        let mut no_answer = None;
+        if !interrupted && budget.is_none() && stop_reason != Some(StopReason::Aborted) {
+            let latest = latest_assistant_message(session);
+            if latest.as_ref().is_some_and(is_loop_guard_stop_message) {
+                stop_reason = Some(StopReason::Error);
+            } else if !prompt_error && stop_reason == Some(StopReason::Stop) {
+                no_answer = latest.as_ref().and_then(|message| match message {
+                    kiana_agent_core::AgentMessage::Standard(
+                        kiana_ai::types::Message::Assistant(assistant),
+                    ) => kiana_core::content_retry::classify_empty_reply(assistant),
+                    _ => None,
+                });
+            }
         }
         let structured_output = session.structured_output().or_else(|| {
             per_turn_schema.and_then(|schema| {
@@ -228,6 +241,7 @@ impl InvocationTerminal {
             structured_output,
             max_retries,
             interrupted,
+            no_answer,
         }
     }
 
@@ -235,6 +249,7 @@ impl InvocationTerminal {
         self.budget.is_some()
             || self.max_retries
             || self.structured_output.is_some()
+            || self.no_answer.is_some()
             || matches!(
                 self.stop_reason,
                 Some(StopReason::Error | StopReason::Aborted)
@@ -249,6 +264,7 @@ impl InvocationTerminal {
         } else if self.max_retries {
             ResultSubtype::ErrorMaxStructuredOutputRetries
         } else if prompt_error
+            || self.no_answer.is_some()
             || matches!(
                 self.stop_reason,
                 Some(
@@ -347,16 +363,22 @@ pub(super) fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessag
     )
 }
 
+/// 取最新一条 assistant 消息；无回答判定与 loop guard 判定共用同一次读取。
+fn latest_assistant_message(session: &dyn PrintSession) -> Option<kiana_agent_core::AgentMessage> {
+    session
+        .messages()
+        .into_iter()
+        .rev()
+        .find(|message| message.role() == "assistant")
+}
+
 /// 最新一条 assistant 消息若是 loop guard 硬停，返回给用户看的原因。
 ///
 /// 只看最新 assistant，允许其后跟着本次硬停补写的 toolResult：用户回复“继续”并成功
 /// 之后，历史里的 `loopDetected` 消息不应再让当前调用失败。
 fn loop_guard_stop_message(session: &dyn PrintSession) -> Option<String> {
-    let messages = session.messages();
-    let latest = messages
-        .iter()
-        .rev()
-        .find(|message| message.role() == "assistant")?;
+    let latest = latest_assistant_message(session)?;
+    let latest = &latest;
     if !is_loop_guard_stop_message(latest) {
         return None;
     }

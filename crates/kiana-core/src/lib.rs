@@ -107,6 +107,7 @@ pub mod child_process;
 pub mod clipboard;
 pub mod cloud_capabilities;
 pub mod config;
+pub mod content_retry;
 pub mod diagnostics;
 pub mod doctor;
 pub mod event_bus;

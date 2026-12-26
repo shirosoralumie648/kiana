@@ -363,10 +363,21 @@ pub fn explain_request_failure(message: &str) -> String {
 
 /// Include the actual retry index and delay selected by the session.
 pub fn retry(message: &str, attempt: u64, delay_ms: u64) -> String {
-    let reason = match status(message) {
-        Some(429) => "上游限流",
-        Some(500..=599) => "上游服务出错",
-        _ => "请求暂时失败",
+    let lower = message.to_ascii_lowercase();
+    let reason = if message.contains(crate::content_retry::REASON_TEXT_TOOL_CALL) {
+        crate::content_retry::REASON_TEXT_TOOL_CALL
+    } else if message.contains(crate::content_retry::REASON_THINKING_ONLY) {
+        crate::content_retry::REASON_THINKING_ONLY
+    } else if message.contains(crate::content_retry::REASON_EMPTY) {
+        crate::content_retry::REASON_EMPTY
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "请求超时"
+    } else {
+        match status(message) {
+            Some(429) => "上游限流",
+            Some(500..=599) => "上游服务出错",
+            _ => "请求暂时失败",
+        }
     };
     format!(
         "{reason}，正在第 {attempt} 次重试，约 {} 秒后再请求",

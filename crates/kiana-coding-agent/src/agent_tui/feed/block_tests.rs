@@ -170,3 +170,44 @@ fn replayed_provider_errors_redact_secrets_and_live_tips_keep_tui_commands() {
         "{quota}"
     );
 }
+
+fn wide_screen(feed: &mut Feed) -> String {
+    feed.viewport(Theme::Plain, 200, 24, &mut 0)
+        .lines
+        .join("\n")
+}
+
+#[test]
+fn no_answer_failure_shows_chinese_guidance_in_live_and_replayed_paths() {
+    let mut feed = Feed::default();
+    let exhausted = kiana_core::content_retry::no_answer_failure_message(2);
+    feed.update(
+        "turn/completed",
+        &json!({"turn":{"status":"failed","error":{"message":exhausted}}}),
+    );
+    let live = wide_screen(&mut feed);
+    assert!(live.contains("模型没有给出回答"), "{live}");
+    assert!(live.contains("已自动重试 2 次"), "{live}");
+    assert!(live.contains("/model"), "{live}");
+    assert!(
+        !feed
+            .rows
+            .iter()
+            .any(|entry| matches!(entry, Entry::Tool(item) if item["type"] == "providerFailure")),
+        "无回答失败不应走脱敏兜底的 providerFailure 行"
+    );
+
+    let mut feed = Feed::default();
+    feed.provider_failure(&json!("模型没有给出回答"));
+    let bare = wide_screen(&mut feed);
+    assert!(bare.contains("模型没有给出回答"), "{bare}");
+    assert!(bare.contains("重试"), "{bare}");
+    assert!(bare.contains("/model"), "{bare}");
+
+    let mut feed = Feed::default();
+    feed.replay_provider_failure(&json!("模型没有给出回答"));
+    let replayed = wide_screen(&mut feed);
+    assert!(replayed.contains("模型没有给出回答"), "{replayed}");
+    assert!(replayed.contains("重试"), "{replayed}");
+    assert!(replayed.contains("/model"), "{replayed}");
+}

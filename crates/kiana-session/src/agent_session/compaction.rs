@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod content_retry;
+
 impl Core {
     // -- 压缩 ---------------------------------------------------------------
 
@@ -995,17 +997,6 @@ impl Core {
     }
 
     // -- 自动重试 -----------------------------------------------------------
-    pub(super) fn finish_cancelled_retry(&self) {
-        let attempt = self.reset_retry_budget();
-        if attempt == 0 {
-            return;
-        }
-        self.emit(AgentSessionEvent::AutoRetryEnd {
-            success: false,
-            attempt,
-            final_error: Some("Retry cancelled".to_string()),
-        });
-    }
     pub(super) fn reset_retry_budget(&self) -> u64 {
         self.retry_attempt.swap(0, Ordering::SeqCst)
     }
