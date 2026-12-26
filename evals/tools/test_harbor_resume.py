@@ -489,6 +489,7 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
     def test_capabilities_declare_resume(self):
         self.assertTrue(kiana_agent.KianaAgent.capabilities.resume)
         self.assertTrue(kiana_agent.KianaAgent.capabilities.base_url)
+        self.assertTrue(kiana_agent.KianaAgent.capabilities.atif)
 
     async def test_three_step_resume_shares_session_and_conversation(self):
         contexts = [self.new_context() for _ in range(3)]
@@ -737,6 +738,7 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
             "cache_write_tokens",
             "output_tokens",
             "cache_hit_ratio",
+            "cost_usd",
             "last_result_event",
         }
         self.assertEqual(set(diagnostics), expected_keys)
@@ -748,11 +750,28 @@ class HarborResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diagnostics["termination_reason"], "做完")
         self.assertEqual(diagnostics["raw_termination_reason"], "success")
 
+        # 旧自家格式改名保留，Harbor 通用格式写到 trajectory.json。
+        legacy = json.loads((self.logs_dir / "kiana-trajectory.json").read_text())
+        self.assertEqual(set(legacy), {"agent", "model", "metadata", "messages"})
+        self.assertEqual(legacy["agent"], "kiana")
+        self.assertEqual(legacy["model"], "test-model")
+        self.assertEqual(len(legacy["messages"]), 2)
+
         trajectory = json.loads((self.logs_dir / "trajectory.json").read_text())
-        self.assertEqual(set(trajectory), {"agent", "model", "metadata", "messages"})
-        self.assertEqual(trajectory["agent"], "kiana")
-        self.assertEqual(trajectory["model"], "test-model")
-        self.assertEqual(len(trajectory["messages"]), 2)
+        self.assertTrue(trajectory["schema_version"].startswith("ATIF-v1."))
+        self.assertEqual(trajectory["agent"]["name"], "kiana")
+        self.assertEqual(trajectory["agent"]["model_name"], "test-model")
+        self.assertGreaterEqual(len(trajectory["steps"]), 2)
+        self.assertEqual(
+            [step["step_id"] for step in trajectory["steps"]],
+            list(range(1, len(trajectory["steps"]) + 1)),
+        )
+        self.assertEqual(trajectory["steps"][0]["source"], "user")
+        self.assertIn("single step", trajectory["steps"][0]["message"])
+        self.assertEqual(trajectory["final_metrics"]["total_prompt_tokens"], 115)
+        self.assertEqual(trajectory["final_metrics"]["total_cached_tokens"], 10)
+        self.assertEqual(trajectory["final_metrics"]["total_completion_tokens"], 20)
+        self.assertAlmostEqual(trajectory["final_metrics"]["total_cost_usd"], 0.01)
 
         self.assertEqual(context.n_input_tokens, 115)
         self.assertEqual(context.n_cache_tokens, 10)

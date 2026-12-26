@@ -56,7 +56,7 @@ def snapshot_inputs(dataset: Path, tasks: list[str], adapter_dir: Path, binary: 
     return {
         "task_tree_sha256": task_digests,
         "adapter_sha256": {
-            name: file_sha256(adapter_dir / name) for name in ("kiana_agent.py", "host-gateway.yaml")
+            name: file_sha256(adapter_dir / name) for name in ("kiana_agent.py", "kiana_atif.py", "host-gateway.yaml")
         },
         "kiana_binary_sha256": file_sha256(binary) if binary is not None and binary.exists() else None,
     }

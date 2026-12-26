@@ -22,7 +22,7 @@ class HarborSnapshotTests(unittest.TestCase):
         self.runner.write_text("exit 0\n")
         self.adapter = self.root / "adapter"
         self.adapter.mkdir()
-        for name in ("kiana_agent.py", "host-gateway.yaml"):
+        for name in ("kiana_agent.py", "kiana_atif.py", "host-gateway.yaml"):
             (self.adapter / name).write_text(name)
         self.binary = self.root / "kiana-test"
 
