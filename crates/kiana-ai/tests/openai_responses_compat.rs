@@ -1,10 +1,14 @@
 //! `openai-responses-compat.test.ts`。
 
+use crate::common::read_parameters;
 use crate::mock_http;
 
 use std::sync::Arc;
 
 use kiana_ai::api::openai_responses::{OpenAIResponsesOptions, stream_simple};
+use kiana_ai::api::openai_responses_shared::{
+    ConvertResponsesToolsOptions, convert_responses_tools,
+};
 use kiana_ai::types::{
     CacheRetention, Context, Model, ModelThinkingLevel, ProviderHeaders, SimpleStreamOptions,
     StreamOptions, ThinkingLevel, Tool,
@@ -501,4 +505,52 @@ async fn sends_explicit_prompt_cache_mode_when_retention_is_none() {
         payload["prompt_cache_options"],
         json!({ "mode": "explicit" })
     );
+}
+
+/// #375：Responses 本地转换保留 `properties` 键顺序，两种声明转换后仍可区分。
+///
+/// 只证明请求体构造没有归一化顺序；服务端是否重排、重排后是否影响模型无法离线判断。
+#[test]
+fn preserves_read_property_order_in_responses_tool_conversion() {
+    let base = read_parameters::read_parameters();
+    let reversed = read_parameters::reversed_properties(&base);
+    let (original_order, reversed_order) = read_parameters::expected_property_orders();
+    for supports_strict in [false, true] {
+        let options = ConvertResponsesToolsOptions {
+            supports_strict_mode: Some(supports_strict),
+            ..Default::default()
+        };
+        let base_tools =
+            convert_responses_tools(&[read_parameters::read_tool(base.clone())], Some(&options))
+                .expect("responses tools");
+        let reversed_tools = convert_responses_tools(
+            &[read_parameters::read_tool(reversed.clone())],
+            Some(&options),
+        )
+        .expect("responses tools");
+        if supports_strict {
+            assert_eq!(base_tools[0]["strict"], json!(true));
+            assert_eq!(reversed_tools[0]["strict"], json!(true));
+        } else {
+            assert!(base_tools[0].get("strict").is_none());
+            assert!(reversed_tools[0].get("strict").is_none());
+        }
+        let base_schema = &base_tools[0]["parameters"];
+        let reversed_schema = &reversed_tools[0]["parameters"];
+        assert_eq!(
+            read_parameters::property_keys(base_schema),
+            original_order,
+            "supports_strict={supports_strict}"
+        );
+        assert_eq!(
+            read_parameters::property_keys(reversed_schema),
+            reversed_order,
+            "supports_strict={supports_strict}"
+        );
+        assert_ne!(
+            serde_json::to_string(base_schema).unwrap(),
+            serde_json::to_string(reversed_schema).unwrap(),
+            "supports_strict={supports_strict} 转换后顺序差异消失"
+        );
+    }
 }
