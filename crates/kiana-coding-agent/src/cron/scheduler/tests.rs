@@ -415,16 +415,24 @@ async fn grace_one_minute_is_checked_again_before_each_claim() {
     let base = at("2026-11-07T10:00:00Z");
 
     // 排在慢任务后面：B 扫描时只晚 58s，A 跑了 2s 后 B 恰好晚 60s（= grace），仍可启动。
-    for (slow_id, target_id) in [("a-slow", "b-target"), ("b-slow", "a-target")] {
+    // 任务按 id 字典序执行；两种保存顺序都保证 a-slow 先于 b-target。
+    let slow_id = "a-slow";
+    let target_id = "b-target";
+    for save_target_first in [false, true] {
         let store = Arc::new(MemoryCronStore::new());
         let clock = Arc::new(AtomicI64::new(base));
         let dispatcher = ClockStepDispatcher::new(&clock, slow_id, 2);
         let mut slow = job(slow_id, ScheduleSpec::duration("1h"), base);
         slow.grace_minutes = 1;
-        store.save_job(&slow).expect("save slow");
         let mut target = job(target_id, ScheduleSpec::duration("1h"), base - 58);
         target.grace_minutes = 1;
-        store.save_job(&target).expect("save target");
+        if save_target_first {
+            store.save_job(&target).expect("save target");
+            store.save_job(&slow).expect("save slow");
+        } else {
+            store.save_job(&slow).expect("save slow");
+            store.save_job(&target).expect("save target");
+        }
         let scheduler = scheduler(store.clone(), dispatcher.clone(), clock.clone());
         let report = scheduler.tick(base).await.expect("tick");
         assert!(
@@ -442,16 +450,23 @@ async fn grace_one_minute_is_checked_again_before_each_claim() {
     }
 
     // 同样排在慢任务后面：B 扫描时晚 59s（未超 grace），A 跑 2s 后 B 晚 61s，只记一次 missed。
-    for (slow_id, target_id) in [("a-slow", "b-target"), ("b-slow", "a-target")] {
+    let slow_id = "a-slow";
+    let target_id = "b-target";
+    for save_target_first in [false, true] {
         let store = Arc::new(MemoryCronStore::new());
         let clock = Arc::new(AtomicI64::new(base));
         let dispatcher = ClockStepDispatcher::new(&clock, slow_id, 2);
         let mut slow = job(slow_id, ScheduleSpec::duration("1h"), base);
         slow.grace_minutes = 1;
-        store.save_job(&slow).expect("save slow");
         let mut target = job(target_id, ScheduleSpec::duration("1h"), base - 59);
         target.grace_minutes = 1;
-        store.save_job(&target).expect("save target");
+        if save_target_first {
+            store.save_job(&target).expect("save target");
+            store.save_job(&slow).expect("save slow");
+        } else {
+            store.save_job(&slow).expect("save slow");
+            store.save_job(&target).expect("save target");
+        }
         let scheduler = scheduler(store.clone(), dispatcher.clone(), clock.clone());
         let report = scheduler.tick(base).await.expect("tick");
         assert_eq!(report.dispatched, vec![slow_id.to_string()]);
@@ -542,8 +557,9 @@ async fn started_job_finishes_past_grace_and_missed_slot_is_not_replayed_after_r
     let store = Arc::new(MemoryCronStore::new());
     let clock = Arc::new(AtomicI64::new(base));
     // A 在宽限内启动，但运行了 120s 跨过自己的 60s 宽限线；B 排在后面被拖过 grace=0 截止线。
+    // A 用 2h 周期，重启后 tick 落在 B 的下一槽位（+1h）时 A 不会再次到期。
     let dispatcher = ClockStepDispatcher::new(&clock, "a-runner", 120);
-    let mut runner = job("a-runner", ScheduleSpec::duration("1h"), base);
+    let mut runner = job("a-runner", ScheduleSpec::duration("2h"), base);
     runner.grace_minutes = 1;
     let mut queued = job("b-queued", ScheduleSpec::duration("1h"), base);
     queued.grace_minutes = 0;
@@ -563,6 +579,11 @@ async fn started_job_finishes_past_grace_and_missed_slot_is_not_replayed_after_r
     assert_eq!(runner_exec.started_at, Some(base));
     assert_eq!(runner_exec.finished_at, Some(base + 120));
     assert!(runner_exec.error.is_none());
+    let missed_before_restart = missed_error(&store, "b-queued");
+    assert!(
+        missed_before_restart.contains("exceeded grace after queueing"),
+        "{missed_before_restart}"
+    );
 
     // B 被推进到下一槽位；模拟重启换新 scheduler 实例，时钟拨到 B 下一槽位：
     // 既不补发错过的旧槽位（旧槽位 missed 记录仍只有 1 条），也不跳过下一次正常任务。
@@ -580,7 +601,32 @@ async fn started_job_finishes_past_grace_and_missed_slot_is_not_replayed_after_r
     assert_eq!(report.dispatched, vec!["b-queued"]);
     assert!(report.missed.is_empty());
     assert_eq!(restarted_dispatcher.seen(), vec!["b-queued"]);
-    assert!(missed_error(&store, "b-queued").contains("after queueing"));
+    let queued_executions: Vec<_> = store
+        .list_executions()
+        .expect("executions")
+        .into_iter()
+        .filter(|execution| execution.job_id == "b-queued")
+        .collect();
+    assert_eq!(
+        queued_executions.len(),
+        2,
+        "one missed slot plus one normal run"
+    );
+    let missed_runs: Vec<_> = queued_executions
+        .iter()
+        .filter(|execution| execution.status == ExecutionStatus::Missed)
+        .collect();
+    assert_eq!(missed_runs.len(), 1, "missed slot must not be replayed");
+    assert_eq!(
+        missed_runs[0].error.as_deref(),
+        Some(missed_before_restart.as_str())
+    );
+    assert!(
+        queued_executions
+            .iter()
+            .any(|execution| execution.status == ExecutionStatus::Completed),
+        "next normal slot must still run"
+    );
 }
 
 #[tokio::test]
