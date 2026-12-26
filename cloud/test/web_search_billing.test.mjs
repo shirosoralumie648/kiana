@@ -299,7 +299,7 @@ function searchRequest(protocol,model,marker,stream,overrides={}) {
     data:{model,input:marker,stream,tools:[{type:'web_search'}],...overrides},
   };
   return {
-    path:`/v1beta/models/${model}:${stream?':streamGenerateContent?alt=sse':':generateContent'}`,
+    path:`/v1beta/models/${model}${stream?':streamGenerateContent?alt=sse':':generateContent'}`,
     data:{contents:[{role:'user',parts:[{text:marker}]}],tools:[{google_search:{}}],...overrides},
   };
 }

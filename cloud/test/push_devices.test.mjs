@@ -189,7 +189,7 @@ test('push filters gate categories and projects and quiet hours defer approvals'
     return current.event==='approval'&&current.revision>before.revision?current:undefined;
   });
   assert.equal(deferred.urgent,null);
-  assert.equal(deferred.deliveredCount,0);
+  assert.equal(deferred.deliveryCount,0);
   await new Promise(resolve=>setTimeout(resolve,800));
   assert.equal(f.messages.length,2);
   await send({filters:{urgentExempt:true}});

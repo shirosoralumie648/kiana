@@ -62,7 +62,11 @@ function runGuard(overrides) {
 test('cloud-preview 用 pull_request 触发而不是 pull_request_target', () => {
   assert.ok(!source.includes('pull_request_target'));
   const onBlock = source.match(/^on:\n(?:  .*\n)+/m)?.[0].trim();
-  assert.equal(onBlock, 'on:\n  pull_request:\n    types: [opened, synchronize, reopened, closed]');
+  assert.equal(
+    onBlock,
+    'on:\n  pull_request:\n    types: [opened, synchronize, reopened, closed]\n'
+      + '    # next only compiles. See next.yml.\n    branches-ignore: [next]',
+  );
 });
 
 test('顶层权限只读并保留按 PR 分组的并发设置', () => {
