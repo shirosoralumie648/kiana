@@ -1,0 +1,790 @@
+use super::manifest::parse_csv_records;
+use super::*;
+use serde_json::json;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct MockState {
+    calls: Vec<String>,
+    active: usize,
+    max_active: usize,
+    fail_once: Vec<String>,
+    failed_once: HashSet<String>,
+    fail_always: Vec<String>,
+    external_write: Vec<String>,
+    pause_after: Option<usize>,
+    control: Option<BatchControl>,
+    cost_usd: f64,
+    tokens: u64,
+}
+
+struct MockWorker {
+    state: Rc<RefCell<MockState>>,
+    slow_index: Option<usize>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl BatchWorker for MockWorker {
+    async fn run(
+        &self,
+        item: &BatchItem,
+        cancel: &CancellationToken,
+    ) -> Result<BatchWorkOutput, BatchWorkerError> {
+        if cancel.is_cancelled() {
+            return Err(BatchWorkerError::new("execution cancelled"));
+        }
+        let (call_no, fail, external, control, pause_after, cost, tokens) = {
+            let mut state = self.state.borrow_mut();
+            state.calls.push(item.id.clone());
+            state.active += 1;
+            if state.active > state.max_active {
+                state.max_active = state.active;
+            }
+            let call_no = state.calls.len();
+            let fail_once =
+                state.fail_once.contains(&item.id) && state.failed_once.insert(item.id.clone());
+            let fail = fail_once || state.fail_always.contains(&item.id);
+            let external = state.external_write.contains(&item.id);
+            let control = state.control.clone();
+            let pause_after = state.pause_after == Some(call_no);
+            (
+                call_no,
+                fail,
+                external,
+                control,
+                pause_after,
+                state.cost_usd,
+                state.tokens,
+            )
+        };
+        let yields = if self.slow_index == Some(item.index) {
+            20
+        } else {
+            2
+        };
+        for _ in 0..yields {
+            tokio::task::yield_now().await;
+        }
+        if cancel.is_cancelled() {
+            let mut state = self.state.borrow_mut();
+            state.active -= 1;
+            return Err(BatchWorkerError::new("execution cancelled"));
+        }
+        if let Some(control) = control
+            && pause_after
+        {
+            control.pause();
+        }
+        let receipt = BatchReceipt {
+            id: format!("mock-{}-{}", item.id, call_no),
+            cost_usd: cost,
+            tokens,
+            external_write: external,
+        };
+        let mut state = self.state.borrow_mut();
+        state.active -= 1;
+        if external {
+            return Err(BatchWorkerError {
+                message: format!("external write failed for {}", item.id),
+                receipt: Some(receipt),
+                external_write: true,
+            });
+        }
+        if fail {
+            return Err(BatchWorkerError {
+                message: format!("mock failure for {}", item.id),
+                receipt: Some(receipt),
+                external_write: false,
+            });
+        }
+        Ok(BatchWorkOutput {
+            result: json!(format!("result for {} from {}", item.id, item.source)),
+            citations: vec![BatchCitation {
+                source: item.source.clone(),
+                location: format!("line {}", item.index),
+                quote: Some(format!("quote {}", item.id)),
+            }],
+            receipt,
+        })
+    }
+}
+
+fn write_file(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+fn manifest_rows(dir: &Path, name: &str, rows: &[(String, String, String)]) -> PathBuf {
+    let mut text = String::from("id,source,task\n");
+    for (id, source, task) in rows {
+        text.push_str(&format!("{id},{source},{task}\n"));
+    }
+    write_file(dir, name, &text)
+}
+
+fn row(id: &str, source: &str, task: &str) -> (String, String, String) {
+    (id.to_string(), source.to_string(), task.to_string())
+}
+
+fn mock_worker(state: &Rc<RefCell<MockState>>, slow_index: Option<usize>) -> Rc<dyn BatchWorker> {
+    Rc::new(MockWorker {
+        state: state.clone(),
+        slow_index,
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hundred_items_rerun_only_failed_and_export_input_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for i in 1..=100 {
+        let id = format!("doc-{i:03}");
+        let source = format!("docs/{id}.txt");
+        write_file(dir.path(), &source, &format!("content {id}"));
+        rows.push(row(&id, &source, &format!("summarize {id}")));
+    }
+    let manifest = manifest_rows(dir.path(), "manifest.csv", &rows);
+    let store = BatchStore::new(dir.path().join("store"));
+    let limits = BatchLimits {
+        concurrency: 4,
+        ..BatchLimits::default()
+    };
+    let spec = import_manifest(&store, &manifest, limits).unwrap();
+    assert_eq!(spec.rows.len(), 100);
+    let state = Rc::new(RefCell::new(MockState::default()));
+    {
+        let mut state = state.borrow_mut();
+        state.fail_once.push("doc-051".into());
+        state.cost_usd = 0.001;
+        state.tokens = 10;
+    }
+    let control = BatchControl::new();
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, Some(1)),
+        control,
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.dispatched, 100);
+    assert_eq!(report.saved, 99);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.stop, None);
+    assert!(state.borrow().max_active <= 4);
+    assert_eq!(state.borrow().calls.len(), 100);
+
+    let spec2 = store.load_spec(&spec.batch_id).unwrap();
+    let run2 = BatchRun::new(
+        store.clone(),
+        spec2.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report2 = run2.execute(RunMode::FailedOnly).await.unwrap();
+    assert_eq!(report2.dispatched, 1);
+    assert_eq!(report2.saved, 100);
+    assert_eq!(report2.failed, 0);
+    assert_eq!(report2.pending, 0);
+    let calls = state.borrow().calls.clone();
+    assert_eq!(calls.len(), 101);
+    for id in &calls {
+        let expected = if id == "doc-051" { 2 } else { 1 };
+        assert_eq!(
+            calls.iter().filter(|candidate| *candidate == id).count(),
+            expected
+        );
+    }
+    let items = store.load_items(&spec2).unwrap();
+    assert_eq!(items.len(), 100);
+    assert!(
+        items
+            .iter()
+            .all(|record| record.status == BatchItemStatus::Saved)
+    );
+    assert_eq!(items[50].attempts, 2);
+    for (position, record) in items.iter().enumerate() {
+        assert_eq!(record.attempts, if position == 50 { 2 } else { 1 });
+    }
+    let csv = store.export_csv(&spec.batch_id).unwrap();
+    let parsed = parse_csv_records(&csv).unwrap();
+    assert_eq!(parsed.len(), 101);
+    assert_eq!(parsed[0][0], "index");
+    assert_eq!(parsed[0][1], "id");
+    for (i, line) in parsed.iter().enumerate().skip(1) {
+        let expected_id = format!("doc-{i:03}");
+        assert_eq!(line[0], i.to_string());
+        assert_eq!(line[1], expected_id);
+        assert_eq!(line[2], format!("docs/{expected_id}.txt"));
+        assert_eq!(
+            line[11],
+            format!("result for {expected_id} from docs/{expected_id}.txt")
+        );
+        assert_eq!(line[12], format!("docs/{expected_id}.txt:line {i}"));
+    }
+}
+
+#[test]
+fn rejects_duplicate_ids_and_empty_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "a");
+    let store = BatchStore::new(dir.path().join("store"));
+    let duplicate = manifest_rows(
+        dir.path(),
+        "duplicate.csv",
+        &[row("x", "a.txt", "first"), row("x", "a.txt", "second")],
+    );
+    let error = import_manifest(&store, &duplicate, BatchLimits::default()).unwrap_err();
+    assert!(error.to_string().contains("duplicate"));
+    let empty = write_file(dir.path(), "empty.csv", "id,source,task\n");
+    let error = import_manifest(&store, &empty, BatchLimits::default()).unwrap_err();
+    assert!(error.to_string().contains("empty"));
+    let empty_json = write_file(dir.path(), "empty.json", "[]");
+    let error = import_manifest(&store, &empty_json, BatchLimits::default()).unwrap_err();
+    assert!(error.to_string().contains("empty"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn duplicate_names_and_same_content_stay_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a/doc.txt", "same content");
+    write_file(dir.path(), "b/doc.txt", "same content");
+    write_file(dir.path(), "x.txt", "shared content");
+    write_file(dir.path(), "y.txt", "shared content");
+    let rows = vec![
+        row("r1", "a/doc.txt", "task same"),
+        row("r2", "b/doc.txt", "task same"),
+        row("r3", "x.txt", "task same"),
+        row("r4", "y.txt", "task same"),
+    ];
+    let manifest = manifest_rows(dir.path(), "m.csv", &rows);
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    assert_eq!(spec.rows.len(), 4);
+    assert_ne!(spec.rows[0].source_path, spec.rows[1].source_path);
+    assert_eq!(spec.rows[0].source_version, spec.rows[1].source_version);
+    assert_eq!(spec.rows[0].input_version, spec.rows[1].input_version);
+    assert_eq!(spec.rows[2].source_version, spec.rows[3].source_version);
+    assert_eq!(spec.rows[2].input_version, spec.rows[3].input_version);
+    assert_ne!(spec.rows[2].source, spec.rows[3].source);
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.saved, 4);
+    let items = store.load_items(&spec).unwrap();
+    for (manifest_row, record) in spec.rows.iter().zip(items.iter()) {
+        assert_eq!(record.id, manifest_row.id);
+        assert_eq!(record.source, manifest_row.source);
+        assert_eq!(
+            record.result,
+            Some(json!(format!(
+                "result for {} from {}",
+                manifest_row.id, manifest_row.source
+            )))
+        );
+        assert_eq!(record.citations.len(), 1);
+        assert_eq!(record.citations[0].source, manifest_row.source);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn missing_file_is_previewed_and_not_dispatched() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "ok.txt", "ok");
+    let manifest = manifest_rows(
+        dir.path(),
+        "m.csv",
+        &[
+            row("ok", "ok.txt", "read"),
+            row("gone", "missing.txt", "read"),
+        ],
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    assert!(!spec.rows[0].missing);
+    assert!(spec.rows[1].missing);
+    assert_eq!(spec.rows[1].source_version, "missing");
+    let preview = format_preview(&spec);
+    assert!(preview.contains("缺文件"));
+    assert!(preview.contains("gone"));
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.dispatched, 1);
+    assert_eq!(report.saved, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(state.borrow().calls, vec!["ok".to_string()]);
+    let items = store.load_items(&spec).unwrap();
+    assert_eq!(items[1].status, BatchItemStatus::Failed);
+    assert_eq!(items[1].attempts, 0);
+    assert!(items[1].error.as_deref().unwrap_or("").contains("missing"));
+    let csv = store.export_csv(&spec.batch_id).unwrap();
+    assert_eq!(parse_csv_records(&csv).unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn recheck_marks_changed_inputs_for_review_and_keeps_old_citations() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "version one");
+    write_file(dir.path(), "b.txt", "b content");
+    let manifest = manifest_rows(
+        dir.path(),
+        "m.csv",
+        &[row("a", "a.txt", "task a"), row("b", "b.txt", "task b")],
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    assert_eq!(run.execute(RunMode::Pending).await.unwrap().saved, 2);
+    let old_items = store.load_items(&spec).unwrap();
+    let old_a_version = old_items[0].input_version.clone();
+    write_file(dir.path(), "a.txt", "version two");
+    let manifest2 = manifest_rows(
+        dir.path(),
+        "m2.csv",
+        &[
+            row("a", "a.txt", "task a"),
+            row("b", "b.txt", "task b changed"),
+        ],
+    );
+    let recheck = store.recheck(&spec, &manifest2).unwrap();
+    assert_eq!(recheck.review.len(), 2);
+    assert!(recheck.review.contains(&"a".to_string()));
+    assert!(recheck.review.contains(&"b".to_string()));
+    let review_text = format_recheck(&recheck);
+    assert!(review_text.contains("需复核"));
+    assert!(review_text.contains('a'));
+    assert!(review_text.contains('b'));
+    assert!(recheck.added.is_empty());
+    assert_eq!(recheck.unchanged, 0);
+    let spec2 = store.load_spec(&spec.batch_id).unwrap();
+    let items2 = store.load_items(&spec2).unwrap();
+    assert!(items2[0].needs_review);
+    assert!(items2[1].needs_review);
+    assert_eq!(
+        items2[0].result_input_version.as_deref(),
+        Some(old_a_version.as_str())
+    );
+    assert_eq!(items2[0].input_version, spec2.rows[0].input_version);
+    assert_ne!(items2[0].input_version, old_a_version);
+    assert_eq!(items2[0].result, old_items[0].result);
+    assert_eq!(items2[0].citations, old_items[0].citations);
+    let csv = store.export_csv(&spec.batch_id).unwrap();
+    let parsed = parse_csv_records(&csv).unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[1][9], "true");
+    assert_eq!(parsed[1][10], old_a_version);
+    assert_eq!(parsed[1][3], spec2.rows[0].input_version);
+    assert_eq!(parsed[1][11], "result for a from a.txt");
+    assert_eq!(parsed[1][12], "a.txt:line 1");
+
+    write_file(dir.path(), "c.txt", "c content");
+    let manifest3 = manifest_rows(
+        dir.path(),
+        "m3.csv",
+        &[row("a", "a.txt", "task a"), row("c", "c.txt", "task c")],
+    );
+    let recheck3 = store.recheck(&spec2, &manifest3).unwrap();
+    assert_eq!(recheck3.added, vec!["c".to_string()]);
+    assert_eq!(recheck3.removed, vec!["b".to_string()]);
+    assert_eq!(recheck3.unchanged, 1);
+    let spec3 = store.load_spec(&spec.batch_id).unwrap();
+    let csv3 = store.export_csv(&spec.batch_id).unwrap();
+    let parsed3 = parse_csv_records(&csv3).unwrap();
+    assert_eq!(parsed3.len(), 4);
+    assert_eq!(parsed3[2][1], "b");
+    assert_eq!(parsed3[2][18], "true");
+    assert_eq!(parsed3[3][1], "c");
+    assert_eq!(spec3.rows[2].index, 3);
+    let stable = store.recheck(&spec3, &manifest3).unwrap();
+    assert!(stable.review.is_empty());
+    assert!(stable.added.is_empty());
+    assert!(stable.removed.is_empty());
+    assert_eq!(stable.unchanged, 2);
+    assert_eq!(format_recheck(&stable), "无需复核：2 项未变。");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pause_stops_dispatching_new_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for i in 1..=5 {
+        let id = format!("p{i}");
+        write_file(dir.path(), &format!("{id}.txt"), "x");
+        rows.push(row(&id, &format!("{id}.txt"), "read"));
+    }
+    let manifest = manifest_rows(dir.path(), "m.csv", &rows);
+    let store = BatchStore::new(dir.path().join("store"));
+    let limits = BatchLimits {
+        concurrency: 1,
+        ..BatchLimits::default()
+    };
+    let spec = import_manifest(&store, &manifest, limits).unwrap();
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let control = BatchControl::new();
+    {
+        let mut state = state.borrow_mut();
+        state.pause_after = Some(1);
+        state.control = Some(control.clone());
+    }
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        control,
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.dispatched, 1);
+    assert_eq!(report.saved, 1);
+    assert_eq!(report.pending, 4);
+    assert_eq!(report.stop, Some(BatchStopReason::Paused));
+    assert_eq!(state.borrow().calls.len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_exhaustion_stops_new_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for i in 1..=5 {
+        let id = format!("b{i}");
+        write_file(dir.path(), &format!("{id}.txt"), "x");
+        rows.push(row(&id, &format!("{id}.txt"), "read"));
+    }
+    let manifest = manifest_rows(dir.path(), "m.csv", &rows);
+    let store = BatchStore::new(dir.path().join("store"));
+    let limits = BatchLimits {
+        concurrency: 1,
+        max_cost_usd: Some(0.02),
+        max_tokens: None,
+    };
+    let spec = import_manifest(&store, &manifest, limits).unwrap();
+    let state = Rc::new(RefCell::new(MockState::default()));
+    {
+        let mut state = state.borrow_mut();
+        state.cost_usd = 0.01;
+        state.tokens = 1;
+    }
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.dispatched, 2);
+    assert_eq!(report.saved, 2);
+    assert_eq!(report.pending, 3);
+    assert_eq!(report.stop, Some(BatchStopReason::BudgetExhausted));
+    assert_eq!(state.borrow().calls.len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn token_budget_exhaustion_stops_new_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for i in 1..=3 {
+        let id = format!("t{i}");
+        write_file(dir.path(), &format!("{id}.txt"), "x");
+        rows.push(row(&id, &format!("{id}.txt"), "read"));
+    }
+    let manifest = manifest_rows(dir.path(), "m.csv", &rows);
+    let store = BatchStore::new(dir.path().join("store"));
+    let limits = BatchLimits {
+        concurrency: 1,
+        max_cost_usd: None,
+        max_tokens: Some(5),
+    };
+    let spec = import_manifest(&store, &manifest, limits).unwrap();
+    let state = Rc::new(RefCell::new(MockState::default()));
+    state.borrow_mut().tokens = 3;
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.dispatched, 2);
+    assert_eq!(report.saved, 2);
+    assert_eq!(report.pending, 1);
+    assert_eq!(report.stop, Some(BatchStopReason::BudgetExhausted));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn durable_pause_flag_blocks_dispatch_until_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "a");
+    write_file(dir.path(), "b.txt", "b");
+    let manifest = manifest_rows(
+        dir.path(),
+        "m.csv",
+        &[row("a", "a.txt", "read"), row("b", "b.txt", "read")],
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    store.set_paused(&spec.batch_id, true).unwrap();
+    assert!(store.is_paused(&spec.batch_id).unwrap());
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.dispatched, 0);
+    assert_eq!(report.pending, 2);
+    assert_eq!(report.stop, Some(BatchStopReason::Paused));
+    assert!(state.borrow().calls.is_empty());
+    store.set_paused(&spec.batch_id, false).unwrap();
+    let run2 = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report2 = run2.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report2.dispatched, 2);
+    assert_eq!(report2.saved, 2);
+    assert_eq!(report2.stop, None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_external_write_receipt_is_reconciled_not_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "a");
+    let manifest = manifest_rows(dir.path(), "m.csv", &[row("a", "a.txt", "read")]);
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let mut items = store.load_items(&spec).unwrap();
+    items[0].status = BatchItemStatus::Failed;
+    items[0].attempts = 1;
+    items[0].receipt = Some(BatchReceipt {
+        id: "r-a".into(),
+        cost_usd: 0.01,
+        tokens: 2,
+        external_write: true,
+    });
+    store.save_item(&spec.batch_id, &items[0]).unwrap();
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::FailedOnly).await.unwrap();
+    assert_eq!(report.dispatched, 0);
+    assert_eq!(report.recovered_reconciliation, 1);
+    assert!(state.borrow().calls.is_empty());
+    let after = store.load_items(&spec).unwrap();
+    assert_eq!(after[0].status, BatchItemStatus::NeedsReconciliation);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn received_but_unconfirmed_checks_receipt_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "a");
+    write_file(dir.path(), "b.txt", "b");
+    let manifest = manifest_rows(
+        dir.path(),
+        "m.csv",
+        &[row("a", "a.txt", "read"), row("b", "b.txt", "read")],
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let mut items = store.load_items(&spec).unwrap();
+    items[0].status = BatchItemStatus::Received;
+    items[0].attempts = 1;
+    items[0].result = Some(json!("ok a"));
+    items[0].receipt = Some(BatchReceipt {
+        id: "r-a".into(),
+        cost_usd: 0.01,
+        tokens: 5,
+        external_write: false,
+    });
+    items[0].attempt_cost_usd = 0.01;
+    items[0].attempt_tokens = 5;
+    items[0].cost_usd = 0.01;
+    items[0].tokens = 5;
+    store.save_item(&spec.batch_id, &items[0]).unwrap();
+    items[1].status = BatchItemStatus::Received;
+    items[1].attempts = 1;
+    items[1].result = Some(json!("ok b"));
+    items[1].receipt = Some(BatchReceipt {
+        id: "r-b".into(),
+        cost_usd: 0.01,
+        tokens: 5,
+        external_write: false,
+    });
+    items[1].attempt_cost_usd = 0.5;
+    items[1].attempt_tokens = 5;
+    items[1].cost_usd = 0.5;
+    items[1].tokens = 5;
+    store.save_item(&spec.batch_id, &items[1]).unwrap();
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::FailedOnly).await.unwrap();
+    assert_eq!(report.dispatched, 0);
+    assert_eq!(report.recovered_saved, 1);
+    assert_eq!(report.recovered_reconciliation, 1);
+    assert_eq!(state.borrow().calls.len(), 0);
+    let after = store.load_items(&spec).unwrap();
+    assert_eq!(after[0].status, BatchItemStatus::Saved);
+    assert_eq!(after[1].status, BatchItemStatus::NeedsReconciliation);
+    let run2 = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report2 = run2.execute(RunMode::FailedOnly).await.unwrap();
+    assert_eq!(report2.dispatched, 0);
+    assert_eq!(state.borrow().calls.len(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_dispatch_and_external_write_are_not_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "a");
+    write_file(dir.path(), "b.txt", "b");
+    write_file(dir.path(), "c.txt", "c");
+    let manifest = manifest_rows(
+        dir.path(),
+        "m.csv",
+        &[
+            row("a", "a.txt", "read"),
+            row("b", "b.txt", "read"),
+            row("c", "c.txt", "read"),
+        ],
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let mut items = store.load_items(&spec).unwrap();
+    items[0].status = BatchItemStatus::Running;
+    items[0].attempts = 1;
+    store.save_item(&spec.batch_id, &items[0]).unwrap();
+    let state = Rc::new(RefCell::new(MockState::default()));
+    state.borrow_mut().external_write.push("b".into());
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(report.recovered_reconciliation, 1);
+    assert_eq!(report.dispatched, 2);
+    assert_eq!(report.saved, 1);
+    assert_eq!(report.needs_reconciliation, 2);
+    let calls = state.borrow().calls.clone();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.contains(&"b".to_string()));
+    assert!(calls.contains(&"c".to_string()));
+    let after = store.load_items(&spec).unwrap();
+    assert_eq!(after[0].status, BatchItemStatus::NeedsReconciliation);
+    assert_eq!(after[1].status, BatchItemStatus::NeedsReconciliation);
+    assert!(after[1].receipt.as_ref().unwrap().external_write);
+    let run2 = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report2 = run2.execute(RunMode::FailedOnly).await.unwrap();
+    assert_eq!(report2.dispatched, 0);
+    assert_eq!(state.borrow().calls.len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn preview_and_status_texts_show_ids_sources_tasks_and_state() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "a");
+    let manifest = manifest_rows(dir.path(), "m.csv", &[row("a", "a.txt", "summarize a")]);
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let preview = format_preview(&spec);
+    assert!(preview.contains("a.txt"));
+    assert!(preview.contains("summarize a"));
+    assert!(preview.contains(&spec.rows[0].input_version));
+    let before = format_status(&store, &spec.batch_id).unwrap();
+    assert!(before.contains("pending"));
+    assert!(before.contains("attempts=0"));
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let report = run.execute(RunMode::Pending).await.unwrap();
+    let text = format_run_report(&report);
+    assert!(text.contains("完成"));
+    assert!(text.contains("已保存 1"));
+    let after = format_status(&store, &spec.batch_id).unwrap();
+    assert!(after.contains("saved"));
+    assert!(after.contains("attempts=1"));
+}
+
+#[test]
+fn json_manifest_imports_rows_and_options_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "a");
+    let manifest = write_file(
+        dir.path(),
+        "m.json",
+        r#"[{"id":"j1","source":"a.txt","task":"read a"}]"#,
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let limits = parse_limits(&[
+        "--concurrency",
+        "2",
+        "--max-cost",
+        "1.5",
+        "--max-tokens",
+        "100",
+    ])
+    .unwrap();
+    assert_eq!(limits.concurrency, 2);
+    assert_eq!(limits.max_cost_usd, Some(1.5));
+    assert_eq!(limits.max_tokens, Some(100));
+    let spec = import_manifest(&store, &manifest, limits).unwrap();
+    assert_eq!(spec.rows.len(), 1);
+    assert_eq!(spec.rows[0].id, "j1");
+    assert_eq!(spec.rows[0].task, "read a");
+    assert!(!spec.rows[0].missing);
+    let options = parse_run_options(&["--only-failed", "--role", "reviewer"]).unwrap();
+    assert!(options.only_failed);
+    assert_eq!(options.role, "reviewer");
+    assert!(parse_limits(&["--concurrency", "0"]).is_err());
+    assert!(parse_limits(&["--bogus"]).is_err());
+}

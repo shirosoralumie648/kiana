@@ -18,6 +18,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | run-log <work> [revision] | run-original <work> <run> <sequence> | run-compare <work> <JSON> | run-annotate <work> <revision> <JSON> | rework-brief <work> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
+    " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest>",
     " | approvals [--all] | approve <approvalId>",
     " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
 );
@@ -62,8 +63,94 @@ pub(super) async fn execute_desk_command(
         ["decision", id, rest @ ..] => {
             crate::personal_home::portfolio::decision(session, id, rest).await
         }
+        ["batch", rest @ ..] => batch_command(session, rest).await,
         _ => return None,
     })
+}
+
+/// Per-workspace batch storage under the session's agent data directory.
+fn batch_store(session: &AgentSession) -> Result<crate::workflow::batch::BatchStore, String> {
+    let root = std::path::Path::new(session.session_manager().get_cwd())
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let workspace_id = crate::subagent::result::sha256_hex(root.as_os_str().as_encoded_bytes());
+    let root = session
+        .settings_manager()
+        .agent_dir()
+        .join("local-fleet")
+        .join(workspace_id)
+        .join("batches");
+    Ok(crate::workflow::batch::BatchStore::new(root))
+}
+
+async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String, String> {
+    use crate::workflow::batch::{
+        BatchControl, BatchRun, FleetBatchWorker, RunMode, export_to_path, format_preview,
+        format_recheck, format_run_report, format_status, import_manifest, parse_limits,
+        parse_run_options,
+    };
+    use std::rc::Rc;
+
+    let store = batch_store(session)?;
+    match parts {
+        ["preview", manifest, rest @ ..] => {
+            let limits = parse_limits(rest)?;
+            let spec = import_manifest(&store, std::path::Path::new(manifest), limits)
+                .map_err(|error| error.to_string())?;
+            Ok(format_preview(&spec))
+        }
+        ["run", batch_id, rest @ ..] => {
+            let options = parse_run_options(rest)?;
+            let spec = store
+                .load_spec(batch_id)
+                .map_err(|error| error.to_string())?;
+            let worker = FleetBatchWorker::for_session(session, &options.role)?;
+            let mode = if options.only_failed {
+                RunMode::FailedOnly
+            } else {
+                RunMode::Pending
+            };
+            let run = BatchRun::new(store, spec, Rc::new(worker), BatchControl::new());
+            let report = run.execute(mode).await.map_err(|error| error.to_string())?;
+            Ok(format_run_report(&report))
+        }
+        ["status", batch_id] => format_status(&store, batch_id).map_err(|error| error.to_string()),
+        ["export", batch_id] => {
+            export_to_path(&store, batch_id, None).map_err(|error| error.to_string())
+        }
+        ["export", batch_id, path] => {
+            export_to_path(&store, batch_id, Some(std::path::Path::new(path)))
+                .map_err(|error| error.to_string())
+        }
+        ["pause", batch_id] => {
+            store
+                .load_spec(batch_id)
+                .map_err(|error| error.to_string())?;
+            store
+                .set_paused(batch_id, true)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Batch {batch_id} 已暂停，不再派发新任务。"))
+        }
+        ["resume", batch_id] => {
+            store
+                .load_spec(batch_id)
+                .map_err(|error| error.to_string())?;
+            store
+                .set_paused(batch_id, false)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Batch {batch_id} 已恢复。"))
+        }
+        ["recheck", batch_id, manifest] => {
+            let spec = store
+                .load_spec(batch_id)
+                .map_err(|error| error.to_string())?;
+            let result = store
+                .recheck(&spec, std::path::Path::new(manifest))
+                .map_err(|error| error.to_string())?;
+            Ok(format_recheck(&result))
+        }
+        _ => Err(WORK_COMMAND_USAGE.to_string()),
+    }
 }
 
 /// Only the explicit, write-capable panel command can raise a Work's totals.
