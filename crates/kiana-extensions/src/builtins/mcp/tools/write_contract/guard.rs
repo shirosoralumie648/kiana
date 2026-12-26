@@ -134,18 +134,18 @@ impl WriteGuard {
             }
             None => (None, None),
         };
-        let object_key = object_id.as_ref().map(object_key);
+        let mapped_object_key = object_id.as_ref().map(object_key);
         let key = object_id.as_ref().map(|id| ReceiptKey {
             session: session.to_owned(),
             server: self.server.clone(),
-            object: object_key.clone().unwrap_or_else(|| object_key(id)),
+            object: mapped_object_key.clone().unwrap_or_else(|| object_key(id)),
         });
         if contract.mode == WriteMode::Advisory {
             return self.advisory_preparation(
                 args,
                 contract,
                 object_id,
-                object_key,
+                mapped_object_key,
                 key,
                 model_revision,
             );
@@ -163,7 +163,7 @@ impl WriteGuard {
                 contract,
                 "missing_read_receipt",
                 Some(&object_id),
-                object_key.as_deref(),
+                mapped_object_key.as_deref(),
                 None,
             );
         };
@@ -174,7 +174,7 @@ impl WriteGuard {
                 contract,
                 "stale_read_receipt",
                 Some(&object_id),
-                object_key.as_deref(),
+                mapped_object_key.as_deref(),
                 Some(&receipt),
             );
         }
@@ -185,7 +185,7 @@ impl WriteGuard {
                 contract,
                 "missing_revision_argument",
                 Some(&object_id),
-                object_key.as_deref(),
+                mapped_object_key.as_deref(),
                 Some(&receipt),
             );
         };
@@ -197,7 +197,7 @@ impl WriteGuard {
                 contract,
                 "missing_or_invalid_object_id",
                 Some(&object_id),
-                object_key.as_deref(),
+                mapped_object_key.as_deref(),
                 Some(&receipt),
             );
         };
@@ -207,7 +207,7 @@ impl WriteGuard {
             call: WriteCall {
                 contract: contract.clone(),
                 object_id: Some(object_id),
-                object_key,
+                object_key: mapped_object_key,
                 key: Some(key),
                 model_revision,
                 receipt_revision: Some(receipt.revision.clone()),

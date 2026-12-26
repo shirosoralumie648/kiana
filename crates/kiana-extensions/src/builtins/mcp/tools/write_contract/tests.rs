@@ -5,11 +5,13 @@
 
 use super::super::{
     McpGetClientFn, McpToolCaller, McpToolDefinitionOptions,
-    create_mcp_tool_definition_with_effects, effects, recovery,
+    create_mcp_tool_definition_with_effects, effects, text_block,
 };
 use super::diff::{MAX_DIFF_ENTRIES, build_diff};
 use super::receipts::{ReadReceipt, ReceiptKey, WriteMetrics, object_key};
 use super::*;
+use crate::builtins::mcp::config::McpExposure;
+use crate::builtins::mcp::tools::effects::ResolveRead;
 use async_trait::async_trait;
 use kiana_agent_core::{
     AgentTool, AgentToolCallOutcome, AgentToolError, AgentToolResult, ThinkingLevel,
@@ -20,18 +22,24 @@ use kiana_config::models::resolver::ScopedModel;
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_types::{ToolDefinition, ToolNamespace};
 use kiana_ext_api::types::{
-    CompactOptions, ContextUsage, ExtensionContextApi, ExtensionMode, ExtensionToolContextApi,
+    CompactOptions, ContextUsage, ExecuteToolOptions, ExtensionContextApi, ExtensionMode,
+    ExtensionToolContextApi,
 };
 use kiana_ext_api::ui::ExtensionUiContext;
 use kiana_mcp::auth_provider::McpTransportError;
+use kiana_mcp::protocol_types::CallToolResult;
 use kiana_mcp::testing::{InMemoryTransport, create_in_memory_transport_pair};
-use kiana_mcp::{LATEST_PROTOCOL_VERSION, McpClient, McpClientOptions, McpRequestOptions};
+use kiana_mcp::{
+    LATEST_PROTOCOL_VERSION, McpClient, McpClientOptions, McpRequestOptions, Tool as McpTool,
+};
 use kiana_session_core::session_manager::{ReadonlySessionManager, SessionManager};
-use std::collections::HashMap;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const SERVER: &str = "docs";
 const READ_HOST: &str = "mcp__docs__doc_get";
