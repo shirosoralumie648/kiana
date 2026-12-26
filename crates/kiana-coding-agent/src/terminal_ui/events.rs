@@ -306,6 +306,14 @@ impl Events {
                     );
                 }
             }
+            "turn_end" if event["message"]["rawStopReason"] == "loopDetected" => {
+                self.failure = Some(
+                    event["message"]["errorMessage"]
+                        .as_str()
+                        .unwrap_or("Stopped by the loop guard")
+                        .to_owned(),
+                );
+            }
             "tool_execution_start" => self.start_tool(event, &mut output),
             "tool_execution_update" => self.update_tool(event, &mut output),
             "tool_execution_end" => self.end_tool(event, &mut output),

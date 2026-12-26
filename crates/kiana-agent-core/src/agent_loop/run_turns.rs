@@ -198,6 +198,7 @@ impl Run<'_> {
         } else if let Some(detection) = self.observe_assistant(&message) {
             let stop_message = detection.stop_message();
             message.raw_stop_reason = Some(LOOP_STOP_REASON.into());
+            message.stop_reason = StopReason::Error;
             message.error_message = Some(stop_message.clone());
             sync_assistant_message(&mut self.context, self.new_messages, &message);
             (
@@ -512,6 +513,7 @@ impl Run<'_> {
             message.raw_stop_reason = Some(BudgetStopReason::TimeCapped.as_str().into());
         } else if let Some(detection) = &stopped {
             message.raw_stop_reason = Some(LOOP_STOP_REASON.into());
+            message.stop_reason = StopReason::Error;
             message.error_message = Some(detection.stop_message());
         }
         sync_assistant_message(&mut self.context, self.new_messages, message);

@@ -134,7 +134,9 @@ mod result;
 
 pub use guidance::{NO_MODELS_HELP, terminal_prompt_error};
 
-use self::result::{InvocationBaseline, InvocationTerminal, ResultContext, panel_result};
+use self::result::{
+    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
+};
 
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1515,9 +1517,18 @@ fn text_exit_code(
             .find(|message| message.role() == "assistant"),
         // 轮次与时间上限在请求发起前截停，本轮没有新的 assistant 文本。
         Some(BudgetStopReason::TurnCapped | BudgetStopReason::TimeCapped) => None,
+        // 只看最新 assistant（允许后面跟着硬停补写的 toolResult）；更早的
+        // loopDetected 消息在用户“继续”并成功后不应再让当前调用失败。
         None => messages
-            .last()
-            .filter(|message| message.role() == "assistant"),
+            .iter()
+            .rev()
+            .find(|message| message.role() == "assistant")
+            .filter(|message| is_loop_guard_stop_message(message))
+            .or_else(|| {
+                messages
+                    .last()
+                    .filter(|message| message.role() == "assistant")
+            }),
     };
     let message_exit = match target {
         Some(AgentMessage::Custom(object)) => custom_assistant_exit_code(object, io, errors)?,

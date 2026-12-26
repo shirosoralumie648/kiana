@@ -469,3 +469,16 @@ fn overridden_read_tools_use_generic_card_with_full_arguments() {
         assert_eq!(once["cancelled"], Value::Null);
     }
 }
+
+#[test]
+fn loop_guard_turn_end_keeps_reason_when_turn_failed_message_was_not_emitted() {
+    let mut events = running();
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","rawStopReason":"loopDetected","errorMessage":"The loop guard (loopDetected) stopped this run: bash(make check) repeated 6 times"}}));
+    let done = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(done[0]["method"], "error");
+    assert_eq!(
+        done[0]["params"]["error"]["message"],
+        "The loop guard (loopDetected) stopped this run: bash(make check) repeated 6 times"
+    );
+    assert_eq!(done[1]["params"]["turn"]["status"], "failed");
+}
