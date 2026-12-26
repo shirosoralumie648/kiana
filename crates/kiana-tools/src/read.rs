@@ -95,6 +95,7 @@ use crate::truncate::{
 };
 
 mod digest;
+mod fragment;
 mod page;
 mod registry;
 mod state;
@@ -1137,6 +1138,8 @@ pub fn read_parameters_schema() -> JsonValue {
             "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
             "limit": { "type": "number", "description": "Maximum number of lines to read" },
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
+            "byteStart": { "type": "number", "description": "Start byte offset within the selected line (0-based, inclusive). Requires offset, limit=1, and byteEnd." },
+            "byteEnd": { "type": "number", "description": "End byte offset within the selected line (0-based, exclusive). Requires offset, limit=1, and byteStart." },
             "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
         }
     })
@@ -1288,7 +1291,13 @@ impl ToolDefinitionExecute for ReadExecute {
                         .filter(|key| {
                             !matches!(
                                 *key,
-                                "path" | "offset" | "limit" | "previewVersion" | "pages"
+                                "path"
+                                    | "offset"
+                                    | "limit"
+                                    | "previewVersion"
+                                    | "byteStart"
+                                    | "byteEnd"
+                                    | "pages"
                             )
                         })
                         .collect()
@@ -1306,7 +1315,7 @@ impl ToolDefinitionExecute for ReadExecute {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(invalid_input_error(format!(
-                    "Unknown {label} {names} for read; available parameters: path, offset, limit, previewVersion, pages"
+                    "Unknown {label} {names} for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages"
                 )));
             }
             let input = match serde_json::from_value::<ReadToolInput>(params) {
@@ -1771,29 +1780,12 @@ impl ReadExecute {
             && absolute_path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
-        let preview_version = match raw_params.get("previewVersion") {
-            None => None,
-            Some(value) => {
-                let version = value
-                    .as_str()
-                    .filter(|version| version.len() == 16)
-                    .and_then(|version| u64::from_str_radix(version, 16).ok());
-                if !local_ranges
-                    || version.is_none()
-                    || !["offset", "limit"].iter().all(|key| {
-                        raw_params
-                            .get(key)
-                            .and_then(JsonValue::as_u64)
-                            .is_some_and(|n| n > 0)
-                    })
-                {
-                    return Ok(read_failure(ToolOperationError::with_code(
-                        "invalid_preview_range",
-                        "Use a local Rust preview version with positive integer offset and limit.",
-                    )));
-                }
-                version
-            }
+        let fragment::PreviewRequest {
+            preview_version,
+            byte_range,
+        } = match fragment::parse_preview_request(&raw_params, remote.is_some(), local_ranges) {
+            Ok(request) => request,
+            Err(error) => return Ok(read_failure(error)),
         };
         let pdf = absolute_path
             .extension()
@@ -1984,6 +1976,7 @@ impl ReadExecute {
                 limit,
                 selection,
                 preview_version,
+                byte_range,
                 local_ranges,
                 read_state: &read_state,
             };
@@ -2001,7 +1994,15 @@ impl ReadExecute {
                                 .is_err_and(|e| e.code.as_deref() == Some("file_too_large"))) =>
                 {
                     match self.operations.open_text_stream(&absolute_path).await {
-                        Ok(Some(file)) => return page::read_paged(&request, file).await,
+                        Ok(Some(file)) => {
+                            if request.byte_range.is_some() {
+                                return Ok(read_failure(ToolOperationError::with_code(
+                                    "invalid_byte_range",
+                                    "byteStart and byteEnd are not supported when the file is too large to buffer.",
+                                )));
+                            }
+                            return page::read_paged(&request, file).await;
+                        }
                         Ok(None) => {
                             let error = match result {
                                 Ok(buffer) => {

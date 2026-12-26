@@ -56,8 +56,10 @@
 //!   `ignore`/`globset` 重写这部分逻辑。
 
 mod errors;
+mod fragment;
 mod search;
 
+use fragment::{FragmentHints, SubmatchSpan, format_block};
 use search::{GrepMatches, run_remote_search};
 use std::collections::HashMap;
 use std::path::{Component as PathComponent, Path, PathBuf};
@@ -310,85 +312,6 @@ fn js_array_get(lines: &[String], index: f64) -> Option<&str> {
     lines.get(index as usize).map(String::as_str)
 }
 
-/// `formatBlock(filePath, lineNumber)`：匹配行与 context 行。
-///
-/// 参数数量与 TS 函数的自由变量一一对应；拆成结构体只会掩盖调用点。
-///
-/// 文件内容按路径缓存（键是 lossy 后的绝对路径），同一文件的多次匹配只读一次；读取
-/// 失败时缓存空内容并输出固定的 `路径:行号: (unable to read file)`。`lines_truncated`
-/// 是跨调用累加的「有行被截断」标志，最终变成 `linesTruncated` 通知与 details 字段。
-#[allow(clippy::too_many_arguments)]
-async fn format_block(
-    operations: &Arc<dyn GrepOperations>,
-    file_cache: &mut HashMap<String, Vec<String>>,
-    file_path: &Path,
-    line_number: f64,
-    context_value: f64,
-    search_path: &Path,
-    is_directory: bool,
-    lines_truncated: &mut bool,
-) -> Vec<String> {
-    let relative_path = format_path(file_path, search_path, is_directory);
-    // 同一文件可能出现在多条匹配里；缓存避免重复读盘，也让「读取失败」的结果保持一致。
-    let cache_key = file_path.to_string_lossy().into_owned();
-    let lines = if let Some(lines) = file_cache.get(&cache_key) {
-        lines.clone()
-    } else {
-        let lines = match operations.read_file(file_path).await {
-            Ok(content) => split_file_lines(&content),
-            Err(_) => Vec::new(),
-        };
-        file_cache.insert(cache_key, lines.clone());
-        lines
-    };
-    // 空 Vec 只可能来自读取失败：即使文件为空，`split_file_lines("")` 也会返回一个空行。
-    if lines.is_empty() {
-        return vec![format!(
-            "{relative_path}:{}: (unable to read file)",
-            js_number(line_number)
-        )];
-    }
-    let mut block: Vec<String> = Vec::new();
-    // TS 不取整：`context: 1.5` 会产生 2.5/3.5/… 的小数行号与空文本（`lines[1.5]` 是 undefined）。
-    let start = if context_value > 0.0 {
-        (line_number - context_value).max(1.0)
-    } else {
-        line_number
-    };
-    let end = if context_value > 0.0 {
-        (line_number + context_value).min(lines.len() as f64)
-    } else {
-        line_number
-    };
-    let mut current = start;
-    // 按 JS number 逐格递增（可能是小数）；非整数下标在 `js_array_get` 里返回 None，
-    // 文本退化为空串，对应 TS 的 `lines[current - 1] ?? ""`。
-    while current <= end {
-        let line_text = js_array_get(&lines, current - 1.0).unwrap_or_default();
-        let sanitized = line_text.replace('\r', "");
-        let truncated = truncate_line(&sanitized, GREP_MAX_LINE_LENGTH);
-        if truncated.was_truncated {
-            *lines_truncated = true;
-        }
-        // 匹配行用 `path:line: text`，上下文行用 `path-line- text`（TS 的两种模板）。
-        if current == line_number {
-            block.push(format!(
-                "{relative_path}:{}: {}",
-                js_number(current),
-                truncated.text
-            ));
-        } else {
-            block.push(format!(
-                "{relative_path}-{}- {}",
-                js_number(current),
-                truncated.text
-            ));
-        }
-        current += 1.0;
-    }
-    block
-}
-
 /// 一条 `rg --json` 匹配事件中可格式化的部分。
 struct RgMatch {
     /// `data.path.text`（非空；空串在 TS 里是假值，不会进入列表）。
@@ -399,6 +322,8 @@ struct RgMatch {
     ///
     /// 缺失时调用方会退回读文件渲染（即使 `context` 为 0）。
     line_text: Option<String>,
+    /// `data.submatches` 里每条命中的字节范围（相对去掉末尾换行后的行文本）。
+    submatches: Vec<SubmatchSpan>,
 }
 
 /// `rg --json` 事件流的一行。
@@ -456,10 +381,12 @@ fn parse_event(line: &str) -> RgEvent {
         .and_then(|lines| lines.get("text"))
         .and_then(JsonValue::as_str)
         .map(str::to_string);
+    let submatches = fragment::parse_submatches(data, line_text.as_deref());
     RgEvent::Match(Some(RgMatch {
         file_path: file_path.to_string(),
         line_number,
         line_text,
+        submatches,
     }))
 }
 
@@ -646,6 +573,7 @@ impl GrepExecute {
         // 否则读文件展开匹配行与上下文行，逐行截到 500 字符。
         let mut output_lines: Vec<String> = Vec::new();
         let mut lines_truncated = false;
+        let mut fragment_hints = FragmentHints::default();
         let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
         for entry in &matches {
             let file_path = if let Some(filter) = &self.path_filter {
@@ -667,6 +595,13 @@ impl GrepExecute {
                 let truncated = truncate_line(sanitized, GREP_MAX_LINE_LENGTH);
                 if truncated.was_truncated {
                     lines_truncated = true;
+                    fragment_hints.record(
+                        &file_path,
+                        &cwd,
+                        entry.line_number,
+                        sanitized,
+                        &entry.submatches,
+                    );
                 }
                 output_lines.push(format!(
                     "{relative_path}:{}: {}",
@@ -682,7 +617,10 @@ impl GrepExecute {
                     context_value,
                     &search_path,
                     is_directory,
+                    &cwd,
+                    &entry.submatches,
                     &mut lines_truncated,
+                    &mut fragment_hints,
                 )
                 .await;
                 output_lines.extend(block);
@@ -740,7 +678,8 @@ impl GrepExecute {
         }
         if lines_truncated {
             notices.push(format!(
-                "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines"
+                "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines{}",
+                fragment_hints.notice_suffix()
             ));
             details.insert("linesTruncated".to_string(), JsonValue::Bool(true));
         }

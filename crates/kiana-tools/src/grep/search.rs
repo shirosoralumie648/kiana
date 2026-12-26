@@ -1,3 +1,4 @@
+use super::fragment::SubmatchSpan;
 use super::*;
 use crate::remote::context::AbortSignal;
 use crate::remote::env::{OutputCallback, ShellOutputStream};
@@ -233,10 +234,18 @@ pub(super) async fn run_supplemental_search(
                 }
                 result.count += 1.0;
                 if result.matches.len() < config.max_collect {
+                    let submatches = regex
+                        .find_iter(line)
+                        .map(|found| SubmatchSpan {
+                            start: found.start(),
+                            end: found.end(),
+                        })
+                        .collect();
                     result.matches.push(RgMatch {
                         file_path: key.0,
                         line_number: line_number as f64,
                         line_text: Some(format!("{line}\n")),
+                        submatches,
                     });
                 }
             }

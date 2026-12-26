@@ -40,7 +40,9 @@ impl ReadExecute {
             ..
         } = request;
         let version = request.preview_version.map(|_| fingerprint_bytes(buffer));
-        if let Err(error) = request.verify_preview(version) {
+        if request.byte_range.is_none()
+            && let Err(error) = request.verify_preview(version)
+        {
             return Ok(read_failure(error));
         }
         let line_numbers = settings.line_numbers;
@@ -54,6 +56,9 @@ impl ReadExecute {
             Ok(decoded) => decoded,
             Err(error) => return Ok(read_failure(error)),
         };
+        if let Some(byte_range) = request.byte_range.as_ref() {
+            return super::fragment::render_fragment(request, &text_content, encoding, byte_range);
+        }
         let mut all_lines: Vec<&str> = text_content.split('\n').collect();
         let has_implicit_last_line = line_numbers && text_content.ends_with('\n');
         if has_implicit_last_line {
@@ -375,6 +380,7 @@ pub(super) struct Request<'a> {
     pub(super) limit: JsOptionalNumber,
     pub(super) selection: Option<ReadSelection>,
     pub(super) preview_version: Option<u64>,
+    pub(super) byte_range: Option<Range<usize>>,
     pub(super) local_ranges: bool,
     pub(super) read_state: &'a ReadScope,
 }
