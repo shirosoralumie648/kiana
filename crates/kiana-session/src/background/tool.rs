@@ -99,6 +99,9 @@ struct BashBackgroundExecute {
 
 impl AgentToolExecute for BashBackgroundExecute {
     fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        if params.get("background").and_then(JsonValue::as_bool) == Some(true) {
+            return Some(ConcurrencySafety::Exclusive);
+        }
         self.inner.concurrency_safety(params)
     }
 

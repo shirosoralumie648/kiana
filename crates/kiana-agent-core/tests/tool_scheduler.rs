@@ -12,10 +12,11 @@ use kiana_agent_core::{
 use kiana_ai::event_stream::AssistantMessageEventStream;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, DoneReason, Message,
-    StopReason, ToolCall, ToolResultMessage, UserContent, UserMessage,
+    StopReason, TextContent, TextKind, ToolCall, ToolResultMessage, UserContent, UserContentBlock,
+    UserMessage,
 };
 use serde_json::json;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, watch};
 use tokio_util::sync::CancellationToken;
 
 type ToolFuture = BoxFuture<'static, Result<AgentToolResult<JsonValue>, AgentToolError>>;
@@ -63,19 +64,43 @@ fn successful_tool() -> AgentToolResult<JsonValue> {
     }
 }
 
-async fn run_tools(
-    tool: AgentTool,
-    ids: &[&str],
+fn text_result(text: &str) -> AgentToolResult<JsonValue> {
+    AgentToolResult {
+        content: vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: text.to_owned(),
+            text_signature: None,
+        })],
+        ..successful_tool()
+    }
+}
+
+fn call(id: &str, name: &str) -> (String, String, JsonValue) {
+    (id.to_owned(), name.to_owned(), json!({"write": false}))
+}
+
+async fn run_tool_calls(
+    tools: Vec<AgentTool>,
+    calls: Vec<(String, String, JsonValue)>,
     config: AgentLoopConfig,
     signal: Option<CancellationToken>,
 ) -> (Vec<ToolResultMessage>, Vec<AgentEvent>) {
-    let content = ids
-        .iter()
-        .map(|id| {
+    let content = calls
+        .into_iter()
+        .map(|(id, name, args)| {
+            let arguments = args
+                .as_object()
+                .map(|object| {
+                    object
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
             AssistantContentBlock::ToolCall(ToolCall {
-                id: (*id).to_owned(),
-                name: tool.name.clone(),
-                arguments: [("write".to_owned(), json!(false))].into_iter().collect(),
+                id,
+                name,
+                arguments,
                 ..Default::default()
             })
         })
@@ -125,7 +150,7 @@ async fn run_tools(
         run_agent_loop(
             vec![user],
             AgentContext {
-                tools: Some(vec![tool]),
+                tools: Some(tools),
                 messages: Vec::new(),
             },
             config,
@@ -146,6 +171,17 @@ async fn run_tools(
         .collect();
     let events = std::mem::take(&mut *events.lock().unwrap());
     (results, events)
+}
+
+async fn run_tools(
+    tool: AgentTool,
+    ids: &[&str],
+    config: AgentLoopConfig,
+    signal: Option<CancellationToken>,
+) -> (Vec<ToolResultMessage>, Vec<AgentEvent>) {
+    let name = tool.name.clone();
+    let calls = ids.iter().map(|id| call(*id, &name)).collect();
+    run_tool_calls(vec![tool], calls, config, signal).await
 }
 
 #[tokio::test]
@@ -351,4 +387,324 @@ async fn tool_usage_counts_in_the_run_budget_once() {
         with_budget(&budget, |budget| budget.forced_final()),
         Some(BudgetStopReason::TokenCapped)
     );
+}
+
+#[tokio::test]
+async fn three_shared_read_only_calls_run_at_the_same_time() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(3));
+    let tool = test_tool("read", {
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        let barrier = Arc::clone(&barrier);
+        move |id, _params| {
+            let (active, peak, barrier) = (active.clone(), peak.clone(), barrier.clone());
+            Box::pin(async move {
+                let simultaneous = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(simultaneous, Ordering::SeqCst);
+                barrier.wait().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(text_result(&id))
+            })
+        }
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Shared);
+    let calls = ["read-a", "read-b", "read-c"]
+        .into_iter()
+        .map(|id| call(id, "read"))
+        .collect();
+    let config = AgentLoopConfig {
+        max_tool_concurrency: 3,
+        ..Default::default()
+    };
+    let (results, events) = run_tool_calls(vec![tool], calls, config, None).await;
+    assert_eq!(peak.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.tool_call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["read-a", "read-b", "read-c"]
+    );
+    assert!(results.iter().all(|result| !result.is_error));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn read_write_read_on_the_same_file_sees_the_new_content() {
+    let file = Arc::new(Mutex::new("old".to_owned()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let reads_active = Arc::new(AtomicUsize::new(0));
+    let read_tool = test_tool("read", {
+        let (file, active, reads_active) = (file.clone(), active.clone(), reads_active.clone());
+        move |_, _| {
+            let (file, active, reads_active) = (file.clone(), active.clone(), reads_active.clone());
+            Box::pin(async move {
+                let simultaneous = active.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(simultaneous, 1, "read overlapped another call");
+                reads_active.fetch_add(1, Ordering::SeqCst);
+                let content = file.lock().unwrap().clone();
+                tokio::task::yield_now().await;
+                reads_active.fetch_sub(1, Ordering::SeqCst);
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(text_result(&content))
+            })
+        }
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Shared);
+    let write_tool = test_tool("write", {
+        let (file, active, reads_active) = (file.clone(), active.clone(), reads_active.clone());
+        move |_, _| {
+            let (file, active, reads_active) = (file.clone(), active.clone(), reads_active.clone());
+            Box::pin(async move {
+                let simultaneous = active.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(simultaneous, 1, "write overlapped another call");
+                assert_eq!(reads_active.load(Ordering::SeqCst), 0);
+                tokio::task::yield_now().await;
+                *file.lock().unwrap() = "new".to_owned();
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(successful_tool())
+            })
+        }
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Exclusive);
+    let calls = vec![
+        call("read-before", "read"),
+        call("write", "write"),
+        call("read-after", "read"),
+    ];
+    let config = AgentLoopConfig {
+        max_tool_concurrency: 4,
+        ..Default::default()
+    };
+    let (results, _) = run_tool_calls(vec![read_tool, write_tool], calls, config, None).await;
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.tool_call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["read-before", "write", "read-after"]
+    );
+    assert_eq!(
+        kiana_agent_core::loop_guard::tool_result_text(&results[0]),
+        "old"
+    );
+    assert_eq!(
+        kiana_agent_core::loop_guard::tool_result_text(&results[2]),
+        "new"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_shared_call_does_not_cancel_siblings() {
+    let failed = Arc::new(tokio::sync::Notify::new());
+    let tool = test_tool("workspace", {
+        let failed = Arc::clone(&failed);
+        move |id, _params| {
+            let failed = Arc::clone(&failed);
+            Box::pin(async move {
+                if id == "fail" {
+                    failed.notify_one();
+                    return Err(AgentToolError {
+                        message: "boom".to_owned(),
+                        name: None,
+                        stack: None,
+                    });
+                }
+                if id == "slow" {
+                    failed.notified().await;
+                    tokio::task::yield_now().await;
+                    return Ok(text_result("slow ok"));
+                }
+                Ok(text_result(&id))
+            })
+        }
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Shared);
+    let calls = ["fail", "slow", "after"]
+        .into_iter()
+        .map(|id| call(id, "workspace"))
+        .collect();
+    let config = AgentLoopConfig {
+        max_tool_concurrency: 3,
+        ..Default::default()
+    };
+    let (results, events) = run_tool_calls(vec![tool], calls, config, None).await;
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.tool_call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["fail", "slow", "after"]
+    );
+    assert!(results[0].is_error);
+    assert!(!results[1].is_error);
+    assert_eq!(
+        kiana_agent_core::loop_guard::tool_result_text(&results[1]),
+        "slow ok"
+    );
+    assert!(!results[2].is_error);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn cancellation_stops_running_and_waiting_shared_calls() {
+    let signal = CancellationToken::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let tool = test_tool("web_search", {
+        let (signal, started, active) = (signal.clone(), started.clone(), active.clone());
+        move |_, _| {
+            let (signal, started, active) = (signal.clone(), started.clone(), active.clone());
+            Box::pin(async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                active.fetch_add(1, Ordering::SeqCst);
+                signal.cancelled().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Err(AgentToolError {
+                    message: "stopped".to_owned(),
+                    name: None,
+                    stack: None,
+                })
+            })
+        }
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Shared);
+    let calls = (0..5)
+        .map(|index| call(&format!("web-{index}"), "web_search"))
+        .collect();
+    let config = AgentLoopConfig {
+        max_tool_concurrency: 8,
+        ..Default::default()
+    };
+    let (results, events) = tokio::join!(
+        run_tool_calls(vec![tool], calls, config, Some(signal.clone())),
+        async {
+            while active.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            signal.cancel();
+        },
+    )
+    .0;
+    assert_eq!(started.load(Ordering::SeqCst), 4);
+    assert_eq!(results.len(), 5);
+    assert!(results.iter().all(|result| result.is_error));
+    assert_eq!(
+        kiana_agent_core::loop_guard::tool_result_text(&results[4]),
+        "Operation aborted"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+            .count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn same_service_shared_calls_are_capped_at_four() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = watch::channel(false);
+    let tool = test_tool("web_search", {
+        let (active, peak) = (active.clone(), peak.clone());
+        move |_, _| {
+            let (active, peak, mut release) = (active.clone(), peak.clone(), release_rx.clone());
+            Box::pin(async move {
+                let simultaneous = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(simultaneous, Ordering::SeqCst);
+                loop {
+                    if *release.borrow() {
+                        break;
+                    }
+                    if release.changed().await.is_err() {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(successful_tool())
+            })
+        }
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Shared);
+    let calls = (0..6)
+        .map(|index| call(&format!("web-{index}"), "web_search"))
+        .collect();
+    let config = AgentLoopConfig {
+        max_tool_concurrency: 8,
+        ..Default::default()
+    };
+    let (results, _) = tokio::join!(run_tool_calls(vec![tool], calls, config, None), async {
+        while active.load(Ordering::SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        release_tx.send(true).unwrap();
+    },)
+    .0;
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
+    assert_eq!(results.len(), 6);
+    assert!(results.iter().all(|result| !result.is_error));
+}
+
+#[tokio::test]
+async fn different_services_do_not_share_the_service_cap() {
+    let barrier = Arc::new(Barrier::new(16));
+    let make_tool = |name: &str| {
+        let barrier = Arc::clone(&barrier);
+        test_tool(name, move |_, _| {
+            let barrier = Arc::clone(&barrier);
+            Box::pin(async move {
+                barrier.wait().await;
+                Ok(successful_tool())
+            })
+        })
+        .with_concurrency_safety(|_| ConcurrencySafety::Shared)
+    };
+    let tools = vec![
+        make_tool("web_search"),
+        make_tool("web_fetch"),
+        make_tool("mcp__alpha__lookup"),
+        make_tool("mcp__beta__lookup"),
+    ];
+    let mut calls = Vec::new();
+    for (prefix, name) in [
+        ("search", "web_search"),
+        ("fetch", "web_fetch"),
+        ("alpha", "mcp__alpha__lookup"),
+        ("beta", "mcp__beta__lookup"),
+    ] {
+        for index in 0..4 {
+            calls.push(call(&format!("{prefix}-{index}"), name));
+        }
+    }
+    let config = AgentLoopConfig {
+        max_tool_concurrency: 16,
+        ..Default::default()
+    };
+    let (results, _) = run_tool_calls(tools, calls, config, None).await;
+    assert_eq!(results.len(), 16);
+    assert!(results.iter().all(|result| !result.is_error));
 }

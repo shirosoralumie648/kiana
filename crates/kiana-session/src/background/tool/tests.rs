@@ -40,3 +40,59 @@ fn longest_overlap_is_exact() {
     assert_eq!(suffix_prefix_overlap("", "abc"), 0);
     assert_eq!(suffix_prefix_overlap("abc", ""), 0);
 }
+
+struct SharedExecutor;
+
+impl AgentToolExecute for SharedExecutor {
+    fn concurrency_safety(&self, _params: &JsonValue) -> Option<ConcurrencySafety> {
+        Some(ConcurrencySafety::Shared)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        _params: JsonValue,
+        _signal: Option<&'a CancellationToken>,
+        _on_update: Option<AgentToolUpdateCallback>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+        Box::pin(async {
+            Ok(AgentToolResult {
+                content: Vec::new(),
+                details: JsonValue::Null,
+                structured_content: None,
+                usage: None,
+                is_error: None,
+                terminate: None,
+            })
+        })
+    }
+}
+
+#[test]
+fn background_calls_are_exclusive_even_when_inner_is_shared() {
+    let inner = AgentTool {
+        name: "bash".to_owned(),
+        label: "bash".to_owned(),
+        description: "fixture".to_owned(),
+        parameters: serde_json::json!({"type": "object"}),
+        constrained_sampling: None,
+        output_schema: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        replay: None,
+        execute: Arc::new(SharedExecutor),
+    };
+    let wrapped = wrap_bash_background(inner, None, "parent".to_owned());
+    assert_eq!(
+        wrapped.concurrency_safety(&serde_json::json!({"command": "ls", "background": true})),
+        ConcurrencySafety::Exclusive
+    );
+    assert_eq!(
+        wrapped.concurrency_safety(&serde_json::json!({"command": "ls", "background": false})),
+        ConcurrencySafety::Shared
+    );
+    assert_eq!(
+        wrapped.concurrency_safety(&serde_json::json!({"command": "ls"})),
+        ConcurrencySafety::Shared
+    );
+}

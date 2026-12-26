@@ -3,12 +3,20 @@
 //! approval from output supplied by a child process.
 
 use super::*;
+use kiana_agent_core::ConcurrencySafety;
 use kiana_sandbox::{
     DenialInput, ExecutionStatus, NetworkPolicy, RetryPermission, SandboxViolationKind,
     classify_denial,
 };
 
 impl ToolDefinitionExecute for SessionBashExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        let Some(core) = self.core.upgrade() else {
+            return Some(ConcurrencySafety::Exclusive);
+        };
+        Some(classify_shell_concurrency(&core, params))
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,
@@ -100,6 +108,34 @@ impl ToolDefinitionExecute for SessionBashExecute {
                 .execute(tool_call_id, params, signal, on_update, ctx)
                 .await
         })
+    }
+}
+
+fn classify_shell_concurrency(core: &Core, params: &JsonValue) -> ConcurrencySafety {
+    if params.get("background").and_then(JsonValue::as_bool) == Some(true) {
+        return ConcurrencySafety::Exclusive;
+    }
+    let Some(command) = params.get("command").and_then(JsonValue::as_str) else {
+        return ConcurrencySafety::Exclusive;
+    };
+    if core
+        .settings_manager
+        .get_shell_command_prefix()
+        .is_some_and(|prefix| !prefix.is_empty())
+    {
+        return ConcurrencySafety::Exclusive;
+    }
+    // Space 未知范围命令由项目根沙箱单独执行，无法证明只读时保持独占。
+    let request = PermissionRequest::from_tool_call("bash", params, core.bash_cwd_for_spawn());
+    if core.is_space_unverified_command(&request) {
+        return ConcurrencySafety::Exclusive;
+    }
+    if kiana_policy::classify_read_only_shell(command, &ReadOnlyShellConfig::default())
+        == kiana_policy::ReadOnlyShellDecision::Allow
+    {
+        ConcurrencySafety::Shared
+    } else {
+        ConcurrencySafety::Exclusive
     }
 }
 

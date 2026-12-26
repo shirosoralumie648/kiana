@@ -17,6 +17,22 @@ fn tool_definitions_have_object_schemas() {
 }
 
 #[test]
+fn web_tools_are_shared_for_concurrent_queries() {
+    use kiana_agent_core::ConcurrencySafety::Shared;
+    use serde_json::json;
+
+    for definition in [web_search_tool_definition(), web_fetch_tool_definition()] {
+        assert_eq!(
+            definition.execute.concurrency_safety(&json!({})),
+            Some(Shared),
+            "{}",
+            definition.name
+        );
+        assert!(definition.execution_mode.is_none(), "{}", definition.name);
+    }
+}
+
+#[test]
 fn web_fetch_is_active_by_default() {
     assert_eq!(web_fetch_tool_definition().default_active, Some(true));
 }

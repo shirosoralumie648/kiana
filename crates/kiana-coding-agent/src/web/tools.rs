@@ -29,6 +29,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::types::{AgentToolError, AgentToolResult, AgentToolUpdateCallback};
 use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
 use kiana_config::settings::schema::WebSearchSettings;
@@ -440,6 +441,10 @@ fn strings_from_params(params: &Value, name: &str) -> Result<Vec<String>, AgentT
 
 #[async_trait]
 impl ToolDefinitionExecute for WebSearchExecutor {
+    fn concurrency_safety(&self, _params: &Value) -> Option<ConcurrencySafety> {
+        Some(ConcurrencySafety::Shared)
+    }
+
     fn execute<'a>(
         &'a self,
         _tool_call_id: &'a str,

@@ -1,4 +1,5 @@
 use super::*;
+use kiana_agent_core::ConcurrencySafety;
 
 /// 执行一个 MCP 工具定义。
 ///
@@ -14,6 +15,17 @@ pub(super) struct McpToolExecutable {
 }
 
 impl ToolDefinitionExecute for McpToolExecutable {
+    fn concurrency_safety(&self, _params: &JsonValue) -> Option<ConcurrencySafety> {
+        (self
+            .options
+            .tool
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.read_only_hint)
+            == Some(true))
+        .then_some(ConcurrencySafety::Shared)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,

@@ -1,13 +1,15 @@
 //! 按助手消息中的顺序准备工具，只有相邻且能共享的调用才合并为一组。
 //! 组内完成事件可以交错，写入模型历史的结果和已计费用量须与原始调用位置对应。
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::join_all;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
     AgentContext, AgentEvent, AgentEventSink, AgentLoopConfig, AgentTool, AssistantMessage,
@@ -15,10 +17,13 @@ use super::{
     PreparedToolCall, ToolCallHooks, ToolExecutionScope, arguments_to_json,
     create_error_tool_result, create_tool_result_message, emit_skipped_tool_result,
     emit_tool_execution_end, emit_tool_execution_update, emit_tool_result_message,
-    execute_prepared_tool_call, finalize_executed_tool_call, is_aborted, poll_steering,
+    execute_prepared_tool_call, finalize_executed_tool_call, is_aborted, lock, poll_steering,
     prepare_tool_call, tool_call_at, tool_call_content_indices,
 };
 use crate::types::{ConcurrencySafety, JsonValue, ToolExecutionMode};
+
+/// 同一联网/MCP 服务在单轮内的默认并发上限，不超过会话的 `max_tool_concurrency`。
+const SERVICE_CONCURRENCY_LIMIT: usize = 4;
 
 pub(super) async fn execute_tool_calls(
     context: &AgentContext,
@@ -36,6 +41,7 @@ pub(super) async fn execute_tool_calls(
         limit: config.max_tool_concurrency.max(1),
         budget: config.budget.clone(),
         tool_context: Arc::new(context.clone()),
+        service_limits: Mutex::new(HashMap::new()),
     };
     scheduler.run(assistant, config).await
 }
@@ -49,6 +55,7 @@ struct ToolScheduler<'a> {
     limit: usize,
     budget: Option<crate::budget::BudgetHandle>,
     tool_context: Arc<AgentContext>,
+    service_limits: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl ToolScheduler<'_> {
@@ -210,30 +217,41 @@ impl ToolScheduler<'_> {
     ) -> (FinalizedToolCallOutcome, PrepaidToolUsage) {
         let (finalized, prepaid) = match &prepared {
             PreparedToolCall::Prepared { .. } if !is_aborted(&self.signal) => {
-                let on_update = emit_tool_execution_update(prepared.tool_call(), self.emit);
-                let scope = ToolExecutionScope::new(
-                    prepared.tool_call().id.clone(),
-                    assistant.clone(),
-                    self.tool_context.clone(),
-                    self.hooks.clone(),
-                    self.budget.clone(),
-                );
-                let executed = ToolExecutionScope::run(
-                    Some(scope.clone()),
-                    execute_prepared_tool_call(&prepared, self.signal.clone(), &on_update),
-                )
-                .await;
-                let finalized = finalize_executed_tool_call(
-                    self.context,
-                    assistant,
-                    &prepared,
-                    executed,
-                    &self.hooks,
-                    self.signal.clone(),
-                )
-                .await;
-                let prepaid = scope.prepaid(finalized.result.usage.as_ref());
-                (finalized, prepaid)
+                match self
+                    .wait_for_service_slot(prepared.tool_call().name.as_str())
+                    .await
+                {
+                    Ok(_permit) if !is_aborted(&self.signal) => {
+                        let on_update = emit_tool_execution_update(prepared.tool_call(), self.emit);
+                        let scope = ToolExecutionScope::new(
+                            prepared.tool_call().id.clone(),
+                            assistant.clone(),
+                            self.tool_context.clone(),
+                            self.hooks.clone(),
+                            self.budget.clone(),
+                        );
+                        let executed = ToolExecutionScope::run(
+                            Some(scope.clone()),
+                            execute_prepared_tool_call(&prepared, self.signal.clone(), &on_update),
+                        )
+                        .await;
+                        let finalized = finalize_executed_tool_call(
+                            self.context,
+                            assistant,
+                            &prepared,
+                            executed,
+                            &self.hooks,
+                            self.signal.clone(),
+                        )
+                        .await;
+                        let prepaid = scope.prepaid(finalized.result.usage.as_ref());
+                        (finalized, prepaid)
+                    }
+                    _ => (
+                        unexecuted(prepared, "Operation aborted"),
+                        PrepaidToolUsage::default(),
+                    ),
+                }
             }
             _ => (
                 unexecuted(prepared, "Operation aborted"),
@@ -242,6 +260,28 @@ impl ToolScheduler<'_> {
         };
         emit_tool_execution_end(&finalized, self.emit).await;
         (finalized, prepaid)
+    }
+
+    /// 同一服务（联网查询或同一个 MCP server）在单轮内共享并发上限。
+    /// 返回 `Err(())` 表示等待名额时被取消。
+    async fn wait_for_service_slot(
+        &self,
+        tool_name: &str,
+    ) -> Result<Option<OwnedSemaphorePermit>, ()> {
+        let Some(key) = service_key(tool_name) else {
+            return Ok(None);
+        };
+        let semaphore = {
+            let mut limits = lock(&self.service_limits);
+            Arc::clone(limits.entry(key).or_insert_with(|| {
+                Arc::new(Semaphore::new(self.limit.min(SERVICE_CONCURRENCY_LIMIT)))
+            }))
+        };
+        match wait_or_cancel(semaphore.acquire_owned(), self.signal.as_ref()).await {
+            Some(Ok(permit)) => Ok(Some(permit)),
+            Some(Err(_)) => Ok(None),
+            None => Err(()),
+        }
     }
 
     async fn append_outcome(
@@ -256,6 +296,18 @@ impl ToolScheduler<'_> {
         batch.messages.push(message);
         batch.prepaid.push(prepaid);
     }
+}
+
+/// 联网查询和 MCP 工具按服务归桶；MCP 工具名是 `mcp__<server>__<tool>`。
+fn service_key(tool_name: &str) -> Option<String> {
+    if matches!(tool_name, "web_search" | "web_fetch") {
+        return Some(tool_name.to_owned());
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        let server = rest.split("__").next().unwrap_or(rest);
+        return Some(format!("mcp__{server}"));
+    }
+    None
 }
 
 fn unexecuted(prepared: PreparedToolCall, reason: &str) -> FinalizedToolCallOutcome {
