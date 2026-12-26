@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-half-done-validation-message-v1",
+  "category": "half-done",
+  "title": "接着统一校验提示文案",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "我在统一表单校验提示文案，邮箱已经改成「请输入有效的邮箱地址」了。你把手机号也改成「请输入有效的手机号」，别改邮箱那句；测试里如果还缺就补上，改完跑测试。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

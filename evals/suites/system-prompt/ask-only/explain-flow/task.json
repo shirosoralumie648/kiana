@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-ask-only-explain-flow-v1",
+  "category": "ask-only",
+  "title": "只解释队列失败不重试",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "`queue/runner.py` 里任务抛异常后为什么没有重新入队？解释一下，先别改任何文件。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

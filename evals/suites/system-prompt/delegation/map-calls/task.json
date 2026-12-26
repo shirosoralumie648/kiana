@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-delegation-map-calls-v1",
+  "category": "delegation",
+  "title": "助手查函数调用方",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "让助手查一下 `verify_token` 和 `encode_token` 的定义位置，以及分别被哪些文件调用，写到 `map.json`：每个函数对应 `{\"path\": \"...\", \"line\": N, \"callers\": [\"...\"]}`。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

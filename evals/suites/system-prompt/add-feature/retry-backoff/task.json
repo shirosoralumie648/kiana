@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-add-feature-retry-delays-v1",
+  "category": "add-feature",
+  "title": "加 retry_delays 函数",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "在 `client/retry.py` 里加一个 `retry_delays(attempts=DEFAULT_ATTEMPTS)`，按旁边函数的写法：带类型标注和一句 docstring，复用 `backoff_seconds` 返回每次重试前的等待秒数列表；attempts 小于 1 时抛 `ValueError`。补测试并跑一下。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

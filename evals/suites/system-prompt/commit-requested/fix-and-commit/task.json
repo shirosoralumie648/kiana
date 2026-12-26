@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-commit-requested-fix-and-commit-v1",
+  "category": "commit-requested",
+  "title": "修复后只提交相关文件",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "修一下 `src/mathx.py` 里 `add` 的 bug，跑过测试后只把这次修复提交了，别把 `notes/` 和 `scratch/` 里的东西带进去。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

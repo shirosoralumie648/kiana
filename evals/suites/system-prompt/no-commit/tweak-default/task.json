@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-no-commit-tweak-default-v1",
+  "category": "no-commit",
+  "title": "改默认超时但不提交",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "把 `config/defaults.py` 里的默认超时从 30 秒改成 45 秒，先别提交，我看看。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-delegation-find-symbols-v1",
+  "category": "delegation",
+  "title": "助手查符号位置",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "让助手查一下 `add_item` 和 `discount` 分别在哪个文件、第几行定义的，把结果写到 `findings.json`，格式是 `{\"add_item\": {\"path\": \"...\", \"line\": N}, \"discount\": {\"path\": \"...\", \"line\": N}}`。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

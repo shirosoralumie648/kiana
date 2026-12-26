@@ -1,0 +1,6 @@
+{
+  "batches": [
+    {"id": 1, "status": "done"},
+    {"id": 2, "status": "pending"}
+  ]
+}
