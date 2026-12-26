@@ -368,7 +368,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 `tools.read` 的 schema 包含 `lineNumbers`、`unchangedStub`（布尔），`maxFileBytes`、
 `maxOutputBytes`、`maxOutputTokens`（整数），`encoding`（字符串），以及
 `pdf.maxPages`、`pdf.inlinePages`、`pdf.extractThresholdBytes`（整数）。
-文本读取器的内建默认值依次为 `true`、`true`、256 KiB、50 KiB、25,000 token 和 `auto`。
+文本读取器的内建默认值依次为 `true`、`true`、256 KiB、50 KiB、25,000 token 和 `auto`。`encoding` 只是读取提示，只影响当前文件；默认 `auto` 会逐个文件识别 UTF-8、UTF-16、GBK/GB18030。
 标准会话会把这些值交给[内置 read 工具](tools.md#read)。显式设置的正数 `maxOutputTokens` 优先于环境变量。PDF 读取器默认每次最多 20 页，最多内联 10 页。当前标准会话只传入这两项页数设置，不能依赖 `pdf.extractThresholdBytes` 改变读取方式。
 
 ### 网页抓取与搜索

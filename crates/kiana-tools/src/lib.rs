@@ -140,6 +140,7 @@ pub mod definition;
 pub mod diff_presenter;
 pub mod edit;
 pub mod edit_diff;
+mod encoding;
 pub mod file_mutation_queue;
 pub mod find;
 pub mod grep;

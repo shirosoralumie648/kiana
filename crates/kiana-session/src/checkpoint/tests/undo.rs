@@ -817,3 +817,56 @@ fn restore_1000_files_reports_atomic_and_baseline_timing() {
         "restore 1000 files: atomic={atomic_elapsed:?}, old_write_rename={baseline_elapsed:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn restore_and_undo_follow_symlink_target() {
+    let fx = fixture(1);
+    let real = fx.workdir.join("real.txt");
+    let link = fx.workdir.join("alias.txt");
+    fs::write(&real, "before\n").unwrap();
+    symlink("real.txt", &link).unwrap();
+    let commit = fx.snapshot();
+
+    fs::write(&link, "agent edit\n").unwrap();
+    assert_eq!(fs::read_to_string(&real).unwrap(), "agent edit\n");
+    let mut ledger = fx.ledger();
+    let written = ledger.record_agent_write_file(&link).unwrap();
+    assert_eq!(written.as_deref(), Some("real.txt"));
+    assert!(ledger.entries().contains_key("real.txt"));
+    assert!(!ledger.entries().contains_key("alias.txt"));
+    ledger.save().unwrap();
+
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    assert!(
+        report.restored.contains(&"real.txt".to_string()),
+        "restore should restore the symlink target: {:?}",
+        report.restored
+    );
+    assert_eq!(fs::read_to_string(&real).unwrap(), "before\n");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "restore must leave the symlink in place"
+    );
+
+    let mut undo_files = report.into_undo_files();
+    let restored = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+    assert!(
+        restored.contains(&"real.txt".to_string()),
+        "undo should restore the symlink target: {restored:?}"
+    );
+    assert_eq!(fs::read_to_string(&real).unwrap(), "agent edit\n");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "undo must leave the symlink in place"
+    );
+}

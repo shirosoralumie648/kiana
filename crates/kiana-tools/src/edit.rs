@@ -39,9 +39,10 @@
 //!   会被统一（单独出现的 `\r` 也先被 `normalize_to_lf` 变成 `\n`）。
 //! - diff/patch 基于 LF 归一化、去掉 BOM 的文本，不反映原始文件的行尾/BOM 字节。
 
+mod encoding_io;
 mod result;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -58,17 +59,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
 use crate::diff_presenter::{DiffPresentRequest, DiffPresenter, confirm_diff};
-use crate::edit_diff::{decode_utf8, detect_line_ending, normalize_to_lf, restore_line_endings};
+use crate::edit_diff::{detect_line_ending, normalize_to_lf, restore_line_endings};
 use crate::file_mutation_queue::try_with_file_mutation_queue;
 use crate::index::multi_edit::{
     EditError as MultiEditError, EditStrategyEvent, FileEditOutcome, plan_file_edits,
 };
 use crate::path_utils::{display_path_relative_to, resolve_to_cwd};
 use crate::read::{
-    PriorReadStatus, R_OK, ReadRecord, ReadScope, ReadStateRegistry, ToolOperationError, W_OK,
-    access_path, fingerprint_bytes, prior_read_verification_error, read_before_write_error,
-    read_file_bytes, read_not_text_error, read_range_not_seen_error, sandbox_denied_error,
-    write_file_bytes,
+    PriorReadStatus, R_OK, ReadRecord, ReadStateRegistry, ToolOperationError, W_OK, access_path,
+    fingerprint_bytes, prior_read_verification_error, read_before_write_error, read_file_bytes,
+    read_not_text_error, read_range_not_seen_error, write_file_bytes,
 };
 #[cfg(feature = "tui")]
 pub use crate::renderers::edit::EditRenderState;
@@ -137,6 +137,14 @@ pub trait EditOperations: Send + Sync {
         absolute_path: &Path,
         content: &str,
     ) -> Result<(), ToolOperationError>;
+    /// 按原始字节写入（用于非 UTF-8 编码原样写回）。默认实现只接受 UTF-8 内容。
+    async fn write_bytes(
+        &self,
+        absolute_path: &Path,
+        content: &[u8],
+    ) -> Result<(), ToolOperationError> {
+        encoding_io::default_write_bytes(self, absolute_path, content).await
+    }
     /// 检查文件可读**且**可写（`R_OK | W_OK`）。
     async fn access(&self, absolute_path: &Path) -> Result<(), ToolOperationError>;
 }
@@ -161,6 +169,14 @@ impl EditOperations for LocalEditOperations {
         content: &str,
     ) -> Result<(), ToolOperationError> {
         write_file_bytes(absolute_path, content.as_bytes()).await
+    }
+
+    async fn write_bytes(
+        &self,
+        absolute_path: &Path,
+        content: &[u8],
+    ) -> Result<(), ToolOperationError> {
+        write_file_bytes(absolute_path, content).await
     }
 
     async fn access(&self, absolute_path: &Path) -> Result<(), ToolOperationError> {
@@ -390,36 +406,6 @@ struct EditExecute {
     diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
-/// 统一执行策略 + realpath 归一。返回后续读写使用的真实路径。
-///
-/// `edit` 只修改已存在的文件，因此这里不做「路径是否存在」的判断：不存在的目标继续
-/// 走 `access`/`read_file`，保持原来的 ENOENT/EACCES/EISDIR 文案。
-fn resolve_edit_target(
-    policy: &ExecutionPolicy,
-    absolute_path: &Path,
-) -> Result<PathBuf, AgentToolError> {
-    policy
-        .resolve_write_target("edit", absolute_path)
-        .map_err(sandbox_denied_error)
-}
-
-/// 读后写门禁。只有「已存在的普通文件」需要读记录；目录/不存在路径交给后续操作报错。
-fn check_edit_gate(
-    read_state: &ReadScope,
-    real_path: &Path,
-    display_path: &str,
-) -> Result<(Option<ReadRecord>, Option<String>), AgentToolError> {
-    let existing_regular_file = std::fs::metadata(real_path)
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false);
-    if !existing_regular_file {
-        return Ok((None, None));
-    }
-    let (prior, content) = read_state.edit_prior_read(real_path).into_parts();
-    let record = verify_edit_baseline(prior, real_path, display_path)?;
-    Ok((record, content))
-}
-
 fn verify_edit_baseline(
     prior: PriorReadStatus,
     real_path: &Path,
@@ -495,6 +481,7 @@ impl ToolDefinitionExecute for EditExecute {
             } else {
                 resolve_to_cwd(&path, &cwd)
             };
+            encoding_io::reject_notebook(&path)?;
             let policy = self
                 .execution_policy
                 .clone()
@@ -524,10 +511,7 @@ impl ToolDefinitionExecute for EditExecute {
                         .map_err(operation_error)?;
                     target
                 } else {
-                    let target = resolve_edit_target(&policy, &absolute_path)?;
-                    crate::atomic_write::reject_terminal_link(&absolute_path)
-                        .map_err(operation_error)?;
-                    target
+                    encoding_io::resolve_edit_target(&policy, &absolute_path)?
                 };
 
                 if let Err(error) = self.operations.access(&real_path).await {
@@ -541,10 +525,10 @@ impl ToolDefinitionExecute for EditExecute {
                 }
                 throw_if_aborted()?;
 
-                let (mut record, baseline_content) = if remote.is_some() {
-                    (None, None)
+                let (mut record, baseline_content, stored_encoding) = if remote.is_some() {
+                    (None, None, None)
                 } else {
-                    check_edit_gate(&read_state, &real_path, &path)?
+                    encoding_io::check_edit_gate(&read_state, &real_path, &path)?
                 };
                 throw_if_aborted()?;
 
@@ -561,14 +545,18 @@ impl ToolDefinitionExecute for EditExecute {
                         &path,
                     )?;
                 }
-                // WHATWG 非 fatal 解码：非法字节变 U+FFFD；BOM 由下一行的 split_bom
-                // 单独保留，最后原样写回。
-                let raw_content = decode_utf8(&buffer);
+                // 按原编码严格解码；读到时的编码在内容哈希未变时沿用，内容变了则重新识别。
+                let buffer_hash = fingerprint_bytes(&buffer);
+                let (raw_content, detected) = encoding_io::decode_for_edit(
+                    &buffer,
+                    buffer_hash,
+                    record.as_ref(),
+                    stored_encoding,
+                )?;
                 throw_if_aborted()?;
 
-                let split = split_bom(&raw_content);
-                let original_ending = detect_line_ending(&split.text);
-                let normalized_content = normalize_to_lf(&split.text);
+                let original_ending = detect_line_ending(&raw_content);
+                let normalized_content = normalize_to_lf(&raw_content);
                 // 读记录检查与本次实际读取之间文件可能被外部改写：只 touch（内容哈希
                 // 相同）直接放行；别处变了但目标段在旧基线和当前内容里仍唯一且一致时
                 // 保留外部改动继续改；目标段本身变了才拒绝。
@@ -623,19 +611,15 @@ impl ToolDefinitionExecute for EditExecute {
                 }
                 throw_if_aborted()?;
 
-                // 恢复 BOM 与检测到的行尾风格后整文件写回。
-                let final_content = format!(
-                    "{}{}",
-                    split.bom,
-                    restore_line_endings(&plan.new_content, original_ending)
-                );
-                let (final_content, fallback) = if let Some(presenter) = &self.diff_presenter {
+                // 恢复检测到的行尾风格，再按原编码与 BOM 写回。
+                let final_text = restore_line_endings(&plan.new_content, original_ending);
+                let (final_text, fallback) = if let Some(presenter) = &self.diff_presenter {
                     let result = confirm_diff(
                         presenter.as_ref(),
                         DiffPresentRequest {
                             path: real_path.clone(),
                             old_content: raw_content,
-                            new_content: final_content,
+                            new_content: final_text,
                             read_only: false,
                         },
                         signal,
@@ -643,15 +627,14 @@ impl ToolDefinitionExecute for EditExecute {
                     .await?;
                     throw_if_aborted()?;
                     // 等待用户期间，外部程序可能已改写文件或替换路径。
-                    let current_path = resolve_edit_target(&policy, &absolute_path)?;
+                    let current_path = encoding_io::resolve_edit_target(&policy, &absolute_path)?;
                     let current_hash = self
                         .operations
                         .read_file(&current_path)
                         .await
                         .ok()
                         .map(|bytes| fingerprint_bytes(&bytes));
-                    if real_path != current_path || current_hash != Some(fingerprint_bytes(&buffer))
-                    {
+                    if real_path != current_path || current_hash != Some(buffer_hash) {
                         return Err(multi_edit_error(MultiEditError::FileChanged {
                             path: path.clone(),
                             reason: "file changed while waiting for IDE diff confirmation"
@@ -660,8 +643,9 @@ impl ToolDefinitionExecute for EditExecute {
                     }
                     result
                 } else {
-                    (final_content, None)
+                    (final_text, None)
                 };
+                let final_bytes = encoding_io::encode_for_edit(&final_text, detected)?;
                 if let Some(remote) = remote {
                     let target = remote
                         .write_target(&absolute_path)
@@ -680,18 +664,15 @@ impl ToolDefinitionExecute for EditExecute {
                             reason: "file changed before writing the edit".to_owned(),
                         }));
                     }
-                } else {
-                    crate::atomic_write::reject_terminal_link(&absolute_path)
-                        .map_err(operation_error)?;
                 }
                 self.operations
-                    .write_file(&real_path, &final_content)
+                    .write_bytes(&real_path, &final_bytes)
                     .await
                     .map_err(operation_error)?;
                 // 写成功后旧读快照立即失效，用写出的字节建立新基线；完整读过的文件
                 // 记录覆盖全文件（并行 edit 的第二个调用仍可继续），截断读只清空范围。
                 let was_full_read = record.as_ref().is_some_and(ReadRecord::covers_all_lines);
-                read_state.record_write(&real_path, final_content.as_bytes(), was_full_read);
+                read_state.record_write(&real_path, &final_bytes, was_full_read);
                 // 注意：写入已经完成。这里被取消会返回 Operation aborted，但文件保留新内容。
                 throw_if_aborted()?;
 
@@ -701,13 +682,20 @@ impl ToolDefinitionExecute for EditExecute {
                     edits.len(),
                     plan,
                     &normalized_content,
-                    &final_content,
+                    &final_text,
                     self.diff_presenter.is_some(),
                     fallback,
                 );
                 if external_changed {
                     result::mark_external_change(&mut result);
                 }
+                encoding_io::mark_symlink_if_needed(
+                    &mut result,
+                    remote.is_some(),
+                    &absolute_path,
+                    &path,
+                    &real_path,
+                );
                 crate::lsp::edit_diagnostics::append_diagnostics(
                     self.diagnostics_on_edit.as_ref(),
                     &mut result,

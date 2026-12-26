@@ -306,22 +306,23 @@ pub(crate) async fn guarded_write_file(
     operations: &dyn crate::write::WriteOperations,
     real_path: &Path,
     content: &str,
+    bytes: &[u8],
+    old_text: Option<&str>,
     check_prior: bool,
 ) -> Result<String, kiana_agent_core::AgentToolError> {
-    let old_text = if check_prior {
-        let bytes = match operations.remote() {
+    let fallback_old_text = if old_text.is_none() && check_prior {
+        let old_bytes = match operations.remote() {
             Some(remote) => crate::read::ReadOperations::read_file(remote, real_path)
                 .await
                 .ok(),
             None => tokio::fs::read(real_path).await.ok(),
         };
-        bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        old_bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     } else {
         None
     };
-    if let Err(message) =
-        reject_new_placeholders(real_path, old_text.as_deref().unwrap_or(""), content)
-    {
+    let old_text = old_text.or(fallback_old_text.as_deref());
+    if let Err(message) = reject_new_placeholders(real_path, old_text.unwrap_or(""), content) {
         return Err(kiana_agent_core::AgentToolError {
             message,
             name: None,
@@ -329,7 +330,7 @@ pub(crate) async fn guarded_write_file(
         });
     }
     operations
-        .write_file(real_path, content)
+        .write_bytes(real_path, bytes)
         .await
         .map_err(|error| kiana_agent_core::AgentToolError {
             message: error.message,
@@ -337,7 +338,6 @@ pub(crate) async fn guarded_write_file(
             stack: None,
         })?;
     Ok(old_text
-        .as_deref()
         .and_then(|old| significant_line_loss(old, content))
         .map(|(old_n, new_n)| {
             format!(

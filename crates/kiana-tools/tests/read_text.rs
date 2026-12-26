@@ -431,9 +431,14 @@ async fn read_binary_and_encoding() {
             });
         }
         fs::write(&path, bytes).unwrap();
+        let name = if little_endian {
+            encoding_rs::UTF_16LE.name()
+        } else {
+            encoding_rs::UTF_16BE.name()
+        };
         assert_eq!(
             text_output(&read(&auto, &temp, params.clone()).await),
-            unicode
+            format!("{unicode}\n\n[Encoding: {name}，按 UTF-8 显示]")
         );
     }
 
@@ -442,17 +447,24 @@ async fn read_binary_and_encoding() {
     assert!(!replaced);
     fs::write(&path, gb_bytes.as_ref()).unwrap();
     let result = read(&auto, &temp, params.clone()).await;
-    assert_eq!(result.details["code"], "invalid_utf8");
-    let invalid = assert_failure(&result);
-    assert!(invalid.starts_with("invalid_utf8:"));
-    assert!(invalid.contains("tools.read.encoding"));
+    assert_eq!(result.is_error, None);
+    assert_eq!(
+        text_output(&result),
+        format!(
+            "{chinese}\n\n[Encoding: {}，按 UTF-8 显示]",
+            encoding_rs::GB18030.name()
+        )
+    );
     let gb = definition(
         &temp,
         settings(json!({"lineNumbers": false, "encoding": "gb18030"})),
     );
     assert_eq!(
         text_output(&read(&gb, &temp, params.clone()).await),
-        chinese
+        format!(
+            "{chinese}\n\n[Encoding: {}，按 UTF-8 显示]",
+            encoding_rs::GB18030.name()
+        )
     );
 
     let diagnostics = RefCell::new(Vec::new());
@@ -462,14 +474,21 @@ async fn read_binary_and_encoding() {
             diagnostics.borrow_mut().push(message)
         })
     };
-    let utf8 = definition(&temp, fallback());
+    let fallback_settings = fallback();
+    let utf8 = definition(&temp, fallback_settings);
     assert_eq!(
-        fallback().encoding,
-        kiana_tools::read::ReadEncoding::Explicit(encoding_rs::UTF_8)
+        fallback_settings.encoding,
+        kiana_tools::read::ReadEncoding::Auto
     );
     assert_eq!(diagnostics.borrow().len(), 1);
     assert!(diagnostics.borrow()[0].contains("bogus"));
-    assert!(assert_failure(&read(&utf8, &temp, params.clone()).await).starts_with("invalid_utf8:"));
+    assert_eq!(
+        text_output(&read(&utf8, &temp, params.clone()).await),
+        format!(
+            "{chinese}\n\n[Encoding: {}，按 UTF-8 显示]",
+            encoding_rs::GB18030.name()
+        )
+    );
     fs::write(&path, original).unwrap();
     assert_eq!(text_output(&read(&utf8, &temp, params).await), original);
 }

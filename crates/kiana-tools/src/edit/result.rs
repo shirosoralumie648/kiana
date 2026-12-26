@@ -91,6 +91,20 @@ pub(super) fn format_edit_result(
     }
 }
 
+/// 路径是符号链接时，说明实际修改的是哪个目标文件。
+pub(super) fn mark_symlink_target(
+    result: &mut AgentToolResult<JsonValue>,
+    path: &str,
+    target: &Path,
+) {
+    if let Some(UserContentBlock::Text(text)) = result.content.first_mut() {
+        text.text.push_str(&format!(
+            "\nNote: {path} is a symbolic link; the target file {} was modified and the link was left in place.",
+            target.display()
+        ));
+    }
+}
+
 /// 文件在读取后于目标段之外被外部改动、这次编辑保留了那些改动时，补充说明并打标记。
 pub(super) fn mark_external_change(result: &mut AgentToolResult<JsonValue>) {
     if let Some(UserContentBlock::Text(text)) = result.content.first_mut() {

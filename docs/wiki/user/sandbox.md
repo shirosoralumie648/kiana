@@ -289,7 +289,7 @@ Agent 终端识别到可处理的文件写入或联网拦截时，会显示「�
 
 `write` 与 `edit` 的检查在文件变更队列的锁内执行，顺序为：
 
-1. `ExecutionPolicy::resolve` / `resolve_write_target`：解析真实路径，检查可写根与受保护子路径。
+1. `ExecutionPolicy::resolve` / `resolve_write_target`：解析真实路径，检查可写根与受保护子路径。指向项目内文件的符号链接按真实目标写入并保留链接；指向项目外的链接按项目外权限询问；真正成环报 `ELOOP`。
 2. read-before-write：已存在的普通文件必须在本会话读过。
 3. `edit` 额外检查截断读是否覆盖了要修改的行，并按内容判断文件是否变过：只被 touch 过（内容未变）可以直接改；文件别处被外部改动但待修改段仍唯一匹配且未变时保留外部改动并提示；目标段被改过则拒绝。`write` 和 `notebook_edit` 整份覆盖仍按 mtime、大小和内容哈希复核，变了就要求重新读取。
 
@@ -301,7 +301,7 @@ Agent 终端识别到可处理的文件写入或联网拦截时，会显示「�
 | `ReadBeforeEdit: ... has only been partially read` | 只读了部分内容却整文件覆盖 |
 | `FileChangedSinceRead (FILE_CHANGED_SINCE_READ): ...` | 读完之后文件被外部修改（`write`/`notebook_edit` 任何变化；`edit` 目标段被改或文件身份变化） |
 | `READ_RANGE_NOT_SEEN: ...` | 截断读没有看到要修改的行 |
-| `READ_NOT_TEXT: ...` | 读取的是图片等非文本内容，不能用于 edit/write |
+| `READ_NOT_TEXT: ...` | 读取的是图片等非文本内容，不能用于 edit/write；会说明具体原因（如二进制或编码猜不准） |
 | `PRIOR_READ_VERIFICATION_FAILED: ...` | 无法验证读记录（例如 inode 为 0），fail-closed |
 
 新文件不需要先读。成功写入后会以写出的字节重建读基线。

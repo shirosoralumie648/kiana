@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::subagent::result::sha256_hex;
 
+mod symlink;
+
 /// 默认保留期：30 天。
 pub const DEFAULT_LEDGER_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// 默认最多保留的条目数。
@@ -192,37 +194,6 @@ impl AgentWriteLedger {
             },
         );
         Ok(relative)
-    }
-
-    /// 读取文件内容、计算 sha256 并记录（文件不存在/不可读返回 `Ok(None)`）。
-    pub fn record_agent_write_file(
-        &mut self,
-        path: impl AsRef<Path>,
-    ) -> Result<Option<String>, LedgerError> {
-        let path = path.as_ref();
-        let relative = normalize_relative(&self.workdir, path)?;
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.workdir.join(path)
-        };
-        let bytes = match fs::read(&absolute) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(LedgerError::Io(error)),
-        };
-        let sha256 = sha256_hex(&bytes);
-        self.entries.insert(
-            relative.clone(),
-            AgentWriteEntry {
-                sha256,
-                recorded_at_ms: now_millis(),
-                bytes: bytes.len() as u64,
-                deleted: false,
-                moved_with: None,
-            },
-        );
-        Ok(Some(relative))
     }
 
     /// Record an explicit deletion, preserving a paired rename only when the
@@ -482,23 +453,30 @@ impl AgentWriteLedger {
                 .old_path
                 .as_deref()
                 .and_then(|old| normalize_relative(&self.workdir, Path::new(old)).ok());
+            let before_key = old_relative.as_deref().unwrap_or(&relative);
+            let before_canonical = self.ledger_key_for(before_key);
             let before_sha256 = self
                 .entries
-                .get(old_relative.as_deref().unwrap_or(&relative))
+                .get(before_key)
+                .or_else(|| self.entries.get(&before_canonical))
                 .map(|entry| entry.sha256.clone());
             let after_sha256 = if target.kind.is_mutation() {
                 if target.kind == crate::provenance::FileChangeKind::Delete {
                     self.record_agent_deletion(Path::new(&relative), None)?;
                     None
                 } else {
-                    self.record_agent_write_file(&relative)?;
+                    let written = self.record_agent_write_file(&relative)?;
                     if let Some(old) = &old_relative
                         && old != &relative
                     {
                         self.record_agent_deletion(Path::new(old), Some(Path::new(&relative)))?;
                     }
+                    let written_key = written
+                        .clone()
+                        .unwrap_or_else(|| self.ledger_key_for(&relative));
                     self.entries
-                        .get(&relative)
+                        .get(&written_key)
+                        .or_else(|| self.entries.get(&relative))
                         .map(|entry| entry.sha256.clone())
                 }
             } else {
