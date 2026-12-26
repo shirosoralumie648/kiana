@@ -366,7 +366,8 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 `deny` 的 `interrupt: true` 会中止本轮，省略时默认 `false`。回调失败的拒绝原因为
 `Tool permission request failed: {error}`。审批被中止时，Kiana 可发出
 `{"type":"control_cancel_request","request_id":"req_1"}`，以
-`Permission prompt was aborted.` 拒绝该请求，并忽略迟到的响应。
+`Permission check was cancelled before a decision was made (approval dialog dismissed or operation aborted). The user did not reject this action.`
+拒绝该请求，说明用户并没有拒绝，并忽略迟到的响应。
 
 ### MCP
 

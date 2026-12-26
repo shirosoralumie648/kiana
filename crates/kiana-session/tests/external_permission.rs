@@ -679,7 +679,13 @@ async fn external_permission_abort_race_returns_exact_reason() {
         assert!(!std::path::Path::new(&fixture.cwd).join("a.txt").exists());
         let denials = session.permission_denials();
         assert_eq!(denials.len(), 1);
-        assert_eq!(denials[0].reason, "Permission prompt was aborted.");
+        assert!(
+            denials[0]
+                .reason
+                .contains("The user did not reject this action."),
+            "{}",
+            denials[0].reason
+        );
         session.dispose();
     })
     .await;
