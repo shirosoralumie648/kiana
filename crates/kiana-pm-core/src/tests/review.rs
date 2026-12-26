@@ -133,7 +133,10 @@ fn second_device_decision_conflicts_and_first_decision_wins() {
         .unwrap_err();
         assert_eq!(err, Error::Conflict);
         let after = store.0.borrow().clone();
-        assert_eq!(after.ticket(&ticket.task_id).unwrap(), &before);
+        assert_eq!(
+            json!(after.ticket(&ticket.task_id).unwrap()),
+            json!(&before)
+        );
         assert_eq!(after.tickets.len(), 1);
         assert!(!after.tickets.iter().any(|t| t.rework_of.is_some()));
     });
