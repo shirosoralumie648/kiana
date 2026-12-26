@@ -1609,6 +1609,10 @@ fn standard_assistant_exit_code(
             };
             if let Some(quota) = kiana_core::provider_diagnostic::kiana_quota_hint(message) {
                 errors.write_line(&quota);
+            } else if let Some(net) =
+                kiana_core::provider_diagnostic::endpoint_network_hint(message)
+            {
+                errors.write_line(&net);
             } else if let Some(explained) =
                 kiana_core::provider_diagnostic::classified_request_failure(message)
             {

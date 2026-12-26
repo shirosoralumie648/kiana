@@ -129,7 +129,8 @@ fn literal_relative_paths_reject_wildcards_parents_and_outside_targets() {
     assert_eq!(resolve_literal_relative_path(&cwd, &absolute), None);
     #[cfg(unix)]
     {
-        let outside = temp.path().join("outside.txt");
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("outside.txt");
         std::fs::write(&outside, "secret").unwrap();
         std::os::unix::fs::symlink(&outside, cwd.join("link")).unwrap();
         assert_eq!(resolve_literal_relative_path(&cwd, "link"), None);

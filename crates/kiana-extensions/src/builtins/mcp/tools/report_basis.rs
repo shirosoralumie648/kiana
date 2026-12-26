@@ -91,11 +91,11 @@ impl ReportBasis {
         let Some(items) = object.get("items").and_then(Value::as_array) else {
             return insufficient("缺少商品明细");
         };
-        if let Some(reason) = incomplete_reason(object, items.len()) {
-            return insufficient(reason);
-        }
         if items.is_empty() {
             return insufficient("缺少商品明细");
+        }
+        if let Some(reason) = incomplete_reason(object, items.len()) {
+            return insufficient(reason);
         }
         let items_total = match sum_items(items, currency) {
             Ok(total) => total,

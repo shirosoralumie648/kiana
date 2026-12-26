@@ -369,10 +369,11 @@ fn empty_index_is_not_injected_and_mid_session_writes_stay_frozen() {
         )
         .expect("write allowed by bypass engine");
 
-    // mid-session：磁盘已更新，但 load-time 快照不变。
-    assert!(memory.system_prompt_index().is_none());
+    // #289 起工具写入会立即刷新快照，下一次请求的 system prompt 就能看到新条目。
+    let index = memory.system_prompt_index().expect("index after write");
+    assert!(index.contains("store-preference"), "index: {index}");
     let change = memory.after_compaction().unwrap();
-    assert!(change.changed);
+    assert!(!change.changed, "unexpected change: {change:?}");
     let index = memory
         .system_prompt_index()
         .expect("index after compaction");

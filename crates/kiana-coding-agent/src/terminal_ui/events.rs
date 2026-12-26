@@ -426,7 +426,18 @@ impl Events {
             "failed"
         });
         if item["type"] == "commandExecution" {
-            item["aggregatedOutput"] = json!(if text.is_empty() { tool.output } else { text });
+            // #422: `content` is the cleaned model-facing text (with its elapsed
+            // note); the terminal shows the raw output kept in structuredContent.
+            let structured = &result["structuredContent"];
+            let raw = structured["output"]
+                .as_str()
+                .filter(|_| structured["truncated"] == false)
+                .unwrap_or(text.as_str());
+            item["aggregatedOutput"] = json!(if raw.is_empty() {
+                tool.output.as_str()
+            } else {
+                raw
+            });
             item["exitCode"] = result["structuredContent"]["exit_code"].clone();
             item["durationMs"] = event["durationMs"].clone();
         } else if item["type"] == "fileChange" && !success {

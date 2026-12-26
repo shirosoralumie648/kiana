@@ -3610,11 +3610,12 @@ async fn session_gc_isolated_between_sessions_and_fallback() {
     }
 
     // A non-compact batch (1-2 pages) still surfaces the GC policy note in its trailer.
+    // The page must exceed the single-page inline budget so it is saved and gets a file trailer.
     let entries_b_last: Vec<(String, String, &str)> = (0..1)
         .map(|i| {
             (
                 unique_url(&format!("gc-b-note-{i}")),
-                format!("session B note page {i}\n{}", "b".repeat(3_000)),
+                format!("session B note page {i}\n{}", ascii_long_body(9)),
                 "text/plain",
             )
         })

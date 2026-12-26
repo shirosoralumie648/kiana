@@ -102,8 +102,12 @@ class SessionGrants(mouse.Mouse):
         self.server.command = "cargo test -p kiana-tui --help"
         self.send("第二次", "完成第2次请求")
         self.server.command = "cargo publish --help"
-        self.send("不同子命令", "请求运行命令")
-        self.key("3", "填写拒绝理由")
+        view = self.send("不同子命令", "请求运行命令")
+        # #287: cargo publish is a network command and offers the per-domain card
+        # (once / session / project / decline with a reason).
+        for option in ["仅这一次", "本会话允许", "这个项目一直允许", "拒绝并说明原因"]:
+            self.assertIn(option, view)
+        self.key("4", "填写拒绝理由")
         self.key("只需要测试\r", "完成第3次请求")
         self.assertIn("只需要测试", str(self.requests[-1]["messages"][-1]))
         self.send("/permissions", "命令前缀 · cargo test")

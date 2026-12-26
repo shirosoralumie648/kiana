@@ -93,8 +93,9 @@ pub(super) fn tool_result(object: &JsonObject) -> Option<Message> {
     if let Ok(tr) = serde_json::from_value::<ToolResultMessage>(Value::Object(map)) {
         return Some(Message::ToolResult(tr));
     }
+    // 显式 null 与缺省同样按空串处理；其它非字符串仍按 JS String(value) 宽松转换。
     let string_or_empty = |key: &str| match object.get(key) {
-        None => String::new(),
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.clone(),
         Some(value) => kiana_json::js_string(Some(value)),
     };

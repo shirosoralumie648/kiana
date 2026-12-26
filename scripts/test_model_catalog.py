@@ -5,6 +5,7 @@ import os
 import pty
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 import unittest
 
@@ -67,6 +68,14 @@ class Gateway(agent.Model):
 
 
 def configure(case):
+    # #289 enables memory by default for trusted sessions and writes the user
+    # scope to `~/.kiana/memory`. With HOME and cwd both at root, the next
+    # launch mistakes that directory for the project's `.kiana/memory` trust
+    # resource. Keep HOME in a sibling temp dir so user memory and project
+    # metadata stay out of the workspace.
+    home = tempfile.TemporaryDirectory(dir=case.root.parent)
+    case.addCleanup(home.cleanup)
+    case.env["HOME"] = case.env["USERPROFILE"] = home.name
     server = case.server
     server.RequestHandlerClass = Gateway
     server.delay = False

@@ -107,7 +107,10 @@ class ArchiveTerminal(agent.Terminal):
             handle = REFERENCE.search(text)
             self.assertIsNotNone(handle, text[-1000:])
             rows = [int(n) for n in ROW.findall(text)]
-            self.assertEqual(rows, list(range(1, 41)) + list(range(2961, 3001)))
+            # #414: the preview fills the 8000-token budget from both ends.
+            # Each row is 8.5 tokens, the archived label is 36 tokens, so the
+            # 7960-token room splits into 468 head and 468 tail rows.
+            self.assertEqual(rows, list(range(1, 469)) + list(range(2533, 3001)))
             self.assertNotIn("ARCHIVE_ROW_2000", text)
             self.show_middle_of_expanded_tool()
             # Paging preserves the reading position as new content arrives.

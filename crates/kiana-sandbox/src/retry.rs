@@ -363,9 +363,32 @@ mod tests {
                 .approved_domain_proxy(&patterns, &["*.example.com".into()])
                 .is_err()
         );
-        // Original offline policy and network Access stay Disabled.
+        // approved_domain_proxy builds a scoped clone: the original policy keeps
+        // its managed proxy rules and gains no allowed domains or HTTP rules.
         assert!(matches!(
             manager.policy().network_policy(),
+            NetworkPolicy::ProxyOnly { .. }
+        ));
+        let original_proxy = manager.policy().managed_proxy().unwrap();
+        assert!(original_proxy.allowed_domains().is_empty());
+        assert_eq!(original_proxy.denied_domains(), ["blocked.example"]);
+        assert!(!original_proxy.allows_http("http.example"));
+        // An offline base policy also stays Disabled; only the returned scoped
+        // manager switches to the managed proxy.
+        let offline = self::manager(SandboxPolicy::workspace_write(root.path()), root.path());
+        assert!(matches!(
+            offline.policy().network_policy(),
+            NetworkPolicy::Disabled
+        ));
+        let scoped = offline
+            .approved_domain_proxy(&["example.com".into()], &[])
+            .unwrap();
+        assert!(matches!(
+            scoped.policy().network_policy(),
+            NetworkPolicy::ProxyOnly { .. }
+        ));
+        assert!(matches!(
+            offline.policy().network_policy(),
             NetworkPolicy::Disabled
         ));
         // FullAccess policies are tightened to ProxyOnly by with_managed_proxy;

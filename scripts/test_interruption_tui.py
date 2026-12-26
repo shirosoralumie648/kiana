@@ -168,9 +168,40 @@ class Interrupted(Terminal):
                     entry = json.loads(line)
                 except ValueError:
                     continue
-                if entry.get("custom_type") == "kiana.interruption-auto":
+                if entry.get("customType") == "kiana.interruption-auto":
                     count += 1
         return count
+
+    def agent_scope_entries(self, added):
+        """Accept only the isolated Agent focus marker written by `--app agent`."""
+        if not added.endswith(b"\n"):
+            return None
+        entries = []
+        for line in added.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                return None
+            data = entry.get("data") if isinstance(entry, dict) else None
+            if (
+                not isinstance(entry, dict)
+                or entry.get("type") != "custom"
+                or entry.get("customType") != "kiana.work.focus"
+                or data
+                != {
+                    "workId": None,
+                    "engineFocus": True,
+                    "productScope": True,
+                    "isolatedChat": True,
+                }
+                or not isinstance(entry.get("id"), str)
+                or not entry["id"]
+                or not isinstance(entry.get("timestamp"), str)
+                or not entry["timestamp"]
+            ):
+                return None
+            entries.append(entry)
+        return entries
 
     def partial_files(self):
         return list(self.root.rglob("*.jsonl.partial"))
@@ -313,7 +344,24 @@ class Interrupted(Terminal):
             self.assertLess(elapsed, 1.0)
             self.pump(0.08)
             self.assertEqual(len(self.requests), reqs0, f"turn {turn}: model called on open")
-            self.assertEqual(self.jsonl_bytes(), session_base, f"turn {turn}: jsonl changed")
+            now = self.jsonl_bytes()
+            self.assertEqual(set(now), set(session_base), f"turn {turn}: jsonl files changed")
+            added = 0
+            for path, data in now.items():
+                base = session_base[path]
+                if data == base:
+                    continue
+                self.assertTrue(
+                    data.startswith(base), f"turn {turn}: existing jsonl changed"
+                )
+                # `--app agent` records its isolated Agent scope on every launch
+                # (work_engine.rs::switch_to_agents). Nothing else may be appended.
+                scope = self.agent_scope_entries(data[len(base):])
+                self.assertIsNotNone(scope, f"turn {turn}: unexpected jsonl append")
+                added += len(scope)
+            self.assertEqual(
+                added, turn + 1, f"turn {turn}: unexpected jsonl append count"
+            )
             self.assertEqual(self.project_snapshot(), files_base, f"turn {turn}: project files changed")
             self.assertFalse((self.project / "approval.txt").exists())
             self.assertFalse((self.project / "running.txt").exists())
@@ -354,7 +402,7 @@ class Interrupted(Terminal):
     def test_ten_kills_during_foreground_command(self):
         self.server.RequestHandlerClass = LongBashModel
         self.send("FOREGROUND_BASH 执行长命令", "仅允许这一次")
-        self.press("1")
+        self.approve("1", "运行  touch started.marker")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not (self.project / "started.marker").exists():
             self.pump(0.05)
@@ -449,6 +497,7 @@ class Interrupted(Terminal):
             self.pump(0.1)
         self.assertEqual(len(self.requests), 1)
         self.assertIn("上次在这里中断", self.current_frame())
+        self.key("\x03", "描述任务")
         self.quit()
 
 

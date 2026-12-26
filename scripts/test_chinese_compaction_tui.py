@@ -79,6 +79,12 @@ class ChineseCompaction(agent.Terminal):
             model["contextWindow"] = 32000
             model["maxTokens"] = 2048 if "json_length_provider" in self._testMethodName else 1024
         path.write_text(json.dumps(models))
+        cfg = self.root / "agent" / "settings.json"
+        settings = json.loads(cfg.read_text())
+        # The fixture replies repeat one sentence; the loop guard would stop
+        # the turn before the context fills up and compaction can run.
+        settings["loopGuard"] = {"enabled": False}
+        cfg.write_text(json.dumps(settings))
         super().launch_agent()
 
     def expect_startup(self):

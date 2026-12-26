@@ -633,8 +633,16 @@ async fn prompt_and_tools_write_full_text_only_when_changed() {
     telemetry.finish_api_call(&api_record()).await;
 
     let spans = telemetry.recorded_spans().await;
-    let chats: Vec<_> = spans.iter().filter(|s| s.name == "chat gpt-5").collect();
+    let mut chats: Vec<_> = spans.iter().filter(|s| s.name == "chat gpt-5").collect();
     assert_eq!(chats.len(), 3);
+    // recorded_spans 返回的 trace 按开始时间倒序；跨毫秒时顺序与调用顺序相反。
+    // span id 的本地序号按创建递增，按它排序恢复三次调用的先后。
+    chats.sort_by_key(|span| {
+        span.id
+            .rsplit_once(':')
+            .and_then(|(_, index)| index.parse::<u64>().ok())
+            .expect("chat span id should end with a numeric local index")
+    });
     assert!(string_attr(chats[0], "gen_ai.system.instructions").contains("prompt v1"));
     assert!(chats[0].attributes.contains_key("gen_ai.tool.definitions"));
     // 第二次：系统提示和工具定义都没变，只写哈希。
@@ -674,8 +682,10 @@ async fn tool_content_is_scrubbed_truncated_and_kept_on_failure() {
     telemetry
         .begin_tool_call_with_args("c1", "bash", Some(&args))
         .await;
+    // 脱敏先于截断执行；把 text 放在 type 前，让替换后的 [REDACTED]
+    // 落在 32 字符前缀内，同时正文仍超过上限。
     let result = serde_json::json!({
-        "content": [{"type": "text", "text": "token sk-abcdef1234567890 and more text beyond limit"}],
+        "content": [{"text": "sk-abcdef1234567890 and more text beyond limit", "type": "text"}],
         "isError": true
     });
     telemetry

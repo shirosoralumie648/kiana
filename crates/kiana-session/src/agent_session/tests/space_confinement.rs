@@ -262,10 +262,11 @@ async fn sandboxed_unverified_command_cannot_write_outside_space() {
             assert_eq!(sandbox.policy().writable_roots(), &[root.clone()]);
             let outside_target = outside.path().join("pwned.txt");
             let inside_target = root.join("inside.txt");
+            // 先写 Space 内：沙箱拒绝外侧写入时 Python 会抛错退出，外侧放后面才能同时验证两边。
             let command = format!(
-                "python3 -c \"import pathlib; pathlib.Path('{}').write_text('x'); pathlib.Path('{}').write_text('ok'); print('$USER')\"",
-                outside_target.display(),
+                "python3 -c \"import pathlib; pathlib.Path('{}').write_text('ok'); pathlib.Path('{}').write_text('x'); print('$USER')\"",
                 inside_target.display(),
+                outside_target.display(),
             );
             let args = json!({"command": command});
             assert!(

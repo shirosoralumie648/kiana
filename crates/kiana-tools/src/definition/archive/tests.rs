@@ -297,3 +297,20 @@ fn details_marking_an_already_truncated_output_are_not_labeled_complete() {
         assert_eq!(result.details["outputArchive"]["complete"], false);
     }
 }
+
+#[test]
+fn truncated_text_block_with_complete_structured_output_is_still_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let archive = OutputArchive::new(store, "one".into(), 100);
+    let original = "第一段".repeat(400);
+    let mut result = output(&original);
+    result.structured_content = Some(json!({
+        "output": original, "truncated": false, "exit_code": 0, "wall_time_seconds": 0.2
+    }));
+    result.details = json!({"truncation": {"truncated": true}});
+
+    assert!(archive.budget("bash", &mut result));
+    assert!(text(&result).contains("完整输出已存档"));
+    assert_eq!(result.details["outputArchive"]["complete"], true);
+}

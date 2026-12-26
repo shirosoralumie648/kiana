@@ -114,9 +114,13 @@ impl Ui {
                 self.feed.note(false, describe(&task, partial.as_deref()));
             }
             "discard" => {
+                let note = describe(&task, self.session.interrupted_partial(&task).as_deref());
                 self.session.dismiss_interrupted_task(&task)?;
                 self.interruption = None;
                 self.restart_draft = false;
+                // Drop the interruption note so the chat keeps only the stop hint,
+                // matching what reopening the same session shows.
+                self.feed.remove_note(&note);
                 self.feed
                     .note(false, "已停止之前的任务，保留原记录和文件。");
             }
@@ -127,11 +131,15 @@ impl Ui {
                 {
                     return Err("请先保存当前草稿或移除附件，再取回原问题。".into());
                 }
+                let note = describe(&task, self.session.interrupted_partial(&task).as_deref());
                 self.session.restart_interrupted_task(&task)?;
                 self.draft = Editor::new(task.original);
                 self.recalled = None;
                 self.interruption = None;
                 self.restart_draft = true;
+                // Drop the interruption note next to the restored draft, matching
+                // what reopening the same session shows.
+                self.feed.remove_note(&note);
                 self.notice = if task.has_images {
                     "请重新附上图片，确认后再发送。"
                 } else {

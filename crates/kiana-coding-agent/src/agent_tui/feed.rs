@@ -242,6 +242,15 @@ impl Feed {
         self.mark_changed();
         self.rows.push(Entry::Notice(failed, body.into()))
     }
+    /// Drop every local notice with this exact body without rebuilding the feed.
+    pub(super) fn remove_note(&mut self, body: &str) {
+        let before = self.rows.len();
+        self.rows
+            .retain(|row| !matches!(row, Entry::Notice(false, value) if value == body));
+        if self.rows.len() != before {
+            self.mark_changed();
+        }
+    }
     pub(super) fn last_answer(&self) -> Option<&str> {
         self.rows.iter().rev().find_map(|entry| match entry {
             Entry::Message(_, s) if !s.trim().is_empty() => Some(s.as_str()),

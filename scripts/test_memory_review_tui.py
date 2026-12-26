@@ -56,7 +56,7 @@ class Review(Mouse):
 
     def test_scope_and_masked_negative_query_stay_local(self):
         before = {p: p.read_bytes() for p in [self.original, self.child, self.other]}
-        self.send("/memory", "先选择一个范围")
+        self.send("/memory check", "先选择一个范围")
         self.key(DOWN + "\r", "个人记忆  ·  区分大小写")
         self.key("\x1b[200~" + PRIVATE + "\x1b[201~", "••••")
         self.key(ESC, "描述任务")

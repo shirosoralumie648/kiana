@@ -146,6 +146,7 @@ impl RedactionSummary {
 }
 
 fn is_placeholder(value: &str) -> bool {
+    // 模板占位符（如 `<placeholder>`、`<你的密码>`）不是真实凭据。
     let value = value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
@@ -162,8 +163,7 @@ fn is_placeholder(value: &str) -> bool {
             | "[REDACTED_AWS_KEY]"
             | "[REDACTED_PRIVATE_KEY]"
             | "[REDACTED_TOKEN]"
-            | "<placeholder>"
-    )
+    ) || (value.len() > 2 && value.starts_with('<') && value.ends_with('>'))
 }
 
 /// 对文本执行全部脱敏规则。

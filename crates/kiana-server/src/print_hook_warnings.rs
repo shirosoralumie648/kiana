@@ -92,6 +92,7 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains("PreToolUse") && lines[0].contains("timed out after 1s"));
         assert!(lines[1].contains("19"));
+        drop(lines);
 
         // 正常 info 通知不写 stderr。
         gate.handle(

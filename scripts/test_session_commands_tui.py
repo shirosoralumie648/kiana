@@ -96,7 +96,7 @@ class Restore(Mouse):
 
     def test_local_commands_and_invalid_names_never_prompt_a_model(self):
         self.send("/commit", "Nothing to commit")
-        self.send("/pr --invalid", "/pr [--dry-run]")
+        self.send("/pr --invalid", "/pr [--dry-run | --checks]")
         self.send("/memory --help", "kiana memory")
         self.send("/export saved.jsonl", "会话已导出")
         path = self.project / "saved.jsonl"
@@ -148,7 +148,7 @@ class ShellUndoRestore(Mouse):
 
     def run_command(self, prompt):
         self.send(prompt, "请求运行命令")
-        view = self.key("1", "命令已完成")
+        self.approve("1", "命令已完成")
         self.expect("描述任务")
 
     def test_undo_restores_bash_rename_and_second_undo_restores_after_undo(self):
@@ -244,6 +244,9 @@ class Project(agent.Terminal):
         settings = json.loads(cfg.read_text())
         settings["compaction"] = {"keepRecentTokens": 60, "reserveTokens": 2048}
         settings["credentials"] = {"store": "file"}
+        # The fixture repeats "data " for the whole reply; the loop guard would
+        # stop the turn and drop the assistant message from later requests.
+        settings["loopGuard"] = {"enabled": False}
         if self._testMethodName.startswith("test_login_"):
             self.cli[1] = "--no-mcp"
             self.env["KIANA_SKIP_VERSION_CHECK"] = "1"

@@ -182,19 +182,21 @@ impl OutputArchive {
             acc.to_mut().push_str(s);
             acc
         });
-        let output = match tool {
+        let structured_output = match tool {
             "bash" | "powershell" | "shell" => result
                 .structured_content
                 .as_ref()
                 .filter(|v| v["truncated"] == false)
-                .and_then(|v| v["output"].as_str())
-                .unwrap_or(&text),
-            _ => &text,
+                .and_then(|v| v["output"].as_str()),
+            _ => None,
         };
+        let output = structured_output.unwrap_or(&text);
         let tokens = estimate_plain_text_tokens(output);
         if tokens <= self.limit {
             return false;
         }
+        // `details.truncation` marks the model-facing text block as truncated;
+        // a complete `structuredContent.output` is still the whole source.
         let complete = !matches!(
             result
                 .structured_content
@@ -202,11 +204,13 @@ impl OutputArchive {
                 .and_then(|value| value.get("truncated"))
                 .and_then(JsonValue::as_bool),
             Some(true)
-        ) && !result
-            .details
-            .get("truncation")
-            .is_some_and(|value| !value.is_null())
-            && result.details.get("truncated").and_then(JsonValue::as_bool) != Some(true)
+        ) && result.details.get("truncated").and_then(JsonValue::as_bool)
+            != Some(true)
+            && (structured_output.is_some()
+                || !result
+                    .details
+                    .get("truncation")
+                    .is_some_and(|value| !value.is_null()))
             && result.details["outputArchive"]["complete"].as_bool() != Some(false);
         let id = format!("{}-{}", self.scope, uuid::Uuid::new_v4().simple());
         let stored = self.store.save_with_id(&id, tool, output);

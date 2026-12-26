@@ -141,6 +141,9 @@ fn issue_472_table_restores_identical_files_across_git_modes_and_ledger_levels()
                             )
                             .unwrap();
                         } else {
+                            // `git mv` 只接受已纳入版本控制的文件；先加入索引，
+                            // 让两种 git 模式都真实走到 git 改名。
+                            run_git(&sub.workdir, &["add", "check.py"]);
                             run_git(&sub.workdir, &["mv", "check.py", "renamed.py"]);
                         }
                         if record {

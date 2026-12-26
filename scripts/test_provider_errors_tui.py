@@ -182,17 +182,25 @@ class Errors(agent.Terminal):
         self.server.status = status
         result = self.plain()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(label, result.stderr)
-        self.assertIn("PROVIDER_DETAIL", result.stderr)
-        self.assertLess(result.stderr.index(label), result.stderr.index("PROVIDER_DETAIL"))
+        stderr = result.stderr
+        self.assertIn(label, stderr)
+        self.assertNotIn("PROVIDER_DETAIL", stderr)
+        self.assertNotIn("/login", stderr)
+        self.assertNotIn("/model", stderr)
         if status >= 500 or status == 429:
-            self.assertIn("正在第 1 次重试", result.stderr)
+            self.assertIn("正在第 1 次重试", stderr)
+            self.assertLess(stderr.index("正在第 1 次重试"), stderr.index(label))
             self.send("测试", "正在第 1 次重试")
             self.expect("错误详情")
         else:
             self.send("测试", "错误详情")
-        self.assertIn(label, self.output.decode(errors="replace"))
-        self.assertNotIn("PROVIDER_DETAIL", self.output.decode(errors="replace"))
+        view = self.output.decode(errors="replace")
+        self.assertIn(label, view)
+        self.assertNotIn("PROVIDER_DETAIL", view)
+        if status in (401, 403):
+            self.assertIn("/login", view)
+        elif status == 404:
+            self.assertIn("/model", view)
         self.key("\x0f", "PROVIDER_DETAIL")
         self.quit()
 
@@ -203,13 +211,13 @@ class Errors(agent.Terminal):
         self.fault(403, "密钥无效或没有权限")
 
     def test_404(self):
-        self.fault(404, "这个模型在上游不存在")
+        self.fault(404, "模型服务返回错误（HTTP 404）")
 
     def test_429(self):
-        self.fault(429, "上游限流")
+        self.fault(429, "模型请求被限流或额度不足")
 
     def test_500(self):
-        self.fault(500, "上游服务出错")
+        self.fault(500, "模型服务返回错误（HTTP 500）")
 
     def test_connect_timeout(self):
         # A loopback listener which never completes the TLS handshake.
@@ -263,18 +271,25 @@ class Errors(agent.Terminal):
                          "requires bubblewrap and curl")
     def test_network(self):
         self.server.action = "curl"
-        self.send("一次", "仅允许这一次")
-        self.approve("1", "在沙箱外重跑这一次")
-        self.assertIn("不允许联网", self.output.decode(errors="replace"))
-        self.assertEqual(self.server.urls, [])
-        self.finished("1", 1)
-        self.assertEqual(self.server.urls, ["/check1"])
-        self.send("二次", "仅允许这一次")
-        self.approve("1", "本会话允许联网")
-        self.finished("2", 2)
-        self.send("三次", "处理完毕3")
-        self.assertEqual(self.server.urls, ["/check1", "/check2", "/check3"])
-        self.send("/permissions", "含联网")
+        for number in (1, 2, 3):
+            card = self.send(f"第{number}次", "仅允许这一次")
+            self.assertIn("本次允许整次联网", card)
+            self.assertIn("不再重跑", card)
+            self.assertNotIn("在沙箱外重跑这一次", card)
+            self.assertNotIn("本会话允许", card)
+            self.assertEqual(self.server.urls, [f"/check{i}" for i in range(1, number)])
+            self.finished("1", number)
+            self.assertEqual(
+                self.server.urls, [f"/check{i}" for i in range(1, number + 1)]
+            )
+            self.assertNotIn("不允许联网", self.output.decode(errors="replace"))
+        self.send("/permissions allow-domain example.com", "已在本会话允许")
+        self.send("/permissions", "本会话已允许 1 项")
+        panel = self.output.decode(errors="replace")
+        self.assertIn("本会话已允许 1 项", panel)
+        self.assertIn("撤销 · 本会话允许网站", panel)
+        self.assertIn("example.com", panel)
+        self.assertNotIn("含联网", panel)
         self.quit_after_dialog()
 
     @unittest.skipUnless(ISOLATION, "requires bubblewrap")

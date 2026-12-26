@@ -136,9 +136,13 @@ impl ChargeReceiptBook {
         {
             existing.charge_source = receipt.charge_source;
         }
-        if receipt.status.is_terminal() || !existing.status.is_terminal() {
+        // 终态回执的 token 用量已经定稿，迟到的重复回执不能覆盖。
+        let was_terminal = existing.status.is_terminal();
+        if receipt.status.is_terminal() || !was_terminal {
             existing.status = receipt.status;
-            existing.usage = receipt.usage;
+            if !was_terminal {
+                existing.usage = receipt.usage;
+            }
             existing.estimated_cost_usd =
                 existing.estimated_cost_usd.or(receipt.estimated_cost_usd);
         }
@@ -171,14 +175,17 @@ impl ChargeReceiptBook {
     }
 
     /// 费用未知且可能产生费用的调用数。
+    ///
+    /// 无法观测的来源即使上游上报了 0 或其它估算值，也按费用未知计数。
     pub fn unknown_cost_calls(&self) -> usize {
         self.receipts
             .values()
             .filter(|receipt| {
                 receipt.charge_source.may_incur_charges()
-                    && receipt
-                        .estimated_cost_usd
-                        .is_none_or(|cost| !cost.is_finite() || cost < 0.0)
+                    && (!receipt.charge_source.observable()
+                        || receipt
+                            .estimated_cost_usd
+                            .is_none_or(|cost| !cost.is_finite() || cost < 0.0))
             })
             .count()
     }

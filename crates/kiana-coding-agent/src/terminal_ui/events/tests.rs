@@ -482,3 +482,49 @@ fn loop_guard_turn_end_keeps_reason_when_turn_failed_message_was_not_emitted() {
     );
     assert_eq!(done[1]["params"]["turn"]["status"], "failed");
 }
+
+#[test]
+fn completed_command_keeps_raw_structured_output_for_the_terminal() {
+    let mut events = running();
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"c1","toolName":"bash",
+        "args":{"command":"for i in 1 2 3 4 5 6; do echo STREAM-$i; sleep 1; done"}}),
+    );
+    let raw = "STREAM-1\nSTREAM-2\nSTREAM-3\nSTREAM-4\nSTREAM-5\nSTREAM-6\n";
+    let result = json!({
+        "content":[{"type":"text","text":"STREAM-1\nSTREAM-2\nSTREAM-3\nSTREAM-4\nSTREAM-5\nSTREAM-6\n\nCommand took 6.0 seconds"}],
+        "structuredContent":{"output":raw,"truncated":false,"exit_code":0,"wall_time_seconds":6.0}
+    });
+    let end = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"c1","result":result,"isError":false}),
+    );
+    let item = &end[0]["params"]["item"];
+    assert_eq!(item["aggregatedOutput"], raw);
+    assert!(
+        !item["aggregatedOutput"]
+            .as_str()
+            .unwrap()
+            .contains("Command took")
+    );
+}
+
+#[test]
+fn archived_command_falls_back_to_preview_text_for_the_terminal() {
+    let mut events = running();
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"c2","toolName":"bash",
+        "args":{"command":"cat big.txt"}}),
+    );
+    let preview = "… 中间省略 …\n\n完整输出已存档（artifact://session/abc，3000 行）。";
+    let result = json!({
+        "content":[{"type":"text","text":preview}],
+        "details":{"outputArchive":{"uri":"artifact://session/abc","complete":true}},
+        "structuredContent":{"output":"artifact://session/abc","truncated":true,"exit_code":0,"wall_time_seconds":0.2}
+    });
+    let end = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"c2","result":result,"isError":false}),
+    );
+    let item = &end[0]["params"]["item"];
+    assert_eq!(item["aggregatedOutput"], preview);
+    assert_eq!(item["outputArchive"]["uri"], "artifact://session/abc");
+}

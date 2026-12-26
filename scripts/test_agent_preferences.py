@@ -77,6 +77,9 @@ class Permissions(mouse.Mouse):
         self.launch_agent()
         self.mode("自动编辑")
         report = self.send("/permissions report", "requestedMode")
+        # #287 added network lines to the report; the top rules now scroll off
+        # the feed at this terminal height, so page up to assert them.
+        report += self.key("\x1b[5~", "mode: accept-edits")
         self.assertIn("mode: accept-edits", report)
         self.assertIn("exact:no-such-tool", report)
         self.send("/permissions", "查看或切换权限")

@@ -154,7 +154,9 @@ async fn run_context_case(sessions: &[(&str, Vec<String>)], context_from: &[&str
     execute_cron_turn(&host, &request).await.unwrap();
     assert_eq!(faux.state().call_count(), 1);
     let prompt = captured.lock().unwrap().clone();
-    prompt
+    // 每个用例用独立临时目录；workdir 会随临时目录变化，比较提示词前先归一化。
+    let workdir_text = request.workdir.to_string_lossy().into_owned();
+    prompt.replace(workdir_text.as_str(), "<workdir>")
 }
 
 fn source_report_line<'a>(prompt: &'a str, source: &str) -> &'a str {
