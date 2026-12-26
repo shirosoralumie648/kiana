@@ -82,10 +82,10 @@ fn notice_with_count(body: &str, count: usize) -> String {
 fn notice_key(message: &str) -> String {
     // 若消息形如 "... exited with status 127: ..."，去掉 ": stderr" 里每次变化的尾部，
     // 但保留状态码和钩子命令；超时/启动失败文本本身已稳定。
-    if let Some((head, _)) = message.split_once(": ") {
-        if head.contains("exited with status") || head.contains("timed out") {
-            return head.to_owned();
-        }
+    if let Some((head, _)) = message.split_once(": ")
+        && (head.contains("exited with status") || head.contains("timed out"))
+    {
+        return head.to_owned();
     }
     message.to_owned()
 }

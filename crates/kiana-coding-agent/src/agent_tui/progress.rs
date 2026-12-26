@@ -76,10 +76,10 @@ impl Progress {
         if width < 40 {
             return String::new();
         }
-        if self.hook_running > 0 {
-            if let Some(wait) = &self.hook_wait {
-                return format!("{wait}  ");
-            }
+        if self.hook_running > 0
+            && let Some(wait) = &self.hook_wait
+        {
+            return format!("{wait}  ");
         }
         if let Some(label) = &self.retry {
             return format!("{label}  ");
