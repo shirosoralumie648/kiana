@@ -13,7 +13,7 @@ use kiana_ai::utils::validation::validate_tool_arguments;
 use kiana_ext_api::tool_types::ToolDefinition;
 use kiana_tools::read::{
     FILE_UNCHANGED_STUB, PriorReadStatus, ReadStateRegistry, ReadTextSettings, ReadToolOptions,
-    create_read_tool_definition,
+    create_read_tool_definition, fingerprint_bytes,
 };
 use kiana_tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 use serde_json::{Value, json};
@@ -61,6 +61,8 @@ fn fixed_read_parameters() -> Value {
             "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
             "limit": { "type": "number", "description": "Maximum number of lines to read" },
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
+            "byteStart": { "type": "number", "description": "Start byte offset within the selected line (0-based, inclusive). Requires offset, limit=1, and byteEnd." },
+            "byteEnd": { "type": "number", "description": "End byte offset within the selected line (0-based, exclusive). Requires offset, limit=1, and byteStart." },
             "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
         }
     })
@@ -579,6 +581,8 @@ async fn property_order_does_not_change_read_validation_or_lines() {
             "offset".to_string(),
             "limit".to_string(),
             "previewVersion".to_string(),
+            "byteStart".to_string(),
+            "byteEnd".to_string(),
             "pages".to_string(),
         ]
     );
@@ -586,6 +590,8 @@ async fn property_order_does_not_change_read_validation_or_lines() {
         property_keys(&reversed_schema),
         vec![
             "pages".to_string(),
+            "byteEnd".to_string(),
+            "byteStart".to_string(),
             "previewVersion".to_string(),
             "limit".to_string(),
             "offset".to_string(),
@@ -735,4 +741,372 @@ async fn property_order_does_not_change_read_validation_or_lines() {
             text_output(&target).lines().count() + 1
         );
     }
+}
+
+fn line_version(line: &str) -> String {
+    format!("{:016x}", fingerprint_bytes(line.as_bytes()))
+}
+
+#[tokio::test]
+async fn read_byte_range_returns_fragment_with_context() {
+    let temp = TempDir::new().unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+    let line = format!("{}needle{}", "a".repeat(100), "b".repeat(500));
+    fs::write(temp.path().join("long.txt"), format!("{line}\n")).unwrap();
+
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "long.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 100,
+            "byteEnd": 106,
+            "previewVersion": line_version(&line),
+        }),
+    )
+    .await;
+
+    assert_eq!(result.is_error, None);
+    assert_eq!(result.details, json!(null));
+    let text = text_output(&result);
+    assert_eq!(result.structured_content, Some(json!(text.clone())));
+    let shown_end = 106 + 200;
+    assert_eq!(
+        text,
+        format!(
+            "long.txt:1 [bytes 0..{shown_end} of {}; hit 100..106; left truncated=false, right truncated=true]\n{}",
+            line.len(),
+            &line[..shown_end]
+        )
+    );
+    assert!(text.contains("needle"));
+}
+
+#[tokio::test]
+async fn read_byte_range_snaps_utf8_boundaries_and_clamps() {
+    let temp = TempDir::new().unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+    let emoji_line = format!("{}😀{}", "a".repeat(300), "b".repeat(300));
+    fs::write(temp.path().join("emoji.txt"), format!("{emoji_line}\n")).unwrap();
+
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "emoji.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 301,
+            "byteEnd": 303,
+            "previewVersion": line_version(&emoji_line),
+        }),
+    )
+    .await;
+    let shown_body = format!("{}😀{}", "a".repeat(200), "b".repeat(200));
+    assert_eq!(
+        text_output(&result),
+        format!(
+            "emoji.txt:1 [bytes 100..504 of 604; hit 300..304; left truncated=true, right truncated=true]\n{shown_body}"
+        )
+    );
+
+    let mixed_line = format!("{}中文{}", "a".repeat(10), "b".repeat(10));
+    fs::write(temp.path().join("mixed.txt"), format!("{mixed_line}\n")).unwrap();
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "mixed.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 12,
+            "byteEnd": 14,
+            "previewVersion": line_version(&mixed_line),
+        }),
+    )
+    .await;
+    assert_eq!(
+        text_output(&result),
+        format!(
+            "mixed.txt:1 [bytes 0..26 of 26; hit 10..16; left truncated=false, right truncated=false]\n{mixed_line}"
+        )
+    );
+
+    let clamp_line = "x".repeat(50);
+    fs::write(temp.path().join("clamp.txt"), format!("{clamp_line}\n")).unwrap();
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "clamp.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 40,
+            "byteEnd": 999,
+            "previewVersion": line_version(&clamp_line),
+        }),
+    )
+    .await;
+    assert_eq!(
+        text_output(&result),
+        format!(
+            "clamp.txt:1 [bytes 0..50 of 50; hit 40..50; left truncated=false, right truncated=false]\n{clamp_line}"
+        )
+    );
+
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "clamp.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 999,
+            "byteEnd": 1000,
+        }),
+    )
+    .await;
+    assert_eq!(
+        text_output(&result),
+        format!(
+            "clamp.txt:1 [bytes 0..50 of 50; hit 50..50; left truncated=false, right truncated=false]\n{clamp_line}"
+        )
+    );
+}
+
+#[tokio::test]
+async fn read_byte_range_preview_version_is_checked_against_the_line() {
+    let temp = TempDir::new().unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+    let line = format!("{}needle{}", "a".repeat(100), "b".repeat(500));
+    fs::write(temp.path().join("notes.txt"), format!("{line}\n")).unwrap();
+    let version = line_version(&line);
+
+    // 不带 byte range 时，非 .rs 文件仍走旧的 previewVersion 校验。
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "notes.txt",
+            "offset": 1,
+            "limit": 1,
+            "previewVersion": version,
+        }),
+    )
+    .await;
+    assert_eq!(
+        assert_failure(&result),
+        "Use a local Rust preview version with positive integer offset and limit."
+    );
+    assert_eq!(result.details["code"], json!("invalid_preview_range"));
+
+    // 带 byte range 时，任意本地文本文件都可以用行级 previewVersion。
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "notes.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 100,
+            "byteEnd": 106,
+            "previewVersion": version,
+        }),
+    )
+    .await;
+    assert_eq!(result.is_error, None);
+
+    // 行内容变化后旧版本失效；不带 previewVersion 仍可读取当前片段。
+    let changed = line.replace("needle", "needed");
+    fs::write(temp.path().join("notes.txt"), format!("{changed}\n")).unwrap();
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "notes.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 100,
+            "byteEnd": 106,
+            "previewVersion": version,
+        }),
+    )
+    .await;
+    assert_eq!(
+        assert_failure(&result),
+        "File changed after the preview. Read it again without previewVersion to locate current ranges."
+    );
+    assert_eq!(result.details["code"], json!("stale_preview"));
+
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "notes.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 100,
+            "byteEnd": 106,
+        }),
+    )
+    .await;
+    assert_eq!(result.is_error, None);
+    assert!(text_output(&result).contains("needed"));
+}
+
+#[tokio::test]
+async fn read_byte_range_validates_parameters() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("data.txt"), "0123456789\n").unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+
+    let cases = [
+        (
+            json!({ "byteStart": 0 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd must be provided together.",
+        ),
+        (
+            json!({ "byteEnd": 1 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd must be provided together.",
+        ),
+        (
+            json!({ "byteStart": -1, "byteEnd": 1 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd must be non-negative integers.",
+        ),
+        (
+            json!({ "byteStart": 0.5, "byteEnd": 1 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd must be non-negative integers.",
+        ),
+        (
+            json!({ "byteStart": "0", "byteEnd": 1 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd must be non-negative integers.",
+        ),
+        (
+            json!({ "byteStart": 2, "byteEnd": 1 }),
+            "invalid_byte_range",
+            "byteStart must be less than or equal to byteEnd.",
+        ),
+        (
+            json!({ "byteStart": 0, "byteEnd": 1, "offset": 1 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd require a positive integer offset and limit=1.",
+        ),
+        (
+            json!({ "byteStart": 0, "byteEnd": 1, "offset": 1, "limit": 2 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd require a positive integer offset and limit=1.",
+        ),
+        (
+            json!({ "byteStart": 0, "byteEnd": 1, "offset": 0, "limit": 1 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd require a positive integer offset and limit=1.",
+        ),
+        (
+            json!({ "byteStart": 0, "byteEnd": 1, "offset": 1.5, "limit": 1 }),
+            "invalid_byte_range",
+            "byteStart and byteEnd require a positive integer offset and limit=1.",
+        ),
+        (
+            json!({
+                "byteStart": 0,
+                "byteEnd": 1,
+                "offset": 1,
+                "limit": 1,
+                "previewVersion": "zzzzzzzzzzzzzzzz",
+            }),
+            "invalid_preview_range",
+            "Use previewVersion from a byte range hint with positive integer offset, limit=1, byteStart, and byteEnd.",
+        ),
+    ];
+    for (extra, code, message) in cases {
+        let mut params = json!({ "path": "data.txt" });
+        for (key, value) in extra.as_object().unwrap() {
+            params[key.as_str()] = value.clone();
+        }
+        let result = read(&tool, &temp, params).await;
+        assert_eq!(assert_failure(&result), message, "{extra}");
+        assert_eq!(result.details["code"], json!(code), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn read_byte_range_does_not_store_a_full_line_read() {
+    let temp = TempDir::new().unwrap();
+    let line = format!("{}needle{}", "a".repeat(100), "b".repeat(500));
+    let path = temp.path().join("fragment.txt");
+    fs::write(&path, format!("{line}\n")).unwrap();
+    let state = Arc::new(ReadStateRegistry::new());
+    let tool = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            text: ReadTextSettings::default(),
+            read_state: Some(Arc::clone(&state)),
+            ..ReadToolOptions::default()
+        }),
+    );
+    let fragment_params = json!({
+        "path": "fragment.txt",
+        "offset": 1,
+        "limit": 1,
+        "byteStart": 100,
+        "byteEnd": 106,
+        "previewVersion": line_version(&line),
+    });
+    let first = read(&tool, &temp, fragment_params.clone()).await;
+    let first_text = text_output(&first);
+    let second = read(&tool, &temp, fragment_params.clone()).await;
+    assert_eq!(text_output(&second), first_text);
+    assert!(!first_text.contains(FILE_UNCHANGED_STUB));
+    assert!(matches!(
+        state.check_prior_read(&path),
+        PriorReadStatus::Missing
+    ));
+
+    let full_params = json!({ "path": "fragment.txt", "offset": 1, "limit": 1 });
+    let full = read(&tool, &temp, full_params.clone()).await;
+    assert_eq!(text_output(&full), format!("1\t{line}"));
+    let repeat = read(&tool, &temp, full_params).await;
+    assert_eq!(text_output(&repeat), FILE_UNCHANGED_STUB);
+
+    let after_full = read(&tool, &temp, fragment_params).await;
+    assert_eq!(text_output(&after_full), first_text);
+}
+
+#[tokio::test]
+async fn read_byte_range_hashes_the_line_without_crlf() {
+    let temp = TempDir::new().unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+    let body = format!("{}needle{}", "a".repeat(100), "b".repeat(400));
+    fs::write(temp.path().join("crlf.txt"), format!("{body}\r\n")).unwrap();
+    let result = read(
+        &tool,
+        &temp,
+        json!({
+            "path": "crlf.txt",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 100,
+            "byteEnd": 106,
+            "previewVersion": line_version(&body),
+        }),
+    )
+    .await;
+    assert_eq!(result.is_error, None);
+    let text = text_output(&result);
+    assert_eq!(
+        text,
+        format!(
+            "crlf.txt:1 [bytes 0..306 of {}; hit 100..106; left truncated=false, right truncated=true]\n{}",
+            body.len(),
+            &body[..306]
+        )
+    );
+    assert!(!text.contains('\r'));
 }

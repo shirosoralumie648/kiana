@@ -579,3 +579,36 @@ async fn continuous_pages_reassemble_across_file_shapes() {
     assert!(pages > 1);
     assert_eq!(lines.join("\n"), short);
 }
+
+#[tokio::test]
+async fn byte_range_is_rejected_when_the_file_must_stream() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("huge.log");
+    let mut content = String::new();
+    for line in 1..=4_000 {
+        content.push_str(&format!("line {line:04} {}\n", "x".repeat(60)));
+    }
+    assert!(content.len() > 256 * 1024);
+    fs::write(&path, content).unwrap();
+    let read = create_read_tool_definition(directory.path().to_string_lossy(), None);
+    let result = execute(
+        &read,
+        json!({
+            "path": "huge.log",
+            "offset": 1,
+            "limit": 1,
+            "byteStart": 0,
+            "byteEnd": 10,
+        }),
+        &TestContext::new(directory.path()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.structured_content, Some(json!(null)));
+    assert_eq!(result.details["code"], json!("invalid_byte_range"));
+    assert_eq!(
+        text_output(&result),
+        "byteStart and byteEnd are not supported when the file is too large to buffer."
+    );
+}

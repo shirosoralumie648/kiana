@@ -23,7 +23,7 @@ use kiana_tools::grep::{
     grep_tool_system_prompt_contribution,
 };
 #[cfg(unix)]
-use kiana_tools::read::ToolOperationError;
+use kiana_tools::read::{ToolOperationError, create_read_tool_definition, fingerprint_bytes};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -92,6 +92,34 @@ case "$mode" in
     i=1
     while [ "$i" -le 100 ]; do
       printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"%s\\n"},"line_number":%d,"absolute_offset":0,"submatches":[]}}\n' "$path" "$long" "$i"
+      i=$((i+1))
+    done
+    exit 0 ;;
+  short-hit)
+    printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"match line\\n"},"line_number":1,"absolute_offset":0,"submatches":[{"match":{"text":"match"},"start":0,"end":5}]}}\n' "$path"
+    exit 0 ;;
+  hits)
+    prefix=$(printf 'a%.0s' $(seq 1 120))
+    middle=$(printf 'b%.0s' $(seq 1 100))
+    suffix=$(printf 'c%.0s' $(seq 1 300))
+    printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"%sneedle%sneedle%s\\n"},"line_number":1,"absolute_offset":0,"submatches":[{"match":{"text":"needle"},"start":120,"end":126},{"match":{"text":"needle"},"start":226,"end":232},{"match":{"text":"needle"},"start":120,"end":126},{"match":{"text":"needle"},"start":600,"end":900}]}}\n' "$path" "$prefix" "$middle" "$suffix"
+    exit 0 ;;
+  context-hit)
+    prefix=$(printf 'a%.0s' $(seq 1 120))
+    suffix=$(printf 'b%.0s' $(seq 1 400))
+    printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"%sneedle%s\\n"},"line_number":2,"absolute_offset":0,"submatches":[{"match":{"text":"needle"},"start":120,"end":126}]}}\n' "$path" "$prefix" "$suffix"
+    exit 0 ;;
+  crlf-hit)
+    prefix=$(printf 'x%.0s' $(seq 1 120))
+    suffix=$(printf 'y%.0s' $(seq 1 400))
+    printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"%sneedle%s\\r\\n"},"line_number":1,"absolute_offset":0,"submatches":[{"match":{"text":"needle"},"start":120,"end":126}]}}\n' "$path" "$prefix" "$suffix"
+    exit 0 ;;
+  many-hits)
+    prefix=$(printf 'm%.0s' $(seq 1 10))
+    suffix=$(printf 'z%.0s' $(seq 1 590))
+    i=1
+    while [ "$i" -le 10 ]; do
+      printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"%sneedle%s\\n"},"line_number":%d,"absolute_offset":0,"submatches":[{"match":{"text":"needle"},"start":10,"end":16}]}}\n' "$path" "$prefix" "$suffix" "$i"
       i=$((i+1))
     done
     exit 0 ;;
@@ -1381,5 +1409,288 @@ async fn grep_searches_gbk_and_utf16_files_and_reports_skipped_files() {
     assert!(
         text.contains("Skipped 1 file that could not be decoded as text"),
         "{text}"
+    );
+}
+
+/// 快路径不读文件：短行和长行都只用 rg 事件里的 `lines.text` 和 `submatches`。
+#[cfg(unix)]
+struct NoReadOps;
+
+#[cfg(unix)]
+#[async_trait]
+impl GrepOperations for NoReadOps {
+    async fn is_directory(&self, _absolute_path: &Path) -> Result<bool, ToolOperationError> {
+        Ok(false)
+    }
+
+    async fn read_file(&self, absolute_path: &Path) -> Result<String, ToolOperationError> {
+        panic!("grep fast path must not read {}", absolute_path.display());
+    }
+}
+
+/// 从通知里的逐条入口拼出 `read` 参数，验证模型可以照抄。
+#[cfg(unix)]
+async fn read_from_hint(temp: &TempDir, hint: &str) -> String {
+    let hint = hint.trim_end_matches(']');
+    let (path, _) = hint.split_once(':').expect("path:line hint");
+    let mut params = serde_json::Map::new();
+    params.insert("path".to_string(), json!(path));
+    for token in hint.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "offset" | "limit" | "byteStart" | "byteEnd" => {
+                params.insert(
+                    key.to_string(),
+                    json!(value.parse::<u64>().expect("numeric hint value")),
+                );
+            }
+            "previewVersion" => {
+                params.insert(key.to_string(), json!(value));
+            }
+            _ => {}
+        }
+    }
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let result = execute(
+        &definition,
+        JsonValue::Object(params),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect("read from hint");
+    text_output(&result)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn truncated_line_hints_can_be_copied_into_read() {
+    let temp = TempDir::new().expect("temp");
+    let line = format!(
+        "{}needle{}needle{}",
+        "a".repeat(120),
+        "b".repeat(100),
+        "c".repeat(300)
+    );
+    let file = temp.path().join("example.txt");
+    std::fs::write(&file, format!("{line}\n")).expect("write");
+    let definition = grep_definition(temp.path().to_string_lossy(), Some(Arc::new(NoReadOps)));
+    let result = with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[("FAKE_RG_MODE", "hits".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "needle", "path": "example.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    let version = format!("{:016x}", fingerprint_bytes(line.as_bytes()));
+    let hints: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("previewVersion="))
+        .collect();
+    assert_eq!(hints.len(), 4, "{output}");
+    assert_eq!(
+        hints[0],
+        format!(
+            "example.txt:1 offset=1 limit=1 byteStart=120 byteEnd=126 previewVersion={version} (hit 1/4)"
+        )
+    );
+    assert_eq!(
+        hints[1],
+        format!(
+            "example.txt:1 offset=1 limit=1 byteStart=226 byteEnd=232 previewVersion={version} (hit 2/4)"
+        )
+    );
+    assert_eq!(
+        hints[2],
+        format!(
+            "example.txt:1 offset=1 limit=1 byteStart=120 byteEnd=126 previewVersion={version} (hit 3/4)"
+        )
+    );
+    assert_eq!(
+        hints[3].trim_end_matches(']'),
+        format!(
+            "example.txt:1 offset=1 limit=1 byteStart=532 byteEnd=532 previewVersion={version} (hit 4/4)"
+        )
+    );
+    assert_eq!(details(&result), json!({ "linesTruncated": true }));
+
+    let fragment = read_from_hint(&temp, hints[0]).await;
+    assert_eq!(
+        fragment,
+        format!(
+            "example.txt:1 [bytes 0..326 of 532; hit 120..126; left truncated=false, right truncated=true]\n{}",
+            &line[..326]
+        )
+    );
+    assert!(fragment.contains("needle"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn crlf_truncated_line_hint_matches_the_read_line_version() {
+    let temp = TempDir::new().expect("temp");
+    let body = format!("{}needle{}", "x".repeat(120), "y".repeat(400));
+    let file = temp.path().join("example.txt");
+    std::fs::write(&file, format!("{body}\r\n")).expect("write");
+    let definition = grep_definition(temp.path().to_string_lossy(), Some(Arc::new(NoReadOps)));
+    let result = with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[("FAKE_RG_MODE", "crlf-hit".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "needle", "path": "example.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    let hint = output
+        .lines()
+        .find(|line| line.contains("previewVersion="))
+        .expect("hint line");
+    let version = format!("{:016x}", fingerprint_bytes(body.as_bytes()));
+    assert_eq!(
+        hint.trim_end_matches(']'),
+        format!(
+            "example.txt:1 offset=1 limit=1 byteStart=120 byteEnd=126 previewVersion={version} (hit 1/1)"
+        )
+    );
+    let fragment = read_from_hint(&temp, hint).await;
+    assert_eq!(
+        fragment,
+        format!(
+            "example.txt:1 [bytes 0..326 of {}; hit 120..126; left truncated=false, right truncated=true]\n{}",
+            body.len(),
+            &body[..326]
+        )
+    );
+    assert!(!fragment.contains('\r'));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn short_line_hits_do_not_add_hints_or_read_the_file() {
+    let temp = TempDir::new().expect("temp");
+    let file = temp.path().join("example.txt");
+    std::fs::write(&file, "match line\n").expect("write");
+    let definition = grep_definition(temp.path().to_string_lossy(), Some(Arc::new(NoReadOps)));
+    let result = with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[("FAKE_RG_MODE", "short-hit".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "match", "path": "example.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+    assert_eq!(text_output(&result), "example.txt:1: match line");
+    assert_eq!(details(&result), json!(null));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn truncated_line_hints_are_capped_with_an_omitted_count() {
+    let temp = TempDir::new().expect("temp");
+    let file = temp.path().join("example.txt");
+    std::fs::write(&file, "placeholder\n").expect("write");
+    let definition = grep_definition(temp.path().to_string_lossy(), Some(Arc::new(NoReadOps)));
+    let result = with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[("FAKE_RG_MODE", "many-hits".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "needle", "path": "example.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    assert_eq!(output.matches("previewVersion=").count(), 8, "{output}");
+    assert_eq!(output.matches("offset=").count(), 8, "{output}");
+    assert!(
+        output.ends_with(
+            "... 2 more truncated line hits not shown; narrow the pattern or use read with byteStart/byteEnd.]"
+        ),
+        "{output}"
+    );
+    assert_eq!(details(&result), json!({ "linesTruncated": true }));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn truncated_line_hints_work_with_context_blocks() {
+    let temp = TempDir::new().expect("temp");
+    let line = format!("{}needle{}", "a".repeat(120), "b".repeat(400));
+    let file = temp.path().join("example.txt");
+    std::fs::write(&file, format!("first\n{line}\nlast\n")).expect("write");
+    let definition = grep_definition(
+        temp.path().to_string_lossy(),
+        Some(Arc::new(FixedOps {
+            is_directory: false,
+        })),
+    );
+    let result = with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[("FAKE_RG_MODE", "context-hit".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "needle", "path": "example.txt", "context": 1 }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    assert!(output.contains("example.txt-1- first"), "{output}");
+    assert!(output.contains("example.txt-3- last"), "{output}");
+    let hint = output
+        .lines()
+        .find(|line| line.contains("previewVersion="))
+        .expect("hint line");
+    let version = format!("{:016x}", fingerprint_bytes(line.as_bytes()));
+    assert_eq!(
+        hint.trim_end_matches(']'),
+        format!(
+            "example.txt:2 offset=2 limit=1 byteStart=120 byteEnd=126 previewVersion={version} (hit 1/1)"
+        )
+    );
+    let fragment = read_from_hint(&temp, hint).await;
+    assert_eq!(
+        fragment,
+        format!(
+            "example.txt:2 [bytes 0..326 of {}; hit 120..126; left truncated=false, right truncated=true]\n{}",
+            line.len(),
+            &line[..326]
+        )
     );
 }
