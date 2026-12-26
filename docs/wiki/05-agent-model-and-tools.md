@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Agent 多轮执行、模型/provider 调用与目录、工具注册和执行边界 |
 | 负责维护者 | `kiana-agent-core`、`kiana-ai`、`kiana-config`、`kiana-session`、`kiana-tools` 模块维护者，按各自源码目录维护对应章节 |
-| 最后核对 | 2026-12-23，更新模型目录、请求编译与缓存统计 |
+| 最后核对 | 2026-12-26，补充打断回答的历史重放规则 |
 | 权威性 | 描述当前 Rust 实现。遇到文档和实现冲突时，以对应源码与协议契约为准，并更新本页 |
 
 ## 当前行为
@@ -51,6 +51,12 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 | [批次准备与结算](../../crates/kiana-agent-core/src/agent_loop/tool_scheduler.rs) | `ToolExecutionStart` 在准备阶段发出，不能用来统计实际执行次数。用调用 ID 关联审批、结束事件和最终结果 |
 | [停止控制](../../crates/kiana-agent-core/src/agent_loop/run_control.rs) | `interruptible` 优先报告中断，工具批次的 `drain_at_deadline` 到期后仍等待结算。墙钟上限不能保证外部操作在同一时刻结束 |
 | [嵌套工具](../../crates/kiana-agent-core/src/agent_loop/tool_scope.rs) | 父工具可能转发子调用用量。复核预算时需要扣除已记账部分，不能直接把每层上报值相加 |
+
+### 被打断的回答如何回到历史
+
+用户按 Esc 打断模型输出后，`StopReason::Aborted` 的助手消息保留已经显示给用户的文本，清空签名并丢弃未完成的思考块与工具调用，再在末尾追加固定说明 `The user stopped this response here.`；`StopReason::Error`（断线等错误）仍整条不重放，不冒充用户打断。没有可见文本的被打断回答也不保留。被打断或出错回答留下的“未执行”工具结果及其工具调用对应的结果都会被清理，避免成为孤立的工具结果。请求变换在发请求时按原样重放这些内容，说明文本固定，不改动被打断之前的历史，因此前面的提示缓存不受影响；重复变换不会重复追加说明，关闭后重新打开会话结果相同。
+
+失败的命令工具结果若以 `Command aborted`、`Command timed out after … seconds`、`Command terminated without an exit code` 或 `Operation aborted` 结束，请求变换会追加固定说明，区分用户停止、超时与程序未提供退出码退出；成功输出、普通失败输出和带退出码的退出不加说明。
 
 ### 工具定义和可执行实例
 

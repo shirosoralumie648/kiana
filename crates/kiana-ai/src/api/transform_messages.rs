@@ -5,7 +5,9 @@
 //! 2. 跨模型时丢弃 thinking（签名只对产出它的模型有效）、`textSignature`、`thoughtSignature`，
 //!    并按需归一化 tool call id；
 //! 3. 给没有结果的 tool call 合成 `"No result provided"` 结果；
-//! 4. system 消息对 tool call 记账透明（夹在调用与结果之间的 system 消息延后到结果之后）。
+//! 4. system 消息对 tool call 记账透明（夹在调用与结果之间的 system 消息延后到结果之后）；
+//! 5. 重放被打断（`stop_reason = aborted`）回答的可见文本并附加固定说明，丢弃未完成的
+//!    思考块、工具调用及其对应工具结果；停止的命令结果也附加固定说明。
 //!
 //! TS: `packages/ai/src/api/transform-messages.ts`。
 //!
@@ -42,7 +44,8 @@
 //!    归一化 tool call id；旧 id → 新 id 的映射记在 `toolCallIdMap`，供后面的 toolResult
 //!    复用，保证调用与结果仍然配对；
 //! 3. 第二遍重排并补全：为没有结果的 tool call 合成 `"No result provided"` 的 `isError`
-//!    结果；夹在 tool call 与结果之间的 system 消息延后到结果之后发出。
+//!    结果；重放 aborted 回答的可见文本并附加固定说明，跳过被丢弃调用的工具结果并给
+//!    停止的命令结果加说明；夹在 tool call 与结果之间的 system 消息延后到结果之后发出。
 //!
 //! # 重要约束
 //!
@@ -50,9 +53,17 @@
 //!   单遍建立的）；序列错乱或缺失的历史不会被重新排序。
 //! - `isSameModel` 的判定是 `provider`、`api`、`model` 三个字段都相同；provider 返回的
 //!   `responseModel` 不参与判定。
-//! - 已经以 `stop_reason = error/aborted` 结束的 assistant 消息不会被重放，也不参与
-//!   孤儿 tool call 记账；它前面的待处理调用仍会在它出现时被补上合成结果。
+//! - `stop_reason = error` 的 assistant 整条不重放，不冒充用户打断；`aborted` 只保留可见
+//!   文本并附加固定说明，未完成的思考块、工具调用及其对应工具结果不带上；它前面的待处理
+//!   调用仍会在它出现时被补上合成结果。
 //! - 函数返回全新的 `Vec<Message>`，不修改入参；所有变换都是 clone 后改写。
+
+mod interrupted;
+
+use self::interrupted::{
+    annotate_tool_result, record_dropped_tool_calls, replay_aborted_assistant,
+    should_skip_tool_result,
+};
 
 use std::collections::HashMap;
 
@@ -61,7 +72,7 @@ use serde_json::Value;
 use crate::cache_engineering::{normalize_reasoning_for_model_switch, same_reasoning_model};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, ImageContent, Message, Model, ModelInputModality,
-    TextContent, TextKind, ToolCall, ToolResultMessage, ToolResultRole, UserContent,
+    StopReason, TextContent, TextKind, ToolCall, ToolResultMessage, ToolResultRole, UserContent,
     UserContentBlock, UserMessage,
 };
 
@@ -296,8 +307,9 @@ pub type NormalizeToolCallIdFn = dyn Fn(&str, &Model, &AssistantMessage) -> Stri
 /// # 参数与返回
 ///
 /// `messages` 是原始 JSON 数组，逐条先补 `content`，再按 [`Message`] 的 serde 形状解析。
-/// 解析阶段与原数组逐项对应；随后的 transform 可能延后 system 消息、追加合成结果或丢弃
-/// `stop_reason` 为 `error`/`aborted` 的 assistant，因此返回值不保证与输入等长同序。
+/// 解析阶段与原数组逐项对应；随后的 transform 可能延后 system 消息、追加合成结果、改写
+/// 被打断回答与停止的命令结果，或丢弃 `stop_reason` 为 `error` 的 assistant，因此返回值
+/// 不保证与输入等长同序。
 ///
 /// # 错误
 ///
@@ -342,14 +354,15 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
 /// - 之后出现的 toolResult 在归一化结果非空时同步替换 `tool_call_id`；空串映射会被忽略
 ///   （与 TS 的 `if (normalizedId && ...)` 一致），此时调用与原结果 id 可能不再配对；
 /// - 追加合成的 `isError` toolResult（文本固定 `"No result provided"`，时间戳为当前时间）；
-/// - system 消息相对 toolResult 的位置可能后移。
+/// - system 消息相对 toolResult 的位置可能后移；
+/// - `aborted` 的 assistant 保留可见文本并附加固定说明，停止的命令结果附加固定说明。
 ///
 /// # 不变量
 ///
 /// - 每个进入待处理集合且没有结果的 tool call 都会补一条合成结果；每条待处理 tool call
 ///   至多一条（`error`/`aborted` 的 assistant 见下一条）。
-/// - `stop_reason` 为 `error`/`aborted` 的 assistant 消息整条丢弃，它自己的 tool call
-///   不进入待处理集合，也不会产生合成结果。
+/// - `stop_reason` 为 `error` 的 assistant 整条丢弃；`aborted` 只保留可见文本（清空签名）
+///   并附加固定说明。两者的 tool call 都不进入待处理集合，其对应工具结果被跳过。
 /// - 合成的 toolResult 角色固定为 `toolResult`，`isError = true`，其余可选字段为 `None`。
 ///
 /// TS: `src/api/transform-messages.ts#transformMessages`
@@ -458,6 +471,9 @@ pub fn transform_messages_with(
     let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
     let mut existing_tool_result_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // 被丢弃的 error/aborted 回答留下的工具调用 id；它们对应的结果也不能发出。
+    let mut dropped_tool_call_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     // System messages are transparent to tool-call accounting: one that lands between a tool call
     // and its results is held back and emitted after the results (synthetic ones included).
     let mut held_system_messages: Vec<Message> = Vec::new();
@@ -511,17 +527,21 @@ pub fn transform_messages_with(
                     &mut held_system_messages,
                 );
 
-                // 收尾之后再判断本条是否参与记账：error/aborted 的 assistant 整条跳过，
-                // 且它自己的 tool call 不进入 pending（不完整的一轮不能重放）。
-                // Skip errored/aborted assistant messages entirely: incomplete turns must not be
-                // replayed.
-                if matches!(
-                    assistant.stop_reason,
-                    crate::types::StopReason::Error | crate::types::StopReason::Aborted
-                ) {
+                // 收尾之后再判断本条是否参与记账：error 整条跳过；aborted 只保留可见文本。
+                if assistant.stop_reason == StopReason::Error {
+                    record_dropped_tool_calls(assistant, &mut dropped_tool_call_ids);
+                    continue;
+                }
+                if assistant.stop_reason == StopReason::Aborted {
+                    record_dropped_tool_calls(assistant, &mut dropped_tool_call_ids);
+                    if let Some(replayed) = replay_aborted_assistant(assistant) {
+                        result.push(Message::Assistant(replayed));
+                    }
                     continue;
                 }
 
+                // 正常回答开启新回合，之前被丢弃调用的 id 不再需要跳过，避免后续复用同 id 时误伤。
+                dropped_tool_call_ids.clear();
                 let tool_calls: Vec<ToolCall> = assistant
                     .content
                     .iter()
@@ -540,9 +560,13 @@ pub fn transform_messages_with(
                 result.push(message.clone());
             }
             Message::ToolResult(tool_result) => {
+                // 被丢弃调用对应的结果和“未执行”结果没有对应调用，跳过以免成为孤儿结果。
+                if should_skip_tool_result(tool_result, &dropped_tool_call_ids) {
+                    continue;
+                }
                 // 只记录 id 用于去重，位置原样保留；孤立结果（没有对应调用）也照常输出。
                 existing_tool_result_ids.insert(tool_result.tool_call_id.clone());
-                result.push(message.clone());
+                result.push(annotate_tool_result(tool_result));
             }
             Message::System(_) => {
                 // 系统消息对 tool call 记账透明：pending 非空时暂存，等结果（含合成结果）
