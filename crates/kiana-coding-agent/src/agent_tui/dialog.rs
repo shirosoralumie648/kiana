@@ -11,6 +11,8 @@ use kiana_tui::text::visible_width;
 pub(super) struct Dialog {
     pub(super) id: Value,
     action: Option<(String, String, String)>,
+    /// 这张卡来自 Worker 会话的派工审批，不是当前会话的工具调用。
+    worker: bool,
     locale: Locale,
     plan: bool,
     feedback: bool,
@@ -110,6 +112,7 @@ impl Dialog {
             locale,
             id: packet["id"].clone(),
             action,
+            worker: source["worker"] == true,
             plan: source["method"] == "plan_approval",
             feedback: false,
             scope,
@@ -224,9 +227,23 @@ impl Dialog {
         self.key_at(key, rows, Instant::now())
     }
 
+    /// 是否为当前会话的工具审批卡（Esc 在审批卡上等于直接拒绝）。
+    /// Worker 派工审批属于另一个会话，不在这里当作当前轮被拒绝。
+    pub(super) fn is_approval(&self) -> bool {
+        self.action.is_some() && !self.worker
+    }
+
     pub(super) fn key_at(&mut self, key: &str, rows: usize, now: Instant) -> Option<Value> {
         let is = |s| matches_key(key, s);
-        if is("escape") || is("ctrl+c") {
+        if is("ctrl+c") {
+            return Some(json!({"id":self.id,"error":{"message":"cancelled"}}));
+        }
+        if is("escape") {
+            // 审批卡上 Esc 是直接拒绝（不写理由），让本轮停下并把输入框还给用户；
+            // 其他对话框保留原来的取消语义。
+            if self.action.is_some() {
+                return Some(json!({"id":self.id,"result":{"decision":"decline"}}));
+            }
             return Some(json!({"id":self.id,"error":{"message":"cancelled"}}));
         }
         if !self.visible

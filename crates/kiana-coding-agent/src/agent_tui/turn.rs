@@ -15,6 +15,7 @@ impl Ui {
         request["id"] = json!(id);
         rpc.send(request).await.map_err(|e| e.to_string())?;
         self.retry.ready = false;
+        self.stopped_by_reject = false;
         self.events.start(&self.session.session_id(), &id);
         self.started = Instant::now();
         self.notifier.start();
@@ -63,6 +64,7 @@ impl Ui {
                 request: (!extension).then_some(request),
                 ready: false,
             };
+            self.stopped_by_reject = false;
             self.events.start(&self.session.session_id(), &id);
             self.started = Instant::now();
             self.notifier.start();
@@ -158,6 +160,14 @@ impl Ui {
                     );
                     if msg["params"]["turn"]["status"] != "completed" {
                         self.queue.pause();
+                    }
+                    if self.stopped_by_reject {
+                        self.stopped_by_reject = false;
+                        // 用户直接拒绝后本轮正常结束，不自动接着发排队的消息。
+                        self.queue.pause();
+                        if msg["params"]["turn"]["status"] != "interrupted" {
+                            self.feed.note(false, "本轮已停止");
+                        }
                     }
                     self.context_percent.take();
                 }

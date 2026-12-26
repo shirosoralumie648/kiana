@@ -559,6 +559,10 @@ use run_turns::run_loop;
 
 pub(crate) const LOOP_STOP_REASON: &str = "loopDetected";
 
+/// 会话层约定：`beforeToolCall` 的 reason 以它开头时，本轮工具跑完后停下，不再请求模型。
+/// 前缀只用于传递停止信号，构造结果时剥掉，不进入模型历史。
+const STOP_TURN_MARKER: &str = "\0kiana-stop-turn\0";
+
 /// 把可能被 `prepareArguments` 就地改写的 assistant 消息同步进上下文与本轮返回值。
 ///
 /// TS 里 assistant 消息、`newMessages` 与 `currentContext.messages` 引用同一个消息对象，
@@ -895,6 +899,8 @@ struct ExecutedToolCallBatch {
     prepaid: Vec<PrepaidToolUsage>,
     /// Whether every tool requested an early return.
     terminate: bool,
+    /// 本批有结果要求本轮停下（用户无理由拒绝）；与 `terminate` 的 AND 语义分开。
+    stop_turn: bool,
     /// Steering received between execution groups.
     steering_messages: Vec<AgentMessage>,
     /// First result synthesized because of steering.
@@ -911,6 +917,8 @@ struct FinalizedToolCallOutcome {
     is_error: bool,
     /// 仅当工具真的运行过（含抛错）时存在。
     duration_ms: Option<f64>,
+    /// 该结果要求本轮停下（从 block reason 的内部前缀识别）。
+    stop_turn: bool,
 }
 
 /// `PreparedToolCall | ImmediateToolCallOutcome`。
@@ -933,6 +941,8 @@ enum PreparedToolCall {
         /// 装箱以避免枚举变体尺寸失衡（立即结果只在错误/拦截路径上产生）。
         result: Box<AgentToolResult<JsonValue>>,
         is_error: bool,
+        /// 本次拦截要求本轮停下（会话层内部停止标记）。
+        stop_turn: bool,
     },
 }
 
@@ -1039,6 +1049,7 @@ pub async fn run_tool_call(
             tool_call,
             result,
             is_error,
+            stop_turn: _,
         } => AgentToolCallOutcome {
             tool_call,
             result: *result,
@@ -1114,6 +1125,7 @@ async fn fail_tool_calls_from_truncated_message(
             )),
             is_error: true,
             duration_ms: None,
+            stop_turn: false,
         };
         emit_tool_execution_end(&finalized, emit).await;
         let tool_result_message = create_tool_result_message(&finalized);
@@ -1124,6 +1136,7 @@ async fn fail_tool_calls_from_truncated_message(
         messages,
         prepaid: Vec::new(),
         terminate: false,
+        stop_turn: false,
         steering_messages: Vec::new(),
         skipped_by_steering_from: None,
     }
@@ -1313,6 +1326,7 @@ async fn prepare_tool_call(
                 tools,
             ))),
             is_error: true,
+            stop_turn: false,
         };
     };
     // 克隆一份：`PreparedToolCall` 需要拥有工具（返回后还要用它执行）。
@@ -1341,6 +1355,7 @@ async fn prepare_tool_call(
                 tool_call: mutated_call,
                 result: Box::new(create_error_tool_result(error.message)),
                 is_error: true,
+                stop_turn: false,
             };
         }
     };
@@ -1368,15 +1383,20 @@ async fn prepare_tool_call(
                 tool_call: mutated_call,
                 result: Box::new(create_error_tool_result("Operation aborted")),
                 is_error: true,
+                stop_turn: false,
             };
         }
         if let Some(before_result) = before_result.filter(|result| result.block == Some(true)) {
-            let mut result = Box::new(create_error_tool_result(
-                before_result
-                    .reason
-                    .filter(|reason| !reason.is_empty())
-                    .unwrap_or_else(|| "Tool execution was blocked".to_string()),
-            ));
+            let reason = before_result
+                .reason
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or_else(|| "Tool execution was blocked".to_string());
+            let (stop_turn, reason) = match reason.strip_prefix(STOP_TURN_MARKER) {
+                Some(reason) if !reason.is_empty() => (true, reason.to_string()),
+                Some(_) => (true, "Tool execution was blocked".to_string()),
+                None => (false, reason),
+            };
+            let mut result = Box::new(create_error_tool_result(reason));
             if before_result.terminate == Some(true) {
                 result.terminate = Some(true);
             }
@@ -1384,6 +1404,7 @@ async fn prepare_tool_call(
                 tool_call: mutated_call,
                 result,
                 is_error: true,
+                stop_turn,
             };
         }
     }
@@ -1392,6 +1413,7 @@ async fn prepare_tool_call(
             tool_call: mutated_call,
             result: Box::new(create_error_tool_result("Operation aborted")),
             is_error: true,
+            stop_turn: false,
         };
     }
 
@@ -1668,6 +1690,7 @@ async fn finalize_executed_tool_call(
         result,
         is_error,
         duration_ms: Some(executed.duration_ms),
+        stop_turn: false,
     }
 }
 
@@ -1816,6 +1839,7 @@ async fn emit_skipped_tool_result(
         result: create_error_tool_result(error),
         is_error: true,
         duration_ms: None,
+        stop_turn: false,
     };
     if emit_execution_events {
         emit_tool_execution_end(&finalized, emit).await;

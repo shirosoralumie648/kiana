@@ -557,7 +557,7 @@ async fn outside_directory_grant_and_mentioned_label_in_real_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn outside_read_escape_reports_cancelled_not_user_reject_in_real_terminal() {
+async fn outside_read_escape_rejects_and_stops_turn_in_real_terminal() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("cancel_me.txt");
     std::fs::write(&target, "do not read").unwrap();
@@ -569,7 +569,7 @@ async fn outside_read_escape_reports_cancelled_not_user_reject_in_real_terminal(
         .respond_with(scripted_completion(
             ("read", json!({"path": target_str})),
             None,
-            "CANCEL_DELIVERED_DONE",
+            "NEXT_STEP_DONE",
         ))
         .expect(2)
         .mount(&provider)
@@ -580,20 +580,34 @@ async fn outside_read_escape_reports_cancelled_not_user_reject_in_real_terminal(
     terminal.submit("read outside and cancel");
     terminal.wait_for_text("只读这个文件");
     terminal.send("\x1b");
-    terminal.wait_for_text("CANCEL_DELIVERED_DONE");
+    // Esc 直接拒绝且没写理由：本轮停下，界面写明原因和停在哪一步，不再请求模型。
+    terminal.wait_for_text("Permission denied by the user.");
+    terminal.wait_for_text("本轮已停止");
+    terminal.wait_for_text("描述任务或提问");
+    // 光标回到输入框后，用户可以直接说下一步，不需要重新打开对话框。
+    terminal.submit("continue after escape");
+    terminal.wait_for_text("NEXT_STEP_DONE");
     terminal.quit();
 
     let requests = provider.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "Esc 拒绝后不应自动再请求模型");
+    let first: Value = requests[0].body_json().unwrap();
+    assert!(
+        !kiana_json::stringify(&first["messages"]).contains("Permission denied"),
+        "第一次请求发生在拒绝之前"
+    );
     let last: Value = requests.last().unwrap().body_json().unwrap();
     let content = kiana_json::stringify(&last["messages"]);
     assert!(
-        content.contains("Permission check was cancelled"),
+        content.contains("Permission denied by the user."),
         "{content}"
     );
+    assert!(content.contains("本轮已停止"), "{content}");
     assert!(
-        !content.contains("Permission denied by the user"),
+        !content.contains("Permission check was cancelled"),
         "{content}"
     );
+    assert!(content.contains("continue after escape"), "{content}");
 }
 
 #[test]

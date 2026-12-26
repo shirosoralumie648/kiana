@@ -240,7 +240,9 @@ fn escape_and_decline_reason_are_never_blocked_by_approval_guards() {
     let answer = dialog
         .key_at("\x1b", 29, t0 + Duration::from_millis(6))
         .unwrap();
-    assert_eq!(answer["error"]["message"], "cancelled");
+    // Esc 在审批卡上是直接拒绝（不写理由），不再是取消。
+    assert_eq!(answer["result"]["decision"], "decline");
+    assert!(answer["result"].get("reason").is_none(), "{answer}");
 
     let mut dialog = command_card("req-feedback", false);
     dialog.render(Theme::Plain, 90, 29, 1);

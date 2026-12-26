@@ -69,6 +69,7 @@ impl ToolScheduler<'_> {
             messages: Vec::with_capacity(indices.len()),
             prepaid: Vec::with_capacity(indices.len()),
             terminate: !indices.is_empty(),
+            stop_turn: false,
             steering_messages: Vec::new(),
             skipped_by_steering_from: None,
         };
@@ -206,6 +207,7 @@ impl ToolScheduler<'_> {
                 tool_call: tool_call_at(assistant, index),
                 result: Box::new(create_error_tool_result("Tool preparation panicked")),
                 is_error: true,
+                stop_turn: false,
             },
         }
     }
@@ -291,6 +293,7 @@ impl ToolScheduler<'_> {
         prepaid: PrepaidToolUsage,
     ) {
         batch.terminate &= outcome.result.terminate == Some(true);
+        batch.stop_turn |= outcome.stop_turn;
         let message = create_tool_result_message(&outcome);
         emit_tool_result_message(&message, self.emit).await;
         batch.messages.push(message);
@@ -316,17 +319,20 @@ fn unexecuted(prepared: PreparedToolCall, reason: &str) -> FinalizedToolCallOutc
             tool_call,
             result,
             is_error,
+            stop_turn,
         } => FinalizedToolCallOutcome {
             tool_call,
             result: *result,
             is_error,
             duration_ms: None,
+            stop_turn,
         },
         PreparedToolCall::Prepared { tool_call, .. } => FinalizedToolCallOutcome {
             tool_call,
             result: create_error_tool_result(reason),
             is_error: true,
             duration_ms: None,
+            stop_turn: false,
         },
     }
 }

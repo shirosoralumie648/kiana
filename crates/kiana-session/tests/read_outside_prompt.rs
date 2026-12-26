@@ -3,8 +3,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::providers::faux::faux_tool_call;
-use kiana_ai::types::{JsonObject, Message, StopReason};
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxResponseStep, FauxToolCallOptions, faux_assistant_message,
+    faux_tool_call, faux_tool_call_with,
+};
+use kiana_ai::types::{AssistantContentBlock, JsonObject, Message, StopReason, ToolCall};
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::types::ExtensionMode;
@@ -367,6 +370,286 @@ async fn directory_approval_stops_repeat_prompts_for_same_folder_only() {
         assert!(r3.contains("Permission denied by the user."), "{r3}");
         assert_eq!(ui.calls(), 2, "different directory must ask again");
 
+        h.cleanup();
+    })
+    .await;
+}
+
+fn faux_call(id: &str, name: &str, args: Value) -> ToolCall {
+    faux_tool_call_with(
+        name,
+        serde_json::from_value(args).unwrap(),
+        FauxToolCallOptions {
+            id: Some(id.to_owned()),
+        },
+    )
+}
+
+fn faux_batch_response(calls: Vec<ToolCall>) -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message(
+        calls
+            .into_iter()
+            .map(AssistantContentBlock::ToolCall)
+            .collect::<Vec<_>>(),
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        },
+    ))
+}
+
+fn tool_text_by_id(harness: &Harness, id: &str) -> String {
+    harness
+        .session
+        .messages()
+        .into_iter()
+        .find_map(|message| match message {
+            AgentMessage::Standard(Message::ToolResult(result)) if result.tool_call_id == id => {
+                Some(get_message_text(&AgentMessage::Standard(
+                    Message::ToolResult(result),
+                )))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing tool result {id}"))
+}
+
+#[tokio::test]
+async fn direct_reject_skips_later_modifying_calls_and_stops_turn() {
+    run(async {
+        let h = create_harness(HarnessOptions::default()).await;
+        h.session.set_permission_mode(PermissionMode::Workspace);
+        std::fs::write(h.temp_dir.path().join("inside.txt"), "inside body").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let p1 = outside.path().join("blocked.txt");
+        let p2 = outside.path().join("skipped.txt");
+        let p1_str = p1.to_string_lossy().into_owned();
+        let p2_str = p2.to_string_lossy().into_owned();
+        let ui = CardUi::new(vec![Some(PermissionCardChoice::Reject { reason: None })]);
+        h.session.set_extension_ui(ui.clone(), ExtensionMode::Tui);
+        h.set_responses(vec![
+            faux_batch_response(vec![
+                faux_call(
+                    "call-reject",
+                    "write",
+                    json!({"path": p1_str, "content": "should not write"}),
+                ),
+                faux_call(
+                    "call-skip",
+                    "write",
+                    json!({"path": p2_str, "content": "should not write either"}),
+                ),
+                faux_call("call-read", "read", json!({"path": "inside.txt"})),
+            ]),
+            faux_text_response("should not run"),
+        ]);
+        h.session
+            .prompt("do it".to_owned(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(h.faux.state().call_count(), 1, "无理由拒绝后不应再请求模型");
+        assert_eq!(ui.calls(), 1, "同批后面的修改调用不应再弹审批");
+        assert!(!p1.exists(), "被拒绝的写入不能落盘");
+        assert!(!p2.exists(), "同批后面的写入不能落盘");
+
+        let denied = tool_text_by_id(&h, "call-reject");
+        assert!(
+            denied.starts_with("Permission denied by the user."),
+            "{denied}"
+        );
+        assert!(denied.contains("The user rejected this action"), "{denied}");
+        assert!(
+            denied.contains("Do not try to accomplish the same thing with a different tool"),
+            "{denied}"
+        );
+        assert!(denied.contains("ask the user instead"), "{denied}");
+        assert!(
+            denied.contains("本轮已停止，停在第 1 步（write）"),
+            "{denied}"
+        );
+
+        let skipped = tool_text_by_id(&h, "call-skip");
+        assert!(skipped.contains("因为前一步被拒绝，没有执行"), "{skipped}");
+
+        let read = tool_text_by_id(&h, "call-read");
+        assert!(read.contains("inside body"), "只读调用应照常执行：{read}");
+        assert!(
+            h.session
+                .messages()
+                .iter()
+                .all(|message| get_message_text(message) != "should not run"),
+            "停本轮后不应再调用模型"
+        );
+        h.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reject_with_reason_continues_turn_and_skips_later_modifying_calls() {
+    run(async {
+        let h = create_harness(HarnessOptions::default()).await;
+        h.session.set_permission_mode(PermissionMode::Workspace);
+        let outside = tempfile::tempdir().unwrap();
+        let p1 = outside.path().join("blocked.txt");
+        let p2 = outside.path().join("skipped.txt");
+        let p1_str = p1.to_string_lossy().into_owned();
+        let p2_str = p2.to_string_lossy().into_owned();
+        let ui = CardUi::new(vec![Some(PermissionCardChoice::Reject {
+            reason: Some("改用回收站".to_owned()),
+        })]);
+        h.session.set_extension_ui(ui.clone(), ExtensionMode::Tui);
+        let seen_requests = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_factory = Arc::clone(&seen_requests);
+        h.set_responses(vec![
+            faux_batch_response(vec![
+                faux_call(
+                    "call-reject",
+                    "write",
+                    json!({"path": p1_str, "content": "should not write"}),
+                ),
+                faux_call(
+                    "call-skip",
+                    "write",
+                    json!({"path": p2_str, "content": "should not write either"}),
+                ),
+            ]),
+            FauxResponseStep::message_factory(move |input| {
+                let text = crate::common::json_text(&input.context.as_context().messages)
+                    .unwrap_or_default();
+                seen_for_factory.lock().unwrap().push(text);
+                async move { faux_assistant_message("adjusted", Default::default()) }
+            }),
+        ]);
+        h.session
+            .prompt("do it".to_owned(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            h.faux.state().call_count(),
+            2,
+            "带理由拒绝后模型应自动继续，不用再发用户消息"
+        );
+        assert_eq!(ui.calls(), 1, "同批后面的修改调用不应再弹审批");
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+
+        let denied = tool_text_by_id(&h, "call-reject");
+        assert!(
+            denied.starts_with("Permission denied by the user: 改用回收站"),
+            "{denied}"
+        );
+        assert!(denied.contains("The user rejected this action"), "{denied}");
+        assert!(
+            denied.contains("Do not try to accomplish the same thing"),
+            "{denied}"
+        );
+        assert!(
+            denied.contains("Adjust your plan according to the user's reason"),
+            "{denied}"
+        );
+        assert!(!denied.contains("本轮已停止"), "{denied}");
+
+        let skipped = tool_text_by_id(&h, "call-skip");
+        assert!(skipped.contains("因为前一步被拒绝，没有执行"), "{skipped}");
+
+        let requests = seen_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("Permission denied by the user: 改用回收站"));
+        assert!(requests[0].contains("Do not try to accomplish the same thing"));
+        assert!(requests[0].contains("The user rejected this action"));
+        drop(requests);
+
+        let user_messages = h
+            .session
+            .messages()
+            .into_iter()
+            .filter(|message| matches!(message, AgentMessage::Standard(Message::User(_))))
+            .count();
+        assert_eq!(user_messages, 1, "继续本轮不应新增用户消息");
+        assert_eq!(
+            h.session.messages().last().map(get_message_text).as_deref(),
+            Some("adjusted")
+        );
+        h.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn continue_after_reject_keeps_running_and_asks_model_to_stop_or_ask() {
+    run(async {
+        let h = create_harness(HarnessOptions::default()).await;
+        h.session.set_permission_mode(PermissionMode::Workspace);
+        assert!(!h.session.continue_after_reject());
+        h.session.set_continue_after_reject(true);
+        assert!(h.session.continue_after_reject());
+        let outside = tempfile::tempdir().unwrap();
+        let p1 = outside.path().join("blocked.txt");
+        let p2 = outside.path().join("allowed.txt");
+        let p1_str = p1.to_string_lossy().into_owned();
+        let p2_str = p2.to_string_lossy().into_owned();
+        let ui = CardUi::new(vec![
+            Some(PermissionCardChoice::Reject { reason: None }),
+            Some(PermissionCardChoice::AllowOnce),
+        ]);
+        h.session.set_extension_ui(ui.clone(), ExtensionMode::Tui);
+        let seen_requests = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_factory = Arc::clone(&seen_requests);
+        h.set_responses(vec![
+            faux_batch_response(vec![
+                faux_call(
+                    "call-reject",
+                    "write",
+                    json!({"path": p1_str, "content": "should not write"}),
+                ),
+                faux_call(
+                    "call-allowed",
+                    "write",
+                    json!({"path": p2_str, "content": "allowed content"}),
+                ),
+            ]),
+            FauxResponseStep::message_factory(move |input| {
+                let text = crate::common::json_text(&input.context.as_context().messages)
+                    .unwrap_or_default();
+                seen_for_factory.lock().unwrap().push(text);
+                async move { faux_assistant_message("after switch", Default::default()) }
+            }),
+        ]);
+        h.session
+            .prompt("do it".to_owned(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(h.faux.state().call_count(), 2, "开启拒绝后继续不应停本轮");
+        assert_eq!(ui.calls(), 2, "开启后同批后面的调用照常询问");
+        assert!(!p1.exists());
+        assert_eq!(
+            std::fs::read_to_string(&p2).unwrap(),
+            "allowed content",
+            "开启后同批后面的调用不应被跳过"
+        );
+
+        let denied = tool_text_by_id(&h, "call-reject");
+        assert!(
+            denied.starts_with("Permission denied by the user."),
+            "{denied}"
+        );
+        assert!(
+            denied.contains("Stop this turn or ask the user what to do instead"),
+            "{denied}"
+        );
+        assert!(!denied.contains("本轮已停止"), "{denied}");
+
+        let allowed = tool_text_by_id(&h, "call-allowed");
+        assert!(!allowed.contains("因为前一步被拒绝"), "{allowed}");
+
+        let requests = seen_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("Stop this turn or ask the user what to do instead"));
+        drop(requests);
         h.cleanup();
     })
     .await;

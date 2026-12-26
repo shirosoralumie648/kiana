@@ -158,7 +158,15 @@ impl Ui {
                 }
             };
             if let Some(answer) = answer {
+                let declined_without_reason = dialog.is_approval()
+                    && answer["result"]["decision"] == "decline"
+                    && answer["result"]["reason"]
+                        .as_str()
+                        .is_none_or(|reason| reason.trim().is_empty());
                 self.dialogs.pop_front();
+                if declined_without_reason && !self.session.continue_after_reject() {
+                    self.stopped_by_reject = true;
+                }
                 if let Some(reply) = self.events.answer(&answer) {
                     rpc.send(&reply).await.map_err(|e| e.to_string())?;
                 }

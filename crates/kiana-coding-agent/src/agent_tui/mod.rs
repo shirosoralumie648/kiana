@@ -111,6 +111,8 @@ struct Ui {
     fast: Option<local_actions::FastSelection>,
     events: Events,
     steering: HashSet<String>,
+    /// 本轮因用户直接拒绝（没写理由）而停下，等 `turn/completed` 时暂停队列并提示。
+    stopped_by_reject: bool,
     feed: Feed,
     // Computing a projection can traverse the entire session branch.
     context_percent: std::cell::OnceCell<Option<(String, bool)>>,
@@ -201,6 +203,7 @@ impl Ui {
             fast: None,
             events,
             steering: HashSet::new(),
+            stopped_by_reject: false,
             history: feed.history(),
             context_percent: Default::default(),
             feed,
