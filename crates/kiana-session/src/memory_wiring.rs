@@ -717,6 +717,8 @@ pub(crate) struct SessionMemory {
     model: Mutex<Option<Arc<dyn MemoryModelBridge>>>,
     session_source: SessionFileSource,
     last_extraction: Mutex<Option<ExtractionOutcome>>,
+    /// 关掉记忆时用它停掉还在跑的后台提取。
+    extraction_stop: tokio_util::sync::CancellationToken,
     last_saved: Mutex<Option<LastSaveRecord>>,
     recently_used: Mutex<Vec<String>>,
     history: Mutex<Option<history::Pending>>,
@@ -872,6 +874,7 @@ impl SessionMemory {
             model: Mutex::new(None),
             session_source: SessionFileSource::new(session_dir, Some(cwd.to_string())),
             last_extraction: Mutex::new(None),
+            extraction_stop: tokio_util::sync::CancellationToken::new(),
             last_saved: Mutex::new(None),
             recently_used: Mutex::new(Vec::new()),
             history: Mutex::new(None),
@@ -1150,7 +1153,12 @@ impl SessionMemory {
         let memory = Arc::clone(self);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                match memory.run_extraction(current_session_id.as_deref()).await {
+                let extraction = memory.run_extraction(current_session_id.as_deref());
+                let Some(outcome) = memory.extraction_stop.run_until_cancelled(extraction).await
+                else {
+                    return;
+                };
+                match outcome {
                     Ok(outcome) => *lock(&memory.last_extraction) = Some(outcome),
                     Err(error) => {
                         *lock(&memory.last_extraction) = Some(ExtractionOutcome {
@@ -1169,6 +1177,11 @@ impl SessionMemory {
                 }
             });
         }
+    }
+
+    /// 停掉还在跑的后台提取：不再请求模型，也不再写入。
+    pub(crate) fn stop_background_extraction(&self) {
+        self.extraction_stop.cancel();
     }
 
     /// 用当前时间运行一次抽取（生产入口）。

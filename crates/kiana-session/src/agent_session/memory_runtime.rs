@@ -133,6 +133,14 @@ impl Core {
         }
     }
 
+    /// 换掉或关掉记忆，旧的那份后台提取随之停下。
+    fn replace_memory(&self, memory: Option<Arc<SessionMemory>>) {
+        let old = std::mem::replace(&mut *lock(&self.memory), memory);
+        if let Some(old) = old {
+            old.stop_background_extraction();
+        }
+    }
+
     pub(crate) fn set_memory_enabled(&self, enabled: bool) -> Result<String, String> {
         if !self.settings_manager.is_project_trusted() && enabled {
             return Err("当前项目未受信，不能打开项目记忆；请先在受信项目中使用。".into());
@@ -176,9 +184,9 @@ impl Core {
             memory.set_model_bridge(bridge);
             let session_id = lock(&self.session_manager).get_session_id().to_string();
             memory.spawn_background_extraction(Some(session_id));
-            *lock(&self.memory) = Some(memory);
+            self.replace_memory(Some(memory));
         } else {
-            *lock(&self.memory) = None;
+            self.replace_memory(None);
         }
         *lock(&self.memory_resolution) = resolution;
         self.refresh_memory_loadout();

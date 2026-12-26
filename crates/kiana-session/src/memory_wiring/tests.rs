@@ -342,7 +342,7 @@ async fn memory_trust_gates_project_index_and_recall_but_preserves_user_scope() 
 }
 
 #[test]
-fn empty_index_is_not_injected_and_mid_session_writes_stay_frozen() {
+fn empty_index_is_not_injected_and_a_saved_memory_shows_right_away() {
     let dir = tempdir().unwrap();
     let memory = SessionMemory::new(
         &options(dir.path()),
@@ -369,14 +369,10 @@ fn empty_index_is_not_injected_and_mid_session_writes_stay_frozen() {
         )
         .expect("write allowed by bypass engine");
 
-    // mid-session：磁盘已更新，但 load-time 快照不变。
-    assert!(memory.system_prompt_index().is_none());
-    let change = memory.after_compaction().unwrap();
-    assert!(change.changed);
-    let index = memory
-        .system_prompt_index()
-        .expect("index after compaction");
+    // 用户说“记住”以后，这个会话的下一次请求就要带上，不用等压缩或重开（#289）。
+    let index = memory.system_prompt_index().expect("index after a write");
     assert!(index.contains("store-preference"), "index: {index}");
+    assert!(!memory.after_compaction().unwrap().changed);
 }
 
 #[tokio::test]
@@ -1107,6 +1103,70 @@ async fn concurrent_extractions_claim_exactly_one_lease() {
         kiana_memory::ExtractionStatus::Extracted,
         "{first_outcome:?}"
     );
+}
+
+/// 请求一发出就告诉测试，然后一直不回答。
+struct HangingBridge(Arc<tokio::sync::Notify>);
+
+impl MemoryModelBridge for HangingBridge {
+    fn complete<'a>(
+        &'a self,
+        _system: &'a str,
+        _user: &'a str,
+        _max_tokens: u64,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn turning_memory_off_stops_the_extraction_in_progress() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    write_session(&sessions, "sess-1", None, cwd.to_str().unwrap());
+    let file = std::fs::read_dir(&sessions)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_file())
+        .expect("session file");
+    // 后台提取只看放了一阵子的会话。
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let memory = SessionMemory::new(
+        &extraction_options(&dir.path().join("memory"), &sessions),
+        cwd.to_str().unwrap(),
+        Some(bypass_engine(&cwd)),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    let asked = Arc::new(tokio::sync::Notify::new());
+    memory.set_model_bridge(Arc::new(HangingBridge(Arc::clone(&asked))));
+    memory.spawn_background_extraction(None);
+    tokio::time::timeout(Duration::from_secs(10), asked.notified())
+        .await
+        .expect("extraction reached the model");
+    // 后台任务手里那份也要放掉，才算真的停了。
+    let running = Arc::strong_count(&memory);
+    memory.stop_background_extraction();
+    for _ in 0..200 {
+        if Arc::strong_count(&memory) < running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(Arc::strong_count(&memory), 1);
 }
 
 struct CrashOnce {
