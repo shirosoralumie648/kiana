@@ -3,6 +3,7 @@
 mod commands;
 
 pub(crate) use commands::checkpoint_action;
+use commands::checkpoints::CheckpointUndoSlot;
 mod extensions;
 mod shutdown;
 mod transport;
@@ -104,6 +105,8 @@ pub struct RpcServer {
     /// Rust 的 `QueueMode`/`bool` 只能表示规范化后的值，因此另行保存原始值供 `get_state`
     /// 使用（见 [`RawSessionSettings`]）。
     raw_settings: RawSessionSettings,
+    /// Last `/undo` or `/rewind` restore that can itself be undone.
+    checkpoint_undo: CheckpointUndoSlot,
 }
 
 /// `get_state` 回显用的原始 settings 值。
@@ -172,6 +175,7 @@ impl RpcServer {
             line_tasks: Mutex::new(Vec::new()),
             projection_failed: AtomicBool::new(false),
             raw_settings: RawSessionSettings::default(),
+            checkpoint_undo: CheckpointUndoSlot::default(),
         });
         // TS 在 `runRpcMode` 开头注册（早于第一次 `rebindSession()`）；放在 `new` 里
         // 让直接驱动 `rebind_session()` 的测试也拿到与生产一致的装配。

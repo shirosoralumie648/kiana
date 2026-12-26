@@ -46,6 +46,7 @@ pub use ledger::{
     AgentWriteEntry, AgentWriteLedger, DEFAULT_LEDGER_MAX_ENTRIES, DEFAULT_LEDGER_RETENTION_MS,
     LedgerError, LedgerOptions,
 };
+pub use restore::{SkippedFileDetail, apply_restore_undo};
 
 /// 会修改工作区的内置工具名（用于“每个 mutating tool 前 ensure_checkpoint”）。
 ///
@@ -488,6 +489,7 @@ impl CheckpointManager {
             skipped_user_edits: report.skipped_user_edits,
             skipped_no_ledger: report.skipped_no_ledger,
             skipped_unsupported: report.skipped_unsupported,
+            skipped_details: report.skipped_details,
         })
     }
 
@@ -589,6 +591,7 @@ impl CheckpointManager {
             skipped_user_edits: Vec::new(),
             skipped_no_ledger: Vec::new(),
             skipped_unsupported: Vec::new(),
+            skipped_details: Vec::new(),
             refused_nested_repos: Vec::new(),
             rollback_commit: rollback_commit.clone(),
             transaction: RestoreTransaction {
@@ -598,23 +601,24 @@ impl CheckpointManager {
             },
         };
 
-        let to_restore = restore::classify(&workdir, ledger, changed, &mut report)?;
+        let plan = restore::classify(&git, &commit, &workdir, ledger, changed, &mut report)?;
         if preview {
-            report.restored = to_restore;
+            report.restored = plan.to_restore;
             return Ok(report);
         }
 
         // 恢复前的内存快照。
-        for relative in &to_restore {
+        for relative in &plan.to_restore {
             let absolute = workdir.join(relative);
             let backup = FileBackup::read(relative, &absolute)?;
-            let unchanged =
-                ledger
-                    .entry_by_relative(relative)
-                    .is_some_and(|entry| match &backup.bytes {
-                        Some(bytes) => !entry.deleted && sha256_hex(bytes) == entry.sha256,
-                        None => entry.deleted,
-                    });
+            let unchanged = plan
+                .expected_disk_sha
+                .get(relative)
+                .is_some_and(|expected| match (&backup.bytes, expected) {
+                    (Some(bytes), Some(sha)) => sha256_hex(bytes) == *sha,
+                    (None, None) => true,
+                    _ => false,
+                });
             if !unchanged {
                 return Err(CheckpointError::Metadata(format!(
                     "file changed while preparing restore: {relative}"
@@ -622,6 +626,7 @@ impl CheckpointManager {
             }
             report.transaction.backups.push(backup);
         }
+        let to_restore = plan.to_restore;
 
         for relative in to_restore {
             if let Err(error) = self.restore_one(&git, &commit, &workdir, &relative, &mut report) {
@@ -1006,6 +1011,7 @@ pub struct RestorePreview {
     pub skipped_user_edits: Vec<String>,
     pub skipped_no_ledger: Vec<String>,
     pub skipped_unsupported: Vec<String>,
+    pub skipped_details: Vec<SkippedFileDetail>,
 }
 
 /// 恢复报告。
@@ -1021,6 +1027,8 @@ pub struct RestoreReport {
     pub skipped_no_ledger: Vec<String>,
     /// 因类型（符号链接/目录）不支持的路径。
     pub skipped_unsupported: Vec<String>,
+    /// 每个未恢复文件的原因（含被 Git 忽略而无快照的文件）。
+    pub skipped_details: Vec<SkippedFileDetail>,
     /// 被拒绝的嵌套 repo（成功恢复时为空）。
     pub refused_nested_repos: Vec<String>,
     /// restore 前快照的 commit。

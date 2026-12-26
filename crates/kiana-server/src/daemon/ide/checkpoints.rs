@@ -25,6 +25,7 @@ pub(super) struct Undo {
     id: String,
     session: String,
     previous_leaf: Option<String>,
+    conversation: bool,
     files: Vec<RestoreUndoFile>,
     rewind_leaf: Option<String>,
 }
@@ -85,14 +86,13 @@ impl LocalControl {
             })?;
         let mut undo = self.checkpoint_undo.lock().await;
         if method == "restore_checkpoint" && result["cancelled"] != true {
-            let previous_leaf = (result["conversation"] == true)
-                .then(|| leaf.clone())
-                .flatten();
-            if previous_leaf.is_some() || !files.is_empty() {
+            let conversation = result["conversation"] == true;
+            if conversation || !files.is_empty() {
                 *undo = Some(Undo {
                     id: uuid::Uuid::new_v4().to_string(),
                     session: session.clone(),
-                    previous_leaf,
+                    previous_leaf: leaf.clone(),
+                    conversation,
                     files,
                     rewind_leaf: self
                         .session
@@ -139,12 +139,12 @@ impl LocalControl {
                 .undo_checkpoint_files(&self.space_id, &mut state.files, &self.feed)
                 .map_err(|_| wire_error(ErrorCode::Conflict))?;
         }
-        if let Some(previous) = &state.previous_leaf {
+        if state.conversation {
             self.session
-                .undo_rewind_conversation(leaf, previous)
+                .undo_rewind_conversation(leaf.as_deref(), state.previous_leaf.as_deref())
                 .map_err(|_| wire_error(ErrorCode::Conflict))?;
         }
-        let conversation = state.previous_leaf.is_some();
+        let conversation = state.conversation;
         *undo = None;
         Ok(json!({ "conversation": conversation, "code": code }))
     }
