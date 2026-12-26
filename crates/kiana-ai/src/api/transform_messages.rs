@@ -377,16 +377,16 @@ pub fn transform_messages_with(
     //
     // 第二遍是一个小状态机，四个变量共同描述「上一轮工具调用是否已经收尾」：
     // - `pending_tool_calls`：最近一条 assistant 发出、尚未看到结果的调用；
-    // - `existing_tool_result_ids`：自该 assistant 以来已经出现的结果 id（用于去重，
-    //   避免给已有结果的调用再合成一条）；
+    // - `tool_result_counts`：自该 assistant 以来每个 id 已经出现几条结果。按条数算，
+    //   同一批里两个调用用了同一个 id 时，缺的那条也要补，否则服务商会拒绝整个请求；
     // - `held_system_messages`：夹在调用与结果之间、需要延后发出的 system 消息；
     // - `result`：最终输出。
     // 触发收尾（close_pending_tool_calls）的三个位置：下一条 assistant、下一条 user、
     // 以及遍历结束；因此待处理状态不会跨出这三种边界。
     let mut result: Vec<Message> = Vec::new();
     let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
-    let mut existing_tool_result_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut tool_result_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     // 被丢弃的 error/aborted 回答留下的工具调用 id；它们对应的结果也不能发出。
     let mut dropped_tool_call_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -396,17 +396,20 @@ pub fn transform_messages_with(
 
     // 收尾一批待处理调用：先为每个没有结果的调用补一条合成 toolResult，再统一放行暂存的
     // system 消息（顺序：合成结果在前、system 在后，这样 system 不会插进调用与结果之间）。
-    // `existing_tool_result_ids` 只在有待处理调用时清空；没有 pending 时，孤立 toolResult
+    // `tool_result_counts` 只在有待处理调用时清空；没有 pending 时，孤立 toolResult
     // 也会被记入，下一次带调用的 assistant 会显式清空它。
     fn close_pending_tool_calls(
         result: &mut Vec<Message>,
         pending_tool_calls: &mut Vec<ToolCall>,
-        existing_tool_result_ids: &mut std::collections::HashSet<String>,
+        tool_result_counts: &mut std::collections::HashMap<String, usize>,
         held_system_messages: &mut Vec<Message>,
     ) {
         if !pending_tool_calls.is_empty() {
             for tool_call in pending_tool_calls.iter() {
-                if !existing_tool_result_ids.contains(&tool_call.id) {
+                let left = tool_result_counts.get_mut(&tool_call.id);
+                if let Some(left) = left.filter(|left| **left > 0) {
+                    *left -= 1;
+                } else {
                     result.push(Message::ToolResult(ToolResultMessage {
                         role: ToolResultRole::ToolResult,
                         tool_call_id: tool_call.id.clone(),
@@ -426,7 +429,7 @@ pub fn transform_messages_with(
                 }
             }
             pending_tool_calls.clear();
-            existing_tool_result_ids.clear();
+            tool_result_counts.clear();
         }
         result.append(held_system_messages);
     }
@@ -439,7 +442,7 @@ pub fn transform_messages_with(
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
-                    &mut existing_tool_result_ids,
+                    &mut tool_result_counts,
                     &mut held_system_messages,
                 );
 
@@ -474,7 +477,7 @@ pub fn transform_messages_with(
                 // 不会清空上一批（上一批已在进入本分支时收尾）。
                 if !tool_calls.is_empty() {
                     pending_tool_calls = tool_calls;
-                    existing_tool_result_ids.clear();
+                    tool_result_counts.clear();
                 }
 
                 result.push(message.clone());
@@ -484,8 +487,10 @@ pub fn transform_messages_with(
                 if should_skip_tool_result(tool_result, &dropped_tool_call_ids) {
                     continue;
                 }
-                // 只记录 id 用于去重，位置原样保留；孤立结果（没有对应调用）也照常输出。
-                existing_tool_result_ids.insert(tool_result.tool_call_id.clone());
+                // 只记条数，位置原样保留；孤立结果（没有对应调用）也照常输出。
+                *tool_result_counts
+                    .entry(tool_result.tool_call_id.clone())
+                    .or_default() += 1;
                 result.push(annotate_tool_result(tool_result));
             }
             Message::System(_) => {
@@ -504,7 +509,7 @@ pub fn transform_messages_with(
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
-                    &mut existing_tool_result_ids,
+                    &mut tool_result_counts,
                     &mut held_system_messages,
                 );
                 result.push(message.clone());
@@ -516,7 +521,7 @@ pub fn transform_messages_with(
     close_pending_tool_calls(
         &mut result,
         &mut pending_tool_calls,
-        &mut existing_tool_result_ids,
+        &mut tool_result_counts,
         &mut held_system_messages,
     );
 
