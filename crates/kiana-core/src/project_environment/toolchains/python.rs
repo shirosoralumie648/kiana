@@ -177,12 +177,12 @@ fn python_install_bin(entry: &Path) -> Option<PathBuf> {
     Some(bin)
 }
 
-struct ResolvedPython {
-    environment: Option<PythonEnvironment>,
-    problem: Option<String>,
-    source: Option<String>,
-    choices: Vec<EnvironmentChoice>,
-    selection_required: bool,
+pub(super) struct ResolvedPython {
+    pub(super) environment: Option<PythonEnvironment>,
+    pub(super) problem: Option<String>,
+    pub(super) source: Option<String>,
+    pub(super) choices: Vec<EnvironmentChoice>,
+    pub(super) selection_required: bool,
 }
 
 pub(super) fn resolve_python(

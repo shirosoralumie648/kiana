@@ -7,12 +7,12 @@ use super::super::declarations::{self, Version};
 use super::super::{EnvironmentChoice, NodeEnvironment, Runtime};
 use super::{Candidate, InstallRoots, NodeDecl, choose};
 
-struct ResolvedNode {
-    node: Option<NodeEnvironment>,
-    problem: Option<String>,
-    source: Option<String>,
-    choices: Vec<EnvironmentChoice>,
-    selection_required: bool,
+pub(super) struct ResolvedNode {
+    pub(super) node: Option<NodeEnvironment>,
+    pub(super) problem: Option<String>,
+    pub(super) source: Option<String>,
+    pub(super) choices: Vec<EnvironmentChoice>,
+    pub(super) selection_required: bool,
 }
 
 fn node_entry_candidate(root: &Path, entry: &Path, manager: &str) -> Option<(Candidate, Version)> {

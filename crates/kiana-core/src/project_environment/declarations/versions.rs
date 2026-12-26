@@ -1,6 +1,6 @@
 //! Version parsing and Node-style range matching for declarations.
 
-pub(super) type Version = [u32; 3];
+pub(in crate::project_environment) type Version = [u32; 3];
 
 fn parse_version_prefix(text: &str) -> Option<(Version, usize, usize)> {
     let bytes = text.as_bytes();
@@ -30,7 +30,7 @@ fn parse_version_prefix(text: &str) -> Option<(Version, usize, usize)> {
     (fields > 0).then_some((version, fields, cursor))
 }
 
-pub(super) fn numeric_version(text: &str) -> Option<(Version, usize)> {
+pub(in crate::project_environment) fn numeric_version(text: &str) -> Option<(Version, usize)> {
     let stripped = text
         .strip_prefix('v')
         .or_else(|| text.strip_prefix('V'))
@@ -39,7 +39,7 @@ pub(super) fn numeric_version(text: &str) -> Option<(Version, usize)> {
     (consumed == stripped.len()).then_some((version, fields))
 }
 
-pub(super) fn find_version(text: &str) -> Option<(Version, usize)> {
+pub(in crate::project_environment) fn find_version(text: &str) -> Option<(Version, usize)> {
     let bytes = text.as_bytes();
     for (index, byte) in bytes.iter().enumerate() {
         if !byte.is_ascii_digit() || (index > 0 && bytes[index - 1].is_ascii_digit()) {
@@ -52,7 +52,11 @@ pub(super) fn find_version(text: &str) -> Option<(Version, usize)> {
     None
 }
 
-pub(super) fn prefix_matches(installed: Version, requested: Version, fields: usize) -> bool {
+pub(in crate::project_environment) fn prefix_matches(
+    installed: Version,
+    requested: Version,
+    fields: usize,
+) -> bool {
     fields > 0 && fields <= 3 && installed[..fields] == requested[..fields]
 }
 
@@ -154,7 +158,7 @@ fn comparator_matches(installed: Version, token: &str) -> bool {
     }
 }
 
-pub(super) fn range_matches(installed: Version, range: &str) -> bool {
+pub(in crate::project_environment) fn range_matches(installed: Version, range: &str) -> bool {
     let range = range.trim();
     if range.is_empty() || matches!(range, "*" | "x" | "X") {
         return true;
