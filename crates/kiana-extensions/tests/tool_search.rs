@@ -1125,6 +1125,62 @@ async fn available_alternative_is_visible_and_deterministic() {
 }
 
 #[tokio::test]
+async fn unrelated_label_cycle_does_not_evict_build_list_producer() {
+    use kiana_ext_api::tool_types::ToolExposure::Deferred;
+    use kiana_extensions::builtins::tool_search::tool::TrustedField;
+    for reverse in [false, true] {
+        for cyclic in [false, true] {
+            let (mut all, mut context) = discovery_fixture();
+            all.push(named_tool("label_owner", "ci", "label", Deferred));
+            all.push(named_tool("owner_label", "ci", "label owner", Deferred));
+            context.tools.push(contract(
+                "label_owner",
+                "ci",
+                &[("label", "label")],
+                &[("owner", "owner")],
+            ));
+            let owner_inputs: &[(&str, &str)] = if cyclic { &[("owner", "owner")] } else { &[] };
+            context.tools.push(contract(
+                "owner_label",
+                "ci",
+                owner_inputs,
+                &[("label", "label")],
+            ));
+            if reverse {
+                all.reverse();
+                context.tools.reverse();
+            }
+            assert_eq!(
+                discover(all.clone(), vec![], Some(context.clone()), 1).await,
+                ["build_list"],
+                "limit=1 reverse={reverse} cyclic={cyclic}"
+            );
+            let mut two = discover(all.clone(), vec![], Some(context.clone()), 2).await;
+            two.sort();
+            assert_eq!(
+                two,
+                ["build_list", "build_log"],
+                "limit=2 reverse={reverse} cyclic={cyclic}"
+            );
+            context.known_fields.push("run_id".into());
+            assert_eq!(
+                discover(all, vec![], Some(context), 1).await,
+                ["build_log"],
+                "with run_id reverse={reverse} cyclic={cyclic}"
+            );
+        }
+    }
+
+    // Cycle on the target's own dependency chain still falls back to BM25.
+    let (all, mut context) = discovery_fixture();
+    context.tools[0].outputs.push(TrustedField {
+        name: "project".into(),
+        field_type: "project".into(),
+    });
+    assert_eq!(discover(all, vec![], Some(context), 1).await, ["build_log"]);
+}
+
+#[tokio::test]
 async fn unsafe_or_insufficient_metadata_keeps_bm25_order() {
     use kiana_ext_api::tool_types::ToolExposure::{Deferred, Hidden};
     let (all, context) = discovery_fixture();

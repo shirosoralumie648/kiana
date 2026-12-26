@@ -798,7 +798,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | --- | --- | --- |
 | `permissions` | object | 权限模式与规则，见下表 |
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }` | hooks 配置；事件名开放 |
-| `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭 |
+| `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭（每个任务的 `graceMinutes` 是最晚允许启动余量，见下段） |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | 本地交互和 `--serve` 默认启用 checkpoints、work、acceptance，临时会话、远程工作区、帮助和列出模型除外。其他无头模式及 SDK 默认关闭。显式 `false` 关闭所有分项 |
 
 其他组件也会从有效配置读取下列键。
@@ -810,6 +810,16 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | `tools.applyPatch.models` / `tools.apply_patch.models` | string[] | 对指定模型暴露 `apply_patch` 而不是 `edit` |
 | `skillActivationTtlSeconds` / `skillActivationTtl` | number | 技能激活有效期（秒）；也接受 `skills.activationTtlSeconds` |
 | `language` | string | 旧的 UI 语言兼容键，由尚未接到原生终端的 `ui.locale` 读取器使用 |
+
+### 定时任务的宽限时间（`graceMinutes`）
+
+定时任务的 `graceMinutes`（字段 `grace_minutes`）设置的是「最晚允许启动」余量，而不只是这一轮扫描是否迟到：
+
+- 每次认领任务（写 `pending_slot` 或恢复 pending）前都会重新读取当前时间。即使任务在扫描时还在宽限内，如果排在前面的慢任务把它拖到超过 `计划时间 + graceMinutes` 才轮到启动，它也不会再启动，而是记一次 `missed`。
+- `graceMinutes = 0` 表示严格按槽位，晚一秒启动都记 `missed`。
+- 已经在时限内认领并启动的任务，不会因为运行过程中跨过截止时间被中止。
+- 错过的槽位不会在下一次 tick 或重启后补发；下一次正常计划时间照常计算（仍按 `next_run_at` 与 catch-up 规则推进，不会把后一次正常任务一并跳过）。
+- 执行历史里 `status = "missed"` 的记录的 `error` 字段会区分两种情况：`exceeded grace at scan (...)` 表示扫描时就已经超过宽限，`exceeded grace after queueing (...)` 表示扫描时未过期、排队等待时被前一个任务拖过了截止时间。
 
 ### 启用 Work / 审批 / 验收（Preview）
 
