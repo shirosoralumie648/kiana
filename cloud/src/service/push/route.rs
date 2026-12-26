@@ -1,8 +1,8 @@
 //! The push settings endpoint. It serves both a signed-in browser and a
 //! trusted device whose login has expired, but only a browser may change
 //! trust, filters or subscriptions.
+use super::device::{self, Selection, TRUST_TTL, Table};
 use super::digest as coalesce;
-use super::device::{self, Selection, Table, TRUST_TTL};
 use super::filter;
 use super::*;
 use worker::Response;
@@ -96,11 +96,7 @@ fn endpoint_sql(table: Table) -> String {
     )
 }
 
-async fn test_change(
-    db: &D1Database,
-    keys: &Keys,
-    selection: &Selection,
-) -> Api<()> {
+async fn test_change(db: &D1Database, keys: &Keys, selection: &Selection) -> Api<()> {
     let row: Option<EndpointRow> = one(
         db,
         &endpoint_sql(selection.table),
@@ -299,8 +295,7 @@ async fn revoke_change(
     let desk = ctx.desk;
     user.browser()?;
     let revoked = device::revoke(db, user, desk, &id).await?;
-    let current = (selection.table == Table::Device
-        && selection.sid == revoked.session_digest)
+    let current = (selection.table == Table::Device && selection.sid == revoked.session_digest)
         || cookie(req, PUSH_COOKIE)?
             .is_some_and(|token| crate::domain::digest(&token) == revoked.session_digest);
     if current {
@@ -313,14 +308,13 @@ async fn revoke_change(
 async fn apply_post(
     ctx: &Ctx<'_>,
     selection: Selection,
+    change: Change,
 ) -> Api<(Selection, CookieAction)> {
-    let req = ctx.req;
     let env = ctx.env;
     let db = ctx.db;
     let user = ctx.user;
     let desk = ctx.desk;
     let keys = ctx.keys;
-    let change = body::<Change>(req, 8192).await?;
     rate(db, &format!("push/{desk}"), 32).await?;
     match change {
         Change::Subscription { endpoint } => subscribe(ctx, selection, endpoint).await,
@@ -334,7 +328,7 @@ async fn apply_post(
                 trust_change(ctx, endpoint, name, platform).await
             } else {
                 user.browser()?;
-                let had = cookie(req, PUSH_COOKIE)?.is_some();
+                let had = cookie(ctx.req, PUSH_COOKIE)?.is_some();
                 match selection.table {
                     Table::Device => {
                         device::revoke_current(db, user, desk, &selection.sid).await?;
@@ -364,15 +358,8 @@ async fn apply_post(
             trust_change(ctx, device.endpoint, device.name, device.platform).await
         }
         Change::Preference { preference } => {
-            coalesce::preference(
-                db,
-                env,
-                selection.table,
-                &selection.sid,
-                desk,
-                preference,
-            )
-            .await?;
+            coalesce::preference(db, env, selection.table, &selection.sid, desk, preference)
+                .await?;
             Ok((selection, CookieAction::Refresh))
         }
         Change::Filters { filters } => {
@@ -411,27 +398,16 @@ async fn status(
     let item: Option<StatusRow> = one(
         db,
         &sql,
-        &[
-            selection.sid.as_str().into(),
-            desk.into(),
-            ms(at),
-        ],
+        &[selection.sid.as_str().into(), desk.into(), ms(at)],
     )
     .await?;
     let mut test = false;
-    if wake
-        && item.as_ref().is_some_and(|row| row.test_pending != 0)
-    {
+    if wake && item.as_ref().is_some_and(|row| row.test_pending != 0) {
         let sql = format!(
             "UPDATE {} SET test_pending=0 WHERE session_digest=? AND desk=? AND test_pending=1",
             selection.table.name()
         );
-        let changed = run(
-            db,
-            &sql,
-            &[selection.sid.as_str().into(), desk.into()],
-        )
-        .await?;
+        let changed = run(db, &sql, &[selection.sid.as_str().into(), desk.into()]).await?;
         test = changed == 1;
     }
     if wake
@@ -483,9 +459,7 @@ async fn status(
         "trusted": selection.table == Table::Device,
         "test": test,
     });
-    if !wake
-        && let Some(map) = body.as_object_mut()
-    {
+    if !wake && let Some(map) = body.as_object_mut() {
         let prefs = filter::load(db, desk).await?;
         let devices = device::list(db, &user.account_id, selection.device_id.as_deref()).await?;
         map.insert("filters".into(), filter::status_json(&prefs));
@@ -517,7 +491,10 @@ fn apply_cookie(
 }
 
 pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
-    let push = user.device_id.as_deref().is_some_and(|d| d.starts_with("push:"));
+    let push = user
+        .device_id
+        .as_deref()
+        .is_some_and(|d| d.starts_with("push:"));
     if user.device_id.is_some() && !push {
         return Err(DENIED);
     }
@@ -549,6 +526,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
             Ok(response)
         }
         Method::Post => {
+            let change = body::<Change>(req, 8192).await?;
             let ctx = Ctx {
                 req,
                 env,
@@ -557,7 +535,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
                 desk: &desk,
                 keys: keys.as_ref(),
             };
-            let (next, action) = apply_post(&ctx, selection).await?;
+            let (next, action) = apply_post(&ctx, selection, change).await?;
             if matches!(action, CookieAction::Clear) {
                 selection = device::select(req, &db, user, &desk).await?;
             } else {

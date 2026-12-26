@@ -1,9 +1,9 @@
 //! Deployment-supplied metadata and routing. Endpoints, secret binding names
 //! and upstream credentials are never part of the published representation.
 mod payload;
-pub(crate) use payload::Reject;
 use crate::domain::{loopback, safe_label};
 use kiana_protocol::hosted::{self, GEMINI, MESSAGES, OPENAI, RESPONSES};
+pub(crate) use payload::Reject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -591,7 +591,6 @@ impl Meter {
             return Some(count);
         }
         match outcome {
-            SearchOutcome::Rejected => Some(0),
             SearchOutcome::Completed => {
                 if !self.search_pending.is_empty() {
                     return None;
@@ -635,7 +634,6 @@ impl Meter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchOutcome {
     Completed,
-    Rejected,
     Aborted,
 }
 
@@ -825,13 +823,18 @@ mod tests {
             "endpoint":"https://example.test/v1/messages","secret":"MODEL_KEY_FIXTURE"});
         let unlisted_parsed = parse(&json!([value.clone()]).to_string(), false).unwrap();
         assert!(!unlisted_parsed[0].search_available());
-        assert!(unlisted_parsed[0].catalog_entry("https://worker.example").get("searchCostPer1000").is_none());
-        assert_eq!(unlisted.search_cost_micros(0, &unlisted), Some(0));
+        assert!(
+            unlisted_parsed[0]
+                .catalog_entry("https://worker.example")
+                .get("searchCostPer1000")
+                .is_none()
+        );
+        assert_eq!(Meter::default().search_cost_micros(0, &unlisted), Some(0));
         value["searchCostPer1000"] = json!(-1.0);
         assert!(parse(&json!([value]).to_string(), false).is_none());
-        assert_eq!(priced.search_cost_micros(1, &priced), Some(12500));
-        assert_eq!(priced.search_cost_micros(3, &priced), Some(37500));
-        assert_eq!(unpriced.search_cost_micros(2, &unpriced), None);
+        assert_eq!(Meter::default().search_cost_micros(1, &priced), Some(12500));
+        assert_eq!(Meter::default().search_cost_micros(3, &priced), Some(37500));
+        assert_eq!(Meter::default().search_cost_micros(2, &unpriced), None);
     }
 
     #[test]
@@ -850,27 +853,49 @@ mod tests {
                 "content":[{"type":"web_search_result","url":"https://a.example","title":"A"}]}}),
         ];
         let mut lines = blocks.to_vec();
-        lines.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
-            "usage":{"output_tokens":5,"server_tool_use":{"web_search_requests":1}}}));
+        lines.push(
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"output_tokens":5,"server_tool_use":{"web_search_requests":1}}}),
+        );
         lines.push(json!({"type":"message_stop"}));
         let meter = sse_meter(&lines);
-        assert_eq!(meter.search_uses(&model, true, SearchOutcome::Completed), Some(1));
+        assert_eq!(
+            meter.search_uses(&model, true, SearchOutcome::Completed),
+            Some(1)
+        );
         assert_eq!(meter.search_cost_micros(1, &model), Some(10000));
         let aborted = sse_meter(&blocks);
-        assert_eq!(aborted.search_uses(&model, true, SearchOutcome::Aborted), Some(1));
+        assert_eq!(
+            aborted.search_uses(&model, true, SearchOutcome::Aborted),
+            Some(1)
+        );
         let pending = sse_meter(&blocks[..2]);
-        assert_eq!(pending.search_uses(&model, true, SearchOutcome::Aborted), None);
-        assert_eq!(pending.search_uses(&model, true, SearchOutcome::Completed), None);
+        assert_eq!(
+            pending.search_uses(&model, true, SearchOutcome::Aborted),
+            None
+        );
+        assert_eq!(
+            pending.search_uses(&model, true, SearchOutcome::Completed),
+            None
+        );
         let failed = sse_meter(&[
             blocks[0].clone(),
             json!({"type":"content_block_start","index":1,"content_block":{
                 "type":"web_search_tool_result","tool_use_id":"ws_1","is_error":true,
                 "content":{"type":"web_search_tool_result_error","error_code":"unavailable"}}}),
         ]);
-        assert_eq!(failed.search_uses(&model, true, SearchOutcome::Completed), Some(0));
-        assert_eq!(failed.search_uses(&model, true, SearchOutcome::Aborted), Some(0));
-        assert_eq!(failed.search_uses(&model, false, SearchOutcome::Aborted), Some(0));
-        assert_eq!(failed.search_uses(&model, true, SearchOutcome::Rejected), Some(0));
+        assert_eq!(
+            failed.search_uses(&model, true, SearchOutcome::Completed),
+            Some(0)
+        );
+        assert_eq!(
+            failed.search_uses(&model, true, SearchOutcome::Aborted),
+            Some(0)
+        );
+        assert_eq!(
+            failed.search_uses(&model, false, SearchOutcome::Aborted),
+            Some(0)
+        );
         let response = json!({"type":"message","role":"assistant","content":[
             {"type":"server_tool_use","id":"ws_1","name":"web_search","input":{"query":"x"}},
             {"type":"web_search_tool_result","tool_use_id":"ws_1","content":[]},
@@ -879,16 +904,28 @@ mod tests {
             "usage":{"input_tokens":10,"output_tokens":5,
                 "server_tool_use":{"web_search_requests":2}}});
         let meter = json_meter(&response);
-        assert_eq!(meter.search_uses(&model, true, SearchOutcome::Completed), Some(2));
+        assert_eq!(
+            meter.search_uses(&model, true, SearchOutcome::Completed),
+            Some(2)
+        );
         assert_eq!(meter.search_cost_micros(2, &model), Some(20000));
         let no_usage = json!({"type":"message","role":"assistant","content":[],
             "usage":{"input_tokens":10,"output_tokens":5}});
-        assert_eq!(json_meter(&no_usage).search_uses(&model, true, SearchOutcome::Completed), Some(0));
-        assert_eq!(json_meter(&no_usage).search_uses(&model, true, SearchOutcome::Aborted), None);
+        assert_eq!(
+            json_meter(&no_usage).search_uses(&model, true, SearchOutcome::Completed),
+            Some(0)
+        );
+        assert_eq!(
+            json_meter(&no_usage).search_uses(&model, true, SearchOutcome::Aborted),
+            None
+        );
         let zero_usage = json!({"type":"message","role":"assistant","content":[],
             "usage":{"input_tokens":10,"output_tokens":5,
                 "server_tool_use":{"web_search_requests":0}}});
-        assert_eq!(json_meter(&zero_usage).search_uses(&model, true, SearchOutcome::Completed), Some(0));
+        assert_eq!(
+            json_meter(&zero_usage).search_uses(&model, true, SearchOutcome::Completed),
+            Some(0)
+        );
     }
 
     #[test]
@@ -902,7 +939,10 @@ mod tests {
             "usage":{"input_tokens":10,"output_tokens":5,
                 "tool_usage":{"web_search":{"num_requests":3}}}}});
         let meter = json_meter(&response);
-        assert_eq!(meter.search_uses(&model, true, SearchOutcome::Completed), Some(3));
+        assert_eq!(
+            meter.search_uses(&model, true, SearchOutcome::Completed),
+            Some(3)
+        );
         assert_eq!(meter.search_cost_micros(3, &model), Some(30000));
         let stream = sse_meter(&[
             json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}),
@@ -914,26 +954,42 @@ mod tests {
             json!({"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5,
                 "tool_usage":{"web_search":{"num_requests":3}}}}}),
         ]);
-        assert_eq!(stream.search_uses(&model, true, SearchOutcome::Completed), Some(3));
+        assert_eq!(
+            stream.search_uses(&model, true, SearchOutcome::Completed),
+            Some(3)
+        );
         let without_usage = sse_meter(&[
             json!({"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1","status":"completed"}}),
             json!({"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_2","status":"completed"}}),
         ]);
-        assert_eq!(without_usage.search_uses(&model, true, SearchOutcome::Aborted), Some(2));
-        let failed = sse_meter(&[
-            json!({"type":"response.web_search_call.failed","item_id":"ws_1"}),
-        ]);
-        assert_eq!(failed.search_uses(&model, true, SearchOutcome::Completed), Some(0));
-        assert_eq!(failed.search_uses(&model, true, SearchOutcome::Aborted), Some(0));
-        let pending = sse_meter(&[
-            json!({"type":"response.web_search_call.searching","item_id":"ws_1"}),
-        ]);
-        assert_eq!(pending.search_uses(&model, true, SearchOutcome::Aborted), None);
+        assert_eq!(
+            without_usage.search_uses(&model, true, SearchOutcome::Aborted),
+            Some(2)
+        );
+        let failed =
+            sse_meter(&[json!({"type":"response.web_search_call.failed","item_id":"ws_1"})]);
+        assert_eq!(
+            failed.search_uses(&model, true, SearchOutcome::Completed),
+            Some(0)
+        );
+        assert_eq!(
+            failed.search_uses(&model, true, SearchOutcome::Aborted),
+            Some(0)
+        );
+        let pending =
+            sse_meter(&[json!({"type":"response.web_search_call.searching","item_id":"ws_1"})]);
+        assert_eq!(
+            pending.search_uses(&model, true, SearchOutcome::Aborted),
+            None
+        );
         let legacy_usage = json!({"type":"response.completed","response":{"output":[
             {"type":"web_search_call","id":"ws_1","status":"completed"}],
             "usage":{"input_tokens":10,"output_tokens":5,
                 "tool_usage":{"web_search":{"num_requests":4}}}}});
-        assert_eq!(json_meter(&legacy_usage).search_uses(&model, true, SearchOutcome::Completed), Some(4));
+        assert_eq!(
+            json_meter(&legacy_usage).search_uses(&model, true, SearchOutcome::Completed),
+            Some(4)
+        );
     }
 
     #[test]
@@ -945,7 +1001,10 @@ mod tests {
             {"type":"url_citation","url_citation":{"url":"https://b.example","start_index":10,"end_index":20}}]}}],
             "usage":{"prompt_tokens":10,"completion_tokens":5}});
         let meter = json_meter(&chat);
-        assert_eq!(meter.search_uses(&openai, true, SearchOutcome::Completed), Some(2));
+        assert_eq!(
+            meter.search_uses(&openai, true, SearchOutcome::Completed),
+            Some(2)
+        );
         assert_eq!(meter.search_cost_micros(2, &openai), Some(20000));
         let stream = sse_meter(&[
             json!({"choices":[{"delta":{"annotations":[
@@ -954,31 +1013,52 @@ mod tests {
                 {"type":"url_citation","url_citation":{"url":"https://a.example","start_index":0,"end_index":10}},
                 {"type":"url_citation","url_citation":{"url":"https://b.example","start_index":10,"end_index":20}}]}}]}),
         ]);
-        assert_eq!(stream.search_uses(&openai, true, SearchOutcome::Aborted), Some(2));
+        assert_eq!(
+            stream.search_uses(&openai, true, SearchOutcome::Aborted),
+            Some(2)
+        );
         let empty = json!({"choices":[{"message":{"content":"no search"}}],
             "usage":{"prompt_tokens":10,"completion_tokens":5}});
-        assert_eq!(json_meter(&empty).search_uses(&openai, true, SearchOutcome::Completed), Some(0));
-        assert_eq!(json_meter(&empty).search_uses(&openai, true, SearchOutcome::Aborted), None);
+        assert_eq!(
+            json_meter(&empty).search_uses(&openai, true, SearchOutcome::Completed),
+            Some(0)
+        );
+        assert_eq!(
+            json_meter(&empty).search_uses(&openai, true, SearchOutcome::Aborted),
+            None
+        );
         let gemini = search_model(GEMINI, Some(10.0), true);
         let search = json!({"candidates":[{"content":{"parts":[{"text":"hi"}]},
             "groundingMetadata":{"webSearchQueries":["a","b"],
                 "groundingChunks":[{"web":{"uri":"https://a.example"}}]}}],
             "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}});
         let meter = json_meter(&search);
-        assert_eq!(meter.search_uses(&gemini, true, SearchOutcome::Completed), Some(2));
+        assert_eq!(
+            meter.search_uses(&gemini, true, SearchOutcome::Completed),
+            Some(2)
+        );
         assert_eq!(meter.search_cost_micros(2, &gemini), Some(20000));
         let stream = sse_meter(&[
             json!({"candidates":[{"groundingMetadata":{"webSearchQueries":["a"]}}]}),
             json!({"candidates":[{"groundingMetadata":{"webSearchQueries":["a","b","c"],
                 "groundingChunks":[{"web":{"uri":"https://a.example"}}]}}]}),
         ]);
-        assert_eq!(stream.search_uses(&gemini, true, SearchOutcome::Aborted), Some(3));
+        assert_eq!(
+            stream.search_uses(&gemini, true, SearchOutcome::Aborted),
+            Some(3)
+        );
         let chunks_only = json!({"candidates":[{"groundingMetadata":{
             "groundingChunks":[{"web":{"uri":"https://a.example"}}]}}],
             "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}});
         let meter = json_meter(&chunks_only);
-        assert_eq!(meter.search_uses(&gemini, true, SearchOutcome::Completed), None);
-        assert_eq!(meter.search_uses(&gemini, true, SearchOutcome::Aborted), None);
+        assert_eq!(
+            meter.search_uses(&gemini, true, SearchOutcome::Completed),
+            None
+        );
+        assert_eq!(
+            meter.search_uses(&gemini, true, SearchOutcome::Aborted),
+            None
+        );
         assert_eq!(json_meter(&json!({"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}))
             .search_uses(&gemini, true, SearchOutcome::Completed), Some(0));
     }

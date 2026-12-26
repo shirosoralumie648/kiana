@@ -53,7 +53,11 @@ pub(super) async fn preference(
             .await?
         }
         other => {
-            let combine = if matches!(other, Preference::Digest) { 1 } else { 0 };
+            let combine = if matches!(other, Preference::Digest) {
+                1
+            } else {
+                0
+            };
             // Already queued deliveries keep their original deadline.
             let sql = format!(
                 "UPDATE {} SET combine=?, hold_until=0 WHERE session_digest=? AND desk=? AND expires_at>?",

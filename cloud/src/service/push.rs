@@ -2,15 +2,15 @@
 //! browser session; a trusted device belongs to the account and outlives
 //! that session until revoked or expired. The Worker authenticates each
 //! wake, then the service worker fetches only the latest event category.
-pub(super) mod digest;
 mod deliver;
 mod device;
+pub(super) mod digest;
 mod filter;
 mod items;
 mod notify;
 mod route;
 
-pub(super) use deliver::Target;
+use deliver::Target;
 pub(super) use notify::notify;
 pub(super) use route::route;
 

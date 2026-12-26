@@ -354,8 +354,7 @@ pub(super) async fn infer(
     } else {
         None
     };
-    let (upstream, stream, search) =
-        prepare(env, origin, &model, route, payload, search_limit)?;
+    let (upstream, stream, search) = prepare(env, origin, &model, route, payload, search_limit)?;
     if search.is_some() {
         if super::console_preferences::web_search_disabled(&db, caller.account).await? {
             return Err(Fault(403, "web_search_user_disabled"));

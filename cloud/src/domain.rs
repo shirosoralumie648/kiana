@@ -165,33 +165,43 @@ mod tests {
             );
         }
         assert!(valid_alias("游戏工具"));
-        assert!(Ceiling {
-            ready: Some(false),
-            reason: Some(kiana_pm_core::reasons::MODEL_AUTH_FAILED.into()),
-            ..Default::default()
-        }
-        .valid());
-        assert!(Ceiling {
-            ready: Some(true),
-            ..Default::default()
-        }
-        .valid());
-        assert!(!Ceiling {
-            ready: Some(false),
-            ..Default::default()
-        }
-        .valid());
-        assert!(!Ceiling {
-            ready: Some(false),
-            reason: Some("上游返回的原始报错".into()),
-            ..Default::default()
-        }
-        .valid());
-        assert!(!Ceiling {
-            reason: Some(kiana_pm_core::reasons::NO_MODEL.into()),
-            ..Default::default()
-        }
-        .valid());
+        assert!(
+            Ceiling {
+                ready: Some(false),
+                reason: Some(kiana_pm_core::reasons::MODEL_AUTH_FAILED.into()),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            Ceiling {
+                ready: Some(true),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Ceiling {
+                ready: Some(false),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Ceiling {
+                ready: Some(false),
+                reason: Some("上游返回的原始报错".into()),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Ceiling {
+                reason: Some(kiana_pm_core::reasons::NO_MODEL.into()),
+                ..Default::default()
+            }
+            .valid()
+        );
         assert!(valid_id(&uuid::Uuid::new_v4().to_string()));
         assert!(!loopback(
             &Url::parse("https://127.0.0.1.invalid/").unwrap()

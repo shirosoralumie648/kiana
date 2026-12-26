@@ -2,8 +2,8 @@
 //! Project names, commands and code never enter notifications.
 use super::device::Table;
 use super::filter::{self, Prefs};
-use super::items::{clear_resolved, item, prune_deferred, store_resolved};
 pub(super) use super::items::clean_items;
+use super::items::{clear_resolved, item, prune_deferred, safe_token, store_resolved};
 use super::*;
 use kiana_pm_core::{Desk, State};
 use serde_json::Map;
@@ -28,9 +28,10 @@ fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
         let old = before.ticket(&task.task_id);
         for card in &task.approvals {
             if old.is_none_or(|ticket| !has_approval(ticket, &card.request_id)) {
-                let project = task.project.clone().or_else(|| {
-                    (!card.project.is_empty()).then(|| card.project.clone())
-                });
+                let project = task
+                    .project
+                    .clone()
+                    .or_else(|| (!card.project.is_empty()).then(|| card.project.clone()));
                 found.push(Signal {
                     kind: "approval",
                     ticket_id: task.task_id.clone(),
@@ -63,7 +64,7 @@ fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
 
 fn resolved_patch(before: &Desk, after: &Desk, prefs: &Prefs) -> Map<String, Value> {
     let mut patch = Map::new();
-    let keep = |kind: &str, project: Option<&str>| {
+    let keep = |kind: &'static str, project: Option<&str>| {
         let signal = Signal {
             kind,
             ticket_id: String::new(),
@@ -78,24 +79,21 @@ fn resolved_patch(before: &Desk, after: &Desk, prefs: &Prefs) -> Map<String, Val
         for card in &ticket.approvals {
             if now.is_none_or(|current| !has_approval(current, &card.request_id))
                 && keep("approval", project)
+                && let Some(value) = item("approval", &ticket.task_id, Some(&card.request_id))
             {
-                if let Some(value) = item("approval", &ticket.task_id, Some(&card.request_id)) {
-                    patch.insert(
-                        format!("approval:{}:{}", ticket.task_id, card.request_id),
-                        value,
-                    );
-                }
+                patch.insert(
+                    format!("approval:{}:{}", ticket.task_id, card.request_id),
+                    value,
+                );
             }
         }
         if matches!(ticket.state, State::NeedsReview | State::Failed)
             && keep("review", project)
-            && now.is_none_or(|current| {
-                !matches!(current.state, State::NeedsReview | State::Failed)
-            })
+            && now
+                .is_none_or(|current| !matches!(current.state, State::NeedsReview | State::Failed))
+            && let Some(value) = item("review", &ticket.task_id, None)
         {
-            if let Some(value) = item("review", &ticket.task_id, None) {
-                patch.insert(format!("review:{}", ticket.task_id), value);
-            }
+            patch.insert(format!("review:{}", ticket.task_id), value);
         }
     }
     patch
@@ -312,15 +310,8 @@ async fn finish(
     } = delivery;
     let urgent_json = Value::Array(urgent_items);
     if let Some(event) = urgent {
-        let targets = immediate_urgent(
-            &db,
-            &desk,
-            after,
-            event,
-            &urgent_json,
-            hint.as_deref(),
-        )
-        .await?;
+        let targets =
+            immediate_urgent(&db, &desk, after, event, &urgent_json, hint.as_deref()).await?;
         super::deliver::deliver(state, env, db, keys, targets);
         return Ok(());
     }
@@ -339,7 +330,7 @@ async fn finish(
     Ok(())
 }
 
-pub(super) async fn notify(
+pub(in crate::service) async fn notify(
     state: &worker::State,
     env: &Env,
     before: &Desk,

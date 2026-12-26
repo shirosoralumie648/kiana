@@ -14,8 +14,7 @@ const SUCCESS_LEGACY: &str =
 const SUCCESS_DEVICE: &str = "UPDATE pm_push_device SET last_delivered_at=?, failure_count=0 WHERE session_digest=? AND endpoint=?";
 const DELETE_LEGACY: &str = "DELETE FROM pm_push WHERE session_digest=? AND endpoint=?";
 const DELETE_DEVICE: &str = "DELETE FROM pm_push_device WHERE session_digest=? AND endpoint=?";
-const FAILURE_LEGACY: &str =
-    "UPDATE pm_push SET last_failure_at=?, failure_count=failure_count+1 WHERE session_digest=? AND endpoint=?";
+const FAILURE_LEGACY: &str = "UPDATE pm_push SET last_failure_at=?, failure_count=failure_count+1 WHERE session_digest=? AND endpoint=?";
 const FAILURE_DEVICE: &str = "UPDATE pm_push_device SET last_failure_at=?, failure_count=failure_count+1 WHERE session_digest=? AND endpoint=?";
 const ALERT_LEGACY: &str = "INSERT INTO account_security_events(account_id,at_ms,kind,object_id)
     SELECT b.account_id,?,'push_failing','browser' FROM pm_push p
@@ -27,13 +26,7 @@ const ALERT_DEVICE: &str = "INSERT INTO account_security_events(account_id,at_ms
 
 pub(super) async fn send_ref(db: &D1Database, keys: &Keys, targets: Vec<Target>) {
     futures::future::join_all(targets.into_iter().map(|target| async move {
-        let delivery = wake(
-            &target.endpoint,
-            &keys.secret,
-            &keys.public,
-            &keys.subject,
-        )
-        .await;
+        let delivery = wake(&target.endpoint, &keys.secret, &keys.public, &keys.subject).await;
         crate::service::ops::dependency(
             crate::service::ops::Dependency::Push,
             delivery
@@ -47,18 +40,30 @@ pub(super) async fn send_ref(db: &D1Database, keys: &Keys, targets: Vec<Target>)
         ];
         match delivery {
             Ok(status) if (200..300).contains(&status) => {
-                let sql = if trusted { SUCCESS_DEVICE } else { SUCCESS_LEGACY };
+                let sql = if trusted {
+                    SUCCESS_DEVICE
+                } else {
+                    SUCCESS_LEGACY
+                };
                 let mut bind = vec![ms(now())];
                 bind.extend(args);
                 let _ = run(db, sql, &bind).await;
             }
             Ok(404 | 410) => {
-                let sql = if trusted { DELETE_DEVICE } else { DELETE_LEGACY };
+                let sql = if trusted {
+                    DELETE_DEVICE
+                } else {
+                    DELETE_LEGACY
+                };
                 let _ = run(db, sql, &args).await;
             }
             _ => {
                 let at = ms(now());
-                let sql = if trusted { FAILURE_DEVICE } else { FAILURE_LEGACY };
+                let sql = if trusted {
+                    FAILURE_DEVICE
+                } else {
+                    FAILURE_LEGACY
+                };
                 let mut bind = vec![at.clone()];
                 bind.extend(args.iter().cloned());
                 let _ = run(db, sql, &bind).await;

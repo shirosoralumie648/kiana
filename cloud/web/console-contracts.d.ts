@@ -42,5 +42,7 @@ export interface DeviceHistoryRow {
   lastSeenAt: number|null;
   revokedAt: number|null;
   expiresSoon: boolean;
+  ready: boolean;
+  readyReason: string|null;
   canAccept: boolean;
 }

@@ -81,7 +81,8 @@ pub async fn identify(
             return Ok(user);
         }
     }
-    if req.method() == Method::Get && req.path() == "/api/pm/push"
+    if req.method() == Method::Get
+        && req.path() == "/api/pm/push"
         && let Some(token) = cookie(req, PUSH_COOKIE)?
     {
         let user: Option<Principal> = one(db,
@@ -475,7 +476,13 @@ mod console_redirect_tests {
 
     #[test]
     fn console_oauth_returns_only_to_known_local_paths() {
-        for valid in ["/", "/usage?period=7d#details", "/pm#needs", "/pair", "/ticket?id=task-1"] {
+        for valid in [
+            "/",
+            "/usage?period=7d#details",
+            "/pm#needs",
+            "/pair",
+            "/ticket?id=task-1",
+        ] {
             assert_eq!(console_return(valid), Some(valid));
         }
         for bad in [

@@ -6,6 +6,8 @@ use serde_json::{Map, Value, json};
 
 pub const SEARCH_MAX_USES: u32 = 100;
 
+// `payload` 里有用户的对话，正式程序不提供打印它的办法，只有测试能打印。
+#[cfg_attr(test, derive(Debug))]
 pub struct Prepared {
     pub endpoint: String,
     pub payload: Value,
@@ -75,9 +77,7 @@ fn inline_only(tools: &Value) -> bool {
 
 fn field_text(value: &Value, max: usize) -> bool {
     value.as_str().is_some_and(|text| {
-        !text.is_empty()
-            && text.chars().count() <= max
-            && !text.chars().any(char::is_control)
+        !text.is_empty() && text.chars().count() <= max && !text.chars().any(char::is_control)
     })
 }
 
@@ -94,9 +94,7 @@ fn domains(value: &Value) -> bool {
                 item.as_str().is_some_and(|domain| {
                     !domain.is_empty()
                         && domain.len() <= 253
-                        && !domain
-                            .chars()
-                            .any(|c| c.is_whitespace() || c.is_control())
+                        && !domain.chars().any(|c| c.is_whitespace() || c.is_control())
                 })
             })
     })
@@ -130,7 +128,9 @@ fn openai_location(value: &Value) -> bool {
         return false;
     };
     if obj.get("type").and_then(Value::as_str) != Some("approximate")
-        || obj.keys().any(|key| !matches!(key.as_str(), "type" | "approximate"))
+        || obj
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "approximate"))
     {
         return false;
     }
@@ -255,9 +255,10 @@ fn responses_tools(body: &mut Object, limit: Option<u32>) -> Result<ToolScan, Re
                         return Err(Reject::ToolDenied);
                     }
                 }
-                if obj.get("search_context_size").is_some_and(|value| {
-                    !matches!(value.as_str(), Some("low" | "medium" | "high"))
-                }) {
+                if obj
+                    .get("search_context_size")
+                    .is_some_and(|value| !matches!(value.as_str(), Some("low" | "medium" | "high")))
+                {
                     return Err(Reject::ToolDenied);
                 }
                 if obj
@@ -520,10 +521,13 @@ mod tests {
     }
 
     fn search_model(api: &str) -> Model {
-        serde_json::from_value(json!({"id":"one","name":"One","api":api,"maxTokens":40,"contextWindow":48,
+        serde_json::from_value(
+            json!({"id":"one","name":"One","api":api,"maxTokens":40,"contextWindow":48,
             "cost":{"input":0,"output":0},"webSearch":true,"searchCostPer1000":10,
             "endpoint":"https://test.example/v1beta/models/private:generateContent",
-            "secret":"MODEL_KEY_LOCAL"})).unwrap()
+            "secret":"MODEL_KEY_LOCAL"}),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -542,8 +546,12 @@ mod tests {
             .is_err()
         );
         assert!(
-            m.prepare(r, json!({"contents":[{}],"tools":[{"fileSearch":{}}]}), None)
-                .is_err()
+            m.prepare(
+                r,
+                json!({"contents":[{}],"tools":[{"fileSearch":{}}]}),
+                None
+            )
+            .is_err()
         );
         assert_eq!(request.payload["generationConfig"]["maxOutputTokens"], 2);
         assert!(
@@ -760,12 +768,14 @@ mod tests {
                 .unwrap_err(),
             Reject::ToolDenied
         );
+    }
 
     #[test]
     fn search_parameters_are_validated_and_duplicate_search_tools_are_rejected() {
         let messages = search_model(MESSAGES);
         let r = route("/v1/messages").unwrap();
-        let base = json!({"model":"one","max_tokens":8,"messages":[{"role":"user","content":"hi"}]});
+        let base =
+            json!({"model":"one","max_tokens":8,"messages":[{"role":"user","content":"hi"}]});
         let with_tool = |tool: Value| {
             let mut body = base.clone();
             body["tools"] = json!([tool]);
@@ -781,7 +791,9 @@ mod tests {
             json!({"type":"web_search_20250305","user_location":{"type":"exact","country":"US"}}),
         ] {
             assert_eq!(
-                messages.prepare(r, with_tool(bad.clone()), Some(5)).unwrap_err(),
+                messages
+                    .prepare(r, with_tool(bad.clone()), Some(5))
+                    .unwrap_err(),
                 Reject::ToolDenied,
                 "{bad}"
             );
@@ -791,12 +803,17 @@ mod tests {
             {"type":"web_search_20250305","name":"web_search"},
             {"type":"web_search_20250305","name":"web_search"}
         ]);
-        assert_eq!(messages.prepare(r, duplicate, Some(5)).unwrap_err(), Reject::Invalid);
+        assert_eq!(
+            messages.prepare(r, duplicate, Some(5)).unwrap_err(),
+            Reject::Invalid
+        );
         let blocked = messages
             .prepare(
                 r,
-                with_tool(json!({"type":"web_search_20250305","blocked_domains":["b.example"],
-                    "user_location":{"type":"approximate","country":"US","city":"Test"}})),
+                with_tool(
+                    json!({"type":"web_search_20250305","blocked_domains":["b.example"],
+                    "user_location":{"type":"approximate","country":"US","city":"Test"}}),
+                ),
                 Some(5),
             )
             .unwrap();
@@ -814,9 +831,7 @@ mod tests {
 
         let responses = search_model(RESPONSES);
         let r = route("/v1/responses").unwrap();
-        let responses_body = |tool: Value| {
-            json!({"model":"one","input":"hi","tools":[tool]})
-        };
+        let responses_body = |tool: Value| json!({"model":"one","input":"hi","tools":[tool]});
         for bad in [
             json!({"type":"web_search","filters":null}),
             json!({"type":"web_search","filters":{"blocked_domains":["b.example"]}}),
@@ -826,7 +841,9 @@ mod tests {
             json!({"type":"web_search_preview"}),
         ] {
             assert_eq!(
-                responses.prepare(r, responses_body(bad.clone()), Some(4)).unwrap_err(),
+                responses
+                    .prepare(r, responses_body(bad.clone()), Some(4))
+                    .unwrap_err(),
                 Reject::ToolDenied,
                 "{bad}"
             );
@@ -845,8 +862,10 @@ mod tests {
         let allowed = responses
             .prepare(
                 r,
-                responses_body(json!({"type":"web_search_2025_08_26","search_context_size":"high",
-                    "user_location":{"type":"approximate","approximate":{"country":"US"}}})),
+                responses_body(
+                    json!({"type":"web_search_2025_08_26","search_context_size":"high",
+                    "user_location":{"type":"approximate","approximate":{"country":"US"}}}),
+                ),
                 Some(4),
             )
             .unwrap();
@@ -865,7 +884,9 @@ mod tests {
             json!({"external_web_access":true}),
         ] {
             assert_eq!(
-                openai.prepare(r, openai_body(bad.clone()), Some(6)).unwrap_err(),
+                openai
+                    .prepare(r, openai_body(bad.clone()), Some(6))
+                    .unwrap_err(),
                 Reject::ToolDenied,
                 "{bad}"
             );
@@ -893,17 +914,27 @@ mod tests {
 
         let gemini = search_model(GEMINI);
         let r = route("/v1beta/models/one:generateContent").unwrap();
-        let gemini_body = |tools: Value| {
-            json!({"contents":[{"parts":[{"text":"hi"}]}],"tools":tools})
-        };
-        for bad in [
-            json!([{"google_search":{}},{"google_search":{}}]),
-            json!([{"google_search":{},"googleSearch":{}}]),
-            json!([{"google_search":{"search_types":["web"]}}]),
+        let gemini_body =
+            |tools: Value| json!({"contents":[{"parts":[{"text":"hi"}]}],"tools":tools});
+        for (bad, reason) in [
+            (
+                json!([{"google_search":{}},{"google_search":{}}]),
+                Reject::Invalid,
+            ),
+            (
+                json!([{"google_search":{},"googleSearch":{}}]),
+                Reject::Invalid,
+            ),
+            (
+                json!([{"google_search":{"search_types":["web"]}}]),
+                Reject::ToolDenied,
+            ),
         ] {
             assert_eq!(
-                gemini.prepare(r, gemini_body(bad.clone()), Some(3)).unwrap_err(),
-                Reject::Invalid,
+                gemini
+                    .prepare(r, gemini_body(bad.clone()), Some(3))
+                    .unwrap_err(),
+                reason,
                 "{bad}"
             );
         }
@@ -912,7 +943,9 @@ mod tests {
             .unwrap();
         assert_eq!(alias.search, Some(SearchPlan { max_uses: 3 }));
         assert_eq!(
-            gemini.prepare(r, gemini_body(json!([{"google_search":{}}])), None).unwrap_err(),
+            gemini
+                .prepare(r, gemini_body(json!([{"google_search":{}}])), None)
+                .unwrap_err(),
             Reject::SearchDisabled
         );
 

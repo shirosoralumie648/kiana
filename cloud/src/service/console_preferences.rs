@@ -90,16 +90,13 @@ pub(super) async fn route(
         &[user.account_id.as_str().into()],
     )
     .await?;
-    json(settings.unwrap_or_else(|| {
-        json!({"theme":null,"language":null,"setupHidden":0,"webSearchDisabled":0})
-    }))
+    json(settings.unwrap_or_else(
+        || json!({"theme":null,"language":null,"setupHidden":0,"webSearchDisabled":0}),
+    ))
 }
 
 /// 账号级联网搜索开关，没有记录时默认允许。
-pub(in crate::service) async fn web_search_disabled(
-    db: &D1Database,
-    account: &str,
-) -> Api<bool> {
+pub(in crate::service) async fn web_search_disabled(db: &D1Database, account: &str) -> Api<bool> {
     let value: Option<Value> = one(
         db,
         "SELECT web_search_disabled FROM console_preferences WHERE account_id=?",

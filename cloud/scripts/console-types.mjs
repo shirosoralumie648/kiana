@@ -35,7 +35,7 @@ const requestType = projection('RequestRow',requestFields,{
 const deviceType = projection('DeviceHistoryRow',deviceFields,{
   id:'string',name:'string',os:'string',online:'boolean',status:'"active"|"expired"|"revoked"',
   enrolledAt:'number',expiresAt:'number',lastSeenAt:nullable,revokedAt:nullable,
-  expiresSoon:'boolean',canAccept:'boolean',
+  expiresSoon:'boolean',ready:'boolean',readyReason:'string|null',canAccept:'boolean',
   ceiling:'{projects:string[],capabilities:string[],allowWrite:boolean,allowNetwork:boolean}'
 });
 const artifact = '// Generated from cloud/src/service/console_wire.rs. Run npm run console:types.\n'

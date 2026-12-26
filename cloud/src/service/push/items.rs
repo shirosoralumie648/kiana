@@ -6,7 +6,7 @@ use serde_json::Map;
 
 const RESOLVED_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
 
-fn safe_token(value: &str) -> bool {
+pub(super) fn safe_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 96
         && value
@@ -14,7 +14,7 @@ fn safe_token(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
-fn item(kind: &str, ticket_id: &str, request_id: Option<&str>) -> Option<Value> {
+pub(super) fn item(kind: &str, ticket_id: &str, request_id: Option<&str>) -> Option<Value> {
     if !matches!(kind, "approval" | "accepted" | "review") || !safe_token(ticket_id) {
         return None;
     }
@@ -52,7 +52,7 @@ pub(super) fn clean_items(raw: &str) -> Vec<Value> {
     values.iter().filter_map(clean_item).collect()
 }
 
-async fn store_resolved(
+pub(super) async fn store_resolved(
     db: &D1Database,
     desk: &str,
     at: u64,
@@ -82,7 +82,7 @@ async fn store_resolved(
     Ok(())
 }
 
-async fn clear_resolved(
+pub(super) async fn clear_resolved(
     db: &D1Database,
     desk: &str,
     after: &Desk,
@@ -115,7 +115,7 @@ fn item_key() -> &'static str {
     "(json_extract(value,'$.kind') || ':' || json_extract(value,'$.ticketId') || coalesce(':' || json_extract(value,'$.requestId'),''))"
 }
 
-async fn prune_deferred(
+pub(super) async fn prune_deferred(
     db: &D1Database,
     desk: &str,
     at: u64,

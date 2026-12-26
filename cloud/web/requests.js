@@ -60,11 +60,11 @@ function rowView(row) {
     search.value = row.id;
     void openDetail(row.id);
   });
-  const search = !row.searchRequested ? '—'
+  const searches = !row.searchRequested ? '—'
     : row.searchUses == null ? '次数未知' : `${count(row.searchUses)} 次`;
   return [
     link,time(row.startedAt),row.model,row.api,row.deviceId ?? '—',
-    labels[row.finish] ?? '未知',duration(row.firstOutputMs),duration(row.elapsedMs),search
+    labels[row.finish] ?? '未知',duration(row.firstOutputMs),duration(row.elapsedMs),searches
   ];
 }
 

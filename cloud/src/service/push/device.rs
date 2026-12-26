@@ -183,11 +183,7 @@ pub(super) async fn trust(ctx: TrustContext<'_>, input: TrustInput) -> Api<Trust
         db,
         "SELECT count(*) AS n FROM pm_push_device
         WHERE account_id=? AND expires_at>? AND endpoint<>?",
-        &[
-            user.account_id.as_str().into(),
-            ms(at),
-            url.as_str().into(),
-        ],
+        &[user.account_id.as_str().into(), ms(at), url.as_str().into()],
     )
     .await?;
     if count.is_some_and(|row| row.n >= 8) {
@@ -255,7 +251,6 @@ pub(super) async fn trust(ctx: TrustContext<'_>, input: TrustInput) -> Api<Trust
 
 pub(super) struct Revoked {
     pub(super) session_digest: String,
-    pub(super) endpoint: String,
 }
 
 #[derive(Deserialize)]
@@ -288,12 +283,7 @@ async fn remove(
         db,
         "INSERT INTO account_security_events(account_id,at_ms,kind,object_id)
         VALUES (?,?,?,?)",
-        &[
-            account.into(),
-            ms(now()),
-            "push_revoked".into(),
-            id.into(),
-        ],
+        &[account.into(), ms(now()), "push_revoked".into(), id.into()],
     )
     .await?;
     Ok(())
@@ -312,11 +302,7 @@ pub(super) async fn revoke(
         db,
         "SELECT session_digest,endpoint FROM pm_push_device
         WHERE id=? AND account_id=? AND desk=?",
-        &[
-            id.into(),
-            user.account_id.as_str().into(),
-            desk.into(),
-        ],
+        &[id.into(), user.account_id.as_str().into(), desk.into()],
     )
     .await?;
     let found = found.ok_or(NOT_FOUND)?;
@@ -331,7 +317,6 @@ pub(super) async fn revoke(
     .await?;
     Ok(Revoked {
         session_digest: found.session_digest,
-        endpoint: found.endpoint,
     })
 }
 
@@ -371,7 +356,6 @@ pub(super) async fn revoke_current(
     .await?;
     Ok(Some(Revoked {
         session_digest: session_digest.into(),
-        endpoint: found.endpoint,
     }))
 }
 
@@ -386,11 +370,7 @@ struct DeviceRow {
     last_delivered_at: Option<u64>,
 }
 
-pub(super) async fn list(
-    db: &D1Database,
-    account: &str,
-    current: Option<&str>,
-) -> Api<Vec<Value>> {
+pub(super) async fn list(db: &D1Database, account: &str, current: Option<&str>) -> Api<Vec<Value>> {
     let rows: Vec<DeviceRow> = stmt(
         db,
         "SELECT id,name,platform,created_at,last_used_at,expires_at,last_delivered_at

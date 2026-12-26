@@ -179,9 +179,7 @@ async fn settle(db: &D1Database, id: &str, model: &Model, end: End) -> Api<()> {
     } else {
         SearchOutcome::Aborted
     };
-    let uses = end
-        .meter
-        .search_uses(model, end.search_requested, outcome);
+    let uses = end.meter.search_uses(model, end.search_requested, outcome);
     let search_cost = uses.and_then(|uses| end.meter.search_cost_micros(uses, model));
     let tokens = (end.status == 200)
         .then(|| end.meter.cost_micros(model))

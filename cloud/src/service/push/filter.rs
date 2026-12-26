@@ -35,7 +35,7 @@ impl Prefs {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Filters {
     approval: Option<bool>,
@@ -47,22 +47,6 @@ pub(super) struct Filters {
     quiet_end: Option<i64>,
     quiet_offset: Option<i64>,
     urgent_exempt: Option<bool>,
-}
-
-impl Default for Filters {
-    fn default() -> Self {
-        Self {
-            approval: None,
-            accepted: None,
-            review: None,
-            projects: None,
-            quiet_enabled: None,
-            quiet_start: None,
-            quiet_end: None,
-            quiet_offset: None,
-            urgent_exempt: None,
-        }
-    }
 }
 
 #[derive(Deserialize)]
