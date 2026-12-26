@@ -6,9 +6,10 @@ mod resume_api;
 use super::*;
 
 use super::work_lifecycle::{WorkLaunch, work_store_subagent_error};
+use crate::subagent::runtime;
 
 impl Core {
-    fn subagent_sandbox_snapshot(&self) -> Option<crate::subagent::runtime::SandboxSnapshot> {
+    pub(super) fn subagent_sandbox_snapshot(&self) -> Option<runtime::SandboxSnapshot> {
         if self.remote_tools.is_some() {
             return None;
         }
@@ -19,7 +20,7 @@ impl Core {
         let parent_source_cwd = execution.cwd().to_path_buf();
         let apply_patch = kiana_tools::apply_patch::ApplyPatchToolOptions::default()
             .with_settings(&self.apply_patch_settings());
-        Some(crate::subagent::runtime::SandboxSnapshot {
+        Some(runtime::SandboxSnapshot {
             execution,
             launch: resolution.launch,
             shell_blocked,

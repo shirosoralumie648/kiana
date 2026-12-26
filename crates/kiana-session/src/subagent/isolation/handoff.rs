@@ -10,11 +10,13 @@ mod ops;
 mod store;
 mod view;
 
+pub(crate) use apply::{CHECK_TIMEOUT, CheckOutcome, MergeCheckRequest, tail_text};
 pub(crate) use ops::{
     HandoffScope, execute_tasks_subcommand, isolation_outcome_notice, maybe_auto_apply,
 };
 pub(crate) use store::{
-    HandoffSidecar, SIDECAR_VERSION, remove_handoff_sidecar, save_handoff_sidecar,
+    HandoffSidecar, SIDECAR_VERSION, remove_handoff_sidecar,
+    save_handoff_sidecar_preserving_baseline,
 };
 pub(crate) use view::{format_pending_isolated_section, list_pending_isolated_copies};
 
