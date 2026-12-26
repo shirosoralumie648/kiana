@@ -64,10 +64,10 @@ impl AccountRegistry {
     /// 移除账号元数据（注册回滚用）。
     pub fn remove_account(&mut self, account_id: &str) -> Option<AccountRecord> {
         let removed = self.accounts.shift_remove(account_id);
-        if let Some(record) = &removed {
-            if self.defaults.get(&record.provider_id).map(String::as_str) == Some(account_id) {
-                self.defaults.shift_remove(&record.provider_id);
-            }
+        if let Some(record) = &removed
+            && self.defaults.get(&record.provider_id).map(String::as_str) == Some(account_id)
+        {
+            self.defaults.shift_remove(&record.provider_id);
         }
         removed
     }

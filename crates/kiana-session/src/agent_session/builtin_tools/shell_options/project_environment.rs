@@ -30,12 +30,13 @@ pub(super) fn prepare(
         if let Some(problem) = problem {
             return Err(tool_error(problem));
         }
-        if let Some(bin) = selected_bin(&environment, runtime) {
-            if checks_program(runtime, &program) && !provides_program(bin, &program) {
-                return Err(tool_error(format!(
-                    "The selected project runtime does not provide {program}. Install it in the project environment before retrying."
-                )));
-            }
+        if let Some(bin) = selected_bin(&environment, runtime)
+            && checks_program(runtime, &program)
+            && !provides_program(bin, &program)
+        {
+            return Err(tool_error(format!(
+                "The selected project runtime does not provide {program}. Install it in the project environment before retrying."
+            )));
         }
         apply_environment(context, &environment)
     })

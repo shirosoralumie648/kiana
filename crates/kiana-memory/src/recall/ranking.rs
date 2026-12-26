@@ -281,9 +281,7 @@ pub(super) fn rank_documents<'a>(
         if !documents.iter().any(|document| document.path_bonus > 0.0) {
             return Vec::new();
         }
-        for weight in &mut plan.term_weights {
-            *weight = 0.0;
-        }
+        plan.term_weights.fill(0.0);
     }
     for (term, &index) in &plan.terms {
         let absent = document_frequencies[index] == 0;

@@ -26,10 +26,10 @@ impl Ui {
                 let sandbox = panel_commands::format_sandbox_status(&self.session.sandbox_status());
                 self.feed.note(false, format!("{policy}\n\n{sandbox}"));
             }
-            _ => match self.session.permissions_command(args) {
-                Ok(text) => self.feed.note(false, text),
-                Err(error) => return Err(error),
-            },
+            _ => {
+                let text = self.session.permissions_command(args)?;
+                self.feed.note(false, text)
+            }
         }
         Ok(())
     }

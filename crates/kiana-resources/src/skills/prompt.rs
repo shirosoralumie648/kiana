@@ -178,14 +178,6 @@ pub fn format_skill_definitions_for_prompt_with_missing(
     render_definitions_with_missing(&visible, reader, budget_chars, missing_for).0
 }
 
-pub(super) fn render_definitions(
-    visible: &[&SkillDefinition],
-    reader: SkillReader,
-    budget_chars: usize,
-) -> (String, Vec<usize>) {
-    render_definitions_with_missing(visible, reader, budget_chars, |_| Vec::new())
-}
-
 pub(super) fn render_definitions_with_missing(
     visible: &[&SkillDefinition],
     reader: SkillReader,

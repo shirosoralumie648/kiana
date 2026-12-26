@@ -292,10 +292,10 @@ pub(crate) fn extra_string(
     keys: &[&str],
 ) -> Option<String> {
     for key in keys {
-        if let Some(text) = extra.get(*key).and_then(serde_json::Value::as_str) {
-            if !text.trim().is_empty() {
-                return Some(text.trim().to_string());
-            }
+        if let Some(text) = extra.get(*key).and_then(serde_json::Value::as_str)
+            && !text.trim().is_empty()
+        {
+            return Some(text.trim().to_string());
         }
     }
     None

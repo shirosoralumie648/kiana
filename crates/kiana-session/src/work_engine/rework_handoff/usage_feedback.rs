@@ -70,13 +70,6 @@ pub(crate) enum FeedbackHandling {
 }
 
 impl FeedbackHandling {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::RecordOnly => "record_only",
-            Self::RequestRework => "request_rework",
-        }
-    }
-
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::RecordOnly => "只记录",

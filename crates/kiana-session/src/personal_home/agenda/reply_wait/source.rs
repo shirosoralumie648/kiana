@@ -205,10 +205,10 @@ impl SourceView {
         if !same_address(&self.account, &wait.account) {
             return Err("来源账号与等待账号不一致".into());
         }
-        if let Some(thread) = &self.thread_id {
-            if thread != &wait.thread_id {
-                return Err("来源线程与等待线程不一致".into());
-            }
+        if let Some(thread) = &self.thread_id
+            && thread != &wait.thread_id
+        {
+            return Err("来源线程与等待线程不一致".into());
         }
         if let Some(error) = &self.error {
             return Err(describe_error(error));
@@ -309,7 +309,7 @@ pub(super) fn read_source(path: &str) -> SourceView {
     if meta.len() > SOURCE_BYTES {
         return SourceView::failed("来源文件超过 2 MiB 上限");
     }
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(_) => return SourceView::failed("无法读取来源文件（不存在或不可读）"),
     };
@@ -331,11 +331,11 @@ pub(super) fn parse_source_bytes(bytes: &[u8]) -> SourceView {
     if trimmed.is_empty() {
         return SourceView::failed("来源格式无法识别");
     }
-    if let Ok(mut snapshot) = serde_json::from_str::<SourceSnapshot>(trimmed) {
-        if snapshot.kind.is_none() {
-            let messages = std::mem::take(&mut snapshot.messages);
-            return SourceView::from_sync(snapshot, messages);
-        }
+    if let Ok(mut snapshot) = serde_json::from_str::<SourceSnapshot>(trimmed)
+        && snapshot.kind.is_none()
+    {
+        let messages = std::mem::take(&mut snapshot.messages);
+        return SourceView::from_sync(snapshot, messages);
     }
     let mut sync: Option<SourceSnapshot> = None;
     let mut messages = Vec::new();

@@ -244,17 +244,17 @@ impl AccountBindingRuntime {
         scope_id: &str,
         provider_id: &str,
     ) -> Result<ScopeBindingView, AccountError> {
-        if let Some(existing) = self.binding(scope_id, provider_id) {
-            if existing.policy != BindingPolicy::FollowDefault {
-                let from = match &existing.policy {
-                    BindingPolicy::Fixed { account_id } => Some(account_id.clone()),
-                    BindingPolicy::FollowDefault => None,
-                };
-                return Err(AccountError::ExplicitConsentRequired {
-                    from,
-                    to: "默认账号".to_string(),
-                });
-            }
+        if let Some(existing) = self.binding(scope_id, provider_id)
+            && existing.policy != BindingPolicy::FollowDefault
+        {
+            let from = match &existing.policy {
+                BindingPolicy::Fixed { account_id } => Some(account_id.clone()),
+                BindingPolicy::FollowDefault => None,
+            };
+            return Err(AccountError::ExplicitConsentRequired {
+                from,
+                to: "默认账号".to_string(),
+            });
         }
         let binding = ScopeBinding {
             scope_id: scope_id.to_string(),
@@ -347,11 +347,11 @@ impl AccountBindingRuntime {
         scope_id: &str,
         provider_id: &str,
     ) -> Result<String, AccountError> {
-        if let Some(binding) = self.binding(scope_id, provider_id) {
-            if let BindingPolicy::Fixed { account_id } = &binding.policy {
-                self.require_account(provider_id, account_id)?;
-                return Ok(account_id.clone());
-            }
+        if let Some(binding) = self.binding(scope_id, provider_id)
+            && let BindingPolicy::Fixed { account_id } = &binding.policy
+        {
+            self.require_account(provider_id, account_id)?;
+            return Ok(account_id.clone());
         }
         self.registry
             .default_account_id(provider_id)

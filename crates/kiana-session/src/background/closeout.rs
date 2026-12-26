@@ -391,11 +391,6 @@ impl SessionCloseout {
             Some(policy) => policy.permission(self.expires_at_ms),
         }
     }
-
-    /// 此刻是否允许启动新的付费调用（未考虑剩余额度）。
-    pub fn allows_new_paid_calls(&self, now_ms: u64) -> bool {
-        self.permission().allows_new_paid_calls(now_ms)
-    }
 }
 
 /// 收尾时列出的单个后台任务。
@@ -504,9 +499,7 @@ pub(crate) fn closeout_blocks_launch(
     if !source.may_incur_charges() {
         return None;
     }
-    let Some(state) = closeout else {
-        return None;
-    };
+    let state = closeout?;
     let permission = state.permission();
     if !permission.allows_new_paid_calls(now_ms) {
         let policy = state

@@ -231,15 +231,15 @@ impl Core {
                 _ => {}
             }
         }
-        if let Some(budget) = self.agent.budget() {
-            if let Some(reason) = lock(&budget).stop_reason() {
-                return match reason {
-                    kiana_agent_core::budget::BudgetStopReason::TurnCapped => {
-                        ("turn_limit", "turn budget exhausted".to_string())
-                    }
-                    _ => ("budget_limit", "budget exhausted".to_string()),
-                };
-            }
+        if let Some(budget) = self.agent.budget()
+            && let Some(reason) = lock(&budget).stop_reason()
+        {
+            return match reason {
+                kiana_agent_core::budget::BudgetStopReason::TurnCapped => {
+                    ("turn_limit", "turn budget exhausted".to_string())
+                }
+                _ => ("budget_limit", "budget exhausted".to_string()),
+            };
         }
         if self.agent_run_abort_requested.load(Ordering::SeqCst) {
             return ("cancelled", "run cancelled".to_string());

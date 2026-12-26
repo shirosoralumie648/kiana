@@ -74,8 +74,7 @@ use kiana_config::settings::ShellSettings;
 use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::shell::{
     CommandTransport, ComposeShellScriptOptions, ShellConfig, ShellConfigError, ShellCwdState,
-    compose_shell_script, get_shell_config, get_shell_env, kill_process_tree, shell_argv,
-    shell_quote,
+    compose_shell_script, get_shell_config, get_shell_env, shell_argv, shell_quote,
 };
 pub use kiana_ext_api::tool_result::{
     BashExecOptions, BashExecResult, BashExecutionStatus, BashOperations,
@@ -881,7 +880,7 @@ impl BashOperations for LocalShellOperations {
                 )
             };
             let mut cleanup = ChildCleanupGuard::new(child);
-            let pid = cleanup.child_mut().id();
+            let _pid = cleanup.child_mut().id();
 
             if command_from_stdin && let Some(mut stdin) = cleanup.child_mut().stdin.take() {
                 let command =

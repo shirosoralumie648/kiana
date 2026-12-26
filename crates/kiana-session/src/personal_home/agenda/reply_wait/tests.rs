@@ -1,5 +1,6 @@
 use super::check::{
-    add_at, cancel_at, check_at, command_at, reschedule_at, set_prefer_at, trigger_candidates,
+    add_at, cancel_at, check_at, command_at, poll_at, reschedule_at, set_prefer_at,
+    trigger_candidates,
 };
 use super::display::{format_notice, format_report};
 use super::source::parse_source_bytes;

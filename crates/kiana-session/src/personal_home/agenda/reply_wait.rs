@@ -6,7 +6,7 @@ use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 mod check;
 mod display;
 mod source;
-pub(super) use check::{command, poll_at};
+pub(super) use check::command;
 pub(super) use display::list;
 
 const FILE: &str = "personal-reply-waits.json";
@@ -193,12 +193,12 @@ fn valid_source(value: &str) -> bool {
 
 fn address(raw: &str) -> &str {
     let raw = raw.trim();
-    if let Some(start) = raw.rfind('<') {
-        if let Some(end) = raw[start + 1..].find('>') {
-            let inner = raw[start + 1..start + 1 + end].trim();
-            if !inner.is_empty() {
-                return inner;
-            }
+    if let Some(start) = raw.rfind('<')
+        && let Some(end) = raw[start + 1..].find('>')
+    {
+        let inner = raw[start + 1..start + 1 + end].trim();
+        if !inner.is_empty() {
+            return inner;
         }
     }
     raw

@@ -145,9 +145,7 @@ fn restart_draft_from_branch(branch: &[SessionEntry]) -> Option<InterruptedResta
                 return None;
             }
             last_message = custom.data.as_ref()?.as_str();
-            if last_message.is_none() {
-                return None;
-            }
+            last_message?;
         } else if custom.custom_type == RESTART_DRAFT
             && let Some(last_msg) = last_message
         {
@@ -265,7 +263,7 @@ impl AgentSession {
         let Some(last) = branch.iter().rfind(|e| e.message().is_some()) else {
             return false;
         };
-        dismissed_after(&branch, &last.id())
+        dismissed_after(&branch, last.id())
     }
 
     pub fn interruption_auto_budget_ok(&self, task: &InterruptedTask) -> bool {

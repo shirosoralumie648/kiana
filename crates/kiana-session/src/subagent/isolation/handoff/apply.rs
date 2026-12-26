@@ -437,10 +437,10 @@ fn describe_patch_files(patch: &[u8], stderr: &str) -> String {
                 if rest != "/dev/null" {
                     files.insert(rest.to_string());
                 }
-            } else if let Some(rest) = line.strip_prefix("diff --git a/") {
-                if let Some(name) = rest.split(" b/").next() {
-                    files.insert(name.to_string());
-                }
+            } else if let Some(rest) = line.strip_prefix("diff --git a/")
+                && let Some(name) = rest.split(" b/").next()
+            {
+                files.insert(name.to_string());
             }
         }
     }

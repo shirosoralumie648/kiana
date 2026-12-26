@@ -213,14 +213,13 @@ pub(super) fn python_project(workspace: &Path, directory: &Path) -> PythonProjec
             in_poetry = line == "[tool.poetry]";
             continue;
         }
-        if in_poetry {
-            if let Some(rest) = line.strip_prefix("name") {
-                if let Some((_, value)) = rest.split_once('=') {
-                    let value = value.trim().trim_matches('"').trim_matches('\'');
-                    if !value.is_empty() {
-                        poetry_name = Some(value.to_owned());
-                    }
-                }
+        if in_poetry
+            && let Some(rest) = line.strip_prefix("name")
+            && let Some((_, value)) = rest.split_once('=')
+        {
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            if !value.is_empty() {
+                poetry_name = Some(value.to_owned());
             }
         }
     }
@@ -242,17 +241,17 @@ pub(super) fn venv_python_version(root: &Path) -> Option<String> {
             continue;
         };
         let key = key.trim().to_ascii_lowercase();
-        if key == "version" || key == "version_info" {
-            if let Some((version, fields)) = find_version(value.trim()) {
-                let mut parts = vec![version[0].to_string()];
-                if fields > 1 {
-                    parts.push(version[1].to_string());
-                }
-                if fields > 2 {
-                    parts.push(version[2].to_string());
-                }
-                return Some(parts.join("."));
+        if (key == "version" || key == "version_info")
+            && let Some((version, fields)) = find_version(value.trim())
+        {
+            let mut parts = vec![version[0].to_string()];
+            if fields > 1 {
+                parts.push(version[1].to_string());
             }
+            if fields > 2 {
+                parts.push(version[2].to_string());
+            }
+            return Some(parts.join("."));
         }
     }
     None
@@ -365,19 +364,19 @@ fn gradle_java_version(text: &str) -> Option<String> {
             }
         }
         for prefix in ["sourceCompatibility", "targetCompatibility"] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                if let Some((_, value)) = rest.split_once('=') {
-                    let value = value.trim();
-                    if let Some(version) = value.strip_prefix("JavaVersion.VERSION_") {
-                        return Some(
-                            version
-                                .trim_matches('"')
-                                .trim_matches('\'')
-                                .replace('_', "."),
-                        );
-                    }
-                    return Some(value.trim_matches('"').trim_matches('\'').to_owned());
+            if let Some(rest) = line.strip_prefix(prefix)
+                && let Some((_, value)) = rest.split_once('=')
+            {
+                let value = value.trim();
+                if let Some(version) = value.strip_prefix("JavaVersion.VERSION_") {
+                    return Some(
+                        version
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .replace('_', "."),
+                    );
                 }
+                return Some(value.trim_matches('"').trim_matches('\'').to_owned());
             }
         }
     }
@@ -392,16 +391,16 @@ pub(super) fn java_declaration(workspace: &Path, directory: &Path) -> Option<Jav
             if line.starts_with('#') {
                 continue;
             }
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == "java" {
-                    let requested = value.trim().trim_matches('"').trim_matches('\'').to_owned();
-                    if !requested.is_empty() {
-                        return Some(JavaDeclaration {
-                            invalid: !valid_token(&requested),
-                            requested,
-                            source: ".sdkmanrc".into(),
-                        });
-                    }
+            if let Some((key, value)) = line.split_once('=')
+                && key.trim() == "java"
+            {
+                let requested = value.trim().trim_matches('"').trim_matches('\'').to_owned();
+                if !requested.is_empty() {
+                    return Some(JavaDeclaration {
+                        invalid: !valid_token(&requested),
+                        requested,
+                        source: ".sdkmanrc".into(),
+                    });
                 }
             }
         }
@@ -417,14 +416,14 @@ pub(super) fn java_declaration(workspace: &Path, directory: &Path) -> Option<Jav
     }
     for name in ["build.gradle", "build.gradle.kts"] {
         let path = directory.join(name);
-        if let Some(text) = read_limited(workspace, &path, TEXT_LIMIT) {
-            if let Some(requested) = gradle_java_version(&text) {
-                return Some(JavaDeclaration {
-                    invalid: !valid_token(&requested),
-                    requested,
-                    source: name.into(),
-                });
-            }
+        if let Some(text) = read_limited(workspace, &path, TEXT_LIMIT)
+            && let Some(requested) = gradle_java_version(&text)
+        {
+            return Some(JavaDeclaration {
+                invalid: !valid_token(&requested),
+                requested,
+                source: name.into(),
+            });
         }
     }
     let pom = directory.join("pom.xml");

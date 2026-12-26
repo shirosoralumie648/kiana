@@ -43,19 +43,18 @@ impl InstallRoots {
 
     pub fn from_environment() -> Self {
         let home = dirs::home_dir();
-        let mut roots = Self::default();
-        roots.node_roots = node_roots(home.as_deref());
-        roots.python_roots = python_roots(home.as_deref());
-        roots.conda_env_dirs = conda_env_dirs(home.as_deref());
-        roots.conda_current =
-            env_dir("CONDA_PREFIX").filter(|path| path.join("conda-meta").is_dir());
-        roots.poetry_env_dirs = poetry_env_dirs(home.as_deref());
-        roots.rust_roots = rust_roots(home.as_deref());
-        roots.go_roots = go_roots(home.as_deref());
-        roots.go_current = go_current(home.as_deref());
-        roots.java_roots = java_roots(home.as_deref());
-        roots.java_current = java_current();
-        roots
+        Self {
+            node_roots: node_roots(home.as_deref()),
+            python_roots: python_roots(home.as_deref()),
+            conda_env_dirs: conda_env_dirs(home.as_deref()),
+            conda_current: env_dir("CONDA_PREFIX").filter(|path| path.join("conda-meta").is_dir()),
+            poetry_env_dirs: poetry_env_dirs(home.as_deref()),
+            rust_roots: rust_roots(home.as_deref()),
+            go_roots: go_roots(home.as_deref()),
+            go_current: go_current(home.as_deref()),
+            java_roots: java_roots(home.as_deref()),
+            java_current: java_current(),
+        }
     }
 }
 
@@ -231,10 +230,10 @@ fn go_current(home: Option<&Path>) -> Vec<PathBuf> {
     if let Some(path) = env_dir("GOROOT").and_then(existing_dir) {
         roots.push(path);
     }
-    if let Some(path) = existing_dir(PathBuf::from("/usr/local/go")) {
-        if !roots.contains(&path) {
-            roots.push(path);
-        }
+    if let Some(path) = existing_dir(PathBuf::from("/usr/local/go"))
+        && !roots.contains(&path)
+    {
+        roots.push(path);
     }
     let _ = home;
     roots
@@ -445,8 +444,10 @@ pub(super) fn resolve_with(
             break;
         }
     }
-    let mut environment = ProjectEnvironment::default();
-    environment.envrc_present = found.envrc_present;
+    let mut environment = ProjectEnvironment {
+        envrc_present: found.envrc_present,
+        ..ProjectEnvironment::default()
+    };
     let python = python::resolve_python(
         &workspace,
         found.python.as_ref(),

@@ -328,14 +328,14 @@ fn sanitized_fallback(message: &str) -> String {
             "aizasy",
             "xoxb-",
             "xoxp-",
+            "api_key",
+            "apikey",
+            "token=",
+            "secret=",
+            "password=",
         ]
         .iter()
         .any(|p| tl.contains(p))
-        {
-            kept.push("***".to_string());
-        } else if ["api_key", "apikey", "token=", "secret=", "password="]
-            .iter()
-            .any(|p| tl.contains(p))
             || has_word(&tl, "key=")
         {
             kept.push("***".to_string());

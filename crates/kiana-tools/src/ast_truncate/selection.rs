@@ -149,10 +149,12 @@ impl Source<'_> {
         depth: usize,
         expand: bool,
     ) -> Option<Excerpt> {
-        if expand && depth < MAX_BLOCK_DEPTH && self.container_target(node).is_some() {
-            if let Some(excerpt) = self.compact_container(node, span, budget, depth) {
-                return Some(excerpt);
-            }
+        if expand
+            && depth < MAX_BLOCK_DEPTH
+            && self.container_target(node).is_some()
+            && let Some(excerpt) = self.compact_container(node, span, budget, depth)
+        {
+            return Some(excerpt);
         }
         if let Some(body) = body_of(node)
             && let Some(parts) = self.body_parts(body, span)

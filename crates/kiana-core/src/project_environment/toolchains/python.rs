@@ -70,10 +70,10 @@ fn python_bin_exists(bin: &Path) -> Option<()> {
 
 fn find_conda_env(roots: &InstallRoots, name: &str) -> Option<(PathBuf, PathBuf)> {
     for parent in &roots.conda_env_dirs {
-        if let Some((root, bin)) = managed_python_environment(&parent.join(name), false) {
-            if root.join("conda-meta").is_dir() {
-                return Some((root, bin));
-            }
+        if let Some((root, bin)) = managed_python_environment(&parent.join(name), false)
+            && root.join("conda-meta").is_dir()
+        {
+            return Some((root, bin));
         }
     }
     if let Some(current) = &roots.conda_current {
@@ -83,10 +83,8 @@ fn find_conda_env(roots: &InstallRoots, name: &str) -> Option<(PathBuf, PathBuf)
             .is_some_and(|value| {
                 value == name || (name == "base" && current.join("conda-meta").is_dir())
             });
-        if matches_name {
-            if let Some((root, bin)) = managed_python_environment(current, false) {
-                return Some((root, bin));
-            }
+        if matches_name && let Some((root, bin)) = managed_python_environment(current, false) {
+            return Some((root, bin));
         }
     }
     None

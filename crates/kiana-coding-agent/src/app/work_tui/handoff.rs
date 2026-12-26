@@ -245,12 +245,14 @@ fn assistant_text(extra: Option<&Extra>) -> String {
         .to_owned()
 }
 
+type Loading = tokio::task::JoinHandle<(String, Value, Extra)>;
+
 /// 工单交接卡的缓存、异步加载任务和“技术细节”开关，放在独立状态里避免撑大 `Ui`。
 #[derive(Default)]
 pub(super) struct Desk {
     pub(super) details: bool,
     pub(super) cache: BTreeMap<String, (Value, Extra)>,
-    tasks: BTreeMap<String, (Value, tokio::task::JoinHandle<(String, Value, Extra)>)>,
+    tasks: BTreeMap<String, (Value, Loading)>,
 }
 
 impl Desk {

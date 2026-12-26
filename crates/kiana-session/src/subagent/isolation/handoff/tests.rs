@@ -300,7 +300,9 @@ fn restart_keeps_copies_and_supports_diff_discard_and_tasks_commands() {
     let pending = list_pending_isolated_copies(&scope);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, "restart-copy");
-    assert!(pending[0].has_sidecar && pending[0].size_bytes > 0);
+    assert!(pending[0].size_bytes > 0);
+    let note = load_handoff_sidecar(&ws.ownership().state_dir, "restart-copy");
+    assert!(note.unwrap().is_some());
     let section = format_pending_isolated_section(&pending);
     assert!(section.contains("占用") && section.contains("/tasks apply restart-copy"));
 

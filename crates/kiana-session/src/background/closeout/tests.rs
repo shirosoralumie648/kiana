@@ -605,8 +605,8 @@ fn permission_window_and_remaining_budget_gate_launch() {
         CloseoutChoice::new(CloseoutPolicy::Continue).with_expires_at_ms(1_000),
         0,
     );
-    assert!(continue_until.allows_new_paid_calls(999));
-    assert!(!continue_until.allows_new_paid_calls(1_000));
+    assert!(continue_until.permission().allows_new_paid_calls(999));
+    assert!(!continue_until.permission().allows_new_paid_calls(1_000));
     assert!(closeout_blocks_launch(Some(&continue_until), ChargeSource::WorkBudget, 999).is_none());
     let expired = closeout_blocks_launch(Some(&continue_until), ChargeSource::WorkBudget, 1_000)
         .expect("expired permission blocks paid launch");

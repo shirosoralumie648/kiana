@@ -41,6 +41,7 @@ pub mod update_policy;
 
 pub use deep_link::{LinkResolution, PreselectTarget, resolve_link};
 pub use desktop_state::{DesktopStateError, DesktopStateV1, LayoutMode, WindowBounds};
+pub use kiana_core::tracing_init::init_stderr_tracing;
 pub use protocol::{
     ForegroundDelta, ForegroundSnapshot, ForegroundStateEngine, OperationMap, SyncStatus, UiError,
     protocol_ui_error,
@@ -87,4 +88,3 @@ mod tests {
         assert_send::<UpdateError>();
     }
 }
-pub use kiana_core::tracing_init::init_stderr_tracing;

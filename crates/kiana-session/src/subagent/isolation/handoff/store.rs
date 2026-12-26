@@ -59,13 +59,13 @@ pub(crate) fn save_handoff_sidecar(sidecar: &HandoffSidecar) -> Result<(), Hando
         )));
     }
     let dir = sidecar.state_dir.join("changes");
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-        if meta.file_type().is_symlink() {
-            return Err(HandoffError::Message(format!(
-                "refusing symlinked sidecar directory {}",
-                dir.display()
-            )));
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(HandoffError::Message(format!(
+            "refusing symlinked sidecar directory {}",
+            dir.display()
+        )));
     }
     std::fs::create_dir_all(&dir)?;
     let value = serde_json::to_value(sidecar)

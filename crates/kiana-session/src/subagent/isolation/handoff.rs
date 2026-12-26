@@ -37,10 +37,10 @@ pub(crate) fn ensure_subagents_excluded(repo_root: &Path) {
     if existing.lines().any(|entry| entry.trim() == line) {
         return;
     }
-    if let Some(parent) = exclude.parent() {
-        if parent.is_symlink() || std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
+    if let Some(parent) = exclude.parent()
+        && (parent.is_symlink() || std::fs::create_dir_all(parent).is_err())
+    {
+        return;
     }
     let mut text = existing;
     if !text.is_empty() && !text.ends_with('\n') {

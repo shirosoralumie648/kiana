@@ -75,7 +75,7 @@ async fn undo_checkpoint(
     let leaf = manager.get_leaf_id();
     if command
         .get("expectedLeafId")
-        .is_some_and(|v| v.as_str() != leaf.as_deref())
+        .is_some_and(|v| v.as_str() != leaf)
         || command
             .get("sessionId")
             .is_some_and(|v| v.as_str() != Some(session.session_id().as_str()))
@@ -88,7 +88,7 @@ async fn undo_checkpoint(
         .as_mut()
         .filter(|state| {
             state.session == session.session_id()
-                && state.rewind_leaf.as_deref() == leaf.as_deref()
+                && state.rewind_leaf.as_deref() == leaf
                 && state.id.as_str() == undo_id.unwrap_or_default()
         })
         .ok_or("这次撤销已经不能撤回了，请重新选择回退点。")?;
@@ -97,7 +97,7 @@ async fn undo_checkpoint(
     }
     if state.conversation {
         session
-            .undo_rewind_conversation(leaf.as_deref(), state.previous_leaf.as_deref())
+            .undo_rewind_conversation(leaf, state.previous_leaf.as_deref())
             .map_err(|e| e.to_string())?;
     }
     let code = !state.files.is_empty();
@@ -105,8 +105,7 @@ async fn undo_checkpoint(
         Ok(restored) => restored,
         Err(error) => {
             if state.conversation {
-                let _ = session
-                    .undo_rewind_conversation(state.previous_leaf.as_deref(), leaf.as_deref());
+                let _ = session.undo_rewind_conversation(state.previous_leaf.as_deref(), leaf);
             }
             return Err(error.to_string());
         }
@@ -155,7 +154,7 @@ pub(crate) async fn checkpoint_action(
     let mappings = session.branch_checkpoint_mappings();
     let mut undo = Vec::new();
     let result = if name == "list_checkpoints" {
-        list_points(session, manager.as_ref(), leaf.as_deref(), &mappings)
+        list_points(session, manager.as_ref(), leaf, &mappings)
     } else {
         let entry = command["entryId"]
             .as_str()

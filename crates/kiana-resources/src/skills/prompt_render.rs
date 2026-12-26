@@ -1,8 +1,7 @@
 //! 技能索引的条目渲染与预算裁剪（[`prompt`](super::prompt) 的内部实现）。
 
 use super::prompt::{
-    MAX_SKILL_DESCRIPTION_CHARS, MIN_SKILL_DESCRIPTION_CHARS, cap_description, escape_xml,
-    truncate_description,
+    MAX_SKILL_DESCRIPTION_CHARS, MIN_SKILL_DESCRIPTION_CHARS, escape_xml, truncate_description,
 };
 
 /// 一个待渲染的技能条目。

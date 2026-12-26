@@ -126,7 +126,7 @@ pub fn classify_memory_request(text: &str) -> Option<String> {
         matches!(ch, '：' | ':' | '，' | ',' | '。' | ' ' | '“' | '"' | '「')
     });
     let body = rest
-        .trim_end_matches(|ch: char| matches!(ch, '”' | '"' | '」' | '。' | '！' | '!'))
+        .trim_end_matches(['”', '"', '」', '。', '！', '!'])
         .trim();
     let body = if body.is_empty() { trimmed } else { body };
     if body.chars().count() < 2 {

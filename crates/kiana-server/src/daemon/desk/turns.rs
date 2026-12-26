@@ -443,10 +443,10 @@ impl Desk {
                 None => {
                     let value = crate::daemon::image_preview::thumbnail_value(&data).await;
                     let mut cache = self.image_cache.borrow_mut();
-                    if cache.len() >= 16 {
-                        if let Some(oldest) = cache.keys().next().cloned() {
-                            cache.remove(&oldest);
-                        }
+                    if cache.len() >= 16
+                        && let Some(oldest) = cache.keys().next().cloned()
+                    {
+                        cache.remove(&oldest);
                     }
                     cache.insert(key.clone(), value.clone());
                     value

@@ -175,15 +175,15 @@ fn extract_link_targets(text: &str) -> Vec<String> {
         let rest = &text[start..];
         let trimmed = rest.trim_start();
         let offset = start + (rest.len() - trimmed.len());
-        if let Some(after_angle) = trimmed.strip_prefix('<') {
-            if let Some(end) = after_angle.find('>') {
-                let target = &after_angle[..end];
-                if !target.is_empty() {
-                    targets.push(target.to_string());
-                }
-                cursor = offset + 1 + end + 1;
-                continue;
+        if let Some(after_angle) = trimmed.strip_prefix('<')
+            && let Some(end) = after_angle.find('>')
+        {
+            let target = &after_angle[..end];
+            if !target.is_empty() {
+                targets.push(target.to_string());
             }
+            cursor = offset + 1 + end + 1;
+            continue;
         }
         if trimmed.is_empty() {
             break;

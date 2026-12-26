@@ -249,15 +249,15 @@ impl AccountBookDocument {
                     binding.scope_id, binding.provider_id
                 )));
             }
-            if let BindingPolicy::Fixed { account_id } = &binding.policy {
-                if !self.accounts.iter().any(|account| {
+            if let BindingPolicy::Fixed { account_id } = &binding.policy
+                && !self.accounts.iter().any(|account| {
                     &account.account_id == account_id && account.provider_id == binding.provider_id
-                }) {
-                    return Err(AccountError::UnknownAccount {
-                        provider_id: binding.provider_id.clone(),
-                        account_id: account_id.clone(),
-                    });
-                }
+                })
+            {
+                return Err(AccountError::UnknownAccount {
+                    provider_id: binding.provider_id.clone(),
+                    account_id: account_id.clone(),
+                });
             }
         }
         Ok(())

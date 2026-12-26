@@ -294,7 +294,7 @@ impl AgentWriteLedger {
         changes: &[(crate::provenance::FileChangeKind, String, Option<String>)],
     ) -> Result<(), LedgerError> {
         use crate::provenance::FileChangeKind;
-        for (kind, path, before_sha) in changes {
+        for (kind, path, _before_sha) in changes {
             if !matches!(kind, FileChangeKind::Delete) {
                 self.record_agent_write_file(path)?;
             }

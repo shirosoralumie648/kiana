@@ -319,8 +319,7 @@ fn grow_window(
     lines: &[&str],
     headings: &[usize],
     a: usize,
-    lo: usize,
-    hi: usize,
+    (lo, hi): (usize, usize),
     cap_chars: usize,
     cap_tokens: u64,
     compact: bool,
@@ -396,9 +395,15 @@ impl SelectorState {
     ) -> bool {
         let (lo, hi) = bounds;
         let (cap_c, cap_t) = cap;
-        if let Some((ws, we, block)) =
-            grow_window(lines, &self.headings, a, lo, hi, cap_c, cap_t, self.compact)
-        {
+        if let Some((ws, we, block)) = grow_window(
+            lines,
+            &self.headings,
+            a,
+            (lo, hi),
+            cap_c,
+            cap_t,
+            self.compact,
+        ) {
             self.push_choice(scores, ws, we, block);
             return true;
         }

@@ -6,12 +6,13 @@ const RECHECK_SECONDS: i64 = 5 * 60;
 
 fn correct_reminder(wait: &mut ReplyWait, now: i64, reason: &str) {
     let revision = wait.revision;
-    if let Some(reminder) = &mut wait.reminder {
-        if reminder.status == ReplyNoticeStatus::Claimed && reminder.revision == revision {
-            reminder.status = ReplyNoticeStatus::Corrected;
-            reminder.corrected_at = Some(now);
-            reminder.reason = Some(reason.to_owned());
-        }
+    if let Some(reminder) = &mut wait.reminder
+        && reminder.status == ReplyNoticeStatus::Claimed
+        && reminder.revision == revision
+    {
+        reminder.status = ReplyNoticeStatus::Corrected;
+        reminder.corrected_at = Some(now);
+        reminder.reason = Some(reason.to_owned());
     }
 }
 
@@ -67,20 +68,20 @@ fn apply_reply(
     }
     wait.last_reason = None;
     wait.next_check_at = None;
-    if let Some(prev) = previous {
-        if prev != ReplyWaitOutcome::Answered {
-            wait.correction = Some(ReplyCorrection {
-                at: now,
-                previous: prev,
-                current: ReplyWaitOutcome::Answered,
-                sent_at: Some(reply.sent_at.clone()),
-                note: Some(if late {
-                    "迟到回复：已更新同一条记录，原提醒已更正".into()
-                } else {
-                    "按来源时间结案，旧提醒已更正或撤销".into()
-                }),
-            });
-        }
+    if let Some(prev) = previous
+        && prev != ReplyWaitOutcome::Answered
+    {
+        wait.correction = Some(ReplyCorrection {
+            at: now,
+            previous: prev,
+            current: ReplyWaitOutcome::Answered,
+            sent_at: Some(reply.sent_at.clone()),
+            note: Some(if late {
+                "迟到回复：已更新同一条记录，原提醒已更正".into()
+            } else {
+                "按来源时间结案，旧提醒已更正或撤销".into()
+            }),
+        });
     }
 }
 
@@ -100,10 +101,12 @@ fn inspect_and_apply(
         if last.is_some() {
             wait.thread_last = last;
         }
-        if view.targets_wait(wait) && view.complete && view.error.is_none() {
-            if let Some(synced) = view.synced_until {
-                wait.source_synced_until = Some(synced);
-            }
+        if view.targets_wait(wait)
+            && view.complete
+            && view.error.is_none()
+            && let Some(synced) = view.synced_until
+        {
+            wait.source_synced_until = Some(synced);
         }
     }
     if let Some(reply) = view.matching_reply(wait) {
@@ -361,12 +364,12 @@ pub(super) fn reschedule_at(
     if at <= now || at <= wait.since {
         return Err("请选择之后的截止时间。".into());
     }
-    if let Some(reminder) = &mut wait.reminder {
-        if reminder.status == ReplyNoticeStatus::Claimed {
-            reminder.status = ReplyNoticeStatus::Revoked;
-            reminder.corrected_at = None;
-            reminder.reason = Some("已改期".into());
-        }
+    if let Some(reminder) = &mut wait.reminder
+        && reminder.status == ReplyNoticeStatus::Claimed
+    {
+        reminder.status = ReplyNoticeStatus::Revoked;
+        reminder.corrected_at = None;
+        reminder.reason = Some("已改期".into());
     }
     wait.revision = next;
     wait.deadline_local = deadline_local.to_owned();
@@ -394,12 +397,12 @@ pub(super) fn cancel_at(root: &Path, id: u32) -> Result<ReplyWait, String> {
     if wait.status != ReplyWaitStatus::Waiting {
         return Err("这条回信等待已结束，不能取消。".into());
     }
-    if let Some(reminder) = &mut wait.reminder {
-        if reminder.status == ReplyNoticeStatus::Claimed {
-            reminder.status = ReplyNoticeStatus::Revoked;
-            reminder.corrected_at = None;
-            reminder.reason = Some("已取消".into());
-        }
+    if let Some(reminder) = &mut wait.reminder
+        && reminder.status == ReplyNoticeStatus::Claimed
+    {
+        reminder.status = ReplyNoticeStatus::Revoked;
+        reminder.corrected_at = None;
+        reminder.reason = Some("已取消".into());
     }
     wait.revision = next;
     wait.status = ReplyWaitStatus::Cancelled;

@@ -163,10 +163,10 @@ impl Publisher {
                     assistant.raw_stop_reason.as_deref() == Some("loopDetected")
                 }) =>
             {
-                if let Some(assistant) = message.as_assistant() {
-                    if let Some(reason) = &assistant.error_message {
-                        self.chunk(state, &format!("\n\n{reason}\n"))?;
-                    }
+                if let Some(assistant) = message.as_assistant()
+                    && let Some(reason) = &assistant.error_message
+                {
+                    self.chunk(state, &format!("\n\n{reason}\n"))?;
                 }
                 Ok(())
             }

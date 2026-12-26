@@ -15,7 +15,7 @@ use kiana_memory::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{GateResolution, LastSaveRecord, MemoryToolExecute, SessionMemory, UndoItem, lock};
+use super::{GateResolution, MemoryToolExecute, SessionMemory, UndoItem, lock};
 
 const NO_UI_REASON: &str = "memory write requires interactive approval, but no UI is available; allow this source via memory.writes.autoApproveSources or disable memory.writes.requireApproval";
 const SECRET_MESSAGE: &str = "疑似密钥或密码，拒绝保存到记忆；请先移除敏感信息后再试";

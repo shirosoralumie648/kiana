@@ -141,7 +141,7 @@ impl LocalControl {
         }
         if state.conversation {
             self.session
-                .undo_rewind_conversation(leaf.as_deref(), state.previous_leaf.as_deref())
+                .undo_rewind_conversation(leaf, state.previous_leaf.as_deref())
                 .map_err(|_| wire_error(ErrorCode::Conflict))?;
         }
         let conversation = state.conversation;

@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use super::super::WorkspaceOwnership;
 use super::apply::capture_bundle;
 use super::ops::{HandoffScope, resolve_unique};
-use super::store::load_handoff_sidecar;
 
 const DIFF_OUTPUT_LIMIT: usize = 200 * 1024;
 
@@ -14,10 +13,8 @@ const DIFF_OUTPUT_LIMIT: usize = 200 * 1024;
 pub(crate) struct PendingIsolatedCopy {
     pub id: String,
     pub path: PathBuf,
-    pub state_dir: PathBuf,
     pub changed_files: usize,
     pub size_bytes: u64,
-    pub has_sidecar: bool,
 }
 
 /// 列出 `scope` 下所有保留中的隔离副本（跨进程重启后同样能读到）。
@@ -26,11 +23,6 @@ pub(crate) fn list_pending_isolated_copies(scope: &HandoffScope) -> Vec<PendingI
         .all_ownership()
         .into_iter()
         .map(|ownership| {
-            let state_dir = ownership.state_dir.clone();
-            let has_sidecar = load_handoff_sidecar(&state_dir, &ownership.id)
-                .ok()
-                .flatten()
-                .is_some();
             let changed_files = capture_bundle(&ownership)
                 .map(|bundle| bundle.files.len())
                 .unwrap_or(0);
@@ -38,9 +30,7 @@ pub(crate) fn list_pending_isolated_copies(scope: &HandoffScope) -> Vec<PendingI
                 path: copy_display_path(&ownership),
                 size_bytes: dir_size(&ownership.workspace_root),
                 id: ownership.id,
-                state_dir,
                 changed_files,
-                has_sidecar,
             }
         })
         .collect()

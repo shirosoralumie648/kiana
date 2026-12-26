@@ -278,9 +278,8 @@ impl BatchStore {
             if let Some(&position) = positions.get(&entry.id) {
                 self.update_existing(
                     spec,
-                    &mut rows,
-                    &mut records,
-                    position,
+                    &mut rows[position],
+                    &mut records[position],
                     entry,
                     &mut review,
                     &mut unchanged,
@@ -326,14 +325,13 @@ impl BatchStore {
     fn update_existing(
         &self,
         spec: &BatchSpec,
-        rows: &mut [BatchRow],
-        records: &mut [BatchItemRecord],
-        position: usize,
+        row: &mut BatchRow,
+        record: &mut BatchItemRecord,
         entry: super::manifest::ManifestEntry,
         review: &mut Vec<String>,
         unchanged: &mut usize,
     ) -> Result<(), BatchError> {
-        let old_row = rows[position].clone();
+        let old_row = row.clone();
         let changed = old_row.source != entry.source
             || old_row.source_path != entry.source_path
             || old_row.task != entry.task
@@ -342,10 +340,10 @@ impl BatchStore {
             || old_row.input_version != entry.input_version;
         if !changed {
             if old_row.removed {
-                rows[position].removed = false;
-                records[position].removed = false;
-                records[position].updated_at_ms = now_ms();
-                self.save_item(&spec.batch_id, &records[position])?;
+                row.removed = false;
+                record.removed = false;
+                record.updated_at_ms = now_ms();
+                self.save_item(&spec.batch_id, record)?;
             }
             *unchanged += 1;
             return Ok(());
@@ -361,7 +359,7 @@ impl BatchStore {
             reasons.push("任务要求");
         }
         let index = old_row.index;
-        rows[position] = BatchRow {
+        *row = BatchRow {
             index,
             id: entry.id.clone(),
             source: entry.source,
@@ -373,15 +371,14 @@ impl BatchStore {
             missing: entry.missing,
             removed: false,
         };
-        let record = &mut records[position];
         let old_input_version = record.input_version.clone();
         let has_result = record.result.is_some();
-        record.source = rows[position].source.clone();
-        record.source_path = rows[position].source_path.clone();
-        record.task = rows[position].task.clone();
-        record.source_version = rows[position].source_version.clone();
-        record.task_version = rows[position].task_version.clone();
-        record.input_version = rows[position].input_version.clone();
+        record.source = row.source.clone();
+        record.source_path = row.source_path.clone();
+        record.task = row.task.clone();
+        record.source_version = row.source_version.clone();
+        record.task_version = row.task_version.clone();
+        record.input_version = row.input_version.clone();
         record.removed = false;
         if has_result {
             if record.result_input_version.is_none() {
@@ -392,7 +389,7 @@ impl BatchStore {
                 "材料或任务要求已改版（{}），旧结果需要复核",
                 reasons.join("、")
             ));
-            review.push(rows[position].id.clone());
+            review.push(row.id.clone());
         }
         record.updated_at_ms = now_ms();
         self.save_item(&spec.batch_id, record)?;

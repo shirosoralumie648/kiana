@@ -14,16 +14,13 @@ mod tests;
 use thiserror::Error;
 
 pub use command::{
-    BatchRunOptions, export_to_path, format_preview, format_recheck, format_run_report,
-    format_status, parse_limits, parse_run_options,
+    export_to_path, format_preview, format_recheck, format_run_report, format_status, parse_limits,
+    parse_run_options,
 };
 pub use fleet_worker::FleetBatchWorker;
-pub use manifest::{BatchLimits, BatchRow, BatchSpec, import_manifest};
-pub use run::{BatchControl, BatchRun, BatchRunReport, BatchStopReason, RunMode};
-pub use store::{
-    BatchCitation, BatchItemRecord, BatchItemStatus, BatchReceipt, BatchRecheck, BatchStore,
-};
-pub use worker::{BatchItem, BatchWorkOutput, BatchWorker, BatchWorkerError};
+pub use manifest::import_manifest;
+pub use run::{BatchControl, BatchRun, RunMode};
+pub use store::BatchStore;
 
 /// Invalid manifests, inconsistent stored state, and storage failures.
 #[derive(Debug, Error)]

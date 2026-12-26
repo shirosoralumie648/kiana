@@ -34,6 +34,7 @@ impl BatchControl {
     }
 
     /// Stops dispatching new items while letting in-flight items finish.
+    #[cfg(test)]
     pub fn pause(&self) {
         self.paused.set(true);
     }

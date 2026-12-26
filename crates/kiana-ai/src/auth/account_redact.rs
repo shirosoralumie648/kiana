@@ -129,7 +129,7 @@ impl SecretRedactor {
     /// 把文本里的已知密钥和常见密钥样式替换掉。
     pub fn redact_text(&self, text: &str) -> String {
         let mut secrets = lock_state(&self.secrets).clone();
-        secrets.sort_by(|left, right| right.len().cmp(&left.len()));
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         let mut output = text.to_string();
         for secret in secrets {
             if !secret.is_empty() {
