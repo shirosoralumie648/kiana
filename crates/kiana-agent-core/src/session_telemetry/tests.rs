@@ -906,3 +906,204 @@ async fn retry_and_sse_events_attach_to_open_model_span() {
         Some(&AttributeValue::String("false".into()))
     );
 }
+
+#[tokio::test]
+async fn gen_ai_usage_finish_reasons_reasoning_and_ttft_follow_conventions() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::disabled());
+    telemetry.set_conversation_id("session-123");
+    telemetry.set_work_context("work-7", "run-9");
+    let root = telemetry.begin_agent_run("kiana").await.expect("root");
+    let turn = telemetry.begin_turn(0, "gpt-5").await.expect("turn");
+    let context = TranscriptContext::from_normalized(kiana_ai::types::Context {
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: None,
+    });
+    telemetry.begin_api_call(&context, "openai", "gpt-5").await;
+    telemetry
+        .finish_api_call(&ApiCallRecord {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            response_model: Some("gpt-5-2026".into()),
+            duration_ms: 120.0,
+            ttft_ms: Some(20.0),
+            ttfm_ms: Some(25.0),
+            usage: Usage {
+                input: 100,
+                output: 25,
+                cache_read: 900,
+                cache_write: 50,
+                cache_write1h: None,
+                reasoning: Some(20),
+                total_tokens: 1_075,
+                cost: UsageCost {
+                    total: 0.25,
+                    ..UsageCost::default()
+                },
+            },
+            cost_source: Some("canonical".into()),
+            stop_reason: Some("toolUse".into()),
+            error_type: None,
+            error_message: None,
+        })
+        .await;
+    turn.finish().await;
+    root.finish().await;
+
+    let spans = telemetry.recorded_spans().await;
+    let chat = spans.iter().find(|s| s.name == "chat gpt-5").expect("chat");
+    let attrs = &chat.attributes;
+    // 输入 token 含缓存：100（净输入）+ 900（命中）+ 50（写入）。
+    assert_eq!(
+        attrs.get("gen_ai.usage.input_tokens"),
+        Some(&AttributeValue::Number(1_050.0))
+    );
+    assert_eq!(
+        attrs.get("gen_ai.usage.output_tokens"),
+        Some(&AttributeValue::Number(25.0))
+    );
+    assert_eq!(
+        attrs.get("gen_ai.usage.cache_read.input_tokens"),
+        Some(&AttributeValue::Number(900.0))
+    );
+    assert_eq!(
+        attrs.get("gen_ai.usage.cache_write.input_tokens"),
+        Some(&AttributeValue::Number(50.0))
+    );
+    assert!(!attrs.contains_key("gen_ai.usage.cache_creation.input_tokens"));
+    assert_eq!(
+        attrs.get("gen_ai.response.finish_reasons"),
+        Some(&AttributeValue::StringArray(vec!["toolUse".into()]))
+    );
+    assert_eq!(
+        attrs.get("gen_ai.usage.reasoning.output_tokens"),
+        Some(&AttributeValue::Number(20.0))
+    );
+    // 过渡期保留旧属性；新查询用下方直方图指标。
+    assert_eq!(
+        attrs.get("kiana.api.ttft_ms"),
+        Some(&AttributeValue::Number(20.0))
+    );
+    assert_eq!(
+        attrs.get("gen_ai.conversation.id"),
+        Some(&AttributeValue::String("session-123".into()))
+    );
+    assert_eq!(
+        attrs.get("kiana.work.id"),
+        Some(&AttributeValue::String("work-7".into()))
+    );
+    assert_eq!(
+        attrs.get("kiana.work.run_id"),
+        Some(&AttributeValue::String("run-9".into()))
+    );
+    assert!(!attrs.contains_key("kiana.conversation.parent_id"));
+
+    // 会话编号与工单编号注入每个 span（根、turn、chat）。
+    for span in spans
+        .iter()
+        .filter(|span| matches!(span.name.as_str(), "invoke_agent kiana" | "chat gpt-5"))
+        .chain(
+            spans
+                .iter()
+                .filter(|span| span.name.starts_with("kiana.session.turn")),
+        )
+    {
+        assert_eq!(
+            span.attributes.get("gen_ai.conversation.id"),
+            Some(&AttributeValue::String("session-123".into())),
+            "span {} 缺少会话编号",
+            span.name
+        );
+        assert_eq!(
+            span.attributes.get("kiana.work.id"),
+            Some(&AttributeValue::String("work-7".into())),
+            "span {} 缺少工单编号",
+            span.name
+        );
+    }
+
+    let ttft_metrics: Vec<_> = telemetry
+        .memory()
+        .expect("memory")
+        .get_metrics()
+        .into_iter()
+        .filter(|measurement| measurement.name == names::GEN_AI_TIME_TO_FIRST_CHUNK)
+        .collect();
+    assert_eq!(ttft_metrics.len(), 1);
+    assert_eq!(ttft_metrics[0].kind, kiana_telemetry::MetricKind::Histogram);
+    assert_eq!(ttft_metrics[0].unit.as_deref(), Some("ms"));
+    assert_eq!(ttft_metrics[0].value, 20.0);
+}
+
+#[tokio::test]
+async fn plain_session_does_not_write_work_attributes() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::disabled());
+    telemetry.set_conversation_id("plain-session");
+    let root = telemetry.begin_agent_run("kiana").await.expect("root");
+    root.finish().await;
+    let spans = telemetry.recorded_spans().await;
+    let root = spans
+        .iter()
+        .find(|span| span.name == "invoke_agent kiana")
+        .expect("root");
+    assert_eq!(
+        root.attributes.get("gen_ai.conversation.id"),
+        Some(&AttributeValue::String("plain-session".into()))
+    );
+    assert!(!root.attributes.contains_key("kiana.work.id"));
+    assert!(!root.attributes.contains_key("kiana.work.run_id"));
+    assert!(!root.attributes.contains_key("kiana.conversation.parent_id"));
+}
+
+#[tokio::test]
+async fn child_telemetry_uses_own_conversation_id_and_joins_parent_trace() {
+    let parent = SessionTelemetry::new().with_capture(ContentCapture::disabled());
+    parent.set_conversation_id("parent-session");
+    let parent_root = parent.begin_agent_run("kiana").await.expect("parent root");
+    let parent_turn = parent.begin_turn(0, "gpt-5").await.expect("parent turn");
+
+    let child = parent.child("child-session", "parent-session");
+    child.set_work_context("work-7", "run-9");
+    let child_root = child.begin_agent_run("kiana").await.expect("child root");
+    child_root.finish().await;
+    parent_turn.finish().await;
+    parent_root.finish().await;
+
+    let spans = parent.recorded_spans().await;
+    let turn = spans
+        .iter()
+        .find(|span| span.name.starts_with("kiana.session.turn"))
+        .expect("parent turn span");
+    let child_root_span = spans
+        .iter()
+        .find(|span| {
+            span.name == "invoke_agent kiana"
+                && span.attributes.get("gen_ai.conversation.id")
+                    == Some(&AttributeValue::String("child-session".into()))
+        })
+        .expect("child root span");
+    assert_eq!(
+        child_root_span
+            .attributes
+            .get("kiana.conversation.parent_id"),
+        Some(&AttributeValue::String("parent-session".into()))
+    );
+    assert_eq!(
+        child_root_span.attributes.get("gen_ai.conversation.id"),
+        Some(&AttributeValue::String("child-session".into()))
+    );
+    assert_eq!(
+        child_root_span.attributes.get("kiana.work.id"),
+        Some(&AttributeValue::String("work-7".into()))
+    );
+    // 子代理 span 挂在父会话当前 turn 下，trace id 相同。
+    assert_eq!(child_root_span.parent_id.as_deref(), Some(turn.id.as_str()));
+    assert_eq!(child_root_span.trace_id, turn.trace_id);
+
+    // 父会话 span 不写父会话编号。
+    assert_eq!(
+        turn.attributes.get("gen_ai.conversation.id"),
+        Some(&AttributeValue::String("parent-session".into()))
+    );
+    assert!(!turn.attributes.contains_key("kiana.conversation.parent_id"));
+}

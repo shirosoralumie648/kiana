@@ -84,6 +84,9 @@ impl SubagentRuntime {
         if let Some((_, context)) = &mut self.receipt_signer {
             context.bind_work(work_uid, request.work_id.0, &request.run_id.0);
         }
+        // 工单编号同时写进遥测上下文：不管是否启用 receipt 签名，Work 请求的
+        // span 都要能按工单归集花费；普通会话不会走到这里。
+        self.set_work_context(request.work_id.0.to_string(), request.run_id.0.clone());
     }
 
     pub(in crate::subagent) fn work_receipt_scopes(&self) -> Vec<WorkReceiptScope> {

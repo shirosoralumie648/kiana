@@ -198,8 +198,9 @@ impl Core {
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
+        let session_id = session_manager.get_session_id().to_string();
         let (telemetry, export_enabled, log_sink) =
-            telemetry_init::create(&settings, telemetry_override);
+            telemetry_init::create(&settings, telemetry_override, &session_id);
         let mut startup =
             telemetry_init::StartupTimer::start_at(startup_started, Arc::clone(&telemetry));
         let fast_stream =

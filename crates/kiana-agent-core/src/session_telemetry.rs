@@ -32,12 +32,15 @@
 //! 只体现在 [`ExportOutcome`] 里，不影响调用方。
 
 mod content;
+mod gen_ai;
 mod lifecycle;
 mod records;
 mod timing;
 mod turn;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_ai::types::Usage;
 use kiana_telemetry::metrics::DropReason;
@@ -326,16 +329,36 @@ pub struct SessionTelemetry {
     exporter: Option<Arc<OtlpExporter>>,
     capture: ContentCapture,
     capture_overridden: bool,
-    export_lock: tokio::sync::Mutex<()>,
+    export_lock: Arc<tokio::sync::Mutex<()>>,
     /// 当前 agent run 的根 span（chat/tool/turn 等子 span 的父上下文）。
     active_root: Mutex<Option<Arc<dyn TelemetrySpan>>>,
     /// 当前 turn 的 span（优先于根 span 作为父上下文）。
     active_turn: Mutex<Option<Arc<dyn TelemetrySpan>>>,
+    /// 子代理遥测的父 span（父会话当前的 turn 或 run）；顶层会话为 `None`。
+    /// 新 span 的父上下文依次取 turn、run、这个父 span。
+    parent_span: Mutex<Option<Arc<dyn TelemetrySpan>>>,
+    /// 当前会话编号；写到每个 span 的 `gen_ai.conversation.id`。
+    conversation_id: Mutex<Option<String>>,
+    /// 子代理会话的父会话编号（写 `kiana.conversation.parent_id`）；顶层会话为 `None`。
+    parent_conversation_id: Mutex<Option<String>>,
+    /// Work 请求的工单编号与运行编号；普通会话为 `None`，不写工单属性。
+    work_context: Mutex<Option<(String, String)>>,
     /// 当前 run 的 W3C trace context（bash `TRACEPARENT`、日志关联）。
     trace_context: Mutex<Option<kiana_telemetry::w3c::TraceContext>>,
     pub(crate) lifecycle: Mutex<lifecycle::LifecycleState>,
     /// Shares the default memory context or buffers logs for a custom context.
     log_buffer: InMemoryTelemetryContext,
+}
+
+/// 为直接构造的遥测生成一个非空会话编号；Core 创建后会覆盖成真实 session id。
+fn next_conversation_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("kiana-{}-{nanos:x}-{sequence:x}", std::process::id())
 }
 
 impl std::fmt::Debug for SessionTelemetry {
@@ -366,9 +389,13 @@ impl SessionTelemetry {
             exporter: None,
             capture: ContentCapture::from_env(),
             capture_overridden: false,
-            export_lock: tokio::sync::Mutex::new(()),
+            export_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_root: Mutex::new(None),
             active_turn: Mutex::new(None),
+            parent_span: Mutex::new(None),
+            conversation_id: Mutex::new(Some(next_conversation_id())),
+            parent_conversation_id: Mutex::new(None),
+            work_context: Mutex::new(None),
             trace_context: Mutex::new(None),
             lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
             log_buffer: memory.as_ref().clone(),
@@ -383,9 +410,13 @@ impl SessionTelemetry {
             exporter: None,
             capture: ContentCapture::from_env(),
             capture_overridden: false,
-            export_lock: tokio::sync::Mutex::new(()),
+            export_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_root: Mutex::new(None),
             active_turn: Mutex::new(None),
+            parent_span: Mutex::new(None),
+            conversation_id: Mutex::new(Some(next_conversation_id())),
+            parent_conversation_id: Mutex::new(None),
+            work_context: Mutex::new(None),
             trace_context: Mutex::new(None),
             lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
             log_buffer: InMemoryTelemetryContext::new(),
@@ -432,6 +463,72 @@ impl SessionTelemetry {
         self.capture.max_chars()
     }
 
+    /// 设置会话编号（Core 创建后覆盖成真实 session id）。
+    pub fn set_conversation_id(&self, conversation_id: impl Into<String>) {
+        *self
+            .conversation_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(conversation_id.into());
+    }
+
+    /// 当前会话编号。
+    pub fn conversation_id(&self) -> Option<String> {
+        self.conversation_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn parent_conversation_id(&self) -> Option<String> {
+        self.parent_conversation_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 设置 Work 请求的工单编号与运行编号；普通会话不调用，因此不写工单属性。
+    pub fn set_work_context(&self, work_id: impl Into<String>, run_id: impl Into<String>) {
+        *self
+            .work_context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((work_id.into(), run_id.into()));
+    }
+
+    fn work_context(&self) -> Option<(String, String)> {
+        self.work_context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 为子代理派生一份遥测：共享底层记录/导出/内容捕获，使用自己的会话编号并写父会话
+    /// 编号；新 span 挂在父会话当前 turn（或 run）下，因此落在同一条 trace 里。
+    pub fn child(
+        &self,
+        conversation_id: impl Into<String>,
+        parent_conversation_id: impl Into<String>,
+    ) -> Arc<Self> {
+        let parent_span = self.active_parent();
+        Arc::new(SessionTelemetry {
+            context: self.context.clone(),
+            memory: self.memory.clone(),
+            exporter: self.exporter.clone(),
+            capture: self.capture,
+            capture_overridden: self.capture_overridden,
+            export_lock: self.export_lock.clone(),
+            active_root: Mutex::new(None),
+            active_turn: Mutex::new(None),
+            parent_span: Mutex::new(parent_span),
+            conversation_id: Mutex::new(Some(conversation_id.into())),
+            parent_conversation_id: Mutex::new(Some(parent_conversation_id.into())),
+            work_context: Mutex::new(None),
+            trace_context: Mutex::new(None),
+            lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
+            log_buffer: self.log_buffer.clone(),
+        })
+    }
+
     /// 底层 context。
     pub fn context(&self) -> Arc<dyn TelemetryContext> {
         self.context.clone()
@@ -448,15 +545,7 @@ impl SessionTelemetry {
         agent_name: impl Into<String>,
     ) -> Result<SessionSpan, TelemetryError> {
         let agent_name = agent_name.into();
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "gen_ai.operation.name".into(),
-            AttributeValue::String("invoke_agent".into()),
-        );
-        attributes.insert(
-            "gen_ai.agent.name".into(),
-            AttributeValue::String(agent_name.clone()),
-        );
+        let attributes = gen_ai::invoke_agent_attributes(&agent_name);
         let span = self
             .start_session_span(format!("invoke_agent {agent_name}"), attributes)
             .await?;
@@ -500,21 +589,7 @@ impl SessionTelemetry {
         turn_index: u64,
         model: &str,
     ) -> Result<SessionSpan, TelemetryError> {
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "gen_ai.operation.name".into(),
-            AttributeValue::String("session_turn".into()),
-        );
-        attributes.insert(
-            "kiana.turn.index".into(),
-            AttributeValue::Number(turn_index as f64),
-        );
-        if !model.is_empty() {
-            attributes.insert(
-                "gen_ai.request.model".into(),
-                AttributeValue::String(model.to_string()),
-            );
-        }
+        let attributes = gen_ai::turn_attributes(turn_index, model);
         let span = self
             .start_session_span(format!("kiana.session.turn {turn_index}"), attributes)
             .await?;
@@ -544,7 +619,8 @@ impl SessionTelemetry {
             .clone()
     }
 
-    /// 当前 span 父上下文：优先 turn，其次 agent run 根；都没有时用内存 context。
+    /// 当前 span 父上下文：优先 turn，其次 agent run 根，最后是子代理继承的父 span；
+    /// 都没有时用内存 context。
     fn active_parent(&self) -> Option<Arc<dyn TelemetrySpan>> {
         self.active_turn
             .lock()
@@ -556,14 +632,35 @@ impl SessionTelemetry {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone()
             })
+            .or_else(|| {
+                self.parent_span
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
+    }
+
+    /// 往 span 属性里注入会话编号、父会话编号（仅子代理）和 Work 工单编号（仅 Work 请求）。
+    fn inject_context_attributes(&self, attributes: &mut SpanAttributes) {
+        let conversation_id = self.conversation_id();
+        let parent_conversation_id = self.parent_conversation_id();
+        let work = self.work_context();
+        gen_ai::insert_context_attributes(
+            attributes,
+            conversation_id.as_deref(),
+            parent_conversation_id.as_deref(),
+            work.as_ref()
+                .map(|(work_id, run_id)| (work_id.as_str(), run_id.as_str())),
+        );
     }
 
     /// 以当前 turn/run 为父启动 span；没有活动 run 时是根 span。
     pub(crate) async fn start_session_span(
         &self,
         name: String,
-        attributes: SpanAttributes,
+        mut attributes: SpanAttributes,
     ) -> Result<SessionSpan, TelemetryError> {
+        self.inject_context_attributes(&mut attributes);
         match self.active_parent() {
             Some(parent) => start_span_on_parent(parent, name, attributes).await,
             None => start_span_on(self.context.clone(), name, attributes).await,
@@ -814,8 +911,8 @@ impl SessionTelemetry {
         }
         let mut attributes = SpanAttributes::new();
         for (key, content) in [
-            ("gen_ai.input.messages", prompt),
-            ("gen_ai.tool.call.arguments", tool_arguments),
+            (gen_ai::INPUT_MESSAGES, prompt),
+            (gen_ai::TOOL_CALL_ARGUMENTS, tool_arguments),
         ] {
             if let Some((content, truncated)) =
                 content.and_then(|value| self.capture.capture(value))

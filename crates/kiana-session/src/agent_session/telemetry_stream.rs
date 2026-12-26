@@ -6,7 +6,7 @@ use kiana_agent_core::SessionTelemetry;
 use kiana_agent_core::types::StreamFn;
 use kiana_telemetry::error_class::RetryObserver;
 
-pub(super) fn wrap(inner: StreamFn, telemetry: &Arc<SessionTelemetry>) -> StreamFn {
+pub(crate) fn wrap(inner: StreamFn, telemetry: &Arc<SessionTelemetry>) -> StreamFn {
     let telemetry = Arc::clone(telemetry);
     Arc::new(move |model, context, mut options| {
         let inner = Arc::clone(&inner);

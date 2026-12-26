@@ -252,6 +252,26 @@ kiana
 - 会话被取消或中途退出时，尚未结束的模型与工具 span 会被收尾，状态记为 `interrupted` 并带 `kiana.span.interrupted=true` 属性。
 - 没有配置 OTLP 端点时 span 只留在内存，不产生额外网络请求。
 
+#### GenAI 语义约定字段
+
+追踪字段对齐 OpenTelemetry GenAI 语义约定（`open-telemetry/semantic-conventions-genai`，当前对照 2026-12-23 版）。该约定仍在 Development 阶段，字段可能随版本变化；Kiana 的字段名与转换集中在[映射文件](../../../crates/kiana-agent-core/src/session_telemetry/gen_ai.rs)，版本号写在文件头。
+
+| 字段 / 行为 | Kiana 写法 |
+| --- | --- |
+| `gen_ai.usage.input_tokens` | 含缓存的总输入：`input + cache_read + cache_write`。例如净输入 100、缓存命中 900 时写 1000 |
+| `gen_ai.usage.cache_read.input_tokens` | 缓存命中（读）token |
+| `gen_ai.usage.cache_write.input_tokens` | 缓存写入 token；旧名 `gen_ai.usage.cache_creation.input_tokens` 已停用 |
+| `gen_ai.usage.output_tokens` | 输出 token（含推理） |
+| `gen_ai.usage.reasoning.output_tokens` | 渠道报告推理 token 时写入 |
+| `gen_ai.response.finish_reasons` | 字符串数组（如 `["stop"]`），不再是单个字符串 |
+| span 类型 | 模型调用 `chat <model>` 导出为 `CLIENT`，其余 span 为 `INTERNAL` |
+| `gen_ai.conversation.id` | 每个 span 都写，值为会话编号；同一会话的 turn、模型请求、工具调用共用 |
+| 子代理 | 子代理用子会话编号作为 `gen_ai.conversation.id`，父会话编号写 `kiana.conversation.parent_id`；子代理 span 挂在父会话当时活跃的 turn 下，与父会话在同一 trace |
+| Work 工单 | Work 派出的子代理 span 额外写 `kiana.work.id` 与 `kiana.work.run_id`，可按工单归集花费；普通会话不写这两个属性 |
+| 首个 token 时间 | 直方图指标 `gen_ai.client.inference.time_to_first_chunk`，单位 `ms`；旧属性 `kiana.api.ttft_ms` 保留一个版本作过渡，计划移除 |
+
+`kiana.*` 属性与指标名保留一个版本作过渡，依赖它们的看板请先改用 `gen_ai.*`。
+
 ### 错误类型、运行状态与重试
 
 - 模型调用失败的 `error.type` 归到固定 10 类：`authentication`、`rate_limit`、`overloaded`、`timeout`、`network`、`context_length`、`invalid_request`、`content_refusal`、`cancelled`、`other`。渠道返回的原始报错先按内容脱敏规则清理（例如 `sk-…` 换成 `[REDACTED]`）、压缩空白并截断到 500 字符，只放进 span 状态说明，不写进 `error.type`。
@@ -282,6 +302,49 @@ HTTP 导出遇到 `429`、`502`、`503` 或 `504` 时会检查 `Retry-After`，�
 OTLP 默认对本地路径做脱敏处理。显式设置 `KIANA_OTLP_REDACT_LOCAL_PATHS=false` 会关闭这项保护。排查时优先保留默认值，内容捕获和路径脱敏是两项独立设置。
 
 实现见[导出重试](../../../crates/kiana-telemetry/src/otel/exporter/retry.rs)和[属性处理](../../../crates/kiana-telemetry/src/otel/exporter/privacy.rs)。
+
+### 接 Langfuse 和 Phoenix
+
+Kiana 的 OTLP 导出可以直接发到 Langfuse 或 Arize Phoenix，不需要额外的转换网关。两家都接收 OTLP over HTTP；通用 endpoint 会自动在基址后补 `/v1/traces`、`/v1/metrics`、`/v1/logs`，如果后端只提供单个信号的完整路径，改用 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 或 `telemetry.traces.endpoint` 按原值填写。协议建议保持默认的 `http/protobuf`（也支持 `http/json`）。
+
+**Langfuse（自托管版）**
+
+- 地址：`https://<langfuse-host>/api/public/otel`（官方文档给出的 OTLP endpoint，Kiana 会补成 `.../api/public/otel/v1/traces`）。
+- 协议：只支持 OTLP over HTTP，官方文档明确当前不支持 `gRPC`；请使用 `http/protobuf` 或 `http/json`，不要设成 `grpc`。
+- 请求头：当前官方文档使用 `Authorization: Bearer sk-lf-...`、`langfuse-project-id=<project-id>`，并建议加 `x-langfuse-ingestion-version: 4`（不加时新数据入库可能延迟）。较早的示例和部分自建版本使用 `Authorization: Basic <base64(public_key:secret_key)>`。请按所用 Langfuse 版本的接入页说明二选一，不要同时带两种认证头。
+- 会话归组：Langfuse 把 `gen_ai.conversation.id` 映射为 trace 的 `sessionId`（优先级 `langfuse.session.id` → `session.id` → `gen_ai.conversation.id`），并要求该属性出现在 trace 内所有 span 上。Kiana 在每个 span 都写 `gen_ai.conversation.id`，同一会话的 turn、模型请求和工具调用会归到同一个 Langfuse session；子代理另有自己的会话编号。
+
+示例（Bearer 认证）：
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://langfuse.example.com/api/public/otel"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer sk-lf-...,langfuse-project-id=<project-id>,x-langfuse-ingestion-version=4"
+kiana
+```
+
+用 Basic 认证时把 `OTEL_EXPORTER_OTLP_HEADERS` 换成 `Authorization=Basic <base64(public_key:secret_key)>`（例如 `printf '%s' 'pk-lf-...:sk-lf-...' | base64`）。请求头含凭据，建议写进用户设置文件的 `telemetry.traces.headers`（JSON 对象，键值对形式），不要留在 shell 历史里。
+
+**Arize Phoenix**
+
+- 地址：默认本地 `http://localhost:6006`，线上部署换成对应地址。Phoenix 官方 SDK 用 `PHOENIX_COLLECTOR_ENDPOINT` 指向该地址，Kiana 不读取这个变量，请改用 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `telemetry.traces.endpoint`。通用 endpoint 会自动补 `/v1/traces` 等路径，填基址即可。
+- 协议：HTTP（默认 `http/protobuf`）。Phoenix 也提供 OTLP gRPC 端点，但官方文档说明 gRPC 端点不读取 `x-project-name` 头，无法按项目分组；用 HTTP 更稳妥。
+- 请求头：`x-project-name=<项目名>` 指定 Phoenix 里的项目，通过 `OTEL_EXPORTER_OTLP_HEADERS="x-project-name=<name>"` 或 `telemetry.traces.headers` 设置。
+
+示例：
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:6006"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_HEADERS="x-project-name=kiana"
+kiana
+```
+
+注意：
+
+- 两家都是外部服务，发送前确认数据敏感性；`--offline` 或 `KIANA_OFFLINE=1` 会停用已配置的导出。
+- 默认只导出模型、工具名、用量、耗时等元数据，不含提示词与工具内容；需要在后端看到消息正文时，按上文开启 `telemetry.contentCapture`。
+- 会话归组依赖 `gen_ai.conversation.id`，后端是否把指标（例如 `gen_ai.client.inference.time_to_first_chunk`）一起展示取决于其 OTLP metrics 支持。导出默认每 30 秒一次，正常退出时也会刷新。
 
 ## 限制与排查
 

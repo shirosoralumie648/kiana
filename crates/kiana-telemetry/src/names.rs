@@ -9,8 +9,8 @@
 //! - SSE 事件类型只记录有界的事件类别（`start`/`delta`/`end`/`error` 等），不透传原始
 //!   JSON。
 //!
-//! 设计与命名参考 OTel GenAI 语义约定的 `gen_ai.*` 属性名；指标名按 Kiana 的
-//! `kiana.*` 命名空间。
+//! 设计与命名参考 OTel GenAI 语义约定的 `gen_ai.*` 属性名；Kiana 自有指标用
+//! `kiana.*` 命名空间，约定里已有的指标直接用约定的 `gen_ai.*` 名字。
 
 /// 会话轮次计数。
 pub const SESSION_TURNS: &str = "kiana.session.turns";
@@ -24,6 +24,8 @@ pub const API_CALL_DURATION_MS: &str = "kiana.api.call.duration";
 pub const API_CALL_TOKENS: &str = "kiana.api.call.tokens";
 /// API 调用费用（USD，标签 `cost_source`）。
 pub const API_CALL_COST_USD: &str = "kiana.api.call.cost";
+/// 首个 token/chunk 延迟（直方图，单位毫秒；OTel GenAI 语义约定指标名）。
+pub const GEN_AI_TIME_TO_FIRST_CHUNK: &str = "gen_ai.client.inference.time_to_first_chunk";
 /// SSE 事件计数（标签 `event.type`）。
 pub const SSE_EVENTS: &str = "kiana.api.sse.events";
 /// API 重试计数（标签 `reason`/`model_switched`）。
@@ -58,6 +60,7 @@ pub const ALL_METRIC_NAMES: &[&str] = &[
     API_CALL_DURATION_MS,
     API_CALL_TOKENS,
     API_CALL_COST_USD,
+    GEN_AI_TIME_TO_FIRST_CHUNK,
     SSE_EVENTS,
     API_RETRIES,
     TOOL_CALL_DURATION_MS,
@@ -118,9 +121,21 @@ mod tests {
     fn metric_names_are_unique_and_namespaced() {
         let mut seen = std::collections::BTreeSet::new();
         for name in ALL_METRIC_NAMES {
-            assert!(name.starts_with("kiana."), "{name}");
+            // Kiana 自有指标用 `kiana.*`；与 OTel GenAI 约定同名的指标直接用约定名。
+            assert!(
+                name.starts_with("kiana.") || name.starts_with("gen_ai."),
+                "{name}"
+            );
             assert!(seen.insert(*name), "duplicate metric name: {name}");
         }
+    }
+
+    #[test]
+    fn time_to_first_chunk_uses_the_gen_ai_convention_name() {
+        assert_eq!(
+            GEN_AI_TIME_TO_FIRST_CHUNK,
+            "gen_ai.client.inference.time_to_first_chunk"
+        );
     }
 
     #[test]
