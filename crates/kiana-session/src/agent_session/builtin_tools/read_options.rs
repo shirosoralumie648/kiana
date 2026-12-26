@@ -1,7 +1,6 @@
 //! 从会话设置和读取状态注册表构造内置 read 工具的选项。
 
 use super::*;
-use kiana_config::logging::{LogLevel, log};
 
 impl Core {
     pub(super) fn builtin_read_options(
@@ -29,7 +28,7 @@ impl Core {
                 .and_then(|tools| tools.get("read").cloned())
                 .map_or_else(Default::default, |read| {
                     kiana_tools::read::ReadTextSettings::from_json(&read, |message| {
-                        log(LogLevel::Warn, "kiana::read", &message);
+                        kiana_core::tracing::warn!(target: "kiana::read", "{message}");
                     })
                 }),
             auto_resize_images: self.settings_manager.get_image_auto_resize(),

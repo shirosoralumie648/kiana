@@ -139,8 +139,13 @@ impl Plan {
             self.scope,
         )
         .map_err(|_| "duplicate_or_invalid_contract")?;
-        entry.ticket_id = Some(ticket);
-        entry.project = Some(project);
+        entry.ticket_id = Some(ticket.clone());
+        entry.project = Some(project.clone());
+        kiana_core::tracing::info!(
+            target: "kiana::executor",
+            "executor_ticket_reserved task_id={} ticket_id={ticket} project={project}",
+            entry.task_id
+        );
         Ok(())
     }
     pub fn launch(self, config: &Config, entry: &Entry) -> Result<Active, &'static str> {
@@ -163,7 +168,12 @@ impl Plan {
                 config.custom.as_deref(),
             )
         };
-        let child = launch().inspect_err(|_| {
+        let child = launch().inspect_err(|error| {
+            kiana_core::tracing::warn!(
+                target: "kiana::executor",
+                "executor_launch_failed task_id={} ticket_id={ticket} project={project} error={error}",
+                entry.task_id
+            );
             let _ = portfolio::cancel(&config.root, &ticket);
         })?;
         let inbox = ApprovalInbox::for_ticket(config.root.clone(), ticket.clone());

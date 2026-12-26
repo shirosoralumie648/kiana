@@ -155,6 +155,9 @@ pub mod text;
 pub mod timings;
 pub mod tools_manager;
 pub mod tracing_init;
+/// Re-export so downstream crates that already depend on `kiana-core` can log
+/// through `tracing` macros without adding a direct dependency.
+pub use tracing;
 pub mod updates;
 pub mod workspace_path;
 pub mod zip;

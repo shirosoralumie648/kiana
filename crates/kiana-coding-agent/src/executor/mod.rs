@@ -68,6 +68,14 @@ async fn run(args: &[&str], blocked: bool, output: &Output) -> Result<String, St
                 return Err("离线模式不能连接派工中继。".into());
             }
             let config = Config::parse(flags)?;
+            kiana_core::tracing::info!(
+                target: "kiana::executor",
+                "executor_config projects={} allow_write={} allow_execute={} allow_network={}",
+                config.projects.len(),
+                config.ceiling.allow_write,
+                config.ceiling.allow_execute,
+                config.ceiling.allow_network
+            );
             let session = load_device_session()?.ok_or("请先运行 kiana login --device-code。")?;
             let _guard = files.lock()?.ok_or("本机执行者已经启动。")?;
             let mut supervisor = service::Supervisor::open(files, config, Arc::new(session))?;
