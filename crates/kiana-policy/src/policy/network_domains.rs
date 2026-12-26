@@ -62,7 +62,7 @@ pub fn suggest_network_domains(request: &PermissionRequest) -> Option<NetworkDom
     if !request.builtin || request.tool_name != "bash" || request.action != ActionKind::Execute {
         return None;
     }
-    let mut patterns = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
     let mut push = |domain: &str| {
         if valid_exact(domain) && !patterns.iter().any(|p| p.eq_ignore_ascii_case(domain)) {
             patterns.push(domain.trim().trim_end_matches('.').to_ascii_lowercase());
@@ -191,7 +191,7 @@ pub fn network_pattern_matches(pattern: &str, host: &str) -> bool {
     let pattern = pattern.trim().to_ascii_lowercase();
     if let Some(suffix) = pattern.strip_prefix("**.") {
         return host
-            .strip_suffix(suffix.as_str())
+            .strip_suffix(suffix)
             .and_then(|prefix| prefix.strip_suffix('.'))
             .is_some_and(|prefix| !prefix.is_empty());
     }
@@ -332,7 +332,7 @@ impl PermissionEngine {
         )
     }
 
-    fn network_domains_allow_request(
+    pub(super) fn network_domains_allow_request(
         &self,
         request: &PermissionRequest,
         policy: &PermissionPolicy,
