@@ -1,10 +1,9 @@
 //! core/tools/find.ts。
 //!
-//! `find` 工具：调用外部 `fd`（通过 `kiana_core::tools_manager::ensure_tool` 解析，必要时下载），
-//! 逐行收集结果并按搜索根做相对化；自定义操作提供 `glob()` 时走内存分支。
-//!
-//! 为什么必须 spawn `fd`：`.gitignore` 的层级语义、`--max-results`、`--full-path` 的匹配规则
-//! 都由 fd 决定（spec §8.2 #13）。`ignore`/`globset` crate 不得用于本工具。
+//! `find` 工具：优先调用外部 `fd`（通过 `kiana_core::tools_manager` 解析，必要时下载），
+//! 没有 `fd` 时回退到 `rg --files` 列文件并按文件名 glob 匹配（忽略规则仍由 ripgrep 负责），
+//! 两者都没有时返回安装方法与先用 `ls` 的提示。结果按搜索根相对化后固定排序再截断；
+//! 自定义操作提供 `glob()` 时走内存分支。
 //!
 //! # `relativizeFindResultPath` 的可替换 path 模块
 //!
@@ -20,10 +19,10 @@
 //!    `input.path` 缺省为 `"."`，经 `resolve_to_cwd` 转为路径。
 //! 3. 若 `FindToolOptions.operations` 是 `Some`，走自定义分支 `run_custom`：
 //!    先 `exists` 检查搜索根，再 `glob` 取结果，逐条相对化。该分支**不会** spawn
-//!    `fd`；默认分支也不使用 `LocalFindOperations`，而是在 `run` 里直接启动 fd。
-//! 4. 否则是默认分支：`ensure_tool_without_status("fd")` 解析可执行文件（不在本地时
-//!    尝试下载），探测搜索根祖先链上是否存在 `.git`，据此决定是否传
-//!    `--no-require-git`，然后 spawn `fd`。
+//!    `fd`；默认分支也不使用 `LocalFindOperations`，而是交给 `local_find::run_local_find`。
+//! 4. 否则是默认分支：先解析 `fd`（找不到则解析 `rg`，仍找不到则报错并建议安装与
+//!    `ls`），探测搜索根祖先链上是否存在 `.git`，据此决定是否传 `--no-require-git`，
+//!    然后 spawn 选中的程序。
 //! 5. 读 stdout 用 `LossyLines`（Node readline 语义）；stderr 由独立任务读空，避免
 //!    子进程写满管道阻塞。stdout 读完后才 `wait()` 收退出码；取消时 `start_kill`
 //!    并继续等到 `wait()` 返回，保证回收子进程。
@@ -53,9 +52,9 @@
 //! - `FIND_TOOL_DESCRIPTION`、schema 与通知文案都是逐字契约，改动会破坏与 TS 的
 //!   输出对齐（集成测试与黄金文件会失败）。
 
+mod local_find;
 pub(crate) mod search_root;
 
-use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -63,8 +62,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
-use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
-use kiana_core::tools_manager::ensure_tool_without_status;
+use kiana_core::tools_manager::ToolsManagerEnv;
 /// `find` 的输入与结果详情类型（定义在冻结契约 crate `kiana_ext_api`）。
 ///
 /// 在模块里重新导出，使本模块的公开面与 TS `find.ts` 的导出保持一致；`crate::index`
@@ -72,7 +70,7 @@ use kiana_core::tools_manager::ensure_tool_without_status;
 pub use kiana_ext_api::tool_types::{FindToolDetails, FindToolInput};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::AsyncBufReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
@@ -771,6 +769,9 @@ pub struct FindToolOptions {
     pub sort: FindSortOrder,
     /// 超过此数量后跳过 stat，按路径字典序返回结果。
     pub max_scan_entries: usize,
+    /// 工具查找环境的注入点（测试用来隔离 PATH 与全局安装目录）；默认 `None` 用进程环境。
+    #[doc(hidden)]
+    pub tools_env: Option<ToolsManagerEnv>,
 }
 
 impl Default for FindToolOptions {
@@ -780,6 +781,7 @@ impl Default for FindToolOptions {
             path_filter: None,
             sort: FindSortOrder::default(),
             max_scan_entries: DEFAULT_MAX_SCAN_ENTRIES,
+            tools_env: None,
         }
     }
 }
@@ -792,6 +794,7 @@ impl std::fmt::Debug for FindToolOptions {
             .field("path_filter", &self.path_filter.is_some())
             .field("sort", &self.sort)
             .field("max_scan_entries", &self.max_scan_entries)
+            .field("tools_env", &self.tools_env.is_some())
             .finish()
     }
 }
@@ -1054,211 +1057,7 @@ impl FindExecute {
                 .await;
         }
 
-        // 阶段 2（仅默认分支）：解析 fd。None 表示既不在 PATH、也无法下载/不支持自动
-        // 下载（见 kiana-core 的 tools_manager 文档）。这个 await 可被取消；取消会
-        // 放弃解析，进行中的下载随 future 中止（可能留下部分归档）。
-        let Some(fd_path) = abortable(ensure_tool_without_status("fd"), signal).await else {
-            return Err(tool_error("Operation aborted"));
-        };
-        let Some(fd_path) = fd_path else {
-            return Err(tool_error(
-                "fd is not available and could not be downloaded",
-            ));
-        };
-        if signal.is_some_and(CancellationToken::is_cancelled) {
-            return Err(tool_error("Operation aborted"));
-        }
-
-        // 参数顺序是行为契约（集成测试按 argv 逐项断言）：--glob 用 glob 而非正则，
-        // --color=never 便于按行解析，--hidden 让隐藏文件参与（忽略规则仍交给 fd）。
-        let mut args: Vec<String> = ["--glob", "--color=never", "--hidden"]
-            .iter()
-            .map(|arg| (*arg).to_string())
-            .collect();
-
-        // fd 在 git 仓库外默认忽略 .gitignore，因此仓库外补 `--no-require-git`；
-        // 仓库内用 fd 的层级 gitignore 语义（#5960：父级规则在嵌套仓库边界停止）。
-        let Some(inside_git_repo) =
-            abortable(search_root::inside_git_repo(&search_path), signal).await
-        else {
-            return Err(tool_error("Operation aborted"));
-        };
-        if !inside_git_repo {
-            args.push("--no-require-git".to_string());
-        }
-        let filtered = self.options.path_filter.is_some();
-        if filtered {
-            // NUL 分隔避免路径中的换行被解释为另一个待检查的路径。
-            args.push("--print0".to_string());
-        }
-        if self.options.sort == FindSortOrder::Path {
-            // 未取整的 limit 原样交给 fd（例如 2.5 → `--max-results 2.5`）。
-            // 需要先过滤路径时，用 fd 的 0（不限候选项），避免不可见的路径占用配额。
-            args.push("--max-results".to_string());
-            args.push(js_number(if filtered { 0.0 } else { effective_limit }));
-        }
-
-        // fd --glob 默认只匹配 basename；含 `/` 的模式需要 --full-path，并补 `**/` 前缀。
-        let mut effective_pattern = input.pattern.clone();
-        if input.pattern.contains('/') {
-            args.push("--full-path".to_string());
-            // 以 `/` 开头的模式、以 `**/` 开头的模式与 `**` 本身不再补前缀；
-            // 其余模式补 `**/`，使其从任意层级开始匹配。
-            if !input.pattern.starts_with('/')
-                && !input.pattern.starts_with("**/")
-                && input.pattern != "**"
-            {
-                effective_pattern = format!("**/{}", input.pattern);
-            }
-            if cfg!(windows) {
-                // Windows 上把 `/` 换成 glob 字符类 `[/\\]`，让 fd 用任一分隔符匹配。
-                effective_pattern = effective_pattern.replace('/', "[/\\\\]");
-            }
-        }
-        // `--` 结束选项解析，避免以 `-` 开头的模式被 fd 当成选项。
-        args.push("--".to_string());
-        args.push(effective_pattern);
-        args.push(search_path_text.clone());
-
-        // stdin 设为 Ignore（空设备）：不让 fd 继承调用方的终端；stdout/stderr 走管道
-        // 以便读取。字段来自 kiana-core 的 SpawnOptions/StdioMode。
-        let spawn_options = SpawnOptions {
-            stdin: StdioMode::Ignore,
-            stdout: StdioMode::Pipe,
-            stderr: StdioMode::Pipe,
-            ..SpawnOptions::default()
-        };
-        // 进程起不来（如可执行文件被删除、无执行权限）时，把 io::Error 的文本带进错误。
-        let mut child = spawn_process(&fd_path, &args, &spawn_options)
-            .map_err(|error| tool_error(format!("Failed to run fd: {}", error)))?;
-
-        // stderr 必须同时读：只读 stdout 时，fd 的错误输出写满 stderr 管道会阻塞。
-        // 读取失败（或任务 panic）时用空字符串兜底，不影响主结果。
-        let stderr_task = child.stderr.take().map(|mut stderr| {
-            tokio::spawn(async move {
-                let mut text = Vec::new();
-                let _ = stderr.read_to_end(&mut text).await;
-                String::from_utf8_lossy(&text).into_owned()
-            })
-        });
-        // spawn 时已指定 stdout 为 Pipe，这里只是防御性检查。
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| tool_error("Failed to run fd: stdout is unavailable"))?;
-        let mut lines = LossyLines::new(tokio::io::BufReader::new(stdout));
-        let path_module = platform_path_module();
-        let output_limit = effective_limit.ceil() as usize;
-        // 收齐 stdout；超限后只需保留路径序最小的候选项。
-        let retain_limit = match self.options.sort {
-            FindSortOrder::Mtime => self.options.max_scan_entries.max(output_limit),
-            FindSortOrder::Path => output_limit,
-        };
-        let mut candidates = BinaryHeap::new();
-        let mut matched = 0usize;
-        // 没有 signal 时用 pending() 占位，让 select! 的两个分支形状统一。
-        let abort = async {
-            match signal {
-                Some(signal) => signal.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let mut abort = std::pin::pin!(abort);
-        let mut aborted = false;
-
-        // 非法 UTF-8 不再终止读取：`LossyLines` 按 Node readline 的语义替换为 U+FFFD 后继续，
-        // 否则子进程写满管道后 `wait()` 会永久阻塞。
-        //
-        // 先持续读 stdout 直到 EOF / 读取错误 / 取消。取消时 kill 子进程再跳出，
-        // 后续仍要 wait() 回收，避免僵尸进程。
-        loop {
-            tokio::select! {
-                _ = abort.as_mut(), if !aborted => {
-                    aborted = true;
-                    let _ = child.start_kill();
-                    break;
-                }
-                line = lines.next_bytes(filtered) => {
-                    match line {
-                        Ok(Some(line)) => {
-                            let raw = String::from_utf8_lossy(&line);
-                            let path = if let Some(filter) = &self.options.path_filter {
-                                if std::str::from_utf8(&line).is_err()
-                                    || !path_passes_filter(filter, &search_path, Path::new(raw.as_ref()))
-                                {
-                                    continue;
-                                }
-                                raw.as_ref()
-                            } else {
-                                kiana_json::js_string::js_trim(&raw)
-                            };
-                            if path.is_empty() {
-                                continue;
-                            }
-                            matched += 1;
-                            // 格式化后的路径只用于排序与显示，stat 使用 fd 原始路径。
-                            #[cfg(unix)]
-                            let original = {
-                                use std::os::unix::ffi::OsStrExt;
-                                std::ffi::OsStr::from_bytes(&line)
-                            };
-                            #[cfg(not(unix))]
-                            let original = std::ffi::OsStr::new(raw.as_ref());
-                            let path = FindMatch {
-                                display: relativize_find_result_path(path, &search_path_text, path_module),
-                                absolute: search_path.join(original),
-                            };
-                            if candidates.len() < retain_limit {
-                                candidates.push(path);
-                            } else if let Some(mut largest) = candidates.peek_mut()
-                                && path < *largest
-                            {
-                                *largest = path;
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
-                }
-            }
-        }
-        // 再等退出码：若取消已发生（aborted = true），abort 分支被 guard 关掉，
-        // 只等 child.wait() 返回（kill 是异步的，必须等到进程真正退出并被回收）。
-        let status = loop {
-            tokio::select! {
-                status = child.wait() => break status,
-                _ = abort.as_mut(), if !aborted => {
-                    aborted = true;
-                    let _ = child.start_kill();
-                }
-            }
-        };
-        // 子进程已退出，stderr 管道已关闭，读取任务此时可以结束；join 失败（panic）
-        // 按空串处理。
-        let stderr = match stderr_task {
-            Some(task) => task.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        // 取消优先：即使 fd 因被 kill 而退出非 0，也报中止而不是 fd 的错误。
-        if aborted || signal.is_some_and(CancellationToken::is_cancelled) {
-            return Err(tool_error("Operation aborted"));
-        }
-
-        let exit_code = status.ok().and_then(|status| status.code());
-        if matched == 0 && exit_code != Some(0) {
-            // 有匹配的 stdout 就保留部分结果（`fd_error_with_output_keeps_the_results`）。
-            // 文案优先用 JS trim 后非空的 stderr，否则用退出码；被信号杀死时没有
-            // code，显示 `fd exited with code null`。
-            let stderr = kiana_json::js_string::js_trim(&stderr);
-            let error_message = if !filtered && !stderr.is_empty() {
-                stderr.to_string()
-            } else {
-                format!("fd exited with code {}", js_exit_code(exit_code))
-            };
-            return Err(tool_error(error_message));
-        }
-
-        self.ordered_result(candidates.into_vec(), matched, signal, effective_limit)
-            .await
+        local_find::run_local_find(self, &input, &search_path, signal, effective_limit).await
     }
 
     async fn run_custom(

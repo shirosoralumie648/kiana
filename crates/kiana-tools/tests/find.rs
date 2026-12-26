@@ -760,3 +760,156 @@ fn contribution_schema_and_definition_match_ts() {
     // TS 的 find 定义没有 promptGuidelines 属性（`undefined`）；contribution 常量是空数组。
     assert_eq!(definition.prompt_guidelines, None);
 }
+
+#[cfg(unix)]
+mod issue_418 {
+    use super::*;
+    use kiana_core::config::OfflineOverride;
+    use kiana_core::tools_manager::ToolsManagerEnv;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_bin(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn find_with_tools_env(root: &Path, bin_dir: &Path) -> ToolDefinition {
+        create_find_tool_definition(
+            root.to_string_lossy(),
+            Some(FindToolOptions {
+                sort: FindSortOrder::Path,
+                tools_env: Some(ToolsManagerEnv {
+                    bin_dir: Some(bin_dir.to_path_buf()),
+                    command_exists: Some(Arc::new(|_| false)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn find_uses_ripgrep_when_fd_is_missing_and_reports_both_when_absent() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("a.ts"), "x").unwrap();
+        std::fs::write(root.join("b.txt"), "x").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/c.ts"), "x").unwrap();
+
+        let rg_script = r#"#!/bin/sh
+for last; do :; done
+printf '%s\n' "$last/b.txt" "$last/sub/c.ts" "$last/.git/config" "$last/a.ts"
+"#;
+        let fd_script = r#"#!/bin/sh
+pattern=""
+prev=""
+for arg in "$@"; do
+  pattern="$prev"
+  prev="$arg"
+done
+last="$prev"
+case "$pattern" in
+  *.ts) printf '%s\n' "$last/b.txt" "$last/sub/c.ts" "$last/a.ts" ;;
+  *.txt) printf '%s\n' "$last/b.txt" ;;
+esac
+"#;
+        let with_rg = temp.path().join("bin-rg-only");
+        write_bin(&with_rg, "rg", rg_script);
+        let with_fd = temp.path().join("bin-both");
+        write_bin(&with_fd, "fd", fd_script);
+        write_bin(&with_fd, "rg", rg_script);
+        let empty_bin = temp.path().join("bin-empty");
+        std::fs::create_dir(&empty_bin).unwrap();
+
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(root);
+        let no_fd_def = find_with_tools_env(root, &with_rg);
+        let fd_def = find_with_tools_env(root, &with_fd);
+        let neither_def = find_with_tools_env(root, &empty_bin);
+
+        let rg_result = execute(&no_fd_def, json!({ "pattern": "*.ts" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(text_output(&rg_result), "a.ts\nsub/c.ts");
+
+        for pattern in ["*.ts", "*.txt"] {
+            let with_fd_out = text_output(
+                &execute(&fd_def, json!({ "pattern": pattern }), &ctx)
+                    .await
+                    .unwrap(),
+            );
+            let without_fd_1 = execute(&no_fd_def, json!({ "pattern": pattern }), &ctx)
+                .await
+                .unwrap();
+            let without_fd_2 = execute(&no_fd_def, json!({ "pattern": pattern }), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(with_fd_out, text_output(&without_fd_1));
+            assert_eq!(text_output(&without_fd_1), text_output(&without_fd_2));
+            assert_eq!(without_fd_1.details, without_fd_2.details);
+        }
+
+        let error = execute(&neither_def, json!({ "pattern": "*.ts" }), &ctx)
+            .await
+            .expect_err("both missing must fail");
+        assert_ne!(
+            error.message,
+            "fd is not available and could not be downloaded"
+        );
+        for needle in ["fd", "ripgrep", "apt", "ls tool"] {
+            assert!(
+                error.message.contains(needle),
+                "missing {needle}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ripgrep_fallback_honours_path_filter_and_limit_notice() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let secrets = root.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let rg_script = format!(
+            "#!/bin/sh\nprintf '%s\\0' '{}' '{}' '{}'\n",
+            root.join("secrets/secret.ts\nbypass.ts").display(),
+            root.join("b.ts").display(),
+            root.join("a.ts").display(),
+        );
+        let bin_dir = root.join("bin-rg");
+        write_bin(&bin_dir, "rg", &rg_script);
+        let secret_filter_root = secrets.clone();
+        let definition = create_find_tool_definition(
+            root.to_string_lossy(),
+            Some(FindToolOptions {
+                sort: FindSortOrder::Path,
+                path_filter: Some(Arc::new(move |path| !path.starts_with(&secret_filter_root))),
+                tools_env: Some(ToolsManagerEnv {
+                    bin_dir: Some(bin_dir),
+                    command_exists: Some(Arc::new(|_| false)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        let _offline = OfflineOverride::enable();
+        let result = execute(
+            &definition,
+            json!({ "pattern": "*.ts", "limit": 1 }),
+            &TestContext::new(root),
+        )
+        .await
+        .unwrap();
+        let text = text_output(&result);
+        assert!(!text.contains("secret.ts"), "{text}");
+        assert!(
+            text.starts_with("a.ts\n\n[1 results limit reached"),
+            "{text}"
+        );
+    }
+}
