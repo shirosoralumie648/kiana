@@ -27,8 +27,9 @@ pub(super) struct Lookup {
     baselines: Vec<SkillBaseline>,
     /// 已提醒过的 (技能名, 位置, 磁盘哈希)，同一内容只提醒一次。
     notified: Vec<(String, String, String)>,
-    /// 提醒结果按 (session id, 最近用户消息 id) 缓存，同一轮多次构建提示词保持一致。
-    reminder_turn: Option<(String, Option<String>)>,
+    /// 提醒结果按 (session id, 第几次运行) 缓存，同一轮多次构建提示词保持一致。
+    /// 不能用最近一条用户消息来认：开始新一轮时它还没入库，会误用上一轮的结果。
+    reminder_turn: Option<(String, u64)>,
     reminder_text: String,
 }
 
@@ -242,12 +243,7 @@ impl Core {
         let allowed = self.read_path_filter(false);
         let filter = self.skill_filter();
         let tool_names = self.skill_tool_names();
-        let turn_key = self.with_session(|session| {
-            (
-                session.get_session_id().to_owned(),
-                session.last_user_entry_id().map(str::to_owned),
-            )
-        });
+        let turn_key = (self.session_id(), self.run_sequence.load(Ordering::SeqCst));
         let definitions = lock(&self.skill_definitions);
         if definitions.is_empty() {
             let mut lookup = lock(&self.skill_lookup);
