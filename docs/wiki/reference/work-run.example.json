@@ -1,0 +1,236 @@
+{
+  "digest": "081ceef9cae0792ffc9a1da1ad365b113f35e315b21e0f38f72baebf482a3c0b",
+  "payload": {
+    "acceptance": [
+      {
+        "attempt": 1,
+        "checked": true,
+        "criterion": "file:report-a.md exists",
+        "detail": "file:report-a.md 缺失",
+        "evidence": [
+          {
+            "artifact": null,
+            "seq": 1,
+            "sha256": null
+          }
+        ],
+        "family": "file_exists",
+        "holds": false,
+        "judgedBy": "unknown",
+        "returnReason": "补齐报告标题后重新提交",
+        "returned": true,
+        "ticketId": "T-1",
+        "verdict": "failed"
+      },
+      {
+        "attempt": 2,
+        "checked": true,
+        "criterion": "file:report-a.md exists",
+        "detail": "file:report-a.md 存在",
+        "evidence": [
+          {
+            "artifact": null,
+            "seq": 1,
+            "sha256": null
+          }
+        ],
+        "family": "file_exists",
+        "holds": true,
+        "judgedBy": "unknown",
+        "returnReason": null,
+        "returned": false,
+        "ticketId": "T-1",
+        "verdict": "passed"
+      },
+      {
+        "attempt": 1,
+        "checked": true,
+        "criterion": "file:report-b.md exists",
+        "detail": "file:report-b.md 存在",
+        "evidence": [
+          {
+            "artifact": null,
+            "seq": 2,
+            "sha256": null
+          }
+        ],
+        "family": "file_exists",
+        "holds": true,
+        "judgedBy": "unknown",
+        "returnReason": null,
+        "returned": false,
+        "ticketId": "T-2",
+        "verdict": "passed"
+      }
+    ],
+    "attempts": [
+      {
+        "attempt": 1,
+        "executor": "model",
+        "finishedAtMs": 1050,
+        "model": "model-a",
+        "runId": "work-run-11",
+        "startedAtMs": 1000,
+        "stopReason": "acceptance_failed",
+        "strength": "high",
+        "terminal": "failed",
+        "ticketId": "T-1",
+        "usage": {
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "costUsd": 0.01,
+          "inputTokens": 10,
+          "outputTokens": 5,
+          "toolCalls": 1,
+          "totalTokens": 15,
+          "turns": 1
+        },
+        "usageStatus": "complete",
+        "workId": 11
+      },
+      {
+        "attempt": 2,
+        "executor": "model",
+        "finishedAtMs": 1150,
+        "model": "model-b",
+        "runId": "work-run-12",
+        "startedAtMs": 1100,
+        "stopReason": null,
+        "strength": "high",
+        "terminal": "success",
+        "ticketId": "T-1",
+        "usage": {
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "costUsd": 0.02,
+          "inputTokens": 12,
+          "outputTokens": 5,
+          "toolCalls": 1,
+          "totalTokens": 17,
+          "turns": 2
+        },
+        "usageStatus": "complete",
+        "workId": 12
+      },
+      {
+        "attempt": 1,
+        "executor": "model",
+        "finishedAtMs": 1250,
+        "model": "model-a",
+        "runId": "work-run-13",
+        "startedAtMs": 1200,
+        "stopReason": null,
+        "strength": "high",
+        "terminal": "success",
+        "ticketId": "T-2",
+        "usage": {
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "costUsd": 0.03,
+          "inputTokens": 20,
+          "outputTokens": 5,
+          "toolCalls": 1,
+          "totalTokens": 25,
+          "turns": 1
+        },
+        "usageStatus": "complete",
+        "workId": 13
+      }
+    ],
+    "events": [],
+    "finalReport": {
+      "conclusions": [
+        {
+          "evidenceIds": [
+            "seq:1"
+          ],
+          "sentence": "T-1 经一次退回后通过 file:report-a.md 验收。"
+        },
+        {
+          "evidenceIds": [
+            "seq:2"
+          ],
+          "sentence": "T-2 通过 file:report-b.md 验收。"
+        }
+      ],
+      "text": "两份报告已交付；第一份退回返工后通过验收。"
+    },
+    "goal": "交付两份报告并处理一次退回",
+    "runId": "run-2026-12-26-01",
+    "selection": [
+      {
+        "candidates": [
+          "model-a",
+          "model-b"
+        ],
+        "chosen": "model-a",
+        "reason": "首选执行者",
+        "ticketId": "T-1"
+      },
+      {
+        "candidates": [
+          "model-a"
+        ],
+        "chosen": "model-a",
+        "reason": "沿用已通过验收的执行者",
+        "ticketId": "T-2"
+      }
+    ],
+    "tickets": [
+      {
+        "acceptanceCriteria": [
+          "file:report-a.md exists"
+        ],
+        "after": [],
+        "changes": [
+          {
+            "atMs": 1200,
+            "summary": "补充报告标题并重新提交"
+          }
+        ],
+        "delivery": {
+          "deliverable": "report-a.md",
+          "outOfScope": [
+            "发布"
+          ],
+          "sources": [
+            "spec.md"
+          ]
+        },
+        "id": "T-1",
+        "objective": "生成第一份报告"
+      },
+      {
+        "acceptanceCriteria": [
+          "file:report-b.md exists"
+        ],
+        "after": [
+          "T-1"
+        ],
+        "changes": [],
+        "delivery": {
+          "deliverable": "report-b.md",
+          "outOfScope": [],
+          "sources": [
+            "spec.md"
+          ]
+        },
+        "id": "T-2",
+        "objective": "生成第二份报告"
+      }
+    ],
+    "totals": {
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "costUsd": 0.06,
+      "inputTokens": 42,
+      "outputTokens": 15,
+      "toolCalls": 3,
+      "totalTokens": 57,
+      "turns": 4,
+      "usageStatus": "complete"
+    },
+    "userInterruptions": []
+  },
+  "receiptVersion": 1
+}

@@ -486,6 +486,363 @@ async fn work_reads_checks_and_audits_an_actual_ledger() {
 }
 
 #[test]
+fn work_exports_and_verifies_a_redacted_run_receipt() {
+    use kiana_session::acceptance::{AcceptanceFamily, AcceptanceLeaf};
+    use kiana_session::personal_home::portfolio::{
+        AcceptanceRecord, AttemptRecord, Conclusion, DeliveryRecord, EventRecord, EvidenceRef,
+        FinalReport, InterruptionRecord, RunReceiptRecorder, SelectionRecord, TicketChange,
+        TicketRecord, UsageRecord, UsageStatus,
+    };
+
+    let workspace = Workspace::new();
+    let root = kiana_session::workspace_home::root(&workspace.agent, None);
+    let run_id = "run-483-export";
+    let user_term = "fixtureperson483";
+    let home_term = workspace
+        .root()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let env_secret = "envmarker-483-abcdef";
+    let help = invoke(&workspace, &["work", "--help"]);
+    code(&help, 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("export <runId>"));
+
+    let mut recorder = RunReceiptRecorder::new(run_id, "交付两份报告并处理一次退回").unwrap();
+    for (id, objective, criterion, after) in [
+        ("T-1", "生成第一份报告", "file:report-a.md", Vec::new()),
+        (
+            "T-2",
+            "生成第二份报告",
+            "file:report-b.md",
+            vec!["T-1".to_owned()],
+        ),
+    ] {
+        recorder.add_ticket(TicketRecord {
+            id: id.to_owned(),
+            objective: objective.to_owned(),
+            acceptance_criteria: vec![criterion.to_owned()],
+            after,
+            delivery: Some(DeliveryRecord {
+                deliverable: format!("{id}.md"),
+                out_of_scope: vec!["发布".to_owned()],
+                sources: vec!["spec.md".to_owned()],
+            }),
+            changes: Vec::new(),
+        });
+    }
+    recorder
+        .change(
+            "T-1",
+            TicketChange {
+                at_ms: 1_200,
+                summary: "补充报告标题并重新提交".to_owned(),
+            },
+        )
+        .unwrap();
+    let usage = |input: u64, output: u64, cost: f64, turns: u64| UsageRecord {
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(0),
+        total_tokens: Some(input + output),
+        cost_usd: Some(cost),
+        tool_calls: Some(1),
+        turns: Some(turns),
+    };
+    let attempt = |ticket: &str,
+                   number: u32,
+                   work_id: i64,
+                   model: &str,
+                   terminal: &str,
+                   stop_reason: Option<&str>,
+                   usage: UsageRecord| AttemptRecord {
+        ticket_id: ticket.to_owned(),
+        attempt: number,
+        work_id: Some(work_id),
+        run_id: Some(format!("work-run-{work_id}")),
+        executor: "model".to_owned(),
+        model: model.to_owned(),
+        strength: Some("high".to_owned()),
+        started_at_ms: 1_000 + u64::from(number) * 100,
+        finished_at_ms: 1_050 + u64::from(number) * 100,
+        terminal: terminal.to_owned(),
+        stop_reason: stop_reason.map(str::to_owned),
+        usage,
+        usage_status: UsageStatus::Unknown,
+    };
+    recorder.attempt(attempt(
+        "T-1",
+        1,
+        11,
+        "model-a",
+        "failed",
+        Some("acceptance_failed"),
+        usage(10, 5, 0.01, 1),
+    ));
+    recorder.attempt(attempt(
+        "T-1",
+        2,
+        12,
+        "model-b",
+        "success",
+        None,
+        usage(12, 5, 0.02, 2),
+    ));
+    recorder.attempt(attempt(
+        "T-2",
+        1,
+        13,
+        "model-a",
+        "success",
+        None,
+        usage(20, 5, 0.03, 1),
+    ));
+    recorder.selection(SelectionRecord {
+        ticket_id: "T-1".to_owned(),
+        candidates: vec!["model-a".to_owned(), "model-b".to_owned()],
+        chosen: "model-a".to_owned(),
+        reason: "首选执行者".to_owned(),
+    });
+    recorder.selection(SelectionRecord {
+        ticket_id: "T-2".to_owned(),
+        candidates: vec!["model-a".to_owned()],
+        chosen: "model-a".to_owned(),
+        reason: "沿用已通过验收的执行者".to_owned(),
+    });
+    let failed = AcceptanceLeaf {
+        criterion: "file:report-a.md".to_owned(),
+        family: AcceptanceFamily::FileExists,
+        checked: true,
+        holds: false,
+        detail: "file:report-a.md 缺失；api_key=fixture-secret-value".to_owned(),
+    };
+    let mut first = AcceptanceRecord::from_leaf("T-1", 1, &failed);
+    first.evidence = vec![EvidenceRef {
+        seq: Some(1),
+        sha256: None,
+        artifact: None,
+    }];
+    first.returned = true;
+    first.return_reason = Some(format!(
+        "返工重做；目录 {home_term}，用户 {user_term}，标记 {env_secret}"
+    ));
+    recorder.acceptance(first);
+    let passed_a = AcceptanceLeaf {
+        criterion: "file:report-a.md".to_owned(),
+        family: AcceptanceFamily::FileExists,
+        checked: true,
+        holds: true,
+        detail: "file:report-a.md 存在".to_owned(),
+    };
+    let mut second = AcceptanceRecord::from_leaf("T-1", 2, &passed_a);
+    second.evidence = vec![EvidenceRef {
+        seq: Some(1),
+        sha256: None,
+        artifact: None,
+    }];
+    recorder.acceptance(second);
+    let passed_b = AcceptanceLeaf {
+        criterion: "file:report-b.md".to_owned(),
+        family: AcceptanceFamily::FileExists,
+        checked: true,
+        holds: true,
+        detail: "file:report-b.md 存在".to_owned(),
+    };
+    let mut third = AcceptanceRecord::from_leaf("T-2", 1, &passed_b);
+    third.evidence = vec![EvidenceRef {
+        seq: Some(2),
+        sha256: None,
+        artifact: None,
+    }];
+    recorder.acceptance(third);
+    recorder.event(EventRecord {
+        at_ms: 1_300,
+        kind: "rework_requested".to_owned(),
+        affected_tickets: vec!["T-1".to_owned()],
+    });
+    recorder.question(InterruptionRecord {
+        at_ms: 1_400,
+        question: "是否确认返工并继续第二张工单？".to_owned(),
+    });
+    recorder.final_report(FinalReport {
+        text: "两份报告已交付；第一份退回返工后通过验收。".to_owned(),
+        conclusions: vec![
+            Conclusion {
+                sentence: "T-1 经一次退回后通过 file:report-a.md 验收。".to_owned(),
+                evidence_ids: vec!["seq:1".to_owned()],
+            },
+            Conclusion {
+                sentence: "T-2 通过 file:report-b.md 验收。".to_owned(),
+                evidence_ids: vec!["seq:2".to_owned()],
+            },
+        ],
+    });
+
+    let stored = recorder.write(&root).unwrap();
+    assert_eq!(
+        stored,
+        root.join("personal-pm/work-runs")
+            .join(run_id)
+            .join("work-run.json")
+    );
+    let stored_text = fs::read_to_string(&stored).unwrap();
+    assert!(
+        !stored_text.contains("fixture-secret-value"),
+        "{stored_text}"
+    );
+    for expected in [user_term, home_term.as_str(), env_secret] {
+        assert!(
+            stored_text.contains(expected),
+            "stored receipt should keep {expected}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&stored).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(stored.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    let before = fs::read(&stored).unwrap();
+
+    let exported = run(workspace
+        .command()
+        .env("USER", user_term)
+        .env("USERNAME", user_term)
+        .env("KIANA_TEST_API_KEY", env_secret)
+        .env("KIANA_CONTINUITY_DIR", workspace.root().join("continuity"))
+        .args(["work", "export", run_id]));
+    code(&exported, 0);
+    let stdout = String::from_utf8(exported.stdout.clone()).unwrap();
+    for private in [
+        "fixture-secret-value",
+        env_secret,
+        user_term,
+        home_term.as_str(),
+        workspace.root().to_str().unwrap(),
+    ] {
+        assert!(!stdout.contains(private), "{stdout}");
+    }
+    let bundle = json_output(&exported);
+    assert_eq!(bundle["receiptVersion"], 1);
+    assert_eq!(
+        bundle["digest"],
+        sha256_hex(canonical_lexical_json(&bundle["payload"]).as_bytes())
+    );
+    assert_eq!(bundle["payload"]["runId"], run_id);
+    let attempts = bundle["payload"]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0]["model"], "model-a");
+    assert_eq!(attempts[0]["usage"]["totalTokens"], 15);
+    assert_eq!(attempts[0]["usage"]["costUsd"], 0.01);
+    assert_eq!(attempts[0]["usageStatus"], "complete");
+    assert_eq!(attempts[1]["model"], "model-b");
+    assert_eq!(attempts[1]["usage"]["costUsd"], 0.02);
+    assert_eq!(attempts[2]["model"], "model-a");
+    assert_eq!(attempts[2]["usage"]["costUsd"], 0.03);
+    let totals = &bundle["payload"]["totals"];
+    assert_eq!(totals["usageStatus"], "complete");
+    assert_eq!(totals["totalTokens"], 57);
+    assert_eq!(totals["toolCalls"], 3);
+    assert_eq!(totals["turns"], 4);
+    let cost = totals["costUsd"].as_f64().unwrap();
+    assert!((cost - 0.06).abs() <= 1e-9, "{cost}");
+    let acceptance = bundle["payload"]["acceptance"].as_array().unwrap();
+    assert_eq!(acceptance.len(), 3);
+    assert_eq!(acceptance[0]["verdict"], "failed");
+    assert_eq!(acceptance[0]["returned"], true);
+    assert_eq!(acceptance[1]["verdict"], "passed");
+    assert_eq!(
+        bundle["payload"]["finalReport"]["conclusions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(stdout.trim_end(), canonical_lexical_json(&bundle));
+    assert_eq!(fs::read(&stored).unwrap(), before);
+
+    let out_path = workspace.root().join("receipt-483.json");
+    let persisted = run(workspace
+        .command()
+        .env("USER", user_term)
+        .env("USERNAME", user_term)
+        .env("KIANA_TEST_API_KEY", env_secret)
+        .env("KIANA_CONTINUITY_DIR", workspace.root().join("continuity"))
+        .args([
+            "work",
+            "export",
+            run_id,
+            "--out",
+            out_path.to_str().unwrap(),
+        ]));
+    code(&persisted, 0);
+    assert_eq!(persisted.stdout, exported.stdout);
+    assert_eq!(
+        fs::read_to_string(&out_path).unwrap(),
+        format!("{}\n", stdout.trim_end())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&out_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let verify = |path: &Path| {
+        run(workspace
+            .command()
+            .args(["work", "export", "--verify", path.to_str().unwrap()]))
+    };
+    let valid = verify(&out_path);
+    code(&valid, 0);
+    assert_eq!(json_output(&valid), json!({"valid": true}));
+    code(&verify(&workspace.root().join("missing-receipt.json")), 2);
+
+    let tampered_path = workspace.root().join("tampered-483.json");
+    let mut tampered = bundle.clone();
+    tampered["payload"]["acceptance"][0]["holds"] = json!(true);
+    fs::write(&tampered_path, canonical_lexical_json(&tampered)).unwrap();
+    let stale = verify(&tampered_path);
+    code(&stale, 2);
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("摘要"));
+    tampered["digest"] = json!(sha256_hex(
+        canonical_lexical_json(&tampered["payload"]).as_bytes()
+    ));
+    fs::write(&tampered_path, canonical_lexical_json(&tampered)).unwrap();
+    let verdict = verify(&tampered_path);
+    code(&verdict, 2);
+    assert!(String::from_utf8_lossy(&verdict.stderr).contains("verdict"));
+
+    let mut totals_tampered = bundle.clone();
+    totals_tampered["payload"]["totals"]["costUsd"] = json!(0.07);
+    totals_tampered["digest"] = json!(sha256_hex(
+        canonical_lexical_json(&totals_tampered["payload"]).as_bytes()
+    ));
+    fs::write(&tampered_path, canonical_lexical_json(&totals_tampered)).unwrap();
+    let totals = verify(&tampered_path);
+    code(&totals, 2);
+    assert!(String::from_utf8_lossy(&totals.stderr).contains("totals"));
+
+    code(&invoke(&workspace, &["work", "export", "../escape"]), 2);
+    code(&invoke(&workspace, &["work", "export", "missing-run"]), 2);
+    code(&invoke(&workspace, &["work", "export", run_id, "--out"]), 2);
+    assert_eq!(fs::read(&stored).unwrap(), before);
+}
+
+#[test]
 fn doctor_strict_preserves_report_shape_and_detects_warnings() {
     let workspace = Workspace::new();
     fs::write(

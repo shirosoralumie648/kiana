@@ -69,7 +69,9 @@ const HELP: &str = "Usage: kiana work [command]
   list [--session <path-or-id> | --all] [--state <state>] [--json]
   show <id-or-uid> [--session <path-or-id>] [--json]
   check <id-or-uid> [--session <path-or-id>] [--workdir <path>] [--json | --ci]
-  audit <id-or-uid> [--session <path-or-id>] [--stdout | --out <path>] [--force] [--json]";
+  audit <id-or-uid> [--session <path-or-id>] [--stdout | --out <path>] [--force] [--json]
+  export <runId> [--out <path>]  Export a redacted canonical work run receipt
+  export --verify <path>         Verify a work run receipt's digest, structure and totals";
 
 type CliError = (i32, String);
 

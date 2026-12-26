@@ -39,6 +39,12 @@ pub use sources::{UPSTREAM_REVIEW, source_projects};
 mod planning;
 pub(crate) use planning::planning_context;
 mod projection;
+mod run_receipt;
+pub use run_receipt::{
+    AcceptanceRecord, AttemptRecord, Conclusion, DeliveryRecord, EventRecord, EvidenceRef,
+    FinalReport, InterruptionRecord, RunReceipt, RunReceiptRecorder, SelectionRecord, TicketChange,
+    TicketRecord, Totals, UsageRecord, UsageStatus,
+};
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{

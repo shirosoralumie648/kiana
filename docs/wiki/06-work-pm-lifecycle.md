@@ -71,6 +71,8 @@ PM 的固定提示在 [templates.rs](../../crates/kiana-resources/src/system_pro
 
 用户也可以用 `work run` 批量接单或选用[网页核对](user/personal-desk-web.md)。这些入口都检查目录、工作树和先决条件。每个子进程在持锁认领时比对本次审阅的任务和章程摘要，只有独立核验通过才能将成功传播给下游。接单和现场澄清都要重新核对[直接前置的版本](user/agent-and-work.md#让集成检查等待上游交付)。跨项目可以用 `--source-dir` 补充只供核对的目录。版本不符不会消费待答复的问题，也不改写历史验收。
 
+每次 Work 运行可以另存一份完整回执，记录工单、选人、验收与退回、各次尝试的用量与花费、事件、用户打扰和最终汇报。回执保存在 Personal PM 目录的 `work-runs/<runId>/work-run.json`，用 `kiana work export <runId>` 导出脱敏的规范 JSON，用 `kiana work export --verify <path>` 复核摘要、结构和花费不变量。字段和未知用量的写法见[Work 运行回执](reference/work-run-receipt.md)。
+
 在 `kiana work` 的首页，Personal PM 按用户原始输入选择派工回执，仅向已登记项目提交请求。项目所在进程负责检查目录、写租约、任务权限和验收。跨端提议还需用户在目标工作台接收。项目内的 `--app work` 仍可使用下文的 `task`。批量运行、设备交接与回执格式见[工作台与现场的交接](15-personal-pm-and-work-architecture.md#工作台与现场的交接)。
 
 用户可以在原项目[单独查看已验收的执行者答复](user/agent-and-work.md#查看执行者答复)。回复只能说明该次 Worker 说了什么。留存或读取失败不改变验收，不重复执行，也不能用另一条成功的 Run 来补全。
@@ -206,6 +208,7 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 | 工作流 Run、项目快照和检查点 | 用户 agent data 下按 workspace、session、Work UID 派生的存储位置 | 已实现 |
 | 个人团队任务和交付审阅 | `kiana work` 的 F2 进行中、`/tasks` 团队任务、F3 产物、F6 项目 | 已接入团队记录。项目 Work 账本仍用会话命令查询 |
 | 批量只读资料 | `/work batch` 的清单、逐条结果和回执，保存在 workspace 的 agent data 下 `local-fleet/<workspace>/batches/` | 已实现：清单预览、逐条保存、暂停/预算停止、复核与按输入顺序导出 |
+| Work 运行回执 | Personal PM 目录下 `work-runs/<runId>/work-run.json`，以 `kiana work export` 导出 | 已实现：一次运行一张回执，写入前与导出时脱敏，可校验摘要、结构与花费合计 |
 
 旧账本在首次写迁移时转换并留有归档窗口。读取路径投影兼容数据时不会因读取而执行迁移写入。运行时对不确定的已批准操作进入 `NeedsManualReconciliation`，等待人类给出已执行、未执行可重试或放弃的决定。恢复不会把审批记录当成执行回执，也不会静默重放未知副作用。
 
