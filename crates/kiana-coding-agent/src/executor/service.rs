@@ -34,11 +34,19 @@ impl Supervisor {
                 ..Default::default()
             };
         }
+        let mut interrupted = 0usize;
         for entry in &mut journal.tasks {
             if entry.terminal.is_none() {
                 entry.terminal = Some(tickets::verdict(&config, entry, Some("interrupted")));
                 journal.last_error = Some("interrupted_check_work_ledger".into());
+                interrupted += 1;
             }
+        }
+        if interrupted > 0 {
+            kiana_core::tracing::warn!(
+                target: "kiana::executor",
+                "executor_interrupted_tasks count={interrupted}"
+            );
         }
         let paused = files.paused()?;
         files.begin()?;
@@ -66,6 +74,13 @@ impl Supervisor {
         // On explicit shutdown, make a best effort to return interrupted
         // receipts. Lost ACKs are safe to retry on the next start.
         let ids: Vec<_> = self.active.keys().cloned().collect();
+        if !ids.is_empty() {
+            kiana_core::tracing::info!(
+                target: "kiana::executor",
+                "executor_shutdown active={}",
+                ids.len()
+            );
+        }
         for id in ids {
             let _ = self.finish(&id, Some("interrupted")).await;
         }
@@ -96,6 +111,11 @@ impl Supervisor {
                         self.journal.online=false;
                         self.journal.last_error=Some("relay_disconnected".into());
                         self.files.save(&mut self.journal)?;
+                        kiana_core::tracing::warn!(
+                            target: "kiana::executor",
+                            "executor_disconnected error=relay_disconnected active={}",
+                            self.active.len()
+                        );
                     }
                     Some(Event::Online(tx))=>{
                         self.replay_at = None;
@@ -109,6 +129,11 @@ impl Supervisor {
                         }
                         self.files.save(&mut self.journal)?;
                         self.flush();
+                        kiana_core::tracing::info!(
+                            target: "kiana::executor",
+                            "executor_connected active={}",
+                            self.active.len()
+                        );
                     }
                     Some(Event::Received(frame))=>self.on_frame(*frame).await?,
                     None=>return Err("登录已过期，请重新登录。".into()),
@@ -147,8 +172,16 @@ impl Supervisor {
             if self.config.advertise(&self.user, !paused).await.is_err() {
                 self.journal.last_error = Some("executor_registration_failed".into());
                 self.registration_due = now + 10_000;
+                kiana_core::tracing::warn!(
+                    target: "kiana::executor",
+                    "executor_register_retry error=executor_registration_failed retry_ms=10000 paused={paused}"
+                );
             } else {
                 self.registration_due = u64::MAX;
+                kiana_core::tracing::info!(
+                    target: "kiana::executor",
+                    "executor_registered paused={paused}"
+                );
             }
             self.files.save(&mut self.journal)?;
         }
@@ -161,6 +194,11 @@ impl Supervisor {
                 stream(&self.socket, id, active.running());
                 active.cards.clear();
             }
+            kiana_core::tracing::info!(
+                target: "kiana::executor",
+                "executor_replay_cards active={}",
+                self.active.len()
+            );
         }
         let mut done = Vec::new();
         for (id, active) in &mut self.active {
@@ -198,6 +236,10 @@ impl Supervisor {
                     {
                         entry.acknowledged = true;
                         self.files.save(&mut self.journal)?;
+                        kiana_core::tracing::info!(
+                            target: "kiana::executor",
+                            "executor_task_ack task_id={task_id}"
+                        );
                     }
                 }
                 Ok(WorkMessage::ApprovalDecision {
@@ -206,21 +248,45 @@ impl Supervisor {
                     reason,
                 }) => {
                     self.verify_user()?;
-                    if let Some(active) = self.active.get(&task_id)
-                        && !active.decide(&request_id, decision, reason).await
-                    {
-                        self.journal.last_error = Some("approval_not_pending".into());
-                        self.files.save(&mut self.journal)?;
+                    match self.active.get(&task_id) {
+                        Some(active) => {
+                            if active.decide(&request_id, decision, reason).await {
+                                kiana_core::tracing::info!(
+                                    target: "kiana::executor",
+                                    "executor_approval_decided task_id={task_id} request_id={request_id} decision={decision:?} applied=true"
+                                );
+                            } else {
+                                self.journal.last_error = Some("approval_not_pending".into());
+                                self.files.save(&mut self.journal)?;
+                                kiana_core::tracing::warn!(
+                                    target: "kiana::executor",
+                                    "executor_approval_decided task_id={task_id} request_id={request_id} decision={decision:?} applied=false error=approval_not_pending"
+                                );
+                            }
+                        }
+                        None => {
+                            kiana_core::tracing::warn!(
+                                target: "kiana::executor",
+                                "executor_approval_decided task_id={task_id} request_id={request_id} decision={decision:?} applied=false error=no_active_task"
+                            );
+                        }
                     }
                 }
                 _ => {}
             },
             Frame::ControlError { code, .. } => {
+                let mut replay_scheduled = false;
                 if code == "device_offline" && !self.active.is_empty() {
                     self.replay_at.get_or_insert(now_ms() + 3000);
+                    replay_scheduled = true;
                 }
                 self.journal.last_error = Some("relay_delivery_pending".into());
                 self.files.save(&mut self.journal)?;
+                kiana_core::tracing::warn!(
+                    target: "kiana::executor",
+                    "executor_delivery_pending code={code} active={} replay_scheduled={replay_scheduled}",
+                    self.active.len()
+                );
             }
             _ => {}
         }
@@ -231,18 +297,31 @@ impl Supervisor {
     fn dispatch(&mut self, task: MeshTaskDispatch) -> Result<(), String> {
         self.verify_user()?;
         let id = task.task_id.clone();
+        kiana_core::tracing::info!(
+            target: "kiana::executor",
+            "executor_dispatch_received task_id={id}"
+        );
         if let Some(entry) = self.journal.find(&id) {
             if let Some(active) = self.active.get(&id) {
                 stream(&self.socket, &id, active.running());
             } else if entry.expires_at == task.expires_at {
                 entry.sent_at = 0;
             }
+            kiana_core::tracing::info!(
+                target: "kiana::executor",
+                "executor_dispatch_duplicate task_id={id} active={}",
+                self.active.contains_key(&id)
+            );
             return Ok(());
         }
         if !self.journal.room() {
             if let Some(tx) = &self.socket {
-                let _ = tx.try_send(tickets::reject(id, "outbox_full"));
+                let _ = tx.try_send(tickets::reject(id.clone(), "outbox_full"));
             }
+            kiana_core::tracing::warn!(
+                target: "kiana::executor",
+                "executor_dispatch_rejected task_id={id} error=outbox_full"
+            );
             return Ok(());
         }
         let mut entry = Entry {
@@ -274,10 +353,20 @@ impl Supervisor {
         let entry = self.journal.tasks.last_mut().ok_or("执行者状态丢失。")?;
         match plan.and_then(|p| p.launch(&self.config, entry)) {
             Ok(job) => {
+                kiana_core::tracing::info!(
+                    target: "kiana::executor",
+                    "executor_dispatch_accepted task_id={id} ticket_id={} project={}",
+                    job.ticket,
+                    job.project
+                );
                 stream(&self.socket, &id, job.running());
                 self.active.insert(id, job);
             }
             Err(code) => {
+                kiana_core::tracing::warn!(
+                    target: "kiana::executor",
+                    "executor_dispatch_rejected task_id={id} error={code}"
+                );
                 entry.terminal = Some(tickets::reject(id, code));
                 self.journal.last_error = Some(code.into());
                 self.files.save(&mut self.journal)?;
@@ -309,10 +398,21 @@ impl Supervisor {
                 _ => None,
             };
             entry.terminal = Some(frame);
+            let log_error = error.clone();
             if error.is_some() {
                 self.journal.last_error = error;
             }
             self.files.save(&mut self.journal)?;
+            match log_error {
+                Some(error) => kiana_core::tracing::warn!(
+                    target: "kiana::executor",
+                    "executor_task_finished task_id={id} error={error}"
+                ),
+                None => kiana_core::tracing::info!(
+                    target: "kiana::executor",
+                    "executor_task_finished task_id={id}"
+                ),
+            }
         }
         Ok(())
     }
@@ -320,6 +420,7 @@ impl Supervisor {
     fn flush(&mut self) {
         let Some(tx) = &self.socket else { return };
         let now = now_ms();
+        let mut resent = 0usize;
         for entry in &mut self.journal.tasks {
             if entry.waiting()
                 && now.saturating_sub(entry.sent_at) >= 5_000
@@ -327,7 +428,14 @@ impl Supervisor {
                 && tx.try_send(frame.clone()).is_ok()
             {
                 entry.sent_at = now;
+                resent += 1;
             }
+        }
+        if resent > 0 {
+            kiana_core::tracing::info!(
+                target: "kiana::executor",
+                "executor_result_resend count={resent}"
+            );
         }
     }
 }

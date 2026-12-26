@@ -125,11 +125,7 @@ pub(crate) enum BridgeError {
 }
 
 pub(super) fn log_bridge_error(operation: &str, error: BridgeError) {
-    kiana_config::logging::log(
-        kiana_config::logging::LogLevel::Warn,
-        "session_bridge",
-        &format!("{operation} ({error})"),
-    );
+    kiana_core::tracing::warn!(target: "session_bridge", "{operation} ({error})");
 }
 
 struct BridgeGuard(usize);

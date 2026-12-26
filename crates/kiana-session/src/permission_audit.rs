@@ -16,19 +16,33 @@ pub(crate) fn audit_path_for_session(session_file: &Path) -> PathBuf {
 }
 
 pub(crate) async fn append_async(session_file: PathBuf, record: serde_json::Value) {
-    use kiana_config::logging::{LogLevel, log};
-
+    let field = |key: &str| {
+        record
+            .get(key)
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+    let tool = field("toolName");
+    let action = field("action");
+    let decision = field("decision");
+    let source = field("source");
     let result = tokio::task::spawn_blocking(move || append(&session_file, &record)).await;
     let error = match result {
-        Ok(Ok(())) => return,
-        Ok(Err(error)) => error.to_string(),
-        Err(error) => error.to_string(),
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(error) => Some(error.to_string()),
     };
-    log(
-        LogLevel::Warn,
-        "permission_audit",
-        &format!("Append failed: {error}"),
-    );
+    match error {
+        Some(error) => kiana_core::tracing::warn!(
+            target: "permission_audit",
+            "permission_decision tool={tool} action={action} decision={decision} source={source} append_error={error}"
+        ),
+        None => kiana_core::tracing::info!(
+            target: "permission_audit",
+            "permission_decision tool={tool} action={action} decision={decision} source={source}"
+        ),
+    }
 }
 
 /// 追加一条审计记录。

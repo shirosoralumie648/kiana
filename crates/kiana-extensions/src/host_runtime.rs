@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
-use kiana_config::logging::{LogLevel, log};
 use kiana_ext_api::ExtensionCapabilities;
 
 use crate::loader::js_host::JsHostConfig;
@@ -120,11 +119,7 @@ pub fn initialize_with_config(
         match ExtensionHost::with_js_host_config(EngineConfig::default(), js_host) {
             Ok(host) => *slot = Some(host),
             Err(error) => {
-                log(
-                    LogLevel::Warn,
-                    "kiana::extension_host",
-                    &format!("operation=initialize error={error}"),
-                );
+                kiana_core::tracing::warn!(target: "kiana::extension_host", "operation=initialize error={error}");
                 return Err(error.to_string());
             }
         }

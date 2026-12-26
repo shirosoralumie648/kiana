@@ -180,6 +180,7 @@ async fn initialize(
     options: Option<MainOptions>,
     output: &Output,
 ) -> CliResult<Bootstrap> {
+    let started = std::time::Instant::now();
     // `main` 可以在同一进程内多次调用（SDK/测试）；每次启动重置 `promptConfirm` 的状态。
     reset_prompt_stdin();
 
@@ -221,7 +222,7 @@ async fn initialize(
     // 日志初始化放在这里：doctor 已在 1.5 返回，不受影响；而 auth/package/config/mcp
     // 等子命令也能记录启动信息。日志**只写元数据**（版本、平台、模式、退出码、诊断
     // 计数），绝不写对话内容、文件内容或凭据。TUI/打印模式下 logger 也只写文件，不碰
-    // stdout。初始化失败时 `enabled == false`，`logging::log` 是空操作，不影响启动。
+    // stdout。初始化失败时 `enabled == false`，`tracing` 事件不会写文件，不影响启动。
     if ephemeral {
         kiana_config::logging::init_with_level(
             get_agent_dir(),
@@ -274,6 +275,7 @@ async fn initialize(
         return Err(CliExit::new(code));
     }
 
+    super::startup_session::log_startup_step("initialize", started);
     Ok(Bootstrap {
         cwd,
         agent_dir,
@@ -310,19 +312,16 @@ fn startup_extensions(options: Option<MainOptions>) -> Vec<InlineExtension> {
 
 fn log_startup(arg_count: usize, offline_mode: bool) {
     let log_init = kiana_config::logging::init_from_env(get_agent_dir());
-    kiana_config::logging::log(
-        kiana_config::logging::LogLevel::Info,
-        "kiana::app",
-        &format!(
-            "start version={} os={} arch={} pid={} arg_count={} offline={} level={} log={}",
-            VERSION,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            std::process::id(),
-            arg_count,
-            offline_mode,
-            log_init.level.as_str(),
-            log_init.path.display(),
-        ),
+    kiana_core::tracing::info!(
+        target: "kiana::app",
+        "start version={} os={} arch={} pid={} arg_count={} offline={} level={} log={}",
+        VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::process::id(),
+        arg_count,
+        offline_mode,
+        log_init.level.as_str(),
+        log_init.path.display(),
     );
 }
