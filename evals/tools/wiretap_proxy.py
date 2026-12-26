@@ -389,13 +389,17 @@ def parse_json_response(raw_bytes: bytes) -> dict[str, Any]:
 _TEXT_BLOCK_TYPES = ("text", "input_text", "output_text")
 
 
-def _strip_cache_control(value: Any) -> Any:
-    """Recursively drop cache_control hints wherever providers attach breakpoints."""
-    if isinstance(value, dict):
-        return {k: _strip_cache_control(v) for k, v in value.items() if k != "cache_control"}
-    if isinstance(value, list):
-        return [_strip_cache_control(item) for item in value]
-    return value
+def _without_cache_control(obj: Any) -> Any:
+    """Drop provider cache_control metadata from an object's own level only.
+
+    Only provider-defined metadata positions (content blocks, message/system
+    objects, tool entries) carry `cache_control`. Arbitrary nested payloads such
+    as tool arguments, tool results and tool schemas may legitimately contain a
+    data field with the same name and must stay intact.
+    """
+    if isinstance(obj, dict):
+        return {k: v for k, v in obj.items() if k != "cache_control"}
+    return obj
 
 
 def _normalize_content_value(value: Any) -> Any:
@@ -403,9 +407,10 @@ def _normalize_content_value(value: Any) -> Any:
 
     Only a content array holding a single plain text block is equivalent to the
     bare string. Arrays of tool_result, tool_use or multiple blocks stay arrays.
+    Only block-level `cache_control` metadata is stripped; nested data stays as-is.
     """
     if isinstance(value, list):
-        blocks = [_strip_cache_control(b) for b in value]
+        blocks = [_without_cache_control(b) for b in value]
         if (
             len(blocks) == 1
             and isinstance(blocks[0], dict)
@@ -415,29 +420,59 @@ def _normalize_content_value(value: Any) -> Any:
         ):
             return blocks[0]["text"]
         return blocks
-    return _strip_cache_control(value)
+    return _without_cache_control(value)
 
 
 def _normalize_message(msg: Any) -> Any:
     if not isinstance(msg, dict):
-        return _strip_cache_control(msg)
-    norm = _strip_cache_control(msg)
+        return msg
+    norm = _without_cache_control(msg)
     if "content" in norm:
         norm["content"] = _normalize_content_value(norm["content"])
     return norm
+
+
+def _normalize_system_value(value: Any) -> Any:
+    """Normalize a system payload or a leading system message dict."""
+    if isinstance(value, dict) and "content" in value:
+        return _normalize_message(value)
+    return _normalize_content_value(value)
+
+
+def _normalize_tools(tools: Any) -> Any:
+    """Strip cache_control metadata attached to tool definitions only.
+
+    Tool descriptions and schemas (`input_schema` / `parameters` / `function.parameters`)
+    are prompt data and stay untouched even when they define a property named
+    `cache_control`.
+    """
+    if not isinstance(tools, list):
+        return tools
+    normalized = []
+    for tool in tools:
+        if isinstance(tool, dict):
+            entry = _without_cache_control(tool)
+            fn = entry.get("function")
+            if isinstance(fn, dict):
+                entry = {**entry, "function": _without_cache_control(fn)}
+            normalized.append(entry)
+        else:
+            normalized.append(tool)
+    return normalized
 
 
 def extract_prefix_parts(req: dict[str, Any]) -> tuple[str, str, list[str]]:
     """Extract normalized (system_hash, tools_hash, [message_hashes]) for KV-cache diffing.
 
     Normalization ignores cache_control breakpoint placement and single text-block
-    arrays vs strings. Responses API requests (`instructions` / `input`) fold
-    `instructions` and `role == "developer"` items into the system hash and use the
-    remaining `input` items as the message sequence. OpenAI chat leading `system`
-    messages keep their existing handling.
+    arrays vs strings, without touching tool arguments or schema properties.
+    Responses API requests (`instructions` / `input`) fold `instructions` into the
+    system hash and keep every `input` item (including `developer` / `system`
+    roles) in its original order as the message sequence. OpenAI chat leading
+    `system` messages keep their existing handling.
     """
     system_val = req.get("system")
-    tools_val = _strip_cache_control(req.get("tools") or [])
+    tools_val = _normalize_tools(req.get("tools") or [])
     if "input" in req or "instructions" in req:
         raw_items = req.get("input")
         if isinstance(raw_items, list):
@@ -450,25 +485,18 @@ def extract_prefix_parts(req: dict[str, Any]) -> tuple[str, str, list[str]]:
         if not items and isinstance(extra_messages, list):
             items = list(extra_messages)
 
-        developer_items: list[Any] = []
-        conv_items: list[Any] = []
-        for item in items:
-            role = item.get("role") if isinstance(item, dict) else None
-            if role in ("developer", "system"):
-                developer_items.append(_normalize_message(item))
-            else:
-                conv_items.append(_normalize_message(item))
-
         system_payload: dict[str, Any] = {
             "instructions": _normalize_content_value(req.get("instructions")),
-            "developer": developer_items,
         }
-        if req.get("instructions") is None and not developer_items and system_val is not None:
-            system_payload["system"] = _normalize_message(system_val)
+        if req.get("instructions") is None and system_val is not None:
+            system_payload["system"] = _normalize_system_value(system_val)
+        # Keep all input items in their original positions: splitting developer /
+        # system items into a separate sequence would hide reordering and turn a
+        # trailing developer append into a false system break.
         return (
             sha256_obj(system_payload),
             sha256_obj(tools_val),
-            [sha256_obj(m) for m in conv_items],
+            [sha256_obj(_normalize_message(item)) for item in items],
         )
 
     messages = req.get("messages") or []
@@ -479,7 +507,7 @@ def extract_prefix_parts(req: dict[str, Any]) -> tuple[str, str, list[str]]:
     else:
         msg_list = messages
     return (
-        sha256_obj(_normalize_content_value(system_val)),
+        sha256_obj(_normalize_system_value(system_val)),
         sha256_obj(tools_val),
         [sha256_obj(_normalize_message(m)) for m in msg_list],
     )
@@ -542,6 +570,15 @@ def _is_c3_bust_break(entry: dict[str, Any]) -> bool:
     return where in ("system", "tools") or where.startswith("messages[")
 
 
+def _trial_turn_ids(trial_dir: Path) -> list[str]:
+    """Turn ids captured in a trial dir, covering meta, JSON and raw request files."""
+    return sorted({
+        path.name.split(".")[0]
+        for pattern in ("turn-*.meta.json", "turn-*.req.json", "turn-*.req.raw")
+        for path in trial_dir.glob(pattern)
+    })
+
+
 def analyze_trial_dir(
     trial_dir: Path,
     must_not: list[str] | None = None,
@@ -554,10 +591,7 @@ def analyze_trial_dir(
     required_canaries = required_canaries or []
 
     # A killed proxy can leave a request with no final meta. Include it in coverage.
-    turn_ids = sorted({
-        path.name.split(".")[0] for pattern in ("turn-*.meta.json", "turn-*.req.json", "turn-*.req.raw")
-        for path in trial_dir.glob(pattern)
-    })
+    turn_ids = _trial_turn_ids(trial_dir)
     turns: list[dict[str, Any]] = []
     prev_prefix: tuple[str, str, list[str]] | None = None
 
@@ -717,13 +751,15 @@ def recompute_prefix_for_trial(
     trial_dir: Path,
     output: Path | None = None,
 ) -> dict[str, Any]:
-    """Recompute KV prefix breaks from recorded turn-*.req.json without touching original files.
+    """Recompute KV prefix breaks from recorded turn requests without touching original files.
 
     Reads (and, when present, summarizes alongside) any existing `wiretap_summary.json`,
-    computes the previous unnormalized baseline and the current normalized rule from
-    `turn-*.req.json`, and reports false positives cleared, newly detected breaks, and
-    which downstream metrics (kv_break_count, turns[].prefix_status, C3_KV_CACHE_BUST)
-    change. Writes the report to `output` (default `<trial_dir>/prefix-recompute.json`).
+    computes the previous unnormalized baseline and the current normalized rule over the
+    same turn set as `analyze_trial_dir` (meta-only, `.req.raw` and malformed turns are
+    visited and reset the previous-prefix state instead of being skipped), and reports
+    false positives cleared, newly detected breaks, and which downstream metrics
+    (kv_break_count, turns[].prefix_status, C3_KV_CACHE_BUST) change. Writes the report
+    to `output` (default `<trial_dir>/prefix-recompute.json`).
     """
     trial_dir = Path(trial_dir)
     summary_path = trial_dir / "wiretap_summary.json"
@@ -731,12 +767,12 @@ def recompute_prefix_for_trial(
         json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else None
     )
 
-    turn_paths = {}
-    for path in trial_dir.glob("turn-*.req.json"):
-        stem = path.name[: -len(".req.json")]
-        suffix = stem.split("-", 1)[1]
-        if suffix.isdigit():
-            turn_paths[int(suffix)] = path
+    turn_paths: dict[int, Path] = {}
+    for turn_id in _trial_turn_ids(trial_dir):
+        parts = turn_id.split("-")
+        if len(parts) < 2 or not parts[1].isdigit():
+            continue
+        turn_paths[int(parts[1])] = trial_dir / f"{turn_id}.req.json"
 
     prev_legacy: tuple[str, str, list[str]] | None = None
     prev_norm: tuple[str, str, list[str]] | None = None
@@ -746,19 +782,27 @@ def recompute_prefix_for_trial(
     per_turn: list[dict[str, Any]] = []
 
     for turn_num in sorted(turn_paths):
-        parsed = json.loads(turn_paths[turn_num].read_text(encoding="utf-8", errors="replace"))
-        if not isinstance(parsed, dict):
-            continue
-        cur_legacy = _extract_prefix_parts_legacy(parsed)
-        cur_norm = extract_prefix_parts(parsed)
+        req_path = turn_paths[turn_num]
+        req_obj: dict[str, Any] = {}
+        if req_path.is_file():
+            try:
+                parsed = json.loads(req_path.read_text(encoding="utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                req_obj = parsed
+        # Match analyze_trial_dir: a missing/malformed turn has no prefix and resets
+        # previous-prefix state so the next valid turn is not compared across it.
+        cur_legacy = _extract_prefix_parts_legacy(req_obj) if req_obj else None
+        cur_norm = extract_prefix_parts(req_obj) if req_obj else None
 
-        old_status = "initial" if prev_legacy is None else "prefix_preserved"
-        if prev_legacy is not None:
+        old_status = "initial"
+        if prev_legacy is not None and cur_legacy is not None:
             old_status, brk = _compare_prefix(prev_legacy, cur_legacy)
             if brk is not None:
                 legacy_breaks.append({"turn": turn_num, **brk})
-        new_status = "initial" if prev_norm is None else "prefix_preserved"
-        if prev_norm is not None:
+        new_status = "initial"
+        if prev_norm is not None and cur_norm is not None:
             new_status, brk = _compare_prefix(prev_norm, cur_norm)
             if brk is not None:
                 new_breaks.append({"turn": turn_num, **brk})
@@ -900,6 +944,42 @@ class TrialRecorder:
             return tdir, n
 
 
+_HEADER_VALUE_ERROR_RE = re.compile(
+    r"(Invalid header value\s+)(?:b)?(?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
+)
+
+
+def _is_valid_header_value(value: Any) -> bool:
+    """Return True for a non-empty, single-line, latin-1 HTTP header field value."""
+    if not isinstance(value, str) or not value:
+        return False
+    return all(
+        ch == "\t" or 0x20 <= ord(ch) <= 0x7E or 0x80 <= ord(ch) <= 0xFF
+        for ch in value
+    )
+
+
+def _sanitize_transport_error(exc: BaseException, sensitive_values: tuple[str, ...] = ()) -> str:
+    """Format a transport exception without echoing credentials or header values."""
+    message = f"{type(exc).__name__}: {exc}"
+    variants: set[str] = set()
+    for value in sensitive_values:
+        if not value:
+            continue
+        variants.add(value)
+        quoted = repr(value)
+        variants.add(quoted)
+        variants.add(quoted[1:-1])
+        raw_repr = repr(value.encode("latin-1", "backslashreplace"))
+        variants.add(raw_repr)
+        variants.add(raw_repr[1:])
+        variants.add(raw_repr[2:-1])
+    for variant in sorted((v for v in variants if v), key=len, reverse=True):
+        message = message.replace(variant, "<REDACTED>")
+    # http.client embeds the offending header value as a repr literal.
+    return _HEADER_VALUE_ERROR_RE.sub(r"\1<REDACTED>", message)
+
+
 def _apply_auth_injection(
     out_headers: dict[str, str],
     secret_value: str,
@@ -909,13 +989,17 @@ def _apply_auth_injection(
     """Replace placeholder/client credentials with the host-held secret for upstream only.
 
     Only touches `out_headers` (never request bodies or recorded meta headers, which
-    come from `self.headers` and are already redacted for sensitive keys).
+    come from `self.headers` and are already redacted for sensitive keys). Raises
+    ValueError without echoing the credential when the value cannot be sent as a
+    legal HTTP header.
     """
     canonical = "x-api-key" if header_name.lower() == "x-api-key" else "Authorization"
     other = "x-api-key" if canonical.lower() == "authorization" else "Authorization"
+    value = f"{auth_scheme} {secret_value}".strip() if canonical == "Authorization" else secret_value
+    if not _is_valid_header_value(secret_value) or not _is_valid_header_value(value):
+        raise ValueError("injected auth header contains invalid characters")
     for k in [k for k in out_headers if k.lower() in (canonical.lower(), other.lower())]:
         del out_headers[k]
-    value = f"{auth_scheme} {secret_value}".strip() if canonical == "Authorization" else secret_value
     out_headers[canonical] = value
 
 
@@ -944,6 +1028,18 @@ def make_handler(
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[wiretap] {self.address_string()} - {fmt % args}\n")
+
+        def _send_config_error(self, message: str) -> None:
+            err = json.dumps({
+                "error": {"type": "wiretap_config_error", "message": message}
+            }).encode("utf-8")
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(err)
+            self.close_connection = True
 
         def _handle(self) -> None:
             started = time.monotonic()
@@ -1010,19 +1106,23 @@ def make_handler(
             out_headers["Host"] = f"{upstream_host}:{upstream_port}"
             out_headers["Accept-Encoding"] = "identity"
 
+            injected_secret: str | None = None
             if inject_auth_env or inject_auth_value:
                 secret = resolve_injected_secret()
                 if not secret:
-                    self.send_response(500)
-                    err = b'{"error":{"type":"wiretap_config_error","message":"upstream auth env is not set on host"}}'
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(err)
-                    self.close_connection = True
+                    self._send_config_error("upstream auth env is not set on host")
                     return
-                _apply_auth_injection(out_headers, secret, auth_header, auth_scheme)
+                try:
+                    _apply_auth_injection(out_headers, secret, auth_header, auth_scheme)
+                except ValueError:
+                    self._send_config_error("upstream auth credential contains invalid header characters")
+                    return
+                injected_secret = secret
+
+            sensitive_values = tuple(
+                value for key, value in out_headers.items()
+                if key.lower() in SENSITIVE_HEADER_KEYS and value
+            ) + ((injected_secret,) if injected_secret else ())
 
             conn: http.client.HTTPConnection | None = None
             status_code = 0
@@ -1080,7 +1180,7 @@ def make_handler(
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
             except Exception as exc:
-                error_msg = f"{type(exc).__name__}: {exc}"
+                error_msg = _sanitize_transport_error(exc, sensitive_values)
                 if status_code == 0:
                     err_body = json.dumps({"error": {"type": "wiretap_proxy_error", "message": error_msg}}).encode(
                         "utf-8"

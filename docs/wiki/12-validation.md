@@ -423,12 +423,12 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 
 [`evals/tools/wiretap_proxy.py`](../../evals/tools/wiretap_proxy.py) 的前缀检查比较相邻请求的 `(system_hash, tools_hash, [message_hashes])`（口径修正见 #511），`analyze_trial_dir` 把断点写进 `wiretap_summary.json` 的 `kv_breaks` 与 `turns[].prefix_status`，`triage_engine.py` 再把 `system`、`tools` 或 `messages[i]` 变化归为 `C3_KV_CACHE_BUST`。当前规则：
 
-- **哈希前归一化**：递归去掉消息、`system`、`tools` 里的 `cache_control` 提示字段；在消息 `content`（或 `system`）层把「只含一个 `text`/`input_text`/`output_text` block 的数组」与「同文本的字符串」视为等价。多段 block 数组、`tool_result`/`tool_use` 等结构不会被压平。因此 Claude Code / Kiana 每轮把 `cache_control` 标记从 `messages[1]` 移到 `messages[2]`、同时把单段 text 数组写成字符串时，`prefix_status` 保持 `prefix_preserved`；真正修改历史消息文本或顺序仍报 `messages[i]`（`first_diff_index` 给出下标），历史缩短仍报 `messages_shrunk`。
-- **Responses API（Codex，`/responses`）**：请求带 `instructions` 或 `input` 时，`instructions` 与 `input` 里的 `developer`/`system` 角色项一起归入 `system` 哈希，剩余 `input` 项作为对话消息序列参与逐条比较；`instructions` 或 `developer` 提示词变化报 `system_changed`，用户输入或后续项变化报 `messages[i]`。OpenAI Chat 的 `messages[0].role == "system"` 原有处理保持不变。
+- **哈希前归一化**：只去掉服务商元数据位置（顶层消息/`system`、消息 `content` block、`tools` 条目及其 `function`）的 `cache_control` 提示字段，工具参数（`tool_use.input`）和工具 JSON Schema（如 `input_schema.properties.cache_control`）里的同名字段保留并参与哈希；在消息 `content`（或 `system`）层把「只含一个 `text`/`input_text`/`output_text` block 的数组」与「同文本的字符串」视为等价。多段 block 数组、`tool_result`/`tool_use` 等结构不会被压平。因此 Claude Code / Kiana 每轮把 `cache_control` 标记从 `messages[1]` 移到 `messages[2]`、同时把单段 text 数组写成字符串时，`prefix_status` 保持 `prefix_preserved`；真正修改历史消息文本或顺序仍报 `messages[i]`（`first_diff_index` 给出下标），历史缩短仍报 `messages_shrunk`，工具参数或 schema 里的同名 `cache_control` 字段变化会正常报 `messages[i]` / `tools`。
+- **Responses API（Codex，`/responses`）**：请求带 `instructions` 或 `input` 时，`instructions` 单独归入 `system` 哈希，`input` 按原始顺序逐项参与逐条比较（`developer`/`system` 项保留原位，不拆开重排）；`instructions` 变化报 `system_changed`，任一 `input` 项（含 `developer`）内容或顺序变化报对应 `messages[i]`，在末尾追加新的 `developer`/`system` 项保持 `prefix_preserved`。OpenAI Chat 的 `messages[0].role == "system"` 原有处理保持不变。
 
 #### 用录好的请求重算已有结果
 
-对还留有 `turn-*.req.json` 的 trial 目录，离线重算不会覆盖原 `wiretap_summary.json`：
+对留有 `turn-*.meta.json`、`turn-*.req.json` 或 `turn-*.req.raw` 的 trial 目录，离线重算不会覆盖原 `wiretap_summary.json`：
 
 ```bash
 # 单目录重算，默认写 <trial-dir>/prefix-recompute.json，也可 --output 指定输出路径
@@ -439,7 +439,7 @@ python3 -B evals/tools/wiretap_proxy.py recompute-prefix \
   --trial-dir /path/to/trial-a --trial-dir /path/to/trial-b
 ```
 
-报告按同一批 `turn-*.req.json` 同时重算旧规则（不归一化、只读 `system`/`messages`）与新规则，列出：
+报告按与 `analyze_trial_dir` 相同的 turn 集合（`turn-*.meta.json`、`turn-*.req.json`、`turn-*.req.raw`）同时重算旧规则（不归一化、只读 `system`/`messages`）与新规则；缺少、损坏或非对象的 `turn-*.req.json`（以及只有 `.req.raw`/`.meta.json` 的 turn）和在线分析一样视为无前缀并重置前一条状态，不会跨过该 turn 比较而误报后续 turn，列出：
 
 - `false_positive_turns` / `false_positive_turn_count`：旧规则报断、新规则判为未断的 turn（`cache_control` 移动和单段 text 包装导致的假阳性）。
 - `newly_detected_turns` / `newly_detected_turn_count`：旧规则漏报、新规则检出的断点 turn（Codex `instructions` 或 `input` 真被改动而旧规则只读 `messages` 漏掉的断点）。
@@ -458,7 +458,7 @@ python3 -B evals/tools/wiretap_proxy.py serve \
   --inject-auth-env OPENAI_API_KEY --inject-auth-header Authorization
 ```
 
-`--inject-auth-env <ENV_NAME>` 指定宿主机环境变量名，`--inject-auth-header` 选 `Authorization`（默认，配 `--inject-auth-scheme` 前缀 `Bearer `）或 `x-api-key`。代理在 `_proxy_request` 里只改转发用的 `out_headers`：删掉容器发来的占位或客户端 `Authorization`/`x-api-key`，写入上游真值。落盘的 `turn-*.req.json` 只存请求体 JSON，`turn-*.meta.json` 里的 `request_headers` 记录的是 `self.headers` 且经 `redact_headers` 把 `Authorization`/`x-api-key` 写成 `<REDACTED>`，所以真密钥不会写进录制文件。宿主机缺少该环境变量时代理直接返回 500，不带空密钥打到上游。
+`--inject-auth-env <ENV_NAME>` 指定宿主机环境变量名，`--inject-auth-header` 选 `Authorization`（默认，配 `--inject-auth-scheme` 前缀 `Bearer `）或 `x-api-key`。代理在 `_proxy_request` 里只改转发用的 `out_headers`：删掉容器发来的占位或客户端 `Authorization`/`x-api-key`，写入上游真值。注入前会校验真值与最终 header 值（拒绝含 CR/LF、NUL、其他控制字符或非 latin-1 字符的值），不合法时直接返回不含密钥的 500 `wiretap_config_error` 且不请求上游；转发阶段 `http.client` 等传输异常写进 502 响应和 `turn-*.meta.json` 的 `error` 前会先脱敏（去掉注入凭证、敏感 header 值及 `Invalid header value b'...'` 里的字面值）。落盘的 `turn-*.req.json` 只存请求体 JSON，`turn-*.meta.json` 里的 `request_headers` 记录的是 `self.headers` 且经 `redact_headers` 把 `Authorization`/`x-api-key` 写成 `<REDACTED>`，所以真密钥不会写进录制文件。宿主机缺少该环境变量时代理直接返回 500，不带空密钥打到上游。
 
 [`evals/tools/proxy_key_trial.py`](../../evals/tools/proxy_key_trial.py) 的 `ProxyKeyTrial` 继承 [`native_work.py`](../../evals/tools/native_work.py) 的 `DockerTrial` 开启配合模式：容器内对应产品的 `ANTHROPIC_AUTH_TOKEN`（Kiana、Claude Code）或 `OPENAI_API_KEY`（Codex）通过 `--env KEY=eval-proxy-injected` 设为字面占位值（即使宿主机有同名真密钥也不会传进容器），也不要求宿主 runner 环境必须设置该密钥。`native_work.py` 的字节被消融预登记固定（`ablation/registration.json` 的 `common_native_work_sha256`，`register.py` 会核对仓库内文件），所以占位密钥模式放在子类里，不改动 `DockerTrial`；默认 `DockerTrial` 保持原行为（宿主必须提供真密钥并透传变量名），`run_native_switch.py`、`run_engineering_calibration.py`、`probe_efforts.py` 等现有调用不用改。要让容器内 `env` 无真密钥，调用方需改用 `ProxyKeyTrial(...)` 并把 `base_url` 指向上述带 `--inject-auth-env` 的本地 wiretap 代理。若上游网关本身已有鉴权注入而不需要 wiretap 转发，也可以直接让容器走网关并用 `ProxyKeyTrial`（占位值仅用于让客户端不因空 key 报错，鉴权由网关侧处理）。
 

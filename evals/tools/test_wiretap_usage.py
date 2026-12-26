@@ -14,6 +14,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wiretap_proxy
 from wiretap_proxy import (
     TrialRecorder,
     analyze_trial_dir,
@@ -174,6 +175,17 @@ class PrefixAndAuthTests(unittest.TestCase):
         }
         self.assertEqual(extract_prefix_parts(t1), extract_prefix_parts(t2))
 
+        # OpenAI chat leading system message keeps content-block normalization too
+        chat_sys1 = {"messages": [
+            {"role": "system", "content": [{"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": "hi"},
+        ]}
+        chat_sys2 = {"messages": [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "hi"},
+        ]}
+        self.assertEqual(extract_prefix_parts(chat_sys1), extract_prefix_parts(chat_sys2))
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._write_turn(root, 1, t1)
@@ -243,24 +255,26 @@ class PrefixAndAuthTests(unittest.TestCase):
         changed_instr["instructions"] = "You are Codex v2"
         self.assertNotEqual(extract_prefix_parts(r2)[0], extract_prefix_parts(changed_instr)[0])
 
-        # Changing developer message breaks system (not ignored as ordinary conversation or missed)
+        # Changing a developer item mutates that input item, not the system instructions
         changed_dev = json.loads(json.dumps(r2))
         changed_dev["input"][0]["content"] = "other dev rules"
-        self.assertNotEqual(extract_prefix_parts(r2)[0], extract_prefix_parts(changed_dev)[0])
-        self.assertEqual(extract_prefix_parts(r2)[2], extract_prefix_parts(changed_dev)[2])
+        self.assertEqual(extract_prefix_parts(r2)[0], extract_prefix_parts(changed_dev)[0])
+        self.assertNotEqual(extract_prefix_parts(r2)[2][0], extract_prefix_parts(changed_dev)[2][0])
+        self.assertEqual(extract_prefix_parts(r2)[2][1], extract_prefix_parts(changed_dev)[2][1])
 
-        # Changing user input breaks message at index 0 (developer folded into system)
+        # Changing user input breaks message at index 1; developer stays at index 0
         changed_input = json.loads(json.dumps(r2))
         changed_input["input"][1]["content"] = "different task"
         self.assertEqual(extract_prefix_parts(r2)[:2], extract_prefix_parts(changed_input)[:2])
-        self.assertNotEqual(extract_prefix_parts(r2)[2][0], extract_prefix_parts(changed_input)[2][0])
-        # With two non-developer messages, mutating the second reports message index 1
+        self.assertEqual(extract_prefix_parts(r2)[2][0], extract_prefix_parts(changed_input)[2][0])
+        self.assertNotEqual(extract_prefix_parts(r2)[2][1], extract_prefix_parts(changed_input)[2][1])
+        # With three input items, mutating the third reports message index 2
         with_second = json.loads(json.dumps(r2))
         with_second["input"].append({"role": "assistant", "content": "reply"})
         with_second_mut = json.loads(json.dumps(with_second))
         with_second_mut["input"][2]["content"] = "reply mutated"
-        self.assertEqual(len(extract_prefix_parts(with_second)[2]), 2)
-        self.assertNotEqual(extract_prefix_parts(with_second)[2][1], extract_prefix_parts(with_second_mut)[2][1])
+        self.assertEqual(len(extract_prefix_parts(with_second)[2]), 3)
+        self.assertNotEqual(extract_prefix_parts(with_second)[2][2], extract_prefix_parts(with_second_mut)[2][2])
 
         # String input form
         str_input = {"instructions": "sys", "input": "hello"}
@@ -283,7 +297,7 @@ class PrefixAndAuthTests(unittest.TestCase):
             self._write_turn(root, 4, changed_user)
             summary = analyze_trial_dir(root)
             wheres = [b["where"] for b in summary["kv_breaks"]]
-            self.assertEqual(wheres, ["system", "messages[0]"])
+            self.assertEqual(wheres, ["messages[0]", "messages[1]"])
 
     def test_recompute_prefix_reports_false_positives_and_misses_without_touching_original(self):
         # Trial A (Claude Code style false positive on turn 2, real break on turn 3)
@@ -424,6 +438,275 @@ class PrefixAndAuthTests(unittest.TestCase):
         finally:
             upstream.shutdown()
             upstream.server_close()
+
+    def test_cache_control_inside_tool_schema_and_arguments_is_preserved(self):
+        base = {
+            "system": "SYS",
+            "tools": [{
+                "name": "configure",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "cache_control": {"type": "string", "description": "user supplied"},
+                    },
+                },
+            }],
+            "messages": [
+                {"role": "user", "content": "configure"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "configure", "input": {"cache_control": "ephemeral"}},
+                ]},
+            ],
+        }
+        schema_changed = json.loads(json.dumps(base))
+        schema_changed["tools"][0]["input_schema"]["properties"]["cache_control"]["type"] = "integer"
+        args_changed = json.loads(json.dumps(schema_changed))
+        args_changed["messages"][1]["content"][0]["input"]["cache_control"] = "persistent"
+
+        self.assertNotEqual(extract_prefix_parts(base)[1], extract_prefix_parts(schema_changed)[1])
+        self.assertNotEqual(extract_prefix_parts(schema_changed)[2][1], extract_prefix_parts(args_changed)[2][1])
+
+        # Provider metadata at message-block and tool-entry levels is still ignored
+        metadata_only = json.loads(json.dumps(base))
+        metadata_only["messages"][0]["content"] = [
+            {"type": "text", "text": "configure", "cache_control": {"type": "ephemeral"}}
+        ]
+        metadata_only["tools"][0]["cache_control"] = {"type": "ephemeral"}
+        self.assertEqual(extract_prefix_parts(base), extract_prefix_parts(metadata_only))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_turn(root, 1, base)
+            self._write_turn(root, 2, schema_changed)
+            self._write_turn(root, 3, args_changed)
+            summary = analyze_trial_dir(root)
+            self.assertEqual([b["where"] for b in summary["kv_breaks"]], ["tools", "messages[1]"])
+
+    def test_recompute_prefix_resets_across_turns_missing_request_json(self):
+        t1 = {"system": "SYS", "messages": [{"role": "user", "content": "u1"}]}
+        t3 = {"system": "SYS", "messages": [{"role": "user", "content": "u1 mutated"}]}
+        missing_variants = (
+            ("raw_only", lambda root: (root / "turn-0002.req.raw").write_bytes(b'{"system":"SYS"}')),
+            ("meta_only", lambda root: (root / "turn-0002.meta.json").write_text(
+                json.dumps({"status_code": 200, "response_summary": {}}), encoding="utf-8")),
+            ("malformed", lambda root: (
+                (root / "turn-0002.req.json").write_text("{not json", encoding="utf-8"),
+                (root / "turn-0002.meta.json").write_text(
+                    json.dumps({"status_code": 200, "response_summary": {}}), encoding="utf-8"),
+            )),
+            ("non_object", lambda root: (
+                (root / "turn-0002.req.json").write_text("[]", encoding="utf-8"),
+                (root / "turn-0002.meta.json").write_text(
+                    json.dumps({"status_code": 200, "response_summary": {}}), encoding="utf-8"),
+            )),
+        )
+        for name, write_missing in missing_variants:
+            with self.subTest(kind=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self._write_turn(root, 1, t1)
+                write_missing(root)
+                self._write_turn(root, 3, t3)
+                summary = analyze_trial_dir(root)
+                self.assertEqual([t["prefix_status"] for t in summary["turns"]], ["initial"] * 3)
+                self.assertEqual(summary["kv_breaks"], [])
+
+                report = recompute_prefix_for_trial(root)
+                self.assertEqual(report["turns_examined"], len(summary["turns"]))
+                self.assertEqual([t["prefix_status"] for t in report["turns"]], ["initial"] * 3)
+                self.assertEqual(report["legacy_kv_break_count"], 0)
+                self.assertEqual(report["new_kv_break_count"], 0)
+                self.assertEqual(report["false_positive_turns"], [])
+                self.assertEqual(report["newly_detected_turns"], [])
+
+    def test_responses_input_order_and_appended_developer_keep_prefix(self):
+        dev = {"role": "developer", "content": "dev rules"}
+        user = {"role": "user", "content": "task"}
+        ordered = {"instructions": "sys", "input": [dev, user]}
+        swapped = {"instructions": "sys", "input": [user, dev]}
+        self.assertEqual(extract_prefix_parts(ordered)[0], extract_prefix_parts(swapped)[0])
+        self.assertNotEqual(extract_prefix_parts(ordered)[2], extract_prefix_parts(swapped)[2])
+
+        appended = {"instructions": "sys", "input": [dev, user, {"role": "developer", "content": "extra"}]}
+        self.assertEqual(extract_prefix_parts(ordered)[0], extract_prefix_parts(appended)[0])
+        self.assertEqual(extract_prefix_parts(ordered)[2], extract_prefix_parts(appended)[2][:2])
+        reordered = {"instructions": "sys", "input": [user, dev, {"role": "developer", "content": "extra"}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_turn(root, 1, ordered)
+            self._write_turn(root, 2, appended)
+            self._write_turn(root, 3, reordered)
+            summary = analyze_trial_dir(root)
+            self.assertEqual(summary["turns"][1]["prefix_status"], "prefix_preserved")
+            self.assertEqual([(b["turn"], b["where"]) for b in summary["kv_breaks"]], [(3, "messages[0]")])
+
+    def test_proxy_rejects_invalid_injected_auth_header_without_leaking_secret(self):
+        marker = "sk-host-secret-marker"
+        cases = (
+            ("x-api-key", f"{marker}\n", True),
+            ("x-api-key", f"{marker}\r\nX-Injected: 1", True),
+            ("x-api-key", f"{marker}\x00", False),
+            ("x-api-key", f"{marker}\u0100", True),
+            ("Authorization", f"{marker}\n", True),
+            ("Authorization", f"{marker}\r\nX-Injected: 1", True),
+        )
+        seen = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                seen.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        try:
+            for header, secret, via_env in cases:
+                with self.subTest(header=header, secret=repr(secret)), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    handler_kwargs = (
+                        {"inject_auth_env": "KIANA_TEST_WIRETAP_BAD_KEY"}
+                        if via_env else {"inject_auth_value": secret}
+                    )
+                    proxy = ThreadingHTTPServer(
+                        ("127.0.0.1", 0),
+                        make_handler(
+                            f"http://127.0.0.1:{upstream.server_address[1]}",
+                            TrialRecorder(root),
+                            inject_auth_header=header,
+                            **handler_kwargs,
+                        ),
+                    )
+                    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+                    try:
+                        def send_bad_request():
+                            req = urllib.request.Request(
+                                f"http://127.0.0.1:{proxy.server_address[1]}/trial/t1/v1/messages",
+                                data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
+                            exc = ctx.exception
+                            body = exc.read().decode("utf-8")
+                            exc.close()
+                            return exc.code, body
+
+                        if via_env:
+                            with unittest.mock.patch.dict(os.environ, {"KIANA_TEST_WIRETAP_BAD_KEY": secret}):
+                                status, body = send_bad_request()
+                        else:
+                            status, body = send_bad_request()
+                        self.assertEqual(status, 500)
+                        payload = json.loads(body)
+                        self.assertEqual(payload["error"]["type"], "wiretap_config_error")
+                        self.assertNotIn(marker, body)
+                        self.assertEqual(seen, [])
+                        for path in root.rglob("*"):
+                            if path.is_file():
+                                self.assertNotIn(
+                                    marker,
+                                    path.read_text(encoding="utf-8", errors="replace"),
+                                    f"secret leaked into {path.name}",
+                                )
+                    finally:
+                        proxy.shutdown()
+                        proxy.server_close()
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_sanitize_transport_error_redacts_header_values(self):
+        secret = "sk-host-secret-marker"
+        msg = wiretap_proxy._sanitize_transport_error(
+            ValueError(f"Invalid header value {repr((secret + chr(10)).encode())}")
+        )
+        self.assertEqual(msg, "ValueError: Invalid header value <REDACTED>")
+        msg_with_secret = wiretap_proxy._sanitize_transport_error(
+            ValueError(f"transport rejected header {secret}"), (secret,)
+        )
+        self.assertNotIn(secret, msg_with_secret)
+        self.assertIn("<REDACTED>", msg_with_secret)
+
+    def test_proxy_redacts_transport_error_and_meta_with_injected_header(self):
+        secret = "sk-host-secret-marker"
+        attempts = []
+
+        class FakeHTTPConnection:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, method, target, body=None, headers=None):
+                attempts.append(dict(headers or {}))
+                raise ValueError(f"Invalid header value {repr((secret + chr(10)).encode())}")
+
+            def close(self):
+                pass
+
+        class FakeClient:
+            HTTPConnection = FakeHTTPConnection
+            HTTPSConnection = FakeHTTPConnection
+
+            class IncompleteRead(Exception):
+                pass
+
+        class FakeHttp:
+            client = FakeClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proxy = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                make_handler(
+                    "http://127.0.0.1:9",
+                    TrialRecorder(root),
+                    inject_auth_value=secret,
+                    inject_auth_header="x-api-key",
+                ),
+            )
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            try:
+                with unittest.mock.patch.object(wiretap_proxy, "http", FakeHttp):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{proxy.server_address[1]}/trial/t1/v1/messages",
+                        data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
+                    exc = ctx.exception
+                    body = exc.read().decode("utf-8")
+                    exc.close()
+                    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                            f"http://127.0.0.1:{proxy.server_address[1]}/_wiretap/flush", timeout=5) as flush:
+                        self.assertEqual(flush.status, 200)
+                self.assertEqual(exc.code, 502)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(attempts[0].get("x-api-key"), secret)
+                payload = json.loads(body)
+                self.assertEqual(payload["error"]["type"], "wiretap_proxy_error")
+                self.assertIn("Invalid header value <REDACTED>", payload["error"]["message"])
+                self.assertNotIn(secret, body)
+
+                tdir = root / "t1"
+                meta = json.loads((tdir / "turn-0001.meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["status_code"], 0)
+                self.assertIn("Invalid header value <REDACTED>", meta["error"])
+                self.assertNotIn(secret, meta["error"])
+                for path in tdir.glob("turn-*"):
+                    self.assertNotIn(
+                        secret,
+                        path.read_text(encoding="utf-8", errors="replace"),
+                        f"secret leaked into {path.name}",
+                    )
+            finally:
+                proxy.shutdown()
+                proxy.server_close()
 
 
 if __name__ == "__main__":
