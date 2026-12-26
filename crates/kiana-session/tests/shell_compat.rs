@@ -21,7 +21,7 @@ use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
 
-use common::{HarnessOptions, create_harness};
+use common::{HarnessOptions, create_harness, strip_elapsed_note};
 use session_support::{SdkFixture, empty_loader, run, sdk_fixture, settings};
 
 const DAY: u64 = 86_400_000;
@@ -162,7 +162,7 @@ async fn run_bash(session: &AgentSession, call_id: &str, command: &str) -> Strin
         .execute(call_id, json!({"command": command}), None, None)
         .await
         .expect("execute bash");
-    tool_output_text(&result)
+    strip_elapsed_note(&tool_output_text(&result))
 }
 
 fn tool_output_text(

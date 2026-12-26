@@ -205,8 +205,10 @@ async fn bash_children_receive_the_session_traceparent() {
             .await
             .expect("prompt");
         let result = get_tool_result(&harness, "bash");
-        let text = get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
-            kiana_ai::types::Message::ToolResult(result),
+        let text = strip_elapsed_note(&get_message_text(
+            &kiana_agent_core::types::AgentMessage::Standard(kiana_ai::types::Message::ToolResult(
+                result,
+            )),
         ));
         let (traceparent, tracestate) = text.split_once('|').expect("both values present");
         let parts: Vec<&str> = traceparent.trim().split('-').collect();

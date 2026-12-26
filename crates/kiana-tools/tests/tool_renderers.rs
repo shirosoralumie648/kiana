@@ -99,6 +99,17 @@ fn result_with_text(text: &str) -> AgentToolResult<JsonValue> {
     }
 }
 
+fn render_result_raw(
+    renderers: &ToolRenderers,
+    result: &AgentToolResult<JsonValue>,
+    options: &ToolRenderResultOptions,
+    ctx: &ToolRenderContext,
+) -> String {
+    let render_result = renderers.render_result.as_ref().expect("render_result");
+    let mut component = render_result(result, options, &theme(), ctx);
+    component.render(200).join("\n")
+}
+
 fn truncation_details() -> JsonValue {
     json!({
         "truncation": {
@@ -225,6 +236,26 @@ fn bash_renderer_formats_elapsed_and_took_from_the_timer_state() {
         &completed_ctx,
     );
     assert!(completed.contains("Took 4.2s"), "rendered: {completed}");
+}
+
+#[test]
+fn bash_renderer_keeps_theme_color_for_colored_output() {
+    let renderers = create_shell_renderers("$");
+    let ctx = context(json!({ "command": "printf color" }), false, false, true);
+    let result = result_with_text("\u{1b}[31mred\u{1b}[0m plain\nsecond line");
+    let raw = render_result_raw(
+        &renderers,
+        &result,
+        &ToolRenderResultOptions {
+            expanded: true,
+            is_partial: false,
+        },
+        &ctx,
+    );
+    assert!(raw.contains("\u{1b}["), "rendered without color: {raw:?}");
+    let plain = strip_terminal_sequences(&raw);
+    assert!(plain.contains("red plain"), "plain: {plain}");
+    assert!(plain.contains("second line"), "plain: {plain}");
 }
 
 #[test]

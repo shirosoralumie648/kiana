@@ -95,6 +95,7 @@ use crate::definition::wrap_tool_definition;
 use crate::output_accumulator::{
     OutputAccumulator, OutputAccumulatorError, OutputAccumulatorOptions, OutputSnapshot,
 };
+use crate::output_clean::{clean_command_output, format_elapsed_note, timeout_hint};
 use crate::read::effective_cwd;
 #[cfg(feature = "tui")]
 use crate::renderers::bash::create_shell_renderers;
@@ -1448,7 +1449,9 @@ fn text_block(text: String) -> UserContentBlock {
 /// `formatOutput(snapshot, emptyText)`。
 ///
 /// 返回（给模型的文本, 可选 details）。`content` 为空时用 `empty_text` 占位（主流程传
-/// `"(no output)"`，错误路径传 `""`，因此错误只剩状态行）。发生截断时把
+/// `"(no output)"`，错误路径传 `""`，因此错误只剩状态行）。非空时经
+/// `clean_command_output` 清理（去 ANSI/控制字符、进度条只留最后状态、合并重复行，
+/// 二进制换成说明）；清理后为空也回落到 `empty_text`。发生截断时把
 /// `BashToolDetails` 放进 details，并按三种情形追加脚注：
 /// - `last_line_partial`：最后一行被字节上限截断，脚注给出行号与 `output_bytes`；
 /// - `truncated_by == Lines`：只给出行区间；
@@ -1465,7 +1468,16 @@ fn format_output(
     let mut text = if snapshot.content.is_empty() {
         empty_text.to_string()
     } else {
-        snapshot.content.clone()
+        let cleaned = clean_command_output(
+            &snapshot.content,
+            usize::try_from(truncation.total_bytes).unwrap_or(usize::MAX),
+            snapshot.full_output_path.as_deref(),
+        );
+        if cleaned.is_empty() {
+            empty_text.to_string()
+        } else {
+            cleaned
+        }
     };
     let mut details: Option<BashToolDetails> = None;
     if truncation.truncated {
@@ -1505,6 +1517,14 @@ fn append_status(text: &str, status: &str) -> String {
         status.to_string()
     } else {
         format!("{text}\n\n{status}")
+    }
+}
+
+/// 运行超过 1 秒时在结果末尾追加用时说明。
+fn with_elapsed_note(text: String, started_at: Instant) -> String {
+    match format_elapsed_note(started_at.elapsed()) {
+        Some(note) => append_status(&text, &note),
+        None => text,
     }
 }
 
@@ -1924,6 +1944,7 @@ impl ToolDefinitionExecute for ShellExecute {
                             &text,
                             &format!("Command timed out after {timeout_secs} seconds"),
                         );
+                        text = append_status(&text, timeout_hint());
                         if suffix.contains("unconfirmed") {
                             text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
                         }
@@ -1940,10 +1961,8 @@ impl ToolDefinitionExecute for ShellExecute {
             let (mut output_text, mut details) =
                 format_output(&snapshot, accumulator.get_last_line_bytes(), "(no output)");
             let Some(exit_code) = result.exit_code else {
-                return Err(tool_error(append_status(
-                    &output_text,
-                    "Command terminated without an exit code",
-                )));
+                let text = append_status(&output_text, "Command terminated without an exit code");
+                return Err(tool_error(text));
             };
             if let Some(capture) = &cwd_capture
                 && let Some(state) = active_shell_cwd
@@ -2005,6 +2024,7 @@ impl ToolDefinitionExecute for ShellExecute {
             if let Some(reset_to) = reset_notice {
                 output_text.push_str(&format!("\nShell cwd was reset to {}", reset_to.display()));
             }
+            output_text = with_elapsed_note(output_text, started_at);
             Ok(AgentToolResult {
                 content: vec![text_block(output_text)],
                 details: details_value(details),
