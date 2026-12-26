@@ -2,7 +2,7 @@
 //! Reuse Agent's selection, authorization, catalog and rendering logic.
 //! There is no prompt channel here. A key cannot start a conversation.
 use super::*;
-use crate::terminal_ui::mouse::{Gesture, Pointer};
+use crate::terminal_ui::mouse::{self, Gesture, Input, Pointer};
 
 pub(crate) struct Controls(Box<Ui>);
 impl Controls {

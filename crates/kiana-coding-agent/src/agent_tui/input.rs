@@ -1,6 +1,7 @@
 //! Input dispatch keeps pending confirmations separate from typed text.
 use super::dialog::{DraftRoute, draft_typing_key, type_draft_key};
 use super::*;
+use crate::terminal_ui::mouse::{self, Input};
 use crate::terminal_ui::shortcuts::{self, Action as Chat};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -348,7 +349,7 @@ impl Ui {
 }
 
 impl Ui {
-    async fn handle_inputs(
+    pub(super) async fn handle_inputs(
         &mut self,
         screen: &mut Screen,
         rpc: &mut Rpc,

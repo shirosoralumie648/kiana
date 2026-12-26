@@ -2,7 +2,7 @@
 //! permission. Work grants expire with the ticket run and never create
 //! session rules. Only the host can decide which actions are offered.
 use super::*;
-use crate::terminal_ui::mouse::Gesture;
+use crate::terminal_ui::mouse::{Gesture, Input};
 use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision};
 use kiana_session::personal_home::progress::time;
 
