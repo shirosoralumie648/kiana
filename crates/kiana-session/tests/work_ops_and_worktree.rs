@@ -5,7 +5,7 @@ use std::process::Command;
 use kiana_config::settings::integrations::GitWorktreeSettings;
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_session::integrations::git::{
-    GIT_OUTPUT_LIMIT_BYTES, GitError, GitOutput, GitRunner, SystemGitRunner,
+    GIT_OUTPUT_LIMIT_BYTES, GitError, GitOutput, GitRunner, GitStreamSink, SystemGitRunner,
 };
 use kiana_session::integrations::worktree::{
     CreateWorktreeOptions, ManagedWorktrees, SweepOptions, SweepReason, inherit_project_trust,
@@ -908,11 +908,11 @@ impl GitRunner for LargeLsFilesGit<'_> {
         &self,
         cwd: &Path,
         args: &[&str],
-        on_chunk: &mut (dyn FnMut(&[u8]) -> Result<(), GitError> + Send),
+        sink: &mut dyn GitStreamSink,
         cancel: &CancellationToken,
     ) -> Result<(), GitError> {
         if !Self::is_ls_files_stage(args) {
-            return self.inner.run_stream(cwd, args, on_chunk, cancel).await;
+            return self.inner.run_stream(cwd, args, &mut *sink, cancel).await;
         }
         let real = self.inner.run(cwd, args, 4096, cancel).await?;
         if !real.success() {
@@ -944,7 +944,7 @@ impl GitRunner for LargeLsFilesGit<'_> {
                     return Err(GitError::Cancelled);
                 }
                 let end = (offset + sizes[turn % sizes.len()]).min(part.len());
-                on_chunk(&part[offset..end])?;
+                sink.write_chunk(&part[offset..end])?;
                 offset = end;
                 turn += 1;
             }
@@ -1103,7 +1103,7 @@ async fn system_git_runner_run_stream_reads_past_capture_limit() {
                 .run_stream(
                     &root,
                     &["ls-files", "--stage", "-z"],
-                    &mut |chunk: &[u8]| {
+                    &mut |chunk: &[u8]| -> Result<(), GitError> {
                         total_bytes += chunk.len();
                         nul_count += chunk.iter().filter(|byte| **byte == 0).count();
                         chunks += 1;
@@ -1130,7 +1130,7 @@ async fn system_git_runner_run_stream_reads_past_capture_limit() {
                 .run_stream(
                     &root,
                     &["ls-files", "--stage", "-z"],
-                    &mut |_chunk: &[u8]| {
+                    &mut |_chunk: &[u8]| -> Result<(), GitError> {
                         seen += 1;
                         Err(GitError::Cancelled)
                     },
@@ -1145,7 +1145,7 @@ async fn system_git_runner_run_stream_reads_past_capture_limit() {
                 .run_stream(
                     &root,
                     &["rev-parse", "--verify", "refs/heads/kiana-558-missing"],
-                    &mut |_chunk: &[u8]| Ok(()),
+                    &mut |_chunk: &[u8]| -> Result<(), GitError> { Ok(()) },
                     &cancel,
                 )
                 .await;
@@ -1158,7 +1158,7 @@ async fn system_git_runner_run_stream_reads_past_capture_limit() {
                 .run_stream(
                     &root,
                     &["ls-files", "--stage", "-z"],
-                    &mut |_chunk: &[u8]| Ok(()),
+                    &mut |_chunk: &[u8]| -> Result<(), GitError> { Ok(()) },
                     &cancelled,
                 )
                 .await;
@@ -1171,7 +1171,7 @@ async fn system_git_runner_run_stream_reads_past_capture_limit() {
                 .run_stream(
                     &root,
                     &["rev-parse", "HEAD"],
-                    &mut |chunk: &[u8]| {
+                    &mut |chunk: &[u8]| -> Result<(), GitError> {
                         head.push_str(std::str::from_utf8(chunk).unwrap());
                         Ok(())
                     },

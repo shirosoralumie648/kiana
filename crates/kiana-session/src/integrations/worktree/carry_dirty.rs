@@ -167,7 +167,7 @@ impl ManagedWorktrees<'_> {
             .run_stream(
                 &self.source,
                 &["ls-files", "--stage", "-z"],
-                &mut |chunk: &[u8]| scanner.push(chunk),
+                &mut |chunk: &[u8]| -> Result<(), GitError> { scanner.push(chunk) },
                 cancel,
             )
             .await?;

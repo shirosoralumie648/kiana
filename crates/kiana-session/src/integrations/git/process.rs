@@ -65,6 +65,22 @@ impl GitOutput {
     }
 }
 
+/// 流式读取 git stdout 时的分块接收器。
+/// 满足 `FnMut(&[u8]) -> Result<(), GitError> + Send` 的闭包自动实现它。
+pub trait GitStreamSink: Send {
+    /// 收到一段 stdout 字节；返回错误会中止命令并清理子进程。
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), GitError>;
+}
+
+impl<F> GitStreamSink for F
+where
+    F: FnMut(&[u8]) -> Result<(), GitError> + Send,
+{
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), GitError> {
+        self(chunk)
+    }
+}
+
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait GitRunner: Send + Sync {
@@ -77,13 +93,13 @@ pub trait GitRunner: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<GitOutput, GitError>;
 
-    /// 边读边把 stdout 分块交给 `on_chunk`，不把完整输出攒进内存。
+    /// 边读边把 stdout 分块交给 `sink`，不把完整输出攒进内存。
     /// 默认实现退回有界 `run`；`SystemGitRunner` 覆写为流式读取，不受单次捕获上限约束。
     async fn run_stream(
         &self,
         cwd: &Path,
         args: &[&str],
-        on_chunk: &mut (dyn FnMut(&[u8]) -> Result<(), GitError> + Send),
+        sink: &mut dyn GitStreamSink,
         cancel: &CancellationToken,
     ) -> Result<(), GitError> {
         if cancel.is_cancelled() {
@@ -96,7 +112,7 @@ pub trait GitRunner: Send + Sync {
         if output.truncated {
             return Err(GitError::OutputTruncated("stdout"));
         }
-        on_chunk(&output.stdout)
+        sink.write_chunk(&output.stdout)
     }
 }
 
@@ -224,7 +240,7 @@ impl GitRunner for SystemGitRunner {
         &self,
         cwd: &Path,
         args: &[&str],
-        on_chunk: &mut (dyn FnMut(&[u8]) -> Result<(), GitError> + Send),
+        sink: &mut dyn GitStreamSink,
         cancel: &CancellationToken,
     ) -> Result<(), GitError> {
         if cancel.is_cancelled() {
@@ -245,7 +261,7 @@ impl GitRunner for SystemGitRunner {
                     if count == 0 {
                         break;
                     }
-                    on_chunk(&buffer[..count])?;
+                    sink.write_chunk(&buffer[..count])?;
                 }
                 Ok::<(), GitError>(())
             };
