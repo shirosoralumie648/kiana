@@ -30,22 +30,24 @@ pub(super) async fn execute(
         let result = undo_checkpoint(&session, slot, command).await?;
         return Ok(Some(success_response(id, name, Some(result))));
     }
+    // Capture the leaf before the action runs. A conversation rewind moves the leaf
+    // during `checkpoint_action`, and undo has to branch back to the leaf from before.
+    let previous_leaf = session.session_manager().get_leaf_id().map(str::to_owned);
     let (mut result, undo) = checkpoint_action(&session, name, command).await?;
     let mut saved = lock_slot(slot);
     if name == "restore_checkpoint" && result["cancelled"] != true {
         let conversation = result["conversation"] == true;
         if conversation || !undo.is_empty() {
-            let manager = session.session_manager();
-            let leaf = manager.get_leaf_id();
+            let rewind_leaf = session.session_manager().get_leaf_id().map(str::to_owned);
             result["canUndo"] = json!(true);
             result["undoId"] = json!(uuid::Uuid::new_v4().to_string());
             *saved = Some(CheckpointUndo {
                 id: result["undoId"].as_str().unwrap_or_default().to_owned(),
                 session: session.session_id(),
-                previous_leaf: leaf,
+                previous_leaf,
                 conversation,
                 files: undo,
-                rewind_leaf: leaf,
+                rewind_leaf,
             });
         }
     }
@@ -83,7 +85,7 @@ async fn undo_checkpoint(
     let mut saved = lock_slot(slot);
     let undo_id = command["undoId"].as_str();
     let state = saved
-        .as_ref()
+        .as_mut()
         .filter(|state| {
             state.session == session.session_id()
                 && state.rewind_leaf.as_deref() == leaf.as_deref()
@@ -98,7 +100,8 @@ async fn undo_checkpoint(
             .undo_rewind_conversation(leaf.as_deref(), state.previous_leaf.as_deref())
             .map_err(|e| e.to_string())?;
     }
-    let restored = match apply_restore_undo(session.cwd(), &state.files) {
+    let code = !state.files.is_empty();
+    let restored = match apply_restore_undo(session.cwd(), &mut state.files) {
         Ok(restored) => restored,
         Err(error) => {
             if state.conversation {
@@ -109,7 +112,6 @@ async fn undo_checkpoint(
         }
     };
     let conversation = state.conversation;
-    let code = !state.files.is_empty();
     *saved = None;
     Ok(json!({
         "restored": restored,

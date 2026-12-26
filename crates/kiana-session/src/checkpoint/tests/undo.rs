@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 
@@ -319,8 +321,8 @@ fn ignored_env_reports_missing_snapshot_and_restore_can_be_undone() {
         );
 
         // Undo the undo: check.py removed again (its pre-restore state).
-        let undo_files = report.into_undo_files();
-        apply_restore_undo(&fx.workdir, &undo_files).unwrap();
+        let mut undo_files = report.into_undo_files();
+        apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
         assert!(!fx.workdir.join("check.py").exists());
 
         // A user edit after restore blocks undo instead of overwriting it.
@@ -339,11 +341,228 @@ fn apply_restore_undo_refuses_overwriting_post_restore_edits() {
         .manager
         .restore(&fx.workdir, Some(&commit), &ledger)
         .unwrap();
-    let undo_files = report.into_undo_files();
+    let mut undo_files = report.into_undo_files();
     fs::write(fx.workdir.join("check.py"), "changed after restore\n").unwrap();
-    assert!(apply_restore_undo(&fx.workdir, &undo_files).is_err());
+    assert!(apply_restore_undo(&fx.workdir, &mut undo_files).is_err());
     assert_eq!(
         fs::read_to_string(fx.workdir.join("check.py")).unwrap(),
         "changed after restore\n"
     );
+}
+
+#[test]
+fn unledgered_rename_does_not_pair_edited_snapshot_file() {
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::remove_file(fx.workdir.join("check.py")).unwrap();
+    fs::write(fx.workdir.join("src/a.py"), "print('ok')\n").unwrap();
+    let ledger = fx.ledger();
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    assert!(
+        report.restored.is_empty(),
+        "restored: {:?}",
+        report.restored
+    );
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
+        "print('ok')\n"
+    );
+    assert!(!fx.workdir.join("check.py").exists());
+    assert!(
+        report
+            .skipped_details
+            .iter()
+            .any(|d| d.path == "check.py" && d.reason.contains("两端"))
+    );
+    assert!(
+        report
+            .skipped_details
+            .iter()
+            .any(|d| d.path == "src/a.py" && d.reason.contains("保留现状"))
+    );
+}
+
+#[test]
+fn apply_restore_undo_keeps_finished_files_when_a_later_file_fails() {
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::write(fx.workdir.join("src/a.py"), "agent edit\n").unwrap();
+    fs::remove_file(fx.workdir.join("check.py")).unwrap();
+    let mut ledger = fx.ledger();
+    observe(
+        &mut ledger,
+        &[
+            (FileChangeKind::Modify, "src/a.py", None),
+            (FileChangeKind::Delete, "check.py", None),
+        ],
+    );
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    assert_eq!(
+        report.restored,
+        vec!["check.py".to_string(), "src/a.py".to_string()]
+    );
+    let mut undo_files = report.into_undo_files();
+    let paths: Vec<&str> = undo_files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["check.py", "src/a.py"]);
+
+    // A directory where the temp file must go makes the second undo fail.
+    let blocker = fx
+        .workdir
+        .canonicalize()
+        .unwrap()
+        .join("src")
+        .join(format!("a.py.kiana-tmp.{}", std::process::id()));
+    fs::create_dir(&blocker).unwrap();
+    let error = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap_err();
+    assert!(error.to_string().contains("io error"), "{error}");
+    assert!(!fx.workdir.join("check.py").exists());
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
+        "a=1\n"
+    );
+    assert_eq!(undo_files.len(), 1);
+    assert_eq!(undo_files[0].path, "src/a.py");
+
+    // Once the obstacle is gone, retrying only undoes the remaining file.
+    fs::remove_dir(&blocker).unwrap();
+    let restored = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+    assert_eq!(restored, vec!["src/a.py".to_string()]);
+    assert!(undo_files.is_empty());
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
+        "agent edit\n"
+    );
+    assert!(!fx.workdir.join("check.py").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_restore_undo_refuses_symlink_target() {
+    // Undo that would delete a restored file.
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::remove_file(fx.workdir.join("check.py")).unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Delete, "check.py", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    let mut undo_files = report.into_undo_files();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("check.py"), "print('ok')\n").unwrap();
+    fs::remove_file(fx.workdir.join("check.py")).unwrap();
+    symlink(outside.path().join("check.py"), fx.workdir.join("check.py")).unwrap();
+    let error = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap_err();
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert!(
+        fs::symlink_metadata(fx.workdir.join("check.py"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("check.py")).unwrap(),
+        "print('ok')\n"
+    );
+    assert_eq!(undo_files.len(), 1);
+
+    // Undo that would write back pre-restore bytes.
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::write(fx.workdir.join("src/a.py"), "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    let mut undo_files = report.into_undo_files();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("a.py"), "a=1\n").unwrap();
+    fs::remove_file(fx.workdir.join("src/a.py")).unwrap();
+    symlink(outside.path().join("a.py"), fx.workdir.join("src/a.py")).unwrap();
+    let error = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap_err();
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert!(
+        fs::symlink_metadata(fx.workdir.join("src/a.py"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("a.py")).unwrap(),
+        "a=1\n"
+    );
+    assert_eq!(undo_files.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_restore_undo_refuses_symlink_parent_directory() {
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::write(fx.workdir.join("src/a.py"), "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    let mut undo_files = report.into_undo_files();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("a.py"), "a=1\n").unwrap();
+    fs::remove_dir_all(fx.workdir.join("src")).unwrap();
+    symlink(outside.path(), fx.workdir.join("src")).unwrap();
+    let error = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap_err();
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert!(
+        fs::symlink_metadata(fx.workdir.join("src"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("a.py")).unwrap(),
+        "a=1\n"
+    );
+    let temp = format!("a.py.kiana-tmp.{}", std::process::id());
+    assert!(!outside.path().join(temp).exists());
+    assert_eq!(undo_files.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_restore_undo_refuses_symlink_parent_when_recreating_file() {
+    let fx = fixture(1);
+    let commit = fx.snapshot();
+    fs::write(fx.workdir.join("src/new.py"), "new\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Create, "src/new.py", None)]);
+    let report = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap();
+    assert_eq!(report.restored, vec!["src/new.py".to_string()]);
+    assert!(!fx.workdir.join("src/new.py").exists());
+    let mut undo_files = report.into_undo_files();
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_dir_all(fx.workdir.join("src")).unwrap();
+    symlink(outside.path(), fx.workdir.join("src")).unwrap();
+    let error = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap_err();
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert!(!outside.path().join("new.py").exists());
+    assert!(
+        fs::symlink_metadata(fx.workdir.join("src"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(undo_files.len(), 1);
 }

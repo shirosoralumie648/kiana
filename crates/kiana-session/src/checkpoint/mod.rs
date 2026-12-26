@@ -30,6 +30,7 @@
 
 pub mod ledger;
 mod restore;
+mod undo;
 
 use std::collections::HashSet;
 use std::fs;
@@ -46,7 +47,8 @@ pub use ledger::{
     AgentWriteEntry, AgentWriteLedger, DEFAULT_LEDGER_MAX_ENTRIES, DEFAULT_LEDGER_RETENTION_MS,
     LedgerError, LedgerOptions,
 };
-pub use restore::{SkippedFileDetail, apply_restore_undo};
+pub use restore::SkippedFileDetail;
+pub use undo::apply_restore_undo;
 
 /// 会修改工作区的内置工具名（用于“每个 mutating tool 前 ensure_checkpoint”）。
 ///

@@ -1,6 +1,8 @@
 //! Safe restore classification shared by previews and real restores.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::process::{Output, Stdio};
 
 use super::*;
 
@@ -182,9 +184,14 @@ fn pair_unledgered_renames(
         })
         .collect();
     for (source, blob_sha) in &missing_blobs {
-        let candidate = dest_shas
-            .iter()
-            .find(|(dest, sha)| sha == blob_sha && !plan.expected_disk_sha.contains_key(dest));
+        // Only a path that did not exist in the snapshot can be the new name of an
+        // unledgered rename. A snapshot file that now happens to hold the same bytes
+        // was edited, not created by the move.
+        let candidate = dest_shas.iter().find(|(dest, sha)| {
+            sha == blob_sha
+                && !snapshot.contains_key(dest)
+                && !plan.expected_disk_sha.contains_key(dest)
+        });
         if let Some((dest, disk_sha)) = candidate {
             plan.expected_disk_sha.insert(source.clone(), None);
             plan.expected_disk_sha
@@ -311,9 +318,19 @@ fn snapshot_blobs(
 fn ignored_paths(git: &GitRunner<'_>, candidates: &[String]) -> HashSet<String> {
     let mut result = HashSet::new();
     for batch in candidates.chunks(128) {
-        let mut args = vec!["check-ignore", "--no-index", "-z", "--"];
-        args.extend(batch.iter().map(String::as_str));
-        let Ok(out) = git.run_allow_status(&args, &[0, 1]) else {
+        // `-z` only works together with `--stdin`; passing paths as arguments fails
+        // with status 128, which used to hide every ignored path.
+        let mut input = Vec::new();
+        for candidate in batch {
+            input.extend_from_slice(candidate.as_bytes());
+            input.push(0);
+        }
+        let Ok(out) = run_allow_status_with_stdin(
+            git,
+            &["check-ignore", "--no-index", "-z", "--stdin"],
+            &input,
+            &[0, 1],
+        ) else {
             continue;
         };
         if out.status.success() {
@@ -323,61 +340,37 @@ fn ignored_paths(git: &GitRunner<'_>, candidates: &[String]) -> HashSet<String> 
     result
 }
 
-/// Undo a previous restore: verify every file still matches what restore installed,
-/// then write back the pre-restore bytes. Nothing is touched when any check fails.
-pub fn apply_restore_undo(
-    workdir: &Path,
-    files: &[RestoreUndoFile],
-) -> Result<Vec<String>, CheckpointError> {
-    for file in files {
-        if !is_safe_relative(&file.path) {
-            return Err(CheckpointError::Metadata(format!(
-                "unsafe path in undo: {}",
-                file.path
-            )));
-        }
-        let absolute = workdir.join(&file.path);
-        let current = fs::read(&absolute);
-        match (&file.installed, &current) {
-            (Some(rev), Ok(bytes)) if sha256_hex(bytes) == rev.sha256 => {}
-            (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => {
-                return Err(CheckpointError::Metadata(format!(
-                    "file changed since restore: {}",
-                    file.path
-                )));
+fn run_allow_status_with_stdin(
+    git: &GitRunner<'_>,
+    args: &[&str],
+    stdin: &[u8],
+    allowed: &[i32],
+) -> Result<Output, CheckpointError> {
+    let mut command = git.command(args);
+    command.stdin(Stdio::piped());
+    let mut child = command.spawn()?;
+    let pipe = child.stdin.take();
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Some(mut pipe) = pipe {
+                // The child may exit without reading all input (e.g. status 1).
+                let _ = pipe.write_all(stdin);
             }
-        }
+        });
+        child.wait_with_output()
+    })?;
+    let status = output.status.code();
+    if allowed.contains(&status.unwrap_or(-1)) {
+        return Ok(output);
     }
-    let mut restored = Vec::new();
-    for file in files {
-        let absolute = workdir.join(&file.path);
-        if let Some(bytes) = &file.previous_bytes {
-            if let Some(parent) = absolute.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let temp = temp_path(&absolute);
-            fs::write(&temp, bytes)?;
-            #[cfg(unix)]
-            if let Some(mode) = file.previous_mode {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
-            }
-            fs::rename(&temp, &absolute)?;
-        } else {
-            match fs::remove_file(&absolute) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(CheckpointError::Io(error)),
-            }
-            remove_empty_ancestors(workdir, absolute.parent());
-        }
-        restored.push(file.path.clone());
-    }
-    Ok(restored)
+    Err(CheckpointError::Git {
+        args: args.join(" "),
+        status,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
-fn remove_empty_ancestors(workdir: &Path, mut dir: Option<&Path>) {
+pub(super) fn remove_empty_ancestors(workdir: &Path, mut dir: Option<&Path>) {
     while let Some(current) = dir {
         if current == workdir || !current.starts_with(workdir) {
             break;
