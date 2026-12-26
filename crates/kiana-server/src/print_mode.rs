@@ -339,6 +339,11 @@ pub trait PrintSession: Send + Sync {
     /// 默认空实现：测试替身不实现 `agent_session()`，不能让它被迫解引用。
     fn set_auto_approve_ask(&self, _enabled: bool) {}
 
+    /// 标记本会话为无人值守运行（print/headless 没有交互 UI）。
+    ///
+    /// 默认空实现：测试替身不实现 `agent_session()`，不能让它被迫解引用。
+    fn set_unattended(&self, _enabled: bool) {}
+
     /// `session.prompt(text, options?)`。
     async fn prompt(&self, text: String, options: PromptOptions) -> Result<(), AgentSessionError> {
         self.agent_session().prompt(text, options).await
@@ -657,6 +662,10 @@ impl PrintSession for AgentSessionPrintSession {
 
     fn set_auto_approve_ask(&self, enabled: bool) {
         self.0.set_auto_approve_ask(enabled);
+    }
+
+    fn set_unattended(&self, enabled: bool) {
+        self.0.set_unattended(enabled);
     }
 }
 
@@ -1780,6 +1789,8 @@ async fn rebind_session(
     *lock(session_slot) = Arc::clone(&session);
     // `--yes` 是会话级开关：每次重绑后的新会话也要重新设置（扩展切换会话时同样生效）。
     session.set_auto_approve_ask(auto_approve_ask);
+    // print/headless 没有交互 UI：新会话同样按无人值守运行。
+    session.set_unattended(true);
     if let Some(handler) = &shared.external_permission_handler {
         session.set_external_permission_handler(Arc::clone(handler));
     }

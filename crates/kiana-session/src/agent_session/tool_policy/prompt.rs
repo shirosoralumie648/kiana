@@ -2,6 +2,7 @@
 
 use super::read_prompt::{self, PromptOutcome, PromptResolution};
 use super::*;
+use kiana_policy::{ActionKind, RuleDecision, ShellRuleSuggestion};
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 
 async fn permission_prompt_cancelled(
@@ -96,8 +97,11 @@ impl Core {
                 });
                 return None;
             }
-            let message =
-                format!("{prompt}\n\nNo interactive UI is available to approve this action.");
+            let message = if self.is_unattended() {
+                unattended_permission_denial_message(engine, request, &reason)
+            } else {
+                format!("{prompt}\n\nNo interactive UI is available to approve this action.")
+            };
             // 工具收到完整提示；结果对象记录决策原因，目标留空。
             self.report_permission_denial_with_target(
                 request,
@@ -408,4 +412,176 @@ fn approval_card_request(
     card_request.read_directory = read_prompt::directory_offer(request, engine);
     card_request.read_mentioned = read_prompt::mentioned_in_user_input(core, request);
     (card_request, network_card)
+}
+
+/// 无人值守时给模型的权限拒绝说明：不展示给人看的审批卡尾注，改说明没人能批准、
+/// 不要重试，并给出可照抄的 `--allow` 建议（规则自定义 reason 仍保留在 `Reason:` 里）。
+fn unattended_permission_denial_message(
+    engine: &PermissionEngine,
+    request: &PermissionRequest,
+    reason: &str,
+) -> String {
+    let mut message = format!(
+        "Permission required for this action:\n{}\n\nReason: {reason}\n\nThis run is non-interactive: no one can approve this action.\nDo not retry the same command or tool call. Use an approach that does not require approval, or skip this step and list in your final reply what was not done and why.",
+        request.approval_summary(),
+    );
+    let suggestion = allow_suggestion(request);
+    if suggestion.rules.is_empty() {
+        message.push_str(
+            "\nNo `--allow` rule can be suggested for this action; the user can re-run with `--yes` or approve it interactively.",
+        );
+        return message;
+    }
+    let flags = suggestion
+        .rules
+        .iter()
+        .map(|rule| format!("--allow {}", quote_allow_spec(&rule.display_text())))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let allows = engine
+        .evaluate_with_extra_allow_rules(request, &[("", suggestion.rules.as_slice())])
+        .is_allow();
+    if allows {
+        message.push_str(&format!("\nTo allow it, the user can re-run with: {flags}"));
+    } else {
+        // 规则本身放行不了（网络命令、危险命令、非简单命令或显式 ask 规则）：仍然给出
+        // 最接近的规则，同时说明真正能照抄的是 `--yes`。
+        message.push_str(&format!("\nSuggested --allow rule: {flags}\nThat rule does not allow this action on its own (for example because of network access, dangerous commands, or an explicit ask rule). To allow it, the user can re-run with: `--yes`, or approve it interactively."));
+    }
+    if let Some(note) = suggestion.note {
+        message.push('\n');
+        message.push_str(note);
+    }
+    message
+}
+
+struct AllowSuggestion {
+    rules: Vec<PermissionRule>,
+    note: Option<&'static str>,
+}
+
+fn allow_suggestion(request: &PermissionRequest) -> AllowSuggestion {
+    match request.action {
+        ActionKind::Execute => execute_allow_suggestion(request),
+        ActionKind::Network => {
+            if request.hosts.is_empty() {
+                tool_allow_suggestion(request, None)
+            } else {
+                AllowSuggestion {
+                    rules: request
+                        .hosts
+                        .iter()
+                        .map(|host| PermissionRule::domain(host, RuleDecision::Allow))
+                        .collect(),
+                    note: None,
+                }
+            }
+        }
+        ActionKind::Read | ActionKind::Write => match path_allow_prefix(request) {
+            Some(prefix) => AllowSuggestion {
+                rules: vec![PermissionRule::path(prefix, RuleDecision::Allow)],
+                note: None,
+            },
+            None => tool_allow_suggestion(request, None),
+        },
+        ActionKind::Mcp | ActionKind::Other => tool_allow_suggestion(request, None),
+    }
+}
+
+fn execute_allow_suggestion(request: &PermissionRequest) -> AllowSuggestion {
+    if !request.simple_command {
+        return tool_allow_suggestion(
+            request,
+            Some(
+                "This is not a single simple command, so a `command:` prefix rule cannot allow it; the fallback above is a broad tool rule.",
+            ),
+        );
+    }
+    let tokens = shell_allow_tokens(request);
+    if tokens.is_empty() {
+        return tool_allow_suggestion(request, None);
+    }
+    AllowSuggestion {
+        rules: vec![PermissionRule::command(tokens, RuleDecision::Allow)],
+        note: None,
+    }
+}
+
+/// 简单 shell 命令的 `--allow` 词：已知子命令用前两词（如 `git status`），其它命令
+/// 用程序名（如 `curl`），不把完整参数（可能带 secret）放进规则。
+fn shell_allow_tokens(request: &PermissionRequest) -> Vec<String> {
+    if let Some(shell) = request.shell.as_ref()
+        && let Some(ShellRuleSuggestion::Prefix { tokens }) =
+            shell.rule_suggestions().into_iter().next()
+    {
+        return tokens;
+    }
+    request
+        .command_tokens
+        .iter()
+        .find(|word| !looks_like_env_assignment(word))
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
+fn looks_like_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with(|ch: char| ch.is_ascii_digit())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn tool_allow_suggestion(
+    request: &PermissionRequest,
+    note: Option<&'static str>,
+) -> AllowSuggestion {
+    if request.tool_name.is_empty() {
+        return AllowSuggestion {
+            rules: Vec::new(),
+            note,
+        };
+    }
+    AllowSuggestion {
+        rules: vec![PermissionRule::tool(
+            request.tool_name.clone(),
+            RuleDecision::Allow,
+        )],
+        note,
+    }
+}
+
+/// 路径规则的前缀：单路径用该路径本身，多路径取共同祖先；根目录太宽，退回工具规则。
+fn path_allow_prefix(request: &PermissionRequest) -> Option<PathBuf> {
+    let mut paths = request.paths.iter();
+    let mut prefix = paths.next()?.clone();
+    for path in paths {
+        while !path.starts_with(&prefix) {
+            if !prefix.pop() {
+                return None;
+            }
+        }
+    }
+    if prefix.parent().is_none() {
+        return None;
+    }
+    Some(prefix)
+}
+
+/// 包进 shell 双引号，转义 `\`、`"`、`$` 和反引号，避免照抄时被展开。
+fn quote_allow_spec(spec: &str) -> String {
+    let mut quoted = String::with_capacity(spec.len() + 2);
+    quoted.push('"');
+    for ch in spec.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
 }

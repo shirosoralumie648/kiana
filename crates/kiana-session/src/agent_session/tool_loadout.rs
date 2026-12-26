@@ -62,6 +62,9 @@ impl Core {
     }
 
     pub(super) fn is_allowed_tool(&self, name: &str) -> bool {
+        if self.is_unattended() && name == "AskUserQuestion" {
+            return false;
+        }
         if self.is_host_only_tool(name) {
             return false;
         }
@@ -194,6 +197,7 @@ impl Core {
             let tool = lock(&self.tool_registry).get(&name).cloned();
             if let Some(tool) = tool
                 && !self.is_host_only_tool(&name)
+                && self.is_allowed_tool(&name)
                 && self.tool_exposure(&name) != ToolExposure::Hidden
                 && self.is_activatable(&name)
             {
@@ -477,6 +481,7 @@ impl Core {
         let sections = input.sections.get_or_insert_with(IndexMap::new);
         sections.retain(|name, _| CacheTier::for_section(name) == Some(CacheTier::Dynamic));
         self.update_output_language_section(sections);
+        self.update_unattended_section(sections);
         if self.is_pm() && self.in_personal_workspace() {
             return prompts::build_personal_desk_system_prompt(&input, !self.on_pm_home()).ok();
         }

@@ -324,7 +324,7 @@ kiana --no-mcp
 | `Permission denied by rule for tool '<tool>' (<action>).` | 命中 `permissions` 或 `--deny` 的 Deny 规则（规则自带 `reason` 时直接显示该 reason） | 删除/放宽对应规则；Deny 永远优先于 Allow |
 | `Permission denied: command is blocked as destructive (<reason>).` | 命令被判定为灾难性操作；非 bypass 模式一律拒绝 | 拆分为更小的安全命令；只有 `bypass` 模式不做该检查，且 managed 策略可能禁用 bypass |
 | `Permission denied by the user: <reason>` / `Permission denied by the user.` | 用户在审批卡上拒绝 | 重新执行并在审批卡上允许，或预先加 `--allow` 规则 |
-| `... No interactive UI is available to approve this action.` | 非交互模式下遇到 `Ask`，没有审批界面 | 用 `--permission-mode accept-edits`、`--allow` 或 settings `permissions` 预先放行 |
+| `Permission required for this action: ...` / `... No interactive UI is available to approve this action.` | 非交互（`-p` / `--mode json`）遇到 `Ask`，没有审批界面。模型收到的说明含操作摘要、`Reason:`、不要重试的提示和可照抄的 `--allow` 参数 | 按说明里的 `--allow` 重跑；`curl` 等网络命令、显式 Ask 规则或非简单命令只靠 `--allow` 放行不了时改用 `--yes`，或用 `--permission-mode` / settings `permissions` 预先放行 |
 | `READ_ONLY: ...` / `OUTSIDE_WORKSPACE: ...` / `PROTECTED_PATH: ...` | 文件写入被沙箱执行策略拒绝 | 参见对应处理：改权限模式、用 `--add-dir`、避免写 `.git`/`.kiana` |
 | `ReadBeforeEdit: ... has not been read in this session...` | 不是权限规则；文件工具要求先读后写 | 先用 `read` 查看完整文件，再 `edit`/`write` |
 | `EACCES: permission denied, ...` | 操作系统文件权限，不是 Kiana 权限规则 | 修正文件/目录权限或更换 `KIANA_CODING_AGENT_DIR` |
@@ -350,6 +350,7 @@ kiana --allow '<rule>'
 - `accept-edits` 只自动允许工作区内的写；写 `.git` / `.kiana`、写工作区外仍会询问（非交互模式下即失败）。
 - `.git` / `.kiana` 的安全确认不提供“总是允许”，每次都需要确认。
 - `-p` 与 `--mode json` 可用 `--yes`（`-y`）把 `Ask` 处理为当次允许。显式拒绝规则和灾难性命令检查仍然生效。
+- `-p` 与 `--mode json` 无人值守运行不提供 `AskUserQuestion`，系统提示会说明本次非交互、信息不全时按最合理理解继续并把假设写进最终回复；有交互 UI、RPC 或 ACP 时照常提供。
 - 权限规则的完整语法、作用域与合并顺序见 [权限与审批](permissions.md)。
 
 ## Daemon 返回 401

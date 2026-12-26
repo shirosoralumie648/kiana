@@ -411,9 +411,8 @@ pub(crate) struct Core {
     side_session: Mutex<Option<side::ActiveSideSession>>,
     /// 本会话准备子代理时见过的自定义隔离状态目录。
     ///
-    /// `IsolationOptions.state_dir` 是逐次调用参数，启动 sweep 必须知道它才能回收
-    /// 对应目录；这里记录本进程见过的目录，另有 Work 账本/子会话 header 推导出的
-    /// 目录由调用方传入。
+    /// `IsolationOptions.state_dir` 是逐次调用参数，启动 sweep 必须知道它才能回收对应目录；
+    /// 这里记录本进程见过的目录，另有 Work 账本/子会话 header 推导出的目录由调用方传入。
     isolation_state_dirs: Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
     /// 启动阶段 `recover_work` 的结果（`sdk` 启动时写入）。
     ///
@@ -430,8 +429,7 @@ pub(crate) struct Core {
     interruption_guard: Mutex<Option<interruption::InterruptionGuardState>>,
     /// 正在重放的 InterruptedPrompt 尾部 user（entry id + 消息键 + 原消息）。
     ///
-    /// `prepare_run` 用它代替新构造的用户消息；`MessageEnd` 用它跳过重复写
-    /// canonical user entry，但保留消息键到原 entry id 的映射。
+    /// `prepare_run` 用它代替新构造的用户消息；`MessageEnd` 用它跳过重复写 canonical user entry，但保留消息键到原 entry id 的映射。
     replay_seed: Mutex<Option<RecoveryReplaySeed>>,
     /// 执行所有权拒绝原因；`Some` 时本进程不得启动模型 run。
     execution_refusal: Option<String>,
@@ -449,6 +447,8 @@ pub(crate) struct Core {
     auto_approve_ask: AtomicBool,
     /// 会话级「拒绝后继续」：开启后用户拒绝不跳过同批后续调用、也不停本轮。
     continue_after_reject: AtomicBool,
+    /// 显式无人值守运行（print/headless）：没有交互用户回答问题或批准权限。
+    unattended: AtomicBool,
     external_permission_handler: Mutex<Option<Arc<dyn ExternalPermissionHandler>>>,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
