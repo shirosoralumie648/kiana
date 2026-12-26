@@ -1,0 +1,231 @@
+// 用 node:vm 跑真实的 pm-sw.js，验证通知内容、收起、测试通知和点击落地页。
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+
+const source=readFileSync(new URL('../web/pm-sw.js',import.meta.url),'utf8');
+
+function loadService(options={}){
+  const shown=[],calls=[],listeners={};
+  const notifications=options.notifications??[];
+  const opened=[];
+  const posted=[];
+  const replies={
+    '/api/notices/wake':options.notices??{notification:false},
+    '/api/usage/quota/alert':options.quota??{notification:false},
+    '/api/pm/push?wake=1':options.push??{enabled:false}
+  };
+  const sandbox={
+    URL,URLSearchParams,AbortSignal,Response,
+    fetch:async url=>{
+      const path=String(url);
+      calls.push(path);
+      return {ok:true,json:async()=>replies[path]};
+    },
+    self:{
+      addEventListener:(type,handler)=>{listeners[type]=handler;},
+      skipWaiting:async()=>{},
+      location:{origin:'https://kiana.example'},
+      registration:{
+        showNotification:async(title,body)=>{
+          shown.push({title,...body,data:{...body.data}});
+        },
+        getNotifications:async()=>{
+          if(options.getNotificationsError)throw new Error('unsupported');
+          return notifications;
+        }
+      },
+      clients:{
+        claim:async()=>{},
+        openWindow:async url=>{opened.push(url);},
+        matchAll:async()=>options.pages??[]
+      }
+    }
+  };
+  vm.runInNewContext(source,sandbox,{filename:'pm-sw.js'});
+  const push=async()=>{
+    const waits=[];
+    listeners.push({waitUntil:promise=>waits.push(promise)});
+    await Promise.all(waits);
+  };
+  const click=async data=>{
+    let done;
+    let closed=false;
+    listeners.notificationclick({
+      notification:{data,close:()=>{closed=true;}},
+      waitUntil:promise=>{done=promise;}
+    });
+    await done;
+    assert.equal(closed,true);
+  };
+  return {shown,calls,opened,posted,push,click};
+}
+
+const disabled={notification:false};
+
+test('只显示合法的事项，内容只有类别，不带项目名或命令',async()=>{
+  const service=loadService({
+    notices:disabled,quota:disabled,
+    push:{enabled:true,event:'approval',items:[
+      {kind:'approval',ticketId:'task-1',requestId:'ask-1',project:'secret-project',objective:'run secret command'},
+      {kind:'review',ticketId:'task-2',project:'secret-project'},
+      {kind:'accepted',ticketId:'task-3'},
+      {kind:'approval',ticketId:'../escape',requestId:'ask-1'},
+      {kind:'unknown',ticketId:'task-4'},
+      {kind:'approval',ticketId:'task-5',requestId:'bad/id'},
+      {kind:'review',ticketId:'task-6',requestId:'ask-6'}
+    ]}
+  });
+  await service.push();
+  assert.equal(service.shown.length,5);
+  assert.deepEqual(service.shown.map(n=>n.data),[
+    {tab:'needs',ticket:'task-1',kind:'approval',requestId:'ask-1'},
+    {tab:'needs',ticket:'task-2',kind:'review',requestId:null},
+    {tab:'history',ticket:'task-3',kind:'accepted',requestId:null},
+    {tab:'needs',ticket:'task-5',kind:'approval',requestId:null},
+    {tab:'needs',ticket:'task-6',kind:'review',requestId:'ask-6'}
+  ]);
+  assert.deepEqual(service.shown.map(n=>n.tag),[
+    'kiana-work-approval-task-1-ask-1',
+    'kiana-work-review-task-2',
+    'kiana-work-accepted-task-3',
+    'kiana-work-approval-task-5',
+    'kiana-work-review-task-6-ask-6'
+  ]);
+  assert.deepEqual(service.shown.map(n=>n.body),[
+    '有一项操作需要你审批。',
+    '有一项工单未通过验收，请复核。',
+    '一项工单已完成并通过验收。',
+    '有一项操作需要你审批。',
+    '有一项工单未通过验收，请复核。'
+  ]);
+  const text=JSON.stringify(service.shown);
+  assert.equal(text.includes('secret-project'),false);
+  assert.equal(text.includes('secret command'),false);
+  assert.equal(text.includes('objective'),false);
+});
+
+test('已处理的事项按工单、类别和审批编号收起，不支持收起时仍显示新通知',async()=>{
+  const closed=[];
+  const notifications=[
+    {data:{ticket:'task-1',kind:'approval',requestId:'ask-1'},close:()=>closed.push('task-1-ask-1')},
+    {data:{ticket:'task-1',kind:'approval',requestId:'ask-2'},close:()=>closed.push('task-1-ask-2')},
+    {data:{ticket:'task-1',kind:'review'},close:()=>closed.push('task-1-review')},
+    {data:{ticket:'task-2',kind:'accepted'},close:()=>closed.push('task-2-accepted')},
+    {data:{ticket:'task-3',kind:'approval'},close:()=>closed.push('task-3-approval')}
+  ];
+  const service=loadService({
+    notices:disabled,quota:disabled,notifications,
+    push:{enabled:true,event:'approval',items:[
+      {kind:'approval',ticketId:'task-4',requestId:'ask-9'}
+    ],resolved:[
+      {kind:'approval',ticketId:'task-1',requestId:'ask-1'},
+      {kind:'review',ticketId:'task-1'},
+      {kind:'accepted',ticketId:'task-2'}
+    ]}
+  });
+  await service.push();
+  assert.deepEqual(closed,['task-1-ask-1','task-1-review','task-2-accepted']);
+  assert.equal(service.shown.length,1);
+  assert.equal(service.shown[0].data.ticket,'task-4');
+
+  const unsupported=loadService({
+    notices:disabled,quota:disabled,getNotificationsError:true,
+    push:{enabled:true,event:'approval',items:[
+      {kind:'approval',ticketId:'task-4',requestId:'ask-9'}
+    ],resolved:[{kind:'approval',ticketId:'task-4',requestId:'ask-9'}]}
+  });
+  await unsupported.push();
+  assert.equal(unsupported.shown.length,1);
+  assert.equal(unsupported.shown[0].data.ticket,'task-4');
+});
+
+test('测试通知单独显示，不落入旧的单类别通知',async()=>{
+  const service=loadService({
+    notices:disabled,quota:disabled,
+    push:{enabled:true,test:true,event:'accepted',deliveryCount:3,items:[]}
+  });
+  await service.push();
+  assert.equal(service.shown.length,1);
+  assert.equal(service.shown[0].tag,'kiana-work-test');
+  assert.equal(service.shown[0].body,'测试通知：锁屏只显示类别，点开后查看具体事项。');
+  assert.deepEqual(service.shown[0].data,{tab:'chat',test:true});
+
+  const both=loadService({
+    notices:disabled,quota:disabled,
+    push:{enabled:true,test:true,event:'approval',items:[
+      {kind:'approval',ticketId:'task-1',requestId:'ask-1'}
+    ]}
+  });
+  await both.push();
+  assert.deepEqual(both.shown.map(n=>n.tag),['kiana-work-test','kiana-work-approval-task-1-ask-1']);
+});
+
+test('旧格式没有逐条事项时保留单类别通知和落地工单',async()=>{
+  const combined=loadService({
+    notices:disabled,quota:disabled,
+    push:{enabled:true,event:'accepted',urgent:'approval',deliveryCount:5,ticketId:'task-9',items:[]}
+  });
+  await combined.push();
+  assert.equal(combined.shown.length,1);
+  assert.equal(combined.shown[0].tag,'kiana-work-approval');
+  assert.equal(combined.shown[0].body,
+    '有一项操作需要你审批。 多项工单已完成并通过验收。');
+  assert.deepEqual(combined.shown[0].data,{tab:'needs',ticket:'task-9'});
+
+  const invalid=loadService({
+    notices:disabled,quota:disabled,
+    push:{enabled:true,event:'accepted',deliveryCount:1,ticketId:'bad ticket',items:[]}
+  });
+  await invalid.push();
+  assert.equal(invalid.shown.length,1);
+  assert.equal(invalid.shown[0].body,'一项工单已完成并通过验收。');
+  assert.deepEqual(invalid.shown[0].data,{tab:'history',ticket:null});
+
+  const empty=loadService({notices:disabled,quota:disabled,push:{enabled:true,items:[]}});
+  await empty.push();
+  assert.equal(empty.shown.length,1);
+  assert.equal(empty.shown[0].tag,'kiana-work-update');
+  assert.deepEqual(empty.shown[0].data,{tab:'chat',ticket:null});
+});
+
+test('通知中心或额度提醒命中后不再读取管家通知',async()=>{
+  const notices=loadService({notices:{notification:true},quota:disabled});
+  await notices.push();
+  assert.deepEqual(notices.calls,['/api/notices/wake']);
+  assert.equal(notices.shown.length,1);
+  assert.equal(notices.shown[0].tag,'kiana-notices');
+
+  const quota=loadService({notices:disabled,quota:{notification:true}});
+  await quota.push();
+  assert.deepEqual(quota.calls,['/api/notices/wake','/api/usage/quota/alert']);
+  assert.equal(quota.shown.length,1);
+  assert.equal(quota.shown[0].tag,'kiana-quota');
+});
+
+test('点开通知直达对应工单，重新登录后回到处理页',async()=>{
+  const service=loadService({notices:disabled,quota:disabled});
+  await service.click({tab:'needs',ticket:'task-1',kind:'approval',requestId:'ask-1'});
+  assert.deepEqual(service.opened,['/ticket?id=task-1']);
+
+  await service.click({tab:'chat',test:true});
+  assert.equal(service.opened.at(-1),'/pm#settings');
+  await service.click({notices:true});
+  assert.equal(service.opened.at(-1),'/notices');
+  await service.click({quota:true});
+  assert.equal(service.opened.at(-1),'/usage');
+});
+
+test('点开非法或缺失工单时退回家管页面并通知已打开的页面',async()=>{
+  const focused=[];
+  const page={url:'https://kiana.example/pm',focus:async()=>{focused.push('focus');},postMessage:msg=>{focused.push(msg);}};
+  const service=loadService({notices:disabled,quota:disabled,pages:[page]});
+  await service.click({tab:'needs',ticket:'../evil'});
+  assert.deepEqual(service.opened,[]);
+  assert.deepEqual(JSON.parse(JSON.stringify(focused)),[{type:'work-tab',tab:'needs'},'focus']);
+
+  const fresh=loadService({notices:disabled,quota:disabled});
+  await fresh.click({tab:'history'});
+  assert.deepEqual(fresh.opened,['/pm#history']);
+});
