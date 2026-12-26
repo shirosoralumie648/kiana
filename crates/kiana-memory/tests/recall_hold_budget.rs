@@ -1424,3 +1424,104 @@ async fn restricted_derived_outline_does_not_take_the_only_slot_from_independent
     let internal = recall_with(store, INTERNAL_QUERY, &ids, 1, now).await;
     assert_eq!(selected_ids(&internal), vec![derived_outline.as_str()]);
 }
+
+#[tokio::test]
+async fn derived_entry_resolves_same_source_id_in_its_own_store_across_recall() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_store = MemoryStore::open(
+        ScopePaths::at_root(MemoryScope::Project, dir.path().join("project-memory")),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let user_store = MemoryStore::open(
+        ScopePaths::at_root(MemoryScope::User, dir.path().join("user-memory")),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let project = MemoryService::trusted(project_store);
+    let user = MemoryService::trusted(user_store);
+    let project_source = add(
+        &project,
+        "Shared Preference",
+        "pref",
+        "Project copy: use the green cover.",
+    );
+    let user_source = add(
+        &user,
+        "Shared Preference",
+        "pref",
+        "User copy: use the blue cover.",
+    );
+    assert_eq!(project_source, "shared-preference");
+    assert_eq!(user_source, project_source);
+    apply_scope(&user, &user_source, Some(audience_scope("internal")));
+    let checklist = add_derived(
+        &user,
+        "Weekly Checklist",
+        "checklist",
+        "Checklist: confirm the blue cover is set.",
+        &[user_source.as_str()],
+    );
+    let project_manifest = project.store().scan_manifest().unwrap();
+    let user_manifest = user.store().scan_manifest().unwrap();
+    let mut entries = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for entry in project_manifest.entries {
+        ids.insert(entry.id.clone());
+        names.insert(entry.name.clone());
+        entries.push(entry);
+    }
+    for entry in user_manifest.entries {
+        if ids.contains(&entry.id) || names.contains(&entry.name) {
+            continue;
+        }
+        ids.insert(entry.id.clone());
+        names.insert(entry.name.clone());
+        entries.push(entry);
+    }
+    let manifest = Manifest {
+        entries,
+        scanned_files: 0,
+        read_files: 0,
+        truncated: false,
+        errors: Vec::new(),
+    };
+    let selector = PrioritySelector {
+        priority: vec![checklist.clone(), project_source.clone()],
+    };
+    let public = RecallSession::new()
+        .recall_from_manifest(
+            manifest.clone(),
+            PUBLIC_QUERY,
+            Some(&selector),
+            &recall_config(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected_ids(&public), vec![project_source.as_str()]);
+    assert_eq!(
+        dropped_reason(&public, &checklist),
+        Some(DropReason::OutsideScope)
+    );
+    assert!(
+        selected_body(&public, &project_source).is_some_and(|body| body.contains("Project copy"))
+    );
+
+    let internal = RecallSession::new()
+        .recall_from_manifest(manifest, INTERNAL_QUERY, Some(&selector), &recall_config())
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_selected(&internal),
+        sorted(&[project_source.as_str(), checklist.as_str()])
+    );
+    assert_eq!(
+        selected_applicability(&internal, &checklist),
+        Some(&PreferenceUse::Entire)
+    );
+    assert!(
+        selected_body(&internal, &project_source).is_some_and(|body| body.contains("Project copy"))
+    );
+    assert!(selected_body(&internal, &checklist).is_some_and(|body| body.contains("blue cover")));
+}

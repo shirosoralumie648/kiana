@@ -357,6 +357,7 @@ impl RecallSession {
             manifest.entries.into_iter().partition(|entry| {
                 !matches!(
                     scope_graph.evaluate(
+                        &entry.path,
                         &entry.derived_from,
                         entry.preference_scope.as_ref(),
                         query

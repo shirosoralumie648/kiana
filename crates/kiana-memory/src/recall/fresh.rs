@@ -15,6 +15,7 @@ pub(super) fn load_fresh(
 ) -> Result<RecalledMemory, DropReason> {
     let parsed = read_fresh_entry(entry, now_ms)?;
     let applicability = match scope_graph.evaluate(
+        &entry.path,
         &parsed.derived_from,
         parsed.preference_scope.as_ref(),
         query,

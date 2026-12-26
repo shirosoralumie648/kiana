@@ -1,11 +1,15 @@
 //! 派生条目的有效范围：自身范围与全部必需来源范围的交集。
 //!
 //! 只认显式的 `derived_from`，不按文本相似度猜测来源。交集为空时绝不退化成“不限范围”。
-//! 来源被停用（hold / superseded / 有效期外）、文件损坏或不可读、或有墓碑证明曾被本库删除时，
-//! 保守视为不允许附加派生条目。从未落盘为条目的历史来源标签（如旧会话标识）不限制范围。
+//! 来源只在该派生条目所属的 store 内解析，墓碑也按该 store 读取，避免不同 store 的同名
+//! source ID 互相顶替。来源被停用（hold / superseded / 有效期外）、文件损坏或不可读、
+//! 或有墓碑证明曾被本库删除时，保守视为不允许附加派生条目。从未落盘为条目的历史来源标签
+//! （如旧会话标识）不限制范围。一次召回内会缓存来源快照与已解析的祖先闭包，避免链式
+//! 派生反复读取和解析同一批文件；被选中条目附加前仍会单独复查新鲜度。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::entry::{MemoryEntry, PreferenceScope, PreferenceUse, is_valid_id};
 use crate::store::ManifestEntry;
@@ -20,43 +24,66 @@ pub(super) enum EffectiveScope {
 }
 
 pub(super) struct ScopeGraph {
-    entries: BTreeMap<String, ManifestEntry>,
-    tombstoned: HashSet<String>,
-    topics_dirs: Vec<PathBuf>,
+    stores: BTreeMap<PathBuf, StoreScope>,
+    /// 合并后 manifest 里的全部条目 id。只用于区分“曾经是条目的缺失来源”和
+    /// “从未落盘的外部标签”；文件本身仍只在派生条目所属 store 内读取。
+    manifest_ids: HashSet<String>,
     now_ms: u64,
+}
+
+struct StoreScope {
+    topics_dir: PathBuf,
+    entries: HashSet<String>,
+    tombstoned: HashSet<String>,
+    cache: Mutex<StoreCache>,
+}
+
+#[derive(Default)]
+struct StoreCache {
+    /// 每个 source ID 的文件解析结果，一次召回内只读一次。
+    lookups: HashMap<String, SourceLookup>,
+    /// 每个 source ID 已解析的祖先闭包（包含自身），避免重复遍历链。
+    closures: HashMap<String, Vec<String>>,
+    #[cfg(test)]
+    source_reads: usize,
 }
 
 impl ScopeGraph {
     pub(super) fn new(entries: &[ManifestEntry], now_ms: u64) -> Self {
-        let mut by_id = BTreeMap::new();
-        let mut topics_dirs = Vec::new();
+        let mut stores: BTreeMap<PathBuf, StoreScope> = BTreeMap::new();
+        let mut manifest_ids = HashSet::new();
         for entry in entries {
-            by_id
-                .entry(entry.id.clone())
-                .or_insert_with(|| entry.clone());
-            if let Some(parent) = entry.path.parent()
-                && !topics_dirs
-                    .iter()
-                    .any(|dir: &PathBuf| dir.as_path() == parent)
-            {
-                topics_dirs.push(parent.to_path_buf());
-            }
+            manifest_ids.insert(entry.id.clone());
+            let Some(topics_dir) = entry.path.parent() else {
+                continue;
+            };
+            let store = stores
+                .entry(topics_dir.to_path_buf())
+                .or_insert_with(|| StoreScope {
+                    topics_dir: topics_dir.to_path_buf(),
+                    entries: HashSet::new(),
+                    tombstoned: HashSet::new(),
+                    cache: Mutex::new(StoreCache::default()),
+                });
+            store.entries.insert(entry.id.clone());
         }
-        let mut tombstoned: HashSet<String> =
-            read_tombstone_ids(&topics_dirs).into_iter().collect();
-        for id in by_id.keys() {
-            tombstoned.remove(id);
+        for store in stores.values_mut() {
+            let tombstoned: HashSet<String> = read_tombstone_ids(&store.topics_dir)
+                .into_iter()
+                .filter(|id| !store.entries.contains(id))
+                .collect();
+            store.tombstoned = tombstoned;
         }
         Self {
-            entries: by_id,
-            tombstoned,
-            topics_dirs,
+            stores,
+            manifest_ids,
             now_ms,
         }
     }
 
     pub(super) fn evaluate(
         &self,
+        entry_path: &Path,
         derived_from: &[String],
         preference_scope: Option<&PreferenceScope>,
         query: &str,
@@ -69,26 +96,38 @@ impl ScopeGraph {
                 Some(other) => EffectiveScope::Applicable(other),
             };
         }
-
-        let mut nodes = BTreeMap::new();
-        let mut visiting = HashSet::new();
-        for source_id in derived_from {
-            self.collect_sources(source_id, &mut nodes, &mut visiting);
-        }
-        if nodes
-            .values()
-            .any(|node| matches!(node, SourceNode::Unavailable))
-        {
+        let Some(topics_dir) = entry_path.parent() else {
             return EffectiveScope::Blocked;
+        };
+        let Some(store) = self.stores.get(topics_dir) else {
+            return EffectiveScope::Blocked;
+        };
+        let mut cache = store
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut visiting = HashSet::new();
+        let mut node_ids = BTreeSet::new();
+        for source_id in derived_from {
+            let resolved = self.resolve_source(store, source_id, &mut cache, &mut visiting);
+            node_ids.extend(resolved.ids);
         }
-        let scopes: Vec<&PreferenceScope> = nodes
-            .values()
-            .filter_map(|node| match node {
-                SourceNode::Scoped(scope) => Some(scope),
-                SourceNode::Unscoped | SourceNode::Unavailable => None,
-            })
-            .chain(preference_scope)
-            .collect();
+
+        let mut scopes: Vec<&PreferenceScope> = Vec::new();
+        for id in &node_ids {
+            match cache.lookups.get(id) {
+                Some(SourceLookup::Entry(snapshot)) => {
+                    if let Some(scope) = &snapshot.preference_scope {
+                        scopes.push(scope);
+                    }
+                }
+                Some(SourceLookup::DeletedOrBroken) | None => return EffectiveScope::Blocked,
+                Some(SourceLookup::ExternalLabel) => {}
+            }
+        }
+        if let Some(scope) = preference_scope {
+            scopes.push(scope);
+        }
         if scopes.is_empty() {
             return match own {
                 Some(PreferenceUse::Skip) => EffectiveScope::Blocked,
@@ -120,77 +159,114 @@ impl ScopeGraph {
         }
     }
 
-    fn collect_sources(
+    fn resolve_source(
         &self,
+        store: &StoreScope,
         id: &str,
-        nodes: &mut BTreeMap<String, SourceNode>,
+        cache: &mut StoreCache,
         visiting: &mut HashSet<String>,
-    ) {
-        if nodes.contains_key(id) || !visiting.insert(id.to_string()) {
-            return;
+    ) -> ResolvedClosure {
+        if let Some(cached) = cache.closures.get(id) {
+            return ResolvedClosure {
+                ids: cached.clone(),
+                complete: true,
+            };
         }
-        match self.load_source(id) {
-            SourceLookup::Entry(source) => {
-                for parent in &source.derived_from {
-                    self.collect_sources(parent, nodes, visiting);
+        if !visiting.insert(id.to_string()) {
+            return ResolvedClosure {
+                ids: Vec::new(),
+                complete: false,
+            };
+        }
+        let lookup = self.lookup_source(store, id, cache);
+        let mut ids = BTreeSet::new();
+        let mut complete = true;
+        match lookup {
+            SourceLookup::Entry(snapshot) => {
+                for parent in &snapshot.derived_from {
+                    let resolved = self.resolve_source(store, parent, cache, visiting);
+                    complete &= resolved.complete;
+                    ids.extend(resolved.ids);
                 }
-                nodes.insert(
-                    id.to_string(),
-                    match source.preference_scope {
-                        Some(scope) => SourceNode::Scoped(scope),
-                        None => SourceNode::Unscoped,
-                    },
-                );
+                ids.insert(id.to_string());
             }
             SourceLookup::DeletedOrBroken => {
-                nodes.insert(id.to_string(), SourceNode::Unavailable);
+                ids.insert(id.to_string());
             }
             SourceLookup::ExternalLabel => {}
         }
         visiting.remove(id);
+        let ids: Vec<String> = ids.into_iter().collect();
+        if complete {
+            cache.closures.insert(id.to_string(), ids.clone());
+        }
+        ResolvedClosure { ids, complete }
     }
 
-    fn load_source(&self, id: &str) -> SourceLookup {
+    fn lookup_source(&self, store: &StoreScope, id: &str, cache: &mut StoreCache) -> SourceLookup {
+        if let Some(cached) = cache.lookups.get(id) {
+            return cached.clone();
+        }
+        #[cfg(test)]
+        {
+            if is_valid_id(id) {
+                cache.source_reads += 1;
+            }
+        }
+        let lookup = self.read_source(store, id);
+        cache.lookups.insert(id.to_string(), lookup.clone());
+        lookup
+    }
+
+    fn read_source(&self, store: &StoreScope, id: &str) -> SourceLookup {
         if !is_valid_id(id) {
             return SourceLookup::ExternalLabel;
         }
-        let listed_in_manifest = self.entries.contains_key(id);
-        for dir in &self.topics_dirs {
-            let path = dir.join(format!("{id}.md"));
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                return SourceLookup::DeletedOrBroken;
+        let path = store.topics_dir.join(format!("{id}.md"));
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return SourceLookup::DeletedOrBroken;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return SourceLookup::DeletedOrBroken;
+                };
+                let Ok(parsed) = MemoryEntry::from_topic_bytes(&bytes, id) else {
+                    return SourceLookup::DeletedOrBroken;
+                };
+                if !parsed.is_active_at(self.now_ms) {
+                    return SourceLookup::DeletedOrBroken;
+                }
+                SourceLookup::Entry(SourceSnapshot {
+                    derived_from: parsed.derived_from,
+                    preference_scope: parsed.preference_scope,
+                })
             }
-            let Ok(bytes) = std::fs::read(&path) else {
-                return SourceLookup::DeletedOrBroken;
-            };
-            let Ok(parsed) = MemoryEntry::from_topic_bytes(&bytes, id) else {
-                return SourceLookup::DeletedOrBroken;
-            };
-            return if parsed.is_active_at(self.now_ms) {
-                SourceLookup::Entry(parsed)
-            } else {
-                SourceLookup::DeletedOrBroken
-            };
-        }
-        if listed_in_manifest || self.tombstoned.contains(id) {
-            SourceLookup::DeletedOrBroken
-        } else {
-            SourceLookup::ExternalLabel
+            Err(_) => {
+                if self.manifest_ids.contains(id) || store.tombstoned.contains(id) {
+                    SourceLookup::DeletedOrBroken
+                } else {
+                    SourceLookup::ExternalLabel
+                }
+            }
         }
     }
 }
 
-enum SourceNode {
-    Scoped(PreferenceScope),
-    Unscoped,
-    Unavailable,
+struct ResolvedClosure {
+    ids: Vec<String>,
+    complete: bool,
 }
 
+#[derive(Clone)]
+struct SourceSnapshot {
+    derived_from: Vec<String>,
+    preference_scope: Option<PreferenceScope>,
+}
+
+#[derive(Clone)]
 enum SourceLookup {
-    Entry(MemoryEntry),
+    Entry(SourceSnapshot),
     DeletedOrBroken,
     ExternalLabel,
 }
@@ -203,21 +279,22 @@ fn segment_numbers(use_: &PreferenceUse, total: usize) -> BTreeSet<usize> {
     }
 }
 
-fn read_tombstone_ids(topics_dirs: &[PathBuf]) -> Vec<String> {
+fn read_tombstone_ids(topics_dir: &Path) -> Vec<String> {
+    let Some(root) = topics_dir.parent() else {
+        return Vec::new();
+    };
+    let path = root.join("state").join("tombstones.jsonl");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
     let mut ids = Vec::new();
-    for dir in topics_dirs {
-        let Some(root) = dir.parent() else {
-            continue;
-        };
-        let path = root.join("state").join("tombstones.jsonl");
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            if let Ok(record) = serde_json::from_str::<crate::store::TombstoneRecord>(line) {
-                ids.push(record.entry_id);
-            }
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if let Ok(record) = serde_json::from_str::<crate::store::TombstoneRecord>(line) {
+            ids.push(record.entry_id);
         }
     }
     ids
 }
+
+#[cfg(test)]
+mod tests;
