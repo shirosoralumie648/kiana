@@ -496,16 +496,20 @@ async fn read_all_pages(
     read: &kiana_ext_api::tool_types::ToolDefinition,
     context: &Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
     name: &str,
-) -> (usize, Vec<String>) {
+) -> (usize, Vec<String>, String) {
     let mut offset = 1;
     let mut pages = 0;
     let mut lines = Vec::new();
+    let mut first_page = String::new();
     loop {
         let result = execute(read, json!({"path": name, "offset": offset}), context)
             .await
             .unwrap();
         assert_eq!(result.is_error, None, "{:?}", result.details);
         let content = text_output(&result);
+        if pages == 0 {
+            first_page = content.clone();
+        }
         let (body, footer) = content
             .split_once("\n\n[Showing lines ")
             .map_or((content.as_str(), None), |(body, rest)| (body, Some(rest)));
@@ -522,7 +526,7 @@ async fn read_all_pages(
             .and_then(|(value, _)| value.parse().ok())
             .expect("next offset");
     }
-    (pages, lines)
+    (pages, lines, first_page)
 }
 
 #[tokio::test]
@@ -540,7 +544,7 @@ async fn continuous_pages_reassemble_across_file_shapes() {
         .join("\n");
     assert!(source.len() < 50_000);
     fs::write(directory.path().join("small.rs"), &source).unwrap();
-    let (pages, lines) = read_all_pages(&read, &context, "small.rs").await;
+    let (pages, lines, _) = read_all_pages(&read, &context, "small.rs").await;
     assert_eq!(pages, 1);
     assert_eq!(lines.join("\n"), source);
 
@@ -549,7 +553,7 @@ async fn continuous_pages_reassemble_across_file_shapes() {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(directory.path().join("notes.md"), &markdown).unwrap();
-    let (pages, lines) = read_all_pages(&read, &context, "notes.md").await;
+    let (pages, lines, _) = read_all_pages(&read, &context, "notes.md").await;
     assert!(pages > 1);
     assert_eq!(lines.join("\n"), markdown);
 
@@ -558,7 +562,7 @@ async fn continuous_pages_reassemble_across_file_shapes() {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(directory.path().join("long.md"), &longer).unwrap();
-    let (pages, lines) = read_all_pages(&read, &context, "long.md").await;
+    let (pages, lines, _) = read_all_pages(&read, &context, "long.md").await;
     assert!(pages > 1);
     assert_eq!(lines.join("\n"), longer);
 
@@ -567,15 +571,12 @@ async fn continuous_pages_reassemble_across_file_shapes() {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(directory.path().join("short.log"), &short).unwrap();
-    let first = execute(&read, json!({"path": "short.log", "offset": 1}), &context)
-        .await
-        .unwrap();
-    let first = text_output(&first);
+    // 首页脚注直接取自分页结果的第一页：对同一 offset 再读一次会拿到 FILE_UNCHANGED_STUB。
+    let (pages, lines, first) = read_all_pages(&read, &context, "short.log").await;
     assert!(
         first.contains("\n\n[Showing lines 1-2000 of 5000. Use offset=2001 to continue.]"),
         "{first}"
     );
-    let (pages, lines) = read_all_pages(&read, &context, "short.log").await;
     assert!(pages > 1);
     assert_eq!(lines.join("\n"), short);
 }
