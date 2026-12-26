@@ -121,7 +121,7 @@
 - `reports/three-way-final-1260/`：固定 12 个文件（源码 `three_way_final.py` L358–363 与 L578 核实）：`analysis-source.zip`、`work-registration.json`、`summary.json`、`primary-paired.json`、`primary-usage.json`、`primary-paired.md`、`primary-usage.md`、`primary-capture-index.json`、`tariff.json`、`work-analysis.json`、`report.md`（`render` 在内存生成后写盘）、`seal.json`（`publish` 最后写入的包级封存索引，含 `schema, primary_trials, ablation_trials, report_sha256, sources, files` 哈希表，**不是** `formal-900-sealed/seal.json`）。
 - 原生账本（`ledger.json`）行字段：`track, task, model, repeat, condition, product, run, manifest, trial_id, status, actual_cost_usd, artifacts`。不要把 Layout A 的 `task_name`/`verifier_result` 与 Layout B 的账本行当成同一种格式。
 
-给脚本 B（§8）传参时的对应关系：给 `--paired` 传发布包里的 `primary-paired.json`（其 `paired['source']` 指向封存账本哈希）；给 `--work` 传发布包里的 **`work-analysis.json`**（它是 `analyze.py` 产出的完整 dict，含 `trials`、`execution_protocol`、`registration` 等；包里的 `summary.json` 只是汇总摘要、没有 `trials`，不能传给 `--work`）；`--formal` 不能拿发布包摘要代替账本，它是给 `formal_report.py` 现算的报告 JSON 做交叉核对用的（见 §8）。
+给脚本 B（§8）传参时的对应关系：给 `--paired` 传发布包里的 `primary-paired.json`（其 `paired['source']` 指向封存账本哈希，或在本地用 `compare_formal.py --report <data-root>/reports/formal-900-sealed/ledger.json` 生成的 `paired.json`）；给 `--work` 传发布包里的 **`work-analysis.json`**（它是 `analyze.py` 产出的完整 dict，含 `trials`、`execution_protocol`、`registration` 等；包里的 `summary.json` 只是汇总摘要、没有 `trials`，不能传给 `--work`）；`--formal` 不能拿发布包摘要代替账本，它是给 `formal_report.py` 现算的报告 JSON 做逐 `trial_id` 行级交叉核对用的（现算 JSON 带时间戳，`compare_formal.py` 若拿它做 `--report` 会记录不同的 `source.sha256`，不能传给 `--paired`；见 §7.3 与 §8）。
 
 ### 4.3 目录权限与完整性语义（不要把权限位吹成防篡改）
 
@@ -461,7 +461,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B evals/tools/formal_report.py --runs <data-r
 ```
 
 - **省略 `--second-public` 的陷阱**：省略时 `reserved=False`，第 5 个公开工程槽（Dask 侧未绑定席位）会变成 18 行 `status="unbound"`、`task='public-engineering-slot-2'`、`intended_task=DASK`、`trial_id=None`，并且**正常退出 0**。只有**显式传了不被接受的** `--second-public` 才抛 `ValueError` 退出 1。所以退出 0 不代表 900 席全部绑定了真实试次，必须看报告里 `total.unbound`。
-- **报告文件 SHA-256 每次都会变**：`formal_report.py` 的报告 JSON 带 `read_started_utc` / `read_finished_utc` 时间戳，每次运行字节都不同，因此报告文件的 SHA-256 每次都变，不能拿它当稳定账本哈希。稳定哈希要用封存后的 `formal-900-sealed/ledger.json`（由 `seal_formal.py` 用规范 JSON `encode` 编码）。
+- **报告文件 SHA-256 每次都会变**：`formal_report.py` 的报告 JSON 带 `read_started_utc` / `read_finished_utc` 时间戳，每次运行字节都不同，因此报告文件的 SHA-256 每次都变，不能拿它当稳定账本哈希。稳定哈希要用封存后的 `formal-900-sealed/ledger.json`（由 `seal_formal.py` 用规范 JSON `encode` 编码）。现算 `formal.json` 与封存 `ledger.json` 的输入格式完全相同（都是 `compare_formal.py` 接受的含 `schema_version`/`total`/`trials` 的 JSON 对象），但字节不同。
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -B evals/tools/seal_formal.py --data <data-root>
@@ -469,11 +469,21 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B evals/tools/seal_formal.py --data <data-roo
 
 - **绝不加 `--publish`**：不加 `--publish` 时它只读源并核对已有封存（走 `verify`），**不写任何文件**（连 `destination.parent.mkdir` 都在 `--publish` 分支里才执行）。返回 `status:"sealed"` 或 `status:"ready_for_verification"` 时退出 0；`status:"pending"` 退出 3；设计或封存核验异常未捕获 traceback 退出 1。
 
+`compare_formal.py` 只接受 `--report`（必填，指向输入 JSON 文件）+ `--json`、`--markdown`（两个必填输出路径）和可选 `--bootstrap-draws`（默认 `5000`）、`--seed`（默认 `20261201`），**没有** `--ledger` 或 `--sealed` 参数。它的 `main()` 把 `--report` 读出的**输入文件原始字节**做 SHA-256 记进 `report["source"]["sha256"]`（同时记下 `source.path`）。所以给脚本 B 做 `--paired` 交叉核对时，必须让 `--report` 直接指向封存账本 `ledger.json`，而不是现算的 `$workdir/formal.json`：
+
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -B evals/tools/compare_formal.py --report "$workdir/formal.json" --json "$workdir/paired.json" --markdown "$workdir/paired.md"
+# paired.json 必须与封存账本字节哈希一致：--report 传封存 ledger.json
+PYTHONDONTWRITEBYTECODE=1 python3 -B evals/tools/compare_formal.py --report <data-root>/reports/formal-900-sealed/ledger.json --json "$workdir/paired.json" --markdown "$workdir/paired.md"
 ```
 
-- **大陷阱（18-unbound 照样出数）**：`compare` 只校验 schema/轨道/模型/产品/任务重复轮次结构，不拒绝 `trial_id=None` 和 `status='unbound'`。所以含 18 个 `unbound` 的输入照样退出 0、打印 `8 strata, 2 switching contrasts`，并给出浮点 `mean_difference` 和区间，同时 `source.sha256` 也确实是那份不完整报告的真实字节哈希！因此任何 `compare_formal.py` 结果都必须再喂给脚本 B（`--paired`）过门禁，**不能单独摘它的数字下结论**。
+若还要单独生成一份现算报告上的配对比较供对照阅读（**这份不能传给脚本 B 的 `--paired`**），另外换一组输出文件名：
+
+```bash
+# 可选：现算报告视角的配对视图（source.sha256 等于现算 formal.json 的哈希，不是封存账本哈希）
+PYTHONDONTWRITEBYTECODE=1 python3 -B evals/tools/compare_formal.py --report "$workdir/formal.json" --json "$workdir/paired-formal.json" --markdown "$workdir/paired-formal.md"
+```
+
+- **大陷阱（18-unbound 照样出数）**：`compare` 只校验 schema/轨道/模型/产品/任务重复轮次结构，不拒绝 `trial_id=None` 和 `status='unbound'`。所以含 18 个 `unbound` 的输入照样退出 0、打印 `8 strata, 2 switching contrasts`，并给出浮点 `mean_difference` 和区间，同时 `source.sha256` 也确实是那份不完整报告的真实字节哈希！因此任何 `compare_formal.py` 结果都必须再喂给脚本 B 过门禁，**不能单独摘它的数字下结论**：`--paired` 会同时核 `source.sha256` 等于封存 `ledger.json` 字节哈希和 `all_products` 重算一致（因此若 `ledger.json` 含 `unbound`，脚本 B 会在更早的账本门禁以 `primary_unbound_present` 拒绝；`unbound` 输入生成的 `paired.json` 即使对应未封存报告也过不了 `paired_source_sha_mismatch`）。现算 `$workdir/formal.json` 请用 `--formal` 单独传给脚本 B 做逐 `trial_id` 七元组核对（见 §8）。
 
 ### 7.4 `three_way_final.py` / `analyze.py` / `formal_usage.py` / `formal_efficiency.py` 模板与黑名单边界
 
@@ -812,7 +822,14 @@ if __name__ == "__main__":
 # 只核 900 封存账本
 PYTHONDONTWRITEBYTECODE=1 python3 -B "$workdir/verify_evidence.py" --repo "$PWD" --data-root <data-root> --only primary
 
-# 带上 formal_report.py 与 compare_formal.py 输出做交叉核对
+# 先做 paired 交叉核对：paired.json 必须按 §7.3 由封存 ledger.json 生成（source.sha256 == 封存 ledger 哈希）
+# （也可以直接把下面命令里的 --paired 参数值换成 <data-root>/reports/three-way-final-1260/primary-paired.json，发布包该文件的 source 同样指向封存 ledger）
+PYTHONDONTWRITEBYTECODE=1 python3 -B "$workdir/verify_evidence.py" --repo "$PWD" --data-root <data-root> --only primary --paired "$workdir/paired.json"
+
+# 现算 formal.json 的行级单独核对（formal_report.py 输出带时间戳，字节哈希 != ledger.json，故不能混进 --paired）
+PYTHONDONTWRITEBYTECODE=1 python3 -B "$workdir/verify_evidence.py" --repo "$PWD" --data-root <data-root> --only primary --formal "$workdir/formal.json"
+
+# 需要同时核对两份候选时也可把两条选项放在同一次调用里（两者各自独立判据，互不要求 source.sha256 相同）
 PYTHONDONTWRITEBYTECODE=1 python3 -B "$workdir/verify_evidence.py" --repo "$PWD" --data-root <data-root> --only primary --formal "$workdir/formal.json" --paired "$workdir/paired.json"
 
 # 核 360 Work（--work 必须是含 trials 的 analyze.py 输出或发布包里的 work-analysis.json）
@@ -826,8 +843,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B "$workdir/verify_evidence.py" --repo "$PWD"
 
 - 900 部分：核 `seal.json` 的 `schema == 1` 与 `status == "sealed"`、非符号链接；核 `ledger.json` 字节 SHA-256 与 `seal.json` 记录一致；核 `unbound == 0`、恰好 900 行且 `trial_id` 为互不相同的非空字符串、`compare_formal.validate` 通过、`total` 与 `formal_report.summarize(rows)` 当场重算一致。
   - 为什么必须查 `unbound==0` 和重算一致性：实测把 18 个 `unbound` 席位的 `ledger.json` 交给 `compare_formal.py`，它照样退出 0、算出浮点 `mean_difference` 和区间，`source.sha256` 也和该文件一致——只信 `paired.source.sha256` 或 `compare_formal` 退出码会放过半成品。
-  - `--formal` 交叉核对：候选报告与封存账本逐 `trial_id` 的 7 元组 `(track, task, model, condition, product, repeat, status)` 全表相等。
-  - `--paired` 交叉核对：既核 `source.sha256` 等于封存 `ledger.json` 字节哈希，又核重算出的 `all_products` 各产品 `passed/planned/terminal` 与 `paired` 内数值一致。
+  - `--formal` 交叉核对：候选报告与封存账本逐 `trial_id` 的 7 元组 `(track, task, model, condition, product, repeat, status)` 全表相等（**不核**候选文件的字节 SHA-256，所以现算的 `$workdir/formal.json` 时间戳不同不影响这项核对；它是 `formal_report.py` 现算报告的正确核对入口）。
+  - `--paired` 交叉核对：既核 `cp["source"]["sha256"]` 等于封存 `ledger.json` 字节哈希，又核重算出的 `all_products` 各产品 `passed/planned/terminal` 与 `paired` 内数值一致。因此 `--paired` 的输入必须是用 `compare_formal.py --report <封存 ledger.json>` 生成的结果，或 `collect()` 里 `paired['source'] = ledger_ref` 写入的发布包 `primary-paired.json`；把 `--report "$workdir/formal.json"` 生成的 `paired.json` 传进来，会因 `source.sha256` 记的是 `formal.json` 的字节哈希而报 `paired_source_sha_mismatch`。
   - 逐配对区间门禁：只有 `complete_tasks == planned_tasks` 且 `paired_bootstrap_95 is not None` 时才打印差值和 `95% 区间 [...]`；否则只打印 `完整题 x/y；区间未知，不给差值结论`（这里的 `x/y` 是部分数据进度计数说明，不是结论区间，也不打方括号）。
 - 360 Work 部分：
   - 用仓库里的 `evals/suites/engineering/heldout/ablation/registration.json` 并按 `an.PIN` 固定 SHA-256 核验登记文件本身；`--work` 里记录的 `registration` 文件哈希也要等于 `an.PIN`。
@@ -1029,8 +1046,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B "$workdir/verify_evidence.py" --repo "$PWD"
 - AST 扫描本地 `import` 闭包：搜索根目录元组为 `(evals/'tools', seal_formal.ABLATION, evals/'suites/swe-pro')`（其中 `seal_formal.ABLATION` 即 `evals/suites/engineering/heldout/ablation`），种子文件为 `[Path(__file__).resolve(), evals/'suites/engineering/swe-evo/verify.py']`（即 `three_way_final.py` 自身和 SWE-EVO 公开评分器）。对每个文件 AST 里的 `import` / `from ... import` 模块名，依次在 `(path.parent, *roots)` 里找对应 `.py` 文件并递归收入；`require` 校验每个收入文件是普通文件且非符号链接。
 - 外部 `toml` 依赖处理：`try: import tomllib as toml`；如果运行 `analysis_bundle()` 的 Python 没有内置 `tomllib`（例如 Python 3.10），走 `except ImportError: import toml`，此时会把实际选中的那个 `toml` 包目录（`Path(toml.__file__).resolve().parent`）下的 `*.py` 以 zip 内路径 **`vendor/toml/<文件名>.py`** 收入，再尝试收 `package/'COPYRIGHT'`（若不存在则试 `/usr/share/doc/python3-toml/copyright`）存为 zip 内路径 **`vendor/toml/COPYRIGHT`**，并在 `sources.json` 的 `external_toml` 记录 `{"module": "toml", "version": ...}`（内置 `tomllib` 时 `module` 为 `"tomllib"`、`version` 为 `None`，且不打 `vendor/`）。
 - zip 内还包含两个生成文件：
-  - `sources.json`：含 `python=sys.version`（当前解释器版本完整字符串）、`external_toml`、`files`（zip 内文件路径 → 原始字节 SHA-256 的字典，键按字典序排序）。
-  - `README.txt`：还原复算说明（内容包含「restore the evals/ tree at the original checkout path」、把 `work-registration.json` 复制回 `evals/suites/engineering/heldout/ablation/registration.json`、把 `tariff.json` 复制回 `evals/adapters/harbor/gateway_models.json`、保持原始 `<data-root>` 路径可访问、Python 3.10 时把 `vendor/` 加到 `PYTHONPATH`、用 `sources.json` 记录的 Python 版本运行 `python3 -B evals/tools/three_way_final.py --data-root /data/kiana-evals` 做只读核验）。
+  - `sources.json`：含 `python=sys.version`（当前解释器版本完整字符串）、`external_toml`、`files`（zip 内源码文件路径 → 原始字节 SHA-256 的字典，键按字典序排序；不含 `sources.json`/`README.txt` 自身）。
+  - `README.txt`：还原复算说明（英文原文写的是「restore the evals/ tree at the original checkout path, copy the **separate** `work-registration.json` to `evals/suites/engineering/heldout/ablation/registration.json` and `tariff.json` to `evals/adapters/harbor/gateway_models.json`」，这里的 **separate** 就是指这两个文件是发布目录里独立于 zip 的兄弟文件；此外还说明保持原始 `<data-root>` 路径可访问、Python 3.10 时把 `vendor/` 加到 `PYTHONPATH`、用 `sources.json` 记录的 Python 版本运行 `python3 -B evals/tools/three_way_final.py --data-root /data/kiana-evals` 做只读核验）。
+- **zip 内不包含什么（实测核对）**：zip 内**只有**上述 AST `import` 闭包里的 `.py` 源码（路径形如 `evals/tools/...`）、必要时的 `vendor/`、`sources.json` 和 `README.txt`。**不包含** `work-registration.json` 和 `tariff.json`；也**不包含** `evals/suites/engineering/heldout/ablation/registration.json`、未被闭包 `import` 到的 `evals/suites/engineering/heldout/run_matrix.py`，以及整个 `evals/adapters/` 目录（所以解包后连 `evals/adapters/` 目录本身都不存在）。zip 内 `ablation/` 目录下只有 `analyze.py`、`arms.py`、`observation.py`、`primary_gate.py`、`register.py` 这 5 个 `.py` 文件（外加 `evals/suites/engineering/swe-evo/verify.py`）。
+- **两个冻结 JSON 的真实出处（`collect()`，源码 L358–363）**：`collect()` 返回的 `artifacts` 字典把 `'analysis-source.zip': code_archive` 与 `'work-registration.json': registration_bytes`（`REGISTRATION.read_bytes()`，即冻结的 `evals/suites/engineering/heldout/ablation/registration.json`，受 `an.PIN` 钉死）、`'tariff.json': tariff_bytes`（`formal_usage.cost.DEFAULT_TARIFF.read_bytes()`，即 `<原源码树>/evals/adapters/harbor/gateway_models.json`）**作为同级的独立键值**放进发布目录 `reports/three-way-final-1260/`。`seal.json` 的 `files` 哈希表也把这 12 个文件名并列记录（`analysis-source.zip`、`work-registration.json`、`tariff.json` 等平级排列）。因此还原时：源码从 `analysis-source.zip` 解包得到；`work-registration.json` 和 `tariff.json` 必须从**发布目录**（`reports/three-way-final-1260/`，或其字节级副本）读取并复制，绝不在 `analysis-source.zip` 里找。
 - **确定性与可变性的边界**：写 zip 时每个条目的 `date_time=(1980,1,1,0,0,0)`、`create_system=3`、`external_attr=0o100400 << 16`，压缩方式 `ZIP_DEFLATED` 且 `compresslevel=6`。因此**同一个 Python 版本 + 同一组闭包源文件**会产出字节完全相同的 zip；但只要换了 Python 版本（例如 3.10 换 3.12/3.13：`sources.json` 里的 `python` 字符串变了，且 `vendor/toml` 是否打入也随之改变）或者改动了闭包里任何一个 `.py` 文件，`analysis-source.zip` 的字节就会变。
 - 注意函数返回值顺序：`analysis_bundle()` 源码里是 `return manifest, buffer.getvalue()`——**先返回 manifest dict，后返回 zip 字节**（若解包写成 `raw, m = t.analysis_bundle()` 会把 dict 当字节用而报 `TypeError: byte indices must be integers`）。正确写法是 `m, raw = t.analysis_bundle()`。
 
@@ -1080,13 +1099,43 @@ PY
 
 ### 11.4 `README.txt` 还原复算步骤
 
-1. **独立空目录解包**：把 `analysis-source.zip` 解包到一个全新的空目录（按环境安全规则，解包出来的归档内容当不可信数据放在独立空目录；自己写的辅助脚本放另一个目录，运行 Python 时加 `-I` 隔离模式）。包内包含 `sources.json`、`README.txt`、`work-registration.json`、`tariff.json`、闭包源码树（路径形如 `evals/tools/...`）以及必要时的 `vendor/`。
-2. **还原冻结登记与价表到复算源码树**：按 `README.txt` 把包内冻结的 `work-registration.json` 覆盖到复算源码树的 `evals/suites/engineering/heldout/ablation/registration.json`，把包内冻结的 `tariff.json` 覆盖到复算源码树的 `evals/adapters/harbor/gateway_models.json`。
-   - 为什么必须覆盖 `tariff.json`：`gateway_models.json` 原本是 git 跟踪文件，若当前仓库版本里的价格/模型字段在 2026-12-01 运行后有变动，`three_way_final.py` 的 `tariff_sha256` 检查会报 `tariff changed during final metering`。因此必须在复算源码树里用包内冻结 `tariff.json` 还原后再跑；如果复算是在真实 git 工作树里做的临时替换，复算完要把工作树恢复原样，绝不能把价表改动顺手提交进无关提交（更干净的做法是直接对解包出的整棵源码树复算）。
-3. **原始 `<data-root>` 路径保持不动**：把原始 `<data-root>`（含原封不动的 `runs/`、`datasets/`、`counterfactuals/`、`wiretap/`、`reports/formal-900-sealed/`）放在与当时一致的可访问路径。`ledger_path` 绝对路径在冻结协议与 `execution-protocol.json` 里参与核对，`work-analysis.json` 里 `sources` 记录的原始绝对路径也必须仍能在**原路径**找到且 SHA-256 一致——随意移动目录会导致 `original evidence digest changed` 或路径不一致报错，这是设计上的证据锚定，不是 bug。
-4. **选对 Python 版本与 `PYTHONPATH`**：使用 `sources.json` 里 `python` 字段记录的 Python 版本运行；若 `external_toml` 记录的是外部 `toml`（即包内有 `vendor/`），把解包出的 `vendor` 目录加到 `PYTHONPATH` 最前面（形如 `PYTHONPATH=<解包目录>/vendor PYTHONDONTWRITEBYTECODE=1 python3 -B ...`）。
-5. **只读核验（不加 `--publish`）**：运行 `python3 -B <还原源码>/evals/tools/three_way_final.py --data-root <data-root>`（不加 `--publish`）做只读 `verify_package` 逐字节核验，期望退出码 `0` 且 stdout 里 `status` 为 `"published"`。全程绝不 `rm -rf`、绝不 `chmod -R`、绝不覆盖已发布的 `three-way-final-1260`。
-- 补充红线：`registration.json` 本身也被 `an.PIN` 钉死（`ablation.doc(REGISTRATION, PIN)` 会检查它的 SHA-256 必须等于 `an.PIN`），所以试图篡改 `registration.json` 绕过核验会立刻失败，绝不允许。
+下面统一用占位符（实际执行时替换成不带尖括号的绝对路径）：`<data-root>` 指原评测数据根（默认 `/data/kiana-evals`）；`<发布目录>` 指 `<data-root>/reports/three-way-final-1260`（固定 12 个文件；只读复制出它的字节级副本到别处供第 1、2 步读取也可以，但第 5 步 `verify_package` 核对的是 `<data-root>/reports/three-way-final-1260`，所以原路径上的 12 个文件绝不能移动或改动）；`<解包目录>` 指第 1 步新建的空目录绝对路径；`<原 checkout 路径>` 指当时运行发布流程的那个源码树根目录（即 `README.txt` 里的 `original checkout path`）。
+
+1. **独立空目录解包 `analysis-source.zip`（只含源码闭包与清单）**：把 `<发布目录>/analysis-source.zip` 解包到一个全新的空目录 `<解包目录>`（按环境安全规则，解包出来的归档内容当不可信数据放在独立空目录；自己写的辅助脚本放另一个目录，运行 Python 时加 `-B` 以免写 `__pycache__` 污染源码目录）。解包后里面只有 `sources.json`、`README.txt`、闭包 `.py` 源码树（路径形如 `evals/tools/...`、`evals/suites/...`）以及必要时的 `vendor/`；**这里找不到 `work-registration.json` 和 `tariff.json`，连 `evals/adapters/` 目录都不存在**。
+2. **从发布目录（不是 zip 内）复制冻结登记与价表到复算源码树**：`work-registration.json` 和 `tariff.json` 是 `collect()` 单独写在 `<发布目录>/` 下的同级产物，不在 `analysis-source.zip` 里。按 `README.txt` 从 `<发布目录>/` 复制到刚解包出的源码树（命令里的 `PUBDIR`、`UNPACKDIR` 先替换成真实绝对路径；若之后要把 `evals/` 移到 `<原 checkout 路径>`，先完成这一步再移动 `evals/`）：
+   ```bash
+   # 只往 UNPACKDIR 里复制，绝不写 PUBDIR；覆盖目标仅限 UNPACKDIR 下的复算副本
+   PUBDIR="<发布目录>"
+   UNPACKDIR="<解包目录>"
+   cp -- "$PUBDIR/work-registration.json" "$UNPACKDIR/evals/suites/engineering/heldout/ablation/registration.json"
+   mkdir -p "$UNPACKDIR/evals/adapters/harbor"
+   cp -- "$PUBDIR/tariff.json" "$UNPACKDIR/evals/adapters/harbor/gateway_models.json"
+   ```
+   - 为什么先 `mkdir -p`：`gateway_models.json` 是 `.json` 数据文件，不在 AST `.py` import 闭包里，解包目录下没有 `evals/adapters/` 目录，不先建目录直接 `cp` 会报 `No such file or directory` 退出码 1；`registration.json` 的父目录 `evals/suites/engineering/heldout/ablation/` 因 `analyze.py` 等 `.py` 在闭包内已经存在。
+   - 为什么必须从 `<发布目录>` 复制这两个文件覆盖：
+     - `work-registration.json` → `evals/suites/engineering/heldout/ablation/registration.json`：`analyze.py` `build()` 的默认参数 `registration=register.HERE/"registration.json"`（`register.HERE = Path(__file__).resolve().parent`）读取的是**复算源码树**里这个路径，并把 `{"path": str(该路径), "sha256": ...}` 写进 `work['registration']`。zip 里本来没有这个文件，不放进去 `collect()` 一开始 `ablation.doc(REGISTRATION, ablation.PIN)` 就会因文件不存在报 `missing_or_unsafe_evidence`；放进 `<发布目录>/work-registration.json`（发布时就是 `REGISTRATION.read_bytes()`）后字节与冻结登记一致，且同样受 `ablation.PIN`（SHA-256）钉死。也可对照 `<发布目录>/seal.json` 的 `files["work-registration.json"]` 哈希核对复制源。
+     - `tariff.json` → `evals/adapters/harbor/gateway_models.json`：`collect()` 读取 `formal_usage.cost.DEFAULT_TARIFF`，即 `wiretap_cost.py` 里 `Path(__file__).resolve().parents[1] / "adapters/harbor/gateway_models.json"`（解析到**复算源码树**内），随后算 `usage = formal_usage.build(ledger, wire, tariff, ...)` 并断言 `usage['tariff_sha256'] == sha(tariff_bytes)`（不等报 `tariff changed during final metering`），而 `usage` 里还写了 `tariff_file=str(tariff)`。若复算源码树缺 `gateway_models.json` 会报文件不存在；若它是当前仓库里的新版本价表（字节不同），会在 `verify_package` 逐字节比对时报 `existing publication conflicts with verified sources: tariff.json`（或 `primary-usage.json`），stdout 输出 `status: "invalid"`、退出码 2。所以必须用 `<发布目录>/tariff.json` 覆盖（同样可用 `seal.json` 的 `files["tariff.json"]` 核对源哈希）。
+   - 这两个 `.json` 文件**不会**被重新打进 `analysis-source.zip`（`analysis_bundle()` 只收 `.py` 闭包、`vendor/`、`sources.json`、`README.txt`），所以覆盖它们不会改变重算 zip 的字节。真正改变 zip 字节的是改动闭包内任一 `.py` 文件或换 Python 版本（触发 `existing publication conflicts with verified sources: analysis-source.zip`，见 §11.3）。若改在真实 git 工作树里临时覆盖这两个文件，复算完必须恢复原样，绝不能提交进无关提交；更干净的做法就是直接在独立 `<解包目录>` 操作。
+3. **还原位置：区分「脚本 B 分开核对」与「`three_way_final.py` 逐字节核验」**：这是很多人跑 `README.txt` 时卡住的原因——`verify_package` 对 12 个产物逐一做**逐字节**相等比对（`p.read_bytes() == raw`），而其中多处字节直接嵌入了路径字符串：
+   - `report.md`：末尾来源链接写的是 `LOGS = Path(__file__).resolve().parents[2] / 'target/kiana-eval-reports'` 拼出的绝对路径（`three_way_final.py` L26、L532），`LOGS` 由运行时的脚本位置决定。
+   - `work-analysis.json`：`work['registration']['path']` 是运行脚本所在源码树的 `.../evals/suites/engineering/heldout/ablation/registration.json` **绝对路径**（`analyze.py` `blob()` 里 `"path": str(path)`，`REGISTRATION` 又是 `Path(__file__).resolve()` 推出的绝对路径）。
+   - `primary-usage.json`：`tariff_file` 是运行脚本所在源码树的 `.../evals/adapters/harbor/gateway_models.json` **绝对路径**，`source_report` 是 `<data-root>/reports/formal-900-sealed/ledger.json` 绝对路径（`three_way_final.py` L335）。
+   - 同时 `collect()` 的 `checked_sources()` 和 `analyze.py` 都会按各 JSON 里记录的**原始绝对路径**回磁盘重读文件（要求普通文件、非符号链接、SHA-256 相等），路径不存在报 `missing or linked original: ...` / `missing_or_unsafe_evidence`，哈希变了报 `original evidence digest changed: ...` / `evidence_digest_differs`。`README.txt` 说的 `Keep the original data-root ... available at their original paths` 就是这个意思。
+   - 由此得出两条可执行路线，按现场条件二选一，**不要**混着期待结果：
+     - **路线 A（要 `three_way_final.py` 只读核验退出码 0 且 `status == "published"`）**：必须把解包出的闭包源码（含第 2 步已覆盖的两个冻结 JSON 在内的 `evals/` 树）还原在**原 checkout 路径 `<原 checkout 路径>`** 下（例如 `<原 checkout 路径>` 是一个当前空闲、专门用于复算的原 checkout 目录，把 `<解包目录>/evals/` 里的文件按原相对路径还原到 `<原 checkout 路径>/evals/`，保持 zip 内 `.py` 路径相对位置不变；zip 内每个 `.py` 的字节必须与发布时 `sources.json` 里记录的 SHA-256 一致），并保持 `<data-root>` 在原路径不动，再执行第 4、5 步。**绝不**为了凑路径去覆盖另一个正在使用的 Agent/人的工作树。若 `<原 checkout 路径>` 已被占用且源码闭包不同，改走路线 B。
+     - **路线 B（原 checkout 路径不便还原时，用本页脚本 B 分别核对可独立核对的部分）**：用脚本 B `verify_evidence.py`（放在 `<解包目录>` 之外你自己的脚本目录）核对：
+       - `--only primary --paired <发布目录>/primary-paired.json --formal <现算 formal.json>` **完全不依赖**原 checkout 路径（只核 `<data-root>/reports/formal-900-sealed/` 与传入 JSON 的哈希和 7 元组/计数），`--repo` 指 `<解包目录>` 或当前仓库根目录均可。
+       - `--work <发布目录>/work-analysis.json` **部分依赖**记录的原始绝对路径：脚本 B 用 `--repo` 下的 `analyze.py` 做逻辑加载（`--repo` 指 `<解包目录>` 即可，zip 里已含 `analyze.py`、`register.py` 及所需 `evals/tools/*.py` 闭包；`analyze.py` 的 `an.PIN` 是源码里的常量，不读 `registration.json`），但核 `work["registration"]["path"]`、各试次 `sources` 和 `proto` 引用时按里面写的**绝对路径** `Path(ref["path"])` 回磁盘读文件（见 L582–593 `read_hashed_ref` 与 `check_work` 内 L643、L657–701）。因此 `--work` 要求 `<data-root>` 仍在原绝对路径，且 `work-analysis.json` 里记录的原 checkout 路径下那个 `registration.json` 也仍在原路径且字节哈希等于 `an.PIN`；若原 checkout 路径已不存在，`--work` 会报 `source_missing_or_linked`——此时要明确记录「发布包内 `work-registration.json` 本身哈希可对照 `seal.json` 核实，但因原绝对路径已不存在，无法完成 `--work` 引用的原地哈希核对」，不能谎称完整核验通过。
+4. **选对 Python 版本与 `PYTHONPATH`**：使用 `sources.json` 里 `python` 字段记录的 Python 版本运行（`sources.json` 在 `<解包目录>/sources.json`）。若 `external_toml` 的 `module` 是 `"toml"`（即解包目录里有 `vendor/`），把对应的 `vendor` 目录加到 `PYTHONPATH` 最前面（形如 `PYTHONPATH=<含 vendor 的目录>/vendor PYTHONDONTWRITEBYTECODE=1 python3 -B ...`）。
+5. **只读核验（不加 `--publish`）**：按所选路线执行：
+   - 路线 A：在 `<原 checkout 路径>` 下运行 `PYTHONDONTWRITEBYTECODE=1 python3 -B <原 checkout 路径>/evals/tools/three_way_final.py --data-root <data-root>`（不加 `--publish`）。退出码语义（源码 L579–612）：
+     - 退出码 `0` 且 stdout JSON 含 `"status": "published"`：12 个文件与 `<data-root>/reports/three-way-final-1260` 逐字节相等，完整复算核验通过。
+     - 退出码 `0` 但 `"status": "ready"`：**不算通过**，说明 `<data-root>/reports/three-way-final-1260` 在原路径不存在（`collect()` 返回了 `files` 但 `dest` 不存在且未加 `--publish`），先检查 `<data-root>` 与 `<发布目录>` 路径是否写对。
+     - 退出码 `3`（`pending`）：前置封存或 360 Work 回执不齐（如回执数 `< 360` 时 `pending('registered_work_receipts', ...)`），未进入完整核验。
+     - 退出码 `2` 且 stdout JSON 含 `"status": "invalid"`：看 `reason` 字段定位差异（如 `existing publication conflicts with verified sources: report.md` 多半是源码树路径不是 `<原 checkout 路径>`；`...: analysis-source.zip` 多半是 Python 版本或某个闭包 `.py` 不一致；`...: tariff.json` 是第 2 步没覆盖成发布目录的冻结价表）。
+   - 路线 B：运行脚本 B（§8 模板），例如 `--only primary --paired <发布目录>/primary-paired.json --formal "$workdir/formal.json"`，需要且满足上述原始路径条件时再单独加 `--work <发布目录>/work-analysis.json`。
+   - 两条路线全程都绝不 `rm -rf`、绝不 `chmod -R`、绝不加 `--publish` 去写已存在的目录、绝不覆盖或改动 `<data-root>/reports/` 下已发布的 `formal-900-sealed` 与 `three-way-final-1260`。
+- 补充红线：`registration.json` 本身也被 `an.PIN` 钉死（`ablation.doc(registration, PIN)` 会检查它的 SHA-256 必须等于 `an.PIN`），所以试图篡改 `registration.json` 绕过核验会立刻失败，绝不允许。
 
 ## 12. 夹具自检、未来开失败 issue 的证据门槛与已知边界
 
@@ -1264,7 +1313,7 @@ kiana pass_at_1 = 0.0
 | 16. `formal_report.py` 退出码 `0`，但报告 `total.unbound == 18` | 退出码 `0`，`total` 里 `unbound` 为 18、`passed` 分母或 `complete_tasks` 受影响 | 忘了传 `--second-public`（`reserved=False`，生成 `task='public-engineering-slot-2'`、`trial_id=None`、`status='unbound'` 的 18 行） | 在确认 Dask 第 5 个公开工程槽真实运行目录存在后，显式传 `--second-public evo-dask-high-formal-dec01-a` 重算；若真实数据本身缺 Dask 运行，如实保留「无完整结果，不可比，不给结论」，不要硬塞假绑定 |
 | 17. `formal_report.py` 退出码 `1`（`ValueError` traceback） | 退出码 `1`，stderr 为 traceback | 显式传了未获准的 `--second-public`（`require(reserved, reason)` 拒绝）、run 目录名不是纯目录名、输入与输出路径相同、输出落在源 run 目录内，或计划/清单文件缺失损坏 | 核对 `--runs` 下 5 个 run 目录名与 `--second-public` 拼写；把 `--json` 和 `--markdown` 放到 `$workdir` 的不同文件 |
 | 18. `formal_report.py` 连跑两次，输出的 JSON 文件 SHA-256 不一样 | 两次均退出码 `0`，文件哈希不同 | 报告 JSON 里写入 `read_started_utc` 和 `read_finished_utc` 读取时间戳，字节必然不同 | 这是正常现象；交叉核对用 `compare_formal` 重算比对，稳定内容哈希用 `formal-900-sealed/ledger.json` |
-| 19. `compare_formal.py` 退出码 `0`、打印 `8 strata, 2 switching contrasts`，但输入含 18 个 `unbound` | 退出码 `0`，`paired.json` 有 `mean_difference` 和 `paired_bootstrap_95` 数字 | `compare` 的 `validate` 不拒绝 `trial_id=None` / `status='unbound'`，`complete_tasks` 可能只有 `5/6`，照样出均值与区间 | **不要引用其数字**；把该 `paired.json` 传给脚本 B `--paired` 交叉核对（脚本 B 因源账本未通过 `unbound==0` 门禁而退出码 3） |
+| 19. `compare_formal.py` 退出码 `0`、打印 `8 strata, 2 switching contrasts`，但输入含 18 个 `unbound` | 退出码 `0`，`paired.json` 有 `mean_difference` 和 `paired_bootstrap_95` 数字 | `compare` 的 `validate` 不拒绝 `trial_id=None` / `status='unbound'`，`complete_tasks` 可能只有 `5/6`，照样出均值与区间 | **不要引用其数字**。要交叉核对请先把输入换成封存 `ledger.json` 生成 `paired.json` 再传脚本 B `--paired`（若直接拿含 `unbound` 的现算报告生成 `paired.json` 传给 `--paired`，脚本 B 也会判不过：源账本含 `unbound` 时先报 `primary_unbound_present`，源账本已封存而候选来自未封存快照时 `source.sha256` 不等报 `paired_source_sha_mismatch`，`--only primary` 下退出码均为 3） |
 | 20. `compare_formal.py` 退出码 `1`（stderr `ValueError` traceback） | 退出码 `1`（traceback 在 stderr） | 精确消息对照：`expected the 900-cell formal report`（`schema_version != 1` 或行数不为 900 或 `total.planned != 900`）、`unexpected track, model or product`、`invalid task, repeat, condition or status`、`duplicate trial: ...`（非 None `trial_id` 重复也报这条）、`unexpected planned task count for <track>`、`incomplete frozen design for <track>/<task>`、`bootstrap draws must be at least two and the seed must be an integer`（例如 `--bootstrap-draws 1`） | 使用符合冻结 `DESIGN` 的 900 席账本；`--bootstrap-draws` 传不小于 2 的整数、`--seed` 传整数 |
 | 21. `compare_formal.py` 退出码 `2`（stderr `usage:` 或 `parser.error`） | 退出码 `2` | `input and both output paths must be distinct`（`--report`、`--json`、`--markdown` 三个路径 resolve 后必须互不相同），或漏传必填的 `--report`/`--json`/`--markdown` | 把三个路径分开放在 `$workdir`（例如 `formal.json`、`paired.json`、`paired.md`） |
 | 22. `seal_formal.py`（不加 `--publish`）退出码 `0`，输出 `status: "sealed"` 或 `"ready_for_verification"` | 退出码 `0`，stdout 是状态 JSON，磁盘无新写入 | `"sealed"` = 已有封存且 `verify` 只读核对一致；`"ready_for_verification"` = 源已无未决项、可封存，但本次未加 `--publish` 所以没写盘 | 保持只读使用即可；如确需正式封存，须用户批准后在专门授权任务里加 `--publish`（本任务不做） |
@@ -1297,7 +1346,7 @@ kiana pass_at_1 = 0.0
 | `primary_design_invalid` | `compare_formal.validate` 抛出异常未通过 | 账本轨道/模型/产品/轮次结构不符合冻结 `DESIGN`；对照 §3 设计规模检查来源 |
 | `primary_totals_inconsistent` | `ledger.total` 的 `by_status`/`passed`/`unbound` 与 `formal_report.summarize(rows)` 当场重算结果不一致 | `ledger.json` 被手改过或不是 `seal_formal.py` 生成的规范账本；用原封存盘上的 `ledger.json` 核对 SHA-256 |
 | `formal_candidate_incomplete` / `formal_candidate_has_unbound` / `formal_candidate_design_invalid` / `formal_candidate_differs_from_seal` | `--formal` 候选报告行数/ID 不全、含 `unbound`、冻结设计校验未过，或某 `trial_id` 的 7 元组 `(track, task, model, condition, product, repeat, status)` 与封存账本不一致 | 候选报告来自另一次未封存快照或参数不同；改用封存账本本身或用相同参数从封存输入重算候选 |
-| `paired_source_sha_mismatch` / `paired_numbers_mismatch` | `--paired` 的 `source.sha256` 缺失或不等于当前封存 `ledger.json` 字节 SHA-256；或者 `all_products` 的 `passed/planned/terminal` 与当场重算不一致 | 用当前这份封存 `ledger.json` 对应的报告重新跑 `compare_formal.py` 生成 `paired.json` 到 `$workdir` |
+| `paired_source_sha_mismatch` / `paired_numbers_mismatch` | `--paired` 的 `source.sha256` 缺失或不等于当前封存 `ledger.json` 字节 SHA-256（最常见原因：拿 `formal_report.py` 现算的 `formal.json` 当 `--report` 跑 `compare_formal.py`，时间戳使字节哈希不同）；或者 `all_products` 的 `passed/planned/terminal` 与当场重算不一致 | 直接以封存账本为 `--report` 重新生成：`python3 -B evals/tools/compare_formal.py --report <data-root>/reports/formal-900-sealed/ledger.json --json "$workdir/paired.json" --markdown "$workdir/paired.md"`，或改传发布包 `primary-paired.json`；现算的 `formal.json` 改用脚本 B `--formal` 单独核对 |
 | `work_analysis_not_supplied` / `work_analysis_not_object` | 没传 `--work`（本机 `--only work` 默认实测即此），或 `--work` 指向的文件读出的 JSON 不是对象 `dict` | 传 `analyze.py` 完整输出 `--json` 文件或发布包里的 `work-analysis.json`（不要传只有汇总数字的 `summary.json`） |
 | `work_registration_pin_mismatch` | `--work` 内记录的 `registration` 引用文件哈希不等于代码里写死的 `an.PIN` | 输入 Work 结果使用的登记文件与本代码版本冻结的 `registration.json` 不是同一份；核对源码提交与登记文件 SHA-256 |
 | `work_registration_cells_invalid` / `work_rows_not_360` / `work_ids_not_unique` / `work_ids_differ_from_registration` | 登记本身不是 360 格；输入 `trials` 不是 360 行；360 个 `trial_id` 有重复；或 360 个 ID 集合不等于登记 ID 集合、或与主评 900 个 ID 有交集 | 输入不是这份登记对应的完整 Work 分析结果；确认 `analyze.py` 没有跳过席位或拿错输入 |
