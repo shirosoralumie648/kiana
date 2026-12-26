@@ -1,7 +1,7 @@
 //! Reads and updates configured provider and model overrides.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -356,24 +356,11 @@ fn write_atomic(path: &Path, document: &Value) -> io::Result<()> {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".models-{}.json.tmp", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
-    let serialized = kiana_json::js_object::stringify_pretty(document, 2);
-    let result = file
-        .write_all(serialized.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let mut serialized = kiana_json::js_object::stringify_pretty(document, 2);
+    serialized.push('\n');
+    kiana_core::atomic_file::write_atomic(
+        path,
+        serialized.as_bytes(),
+        kiana_core::atomic_file::AtomicWriteMode::Private,
+    )
 }

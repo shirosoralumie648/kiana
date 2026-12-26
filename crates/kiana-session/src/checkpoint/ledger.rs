@@ -402,8 +402,15 @@ impl AgentWriteLedger {
         before - self.entries.len()
     }
 
-    /// 持久化（原子写：临时文件 + rename）。
+    /// 持久化（原子写：临时文件落盘 + rename）。
     pub fn save(&mut self) -> Result<(), LedgerError> {
+        self.save_with_sync(|file| file.sync_all())
+    }
+
+    fn save_with_sync(
+        &mut self,
+        sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    ) -> Result<(), LedgerError> {
         self.prune(now_millis());
         let file = LedgerFile {
             version: 1,
@@ -419,9 +426,14 @@ impl AgentWriteLedger {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temp = temp_path(&self.path);
-        fs::write(&temp, &bytes)?;
-        fs::rename(&temp, &self.path)?;
+        kiana_core::atomic_file::write_atomic_with(
+            &self.path,
+            bytes.as_bytes(),
+            kiana_core::atomic_file::WritePolicy::Mode(
+                kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+            ),
+            sync_file,
+        )?;
         Ok(())
     }
 
@@ -570,15 +582,36 @@ fn normalize_hash(value: &str) -> Option<String> {
     Some(value)
 }
 
-fn temp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp.{}", std::process::id()));
-    path.with_file_name(name)
-}
-
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_keeps_existing_ledger_when_fsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        fs::write(&path, b"old ledger").unwrap();
+        let mut ledger = AgentWriteLedger::new(dir.path(), path.clone(), LedgerOptions::default());
+        let error = ledger
+            .save_with_sync(|_| Err(std::io::Error::other("injected fsync failure")))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected fsync failure"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old ledger");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
 }

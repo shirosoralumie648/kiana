@@ -321,7 +321,7 @@ pub fn artifacts_to_json(artifacts: &BTreeMap<StageArtifact, JsonValue>) -> Json
 /// 按 `workId` 命名空间隔离，并额外带上父会话键：workId 只在单个会话内唯一，
 /// 同一仓库里的两个会话都会从 1 开始编号。`runId` 也进入命名空间：没有 durable
 /// 账本时 workId 来自进程级计数器，同一会话在新进程里会再次从 1 开始，只按
-/// workId 命名会让新的评审覆盖旧评审（以及共用的 `review.json.tmp`）。stage 名
+/// workId 命名会让新的评审覆盖旧评审。stage 名
 /// 同样必需：`validate_stages` 允许多个 stage 产出 `review_findings`，只按
 /// `(workId, runId)` 命名会让后一个 stage 覆盖前一个的 findings。
 pub fn review_path(
@@ -356,8 +356,8 @@ fn review_components(
 
 /// 身份命名空间键：可读前缀 + 稳定哈希。
 ///
-/// 只做字符替换会让 `a/b` 与 `a:b` 落到同一个目录，共享固定的
-/// `review.json.tmp` 并互相误判陈旧；这里附加 FNV-1a 哈希并限制前缀长度。
+/// 只做字符替换会让 `a/b` 与 `a:b` 落到同一个目录并互相覆盖；这里附加
+/// FNV-1a 哈希并限制前缀长度。
 fn identity_path_key(identity: &str) -> String {
     let mut sanitized = identity
         .chars()
@@ -418,43 +418,6 @@ fn ensure_plain_directory_chain(cwd: &Path, components: &[String]) -> Result<(),
     Ok(())
 }
 
-/// 目标文件或临时文件不能是 symlink（`fs::write` 会跟随 symlink 写到目标）。
-fn ensure_not_symlink(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "review.json is invalid: {} is a symlink",
-            path.display()
-        )),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "review.json is invalid: cannot inspect {}: {error}",
-            path.display()
-        )),
-    }
-}
-
-/// 写临时文件：最终组件不能是符号链接。
-///
-/// 先 `ensure_not_symlink` 再 `write` 之间存在 TOCTOU；Unix 上用 `O_NOFOLLOW`
-/// 打开，链接会直接返回 `ELOOP`，而不是把内容写到链接目标。
-fn write_temporary(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    ensure_not_symlink(path).map_err(std::io::Error::other)?;
-    let mut file = options.open(path)?;
-    file.write_all(text.as_bytes())?;
-    file.flush()
-}
-
 /// 写入并严格回读 `review.json`；返回路径。
 ///
 /// 回读不是形式主义：宿主/其它进程可能已经留下同名的陈旧文件，写入失败或内容被
@@ -499,22 +462,14 @@ pub fn persist_review(
     record.insert("writtenAtMs".to_string(), JsonValue::from(now_ms));
     record.insert("findings".to_string(), findings.clone());
     let text = kiana_json::stringify(&kiana_json::normalize_numbers(JsonValue::Object(record)));
-    let temporary = path.with_extension("json.tmp");
-    ensure_not_symlink(&temporary)?;
-    ensure_not_symlink(&path)?;
-    write_temporary(&temporary, &text).map_err(|error| {
+    kiana_core::atomic_file::write_atomic(
+        &path,
+        text.as_bytes(),
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    )
+    .map_err(|error| {
         format!(
             "review.json is missing: cannot write {}: {error}",
-            path.display()
-        )
-    })?;
-    // 检查与 rename 之间仍可能有人替换目标；rename 本身只替换目录项、不跟随
-    // 符号链接，写入内容也已经通过 `O_NOFOLLOW` 落在真实文件上。这里再复核一次，
-    // 把“目标是链接”变成明确的 reject，而不是悄悄替换链接。
-    ensure_not_symlink(&path)?;
-    std::fs::rename(&temporary, &path).map_err(|error| {
-        format!(
-            "review.json is missing: cannot replace {}: {error}",
             path.display()
         )
     })?;
@@ -860,27 +815,6 @@ mod tests {
         assert!(key.len() <= 64 + 1 + 16, "{key}");
     }
 
-    /// 回归（round-17 finding #7）：临时文件写入不能跟随符号链接。`O_NOFOLLOW`
-    /// 让打开本身失败，链接目标保持原样（检查与使用之间没有可利用的窗口）。
-    #[cfg(unix)]
-    #[test]
-    fn write_temporary_does_not_follow_a_symlink() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let outside = temp.path().join("outside.json");
-        std::fs::write(&outside, "untouched").expect("outside");
-        let temporary = temp.path().join("review.json.tmp");
-        std::os::unix::fs::symlink(&outside, &temporary).expect("symlink");
-        assert!(
-            write_temporary(&temporary, "replacement").is_err(),
-            "a symlinked temp file must not be opened"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&outside).expect("outside"),
-            "untouched",
-            "the symlink target must not be written through"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn persist_review_rejects_symlinked_state_directories() {
@@ -944,3 +878,7 @@ mod tests {
         assert!(message.contains("wrong exit code"), "{message}");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/stages_review_atomic.rs"]
+mod review_atomic_tests;

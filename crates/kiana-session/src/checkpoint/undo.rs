@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use super::*;
@@ -16,6 +16,14 @@ use super::*;
 pub fn apply_restore_undo(
     workdir: &Path,
     files: &mut Vec<RestoreUndoFile>,
+) -> Result<Vec<String>, CheckpointError> {
+    apply_restore_undo_with_sync(workdir, files, |file| file.sync_all())
+}
+
+pub(super) fn apply_restore_undo_with_sync(
+    workdir: &Path,
+    files: &mut Vec<RestoreUndoFile>,
+    sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
 ) -> Result<Vec<String>, CheckpointError> {
     if files.is_empty() {
         return Ok(Vec::new());
@@ -33,7 +41,7 @@ pub fn apply_restore_undo(
     let mut restored = Vec::new();
     let mut completed = 0;
     while completed < files.len() {
-        let result = undo_one_file(&root, &files[completed]);
+        let result = undo_one_file_with_sync(&root, &files[completed], |file| sync_file(file));
         match result {
             Ok(()) => {
                 restored.push(files[completed].path.clone());
@@ -49,16 +57,24 @@ pub fn apply_restore_undo(
     Ok(restored)
 }
 
-fn undo_one_file(root: &Path, file: &RestoreUndoFile) -> Result<(), CheckpointError> {
+fn undo_one_file_with_sync(
+    root: &Path,
+    file: &RestoreUndoFile,
+    sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<(), CheckpointError> {
     verify_undo_target(root, file)?;
     let absolute = undo_target(root, &file.path)?;
     if let Some(bytes) = &file.previous_bytes {
         if let Some(parent) = absolute.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temp = temp_path(&absolute);
-        write_undo_temp(&temp, bytes, file.previous_mode)?;
-        fs::rename(&temp, &absolute)?;
+        let policy = match file.previous_mode {
+            Some(mode) => kiana_core::atomic_file::WritePolicy::Exact(mode & 0o777),
+            None => kiana_core::atomic_file::WritePolicy::Mode(
+                kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+            ),
+        };
+        kiana_core::atomic_file::write_atomic_with(&absolute, bytes, policy, sync_file)?;
     } else {
         match fs::remove_file(&absolute) {
             Ok(()) => {}
@@ -66,33 +82,6 @@ fn undo_one_file(root: &Path, file: &RestoreUndoFile) -> Result<(), CheckpointEr
             Err(error) => return Err(CheckpointError::Io(error)),
         }
         super::restore::remove_empty_ancestors(root, absolute.parent());
-    }
-    Ok(())
-}
-
-/// Write the temporary file used before renaming it over the undo target.
-/// Opening with `O_NOFOLLOW` refuses a symbolic link planted at the temp path.
-fn write_undo_temp(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), CheckpointError> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        if let Some(mode) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            // Discard special permission bits when recreating a regular project file.
-            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = mode;
     }
     Ok(())
 }
