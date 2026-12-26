@@ -200,8 +200,15 @@ impl Core {
                 };
                 let pm_report = self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm
                     && notification.work_id.is_some() && notification.run_id.is_some();
-                let content = if let (Some(work), Some(run)) = (notification.work_id, &notification.run_id)
-                    && pm_report {
+                let charge_source = continuity
+                    .background_manager()
+                    .and_then(|manager| manager.charge_source_for_task(&notification.task_id));
+                let completion_notice = charge_source
+                    .and_then(|source| source.completion_notice(notification.status));
+                let mut content = if let (Some(work), Some(run)) =
+                    (notification.work_id, &notification.run_id)
+                    && pm_report
+                {
                     // Never promote free-form error output into an instruction
                     // for the PM. The evidence panel carries the full receipt.
                     let verification = notification.verification
@@ -212,6 +219,10 @@ impl Core {
                     "Background task {} finished: status={status}, summary={summary}, output={} ({} bytes{truncated}).",
                     notification.task_id, notification.output_path, notification.output_bytes,
                 ) };
+                if let Some(notice) = completion_notice.as_deref() {
+                    content.push('\n');
+                    content.push_str(notice);
+                }
                 hook_inputs.push(self.hook_input(HookEvent::Notification).with_notification(
                     "background_task_completed",
                     content.clone(),
@@ -243,6 +254,8 @@ impl Core {
                         "acceptanceStatus": notification.acceptance.as_ref().map(|a| a.status.as_str()),
                         "scopeWorkId": notification.scope_work_id,
                         "scopeWorkUid": notification.scope_work_uid,
+                        "chargeSource": charge_source.map(|source| source.as_str()),
+                        "completionNotice": completion_notice,
                     })),
                     timestamp: now_ms() as f64,
                 }
