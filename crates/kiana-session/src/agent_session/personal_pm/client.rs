@@ -221,6 +221,15 @@ impl AgentSession {
             .map_err(|_| "本机提醒检查中断。".to_owned())?
     }
 
+    /// Same rule as above, for the replies the user is waiting on. Reading the
+    /// saved thread can be slow, so it stays off the drawing thread.
+    pub async fn claim_reply_reminders(&self, owner: String) -> Result<Vec<String>, String> {
+        let root = self.client_desk()?;
+        tokio::task::spawn_blocking(move || agenda::poll_replies(&root, &owner))
+            .await
+            .map_err(|_| "回信检查中断。".to_owned())?
+    }
+
     pub fn desk_agenda(&self, owner: &str) -> Result<JsonValue, String> {
         agenda::editor(&self.client_desk()?, owner)
     }

@@ -235,6 +235,23 @@ pub(super) fn format_report(report: &CheckReport) -> String {
     }
 }
 
+/// One line for the desk banner. The list from `:work agenda` has the thread and the source.
+pub(super) fn format_banner(notice: &ReplyWaitNotice) -> String {
+    let what = notice.subject.as_deref().unwrap_or(&notice.text);
+    match notice.kind {
+        ReplyNoticeKind::NoReply => format!(
+            "{} 到截止时间还没回信 · {what} · 截止 {} · :work agenda 查看 #{}",
+            notice.from, notice.deadline_local, notice.id
+        ),
+        ReplyNoticeKind::Inconclusive => format!(
+            "暂时无法确认 {} 有没有回信 · {} · :work agenda 查看 #{}",
+            notice.from,
+            notice.reason.as_deref().unwrap_or("来源无法确认"),
+            notice.id
+        ),
+    }
+}
+
 pub(super) fn format_notice(notice: &ReplyWaitNotice) -> String {
     let zone = parse_zone(&notice.timezone)
         .map(|(zone, _)| zone)

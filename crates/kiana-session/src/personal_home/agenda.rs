@@ -10,6 +10,7 @@ mod reply_wait;
 use reminders::Reminder;
 pub(crate) use reminders::poll_reminders;
 pub use reminders::{AgendaReminderNotice, AgendaReminderStatus};
+pub(crate) use reply_wait::poll_replies;
 
 const FILE: &str = "personal-agenda.json";
 const BYTES: u64 = 256 * 1024;

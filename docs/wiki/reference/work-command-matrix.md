@@ -39,6 +39,7 @@
 - `:work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明]`：登记等待，输出确认账号、线程、回复人、截止时间与时区。
 - `:work agenda wait change <编号> <YYYY-MM-DD> <HH:MM> <时区>`：改期；`wait cancel <编号>`：取消。改期或取消后旧触发失效。
 - `:work agenda wait check [编号]`：到期核对原线程；`wait prefer notify|recheck`：来源无法确认时立即通知或稍后复查。
+- 工作台开着时每 5 秒看一次有没有到截止时间的等待，到了就自动核对原线程，需要你看的在输入框上方提示 30 秒，每个等待只提示一次。没开工作台时不会核对，下次打开时补上。
 - `:work agenda` 列出等待及状态。到期核对只有三种结果：有符合条件回复则安静结束并保留回查入口；来源完整覆盖到截止时间且没找到回复则只提醒一次并附原线程；授权失效、断网、分页未读完或来源未同步到截止时间则显示“暂时无法确认，最后成功检查于……”，不由收件箱未更新推断对方没回。
 - 来源格式：JSON 快照 `{schema_version:1, account, thread_id, subject, synced_until, complete, error, messages:[...]}` 或 JSONL（`kind:"sync"` 与 `kind:"message"` 行）；消息按账号、线程、发件人地址和来源时间严格匹配，同名联系人、同标题其他线程、自己发的跟进都不关闭等待。
 
