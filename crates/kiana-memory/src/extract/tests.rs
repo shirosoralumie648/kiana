@@ -187,6 +187,8 @@ fn same_batch_source_key_collision_targets_the_new_unique_id() {
         mtime_ms: 0,
         age_days: 0,
         preference_scope: None,
+        aliases: Vec::new(),
+        superseded_by: None,
         expires_at_ms: u64::MAX,
     }];
     let draft = |name: &str| MemoryEntryDraft {

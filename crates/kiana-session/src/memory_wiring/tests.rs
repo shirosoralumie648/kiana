@@ -266,6 +266,24 @@ impl MemoryModelBridge for FixedBridge {
     }
 }
 
+struct CapturingBridge {
+    response: Result<String, String>,
+    users: Mutex<Vec<String>>,
+}
+
+impl MemoryModelBridge for CapturingBridge {
+    fn complete<'a>(
+        &'a self,
+        _system: &'a str,
+        user: &'a str,
+        _max_tokens: u64,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        lock(&self.users).push(user.to_string());
+        let response = self.response.clone();
+        Box::pin(async move { response })
+    }
+}
+
 #[tokio::test]
 async fn memory_trust_gates_project_index_and_recall_but_preserves_user_scope() {
     let dir = tempdir().unwrap();
@@ -582,6 +600,73 @@ async fn recall_uses_the_provider_selector_and_falls_back_on_failure() {
     assert_eq!(report.strategy, kiana_memory::RecallStrategy::Heuristic);
     assert!(report.fallback_reason.is_some());
     assert!(report.message.is_some());
+}
+
+#[tokio::test]
+async fn provider_selector_lists_aliases_only_when_present() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new()
+                .add(MemoryEntryDraft::new(
+                    "Annual export",
+                    "Annual export",
+                    MemoryType::User,
+                    "Retain the editable workbook.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Zircon",
+                    "Zircon",
+                    MemoryType::User,
+                    "Retain the editable workbook.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Standalone note",
+                    "Standalone note",
+                    MemoryType::User,
+                    "Keep a separate note.",
+                )),
+            WriteSource::Tool,
+        )
+        .expect("write");
+    let now = kiana_memory::now_millis();
+    let report = memory
+        .project
+        .as_ref()
+        .unwrap()
+        .service
+        .dream_consolidate(now)
+        .expect("dream");
+    assert_eq!(report.merged_duplicates.len(), 1);
+    memory.reset_recall();
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("[]".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    memory.set_model_bridge(bridge.clone());
+    let report = memory.recall_report("zircon").await.unwrap();
+    assert_eq!(report.strategy, kiana_memory::RecallStrategy::None);
+    let users = lock(&bridge.users);
+    assert_eq!(users.len(), 1);
+    let prompt = &users[0];
+    assert!(prompt.contains("- id: annual-export\n"), "{prompt}");
+    assert!(prompt.contains("  aliases: Zircon\n"), "{prompt}");
+    let standalone = prompt
+        .split("- id: ")
+        .skip(1)
+        .find(|section| section.starts_with("standalone-note"))
+        .expect("standalone candidate");
+    assert!(!standalone.contains("aliases:"), "{standalone}");
 }
 
 #[test]

@@ -243,6 +243,9 @@ impl MemorySelector for ProviderMemorySelector {
                 candidate.mtype.as_deref().unwrap_or("unknown"),
                 candidate.description
             ));
+            if !candidate.aliases.is_empty() {
+                manifest.push_str(&format!("  aliases: {}\n", candidate.aliases.join(", ")));
+            }
         }
         let system = "You select which stored memories are relevant to the user's next request. \
                       Return ONLY a JSON array of at most 5 candidate ids. \

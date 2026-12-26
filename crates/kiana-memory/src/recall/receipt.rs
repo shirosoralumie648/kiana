@@ -20,6 +20,9 @@ pub struct RecallReceiptItem {
     pub layer: MemoryLayer,
     pub relevance: u16,
     pub stale: bool,
+    /// 查询命中旧名称时记录该旧名称。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_alias: Option<String>,
 }
 
 impl RecallReport {
@@ -35,6 +38,7 @@ impl RecallReport {
                     layer: entry.layer,
                     relevance: entry.relevance,
                     stale: entry.requires_reverification,
+                    matched_alias: entry.matched_alias.clone(),
                 })
                 .collect(),
             dedup: self

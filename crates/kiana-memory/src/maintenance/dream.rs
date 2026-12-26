@@ -2,7 +2,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::entry::{
-    EntryMetadataChange, MemoryEntry, MemoryStatus, MemoryWriteMetadata, content_digest,
+    EntryMetadataChange, MAX_ALIASES, MemoryAlias, MemoryEntry, MemoryStatus, MemoryWriteMetadata,
+    content_digest,
 };
 use crate::error::MemoryResult;
 use crate::service::{MemoryService, WriteSource};
@@ -109,6 +110,7 @@ impl MemoryService {
             let (kept, archived) = group
                 .split_first()
                 .expect("duplicate group contains at least two entries");
+            let aliases = merged_aliases(kept, archived);
             for duplicate in archived {
                 changes.insert(
                     batch.operations.len(),
@@ -126,6 +128,17 @@ impl MemoryService {
                     archived_id: duplicate.id.clone(),
                     kept_id: kept.id.clone(),
                 });
+            }
+            if aliases != kept.aliases {
+                changes.insert(
+                    batch.operations.len(),
+                    EntryMetadataChange::Aliases(aliases),
+                );
+                batch = batch.replace_if_unchanged(
+                    &kept.id,
+                    content_digest(&kept.to_file_bytes()),
+                    kept.to_draft(),
+                );
             }
         }
         if !batch.is_empty() {
@@ -238,6 +251,43 @@ fn content_conflicts(entries: &[&MemoryEntry]) -> Vec<DreamConflict> {
         .into_iter()
         .map(DreamConflict::DifferentContent)
         .collect()
+}
+
+fn merged_aliases(kept: &MemoryEntry, archived: &[&MemoryEntry]) -> Vec<MemoryAlias> {
+    let kept_name = kept.name.to_lowercase();
+    let mut aliases: Vec<MemoryAlias> = kept
+        .aliases
+        .iter()
+        .filter(|alias| alias.name.to_lowercase() != kept_name)
+        .cloned()
+        .collect();
+    let mut alias_names: BTreeSet<String> = aliases
+        .iter()
+        .map(|alias| alias.name.to_lowercase())
+        .collect();
+    let mut alias_sources: BTreeSet<String> = aliases
+        .iter()
+        .map(|alias| alias.source_id.clone())
+        .collect();
+    for duplicate in archived {
+        let alias = MemoryAlias {
+            name: duplicate.name.clone(),
+            source_id: duplicate.id.clone(),
+            // 归档写入 superseded_by 时 revision 会加一，别名要记录合并后的版本。
+            source_revision: duplicate.revision.saturating_add(1),
+        };
+        let alias_name = alias.name.to_lowercase();
+        if alias_name != kept_name
+            && !alias_names.contains(&alias_name)
+            && !alias_sources.contains(&alias.source_id)
+            && aliases.len() < MAX_ALIASES
+        {
+            alias_names.insert(alias_name);
+            alias_sources.insert(alias.source_id.clone());
+            aliases.push(alias);
+        }
+    }
+    aliases
 }
 
 fn supersession_report(

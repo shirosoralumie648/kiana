@@ -158,6 +158,21 @@ impl<'a> DocumentMatches<'a> {
                 }
             }
         }
+        // 有效旧名称并入名称字段的命中频率，但不增加名称长度，避免改变无别名条目的打分。
+        for alias in &candidate.aliases {
+            let text = alias.to_lowercase();
+            visit_tokens(&text, |token| {
+                if let Some(&term) = plan.terms.get(token) {
+                    frequencies.entry(term).or_default()[0] += 1;
+                }
+            });
+            for (index, term) in &plan.long_terms {
+                let occurrences = text.matches(term.as_str()).count();
+                if occurrences > 0 {
+                    frequencies.entry(*index).or_default()[0] += occurrences;
+                }
+            }
+        }
         let matching_paths = path_terms
             .iter()
             .filter(|term| fields[2].contains(**term))
@@ -203,6 +218,44 @@ impl<'a> DocumentMatches<'a> {
             .sum::<f64>();
         (bm25 + self.path_bonus) * self.direction_factor
     }
+}
+
+/// 查询实际命中旧名称、且没有命中当前名称或正文时，返回命中的旧名称。
+pub(super) fn matched_alias(
+    query: &str,
+    name: &str,
+    body: &str,
+    aliases: &[String],
+) -> Option<String> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let query = query.to_lowercase();
+    let plan = QueryPlan::build(&query);
+    if plan.terms.is_empty() {
+        return None;
+    }
+    let matches = |text: &str| {
+        let text = text.to_lowercase();
+        let mut matched = false;
+        visit_tokens(&text, |token| {
+            if plan.terms.contains_key(token) {
+                matched = true;
+            }
+        });
+        matched
+            || plan
+                .long_terms
+                .iter()
+                .any(|(_, term)| text.contains(term.as_str()))
+    };
+    if matches(name) || matches(body) {
+        return None;
+    }
+    aliases
+        .iter()
+        .find(|alias| matches(alias.as_str()))
+        .cloned()
 }
 
 pub(super) fn select<'a>(
@@ -522,6 +575,7 @@ mod tests {
             relative_path: format!("{id}.md"),
             mtime_ms: 1,
             age_days: 0,
+            aliases: Vec::new(),
         }
     }
 

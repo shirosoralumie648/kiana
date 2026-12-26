@@ -40,9 +40,10 @@ mod references;
 mod slug;
 pub(crate) use frontmatter::{parse_fields, split_frontmatter};
 use frontmatter::{parse_string_array, required_field};
-pub(crate) use metadata::{EntryMetadataChange, expiration_at};
+pub(crate) use metadata::{EntryMetadataChange, MAX_ALIASES, expiration_at};
 pub use metadata::{
-    MEMORY_TTL_MS, MemoryStateAnchors, MemoryStatus, MemoryVolatility, MemoryWriteMetadata,
+    MEMORY_TTL_MS, MemoryAlias, MemoryStateAnchors, MemoryStatus, MemoryVolatility,
+    MemoryWriteMetadata,
 };
 pub use preference::{PreferenceScope, PreferenceUse};
 pub(crate) use references::{MAX_REFERENCES, REFERENCE_VERSION, is_reference_path, is_symbol};
@@ -259,6 +260,8 @@ pub struct MemoryEntry {
     /// Versioned, workspace-relative citations for code facts.
     pub references: Vec<MemoryReference>,
     pub preference_scope: Option<PreferenceScope>,
+    /// 合并重复条目后保留的旧名称及来源版本。
+    pub aliases: Vec<MemoryAlias>,
 }
 
 impl MemoryEntry {
@@ -287,6 +290,7 @@ impl MemoryEntry {
             repo_fingerprint: None,
             references: Vec::new(),
             preference_scope: None,
+            aliases: Vec::new(),
         }
     }
 
@@ -439,6 +443,10 @@ pub struct MemoryHeader {
     pub derived_from: Vec<String>,
     /// 抽取幂等键。
     pub source_key: Option<String>,
+    /// 合并后保留的旧名称及来源版本。
+    pub aliases: Vec<MemoryAlias>,
+    /// 取代本条记忆的条目 id。
+    pub superseded_by: Option<String>,
     pub(crate) preference_scope: Option<PreferenceScope>,
     pub(crate) ttl_started_at_ms: Option<u64>,
     pub(crate) withheld_until_ms: Option<u64>,
@@ -486,6 +494,14 @@ impl MemoryHeader {
             revision,
             derived_from,
             source_key,
+            aliases: fields
+                .get("aliases")
+                .map(|value| {
+                    serde_json::from_str(value).map_err(|error| format!("invalid aliases: {error}"))
+                })
+                .transpose()?
+                .unwrap_or_default(),
+            superseded_by: fields.get("superseded_by").cloned(),
             preference_scope: fields
                 .get("preference_scope")
                 .map(|value| {
