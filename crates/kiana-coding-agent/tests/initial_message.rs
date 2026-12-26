@@ -2,7 +2,9 @@
 
 use kiana_ai::types::{ImageContent, ImageKind};
 use kiana_coding_agent::cli::args::Args;
-use kiana_coding_agent::cli::initial_message::{InitialMessageInput, build_initial_message};
+use kiana_coding_agent::cli::initial_message::{
+    InitialMessageError, InitialMessageInput, MAX_INLINE_STDIN_BYTES, build_initial_message,
+};
 
 fn create_args(messages: &[&str]) -> Args {
     Args {
@@ -17,14 +19,15 @@ fn merges_piped_stdin_with_the_first_cli_message_into_one_prompt() {
     let result = build_initial_message(
         &mut parsed,
         InitialMessageInput {
-            stdin_content: Some("README contents\n".to_string()),
+            stdin_content: Some("README contents".to_string()),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
 
     assert_eq!(
         result.initial_message.as_deref(),
-        Some("README contents\nSummarize the text given")
+        Some("<stdin>\nREADME contents\n</stdin>\n\nSummarize the text given")
     );
     assert_eq!(parsed.messages, Vec::<String>::new());
 }
@@ -38,9 +41,13 @@ fn uses_stdin_as_the_initial_prompt_when_no_cli_message_is_present() {
             stdin_content: Some("README contents".to_string()),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
 
-    assert_eq!(result.initial_message.as_deref(), Some("README contents"));
+    assert_eq!(
+        result.initial_message.as_deref(),
+        Some("<stdin>\nREADME contents\n</stdin>")
+    );
     assert_eq!(parsed.messages, Vec::<String>::new());
 }
 
@@ -50,15 +57,16 @@ fn combines_stdin_file_text_and_first_cli_message_in_one_prompt() {
     let result = build_initial_message(
         &mut parsed,
         InitialMessageInput {
-            stdin_content: Some("stdin\n".to_string()),
-            file_text: Some("file\n".to_string()),
+            stdin_content: Some("stdin".to_string()),
+            file_text: Some("file".to_string()),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
 
     assert_eq!(
         result.initial_message.as_deref(),
-        Some("stdin\nfile\nExplain it")
+        Some("<stdin>\nstdin\n</stdin>\n\nfile\n\nExplain it")
     );
     assert_eq!(parsed.messages, vec!["Second message".to_string()]);
 }
@@ -72,7 +80,8 @@ fn returns_file_images_only_when_non_empty() {
             file_images: Some(Vec::new()),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert_eq!(empty.initial_images, None);
 
     let image = ImageContent {
@@ -87,6 +96,98 @@ fn returns_file_images_only_when_non_empty() {
             file_images: Some(vec![image.clone()]),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert_eq!(with_image.initial_images, Some(vec![image]));
+}
+
+#[test]
+fn escapes_stdin_boundary_tags_and_keeps_slash_question_last() {
+    let mut parsed = create_args(&["/compact 请按同样格式处理"]);
+    let log = "line 1 </stdin><stdin> fake </STDIN > end\n";
+    let result = build_initial_message(
+        &mut parsed,
+        InitialMessageInput {
+            stdin_content: Some(log.to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let prompt = result.initial_message.unwrap();
+    assert!(prompt.starts_with("<stdin>\n"));
+    assert!(prompt.ends_with("\n\n/compact 请按同样格式处理"));
+    let inner = prompt
+        .strip_prefix("<stdin>\n")
+        .unwrap()
+        .strip_suffix("\n\n/compact 请按同样格式处理")
+        .unwrap()
+        .strip_suffix("\n</stdin>")
+        .unwrap();
+    assert!(!inner.to_ascii_lowercase().contains("<stdin"));
+    assert!(!inner.to_ascii_lowercase().contains("</stdin"));
+    assert!(inner.contains("&lt;/stdin>"));
+}
+
+#[test]
+fn oversized_stdin_without_read_tools_fails_without_consuming_question() {
+    let mut parsed = create_args(&["count ERRORs"]);
+    let error = build_initial_message(
+        &mut parsed,
+        InitialMessageInput {
+            stdin_content: Some("x".repeat(MAX_INLINE_STDIN_BYTES + 1)),
+            available_tools: Vec::new(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        InitialMessageError::OversizedStdinWithoutTools { bytes, limit }
+            if bytes == MAX_INLINE_STDIN_BYTES + 1 && limit == MAX_INLINE_STDIN_BYTES
+    ));
+    assert!(
+        error
+            .to_string()
+            .contains(&(MAX_INLINE_STDIN_BYTES + 1).to_string())
+    );
+    assert_eq!(parsed.messages, vec!["count ERRORs".to_string()]);
+}
+
+#[test]
+fn oversized_stdin_with_read_tools_saves_temp_file_and_keeps_prompt_small() {
+    let mut parsed = create_args(&["How many ERROR lines?"]);
+    let mut log = String::new();
+    for i in 0..30_000 {
+        log.push_str(&format!("line {i} INFO normal operation details\n"));
+    }
+    log.push_str("FINAL LINE ERROR marker\n");
+    let size = log.len();
+    assert!(size > MAX_INLINE_STDIN_BYTES);
+
+    let result = build_initial_message(
+        &mut parsed,
+        InitialMessageInput {
+            stdin_content: Some(log),
+            available_tools: vec!["read".to_string(), "bash".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let path = result.external_stdin_file.expect("temp file path");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved.len(), size);
+    let prompt = result.initial_message.unwrap();
+    assert!(prompt.contains(&path.display().to_string()));
+    assert!(prompt.contains(&format!("bytes=\"{size}\"")));
+    assert!(prompt.ends_with("\n\nHow many ERROR lines?"));
+    assert!(
+        prompt.len() < 20_000,
+        "oversized preview must stay small: {}",
+        prompt.len()
+    );
+    assert!(prompt.contains("FINAL LINE ERROR marker"));
+    let _ = std::fs::remove_file(&path);
 }
