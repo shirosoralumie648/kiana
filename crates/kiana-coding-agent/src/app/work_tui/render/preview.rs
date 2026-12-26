@@ -183,7 +183,7 @@ impl Ui {
             && let Some(row) = self.ticket(id)
         {
             pane.heading("工单详情");
-            pane.text(&progress::ticket_text(row, false));
+            pane.text(&handoff::card(row, self.handoff_extra(id), false));
         }
     }
 

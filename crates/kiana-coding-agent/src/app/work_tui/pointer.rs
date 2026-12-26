@@ -165,7 +165,7 @@ impl Ui {
             Unlocked(id, event) => return self.open_unlock(&id, &event),
             Ticket(id, action) => {
                 self.go(Page::Ticket(id.clone()));
-                self.ticket_action(&id, action)?;
+                self.ticket_action(&id, action).await?;
             }
             Item(key) => {
                 if self.find.is_some() {
