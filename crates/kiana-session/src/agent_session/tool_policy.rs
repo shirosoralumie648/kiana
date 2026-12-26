@@ -66,8 +66,15 @@ impl Core {
             Ok(allow) => allow,
             Err(result) => return Some(result),
         };
+        let mut guarded_args = context.args.get();
+        if parent_tool_call_id.is_none()
+            && let Some(reason) =
+                self.interrupted_repeat_block(&context.tool_call.name, &guarded_args)
+        {
+            return Some(blocked_tool_result(reason));
+        }
 
-        let pre_extension_args = context.args.get();
+        let pre_extension_args = guarded_args.clone();
         let provenance_parent = parent_tool_call_id.clone();
         let extension_result = self
             .extension_before_tool_call(&context, parent_tool_call_id)
@@ -84,10 +91,22 @@ impl Core {
                 return Some(result);
             }
         }
+        if parent_tool_call_id.is_none()
+            && let Some(result) =
+                self.recheck_rewritten_interruption_args(&context, &mut guarded_args)
+        {
+            return Some(result);
+        }
 
         if let Some(result) = self
             .permission_before_tool_call(&context, hook_allow, signal)
             .await
+        {
+            return Some(result);
+        }
+        if parent_tool_call_id.is_none()
+            && let Some(result) =
+                self.recheck_rewritten_interruption_args(&context, &mut guarded_args)
         {
             return Some(result);
         }
@@ -99,6 +118,12 @@ impl Core {
         // Hooks and interactive approval can replace arguments. Reapply the host
         // role ceiling to the final input, even under a permissive tool profile.
         if let Some(reason) = self.check_pm_call(&context) {
+            return Some(blocked_tool_result(reason));
+        }
+        if provenance_parent.is_none()
+            && let Some(reason) =
+                self.record_tool_dispatch(&context.tool_call.id, &context.tool_call.name)
+        {
             return Some(blocked_tool_result(reason));
         }
 
@@ -113,15 +138,27 @@ impl Core {
         extension_result
     }
 
+    /// Recheck the interruption repeat guard after a hook, extension, or approval
+    /// rewrites arguments. Unchanged invocations were already checked and must not
+    /// consume another unknown-operation attempt.
+    fn recheck_rewritten_interruption_args(
+        &self,
+        context: &BeforeToolCallContext,
+        guarded_args: &mut JsonValue,
+    ) -> Option<BeforeToolCallResult> {
+        let args = context.args.get();
+        if args == *guarded_args {
+            return None;
+        }
+        *guarded_args = args.clone();
+        self.interrupted_repeat_block(&context.tool_call.name, &args)
+            .map(blocked_tool_result)
+    }
+
     async fn pre_tool_hook_with_safety_floor(
         &self,
         context: &BeforeToolCallContext,
     ) -> Result<bool, BeforeToolCallResult> {
-        if self.repeated_interrupted_operation(&context.tool_call.name, &context.args.get()) {
-            return Err(blocked_tool_result(
-                "This operation was already completed or may have run before interruption. Do not repeat it. Verify the current result with a read-only check or ask the user.".into(),
-            ));
-        }
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
         if let Some(reason) = self.outer_tool_confinement_refusal(&request) {
             return Err(blocked_tool_result(reason));
@@ -902,9 +939,22 @@ impl Core {
                 Some(reason)
             }
             PermissionDecision::Ask { prompt, reason } => {
-                return self
+                let call_id = tool_call.map(|(id, _)| id);
+                if let Some(id) = call_id
+                    && let Err(error) = self.record_approval_wait(id, "begin")
+                {
+                    return Some(error);
+                }
+                let outcome = self
                     .ask_tool_permission(engine, request, prompt, reason, tool_call, signal)
                     .await;
+                if let Some(id) = call_id
+                    && let Err(error) = self.record_approval_wait(id, "end")
+                    && outcome.is_none()
+                {
+                    return Some(error);
+                }
+                return outcome;
             }
         }?;
         Some(self.permission_denied_message(request, refusal).await)

@@ -134,6 +134,7 @@
   --verbose                      Force verbose startup (overrides quietStartup setting)
   --app <agent|work>             Open Agent or the current project’s Work session
   --tui-mode <mode>              TUI screen: regular (Agent default) or fullscreen (Work default)
+  --recover <continue|discard>   Resume or dismiss the interrupted task from --continue without implicit replay
   --serve                        Run the daemon event service (SSE/WebSocket/REST) and exit on SIGINT
   --serve-addr <host:port>       Daemon listen address (default 127.0.0.1:0)
   --serve-token <token>          Override the auto-generated daemon bearer token

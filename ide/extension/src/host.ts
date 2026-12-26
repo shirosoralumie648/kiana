@@ -51,11 +51,30 @@ export type Frame = {
     aborted?: boolean;
   };
 };
+export type Interruption = {
+  v: number;
+  last_message: string;
+  user_id: string;
+  original: string;
+  has_images: boolean;
+  partial?: string | null;
+  steps?: { tool: string; state: string; summary: string }[];
+};
+export type RecoverResult = {
+  accepted: boolean;
+  action: string;
+  has_images: boolean;
+  applied: boolean;
+  turn_id?: string | null;
+  draft?: string | null;
+  last_message?: string | null;
+};
 export type Snapshot = {
   session_id: string;
   watermark_seq: number;
   incomplete: boolean;
   planning?: Planning;
+  interruption?: Interruption | null;
   focus: { resolution: string; focus_epoch?: number };
   active_turn: { turn_id: string; conversation_scope: object } | null;
   approvals: { binding: { approval_id: string }; status: string; decision_seq: number }[];
@@ -812,6 +831,16 @@ export class Host {
       text,
       attachments: [],
       expected_focus_epoch: view.focus.focus_epoch ?? 0,
+      idempotency_key: randomUUID(),
+    });
+  }
+  recover(view: Snapshot, action: 'continue' | 'discard' | 'restart', interruption: Interruption) {
+    if (!this.ready || !interruption.last_message) throw new HostError('E_CONFLICT');
+    return this.rpc<RecoverResult>('session.recover', {
+      session_id: view.session_id,
+      action,
+      expected_focus_epoch: view.focus.focus_epoch ?? 0,
+      expected_last_message: interruption.last_message,
       idempotency_key: randomUUID(),
     });
   }

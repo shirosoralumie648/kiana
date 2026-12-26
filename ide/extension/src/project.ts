@@ -7,6 +7,7 @@ import {
   Host,
   HostError,
   asMessage,
+  type Interruption,
   displayArgs,
   withTurnUsage,
   reviewable,
@@ -21,6 +22,7 @@ import type {
   Frame,
   Message,
   ProjectEnvironment,
+  RecoverResult,
   SessionModelInfo,
   Snapshot,
   Settings,
@@ -99,6 +101,7 @@ export class Project {
   // A message that never ran. The panel puts it back into the input box.
   private unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
   private unsentCount = 0;
+  private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
   private waiting: Waiting | undefined;
   private lastEntry: string | undefined;
@@ -335,6 +338,101 @@ export class Project {
     this.render();
   }
 
+  private async captureBaseline(host: Host, session: string): Promise<Baseline | undefined> {
+    const start = await this.review?.baseline(session).catch(() => undefined);
+    for (const doc of vscode.workspace.textDocuments) {
+      if (!doc.isDirty || doc.uri.scheme !== 'file') continue;
+      const path = projectPath(host.root, doc.fileName);
+      if (path) start?.exclusions.add(path);
+    }
+    return start;
+  }
+
+  private clearPending(start: Baseline | undefined) {
+    if (this.pending === start) this.pending = undefined;
+  }
+
+  // 非模态询问上次中断任务的处理方式；切会话后旧弹窗不再执行，冲突时不盲重试。
+  private notifyInterruption(view: Snapshot) {
+    const interruption = view.interruption;
+    if (!interruption || this.disposed) return;
+    const key = view.session_id + ':' + interruption.last_message;
+    if (this.notifiedInterruption === key) return;
+    this.notifiedInterruption = key;
+    void this.runRecoverPrompt(view, interruption);
+  }
+
+  private async runRecoverPrompt(view: Snapshot, interruption: Interruption) {
+    const picked = await vscode.window.showInformationMessage(
+      '上次任务意外中断，要如何处理？',
+      '继续',
+      '重新来',
+      '不用了',
+    );
+    if (!picked || this.disposed || this.snapshot?.session_id !== view.session_id) return;
+    const host = this.host;
+    if (!host?.ready || host !== this.host) return;
+    const action = picked === '继续' ? 'continue' : picked === '重新来' ? 'restart' : 'discard';
+    let start: Baseline | undefined;
+    if (action === 'continue') {
+      if (this.submitting || this.busy || !this.review) {
+        this.refuse('当前任务还没结束，没有继续上次任务。结束后再选择恢复操作。');
+        return;
+      }
+      this.submitting = true;
+      this.render();
+      start = await this.captureBaseline(host, view.session_id);
+      if (
+        this.disposed ||
+        this.snapshot?.session_id !== view.session_id ||
+        host !== this.host ||
+        !host.ready
+      ) {
+        this.clearPending(start);
+        this.submitting = false;
+        this.render();
+        return;
+      }
+      this.pending = start;
+    }
+    let result: RecoverResult;
+    try {
+      result = await host.recover(view, action, interruption);
+    } catch (err) {
+      this.clearPending(start);
+      if (action === 'continue') this.submitting = false;
+      if (err instanceof HostError && ['E_CONFLICT', 'E_SESSION_BUSY', 'E_NOT_FOUND'].includes(err.code)) {
+        await this.refresh().catch(() => undefined);
+        this.failure = '会话状态已变化，请重新核对后再选择恢复操作。';
+        this.render();
+        void vscode.window.showInformationMessage(this.failure);
+      } else {
+        this.error = reason(err);
+        this.render();
+      }
+      return;
+    }
+    if (action === 'continue') {
+      this.submitting = false;
+      this.render();
+    }
+    if (this.disposed || this.snapshot?.session_id !== view.session_id) {
+      this.clearPending(start);
+      return;
+    }
+    if (action === 'restart') {
+      this.giveBack(result.draft ?? interruption.original, 'agent');
+    } else if (action === 'continue' && !start) {
+      this.error = '当前无法记录轮前文件状态，请手动审查改动。';
+    }
+    try {
+      await this.refresh();
+    } catch (err) {
+      this.error = reason(err);
+      this.render();
+    }
+  }
+
   // The panel empties its input box as soon as the user presses send.
   private async submit(text: string) {
     if (!text.trim()) return;
@@ -397,6 +495,7 @@ export class Project {
         seq: view.watermark_seq,
       });
       this.render();
+      this.notifyInterruption(view);
     } finally {
       this.refreshing = false;
       if (this.requested) {
@@ -484,12 +583,7 @@ export class Project {
     let sent: Waiting | undefined;
     try {
       const view = await host.snapshot();
-      const start = await this.review.baseline(view.session_id).catch(() => undefined);
-      for (const doc of vscode.workspace.textDocuments) {
-        if (!doc.isDirty || doc.uri.scheme !== 'file') continue;
-        const path = projectPath(host.root, doc.fileName);
-        if (path) start?.exclusions.add(path);
-      }
+      const start = await this.captureBaseline(host, view.session_id);
       this.pending = start;
       // The turn can start or fail before this request returns.
       this.waiting = sent = { text: text.trim(), entry: this.lastEntry };

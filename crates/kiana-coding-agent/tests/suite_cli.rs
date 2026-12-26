@@ -10,6 +10,7 @@ mod ops_support;
 mod args;
 mod auth_check;
 mod auth_cli;
+mod cli_recover;
 mod cli_smoke;
 mod compat_old_data;
 mod config_audit_cli;

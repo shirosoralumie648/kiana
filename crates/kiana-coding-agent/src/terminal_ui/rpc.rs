@@ -60,6 +60,20 @@ impl Rpc {
         self.runtime.session()
     }
 
+    #[cfg(test)]
+    pub(crate) fn detached_for_test(
+        runtime: std::rc::Rc<kiana_session::agent_session_runtime::AgentSessionRuntime>,
+    ) -> Self {
+        let (input, reader) = tokio::io::duplex(64 * 1024);
+        std::mem::forget(reader);
+        let (_sender, output) = mpsc::unbounded_channel();
+        Self {
+            runtime,
+            input,
+            output,
+        }
+    }
+
     pub(crate) async fn send(&mut self, value: &Value) -> io::Result<()> {
         let mut bytes = kiana_json::stringify_native(value).into_bytes();
         bytes.push(b'\n');

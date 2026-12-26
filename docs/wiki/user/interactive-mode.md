@@ -38,13 +38,34 @@ Ubuntu 的部分 GNOME 终端会把 Ctrl+Tab 当成普通 Tab 发送。Kiana 在
 
 ### 恢复中断的任务
 
-在原项目运行 `kiana --app agent --continue`。界面会先打开对话记录。上次中断时留下的工具调用会显示已有成功回执、工具报错或结果未知。
+在原项目运行 `kiana --app agent --continue`。界面在 1 秒内先显示原对话（含中断前已落盘的回复），冷打开不改写会话 `.jsonl` 文件、不发模型请求、不执行任何工具。
 
-- 点「继续」或输入 `/recover continue`，从历史继续。上一轮同样的写入或命令会被拦下，请先核对它已经产生的效果。新的操作仍然沿用会话审批。
-- 点「重新来」或输入 `/recover restart`，把原问题放回编辑框。原问题包含图片时，请重新添加附件。
-- 点「不用了」或输入 `/recover discard`，结束这项恢复提示，保留原记录和文件。
+上次在这里中断时，卡片写明「上次在这里中断」，逐项列出已完成的步骤与结果不确定的步骤：
 
-默认等待你的选择。在全局设置打开 `ui.resumeInterrupted` 可在界面出现后自动继续无工具调用、无附件的未答问题。在两秒等待期内操作终端可取消自动继续。
+- `已有成功回执`：工具已经返回成功结果。
+- `工具报错`：工具已经返回错误结果。
+- `未执行`：调用在审批等待中被拒绝/取消/超时、收到恢复过期记录，或进程在等待审批期间终止（带 `begin` 审批等待标记且无派发记录）。该判断只看会话里的审批与派发记录，不随审批过期时间流逝而改变。
+- `结果未知，请核对`：工具已进入执行派发，但中断前没有留下结果；或没有足够记录判断。
+
+恢复卡首行是 `上次在这里中断。尚未重新发送。`，底部列出 `/recover continue 继续 · /recover restart 取回草稿 · /recover discard 不用了` 以及按钮行 `继续   重新来   不用了`。输入不带参数的 `/recover` 会把同样格式的完整恢复详情写进对话记录，方便窄屏或步骤较多时回看。
+
+如果中断前已经收到但还没落盘的流式回复片段，卡片另起一行显示 `中断前已收到的内容（未落盘）：…`（单行截断到 120 字，同样出现在无参 `/recover` 详情里）。这段内容保存在同目录 `<session>.jsonl.partial`（Unix 权限 `0600`，JSON 记录带 `v`/`sessionId`/`anchor` 校验，最多保留 64 KiB UTF-8 尾部）里，只展示给人看：不写进 `.jsonl`，不放进发给模型的上下文；收到完整落盘回复或选择「继续」「重新来」「不用了」后清除，流式出错或强杀时保留。终端较窄（宽度小于 24 列）时三个按钮分成三行显示，36×9、36×7 尺寸下按钮均可见且可点击命中。
+
+在你做出选择前，发给模型的请求数为 0，新建或修改的项目文件数为 0。三个选择都使用同一套恢复规则：
+
+- 点「继续」或输入 `/recover continue`：按原上下文发出继续指令，进度正常显示，随时可以停止或补充，需要审批的操作正常弹出审批框（无头/无界面时才走普通拒绝）。为避免重做已做过的动作，续跑这一轮会核对上一次任务步骤：状态为 `已有成功回执` 的同一文件写入/命令/patch 每次尝试都会被拦下并提示先用只读方式 `Verify the current result`；状态为 `结果未知` 的同一写入/命令第一次尝试也会被拦下要求核对，模型核对后再次发起同一操作时进入正常权限审批流程。扩展或审批改写工具参数后，守卫会按改写后的最终参数重新核对：改写成已完成操作会被拦下，改写成新的未知操作沿用上述一次核对预算；参数未变的同一次调用只核对一次，不重复消耗未知操作预算。只读工具、`工具报错` 与 `未执行` 的步骤不会被这个守卫拦截。用户主动点「继续」不受自动继续次数限制。
+- 点「重新来」或输入 `/recover restart`：在会话记录里持久化草稿（`kiana.interruption-restart`）并标记该中断提示已处理，把原问题放回编辑框并提示 `已取回原问题，请核对已完成的操作再发送。`，等待你编辑后按 Enter 发送，不会自动开始模型请求，也不会马上重新弹出恢复卡片。草稿重新打开会话仍会预填，一旦你发送新消息或选择其他恢复动作即失效。原问题包含图片时不会自动重发图片，提示改为 `请重新附上图片，确认后再发送。`。
+- 点「不用了」或输入 `/recover discard`：写入 `kiana.interruption-dismissed`（数据为上次消息 id 字符串）结束这项恢复提示，保留原对话记录和文件，并提示 `已停止之前的任务，保留原记录和文件。`；重复执行或未中断时是空操作（不改 `.jsonl`），之后重开不再出现恢复卡，只保留这条提示。
+
+默认等待你的选择。在全局设置打开 `ui.resumeInterrupted` 后，自动继续仍然先渲染第一帧界面，且只针对没有工具步骤、无图片、输入框为空、项目已受信、原用户消息在 1 小时以内（允许 60 秒时钟误差）的任务；连续自动继续最多 2 次（预算以 `kiana.interruption-auto` 记录持久化在会话里，重启后仍计数，并在 run 开始前先落盘）。2 秒倒计时内按任意键、输入文字、弹出对话框/审批（含对话框关闭事件）或切走窗口都会取消本次自动继续。该界面只覆盖本机项目会话：实际处于 Work 的会话（Work 模式、PM Home 或 Work 角色）与 `--remote` 远端会话不显示本地恢复卡片；本地 Host 即使配置了 Work 存储，普通 Agent 对话仍照常显示恢复卡并可显式恢复。编辑器与 v3 控制客户端通过同一底层 `session.recover` 接口遵循相同规则（详见 [headless](headless.md#continuity-与交互命令)）。
+
+VS Code 扩展连接本地项目会话时，快照出现非空 `interruption` 会弹出一次非模态通知「上次任务意外中断，要如何处理？」（按钮「继续」「重新来」「不用了」，同一会话同一中断只弹一次）：「不用了」和「继续」只调用一次 `session.recover`（`discard`/`continue`），不发送 `session.prompt`；选择「继续」前先记录本轮文件审阅基线，并把当时未保存的编辑器文档排除在本轮暂存和还原范围外，恢复轮次结束后再把该轮改动收进审阅列表，若无法记录基线则继续恢复并提示手动审查改动；「重新来」调用 `restart` 后把返回的 `draft` 放回输入框草稿等待确认，不自动发送，即使随后刷新快照、审批或历史失败，已返回的草稿仍保留在输入框，刷新失败只显示错误。若回答弹窗时会话已经切换，则不发任何 `session.recover`；若服务端返回 `E_CONFLICT` 或 `E_SESSION_BUSY`，只刷新快照并提示「重新核对」，不会盲目重试或改发消息。手机/移动端通过同一 v3 控制协议收到相同的 `interruption` 投影和恢复卡规则，同样默认不自动重跑、只由用户显式选择触发 `session.recover`。
+
+编辑器与 v3 控制客户端（如 VS Code 扩展）通过 v3 控制 RPC `session.recover`（`access: "control"`）使用同一规则：
+
+- 请求参数 `SessionRecover`：`session_id`、`action`（`continue` / `restart` / `discard`）、`expected_focus_epoch`、`expected_last_message`、`idempotency_key` 全部必填，不接受未知字段。
+- 返回 `SessionRecoverResult`：`accepted`、`has_images`、`applied` 为布尔值，`action` 为字符串；`turn_id`、`draft`、`last_message` 可选。`continue` 返回 `accepted: true` 和本轮 `turn_id`，并只发一次 `run.accepted`；`restart` 原子写入草稿（`RESTART_DRAFT`）与 `DISMISSED` 后返回 `draft`，不启动模型；`discard` 幂等写入 `DISMISSED`，已处理过时 `applied: false` 且不写盘。会话快照新增 `interruption` 投影（无中断或实际 Work 会话为 `null`，含 `last_message`、`user_id`、`original`、`has_images`、`partial`、`steps`），`session_features` 声明 `session.recover`。
+- 错误码：参数非法或实际处于 Work 的会话返回 `E_INVALID_PARAMS`（普通 Agent 对话不因本地 Host 配置了 Work 存储而被当作 Work 会话）；`session_id` 不匹配返回 `E_NOT_FOUND`；会话正在生成或已有活动 turn 返回 `E_SESSION_BUSY`；`expected_focus_epoch` 或 `expected_last_message` 过期、以及 `continue`/`restart` 时已无对应中断返回 `E_CONFLICT`；幂等键相同但参数不同返回 `E_IDEMPOTENCY_MISMATCH`。相同 `idempotency_key` 和相同参数重试返回第一次的缓存结果，不会重复启动模型。
 
 ### 鼠标与复制
 

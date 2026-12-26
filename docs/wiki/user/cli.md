@@ -127,6 +127,7 @@ kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
 | `--continue`, `-c` | 无 | 继续当前目录最近的会话 |
+| `--recover <action>` | `continue` / `discard` | 非交互恢复上次中断任务（需同时指定 `--continue`/`-c`，隐含无头运行且不读 stdin；`restart` 仅限交互界面） |
 | `--resume`, `-r` | 无 | 打开会话选择器；未选择时打印 `No session selected` 并以 `0` 退出 |
 | `--session <path\|id>` | 会话文件路径或部分 UUID | 打开指定会话 |
 | `--session-id <id>` | 精确的项目会话 ID | 已存在则打开；不存在时打印 `Warning` 并以该 ID 新建；只允许字母数字与 `-` `_` `.`，且首尾必须是字母数字 |
@@ -147,6 +148,7 @@ kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
 
 - `--fork` 不能与 `--session`、`--continue`、`--resume`、`--no-session` 同时使用。
 - `--session-id` 不能与 `--session`、`--continue`、`--resume` 同时使用。
+- `--recover` 不能与 `--resume`/`-r`、`--session`、`--session-id`、`--fork`、`--worktree`、`--ephemeral`、`--serve`/`--serve-control`、`@file`、位置消息、`--input-format stream-json`、`--mode rpc`、`--mode acp`/`--acp`、`--settings -`/`--api-key-stdin` 等冲突选项同时使用；参数冲突在读取 stdin 前报错退出 `2`（详见 [headless](headless.md#continuity-与交互命令)）。
 - 非法 `--session-id` 会报：只允许字母数字、`-`、`_`、`.`，且必须以字母数字开头和结尾。
 
 其他解析边界：

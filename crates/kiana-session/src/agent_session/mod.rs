@@ -432,11 +432,11 @@ pub(crate) struct Core {
     recovery_lock: tokio::sync::Mutex<()>,
     recovery_report: Mutex<Option<recovery_protocol::RecoveryReport>>,
     work_recovery: Mutex<Option<Result<Option<crate::subagent::WorkRecoveryReport>, String>>>,
-    /// 会话打开时的恢复计划（只读分类；`InterruptedTurn` 已在构造前应用 canonical 修复）。
+    /// 会话打开时的恢复计划（只读分类；请求视图修复只在内存中完成）。
     initial_recovery: Mutex<Option<RecoveryPlan>>,
     /// 尚未消费的恢复 continuation（宿主调用 `take_recovery_continuation` 取走）。
     pending_recovery: Mutex<Option<RecoveryContinuation>>,
-    interruption_guard: Mutex<Option<InterruptedTask>>,
+    interruption_guard: Mutex<Option<interruption::InterruptionGuardState>>,
     /// 正在重放的 InterruptedPrompt 尾部 user（entry id + 消息键 + 原消息）。
     ///
     /// `prepare_run` 用它代替新构造的用户消息；`MessageEnd` 用它跳过重复写
@@ -811,7 +811,10 @@ pub use plan_state::{PlanStep, PlanStepStatus};
 mod interruption;
 mod post_run;
 mod project_checks;
-pub use interruption::{InterruptedState, InterruptedStep, InterruptedTask};
+pub use interruption::{
+    AUTO_CONTINUE_CUSTOM_TYPE, InterruptedRestartDraft, InterruptedState, InterruptedStep,
+    InterruptedTask, interrupted_continuation_prompt,
+};
 mod recovery_api;
 pub mod recovery_protocol;
 mod request;

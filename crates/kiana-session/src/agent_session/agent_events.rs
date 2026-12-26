@@ -209,6 +209,45 @@ impl Core {
         }
     }
 
+    fn apply_nested_tool_call_replacements(&self, event: &mut AgentEvent) {
+        if lock(&self.nested_tool_calls).is_none() {
+            return;
+        }
+        match &event {
+            AgentEvent::MessageStart {
+                message: AgentMessage::Standard(Message::ToolResult(result)),
+            } => {
+                let summary = lock(&self.nested_tool_calls)
+                    .as_ref()
+                    .and_then(|runner| runner.take_record(&result.tool_call_id));
+                if let Some(summary) = summary {
+                    let mut updated = result.clone();
+                    if let Some(calls) = summary.calls {
+                        updated.nested_calls = Some(calls);
+                    }
+                    if let Some(usage) = summary.usage {
+                        updated.usage = Some(match updated.usage {
+                            Some(existing) => combine_usage(&existing, &usage),
+                            None => usage,
+                        });
+                    }
+                    lock(&self.nested_result_replacements)
+                        .insert(result.tool_call_id.clone(), updated.clone());
+                    *event = AgentEvent::MessageStart {
+                        message: AgentMessage::Standard(Message::ToolResult(updated)),
+                    };
+                }
+            }
+            AgentEvent::AgentEnd { .. } => {
+                if let Some(runner) = lock(&self.nested_tool_calls).as_ref() {
+                    runner.clear();
+                }
+                lock(&self.nested_result_replacements).clear();
+            }
+            _ => {}
+        }
+    }
+
     async fn handle_agent_event(&self, event: AgentEvent) {
         // TS 里 `message_end` 的替换是原地改对象，因此 `agent_end.messages` 也看到替换后的
         // 消息；Rust 的消息是值，这里用一张 run 内映射把替换应用到 agent_end 的快照。
@@ -273,40 +312,9 @@ impl Core {
         // 消息是值，agent-core 只在 `message_end` 才把消息放进 state，所以这里分两步：
         // `message_start` 造出替换消息并缓存，事件本身也换成替换消息（扩展/监听者看到与
         // TS 相同的对象）；`message_end` 再把缓存应用到此刻已在 state 里的那条消息。
-        if lock(&self.nested_tool_calls).is_some() {
-            match &event {
-                AgentEvent::MessageStart {
-                    message: AgentMessage::Standard(Message::ToolResult(result)),
-                } => {
-                    let summary = lock(&self.nested_tool_calls)
-                        .as_ref()
-                        .and_then(|runner| runner.take_record(&result.tool_call_id));
-                    if let Some(summary) = summary {
-                        let mut updated = result.clone();
-                        if let Some(calls) = summary.calls {
-                            updated.nested_calls = Some(calls);
-                        }
-                        if let Some(usage) = summary.usage {
-                            updated.usage = Some(match updated.usage {
-                                Some(existing) => combine_usage(&existing, &usage),
-                                None => usage,
-                            });
-                        }
-                        lock(&self.nested_result_replacements)
-                            .insert(result.tool_call_id.clone(), updated.clone());
-                        event = AgentEvent::MessageStart {
-                            message: AgentMessage::Standard(Message::ToolResult(updated)),
-                        };
-                    }
-                }
-                AgentEvent::AgentEnd { .. } => {
-                    if let Some(runner) = lock(&self.nested_tool_calls).as_ref() {
-                        runner.clear();
-                    }
-                    lock(&self.nested_result_replacements).clear();
-                }
-                _ => {}
-            }
+        self.apply_nested_tool_call_replacements(&mut event);
+        if let AgentEvent::MessageUpdate { message, .. } = &event {
+            self.note_stream_partial(message);
         }
         if let AgentEvent::MessageEnd { message } = &event
             && let AgentMessage::Standard(Message::ToolResult(result)) = message
@@ -482,6 +490,7 @@ impl Core {
                     }
                 }
             }
+            self.note_message_persisted(entry_id.as_deref(), &final_message);
             if let Some(entry_id) = entry_id {
                 let mut ids = lock(&self.entry_ids_by_message);
                 ids.insert(message_key(message), entry_id.clone());

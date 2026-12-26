@@ -393,3 +393,14 @@ mod tests {
         assert_eq!(at(24), None);
     }
 }
+
+#[cfg(test)]
+impl Pointer {
+    pub(crate) fn click_at(x: usize, y: usize) -> Self {
+        Self {
+            gesture: Gesture::Click,
+            x,
+            y,
+        }
+    }
+}
