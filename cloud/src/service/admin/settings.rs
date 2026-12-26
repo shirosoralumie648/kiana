@@ -1,7 +1,10 @@
 use super::*;
 use crate::catalog::{self, Model};
+use std::collections::BTreeMap;
 
 const CONFLICT: Fault = Fault(409, "admin_revision_conflict");
+const DEFAULT_SEARCH_MAX_USES: u32 = 5;
+const MAX_SEARCH_USES: u32 = 100;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -14,6 +17,78 @@ struct Config {
     registration: Registration,
     #[serde(default)]
     allowlist: Vec<String>,
+    #[serde(default)]
+    web_search: WebSearch,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WebSearch {
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    max_uses: Option<u32>,
+    #[serde(default)]
+    models: BTreeMap<String, ModelSearch>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelSearch {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    max_uses: Option<u32>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl WebSearch {
+    fn limit_for(&self, model: &Model) -> Option<u32> {
+        if !model.search_available() || self.disabled {
+            return None;
+        }
+        if let Some(entry) = self.models.get(&model.id) {
+            if !entry.enabled {
+                return None;
+            }
+            return Some(
+                entry
+                    .max_uses
+                    .or(self.max_uses)
+                    .unwrap_or(DEFAULT_SEARCH_MAX_USES)
+                    .clamp(1, MAX_SEARCH_USES),
+            );
+        }
+        Some(
+            self.max_uses
+                .unwrap_or(DEFAULT_SEARCH_MAX_USES)
+                .clamp(1, MAX_SEARCH_USES),
+        )
+    }
+}
+
+fn valid_web_search(config: &WebSearch, available: &[Model]) -> bool {
+    if config
+        .max_uses
+        .is_some_and(|limit| !(1..=MAX_SEARCH_USES).contains(&limit))
+    {
+        return false;
+    }
+    config.models.iter().all(|(id, entry)| {
+        if entry
+            .max_uses
+            .is_some_and(|limit| !(1..=MAX_SEARCH_USES).contains(&limit))
+        {
+            return false;
+        }
+        let Some(model) = available.iter().find(|model| &model.id == id) else {
+            return false;
+        };
+        !entry.enabled || model.search_available()
+    })
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -84,6 +159,15 @@ pub(in crate::service) async fn daily_limit(db: &D1Database, account: &str) -> A
     Ok(current(db).await?.1.daily_limit)
 }
 
+/// 管理员按模型控制搜索上限；全局停用或该模型停用时返回 None。
+pub(in crate::service) async fn web_search_limit(
+    db: &D1Database,
+    model: &Model,
+) -> Api<Option<u32>> {
+    let (_, config) = current(db).await?;
+    Ok(config.web_search.limit_for(model))
+}
+
 pub(in crate::service) async fn admit_registration(db: &D1Database, github: &str) -> Api<bool> {
     let (_, config) = current(db).await?;
     Ok(match config.registration {
@@ -99,7 +183,8 @@ pub(super) async fn read(db: &D1Database, env: &Env, origin: &str) -> Api {
         .into_iter()
         .map(|model| {
             json!({"id":model.id,"name":model.name,"api":model.api,
-          "keyConfigured":env.secret(&model.secret).is_ok()})
+          "keyConfigured":env.secret(&model.secret).is_ok(),
+          "webSearch":model.search_available(),"searchCostPer1000":model.search_price()})
         })
         .collect::<Vec<_>>();
     json(json!({"revision":revision,"config":config,"availableModels":models}))
@@ -156,6 +241,7 @@ pub(super) async fn write(
             .allowlist
             .iter()
             .any(|id| github_ids(id).is_none_or(|ids| ids != [id.as_str()]))
+        || !valid_web_search(&config.web_search, &available)
     {
         return Err(INVALID);
     }

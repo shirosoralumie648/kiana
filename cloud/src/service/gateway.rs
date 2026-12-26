@@ -6,7 +6,7 @@ use super::{
     quota,
 };
 use crate::{
-    catalog::{Meter, Model},
+    catalog::{Meter, Model, Reject},
     domain::{digest, loopback, nonce},
 };
 mod logging;
@@ -19,6 +19,7 @@ use worker::{
 };
 
 const DAY: u64 = 86_400_000;
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const UNAVAILABLE: Fault = Fault(503, "models_not_configured");
 const PROVIDER: Fault = Fault(502, "model_upstream_error");
 
@@ -136,6 +137,7 @@ pub(super) struct Caller<'a> {
     pub device: Option<&'a str>,
     pub api_key_id: Option<&'a str>,
     pub source: &'static str,
+    pub web_search_allowed: bool,
 }
 
 struct Reservation<'a> {
@@ -143,6 +145,8 @@ struct Reservation<'a> {
     stream: bool,
     id: &'a str,
     at: u64,
+    search_requested: bool,
+    max_searches: u32,
 }
 
 const RESERVE_WITH_WINDOWS: &str = "
@@ -172,15 +176,19 @@ WITH used AS (
     END AS blocked FROM used
 )
 INSERT INTO model_requests(id,account_id,model,api,started_ms,device_id,source,streamed,
-    price_version,price_snapshot,quota_reserved_micros,admitted,error_class,api_key_id)
-SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,blocked IS NULL,blocked,?22 FROM gate
+    price_version,price_snapshot,quota_reserved_micros,admitted,error_class,api_key_id,
+    search_requested,search_uses,search_cost_micros)
+SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,blocked IS NULL,blocked,?22,
+    ?23,CASE WHEN ?23=0 THEN 0 ELSE NULL END,CASE WHEN ?23=0 THEN 0 ELSE NULL END FROM gate
 RETURNING admitted,error_class";
 
 const RESERVE_DAILY: &str = "
 INSERT INTO model_requests(id,account_id,model,api,started_ms,device_id,source,streamed,
-    price_version,price_snapshot,quota_reserved_micros,admitted)
+    price_version,price_snapshot,quota_reserved_micros,admitted,
+    search_requested,search_uses,search_cost_micros)
 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,
-    (SELECT count(*) FROM model_requests WHERE account_id=?2 AND started_ms>=?12 AND admitted=1) < ?13
+    (SELECT count(*) FROM model_requests WHERE account_id=?2 AND started_ms>=?12 AND admitted=1) < ?13,
+    ?14,CASE WHEN ?14=0 THEN 0 ELSE NULL END,CASE WHEN ?14=0 THEN 0 ELSE NULL END
 RETURNING admitted,error_class";
 
 async fn reserve(
@@ -195,10 +203,12 @@ async fn reserve(
         stream,
         id,
         at,
+        search_requested,
+        max_searches,
     } = request;
     let snapshot = logging::price_snapshot(model);
     let price = digest(&snapshot);
-    let reserved = model.reserve_cost_micros();
+    let reserved = model.reserve_cost_micros(max_searches);
     let null = |amount: Option<u64>| amount.map_or(wasm_bindgen::JsValue::NULL, ms);
     let mut binds = vec![
         id.into(),
@@ -235,6 +245,7 @@ async fn reserve(
                 .api_key_id
                 .map_or(wasm_bindgen::JsValue::NULL, Into::into),
         );
+        binds.push(u32::from(search_requested).into());
         RESERVE_WITH_WINDOWS
     } else if let Some(key) = caller.api_key_id {
         // Even without account windows, key policy must share the same atomic
@@ -242,9 +253,15 @@ async fn reserve(
         for _ in 0..3 {
             binds.extend([ms(at), wasm_bindgen::JsValue::NULL]);
         }
-        binds.extend([0_u32.into(), 1_u32.into(), key.into()]);
+        binds.extend([
+            0_u32.into(),
+            1_u32.into(),
+            key.into(),
+            u32::from(search_requested).into(),
+        ]);
         RESERVE_WITH_WINDOWS
     } else {
+        binds.push(u32::from(search_requested).into());
         RESERVE_DAILY
     };
     let row: Value = super::db::one(db, sql, &binds).await?.ok_or(UNAVAILABLE)?;
@@ -262,9 +279,18 @@ fn prepare(
     model: &Model,
     route: Route<'_>,
     payload: Value,
-) -> Api<(Request, bool)> {
-    let prepared = model.prepare(route, payload).ok_or(INVALID)?;
+    search_limit: Option<u32>,
+) -> Api<(Request, bool, Option<u32>)> {
+    let prepared = model
+        .prepare(route, payload, search_limit)
+        .map_err(|reject| match reject {
+            Reject::Invalid => INVALID,
+            Reject::SearchUnavailable => Fault(400, "web_search_unavailable"),
+            Reject::SearchDisabled => Fault(403, "web_search_disabled"),
+            Reject::ToolDenied => Fault(400, "web_search_tool_denied"),
+        })?;
     let stream = prepared.stream;
+    let search = prepared.search.map(|plan| plan.max_uses);
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_redirect(RequestRedirect::Manual)
@@ -301,7 +327,7 @@ fn prepare(
     } else {
         headers.set("Authorization", &format!("Bearer {secret}"))?;
     }
-    Ok((upstream, stream))
+    Ok((upstream, stream, search))
 }
 
 pub(super) async fn infer(
@@ -312,18 +338,33 @@ pub(super) async fn infer(
     origin: &str,
     route: Route<'_>,
 ) -> Api {
-    let payload: Value = body(req, 4 * 1024 * 1024).await?;
+    let payload: Value = body(req, MAX_REQUEST_BYTES).await?;
     let requested = route
         .model
         .or_else(|| payload["model"].as_str())
         .ok_or(INVALID)?;
-    let model = super::admin::active_models(&env.d1("DB")?, env, origin)
+    let db = env.d1("DB")?;
+    let model = super::admin::active_models(&db, env, origin)
         .await?
         .into_iter()
         .find(|m| m.id == requested && m.api == route.api)
         .ok_or(Fault(400, "model_unavailable"))?;
-    let (upstream, stream) = prepare(env, origin, &model, route, payload)?;
-    let db = env.d1("DB")?;
+    let search_limit = if model.search_available() {
+        super::admin::web_search_limit(&db, &model).await?
+    } else {
+        None
+    };
+    let (upstream, stream, search) =
+        prepare(env, origin, &model, route, payload, search_limit)?;
+    if search.is_some() {
+        if super::console_preferences::web_search_disabled(&db, caller.account).await? {
+            return Err(Fault(403, "web_search_user_disabled"));
+        }
+        if !caller.web_search_allowed {
+            return Err(Fault(403, "web_search_not_allowed"));
+        }
+    }
+    let search_requested = search.is_some();
     let id = nonce();
     let started = now();
     let policy = quota::windows(&db, env, caller.account, started, true).await?;
@@ -336,6 +377,8 @@ pub(super) async fn infer(
             stream,
             id: &id,
             at: started,
+            search_requested,
+            max_searches: search.unwrap_or(0),
         },
         policy.as_ref(),
     )
@@ -345,6 +388,7 @@ pub(super) async fn infer(
         db,
         id,
         started,
+        search_requested,
     };
     if let Some(blocked) = blocked {
         if blocked == "api_key_denied" {
@@ -393,7 +437,14 @@ pub(super) async fn infer(
             let _ = super::push::quota_wake(&env, &account, started).await;
         });
     }
-    let result = logging::deadline(Fetch::Request(upstream).send(), started).await;
+    let timeout = if search_requested {
+        value(env, "MODEL_SEARCH_TIMEOUT_MS")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map_or(logging::SEARCH_TIMEOUT_MS, |ms| ms.clamp(100, 3_600_000))
+    } else {
+        logging::TIMEOUT_MS
+    };
+    let result = logging::deadline(Fetch::Request(upstream).send(), started, timeout).await;
     let mime = if stream {
         "text/event-stream"
     } else {
@@ -417,7 +468,7 @@ pub(super) async fn infer(
                             .eq_ignore_ascii_case(mime)
                     }) =>
         {
-            logging::outgoing(log, model, response.stream()?, stream, mime)
+            logging::outgoing(log, model, response.stream()?, stream, mime, timeout)
         }
         Some(Ok(response)) => {
             let upstream = response.status_code();
@@ -430,12 +481,12 @@ pub(super) async fn infer(
                 _ => ("upstream_error", "upstream_response"),
             };
             let fault = if upstream == 429 { LIMIT } else { PROVIDER };
-            logging::failure(log, upstream, finish, reason, fault)
+            logging::failure_unknown(log, upstream, finish, reason, fault)
         }
         Some(Err(_)) => {
-            logging::failure(log, 502, "upstream_error", "upstream_connection", PROVIDER)
+            logging::failure_unknown(log, 502, "upstream_error", "upstream_connection", PROVIDER)
         }
-        None => logging::failure(
+        None => logging::failure_unknown(
             log,
             504,
             "timeout",

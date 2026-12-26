@@ -29,7 +29,8 @@ const requestType = projection('RequestRow',requestFields,{
   startedAt:'number',status:nullable,finish:'string',errorClass:'string|null',
   elapsedMs:nullable,firstOutputMs:nullable,streamed:nullable,admitted:'number',
   inputTokens:nullable,outputTokens:nullable,cacheReadTokens:nullable,cacheWriteTokens:nullable,
-  reasoningTokens:nullable,costMicros:nullable,priceVersion:'string|null'
+  reasoningTokens:nullable,costMicros:nullable,searchRequested:'number',
+  searchUses:nullable,searchCostMicros:nullable,priceVersion:'string|null'
 });
 const deviceType = projection('DeviceHistoryRow',deviceFields,{
   id:'string',name:'string',os:'string',online:'boolean',status:'"active"|"expired"|"revoked"',

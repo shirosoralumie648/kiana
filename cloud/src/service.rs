@@ -93,6 +93,7 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
                     device: None,
                     source: "api_key",
                     api_key_id: Some(&grant.id),
+                    web_search_allowed: grant.allow_web_search != 0,
                 },
                 &origin,
                 route,
@@ -202,6 +203,7 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
                 } else {
                     "browser"
                 },
+                web_search_allowed: true,
             },
             &origin,
             route,
