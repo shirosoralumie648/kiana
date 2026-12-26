@@ -566,6 +566,54 @@ async fn unverifiable_acceptance_fails_the_delegated_work() {
     .await;
 }
 
+#[tokio::test]
+async fn failed_child_reports_stop_reason_and_retry_advice() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string()]),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "empty child",
+                    "prompt": "do work",
+                    "acceptance_criteria": ["file:does-not-exist.txt exists"],
+                }),
+            ),
+            text_message(""),
+            text_message(""),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "task");
+        assert!(
+            result.is_error,
+            "an empty child answer must fail the parent tool result: {result:?}"
+        );
+        let text = tool_result_text(&harness, "task");
+        assert!(text.contains("task failed:"), "{text}");
+        assert!(text.contains("没有给出结果"), "{text}");
+        assert!(text.contains("(stop reason: error)"), "{text}");
+        assert!(
+            text.contains("结果不完整：可以自己接着做，或者缩小范围后重新派一次。"),
+            "{text}"
+        );
+        let details = result.details.expect("details");
+        assert_eq!(details["status"], "failed", "{details}");
+        assert_eq!(details["terminal"]["status"], "failed", "{details}");
+        assert_eq!(details["terminal"]["stopReason"], "error", "{details}");
+        harness.cleanup();
+    })
+    .await;
+}
+
 /// P1：有 active Work 时，`task` 委派追加为该 Work 的 Run，WorkId 保持稳定。
 #[tokio::test]
 async fn delegation_appends_a_run_to_the_active_work() {

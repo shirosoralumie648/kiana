@@ -118,6 +118,9 @@ pub(super) fn foreground_task_outcome(
             ));
         }
     }
+    if is_error {
+        content.push_str("\n\n结果不完整：可以自己接着做，或者缩小范围后重新派一次。");
+    }
     let details = json!({
         "workId": outcome.result.work_id.0,
         "runId": outcome.result.run_id.as_ref().map(|run| run.0.clone()),

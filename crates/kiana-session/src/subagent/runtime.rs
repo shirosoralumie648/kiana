@@ -22,6 +22,7 @@
 //! [`SubagentError::Isolation`]，绝不静默回退到共享目录。
 
 mod archive;
+mod limits;
 mod prompt;
 mod receipts;
 mod resume_workspace;
@@ -68,6 +69,9 @@ use super::result::{
 use super::tool_pool::{ToolAccessError, ToolPool, ToolSchema};
 use super::transcript::{SubagentLink, SubagentTranscript, TranscriptError};
 use super::yield_tool::YieldContract;
+
+/// 助手定义没有写 `maxTurns` 时的默认轮数上限。
+pub(crate) const DEFAULT_MAX_TURNS: u32 = 30;
 
 /// provider 能力声明（只放与子代理相关的位）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,6 +128,8 @@ pub struct SubagentParentContext {
         std::collections::BTreeMap<String, kiana_ext_api::tool_types::ToolAnnotations>,
     pub(crate) run_hook: Option<RunHook>,
     pub(crate) shared_budget: Option<kiana_agent_core::budget::BudgetHandle>,
+    /// 父会话的防死循环配置快照；子助手用独立 `LoopGuard` 继承同一套规则。
+    pub loop_guard: Option<kiana_agent_core::LoopGuardConfig>,
     pub(crate) output_language: Option<String>,
     skills: Vec<kiana_resources::skills::SkillDefinition>,
     pub(crate) hook_transcript_path: Option<String>,
@@ -154,6 +160,7 @@ impl std::fmt::Debug for SubagentParentContext {
             .field("shell_command_prefix", &self.shell_command_prefix)
             .field("project_context", &self.project_context.is_some())
             .field("mcp_annotations", &self.mcp_annotations)
+            .field("loop_guard", &self.loop_guard)
             .finish()
     }
 }
@@ -199,6 +206,7 @@ impl SubagentParentContext {
             mcp_annotations: std::collections::BTreeMap::new(),
             run_hook: None,
             shared_budget: None,
+            loop_guard: None,
             output_language: None,
             skills: Vec::new(),
             hook_transcript_path: None,
@@ -222,6 +230,12 @@ impl SubagentParentContext {
     /// 设置模型。
     pub fn with_model(mut self, model: Model) -> Self {
         self.model = Some(model);
+        self
+    }
+
+    /// 设置父会话的防死循环配置快照。
+    pub fn with_loop_guard(mut self, config: kiana_agent_core::LoopGuardConfig) -> Self {
+        self.loop_guard = Some(config);
         self
     }
 
@@ -860,33 +874,6 @@ impl SubagentRuntime {
         &self.budget
     }
 
-    /// `maxTurns` 上限。
-    pub fn max_turns(&self) -> Option<u32> {
-        self.definition.max_turns
-    }
-
-    /// 在每轮开始时调用；超过 `maxTurns` 时写入 `failed + turn_capped` 并返回 `true`。
-    pub fn record_turn(&self) -> bool {
-        let turns = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
-        let exceeded = self
-            .definition
-            .max_turns
-            .is_some_and(|max_turns| turns > u64::from(max_turns));
-        if exceeded {
-            let state = SubagentTerminalState::with_terminal(
-                SubagentTerminal::Failed,
-                Some(format!(
-                    "maxTurns limit ({}) exceeded",
-                    self.definition.max_turns.unwrap_or_default()
-                )),
-            )
-            .with_stop_reason(super::result::SubagentStopReason::TurnCapped)
-            .with_usage(self.usage_snapshot());
-            return self.terminal.try_set_terminal(state);
-        }
-        false
-    }
-
     /// yield 契约。
     pub fn yield_contract(&self) -> Option<&YieldContract> {
         self.options.yield_contract.as_ref()
@@ -952,6 +939,18 @@ impl SubagentRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(transcript.append_message_if_new(message)?)
+    }
+
+    /// 原位替换 transcript 最后一条已落盘的 assistant 消息（防死循环硬停后的终态字段）。
+    pub(crate) fn replace_last_assistant_message(
+        &self,
+        message: kiana_agent_core::types::AgentMessage,
+    ) -> Result<(), SubagentError> {
+        let mut transcript = self
+            .transcript
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(transcript.replace_last_assistant_message(message)?)
     }
 
     /// 首次进入时写入初始 prompt；transcript 非空时不做任何事。

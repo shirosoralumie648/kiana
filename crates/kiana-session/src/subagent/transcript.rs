@@ -218,6 +218,36 @@ impl SubagentTranscript {
         Ok(self.message_count)
     }
 
+    /// 原位替换最后一条已落盘的 assistant 消息（例如防死循环硬停后的终态字段）。
+    ///
+    /// 硬停时 `MessageEnd` 先落盘 assistant，随后被跳过的 tool result 也会落盘，
+    /// 所以这里按角色找最后一条 assistant，而不是直接改最后一条消息。
+    pub fn replace_last_assistant_message(
+        &mut self,
+        message: AgentMessage,
+    ) -> Result<(), TranscriptError> {
+        let entries = self.manager.get_branch(None);
+        let last_message_id = entries.iter().rev().find_map(|entry| match entry {
+            SessionEntry::Message(entry) => Some(entry.id.clone()),
+            _ => None,
+        });
+        let assistant_id = entries.iter().rev().find_map(|entry| match entry {
+            SessionEntry::Message(entry) if entry.message.as_assistant().is_some() => {
+                Some(entry.id.clone())
+            }
+            _ => None,
+        });
+        let Some(assistant_id) = assistant_id else {
+            return Ok(());
+        };
+        self.manager
+            .replace_message(&assistant_id, message.clone())?;
+        if last_message_id.as_deref() == Some(assistant_id.as_str()) {
+            self.last_message = Some(message);
+        }
+        Ok(())
+    }
+
     /// 追加消息；与最后一条内容相同（忽略时间戳）时跳过。
     ///
     /// 返回追加后的消息数量。
