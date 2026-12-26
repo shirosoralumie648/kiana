@@ -212,7 +212,7 @@ pub struct Meter {
     search_failed: BTreeSet<u64>,
     gemini_queries: BTreeSet<u64>,
     gemini_chunks: BTreeSet<u64>,
-    chat_citations: BTreeSet<u64>,
+    chat_cited: bool,
     buffer: Vec<u8>,
     skipping: bool,
 }
@@ -545,16 +545,9 @@ impl Meter {
         let Some(items) = annotations.as_array() else {
             return;
         };
-        for item in items {
-            let citation = item.get("url_citation").unwrap_or(item);
-            if item["type"].as_str() == Some("url_citation") || item.get("url_citation").is_some() {
-                let url = citation["url"].as_str().unwrap_or_default();
-                let start = citation["start_index"].as_u64().unwrap_or_default();
-                let end = citation["end_index"].as_u64().unwrap_or_default();
-                self.chat_citations
-                    .insert(hash_text(&format!("{url}|{start}|{end}")));
-            }
-        }
+        self.chat_cited |= items.iter().any(|item| {
+            item["type"].as_str() == Some("url_citation") || item.get("url_citation").is_some()
+        });
     }
 
     fn known_records(&self, api: &str) -> Option<u32> {
@@ -569,7 +562,9 @@ impl Meter {
                     0
                 }
             }
-            OPENAI => self.chat_citations.len(),
+            // Chat Completions searches once before the answer and reports no
+            // count. Citations are sources in the text, not further searches.
+            OPENAI => usize::from(self.chat_cited),
             _ => return None,
         };
         u32::try_from(count).ok()
@@ -609,7 +604,7 @@ impl Meter {
                 }
                 if !self.search_completed.is_empty()
                     || !self.gemini_queries.is_empty()
-                    || !self.chat_citations.is_empty()
+                    || self.chat_cited
                 {
                     return self.known_records(&model.api);
                 }
@@ -993,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_and_gemini_count_unique_search_records() {
+    fn chat_sources_are_one_search_and_gemini_counts_unique_records() {
         let openai = search_model(OPENAI, Some(10.0), true);
         let chat = json!({"choices":[{"message":{"annotations":[
             {"type":"url_citation","url_citation":{"url":"https://a.example","start_index":0,"end_index":10}},
@@ -1003,9 +998,9 @@ mod tests {
         let meter = json_meter(&chat);
         assert_eq!(
             meter.search_uses(&openai, true, SearchOutcome::Completed),
-            Some(2)
+            Some(1)
         );
-        assert_eq!(meter.search_cost_micros(2, &openai), Some(20000));
+        assert_eq!(meter.search_cost_micros(1, &openai), Some(10000));
         let stream = sse_meter(&[
             json!({"choices":[{"delta":{"annotations":[
                 {"type":"url_citation","url_citation":{"url":"https://a.example","start_index":0,"end_index":10}}]}}]}),
@@ -1015,7 +1010,7 @@ mod tests {
         ]);
         assert_eq!(
             stream.search_uses(&openai, true, SearchOutcome::Aborted),
-            Some(2)
+            Some(1)
         );
         let empty = json!({"choices":[{"message":{"content":"no search"}}],
             "usage":{"prompt_tokens":10,"completion_tokens":5}});
