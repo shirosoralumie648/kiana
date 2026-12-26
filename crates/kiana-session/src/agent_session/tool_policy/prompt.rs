@@ -1,20 +1,8 @@
 //! 在审批等待期间协调外部提示与取消信号，释放等待任务时同步处理未完成的交互。
 
+use super::read_prompt::{self, PromptOutcome, PromptResolution};
 use super::*;
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
-
-fn card_decision(choice: Option<PermissionCardChoice>) -> (ApprovalDecision, Option<String>) {
-    let prefix = match &choice {
-        Some(PermissionCardChoice::AllowSessionPrefix(value)) => Some(value.clone()),
-        _ => None,
-    };
-    let decision = choice
-        .map(permission_card_choice_to_decision)
-        .unwrap_or_else(|| ApprovalDecision::Reject {
-            reason: Some("Approval was cancelled.".to_string()),
-        });
-    (decision, prefix)
-}
 
 async fn permission_prompt_cancelled(
     signal: Option<&CancellationToken>,
@@ -121,8 +109,13 @@ impl Core {
         // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
         // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
         // 不进入 `PermissionRequested` 事件。
-        let always_scopes = self.approval_scopes(engine, request);
-        let card_request = build_permission_card_request(request, reason.clone(), always_scopes);
+        let mut card_request = build_permission_card_request(
+            request,
+            reason.clone(),
+            self.approval_scopes(engine, request),
+        );
+        card_request.read_directory = read_prompt::directory_offer(request, engine);
+        card_request.read_mentioned = read_prompt::mentioned_in_user_input(self, request);
         self.permission_prompt_notification(&request.tool_name)
             .await;
         let signal = signal.cloned();
@@ -130,49 +123,102 @@ impl Core {
             .agent
             .signal()
             .unwrap_or_else(|| self.config_watch_cancel.clone());
-        let choice = dispatch_local_abortable(async move {
+        let session_flag = session_signal.clone();
+        let signal_flag = signal.clone();
+        let outcome = dispatch_local_abortable(async move {
             tokio::select! {
                 biased;
-                () = permission_prompt_cancelled(signal.as_ref(), &session_signal) => None,
-                choice = ui_context.permission_card(card_request) => choice,
+                () = permission_prompt_cancelled(signal.as_ref(), &session_signal) => PromptOutcome::Cancelled,
+                choice = ui_context.permission_card(card_request) => PromptOutcome::Choice(choice),
             }
         })
         .await
-        .ok()
-        .flatten();
-        let (decision, prefix) = card_decision(choice);
+        .unwrap_or(PromptOutcome::Cancelled);
+        let signal_cancelled = signal_flag.as_ref().is_some_and(|s| s.is_cancelled());
+        let resolution =
+            read_prompt::classify_outcome(outcome, signal_cancelled || session_flag.is_cancelled());
+        self.apply_prompt_resolution(engine, request, target, resolution)
+            .await
+    }
+
+    async fn apply_prompt_resolution(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        target: String,
+        resolution: PromptResolution,
+    ) -> Option<String> {
+        let (decision, prefix) = match resolution {
+            PromptResolution::AllowOnce => (ApprovalDecision::AllowOnce, None),
+            PromptResolution::AllowSessionDirectory => {
+                let allowed = engine.record_session_read_directory(request);
+                let decision = if allowed {
+                    ApprovalDecision::AllowAlways {
+                        scope: ApprovalScope::Session,
+                    }
+                } else {
+                    ApprovalDecision::Reject {
+                        reason: Some(read_prompt::UNAVAILABLE_TEXT.to_string()),
+                    }
+                };
+                self.emit(AgentSessionEvent::PermissionDecided {
+                    tool_name: request.tool_name.clone(),
+                    decision: decision.as_str().to_string(),
+                    scope: decision.scope().map(|scope| scope.as_str().to_string()),
+                    reason: decision.reject_reason().map(str::to_string),
+                    target,
+                    approval_id: None,
+                });
+                if allowed {
+                    return None;
+                }
+                let message =
+                    "Directory approval could not be recorded for this session.".to_string();
+                self.report_permission_denial(request, "approval-ui-unavailable", &message)
+                    .await;
+                return Some(self.permission_denied_message(request, message).await);
+            }
+            PromptResolution::Persist(d, p) => (d, p),
+            PromptResolution::Deny {
+                source,
+                message,
+                decision,
+            } => {
+                self.emit(AgentSessionEvent::PermissionDecided {
+                    tool_name: request.tool_name.clone(),
+                    decision: decision.as_str().to_string(),
+                    scope: None,
+                    reason: decision.reject_reason().map(str::to_string),
+                    target,
+                    approval_id: None,
+                });
+                self.report_permission_denial(request, source, &message)
+                    .await;
+                return Some(self.permission_denied_message(request, message).await);
+            }
+        };
         self.emit(AgentSessionEvent::PermissionDecided {
             tool_name: request.tool_name.clone(),
             decision: decision.as_str().to_string(),
             scope: decision.scope().map(|scope| scope.as_str().to_string()),
             reason: decision.reject_reason().map(str::to_string),
-            target: target.clone(),
+            target,
             approval_id: None,
         });
         let refusal = match decision {
-            ApprovalDecision::AllowOnce => None,
+            ApprovalDecision::AllowOnce => return None,
             ApprovalDecision::AllowAlways { scope } => {
                 match self.persist_approval(engine, request, scope, prefix.as_deref()) {
-                    Ok(()) => None,
+                    Ok(()) => return None,
                     Err(error) => {
                         self.report_permission_denial(request, "persist-approval", &error)
                             .await;
-                        Some(error)
+                        error
                     }
                 }
             }
-            ApprovalDecision::Reject { reason } => {
-                let message = match reason.as_deref().map(str::trim) {
-                    Some(reason) if !reason.is_empty() => {
-                        format!("Permission denied by the user: {reason}")
-                    }
-                    _ => "Permission denied by the user.".to_string(),
-                };
-                self.report_permission_denial(request, "user-reject", &message)
-                    .await;
-                Some(message)
-            }
-        }?;
+            ApprovalDecision::Reject { reason } => reason.unwrap_or_default(),
+        };
         Some(self.permission_denied_message(request, refusal).await)
     }
 
@@ -256,7 +302,17 @@ impl Core {
             }) => (message, interrupt),
             Err(error) => (error.to_string(), false),
         };
-        self.report_permission_denial(request, "external-permission", &reason)
+        let source = if matches!(outcome, Err(ExternalPermissionError::Aborted)) {
+            "prompt-cancelled"
+        } else {
+            "external-permission"
+        };
+        let reason = if source == "prompt-cancelled" {
+            read_prompt::CANCELLED_TEXT.to_string()
+        } else {
+            reason
+        };
+        self.report_permission_denial(request, source, &reason)
             .await;
         if interrupt {
             lock(&self.invocation).permission_interrupted = true;

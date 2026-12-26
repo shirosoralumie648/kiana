@@ -20,6 +20,7 @@ mod http_hooks;
 mod path_glob;
 mod plan_mode_read_only;
 mod read_boundary;
+mod read_directory_grant;
 mod read_only_shell;
 mod rule_diagnostics;
 mod rule_parse;

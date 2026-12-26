@@ -590,6 +590,8 @@ mod tests {
             decision_reason: "Work #2".into(),
             dangerous: true,
             always_scopes: vec![],
+            read_directory: None,
+            read_mentioned: false,
         }
     }
 

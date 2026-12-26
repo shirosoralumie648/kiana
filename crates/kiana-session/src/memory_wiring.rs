@@ -1663,6 +1663,8 @@ impl MemoryToolExecute {
                         Vec::new()
                     },
                     dangerous: false,
+                    read_directory: None,
+                    read_mentioned: false,
                 };
                 let ctx = Arc::clone(ctx);
                 let choice = crate::agent_session::run_on_session_thread(async move {
@@ -1695,7 +1697,11 @@ impl MemoryToolExecute {
                                 .unwrap_or_else(|| "memory approval was cancelled".to_string()),
                         })
                     }
-                    None | Some(PermissionCardChoice::AllowSessionPrefix(_)) => Err(MemoryError::PermissionDenied {
+                    None
+                    | Some(
+                        PermissionCardChoice::AllowSessionPrefix(_)
+                        | PermissionCardChoice::AllowReadDirectory,
+                    ) => Err(MemoryError::PermissionDenied {
                         reason: "memory write requires interactive approval, but no UI is available; allow this source via memory.writes.autoApproveSources or disable memory.writes.requireApproval".to_string(),
                     }),
                 }

@@ -1,7 +1,9 @@
 //! Keep the full command and approval details on the opted-in in-process
 //! channel. The public RPC select title only has a truncated preview.
 use super::*;
-use kiana_ext_api::ui::PermissionScopeKind;
+use kiana_ext_api::ui::{
+    APPROVAL_PROMPT_CANCELLED_REASON, APPROVAL_UI_UNAVAILABLE_REASON, PermissionScopeKind,
+};
 
 impl RpcUiContext {
     pub(super) fn permission_dialog(
@@ -18,19 +20,30 @@ impl RpcUiContext {
                 && request
                     .always_scopes
                     .contains(&PermissionScopeKind::Session);
+            let read_dir = !self.worker
+                && !request.dangerous
+                && request
+                    .read_directory
+                    .as_deref()
+                    .is_some_and(|d| !d.is_empty());
+            let read_dir_value = request.read_directory.clone();
+            let read_mentioned = request.read_mentioned;
             let choice = self
                 .wait_for_dialog(
                     opts,
-                    PermissionCardChoice::Reject { reason: None },
+                    PermissionCardChoice::Reject {
+                        reason: Some(APPROVAL_UI_UNAVAILABLE_REASON.to_owned()),
+                    },
                     |id| {
                         send(&json!({
                             "type":"extension_ui_request", "method":"permission_card", "id":id,
                             "worker":self.worker, "allowSession":session,
                             "toolName":request.tool_name, "args":request.args, "cwd":request.cwd,
                             "decisionReason":request.decision_reason, "dangerous":request.dangerous,
+                            "readDirectory":read_dir_value, "readMentioned":read_mentioned,
                         }))
                     },
-                    move |response| scoped_decision(response, session),
+                    move |response| scoped_decision(response, session, read_dir),
                 )
                 .await;
             Some(choice)
@@ -38,7 +51,13 @@ impl RpcUiContext {
     }
 }
 
-fn scoped_decision(response: &Value, offered: bool) -> PermissionCardChoice {
+fn scoped_decision(response: &Value, offered: bool, read_dir: bool) -> PermissionCardChoice {
+    if read_dir
+        && response.get("reason").is_none()
+        && parse_string_response(response).as_deref() == Some("Allow read directory")
+    {
+        return PermissionCardChoice::AllowReadDirectory;
+    }
     if offered
         && response.get("reason").is_none()
         && parse_string_response(response).as_deref() == Some("Allow session")
@@ -55,6 +74,16 @@ fn scoped_decision(response: &Value, offered: bool) -> PermissionCardChoice {
 }
 
 fn decision(response: &Value) -> PermissionCardChoice {
+    if response.get("unavailable").and_then(Value::as_bool) == Some(true) {
+        return PermissionCardChoice::Reject {
+            reason: Some(APPROVAL_UI_UNAVAILABLE_REASON.to_owned()),
+        };
+    }
+    if response.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        return PermissionCardChoice::Reject {
+            reason: Some(APPROVAL_PROMPT_CANCELLED_REASON.to_owned()),
+        };
+    }
     match parse_string_response(response).as_deref() {
         Some("Allow once") if response.get("reason").is_none() => PermissionCardChoice::AllowOnce,
         Some("Reject") => {
@@ -72,13 +101,15 @@ fn decision(response: &Value) -> PermissionCardChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiana_ext_api::ui::PermissionScopeKind;
+    use kiana_ext_api::ui::{
+        APPROVAL_PROMPT_CANCELLED_REASON, APPROVAL_UI_UNAVAILABLE_REASON, PermissionScopeKind,
+    };
 
     #[test]
     fn session_scope_requires_a_live_offer() {
         let allow = json!({"value":"Allow session"});
         assert!(matches!(
-            scoped_decision(&allow, true),
+            scoped_decision(&allow, true, false),
             PermissionCardChoice::AllowAlways(PermissionScopeKind::Session)
         ));
         for (value, offered) in [
@@ -87,10 +118,38 @@ mod tests {
             (json!({"value":"Allow session","reason":""}), true),
         ] {
             assert!(matches!(
-                scoped_decision(&value, offered),
+                scoped_decision(&value, offered, false),
                 PermissionCardChoice::Reject { .. }
             ));
         }
+    }
+
+    #[test]
+    fn read_directory_and_dialog_endings_stay_distinct() {
+        let dir = json!({"value":"Allow read directory"});
+        assert!(matches!(
+            scoped_decision(&dir, false, true),
+            PermissionCardChoice::AllowReadDirectory
+        ));
+        assert!(matches!(
+            scoped_decision(&dir, true, false),
+            PermissionCardChoice::Reject { .. }
+        ));
+        for (response, sentinel) in [
+            (
+                json!({"cancelled":true,"unavailable":true}),
+                APPROVAL_UI_UNAVAILABLE_REASON,
+            ),
+            (json!({"cancelled":true}), APPROVAL_PROMPT_CANCELLED_REASON),
+        ] {
+            assert!(
+                matches!(decision(&response), PermissionCardChoice::Reject {reason:Some(s)} if s == sentinel)
+            );
+        }
+        assert!(matches!(
+            decision(&json!({"value":"Reject"})),
+            PermissionCardChoice::Reject { reason: None }
+        ));
     }
 
     #[test]

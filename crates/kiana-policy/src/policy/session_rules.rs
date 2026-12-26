@@ -2,7 +2,9 @@
 //! suggestions for a future session. Match literal argv, tool origin and cwd.
 use super::PermissionEngine;
 use super::rule_matching::precise_allow_rule_blocked;
-use crate::{ActionKind, PermissionRequest, ShellKind, ShellRuleSuggestion};
+use crate::{
+    ActionKind, PermissionRequest, ShellKind, ShellRuleSuggestion, resolve_permission_path,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
@@ -19,6 +21,9 @@ enum Grant {
         words: Vec<String>,
     },
     Network(PathBuf),
+    ReadDirectory {
+        root: PathBuf,
+    },
 }
 
 #[derive(Default, Debug)]
@@ -104,6 +109,28 @@ impl PermissionRequest {
         (tokens.len() >= 2 && words.starts_with(tokens)).then(|| tokens.join(" "))
     }
 
+    /// Directory offered for a session-scoped read grant on an outside-workspace read.
+    ///
+    /// `read` authorizes its parent directory; `grep`/`find`/`ls` authorize the
+    /// target directory itself when it is a directory, otherwise its parent.
+    pub fn session_read_directory(&self) -> Option<PathBuf> {
+        if !self.builtin
+            || self.action != ActionKind::Read
+            || self.analysis_incomplete
+            || !matches!(self.tool_name.as_str(), "read" | "grep" | "find" | "ls")
+        {
+            return None;
+        }
+        let raw = self.args.get("path").and_then(|v| v.as_str())?;
+        let target = resolve_permission_path(&self.cwd, raw);
+        let root = if self.tool_name != "read" && target.is_dir() {
+            target
+        } else {
+            target.parent()?.to_path_buf()
+        };
+        read_paths_within(self, &root).then_some(root)
+    }
+
     /// Check both the suggested minimum scope and the actual invocation.
     pub fn accepts_session_prefix(&self, prefix: &str) -> bool {
         let Some(minimum) = self.suggested_session_prefix() else {
@@ -161,6 +188,18 @@ impl PermissionEngine {
         });
     }
 
+    /// Record that the user allowed session-wide reads inside one directory.
+    pub fn record_session_read_directory(&self, request: &PermissionRequest) -> bool {
+        if !self.approval_can_persist(request) {
+            return false;
+        }
+        let Some(root) = request.session_read_directory() else {
+            return false;
+        };
+        self.grants().add(Grant::ReadDirectory { root });
+        true
+    }
+
     /// Only a client that explicitly supplied this validated prefix may
     /// create it. The normal deny and protected-path checks still run first.
     pub fn record_session_prefix(&self, request: &PermissionRequest, prefix: &str) -> bool {
@@ -192,6 +231,9 @@ impl PermissionEngine {
                         Grant::Prefix { words, .. } => format!("命令前缀 · {}", words.join(" ")),
                         Grant::Network(cwd) => format!("工作区联网 · {}", cwd.display()),
                         Grant::Exact { label, .. } => label.clone(),
+                        Grant::ReadDirectory { root } => {
+                            format!("会话可读目录 · {}", root.display())
+                        }
                     },
                 )
             })
@@ -222,6 +264,7 @@ impl PermissionEngine {
         self.grants().rules.values().any(|g| match g {
             Grant::Exact { key: stored, .. } => stored == &key,
             Grant::Network(_) => false,
+            Grant::ReadDirectory { root } => read_paths_within(request, root),
             Grant::Prefix { tool, cwd, words } => {
                 request.tool_name == *tool
                     && request.cwd == *cwd
@@ -231,6 +274,26 @@ impl PermissionEngine {
             }
         })
     }
+}
+
+fn read_paths_within(request: &PermissionRequest, root: &Path) -> bool {
+    if !request.builtin
+        || request.action != ActionKind::Read
+        || request.analysis_incomplete
+        || !matches!(request.tool_name.as_str(), "read" | "grep" | "find" | "ls")
+        || request.paths.is_empty()
+    {
+        return false;
+    }
+    let roots = [root.to_path_buf()];
+    request
+        .paths
+        .iter()
+        .all(|p| crate::request::path_is_inside(p, &roots))
+        && request
+            .read_paths
+            .iter()
+            .all(|p| crate::request::path_is_inside(p, &roots))
 }
 
 #[cfg(test)]

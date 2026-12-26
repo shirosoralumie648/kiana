@@ -71,7 +71,9 @@ pub(in crate::agent_session) fn permission_card_choice_to_decision(
     choice: PermissionCardChoice,
 ) -> ApprovalDecision {
     match choice {
-        PermissionCardChoice::AllowOnce => ApprovalDecision::AllowOnce,
+        PermissionCardChoice::AllowOnce | PermissionCardChoice::AllowReadDirectory => {
+            ApprovalDecision::AllowOnce
+        }
         PermissionCardChoice::AllowSessionPrefix(_) => ApprovalDecision::AllowAlways {
             scope: ApprovalScope::Session,
         },
@@ -102,6 +104,8 @@ pub(in crate::agent_session) fn build_permission_card_request(
         decision_reason: reason,
         always_scopes,
         dangerous: request.is_dangerous(),
+        read_directory: None,
+        read_mentioned: false,
     }
 }
 
@@ -141,6 +145,8 @@ impl Core {
             ),
             dangerous,
             always_scopes: Vec::new(),
+            read_directory: None,
+            read_mentioned: false,
         };
         let choice = dispatch_local_abortable(async move { ui.permission_card(card).await })
             .await

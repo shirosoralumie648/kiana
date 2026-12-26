@@ -76,6 +76,10 @@ fn cancelled(id: &str) -> Value {
     json!({"type":"extension_ui_response","id":id,"cancelled":true})
 }
 
+fn unavailable(id: &str) -> Value {
+    json!({"type":"extension_ui_response","id":id,"cancelled":true,"unavailable":true})
+}
+
 impl Events {
     pub(crate) fn set_cwd(&mut self, cwd: &str) {
         self.cwd = cwd.to_owned();

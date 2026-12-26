@@ -5,6 +5,7 @@ mod confinement;
 mod direct;
 mod pm;
 mod prompt;
+mod read_prompt;
 
 use super::*;
 use crate::provenance::{ToolCapture, WorkspaceProvenanceTracker};

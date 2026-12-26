@@ -23,7 +23,7 @@ impl Events {
             (self.active || matches!(dialog, Dialog::WorkerCommand) && !self.thread.is_empty())
                 && !self.pending.contains_key(id)
         }) else {
-            output.push(cancelled(id));
+            output.push(unavailable(id));
             return;
         };
         self.pending.insert(id.to_owned(), dialog);
@@ -53,6 +53,19 @@ impl Events {
             "commandExecution" => self.command_approval(event, id)?,
             // Only offer a decision for this exact live network call. A
             // translated select title cannot stand in for its arguments.
+            "dynamicToolCall"
+                if matches!(name, "read" | "grep" | "find" | "ls") && args.is_object() =>
+            {
+                self.notification(
+                    "item/read/requestApproval",
+                    json!({
+                        "itemId":id,"startedAtMs":now_ms(),"tool":name,"arguments":args,
+                        "cwd":event["cwd"],"reason":reason,
+                        "readDirectory":event["readDirectory"],
+                        "readMentioned":event["readMentioned"],
+                    }),
+                )
+            }
             "dynamicToolCall" if matches!(name, "web_search" | "web_fetch") && args.is_object() => {
                 self.notification(
                     "item/network/requestApproval",
@@ -168,10 +181,6 @@ impl Events {
         if valid
             && result["decision"] == "decline"
             && matches!(&dialog, Dialog::WorkerCommand | Dialog::Approval(..))
-            && let Some(reason) = result["reason"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
         {
             if let Dialog::Approval(tool_id, _) = &dialog
                 && let Some(tool) = self.tools.get_mut(tool_id)
@@ -179,7 +188,13 @@ impl Events {
                 tool.declined = true;
             }
             reply["value"] = json!("Reject");
-            reply["reason"] = json!(reason);
+            if let Some(reason) = result["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                reply["reason"] = json!(reason);
+            }
             return Some(reply);
         }
         match dialog {
@@ -187,6 +202,20 @@ impl Events {
                 reply["value"] = json!("Allow once");
             }
             Dialog::Approval(tool_id, offered) => {
+                if valid
+                    && result.get("reason").is_none()
+                    && result["decision"] == "acceptForSession"
+                    && result["readDirectory"] == true
+                {
+                    if offered {
+                        if let Some(tool) = self.tools.get_mut(&tool_id) {
+                            tool.declined = false;
+                        }
+                        reply["value"] = json!("Allow read directory");
+                        return Some(reply);
+                    }
+                    return Some(cancelled(id));
+                }
                 let session = offered && result["decision"] == "acceptForSession";
                 let accepted = valid
                     && result.get("reason").is_none()

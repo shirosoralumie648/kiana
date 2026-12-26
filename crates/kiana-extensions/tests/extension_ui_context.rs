@@ -2208,6 +2208,8 @@ async fn prompt_wrapper_forwards_structured_dialogs_to_the_real_ui() {
             decision_reason: "test".into(),
             always_scopes: Vec::new(),
             dangerous: false,
+            read_directory: None,
+            read_mentioned: false,
         })
         .await;
     assert_eq!(permission, Some(PermissionCardChoice::AllowOnce));

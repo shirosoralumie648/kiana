@@ -476,6 +476,8 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
             decision_reason: "default mode asks before execute actions".to_string(),
             always_scopes: vec![PermissionScopeKind::Session],
             dangerous: false,
+            read_directory: None,
+            read_mentioned: false,
         })
         .await;
     assert!(matches!(choice, Some(PermissionCardChoice::Reject { .. })));
@@ -505,6 +507,8 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
             decision_reason: "write targets a protected subdirectory (.git/.kiana)".to_string(),
             always_scopes: Vec::new(),
             dangerous: false,
+            read_directory: None,
+            read_mentioned: false,
         })
         .await;
     assert!(matches!(choice, Some(PermissionCardChoice::Reject { .. })));
@@ -528,6 +532,8 @@ fn dangerous_write_request() -> PermissionCardRequest {
         decision_reason: "Write requires confirmation".into(),
         always_scopes: vec![PermissionScopeKind::Session],
         dangerous: true,
+        read_directory: None,
+        read_mentioned: false,
     }
 }
 
@@ -809,6 +815,8 @@ fn permission_summary_uses_js_key_order_and_number_spelling() {
         decision_reason: String::new(),
         always_scopes: vec![],
         dangerous: false,
+        read_directory: None,
+        read_mentioned: false,
     };
     assert!(
         request
