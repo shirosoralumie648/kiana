@@ -34,7 +34,7 @@ impl AgentSession {
         candidate: &MemoryCandidate,
         summary: Option<&str>,
     ) -> Result<(), CommitError> {
-        let memory = self.core.memory.as_ref().ok_or_else(|| {
+        let memory = self.core.active_memory().ok_or_else(|| {
             CommitError::InvalidTransition("Project memory is disabled for this session".into())
         })?;
         let digest = sha256_json(&serde_json::json!([work, candidate.candidate_id]));
@@ -131,7 +131,7 @@ impl AgentSession {
         decision: &crate::subagent::WorkAcceptanceDecision,
         verified: Option<&crate::subagent::WorkVerification>,
     ) -> Option<MemoryCandidate> {
-        if self.core.memory.is_none()
+        if self.core.active_memory().is_none()
             || !self.settings_manager().is_project_trusted()
             || decision.verdict != crate::subagent::WorkVerdict::Accepted
             || decision.evidence_verified == 0

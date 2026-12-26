@@ -500,7 +500,7 @@ impl Core {
         // 记忆写入门禁在 Core::new 时可能因为权限层未启用而拿到 deny-all；CLI 的
         // `--permission-mode` 到此时才创建引擎，必须同步接线。
         if let Some(engine) = created
-            && let Some(memory) = self.memory.as_ref()
+            && let Some(memory) = self.active_memory()
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
@@ -538,7 +538,7 @@ impl Core {
         // 与 `set_permission_mode` 一致：权限层在 `Core::new` 之后才由规则创建时，
         // 记忆写入门禁仍指向 deny-all，必须重新接线。
         if let Some(engine) = created
-            && let Some(memory) = self.memory.as_ref()
+            && let Some(memory) = self.active_memory()
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
@@ -575,7 +575,7 @@ impl Core {
             }
         }
         if let Some(engine) = created
-            && let Some(memory) = self.memory.as_ref()
+            && let Some(memory) = self.active_memory()
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
