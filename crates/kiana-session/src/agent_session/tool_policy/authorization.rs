@@ -21,8 +21,9 @@ impl Core {
     ) -> Option<String> {
         let decision = self.tool_permission_decision(engine, request);
         let requires_approval = decision.is_ask();
+        let space_once = self.is_high_risk_space_approval(request);
         if requires_approval {
-            if hook_allowed {
+            if hook_allowed && !space_once {
                 return None;
             }
             if let Some((tool_use_id, args)) = tool_call {
@@ -39,7 +40,7 @@ impl Core {
                             .await;
                         return Some(self.permission_denied_message(request, reason).await);
                     }
-                    if outcome.decision == kiana_policy::hooks::HookDecision::Allow {
+                    if outcome.decision == kiana_policy::hooks::HookDecision::Allow && !space_once {
                         return self
                             .apply_approved_input(
                                 engine,

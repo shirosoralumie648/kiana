@@ -5,23 +5,19 @@ use std::path::Path;
 use super::{PRESETS, SearchPath};
 use crate::{DiscoveryPolicy, LspConfig, LspServerConfig};
 
-/// Returns discovery overrides and skips names replaced by explicit configuration.
-pub(crate) async fn discover_all_for_file(
+/// Returns discovery overrides using an explicit project environment path.
+pub(crate) async fn discover_all_for_file_on_path(
     path: &Path,
     workspace_root: &Path,
     policy: DiscoveryPolicy,
     config: &LspConfig,
     excluded: impl Fn(&str) -> bool + Send,
+    search_path: Option<&OsStr>,
 ) -> Vec<(&'static str, LspServerConfig)> {
-    discover_for_file_on_path(
-        path,
-        workspace_root,
-        &env::var_os("PATH").unwrap_or_default(),
-        policy,
-        config,
-        excluded,
-    )
-    .await
+    let search_path = search_path
+        .map(|value| value.to_owned())
+        .unwrap_or_else(|| env::var_os("PATH").unwrap_or_default());
+    discover_for_file_on_path(path, workspace_root, &search_path, policy, config, excluded).await
 }
 
 pub(super) async fn discover_for_file_on_path(

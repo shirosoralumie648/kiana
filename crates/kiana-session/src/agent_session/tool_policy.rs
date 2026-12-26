@@ -490,7 +490,11 @@ impl Core {
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(blocked_tool_result(reason));
         }
-        let engine = lock(&self.permissions).clone()?;
+        let Some(engine) = lock(&self.permissions).clone() else {
+            return self
+                .space_no_engine_refusal(&request)
+                .map(blocked_tool_result);
+        };
         crate::agent_session::network_approval::refresh_project_domains(self, &engine);
         self.refusal_for(
             &engine,
@@ -721,18 +725,15 @@ impl Core {
         if let Some(reason) = self.confinement_refusal(&request) {
             return Some(reason);
         }
-        if self.remote_tools.is_none()
-            && self
-                .sandbox_manager()
-                .as_deref()
-                .is_some_and(super::setup::shell_sandbox_is_disabled)
-        {
-            return Some(super::setup::SHELL_SANDBOX_DISABLED.to_string());
+        if let Some(reason) = self.bash_sandbox_disabled_refusal(&request) {
+            return Some(reason);
         }
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(reason);
         }
-        let engine = lock(&self.permissions).clone()?;
+        let Some(engine) = lock(&self.permissions).clone() else {
+            return self.space_no_engine_refusal(&request);
+        };
         crate::agent_session::network_approval::refresh_project_domains(self, &engine);
         self.refusal_for(&engine, &request, false, None, None).await
     }
@@ -868,7 +869,7 @@ impl Core {
             }
             None => engine.evaluate(request),
         };
-        if request.action == kiana_policy::ActionKind::Mcp {
+        let decision = if request.action == kiana_policy::ActionKind::Mcp {
             let annotations = self.tool_annotations(&request.tool_name);
             let explicit_deny = engine.policy().rules.iter().any(|rule| {
                 rule.decision() == kiana_policy::RuleDecision::Deny && rule.matches(request)
@@ -881,7 +882,8 @@ impl Core {
             ))
         } else {
             decision
-        }
+        };
+        self.space_decision(engine, request, decision)
     }
 
     async fn permission_refusal_inner(

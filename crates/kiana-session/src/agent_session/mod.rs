@@ -271,6 +271,7 @@ mod connection_tools;
 mod output_archive;
 pub mod structured_output;
 mod tool_registry;
+pub use crate::workspace_confinement::SPACE_HIGH_RISK_PROMPT_TAG;
 pub use structured_output::{
     STRUCTURED_OUTPUT_DESCRIPTION, STRUCTURED_OUTPUT_MAX_ATTEMPTS,
     STRUCTURED_OUTPUT_MAX_RETRIES_ERROR, STRUCTURED_OUTPUT_PROMPT_SNIPPET,

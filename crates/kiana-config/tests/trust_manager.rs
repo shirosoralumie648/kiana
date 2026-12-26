@@ -572,4 +572,20 @@ fn project_runtime_markers_require_the_existing_trust_decision() {
     fs::remove_dir(&venv).unwrap();
     fs::write(temp.path().join(".nvmrc"), "22").unwrap();
     assert!(has_trust_requiring_project_resources(&cwd));
+    fs::remove_file(temp.path().join(".nvmrc")).unwrap();
+    assert!(!has_trust_requiring_project_resources(&cwd));
+    for name in [
+        ".python-version",
+        "pyproject.toml",
+        "package.json",
+        "rust-toolchain.toml",
+        "go.mod",
+        ".java-version",
+        ".envrc",
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, "{}").unwrap();
+        assert!(has_trust_requiring_project_resources(&cwd), "{name}");
+        fs::remove_file(path).unwrap();
+    }
 }

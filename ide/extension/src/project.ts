@@ -20,6 +20,7 @@ import type {
   Cursor,
   Frame,
   Message,
+  ProjectEnvironment,
   SessionModelInfo,
   Snapshot,
   Settings,
@@ -59,6 +60,10 @@ export class Project {
   private terminal: ApprovalTerminal | undefined;
   private approvals: Approval[] = [];
   private work: Work | undefined;
+  private environment: ProjectEnvironment | undefined;
+  private environmentStatus: vscode.StatusBarItem | undefined;
+  private environmentSeq = 0;
+  private readonly environmentAsked = new Set<string>();
 
   private active: Active | undefined;
   private settings: Settings | undefined;
@@ -113,6 +118,14 @@ export class Project {
   ) {
     this.storageKey = 'foreground.' + createHash('sha256').update(root).digest('hex');
     this.cursor = this.context.workspaceState.get<Cursor>(this.storageKey);
+    this.environmentStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 19);
+    this.environmentStatus.command = 'kiana.projectEnvironment';
+    this.disposables.push(
+      this.environmentStatus,
+      vscode.window.onDidChangeActiveTextEditor(() => {
+        if (this.selected) void this.refreshEnvironment();
+      }),
+    );
   }
   get pendingCount() {
     return this.approvals.length;
@@ -128,6 +141,8 @@ export class Project {
   }
   visible(visible: boolean) {
     this.work?.show(this.mode === 'work' && visible);
+    if (!this.selected) this.environmentStatus?.hide();
+    else this.updateEnvironmentStatus();
     if (visible && this.host?.ready) this.schedule();
   }
 
@@ -184,6 +199,7 @@ export class Project {
         this.settings = await host.settings();
         this.active = await host.active().catch(() => undefined);
         await this.refresh(view);
+        void this.refreshEnvironment();
       },
       (frame, cursor) => this.event(frame, cursor),
       () => {
@@ -193,6 +209,7 @@ export class Project {
         this.approvals = [];
         this.settings = undefined;
         this.active = undefined;
+        this.environment = undefined;
         this.terminal?.refresh();
         this.render();
       },
@@ -960,6 +977,171 @@ export class Project {
       .show();
   }
 
+  private environmentCwd() {
+    const host = this.host;
+    if (!host) return '';
+    const document = vscode.window.activeTextEditor?.document;
+    if (!document || document.uri.scheme !== 'file') return '';
+    const path = projectPath(host.root, document.fileName);
+    if (!path) return '';
+    const slash = path.lastIndexOf('/');
+    return slash < 0 ? '' : path.slice(0, slash);
+  }
+
+  private async refreshEnvironment() {
+    const host = this.host;
+    if (!host?.ready || this.disposed) return;
+    const cwd = this.environmentCwd();
+    const seq = ++this.environmentSeq;
+    let environment: ProjectEnvironment;
+    try {
+      environment = await host.environment(cwd);
+    } catch {
+      return;
+    }
+    if (this.disposed || this.host !== host || seq !== this.environmentSeq) return;
+    this.environment = environment;
+    this.updateEnvironmentStatus();
+    if (environment.selection_required) void this.askEnvironmentChoice(environment, cwd);
+  }
+
+  private updateEnvironmentStatus() {
+    const item = this.environmentStatus;
+    if (!item) return;
+    const environment = this.environment;
+    if (!this.selected || !this.host?.ready || !environment?.trusted) {
+      item.hide();
+      return;
+    }
+    const runtimes = environment.summary.filter((line) => !line.startsWith('Runtime '));
+    const warnings = environment.problems;
+    if (!runtimes.length && !warnings.length && !environment.envrc_present) {
+      item.hide();
+      return;
+    }
+    item.name = 'Kiana 项目环境';
+    item.tooltip = [
+      ...environment.summary,
+      ...warnings.filter((line) => !environment.summary.some((entry) => entry.includes(line))),
+      environment.envrc_present ? '.envrc 只读预览，不会自动执行' : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const text =
+      warnings.length || environment.selection_required
+        ? '$(warning) ' + (warnings[0] ?? '需要选择运行时环境')
+        : '$(terminal) ' + (runtimes.length ? runtimes.join(' · ') : '.envrc 未执行');
+    item.text = text.length > 80 ? text.slice(0, 79) + '…' : text;
+    item.show();
+  }
+
+  private async askEnvironmentChoice(environment: ProjectEnvironment, cwd: string) {
+    const counts = new Map<string, number>();
+    for (const choice of environment.choices) {
+      counts.set(choice.runtime, (counts.get(choice.runtime) ?? 0) + 1);
+    }
+    for (const [runtime, count] of counts) {
+      if (count < 2) continue;
+      const key = cwd + '|' + runtime;
+      if (this.environmentAsked.has(key)) continue;
+      this.environmentAsked.add(key);
+      const choices = environment.choices.filter((choice) => choice.runtime === runtime);
+      const picked = await vscode.window.showQuickPick(
+        choices.map((choice) => ({
+          label: choice.label,
+          description: [choice.source, choice.version].filter(Boolean).join(' · '),
+          detail: choice.bin,
+          id: choice.id,
+        })),
+        { placeHolder: '选择 ' + runtime + ' 环境（会记住这个项目里的选择）' },
+      );
+      if (!picked) return;
+      await this.chooseEnvironment(runtime, picked.id, cwd);
+      return;
+    }
+  }
+
+  private async chooseEnvironment(runtime: string, choice: string | null, cwd: string) {
+    const host = this.host;
+    if (!host?.ready) return;
+    try {
+      const environment = await host.selectEnvironment(runtime, choice, cwd);
+      if (this.disposed || this.host !== host) return;
+      this.environment = environment;
+      this.updateEnvironmentStatus();
+      if (environment.selection_required) void this.askEnvironmentChoice(environment, cwd);
+    } catch (error) {
+      this.error = reason(error);
+      this.render();
+    }
+  }
+
+  async environmentMenu() {
+    const host = this.host;
+    if (!host?.ready) return;
+    const cwd = this.environmentCwd();
+    let environment: ProjectEnvironment;
+    try {
+      environment = await host.environment(cwd);
+    } catch (error) {
+      this.error = reason(error);
+      this.render();
+      return;
+    }
+    if (this.disposed || this.host !== host) return;
+    this.environment = environment;
+    this.updateEnvironmentStatus();
+    if (!environment.trusted) {
+      void vscode.window.showInformationMessage('信任此工作区后才能识别项目环境。');
+      return;
+    }
+    type Item = vscode.QuickPickItem & {
+      runtime?: string;
+      choice?: string;
+      action?: 'envrc';
+    };
+    const items: Item[] = [];
+    for (const choice of environment.choices) {
+      items.push({
+        label: choice.label,
+        description: [choice.runtime, choice.source, choice.version].filter(Boolean).join(' · '),
+        detail: choice.bin,
+        runtime: choice.runtime,
+        choice: choice.id,
+      });
+    }
+    if (environment.envrc_present) {
+      items.push({
+        label: '查看 .envrc 内容',
+        description: '只读预览，不会执行',
+        action: 'envrc',
+      });
+    }
+    for (const line of environment.problems) {
+      items.push({ label: '$(warning) ' + line });
+    }
+    if (!items.length) {
+      void vscode.window.showInformationMessage('这个项目没有声明运行时环境。');
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: environment.summary[0] ?? '项目环境',
+    });
+    if (!picked) return;
+    if (picked.action === 'envrc') {
+      const preview = environment.envrc_preview ?? '（没有读到 .envrc 内容）';
+      await vscode.window.showInformationMessage(
+        '这个 .envrc 不会自动执行。请先核对内容，再自行决定是否使用 direnv。',
+        { modal: true, detail: preview },
+        '我已知晓',
+      );
+      return;
+    }
+    if (picked.runtime && picked.choice) {
+      await this.chooseEnvironment(picked.runtime, picked.choice, cwd);
+    }
+  }
+
   private reviewPath: string | undefined;
 
   async hunk(...args: unknown[]) {
@@ -1262,6 +1444,7 @@ export class Project {
       if (!this.selected) this.panel.updateProjects();
     }
     this.editor?.updateStatus(this.reviewPath, this.selected && this.mode === 'agent');
+    this.updateEnvironmentStatus();
     if (!this.selected) return;
     const agent = this.mode === 'agent';
     const work = this.work;
@@ -1380,6 +1563,7 @@ export class Project {
   async close() {
     this.disposed = true;
     this.thumbnailInflight.clear();
+    this.environmentStatus?.hide();
     if (this.timer) clearTimeout(this.timer);
     if (this.rereadTimer) clearTimeout(this.rereadTimer);
     if (this.paint) clearTimeout(this.paint);

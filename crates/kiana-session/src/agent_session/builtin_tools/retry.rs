@@ -18,6 +18,9 @@ impl ToolDefinitionExecute for SessionBashExecute {
         ctx: Arc<dyn ExtensionToolContextApi>,
     ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
         let core = self.core.upgrade();
+        let space_execute = core
+            .as_ref()
+            .and_then(|core| core.space_command_bash_execute(&params));
         let snapshot = core.as_ref().and_then(|c| Snapshot::capture(c, &params));
         let replacement = core.as_ref().and_then(|core| {
             if let Some(manager) = crate::agent_session::network_approval::network_grant_manager(
@@ -46,6 +49,12 @@ impl ToolDefinitionExecute for SessionBashExecute {
             })
         });
         Box::pin(async move {
+            if let Some(execute) = space_execute {
+                // Space 未知范围命令固定用项目根沙箱跑，不进入放宽目录/联网的 retry。
+                return execute
+                    .execute(tool_call_id, params, signal, on_update, ctx)
+                    .await;
+            }
             let execute = replacement.as_ref().unwrap_or(&self.inner);
             let mut result = execute
                 .execute(

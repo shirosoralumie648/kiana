@@ -83,7 +83,9 @@ impl Core {
         let ui_context = lock(&self.extension_ui_context).clone();
         let Some(ui_context) = ui_context else {
             // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
-            if self.auto_approve_ask.load(Ordering::SeqCst) {
+            if self.auto_approve_ask.load(Ordering::SeqCst)
+                && !self.is_high_risk_space_approval(request)
+            {
                 self.emit(AgentSessionEvent::PermissionDecided {
                     tool_name: request.tool_name.clone(),
                     decision: ApprovalDecision::AllowOnce.as_str().to_string(),
@@ -109,12 +111,7 @@ impl Core {
         // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
         // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
         // 不进入 `PermissionRequested` 事件。
-        let (reason, always_scopes, network_card) =
-            self.adjust_network_card(engine, request, reason);
-        let mut card_request =
-            build_permission_card_request(request, reason.clone(), always_scopes);
-        card_request.read_directory = read_prompt::directory_offer(request, engine);
-        card_request.read_mentioned = read_prompt::mentioned_in_user_input(self, request);
+        let (card_request, network_card) = approval_card_request(self, engine, request, reason);
         self.permission_prompt_notification(&request.tool_name)
             .await;
         let signal = signal.cloned();
@@ -353,4 +350,24 @@ impl Core {
         }
         Some(self.permission_denied_message(request, reason).await)
     }
+}
+
+/// 审批卡的内容，以及它是不是按网站放行的联网卡。
+fn approval_card_request(
+    core: &Core,
+    engine: &PermissionEngine,
+    request: &PermissionRequest,
+    reason: String,
+) -> (kiana_ext_api::ui::PermissionCardRequest, bool) {
+    // Space 里无法确认范围的命令只能放行这一次，不提供按网站或按会话的长期许可。
+    if core.is_space_unverified_command(request) {
+        let mut card_request = build_permission_card_request(request, reason, Vec::new());
+        card_request.dangerous = true;
+        return (card_request, false);
+    }
+    let (reason, always_scopes, network_card) = core.adjust_network_card(engine, request, reason);
+    let mut card_request = build_permission_card_request(request, reason, always_scopes);
+    card_request.read_directory = read_prompt::directory_offer(request, engine);
+    card_request.read_mentioned = read_prompt::mentioned_in_user_input(core, request);
+    (card_request, network_card)
 }
