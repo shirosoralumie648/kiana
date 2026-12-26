@@ -67,6 +67,8 @@ pub(super) fn is_effective_file_mutation(tool_name: &str, output: &str, is_error
         "0 replacements",
         "nothing changed",
         "unchanged",
+        // `apply_patch` 对空补丁返回的成功结果是 `No files were modified.`。
+        "no files were modified",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -122,34 +124,6 @@ pub(super) fn polling_reminder(tool_name: &str, count: u32) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spaced_poll_threshold_and_pending_detection() {
-        assert!(!is_spaced_poll(1_000, 60_999));
-        assert!(is_spaced_poll(1_000, 61_000));
-        assert!(looks_like_pending_poll(r#"{"status":"in_progress"}"#));
-        assert!(looks_like_pending_poll("CI check in progress (3/5)"));
-        assert!(looks_like_pending_poll(r#"{"state":"queued"}"#));
-        assert!(!looks_like_pending_poll(r#"{"status":"success"}"#));
-    }
-
-    #[test]
-    fn effective_mutation_ignores_noop_edits() {
-        assert!(is_effective_file_mutation("edit", "Updated a.rs", false));
-        assert!(!is_effective_file_mutation(
-            "edit",
-            "No changes made",
-            false
-        ));
-        assert!(!is_effective_file_mutation("read", "content", false));
-        assert!(is_two_stage_tool_kind(LoopDetectorKind::ShellStagnation));
-        assert!(!is_two_stage_tool_kind(LoopDetectorKind::ContentChanting));
-    }
-}
-
 impl super::LoopGuard {
     pub(super) fn prepare_tool_call(
         &mut self,
@@ -165,6 +139,7 @@ impl super::LoopGuard {
         {
             self.epoch += 1;
             self.poll_budget.remove(key);
+            self.poll_reminded.remove(key);
         }
         self.last_call_at.insert(key.to_owned(), now);
         self.action_summaries
@@ -200,26 +175,44 @@ impl super::LoopGuard {
             return;
         }
         if !is_error && looks_like_pending_poll(output) {
-            let budget = self
-                .poll_budget
+            // 一轮轮询宽免只在第一次拿到 pending 结果时发放；后续每次 pending
+            // 结果都不能把剩余次数补回满额，否则卡住的任务会无限轮询下去。
+            self.poll_budget
                 .entry(key.to_owned())
                 .or_insert(POLL_GRACE_CALLS);
-            *budget = budget.max(POLL_GRACE_CALLS);
         } else {
+            // 结果完成或出错都结束这一轮轮询，下次 pending 重新发放宽免。
             self.poll_budget.remove(key);
+            self.poll_reminded.remove(key);
         }
     }
 
     pub(super) fn decide_outcome(
         &mut self,
         detection: super::LoopDetection,
+        action: Option<usize>,
     ) -> super::LoopGuardOutcome {
         use super::LoopGuardOutcome;
         let gate_key = detection_gate_key(&detection);
+        // 同一次重复动作的调用检测器和结果检测器共用一次豁免：调用阶段已经
+        // 用掉豁免时，这条记录上的结果检测器不再扣第二次。
+        if action.is_some_and(|position| {
+            self.history
+                .get(position)
+                .is_some_and(|record| record.resume_exempted)
+        }) {
+            self.warned
+                .retain(|(_, warned_key)| warned_key != &gate_key);
+            self.stop_warned.remove(&gate_key);
+            return LoopGuardOutcome::Continue;
+        }
         if let Some(remaining) = self.resume_exempt.get_mut(&gate_key)
             && *remaining > 0
         {
             *remaining -= 1;
+            if let Some(record) = action.and_then(|position| self.history.get_mut(position)) {
+                record.resume_exempted = true;
+            }
             self.warned
                 .retain(|(_, warned_key)| warned_key != &gate_key);
             self.stop_warned.remove(&gate_key);
@@ -250,6 +243,14 @@ impl super::LoopGuard {
             self.warn_only(detection)
         }
     }
+
+    pub(super) fn stop_or_warn(
+        &mut self,
+        detection: super::LoopDetection,
+        action: Option<usize>,
+    ) -> super::LoopGuardOutcome {
+        self.decide_outcome(detection, action)
+    }
 }
 
 pub(super) fn detection_gate_key(detection: &super::LoopDetection) -> String {
@@ -270,3 +271,6 @@ fn pacing_wait_hint(detection: &super::LoopDetection) -> &'static str {
         "Change the approach or explain to the user what is blocking progress."
     }
 }
+
+#[cfg(test)]
+mod tests;

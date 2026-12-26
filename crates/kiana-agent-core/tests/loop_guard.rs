@@ -731,3 +731,118 @@ fn reset_for_new_run_lets_user_continue_the_same_action_without_immediate_stop()
     }
     assert!(guard.stopped().is_none());
 }
+
+#[test]
+fn stuck_in_progress_polling_expires_after_grace_and_stops() {
+    let mut guard = LoopGuard::new(LoopGuardConfig::default());
+    let ci = args(json!({"command": "check-ci-status --json status"}));
+    let mut stopped_at = None;
+    for call in 1..=40 {
+        if guard.observe_tool_call("bash", &ci).is_stop() {
+            stopped_at = Some(call);
+            break;
+        }
+        if guard
+            .observe_tool_result("bash", &ci, r#"{"status":"in_progress"}"#, false)
+            .is_stop()
+        {
+            stopped_at = Some(call);
+            break;
+        }
+    }
+    let stopped_at = stopped_at.expect("a stuck in_progress poll must eventually stop");
+    assert!(
+        stopped_at > 20 && stopped_at <= 30,
+        "20-call polling grace must expire instead of being replenished: stopped at call {stopped_at}"
+    );
+    let detection = guard.stopped().expect("stop detection");
+    assert_eq!(detection.tool_name.as_deref(), Some("bash"));
+}
+
+#[test]
+fn empty_apply_patch_result_does_not_reset_loop_detection() {
+    let mut guard = LoopGuard::new(LoopGuardConfig::default());
+    let patch = args(json!({"input": "*** Begin Patch\n*** End Patch"}));
+    let mut stopped_at = None;
+    for call in 1..=10 {
+        if guard.observe_tool_call("apply_patch", &patch).is_stop() {
+            stopped_at = Some(call);
+            break;
+        }
+        if guard
+            .observe_tool_result("apply_patch", &patch, "No files were modified.", false)
+            .is_stop()
+        {
+            stopped_at = Some(call);
+            break;
+        }
+    }
+    let stopped_at = stopped_at.expect("empty apply_patch repeats must still be detected");
+    assert!(
+        stopped_at <= 6,
+        "empty apply_patch is not progress: stopped at call {stopped_at}"
+    );
+}
+
+#[test]
+fn continue_exemption_is_consumed_once_per_repeated_action() {
+    let mut guard = LoopGuard::new(LoopGuardConfig::default());
+    let command = args(json!({"command": "make check"}));
+    let mut stopped = false;
+    for _ in 0..10 {
+        if guard.observe_tool_call("bash", &command).is_stop() {
+            stopped = true;
+            break;
+        }
+        if guard
+            .observe_tool_result("bash", &command, "same output", false)
+            .is_stop()
+        {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "unchanged repeat must eventually hard-stop");
+    guard.reset_for_new_run();
+    assert!(guard.stopped().is_none());
+
+    // 调用检测器（Consecutive/Global）和结果检测器（ShellStagnation）共用
+    // repeat_key；一次重复动作只应消耗一次豁免，所以“继续”后的 8 次重复都应放行。
+    for repeat in 1..=8 {
+        let call_outcome = guard.observe_tool_call("bash", &command);
+        assert_eq!(
+            call_outcome,
+            LoopGuardOutcome::Continue,
+            "continue must allow repeated call {repeat}"
+        );
+        let result_outcome = guard.observe_tool_result("bash", &command, "same output", false);
+        assert_eq!(
+            result_outcome,
+            LoopGuardOutcome::Continue,
+            "continue must allow repeated result {repeat}"
+        );
+        assert!(
+            guard.stopped().is_none(),
+            "continue must not stop before 8 repeats (stopped at repeat {repeat})"
+        );
+    }
+
+    let mut stopped_after = None;
+    for repeat in 9..=15 {
+        if guard.observe_tool_call("bash", &command).is_stop() {
+            stopped_after = Some(repeat);
+            break;
+        }
+        if guard
+            .observe_tool_result("bash", &command, "same output", false)
+            .is_stop()
+        {
+            stopped_after = Some(repeat);
+            break;
+        }
+    }
+    assert!(
+        stopped_after.is_some_and(|repeat| repeat <= 15),
+        "the 8-use exemption must stay finite"
+    );
+}

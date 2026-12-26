@@ -46,6 +46,7 @@ mod total_tokens;
 mod transcript_tool_changes;
 mod transform_messages_copilot_openai_to_anthropic;
 mod transform_messages_cross_model_thinking;
+mod transform_messages_loop_guard;
 mod unicode_surrogate;
 mod upstream_gateway;
 mod uuid;

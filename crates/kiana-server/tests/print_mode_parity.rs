@@ -2141,3 +2141,98 @@ fn json_result_mode_loop_guard_stop_reports_error_subtype_and_reason() {
         assert!(text.contains("bash(make check)"), "{text}");
     });
 }
+
+#[test]
+fn text_mode_recovers_after_a_historical_loop_guard_stop() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![
+                loop_detected_assistant(),
+                assistant_message(Some("recovered"), StopReason::Stop, None),
+            ],
+        );
+        let host = Arc::new(MockHost::new(session));
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            text_options(Some("继续")),
+            io.clone() as Arc<dyn RawStdout>,
+            errors.clone() as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 0, "a later successful turn must not stay failed");
+        assert_eq!(io.writes(), vec!["recovered\n"]);
+        assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+    });
+}
+
+#[test]
+fn json_result_mode_recovers_after_a_historical_loop_guard_stop() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![
+                loop_detected_assistant(),
+                assistant_message(Some("recovered"), StopReason::Stop, None),
+            ],
+        );
+        let host = Arc::new(MockHost::new(session));
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            PrintModeOptions {
+                mode: PrintOutputMode::JsonResult,
+                initial_message: Some("继续".to_string()),
+                ..Default::default()
+            },
+            io.clone() as Arc<dyn RawStdout>,
+            errors as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 0, "a later successful turn must not stay failed");
+        let lines = io.writes();
+        let result: serde_json::Value =
+            kiana_json::parse_native(lines.last().expect("result line")).expect("result json");
+        assert_eq!(result["subtype"], "success");
+        assert_eq!(result["stop_reason"], "stop");
+        assert_eq!(result["result"], "recovered");
+    });
+}
+
+#[test]
+fn text_mode_loop_guard_stop_with_trailing_tool_result_still_exits_one() {
+    run(async {
+        let tool_result =
+            AgentMessage::Standard(Message::ToolResult(kiana_ai::types::ToolResultMessage {
+                role: kiana_ai::types::ToolResultRole::ToolResult,
+                tool_call_id: "call_1".to_string(),
+                tool_name: "bash".to_string(),
+                content: Vec::new(),
+                details: None,
+                usage: None,
+                nested_calls: None,
+                is_error: true,
+                timestamp: 0,
+                duration_ms: None,
+            }));
+        let session = MockSession::new(None, vec![loop_detected_assistant(), tool_result]);
+        let host = Arc::new(MockHost::new(session));
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host) as Arc<dyn PrintRuntimeHost>,
+            text_options(Some("继续")),
+            io.clone() as Arc<dyn RawStdout>,
+            errors.clone() as Arc<dyn PrintErrorSink>,
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        assert!(io.writes().is_empty());
+        let stderr = errors.lines().join("\n");
+        assert!(stderr.contains("loop guard"), "{stderr}");
+        assert!(stderr.contains("loopDetected"), "{stderr}");
+    });
+}

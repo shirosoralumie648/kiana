@@ -272,6 +272,7 @@ struct ToolCallRecord {
     invalid_arguments: bool,
     epoch: u64,
     polling: bool,
+    resume_exempted: bool, // 这次动作已经消耗过“继续”豁免，结果检测器不再重复扣。
 }
 
 /// 共享句柄：agent loop 与调用方共用一个 guard。
@@ -491,6 +492,7 @@ impl LoopGuard {
             invalid_arguments: false,
             epoch,
             polling,
+            resume_exempted: false,
         };
         let index = self.history.len();
         self.history.push_back(record);
@@ -514,19 +516,20 @@ impl LoopGuard {
             }
         }
 
-        let mut outcome = self.observe_consecutive(&key, tool_name);
+        let position = self.history.len() - 1;
+        let mut outcome = self.observe_consecutive(position, &key, tool_name);
         if matches!(outcome, LoopGuardOutcome::Stop(_)) {
             return outcome;
         }
-        outcome = outcome.merge(self.observe_global(&key, tool_name));
+        outcome = outcome.merge(self.observe_global(position, &key, tool_name));
         if matches!(outcome, LoopGuardOutcome::Stop(_)) {
             return outcome;
         }
-        outcome = outcome.merge(self.observe_alternating());
+        outcome = outcome.merge(self.observe_alternating(position));
         if matches!(outcome, LoopGuardOutcome::Stop(_)) {
             return outcome;
         }
-        outcome = outcome.merge(self.observe_read_file(tool_name));
+        outcome = outcome.merge(self.observe_read_file(position, tool_name));
         outcome
     }
 
@@ -655,7 +658,7 @@ impl LoopGuard {
                 None,
                 format!("assistant turn issued {tool_calls} tool calls (hard limit {hard})"),
             );
-            return self.stop_or_warn(detection);
+            return self.stop_or_warn(detection, None);
         }
         if tool_calls >= soft {
             let detection = self.detection(
@@ -669,12 +672,12 @@ impl LoopGuard {
                 None,
                 format!("assistant turn issued {tool_calls} tool calls (soft limit {soft})"),
             );
-            return self.stop_or_warn(detection);
+            return self.stop_or_warn(detection, None);
         }
         LoopGuardOutcome::Continue
     }
 
-    fn observe_consecutive(&mut self, key: &str, tool_name: &str) -> LoopGuardOutcome {
+    fn observe_consecutive(&mut self, pos: usize, key: &str, tool_name: &str) -> LoopGuardOutcome {
         let count = self
             .history
             .iter()
@@ -695,10 +698,10 @@ impl LoopGuard {
             Some(tool_name),
             format!("tool `{tool_name}` called with identical arguments {count} times in a row"),
         );
-        self.stop_or_warn(detection)
+        self.stop_or_warn(detection, Some(pos))
     }
 
-    fn observe_global(&mut self, key: &str, tool_name: &str) -> LoopGuardOutcome {
+    fn observe_global(&mut self, position: usize, key: &str, tool_name: &str) -> LoopGuardOutcome {
         let count = self
             .history
             .iter()
@@ -720,10 +723,10 @@ impl LoopGuard {
                 "tool `{tool_name}` called with identical arguments {count} times in the recent window"
             ),
         );
-        self.stop_or_warn(detection)
+        self.stop_or_warn(detection, Some(position))
     }
 
-    fn observe_alternating(&mut self) -> LoopGuardOutcome {
+    fn observe_alternating(&mut self, position: usize) -> LoopGuardOutcome {
         let len = self.history.len();
         if len < 4 {
             return LoopGuardOutcome::Continue;
@@ -768,10 +771,10 @@ impl LoopGuard {
             Some(&last.tool_name),
             message,
         );
-        self.stop_or_warn(detection)
+        self.stop_or_warn(detection, Some(position))
     }
 
-    fn observe_read_file(&mut self, tool_name: &str) -> LoopGuardOutcome {
+    fn observe_read_file(&mut self, position: usize, tool_name: &str) -> LoopGuardOutcome {
         let mut reads = self
             .history
             .iter()
@@ -804,7 +807,7 @@ impl LoopGuard {
                 target.path
             ),
         );
-        self.stop_or_warn(detection)
+        self.stop_or_warn(detection, Some(position))
     }
 
     fn observe_result_streaks(
@@ -856,7 +859,7 @@ impl LoopGuard {
             };
             let detection =
                 self.detection(kind, count, threshold, Some(key), Some(tool_name), message);
-            outcome = outcome.merge(self.stop_or_warn(detection));
+            outcome = outcome.merge(self.stop_or_warn(detection, Some(position)));
             if outcome.is_stop() {
                 break;
             }
@@ -922,7 +925,7 @@ impl LoopGuard {
                 self.consecutive_thinking
             ),
         );
-        self.stop_or_warn(detection)
+        self.stop_or_warn(detection, None)
     }
 
     fn observe_content(&mut self, text: &str) -> LoopGuardOutcome {
@@ -1026,7 +1029,7 @@ impl LoopGuard {
                     "assistant content repeats the same {CHUNK}-char chunk {count} times in a short window"
                 ),
             );
-            outcome = outcome.merge(self.stop_or_warn(detection));
+            outcome = outcome.merge(self.stop_or_warn(detection, None));
             if outcome.is_stop() {
                 break;
             }
@@ -1092,7 +1095,7 @@ impl LoopGuard {
             None,
             format!("assistant repeated a {matched_chars}-char block {count} times verbatim"),
         );
-        self.stop_or_warn(detection)
+        self.stop_or_warn(detection, None)
     }
 
     // -----------------------------------------------------------------
@@ -1118,10 +1121,6 @@ impl LoopGuard {
             action_summary: repeat_key.and_then(|key| self.action_summaries.get(key).cloned()),
             message,
         }
-    }
-
-    fn stop_or_warn(&mut self, detection: LoopDetection) -> LoopGuardOutcome {
-        self.decide_outcome(detection)
     }
 
     fn warn_only(&mut self, detection: LoopDetection) -> LoopGuardOutcome {

@@ -51,7 +51,10 @@
 //! - `isSameModel` 的判定是 `provider`、`api`、`model` 三个字段都相同；provider 返回的
 //!   `responseModel` 不参与判定。
 //! - 已经以 `stop_reason = error/aborted` 结束的 assistant 消息不会被重放，也不参与
-//!   孤儿 tool call 记账；它前面的待处理调用仍会在它出现时被补上合成结果。
+//!   孤儿 tool call 记账；它前面的待处理调用仍会在它出现时被补上合成结果。唯一例外是
+//!   loop guard 硬停（`raw_stop_reason = "loopDetected"`）且带 tool call 的 assistant：
+//!   它的真实或合成 toolResult 已经留在历史里，必须保留这条调用才能成对重放，用户
+//!   回复“继续”后请求才不会出现孤立 toolResult。
 //! - 函数返回全新的 `Vec<Message>`，不修改入参；所有变换都是 clone 后改写。
 
 use std::collections::HashMap;
@@ -297,7 +300,9 @@ pub type NormalizeToolCallIdFn = dyn Fn(&str, &Model, &AssistantMessage) -> Stri
 ///
 /// `messages` 是原始 JSON 数组，逐条先补 `content`，再按 [`Message`] 的 serde 形状解析。
 /// 解析阶段与原数组逐项对应；随后的 transform 可能延后 system 消息、追加合成结果或丢弃
-/// `stop_reason` 为 `error`/`aborted` 的 assistant，因此返回值不保证与输入等长同序。
+/// `stop_reason` 为 `error`/`aborted` 的 assistant（loop guard 硬停且带 tool call 的
+/// assistant 例外，见 [`transform_messages_with`] 的不变量），因此返回值不保证与输入
+/// 等长同序。
 ///
 /// # 错误
 ///
@@ -349,7 +354,9 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
 /// - 每个进入待处理集合且没有结果的 tool call 都会补一条合成结果；每条待处理 tool call
 ///   至多一条（`error`/`aborted` 的 assistant 见下一条）。
 /// - `stop_reason` 为 `error`/`aborted` 的 assistant 消息整条丢弃，它自己的 tool call
-///   不进入待处理集合，也不会产生合成结果。
+///   不进入待处理集合，也不会产生合成结果；但 loop guard 硬停
+///   （`raw_stop_reason = "loopDetected"`）且带 tool call 的 assistant 保留重放，与它
+///   已有的真实/合成 toolResult 配对（缺失结果仍补 `"No result provided"`）。
 /// - 合成的 toolResult 角色固定为 `toolResult`，`isError = true`，其余可选字段为 `None`。
 ///
 /// TS: `src/api/transform-messages.ts#transformMessages`
@@ -513,12 +520,17 @@ pub fn transform_messages_with(
 
                 // 收尾之后再判断本条是否参与记账：error/aborted 的 assistant 整条跳过，
                 // 且它自己的 tool call 不进入 pending（不完整的一轮不能重放）。
+                // 例外：loop guard 因重复动作硬停的 assistant 带着已落盘的真实/合成
+                // toolResult；保留它的 tool call 才能与后面的结果成对重放，否则用户回复
+                // “继续”后请求里只剩孤立 toolResult。
                 // Skip errored/aborted assistant messages entirely: incomplete turns must not be
-                // replayed.
+                // replayed. Loop-guard stops with tool calls are complete tool turns: their
+                // results stay in history and must pair with the calls on replay.
                 if matches!(
                     assistant.stop_reason,
                     crate::types::StopReason::Error | crate::types::StopReason::Aborted
-                ) {
+                ) && !is_replayable_loop_guard_stop(assistant)
+                {
                     continue;
                 }
 
@@ -577,6 +589,20 @@ pub fn transform_messages_with(
     );
 
     result
+}
+
+/// loop guard 硬停写入 `raw_stop_reason` 的协议值（与 `kiana-agent-core` 的
+/// `LOOP_STOP_REASON` 一致）。
+const LOOP_GUARD_STOP_REASON: &str = "loopDetected";
+
+/// loop guard 因重复动作硬停且带 tool call 的 assistant：真实或合成的 toolResult 已留在
+/// 历史里，重放时必须保留这条调用才能成对。
+fn is_replayable_loop_guard_stop(assistant: &AssistantMessage) -> bool {
+    assistant.raw_stop_reason.as_deref() == Some(LOOP_GUARD_STOP_REASON)
+        && assistant
+            .content
+            .iter()
+            .any(|block| matches!(block, AssistantContentBlock::ToolCall(_)))
 }
 
 /// `Date.now()`。

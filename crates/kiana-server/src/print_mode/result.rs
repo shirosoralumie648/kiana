@@ -338,20 +338,37 @@ fn result_budget(
     }
 }
 
+/// 这条消息是不是 loop guard 硬停写下的 assistant 消息。
+pub(super) fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessage) -> bool {
+    matches!(
+        message,
+        kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(assistant))
+            if assistant.raw_stop_reason.as_deref() == Some("loopDetected")
+    )
+}
+
+/// 最新一条 assistant 消息若是 loop guard 硬停，返回给用户看的原因。
+///
+/// 只看最新 assistant，允许其后跟着本次硬停补写的 toolResult：用户回复“继续”并成功
+/// 之后，历史里的 `loopDetected` 消息不应再让当前调用失败。
 fn loop_guard_stop_message(session: &dyn PrintSession) -> Option<String> {
-    session
-        .messages()
+    let messages = session.messages();
+    let latest = messages
         .iter()
         .rev()
-        .find_map(|message| match message {
-            kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(
-                assistant,
-            )) if assistant.raw_stop_reason.as_deref() == Some("loopDetected") => Some(
-                assistant
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| "Stopped by the loop guard (loopDetected).".to_string()),
-            ),
-            _ => None,
-        })
+        .find(|message| message.role() == "assistant")?;
+    if !is_loop_guard_stop_message(latest) {
+        return None;
+    }
+    match latest {
+        kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(
+            assistant,
+        )) => Some(
+            assistant
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "Stopped by the loop guard (loopDetected).".to_string()),
+        ),
+        _ => None,
+    }
 }
