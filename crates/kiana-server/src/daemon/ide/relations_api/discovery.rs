@@ -56,6 +56,7 @@ enum PeekOutcome {
     Found,
     ConfirmedEmpty,
     Truncated,
+    Unreadable,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -167,6 +168,9 @@ fn record_lookahead(peek: PeekOutcome, found_reason: StopReason, outcome: &mut D
         PeekOutcome::Truncated => {
             outcome.reasons.insert(StopReason::LookaheadIncomplete);
         }
+        PeekOutcome::Unreadable => {
+            outcome.reasons.insert(StopReason::Unreadable);
+        }
         PeekOutcome::ConfirmedEmpty => {}
     }
 }
@@ -174,15 +178,19 @@ fn record_lookahead(peek: PeekOutcome, found_reason: StopReason, outcome: &mut D
 /// Peeks at up to `budget` entries under `dir` for a file under `root` whose wire
 /// path is not already in `out`. Returns `Found` as soon as such a file is found,
 /// `ConfirmedEmpty` only when every non-skipped entry in the subtree was examined
-/// and none matched, and `Truncated` when `budget` runs out before an unexamined
-/// entry or subtree, so emptiness cannot be confirmed.
+/// and none matched, `Unreadable` when a directory in the subtree could not be
+/// read, and `Truncated` when `budget` runs out before an unexamined entry or
+/// subtree, so emptiness cannot be confirmed.
 fn lookahead(root: &Path, dir: &Path, out: &BTreeSet<String>, budget: &mut usize) -> PeekOutcome {
     let Ok(read_dir) = fs::read_dir(dir) else {
-        // Directories unreadable to the main walk report Unreadable; disappearing
-        // or unopenable directories during lookahead keep prior behavior.
-        return PeekOutcome::ConfirmedEmpty;
+        // An unopenable subtree may hide uncollected files, so emptiness cannot be
+        // confirmed; report it as unreadable instead of treating it as clean.
+        return PeekOutcome::Unreadable;
     };
-    for entry in read_dir.filter_map(|entry| entry.ok()) {
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            return PeekOutcome::Unreadable;
+        };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;

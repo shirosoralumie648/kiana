@@ -744,6 +744,87 @@ fn unreadable_directory_reports_unreadable_without_revealing_path() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn file_limit_lookahead_reports_unreadable_subtree_without_revealing_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    for index in 0..discovery::MAX_DISCOVERY_FILES {
+        fs::write(dir.path().join(format!("a{index:03}.rs")), "fn f() {}\n").unwrap();
+    }
+    // Sorts after the 64 collected files, so the main walk hits the file cap
+    // before visiting it and only lookahead sees this subtree.
+    let locked = dir.path().join("z_locked_dir_name");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("extra.rs"), "pub fn extra() {}\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    let outcome = discovery::discover_workspace_files(dir.path(), &mut out);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(out.len(), discovery::MAX_DISCOVERY_FILES);
+    assert!(
+        !outcome.reasons.is_empty(),
+        "unreadable lookahead subtree must not confirm a clean scan: {outcome:?}"
+    );
+    let note = outcome.notes().join("\n");
+    assert!(note.contains("partial workspace scan"), "{note}");
+    assert!(
+        !note.contains("z_locked_dir_name") && !note.contains("extra.rs"),
+        "note leaked path: {note}"
+    );
+    if euid() != 0 {
+        assert!(
+            outcome.reasons.contains(&discovery::StopReason::Unreadable),
+            "expected unreadable lookahead subtree: {outcome:?}"
+        );
+        assert!(note.contains("reason=unreadable"), "{note}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn depth_limit_lookahead_reports_unreadable_directory_without_revealing_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let mut parent = dir.path().to_path_buf();
+    for level in 0..discovery::MAX_DISCOVERY_DEPTH {
+        parent.push(format!("level{level}"));
+    }
+    fs::create_dir_all(&parent).unwrap();
+    // One level past MAX_DISCOVERY_DEPTH: the main walk only runs lookahead here.
+    let locked = parent.join("z_locked_dir_name");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("extra.rs"), "pub fn extra() {}\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    let outcome = discovery::discover_workspace_files(dir.path(), &mut out);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(out.is_empty(), "unexpected files: {out:?}");
+    assert!(
+        !outcome.reasons.is_empty(),
+        "unreadable subtree beyond depth cap must not confirm a clean scan: {outcome:?}"
+    );
+    let note = outcome.notes().join("\n");
+    assert!(note.contains("partial workspace scan"), "{note}");
+    assert!(
+        !note.contains("z_locked_dir_name")
+            && !note.contains("level0")
+            && !note.contains("extra.rs"),
+        "note leaked path: {note}"
+    );
+    if euid() != 0 {
+        assert!(
+            outcome.reasons.contains(&discovery::StopReason::Unreadable),
+            "expected unreadable lookahead subtree beyond depth cap: {outcome:?}"
+        );
+        assert!(note.contains("reason=unreadable"), "{note}");
+    }
+}
+
 #[test]
 fn context_endpoint_reports_unavailable_before_first_xray_then_returns_latest_snapshot() {
     let dir = TempDir::new();
