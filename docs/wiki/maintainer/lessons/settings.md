@@ -1,7 +1,7 @@
 # 教训：设置和变量
 
 ## cfg-01 新增 KIANA_ 变量要登记，公开的还要更新 doctor 快照
-- 适用：`crates/*/src/**/*.rs`、`crates/kiana-config/src/settings/env_registry.rs`
+- 适用：`crates/*/src/**/*.rs`、`crates/kiana-config/src/settings/**`
 - 原因：登记表是用户查变量的唯一入口。漏了一个，三个测试一起红，要等半小时才知道
 - 证据：`5d33eb9a`、`0c1eb522`、`90f53718`、`07b0376e`、`9447cec2`、`2d3f5ba5`、`e38b17ca`、`43d53f61`
 - 例子：`0c1eb522` 上跑 `python3 scripts/check_settings_lists.py --root .`，报 `KIANA_UI_TOKEN 没有登记`
