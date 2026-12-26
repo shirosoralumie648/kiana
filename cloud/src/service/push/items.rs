@@ -52,6 +52,8 @@ pub(super) fn clean_items(raw: &str) -> Vec<Value> {
     values.iter().filter_map(clean_item).collect()
 }
 
+/// Record what was handled and drop it from the items still waiting to be
+/// shown, or the browser would announce an approval that is already done.
 pub(super) async fn store_resolved(
     db: &D1Database,
     desk: &str,
@@ -59,10 +61,13 @@ pub(super) async fn store_resolved(
     patch: &Map<String, Value>,
 ) -> Api<()> {
     let patch = kiana_json::stringify_native(&Value::Object(patch.clone()));
+    let keep = item_key();
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET resolved=CASE WHEN resolved_at<? THEN ? ELSE json_patch(resolved,?) END,
-            resolved_at=? WHERE desk=? AND expires_at>?",
+            resolved_at=?,items=(SELECT json_group_array(json(value))
+              FROM json_each(items) WHERE {keep} NOT IN (SELECT key FROM json_each(?)))
+            WHERE desk=? AND expires_at>?",
             table.name()
         );
         run(
@@ -73,6 +78,7 @@ pub(super) async fn store_resolved(
                 patch.as_str().into(),
                 patch.as_str().into(),
                 ms(at),
+                patch.as_str().into(),
                 desk.into(),
                 ms(at),
             ],
@@ -111,6 +117,32 @@ pub(super) async fn clear_resolved(
     Ok(())
 }
 
+/// Items stay until the browser fetches them, so a later revision adds to
+/// what is still waiting instead of replacing it. The newest 20 are kept.
+pub(super) fn waiting_items() -> &'static str {
+    "(SELECT json_group_array(json(value)) FROM (
+        SELECT value FROM (SELECT value,0 AS age FROM json_each(?)
+          UNION ALL SELECT value,1 FROM json_each(items))
+        GROUP BY value ORDER BY min(age),value LIMIT 20))"
+}
+
+/// A ticket that needs review again is no longer handled. Without this the
+/// next wake would close the new notification as an already finished one.
+pub(super) async fn reopen(db: &D1Database, desk: &str, items: &[Value]) -> Api<()> {
+    let items = kiana_json::stringify_native(&json!(items));
+    let key = item_key();
+    for table in [Table::Legacy, Table::Device] {
+        let sql = format!(
+            "UPDATE {} SET resolved=(SELECT json_group_object(key,json(value))
+              FROM json_each(resolved) WHERE key NOT IN (SELECT {key} FROM json_each(?)))
+            WHERE desk=? AND resolved<>'{{}}'",
+            table.name()
+        );
+        run(db, &sql, &[items.as_str().into(), desk.into()]).await?;
+    }
+    Ok(())
+}
+
 fn item_key() -> &'static str {
     "(json_extract(value,'$.kind') || ':' || json_extract(value,'$.ticketId') || coalesce(':' || json_extract(value,'$.requestId'),''))"
 }
@@ -127,9 +159,9 @@ pub(super) async fn prune_deferred(
         let keep = item_key();
         let sql = format!(
             "UPDATE {} SET deferred=json_set(deferred,
-              '$.items',(SELECT coalesce(json_group_array(json(value)),'[]')
+              '$.items',json((SELECT json_group_array(json(value))
                 FROM json_each(deferred,'$.items')
-                WHERE {keep} NOT IN (SELECT value FROM json_each(?))),
+                WHERE {keep} NOT IN (SELECT value FROM json_each(?)))),
               '$.urgent',CASE
                 WHEN EXISTS (SELECT 1 FROM json_each(deferred,'$.items')
                   WHERE {keep} NOT IN (SELECT value FROM json_each(?))

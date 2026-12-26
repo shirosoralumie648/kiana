@@ -229,3 +229,18 @@ test('点开非法或缺失工单时退回家管页面并通知已打开的页�
   await fresh.click({tab:'history'});
   assert.deepEqual(fresh.opened,['/pm#history']);
 });
+
+test('常用设备登录过期后，额度和公告提醒随管家通知一起到',async()=>{
+  const service=loadService({push:{enabled:true,event:null,notice:true,quota:true,items:[]}});
+  await service.push();
+  assert.deepEqual(service.shown.map(n=>n.tag),['kiana-notices','kiana-quota']);
+  await service.click(service.shown[0].data);
+  await service.click(service.shown[1].data);
+  assert.deepEqual(service.opened,['/notices','/usage']);
+
+  const both=loadService({push:{enabled:true,event:'approval',quota:true,items:[
+    {kind:'approval',ticketId:'task-1',requestId:'ask-1'}
+  ]}});
+  await both.push();
+  assert.deepEqual(both.shown.map(n=>n.tag),['kiana-quota','kiana-work-approval-task-1-ask-1']);
+});

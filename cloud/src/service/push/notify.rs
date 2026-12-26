@@ -3,7 +3,9 @@
 use super::device::Table;
 use super::filter::{self, Prefs};
 pub(super) use super::items::clean_items;
-use super::items::{clear_resolved, item, prune_deferred, safe_token, store_resolved};
+use super::items::{
+    clear_resolved, item, prune_deferred, reopen, safe_token, store_resolved, waiting_items,
+};
 use super::*;
 use kiana_pm_core::{Desk, State};
 use serde_json::Map;
@@ -150,22 +152,23 @@ async fn defer_urgent(
     let at = now();
     let fresh = kiana_json::stringify_native(&json!({"urgent": event, "items": items}));
     let items = kiana_json::stringify_native(items);
+    let waiting = waiting_items();
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET
             deferred=CASE WHEN deferred_until IS NOT NULL AND deferred_until>? THEN
               json_object('urgent',CASE WHEN ?='approval' OR json_extract(deferred,'$.urgent')='approval'
                 THEN 'approval' ELSE ? END,
-                'items',(SELECT json_group_array(json(value)) FROM (
+                'items',json((SELECT json_group_array(json(value)) FROM (
                   SELECT value FROM json_each(deferred,'$.items')
-                  UNION SELECT value FROM json_each(?)))) ELSE ? END,
+                  UNION SELECT value FROM json_each(?))))) ELSE ? END,
             deferred_until=CASE WHEN deferred_until IS NOT NULL AND deferred_until>?
                 THEN max(deferred_until,?) ELSE ? END,
             event=CASE WHEN ?='approval' OR (deferred_until IS NOT NULL AND deferred_until>?
                 AND json_extract(deferred,'$.urgent')='approval') THEN 'approval' ELSE ? END,
             urgent=CASE WHEN ?='approval' OR (deferred_until IS NOT NULL AND deferred_until>?
                 AND json_extract(deferred,'$.urgent')='approval') THEN 'approval' ELSE ? END,
-            urgent_until=0,items=?,revision=?,delivered_count=0
+            urgent_until=0,items={waiting},revision=?,delivered_count=0
             WHERE desk=? AND expires_at>? AND revision<?",
             table.name()
         );
@@ -210,10 +213,11 @@ async fn immediate_urgent(
     let at = now();
     let items = kiana_json::stringify_native(items);
     let mut targets = Vec::new();
+    let waiting = waiting_items();
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?,delivered_count=0,
-            items=?,ticket_hint=?
+            items={waiting},ticket_hint=?
             WHERE desk=? AND expires_at>? AND revision<?
             RETURNING endpoint,session_digest,{} AS trusted",
             table.name(),
@@ -253,9 +257,11 @@ async fn immediate_accepted(
     let at = now();
     let items = kiana_json::stringify_native(items);
     let mut targets = Vec::new();
+    let waiting = waiting_items();
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
-            "UPDATE {} SET event='accepted',revision=?,delivered_count=?,items=?,ticket_hint=?
+            "UPDATE {} SET event='accepted',revision=?,delivered_count=?,
+            items={waiting},ticket_hint=?
             WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=?
             RETURNING endpoint,session_digest,{} AS trusted",
             table.name(),
@@ -387,6 +393,10 @@ pub(in crate::service) async fn notify(
     if !patch.is_empty() {
         store_resolved(&db, &desk, at, &patch).await?;
         prune_deferred(&db, &desk, at, &patch).await?;
+    }
+    // Only a review can come back under the same key; approvals have new ids.
+    if filtered.iter().any(|signal| signal.kind == "review") {
+        reopen(&db, &desk, &urgent_items).await?;
     }
     if resolved {
         clear_resolved(&db, &desk, after, waiting(after), reviewing(after)).await?;

@@ -50,6 +50,16 @@ test('trusted push device survives expired login and stops on revoke', {timeout:
 
   // 重新登录的浏览器可以向常用设备发一条测试通知。
   const browser=await f.browser();
+  // 常用设备也能开关额度提醒，不再说它没订阅。
+  const both={cookie:browser.cookie+'; '+pushCookie};
+  const quota='/api/usage/quota/push';
+  assert.equal((await (await f.send(quota,both)).json()).enabled,false);
+  const opted=await f.send(quota,{...both,method:'PUT',data:{enabled:true}});
+  assert.equal(opted.status,200,await opted.clone().text());
+  assert.equal((await opted.json()).enabled,true);
+  assert.equal((await (await f.send(quota,both)).json()).enabled,true);
+  // 没订阅过的浏览器仍要先开通知。
+  assert.equal((await f.send(quota,{cookie:browser.cookie,method:'PUT',data:{enabled:true}})).status,409);
   const testRes=await post({cookie:browser.cookie+'; '+pushCookie},{test:true});
   assert.equal(testRes.status,200,await testRes.clone().text());
   const testBody=await testRes.json();

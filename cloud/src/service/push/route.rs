@@ -431,6 +431,11 @@ async fn status(
         )
         .await;
     }
+    let alerts = if wake {
+        device::take_alerts(db, selection).await?
+    } else {
+        device::Alerts::default()
+    };
     let items = item
         .as_ref()
         .map_or_else(Vec::new, |row| notify::clean_items(&row.items));
@@ -458,6 +463,8 @@ async fn status(
         "failureCount": item.as_ref().map_or(0, |s| s.failure_count),
         "trusted": selection.table == Table::Device,
         "test": test,
+        "quota": alerts.quota,
+        "notice": alerts.notice,
     });
     if !wake && let Some(map) = body.as_object_mut() {
         let prefs = filter::load(db, desk).await?;

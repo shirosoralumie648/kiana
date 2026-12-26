@@ -183,13 +183,15 @@ fn deferred_sql(table: Table) -> String {
         urgent=json_extract(deferred,'$.urgent'),
         event=json_extract(deferred,'$.urgent'),
         urgent_until=?,
-        items=(SELECT json_group_array(json(value)) FROM (
-            SELECT value FROM json_each({name}.deferred,'$.items')
+        items=(SELECT json_group_array(json(value)) FROM (SELECT value FROM (
+            SELECT value,0 AS age FROM json_each({name}.deferred,'$.items')
             UNION ALL
-            SELECT json_object('kind','accepted','ticketId',value)
+            SELECT json_object('kind','accepted','ticketId',value),1
             FROM json_each({name}.pending)
             WHERE typeof(value)='text' AND {name}.due_at<=?
-        )),
+            UNION ALL
+            SELECT value,2 FROM json_each({name}.items)
+        ) GROUP BY value ORDER BY min(age),value LIMIT 20)),
         delivered_count=CASE WHEN due_at<=? THEN
             (SELECT count(*) FROM json_each({name}.pending)) ELSE delivered_count END,
         pending=CASE WHEN due_at<=? THEN '{{}}' ELSE pending END,
@@ -207,8 +209,12 @@ fn pending_sql(table: Table) -> String {
     format!(
         "UPDATE {name} SET event='accepted',due_at=NULL,
         delivered_count=(SELECT count(*) FROM json_each({name}.pending)),
-        items=coalesce((SELECT json_group_array(json_object('kind','accepted','ticketId',value))
-            FROM json_each({name}.pending) WHERE typeof(value)='text'),'[]'),
+        items=(SELECT json_group_array(json(value)) FROM (SELECT value FROM (
+            SELECT json_object('kind','accepted','ticketId',value) AS value,0 AS age
+            FROM json_each({name}.pending) WHERE typeof(value)='text'
+            UNION ALL
+            SELECT value,1 FROM json_each({name}.items)
+        ) GROUP BY value ORDER BY min(age),value LIMIT 20)),
         pending='{{}}'
         WHERE desk=? AND expires_at>? AND due_at<=?
         RETURNING endpoint,session_digest,{} AS trusted",
