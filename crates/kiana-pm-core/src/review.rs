@@ -3,6 +3,7 @@
 //! without rewriting the original ticket's record.
 use super::store::valid_id;
 use super::*;
+use crate::conversation::Draft;
 
 struct HandoffRow {
     criterion: String,
