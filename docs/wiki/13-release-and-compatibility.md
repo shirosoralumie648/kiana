@@ -98,7 +98,7 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 ## Kiana IDE 的构建与发布
 
-独立 IDE 的 [ide.yml](../../.github/workflows/ide.yml) 运行在 Linux x86_64、Apple Silicon、Intel Mac 和 Windows x86_64，产物为 `.deb`、两种架构的 `.dmg` 和 `.exe`，每份配套 `.sha256`。先构建 CLI、`kiana-env` 和 Node-API 桥接，再通过 `ide/` 的锁定输入组装 Code - OSS 安装包，运行包格式检查和已安装窗口的多项目 Host 回归。Linux 还核对 Debian 依赖和跨终端审批。分支构建产物在 `kiana-ide-package-<平台>` 中。
+独立 IDE 的 [ide.yml](../../.github/workflows/ide.yml) 运行在 Linux x86_64、Apple Silicon、Intel Mac 和 Windows x86_64，PR 上[没改到 IDE 或打包时只跑 Linux](10-engineering-operations.md#只改文档时跑什么)，产物为 `.deb`、两种架构的 `.dmg` 和 `.exe`，每份配套 `.sha256`。先构建 CLI、`kiana-env` 和 Node-API 桥接，再通过 `ide/` 的锁定输入组装 Code - OSS 安装包，运行包格式检查和已安装窗口的多项目 Host 回归。Linux 还核对 Debian 依赖和跨终端审批。分支构建产物在 `kiana-ide-package-<平台>` 中。
 
 构建新候选时，[release.yml](../../.github/workflows/release.yml) 用 `workflow_call` 把候选提交的 SHA 传给 `ide.yml`。候选核验任务收集四份安装包和摘要文件，检查格式和逐包 SHA-256，并写入综合发布清单。复用同一提交的有效候选时，也复用其中的 IDE 文件。正式发布随 CLI 和 VSIX 一起生成构建证明。[已有的 v0.1.0](#首版发布记录) 仍只有当时的附件。各平台依赖和签名现状见[维护说明](../../ide/README.md)，下载与安装见[用户指南](user/kiana-ide.md)。
 
