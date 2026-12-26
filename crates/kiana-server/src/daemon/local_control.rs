@@ -259,6 +259,7 @@ impl LocalControl {
                 "session.prompt"
                     | "session.compact"
                     | "session.handoff"
+                    | "session.recover"
                     | "session.interrupt"
                     | "focus.use"
                     | "focus.release"

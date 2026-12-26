@@ -400,7 +400,7 @@ impl Ui {
             }
             before.push(t.ink(Blue, &format!("{label}/detach 移除")));
         }
-        if self.picker.is_none() && rows >= 9 {
+        if self.picker.is_none() && rows >= 9 && self.interruption.is_none() {
             let candidates = self.path_cap(rows);
             self.queue.paint(
                 self.stash.as_ref(),

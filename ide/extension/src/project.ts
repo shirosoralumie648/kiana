@@ -7,6 +7,7 @@ import {
   Host,
   HostError,
   asMessage,
+  type Interruption,
   displayArgs,
   withTurnUsage,
   reviewable,
@@ -70,6 +71,7 @@ export class Project {
   // A message that never ran. The panel puts it back into the input box.
   private unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
   private unsentCount = 0;
+  private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
   private waiting: Waiting | undefined;
   private lastEntry: string | undefined;
@@ -294,6 +296,47 @@ export class Project {
     this.render();
   }
 
+  // 非模态询问上次中断任务的处理方式；切会话后旧弹窗不再执行，冲突时不盲重试。
+  private notifyInterruption(view: Snapshot) {
+    const interruption = view.interruption;
+    if (!interruption || this.disposed) return;
+    const key = view.session_id + ':' + interruption.last_message;
+    if (this.notifiedInterruption === key) return;
+    this.notifiedInterruption = key;
+    void this.runRecoverPrompt(view, interruption);
+  }
+
+  private async runRecoverPrompt(view: Snapshot, interruption: Interruption) {
+    const picked = await vscode.window.showInformationMessage(
+      '上次任务意外中断，要如何处理？',
+      '继续',
+      '重新来',
+      '不用了',
+    );
+    if (!picked || this.disposed || this.snapshot?.session_id !== view.session_id) return;
+    const host = this.host;
+    if (!host?.ready || host !== this.host) return;
+    const action = picked === '继续' ? 'continue' : picked === '重新来' ? 'restart' : 'discard';
+    try {
+      const result = await host.recover(view, action, interruption);
+      if (this.disposed || this.snapshot?.session_id !== view.session_id) return;
+      await this.refresh();
+      if (action === 'restart') {
+        this.giveBack(result.draft ?? interruption.original, 'agent');
+      }
+    } catch (err) {
+      if (err instanceof HostError && ['E_CONFLICT', 'E_SESSION_BUSY', 'E_NOT_FOUND'].includes(err.code)) {
+        await this.refresh();
+        this.failure = '会话状态已变化，请重新核对后再选择恢复操作。';
+        this.render();
+        void vscode.window.showInformationMessage(this.failure);
+      } else {
+        this.error = reason(err);
+        this.render();
+      }
+    }
+  }
+
   // The panel empties its input box as soon as the user presses send.
   private async submit(text: string) {
     if (!text.trim()) return;
@@ -354,6 +397,7 @@ export class Project {
         seq: view.watermark_seq,
       });
       this.render();
+      this.notifyInterruption(view);
     } finally {
       this.refreshing = false;
       if (this.requested) {

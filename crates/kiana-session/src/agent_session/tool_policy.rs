@@ -64,6 +64,12 @@ impl Core {
             Ok(allow) => allow,
             Err(result) => return Some(result),
         };
+        if parent_tool_call_id.is_none()
+            && let Some(reason) =
+                self.interrupted_repeat_block(&context.tool_call.name, &context.args.get())
+        {
+            return Some(blocked_tool_result(reason));
+        }
 
         let pre_extension_args = context.args.get();
         let provenance_parent = parent_tool_call_id.clone();
@@ -99,6 +105,12 @@ impl Core {
         if let Some(reason) = self.check_pm_call(&context) {
             return Some(blocked_tool_result(reason));
         }
+        if provenance_parent.is_none()
+            && let Some(reason) =
+                self.record_tool_dispatch(&context.tool_call.id, &context.tool_call.name)
+        {
+            return Some(blocked_tool_result(reason));
+        }
 
         // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
         // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
@@ -115,11 +127,6 @@ impl Core {
         &self,
         context: &BeforeToolCallContext,
     ) -> Result<bool, BeforeToolCallResult> {
-        if self.repeated_interrupted_operation(&context.tool_call.name, &context.args.get()) {
-            return Err(blocked_tool_result(
-                "This operation was already completed or may have run before interruption. Do not repeat it. Verify the current result with a read-only check or ask the user.".into(),
-            ));
-        }
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
         if let Some(reason) = self.outer_tool_confinement_refusal(&request) {
             return Err(blocked_tool_result(reason));
@@ -850,9 +857,22 @@ impl Core {
                 Some(reason)
             }
             PermissionDecision::Ask { prompt, reason } => {
-                return self
+                let call_id = tool_call.map(|(id, _)| id);
+                if let Some(id) = call_id
+                    && let Err(error) = self.record_approval_wait(id, "begin")
+                {
+                    return Some(error);
+                }
+                let outcome = self
                     .ask_tool_permission(engine, request, prompt, reason, tool_call, signal)
                     .await;
+                if let Some(id) = call_id
+                    && let Err(error) = self.record_approval_wait(id, "end")
+                    && outcome.is_none()
+                {
+                    return Some(error);
+                }
+                return outcome;
             }
         }?;
         Some(self.permission_denied_message(request, refusal).await)

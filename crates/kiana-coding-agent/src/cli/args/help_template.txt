@@ -34,6 +34,7 @@
   --thinking <level>             指定推理强度
   --approve / --no-approve       仅本次信任或忽略项目资源
   --offline                      关闭启动时的联网操作
+  --recover <mode>              Resume or dismiss the interrupted task from -c
   --ephemeral                    仅在内存保留凭据和会话状态
 
 {bold_open}Work{bold_close}

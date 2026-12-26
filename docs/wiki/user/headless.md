@@ -55,7 +55,20 @@ ACP 启动命令中省略位置提示词和 `@文件`，并省略 `--input-forma
 ## Continuity 与交互命令
 
 除 `--serve` 的本地主机默认值外，无头模式和三语言 SDK 默认关闭 continuity。可在配置中显式启用所需分项。
-`--continue` 选择上一次会话。在 `-p` 或 JSON 输出模式，Kiana 只执行本次显式提供的输入；历史中断会写一条提示到 stderr。要核对之前运行的动作，在原项目进入 [Agent 终端的恢复界面](interactive-mode.md#恢复中断的任务)。
+`--continue` 选择上一次会话。在 `-p` 或 JSON 输出模式（未指定 `--recover`），Kiana 只执行本次显式提供的输入（`--continue -p "新指令"` 只为新指令运行，不重放中断尾部，也不启动 cron），历史中断会在 stderr 写一条 `Previous task was interrupted. No automatic replay. Open the interactive session to review it.`。要交互选择继续、取回草稿或忽略，在原项目进入 [Agent 终端的恢复界面](interactive-mode.md#恢复中断的任务)。
+
+不带 `--recover` 时，stdin 不是 TTY 会读尽整个流（读到 EOF）并拼进初始输入（规则见下文 [stdin](#stdin)）；若管道写端一直不关闭，进程会等 stdin EOF 才开始运行。传了 `--recover` 则完全不读 stdin、不等 EOF。
+
+### `--recover` 脚本恢复
+
+脚本或自动化任务可以用 `kiana --continue --recover continue` 或 `kiana --continue --recover discard` 显式处理中断任务。
+
+- 取值只接受 `continue` 和 `discard`（`restart` 只改编辑框草稿、不启动模型，仅交互终端与 RPC 支持），且必须同时传 `--continue` 或 `-c`。`--recover` 隐含非交互模式，不要求再写 `-p`。
+- `--recover` 从不读取 stdin（管道打开但不关闭也不会阻塞），并忽略管道里的文字，不把它拼进提示词。与 `--help` 一起给出合法的 `--recover`（如 `kiana --recover continue --help`）正常打印帮助并退出 `0`；`--version` 同理退出 `0`。但 `--recover` 自身参数错误（如 `--recover bogus --help` 或重复指定）仍退出 `2`。
+- 以下参数错误在读取 stdin、打开会话或调用模型之前失败：退出码为 `2`（不是 `1` 或 `5`），stdout 为 0 字节，stderr 含 `Error` 与 `--recover`，模型请求为 0，磁盘零写入：非法值或重复 `--recover`、缺少 `--continue`、与 `--resume`/`-r`、`--session`/`--session-id`、`--fork`、`--worktree`、`--ephemeral`、`--serve`/`--serve-control`、`@文件`、位置消息、`--input-format stream-json`、`--mode rpc`/`--mode acp`/`--acp`、`--settings -`、`--api-key-stdin` 同时使用。
+- 无事可做的 `--recover discard`（当前没有待恢复中断，或已经 discard 过）和无事可做的 `--recover continue`（没有待恢复中断）：退出 `0`，stderr 为空（不写中断警告，也不启动 cron），`.jsonl` 字节不变，模型调用为 0。stdout 按输出格式输出：默认 `text` 为 0 字节；`--output-format json` 和 `--output-format stream-json` 都输出恰好一行紧凑 ResultObject JSON 并带一个 `\n`（不写 session 头或事件行），含 `"type":"result"`、`"result":""`、`"num_turns":0` 以及当前会话 `session_id`。
+- `--recover discard` 遇到待恢复中断时：幂等追加一条 `DISMISSED` 记录（数据为上次消息 id 字符串），不调用模型、不发请求，按上面无事可做的 stdout 规则输出并以 `0` 退出。
+- `--recover continue` 遇到待恢复中断时：先核对步骤状态并装载续跑守卫、按正常上下文继续上次任务（提示词与交互模式「继续」一致），随后完全走常规无头输出、权限与退出码路径。需要 Ask 审批的操作若未加 `--yes` 会按普通无头权限拒绝处理（不会因为没有交互界面而崩溃，也不会自动放行）；已完成与结果未知的写入/命令同样受「先核对、不盲目重做」守卫约束。若准备续跑时会话持久化失败，退出 `1`，stderr 以 `Error` 开头说明原因，模型请求为 0。
 
 `/restore` 是启用 checkpoints 后可用的文本模式恢复入口。
 

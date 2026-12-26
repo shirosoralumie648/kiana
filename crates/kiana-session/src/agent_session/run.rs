@@ -560,6 +560,8 @@ impl Core {
                 "Cannot start a run: {refusal}"
             )));
         }
+        self.ensure_thinking_level_entry()
+            .map_err(AgentSessionError::other)?;
         self.run_sequence.fetch_add(1, Ordering::SeqCst);
         // 第 11 周后半：execution claim 是 per-run 的。会话构造时已经取得首个 claim；
         // 每次 run 结束（成功/失败/取消）都会在下面释放并发布 Terminal 事件，因此后续

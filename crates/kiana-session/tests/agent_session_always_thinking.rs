@@ -349,8 +349,13 @@ async fn all_default_paths_honor_always_thinking_setting() {
         append_user_message(&mut manager);
         let manager = SessionManager::open(path, None, Some(&fixture.cwd)).unwrap();
         let resumed = open_session(&fixture, manager, None, None).await.session;
+        let before_open = std::fs::read(path).unwrap();
         assert_eq!(resumed.thinking_level(), Off, "resume without saved effort");
-        assert_eq!(saved_thinking_levels(&resumed), ["off"]);
+        assert!(
+            saved_thinking_levels(&resumed).is_empty(),
+            "cold open must not backfill thinking level to disk"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before_open);
 
         resumed.set_thinking_level(High, Default::default());
         let second = reasoning_model(&fixture, SECOND_MODEL);

@@ -4,6 +4,7 @@
 //! 启动校验用 `CliExit` 返回失败。模式处理器返回退出码，无界面及守护进程路径负责恢复 stdout。
 
 mod application;
+mod recover;
 use application::dispatch_mode;
 
 use super::background::{
@@ -322,6 +323,7 @@ async fn initialize_mode_input(
         && !parsed.api_key_stdin
         && !stream_input
         && !settings_from_stdin
+        && parsed.recover.is_none()
     {
         match read_piped_stdin().await {
             // TS: `promptConfirm` 的 `rl.close()` 已经关闭 stdin；之后调用 `readPipedStdin`
@@ -437,6 +439,13 @@ mod unified;
 use interactive::run_interactive_mode;
 
 async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
+    if dispatch.parsed.recover.is_some() {
+        return recover::run(dispatch).await;
+    }
+    run_headless_mode_inner(dispatch).await
+}
+
+async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult<i32> {
     let ModeDispatch {
         app_mode,
         runtime,

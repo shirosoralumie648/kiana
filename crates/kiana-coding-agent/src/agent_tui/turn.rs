@@ -132,6 +132,7 @@ impl Ui {
                 {
                     self.notifier.approval(&self.session);
                     self.dialogs.push_back(dialog);
+                    self.pause_auto_resume(true);
                 } else if let Some(reply) = self
                     .events
                     .answer(&json!({"id":msg["id"],"error":"unsupported"}))
@@ -139,6 +140,7 @@ impl Ui {
                     rpc.send(&reply).await?;
                 }
             } else if method == "serverRequest/resolved" {
+                self.pause_auto_resume(true);
                 self.dialogs.retain(|d| d.id != msg["params"]["requestId"]);
             } else {
                 if method == "turn/completed" {

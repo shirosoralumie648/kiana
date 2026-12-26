@@ -7125,6 +7125,70 @@
           "x-open-variant": true
         }
       ]
+    },
+    "SessionRecover": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "expected_focus_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expected_last_message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "session_id",
+        "action",
+        "expected_focus_epoch",
+        "expected_last_message",
+        "idempotency_key"
+      ],
+      "additionalProperties": false
+    },
+    "SessionRecoverResult": {
+      "type": "object",
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "action": {
+          "type": "string"
+        },
+        "has_images": {
+          "type": "boolean"
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "turn_id": {
+          "type": "string"
+        },
+        "draft": {
+          "type": "string"
+        },
+        "last_message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "accepted",
+        "action",
+        "has_images",
+        "applied"
+      ],
+      "additionalProperties": false
     }
   },
   "oneOf": [

@@ -51,11 +51,30 @@ export type Frame = {
     aborted?: boolean;
   };
 };
+export type Interruption = {
+  v: number;
+  last_message: string;
+  user_id: string;
+  original: string;
+  has_images: boolean;
+  partial?: string | null;
+  steps?: { tool: string; state: string; summary: string }[];
+};
+export type RecoverResult = {
+  accepted: boolean;
+  action: string;
+  has_images: boolean;
+  applied: boolean;
+  turn_id?: string | null;
+  draft?: string | null;
+  last_message?: string | null;
+};
 export type Snapshot = {
   session_id: string;
   watermark_seq: number;
   incomplete: boolean;
   planning?: Planning;
+  interruption?: Interruption | null;
   focus: { resolution: string; focus_epoch?: number };
   active_turn: { turn_id: string; conversation_scope: object } | null;
   approvals: { binding: { approval_id: string }; status: string; decision_seq: number }[];
@@ -131,6 +150,7 @@ export class HostError extends Error {
       (
         {
           E_CONFLICT: '操作状态已变化，可能已在另一端处理。请查看最新结果。',
+          E_SESSION_BUSY: '当前仍有任务正在处理。',
           E_CAPABILITY_DENIED: '当前权限不允许此操作。',
           E_NOT_FOUND: '操作已结束或资源已移除。',
           E_UNAVAILABLE: 'Host 暂时不可用。',
@@ -479,6 +499,16 @@ export class Host {
       text,
       attachments: [],
       expected_focus_epoch: view.focus.focus_epoch ?? 0,
+      idempotency_key: randomUUID(),
+    });
+  }
+  recover(view: Snapshot, action: 'continue' | 'discard' | 'restart', interruption: Interruption) {
+    if (!this.ready || !interruption.last_message) throw new HostError('E_CONFLICT');
+    return this.rpc<RecoverResult>('session.recover', {
+      session_id: view.session_id,
+      action,
+      expected_focus_epoch: view.focus.focus_epoch ?? 0,
+      expected_last_message: interruption.last_message,
       idempotency_key: randomUUID(),
     });
   }

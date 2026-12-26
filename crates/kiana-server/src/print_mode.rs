@@ -444,6 +444,18 @@ impl From<PrintSignal> for crate::signal::SignalKind {
     }
 }
 
+/// `--recover` 无中断任务可恢复时输出的一行 `ResultObject`（Text 模式为 `None`）。
+pub fn session_recover_noop_line(mode: PrintOutputMode, session_id: String) -> Option<String> {
+    if matches!(mode, PrintOutputMode::Text) {
+        return None;
+    }
+    let mut line = panel_result(session_id, String::new(), None).to_json_line();
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    Some(line)
+}
+
 /// 信号对应的退出码：SIGTERM 143、SIGHUP 129。
 #[doc(hidden)]
 pub fn print_signal_exit_code(signal: PrintSignal) -> i32 {
