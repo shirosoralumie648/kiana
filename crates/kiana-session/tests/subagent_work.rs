@@ -21,7 +21,7 @@ use kiana_session::acceptance::AcceptanceStatus;
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::subagent::{
     MemoryWorkStore, RunId, SubagentRuntimeOptions, WorkAcceptancePolicy, WorkClock, WorkEvent,
-    WorkEventKind, WorkEventSink, WorkId, WorkOptions, WorkPlanId,
+    WorkEventKind, WorkEventSink, WorkId, WorkOptions, WorkPlanId, WorkTerminal,
 };
 use serde_json::json;
 
@@ -210,6 +210,118 @@ async fn spawn_subagent_with_work_end_to_end() {
                 .is_some_and(|plan| plan.0 == "plan-7")),
             "every event must carry the Work's planId: {events:?}"
         );
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn spawn_subagent_with_work_reports_loop_guard_failure() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            tools: Some(vec![shell_tool()]),
+            ..Default::default()
+        })
+        .await;
+        harness
+            .session
+            .set_permission_rules(vec![PermissionRule::tool("bash", RuleDecision::Allow)]);
+        let mut responses = Vec::new();
+        for _ in 0..6 {
+            responses.push(tool_call_message("bash", json!({"command": "echo loop"})));
+        }
+        responses.push(text_message("never reached"));
+        harness.set_responses(responses);
+
+        let definition = builtin_agent_definitions()
+            .into_iter()
+            .find(|definition| definition.name == "general-purpose")
+            .expect("builtin general-purpose");
+        let sink = Arc::new(CollectingSink::default());
+        let work_options = WorkOptions {
+            work_id: Some(WorkId(8)),
+            run_id: Some(RunId::new("run-8")),
+            event_sink: Some(sink.clone()),
+            store: Some(Arc::new(MemoryWorkStore::new())),
+            clock: Some(Arc::new(FixedClock(1_700_000_000_000))),
+            ..Default::default()
+        };
+        let work = harness
+            .session
+            .spawn_subagent_with_work(
+                definition,
+                SubagentRuntimeOptions::default(),
+                "loop on the same command",
+                None,
+                work_options,
+            )
+            .await
+            .expect("work run");
+
+        assert_eq!(work.result.terminal.status(), "failed");
+        match &work.result.terminal {
+            WorkTerminal::Failed { error, stop_reason } => {
+                assert_eq!(stop_reason.as_deref(), Some("loop_capped"), "{error}");
+                assert!(error.contains("loopDetected"), "{error}");
+            }
+            other => panic!("expected failed work terminal, got {other:?}"),
+        }
+        let events = sink
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let last = events.last().expect("events");
+        assert!(
+            matches!(&last.event, WorkEventKind::Terminal { status } if status == "failed"),
+            "{events:?}"
+        );
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn spawn_subagent_with_work_reports_empty_answer_failure() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        harness.set_responses(vec![text_message(""), text_message("")]);
+
+        let definition = builtin_agent_definitions()
+            .into_iter()
+            .find(|definition| definition.name == "general-purpose")
+            .expect("builtin general-purpose");
+        let sink = Arc::new(CollectingSink::default());
+        let work_options = WorkOptions {
+            work_id: Some(WorkId(9)),
+            run_id: Some(RunId::new("run-9")),
+            event_sink: Some(sink.clone()),
+            store: Some(Arc::new(MemoryWorkStore::new())),
+            clock: Some(Arc::new(FixedClock(1_700_000_000_000))),
+            ..Default::default()
+        };
+        let work = harness
+            .session
+            .spawn_subagent_with_work(
+                definition,
+                SubagentRuntimeOptions::default(),
+                "answer without text",
+                None,
+                work_options,
+            )
+            .await
+            .expect("work run");
+
+        assert_eq!(work.result.terminal.status(), "failed");
+        match &work.result.terminal {
+            WorkTerminal::Failed { error, stop_reason } => {
+                assert_eq!(stop_reason.as_deref(), Some("error"), "{error}");
+                assert!(error.contains("没有给出结果"), "{error}");
+            }
+            other => panic!("expected failed work terminal, got {other:?}"),
+        }
 
         harness.cleanup();
     })

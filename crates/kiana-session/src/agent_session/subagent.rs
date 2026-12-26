@@ -128,6 +128,7 @@ impl AgentSession {
         context.thinking_level = Some(self.thinking_level());
         context.get_api_key = self.core.agent.get_api_key();
         context.shared_budget = self.core.agent.budget();
+        context.loop_guard = resume_api::parent_loop_guard_config(&self.core.agent);
         context.output_language = Some(self.output_language());
         self.core.flush_pending_tool_refresh();
         (context.custom_tools, context.bundled_extension_tools) = self.core.subagent_tool_names();
@@ -600,7 +601,6 @@ impl AgentSession {
     ) -> Result<crate::subagent::WorkRunOutcome, crate::subagent::SubagentError> {
         use crate::subagent::work::{SystemWorkClock, WorkClock, WorkResult, new_run_id};
         use crate::subagent::work_store::{WorkFinish, WorkRecord, WorkState};
-
         if let Some(refusal) = self.execution_refusal() {
             return Err(crate::subagent::SubagentError::Agent {
                 message: format!("Cannot start a run: {refusal}"),

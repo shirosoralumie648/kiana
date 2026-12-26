@@ -180,7 +180,7 @@ You are a read-only code review subagent. Report concrete problems with file pat
 | `mcpServers` | string 或数组 | 空 | 已解析保存，子代理运行时不挂载 |
 | `hooks` | JSON | 无 | 已原样保存，子代理运行时不执行 |
 | `skills` | string 或 string[] | 空 | 只在 system prompt 里列出技能名，**不加载技能正文** |
-| `maxTurns` | 正整数 | 无 | 超过后写 `failed` + `turn_capped` 并中止 |
+| `maxTurns` | 正整数 | 30 | 超过后写 `failed` + `turn_capped` 并中止；快到上限（剩余约 2 轮）时提醒一次收尾，错误里附最后一条非空结论 |
 | `memory` | `user`/`project`/`local` | 无 | 已解析，子代理运行时不消费记忆 |
 | `background` | bool | `false` | 已解析，但不会自动转成后台任务（见“后台任务与通知”） |
 | `isolation` | `shared`/`worktree`/`cow-clone` | `shared` | 工作区隔离模式 |
@@ -242,6 +242,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - `model`：父会话当前模型；`model: inherit` 使用它。
 - `project_context` 是父会话系统提示指令的快照。所有子代理（包括自定义助手）的 system prompt 开头都会先注入 `<environment>` 段（当前工作目录、日期 `YYYY-MM-DD`、操作系统与架构），再接原助手提示词，原内容不改动。子代理默认将 `project_context` 追加到自己的系统提示，`omitClaudeMd: true` 时跳过整段。按需子目录指令保留在父会话的请求 overlay 中。[项目指令](project-instructions.md#子目录与子代理)
 - `provider_capabilities`：默认全 false；`AgentSession` 当前没有声明 prompt cache 能力。
+- `loop_guard`：父会话当前防死循环配置的快照；子助手据此新建独立 `LoopGuard`，父会话没有配置时用默认配置，显式 `enabled=false` 时保持关闭。
 
 ### 入口方法
 
@@ -285,7 +286,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 
 `stop_reason` 说明提前结束的原因，可取 `token_capped`、`turn_capped`、`cost_capped`、`time_capped`、`loop_capped`、`model_length_capped`、`permission_denied` 或 `error`。例如 token 预算耗尽时终态是 `failed`，`stop_reason` 是 `token_capped`。工作流运行明细另有诊断值 `budget_declined`，表示执行者失败且最近一次请求被预算准入检查拒绝。
 
-成功结果的文本按以下优先级产生：yield 装配输出的 JSON 字符串 → 最后一条 assistant 文本 → `"completed"`。
+成功结果的文本按以下优先级产生：yield 装配输出的 JSON 字符串 → 最后一条 assistant 文本。两者都没有时不会兜底成 `"completed"`：运行时会追问一次结论，仍为空则写 `failed` + `error`，错误文本包含“没有给出结果”、执行步数与读过的文件。
 
 `acceptance` 支持 `file:<path> exists`、`file:<path> non-empty`、`file:<path> json-valid`、[`file:<path> json-exact:<JSON>`](agent-and-work.md#让验收检查-json-内容)、`file:<path> csv-columns:[...]`、`file_written:<path>`、`tests_passed:<command>` 等 criterion；无法用代码判定的条目会记为 `unverified`，criteria 为空时报告也是显式的 `unverified`，不会静默通过。
 
@@ -304,6 +305,14 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - 失败的提交不会写进装配状态：下一次提交从上一次成功的 label 继续，不会把错误内容重复 append。
 - 模型结束回合时 runner 会调用最终校验（`finish()`）：`required` 字段缺失或 schema 不合法时子代理终态为 `failed`，不会把半成品当成功。只区分“从未调用 yield”（回退到最后一条 assistant 文本）与“调用过但结果不完整”（判失败）。
 - 最终装配结果放入 `SubagentRunOutcome.output`，并序列化进 `terminal.result`（文本走 `kiana-json`，与 `JSON.stringify` 的数字/键序一致）。
+
+## 防死循环、轮数上限与结果收尾
+
+- **继承防死循环**：子助手使用和主对话相同的 loop guard 规则，启动时从父会话继承 `LoopGuardConfig`；父会话没有配置时使用默认配置，父会话显式关闭（`enabled=false`）时保持关闭。每个子助手创建独立的 `LoopGuard` 实例，不与父会话共享计数。
+- **轮数上限**：`maxTurns` 缺省为 30，助手定义里可以覆盖。剩余约 2 轮且尚未提醒过时，运行时会提醒助手收尾并交回已查到的内容；`maxTurns=1` 不会因此多发一轮。超过上限时终态为 `failed`、`stop_reason` 为 `turn_capped`，错误文本保留 `maxTurns limit (N) exceeded` 前缀并附最后一条非空 assistant 结论（没有留下文字时明确说明）。
+- **空结果不写成功**：最后一条 assistant 文本为空时，运行时会追问一次结论；仍然为空则终态为 `failed`、`stop_reason` 为 `error`，错误文本包含“没有给出结果”、执行步数/轮数以及读过的文件（按读取工具参数里的路径去重并限量）。不再用 `"completed"` 兜底。
+- **四种未完成情况可区分**：被防死循环硬停写 `failed` + `loop_capped`，到达轮数上限写 `failed` + `turn_capped`，空结果写 `failed` + `error` 并带“没有给出结果”，超时写 `timed_out`。都不写成成功。
+- **父会话收到失败回执**：`task` 工具返回的结果 `is_error=true` 时，在原有 `task failed: ... (stop reason: ...)` 之后追加“结果不完整：可以自己接着做，或者缩小范围后重新派一次。”，并保留 `status`/`terminal` 等 details。
 
 ## 权限继承与收窄
 
@@ -328,7 +337,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - Kiana **没有**为子代理提供内建并发上限、排队、重试或公平调度。每个 `SubagentRuntime` 是独立实例，宿主可以并发驱动多个；`sidechain_id` 用来区分同一父会话下的并行子代理。
 - `SubagentRuntimeOptions.depth` 是元数据，直接子代理为 1；代码没有强制最大嵌套深度，也没有把子代理创建能力放进子代理工具池，因此运行时不会自动产生“孙代理”。
 - 取消通过 `CancellationToken` 传入 `spawn_subagent` / `run_subagent`；触发后中止当前 run，终态为 `cancelled`。
-- `maxTurns` 在每个 turn 开始时计数，超过后写 `failed` + `turn_capped` 并中止。
+- `maxTurns` 缺省为 30，在每个 turn 开始时计数；快到上限时提醒一次收尾，超过后写 `failed` + `turn_capped` 并中止，错误保留 `maxTurns limit (N) exceeded` 前缀并附最后一条非空 assistant 结论。
 - token 预算按输入、输出、缓存读、缓存写四项累计；预算耗尽写 `failed` + `token_capped`，并中止 run。
 - 没有自动超时定时器：`SubagentRuntime::timeout()` 和 `timed_out` / `polling_timed_out` 终态存在，但需要宿主或后台任务层显式调用。
 - `fork` 字段当前只参与 prompt cache 共享判定，不会把父 transcript 前缀复制进子会话。prompt cache 共享还要求显式 `share_prompt_cache=true` 且 provider 声明 `prompt_cache=true`；`AgentSession` 构造的父上下文没有声明该能力，因此通过 `spawn_subagent` 实际不会开启。
