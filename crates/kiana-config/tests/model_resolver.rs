@@ -1231,10 +1231,11 @@ async fn configured_default_is_never_silently_replaced_when_catalog_missing() {
     // 家族模板按同系列最新已知型号取：同系列两条中取新版本。
     let older = builtin_chat("anthropic", "claude-opus-5-1");
     let newer = builtin_chat("anthropic", "claude-opus-5-6");
+    let candidates = [older, newer.clone()];
     let template = kiana_config::models::model_family::family_thinking_template(
         "anthropic",
         "claude-opus-5-99",
-        &[older, newer.clone()],
+        &candidates,
     );
     assert_eq!(template.map(|m| m.id.as_str()), Some(newer.id.as_str()));
 }
