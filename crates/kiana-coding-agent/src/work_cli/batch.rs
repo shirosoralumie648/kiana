@@ -4,6 +4,7 @@
 //! directly required source directories selected by the host for this launch.
 
 use super::*;
+use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_core::config::{ENV_AGENT_DIR, ENV_SESSION_DIR, offline_override_enabled};
 use kiana_session::personal_home::portfolio::{BatchStep, inspect, review_batch};
 use std::process::Stdio;
@@ -188,6 +189,41 @@ fn project_process(
     child
 }
 
+/// 每次派活都重新读取项目当前设置里的默认渠道和模型，改了设置不用重启
+/// 执行者，下一张单就用新模型。读不到或没设置时不传，交给子进程按原逻辑解析。
+fn default_model_args(job: &Job<'_>, agent: &Path, no_config: bool) -> Vec<String> {
+    let (Some(cwd), Some(agent)) = (job.path.to_str(), agent.to_str()) else {
+        return Vec::new();
+    };
+    let trusted = !has_trust_requiring_project_resources(cwd)
+        || matches!(ProjectTrustStore::new(agent).get(cwd), Ok(Some(true)));
+    let settings = SettingsManager::create_with_policy_and_options(
+        cwd,
+        agent,
+        SettingsLoadPolicy {
+            read_only: true,
+            skip_user_project_local: no_config,
+        },
+        SettingsManagerCreateOptions {
+            project_trusted: Some(trusted),
+        },
+    );
+    let provider = settings.get_default_provider();
+    let model = settings.get_default_model();
+    match (
+        provider.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(provider), Some(model)) => vec![
+            "--provider".to_owned(),
+            provider.to_owned(),
+            "--model".to_owned(),
+            model.to_owned(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 fn take_process(
     job: &Job<'_>,
     exe: &Path,
@@ -197,6 +233,9 @@ fn take_process(
 ) -> tokio::process::Command {
     let mut child = project_process(&job.path, exe, agent, custom, no_config, false);
     child.args(["work", "take", job.id, "--pm-expect", &job.step.review_key]);
+    for arg in default_model_args(job, agent, no_config) {
+        child.arg(arg);
+    }
     for source in &job.sources {
         child.arg("--source-dir").arg(source);
     }

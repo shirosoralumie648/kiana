@@ -158,6 +158,9 @@ struct Progress {
     tool_calls: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operations: Option<activity::Operations>,
+    // 失败原因只记录固定类别，不记录上游原始报错。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason_code: Option<String>,
 }
 
 impl Receipt {
@@ -169,6 +172,9 @@ impl Receipt {
             && WorkLifecycle::parse(&self.lifecycle).is_some_and(|s| s.as_str() == self.lifecycle)
             && self.progress.as_ref().is_none_or(|p| {
                 p.operations.as_ref().is_none_or(|o| o.valid(self.evidence))
+                    && p.reason_code
+                        .as_deref()
+                        .is_none_or(kiana_pm_core::reasons::is_known)
                     && p.workspace_revision
                         .as_deref()
                         .is_none_or(crate::receipt::valid_revision)

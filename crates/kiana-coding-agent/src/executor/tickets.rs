@@ -208,13 +208,21 @@ pub(super) fn verdict(config: &Config, entry: &Entry, interrupted: Option<&str>)
         let _ = portfolio::cancel(&config.root, ticket);
         error = error.or(Some("project_did_not_claim"));
     }
+    let reason_code = row
+        .and_then(|r| r["receipt"]["progress"]["reasonCode"].as_str())
+        .filter(|code| kiana_pm_core::reasons::is_known(code));
     let receipt = row.filter(|r| r["receipt"].is_object()).map(|r| {
         let receipt = &r["receipt"];
         let progress = &receipt["progress"];
-        json!({"workId":receipt["workId"],"runId":receipt["runId"],
+        let mut receipt = json!({"workId":receipt["workId"],"runId":receipt["runId"],
             "phase":receipt["phase"],"evidence":receipt["evidence"],
             "checks":progress["checks"],"toolCalls":progress["toolCalls"],
-            "checkResults":progress["checkResults"],"revision":progress["revision"]})
+            "checkResults":progress["checkResults"],"revision":progress["revision"]});
+        // 只转发已知的固定原因类别，不转发进度里的任何原始报错文本。
+        if let Some(code) = reason_code {
+            receipt["reasonCode"] = json!(code);
+        }
+        receipt
     });
     let result = WorkResult {
         ticket_id: ticket.clone(),
@@ -235,6 +243,7 @@ pub(super) fn verdict(config: &Config, entry: &Entry, interrupted: Option<&str>)
             MeshTaskStatus::Failed
         },
         output: Some(json!(result)),
-        error_message: (!accepted).then(|| error.unwrap_or("needs_review").to_owned()),
+        error_message: (!accepted)
+            .then(|| error.or(reason_code).unwrap_or("needs_review").to_owned()),
     }
 }

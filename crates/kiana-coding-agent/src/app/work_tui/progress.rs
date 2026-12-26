@@ -216,6 +216,21 @@ pub(super) fn ticket_text(t: &Value, log: bool) -> String {
         ));
         rows.push(format!("候选版本  {}", value(&p["workspaceRevision"])));
     }
+    // 失败原因只显示固定中文文案，不显示上游原始报错或项目内容。
+    let reason = t["reason"].as_str().map(str::to_owned).or_else(|| {
+        [
+            t["reasonCode"].as_str(),
+            receipt["reasonCode"].as_str(),
+            p["reasonCode"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(kiana_pm_core::reasons::label)
+        .map(str::to_owned)
+    });
+    if let Some(reason) = &reason {
+        rows.push(format!("原因  {reason}"));
+    }
     if t["state"] == "needs_review" || t["state"] == "failed" {
         rows.push("请检查项目记录中的拒绝、澄清或故障原因。重试会创建新的派工卡。".into());
     }
