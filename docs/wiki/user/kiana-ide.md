@@ -68,11 +68,17 @@ if ((Get-FileHash -Algorithm SHA256 $package.FullName).Hash -ne $expected) { thr
 
 ## 使用项目的 Python 和 Node
 
-在受信任的本机项目里，内置 Agent 的 Bash 和 PowerShell 命令会从实际启动目录逐级查找项目根内的环境。运行 `pytest`、`python` 或 `pip` 时使用最近的 `.venv`。运行 `node`、`npm` 或 `npx` 时，`.nvmrc` 可指定版本，如 `18` 或 `v22.15.0`。数字前缀会选择已安装的最高匹配版本。缺少所需环境时，这些 Agent 命令会返回提示，需要先修好环境或明确指定解释器。已启动的命令使用启动时选定的环境。
+受信任项目打开时，Kiana 会从当前目录逐级向上读到项目根目录，只读取声明文件得出“项目环境”，供 Agent 的 Bash 和 PowerShell、内置终端、语言服务以及 Host 启动的项目进程共用。运行 `pytest`、`python` 或 `pip` 时使用最近的 `.venv`；运行 `node`、`npm` 或 `npx` 时，`.nvmrc` 可指定版本，如 `18` 或 `v22.15.0`，`package.json` 的 `engines.node` 也会参与匹配。命令在哪个目录执行，就用那个目录向上找到的环境；仓库里多个子项目各自有 `.venv` 时互不干扰。`source .venv/bin/activate && pytest` 这类复合命令同样使用项目环境，审批按上一节的规则处理。
 
-从本地 Host 打开的沙箱终端会应用同一解析结果，在终端开头显示已选择的运行时或需要修复的声明。终端启动后若从一个子项目切换到另一个，请从新的目录重新打开终端，以切换环境。独立的编辑器终端仍使用编辑器的终端设置。
+识别的声明包括：
 
-Kiana 只检查 `.venv` 的标准布局和简短的 `.nvmrc` 声明。现有命令审批继续生效。显式解释器路径和复合命令由用户按原方式控制，其余环境管理器和 LSP 配置沿用各自的设置。
+- Python：`.venv`（带 `pyproject.toml` / `poetry.lock` / `uv.lock` 标记时标注 uv 或 Poetry 来源）、Conda `environment.yml` / `environment.yaml`、`.python-version`、`.tool-versions`、`mise.toml` / `.mise.toml`。
+- Node：`.nvmrc`、`package.json` 的 `engines.node`、`.tool-versions`、`mise.toml` / `.mise.toml`。
+- Rust、Go、Java：`rust-toolchain.toml` / `rust-toolchain`、`go.mod`、`.java-version`、`.sdkmanrc`、`pom.xml`、`build.gradle` / `build.gradle.kts`，以及 asdf / mise 配置。
+
+只有一个明确结果时直接使用，状态栏显示当前运行时；点击状态栏或运行命令面板的“Kiana 查看和选择项目环境”可以查看详情。同一要求匹配到多个已安装版本时，会弹出一次选择并记住到项目的 `.kiana/project-environment.json`。声明的版本本机没有安装时会明确提示，相关命令不会悄悄改用系统版本。切换环境后，新启动的命令立即生效，已经在执行的命令不受影响。Agent 会收到当前项目环境的简短说明，减少自行猜测路径。
+
+Kiana 只检查声明文件和 `.venv` 的标准布局，不执行项目里的脚本。发现 `.envrc` 时只显示提示和只读预览，不会自动执行或加载其中的变量；`.env` 的内容不会自动进入模型上下文、状态栏摘要或日志。未受信任的项目不会读取项目环境，也不会执行项目目录里的程序或改变环境。独立编辑器的普通终端仍使用编辑器自己的终端设置。
 
 ## 让终端处理同一项审批
 

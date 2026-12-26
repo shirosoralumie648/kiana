@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::layers::ConfigLayers;
-use kiana_core::project_environment::{NodeEnvironment, ProjectEnvironment};
+use kiana_core::project_environment::ProjectEnvironment;
 use kiana_session::agent_session::sandbox_config::{
     SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs, SandboxResolveSource,
     resolve_sandbox,
@@ -132,7 +132,7 @@ impl LaunchPlan {
             }
         }
         let inherited = std::env::var_os("PATH");
-        if self.environment.python.is_none() && self.environment.node.is_none() {
+        if !self.environment.has_runtime() {
             if let Some(path) = inherited {
                 command.env("PATH", path);
             }
@@ -143,34 +143,14 @@ impl LaunchPlan {
                 .map_err(io::Error::other)?;
             command.env("PATH", path);
         }
-        if let Some(python) = &self.environment.python {
-            command.env("VIRTUAL_ENV", &python.root);
+        for (key, value) in self.environment.env_overrides() {
+            command.env(key, value);
         }
         Ok(command)
     }
 
     pub(super) fn environment_summary(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if self.environment.python.is_some() {
-            lines.push("Python · .venv".into());
-        }
-        if let Some(NodeEnvironment::Installed { version, .. }) = &self.environment.node {
-            lines.push(format!("Node · {version}"));
-        }
-        let node_warning = self
-            .environment
-            .node
-            .as_ref()
-            .and_then(NodeEnvironment::problem);
-        for warning in self
-            .environment
-            .python_problem
-            .iter()
-            .chain(node_warning.iter())
-        {
-            lines.push(format!("Runtime warning · {warning}"));
-        }
-        lines
+        self.environment.summary_lines()
     }
 }
 

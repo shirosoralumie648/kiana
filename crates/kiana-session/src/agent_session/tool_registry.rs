@@ -39,6 +39,7 @@ impl Core {
 
     pub(super) fn update_dynamic_prompt_sections(&self, sections: &mut IndexMap<String, String>) {
         self.update_output_language_section(sections);
+        self.update_project_environment_section(sections);
         if let Some(memory) = &self.memory {
             if let Some(index) = memory.system_prompt_index() {
                 sections.insert("memory".into(), index);
@@ -57,6 +58,29 @@ impl Core {
             sections.shift_insert(0, "git_status".to_string(), snapshot);
         } else {
             sections.shift_remove("git_status");
+        }
+    }
+
+    pub(super) fn update_project_environment_section(
+        &self,
+        sections: &mut IndexMap<String, String>,
+    ) {
+        let trusted = self.settings_manager.is_project_trusted();
+        let text = if trusted {
+            let workspace = std::path::PathBuf::from(self.workspace_execution_cwd());
+            let cwd = self.bash_cwd_for_spawn();
+            kiana_core::project_environment::ProjectEnvironment::resolve(&workspace, &cwd, true)
+                .prompt_section()
+        } else {
+            None
+        };
+        match text {
+            Some(text) => {
+                sections.insert("project_environment".into(), text);
+            }
+            None => {
+                sections.shift_remove("project_environment");
+            }
         }
     }
 

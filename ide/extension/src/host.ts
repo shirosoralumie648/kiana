@@ -78,6 +78,25 @@ export type Setting = {
   options?: { label: string; description: string; value: string; disabled: boolean }[];
 };
 export type Settings = { version: number; values: { editor: Setting[] } };
+export type EnvironmentChoice = {
+  runtime: string;
+  id: string;
+  label: string;
+  source: string;
+  version?: string | null;
+  root: string;
+  bin: string;
+};
+export type ProjectEnvironment = {
+  trusted: boolean;
+  cwd: string;
+  summary: string[];
+  problems: string[];
+  choices: EnvironmentChoice[];
+  selection_required: boolean;
+  envrc_present: boolean;
+  envrc_preview?: string | null;
+};
 export type Approval = {
   approval_id: string;
   decision_seq: number;
@@ -141,6 +160,8 @@ export class HostError extends Error {
           E_MODEL_DISCOVERY: '无法拉取模型，请检查网络、地址和认证，或手动填写模型 ID。',
           E_MODEL_NOT_FOUND: '没有找到该模型。请先保存模型配置。',
           E_MODEL_CONFIG_UNREADABLE: '无法读取 models.json，请先检查配置文件。',
+          E_WORKSPACE_UNTRUSTED: '信任此工作区后才能查看或修改项目环境。',
+          E_INVALID_ENV_CHOICE: '这个运行时环境选择不可用，请重新识别后再选。',
         } as Record<string, string>
       )[code] ?? 'Host 未能完成此操作。请刷新后重试。',
     );
@@ -390,6 +411,23 @@ export class Host {
   async project<T>(route: string, body?: object): Promise<T> {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     return (await (await this.request('/api/v1/spaces/' + this.space + '/' + route, body)).json()) as T;
+  }
+  async environment(cwd = '') {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = cwd ? '?cwd=' + encodeURIComponent(cwd) : '';
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/environment' + query)
+    ).json()) as ProjectEnvironment;
+  }
+  async selectEnvironment(runtime: string, choice: string | null, cwd = '') {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/environment/select', {
+        runtime,
+        choice,
+        cwd,
+      })
+    ).json()) as ProjectEnvironment;
   }
   async writes(since = 0) {
     type Write = {
