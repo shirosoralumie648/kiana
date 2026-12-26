@@ -86,7 +86,7 @@ fn network_decision_is_bound_to_the_complete_live_call() {
     let args = json!({"query":"one & two", "limit":5});
     events.event(&json!({"type":"tool_execution_start","toolCallId":"s",
         "toolName":"web_search","args":args}));
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     request["args"] = args.clone();
     let packet = events.event(&request);
     assert_eq!(packet[0]["method"], "item/network/requestApproval");
@@ -103,12 +103,12 @@ fn mcp_decision_requires_exact_server_tool_and_arguments_once() {
         "id":"m","toolName":"mcp__issue__write","args":{"id":3}});
     let start = json!({"type":"tool_execution_start","toolCallId":"s",
         "toolName":"mcp__issue__write","args":{"id":4}});
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     events.event(&start);
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     request["args"] = start["args"].clone();
     request["toolName"] = json!("mcp__Issue__write");
-    assert_eq!(events.event(&request)[0]["cancelled"], true);
+    assert_eq!(events.event(&request)[0]["unavailable"], true);
     request["toolName"] = start["toolName"].clone();
     let packet = events.event(&request);
     assert_eq!(packet[0]["method"], "item/mcp/requestApproval");
@@ -137,7 +137,7 @@ fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
     assert_eq!(packet[0]["params"]["itemId"], "edit1");
     assert_eq!(
         events.answer(&json!({"id":"r","result":{"decision":"decline"}})),
-        Some(cancelled("r"))
+        Some(json!({"type":"extension_ui_response","id":"r","value":"Reject"}))
     );
 }
 
@@ -166,7 +166,7 @@ fn unmatched_malformed_or_broader_approvals_are_cancelled() {
     let mut events = running();
     let mut request = shell(&mut events, "echo hello");
     request["args"]["command"] = json!("echo something else");
-    assert_eq!(events.event(&request), vec![cancelled("r")]);
+    assert_eq!(events.event(&request), vec![unavailable("r")]);
     assert!(
         events
             .answer(&json!({"id":"r","result":{"decision":"accept"}}))
@@ -182,7 +182,7 @@ fn unmatched_malformed_or_broader_approvals_are_cancelled() {
         events.event(&json!({"type":"tool_execution_end","toolCallId":"command1","isError":true}));
     assert_eq!(failed[0]["params"]["item"]["status"], "declined");
     let old = json!({"type":"extension_ui_request","id":"t","method":"select","title":"Permission required\nTool: bash\nCommand: echo …","options":["Allow once","Reject"]});
-    assert_eq!(events.event(&old), vec![cancelled("t")]);
+    assert_eq!(events.event(&old), vec![unavailable("t")]);
 }
 
 #[test]
@@ -364,4 +364,75 @@ fn unbacked_memory_claim_is_flagged_and_real_write_is_not() {
     events.start("thread", "turn3");
     let normal = completed_text(&mut events, "我已经记住了这道题的解法。");
     assert!(!normal.contains("本轮没有成功的记忆写入"));
+}
+
+#[test]
+fn outside_read_approvals_cover_four_tools_and_distinct_outcomes() {
+    for name in ["read", "grep", "find", "ls"] {
+        let mut events = running();
+        let args = json!({"path":"/outside/dir/a.txt"});
+        events.event(
+            &json!({"type":"tool_execution_start","toolCallId":"t1","toolName":name,"args":args}),
+        );
+        let request = json!({"type":"extension_ui_request","method":"permission_card","id":"r",
+            "toolName":name,"args":args,"cwd":"/repo","decisionReason":"outside workspace",
+            "allowSession":true,"readDirectory":"/outside/dir","readMentioned":true});
+        let packet = events.event(&request);
+        assert_eq!(packet[0]["method"], "item/read/requestApproval", "{name}");
+        assert_eq!(packet[0]["params"]["readDirectory"], "/outside/dir");
+        assert_eq!(packet[0]["params"]["readMentioned"], true);
+        let once = events
+            .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+            .unwrap();
+        assert_eq!(once["value"], "Allow once");
+        assert_eq!(once["cancelled"], Value::Null);
+
+        events.event(&request);
+        let dir = events
+            .answer(
+                &json!({"id":"r","result":{"decision":"acceptForSession","readDirectory":true}}),
+            )
+            .unwrap();
+        assert_eq!(dir["value"], "Allow read directory");
+
+        events.event(&request);
+        let reject = events
+            .answer(&json!({"id":"r","result":{"decision":"decline"}}))
+            .unwrap();
+        assert_eq!(reject["value"], "Reject");
+        assert!(reject.get("cancelled").is_none());
+
+        events.event(&request);
+        let esc = events
+            .answer(&json!({"id":"r","error":{"message":"cancelled"}}))
+            .unwrap();
+        assert_eq!(esc["cancelled"], true);
+        assert!(esc.get("unavailable").is_none());
+    }
+}
+
+#[test]
+fn overridden_read_tools_use_generic_card_with_full_arguments() {
+    for name in ["read", "grep", "find", "ls"] {
+        let mut events = running();
+        let args = json!({"file_path":"/outside/secret.txt","limit":5});
+        events.event(
+            &json!({"type":"tool_execution_start","toolCallId":"t1","toolName":name,"args":args}),
+        );
+        let request = json!({"type":"extension_ui_request","method":"permission_card","id":"r",
+            "toolName":name,"builtin":false,"args":args,"cwd":"/repo",
+            "decisionReason":"custom tool requires approval",
+            "allowSession":true,"readDirectory":"/outside","readMentioned":true});
+        let packet = events.event(&request);
+        assert_eq!(packet[0]["method"], "item/tool/requestApproval", "{name}");
+        assert_eq!(packet[0]["params"]["tool"], name);
+        assert_eq!(packet[0]["params"]["arguments"], args);
+        assert_eq!(packet[0]["params"]["readDirectory"], Value::Null);
+        assert_eq!(packet[0]["params"]["readMentioned"], Value::Null);
+        let once = events
+            .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+            .unwrap();
+        assert_eq!(once["value"], "Allow once");
+        assert_eq!(once["cancelled"], Value::Null);
+    }
 }

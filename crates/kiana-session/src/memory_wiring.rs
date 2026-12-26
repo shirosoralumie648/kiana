@@ -1336,6 +1336,7 @@ impl SessionMemoryGate {
                     "name": intent.name,
                 }),
                 builtin: false,
+                remote: false,
                 reason: Some("memory write".to_string()),
             };
             match self.engine.evaluate(&permission) {
@@ -1705,6 +1706,7 @@ impl MemoryToolExecute {
             GateResolution::NeedsApproval { reason } => {
                 let card = PermissionCardRequest {
                     tool_name: "memory".to_string(),
+                    builtin: false,
                     args: json!({
                         "scope": request.scope.as_str(),
                         "source": request.source.as_str(),
@@ -1722,6 +1724,8 @@ impl MemoryToolExecute {
                         Vec::new()
                     },
                     dangerous: false,
+                    read_directory: None,
+                    read_mentioned: false,
                 };
                 let ctx = Arc::clone(ctx);
                 let choice = crate::agent_session::run_on_session_thread(async move {
@@ -1754,7 +1758,11 @@ impl MemoryToolExecute {
                                 .unwrap_or_else(|| "memory approval was cancelled".to_string()),
                         })
                     }
-                    None | Some(PermissionCardChoice::AllowSessionPrefix(_)) => Err(MemoryError::PermissionDenied {
+                    None
+                    | Some(
+                        PermissionCardChoice::AllowSessionPrefix(_)
+                        | PermissionCardChoice::AllowReadDirectory,
+                    ) => Err(MemoryError::PermissionDenied {
                         reason: "memory write requires interactive approval, but no UI is available; allow this source via memory.writes.autoApproveSources or disable memory.writes.requireApproval".to_string(),
                     }),
                 }

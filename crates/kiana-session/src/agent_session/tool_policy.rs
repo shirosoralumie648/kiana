@@ -5,6 +5,7 @@ mod confinement;
 mod direct;
 mod pm;
 mod prompt;
+mod read_prompt;
 
 use super::*;
 use crate::provenance::{ToolCapture, WorkspaceProvenanceTracker};
@@ -462,7 +463,7 @@ impl Core {
                 let path = args.get("path").and_then(JsonValue::as_str).unwrap_or(".");
                 request.paths = vec![remote.permission_path(path)];
             }
-            return request;
+            return request.with_remote();
         }
         let cwd = if builtin {
             kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())

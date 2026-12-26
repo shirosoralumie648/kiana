@@ -464,6 +464,7 @@
     "native.approval.worker_command": "Team member requests command approval",
     "native.approval.file": "File change approval",
     "native.approval.mcp": "MCP tool approval · {{tool}}",
+    "native.approval.tool": "Tool approval · {{tool}}",
     "native.approval.search": "Web search approval",
     "native.approval.fetch": "Web fetch approval",
     "native.approval.danger": "High risk · {{title}}",

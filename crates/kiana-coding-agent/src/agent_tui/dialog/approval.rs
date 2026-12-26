@@ -78,6 +78,7 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
     }
     match raw {
         "write is outside the workspace" => "将写入工作区以外的文件。",
+        "read is outside the workspace" => "将读取工作区以外的路径。",
         "write targets a protected subdirectory (.git/.kiana)" => "将写入受保护的目录（.git 或 .kiana）。",
         "write analysis is incomplete, so the target cannot be proven to be inside the workspace" => "无法确认所有写入路径都在工作区内。",
         "shell command is dangerous or its analysis is incomplete; it cannot be proven to stay inside the workspace" => "命令可能有危险或无法完整分析，无法确认操作范围仅限工作区。",
@@ -95,6 +96,7 @@ pub(super) struct Scope {
     request: Option<PermissionRequest>,
     pub(super) editing: bool,
     pub(super) invalid: bool,
+    pub(super) read_directory: Option<String>,
 }
 
 impl Scope {
@@ -112,6 +114,18 @@ impl Scope {
         } else {
             json!({"label":locale.text("native.approval.once"),"description":locale.text("native.approval.once_detail")})
         }];
+        if let Some(dir) = source["readDirectory"].as_str().filter(|d| !d.is_empty())
+            && source["worker"] != true
+            && source["dangerous"] != true
+            && source["builtin"] != false
+        {
+            self.read_directory = Some(dir.to_owned());
+            return vec![
+                json!({"label":"只读这个文件","description":"仅允许本次读取这个目标，不记住授权"}),
+                json!({"label":"本会话可以读这个文件夹","description":format!("本次会话内读取 {dir} 下的文件不再询问；切换权限档位或退出会清除")}),
+                json!({"label":locale.text("native.approval.decline"),"description":locale.text("native.approval.decline_detail")}),
+            ];
+        }
         if source["allowSession"] == true && source["worker"] != true && source["dangerous"] != true
         {
             let request = PermissionRequest::from_tool_call(
@@ -260,6 +274,9 @@ impl Dialog {
             let choice = self.selected;
             let mut result = match choice {
                 0 if end > 0 => json!({"decision":"accept"}),
+                1 if end == 2 && self.scope.read_directory.is_some() => {
+                    json!({"decision":"acceptForSession","readDirectory":true})
+                }
                 1 if end == 2 => json!({"decision":"acceptForSession"}),
                 _ => json!({"decision":"decline"}),
             };
@@ -315,6 +332,28 @@ impl Dialog {
         context.extend(lines);
         context
     }
+}
+
+pub(super) fn read_action(
+    p: &Value,
+    source: &Value,
+    cwd: &str,
+) -> Option<(String, String, String)> {
+    let tool = p["tool"].as_str()?;
+    let target = p["arguments"]["path"].as_str().unwrap_or(".");
+    let op = match tool {
+        "grep" | "find" => format!(
+            "{target}\n{}",
+            kiana_json::js_object::stringify(&p["arguments"])
+        ),
+        _ => target.to_owned(),
+    };
+    let header = if p["readMentioned"] == true || source["readMentioned"] == true {
+        format!("你提到的文件 · {tool}")
+    } else {
+        format!("读取工作区外路径 · {tool}")
+    };
+    Some((header, p["cwd"].as_str().unwrap_or(cwd).to_owned(), op))
 }
 
 #[cfg(test)]
