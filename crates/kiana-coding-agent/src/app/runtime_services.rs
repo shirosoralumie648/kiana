@@ -175,6 +175,13 @@ fn runtime_resource_options(
     }
 }
 
+pub(super) fn remote_workspace_enabled(args: &Args) -> bool {
+    args.remote.is_some()
+        && crate::cli::args::remote_availability_error(args).is_none()
+        && !args.help
+        && args.list_models.is_none()
+}
+
 fn runtime_extensions(
     captures: &mut CreateRuntimeCaptures,
     cwd: &str,
@@ -215,6 +222,9 @@ fn runtime_extensions(
             ) => Err(reason),
         }
     });
+    // `--remote` sessions run read/grep on the remote host, so web_fetch must not
+    // advertise client-local saved files; mirror `connect_remote_workspace`.
+    let remote_workspace = remote_workspace_enabled(&captures.parsed);
     let mut extension_factories: Vec<InlineExtension> =
         std::mem::take(&mut captures.extension_factories)
             .into_iter()
@@ -245,6 +255,7 @@ fn runtime_extensions(
                     {
                         runtime.search_config = config.into();
                     }
+                    runtime.remote_workspace = remote_workspace;
                     crate::web::web_tools_extension_with_runtime(runtime)
                 }
                 _ => extension,

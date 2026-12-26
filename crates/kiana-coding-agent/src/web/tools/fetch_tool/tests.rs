@@ -16,7 +16,10 @@ use super::budget::{FetchRunConfig, PageRunContext, fit_head_tail, fit_prefix, p
 use super::page_body::*;
 use super::persist::*;
 use super::relevance::{RelevanceResult, relevant_excerpts};
-use super::trailer::{InlineRenderMeta, PromptNote, render_trailer};
+use super::trailer::{
+    InlineRenderMeta, PromptNote, continuation_trailer, fit_trailer_lines, render_trailer,
+    trailer_fit_bounds, trim_excerpt_prefix, whole_line_prefix,
+};
 use super::*;
 
 const FETCH_URL: &str = "https://93.184.216.34/extraction";
@@ -414,6 +417,112 @@ async fn web_fetch_extraction_saves_octet_stream_in_a_temp_subdirectory() {
     assert_eq!(directory.parent(), Some(std::env::temp_dir().as_path()));
     assert_eq!(path.extension().unwrap(), "bin");
     assert_eq!(contents, bytes);
+}
+
+#[tokio::test]
+async fn remote_workspace_long_page_skips_local_persistence_and_keeps_text_inline() {
+    let url = unique_url("remote-long");
+    let body = ascii_long_body(1);
+    let model = ScriptedExtraction::new([Ok("summary should not be used".to_string())]);
+    let entries = vec![(url.clone(), body, "text/plain")];
+    let mut rt = multi_rt(&entries, Some(model.clone()));
+    rt.remote_workspace = true;
+    let dir = tempfile::tempdir().expect("temp cwd");
+    let fb = tempfile::tempdir().expect("temp fallback");
+    let result = fetch_in_dirs(
+        rt,
+        dir.path(),
+        fb.path(),
+        std::slice::from_ref(&url),
+        Some("quantumsuperposition"),
+    )
+    .await;
+
+    assert_ne!(result.is_error, Some(true));
+    assert_inline_budget("remote long page", &result);
+    let text = result_text(&result);
+    assert!(text.contains("Full text was NOT saved to a file:"));
+    assert!(text.contains("remote workspace session"));
+    assert!(text.contains("Line 0000"));
+    assert!(!text.contains("read(path="));
+    assert!(!text.contains("grep(path="));
+    assert!(!text.contains("summary should not be used"));
+    let page = &result.details["pages"][0];
+    assert_eq!(page["bodyStatus"], "excerpts");
+    assert_eq!(page["extractionApplied"], false);
+    assert!(page.get("savedTextPath").is_none());
+    assert!(page.get("savedInWorkspace").is_none());
+    assert!(page.get("savedPath").is_none());
+    assert!(page.get("extractionDiagnostic").is_none());
+    assert!(
+        page["contentPersistenceError"]
+            .as_str()
+            .is_some_and(|error| error.contains("remote workspace"))
+    );
+    assert!(
+        page["content"]
+            .as_str()
+            .is_some_and(|content| content.starts_with("[Relevant excerpt:"))
+    );
+    assert!(model.calls.lock().unwrap().is_empty());
+    assert!(list_saved_files(dir.path()).is_empty());
+    assert!(list_saved_files(fb.path()).is_empty());
+}
+
+#[tokio::test]
+async fn remote_workspace_short_page_stays_full_without_saved_file_hints() {
+    let url = unique_url("remote-short");
+    let dir = tempfile::tempdir().expect("temp cwd");
+    let mut rt = fetch_runtime_for(&url, "text/plain", "short remote body");
+    rt.remote_workspace = true;
+    let result = run_fetch_in(rt, dir.path(), json!({"url": url, "prompt": "remote"})).await;
+
+    assert_ne!(result.is_error, Some(true));
+    let text = result_text(&result);
+    assert!(text.contains("short remote body"));
+    for forbidden in [
+        "read(path=",
+        "grep(path=",
+        "Full text was NOT saved to a file:",
+        "content_persistence_failed",
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden}");
+    }
+    let page = &result.details["pages"][0];
+    assert_eq!(page["bodyStatus"], "full");
+    assert_eq!(page["content"], "short remote body");
+    assert_eq!(page["extractionApplied"], false);
+    assert!(page.get("savedTextPath").is_none());
+    assert!(page.get("savedInWorkspace").is_none());
+    assert!(page.get("contentPersistenceError").is_none());
+    assert!(list_saved_files(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn remote_workspace_binary_skips_local_save_and_reports_error() {
+    let bytes = b"%PDF-1.7\n\x00\xff\n%%EOF\n";
+    let directory = tempfile::tempdir().expect("temporary binary directory");
+    let mut rt = fetch_runtime("application/pdf", bytes);
+    rt.binary_dir = Some(directory.path().to_path_buf());
+    rt.remote_workspace = true;
+    let result = run_prompted_fetch(rt).await;
+
+    assert_ne!(result.is_error, Some(true));
+    let text = result_text(&result);
+    assert!(text.contains("binary_persistence_failed"));
+    assert!(text.contains("remote workspace session"));
+    assert!(!text.contains("also saved to"));
+    let page = &result.details["pages"][0];
+    assert_eq!(page["mimeType"], "application/pdf");
+    assert_eq!(page["bodyStatus"], "binary");
+    assert!(page.get("savedPath").is_none());
+    assert!(
+        page["binaryPersistenceError"]
+            .as_str()
+            .is_some_and(|error| error.contains("remote workspace"))
+    );
+    assert!(list_saved_files(directory.path()).is_empty());
+    assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
 }
 
 #[tokio::test]
@@ -1155,6 +1264,7 @@ fn page_budget_multi_url_allocation_is_deterministic() {
     assert_eq!(b1.excerpt_chars, 13_918);
     assert_eq!(b1.content_tokens, 5_653);
     assert_eq!(b1.content_chars, 22_620);
+    assert!(!b1.compact);
 
     let b20 = PageBudget::for_batch(20);
     assert_eq!(b20.body_tokens, 180);
@@ -1163,6 +1273,7 @@ fn page_budget_multi_url_allocation_is_deterministic() {
     assert_eq!(b20.opening_chars, 288);
     assert_eq!(b20.content_tokens, 170);
     assert_eq!(b20.content_chars, 685);
+    assert!(b20.compact);
 
     let mut prev = PageBudget::for_batch(1);
     for n in 1..=20 {
@@ -1207,6 +1318,7 @@ fn page_budget_multi_url_allocation_is_deterministic() {
                 && b.content_chars > b.opening_chars
         );
         assert!(per_tokens <= TOTAL_INLINE_TOKEN_BUDGET / (n.saturating_sub(1).max(1) as u64));
+        assert_eq!(b.compact, n >= 3, "n={n} compact flag");
         assert!(b.body_tokens <= prev.body_tokens);
         assert!(b.body_chars <= prev.body_chars);
         assert!(b.content_tokens <= prev.content_tokens);
@@ -1437,6 +1549,7 @@ fn unsaved_details(body_status: &'static str) -> WebFetchPageDetails {
         extraction_diagnostic: None,
         saved_path: None,
         binary_persistence_error: None,
+        excerpt_prefix_len: 0,
         trailer: String::new(),
     }
 }
@@ -1861,6 +1974,82 @@ fn cjk_long_body(seed: usize) -> String {
     out
 }
 
+fn dense_ascii_long_body(seed: usize) -> String {
+    let mut out = String::new();
+    for i in 0..650 {
+        if i % 3 == 0 {
+            out.push_str(&format!(
+                "Line {i:04} quantumsuperposition detector calibration observation {seed} reading value\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "Line {i:04} ordinary engineering notes about build pipelines and module layout {seed} padding words\n"
+            ));
+        }
+    }
+    out
+}
+
+fn dense_cjk_long_body(seed: usize) -> String {
+    let mut out = String::new();
+    for i in 0..650 {
+        if i % 3 == 0 {
+            out.push_str(&format!(
+                "第{i}行 量子叠加 探测器校准观测记录 {seed} 读数\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "第{i}行 普通技术文档段落，介绍构建流程与模块设计细节 {seed}，没有特殊检索词。\n"
+            ));
+        }
+    }
+    out
+}
+
+fn long_fallback_path(root: &Path, segments: usize) -> PathBuf {
+    let mut fb = root.to_path_buf();
+    for _ in 0..segments {
+        fb.push("long-fallback-directory-segment-for-path-budget");
+    }
+    fs::create_dir_all(&fb).unwrap();
+    fb
+}
+
+fn assert_complete_read_line(text: &str, line_prefix: &str, label: &str) -> (usize, usize) {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(line_prefix))
+        .unwrap_or_else(|| panic!("{label}: missing read hint starting {line_prefix:?}"));
+    assert!(
+        line.ends_with(')'),
+        "{label}: truncated read hint: {line:?}"
+    );
+    let offset = parse_usize_after(line, "offset=");
+    let limit = parse_usize_after(line, "limit=");
+    assert!(
+        offset >= 1 && limit >= 1,
+        "{label}: invalid offset/limit in read hint: {line:?}"
+    );
+    (offset, limit)
+}
+
+fn assert_complete_grep_line(text: &str, path_json: &str, label: &str) {
+    let prefix = format!("grep(path={path_json}, pattern=");
+    let suffix = ", literal=true)";
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("{label}: missing grep hint for {path_json}"));
+    assert!(
+        line.ends_with(suffix),
+        "{label}: truncated grep hint: {line:?}"
+    );
+    assert!(
+        line.len() > prefix.len() + suffix.len(),
+        "{label}: empty grep pattern: {line:?}"
+    );
+}
+
 fn multi_rt(
     entries: &[(String, String, &str)],
     model: Option<Arc<ScriptedExtraction>>,
@@ -2050,11 +2239,7 @@ async fn budget_symlink_kiana_fallback_long_paths_n20() {
     let cwd_dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), cwd_dir.path().join(".kiana")).unwrap();
     let fb_root = tempfile::tempdir().unwrap();
-    let mut fb = fb_root.path().to_path_buf();
-    for _ in 0..6 {
-        fb.push("long-fallback-directory-segment-for-path-budget");
-    }
-    fs::create_dir_all(&fb).unwrap();
+    let fb = long_fallback_path(fb_root.path(), 7);
 
     let entries: Vec<(String, String, &str)> = (0..20)
         .map(|i| {
@@ -2091,12 +2276,264 @@ async fn budget_symlink_kiana_fallback_long_paths_n20() {
     assert_ne!(prompted.is_error, Some(true));
     assert_inline_budget("symlink fallback n=20", &prompted);
     assert_fallback_parity("symlink fallback n=20", &pages, &base, &prompted);
+    let text = result_text(&prompted);
+    assert_eq!(text.matches("[Long page:").count(), 20);
+    assert_eq!(text.matches("Continue: read(path=").count(), 20);
+    assert!(!text.contains("Full text saved to:"));
+    assert!(!text.contains("Full text was NOT saved to a file:"));
     let canonical_fb = fs::canonicalize(&fb).unwrap();
     for p in prompted.details["pages"].as_array().unwrap() {
         assert_eq!(p["savedInWorkspace"], json!(false));
-        let saved = PathBuf::from(p["savedTextPath"].as_str().unwrap());
+        let path_str = p["savedTextPath"].as_str().unwrap();
+        let saved = PathBuf::from(path_str);
         assert!(saved.starts_with(canonical_fb.join("kiana-web-fetch")));
         assert!(saved.is_file());
+        let path_json = kiana_json::js_quote(path_str);
+        assert_complete_read_line(
+            text,
+            &format!("Continue: read(path={path_json}, offset="),
+            "symlink fallback n=20",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn budget_dense_keyword_trailers_keep_complete_paths_n20() {
+    let outside = tempfile::tempdir().unwrap();
+    let cwd_dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), cwd_dir.path().join(".kiana")).unwrap();
+    let fb_root = tempfile::tempdir().unwrap();
+    let fb = long_fallback_path(fb_root.path(), 7);
+
+    let entries: Vec<(String, String, &str)> = (0..20)
+        .map(|i| {
+            (
+                unique_url(&format!("d{i}")),
+                dense_ascii_long_body(i),
+                "text/plain",
+            )
+        })
+        .collect();
+    let urls: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
+    let pages: Vec<(String, String)> = entries.iter().map(|e| (e.0.clone(), e.1.clone())).collect();
+
+    let bdir = tempfile::tempdir().unwrap();
+    let bfb = tempfile::tempdir().unwrap();
+    let base = fetch_in_dirs(
+        multi_rt(&entries, None),
+        bdir.path(),
+        bfb.path(),
+        &urls,
+        None,
+    )
+    .await;
+    let prompted = fetch_in_dirs(
+        multi_rt(&entries, None),
+        cwd_dir.path(),
+        &fb,
+        &urls,
+        Some("quantumsuperposition"),
+    )
+    .await;
+    assert_ne!(prompted.is_error, Some(true));
+    assert_inline_budget("dense ascii fallback n=20", &prompted);
+    assert_fallback_parity("dense ascii fallback n=20", &pages, &base, &prompted);
+
+    let text = result_text(&prompted);
+    assert_eq!(text.matches("[Long page:").count(), 20);
+    assert_eq!(text.matches("Continue: read(path=").count(), 20);
+    assert!(!text.contains("Full text saved to:"));
+    assert!(!text.contains("Full text was NOT saved to a file:"));
+    assert!(!text.contains("  Excerpt lines "));
+    let budget = PageBudget::for_batch(20);
+    assert!(budget.compact);
+    let canonical_fb = fs::canonicalize(&fb).unwrap();
+    for p in prompted.details["pages"].as_array().unwrap() {
+        assert_eq!(p["bodyStatus"], json!("excerpts"));
+        assert_eq!(p["savedInWorkspace"], json!(false));
+        let path_str = p["savedTextPath"].as_str().unwrap();
+        let saved = PathBuf::from(path_str);
+        assert!(saved.starts_with(canonical_fb.join("kiana-web-fetch")));
+        assert!(saved.is_file());
+        let content = p["content"].as_str().unwrap();
+        assert!(content.starts_with("[Relevant excerpt:"), "{content:?}");
+        assert!(
+            content.chars().count() <= budget.content_chars,
+            "content chars {} > {}",
+            content.chars().count(),
+            budget.content_chars
+        );
+        assert!(
+            estimate_plain_text_tokens(content) <= budget.content_tokens,
+            "content tokens {} > {}",
+            estimate_plain_text_tokens(content),
+            budget.content_tokens
+        );
+        let path_json = kiana_json::js_quote(path_str);
+        assert_complete_read_line(
+            text,
+            &format!("Continue: read(path={path_json}, offset="),
+            "dense ascii n=20",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn budget_mixed_ok_and_failure_uses_compact_trailer() {
+    let outside = tempfile::tempdir().unwrap();
+    let cwd_dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), cwd_dir.path().join(".kiana")).unwrap();
+    let fb_root = tempfile::tempdir().unwrap();
+    let fb = long_fallback_path(fb_root.path(), 7);
+
+    let entries: Vec<(String, String, &str)> = (0..2)
+        .map(|i| {
+            (
+                unique_url(&format!("m{i}")),
+                dense_ascii_long_body(i),
+                "text/plain",
+            )
+        })
+        .collect();
+    let mut urls: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
+    let bad = format!("ftp://93.184.216.34/mixfail-{}", unique_tag());
+    urls.push(bad);
+
+    let budget = PageBudget::for_batch(3);
+    assert!(budget.compact);
+    let prompted = fetch_in_dirs(
+        multi_rt(&entries, None),
+        cwd_dir.path(),
+        &fb,
+        &urls,
+        Some("quantumsuperposition"),
+    )
+    .await;
+    assert_ne!(prompted.is_error, Some(true));
+    assert_inline_budget("mixed 2 ok + 1 fail", &prompted);
+    assert_eq!(prompted.details["pages"].as_array().unwrap().len(), 2);
+    assert_eq!(prompted.details["failures"].as_array().unwrap().len(), 1);
+    let text = result_text(&prompted);
+    assert!(text.contains("(failed)"), "{text}");
+    assert_eq!(text.matches("[Long page:").count(), 2);
+    assert_eq!(text.matches("Continue: read(path=").count(), 2);
+    assert!(!text.contains("[Content truncated:"));
+    assert!(!text.contains("Full text saved to:"));
+    assert!(!text.contains("Full text was NOT saved to a file:"));
+    let canonical_fb = fs::canonicalize(&fb).unwrap();
+    for p in prompted.details["pages"].as_array().unwrap() {
+        assert_eq!(p["bodyStatus"], json!("excerpts"));
+        let path_str = p["savedTextPath"].as_str().unwrap();
+        let saved = PathBuf::from(path_str);
+        assert!(saved.starts_with(canonical_fb.join("kiana-web-fetch")));
+        assert!(saved.is_file());
+        let content = p["content"].as_str().unwrap();
+        assert!(
+            content.chars().count() <= budget.content_chars,
+            "content chars {} > {}",
+            content.chars().count(),
+            budget.content_chars
+        );
+        assert!(
+            estimate_plain_text_tokens(content) <= budget.content_tokens,
+            "content tokens {} > {}",
+            estimate_plain_text_tokens(content),
+            budget.content_tokens
+        );
+        let path_json = kiana_json::js_quote(path_str);
+        assert_complete_read_line(
+            text,
+            &format!("Continue: read(path={path_json}, offset="),
+            "mixed compact n=3",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn budget_dense_cjk_noncompact_keeps_full_saved_and_grep() {
+    let outside = tempfile::tempdir().unwrap();
+    let cwd_dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), cwd_dir.path().join(".kiana")).unwrap();
+    let fb_root = tempfile::tempdir().unwrap();
+    let fb = long_fallback_path(fb_root.path(), 7);
+
+    let entries: Vec<(String, String, &str)> = (0..2)
+        .map(|i| {
+            (
+                unique_url(&format!("c{i}")),
+                dense_cjk_long_body(i),
+                "text/plain",
+            )
+        })
+        .collect();
+    let urls: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
+    let pages: Vec<(String, String)> = entries.iter().map(|e| (e.0.clone(), e.1.clone())).collect();
+
+    let bdir = tempfile::tempdir().unwrap();
+    let bfb = tempfile::tempdir().unwrap();
+    let base = fetch_in_dirs(
+        multi_rt(&entries, None),
+        bdir.path(),
+        bfb.path(),
+        &urls,
+        None,
+    )
+    .await;
+    let prompted = fetch_in_dirs(
+        multi_rt(&entries, None),
+        cwd_dir.path(),
+        &fb,
+        &urls,
+        Some("量子叠加"),
+    )
+    .await;
+    assert_ne!(prompted.is_error, Some(true));
+    assert_inline_budget("dense cjk fallback n=2", &prompted);
+    assert_fallback_parity("dense cjk fallback n=2", &pages, &base, &prompted);
+
+    let text = result_text(&prompted);
+    assert_eq!(text.matches("[Content truncated:").count(), 2);
+    assert!(!text.contains("[Long page:"));
+    assert!(!text.contains("Full text was NOT saved to a file:"));
+    let budget = PageBudget::for_batch(2);
+    assert!(!budget.compact);
+    let canonical_fb = fs::canonicalize(&fb).unwrap();
+    for p in prompted.details["pages"].as_array().unwrap() {
+        assert_eq!(p["bodyStatus"], json!("excerpts"));
+        assert_eq!(p["savedInWorkspace"], json!(false));
+        let path_str = p["savedTextPath"].as_str().unwrap();
+        let saved = PathBuf::from(path_str);
+        assert!(saved.starts_with(canonical_fb.join("kiana-web-fetch")));
+        assert!(saved.is_file());
+        let content = p["content"].as_str().unwrap();
+        assert!(content.starts_with("[Relevant excerpt:"), "{content:?}");
+        assert!(
+            content.chars().count() <= budget.content_chars,
+            "content chars {} > {}",
+            content.chars().count(),
+            budget.content_chars
+        );
+        assert!(
+            estimate_plain_text_tokens(content) <= budget.content_tokens,
+            "content tokens {} > {}",
+            estimate_plain_text_tokens(content),
+            budget.content_tokens
+        );
+        let path_json = kiana_json::js_quote(path_str);
+        let saved_line = format!("Full text saved to: {path_json}");
+        assert!(
+            text.lines().any(|line| line == saved_line.as_str()),
+            "missing saved line for {path_str}"
+        );
+        assert_complete_read_line(
+            text,
+            &format!("Continue reading after the inline opening: read(path={path_json}, offset="),
+            "dense cjk n=2",
+        );
+        assert_complete_grep_line(text, &path_json, "dense cjk n=2");
     }
 }
 
@@ -3737,6 +4174,7 @@ async fn build_fallback_inline_matched_but_zero_windows_not_reported_as_no_match
             extraction_diagnostic: None,
             saved_path: None,
             binary_persistence_error: None,
+            excerpt_prefix_len: 0,
             trailer: String::new(),
         };
         let dir = tempfile::tempdir().unwrap();
@@ -3777,6 +4215,175 @@ async fn build_fallback_inline_matched_but_zero_windows_not_reported_as_no_match
             assert!(d.trailer.contains("grep(path="));
         }
     }
+}
+
+fn expected_relevant_rendered(lines: &[&str], windows: &[(usize, usize)], compact: bool) -> String {
+    windows
+        .iter()
+        .map(|&(start, end)| {
+            let body = lines[start - 1..=end - 1]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut header = format!("[Relevant excerpt: lines {start}-{end} of {}]", lines.len());
+            if !compact
+                && let Some(heading) = lines[..start]
+                    .iter()
+                    .rev()
+                    .find(|line| line.trim_start().starts_with('#'))
+            {
+                let h: String = heading.chars().take(40).collect();
+                header.push_str(&format!(" (section: {h})"));
+            }
+            format!("{header}\n{body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[test]
+fn relevance_heading_context_matches_prefix_scan_and_compact_omits_sections() {
+    let long_heading = "## A very long heading title that exceeds forty characters for truncation";
+    let lines = [
+        "intro before any heading",
+        "quantumsuperposition hit one",
+        "filler a",
+        "filler b",
+        "# Overview",
+        "c",
+        "d",
+        "e",
+        "quantumsuperposition hit two",
+        "f",
+        "g",
+        "## Details",
+        "h",
+        "i",
+        "j",
+        "k",
+        "quantumsuperposition hit three",
+        "l",
+        "m",
+        "### Deep",
+        "n",
+        "o",
+        "p",
+        "q",
+        "quantumsuperposition hit four",
+        "r",
+        "s",
+        long_heading,
+        "t",
+        "u",
+        "v",
+        "w",
+        "quantumsuperposition hit five",
+    ];
+    let full_windows = vec![(1, 4), (7, 11), (15, 19), (23, 27), (31, 33)];
+    let tight_windows = vec![(2, 4), (7, 11), (15, 19), (23, 27), (31, 33)];
+    let cases: [(usize, u64, bool, &[(usize, usize)]); 4] = [
+        (13_918, 3_448, false, full_windows.as_slice()),
+        (1_000, 300, true, full_windows.as_slice()),
+        (430, 106, true, tight_windows.as_slice()),
+        (1_600, 400, false, full_windows.as_slice()),
+    ];
+    for (max_chars, max_tokens, compact, expected_windows) in cases {
+        let r = relevant_excerpts(&lines, "quantumsuperposition", max_chars, max_tokens);
+        assert!(r.has_terms && r.matched);
+        assert_eq!(
+            r.windows.as_slice(),
+            expected_windows,
+            "windows for {max_chars}/{max_tokens}"
+        );
+        assert!(r.rendered.chars().count() <= max_chars);
+        assert!(estimate_plain_text_tokens(&r.rendered) <= max_tokens);
+        assert_eq!(
+            r.rendered,
+            expected_relevant_rendered(&lines, expected_windows, compact),
+            "rendered for {max_chars}/{max_tokens}"
+        );
+        let sections = r.rendered.matches(" (section: ").count();
+        if compact {
+            assert_eq!(
+                sections, 0,
+                "compact {max_chars}/{max_tokens} omits sections"
+            );
+        } else {
+            assert_eq!(sections, 4, "non-compact {max_chars}/{max_tokens} sections");
+        }
+    }
+    let full = relevant_excerpts(&lines, "quantumsuperposition", 13_918, 3_448);
+    for heading in [
+        "(section: # Overview)",
+        "(section: ## Details)",
+        "(section: ### Deep)",
+    ] {
+        assert!(
+            full.rendered.contains(heading),
+            "missing {heading}: {}",
+            full.rendered
+        );
+    }
+    assert!(
+        full.rendered
+            .contains("(section: ## A very long heading title that")
+    );
+    assert!(!full.rendered.contains(long_heading));
+    let compact = relevant_excerpts(&lines, "quantumsuperposition", 1_000, 300);
+    assert!(!compact.rendered.contains("(section:"));
+}
+
+#[test]
+fn relevance_heading_context_is_attached_when_anchor_is_heading() {
+    let lines = [
+        "# quantumsuperposition heading",
+        "filler line",
+        "filler two",
+    ];
+    let r = relevant_excerpts(&lines, "quantumsuperposition", 13_918, 3_448);
+    assert!(r.has_terms && r.matched);
+    assert_eq!(r.windows, vec![(1, 3)]);
+    assert_eq!(
+        r.rendered,
+        "[Relevant excerpt: lines 1-3 of 3] (section: # quantumsuperposition heading)\n# quantumsuperposition heading\nfiller line\nfiller two"
+    );
+    assert_eq!(
+        r.rendered,
+        expected_relevant_rendered(&lines, &[(1, 3)], false)
+    );
+}
+
+#[test]
+fn relevance_headingless_trailing_hits_scale_without_quadratic_scan() {
+    let mut owned: Vec<String> = vec![String::new(); 150_000];
+    for i in 0..200 {
+        owned.push(format!("quantumsuperposition trailing hit {i}"));
+    }
+    let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let r = relevant_excerpts(&lines, "quantumsuperposition", 13_918, 3_448);
+    assert!(r.has_terms && r.matched);
+    let expected_windows = [
+        (149_999usize, 150_183),
+        (150_184, 150_194),
+        (150_195, 150_200),
+    ];
+    assert_eq!(r.windows.as_slice(), &expected_windows[..]);
+    assert!(r.rendered.chars().count() <= 13_918);
+    assert!(estimate_plain_text_tokens(&r.rendered) <= 3_448);
+    assert!(!r.rendered.contains("(section:"));
+    assert!(r.rendered.starts_with(
+        "[Relevant excerpt: lines 149999-150183 of 150200]\n\n\nquantumsuperposition trailing hit 0\n"
+    ));
+    for &(s, e) in &expected_windows {
+        let slice = &lines[s - 1..=e - 1];
+        assert!(slice.iter().any(|l| l.contains("quantumsuperposition")));
+        assert!(s >= 149_999);
+    }
+    assert_eq!(
+        r.rendered,
+        expected_relevant_rendered(&lines, &expected_windows[..], false)
+    );
 }
 
 #[tokio::test]
@@ -4232,4 +4839,93 @@ fn render_trailer_exhaustive_status_and_saved_matrix_never_fake_paths() {
             }
         }
     }
+}
+
+#[test]
+fn trailer_helpers_preserve_complete_paths_and_commands() {
+    let long_path = format!(
+        "/tmp/fallback/{}web-fetch-93.184.216.34-0190f0f0-0000-7000-8000-000000000000.txt",
+        "segment/".repeat(80)
+    );
+    let path_json = kiana_json::js_quote(&long_path);
+    let header_line = "[Long page: 9000 characters, 400 lines]\n";
+    let header = format!("\n{header_line}");
+    let read_line = format!("Continue: read(path={path_json}, offset=12, limit=200)\n");
+    let outside = "Outside workspace: read/grep may fail in ReadOnly/non-interactive mode.\n";
+    let hint_line = format!("  Excerpt lines 40-60: read(path={path_json}, offset=40, limit=21)\n");
+    let original = format!("{header}{read_line}{outside}{hint_line}");
+
+    assert!(original.len() > 420);
+    assert!(!original[..420].contains("limit=200)"));
+    let (core_end, shared_end) = trailer_fit_bounds(&original);
+    assert_eq!(core_end, header.len() + read_line.len());
+    assert_eq!(&original[..core_end], format!("{header}{read_line}"));
+    assert_eq!(shared_end, header.len() + read_line.len() + outside.len());
+    assert_eq!(&original[shared_end..], hint_line);
+
+    assert_eq!(
+        fit_trailer_lines(&original, 0, 0),
+        format!("{header}{read_line}")
+    );
+    assert_eq!(
+        fit_trailer_lines(&original, 420, 105),
+        format!("{header}{read_line}{outside}")
+    );
+
+    let grep_line = format!("grep(path={path_json}, pattern=\"quantum\", literal=true)\n");
+    let matched = format!(
+        "{header}{read_line}{outside}\n[Keywords matched; excerpts over budget]\n{grep_line}"
+    );
+    let (matched_core, matched_shared) = trailer_fit_bounds(&matched);
+    assert_eq!(matched_core, matched.len());
+    assert_eq!(
+        &matched[..matched_shared],
+        format!("{header}{read_line}{outside}\n")
+    );
+    assert_eq!(fit_trailer_lines(&matched, 0, 0), matched);
+
+    assert_eq!(
+        continuation_trailer(&original, true),
+        format!("\n{header_line}{read_line}")
+    );
+    assert_eq!(
+        continuation_trailer(&original, false),
+        format!("\n{read_line}")
+    );
+    assert_eq!(continuation_trailer("no hint\n", true), "no hint\n");
+
+    assert_eq!(
+        whole_line_prefix("short\nvery-long-line\n", 10, 100),
+        "short\n"
+    );
+    assert_eq!(whole_line_prefix("abc\n", 2, 100), "");
+    assert_eq!(whole_line_prefix("abc\n", 20, 100), "abc\n");
+
+    let excerpt = "[Relevant excerpt: lines 1-2 of 10]\nline one\nline two\nline three";
+    let opening = "opening text";
+    let content = format!("{excerpt}\n\n{opening}");
+    let kept = "[Relevant excerpt: lines 1-2 of 10]\nline one";
+    assert_eq!(
+        trim_excerpt_prefix(&content, excerpt.len(), 50, 100),
+        Some((format!("{kept}\n\n{opening}"), kept.len()))
+    );
+    let token_kept = "[Relevant excerpt: lines 1-2 of 10]";
+    assert_eq!(
+        trim_excerpt_prefix(&content, excerpt.len(), 500, 10),
+        Some((format!("{token_kept}\n\n{opening}"), token_kept.len()))
+    );
+    assert_eq!(
+        trim_excerpt_prefix(&content, excerpt.len(), 500, 1_000),
+        None
+    );
+    assert_eq!(trim_excerpt_prefix(&content, 0, 50, 100), None);
+    let malformed = format!("{excerpt}xx{opening}");
+    assert_eq!(
+        trim_excerpt_prefix(&malformed, excerpt.len(), 50, 100),
+        None
+    );
+    assert_eq!(
+        trim_excerpt_prefix(&content, excerpt.len(), 5, 100),
+        Some((opening.to_string(), 0))
+    );
 }

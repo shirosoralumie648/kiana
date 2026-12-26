@@ -14,8 +14,11 @@ use super::persist::{
     PersistHooks, PersistRequest, persist_text_content, persist_text_content_with_hooks,
 };
 use super::relevance::{RelevanceResult, relevant_excerpts};
-use super::trailer::{InlineRenderMeta, PromptNote, render_trailer};
-use super::{EXTRACTION_TOTAL_BUDGET, WebFetchExecutor};
+use super::trailer::{
+    InlineRenderMeta, PromptNote, continuation_trailer, fit_trailer_lines, render_trailer,
+    trim_excerpt_prefix, whole_line_prefix,
+};
+use super::{EXTRACTION_TOTAL_BUDGET, REMOTE_WORKSPACE_PERSIST_ERROR, WebFetchExecutor};
 use crate::web::fetch::FetchFailure;
 
 pub(super) type PersistHookFactory = Arc<dyn Fn(usize) -> Option<PersistHooks> + Send + Sync>;
@@ -116,10 +119,11 @@ impl WebFetchExecutor {
             .nth(self.runtime.extract_threshold_chars)
             .is_some();
         let mut summary = None;
-        if let Some(p) = ctx
-            .prompt
-            .filter(|_| over_threshold && self.runtime.extraction.is_some())
-        {
+        // Extraction is only useful when the full unextracted text can be saved
+        // and read back; remote workspace sessions cannot read client-local files.
+        if let Some(p) = ctx.prompt.filter(|_| {
+            over_threshold && self.runtime.extraction.is_some() && !self.runtime.remote_workspace
+        }) {
             let (applied, s, diagnostic) = self
                 .try_extract_summary(&details.page, p, ctx.extraction_deadline, ctx.signal)
                 .await?;
@@ -163,6 +167,22 @@ impl WebFetchExecutor {
         ctx: &PageRunContext<'_>,
     ) -> Result<(), AgentToolError> {
         let was_extracted = details.extraction_applied;
+        if self.runtime.remote_workspace {
+            // `read`/`grep` execute on the remote host in SSH workspace sessions, so a
+            // client-local saved file would be unreachable. Report persistence as failed
+            // and keep the page inline instead of advertising a broken continuation path.
+            details.content_persistence_error = Some(REMOTE_WORKSPACE_PERSIST_ERROR.to_string());
+            details.saved_text_path = None;
+            details.saved_in_workspace = None;
+            if was_extracted {
+                details.extraction_applied = false;
+                details.extraction_diagnostic = Some(
+                    "extraction_failed: remote workspace cannot read client-local saved files; showing non-extracted page text"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
         let req = PersistRequest {
             text: normalized.to_string(),
             final_url: details.page.final_url.clone(),
@@ -240,6 +260,7 @@ impl WebFetchExecutor {
         let mut excerpt_ranges: Vec<(usize, usize)> = Vec::new();
         let mut body_status = if fits_inline { "full" } else { "truncated" };
         let mut rel = None;
+        details.excerpt_prefix_len = 0;
         if let Some(p) = ctx.prompt.filter(|_| !fits_inline) {
             let open_chars = content.chars().count();
             let open_tokens = estimate_plain_text_tokens(&content);
@@ -260,6 +281,7 @@ impl WebFetchExecutor {
                 if candidate.chars().count() <= budget.content_chars
                     && estimate_plain_text_tokens(&candidate) <= budget.content_tokens
                 {
+                    details.excerpt_prefix_len = r.rendered.len();
                     content = candidate;
                     excerpt_ranges = r.windows.clone();
                     body_status = "excerpts";
@@ -311,6 +333,7 @@ pub(super) fn fit_head_tail(text: &str, max_chars: usize, max_tokens: u64) -> St
 
 pub(super) fn enforce_total_inline_budget(
     processed: &mut [WebFetchPageDetails],
+    failures: &[FetchFailure],
     budget: &PageBudget,
 ) {
     for d in processed {
@@ -351,16 +374,146 @@ pub(super) fn enforce_total_inline_budget(
                 // `truncated` / `excerpts` / `extracted` content is already built within
                 // `content_*`; non-body content is a fixed ~230-char notice.
                 // Never touch non-extracted `d.page.content`: fallback parity relies on it.
-                // Trailers for non-extracted prompts extend a prompt-independent shared
-                // prefix, so longest-fitting prefixing preserves byte-length monotonicity.
+                // Text trailers are fitted whole-line in `enforce_trailer_budgets` so
+                // saved paths and continuation commands stay intact.
                 d.page.content =
                     fit_prefix(&d.page.content, budget.content_chars, budget.content_tokens)
                         .to_string();
-                d.trailer =
-                    fit_prefix(&d.trailer, budget.trailer_chars, budget.trailer_tokens).to_string();
             }
         }
     }
+    enforce_trailer_budgets(processed, failures, budget);
+}
+
+fn total_inline_fits(text: &str) -> bool {
+    text.chars().count() <= super::TOTAL_INLINE_CHAR_BUDGET
+        && estimate_plain_text_tokens(text) <= super::TOTAL_INLINE_TOKEN_BUDGET
+}
+
+/// Fit text-page trailers without cutting through the saved path or continuation
+/// `read(...)`/`grep(...)` commands. Core lines are always kept whole; optional
+/// notes and prompt hints after them are kept by whole lines. If the assembled
+/// batch still exceeds the total inline budget, shrink optional tail lines step
+/// by step, then shrink inline excerpt prefixes (never the continuous opening),
+/// and only then fall back to a reduced trailer that still keeps `read(...)`.
+fn enforce_trailer_budgets(
+    processed: &mut [WebFetchPageDetails],
+    failures: &[FetchFailure],
+    budget: &PageBudget,
+) {
+    let originals: Vec<(usize, String)> = processed
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !matches!(d.body_status, "full" | "binary" | "redirect"))
+        .map(|(i, d)| (i, d.trailer.clone()))
+        .collect();
+    if total_inline_fits(&assemble_text(processed, failures, budget)) {
+        return;
+    }
+    for div in [1usize, 2, 4, 8, 16, 32, 64] {
+        let tail_chars = budget.trailer_chars / div;
+        let tail_tokens = budget.trailer_tokens / div as u64;
+        for (i, original) in &originals {
+            processed[*i].trailer = fit_trailer_lines(original, tail_chars, tail_tokens);
+        }
+        if total_inline_fits(&assemble_text(processed, failures, budget)) {
+            return;
+        }
+    }
+    for (i, original) in &originals {
+        processed[*i].trailer = fit_trailer_lines(original, 0, 0);
+    }
+    if trim_excerpts_for_budget(processed, failures, budget) {
+        return;
+    }
+    for include_header in [true, false] {
+        for (i, original) in &originals {
+            processed[*i].trailer = continuation_trailer(original, include_header);
+        }
+        if total_inline_fits(&assemble_text(processed, failures, budget)) {
+            return;
+        }
+    }
+    for div in [1usize, 2, 4, 8, 16, 32, 64] {
+        if total_inline_fits(&assemble_text(processed, failures, budget)) {
+            return;
+        }
+        let cap_chars = budget.trailer_chars / div;
+        let cap_tokens = budget.trailer_tokens / div as u64;
+        for (i, original) in &originals {
+            processed[*i].trailer = whole_line_prefix(original, cap_chars, cap_tokens);
+        }
+    }
+}
+
+/// Reduce inline excerpt prefixes page by page until the assembled batch fits
+/// the total inline budget. The continuous opening suffix of every page is kept
+/// verbatim so fallback parity with no-prompt runs is preserved.
+fn trim_excerpts_for_budget(
+    processed: &mut [WebFetchPageDetails],
+    failures: &[FetchFailure],
+    budget: &PageBudget,
+) -> bool {
+    for _ in 0..64 {
+        let text = assemble_text(processed, failures, budget);
+        let over_chars = text
+            .chars()
+            .count()
+            .saturating_sub(super::TOTAL_INLINE_CHAR_BUDGET);
+        let over_tokens =
+            estimate_plain_text_tokens(&text).saturating_sub(super::TOTAL_INLINE_TOKEN_BUDGET);
+        if over_chars == 0 && over_tokens == 0 {
+            return true;
+        }
+        let targets: Vec<usize> = processed
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.excerpt_prefix_len > 0)
+            .map(|(i, _)| i)
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let cut_chars = if over_chars > 0 {
+            over_chars.div_ceil(targets.len())
+        } else {
+            0
+        };
+        let cut_tokens = if over_tokens > 0 {
+            over_tokens.div_ceil(targets.len() as u64)
+        } else {
+            0
+        };
+        let mut changed = false;
+        for &i in &targets {
+            let d = &mut processed[i];
+            let prefix_len = d.excerpt_prefix_len;
+            if prefix_len > d.page.content.len() || !d.page.content.is_char_boundary(prefix_len) {
+                d.excerpt_prefix_len = 0;
+                continue;
+            }
+            let (ex_chars, ex_tokens) = {
+                let excerpt = &d.page.content[..prefix_len];
+                (excerpt.chars().count(), estimate_plain_text_tokens(excerpt))
+            };
+            let target_chars = ex_chars.saturating_sub(cut_chars);
+            let target_tokens = ex_tokens.saturating_sub(cut_tokens);
+            if target_chars == ex_chars && target_tokens == ex_tokens {
+                continue;
+            }
+            let trimmed =
+                trim_excerpt_prefix(&d.page.content, prefix_len, target_chars, target_tokens);
+            if let Some((new_content, new_prefix)) = trimmed {
+                d.page.content = new_content;
+                d.excerpt_prefix_len = new_prefix;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+    total_inline_fits(&assemble_text(processed, failures, budget))
 }
 
 pub(super) fn assemble_text(

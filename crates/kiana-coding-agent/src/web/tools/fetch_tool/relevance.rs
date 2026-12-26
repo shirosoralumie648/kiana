@@ -252,7 +252,13 @@ fn build_candidates(lines: &[&str], scores: &[u32]) -> Vec<(usize, usize, u32)> 
     scored
 }
 
-fn render_block(lines: &[&str], start: usize, end: usize, compact: bool) -> String {
+fn render_block(
+    lines: &[&str],
+    headings: &[usize],
+    start: usize,
+    end: usize,
+    compact: bool,
+) -> String {
     let body = lines
         .iter()
         .skip(start - 1)
@@ -261,13 +267,11 @@ fn render_block(lines: &[&str], start: usize, end: usize, compact: bool) -> Stri
         .collect::<Vec<_>>()
         .join("\n");
     let mut header = format!("[Relevant excerpt: lines {start}-{end} of {}]", lines.len());
-    if !compact {
-        for prev in lines[..start].iter().rev() {
-            if heading_level(prev).is_some() {
-                let h: String = prev.chars().take(40).collect();
-                header.push_str(&format!(" (section: {h})"));
-                break;
-            }
+    if !compact && start >= 1 && start <= headings.len() {
+        let heading = headings[start - 1];
+        if heading != usize::MAX {
+            let h: String = lines[heading].chars().take(40).collect();
+            header.push_str(&format!(" (section: {h})"));
         }
     }
     format!("{header}\n{body}")
@@ -313,6 +317,7 @@ fn bounds_around_anchor(a: usize, s: usize, e: usize, chosen: &[WindowChoice]) -
 
 fn grow_window(
     lines: &[&str],
+    headings: &[usize],
     a: usize,
     lo: usize,
     hi: usize,
@@ -322,7 +327,7 @@ fn grow_window(
 ) -> Option<(usize, usize, String)> {
     let mut ws = a;
     let mut we = a;
-    let mut cur = render_block(lines, ws + 1, we + 1, compact);
+    let mut cur = render_block(lines, headings, ws + 1, we + 1, compact);
     if !fits(&cur, cap_chars, cap_tokens) || !range_within_limits(lines, ws, we) {
         return None;
     }
@@ -330,7 +335,7 @@ fn grow_window(
         let mut grew = false;
         if ws > lo {
             let next_ws = ws - 1;
-            let block = render_block(lines, next_ws + 1, we + 1, compact);
+            let block = render_block(lines, headings, next_ws + 1, we + 1, compact);
             if range_within_limits(lines, next_ws, we) && fits(&block, cap_chars, cap_tokens) {
                 ws = next_ws;
                 cur = block;
@@ -339,7 +344,7 @@ fn grow_window(
         }
         if we < hi {
             let next_we = we + 1;
-            let block = render_block(lines, ws + 1, next_we + 1, compact);
+            let block = render_block(lines, headings, ws + 1, next_we + 1, compact);
             if range_within_limits(lines, ws, next_we) && fits(&block, cap_chars, cap_tokens) {
                 we = next_we;
                 cur = block;
@@ -355,6 +360,7 @@ fn grow_window(
 
 struct SelectorState {
     chosen: Vec<WindowChoice>,
+    headings: Vec<usize>,
     rem_chars: usize,
     rem_tokens: u64,
     compact: bool,
@@ -390,7 +396,9 @@ impl SelectorState {
     ) -> bool {
         let (lo, hi) = bounds;
         let (cap_c, cap_t) = cap;
-        if let Some((ws, we, block)) = grow_window(lines, a, lo, hi, cap_c, cap_t, self.compact) {
+        if let Some((ws, we, block)) =
+            grow_window(lines, &self.headings, a, lo, hi, cap_c, cap_t, self.compact)
+        {
             self.push_choice(scores, ws, we, block);
             return true;
         }
@@ -398,7 +406,7 @@ impl SelectorState {
             // Tight multi-candidate budgets may not fit a grown block per candidate;
             // still admit a bare anchor line when it fits the total budget so the
             // final peak-score trim can pick the best anchors.
-            let block = render_block(lines, a + 1, a + 1, self.compact);
+            let block = render_block(lines, &self.headings, a + 1, a + 1, self.compact);
             if range_within_limits(lines, a, a) && fits(&block, self.max_chars, self.max_tokens) {
                 self.push_choice(scores, a, a, block);
                 return true;
@@ -410,6 +418,7 @@ impl SelectorState {
 
 fn select_windows(
     lines: &[&str],
+    headings: Vec<usize>,
     scores: &[u32],
     candidates: &[(usize, usize, u32)],
     max_chars: usize,
@@ -429,6 +438,7 @@ fn select_windows(
 
     let mut state = SelectorState {
         chosen: Vec::new(),
+        headings,
         rem_chars: max_chars,
         rem_tokens: max_tokens,
         compact: max_tokens < 400 || max_chars < 1_600,
@@ -536,7 +546,20 @@ pub(super) fn relevant_excerpts(
         };
     }
     let candidates = build_candidates(lines, &scores);
-    let chosen = select_windows(lines, &scores, &candidates, max_chars, max_tokens);
+    // Precompute each line's nearest heading at-or-before it once so rendering a
+    // window is O(1) instead of rescanning the whole prefix on every growth step.
+    let mut headings = Vec::new();
+    if max_tokens >= 400 && max_chars >= 1_600 {
+        headings.reserve_exact(lines.len());
+        let mut last = usize::MAX;
+        for (i, line) in lines.iter().enumerate() {
+            if heading_level(line).is_some() {
+                last = i;
+            }
+            headings.push(last);
+        }
+    }
+    let chosen = select_windows(lines, headings, &scores, &candidates, max_chars, max_tokens);
     let windows: Vec<(usize, usize)> = chosen.iter().map(|w| (w.start + 1, w.end + 1)).collect();
     let rendered = chosen
         .iter()

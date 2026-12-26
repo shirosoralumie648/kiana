@@ -133,6 +133,10 @@ pub struct WebToolRuntime {
     /// Time budget for each extraction attempt.
     pub extraction_timeout: Duration,
     pub redirect_url_check: Option<RedirectUrlCheck>,
+    /// Whether `read`/`grep` run on a remote host (CLI `--remote` SSH workspace or
+    /// SDK sessions with remote tool operations). Long-page text is then kept
+    /// inline instead of saved to a client-local file the remote tools cannot read.
+    pub remote_workspace: bool,
 }
 
 impl Default for WebToolRuntime {
@@ -153,6 +157,7 @@ impl WebToolRuntime {
             extract_threshold_chars: 200,
             extraction_timeout: Duration::from_secs(15),
             redirect_url_check,
+            remote_workspace: false,
         }
     }
 }

@@ -38,6 +38,7 @@ const TRAILER_RESERVE_TOKENS: u64 = 250;
 const TRAILER_RESERVE_CHARS: usize = 800;
 const MAX_EXTRACTION_INPUT_CHARS: usize = 100_000;
 const EXTRACTION_TOTAL_BUDGET: Duration = Duration::from_secs(60);
+const REMOTE_WORKSPACE_PERSIST_ERROR: &str = "remote workspace session: read and grep run on the remote host, so a client-local saved file cannot be read";
 const MAX_WINDOW_BYTES: usize = 24_000;
 const MAX_EXCERPT_LINES: usize = 200;
 const MAX_CONTINUATION_LINES: usize = 200;
@@ -61,7 +62,7 @@ pub(super) fn web_fetch_tool_definition_with_runtime(runtime: WebToolRuntime) ->
         description: concat!(
             "Fetch up to 20 HTTP(S) URLs in parallel (urls maxItems=20). ",
             "Each URL has a 30 s (30 seconds) timeout and a 10 MiB (10485760 bytes) response-body limit. ",
-            "Fitting pages are returned in full. Long pages save full text to a per-session folder under .kiana/web-fetch/ in the session working directory (fallback: system temp kiana-web-fetch folder), report total characters and lines, show a continuous opening, and give exact read(path=..., offset=..., limit=...) and grep(path=..., pattern=..., literal=true) hints. ",
+            "Fitting pages are returned in full. Long pages save full text to a per-session folder under .kiana/web-fetch/ in the session working directory (fallback: system temp kiana-web-fetch folder), report total characters and lines, show a continuous opening, and give exact read(path=..., offset=..., limit=...) and grep(path=..., pattern=..., literal=true) hints. Remote workspace sessions cannot read client-local files, so long pages stay inline without saved-file hints. ",
             "Inline budgets total 6000 estimated tokens and 24000 characters per call across pages, headers, and trailers. ",
             "With a prompt, the result never returns less page content than omitting prompt unless extraction succeeded; extraction errors and timeouts fall back to non-extracted page content. ",
             "Optional string fields accept null as omitted. Private/link-local/cloud-metadata addresses are rejected."
@@ -150,7 +151,7 @@ impl WebFetchExecutor {
         let extraction_deadline = Self::new_extraction_deadline();
         let entry_count = batch.pages.len() + batch.failures.len();
         let budget = PageBudget::for_batch(entry_count);
-        let compact_trailer = batch.pages.len() >= 3;
+        let compact_trailer = budget.compact;
         let mut processed = Vec::with_capacity(batch.pages.len());
         for (page_index, page) in batch.pages.into_iter().enumerate() {
             let run_ctx = PageRunContext {
@@ -170,7 +171,7 @@ impl WebFetchExecutor {
             .filter(|d| matches!(d.body_status, "scriptShell" | "empty"))
             .count();
         let is_error = processed.is_empty() || non_body == processed.len();
-        enforce_total_inline_budget(&mut processed, &budget);
+        enforce_total_inline_budget(&mut processed, &batch.failures, &budget);
         let text = assemble_text(&processed, &batch.failures, &budget);
         let details = serde_json::to_value(WebFetchDetails {
             pages: processed,
@@ -205,6 +206,7 @@ impl WebFetchExecutor {
             extraction_diagnostic: None,
             saved_path: None,
             binary_persistence_error: None,
+            excerpt_prefix_len: 0,
             trailer: String::new(),
         };
         if details.page.binary_bytes.is_some() && details.page.mime_type.is_some() {
@@ -214,11 +216,17 @@ impl WebFetchExecutor {
             ) {
                 details.page.content =
                     format!("Binary content ({mime_type}, {} bytes)", details.page.bytes);
-                match persist_binary_content(bytes, &mime_type, self.runtime.binary_dir.clone())
-                    .await
-                {
-                    Ok(path) => details.saved_path = Some(path.to_string_lossy().into_owned()),
-                    Err(error) => details.binary_persistence_error = Some(error.to_string()),
+                let persisted = if self.runtime.remote_workspace {
+                    Err(REMOTE_WORKSPACE_PERSIST_ERROR.to_string())
+                } else {
+                    persist_binary_content(bytes, &mime_type, self.runtime.binary_dir.clone())
+                        .await
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .map_err(|error| error.to_string())
+                };
+                match persisted {
+                    Ok(path) => details.saved_path = Some(path),
+                    Err(error) => details.binary_persistence_error = Some(error),
                 }
             }
             details.page.truncated = false;

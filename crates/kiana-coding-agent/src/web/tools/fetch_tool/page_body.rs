@@ -25,6 +25,8 @@ pub(super) struct PageBudget {
     pub failure_url_chars: usize,
     pub failure_reason_tokens: u64,
     pub failure_reason_chars: usize,
+    /// Whether compact per-slot budgets are used (slots = pages + failures >= 3).
+    pub compact: bool,
 }
 
 impl PageBudget {
@@ -73,6 +75,7 @@ impl PageBudget {
             failure_url_chars: (per_chars / 8).min(160),
             failure_reason_tokens: (per_tokens / 4).min(100),
             failure_reason_chars: (per_chars / 4).min(400),
+            compact,
         }
     }
 }

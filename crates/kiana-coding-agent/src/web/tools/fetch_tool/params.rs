@@ -116,6 +116,11 @@ pub(super) struct WebFetchPageDetails {
     pub saved_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_persistence_error: Option<String>,
+    /// Byte length of the rendered excerpt prefix in `page.content` (`0` when the
+    /// content is only the opening or the full page). Used to shrink excerpts
+    /// without touching the continuous opening when a batch is over budget.
+    #[serde(skip)]
+    pub excerpt_prefix_len: usize,
     #[serde(skip)]
     pub trailer: String,
 }

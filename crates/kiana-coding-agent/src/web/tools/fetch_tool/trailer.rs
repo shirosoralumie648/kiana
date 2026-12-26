@@ -1,3 +1,5 @@
+use kiana_session_core::compaction::estimate_plain_text_tokens;
+
 use super::params::WebFetchPageDetails;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +110,7 @@ fn render_prompt_note(out: &mut String, d: &WebFetchPageDetails, note: &PromptNo
             if let Some(path) = &d.saved_text_path {
                 let path_json = kiana_json::js_quote(path);
                 if compact {
-                    out.push_str("\n[Keywords matched; excerpts over budget] ");
+                    out.push_str("\n[Keywords matched; excerpts over budget]\n");
                     out.push_str(&grep_line(&path_json, term.as_deref()));
                 } else {
                     out.push_str("\n[Prompt keywords matched, but matching excerpts did not fit the inline budget alongside the opening]\n");
@@ -224,4 +226,152 @@ pub(super) fn render_trailer(d: &WebFetchPageDetails, meta: &InlineRenderMeta) -
         "redirect" => redirect_trailer(),
         _ => "\n".to_string(),
     }
+}
+
+const VARIABLE_SUFFIX_LINE_PREFIXES: &[&str] = &[
+    "Excerpt line ranges are 1-based lines",
+    "  Excerpt lines ",
+    "Inline excerpts above are from normalized",
+    "[No keyword match for prompt]",
+    "[Keywords matched; excerpts over budget]",
+    "[Prompt keywords matched",
+    "[extraction_",
+];
+
+/// Byte offsets `(core_end, shared_end)` on line boundaries for safe trimming.
+/// `text[..core_end]` keeps the shared header and complete saved-path/`read`/`grep`
+/// commands (including a compact `MatchedButLimited` grep line after the variable
+/// suffix); `text[shared_end..]` is the prompt-dependent variable suffix.
+pub(super) fn trailer_fit_bounds(text: &str) -> (usize, usize) {
+    let mut shared_end = text.len();
+    let mut pos = 0usize;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        if VARIABLE_SUFFIX_LINE_PREFIXES
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            shared_end = pos;
+            break;
+        }
+        pos += raw.len();
+    }
+    let mut first_content_end = None;
+    let mut error_end = None;
+    let mut read_end = None;
+    let mut grep_end = None;
+    let mut offset = 0usize;
+    for raw in text.split_inclusive('\n') {
+        offset += raw.len();
+        if first_content_end.is_none() && !raw.trim().is_empty() {
+            first_content_end = Some(offset);
+        }
+        if error_end.is_none() && raw.starts_with("Full text was NOT saved to a file:") {
+            error_end = Some(offset);
+        }
+        if read_end.is_none() && raw.contains("read(path=") {
+            read_end = Some(offset);
+        }
+        if grep_end.is_none() && raw.contains("grep(path=") {
+            grep_end = Some(offset);
+        }
+    }
+    let core_end = grep_end
+        .or(read_end)
+        .or(error_end)
+        .or(first_content_end)
+        .unwrap_or(shared_end);
+    (core_end.min(text.len()), shared_end)
+}
+
+/// Keep the complete continuation metadata (`core`) intact and fit only optional
+/// notes and prompt-specific hints after it, dropping whole lines in order rather
+/// than cutting through a path or `read(...)` command.
+pub(super) fn fit_trailer_lines(text: &str, tail_chars: usize, tail_tokens: u64) -> String {
+    let (core_end, _) = trailer_fit_bounds(text);
+    let mut out = String::with_capacity(text.len().min(core_end + tail_chars));
+    out.push_str(&text[..core_end]);
+    let mut used_chars = 0usize;
+    let mut used_tokens = 0u64;
+    for raw in text[core_end..].split_inclusive('\n') {
+        let line_chars = raw.chars().count();
+        let line_tokens = estimate_plain_text_tokens(raw);
+        if used_chars + line_chars > tail_chars || used_tokens + line_tokens > tail_tokens {
+            break;
+        }
+        used_chars += line_chars;
+        used_tokens += line_tokens;
+        out.push_str(raw);
+    }
+    out
+}
+
+/// Whole-line prefix of `text` fitting both limits, never cutting a line.
+pub(super) fn whole_line_prefix(text: &str, max_chars: usize, max_tokens: u64) -> String {
+    let mut out = String::new();
+    let mut used_chars = 0usize;
+    let mut used_tokens = 0u64;
+    for raw in text.split_inclusive('\n') {
+        let line_chars = raw.chars().count();
+        let line_tokens = estimate_plain_text_tokens(raw);
+        if used_chars + line_chars > max_chars || used_tokens + line_tokens > max_tokens {
+            break;
+        }
+        used_chars += line_chars;
+        used_tokens += line_tokens;
+        out.push_str(raw);
+    }
+    out
+}
+
+/// Shrink a rendered excerpt prefix (never the continuous opening after it) to
+/// `max_chars`/`max_tokens`, keeping whole excerpt lines. Returns the new
+/// content and excerpt byte length, or `None` when nothing can be trimmed.
+pub(super) fn trim_excerpt_prefix(
+    content: &str,
+    prefix_len: usize,
+    max_chars: usize,
+    max_tokens: u64,
+) -> Option<(String, usize)> {
+    if prefix_len == 0
+        || prefix_len + 2 > content.len()
+        || !content.is_char_boundary(prefix_len)
+        || !content[prefix_len..].starts_with("\n\n")
+    {
+        return None;
+    }
+    let excerpt = &content[..prefix_len];
+    let opening = &content[prefix_len + 2..];
+    if excerpt.chars().count() <= max_chars && estimate_plain_text_tokens(excerpt) <= max_tokens {
+        return None;
+    }
+    let kept = whole_line_prefix(excerpt, max_chars, max_tokens);
+    let kept = kept.trim_end_matches('\n');
+    if kept.is_empty() {
+        Some((opening.to_string(), 0))
+    } else {
+        Some((format!("{kept}\n\n{opening}"), kept.len()))
+    }
+}
+
+/// Reduced trailer used only when the batch is still over budget after optional
+/// notes and excerpt trimming: keep the complete `read(...)` continuation line,
+/// optionally preceded by the status header line, and never split either line.
+pub(super) fn continuation_trailer(text: &str, include_header: bool) -> String {
+    let Some(read_line) = text.lines().find(|line| line.contains("read(path=")) else {
+        return text.to_string();
+    };
+    let mut out = String::from("\n");
+    if include_header
+        && let Some(header) = text
+            .lines()
+            .take_while(|line| *line != read_line)
+            .find(|line| !line.trim().is_empty())
+    {
+        out.push_str(header);
+        out.push('\n');
+    }
+    out.push_str(read_line);
+    out.push('\n');
+    out
 }
