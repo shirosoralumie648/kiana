@@ -25,6 +25,14 @@
 | R17 | `master` 只前进到 `dev` 上检查全绿的提交 | `.github/**` | `scripts/gate_status.py` | 推送前 |
 | R18 | 版本号只用 `release.py bump` 改，所有包一起动；大版本不自动发 | `Cargo.toml` `CHANGELOG.md` `scripts/*release*.py` `.github/workflows/release*.yml` | `scripts/test_release.py` `scripts/test_release_auto.py` | 推送前、CI |
 | R19 | 要改行为的任务先写 Wiki 并标明状态，做完在同一个提交里改成实际行为、去掉标记 | `crates/**` `cloud/**` `ide/**` `docs/wiki/**` | `scripts/check_wiki_status.py` `scripts/commit_record.py`；有没有先写要靠人看 | 推送前、CI |
+| R20 | 库错误用 `thiserror` 类型，只在界面层转文字（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
+| R21 | 不裸 `let _ =` 吞错，忽略或降级要记日志或进返回值（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
+| R22 | 后台任务持句柄退出前取消并等完，`!Send` 用 `spawn_local`（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
+| R23 | 存盘新字段给默认值，核对新旧程序双向兼容（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
+| R24 | 测试传环境参数，不改全局环境变量和当前目录（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
+| R25 | 先看同入口现有测试再补用例，不另起一套（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
+| R26 | 纯逻辑写单元测试，跨模块和入口写流程测试（[细则](rust-style.md)） | `crates/**/*.rs` | 靠人看 | 评审 |
+| R27 | 界面用组件样式表不拼裸 ANSI，不可信文本先 clean（[细则](rust-style.md)） | `crates/kiana-coding-agent/src/agent_tui/**` `crates/kiana-coding-agent/src/terminal_ui/**` | 靠人看 | 评审 |
 
 ## 规则怎么来，怎么走
 

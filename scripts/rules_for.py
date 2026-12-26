@@ -18,6 +18,9 @@ import precheck
 LIMIT = 2000
 # Rules for everything say nothing about this change. AGENTS.md already carries them.
 GENERAL = "**"
+# Rules pointing to rust-style.md are pinned in brief output so broad globs never drop them.
+STYLE_DOC = "](rust-style.md)"
+LINK_TAIL = re.compile(r"（\[细则\]\([^)]+\)）$")
 
 
 def breadth(files, patterns):
@@ -39,9 +42,10 @@ def plain(text):
     return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
 
 
-def fit(sections, limit=LIMIT):
-    """Drop the broadest entries first, and say how many were left out."""
+def fit(sections, limit=LIMIT, pinned=()):
+    """Drop unpinned lines, most lines first, and say how many were left out."""
     sections = [(title, list(lines)) for title, lines in sections if lines]
+    is_pinned = lambda line: any(line.startswith(f"- {p} ") for p in pinned)
     dropped = 0
 
     def render():
@@ -49,26 +53,40 @@ def fit(sections, limit=LIMIT):
         return text + (f"\n（还有 {dropped} 条范围更宽的没列，见 docs/wiki/maintainer/rules.md）" if dropped else "")
 
     while len(render().encode("utf-8")) > limit:
-        longest = max(sections, key=lambda s: len(s[1]))
-        if len(longest[1]) <= 1:
+        choices = [(len(lines), i) for i, (_, lines) in enumerate(sections)
+                   if any(not is_pinned(line) for line in lines)]
+        if not choices:
             break
-        longest[1].pop()
+        lines = sections[max(choices)[1]][1]
+        lines.pop(max(i for i, line in enumerate(lines) if not is_pinned(line)))
         dropped += 1
     return render()
 
 
+def is_style(r):
+    return STYLE_DOC in r.text
+
+
+def rule_line(r):
+    if is_style(r):
+        return f"- {r.id} {re.sub(LINK_TAIL, '', r.text)}"
+    return f"- {r.id} {r.text}" + ("（没有自动检查，自己核对）" if devloop.BY_HAND in r.guards else "")
+
+
 def brief(files, root=devloop.ROOT):
     lessons = [l for l in devloop.read_lessons(root) if l.active]
+    rules = relevant(files, devloop.read_rules(root))
+    styled = [r for r in rules if is_style(r)]
+    rule_title = "规则（Rust 写法靠人看，细则见 docs/wiki/maintainer/rust-style.md）：" if styled else "规则："
     checks = precheck.plan(files, devloop.read_checks(root))
     slow = [item["name"] for item, _ in checks if item["tier"] == precheck.COMPILE]
     return fit([
         ("决定（冲突时先问用户）：", [f"- {d.id} {d.text}（{plain(d.source)}）" for d in relevant(files, devloop.read_decisions(root))]),
-        ("规则：", [f"- {r.id} {r.text}" + ("（没有自动检查，自己核对）" if devloop.BY_HAND in r.guards else "")
-                  for r in relevant(files, devloop.read_rules(root))]),
+        (rule_title, [rule_line(r) for r in rules]),
         ("教训：", [f"- {l.id} {l.rule}。{l.fields['原因']}" for l in relevant(files, lessons)]),
         ("收工前：", [f"- python3 scripts/precheck.py（{len(checks)} 项" + (f"，要编译：{'、'.join(slow)}" if slow else "") + "）"]
          if checks else []),
-    ])
+    ], pinned=[r.id for r in styled])
 
 
 def main():
