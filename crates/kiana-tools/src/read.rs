@@ -59,7 +59,7 @@
 //! - 取消通过 `tokio::select!` 丢弃 `run` 的 future 实现，后端方法拿不到取消令牌。
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,6 +84,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::definition::{is_missing_tool_context, wrap_tool_definition};
 use crate::encoding::DetectedEncoding;
+use crate::find::PathFilter;
 use crate::path_utils::resolve_read_path_async;
 use crate::pdf::{PdfReadSettings, read_pdf_pages};
 #[cfg(feature = "tui")]
@@ -1001,6 +1002,8 @@ pub struct ReadToolOptions {
     ///
     /// read 在每次成功读取后写入记录；write/edit 用同一张表判断是否允许修改。
     pub read_state: Option<Arc<ReadStateRegistry>>,
+    /// 检查目录条目与相近路径候选是否允许读取。`None` 时不做额外过滤。
+    pub path_filter: Option<PathFilter>,
 }
 
 impl Default for ReadToolOptions {
@@ -1012,6 +1015,7 @@ impl Default for ReadToolOptions {
             resize_options: None,
             operations: None,
             read_state: None,
+            path_filter: None,
         }
     }
 }
@@ -1026,6 +1030,7 @@ impl std::fmt::Debug for ReadToolOptions {
             .field("resize_options", &self.resize_options)
             .field("operations", &self.operations.is_some())
             .field("read_state", &self.read_state.is_some())
+            .field("path_filter", &self.path_filter.is_some())
             .finish()
     }
 }
@@ -1199,6 +1204,7 @@ struct ReadExecute {
     resize_options: Option<ModelImageResizeOptions>,
     operations: Arc<dyn ReadOperations>,
     read_state: Arc<ReadStateRegistry>,
+    path_filter: Option<PathFilter>,
     tool_id: u64,
 }
 
@@ -1386,6 +1392,307 @@ fn to_integer_or_infinity(value: f64) -> f64 {
     }
 }
 
+/// `read` 读取目录时最多列出的条目数。
+const DIRECTORY_LISTING_LIMIT: usize = 500;
+/// 查找相近路径时最多扫描的目录条目数。
+const NEARBY_SCAN_ENTRY_LIMIT: usize = 5_000;
+/// 查找相近路径时最多进入的目录深度。
+const NEARBY_SCAN_MAX_DEPTH: usize = 8;
+/// 相近路径最多提示的条数。
+const NEARBY_SUGGESTION_LIMIT: usize = 3;
+
+/// 从给定目录向上找到第一个真实存在的目录。
+async fn nearest_existing_directory(start: Option<&Path>) -> Option<PathBuf> {
+    let mut current = start.map(Path::to_path_buf)?;
+    loop {
+        if tokio::fs::metadata(&current)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+/// 两个字符串的 Levenshtein 编辑距离（按字符）。
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+    for (i, left_char) in left.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, right_char) in right.iter().enumerate() {
+            let substitution = previous[j] + usize::from(left_char != right_char);
+            current[j + 1] = (previous[j + 1] + 1).min(current[j] + 1).min(substitution);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
+/// 在 `search_root` 下广度优先查找名字相近的文件，返回 `(分数, 展示路径)`。
+async fn scan_nearby_paths(
+    search_root: &Path,
+    cwd_path: &Path,
+    wanted_name: &str,
+    requested_relative: &str,
+    path_filter: Option<&PathFilter>,
+) -> Vec<(usize, String)> {
+    let mut queue = VecDeque::new();
+    queue.push_back((search_root.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    while let Some((directory, depth)) = queue.pop_front() {
+        if visited >= NEARBY_SCAN_ENTRY_LIMIT {
+            break;
+        }
+        if depth > 0 && path_filter.is_some_and(|filter| !filter(&directory)) {
+            continue;
+        }
+        let mut reader = match tokio::fs::read_dir(&directory).await {
+            Ok(reader) => reader,
+            Err(_) => continue,
+        };
+        let mut children = Vec::new();
+        while let Ok(Some(entry)) = reader.next_entry().await {
+            visited += 1;
+            if visited > NEARBY_SCAN_ENTRY_LIMIT {
+                break;
+            }
+            children.push(entry);
+        }
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = entry.path();
+            if path_filter.is_some_and(|filter| !filter(&path)) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if depth < NEARBY_SCAN_MAX_DEPTH
+                    && !matches!(
+                        name.as_str(),
+                        ".git" | "node_modules" | "target" | ".venv" | "dist" | "build"
+                    )
+                {
+                    queue.push_back((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if let Some(candidate) = score_nearby_candidate(
+                &path,
+                &name,
+                search_root,
+                cwd_path,
+                wanted_name,
+                requested_relative,
+            ) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+}
+
+/// 判断单个文件是否与请求路径相近，并给出排序分数和展示路径。
+fn score_nearby_candidate(
+    path: &Path,
+    name: &str,
+    search_root: &Path,
+    cwd_path: &Path,
+    wanted_name: &str,
+    requested_relative: &str,
+) -> Option<(usize, String)> {
+    let name_lower = name.to_lowercase();
+    let relative = path.strip_prefix(search_root).unwrap_or(path);
+    let relative_lower = relative.to_string_lossy().replace('\\', "/").to_lowercase();
+    let filename_exact = name_lower == wanted_name;
+    let suffix_match = !requested_relative.is_empty()
+        && (relative_lower == requested_relative
+            || relative_lower.ends_with(&format!("/{requested_relative}")));
+    let name_distance = edit_distance(&name_lower, wanted_name);
+    let close_name = name_distance <= 2 && name_lower.len().abs_diff(wanted_name.len()) <= 2;
+    if !(filename_exact || suffix_match || close_name) {
+        return None;
+    }
+    let path_distance = edit_distance(&relative_lower, requested_relative);
+    let score = if suffix_match {
+        path_distance
+    } else if filename_exact {
+        path_distance + 1_000
+    } else {
+        path_distance + 2_000 + name_distance * 10
+    };
+    let display = path
+        .strip_prefix(cwd_path)
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+    Some((score, display))
+}
+
+impl ReadExecute {
+    /// 本地目录直接列出一层内容，过滤、排序、截断与 `ls` 保持一致。
+    async fn read_directory(&self, directory: &Path) -> AgentToolResult<JsonValue> {
+        if self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(directory))
+        {
+            return read_failure(ToolOperationError::with_code(
+                "permission_denied",
+                "Permission denied: directory path is blocked.",
+            ));
+        }
+        let mut reader = match tokio::fs::read_dir(directory).await {
+            Ok(reader) => reader,
+            Err(error) => {
+                return read_failure(ToolOperationError::from_io("scandir", directory, error));
+            }
+        };
+        let mut names = Vec::new();
+        loop {
+            match reader.next_entry().await {
+                Ok(Some(entry)) => names.push(entry.file_name()),
+                Ok(None) => break,
+                Err(error) => {
+                    return read_failure(ToolOperationError::from_io("scandir", directory, error));
+                }
+            }
+        }
+        names.sort();
+        let mut entries = Vec::new();
+        for name in names {
+            let Some(name) = name.to_str().map(str::to_owned) else {
+                continue;
+            };
+            let full_path = directory.join(&name);
+            if self
+                .path_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(&full_path))
+            {
+                continue;
+            }
+            entries.push(name);
+        }
+        entries.sort_by(|left, right| {
+            kiana_core::locale_compare(&left.to_lowercase(), &right.to_lowercase())
+        });
+        let mut results = Vec::new();
+        let mut entry_limit_reached = false;
+        for entry in entries {
+            if results.len() >= DIRECTORY_LISTING_LIMIT {
+                entry_limit_reached = true;
+                break;
+            }
+            let full_path = directory.join(&entry);
+            let suffix = match tokio::fs::metadata(&full_path).await {
+                Ok(metadata) if metadata.is_dir() => "/",
+                Ok(_) => "",
+                Err(_) => continue,
+            };
+            results.push(format!("{entry}{suffix}"));
+        }
+        let output = if results.is_empty() {
+            "(empty directory)".to_owned()
+        } else {
+            let raw_output = results.join("\n");
+            let truncation = truncate_head(
+                &raw_output,
+                &TruncationOptions::default().with_max_lines(crate::find::max_safe_integer_usize()),
+            );
+            let mut output = truncation.content.clone();
+            let mut notices = Vec::new();
+            if entry_limit_reached {
+                notices.push(format!(
+                    "{DIRECTORY_LISTING_LIMIT} entries limit reached. Use ls for more"
+                ));
+            }
+            if truncation.truncated {
+                notices.push(format!(
+                    "{} limit reached",
+                    format_size(DEFAULT_MAX_BYTES as u64)
+                ));
+            }
+            if !notices.is_empty() {
+                output.push_str(&format!("\n\n[{}]", notices.join(". ")));
+            }
+            output
+        };
+        let content = vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: output,
+            text_signature: None,
+        })];
+        read_success(content, None)
+    }
+
+    /// 路径不存在时，在 cwd（或最近的已存在目录）里找最多三个相近路径。
+    async fn nearby_path_suggestions(
+        &self,
+        requested: &str,
+        absolute_path: &Path,
+        cwd: &str,
+    ) -> Vec<String> {
+        let cwd_path = Path::new(cwd);
+        let search_root = if cwd_path.is_dir() {
+            cwd_path.to_path_buf()
+        } else {
+            match nearest_existing_directory(absolute_path.parent()).await {
+                Some(root) => root,
+                None => return Vec::new(),
+            }
+        };
+        if self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(&search_root))
+        {
+            return Vec::new();
+        }
+        let Some(wanted_name) = absolute_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_lowercase)
+        else {
+            return Vec::new();
+        };
+        let requested_path = Path::new(requested);
+        let requested_relative = requested_path
+            .strip_prefix(cwd_path)
+            .unwrap_or(requested_path);
+        let requested_relative = requested_relative
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        let mut candidates = scan_nearby_paths(
+            &search_root,
+            cwd_path,
+            &wanted_name,
+            &requested_relative,
+            self.path_filter.as_ref(),
+        )
+        .await;
+        candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        candidates.dedup_by(|left, right| left.1 == right.1);
+        candidates.truncate(NEARBY_SUGGESTION_LIMIT);
+        candidates.into_iter().map(|(_, path)| path).collect()
+    }
+}
+
 /// JS `Array.prototype.slice(begin, end)`（元素为字符串切片）。
 ///
 /// 两个端点先做 `ToIntegerOrInfinity`（`NaN → 0`，`±Infinity` 保留），负数从末尾折算，
@@ -1451,6 +1758,15 @@ impl ReadExecute {
         if blocked_device_path(&absolute_path) {
             return Ok(read_failure(blocked_device_error(&absolute_path)));
         }
+        // 本地目录直接列出内容；远程后端保持原有的文件读取路径。
+        if remote.is_none()
+            && tokio::fs::metadata(&absolute_path)
+                .await
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+        {
+            return Ok(self.read_directory(&absolute_path).await);
+        }
         let local_ranges = remote.is_none()
             && absolute_path
                 .extension()
@@ -1500,13 +1816,32 @@ impl ReadExecute {
                 }
             },
         };
-        // 阶段 2：可读性预检。默认实现是 access(2)（R_OK），对目录会成功；目录要到魔数
-        // 嗅探的 FileHandle.read 才以 EISDIR 失败（测试
-        // `reading_a_directory_reports_the_file_handle_read_error_without_a_path` 锁定该文案）。
-        self.operations
-            .access(&absolute_path)
-            .await
-            .map_err(operation_error)?;
+        // 阶段 2：可读性预检。默认实现是 access(2)（R_OK）；目录已在上面直接列出。
+        if let Err(error) = self.operations.access(&absolute_path).await {
+            if remote.is_none()
+                && (error.code.as_deref() == Some("ENOENT") || error.message.starts_with("ENOENT:"))
+            {
+                let suggestions = self
+                    .nearby_path_suggestions(path, &absolute_path, &cwd)
+                    .await;
+                if !suggestions.is_empty() {
+                    let message = format!(
+                        "{}\n\nDid you mean:\n{}",
+                        error.message,
+                        suggestions
+                            .iter()
+                            .map(|suggestion| format!("  - {suggestion}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    return Err(operation_error(ToolOperationError {
+                        message,
+                        code: error.code,
+                    }));
+                }
+            }
+            return Err(operation_error(error));
+        }
 
         if pdf {
             if remote.is_some() {
@@ -1847,6 +2182,7 @@ pub fn create_read_tool_definition(
                 .operations
                 .unwrap_or_else(|| Arc::new(LocalReadOperations)),
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
+            path_filter: options.path_filter,
             tool_id: NEXT_READ_TOOL_ID.fetch_add(1, Ordering::Relaxed),
         }),
         #[cfg(feature = "tui")]

@@ -181,25 +181,120 @@ async fn missing_file_reports_a_node_style_enoent_error() {
 }
 
 #[tokio::test]
-async fn reading_a_directory_reports_the_native_file_error() {
+async fn reading_a_directory_lists_its_entries() {
     let temp = TempDir::new().expect("temp");
     let directory = temp.path().join("dir");
     fs::create_dir(&directory).expect("mkdir");
+    fs::write(directory.join("b.txt"), "b").expect("write b");
+    fs::write(directory.join("a.txt"), "a").expect("write a");
+    fs::create_dir(directory.join("sub")).expect("mkdir sub");
     let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
-    let error = execute(
+    let result = execute(
         &definition,
         json!({ "path": directory }),
         &TestContext::new(temp.path()),
     )
     .await
-    .expect_err("directory");
-    let expected = if cfg!(windows) {
-        format!("EACCES: permission denied, open '{}'", directory.display())
-    } else {
-        // FileHandle.read errors omit the path.
-        "EISDIR: illegal operation on a directory, read".to_owned()
-    };
-    assert_eq!(error.message, expected);
+    .expect("directory listing");
+    assert_eq!(result.is_error, None);
+    assert_eq!(text_output(&result), "a.txt\nb.txt\nsub/");
+}
+
+#[tokio::test]
+async fn missing_file_suggests_nearby_paths() {
+    let temp = TempDir::new().expect("temp");
+    fs::create_dir_all(temp.path().join("src/config")).expect("mkdir");
+    fs::write(temp.path().join("src/config/settings.py"), "x").expect("write");
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let error = execute(
+        &definition,
+        json!({ "path": "config/settings.py" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect_err("missing file");
+    assert!(error.message.starts_with("ENOENT:"), "{}", error.message);
+    assert!(error.message.contains("Did you mean:"), "{}", error.message);
+    assert!(
+        error.message.contains("src/config/settings.py"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn nearby_path_suggestions_are_limited_to_three() {
+    let temp = TempDir::new().expect("temp");
+    for name in ["alpha1.txt", "alpha2.txt", "alpha3.txt", "alpha4.txt"] {
+        fs::write(temp.path().join(name), "x").expect("write");
+    }
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let error = execute(
+        &definition,
+        json!({ "path": "alpha.txt" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect_err("missing file");
+    let suggestions = error
+        .message
+        .split("Did you mean:\n")
+        .nth(1)
+        .expect("suggestions");
+    let lines: Vec<&str> = suggestions
+        .lines()
+        .filter(|line| line.starts_with("  - "))
+        .collect();
+    assert_eq!(lines.len(), 3, "{}", error.message);
+}
+
+#[tokio::test]
+async fn read_directory_and_suggestions_respect_path_filter() {
+    use kiana_tools::find::PathFilter;
+
+    let temp = TempDir::new().expect("temp");
+    let directory = temp.path().join("dir");
+    fs::create_dir(&directory).expect("mkdir");
+    fs::write(directory.join("public.txt"), "x").expect("write");
+    fs::write(directory.join("secret.txt"), "x").expect("write");
+    let filter: PathFilter = Arc::new(|path: &std::path::Path| {
+        !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("secret"))
+    });
+    let definition = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            path_filter: Some(Arc::clone(&filter)),
+            ..ReadToolOptions::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+
+    let listing = execute(&definition, json!({ "path": directory }), &ctx)
+        .await
+        .expect("listing");
+    assert_eq!(text_output(&listing), "public.txt");
+
+    let hidden = execute(&definition, json!({ "path": "dir/secret.tx" }), &ctx)
+        .await
+        .expect_err("missing");
+    assert!(!hidden.message.contains("secret.txt"), "{}", hidden.message);
+    assert!(
+        !hidden.message.contains("Did you mean:"),
+        "{}",
+        hidden.message
+    );
+
+    let visible = execute(&definition, json!({ "path": "dir/public.tx" }), &ctx)
+        .await
+        .expect_err("missing");
+    assert!(
+        visible.message.contains("dir/public.txt"),
+        "{}",
+        visible.message
+    );
 }
 
 #[cfg(unix)]

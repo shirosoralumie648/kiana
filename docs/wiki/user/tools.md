@@ -155,6 +155,17 @@ kiana --tools +find,-bash
 
 `web-tools` 内联扩展默认激活 `web_fetch`，并在至少一个搜索引擎具备凭据时默认激活 `web_search`。抓取参数、域级权限和搜索引擎配置见 [Web 工具指南](web.md)。
 
+## 参数自动修复与错误提示
+
+模型写错参数名或 JSON 有轻微语法问题时，执行前会先做有限修复，再进入校验、权限判断和审批：
+
+- **别名**：只在正确参数未提供、且别名不会产生歧义时映射。支持 `path` ← `file_path` / `filePath` / `filepath` / `file`，`command` ← `cmd`，`pattern` ← `query`，`content` ← `contents` / `text` / `body`，`limit` ← `max_results` / `maxResults` / `max_entries` / `maxEntries`。`edit` 的顶层参数和 `edits` 项接受 `old_string` / `oldString` / `old_text` 和 `new_string` / `newString` / `new_text`。`bash` / `powershell` 的 `command` 写成非空字符串数组时用空格拼接成一个字符串。
+- **不猜冲突**：正确参数和别名同时给出且值不同，或两个别名给出不同值，直接报 `Conflicting arguments` / `Ambiguous arguments` 错误并附正确写法示例，不执行工具。值相同时删掉多余的别名。
+- **只修小语法错**：JSON 只有尾逗号这类不影响内容完整性的错误时，删掉尾逗号后重新解析。被截断的 JSON（写文件、命令等参数不完整）不会补全、不会执行，直接返回错误和可照抄的 `Example:`。参数别名也不会应用到解析失败的截断调用上。
+- **先修后用**：修复后的参数写回会话历史，后续校验、权限规则、审批卡和权限事件都按修复后的参数判断。用别名不能绕过 `Deny` 等路径规则。
+- **结果里说明修了什么**：工具结果末尾附 `Note: arguments were repaired automatically (...). Correct call: {...}`；修复后在校验或审批阶段失败时，错误里也带修复说明和 `Example:`。
+- **错误示例**：参数校验失败、修复冲突或歧义时，错误末尾给出该工具的最小正确调用示例；调用不存在的工具时列出当前可用的工具名。
+
 ## 各工具行为
 
 ### read
@@ -175,6 +186,8 @@ kiana --tools +find,-bash
 - 普通文本选区按 UTF-8 字节数除以 4 并向上取整估算 token。上限优先取 `tools.read.maxOutputTokens`，其次取 `KIANA_FILE_READ_MAX_OUTPUT_TOKENS`，缺省为 25,000。超过上限时用 `offset` 和 `limit` 缩小选区。支持语法分析的源码还可按结构提供截断预览。
 - 默认 `auto` 编码逐个文件判断：先看 BOM，再按严格 UTF-8 解码，再尝试无 BOM 的 UTF-16 与 GBK/GB18030。`tools.read.encoding` 只作为当前文件的提示，不影响同一项目里的其他文件；提示猜不出来时会说明猜不准，不拿猜测结果去改文件。文本结果会告诉模型文件编码，例如 `GBK，按 UTF-8 显示`、`UTF-16LE，按 UTF-8 显示`。二进制内容仍报错；`.ipynb` 请用 `notebook_edit` 修改，`edit` 遇到 `.ipynb` 会直接提示改用 `notebook_edit`。
 - 会话内重复读取同一文件和选区时，若路径、文件标识、mtime、大小及内容指纹均匹配，文本或 Notebook 读会返回 `File unchanged since last read.` 开头的占位符。
+- 传入的路径是目录时，直接列出目录内容：按名称排序，子目录带 `/` 后缀，最多 500 项并受 50 KiB 上限约束（先到者为准，超出时在末尾说明）；空目录返回 `(empty directory)`。被路径规则拦截的目录返回权限拒绝，被拦截的条目不会出现。
+- 文件不存在时，在错误后列出最多三个相近路径（`Did you mean:`），从当前目录或最近的已存在上级目录开始有限扫描；被路径规则隐藏的文件不会出现在建议里。
 
 [标准会话](../../../crates/kiana-session/src/agent_session/builtin_tools/read_options.rs)会读取 `tools.read` 的 `lineNumbers`、`maxFileBytes`、`maxOutputBytes`、`maxOutputTokens`、`encoding` 和 `unchangedStub`。例如小模型经常把行号当作文件里的数字时，可在已有 `settings.json` 中合并下列设置，重新启动 Agent。关闭行号不会改动磁盘内容，也不改变先读后写的要求。
 
@@ -220,7 +233,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `command` | string，必填 | 要执行的命令 |
-| `timeout` | number | 可选的超时秒数。省略时使用 `shell.defaultTimeoutMs`（默认 120 秒），上限由 `shell.maxTimeoutMs` 设置（默认 600 秒） |
+| `timeout` | number | 可选的超时秒数。省略时使用 `shell.defaultTimeoutMs`（默认 120 秒），上限由 `shell.maxTimeoutMs` 设置（默认 600 秒）；显式传入超过上限的值时按上限执行，并在结果里说明 |
 | `background` | boolean | 仅当 continuity 启用时出现在 schema 中 |
 
 输出截断与结果：

@@ -45,9 +45,13 @@ use crate::types::{
     JsonValue, StreamFn, ToolArguments,
 };
 
+mod argument_repair;
 mod tool_scheduler;
 mod tool_scope;
 mod tool_suggestions;
+use argument_repair::{
+    RepairedToolCall, append_repair_hint, repair_success_note, repair_tool_call, tool_usage_example,
+};
 use tool_scheduler::{execute_tool_calls, wait_or_cancel, wait_or_cancel_with_grace};
 use tool_scope::PrepaidToolUsage;
 pub use tool_scope::{ToolExecutionScope, ToolHookLease};
@@ -934,6 +938,8 @@ enum PreparedToolCall {
         lease: ToolHookLease,
         /// Final parameters after validation and any `beforeToolCall` rewrite.
         args: JsonValue,
+        /// 参数被自动修复时的说明，执行结果里会附带。
+        repair_note: Option<String>,
     },
     Immediate {
         /// assistant 消息里的原始调用（可能已被 `prepareArguments` 就地改写）。
@@ -1034,11 +1040,12 @@ pub async fn run_tool_call(
     // TS 的 `runToolCall` 拿到的是调用方传入的 `options.assistantMessage` 对象；若该调用就在
     // 消息里，`prepareArguments` 的就地改写对钩子可见。Rust 用一份副本承接同样的效果。
     let mut assistant_message = options.assistant_message.clone();
+    let repaired = repair_tool_call(&options.tools, &tool_call);
     let preparation = prepare_tool_call(
         &options.context,
         &mut assistant_message,
         None,
-        &tool_call,
+        repaired,
         &hooks,
         options.signal.clone(),
         &options.tools,
@@ -1313,11 +1320,16 @@ async fn prepare_tool_call(
     current_context: &AgentContext,
     assistant_message: &mut AssistantMessage,
     content_index: Option<usize>,
-    tool_call: &AgentToolCall,
+    repaired: RepairedToolCall,
     hooks: &ToolCallHooks,
     signal: Option<CancellationToken>,
     tools: &[AgentTool],
 ) -> PreparedToolCall {
+    let RepairedToolCall {
+        call: tool_call,
+        notes,
+        error: repair_error,
+    } = repaired;
     let Some(tool) = tools.iter().find(|tool| tool.name == tool_call.name) else {
         return PreparedToolCall::Immediate {
             tool_call: tool_call.clone(),
@@ -1331,8 +1343,19 @@ async fn prepare_tool_call(
     };
     // 克隆一份：`PreparedToolCall` 需要拥有工具（返回后还要用它执行）。
     let tool = tool.clone();
+    let example = tool_usage_example(&tool);
+    if let Some(error) = repair_error {
+        return PreparedToolCall::Immediate {
+            tool_call,
+            result: Box::new(create_error_tool_result(append_repair_hint(
+                &error, &notes, &example,
+            ))),
+            is_error: true,
+            stop_turn: false,
+        };
+    }
 
-    let (mutated_call, prepared_arguments) = prepare_tool_call_arguments(&tool, tool_call);
+    let (mutated_call, prepared_arguments) = prepare_tool_call_arguments(&tool, &tool_call);
     // TS 的 `prepareArguments` 就地改写 assistant 消息里的同一个 toolCall 对象：先写回消息，
     // 再跑校验与钩子，这样 `beforeToolCall.assistantMessage` 与 `toolCall` 都看到改写结果。
     let write_back_index =
@@ -1343,6 +1366,7 @@ async fn prepare_tool_call(
     {
         *current = mutated_call.clone();
     }
+    let repair_note = repair_success_note(&notes, &example);
 
     let validated_args = match validate_prepared_tool_arguments(
         &agent_tool_declaration(&tool),
@@ -1353,7 +1377,11 @@ async fn prepare_tool_call(
         Err(error) => {
             return PreparedToolCall::Immediate {
                 tool_call: mutated_call,
-                result: Box::new(create_error_tool_result(error.message)),
+                result: Box::new(create_error_tool_result(append_repair_hint(
+                    &error.message,
+                    &notes,
+                    &example,
+                ))),
                 is_error: true,
                 stop_turn: false,
             };
@@ -1379,9 +1407,13 @@ async fn prepare_tool_call(
         });
         let before_result = wait_or_cancel(before_hook, signal.as_ref()).await.flatten();
         if is_aborted(&signal) {
+            let mut result = create_error_tool_result("Operation aborted");
+            if let Some(note) = repair_note.as_deref() {
+                append_note_to_result(&mut result, note);
+            }
             return PreparedToolCall::Immediate {
                 tool_call: mutated_call,
-                result: Box::new(create_error_tool_result("Operation aborted")),
+                result: Box::new(result),
                 is_error: true,
                 stop_turn: false,
             };
@@ -1400,6 +1432,9 @@ async fn prepare_tool_call(
             if before_result.terminate == Some(true) {
                 result.terminate = Some(true);
             }
+            if let Some(note) = repair_note.as_deref() {
+                append_note_to_result(&mut result, note);
+            }
             return PreparedToolCall::Immediate {
                 tool_call: mutated_call,
                 result,
@@ -1409,9 +1444,13 @@ async fn prepare_tool_call(
         }
     }
     if is_aborted(&signal) {
+        let mut result = create_error_tool_result("Operation aborted");
+        if let Some(note) = repair_note.as_deref() {
+            append_note_to_result(&mut result, note);
+        }
         return PreparedToolCall::Immediate {
             tool_call: mutated_call,
-            result: Box::new(create_error_tool_result("Operation aborted")),
+            result: Box::new(result),
             is_error: true,
             stop_turn: false,
         };
@@ -1423,6 +1462,7 @@ async fn prepare_tool_call(
         lease,
         // Freeze the exact arguments used both by the scheduler and by the executor.
         args: args.get(),
+        repair_note,
     }
 }
 
@@ -1537,6 +1577,7 @@ async fn execute_prepared_tool_call(
         tool_call,
         tool,
         args,
+        repair_note,
         ..
     } = prepared
     else {
@@ -1622,7 +1663,7 @@ async fn execute_prepared_tool_call(
         tracing::warn!(tool = %tool_call.name, "Tool update sink panicked");
     }
 
-    match result {
+    let mut outcome = match result {
         Ok(result) => ExecutedToolCallOutcome {
             is_error: result.is_error == Some(true),
             result,
@@ -1633,7 +1674,11 @@ async fn execute_prepared_tool_call(
             is_error: true,
             duration_ms,
         },
+    };
+    if let Some(note) = repair_note.as_deref() {
+        append_note_to_result(&mut outcome.result, note);
     }
+    outcome
 }
 
 /// `finalizeExecutedToolCall`：`afterToolCall` 的逐字段合并（`??` 语义：`null` 等同缺省）。
@@ -1736,6 +1781,28 @@ fn merge_after_tool_call(
 /// `??` 语义：JSON `null` 视为未提供。
 fn normalize_null(value: Option<JsonValue>) -> Option<JsonValue> {
     value.filter(|value| !value.is_null())
+}
+
+/// 把修复说明附到结果的最后一个文本块（没有文本块时新建一个）。
+fn append_note_to_result(result: &mut AgentToolResult<JsonValue>, note: &str) {
+    if let Some(text) = result
+        .content
+        .iter_mut()
+        .rev()
+        .find_map(|block| match block {
+            UserContentBlock::Text(text) => Some(text),
+            _ => None,
+        })
+    {
+        text.text.push_str("\n\n");
+        text.text.push_str(note);
+    } else {
+        result.content.push(UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: note.to_string(),
+            text_signature: None,
+        }));
+    }
 }
 
 /// `createErrorToolResult(message)`：`{ content: [{type:"text",text}], details: {} }`。

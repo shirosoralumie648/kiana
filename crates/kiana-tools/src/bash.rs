@@ -91,6 +91,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+use crate::bash_timeout::resolve_timeout_ms_clamped;
 use crate::definition::wrap_tool_definition;
 use crate::output_accumulator::{
     OutputAccumulator, OutputAccumulatorError, OutputAccumulatorOptions, OutputSnapshot,
@@ -294,7 +295,7 @@ pub fn resolve_timeout_ms_with_policy(
 /// `NaN` 与 `±Infinity` 在这里单独写成 JS 的 `String()` 文本；其余值交给
 /// `kiana_json::js_num::format_js_number`——它写的是 JS `JSON.stringify` 的数字文本，
 /// 与 Rust `Display` 的排版不同（大数与指数形式）。
-fn js_number_text(value: f64) -> String {
+pub(crate) fn js_number_text(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
@@ -1514,6 +1515,53 @@ fn with_elapsed_note(text: String, started_at: Instant) -> String {
     }
 }
 
+fn with_timeout_notice(text: String, notice: Option<&str>) -> String {
+    notice
+        .map(|notice| append_status(&text, notice))
+        .unwrap_or(text)
+}
+
+/// exec 失败时收尾输出并按协议文本生成错误。
+async fn exec_failure_error(
+    message: String,
+    output: &Arc<Mutex<SharedOutput>>,
+    on_update: Option<&AgentToolUpdateCallback>,
+    timeout_notice: Option<&str>,
+) -> AgentToolError {
+    let (snapshot, accumulator) = match finish_output(output, on_update).await {
+        Ok(value) => value,
+        Err(error) => return accumulator_tool_error(error),
+    };
+    let (text, _) = format_output(&snapshot, accumulator.get_last_line_bytes(), "");
+    // 只识别本地实现的两种协议文本；自定义 operations 的其他消息原样透传。
+    // `|unconfirmed` 表示命令启动后被 kill：沿用旧文案，但追加不要自动重试的安全提示。
+    if message == "aborted" || message.starts_with("aborted|") {
+        let mut text = append_status(&text, "Command aborted");
+        if message.contains("|unconfirmed") {
+            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
+        }
+        return tool_error(with_timeout_notice(text, timeout_notice));
+    }
+    if let Some(rest) = message.strip_prefix("timeout:") {
+        let (timeout_secs, suffix) = rest.split_once('|').unwrap_or((rest, ""));
+        let mut text = append_status(
+            &text,
+            &format!("Command timed out after {timeout_secs} seconds"),
+        );
+        text = with_timeout_notice(text, timeout_notice);
+        text = append_status(&text, timeout_hint());
+        if suffix.contains("unconfirmed") {
+            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
+        }
+        return tool_error(text);
+    }
+    let message = match timeout_notice {
+        Some(notice) => format!("{message}\n\n{notice}"),
+        None => message,
+    };
+    tool_error(message)
+}
+
 /// 详情 → `AgentToolResult.details`。
 fn details_value(details: Option<BashToolDetails>) -> JsonValue {
     match details {
@@ -1839,12 +1887,11 @@ impl ToolDefinitionExecute for ShellExecute {
             }
 
             let started_at = Instant::now();
-            // 工具层在启动进程前补齐默认超时，并按配置的上限校验显式值。
-            let timeout = Some(
-                resolve_timeout_ms_with_policy(input.timeout, &self.timeout_policy)
-                    .map_err(|error| tool_error(error.message))?
-                    / 1000.0,
-            );
+            // 工具层在启动进程前补齐默认超时；显式值超过配置上限时按上限执行并说明。
+            let (timeout_ms, timeout_notice) =
+                resolve_timeout_ms_clamped(input.timeout, &self.timeout_policy)
+                    .map_err(|error| tool_error(error.message))?;
+            let timeout = Some(timeout_ms / 1000.0);
             // 第 9 周：把当前（agent run/turn）trace context 注入子进程环境。
             // `TRACEPARENT`/`TRACESTATE` 在 env 替换之后仍是最终值，直接与 KIANA_* 同列。
             let mut exec_env = spawn_context.env.clone();
@@ -1894,37 +1941,13 @@ impl ToolDefinitionExecute for ShellExecute {
                 // 阶段 4a：exec 失败。先收尾输出（把已产生的部分内容放进错误文本），
                 // 再按 TS 的字符串协议区分 aborted / timeout / 其他错误。
                 Err(error) => {
-                    let message = error.to_string();
-                    let (snapshot, accumulator) =
-                        match finish_output(&output, on_update.as_ref()).await {
-                            Ok(value) => value,
-                            // TS：catch 里的 `await finishOutput()` 若抛错，会取代原始错误。
-                            Err(error) => return Err(accumulator_tool_error(error)),
-                        };
-                    let (text, _) = format_output(&snapshot, accumulator.get_last_line_bytes(), "");
-                    // 只识别本地实现的两种协议文本；自定义 operations 的其他消息原样透传。
-                    // `|unconfirmed` 后缀表示 relay 在命令启动后被 kill：文案仍沿用旧格式，
-                    // 但必须追加「可能已经执行、不要自动重试」的安全提示。
-                    if message == "aborted" || message.starts_with("aborted|") {
-                        let mut text = append_status(&text, "Command aborted");
-                        if message.contains("|unconfirmed") {
-                            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
-                        }
-                        return Err(tool_error(text));
-                    }
-                    if let Some(rest) = message.strip_prefix("timeout:") {
-                        let (timeout_secs, suffix) = rest.split_once('|').unwrap_or((rest, ""));
-                        let mut text = append_status(
-                            &text,
-                            &format!("Command timed out after {timeout_secs} seconds"),
-                        );
-                        text = append_status(&text, timeout_hint());
-                        if suffix.contains("unconfirmed") {
-                            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
-                        }
-                        return Err(tool_error(text));
-                    }
-                    return Err(tool_error(message));
+                    return Err(exec_failure_error(
+                        error.to_string(),
+                        &output,
+                        on_update.as_ref(),
+                        timeout_notice.as_deref(),
+                    )
+                    .await);
                 }
             };
 
@@ -1935,7 +1958,10 @@ impl ToolDefinitionExecute for ShellExecute {
             let (mut output_text, mut details) =
                 format_output(&snapshot, accumulator.get_last_line_bytes(), "(no output)");
             let Some(exit_code) = result.exit_code else {
-                let text = append_status(&output_text, "Command terminated without an exit code");
+                let text = with_timeout_notice(
+                    append_status(&output_text, "Command terminated without an exit code"),
+                    timeout_notice.as_deref(),
+                );
                 return Err(tool_error(text));
             };
             let mut cwd_changed = false;
@@ -2006,6 +2032,7 @@ impl ToolDefinitionExecute for ShellExecute {
             } else if cwd_changed && let Some(state) = active_shell_cwd.as_ref() {
                 output_text.push_str(&format!("\nShell cwd is now {}", state.current().display()));
             }
+            output_text = with_timeout_notice(output_text, timeout_notice.as_deref());
             output_text = with_elapsed_note(output_text, started_at);
             Ok(AgentToolResult {
                 content: vec![text_block(output_text)],

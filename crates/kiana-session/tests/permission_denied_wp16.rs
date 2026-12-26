@@ -181,3 +181,83 @@ async fn wp16_permission_denied_headless_workspace_ask_fails_fast_without_ui() {
     })
     .await;
 }
+
+/// #420：用 `file_path` 别名调用 `read` 不能绕过针对修复后路径的禁止规则。
+#[tokio::test]
+async fn wp16_file_path_alias_cannot_bypass_permission_deny_rule() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        harness
+            .session
+            .set_permission_mode(PermissionMode::Workspace);
+        let private = harness.temp_dir.path().join("private.txt");
+        let public = harness.temp_dir.path().join("public.txt");
+        fs::write(&private, b"private contents\n").unwrap();
+        fs::write(&public, b"public contents\n").unwrap();
+        harness
+            .session
+            .set_permission_rules(vec![PermissionRule::path(&private, RuleDecision::Deny)]);
+
+        harness.set_responses(vec![
+            faux_tool_response(
+                faux_tool_call("read", [("file_path".into(), json!("private.txt"))].into()),
+                StopReason::ToolUse,
+            ),
+            faux_tool_response(
+                faux_tool_call("read", [("file_path".into(), json!("public.txt"))].into()),
+                StopReason::ToolUse,
+            ),
+            faux_text_response("Done"),
+        ]);
+        harness
+            .session
+            .prompt("Read both files".into(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        let results: Vec<_> = harness
+            .session
+            .messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                AgentMessage::Standard(Message::ToolResult(result))
+                    if result.tool_name == "read" =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_error, "deny rule must block the alias call");
+        let denied = get_message_text(&AgentMessage::Standard(Message::ToolResult(
+            results[0].clone(),
+        )));
+        assert!(
+            denied.starts_with("Permission denied by rule for tool 'read' (read)."),
+            "{denied}"
+        );
+        assert!(
+            denied.contains(
+                "Note: arguments were repaired automatically (renamed 'file_path' to 'path')."
+            ),
+            "{denied}"
+        );
+        assert!(
+            !results[1].is_error,
+            "non-denied alias should run: {results:?}"
+        );
+        let allowed = get_message_text(&AgentMessage::Standard(Message::ToolResult(
+            results[1].clone(),
+        )));
+        assert!(allowed.contains("public contents"), "{allowed}");
+        assert!(
+            allowed.contains(
+                "Note: arguments were repaired automatically (renamed 'file_path' to 'path')."
+            ),
+            "{allowed}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}

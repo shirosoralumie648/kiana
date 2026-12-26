@@ -57,9 +57,14 @@ pub(super) async fn scoped_pool(
         }
         let scoped = match tool.name.as_str() {
             "grep" | "find" | "ls" => Some(scoped_search_tool(&tool.name, &boundary, &path_filter)),
-            "read" => Some(scoped_file_tool(&tool.name, &boundary, &read_state)),
+            "read" => Some(scoped_file_tool(
+                &tool.name,
+                &boundary,
+                &read_state,
+                Some(&path_filter),
+            )),
             "write" | "edit" | "apply_patch" if writable => {
-                Some(scoped_file_tool(&tool.name, &boundary, &read_state))
+                Some(scoped_file_tool(&tool.name, &boundary, &read_state, None))
             }
             "bash" if writable => {
                 scoped_shell(parent, source, root, parent_policy, configuration).await
@@ -163,6 +168,7 @@ fn scoped_file_tool(
     name: &str,
     boundary: &Arc<FileBoundary>,
     state: &Arc<ReadStateRegistry>,
+    path_filter: Option<&PathFilter>,
 ) -> AgentTool {
     let cwd = boundary.policy.cwd().to_string_lossy();
     let read_state = Some(state.clone());
@@ -172,6 +178,7 @@ fn scoped_file_tool(
             cwd,
             Some(ReadToolOptions {
                 read_state,
+                path_filter: path_filter.cloned(),
                 ..Default::default()
             }),
         ),

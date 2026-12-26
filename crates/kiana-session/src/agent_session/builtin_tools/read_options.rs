@@ -33,6 +33,7 @@ impl Core {
                 }),
             auto_resize_images: self.settings_manager.get_image_auto_resize(),
             read_state: Some(Arc::clone(&self.read_state)),
+            path_filter: Some(self.builtin_read_path_filter()),
             ..Default::default()
         }
     }

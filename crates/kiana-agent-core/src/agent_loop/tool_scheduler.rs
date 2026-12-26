@@ -11,10 +11,11 @@ use futures::FutureExt;
 use futures::future::join_all;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::argument_repair::{RepairedToolCall, repair_tool_call};
 use super::{
     AgentContext, AgentEvent, AgentEventSink, AgentLoopConfig, AgentTool, AssistantMessage,
     CancellationToken, ExecutedToolCallBatch, FinalizedToolCallOutcome, PrepaidToolUsage,
-    PreparedToolCall, ToolCallHooks, ToolExecutionScope, arguments_to_json,
+    PreparedToolCall, ToolCallHooks, ToolExecutionScope, append_note_to_result, arguments_to_json,
     create_error_tool_result, create_tool_result_message, emit_skipped_tool_result,
     emit_tool_execution_end, emit_tool_execution_update, emit_tool_result_message,
     execute_prepared_tool_call, finalize_executed_tool_call, is_aborted, lock, poll_steering,
@@ -143,7 +144,8 @@ impl ToolScheduler<'_> {
                 break;
             };
             let call = tool_call_at(assistant, index);
-            let args = arguments_to_json(&call.arguments);
+            let repaired = repair_tool_call(self.tools(), &call);
+            let args = arguments_to_json(&repaired.call.arguments);
             let tool = self.tools().iter().find(|tool| tool.name == call.name);
             if !group.is_empty()
                 && tool.is_none_or(|tool| self.classify(tool, &args) != ConcurrencySafety::Shared)
@@ -151,7 +153,7 @@ impl ToolScheduler<'_> {
                 break;
             }
             *next += 1;
-            let prepared = self.prepare(assistant, index, call, args).await;
+            let prepared = self.prepare(assistant, index, repaired).await;
             let exclusive = self.sequential
                 || matches!(&prepared, PreparedToolCall::Prepared { tool, args, .. }
                     if self.classify(tool, args) == ConcurrencySafety::Exclusive);
@@ -182,21 +184,21 @@ impl ToolScheduler<'_> {
         &self,
         assistant: &mut AssistantMessage,
         index: usize,
-        call: crate::types::AgentToolCall,
-        args: JsonValue,
+        repaired: RepairedToolCall,
     ) -> PreparedToolCall {
-        // Start 表示进入准备阶段。参数校验或授权仍可能阻止执行器运行。
+        // Start 表示进入准备阶段，参数是修复后的实际调用内容。
+        let call = repaired.call.clone();
         (self.emit)(AgentEvent::ToolExecutionStart {
             tool_call_id: call.id.clone(),
             tool_name: call.name.clone(),
-            args,
+            args: arguments_to_json(&call.arguments),
         })
         .await;
         let prepared = prepare_tool_call(
             self.context,
             assistant,
             Some(index),
-            &call,
+            repaired,
             &self.hooks,
             self.signal.clone(),
             self.tools(),
@@ -327,13 +329,23 @@ fn unexecuted(prepared: PreparedToolCall, reason: &str) -> FinalizedToolCallOutc
             duration_ms: None,
             stop_turn,
         },
-        PreparedToolCall::Prepared { tool_call, .. } => FinalizedToolCallOutcome {
+        PreparedToolCall::Prepared {
             tool_call,
-            result: create_error_tool_result(reason),
-            is_error: true,
-            duration_ms: None,
-            stop_turn: false,
-        },
+            repair_note,
+            ..
+        } => {
+            let mut result = create_error_tool_result(reason);
+            if let Some(note) = repair_note.as_deref() {
+                append_note_to_result(&mut result, note);
+            }
+            FinalizedToolCallOutcome {
+                tool_call,
+                result,
+                is_error: true,
+                duration_ms: None,
+                stop_turn: false,
+            }
+        }
     }
 }
 
