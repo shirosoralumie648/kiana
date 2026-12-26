@@ -6,7 +6,7 @@ use kiana_core::tools_manager::{
     ToolsManagerEnv, ensure_tool_without_status, ensure_tool_without_status_with,
 };
 use std::collections::BinaryHeap;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 
 /// 执行默认本地查找（`FindToolOptions.operations` 为 `None` 的分支）。
 pub(super) async fn run_local_find(
@@ -302,15 +302,17 @@ impl PathMatcher<'_> {
     }
 }
 
-/// spawn 子进程并收集 stdout（fd 与 rg 回退共用）。
-///
-/// `filtered` 为真时按 NUL 分隔并用 `path_filter` 检查（含父目录）；stderr 由独立任务
-/// 同时读空；取消时 `start_kill` 后仍等待 `wait()` 回收子进程。`supplemental` 是
-/// 子进程没有枚举到的候选路径（rg 不列出符号链接文件），同样经过 matcher 和过滤器。
+/// spawn 子进程并收集 stdout（fd 与 rg 回退共用）。`filtered` 为真时按 NUL 分隔并用
+/// `path_filter` 检查（含父目录）；stderr 由独立任务同时读空；取消时 `start_kill` 后仍等待
+/// `wait()` 回收子进程。`supplemental` 是子进程没枚举到的候选路径（rg 不列符号链接文件）。
+struct SpawnCommand<'a> {
+    program: &'a str,
+    binary: &'a str,
+    args: &'a [String],
+}
+
 async fn spawn_and_collect(
-    program: &str,
-    binary: &str,
-    args: &[String],
+    command: SpawnCommand<'_>,
     execute: &FindExecute,
     search_path: &Path,
     matcher: PathMatcher<'_>,
@@ -318,6 +320,11 @@ async fn spawn_and_collect(
     effective_limit: f64,
     signal: Option<&CancellationToken>,
 ) -> Result<Collected, AgentToolError> {
+    let SpawnCommand {
+        program,
+        binary,
+        args,
+    } = command;
     let mut child = spawn_process(binary, args, &spawn_options())
         .map_err(|error| tool_error(format!("Failed to run {program}: {error}")))?;
     let stderr_task = child.stderr.take().map(|mut stderr| {
@@ -488,9 +495,11 @@ async fn run_fd(
     args.push(search_path.to_string_lossy().into_owned());
 
     let collected = spawn_and_collect(
-        "fd",
-        fd_path,
-        &args,
+        SpawnCommand {
+            program: "fd",
+            binary: fd_path,
+            args: &args,
+        },
         execute,
         search_path,
         PathMatcher::Fd,
@@ -562,9 +571,11 @@ async fn run_rg_fallback(
     let supplemental = collect_symlink_entries(search_path, inside_git_repo, signal).await?;
 
     let collected = spawn_and_collect(
-        "ripgrep",
-        rg_path,
-        &args,
+        SpawnCommand {
+            program: "ripgrep",
+            binary: rg_path,
+            args: &args,
+        },
         execute,
         search_path,
         PathMatcher::Rg {

@@ -74,10 +74,8 @@ impl GrepExecute {
                                 {
                                     continue;
                                 }
-                                if !match_limit_reached {
-                                    if let Some(entry) = entry {
-                                        matches.push(entry);
-                                    }
+                                if !match_limit_reached && let Some(entry) = entry {
+                                    matches.push(entry);
                                 }
                                 match_count += 1.0;
                                 if match_count >= effective_limit {

@@ -1048,7 +1048,6 @@ impl FindExecute {
         {
             return Err(tool_error("Permission denied: search path is blocked."));
         }
-        let search_path_text = search_path.to_string_lossy().into_owned();
         let effective_limit = effective_limit(input.limit);
 
         // 分支条件是「调用方是否提供了自定义操作」（TS 的 `customOps?.glob`），
