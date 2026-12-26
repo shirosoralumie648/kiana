@@ -289,6 +289,24 @@ pub trait AgentSessionFacade: Send + Sync {
             .await
     }
 
+    /// `session.userBashPermissionRefusal(command)`：用户亲手输入的 bash。
+    ///
+    /// 默认委托旧入口，保持未覆写门面的行为不变。
+    async fn user_bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.bash_permission_refusal(command).await
+    }
+
+    /// `session.executeUserBash(command, undefined, options)`：用户亲手输入的 bash。
+    ///
+    /// 默认委托旧入口，保持未覆写门面的行为不变。
+    async fn execute_user_bash(
+        &self,
+        command: String,
+        options: ExecuteBashOptions,
+    ) -> Result<kiana_ext_api::tool_result::BashResult, AgentSessionError> {
+        self.execute_bash(command, options).await
+    }
+
     /// `session.recordBashResult(command, result, { excludeFromContext })`。
     fn record_bash_result(
         &self,

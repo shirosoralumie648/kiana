@@ -295,6 +295,12 @@ impl Ui {
                 |_| None,
             );
         }
+        if self.bash.running.is_some() {
+            return self.bash_running_hint(w, hits, y);
+        }
+        if self.bash.mode {
+            return self.bash_hint(w, hits, y);
+        }
         if self.feed.focused() || self.scroll > 0 {
             return self.reading_hint(w, hits, y);
         }
@@ -308,6 +314,7 @@ impl Ui {
     }
     fn compose(&self, w: usize, rows: usize) -> menu::Composer {
         let t = self.theme;
+        let bash_placeholder = self.bash.mode.then(|| self.bash_placeholder());
         let (editor, prompt, placeholder) = match self.picker {
             Some(Picker::Panel(super::Panel::Memory)) => {
                 (&self.query, "›", self.review.placeholder())
@@ -322,6 +329,11 @@ impl Ui {
             }
             Some(Picker::Actions) => (&self.query, "/", "native.agent.actions"),
             Some(_) => (&self.query, "›", "native.agent.filter"),
+            None if self.bash.mode => (
+                &self.draft,
+                "!",
+                bash_placeholder.as_deref().unwrap_or_default(),
+            ),
             None => (
                 &self.draft,
                 "›",
@@ -556,7 +568,7 @@ impl Ui {
         hits.place(0, lines.len(), menu_hits);
         lines.extend(before);
         input.targets(&mut hits, lines.len(), w, Target::Input);
-        if self.picker.is_none() && !self.work {
+        if self.picker.is_none() && !self.work && !self.bash.mode {
             let (commands, files) = if self.locale == Locale::English {
                 ("/ for commands", "@ for files")
             } else {

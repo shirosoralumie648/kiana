@@ -97,6 +97,10 @@ impl Ui {
         self.references = inputs.references;
         self.feed = Feed::load(&self.session, self.work);
         self.history = self.feed.history();
+        self.bash.mode = false;
+        self.bash.running = None;
+        self.bash.recall = None;
+        self.bash.history = self.feed.bash_commands();
         self.recalled = None;
         self.scroll = 0;
         self.context_percent.take();
@@ -124,6 +128,7 @@ impl Ui {
             || self.session.is_compacting()
             || self.session.is_streaming()
             || !self.steering.is_empty()
+            || self.bash.running.is_some()
         {
             return Err("当前会话仍有请求在处理，稍后再切换。".into());
         }

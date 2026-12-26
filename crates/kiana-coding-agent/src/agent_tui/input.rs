@@ -94,6 +94,8 @@ impl Ui {
     fn can_pick_rewind(&self) -> bool {
         self.local_project
             && !self.work
+            && !self.bash.mode
+            && self.bash.running.is_none()
             && self.draft.text.is_empty()
             && self.images.is_empty()
             && !self.events.active()
@@ -252,6 +254,21 @@ impl Ui {
         if !self.work && action == Some(Chat::Permissions) {
             return self.cycle_permission();
         }
+        if self.bash.mode {
+            if self.path_key(key, rows) {
+                return Ok(());
+            }
+            return self.bash_key(rpc, key, rows, previous).await;
+        }
+        if self.bash.running.is_some() {
+            if action == Some(Chat::Cancel)
+                || action == Some(Chat::ClearOrQuit)
+                    && self.draft.text.is_empty()
+                    && self.images.is_empty()
+            {
+                return self.abort_bash(rpc).await;
+            }
+        }
         if is("enter")
             && self.retry.ready
             && !self.events.active()
@@ -273,6 +290,8 @@ impl Ui {
             self.show_help();
         } else if action == Some(Chat::Commands) || (self.draft.text.is_empty() && key == "/") {
             self.pick(Picker::Actions);
+        } else if !self.work && self.draft.text.is_empty() && key == "!" {
+            self.enter_bash();
         } else if self.local_project && is("ctrl+t") {
             return self.start_files().await;
         } else if action == Some(Chat::CompleteOrQueue) && self.draft.reference().is_some() {

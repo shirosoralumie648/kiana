@@ -59,6 +59,7 @@ impl Feed {
                 }
             }
             Some(Entry::Thinking(block)) => block.expanded = !block.expanded,
+            Some(Entry::Bash(_)) => self.toggle_override(id),
             Some(_) => {
                 if !self.folded.remove(&id) {
                     self.folded.insert(id);
@@ -74,6 +75,7 @@ impl Feed {
             Entry::User(s) | Entry::Message(_, s) | Entry::Notice(_, s) => Some(s.to_owned()),
             Entry::HookNotice { body, .. } => Some(body.to_owned()),
             Entry::Tool(item) => Some(format!("{}\n{}", tool_title(item), tool_output(item))),
+            Entry::Bash(entry) => Some(entry.text()),
             Entry::Group(group) => Some(group.title()),
             Entry::Thinking(block) if block.visible() => Some(block.body.clone()),
             Entry::Thinking(_) => None,

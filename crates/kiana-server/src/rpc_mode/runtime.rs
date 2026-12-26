@@ -67,6 +67,7 @@ struct RuntimeSessionFacade {
     session: AgentSession,
 }
 
+#[async_trait(?Send)]
 impl AgentSessionFacade for RuntimeSessionFacade {
     fn agent_session(&self) -> AgentSession {
         self.session.clone()
@@ -74,6 +75,23 @@ impl AgentSessionFacade for RuntimeSessionFacade {
 
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         Some(self.session.agent())
+    }
+
+    async fn user_bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.session.user_bash_permission_refusal(command).await
+    }
+
+    async fn execute_user_bash(
+        &self,
+        command: String,
+        options: kiana_session::agent_session::ExecuteBashOptions,
+    ) -> Result<
+        kiana_ext_api::tool_result::BashResult,
+        kiana_session::agent_session::AgentSessionError,
+    > {
+        self.session
+            .execute_user_bash(command, None, Some(options))
+            .await
     }
 }
 

@@ -26,6 +26,8 @@ kiana --sandbox workspace-write
 
 这条策略同时作用于模型发起的 `bash`、`powershell`、会话接口 `execute_bash` 以及 TUI 里 `!command` 的默认本地执行路径；它们共用同一个会话级 `SandboxManager`。如果扩展通过 `user_bash` 事件提供了自己的 `operations`，执行环境由扩展负责。
 
+TUI 里用户亲手输入的 `!command` 不需要审批，但仍按会话权限模式与沙箱策略执行：`read-only` 下的非只读命令、沙箱拒绝和安全地板会拒绝，远程项目在远端执行。命令输入框上方标明当前是沙箱内、沙箱外还是远程项目，`/permissions report` 可查看完整状态。
+
 ### 添加可写根
 
 ```bash
