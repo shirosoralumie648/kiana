@@ -4,9 +4,9 @@ export const meta = {
   whenToUse: '分拣好以后，一次做 3 到 10 条。参数：{"issues": [472, 434], "branch": "fix/undo-and-approvals"}',
   phases: [
     { title: '准备', detail: '拉出批次分支并编一次' },
-    { title: '方案', detail: '每条三个角度摸底，三个方案，再定一个' },
+    { title: '方案', detail: '每条三个角度摸底，产品经理写清用户会看到什么，出三个方案，再定一个' },
     { title: '实现', detail: '一条一个工作树，按机器能力限制条数' },
-    { title: '挑错', detail: '六个角度挑，三个人反驳，再用真程序走一遍' },
+    { title: '挑错', detail: '六个角度挑，三个人反驳，用真程序走一遍，再由产品经理验收' },
     { title: '收活', detail: '一条一条接到批次分支上' },
     { title: '整批核对', detail: '合在一起再挑，跑完整自查' },
   ],
@@ -89,6 +89,14 @@ const SCOUTS = [
   ['仓库里已有什么', '查 Wiki、长期决定、相关 issue 和提交历史，对涉及的文件跑 scripts/rules_for.py。列出能直接用的现成函数、已有的测试、会被牵连的调用方，以及不能碰的规则。'],
   ['做到最好是什么样', '看同类产品的公开文档和公开源码怎么处理同一件事，列出用户会期待的完整行为，以及容易漏掉的情况：中断、并发、空的、特别大的、中文路径、没权限、断网、旧数据、三个平台。'],
 ]
+const PAGE = 'docs/wiki/product/users-and-experience.md'
+const BRIEF = object({
+  state: { enum: ['go', 'ask'] },
+  why: { ...text, description: 'ask 写要用户决定什么、你推荐哪个。go 写它让哪条路的哪一步变好' },
+  visible: { type: 'boolean', description: '用户能不能感觉到变化。只改内部、测试和流程的填 false' },
+  story: { ...text, description: '谁、在哪一步、现在看到什么；改完看到什么、按几下、等多久、出错时看到什么、怎么反悔；这次不做什么。界面上的字直接写出原文' },
+  acceptance: { ...list, description: '没看过代码的人照着就能试的验收标准' },
+})
 const ANGLES = [
   ['最稳', '改动最小、最不容易出错，从根上修，不打补丁。'],
   ['体验最好', '从用户的感受倒推，该有的反馈、撤销和错误说明都有。'],
@@ -108,14 +116,22 @@ async function plan(n) {
   const found = await all(SCOUTS.map(([name, job]) => () =>
     work(`${where}为 issue #${n} 摸底，只负责“${name}”：${job}\n写清楚查到的事实和出处，不确定的单独标出来。`,
       { label: `#${n} ${name}`, phase: '方案' })))
-  const facts = found.map((report, i) => `## ${SCOUTS[i][0]}\n${report}`).join('\n\n')
+  const reports = found.map((report, i) => `## ${SCOUTS[i][0]}\n${report}`).join('\n\n')
+  const brief = await work(`${where}你是 Kiana 的产品经理，写代码的人动手之前，由你定 issue #${n} 做完是什么样。先读 ${batchDir}/${PAGE}，怎么算好用、怎么取舍都按那里写的来。
+- 从用户的感受倒推，能让程序自己定的就不要多一个开关，能放进现有入口的就不要新开一个。
+- issue 要的一样不少，也不往外扩。
+- 做了反而更难用、和别的功能重复，或者该去掉而不是补上：state 填 ask，让用户决定。修 bug、安全和自动检查都直接填 go，一般的取舍自己定。
+
+${reports}`, { label: `#${n} 产品说明`, phase: '方案', schema: BRIEF })
+  if (brief.state === 'ask') return { state: 'ask', why: brief.why }
+  const facts = `${reports}\n\n## 产品说明\n${brief.story}\n- ${brief.acceptance.join('\n- ')}`
   const drafts = await all(ANGLES.map(([name, aim]) => () =>
     work(`${where}为 issue #${n} 写一个方案，角度是“${name}”：${aim}\n写清楚改哪些文件、行为怎么变、怎么验证、有什么风险。摸底结果：\n\n${facts}`,
       { label: `#${n} 方案：${name}`, phase: '方案' })))
   const choose = extra => work(`${where}为 issue #${n} 定方案。三个方案里选最好的做底子，把另外两个的长处并进来，结果要具体到别人照着就能写。
 - 代码里已经做好、从用户入口就能用到：state 填 done。
 - 要用户拍板才能动，比如和 docs/wiki/decisions/standing.md 冲突、要花钱、要删用户的数据：state 填 ask。一般的取舍自己定，不要问。
-- 其他都填 go。acceptance 逐条写，每条都能亲手试出来。
+- 其他都填 go。acceptance 逐条写，每条都能亲手试出来，产品说明里的每一条都要在。
 - 范围以 issue 的原话和验收标准为准，它要的一样不少。为了从根上修好、并且守住它不再坏的，算在里面。顺带发现的别的问题、换个地方的加强，写进 newIssues，不要塞进方案。
 同一批还有这些：${issues.join('、')}。
 
@@ -125,9 +141,10 @@ ${drafts.map((draft, i) => `## 方案：${ANGLES[i][0]}\n${draft}`).join('\n\n')
   const chosen = await choose('')
   const doubts = await work(`${where}issue #${n} 定了下面这个结论。你来找它的毛病：结论对不对，漏了哪种用户会遇到的情况，哪一步照着做会出错，哪条验收标准试不出来。去代码里核对，只写站得住的；没有就留空。\n\n${JSON.stringify(chosen)}`,
     { label: `#${n} 挑方案的毛病`, phase: '方案', schema: object({ problems: list }) })
-  return doubts.problems.length
-    ? choose(`\n\n## 上一版结论\n${JSON.stringify(chosen)}\n\n## 别人挑出的毛病，成立的都要解决\n- ${doubts.problems.join('\n- ')}`)
+  const final = doubts.problems.length
+    ? await choose(`\n\n## 上一版结论\n${JSON.stringify(chosen)}\n\n## 别人挑出的毛病，成立的都要解决\n- ${doubts.problems.join('\n- ')}`)
     : chosen
+  return { ...final, story: brief.visible ? brief.story : undefined }
 }
 
 const LENSES = [
@@ -183,13 +200,23 @@ ${settled.length ? `已经查过、不用再提的：\n- ${settled.join('\n- ')}
       const tried = await work(`${HOUSE}\n${place.read}\n代码已经看过了，现在用真的程序证明它能用。只有你在用 ${place.dir}，可以在里面编译。
 1. 编出程序，跑改到的部分的测试。
 2. 亲手走一遍用户的场景，逐条试验收标准，再试几种会出错的情况。终端界面可以借 scripts/test_agent_tui.py 里的假模型和假终端，云端和 IDE 用各自的浏览器测试。配置和项目都放临时目录。
-3. 反证：临时撤掉起作用的那几行，对应的测试必须失败，记下哪个测试、报了什么。然后恢复，git status 必须和开始时一样。
+3. 反证：临时撤掉起作用的那几行，对应的测试必须失败，记下哪个测试、报了什么。然后恢复，git status 必须和开始时一样，再把程序重新编一次，后面的人还要用。
 不要修代码，发现的问题写进 problems。${place.goal}`, {
         label: `${place.name} 用真程序试`, phase: place.phase,
         schema: object({ problems: PROBLEMS, ran: { ...list, description: '命令和结果' }, proof: text, notTried: list }),
       })
-      if (!tried.problems.length) return { rounds: round, ...tried }
       real = tried.problems
+      if (!real.length && place.accept) {
+        const accepted = await work(`${HOUSE}\n${LOOK}\n你是产品经理，来验收。测试已经全过了，你只管一件事：用户用着顺不顺。不看代码，也不看测试。
+程序在 ${place.dir}/target/debug/kiana，刚编好。终端界面可以借 scripts/test_agent_tui.py 里的假模型和假终端，云端和 IDE 用各自的浏览器测试。配置和项目都放临时目录。先读 ${place.dir}/${PAGE}。
+${place.accept}
+让用户办不成、看不懂、多走一步、等得没底、没法反悔的，写进 problems，附上屏幕上的原文，where 写在哪一步。只是口味不同的不写，没有就留空。
+${settled.length ? `已经查过、不用再提的：\n- ${settled.join('\n- ')}` : ''}`, {
+          label: `${place.name} 产品验收`, phase: place.phase, schema: object({ problems: PROBLEMS }),
+        })
+        real = accepted.problems
+      }
+      if (!real.length) return { rounds: round, ...tried }
     }
     clean = 0
     log(`${place.name} 第 ${round} 轮：${real.length} 个问题要改`)
@@ -212,13 +239,14 @@ function inTurn(job) {
   return mine
 }
 
-async function build(n, { plan: how, acceptance, why, files: planned = [] }, lane) {
+async function build(n, { plan: how, acceptance, why, story, files: planned = [] }, lane) {
   const dir = `${ready.root}/.claude/worktrees/lane-${lane}`
   const goal = `\n要做的是 issue #${n}（${readIssue(n)}）。\n方案：${how}\n选它的理由：${why}\n验收标准：\n- ${acceptance.join('\n- ')}`
   const place = {
     name: `#${n}`, phase: '挑错', dir, goal,
     read: `要看的改动：cd ${dir} && git diff ${branch}...task/${n}，工作树在 ${dir}。${goal}`,
     write: `你的目录是 ${dir}，分支 task/${n}，只在这里改。`,
+    accept: story && `动手之前说好的样子：${story}\n照着它从头走到尾，再故意走错一次。验收标准：\n- ${acceptance.join('\n- ')}`,
   }
   const ruleTarget = planned.length ? planned.join(' ') : '（先定好要改的文件再补上路径）'
   const wrote = await work(`${HOUSE}\n你来写 issue #${n}。
@@ -310,6 +338,7 @@ if (landed.length) {
     name: '整批', phase: '整批核对', dir: batchDir, goal,
     read: `要看的是整批改动：cd ${batchDir} && git diff ${base}...${branch}。${goal}`,
     write: `你的目录是 ${batchDir}，分支 ${branch}，只在这里改。`,
+    accept: `这一批几件事合在一起。从那张“要走的几条路”里挑出碰到了的，每条都从头走到尾，数步数和要先学的词，和目标比。${goal}`,
   }
   try {
     const checked = await refine(place, BATCH_LENSES)

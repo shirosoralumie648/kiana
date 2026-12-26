@@ -16,11 +16,18 @@ description: 把 Kiana 开着的 issue 一批一批做完。用户说“继续�
 3. 这个会话里有没跑完的 Workflow（额度用完、退出过），就接着跑那一次运行，不要新开：做完的步骤会直接用上次的结果。
 4. 换了会话，上次的运行接不上。先告诉用户：用 `claude --resume` 回到原来的会话能省下重来的部分。他说不用，或者原来的会话没了，再看 `.claude/worktrees/batch`：上面有没推的分支，就用同样的 `issues` 和 `branch` 再跑一次 `kiana-batch`，收好的会跳过，写到一半的会接着写，方案要重新定。
 
-## 2. 分拣
+## 2. 先站在用户那边用一遍，再分拣
 
-没有 `queue.json`，或者做完五批以后，跑一次 `kiana-triage`，结果原样存成 `queue.json`。
+没有 `.claude/backlog/product.json`，或者又做完了三批，先跑一次 `kiana-product`，结果原样存成 `product.json`，上一次的改名留着。
 
-`needsUser` 里的一次问完，每条带上你的建议，不等回答就往下做。`alreadyDone` 和 `duplicates` 列给用户，他同意后再关。
+1. 把 `summary` 和 `scores` 做成一张表给用户看：每条路走通没有、几步、同类里最好的几步、等多久、几个要先学的词。`-1` 是没量到，不是零。有上一次就并排放，变差的标出来。
+2. `top` 里没有对应 issue 的，查重后提成 issue。比上次变差的也提，排最前。
+3. `cut` 只是建议，问用户，没点头不动。
+4. `unwalked` 和 `unchecked` 如实说没走过、没核对，不能当成没问题。
+
+然后分拣：没有 `queue.json`、做完五批，或者 `top` 里有新提的 issue，就跑一次 `kiana-triage`，结果原样存成 `queue.json`。
+
+`needsUser` 和 `suggestDrop` 里的一次问完，每条带上建议，不等回答就往下做。`suggestDrop` 没有排进批次，用户说要做的，补进 `queue.json`。`alreadyDone` 和 `duplicates` 列给用户，他同意后再关。
 
 ## 3. 做一批
 
