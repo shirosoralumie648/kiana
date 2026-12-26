@@ -36,7 +36,7 @@ impl ContinuityRuntime {
             return None;
         }
         let seq = self.next_record_seq.fetch_add(1, Ordering::SeqCst);
-        let mut record = ExecutionRecord::record(tool, arguments, output, status, seq);
+        let mut record = ExecutionRecord::record(tool, arguments, output, status, seq, None);
         sign(&mut record);
         self.records
             .lock()

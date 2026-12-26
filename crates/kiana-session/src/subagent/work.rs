@@ -1317,6 +1317,7 @@ mod tests {
                 args_artifact: None,
                 output_artifact: None,
                 status: ReceiptStatus::Succeeded,
+                failure_stage: None,
                 host_builtin: Some(true),
                 signed_receipt: None,
                 seq: 1,

@@ -26,7 +26,7 @@ use std::path::{Component, Path, PathBuf};
 
 use kiana_ai::types::JsonValue;
 
-use crate::subagent::result::ReceiptStatus;
+use crate::subagent::result::{FailureStage, ReceiptStatus};
 
 mod criterion;
 use criterion::evaluate_leaf;
@@ -35,6 +35,7 @@ mod execution_record;
 mod json;
 pub mod paired;
 pub mod recurrence;
+pub mod staged_runner;
 pub use execution_record::ExecutionRecord;
 pub(crate) use json::exact_spec as exact_json_spec;
 
@@ -475,8 +476,9 @@ fn evaluate_tests_passed(
             leaf.checked = true;
             leaf.holds = false;
             leaf.detail = format!(
-                "latest matching execution recorded status={}",
-                other.as_str()
+                "latest matching execution recorded status={}; {}",
+                other.as_str(),
+                failure_stage_hint(execution.receipt.failure_stage())
             );
             return;
         }
@@ -509,6 +511,26 @@ fn evaluate_tests_passed(
             leaf.detail =
                 "matching execution recorded no recognizable test-summary shape".to_string();
         }
+    }
+}
+
+/// 非成功执行回执上的下一步提示；阶段只来自运行器自己确认的 `failureStage`，
+/// 旧回执或没有记录阶段时一律按未知处理，不根据输出文本推断。
+fn failure_stage_hint(stage: FailureStage) -> &'static str {
+    match stage {
+        FailureStage::Setup => {
+            "测试尚未开始，在准备环境阶段中止；请打开这次执行记录检查环境/依赖，修复后重跑"
+        }
+        FailureStage::Compile => {
+            "测试尚未开始，在编译阶段中止；请打开这次执行记录检查编译错误，修复后重跑"
+        }
+        FailureStage::Test => {
+            "测试已开始，在测试运行阶段中止；请打开这次执行记录查看失败的测试，修复后重跑"
+        }
+        FailureStage::Finish => {
+            "测试主体已执行，在收尾/报告阶段中止；请打开这次执行记录确认结果是否完整，必要时重跑"
+        }
+        FailureStage::Unknown => "失败阶段未知；请打开这次执行记录查看原始输出后重跑",
     }
 }
 

@@ -62,6 +62,7 @@
 - `judgedBy` 记录判定者；旧数据没有判定者时写 `"unknown"`。
 - `returned: true` 时必须带非空 `returnReason`；`returned: false` 时 `returnReason` 为 `null`。
 - `evidence[]` 每项至少包含 `seq`、`sha256`、`artifact` 之一，未给出的字段为 `null`。
+- `tests_passed` 未通过时，`detail` 在 `status=...` 后附下一步提示：运行器确认的准备环境、编译、测试运行或收尾/报告阶段，或“失败阶段未知”并指向原执行记录。阶段来自执行回执的 `failureStage`（`setup`/`compile`/`test`/`finish`/`unknown`），只由运行器自己确认，仅作诊断提示，不受签名保护，也不根据输出关键词推断。
 
 ### 最终汇报
 

@@ -332,6 +332,23 @@ impl ReceiptStatus {
     }
 }
 
+/// 运行器自己确认的失败阶段；仅作诊断提示，不在签名绑定里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureStage {
+    /// 准备环境。
+    Setup,
+    /// 编译。
+    Compile,
+    /// 运行测试。
+    Test,
+    /// 收尾/报告。
+    Finish,
+    /// 未知（旧回执或没有运行器确认）。
+    #[default]
+    Unknown,
+}
+
 /// 原始参数/输出在凭证里保留的上限（字节）。
 ///
 /// 超过上限时优先将脱敏后的规范 JSON 落盘至会话 [`ArtifactStore`] 并写入
@@ -395,6 +412,9 @@ pub struct ToolReceipt {
     pub output_artifact: Option<ArtifactRef>,
     /// 状态。
     pub status: ReceiptStatus,
+    /// 运行器确认的失败阶段（仅诊断提示，不受签名保护）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<FailureStage>,
     /// 宿主签发的执行来源：`Some(true)` 表示宿主内建工具执行，`Some(false)` 表示扩展/非内建遮蔽，
     /// `None` 表示来源未记录（旧账本或外部流式输入）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +427,11 @@ pub struct ToolReceipt {
 }
 
 impl ToolReceipt {
+    /// 失败阶段；未记录时为 [`FailureStage::Unknown`]，不从输出文本推断。
+    pub fn failure_stage(&self) -> FailureStage {
+        self.failure_stage.unwrap_or(FailureStage::Unknown)
+    }
+
     pub(crate) fn binding<'a>(
         &'a self,
         context: &'a crate::receipt::ReceiptContext,

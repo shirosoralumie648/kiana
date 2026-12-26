@@ -256,6 +256,7 @@ async fn oversized_test_output_spills_to_artifact_store_and_verifies_passed() {
             &output_value,
             ReceiptStatus::Succeeded,
             None,
+            None,
         );
         let spilled = &receipts.receipts()[0];
         assert!(spilled.output.is_none(), "oversized output must not inline");
@@ -403,6 +404,7 @@ async fn dirty_working_tree_mutation_after_tool_execution_invalidates_receipt_as
             args_artifact: None,
             output_artifact: None,
             status: "succeeded".into(),
+            failure_stage: None,
             host_builtin: Some(true),
             signed_receipt: None,
         }];
@@ -470,6 +472,7 @@ async fn dirty_working_tree_mutation_after_tool_execution_invalidates_receipt_as
                 args_artifact: None,
                 output_artifact: None,
                 status: "succeeded".into(),
+                failure_stage: None,
                 host_builtin: Some(true),
                 signed_receipt: None,
             }],

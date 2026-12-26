@@ -37,6 +37,7 @@ fn add_run(header: &mut WorkHeader, id: &str, fields: Vec<Option<Value>>) {
                 args_artifact: None,
                 output_artifact: None,
                 status: if i % 5 == 0 { "failed" } else { "succeeded" }.into(),
+                failure_stage: None,
                 host_builtin: None,
                 signed_receipt: None,
             }

@@ -1443,13 +1443,14 @@ impl SubagentRuntime {
                     args,
                     tool_result_text(&result.content),
                     status,
+                    None,
                     signing,
                 );
                 let output = serde_json::to_value(&result).unwrap_or(JsonValue::Null);
                 self.receipts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .finish_tool(tool_call_id, &output, status, signing);
+                    .finish_tool(tool_call_id, &output, status, None, signing);
                 Ok(result)
             }
             Err(error) => {
@@ -1459,17 +1460,14 @@ impl SubagentRuntime {
                     args,
                     error.message.clone(),
                     ReceiptStatus::Failed,
+                    None,
                     signing,
                 );
+                let output = JsonValue::String(error.message.clone());
                 self.receipts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .finish_tool(
-                        tool_call_id,
-                        &JsonValue::String(error.message.clone()),
-                        ReceiptStatus::Failed,
-                        signing,
-                    );
+                    .finish_tool(tool_call_id, &output, ReceiptStatus::Failed, None, signing);
                 Err(SubagentError::ToolFailed {
                     tool: tool_name.to_string(),
                     message: error.message,

@@ -3072,6 +3072,7 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                     args_artifact: None,
                     output_artifact: None,
                     status: "succeeded".into(),
+                    failure_stage: None,
                     host_builtin: Some(true),
                     signed_receipt: None,
                 }],

@@ -1238,6 +1238,7 @@ async fn live_v3_acceptance_checks_adopted_signatures_and_rejects_unsigned_refer
                     args_artifact: None,
                     output_artifact: None,
                     status: "succeeded".into(),
+                    failure_stage: None,
                     host_builtin: Some(true),
                     signed_receipt: None,
                 };
