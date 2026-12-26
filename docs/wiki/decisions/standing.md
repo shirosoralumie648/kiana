@@ -11,7 +11,7 @@
 | D03 | 管家自己保持一份短上下文，丢掉的随时查得回 | 2026-12-22 | #279 | `crates/kiana-session/src/**` `crates/kiana-session-core/src/**` | 有数据说明短上下文做得更差 |
 | D04 | 用户能从正常入口用到，才算做完 | 2026-12-22 | #286 | `crates/**` `cloud/**` `ide/**` | 用户提出 |
 | D05 | 用户能直接看到 Agent 每一步实际做了什么，不只听它自己说 | 2026-12-22 | #236、#242 | `crates/kiana-coding-agent/src/**` `ide/**` `cloud/web/**` | 用户提出 |
-| D06 | 云端按 token 用量计费，不按次数 | 2026-12-22 | #174、#180 | `cloud/**` | 用户提出 |
+| D06 | 云端按 token 用量计费，不按次数；例外：上游按次收费的模型自带搜索按实际次数 × 目录单价单列计入费用和额度（用户批准，#277） | 2026-12-22 | #174、#180、#277 | `cloud/**` | 用户提出 |
 | D07 | IDE 在 VS Code 的基础上做，操作习惯学 JetBrains | 2026-12-22 | #223 | `ide/**` | VS Code 上游不能满足必需功能 |
 | D08 | 分支分四类：`master` 正式版，`release/v…` 发布，`dev` 开发主线，任务分支合完就删 | 2026-12-22 | [分支](../10-engineering-operations.md#分支) | `.github/workflows/**` `scripts/devloop.py` | 用户提出 |
 | D09 | 大功能做完就自动发一个功能版，包括更新 `master` 和公开下载，不再问用户。大版本由用户决定 | 2026-12-22 | [自动发布](../13-release-and-compatibility.md#自动发布功能版) | `scripts/auto_release.py` `scripts/release.py` `.github/workflows/release*.yml` | 用户提出 |
