@@ -8,6 +8,14 @@ pub(super) struct Retry {
 }
 
 impl Ui {
+    fn note_unfinished_plan(&mut self, status: &Value) {
+        if status == "completed"
+            && let Some(notice) = super::plan::remaining_notice(&self.session.plan_state())
+        {
+            self.feed.note(false, notice);
+        }
+    }
+
     pub(super) async fn retry_turn(&mut self, rpc: &mut Rpc) -> Result<(), String> {
         self.idle()?;
         let request = self.retry.request.as_mut().ok_or("没有可重试的消息。")?;
@@ -270,6 +278,7 @@ impl Ui {
                 }
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
+                    self.note_unfinished_plan(&msg["params"]["turn"]["status"]);
                     self.retry.ready =
                         self.retry.request.is_some() && msg["params"]["turn"]["status"] == "failed";
                     if self.retry.ready {

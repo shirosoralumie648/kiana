@@ -1,7 +1,7 @@
 //! Anchor live plan and PM snapshots to an authorized request prefix. They
 //! are derived state, never additional messages in the human transcript.
 //! A compaction, branch change or permission binding change starts a new log.
-use super::plan_tools::plan_prompt;
+use super::plan_tools::{plan_prompt, plan_reminder};
 use super::*;
 use crate::work_context::ScopedProjection;
 
@@ -12,6 +12,7 @@ pub(super) struct Notes {
     snapshot: Option<String>,
     plan: Option<String>,
     history: Vec<(usize, AgentMessage)>,
+    pub(super) reminder: plan_reminder::State,
 }
 
 fn user_note(text: String, timestamp: i64) -> AgentMessage {
@@ -30,6 +31,7 @@ impl Notes {
         messages: &mut Vec<AgentMessage>,
         home: Option<String>,
         plan: Option<String>,
+        extra: Option<String>,
         before_input: bool,
     ) {
         // A truncated or forked timeline must not see notes from a later turn.
@@ -71,6 +73,9 @@ impl Notes {
             let text = plan.clone().unwrap_or_else(|| "<plan-state active=\"false\">Plan mode is off. Earlier plan reminders are no longer active.</plan-state>".to_owned());
             self.history.push((end, user_note(text, now_ms())));
             self.plan = plan;
+        }
+        if let Some(extra) = extra {
+            self.history.push((end, user_note(extra, now_ms())));
         }
         // Reverse replay keeps multiple reminders on the same boundary in
         // insertion order. Never change a saved message or tool result.
@@ -164,23 +169,30 @@ impl Core {
                 plan = SessionPlanState::default();
             }
         }
-        let reminder = plan_prompt::reminder(
-            &self.settings_manager.get_planning_settings(),
-            &plan,
-            |name| {
+        let settings = self.settings_manager.get_planning_settings();
+        let mut notes = lock(&self.request_notes);
+        let (reminder, extra) = {
+            let declared = |name: &str| {
                 context
                     .tools
                     .as_ref()
                     .is_some_and(|t| t.iter().any(|tool| tool.name == name))
-            },
-        );
+            };
+            let reminder = plan_prompt::reminder(&settings, &plan, &declared);
+            let user_messages = plan_reminder::human_user_message_count(&scope.messages);
+            let extra = notes
+                .reminder
+                .observe_request(&settings, &plan, &declared, user_messages);
+            (reminder, extra)
+        };
         let before_input = self.in_personal_workspace();
-        lock(&self.request_notes).update(
+        notes.update(
             scope,
             owner,
             &mut context.messages,
             home,
             reminder,
+            extra,
             before_input,
         );
     }
@@ -270,6 +282,7 @@ mod tests {
             &mut messages,
             Some(initial.into()),
             None,
+            None,
             true,
         );
         let sent = messages;
@@ -281,6 +294,7 @@ mod tests {
             "owner".into(),
             &mut messages,
             Some(updated.into()),
+            None,
             None,
             true,
         );
@@ -297,6 +311,7 @@ mod tests {
             &mut replay,
             Some(updated.into()),
             None,
+            None,
             true,
         );
         assert_eq!(messages, replay);
@@ -309,6 +324,7 @@ mod tests {
             &mut messages,
             Some("fork-state".into()),
             None,
+            None,
             true,
         );
         assert_eq!(texts(&messages), vec!["fork-state", "fork"]);
@@ -318,6 +334,7 @@ mod tests {
             "new-owner".into(),
             &mut messages,
             Some("allowed".into()),
+            None,
             None,
             true,
         );

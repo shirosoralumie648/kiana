@@ -2,7 +2,7 @@
 //! separate from chat. Only the session may approve a plan or change mode.
 use super::*;
 use crate::terminal_ui::{clean, style::*};
-use kiana_session::agent_session::SessionPlanState;
+use kiana_session::agent_session::{PlanStepStatus, SessionPlanState};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Edit {
@@ -12,6 +12,18 @@ pub(super) struct Edit {
 pub(super) struct Approval {
     cancel: CancellationToken,
     job: tokio::task::JoinHandle<Result<&'static str, String>>,
+}
+
+pub(super) fn unfinished_count(plan: &SessionPlanState) -> usize {
+    plan.steps
+        .iter()
+        .filter(|step| step.status != PlanStepStatus::Completed)
+        .count()
+}
+
+pub(super) fn remaining_notice(plan: &SessionPlanState) -> Option<String> {
+    let remaining = unfinished_count(plan);
+    (remaining > 0).then(|| format!("计划还有 {remaining} 步没完成"))
 }
 
 pub(super) fn body(plan: &SessionPlanState) -> String {

@@ -796,6 +796,7 @@ impl Core {
         self.emit(AgentSessionEvent::AgentSettled { aborted });
         self.is_emitting_agent_settled
             .store(false, Ordering::SeqCst);
+        self.emit_unfinished_plan_notice(aborted);
 
         // TS: `const deferred = this._deferredSettledActions.splice(0)` —— 一次性快照；
         // 处理期间新入队的动作不会被同一批执行。动作的错误会向外抛出（最后 reject

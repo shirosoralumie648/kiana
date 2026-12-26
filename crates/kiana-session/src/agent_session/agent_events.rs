@@ -66,6 +66,7 @@ impl Core {
                                     }
                                 })
                                 .collect();
+                            core.note_plan_turn_results(&effective_tool_results);
                             lock(&core.boundary_dispatched_messages).insert(message_key(
                                 &AgentMessage::Standard(Message::Assistant(
                                     effective_assistant.clone(),
@@ -90,6 +91,18 @@ impl Core {
                                 || previous_decision
                                     == Some(kiana_agent_core::types::AgentTurnDecision::Continue)
                             {
+                                return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
+                            }
+                            let stopped_without_tools = effective_assistant.stop_reason
+                                == kiana_ai::types::StopReason::Stop
+                                && effective_tool_results.is_empty()
+                                && !effective_assistant.content.iter().any(|block| {
+                                    matches!(
+                                        block,
+                                        kiana_ai::types::AssistantContentBlock::ToolCall(_)
+                                    )
+                                });
+                            if stopped_without_tools && core.request_plan_wrap_up() {
                                 return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
                             }
                             None
