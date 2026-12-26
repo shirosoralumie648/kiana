@@ -247,10 +247,16 @@ impl Core {
         }
     }
 
+    /// 返回 `true` 表示整句话只是让程序记事，已经处理完，不用再发给模型。
     pub(crate) async fn handle_explicit_memory_intent(&self, raw_text: &str) -> bool {
-        let Some(body) = crate::memory_intent::classify_memory_request(raw_text) else {
+        let Some(request) = crate::memory_intent::classify_memory_request(raw_text) else {
             return false;
         };
+        let body = request.body;
+        if !request.only {
+            self.save_standing_preference(&body);
+            return false;
+        }
         if !self.is_memory_persistent() {
             notify_user(self, EPHEMERAL_MEMORY_NOTE, NotifyKind::Warning);
             return true;
@@ -283,14 +289,39 @@ impl Core {
             });
         match result {
             Ok(receipt) => {
-                if let Some(options) = self.rebuild_system_prompt(&self.get_active_tool_names()) {
-                    *lock(&self.run_system_prompt_options) = Some(options);
-                }
+                self.refresh_prompt_after_memory_save();
                 notify_user(self, &receipt, NotifyKind::Info);
             }
             Err(error) => notify_user(self, &format!("没有保存到记忆：{error}"), NotifyKind::Error),
         }
         true
+    }
+
+    /// “以后都用 pnpm”这类规矩顺手存下，话仍然发给模型。
+    ///
+    /// 记忆没开、临时对话或没有界面显示回执时不存，也不打断，由模型决定要不要记。
+    fn save_standing_preference(&self, body: &str) {
+        let Some(ui) = live_ui(self).filter(|_| self.is_memory_persistent()) else {
+            return;
+        };
+        let Some(Ok(receipt)) = self
+            .active_memory()
+            .map(|memory| memory.save_explicit(body))
+        else {
+            return;
+        };
+        self.refresh_prompt_after_memory_save();
+        ui.notify(&receipt, Some(NotifyKind::Info));
+        lock(&self.pending_hook_contexts).push(format!(
+            "<memory-saved>This standing preference is already in memory: {}. Do not save it again. Follow it and answer the message.</memory-saved>",
+            crate::work_context::escape_xml(body)
+        ));
+    }
+
+    fn refresh_prompt_after_memory_save(&self) {
+        if let Some(options) = self.rebuild_system_prompt(&self.get_active_tool_names()) {
+            *lock(&self.run_system_prompt_options) = Some(options);
+        }
     }
 }
 

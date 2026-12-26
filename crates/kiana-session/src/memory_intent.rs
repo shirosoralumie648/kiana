@@ -2,14 +2,8 @@
 //!
 //! 纯函数、不读环境也不写盘；分类器供宿主直接保存、TUI 上下文判定共用。
 
-/// 明确的记忆指令触发词（按从长到短优先匹配，避免只截到“记住”半截）。
-const TRIGGERS: &[&str] = &[
-    "从今往后",
-    "以后都不要",
-    "以后不要",
-    "下次不要再",
-    "不要再",
-    "请不要再",
+/// 明说要记下来的词。整句话就是这件事时，由程序直接保存，不用问模型。
+const REMEMBER: &[&str] = &[
     "帮我记一下",
     "帮我记住",
     "帮忙记住",
@@ -22,6 +16,7 @@ const TRIGGERS: &[&str] = &[
     "记一条",
     "加个记忆",
     "存进记忆",
+    "存到记忆里",
     "存到记忆",
     "记入记忆",
     "写进记忆",
@@ -35,30 +30,56 @@ const TRIGGERS: &[&str] = &[
     "不要忘记",
     "不能忘",
     "不准忘",
+];
+
+/// “记”前面可以有的话；再长就是在说别的事，顺带提到“记住”。
+const LEADS: &[&str] = &[
+    "",
+    "好",
+    "好的",
+    "对了",
+    "另外",
+    "还有",
+    "把这个",
+    "把这条",
+    "把下面这条",
+    "请把这个",
+    "请把这条",
+];
+
+/// 以后一直要遵守的规矩。也可能是在回答模型刚问的话或提新要求，所以保存以后照常发给模型。
+const STANDING: &[&str] = &[
+    "从今往后",
+    "以后不要",
+    "以后别",
     "以后都",
     "以后要",
     "以后请",
-    "以后用",
     "以后按",
     "以后提交",
+    "以后不再",
+    "下次不要",
+    "下次别",
     "下次要",
     "下次请",
-    "往后",
+    "往后这个",
+    "往后都",
+    "往后要",
     "今后",
     "统一用",
     "默认用",
     "一直用",
     "始终用",
-    "每次都",
+    "每次都要",
     "一律",
-    "永远",
-    "以后别",
-    "下次别",
-    "别再",
-    "别再用",
+    "永远不要",
+    "永远别",
+    "永远用",
+    "请不要再",
+    "不要再",
     "不准再",
     "禁止再",
-    "以后不再",
+    "别再",
 ];
 
 /// 明确否定记忆的短语：出现即不算“要求记住”。
@@ -79,60 +100,85 @@ const NEGATIONS: &[&str] = &[
 ];
 
 /// 疑问/教学句式：在讨论“记住”这个概念，而不是下指令。
-const QUESTION_HINTS: &[&str] = &[
-    "怎么",
-    "为什么",
-    "为何",
-    "如何",
-    "是不是",
-    "能不能记住",
-    "吗？",
-    "吗?",
-    "？",
-    "?",
+const QUESTION_HINTS: &[&str] = &["怎么", "为什么", "为何", "如何", "是不是", "吗", "？", "?"];
+
+/// 除了记事还要做别的事：整句都得交给模型。
+const MORE_WORK: &[&str] = &[
+    "\n", "然后", "顺便", "接着", "帮我", "帮忙", "请把", "现在", "另外", "先把", "再把", "；", ";",
 ];
 
-/// 判断用户这句话是否明确要求把某条事实记入长期记忆，返回要点正文。
-pub fn classify_memory_request(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.len() > 2000 {
-        return None;
-    }
-    if NEGATIONS.iter().any(|word| trimmed.contains(word)) {
-        return None;
-    }
-    if ["用来记住", "来记住", "自动记住", "帮助模型记住"]
-        .iter()
-        .any(|hint| trimmed.contains(hint))
+const MAX_BODY_CHARS: usize = 160;
+
+/// 用户要记下来的一条内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRequest {
+    pub body: String,
+    /// 整句话就是让程序记事，不需要模型再做什么。
+    pub only: bool,
+}
+
+/// 判断用户这句话是不是要记进长期记忆。
+///
+/// 拿不准时返回 `None`：话照常发给模型，模型也能用 `memory` 工具保存。
+pub fn classify_memory_request(text: &str) -> Option<MemoryRequest> {
+    let text = text.trim();
+    if text.starts_with('/')
+        || NEGATIONS
+            .iter()
+            .chain(QUESTION_HINTS)
+            .any(|word| text.contains(word))
     {
         return None;
     }
-    if QUESTION_HINTS.iter().any(|hint| trimmed.contains(hint)) {
+    let request = explicit(text).or_else(|| standing(text))?;
+    let length = request.body.chars().count();
+    (2..=MAX_BODY_CHARS).contains(&length).then_some(request)
+}
+
+fn explicit(text: &str) -> Option<MemoryRequest> {
+    let (at, word) = REMEMBER
+        .iter()
+        .filter_map(|word| text.find(word).map(|at| (at, *word)))
+        .min_by_key(|(at, word)| (*at, usize::MAX - word.len()))?;
+    let lead = text[..at].trim_end_matches(is_separator);
+    let rest = &text[at + word.len()..];
+    // “请记录日志”“记住用户上次选的语言”是在说要写的功能。
+    if !LEADS.contains(&lead) || rest.starts_with('录') || rest.starts_with("用户") {
         return None;
     }
-    let pos = TRIGGERS
-        .iter()
-        .filter_map(|trigger| trimmed.find(trigger))
-        .min();
-    let Some(at) = pos else {
-        // 只有出现明确记忆指令特征（“记住/以后都/别再”等）时才识别；裸陈述句不在此列。
-        return None;
-    };
-    let matched = TRIGGERS
-        .iter()
-        .filter(|trigger| trimmed[at..].starts_with(**trigger))
-        .max_by_key(|trigger| trigger.len())?;
-    let rest = trimmed[at + matched.len()..].trim_start_matches(|ch: char| {
-        matches!(ch, '：' | ':' | '，' | ',' | '。' | ' ' | '“' | '"' | '「')
-    });
-    let body = rest
-        .trim_end_matches(['”', '"', '」', '。', '！', '!'])
-        .trim();
-    let body = if body.is_empty() { trimmed } else { body };
-    if body.chars().count() < 2 {
+    let body = clean_body(rest.strip_prefix('得').unwrap_or(rest));
+    (!MORE_WORK.iter().any(|word| body.contains(word))).then(|| MemoryRequest {
+        body: body.to_owned(),
+        only: true,
+    })
+}
+
+fn standing(text: &str) -> Option<MemoryRequest> {
+    let body = clean_body(text);
+    // “别再改了”说的是手上这件事；带逗号的多半还交代了别的。
+    if !STANDING.iter().any(|word| body.starts_with(word))
+        || body.ends_with('了')
+        || body.contains(['，', ',', '。', '；', ';', '\n'])
+    {
         return None;
     }
-    Some(body.chars().take(160).collect())
+    // 连同“以后不要”“别再”一起存，否则意思会反过来。
+    Some(MemoryRequest {
+        body: body.to_owned(),
+        only: false,
+    })
+}
+
+fn is_separator(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '：' | ':' | '，' | ',' | '。')
+}
+
+fn clean_body(text: &str) -> &str {
+    text.trim_start_matches(|character| {
+        is_separator(character) || matches!(character, '“' | '"' | '「')
+    })
+    .trim_end_matches(['”', '"', '」', '。', '！', '!'])
+    .trim()
 }
 
 /// 助手是否声称“已记住”。只匹配精确短语，不匹配普通“记住”二字。
@@ -212,103 +258,4 @@ pub fn memory_title(body: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognizes_at_least_28_of_30_phrasings_without_false_claims() {
-        let cases = [
-            "记住：提交信息写英文",
-            "请记住以后提交信息都用英文",
-            "帮我记一下，这个项目用 pnpm 不用 npm",
-            "帮我记住部署前要先跑迁移",
-            "记一下，测试环境在 staging-2",
-            "请记一下 release 分支不直接推",
-            "记一条：代码注释用中文",
-            "加个记忆，编辑器用 nvim",
-            "把这个存进记忆：日志统一 JSON",
-            "存到记忆里：接口前缀是 /api/v2",
-            "记入记忆：数据库迁移只前进不回滚",
-            "写进记忆：错误信息用英文",
-            "牢记主干分支叫 dev",
-            "谨记这个仓库不用 rebase",
-            "别忘了我们每周三发版",
-            "不要忘记预提交钩子会跑 fmt",
-            "以后都先跑测试再提交",
-            "以后要用 pnpm 安装依赖",
-            "以后请用简体中文回复",
-            "以后提交前先格式化",
-            "下次要合并前先 rebase 主分支",
-            "往后这个项目统一用 tokio",
-            "今后默认分支叫 main",
-            "统一用英文写 commit message",
-            "默认用 4 空格缩进",
-            "每次都要先构建再打包",
-            "一律走 kiana-json 序列化",
-            "以后别直接 push master",
-            "别再往 main 分支推代码",
-            "不要在测试里写死 sleep",
-        ];
-        let recognized = cases
-            .iter()
-            .filter(|text| classify_memory_request(text).is_some())
-            .count();
-        assert!(recognized >= 28, "recognized {recognized}/30");
-        for text in cases {
-            assert!(!claims_memory_saved(text));
-        }
-        assert!(
-            classify_memory_request("以后都用英文回复")
-                .unwrap()
-                .contains("英文回复")
-        );
-    }
-
-    #[test]
-    fn ignores_questions_negations_and_normal_code_talk() {
-        for text in [
-            "别记住这个值，只是临时变量",
-            "不要记住上面的密码",
-            "怎么让模型记住上下文？",
-            "为什么编译器要记住变量类型？",
-            "这段代码用来记住用户选择的语言，为什么放在缓存里",
-            "如何记住一个闭包的状态",
-            "你刚才记住了什么吗？",
-            "帮我记一下这道题为什么选 B 吗？",
-            "普通的代码讨论，没有下指令",
-            "变量名就叫 remember_user，理解这段 Rust 代码",
-        ] {
-            assert!(
-                classify_memory_request(text).is_none(),
-                "unexpected match: {text}"
-            );
-        }
-        assert!(claims_memory_saved("我已经记住了这条规则"));
-        assert!(claims_memory_saved("好的，已记住。"));
-        assert!(claims_memory_saved("我记住了，下次照做。"));
-        assert!(!claims_memory_saved("这段代码用来记住上下文"));
-        assert!(!claims_memory_saved("要怎样才能记住一个值"));
-    }
-
-    #[test]
-    fn blocks_keys_passwords_and_tokens_but_allows_plain_facts() {
-        for secret in [
-            "API key 是 sk-abcdefghijklmnop1234567890",
-            "密码是 password=hunter2secret",
-            "数据库 password: SuperSecret99",
-            "password：我的口令abc123",
-            "token = ghp_abcdefghijklmnopqrstuvwxyz123456",
-            "私钥 -----BEGIN OPENSSH PRIVATE KEY-----\nabc",
-        ] {
-            assert!(contains_secret(secret), "should detect secret: {secret}");
-        }
-        for plain in [
-            "提交信息写英文",
-            "密码轮换每季度做一次",
-            "token 预算是 2000",
-            "password=<你的密码>",
-        ] {
-            assert!(!contains_secret(plain), "false positive: {plain}");
-        }
-    }
-}
+mod tests;
