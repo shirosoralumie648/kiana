@@ -41,6 +41,7 @@ fn usage() -> Usage {
         cache_write: 0,
         total_tokens: 2,
         cost: UsageCost::default(),
+        ..Default::default()
     }
 }
 
@@ -48,10 +49,16 @@ fn assistant_call(id: &str) -> kiana_agent_core::AgentMessage {
     kiana_agent_core::AgentMessage::Standard(Message::Assistant(AssistantMessage {
         role: AssistantRole::Assistant,
         content: vec![AssistantContentBlock::ToolCall(ToolCall {
+            kind_tool_call: ToolCallKind::ToolCall,
             id: id.into(),
             name: "bash".into(),
-            arguments: json!({"command": "touch out.txt"}),
-            kind: ToolCallKind::Function,
+            arguments: json!({"command": "touch out.txt"})
+                .as_object()
+                .expect("tool arguments object")
+                .clone()
+                .into_iter()
+                .collect(),
+            ..Default::default()
         })],
         api: "openai-completions".into(),
         provider: "openai".into(),
@@ -84,12 +91,43 @@ fn tool_result(id: &str) -> kiana_agent_core::AgentMessage {
     ))
 }
 
+async fn handshake(
+    dispatcher: &V3Dispatcher<LiveAdapter>,
+    connection: &Connection,
+    cancel: &CancellationToken,
+) -> Value {
+    let reply = dispatcher
+        .dispatch(
+            connection,
+            json!({
+                "v": 1,
+                "schema_version": 3,
+                "id": "hello",
+                "method": "hello",
+                "params": {
+                    "protocol": {"min": 1, "max": 1},
+                    "protocol_schema": {"min": 3, "max": 3},
+                    "client": {"purpose": "desktop"},
+                    "features": ["session.recover"],
+                },
+            }),
+            cancel,
+        )
+        .await;
+    assert_eq!(
+        reply["result"]["schema_version"], 3,
+        "hello failed: {reply}"
+    );
+    reply
+}
+
 struct Fixture {
     root: PathBuf,
     session: AgentSession,
     file: PathBuf,
-    dispatcher: V3Dispatcher,
+    dispatcher: V3Dispatcher<LiveAdapter>,
     connection: Connection,
+    hello: Value,
     cancel: CancellationToken,
     model_calls: Arc<AtomicUsize>,
     finish_turn: Arc<tokio::sync::Notify>,
@@ -208,12 +246,14 @@ impl Fixture {
         let dispatcher = V3Dispatcher::new(LiveAdapter::new(session.clone()));
         let cancel = CancellationToken::new();
         let connection = Connection::stdio(cancel.clone());
+        let hello = handshake(&dispatcher, &connection, &cancel).await;
         Self {
             root,
             session,
             file,
             dispatcher,
             connection,
+            hello,
             cancel,
             model_calls,
             finish_turn,
@@ -300,12 +340,12 @@ async fn session_recover_restart_writes_draft_and_dismissed_without_model() {
             let branch = fx.session.session_manager().get_branch(None);
             let tail: Vec<_> = branch.iter().rev().take(2).collect();
             assert!(matches!(tail[1], SessionEntry::Custom(c) if c.custom_type == "kiana.interruption-restart"));
-            assert!(matches!(tail[0], SessionEntry::Custom(c) if c.custom_type == "kiana.interruption-dismissed" && c.data.as_ref() == Some(&Value::String(last))));
+            assert!(matches!(tail[0], SessionEntry::Custom(c) if c.custom_type == "kiana.interruption-dismissed" && c.data.as_ref() == Some(&Value::String(last.clone()))));
             let bytes_after = fx.file_bytes();
             assert!(bytes_after.len() > before.len());
             assert!(fx.session.interrupted_task().is_none());
 
-            let second = fx.recover("restart", None, "restart-2").await;
+            let second = fx.recover("restart", Some(&last), "restart-2").await;
             assert_eq!(second["error"]["code"], "E_CONFLICT", "{second}");
             assert_eq!(fx.file_bytes(), bytes_after, "second restart must not append");
             assert_eq!(fx.model_calls.load(Ordering::SeqCst), 0);
@@ -370,14 +410,9 @@ async fn session_recover_features_snapshot_and_parameter_errors() {
     LocalSet::new()
         .run_until(async {
             let fx = Fixture::new(false, true, true).await;
-            let hello = fx
-                .rpc(
-                    "hello",
-                    "h1",
-                    json!({"protocol":{"min":1,"max":1},"protocol_schema":{"min":3,"max":3},"client":{"purpose":"desktop"}}),
-                )
-                .await;
-            let features = hello["result"]["features"].as_array().expect("hello features");
+            let features = fx.hello["result"]["features"]
+                .as_array()
+                .expect("hello features");
             assert!(
                 features.iter().any(|f| f == "session.recover"),
                 "features missing session.recover: {features:?}"
@@ -391,9 +426,15 @@ async fn session_recover_features_snapshot_and_parameter_errors() {
             assert!(interruption["has_images"].is_boolean());
             assert!(interruption["partial"].is_null() || interruption["partial"].is_string());
             let steps = interruption["steps"].as_array().expect("steps array");
-            assert!(!steps.is_empty(), "expected non-empty steps: {interruption}");
+            assert!(
+                !steps.is_empty(),
+                "expected non-empty steps: {interruption}"
+            );
             for step in steps {
-                assert!(step["tool"].is_string() && step["summary"].is_string(), "{step}");
+                assert!(
+                    step["tool"].is_string() && step["summary"].is_string(),
+                    "{step}"
+                );
                 let state = step["state"].as_str().unwrap();
                 assert!(
                     matches!(state, "completed" | "failed" | "not_executed" | "unknown"),
@@ -404,17 +445,20 @@ async fn session_recover_features_snapshot_and_parameter_errors() {
 
             let sid = fx.session.session_id();
             let last = fx.last_message();
-            let bad_last = fx.recover("discard", Some("wrong-last"), "k-bad-last").await;
+            let bad_last = fx
+                .recover("discard", Some("wrong-last"), "k-bad-last")
+                .await;
             assert_eq!(bad_last["error"]["code"], "E_CONFLICT");
 
-            let mut wrong_session = recover_params("other-session", "discard", last.clone(), "k-other");
+            let mut wrong_session =
+                recover_params("other-session", "discard", last.clone(), "k-other");
             wrong_session["expected_focus_epoch"] = json!(0);
-            let other = fx.rpc("session.recover", wrong_session).await;
+            let other = fx.rpc("rpc-other", "session.recover", wrong_session).await;
             assert_eq!(other["error"]["code"], "E_NOT_FOUND", "{other}");
 
             let mut wrong_epoch = recover_params(&sid, "discard", last.clone(), "k-epoch");
             wrong_epoch["expected_focus_epoch"] = json!(99);
-            let epoch = fx.rpc("session.recover", wrong_epoch).await;
+            let epoch = fx.rpc("rpc-epoch", "session.recover", wrong_epoch).await;
             assert_eq!(epoch["error"]["code"], "E_CONFLICT", "{epoch}");
             assert_eq!(
                 epoch["error"]["data"]["reason"],
@@ -427,7 +471,9 @@ async fn session_recover_features_snapshot_and_parameter_errors() {
                 recover_params(&sid, "continue", "".into(), "k-a2"),
                 recover_params(&sid, "continue", last.clone(), "   "),
             ] {
-                let invalid = fx.rpc("session.recover", bad).await;
+                let invalid = fx
+                    .rpc(&Uuid::new_v4().to_string(), "session.recover", bad)
+                    .await;
                 assert_eq!(invalid["error"]["code"], "E_INVALID_PARAMS", "{invalid}");
             }
 
@@ -449,6 +495,8 @@ async fn session_recover_concurrent_continue_and_idempotency_cache() {
             let last = fx.last_message();
             let conn_a = Connection::stdio(fx.cancel.clone());
             let conn_b = Connection::stdio(fx.cancel.clone());
+            handshake(&fx.dispatcher, &conn_a, &fx.cancel).await;
+            handshake(&fx.dispatcher, &conn_b, &fx.cancel).await;
             let p1 = fx.dispatcher.dispatch(
                 &conn_a,
                 json!({"v":1,"schema_version":3,"id":"c-a","method":"session.recover",
