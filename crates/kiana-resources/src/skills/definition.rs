@@ -15,7 +15,8 @@
 //! - `hooks`：激活期间安装的 hooks 配置（原样交给 hooks 层）；
 //! - `paths`：条件可见性 glob（没碰过匹配文件前不进入系统提示索引）；
 //! - `user-invocable` / `disable-model-invocation`：用户/模型两条触发通道；
-//! - `arguments` / `argument-hint`：参数声明与补全提示。
+//! - `arguments` / `argument-hint`：参数声明与补全提示；
+//! - `report-basis`：报表金额口径声明，激活期间对匹配工具结果做可选离线复验。
 //!
 //! 未知字段仍留在 [`crate::skills::SkillFrontmatter::extra`]，不报错。
 
@@ -26,6 +27,7 @@ use serde_json::Value;
 
 use kiana_core::diagnostics::ResourceDiagnostic;
 use kiana_core::frontmatter::parse_frontmatter;
+use kiana_extensions::builtins::mcp::tools::report_basis::ReportBasis;
 
 use crate::skills::discover::load_skill_from_file;
 use crate::skills::{
@@ -108,6 +110,8 @@ pub struct SkillMetadata {
     pub arguments: Vec<SkillArgument>,
     /// `argument-hint`。
     pub argument_hint: Option<String>,
+    /// `report-basis`：报表金额统计口径声明；非法声明按缺省处理。
+    pub report_basis: Option<ReportBasis>,
 }
 
 impl Default for SkillMetadata {
@@ -128,6 +132,7 @@ impl Default for SkillMetadata {
             disable_model_invocation: false,
             arguments: Vec::new(),
             argument_hint: None,
+            report_basis: None,
         }
     }
 }
@@ -150,6 +155,10 @@ impl SkillMetadata {
                 == Some(Value::Bool(true)),
             arguments: parse_arguments(frontmatter.arguments.as_ref()),
             argument_hint: string_value(frontmatter.argument_hint.as_ref()),
+            report_basis: frontmatter
+                .extra
+                .get("report-basis")
+                .and_then(ReportBasis::from_value),
         }
     }
 }
