@@ -431,6 +431,13 @@ impl Dialog {
         if self.scope.editing {
             return "Enter 保存前缀   Tab 返回   Esc 拒绝";
         }
+        if self.scope.network {
+            return if self.feedback {
+                "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝"
+            } else {
+                "1/Y 仅这一次   2 本会话   3 本项目   4/N 拒绝   Enter 确认"
+            };
+        }
         match (self.feedback, self.action.is_some(), self.multi(), w) {
             (true, _, _, 0..=29) => "Enter 拒绝   Tab 返回",
             (true, _, _, _) => "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
@@ -448,6 +455,7 @@ impl Dialog {
             || self.action.is_none()
             || self.scope.project
             || self.scope.editing
+            || self.scope.network
         {
             return self.hint(width).into();
         }
@@ -691,5 +699,44 @@ mod tests {
         assert_eq!(reply["value"], "Reject");
         assert_eq!(reply["reason"], "Allow once");
         assert!(client.answer(&answer).is_none());
+    }
+    fn open_domain(id: &str) -> (Events, Dialog) {
+        let mut client = Events::default();
+        client.set_cwd("/project");
+        client.start("session", "turn");
+        let args = json!({"command":"npm install left-pad"});
+        client.event(&json!({"type":"tool_execution_start","toolCallId":format!("call-{id}"),"toolName":"bash","args":args}));
+        let event = json!({"type":"extension_ui_request","method":"permission_card","id":id,
+            "toolName":"bash","args":args,"cwd":"/project","allowSession":true,
+            "allowProject":true,"dangerous":false,
+            "decisionReason":"command may access the network\n将访问的网站：registry.npmjs.org。"});
+        let req = client.event(&event);
+        let feed = Feed::default();
+        let d = Dialog::new(&req[0], &event, &feed, "/project", Locale::default()).unwrap();
+        (client, d)
+    }
+    #[test]
+    fn domain_approval_keys_pick_session_project_and_feedback() {
+        let (mut client, mut dialog) = open_domain("run");
+        let screen = dialog.render(Theme::Plain, 80, 24, 1);
+        assert!(screen.contains("本会话允许 registry.npmjs.org"));
+        assert!(screen.contains("这个项目一直允许 registry.npmjs.org"));
+        let project = dialog.key("3", 24).unwrap();
+        assert_eq!(project["result"], json!({"decision":"acceptForProject"}));
+        assert_eq!(client.answer(&project).unwrap()["value"], "Allow project");
+        let (_, mut dialog) = open_domain("run2");
+        dialog.render(Theme::Plain, 80, 24, 1);
+        assert_eq!(
+            dialog.key("2", 24).unwrap()["result"],
+            json!({"decision":"acceptForSession"})
+        );
+        let (_, mut dialog) = open_domain("run3");
+        dialog.render(Theme::Plain, 80, 24, 1);
+        assert!(dialog.key("4", 24).is_none());
+        dialog.key("不", 24);
+        assert_eq!(
+            dialog.key("\r", 24).unwrap()["result"],
+            json!({"decision":"decline","reason":"不"})
+        );
     }
 }

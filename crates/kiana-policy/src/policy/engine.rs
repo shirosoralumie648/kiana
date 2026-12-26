@@ -35,6 +35,8 @@ impl PermissionEngine {
             policy: RwLock::new(policy),
             read_only_shell: RwLock::new(ReadOnlyShellConfig::default()),
             session_allow: Mutex::default(),
+            network_once: Mutex::default(),
+            project_network_domains: Mutex::default(),
             glob_home,
             glob_diagnostics: Mutex::new(glob_diagnostics),
             parse_diagnostics: Mutex::new(parse_diagnostics),

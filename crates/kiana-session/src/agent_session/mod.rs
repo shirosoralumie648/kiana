@@ -784,6 +784,8 @@ mod mcp_sampling;
 pub mod memory_dream;
 mod navigation;
 mod nested_instructions;
+mod network_approval;
+mod network_panel;
 mod permissions_api;
 mod plan_artifacts;
 mod plan_state;

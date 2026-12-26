@@ -18,6 +18,12 @@ impl RpcUiContext {
                 && request
                     .always_scopes
                     .contains(&PermissionScopeKind::Session);
+            let project = !self.worker
+                && !request.dangerous
+                && request.always_scopes.len() == 2
+                && request
+                    .always_scopes
+                    .contains(&PermissionScopeKind::Project);
             let choice = self
                 .wait_for_dialog(
                     opts,
@@ -26,11 +32,12 @@ impl RpcUiContext {
                         send(&json!({
                             "type":"extension_ui_request", "method":"permission_card", "id":id,
                             "worker":self.worker, "allowSession":session,
+                            "allowProject":project,
                             "toolName":request.tool_name, "args":request.args, "cwd":request.cwd,
                             "decisionReason":request.decision_reason, "dangerous":request.dangerous,
                         }))
                     },
-                    move |response| scoped_decision(response, session),
+                    move |response| scoped_decision(response, session, project),
                 )
                 .await;
             Some(choice)
@@ -38,18 +45,23 @@ impl RpcUiContext {
     }
 }
 
-fn scoped_decision(response: &Value, offered: bool) -> PermissionCardChoice {
-    if offered
-        && response.get("reason").is_none()
-        && parse_string_response(response).as_deref() == Some("Allow session")
-    {
-        return match response.get("prefix") {
-            None => PermissionCardChoice::AllowAlways(PermissionScopeKind::Session),
-            Some(Value::String(prefix)) if !prefix.is_empty() && prefix.len() <= 160 => {
-                PermissionCardChoice::AllowSessionPrefix(prefix.clone())
+fn scoped_decision(response: &Value, session: bool, project: bool) -> PermissionCardChoice {
+    if response.get("reason").is_none() {
+        match parse_string_response(response).as_deref() {
+            Some("Allow session") if session => {
+                return match response.get("prefix") {
+                    None => PermissionCardChoice::AllowAlways(PermissionScopeKind::Session),
+                    Some(Value::String(prefix)) if !prefix.is_empty() && prefix.len() <= 160 => {
+                        PermissionCardChoice::AllowSessionPrefix(prefix.clone())
+                    }
+                    _ => PermissionCardChoice::Reject { reason: None },
+                };
             }
-            _ => PermissionCardChoice::Reject { reason: None },
-        };
+            Some("Allow project") if project && response.get("prefix").is_none() => {
+                return PermissionCardChoice::AllowAlways(PermissionScopeKind::Project);
+            }
+            _ => {}
+        }
     }
     decision(response)
 }
@@ -78,7 +90,7 @@ mod tests {
     fn session_scope_requires_a_live_offer() {
         let allow = json!({"value":"Allow session"});
         assert!(matches!(
-            scoped_decision(&allow, true),
+            scoped_decision(&allow, true, false),
             PermissionCardChoice::AllowAlways(PermissionScopeKind::Session)
         ));
         for (value, offered) in [
@@ -87,7 +99,31 @@ mod tests {
             (json!({"value":"Allow session","reason":""}), true),
         ] {
             assert!(matches!(
-                scoped_decision(&value, offered),
+                scoped_decision(&value, offered, false),
+                PermissionCardChoice::Reject { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn project_scope_requires_a_live_domain_card_offer() {
+        let allow = json!({"value":"Allow project"});
+        assert_eq!(
+            scoped_decision(&allow, true, true),
+            PermissionCardChoice::AllowAlways(PermissionScopeKind::Project)
+        );
+        for (value, session, project) in [
+            (allow, true, false),
+            (json!({"value":"Allow project","prefix":"npm"}), true, true),
+            (
+                json!({"value":"Allow project","cancelled":true}),
+                true,
+                true,
+            ),
+            (json!({"value":"Allow project","reason":"no"}), true, true),
+        ] {
+            assert!(matches!(
+                scoped_decision(&value, session, project),
                 PermissionCardChoice::Reject { .. }
             ));
         }

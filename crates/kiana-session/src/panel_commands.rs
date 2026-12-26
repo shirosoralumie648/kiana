@@ -271,6 +271,9 @@ pub async fn execute_headless(
     if name == "restore" {
         return Some(execute_restore(session, args));
     }
+    if name == "permissions" && !args.is_empty() {
+        return Some(session.permissions_command(args));
+    }
     if !args.is_empty() {
         return Some(Err(format!("Usage: /{name}")));
     }
@@ -1076,6 +1079,7 @@ pub fn format_permissions(session: &AgentSession) -> String {
         "  session approvals: {}",
         session.permission_session_allow_count()
     ));
+    lines.extend(session.permissions_network_lines());
     lines.join("\n")
 }
 

@@ -14,6 +14,7 @@ mod engine;
 mod engine_settings;
 mod evaluate;
 mod mode_decision;
+mod network_domains;
 mod rule_domain;
 mod rule_matching;
 mod rule_serialization;
@@ -22,6 +23,10 @@ mod rules;
 mod session_rules;
 mod tool_authorization;
 
+pub use network_domains::{
+    NetworkDomainSuggestion, OneShotNetworkGrant, ProjectDomainGrant, looks_like_network_failure,
+    network_pattern_matches, package_preset, suggest_network_domains, validate_exact_domain,
+};
 use rule_settings::parse_policy_rule_spec;
 
 /// 单条规则的决策。
@@ -288,6 +293,8 @@ pub struct PermissionEngine {
     policy: RwLock<PermissionPolicy>,
     read_only_shell: RwLock<ReadOnlyShellConfig>,
     session_allow: Mutex<session_rules::SessionRules>,
+    network_once: Mutex<std::collections::HashMap<String, OneShotNetworkGrant>>,
+    project_network_domains: Mutex<Vec<ProjectDomainGrant>>,
     glob_home: Option<PathBuf>,
     glob_diagnostics: Mutex<Vec<RuleDiagnostic>>,
     /// 设置和命令行条目的解析诊断。

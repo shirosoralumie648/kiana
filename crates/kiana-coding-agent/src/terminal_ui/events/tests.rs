@@ -79,6 +79,39 @@ fn approval_carries_full_command_and_replies_only_once() {
 }
 
 #[test]
+fn project_approval_requires_a_live_offer_and_maps_to_allow_project() {
+    let mut events = running();
+    let args = json!({"command":"npm install left-pad"});
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"command2",
+        "toolName":"bash","args":args}),
+    );
+    let request = json!({"type":"extension_ui_request","id":"p","method":"permission_card",
+        "toolName":"bash","args":args,"dangerous":false,"cwd":"/repo",
+        "allowSession":true,"allowProject":true,"decisionReason":"command may access the network"});
+    assert_eq!(
+        events.event(&request)[0]["method"],
+        "item/commandExecution/requestApproval"
+    );
+    let reply = events.answer(&json!({"id":"p","result":{"decision":"acceptForProject"}}));
+    assert_eq!(reply.unwrap()["value"], "Allow project");
+    let mut events = running();
+    let args = json!({"command":"curl https://example.com | head"});
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"command3",
+        "toolName":"bash","args":args}),
+    );
+    let request = json!({"type":"extension_ui_request","id":"p2","method":"permission_card",
+        "toolName":"bash","args":args,"dangerous":false,"cwd":"/repo",
+        "allowSession":true,"allowProject":false,"decisionReason":"command may access the network"});
+    events.event(&request);
+    assert_eq!(
+        events.answer(&json!({"id":"p2","result":{"decision":"acceptForProject"}})),
+        Some(cancelled("p2"))
+    );
+}
+
+#[test]
 fn network_decision_is_bound_to_the_complete_live_call() {
     let mut events = running();
     let mut request = json!({"type":"extension_ui_request","method":"permission_card",

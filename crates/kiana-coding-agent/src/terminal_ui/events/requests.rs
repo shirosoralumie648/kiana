@@ -46,7 +46,7 @@ impl Events {
                 && !self
                     .pending
                     .values()
-                    .any(|d| matches!(d,Dialog::Approval(pending, _) if pending == *id))
+                    .any(|d| matches!(d,Dialog::Approval(pending, _, _) if pending == *id))
         })?;
         let reason = &event["decisionReason"];
         let request = match tool.item["type"].as_str()? {
@@ -76,6 +76,10 @@ impl Events {
             Dialog::Approval(
                 id.to_owned(),
                 event["allowSession"] == true
+                    && event["dangerous"] != true
+                    && event["worker"] != true,
+                event["allowProject"] == true
+                    && event["allowSession"] == true
                     && event["dangerous"] != true
                     && event["worker"] != true,
             ),
@@ -173,7 +177,7 @@ impl Events {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            if let Dialog::Approval(tool_id, _) = &dialog
+            if let Dialog::Approval(tool_id, _, _) = &dialog
                 && let Some(tool) = self.tools.get_mut(tool_id)
             {
                 tool.declined = true;
@@ -186,11 +190,12 @@ impl Events {
             Dialog::WorkerCommand if valid && result["decision"] == "accept" => {
                 reply["value"] = json!("Allow once");
             }
-            Dialog::Approval(tool_id, offered) => {
+            Dialog::Approval(tool_id, offered, project_offered) => {
                 let session = offered && result["decision"] == "acceptForSession";
+                let project = project_offered && result["decision"] == "acceptForProject";
                 let accepted = valid
                     && result.get("reason").is_none()
-                    && (session || result["decision"] == "accept");
+                    && (session || project || result["decision"] == "accept");
                 if let Some(tool) = self.tools.get_mut(&tool_id) {
                     tool.declined |= !accepted;
                     if accepted {
@@ -199,6 +204,8 @@ impl Events {
                         }
                         reply["value"] = json!(if session {
                             "Allow session"
+                        } else if project {
+                            "Allow project"
                         } else {
                             "Allow once"
                         });

@@ -301,6 +301,21 @@ impl ManagedProxyConfig {
         self.http.contains(domain)
     }
 
+    /// Whether a canonical host is admitted and not denied. Invalid domains
+    /// (including bare IP literals) are never admitted.
+    pub fn allows_domain(&self, domain: &str) -> bool {
+        canonical_domain(domain)
+            .ok()
+            .is_some_and(|name| !self.is_domain_denied(&name) && self.allowed(&name))
+    }
+
+    /// Whether plaintext HTTP on port 80 is admitted for this exact domain.
+    pub fn allows_http(&self, domain: &str) -> bool {
+        canonical_domain(domain)
+            .ok()
+            .is_some_and(|name| !self.is_domain_denied(&name) && self.http_allowed(&name))
+    }
+
     pub(super) fn dns_servers(&self) -> Option<&[SocketAddr]> {
         self.dns_servers.as_deref()
     }

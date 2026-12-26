@@ -159,6 +159,15 @@ impl PermissionEngine {
                 reason: "Shell network approved for this session".to_owned(),
             };
         }
+        if !self.deny_instead_of_prompting
+            && matches!(&base, PermissionDecision::Ask { reason, .. }
+                if Self::is_default_network_ask_reason(reason))
+            && self.network_domains_allow_request(request, &policy)
+        {
+            return PermissionDecision::Allow {
+                reason: "Shell network domains approved".to_owned(),
+            };
+        }
         base
     }
 

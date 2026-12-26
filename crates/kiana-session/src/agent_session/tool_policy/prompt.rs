@@ -121,7 +121,8 @@ impl Core {
         // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
         // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
         // 不进入 `PermissionRequested` 事件。
-        let always_scopes = self.approval_scopes(engine, request);
+        let (reason, always_scopes, network_card) =
+            self.adjust_network_card(engine, request, reason);
         let card_request = build_permission_card_request(request, reason.clone(), always_scopes);
         self.permission_prompt_notification(&request.tool_name)
             .await;
@@ -149,6 +150,11 @@ impl Core {
             target: target.clone(),
             approval_id: None,
         });
+        if network_card {
+            return self
+                .finish_network_card(engine, request, decision, tool_call)
+                .await;
+        }
         let refusal = match decision {
             ApprovalDecision::AllowOnce => None,
             ApprovalDecision::AllowAlways { scope } => {
@@ -174,6 +180,27 @@ impl Core {
             }
         }?;
         Some(self.permission_denied_message(request, refusal).await)
+    }
+
+    pub(super) fn adjust_network_card(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        reason: String,
+    ) -> (String, Vec<PermissionScopeKind>, bool) {
+        let scopes = self.approval_scopes(engine, request);
+        self.network_card_adjustment(engine, request, reason, scopes)
+    }
+
+    async fn finish_network_card(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        decision: ApprovalDecision,
+        tool_call: Option<(&str, &ToolArguments)>,
+    ) -> Option<String> {
+        self.finish_network_domain_card(engine, request, decision, tool_call.map(|(id, _)| id))
+            .await
     }
 
     // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的规则一致。

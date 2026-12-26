@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
-#[derive(Debug, PartialEq, Eq)]
-enum Grant {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Grant {
     Exact {
         key: String,
         label: String,
@@ -19,6 +19,11 @@ enum Grant {
         words: Vec<String>,
     },
     Network(PathBuf),
+    Domains {
+        patterns: Vec<String>,
+        label: String,
+        created_ms: u64,
+    },
 }
 
 #[derive(Default, Debug)]
@@ -191,6 +196,7 @@ impl PermissionEngine {
                     match rule {
                         Grant::Prefix { words, .. } => format!("命令前缀 · {}", words.join(" ")),
                         Grant::Network(cwd) => format!("工作区联网 · {}", cwd.display()),
+                        Grant::Domains { label, .. } => format!("本会话允许网站 · {label}"),
                         Grant::Exact { label, .. } => label.clone(),
                     },
                 )
@@ -216,12 +222,37 @@ impl PermissionEngine {
             .any(|g| matches!(g,Grant::Network(path) if path==cwd))
     }
 
+    pub(super) fn grants_snapshot(&self) -> Vec<(u64, Grant)> {
+        self.grants()
+            .rules
+            .iter()
+            .map(|(id, grant)| (*id, grant.clone()))
+            .collect()
+    }
+
+    /// Store per-domain network approval for this session only.
+    pub fn record_session_network_domains(
+        &self,
+        patterns: Vec<String>,
+        label: String,
+        created_ms: u64,
+    ) {
+        if patterns.is_empty() {
+            return;
+        }
+        self.grants().add(Grant::Domains {
+            patterns,
+            label,
+            created_ms,
+        });
+    }
+
     /// Evaluate an exact request or a previously confirmed argv prefix.
     pub fn is_session_allowed(&self, request: &PermissionRequest) -> bool {
         let key = request.approval_key();
         self.grants().rules.values().any(|g| match g {
             Grant::Exact { key: stored, .. } => stored == &key,
-            Grant::Network(_) => false,
+            Grant::Network(_) | Grant::Domains { .. } => false,
             Grant::Prefix { tool, cwd, words } => {
                 request.tool_name == *tool
                     && request.cwd == *cwd
@@ -285,5 +316,20 @@ mod tests {
         assert!(!r.is_dangerous());
         assert_eq!(r.suggested_session_prefix(), None);
         assert!(cmd("for i in 1; do rm x; done").is_dangerous());
+    }
+
+    #[test]
+    fn domain_grants_are_session_scoped_and_revocable() {
+        let engine =
+            PermissionEngine::new(PermissionPolicy::new(PermissionMode::Workspace, "/repo"));
+        engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 42);
+        let rows = engine.session_network_domain_grants();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, vec!["registry.npmjs.org"]);
+        assert!(engine.session_rules()[0].1.contains("registry.npmjs.org"));
+        assert!(engine.network_domains_allow_request(&cmd("npm install left-pad")));
+        assert!(!engine.network_domains_allow_request(&cmd("curl https://other.example")));
+        assert!(engine.revoke_session_rule(rows[0].0));
+        assert!(!engine.network_domains_allow_request(&cmd("npm install left-pad")));
     }
 }

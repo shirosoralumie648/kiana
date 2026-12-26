@@ -40,9 +40,16 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
 pub(super) struct Scope {
     pub(super) project: bool,
     pub(super) prefix: Option<String>,
+    pub(super) network: bool,
     request: Option<PermissionRequest>,
     pub(super) editing: bool,
     pub(super) invalid: bool,
+}
+
+fn domain_summary(reason: &str) -> Option<&str> {
+    let rest = reason.split_once("将访问的网站：")?.1;
+    let summary = rest.split(['。', '\n']).next().unwrap_or_default().trim();
+    (!summary.is_empty()).then_some(summary)
 }
 
 impl Scope {
@@ -55,6 +62,21 @@ impl Scope {
 
     pub(super) fn options(&mut self, reason: &str, source: &Value, locale: Locale) -> Vec<Value> {
         let retry = reason.starts_with("沙箱拦下了这条命令");
+        if source["allowProject"] == true
+            && source["allowSession"] == true
+            && source["worker"] != true
+            && source["dangerous"] != true
+            && !retry
+            && let Some(summary) = domain_summary(reason)
+        {
+            self.network = true;
+            return vec![
+                json!({"label":locale.text("native.approval.domain_once"),"description":locale.text("native.approval.domain_once_detail")}),
+                json!({"label":locale.format("native.approval.domain_session", &[("summary", summary)]),"description":locale.text("native.approval.domain_session_detail")}),
+                json!({"label":locale.format("native.approval.domain_project", &[("summary", summary)]),"description":locale.text("native.approval.domain_project_detail")}),
+                json!({"label":locale.text("native.approval.domain_decline"),"description":locale.text("native.approval.decline_detail")}),
+            ];
+        }
         let mut options = vec![if retry {
             json!({"label":locale.text("native.approval.retry"),"description":locale.text("native.approval.retry_detail")})
         } else {
@@ -133,7 +155,10 @@ impl Dialog {
         let end = self.count().saturating_sub(1);
         if is("up") || is("down") || is("shift+tab") {
             self.selected = menu::cycle(self.selected, self.count(), is("down"));
-        } else if is("tab") || matches!(key, "3" | "n" | "N") {
+        } else if is("tab")
+            || matches!(key, "n" | "N")
+            || key == (if self.scope.network { "4" } else { "3" })
+        {
             self.feedback = true;
             self.selected = end;
         } else if key == "e"
@@ -142,15 +167,19 @@ impl Dialog {
             self.scope.editing = true;
             self.input = Editor::new(prefix);
         } else {
+            let network = self.scope.network && end == 3;
             let choice = match key {
                 "1" | "y" | "Y" => 0,
-                "2" if end == 2 => 1,
+                "2" if end == 2 || network => 1,
+                "3" if network => 2,
                 _ if is("enter") => self.selected,
                 _ => return None,
             };
             let mut result = match choice {
                 0 => json!({"decision":"accept"}),
                 1 if end == 2 => json!({"decision":"acceptForSession"}),
+                1 if network => json!({"decision":"acceptForSession"}),
+                2 if network => json!({"decision":"acceptForProject"}),
                 _ => json!({"decision":"decline"}),
             };
             if choice == 1
@@ -162,5 +191,54 @@ impl Dialog {
             return Some(json!({"id":self.id,"result":result}));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(allow_project: bool) -> Value {
+        json!({
+            "allowSession":true,"allowProject":allow_project,"toolName":"bash",
+            "args":{"command":"npm install left-pad"},"cwd":"/project",
+            "dangerous":false,"decisionReason":"command may access the network"
+        })
+    }
+
+    #[test]
+    fn domain_card_offers_once_session_project_and_decline() {
+        let reason =
+            "command may access the network\n将访问的网站：registry.npmjs.org。\n规则：HTTPS 443";
+        let mut scope = Scope::default();
+        let options = scope.options(reason, &source(true), Locale::default());
+        let labels: Vec<_> = options
+            .iter()
+            .map(|option| option["label"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "1 仅这一次",
+                "2 本会话允许 registry.npmjs.org",
+                "3 这个项目一直允许 registry.npmjs.org",
+                "4 拒绝并说明原因",
+            ]
+        );
+        assert!(scope.network);
+        assert!(scope.prefix.is_none());
+    }
+
+    #[test]
+    fn non_domain_cards_keep_the_old_options() {
+        let mut scope = Scope::default();
+        let options = scope.options(
+            "command may access the network\n将访问的网站：registry.npmjs.org。",
+            &source(false),
+            Locale::default(),
+        );
+        assert_eq!(options.len(), 3);
+        assert!(!scope.network);
+        assert!(!options[0]["label"].as_str().unwrap().contains("仅这一次"));
     }
 }

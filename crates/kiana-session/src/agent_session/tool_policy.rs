@@ -462,6 +462,7 @@ impl Core {
             return Some(blocked_tool_result(reason));
         }
         let engine = lock(&self.permissions).clone()?;
+        crate::agent_session::network_approval::refresh_project_domains(self, &engine);
         self.refusal_for(
             &engine,
             &request,
@@ -684,11 +685,12 @@ impl Core {
             return Some(reason);
         }
         let engine = lock(&self.permissions).clone()?;
+        crate::agent_session::network_approval::refresh_project_domains(self, &engine);
         self.refusal_for(&engine, &request, false, None, None).await
     }
 
     /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
-    async fn permission_denied_message(
+    pub(super) async fn permission_denied_message(
         &self,
         request: &PermissionRequest,
         reason: String,
@@ -727,7 +729,7 @@ impl Core {
         Some(self.permission_denied_message(request, reason).await)
     }
 
-    async fn report_permission_denial(
+    pub(super) async fn report_permission_denial(
         &self,
         request: &PermissionRequest,
         source: &str,
