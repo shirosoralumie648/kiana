@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,21 @@ use crate::error::{MemoryError, MemoryResult};
 
 /// A memory without renewed evidence leaves active recall after 28 days.
 pub const MEMORY_TTL_MS: u64 = 28 * 24 * 60 * 60 * 1_000;
+
+/// 单条记忆最多保留的旧名数量。
+pub(crate) const MAX_ALIASES: usize = 16;
+
+/// 合并重复条目后保留的旧名称及来源版本。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryAlias {
+    /// 被归档条目合并前的名称。
+    pub name: String,
+    /// 被归档条目的 id。
+    pub source_id: String,
+    /// 被归档条目合并后的 revision。
+    pub source_revision: u64,
+}
 
 /// Lifecycle state used by recall, maintenance and diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +57,7 @@ pub(crate) enum EntryMetadataChange {
     Refresh { now_ms: u64 },
     RecallHold(Option<u64>),
     PreferenceScope(Option<super::PreferenceScope>),
+    Aliases(Vec<MemoryAlias>),
 }
 
 /// How likely the fact is to depend on changing external state.
@@ -87,6 +103,7 @@ pub(super) fn is_metadata_field(key: &str) -> bool {
             | "preference_scope"
             | "repo_fingerprint"
             | "references"
+            | "aliases"
     )
 }
 
@@ -131,10 +148,24 @@ impl MemoryEntry {
                     .map_err(|error| format!("invalid preference scope: {error}"))
             })
             .transpose()?;
+        self.aliases = fields
+            .get("aliases")
+            .map(|value| {
+                serde_json::from_str(value).map_err(|error| format!("invalid aliases: {error}"))
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(())
     }
 
     pub(super) fn write_metadata(&self, out: &mut String) {
+        // 别名放在最前，保证落在 manifest 扫描的前 N 行前缀内；旧条目为空时不写，
+        // 磁盘字节保持不变。
+        if !self.aliases.is_empty() {
+            let value = serde_json::to_value(&self.aliases).expect("aliases contain plain data");
+            let encoded = kiana_json::canonical::stringify_canonical_lexical(&value);
+            let _ = writeln!(out, "aliases: {encoded}");
+        }
         for (key, value) in [
             ("created_at_ms", self.created_at_ms),
             ("updated_at_ms", self.updated_at_ms),
@@ -202,6 +233,28 @@ impl MemoryEntry {
                 entry: self.id.clone(),
                 field: "superseded_by",
                 message: "must be the id of another entry".into(),
+            });
+        }
+        let mut alias_names = BTreeSet::new();
+        let mut alias_sources = BTreeSet::new();
+        if self.aliases.len() > MAX_ALIASES
+            || self.aliases.iter().any(|alias| {
+                !is_valid_id(&alias.source_id)
+                    || alias.source_id == self.id
+                    || alias.source_revision == 0
+                    || alias.name.trim().is_empty()
+                    || alias.name.chars().count() > 120
+                    || alias.name.contains(['\n', '\r'])
+                    || !alias_names.insert(alias.name.to_lowercase())
+                    || !alias_sources.insert(alias.source_id.clone())
+            })
+        {
+            return Err(MemoryError::InvalidField {
+                entry: self.id.clone(),
+                field: "aliases",
+                message: format!(
+                    "expected at most {MAX_ALIASES} unique single-line alias names with valid source ids and revisions"
+                ),
             });
         }
         if let (Some(start), Some(end)) = (self.valid_from_ms, self.valid_until_ms)
@@ -277,6 +330,7 @@ impl MemoryEntry {
         next.repo_fingerprint.clone_from(&self.repo_fingerprint);
         next.references.clone_from(&self.references);
         next.preference_scope.clone_from(&self.preference_scope);
+        next.aliases.clone_from(&self.aliases);
         next
     }
 }

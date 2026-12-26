@@ -12,7 +12,7 @@
 //!
 //! [`RecallSession`] 额外记录已经注入过的条目 id，同一会话不会重复注入同一条记忆。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -66,6 +66,8 @@ pub struct RecallCandidate {
     pub mtime_ms: u64,
     /// 距今天数。
     pub age_days: u64,
+    /// 经核对仍有效的旧名称。
+    pub aliases: Vec<String>,
 }
 
 impl From<&ManifestEntry> for RecallCandidate {
@@ -78,6 +80,11 @@ impl From<&ManifestEntry> for RecallCandidate {
             relative_path: entry.relative_path.clone(),
             mtime_ms: entry.mtime_ms,
             age_days: entry.age_days,
+            aliases: entry
+                .aliases
+                .iter()
+                .map(|alias| alias.name.clone())
+                .collect(),
         }
     }
 }
@@ -191,6 +198,8 @@ pub struct RecalledMemory {
     /// 实时复核提示使用的工具。
     pub verification_tool: Option<String>,
     pub applicability: Option<PreferenceUse>,
+    /// 查询命中旧名称时记录该旧名称。
+    pub matched_alias: Option<String>,
 }
 
 /// 注入消息。
@@ -344,6 +353,8 @@ impl RecallSession {
         let fingerprint = paths
             .filter(|_| workspace.is_none())
             .and_then(crate::config::ScopePaths::reference_fingerprint);
+        let mut manifest = manifest;
+        apply_effective_aliases(&mut manifest.entries);
         let mut anchor_state = anchors::AnchorState::new(
             workspace
                 .as_deref()
@@ -353,18 +364,8 @@ impl RecallSession {
         );
         let manifest_truncated = manifest.truncated;
         let scope_graph = derived_scope::ScopeGraph::new(&manifest.entries, now_ms);
-        let (eligible, outside): (Vec<_>, Vec<_>) =
-            manifest.entries.into_iter().partition(|entry| {
-                !matches!(
-                    scope_graph.evaluate(
-                        &entry.path,
-                        &entry.derived_from,
-                        entry.preference_scope.as_ref(),
-                        query
-                    ),
-                    derived_scope::EffectiveScope::Blocked
-                )
-            });
+        let (eligible, partition_dropped) =
+            partition_recall_entries(manifest.entries, &scope_graph, query);
         let CandidateSet {
             candidates,
             entries,
@@ -375,10 +376,7 @@ impl RecallSession {
             &self.surfaced_by_layer,
             std::mem::take(&mut self.dismissed),
         );
-        dropped.extend(outside.into_iter().map(|entry| DroppedMemory {
-            id: entry.id,
-            reason: DropReason::OutsideScope,
-        }));
+        dropped.extend(partition_dropped);
         let manifest_count = candidates.len();
         let Selection {
             strategy,
@@ -464,6 +462,91 @@ impl RecallSession {
             surfaced_count,
             manifest_truncated,
         })
+    }
+}
+
+/// 排除已归档条目和当前查询范围不匹配的条目，并记录丢弃原因。
+fn partition_recall_entries(
+    entries: Vec<ManifestEntry>,
+    scope_graph: &derived_scope::ScopeGraph,
+    query: &str,
+) -> (Vec<ManifestEntry>, Vec<DroppedMemory>) {
+    let (eligible, inactive): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| entry.superseded_by.is_none());
+    let (eligible, outside): (Vec<_>, Vec<_>) = eligible.into_iter().partition(|entry| {
+        !matches!(
+            scope_graph.evaluate(
+                &entry.path,
+                &entry.derived_from,
+                entry.preference_scope.as_ref(),
+                query
+            ),
+            derived_scope::EffectiveScope::Blocked
+        )
+    });
+    let dropped = inactive
+        .into_iter()
+        .map(|entry| DroppedMemory {
+            id: entry.id,
+            reason: DropReason::Inactive,
+        })
+        .chain(outside.into_iter().map(|entry| DroppedMemory {
+            id: entry.id,
+            reason: DropReason::OutsideScope,
+        }))
+        .collect();
+    (eligible, dropped)
+}
+
+/// 每次召回都基于 manifest 全量条目重新核对别名，核对失败的别名直接丢弃。
+fn apply_effective_aliases(entries: &mut [ManifestEntry]) {
+    if !entries.iter().any(|entry| !entry.aliases.is_empty()) {
+        return;
+    }
+    let mut sources: HashMap<(MemoryLayer, String), (String, u64, Option<String>)> = HashMap::new();
+    let mut active_names: Vec<(MemoryLayer, String, String)> = Vec::new();
+    for entry in entries.iter() {
+        sources.insert(
+            (entry.layer, entry.id.clone()),
+            (
+                entry.name.clone(),
+                entry.revision,
+                entry.superseded_by.clone(),
+            ),
+        );
+        if entry.superseded_by.is_none() {
+            active_names.push((entry.layer, entry.id.clone(), entry.name.to_lowercase()));
+        }
+    }
+    for entry in entries.iter_mut() {
+        if entry.aliases.is_empty() || entry.superseded_by.is_some() {
+            continue;
+        }
+        let layer = entry.layer;
+        let kept_id = entry.id.clone();
+        let kept_name = entry.name.to_lowercase();
+        entry.aliases.retain(|alias| {
+            let alias_name = alias.name.to_lowercase();
+            if alias_name == kept_name {
+                return false;
+            }
+            if active_names
+                .iter()
+                .any(|(other_layer, other_id, other_name)| {
+                    other_name == &alias_name && (*other_layer != layer || other_id != &kept_id)
+                })
+            {
+                return false;
+            }
+            sources.get(&(layer, alias.source_id.clone())).is_some_and(
+                |(name, revision, superseded_by)| {
+                    name == &alias.name
+                        && *revision == alias.source_revision
+                        && superseded_by.as_deref() == Some(kept_id.as_str())
+                },
+            )
+        });
     }
 }
 

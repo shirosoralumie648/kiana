@@ -66,7 +66,7 @@ pub use config::{
     MemoryScope, RecallConfig, ScopePaths,
 };
 pub use entry::{
-    MEMORY_TTL_MS, MemoryEntry, MemoryEntryDraft, MemoryHeader, MemoryReference,
+    MEMORY_TTL_MS, MemoryAlias, MemoryEntry, MemoryEntryDraft, MemoryHeader, MemoryReference,
     MemoryReferenceLocator, MemoryStateAnchors, MemoryStatus, MemoryType, MemoryVolatility,
     MemoryWriteMetadata, ReferenceIndex, ReferenceLocation, ReferenceRequest, ReferenceTarget,
     content_digest, is_valid_id, slugify,

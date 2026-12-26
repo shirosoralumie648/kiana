@@ -128,6 +128,8 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 整理重复条目时，只有类型和正文相同、且 `preference_scope` 与 `derived_from` 也一致的条目才会合并。受众范围不同（包括无范围与限定受众）的偏好、来自不同合同或不同来源组合的结论各自保留，不会被归档成另一条。
 
+合并时，保留条目的 frontmatter 会记下被归档条目的旧名、来源 id 和合并后的来源版本（`aliases`）。召回每次从 manifest 全量条目核对别名：来源须同层、仍存在、名称与版本匹配且 `superseded_by` 指向保留项，且任一作用域没有其他活跃条目占用该旧名。停用、遗忘、撤销合并或来源改名后旧名不再生效；保留项改成旧名时按当前名命中且不再标为旧名命中，改成其他名时别名仍随保留项有效。旧名只参与匹配，不额外占正文位置或 token 预算。
+
 相关实现见 [`memory_wiring/preview.rs`](../../crates/kiana-session/src/memory_wiring/preview.rs)、[`recall.rs`](../../crates/kiana-memory/src/recall.rs)、[`invalidation.rs`](../../crates/kiana-memory/src/store/write_batch/invalidation.rs)。
 
 ## 统一原子写入
@@ -153,6 +155,8 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 - [ ] 账本记录和执行结果互相绑定，旧证据在文件/版本变化后失效。
 - [ ] 对不同用户、项目、设备和会话的可见范围有测试与恢复核对。
 - [ ] 凭据和隐私数据不会进入 telemetry、普通日志、外部客户端历史 或 Wiki。
+
+记忆条目合并后写入的 `aliases` 是 v2 可选元数据；当前版本读取旧条目时字节不变。旧版本遇到未知的 `aliases` 字段会拒绝解析该文件，旧版本读取新库前需先升级。
 
 ### 待办提醒的本机回放
 

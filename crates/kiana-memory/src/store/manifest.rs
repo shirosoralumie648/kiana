@@ -100,6 +100,8 @@ impl MemoryStore {
                             description: header.description,
                             mtype: header.mtype,
                             preference_scope: header.preference_scope,
+                            aliases: header.aliases,
+                            superseded_by: header.superseded_by,
                             revision: header.revision,
                             derived_from: header.derived_from,
                             source_key: header.source_key,

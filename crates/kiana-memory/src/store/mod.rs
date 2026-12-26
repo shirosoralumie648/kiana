@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{MemoryConfig, MemoryScope, ScopePaths};
-use crate::entry::{MemoryEntryDraft, MemoryType};
+use crate::entry::{MemoryAlias, MemoryEntryDraft, MemoryType};
 use crate::error::{MemoryError, MemoryResult, io_error};
 use crate::index::IndexEntry;
 use crate::lock::FileLock;
@@ -122,6 +122,10 @@ pub struct ManifestEntry {
     /// 距今天数（floor）。
     pub age_days: u64,
     pub preference_scope: Option<crate::entry::PreferenceScope>,
+    /// 合并后保留的旧名称及来源版本。
+    pub aliases: Vec<MemoryAlias>,
+    /// 取代本条记忆的条目 id。
+    pub superseded_by: Option<String>,
     pub(crate) expires_at_ms: u64,
 }
 

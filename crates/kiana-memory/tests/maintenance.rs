@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
+use async_trait::async_trait;
 use kiana_memory::entry::{PreferenceScope, PreferenceUse};
 use kiana_memory::{
-    DenyAllGate, MEMORY_TTL_MS, MemoryConfig, MemoryEntryDraft, MemoryError, MemoryScope,
-    MemoryService, MemoryStatus, MemoryStore, MemoryType, RecallConfig, RecallReport,
-    RecallSession, ScopePaths, WriteBatch, WriteSource, maintenance::DreamConflict, now_millis,
+    DenyAllGate, MEMORY_TTL_MS, Manifest, MemoryAlias, MemoryConfig, MemoryEntry, MemoryEntryDraft,
+    MemoryError, MemoryLayer, MemoryScope, MemorySelector, MemoryService, MemoryStatus,
+    MemoryStore, MemoryType, RecallCandidate, RecallConfig, RecallReport, RecallSession,
+    RecallStrategy, ScopePaths, WriteBatch, WriteSource, maintenance::DreamConflict, now_millis,
 };
 
 fn service(root: &Path) -> MemoryService {
@@ -283,6 +285,122 @@ async fn recall_at(service: &MemoryService, query: &str, now_ms: u64) -> RecallR
         )
         .await
         .unwrap()
+}
+
+struct RecordingSelector {
+    candidates: Mutex<Vec<RecallCandidate>>,
+}
+
+impl RecordingSelector {
+    fn new() -> Self {
+        Self {
+            candidates: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn candidates(&self) -> Vec<RecallCandidate> {
+        self.candidates.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl MemorySelector for RecordingSelector {
+    async fn select(
+        &self,
+        _query: &str,
+        candidates: &[RecallCandidate],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        *self.candidates.lock().unwrap() = candidates.to_vec();
+        Ok(Vec::new())
+    }
+}
+
+fn candidate_text(candidates: &[RecallCandidate]) -> String {
+    let mut text = String::new();
+    for candidate in candidates {
+        text.push_str(&format!(
+            "- id: {}\n  name: {}\n  type: {}\n  description: {}\n",
+            candidate.id,
+            candidate.name,
+            candidate.mtype.as_deref().unwrap_or("unknown"),
+            candidate.description
+        ));
+        if !candidate.aliases.is_empty() {
+            text.push_str(&format!("  aliases: {}\n", candidate.aliases.join(", ")));
+        }
+    }
+    text
+}
+
+fn merged_workbook(root: &Path) -> (MemoryService, String, String, u64) {
+    let memory = service(root);
+    let ids = add_entries(
+        &memory,
+        &[("Annual export", WORKBOOK_BODY), ("Zircon", WORKBOOK_BODY)],
+    );
+    assert_eq!(ids, vec!["annual-export".to_string(), "zircon".to_string()]);
+    let now = now_millis();
+    let report = memory.dream_consolidate(now).unwrap();
+    assert_eq!(report.merged_duplicates.len(), 1);
+    (memory, ids[0].clone(), ids[1].clone(), now)
+}
+
+struct ProbeResult {
+    selected: Vec<String>,
+    matched_aliases: Vec<Option<String>>,
+    manifest_count: usize,
+    candidate_count: usize,
+    candidate_text_len: usize,
+    tokens_estimated: usize,
+    elapsed: Duration,
+}
+
+impl ProbeResult {
+    fn hits_and_misdirects(&self, expected: &str) -> (usize, usize) {
+        let hits = self
+            .selected
+            .iter()
+            .filter(|id| id.as_str() == expected)
+            .count();
+        (hits, self.selected.len() - hits)
+    }
+}
+
+async fn probe_recall(service: &MemoryService, query: &str, now_ms: u64) -> ProbeResult {
+    let started = Instant::now();
+    let report = recall_at(service, query, now_ms).await;
+    let elapsed = started.elapsed();
+    let recording = RecordingSelector::new();
+    let mut session = RecallSession::new();
+    let model_report = session
+        .recall_at(
+            service.store(),
+            query,
+            Some(&recording),
+            &RecallConfig::default(),
+            SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms),
+        )
+        .await
+        .unwrap();
+    assert_eq!(model_report.manifest_count, report.manifest_count);
+    let candidates = recording.candidates();
+    ProbeResult {
+        selected: report
+            .selected
+            .iter()
+            .map(|memory| memory.id.clone())
+            .collect(),
+        matched_aliases: report
+            .selected
+            .iter()
+            .map(|memory| memory.matched_alias.clone())
+            .collect(),
+        manifest_count: report.manifest_count,
+        candidate_count: candidates.len(),
+        candidate_text_len: candidate_text(&candidates).len(),
+        tokens_estimated: report.tokens_estimated,
+        elapsed,
+    }
 }
 
 async fn assert_scoped_recall(
@@ -904,4 +1022,432 @@ async fn dream_merges_true_duplicates_with_identical_scope_and_sources() {
         &[(first.as_str(), WORKBOOK_BODY)],
     )
     .await;
+}
+
+#[tokio::test]
+async fn dream_merge_keeps_archived_name_for_recall_and_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = service(dir.path());
+    let ids = add_entries(
+        &memory,
+        &[("Annual export", WORKBOOK_BODY), ("Zircon", WORKBOOK_BODY)],
+    );
+    assert_eq!(ids, vec!["annual-export".to_string(), "zircon".to_string()]);
+    let now = now_millis();
+
+    let before = recall_at(&memory, "zircon", now).await;
+    assert_eq!(before.selected.len(), 1);
+    assert_eq!(before.selected[0].id, "zircon");
+    assert!(before.selected[0].matched_alias.is_none());
+
+    let report = memory.dream_consolidate(now).unwrap();
+    assert_eq!(report.merged_duplicates.len(), 1);
+    assert_eq!(report.merged_duplicates[0].archived_id, "zircon");
+    assert_eq!(report.merged_duplicates[0].kept_id, "annual-export");
+
+    let kept = memory.store().read_entry("annual-export").unwrap();
+    let archived = memory.store().read_entry("zircon").unwrap();
+    assert_eq!(archived.revision, 2);
+    assert_eq!(archived.superseded_by.as_deref(), Some("annual-export"));
+    assert_eq!(
+        kept.aliases,
+        vec![MemoryAlias {
+            name: "Zircon".to_string(),
+            source_id: "zircon".to_string(),
+            source_revision: archived.revision,
+        }]
+    );
+    let kept_bytes = fs::read(memory.store().paths().entry_path("annual-export")).unwrap();
+    let kept_text = String::from_utf8(kept_bytes.clone()).unwrap();
+    let aliases_line = kept_text
+        .lines()
+        .position(|line| line.starts_with("aliases:"))
+        .expect("aliases should be written to frontmatter");
+    assert!(aliases_line < 30);
+    let reparsed = MemoryEntry::from_topic_bytes(&kept_bytes, "annual-export").unwrap();
+    assert_eq!(reparsed.aliases, kept.aliases);
+
+    let old_name = recall_at(&memory, "zircon", now).await;
+    let current_name = recall_at(&memory, "annual export", now).await;
+    let body_word = recall_at(&memory, "editable workbook", now).await;
+    for report in [&old_name, &current_name, &body_word] {
+        assert_eq!(report.selected.len(), 1);
+        assert_eq!(report.selected[0].id, "annual-export");
+        assert_eq!(report.selected[0].body, WORKBOOK_BODY);
+        assert_eq!(report.manifest_count, 1);
+        assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    }
+    assert_eq!(old_name.tokens_estimated, current_name.tokens_estimated);
+    assert_eq!(
+        old_name.selected[0].matched_alias.as_deref(),
+        Some("Zircon")
+    );
+    assert!(current_name.selected[0].matched_alias.is_none());
+    assert!(body_word.selected[0].matched_alias.is_none());
+
+    let old_receipt = old_name.receipt();
+    assert_eq!(old_receipt.recalled.len(), 1);
+    assert_eq!(
+        old_receipt.recalled[0].matched_alias.as_deref(),
+        Some("Zircon")
+    );
+    let old_receipt_json = serde_json::to_string(&old_receipt).unwrap();
+    assert!(old_receipt_json.contains("\"matched_alias\":\"Zircon\""));
+    let current_receipt_json = serde_json::to_string(&current_name.receipt()).unwrap();
+    assert!(!current_receipt_json.contains("matched_alias"));
+    let body_receipt_json = serde_json::to_string(&body_word.receipt()).unwrap();
+    assert!(!body_receipt_json.contains("matched_alias"));
+}
+
+#[tokio::test]
+async fn alias_is_disabled_by_another_active_entry_with_the_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (memory, kept_id, _, now) = merged_workbook(dir.path());
+    let active = MemoryEntry::from_draft(
+        MemoryEntryDraft::new("Zircon", "Zircon", MemoryType::User, "Active zircon note."),
+        "zircon-active".to_string(),
+        1,
+    );
+    fs::write(
+        memory.store().paths().entry_path("zircon-active"),
+        active.to_file_bytes(),
+    )
+    .unwrap();
+    let report = recall_at(&memory, "zircon", now).await;
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, "zircon-active");
+    assert!(report.selected[0].matched_alias.is_none());
+    assert!(report.selected.iter().all(|memory| memory.id != kept_id));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (memory, kept_id, _, now) = merged_workbook(dir.path());
+    let project_dir = tempfile::tempdir().unwrap();
+    let project_store = MemoryStore::open(
+        ScopePaths::at_root(MemoryScope::Project, project_dir.path()),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let project_entry = MemoryEntry::from_draft(
+        MemoryEntryDraft::new(
+            "Zircon",
+            "Zircon",
+            MemoryType::User,
+            "Active project zircon note.",
+        ),
+        "project-zircon".to_string(),
+        1,
+    );
+    fs::write(
+        project_store.paths().entry_path("project-zircon"),
+        project_entry.to_file_bytes(),
+    )
+    .unwrap();
+    let time = SystemTime::UNIX_EPOCH + Duration::from_millis(now);
+    let mut entries = project_store.scan_manifest_at(time).unwrap().entries;
+    entries.extend(memory.store().scan_manifest_at(time).unwrap().entries);
+    let manifest = Manifest {
+        entries,
+        scanned_files: 0,
+        read_files: 0,
+        truncated: false,
+        errors: Vec::new(),
+    };
+    let mut session = RecallSession::new();
+    let report = session
+        .recall_from_manifest(manifest, "zircon", None, &RecallConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, "project-zircon");
+    assert_eq!(report.selected[0].layer, MemoryLayer::ProjectShared);
+    assert!(report.selected[0].matched_alias.is_none());
+    assert!(report.selected.iter().all(|memory| memory.id != kept_id));
+}
+
+#[tokio::test]
+async fn alias_is_not_used_after_hold_forget_undo_or_rename() {
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, kept_id, _, now) = merged_workbook(dir.path());
+        let kept = memory.store().read_entry(&kept_id).unwrap();
+        memory
+            .set_recall_hold(&kept_id, kept.revision, Some(0), now)
+            .unwrap();
+        let report = recall_at(&memory, "zircon", now).await;
+        assert!(report.selected.is_empty());
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, kept_id, archived_id, now) = merged_workbook(dir.path());
+        let archived = memory.store().read_entry(&archived_id).unwrap();
+        memory
+            .set_recall_hold(&archived_id, archived.revision, Some(0), now)
+            .unwrap();
+        let report = recall_at(&memory, "zircon", now).await;
+        assert!(report.selected.iter().all(|memory| memory.id != kept_id));
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, kept_id, archived_id, now) = merged_workbook(dir.path());
+        memory
+            .forget(
+                &archived_id,
+                "alias source forgotten",
+                now,
+                WriteSource::User,
+            )
+            .unwrap();
+        let report = recall_at(&memory, "zircon", now).await;
+        assert!(report.selected.iter().all(|memory| memory.id != kept_id));
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, kept_id, _, now) = merged_workbook(dir.path());
+        memory
+            .forget(&kept_id, "alias kept forgotten", now, WriteSource::User)
+            .unwrap();
+        let report = recall_at(&memory, "zircon", now).await;
+        assert!(report.selected.is_empty());
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = service(dir.path());
+        let ids = add_entries(
+            &memory,
+            &[("Annual export", WORKBOOK_BODY), ("Zircon", WORKBOOK_BODY)],
+        );
+        let now = now_millis();
+        let report = memory.dream_consolidate(now).unwrap();
+        assert_eq!(report.merged_duplicates.len(), 1);
+        let receipt = report.write.clone().unwrap().receipt.clone().unwrap();
+        let kept_undo = receipt
+            .entries
+            .iter()
+            .find(|item| item.id == ids[0])
+            .unwrap()
+            .undo_id
+            .clone();
+        let archived_undo = receipt
+            .entries
+            .iter()
+            .find(|item| item.id == ids[1])
+            .unwrap()
+            .undo_id
+            .clone();
+        memory.undo(&kept_undo).unwrap();
+        let kept = memory.store().read_entry(&ids[0]).unwrap();
+        assert!(kept.aliases.is_empty());
+        assert!(kept.superseded_by.is_none());
+        let report = recall_at(&memory, "zircon", now).await;
+        assert!(report.selected.iter().all(|memory| memory.id != ids[0]));
+        memory.undo(&archived_undo).unwrap();
+        let archived = memory.store().read_entry(&ids[1]).unwrap();
+        assert!(archived.superseded_by.is_none());
+        let report = recall_at(&memory, "zircon", now).await;
+        assert_eq!(report.selected.len(), 1);
+        assert_eq!(report.selected[0].id, ids[1]);
+        assert!(report.selected[0].matched_alias.is_none());
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, kept_id, archived_id, now) = merged_workbook(dir.path());
+        let archived = memory.store().read_entry(&archived_id).unwrap();
+        assert_eq!(archived.revision, 2);
+        memory
+            .apply(
+                WriteBatch::new().replace(
+                    &archived_id,
+                    MemoryEntryDraft::new(
+                        "Zircon renamed",
+                        "Zircon renamed",
+                        MemoryType::User,
+                        WORKBOOK_BODY,
+                    ),
+                ),
+                WriteSource::User,
+            )
+            .unwrap();
+        let renamed = memory.store().read_entry(&archived_id).unwrap();
+        assert_eq!(renamed.name, "Zircon renamed");
+        assert_eq!(renamed.revision, 3);
+        assert_eq!(renamed.superseded_by.as_deref(), Some(kept_id.as_str()));
+        let report = recall_at(&memory, "zircon", now).await;
+        assert!(report.selected.is_empty());
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, kept_id, _, now) = merged_workbook(dir.path());
+        let mut kept = memory.store().read_entry(&kept_id).unwrap();
+        kept.name = "Zircon".to_string();
+        kept.description = "Zircon".to_string();
+        kept.revision += 1;
+        fs::write(
+            memory.store().paths().entry_path(&kept_id),
+            kept.to_file_bytes(),
+        )
+        .unwrap();
+        let report = recall_at(&memory, "zircon", now).await;
+        assert_eq!(report.selected.len(), 1);
+        assert_eq!(report.selected[0].id, kept_id);
+        assert_eq!(report.selected[0].name, "Zircon");
+        assert!(report.selected[0].matched_alias.is_none());
+        let receipt = report.receipt();
+        assert!(receipt.recalled[0].matched_alias.is_none());
+    }
+}
+
+#[tokio::test]
+async fn alias_recall_keeps_candidate_count_and_budget_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let unmerged_memory = service(dir.path());
+    let unmerged_ids = add_entries(
+        &unmerged_memory,
+        &[("Annual export", WORKBOOK_BODY), ("Zircon", WORKBOOK_BODY)],
+    );
+    assert_eq!(unmerged_ids.len(), 2);
+    let unmerged_now = now_millis();
+    let unmerged = probe_recall(&unmerged_memory, "zircon", unmerged_now).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (archived_memory, kept_id, _, archived_now) = merged_workbook(dir.path());
+    let mut kept = archived_memory.store().read_entry(&kept_id).unwrap();
+    kept.aliases.clear();
+    fs::write(
+        archived_memory.store().paths().entry_path(&kept_id),
+        kept.to_file_bytes(),
+    )
+    .unwrap();
+    let archived = probe_recall(&archived_memory, "zircon", archived_now).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (alias_memory, kept_id, _, alias_now) = merged_workbook(dir.path());
+    let alias = probe_recall(&alias_memory, "zircon", alias_now).await;
+    let current = recall_at(&alias_memory, "annual export", alias_now).await;
+
+    assert_eq!(unmerged.hits_and_misdirects("zircon"), (1, 0));
+    assert_eq!(archived.hits_and_misdirects(&kept_id), (0, 0));
+    assert_eq!(alias.hits_and_misdirects(&kept_id), (1, 0));
+    assert_eq!(alias.matched_aliases, vec![Some("Zircon".to_string())]);
+    assert!(archived.matched_aliases.is_empty());
+    assert!(unmerged.matched_aliases.iter().all(Option::is_none));
+
+    assert_eq!(unmerged.candidate_count, 2);
+    assert_eq!(archived.candidate_count, 1);
+    assert_eq!(alias.candidate_count, archived.candidate_count);
+    assert!(alias.candidate_count <= unmerged.candidate_count);
+    assert_eq!(alias.manifest_count, archived.manifest_count);
+    assert_eq!(alias.manifest_count, 1);
+    assert_eq!(unmerged.manifest_count, 2);
+    assert_eq!(
+        alias.candidate_text_len,
+        archived.candidate_text_len + "  aliases: Zircon\n".len()
+    );
+    assert!(alias.tokens_estimated > 0);
+    assert_eq!(alias.tokens_estimated, current.tokens_estimated);
+    assert_eq!(archived.tokens_estimated, 0);
+    assert!(unmerged.tokens_estimated > 0);
+    let loose_limit = Duration::from_secs(10);
+    assert!(unmerged.elapsed < loose_limit);
+    assert!(archived.elapsed < loose_limit);
+    assert!(alias.elapsed < loose_limit);
+}
+
+#[tokio::test]
+async fn dream_does_not_alias_different_scope_derived_or_resolved_supersessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = service(dir.path());
+    let ids = add_entries(
+        &memory,
+        &[("Annual export", WORKBOOK_BODY), ("Zircon", WORKBOOK_BODY)],
+    );
+    for (id, audience) in [(&ids[0], "finance"), (&ids[1], "legal")] {
+        let entry = memory.store().read_entry(id).unwrap();
+        memory
+            .set_preference_scope(id, entry.revision, Some(preference_scope(audience)))
+            .unwrap();
+    }
+    let now = now_millis();
+    let report = memory.dream_consolidate(now).unwrap();
+    assert!(report.merged_duplicates.is_empty());
+    for id in &ids {
+        let entry = memory.store().read_entry(id).unwrap();
+        assert!(entry.aliases.is_empty());
+        assert!(entry.superseded_by.is_none());
+    }
+    let scoped_query = format!("@deliverable audience=finance\nzircon");
+    let report = recall_at(&memory, &scoped_query, now).await;
+    assert!(report.selected.iter().all(|memory| memory.id != ids[0]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let memory = service(dir.path());
+    let contracts = add_entries(
+        &memory,
+        &[
+            ("Contract A", "Source contract A terms."),
+            ("Contract B", "Source contract B terms."),
+        ],
+    );
+    let ids = add_entries(
+        &memory,
+        &[("Annual export", WORKBOOK_BODY), ("Zircon", WORKBOOK_BODY)],
+    );
+    for (id, contract) in [(&ids[0], &contracts[0]), (&ids[1], &contracts[1])] {
+        let entry = memory.store().read_entry(id).unwrap();
+        let mut draft = entry.to_draft();
+        draft.derived_from = vec![contract.clone()];
+        memory
+            .apply(
+                WriteBatch::new().replace(id.as_str(), draft),
+                WriteSource::User,
+            )
+            .unwrap();
+    }
+    let now = now_millis();
+    let report = memory.dream_consolidate(now).unwrap();
+    assert!(report.merged_duplicates.is_empty());
+    for id in &ids {
+        let entry = memory.store().read_entry(id).unwrap();
+        assert!(entry.aliases.is_empty());
+        assert!(entry.superseded_by.is_none());
+    }
+    let report = recall_at(&memory, "zircon", now).await;
+    assert!(report.selected.iter().all(|memory| memory.id != ids[0]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let memory = service(dir.path());
+    let ids = add_entries(
+        &memory,
+        &[
+            ("Legacy workbook", "Retain the editable workbook."),
+            ("Signed ledger", "Keep the signed ledger."),
+        ],
+    );
+    let mut legacy = memory.store().read_entry(&ids[0]).unwrap();
+    legacy.superseded_by = Some(ids[1].clone());
+    fs::write(
+        memory.store().paths().entry_path(&ids[0]),
+        legacy.to_file_bytes(),
+    )
+    .unwrap();
+    let now = now_millis();
+    let report = memory.dream_consolidate(now).unwrap();
+    assert!(report.merged_duplicates.is_empty());
+    assert!(
+        report
+            .resolved_supersessions
+            .iter()
+            .any(|merge| merge.archived_id == ids[0] && merge.kept_id == ids[1])
+    );
+    for id in &ids {
+        let entry = memory.store().read_entry(id).unwrap();
+        assert!(entry.aliases.is_empty());
+    }
+    let report = recall_at(&memory, "legacy workbook", now).await;
+    assert!(report.selected.iter().all(|memory| memory.id != ids[1]));
 }

@@ -3,7 +3,7 @@ use crate::error::io_error;
 use crate::store::ManifestEntry;
 
 use super::derived_scope::{EffectiveScope, ScopeGraph};
-use super::{DropReason, RecalledMemory, anchors};
+use super::{DropReason, RecalledMemory, anchors, ranking};
 
 pub(super) fn load_fresh(
     entry: &ManifestEntry,
@@ -14,6 +14,12 @@ pub(super) fn load_fresh(
     scope_graph: &ScopeGraph,
 ) -> Result<RecalledMemory, DropReason> {
     let parsed = read_fresh_entry(entry, now_ms)?;
+    let alias_names: Vec<String> = entry
+        .aliases
+        .iter()
+        .map(|alias| alias.name.clone())
+        .collect();
+    let matched_alias = ranking::matched_alias(query, &parsed.name, &parsed.body, &alias_names);
     let applicability = match scope_graph.evaluate(
         &entry.path,
         &parsed.derived_from,
@@ -57,6 +63,7 @@ pub(super) fn load_fresh(
         requires_reverification,
         verification_tool,
         applicability,
+        matched_alias,
     })
 }
 
