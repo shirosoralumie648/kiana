@@ -2429,3 +2429,144 @@ fn text_mode_loop_guard_stop_with_trailing_tool_result_still_exits_one() {
         assert!(stderr.contains("loopDetected"), "{stderr}");
     });
 }
+
+// ============================================================================
+// 模型无回答（#415）：JSON/Text 终态失败、中文说明与退出码
+// ============================================================================
+
+fn empty_answer_failure() -> String {
+    kiana_core::content_retry::no_answer_failure_message(0)
+}
+
+fn run_json_with_assistant(
+    content: Vec<AssistantContentBlock>,
+) -> (i32, serde_json::Value, Vec<String>) {
+    run(async {
+        let session = MockSession::new(None, vec![assistant_with(content, StopReason::Stop, None)]);
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            json_options(vec!["hello"]),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        let writes = io.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        let result = kiana_json::js_parse::parse(&writes[0]).expect("result json");
+        (exit_code, result, errors.lines())
+    })
+}
+
+fn run_text_with_assistant(content: Vec<AssistantContentBlock>) -> (i32, Vec<String>, Vec<String>) {
+    run(async {
+        let session = MockSession::new(None, vec![assistant_with(content, StopReason::Stop, None)]);
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            text_options(Some("hello")),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        (exit_code, io.writes(), errors.lines())
+    })
+}
+
+/// JSON 模式：空回答终态 `is_error: true`，`result` 给出中文说明和换模型指引，退出码 1。
+#[test]
+fn json_mode_reports_empty_reply_as_error_with_guidance() {
+    let (exit_code, result, errors) = run_json_with_assistant(Vec::new());
+    assert_eq!(exit_code, 1);
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["stop_reason"], "stop");
+    let message = result["result"].as_str().expect("result text");
+    assert_eq!(message, empty_answer_failure());
+    assert!(message.contains("模型没有给出回答"), "{message}");
+    assert!(message.contains("重试"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Text 模式：空回答不写 stdout，stderr 写中文说明，退出码 1。
+#[test]
+fn text_mode_empty_reply_exits_one_and_explains_on_stderr() {
+    let (exit_code, stdout, stderr) = run_text_with_assistant(Vec::new());
+    assert_eq!(exit_code, 1);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(stderr, vec![empty_answer_failure()]);
+    let message = stderr.join("\n");
+    assert!(message.contains("模型没有给出回答"), "{message}");
+    assert!(message.contains("重试"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+}
+
+/// 纯思考回答：JSON 与 Text 都按无回答失败。
+#[test]
+fn thinking_only_reply_is_treated_as_no_answer_in_json_and_text_modes() {
+    let expected = empty_answer_failure();
+    let content = vec![AssistantContentBlock::Thinking(ThinkingContent {
+        kind_thinking: ThinkingKind::Thinking,
+        thinking: "先想一想，不写正文".to_string(),
+        ..Default::default()
+    })];
+
+    let (exit_code, result, errors) = run_json_with_assistant(content.clone());
+    assert_eq!(exit_code, 1);
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["result"].as_str(), Some(expected.as_str()));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (exit_code, stdout, stderr) = run_text_with_assistant(content);
+    assert_eq!(exit_code, 1);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(stderr, vec![expected]);
+}
+
+/// 把工具调用写成文字：JSON 与 Text 都失败，Text 不把原始标记打印到 stdout。
+#[test]
+fn text_tool_call_markup_is_treated_as_no_answer_and_not_printed() {
+    let expected = empty_answer_failure();
+    let content = vec![text_block(
+        "<tool_call>{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}</tool_call>",
+    )];
+
+    let (exit_code, result, errors) = run_json_with_assistant(content.clone());
+    assert_eq!(exit_code, 1);
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["result"].as_str(), Some(expected.as_str()));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (exit_code, stdout, stderr) = run_text_with_assistant(content);
+    assert_eq!(exit_code, 1);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(stderr, vec![expected]);
+}
+
+/// 正文里引用 `<tool_call>` 示例的正常回答照常成功，原样输出。
+#[test]
+fn prose_example_with_tool_call_markup_succeeds_in_json_and_text_modes() {
+    let answer =
+        "工具调用示例：<tool_call>{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}</tool_call>";
+    let content = vec![text_block(answer)];
+
+    let (exit_code, result, errors) = run_json_with_assistant(content.clone());
+    assert_eq!(exit_code, 0);
+    assert_eq!(result["subtype"], "success");
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["result"], answer);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (exit_code, stdout, stderr) = run_text_with_assistant(content);
+    assert_eq!(exit_code, 0);
+    assert_eq!(stdout, vec![format!("{answer}\n")]);
+    assert!(stderr.is_empty(), "{stderr:?}");
+}

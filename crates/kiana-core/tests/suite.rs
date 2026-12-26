@@ -17,6 +17,7 @@ mod clipboard_image_bmp_conversion;
 mod codemode_worker_config;
 mod command_metadata;
 mod config;
+mod content_retry;
 mod deprecation;
 mod diagnostics;
 mod exec;

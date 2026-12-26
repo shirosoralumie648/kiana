@@ -665,3 +665,153 @@ fn loop_guard_turn_end_keeps_reason_when_turn_failed_message_was_not_emitted() {
     );
     assert_eq!(done[1]["params"]["turn"]["status"], "failed");
 }
+
+#[test]
+fn intermediate_empty_reply_does_not_fail_the_turn_after_retry() {
+    let mut events = running();
+    let empty = events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}));
+    assert!(
+        empty
+            .iter()
+            .all(|node| node["method"] != "error" && node["method"] != "turn/completed"),
+        "{empty:?}"
+    );
+    let retry = events.event(&json!({
+        "type":"auto_retry_start","attempt":1,"maxAttempts":2,"delayMs":0,
+        "errorMessage":"模型没有给出回答",
+    }));
+    assert!(retry.is_empty(), "{retry:?}");
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"正常回答"}],"stopReason":"stop"}}));
+    let retry_end = events.event(&json!({"type":"auto_retry_end","success":true,"attempt":1}));
+    assert!(retry_end.is_empty(), "{retry_end:?}");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert!(
+        settled.iter().all(|node| node["method"] != "error"),
+        "{settled:?}"
+    );
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "completed");
+    assert_eq!(completed["params"]["turn"]["error"], Value::Null);
+    assert!(!events.active());
+}
+
+#[test]
+fn exhausted_no_answer_retries_fail_the_turn_with_chinese_guidance() {
+    let mut events = running();
+    for attempt in 1..=2 {
+        events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}));
+        events.event(&json!({
+            "type":"auto_retry_start","attempt":attempt,"maxAttempts":2,"delayMs":0,
+            "errorMessage":"模型没有给出回答",
+        }));
+    }
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}));
+    let expected = kiana_core::content_retry::no_answer_failure_message(2);
+    let retry_end = events.event(&json!({
+        "type":"auto_retry_end","success":false,"attempt":2,"finalError":expected.clone(),
+    }));
+    assert!(retry_end.is_empty(), "{retry_end:?}");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    let error = settled
+        .iter()
+        .find(|node| node["method"] == "error")
+        .expect("error notification");
+    assert_eq!(error["params"]["error"]["message"], expected);
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "failed");
+    assert_eq!(completed["params"]["turn"]["error"]["message"], expected);
+    let message = error["params"]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("模型没有给出回答"), "{message}");
+    assert!(message.contains("已自动重试 2 次"), "{message}");
+    assert!(message.contains("重试"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+}
+
+#[test]
+fn settled_empty_thinking_or_text_tool_call_reply_fails_with_guidance() {
+    let expected = kiana_core::content_retry::no_answer_failure_message(0);
+    let cases = [
+        json!([]),
+        json!([{"type":"thinking","thinking":"只想了步骤，没有正文"}]),
+        json!([{"type":"text","text":"<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>"}]),
+    ];
+    for content in cases {
+        let label = content.to_string();
+        let mut events = running();
+        events.event(&json!({
+            "type":"message_end",
+            "message":{"role":"assistant","content":content,"stopReason":"stop"},
+        }));
+        let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+        let error = settled
+            .iter()
+            .find(|node| node["method"] == "error")
+            .expect("error notification");
+        assert_eq!(error["params"]["error"]["message"], expected, "{label}");
+        let completed = settled
+            .iter()
+            .find(|node| node["method"] == "turn/completed")
+            .expect("turn/completed");
+        assert_eq!(completed["params"]["turn"]["status"], "failed", "{label}");
+        assert_eq!(
+            completed["params"]["turn"]["error"]["message"], expected,
+            "{label}"
+        );
+        assert!(expected.contains("模型没有给出回答"), "{expected}");
+        assert!(expected.contains("重试"), "{expected}");
+        assert!(expected.contains("/model"), "{expected}");
+    }
+}
+
+#[test]
+fn prose_example_with_tool_call_markup_completes_normally() {
+    let mut events = running();
+    let answer =
+        "工具调用示例：<tool_call>{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}</tool_call>";
+    events.event(&json!({
+        "type":"message_end",
+        "message":{"role":"assistant","content":[{"type":"text","text":answer}],"stopReason":"stop"},
+    }));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert!(
+        settled.iter().all(|node| node["method"] != "error"),
+        "{settled:?}"
+    );
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "completed");
+    assert_eq!(completed["params"]["turn"]["error"], Value::Null);
+}
+
+#[test]
+fn auto_retry_end_without_final_error_keeps_the_model_error() {
+    let mut events = running();
+    events.event(&json!({
+        "type":"message_end",
+        "message":{"role":"assistant","stopReason":"error","errorMessage":"offline"},
+    }));
+    events.event(&json!({
+        "type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":0,
+        "errorMessage":"offline",
+    }));
+    events.event(&json!({"type":"auto_retry_end","success":false,"attempt":3}));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    let error = settled
+        .iter()
+        .find(|node| node["method"] == "error")
+        .expect("error notification");
+    assert_eq!(error["params"]["error"]["message"], "offline");
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "failed");
+}

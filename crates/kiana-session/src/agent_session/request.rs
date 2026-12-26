@@ -152,6 +152,7 @@ impl Core {
             // source code. Consume them without replaying them on a later turn.
             self.take_hook_contexts();
             lock(&self.pending_recovery_attachment).take();
+            lock(&self.pending_content_retry_reminder).take();
         } else {
             self.attach_hook_contexts(context);
             self.attach_recovery_context(
@@ -160,6 +161,7 @@ impl Core {
                 scoped.work_id,
                 scoped.work_uid.as_deref(),
             );
+            self.attach_content_retry_reminder(context);
             self.attach_pending_memory_overlays(context);
         }
         self.apply_pm_rules(context, model);

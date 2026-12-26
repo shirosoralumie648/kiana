@@ -670,6 +670,9 @@ impl Core {
             return Err(AgentSessionError::other(message));
         }
         lock(&self.failed_response).take();
+        // 新一轮从干净的内容重试状态开始：提醒只属于上一次重试的下一份请求。
+        lock(&self.pending_content_retry_reminder).take();
+        self.content_retry_attempt.store(0, Ordering::SeqCst);
         if let Err(error) = self.record_selection() {
             // TS 在这里抛错会中断 run（并且漏掉复位，见 deviations；这里复位避免卡死）。
             self.is_agent_run_active.store(false, Ordering::SeqCst);

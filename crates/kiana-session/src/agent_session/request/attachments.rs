@@ -46,6 +46,24 @@ impl Core {
         *context = candidate;
     }
 
+    /// 把内容重试的短提醒注入本次请求副本（#415）。
+    ///
+    /// 与 hook/recovery 一样只对请求副本生效，不写入历史、不改系统提示词。这里刻意
+    /// 不跳过 faux provider：脚本化测试需要能在请求上下文里确认提醒存在，而真实
+    /// provider 也会收到同一条一次性用户消息。
+    pub(super) fn attach_content_retry_reminder(&self, context: &mut AgentContext) {
+        let Some(text) = lock(&self.pending_content_retry_reminder).take() else {
+            return;
+        };
+        context
+            .messages
+            .push(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text(text),
+                timestamp: now_ms(),
+            })));
+    }
+
     /// 把 hook 的 `additionalContext` 注入本次请求副本。
     ///
     /// 与压缩恢复附件一样只对请求副本生效（不写会话）；每个条目已经由

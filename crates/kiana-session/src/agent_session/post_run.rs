@@ -183,6 +183,27 @@ impl Core {
             *lock(&self.failed_response) = Some(message);
             return Ok(!self.agent_run_abort_requested.load(Ordering::SeqCst));
         }
+        if let Some(kind) = kiana_core::content_retry::classify_empty_reply(&message) {
+            if self.prepare_content_retry(&message, kind).await? {
+                if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+                    self.finish_cancelled_retry();
+                }
+                return Ok(!self.agent_run_abort_requested.load(Ordering::SeqCst));
+            }
+            // 重试耗尽或重试被关闭：清掉内容重试状态；有过重试时报告最终失败。
+            let content_attempt = self.content_retry_attempt.swap(0, Ordering::SeqCst);
+            lock(&self.pending_content_retry_reminder).take();
+            if content_attempt > 0 {
+                self.emit(AgentSessionEvent::AutoRetryEnd {
+                    success: false,
+                    attempt: content_attempt,
+                    final_error: Some(kiana_core::content_retry::no_answer_failure_message(
+                        content_attempt,
+                    )),
+                });
+            }
+            return Ok(false);
+        }
         if self.agent_run_abort_requested.load(Ordering::SeqCst) {
             self.finish_cancelled_retry();
             return Ok(false);

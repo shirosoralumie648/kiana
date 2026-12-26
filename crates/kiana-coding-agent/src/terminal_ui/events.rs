@@ -33,6 +33,7 @@ pub(crate) struct Events {
     pending: BTreeMap<String, Dialog>,
     failure: Option<String>,
     interrupted: bool,
+    last_assistant: Option<Value>,
     memory_context: bool,
     memory_writes: usize,
 }
@@ -272,6 +273,7 @@ impl Events {
             }
             "message_end" if event["message"]["role"] == "assistant" => {
                 let message = &event["message"];
+                self.last_assistant = Some(message.clone());
                 self.end_message(&content(message), &mut output);
                 for call in message["content"].as_array().into_iter().flatten() {
                     if call["type"] == "toolCall"
@@ -317,8 +319,24 @@ impl Events {
             "tool_execution_start" => self.start_tool(event, &mut output),
             "tool_execution_update" => self.update_tool(event, &mut output),
             "tool_execution_end" => self.end_tool(event, &mut output),
+            "auto_retry_end" => {
+                if event["success"] == false {
+                    let message = event["finalError"].as_str().unwrap_or_default();
+                    if !message.is_empty() {
+                        self.failure = Some(message.to_owned());
+                    }
+                }
+            }
             "agent_settled" => {
                 self.interrupted |= event["aborted"] == true;
+                if !self.interrupted
+                    && self.failure.is_none()
+                    && self.last_assistant.as_ref().is_some_and(|message| {
+                        kiana_core::content_retry::classify_empty_reply_json(message).is_some()
+                    })
+                {
+                    self.failure = Some(kiana_core::content_retry::no_answer_failure_message(0));
+                }
                 self.finish(&mut output);
             }
             _ => {}
