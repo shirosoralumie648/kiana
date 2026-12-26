@@ -259,7 +259,7 @@ fn apply_startup_model_guard(
                 }
                 return;
             }
-            let candidates = runtime.get_models();
+            let candidates = runtime.get_models(None);
             let template = family_thinking_template(&model.provider, &model.id, &candidates);
             let inferred = template.is_some();
             if let Some(template) = template {
@@ -323,7 +323,7 @@ fn apply_startup_model_guard(
         }
         None => {
             let message = resolved.fallback_message.unwrap_or_else(|| {
-                missing_model_message(&provider, &model_id, &runtime.get_models())
+                missing_model_message(&provider, &model_id, &runtime.get_models(None))
             });
             built.model = None;
             built.thinking_level = Some(ModelThinkingLevel::Off);
