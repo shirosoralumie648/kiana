@@ -70,6 +70,7 @@ impl Ui {
     }
 
     pub(super) async fn submit_bash(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        self.ensure_writable()?;
         let command = self.draft.text.trim().to_owned();
         if command.is_empty() {
             self.notice = "请输入要运行的命令。".into();

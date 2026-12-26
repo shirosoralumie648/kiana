@@ -14,6 +14,8 @@ use std::{
 use tokio::task::JoinHandle;
 
 pub(crate) struct Approvals {
+    session: AgentSession,
+    local_project: bool,
     inbox: Option<ApprovalInbox>,
     next: Instant,
     read: Option<JoinHandle<Vec<WorkApproval>>>,
@@ -25,22 +27,10 @@ pub(crate) struct Approvals {
 
 impl Approvals {
     pub(crate) fn new(session: &AgentSession, local_project: bool) -> Self {
-        let inbox = if local_project && !kiana_session::provenance::is_ephemeral_env() {
-            let settings = session.settings_manager();
-            let custom = crate::app::resolve_session_dir(None, &settings);
-            let root = kiana_session::workspace_home::root(
-                &settings.agent_dir(),
-                custom.as_deref().map(Path::new),
-            );
-            Some(ApprovalInbox::for_project(
-                root,
-                Path::new(&session.session_cwd()),
-            ))
-        } else {
-            ApprovalInbox::for_session(session)
-        };
         Self {
-            inbox,
+            session: session.clone(),
+            local_project,
+            inbox: inbox_for(session, local_project),
             next: Instant::now(),
             read: None,
             cards: vec![],
@@ -52,6 +42,18 @@ impl Approvals {
 
     pub(crate) fn active(&self) -> bool {
         self.dialog.is_some()
+    }
+
+    pub(crate) fn rebind(&mut self, session: &AgentSession) {
+        self.session = session.clone();
+        self.inbox = inbox_for(session, self.local_project);
+        if let Some(read) = self.read.take() {
+            read.abort();
+        }
+        self.cards.clear();
+        self.dialog = None;
+        self.unshown.clear();
+        self.next = Instant::now();
     }
 
     pub(crate) async fn poll(&mut self, notice: &mut String) -> bool {
@@ -128,6 +130,11 @@ impl Approvals {
         decision: WorkDecision,
         reason: Option<String>,
     ) -> Result<(), String> {
+        if self.session.is_read_only() {
+            return Err(
+                "会话正在另一个窗口使用，当前窗口为只读，不能审批。请先接手这个会话。".into(),
+            );
+        }
         let card = &self.cards[index];
         let inbox = self.inbox.as_ref().ok_or("未连接审批服务。")?;
         dispatch_approvals::decide(inbox, card, decision, reason).await?;
@@ -190,5 +197,22 @@ impl Approvals {
                 .as_mut()?
                 .frame(theme, cols, rows, self.cards.len()),
         )
+    }
+}
+
+fn inbox_for(session: &AgentSession, local_project: bool) -> Option<ApprovalInbox> {
+    if local_project && !kiana_session::provenance::is_ephemeral_env() {
+        let settings = session.settings_manager();
+        let custom = crate::app::resolve_session_dir(None, &settings);
+        let root = kiana_session::workspace_home::root(
+            &settings.agent_dir(),
+            custom.as_deref().map(Path::new),
+        );
+        Some(ApprovalInbox::for_project(
+            root,
+            Path::new(&session.session_cwd()),
+        ))
+    } else {
+        ApprovalInbox::for_session(session)
     }
 }

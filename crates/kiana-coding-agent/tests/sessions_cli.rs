@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use filetime::{FileTime, set_file_mtime};
 use kiana_core::file_lock::FileLock;
+use kiana_session_core::session_writer_lease::SessionWriterLease;
 use ops_support::{Workspace, code, json_output, session, session_for_cwd};
 
 const DATE: &str = "2026-01-01T00:00:00.000Z";
@@ -586,4 +587,31 @@ fn project_list_and_repairs_check_the_header_even_when_default_directories_colli
     assert!(!String::from_utf8_lossy(&diagnosis.stdout).contains("foreign.jsonl"));
     code(&invoke(&["sessions", "repair", "--apply"]), 0);
     assert_eq!(fs::read(foreign_file).unwrap(), foreign);
+}
+
+#[test]
+fn second_window_gets_chinese_handoff_error_without_path_or_english_busy() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("shared.jsonl");
+    session_for_cwd(&path, "shared", DATE, 3, &w.cwd);
+    let _lease = SessionWriterLease::acquire(&path).unwrap();
+    let path_arg = path.to_str().unwrap();
+    let cwd_arg = w.cwd.to_string_lossy().to_string();
+    for args in [
+        vec!["--session", path_arg],
+        vec!["--session-id", "shared"],
+        vec!["--continue"],
+    ] {
+        let output = w.run(&args);
+        code(&output, 1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("正在另一个窗口使用"), "{args:?}: {stderr}");
+        assert!(stderr.contains("当前不是交互终端"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("Session file is busy"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains(path_arg), "{args:?}: {stderr}");
+        assert!(!stderr.contains(&cwd_arg), "{args:?}: {stderr}");
+    }
 }

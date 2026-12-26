@@ -14,6 +14,7 @@ mod dialog;
 pub(crate) use dialog::project;
 mod diff;
 mod feed;
+mod follower;
 pub(crate) use feed::desk;
 pub(crate) mod answer_brief;
 pub(crate) mod extension_keys;
@@ -105,6 +106,7 @@ struct Ui {
     hits: Hits<Target>,
     session: AgentSession,
     sessions: sessions::Sessions,
+    follower: follower::Follower,
     cwd: String,
     work: bool,
     local_project: bool,
@@ -200,6 +202,7 @@ impl Ui {
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, opts.local_project),
             session,
             sessions: Default::default(),
+            follower: Default::default(),
             cwd: opts.cwd,
             work: opts.work,
             local_project: opts.local_project,
@@ -382,6 +385,7 @@ impl Ui {
         dirty |= self.poll_compaction(rpc).await?;
         dirty |= self.poll_approval().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
+        dirty |= self.poll_follower();
         dirty |= self.poll_catalog().await;
         dirty |= self.poll_login().await;
         dirty |= self.poll_sessions().await;
@@ -424,7 +428,7 @@ impl Ui {
 
     async fn submit_initial(&mut self, rpc: &mut Rpc, rows: usize) {
         if (!self.draft.text.is_empty() || !self.images.is_empty())
-            && let Err(error) = Box::pin(self.key(rpc, "\r", rows)).await
+            && let Err(error) = Box::pin(self.follower_key(rpc, "\r", rows)).await
         {
             self.feed.note(true, error);
         }
@@ -538,7 +542,7 @@ pub(crate) async fn open(
                 }
                 Input::Key(k) => {
                     stale = true;
-                    Box::pin(ui.key(rpc, &k, rows)).await
+                    Box::pin(ui.follower_key(rpc, &k, rows)).await
                 }
                 Input::Capture(on) => {
                     stale = true;

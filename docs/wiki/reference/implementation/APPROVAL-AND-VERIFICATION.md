@@ -40,7 +40,7 @@
 2. Broker 创建 `approval.request`，Work/Run 置 `awaiting_approval`，emit
    `WorkEvent::ApprovalRequested` + `AgentSessionEvent::PermissionRequested`。
 3. 后台任务通过现有 notifier 通知父会话；RPC 客户端收到事件；TUI 显示审批卡。
-4. 用户 `/work approve <id>` / `/work deny <id>` 或 RPC `work.approve` 写 decision。
+4. 用户 `/work approve <id>` / `/work deny <id>` 或 RPC `work.approve` 写 decision。只读跟随窗口（同一会话正在另一窗口使用）不能提交审批，需先接手；原写者降级为只读后也拒绝新的审批写入。
 5. 批准 → **同一个 Run** 从 `AwaitingApproval` 回到 `Running`；执行前重新校验绑定，
    把决定作为该 `toolCallId` 的单次 permission token 注入工具执行，安全地板仍重新
    检查；工具结果写入 transcript 后继续 agent loop。**不创建 continuation Run**，

@@ -144,18 +144,24 @@ impl RpcSessionHost for RuntimeHostAdapter {
         let runtime = self
             .runtime()
             .ok_or_else(|| "RPC host runtime is not available".to_string())?;
-        let options = options.map(|options| RuntimeSwitchOptions {
-            cwd_override: None,
-            with_session: options.with_session.map(|callback| {
-                let callback: ReplacedSessionCallback = callback;
-                callback
-            }),
-            project_trust_context_factory: None,
-        });
-        runtime
-            .switch_session(&session_path, options)
-            .await
-            .map_err(|error| error.to_string())
+        let make_options = || {
+            options.as_ref().map(|options| RuntimeSwitchOptions {
+                cwd_override: None,
+                with_session: options.with_session.clone().map(|callback| {
+                    let callback: ReplacedSessionCallback = callback;
+                    callback
+                }),
+                project_trust_context_factory: None,
+            })
+        };
+        match runtime.switch_session(&session_path, make_options()).await {
+            Ok(result) => Ok(result),
+            Err(error) if error.is_session_busy() => runtime
+                .switch_session_read_only(&session_path, make_options())
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     async fn fork(

@@ -137,7 +137,7 @@ impl Core {
             &settings_manager,
             &settings,
             continuity_options,
-            continuity_disabled || remote_tools.is_some(),
+            continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
         // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical

@@ -116,16 +116,6 @@ async fn resolve_session_path(
     })
 }
 
-/// `openSessionOrExit(path, sessionDir?)`。
-fn open_session_or_exit(
-    path: &str,
-    session_dir: Option<&str>,
-    output: &Output,
-) -> CliResult<SessionManager> {
-    SessionManager::open(path, session_dir, None)
-        .map_err(|error| report_session_error(output, &error))
-}
-
 /// `forkSessionOrExit(sourcePath, cwd, sessionDir?, sessionId?)`。
 fn fork_session_or_exit(
     source_path: &str,
@@ -144,6 +134,26 @@ fn fork_session_or_exit(
         }),
     )
     .map_err(|error| report_session_error(output, &error))
+}
+
+async fn open_path_handoff(
+    path: &str,
+    cwd: &str,
+    session_dir: Option<&str>,
+    settings_manager: &SettingsManager,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    super::session_handoff::open_path_with_handoff(path, cwd, session_dir, settings_manager, output)
+        .await
+}
+
+async fn continue_handoff(
+    cwd: &str,
+    session_dir: Option<&str>,
+    settings_manager: &SettingsManager,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    super::session_handoff::continue_with_handoff(cwd, session_dir, settings_manager, output).await
 }
 
 /// 根据用户的会话选择和项目目录创建或恢复会话。
@@ -219,7 +229,7 @@ pub async fn create_session_manager(
         let resolved = resolve_session_path(&session_arg, cwd, session_dir).await?;
         return match resolved {
             ResolvedSession::Path { path } | ResolvedSession::Local { path } => {
-                open_session_or_exit(&path, session_dir, output)
+                open_path_handoff(&path, cwd, session_dir, settings_manager, output).await
             }
             ResolvedSession::Global {
                 path,
@@ -254,8 +264,7 @@ pub async fn create_session_manager(
     }
 
     if parsed.r#continue {
-        return SessionManager::continue_recent(cwd, session_dir)
-            .map_err(|error| report_session_error(output, &error));
+        return continue_handoff(cwd, session_dir, settings_manager, output).await;
     }
 
     if let Some(session_id) = js_truthy(parsed.session_id.as_deref()).map(str::to_string) {
@@ -263,7 +272,7 @@ pub async fn create_session_manager(
             let ResolvedSession::Local { path } = existing else {
                 unreachable!("find_local_session_by_exact_id only returns Local");
             };
-            return open_session_or_exit(&path, session_dir, output);
+            return open_path_handoff(&path, cwd, session_dir, settings_manager, output).await;
         }
         output.write_line_stderr(&Style::detect().yellow(&format!(
             "Warning: No project session found with id '{session_id}'; creating a new session with that id."
@@ -366,7 +375,7 @@ async fn resume_session(
         output.write_line_stdout(&Style::detect().dim("No session selected"));
         return Err(CliExit::new(0));
     };
-    open_session_or_exit(&selected_path, session_dir, output)
+    open_path_handoff(&selected_path, cwd, session_dir, settings_manager, output).await
 }
 
 /// 非终端下的 `--resume`：列出当前项目会话后以退出码 0 结束，不创建选择器。

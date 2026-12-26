@@ -736,7 +736,6 @@ pub(crate) struct Core {
 fn throw_provider_error(error: impl std::fmt::Display) -> ! {
     panic!("{error}");
 }
-
 mod setup;
 pub use setup::session_config_diagnostics;
 pub(crate) use setup::{
@@ -751,6 +750,7 @@ mod accessors;
 mod agent_events;
 mod background_events;
 mod checkpoint;
+mod follower;
 pub(crate) mod telemetry_stream;
 use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;

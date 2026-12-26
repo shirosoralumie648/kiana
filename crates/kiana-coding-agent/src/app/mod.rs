@@ -40,6 +40,7 @@ mod remote_workspace;
 mod runtime_models;
 mod runtime_project;
 mod runtime_services;
+mod session_handoff;
 mod session_runtime;
 mod session_selection;
 mod skill_cli;

@@ -17,6 +17,7 @@ impl Ui {
     }
 
     pub(super) async fn retry_turn(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        self.ensure_writable()?;
         self.idle()?;
         let request = self.retry.request.as_mut().ok_or("没有可重试的消息。")?;
         let id = Uuid::new_v4().to_string();
@@ -34,6 +35,7 @@ impl Ui {
 
     /// 设置里选了“命令结束后让模型继续”时，直接让模型处理刚记进对话的结果。
     async fn follow_up(&mut self, rpc: &mut Rpc, command: &str) -> Result<(), String> {
+        self.ensure_writable()?;
         self.idle()?;
         if readonly_commands::selected_model_id(&self.session).is_none() {
             return Err("命令已完成。尚未选择对话模型，用 /model 选择后再让模型继续。".into());
@@ -117,6 +119,7 @@ impl Ui {
     }
 
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
+        self.ensure_writable()?;
         if self.bash.running.is_some() {
             return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
         }

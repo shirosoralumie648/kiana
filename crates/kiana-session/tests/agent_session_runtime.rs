@@ -19,6 +19,7 @@ use kiana_session::agent_session_runtime::{
     AgentSessionRuntimeError, ForkSessionOptions, NewSessionOptionsInput, SwitchSessionOptions,
 };
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
+use kiana_session_core::session_writer_lease::{DEFAULT_TAKEOVER_TIMEOUT, SessionWriterLease};
 use serde_json::json;
 
 use kiana_policy::PermissionMode;
@@ -1066,6 +1067,188 @@ async fn refusing_a_busy_resume_keeps_the_current_session_usable() {
             .await
             .expect("prompt after rejected resume");
 
+        current.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn read_only_follow_adopts_external_entries_and_upgrades_to_writer() {
+    run(async {
+        let current_dir = tempfile::tempdir().expect("current");
+        let target_dir = tempfile::tempdir().expect("target");
+        let current = runtime_host(RuntimeHostOptions {
+            cwd: Some(current_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await;
+
+        let target_session_dir = target_dir.path().join("sessions");
+        let mut target_session = SessionManager::create(
+            target_dir.path().to_str().unwrap(),
+            Some(target_session_dir.to_str().unwrap()),
+            None,
+        )
+        .expect("target session");
+        target_session
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text("target".to_string()),
+                    timestamp: 0,
+                },
+            )))
+            .expect("persist target session");
+        let target_session_file = target_session
+            .get_session_file()
+            .expect("target file")
+            .to_string();
+        drop(target_session);
+
+        let ready_file = target_dir.path().join("writer-ready");
+        let release_file = target_dir.path().join("writer-release");
+        let mut child = WriterLeaseChild(
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    test_name!("hold_session_writer_lease_child"),
+                    "--nocapture",
+                ])
+                .env(WRITER_LEASE_CHILD_PATH, &target_session_file)
+                .env(WRITER_LEASE_CHILD_READY, &ready_file)
+                .env(WRITER_LEASE_CHILD_RELEASE, &release_file)
+                .spawn()
+                .expect("spawn lease holder"),
+        );
+        let mut lease_acquired = false;
+        for _ in 0..500 {
+            if ready_file.exists() {
+                lease_acquired = true;
+                break;
+            }
+            if child.0.try_wait().expect("poll lease holder").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(lease_acquired, "child did not acquire the writer lease");
+
+        let result = current
+            .runtime
+            .switch_session_read_only(&target_session_file, None)
+            .await
+            .expect("read-only switch succeeds while another window writes");
+        assert!(!result.cancelled);
+        let session = current.runtime.session();
+        assert!(session.is_read_only());
+        assert!(session.is_busy_elsewhere());
+        assert_eq!(
+            session.busy_owner().map(|owner| owner.pid),
+            Some(child.0.id())
+        );
+
+        let error = session
+            .prompt("blocked".to_string(), PromptOptions::default())
+            .await
+            .expect_err("read-only follower cannot send");
+        assert!(error.to_string().contains("只读"), "got: {error}");
+        let approval = session
+            .approve_work("missing-approval")
+            .await
+            .expect_err("read-only follower cannot approve");
+        assert!(
+            approval.contains("只读") || approval.contains("不能审批"),
+            "got: {approval}"
+        );
+
+        std::fs::write(&release_file, "release").expect("release child");
+        assert!(child.0.wait().expect("wait for lease holder").success());
+
+        let mut external = SessionManager::open(&target_session_file, None, None)
+            .expect("external writer after child exit");
+        external
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text("external".to_string()),
+                    timestamp: 1,
+                },
+            )))
+            .expect("external append");
+        drop(external);
+
+        let before = session.messages().len();
+        assert!(session.adopt_external_entries().expect("adopt"));
+        assert_eq!(session.messages().len(), before + 1);
+
+        session
+            .upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT)
+            .expect("upgrade to writer");
+        assert!(!session.is_read_only());
+        assert!(!session.is_busy_elsewhere());
+        session
+            .prompt("after takeover".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt after takeover");
+
+        current.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn writer_polling_takeover_request_downgrades_to_reader() {
+    run(async {
+        let dir = tempfile::tempdir().expect("dir");
+        let current = runtime_host(RuntimeHostOptions {
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await;
+        let session = current.runtime.session();
+        session
+            .prompt("first".to_string(), PromptOptions::default())
+            .await
+            .expect("first prompt");
+        let session_file = session.session_file().expect("session file");
+        let requester_file = session_file.clone();
+        let requester = std::thread::spawn(move || {
+            SessionWriterLease::try_acquire_takeover(
+                std::path::Path::new(&requester_file),
+                DEFAULT_TAKEOVER_TIMEOUT,
+            )
+        });
+        let mut downgraded = false;
+        for _ in 0..500 {
+            if session.poll_takeover_request() {
+                downgraded = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            downgraded,
+            "writer should see the takeover request and downgrade"
+        );
+        assert!(session.is_read_only());
+        let lease = requester
+            .join()
+            .expect("join requester")
+            .expect("requester acquires after downgrade");
+        let error = session
+            .prompt("blocked".to_string(), PromptOptions::default())
+            .await
+            .expect_err("downgraded session cannot send");
+        assert!(error.to_string().contains("只读"), "got: {error}");
+        drop(lease);
+        session
+            .upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT)
+            .expect("take back ownership");
+        assert!(!session.is_read_only());
+        session
+            .prompt("after re-takeover".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt after re-takeover");
         current.dispose().await;
     })
     .await;

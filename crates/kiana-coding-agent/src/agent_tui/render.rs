@@ -379,6 +379,7 @@ impl Ui {
     fn context_rows(&self, w: usize, rows: usize, room: usize) -> (Vec<String>, Hits<Target>) {
         let t = self.theme;
         let mut before = vec![];
+        before.extend(self.follower_banner(w));
         let mut menu_hits = Hits::new(w, rows);
         // Keep controls in place while a notice is visible.
         if let Some(prompt) = &self.image_prompt {
