@@ -719,6 +719,66 @@ async fn all_valid_thinking_levels_work_in_the_custom_model_fallback_path() {
     }
 }
 
+#[tokio::test]
+async fn unknown_claude_model_uses_the_latest_known_model_in_the_same_family() {
+    // 未知 Claude 型号按同族最新已知型号的规则处理，并在警告里写明基座。
+    let mut models = Vec::new();
+    for (id, api, context_window) in [
+        ("claude-opus-4-8", "anthropic-messages", 200_000),
+        ("claude-opus-5", "anthropic-messages", 300_000),
+        ("claude-opus-5-5", "anthropic-messages", 400_000),
+        ("claude-sonnet-5", "anthropic-messages", 250_000),
+        ("claude-sonnet-5-5", "anthropic-messages", 450_000),
+        ("claude-fable-5", "anthropic-messages", 150_000),
+        ("claude-fable-5-1", "anthropic-messages", 350_000),
+    ] {
+        models.push(Model {
+            id: id.to_string(),
+            name: id.to_string(),
+            api: api.to_string(),
+            provider: "anthropic".to_string(),
+            context_window: Some(context_window),
+            ..Model::default()
+        });
+    }
+    let runtime = FakeRuntime::new(models);
+
+    for (requested, base) in [
+        ("claude-opus-5-6", "claude-opus-5-5"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ("claude-fable-5-2", "claude-fable-5-1"),
+    ] {
+        let result = resolve_cli_model(&ResolveCliModelOptions {
+            cli_provider: Some("anthropic".to_string()),
+            cli_model: Some(requested.to_string()),
+            cli_thinking: None,
+            inline_api_key: false,
+            model_runtime: &runtime,
+        });
+        assert_eq!(result.error, None, "{requested}");
+        let model = result.model.expect("fallback model");
+        assert_eq!(model.id, requested, "{requested}");
+        assert_eq!(model.api, "anthropic-messages", "{requested}");
+        let base_model = runtime
+            .models
+            .iter()
+            .find(|model| model.id == base)
+            .expect("base model");
+        assert_eq!(
+            model.context_window, base_model.context_window,
+            "{requested}"
+        );
+        let expected_warning = format!(
+            "Model \"{requested}\" not found for provider \"anthropic\". Using custom model id with the rules for \"{base}\"."
+        );
+        assert_eq!(
+            result.warning.as_deref(),
+            Some(expected_warning.as_str()),
+            "{requested}"
+        );
+    }
+}
+
 fn find_model(models: &[Model], provider: &str, id: &str) -> Model {
     models
         .iter()

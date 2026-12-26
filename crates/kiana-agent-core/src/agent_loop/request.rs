@@ -70,6 +70,18 @@ pub(super) async fn stream_assistant_response(
     Ok(message)
 }
 
+/// 把提醒包成写入会话历史的用户消息，后续请求只在其后追加。
+pub(super) fn reminder_message(reminders: Vec<String>) -> AgentMessage {
+    AgentMessage::Standard(Message::User(UserMessage {
+        role: UserRole::User,
+        content: UserContent::Text(format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            reminders.join("\n")
+        )),
+        timestamp: now_unix_ms(),
+    }))
+}
+
 async fn project_request_context(
     context: &AgentContext,
     config: &AgentLoopConfig,
@@ -78,14 +90,7 @@ async fn project_request_context(
 ) -> TranscriptContext {
     let mut messages = context.messages.clone();
     if !reminders.is_empty() {
-        messages.push(AgentMessage::Standard(Message::User(UserMessage {
-            role: UserRole::User,
-            content: UserContent::Text(format!(
-                "<system-reminder>\n{}\n</system-reminder>",
-                reminders.join("\n")
-            )),
-            timestamp: now_unix_ms(),
-        })));
+        messages.push(reminder_message(reminders));
     }
     // Hosts can attest the projected request inside transform_context. Include the reminder
     // in that snapshot so the provider receives exactly the messages the host authorized.

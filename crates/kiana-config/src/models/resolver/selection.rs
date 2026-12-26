@@ -62,7 +62,7 @@ pub(super) fn custom_model(
     } else {
         target.thinking_level
     };
-    let fallback_model = build_fallback_model(&target.provider_models, &model_id);
+    let (fallback_model, base_id) = build_fallback_model(&target.provider_models, &model_id);
     let requested_thinking = cli_thinking.or(fallback_thinking);
     let requested = requested_thinking.unwrap_or(ModelThinkingLevel::Off);
     let mut model = if requested != ModelThinkingLevel::Off {
@@ -80,13 +80,20 @@ pub(super) fn custom_model(
     ) {
         crate::models::model_family::apply_family_thinking(template, &mut model);
     }
+    let warning = match base_id {
+        Some(base_id) => format!(
+            "Model \"{model_id}\" not found for provider \"{}\". Using custom model id with the rules for \"{base_id}\".",
+            target.provider
+        ),
+        None => format!(
+            "Model \"{model_id}\" not found for provider \"{}\". Using custom model id.",
+            target.provider
+        ),
+    };
     ResolveCliModelResult {
         model: Some(model),
         thinking_level: fallback_thinking,
-        warning: Some(format!(
-            "Model \"{model_id}\" not found for provider \"{}\". Using custom model id.",
-            target.provider
-        )),
+        warning: Some(warning),
         error: None,
     }
 }

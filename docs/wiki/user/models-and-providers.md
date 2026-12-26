@@ -358,7 +358,7 @@ provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复�
   提示可能是 `--api-key does not choose a provider.`、
   `No matching provider is authenticated.` 或 `More than one matching provider is authenticated.`
 - 已获取账号模型目录时，显式指定渠道但仍找不到型号会报错。可用 `--list-models` 核对 ID，或在配置中定义私有型号。
-- 渠道没有提供账号目录时，显式指定的自定义 ID 仍可沿用该渠道的请求参数，CLI 会打印 `Using custom model id.`。
+- 渠道没有提供账号目录时，显式指定的自定义 ID 仍可沿用该渠道的请求参数，CLI 会打印 `Using custom model id.`。Claude 型号按同族最新已知型号继承请求参数，警告会写明基座型号（例如按 `claude-opus-5-5` 的规则处理）。
 - 裸模型 id 在任何 provider 都找不到：报
   `Model "<x>" not found. Use --list-models to see available models.`
 
@@ -468,6 +468,7 @@ kiana --model anthropic/claude-sonnet-4-6 \
 
 - 具体可用等级由模型目录的 `reasoning`、`thinkingLevelMap` 与适配器能力共同决定；非 reasoning 模型只支持 `off`。
 - 当请求档位超出当前模型或适配器支持范围时，运行时按能力上限保守收窄。Agent 会话的选择器根据当前模型目录展示可用等级。
+- 不能关闭思考的模型（`off` 映射为空）不提供「关闭思考」；最低档在界面和选择器中显示「最少思考」，请求发送最低支持的思考强度，而不是 `disabled`。
 - 相反，对于原生支持 `xhigh` 或 `max` 的模型（含自定义 `compat.thinkingBudgets` 覆写），Kiana 会真实下发对应的推理档位或独立预算，不再统一压回 `high`。
 - `--thinking` 的值非法时只打印警告 `Invalid thinking level "<x>". Valid values: off, minimal, low, medium, high, xhigh, max`，该值被忽略（不是致命错误）。
 

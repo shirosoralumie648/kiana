@@ -1,5 +1,5 @@
 //! The native terminal shares its initial language across both views.
-use kiana_ai::types::ModelThinkingLevel;
+use kiana_ai::types::{Model, ModelThinkingLevel};
 use kiana_policy::PermissionMode;
 use kiana_selectors::render_core::i18n::{Translator, builtin_pack, resolve_supported_locale};
 use std::sync::OnceLock;
@@ -82,5 +82,14 @@ impl Locale {
             Max => "shell.effort.max",
         };
         self.format("native.thinking", &[("level", &self.text(key))])
+    }
+
+    /// 模型不能关闭思考时，最低档直接显示「最少思考」。
+    pub(crate) fn effort_for(self, model: Option<&Model>, effort: ModelThinkingLevel) -> String {
+        if model.is_some_and(|model| super::model_catalog::is_minimum_thinking_level(model, effort))
+        {
+            return self.text("shell.effort.minimum");
+        }
+        self.effort(effort)
     }
 }

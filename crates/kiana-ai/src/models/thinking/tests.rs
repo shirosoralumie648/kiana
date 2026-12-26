@@ -44,7 +44,24 @@ fn xhigh_and_max_require_explicit_mappings() {
 }
 
 #[test]
-fn prefers_a_lower_supported_level_and_keeps_explicit_off() {
+fn keeps_explicit_off_when_the_model_can_disable_thinking() {
+    let mut map = IndexMap::new();
+    map.insert(ModelThinkingLevel::Off, Some("none".into()));
+    map.insert(ModelThinkingLevel::High, Some("high".into()));
+    let model = reasoning_model(Some(map));
+    assert_eq!(
+        clamp_thinking_level_with_info(&model, ModelThinkingLevel::Off),
+        ThinkingClampInfo {
+            requested: ModelThinkingLevel::Off,
+            effective: ModelThinkingLevel::Off,
+            clamped: false,
+            reason: None,
+        }
+    );
+}
+
+#[test]
+fn prefers_a_lower_supported_level_and_uses_the_lowest_when_off_is_unsupported() {
     let mut map = IndexMap::new();
     map.insert(ModelThinkingLevel::Off, None);
     map.insert(ModelThinkingLevel::Minimal, None);
@@ -69,9 +86,9 @@ fn prefers_a_lower_supported_level_and_keeps_explicit_off() {
         clamp_thinking_level_with_info(&model, ModelThinkingLevel::Off),
         ThinkingClampInfo {
             requested: ModelThinkingLevel::Off,
-            effective: ModelThinkingLevel::Off,
-            clamped: false,
-            reason: None,
+            effective: ModelThinkingLevel::Low,
+            clamped: true,
+            reason: Some(ThinkingClampReason::MinimumSupportedReasoning),
         }
     );
 }
@@ -90,14 +107,23 @@ fn requires_clamp_info_for_the_upward_only_reasoning_fallback() {
         clamp_thinking_level_with_info(&model, ModelThinkingLevel::Low),
         ThinkingClampInfo {
             requested: ModelThinkingLevel::Low,
-            effective: ModelThinkingLevel::Off,
+            effective: ModelThinkingLevel::High,
             clamped: true,
             reason: Some(ThinkingClampReason::MinimumSupportedReasoning),
         }
     );
     assert_eq!(
         clamp_thinking_level(&model, ModelThinkingLevel::Low),
-        ModelThinkingLevel::Off
+        ModelThinkingLevel::High
+    );
+    assert_eq!(
+        clamp_thinking_level_with_info(&model, ModelThinkingLevel::Off),
+        ThinkingClampInfo {
+            requested: ModelThinkingLevel::Off,
+            effective: ModelThinkingLevel::High,
+            clamped: true,
+            reason: Some(ThinkingClampReason::MinimumSupportedReasoning),
+        }
     );
     assert_eq!(
         clamp_thinking_level_with_info(&model, ModelThinkingLevel::Max),

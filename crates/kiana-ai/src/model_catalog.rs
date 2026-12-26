@@ -5225,65 +5225,63 @@ pub mod generator {
             .to_string()
     }
 
+    /// 解析 `claude-<family>-<major>[.<minor>|-<minor>][-YYYYMMDD]`，返回族名和版本号。
+    ///
+    /// 只接受去掉 provider 前缀并小写后的 id；`-YYYYMMDD` 是日期后缀，不当作次版本号。
+    fn parse_claude_family_version(id: &str) -> Option<(&'static str, u32, u32)> {
+        const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
+        let rest = id.strip_prefix("claude-")?;
+        let family = FAMILIES.into_iter().find(|family| {
+            rest.strip_prefix(*family)
+                .is_some_and(|tail| tail.starts_with('-'))
+        })?;
+        let rest = rest.strip_prefix(family)?.strip_prefix('-')?;
+        let major_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if major_len == 0 || major_len > 2 {
+            return None;
+        }
+        let major = rest[..major_len].parse::<u32>().ok()?;
+        let mut tail = &rest[major_len..];
+        let mut minor = 0;
+        if let Some(after) = tail.strip_prefix('.') {
+            let minor_len = after.bytes().take_while(u8::is_ascii_digit).count();
+            if minor_len == 0 || minor_len > 2 {
+                return None;
+            }
+            minor = after[..minor_len].parse::<u32>().ok()?;
+            tail = &after[minor_len..];
+        } else if let Some(after) = tail.strip_prefix('-') {
+            let minor_len = after.bytes().take_while(u8::is_ascii_digit).count();
+            // 八位数字是日期后缀，交给末尾的日期校验处理。
+            if (1..=2).contains(&minor_len) {
+                minor = after[..minor_len].parse::<u32>().ok()?;
+                tail = &after[minor_len..];
+            }
+        }
+        if !is_optional_dated_suffix(tail) {
+            return None;
+        }
+        Some((family, major, minor))
+    }
+
+    /// 同族版本号不低于 `(major, minor)`，覆盖未来小版本并允许 `-YYYYMMDD` 后缀。
+    fn claude_version_at_least(id: &str, family: &str, major: u32, minor: u32) -> bool {
+        matches!(
+            parse_claude_family_version(id),
+            Some((parsed_family, parsed_major, parsed_minor))
+                if parsed_family == family && (parsed_major, parsed_minor) >= (major, minor)
+        )
+    }
+
     /// `supportsAnthropicMidConvoEffort(modelId)`。
     pub fn supports_anthropic_mid_convo_effort(model_id: &str) -> bool {
         let id = strip_anthropic_prefix(model_id);
         let t = id.as_str();
-        matches_claude_opus_5_or_55(t)
-            || matches_claude_family_55(t, "sonnet")
-            || matches_claude_family_55(t, "haiku")
-            || matches_claude_fable_mythos_51(t)
-    }
-
-    fn matches_claude_opus_5_or_55(id: &str) -> bool {
-        let Some(rest) = id.strip_prefix("claude-opus-") else {
-            return false;
-        };
-        // `(?:5|5[.-]5)(?:-\d{8})?`
-        let tail = if let Some(rest) = rest.strip_prefix("5.5") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix("5-5") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix('5') {
-            rest
-        } else {
-            return false;
-        };
-        is_optional_dated_suffix(tail)
-    }
-
-    fn matches_claude_family_55(id: &str, family: &str) -> bool {
-        let prefix = format!("claude-{family}-5");
-        let Some(rest) = id.strip_prefix(&prefix) else {
-            return false;
-        };
-        let tail = if let Some(rest) = rest.strip_prefix(".5") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix("-5") {
-            rest
-        } else {
-            return false;
-        };
-        is_optional_dated_suffix(tail)
-    }
-
-    fn matches_claude_fable_mythos_51(id: &str) -> bool {
-        for family in ["fable", "mythos"] {
-            let prefix = format!("claude-{family}-5");
-            if let Some(rest) = id.strip_prefix(&prefix) {
-                let tail = if let Some(rest) = rest.strip_prefix(".1") {
-                    rest
-                } else if let Some(rest) = rest.strip_prefix("-1") {
-                    rest
-                } else {
-                    return false;
-                };
-                if is_optional_dated_suffix(tail) {
-                    return true;
-                }
-            }
-        }
-        false
+        claude_version_at_least(t, "opus", 5, 0)
+            || claude_version_at_least(t, "sonnet", 5, 5)
+            || claude_version_at_least(t, "haiku", 5, 5)
+            || claude_version_at_least(t, "fable", 5, 1)
+            || claude_version_at_least(t, "mythos", 5, 1)
     }
 
     /// `-\d{8}` 之后必须结束。
@@ -5319,49 +5317,14 @@ pub mod generator {
 
     /// `supportsAnthropicMidConvoSystemMessages(modelId)`。
     pub fn supports_anthropic_mid_convo_system_messages(model_id: &str) -> bool {
-        matches_opus_48_or_5(model_id)
-            || matches_claude_family_55(model_id, "sonnet")
-            || matches_claude_family_55(model_id, "haiku")
-            || matches_fable_mythos_5(model_id)
-    }
-
-    fn matches_opus_48_or_5(id: &str) -> bool {
-        let Some(rest) = id.strip_prefix("claude-opus-") else {
-            return false;
-        };
-        let tail = if let Some(rest) = rest.strip_prefix("4.8") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix("4-8") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix("5.5") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix("5-5") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix('5') {
-            rest
-        } else {
-            return false;
-        };
-        is_optional_dated_suffix(tail)
-    }
-
-    fn matches_fable_mythos_5(id: &str) -> bool {
-        for family in ["fable", "mythos"] {
-            let prefix = format!("claude-{family}-5");
-            if let Some(rest) = id.strip_prefix(&prefix) {
-                let tail = if let Some(rest) = rest.strip_prefix(".1") {
-                    rest
-                } else if let Some(rest) = rest.strip_prefix("-1") {
-                    rest
-                } else {
-                    rest
-                };
-                if is_optional_dated_suffix(tail) {
-                    return true;
-                }
-            }
-        }
-        false
+        let id = strip_anthropic_prefix(model_id);
+        let t = id.as_str();
+        claude_version_at_least(t, "opus", 5, 0)
+            || matches!(parse_claude_family_version(t), Some(("opus", 4, 8)))
+            || claude_version_at_least(t, "sonnet", 5, 5)
+            || claude_version_at_least(t, "haiku", 5, 5)
+            || claude_version_at_least(t, "fable", 5, 0)
+            || claude_version_at_least(t, "mythos", 5, 0)
     }
 
     /// `isAnthropicAdaptiveThinkingModel(modelId)`。
@@ -5384,7 +5347,16 @@ pub mod generator {
             "fable-5",
             "mythos-5",
         ];
-        NEEDLES.iter().any(|needle| model_id.contains(needle))
+        if NEEDLES.iter().any(|needle| model_id.contains(needle)) {
+            return true;
+        }
+        let id = strip_anthropic_prefix(model_id);
+        let t = id.as_str();
+        claude_version_at_least(t, "opus", 4, 6)
+            || claude_version_at_least(t, "sonnet", 4, 6)
+            || claude_version_at_least(t, "haiku", 5, 0)
+            || claude_version_at_least(t, "fable", 5, 0)
+            || claude_version_at_least(t, "mythos", 5, 0)
     }
 
     /// `isAnthropicTemperatureUnsupportedModel(modelId)`。
@@ -5402,7 +5374,14 @@ pub mod generator {
             "haiku-5-5",
             "haiku-5.5",
         ];
-        NEEDLES.iter().any(|needle| id.contains(needle))
+        if NEEDLES.iter().any(|needle| id.contains(needle)) {
+            return true;
+        }
+        let stripped = strip_anthropic_prefix(model_id);
+        let t = stripped.as_str();
+        claude_version_at_least(t, "opus", 4, 7)
+            || claude_version_at_least(t, "sonnet", 5, 5)
+            || claude_version_at_least(t, "haiku", 5, 5)
     }
 
     /// `getAnthropicMessagesCompat(provider, modelId)`；空对象等价 `undefined`。

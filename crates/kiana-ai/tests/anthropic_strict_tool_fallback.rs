@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use harness::{MockHttpClient, MockResponse, context_with_tools};
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, stream};
 use kiana_ai::types::{
-    CacheRetention, Message, Model, ModelCost, ModelInputModality, StopReason, Tool, UserMessage,
-    UserRole,
+    AssistantContentBlock, AssistantMessage, CacheRetention, Message, Model, ModelCost,
+    ModelInputModality, StopReason, TextContent, ThinkingContent, Tool, UserMessage, UserRole,
 };
 use serde_json::{Value, json};
 
@@ -450,4 +450,100 @@ async fn does_not_disable_strict_sampling_on_later_requests() {
     assert_eq!(payloads[0]["tools"][0]["strict"], Value::Bool(true));
     assert!(payloads[1]["tools"][0].get("strict").is_none());
     assert_eq!(payloads[2]["tools"][0]["strict"], Value::Bool(true));
+}
+
+fn assistant_with_thinking() -> Message {
+    Message::Assistant(AssistantMessage {
+        content: vec![
+            AssistantContentBlock::Thinking(ThinkingContent {
+                thinking: "reasoning".into(),
+                thinking_signature: Some("bad-signature".into()),
+                ..Default::default()
+            }),
+            AssistantContentBlock::Text(TextContent {
+                text: "answer".into(),
+                ..Default::default()
+            }),
+        ],
+        api: "anthropic-messages".into(),
+        provider: "anthropic".into(),
+        model: "claude-haiku-4-5".into(),
+        stop_reason: StopReason::Stop,
+        timestamp: 1,
+        ..Default::default()
+    })
+}
+
+fn assistant_blocks(payload: &Value) -> Vec<Value> {
+    payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == json!("assistant"))
+        .unwrap()["content"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn retries_once_without_thinking_when_history_thinking_is_rejected() {
+    let harness = harness(|_payload, attempt| {
+        if attempt == 1 {
+            error_response(
+                "messages.1.content.0.thinking: Invalid signature in thinking block",
+                400,
+                "invalid_request_error",
+            )
+        } else {
+            success_response()
+        }
+    });
+    let transcript = context_with_tools(
+        None,
+        vec![user("Hello"), assistant_with_thinking(), user("Continue")],
+        Vec::new(),
+    );
+    let result = harness::run_to_result(stream(&model(), &transcript, harness.options)).await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let payloads = request_bodies(&harness.fetch);
+    assert_eq!(payloads.len(), 2);
+    assert!(
+        assistant_blocks(&payloads[0])
+            .iter()
+            .any(|block| block["type"] == json!("thinking"))
+    );
+    let retried = assistant_blocks(&payloads[1]);
+    assert!(
+        !retried
+            .iter()
+            .any(|block| block["type"] == json!("thinking"))
+    );
+    assert!(retried.iter().any(|block| block["type"] == json!("text")));
+    let diagnostics = result.diagnostics.expect("diagnostics");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].kind, "anthropic_invalid_thinking_fallback");
+    assert_eq!(
+        diagnostics[0].details.as_ref().unwrap()["removed"],
+        json!(1)
+    );
+}
+
+#[tokio::test]
+async fn surfaces_repeated_invalid_thinking_rejection_without_retrying_again() {
+    let harness = harness(|_payload, _attempt| {
+        error_response(
+            "thinking block signature is invalid",
+            400,
+            "invalid_request_error",
+        )
+    });
+    let transcript = context_with_tools(
+        None,
+        vec![user("Hello"), assistant_with_thinking(), user("Continue")],
+        Vec::new(),
+    );
+    let result = harness::run_to_result(stream(&model(), &transcript, harness.options)).await;
+    assert_eq!(result.stop_reason, StopReason::Error);
+    assert_eq!(harness.fetch.requests().len(), 2);
 }

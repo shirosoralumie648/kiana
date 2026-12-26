@@ -95,8 +95,8 @@ pub(crate) fn session_status(
             .and_then(|routed| routed.thinking_level)
             .unwrap_or_else(|| session.thinking_level());
         let effective = kiana_ai::models::clamp_thinking_level(&model, requested);
+        let mut effort = locale.effort_for(Some(&model), effective);
         status.push(StatusItem::new(model.id, Strong, "model"));
-        let mut effort = locale.effort(effective);
         if effective != requested {
             effort.push_str(" · 这个型号没有按你选的强度发");
         }

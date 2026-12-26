@@ -321,6 +321,9 @@ impl Core {
             return None;
         }
         context.messages.truncate(end);
+        // 截断后的前缀会作为新的摘要请求上下文发送；提前清掉旧思考块和签名，
+        // 不让被截断的绑定关系触发 400。
+        super::fallback_models::strip_replay_signatures(&mut context.messages);
         self.replay_summary_notes(&scope, &mut context.messages);
         let messages = self.visible_declarations(context.messages);
         // Tool declarations are part of the projected system history. Using

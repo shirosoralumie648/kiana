@@ -159,7 +159,7 @@ pub enum ThinkingClampReason {
     UnsupportedLevel,
     /// There is no supported reasoning level.
     ReasoningUnavailable,
-    /// Every supported reasoning level is higher than requested, so thinking is disabled.
+    /// 模型不能关闭思考，已改用最低支持档（请求的档位比最低档更低或就是 `Off`）。
     MinimumSupportedReasoning,
 }
 
@@ -174,9 +174,9 @@ pub struct ThinkingClampInfo {
 
 /// Selects the closest supported level at or below the request.
 ///
-/// An explicit `Off` always remains `Off`. Clamping is strictly conservative
-/// (never silently upgrades): if every supported reasoning level is higher than
-/// requested, returns `Off` with [`ThinkingClampReason::MinimumSupportedReasoning`].
+/// 模型能关闭思考且请求 `Off` 时保持 `Off`；模型不能关闭思考（`off: None`）时，
+/// 显式 `Off` 和低于最低档的请求都改用最低支持档，并返回
+/// [`ThinkingClampReason::MinimumSupportedReasoning`]，不会省略思考参数。
 pub fn clamp_thinking_level_with_info(
     model: &Model,
     requested: ModelThinkingLevel,
@@ -184,27 +184,26 @@ pub fn clamp_thinking_level_with_info(
     use ModelThinkingLevel::Off;
     use ThinkingClampReason::{MinimumSupportedReasoning, ReasoningUnavailable, UnsupportedLevel};
 
-    let (effective, reason) = if requested == Off {
+    let available = get_supported_thinking_levels(model);
+    let can_disable = available.contains(&Off);
+    let mut reasoning_levels = available.into_iter().filter(|level| *level != Off);
+    let (effective, reason) = if requested == Off && can_disable {
         (Off, None)
-    } else {
-        let available = get_supported_thinking_levels(model);
-        let mut reasoning_levels = available.into_iter().filter(|level| *level != Off);
-        if let Some(lowest) = reasoning_levels.next() {
-            if lowest > requested {
-                (Off, Some(MinimumSupportedReasoning))
-            } else {
-                let effective = reasoning_levels
-                    .take_while(|level| *level <= requested)
-                    .last()
-                    .unwrap_or(lowest);
-                (
-                    effective,
-                    (effective != requested).then_some(UnsupportedLevel),
-                )
-            }
+    } else if let Some(lowest) = reasoning_levels.next() {
+        if requested == Off || lowest > requested {
+            (lowest, Some(MinimumSupportedReasoning))
         } else {
-            (Off, Some(ReasoningUnavailable))
+            let effective = reasoning_levels
+                .take_while(|level| *level <= requested)
+                .last()
+                .unwrap_or(lowest);
+            (
+                effective,
+                (effective != requested).then_some(UnsupportedLevel),
+            )
         }
+    } else {
+        (Off, Some(ReasoningUnavailable))
     };
     ThinkingClampInfo {
         requested,

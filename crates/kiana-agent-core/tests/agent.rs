@@ -1093,7 +1093,7 @@ async fn assert_loop_guard_hard_stop(detector: LoopDetectorKind) {
 }
 
 #[tokio::test]
-async fn post_edit_reminder_is_request_only_and_agent_can_disable_it_after_reset() {
+async fn post_edit_reminder_is_persisted_and_agent_can_disable_it_after_reset() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&requests);
     let stream_fn = stream_fn_with(move |_model, context, _options| {
@@ -1121,7 +1121,7 @@ async fn post_edit_reminder_is_request_only_and_agent_can_disable_it_after_reset
     .unwrap();
     agent.set_post_edit_reminder_threshold(Some(1));
     agent.prompt_text("edit once").await.unwrap();
-    assert!(!agent.messages().iter().any(|message| {
+    assert!(agent.messages().iter().any(|message| {
         matches!(message.as_standard(), Some(Message::User(user))
             if matches!(&user.content, UserContent::Text(text) if text.contains("<post-edit-verification>")))
     }));
@@ -1149,7 +1149,7 @@ async fn post_edit_reminder_is_request_only_and_agent_can_disable_it_after_reset
         if index == 1 {
             assert_eq!(reminders.len(), 1);
             let Some(Message::User(tail)) = request.as_context().messages.last() else {
-                panic!("expected request-only user reminder at the end");
+                panic!("expected persistent user reminder at the end");
             };
             assert_eq!(tail.content, UserContent::Text(reminders[0].clone()));
             assert!(reminders[0].starts_with("<system-reminder>"));
@@ -1157,6 +1157,67 @@ async fn post_edit_reminder_is_request_only_and_agent_can_disable_it_after_reset
             assert!(reminders.is_empty());
         }
     }
+    // 提醒进入历史后，同一次运行内的后续请求只在前一次后面追加。
+    for (previous_index, next_index) in [(0, 1), (2, 3)] {
+        let previous = &requests[previous_index].as_context().messages;
+        let next = &requests[next_index].as_context().messages;
+        assert_eq!(&next[..previous.len()], previous.as_slice());
+    }
+}
+
+#[tokio::test]
+async fn six_requests_only_append_and_keep_every_reminder() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let stream_fn = stream_fn_with(move |_model, context, _options| {
+        let mut requests = captured.lock().unwrap();
+        let index = requests.len();
+        requests.push(context);
+        if index < 5 {
+            let mut call = tool_call(&format!("edit-call-{index}"), "write");
+            call.arguments.insert(
+                "path".to_string(),
+                serde_json::json!(format!("file-{index}.txt")),
+            );
+            done_stream_with_reason(
+                create_assistant_tool_use_message(vec![call]),
+                DoneReason::ToolUse,
+            )
+        } else {
+            done_stream(create_assistant_message("done"))
+        }
+    });
+    let agent = Agent::new(AgentOptions {
+        initial_state: Some(AgentInitialState {
+            system_prompt: Some("Stable system prompt".into()),
+            tools: Some(vec![create_tool("write")]),
+            ..Default::default()
+        }),
+        stream_fn: Some(stream_fn),
+        ..Default::default()
+    })
+    .unwrap();
+    agent.set_post_edit_reminder_threshold(Some(1));
+    agent.prompt_text("edit six times").await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    for pair in requests.windows(2) {
+        let previous = &pair[0].as_context().messages;
+        let next = &pair[1].as_context().messages;
+        assert_eq!(&next[..previous.len()], previous.as_slice());
+        assert!(next.len() > previous.len());
+    }
+    let reminder_counts: Vec<usize> = requests
+        .iter()
+        .map(|request| {
+            user_texts(request)
+                .iter()
+                .filter(|text| text.contains("<post-edit-verification>"))
+                .count()
+        })
+        .collect();
+    assert_eq!(reminder_counts, vec![0, 1, 2, 3, 4, 5]);
 }
 
 // ---------------------------------------------------------------------------

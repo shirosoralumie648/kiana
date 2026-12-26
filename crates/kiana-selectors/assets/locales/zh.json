@@ -117,6 +117,7 @@
     "shell.effort.high": "高",
     "shell.effort.xhigh": "极高",
     "shell.effort.max": "最高",
+    "shell.effort.minimum": "最少思考",
     "shell.permission.read-only": "只读",
     "shell.permission.workspace": "工作区内",
     "shell.permission.default": "默认权限",
