@@ -319,7 +319,7 @@ impl AgentWriteLedger {
             };
             if let Some((old, _)) = deleted
                 .iter()
-                .find(|(old, before_sha)| **before_sha == Some(sha.as_str()) && !used.contains(old))
+                .find(|(old, before_sha)| *before_sha == Some(sha.as_str()) && !used.contains(old))
             {
                 used.insert(*old);
                 self.link_move(old, path)?;

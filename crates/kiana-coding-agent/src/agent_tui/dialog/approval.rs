@@ -203,7 +203,7 @@ impl Dialog {
         self.guard.start.get_or_insert(now);
     }
 
-    pub(super) fn engage(&mut self, now: Instant) {
+    pub(in crate::agent_tui) fn engage(&mut self, now: Instant) {
         self.guard.engaged = true;
         self.guard.start = Some(now.checked_sub(APPROVE_COOLDOWN).unwrap_or(now));
     }
@@ -343,8 +343,8 @@ impl Dialog {
                 &clip("有一条等你批准：打字先记入输入框，Tab 切到审批卡", w),
             );
             let mut banner = vec![];
-            if !self.draft_preview.is_empty() {
-                banner.push(t.ink(Hint, &format!("  草稿：{}", clip(&self.draft_preview, w))));
+            if !self.guard.draft_preview.is_empty() {
+                banner.push(t.ink(Hint, &format!("  草稿：{}", clip(&self.guard.draft_preview, w))));
             }
             banner.push(note);
             let excess = banner.len().saturating_sub(top);

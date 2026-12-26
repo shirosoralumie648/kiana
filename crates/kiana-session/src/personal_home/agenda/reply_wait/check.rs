@@ -209,7 +209,7 @@ pub(super) fn trigger_candidates(
     Ok(notices)
 }
 
-pub(super) fn poll_at(
+pub(in crate::personal_home::agenda) fn poll_at(
     root: &Path,
     owner: &str,
     now: impl FnOnce() -> i64,
@@ -449,7 +449,7 @@ fn check_due(root: &Path, now: i64) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-pub(super) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
+pub(in crate::personal_home::agenda) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
     command_at(root, args, Utc::now().timestamp())
 }
 

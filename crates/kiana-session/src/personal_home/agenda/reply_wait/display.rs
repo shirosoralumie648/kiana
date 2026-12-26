@@ -92,7 +92,7 @@ fn wait_detail(wait: &ReplyWait) -> String {
     parts.join(" · ")
 }
 
-pub(super) fn list(root: &Path) -> Result<String, String> {
+pub(in crate::personal_home::agenda) fn list(root: &Path) -> Result<String, String> {
     let data = Waits::read(root)?;
     let mut lines = vec![format!(
         "回信等待 · {} 项（:work agenda wait help 查看用法）",

@@ -14,7 +14,7 @@ use super::view::{
     format_isolated_diff, format_pending_isolated_section, list_pending_isolated_copies,
 };
 use crate::agent_session::AgentSession;
-use crate::subagent::SubagentIsolationOutcome;
+use crate::subagent::WorkIsolation;
 
 const PENDING_ISOLATION_BANNER: &str = "还没有放进你的项目";
 
@@ -215,7 +215,7 @@ fn isolated_auto_apply_enabled(settings_manager: &kiana_config::settings::Settin
 }
 
 /// 任务结束时模型可见的隔离改动说明（issue #288 要点 1、2）。
-pub(crate) fn isolation_outcome_notice(isolation: &SubagentIsolationOutcome) -> String {
+pub(crate) fn isolation_outcome_notice(isolation: &WorkIsolation) -> String {
     if !isolation.retained {
         if let Some(error) = &isolation.retain_error {
             return format!("\n\n隔离副本保留失败：{error}（目录 {}）。", isolation.path);
@@ -271,7 +271,7 @@ fn handoff_id_for_path(path: &Path) -> Option<String> {
 pub(crate) async fn maybe_auto_apply(
     session: &AgentSession,
     report: &mut crate::subagent::TaskOutcome,
-    isolation: Option<SubagentIsolationOutcome>,
+    isolation: Option<WorkIsolation>,
 ) {
     if !isolated_auto_apply_enabled(&session.settings_manager()) {
         return;
@@ -280,9 +280,10 @@ pub(crate) async fn maybe_auto_apply(
         return;
     };
     let cwd = PathBuf::from(session.session_manager().get_cwd());
+    let copy_path = PathBuf::from(&isolation.path);
     let result = tokio::task::spawn_blocking(move || {
         let scope = HandoffScope::from_cwd(&cwd);
-        match handoff_id_for_path(Path::new(&isolation.path)) {
+        match handoff_id_for_path(&copy_path) {
             Some(id) => apply_isolated_copies(&scope, &[id], &[], None),
             None => Err("找不到副本编号，已保留副本供手动处理。".to_string()),
         }
@@ -427,7 +428,7 @@ pub(super) fn split_command_args(input: &str) -> Option<Vec<String>> {
         match quote {
             Some(q) if ch == q => quote = None,
             Some('\'') => current.push(ch),
-            Some('"') => {
+            Some(_) => {
                 if ch == '\\' {
                     if let Some(next) = chars.peek().copied()
                         && (next == '"' || next == '\\')

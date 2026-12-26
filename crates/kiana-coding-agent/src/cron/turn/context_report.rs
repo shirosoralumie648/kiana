@@ -11,6 +11,7 @@ const MAX_CONTEXT_RECORDS: usize = 50;
 const MAX_INCOMPLETE_PREVIEW_BYTES: usize = 512;
 const REPORT_RETRY_LIMIT: usize = 32;
 
+#[derive(Clone)]
 struct PreparedRecord {
     index: usize,
     line: String,

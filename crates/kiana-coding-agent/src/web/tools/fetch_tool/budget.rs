@@ -336,7 +336,7 @@ pub(super) fn enforce_total_inline_budget(
     failures: &[FetchFailure],
     budget: &PageBudget,
 ) {
-    for d in processed {
+    for d in processed.iter_mut() {
         match d.body_status {
             "full" => {
                 // `full` content is bounded by `body_*`; only bound its trailer.

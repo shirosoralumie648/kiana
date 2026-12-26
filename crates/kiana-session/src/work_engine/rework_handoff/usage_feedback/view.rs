@@ -9,7 +9,7 @@ use super::{
     UsageIssueKind, delivery_version_for_run, find_target_run, normalize_version, terminal_runs,
 };
 
-pub(super) fn project_feedback(
+pub(in crate::work_engine::rework_handoff) fn project_feedback(
     header: &WorkHeader,
     record: &UsageFeedback,
     all: &[UsageFeedback],
@@ -87,7 +87,7 @@ pub(super) fn project_feedback(
     }
 }
 
-pub(super) fn preview_feedback_target(
+pub(in crate::work_engine::rework_handoff) fn preview_feedback_target(
     header: &WorkHeader,
     file: &UsageFeedbackFile,
     run_id: &str,
@@ -133,7 +133,7 @@ pub(super) fn preview_feedback_target(
     })
 }
 
-pub(super) fn feedback_overview_value(
+pub(in crate::work_engine::rework_handoff) fn feedback_overview_value(
     header: &WorkHeader,
     file: &UsageFeedbackFile,
 ) -> UsageFeedbackOverview {
@@ -142,12 +142,12 @@ pub(super) fn feedback_overview_value(
         .iter()
         .map(|record| project_feedback(header, record, &file.feedback))
         .collect();
-    let delivery_defects = actual_use_issues
+    let delivery_defects: Vec<UsageFeedbackView> = actual_use_issues
         .iter()
         .filter(|view| view.kind == UsageIssueKind::DeliveryDefect)
         .cloned()
         .collect();
-    let requirement_changes = actual_use_issues
+    let requirement_changes: Vec<UsageFeedbackView> = actual_use_issues
         .iter()
         .filter(|view| view.kind == UsageIssueKind::RequirementChange)
         .cloned()
@@ -223,7 +223,7 @@ pub(super) fn feedback_overview_value(
     }
 }
 
-pub(super) fn response_text(
+pub(in crate::work_engine::rework_handoff) fn response_text(
     view: &UsageFeedbackView,
     duplicate: bool,
     rework_requested: bool,

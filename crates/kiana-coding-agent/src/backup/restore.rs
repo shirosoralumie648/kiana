@@ -333,7 +333,7 @@ fn inspect_artifact(
     body: &[u8],
 ) -> Check {
     if let Err(error) = files::verify_artifact(base, project, name, body) {
-        return verdict(candidate, Status::Failed, error);
+        return verdict(candidate, Status::Failed, error.to_string());
     }
     if files::artifact_exists(dir, project, name) {
         return verdict(
@@ -438,7 +438,7 @@ fn report(items: Vec<Check>, temp_cleaned: bool, candidates: &[Candidate]) -> Re
         not_included,
         hints,
         temp_cleaned,
-        notes: NOTES.iter().map(|note| (*note).to_owned()).collect(),
+        notes: super::NOTES.iter().map(|note| (*note).to_owned()).collect(),
     }
 }
 

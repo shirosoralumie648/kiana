@@ -56,7 +56,9 @@ pub(super) async fn execute(
         let leaf = manager.get_leaf_id();
         let current = saved
             .as_ref()
-            .filter(|state| state.session == session.session_id() && state.rewind_leaf == leaf);
+            .filter(|state| {
+                state.session == session.session_id() && state.rewind_leaf.as_deref() == leaf
+            });
         result["canUndo"] = json!(current.is_some());
         result["undoId"] = json!(current.map(|state| state.id.as_str()));
     }

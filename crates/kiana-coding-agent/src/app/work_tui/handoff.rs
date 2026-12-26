@@ -255,7 +255,7 @@ pub(super) struct Desk {
 
 impl Desk {
     fn stop(&mut self) {
-        for (_, (_, task)) in self.tasks.drain() {
+        for (_, task) in std::mem::take(&mut self.tasks).into_values() {
             task.abort();
         }
     }

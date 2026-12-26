@@ -434,7 +434,7 @@ impl Core {
                 ledger_paths.push(extra);
             }
         }
-        for record in &provenance_records {
+        for record in provenance_records {
             if record.source == crate::provenance::AttributionSource::RecordedTool
                 && record.kind.is_mutation()
                 && record.kind != crate::provenance::FileChangeKind::Delete

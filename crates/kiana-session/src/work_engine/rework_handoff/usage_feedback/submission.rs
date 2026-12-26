@@ -101,7 +101,7 @@ fn original_acceptance(header: &WorkHeader, run: &WorkRecord) -> OriginalAccepta
     }
 }
 
-pub(super) fn prepare_feedback_submission(
+pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
     header: &WorkHeader,
     file: &UsageFeedbackFile,
     request: UsageFeedbackRequest,
@@ -203,7 +203,7 @@ pub(super) fn prepare_feedback_submission(
     })
 }
 
-pub(super) fn commit_feedback_plan(
+pub(in crate::work_engine::rework_handoff) fn commit_feedback_plan(
     file: &mut UsageFeedbackFile,
     plan: FeedbackPlan,
 ) -> Result<UsageFeedback, WorkEngineError> {
