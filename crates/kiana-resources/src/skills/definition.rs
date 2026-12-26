@@ -29,6 +29,7 @@ use kiana_core::diagnostics::ResourceDiagnostic;
 use kiana_core::frontmatter::parse_frontmatter;
 use kiana_extensions::builtins::mcp::tools::report_basis::ReportBasis;
 
+use super::dependencies::SkillRequirements;
 use crate::skills::discover::load_skill_from_file;
 use crate::skills::{
     LoadSkillsFromDirOptions, LoadSkillsOptions, Skill, SkillFrontmatter, load_skills,
@@ -112,6 +113,10 @@ pub struct SkillMetadata {
     pub argument_hint: Option<String>,
     /// `report-basis`：报表金额统计口径声明；非法声明按缺省处理。
     pub report_basis: Option<ReportBasis>,
+    /// `version`（可选；旧技能没有该字段时照常可用）。
+    pub version: Option<String>,
+    /// `requires`（可选；MCP 服务、命令行工具、Kiana 工具）。
+    pub requires: SkillRequirements,
 }
 
 impl Default for SkillMetadata {
@@ -133,6 +138,8 @@ impl Default for SkillMetadata {
             arguments: Vec::new(),
             argument_hint: None,
             report_basis: None,
+            version: None,
+            requires: SkillRequirements::default(),
         }
     }
 }
@@ -159,6 +166,8 @@ impl SkillMetadata {
                 .extra
                 .get("report-basis")
                 .and_then(ReportBasis::from_value),
+            version: string_value(frontmatter.version.as_ref()),
+            requires: SkillRequirements::from_value(frontmatter.requires.as_ref()),
         }
     }
 }
@@ -421,7 +430,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
 ///
 /// 字符串按逗号/换行切分；如果既没有逗号也没有换行，整串作为一个条目（这样
 /// `Bash(git status)` 不会被空格拆坏）。数组里非字符串元素被跳过。
-fn string_list(value: Option<&Value>) -> Vec<String> {
+pub(super) fn string_list(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::String(text)) => text
             .split([',', '\n'])
@@ -441,7 +450,7 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 }
 
 /// 非空字符串 → `Some`。
-fn string_value(value: Option<&Value>) -> Option<String> {
+pub(super) fn string_value(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .map(str::trim)

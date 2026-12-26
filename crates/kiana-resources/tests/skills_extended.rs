@@ -21,11 +21,16 @@ use kiana_resources::skills::definition::{
     load_skill_definition_from_file, paths_match, skill_visible_for_model,
 };
 use kiana_resources::skills::prompt::{
-    SkillReader, format_skill_definitions_for_prompt, format_skills_for_prompt,
+    SkillReader, format_skill_definitions_for_prompt,
+    format_skill_definitions_for_prompt_with_missing, format_skills_for_prompt,
     skill_index_budget_chars,
 };
 use kiana_resources::skills::tool::{SkillTool, create_skill_tool_definition};
-use kiana_resources::skills::{Skill, SkillActivation};
+use kiana_resources::skills::{
+    Skill, SkillActivation, SkillDependencyContext, SkillRequirements, command_in_path,
+    detect_mcp_servers, skill_content_hash, skill_definition_hash, skill_file_hash,
+    skill_file_snapshot,
+};
 use serde_json::json;
 
 fn skill(name: &str, description: &str, source: &str, scope: SourceScope) -> Skill {
@@ -713,4 +718,209 @@ fn omitted_lookup_limits_and_ranks_chinese_and_english_matches() {
             .search(&entries, "火山地震", &[], None, |_| true)
             .is_empty()
     );
+}
+
+#[test]
+fn parses_version_and_requires_and_keeps_legacy_skills_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let versioned = dir.path().join("versioned");
+    write_skill(
+        &versioned,
+        r#"name: versioned
+description: Versioned skill.
+version: 1.2.0
+requires:
+  mcp: [github, slack]
+  commands: [git, jq]
+  tools: [read, write]
+"#,
+        "\nVersioned body.\n",
+    );
+    let file = versioned.join("SKILL.md").to_string_lossy().into_owned();
+    let (definition, diagnostics) = load_skill_definition_from_file(&file, "test");
+    let definition = definition.expect("valid skill");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(definition.metadata.version.as_deref(), Some("1.2.0"));
+    assert_eq!(
+        definition.metadata.requires,
+        SkillRequirements {
+            mcp_servers: vec!["github".to_string(), "slack".to_string()],
+            commands: vec!["git".to_string(), "jq".to_string()],
+            tools: vec!["read".to_string(), "write".to_string()],
+        }
+    );
+
+    // 没写 version / requires 的旧技能照常加载，元数据取默认值。
+    let legacy = dir.path().join("legacy");
+    write_skill(
+        &legacy,
+        "name: legacy\ndescription: Legacy skill.",
+        "\nLegacy body.\n",
+    );
+    let file = legacy.join("SKILL.md").to_string_lossy().into_owned();
+    let (definition, diagnostics) = load_skill_definition_from_file(&file, "test");
+    let definition = definition.expect("legacy skill");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(definition.metadata.version, None);
+    assert!(definition.metadata.requires.is_empty());
+    assert!(definition.metadata.user_invocable);
+    assert_eq!(definition.content, "Legacy body.");
+}
+
+#[test]
+fn requires_accepts_aliases_string_lists_and_ignores_invalid_shapes() {
+    let parsed = SkillRequirements::from_value(Some(&json!({
+        "mcpServers": "github, slack\nlinear",
+        "bins": ["git", "git", "jq"],
+        "kianaTools": "read, write",
+        "mcp_servers": ["github", "notion"],
+    })));
+    assert_eq!(
+        parsed.mcp_servers,
+        vec!["github", "slack", "linear", "notion"]
+    );
+    assert_eq!(parsed.commands, vec!["git", "jq"]);
+    assert_eq!(parsed.tools, vec!["read", "write"]);
+
+    assert!(SkillRequirements::from_value(Some(&json!("github"))).is_empty());
+    assert!(SkillRequirements::from_value(Some(&json!({"mcp": 1}))).is_empty());
+    assert!(SkillRequirements::from_value(None).is_empty());
+}
+
+#[test]
+fn dependency_context_reports_missing_mcp_commands_and_tools() {
+    let requirements = SkillRequirements {
+        mcp_servers: vec!["github_com".to_string(), "slack".to_string()],
+        commands: vec!["git".to_string(), "jq".to_string()],
+        tools: vec!["read".to_string(), "write".to_string()],
+    };
+    let context = SkillDependencyContext {
+        mcp_servers: vec!["github-com".to_string()],
+        commands: vec!["git".to_string()],
+        tools: vec!["read".to_string()],
+    };
+    assert_eq!(
+        context.missing(&requirements),
+        vec![
+            "MCP server slack".to_string(),
+            "command jq".to_string(),
+            "tool write".to_string(),
+        ]
+    );
+
+    let complete = SkillDependencyContext {
+        mcp_servers: vec!["github_com".to_string(), "slack".to_string()],
+        commands: vec!["git".to_string(), "jq".to_string()],
+        tools: vec!["read".to_string(), "write".to_string()],
+    };
+    assert!(complete.missing(&requirements).is_empty());
+
+    assert_eq!(
+        detect_mcp_servers([
+            "mcp__github__search",
+            "mcp__github__list",
+            "mcp__slack__post",
+            "read",
+            "mcp____broken",
+        ]),
+        vec!["github".to_string(), "slack".to_string()]
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let tool = temp.path().join("fake-tool");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(command_in_path(tool.to_str().unwrap()));
+    assert!(!command_in_path(
+        temp.path().join("missing-tool").to_str().unwrap()
+    ));
+    assert!(!command_in_path("kiana-definitely-missing-command-xyz"));
+}
+
+#[test]
+fn content_hash_and_file_snapshot_track_version_and_body() {
+    let base = skill_content_hash(Some("1.0.0"), "body");
+    assert_eq!(base, skill_content_hash(Some("1.0.0"), "body"));
+    assert_ne!(base, skill_content_hash(Some("1.1.0"), "body"));
+    assert_ne!(base, skill_content_hash(None, "body"));
+    assert_ne!(base, skill_content_hash(Some("1.0.0"), "body2"));
+    assert_eq!(base.len(), 16);
+
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join("snap");
+    write_skill(
+        &skill_dir,
+        "name: snap\ndescription: Snapshot skill.\nversion: 2.3.4",
+        "\nSnapshot body.\n",
+    );
+    let file = skill_dir.join("SKILL.md");
+    let (definition, _) = load_skill_definition_from_file(file.to_str().unwrap(), "test");
+    let definition = definition.expect("skill");
+    let snapshot = skill_file_snapshot(&file).expect("snapshot");
+    assert_eq!(snapshot.version.as_deref(), Some("2.3.4"));
+    assert_eq!(snapshot.hash, skill_definition_hash(&definition));
+    assert_eq!(Some(snapshot.hash.clone()), skill_file_hash(&file));
+    assert_eq!(
+        snapshot.hash,
+        skill_content_hash(Some("2.3.4"), &definition.content)
+    );
+    assert_eq!(skill_file_snapshot(&dir.path().join("missing.md")), None);
+    assert_eq!(skill_file_hash(&dir.path().join("missing.md")), None);
+}
+
+#[test]
+fn prompt_marks_missing_dependencies_without_changing_legacy_output() {
+    let legacy = definition("legacy-skill", "Legacy skill.", SkillMetadata::default());
+    let needs_mcp = definition(
+        "needs-mcp",
+        "Needs GitHub MCP.",
+        SkillMetadata {
+            version: Some("1.0.0".to_string()),
+            requires: SkillRequirements {
+                mcp_servers: vec!["github".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let definitions = vec![legacy, needs_mcp];
+
+    let marked = format_skill_definitions_for_prompt_with_missing(
+        &definitions,
+        SkillReader::Read,
+        8_000,
+        &[],
+        None,
+        |definition| {
+            if definition.name() == "needs-mcp" {
+                vec!["MCP server github".to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    assert!(
+        marked.contains("<missing>MCP server github</missing>"),
+        "{marked}"
+    );
+    assert!(marked.contains("do not select them"), "{marked}");
+    assert_eq!(marked.matches("<missing>").count(), 1, "{marked}");
+
+    let legacy_output =
+        format_skill_definitions_for_prompt(&definitions, SkillReader::Read, 8_000, &[]);
+    let same = format_skill_definitions_for_prompt_with_missing(
+        &definitions,
+        SkillReader::Read,
+        8_000,
+        &[],
+        None,
+        |_| Vec::new(),
+    );
+    assert_eq!(legacy_output, same);
+    assert!(!legacy_output.contains("<missing>"));
+    assert!(!legacy_output.contains("do not select them"));
 }

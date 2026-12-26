@@ -13,6 +13,7 @@
   {app} update [source|self|kiana]   Update kiana, extensions, or model catalogs
   {app} list                      List installed extensions from settings
   {app} packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
+  {app} skill lint [paths...]     Check skill packages for lint issues
   {app} config <subcommand>       Inspect or edit settings (get|set|unset|explain|validate|schema|backups|rollback)
   {app} config [-l]               Deprecated alias for packages
   {app} doctor                    Run environment diagnostics (--env, --json, --strict, --bundle)
@@ -44,7 +45,7 @@
   {app} sessions <command>        List, diagnose, repair, or purge sessions
   {app} stats                     Show session activity and usage statistics
   {app} protocol migrate          Migrate or roll back host event logs
-  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/connect/sync/auth/mcp/memory/sessions/stats/protocol/work/worktree
+  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/skill/config/doctor/connect/sync/auth/mcp/memory/sessions/stats/protocol/work/worktree
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)

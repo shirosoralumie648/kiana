@@ -42,6 +42,7 @@ mod runtime_project;
 mod runtime_services;
 mod session_runtime;
 mod session_selection;
+mod skill_cli;
 mod startup_args;
 mod startup_session;
 mod stdin;
