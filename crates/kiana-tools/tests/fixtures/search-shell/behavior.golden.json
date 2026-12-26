@@ -20,7 +20,7 @@
     }
   },
   "grep_two_limit": {
-    "text": "example.txt:2: match one\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]",
+    "text": "example.txt:2: match one\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern; 1 more match not shown]",
     "details": {
       "matchLimitReached": 1
     }
