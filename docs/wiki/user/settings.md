@@ -377,7 +377,6 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | --- | --- | --- | --- |
 | `web.fetch.maxContentBytes` | integer | 10 MiB（内建） | 响应体上限 |
 | `web.fetch.maxMarkdownChars` | integer | `100000`（内建） | Markdown 字符上限 |
-| `web.fetch.extractModel` | string | 未设置 | 内容提取的模型引用 |
 | `web.fetch.proxy` | string | 未设置 | 抓取代理 |
 | `web.fetch.preapprovedHosts` | string[] | 内建精确主机名列表 | 额外预批准的抓取主机 |
 | `web.fetch.rateLimit.maxRequests` | integer | 未设置 | 限流窗口内的请求数 |
@@ -389,7 +388,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `web.search.maxUses` | integer | `8` | 当前会话的搜索调用预算 |
 
 内建 `web_search` 读取 `web.search`，凭据和搜索引擎 ID 可回退到表中的环境变量。
-`web.fetch` 的键已纳入 schema。当前内建抓取工具采用代码中的传输与内容上限，未读取这些覆盖值。
+`web.fetch` 的键已纳入 schema。当前内建抓取工具采用代码中的传输与内容上限，未读取这些覆盖值。原有的网页提取模型设置键已移除：CLI 从不读取它，留着只会误导配置；旧配置文件里已有的这个键会被当作未知键原样保留，不会报错也不会丢数据。`web_fetch` 单页返回策略见 [web.md](web.md)。
 
 ### 凭据与 HTTP TLS
 

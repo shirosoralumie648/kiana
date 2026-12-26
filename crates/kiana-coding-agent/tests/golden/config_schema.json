@@ -2285,9 +2285,6 @@
           "type": "object",
           "additionalProperties": true,
           "properties": {
-            "extractModel": {
-              "type": "string"
-            },
             "maxContentBytes": {
               "type": "integer",
               "minimum": 0,

@@ -104,3 +104,158 @@ fn large_spool_reads_the_descriptor_and_ignores_untrusted_path() {
     assert!(text(&result).starts_with("line 1 "));
     assert!(text(&result).contains("\nline 5000 "));
 }
+
+fn fixed_text_tool(name: &str, body: &str) -> kiana_agent_core::AgentTool {
+    struct Fixed {
+        text: String,
+    }
+    impl kiana_agent_core::AgentToolExecute for Fixed {
+        fn execute<'a>(
+            &'a self,
+            _tool_call_id: &'a str,
+            _params: JsonValue,
+            _signal: Option<&'a tokio_util::sync::CancellationToken>,
+            _on_update: Option<kiana_agent_core::AgentToolUpdateCallback>,
+        ) -> kiana_agent_core::types::BoxFuture<
+            'a,
+            Result<AgentToolResult<JsonValue>, kiana_agent_core::AgentToolError>,
+        > {
+            let mut result = output(&self.text);
+            result.details = json!({"custom": "keep-me"});
+            Box::pin(async move { Ok(result) })
+        }
+    }
+    kiana_agent_core::AgentTool {
+        name: name.to_string(),
+        label: name.to_string(),
+        description: "fixture".to_string(),
+        parameters: json!({"type": "object"}),
+        constrained_sampling: None,
+        output_schema: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        replay: None,
+        execute: Arc::new(Fixed {
+            text: body.to_string(),
+        }),
+    }
+}
+
+#[test]
+fn web_fetch_bypasses_output_archive_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let archive = OutputArchive::new(store, "one".into(), 100);
+    let body = "网页原文段落 abcdefghij\n".repeat(4000);
+    let mut result = output(&body);
+    assert!(!archive.budget("web_fetch", &mut result));
+    assert_eq!(text(&result), body);
+    assert!(result.details.get("outputArchive").is_none());
+
+    let mut other = output(&body);
+    assert!(archive.budget("web_search", &mut other));
+    assert_ne!(text(&other), body);
+}
+
+#[tokio::test]
+async fn web_fetch_bypasses_budget_via_archive_execute_wrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let archive = OutputArchive::new(store, "one".into(), 100);
+    let body = "网页原文段落 abcdefghij\n".repeat(4000);
+
+    let wrapped = wrap(
+        fixed_text_tool("web_fetch", &body),
+        false,
+        Arc::new(move || Some(archive.clone())),
+        None,
+    );
+    let result = wrapped
+        .execute
+        .execute("id", json!({}), None, None)
+        .await
+        .unwrap();
+    assert_eq!(text(&result), body);
+    assert_eq!(result.details, json!({"custom": "keep-me"}));
+    assert!(!text(&result).contains("persisted-output"));
+    assert!(!text(&result).contains("artifact://"));
+    assert!(result.details.get("outputArchive").is_none());
+    assert!(result.details.get("artifact").is_none());
+
+    let other_archive = OutputArchive::new(
+        Arc::new(ArtifactStore::new(dir.path(), "session-other").unwrap()),
+        "other".into(),
+        100,
+    );
+    let wrapped_other = wrap(
+        fixed_text_tool("other_tool", &body),
+        false,
+        Arc::new(move || Some(other_archive.clone())),
+        None,
+    );
+    let other_result = wrapped_other
+        .execute
+        .execute("id", json!({}), None, None)
+        .await
+        .unwrap();
+    assert_ne!(text(&other_result), body);
+}
+
+#[tokio::test]
+async fn web_fetch_bypasses_budget_via_pm_output_budget_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let body = "网页原文段落 abcdefghij\n".repeat(4000);
+
+    let wrapped = crate::definition::wrap_agent_tool_with_output_budget(
+        fixed_text_tool("web_fetch", &body),
+        crate::definition::OutputBudgetOptions {
+            store: Arc::clone(&store),
+            shell_max_output_chars: None,
+        },
+    );
+    let result = wrapped
+        .execute
+        .execute("id", json!({}), None, None)
+        .await
+        .unwrap();
+    assert_eq!(text(&result), body);
+    assert_eq!(result.details, json!({"custom": "keep-me"}));
+
+    let other = crate::definition::wrap_agent_tool_with_output_budget(
+        fixed_text_tool("not_web_fetch", &body),
+        crate::definition::OutputBudgetOptions {
+            store,
+            shell_max_output_chars: None,
+        },
+    );
+    let other_result = other
+        .execute
+        .execute("id", json!({}), None, None)
+        .await
+        .unwrap();
+    assert_ne!(text(&other_result), body);
+    assert!(
+        text(&other_result).contains("persisted-output")
+            || other_result.details.get("artifact").is_some()
+            || text(&other_result).contains("artifact://")
+    );
+}
+
+#[test]
+fn web_fetch_leaves_read_artifact_paging_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let archive = OutputArchive::new(Arc::clone(&store), "one".into(), 100);
+    let original = (1..=200)
+        .map(|i| format!("第{i}行 归档内容\n"))
+        .collect::<String>();
+    let mut result = output(&original);
+    assert!(archive.budget("read", &mut result));
+    let reference = result.details["outputArchive"]["uri"].as_str().unwrap();
+    let page = archive
+        .read(reference, &json!({"offset": 199, "limit": 3}))
+        .unwrap();
+    assert!(text(&page).contains("第200行"));
+    assert!(!text(&page).contains("第202行"));
+}
