@@ -323,7 +323,7 @@ async fn initialize_mode_input(
         && !stream_input
         && !settings_from_stdin
     {
-        match read_piped_stdin().await {
+        match read_piped_stdin(&Output::process(), !parsed.messages.is_empty()).await {
             // TS: `promptConfirm` 的 `rl.close()` 已经关闭 stdin；之后调用 `readPipedStdin`
             // 时 `end` 不会再触发，promise 永不 resolve，Node 事件循环耗尽后静默退出 0。
             PipedStdin::ClosedByPrompt => return Err(CliExit::new(0)),

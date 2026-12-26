@@ -152,6 +152,10 @@ JSON 作为文本写入 stdout，退出 `0`。无参默认等同 `status`。读�
 
 - `--input-format text` 是默认值。流式输入和 RPC 各自使用 stdin 作为协议通道。
 - stdin 是 TTY 时不读取；不是 TTY 时读尽整个流并做 JS 语义的 `trim()`。
+- stdin 是还没关闭、也暂时没有数据的非 TTY 管道时，先在 stderr 写一句提示（`Reading additional input from stdin. Close stdin to start the turn (or redirect with < /dev/null).`），只走 stderr，不混进 stdout 的文本、JSON 或流式 JSON 结果。
+  - 已经给了命令行问题（如 `kiana -p "hi"`）：等第一个字节最多 3 秒；3 秒内来了数据或收到 EOF，就照原样读尽整个流再开始（后续慢慢写入也不会中途截断）；3 秒内一个字节都没有，stderr 再写一句提示并直接开始，不再等。
+  - 没给命令行问题、只靠 stdin 提供输入：一直等到 EOF 再开始，但同样会写等待提示。
+  - 管道已经有关闭或已有数据（含 `< file` 重定向）：照常立即读取，不额外写提示。`--input-format stream-json` 不在此列。
 - 空内容按“没有 stdin 输入”处理。
 - 初始消息的拼接顺序固定为：**管道 stdin → `@file` 展开文本 → 第一条位置消息**。三者用空字符串直接拼接，不自动插入换行。
 - 第一条位置消息会被并入初始 prompt；其余位置消息在初始 prompt 之后**逐条**串行执行。

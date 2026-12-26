@@ -36,6 +36,7 @@ mod git_tools;
 mod headless_last_message;
 mod headless_permission;
 mod headless_result;
+mod headless_stdin;
 mod headless_stream_input;
 mod headless_structured_output;
 mod initial_message;
