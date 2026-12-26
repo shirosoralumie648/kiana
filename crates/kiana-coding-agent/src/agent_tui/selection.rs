@@ -21,6 +21,13 @@ impl Ui {
                 ));
             }
         }
+        if self.session.is_read_only() {
+            items.push(Choice::new(
+                "takeover",
+                "/takeover",
+                "接手当前只读跟随的会话",
+            ));
+        }
         for (id, hint) in ACTIONS {
             let hint = if self.work && *id == "permissions" {
                 "检查权限和沙箱"

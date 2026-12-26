@@ -339,6 +339,11 @@ impl Core {
         use crate::approval_broker::ApprovalDecisionKind;
         use crate::subagent::WorkStore as _;
         use crate::subagent::work_store::WorkLifecycle;
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "会话正在另一个窗口使用，当前窗口为只读，不能审批。请先接手这个会话。",
+            ));
+        }
         let now = crate::approval_broker::now_ms();
         let branch = self.branch();
         let Some(view) = crate::approval_broker::fold_approvals(&branch, now)

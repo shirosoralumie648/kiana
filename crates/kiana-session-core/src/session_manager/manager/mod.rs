@@ -12,6 +12,7 @@ use persistence::SessionFileIdentity;
 mod append;
 mod branch;
 mod construction;
+mod follower;
 mod index;
 mod listing;
 mod persistence;
@@ -102,6 +103,10 @@ pub struct SessionManager {
     writer_lease: Option<SessionWriterLease>,
     /// 加载/上次写入时观察到的文件身份；`None` 表示尚未观察。
     file_identity: Option<SessionFileIdentity>,
+    /// 只读跟随：不取 writer lease，不迁移或重写文件，写操作返回 [`super::SessionManagerError::ReadOnly`]。
+    read_only: bool,
+    /// 只读打开时发现文件是旧版本，接手后需要备份并迁移重写。
+    needs_migration: bool,
 }
 
 impl Clone for SessionManager {
@@ -127,6 +132,8 @@ impl Clone for SessionManager {
             leaf_selected: self.leaf_selected,
             writer_lease: None,
             file_identity: self.file_identity.clone(),
+            read_only: self.read_only,
+            needs_migration: self.needs_migration,
         }
     }
 }

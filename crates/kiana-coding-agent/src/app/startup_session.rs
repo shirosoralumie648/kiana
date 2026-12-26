@@ -243,9 +243,16 @@ pub(super) async fn open_startup_session(
                 return Err(CliExit::new(0));
             };
             let session_file = issue.session_file.clone().unwrap_or_default();
-            session_manager =
+            session_manager = if session_manager.is_read_only() {
+                SessionManager::open_read_only(
+                    &session_file,
+                    session_dir.as_deref(),
+                    Some(&selected_cwd),
+                )
+            } else {
                 SessionManager::open(&session_file, session_dir.as_deref(), Some(&selected_cwd))
-                    .map_err(|error| report_session_error(output, &error))?;
+            }
+            .map_err(|error| report_session_error(output, &error))?;
         } else {
             output.write_line_stderr(
                 &Style::detect().red(&MissingSessionCwdError { issue }.to_string()),
@@ -262,6 +269,13 @@ pub(super) async fn open_startup_session(
             );
             return Err(CliExit::new(1));
         };
+        if session_manager.is_read_only() {
+            output
+                .write_line_stderr(&Style::detect().red(
+                    "Error: 会话正在另一个窗口使用，当前为只读，不能改名。请先接手这个会话。",
+                ));
+            return Err(CliExit::new(1));
+        }
         if let Err(error) = session_manager.append_session_info(&name) {
             return Err(report_session_error(output, &error));
         }

@@ -1,0 +1,146 @@
+//! 只读跟随、接手升级与旧持有者协作降级。
+
+use std::path::Path;
+use std::time::Duration;
+
+use crate::session_writer_lease::SessionWriterLease;
+
+use super::super::migration::{migrate_stored_to_current_version, stored_session_version};
+use super::super::{CURRENT_SESSION_VERSION, SessionManagerError};
+use super::SessionManager;
+use super::persistence::lease_error_to_session_error;
+
+impl SessionManager {
+    /// 当前是否以只读跟随方式打开。
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// 只读打开时是否发现旧版本文件，接手后需要备份并迁移重写。
+    pub fn needs_migration(&self) -> bool {
+        self.needs_migration
+    }
+
+    /// 只读跟随刷新：文件长度/身份变化时重新加载并重建索引；返回是否有更新。
+    ///
+    /// 读取路径不取 writer lease，也不写盘；末尾尚未写完的半行会被解析器跳过，
+    /// 下一次刷新再完整采纳。
+    pub fn adopt_external_entries(&mut self) -> Result<bool, SessionManagerError> {
+        if !self.persist {
+            return Ok(false);
+        }
+        let Some(session_file) = self.session_file.clone() else {
+            return Ok(false);
+        };
+        if !Path::new(&session_file).exists() {
+            if self.flushed {
+                return Err(SessionManagerError::SessionFileMissing { path: session_file });
+            }
+            return Ok(false);
+        }
+        let before = self.file_identity.clone();
+        self.refresh_file_identity()?;
+        Ok(self.file_identity != before)
+    }
+
+    /// 打开会话并立即接手写权：先写接手标记等旧写者释放，再取得 lease 打开。
+    ///
+    /// 旧版本文件在打开时会迁移重写，因此必须先拿到 lease 再打开，避免迁移撞上
+    /// 旧写者；失败时原文件不变。
+    pub fn open_with_takeover(
+        session_file: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, SessionManagerError> {
+        let lease = SessionWriterLease::try_acquire_takeover(Path::new(session_file), timeout)
+            .map_err(lease_error_to_session_error)?;
+        let mut manager = Self::open(session_file, session_dir, cwd_override)?;
+        manager.acquire_existing_writer_lease()?;
+        drop(lease);
+        Ok(manager)
+    }
+
+    /// 接手成为唯一写者：请求旧持有者降级，等它释放 lease 后切换为可写。
+    ///
+    /// 先采纳磁盘上最新条目，再对只读期间发现的旧版本文件做备份与迁移重写。
+    /// 失败时保持只读并释放刚取得的 lease。
+    pub fn upgrade_to_writer(&mut self, timeout: Duration) -> Result<(), SessionManagerError> {
+        if !self.persist {
+            self.read_only = false;
+            return Ok(());
+        }
+        if self.writer_lease.is_some() && !self.read_only {
+            return Ok(());
+        }
+        let Some(session_file) = self.session_file.clone() else {
+            self.read_only = false;
+            return Ok(());
+        };
+        let lease = SessionWriterLease::try_acquire_takeover_with_session(
+            Path::new(&session_file),
+            &self.session_id,
+            timeout,
+        )
+        .map_err(lease_error_to_session_error)?;
+        self.writer_lease = Some(lease);
+        self.read_only = false;
+        let result: Result<(), SessionManagerError> = self.with_refreshed_writer(|manager| {
+            let header_version = manager
+                .file_entries
+                .iter()
+                .find(|entry| entry.kind() == "session")
+                .map(stored_session_version);
+            let stale = header_version
+                .is_some_and(|version| version < CURRENT_SESSION_VERSION || version.is_nan());
+            if manager.needs_migration || stale {
+                let _ = migrate_stored_to_current_version(&mut manager.file_entries);
+                manager.backup_before_migration()?;
+                manager.rewrite_current_file()?;
+                manager.needs_migration = false;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.writer_lease = None;
+            self.read_only = true;
+        }
+        result
+    }
+
+    /// 旧持有者协作降级：刷盘后释放 writer lease，切换为只读跟随。
+    ///
+    /// 已开始的运行可以继续，但之后的追加与审批提交会因只读被拒绝。
+    pub fn release_writer_lease(&mut self) {
+        if !self.persist {
+            self.read_only = true;
+            return;
+        }
+        if let Some(lease) = self.writer_lease.take() {
+            {
+                let _guard = lease.lock();
+                if let Some(session_file) = self.session_file.as_deref()
+                    && let Ok(file) = std::fs::OpenOptions::new().read(true).open(session_file)
+                {
+                    let _ = file.sync_all();
+                }
+            }
+            drop(lease);
+        }
+        self.read_only = true;
+    }
+
+    /// 旧持有者是否看到接手请求（只对持 lease 的写者有意义）。
+    pub fn takeover_requested(&self) -> bool {
+        self.writer_lease
+            .as_ref()
+            .is_some_and(SessionWriterLease::takeover_requested)
+    }
+
+    /// 确认接手并清除请求标记（新写者接手后调用）。
+    pub fn acknowledge_takeover(&self) {
+        if let Some(lease) = self.writer_lease.as_ref() {
+            lease.acknowledge_takeover();
+        }
+    }
+}

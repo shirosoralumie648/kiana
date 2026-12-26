@@ -190,6 +190,7 @@ Kiana 已经是「高保真单 Agent 执行内核 + 扩展与治理底座 + 一�
   别的会话里尚未恢复的 worktree 当成垃圾删除。没有 Work 账本、账本损坏、或任一
   会话目录被另一个存活进程持有/打不开（部分扫描）时整体跳过回收：keep-set 不完整
   时宁可留下工作区。`Core::new` 不再用空 keep-set 做基线扫描。
+- 前台 JSONL 会话另用 `SessionWriterLease`（旁路 `.<文件名>.lock` 与私有 `.<文件名>.lock.owner.json`），与这里的 durable `owner.lock`/`owner.json` 不是同一套文件；第二窗口只读跟随，接手通过 `.takeover` 请求让旧写者释放租约。
 - 每个 `SessionImpl` 由进程级 registry 按规范化目录复用；跨进程互斥由
   `owner.lock` 上的 `flock` 提供：陈旧 `owner.json` 的删除与替换只在持锁期间发生，
   消除了“读到死 pid 后直接 unlink”的 TOCTOU。目录租约按进程引用计数，最后一个

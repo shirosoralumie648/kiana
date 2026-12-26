@@ -56,6 +56,7 @@ impl Ui {
     }
 
     async fn ultra_submission(&mut self, text: &str) -> Result<(), String> {
+        self.ensure_writable()?;
         self.idle()?;
         if !self.images.is_empty() || self.references.iter().any(|r| r.included(text)) {
             return Err("Ultra 任务只接受文字，请先移除附件或关闭 Ultra。".into());
@@ -115,6 +116,7 @@ impl Ui {
     }
 
     pub(super) fn enqueue(&mut self) -> Result<(), String> {
+        self.ensure_writable()?;
         self.queue.sync_edit(self.draft.was_cleared());
         let body = self.draft.text.trim();
         if body.is_empty()

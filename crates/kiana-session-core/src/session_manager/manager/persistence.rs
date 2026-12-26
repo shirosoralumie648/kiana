@@ -17,6 +17,9 @@ impl SessionManager {
     /// 为一个**已存在**的会话文件获取 writer lease；新会话在第一次写入时再取，
     /// 避免为从未落盘的会话留下锁文件。
     pub fn acquire_existing_writer_lease(&mut self) -> Result<(), SessionManagerError> {
+        if self.read_only {
+            return Ok(());
+        }
         if self.persist
             && self
                 .session_file
@@ -39,6 +42,9 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return Ok(());
         };
+        if self.read_only {
+            return Err(SessionManagerError::ReadOnly { path: session_file });
+        }
         let key = crate::session_writer_lease::lease_key(Path::new(&session_file));
         if self
             .writer_lease
@@ -47,11 +53,11 @@ impl SessionManager {
         {
             return Ok(());
         }
-        let lease =
-            SessionWriterLease::acquire(Path::new(&session_file)).map_err(|error| match error {
-                SessionWriterLeaseError::Busy { path } => SessionManagerError::SessionBusy { path },
-                SessionWriterLeaseError::Io { error, path } => node_fs_error(error, "open", &path),
-            })?;
+        let lease = SessionWriterLease::acquire_for_session(
+            Path::new(&session_file),
+            (!self.session_id.is_empty()).then_some(self.session_id.as_str()),
+        )
+        .map_err(lease_error_to_session_error)?;
         self.writer_lease = Some(lease);
         Ok(())
     }
@@ -113,7 +119,10 @@ impl SessionManager {
     }
 
     /// 从磁盘重新装载条目并重建索引；只接受同 session id 的文件。
-    fn adopt_entries_from_disk(&mut self, path: &str) -> Result<(), SessionManagerError> {
+    pub(super) fn adopt_entries_from_disk(
+        &mut self,
+        path: &str,
+    ) -> Result<(), SessionManagerError> {
         let entries = load_stored_entries_from_file(path)?;
         let Some(header) = entries.iter().find(|entry| entry.kind() == "session") else {
             return Err(SessionManagerError::SessionFileConflict {
@@ -147,7 +156,20 @@ impl SessionManager {
                 reason: "selected branch no longer exists".to_string(),
             });
         }
+        let old_version = entries
+            .iter()
+            .find(|entry| entry.kind() == "session")
+            .map(super::super::migration::stored_session_version);
         self.file_entries = entries;
+        self.needs_migration = false;
+        if self.read_only
+            && old_version.is_some_and(|version| {
+                version < super::super::CURRENT_SESSION_VERSION || version.is_nan()
+            })
+            && super::super::migration::migrate_stored_to_current_version(&mut self.file_entries)
+        {
+            self.needs_migration = true;
+        }
         self.build_index();
         if let Some(leaf) = selected {
             self.leaf_id = leaf;
@@ -351,6 +373,14 @@ impl SessionManager {
         }
         self.update_file_identity_after_write(&session_file)?;
         Ok(())
+    }
+}
+
+/// 将 writer lease 错误映射为会话数据层错误。
+pub(super) fn lease_error_to_session_error(error: SessionWriterLeaseError) -> SessionManagerError {
+    match error {
+        SessionWriterLeaseError::Busy { path } => SessionManagerError::SessionBusy { path },
+        SessionWriterLeaseError::Io { error, path } => node_fs_error(error, "open", &path),
     }
 }
 

@@ -7,17 +7,23 @@
 use crate::common;
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Barrier;
+use std::time::{Duration, Instant};
 
 use common::{temp_dir, user_message};
 use kiana_session_core::compaction_support::{
     CommitTransaction, CompactionCommitError, HistorySnapshot, append_compaction_transactional,
 };
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
+use kiana_session_core::session_writer_lease::{
+    DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, SessionWriterLease, is_busy_with_owner,
+    read_owner, takeover_requested,
+};
 
 const CHILD_ENV: &str = "KIANA_SESSION_LEASE_CHILD";
 const PATH_ENV: &str = "KIANA_SESSION_LEASE_PATH";
+const READY_ENV: &str = "KIANA_SESSION_LEASE_READY";
 
 fn temp_path(prefix: &str) -> (tempfile::TempDir, String) {
     let temp = temp_dir(prefix);
@@ -33,6 +39,14 @@ fn new_session_path(dir: &str) -> (String, SessionManager) {
     (path, manager)
 }
 
+fn wait_for_ready(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "子进程没有在 10 秒内就绪");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// 子进程测试体：仅在设置 `KIANA_SESSION_LEASE_CHILD` 时执行。
 ///
 /// 正常测试运行（无环境变量）时直接返回，不产生副作用。
@@ -42,11 +56,50 @@ fn child_writer_attempt() {
         return;
     };
     let path = std::env::var(PATH_ENV).expect("child path");
-    let mut manager = SessionManager::open(&path, None, None).expect("child open");
-    if mode == "exit-with-lock" {
-        manager.acquire_existing_writer_lease().expect("child lock");
-        std::process::exit(27);
+    let ready = std::env::var(READY_ENV).map(PathBuf::from).ok();
+    match mode.as_str() {
+        "exit-with-lock" => {
+            let mut manager = SessionManager::open(&path, None, None).expect("child open");
+            manager.acquire_existing_writer_lease().expect("child lock");
+            std::process::exit(27);
+        }
+        // 只拿 writer lease、不打开 SessionManager，用来模拟旧版本文件被旧进程占用。
+        "hold-lease-until-takeover" => {
+            let lease = SessionWriterLease::acquire(Path::new(&path)).expect("child lease");
+            std::fs::write(ready.expect("ready path"), b"ready").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !takeover_requested(Path::new(&path)) {
+                if Instant::now() >= deadline {
+                    eprintln!("child never saw takeover request");
+                    std::process::exit(1);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(lease);
+            std::process::exit(0);
+        }
+        // 持锁后等待父进程强杀，模拟原窗口崩溃。
+        "hold-lease-sleep" => {
+            let _lease = SessionWriterLease::acquire(Path::new(&path)).expect("child lease");
+            std::fs::write(ready.expect("ready path"), b"ready").unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        // 新窗口接手并写入一条消息。
+        "takeover-and-append" => {
+            let mut manager =
+                SessionManager::open_with_takeover(&path, None, None, DEFAULT_TAKEOVER_TIMEOUT)
+                    .expect("child takeover");
+            manager
+                .append_message(user_message("takeover", 9))
+                .expect("child append");
+            println!("CHILD_TOOK_OVER");
+            std::process::exit(0);
+        }
+        _ => {}
     }
+    let mut manager = SessionManager::open(&path, None, None).expect("child open");
     match manager.append_message(user_message("child", 1)) {
         Err(error) if error.to_string().contains("busy") => {
             println!("CHILD_BUSY");
@@ -288,4 +341,280 @@ fn deleted_session_file_is_not_resurrected() {
         !std::path::Path::new(&path).exists(),
         "append must not recreate a deleted session file"
     );
+}
+
+#[test]
+fn owner_metadata_is_private_and_cleaned_when_owner_is_gone() {
+    let (_temp, dir) = temp_path("kiana-lease-owner-");
+    let path = Path::new(&dir).join("session.jsonl");
+    std::fs::write(&path, b"").unwrap();
+    let name = path.file_name().unwrap().to_string_lossy();
+    let owner_path = Path::new(&dir).join(format!(".{name}.lock.owner.json"));
+    let lock_path = Path::new(&dir).join(format!(".{name}.lock"));
+
+    let lease =
+        SessionWriterLease::acquire_with_session(&path, "owner-session").expect("owner lease");
+    let owner = read_owner(&path).expect("owner metadata");
+    assert_eq!(owner.pid, std::process::id());
+    assert_eq!(owner.session_id.as_deref(), Some("owner-session"));
+    assert!(!owner.acquired_at.is_empty());
+    assert!(owner.is_alive());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&owner_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "owner metadata must not be group/world readable"
+        );
+    }
+    let busy = is_busy_with_owner(&path).expect("busy with owner");
+    assert_eq!(busy.pid, std::process::id());
+    drop(lease);
+    assert!(is_busy_with_owner(&path).is_none());
+    assert!(!owner_path.exists());
+    assert!(!lock_path.exists());
+
+    // 进程崩溃留下的 sidecar 与 owner 元数据：锁没人持有，查询时自动清理。
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::write(
+        &owner_path,
+        serde_json::json!({
+            "pid": u32::MAX - 1,
+            "processStartToken": "dead",
+            "sessionId": "ghost",
+            "acquiredAt": "2026-01-01T00:00:00.000Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(is_busy_with_owner(&path).is_none());
+    assert!(!lock_path.exists(), "stale sidecar should be reclaimed");
+    assert!(
+        !owner_path.exists(),
+        "dead owner metadata should be removed"
+    );
+
+    // 只写了 owner 元数据、没有锁文件：同样按空闲处理并清理。
+    std::fs::write(&owner_path, b"{\"pid\":1}").unwrap();
+    assert!(is_busy_with_owner(&path).is_none());
+    assert!(!owner_path.exists());
+
+    // 缺失启动 token 时只按 PID 判断，不能误清活进程；token 不匹配才算旧进程。
+    let live_without_token = SessionLeaseOwner {
+        pid: std::process::id(),
+        process_start_token: None,
+        session_id: None,
+        acquired_at: String::new(),
+    };
+    assert!(live_without_token.is_alive());
+    let live_wrong_token = SessionLeaseOwner {
+        process_start_token: Some("not-this-process".to_string()),
+        ..live_without_token.clone()
+    };
+    assert!(!live_wrong_token.is_alive());
+    let dead = SessionLeaseOwner {
+        pid: u32::MAX - 1,
+        process_start_token: None,
+        session_id: None,
+        acquired_at: String::new(),
+    };
+    assert!(!dead.is_alive());
+}
+
+#[test]
+fn takeover_waits_for_old_writer_to_downgrade_without_losing_entries() {
+    let (_temp, dir) = temp_path("kiana-lease-takeover-");
+    let (path, mut old) = new_session_path(&dir);
+    old.acquire_existing_writer_lease().unwrap();
+    let before = old.get_entries().len();
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name!("child_writer_attempt")])
+        .env(CHILD_ENV, "takeover-and-append")
+        .env(PATH_ENV, &path)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn takeover child");
+    let deadline = Instant::now() + DEFAULT_TAKEOVER_TIMEOUT;
+    while !old.takeover_requested() {
+        assert!(Instant::now() < deadline, "旧写者没有看到接手请求");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(is_busy_with_owner(Path::new(&path)).is_some());
+    old.release_writer_lease();
+    assert!(old.is_read_only());
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "child takeover failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("CHILD_TOOK_OVER"));
+
+    // 原写者降级后继续只读跟随，新写者写入的消息被采纳。
+    assert!(old.adopt_external_entries().unwrap());
+    assert_eq!(old.get_entries().len(), before + 1);
+    assert!(old.append_message(user_message("blocked", 10)).is_err());
+
+    let reopened = SessionManager::open(&path, None, None).unwrap();
+    assert_eq!(reopened.get_entries().len(), before + 1);
+    let messages = reopened
+        .get_branch(None)
+        .into_iter()
+        .filter(|entry| matches!(entry, SessionEntry::Message(_)))
+        .count();
+    assert_eq!(messages, 2, "原消息与接手后写入的消息都必须在，且不重复");
+}
+
+#[test]
+fn killed_writer_can_be_taken_over_within_timeout() {
+    let (_temp, dir) = temp_path("kiana-lease-kill-");
+    let (path, parent) = new_session_path(&dir);
+    drop(parent);
+    let ready = Path::new(&dir).join("ready");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name!("child_writer_attempt")])
+        .env(CHILD_ENV, "hold-lease-sleep")
+        .env(PATH_ENV, &path)
+        .env(READY_ENV, &ready)
+        .spawn()
+        .expect("spawn sleeping child");
+    wait_for_ready(&ready);
+    let busy = is_busy_with_owner(Path::new(&path)).expect("child holds lease");
+    assert_eq!(busy.pid, child.id());
+    assert!(read_owner(Path::new(&path)).is_some());
+
+    child.kill().unwrap();
+    let _ = child.wait();
+    let started = Instant::now();
+    let mut manager =
+        SessionManager::open_with_takeover(&path, None, None, DEFAULT_TAKEOVER_TIMEOUT)
+            .expect("takeover after kill");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "原进程不在后应立刻能接手"
+    );
+    manager
+        .append_message(user_message("after kill", 11))
+        .unwrap();
+    let owner = read_owner(Path::new(&path)).expect("new owner metadata");
+    assert_eq!(owner.pid, std::process::id());
+    assert_eq!(
+        SessionManager::open(&path, None, None)
+            .unwrap()
+            .get_entries()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn twenty_takeovers_keep_every_entry_once() {
+    let (_temp, dir) = temp_path("kiana-lease-handoff-");
+    let (path, mut writer) = new_session_path(&dir);
+    let mut reader = SessionManager::open_read_only(&path, None, None).unwrap();
+    let mut expected = vec![writer.get_leaf_id().unwrap().to_owned()];
+    for round in 0..20 {
+        // 当前写者降级，只读方接手并写入一条，然后交换角色。
+        writer.release_writer_lease();
+        assert!(writer.is_read_only());
+        reader.adopt_external_entries().unwrap();
+        reader.upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT).unwrap();
+        let id = reader
+            .append_message(user_message(&format!("round-{round}"), round as i64 + 2))
+            .unwrap();
+        expected.push(id);
+        std::mem::swap(&mut writer, &mut reader);
+        assert!(!writer.is_read_only());
+        assert!(reader.is_read_only());
+    }
+    let reopened = SessionManager::open(&path, None, None).unwrap();
+    let entries = reopened.get_entries();
+    assert_eq!(entries.len(), expected.len());
+    let unique: HashSet<_> = entries.iter().map(|entry| entry.id().to_owned()).collect();
+    assert_eq!(unique.len(), expected.len());
+    for pair in entries.windows(2) {
+        assert_eq!(pair[1].parent_id(), Some(pair[0].id()));
+    }
+}
+
+#[test]
+fn read_only_open_does_not_take_lease_or_rewrite_old_version() {
+    let (_temp, dir) = temp_path("kiana-lease-readonly-");
+    let path = Path::new(&dir).join("legacy.jsonl");
+    let legacy = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "session",
+            "id": "legacy-1",
+            "version": 1,
+            "timestamp": "2025-01-01T00:00:00.000Z",
+            "cwd": dir,
+        }),
+        serde_json::json!({
+            "type": "message",
+            "timestamp": "2025-01-01T00:00:01.000Z",
+            "message": {"role": "user", "content": "hi", "timestamp": 1},
+        }),
+    );
+    std::fs::write(&path, &legacy).unwrap();
+    let path_string = path.to_string_lossy().into_owned();
+
+    let mut reader = SessionManager::open_read_only(&path_string, None, None).unwrap();
+    assert!(reader.is_read_only());
+    assert!(reader.needs_migration());
+    assert_eq!(reader.get_entries().len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), legacy.as_bytes());
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files.len(), 1, "只读打开不能留下锁文件或备份：{files:?}");
+
+    let error = reader
+        .append_message(user_message("blocked", 2))
+        .expect_err("只读跟随不能写入");
+    assert!(
+        error.to_string().contains("只读"),
+        "expected ReadOnly, got: {error}"
+    );
+    assert!(!reader.adopt_external_entries().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), legacy.as_bytes());
+
+    // 另一个写者持锁时仍然可以只读打开，不会被判成 Busy。
+    let lease = SessionWriterLease::acquire(&path).expect("external writer");
+    let second = SessionManager::open_read_only(&path_string, None, None).unwrap();
+    assert!(second.is_read_only());
+    drop(lease);
+
+    reader.upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT).unwrap();
+    assert!(!reader.is_read_only());
+    assert!(!reader.needs_migration());
+    reader
+        .append_message(user_message("after upgrade", 3))
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(header["version"], serde_json::json!(3.0));
+    assert_eq!(
+        SessionManager::open(&path_string, None, None)
+            .unwrap()
+            .get_entries()
+            .len(),
+        2
+    );
+    let backups = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".bak-")
+        })
+        .count();
+    assert_eq!(backups, 1, "接手迁移前必须留下备份");
 }

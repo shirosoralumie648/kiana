@@ -107,6 +107,7 @@ impl Ui {
         self.steering.clear();
         self.retry = Default::default();
         self.files = files::FileMenu::default();
+        self.follower = Default::default();
     }
 
     pub(super) fn can_browse(&self) -> Result<(), String> {
@@ -216,6 +217,7 @@ impl Ui {
             return Err("请输入单行会话名称。".into());
         }
         if id == self.session.session_id() {
+            self.ensure_writable()?;
             self.session.set_session_name(&name);
             if self.session.session_name().as_deref() != Some(name.as_str()) {
                 return Err("会话名称保存失败。".into());
@@ -231,11 +233,22 @@ impl Ui {
             if size > 16 * 1024 * 1024 {
                 return Err("会话过大，请恢复会话后使用 /rename。".into());
             }
-            let mut manager =
-                SessionManager::open(&path, Some(&dir), None).map_err(|e| e.to_string())?;
-            manager
-                .append_session_info(&name)
-                .map_err(|e| e.to_string())?;
+            let mut manager = SessionManager::open(&path, Some(&dir), None).map_err(|e| {
+                if e.is_session_busy() {
+                    "会话正在另一个窗口使用，当前窗口为只读，不能改名。请先接手这个会话。"
+                        .to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
+            manager.append_session_info(&name).map_err(|e| {
+                if e.is_session_busy() {
+                    "会话正在另一个窗口使用，当前窗口为只读，不能改名。请先接手这个会话。"
+                        .to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
         }
         self.session_picker(Picker::Sessions, "")?;
         self.notice = "已更新会话名称".into();
@@ -290,12 +303,20 @@ impl Ui {
         let result = rpc
             .call_observing(request, |event| updates.push(event))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.contains("Session file is busy") {
+                    "会话正在另一个窗口使用，未能切换，请稍后再试。".to_string()
+                } else {
+                    text
+                }
+            })?;
         if result["cancelled"] == true {
             return Err("已取消切换，仍在原会话。".into());
         }
         self.close_picker();
         self.session = rpc.current_session();
+        self.approvals.rebind(&self.session);
         self.fast = None;
         self.ultra_mode = false;
         self.catalog = Default::default();
@@ -314,7 +335,11 @@ impl Ui {
         }
         self.resources =
             commands::resources(&commands.map_err(|e| format!("{label}，读取命令失败 · {e}"))?);
-        self.notice = label.into();
+        self.notice = if self.session.is_read_only() {
+            "已打开会话 · 正在另一个窗口使用，当前只读跟随".into()
+        } else {
+            label.into()
+        };
         Ok(())
     }
 }

@@ -18,6 +18,7 @@ fn skipped(value: &Value) -> usize {
 
 impl Ui {
     fn may_restore(&self) -> Result<(), String> {
+        self.ensure_writable()?;
         self.idle()?;
         if self.work || !self.local_project {
             return Err("请在 Agent 项目目录中回退。".into());

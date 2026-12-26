@@ -10,6 +10,7 @@ pub(super) struct Pending {
 
 impl Ui {
     pub(super) fn compact(&mut self, instructions: &str) -> Result<(), String> {
+        self.ensure_writable()?;
         if self.compaction.is_some() || self.session.is_compacting() {
             return Err("正在压缩上下文。".into());
         }

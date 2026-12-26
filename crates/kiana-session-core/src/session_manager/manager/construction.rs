@@ -37,6 +37,28 @@ impl SessionManager {
         new_session_options: Option<NewSessionOptions>,
         preloaded_file_entries: Option<Vec<StoredFileEntry>>,
     ) -> Result<Self, SessionManagerError> {
+        Self::new_with_access(
+            cwd,
+            session_dir,
+            session_file,
+            persist,
+            new_session_options,
+            preloaded_file_entries,
+            false,
+        )
+    }
+
+    /// 构造入口；`read_only` 为真时不创建目录、不取 lease、不重写文件。
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_access(
+        cwd: &str,
+        session_dir: &str,
+        session_file: Option<&str>,
+        persist: bool,
+        new_session_options: Option<NewSessionOptions>,
+        preloaded_file_entries: Option<Vec<StoredFileEntry>>,
+        read_only: bool,
+    ) -> Result<Self, SessionManagerError> {
         let mut manager = SessionManager {
             session_id: String::new(),
             session_file: None,
@@ -54,8 +76,11 @@ impl SessionManager {
             leaf_selected: false,
             writer_lease: None,
             file_identity: None,
+            read_only,
+            needs_migration: false,
         };
         if manager.persist
+            && !read_only
             && !manager.session_dir.is_empty()
             && !Path::new(&manager.session_dir).exists()
         {
@@ -112,6 +137,26 @@ impl SessionManager {
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
+        Self::open_with_access(path, session_dir, cwd_override, false)
+    }
+
+    /// 只读跟随打开：不取 writer lease，不迁移/重写文件。
+    ///
+    /// 旧版本会话在内存中迁移以便展示，`needs_migration()` 为真，提示接手后再落盘升级。
+    pub fn open_read_only(
+        path: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Result<Self, SessionManagerError> {
+        Self::open_with_access(path, session_dir, cwd_override, true)
+    }
+
+    fn open_with_access(
+        path: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+        read_only: bool,
+    ) -> Result<Self, SessionManagerError> {
         let resolved_path = resolve_path_default(path);
         let mut header: Option<SessionHeader> = None;
         let mut preloaded_file_entries: Option<Vec<StoredFileEntry>> = None;
@@ -143,13 +188,14 @@ impl SessionManager {
             }
             _ => path_dirname(&resolved_path),
         };
-        Self::new(
+        Self::new_with_access(
             &cwd,
             &dir,
             Some(&resolved_path),
             true,
             None,
             preloaded_file_entries,
+            read_only,
         )
     }
 
@@ -290,6 +336,7 @@ impl SessionManager {
             // 切换路径：旧 lease/旧文件身份都不再适用。
             self.writer_lease = None;
             self.file_identity = None;
+            self.needs_migration = false;
         }
         self.session_file = Some(resolved);
         let explicit_path = self.session_file.clone().unwrap_or_default();
@@ -305,7 +352,7 @@ impl SessionManager {
                 None => load_stored_entries_from_file(&explicit_path)?,
             };
             if entries.is_empty() {
-                if len > 0 {
+                if len > 0 || self.read_only {
                     return Err(SessionManagerError::InvalidSessionFile {
                         path: explicit_path,
                     });
@@ -320,6 +367,11 @@ impl SessionManager {
             self.load_entries(entries, None)?;
             self.flushed = true;
         } else {
+            if self.read_only {
+                return Err(SessionManagerError::SessionFileMissing {
+                    path: explicit_path,
+                });
+            }
             self.new_session(None)?;
             self.session_file = Some(explicit_path);
             self.file_identity = Some(SessionFileIdentity::Absent);
@@ -367,6 +419,7 @@ impl SessionManager {
         self.flushed = false;
         self.writer_lease = None;
         self.file_identity = None;
+        self.needs_migration = false;
         if self.persist {
             let file_timestamp = timestamp.replace([':', '.'], "-");
             self.session_file = Some(path_join(&[
@@ -397,14 +450,21 @@ impl SessionManager {
                 self.session_id = entries[position].id().to_string();
                 let version = stored_session_version(&entries[position]);
                 self.file_entries = entries;
+                self.needs_migration = false;
                 if version < CURRENT_SESSION_VERSION || version.is_nan() {
-                    self.with_refreshed_writer(|manager| {
-                        if migrate_stored_to_current_version(&mut manager.file_entries) {
-                            manager.backup_before_migration()?;
-                            manager.rewrite_current_file()?;
+                    if self.read_only {
+                        if migrate_stored_to_current_version(&mut self.file_entries) {
+                            self.needs_migration = true;
                         }
-                        Ok::<(), SessionManagerError>(())
-                    })?;
+                    } else {
+                        self.with_refreshed_writer(|manager| {
+                            if migrate_stored_to_current_version(&mut manager.file_entries) {
+                                manager.backup_before_migration()?;
+                                manager.rewrite_current_file()?;
+                            }
+                            Ok::<(), SessionManagerError>(())
+                        })?;
+                    }
                 }
             }
             None => {

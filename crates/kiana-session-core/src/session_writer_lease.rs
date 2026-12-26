@@ -1,4 +1,4 @@
-//! 会话文件 writer lease：进程内共享、跨进程独占。
+//! 会话文件 writer lease：进程内共享、跨进程独占，并维护可读的持有者元数据。
 //!
 //! 设计取舍（见 `docs/wiki/reference/implementation/ARCHITECTURE-ADR.md` ADR-002）：
 //! - **跨进程**：每个会话文件一个锁文件，由 `kiana-core` 的 `FileLock` 非阻塞独占；
@@ -8,12 +8,15 @@
 //!   `Mutex` 串行化。这与 TS `sessionLeases` 的进程内 refcount 语义一致。
 //! - 内核在句柄关闭或进程退出时释放锁。目录协调锁保护锁文件的打开与清理，防止两个进程
 //!   锁住同一路径的新旧文件。写入和留存清理共用这套规则。
+//! - 持有者在 sidecar 锁旁写 `.<name>.lock.owner.json`（0600），只描述当前写者；死进程
+//!   留下的元数据在下一次获取或状态查询时清理。接手通过 `.<name>.takeover` 请求标记
+//!   通知旧写者协作降级，旧写者不在时内核锁已释放，可直接获取。
 
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kiana_core::file_lock::FileLock;
 
@@ -35,6 +38,15 @@ pub enum SessionWriterLeaseError {
         path: String,
     },
 }
+
+mod owner;
+pub use owner::{
+    DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, TakeoverRequest, is_busy_with_owner, read_owner,
+    takeover_requested,
+};
+use owner::{
+    clear_takeover_if_owned, takeover_requested_path, write_private_json, write_takeover_request,
+};
 
 #[derive(Debug)]
 struct LeaseInner {
@@ -68,6 +80,22 @@ pub struct SessionWriterLease {
 impl SessionWriterLease {
     /// 获取（或加入）某个会话文件的 lease。
     pub fn acquire(session_file: &Path) -> Result<Self, SessionWriterLeaseError> {
+        Self::acquire_for_session(session_file, None)
+    }
+
+    /// 获取 lease 并写入会话 id 元数据。
+    pub fn acquire_with_session(
+        session_file: &Path,
+        session_id: &str,
+    ) -> Result<Self, SessionWriterLeaseError> {
+        Self::acquire_for_session(session_file, Some(session_id))
+    }
+
+    /// 获取 lease；元数据中的 `sessionId` 可为空。
+    pub fn acquire_for_session(
+        session_file: &Path,
+        session_id: Option<&str>,
+    ) -> Result<Self, SessionWriterLeaseError> {
         let key = lease_key(session_file);
         let lock_path = lock_path_for(&key);
         let mut registry = registry()
@@ -84,9 +112,101 @@ impl SessionWriterLease {
         }
         // 持有注册表锁期间取内核锁：同一进程的两个线程不会同时误判“无人持有”。
         let lock_path_display = lock_path.display().to_string();
-        match SessionFileLock::try_acquire(&key).map_err(|error| SessionWriterLeaseError::Io {
+        let owner = SessionLeaseOwner::current(session_id);
+        match SessionFileLock::try_acquire_for_lease(&key, &owner).map_err(|error| {
+            SessionWriterLeaseError::Io {
+                error,
+                path: lock_path_display.clone(),
+            }
+        })? {
+            Some(lock) => {
+                let inner = Arc::new(LeaseInner {
+                    key: key.clone(),
+                    lock_path,
+                    file_lock: Some(lock),
+                    write_lock: Mutex::new(()),
+                });
+                registry.insert(key, Arc::downgrade(&inner));
+                Ok(Self { inner })
+            }
+            None => Err(SessionWriterLeaseError::Busy {
+                path: session_file.display().to_string(),
+            }),
+        }
+    }
+
+    /// 请求接手：写接手标记，轮询等旧持有者释放，超时返回 Busy。
+    ///
+    /// 协调锁下原子判断 sidecar 锁是否空闲；不会覆盖已由另一个新写者取得的锁。
+    pub fn try_acquire_takeover(
+        session_file: &Path,
+        timeout: Duration,
+    ) -> Result<Self, SessionWriterLeaseError> {
+        Self::try_acquire_takeover_for_session(session_file, None, timeout)
+    }
+
+    /// 带会话 id 的接手入口。
+    pub fn try_acquire_takeover_with_session(
+        session_file: &Path,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<Self, SessionWriterLeaseError> {
+        Self::try_acquire_takeover_for_session(session_file, Some(session_id), timeout)
+    }
+
+    fn try_acquire_takeover_for_session(
+        session_file: &Path,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, SessionWriterLeaseError> {
+        let key = lease_key(session_file);
+        let request = TakeoverRequest::current(session_id);
+        write_takeover_request(&key, &request).map_err(|error| SessionWriterLeaseError::Io {
             error,
-            path: lock_path_display.clone(),
+            path: takeover_path_for(&key).display().to_string(),
+        })?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            // 接手必须等旧持有者（即使在同一进程）真正释放，不能共享它手里的 lease。
+            match Self::acquire_fresh_for_session(session_file, session_id) {
+                Ok(lease) => {
+                    clear_takeover_if_owned(&key, &request);
+                    return Ok(lease);
+                }
+                Err(SessionWriterLeaseError::Busy { .. }) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => {
+                    clear_takeover_if_owned(&key, &request);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// 获取独占的新 lease：若同进程已有 lease（或正在释放），返回 Busy 而不共享。
+    fn acquire_fresh_for_session(
+        session_file: &Path,
+        session_id: Option<&str>,
+    ) -> Result<Self, SessionWriterLeaseError> {
+        let key = lease_key(session_file);
+        let lock_path = lock_path_for(&key);
+        let lock_path_display = lock_path.display().to_string();
+        let mut registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry.get(&key).and_then(Weak::upgrade).is_some() {
+            return Err(SessionWriterLeaseError::Busy {
+                path: session_file.display().to_string(),
+            });
+        }
+        registry.remove(&key);
+        let owner = SessionLeaseOwner::current(session_id);
+        match SessionFileLock::try_acquire_for_lease(&key, &owner).map_err(|error| {
+            SessionWriterLeaseError::Io {
+                error,
+                path: lock_path_display,
+            }
         })? {
             Some(lock) => {
                 let inner = Arc::new(LeaseInner {
@@ -121,6 +241,16 @@ impl SessionWriterLease {
     pub fn lock_path(&self) -> &Path {
         &self.inner.lock_path
     }
+
+    /// 当前是否有另一个存活窗口请求接手本会话。
+    pub fn takeover_requested(&self) -> bool {
+        takeover_requested_path(&self.inner.key)
+    }
+
+    /// 旧持有者降级完成后确认接手，清除请求标记。
+    pub fn acknowledge_takeover(&self) {
+        let _ = std::fs::remove_file(takeover_path_for(&self.inner.key));
+    }
 }
 
 static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<LeaseInner>>>> = OnceLock::new();
@@ -145,11 +275,30 @@ pub(crate) fn lease_key(session_file: &Path) -> PathBuf {
 
 /// sidecar 锁文件：`/a/b.jsonl` → `/a/.b.jsonl.lock`（隐藏、不以 `.jsonl` 结尾）。
 pub(crate) fn lock_path_for(key: &Path) -> PathBuf {
+    sibling_hidden_path(key, ".lock")
+}
+
+/// 持有者元数据：`/a/b.jsonl` → `/a/.b.jsonl.lock.owner.json`。
+pub(crate) fn owner_path_for(key: &Path) -> PathBuf {
+    let mut name = lock_path_for(key);
+    let file_name = name.file_name().unwrap_or_default().to_os_string();
+    let mut owner_name = file_name;
+    owner_name.push(".owner.json");
+    name.set_file_name(owner_name);
+    name
+}
+
+/// 接手请求标记：`/a/b.jsonl` → `/a/.b.jsonl.takeover`。
+pub(crate) fn takeover_path_for(key: &Path) -> PathBuf {
+    sibling_hidden_path(key, ".takeover")
+}
+
+fn sibling_hidden_path(key: &Path, suffix: &str) -> PathBuf {
     let parent = key.parent().unwrap_or_else(|| Path::new("."));
     let name = key.file_name().unwrap_or_default();
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
-    lock_name.push(".lock");
+    lock_name.push(suffix);
     parent.join(lock_name)
 }
 
@@ -162,6 +311,7 @@ pub(crate) fn coordination_path_for(key: &Path) -> PathBuf {
 pub(crate) struct SessionFileLock {
     file: Option<FileLock>,
     coordination_path: PathBuf,
+    owner_path: Option<PathBuf>,
 }
 
 impl SessionFileLock {
@@ -173,8 +323,29 @@ impl SessionFileLock {
             FileLock::try_acquire_exclusive(lock_path_for(key))?.map(|file| Self {
                 file: Some(file),
                 coordination_path,
+                owner_path: None,
             }),
         )
+    }
+
+    pub(crate) fn try_acquire_for_lease(
+        key: &Path,
+        owner: &SessionLeaseOwner,
+    ) -> io::Result<Option<Self>> {
+        let coordination_path = coordination_path_for(key);
+        let _coordination =
+            FileLock::acquire_with_timeout(&coordination_path, Duration::from_secs(5))?;
+        let Some(file) = FileLock::try_acquire_exclusive(lock_path_for(key))? else {
+            return Ok(None);
+        };
+        let owner_path = owner_path_for(key);
+        // 已拿到 sidecar 锁，旧元数据必然来自死进程；直接覆盖。
+        write_private_json(&owner_path, &owner.to_json())?;
+        Ok(Some(Self {
+            file: Some(file),
+            coordination_path,
+            owner_path: Some(owner_path),
+        }))
     }
 }
 
@@ -186,6 +357,10 @@ impl Drop for SessionFileLock {
             // 内核仍会释放锁，下一次获取此会话锁时可以回收文件。
             return;
         };
+        // 先删持有者元数据，再释放 sidecar：新写者不会看到我们的旧元数据。
+        if let Some(owner_path) = self.owner_path.take() {
+            let _ = std::fs::remove_file(owner_path);
+        }
         if let Some(file) = self.file.take() {
             let path = file.path().to_path_buf();
             // Windows 也要在关闭锁文件句柄后才能清理。
@@ -222,5 +397,29 @@ mod tests {
             }
             assert!(results.into_iter().all(|result| result.is_ok()));
         });
+    }
+
+    #[test]
+    fn owner_metadata_is_private_and_removed_on_drop() {
+        let directory =
+            std::env::temp_dir().join(format!("kiana-lease-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("session.jsonl");
+        let lease = SessionWriterLease::acquire_with_session(&path, "s-1").unwrap();
+        let owner_path = owner_path_for(&lease.key());
+        let owner = is_busy_with_owner(&path).expect("busy");
+        assert_eq!(owner.pid, std::process::id());
+        assert_eq!(owner.session_id.as_deref(), Some("s-1"));
+        assert!(owner_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&owner_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(lease);
+        assert!(is_busy_with_owner(&path).is_none());
+        assert!(!owner_path.exists());
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -125,6 +125,7 @@ impl Edit {
 
 impl Ui {
     pub(super) fn edit_plan(&mut self) -> Result<(), String> {
+        self.ensure_writable()?;
         if !self.session.plan_state().plan_mode {
             self.session.enter_plan_mode().map_err(|e| e.to_string())?
         }
@@ -146,6 +147,7 @@ impl Ui {
             self.plan_editor = None;
             self.notice = "已放弃本次修改".into()
         } else if is("ctrl+s") {
+            self.ensure_writable()?;
             if edit.text.rejected {
                 return Err(Editor::TOO_LONG.into());
             }
@@ -170,6 +172,10 @@ impl Ui {
         Ok(())
     }
     pub(super) fn approve_plan(&mut self) {
+        if let Err(error) = self.ensure_writable() {
+            self.notice = error;
+            return;
+        }
         let session = self.session.clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
