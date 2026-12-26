@@ -57,13 +57,13 @@ git push origin origin/dev:refs/heads/master
 | 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
 | 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
 | 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
-| 推送前 | `python3 scripts/precheck.py` | 按 `scripts/precheck.json` 挑检查。改的文档、工作流或脚本有 Rust 测试读它时，也会跑那条测试。`--fast` 只跑不用编译的 |
+| 推送前 | `python3 scripts/precheck.py --fast` | 任务分支推送钩子只要求快档；编译、全量测试和 Windows/macOS 检查由任务分支 PR 的 CI 跑，全绿才能合入 `dev`。直推 `dev`/`release` 仍跑全量 `precheck.py` |
 | 提 issue | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE) | 缺陷报告、功能建议、开发任务三种。GitHub 只用默认分支上的模板 |
 | 大功能做完 | `python3 scripts/release.py bump minor` | 改好所有版本号和更新说明，合进 `dev` 变绿后[自动发布](13-release-and-compatibility.md#自动发布功能版) |
 | 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
 | 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
 
-推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；改动需要的检查必须在同样的文件内容上跑过。读不到 CI 状态时会提醒，但不拦。
+推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
 
 `gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
 

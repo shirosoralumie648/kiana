@@ -16,7 +16,7 @@
 | R08 | 改协议时，格式文件、三个 SDK 和说明一起改，旧客户端还要能用 | `protocol/**` `sdks/**` `crates/kiana-protocol/**` | `scripts/check_work_command_map.py` `scripts/check_work_structured_errors.py` | 推送前、CI |
 | R09 | 新增 `KIANA_` 变量要登记，公开的还要更新 `kiana doctor --env` 快照 | `crates/*/src/**/*.rs` | `scripts/check_settings_lists.py` `crates/kiana-config/tests/env_registry.rs` | 推送前、CI |
 | R10 | 改设置后，两份配置格式文件一起更新 | `crates/kiana-config/src/settings/**` `schemas/settings.schema.json` `crates/kiana-coding-agent/tests/golden/config_schema.json` | `scripts/check_settings_lists.py` `crates/kiana-coding-agent/tests/config_settings_cli.rs` | 推送前、CI |
-| R11 | 推送前跑完改动需要的检查 | `**` | `scripts/precheck.py` | 推送前 |
+| R11 | 推送前跑快档自查；任务分支的编译档和全量测试在 PR 的 CI 跑，直推 dev、release、master 仍需本地跑完 | `**` | `scripts/precheck.py` `scripts/check_dev_rules.py` | 推送前、CI |
 | R12 | 共享分支红着时只推修复 | `**` | `scripts/gate_status.py` | 推送前 |
 | R13 | 提交说明写跑过什么、没试什么，修问题要有反证 | `**` | `scripts/commit_record.py` | 推送前 |
 | R14 | 放宽检查要写原因、谁同意、哪天到期 | `scripts/**` `.github/**` `.config/**` `deny.toml` `crates/**/tests/**` | `scripts/commit_record.py` | 推送前 |

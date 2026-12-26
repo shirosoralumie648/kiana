@@ -78,7 +78,7 @@ class DevRules(unittest.TestCase):
 
     def test_rules_must_point_at_checks_that_exist_and_run(self):
         self.assertIn("不存在", self.errors(devloop.RULES, "scripts/check_i18n_catalog.py", "scripts/check_gone.py"))
-        self.assertIn("写着在 CI 跑", self.errors(devloop.RULES, "`scripts/precheck.py` | 推送前 |", "`scripts/precheck.py` | 推送前、CI |"))
+        self.assertIn("写着在 CI 跑", self.errors(devloop.RULES, "`scripts/commit_record.py` | 推送前 |", "`scripts/commit_record.py` | 推送前、CI |"))
         # CI names script tests by pattern. A test elsewhere does not run just because its name fits.
         self.assertIn("写着在 CI 跑", self.errors(devloop.RULES, "`scripts/test_release.py` `scripts/test_release_auto.py`",
                                                "`evals/suites/engineering/heldout/ablation/test_execute.py`"))
