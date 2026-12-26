@@ -548,3 +548,323 @@ async fn worktree_carry_trust_and_sweep() {
         })
         .await;
 }
+
+fn git_commit(path: &Path, message: &str) {
+    git(
+        path,
+        &[
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+fn fixture_with_submodule() -> (tempfile::TempDir, PathBuf) {
+    let repo = tempfile::tempdir().unwrap();
+    let base = repo.path().canonicalize().unwrap();
+    let sub_src = base.join("sub-origin");
+    fs::create_dir(&sub_src).unwrap();
+    git(&sub_src, &["init", "-q"]);
+    fs::write(sub_src.join("tracked.txt"), "base\n").unwrap();
+    git(&sub_src, &["add", "--", "tracked.txt"]);
+    git_commit(&sub_src, "sub base");
+
+    let root = base.join("parent");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_src.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    fs::write(root.join("ordinary.txt"), "root base\n").unwrap();
+    git(&root, &["add", "--", "ordinary.txt", ".gitmodules"]);
+    git_commit(&root, "parent base");
+    (repo, root)
+}
+
+async fn assert_submodule_carry_refused(
+    root: &Path,
+    sub_dirty_paths: &[&str],
+    expected_untracked: &[&str],
+    name: &str,
+) {
+    let runner = SystemGitRunner::default();
+    let settings = GitWorktreeSettings::default();
+    let cancel = CancellationToken::new();
+    let manager = ManagedWorktrees::open(root, &runner, &settings).unwrap();
+    let source_tracked = fs::read(root.join("sub/tracked.txt")).unwrap();
+
+    // Also change a parent file so the old bug produced partial success.
+    fs::write(root.join("ordinary.txt"), "parent dirty\n").unwrap();
+    let before = git(
+        root,
+        &["status", "--porcelain=v1", "--ignore-submodules=none"],
+    );
+
+    let error = manager
+        .create_with_options(
+            Some(name),
+            0,
+            CreateWorktreeOptions {
+                carry_dirty: true,
+                retained: false,
+            },
+            &cancel,
+        )
+        .await
+        .expect_err("dirty submodule must refuse --carry-dirty");
+    assert!(error.contains("sub"), "unexpected error: {error}");
+    assert!(
+        error.contains("uncommitted"),
+        "error should explain uncommitted submodule changes: {error}"
+    );
+    for relative in sub_dirty_paths {
+        assert!(
+            root.join("sub").join(relative).exists(),
+            "source change {relative} must stay untouched"
+        );
+    }
+    for relative in expected_untracked {
+        assert!(root.join("sub").join(relative).is_file());
+    }
+    assert_eq!(
+        fs::read(root.join("sub/tracked.txt")).unwrap(),
+        source_tracked
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("ordinary.txt")).unwrap(),
+        "parent dirty\n"
+    );
+    assert_eq!(
+        git(
+            root,
+            &["status", "--porcelain=v1", "--ignore-submodules=none"]
+        ),
+        before,
+        "source git state must not change"
+    );
+    assert!(
+        !root.join(".kiana/worktrees").join(name).exists(),
+        "temporary worktree directory must be rolled back"
+    );
+    assert!(
+        git(root, &["branch", "--list", &format!("kiana/{name}")])
+            .trim()
+            .is_empty(),
+        "temporary branch must be rolled back"
+    );
+    assert!(
+        !root
+            .join(format!(".kiana/worktrees/ownership/{name}.json"))
+            .exists(),
+        "no ownership record should remain"
+    );
+}
+
+#[tokio::test]
+async fn carry_dirty_refuses_dirty_submodules_without_losing_source_changes() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // 1. Only tracked file modified inside the submodule.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/tracked.txt"), "modified\n").unwrap();
+                assert_submodule_carry_refused(&root, &["tracked.txt"], &[], "only-tracked").await;
+            }
+            // 2. Only untracked file added inside the submodule.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/untracked.txt"), "new\n").unwrap();
+                assert_submodule_carry_refused(
+                    &root,
+                    &["untracked.txt"],
+                    &["untracked.txt"],
+                    "only-untracked",
+                )
+                .await;
+            }
+            // 3. Both tracked modification and untracked file inside the submodule.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/tracked.txt"), "modified again\n").unwrap();
+                fs::write(root.join("sub/untracked.txt"), "new too\n").unwrap();
+                assert_submodule_carry_refused(
+                    &root,
+                    &["tracked.txt", "untracked.txt"],
+                    &["untracked.txt"],
+                    "both-dirty",
+                )
+                .await;
+            }
+            // 4. Staged-only modification inside the submodule is also refused.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/tracked.txt"), "staged sub\n").unwrap();
+                git(&root.join("sub"), &["add", "--", "tracked.txt"]);
+                assert_submodule_carry_refused(&root, &["tracked.txt"], &[], "staged-sub").await;
+            }
+            // 5. Cancellation leaves source files intact and cleans temporary state.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/untracked.txt"), "keep\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let cancel = CancellationToken::new();
+                cancel.cancel();
+                assert!(
+                    manager
+                        .create_with_options(
+                            Some("cancelled-carry"),
+                            0,
+                            CreateWorktreeOptions {
+                                carry_dirty: true,
+                                retained: false,
+                            },
+                            &cancel,
+                        )
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("sub/untracked.txt")).unwrap(),
+                    "keep\n"
+                );
+                assert!(!root.join(".kiana/worktrees/cancelled-carry").exists());
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn carry_dirty_allows_clean_submodule_gitlink_change_and_parent_only_changes() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // Clean submodule + parent dirty changes -> full carry succeeds.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("ordinary.txt"), "parent changed\n").unwrap();
+                fs::write(root.join("added.txt"), "parent untracked\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let entry = manager
+                    .create_with_options(
+                        Some("clean-sub"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect("clean submodule must not be rejected");
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "parent changed\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("added.txt")).unwrap(),
+                    "parent untracked\n"
+                );
+            }
+
+            // Only committed gitlink pointer change (submodule worktree itself is clean).
+            for staged in [false, true] {
+                let (_repo, root) = fixture_with_submodule();
+                // Make a real new commit inside the submodule, worktree stays clean.
+                git(
+                    &root.join("sub"),
+                    &[
+                        "-c",
+                        "user.email=fixture@example.test",
+                        "-c",
+                        "user.name=Fixture",
+                        "commit",
+                        "-q",
+                        "--allow-empty",
+                        "-m",
+                        "sub advance",
+                    ],
+                );
+                if staged {
+                    git(&root, &["add", "--", "sub"]);
+                }
+                fs::write(root.join("ordinary.txt"), "parent with gitlink\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let name = if staged {
+                    "gitlink-staged"
+                } else {
+                    "gitlink-unstaged"
+                };
+                let entry = manager
+                    .create_with_options(
+                        Some(name),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect("gitlink pointer change must not be treated as dirty submodule");
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "parent with gitlink\n"
+                );
+            }
+
+            // Pure parent-only dirty changes on a repo with an uninitialized submodule entry.
+            {
+                let (repo, root) = fixture_with_submodule();
+                let sub_origin = repo.path().join("sub-origin");
+                fs::remove_dir_all(root.join("sub")).unwrap();
+                assert!(sub_origin.exists());
+                fs::write(root.join("ordinary.txt"), "only parent\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let entry = manager
+                    .create_with_options(
+                        Some("uninit-sub"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect("uninitialized submodule has no local changes to carry");
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "only parent\n"
+                );
+            }
+        })
+        .await;
+}

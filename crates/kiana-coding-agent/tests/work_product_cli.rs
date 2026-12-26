@@ -1012,3 +1012,99 @@ fn default_work_home_reopens_the_same_workspace_without_a_session_selector() {
     code(&same, 0);
     assert!(String::from_utf8_lossy(&same.stdout).contains("Review parser"));
 }
+
+fn run_git(cwd: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn worktree_create_carry_dirty_reports_uncarried_submodule_changes_in_cli_and_json() {
+    let workspace = Workspace::new();
+    let root = &workspace.cwd;
+    run_git(root, &["init", "-q"]);
+    fs::write(root.join("ordinary.txt"), "base\n").unwrap();
+    run_git(root, &["add", "ordinary.txt"]);
+    run_git(root, &["commit", "-qm", "base"]);
+    let sub_origin = workspace.root().join("sub-origin");
+    fs::create_dir(&sub_origin).unwrap();
+    run_git(&sub_origin, &["init", "-q"]);
+    fs::write(sub_origin.join("tracked.txt"), "sub base\n").unwrap();
+    run_git(&sub_origin, &["add", "tracked.txt"]);
+    run_git(&sub_origin, &["commit", "-qm", "sub base"]);
+    run_git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_origin.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    fs::write(root.join("ordinary.txt"), "parent dirty\n").unwrap();
+
+    // Dirty tracked file in submodule -> CLI and JSON both report not carried and non-zero exit.
+    fs::write(root.join("sub/tracked.txt"), "sub dirty\n").unwrap();
+    let failed = workspace.run(&["worktree", "create", "dirtysub", "--carry-dirty", "--json"]);
+    code(&failed, 1);
+    let body = json_output(&failed);
+    assert_eq!(body["created"], false);
+    assert_eq!(body["carriedDirty"], false);
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("sub"),
+        "json error should name submodule path: {body}"
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("sub"),
+        "stderr should name submodule path"
+    );
+    assert!(root.join("sub/tracked.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(root.join("sub/tracked.txt")).unwrap(),
+        "sub dirty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("ordinary.txt")).unwrap(),
+        "parent dirty\n"
+    );
+    assert!(!root.join(".kiana/worktrees/dirtysub").exists());
+
+    // Plain text CLI also fails clearly.
+    let failed_text = workspace.run(&["worktree", "create", "dirtysub", "--carry-dirty"]);
+    code(&failed_text, 1);
+    assert!(String::from_utf8_lossy(&failed_text.stderr).contains("sub"));
+    assert!(!root.join(".kiana/worktrees/dirtysub").exists());
+
+    // Clean the submodule -> full carry succeeds and JSON reports carriedDirty: true.
+    fs::write(root.join("sub/tracked.txt"), "sub base\n").unwrap();
+    let ok = workspace.run(&["worktree", "create", "cleansub", "--carry-dirty", "--json"]);
+    code(&ok, 0);
+    let created = json_output(&ok);
+    assert_eq!(created["created"], true);
+    assert_eq!(created["carriedDirty"], true);
+    let target = root.join(created["path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(target.join("ordinary.txt")).unwrap(),
+        "parent dirty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("sub/tracked.txt")).unwrap(),
+        "sub base\n"
+    );
+}

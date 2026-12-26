@@ -604,6 +604,8 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 `kiana worktree create [name] [--carry-dirty] [--json]`、`list [--json]`、`remove <name> [--force] [--delete-branch] [--json]`、`sweep [--dry-run] [--force] [--json]` 管理项目工作树。主命令的 `--worktree[=<name>]` 会在启动前选择工作树。
 
+`--carry-dirty` 把源仓库的已暂存、未暂存补丁和非忽略未跟踪文件带进新工作树，并保留干净的子模块索引指针变更，但**不复制子模块内部的未提交改动**。复制前若发现任何已初始化子模块有未提交或未跟踪文件，创建会直接报错中止（错误信息列出子模块相对路径，并提示先在子模块内提交或 `git stash`，或不带 `--carry-dirty` 重试），同时回滚已创建的临时 worktree、分支和记录，源目录文件保持不变。仅变更已提交的 gitlink 指针、干净子模块、未初始化子模块和纯父仓库改动都可以正常创建。`--json` 下成功返回 `"created": true` 与 `"carriedDirty": true|false`；创建失败返回非零退出码，stdout 输出 `{"carriedDirty":false,"created":false,"error":"..."}`，stderr 输出 `Error: ...`，不会把未完整携带误报成成功。
+
 ### `kiana telemetry`
 
 `kiana telemetry show` 查看待发送的产品事件，`clear` 丢弃队列。用 `kiana config set telemetry.product true|false` 修改开关。

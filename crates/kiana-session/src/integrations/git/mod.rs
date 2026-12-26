@@ -37,6 +37,8 @@ pub enum GitError {
     InvalidOutput(&'static str),
     #[error("Not a git repository")]
     NotARepository,
+    #[error("{0}")]
+    SubmoduleDirty(String),
     #[error(transparent)]
     Repository(#[from] GitRepoError),
 }
