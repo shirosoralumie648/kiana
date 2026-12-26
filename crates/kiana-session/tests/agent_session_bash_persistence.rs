@@ -780,7 +780,11 @@ async fn run_chunks(chunks: Vec<Vec<u8>>) -> (String, String, Option<String>) {
         }
     });
     harness.cleanup();
-    (result.output, streamed, recorded)
+    (
+        strip_elapsed_note(&result.output),
+        streamed,
+        recorded.map(|text| strip_elapsed_note(&text)),
+    )
 }
 
 /// TS: "strips a color reset split inside its parameters"

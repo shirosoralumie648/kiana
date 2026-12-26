@@ -157,6 +157,36 @@ pub fn get_tool_result(harness: &Harness, tool_name: &str) -> ToolResultMessage 
         .unwrap_or_else(|| panic!("No {tool_name} tool result"))
 }
 
+/// 去掉命令运行超过 1 秒时追加的 `Command took X.X seconds`，避免慢机器上精确断言失败。
+pub fn strip_elapsed_note(text: &str) -> String {
+    if is_elapsed_note(text) {
+        return String::new();
+    }
+    let marker = "\n\nCommand took ";
+    if let Some(index) = text.rfind(marker)
+        && is_elapsed_note(&text[index + 2..])
+    {
+        return text[..index].to_string();
+    }
+    text.to_string()
+}
+
+fn is_elapsed_note(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("Command took ") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(" seconds") else {
+        return false;
+    };
+    let Some((seconds, tenths)) = rest.split_once('.') else {
+        return false;
+    };
+    !seconds.is_empty()
+        && seconds.bytes().all(|byte| byte.is_ascii_digit())
+        && tenths.len() == 1
+        && tenths.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// 最小资源加载器（`createTestResourceLoader`）。
 pub struct TestResourceLoader {
     extensions: Mutex<LoadExtensionsResult>,

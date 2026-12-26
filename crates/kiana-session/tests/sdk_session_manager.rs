@@ -13,7 +13,7 @@ use session_support::{empty_loader, run, sdk_fixture};
 fn tool_output_text(
     result: &kiana_agent_core::types::AgentToolResult<serde_json::Value>,
 ) -> String {
-    result
+    let text = result
         .content
         .iter()
         .filter_map(|block| match block {
@@ -21,7 +21,8 @@ fn tool_output_text(
             _ => None,
         })
         .collect::<Vec<_>>()
-        .join("")
+        .join("");
+    crate::common::strip_elapsed_note(&text)
 }
 
 #[tokio::test]

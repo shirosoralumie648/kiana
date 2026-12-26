@@ -16,6 +16,8 @@ use kiana_tools::bash_executor::{BashExecutorOptions, execute_bash_with_operatio
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::search_shell_test_support::strip_elapsed_note;
+
 const GOLDEN: &str = include_str!("fixtures/primitives/bash.golden.json");
 
 struct ScriptedOps {
@@ -103,8 +105,13 @@ async fn matches_the_ts_golden_samples() {
         .await
         .unwrap_or_else(|error| panic!("{name}: {error}"));
 
+        let stripped_output = strip_elapsed_note(&result.output);
+        let normalized_output = match &result.full_output_path {
+            Some(path) => stripped_output.replace(path.as_str(), "<full-output-path>"),
+            None => stripped_output,
+        };
         assert_eq!(
-            result.output,
+            normalized_output,
             case["output"].as_str().expect("output"),
             "{name}"
         );
@@ -135,6 +142,9 @@ async fn matches_the_ts_golden_samples() {
                 .expect("hasFullOutputPath"),
             "{name}"
         );
+        if let Some(path) = &result.full_output_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -188,7 +198,7 @@ async fn cancellation_keeps_partial_output_and_drops_the_exit_code() {
 
     assert!(result.cancelled);
     assert_eq!(result.exit_code, None);
-    assert_eq!(result.output, "partial\n");
+    assert_eq!(strip_elapsed_note(&result.output), "partial\n");
 }
 
 #[tokio::test]
@@ -228,14 +238,14 @@ async fn errors_are_swallowed_after_cancellation() {
 
     assert!(result.cancelled);
     assert_eq!(result.exit_code, None);
-    assert_eq!(result.output, "before\n");
+    assert_eq!(strip_elapsed_note(&result.output), "before\n");
 }
 
 #[tokio::test]
 async fn byte_limit_truncation_keeps_the_tail() {
     let mut payload = Vec::new();
-    for _ in 0..6000 {
-        payload.extend_from_slice(b"0123456789\n");
+    for index in 0..6000 {
+        payload.extend_from_slice(format!("{index:010}\n").as_bytes());
     }
     let operations = ScriptedOps {
         chunks: vec![payload],
@@ -249,11 +259,130 @@ async fn byte_limit_truncation_keeps_the_tail() {
 
     assert!(result.truncated);
     assert!(result.output.len() <= 50 * 1024);
-    assert!(result.output.ends_with("0123456789"));
+    assert!(result.output.contains("0000005999"));
+    assert!(!result.output.contains("0000000000"));
     assert!(result.full_output_path.is_some());
     if let Some(path) = &result.full_output_path {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[tokio::test]
+async fn cleans_ansi_progress_and_repeated_lines_for_the_model() {
+    let raw = concat!(
+        "\x1b[31mred\x1b[0m\r\n",
+        "progress 10%\rprogress 100%\n",
+        "repeat\nrepeat\nrepeat\n",
+        "中文 😀\n第二行\n",
+    );
+    let streamed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&streamed);
+    let on_chunk: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |chunk: &str| {
+        sink.lock().expect("lock").push(chunk.to_string());
+    });
+    let operations = ScriptedOps {
+        chunks: vec![raw.as_bytes().to_vec()],
+        exit_code: Some(0),
+        error: None,
+        cancel_signal: false,
+    };
+    let result = execute_bash_with_operations(
+        "cmd",
+        "/tmp",
+        &operations,
+        Some(BashExecutorOptions {
+            on_chunk: Some(on_chunk),
+            signal: None,
+        }),
+    )
+    .await
+    .expect("bash");
+
+    assert_eq!(
+        strip_elapsed_note(&result.output),
+        "red\nprogress 100%\nrepeat (repeated 3 times)\n中文 😀\n第二行\n"
+    );
+    assert!(
+        !result
+            .output
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    );
+    // 流式回调给界面：不合并重复行，但进度条也只留最后状态。
+    assert_eq!(
+        streamed.lock().expect("lock").concat(),
+        "red\nprogress 100%\nrepeat\nrepeat\nrepeat\n中文 😀\n第二行\n"
+    );
+    assert!(result.full_output_path.is_none());
+}
+
+#[tokio::test]
+async fn raw_output_file_preserves_ansi_and_carriage_returns() {
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    for index in 0..2500 {
+        let line = format!("\x1b[32mline-{index:05}\x1b[0m\r\n");
+        if index < 1250 {
+            first.extend_from_slice(line.as_bytes());
+        } else {
+            second.extend_from_slice(line.as_bytes());
+        }
+    }
+    assert!(first.len() < 50 * 1024);
+    let operations = ScriptedOps {
+        chunks: vec![first, second],
+        exit_code: Some(0),
+        error: None,
+        cancel_signal: false,
+    };
+    let result = execute_bash_with_operations("cmd", "/tmp", &operations, None)
+        .await
+        .expect("bash");
+
+    assert!(result.truncated);
+    assert!(result.output.contains("line-02499"));
+    assert!(!result.output.contains("line-00000"));
+    assert!(
+        !result
+            .output
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    );
+    let path = result.full_output_path.expect("raw output path");
+    let full = std::fs::read_to_string(&path).expect("read raw output");
+    assert!(full.starts_with("\x1b[32mline-00000\x1b[0m\r\n"));
+    assert!(full.ends_with("\x1b[32mline-02499\x1b[0m\r\n"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn binary_output_is_replaced_with_a_notice_and_raw_file_kept() {
+    let raw = vec![0u8, 65, 1, 66, 9, 67];
+    let operations = ScriptedOps {
+        chunks: vec![raw.clone()],
+        exit_code: Some(0),
+        error: None,
+        cancel_signal: false,
+    };
+    let result = execute_bash_with_operations("cmd", "/tmp", &operations, None)
+        .await
+        .expect("bash");
+
+    let path = result.full_output_path.expect("raw output path");
+    assert_eq!(
+        strip_elapsed_note(&result.output),
+        format!(
+            "Binary output (6B) was not shown as text. Full output was saved to {path}; open that file to inspect it."
+        )
+    );
+    assert!(
+        !result
+            .output
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    );
+    assert_eq!(std::fs::read(&path).expect("read raw output"), raw);
+    let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]
@@ -346,8 +475,39 @@ async fn plain_abort_and_timeout_are_still_swallowed_after_cancellation() {
 
         assert!(result.cancelled);
         assert_eq!(result.exit_code, None);
-        assert_eq!(result.output, "partial\n");
+        assert_eq!(strip_elapsed_note(&result.output), "partial\n");
     }
+}
+
+#[tokio::test]
+async fn slow_commands_report_elapsed_time() {
+    struct SlowOps;
+
+    impl BashOperations for SlowOps {
+        fn exec<'a>(
+            &'a self,
+            _command: &'a str,
+            _cwd: &'a str,
+            options: BashExecOptions<'a>,
+        ) -> BoxFuture<'a, Result<BashExecResult, Box<dyn Error + Send + Sync>>> {
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            (options.on_data)(b"slow\n");
+            Box::pin(async {
+                Ok(BashExecResult {
+                    exit_code: Some(0),
+                    execution_status: None,
+                    diagnostics: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let result = execute_bash_with_operations("cmd", "/tmp", &SlowOps, None)
+        .await
+        .expect("bash");
+    assert!(result.output.starts_with("slow\n\n\nCommand took "));
+    assert!(result.output.ends_with(" seconds"));
+    assert_eq!(strip_elapsed_note(&result.output), "slow\n");
 }
 
 /// `execute_bash_with_operations` 把 `BashExecResult.execution_status` 原样复制到

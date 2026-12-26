@@ -59,7 +59,7 @@
 //!   `read`、`write`、`grep`、`find`、`ls`。
 //! - 共享基础设施：`definition`（两份表示的适配）、`file_mutation_queue`（同一
 //!   realpath 的文件变更串行化）、`output_accumulator`（bash 输出的有界缓冲与临时
-//!   文件）、`truncate`（行/字节双上限截断）、`path_utils`（路径解析与 macOS 变体
+//!   文件）、`output_clean`（写入模型历史前的输出清理与用时文案）、`truncate`（行/字节双上限截断）、`path_utils`（路径解析与 macOS 变体
 //!   回退）、`render_utils`（TUI 通用格式化）、`bash_executor`（`executeBash` 的
 //!   流式执行器）。
 //! - 注册与展示：`index`（工具名、按名创建、coding/read-only/all 三组集合）、
@@ -115,8 +115,9 @@
 //!   `create_all_*` 含。这是照抄 TS 的既有不一致，`tests/index.rs` 与
 //!   `default_tools_setting` 测试依赖它，不要“顺手修正”。
 //! - `renderers` 不在 crate 根的重导出面上，`index::*` 也不包含它。
-//! - `bash_executor` 与 `bash` 工具的输出处理语义不同（前者逐块清理 ANSI/二进制，
-//!   后者保留原始字节供渲染阶段解释），不要把两者合并。
+//! - `bash_executor` 与 `bash` 工具的输出处理语义不同（前者逐块清理 ANSI/二进制并保留
+//!   原文到临时文件，后者保留原始字节供渲染阶段解释，只在写入模型历史时经
+//!   `output_clean` 清理），不要把两者合并。
 //! - 大量行为以“保持当前稳定契约”为准，而不是以更符合 Rust 直觉的实现为准；遇到
 //!   看起来奇怪的量纲、排序或错误文案，先查对应模块的“忠实度/已知偏差”说明（改动需同步测试）。
 //!
@@ -148,6 +149,7 @@ pub mod lsp;
 pub mod notebook;
 pub mod notebook_edit;
 pub mod output_accumulator;
+mod output_clean;
 pub mod path_utils;
 pub mod pdf;
 pub mod powershell;

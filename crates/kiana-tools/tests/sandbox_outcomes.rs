@@ -129,7 +129,10 @@ async fn abort_after_the_command_started_warns_about_unconfirmed_execution() {
 #[tokio::test]
 async fn plain_timeout_and_abort_messages_are_unchanged() {
     let timeout = run_bash_protocol("timeout:2").await;
-    assert_eq!(timeout, "Command timed out after 2 seconds");
+    assert_eq!(
+        timeout,
+        "Command timed out after 2 seconds\n\nIncrease the timeout parameter or run the command in the background (background=true) if it needs more time."
+    );
     let aborted = run_bash_protocol("aborted").await;
     assert_eq!(aborted, "Command aborted");
 }
