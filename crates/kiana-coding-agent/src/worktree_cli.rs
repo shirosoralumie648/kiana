@@ -403,6 +403,15 @@ pub(crate) async fn run_at(
             0
         }
         Err((code, error)) => {
+            if args.first().map(String::as_str) == Some("create")
+                && args.iter().any(|arg| arg == "--json")
+            {
+                output.write_line_stdout(&kiana_json::js_object::stringify(&json!({
+                    "created": false,
+                    "carriedDirty": false,
+                    "error": &error,
+                })));
+            }
             output.write_line_stderr(&format!("Error: {error}"));
             if code == 5 {
                 output.write_line_stderr(HELP);
@@ -457,7 +466,7 @@ async fn execute(
             .await
             .map_err(runtime)?;
         return Ok((
-            json!({"name": entry.id, "path": relative_path(&entry), "branch": entry.branch, "created": created, "repoRoot": "."}),
+            json!({"name": entry.id, "path": relative_path(&entry), "branch": entry.branch, "created": created, "carriedDirty": carry && created, "repoRoot": "."}),
             json_output,
         ));
     }

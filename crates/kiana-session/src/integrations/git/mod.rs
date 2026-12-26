@@ -11,7 +11,8 @@ pub use info::{
     current_branch, default_branch, git_user_name, merge_base_with_head, recent_commits,
 };
 pub use process::{
-    DEFAULT_GIT_TIMEOUT, GIT_OUTPUT_LIMIT_BYTES, GitOutput, GitRunner, SystemGitRunner,
+    DEFAULT_GIT_TIMEOUT, GIT_OUTPUT_LIMIT_BYTES, GitOutput, GitRunner, GitStreamSink,
+    SystemGitRunner,
 };
 pub use repo::{GitRepoError, RepositoryIdentity, detect_repository_identity};
 pub use status::{GitStatusSnapshot, collect_git_status_snapshot, format_git_status_prompt};
@@ -37,6 +38,8 @@ pub enum GitError {
     InvalidOutput(&'static str),
     #[error("Not a git repository")]
     NotARepository,
+    #[error("{0}")]
+    SubmoduleDirty(String),
     #[error(transparent)]
     Repository(#[from] GitRepoError),
 }
