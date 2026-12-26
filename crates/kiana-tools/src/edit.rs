@@ -408,18 +408,16 @@ fn check_edit_gate(
     read_state: &ReadScope,
     real_path: &Path,
     display_path: &str,
-) -> Result<Option<ReadRecord>, AgentToolError> {
+) -> Result<(Option<ReadRecord>, Option<String>), AgentToolError> {
     let existing_regular_file = std::fs::metadata(real_path)
         .map(|metadata| metadata.is_file())
         .unwrap_or(false);
     if !existing_regular_file {
-        return Ok(None);
+        return Ok((None, None));
     }
-    verify_edit_baseline(
-        read_state.check_prior_read(real_path),
-        real_path,
-        display_path,
-    )
+    let (prior, content) = read_state.edit_prior_read(real_path).into_parts();
+    let record = verify_edit_baseline(prior, real_path, display_path)?;
+    Ok((record, content))
 }
 
 fn verify_edit_baseline(
@@ -543,8 +541,8 @@ impl ToolDefinitionExecute for EditExecute {
                 }
                 throw_if_aborted()?;
 
-                let record = if remote.is_some() {
-                    None
+                let (mut record, baseline_content) = if remote.is_some() {
+                    (None, None)
                 } else {
                     check_edit_gate(&read_state, &real_path, &path)?
                 };
@@ -556,23 +554,12 @@ impl ToolDefinitionExecute for EditExecute {
                     .read_file(&real_path)
                     .await
                     .map_err(operation_error)?;
-                let record = if remote.is_some() {
-                    verify_edit_baseline(
+                if remote.is_some() {
+                    record = verify_edit_baseline(
                         read_state.check_remote_read(&real_path, &buffer),
                         &real_path,
                         &path,
-                    )?
-                } else {
-                    record
-                };
-                // 读记录检查与本次实际读取之间可能被外部改写：用内容哈希复检一次。
-                if let Some(record) = &record
-                    && fingerprint_bytes(&buffer) != record.content_hash
-                {
-                    return Err(multi_edit_error(MultiEditError::FileChanged {
-                        path: path.clone(),
-                        reason: "content hash changed while the edit was starting".to_string(),
-                    }));
+                    )?;
                 }
                 // WHATWG 非 fatal 解码：非法字节变 U+FFFD；BOM 由下一行的 split_bom
                 // 单独保留，最后原样写回。
@@ -582,6 +569,32 @@ impl ToolDefinitionExecute for EditExecute {
                 let split = split_bom(&raw_content);
                 let original_ending = detect_line_ending(&split.text);
                 let normalized_content = normalize_to_lf(&split.text);
+                // 读记录检查与本次实际读取之间文件可能被外部改写：只 touch（内容哈希
+                // 相同）直接放行；别处变了但目标段在旧基线和当前内容里仍唯一且一致时
+                // 保留外部改动继续改；目标段本身变了才拒绝。
+                let mut external_changed = false;
+                if let Some(record) = &record
+                    && fingerprint_bytes(&buffer) != record.content_hash
+                {
+                    let Some(baseline) = baseline_content.as_deref() else {
+                        return Err(multi_edit_error(MultiEditError::FileChanged {
+                            path: path.clone(),
+                            reason: "content hash changed while the edit was starting".to_string(),
+                        }));
+                    };
+                    if !crate::index::multi_edit::targets_unchanged_in_external_change(
+                        baseline,
+                        &normalized_content,
+                        &edits,
+                    ) {
+                        return Err(multi_edit_error(MultiEditError::FileChanged {
+                            path: path.clone(),
+                            reason: "content changed inside the edit target since it was read"
+                                .to_string(),
+                        }));
+                    }
+                    external_changed = true;
+                }
                 // 新引擎先校验全部 edit（逐 edit 记录策略与真实行号），任一失败都不返回
                 // 可写内容——因此「任一失败该文件零落盘」由类型保证，而不是靠调用顺序。
                 let plan = match plan_file_edits(&path, &normalized_content, &edits) {
@@ -620,10 +633,13 @@ impl ToolDefinitionExecute for EditExecute {
                     throw_if_aborted()?;
                     // 等待用户期间，外部程序可能已改写文件或替换路径。
                     let current_path = resolve_edit_target(&policy, &absolute_path)?;
-                    let current = check_edit_gate(&read_state, &current_path, &path)?;
-                    if real_path != current_path
-                        || record.as_ref().map(|record| record.content_hash)
-                            != current.as_ref().map(|record| record.content_hash)
+                    let current_hash = self
+                        .operations
+                        .read_file(&current_path)
+                        .await
+                        .ok()
+                        .map(|bytes| fingerprint_bytes(&bytes));
+                    if real_path != current_path || current_hash != Some(fingerprint_bytes(&buffer))
                     {
                         return Err(multi_edit_error(MultiEditError::FileChanged {
                             path: path.clone(),
@@ -677,6 +693,9 @@ impl ToolDefinitionExecute for EditExecute {
                     self.diff_presenter.is_some(),
                     fallback,
                 );
+                if external_changed {
+                    result::mark_external_change(&mut result);
+                }
                 crate::lsp::edit_diagnostics::append_diagnostics(
                     self.diagnostics_on_edit.as_ref(),
                     &mut result,
