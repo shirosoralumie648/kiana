@@ -83,6 +83,7 @@ use crate::LocalBoxFuture;
 pub use kiana_config::settings::PlanApprovalChoice;
 
 mod permission_card;
+pub use permission_card::{APPROVAL_PROMPT_CANCELLED_REASON, APPROVAL_UI_UNAVAILABLE_REASON};
 
 /// 扩展 UI 对话框的选项。
 ///
@@ -141,6 +142,8 @@ pub enum PermissionScopeKind {
 pub struct PermissionCardRequest {
     /// 工具名。
     pub tool_name: String,
+    /// 工具是否来自内建工具集；被扩展/宿主覆盖的同名工具参数契约不同。
+    pub builtin: bool,
     /// 完整工具参数（卡片据此渲染命令/diff/域名）。
     pub args: serde_json::Value,
     /// 会话工作目录。
@@ -151,6 +154,10 @@ pub struct PermissionCardRequest {
     pub always_scopes: Vec<PermissionScopeKind>,
     /// 引擎判定的危险动作（危险动作默认聚焦 Reject）。
     pub dangerous: bool,
+    /// 区外只读时可授权会话内复读的目录；None 表示不提供目录级授权。
+    pub read_directory: Option<String>,
+    /// 目标路径出现在用户最近一条输入中（卡片标注「你提到的文件」）。
+    pub read_mentioned: bool,
 }
 
 impl PermissionCardRequest {
@@ -280,6 +287,8 @@ pub enum PermissionCardChoice {
     /// A literal, user-confirmed shell prefix. Only the owning session may
     /// accept it, after rechecking this invocation against the permission engine.
     AllowSessionPrefix(String),
+    /// 本次及本会话内对请求指定目录的只读操作（仅限内建只读工具）。
+    AllowReadDirectory,
     /// 拒绝；`reason` 原样回传给模型。
     Reject {
         /// 用户给出的原因。

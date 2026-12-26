@@ -205,6 +205,7 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 | 工作流定义 | 项目内 `.kiana/workflows/*.yaml` | 已实现 |
 | 工作流 Run、项目快照和检查点 | 用户 agent data 下按 workspace、session、Work UID 派生的存储位置 | 已实现 |
 | 个人团队任务和交付审阅 | `kiana work` 的 F2 进行中、`/tasks` 团队任务、F3 产物、F6 项目 | 已接入团队记录。项目 Work 账本仍用会话命令查询 |
+| 批量只读资料 | `/work batch` 的清单、逐条结果和回执，保存在 workspace 的 agent data 下 `local-fleet/<workspace>/batches/` | 已实现：清单预览、逐条保存、暂停/预算停止、复核与按输入顺序导出 |
 
 旧账本在首次写迁移时转换并留有归档窗口。读取路径投影兼容数据时不会因读取而执行迁移写入。运行时对不确定的已批准操作进入 `NeedsManualReconciliation`，等待人类给出已执行、未执行可重试或放弃的决定。恢复不会把审批记录当成执行回执，也不会静默重放未知副作用。
 
@@ -224,6 +225,7 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 | 交付生命周期 | `/work submit <id>`、`/work verify <id>`、`/work rework <id> [reason]`、`/work close <id>`、`/work archive <id>`、`/work fork <id>` |
 | 审批 | `/work approve <approvalId>`、`/work deny <approvalId> [--reason <text>]` |
 | 项目记忆 | `/work memory`、`/work memory approve <id> confirm`、`/work memory discard <id>` |
+| 批量只读资料（#557） | `/work batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N]`、`/work batch run <batch-id> [--only-failed] [--role <role>]`、`/work batch status <batch-id>`、`/work batch export <batch-id> [path]`、`/work batch pause\|resume <batch-id>`、`/work batch recheck <batch-id> <manifest>` |
 
 准确用法见[项目 Work 命令分派](../../crates/kiana-session/src/panel_commands/work.rs)。headless 行为取决于 `workbench.enabled`。启用 Workbench 后，文本模式只允许读操作，写操作会被拒绝。旧兼容路径下会调用交互 Work handler，仍支持部分写命令，但审批决定及直接接受或拒绝验收始终不可在 headless 完成。命令支持不代表有专用 TUI panel，`PANEL_COMMANDS` 当前将 Work 命令标为 `tui: false`。
 

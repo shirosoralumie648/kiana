@@ -5,22 +5,21 @@ mod confinement;
 mod direct;
 mod pm;
 mod prompt;
+mod provenance;
+mod read_prompt;
 
 use super::*;
-use crate::provenance::{ToolCapture, WorkspaceProvenanceTracker};
+use crate::provenance::ToolCapture;
 use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::agent_loop::ToolHookLease;
+use kiana_extensions::builtins::mcp::tools::report_basis::ReportBasisCheck;
 
-pub(super) struct ProvenanceSink {
-    session_id: String,
-    storage: Option<PathBuf>,
-    tracker: Arc<WorkspaceProvenanceTracker>,
-}
 use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
     ToolArguments,
 };
 use kiana_protocol::result::PermissionDenial;
+pub(super) use provenance::ProvenanceSink;
 
 impl AgentSession {
     /// Resolve tool paths and arguments without keeping the session alive in callbacks.
@@ -64,11 +63,18 @@ impl Core {
             Ok(allow) => allow,
             Err(result) => return Some(result),
         };
+        let mut guarded_args = context.args.get();
+        if parent_tool_call_id.is_none()
+            && let Some(reason) =
+                self.interrupted_repeat_block(&context.tool_call.name, &guarded_args)
+        {
+            return Some(blocked_tool_result(reason));
+        }
 
-        let pre_extension_args = context.args.get();
+        let pre_extension_args = guarded_args.clone();
         let provenance_parent = parent_tool_call_id.clone();
         let extension_result = self
-            .extension_before_tool_call(&context, parent_tool_call_id)
+            .extension_before_tool_call(&context, parent_tool_call_id.clone())
             .await;
         if extension_result
             .as_ref()
@@ -82,10 +88,22 @@ impl Core {
                 return Some(result);
             }
         }
+        if parent_tool_call_id.is_none()
+            && let Some(result) =
+                self.recheck_rewritten_interruption_args(&context, &mut guarded_args)
+        {
+            return Some(result);
+        }
 
         if let Some(result) = self
             .permission_before_tool_call(&context, hook_allow, signal)
             .await
+        {
+            return Some(result);
+        }
+        if parent_tool_call_id.is_none()
+            && let Some(result) =
+                self.recheck_rewritten_interruption_args(&context, &mut guarded_args)
         {
             return Some(result);
         }
@@ -97,6 +115,12 @@ impl Core {
         // Hooks and interactive approval can replace arguments. Reapply the host
         // role ceiling to the final input, even under a permissive tool profile.
         if let Some(reason) = self.check_pm_call(&context) {
+            return Some(blocked_tool_result(reason));
+        }
+        if provenance_parent.is_none()
+            && let Some(reason) =
+                self.record_tool_dispatch(&context.tool_call.id, &context.tool_call.name)
+        {
             return Some(blocked_tool_result(reason));
         }
 
@@ -111,15 +135,27 @@ impl Core {
         extension_result
     }
 
+    /// Recheck the interruption repeat guard after a hook, extension, or approval
+    /// rewrites arguments. Unchanged invocations were already checked and must not
+    /// consume another unknown-operation attempt.
+    fn recheck_rewritten_interruption_args(
+        &self,
+        context: &BeforeToolCallContext,
+        guarded_args: &mut JsonValue,
+    ) -> Option<BeforeToolCallResult> {
+        let args = context.args.get();
+        if args == *guarded_args {
+            return None;
+        }
+        *guarded_args = args.clone();
+        self.interrupted_repeat_block(&context.tool_call.name, &args)
+            .map(blocked_tool_result)
+    }
+
     async fn pre_tool_hook_with_safety_floor(
         &self,
         context: &BeforeToolCallContext,
     ) -> Result<bool, BeforeToolCallResult> {
-        if self.repeated_interrupted_operation(&context.tool_call.name, &context.args.get()) {
-            return Err(blocked_tool_result(
-                "This operation was already completed or may have run before interruption. Do not repeat it. Verify the current result with a read-only check or ask the user.".into(),
-            ));
-        }
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
         if let Some(reason) = self.outer_tool_confinement_refusal(&request) {
             return Err(blocked_tool_result(reason));
@@ -175,237 +211,22 @@ impl Core {
         }
     }
 
-    /// 为当前会话构造宿主签发的溯源上下文（绝不信任模型工具参数中的身份字段）。
-    fn host_provenance_context(
-        &self,
-        tool_name: &str,
-        tool_call_id: &str,
-        parent_tool_call_id: Option<&str>,
-    ) -> crate::provenance::ProvenanceContext {
-        let session_id = self.session_id();
-        let work_uid = self
-            .active_work_id()
-            .and_then(|work_id| self.known_work_uid(work_id))
-            .or_else(|| {
-                lock(&self.last_context_revision)
-                    .as_ref()
-                    .and_then(|revision| revision.work_uid.clone())
-            });
-        let run_id = self.active_work_run_id().unwrap_or_else(|| {
-            format!("{session_id}:{}", self.run_sequence.load(Ordering::SeqCst))
-        });
-        let agent_id = match parent_tool_call_id {
-            Some(parent) => format!("subagent:{parent}"),
-            None => format!("session:{session_id}"),
-        };
-        crate::provenance::ProvenanceContext {
-            space_id: None,
-            session_id: Some(session_id),
-            work_uid,
-            run_id: Some(run_id),
-            agent_id: Some(agent_id),
-            task_id: None,
-            workflow_node_id: None,
-            tool_name: Some(tool_name.to_owned()),
-            tool_call_id: Some(tool_call_id.to_owned()),
-            decision_id: None,
-            evidence_id: None,
-            worktree_id: None,
-        }
-    }
-
-    /// 获取当前工作区的溯源跟踪器；严格遵守 Ephemeral 零落盘约束。
-    fn provenance_tracker_for(
-        &self,
-        workdir: &Path,
-    ) -> Arc<crate::provenance::WorkspaceProvenanceTracker> {
-        let persisted = self.with_session(SessionManager::is_persisted)
-            && self.settings_manager.get_credentials_store()
-                != kiana_config::settings::schema::CredentialsStoreMode::Ephemeral
-            && !crate::provenance::is_ephemeral_env();
-        let storage = persisted.then(|| {
-            let state_dir = self
-                .continuity
-                .as_ref()
-                .map(|continuity| continuity.options().state_dir.clone())
-                .unwrap_or_else(|| self.settings_manager.agent_dir().join("continuity"));
-            crate::provenance::FileProvenanceLedger::default_storage_path(&state_dir, workdir)
-        });
-        let session_id = self.session_id();
-        let mut current = lock(&self.provenance_sink);
-        if let Some(sink) = current.as_ref()
-            && sink.session_id == session_id
-            && sink.storage == storage
-            && sink.tracker.workdir() == workdir
-        {
-            return sink.tracker.clone();
-        }
-        let tracker = match &storage {
-            Some(path) => WorkspaceProvenanceTracker::new(workdir, path, true, Default::default()),
-            None => WorkspaceProvenanceTracker::new_in_memory(workdir),
-        };
-        *current = Some(ProvenanceSink {
-            session_id,
-            storage,
-            tracker: tracker.clone(),
-        });
-        tracker
-    }
-
-    /// 工具执行前的溯源快照钩子（远程工具不扫描本地目录）。
-    async fn begin_tool_provenance(
-        &self,
-        context: &BeforeToolCallContext,
-        parent_tool_call_id: Option<&str>,
-        lease: &ToolHookLease,
-    ) {
-        if self.remote_tools.is_some() && self.tool_is_builtin(&context.tool_call.name) {
-            return;
-        }
-        let workdir = self.bash_cwd_for_spawn();
-        let tracker = self.provenance_tracker_for(&workdir);
-        let identity = self.host_provenance_context(
-            &context.tool_call.name,
-            &context.tool_call.id,
-            parent_tool_call_id,
-        );
-        let args = context.args.get();
-        let name = context.tool_call.name.clone();
-        if !crate::provenance::is_structured_file_tool(&name)
-            && !crate::provenance::is_black_box_mutating_tool(&name)
-        {
-            return;
-        }
-        match tokio::task::spawn_blocking(move || {
-            ToolCapture::start(tracker, &name, &args, identity)
-        })
-        .await
-        {
-            Ok(capture) => {
-                lease.retain(capture);
-            }
-            Err(error) => kiana_config::logging::log(
-                kiana_config::logging::LogLevel::Warn,
-                "provenance",
-                &format!("workspace capture failed: {error}"),
-            ),
-        }
-    }
-
-    // The matching guard retains the original workspace and identity even if
-    // another session has become active before the result arrives.
-    async fn finish_tool_provenance(
-        context: &AfterToolCallContext,
-        lease: Option<&ToolHookLease>,
-    ) -> Vec<crate::provenance::FileProvenanceRecord> {
-        let Some(lease) = lease
-            .filter(|lease| lease.get::<ToolCapture>().is_some())
-            .cloned()
-        else {
-            return Vec::new();
-        };
-        let (name, args, details, error) = (
-            context.tool_call.name.clone(),
-            context.args.clone(),
-            context.result.details.clone(),
-            context.is_error,
-        );
-        tokio::task::spawn_blocking(move || {
-            lease
-                .get::<ToolCapture>()
-                .map(|capture| capture.finish(&name, &args, &details, error))
-                .unwrap_or_default()
-        })
-        .await
-        .unwrap_or_else(|error| {
-            kiana_config::logging::log(
-                kiana_config::logging::LogLevel::Warn,
-                "provenance",
-                &format!("workspace delta failed: {error}"),
-            );
-            Vec::new()
-        })
-    }
-
-    /// 工具完成后记录账本与验收证据。关闭 continuity 时仍保留文件溯源。
-    async fn record_tool_effects(
-        &self,
-        context: &AfterToolCallContext,
-        lease: Option<&ToolHookLease>,
-    ) {
-        let provenance_records = Self::finish_tool_provenance(context, lease).await;
-        let Some(continuity) = &self.continuity else {
-            return;
-        };
-        let output = tool_result_text(&context.result.content);
-        let workdir = self.bash_cwd_for_spawn();
-        continuity.record_execution_with_receipt(
-            &context.tool_call.name,
-            context.args.clone(),
-            output,
-            receipt_status(context.is_error),
-            |record| {
-                if self.tool_is_builtin(&context.tool_call.name) {
-                    match crate::receipt::ReceiptSigner::load_or_create(
-                        &self.settings_manager.agent_dir(),
-                    ) {
-                        Ok(signer) => {
-                            let session_id = self.session_id();
-                            let receipt_context = crate::receipt::ReceiptContext::for_session(
-                                &session_id,
-                                &session_id,
-                                &workdir,
-                            );
-                            record.sign(&signer, &receipt_context, &context.tool_call.id);
-                        }
-                        Err(error) => continuity
-                            .push_diagnostic(format!("tool receipt signing failed: {error}")),
-                    }
-                }
-            },
-        );
-        if context.is_error {
-            return;
-        }
-        let mut ledger_paths = written_paths_from_args(&context.tool_call.name, &context.args);
-        for extra in crate::provenance::extract_mutated_paths_from_args(
-            &context.tool_call.name,
-            &context.args,
-        ) {
-            if !ledger_paths.iter().any(|existing| existing == &extra) {
-                ledger_paths.push(extra);
-            }
-        }
-        for record in &provenance_records {
-            if record.source == crate::provenance::AttributionSource::RecordedTool
-                && record.kind.is_mutation()
-                && record.kind != crate::provenance::FileChangeKind::Delete
-                && !ledger_paths.iter().any(|existing| existing == &record.path)
-            {
-                ledger_paths.push(record.path.clone());
-            }
-        }
-        for relative in ledger_paths {
-            let path = if Path::new(&relative).is_absolute() {
-                PathBuf::from(&relative)
-            } else {
-                workdir.join(&relative)
-            };
-            continuity.record_agent_write(&workdir, &path);
-        }
-        if self.tool_is_builtin(&context.tool_call.name) {
-            continuity.record_agent_removals(&workdir, &context.tool_call.name, &context.args);
-        }
-    }
-
     /// 工具是否可按“内建”分类。宿主通过 `base_tools_override` 接管的工具名不算内建：
     /// 授权决策不能只看名字，未经信任的覆盖实现不得继承内建工具特权。
+    /// `internal_docs` 是扩展工厂注册的，只有确认来自内置扩展的注册才算内建；
+    /// SDK/扩展注册的同名工具按普通自定义工具处理。
     fn tool_is_builtin(&self, tool_name: &str) -> bool {
+        if self
+            .base_tools_override
+            .as_ref()
+            .is_some_and(|overrides| overrides.contains_key(tool_name))
+        {
+            return false;
+        }
+        if tool_name == "internal_docs" {
+            return lock(&self.bundled_extension_tools).contains(tool_name);
+        }
         !lock(&self.custom_tool_names).contains(tool_name)
-            && !self
-                .base_tools_override
-                .as_ref()
-                .is_some_and(|overrides| overrides.contains_key(tool_name))
     }
 
     /// 按实际工具启动目录解析权限请求中的相对路径。
@@ -434,7 +255,7 @@ impl Core {
                 let path = args.get("path").and_then(JsonValue::as_str).unwrap_or(".");
                 request.paths = vec![remote.permission_path(path)];
             }
-            return request;
+            return request.with_remote();
         }
         let cwd = if builtin {
             kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())
@@ -461,7 +282,12 @@ impl Core {
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(blocked_tool_result(reason));
         }
-        let engine = lock(&self.permissions).clone()?;
+        let Some(engine) = lock(&self.permissions).clone() else {
+            return self
+                .space_no_engine_refusal(&request)
+                .map(blocked_tool_result);
+        };
+        crate::agent_session::network_approval::refresh_project_domains(self, &engine);
         self.refusal_for(
             &engine,
             &request,
@@ -500,7 +326,7 @@ impl Core {
         // 记忆写入门禁在 Core::new 时可能因为权限层未启用而拿到 deny-all；CLI 的
         // `--permission-mode` 到此时才创建引擎，必须同步接线。
         if let Some(engine) = created
-            && let Some(memory) = self.memory.as_ref()
+            && let Some(memory) = self.active_memory()
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
@@ -538,7 +364,7 @@ impl Core {
         // 与 `set_permission_mode` 一致：权限层在 `Core::new` 之后才由规则创建时，
         // 记忆写入门禁仍指向 deny-all，必须重新接线。
         if let Some(engine) = created
-            && let Some(memory) = self.memory.as_ref()
+            && let Some(memory) = self.active_memory()
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
@@ -575,7 +401,7 @@ impl Core {
             }
         }
         if let Some(engine) = created
-            && let Some(memory) = self.memory.as_ref()
+            && let Some(memory) = self.active_memory()
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
@@ -635,6 +461,25 @@ impl Core {
         self.refresh_execution_policy_and_tools();
     }
 
+    /// 显式允许当前会话的沙箱读取单个宿主路径（例如超大 stdin 的临时文件）。
+    pub(super) fn add_sandbox_readable_path(&self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        let path = if path.is_absolute() {
+            path
+        } else {
+            Path::new(&self.cwd).join(path)
+        };
+        let _workspace_edit = lock(&self.workspace_edit_lock);
+        {
+            let mut readable = lock(&self.additional_readable_paths);
+            if readable.contains(&path) {
+                return;
+            }
+            readable.push(path);
+        }
+        self.refresh_execution_policy_and_tools();
+    }
+
     /// 为父会话和子代理派生权限检查参数，执行器继续使用原始参数。
     pub(crate) fn tool_permission_args(
         tool_name: &str,
@@ -672,23 +517,21 @@ impl Core {
         if let Some(reason) = self.confinement_refusal(&request) {
             return Some(reason);
         }
-        if self.remote_tools.is_none()
-            && self
-                .sandbox_manager()
-                .as_deref()
-                .is_some_and(super::setup::shell_sandbox_is_disabled)
-        {
-            return Some(super::setup::SHELL_SANDBOX_DISABLED.to_string());
+        if let Some(reason) = self.bash_sandbox_disabled_refusal(&request) {
+            return Some(reason);
         }
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(reason);
         }
-        let engine = lock(&self.permissions).clone()?;
+        let Some(engine) = lock(&self.permissions).clone() else {
+            return self.space_no_engine_refusal(&request);
+        };
+        crate::agent_session::network_approval::refresh_project_domains(self, &engine);
         self.refusal_for(&engine, &request, false, None, None).await
     }
 
     /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
-    async fn permission_denied_message(
+    pub(super) async fn permission_denied_message(
         &self,
         request: &PermissionRequest,
         reason: String,
@@ -727,7 +570,7 @@ impl Core {
         Some(self.permission_denied_message(request, reason).await)
     }
 
-    async fn report_permission_denial(
+    pub(super) async fn report_permission_denial(
         &self,
         request: &PermissionRequest,
         source: &str,
@@ -804,7 +647,7 @@ impl Core {
         crate::permission_audit::append_async(session_file, record).await;
     }
 
-    fn tool_permission_decision(
+    pub(super) fn tool_permission_decision(
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,
@@ -818,7 +661,7 @@ impl Core {
             }
             None => engine.evaluate(request),
         };
-        if request.action == kiana_policy::ActionKind::Mcp {
+        let decision = if request.action == kiana_policy::ActionKind::Mcp {
             let annotations = self.tool_annotations(&request.tool_name);
             let explicit_deny = engine.policy().rules.iter().any(|rule| {
                 rule.decision() == kiana_policy::RuleDecision::Deny && rule.matches(request)
@@ -831,7 +674,8 @@ impl Core {
             ))
         } else {
             decision
-        }
+        };
+        self.space_decision(engine, request, decision)
     }
 
     async fn permission_refusal_inner(
@@ -850,9 +694,22 @@ impl Core {
                 Some(reason)
             }
             PermissionDecision::Ask { prompt, reason } => {
-                return self
+                let call_id = tool_call.map(|(id, _)| id);
+                if let Some(id) = call_id
+                    && let Err(error) = self.record_approval_wait(id, "begin")
+                {
+                    return Some(error);
+                }
+                let outcome = self
                     .ask_tool_permission(engine, request, prompt, reason, tool_call, signal)
                     .await;
+                if let Some(id) = call_id
+                    && let Err(error) = self.record_approval_wait(id, "end")
+                    && outcome.is_none()
+                {
+                    return Some(error);
+                }
+                return outcome;
             }
         }?;
         Some(self.permission_denied_message(request, refusal).await)
@@ -963,6 +820,12 @@ impl Core {
             self.post_tool_hook_feedback(post_hook);
         let hook_added = feedback.is_some();
         content.extend(feedback.map(text_content));
+        let report_check = self.report_basis_check(&context);
+        let report_message = report_check
+            .as_ref()
+            .and_then(ReportBasisCheck::model_message);
+        let report_added = report_message.is_some();
+        content.extend(report_message.map(text_content));
         let resize_options = self
             .limits_model()
             .and_then(|model| model.input_limits)
@@ -983,16 +846,15 @@ impl Core {
             && !hook_added
             && !post_hook_denied
             && !post_hook_terminate
+            && report_check.is_none()
         {
             return None;
         }
+        let content_patch =
+            hook_result.is_some() || changed || hook_added || post_hook_denied || report_added;
         let normalized = normalized.into_owned();
         let mut patch = AfterToolCallResult {
-            content: if hook_result.is_some() || changed || hook_added || post_hook_denied {
-                Some(normalized)
-            } else {
-                None
-            },
+            content: content_patch.then_some(normalized),
             details: hook_result
                 .as_ref()
                 .and_then(|result| match &result.details {
@@ -1023,9 +885,53 @@ impl Core {
             }),
             terminate: post_hook_terminate.then_some(true),
         };
+        if let Some(check) = &report_check {
+            apply_report_basis_patch(&context, check, &mut patch);
+        }
         self.archive_hook_patch(&context.tool_call.name, &mut patch)
             .await;
         Some(patch)
+    }
+
+    /// 对当前激活技能声明的报表口径做离线复验；没有匹配声明时返回 `None`。
+    fn report_basis_check(&self, context: &AfterToolCallContext) -> Option<ReportBasisCheck> {
+        if context.is_error {
+            return None;
+        }
+        let tool = lock(&self.skill_tool).clone()?;
+        let active: HashSet<String> = tool
+            .active_activations(now_utc())
+            .into_iter()
+            .map(|activation| activation.skill_name)
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let tool_name = context.tool_call.name.as_str();
+        let structured = context.result.structured_content.as_ref();
+        let mut consistent = false;
+        let mut insufficient = None;
+        for definition in tool.definitions() {
+            let Some(basis) =
+                definition.metadata.report_basis.as_ref().filter(|basis| {
+                    active.contains(definition.name()) && basis.applies_to(tool_name)
+                })
+            else {
+                continue;
+            };
+            let check = basis.check_tool_result(structured);
+            if check.pending_review() {
+                return Some(check);
+            }
+            if check.status() == "equation_consistent" {
+                consistent = true;
+            } else if insufficient.is_none() {
+                insufficient = Some(check);
+            }
+        }
+        consistent
+            .then_some(ReportBasisCheck::EquationConsistent)
+            .or(insufficient)
     }
 
     fn post_tool_hook_feedback(
@@ -1255,12 +1161,69 @@ impl Core {
     }
 }
 
+fn apply_report_basis_patch(
+    context: &AfterToolCallContext,
+    check: &ReportBasisCheck,
+    patch: &mut AfterToolCallResult,
+) {
+    let base = patch
+        .details
+        .take()
+        .unwrap_or_else(|| context.result.details.clone());
+    patch.details = Some(details_with_report_basis(base, check));
+    if patch.structured_content.is_none() {
+        patch.structured_content = context.result.structured_content.clone();
+    }
+}
+
+fn details_with_report_basis(base: JsonValue, check: &ReportBasisCheck) -> JsonValue {
+    let mut object = match base {
+        JsonValue::Object(object) => object,
+        JsonValue::Null => serde_json::Map::new(),
+        other => {
+            let mut object = serde_json::Map::new();
+            object.insert("originalDetails".to_string(), other);
+            object
+        }
+    };
+    object.insert("reportBasisCheck".to_string(), check.details());
+    JsonValue::Object(object)
+}
+
 fn direct_tool_error(message: String) -> AgentToolError {
     AgentToolError {
         message,
         name: None,
         stack: None,
     }
+}
+
+/// Changes a black-box tool call may claim in the restore ledger. Only records the
+/// tracker attributed to this call count: `UnknownConcurrent` belongs to a concurrent
+/// actor, so recording it would make this session's checkpoints treat someone else's
+/// writes as agent writes.
+pub(super) fn observed_black_box_changes(
+    records: &[crate::provenance::FileProvenanceRecord],
+) -> Vec<(crate::provenance::FileChangeKind, String, Option<String>)> {
+    use crate::provenance::{AttributionSource, FileChangeKind};
+    records
+        .iter()
+        .filter_map(|record| {
+            if !matches!(record.source, AttributionSource::RecordedTool)
+                || !matches!(
+                    record.kind,
+                    FileChangeKind::Create | FileChangeKind::Modify | FileChangeKind::Delete
+                )
+            {
+                return None;
+            }
+            Some((
+                record.kind,
+                record.path.clone(),
+                record.before_sha256.clone(),
+            ))
+        })
+        .collect()
 }
 
 fn tool_result_payload(

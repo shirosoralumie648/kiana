@@ -72,6 +72,35 @@ kiana backup status --json
 
 两种模式都排除系统提示、工具授权、未配对的工具调用、模型私有签名、扩展状态、设备层和临时记录。工具历史中的项目路径保存为相对位置，恢复时以运行恢复命令的目录为项目根。恢复不会重跑命令、读取旧文件或创建工作树。源文件和依赖请通过版本控制等方式另行同步。
 
+## 先试还原
+
+换机或正式恢复前，可以先运行试还原。它在隔离临时目录里用真实读取、解密和解析路径检查备份，不改动现有会话、工作目录和正式恢复目录，也不占用正式恢复锁。
+
+```sh
+kiana backup restore --dry-run
+kiana backup restore --dry-run atlas
+kiana backup restore --dry-run <完整会话 ID 或备份 ID>
+kiana backup restore --dry-run --json
+```
+
+报告逐项列出每份备份的状态、说明和下一步：
+
+| 状态 | 含义 |
+| --- | --- |
+| 可恢复 | 已在隔离临时目录中成功读取、解密并解析 |
+| 冲突 | 本机已有同名会话或交付文件；正式恢复仍按原规则询问、`--copy` 另存或 `--skip-existing` 跳过 |
+| 缺失 | 会话引用的归档未包含在备份中，无法从这份备份找回 |
+| 版本不兼容 | 备份由更新版本的 Kiana 写入，当前版本读不了；请先升级 Kiana |
+| 无法打开 | 备份损坏或分片不完整，可查看其他完整备份或回到原设备重新备份 |
+
+报告同时列出这份备份未包含的内容（例如只备了文字、没有工具记录、没有会话归档或交付文件，以及始终不备份的定时任务、审批权限、登录凭据、设置与仓库/工作树）和临时文件是否已清理。`--json` 输出 `items`、`notIncluded`、`hints`、`tempCleaned`、`notes`。
+
+- 只备了文字：报告提示把 `backup.content` 设为 `full`、`backup.scope` 设为 `sessionsAndArtifacts` 或 `projects` 后在原设备重新执行 `kiana backup now`。
+- 本机没有恢复密钥：按提示在原设备执行 `kiana backup key export <新文件>`，通过私密渠道传到本机后执行 `kiana backup key import <新文件>`，再重跑试还原。
+- 旧版读不了新数据：按提示升级 Kiana，不要用当前版本直接恢复。
+
+试还原不执行历史命令、不启动定时任务、不重发外部请求。即使文件能打开，也不能据此推断外部动作曾经成功，或任务可以直接续跑；正式恢复后仍需自行核对并重新选择。确认报告后，再另行运行 `kiana backup restore` 正式恢复，冲突处理与原来一致。
+
 ## 在另一台设备继续
 
 1. 在新设备登录同一服务和同一账号，用私密渠道转移恢复文件。Unix 文件权限过宽时先收紧权限。
@@ -80,9 +109,12 @@ kiana backup status --json
 ```sh
 kiana backup key import /安全目录/kiana-recovery.key
 kiana backup status
+kiana backup restore --dry-run
 kiana backup restore
 kiana --app agent
 ```
+
+`--dry-run` 只检查和报告，不改动本机目录；确认后再运行正式恢复。
 
 3. 输入 `/resume` 选择恢复的会话。新设备独立选择模型、信任目录和批准工具操作。
 4. 在 Agent 输入 `/context` 查看当前上下文中的工具名、次数和结果数。`/context all` 可查看分段。已归档内容只有在备份条件满足并成功恢复时才能按引用取回。其他压缩内容以摘要为准。

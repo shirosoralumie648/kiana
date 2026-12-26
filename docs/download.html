@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Kiana 下载与安装引导</title>
+  <style>
+    :root {
+      --bg: #f6f7fb;
+      --card: #ffffff;
+      --ink: #172033;
+      --muted: #4b5568;
+      --line: #d8dde8;
+      --accent: #2457d6;
+      --accent-soft: #e8efff;
+      --on-accent: #ffffff;
+      --on-accent: #ffffff;
+      --warn: #7a4b00;
+      --warn-bg: #fff4dc;
+      --code-bg: #111827;
+      --code-ink: #e5e7eb;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1420;
+        --card: #171d2b;
+        --ink: #e8ecf4;
+        --muted: #b4bdd0;
+        --line: #2c3548;
+        --accent: #7aa2ff;
+        --accent-soft: #1e2d4d;
+        --on-accent: #0f1420;
+        --warn: #ffd58a;
+        --warn-bg: #332813;
+        --code-bg: #0b0f19;
+        --code-ink: #e5e7eb;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+    }
+    main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+    header.hero { margin-bottom: 24px; }
+    h1 { font-size: 1.85rem; margin: 0 0 8px; }
+    h2 { font-size: 1.3rem; margin: 0 0 12px; }
+    h3 { font-size: 1.05rem; margin: 18px 0 8px; }
+    p { margin: 8px 0; }
+    .muted { color: var(--muted); font-size: 0.95rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 20px 22px;
+      margin: 18px 0;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; }
+    .subcard { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+    .btn, a.btn {
+      display: inline-block;
+      text-decoration: none;
+      border: 1px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+      border-radius: 8px;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-size: 0.95rem;
+    }
+    .btn.secondary { border-color: var(--line); background: transparent; color: var(--ink); }
+    a.btn.primary, .btn.primary {
+      background: var(--accent);
+      color: var(--on-accent);
+      border: 2px solid var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+      font-weight: 700;
+      padding: 7px 14px;
+    }
+    .btn.small { padding: 3px 10px; font-size: 0.82rem; font-weight: 500; }
+    .toc {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 10px 18px;
+      margin: 14px 0 20px;
+    }
+    .toc ul { columns: 2; column-gap: 28px; margin: 6px 0 2px; }
+    .toc li { break-inside: avoid; }
+    pre.recommended-cmd { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .notice {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin: 12px 0;
+      font-size: 0.94rem;
+    }
+    .status {
+      background: var(--accent-soft);
+      color: var(--ink);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin: 10px 0;
+      font-size: 0.94rem;
+    }
+    .code-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+    .code-head span { font-weight: 600; font-size: 0.93rem; }
+    pre {
+      background: var(--code-bg);
+      color: var(--code-ink);
+      padding: 14px 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.86rem;
+      line-height: 1.55;
+      margin: 6px 0 12px;
+      white-space: pre;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.9em;
+      background: var(--accent-soft);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    pre code { background: transparent; padding: 0; font-size: inherit; }
+    a { color: var(--accent); }
+    table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 0.93rem; }
+    th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+    th { background: var(--accent-soft); }
+    ul, ol { padding-left: 22px; margin: 8px 0; }
+    li { margin: 4px 0; }
+    footer { color: var(--muted); font-size: 0.88rem; margin-top: 28px; }
+  </style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <h1>Kiana 下载与安装引导</h1>
+    <p>Kiana 是用 Rust 编写的编程助手与个人工作台。本页是仓库内的自包含离线引导页，帮你选对 <strong>终端 CLI</strong>、<strong>Kiana IDE</strong> 或 <strong>VS Code 扩展</strong>，并给出可直接复制的安装、校验和排错命令。</p>
+    <p class="muted">仓库主页：<a href="https://github.com/shirosoralumie648/kiana">github.com/shirosoralumie648/kiana</a> · 最新发布页：<a href="https://github.com/shirosoralumie648/kiana/releases/latest">GitHub 最新发布页</a> · 本页文件：<code>docs/download.html</code>。仓库未开启 GitHub Pages：在 GitHub 网页打开 <code>blob/dev/docs/download.html</code> 看到的是 HTML 源码视图；直接打开 <a href="https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html">Raw 地址</a>（<code>https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html</code>）也因响应头 <code>content-type: text/plain</code>（<code>text/plain; charset=utf-8</code>）与 <code>x-content-type-options: nosniff</code> 只在浏览器显示纯文本源码、不执行页面。请在 Raw 页按 <code>Ctrl+S</code>（macOS <code>Cmd+S</code>）另存为 <code>kiana-download.html</code>（后缀保持 <code>.html</code>）后本地双击打开，或用第 9 节的方法下载到本地。</p>
+    <p class="muted">脚本开启且平台可识别时，本页用 <code>navigator.userAgent</code> 与 <code>navigator.platform</code> 自动判断 Windows、macOS 或 Linux：立刻给对应平台的归档按钮加 <code>.primary</code> 高亮与 <code>aria-current</code> 标记（同步执行，不等网络），显示对应的一行安装命令，并框出第 3 节对应的安装块；联网查到最新版本号后再把按钮升级为精确文件直链。</p>
+  </header>
+
+  <nav class="toc" aria-label="本页目录">
+    <strong>本页目录（点击跳到对应小节）：</strong>
+    <ul>
+      <li><a href="#choose">1. 分清终端 CLI、Kiana IDE 与 VS Code 扩展</a></li>
+      <li><a href="#direct-download">2. CLI 直接下载与当前系统推荐</a></li>
+      <li><a href="#script-install">3. 官方安装脚本安装 CLI</a></li>
+      <li><a href="#package-managers">4. 包管理器（Homebrew / Scoop / winget）</a></li>
+      <li><a href="#ide-download">5. Kiana IDE 下载与三种替代方式</a></li>
+      <li><a href="#vscode-ext">6. VS Code 扩展</a></li>
+      <li><a href="#checksums">7. 手动校验 SHA256 与解压</a></li>
+      <li><a href="#upgrade-uninstall-troubleshoot">8. 升级、卸载与常见问题排查</a></li>
+      <li><a href="#how-it-works">9. 如何离线打开、在线源码页与本地保存</a></li>
+    </ul>
+  </nav>
+
+  <section class="card" id="choose">
+    <h2>1. 先分清三个入口：CLI、Kiana IDE、VS Code 扩展</h2>
+    <table>
+      <tr><th>你想要什么</th><th>对应产物</th><th>包含关系与说明</th></tr>
+      <tr>
+        <td>在终端里编程（Agent）或跟进任务（Work）</td>
+        <td><code>kiana</code> 终端 CLI（Agent 与 Work 终端都内置在 <code>kiana</code> 中）</td>
+        <td>归档文件名形如 <code>kiana-{tag}-{platform}</code>（带 <code>.tar.gz</code> 或 <code>.zip</code>）。新版主归档为单文件多入口（multicall）布局：归档内只有 <code>kiana</code> 可执行文件与 <code>KIANA-MULTICALL</code> 标记，<code>kiana-rpc</code> 与 <code>kiana-host</code> 由官方安装器或第 7 节手动解压块用硬链接补齐（旧版 v0.1.0 归档内则直接带三个可执行文件）。</td>
+      </tr>
+      <tr>
+        <td>独立桌面编辑器，右侧内置 Agent / Work / 改动审查</td>
+        <td>Kiana IDE（命令 <code>kiana-ide .</code>）</td>
+        <td>安装包命名形如 <code>kiana-ide-{版本}-</code><code>&lt;平台后缀&gt;</code>（<code>.deb</code> / <code>.dmg</code> / <code>.exe</code>）。安装包自带 CLI 与 Host，<strong>不会替换系统上已有的 kiana 命令</strong>。Kiana IDE 与 VS Code 扩展是两个不同的东西。</td>
+      </tr>
+      <tr>
+        <td>继续在已有 VS Code 里用命令打开终端会话</td>
+        <td>VS Code 扩展（<code>kiana-vscode-{版本}.vsix</code>）</td>
+        <td>VSIX <strong>不含</strong> Kiana CLI 与模型，要求 VS Code <strong>1.85</strong> 或更新版本。必须先在工作区所在主机单独安装并配置好 <code>kiana</code> 和模型渠道。目前未上架 VS Code Marketplace，从发布页下载 VSIX 手动安装。</td>
+      </tr>
+    </table>
+    <p class="muted">截图说明：本页不内嵌图片，也不伪造 IDE 界面截图（仓库现有的桌面截图是 Web 工作台而非 Kiana IDE 桌面窗口）。真实的终端截图可在仓库 Markdown 中查看：<a href="https://github.com/shirosoralumie648/kiana/blob/dev/docs/wiki/user/assets/agent-tui-chat.png">agent-tui-chat.png</a>（Agent 会话）与 <a href="https://github.com/shirosoralumie648/kiana/blob/dev/docs/wiki/user/assets/work-tui-home.png">work-tui-home.png</a>（Work 个人工作台）。Kiana IDE 的窗口截图可在下文的 CI 界面测试产物 <code>kiana-ide-ui-*</code> 中查看。</p>
+    <p>详细文档（仓库内相对链接）：<a href="wiki/user/getting-started.md">快速开始 getting-started.md</a>、<a href="wiki/user/kiana-ide.md">Kiana IDE 使用说明</a>、<a href="wiki/user/ide.md">VS Code 扩展说明</a>、<a href="wiki/13-release-and-compatibility.md">发布与兼容性</a>。如果本页是从网上单独另存为 HTML 打开的，上述相对链接指向本地文件系统可能不存在；请改用 <a href="https://github.com/shirosoralumie648/kiana/blob/dev/docs/wiki/user/getting-started.md">GitHub 上的快速开始文档</a>。</p>
+  </section>
+
+  <section class="card" id="direct-download">
+    <h2>2. CLI 直接下载（各平台压缩包与安装脚本）</h2>
+    <p id="status-cli" class="status">当前为静态模式：点击平台按钮前往最新发布页下载对应文件；联网且 GitHub API 未限流时会自动变成直链。</p>
+    <p id="platform-hint">尚未识别系统时四个平台按钮平铺展示：Windows x64 选「下载 Windows x64」，Apple 芯片 Mac 选「下载 macOS arm64」，Intel Mac 选「下载 macOS x86_64」，Linux x86_64 选「下载 Linux x86_64」。开启脚本后此处会显示按当前浏览器识别的系统与对应安装命令位置。</p>
+    <p id="recommended-line">推荐的一行安装命令（脚本开启后按当前系统同步填写；POSIX 系统通用形式如下；Windows 版本请在 PowerShell 中粘贴运行，单引号字面量可避免调用方提前展开变量）：<br><code id="recommended-install">curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash</code></p>
+    <div class="grid">
+      <div class="subcard">
+        <h3>Linux x86_64</h3>
+        <p class="muted">文件名形如 <code>kiana-{tag}-{platform}</code>（<code>.tar.gz</code>）。需要 glibc 2.35 或更高版本（<code>getconf GNU_LIBC_VERSION</code> 可查）和 <code>libgcc_s.so.1</code>。</p>
+        <p><a class="btn" data-asset-kind="archive" data-asset-platform="linux-x86_64" href="https://github.com/shirosoralumie648/kiana/releases/latest">下载 Linux x86_64</a></p>
+      </div>
+      <div class="subcard">
+        <h3>macOS Apple Silicon (arm64)</h3>
+        <p class="muted">文件名带 <code>macos-aarch64</code>。终端里用 <code>uname -m</code> 确认输出是 <code>arm64</code>。</p>
+        <p><a class="btn" data-asset-kind="archive" data-asset-platform="macos-aarch64" href="https://github.com/shirosoralumie648/kiana/releases/latest">下载 macOS arm64</a></p>
+      </div>
+      <div class="subcard">
+        <h3>macOS Intel (x86_64)</h3>
+        <p class="muted">文件名带 <code>macos-x86_64</code>。<code>uname -m</code> 输出 <code>x86_64</code> 时选这个。</p>
+        <p><a class="btn" data-asset-kind="archive" data-asset-platform="macos-x86_64" href="https://github.com/shirosoralumie648/kiana/releases/latest">下载 macOS x86_64</a></p>
+      </div>
+      <div class="subcard">
+        <h3>Windows x64</h3>
+        <p class="muted">文件名带 <code>windows-x86_64.zip</code>。若提示缺少 <code>VCRUNTIME140.dll</code>，请先安装 Microsoft Visual C++ v14 x64 运行库。</p>
+        <p><a class="btn" data-asset-kind="archive" data-asset-platform="windows-x86_64" href="https://github.com/shirosoralumie648/kiana/releases/latest">下载 Windows x64</a></p>
+      </div>
+    </div>
+    <h3>通用文件与校验</h3>
+    <div class="buttons">
+      <a class="btn secondary" data-asset-kind="SHA256SUMS" href="https://github.com/shirosoralumie648/kiana/releases/latest">SHA256SUMS（哈希清单）</a>
+      <a class="btn secondary" data-asset-kind="install.sh" href="https://github.com/shirosoralumie648/kiana/releases/latest">install.sh（POSIX 安装脚本）</a>
+      <a class="btn secondary" data-asset-kind="install.ps1" href="https://github.com/shirosoralumie648/kiana/releases/latest">install.ps1（Windows 安装脚本）</a>
+      <a class="btn secondary" data-asset-kind="vsix" href="https://github.com/shirosoralumie648/kiana/releases/latest">VS Code 扩展 VSIX</a>
+      <a class="btn secondary" href="https://github.com/shirosoralumie648/kiana/releases/latest">打开发布页看全部附件与 SBOM</a>
+    </div>
+    <p class="muted">为什么静态按钮指向 <code>releases/latest</code> 而不是 <code>releases/latest/download/kiana-...</code>：带版本号的归档名（例如 <code>kiana-{tag}-{platform}</code>）在 <code>latest/download/</code> 路径下会跳到名为 <code>latest</code> 的 tag 并 404，因为最新版本的 tag 不是字面量 <code>latest</code>。所以页面先给出永远有效的发布页链接；联网时脚本读取 GitHub API 拿到真实 tag，再把每个按钮升级成精确文件直链（仅限 <code>https://github.com/</code> 下的附件地址）。注意 GitHub API 匿名请求有每小时额度，限流、离线或超时时下方全部命令和静态按钮照常可用。</p>
+  </section>
+
+  <section class="card" id="script-install">
+    <h2>3. 用官方安装脚本安装 CLI（推荐新手）</h2>
+    <p>下面两段代码块<strong>本身不传任何 PATH 写入参数</strong>，只在安装器退出码为 0 后把安装根目录（默认 <code>~/.kiana</code>，可用 <code>KIANA_INSTALL_ROOT</code> 覆盖）下的 <code>bin</code> 加进当前终端会话的 PATH 并验证版本；下载或安装失败会非零中止，不会拿旧版 <code>kiana</code> 冒充成功。是否写启动文件取决于安装器版本与你的回答：当前正式版 <code>v0.1.0</code> 的旧安装器本身不询问也不写启动文件；开发分支新版安装器在交互式终端下会从 <code>/dev/tty</code>（Linux/macOS）或 <code>Read-Host</code>（Windows）<strong>询问</strong>是否写入 shell 启动文件或 Windows 用户 PATH——只有你回答同意才会写入，非交互环境默认不写。如果不希望它写启动文件，请在提示时回答否（输入 N 或直接回车）。注意当前最新正式版 <code>v0.1.0</code> 的旧安装器只有 <code>--version</code>、<code>--dry-run</code>、<code>--uninstall</code>（Windows 对应 <code>-Version</code>、<code>-DryRun</code>、<code>-Uninstall</code>），<strong>不支持</strong> PATH 写入开关，硬塞会报参数错误；而开发分支新版安装器默认会在交互式终端询问是否写入 PATH（可用跳过参数关闭询问，无终端环境不会擅自改 PATH）。想核对脚本内容或验构建证明，请先下载脚本检查再运行，或见<a href="wiki/user/getting-started.md#核对发布来源">核对发布来源</a>。</p>
+
+    <div class="code-head"><span>Linux / macOS（bash 或 zsh）</span><button type="button" class="btn small secondary" data-copy="cmd-posix">复制</button></div>
+    <pre id="cmd-posix">if (
+  KIANA_INSTALL_TMP="$(mktemp "${TMPDIR:-/tmp}/kiana-install.XXXXXX")" || exit 1
+  trap 'rm -f "$KIANA_INSTALL_TMP"' EXIT
+  curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh -o "$KIANA_INSTALL_TMP" || exit 1
+  bash "$KIANA_INSTALL_TMP" || exit 1
+); then
+  export PATH="${KIANA_INSTALL_ROOT:-$HOME/.kiana}/bin:$PATH"
+  hash -r
+  kiana --version
+else
+  printf '%s\n' 'Kiana 安装失败：未修改当前会话 PATH，也未执行版本验证。'
+  false
+fi</pre>
+
+    <div class="code-head"><span>Windows（PowerShell 5.1 或 PowerShell 7）</span><button type="button" class="btn small secondary" data-copy="cmd-powershell">复制</button></div>
+    <pre id="cmd-powershell">$kianaInstaller = Join-Path $env:TEMP ("kiana-install-" + [Guid]::NewGuid().ToString("N") + ".ps1")
+try {
+  Invoke-WebRequest -Uri 'https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1' -OutFile $kianaInstaller -ErrorAction Stop
+  powershell -NoProfile -ExecutionPolicy Bypass -File $kianaInstaller
+  if ($LASTEXITCODE -ne 0) { throw "Kiana 安装失败（退出码 $LASTEXITCODE），未修改会话 PATH" }
+} finally {
+  Remove-Item -LiteralPath $kianaInstaller -Force -ErrorAction SilentlyContinue
+}
+$kianaRoot = if ($env:KIANA_INSTALL_ROOT) { $env:KIANA_INSTALL_ROOT } else { Join-Path $HOME '.kiana' }
+$env:Path = (Join-Path $kianaRoot 'bin') + ';' + $env:Path
+kiana --version</pre>
+    <p class="muted">安装根目录默认是 <code>~/.kiana</code>（可用环境变量 <code>KIANA_INSTALL_ROOT</code> 覆盖），程序放在安装根目录下的 <code>bin</code>（默认 <code>~/.kiana/bin</code>；设置 <code>KIANA_INSTALL_ROOT</code> 后，两段块都会读取该变量把对应 <code>bin</code> 加进会话 PATH）。Windows 段把脚本下载到 <code>$env:TEMP</code> 下随机命名的新文件，不会覆盖当前目录已有的 <code>install.ps1</code>，并用 <code>powershell -NoProfile -ExecutionPolicy Bypass -File ...</code> 只对这一次子进程放行执行策略——Windows 客户端 PowerShell 5.1 默认执行策略是 <code>Restricted</code>，直接运行 <code>.\install.ps1</code> 会报 <code>PSSecurityException</code>，而 <code>-ExecutionPolicy Bypass</code> 不会修改系统或用户的永久执行策略。若企业组策略或杀毒软件仍拦截，请检查企业策略或改用第 7 节手动解压安装。你的个人配置、会话记录和模型配置也保存在 <code>~/.kiana</code> 数据目录中，卸载程序不会删除个人设置。</p>
+  </section>
+
+  <section class="card" id="package-managers">
+    <h2>4. 用包管理器安装 CLI（Homebrew / Scoop / winget）</h2>
+    <p class="muted">以下包管理器清单来自本仓库专用的 orphan 分支 <code>packages</code>（分支上只有 <code>Formula/kiana.rb</code> 与 <code>bucket/kiana.json</code>；仓库主分支根目录的同名文件只是审阅用种子）。<strong>当前就绪状态：Homebrew 与 Scoop 均为「<code>packages</code> 分支首次播种后可用」，winget 为「上架后可用」。</strong>GitHub 远端目前还没有 <code>packages</code> 分支（<code>refs/heads/packages</code> 查询返回 404）：合并到 <code>dev</code>、推送 tag 但 <code>publish=false</code>、以及 <code>auto_release.py</code> 中 <code>PUBLISH=False</code> 的自动候选构建都<strong>不会</strong>创建它。只有 <code>publish=true</code> 的正式非预发布 Release 发布成功（<code>packages</code> CI 任务自动写入），或维护者按<a href="wiki/13-release-and-compatibility.md#包管理器清单元数据">发布文档</a>手动播种一次后才会创建。播种前执行 Homebrew 块会在 <code>git clone</code>/<code>git fetch</code> 以非零退出码中止（不会执行安装或升级），Scoop 会收到 HTTP 404；届时请先用第 2、3 节的直接下载或脚本安装。</p>
+
+    <h3>4.1 Homebrew（macOS arm64、macOS x86_64、Linux x86_64；packages 分支首次播种后可用）</h3>
+    <p>支持范围：macOS Apple Silicon（arm64）、macOS Intel（x86_64）、Linux x86_64。Homebrew on Linux 或 Intel Mac 走 Linux x86_64 / macOS x86_64 归档；其他 CPU 架构（例如 Linux arm64）会被 formula 明确拒绝并提示仅支持上述平台。</p>
+    <p>为什么不直接跑「用 URL 安装 formula」：上游 Homebrew 已在 <code>formulary.rb</code> 中移除了从 URL 加载 formula 的支持（会报 <code>FormulaUnavailableError</code> 或提示只支持按名称加载），所以这里先把 <code>packages</code> 分支按 tap 目录结构预克隆好，再按 tap 名称安装。下面这段块幂等且可重复执行（在子 shell 中运行，失败不会关掉你的当前终端）：已存在的健康 tap 会改好抓取 refspec、拉取并切到 <code>packages</code>，所以已经用常规方式按 <code>master</code> 克隆过的 tap 或停留在旧版本的 tap 都会被纠正并升级。</p>
+    <div class="code-head"><span>Homebrew 安装（复制到终端运行）</span><button type="button" class="btn small secondary" data-copy="cmd-homebrew">复制</button></div>
+    <pre id="cmd-homebrew">(
+  TAP_DIR="$(brew --repository)/Library/Taps/shirosoralumie648/homebrew-kiana" || exit 1
+  REPO_URL="https://github.com/shirosoralumie648/kiana.git"
+  TAP_URL="https://github.com/shirosoralumie648/kiana"
+  backup_tap() {
+    if [ -e "$TAP_DIR" ] || [ -L "$TAP_DIR" ]; then
+      BACKUP="${TAP_DIR}.backup.$(date +%Y%m%d%H%M%S).$$"
+      while [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; do
+        BACKUP="${BACKUP}.1"
+      done
+      mv "$TAP_DIR" "$BACKUP" || exit 1
+      printf '%s\n' "原 tap 目录已完整备份到 $BACKUP（不会自动删除，确认无用后可自行删除该目录）"
+    fi
+  }
+  clone_packages() {
+    git clone --branch packages --single-branch "$REPO_URL" "$TAP_DIR" || exit 1
+  }
+  GIT_OK=0
+  if [ -e "$TAP_DIR" ] || [ -L "$TAP_DIR" ]; then
+    if git -C "$TAP_DIR" rev-parse --git-dir >/dev/null 2>/dev/null; then
+      if git -C "$TAP_DIR" rev-parse --verify HEAD >/dev/null 2>/dev/null; then
+        PHYS_DIR="$(cd "$TAP_DIR" 2>/dev/null || exit 1; pwd -P)" || PHYS_DIR=""
+        TOP_DIR="$(git -C "$TAP_DIR" rev-parse --show-toplevel 2>/dev/null || exit 1)" || TOP_DIR=""
+        GIT_DIR="$(git -C "$TAP_DIR" rev-parse --git-dir 2>/dev/null || exit 1)" || GIT_DIR=""
+        COMMON_DIR="$(git -C "$TAP_DIR" rev-parse --git-common-dir 2>/dev/null || exit 1)" || COMMON_DIR=""
+        if [ -n "$PHYS_DIR" ]; then
+          if [ "$PHYS_DIR" = "$TOP_DIR" ]; then
+            if [ -n "$GIT_DIR" ]; then
+              if [ "$GIT_DIR" = "$COMMON_DIR" ]; then
+                GIT_OK=1
+              fi
+            fi
+          fi
+        fi
+      fi
+    fi
+  fi
+  if [ "$GIT_OK" -eq 1 ]; then
+    if git -C "$TAP_DIR" remote get-url origin >/dev/null 2>/dev/null; then
+      git -C "$TAP_DIR" remote set-url origin "$REPO_URL" || exit 1
+    else
+      git -C "$TAP_DIR" remote add origin "$REPO_URL" || exit 1
+    fi
+    git -C "$TAP_DIR" config remote.origin.fetch '+refs/heads/packages:refs/remotes/origin/packages' || exit 1
+    git -C "$TAP_DIR" fetch origin '+refs/heads/packages:refs/remotes/origin/packages' || exit 1
+    if git -C "$TAP_DIR" checkout -B packages refs/remotes/origin/packages; then
+      git -C "$TAP_DIR" branch --set-upstream-to=origin/packages packages || exit 1
+    else
+      backup_tap
+      clone_packages
+    fi
+  else
+    backup_tap
+    clone_packages
+  fi
+  git -C "$TAP_DIR" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/packages || exit 1
+  git -C "$TAP_DIR" remote set-head origin packages || exit 1
+  if ! brew trust --tap https://github.com/shirosoralumie648/kiana; then
+    printf '%s\n' '提示：brew trust 未成功（旧版 Homebrew 可能没有该子命令）；若安装因信任检查被拒绝，请先手动执行 brew trust --tap https://github.com/shirosoralumie648/kiana。'
+  fi
+  if brew list --formula shirosoralumie648/kiana/kiana >/dev/null 2>/dev/null; then
+    brew upgrade shirosoralumie648/kiana/kiana || exit 1
+  else
+    brew install shirosoralumie648/kiana/kiana || exit 1
+  fi
+)</pre>
+    <ul>
+      <li><strong>升级：</strong>重跑上面整块即可（拉取最新 <code>packages</code> 后，已安装则执行 <code>brew upgrade shirosoralumie648/kiana/kiana</code>，未安装则执行 <code>brew install</code>），也可先执行 <code>brew update</code> 再执行 <code>brew upgrade shirosoralumie648/kiana/kiana</code>。因为本块固定了 <code>+refs/heads/packages:refs/remotes/origin/packages</code> 抓取规则并把 <code>origin/HEAD</code> 指向 <code>refs/remotes/origin/packages</code>，之后的 <code>brew update</code> 也只会同步 <code>packages</code>。</li>
+      <li><strong>为什么固定 <code>origin/HEAD</code> 到 <code>origin/packages</code>：</strong>仓库默认分支是 <code>master</code> 而不是 <code>packages</code>，<code>master</code> 上的 <code>Formula/kiana.rb</code> 只是旧版种子。Homebrew 更新 tap 时会按远端默认 HEAD 做重置，所以脚本把 <code>origin/HEAD</code> 固定指到 <code>packages</code>，并显式执行设置远端 HEAD 的命令；不要手动改成探测默认分支的 <code>--auto</code> 写法，否则会指回 <code>master</code>。</li>
+      <li><strong>目录损坏、非 git 目录或 worktree 冲突（自动备份，绝不强删）：</strong>块内不会执行强删，也不要用 Homebrew 的 untap 子命令重来。只有当 <code>$TAP_DIR</code> 是独立完整的 git 工作仓库（存在有效 HEAD、顶层目录就是 <code>$TAP_DIR</code>、<code>git-dir</code> 与公共目录一致，排除残缺 <code>.git</code> 和 worktree 的 <code>.git</code> 链接文件）且能切到 <code>packages</code> 时才原地复用；否则先把整个原目录 <code>mv</code> 到同级唯一的 <code>homebrew-kiana.backup.&lt;时间戳&gt;.&lt;PID&gt;</code>（若重名再追加序号）再重新克隆。连续发生多次冲突也会生成互不嵌套的不同备份目录，原文件和符号链接都保留在磁盘上，确认里面没有要保留的个人文件后，由你核对路径自行删除具体备份目录。</li>
+      <li><strong>未播种保护：</strong><code>packages</code> 分支尚未在 GitHub 创建时，<code>git clone</code> 或 <code>git fetch</code> 失败会让子 shell 立即以非零状态退出，绝不会继续执行 <code>brew install</code> 或 <code>brew upgrade</code>。</li>
+      <li><strong>信任（trust）：</strong><code>brew trust --tap https://github.com/shirosoralumie648/kiana</code> 用于允许加载第三方 tap 中的 formula。如果本机 Homebrew 版本提示未知子命令而返回非零，块会打印中文提示并继续尝试安装；若随后因信任检查被拒绝，请按提示手动执行该 <code>brew trust --tap</code> 命令。</li>
+    </ul>
+
+    <h3>4.2 Scoop（Windows x64，packages 分支首次播种后可用）</h3>
+    <p>Scoop 的 <code>bucket add</code> 只克隆远端仓库的默认分支（<code>master</code>），既不识别 URL 里的 <code>tree/packages</code> 子路径，也不允许同一个远端 URL 再加第二个桶。因此不要执行添加桶的子命令，直接用 URL 安装 <code>packages</code> 分支上的原始 JSON 清单。注意 <code>packages</code> 分支尚未播种前该 URL 返回 HTTP 404（安装会失败），请先改用第 2、3 节的安装脚本：</p>
+    <div class="code-head"><span>Scoop 首次安装（PowerShell；已安装用户升级请看下一行，不要把两行一起复制）</span><button type="button" class="btn small secondary" data-copy="cmd-scoop">复制</button></div>
+    <pre id="cmd-scoop">scoop install https://raw.githubusercontent.com/shirosoralumie648/kiana/packages/bucket/kiana.json</pre>
+    <div class="code-head"><span>Scoop 已安装后的升级（单独复制这一行）</span><button type="button" class="btn small secondary" data-copy="cmd-scoop-update">复制</button></div>
+    <pre id="cmd-scoop-update">scoop update kiana</pre>
+    <p class="muted">升级<strong>只</strong>用 <code>scoop update kiana</code>：它会按 Scoop 保存的安装记录（<code>install.json</code>）重新下载上面保存的来源 URL。已经用 URL 安装过 <code>kiana</code> 后，重跑 <code>scoop install https://raw.githubusercontent.com/shirosoralumie648/kiana/packages/bucket/kiana.json</code> 只会输出警告 <code>'kiana' (&lt;旧版本&gt;) is already installed. Use 'scoop update kiana' to install a new version.</code> 并以退出码 0 结束——版本号完全不变。若 <code>scoop update kiana</code> 提示找不到新版本或下载失败，请检查 <code>packages</code> 分支是否已播种（URL 是否仍 404）与网络连接，不要反复重跑 <code>scoop install</code>。manifest 从 <code>raw.githubusercontent.com</code> 拉取，返回普通文本（MIME 为 <code>text/plain</code>），Scoop 的 URL 安装路径直接按字节下载 JSON，不要求 JSONP 或特定 Content-Type，也不会经过 GitHub Pages。</p>
+
+    <h3>4.3 winget（Windows x64，上架后可用）</h3>
+    <div class="notice">状态说明：winget 清单 ID 为 <code>Shirosoralumie648.Kiana</code>，目标是外部仓库 <code>microsoft/winget-pkgs</code>。目前标注为<strong>上架后可用</strong>（与 Homebrew / Scoop 的「<code>packages</code> 分支首次播种后可用」不同）——在维护者把首次 PR 提交到 <code>microsoft/winget-pkgs</code> 并通过微软 CLA 机器人签署、由上游审核合并之前，下面这条 <code>winget install</code> 命令还搜不到包：</div>
+    <div class="code-head"><span>winget 上架后可用命令</span><button type="button" class="btn small secondary" data-copy="cmd-winget">复制</button></div>
+    <pre id="cmd-winget">winget install --id Shirosoralumie648.Kiana -e</pre>
+    <p>自动提 PR 与手动兜底说明（区分两个 Token）：</p>
+    <ul>
+      <li><strong><code>WINGET_TOKEN</code></strong>：本仓库 GitHub Actions 的 Secret，必须是拥有你名下 <code>winget-pkgs</code> fork 写权限的 classic PAT（<code>public_repo</code> 或 <code>repo</code> 权限）。配置后，CI 在正式版发布成功时自动生成三份 YAML 并向上游提 PR；未配置时 CI 打印中文跳过提示并正常结束（退出码 0），绝不会让 Release 失败。</li>
+      <li><strong><code>WINGET_CREATE_GITHUB_TOKEN</code></strong>：微软官方工具 <code>wingetcreate</code> 自己读取的环境变量（同样是你的 GitHub PAT），和仓库 Secret <code>WINGET_TOKEN</code> 是两个不同用途的名字。也可以先用 OAuth 方式登录一次而不用环境变量：<code>wingetcreate token -s</code>。为了避免命令行参数泄露到 shell 历史或日志，<code>wingetcreate</code> 官方文档不建议把 token 直接写在命令行参数里，本页也不这么写。</li>
+      <li>上游要求每个贡献者首次提 PR 时签署 Microsoft Contributor License Agreement（CLA），CI 无法代签；机器人评论出现后按提示回复签署即可。首次提交流程还必须满足：目标目录 <code>manifests/s/Shirosoralumie648/Kiana/&lt;版本号&gt;/</code> 下有三份 YAML（主清单、installer、locale.en-US），且 hash 与 Release 中 Windows zip 的 SHA256 完全一致。</li>
+    </ul>
+    <div class="code-head"><span>手动用 wingetcreate 提交或更新（在上游合并后用于后续版本）</span><button type="button" class="btn small secondary" data-copy="cmd-wingetcreate">复制</button></div>
+    <pre id="cmd-wingetcreate">winget install --id Microsoft.WingetCreate -e
+wingetcreate token -s
+wingetcreate new "https://github.com/shirosoralumie648/kiana/releases/download/vX.Y.Z/kiana-vX.Y.Z-windows-x86_64.zip"</pre>
+    <p class="muted">上面 URL 中的 <code>vX.Y.Z</code> 请替换成实际 Release tag（例如真实版本号；包版本号字段不带 <code>v</code>）。<code>wingetcreate new</code> 会交互式询问包 ID（填 <code>Shirosoralumie648.Kiana</code>）、发布者、许可证并询问是否提交 PR；如果该版本在上游已存在只想更新 URL，用 <code>wingetcreate update Shirosoralumie648.Kiana --version 0.2.0 --urls "包zip直链|x64" --submit</code>。也可以直接从 CI 的 <code>package-manifests-...</code> artifact 或本地运行 <code>python3 scripts/release_packages.py generate</code> 生成三份 YAML 手工 fork 提交。</p>
+  </section>
+
+  <section class="card" id="ide-download">
+    <h2>5. Kiana IDE 下载与三种替代获取方式</h2>
+    <p id="status-ide" class="status">v0.1.0 等历史正式版未附带 IDE 安装包，请查看下方三种替代获取方式（联网时本页也会按最新 Release 的实际附件自动判断）。</p>
+    <p>Kiana IDE 与 VS Code 扩展不同：它是一个独立桌面编辑器，内置 Agent、Work、项目审批和 Git 差异审查。当前 Windows 包没有发布者签名（会触发 SmartScreen 提示），macOS 包只有本地临时签名、未完成 Developer ID 公证（会被 Gatekeeper 拦截）。请只在自己信任构建来源时按组织策略处理，不要关闭系统安全功能。安装包自带 CLI 与 Host，不会替换系统上已有的 kiana 命令。本页没有内嵌 IDE 截图；真实界面测试截图见下方 <code>kiana-ide-ui-</code> 产物说明。</p>
+
+    <h3>方式一：从最新正式版 Release 下载（若该版本附带了 IDE）</h3>
+    <p>命名规则为 <code>kiana-ide-{版本}-</code> 加平台与扩展名（不带 <code>v</code> 的版本号，例如 <code>0.2.0</code>）：</p>
+    <div class="grid">
+      <div class="subcard">
+        <h3>Linux x86-64 (.deb)</h3>
+        <p><a class="btn secondary" data-asset-kind="ide" data-asset-platform="linux-x86_64" href="https://github.com/shirosoralumie648/kiana/releases/latest">kiana-ide Linux .deb</a></p>
+      </div>
+      <div class="subcard">
+        <h3>macOS Apple Silicon (.dmg)</h3>
+        <p><a class="btn secondary" data-asset-kind="ide" data-asset-platform="macos-aarch64" href="https://github.com/shirosoralumie648/kiana/releases/latest">kiana-ide macOS arm64 .dmg</a></p>
+      </div>
+      <div class="subcard">
+        <h3>macOS Intel (.dmg)</h3>
+        <p><a class="btn secondary" data-asset-kind="ide" data-asset-platform="macos-x86_64" href="https://github.com/shirosoralumie648/kiana/releases/latest">kiana-ide macOS x86_64 .dmg</a></p>
+      </div>
+      <div class="subcard">
+        <h3>Windows x64 (.exe)</h3>
+        <p><a class="btn secondary" data-asset-kind="ide" data-asset-platform="windows-x86_64" href="https://github.com/shirosoralumie648/kiana/releases/latest">kiana-ide Windows .exe</a></p>
+      </div>
+    </div>
+    <p class="muted">每个安装包旁边还有同名 <code>.sha256</code> 文件。下载后先核对：<code>sha256sum --check</code>（Linux）、<code>shasum -a 256 -c</code>（macOS）或 PowerShell 的 <code>Get-FileHash</code>，具体命令见 <a href="wiki/user/kiana-ide.md">Kiana IDE 文档</a>。</p>
+
+    <h3>方式二：从分支构建的 Actions artifacts 下载（可下载期限内的构建产物）</h3>
+    <p>正式 Release 之外，<code>.github/workflows/ide.yml</code> 会在推送到 <code>dev</code>、<code>release/**</code> 分支以及对应 PR 时构建 IDE（该工作流本身没有 <code>workflow_dispatch</code> 手动触发入口；带 <code>workflow_dispatch</code> 手动触发和 <code>publish</code> 输入项的是发布工作流 <code>release.yml</code>）。</p>
+    <ul>
+      <li>安装包产物名是 <code>kiana-ide-package-</code> 加平台（如 <code>kiana-ide-package-linux-x86_64</code>），里面装着 <code>.deb</code> / <code>.dmg</code> / <code>.exe</code> 和 <code>.sha256</code>。它没有单独写 <code>retention-days</code>，所以保留期采用 GitHub 仓库/组织的默认保留期（GitHub 默认保留期通常是 90 天，即文档常说的默认保留期 90 天，实际到期时间以 API 返回的 <code>expires_at</code> 为准）。</li>
+      <li>界面测试截图产物名是 <code>kiana-ide-ui-</code> 加平台（里面是 <code>ide/test-results/*.png</code>），工作流里明确写了 <code>retention-days: 7</code>，所以只保留 7 天；如果只要界面截图看效果，要趁 7 天内下载。</li>
+      <li>注意：Actions artifacts 只对已登录 GitHub 的账号开放下载，未登录访客或下载已过期（expired）artifact 会失败。下载 artifact 本身也是一个 zip 压缩包，需要先解压一次取出里面的 <code>.deb</code>/<code>.dmg</code>/<code>.exe</code>。</li>
+    </ul>
+    <div class="code-head"><span>查询当前未过期的 IDE 构建产物（只读命令，可复制运行）</span><button type="button" class="btn small secondary" data-copy="cmd-gh-artifacts">复制</button></div>
+    <pre id="cmd-gh-artifacts">gh api --paginate 'repos/shirosoralumie648/kiana/actions/artifacts?per_page=100' --jq '.artifacts[] | select((.name | startswith("kiana-ide-package-")) and (.expired | not)) | "\(.name)\t到期 \(.expires_at)\t分支 \(.workflow_run.head_branch)\t提交 \(.workflow_run.head_sha[0:8])\thttps://github.com/shirosoralumie648/kiana/actions/runs/\(.workflow_run.id)"'</pre>
+    <p class="muted">为什么这样写查询命令：查询用 GitHub REST API 支持的仓库级端点 <code>actions/artifacts</code>（GitHub 没有按工作流文件直接列出 artifacts 的接口；若只要某一次运行的产物，可先查 <code>actions/workflows/ide.yml/runs</code> 拿 run ID，再查 <code>actions/runs/{run_id}/artifacts</code>）。这个接口按创建时间倒序返回，不加 <code>--paginate</code> 时 <code>gh api</code> 默认只取第一页（这里每页 100 条）。<code>ide.yml</code> 的安装包构建步骤在 <code>package</code> 任务里，受 <code>needs.changes.outputs.full == 'true'</code> 门控，并不是每次提交都产出 <code>kiana-ide-package-*</code>（截图上传步骤带 <code>if: always()</code>，即使某些构建步骤失败或未产出安装包也可能留下 <code>kiana-ide-ui-*</code>）。所以这里用 <code>startswith("kiana-ide-package-")</code> 滤掉截图等其它产物，并加 <code>--paginate</code> 拉取全部分页（<code>gh api --paginate</code> 不带 <code>--slurp</code> 时会对每一页 JSON 分别运行 <code>--jq</code>，再把各页筛选出的行拼接输出），避免其它 CI/PR 工作流的新产物把没过期安装包挤出前面几页。输出同时附上分支、短提交 SHA 和 run ID（取自 <code>workflow_run</code> 字段），方便核对是不是你要的提交；若要看某一次运行（例如某次 <code>ide.yml</code> 运行）的全部产物，也可以直接运行 <code>gh api --paginate 'repos/shirosoralumie648/kiana/actions/runs/{run_id}/artifacts?per_page=100' --jq '.artifacts[].name'</code>（把 <code>{run_id}</code> 换成数字 run ID）。若结果为空，说明当前保留期内确实没有未过期的 IDE 安装包构建产物，可到上方工作流页面确认最近一次全量构建是否成功，或改用方式一、方式三。</p>
+    <p class="muted">上面每行末尾 URL 最后一段数字就是 run ID。把下面命令里的 <code>{run_id}</code> 换成它、<code>{平台}</code> 换成 <code>linux-x86_64</code>、<code>macos-aarch64</code>、<code>macos-x86_64</code> 或 <code>windows-x86_64</code>（不带花括号），也可以直接打开上面输出的 Actions 运行网页，在页面底部 Artifacts 区域点击下载：</p>
+    <div class="code-head"><span>按 run ID 下载指定平台的 IDE artifact</span><button type="button" class="btn small secondary" data-copy="cmd-gh-download">复制</button></div>
+    <pre id="cmd-gh-download">gh run download {run_id} -R shirosoralumie648/kiana -n kiana-ide-package-{平台}</pre>
+
+    <h3>方式三：自行从源码构建</h3>
+    <p>需要 Rust stable（edition 2024，MSRV 1.97）、Node.js 与对应平台打包工具。构建与运行说明见仓库 <a href="../ide/README.md"><code>ide/README.md</code></a>（在 GitHub 上查看：<a href="https://github.com/shirosoralumie648/kiana/blob/dev/ide/README.md">ide/README.md</a>）。需要信任签名或内网分发的团队，推荐自行构建并自行签名。</p>
+  </section>
+
+  <section class="card" id="vscode-ext">
+    <h2>6. VS Code 扩展（不是独立 IDE，也不含 CLI）</h2>
+    <p>VS Code 扩展的文件名是 <code>kiana-vscode-{版本}.vsix</code>（例如版本 <code>0.1.0</code> 对应 <code>kiana-vscode-0.1.0.vsix</code>，文件名里不带 <code>v</code>）。它只负责在 VS Code 集成终端中启动 Kiana，<strong>不含</strong> CLI 和模型，要求 VS Code <strong>1.85</strong> 及以上。尚未上架 Marketplace，安装方法：先在 VS Code 里装好扩展前的前置条件——在目标主机（本机或 Remote SSH / WSL / 容器远端）单独装好 <code>kiana</code> CLI，再在扩展视图右上角「…」菜单选择「从 VSIX 安装…」。找不到 <code>kiana</code> 时：Windows 安装器（含 v0.1.0）只在 <code>.kiana\bin</code> 放 <code>kiana.cmd</code> 启动器（通常在 <code>C:\Users\你的用户名\.kiana\bin\kiana.cmd</code>），真实可执行文件在 <code>.kiana\releases\{版本}\bin\kiana.exe</code>，当前版本号写在 <code>.kiana\current</code> 文件里。扩展在 Windows 下会先查 PATH 里的 <code>kiana.exe</code>，再自动解析 <code>kiana.cmd</code> 到真实 <code>kiana.exe</code>；仍找不到时可在 <code>kiana.executablePath</code> 填真实 <code>kiana.exe</code>（或 <code>kiana.cmd</code>）绝对路径。macOS 默认路径为 <code>/Users/你的用户名/.kiana/bin/kiana</code>，Linux 默认路径为 <code>/home/你的用户名/.kiana/bin/kiana</code>。详见 <a href="wiki/user/ide.md">VS Code 扩展与外部 IDE 集成</a>。</p>
+  </section>
+
+  <section class="card" id="checksums">
+    <h2>7. 手动校验 SHA256 与解压（不走安装脚本时）</h2>
+    <p>下面整块自己下载发布页的 <code>SHA256SUMS</code> 与归档，不依赖你当前目录碰巧已有的同名文件。先在当前终端执行 <code>export TAG=vX.Y.Z</code>（换成目标发布标签，例如正式版标签；块内<strong>不设默认旧版本</strong>，未设置 <code>TAG</code> 会立即非零报错退出子 shell，不影响当前终端）；默认平台是 <code>linux-x86_64</code>，macOS 上可先执行 <code>export PLATFORM=macos-aarch64</code>（Intel Mac 为 <code>macos-x86_64</code>）；默认安装到 <code>~/.local/bin</code>，可用 <code>export KIANA_MANUAL_BIN_DIR=/你的/目录</code> 覆盖。任何一步失败（下载失败、SHA256SUMS 中匹配 0 条或多条、哈希不符、解压失败、归档缺入口）都会在动目标目录之前以非零退出码中止：哈希不符绝不会解压或安装（<code>sha256sum</code> 存在但失败时不会退回 <code>shasum</code>）。全部验证通过后一次性装入 <code>kiana</code>、<code>kiana-rpc</code>、<code>kiana-host</code>（multicall 包用 <code>ln</code> 硬链接补齐，旧版包直接复制三个二进制，绝不静默跳过也不保留旧版残留冒充新版），并直接运行新装路径的 <code>kiana --version</code> 核对（不会误跑 PATH 里的旧二进制）。装完后如需在当前终端直接敲命令，执行 <code>export PATH="$HOME/.local/bin:$PATH"</code> 与 <code>hash -r</code>（若设了 <code>KIANA_MANUAL_BIN_DIR</code> 换成该目录）。Windows 用户不走安装脚本时，按<a href="wiki/user/getting-started.md#12-解压并加入-path">快速开始 1.2 节的 PowerShell 自包含块</a>下载 zip 校验并建硬链接；不想手动解压时直接用第 3 节官方安装脚本最省心。</p>
+    <div class="code-head"><span>Linux / macOS 下载、校验 SHA256 并安装到 ~/.local/bin</span><button type="button" class="btn small secondary" data-copy="cmd-manual-posix">复制</button></div>
+    <pre id="cmd-manual-posix">(
+  : "${TAG:?请先执行 export TAG=vX.Y.Z 指定发布标签（不要把旧版写死）}" || exit 1
+  PLATFORM="${PLATFORM:-linux-x86_64}"
+  BIN_DIR="${KIANA_MANUAL_BIN_DIR:-$HOME/.local/bin}"
+  BASE_URL="${KIANA_RELEASE_BASE_URL:-https://github.com/shirosoralumie648/kiana/releases/download/$TAG}"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/kiana-manual.XXXXXX")" || exit 1
+  trap 'rm -r -- "$WORK"' EXIT
+  ARCHIVE="kiana-${TAG}-${PLATFORM}.tar.gz"
+  curl -fsSL "$BASE_URL/SHA256SUMS" -o "$WORK/SHA256SUMS" || exit 1
+  curl -fsSL "$BASE_URL/$ARCHIVE" -o "$WORK/$ARCHIVE" || exit 1
+  awk -v file="$ARCHIVE" '$2 == file { line=$0; count++ } END { if (count != 1) exit 1; print line }' "$WORK/SHA256SUMS" > "$WORK/selected.sha256" || exit 1
+  ( cd "$WORK" || exit 1
+    if command -v sha256sum >/dev/null 2>/dev/null; then
+      sha256sum --strict -c selected.sha256 || exit 1
+    else
+      shasum -a 256 -c selected.sha256 || exit 1
+    fi
+  ) || exit 1
+  mkdir -p "$WORK/src" || exit 1
+  tar -xzf "$WORK/$ARCHIVE" -C "$WORK/src" || exit 1
+  SRC="$WORK/src/kiana-${TAG}-${PLATFORM}"
+  if [ ! -d "$SRC" ]; then SRC="$WORK/src"; fi
+  [ -f "$SRC/kiana" ] || exit 1
+  mkdir -p "$WORK/stage" || exit 1
+  install -m 755 "$SRC/kiana" "$WORK/stage/kiana" || exit 1
+  if [ -f "$SRC/KIANA-MULTICALL" ]; then
+    printf 'kiana-rpc\nkiana-host\n' | cmp -s - "$SRC/KIANA-MULTICALL" || exit 1
+    ln "$SRC/kiana" "$WORK/stage/kiana-rpc" || exit 1
+    ln "$SRC/kiana" "$WORK/stage/kiana-host" || exit 1
+  else
+    install -m 755 "$SRC/kiana-rpc" "$WORK/stage/kiana-rpc" || exit 1
+    install -m 755 "$SRC/kiana-host" "$WORK/stage/kiana-host" || exit 1
+  fi
+  if [ -f "$SRC/kiana-codex" ]; then install -m 755 "$SRC/kiana-codex" "$WORK/stage/kiana-codex" || exit 1; fi
+  mkdir -p "$BIN_DIR" || exit 1
+  install -m 755 "$WORK/stage/kiana" "$BIN_DIR/kiana" || exit 1
+  install -m 755 "$WORK/stage/kiana-rpc" "$BIN_DIR/kiana-rpc" || exit 1
+  install -m 755 "$WORK/stage/kiana-host" "$BIN_DIR/kiana-host" || exit 1
+  if [ -f "$WORK/stage/kiana-codex" ]; then install -m 755 "$WORK/stage/kiana-codex" "$BIN_DIR/kiana-codex" || exit 1; fi
+  "$BIN_DIR/kiana" --version || exit 1
+)</pre>
+    <p class="muted">Windows 上先核对 <code>Get-FileHash -Algorithm SHA256</code> 与 <code>SHA256SUMS</code> 对应行完全一致再 <code>Expand-Archive</code>。完整 PowerShell 校验片段见 <a href="wiki/user/getting-started.md">快速开始 1.1 节</a>。</p>
+  </section>
+
+  <section class="card" id="upgrade-uninstall-troubleshoot">
+    <h2>8. 升级、卸载与常见问题排查</h2>
+    <h3>升级</h3>
+    <ul>
+      <li>脚本安装：重跑第 3 节同一安装命令即可装到最新正式版，或给安装脚本传 <code>--version vX.Y.Z</code> / <code>-Version vX.Y.Z</code> 指定版本。</li>
+      <li>Homebrew：<code>brew update</code> 后 <code>brew upgrade shirosoralumie648/kiana/kiana</code>。</li>
+      <li>Scoop（<code>packages</code> 分支首次播种后可用）：只运行第 4.2 节的 <code>scoop update kiana</code>；重跑 <code>scoop install ...</code> URL 命令对已安装版本无效（只警告并退出 0）。</li>
+      <li>winget：上架后可用 <code>winget upgrade --id Shirosoralumie648.Kiana -e</code>。</li>
+      <li>直接解压：备份后替换可执行文件；升级大版本前阅读发布页 CHANGELOG 与<a href="wiki/13-release-and-compatibility.md">数据兼容说明</a>。</li>
+    </ul>
+
+    <h3>卸载（保留个人配置与会话数据）</h3>
+    <p>安装脚本管理的路径默认在 <code>~/.kiana</code>（其中 <code>~/.kiana/bin</code> 是入口目录）。卸载只清理安装器管理的二进制和标记过的发行目录，<strong>保留</strong>你的个人设置、模型配置、会话日志以及 <code>~/.kiana</code> 下非安装器生成的文件。卸载前先用试运行核对要删什么：</p>
+    <p>第 3 节安装时脚本只从网络下载后运行、没有留在当前目录，所以卸载前<strong>重新下载官方脚本到独立临时文件</strong>再运行试运行参数（绝不执行当前目录里碰巧同名的 <code>install.sh</code>，也绝不漏掉参数在别的项目上误卸载）。两段各自独立复制运行，未注释的每一行都是实际命令：</p>
+    <div class="code-head"><span>Linux / macOS 卸载试运行（不会删除任何文件）</span><button type="button" class="btn small secondary" data-copy="cmd-uninstall-dry">复制</button></div>
+    <pre id="cmd-uninstall-dry">(
+  KIANA_UNINSTALL_TMP="$(mktemp "${TMPDIR:-/tmp}/kiana-uninstall.XXXXXX")" || exit 1
+  trap 'rm -f "$KIANA_UNINSTALL_TMP"' EXIT
+  curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh -o "$KIANA_UNINSTALL_TMP" || exit 1
+  bash "$KIANA_UNINSTALL_TMP" --uninstall --dry-run || exit 1
+)</pre>
+    <div class="code-head"><span>Windows PowerShell 卸载试运行（单独复制这一段，不会删除任何文件）</span><button type="button" class="btn small secondary" data-copy="cmd-uninstall-ps">复制</button></div>
+    <pre id="cmd-uninstall-ps">$kianaUninstallScript = Join-Path $env:TEMP ("kiana-uninstall-" + [Guid]::NewGuid().ToString("N") + ".ps1")
+try {
+  Invoke-WebRequest -Uri 'https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1' -OutFile $kianaUninstallScript -ErrorAction Stop
+  powershell -NoProfile -ExecutionPolicy Bypass -File $kianaUninstallScript -Uninstall -DryRun
+  if ($LASTEXITCODE -ne 0) { throw "Kiana 卸载试运行失败（退出码 $LASTEXITCODE）" }
+} finally {
+  Remove-Item -LiteralPath $kianaUninstallScript -Force -ErrorAction SilentlyContinue
+}</pre>
+    <p class="muted">上面两段同样用 <code>-ExecutionPolicy Bypass</code> 仅放行该次子进程。核对试运行输出无误后，把对应块里的 <code>--uninstall --dry-run</code> 改成 <code>--uninstall</code>（PowerShell 把 <code>-Uninstall -DryRun</code> 改成 <code>-Uninstall</code>）再运行，才会真正卸载。若启动文件里有安装器以 <code># Kiana CLI</code> 注释标记的 PATH 行，可手动删掉那一行；<code>~/.kiana</code> 里的个人配置与历史会话确认不再需要后才自行备份删除。包管理器安装的用各自卸载命令（<code>brew uninstall shirosoralumie648/kiana/kiana</code>、<code>scoop uninstall kiana</code>）。命令 <code>kiana uninstall</code> 是卸载扩展包的，不要与卸载 CLI 本体混淆。</p>
+
+    <h3>PATH 冲突：装完了但运行的还是旧版或找不到命令</h3>
+    <ul>
+      <li>Linux / macOS 查看到底命中了哪个二进制：<code>type -a kiana</code>（Bash/Zsh 内建命令；Bash 的 <code>command -v</code> 只返回首个命中且不支持 <code>-a</code> 选项）。如果排在 <code>~/.kiana/bin</code> 或 <code>~/.local/bin</code> 前面的是 <code>/usr/local/bin/kiana</code> 或 Homebrew 路径，说明 shell 启动文件里的 PATH 顺序把旧目录放在前面了，或者存在 hash 缓存（先跑 <code>hash -r</code>）。</li>
+      <li>Windows PowerShell 查看所有同名命令：<code>Get-Command kiana -All</code>。如果有多个来源（例如同时用 Scoop 和安装脚本装过），先卸载不用的那一份，避免入口互相覆盖。</li>
+      <li>新开终端确认持久 PATH 是否包含 <code>~/.kiana/bin</code>（Windows 为用户环境变量 Path）。旧版 <code>v0.1.0</code> 安装器不会自动改启动文件。</li>
+    </ul>
+
+    <h3>平台安全提示与运行库</h3>
+    <ul>
+      <li><strong>macOS Gatekeeper：</strong>正式版尚无 Apple Developer ID 签名与公证，首次打开可能提示「无法验证开发者」或「已损坏」。先核对 SHA256 确认文件来自官方 Release 且未被篡改；企业设备请遵守组织策略。个人机器可在「系统设置 → 隐私与安全性」里对刚下载并校验过的程序选择仍要打开，或右键点击程序选「打开」。</li>
+      <li><strong>Windows SmartScreen：</strong>安装包和 CLI 未做 Authenticode 代码签名时，SmartScreen 可能显示蓝色警告。核对仓库名 <code>shirosoralumie648/kiana</code> 与 SHA256 后再决定是否继续；不要为绕过组织策略而关闭 Defender。</li>
+      <li><strong>缺少 VCRUNTIME140.dll（Windows）：</strong>Kiana 的 Windows 可执行文件依赖 Visual C++ v14 x64 运行库。请到微软官方页面 <a href="https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist?view=msvc-170">最新支持的 Visual C++ 可再发行组件包</a>下载并安装 x64 版本（直链 <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">vc_redist.x64.exe</a>），装完重开终端再运行 <code>kiana --version</code>。</li>
+      <li><strong>Linux glibc 报错：</strong>Linux x86_64 预编译包要求 glibc 2.35 或更高版本（例如 Ubuntu 22.04 及以上、Debian 12 及以上）。在较老发行版（如 CentOS 7、Ubuntu 20.04）上会出现 <code>version 'GLIBC_2.35' not found</code> 之类错误；请升级系统、使用较新的容器，或在目标机器上从源码构建，不要手动替换系统 glibc。</li>
+      <li><strong>包管理器未就绪或比脚本旧：</strong>GitHub 远端 <code>packages</code> 分支尚未创建时，Homebrew 和 Scoop 无法通过包管理器安装（Homebrew 在 git 步骤非零退出，Scoop 拉取 JSON 得到 404），请先使用第 2、3 节安装脚本；首次播种后，<code>packages</code> 分支由 <code>packages</code> CI 任务在正式 Release 发布成功（<code>needs.release.result == 'success'</code>）后更新。如果版本看起来没跟上，请检查 Releases 页最新正式版是否真的是你需要的版本。</li>
+    </ul>
+  </section>
+
+  <section class="card" id="how-it-works">
+    <h2>9. 本页如何离线打开、为什么不走 GitHub Pages</h2>
+    <p><strong>为什么不用 GitHub Pages 托管：</strong>本仓库默认分支是 <code>master</code>，未开启 GitHub Pages，也不为本页改变仓库托管或默认分支设置。本页就是仓库里普通的一个 HTML 文件 <code>docs/download.html</code>，随代码版本一起审阅、一起分发。</p>
+    <p><strong>为什么本地直接双击打开也不会遇到 raw CORS 问题：</strong>本页下载链接与安装脚本都指向 <code>https://github.com/...</code> 正式下载域；Scoop 用的 <code>https://raw.githubusercontent.com/shirosoralumie648/kiana/packages/bucket/kiana.json</code> 是由 Scoop 在终端里请求并返回 <code>text/plain</code> 纯文本，不经过浏览器跨域请求。本页唯一的一次网络请求是向 GitHub 官方 REST API（<code>api.github.com</code>）查询最新 Release 元数据，该接口官方支持浏览器跨域（CORS）。即便浏览器限制 <code>file://</code> 来源发请求、离线或 API 限流，页面也只会停留在静态模式并显示中文原因，所有按钮仍可点开发布页手动下载。</p>
+    <p><strong>如果你正在 GitHub 网页或 Raw 页看源码（还没有本地 HTML 文件）：</strong>因为仓库未开启 GitHub Pages，在 GitHub 仓库页点击 <code>docs/download.html</code>（<code>blob</code> 路径）只进入代码查看器，显示几百行 HTML 源码；点击 GitHub 页面的 Raw 按钮或打开 <code>https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html</code>，服务器返回的 <code>content-type</code> 是 <code>text/plain; charset=utf-8</code> 并带 <code>x-content-type-options: nosniff</code>，浏览器同样只把内容当纯文本源码显示，不会渲染按钮也不会执行脚本。请先按下面任一方法把原始文件保存成本地 <code>.html</code> 文件（确认后缀是 <code>.html</code> 而不是 <code>.txt</code>），再双击用浏览器打开。</p>
+    <div class="code-head"><span>命令行直接把原始 HTML 下载为本地文件（Windows 可用浏览器 Raw 页另存代替）</span><button type="button" class="btn small secondary" data-copy="cmd-save-local">复制</button></div>
+    <pre id="cmd-save-local">curl -fsSL https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html -o kiana-download.html</pre>
+    <p>不想用命令行：在浏览器打开上面的 <a href="https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html">Raw 地址</a>，等纯文本源码完整显示后按 <code>Ctrl+S</code>（macOS 按 <code>Cmd+S</code>）打开「网页另存为」，保存类型选「所有文件」并把文件名写为 <code>kiana-download.html</code>（不要带 <code>.txt</code> 后缀），保存后双击该文件即可。或者在 GitHub 仓库主页点击 <code>Code</code> → <code>Download ZIP</code> 下载整个分支压缩包，解压后双击其中的 <code>docs/download.html</code>（目录结构完整保留时页内相对 Markdown 链接也能用）。</p>
+    <h3>三种本地打开方式（拿到本地 .html 文件后任选其一）</h3>
+    <ol>
+      <li><strong>直接双击文件（最简单）：</strong>在文件管理器里双击仓库中的 <code>docs/download.html</code>，或在终端执行：
+        <div class="code-head"><span>macOS / Linux 直接用默认浏览器打开</span><button type="button" class="btn small secondary" data-copy="cmd-open-file">复制</button></div>
+        <pre id="cmd-open-file">open docs/download.html
+# Linux 桌面环境用：xdg-open docs/download.html</pre>
+        此时地址栏是 <code>file://...</code> 协议。页面不加载任何外部脚本、样式或字体，离线状态下 100% 可读可复制，下载按钮依然指向最新发布页。</li>
+      <li><strong>用 Python 起一个本地静态服务器（最标准的浏览体验，无 file:// 限制）：</strong>在仓库根目录执行：
+        <div class="code-head"><span>本地 HTTP 服务（只监听本机回环地址更安全）</span><button type="button" class="btn small secondary" data-copy="cmd-http-server">复制</button></div>
+        <pre id="cmd-http-server">python3 -m http.server 8000 --bind 127.0.0.1</pre>
+        然后在浏览器地址栏输入 <code>http://127.0.0.1:8000/docs/download.html</code> 打开（在本页显示的相对链接 <a href="http://127.0.0.1:8000/docs/download.html">http://127.0.0.1:8000/docs/download.html</a> 只有当你已经启动了这个本地服务时才能点开）。按 <code>Ctrl+C</code> 停止服务。</li>
+      <li><strong>把单文件保存到任意位置（含 Raw 页另存为）：</strong>用上面介绍的 Raw 页 <code>Ctrl+S</code>（macOS <code>Cmd+S</code>）另存为 <code>kiana-download.html</code> 后双击，或把仓库里的 <code>docs/download.html</code> 复制到 U 盘或别的目录直接用浏览器打开（也可在本页按键盘 <code>Ctrl+S</code> 把已渲染的本页另存为 HTML 再带走）。因为没有外部依赖，单独一个文件就能完整显示说明和命令。注意此时页面内指向同仓库其他 Markdown 文件的相对链接（如 <code>wiki/user/getting-started.md</code> 或 <code>../ide/README.md</code>）只有在仓库目录结构完整保留时才能打开；脱离仓库时请改用页面上的 GitHub 在线文档链接。</li>
+    </ol>
+    <p class="muted">隐私与安全说明：本页不收集任何数据，不写 Cookie 或 localStorage，只向 GitHub 官方公开 API 发一次匿名只读 GET 请求获取最新 Release 版本号和附件清单；所有写入网页的内容都通过 <code>textContent</code> 或经过白名单校验后的 <code>href</code> 设置，不拼接 HTML。</p>
+  </section>
+
+  <footer>
+    <p>Kiana · MIT License · 本页位于 <code>docs/download.html</code>，与 <a href="https://github.com/shirosoralumie648/kiana/blob/dev/docs/wiki/user/getting-started.md">快速开始 Wiki</a> 同步维护。</p>
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var LATEST_PAGE = "https://github.com/shirosoralumie648/kiana/releases/latest";
+  var statusCli = document.getElementById("status-cli");
+  var statusIde = document.getElementById("status-ide");
+  var POSIX_ONE_LINER = "curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash";
+  var WINDOWS_ONE_LINER = "powershell -NoProfile -ExecutionPolicy Bypass -Command '$p=Join-Path $env:TEMP (''kiana-install-''+[Guid]::NewGuid().ToString(''N'')+''.ps1''); Invoke-WebRequest ''https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1'' -OutFile $p; & $p; Remove-Item $p -Force -ErrorAction SilentlyContinue'";
+
+  function isTrustedAssetUrl(u) {
+    return typeof u === "string" && u.indexOf("https://github.com/") === 0;
+  }
+
+  function setHref(el, url) {
+    if (isTrustedAssetUrl(url) || (typeof url === "string" && url.indexOf("https://api.github.com/") === 0)) {
+      el.setAttribute("href", url);
+    }
+  }
+
+  function findAsset(assets, exactName) {
+    if (!Array.isArray(assets) || typeof exactName !== "string" || exactName.length === 0) {
+      return null;
+    }
+    for (var i = 0; i < assets.length; i++) {
+      var a = assets[i];
+      if (a && a.name === exactName && isTrustedAssetUrl(a.browser_download_url)) {
+        return a.browser_download_url;
+      }
+    }
+    return null;
+  }
+
+  function detectPlatformInfo() {
+    var ua = (typeof navigator !== "undefined" && typeof navigator.userAgent === "string") ? navigator.userAgent : "";
+    var np = (typeof navigator !== "undefined" && typeof navigator.platform === "string") ? navigator.platform : "";
+    var arch = "";
+    if (typeof navigator !== "undefined" && navigator.userAgentData &&
+        typeof navigator.userAgentData.architecture === "string") {
+      arch = navigator.userAgentData.architecture.toLowerCase();
+    }
+    if (/windows/i.test(ua) || /^win/i.test(np)) {
+      return { key: "windows-x86_64", macAmbiguous: false };
+    }
+    if (/mac/i.test(ua) || /mac/i.test(np)) {
+      if (arch === "x86" || arch === "x86_64" || arch === "amd64") {
+        return { key: "macos-x86_64", macAmbiguous: false };
+      }
+      if (arch === "arm" || arch === "arm64" || arch === "aarch64") {
+        return { key: "macos-aarch64", macAmbiguous: false };
+      }
+      return { key: "macos-aarch64", macAmbiguous: true };
+    }
+    return { key: "linux-x86_64", macAmbiguous: false };
+  }
+
+  function recommendationFor(info) {
+    if (info.key === "windows-x86_64") {
+      return {
+        key: "windows-x86_64",
+        label: "Windows x64",
+        oneLiner: WINDOWS_ONE_LINER,
+        preId: "cmd-powershell",
+        hint: "已按当前浏览器识别为 Windows x64：主按钮已高亮为「下载 Windows x64」，对应第 3 节 PowerShell 命令块（已加框），下面也给出一行安装命令（请在 PowerShell 中粘贴运行）。"
+      };
+    }
+    if (info.key === "macos-x86_64") {
+      return {
+        key: "macos-x86_64",
+        label: "macOS x86_64 (Intel)",
+        oneLiner: POSIX_ONE_LINER,
+        preId: "cmd-posix",
+        hint: "已按当前浏览器识别为 Intel Mac（macOS x86_64）：主按钮已高亮为「下载 macOS x86_64」，对应第 3 节 Linux / macOS 安装块（已加框），一行命令如下。"
+      };
+    }
+    if (info.key === "macos-aarch64") {
+      var extra = info.macAmbiguous
+        ? "注意：当前浏览器（如 Safari / Firefox）只上报 MacIntel，未提供 CPU 架构信息，这里按多数 Mac 默认推荐 Apple 芯片 arm64；如果你的机器是 Intel Mac，或原生（非 Rosetta）终端 uname -m 输出 x86_64，请改点「下载 macOS x86_64」。"
+        : "已识别为 Apple Silicon（arm64）Mac。若终端运行在 Rosetta 下导致 uname -m 显示 x86_64，也不要改下 Intel 包。";
+      return {
+        key: "macos-aarch64",
+        label: "macOS arm64 (Apple Silicon)",
+        oneLiner: POSIX_ONE_LINER,
+        preId: "cmd-posix",
+        hint: "推荐平台为 macOS arm64 (Apple Silicon)：主按钮已高亮为「下载 macOS arm64」，对应第 3 节 Linux / macOS 安装块（已加框）。" + extra
+      };
+    }
+    return {
+      key: "linux-x86_64",
+      label: "Linux x86_64",
+      oneLiner: POSIX_ONE_LINER,
+      preId: "cmd-posix",
+      hint: "当前浏览器按 Linux x86_64 处理：主按钮已高亮为「下载 Linux x86_64」，对应第 3 节 Linux / macOS 安装块（已加框）。其他 Linux 架构（如 arm64）请打开发布页确认是否有对应构建。"
+    };
+  }
+
+  function applyRecommendationToPre(preId) {
+    if (!document.getElementById || !document.getElementById("cmd-posix")) { return; }
+    var ids = ["cmd-posix", "cmd-powershell"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (el && el.classList) {
+        if (ids[i] === preId) { el.classList.add("recommended-cmd"); }
+        else { el.classList.remove("recommended-cmd"); }
+      }
+    }
+  }
+
+  function applyPlatformRecommendation() {
+    var info = detectPlatformInfo();
+    var rec = recommendationFor(info);
+    var archives = document.querySelectorAll('a[data-asset-kind="archive"]');
+    for (var i = 0; i < archives.length; i++) {
+      var node = archives[i];
+      var match = node.getAttribute("data-asset-platform") === rec.key;
+      if (node.classList) {
+        if (match) { node.classList.add("primary"); } else { node.classList.remove("primary"); }
+      }
+      if (match) {
+        node.setAttribute("aria-current", "true");
+      } else if (node.removeAttribute) {
+        node.removeAttribute("aria-current");
+      }
+    }
+    var hintEl = document.getElementById("platform-hint");
+    if (hintEl) { hintEl.textContent = rec.hint; }
+    var oneEl = document.getElementById("recommended-install");
+    if (oneEl) { oneEl.textContent = rec.oneLiner; }
+    applyRecommendationToPre(rec.preId);
+  }
+
+  function bindOne(btn) {
+    var originalLabel = btn.textContent;
+    var resetTimer = null;
+    function clearReset() {
+      if (resetTimer !== null) {
+        clearTimeout(resetTimer);
+        resetTimer = null;
+      }
+    }
+    function scheduleReset() {
+      clearReset();
+      resetTimer = setTimeout(function () {
+        resetTimer = null;
+        btn.textContent = originalLabel;
+      }, 1500);
+    }
+    function restoreFocus() {
+      if (typeof btn.focus === "function") { btn.focus(); }
+    }
+    function done() {
+      btn.textContent = "已复制";
+      scheduleReset();
+      restoreFocus();
+    }
+    function fail() {
+      btn.textContent = "复制失败，请手动选中命令复制";
+      scheduleReset();
+      restoreFocus();
+    }
+    function cleanupArea(area) {
+      try {
+        if (area.parentNode && area.parentNode.removeChild) {
+          area.parentNode.removeChild(area);
+        } else if (document.body && document.body.removeChild) {
+          document.body.removeChild(area);
+        }
+      } catch (e2) { /* ignore cleanup errors */ }
+    }
+    function fallback(text) {
+      var area = document.createElement("textarea");
+      var ok = false;
+      try {
+        area.value = text;
+        area.setAttribute("readonly", "readonly");
+        area.style.position = "fixed";
+        area.style.left = "-9999px";
+        document.body.appendChild(area);
+        area.select();
+        ok = document.execCommand("copy") === true;
+      } catch (e) {
+        ok = false;
+      } finally {
+        cleanupArea(area);
+      }
+      return ok;
+    }
+    btn.addEventListener("click", function () {
+      var target = document.getElementById(btn.getAttribute("data-copy"));
+      if (!target) { return; }
+      var text = target.textContent || "";
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(function () {
+          done();
+        }, function () {
+          if (fallback(text)) { done(); } else { fail(); }
+        });
+      } else if (fallback(text)) {
+        done();
+      } else {
+        fail();
+      }
+    });
+  }
+
+  function bindCopyButtons() {
+    if (!document.querySelectorAll) { return; }
+    var buttons = document.querySelectorAll("button[data-copy]");
+    for (var i = 0; i < buttons.length; i++) {
+      bindOne(buttons[i]);
+    }
+  }
+
+  applyPlatformRecommendation();
+  bindCopyButtons();
+
+  var controller = new AbortController();
+  var timer = setTimeout(function () { controller.abort(); }, 8000);
+
+  fetch("https://api.github.com/repos/shirosoralumie648/kiana/releases/latest", {
+    method: "GET",
+    headers: { "Accept": "application/vnd.github+json" },
+    signal: controller.signal
+  }).then(function (resp) {
+    clearTimeout(timer);
+    if (!resp.ok) {
+      throw new Error("HTTP " + resp.status);
+    }
+    return resp.json();
+  }).then(function (data) {
+    var tag = data && typeof data.tag_name === "string" ? data.tag_name : "";
+    if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(tag)) {
+      throw new Error("unexpected tag");
+    }
+    var base = tag.slice(1).split("-")[0];
+    var assets = data.assets || [];
+    var linkNodes = document.querySelectorAll("[data-asset-kind]");
+    for (var i = 0; i < linkNodes.length; i++) {
+      var node = linkNodes[i];
+      var kind = node.getAttribute("data-asset-kind");
+      var plat = node.getAttribute("data-asset-platform") || "";
+      var url = null;
+      if (kind === "archive") {
+        var ext = plat === "windows-x86_64" ? ".zip" : ".tar.gz";
+        url = findAsset(assets, "kiana-" + tag + "-" + plat + ext);
+      } else if (kind === "vsix") {
+        url = findAsset(assets, "kiana-vscode-" + base + ".vsix");
+      } else if (kind === "ide") {
+        var iext = plat === "windows-x86_64" ? ".exe" : (plat.indexOf("macos") === 0 ? ".dmg" : ".deb");
+        url = findAsset(assets, "kiana-ide-" + base + "-" + plat + iext);
+      } else if (kind === "SHA256SUMS" || kind === "install.sh" || kind === "install.ps1") {
+        url = findAsset(assets, kind);
+      }
+      if (isTrustedAssetUrl(url)) {
+        setHref(node, url);
+      } else {
+        node.setAttribute("href", LATEST_PAGE);
+      }
+    }
+    if (statusCli) {
+      statusCli.textContent = "已获取最新正式版 " + tag + "：上方平台按钮已指向该版本的精确归档直链（.primary 标记的仍是当前系统推荐项）；若只想看全部文件，右侧链接仍可打开发布页。";
+    }
+    if (statusIde) {
+      var ideSample = findAsset(assets, "kiana-ide-" + base + "-linux-x86_64.deb") ||
+                      findAsset(assets, "kiana-ide-" + base + "-macos-aarch64.dmg") ||
+                      findAsset(assets, "kiana-ide-" + base + "-macos-x86_64.dmg") ||
+                      findAsset(assets, "kiana-ide-" + base + "-windows-x86_64.exe");
+      if (ideSample) {
+        statusIde.textContent = "最新正式版 " + tag + " 附带 IDE 安装包，上方按钮已更新为对应直链（下载后请先核对同名 .sha256）。";
+      } else {
+        statusIde.textContent = "最新正式版 " + tag + " 未附带 IDE 安装包，请查看下方三种替代获取方式（历史 v0.1.0 附件不会补发）。";
+      }
+    }
+  }).catch(function () {
+    clearTimeout(timer);
+    var fallbackLinks = document.querySelectorAll("[data-asset-kind]");
+    for (var j = 0; j < fallbackLinks.length; j++) {
+      fallbackLinks[j].setAttribute("href", LATEST_PAGE);
+    }
+    if (statusCli) {
+      statusCli.textContent = "未能自动获取最新版本号（GitHub API 匿名额度限流、离线或超时）。下方按钮仍可前往最新发布页手动下载，全部安装命令与说明可直接使用。";
+    }
+  });
+})();
+</script>
+</body>
+</html>

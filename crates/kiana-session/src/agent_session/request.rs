@@ -5,8 +5,10 @@ use kiana_ai::fallback_models::{FallbackChain, is_overload_error};
 
 use super::fallback_models::strip_signature_blocks;
 use super::*;
+mod attachments;
 mod scoped_tools;
 use scoped_tools::declare_scoped_tools;
+
 impl Core {
     /// Use the same authorized model view for reports and requests. The
     /// underlying transcript and the full worker tool registry stay intact.
@@ -164,65 +166,6 @@ impl Core {
         self.attach_work_projection(context, model, scoped).await;
     }
 
-    /// 把压缩后的 hidden context 注入本次请求副本。
-    ///
-    /// 只对请求副本生效（不持久化、不是 tool result）；如果加上附件后估算超过模型窗口，
-    /// 直接丢弃附件——恢复信息是增强，不应把本来能发的请求推成 overflow。
-    fn attach_recovery_context(
-        &self,
-        context: &mut AgentContext,
-        model: &Model,
-        current_work: Option<crate::subagent::WorkId>,
-        current_work_uid: Option<&str>,
-    ) {
-        let Some(attachment) = lock(&self.pending_recovery_attachment).take() else {
-            return;
-        };
-        // 同时核对两个可选身份，避免仅有 UID 的不同 Work 共享恢复附件。
-        if attachment.work_id != current_work || attachment.work_uid.as_deref() != current_work_uid
-        {
-            return;
-        }
-        // 脚本化测试 provider 的窗口只驱动阈值判定，不执行 provider 侧预算；注入附件
-        // 会改变脚本轨迹的 usage/overflow 判定。真实 provider 才注入。
-        if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
-            return;
-        }
-        let mut candidate = context.clone();
-        // CTX-03：恢复附件包含文件正文、工具输出与技能正文，是低信任参考数据。
-        // 它只能以 user 消息进入请求，不能提升为 system 指令。
-        candidate
-            .messages
-            .push(AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Text(attachment.text),
-                timestamp: now_ms(),
-            })));
-        let transcript = transcript_for_context(&candidate);
-        if precheck_input_with_defaults(&transcript, model).is_err() {
-            return;
-        }
-        *context = candidate;
-    }
-
-    /// 把 hook 的 `additionalContext` 注入本次请求副本。
-    ///
-    /// 与压缩恢复附件一样只对请求副本生效（不写会话）；每个条目已经由
-    /// [`Core::queue_hook_context`] 包好 `<hook-context>` 标签并做过 XML 转义。
-    fn attach_hook_contexts(&self, context: &mut AgentContext) {
-        for text in self.take_hook_contexts() {
-            // CTX-03：hook additionalContext 来自扩展/外部资料，是参考数据，不是
-            // 系统指令。标签本身由 queue_hook_context 加上 source/trust 属性。
-            context
-                .messages
-                .push(AgentMessage::Standard(Message::User(UserMessage {
-                    role: UserRole::User,
-                    content: UserContent::Text(text),
-                    timestamp: now_ms(),
-                })));
-        }
-    }
-
     /// 请求前输入预检（第 9 周）：估算放不进窗口时先压缩一次，仍放不进则返回 typed
     /// `ContextWindowExceeded`，由流函数入口在下一次 stream 调用时失败（零 provider 请求）。
     /// 请求前输入预检；必要时压缩并**重新应用 Work 作用域**。
@@ -245,19 +188,36 @@ impl Core {
         if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
             return (None, None);
         }
-        let transcript = transcript_for_context(context);
-        let error = match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => return (None, None),
+        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
+            model,
+            transcript_for_context(context),
+        );
+        let input_error = match precheck_input_with_defaults(&transcript, model) {
+            Ok(_) => None,
             Err(_) if self.compiled_history_fits(model, &transcript) => return (None, None),
-            Err(error) => error,
+            Err(error) => Some(error),
         };
+        // 发请求前估算回答空间：适配器会再扣 4096 安全余量，若只剩极少空间，模型只能
+        // 吐出半个词，随后再压缩重试既多付输入费用又白等一轮。空间不够时先压缩一次。
+        let room = estimate_answer_room(
+            &transcript,
+            model.context_window.unwrap_or(0),
+            model.max_tokens,
+        );
+        if input_error.is_none() && room.fits() {
+            return (None, None);
+        }
         let settings = self.compaction_settings(Some(model));
         if !settings.enabled {
-            // 不能把已知超窗的请求发出去：压缩关闭时直接返回 typed 错误。
-            return (Some(error.into()), None);
+            // 不能把已知放不下的请求发出去：压缩关闭时直接返回可读错误。
+            let error = match input_error {
+                Some(error) => error.into(),
+                None => super::helpers::answer_room_error(&room, false, false, false),
+            };
+            return (Some(error), None);
         }
         // Use the same adaptive, scope-aware preparation used after a turn.
-        // A second precheck below still rejects an unsendable request.
+        // A second check below still rejects an unsendable request.
         self.run_auto_compaction_for(CompactionReason::Overflow, false, Some(model))
             .await;
         let projection = self.projection();
@@ -271,12 +231,35 @@ impl Core {
         self.select_desk_history(&projection, &mut refreshed);
         context.messages = refreshed.messages.clone();
         declare_scoped_tools(context, &refreshed);
-        let transcript = transcript_for_context(context);
-        match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => (None, Some(refreshed)),
-            Err(_) if self.compiled_history_fits(model, &transcript) => (None, Some(refreshed)),
-            Err(error) => (Some(error.into()), Some(refreshed)),
+        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
+            model,
+            transcript_for_context(context),
+        );
+        let input_overflow = match precheck_input_with_defaults(&transcript, model) {
+            Ok(_) => false,
+            Err(_) if self.compiled_history_fits(model, &transcript) => {
+                return (None, Some(refreshed));
+            }
+            Err(_) => true,
+        };
+        let room = estimate_answer_room(
+            &transcript,
+            model.context_window.unwrap_or(0),
+            model.max_tokens,
+        );
+        if input_overflow {
+            return (
+                Some(super::helpers::answer_room_error(&room, true, true, true)),
+                Some(refreshed),
+            );
         }
+        if !room.fits() {
+            return (
+                Some(super::helpers::answer_room_error(&room, false, true, true)),
+                Some(refreshed),
+            );
+        }
+        (None, Some(refreshed))
     }
 
     // -- prepareRequest 投影 -------------------------------------------------

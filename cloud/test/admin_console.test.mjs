@@ -63,3 +63,43 @@ test('admin role defaults to hidden even for a previously used fixture identity'
     assert.equal((await cloud.send('/api/admin/'+path,{...identity,method})).status,404,path);
   }
 });
+
+test('admin web search switches, per-model caps and validation take effect immediately',{timeout:120000},async t=>{
+  const catalog=[
+    {id:'searchable',name:'Searchable',api:'openai-completions',contextWindow:100,maxTokens:20,
+      cost:{input:1,output:2},webSearch:true,searchCostPer1000:12.5,
+      endpoint:'http://127.0.0.1:9/v1/chat/completions',secret:'MODEL_KEY_TEST'},
+    {id:'plain',name:'Plain',api:'openai-completions',contextWindow:100,maxTokens:20,
+      cost:{input:1,output:2},
+      endpoint:'http://127.0.0.1:9/v1/chat/completions',secret:'MODEL_KEY_TEST'}
+  ];
+  const cloud=await startCloud(t,{ADMIN_GITHUB_IDS:'42',MODEL_CATALOG:JSON.stringify(catalog)});
+  const manager=await cloud.browser(42);
+  const initial=await (await cloud.send('/api/admin/config',manager)).json();
+  assert.equal(initial.revision,0);
+  assert.deepEqual(initial.config.webSearch,{disabled:false,maxUses:null,models:{}});
+  assert.deepEqual(initial.availableModels.map(m=>[m.id,m.webSearch,m.searchCostPer1000]),
+    [['searchable',true,12.5],['plain',false,null]]);
+  const base={models:null,dailyLimit:null,registration:'open',allowlist:[]};
+  const put=(revision,webSearch)=>cloud.send('/api/admin/config',{...manager,method:'PUT',
+    data:{revision,config:{...base,webSearch}}});
+  for(const bad of [
+    {maxUses:0},
+    {maxUses:101},
+    {models:{ghost:{enabled:true}}},
+    {models:{plain:{enabled:true}}},
+    {models:{searchable:{enabled:true,maxUses:0}}},
+    {models:{searchable:{enabled:true,maxUses:101}}}
+  ]) assert.equal((await put(0,bad)).status,400,JSON.stringify(bad));
+  assert.equal((await put(0,{disabled:false,maxUses:3,
+    models:{searchable:{enabled:true,maxUses:2},plain:{enabled:false}}})).status,200);
+  const saved=await (await cloud.send('/api/admin/config',manager)).json();
+  assert.equal(saved.revision,1);
+  assert.deepEqual(saved.config.webSearch,{disabled:false,maxUses:3,
+    models:{plain:{enabled:false,maxUses:null},searchable:{enabled:true,maxUses:2}}});
+  assert.equal((await cloud.send('/api/admin/config/rollback',{...manager,method:'POST',
+    data:{revision:1}})).status,200);
+  const restored=await (await cloud.send('/api/admin/config',manager)).json();
+  assert.equal(restored.revision,2);
+  assert.deepEqual(restored.config.webSearch,{disabled:false,maxUses:null,models:{}});
+});

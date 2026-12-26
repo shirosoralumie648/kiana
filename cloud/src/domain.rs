@@ -100,11 +100,24 @@ pub struct Ceiling {
     pub capabilities: Vec<MeshCapability>,
     pub allow_write: bool,
     pub allow_network: bool,
+    // 执行者就绪状态。旧客户端不上报这两个字段，缺省按已就绪处理；
+    // 未就绪时只上报固定原因类别，不接收本地路径或上游报错原文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl Ceiling {
     pub fn valid(&self) -> bool {
-        self.projects.len() <= 64
+        let readiness_ok = match (self.ready, self.reason.as_deref()) {
+            (Some(false), Some(reason)) => kiana_pm_core::reasons::is_known(reason),
+            (Some(false), None) => false,
+            (_, None) => true,
+            (_, Some(_)) => false,
+        };
+        readiness_ok
+            && self.projects.len() <= 64
             && self.projects.iter().all(|a| valid_alias(a))
             && self.projects.iter().collect::<BTreeSet<_>>().len() == self.projects.len()
             && self.descriptions.iter().all(|(alias, description)| {
@@ -152,6 +165,43 @@ mod tests {
             );
         }
         assert!(valid_alias("游戏工具"));
+        assert!(
+            Ceiling {
+                ready: Some(false),
+                reason: Some(kiana_pm_core::reasons::MODEL_AUTH_FAILED.into()),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            Ceiling {
+                ready: Some(true),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Ceiling {
+                ready: Some(false),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Ceiling {
+                ready: Some(false),
+                reason: Some("上游返回的原始报错".into()),
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Ceiling {
+                reason: Some(kiana_pm_core::reasons::NO_MODEL.into()),
+                ..Default::default()
+            }
+            .valid()
+        );
         assert!(valid_id(&uuid::Uuid::new_v4().to_string()));
         assert!(!loopback(
             &Url::parse("https://127.0.0.1.invalid/").unwrap()

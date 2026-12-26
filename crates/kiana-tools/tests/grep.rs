@@ -867,7 +867,7 @@ async fn unformattable_matches_still_consume_the_limit() {
     // TS（真实 rg）实测：text 只剩 limit 通知，details 为 { matchLimitReached: 1 }。
     assert_eq!(
         text_output(&result),
-        "\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]"
+        "\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern; 1 more match not shown]"
     );
     assert_eq!(details(&result), json!({ "matchLimitReached": 1 }));
 }
@@ -1038,4 +1038,278 @@ fn contribution_and_schema_match_ts() {
         grep_definition("/", Some(Arc::new(LocalGrepOperations))).name,
         "grep"
     );
+}
+
+#[cfg(unix)]
+mod issue_418 {
+    use super::*;
+    use kiana_core::config::OfflineOverride;
+    use kiana_core::tools_manager::ToolsManagerEnv;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_rg_definition(
+        root: &Path,
+        script: &str,
+        filtered: bool,
+    ) -> (TempDir, std::path::PathBuf, ToolDefinition) {
+        let dir = TempDir::new().expect("temp bin dir");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let rg_path = bin_dir.join("rg");
+        std::fs::write(&rg_path, script).unwrap();
+        std::fs::set_permissions(&rg_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = ToolsManagerEnv {
+            bin_dir: Some(bin_dir),
+            command_exists: Some(Arc::new(|_| false)),
+            ..Default::default()
+        };
+        let path_filter = if filtered {
+            Some(
+                Arc::new(move |path: &Path| !path.to_string_lossy().contains("hidden-name"))
+                    as Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+            )
+        } else {
+            None
+        };
+        let definition = create_grep_tool_definition(
+            root.to_string_lossy(),
+            Some(GrepToolOptions {
+                path_filter,
+                tools_env: Some(env),
+                ..Default::default()
+            }),
+        );
+        (dir, rg_path, definition)
+    }
+
+    fn write_mode(rg_path: &Path, template: &str, mode: &str) {
+        let script = template.replacen("mode=\"$W418_MODE\"", &format!("mode=\"{mode}\""), 1);
+        std::fs::write(rg_path, script).unwrap();
+    }
+
+    #[tokio::test]
+    async fn regex_errors_report_reason_and_fix_even_with_a_path_filter() {
+        let script = r#"#!/bin/sh
+mode="$W418_MODE"
+case "$mode" in
+  unclosed)
+    printf 'rg: regex parse error:\n    (?:foo()\n       ^\nerror: unclosed group\n' >&2
+    exit 2 ;;
+  lookaround)
+    printf 'rg: regex parse error:\n    (?:value_1_(?!3))\n           ^^^\nerror: look-around, including look-ahead and look-behind, is not supported\n\nConsider enabling PCRE2 with the --pcre2 flag.\n' >&2
+    exit 2 ;;
+  multiline)
+    printf 'rg: the literal "\\n" is not allowed in a regex\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched.\n' >&2
+    exit 2 ;;
+  io-hidden)
+    printf 'rg: /private/hidden-name.txt: IO error for operation on /private/hidden-name.txt: Permission denied (os error 13)\n' >&2
+    exit 2 ;;
+esac
+exit 1
+"#;
+        let temp = TempDir::new().unwrap();
+        let (_guard, rg_path, definition) = fake_rg_definition(temp.path(), script, true);
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(temp.path());
+
+        for (mode, pattern, reason, hint) in [
+            ("unclosed", "foo(", "unclosed group", "literal"),
+            ("lookaround", "value_1_(?!3)", "look-around", "read tool"),
+            (
+                "multiline",
+                "foo\\nbar",
+                "not allowed in a regex",
+                "read tool",
+            ),
+        ] {
+            write_mode(&rg_path, script, mode);
+            let error = execute(&definition, json!({ "pattern": pattern }), &ctx)
+                .await
+                .expect_err("rg exits 2");
+            assert!(
+                error.message.contains(reason),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains(hint),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert_ne!(error.message, "ripgrep exited with code 2");
+        }
+
+        write_mode(&rg_path, script, "io-hidden");
+        let error = execute(&definition, json!({ "pattern": "foo" }), &ctx)
+            .await
+            .expect_err("rg exits 2");
+        assert!(
+            error.message.contains("ripgrep exited with code 2"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("permission denied"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("hidden-name"), "{}", error.message);
+        assert!(!error.message.contains("/private/"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn newline_filenames_cannot_spoof_regex_diagnostics_with_path_filter() {
+        let script = r#"#!/bin/sh
+mode="$W418_MODE"
+case "$mode" in
+  newline-error-line)
+    printf 'rg: /srv/workspace/blocked\nerror: hidden-name.txt: Permission denied (os error 13)\n' >&2
+    exit 2 ;;
+  spoofed-header-with-io)
+    printf 'rg: /srv/workspace/blocked\nrg: regex parse error:\n    (?:x)\nerror: hidden-name.txt: Permission denied (os error 13)\n' >&2
+    exit 2 ;;
+  spoofed-header-no-io-text)
+    printf 'rg: /srv/workspace/blocked\nrg: regex parse error:\n    (?:x)\nerror: hidden-name.txt\n' >&2
+    exit 2 ;;
+  missing-newline-file)
+    printf 'rg: /srv/workspace/blocked\nerror: hidden-name.txt: No such file or directory (os error 2)\n' >&2
+    exit 2 ;;
+  bare-error-no-header)
+    printf 'error: hidden-name.txt\n' >&2
+    exit 2 ;;
+  real-unclosed)
+    printf 'rg: regex parse error:\n    (?:foo()\n       ^\nerror: unclosed group\n' >&2
+    exit 2 ;;
+esac
+exit 1
+"#;
+        let temp = TempDir::new().unwrap();
+        let (_guard, rg_path, filtered_def) = fake_rg_definition(temp.path(), script, true);
+        let (_unfiltered_guard, _unfiltered_rg, unfiltered_def) =
+            fake_rg_definition(temp.path(), script, false);
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(temp.path());
+
+        for (mode, category) in [
+            ("newline-error-line", "permission denied; file paths hidden"),
+            (
+                "spoofed-header-with-io",
+                "permission denied; file paths hidden",
+            ),
+            ("spoofed-header-no-io-text", "file paths hidden"),
+            (
+                "missing-newline-file",
+                "file or directory not found; file paths hidden",
+            ),
+            ("bare-error-no-header", "file paths hidden"),
+        ] {
+            write_mode(&rg_path, script, mode);
+            let error = execute(&filtered_def, json!({ "pattern": "foo" }), &ctx)
+                .await
+                .expect_err("rg exits 2");
+            assert!(
+                error.message.contains("ripgrep exited with code 2"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains(category),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("regex error"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("hidden-name"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("/srv/"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("blocked"),
+                "mode={mode}: {}",
+                error.message
+            );
+        }
+
+        // 真正的正则语法错误即使开启路径过滤也仍然给出原因与提示。
+        write_mode(&rg_path, script, "real-unclosed");
+        let error = execute(&filtered_def, json!({ "pattern": "foo(" }), &ctx)
+            .await
+            .expect_err("rg exits 2");
+        assert!(
+            error.message.contains("unclosed group"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("literal"), "{}", error.message);
+        assert!(
+            !error.message.contains("file paths hidden"),
+            "{}",
+            error.message
+        );
+
+        // 未开启路径过滤时保持原有行为（直接回显 stderr）。
+        write_mode(&rg_path, script, "bare-error-no-header");
+        let error = execute(&unfiltered_def, json!({ "pattern": "foo(" }), &ctx)
+            .await
+            .expect_err("rg exits 2");
+        assert!(
+            error.message.contains("hidden-name.txt"),
+            "unfiltered stderr is preserved: {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn argv_sorts_by_path_and_limit_notice_counts_unshown_matches() {
+        let script = r#"#!/bin/sh
+for arg in "$@"; do last="$arg"; done
+if [ -n "$W418_UNUSED" ]; then :; fi
+mode="argv"
+case "$mode" in
+  argv)
+    i=1
+    while [ "$i" -le 5 ]; do
+      printf '{"type":"match","data":{"path":{"text":"%s/a.txt"},"lines":{"text":"hit %d\\n"},"line_number":%d}}\n' "$last" "$i" "$i"
+      i=$((i+1))
+    done
+    exit 0 ;;
+esac
+"#;
+        // Record argv to a fixed path passed inside the script text (no env vars needed).
+        let temp = TempDir::new().unwrap();
+        let record = temp.path().join("argv.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{}",
+            record.display(),
+            script.trim_start_matches("#!/bin/sh\n")
+        );
+        let (_guard, _rg_path, definition) = fake_rg_definition(temp.path(), &script, true);
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(temp.path());
+        let result = execute(
+            &definition,
+            json!({ "pattern": "hit", "path": ".", "limit": 2 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let text = text_output(&result);
+        let body = text.split("\n\n[").next().unwrap_or("");
+        assert_eq!(body.lines().count(), 2, "{text}");
+        assert!(text.contains("; 3 more matches not shown"), "{text}");
+        assert_eq!(result.details, json!({ "matchLimitReached": 2 }));
+
+        let argv = std::fs::read_to_string(&record).unwrap();
+        let args: Vec<&str> = argv.lines().collect();
+        assert!(args.contains(&"--sort=path"), "{args:?}");
+    }
 }

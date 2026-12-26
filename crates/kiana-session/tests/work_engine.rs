@@ -164,6 +164,10 @@ async fn personal_home_keeps_its_own_conversation_and_does_not_require_an_empty_
             .unwrap();
         assert!(engine.list().await.unwrap().is_empty());
         engine.switch_to_agents().unwrap();
+        // 已经在 Agents 里再切一次（重新打开会话也走这里），记录不该变长。
+        let written = session.session_manager().get_entries().len();
+        engine.switch_to_agents().unwrap();
+        assert_eq!(session.session_manager().get_entries().len(), written);
         session
             .prompt("agent-secret".into(), Default::default())
             .await

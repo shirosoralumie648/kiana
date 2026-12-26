@@ -531,10 +531,18 @@ async fn persists_user_assistant_tool_result_and_custom_messages_in_order() {
                 "message",
                 "message",
                 "message",
+                "custom",
                 "message",
                 "message"
             ]
         );
+        assert!(harness.session_entries().iter().any(|entry| {
+            matches!(
+                entry,
+                kiana_session_core::session_manager::SessionEntry::Custom(custom)
+                    if custom.custom_type == "kiana.tool-dispatch"
+            )
+        }));
         let roles: Vec<String> = harness
             .session
             .messages()
@@ -780,7 +788,11 @@ async fn run_chunks(chunks: Vec<Vec<u8>>) -> (String, String, Option<String>) {
         }
     });
     harness.cleanup();
-    (result.output, streamed, recorded)
+    (
+        strip_elapsed_note(&result.output),
+        streamed,
+        recorded.map(|text| strip_elapsed_note(&text)),
+    )
 }
 
 /// TS: "strips a color reset split inside its parameters"

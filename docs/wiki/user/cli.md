@@ -127,6 +127,7 @@ kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
 | `--continue`, `-c` | 无 | 继续当前目录最近的会话 |
+| `--recover <action>` | `continue` / `discard` | 非交互恢复上次中断任务（需同时指定 `--continue`/`-c`，隐含无头运行且不读 stdin；`restart` 仅限交互界面） |
 | `--resume`, `-r` | 无 | 打开会话选择器；未选择时打印 `No session selected` 并以 `0` 退出 |
 | `--session <path\|id>` | 会话文件路径或部分 UUID | 打开指定会话 |
 | `--session-id <id>` | 精确的项目会话 ID | 已存在则打开；不存在时打印 `Warning` 并以该 ID 新建；只允许字母数字与 `-` `_` `.`，且首尾必须是字母数字 |
@@ -147,6 +148,7 @@ kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
 
 - `--fork` 不能与 `--session`、`--continue`、`--resume`、`--no-session` 同时使用。
 - `--session-id` 不能与 `--session`、`--continue`、`--resume` 同时使用。
+- `--recover` 不能与 `--resume`/`-r`、`--session`、`--session-id`、`--fork`、`--worktree`、`--ephemeral`、`--serve`/`--serve-control`、`@file`、位置消息、`--input-format stream-json`、`--mode rpc`、`--mode acp`/`--acp`、`--settings -`/`--api-key-stdin` 等冲突选项同时使用；参数冲突在读取 stdin 前报错退出 `2`（详见 [headless](headless.md#continuity-与交互命令)）。
 - 非法 `--session-id` 会报：只允许字母数字、`-`、`_`、`.`，且必须以字母数字开头和结尾。
 
 其他解析边界：
@@ -260,6 +262,8 @@ kiana --remote user@build-host:/srv/project
 
 `--remote` 通过 SSH 启动目标机器上的 `kiana-env`。内建文件与 shell 工具操作远端工作区，
 会话、模型请求和模型凭据保留在本地。`--remote` 与 `--worktree`、`--ephemeral` 互斥。
+由于远端工具读不到本机文件，超过 64 KiB 的管道 stdin 会被拒绝并以退出码 `1` 退出，
+见 [无头模式 stdin](headless.md#stdin)。
 通过 `--offline` 或 `KIANA_OFFLINE=1` 启用离线模式时，Kiana 会在建立 SSH 连接前拒绝 `--remote`。
 有关主机密钥、守护进程选择和诊断，见 [kiana-env](../reference/kiana-env/README.md)。
 
@@ -604,6 +608,8 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 `kiana worktree create [name] [--carry-dirty] [--json]`、`list [--json]`、`remove <name> [--force] [--delete-branch] [--json]`、`sweep [--dry-run] [--force] [--json]` 管理项目工作树。主命令的 `--worktree[=<name>]` 会在启动前选择工作树。
 
+`--carry-dirty` 把源仓库的已暂存、未暂存补丁和非忽略未跟踪文件带进新工作树，并保留干净的子模块索引指针变更（新工作树只写入 gitlink，不初始化子模块工作区，子模块内文件不会检出），但**不复制子模块内部的未提交改动**。复制前若发现任何已初始化子模块有未提交或未跟踪文件，创建会直接报错中止（错误信息列出子模块相对路径，并提示先在子模块内提交或 `git stash`，或不带 `--carry-dirty` 重试），同时回滚已创建的临时 worktree、分支和记录，源目录文件保持不变。仅变更已提交的 gitlink 指针、干净子模块、未初始化子模块和纯父仓库改动都可以正常创建；子模块预检流式读取索引清单，仓库里普通已跟踪文件很多、`git ls-files --stage -z` 超过 8 MiB 时也不会因单次输出上限被误判失败。`--json` 下成功返回 `"created": true` 与 `"carriedDirty": true|false`；创建失败返回非零退出码，stdout 输出 `{"carriedDirty":false,"created":false,"error":"..."}`，stderr 输出 `Error: ...`，不会把未完整携带误报成成功。
+
 ### `kiana telemetry`
 
 `kiana telemetry show` 查看待发送的产品事件，`clear` 丢弃队列。用 `kiana config set telemetry.product true|false` 修改开关。
@@ -641,6 +647,16 @@ kiana stats [--days <n>] [--since <date>] [--until <date>]
 `--days` 限定最近天数，`--since` / `--until` 限定日期范围，`--model` 和 `--project`
 按模型和项目过滤。`--no-cache` 跳过缓存读写。`--json` 输出紧凑 JSON，`--pretty` 输出缩进 JSON。日期范围非法时
 退出 `2`，错误码为 `invalid_range`。
+
+### `kiana skill lint`
+
+```text
+kiana skill lint [路径…]
+```
+
+检查技能目录：混进来的 `.git`/缓存/编译产物、指向不存在文件的 Markdown 链接、未被引用的参考文件、重复的大素材、过长正文和重复目录（如 `reference/` 与 `references/`）。路径可以是技能目录、技能根目录或某个 `SKILL.md`；不指定路径时检查存在的 `<agentDir>/skills` 和 `<cwd>/.kiana/skills`。
+
+没有问题时输出 `已检查 N 个技能，没有发现问题。` 并退出 `0`；发现问题时逐条列出类别、技能名、相对路径和说明并退出 `1`；未知子命令、未知选项或显式路径不存在时退出 `2`。安装和更新技能包时也会自动列出同样的问题。详见 [Skills 与扩展](skills-and-extensions.md#技能体检kiana-skill-lint)。
 
 ### `kiana protocol migrate`
 
@@ -953,7 +969,7 @@ kiana memory audit [--scope user|project|all] [--limit <n>] [--json]
 | `status` | 显示记忆配置与存储状态。裸 `kiana memory` 也运行此操作 | — |
 | `list` | 列出已保存的记忆 | `all` |
 | `show <id>` | 显示指定记忆。`all` 先在项目中查找，找不到时查用户记忆 | `project` |
-| `overview` | 查看指定作用域的记忆概览 | 必填 |
+| `overview` | 查看指定作用域的记忆概览与摘要附加状态 | 必填 |
 | `source <id>@<revision>` | 查看概览引用的具体记忆版本 | 必填 |
 | `edit <id>` | 用外部编辑器打开指定记忆 | `project` |
 | `withhold <id>` | 暂停召回，可用正整数 `--days` 指定天数 | 必填 |
@@ -1069,8 +1085,12 @@ kiana mcp remove myserver
 ### stdin
 
 - 使用文本输入且 stdin 不是 TTY 时，读尽并 `trim()`。空内容按没有输入处理。
-- 初始消息的拼接顺序固定为：管道 stdin → `@file` 展开文本 → 第一条位置消息。三者用空字符串
-  直接拼接，没有自动分隔符，需要分隔时请自己加换行。
+  空管道尚未关闭时先往 stderr 写等待提示：给了位置问题时最多等 3 秒首字节（期间来数据则读到 EOF 再开始，
+  超时无数据则提示后直接开始）；没给位置问题时一直等到 EOF。详见 [无头模式 stdin](headless.md#stdin)。
+- 初始消息的顺序固定为：管道 stdin（包在 `<stdin>` 标签里放最前）→ `@file` 展开文本 → 第一条位置消息，
+  各段用空行分隔，用户问题放在最后。超过 64 KiB 的管道内容落临时文件并在提示里给路径与首尾预览；
+  没有能读/搜文件内容的工具（如 `--no-tools`，或只有 `find`/`ls`）时 stderr 报错并以退出码 `1` 退出；
+  使用 `--remote` 时远端工具读不到本机临时文件，超大管道输入同样报错退出。详见 [无头模式 stdin](headless.md#stdin)。
 - 管道 stdin 会把交互模式降级为 Print。
 - 文本输入下 `@file` 展开为文件内容，图片文件作为图片附件。RPC 和流式输入均拒绝 `@file`。
 - `--input-format stream-json` 逐行读取用户和控制消息，stdin 专供协议使用。

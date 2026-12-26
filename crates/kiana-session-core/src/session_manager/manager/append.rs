@@ -517,4 +517,39 @@ impl SessionManager {
             Ok(id)
         })
     }
+    /// 原位替换一条已落盘消息（不新建条目、不移动 leaf），用于 turn 结束时回填终态字段。
+    pub fn replace_message(
+        &mut self,
+        target_id: &str,
+        message: AgentMessage,
+    ) -> Result<(), SessionManagerError> {
+        self.with_refreshed_writer(|manager| {
+            let Some(SessionEntry::Message(existing)) = manager.by_id.get(target_id) else {
+                return Err(SessionManagerError::EntryNotFound {
+                    id: target_id.to_string(),
+                });
+            };
+            let mut updated = existing.clone();
+            updated.message = message;
+            updated.raw_message = None;
+            manager.by_id.insert(
+                target_id.to_string(),
+                SessionEntry::Message(updated.clone()),
+            );
+            for stored in manager.file_entries.iter_mut() {
+                if stored.string_id() == Some(target_id)
+                    && let FileEntry::Entry(SessionEntry::Message(slot)) = &mut stored.entry
+                {
+                    *slot = updated.clone();
+                    if let Some(map) = stored.raw.as_mut()
+                        && let Ok(value) = serde_json::to_value(&updated.message)
+                    {
+                        map.insert("message".to_string(), value);
+                    }
+                }
+            }
+            manager.rewrite_current_file()?;
+            Ok(())
+        })
+    }
 }

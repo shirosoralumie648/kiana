@@ -288,6 +288,8 @@ async fn non_csi_u_tab_rejects_approval_with_feedback() {
     terminal.first_frame();
     terminal.submit("Request a shell action");
     terminal.wait_for_text("Tab 填写拒绝理由");
+    // Typing in the main composer keeps keys routed to the draft for 700ms.
+    std::thread::sleep(Duration::from_millis(800));
     terminal.send("\t");
     terminal.wait_for_text("Enter 拒绝并发送理由");
     terminal.submit(DENY_REASON);
@@ -314,6 +316,283 @@ async fn non_csi_u_tab_rejects_approval_with_feedback() {
     assert!(
         kiana_json::stringify(&tool["content"]).contains(DENY_REASON),
         "provider did not receive the user's feedback: {tool}"
+    );
+}
+
+fn outside_read_args(tool: &str, target: &str) -> Value {
+    match tool {
+        "read" => json!({"path": target}),
+        "grep" => json!({"pattern": "OUTSIDE_NEEDLE", "path": target}),
+        "find" => json!({"pattern": "*.txt", "path": target}),
+        _ => json!({"path": target}),
+    }
+}
+
+fn scripted_completion(
+    first: (&'static str, Value),
+    second: Option<(&'static str, Value)>,
+    final_text: &str,
+) -> impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static {
+    let final_text = final_text.to_owned();
+    move |request: &Request| {
+        let body: Value = request.body_json().expect("completion request JSON");
+        let tool_results = body["messages"]
+            .as_array()
+            .expect("completion messages")
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .count();
+        let next_call = match tool_results {
+            0 => Some(&first),
+            1 => second.as_ref(),
+            _ => None,
+        };
+        match next_call {
+            Some((name, args)) => completion_chunk(
+                json!({
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": format!("call_outside_{tool_results}"),
+                        "type": "function",
+                        "function": {"name": name, "arguments": kiana_json::stringify(args)}
+                    }]
+                }),
+                "tool_calls",
+            ),
+            None => completion_chunk(json!({"content": final_text}), "stop"),
+        }
+    }
+}
+
+fn workspace_sandbox(provider_uri: &str) -> Sandbox {
+    let fixture = Sandbox::new(&format!("{provider_uri}/v1"));
+    let settings = json!({
+        "permissions": {"mode": "workspace"},
+        "showHardwareCursor": true
+    });
+    std::fs::write(
+        fixture.agent_file("settings.json"),
+        kiana_json::stringify(&settings),
+    )
+    .expect("workspace settings");
+    fixture
+}
+
+async fn run_outside_tool_once(
+    tool: &'static str,
+    args: Value,
+    user_text: &str,
+    expected_card_label: &str,
+    keys_after_card: &str,
+    final_text: &str,
+) -> Vec<Value> {
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(scripted_completion((tool, args), None, final_text))
+        .expect(2)
+        .mount(&provider)
+        .await;
+    let fixture = workspace_sandbox(&provider.uri());
+    let mut terminal = Terminal::spawn(fixture.interactive(), 100, 30);
+    terminal.first_frame();
+    terminal.submit(user_text);
+    terminal.wait_for_text("只读这个文件");
+    terminal.wait_for_text("本会话可以读这个文件夹");
+    terminal.wait_for_text(expected_card_label);
+    terminal.send(keys_after_card);
+    terminal.wait_for_text(final_text);
+    terminal.quit();
+
+    let requests = provider
+        .received_requests()
+        .await
+        .expect("provider traffic");
+    let last: Value = requests.last().unwrap().body_json().unwrap();
+    last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_read_prompts_in_real_terminal() {
+    let target_dir = tempfile::tempdir().unwrap();
+    let target = target_dir.path().join("alpha.txt");
+    std::fs::write(&target, "ALPHA_OUTSIDE_BODY").unwrap();
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(scripted_completion(
+            ("read", outside_read_args("read", &target.to_string_lossy())),
+            None,
+            "READ_APPROVED_DONE",
+        ))
+        .expect(2)
+        .mount(&provider)
+        .await;
+    let fixture = workspace_sandbox(&provider.uri());
+    let mut terminal = Terminal::spawn(fixture.interactive(), 100, 30);
+    terminal.first_frame();
+    terminal.submit("read outside file");
+    terminal.wait_for_text("只读这个文件");
+    assert!(
+        !String::from_utf8_lossy(&terminal.output).contains("Permission denied by the user"),
+        "must prompt before reporting denial"
+    );
+    terminal.send("1");
+    terminal.wait_for_text("READ_APPROVED_DONE");
+    terminal.quit();
+    let requests = provider.received_requests().await.unwrap();
+    let last: Value = requests.last().unwrap().body_json().unwrap();
+    let content = kiana_json::stringify(&last["messages"]);
+    assert!(content.contains("ALPHA_OUTSIDE_BODY"), "{content}");
+    assert!(
+        !content.contains("Permission denied by the user"),
+        "{content}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_grep_prompts_in_real_terminal() {
+    let target_dir = tempfile::tempdir().unwrap();
+    std::fs::write(target_dir.path().join("log.txt"), "OUTSIDE_NEEDLE here").unwrap();
+    let tools = run_outside_tool_once(
+        "grep",
+        outside_read_args("grep", &target_dir.path().to_string_lossy()),
+        "grep outside",
+        "将读取工作区以外的路径。",
+        "1",
+        "GREP_APPROVED_DONE",
+    )
+    .await;
+    let content = kiana_json::stringify(&json!(tools));
+    assert!(content.contains("OUTSIDE_NEEDLE here"), "{content}");
+    assert!(!content.contains("Permission denied"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_find_prompts_in_real_terminal() {
+    let target_dir = tempfile::tempdir().unwrap();
+    std::fs::write(target_dir.path().join("findme_unique.txt"), "find body").unwrap();
+    let tools = run_outside_tool_once(
+        "find",
+        outside_read_args("find", &target_dir.path().to_string_lossy()),
+        "find outside",
+        "将读取工作区以外的路径。",
+        "1",
+        "FIND_APPROVED_DONE",
+    )
+    .await;
+    let content = kiana_json::stringify(&json!(tools));
+    assert!(content.contains("findme_unique.txt"), "{content}");
+    assert!(!content.contains("Permission denied"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_ls_prompts_in_real_terminal() {
+    let target_dir = tempfile::tempdir().unwrap();
+    std::fs::write(target_dir.path().join("ls_entry_unique.txt"), "ls body").unwrap();
+    let tools = run_outside_tool_once(
+        "ls",
+        outside_read_args("ls", &target_dir.path().to_string_lossy()),
+        "ls outside",
+        "将读取工作区以外的路径。",
+        "1",
+        "LS_APPROVED_DONE",
+    )
+    .await;
+    let content = kiana_json::stringify(&json!(tools));
+    assert!(content.contains("ls_entry_unique.txt"), "{content}");
+    assert!(!content.contains("Permission denied"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_directory_grant_and_mentioned_label_in_real_terminal() {
+    let outside = tempfile::tempdir().unwrap();
+    let a = outside.path().join("first_mentioned.txt");
+    let b = outside.path().join("second_same_dir.txt");
+    std::fs::write(&a, "FIRST_MENTIONED_BODY").unwrap();
+    std::fs::write(&b, "SECOND_SAME_DIR_BODY").unwrap();
+    let a_str = a.to_string_lossy().into_owned();
+    let b_str = b.to_string_lossy().into_owned();
+
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(scripted_completion(
+            ("read", json!({"path": a_str})),
+            Some(("read", json!({"path": b_str}))),
+            "BOTH_READS_DONE",
+        ))
+        .expect(3)
+        .mount(&provider)
+        .await;
+    let fixture = workspace_sandbox(&provider.uri());
+    let mut terminal = Terminal::spawn(fixture.interactive(), 100, 30);
+    terminal.first_frame();
+    terminal.submit(&format!("请读一下 {a_str}"));
+    terminal.wait_for_text("你提到的文件");
+    terminal.wait_for_text("本会话可以读这个文件夹");
+    terminal.send("2");
+    terminal.wait_for_text("BOTH_READS_DONE");
+    terminal.quit();
+
+    let requests = provider.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let last: Value = requests.last().unwrap().body_json().unwrap();
+    let contents: Vec<String> = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| kiana_json::stringify(&message["content"]))
+        .collect();
+    assert_eq!(contents.len(), 2, "{contents:?}");
+    assert!(contents[0].contains("FIRST_MENTIONED_BODY"), "{contents:?}");
+    assert!(contents[1].contains("SECOND_SAME_DIR_BODY"), "{contents:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_read_escape_reports_cancelled_not_user_reject_in_real_terminal() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("cancel_me.txt");
+    std::fs::write(&target, "do not read").unwrap();
+    let target_str = target.to_string_lossy().into_owned();
+
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(scripted_completion(
+            ("read", json!({"path": target_str})),
+            None,
+            "CANCEL_DELIVERED_DONE",
+        ))
+        .expect(2)
+        .mount(&provider)
+        .await;
+    let fixture = workspace_sandbox(&provider.uri());
+    let mut terminal = Terminal::spawn(fixture.interactive(), 100, 30);
+    terminal.first_frame();
+    terminal.submit("read outside and cancel");
+    terminal.wait_for_text("只读这个文件");
+    terminal.send("\x1b");
+    terminal.wait_for_text("CANCEL_DELIVERED_DONE");
+    terminal.quit();
+
+    let requests = provider.received_requests().await.unwrap();
+    let last: Value = requests.last().unwrap().body_json().unwrap();
+    let content = kiana_json::stringify(&last["messages"]);
+    assert!(
+        content.contains("Permission check was cancelled"),
+        "{content}"
+    );
+    assert!(
+        !content.contains("Permission denied by the user"),
+        "{content}"
     );
 }
 

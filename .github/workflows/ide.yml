@@ -4,6 +4,8 @@ on:
   push:
     branches: [dev, "release/**"]
   pull_request:
+    # next only compiles. See next.yml.
+    branches-ignore: [next]
   workflow_call:
     inputs:
       revision:
@@ -27,6 +29,7 @@ jobs:
       contents: read
     outputs:
       full: ${{ steps.scope.outputs.full }}
+      scarce: ${{ steps.scope.outputs.scarce }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,11 +48,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, target: linux-x86_64 }
-          - { os: macos-15, target: macos-aarch64 }
-          - { os: macos-15-intel, target: macos-x86_64 }
-          - { os: windows-2025, target: windows-x86_64 }
+        # A pull request that touches neither the IDE nor its packaging builds only the Linux package.
+        include: >-
+          ${{ fromJSON(needs.changes.outputs.scarce == 'false' && '[
+          {"os": "ubuntu-22.04", "target": "linux-x86_64"}
+          ]' || '[
+          {"os": "ubuntu-22.04", "target": "linux-x86_64"},
+          {"os": "macos-15", "target": "macos-aarch64"},
+          {"os": "macos-15-intel", "target": "macos-x86_64"},
+          {"os": "windows-2025", "target": "windows-x86_64"}
+          ]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     defaults:

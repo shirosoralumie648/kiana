@@ -158,6 +158,18 @@ impl Publisher {
                 assistant_message_event,
                 ..
             } => self.assistant_update(state, assistant_message_event),
+            AgentSessionEvent::TurnEnd { message, .. }
+                if message.as_assistant().is_some_and(|assistant| {
+                    assistant.raw_stop_reason.as_deref() == Some("loopDetected")
+                }) =>
+            {
+                if let Some(assistant) = message.as_assistant()
+                    && let Some(reason) = &assistant.error_message
+                {
+                    self.chunk(state, &format!("\n\n{reason}\n"))?;
+                }
+                Ok(())
+            }
             AgentSessionEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,

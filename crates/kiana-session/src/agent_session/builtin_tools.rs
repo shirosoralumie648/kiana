@@ -123,11 +123,13 @@ impl Core {
         let layers = lock(&self.workspace_config_layers).clone();
         let engine = lock(&self.permissions).clone();
         let additional = lock(&self.additional_writable_roots).clone();
+        let readable = lock(&self.additional_readable_paths).clone();
         sandbox_config::resolve_on_host(
             &layers,
             engine.as_deref(),
             &self.cwd,
             &additional,
+            &readable,
             session_override,
             Some(&self.settings_manager.agent_dir()),
         )

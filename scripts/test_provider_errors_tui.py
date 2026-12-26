@@ -242,7 +242,7 @@ class Errors(agent.Terminal):
         # The final content delta precedes agent_end. Wait for the idle
         # composer before sending a new request, not a steering message.
         label = f"处理完毕{number}"
-        view = self.key(key, label)
+        view = self.approve(key, label)
         if "描述任务" not in view.split(label, 1)[-1]:
             self.expect("描述任务")
 
@@ -264,18 +264,16 @@ class Errors(agent.Terminal):
     def test_network(self):
         self.server.action = "curl"
         self.send("一次", "仅允许这一次")
-        self.key("1", "在沙箱外重跑这一次")
-        self.assertIn("不允许联网", self.output.decode(errors="replace"))
+        self.assertIn("批准后本次允许整次联网", self.output.decode(errors="replace"))
         self.assertEqual(self.server.urls, [])
+        # 批准一次就能连上，不会先断网失败再问第二张卡。
         self.finished("1", 1)
         self.assertEqual(self.server.urls, ["/check1"])
+        # 只管这一次：下一条照样先问，拒绝就不联网。
         self.send("二次", "仅允许这一次")
-        self.key("1", "本会话允许联网")
-        self.finished("2", 2)
-        self.send("三次", "处理完毕3")
-        self.assertEqual(self.server.urls, ["/check1", "/check2", "/check3"])
-        self.send("/permissions", "含联网")
-        self.quit_after_dialog()
+        self.key("\x1b", "处理完毕2")
+        self.assertEqual(self.server.urls, ["/check1"])
+        self.quit()
 
     @unittest.skipUnless(ISOLATION, "requires bubblewrap")
     def test_write_path(self):
@@ -284,7 +282,7 @@ class Errors(agent.Terminal):
         folder.mkdir()
         self.server.target = folder / "result"
         self.send("写入", "仅允许这一次")
-        self.key("1", "不允许写入目录")
+        self.approve("1", "不允许写入目录")
         self.assertFalse(self.server.target.exists())
         self.finished("1", 1)
         self.assertTrue(self.server.target.exists())

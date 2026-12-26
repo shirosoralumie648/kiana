@@ -149,6 +149,7 @@ impl ProtocolOutput {
     ) -> io::Result<Self> {
         let (queue, mut receiver) = mpsc::unbounded_channel();
         let output_cancel = cancel.clone();
+        let writer_diagnostics = Arc::clone(&diagnostics);
         std::thread::Builder::new()
             .name("host-protocol".into())
             .spawn(move || {
@@ -156,6 +157,8 @@ impl ProtocolOutput {
                     match record {
                         WriteRecord::Line(line, _permit) => {
                             if pipe.write_all(line.as_bytes()).is_err() {
+                                writer_diagnostics
+                                    .write_level(LogLevel::Warn, "host output pipe closed");
                                 output_cancel.cancel();
                                 return;
                             }
@@ -189,6 +192,8 @@ impl ProtocolOutput {
             return;
         };
         if self.queue.send(WriteRecord::Line(line, permit)).is_err() {
+            self.diagnostics
+                .write_level(LogLevel::Warn, "host output queue closed");
             self.cancel.cancel();
         }
     }

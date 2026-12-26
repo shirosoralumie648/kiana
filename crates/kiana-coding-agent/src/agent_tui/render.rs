@@ -400,7 +400,7 @@ impl Ui {
             }
             before.push(t.ink(Blue, &format!("{label}/detach 移除")));
         }
-        if self.picker.is_none() && rows >= 9 {
+        if self.picker.is_none() && rows >= 9 && self.interruption.is_none() {
             let candidates = self.path_cap(rows);
             self.queue.paint(
                 self.stash.as_ref(),
@@ -417,6 +417,10 @@ impl Ui {
     }
 
     pub(super) fn render(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
+        self.feed.model_text_only = self.session.model().is_some_and(|m| {
+            !m.input
+                .contains(&kiana_ai::types::ModelInputModality::Image)
+        });
         let t = self.theme;
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;

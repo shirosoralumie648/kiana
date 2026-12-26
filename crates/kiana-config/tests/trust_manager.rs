@@ -249,6 +249,29 @@ fn detects_trust_requiring_project_resources() {
     assert!(TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.contains(&"agents"));
 }
 
+/// 主目录里的个人记忆是 Kiana 自己建的，不能拿它来问“信任这个项目吗”。
+#[test]
+fn personal_memory_in_the_home_directory_is_not_a_project_resource() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp_dir = TempDir::new().unwrap();
+    let home = path_string(temp_dir.path());
+    let _home = HomeGuard::set(&home);
+    let config = temp_dir.path().join(".kiana");
+
+    fs::create_dir_all(config.join("memory")).unwrap();
+    assert!(!has_trust_requiring_project_resources(&home));
+    // 其它会影响行为的东西照旧要问，别的目录里的 memory 也照旧。
+    fs::create_dir(config.join("commands")).unwrap();
+    assert!(has_trust_requiring_project_resources(&home));
+    let project = temp_dir.path().join("project");
+    fs::create_dir_all(project.join(".kiana/memory")).unwrap();
+    assert!(has_trust_requiring_project_resources(&path_string(
+        &project
+    )));
+}
+
 #[test]
 fn trust_gate_detects_each_local_settings_memory_and_legacy_commands_resource() {
     let _env = ENV_LOCK
@@ -572,4 +595,20 @@ fn project_runtime_markers_require_the_existing_trust_decision() {
     fs::remove_dir(&venv).unwrap();
     fs::write(temp.path().join(".nvmrc"), "22").unwrap();
     assert!(has_trust_requiring_project_resources(&cwd));
+    fs::remove_file(temp.path().join(".nvmrc")).unwrap();
+    assert!(!has_trust_requiring_project_resources(&cwd));
+    for name in [
+        ".python-version",
+        "pyproject.toml",
+        "package.json",
+        "rust-toolchain.toml",
+        "go.mod",
+        ".java-version",
+        ".envrc",
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, "{}").unwrap();
+        assert!(has_trust_requiring_project_resources(&cwd), "{name}");
+        fs::remove_file(path).unwrap();
+    }
 }

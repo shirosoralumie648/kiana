@@ -1286,7 +1286,6 @@ settings_object! {
     pub struct WebFetchSettings {
         max_content_bytes: u64 = "maxContentBytes",
         max_markdown_chars: u64 = "maxMarkdownChars",
-        extract_model: String = "extractModel",
         proxy: String = "proxy",
         preapproved_hosts: Vec<String> = "preapprovedHosts",
         rate_limit: WebFetchRateLimitSettings = "rateLimit",

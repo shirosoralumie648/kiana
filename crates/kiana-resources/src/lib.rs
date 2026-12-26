@@ -71,6 +71,7 @@ pub mod diagnostics;
 mod directory_scan;
 pub mod footer_data_provider;
 pub mod index;
+pub mod internal_docs;
 pub mod loader;
 pub mod manifest;
 pub mod mcp_annotations;

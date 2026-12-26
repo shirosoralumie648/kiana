@@ -26,6 +26,12 @@
           <label>默认每日请求上限<input id="daily-limit" type="number" min="1" max="1000000"></label>
           <label>目录模型 ID（按顺序，逗号分隔）<input id="admin-models"></label>
           <button id="env-models" type="button">使用部署目录</button>
+        </fieldset>
+        <fieldset>
+          <legend>联网搜索</legend>
+          <label><input id="web-search-disabled" type="checkbox"> 全部停用联网搜索</label>
+          <label>每次请求最多搜索次数（1-100，留空默认 5）<input id="web-search-max-uses" type="number" min="1" max="100"></label>
+          <div id="admin-web-search-models"></div>
           <button type="submit">保存配置</button>
           <button id="rollback" type="button">恢复上一版本</button>
         </fieldset>

@@ -18,6 +18,7 @@ pub(super) fn relations_snapshot(
     let pinned_paths = space.context.selection().pins;
 
     let mut referenced_paths: BTreeSet<String> = BTreeSet::new();
+    let mut discovery_notes = Vec::new();
     if let Some(path) = &path_filter {
         referenced_paths.insert(path.clone());
     } else {
@@ -31,12 +32,17 @@ pub(super) fn relations_snapshot(
             referenced_paths.insert(pinned.clone());
         }
         if referenced_paths.is_empty() || symbol_filter.is_some() {
-            discover_workspace_files(&space.root, &mut referenced_paths);
+            let outcome = discovery::discover_workspace_files(&space.root, &mut referenced_paths);
+            discovery_notes = outcome.notes();
         }
     }
 
     let (mut projection, indexed_entries) =
         current_projection(&space, path_filter.as_deref(), &referenced_paths)?;
+    if !discovery_notes.is_empty() {
+        projection.degraded = true;
+        projection.notes.extend(discovery_notes);
+    }
 
     let effective_workspace_revision = projection.workspace_revision.max(provenance_revision);
     let current_hashes: BTreeMap<String, String> = projection

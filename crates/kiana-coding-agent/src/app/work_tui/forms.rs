@@ -403,8 +403,22 @@ impl Form {
             } else {
                 "返工要求"
             },
-            format!("关联原工单 {id}。提交后核对新派工卡，原工单保持不变。"),
+            format!(
+                "关联原工单 {id}。提交后核对新派工卡，原工单保持不变。重试会新开一张派工卡，从原目标重新执行，已经做好的部分也会重做；项目工作区里已有的改动会保留，不会自动撤销。"
+            ),
             vec![Field::text("要求", note)],
+            Edit::Reissue(id.into()),
+            None,
+        )
+    }
+
+    pub(super) fn reassign(id: &str, note: &str) -> Self {
+        Self::new(
+            "换人重做",
+            format!(
+                "关联原工单 {id}。提交后核对新派工卡，原工单保持不变。换人重做会从原目标重新执行，已经做好的部分也会重做；项目工作区里已有的改动会保留，不会自动撤销。"
+            ),
+            vec![Field::text("换人要求", note)],
             Edit::Reissue(id.into()),
             None,
         )

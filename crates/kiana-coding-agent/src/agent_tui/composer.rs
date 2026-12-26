@@ -9,6 +9,7 @@ use kiana_tui::text::visible_width;
 
 impl Ui {
     pub(super) fn compose_action(&mut self, action: Action) -> Result<(), String> {
+        self.queue.sync_edit(self.draft.was_cleared());
         match action {
             Action::Toggle => {
                 self.notice.clear();
@@ -17,7 +18,10 @@ impl Ui {
             Action::Swap if !self.images.is_empty() => {
                 return Err("请先发送或移除图片，再暂存文字。".into());
             }
-            Action::Swap => composer::swap(&mut self.draft, &mut self.stash)?,
+            Action::Swap => {
+                composer::swap(&mut self.draft, &mut self.stash)?;
+                self.queue.finish_edit();
+            }
             Action::Take(id) => {
                 if !self.images.is_empty() || !self.draft.text.is_empty() || self.draft.rejected {
                     return Err(composer::OCCUPIED.into());
@@ -61,16 +65,26 @@ impl Ui {
         }
         let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
         self.ultra.open(project, text.trim()).await?;
+        self.queue.finish_edit();
         self.draft = Editor::default();
         self.recalled = None;
         Ok(())
     }
 
     pub(super) async fn submit(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        if composer::enter_edit(&mut self.queue, Some(&self.draft), !self.images.is_empty()) {
+            self.queue.delete_edit();
+            self.draft = Editor::default();
+            self.keep_text_path = None;
+            self.recalled = None;
+            self.notice = "已删除排队的消息。".into();
+            return Ok(());
+        }
         let text = self.draft.text.clone();
         if self.keep_text_path.as_ref() != Some(&text) && text.trim_start().starts_with('/')
             || matches!(text.split_whitespace().next(), Some(":work" | ":runtime"))
         {
+            self.queue.finish_edit();
             self.draft = Editor::default();
             self.recalled = None;
             Box::pin(self.command(rpc, text.trim())).await?;
@@ -86,6 +100,7 @@ impl Ui {
             return self.enqueue();
         } else {
             self.send(rpc, &text).await?;
+            self.queue.finish_edit();
             self.keep_text_path = None;
             self.draft = Editor::default();
             self.recalled = None;
@@ -94,6 +109,7 @@ impl Ui {
     }
 
     pub(super) fn enqueue(&mut self) -> Result<(), String> {
+        self.queue.sync_edit(self.draft.was_cleared());
         let body = self.draft.text.trim();
         if body.is_empty()
             || body.starts_with('/')
@@ -111,6 +127,7 @@ impl Ui {
 
     /// 返回值表示界面是否需要重绘。显示一次发送错误也算界面变化，不表示发送成功。
     pub(super) async fn dispatch(&mut self, rpc: &mut Rpc) -> bool {
+        self.queue.sync_edit(self.draft.was_cleared());
         if self.events.active()
             || self.compaction.is_some()
             || !self.steering.is_empty()
@@ -300,5 +317,54 @@ impl Ui {
             hits.row(x, y, visible_width(&stop), Target::Key("\x1b"));
         }
         pair(&left, &right, w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(items: &[&str]) -> Queue {
+        let mut queue = Queue::default();
+        for item in items {
+            queue.push_for_test("s", item).unwrap();
+        }
+        queue
+    }
+
+    #[test]
+    fn agent_submit_deletes_only_explicitly_emptied_edit() {
+        let mut queue = queue(&["A", "B"]);
+        queue.take(1).unwrap();
+        let blank = Editor::new("");
+        assert!(composer::enter_edit(&mut queue, Some(&blank), false));
+        queue.delete_edit();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn agent_cleared_draft_restores_original_edit() {
+        let mut queue = queue(&["A", "B"]);
+        queue.take(1).unwrap();
+        let cleared = Editor::default();
+        assert!(!composer::enter_edit(&mut queue, Some(&cleared), false));
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A"));
+        queue.sent();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn agent_saving_edit_keeps_manual_pause_and_sends_a2_b_once() {
+        let mut queue = queue(&["A", "B"]);
+        queue.toggle().unwrap();
+        queue.take(1).unwrap();
+        queue.push_for_test("s", "A2").unwrap();
+        assert_eq!(queue.next_for_test("s").unwrap(), None);
+        queue.toggle().unwrap();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A2"));
+        queue.sent();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
+        queue.sent();
+        assert_eq!(queue.next_for_test("s").unwrap(), None);
     }
 }

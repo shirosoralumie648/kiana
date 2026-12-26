@@ -457,12 +457,16 @@ pub async fn run_subagent(
     let usage = runtime.usage_snapshot();
     // 验收必须在隔离工作区仍存在时完成：`file:` 类 criterion 直接读子代理的工作目录，
     // 而最后一个 Arc 释放时 `Drop` 会清理“没有改动”的工作区。
+    let answer_value = output
+        .clone()
+        .or_else(|| terminal.result.clone().map(JsonValue::String));
     let acceptance = crate::acceptance::evaluate_acceptance(
         runtime.acceptance_criteria(),
         &crate::acceptance::AcceptanceContext::new(
             &runtime.parent().cwd,
             &runtime.execution_records(),
-        ),
+        )
+        .with_answer(answer_value.as_ref()),
     );
     let isolation = isolation_outcome::finish(&runtime, isolation_baseline).await;
     let receipt_scopes = runtime.work_receipt_scopes();

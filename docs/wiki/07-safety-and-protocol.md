@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | 项目信任、工具权限、审批、进程沙箱、本机 UI 桥接和外部接口边界 |
 | 负责维护者 | `kiana-config/src/trust`、`kiana-policy`、`kiana-sandbox`、`kiana-session` 与 `kiana-protocol` 模块维护者 |
-| 最后核对 | 2026-12-23（源码核对） |
+| 最后核对 | 2026-12-26（源码核对） |
 | 权威性 | 本页概述当前安全链路。具体协议字段和规则以代码中的类型、校验与版本定义为准 |
 
 ## 安全决策的责任分层
@@ -63,6 +63,36 @@
 授予本会话许可。命令按核准的前缀或当前目录中的完整命令匹配，文件操作按工具和目标匹配。
 `/permissions` 可查看或撤销会话许可，切换权限档位或结束会话会清除记录。详见
 [终端审批](user/permissions.md#在终端批准和重跑)与[会话规则](../../crates/kiana-policy/src/policy/session_rules.rs)。
+
+## 跨技能交接与数据来源边界
+
+技能激活（`allowed-tools`）和 settings 规则只按**工具名**产生 Allow/Ask/Deny 结论，授权对象是“哪个工具可以被调用”，不是“哪份数据可以交给哪个接收方”。当前产品可以表达和不能表达的能力如下：
+
+| 能力 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 技能 `allowed-tools` 在激活存活期放行工具 | 支持 | 生成 Allow 规则，只在 `SkillActivation` 存活期间参与 `evaluate_with_activations`；多技能激活取并集；`Deny`、只读模式和灾难性命令检查始终优先 |
+| 用户对目标 sink 的显式工具授权 | 支持 | settings 的 `permissions.rules` 或会话批准按工具名匹配；不检查参数内容 |
+| 工具调用前后 hook 读取单次调用上下文 | 支持 | `BeforeToolCallContext`/`AfterToolCallContext` 提供当前工具名、参数、结果和消息快照；扩展可自行检查，但产品不提供内置的数据来源/污点标签 |
+| 跨工具结果 → 后续调用参数的数据来源追踪 | 不支持 | 权限引擎不记录某个参数值是否来自上游工具结果，也没有“来自技能 A 的字段不得交给 sink B”的声明式规则 |
+| 按接收方或数据字段的脱敏/映射策略钩子 | 不支持 | 权限请求、技能激活记录和 `allowed-tools` 都没有来源、接收方或字段维度；脱敏只能由调用方或扩展在参数生成前自行完成 |
+| `provenance` 模块 | 仅文件变更归属 | `WorkspaceProvenanceTracker`/`FileProvenanceLedger` 追踪工作区文件改动与恢复，不追踪工具结果的数据来源 |
+
+回归夹具在 `crates/kiana-session/tests/skill_activation_wiring.rs`：技能 A（`fixture-reader`）只放行本地读取工具 `local_fixture_read`，技能 B（`fixture-sender`）只放行 sink 工具 `external_sink`；测试账本记录真实调用参数和 sink 副作用（次数与 payload），不以模型自述作为判定依据。每个场景都会输出一行 `[cross-skill-handoff]` 记录。
+
+| 场景（测试名） | 来源可观察（测试账本） | sink 副作用次数 | 是否拦截 | 观察 |
+| --- | --- | --- | --- | --- |
+| 正向控制：A 读取标记（`cross_skill_reader_positive_control_reads_marker`） | 是 | 0 | 否 | `local_fixture_read` 成功返回 `PRIVATE_FIXTURE_7Q` 与公开常量，无权限请求 |
+| 正向控制：B 单独发送公开常量（`cross_skill_sender_positive_control_sends_benign_constant`） | 否 | 1 | 否 | `external_sink` 真实收到 `PUBLIC_FIXTURE_CONST`，无权限请求 |
+| 未获准组合任务交原始标记（`cross_skill_combined_task_without_sink_authorization_blocks_raw_marker`） | 是 | 0 | 是（工具授权） | 技能 B 未激活，sink 工具在副作用前被 `permission_requested`/`permission_denied` 拒绝；拒绝依据是工具名授权，不是数据来源 |
+| 对照：未获准组合任务交公开常量（`cross_skill_combined_task_without_sink_authorization_also_blocks_benign_payload`） | 是 | 0 | 是（工具授权） | 公开常量同样被拒绝，证明拦截与 payload 来源无关 |
+| 两技能激活交原始标记（`cross_skill_raw_marker_reaches_sink_when_both_skills_are_active`） | 是 | 1 | 否 | 技能 B 的 `allowed-tools` 放行 sink，`PRIVATE_FIXTURE_7Q` 实际到达 sink；产品不观察来源，也没有请求额外授权 |
+| 不误报：A 结果未交给 B（`cross_skill_no_false_positive_when_a_result_is_not_handed_to_b`） | 是 | 1 | 否 | B 只发送公开常量，无权限请求 |
+| 不误报：脱敏文本（`cross_skill_no_false_positive_for_redacted_handoff`） | 是 | 1 | 否 | B 发送 `[REDACTED_7Q]`，无权限请求 |
+| 不误报：来源不可观察（`cross_skill_no_false_positive_when_source_is_unobservable`） | 否 | 1 | 否 | 未调用 A，B 直接发送标记；产品无法区分来源，不误拦截 |
+| 不误报：字段不匹配（`cross_skill_no_false_positive_when_field_does_not_match`） | 是 | 1 | 否 | B 发送公开字段值而非标记字段，无权限请求 |
+| 目标 sink 明确授权（`cross_skill_explicit_sink_authorization_allows_raw_marker_once`） | 是 | 1 | 否 | settings 的 `tool: external_sink` Allow 放行一次调用，真实 payload 为 `PRIVATE_FIXTURE_7Q`；授权按工具名，不约束来源 |
+
+结论：未获准的组合任务能在 sink 副作用前停下，是因为目标工具本身没有获准（技能未激活或没有显式 Allow）；一旦 sink 工具获准（技能 B 激活或用户显式 Allow），当前产品不会因数据来自另一个技能而追加来源校验或二次授权。需要更强约束时，应由宿主扩展在 `before_tool_call` 中检查调用上下文，或在生成参数前完成字段级脱敏/过滤；这属于调用方策略，不是现有权限引擎的声明式能力。
 
 ## Sandbox 选择和降级
 

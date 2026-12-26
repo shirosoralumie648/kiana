@@ -60,7 +60,13 @@
 //! # 默认行为
 //!
 //! - 新 job 的 `next_run_at` 在第一次 tick 时初始化；
-//! - `grace_minutes = 0` 表示严格按槽位，tick 晚一秒就记 `missed`（建议生产值 ≥ 5）；
+//! - `grace_minutes` 表示「最晚允许启动」余量：超过 `next_run_at + grace_minutes` 才启动的槽位
+//!   记 `missed`（建议生产值 ≥ 5）。`grace_minutes = 0` 表示严格按槽位，晚一秒启动就记 `missed`。
+//!   宽限在扫描到期时和每次认领（写 `pending_slot` 或恢复 pending）前各判断一次，因此排在慢任务
+//!   后面被拖过截止时间的任务在产生副作用前记为 `missed`（execution `error` 以
+//!   `exceeded grace after queueing` 标注，扫描时已超期的标 `exceeded grace at scan`）；已认领启动
+//!   的任务不因运行跨线被中止，错过的槽位也不会在下次 tick 补发（仍按 `next_run_at` 与 catch-up
+//!   推进后续计划）；
 //! - `duration/every` 的 catch-up 半周期分别取间隔的一半；
 //! - `cron` 的 catch-up 半周期取相邻两次计划时间的一半。
 

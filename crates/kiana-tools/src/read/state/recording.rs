@@ -1,5 +1,11 @@
 use super::*;
 
+/// `store_digest_with_baseline` 的附加信息：读选项与读取时的规范化文本基线。
+pub(super) struct DigestMeta {
+    pub(super) selection: Option<ReadSelection>,
+    pub(super) baseline: Option<String>,
+}
+
 impl ReadScope {
     pub(crate) fn check_remote_read(&self, path: &Path, contents: &[u8]) -> PriorReadStatus {
         let state = self.lock_state();
@@ -19,8 +25,10 @@ impl ReadScope {
         &self,
         mut record: ReadRecord,
         selection: Option<ReadSelection>,
+        baseline: Option<String>,
     ) -> (ReadRecord, bool) {
         let mut state = self.lock_state();
+        let mut kept_baseline = baseline;
         let unchanged = state.remote.get(&record.real_path).is_some_and(|entry| {
             if entry.record.content_hash != record.content_hash {
                 return false;
@@ -29,6 +37,9 @@ impl ReadScope {
                 merge_range(&mut record.ranges, *range);
             }
             record.text |= entry.record.text;
+            if kept_baseline.is_none() {
+                kept_baseline = entry.baseline.clone();
+            }
             selection.is_some() && entry.selection == selection
         });
         if state.remote.len() >= MAX_READ_RECORDS
@@ -42,6 +53,7 @@ impl ReadScope {
             ReadStateEntry {
                 record: record.clone(),
                 selection,
+                baseline: kept_baseline,
             },
         );
         (record, unchanged)
@@ -60,6 +72,33 @@ impl ReadScope {
         text: bool,
         selection: Option<ReadSelection>,
     ) -> Option<(ReadRecord, bool)> {
+        self.store_digest_with_baseline(
+            absolute_path,
+            content_hash,
+            line_count,
+            ranges,
+            text,
+            DigestMeta {
+                selection,
+                baseline: None,
+            },
+        )
+    }
+
+    /// [`Self::store_digest`] 的完整版本，同时携带读取时的规范化文本基线。
+    pub(super) fn store_digest_with_baseline(
+        &self,
+        absolute_path: &Path,
+        content_hash: u64,
+        line_count: u64,
+        ranges: Vec<LineRange>,
+        text: bool,
+        meta: DigestMeta,
+    ) -> Option<(ReadRecord, bool)> {
+        let DigestMeta {
+            selection,
+            baseline,
+        } = meta;
         if self.remote {
             let record = ReadRecord {
                 dev: 0,
@@ -73,7 +112,7 @@ impl ReadScope {
                 text,
                 captured_at_ms: now_epoch_millis(),
             };
-            return Some(self.store_remote(record, selection));
+            return Some(self.store_remote(record, selection, baseline));
         }
         let real_path = kiana_sandbox::resolve_real_path(absolute_path).ok()?;
         let (metadata, (dev, ino)) = metadata_with_identity(&real_path).ok()?;
@@ -98,6 +137,7 @@ impl ReadScope {
         }
 
         let mut unchanged = false;
+        let mut kept_baseline = baseline;
         let record = match map.by_identity.get(&identity) {
             Some(entry)
                 if entry.record.size == size
@@ -114,6 +154,9 @@ impl ReadScope {
                     for range in ranges {
                         merge_range(&mut merged, range);
                     }
+                }
+                if kept_baseline.is_none() {
+                    kept_baseline = entry.baseline.clone();
                 }
                 ReadRecord {
                     dev,
@@ -157,6 +200,7 @@ impl ReadScope {
             ReadStateEntry {
                 record: record.clone(),
                 selection,
+                baseline: kept_baseline,
             },
         );
         Some((record, unchanged))

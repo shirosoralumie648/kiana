@@ -503,7 +503,10 @@ fn with_trust_file_lock<T>(
 /// 检查 `cwd` 是否有触发项目信任判定的资源。
 ///
 /// - `.kiana` 资源和 `.claude/agents` 只检查 `cwd` 这一层，条目存在即触发（`Path::exists()`）。
-/// - 当前目录的 `.venv` 或 `.nvmrc` 也交给信任流程，项目运行时会影响程序查找。
+///   用户自己的个人记忆 `$HOME/.kiana/memory` 除外。
+/// - 当前目录的运行时声明（`.venv`、`.nvmrc`、`.python-version`、`pyproject.toml`、
+///   `package.json`、`rust-toolchain.toml`、`go.mod`、`.java-version`、`.envrc` 等）也交给
+///   信任流程，项目运行时会影响程序查找和环境变量。
 /// - `.agents/skills` 从 `cwd` 逐级查到根，条目存在即触发（`Path::exists()`），但排除用户级的
 ///   `$HOME/.agents/skills`。`$HOME` 未设置或为空时回退到 `dirs::home_dir()`。
 /// - 指令文件从 `cwd` 逐级查到根，候选名对应普通文件才触发（`Path::is_file()`）。
@@ -523,15 +526,15 @@ pub fn has_trust_requiring_project_resources(cwd: &str) -> bool {
     let mut current_dir = canonicalize_path(&resolve_path(cwd, &base, &path_options()));
 
     let config_dir = join_path(&[&current_dir, CONFIG_DIR_NAME]);
+    // `$HOME/.kiana/memory` 是 Kiana 自己给用户建的个人记忆，不是项目带来的东西。
+    // 不排除的话，在主目录里第二次打开 Kiana 就会多问一次“信任这个项目吗”。
+    let user_memory = (current_dir == home_dir).then_some("memory");
     if TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES
         .iter()
+        .filter(|entry| Some(**entry) != user_memory)
         .any(|entry| Path::new(&join_path(&[&config_dir, entry])).exists())
         || Path::new(&join_path(&[&current_dir, ".claude", "agents"])).exists()
-        || [".venv", ".nvmrc"].iter().any(|name| {
-            Path::new(&join_path(&[&current_dir, name]))
-                .symlink_metadata()
-                .is_ok()
-        })
+        || super::runtime_markers::present(&current_dir)
     {
         return true;
     }

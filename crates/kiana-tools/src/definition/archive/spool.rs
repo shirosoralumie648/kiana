@@ -31,19 +31,31 @@ impl OutputArchive {
         let mut tokens = 0u64;
         let mut lines = 0usize;
         let mut head = String::new();
-        let mut tail = VecDeque::new();
+        let mut head_tokens = 0u64;
+        let mut tail: VecDeque<(String, u64)> = VecDeque::new();
+        let mut tail_tokens = 0u64;
         let handle = self.store.save_spool(&id, tool, file, |line| {
             tokens = tokens.saturating_add(estimate_plain_text_tokens(line));
             lines += 1;
-            let bounded = line.len().min(16 * 1024);
-            if lines <= 40 {
-                head.push_str(&line[..line.floor_char_boundary(bounded)]);
-            } else {
-                if tail.len() == 40 {
-                    tail.pop_front();
-                }
-                tail.push_back(line[line.ceil_char_boundary(line.len() - bounded)..].to_owned());
+            let prefix = preview::clip(line, self.limit, false);
+            let prefix_tokens = estimate_plain_text_tokens(prefix);
+            if head_tokens.saturating_add(prefix_tokens) <= self.limit {
+                head.push_str(prefix);
+                head_tokens += prefix_tokens;
             }
+            let suffix = preview::clip(line, self.limit, true);
+            let suffix_tokens = estimate_plain_text_tokens(suffix);
+            if suffix_tokens > self.limit {
+                return;
+            }
+            while tail_tokens.saturating_add(suffix_tokens) > self.limit {
+                let Some((_, removed)) = tail.pop_front() else {
+                    return;
+                };
+                tail_tokens = tail_tokens.saturating_sub(removed);
+            }
+            tail.push_back((suffix.to_owned(), suffix_tokens));
+            tail_tokens += suffix_tokens;
         });
         let Ok(handle) = handle else {
             result
@@ -55,11 +67,10 @@ impl OutputArchive {
             let _ = self.store.remove(&handle.id);
             return false;
         }
-        for line in tail {
-            head.push_str(&line);
-        }
-        let preview = preview::render_lines(&head, Some(&handle), self.limit, lines);
-        publish(result, preview, Some(handle), lines, tokens);
+        let tail_text = tail.into_iter().map(|(line, _)| line).collect::<String>();
+        let preview =
+            preview::render_lines(&head, &tail_text, Some(&handle), self.limit, lines, true);
+        publish(result, preview, Some(handle), lines, tokens, true);
         true
     }
 }

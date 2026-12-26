@@ -51,10 +51,25 @@ impl Run {
             events: vec![],
             paused: false,
             cancelled: false,
+            agreement: Default::default(),
         })
     }
 
     pub(super) fn start(&mut self, i: usize) -> Result<()> {
+        if self
+            .stages
+            .get(i)
+            .is_some_and(|stage| stage.phase == Phase::Queued)
+            && self.flow.steps[i].after.iter().all(|id| {
+                self.index(id)
+                    .ok()
+                    .is_some_and(|k| self.stages[k].phase == Phase::Done)
+            })
+            && !self.agreement_ready(i)
+        {
+            self.note_agreement_block(i);
+            return Err("共同资料版本待核对，请先处理。".into());
+        }
         ensure(self.ready(i), "当前步骤未就绪。")?;
         let s = &mut self.stages[i];
         ensure(s.attempt < MAX_ATTEMPTS, "该步骤已达尝试次数上限。")?;
@@ -146,6 +161,7 @@ impl Run {
                 },
             );
         }
+        self.note_downstream_agreement_blocks(i);
         Ok(())
     }
 
@@ -227,7 +243,7 @@ impl Run {
             .collect()
     }
 
-    fn rework(
+    pub(super) fn rework(
         &mut self,
         root: Option<&Path>,
         i: usize,

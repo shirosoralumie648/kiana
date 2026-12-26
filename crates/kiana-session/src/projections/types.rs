@@ -349,6 +349,8 @@ impl FleetProjection {
     }
 }
 
+mod background;
+pub use background::*;
 mod context;
 pub use context::*;
 // ============================================================================

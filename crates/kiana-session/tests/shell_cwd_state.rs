@@ -6,7 +6,7 @@ use std::fs;
 
 use common::{
     HarnessOptions, create_harness, faux_text_response, faux_tool_response, get_message_text,
-    get_tool_result, run, settings_from_json,
+    get_tool_result, run, settings_from_json, strip_elapsed_note,
 };
 use kiana_agent_core::types::{AgentMessage, AgentTool};
 use kiana_ai::providers::faux::faux_tool_call;
@@ -27,7 +27,9 @@ async fn run_bash(bash: &AgentTool, tool_call_id: &str, command: &str) -> String
     let [UserContentBlock::Text(output)] = result.content.as_slice() else {
         panic!("Expected bash output, got {:?}", result.content);
     };
-    output.text.trim_end_matches('\n').to_string()
+    strip_elapsed_note(&output.text)
+        .trim_end_matches('\n')
+        .to_string()
 }
 
 async fn run_tool_text(
@@ -241,7 +243,10 @@ async fn builtin_tools_reset_outside_shell_cwd_before_returning() {
             run_tool_text(bash, "pwd-after-outside", json!({"command": "pwd"})).await;
         assert!(!is_error, "{text}");
         let project_physical = project.canonicalize().expect("project cwd");
-        assert_eq!(text.trim_end(), project_physical.to_string_lossy());
+        assert_eq!(
+            strip_elapsed_note(&text).trim_end(),
+            project_physical.to_string_lossy()
+        );
         assert_eq!(session.session_cwd(), project.to_string_lossy());
         session.dispose();
     })

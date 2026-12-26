@@ -1714,6 +1714,8 @@ pub struct StreamOptions {
     /// 由 `models` 层读取并据此创建请求观察器（`observe_model_request`）；适配器本身不直接
     /// 使用该字段。`None` 表示不埋点。
     pub telemetry: Option<Arc<dyn kiana_telemetry::TelemetrySpan>>,
+    /// 每次重试等待前的回调；由会话层挂上，用来把重试写进追踪。
+    pub on_retry: Option<kiana_telemetry::error_class::RetryObserver>,
 }
 
 /// `onPayload(payload, model)`：返回替换后的 payload，或 `None` 表示不修改。
@@ -1735,6 +1737,13 @@ impl StreamOptions {
         self.on_payload
             .as_ref()
             .and_then(|callback| callback(payload, model))
+    }
+
+    /// 一次重试等待前通知观察者（未设置时什么也不做）。`attempt` 从 1 开始。
+    pub fn notify_retry(&self, status: Option<u16>, message: &str, attempt: u32, delay_ms: f64) {
+        if let Some(observer) = &self.on_retry {
+            observer.fire(status, message, attempt, delay_ms.max(0.0) as u64);
+        }
     }
 }
 

@@ -54,6 +54,8 @@ use serde_json::json;
 
 use crate::memory_config::{MemoryResolution, MemoryWritePolicy};
 
+mod approval;
+
 /// 记忆接线的显式配置。
 ///
 /// `Core::new` 优先使用 `AgentSessionConfig::memory`；没有显式值时才读取环境变量
@@ -715,8 +717,24 @@ pub(crate) struct SessionMemory {
     model: Mutex<Option<Arc<dyn MemoryModelBridge>>>,
     session_source: SessionFileSource,
     last_extraction: Mutex<Option<ExtractionOutcome>>,
+    /// 关掉记忆时用它停掉还在跑的后台提取。
+    extraction_stop: tokio_util::sync::CancellationToken,
+    last_saved: Mutex<Option<LastSaveRecord>>,
+    recently_used: Mutex<Vec<String>>,
     history: Mutex<Option<history::Pending>>,
     preview: Mutex<Option<preview::Pending>>,
+}
+
+pub(crate) struct LastSaveRecord {
+    pub label: String,
+    pub items: Vec<UndoItem>,
+}
+
+pub(crate) struct UndoItem {
+    pub scope: MemoryScope,
+    pub id: Option<String>,
+    pub name: String,
+    pub previous: Option<MemoryEntryDraft>,
 }
 
 impl SessionMemory {
@@ -856,6 +874,9 @@ impl SessionMemory {
             model: Mutex::new(None),
             session_source: SessionFileSource::new(session_dir, Some(cwd.to_string())),
             last_extraction: Mutex::new(None),
+            extraction_stop: tokio_util::sync::CancellationToken::new(),
+            last_saved: Mutex::new(None),
+            recently_used: Mutex::new(Vec::new()),
             history: Mutex::new(None),
             preview: Mutex::new(None),
         })))
@@ -993,6 +1014,15 @@ impl SessionMemory {
                 &self.config.recall,
             )
             .await?;
+        if !report.selected.is_empty() {
+            let mut recent = lock(&self.recently_used);
+            for item in &report.selected {
+                recent.retain(|name| name != &item.name);
+                recent.push(item.name.clone());
+            }
+            let overflow = recent.len().saturating_sub(12);
+            recent.drain(..overflow);
+        }
         *lock(&self.recall) = recall;
         Ok(report)
     }
@@ -1025,7 +1055,15 @@ impl SessionMemory {
         batch: WriteBatch,
         source: WriteSource,
     ) -> MemoryResult<WriteReport> {
-        self.scope(scope)?.service.apply(batch, source)
+        let undo = approval::capture_undo(self, scope, &batch);
+        let label = approval::batch_label(&batch);
+        let report = self.scope(scope)?.service.apply(batch, source)?;
+        if source != WriteSource::Extraction {
+            *lock(&self.last_saved) = Some(LastSaveRecord { label, items: undo });
+        }
+        self.reset_recall();
+        let _ = self.after_compaction();
+        Ok(report)
     }
 
     /// 计算一次写入的权限请求与预检查结果（工具层在弹审批卡前调用）。
@@ -1115,7 +1153,12 @@ impl SessionMemory {
         let memory = Arc::clone(self);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                match memory.run_extraction(current_session_id.as_deref()).await {
+                let extraction = memory.run_extraction(current_session_id.as_deref());
+                let Some(outcome) = memory.extraction_stop.run_until_cancelled(extraction).await
+                else {
+                    return;
+                };
+                match outcome {
                     Ok(outcome) => *lock(&memory.last_extraction) = Some(outcome),
                     Err(error) => {
                         *lock(&memory.last_extraction) = Some(ExtractionOutcome {
@@ -1134,6 +1177,11 @@ impl SessionMemory {
                 }
             });
         }
+    }
+
+    /// 停掉还在跑的后台提取：不再请求模型，也不再写入。
+    pub(crate) fn stop_background_extraction(&self) {
+        self.extraction_stop.cancel();
     }
 
     /// 用当前时间运行一次抽取（生产入口）。
@@ -1301,6 +1349,7 @@ impl SessionMemoryGate {
                     "name": intent.name,
                 }),
                 builtin: false,
+                remote: false,
                 reason: Some("memory write".to_string()),
             };
             match self.engine.evaluate(&permission) {
@@ -1365,6 +1414,8 @@ pub(crate) fn memory_tool_definition(memory: Arc<SessionMemory>) -> ToolDefiniti
             "Use target=user for cross-project preferences and target=project for repository facts."
                 .to_string(),
             "feedback/project memories must include a rule/fact line plus `Why:` and `How to apply:`."
+                .to_string(),
+            "Never claim that you remembered or saved something (e.g. say \"已记住\") unless the memory tool just returned a successful write receipt in this turn."
                 .to_string(),
         ]),
         parameters: memory_tool_schema(),
@@ -1431,12 +1482,12 @@ impl ToolDefinitionExecute for MemoryToolExecute {
         &'a self,
         _tool_call_id: &'a str,
         params: JsonValue,
-        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+        signal: Option<&'a tokio_util::sync::CancellationToken>,
         _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
         ctx: Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
     ) -> kiana_ext_api::BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
         Box::pin(async move {
-            self.run_with_ui(params, ctx)
+            self.run_with_ui(params, ctx, signal.cloned())
                 .await
                 .map(text_result)
                 .map_err(|error| AgentToolError {
@@ -1453,6 +1504,7 @@ impl MemoryToolExecute {
         &self,
         params: JsonValue,
         ctx: Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
+        signal: Option<tokio_util::sync::CancellationToken>,
     ) -> MemoryResult<String> {
         let target = params
             .get("target")
@@ -1495,7 +1547,13 @@ impl MemoryToolExecute {
             "add" => {
                 let draft = self.draft_from(&params)?;
                 let report = self
-                    .apply_tool(scope, WriteBatch::new().add(draft), WriteSource::Tool, &ctx)
+                    .apply_tool(
+                        scope,
+                        WriteBatch::new().add(draft),
+                        WriteSource::Tool,
+                        &ctx,
+                        signal.clone(),
+                    )
                     .await?;
                 Ok(format_report(&report))
             }
@@ -1508,6 +1566,7 @@ impl MemoryToolExecute {
                         WriteBatch::new().replace(id, draft),
                         WriteSource::Tool,
                         &ctx,
+                        signal.clone(),
                     )
                     .await?;
                 Ok(format_report(&report))
@@ -1515,7 +1574,13 @@ impl MemoryToolExecute {
             "remove" => {
                 let id = self.resolve_id(scope, &params)?;
                 let report = self
-                    .apply_tool(scope, WriteBatch::new().remove(id), WriteSource::Tool, &ctx)
+                    .apply_tool(
+                        scope,
+                        WriteBatch::new().remove(id),
+                        WriteSource::Tool,
+                        &ctx,
+                        signal.clone(),
+                    )
                     .await?;
                 Ok(format_report(&report))
             }
@@ -1539,6 +1604,7 @@ impl MemoryToolExecute {
                         WriteBatch::new().patch(id, old_text, new_text),
                         WriteSource::Tool,
                         &ctx,
+                        signal.clone(),
                     )
                     .await?;
                 Ok(format_report(&report))
@@ -1560,77 +1626,84 @@ impl MemoryToolExecute {
                 let report = self.memory.forget(scope, &id, reason, source)?;
                 Ok(format_forget(scope, &report))
             }
-            "batch" => {
-                let operations = params
-                    .get("operations")
-                    .and_then(JsonValue::as_array)
-                    .ok_or_else(|| {
-                        MemoryError::InvalidArgument("missing `operations` array".to_string())
-                    })?;
-                let mut batch = WriteBatch::new();
-                for operation in operations {
-                    let action = operation
-                        .get("action")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| {
-                            MemoryError::InvalidArgument(
-                                "each operation needs an `action`".to_string(),
-                            )
-                        })?;
-                    batch = match action {
-                        "add" => batch.add(self.draft_from(operation)?),
-                        "replace" => {
-                            let id = self.resolve_id(scope, operation)?;
-                            batch.replace(id, self.draft_from(operation)?)
-                        }
-                        "remove" => {
-                            let id = self.resolve_id(scope, operation)?;
-                            batch.remove(id)
-                        }
-                        "patch" => {
-                            let id = self.resolve_id(scope, operation)?;
-                            let old_text = operation
-                                .get("old_text")
-                                .and_then(JsonValue::as_str)
-                                .ok_or_else(|| {
-                                    MemoryError::InvalidArgument("missing `old_text`".to_string())
-                                })?;
-                            let new_text = operation
-                                .get("new_text")
-                                .and_then(JsonValue::as_str)
-                                .ok_or_else(|| {
-                                    MemoryError::InvalidArgument("missing `new_text`".to_string())
-                                })?;
-                            batch.patch(id, old_text, new_text)
-                        }
-                        other => {
-                            return Err(MemoryError::InvalidArgument(format!(
-                                "unsupported batch action `{other}`"
-                            )));
-                        }
-                    };
-                }
-                let report = self
-                    .apply_tool(scope, batch, WriteSource::Tool, &ctx)
-                    .await?;
-                Ok(format_report(&report))
-            }
+            "batch" => self.run_batch(scope, &params, &ctx, signal).await,
             other => Err(MemoryError::InvalidArgument(format!(
                 "unsupported memory action `{other}`"
             ))),
         }
     }
 
+    async fn run_batch(
+        &self,
+        scope: MemoryScope,
+        params: &JsonValue,
+        ctx: &Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
+        signal: Option<tokio_util::sync::CancellationToken>,
+    ) -> MemoryResult<String> {
+        let operations = params
+            .get("operations")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| {
+                MemoryError::InvalidArgument("missing `operations` array".to_string())
+            })?;
+        let mut batch = WriteBatch::new();
+        for operation in operations {
+            let action = operation
+                .get("action")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    MemoryError::InvalidArgument("each operation needs an `action`".to_string())
+                })?;
+            batch = match action {
+                "add" => batch.add(self.draft_from(operation)?),
+                "replace" => {
+                    let id = self.resolve_id(scope, operation)?;
+                    batch.replace(id, self.draft_from(operation)?)
+                }
+                "remove" => {
+                    let id = self.resolve_id(scope, operation)?;
+                    batch.remove(id)
+                }
+                "patch" => {
+                    let id = self.resolve_id(scope, operation)?;
+                    let old_text = operation
+                        .get("old_text")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| {
+                            MemoryError::InvalidArgument("missing `old_text`".to_string())
+                        })?;
+                    let new_text = operation
+                        .get("new_text")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| {
+                            MemoryError::InvalidArgument("missing `new_text`".to_string())
+                        })?;
+                    batch.patch(id, old_text, new_text)
+                }
+                other => {
+                    return Err(MemoryError::InvalidArgument(format!(
+                        "unsupported batch action `{other}`"
+                    )));
+                }
+            };
+        }
+        let report = self
+            .apply_tool(scope, batch, WriteSource::Tool, ctx, signal)
+            .await?;
+        Ok(format_report(&report))
+    }
+
     /// 权限预检查 + （必要时）per-tool 审批卡 + 应用。
     async fn apply_tool(
         &self,
         scope: MemoryScope,
-        batch: WriteBatch,
+        mut batch: WriteBatch,
         source: WriteSource,
         ctx: &Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
+        signal: Option<tokio_util::sync::CancellationToken>,
     ) -> MemoryResult<WriteReport> {
-        let (request, authorization) = self.memory.write_authorization(scope, &batch, source)?;
-        self.approve_if_needed(&request, authorization, ctx).await?;
+        self.approve_batch(scope, &mut batch, source, ctx, signal)
+            .await?;
         self.memory.apply(scope, batch, source)
     }
 
@@ -1646,6 +1719,7 @@ impl MemoryToolExecute {
             GateResolution::NeedsApproval { reason } => {
                 let card = PermissionCardRequest {
                     tool_name: "memory".to_string(),
+                    builtin: false,
                     args: json!({
                         "scope": request.scope.as_str(),
                         "source": request.source.as_str(),
@@ -1663,6 +1737,8 @@ impl MemoryToolExecute {
                         Vec::new()
                     },
                     dangerous: false,
+                    read_directory: None,
+                    read_mentioned: false,
                 };
                 let ctx = Arc::clone(ctx);
                 let choice = crate::agent_session::run_on_session_thread(async move {
@@ -1695,7 +1771,11 @@ impl MemoryToolExecute {
                                 .unwrap_or_else(|| "memory approval was cancelled".to_string()),
                         })
                     }
-                    None | Some(PermissionCardChoice::AllowSessionPrefix(_)) => Err(MemoryError::PermissionDenied {
+                    None
+                    | Some(
+                        PermissionCardChoice::AllowSessionPrefix(_)
+                        | PermissionCardChoice::AllowReadDirectory,
+                    ) => Err(MemoryError::PermissionDenied {
                         reason: "memory write requires interactive approval, but no UI is available; allow this source via memory.writes.autoApproveSources or disable memory.writes.requireApproval".to_string(),
                     }),
                 }
@@ -1733,6 +1813,12 @@ impl MemoryToolExecute {
         };
         let draft = MemoryEntryDraft::new(name, description, mtype, body);
         draft.validate()?;
+        if crate::memory_intent::contains_secret(name)
+            || crate::memory_intent::contains_secret(description)
+            || crate::memory_intent::contains_secret(body)
+        {
+            return Err(approval::secret_error());
+        }
         Ok(draft)
     }
 
@@ -1772,8 +1858,14 @@ fn format_forget(scope: MemoryScope, report: &ForgetReport) -> String {
 }
 
 fn format_report(report: &WriteReport) -> String {
+    let names: Vec<&str> = report.applied.iter().map(|op| op.name.as_str()).collect();
+    let receipt = if names.is_empty() {
+        "已记住：记忆已更新（输入 /memory undo 可撤销）".to_string()
+    } else {
+        format!("已记住：{}（输入 /memory undo 可撤销）", names.join("、"))
+    };
     format!(
-        "Applied {} operation(s). revision={} usage={:.1}%",
+        "Applied {} operation(s). revision={} usage={:.1}%\n{receipt}",
         report.applied.len(),
         report.revision,
         report.usage_ratio * 100.0

@@ -107,7 +107,10 @@ class ArchiveTerminal(agent.Terminal):
             handle = REFERENCE.search(text)
             self.assertIsNotNone(handle, text[-1000:])
             rows = [int(n) for n in ROW.findall(text)]
-            self.assertEqual(rows, list(range(1, 41)) + list(range(2961, 3001)))
+            # 首尾各留一段连续的行，按上限尽量多给，中间的留在存档里。
+            cut = next(i for i, row in enumerate(rows) if row != i + 1)
+            self.assertEqual(rows[cut:], list(range(3001 - len(rows) + cut, 3001)))
+            self.assertGreater(min(cut, len(rows) - cut), 100)
             self.assertNotIn("ARCHIVE_ROW_2000", text)
             self.show_middle_of_expanded_tool()
             # Paging preserves the reading position as new content arrives.

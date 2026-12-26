@@ -98,12 +98,12 @@ class SessionGrants(mouse.Mouse):
         self.key("e", "保存前缀")
         self.key("\x15cargo\r", "须保留程序")
         self.key("\x15cargo test\r", "本会话允许同类命令")
-        self.key("2", "完成第1次请求")
+        self.approve("2", "完成第1次请求")
         self.server.command = "cargo test -p kiana-tui --help"
         self.send("第二次", "完成第2次请求")
         self.server.command = "cargo publish --help"
         self.send("不同子命令", "请求运行命令")
-        self.key("3", "填写拒绝理由")
+        self.key("4", "填写拒绝理由")  # 联网命令的卡多一项“本项目”。
         self.key("只需要测试\r", "完成第3次请求")
         self.assertIn("只需要测试", str(self.requests[-1]["messages"][-1]))
         self.send("/permissions", "命令前缀 · cargo test")
@@ -118,7 +118,7 @@ class SessionGrants(mouse.Mouse):
         self.server.command = "rm --help"
         view = self.send("检查", "高风险")
         self.assertNotIn("本会话允许同类命令", view)
-        self.key("\r", "完成第1次请求")
+        self.confirm("完成第1次请求")
         self.assertIn("denied", str(self.requests[-1]["messages"][-1]).lower())
         self.quit()
 
@@ -158,7 +158,7 @@ class ApprovalHistory(mouse.Mouse):
 
     def test_execution_card_shows_prior_edit_and_exact_scope(self):
         self.send("fix main.py", "仅允许这一次")
-        self.key("1", "请求运行命令")
+        self.approve("1", "请求运行命令")
         view = "\n".join(self.rows().values())
         self.assertIn("先检查现场，再运行测试", view)
         self.assertIn("print(17)", view)
@@ -177,7 +177,7 @@ class StreamingTool(BlocksTerminal):
         view = self.send("BLOCK_LIVE", "请求运行命令")
         self.assertNotIn("高风险", view)
         self.assertIn("本会话允许这条命令", view)
-        self.key("1", "STREAM-1")
+        self.approve("1", "STREAM-1")
         for i in range(2, 7):
             live = self.expect(f"STREAM-{i}", 3)
             self.assertIn("进行中", live)

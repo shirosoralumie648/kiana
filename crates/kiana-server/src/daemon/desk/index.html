@@ -88,6 +88,7 @@
           </div>
         </div>
         <div id="messages" role="log" aria-live="polite"></div>
+        <div id="desk-images"></div>
       </div>
       <div class="bottom">
         <div id="progress-bar">
@@ -98,6 +99,7 @@
         <p id="notice" role="alert" hidden></p>
         <button id="draft-review" hidden>用过个人记忆，先核对委托草稿</button>
         <div id="draft-result" role="status" hidden></div>
+        <div id="model-card"><label for="model-select">模型</label><select id="model-select" aria-label="选择当前会话模型"></select><button id="model-vision" type="button" hidden>换一个能看图的模型</button><button id="model-back" type="button" hidden>切回原模型</button></div><p id="model-switch-error" role="alert" hidden></p>
         <form id="composer">
           <textarea rows="2" maxlength="16384" aria-label="给 Kiana 发消息" placeholder="聊聊今天的安排，或交代一个项目…"></textarea>
           <div class="send-row">

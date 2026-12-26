@@ -2,8 +2,8 @@
 
 mod host;
 pub use host::resolve_host_sandbox;
-pub(super) use host::resolve_on_host;
 use host::unavailable_backend_override;
+pub(super) use host::{deferred_host_resolver, resolve_on_host};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -489,9 +489,16 @@ pub fn resolve_sandbox<'a>(
     inputs: impl Into<SandboxResolveSource<'a>>,
 ) -> SandboxResolution {
     match inputs.into() {
-        SandboxResolveSource::Snapshot(inputs) => resolve(layers, permission, inputs, false, None),
-        SandboxResolveSource::Host(inputs) => resolve(layers, permission, inputs, true, None),
+        SandboxResolveSource::Snapshot(inputs) => {
+            resolve(layers, permission, inputs, false, None, &[])
+        }
+        SandboxResolveSource::Host(inputs) => resolve(layers, permission, inputs, true, None, &[]),
     }
+}
+
+/// 把显式可读路径按会话 cwd 变成绝对路径；绝对路径由 `Path::join` 原样保留。
+fn normalize_readable_paths(cwd: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths.iter().map(|path| cwd.join(path)).collect()
 }
 
 fn resolve(
@@ -500,6 +507,7 @@ fn resolve(
     inputs: &SandboxResolveInputs,
     on_host: bool,
     agent_dir: Option<&Path>,
+    readable_paths: &[PathBuf],
 ) -> SandboxResolution {
     let cwd = std::path::absolute(&inputs.cwd).unwrap_or_else(|_| inputs.cwd.clone());
     let mut diagnostics = Vec::new();
@@ -644,6 +652,7 @@ fn resolve(
         legacy_session,
         &mut diagnostics,
     );
+    let policy = policy.with_readable_paths(normalize_readable_paths(&cwd, readable_paths));
     let policy = match agent_dir {
         Some(dir) => policy.with_agent_credentials_unreadable(dir),
         None => policy,

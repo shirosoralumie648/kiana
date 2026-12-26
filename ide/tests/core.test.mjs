@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { Review, projectPath } from '../extension/out/review.js';
-import { asMessage, reviewable } from '../extension/out/host.js';
+import { asMessage, displayArgs, reviewable } from '../extension/out/host.js';
 import { productDefaults, patchSource } from '../scripts/fork.mjs';
 import { diskImage, windowsTools } from '../scripts/platforms.mjs';
 
@@ -185,6 +186,47 @@ test('no tool inputs, private reasoning, system instructions or hidden approvals
     { payload: { truncated: true } },
   ])
     assert.equal(reviewable({ ...card, ...patch }), false);
+});
+
+test('Space high-risk command approvals show notice, full command and cwd without standing grants', () => {
+  const command = 'python3 -c "' + 'x'.repeat(400) + '"';
+  const item = {
+    approval_id: 'a-1',
+    decision_seq: 3,
+    status: 'Pending',
+    risk: 'high',
+    actions: ['allow_once', 'deny'],
+    affected_resources: [JSON.stringify({ cwd: '/proj/space' })],
+    args: { command },
+    reason: 'space-unverified-command: 无法确认会影响哪些文件',
+    decision_scope: { resource_scope: [] },
+    payload: { truncated: false },
+  };
+  const detail = displayArgs(item);
+  assert.match(detail, /无法确认会影响哪些文件/);
+  assert.ok(detail.includes(command));
+  assert.ok(detail.includes('/proj/space'));
+  assert.equal(reviewable(item), true);
+  assert.equal(reviewable({ ...item, actions: ['deny'] }), false);
+  assert.equal(reviewable({ ...item, payload: { truncated: true } }), false);
+});
+
+test('refused tool steps are titled as denied and stay open in the conversation', () => {
+  const code = readFileSync(new URL('../extension/media/conversation.js', import.meta.url), 'utf8');
+  const context = { document: {}, navigator: {} };
+  vm.runInNewContext(code + '\nthis.toolSummaryTitle = toolSummaryTitle;', context);
+  assert.equal(
+    context.toolSummaryTitle({
+      failed: true,
+      purpose: 'bash',
+      text: 'Permission denied: permissions.denyInsteadOfPrompting converts prompts into denials',
+    }),
+    '已拒绝（策略或权限未放行） · bash',
+  );
+  assert.equal(
+    context.toolSummaryTitle({ failed: true, purpose: 'bash', text: 'exit code 1' }),
+    '执行失败 · bash',
+  );
 });
 
 test('product keeps a private identity, Open VSX and disabled telemetry even after an upstream change', () => {

@@ -122,7 +122,15 @@ pub(super) fn entry_data(
         "explanation": state.explanation,
     });
     // 会话管理器收取 JSON 值并负责写外壳。在交给它前走与落盘一致的键序和数字格式。
-    kiana_json::parse(&kiana_json::stringify(&kiana_json::sort_js_keys(&data)))
+    kiana_json::parse(&kiana_json::stringify(&kiana_json::sort_js_keys(&data))).inspect_err(
+        |error| {
+            kiana_core::tracing::warn!(
+                target: "kiana::plan_state",
+                "{}: encode failed: {error}",
+                PLAN_STATE_ENTRY
+            );
+        },
+    )
 }
 
 pub(super) fn fold(entries: &[SessionEntry]) -> SessionPlanState {
@@ -144,10 +152,10 @@ pub(super) fn observe_entry(state: &mut SessionPlanState, custom_type: &str, dat
         PLAN_STATE_ENTRY => match decode_v1(data) {
             Ok(next) if next.revision >= state.revision => *state = next,
             Ok(_) => {}
-            Err(reason) => kiana_config::logging::log(
-                kiana_config::logging::LogLevel::Warn,
-                "kiana::plan_state",
-                &format!("{PLAN_STATE_ENTRY}: {reason}"),
+            Err(reason) => kiana_core::tracing::warn!(
+                target: "kiana::plan_state",
+                "{}: {reason}",
+                PLAN_STATE_ENTRY
             ),
         },
         LEGACY_PLAN_ENTRY if state.revision == 0 => apply_legacy(state, data),

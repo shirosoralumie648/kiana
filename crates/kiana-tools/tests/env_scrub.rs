@@ -124,5 +124,8 @@ async fn execute_bash_path_scrubs_sensitive_environment() {
         "sensitive env leaked into execute_bash child: {}",
         result.output
     );
-    assert_eq!(result.output, "absent");
+    assert_eq!(
+        crate::search_shell_test_support::strip_elapsed_note(&result.output),
+        "absent"
+    );
 }

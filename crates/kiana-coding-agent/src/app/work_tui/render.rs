@@ -71,7 +71,7 @@ impl Ui {
             Page::Owners(_) => "Enter 定位任务步骤   ↑↓ 选择   Esc 返回",
             Page::Dispatch => self.card_hints(),
             Page::Ticket(id) => self.ticket_hints(id),
-            Page::Progress => "Enter 详情   ↑↓ 选择   F9 需要你   B 分工   Esc 返回",
+            Page::Progress => "Enter 详情   R 重试   S 换人   D 完成   L 记录   B 分工   Esc 返回",
             Page::Tasks => "Enter 详情   B 分工与阻塞   F 筛选   A 委派   ↑↓ 选择",
             Page::Teams => {
                 "P 按交付组队   M 手动分工   Enter 选择   N 新建   D 设计   E 配置   X 删除"
@@ -353,7 +353,8 @@ impl Ui {
         let pending = self.progress.action
             + self.approvals.cards.len()
             + usize::from(self.session.has_dispatch_card() || self.session.has_private_brief());
-        if matches!(self.page, Page::Home | Page::Progress) || pending > 0 {
+        // 进行中页的“需要你”计数已经放在页面标题里，底部不再重复一份。
+        if self.page == Page::Home || (pending > 0 && self.page != Page::Progress) {
             status.push(StatusItem::new(
                 self.locale
                     .format("native.needs", &[("count", &pending.to_string())]),

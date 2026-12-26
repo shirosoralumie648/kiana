@@ -2,6 +2,7 @@
 
 use kiana_session_core::work_protocol::commands::{
     ConversationScope, SessionCompact, SessionHandoff, SessionInterrupt, SessionPrompt,
+    SessionRecover,
 };
 
 use super::{
@@ -65,6 +66,15 @@ where
                     handoff.session_id.as_deref(),
                     handoff.expected_focus_epoch,
                     handoff.work_uid.as_deref(),
+                    context,
+                )?;
+            }
+            "session.recover" => {
+                let recover: SessionRecover = params(request)?;
+                self.check_session_focus(
+                    Some(&recover.session_id),
+                    recover.expected_focus_epoch,
+                    None,
                     context,
                 )?;
             }

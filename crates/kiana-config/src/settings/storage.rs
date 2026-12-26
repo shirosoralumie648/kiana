@@ -563,14 +563,7 @@ pub(super) fn write_settings_atomic_before_rename<E: From<io::Error>>(
     };
     if let Err(error) = replace_with_internal_mark(path, contents, mode, before_rename)? {
         // 文件已替换。继续发布设置状态和审计，避免误走重命名前的失败流程。
-        crate::logging::log(
-            crate::logging::LogLevel::Warn,
-            "settings",
-            &format!(
-                "Failed to sync parent directory of {}: {error}",
-                path.display()
-            ),
-        );
+        kiana_core::tracing::warn!(target: "settings", "Failed to sync parent directory of {}: {error}", path.display());
     }
     Ok(())
 }

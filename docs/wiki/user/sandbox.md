@@ -159,6 +159,7 @@ bubblewrap 通过挂载命名空间构造环境，参数顺序大致为：
 - `--tmpfs /tmp`：默认给命令私有临时目录；cwd 位于 `/tmp` 时会再把真实目录挂回。
 - `--bind <root> <root>`：逐个打开可写根。
 - `--ro-bind <subpath> <subpath>`：重新保护 `.git` / `.kiana`；目标不存在时用只读 tmpfs 占位。
+- `--ro-bind <readable> <readable>`：把策略显式允许读取的单个宿主路径（例如超大 stdin 的临时文件）在私有 `/tmp` 之后只读挂回，不开放整个宿主 `/tmp`。
 - `--unshare-user`、`--unshare-pid`、`--unshare-ipc`；禁止网络时追加 `--unshare-net`。
 - `--new-session`、`--die-with-parent`、`--cap-drop ALL`、`--chdir <cwd>`。
 
@@ -182,6 +183,27 @@ Landlock 是 Linux 的 unprivileged LSM，使用路径白名单限制敏感文�
 支持隔离网络的 Linux bubblewrap 后端可以由宿主配置托管代理。允许联网的请求必须经过宿主代理的规则校验。
 `sandbox.network.enabled` 控制普通的网络开关，代理由宿主单独注入。其他后端遇到托管代理要求会拒绝启动。
 详见 [ADR-W09](../decisions/ADR-W09.md)。
+
+### 批准联网与按网站放行
+
+默认禁网策略（`NetworkPolicy::Disabled`）下，用户对 bash 联网命令选择放行后：
+
+- **首次执行即联网**：在 Linux bubblewrap 下，一次性放行凭证或已命中的会话/项目按站规则会构造只含放行域名的 `ManagedProxyConfig`（`SandboxManager::approved_domain_proxy`），保留原文件系统读写与受保护路径隔离，把策略切换为 `ProxyOnly` 后直接运行命令。不需要先断网失败一次。凭证按工具调用 ID 存储、一次性消费，并校验命令文本与批准时一致；消费前复核取消信号、权限模式非只读、`evaluate` 非 Deny 且 `authorization_denial` 为空；项目规则每次检查 `project_trusted`。
+- **安全边界在代理层强制，不在命令字符串猜测**：TLS 只允许 443，明文 HTTP 只允许 80 且必须是对该精确域名显式开过 `allow_http` 的；拒绝裸 IP、单标签或纯数字后缀等非法域名；CONNECT 强制校验 TLS ClientHello 的 SNI 等于目标域名；明文 HTTP 校验 authority/Host 一致；目标解析结果必须是公网地址且不在 DNS deny/CNAME deny 列表中，连接数字 IP 防止重绑定；代理拒绝返回非 2xx（403/502/503/504）。`seccomp` 的托管代理过滤器阻断绕过代理的直连套接字。
+  - 换用 IP 地址直连或 URL 里写 IP：代理与沙箱直连限制都会拒绝。
+  - 跳转到其他网站：客户端重定向后的新请求会再次经过代理 `authorize`，目标域名未放行即被拒绝。
+  - 安装脚本里再联网：`postinstall` 等子进程仍在同一沙箱网络命名空间内，继承代理环境变量，直连被 seccomp 拦截；访问未放行域名同样被代理 403 拒绝。
+  - 未放行网站的命令失败：沙箱内的 bash/zsh 命令前置 `set -o pipefail`（仅 `sandbox.is_some()` 且 shell 文件名为 `bash`/`zsh` 时；非沙箱路径不变），所以 `curl 未放行地址 | head` 和 `cmd1 && cmd2` 不会因为最后一步成功而返回 0。非零退出（1..=125）且请求被判定为联网命令、输出包含断网/连接失败/代理解析拒绝特征时，会识别为 `Retry::Network` 失败，结果带 `is_error = true` 并加上「沙箱拦下了这条命令：不允许联网。」，不会显示为「完成」。
+- **断网 6 秒提示**：断网运行的命令如果看起来要联网（包管理器、`git`/`gh`、`curl`/`wget`/`ssh` 一类，或命令里写了网址），跑过 6 秒还没结束，会在输出里提示一次“现在不能联网，多半是在等网络”，并给出放行办法。编译、测试、`sleep` 这类跑得久但不联网的命令不提示。提示不会停掉进程，也不改变超时；命令之后自然结束时按真实退出码返回。
+- **失败后的重跑卡**：按站后端（Linux bubblewrap）且命令能静态识别出尚未放行的网站时，重跑卡写明「重跑将按网站放行：<列表>」，重跑时同时放行已开启规则和这次识别出的网站；识别不出新网站（例如已放行 npm 源后安装脚本访问了别的域名）不会重复弹卡，命令按失败返回。非 bubblewrap 后端写明「当前沙箱后端不支持按网站隔离，重跑会允许本次整次联网。」；bubblewrap 但识别不出网站时写明整次联网（保留文件隔离）。重跑卡还会提示「重跑可能重复之前的操作。」；在按站后端选择「本会话允许」时记录的是域名规则，而不是整次联网。
+- **平台差异（明确说明，不假装支持）**：
+
+  | 后端 | 按网站放行 | 整次联网（FullAccess） | 说明 |
+  | --- | --- | --- | --- |
+  | Linux bubblewrap | 支持（托管代理 + seccomp） | 支持 | 确认框给出「仅这一次 / 本会话允许 X / 这个项目一直允许 X / 拒绝并说明原因」 |
+  | Linux Landlock | 不支持 | 支持（`approved_network_retry`，保留文件隔离） | 初始确认框只给本次整次放行并注明不支持按站隔离；按站持久命令拒绝 |
+  | macOS Seatbelt | 不支持（托管代理由 `with_type` 拒绝启动） | 支持（`approved_network_retry`，保留文件隔离） | 同 Landlock |
+  | 无沙箱 / `danger-full-access` | 不适用 | 本身可联网 | 不发放沙箱网络凭证 |
 
 ### 权限模式与沙箱的映射
 
@@ -267,7 +289,7 @@ Agent 终端识别到可处理的文件写入或联网拦截时，会显示「�
 
 1. `ExecutionPolicy::resolve` / `resolve_write_target`：解析真实路径，检查可写根与受保护子路径。
 2. read-before-write：已存在的普通文件必须在本会话读过。
-3. `edit` 额外检查截断读是否覆盖了要修改的行。
+3. `edit` 额外检查截断读是否覆盖了要修改的行，并按内容判断文件是否变过：只被 touch 过（内容未变）可以直接改；文件别处被外部改动但待修改段仍唯一匹配且未变时保留外部改动并提示；目标段被改过则拒绝。`write` 和 `notebook_edit` 整份覆盖仍按 mtime、大小和内容哈希复核，变了就要求重新读取。
 
 相关错误文本：
 
@@ -275,7 +297,7 @@ Agent 终端识别到可处理的文件写入或联网拦截时，会显示「�
 | --- | --- |
 | `ReadBeforeEdit: ... has not been read in this session` | 没有先读就修改已存在的文件 |
 | `ReadBeforeEdit: ... has only been partially read` | 只读了部分内容却整文件覆盖 |
-| `FileChangedSinceRead (FILE_CHANGED_SINCE_READ): ...` | 读完之后文件被外部修改 |
+| `FileChangedSinceRead (FILE_CHANGED_SINCE_READ): ...` | 读完之后文件被外部修改（`write`/`notebook_edit` 任何变化；`edit` 目标段被改或文件身份变化） |
 | `READ_RANGE_NOT_SEEN: ...` | 截断读没有看到要修改的行 |
 | `READ_NOT_TEXT: ...` | 读取的是图片等非文本内容，不能用于 edit/write |
 | `PRIOR_READ_VERIFICATION_FAILED: ...` | 无法验证读记录（例如 inode 为 0），fail-closed |

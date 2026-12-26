@@ -105,6 +105,15 @@ let outcome = session
 
 `spawn_named_subagent` 从默认目录（用户、项目、策略，加上内置定义）按名字查找。项目目录仅在项目受信任时参与查找。名字不存在时错误信息会列出可用名字。内置定义始终包含 `general-purpose`、`explore`、`plan`、`reviewer`。
 
+内置助手各有固定职责和交结果格式（先结论，再列 `文件:行号` 依据，最后列没查到/不确定的内容，不贴大段文件内容）：
+
+| 内置助手 | 默认工具与权限 | 默认项目指令 | 说明 |
+| --- | --- | --- | --- |
+| `general-purpose` | 继承父工具表；继承父权限模式 | 继承 | 完成完整委派任务（调研或实现），按验收标准自检后交结果 |
+| `explore` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读查代码。委派时用 `task` 的可选参数 `thoroughness`（`quick`/`medium`/`thorough`，默认 `medium`）指定快速、中等或彻底三档细致程度；只在 `subagent_type` 为 `explore`（或省略）时可传，传给其他类型会报错 |
+| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划，计划要求与主会话 plan mode 一致，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
+| `reviewer` | `read`、`ls`、`grep`、`find`、`git_status`、`git_diff`；只读 | 继承 | 用 `git_status`/`git_diff` 和只读工具审查改动，审查重点与严重程度与 `/review` 一致；默认按结论 + 带严重程度的依据汇报，任务要求 JSON 时返回 `/review` 可解析的 findings JSON。仍在允许列表内且确认来自内置 `git-tools` 扩展的只读 git 工具按子代理当前工作目录受限放行（见“权限继承与收窄”），写文件和执行 shell 仍被拒绝。若父会话未激活 `git_status`/`git_diff`（如 `--tools` 限制、非 Git 目录无 `git_status` 或远端会话），则退回只用文件只读工具审查 |
+
 ## 定义子代理
 
 ### 文件位置与覆盖顺序
@@ -176,7 +185,7 @@ You are a read-only code review subagent. Report concrete problems with file pat
 | `background` | bool | `false` | 已解析，但不会自动转成后台任务（见“后台任务与通知”） |
 | `isolation` | `shared`/`worktree`/`cow-clone` | `shared` | 工作区隔离模式 |
 | `initialPrompt` | string | 无 | 子会话 transcript 为空时先写入的文本 |
-| `omitClaudeMd` | bool | `false` | 设为 `true` 时省略从父会话继承的项目指令。内置 `explore`、`plan`、`reviewer` 默认开启此标志 |
+| `omitClaudeMd` | bool | `false` | 设为 `true` 时省略从父会话继承的项目指令。内置 `explore`、`plan` 默认开启此标志，`reviewer` 默认继承项目指令 |
 
 接受的值和别名：
 
@@ -231,7 +240,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - `allowed_tools`：`ToolPermissionSet::all()`；真正的收窄发生在与子代理定义求交时。
 - `permission_policy` / `permission_mode`：取当前权限引擎的策略与模式；父会话的“总是允许”记录**不**复制。
 - `model`：父会话当前模型；`model: inherit` 使用它。
-- `project_context` 是父会话系统提示指令的快照。子代理默认将其追加到自己的系统提示，`omitClaudeMd: true` 时跳过整段。按需子目录指令保留在父会话的请求 overlay 中。[项目指令](project-instructions.md#子目录与子代理)
+- `project_context` 是父会话系统提示指令的快照。所有子代理（包括自定义助手）的 system prompt 开头都会先注入 `<environment>` 段（当前工作目录、日期 `YYYY-MM-DD`、操作系统与架构），再接原助手提示词，原内容不改动。子代理默认将 `project_context` 追加到自己的系统提示，`omitClaudeMd: true` 时跳过整段。按需子目录指令保留在父会话的请求 overlay 中。[项目指令](project-instructions.md#子目录与子代理)
 - `provider_capabilities`：默认全 false；`AgentSession` 当前没有声明 prompt cache 能力。
 
 ### 入口方法
@@ -311,6 +320,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - 交互模式（`SubagentApprovalMode::Interactive`）遇到 `Ask` 时，[运行时](../../../crates/kiana-session/src/subagent/runtime.rs)通过审批代理等待决定。批准只对发起请求的那次工具调用有效。执行前会再次核对参数摘要、授权范围和策略。缺少审批代理或有效绑定时不会执行。
 - 隔离模式下，权限策略的 `workspace_roots` 会被替换为子代理工作区；相对路径规则按子代理 cwd 重新解析，依赖绝对路径的规则不受影响。
 - 父会话工具注册表里的 MCP annotations 会随父上下文快照传给子代理：`destructiveHint`/`openWorldHint` 仍强制 `Ask`（headless 下转 `Deny`），`readOnlyHint` 只收紧、不放行；显式 deny 规则优先于任何 hint。
+- 子代理调用 `git_status`/`git_diff` 时，只有确认来自内置 `git-tools` 扩展的工具才获得临时 `Allow`。结果范围限定在子代理当前工作目录内（Git 只输出该目录的改动），并检查覆盖该范围的路径 Deny/Ask 规则；`git_diff` 的 `path` 必须是工作目录内的字面相对路径，不接受通配符、`..` 或绝对路径。SDK 或其它扩展注册的同名工具按普通 `Other` 工具处理；父策略显式 Deny/Ask 规则仍优先，headless 下 `Ask` 仍转 `Deny`。
 - 扩展在子代理中通过 `ctx.executeTool` 或 `ctx.tools[i].execute` 发起嵌套调用时，[嵌套调用检查](../../../crates/kiana-session/src/subagent/nested_scope/execute.rs)仍使用该子代理的工具范围和权限。即使父会话能执行某个工具，子代理也可能被拒绝。
 
 ## 并发、取消与队列
@@ -329,7 +339,14 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - `worktree` 使用 `git worktree add --detach` 创建独立工作树；如果父 cwd 位于仓库子目录，子代理工作区会映射到 worktree 内对应的相对子目录。
 - `cow-clone` 先尝试逐文件 `FICLONE`（btrfs/XFS reflink），失败后尝试 overlayfs。两者都不可用时显式返回 `Unsupported`。克隆目录位于仓库内时，父 cwd 必须是 git 仓库顶层：子目录克隆里没有 `.git`，子代理的 git 命令会向上发现原仓库并改写父 checkout，因此显式拒绝（改用 `worktree` 或从仓库根运行）。linked worktree / submodule 的 `.git` 是 `gitdir:` 指针文件，克隆无法把它物化成独立仓库，同样显式拒绝。
 - 隔离能力还包括 baseline/delta：`capture_baseline` 记录 HEAD、staged、unstaged、untracked 与 nested repo；`capture_delta` 先在临时 index 上重建 baseline 快照（HEAD + staged + unstaged + untracked），再以 index→worktree 生成可被 `git apply --binary` 重放的补丁（untracked 文件的 mode-only 变化也会生成 mode 补丁，应用后按 `new mode` 复核权限）。因此脏父工作区的既有改动不会混进子代理的 delta，baseline 时的 untracked 文件被修改/删除或 `git add` 成 tracked 都表现为修改/删除，而不是“新建”；`apply_delta` 负责应用，且要求传入的根就是 delta 捕获时的仓库根（在子目录应用会被拒绝，避免 `git apply` 静默跳过目录外路径）。`create_workspace` 不会自动把父工作区的未提交改动 seed 进 worktree。baseline 会序列化成 JSON，无法表示非 UTF-8 文件名：这类路径在 baseline 里以 `skipped` 报告，delta 遇到时显式返回 `DeltaUnsupported`，不会静默漏掉改动；因大小/类型被 baseline 跳过的路径同样无法生成可应用到 baseline 快照的补丁，delta 会显式失败。delta 只覆盖 git 跟踪与 untracked（非 ignored）文件：写进 `.gitignore` 的交付物要靠保留工作区取回，不会出现在 `capture_delta` 里。
-- 生产入口 `spawn_subagent` 的收尾策略与参照实现一致：终态后**有改动就保留**工作区（ownership 记录标记 `retained`，路径写在 `outcome.isolation`，可继续 `resume_subagent`，或由调用方自行 `capture_delta`/`apply_delta` 合并），**无改动才清理**。不会自动 apply delta：父工作区的未提交改动、cow-clone 的脏拷贝与嵌套仓库都无法可靠表示成一条可重放补丁。`retained` 记录不会被启动 sweep 回收；需要显式 `IsolatedWorkspace::cleanup`。有改动但 ownership 记录写入失败时，`outcome.isolation.retain_error` 会携带错误且 `retained=false`：本进程仍靠 `Drop` 守卫保住工作区，但下一个进程的 sweep 可能回收它，宿主必须区分这与“无改动”。`cow-clone`/`overlayfs` 复制的是父工作区当前状态，无法区分父改动与子代理改动，因此一律按“有改动”保留（宁可多留一个工作区，也不丢产物）。
+- 生产入口 `spawn_subagent` 的收尾策略：终态后**有改动（或保留必要）就保留**独立副本（ownership 记录标记 `retained`），**无改动才自动清理**。保留时把创建/运行前的 baseline 快照和验收标准写入 `<state_dir>/changes/<id>.json`（`version: 1`，JSON 经 `kiana-json` 读写），因此关掉程序再打开，`/tasks` 依然能找到这些副本并重新计算最新差异（副本后来 `resume_subagent` 继续改过、或子代理在副本里 `git commit` 过，也会重新捕获）。`retained` 记录不会被启动 sweep 回收；有改动但 ownership 记录写入失败时，`outcome.isolation.retain_error` 会携带错误且 `retained=false`：本进程仍靠 `Drop` 守卫保住工作区，但下一个进程的 sweep 可能回收它。`cow-clone`/`overlayfs` 复制的是父工作区当前状态，无法区分父改动与子代理改动，因此一律按“有改动”保留。
+- 副本改动不会悄悄留在 `.kiana/subagents` 里让任务显示“完成”就算交付。`task` 工具回执在副本保留时会明确写出「改了 N 个文件，还没有放进你的项目」、副本编号/目录和三个选择（放入、看差异、丢掉）。默认状态目录 `<root>/.kiana/subagents` 在创建隔离工作区时会被幂等追加进 git common dir 的 `info/exclude`（`.kiana/subagents/`），不修改用户跟踪的 `.gitignore`，因此 `git status` 不会列出这批副本目录；调用方自定义了 `state_dir` 时不改动全局排除文件。
+- 用户在终端（经典/headless `-p` 的 `/tasks` 文本入口同样支持）可以用 `/tasks` 处理副本：
+  - `/tasks`：列出后台任务，并在下方列出「未放进项目的隔离副本」：每个副本的文件改动数、目录、占用磁盘空间，以及 `apply` / `diff` / `discard` 提示。没有后台任务管理器时也会显示这一段；完全没有副本时输出保持原样。
+  - `/tasks diff <编号>`：重新捕获该副本相对 baseline 的最新 delta，输出改动文件清单和补丁 diff（超长补丁截断展示）。
+  - `/tasks apply <编号>...`（支持编号唯一前缀，或 `--all` 全部合入）：先把每个副本的最新 delta 在用户真实仓库里做 `git apply --check` 预检；只要与用户未提交的改动或当前文件内容冲突，就拒绝写入并列出冲突文件位置（原始未提交改动一行不少，副本保留），提示可以把冲突交给助手解决。预检通过后，在临时 git worktree 中重建「用户当前未提交状态 + 各副本补丁」并逐个 `git apply`：若两份副本文本合不来，报错明确指出是哪两份副本（编号）和冲突文件。补丁合并后，在临时 worktree 中运行合并后检查命令（优先用 `--check "<命令>"` 显式传入的若干条命令；未指定时自动收集各副本验收标准里的 `tests_passed:<命令>`，单条超时 180 秒）。任一命令非零退出即返回「合并后没有通过」并列出参与的副本编号，用户项目完全不变、所有副本保留（对应 ADR-W08：合并后把整体当新版本重新检查，不把合并前各自通过当成整体完成）。检查期间还会比对一个项目状态指纹，若用户在验证期间又改了文件则中止写入。只有全部检查通过后才把补丁写回用户仓库（先全量 check 再 apply），写回成功后删除已合入副本的 worktree/克隆目录、ownership 记录和交接 sidecar；若连 `--check` 和 `tests_passed:` 都没有，会明确说明「未配置合并后检查命令」而不是谎称测过。目前合并检查针对 git 根仓库与 nested 补丁路径；没有 nested 仓库改动的常规项目直接可用。
+  - `/tasks discard <编号>...`：删除副本工作区、`git worktree` 登记、ownership 记录和交接 sidecar，不改动用户项目。
+  - 设置 `workbench.subagentAutoApply: true`（放在 `workbench` 下是因为其 schema 允许扩展键，不触发未知顶层字段报错；当前尚未提升为独立的严格类型化 settings 字段）可开启「没有冲突就自动放进项目」：前台 `task` 工具完成且副本被保留时自动执行同一套冲突预检 + 临时 worktree 合并 + 合并后检查流程；成功则在回执里写明已放进项目，失败则写明原因并保留副本。合并后检查命令失败会把回执标记为未全部完成（`is_error = true`），不会显示成全部完成。
 - ownership 记录写在 `<state_dir>/ownership/<id>.json`；`Drop` 会清理工作区，启动时 `sweep_ownership_records` 清理崩溃遗留记录。加载记录时会校验路径在状态目录内（必须是严格后代）且符合本记录自己的 `<state>/worktrees|clones/<id>` 布局，拒绝被篡改的记录诱导删除其它会话的工作区；worktree 的 git 操作只对注册在该仓库里的 worktree 生效，伪造的 `gitRoot` 不会删除任意仓库的分支。记录里的 pid 是本进程时 sweep 跳过（同一进程里的 `/new`、`/resume` 可能还有别的会话在用），崩溃残留由下一次进程启动回收。`resume_subagent` 恢复上次的隔离工作区时会认领记录（pid 刷新为当前进程）并接管工作区句柄：认领前先 canonicalize 会话头里的路径，记录指向的工作区必须真实位于声明根之内；若记录仍被另一个存活进程持有（pid 不同且进程存在）则拒绝认领。有改动的恢复运行照常标记 `retained`，接管的工作区不会在提前失败时被 `Drop` 删除。
 - 平台支持是 Linux 优先；overlayfs 需要 root/CAP_SYS_ADMIN，当前未实测（无特权环境会明确返回 `Unsupported`）。
 

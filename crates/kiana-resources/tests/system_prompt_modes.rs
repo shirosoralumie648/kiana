@@ -93,7 +93,7 @@ fn turn_options(turn: usize) -> BuildSystemPromptOptions {
         sections: Some(
             [
                 "planning",
-                "docs_paths",
+                "custom_note",
                 "memory",
                 "git_status",
                 "workflow_node",
@@ -230,7 +230,7 @@ fn reports_all_seven_layers_in_render_order() {
         ("git_status", 7),
         ("memory", 7),
         ("planning", 7),
-        ("docs_paths", 7),
+        ("custom_note", 7),
     ];
     let sections: Vec<_> = prompt.sections.keys().map(String::as_str).collect();
     let mut names = expected.map(|(name, _)| name).to_vec();

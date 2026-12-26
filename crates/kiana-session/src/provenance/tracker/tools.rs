@@ -59,7 +59,7 @@ impl WorkspaceProvenanceTracker {
             });
             if pending.len() >= MAX_PENDING_CAPTURES {
                 self.release_mutator(&key);
-                log(Warn, "provenance", "workspace capture capacity reached");
+                kiana_core::tracing::warn!(target: "provenance", "workspace capture capacity reached");
                 return;
             }
         }
@@ -122,11 +122,9 @@ impl WorkspaceProvenanceTracker {
                 record.hunks = target.hunks;
                 match lock(&self.ledger).append(record) {
                     Ok(saved) => produced.push(saved),
-                    Err(error) => log(
-                        Warn,
-                        "provenance",
-                        &format!("failed to record tool provenance: {error}"),
-                    ),
+                    Err(error) => {
+                        kiana_core::tracing::warn!(target: "provenance", "failed to record tool provenance: {error}")
+                    }
                 }
             }
             return produced;
@@ -179,11 +177,9 @@ impl WorkspaceProvenanceTracker {
                 record.reason_summary = reason_summary;
                 match lock(&self.ledger).append(record) {
                     Ok(saved) => produced.push(saved),
-                    Err(error) => log(
-                        Warn,
-                        "provenance",
-                        &format!("failed to record tool provenance: {error}"),
-                    ),
+                    Err(error) => {
+                        kiana_core::tracing::warn!(target: "provenance", "failed to record tool provenance: {error}")
+                    }
                 }
             }
         }
@@ -274,11 +270,9 @@ impl WorkspaceProvenanceTracker {
             record.reason_summary = reason_summary;
             match lock(&self.ledger).append(record) {
                 Ok(saved) => produced.push(saved),
-                Err(error) => log(
-                    Warn,
-                    "provenance",
-                    &format!("failed to record tool provenance: {error}"),
-                ),
+                Err(error) => {
+                    kiana_core::tracing::warn!(target: "provenance", "failed to record tool provenance: {error}")
+                }
             }
         }
         produced

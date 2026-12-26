@@ -21,6 +21,7 @@ struct Row {
     title: String,
     details: String,
     action: Option<Value>,
+    criteria_for: Option<(String, String, String)>,
 }
 struct Ui {
     view: Value,
@@ -30,8 +31,29 @@ struct Ui {
     scroll: usize,
     notice: String,
     confirm: Option<Value>,
+    pending_criteria_for: Option<(String, String, String)>,
     hits: Hits<Hit>,
     theme: Theme,
+}
+
+fn criteria_summary(task: &Value) -> String {
+    use kiana_protocol::mesh_sync::relay::work::criterion_auto_checkable;
+    let rows: Vec<_> = array(task, "acceptanceCriteria")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|c| {
+            if criterion_auto_checkable(c) {
+                format!("{c}（自动验收）")
+            } else {
+                format!("{c}（需人工核对）")
+            }
+        })
+        .collect();
+    if rows.is_empty() {
+        "尚未填写（需要你先补充）".into()
+    } else {
+        rows.join("；")
+    }
 }
 
 fn rows(view: &Value, page: usize) -> Vec<Row> {
@@ -46,6 +68,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
                 },
                 details: val(message, "text").to_owned(),
                 action: None,
+                criteria_for: None,
             });
         }
         return items;
@@ -71,6 +94,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
                 title: format!("{state}  {title}"),
                 details: format!("{id} · {checks}{}", planning_details(task)),
                 action: None,
+                criteria_for: None,
             });
             continue;
         }
@@ -89,14 +113,30 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
             ] {
                 if available {
                     items.push(Row{title:format!("{label} · {}",val(card,"tool")),details:details.clone(),
-                        action:Some(json!({"type":"decide","taskId":id,"requestId":card["requestId"],"decision":decision,"confirmed":true}))});
+                        action:Some(json!({"type":"decide","taskId":id,"requestId":card["requestId"],"decision":decision,"confirmed":true})), criteria_for:None});
                 }
             }
         }
+        let needs_criteria = task["attention"] == "needs_criteria";
         for option in array(task, "choices") {
+            let target = (
+                id.to_owned(),
+                val(option, "device").to_owned(),
+                val(option, "project").to_owned(),
+            );
+            if needs_criteria {
+                items.push(Row {
+                    title: format!("补验收标准并派给 {} · {}", val(option, "name"), val(option, "project")),
+                    details: format!("{title}\n按 Enter 后输入验收条件（例如 file:README.md exists），再按 Enter 派工。"),
+                    action: None,
+                    criteria_for: Some(target),
+                });
+                continue;
+            }
             items.push(Row{title:format!("派给 {} · {}",val(option,"name"),val(option,"project")),
-                details:format!("{title}\n设备 {} · 权限 {} · 联网 {}{}",val(option,"device"),val(task,"access"), if task["network"]==true{"允许"}else{"禁止"},planning_details(task)),
-                action:Some(json!({"type":"choose","taskId":id,"device":option["device"],"project":option["project"],"confirmed":true}))});
+                details:format!("{title}\n设备 {} · 权限 {} · 联网 {}\n验收 {}{}",val(option,"device"),val(task,"access"), if task["network"]==true{"允许"}else{"禁止"},criteria_summary(task),planning_details(task)),
+                action:Some(json!({"type":"choose","taskId":id,"device":option["device"],"project":option["project"],"confirmed":true})),
+                criteria_for:None});
         }
         if task["attention"].is_string() && array(task, "choices").is_empty() {
             items.push(Row {
@@ -107,6 +147,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
                     planning_details(task)
                 ),
                 action: None,
+                criteria_for: None,
             });
         }
     }
@@ -120,6 +161,7 @@ impl Ui {
         self.scroll = 0;
         self.confirm = None;
         self.notice.clear();
+        self.pending_criteria_for = None;
     }
 
     fn move_row(&mut self, up: bool) {
@@ -141,6 +183,23 @@ impl Ui {
 
     fn activate(&mut self) -> Option<Action> {
         if self.page == 0 {
+            if let Some((task_id, device, project)) = &self.pending_criteria_for {
+                let criteria: Vec<&str> = self
+                    .draft
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if criteria.is_empty() {
+                    return None;
+                }
+                return serde_json::from_value(json!({
+                    "type":"choose","taskId":task_id,"device":device,"project":project,
+                    "acceptanceCriteria":criteria,"confirmed":true
+                }))
+                .ok();
+            }
             if self.draft.text.trim().is_empty() {
                 return None;
             }
@@ -159,6 +218,16 @@ impl Ui {
         if self.notice.starts_with("屏幕容不下") {
             return None;
         }
+        if let Some(target) = items
+            .get(self.selected)
+            .and_then(|row| row.criteria_for.clone())
+        {
+            let id = target.0.clone();
+            self.select_page(0);
+            self.notice = format!("正在为 {id} 输入验收标准（每行一条），按 Enter 后确认派工");
+            self.pending_criteria_for = Some(target);
+            return None;
+        }
         let action = items.get(self.selected)?.action.as_ref()?;
         if self.confirm.as_ref() != Some(action) {
             self.confirm = Some(action.clone());
@@ -166,6 +235,13 @@ impl Ui {
         }
         self.confirm = None;
         serde_json::from_value(action.clone()).ok()
+    }
+
+    fn guard_overflow(&mut self, row: &Row) {
+        if self.page == 2 && (row.action.is_some() || row.criteria_for.is_some()) {
+            self.confirm = None;
+            self.notice = "屏幕容不下完整审批内容，请扩大窗口或用 work pm status 查看。".into();
+        }
     }
 
     fn input(&mut self, input: Input) -> Option<Action> {
@@ -292,9 +368,8 @@ impl Ui {
             let overflow = lines.len() + details.len() + 1 > 3 + body;
             lines.push(theme.rule(w));
             lines.extend(details);
-            if overflow && self.page == 2 && items[self.selected].action.is_some() {
-                self.confirm = None;
-                self.notice = "屏幕容不下完整审批内容，请扩大窗口或用 work pm status 查看。".into();
+            if overflow {
+                self.guard_overflow(&items[self.selected]);
             }
         }
         lines.resize(3 + body, String::new());
@@ -314,6 +389,8 @@ impl Ui {
             "再次按 Enter 确认 · Esc 返回"
         } else if !self.notice.is_empty() {
             &self.notice
+        } else if self.pending_criteria_for.is_some() {
+            "每行一条验收条件，Enter 派工 · Esc 取消"
         } else if self.page == 0 {
             "Enter 发送 · ↑↓ 回顾 · Tab 切换 · Ctrl+D 退出"
         } else {
@@ -335,6 +412,7 @@ pub(super) async fn run(client: PmClient) -> Result<(), String> {
         notice: String::new(),
         draft: Editor::default(),
         confirm: None,
+        pending_criteria_for: None,
         hits: Hits::new(1, 1),
         theme: Theme::detect(),
     };
@@ -393,6 +471,7 @@ pub(super) async fn run(client: PmClient) -> Result<(), String> {
                     if busy && ui.page == 0 {
                         ui.draft = Editor::default();
                         ui.scroll = 0;
+                        ui.pending_criteria_for = None;
                     }
                     let changed = ui.view != next;
                     draw |= busy || changed || !ui.notice.is_empty();
@@ -433,4 +512,111 @@ pub(super) async fn run(client: PmClient) -> Result<(), String> {
 
 fn abort(task: tokio::task::JoinHandle<Result<Value, String>>) {
     task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_criteria_card_supplies_choose_with_entered_acceptance() {
+        let view = json!({
+            "conversation": [],
+            "tickets": [{
+                "taskId": "pm-r-0", "project": "gallery", "state": "queued",
+                "attention": "needs_criteria", "objective": "写入文件",
+                "acceptanceCriteria": [], "choices": [{"device": "dev-1", "name": "本机", "project": "gallery"}]
+            }]
+        });
+        let mut list = rows(&view, 2);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].criteria_for.as_ref().unwrap().0, "pm-r-0");
+        let mut ui = Ui {
+            view,
+            draft: Editor::default(),
+            page: 2,
+            selected: 0,
+            scroll: 0,
+            notice: String::new(),
+            confirm: None,
+            pending_criteria_for: None,
+            hits: Hits::new(1, 1),
+            theme: Theme::detect(),
+        };
+        assert!(ui.activate().is_none());
+        assert_eq!(ui.page, 0);
+        assert!(ui.activate().is_none(), "empty criteria must not dispatch");
+        ui.draft.text = "file:README.md exists\nfile:README.md non-empty".into();
+        let action = ui.activate().expect("criteria supplied");
+        let Action::Choose {
+            task_id,
+            device,
+            project,
+            confirmed,
+            acceptance_criteria,
+        } = action
+        else {
+            panic!("expected choose action");
+        };
+        assert_eq!(
+            (task_id.as_str(), device.as_str(), project.as_str()),
+            ("pm-r-0", "dev-1", "gallery")
+        );
+        assert!(confirmed);
+        assert_eq!(acceptance_criteria.len(), 2);
+    }
+
+    #[test]
+    fn overflow_guard_blocks_criteria_entry_rows() {
+        let view = json!({
+            "conversation": [],
+            "tickets": [{
+                "taskId": "pm-r-0", "project": "gallery", "state": "queued",
+                "attention": "needs_criteria", "objective": "写入文件",
+                "acceptanceCriteria": [], "choices": [{"device": "dev-1", "name": "本机", "project": "gallery"}]
+            }]
+        });
+        let items = rows(&view, 2);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].action.is_none());
+        assert!(items[0].criteria_for.is_some());
+        let mut ui = Ui {
+            view,
+            draft: Editor::default(),
+            page: 2,
+            selected: 0,
+            scroll: 0,
+            notice: String::new(),
+            confirm: None,
+            pending_criteria_for: None,
+            hits: Hits::new(1, 1),
+            theme: Theme::detect(),
+        };
+        ui.guard_overflow(&items[0]);
+        assert!(ui.notice.starts_with("屏幕容不下"));
+        assert!(ui.activate().is_none());
+        assert_eq!(
+            ui.page, 2,
+            "overflowed criteria row must not open criteria entry"
+        );
+        assert!(ui.pending_criteria_for.is_none());
+    }
+
+    #[test]
+    fn choice_card_shows_criteria_and_auto_checkability() {
+        let view = json!({"tickets": [{
+            "taskId": "pm-q-0", "project": "gallery", "state": "queued",
+            "attention": "choose_device", "objective": "查一下",
+            "acceptanceCriteria": ["run_answered:non_empty", "请人工复核"],
+            "choices": [{"device": "dev-1", "name": "本机", "project": "gallery"}]
+        }]});
+        let list = rows(&view, 2);
+        assert_eq!(list.len(), 1);
+        assert!(
+            list[0]
+                .details
+                .contains("run_answered:non_empty（自动验收）")
+        );
+        assert!(list[0].details.contains("请人工复核（需人工核对）"));
+    }
 }

@@ -282,23 +282,9 @@ impl Ui {
 
     pub(super) fn page_title(&self) -> String {
         match &self.page {
-            Page::Progress => self.locale.format(
-                "native.work.progress_summary",
-                &[
-                    ("active", &self.progress.working.to_string()),
-                    (
-                        "delivered",
-                        &self
-                            .progress
-                            .items
-                            .len()
-                            .saturating_sub(self.progress.action + self.progress.working)
-                            .to_string(),
-                    ),
-                ],
-            ),
+            Page::Progress => progress::progress_title(self.locale, &self.progress_items()),
             Page::Dispatch => "派工卡   /   尚未启动".into(),
-            Page::Ticket(_) => "工单详情   /   项目回执".into(),
+            Page::Ticket(_) => "工单详情   /   交接卡".into(),
             Page::Tasks => format!(
                 "任务总览   /   {}",
                 ["全部", "待处理", "进行中", "当前团队", "已完成"][self.filter]

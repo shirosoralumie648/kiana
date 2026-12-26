@@ -1104,3 +1104,343 @@ fn powershell_has_no_read_only_shell_classifier() {
         );
     }
 }
+
+#[test]
+fn internal_docs_read_exemption_requires_builtin_provenance() {
+    let cwd = std::env::temp_dir();
+    let bundled =
+        PermissionRequest::from_tool_call_with("internal_docs", &serde_json::json!({}), &cwd, true);
+    let custom = PermissionRequest::from_tool_call_with(
+        "internal_docs",
+        &serde_json::json!({}),
+        &cwd,
+        false,
+    );
+    for mode in [
+        PermissionMode::Default,
+        PermissionMode::Workspace,
+        PermissionMode::ReadOnly,
+        PermissionMode::AcceptEdits,
+    ] {
+        let engine = PermissionEngine::new(PermissionPolicy::new(mode, &cwd));
+        assert!(
+            engine.evaluate(&bundled).is_allow(),
+            "bundled internal_docs must stay allowed in {mode:?}"
+        );
+        assert!(
+            !engine.evaluate(&custom).is_allow(),
+            "custom internal_docs must not be auto-allowed in {mode:?}"
+        );
+    }
+    let default = PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, &cwd));
+    assert!(default.evaluate(&custom).is_ask());
+    let read_only = PermissionEngine::new(PermissionPolicy::new(PermissionMode::ReadOnly, &cwd));
+    assert!(read_only.evaluate(&custom).is_deny());
+}
+
+#[test]
+fn temporary_allow_opens_custom_other_tool_without_overriding_explicit_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
+    let request = PermissionRequest::from_tool_call_with(
+        "git_diff",
+        &serde_json::json!({"scope": "all"}),
+        &cwd,
+        false,
+    );
+    let temp_rule = [PermissionRule::tool("git_diff", RuleDecision::Allow)];
+    let engine = PermissionEngine::new(PermissionPolicy::new(PermissionMode::ReadOnly, &cwd));
+    assert!(engine.evaluate(&request).is_deny());
+    match engine.evaluate_with_temporary_allow_rules(&request, &temp_rule, "Read-only git") {
+        PermissionDecision::Allow { reason } => assert_eq!(reason, "Read-only git"),
+        other => panic!("expected temporary allow, got {other:?}"),
+    }
+
+    let ask = PermissionEngine::new(
+        PermissionPolicy::new(PermissionMode::ReadOnly, &cwd)
+            .with_rule(PermissionRule::tool("git_diff", RuleDecision::Ask).with_reason("ask diff")),
+    );
+    let decision = ask.evaluate_with_temporary_allow_rules(&request, &temp_rule, "Read-only git");
+    assert!(decision.is_ask(), "{decision:?}");
+    assert!(decision.reason().contains("ask diff"), "{decision:?}");
+
+    let deny = PermissionEngine::new(
+        PermissionPolicy::new(PermissionMode::ReadOnly, &cwd).with_rule(
+            PermissionRule::tool("git_diff", RuleDecision::Deny).with_reason("deny diff"),
+        ),
+    );
+    let decision = deny.evaluate_with_temporary_allow_rules(&request, &temp_rule, "Read-only git");
+    assert!(decision.is_deny(), "{decision:?}");
+    assert!(decision.reason().contains("deny diff"), "{decision:?}");
+
+    let settings = serde_json::json!({"mode": "read-only", "denyInsteadOfPrompting": true});
+    let strict = PermissionEngine::from_settings_and_flags(
+        &cwd,
+        Some(&settings),
+        &PermissionFlags::default(),
+    )
+    .expect("engine");
+    strict.add_rules([PermissionRule::tool("git_diff", RuleDecision::Ask).with_reason("ask diff")]);
+    let decision =
+        strict.evaluate_with_temporary_allow_rules(&request, &temp_rule, "Read-only git");
+    assert!(decision.is_deny(), "{decision:?}");
+    assert!(
+        decision.reason().contains("denyInsteadOfPrompting"),
+        "{decision:?}"
+    );
+    assert!(decision.reason().contains("ask diff"), "{decision:?}");
+}
+
+#[test]
+fn path_scope_restriction_requires_confined_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("allowed");
+    let outside = root.join("outside");
+    let nested = workspace.join("nested");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    let engine = PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::ReadOnly,
+        workspace.clone(),
+    ));
+    let diff = PermissionRequest::from_tool_call_with(
+        "git_diff",
+        &serde_json::json!({"scope": "all"}),
+        &workspace,
+        false,
+    );
+    let whole = std::slice::from_ref(&workspace);
+
+    assert!(
+        engine
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_none()
+    );
+    assert!(
+        engine
+            .path_scope_restriction(&diff, &workspace, &[])
+            .is_some_and(|decision| decision.is_deny())
+    );
+    assert!(
+        engine
+            .path_scope_restriction(&diff, &workspace, &[PathBuf::from("sub")])
+            .is_some_and(|decision| decision.is_deny())
+    );
+    assert!(
+        engine
+            .path_scope_restriction(&diff, &workspace, std::slice::from_ref(&outside))
+            .is_some_and(|decision| decision.is_deny())
+    );
+
+    let outside_request = PermissionRequest::from_tool_call_with(
+        "git_diff",
+        &serde_json::json!({"scope": "all"}),
+        &outside,
+        false,
+    );
+    assert!(
+        engine
+            .path_scope_restriction(&outside_request, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+
+    let nested_request = PermissionRequest::from_tool_call_with(
+        "git_diff",
+        &serde_json::json!({"scope": "all"}),
+        &nested,
+        false,
+    );
+    assert!(
+        engine
+            .path_scope_restriction(&nested_request, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+
+    let extra_paths = PermissionRequest::from_tool_call_with(
+        "git_diff",
+        &serde_json::json!({"scope": "all", "file": "../outside/file.txt"}),
+        &workspace,
+        false,
+    );
+    assert!(
+        engine
+            .path_scope_restriction(&extra_paths, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+
+    let root_request = PermissionRequest::from_tool_call_with(
+        "git_diff",
+        &serde_json::json!({"scope": "all"}),
+        &root,
+        false,
+    );
+    assert!(
+        engine
+            .path_scope_restriction(&root_request, &root, std::slice::from_ref(&root))
+            .is_some_and(|decision| decision.is_deny())
+    );
+}
+
+#[test]
+fn path_scope_restriction_matches_rules_against_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("allowed");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let allowed_private = workspace.join("private.txt");
+    let allowed_public = workspace.join("public.txt");
+    let sibling = root.join("private.txt");
+    let diff = PermissionRequest::from_tool_call_with(
+        "git_diff",
+        &serde_json::json!({"scope": "all"}),
+        &workspace,
+        false,
+    );
+    let engine_with = |rules: Vec<PermissionRule>| {
+        PermissionEngine::new(
+            PermissionPolicy::new(PermissionMode::ReadOnly, workspace.clone()).with_rules(rules),
+        )
+    };
+    let whole = std::slice::from_ref(&workspace);
+    let public = std::slice::from_ref(&allowed_public);
+
+    let engine = engine_with(vec![
+        PermissionRule::path(allowed_private.clone(), RuleDecision::Deny)
+            .with_reason("deny private"),
+    ]);
+    match engine.path_scope_restriction(&diff, &workspace, whole) {
+        Some(PermissionDecision::Deny { reason }) => assert_eq!(reason, "deny private"),
+        other => panic!("expected deny, got {other:?}"),
+    }
+    assert!(
+        engine
+            .path_scope_restriction(&diff, &workspace, public)
+            .is_none()
+    );
+
+    // 工作区外的兄弟目录规则与工作区范围不重叠。
+    let engine = engine_with(vec![PermissionRule::path(sibling, RuleDecision::Deny)]);
+    assert!(
+        engine
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_none()
+    );
+
+    let engine = engine_with(vec![
+        PermissionRule::path(allowed_private.clone(), RuleDecision::Ask).with_reason("ask private"),
+    ]);
+    match engine.path_scope_restriction(&diff, &workspace, whole) {
+        Some(PermissionDecision::Ask { reason, prompt }) => {
+            assert_eq!(reason, "ask private");
+            assert!(prompt.contains("ask private"));
+        }
+        other => panic!("expected ask, got {other:?}"),
+    }
+    assert!(
+        engine
+            .path_scope_restriction(&diff, &workspace, public)
+            .is_none()
+    );
+
+    let settings = serde_json::json!({"mode": "read-only", "denyInsteadOfPrompting": true});
+    let strict = PermissionEngine::from_settings_and_flags(
+        &workspace,
+        Some(&settings),
+        &PermissionFlags::default(),
+    )
+    .expect("engine");
+    strict.add_rules([
+        PermissionRule::path(allowed_private.clone(), RuleDecision::Ask).with_reason("ask private"),
+    ]);
+    match strict.path_scope_restriction(&diff, &workspace, whole) {
+        Some(PermissionDecision::Deny { reason }) => {
+            assert!(reason.contains("denyInsteadOfPrompting"), "{reason}");
+            assert!(reason.contains("ask private"), "{reason}");
+        }
+        other => panic!("expected deny, got {other:?}"),
+    }
+
+    let write_only = PermissionRule::PathPrefix {
+        prefix: allowed_private.clone(),
+        actions: Some(vec![ActionKind::Write]),
+        decision: RuleDecision::Deny,
+        reason: None,
+    };
+    assert!(
+        engine_with(vec![write_only])
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_none()
+    );
+
+    let anchored = engine_with(vec![PermissionRule::path_glob(
+        vec![ActionKind::Read],
+        "./private.txt",
+        RuleDecision::Deny,
+    )]);
+    assert!(
+        anchored
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+    assert!(
+        anchored
+            .path_scope_restriction(&diff, &workspace, public)
+            .is_none()
+    );
+
+    let unanchored = engine_with(vec![PermissionRule::path_glob(
+        vec![ActionKind::Read],
+        "private.txt",
+        RuleDecision::Deny,
+    )]);
+    assert!(
+        unanchored
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+
+    let invalid = engine_with(vec![PermissionRule::path_glob(
+        vec![ActionKind::Read],
+        "!",
+        RuleDecision::Deny,
+    )]);
+    assert!(
+        invalid
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+
+    let other_action = engine_with(vec![PermissionRule::path_glob(
+        vec![ActionKind::Other],
+        "./private.txt",
+        RuleDecision::Deny,
+    )]);
+    assert!(
+        other_action
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+
+    let approved_builtin = engine_with(vec![PermissionRule::Approved {
+        rule: Box::new(PermissionRule::path(
+            allowed_private.clone(),
+            RuleDecision::Deny,
+        )),
+        builtin: true,
+    }]);
+    assert!(
+        approved_builtin
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_none()
+    );
+    let approved_custom = engine_with(vec![PermissionRule::Approved {
+        rule: Box::new(PermissionRule::path(allowed_private, RuleDecision::Deny)),
+        builtin: false,
+    }]);
+    assert!(
+        approved_custom
+            .path_scope_restriction(&diff, &workspace, whole)
+            .is_some_and(|decision| decision.is_deny())
+    );
+}

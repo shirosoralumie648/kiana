@@ -355,13 +355,17 @@ impl std::fmt::Display for EditError {
                 total_edits,
                 line_range,
             } => {
-                let where_text = match line_range {
-                    Some(range) => format!(" ({range})"),
-                    None => String::new(),
+                let Some(range) = line_range else {
+                    return write!(
+                        formatter,
+                        "{} for {path}: oldText and newText are identical (两段内容相同，没有改动). \
+                         The file was not changed.",
+                        edit_label(*edit_index, *total_edits)
+                    );
                 };
                 write!(
                     formatter,
-                    "{} for {path} is already applied: newText already exists{where_text} and \
+                    "{} for {path} is already applied: newText already exists ({range}) and \
                      oldText is gone. The file was not changed. Do not resend the same failed \
                      edit; verify the current file state first.",
                     edit_label(*edit_index, *total_edits)
@@ -547,6 +551,17 @@ pub fn plan_file_edits(path: &str, content: &str, edits: &[ReplaceEdit]) -> File
             first_error.get_or_insert(error);
             continue;
         }
+        if old_text == new_text {
+            let error = EditError::AlreadyApplied {
+                path: path.to_string(),
+                edit_index: index,
+                total_edits: total,
+                line_range: None,
+            };
+            statuses[index] = EditStatus::Failed { code: error.code() };
+            first_error.get_or_insert(error);
+            continue;
+        }
 
         match find_matches(&base, &old_text) {
             MatchSearch::Found(candidates) if candidates.len() == 1 => {
@@ -631,33 +646,18 @@ pub fn plan_file_edits(path: &str, content: &str, edits: &[ReplaceEdit]) -> File
         }
     }
 
-    // 构造替换。fuzzy 命中需要把新文本对齐到原文缩进并保留行尾换行。
+    // 构造替换。宽松匹配要保留原文未被要求改动的引号/破折号，并把新文本按文件
+    // 缩进单位对齐到原文缩进、保留行尾换行。
     let mut replacements: Vec<Replacement> = Vec::with_capacity(total);
     for (index, matched) in matches.iter().enumerate() {
         let Some(matched) = matched else { continue };
-        let edit = &edits[index];
-        let mut new_text = normalize_to_lf(&edit.new_text);
-        if &base[matched.start..matched.end] == new_text.as_str() {
-            let error = EditError::AlreadyApplied {
-                path: path.to_string(),
-                edit_index: index,
-                total_edits: total,
-                line_range: Some(matched.line_range),
-            };
-            statuses[index] = EditStatus::Failed { code: error.code() };
-            return FileEditOutcome::Rejected(FileEditRejection { error, statuses });
+        match replacement_for_match(path, &base, &edits[index], matched, index, total) {
+            Ok(replacement) => replacements.push(replacement),
+            Err(error) => {
+                statuses[index] = EditStatus::Failed { code: error.code() };
+                return FileEditOutcome::Rejected(FileEditRejection { error, statuses });
+            }
         }
-        if matched.strategy == EditStrategy::Fuzzy {
-            new_text = fuzzy::align(&base[matched.start..matched.end], edit, &new_text);
-        }
-        replacements.push(Replacement {
-            edit_index: index,
-            strategy: matched.strategy,
-            line_range: matched.line_range,
-            start: matched.start,
-            end: matched.end,
-            new_text,
-        });
     }
 
     replacements.sort_by_key(|replacement| replacement.start);
@@ -715,6 +715,46 @@ pub fn plan_file_edits(path: &str, content: &str, edits: &[ReplaceEdit]) -> File
     })
 }
 
+fn replacement_for_match(
+    path: &str,
+    base: &str,
+    edit: &ReplaceEdit,
+    matched: &CandidateMatch,
+    index: usize,
+    total: usize,
+) -> Result<Replacement, EditError> {
+    let old_text = normalize_to_lf(&edit.old_text);
+    let matched_text = &base[matched.start..matched.end];
+    let mut new_text = normalize_to_lf(&edit.new_text);
+    if matched_text == new_text.as_str() {
+        return Err(EditError::AlreadyApplied {
+            path: path.to_string(),
+            edit_index: index,
+            total_edits: total,
+            line_range: Some(matched.line_range),
+        });
+    }
+    if matched.strategy != EditStrategy::Exact {
+        new_text = fuzzy::preserve_original_punctuation(&old_text, matched_text, &new_text);
+        new_text = fuzzy::align(matched_text, base, &old_text, &new_text).map_err(|_| {
+            EditError::NotFound {
+                path: path.to_string(),
+                edit_index: index,
+                total_edits: total,
+                nearest: nearest_matches(base, &old_text, 3),
+            }
+        })?;
+    }
+    Ok(Replacement {
+        edit_index: index,
+        strategy: matched.strategy,
+        line_range: matched.line_range,
+        start: matched.start,
+        end: matched.end,
+        new_text,
+    })
+}
+
 #[derive(Clone)]
 struct CandidateMatch {
     strategy: EditStrategy,
@@ -735,6 +775,38 @@ struct Replacement {
 enum MatchSearch {
     Found(Vec<CandidateMatch>),
     None,
+}
+
+/// 文件在读取后于目标段之外发生变化时，检查每个 `oldText` 在旧基线和新内容里都
+/// 唯一匹配且匹配到的原文完全一致。只有这样才能安全地在新内容上应用编辑并保留外部改动。
+pub(crate) fn targets_unchanged_in_external_change(
+    baseline: &str,
+    current: &str,
+    edits: &[ReplaceEdit],
+) -> bool {
+    edits.iter().all(|edit| {
+        let old_text = normalize_to_lf(&edit.old_text);
+        if old_text.is_empty() {
+            return false;
+        }
+        let Some(baseline_match) = unique_match(baseline, &old_text) else {
+            return false;
+        };
+        let Some(current_match) = unique_match(current, &old_text) else {
+            return false;
+        };
+        baseline[baseline_match.0..baseline_match.1] == current[current_match.0..current_match.1]
+    })
+}
+
+fn unique_match(content: &str, old_text: &str) -> Option<(usize, usize)> {
+    match find_matches(content, old_text) {
+        MatchSearch::Found(candidates) if candidates.len() == 1 => {
+            let candidate = &candidates[0];
+            Some((candidate.start, candidate.end))
+        }
+        _ => None,
+    }
 }
 
 fn find_matches(content: &str, old_text: &str) -> MatchSearch {
@@ -1295,7 +1367,7 @@ mod tests {
             &[edit("console.log('hello');", "console.log('world');")],
         );
         assert_eq!(plan.strategy, EditStrategy::QuoteNormalized);
-        assert_eq!(plan.new_content, "console.log('world');\n");
+        assert_eq!(plan.new_content, "console.log(\u{2018}world\u{2019});\n");
     }
 
     #[test]

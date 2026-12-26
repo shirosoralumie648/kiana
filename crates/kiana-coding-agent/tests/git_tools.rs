@@ -17,6 +17,7 @@ type DiffCall = (Vec<String>, usize);
 #[derive(Default)]
 struct FakeGit {
     diffs: Mutex<Vec<DiffCall>>,
+    statuses: Mutex<Vec<Vec<String>>>,
 }
 
 #[async_trait]
@@ -36,7 +37,13 @@ impl GitRunner for FakeGit {
             ["config", "--get", "user.name"] => (0, "Fixture User\n"),
             ["log", ..] => (0, "abc1234 Initial commit\n"),
             ["rev-parse", ..] => (0, "abc1234\n"),
-            ["-c", _, "status", ..] => (0, " M src/main.rs\n?? notes.txt\n"),
+            ["-c", _, "status", ..] => {
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+                (0, " M src/main.rs\n?? notes.txt\n")
+            }
             ["-c", _, "diff", ..] => {
                 self.diffs.lock().unwrap().push((
                     args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -116,7 +123,8 @@ fn text(result: &AgentToolResult) -> &str {
 async fn status_is_registered_in_a_repository_and_only_status_is_truncated() {
     let dir = tempfile::tempdir().unwrap();
     make_repository(dir.path());
-    let extension = load(dir.path(), Arc::new(FakeGit::default()), 9, 100).await;
+    let runner = Arc::new(FakeGit::default());
+    let extension = load(dir.path(), runner.clone(), 9, 100).await;
     let status = &extension.tools["git_status"].definition;
     assert_eq!(status.parameters["properties"], json!({}));
     assert_eq!(status.parameters["additionalProperties"], false);
@@ -138,6 +146,20 @@ async fn status_is_registered_in_a_repository_and_only_status_is_truncated() {
     assert!(text(&result).starts_with("This is the git status at the start of the conversation."));
     assert!(text(&result).contains("Git user: Fixture User"));
     assert!(text(&result).ends_with("Recent commits:\nabc1234 Initial commit"));
+    let statuses = runner.statuses.lock().unwrap();
+    let args = statuses.last().expect("status invocation");
+    assert_eq!(
+        args.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec![
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--",
+            ".",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -186,6 +208,20 @@ async fn diff_forwards_scopes_literal_path_arguments_and_caps() {
             tool_cap,
             vec!["--", "--stat"],
         ),
+        (
+            json!({"path":"./src/main.rs"}),
+            "working",
+            tool_cap,
+            vec!["--", "src/main.rs"],
+        ),
+        (
+            json!({"path":"@src/main.rs"}),
+            "working",
+            tool_cap,
+            vec!["--", "src/main.rs"],
+        ),
+        (json!({"path":"."}), "working", tool_cap, vec!["--", "."]),
+        (json!({"path":"./"}), "working", tool_cap, vec!["--", "."]),
     ] {
         let result = call(&extension, "git_diff", params, None).await;
         assert_eq!(result.is_error, None);
@@ -200,6 +236,7 @@ async fn diff_forwards_scopes_literal_path_arguments_and_caps() {
         let calls = runner.diffs.lock().unwrap();
         let (args, cap) = calls.last().unwrap();
         assert_eq!(*cap, limit);
+        assert_eq!(args[7], "--relative");
         assert_eq!(args[10..], tail);
     }
 }
@@ -210,12 +247,25 @@ async fn diff_rejects_invalid_arguments_and_honors_cancellation() {
     make_repository(dir.path());
     let runner = Arc::new(FakeGit::default());
     let extension = load(dir.path(), runner.clone(), 100, 100).await;
+    let absolute = dir
+        .path()
+        .join("src/main.rs")
+        .to_string_lossy()
+        .into_owned();
     for (params, error) in [
         (json!({"scope":"bogus"}), "scope must be one of"),
         (json!({"path":""}), "path must be"),
         (json!({"path":"a\0b"}), "path must be"),
         (json!({"path":"../outside"}), "path must be"),
         (json!({"path":":(top)"}), "path must be"),
+        (json!({"path":":/etc/passwd"}), "path must be"),
+        (json!({"path":"src/../outside"}), "path must be"),
+        (json!({"path":"src/*.rs"}), "path must be"),
+        (json!({"path":"src/main?.rs"}), "path must be"),
+        (json!({"path":"src/[m]ain.rs"}), "path must be"),
+        (json!({"path":"src\\main.rs"}), "path must be"),
+        (json!({"path": absolute}), "path must be"),
+        (json!({"path": 42}), "path must be"),
         (json!({"maxBytes":-1}), "maxBytes must be"),
     ] {
         let result = call(&extension, "git_diff", params, None).await;

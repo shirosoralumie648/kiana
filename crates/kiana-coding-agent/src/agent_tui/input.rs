@@ -1,4 +1,5 @@
 //! Input dispatch keeps pending confirmations separate from typed text.
+use super::dialog::{DraftRoute, draft_typing_key, type_draft_key};
 use super::*;
 use crate::terminal_ui::shortcuts::{self, Action as Chat};
 
@@ -137,7 +138,26 @@ impl Ui {
             return Ok(());
         }
         if let Some(dialog) = self.dialogs.front_mut() {
-            if let Some(answer) = dialog.key(key, rows) {
+            let now = Instant::now();
+            let answer = match dialog.deferred_route(key, self.last_typed, now) {
+                DraftRoute::Card => dialog.key_at(key, rows, now),
+                DraftRoute::Engage => {
+                    dialog.engage(now);
+                    dialog.note_draft(&self.draft.text);
+                    None
+                }
+                DraftRoute::Draft => {
+                    type_draft_key(&mut self.draft, key);
+                    self.last_typed = Some(now);
+                    dialog.note_draft(&self.draft.text);
+                    None
+                }
+                DraftRoute::Swallow => {
+                    dialog.note_draft(&self.draft.text);
+                    None
+                }
+            };
+            if let Some(answer) = answer {
                 self.dialogs.pop_front();
                 if let Some(reply) = self.events.answer(&answer) {
                     rpc.send(&reply).await.map_err(|e| e.to_string())?;
@@ -205,6 +225,9 @@ impl Ui {
         }
         if self.paste_key(key).await? {
             return Ok(());
+        }
+        if draft_typing_key(key) {
+            self.last_typed = Some(Instant::now());
         }
         self.composer_key(rpc, key, rows, previous).await
     }

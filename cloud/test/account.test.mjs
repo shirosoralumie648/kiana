@@ -100,8 +100,20 @@ test('console appearance and setup visibility persist only in the current accoun
   assert.equal((await send(endpoint,{cookie:owner.cookie,method:'PUT',data:{theme:'light'},
     headers:{origin:'https://external.invalid'}})).status,403);
   const reopened=await browser(51);
-  assert.deepEqual(await (await send(endpoint,reopened)).json(),{theme:'dark',language:'en',setupHidden:1});
-  assert.deepEqual(await (await send(endpoint,other)).json(),{theme:null,language:null,setupHidden:0});
+  assert.deepEqual(await (await send(endpoint,reopened)).json(),
+    {theme:'dark',language:'en',setupHidden:1,webSearchDisabled:0});
+  assert.deepEqual(await (await send(endpoint,other)).json(),
+    {theme:null,language:null,setupHidden:0,webSearchDisabled:0});
   assert.equal((await change({setupHidden:false})).status,200);
-  assert.deepEqual(await (await send(endpoint,reopened)).json(),{theme:'dark',language:'en',setupHidden:0});
+  assert.deepEqual(await (await send(endpoint,reopened)).json(),
+    {theme:'dark',language:'en',setupHidden:0,webSearchDisabled:0});
+  assert.equal((await change({webSearchDisabled:'yes'})).status,400);
+  assert.equal((await change({webSearchDisabled:true})).status,200);
+  assert.deepEqual(await (await send(endpoint,reopened)).json(),
+    {theme:'dark',language:'en',setupHidden:0,webSearchDisabled:1});
+  assert.deepEqual(await (await send(endpoint,other)).json(),
+    {theme:null,language:null,setupHidden:0,webSearchDisabled:0});
+  assert.equal((await change({webSearchDisabled:false})).status,200);
+  assert.deepEqual(await (await send(endpoint,reopened)).json(),
+    {theme:'dark',language:'en',setupHidden:0,webSearchDisabled:0});
 });

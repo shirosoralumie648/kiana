@@ -152,6 +152,18 @@ class Terminal(unittest.TestCase):
         self.press(key)
         return self.expect(needle)
 
+    def approve(self, key, needle):
+        # Approval shortcuts only select after a short appearance cooldown;
+        # confirming is a separate Enter press.
+        time.sleep(0.45)
+        self.press(key)
+        time.sleep(0.05)
+        return self.key("\r", needle)
+
+    def confirm(self, needle):
+        time.sleep(0.45)
+        return self.key("\r", needle)
+
     def send(self, text, needle):
         return self.key("\x1b[200~" + text + "\x1b[201~\r", needle)
 
@@ -325,13 +337,13 @@ class Decisions(Terminal):
 
     def test_write_cancel_leaves_project_untouched(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        self.key("\r", "已收到工具结果")
+        self.confirm("已收到工具结果")
         self.assertFalse((self.project / "approval.txt").exists())
         self.quit()
 
     def test_write_allow_once_uses_the_matching_request(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        self.key("1", "已收到工具结果")
+        self.approve("1", "已收到工具结果")
         self.assertEqual((self.project / "approval.txt").read_text(), "APPROVAL_SENTINEL")
         self.quit()
 
@@ -346,7 +358,7 @@ class Decisions(Terminal):
         self.assertEqual(len(self.requests), 1)
         self.size(29, 100)
         self.expect("APPROVAL_SENTINEL")
-        self.key("\r", "已收到工具结果")
+        self.confirm("已收到工具结果")
         self.assertFalse((self.project / "approval.txt").exists())
         self.quit()
 
@@ -375,7 +387,7 @@ class EditReview(Terminal):
         else:
             for word in ["密码", "账号"]:
                 self.assertIn(f"请输入\x1b[7m{word}\x1b[27m继续".encode(), self.output)
-        self.key("\r", "已收到工具结果")
+        self.confirm("已收到工具结果")
         self.assertEqual(path.read_text(), "请输入密码继续\n")
         self.quit()
 

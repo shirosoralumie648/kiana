@@ -5,11 +5,15 @@ use super::*;
 enum Check<'a> {
     File(&'a str, FileMode<'a>, AcceptanceFamily),
     Tests(&'a str),
+    RunAnswered,
     Invalid(AcceptanceFamily, &'static str),
 }
 
 fn parse(criterion: &str) -> Check<'_> {
     use AcceptanceFamily::*;
+    if kiana_protocol::mesh_sync::relay::work::is_run_answered_criterion(criterion) {
+        return Check::RunAnswered;
+    }
     if let Some(rest) = strip_prefix_ci(criterion, "file_written:") {
         return Check::File(rest.trim(), FileMode::Written, FileWritten);
     }
@@ -61,6 +65,7 @@ pub(crate) fn criterion_target(criterion: &str) -> Option<(AcceptanceFamily, &st
             },
         )),
         Check::Tests(command) => Some((AcceptanceFamily::TestsPassed, command, None)),
+        Check::RunAnswered => None,
         Check::Invalid(..) => None,
     }
 }
@@ -82,6 +87,7 @@ pub(crate) fn portable_criterion(criterion: &str) -> bool {
                 && !matches!(mode, FileMode::CsvColumns(spec) if parse_columns_spec(spec).is_none())
         }
         Check::Tests(command) => !command.is_empty(),
+        Check::RunAnswered => true,
         Check::Invalid(..) => false,
     }
 }
@@ -102,6 +108,24 @@ pub(super) fn evaluate_leaf(criterion: &str, context: &AcceptanceContext<'_>) ->
         Check::Tests(command) => {
             leaf.family = AcceptanceFamily::TestsPassed;
             evaluate_tests_passed(command, context, &mut leaf);
+        }
+        Check::RunAnswered => {
+            use kiana_protocol::mesh_sync::relay::work::answer_text_holds;
+            leaf.family = AcceptanceFamily::RunAnswered;
+            match context.answer {
+                None => {
+                    leaf.detail = "Run produced no final answer to verify".into();
+                }
+                Some(value) => {
+                    leaf.checked = true;
+                    leaf.holds = answer_text_holds(Some(value)).unwrap_or(false);
+                    leaf.detail = if leaf.holds {
+                        "Run succeeded with a non-empty answer".into()
+                    } else {
+                        "Run answer was empty".into()
+                    };
+                }
+            }
         }
         Check::Invalid(family, detail) => {
             leaf.family = family;

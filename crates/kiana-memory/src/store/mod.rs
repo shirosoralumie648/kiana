@@ -41,6 +41,7 @@ mod write_batch;
 pub use forget::read_tombstones;
 pub use overview::{OverviewAudit, OverviewClaim, OverviewSource, VERIFIED_OVERVIEW};
 pub(crate) use persistence::{atomic_write, backup_file};
+pub use summary::SummaryAttachment;
 pub(crate) use sync::{SyncApplyOutcome, decode_sync_entry, valid_sync_payload};
 
 /// 索引文件名。

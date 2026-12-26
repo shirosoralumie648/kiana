@@ -91,4 +91,4 @@ pub(super) async fn route(
     }
 }
 
-pub(super) use settings::{active_models, admit_registration, daily_limit};
+pub(super) use settings::{active_models, admit_registration, daily_limit, web_search_limit};

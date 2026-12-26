@@ -44,7 +44,14 @@ impl Ui {
             Page::Progress if open && id.starts_with("ticket/") => {
                 self.go(Page::Ticket(id["ticket/".len()..].to_owned()));
             }
-            Page::Ticket(ticket) => self.ticket_action(&ticket, k)?,
+            Page::Progress
+                if id.starts_with("ticket/")
+                    && matches!(k, "r" | "s" | "d" | "l" | "v" | "a" | "x") =>
+            {
+                let ticket = id["ticket/".len()..].to_owned();
+                self.ticket_action(&ticket, k).await?;
+            }
+            Page::Ticket(ticket) => self.ticket_action(&ticket, k).await?,
             Page::Tasks | Page::Progress if open && !id.is_empty() => self.open_team_run(&id)?,
             Page::Run(id) if k == "i" => {
                 let source = self

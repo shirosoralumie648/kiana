@@ -26,6 +26,7 @@ mod reload_stale_resource_settings;
 mod resource_loader;
 mod resource_loader_theme;
 mod skill_collision_precedence;
+mod skill_lint;
 mod skill_selection_report;
 mod skills;
 mod skills_extended;

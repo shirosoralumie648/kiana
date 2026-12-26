@@ -90,7 +90,7 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 
 每个实际路径在会话中只创建一条临时 user 消息，格式为 `Contents of {path}:\n\n{content}`。消息跨 run 附加到后续请求，保留在当前会话内存中，不写入会话文件。Agent 可在空闲时用 `/reload` 清除子目录缓存和 overlay，后续成功读取时可重新发现。嵌入宿主可调用 SDK `AgentSession::reload()`。
 
-子代理默认继承父会话已加载的系统提示指令快照。按需子目录 overlay 留在父会话。子代理定义设 `omitClaudeMd: true` 时省略整段继承的指令，内置 `explore`、`plan`、`reviewer` 默认如此。[子代理](subagents.md#父上下文快照)
+子代理默认继承父会话已加载的系统提示指令快照。按需子目录 overlay 留在父会话。子代理定义设 `omitClaudeMd: true` 时省略整段继承的指令，内置 `explore`、`plan` 默认如此；`reviewer` 默认继承项目说明。所有子代理提示词最前面都会带一段当前工作目录、日期、操作系统和架构的环境信息。[子代理](subagents.md#父上下文快照)
 
 ## `/init` 与 `/context`
 

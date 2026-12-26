@@ -88,7 +88,7 @@ fn manager_with(messages: Vec<kiana_agent_core::AgentMessage>) -> SessionManager
     manager
 }
 
-/// InterruptedTurn：会话构造时分类、写 canonical 合成结果，并让 Agent 历史看到它。
+/// InterruptedTurn：会话构造时分类、在内存请求视图配对，冷打开不写 canonical。
 #[tokio::test]
 async fn interrupted_turn_is_repaired_before_agent_history() {
     run(async {
@@ -96,6 +96,7 @@ async fn interrupted_turn_is_repaired_before_agent_history() {
             user_message("write the file", 1),
             assistant_with_call("call-1", "write", 2),
         ]);
+        let before_entries = manager.get_branch(None).len();
         let harness = create_harness(HarnessOptions {
             session_manager: Some(manager),
             ..Default::default()
@@ -123,7 +124,11 @@ async fn interrupted_turn_is_repaired_before_agent_history() {
                 _ => None,
             })
             .collect();
-        assert_eq!(canonical_results.len(), 1, "canonical repair is persisted");
+        assert!(
+            canonical_results.is_empty(),
+            "cold open leaves canonical repair unwritten"
+        );
+        assert_eq!(branch.len(), before_entries, "cold open appends no entries");
         let continuation = harness
             .session
             .take_recovery_continuation()
@@ -890,6 +895,737 @@ async fn explicit_settings_disable_keeps_continuity_off() {
         .await;
         assert!(!harness.session.continuity_enabled());
         harness.cleanup();
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// #257：冷打开严格零写入、四态凭据折叠、重复护栏、.partial 与自动继续预算
+// ---------------------------------------------------------------------------
+
+use kiana_agent_core::AgentMessage;
+use kiana_policy::{PermissionRule, RuleDecision};
+use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
+use kiana_session::agent_session::{
+    ExternalPermissionFuture, ExternalPermissionHandler, InterruptedState,
+};
+use kiana_session::approval_broker::{
+    APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_REQUEST_CUSTOM_TYPE, ApprovalDecisionKind,
+    ApprovalDecisionRecord, ApprovalRecord, decision_data, now_ms, request_data,
+};
+use kiana_session_core::session_manager::SessionEntry;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const AUTO_CONTINUE_TYPE: &str = "kiana.interruption-auto";
+const DISPATCH_TYPE: &str = "kiana.tool-dispatch";
+const WAIT_TYPE: &str = "kiana.approval-wait";
+
+fn disk_session(cwd: &Path) -> (SessionManager, PathBuf) {
+    let dir = cwd.join("sessions");
+    fs::create_dir_all(&dir).expect("sessions dir");
+    let manager =
+        SessionManager::create(&cwd.to_string_lossy(), Some(&dir.to_string_lossy()), None)
+            .expect("create session");
+    let file = PathBuf::from(manager.get_session_file().expect("session file"));
+    (manager, file)
+}
+
+fn open_disk(file: &Path) -> SessionManager {
+    SessionManager::open(&file.to_string_lossy(), None, None).expect("open session")
+}
+
+fn user_now(text: &str) -> AgentMessage {
+    user_message(text, now_ms() as i64)
+}
+
+fn assistant_calls(calls: Vec<ToolCall>) -> AgentMessage {
+    kiana_agent_core::AgentMessage::Standard(Message::Assistant(AssistantMessage {
+        role: AssistantRole::Assistant,
+        content: calls
+            .into_iter()
+            .map(AssistantContentBlock::ToolCall)
+            .collect(),
+        api: "anthropic-messages".to_string(),
+        provider: "anthropic".to_string(),
+        model: "test".to_string(),
+        usage: usage(),
+        stop_reason: StopReason::ToolUse,
+        timestamp: now_ms() as i64,
+        ..Default::default()
+    }))
+}
+
+fn tool_result_text(id: &str, name: &str, text: &str, is_error: bool) -> AgentMessage {
+    kiana_agent_core::AgentMessage::Standard(Message::ToolResult(
+        kiana_ai::types::ToolResultMessage {
+            role: kiana_ai::types::ToolResultRole::ToolResult,
+            tool_call_id: id.to_string(),
+            tool_name: name.to_string(),
+            content: vec![UserContentBlock::Text(TextContent {
+                kind_text: TextKind::Text,
+                text: text.to_string(),
+                text_signature: None,
+            })],
+            details: None,
+            usage: None,
+            nested_calls: None,
+            is_error,
+            timestamp: now_ms() as i64,
+            duration_ms: None,
+        },
+    ))
+}
+
+fn push_custom(manager: &mut SessionManager, kind: &str, data: Value) {
+    manager
+        .append_custom_entry(kind, Some(data))
+        .expect("custom entry");
+}
+
+fn push_request(manager: &mut SessionManager, approval_id: &str, call_id: &str, expires: u64) {
+    let record = ApprovalRecord {
+        approval_id: approval_id.into(),
+        work_uid: None,
+        work_id: 0,
+        run_id: "run-1".into(),
+        tool_call_id: call_id.into(),
+        tool: "bash".into(),
+        prompt: "run".into(),
+        reason: "test".into(),
+        args_digest: "d".into(),
+        resource_scope: json!({}),
+        created_at_ms: 1_000,
+        expires_at_ms: expires,
+        policy_version: 1,
+        profile_hash: None,
+        permission_mode: "default".into(),
+    };
+    let mut data = request_data(&record);
+    data["expiresAtMs"] = json!(expires.min(9_007_199_254_740_991));
+    push_custom(manager, APPROVAL_REQUEST_CUSTOM_TYPE, data);
+}
+
+fn push_decision(manager: &mut SessionManager, approval_id: &str, kind: ApprovalDecisionKind) {
+    let record = ApprovalDecisionRecord {
+        approval_id: approval_id.into(),
+        decision: kind,
+        decided_by: "user".into(),
+        decided_at_ms: 2_000,
+        reason: None,
+    };
+    push_custom(
+        manager,
+        APPROVAL_DECISION_CUSTOM_TYPE,
+        decision_data(&record),
+    );
+}
+
+fn thinking_entries(entries: &[SessionEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| matches!(e, SessionEntry::ThinkingLevelChange(_)))
+        .count()
+}
+
+async fn open_sdk_on_disk(
+    fixture: &crate::session_support::SdkFixture,
+    file: &Path,
+    continuity_disabled: bool,
+) -> kiana_session::agent_session::AgentSession {
+    let loader = crate::session_support::empty_loader(
+        &fixture.cwd,
+        &fixture.agent_dir,
+        &fixture.settings_manager,
+    )
+    .await;
+    let state_dir = fixture.temp_dir.path().join("continuity-state");
+    let mut opts = ContinuityOptions::new(&state_dir);
+    opts.execution = false;
+    opts.background = false;
+    opts.checkpoints = false;
+    let opened =
+        kiana_session::sdk::create_agent_session(kiana_session::sdk::CreateAgentSessionOptions {
+            cwd: Some(fixture.cwd.clone()),
+            agent_dir: Some(fixture.agent_dir.clone()),
+            model: fixture.model(Some("faux-1")),
+            model_runtime: Some(fixture.model_runtime.clone()),
+            settings_manager: Some(fixture.settings_manager.clone()),
+            resource_loader: Some(loader),
+            session_manager: Some(open_disk(file)),
+            continuity: (!continuity_disabled).then_some(opts),
+            ..Default::default()
+        })
+        .await
+        .expect("sdk open");
+    opened.session
+}
+
+#[tokio::test]
+async fn cold_open_never_writes_canonical_jsonl_for_interrupted_states() {
+    crate::session_support::run(async {
+        let root = tempfile::tempdir().unwrap();
+        for variant in ["user", "tool_call", "degraded"] {
+            let cwd = root.path().join(variant);
+            fs::create_dir_all(&cwd).unwrap();
+            let (mut manager, file) = disk_session(&cwd);
+            manager.append_message(user_now("保留这条原问题")).unwrap();
+            if variant != "user" {
+                manager
+                    .append_message(assistant_with_call("dangling-1", "write", 2))
+                    .unwrap();
+            }
+            if variant == "degraded" {
+                manager
+                    .append_message(tool_result_message("dangling-1", 3))
+                    .unwrap();
+                manager
+                    .append_message(tool_result_message("orphan-1", 4))
+                    .unwrap();
+            }
+            drop(manager);
+            let before = fs::read(&file).unwrap();
+            let fixture = crate::session_support::sdk_fixture(None).await;
+            for continuity_disabled in [true, false] {
+                let session = open_sdk_on_disk(&fixture, &file, continuity_disabled).await;
+                assert_eq!(fixture.faux.state().call_count(), 0);
+                assert!(session.interrupted_task().is_some(), "{variant} task");
+                assert_eq!(fs::read(&file).unwrap(), before);
+                assert_eq!(
+                    thinking_entries(&session.session_manager().get_branch(None)),
+                    0
+                );
+                if variant == "user" {
+                    assert!(
+                        session.take_recovery_continuation().is_some(),
+                        "explicit continuation material preserved"
+                    );
+                    assert_eq!(fs::read(&file).unwrap(), before);
+                }
+                if variant == "tool_call" {
+                    assert_eq!(
+                        session
+                            .messages()
+                            .iter()
+                            .filter(|m| m.role() == "toolResult")
+                            .count(),
+                        1,
+                        "dangling call answered in memory"
+                    );
+                }
+                if variant == "degraded" {
+                    assert_eq!(
+                        session.recovery_classification(),
+                        Some(RecoveryClass::DegradedHistory)
+                    );
+                    assert_eq!(
+                        session
+                            .messages()
+                            .iter()
+                            .filter(|m| m.role() == "toolResult")
+                            .count(),
+                        1,
+                        "orphan removed and duplicate collapsed in memory view"
+                    );
+                }
+                session.refresh_context();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                while tokio::time::Instant::now() < deadline {
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    fs::read(&file).unwrap(),
+                    before,
+                    "{variant} .jsonl unchanged after startup window"
+                );
+                assert_eq!(fixture.faux.state().call_count(), 0);
+                session.dispose();
+                drop(session);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn thinking_level_backfill_happens_on_first_real_run_only() {
+    crate::session_support::run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, file) = disk_session(dir.path());
+        manager
+            .append_message(user_now("旧会话缺 thinking 元数据"))
+            .unwrap();
+        drop(manager);
+        let before = fs::read(&file).unwrap();
+
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&file)),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            thinking_entries(&harness.session.session_manager().get_branch(None)),
+            0
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        harness.set_responses(vec![faux_text_response("第一次回复")]);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            harness.session.prompt("hi".into(), Default::default()),
+        )
+        .await
+        .expect("first real run finishes")
+        .expect("first real run");
+        assert_eq!(
+            thinking_entries(&harness.session.session_manager().get_branch(None)),
+            1,
+            "first real run backfills one ThinkingLevelChange"
+        );
+        harness.cleanup();
+        drop(harness);
+
+        let harness2 = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&file)),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            thinking_entries(&harness2.session.session_manager().get_branch(None)),
+            1
+        );
+        let after_reopen = fs::read(&file).unwrap();
+        harness2.cleanup();
+        drop(harness2);
+        assert_eq!(fs::read(&file).unwrap(), after_reopen);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn four_state_step_fold_ignores_wall_clock_ttl_and_uses_durable_markers() {
+    crate::session_support::run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, file) = disk_session(dir.path());
+        manager.append_message(user_now("检查所有步骤")).unwrap();
+        let calls = vec![
+            tool_call("c_ok", "bash", json!({"command": "echo\n  ok"})),
+            tool_call("c_err", "bash", json!({"command": "false"})),
+            tool_call("c_wait", "bash", json!({"command": "touch wait.txt"})),
+            tool_call("c_deny", "bash", json!({"command": "touch deny.txt"})),
+            tool_call("c_exp", "bash", json!({"command": "touch exp.txt"})),
+            tool_call("c_app_no_exec", "bash", json!({"command": "touch app.txt"})),
+            tool_call("c_unk", "bash", json!({"command": "touch unk.txt"})),
+            tool_call("c_legacy", "bash", json!({"command": "touch legacy.txt"})),
+        ];
+        manager.append_message(assistant_calls(calls)).unwrap();
+        push_custom(&mut manager, DISPATCH_TYPE, json!({"toolCallId": "c_ok"}));
+        push_custom(&mut manager, DISPATCH_TYPE, json!({"toolCallId": "c_err"}));
+        for (id, phase) in [("c_wait", "begin"), ("c_wait", "end")] {
+            push_custom(
+                &mut manager,
+                WAIT_TYPE,
+                json!({"toolCallId": id, "phase": phase}),
+            );
+        }
+        push_request(&mut manager, "a_deny", "c_deny", 9_999_999_999_999);
+        push_decision(&mut manager, "a_deny", ApprovalDecisionKind::Denied);
+        push_request(&mut manager, "a_exp", "c_exp", 1_000);
+        push_request(&mut manager, "a_app", "c_app_no_exec", 9_999_999_999_999);
+        push_decision(&mut manager, "a_app", ApprovalDecisionKind::Approved);
+        push_custom(&mut manager, DISPATCH_TYPE, json!({"toolCallId": "c_unk"}));
+        manager
+            .append_message(tool_result_text("c_ok", "bash", "ok\nsecond line", false))
+            .unwrap();
+        manager
+            .append_message(tool_result_text("c_err", "bash", "exit 1", true))
+            .unwrap();
+        drop(manager);
+
+        let before = fs::read(&file).unwrap();
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&file)),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        let task = harness.session.interrupted_task().expect("task");
+        let states: Vec<&str> = task.steps.iter().map(|s| s.state.as_str()).collect();
+        assert_eq!(
+            states,
+            vec![
+                "completed",
+                "failed",
+                "not_executed",
+                "not_executed",
+                "not_executed",
+                "not_executed",
+                "unknown",
+                "unknown",
+            ]
+        );
+        assert_eq!(task.steps[0].summary, "ok second line");
+        assert!(task.steps[2].summary.contains("touch wait.txt"));
+        assert!(!task.steps[2].summary.contains('\n'));
+        assert!(task.steps.iter().all(|s| !s.summary.contains('\n')));
+        assert_eq!(fs::read(&file).unwrap(), before);
+        harness.cleanup();
+    })
+    .await;
+}
+
+struct DenySpy {
+    calls: AtomicUsize,
+}
+
+impl ExternalPermissionHandler for DenySpy {
+    fn decide(
+        &self,
+        _request: PermissionPromptRequest,
+        _cancel: CancellationToken,
+    ) -> ExternalPermissionFuture<'_> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(PermissionPromptOutcome::Deny {
+                message: "spy denied".into(),
+                interrupt: false,
+                tool_use_id: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn repeat_guard_blocks_completed_and_unknown_once_with_normal_permission_second_time() {
+    crate::session_support::run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let (mut manager, file) = disk_session(&cwd);
+        manager.append_message(user_now("跑命令")).unwrap();
+        manager
+            .append_message(assistant_calls(vec![
+                tool_call("s_done", "bash", json!({"command": "echo already"})),
+                tool_call("s_unk", "bash", json!({"command": "touch out.txt"})),
+                tool_call("s_ro", "read", json!({"path": "README.md"})),
+            ]))
+            .unwrap();
+        push_custom(&mut manager, DISPATCH_TYPE, json!({"toolCallId": "s_unk"}));
+        push_custom(&mut manager, DISPATCH_TYPE, json!({"toolCallId": "s_done"}));
+        manager
+            .append_message(tool_result_text("s_done", "bash", "already", false))
+            .unwrap();
+        manager
+            .append_message(tool_result_text("s_ro", "read", "hi", false))
+            .unwrap();
+        drop(manager);
+        fs::write(cwd.join("README.md"), "hi").unwrap();
+
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(dir),
+            session_manager: Some(open_disk(&file)),
+            initial_active_tool_names: Some(vec!["read".into(), "bash".into()]),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        session.set_permission_mode(PermissionMode::Default);
+        session.add_permission_rules([
+            PermissionRule::tool("bash", RuleDecision::Ask),
+            PermissionRule::tool("read", RuleDecision::Allow),
+        ]);
+        let spy = Arc::new(DenySpy {
+            calls: AtomicUsize::new(0),
+        });
+        session.set_external_permission_handler(Some(spy.clone()));
+        let task = session.interrupted_task().unwrap();
+        assert_eq!(task.steps[0].state, InterruptedState::Completed);
+        assert_eq!(task.steps[1].state, InterruptedState::Unknown);
+        session.prepare_interrupted_task(&task).unwrap();
+
+        let call = |id: &str, cmd: &str, extra: Value| {
+            let mut args = json!({"command": cmd});
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    args[k] = v.clone();
+                }
+            }
+            faux_tool_response(
+                ToolCall {
+                    kind_tool_call: ToolCallKind::ToolCall,
+                    id: id.to_string(),
+                    name: "bash".to_string(),
+                    arguments: args.as_object().unwrap().clone().into_iter().collect(),
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                },
+                StopReason::ToolUse,
+            )
+        };
+        harness.set_responses(vec![
+            call("b1", "touch out.txt", json!({})),
+            call("b2", "echo already", json!({})),
+            call("b3", "touch out.txt", json!({"timeout": 99})),
+            faux_text_response("done"),
+        ]);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            session.prompt("继续".into(), Default::default()),
+        )
+        .await
+        .expect("run finishes")
+        .expect("prompt ok");
+
+        assert_eq!(
+            spy.calls.load(Ordering::SeqCst),
+            1,
+            "only Unknown attempt 2 reaches permission Ask"
+        );
+        assert!(
+            !cwd.join("out.txt").exists(),
+            "permission denied second attempt does not execute"
+        );
+        let results: Vec<String> = session
+            .messages()
+            .iter()
+            .filter(|m| m.role() == "toolResult")
+            .map(common::get_message_text)
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|t| t.contains("Verify the current result"))
+                .count(),
+            2,
+            "Completed and first Unknown blocked with hint: {results:?}"
+        );
+
+        // 未 prepare 的普通 run 不触发护栏（Completed 命令也可进权限层）。
+        harness.set_responses(vec![
+            call("b5", "echo already", json!({})),
+            faux_text_response("after"),
+        ]);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            session.prompt("再来".into(), Default::default()),
+        )
+        .await
+        .expect("second run finishes")
+        .expect("second prompt ok");
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 2);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn partial_sidecar_lifecycle_and_anchor_binding() {
+    crate::session_support::run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let (mut manager, file) = disk_session(&cwd);
+        manager.append_message(user_now("讲半截故事")).unwrap();
+        drop(manager);
+        let partial_path = PathBuf::from(format!("{}.partial", file.to_string_lossy()));
+
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&file)),
+            continuity_disabled: true,
+            stream_fn: Some(Arc::new(move |_m, _c, _o| {
+                let s = kiana_ai::event_stream::AssistantMessageEventStream::new();
+                let partial = AssistantMessage {
+                    role: AssistantRole::Assistant,
+                    content: vec![AssistantContentBlock::Text(TextContent {
+                        kind_text: TextKind::Text,
+                        text: "半截故事开头".into(),
+                        text_signature: None,
+                    })],
+                    api: "anthropic-messages".into(),
+                    provider: "anthropic".into(),
+                    model: "test".into(),
+                    usage: usage(),
+                    stop_reason: StopReason::Pending,
+                    ..Default::default()
+                };
+                s.push(kiana_ai::types::AssistantMessageEvent::Start {
+                    partial: Box::new(AssistantMessage {
+                        content: Vec::new(),
+                        ..partial.clone()
+                    }),
+                })
+                .unwrap();
+                s.push(kiana_ai::types::AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "半截故事开头".into(),
+                    partial: Box::new(partial.clone()),
+                })
+                .unwrap();
+                let error_msg = AssistantMessage {
+                    stop_reason: StopReason::Error,
+                    error_message: Some("stream cut".into()),
+                    ..partial
+                };
+                s.push(kiana_ai::types::AssistantMessageEvent::Error {
+                    reason: kiana_ai::types::ErrorReason::Error,
+                    error: Box::new(error_msg),
+                })
+                .unwrap();
+                Box::pin(async move { Ok(s) })
+            })),
+            ..Default::default()
+        })
+        .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            harness.session.prompt("继续讲".into(), Default::default()),
+        )
+        .await
+        .expect("prompt finishes");
+        assert!(partial_path.exists(), ".partial written on stream error");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&partial_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let after_prompt = fs::read(&file).unwrap();
+        harness.cleanup();
+        drop(harness);
+
+        let reopened = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&file)),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        let task = reopened
+            .session
+            .interrupted_task()
+            .expect("task after reopen");
+        let shown = reopened
+            .session
+            .interrupted_partial(&task)
+            .expect("partial visible");
+        assert!(shown.contains("半截故事开头"), "got {shown}");
+        assert!(
+            !reopened
+                .session
+                .messages()
+                .iter()
+                .any(|m| common::get_message_text(m).contains("半截故事开头"))
+        );
+        assert_eq!(fs::read(&file).unwrap(), after_prompt);
+
+        // anchor 指向 user 之前的非法位置时不展示。
+        let raw: Value =
+            kiana_json::parse_native(&fs::read_to_string(&partial_path).unwrap()).unwrap();
+        let mut bad = raw.clone();
+        bad["anchor"] = json!("nonexistent-entry");
+        fs::write(&partial_path, kiana_json::stringify(&bad)).unwrap();
+        assert!(reopened.session.interrupted_partial(&task).is_none());
+        fs::write(&partial_path, kiana_json::stringify(&raw)).unwrap();
+
+        reopened
+            .session
+            .dismiss_interrupted_task(&task)
+            .expect("dismiss");
+        assert!(!partial_path.exists(), "dismiss removes .partial");
+        assert!(reopened.session.interrupted_partial(&task).is_none());
+        reopened.cleanup();
+        drop(reopened);
+
+        // 正常完成回复也清理残留 .partial。
+        let h2 = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&file)),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        fs::write(&partial_path, br#"{"v":1}"#).unwrap();
+        h2.set_responses(vec![faux_text_response("正常回复")]);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            h2.session.prompt("新问题".into(), Default::default()),
+        )
+        .await
+        .expect("normal run finishes")
+        .unwrap();
+        assert!(!partial_path.exists(), "normal completion removes .partial");
+        h2.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn auto_continue_budget_and_freshness_cas() {
+    crate::session_support::run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, file) = disk_session(dir.path());
+        manager.append_message(user_now("新鲜任务")).unwrap();
+        drop(manager);
+
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&file)),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        let task = harness.session.interrupted_task().unwrap();
+        assert!(harness.session.interruption_auto_budget_ok(&task));
+        assert_eq!(harness.session.record_auto_continue(&task), Ok(true));
+        assert_eq!(harness.session.record_auto_continue(&task), Ok(true));
+        assert_eq!(harness.session.record_auto_continue(&task), Ok(false));
+        assert!(!harness.session.interruption_auto_budget_ok(&task));
+        let count = harness
+            .session
+            .session_manager()
+            .get_branch(None)
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::Custom(c) if c.custom_type == AUTO_CONTINUE_TYPE))
+            .count();
+        assert_eq!(count, 2, "CAS budget caps at 2 entries");
+        harness.cleanup();
+
+        // 超过 1 小时的任务：0 写入。
+        let old_dir = tempfile::tempdir().unwrap();
+        let (mut om, ofile) = disk_session(old_dir.path());
+        let uid = om.append_message(user_now("过期任务")).unwrap();
+        drop(om);
+        let raw = fs::read_to_string(&ofile).unwrap();
+        let mut lines = Vec::new();
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let mut v: Value = kiana_json::parse_native(line).unwrap();
+            if v.get("id").and_then(Value::as_str) == Some(uid.as_str()) {
+                let stamp = chrono::DateTime::from_timestamp_millis(now_ms() as i64 - 3_600_001)
+                    .unwrap()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                v["timestamp"] = json!(stamp);
+            }
+            lines.push(kiana_json::stringify(&v));
+        }
+        fs::write(&ofile, lines.join("\n") + "\n").unwrap();
+        let before = fs::read(&ofile).unwrap();
+        let oh = create_harness(HarnessOptions {
+            session_manager: Some(open_disk(&ofile)),
+            continuity_disabled: true,
+            ..Default::default()
+        })
+        .await;
+        let otask = oh.session.interrupted_task().unwrap();
+        assert!(!oh.session.interruption_auto_budget_ok(&otask));
+        assert_eq!(oh.session.record_auto_continue(&otask), Ok(false));
+        assert_eq!(fs::read(&ofile).unwrap(), before);
+        oh.cleanup();
     })
     .await;
 }

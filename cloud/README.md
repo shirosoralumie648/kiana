@@ -45,8 +45,8 @@ KIANA_DEFAULT_CLOUD_ORIGIN=https://kiana.example.org cargo build --locked --rele
 
 1. 在受控的管理环境生成一对 Ed25519 密钥。私钥使用无口令 PEM，仅交给有审批保护的 GitHub Environment `model-catalog`，Secret 名为 `CATALOG_SIGNING_KEY`。不要将私钥放入仓库、客户端配置或 Worker。
 2. 在同一环境中存放只可操作该目录桶的 `CATALOG_R2_ACCESS_KEY_ID` 与 `CATALOG_R2_SECRET_ACCESS_KEY`。设置变量 `CATALOG_R2_ACCOUNT`，自定义桶还需 `CATALOG_R2_BUCKET`。发布使用 [R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/) 和 AWS CLI。
-3. 在仓库设置公开变量 `KIANA_DEFAULT_CLOUD_ORIGIN` 和 `KIANA_CATALOG_PUBLIC_KEY`。后者是原始的 32 字节公钥，编码为 64 位小写十六进制，不能填 PEM。工具会检查签名密钥是否匹配。客户端只使用编译期公钥，切换地址不会降低验证要求。
-4. 上面几项一个都没配时，`Publish reviewed model catalog` 照常检查数据，然后写明“还没配置，没有发布”，不算失败。只配了一部分会失败，并列出还缺哪几项。配齐后在默认分支手动触发一次，确认 `/api/models/catalog/manifest.json` 可读取，再编译带上述变量的客户端。之后合入目录更新会自动发布，详见[每周更新与验签](../docs/wiki/reference/model-catalog-data.md)。换签名前要先安排旧版本的兼容和客户端升级，旧客户端会拒绝陌生公钥的签名。
+3. 在仓库设置公开变量 `KIANA_DEFAULT_CLOUD_ORIGIN` 和 `KIANA_CATALOG_PUBLIC_KEY`。后者是原始的 32 字节公钥，编码为 64 位小写十六进制，不能填 PEM。工具会检查签名密钥是否匹配。`KIANA_CATALOG_PUBLIC_KEY` 格式不对（例如填了 PEM、大写或首尾带空白）时会在签名前失败，报错会指出变量名和当前值的字符数，不会打印变量内容。客户端只使用编译期公钥，切换地址不会降低验证要求。
+4. 上面几项一个都没配时，`Publish reviewed model catalog` 照常检查数据，然后写明“还没配置，没有发布”，不算失败。只配了一部分会失败，并列出还缺哪几项。配齐后在默认分支手动触发一次，确认 `/api/models/catalog/manifest.json` 可读取，再编译带上述变量的客户端。发布成功后，步骤摘要会写明 manifest 地址（`<KIANA_DEFAULT_CLOUD_ORIGIN>/api/models/catalog/manifest.json`）和目录版本号；未设置 `KIANA_DEFAULT_CLOUD_ORIGIN` 时只写版本号并说明未配置地址。之后合入目录更新会自动发布，详见[每周更新与验签](../docs/wiki/reference/model-catalog-data.md)。换签名前要先安排旧版本的兼容和客户端升级，旧客户端会拒绝陌生公钥的签名。
 
 从已有 PEM 导出公钥的命令如下。命令只输出公钥。
 

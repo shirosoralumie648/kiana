@@ -15,17 +15,32 @@ const INJECTION_KEYS: &[&str] = &[
 
 const PRIVATE_KEY_PATTERNS: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH"];
 
-pub(super) fn configure(command: &mut Command, configured: &IndexMap<String, String>) {
-    apply(command, configured, std::env::vars_os().map(|(key, _)| key));
+pub(super) fn configure(
+    command: &mut Command,
+    configured: &IndexMap<String, String>,
+    removed_env: &[String],
+) {
+    apply(
+        command,
+        configured,
+        std::env::vars_os().map(|(key, _)| key),
+        removed_env,
+    );
 }
 
 fn apply(
     command: &mut Command,
     configured: &IndexMap<String, String>,
     inherited: impl IntoIterator<Item = OsString>,
+    removed_env: &[String],
 ) {
     for key in inherited {
         if blocked_inherited(&key) {
+            command.env_remove(key);
+        }
+    }
+    for key in removed_env {
+        if !key.is_empty() && !key.contains(['=', '\0']) {
             command.env_remove(key);
         }
     }
@@ -83,6 +98,7 @@ mod tests {
             &mut command,
             &configured,
             injection_keys.clone().map(OsString::from),
+            &[],
         );
 
         let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
@@ -112,6 +128,7 @@ mod tests {
             ["KIANA_TEST_API_TOKEN", "KIANA_TEST_SECRET", "RUSTC_WRAPPER"]
                 .into_iter()
                 .map(OsString::from),
+            &[],
         );
 
         let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
@@ -125,6 +142,7 @@ mod tests {
             &mut command,
             &IndexMap::new(),
             [OsString::from("RUSTC_WRAPPER")],
+            &[],
         );
         let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
         assert_eq!(env.get(OsStr::new("RUSTC_WRAPPER")), Some(&None));
@@ -142,7 +160,7 @@ mod tests {
         .into_iter()
         .collect();
         let mut command = Command::new("server");
-        apply(&mut command, &configured, []);
+        apply(&mut command, &configured, [], &[]);
         assert_eq!(command.as_std().get_envs().count(), 0);
     }
 }

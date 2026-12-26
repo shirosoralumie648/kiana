@@ -166,6 +166,11 @@ impl OutputArchive {
 
     /// Replace only text blocks and preserve non-text blocks and tool status.
     pub fn budget(&self, tool: &str, result: &mut AgentToolResult<JsonValue>) -> bool {
+        // `web_fetch` applies its own inline budgets and saves full page text itself;
+        // archiving here would replace it with redacted artifact:// previews.
+        if tool == "web_fetch" {
+            return false;
+        }
         let mut blocks = result.content.iter().filter_map(|block| match block {
             UserContentBlock::Text(t) => Some(t.text.as_str()),
             _ => None,
@@ -177,19 +182,34 @@ impl OutputArchive {
             acc.to_mut().push_str(s);
             acc
         });
-        let output = match tool {
+        // 正文只留了末尾一段时，命令的全部输出仍在结构化结果里，存的是那一份。
+        let whole = match tool {
             "bash" | "powershell" | "shell" => result
                 .structured_content
                 .as_ref()
                 .filter(|v| v["truncated"] == false)
-                .and_then(|v| v["output"].as_str())
-                .unwrap_or(&text),
-            _ => &text,
+                .and_then(|v| v["output"].as_str()),
+            _ => None,
         };
+        let output = whole.unwrap_or(&text);
         let tokens = estimate_plain_text_tokens(output);
         if tokens <= self.limit {
             return false;
         }
+        let complete = whole.is_some()
+            || (!matches!(
+                result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|value| value.get("truncated"))
+                    .and_then(JsonValue::as_bool),
+                Some(true)
+            ) && !result
+                .details
+                .get("truncation")
+                .is_some_and(|value| !value.is_null())
+                && result.details.get("truncated").and_then(JsonValue::as_bool) != Some(true)
+                && result.details["outputArchive"]["complete"].as_bool() != Some(false));
         let id = format!("{}-{}", self.scope, uuid::Uuid::new_v4().simple());
         let stored = self.store.save_with_id(&id, tool, output);
         let safe = if stored.as_ref().is_ok_and(|h| !h.redacted) {
@@ -197,8 +217,8 @@ impl OutputArchive {
         } else {
             std::borrow::Cow::Owned(kiana_core::artifact_store::redact_secrets(output).0)
         };
-        let (preview, lines) = preview::render(&safe, stored.as_ref().ok(), self.limit);
-        publish(result, preview, stored.ok(), lines, tokens);
+        let (preview, lines) = preview::render(&safe, stored.as_ref().ok(), self.limit, complete);
+        publish(result, preview, stored.ok(), lines, tokens, complete);
         true
     }
 }
@@ -209,6 +229,7 @@ fn publish(
     handle: Option<ArtifactHandle>,
     lines: usize,
     tokens: u64,
+    complete: bool,
 ) {
     if let Some(code) = result
         .structured_content
@@ -244,9 +265,13 @@ fn publish(
         details.remove("fullOutputPath");
         details.remove("truncation");
         if let Some(h) = handle {
-            details.insert("outputArchive".into(), json!({
-                "uri":h.uri(), "lines":lines, "tokens":tokens, "bytes":h.bytes, "redacted":h.redacted
-            }));
+            details.insert(
+                "outputArchive".into(),
+                json!({
+                    "uri":h.uri(), "lines":lines, "tokens":tokens, "bytes":h.bytes,
+                    "redacted":h.redacted, "complete":complete
+                }),
+            );
         }
     }
 }
@@ -347,6 +372,13 @@ impl AgentToolExecute for ArchiveExecute {
                     execute.await?
                 }
             };
+            // `read` already bounds each page by its own line, byte and token
+            // limits. Re-budgeting it here would turn a continuous page into a
+            // head/tail preview and archive only an incomplete page as if it
+            // were the complete tool output.
+            if self.builtin && self.name == "read" {
+                return Ok(result);
+            }
             let Some(store) = archive else {
                 return Ok(result);
             };

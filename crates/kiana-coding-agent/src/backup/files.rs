@@ -1,5 +1,6 @@
 //! Keep file selection explicit. Never follow a link while collecting
 //! deliverables or publish an incomplete file into a session directory.
+use kiana_protocol::mesh_sync::backup::MAX_STREAM;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -171,4 +172,44 @@ pub(super) fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     }
     rows.sort();
     Ok(rows)
+}
+
+/// 试还原用：在隔离临时目录走真实恢复路径写入交付文件，再读回逐字节比对。
+pub(super) fn verify_artifact(
+    base: &Path,
+    project: &str,
+    name: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    fs::create_dir_all(base)?;
+    let agent = child(base, "agent")?;
+    let inbox = child(&agent, "restored")?;
+    let mut folder = if project.is_empty() {
+        inbox
+    } else {
+        child(&inbox, project)?
+    };
+    let mut parts = name.split('/');
+    let file = parts.next_back().ok_or_else(invalid)?;
+    for part in parts {
+        folder = child(&folder, part)?;
+    }
+    let path = folder.join(file);
+    write_new(&path, body)?;
+    if read(&path, MAX_STREAM, false)? != body {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// 试还原用：只读检查正式恢复目录里是否已有同名交付文件。
+pub(super) fn artifact_exists(dir: &Path, project: &str, name: &str) -> bool {
+    let mut path = dir.join("restored");
+    if !project.is_empty() {
+        path.push(project);
+    }
+    for part in name.split('/') {
+        path.push(part);
+    }
+    path.symlink_metadata().is_ok()
 }

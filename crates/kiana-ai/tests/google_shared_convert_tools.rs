@@ -1,5 +1,7 @@
 //! `test/google-shared-convert-tools.test.ts` 的移植。
 
+use crate::common::read_parameters;
+
 use kiana_ai::api::google_shared::{
     convert_tools, resolve_google_function_calling_mode, supports_google_strict_tool_sampling,
 };
@@ -307,4 +309,67 @@ fn omits_function_calling_mode_for_empty_tool_choice() {
             .expect("mode"),
         None
     );
+}
+
+/// #375：本地转换必须保留 `properties` 键顺序，两种声明转换后仍可区分。
+///
+/// 只证明请求体构造没有归一化顺序；真实服务端会不会重排、重排后是否影响模型，
+/// 无法由离线测试判断。
+#[test]
+fn preserves_read_property_order_in_google_json_and_openapi_schemas() {
+    let base = read_parameters::read_parameters();
+    let reversed = read_parameters::reversed_properties(&base);
+    let (original_order, reversed_order) = read_parameters::expected_property_orders();
+    assert_eq!(read_parameters::property_keys(&base), original_order);
+    assert_eq!(read_parameters::property_keys(&reversed), reversed_order);
+
+    for (use_parameters, field) in [(false, "parametersJsonSchema"), (true, "parameters")] {
+        for supports_strict in [false, true] {
+            let base_decl = declaration(
+                &convert_tools(
+                    &[read_parameters::read_tool(base.clone())],
+                    use_parameters,
+                    supports_strict,
+                )
+                .expect("google tools"),
+            );
+            let reversed_decl = declaration(
+                &convert_tools(
+                    &[read_parameters::read_tool(reversed.clone())],
+                    use_parameters,
+                    supports_strict,
+                )
+                .expect("google tools"),
+            );
+            let base_schema = &base_decl[field];
+            let reversed_schema = &reversed_decl[field];
+            assert_eq!(
+                read_parameters::property_keys(base_schema),
+                original_order,
+                "use_parameters={use_parameters} supports_strict={supports_strict}"
+            );
+            assert_eq!(
+                read_parameters::property_keys(reversed_schema),
+                reversed_order,
+                "use_parameters={use_parameters} supports_strict={supports_strict}"
+            );
+            if supports_strict {
+                let required = |schema: &Value| -> Vec<String> {
+                    schema["required"]
+                        .as_array()
+                        .expect("strict required")
+                        .iter()
+                        .map(|value| value.as_str().expect("required name").to_string())
+                        .collect()
+                };
+                assert_eq!(required(base_schema), original_order);
+                assert_eq!(required(reversed_schema), reversed_order);
+            }
+            assert_ne!(
+                serde_json::to_string(base_schema).unwrap(),
+                serde_json::to_string(reversed_schema).unwrap(),
+                "use_parameters={use_parameters} supports_strict={supports_strict} 转换后顺序差异消失"
+            );
+        }
+    }
 }

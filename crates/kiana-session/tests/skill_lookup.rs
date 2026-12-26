@@ -10,7 +10,7 @@ use kiana_ai::providers::faux::{
 use kiana_ai::types::{Message, StopReason};
 use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_resources::loader::SkillsResult;
-use kiana_resources::skills::load_skill_definition_from_file;
+use kiana_resources::skills::{load_skill_definition_from_file, skill_file_snapshot};
 use kiana_session::agent_session::PromptOptions;
 use serde_json::json;
 
@@ -141,6 +141,202 @@ async fn do_not_activate_mixed_arguments_hidden_paths_or_after_permission_revoca
         let refused = ask(&h, "by name", vec![step(&[("name", "customer-report")])]).await;
         assert!(!refused.contains("PRIVATE_FIXTURE_BODY"));
         assert!(h.session.active_skill_activations().is_empty());
+        h.cleanup();
+    })
+    .await;
+}
+
+/// 小规模技能夹具：每个技能写一个 `SKILL.md`，并放行 read/skill 权限。
+async fn skills_fixture(
+    specs: &[(&str, &str, &str)],
+    custom_tools: Vec<kiana_extensions::ToolDefinition>,
+) -> Harness {
+    let root = tempfile::tempdir().unwrap();
+    let mut skills = Vec::new();
+    for (name, extra, body) in specs {
+        let folder = root.path().join("fixtures").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("SKILL.md");
+        std::fs::write(
+            &file,
+            format!("---\nname: {name}\ndescription: Skill {name}\n{extra}---\n\n{body}\n"),
+        )
+        .unwrap();
+        let definition = load_skill_definition_from_file(file.to_str().unwrap(), "local")
+            .0
+            .unwrap();
+        skills.push(definition.skill);
+    }
+    let harness = create_harness(HarnessOptions {
+        temp_dir: Some(root),
+        skills: Some(SkillsResult {
+            skills,
+            diagnostics: Vec::new(),
+        }),
+        custom_tools,
+        ..Default::default()
+    })
+    .await;
+    harness.session.add_permission_rules([
+        PermissionRule::tool("skill", RuleDecision::Allow),
+        PermissionRule::tool("read", RuleDecision::Allow),
+    ]);
+    harness
+}
+
+#[tokio::test]
+async fn missing_dependency_is_marked_in_index_and_model_cannot_select_it() {
+    run(async {
+        let h = skills_fixture(
+            &[
+                (
+                    "needs-github",
+                    "requires:\n  mcp: [github]\n",
+                    "NEEDS_GITHUB_SECRET_BODY",
+                ),
+                ("legacy-skill", "", "LEGACY_SKILL_BODY"),
+            ],
+            Vec::new(),
+        )
+        .await;
+        h.set_responses(vec![faux_text_response("idle")]);
+        h.session
+            .prompt("hi".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let prompt = h.agent.system_prompt();
+        assert!(prompt.contains("<name>needs-github</name>"), "{prompt}");
+        assert!(
+            prompt.contains("<missing>MCP server github</missing>"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("do not select them"), "{prompt}");
+        assert_eq!(prompt.matches("<missing>").count(), 1, "{prompt}");
+        assert!(prompt.contains("<name>legacy-skill</name>"), "{prompt}");
+
+        let refused = ask(&h, "use github", vec![step(&[("name", "needs-github")])]).await;
+        assert!(refused.contains("Unknown skill: needs-github"), "{refused}");
+        assert!(!refused.contains("NEEDS_GITHUB_SECRET_BODY"), "{refused}");
+        assert!(h.session.active_skill_activations().is_empty());
+
+        // 没写 version / requires 的旧技能照常可用。
+        let loaded = ask(&h, "use legacy", vec![step(&[("name", "legacy-skill")])]).await;
+        assert!(loaded.contains("LEGACY_SKILL_BODY"), "{loaded}");
+        assert_eq!(h.session.active_skill_activations().len(), 1);
+        h.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connected_mcp_server_satisfies_requires_and_allows_activation() {
+    run(async {
+        let h = skills_fixture(
+            &[(
+                "needs-github",
+                "requires:\n  mcp: [github]\n",
+                "NEEDS_GITHUB_BODY",
+            )],
+            vec![simple_tool_definition(
+                "mcp__github__search",
+                "Search GitHub",
+                None,
+            )],
+        )
+        .await;
+        h.set_responses(vec![faux_text_response("idle")]);
+        h.session
+            .prompt("hi".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let prompt = h.agent.system_prompt();
+        assert!(prompt.contains("<name>needs-github</name>"), "{prompt}");
+        assert!(!prompt.contains("<missing>"), "{prompt}");
+        assert!(!prompt.contains("do not select them"), "{prompt}");
+
+        let loaded = ask(&h, "use github", vec![step(&[("name", "needs-github")])]).await;
+        assert!(loaded.contains("NEEDS_GITHUB_BODY"), "{loaded}");
+        assert_eq!(h.session.active_skill_activations().len(), 1);
+        h.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
+    run(async {
+        let h = skills_fixture(
+            &[("mutable-skill", "version: 1.0.0\n", "ORIGINAL_BODY")],
+            Vec::new(),
+        )
+        .await;
+        let file = h
+            .temp_dir
+            .path()
+            .join("fixtures")
+            .join("mutable-skill")
+            .join("SKILL.md");
+        let baseline = skill_file_snapshot(&file).expect("baseline snapshot");
+        let baseline_hash = baseline.hash.clone();
+
+        h.set_responses(vec![faux_text_response("first")]);
+        h.session
+            .prompt("turn one".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let prompt = h.agent.system_prompt();
+        assert!(prompt.contains("<name>mutable-skill</name>"), "{prompt}");
+        assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
+
+        std::fs::write(
+            &file,
+            "---\nname: mutable-skill\ndescription: Skill mutable-skill\nversion: 2.0.0\n---\n\nCHANGED_BODY\n",
+        )
+        .unwrap();
+        let changed = skill_file_snapshot(&file).expect("changed snapshot");
+
+        h.set_responses(vec![faux_text_response("second")]);
+        h.session
+            .prompt("turn two".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let prompt = h.agent.system_prompt();
+        assert!(prompt.contains("<skill_change_reminders>"), "{prompt}");
+        assert!(prompt.contains("mutable-skill"), "{prompt}");
+        assert!(prompt.contains("会话版本 v1.0.0"), "{prompt}");
+        assert!(prompt.contains("磁盘版本 v2.0.0"), "{prompt}");
+        assert!(prompt.contains(&baseline_hash[..8]), "{prompt}");
+        assert!(prompt.contains(&changed.hash[..8]), "{prompt}");
+        assert!(prompt.contains("当前会话仍按开始时加载的内容执行"), "{prompt}");
+
+        h.set_responses(vec![faux_text_response("third")]);
+        h.session
+            .prompt("turn three".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let prompt = h.agent.system_prompt();
+        assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
+        assert!(prompt.contains("<name>mutable-skill</name>"), "{prompt}");
+
+        // 会话仍按开始时加载的内容执行，直到重新加载。
+        let loaded = ask(&h, "use it", vec![step(&[("name", "mutable-skill")])]).await;
+        assert!(loaded.contains("ORIGINAL_BODY"), "{loaded}");
+        assert!(!loaded.contains("CHANGED_BODY"), "{loaded}");
+
+        // 再次修改文件会再次提醒一次。
+        std::fs::write(
+            &file,
+            "---\nname: mutable-skill\ndescription: Skill mutable-skill\nversion: 3.0.0\n---\n\nTHIRD_BODY\n",
+        )
+        .unwrap();
+        h.set_responses(vec![faux_text_response("fourth")]);
+        h.session
+            .prompt("turn four".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let prompt = h.agent.system_prompt();
+        assert!(prompt.contains("<skill_change_reminders>"), "{prompt}");
+        assert!(prompt.contains("磁盘版本 v3.0.0"), "{prompt}");
         h.cleanup();
     })
     .await;

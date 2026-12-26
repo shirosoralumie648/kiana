@@ -607,3 +607,195 @@ async fn apply_patch_add_file_can_be_edited_immediately() {
     .await
     .expect("full content was supplied by the model");
 }
+
+/// 文件只被 touch（内容没变）时 edit 可以直接改，不需要重新读一遍。
+#[tokio::test]
+async fn touching_a_read_file_does_not_require_reading_it_again() {
+    let harness = Harness::new();
+    let path = harness.write_file("notes.txt", "one\ntwo\n");
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+
+    let mtime = fs::metadata(&path)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open");
+    file.set_modified(mtime + std::time::Duration::from_secs(60))
+        .expect("touch mtime");
+    drop(file);
+
+    let result = execute(
+        &harness.edit_definition(),
+        edit_params(&path, "two", "TWO"),
+        &harness.ctx(),
+    )
+    .await
+    .expect("a touch alone must not force a re-read");
+    assert_eq!(fs::read_to_string(&path).expect("read"), "one\nTWO\n");
+    let output = file_tools_test_support::text_output(&result);
+    assert!(
+        output.contains("Successfully replaced 1 block(s)"),
+        "{output}"
+    );
+    assert!(!output.contains("文件在外面变过"), "{output}");
+    assert!(result.details.get("externalChange").is_none());
+}
+
+/// 文件别处被外部改动、目标段仍然唯一匹配时继续应用，外部改动保留并提示。
+#[tokio::test]
+async fn external_change_outside_the_target_is_preserved_and_reported() {
+    let harness = Harness::new();
+    let path = harness.write_file("notes.txt", "alpha\nbeta\ngamma\n");
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+
+    fs::write(&path, "alpha changed\nbeta\ngamma\nadded\n").expect("external write");
+
+    let result = execute(
+        &harness.edit_definition(),
+        edit_params(&path, "beta", "BETA"),
+        &harness.ctx(),
+    )
+    .await
+    .expect("the target block is still uniquely matched");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        "alpha changed\nBETA\ngamma\nadded\n"
+    );
+    let output = file_tools_test_support::text_output(&result);
+    assert!(output.contains("文件在外面变过"), "{output}");
+    assert!(output.contains("changed on disk outside"), "{output}");
+    assert!(!output.contains("不是精确匹配"), "{output}");
+    assert_eq!(result.details["externalChange"], json!(true));
+}
+
+/// 要改的那段本身被外部改过时仍然拒绝，不覆盖别人的改动。
+#[tokio::test]
+async fn external_change_inside_the_target_is_still_rejected() {
+    let harness = Harness::new();
+    let path = harness.write_file("notes.txt", "alpha\nbeta\ngamma\n");
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+
+    fs::write(&path, "alpha\nbeta changed\ngamma\n").expect("external write");
+
+    let error = execute(
+        &harness.edit_definition(),
+        edit_params(&path, "beta\ngamma", "BETA\ngamma"),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("the edited region itself changed");
+    assert!(
+        error.message.contains("FileChangedSinceRead"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("FILE_CHANGED_SINCE_READ"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        "alpha\nbeta changed\ngamma\n"
+    );
+}
+
+/// 宽松匹配成功时说明不是精确匹配，并附上改完的那几行；原文弯引号保持原样。
+#[tokio::test]
+async fn loose_match_reports_not_exact_and_changed_lines() {
+    let harness = Harness::new();
+    let path = harness.write_file("notes.js", "const msg = \u{201c}Hello World\u{201d};\n");
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+
+    let result = execute(
+        &harness.edit_definition(),
+        edit_params(
+            &path,
+            "const msg = \"Hello World\";",
+            "const msg = \"Goodbye\";",
+        ),
+        &harness.ctx(),
+    )
+    .await
+    .expect("loose match should apply");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        "const msg = \u{201c}Goodbye\u{201d};\n"
+    );
+    let output = file_tools_test_support::text_output(&result);
+    assert!(
+        output.contains("Successfully replaced 1 block(s)"),
+        "{output}"
+    );
+    assert!(output.contains("不是精确匹配"), "{output}");
+    assert!(output.contains("not an exact match"), "{output}");
+    assert!(
+        output.contains("const msg = \u{201c}Goodbye\u{201d};"),
+        "{output}"
+    );
+    assert_eq!(result.details["exactMatch"], json!(false));
+}
+
+/// oldText 与 newText 相同：直接说明两段内容相同，不写盘。
+#[tokio::test]
+async fn identical_old_and_new_text_is_reported_without_writing() {
+    let harness = Harness::new();
+    let path = harness.write_file("notes.txt", "hello\n");
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+
+    let error = execute(
+        &harness.edit_definition(),
+        edit_params(&path, "hello", "hello"),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("identical text has nothing to change");
+    assert_eq!(
+        error.name.as_deref(),
+        Some("EditAlreadyApplied"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains("两段内容相同，没有改动"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read"), "hello\n");
+}
+
+/// 整份覆盖（write）在文件只被 touch 后仍要求重新读，不能借 edit 的放宽绕过。
+#[tokio::test]
+async fn writing_the_whole_file_still_requires_a_fresh_read_after_touch() {
+    let harness = Harness::new();
+    let path = harness.write_file("notes.txt", "one\n");
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+
+    let mtime = fs::metadata(&path)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open");
+    file.set_modified(mtime + std::time::Duration::from_secs(60))
+        .expect("touch mtime");
+    drop(file);
+
+    let error = execute(
+        &harness.write_definition(),
+        write_params(&path, "rewritten\n"),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("whole-file overwrite still needs a fresh read");
+    assert!(
+        error.message.contains("FileChangedSinceRead"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read"), "one\n");
+}
