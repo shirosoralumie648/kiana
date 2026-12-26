@@ -193,7 +193,7 @@
     <h2>2. CLI 直接下载（各平台压缩包与安装脚本）</h2>
     <p id="status-cli" class="status">当前为静态模式：点击平台按钮前往最新发布页下载对应文件；联网且 GitHub API 未限流时会自动变成直链。</p>
     <p id="platform-hint">尚未识别系统时四个平台按钮平铺展示：Windows x64 选「下载 Windows x64」，Apple 芯片 Mac 选「下载 macOS arm64」，Intel Mac 选「下载 macOS x86_64」，Linux x86_64 选「下载 Linux x86_64」。开启脚本后此处会显示按当前浏览器识别的系统与对应安装命令位置。</p>
-    <p id="recommended-line">推荐的一行安装命令（脚本开启后按当前系统同步填写；POSIX 系统通用形式如下）：<br><code id="recommended-install">curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash</code></p>
+    <p id="recommended-line">推荐的一行安装命令（脚本开启后按当前系统同步填写；POSIX 系统通用形式如下；Windows 版本请在 PowerShell 中粘贴运行，单引号字面量可避免调用方提前展开变量）：<br><code id="recommended-install">curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash</code></p>
     <div class="grid">
       <div class="subcard">
         <h3>Linux x86_64</h3>
@@ -552,7 +552,7 @@ try {
   var statusCli = document.getElementById("status-cli");
   var statusIde = document.getElementById("status-ide");
   var POSIX_ONE_LINER = "curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash";
-  var WINDOWS_ONE_LINER = "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$p=Join-Path $env:TEMP ('kiana-install-'+[Guid]::NewGuid().ToString('N')+'.ps1'); Invoke-WebRequest 'https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1' -OutFile $p; & $p; Remove-Item $p -Force -ErrorAction SilentlyContinue\"";
+  var WINDOWS_ONE_LINER = "powershell -NoProfile -ExecutionPolicy Bypass -Command '$p=Join-Path $env:TEMP (''kiana-install-''+[Guid]::NewGuid().ToString(''N'')+''.ps1''); Invoke-WebRequest ''https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1'' -OutFile $p; & $p; Remove-Item $p -Force -ErrorAction SilentlyContinue'";
 
   function isTrustedAssetUrl(u) {
     return typeof u === "string" && u.indexOf("https://github.com/") === 0;
@@ -607,7 +607,7 @@ try {
         label: "Windows x64",
         oneLiner: WINDOWS_ONE_LINER,
         preId: "cmd-powershell",
-        hint: "已按当前浏览器识别为 Windows x64：主按钮已高亮为「下载 Windows x64」，对应第 3 节 PowerShell 命令块（已加框），下面也给出一行安装命令。"
+        hint: "已按当前浏览器识别为 Windows x64：主按钮已高亮为「下载 Windows x64」，对应第 3 节 PowerShell 命令块（已加框），下面也给出一行安装命令（请在 PowerShell 中粘贴运行）。"
       };
     }
     if (info.key === "macos-x86_64") {

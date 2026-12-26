@@ -2606,12 +2606,66 @@ SECTION_IDS = (
     "vscode-ext", "checksums", "upgrade-uninstall-troubleshoot", "how-it-works",
 )
 POSIX_ONE_LINER = 'curl -fsSL https://github.com/shirosoralumie648/kiana/releases/latest/download/install.sh | bash'
-WINDOWS_ONE_LINER = (
-    "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$p=Join-Path $env:TEMP "
-    "('kiana-install-'+[Guid]::NewGuid().ToString('N')+'.ps1'); "
+WINDOWS_ONE_LINER_SCRIPT = (
+    "$p=Join-Path $env:TEMP ('kiana-install-'+[Guid]::NewGuid().ToString('N')+'.ps1'); "
     "Invoke-WebRequest 'https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1' -OutFile $p; "
-    "& $p; Remove-Item $p -Force -ErrorAction SilentlyContinue\""
+    "& $p; Remove-Item $p -Force -ErrorAction SilentlyContinue"
 )
+WINDOWS_ONE_LINER = (
+    "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+    "'$p=Join-Path $env:TEMP (''kiana-install-''+[Guid]::NewGuid().ToString(''N'')+''.ps1''); "
+    "Invoke-WebRequest ''https://github.com/shirosoralumie648/kiana/releases/latest/download/install.ps1'' -OutFile $p; "
+    "& $p; Remove-Item $p -Force -ErrorAction SilentlyContinue'"
+)
+
+
+def _decode_windows_one_liner_command(one_liner: str) -> str:
+    """Simulate how a caller PowerShell parses the -Command argument of the Windows one-liner.
+
+    A single-quoted argument is a literal (doubled '' becomes one '), so variables
+    like $p reach the child process untouched. A double-quoted argument lets the
+    calling shell expand unescaped $variables (backtick-escaped `$ stays literal).
+    """
+    prefix = "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+    if not one_liner.startswith(prefix):
+        raise AssertionError(f"unexpected Windows one-liner prefix: {one_liner!r}")
+    arg = one_liner[len(prefix):]
+    if len(arg) >= 2 and arg[0] == "'" and arg[-1] == "'":
+        inner = arg[1:-1]
+        out = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "'":
+                if i + 1 < len(inner) and inner[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                raise AssertionError(f"unescaped single quote inside -Command literal: {inner!r}")
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    if len(arg) >= 2 and arg[0] == '"' and arg[-1] == '"':
+        inner = arg[1:-1]
+        out = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "`":
+                if i + 1 >= len(inner):
+                    raise AssertionError(f"dangling backtick escape inside -Command literal: {inner!r}")
+                out.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == "$":
+                raise AssertionError(
+                    "double-quoted -Command lets the calling PowerShell expand $ variables "
+                    f"before the child starts: {inner!r}"
+                )
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    raise AssertionError(f"-Command argument must be a quoted string literal: {arg!r}")
 GH_API_ARTIFACTS_CMD = (
     "gh api --paginate 'repos/shirosoralumie648/kiana/actions/artifacts?per_page=100' --jq "
     "'.artifacts[] | select((.name | startswith(\"kiana-ide-package-\")) and (.expired | not)) | "
@@ -3849,6 +3903,20 @@ class TestCrossDocumentContracts(unittest.TestCase):
         self.assertNotIn("which -a", gs_clean)
         self.assertNotIn("command -v -a", gs_clean)
         self.assertIn("type -a kiana", gs_clean)
+
+    def test_windows_one_liner_preserves_child_variables_under_powershell_caller(self):
+        self.assertIn(WINDOWS_ONE_LINER, self.html)
+        script = _decode_windows_one_liner_command(WINDOWS_ONE_LINER)
+        self.assertEqual(script, WINDOWS_ONE_LINER_SCRIPT)
+        for needle in ("$p=Join-Path $env:TEMP", "install.ps1", "-OutFile $p", "& $p", "Remove-Item $p"):
+            self.assertIn(needle, script)
+        m = re.search(r'^\s*var WINDOWS_ONE_LINER = ("(?:[^"\\]|\\.)*");\s*$', self.html, flags=re.M)
+        self.assertIsNotNone(m, "download.html must define WINDOWS_ONE_LINER")
+        self.assertEqual(json.loads(m.group(1)), WINDOWS_ONE_LINER)
+        # Counter-check: the previous double-quoted -Command form lets the caller expand $p in a fresh session.
+        broken = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "' + WINDOWS_ONE_LINER_SCRIPT + '"'
+        with self.assertRaises(AssertionError):
+            _decode_windows_one_liner_command(broken)
 
     def test_scoop_url_and_winget_status_consistent(self):
         scoop_cmd = f"scoop install {SCOOP_INSTALL_URL}"
