@@ -22,8 +22,9 @@ use kiana_config::models::resolver::{
     DEFAULT_MODEL_PER_PROVIDER, FindInitialModelOptions, ModelReferenceRequest,
     ModelReferenceResult, ModelResolverRuntime, ResolveCliModelOptions, ScopedModel,
     ThinkingSuffixMode, default_models_ordered, find_exact_model_reference_match,
-    find_initial_model, parse_thinking_level, resolve_cli_model, resolve_model_reference,
-    resolve_model_scope, resolve_model_scope_from_models, resolve_model_scope_with_diagnostics,
+    find_initial_model, find_initial_model_with_settings, parse_thinking_level, resolve_cli_model,
+    resolve_configured_default_model, resolve_model_reference, resolve_model_scope,
+    resolve_model_scope_from_models, resolve_model_scope_with_diagnostics,
     resolve_model_scope_writing_to, restore_model_from_session,
 };
 use serde::Deserialize;
@@ -1084,4 +1085,240 @@ async fn restore_model_from_session_without_any_model_returns_nothing() {
     let result = restore_model_from_session("deepseek", "gone", None, false, &runtime).await;
     assert_eq!(result.model, None);
     assert_eq!(result.fallback_message, None);
+}
+
+// ---------------------------------------------------------------------------
+// #461：选好的模型和思考强度不被悄悄换掉
+// ---------------------------------------------------------------------------
+
+struct CatalogGuardRuntime {
+    inner: FakeRuntime,
+    account_catalog: Vec<String>,
+}
+
+#[async_trait]
+impl ModelResolverRuntime for CatalogGuardRuntime {
+    fn has_account_catalog(&self, provider: &str) -> bool {
+        self.account_catalog.iter().any(|p| p == provider)
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        self.inner.models.clone()
+    }
+
+    fn get_model(&self, provider: &str, model_id: &str) -> Option<Model> {
+        self.inner.get_model(provider, model_id)
+    }
+
+    fn has_configured_auth(&self, provider: &str) -> bool {
+        self.inner.has_configured_auth(provider)
+    }
+
+    fn get_available_snapshot(&self) -> Vec<Model> {
+        self.inner.available.clone()
+    }
+
+    async fn get_available(
+        &self,
+        _provider: Option<&str>,
+        _options: AuthOperationOptions,
+    ) -> Result<Vec<Model>, AuthError> {
+        Ok(self.inner.available.clone())
+    }
+}
+
+fn builtin_chat(provider: &str, id: &str) -> Model {
+    kiana_ai::providers::all::get_builtin_model(provider, id)
+        .unwrap_or_else(|| panic!("builtin chat model {provider}/{id}"))
+}
+
+fn guard_runtime(
+    models: Vec<Model>,
+    account_catalog: &[&str],
+    configured: &[&str],
+) -> CatalogGuardRuntime {
+    CatalogGuardRuntime {
+        inner: FakeRuntime::new(models)
+            .with_configured(&configured.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+        account_catalog: account_catalog.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn configured_default_is_never_silently_replaced_when_catalog_missing() {
+    use kiana_config::settings::Settings;
+
+    // (1) claude-opus-5-6 + 列表没取到：发原名、支持并发出 high、提示没能核对。
+    let seed = vec![builtin_chat("anthropic", "claude-opus-5-5")];
+    let runtime = guard_runtime(seed, &[], &["anthropic"]);
+    let settings = Settings {
+        default_provider: Some("anthropic".to_owned()),
+        default_model: Some("claude-opus-5-6".to_owned()),
+        default_thinking_level: Some(ModelThinkingLevel::High),
+        ..Settings::default()
+    };
+    let result = find_initial_model_with_settings(
+        &FindInitialModelOptions {
+            scoped_models: &[],
+            is_continuing: false,
+            default_provider: None,
+            default_model_id: None,
+            default_thinking_level: None,
+            model_thinking_levels: None,
+            model_runtime: &runtime,
+        },
+        &settings,
+    )
+    .await;
+    let model = result
+        .model
+        .expect("unverified list keeps requested model id");
+    assert_eq!(model.id, "claude-opus-5-6");
+    assert_eq!(model.provider, "anthropic");
+    assert_eq!(model.reasoning, Some(true));
+    assert_eq!(result.thinking_level, ModelThinkingLevel::High);
+    assert_eq!(
+        kiana_ai::models::clamp_thinking_level(&model, result.thinking_level),
+        ModelThinkingLevel::High
+    );
+    let warning = result.fallback_message.expect("unverified notice");
+    assert!(warning.contains("没能核对这个型号"), "{warning}");
+    assert!(!warning.contains("这个型号没有按你选的强度发"), "{warning}");
+
+    // (2) gpt-6.3-astra + 列表没取到：发原名并提示没能核对（即便内置列表为空）。
+    let runtime = guard_runtime(Vec::new(), &[], &["openai"]);
+    let result = resolve_configured_default_model(
+        "openai",
+        "gpt-6.3-astra",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .expect("explicit default model returns decision");
+    let model = result.model.expect("gpt-6.3-astra kept");
+    assert_eq!(model.id, "gpt-6.3-astra");
+    // 列表里没有任何同系列型号可参考：思考强度发不出去，必须明说。
+    assert_eq!(
+        kiana_ai::models::clamp_thinking_level(&model, ModelThinkingLevel::High),
+        ModelThinkingLevel::Off
+    );
+    let warning = result.fallback_message.unwrap_or_default();
+    assert!(warning.contains("没能核对这个型号"), "{warning}");
+    assert!(warning.contains("这个型号没有按你选的强度发"), "{warning}");
+
+    // (3) 写错名字 claude-typo-9 + 列表没取到：照原名发，提示没能核对 + 没按你选的强度发。
+    let runtime = guard_runtime(
+        vec![builtin_chat("anthropic", "claude-opus-5-6")],
+        &[],
+        &["anthropic"],
+    );
+    let result = resolve_configured_default_model(
+        "anthropic",
+        "claude-typo-9",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    let model = result.model.expect("typo id is still sent as written");
+    assert_eq!(model.id, "claude-typo-9");
+    let warning = result.fallback_message.unwrap_or_default();
+    assert!(warning.contains("没能核对这个型号"), "{warning}");
+    assert!(warning.contains("这个型号没有按你选的强度发"), "{warning}");
+
+    // 家族模板按同系列最新已知型号取：同系列两条中取新版本。
+    let older = builtin_chat("anthropic", "claude-opus-5-1");
+    let newer = builtin_chat("anthropic", "claude-opus-5-6");
+    let candidates = [older, newer.clone()];
+    let template = kiana_config::models::model_family::family_thinking_template(
+        "anthropic",
+        "claude-opus-5-99",
+        &candidates,
+    );
+    assert_eq!(template.map(|m| m.id.as_str()), Some(newer.id.as_str()));
+}
+
+#[tokio::test]
+async fn configured_default_missing_from_present_account_catalog_errors_with_available_models() {
+    let luna = builtin_chat("openai", "gpt-6-luna");
+    let astra = builtin_chat("openai", "gpt-6.3-astra");
+    let runtime = guard_runtime(vec![astra.clone(), luna.clone()], &["openai"], &["openai"]);
+
+    // (4) gpt-6-luna 在列表中（Chat 条目）：发 Luna，不发列表排第一的 astra。
+    let result = resolve_configured_default_model(
+        "openai",
+        "gpt-6-luna",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    let model = result.model.expect("Luna is in catalog");
+    assert_eq!(model.id, "gpt-6-luna");
+    assert_eq!(
+        model.model_type.unwrap_or(kiana_ai::types::ModelType::Chat),
+        kiana_ai::types::ModelType::Chat
+    );
+
+    // 设置写错名字且账号列表已取到：model 为 None，错误说明“找不到”与“可用的有”。
+    let missing = resolve_configured_default_model(
+        "openai",
+        "gpt-6-luna-typo",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    assert!(missing.model.is_none());
+    let message = missing.fallback_message.unwrap_or_default();
+    assert!(
+        message.contains("找不到模型")
+            && message.contains("可用的有：")
+            && message.contains("gpt-6-luna"),
+        "{message}"
+    );
+
+    // --model 在账号目录中缺失：命令行 error（非 warning fallback），带“找不到/可用的有”。
+    let cli = resolve_cli_model(&ResolveCliModelOptions {
+        cli_provider: Some("openai".to_owned()),
+        cli_model: Some("gpt-6-luna-typo".to_owned()),
+        cli_thinking: Some(ModelThinkingLevel::High),
+        inline_api_key: false,
+        model_runtime: &runtime,
+    });
+    assert!(cli.model.is_none());
+    let error = cli.error.unwrap_or_default();
+    assert!(
+        error.contains("account catalog") && error.contains("找不到") && error.contains("可用的有"),
+        "{error}"
+    );
+}
+
+#[test]
+fn family_key_groups_versions_together() {
+    use kiana_config::models::model_family::family_key_and_version;
+    assert_eq!(
+        family_key_and_version("claude-opus-5-6"),
+        ("claude-opus".to_owned(), vec![5, 6])
+    );
+    assert_eq!(
+        family_key_and_version("gpt-6.3-astra"),
+        ("gpt-astra".to_owned(), vec![6, 3])
+    );
+    assert_eq!(
+        family_key_and_version("gpt-6-astra").0,
+        family_key_and_version("gpt-6.3-astra").0
+    );
+    assert_eq!(
+        family_key_and_version("gpt-6.2-sol").0,
+        family_key_and_version("gpt-6-sol").0
+    );
+    assert_ne!(
+        family_key_and_version("claude-typo-9").0,
+        family_key_and_version("claude-opus-5-6").0
+    );
 }

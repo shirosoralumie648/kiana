@@ -3976,6 +3976,26 @@ pub fn resolve_cli_model(options: &ResolveCliModelOptions<'_>) -> ResolveCliMode
 
 mod selection;
 
+/// 不悄悄替换设置里的默认模型：命中返回原模型；列表未取到返回原名自定义模型并附
+/// 未核对提示；账号列表已取到但缺失时 `model` 为 `None`、`fallback_message` 说明可用型号。
+pub fn resolve_configured_default_model(
+    provider: &str,
+    model_id: &str,
+    requested_thinking: Option<ModelThinkingLevel>,
+    model_thinking_levels: Option<&indexmap::IndexMap<String, ModelThinkingLevel>>,
+    model_runtime: &dyn ModelResolverRuntime,
+    settings: Option<&Settings>,
+) -> Option<InitialModelResult> {
+    selection::configured_default(
+        provider,
+        model_id,
+        requested_thinking,
+        model_thinking_levels,
+        model_runtime,
+        settings,
+    )
+}
+
 /// `findInitialModel(options)`：初始模型优先级。
 ///
 /// 1. 作用域模型的第一个（不在继续/恢复会话时）；
@@ -4047,14 +4067,31 @@ fn find_initial_model_impl(
     if let (Some(provider), Some(model_id)) = (provider, model_id)
         && !provider.is_empty()
         && !model_id.is_empty()
-        && let Some(found) = options.model_runtime.get_model(provider, model_id)
-        && options.model_runtime.has_configured_auth(&found.provider)
     {
-        return finish(
-            Some(&found),
-            per_model(provider, model_id),
-            &legacy_defaults,
-        );
+        if let Some(found) = options.model_runtime.get_model(provider, model_id)
+            && options.model_runtime.has_configured_auth(&found.provider)
+        {
+            return finish(
+                Some(&found),
+                per_model(provider, model_id),
+                &legacy_defaults,
+            );
+        }
+        if options
+            .model_runtime
+            .get_model(provider, model_id)
+            .is_none()
+            && let Some(result) = selection::configured_default(
+                provider,
+                model_id,
+                per_model(provider, model_id).or(options.default_thinking_level),
+                model_levels,
+                options.model_runtime,
+                settings,
+            )
+        {
+            return result;
+        }
     }
 
     let available = options.model_runtime.get_available_snapshot();

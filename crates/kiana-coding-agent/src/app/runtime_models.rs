@@ -51,6 +51,9 @@ pub(super) struct BuiltSessionOptions {
     pub(super) exclude_tools: Option<Vec<String>>,
     pub(super) no_tools: Option<NoTools>,
     pub(super) cli_thinking_from_model: bool,
+    /// 交互模式下面向用户的模型暂时不可用：保留空模型让用户在界面里选，
+    /// 不让 SDK 再按设置或偏好模型兜底悄悄换掉。
+    pub(super) defer_model_selection: bool,
     pub(super) diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
 }
 
@@ -127,7 +130,7 @@ pub(super) fn build_session_options(
         }
     }
 
-    if model.is_none() && !has_existing_session {
+    if model.is_none() && !has_existing_session && js_truthy(parsed.model.as_deref()).is_none() {
         model = default_session_model(
             parsed,
             scoped_models,
@@ -169,6 +172,7 @@ pub(super) fn build_session_options(
         exclude_tools: parsed.exclude_tools.clone(),
         no_tools,
         cli_thinking_from_model,
+        defer_model_selection: false,
         diagnostics,
     }
 }

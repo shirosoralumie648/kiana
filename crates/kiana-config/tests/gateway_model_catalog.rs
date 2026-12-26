@@ -3,7 +3,7 @@ mod accounts;
 
 use std::path::Path;
 
-use kiana_ai::types::ModelThinkingLevel;
+use kiana_ai::types::{ModelThinkingLevel, ModelType};
 use kiana_config::models::remote_catalog::{DiscoveryError, ModelCatalogSource, preflight_model};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use serde_json::{Value, json};
@@ -585,4 +585,63 @@ async fn openrouter_uses_the_account_view_and_the_selected_route_limits() {
     assert_eq!(chat.cost.input, 2.0);
     assert_eq!(chat.cost.output, 8.0);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn account_catalog_keeps_same_named_chat_and_classifier_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    write_models(
+        dir.path(),
+        json!({"openai": {
+            "baseUrl": server.uri(), "api": "openai-completions", "apiKey": "fixture-test"
+        }}),
+    );
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer fixture-test"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"gpt-6-luna"}]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let rt = runtime(dir.path()).await;
+    let ids = ["openai".to_owned()];
+    let reports = rt.discover_configured_models(Some(&ids), false).await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].provider, "openai");
+    assert_eq!(reports[0].warning, None);
+    assert_eq!(reports[0].count, 2);
+
+    let chat = rt.get_model("openai", "gpt-6-luna").expect("chat luna");
+    assert_eq!(chat.model_type, None);
+    assert_eq!(chat.reasoning, Some(true));
+    assert_eq!(chat.api, "openai-completions");
+    assert_eq!(
+        chat.thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&ModelThinkingLevel::High))
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("high")
+    );
+    let classifier = rt
+        .get_model_of_type(ModelType::Classifier, "openai", "gpt-6-luna")
+        .expect("classifier luna");
+    assert_eq!(classifier.model_type, Some(ModelType::Classifier));
+    assert_eq!(classifier.api, "openai-decisions");
+    assert!(
+        rt.get_model_of_type(ModelType::Chat, "openai", "gpt-6-luna")
+            .is_some()
+    );
+    let all = rt.get_all_models(Some("openai"));
+    assert!(
+        all.iter()
+            .any(|model| model.model_type() == ModelType::Chat && model.model().id == "gpt-6-luna")
+    );
+    assert!(all.iter().any(
+        |model| model.model_type() == ModelType::Classifier && model.model().id == "gpt-6-luna"
+    ));
 }
