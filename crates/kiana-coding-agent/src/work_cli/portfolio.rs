@@ -12,7 +12,15 @@ pub(super) async fn dispatch(
     let command = args.first()?.as_str();
     if !matches!(
         command,
-        "link" | "unlink" | "dispatch" | "portfolio" | "team" | "cancel" | "charter" | "report"
+        "link"
+            | "unlink"
+            | "dispatch"
+            | "portfolio"
+            | "team"
+            | "cancel"
+            | "charter"
+            | "report"
+            | "export"
     ) {
         return None;
     }
@@ -122,6 +130,20 @@ async fn execute(args: &[String], policy: SettingsLoadPolicy) -> Result<String, 
             portfolio::cancel(&root, id)?;
             Ok(format!("已取消派工 {id}"))
         }
+        ["export", "--verify", path] => {
+            let bundle = fs::read_to_string(path)
+                .map_err(|error| format!("Could not read work run receipt: {error}"))?;
+            portfolio::RunReceiptRecorder::verify(&bundle)?;
+            Ok(canonical_lexical_json(&json!({"valid": true})))
+        }
+        ["export", run_id] => portfolio::RunReceiptRecorder::export(&root, run_id),
+        ["export", run_id, "--out", path] => {
+            let raw = portfolio::RunReceiptRecorder::export(&root, run_id)?;
+            write_audit_bundle_atomic(Path::new(path), &format!("{raw}\n"), true)
+                .map_err(|error| format!("Could not write work run receipt: {error}"))?;
+            Ok(raw)
+        }
+        ["export", ..] => Err(HELP.into()),
         ["portfolio", args @ ..] => {
             let json = args.last() == Some(&"--json");
             let selector = args.strip_suffix(&["--json"]).unwrap_or(args);
