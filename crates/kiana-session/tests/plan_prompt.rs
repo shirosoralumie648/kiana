@@ -107,6 +107,33 @@ async fn system_guidance_is_static_and_reminders_follow_policy() {
             assert!(section.ends_with("\n</planning>"));
             assert_eq!(reminder.contains("You are in plan mode."), show_rules);
             assert_eq!(reminder.contains("Call `ExitPlanMode`"), show_rules);
+            for required in [
+                "First inspect existing implementations and similar features",
+                "Do not ask the user for anything you can find in the code",
+                "what problem to solve",
+                "how you will change it",
+                "which files to change",
+                "exact paths, not placeholders",
+                "how to verify",
+                "with concrete commands",
+                "risks, and open uncertainties",
+                "For a small task, a few lines are enough",
+                "recommend one and explain why",
+                "mention each alternative in one sentence",
+                "use `AskUserQuestion` to ask all questions in one call",
+                "state what each question affects",
+                "Do not use `AskUserQuestion` to ask whether the plan is acceptable",
+                "use `ExitPlanMode` instead",
+                "include it in the plan instead of working around the restriction",
+                "implement the plan as written",
+                "explain why before changing course",
+            ] {
+                assert_eq!(
+                    reminder.contains(required),
+                    show_rules,
+                    "{mode}: {required}"
+                );
+            }
             assert_eq!(reminder.contains("Current plan steps"), show_steps);
             assert_eq!(reminder.contains("[x] Gather test fixtures"), show_steps && completed);
             assert_eq!(reminder.contains("[~] Replace test fixtures"), show_steps);
@@ -118,6 +145,58 @@ async fn system_guidance_is_static_and_reminders_follow_policy() {
             harness.cleanup();
         }
     }).await;
+}
+
+#[tokio::test]
+async fn plan_guidance_only_names_declared_control_tools() {
+    run(async {
+        for (excluded, ask_named, exit_named, question_line) in [
+            (
+                None,
+                true,
+                true,
+                "use `AskUserQuestion` to ask all questions in one call",
+            ),
+            (
+                Some("AskUserQuestion"),
+                false,
+                true,
+                "ask all questions in one message",
+            ),
+            (
+                Some("ExitPlanMode"),
+                true,
+                false,
+                "use `AskUserQuestion` to ask all questions in one call",
+            ),
+        ] {
+            let harness = create_harness(HarnessOptions {
+                settings: Some(settings_from_json(json!({ "planning": {
+                    "tracking": "update_plan", "planMode": "approval"
+                }}))),
+                excluded_tool_names: excluded.map(|name| vec![name.to_owned()]),
+                ..Default::default()
+            })
+            .await;
+            harness.session.set_plan_state(plan(true));
+            let (_, reminder) = next_plan_request(&harness).await;
+            assert!(reminder.contains("You are in plan mode."), "{excluded:?}");
+            assert_eq!(
+                reminder.contains("`AskUserQuestion`"),
+                ask_named,
+                "{excluded:?}"
+            );
+            assert_eq!(
+                reminder.contains("`ExitPlanMode`"),
+                exit_named,
+                "{excluded:?}"
+            );
+            assert!(reminder.contains(question_line), "{excluded:?}");
+            assert!(reminder.contains("state what each question affects"));
+            harness.cleanup();
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

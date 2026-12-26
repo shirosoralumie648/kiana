@@ -11,6 +11,8 @@ use super::{EXIT_PLAN_MODE_NAME, TODO_WRITE_NAME, UPDATE_PLAN_NAME};
 use crate::agent_definition::builtin_prompts::PLAN_DRAFT_REQUIREMENTS;
 use crate::subagent::task_tool::TASK_TOOL_NAME;
 
+const ASK_USER_QUESTION_NAME: &str = "AskUserQuestion";
+
 pub(in crate::agent_session) fn update_section(
     options: &mut NormalizedBuildSystemPromptOptions,
     settings: &PlanningSettings,
@@ -82,15 +84,46 @@ pub(in crate::agent_session) fn reminder(
         section.push_str(&format!(
             "You are in plan mode. {PLAN_DRAFT_REQUIREMENTS}\n"
         ));
-        if declared(EXIT_PLAN_MODE_NAME) {
+        section.push_str(
+            "First inspect existing implementations and similar features in the codebase, then choose an approach, then write the plan. Do not ask the user for anything you can find in the code.\n",
+        );
+        section.push_str(
+            "The plan must cover what problem to solve, how you will change it, which files to change (exact paths, not placeholders), how to verify (with concrete commands), risks, and open uncertainties. For a small task, a few lines are enough.\n",
+        );
+        section.push_str(
+            "When several approaches are viable, recommend one and explain why; mention each alternative in one sentence.\n",
+        );
+        let ask_declared = declared(ASK_USER_QUESTION_NAME);
+        let exit_declared = declared(EXIT_PLAN_MODE_NAME);
+        match (ask_declared, exit_declared) {
+            (true, true) => section.push_str(
+                "When you need the user's input, use `AskUserQuestion` to ask all questions in one call and state what each question affects. Do not use `AskUserQuestion` to ask whether the plan is acceptable; use `ExitPlanMode` instead.\n",
+            ),
+            (true, false) => section.push_str(
+                "When you need the user's input, use `AskUserQuestion` to ask all questions in one call and state what each question affects.\n",
+            ),
+            (false, true) => section.push_str(
+                "When you need the user's input, ask all questions in one message and state what each question affects. Use `ExitPlanMode` to ask whether the plan is acceptable.\n",
+            ),
+            (false, false) => section.push_str(
+                "When you need the user's input, ask all questions in one message and state what each question affects.\n",
+            ),
+        }
+        section.push_str(
+            "If plan mode blocks a command you need, include it in the plan instead of working around the restriction.\n",
+        );
+        if exit_declared {
             section.push_str("Call `ExitPlanMode` when the plan is ready.\n");
         }
         section.push_str(match settings.plan_mode {
-            PlanMode::Advisory => "Start implementation after leaving plan mode.\n\n",
-            PlanMode::Approval => "Wait for approval before implementing the plan.\n\n",
-            PlanMode::Strict => "Wait for manual approval before implementing the plan.\n\n",
+            PlanMode::Advisory => "Start implementation after leaving plan mode.\n",
+            PlanMode::Approval => "Wait for approval before implementing the plan.\n",
+            PlanMode::Strict => "Wait for manual approval before implementing the plan.\n",
             PlanMode::Off => unreachable!("plan mode rules require an active plan mode"),
         });
+        section.push_str(
+            "After approval (or after leaving plan mode in advisory mode), implement the plan as written. If you need to deviate, explain why before changing course.\n\n",
+        );
     }
 
     if settings.context.inject == PlanContextInject::Always
