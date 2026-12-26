@@ -30,7 +30,7 @@ python3 -B scripts/check_dev_rules.py
 python3 -B scripts/check_settings_lists.py
 ```
 
-`check_dev_rules.py` 核对 `AGENTS.md` 的长度、教训的证据、例子、检查里写的脚本路径是否存在和适用路径，以及[规则表](maintainer/rules.md)里的每个检查是否存在并且会跑。只有最近提交的浅克隆不核对提交号，会明确说出来。`check_settings_lists.py` 核对 `KIANA_` 变量登记、`kiana doctor --env` 快照和两份配置格式文件，权威测试仍是 `kiana-config::env_registry`、`config_env_e2e` 和 `config_settings_cli`。
+`check_dev_rules.py` 核对 `AGENTS.md` 的长度、教训的证据、例子、检查里写的脚本路径是否存在和适用路径，以及[规则表](maintainer/rules.md)里的每个检查是否存在并且会跑；检查写成 `` `测试文件路径::测试函数名` `` 时还会核对文件里确实有该测试函数（Python 找 `def 名字(`，Rust 找 `fn 名字`），测试改名会让规则表报错指出哪条规则没人守。只有最近提交的浅克隆不核对提交号，会明确说出来。`check_settings_lists.py` 核对 `KIANA_` 变量登记、`kiana doctor --env` 快照和两份配置格式文件，权威测试仍是 `kiana-config::env_registry`、`config_env_e2e` 和 `config_settings_cli`。
 
 ## 检查未使用的依赖和公开函数
 

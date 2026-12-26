@@ -14,8 +14,8 @@
 | R06 | 上游版本 `third_party/codex/REVISION` 只在有意升级时改 | `third_party/codex/**` | 靠人看 | 评审 |
 | R07 | Agent 和 Work 是两个独立入口，只共用底层 | `crates/kiana-coding-agent/src/agent_tui/**` `crates/kiana-coding-agent/src/app/**` | 靠人看 | 评审 |
 | R08 | 改协议时，格式文件、三个 SDK 和说明一起改，旧客户端还要能用 | `protocol/**` `sdks/**` `crates/kiana-protocol/**` | `scripts/check_work_command_map.py` `scripts/check_work_structured_errors.py` | 推送前、CI |
-| R09 | 新增 `KIANA_` 变量要登记，公开的还要更新 `kiana doctor --env` 快照 | `crates/*/src/**/*.rs` | `scripts/check_settings_lists.py` `crates/kiana-config/tests/env_registry.rs` | 推送前、CI |
-| R10 | 改设置后，两份配置格式文件一起更新 | `crates/kiana-config/src/settings/**` `schemas/settings.schema.json` `crates/kiana-coding-agent/tests/golden/config_schema.json` | `scripts/check_settings_lists.py` `crates/kiana-coding-agent/tests/config_settings_cli.rs` | 推送前、CI |
+| R09 | 新增 `KIANA_` 变量要登记，公开的还要更新 `kiana doctor --env` 快照 | `crates/*/src/**/*.rs` | `scripts/check_settings_lists.py` `crates/kiana-config/tests/env_registry.rs` `crates/kiana-config/tests/env_registry.rs::every_kiana_env_literal_is_registered` `crates/kiana-coding-agent/tests/config_env_e2e.rs::doctor_env_lists_and_masks` | 推送前、CI |
+| R10 | 改设置后，两份配置格式文件一起更新 | `crates/kiana-config/src/settings/**` `schemas/settings.schema.json` `crates/kiana-coding-agent/tests/golden/config_schema.json` | `scripts/check_settings_lists.py` `crates/kiana-coding-agent/tests/config_settings_cli.rs` `crates/kiana-coding-agent/tests/config_settings_cli.rs::schema_json_is_deterministic_and_complete` | 推送前、CI |
 | R11 | 推送前跑快档自查；任务分支的编译档和全量测试在 PR 的 CI 跑，直推 dev、release、master 仍需本地跑完 | `**` | `scripts/precheck.py` `scripts/check_dev_rules.py` | 推送前、CI |
 | R12 | 共享分支红着时只推修复 | `**` | `scripts/gate_status.py` | 推送前 |
 | R13 | 提交说明写跑过什么、没试什么，修问题要有反证 | `**` | `scripts/commit_record.py` | 推送前 |
@@ -25,10 +25,22 @@
 | R17 | `master` 只前进到 `dev` 上检查全绿的提交 | `.github/**` | `scripts/gate_status.py` | 推送前 |
 | R18 | 版本号只用 `release.py bump` 改，所有包一起动；大版本不自动发 | `Cargo.toml` `CHANGELOG.md` `scripts/*release*.py` `.github/workflows/release*.yml` | `scripts/test_release.py` `scripts/test_release_auto.py` | 推送前、CI |
 | R19 | 要改行为的任务先写 Wiki 并标明状态，做完在同一个提交里改成实际行为、去掉标记 | `crates/**` `cloud/**` `ide/**` `docs/wiki/**` | `scripts/check_wiki_status.py` `scripts/commit_record.py`；有没有先写要靠人看 | 推送前、CI |
+| R20 | 依赖版本固定，不随意升级依赖或改动 `Cargo.lock` | `Cargo.lock` `**/Cargo.toml` | 靠人看 | 评审 |
+| R21 | 分支分四类：`master` 只接全绿的 `dev`，`release/v…` 只修问题且先合回 `dev`，日常改动进 `dev`，任务分支合完删掉 | `.github/**` `scripts/devloop.py` `scripts/release.py` | 靠人看 | 评审 |
 
 ## 规则怎么来，怎么走
 
-- **来**：同一条[教训](lessons/README.md)在三个不同日子出现，就在复盘时提出来，用户同意后写进这张表。
+升级条件写死如下，`scripts/daily_review.py` 在复盘时自动算出到期项放进“要用户决定的”：
+
+| 情况 | 怎么做 |
+| --- | --- |
+| 第 1、2 天出现 | 留在教训里，补证据和日期 |
+| 第 3 天出现 | 复盘自动提出升级（`promote`），用户同意后写进上面的规则表；教训状态改成 `已升级 R编号`，入口不再逐条展开（`rules_for.py` 只列规则表里的正式规则） |
+| 成为规则后又犯 | 必须加自动检查，或者写明为什么没法自动查（`relapsed` 会列出） |
+| 有检查还是红 | 把检查挪到更早、一定会跑到的地方，比如推送前快档（`precheck.json` 的 `快` 档） |
+| 加了检查后 30 天没再犯 | 教训归档，入口不再提，检查保留（`stale` 会列出） |
+
+- **来**：见上面五行表。升级为规则要写用户同意，见[复盘步骤](daily-review.md#什么可以自己改什么要问)。
 - **配检查**：有了规则还再犯，说明写在纸上不够，必须加自动检查。已经有检查还是红，就把检查挪到更早的地方。
 - **走**：没有对应代码了，或者检查已经让它不可能再发生，就从 `AGENTS.md` 里拿掉，检查留着。写代码的模型换了以后，靠人看的规则要[重新检验](daily-review.md#换了写代码的模型)，不再犯的就降级。
 
@@ -38,6 +50,6 @@
 
 | 脚本 | 什么时候用 |
 | --- | --- |
-| `scripts/capability_ledger.py` | 发布前手动生成和核对能力清单，它自己的测试在 CI 里跑 |
-| `scripts/check_work_audit.py` | 核对一份导出的 Work 审计文件，由 `work_product_cli` 测试调用 |
-| `scripts/check_comment_only_diff.py` | 批量清理注释时手动用，确认没有动到代码 |
+| `scripts/capability_ledger.py` | 手动工具：发布前手动生成和核对能力清单，不直接接进 CI；`test_wave_d1_scripts.py` 在 CI 里跑它的测试 |
+| `scripts/check_work_audit.py` | 手动工具：核对一份导出的 Work 审计文件，由 `work_product_cli` 测试和 `test_wave_d1_scripts.py` 在 CI 里间接跑到 |
+| `scripts/check_comment_only_diff.py` | 手动工具：批量清理注释时手动用，确认没有动到代码，见[验证说明](../12-validation.md) |

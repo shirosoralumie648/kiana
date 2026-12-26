@@ -104,6 +104,17 @@ def discovered(path, text):
     return Path(path).parent.as_posix() == "scripts" and any(fnmatchcase(Path(path).name, glob) for glob in globs)
 
 
+def guard_test_missing(root, path, test_name):
+    text = (root / path).read_text(encoding="utf-8", errors="replace")
+    name = test_name.rsplit(".", 1)[-1]
+    if path.endswith(".py"):
+        if not re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(name)}\s*\(", text, re.M):
+            return True
+        owner = test_name.rsplit(".", 1)[0] if "." in test_name else ""
+        return bool(owner) and not re.search(rf"^\s*class\s+{re.escape(owner)}\b", text, re.M)
+    return not re.search(rf"\bfn\s+{re.escape(name)}\b", text)
+
+
 def rule_errors(root, names, rules):
     gate = (root / GATE).read_text(encoding="utf-8")
     local = "".join((root / p).read_text(encoding="utf-8") for p in
@@ -120,10 +131,13 @@ def rule_errors(root, names, rules):
             yield f"{where}：没有写由什么守住。没有就写“{devloop.BY_HAND}”"
         in_ci = in_local = False
         for guard in rule.guards:
-            path = guard.split(" ")[0]
+            target, sep, test_name = guard.partition("::")
+            path = target.split(" ")[0]
             if path not in names:
                 yield f"{where}：检查 {path} 不存在"
                 continue
+            if sep and (not test_name or guard_test_missing(root, path, test_name)):
+                yield f"{where}：守门测试 {guard} 里的测试 {test_name} 不存在或已改名，这条规则没人守了"
             stem = Path(path).stem
             in_ci |= path in gate or discovered(path, gate) or re.fullmatch(r"crates/[^/]+/tests/[^/]+\.rs", path) is not None
             in_local |= path in local or discovered(path, local) or re.search(rf"^import {re.escape(stem)}$", local, re.M) is not None or stem == "precheck"
