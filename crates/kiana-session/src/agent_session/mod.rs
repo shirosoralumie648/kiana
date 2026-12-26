@@ -786,6 +786,7 @@ mod mcp_sampling;
 #[path = "../memory_dream.rs"]
 pub mod memory_dream;
 mod memory_runtime;
+mod merge_check;
 mod navigation;
 mod nested_instructions;
 mod network_approval;

@@ -82,6 +82,35 @@ pub(crate) fn save_handoff_sidecar(sidecar: &HandoffSidecar) -> Result<(), Hando
     }
 }
 
+/// 保存本次运行的交接记录，同时保留同一副本最早的 baseline 和全部验收标准。
+///
+/// 会话恢复后再次结束时，新一轮 baseline 已经包含前一轮的改动；若直接用新 baseline
+/// 覆盖旧记录，合入时会丢掉前一轮的改动。这里保留已有记录里的最早 baseline，并把
+/// 新旧验收标准按出现顺序合并。
+pub(crate) fn save_handoff_sidecar_preserving_baseline(
+    sidecar: &HandoffSidecar,
+) -> Result<(), HandoffError> {
+    let mut merged = sidecar.clone();
+    if let Some(existing) = load_handoff_sidecar(&sidecar.state_dir, &sidecar.id)? {
+        if existing.baseline.root != sidecar.baseline.root {
+            return Err(HandoffError::Message(format!(
+                "existing sidecar baseline root {} does not match {}",
+                existing.baseline.root.display(),
+                sidecar.baseline.root.display()
+            )));
+        }
+        merged.baseline = existing.baseline;
+        let mut criteria = existing.acceptance_criteria;
+        for criterion in &sidecar.acceptance_criteria {
+            if !criteria.iter().any(|current| current == criterion) {
+                criteria.push(criterion.clone());
+            }
+        }
+        merged.acceptance_criteria = criteria;
+    }
+    save_handoff_sidecar(&merged)
+}
+
 pub(crate) fn load_handoff_sidecar(
     state_dir: &Path,
     id: &str,
