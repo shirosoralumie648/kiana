@@ -1,9 +1,12 @@
 use crate::AgentSession;
 use crate::work_d0::WorkUid;
+use crate::work_engine::rework_handoff::{
+    CheckSampleCandidate, CheckSampleDraft, CheckSampleSaveRequest, UsageFeedbackRequest,
+};
 use crate::work_engine::{ComparisonRequest, HistoryLocation, HistoryNote, WorkEngine};
 use serde::Serialize;
 
-const HELP: &str = "Usage: /work run-log <work> [revision] | /work run-log <work> goal <goal> [revision] | /work run-original <work> <run> <sequence> | /work run-compare <work> <JSON request> | /work rework-brief <work> | /work run-annotate <work> <view revision> <JSON note>";
+const HELP: &str = "Usage: /work run-log <work> [revision] | /work run-log <work> goal <goal> [revision] | /work run-original <work> <run> <sequence> | /work run-compare <work> <JSON request> | /work rework-brief <work> | /work rework-brief <work> usage | /work rework-brief <work> usage <run> [delivery-version] | /work rework-brief <work> samples | /work run-annotate <work> <view revision> <JSON note> | /work run-annotate <work> usage <JSON feedback> | /work run-annotate <work> sample preview <JSON draft> | /work run-annotate <work> sample save <JSON request> | /work run-annotate <work> sample delete <sample-id> | /work run-annotate <work> sample retest <sample-id> <JSON candidate>";
 
 fn output(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_value(value)
@@ -84,6 +87,21 @@ pub(super) async fn read(session: &AgentSession, parts: &[&str]) -> Result<Strin
                 .ok_or("No owner change request is pending for this Work.")?;
             output(&view)
         }
+        ["rework-brief", raw, "usage"] => {
+            output(&engine.usage_feedback(&uid(&engine, raw).await?).await?)
+        }
+        ["rework-brief", raw, "usage", run] | ["rework-brief", raw, "usage", run, _] => {
+            let version = parts.get(4).copied();
+            output(
+                &engine
+                    .preview_usage_feedback(&uid(&engine, raw).await?, run, version)
+                    .await?,
+            )
+        }
+        ["rework-brief", raw, "samples"] => {
+            let samples = engine.list_check_samples(&uid(&engine, raw).await?).await?;
+            output(&serde_json::json!({"samples": samples}))
+        }
         _ => Err(HELP.into()),
     }
 }
@@ -112,6 +130,48 @@ pub(super) async fn with_json(
             output(
                 &engine
                     .compare_history(&uid(&engine, raw).await?, &request)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "usage" | "feedback", ..] => {
+            let request: UsageFeedbackRequest = serde_json::from_str(remainder(args, 3))
+                .map_err(|_| format!("Invalid usage feedback JSON. {HELP}"))?;
+            output(
+                &engine
+                    .submit_usage_feedback(&uid(&engine, raw).await?, request)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "sample", "preview", ..] => {
+            let draft: CheckSampleDraft = serde_json::from_str(remainder(args, 4))
+                .map_err(|_| format!("Invalid check sample draft JSON. {HELP}"))?;
+            output(
+                &engine
+                    .preview_check_sample(&uid(&engine, raw).await?, draft)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "sample", "save", ..] => {
+            let request: CheckSampleSaveRequest = serde_json::from_str(remainder(args, 4))
+                .map_err(|_| format!("Invalid check sample save JSON. {HELP}"))?;
+            output(
+                &engine
+                    .save_check_sample(&uid(&engine, raw).await?, request)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "sample", "delete", sample_id, ..] => {
+            let deleted = engine
+                .delete_check_sample(&uid(&engine, raw).await?, sample_id)
+                .await?;
+            output(&serde_json::json!({"deleted": deleted, "sampleId": *sample_id}))
+        }
+        ["run-annotate", raw, "sample", "retest", sample_id, ..] => {
+            let candidate: CheckSampleCandidate = serde_json::from_str(remainder(args, 5))
+                .map_err(|_| format!("Invalid check sample candidate JSON. {HELP}"))?;
+            output(
+                &engine
+                    .retest_check_sample(&uid(&engine, raw).await?, sample_id, candidate)
                     .await?,
             )
         }
