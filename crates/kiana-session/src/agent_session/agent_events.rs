@@ -914,6 +914,29 @@ impl Core {
         self.refresh_finalized_context_inner(false);
     }
 
+    /// 树回退截断历史后，清掉当前请求视图里的思考块和回放签名。
+    ///
+    /// 回退后的前缀会被重新发送；旧签名在截断处之后不再有保证，这里显式
+    /// 剥离，不依赖适配器收到 400 后再重试。
+    pub(super) fn strip_replay_signatures_from_finalized(&self) -> usize {
+        let mut messages = self.agent.messages();
+        let boundary = self
+            .projection()
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                AgentMessage::Standard(Message::Assistant(_)) => Some(message_key(message)),
+                _ => None,
+            });
+        let removed = super::fallback_models::strip_replay_signatures(&mut messages);
+        if removed > 0 {
+            self.agent.set_messages(messages);
+        }
+        *lock(&self.rewind_replay_strip_key) = boundary;
+        removed
+    }
+
     /// 会话打开时的恢复刷新：在重建消息视图的同时只修请求视图。
     ///
     /// 孤儿/重复 tool result 从本次请求的 messages 中移除，但 canonical transcript

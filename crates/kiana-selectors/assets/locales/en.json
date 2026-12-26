@@ -117,6 +117,7 @@
     "shell.effort.high": "High",
     "shell.effort.xhigh": "Extra high",
     "shell.effort.max": "Max",
+    "shell.effort.minimum": "Minimum thinking",
     "shell.permission.read-only": "Read-only",
     "shell.permission.workspace": "Workspace",
     "shell.permission.default": "Default",

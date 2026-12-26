@@ -157,7 +157,7 @@ fn clamp_warning(reason: ThinkingClampReason) -> &'static str {
             "The model does not advertise thinking support"
         }
         ThinkingClampReason::MinimumSupportedReasoning => {
-            "The lowest supported thinking level is higher than requested; thinking disabled"
+            "The requested thinking level cannot be turned off; using the minimum supported thinking level"
         }
     }
 }

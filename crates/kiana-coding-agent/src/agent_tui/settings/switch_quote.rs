@@ -121,7 +121,13 @@ impl Ui {
         {
             lines.push(theme.ink(
                 Text,
-                &clip(&format!("推理强度  {}", super::level_name(effort)), width),
+                &clip(
+                    &format!(
+                        "推理强度  {}",
+                        super::level_name_for(Some(&pending.model), effort)
+                    ),
+                    width,
+                ),
             ));
         }
         for detail in details {

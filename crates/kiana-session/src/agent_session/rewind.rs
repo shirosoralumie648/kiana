@@ -236,6 +236,8 @@ impl AgentSession {
             .map_err(|error| RewindError::SessionRefused(error.to_string()))
         })?;
         self.core.refresh_finalized_context();
+        // 回退截断后旧的思考签名不再保证有效，显式剥离而不是等接口 400。
+        self.core.strip_replay_signatures_from_finalized();
         self.restore_tools_from_transcript(&[]);
         Ok(())
     }
@@ -285,6 +287,8 @@ impl AgentSession {
             })
             .map_err(|error| AgentSessionError::other(error.to_string()))?;
         self.core.refresh_finalized_context();
+        // 回退截断后旧的思考签名不再保证有效，显式剥离而不是等接口 400。
+        self.core.strip_replay_signatures_from_finalized();
         self.restore_tools_from_transcript(&[]);
         Ok(TreeNavigationResult {
             editor_text: Some(agent_message_text(message)),

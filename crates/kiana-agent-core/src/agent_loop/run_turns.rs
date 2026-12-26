@@ -20,7 +20,7 @@ use kiana_ai::types::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::request::stream_assistant_response;
+use super::request::{reminder_message, stream_assistant_response};
 use super::run_control::RunControl;
 use super::{
     AgentEventSink, AgentLoopError, LOOP_STOP_REASON, declare_tool_changes,
@@ -332,6 +332,11 @@ impl Run<'_> {
             }
         }
         self.collect_reminders(reminders);
+        // 提醒进入历史而不是只塞进这一次请求，后续请求在前一次后面纯追加。
+        if !reminders.is_empty() {
+            self.append_messages(vec![reminder_message(std::mem::take(reminders))])
+                .await;
+        }
         true
     }
 

@@ -36,6 +36,8 @@ enum Confirmation {
 struct Efforts {
     levels: Vec<Level>,
     selected: usize,
+    // 模型不能关闭思考（没有 Off 档）时记录最低支持档，用于显示「最少思考」。
+    minimum_level: Option<Level>,
 }
 
 impl Efforts {
@@ -49,10 +51,26 @@ impl Efforts {
         }
         let level = clamp_thinking_level(model, preferred);
         let selected = levels.iter().position(|v| *v == level).unwrap_or_default();
-        Some(Self { levels, selected })
+        let minimum_level = if levels.contains(&Level::Off) {
+            None
+        } else {
+            levels.iter().copied().find(|level| *level != Level::Off)
+        };
+        Some(Self {
+            levels,
+            selected,
+            minimum_level,
+        })
     }
     fn level(&self) -> Level {
         self.levels[self.selected]
+    }
+    fn name(&self, level: Level) -> String {
+        if self.minimum_level == Some(level) {
+            "最少思考".to_owned()
+        } else {
+            level_name(level)
+        }
     }
 }
 
@@ -266,7 +284,10 @@ impl Ui {
         self.context_percent.take();
         self.close_picker();
         let effort = if self.session.supports_thinking() {
-            format!(" · 推理强度 {}", level_name(self.session.thinking_level()))
+            format!(
+                " · 推理强度 {}",
+                level_name_for(self.session.model().as_ref(), self.session.thinking_level())
+            )
         } else {
             String::new()
         };
@@ -395,6 +416,14 @@ impl Ui {
 
 fn level_name(level: Level) -> String {
     model_catalog::effort_label(&format!("{level:?}").to_lowercase()).to_owned()
+}
+
+fn level_name_for(model: Option<&Model>, level: Level) -> String {
+    if model.is_some_and(|model| model_catalog::is_minimum_thinking_level(model, level)) {
+        "最少思考".to_owned()
+    } else {
+        level_name(level)
+    }
 }
 
 #[cfg(test)]

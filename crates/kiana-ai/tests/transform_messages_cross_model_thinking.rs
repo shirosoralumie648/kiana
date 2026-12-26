@@ -185,3 +185,125 @@ fn keeps_thinking_only_from_the_target_model_when_models_alternate() {
         ]
     );
 }
+
+fn anthropic_model(id: &str) -> Model {
+    Model {
+        id: id.into(),
+        name: id.into(),
+        api: "anthropic-messages".into(),
+        provider: "anthropic".into(),
+        base_url: "https://anthropic.example".into(),
+        reasoning: Some(true),
+        input: vec![ModelInputModality::Text],
+        context_window: Some(200_000),
+        max_tokens: Some(8_192),
+        ..Model::default()
+    }
+}
+
+fn anthropic_assistant(model: &str, content: Vec<AssistantContentBlock>) -> AssistantMessage {
+    let mut message = assistant(model, content);
+    message.api = "anthropic-messages".into();
+    message.provider = "anthropic".into();
+    message.stop_reason = StopReason::Stop;
+    message
+}
+
+#[test]
+fn switching_between_claude_models_strips_foreign_thinking_and_signatures() {
+    let messages = vec![
+        user("1"),
+        Message::Assistant(anthropic_assistant(
+            "claude-opus-5-5",
+            vec![
+                thinking("opus private reasoning"),
+                AssistantContentBlock::Text(TextContent {
+                    kind_text: TextKind::Text,
+                    text: "opus answer".into(),
+                    text_signature: Some("opus-text-signature".into()),
+                }),
+                AssistantContentBlock::ToolCall(ToolCall {
+                    kind_tool_call: ToolCallKind::ToolCall,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: [("command".to_string(), serde_json::json!("ls"))]
+                        .into_iter()
+                        .collect(),
+                    thought_signature: Some("opus-thought-signature".into()),
+                    namespace: None,
+                    arguments_error: None,
+                }),
+            ],
+        )),
+        Message::ToolResult(ToolResultMessage {
+            role: ToolResultRole::ToolResult,
+            tool_call_id: "call_1".into(),
+            tool_name: "bash".into(),
+            content: vec![kiana_ai::types::UserContentBlock::Text(TextContent {
+                kind_text: TextKind::Text,
+                text: "ok".into(),
+                text_signature: None,
+            })],
+            details: None,
+            usage: None,
+            nested_calls: None,
+            is_error: false,
+            timestamp: 1_700_000_000_000,
+            duration_ms: None,
+        }),
+        user("2"),
+        Message::Assistant(anthropic_assistant(
+            "claude-sonnet-5-5",
+            vec![
+                thinking("sonnet reasoning"),
+                AssistantContentBlock::Text(TextContent {
+                    kind_text: TextKind::Text,
+                    text: "sonnet answer".into(),
+                    text_signature: Some("sonnet-text-signature".into()),
+                }),
+            ],
+        )),
+        user("3"),
+    ];
+
+    let result = transform_messages(&messages, &anthropic_model("claude-sonnet-5-5"));
+    let assistants: Vec<&AssistantMessage> = result
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistants.len(), 2);
+
+    assert_eq!(
+        assistant_texts_and_thinking(assistants[0]),
+        vec![
+            ("text".to_string(), "opus answer".to_string()),
+            ("toolCall".to_string(), "call_1".to_string()),
+        ]
+    );
+    for block in &assistants[0].content {
+        match block {
+            AssistantContentBlock::Text(text) => assert_eq!(text.text_signature, None),
+            AssistantContentBlock::ToolCall(call) => assert_eq!(call.thought_signature, None),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        assistant_texts_and_thinking(assistants[1]),
+        vec![
+            ("thinking".to_string(), "sonnet reasoning".to_string()),
+            ("text".to_string(), "sonnet answer".to_string()),
+        ]
+    );
+    for block in &assistants[1].content {
+        if let AssistantContentBlock::Text(text) = block {
+            assert_eq!(
+                text.text_signature.as_deref(),
+                Some("sonnet-text-signature")
+            );
+        }
+    }
+}

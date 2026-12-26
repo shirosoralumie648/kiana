@@ -235,12 +235,40 @@ pub(crate) fn effort_label(id: &str) -> &str {
     }
 }
 
-pub(crate) fn effort_options(session: &AgentSession) -> Vec<(String, bool)> {
+/// 模型不能关闭思考（`off: None`）时，最低支持档显示成「最少思考」。
+pub(crate) fn is_minimum_thinking_level(model: &Model, level: ModelThinkingLevel) -> bool {
+    if model.reasoning != Some(true) || level == ModelThinkingLevel::Off {
+        return false;
+    }
+    let levels = kiana_ai::models::get_supported_thinking_levels(model);
+    !levels.contains(&ModelThinkingLevel::Off)
+        && levels
+            .into_iter()
+            .find(|candidate| *candidate != ModelThinkingLevel::Off)
+            == Some(level)
+}
+
+pub(crate) fn effort_display_label(model: Option<&Model>, level: ModelThinkingLevel) -> String {
+    if model.is_some_and(|model| is_minimum_thinking_level(model, level)) {
+        "最少思考".to_owned()
+    } else {
+        effort_label(&format!("{level:?}").to_lowercase()).to_owned()
+    }
+}
+
+pub(crate) fn effort_options(session: &AgentSession) -> Vec<(String, String, bool)> {
     let current = session.thinking_level();
+    let model = session.model();
     session
         .get_available_thinking_levels()
         .into_iter()
-        .map(|level| (format!("{level:?}").to_lowercase(), level == current))
+        .map(|level| {
+            (
+                format!("{level:?}").to_lowercase(),
+                effort_display_label(model.as_ref(), level),
+                level == current,
+            )
+        })
         .collect()
 }
 
@@ -254,7 +282,8 @@ pub(crate) fn set_effort(session: &AgentSession, key: &str) -> Result<String, St
     if session.thinking_level() != level {
         return Err("推理强度未生效，请重新选择模型后再试。".into());
     }
-    Ok(format!("推理强度已调整为 {}", effort_label(key)))
+    let label = effort_display_label(session.model().as_ref(), level);
+    Ok(format!("推理强度已调整为 {label}"))
 }
 
 fn levels<'a>(values: impl IntoIterator<Item = &'a ModelThinkingLevel>) -> String {

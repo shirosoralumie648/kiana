@@ -121,6 +121,14 @@ AgentSession
 
 [`compile.report`](reference/control-protocol-v3.md) 按 Work 与 Run 返回编译策略、推理预留量、失效计数以及缓存和未缓存输入。缓存读入取上游响应的读缓存 token，未缓存输入含普通输入和缓存写入。账本另外记录编译前后的本地输入估算。终端 `/status` 查看当前会话缓存读入与命中率，`/usage` 查看累计输入、输出和缓存读写，`/context` 查看下次请求估算以及最近一次读缓存。命中率以普通输入、缓存读取和缓存写入合计为分母，缓存统计依赖上游上报。
 
+### 不认识的新 Claude 型号、最少思考与提醒保留
+
+- 目录解析对 Claude 的 opus/sonnet/haiku/fable/mythos 按族内版本比较：`claude-opus-5-6` 按 `claude-opus-5-5` 的规则处理，`claude-sonnet-5-6` 按 `claude-sonnet-5-5`，`claude-fable-5-2` 按 `claude-fable-5-1`。未知型号的兼容标记、思考级别、mid-convo effort 与 system message 判定覆盖 5.6/5.2 及以后的小版本，并保留 `-YYYYMMDD` 日期后缀。`disabled` 思考只发给确认支持的型号（`claude-opus-5`、`claude-haiku-5-5`）。
+- 不能关闭思考的型号（`off` 映射为 `null`）在界面和选择器中最低档显示为「最少思考」，请求发送最低支持的思考强度；不会发送 `thinking: {type:"disabled"}` 或省略思考参数。`claude-opus-5-5`、`claude-opus-5-6` 选最低档时发送 adaptive thinking 和 `output_config.effort` 的最低值，mid-convo effort 标记使用同一个值。
+- 自定义 Claude 型号找不到时，按同族最新已知型号构造请求并沿用其规则，警告写明基座型号（例如按 `claude-opus-5-5` 的规则处理）；其他 provider 的自定义型号警告文案不变。
+- Agent 循环产生的提醒（预算、循环保护、跨参数失败、编辑后验证等）写入会话历史后保留，后续请求只在前一次消息序列后追加，不改写已有前缀；旧提醒不会被删除或替换。
+- Anthropic 请求收到 400 `invalid_request_error` 且消息指出 thinking/signature/block_binding/prefix mismatch 无效时，剥掉历史中的 thinking 块后重试一次并记录诊断；第二次仍失败才把错误交给用户。压缩前缀与对话撤销/恢复后也会显式剥离或校验边界处的 thinking/signature：压缩截断的前缀整体剥离，撤销/恢复后请求投影命中截断处最后一条 assistant 消息时剥离其思考块和签名，不依赖 400 兜底。
+
 ### 确认实际模型和遥测
 
 在 Agent 或 Work 输入 `/runtime` 或 `/runtime --json`，无界面运行 `kiana --offline --app agent -p '/status --runtime --json'`。原 `/status --json` 字段不变。新视图读取当前模型的 provider、模型 ID、API、目录来源、窗口、最大输出、推理能力，以及会话实际装配的 OTLP 信号、内容采集、日志桥、安装统计偏好、分析偏好与派工预算。不包含模型 URL、认证头、目录和会话标识。该查询本身不触发模型发现。离线启动会关闭当前会话的网络导出，核对在线运行时应在该会话中查看。

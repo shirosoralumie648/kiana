@@ -80,10 +80,10 @@ impl Ui {
             Picker::Permissions => items = self.permission_choices(),
             Picker::Models => items = self.model_rows(false),
             Picker::Effort => {
-                for (level, current) in model_catalog::effort_options(&self.session) {
+                for (level, label, current) in model_catalog::effort_options(&self.session) {
                     items.push(Choice::new(
                         &level,
-                        &level,
+                        &label,
                         if current { "✓ 当前" } else { "" },
                     ));
                 }

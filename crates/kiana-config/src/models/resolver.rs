@@ -1070,32 +1070,70 @@ fn has_date_suffix(id: &str) -> bool {
     bytes[start] == b'-' && bytes[start + 1..].iter().all(u8::is_ascii_digit)
 }
 
-/// `buildFallbackModel(providerModels, modelId)`：复制 anchor/default 模型，替换 id 与 name。
+/// 从模型 id 里提取 Claude 族名（`opus`/`sonnet`/`haiku`/`fable`/`mythos`）。
 ///
-/// 基座选择：`providerModels[0].provider` 在 [`DEFAULT_MODEL_PER_PROVIDER`] 里有默认
-/// id、且该 id 出现在 `providerModels` 中时用后者，否则用 `providerModels[0]`（anchor）。
+/// 去掉 `~`、`anthropic/`、`anthropic.` 前缀并小写后，要求以
+/// `claude-<family>-<数字>` 开头；返回 `None` 表示不是 Claude 型号。
+fn claude_family(id: &str) -> Option<&'static str> {
+    const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
+    let lower = id.to_lowercase();
+    let trimmed = lower.trim_start_matches('~');
+    let rest = trimmed
+        .strip_prefix("anthropic/")
+        .or_else(|| trimmed.strip_prefix("anthropic."))
+        .unwrap_or(trimmed);
+    let rest = rest.strip_prefix("claude-")?;
+    FAMILIES.into_iter().find(|family| {
+        rest.strip_prefix(*family)
+            .is_some_and(|tail| tail.starts_with('-'))
+    })
+}
+
+/// `buildFallbackModel(providerModels, modelId)`：复制基座模型，替换 id 与 name。
+///
+/// 基座选择：Claude 型号按同族过滤 `providerModels` 后复用 [`best_fuzzy_match`]
+/// 选同族最新已知型号（别名优先、按 id 倒序），并返回该基座的 id 供调用方在警告里
+/// 写明按哪个型号的规则处理。其他型号沿用原逻辑：`providerModels[0].provider` 在
+/// [`DEFAULT_MODEL_PER_PROVIDER`] 里有默认 id、且该 id 出现在 `providerModels` 中时
+/// 用后者，否则用 `providerModels[0]`（anchor）。
 /// 除 `id` / `name` 外的字段（上下文窗口、价格、`reasoning` 等）全部原样继承，调用方
 /// 可以在此基础上再改 `reasoning`（见 [`resolve_cli_model`]）。
 ///
 /// Panics：`providerModels` 为空。生产路径上它来自
 /// [`ModelReferenceTarget::provider_models`]，由 `resolve_model_reference` 构造时保证
 /// 非空（anchor 在首位）。
-fn build_fallback_model(provider_models: &[Model], model_id: &str) -> Model {
+fn build_fallback_model(provider_models: &[Model], model_id: &str) -> (Model, Option<String>) {
     let anchor = provider_models
         .first()
         .expect("providerModels is non-empty by construction");
-    let default_id = DEFAULT_MODEL_PER_PROVIDER.get(anchor.provider.as_str());
-    let base_model = match default_id
-        .and_then(|default_id| provider_models.iter().find(|model| model.id == *default_id))
-    {
-        Some(model) => model,
-        None => anchor,
+    let family_match = claude_family(model_id).and_then(|family| {
+        let same_family: Vec<&Model> = provider_models
+            .iter()
+            .filter(|model| claude_family(&model.id) == Some(family))
+            .collect();
+        best_fuzzy_match(&same_family).map(|base| (base, base.id.clone()))
+    });
+    let (base_model, base_id) = match family_match {
+        Some((base, base_id)) => (base, Some(base_id)),
+        None => {
+            let default_id = DEFAULT_MODEL_PER_PROVIDER.get(anchor.provider.as_str());
+            let base = match default_id
+                .and_then(|default_id| provider_models.iter().find(|model| model.id == *default_id))
+            {
+                Some(model) => model,
+                None => anchor,
+            };
+            (base, None)
+        }
     };
-    Model {
-        id: model_id.to_string(),
-        name: model_id.to_string(),
-        ..base_model.clone()
-    }
+    (
+        Model {
+            id: model_id.to_string(),
+            name: model_id.to_string(),
+            ..base_model.clone()
+        },
+        base_id,
+    )
 }
 
 fn resolved(model: &Model) -> ModelReferenceResult {

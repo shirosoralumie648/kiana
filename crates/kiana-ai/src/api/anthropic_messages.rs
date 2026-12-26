@@ -91,7 +91,7 @@ use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{HttpError, HttpRequest, HttpResponse, SharedHttpClient};
 use crate::models::provider::ProviderStreams;
-use crate::models::{calculate_cost, clamp_thinking_level};
+use crate::models::{calculate_cost, clamp_thinking_level, get_supported_thinking_levels};
 use crate::request_policy::cache::{
     ANTHROPIC_MAX_CACHE_BREAKPOINTS, apply_payload, count_cache_breakpoints,
     count_payload_breakpoints,
@@ -2046,6 +2046,95 @@ fn zero_usage() -> Usage {
     }
 }
 
+/// 判断 400 错误是否属于 strict 工具容量限制，且本次请求确实带了 strict:prefer 工具。
+fn strict_tools_exceeded(
+    disable_preferred_strict_tools: bool,
+    built: &BuiltParams,
+    message: &str,
+) -> bool {
+    !disable_preferred_strict_tools
+        && built.has_preferred_strict_tools
+        && [
+            "The compiled grammar is too large",
+            "Too many strict tools (",
+            "Schemas contains too many parameters with union types (",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+}
+
+/// 历史里的思考块或签名失效时，构造剥掉思考后的请求副本并记录诊断。
+fn invalid_thinking_retry(
+    normalized_context: &TranscriptContext,
+    message: &str,
+    output: &mut AssistantMessage,
+) -> Option<TranscriptContext> {
+    if !is_invalid_thinking_error(message) {
+        return None;
+    }
+    let mut stripped_context = normalized_context.clone();
+    let removed = strip_invalid_thinking(&mut stripped_context);
+    if removed == 0 {
+        return None;
+    }
+    append_assistant_message_diagnostic(
+        output,
+        create_assistant_message_diagnostic(
+            "anthropic_invalid_thinking_fallback",
+            &ThrownValue::Error(crate::types::DiagnosticErrorInfo {
+                name: Some("Error".into()),
+                message: message.to_owned(),
+                stack: None,
+                code: None,
+            }),
+            Some(indexmap::IndexMap::from([
+                (
+                    "reason".to_string(),
+                    Value::String("invalid_thinking_blocks_removed".into()),
+                ),
+                ("removed".to_string(), Value::from(removed)),
+            ])),
+        ),
+    );
+    Some(stripped_context)
+}
+
+fn is_invalid_thinking_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("thinking")
+        || lower.contains("signature")
+        || lower.contains("block_binding")
+        || lower.contains("prefix mismatch")
+        || lower.contains("prefix_mismatch")
+        || lower.contains("drop_block")
+}
+
+/// 剥掉请求副本里的思考块及文本/工具签名，返回移除的块或签名数量。
+fn strip_invalid_thinking(context: &mut TranscriptContext) -> usize {
+    let mut removed = crate::fallback_models::strip_signature_blocks(&mut context.0.messages);
+    for message in &mut context.0.messages {
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        for block in &mut assistant.content {
+            match block {
+                AssistantContentBlock::Text(text) => {
+                    if text.text_signature.take().is_some() {
+                        removed += 1;
+                    }
+                }
+                AssistantContentBlock::ToolCall(call) => {
+                    if call.thought_signature.take().is_some() {
+                        removed += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    removed
+}
+
 #[allow(clippy::result_large_err)]
 fn resolve_stream_auth(
     model: &Model,
@@ -2149,6 +2238,8 @@ async fn run_stream_inner(
     // `retry_provider_request` 只包住“建立响应”，拿到 2xx 之后的流错误不会触发重试。
     let fast_mode = options.fast_mode == Some(true) && model_supports_fast_mode(model);
     let mut disable_preferred_strict_tools = false;
+    let mut retried_invalid_thinking = false;
+    let mut retry_context: Option<TranscriptContext> = None;
     let response = loop {
         if options
             .base
@@ -2158,9 +2249,10 @@ async fn run_stream_inner(
         {
             return Err(AiError::aborted("Request was aborted"));
         }
+        let active_context = retry_context.as_ref().unwrap_or(normalized_context);
         let built = build_params(
             model,
-            normalized_context,
+            active_context,
             options,
             disable_preferred_strict_tools,
         )?;
@@ -2272,16 +2364,11 @@ async fn run_stream_inner(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                // 只有“本次请求确实带了 strict:prefer 工具”，且失败是 400
-                // invalid_request_error 并命中三个已知容量限制子串时才降级；已取消或已经
-                // 降级过则原样返回。
                 if options
                     .base
                     .signal
                     .as_ref()
                     .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-                    || disable_preferred_strict_tools
-                    || !built.has_preferred_strict_tools
                 {
                     return Err(error);
                 }
@@ -2293,33 +2380,46 @@ async fn run_stream_inner(
                 };
                 if status != 400
                     || last_error.error_type.as_deref() != Some("invalid_request_error")
-                    || ![
-                        "The compiled grammar is too large",
-                        "Too many strict tools (",
-                        "Schemas contains too many parameters with union types (",
-                    ]
-                    .iter()
-                    .any(|needle| last_error.message.contains(needle))
                 {
                     return Err(error);
                 }
-                disable_preferred_strict_tools = true;
-                append_assistant_message_diagnostic(
-                    output,
-                    create_assistant_message_diagnostic(
-                        "anthropic_strict_tools_fallback",
-                        &ThrownValue::Error(crate::types::DiagnosticErrorInfo {
-                            name: Some("Error".into()),
-                            message: last_error.message.clone(),
-                            stack: None,
-                            code: None,
-                        }),
-                        Some(indexmap::IndexMap::from([(
-                            "reason".to_string(),
-                            Value::String("strict_tool_limits_exceeded".into()),
-                        )])),
-                    ),
-                );
+                // 只有“本次请求确实带了 strict:prefer 工具”，且命中三个已知容量限制子串
+                // 时才降级；已降级过则跳过。
+                if strict_tools_exceeded(
+                    disable_preferred_strict_tools,
+                    &built,
+                    &last_error.message,
+                ) {
+                    disable_preferred_strict_tools = true;
+                    append_assistant_message_diagnostic(
+                        output,
+                        create_assistant_message_diagnostic(
+                            "anthropic_strict_tools_fallback",
+                            &ThrownValue::Error(crate::types::DiagnosticErrorInfo {
+                                name: Some("Error".into()),
+                                message: last_error.message.clone(),
+                                stack: None,
+                                code: None,
+                            }),
+                            Some(indexmap::IndexMap::from([(
+                                "reason".to_string(),
+                                Value::String("strict_tool_limits_exceeded".into()),
+                            )])),
+                        ),
+                    );
+                    continue;
+                }
+                // 历史里的思考块或签名失效时剥掉后只重试一次，避免整段对话因为旧思考
+                // 无法继续；已经剥过或没有可剥的内容则原样返回错误。
+                if !retried_invalid_thinking
+                    && let Some(stripped) =
+                        invalid_thinking_retry(normalized_context, &last_error.message, output)
+                {
+                    retried_invalid_thinking = true;
+                    retry_context = Some(stripped);
+                    continue;
+                }
+                return Err(error);
             }
         }
     };
@@ -3555,6 +3655,49 @@ fn get_beta_features(
     deduped
 }
 
+/// 不能关闭思考（`off: None`）的模型收到关闭请求时，返回
+/// `(minimum_supported, thinking_disabled, effort_messages)`。
+fn minimum_thinking_flags(model: &Model, options: &AnthropicOptions) -> (bool, bool, bool) {
+    let off_unsupported = matches!(
+        model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&ModelThinkingLevel::Off)),
+        Some(None)
+    );
+    // 请求关闭思考但模型不能关闭（`off: None`）时，不发送 `disabled` 也不省略参数，
+    // 而是明确按最低支持档发送。
+    let minimum_supported =
+        model.reasoning == Some(true) && options.thinking_enabled == Some(false) && off_unsupported;
+    let thinking_disabled = model.reasoning == Some(true)
+        && options.thinking_enabled == Some(false)
+        && !off_unsupported;
+    let effort_messages = supports_mid_convo_effort(model)
+        && (options.thinking_enabled != Some(false) || minimum_supported);
+    (minimum_supported, thinking_disabled, effort_messages)
+}
+
+fn lowest_reasoning_level(model: &Model) -> Option<ThinkingLevel> {
+    get_supported_thinking_levels(model)
+        .into_iter()
+        .find(|level| *level != ModelThinkingLevel::Off)
+        .and_then(ModelThinkingLevel::as_reasoning)
+}
+
+fn active_thinking_effort(
+    model: &Model,
+    options: &AnthropicOptions,
+    minimum_supported: bool,
+) -> String {
+    if minimum_supported {
+        lowest_reasoning_level(model)
+            .map(|level| map_thinking_level_to_effort(model, Some(level)))
+            .unwrap_or_else(|| "low".to_string())
+    } else {
+        options.effort.clone().unwrap_or_else(|| "high".to_string())
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn build_params(
     model: &Model,
@@ -3618,24 +3761,15 @@ fn build_params(
     let native_tool_changes = compat.supports_mid_convo_system_messages
         && compat.supports_mid_convo_tool_changes
         && !initial_tools.is_empty();
-    let thinking_disabled = model.reasoning == Some(true)
-        && options.thinking_enabled == Some(false)
-        && !matches!(
-            model
-                .thinking_level_map
-                .as_ref()
-                .and_then(|map| map.get(&ModelThinkingLevel::Off)),
-            Some(None)
-        );
-    let effort_messages =
-        supports_mid_convo_effort(model) && options.thinking_enabled != Some(false);
+    let (minimum_supported, thinking_disabled, effort_messages) =
+        minimum_thinking_flags(model, options);
     let mut converted = convert_messages(
         &conversation_messages,
         compat.allow_empty_signature,
         effort_messages.then_some(model.provider.as_str()),
         native_tool_changes.then_some(&convert_tool_definitions as ConvertToolDefinitions<'_>),
     )?;
-    let active_effort = options.effort.clone().unwrap_or_else(|| "high".to_string());
+    let active_effort = active_thinking_effort(model, options, minimum_supported);
     let fast_mode = options.fast_mode == Some(true) && model_supports_fast_mode(model);
     let beta_features = get_beta_features(model, context, native_tool_changes, options);
 
@@ -3673,6 +3807,7 @@ fn build_params(
 
     if let Some(temperature) = options.base.temperature
         && options.thinking_enabled != Some(true)
+        && !minimum_supported
         && !supports_mid_convo_effort(model)
         && compat.supports_temperature
     {
@@ -3734,8 +3869,14 @@ fn build_params(
                 "block_binding": { "prefix_mismatch_behavior": "drop_block" },
             }),
         );
-        push(&mut params, "output_config", json!({ "effort": "low" }));
-    } else if model.reasoning == Some(true) && options.thinking_enabled == Some(true) {
+        push(
+            &mut params,
+            "output_config",
+            json!({ "effort": active_effort }),
+        );
+    } else if model.reasoning == Some(true)
+        && (options.thinking_enabled == Some(true) || minimum_supported)
+    {
         let display = options
             .thinking_display
             .clone()
@@ -3746,9 +3887,29 @@ fn build_params(
                 "thinking",
                 json!({ "type": "adaptive", "display": display }),
             );
-            if let Some(effort) = &options.effort {
-                push(&mut params, "output_config", json!({ "effort": effort }));
+            if minimum_supported || options.effort.is_some() {
+                push(
+                    &mut params,
+                    "output_config",
+                    json!({ "effort": active_effort }),
+                );
             }
+        } else if minimum_supported {
+            let budget = lowest_reasoning_level(model)
+                .and_then(|level| {
+                    thinking_budget_for_model_level(model, level, options.thinking_budgets.as_ref())
+                })
+                .filter(|budget| *budget != 0)
+                .unwrap_or(1024);
+            push(
+                &mut params,
+                "thinking",
+                json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                    "display": display,
+                }),
+            );
         } else {
             push(
                 &mut params,

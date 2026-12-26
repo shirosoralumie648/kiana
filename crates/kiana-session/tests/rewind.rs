@@ -1,8 +1,11 @@
 use crate::common;
 
 use common::*;
+use kiana_agent_core::types::AgentMessage;
 use kiana_ai::providers::faux::faux_tool_call;
-use kiana_ai::types::StopReason;
+use kiana_ai::types::{
+    AssistantContentBlock, AssistantMessage, Message, StopReason, TextContent, ThinkingContent,
+};
 use kiana_ext_api::events::{ExtensionEventKind, ExtensionEventResult, SessionBeforeTreeResult};
 use kiana_ext_api::types::ExtensionFactory;
 use kiana_session::agent_session::AgentSessionError;
@@ -446,6 +449,92 @@ async fn restore_rejects_ambiguous_prefix_even_when_display_is_truncated() {
             }
         }
         panic!("17 hexadecimal prefixes must contain a collision");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rewind_strips_thinking_blocks_and_replay_signatures() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_str().unwrap();
+        let mut manager = SessionManager::create(cwd, data.path().to_str(), None).unwrap();
+        manager
+            .append_message(user_msg("Earlier question"))
+            .unwrap();
+        let parent = manager
+            .append_message(AgentMessage::Standard(Message::Assistant(
+                AssistantMessage {
+                    content: vec![
+                        AssistantContentBlock::Thinking(ThinkingContent {
+                            thinking: "earlier private reasoning".into(),
+                            thinking_signature: Some("earlier-signature".into()),
+                            ..Default::default()
+                        }),
+                        AssistantContentBlock::Text(TextContent {
+                            text: "Earlier answer".into(),
+                            text_signature: Some("earlier-text-signature".into()),
+                            ..Default::default()
+                        }),
+                    ],
+                    api: "anthropic-messages".into(),
+                    provider: "anthropic".into(),
+                    model: "claude-opus-5-5".into(),
+                    stop_reason: StopReason::Stop,
+                    timestamp: 1,
+                    ..Default::default()
+                },
+            )))
+            .unwrap();
+        let turn = manager
+            .append_message(user_msg("Rewind to this question"))
+            .unwrap();
+        let (wait_tool, _) = WaitTool::make("unused");
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(workspace),
+            session_manager: Some(manager),
+            continuity: Some(ContinuityOptions::checkpoints_only(
+                data.path().join("continuity"),
+            )),
+            tools: Some(vec![wait_tool]),
+            ..Default::default()
+        })
+        .await;
+        harness
+            .session
+            .rewind(&turn, RewindMode::ConversationOnly)
+            .await
+            .unwrap();
+        assert_eq!(
+            harness.session.session_manager().get_leaf_id(),
+            Some(parent.as_str())
+        );
+        let messages = harness.session.messages();
+        let assistant = messages
+            .iter()
+            .find_map(|message| match message {
+                AgentMessage::Standard(Message::Assistant(assistant)) => Some(assistant),
+                _ => None,
+            })
+            .expect("rewound prefix keeps the earlier assistant answer");
+        assert!(
+            assistant
+                .content
+                .iter()
+                .all(|block| !matches!(block, AssistantContentBlock::Thinking(_))),
+            "thinking blocks must be stripped after rewind"
+        );
+        let text = assistant
+            .content
+            .iter()
+            .find_map(|block| match block {
+                AssistantContentBlock::Text(text) => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(text.text_signature, None);
+        harness.cleanup();
     })
     .await;
 }

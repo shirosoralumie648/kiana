@@ -562,6 +562,8 @@ pub(crate) struct Core {
     // “消息内容键 → 条目/替换值”的映射补回来。
     /// 消息内容键 → 会话条目 id；`refresh_finalized_context` 会整体重建。
     entry_ids_by_message: Mutex<IndexMap<String, String>>,
+    /// 回退截断处的最后一条 assistant 消息键；请求投影命中时剥离其思考块和签名。
+    rewind_replay_strip_key: Mutex<Option<String>>,
     /// 已派发过 `turn_end` 边界的消息键，防止 `finish_turn` 钩子与事件监听重复派发。
     boundary_dispatched_messages: Mutex<HashSet<String>>,
     /// run 内扩展 `message_end` 返回的替换消息（键为替换前消息的内容键）。

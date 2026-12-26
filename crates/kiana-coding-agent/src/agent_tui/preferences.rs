@@ -128,7 +128,7 @@ impl Ui {
             row(
                 "effort",
                 "native.settings.effort",
-                locale.effort(level),
+                locale.effort_for(self.session.model().as_ref(), level),
                 settings.get_default_thinking_level() == Some(level),
             ),
             row(

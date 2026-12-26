@@ -60,10 +60,42 @@ async fn sends_thinking_disabled_for_budget_and_adaptive_models_when_off() {
 }
 
 #[tokio::test]
-async fn omits_thinking_disabled_for_claude_fable_5_when_off() {
+async fn unknown_claude_model_uses_the_same_minimum_thinking_request_as_the_latest_known_model() {
+    let known = catalog_model("anthropic", "claude-opus-5-5");
+    let unknown = Model {
+        id: "claude-opus-5-6".into(),
+        name: "claude-opus-5-6".into(),
+        ..known.clone()
+    };
+    for reasoning in [None, Some(ThinkingLevel::Minimal)] {
+        let known_payload = capture_payload(&known, reasoning).await;
+        let unknown_payload = capture_payload(&unknown, reasoning).await;
+        assert_ne!(
+            known_payload["thinking"]["type"],
+            json!("disabled"),
+            "{reasoning:?}"
+        );
+        assert_eq!(known_payload["thinking"]["type"], "adaptive");
+        assert_eq!(known_payload["output_config"], json!({ "effort": "low" }));
+        assert_eq!(unknown_payload["thinking"], known_payload["thinking"]);
+        assert_eq!(
+            unknown_payload["output_config"],
+            known_payload["output_config"]
+        );
+        let mut normalized = unknown_payload;
+        normalized["model"] = known_payload["model"].clone();
+        assert_eq!(normalized, known_payload);
+    }
+}
+
+#[tokio::test]
+async fn sends_minimum_thinking_for_claude_fable_5_when_off_is_unsupported() {
     let payload = capture_payload(&catalog_model("anthropic", "claude-fable-5"), None).await;
-    assert!(payload.get("thinking").is_none());
-    assert!(payload.get("output_config").is_none());
+    assert_eq!(
+        payload["thinking"],
+        json!({ "type": "adaptive", "display": "summarized" })
+    );
+    assert_eq!(payload["output_config"], json!({ "effort": "low" }));
 }
 
 #[tokio::test]

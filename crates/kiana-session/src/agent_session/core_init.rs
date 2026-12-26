@@ -522,6 +522,7 @@ impl Core {
             next_bash_id: AtomicU64::new(1),
             failed_response: Mutex::new(None),
             entry_ids_by_message: Mutex::new(IndexMap::new()),
+            rewind_replay_strip_key: Mutex::new(None),
             boundary_dispatched_messages: Mutex::new(HashSet::new()),
             message_replacements: Mutex::new(IndexMap::new()),
             last_assistant_message: Mutex::new(None),
@@ -711,6 +712,15 @@ impl Core {
             }
         };
         self.select_desk_history(&projection, &mut scoped);
+        // 回退截断处的 assistant 消息在请求里不再携带旧的思考块和签名。
+        if let Some(key) = lock(&self.rewind_replay_strip_key).clone()
+            && let Some(message) = scoped
+                .messages
+                .iter_mut()
+                .find(|message| message_key(message) == key)
+        {
+            super::fallback_models::strip_replay_message(message);
+        }
         (projection, scoped)
     }
 

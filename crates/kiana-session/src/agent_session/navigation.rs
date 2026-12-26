@@ -209,6 +209,8 @@ impl AgentSession {
                     .map_err(|error| AgentSessionError::other(error.to_string()))?;
             }
             self.core.refresh_finalized_context();
+            // 树导航截断后旧的思考签名不再保证有效，显式剥离而不是等接口 400。
+            self.core.strip_replay_signatures_from_finalized();
             self.restore_tools_from_transcript(&[]);
             if let Some(runner) = self.core.runner() {
                 let new_leaf = self
