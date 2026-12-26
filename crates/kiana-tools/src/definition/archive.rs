@@ -190,6 +190,19 @@ impl OutputArchive {
         if tokens <= self.limit {
             return false;
         }
+        let complete = !matches!(
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.get("truncated"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        ) && !result
+            .details
+            .get("truncation")
+            .is_some_and(|value| !value.is_null())
+            && result.details.get("truncated").and_then(JsonValue::as_bool) != Some(true)
+            && result.details["outputArchive"]["complete"].as_bool() != Some(false);
         let id = format!("{}-{}", self.scope, uuid::Uuid::new_v4().simple());
         let stored = self.store.save_with_id(&id, tool, output);
         let safe = if stored.as_ref().is_ok_and(|h| !h.redacted) {
@@ -197,8 +210,8 @@ impl OutputArchive {
         } else {
             std::borrow::Cow::Owned(kiana_core::artifact_store::redact_secrets(output).0)
         };
-        let (preview, lines) = preview::render(&safe, stored.as_ref().ok(), self.limit);
-        publish(result, preview, stored.ok(), lines, tokens);
+        let (preview, lines) = preview::render(&safe, stored.as_ref().ok(), self.limit, complete);
+        publish(result, preview, stored.ok(), lines, tokens, complete);
         true
     }
 }
@@ -209,6 +222,7 @@ fn publish(
     handle: Option<ArtifactHandle>,
     lines: usize,
     tokens: u64,
+    complete: bool,
 ) {
     if let Some(code) = result
         .structured_content
@@ -244,9 +258,13 @@ fn publish(
         details.remove("fullOutputPath");
         details.remove("truncation");
         if let Some(h) = handle {
-            details.insert("outputArchive".into(), json!({
-                "uri":h.uri(), "lines":lines, "tokens":tokens, "bytes":h.bytes, "redacted":h.redacted
-            }));
+            details.insert(
+                "outputArchive".into(),
+                json!({
+                    "uri":h.uri(), "lines":lines, "tokens":tokens, "bytes":h.bytes,
+                    "redacted":h.redacted, "complete":complete
+                }),
+            );
         }
     }
 }
@@ -347,6 +365,13 @@ impl AgentToolExecute for ArchiveExecute {
                     execute.await?
                 }
             };
+            // `read` already bounds each page by its own line, byte and token
+            // limits. Re-budgeting it here would turn a continuous page into a
+            // head/tail preview and archive only an incomplete page as if it
+            // were the complete tool output.
+            if self.builtin && self.name == "read" {
+                return Ok(result);
+            }
             let Some(store) = archive else {
                 return Ok(result);
             };

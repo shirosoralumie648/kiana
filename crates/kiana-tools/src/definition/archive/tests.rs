@@ -29,8 +29,10 @@ fn write_once_preview_scope_and_retrieval() {
         .collect::<String>();
     let mut result = output(&original);
     assert!(archive.budget("example", &mut result));
-    assert_eq!(text(&result).lines().count(), 81);
+    assert!(text(&result).lines().count() > 81);
+    assert!(estimate_plain_text_tokens(text(&result)) <= 8000);
     assert!(!text(&result).contains("第2000行"));
+    assert_eq!(result.details["outputArchive"]["complete"], true);
     let reference = result.details["outputArchive"]["uri"].as_str().unwrap();
     let page = archive
         .read(reference, &json!({"offset":1999,"limit":3}))
@@ -68,6 +70,7 @@ fn shell_archives_unabridged_redacted_text_and_keeps_status() {
     assert_eq!(result.is_error, Some(true));
     assert_eq!(result.structured_content.as_ref().unwrap()["exit_code"], 42);
     assert_eq!(result.details["outputArchive"]["redacted"], true);
+    assert_eq!(result.details["outputArchive"]["complete"], true);
     assert_eq!(result.details["outputArchive"]["lines"], 2002);
     let reference = result.details["outputArchive"]["uri"].as_str().unwrap();
     assert!(
@@ -103,4 +106,39 @@ fn large_spool_reads_the_descriptor_and_ignores_untrusted_path() {
     assert_eq!(result.details["outputArchive"]["lines"], 5000);
     assert!(text(&result).starts_with("line 1 "));
     assert!(text(&result).contains("\nline 5000 "));
+}
+
+#[test]
+fn an_already_truncated_tool_output_is_not_labeled_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let archive = OutputArchive::new(store, "one".into(), 100);
+    let original = "第一段".repeat(400);
+    let mut result = output(&original);
+    result.structured_content = Some(json!({
+        "output": original, "truncated": true, "exit_code": 0, "wall_time_seconds": 0.2
+    }));
+
+    assert!(archive.budget("bash", &mut result));
+    assert!(text(&result).contains("原文之前已截断"));
+    assert!(!text(&result).contains("完整输出已存档"));
+    assert_eq!(result.details["outputArchive"]["complete"], false);
+}
+
+#[test]
+fn details_marking_an_already_truncated_output_are_not_labeled_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    for details in [
+        json!({"truncated": true}),
+        json!({"truncation": {"truncated": true}}),
+    ] {
+        let archive = OutputArchive::new(Arc::clone(&store), "one".into(), 100);
+        let mut result = output(&"第二段".repeat(400));
+        result.details = details;
+        assert!(archive.budget("bash", &mut result));
+        assert!(text(&result).contains("原文之前已截断"));
+        assert!(!text(&result).contains("完整输出已存档"));
+        assert_eq!(result.details["outputArchive"]["complete"], false);
+    }
 }

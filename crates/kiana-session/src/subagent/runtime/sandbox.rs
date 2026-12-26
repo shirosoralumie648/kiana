@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kiana_agent_core::types::{
-    AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
+    AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback,
+    BoxFuture,
 };
 use kiana_policy::{
     PermissionMode, PermissionPolicy, PermissionRequest, PermissionRule, RuleDecision,
@@ -311,10 +312,7 @@ impl SandboxSnapshot {
                 _ => return tool,
             };
             tool.execute = rebuilt.execute;
-            let tool = match &self.output_budget {
-                Some(options) => wrap_agent_tool_with_output_budget(tool, options.clone()),
-                None => tool,
-            };
+            let tool = apply_output_budget(tool, self.output_budget.as_ref());
             if tool.name == "bash" {
                 crate::background::wrap_bash_background(
                     tool,
@@ -325,6 +323,16 @@ impl SandboxSnapshot {
                 tool
             }
         }))
+    }
+}
+
+fn apply_output_budget(tool: AgentTool, budget: Option<&OutputBudgetOptions>) -> AgentTool {
+    if tool.name == "read" {
+        return tool;
+    }
+    match budget {
+        Some(options) => wrap_agent_tool_with_output_budget(tool, options.clone()),
+        None => tool,
     }
 }
 
