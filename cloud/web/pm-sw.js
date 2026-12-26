@@ -9,6 +9,40 @@ self.addEventListener('fetch',event=>{
     '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Kiana</title><h1>当前离线</h1><a href="/pm">重新连接管家</a></html>',
     {headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}})));
 });
+const TOKEN=/^[A-Za-z0-9_.-]{1,96}$/u;
+const LABEL={approval:'有一项操作需要你审批。',accepted:'一项工单已完成并通过验收。',review:'有一项工单未通过验收，请复核。'};
+function cleanItem(item){
+  if(!item||typeof item!=='object')return null;
+  if(!['approval','accepted','review'].includes(item.kind))return null;
+  if(typeof item.ticketId!=='string'||!TOKEN.test(item.ticketId))return null;
+  const requestId=typeof item.requestId==='string'&&TOKEN.test(item.requestId)?item.requestId:null;
+  return {kind:item.kind,ticketId:item.ticketId,requestId};
+}
+function matchesResolved(data,item){
+  if(!data||data.ticket!==item.ticketId)return false;
+  if(data.kind&&data.kind!==item.kind)return false;
+  if(item.kind==='approval'&&data.requestId&&item.requestId&&data.requestId!==item.requestId)return false;
+  return true;
+}
+async function closeResolved(resolved){
+  if(!Array.isArray(resolved)||!resolved.length)return;
+  try{
+    const notifications=await self.registration.getNotifications();
+    for(const notification of notifications){
+      if(resolved.some(item=>item&&matchesResolved(notification.data,item)))notification.close();
+    }
+  }catch{}
+}
+async function showItem(item){
+  const clean=cleanItem(item);
+  if(!clean)return;
+  const tag='kiana-work-'+clean.kind+'-'+clean.ticketId+(clean.requestId?'-'+clean.requestId:'');
+  await self.registration.showNotification('Kiana Work',{
+    body:LABEL[clean.kind],icon:'/kiana-192.png',tag,
+    data:{tab:clean.kind==='accepted'?'history':'needs',ticket:clean.ticketId,
+      kind:clean.kind,requestId:clean.requestId}
+  });
+}
 async function announce(){
   try{
     const response=await fetch('/api/notices/wake',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
@@ -31,18 +65,29 @@ async function announce(){
   }catch{}
   let status;
   try{
-    const r=await fetch('/api/pm/push',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
+    const r=await fetch('/api/pm/push?wake=1',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
     if(r.ok)status=await r.json();
   }catch{}
-  if(status?.enabled===false)return;
-  // Payload-free wakes can arrive out of order. Preserve a recent urgent
-  // category when a normal batch was published before this fetch.
-  const category=status?.enabled?(status.urgent||status.event):null;
-  const delivered=status?.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';
-  let body=({approval:'有一项操作需要你审批。',accepted:delivered,review:'有一项工单未通过验收，请复核。'})[category]||'打开管家查看最新进度。';
-  if(status?.event==='accepted'&&status.urgent)body+=' '+delivered;
+  if(!status||status.enabled===false)return;
+  await closeResolved(status.resolved);
+  if(status.test===true){
+    await self.registration.showNotification('Kiana',{
+      body:'测试通知：锁屏只显示类别，点开后查看具体事项。',
+      icon:'/kiana-192.png',tag:'kiana-work-test',data:{tab:'chat',test:true}
+    });
+  }
+  if(Array.isArray(status.items)&&status.items.length){
+    for(const item of status.items)await showItem(item);
+    return;
+  }
+  if(status.test===true)return;
+  // Older servers or upgraded pending batches only returned one category.
+  const category=status.urgent||status.event;
+  const delivered=status.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';
+  let body=({approval:LABEL.approval,accepted:delivered,review:LABEL.review})[category]||'打开管家查看最新进度。';
+  if(status.event==='accepted'&&status.urgent)body+=' '+delivered;
   const tab=category==='accepted'?'history':category?'needs':'chat';
-  const ticket=typeof status?.ticketId==='string'&&/^[A-Za-z0-9_.-]{1,96}$/u.test(status.ticketId)?status.ticketId:null;
+  const ticket=typeof status.ticketId==='string'&&TOKEN.test(status.ticketId)?status.ticketId:null;
   await self.registration.showNotification('Kiana Work',{
     body,icon:'/kiana-192.png',tag:'kiana-work-'+(category||'update'),data:{tab,ticket}
   });
@@ -53,8 +98,9 @@ self.addEventListener('notificationclick',event=>{
   event.waitUntil((async()=>{
     if(event.notification.data?.notices===true)return self.clients.openWindow('/notices');
     if(event.notification.data?.quota===true)return self.clients.openWindow('/usage');
+    if(event.notification.data?.test===true)return self.clients.openWindow('/pm#settings');
     const ticket=event.notification.data?.ticket;
-    if(typeof ticket==='string'&&/^[A-Za-z0-9_.-]{1,96}$/u.test(ticket))return self.clients.openWindow('/ticket?'+new URLSearchParams({id:ticket}));
+    if(typeof ticket==='string'&&TOKEN.test(ticket))return self.clients.openWindow('/ticket?'+new URLSearchParams({id:ticket}));
     const tab=event.notification.data?.tab||'chat';
     const pages=await self.clients.matchAll({type:'window',includeUncontrolled:true});
     for(const page of pages){

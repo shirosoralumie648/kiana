@@ -1,0 +1,454 @@
+//! Turn a saved Desk revision into a category-only wake and per-ticket items.
+//! Project names, commands and code never enter notifications.
+use super::device::Table;
+use super::filter::{self, Prefs};
+use super::items::{clear_resolved, item, prune_deferred, store_resolved};
+pub(super) use super::items::clean_items;
+use super::*;
+use kiana_pm_core::{Desk, State};
+use serde_json::Map;
+
+struct Signal {
+    kind: &'static str,
+    ticket_id: String,
+    request_id: Option<String>,
+    project: Option<String>,
+}
+
+fn has_approval(ticket: &kiana_pm_core::Ticket, request_id: &str) -> bool {
+    ticket
+        .approvals
+        .iter()
+        .any(|card| card.request_id == request_id)
+}
+
+fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
+    let mut found = Vec::new();
+    for task in &after.tickets {
+        let old = before.ticket(&task.task_id);
+        for card in &task.approvals {
+            if old.is_none_or(|ticket| !has_approval(ticket, &card.request_id)) {
+                let project = task.project.clone().or_else(|| {
+                    (!card.project.is_empty()).then(|| card.project.clone())
+                });
+                found.push(Signal {
+                    kind: "approval",
+                    ticket_id: task.task_id.clone(),
+                    request_id: Some(card.request_id.clone()),
+                    project,
+                });
+            }
+        }
+        if old.is_some_and(|ticket| ticket.state == task.state) {
+            continue;
+        }
+        match task.state {
+            State::Accepted => found.push(Signal {
+                kind: "accepted",
+                ticket_id: task.task_id.clone(),
+                request_id: None,
+                project: task.project.clone(),
+            }),
+            State::NeedsReview | State::Failed => found.push(Signal {
+                kind: "review",
+                ticket_id: task.task_id.clone(),
+                request_id: None,
+                project: task.project.clone(),
+            }),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn resolved_patch(before: &Desk, after: &Desk, prefs: &Prefs) -> Map<String, Value> {
+    let mut patch = Map::new();
+    let keep = |kind: &str, project: Option<&str>| {
+        let signal = Signal {
+            kind,
+            ticket_id: String::new(),
+            request_id: None,
+            project: project.map(str::to_string),
+        };
+        allowed(&signal, prefs)
+    };
+    for ticket in &before.tickets {
+        let now = after.ticket(&ticket.task_id);
+        let project = ticket.project.as_deref();
+        for card in &ticket.approvals {
+            if now.is_none_or(|current| !has_approval(current, &card.request_id))
+                && keep("approval", project)
+            {
+                if let Some(value) = item("approval", &ticket.task_id, Some(&card.request_id)) {
+                    patch.insert(
+                        format!("approval:{}:{}", ticket.task_id, card.request_id),
+                        value,
+                    );
+                }
+            }
+        }
+        if matches!(ticket.state, State::NeedsReview | State::Failed)
+            && keep("review", project)
+            && now.is_none_or(|current| {
+                !matches!(current.state, State::NeedsReview | State::Failed)
+            })
+        {
+            if let Some(value) = item("review", &ticket.task_id, None) {
+                patch.insert(format!("review:{}", ticket.task_id), value);
+            }
+        }
+    }
+    patch
+}
+
+fn allowed(signal: &Signal, prefs: &Prefs) -> bool {
+    let category = match signal.kind {
+        "approval" => prefs.approval,
+        "accepted" => prefs.accepted,
+        "review" => prefs.review,
+        _ => false,
+    };
+    if !category {
+        return false;
+    }
+    prefs.projects.is_empty()
+        || signal
+            .project
+            .as_deref()
+            .is_some_and(|project| prefs.allows_project(project))
+}
+
+fn hint(before: &Desk, after: &Desk) -> Option<String> {
+    after
+        .tickets
+        .iter()
+        .rev()
+        .find(|ticket| {
+            let previous = before.ticket(&ticket.task_id);
+            previous
+                .is_none_or(|past| past.state != ticket.state || past.approvals != ticket.approvals)
+                && (matches!(
+                    ticket.state,
+                    State::Accepted | State::NeedsReview | State::Failed
+                ) || !ticket.approvals.is_empty())
+        })
+        .map(|ticket| ticket.task_id.clone())
+        .filter(|id| safe_token(id))
+}
+
+fn js_hint(hint: Option<&str>) -> JsValue {
+    hint.map_or(JsValue::NULL, Into::into)
+}
+
+async fn defer_urgent(
+    state: &worker::State,
+    db: &D1Database,
+    desk: &str,
+    after: &Desk,
+    event: &str,
+    items: &Value,
+    until: u64,
+) -> Api<()> {
+    let at = now();
+    let fresh = kiana_json::stringify_native(&json!({"urgent": event, "items": items}));
+    let items = kiana_json::stringify_native(items);
+    for table in [Table::Legacy, Table::Device] {
+        let sql = format!(
+            "UPDATE {} SET
+            deferred=CASE WHEN deferred_until IS NOT NULL AND deferred_until>? THEN
+              json_object('urgent',CASE WHEN ?='approval' OR json_extract(deferred,'$.urgent')='approval'
+                THEN 'approval' ELSE ? END,
+                'items',(SELECT json_group_array(json(value)) FROM (
+                  SELECT value FROM json_each(deferred,'$.items')
+                  UNION SELECT value FROM json_each(?)))) ELSE ? END,
+            deferred_until=CASE WHEN deferred_until IS NOT NULL AND deferred_until>?
+                THEN max(deferred_until,?) ELSE ? END,
+            event=CASE WHEN ?='approval' OR (deferred_until IS NOT NULL AND deferred_until>?
+                AND json_extract(deferred,'$.urgent')='approval') THEN 'approval' ELSE ? END,
+            urgent=CASE WHEN ?='approval' OR (deferred_until IS NOT NULL AND deferred_until>?
+                AND json_extract(deferred,'$.urgent')='approval') THEN 'approval' ELSE ? END,
+            urgent_until=0,items=?,revision=?,delivered_count=0
+            WHERE desk=? AND expires_at>? AND revision<?",
+            table.name()
+        );
+        run(
+            db,
+            &sql,
+            &[
+                ms(at),
+                event.into(),
+                event.into(),
+                items.as_str().into(),
+                fresh.as_str().into(),
+                ms(at),
+                ms(until),
+                ms(until),
+                event.into(),
+                ms(at),
+                event.into(),
+                event.into(),
+                ms(at),
+                event.into(),
+                items.as_str().into(),
+                ms(after.revision),
+                desk.into(),
+                ms(at),
+                ms(after.revision),
+            ],
+        )
+        .await?;
+    }
+    digest::arm(state, db, desk).await
+}
+
+async fn immediate_urgent(
+    db: &D1Database,
+    desk: &str,
+    after: &Desk,
+    event: &str,
+    items: &Value,
+    ticket_hint: Option<&str>,
+) -> Api<Vec<Target>> {
+    let at = now();
+    let items = kiana_json::stringify_native(items);
+    let mut targets = Vec::new();
+    for table in [Table::Legacy, Table::Device] {
+        let sql = format!(
+            "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?,delivered_count=0,
+            items=?,ticket_hint=?
+            WHERE desk=? AND expires_at>? AND revision<?
+            RETURNING endpoint,session_digest,{} AS trusted",
+            table.name(),
+            table.trusted()
+        );
+        let rows: Vec<Target> = stmt(
+            db,
+            &sql,
+            &[
+                event.into(),
+                event.into(),
+                ms(at + 120_000),
+                ms(after.revision),
+                items.as_str().into(),
+                js_hint(ticket_hint),
+                desk.into(),
+                ms(at),
+                ms(after.revision),
+            ],
+        )?
+        .all()
+        .await?
+        .results()?;
+        targets.extend(rows);
+    }
+    Ok(targets)
+}
+
+async fn immediate_accepted(
+    db: &D1Database,
+    desk: &str,
+    after: &Desk,
+    count: u64,
+    items: &Value,
+    ticket_hint: Option<&str>,
+) -> Api<Vec<Target>> {
+    let at = now();
+    let items = kiana_json::stringify_native(items);
+    let mut targets = Vec::new();
+    for table in [Table::Legacy, Table::Device] {
+        let sql = format!(
+            "UPDATE {} SET event='accepted',revision=?,delivered_count=?,items=?,ticket_hint=?
+            WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=?
+            RETURNING endpoint,session_digest,{} AS trusted",
+            table.name(),
+            table.trusted()
+        );
+        let rows: Vec<Target> = stmt(
+            db,
+            &sql,
+            &[
+                ms(after.revision),
+                ms(count),
+                items.as_str().into(),
+                js_hint(ticket_hint),
+                desk.into(),
+                ms(at),
+                ms(after.revision),
+                ms(at),
+            ],
+        )?
+        .all()
+        .await?
+        .results()?;
+        targets.extend(rows);
+    }
+    Ok(targets)
+}
+
+struct Delivery {
+    desk: String,
+    urgent: Option<&'static str>,
+    urgent_items: Vec<Value>,
+    accepted_items: Vec<Value>,
+    count: u64,
+    hint: Option<String>,
+}
+
+async fn finish(
+    state: &worker::State,
+    env: &Env,
+    db: D1Database,
+    keys: Keys,
+    after: &Desk,
+    delivery: Delivery,
+) -> Api<()> {
+    let Delivery {
+        desk,
+        urgent,
+        urgent_items,
+        accepted_items,
+        count,
+        hint,
+    } = delivery;
+    let urgent_json = Value::Array(urgent_items);
+    if let Some(event) = urgent {
+        let targets = immediate_urgent(
+            &db,
+            &desk,
+            after,
+            event,
+            &urgent_json,
+            hint.as_deref(),
+        )
+        .await?;
+        super::deliver::deliver(state, env, db, keys, targets);
+        return Ok(());
+    }
+    if count != 0 {
+        let targets = immediate_accepted(
+            &db,
+            &desk,
+            after,
+            count,
+            &Value::Array(accepted_items),
+            hint.as_deref(),
+        )
+        .await?;
+        super::deliver::deliver(state, env, db, keys, targets);
+    }
+    Ok(())
+}
+
+pub(super) async fn notify(
+    state: &worker::State,
+    env: &Env,
+    before: &Desk,
+    after: &Desk,
+) -> Api<()> {
+    let desk = state.id().to_string();
+    let db = env.d1("DB")?;
+    let prefs = filter::load(&db, &desk).await?;
+    let all = signals(before, after);
+    let patch = resolved_patch(before, after, &prefs);
+    let filtered: Vec<_> = all
+        .into_iter()
+        .filter(|signal| allowed(signal, &prefs))
+        .collect();
+    let urgent_items: Vec<Value> = filtered
+        .iter()
+        .filter(|signal| matches!(signal.kind, "approval" | "review"))
+        .filter_map(|signal| item(signal.kind, &signal.ticket_id, signal.request_id.as_deref()))
+        .collect();
+    let urgent = if filtered.iter().any(|signal| signal.kind == "approval") {
+        Some("approval")
+    } else if filtered.iter().any(|signal| signal.kind == "review") {
+        Some("review")
+    } else {
+        None
+    };
+    let mut accepted = Map::new();
+    for signal in filtered.iter().filter(|signal| signal.kind == "accepted") {
+        accepted.insert(
+            crate::domain::digest(&signal.ticket_id),
+            Value::String(signal.ticket_id.clone()),
+        );
+    }
+    let count = accepted.len() as u64;
+    let accepted_items: Vec<Value> = filtered
+        .iter()
+        .filter(|signal| signal.kind == "accepted")
+        .filter_map(|signal| item("accepted", &signal.ticket_id, None))
+        .collect();
+    let waiting = |desk: &Desk| desk.tickets.iter().any(|t| !t.approvals.is_empty());
+    let reviewing = |desk: &Desk| {
+        desk.tickets
+            .iter()
+            .any(|t| matches!(t.state, State::NeedsReview | State::Failed))
+    };
+    let resolved = urgent.is_none()
+        && ((waiting(before) && !waiting(after)) || (reviewing(before) && !reviewing(after)));
+    if !resolved && urgent.is_none() && count == 0 && patch.is_empty() {
+        return Ok(());
+    }
+    let Some(keys) = keys(env) else { return Ok(()) };
+    let at = now();
+    let quiet = filter::quiet_until(at, &prefs);
+    if !patch.is_empty() {
+        store_resolved(&db, &desk, at, &patch).await?;
+        prune_deferred(&db, &desk, at, &patch).await?;
+    }
+    if resolved {
+        clear_resolved(&db, &desk, after, waiting(after), reviewing(after)).await?;
+    }
+    if count != 0 {
+        let result = digest::queue(digest::Queue {
+            state,
+            env,
+            db: &db,
+            desk: &desk,
+            after,
+            ids: &Value::Object(accepted),
+            has_urgent: urgent.is_some(),
+            hold: quiet.unwrap_or(0),
+        })
+        .await;
+        // A digest failure must never suppress an approval in the same revision.
+        if urgent.is_none() {
+            result?;
+        }
+    }
+    let hint = hint(before, after);
+    if let Some(event) = urgent {
+        let delayed = quiet.is_some() && !(event == "approval" && prefs.urgent_exempt);
+        if delayed {
+            let urgent_json = Value::Array(urgent_items);
+            defer_urgent(
+                state,
+                &db,
+                &desk,
+                after,
+                event,
+                &urgent_json,
+                quiet.unwrap_or(at),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    finish(
+        state,
+        env,
+        db,
+        keys,
+        after,
+        Delivery {
+            desk,
+            urgent,
+            urgent_items,
+            accepted_items,
+            count,
+            hint,
+        },
+    )
+    .await
+}
