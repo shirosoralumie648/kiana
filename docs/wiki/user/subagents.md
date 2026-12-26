@@ -111,7 +111,7 @@ let outcome = session
 | --- | --- | --- | --- |
 | `general-purpose` | 继承父工具表；继承父权限模式 | 继承 | 完成完整委派任务（调研或实现），按验收标准自检后交结果 |
 | `explore` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读查代码。委派时用 `task` 的可选参数 `thoroughness`（`quick`/`medium`/`thorough`，默认 `medium`）指定快速、中等或彻底三档细致程度；只在 `subagent_type` 为 `explore`（或省略）时可传，传给其他类型会报错 |
-| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划，计划要求与主会话 plan mode 一致，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
+| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划，与主会话 plan mode 共用基础计划要求，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
 | `reviewer` | `read`、`ls`、`grep`、`find`、`git_status`、`git_diff`；只读 | 继承 | 用 `git_status`/`git_diff` 和只读工具审查改动，审查重点与严重程度与 `/review` 一致；默认按结论 + 带严重程度的依据汇报，任务要求 JSON 时返回 `/review` 可解析的 findings JSON。仍在允许列表内且确认来自内置 `git-tools` 扩展的只读 git 工具按子代理当前工作目录受限放行（见“权限继承与收窄”），写文件和执行 shell 仍被拒绝。若父会话未激活 `git_status`/`git_diff`（如 `--tools` 限制、非 Git 目录无 `git_status` 或远端会话），则退回只用文件只读工具审查 |
 
 ## 定义子代理

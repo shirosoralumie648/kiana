@@ -259,6 +259,46 @@ async fn approval_injects_plan_file_instruction_into_one_model_request() {
     .await;
 }
 
+#[tokio::test]
+async fn approval_publishes_edited_plan_body() {
+    run(async {
+        let harness = harness(Some("plans")).await;
+        draft(&harness, Some("Draft"));
+        let edited =
+            "# Revised plan\n\n1. Change `src/lib.rs`.\n\nVerify with `cargo test -p demo`.";
+        assert!(
+            harness
+                .session
+                .save_plan_content_edit(None, edited.to_owned())
+                .unwrap()
+        );
+        let path = harness.temp_dir.path().join("plans/revised-plan.md");
+        let capture = Arc::new(Mutex::new(Vec::new()));
+        assert_eq!(
+            request_exit(&harness, capture_request(Arc::clone(&capture))).await,
+            "Exited plan mode"
+        );
+        let state = harness.session.plan_state();
+        assert_eq!(state.content.as_deref(), Some(edited));
+        assert_eq!(state.path.as_deref(), path.to_str());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("approved: true\n"));
+        assert!(text.contains("# Revised plan"));
+        assert!(text.contains("1. Change `src/lib.rs`."));
+        assert!(text.contains("Verify with `cargo test -p demo`."));
+        assert!(!text.contains("Implementation notes."));
+        let expected = format!(
+            "Read the approved plan at {} and implement it.",
+            path.display()
+        );
+        let requests = capture.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].iter().any(|text| text == &expected));
+        harness.cleanup();
+    })
+    .await;
+}
+
 fn capture_request(requests: Arc<Mutex<Vec<Vec<String>>>>) -> FauxResponseStep {
     FauxResponseStep::message_factory(move |input| {
         let requests = Arc::clone(&requests);
