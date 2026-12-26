@@ -15,7 +15,7 @@
 //!
 //! 1. `FindExecute::execute` 先检查取消，再把 JSON 反序列化为 `FindToolInput`
 //!    （失败时把 serde 的错误文本作为工具错误），随后调用私有的 `run`。
-//! 2. `run` 解析搜索根：`ctx.cwd()` 优先，为空或占位上下文时回落到创建工具时的 `cwd`；
+//! 2. `run` 解析搜索根：始终用创建工具时的 `cwd`（项目根），不跟随 `ctx.cwd()`；
 //!    `input.path` 缺省为 `"."`，经 `resolve_to_cwd` 转为路径。
 //! 3. 若 `FindToolOptions.operations` 是 `Some`，走自定义分支 `run_custom`：
 //!    先 `exists` 检查搜索根，再 `glob` 取结果，逐条相对化。该分支**不会** spawn
@@ -27,7 +27,7 @@
 //!    子进程写满管道阻塞。stdout 读完后才 `wait()` 收退出码；取消时 `start_kill`
 //!    并继续等到 `wait()` 返回，保证回收子进程。
 //! 6. 没有匹配项且退出码非 0 时返回错误（`rg --files` 退出码 1 且 stderr 为空视为
-//!    正常的空结果，返回 `No files found matching pattern`）。随后每行去掉行尾
+//!    正常的空结果，返回 `No files found matching pattern in {搜索目录}`）。随后每行去掉行尾
 //!    `\r`、做 JS `trim`、跳过空行、相对化。回退分支的 glob 匹配与 `fd` 默认一致采用
 //!    smart-case（模式不含大写字母时不区分大小写）。
 //! 7. 私有函数 `build_result` 用 `truncate_head`（行数上限为 `MAX_SAFE_INTEGER`，
@@ -644,7 +644,7 @@ pub fn find_parameters_schema() -> JsonValue {
         "required": ["pattern"],
         "properties": {
             "pattern": { "type": "string", "description": "Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'" },
-            "path": { "type": "string", "description": "Directory to search in (default: current directory)" },
+            "path": { "type": "string", "description": "Directory to search in (default: project root)" },
             "limit": { "type": "number", "description": "Maximum number of results (default: 1000)" }
         }
     })
@@ -867,10 +867,11 @@ fn build_result(
     effective_limit: f64,
     matched: usize,
     scan_limit: Option<usize>,
+    search_display: &str,
 ) -> AgentToolResult<JsonValue> {
     let result_limit_reached = (matched as f64) >= effective_limit;
     let raw_output = if matched == 0 {
-        "No files found matching pattern".to_string()
+        format!("No files found matching pattern in {search_display}")
     } else {
         lines.join("\n")
     };
@@ -933,9 +934,8 @@ fn js_number_value(value: f64) -> JsonValue {
 
 /// `find` 的 `execute` 实现。
 ///
-/// `cwd` 是创建工具时给出的回退目录：`ctx.cwd()` 为空、或上下文是占位实现
-/// （TS 的 `ctx === undefined`）时用它。`operations` 决定执行分支：`Some` 走自定义
-/// 操作，`None` 直接 spawn `fd`。
+/// `cwd` 是创建工具时给出的项目根，始终作为路径解析基准，不跟随 `ctx.cwd()`。
+/// `operations` 决定执行分支：`Some` 走自定义操作，`None` 直接 spawn `fd`。
 struct FindExecute {
     cwd: String,
     options: FindToolOptions,
@@ -985,6 +985,7 @@ impl ToolDefinitionExecute for FindExecute {
 impl FindExecute {
     async fn ordered_result(
         &self,
+        search_path: &Path,
         mut paths: Vec<FindMatch>,
         matched: usize,
         signal: Option<&CancellationToken>,
@@ -1014,18 +1015,25 @@ impl FindExecute {
         }
         paths.truncate(effective_limit.ceil() as usize);
         let lines: Vec<_> = paths.into_iter().map(|path| path.display).collect();
-        Ok(build_result(&lines, effective_limit, matched, scan_limit))
+        let search_display = crate::path_utils::display_path_relative_to(search_path, &self.cwd);
+        Ok(build_result(
+            &lines,
+            effective_limit,
+            matched,
+            scan_limit,
+            &search_display,
+        ))
     }
 
     async fn run(
         &self,
         input: FindToolInput,
         signal: Option<&CancellationToken>,
-        ctx: &Arc<dyn ExtensionToolContextApi>,
+        _ctx: &Arc<dyn ExtensionToolContextApi>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-        // 阶段 1：确定搜索根。effective_cwd 处理 ctx.cwd() 为空与占位上下文；
-        // 未提供 path 时按 "."（即 cwd）解析。
-        let cwd = crate::read::effective_cwd(ctx, &self.cwd);
+        // 阶段 1：确定搜索根。始终相对构造时的项目根解析，不跟随 ctx.cwd()；
+        // 未提供 path 时按 "."（即项目根）解析。
+        let cwd = self.cwd.clone();
         let path = input.path.as_deref().unwrap_or(".");
         let search_path = if let Some(remote) = self
             .options
@@ -1118,7 +1126,7 @@ impl FindExecute {
                 absolute: search_path.join(path),
             })
             .collect();
-        self.ordered_result(relativized, matched, signal, effective_limit)
+        self.ordered_result(search_path, relativized, matched, signal, effective_limit)
             .await
     }
 }
@@ -1129,7 +1137,7 @@ impl FindExecute {
 /// [`FIND_TOOL_DESCRIPTION`]，`prompt_snippet` 取 [`find_tool_system_prompt_contribution`]，
 /// `parameters` 取 [`find_parameters_schema`]，渲染器来自 crate 内的 `find_renderers`。
 ///
-/// `cwd` 只作为执行时 `ctx.cwd()` 为空或占位上下文时的回退，不是固定的搜索目录。
+/// `cwd` 是项目根，作为相对路径的固定解析基准，不跟随 `ctx.cwd()`。
 /// `options.operations` 被移动进 `FindExecute`，在每次执行时决定走自定义分支还是
 /// fd 分支；其余未列出的字段保持 `None`（`prompt_guidelines` 的原因见函数体内注释）。
 pub fn create_find_tool_definition(
@@ -1175,9 +1183,9 @@ pub fn create_find_tool_definition(
 ///
 /// 把 [`create_find_tool_definition`] 的结果用 `wrap_tool_definition` 包装成
 /// `AgentTool`，不提供上下文工厂。`AgentTool` 的执行接口没有上下文参数，因此每次执行
-/// 都会传入占位上下文（`missing_tool_context`），`effective_cwd` 于是总是回落到创建
-/// 工具时的 `cwd`；需要按调用方 `ctx.cwd()` 解析时，应直接用
-/// [`create_find_tool_definition`] 返回的 `ToolDefinition`。
+/// 都会传入占位上下文（`missing_tool_context`），路径始终按创建工具时的 `cwd`（项目根）
+/// 解析；需要完整上下文时，应直接用 [`create_find_tool_definition`] 返回的
+/// `ToolDefinition`。
 pub fn create_find_tool(cwd: impl Into<String>, options: Option<FindToolOptions>) -> AgentTool {
     wrap_tool_definition(create_find_tool_definition(cwd, options), None)
 }

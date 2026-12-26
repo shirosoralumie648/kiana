@@ -45,6 +45,10 @@ Q2 否决了由 `shell.snapshot.file` 指定单个共享 JSON 文件的方案。
 
 Claude Code 的 `cmd && pwd` 仅在 `cmd` 成功时执行 `pwd`。如果命令已切换目录后以非零状态结束，`&&` 会跳过 cwd 捕获，使该目录变化对后续命令不可见。Kiana 的收尾脚本可同时保留有效的新目录与原命令的失败退出码。恢复会话时从会话记录的启动目录重新建立 cwd 状态。
 
+`bash` 和 `powershell` 接受一次性的 `workdir` 参数，相对项目根或绝对路径解析，只作用于本次命令，不写回持久 cwd，也不采集命令结束后的目录；需要切换目录时优先用 `workdir` 而不是 `cd`。`bash` 命令使持久 cwd 发生变化时，结果末尾追加 `Shell cwd is now <路径>`；目录超出允许根或已失效时重置为会话启动目录，结果末尾保留 `Shell cwd was reset to <路径>`。`shell.persistCwd=false`、本次带 `workdir` 或 `powershell`（始终在项目根运行，不保持持久目录）时不追加目录提示。
+
+`read`、`write`、`edit`、`notebook_edit`、`apply_patch`、`grep`、`find`、`ls` 始终相对项目根解析相对路径，不随 `cd` 改变。`write`、`edit` 的成功文案和 `apply_patch` 结果写明相对项目根的实际路径；`grep`、`find` 没有结果时写明搜索目录；`ls` 列出空目录时写明该目录。权限检查与文件工具使用同一项目根，`bash` 权限按本次 `workdir` 解析。扩展和 SDK 的 `ctx.cwd()` 仍跟随会话 shell cwd，不随之改变。
+
 ## 6. 快照中的环境变量（Q5）
 
 快照只固化用于重放 shell 初始化的选项、函数和别名，也可包含加载 `~/.bashrc` 的语句。生成器不转储通过 `export` 导出的环境变量。命令进程在启动时获得环境，初始化脚本可以在当次运行中设置环境。

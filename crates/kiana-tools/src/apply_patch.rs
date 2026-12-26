@@ -37,7 +37,7 @@
 //! # 应用与原子性
 //!
 //! 1. 解析补丁（无 IO）；
-//! 2. 解析所有目标路径（cwd + 执行策略），去重排序后**按固定顺序**嵌套获取
+//! 2. 解析所有目标路径（固定项目根 + 执行策略），去重排序后**按固定顺序**嵌套获取
 //!    `file_mutation_queue` 锁（避免并发 apply_patch 死锁）；
 //! 3. 在锁内读取所有相关文件的当前内容，把 hunk 依次应用在内存状态上（同一文件的多个
 //!    hunk 看到前一个 hunk 的结果），生成 `new_content`；任何一步失败直接返回，磁盘未动；
@@ -76,9 +76,9 @@ use crate::index::streaming_parser::{
 };
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
-    LineRange, PriorReadStatus, ReadScope, ReadStateRegistry, effective_cwd,
-    file_changed_since_read_error, prior_read_verification_error, read_before_write_error,
-    read_not_text_error, sandbox_denied_error,
+    LineRange, PriorReadStatus, ReadScope, ReadStateRegistry, file_changed_since_read_error,
+    prior_read_verification_error, read_before_write_error, read_not_text_error,
+    sandbox_denied_error,
 };
 
 #[path = "apply_patch/operations.rs"]
@@ -105,7 +105,7 @@ pub const APPLY_PATCH_INSTRUCTIONS: &str = include_str!("prompts/apply_patch_ins
 /// 系统提示 Guidelines。
 pub const APPLY_PATCH_PROMPT_GUIDELINES: &[&str] = &[
     "Use apply_patch with a single patch containing *** Begin Patch ... *** End Patch for all file edits in one turn",
-    "Paths in the patch are relative to the current working directory unless absolute",
+    "Paths in the patch are relative to the project root unless absolute",
     "Include at least one context line (a line starting with a space) around each change when possible",
     "Use *** End of File when the change is anchored at the end of the file",
     "Do not combine apply_patch with edit for the same change; if a patch fails, re-read the file and regenerate the whole patch",
@@ -300,7 +300,7 @@ pub fn model_matches_pattern(pattern: &str, model: &str) -> bool {
 pub struct ApplyPatchToolOptions {
     /// 文件操作实现；默认本地文件系统。
     pub operations: Option<Arc<dyn ApplyPatchOperations>>,
-    /// 写入门禁使用的执行策略；`None` 时按执行期 cwd 从环境构造。
+    /// 写入门禁使用的执行策略；`None` 时按项目根从环境构造。
     pub execution_policy: Option<Arc<ExecutionPolicy>>,
     /// 写入门槛及写成功后更新使用的读记录表。
     pub read_state: Option<Arc<ReadStateRegistry>>,
@@ -385,7 +385,7 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
             if hunks.is_empty() {
                 return Ok(no_op_result());
             }
-            let cwd = effective_cwd(&ctx, &self.cwd);
+            let cwd = self.cwd.clone();
             let read_state = self.read_state.for_context(ctx.as_ref());
             let policy = self
                 .execution_policy

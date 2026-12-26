@@ -261,6 +261,7 @@ async fn collect_symlink_entries(
 }
 
 struct Collected {
+    search_path: PathBuf,
     candidates: Vec<FindMatch>,
     matched: usize,
     stderr: String,
@@ -412,6 +413,7 @@ async fn spawn_and_collect(
         }
     }
     Ok(Collected {
+        search_path: search_path.to_path_buf(),
         candidates: candidates.into_vec(),
         matched,
         stderr,
@@ -424,13 +426,13 @@ async fn finish_collected(
     execute: &FindExecute,
     program: &str,
     collected: Collected,
-    filtered: bool,
     signal: Option<&CancellationToken>,
     effective_limit: f64,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
     if collected.aborted || signal.is_some_and(CancellationToken::is_cancelled) {
         return Err(tool_error("Operation aborted"));
     }
+    let filtered = execute.options.path_filter.is_some();
     let stderr = kiana_json::js_string::js_trim(&collected.stderr);
     // `rg --files` 没有匹配文件时以退出码 1 结束且 stderr 为空，这是正常的空结果而非错误。
     let rg_no_match = program == "ripgrep" && collected.exit_code == Some(1) && stderr.is_empty();
@@ -447,6 +449,7 @@ async fn finish_collected(
     }
     execute
         .ordered_result(
+            &collected.search_path,
             collected.candidates,
             collected.matched,
             signal,
@@ -508,7 +511,7 @@ async fn run_fd(
         signal,
     )
     .await?;
-    finish_collected(execute, "fd", collected, filtered, signal, effective_limit).await
+    finish_collected(execute, "fd", collected, signal, effective_limit).await
 }
 
 fn full_path_glob(pattern: &str) -> String {
@@ -587,13 +590,5 @@ async fn run_rg_fallback(
         signal,
     )
     .await?;
-    finish_collected(
-        execute,
-        "ripgrep",
-        collected,
-        filtered,
-        signal,
-        effective_limit,
-    )
-    .await
+    finish_collected(execute, "ripgrep", collected, signal, effective_limit).await
 }

@@ -258,15 +258,19 @@ async fn fractional_offsets_that_hit_the_first_line_limit_throw_a_type_error() {
 }
 
 #[tokio::test]
-async fn read_uses_the_context_cwd() {
+async fn read_resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
-    fs::write(temp.path().join("ctx-cwd-read.txt"), "hello from ctx.cwd").expect("write");
-    let definition = create_read_tool_definition("/", None);
-    let ctx = TestContext::new(temp.path());
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir");
+    fs::write(project.join("ctx-cwd-read.txt"), "hello from project root").expect("write");
+    fs::write(sub.join("ctx-cwd-read.txt"), "hello from ctx.cwd").expect("write sub");
+    let definition = create_read_tool_definition(project.to_string_lossy(), None);
+    let ctx = TestContext::new(&sub);
     let result = execute(&definition, json!({ "path": "ctx-cwd-read.txt" }), &ctx)
         .await
         .expect("read");
-    assert_eq!(text_output(&result), "hello from ctx.cwd");
+    assert_eq!(text_output(&result), "hello from project root");
 }
 
 #[tokio::test]

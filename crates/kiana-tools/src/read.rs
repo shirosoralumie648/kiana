@@ -1142,7 +1142,7 @@ pub fn read_parameters_schema() -> JsonValue {
         "type": "object",
         "required": ["path"],
         "properties": {
-            "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
+            "path": { "type": "string", "description": "Path to the file to read (relative to the project root or absolute)" },
             "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
             "limit": { "type": "number", "description": "Maximum number of lines to read" },
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
@@ -1187,8 +1187,8 @@ fn json_schema_prefer() -> ConstrainedSampling {
 /// `ctx?.cwd || cwd`：占位上下文（TS 的 `ctx === undefined`）与空 cwd 都回落到工具 cwd。
 ///
 /// 必须先按指针识别占位实例（[`is_missing_tool_context`]）：它的 `cwd` 是**进程当前目录**
-/// 而不是空串，只看 `is_empty()` 会把“没有上下文”误判成“有上下文”。该函数被
-/// `read`/`bash`/`edit`/`find`/`grep`/`ls`/`write` 共用。
+/// 而不是空串，只看 `is_empty()` 会把“没有上下文”误判成“有上下文”。文件工具固定使用
+/// 构造时的项目根，只有 `bash` 仍通过该函数跟随会话 shell cwd。
 pub(crate) fn effective_cwd(ctx: &Arc<dyn ExtensionToolContextApi>, fallback: &str) -> String {
     if is_missing_tool_context(ctx) {
         return fallback.to_string();
@@ -1446,7 +1446,7 @@ impl ReadExecute {
         ctx: &Arc<dyn ExtensionToolContextApi>,
         signal: Option<&CancellationToken>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-        let cwd = effective_cwd(ctx, &self.cwd);
+        let cwd = self.cwd.clone();
         let read_state = self.read_state.for_context(ctx.as_ref());
         let path = input.path.as_str();
 
@@ -1810,7 +1810,7 @@ fn js_array_get<'a>(items: &'a [&'a str], index: f64) -> Option<&'a str> {
 /// `{ type: "json_schema", strict: "prefer" }`。渲染器来自
 /// `crate::renderers::read::read_renderers`。
 ///
-/// `cwd` 只在上下文缺失或为空时作为回退（`effective_cwd`）；`options` 为 `None`
+/// `cwd` 是项目根，`read` 始终相对它解析路径；`options` 为 `None`
 /// 时保留旧版无行号输出。
 pub fn create_read_tool_definition(
     cwd: impl Into<String>,

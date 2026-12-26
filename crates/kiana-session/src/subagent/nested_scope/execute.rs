@@ -32,8 +32,15 @@ impl NestedToolScope {
             args.clone(),
             self.shell_prefix.as_deref(),
         );
+        let cwd = crate::agent_session::Core::permission_shell_workdir(
+            tool_name,
+            builtin,
+            &permission_args,
+            &self.cwd,
+        )
+        .unwrap_or_else(|| self.cwd.clone());
         let request =
-            PermissionRequest::from_tool_call_with(tool_name, &permission_args, &self.cwd, builtin);
+            PermissionRequest::from_tool_call_with(tool_name, &permission_args, &cwd, builtin);
         match self.permissions.evaluate(&request) {
             SubagentPermissionDecision::Allow { .. } => {}
             SubagentPermissionDecision::Deny { reason } => {

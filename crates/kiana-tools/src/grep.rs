@@ -13,7 +13,7 @@
 //!    然后把 `params` 反序列化为 [`GrepToolInput`]；反序列化失败直接作为工具错误返回。
 //! 2. `run` 先调用 `ensure_tool_without_status("rg")` 解析可执行文件（本地没有时会尝试
 //!    下载）。返回 `None` → `ripgrep (rg) is not available and could not be downloaded`。
-//! 3. 解析搜索根：`ctx.cwd()` 优先（占位上下文或空 cwd 时回落到创建工具时的 `cwd`），
+//! 3. 解析搜索根：始终用创建工具时的 `cwd`（项目根），不跟随 `ctx.cwd()`；
 //!    `path` 缺省 `"."`，经 `resolve_to_cwd` 规范化；再用 [`GrepOperations::is_directory`]
 //!    判断它是目录还是单文件。该调用的**任何**错误都会变成 `Path not found: {path}`。
 //! 4. 拼 argv：固定 `--no-config --json --line-number --color=never --hidden --sort=path`，按需追加
@@ -26,7 +26,7 @@
 //!    这样通知里能写明还有多少条没给出。
 //! 6. 等待子进程退出：只接受 0（有匹配）与 1（无匹配），其余用 `errors::grep_error_message`
 //!    给出正则错误原因与改法，或在有 `path_filter` 时给出去除文件名的错误类别。
-//! 7. 匹配数为 0 → `No matches found`（成功结果）。否则格式化每条匹配，按 50 KiB 字节
+//! 7. 匹配数为 0 → `No matches found in {搜索目录}`（成功结果）。否则格式化每条匹配，按 50 KiB 字节
 //!    截断，最后拼 notices 与 `details`。
 //!
 //! # 输出契约
@@ -128,7 +128,7 @@ pub fn grep_parameters_schema() -> JsonValue {
         "required": ["pattern"],
         "properties": {
             "pattern": { "type": "string", "description": "Search pattern (regex or literal string)" },
-            "path": { "type": "string", "description": "Directory or file to search (default: current directory)" },
+            "path": { "type": "string", "description": "Directory or file to search (default: project root)" },
             "glob": { "type": "string", "description": "Filter files by glob pattern, e.g. '*.ts' or '**/*.spec.ts'" },
             "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
             "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
@@ -445,7 +445,7 @@ fn parse_event(line: &str) -> RgEvent {
 
 /// `grep` 的 `execute` 实现。
 struct GrepExecute {
-    /// 创建工具时绑定的工作目录；占位上下文或 `ctx.cwd()` 为空时作为回退值。
+    /// 创建工具时绑定的项目根；相对路径始终相对它解析，不跟随 `ctx.cwd()`。
     cwd: String,
     /// 自定义操作；`None` 时在 `run` 里构造 `LocalGrepOperations`。
     operations: Option<Arc<dyn GrepOperations>>,
@@ -483,12 +483,12 @@ impl GrepExecute {
     /// 执行一次 `grep`：解析 rg、拼参数、spawn、消费事件流、格式化与截断。
     ///
     /// 错误都是 [`AgentToolError`]（`message` 即模型可见文本）。成功的「无匹配」是
-    /// `No matches found` 文本，而不是错误；`details` 只在有通知时非 `Null`。
+    /// `No matches found in {搜索目录}` 文本，而不是错误；`details` 只在有通知时非 `Null`。
     async fn run(
         &self,
         input: GrepToolInput,
         signal: Option<&CancellationToken>,
-        ctx: &Arc<dyn ExtensionToolContextApi>,
+        _ctx: &Arc<dyn ExtensionToolContextApi>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
         // 阶段 1：解析 rg。`ensure_tool_without_status` 在工具缺失时会尝试下载，因此这里
         // 可能耗时；最终不可用只返回 None，统一映射成同一条错误。
@@ -509,15 +509,16 @@ impl GrepExecute {
             None
         };
         let path = input.path.as_deref().unwrap_or(".");
+        let cwd = self.cwd.clone();
         let search_path = if let Some(remote) = remote {
             remote
                 .resolve_path(path)
                 .await
                 .map_err(|error| tool_error(error.message))?
         } else {
-            let cwd = crate::read::effective_cwd(ctx, &self.cwd);
             resolve_to_cwd(path, &cwd)
         };
+        let search_display = crate::path_utils::display_path_relative_to(&search_path, &cwd);
         if self
             .path_filter
             .as_ref()
@@ -652,7 +653,7 @@ impl GrepExecute {
         }
         if match_count == 0.0 || (self.path_filter.is_some() && output_lines.is_empty()) {
             return Ok(AgentToolResult {
-                content: vec![text_block("No matches found")],
+                content: vec![text_block(format!("No matches found in {search_display}"))],
                 details: JsonValue::Null,
                 structured_content: None,
                 usage: None,

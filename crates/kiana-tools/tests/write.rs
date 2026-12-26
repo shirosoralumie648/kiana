@@ -36,10 +36,7 @@ async fn writes_file_contents_and_creates_parent_directories() {
     )
     .await
     .expect("write");
-    assert_eq!(
-        text_output(&result),
-        format!("Successfully wrote to {}", file.display())
-    );
+    assert_eq!(text_output(&result), "Successfully wrote to write-test.txt");
     assert_eq!(result.details, JsonValue::Null);
     assert_eq!(fs::read_to_string(&file).expect("read"), "Test content");
 
@@ -56,7 +53,7 @@ async fn writes_file_contents_and_creates_parent_directories() {
 }
 
 #[tokio::test]
-async fn success_text_uses_the_raw_path_argument() {
+async fn success_text_reports_the_path_relative_to_the_project_root() {
     let temp = TempDir::new().expect("temp");
     let definition = create_write_tool_definition(temp.path().to_string_lossy(), None);
     let ctx = TestContext::new(temp.path());
@@ -68,24 +65,45 @@ async fn success_text_uses_the_raw_path_argument() {
     .await
     .expect("write");
     assert_eq!(text_output(&result), "Successfully wrote to relative.txt");
+
+    let nested = temp.path().join("nested").join("dir").join("file.txt");
+    let result = execute(
+        &definition,
+        json!({ "path": nested.to_string_lossy(), "content": "nested" }),
+        &ctx,
+    )
+    .await
+    .expect("write nested");
+    assert_eq!(
+        text_output(&result),
+        "Successfully wrote to nested/dir/file.txt"
+    );
 }
 
 #[tokio::test]
-async fn write_uses_the_context_cwd() {
+async fn write_resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
-    let definition = create_write_tool_definition("/", None);
-    let ctx = TestContext::new(temp.path());
-    execute(
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir");
+    let definition = create_write_tool_definition(project.to_string_lossy(), None);
+    let ctx = TestContext::new(&sub);
+    let result = execute(
         &definition,
-        json!({ "path": "ctx-cwd-write.txt", "content": "written via ctx.cwd" }),
+        json!({ "path": "ctx-cwd-write.txt", "content": "written to project root" }),
         &ctx,
     )
     .await
     .expect("write");
     assert_eq!(
-        fs::read_to_string(temp.path().join("ctx-cwd-write.txt")).expect("read"),
-        "written via ctx.cwd"
+        text_output(&result),
+        "Successfully wrote to ctx-cwd-write.txt"
     );
+    assert_eq!(
+        fs::read_to_string(project.join("ctx-cwd-write.txt")).expect("read"),
+        "written to project root"
+    );
+    assert!(!sub.join("ctx-cwd-write.txt").exists());
 }
 
 #[tokio::test]
@@ -318,7 +336,7 @@ fn parameters_schema_is_verbatim() {
             "type": "object",
             "required": ["path", "content"],
             "properties": {
-                "path": { "type": "string", "description": "Path to the file to write (relative or absolute)" },
+                "path": { "type": "string", "description": "Path to the file to write (relative to the project root or absolute)" },
                 "content": { "type": "string", "description": "Content to write to the file" }
             }
         })

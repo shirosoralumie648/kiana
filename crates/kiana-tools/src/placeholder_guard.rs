@@ -347,7 +347,7 @@ pub(crate) async fn guarded_write_file(
         .unwrap_or_default())
 }
 
-/// 构造 `write` 成功结果（保留原始 `path` 参数与 diff fallback details，追加行数提示后缀）。
+/// 构造 `write` 成功结果（使用相对项目根的实际路径与 diff fallback details，追加行数提示后缀）。
 pub(crate) fn build_write_result(
     path: &str,
     fallback: Option<&'static str>,

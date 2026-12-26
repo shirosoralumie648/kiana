@@ -15,7 +15,7 @@ pub fn read_parameters() -> Value {
         "type": "object",
         "required": ["path"],
         "properties": {
-            "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
+            "path": { "type": "string", "description": "Path to the file to read (relative to the project root or absolute)" },
             "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
             "limit": { "type": "number", "description": "Maximum number of lines to read" },
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },

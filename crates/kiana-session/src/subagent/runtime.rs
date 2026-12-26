@@ -1168,12 +1168,15 @@ impl SubagentRuntime {
             args.clone(),
             self.parent.shell_command_prefix.as_deref(),
         );
-        let request = PermissionRequest::from_tool_call_with(
+        let cwd = crate::agent_session::Core::permission_shell_workdir(
             &call.name,
-            &permission_args,
-            self.parent.cwd.clone(),
             builtin,
-        );
+            &permission_args,
+            &self.parent.cwd,
+        )
+        .unwrap_or_else(|| self.parent.cwd.clone());
+        let request =
+            PermissionRequest::from_tool_call_with(&call.name, &permission_args, &cwd, builtin);
         if let SubagentPermissionDecision::Deny { reason } = self.permissions.evaluate(&request) {
             return Err(SubagentError::Agent { message: reason });
         }
@@ -1316,12 +1319,15 @@ impl SubagentRuntime {
             args.clone(),
             self.parent.shell_command_prefix.as_deref(),
         );
-        let request = PermissionRequest::from_tool_call_with(
+        let cwd = crate::agent_session::Core::permission_shell_workdir(
             tool_name,
-            &permission_args,
-            self.parent.cwd.clone(),
             builtin,
-        );
+            &permission_args,
+            &self.parent.cwd,
+        )
+        .unwrap_or_else(|| self.parent.cwd.clone());
+        let request =
+            PermissionRequest::from_tool_call_with(tool_name, &permission_args, &cwd, builtin);
         let approval = SubagentToolApproval::from(&self.options);
         let policy_approval = hook_ask.is_none();
         let approval_reason = match self.permissions.evaluate(&request) {

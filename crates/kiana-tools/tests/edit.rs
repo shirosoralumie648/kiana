@@ -1023,20 +1023,29 @@ fn prepare_edit_arguments_is_public() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn uses_the_context_cwd() {
+async fn resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
-    let file = temp.path().join("ctx-cwd-edit.txt");
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir");
+    let file = project.join("ctx-cwd-edit.txt");
     write(&file, "old text");
+    write(&sub.join("ctx-cwd-edit.txt"), "sub old text");
     record_read(&file);
-    let definition = create_edit_tool_definition("/", None);
-    execute(
+    let definition = create_edit_tool_definition(project.to_string_lossy(), None);
+    let result = execute(
         &definition,
         json!({ "path": "ctx-cwd-edit.txt", "edits": [{ "oldText": "old text", "newText": "new text" }] }),
-        &TestContext::new(temp.path()),
+        &TestContext::new(&sub),
     )
     .await
     .expect("edit");
+    assert_eq!(
+        text_output(&result),
+        "Successfully replaced 1 block(s) in ctx-cwd-edit.txt."
+    );
     assert_eq!(read(&file), "new text");
+    assert_eq!(read(&sub.join("ctx-cwd-edit.txt")), "sub old text");
 }
 
 #[tokio::test]

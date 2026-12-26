@@ -188,7 +188,7 @@ impl Snapshot {
             request: PermissionRequest::from_tool_call(
                 "bash",
                 params,
-                core.workspace_execution_cwd(),
+                core.permission_request_cwd("bash", true, params),
             ),
         })
     }

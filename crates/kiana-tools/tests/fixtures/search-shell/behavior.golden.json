@@ -10,7 +10,7 @@
     }
   },
   "grep_no_matches": {
-    "text": "No matches found",
+    "text": "No matches found in example.txt",
     "details": null
   },
   "grep_long_line": {

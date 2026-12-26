@@ -22,7 +22,7 @@ use super::{
 
 /// 判断结果是否可以在保护窗口内直接清除。
 ///
-/// - `grep` 的零结果：内容只有 “No matches found” 之类；
+/// - `grep` 的零结果：内容只有 “No matches found” 或 “No matches found in <目录>” 之类；
 /// - `wait` / `sleep` 的成功结果：短文本；
 /// - `details.useless == true`：工具自己声明。
 pub fn classify_useless(
@@ -43,6 +43,7 @@ pub fn classify_useless(
         let zero = lower.is_empty()
             || lower == "no matches found"
             || lower == "no matches found."
+            || lower.starts_with("no matches found in ")
             || lower == "no matches"
             || lower == "no matches."
             || lower == "found 0 matches"

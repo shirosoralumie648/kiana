@@ -248,7 +248,7 @@ async fn no_matches_is_a_successful_empty_result() {
     let temp = TempDir::new().expect("temp");
     let file = temp.path().join("example.txt");
     std::fs::write(&file, "first line\nmatch line\nlast line").expect("write");
-    let definition = grep_definition("/", None);
+    let definition = grep_definition(temp.path().to_string_lossy(), None);
     let result = with_fake_tool(
         "rg",
         FAKE_RG,
@@ -334,7 +334,7 @@ async fn passes_no_config_and_a_double_dash_before_the_pattern() {
     let config_file = temp.path().join("rg-config");
     std::fs::write(&config_file, "--fixed-strings\n").expect("write config");
 
-    let definition = grep_definition("/", None);
+    let definition = grep_definition(temp.path().to_string_lossy(), None);
     let result = with_fake_tool(
         "rg",
         FAKE_RG,
@@ -364,7 +364,7 @@ async fn passes_no_config_and_a_double_dash_before_the_pattern() {
         },
     )
     .await;
-    assert_eq!(text_output(&result), "No matches found");
+    assert_eq!(text_output(&result), "No matches found in target.txt");
 
     let argv: Vec<String> = std::fs::read_to_string(&argv_file)
         .expect("argv file")
@@ -597,23 +597,31 @@ async fn reports_the_50kb_limit_and_uses_max_safe_integer_for_max_lines() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn uses_ctx_cwd_when_provided() {
+async fn resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
-    let file = temp.path().join("ctx-cwd-grep.txt");
-    std::fs::write(&file, "match in ctx.cwd").expect("write");
-    let definition = grep_definition("/", None);
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir");
+    let file = project.join("ctx-cwd-grep.txt");
+    std::fs::write(&file, "match in project root").expect("write");
+    let argv_file = temp.path().join("argv.txt");
+    let definition = grep_definition(project.to_string_lossy(), None);
     let result = with_fake_tool(
         "rg",
         FAKE_RG,
         &[
             ("FAKE_RG_MODE", "match".to_string()),
             ("FAKE_RG_EVENT_PATH", file.to_string_lossy().into_owned()),
+            (
+                "FAKE_RG_ARGV_FILE",
+                argv_file.to_string_lossy().into_owned(),
+            ),
         ],
         || async {
             execute(
                 &definition,
                 json!({ "pattern": "match" }),
-                &TestContext::new(temp.path()),
+                &TestContext::new(&sub),
             )
             .await
             .expect("execute")
@@ -624,6 +632,15 @@ async fn uses_ctx_cwd_when_provided() {
         text_output(&result).contains("ctx-cwd-grep.txt:2: match line"),
         "output: {}",
         text_output(&result)
+    );
+    let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+        .expect("argv file")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        argv.last().map(String::as_str),
+        Some(project.to_string_lossy().as_ref())
     );
 }
 

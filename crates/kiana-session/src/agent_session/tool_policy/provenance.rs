@@ -86,6 +86,22 @@ impl Core {
         tracker
     }
 
+    /// 溯源跟踪器使用的工作目录：内建文件工具和 `powershell` 固定项目根，
+    /// `bash` 按本次 `workdir` 或持久 cwd，其他工具保持原有会话目录。
+    fn provenance_workdir_for(&self, tool_name: &str, args: &JsonValue) -> PathBuf {
+        let builtin = self.tool_is_builtin(tool_name);
+        let project_root = self.permission_project_root();
+        if let Some(workdir) =
+            Self::permission_shell_workdir(tool_name, builtin, args, &project_root)
+        {
+            return workdir;
+        }
+        if builtin && tool_name != "bash" {
+            return project_root;
+        }
+        self.bash_cwd_for_spawn()
+    }
+
     /// 工具执行前的溯源快照钩子（远程工具不扫描本地目录）。
     pub(super) async fn begin_tool_provenance(
         &self,
@@ -96,7 +112,7 @@ impl Core {
         if self.remote_tools.is_some() && self.tool_is_builtin(&context.tool_call.name) {
             return;
         }
-        let workdir = self.bash_cwd_for_spawn();
+        let workdir = self.provenance_workdir_for(&context.tool_call.name, &context.args.get());
         let tracker = self.provenance_tracker_for(&workdir);
         let identity = self.host_provenance_context(
             &context.tool_call.name,
@@ -172,7 +188,7 @@ impl Core {
             return;
         };
         let output = tool_result_text(&context.result.content);
-        let workdir = self.bash_cwd_for_spawn();
+        let workdir = self.provenance_workdir_for(&context.tool_call.name, &context.args);
         continuity.record_execution_with_receipt(
             &context.tool_call.name,
             context.args.clone(),

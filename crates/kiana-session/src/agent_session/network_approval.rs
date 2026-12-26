@@ -470,7 +470,8 @@ pub(in crate::agent_session) fn network_grant_manager(
     }
     let manager = core.sandbox_manager()?;
     let engine = lock(&core.permissions).clone()?;
-    let cwd = core.bash_cwd_for_spawn();
+    let cwd = Core::permission_shell_workdir("bash", true, params, &core.permission_project_root())
+        .unwrap_or_else(|| core.bash_cwd_for_spawn());
     let request = PermissionRequest::from_tool_call("bash", params, cwd);
     refresh_project_domains(core, &engine);
     granted_manager(&manager, &engine, tool_call_id, &request)

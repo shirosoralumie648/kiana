@@ -3,14 +3,13 @@ use super::*;
 pub(super) async fn resolve_directory(
     operations: &dyn LsOperations,
     path: Option<&str>,
-    ctx: &Arc<dyn ExtensionToolContextApi>,
-    fallback: &str,
+    cwd: &str,
 ) -> Result<PathBuf, AgentToolError> {
     let path = path.unwrap_or(".");
     if let Some(remote) = operations.remote() {
         remote.resolve_path(path).await.map_err(operation_error)
     } else {
-        Ok(resolve_to_cwd(path, &effective_cwd(ctx, fallback)))
+        Ok(resolve_to_cwd(path, cwd))
     }
 }
 
