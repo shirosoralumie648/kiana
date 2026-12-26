@@ -120,8 +120,7 @@ impl Core {
             continuity_disabled,
             telemetry: telemetry_override,
         } = config;
-        let (config_layers, effective_config, config_profile) =
-            settings_manager.resolved_with_layers();
+        let (layers, effective_config, profile) = settings_manager.resolved_with_layers();
         Self::check_policy_version(&settings_manager).map_err(|error| error.to_string())?;
         let memory_resolution = resolve_session_memory_resolution(
             &settings_manager,
@@ -263,8 +262,8 @@ impl Core {
         // 权限选项。
         let effective_env = effective_env.unwrap_or_else(|| {
             Arc::new(EffectiveEnv::from_layers(
-                &config_layers,
-                config_profile.as_ref().map(|(_, source)| *source),
+                &layers,
+                profile.as_ref().map(|(_, source)| *source),
                 &EnvSnapshot::from_process(),
             ))
         });
@@ -331,7 +330,7 @@ impl Core {
         }
         let sandbox_override = SandboxSessionOverride::default();
         let resolve_sandbox = sandbox_config::deferred_host_resolver(
-            config_layers.clone(),
+            layers.clone(),
             permissions.clone(),
             cwd.clone(),
             sandbox_override.clone(),
@@ -387,7 +386,7 @@ impl Core {
         let event_listeners = Arc::new(Mutex::new(Vec::new()));
         let hook_audit = Arc::new(SessionHookAudit::new());
         let (hook_runner, hook_diagnostics) = build_hook_runner(
-            &config_layers,
+            &layers,
             &effective_config,
             &settings_manager,
             &cwd,
@@ -455,7 +454,7 @@ impl Core {
             external_permission_handler: Mutex::new(None),
             additional_writable_roots: Mutex::new(Vec::new()),
             additional_readable_paths: Mutex::new(Vec::new()),
-            workspace_config_layers: Mutex::new(config_layers),
+            workspace_config_layers: Mutex::new(layers),
             effective_env,
             workspace_edit_lock: Mutex::new(()),
             memory: Mutex::new(memory),
@@ -489,7 +488,7 @@ impl Core {
             sandbox_resolution: Mutex::new(sandbox_resolution),
             sandbox_override: Mutex::new(sandbox_override),
             config_snapshot: Mutex::new(config_snapshot),
-            config_profile,
+            profile,
             config_diagnostics_tail,
             config_watch_cancel: CancellationToken::new(),
             extension_mode: Mutex::new(ExtensionMode::Print),

@@ -742,10 +742,8 @@ pub use setup::session_config_diagnostics;
 pub(crate) use setup::{
     PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
 };
-use setup::{
-    PendingRecoveryAttachment, SessionHookAudit, output_language_from,
-    wrap_stream_with_session_policy,
-};
+use setup::{PendingRecoveryAttachment, SessionHookAudit};
+use setup::{output_language_from, wrap_stream_with_session_policy};
 
 mod accessors;
 mod agent_events;
