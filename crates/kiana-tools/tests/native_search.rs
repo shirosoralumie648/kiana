@@ -151,6 +151,8 @@ mod issue_418 {
             "sub/deep/d.ts",
             "sub/note.txt",
             "read.me.json",
+            "UPPER.TS",
+            "Mixed.Ts",
             "ignored.ts",
             "node_modules/pkg/skip.ts",
         ] {
@@ -165,7 +167,7 @@ mod issue_418 {
         let ctx = TestContext::new(root);
 
         for sort in [FindSortOrder::Path, FindSortOrder::Mtime] {
-            for pattern in ["*.ts", "*.json", "sub/*.ts"] {
+            for pattern in ["*.ts", "*.TS", "*.json", "sub/*.ts"] {
                 for limit in [100, 2] {
                     let mut results = Vec::new();
                     for env in [&with_fd_env, &no_fd_env, &no_fd_env] {
@@ -194,6 +196,15 @@ mod issue_418 {
                         results[1], results[2],
                         "repeated rg fallback runs differ for pattern={pattern} sort={sort:?}"
                     );
+                    if limit == 100 {
+                        // smart-case：`*.ts` 匹配 UPPER.TS，而含大写的 `*.TS` 不匹配小写扩展名。
+                        assert_eq!(
+                            results[1].0.contains("UPPER.TS"),
+                            pattern == "*.ts" || pattern == "*.TS",
+                            "UPPER.TS expectation for pattern={pattern}: {}",
+                            results[1].0
+                        );
+                    }
                 }
             }
         }

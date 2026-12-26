@@ -26,8 +26,10 @@
 //! 5. 读 stdout 用 `LossyLines`（Node readline 语义）；stderr 由独立任务读空，避免
 //!    子进程写满管道阻塞。stdout 读完后才 `wait()` 收退出码；取消时 `start_kill`
 //!    并继续等到 `wait()` 返回，保证回收子进程。
-//! 6. 退出码非 0 且 stdout 为空时返回错误；stdout 非空时保留结果。随后每行去掉行尾
-//!    `\r`、做 JS `trim`、跳过空行、相对化。
+//! 6. 没有匹配项且退出码非 0 时返回错误（`rg --files` 退出码 1 且 stderr 为空视为
+//!    正常的空结果，返回 `No files found matching pattern`）。随后每行去掉行尾
+//!    `\r`、做 JS `trim`、跳过空行、相对化。回退分支的 glob 匹配与 `fd` 默认一致采用
+//!    smart-case（模式不含大写字母时不区分大小写）。
 //! 7. 私有函数 `build_result` 用 `truncate_head`（行数上限为 `MAX_SAFE_INTEGER`，
 //!    字节上限取默认 50 KiB）截断，拼出 notices 与 details。
 //!

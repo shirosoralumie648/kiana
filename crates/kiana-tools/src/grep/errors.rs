@@ -19,7 +19,7 @@ pub(super) fn grep_error_message(
     } else {
         format!("ripgrep exited with code {}", js_exit_code(exit_code))
     };
-    if let Some(regex_message) = regex_error_message(trimmed) {
+    if let Some(regex_message) = regex_error_message(trimmed, filtered) {
         return format!("{prefix}: {regex_message}");
     }
     if !filtered {
@@ -47,29 +47,69 @@ fn non_regex_category(stderr: &str) -> &'static str {
     }
 }
 
+/// 操作系统/文件访问错误特征：出现这些片段说明 stderr 可能混有文件名，不能当正则诊断回显。
+const OS_ERROR_MARKERS: &[&str] = &[
+    "Permission denied",
+    "os error",
+    "No such file",
+    "IO error",
+    "Operation not permitted",
+    "Is a directory",
+    "Not a directory",
+    "Input/output error",
+    "Too many levels of symbolic links",
+    "Read-only file system",
+];
+
 /// 从 stderr 中提取 ripgrep 正则错误的原因与对应改法；非正则错误返回 `None`。
 ///
-/// 只取 `error: ...` 行或 `the literal ... is not allowed in a regex` 行作为原因，
-/// 这两行只描述正则本身，不含磁盘上的文件名或路径。
-fn regex_error_message(stderr: &str) -> Option<String> {
-    let multiline = stderr.contains("the literal \"\\n\" is not allowed in a regex");
-    let mut reason = None;
+/// 只取 `error: ...` 行或 `the literal ... is not allowed in a regex` 行作为原因。
+/// `filtered` 为真时文件名可能含换行并伪造 `error:` 或 `rg: regex parse error:`，因此额外要求：
+/// 全文不含 OS/IO 错误特征、所有 `rg:` 行只能是正则解析头或 literal 诊断，且 `error:` 原因行
+/// 必须出现在正则解析头之后；不满足就返回 `None`，交由调用方走脱敏分类。
+fn regex_error_message(stderr: &str, filtered: bool) -> Option<String> {
+    if filtered
+        && OS_ERROR_MARKERS
+            .iter()
+            .any(|marker| stderr.contains(marker))
+    {
+        return None;
+    }
+    let mut multiline =
+        !filtered && stderr.contains("the literal \"\\n\" is not allowed in a regex");
     let mut has_parse_error = multiline;
+    let mut in_parse_block = false;
+    let mut reason = None;
     for line in stderr.lines() {
         let line = line.trim();
         if line.starts_with("rg: regex parse error:") || line.starts_with("regex parse error:") {
             has_parse_error = true;
+            in_parse_block = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("rg: ") {
+            if rest.starts_with("the literal ") && rest.ends_with("is not allowed in a regex") {
+                if rest.contains("\"\\n\"") {
+                    multiline = true;
+                }
+                has_parse_error = true;
+                reason = Some(rest.to_string());
+                continue;
+            }
+            if filtered {
+                return None;
+            }
+        } else if filtered && line.starts_with("rg:") {
+            return None;
         }
         if let Some(rest) = line.strip_prefix("error:") {
             let text = rest.trim();
             if !text.is_empty() {
+                if filtered && !in_parse_block {
+                    return None;
+                }
                 has_parse_error = true;
                 reason = Some(text.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("rg: ") {
-            if rest.starts_with("the literal ") && rest.ends_with("is not allowed in a regex") {
-                has_parse_error = true;
-                reason = Some(rest.to_string());
             }
         }
     }

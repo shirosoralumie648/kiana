@@ -253,8 +253,10 @@ async fn finish_collected(
     if collected.aborted || signal.is_some_and(CancellationToken::is_cancelled) {
         return Err(tool_error("Operation aborted"));
     }
-    if collected.matched == 0 && collected.exit_code != Some(0) {
-        let stderr = kiana_json::js_string::js_trim(&collected.stderr);
+    let stderr = kiana_json::js_string::js_trim(&collected.stderr);
+    // `rg --files` 没有匹配文件时以退出码 1 结束且 stderr 为空，这是正常的空结果而非错误。
+    let rg_no_match = program == "ripgrep" && collected.exit_code == Some(1) && stderr.is_empty();
+    if collected.matched == 0 && collected.exit_code != Some(0) && !rg_no_match {
         let error_message = if !filtered && !stderr.is_empty() {
             stderr.to_string()
         } else {
@@ -350,6 +352,12 @@ async fn run_rg_fallback(
     } else {
         input.pattern.clone()
     };
+    // Find 工具不暴露 `-s`/`-i` 参数；与 fd 默认 smart-case 保持一致：模式含大写字母时
+    // 区分大小写，否则不区分。必须在 add 之前设置，case_insensitive 只影响之后加入的 glob。
+    let case_insensitive = !input.pattern.chars().any(char::is_uppercase);
+    builder
+        .case_insensitive(case_insensitive)
+        .map_err(|error| tool_error(format!("Invalid glob pattern: {error}")))?;
     builder
         .add(&glob)
         .map_err(|error| tool_error(format!("Invalid glob pattern: {error}")))?;

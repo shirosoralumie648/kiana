@@ -813,7 +813,7 @@ for arg in "$@"; do
 done
 last="$prev"
 case "$pattern" in
-  *.ts) printf '%s\n' "$last/b.txt" "$last/sub/c.ts" "$last/a.ts" ;;
+  *.ts) printf '%s\n' "$last/sub/c.ts" "$last/a.ts" ;;
   *.txt) printf '%s\n' "$last/b.txt" ;;
 esac
 "#;
@@ -911,5 +911,169 @@ esac
             text.starts_with("a.ts\n\n[1 results limit reached"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn ripgrep_fallback_treats_exit_one_without_stderr_as_empty_result_only() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+
+        let empty_rg_bin = root.join("bin-empty-rg");
+        write_bin(&empty_rg_bin, "rg", "#!/bin/sh\nexit 1\n");
+
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(root);
+        let rg_def = find_with_tools_env(root, &empty_rg_bin);
+        let result = execute(&rg_def, json!({ "pattern": "*.ts" }), &ctx)
+            .await
+            .expect("ripgrep exit 1 with empty stderr means no files found");
+        assert_eq!(text_output(&result), "No files found matching pattern");
+        assert_eq!(result.details, json!(null));
+
+        // 路径过滤开启时同样按空结果处理。
+        let filtered_def = create_find_tool_definition(
+            root.to_string_lossy(),
+            Some(FindToolOptions {
+                sort: FindSortOrder::Path,
+                path_filter: Some(Arc::new(|_: &Path| true)),
+                tools_env: Some(ToolsManagerEnv {
+                    bin_dir: Some(empty_rg_bin.clone()),
+                    command_exists: Some(Arc::new(|_| false)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        let filtered_result = execute(&filtered_def, json!({ "pattern": "*.ts" }), &ctx)
+            .await
+            .expect("filtered rg exit 1 with empty stderr is also an empty result");
+        assert_eq!(
+            text_output(&filtered_result),
+            "No files found matching pattern"
+        );
+
+        // fd 退出码 1 即使 stderr 为空仍然报错，不能跟着放宽。
+        let fd_bin = root.join("bin-fd-exit1");
+        write_bin(&fd_bin, "fd", "#!/bin/sh\nexit 1\n");
+        write_bin(&fd_bin, "rg", "#!/bin/sh\nexit 1\n");
+        let fd_def = find_with_tools_env(root, &fd_bin);
+        let fd_error = execute(&fd_def, json!({ "pattern": "*.ts" }), &ctx)
+            .await
+            .expect_err("fd exit 1 must still fail");
+        assert!(
+            fd_error.message.contains("exited with code 1"),
+            "{fd_error}"
+        );
+
+        // rg 退出码 1 但 stderr 有错误内容时仍然报错。
+        let noisy_rg_bin = root.join("bin-noisy-rg");
+        write_bin(
+            &noisy_rg_bin,
+            "rg",
+            "#!/bin/sh\nprintf 'some ripgrep failure\\n' >&2\nexit 1\n",
+        );
+        let noisy_def = find_with_tools_env(root, &noisy_rg_bin);
+        let noisy_error = execute(&noisy_def, json!({ "pattern": "*.ts" }), &ctx)
+            .await
+            .expect_err("rg exit 1 with stderr must still fail");
+        assert!(
+            noisy_error.message.contains("some ripgrep failure"),
+            "{noisy_error}"
+        );
+
+        // rg 退出码 2（真正错误）必须报错。
+        let broken_rg_bin = root.join("bin-broken-rg");
+        write_bin(
+            &broken_rg_bin,
+            "rg",
+            "#!/bin/sh\nprintf 'rg: /private/broken: Permission denied (os error 13)\\n' >&2\nexit 2\n",
+        );
+        let broken_def = find_with_tools_env(root, &broken_rg_bin);
+        let broken_error = execute(&broken_def, json!({ "pattern": "*.ts" }), &ctx)
+            .await
+            .expect_err("rg exit 2 must fail");
+        assert!(
+            broken_error.message.contains("Permission denied"),
+            "{broken_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ripgrep_fallback_uses_fd_smart_case_rules() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        for dir in ["", "sub", ".git"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let all_files = [
+            "UPPER.TS",
+            "lower.ts",
+            "Mixed.Ts",
+            "note.txt",
+            "sub/DEEP.TS",
+            "sub/inner.ts",
+            ".git/config",
+        ];
+        for file in all_files {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+
+        // rg 只负责列出文件，glob 过滤在本地 Override 完成。
+        let rg_script = format!(
+            "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' {}\n",
+            all_files
+                .iter()
+                .map(|file| format!("\"$last/{file}\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        // 与真实 fd 输出一致的假 fd（已用 fd 10.5.1 核对）。
+        let fd_script = r#"#!/bin/sh
+for last; do :; done
+prev=""
+pattern=""
+for arg in "$@"; do
+  pattern="$prev"
+  prev="$arg"
+done
+case "$pattern" in
+  "*.ts") printf '%s\n' "$last/UPPER.TS" "$last/lower.ts" "$last/Mixed.Ts" "$last/sub/DEEP.TS" "$last/sub/inner.ts" ;;
+  "*.TS") printf '%s\n' "$last/UPPER.TS" "$last/sub/DEEP.TS" ;;
+  "**/sub/*.ts") printf '%s\n' "$last/sub/DEEP.TS" "$last/sub/inner.ts" ;;
+esac
+"#;
+        let rg_only_bin = root.join("bin-rg-only");
+        write_bin(&rg_only_bin, "rg", &rg_script);
+        let both_bin = root.join("bin-both");
+        write_bin(&both_bin, "fd", fd_script);
+        write_bin(&both_bin, "rg", &rg_script);
+
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(root);
+        let fd_def = find_with_tools_env(root, &both_bin);
+        let rg_def = find_with_tools_env(root, &rg_only_bin);
+
+        for (pattern, expected) in [
+            (
+                "*.ts",
+                "Mixed.Ts\nUPPER.TS\nlower.ts\nsub/DEEP.TS\nsub/inner.ts",
+            ),
+            ("*.TS", "UPPER.TS\nsub/DEEP.TS"),
+            ("sub/*.ts", "sub/DEEP.TS\nsub/inner.ts"),
+        ] {
+            let rg_out = text_output(
+                &execute(&rg_def, json!({ "pattern": pattern }), &ctx)
+                    .await
+                    .unwrap(),
+            );
+            let fd_out = text_output(
+                &execute(&fd_def, json!({ "pattern": pattern }), &ctx)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(rg_out, expected, "pattern={pattern}");
+            assert_eq!(fd_out, expected, "fd fixture pattern={pattern}");
+        }
     }
 }

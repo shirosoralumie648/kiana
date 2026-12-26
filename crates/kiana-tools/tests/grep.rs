@@ -1158,6 +1158,117 @@ exit 1
     }
 
     #[tokio::test]
+    async fn newline_filenames_cannot_spoof_regex_diagnostics_with_path_filter() {
+        let script = r#"#!/bin/sh
+mode="$W418_MODE"
+case "$mode" in
+  newline-error-line)
+    printf 'rg: /srv/workspace/blocked\nerror: hidden-name.txt: Permission denied (os error 13)\n' >&2
+    exit 2 ;;
+  spoofed-header-with-io)
+    printf 'rg: /srv/workspace/blocked\nrg: regex parse error:\n    (?:x)\nerror: hidden-name.txt: Permission denied (os error 13)\n' >&2
+    exit 2 ;;
+  spoofed-header-no-io-text)
+    printf 'rg: /srv/workspace/blocked\nrg: regex parse error:\n    (?:x)\nerror: hidden-name.txt\n' >&2
+    exit 2 ;;
+  missing-newline-file)
+    printf 'rg: /srv/workspace/blocked\nerror: hidden-name.txt: No such file or directory (os error 2)\n' >&2
+    exit 2 ;;
+  bare-error-no-header)
+    printf 'error: hidden-name.txt\n' >&2
+    exit 2 ;;
+  real-unclosed)
+    printf 'rg: regex parse error:\n    (?:foo()\n       ^\nerror: unclosed group\n' >&2
+    exit 2 ;;
+esac
+exit 1
+"#;
+        let temp = TempDir::new().unwrap();
+        let (_guard, rg_path, filtered_def) = fake_rg_definition(temp.path(), script, true);
+        let (_unfiltered_guard, _unfiltered_rg, unfiltered_def) =
+            fake_rg_definition(temp.path(), script, false);
+        let _offline = OfflineOverride::enable();
+        let ctx = TestContext::new(temp.path());
+
+        for (mode, category) in [
+            ("newline-error-line", "permission denied; file paths hidden"),
+            (
+                "spoofed-header-with-io",
+                "permission denied; file paths hidden",
+            ),
+            ("spoofed-header-no-io-text", "file paths hidden"),
+            (
+                "missing-newline-file",
+                "file or directory not found; file paths hidden",
+            ),
+            ("bare-error-no-header", "file paths hidden"),
+        ] {
+            write_mode(&rg_path, script, mode);
+            let error = execute(&filtered_def, json!({ "pattern": "foo" }), &ctx)
+                .await
+                .expect_err("rg exits 2");
+            assert!(
+                error.message.contains("ripgrep exited with code 2"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains(category),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("regex error"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("hidden-name"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("/srv/"),
+                "mode={mode}: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("blocked"),
+                "mode={mode}: {}",
+                error.message
+            );
+        }
+
+        // 真正的正则语法错误即使开启路径过滤也仍然给出原因与提示。
+        write_mode(&rg_path, script, "real-unclosed");
+        let error = execute(&filtered_def, json!({ "pattern": "foo(" }), &ctx)
+            .await
+            .expect_err("rg exits 2");
+        assert!(
+            error.message.contains("unclosed group"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("literal"), "{}", error.message);
+        assert!(
+            !error.message.contains("file paths hidden"),
+            "{}",
+            error.message
+        );
+
+        // 未开启路径过滤时保持原有行为（直接回显 stderr）。
+        write_mode(&rg_path, script, "bare-error-no-header");
+        let error = execute(&unfiltered_def, json!({ "pattern": "foo(" }), &ctx)
+            .await
+            .expect_err("rg exits 2");
+        assert!(
+            error.message.contains("hidden-name.txt"),
+            "unfiltered stderr is preserved: {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
     async fn argv_sorts_by_path_and_limit_notice_counts_unshown_matches() {
         let script = r#"#!/bin/sh
 for arg in "$@"; do last="$arg"; done

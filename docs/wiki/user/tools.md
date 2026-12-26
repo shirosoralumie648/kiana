@@ -277,7 +277,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 - 遵守 `.gitignore`（Git 仓库外同样生效）。
 - 结果按文件路径固定排序（传给 `rg --sort=path`），同一搜索多次运行的结果和顺序一致。输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断，并提示用 `read` 查看完整行。
 - 达到匹配数 `limit` 后继续统计剩余匹配：能确认总数时，通知末尾会写明还有多少条没给出（例如 `; 12 more matches not shown`）；远端搜索提前停止、总数未知时保持原提示。
-- 正则写错（如未闭合分组）时，错误里给出 `rg` 的具体原因和改法：搜字面文本设 `literal: true`；不支持前后查找（look-around）时提示改写模式并配合 `read` 核对；匹配跨行换行符时报按行搜索的限制，并提示先搜其中一行再用 `read` 读相邻行。被路径规则隐藏的文件名不会出现在任何错误里；非正则错误在启用路径过滤时只报错误类别（如 glob 无效、权限不足、路径不存在）。
+- 正则写错（如未闭合分组）时，错误里给出 `rg` 的具体原因和改法：搜字面文本设 `literal: true`；不支持前后查找（look-around）时提示改写模式并配合 `read` 核对；匹配跨行换行符时报按行搜索的限制，并提示先搜其中一行再用 `read` 读相邻行。被路径规则隐藏的文件名不会出现在任何错误里；非正则错误在启用路径过滤时只报错误类别（如 glob 无效、权限不足、路径不存在），文件名里伪造的 `error:` 或 `rg: regex parse error:` 行不会被当作正则诊断回显。
 - 默认实现调用 `rg`（ripgrep）。本地找不到时会尝试下载；仍不可用则报 `ripgrep (rg) is not available and could not be downloaded`。
 
 ### find
@@ -294,7 +294,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 - 默认按修改时间倒序返回，mtime 相同时按路径排序。`tools.find.sort` 支持 `mtime`（默认）和 `path`（路径顺序）。
 - `tools.find.maxScanEntries` 默认是 10000，用于限制 mtime 排序前收集的匹配项。超过阈值时退回按路径排序并给出提示。提高调用的 `limit` 可扩大候选收集范围。
 - 排序后应用 `limit`（默认 1000），文本输出另受 50 KiB 上限限制。
-- 默认实现优先调用 `fd`（本地找不到时尝试下载）。没有 `fd` 时自动改用 `rg`（ripgrep）列文件（`rg --files`，遵守 `.gitignore` 并排除 `.git` 内部文件），再按文件名 glob 匹配，忽略规则与排序、截断结果同 `fd` 一致；有 `fd` 和只有 `rg` 两种环境下同一 glob 的结果相同。
+- 默认实现优先调用 `fd`（本地找不到时尝试下载）。没有 `fd` 时自动改用 `rg`（ripgrep）列文件（`rg --files`，遵守 `.gitignore` 并排除 `.git` 内部文件），再按文件名 glob 匹配，忽略规则与排序、截断结果同 `fd` 一致；大小写规则也与 `fd` 默认一致（模式不含大写字母时大小写不敏感，含大写字母时大小写敏感）；没有匹配文件时返回 `No files found matching pattern`（`rg` 此时退出码为 1、stderr 为空，不当作错误）。有 `fd` 和只有 `rg` 两种环境下同一 glob 的结果相同。
 - `fd` 和 `rg` 都没有（且无法下载）时，错误里给出安装方法（如 `apt install fd-find ripgrep`、`brew install fd ripgrep`、`cargo install fd-find ripgrep`）并提示可以先使用 `ls` 工具列目录。
 
 **迁移**　旧脚本若依赖路径顺序，设置 `"tools": {"find": {"sort": "path"}}`。默认改为 mtime 倒序后，即使 glob 和 `limit` 相同，第一页也可能含不同文件。
