@@ -213,7 +213,6 @@ impl Dialog {
         };
         Some((action, None))
     }
-
     fn q(&self) -> &Value {
         &self.questions[self.index]
     }
@@ -234,7 +233,6 @@ impl Dialog {
             || self.feedback
             || (self.selected >= self.options().len() && self.action.is_none())
     }
-
     fn toggle(&mut self) {
         if self.checked.contains(&self.selected) {
             self.checked.retain(|i| *i != self.selected)
@@ -245,21 +243,17 @@ impl Dialog {
     pub(super) fn key(&mut self, key: &str, rows: usize) -> Option<Value> {
         self.key_at(key, rows, Instant::now())
     }
-
-    /// 是否为当前会话的工具审批卡（Esc 在审批卡上等于直接拒绝）。
-    /// Worker 派工审批属于另一个会话，不在这里当作当前轮被拒绝。
+    /// 当前会话的工具审批卡（Esc 直接拒绝）；Worker 派工审批不算。
     pub(super) fn is_approval(&self) -> bool {
         self.action.is_some() && !self.worker
     }
-
     pub(super) fn key_at(&mut self, key: &str, rows: usize, now: Instant) -> Option<Value> {
         let is = |s| matches_key(key, s);
         if is("ctrl+c") {
             return Some(json!({"id":self.id,"error":{"message":"cancelled"}}));
         }
         if is("escape") {
-            // 审批卡上 Esc 是直接拒绝（不写理由），让本轮停下并把输入框还给用户；
-            // 其他对话框保留原来的取消语义。
+            // 审批卡上 Esc 是直接拒绝（不写理由），其他对话框保留取消语义。
             if self.action.is_some() {
                 return Some(json!({"id":self.id,"result":{"decision":"decline"}}));
             }
@@ -281,8 +275,7 @@ impl Dialog {
                 && self.preview_overflow
                 && !self.preview_full
             {
-                // 首屏只是按块压缩的概览，翻页后从完整内容的第一行开始，
-                // 之后每次按可见高度前进，保证能翻到完整内容的每一页。
+                // 首屏是按块压缩的概览，翻页后从完整内容第一行起按可见高度前进。
                 self.preview_full = true;
                 self.scroll = 0;
             } else {
@@ -305,7 +298,6 @@ impl Dialog {
         }
         None
     }
-
     fn advance(&mut self) -> Option<Value> {
         let mut values = Vec::new();
         for &i in &self.checked {
@@ -333,7 +325,6 @@ impl Dialog {
         self.scroll = 0;
         None
     }
-
     fn list(&self) -> Vec<Choice> {
         let mut choices = self
             .options()
@@ -369,7 +360,6 @@ impl Dialog {
         }
         choices
     }
-
     fn body(&self, t: Theme, w: usize, choices: &[Choice], preview: &[String]) -> Vec<String> {
         let mut body = vec![];
         if let Some((_, cwd, operation)) = &self.action {
@@ -463,7 +453,6 @@ impl Dialog {
             Vec::new(),
         )
     }
-
     fn heading(&self, t: Theme, w: usize, pending: usize) -> Vec<String> {
         let title = self
             .action

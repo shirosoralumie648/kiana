@@ -74,7 +74,10 @@ impl Feed {
             if block.is_empty() {
                 continue;
             }
-            let tool = matches!(row, Entry::Tool(_) | Entry::Group(_) | Entry::Thinking(_));
+            let tool = matches!(
+                row,
+                Entry::Tool(_) | Entry::Group(_) | Entry::Thinking(_) | Entry::Bash(_)
+            );
             if total > 0 && !(after_tool && tool) {
                 block.push(String::new())
             }
@@ -252,6 +255,7 @@ impl Feed {
                 ));
             }
             Entry::Tool(item) => self.render_tool(item, t, w, &mut lines, self.open(id)),
+            Entry::Bash(entry) => return entry.render(t, w, self.open(id)),
         }
         lines
     }

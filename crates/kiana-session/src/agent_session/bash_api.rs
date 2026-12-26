@@ -18,6 +18,22 @@ impl AgentSession {
     /// 扩展 `user_bash` 返回 `Result` 时命令由扩展自行执行，但用户输入不能绕过
     /// 凭据安全地板与权限引擎。返回拒绝原因时调用方必须不执行命令。
     pub async fn bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.bash_permission_refusal_for(command, false).await
+    }
+
+    /// 用户亲手输入的 bash（`!cmd` / `userInitiated` RPC）的权限检查入口。
+    ///
+    /// 与 [`Self::bash_permission_refusal`] 共用安全地板、沙箱与显式 `Deny`；
+    /// 用户主动输入的 `Ask` 直接放行，不再要求审批。
+    pub async fn user_bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.bash_permission_refusal_for(command, true).await
+    }
+
+    async fn bash_permission_refusal_for(
+        &self,
+        command: &str,
+        user_initiated: bool,
+    ) -> Option<String> {
         // 检查与 `execute_bash` 相同的实际执行文本：`shellCommandPrefix` 里的命令
         // 同样会被运行，扩展自行执行 `user_bash` 的分支也不能绕过它。
         let prefix = self.core.settings_manager.get_shell_command_prefix();
@@ -26,7 +42,11 @@ impl AgentSession {
             _ => command.to_string(),
         };
         let cwd = self.core.bash_cwd_for_spawn();
-        self.core.bash_refusal(&resolved, &cwd).await
+        if user_initiated {
+            self.core.bash_user_refusal(&resolved, &cwd).await
+        } else {
+            self.core.bash_refusal(&resolved, &cwd).await
+        }
     }
 
     /// Local repository fingerprints cannot attest remote commands, or a
@@ -45,8 +65,34 @@ impl AgentSession {
         on_chunk: Option<BashChunkCallback>,
         options: Option<ExecuteBashOptions>,
     ) -> Result<BashResult, AgentSessionError> {
-        self.execute_bash_with_cancel(command, on_chunk, options, CancellationToken::new())
-            .await
+        self.execute_bash_with_cancel_mode(
+            command,
+            on_chunk,
+            options,
+            CancellationToken::new(),
+            false,
+        )
+        .await
+    }
+
+    /// 执行用户亲手输入的 bash（`!cmd` / `userInitiated` RPC）。
+    ///
+    /// 与 [`Self::execute_bash`] 的沙箱、取消与记录行为一致，权限层按用户主动
+    /// 输入处理：`Ask` 不再要求审批，显式 `Deny` 与安全地板仍然拒绝。
+    pub async fn execute_user_bash(
+        &self,
+        command: String,
+        on_chunk: Option<BashChunkCallback>,
+        options: Option<ExecuteBashOptions>,
+    ) -> Result<BashResult, AgentSessionError> {
+        self.execute_bash_with_cancel_mode(
+            command,
+            on_chunk,
+            options,
+            CancellationToken::new(),
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn execute_bash_with_cancel(
@@ -55,6 +101,18 @@ impl AgentSession {
         on_chunk: Option<BashChunkCallback>,
         options: Option<ExecuteBashOptions>,
         token: CancellationToken,
+    ) -> Result<BashResult, AgentSessionError> {
+        self.execute_bash_with_cancel_mode(command, on_chunk, options, token, false)
+            .await
+    }
+
+    async fn execute_bash_with_cancel_mode(
+        &self,
+        command: String,
+        on_chunk: Option<BashChunkCallback>,
+        options: Option<ExecuteBashOptions>,
+        token: CancellationToken,
+        user_initiated: bool,
     ) -> Result<BashResult, AgentSessionError> {
         let bash_id = self.core.next_bash_id.fetch_add(1, Ordering::SeqCst);
         lock(&self.core.bash_abort).push((bash_id, token.clone()));
@@ -73,7 +131,12 @@ impl AgentSession {
         // 与模型发起的 bash 工具调用共用同一套规则与会话批准。检查的是**实际执行**的
         // 文本：`shellCommandPrefix` 里的内容同样会被运行。
         let cwd = self.core.bash_cwd_for_spawn();
-        if let Some(refusal) = self.core.bash_refusal(&resolved_command, &cwd).await {
+        let refusal = if user_initiated {
+            self.core.bash_user_refusal(&resolved_command, &cwd).await
+        } else {
+            self.core.bash_refusal(&resolved_command, &cwd).await
+        };
+        if let Some(refusal) = refusal {
             return Err(AgentSessionError::other(refusal));
         }
         let options = options.unwrap_or_default();

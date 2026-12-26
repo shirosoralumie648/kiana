@@ -3,6 +3,7 @@
 mod account;
 mod attachments;
 mod authorization;
+mod bash;
 mod commands;
 mod context_review;
 mod controls;
@@ -114,6 +115,7 @@ struct Ui {
     /// 本轮因用户直接拒绝（没写理由）而停下，等 `turn/completed` 时暂停队列并提示。
     stopped_by_reject: bool,
     feed: Feed,
+    bash: bash::State,
     // Computing a projection can traverse the entire session branch.
     context_percent: std::cell::OnceCell<Option<(String, bool)>>,
     dialogs: VecDeque<Dialog>,
@@ -173,6 +175,7 @@ impl Ui {
 
     fn new(session: AgentSession, opts: Launch, can_return_to_desk: bool) -> Self {
         let feed = Feed::load(&session, opts.work);
+        let bash = bash::State::new(feed.bash_commands());
         let theme = session
             .settings_manager()
             .get_theme()
@@ -207,6 +210,7 @@ impl Ui {
             history: feed.history(),
             context_percent: Default::default(),
             feed,
+            bash,
             dialogs: VecDeque::new(),
             last_typed: None,
             draft: Editor::new(opts.messages.join("\n")),
@@ -301,8 +305,14 @@ impl Ui {
             || self.model_quote_pending()
     }
 
+    fn busy(&self) -> bool {
+        self.events.active() || self.bash.running.is_some()
+    }
+
     fn idle(&self) -> Result<(), String> {
-        if self.events.active() || !self.steering.is_empty() || self.compaction.is_some() {
+        if self.bash.running.is_some() {
+            Err("命令仍在运行，请等它结束或按 Esc 停止。".into())
+        } else if self.events.active() || !self.steering.is_empty() || self.compaction.is_some() {
             Err("本轮仍在运行，请等它结束或按 Esc 停止。".into())
         } else {
             Ok(())
@@ -343,6 +353,9 @@ impl Ui {
         }
         if self.events.active() || !self.steering.is_empty() {
             self.interrupt()
+        }
+        if self.bash.running.is_some() {
+            let _ = rpc.send(&json!({"type":"abort_bash"})).await;
         }
         self.stop_compaction();
         self.finish_approval().await;
@@ -456,7 +469,7 @@ pub(crate) async fn open(
         let rows = screen.size().1;
         let mut stale = resized;
         let mut changed = None;
-        if dirty || resized || ui.events.active() && last.elapsed() >= Duration::from_millis(250) {
+        if dirty || resized || ui.busy() && last.elapsed() >= Duration::from_millis(250) {
             (stale, changed) = ui.draw(&mut screen, &mut last_dialog, resized);
             last = Instant::now();
             dirty = false;

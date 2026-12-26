@@ -72,6 +72,12 @@ impl Ui {
     }
 
     pub(super) async fn submit(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        if self.bash.mode {
+            return self.submit_bash(rpc).await;
+        }
+        if self.bash.running.is_some() {
+            return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
+        }
         if composer::enter_edit(&mut self.queue, Some(&self.draft), !self.images.is_empty()) {
             self.queue.delete_edit();
             self.draft = Editor::default();
@@ -116,6 +122,8 @@ impl Ui {
             || matches!(body.split_whitespace().next(), Some(":work" | ":runtime"))
             || !self.images.is_empty()
             || self.approval.is_some()
+            || self.bash.mode
+            || self.bash.running.is_some()
         {
             return Err("只可排队普通文字。当前输入已保留。".into());
         }
@@ -131,6 +139,8 @@ impl Ui {
         if self.events.active()
             || self.compaction.is_some()
             || !self.steering.is_empty()
+            || self.bash.mode
+            || self.bash.running.is_some()
             || self.queue.is_empty()
             || self.overlay_open()
             || self.approval.is_some()

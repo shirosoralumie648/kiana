@@ -1,6 +1,7 @@
 //! The visible conversation is scoped to the current foreground. Keep
 //! transient UI actions and tool previews out of the saved model context.
 mod archive;
+mod bash;
 pub(crate) mod desk;
 mod groups;
 mod hooks;
@@ -13,6 +14,8 @@ mod viewport;
 use super::*;
 use crate::terminal_ui::{diff_preview, prose, style::*};
 use kiana_tui::text::visible_width;
+
+pub(super) use bash::one_line;
 
 #[derive(Default)]
 pub(super) struct Feed {
@@ -40,6 +43,7 @@ enum Entry {
     Tool(Value),
     Group(groups::Group),
     Thinking(thinking::Block),
+    Bash(bash::BashEntry),
     Notice(bool, String),
     HookNotice {
         key: String,
@@ -178,6 +182,14 @@ impl Feed {
             };
             let body = content(&value);
             match value["role"].as_str() {
+                Some("bashExecution") => {
+                    let command = text(&value["command"]).to_owned();
+                    if !command.trim().is_empty() {
+                        feed.groups.current = None;
+                        feed.rows
+                            .push(Entry::Bash(bash::BashEntry::from_message(&value)));
+                    }
+                }
                 Some("user") if !body.is_empty() => feed.user(body),
                 Some("assistant") => {
                     feed.thinking_message(&value, true);

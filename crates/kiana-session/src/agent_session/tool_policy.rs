@@ -616,6 +616,23 @@ impl Core {
     ///
     /// 返回拒绝/未确认时的提示文本。
     pub(super) async fn bash_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
+        self.bash_refusal_for(command, cwd, false).await
+    }
+
+    /// 用户亲手输入的 bash（`!cmd` / `userInitiated` RPC）的权限检查。
+    ///
+    /// 与模型发起的检查共用安全地板、沙箱与显式 `Deny`；`Ask` 不再弹审批，
+    /// 因为命令本身来自用户输入。授权过期或被撤销仍按 `authorization_denial` 拒绝。
+    pub(super) async fn bash_user_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
+        self.bash_refusal_for(command, cwd, true).await
+    }
+
+    async fn bash_refusal_for(
+        &self,
+        command: &str,
+        cwd: &Path,
+        user_initiated: bool,
+    ) -> Option<String> {
         if self.side_active() {
             return Some(side::SIDE_TOOLS_DENIED.to_string());
         }
@@ -634,7 +651,23 @@ impl Core {
             return self.space_no_engine_refusal(&request);
         };
         crate::agent_session::network_approval::refresh_project_domains(self, &engine);
-        self.refusal_for(&engine, &request, false, None, None).await
+        if !user_initiated {
+            return self.refusal_for(&engine, &request, false, None, None).await;
+        }
+        let decision = self.tool_permission_decision(&engine, &request);
+        let decision = if decision.is_ask() {
+            engine.authorization_denial(&request).unwrap_or(decision)
+        } else {
+            decision
+        };
+        match decision {
+            PermissionDecision::Deny { reason } => {
+                self.report_permission_denial(&request, "policy", &reason)
+                    .await;
+                Some(self.permission_denied_message(&request, reason).await)
+            }
+            PermissionDecision::Allow { .. } | PermissionDecision::Ask { .. } => None,
+        }
     }
 
     /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。

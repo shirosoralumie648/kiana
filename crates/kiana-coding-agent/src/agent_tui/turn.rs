@@ -24,7 +24,94 @@ impl Ui {
         Ok(())
     }
 
+    /// 设置里选了“命令结束后让模型继续”时，直接让模型处理刚记进对话的结果。
+    async fn follow_up(&mut self, rpc: &mut Rpc, command: &str) -> Result<(), String> {
+        self.idle()?;
+        if readonly_commands::selected_model_id(&self.session).is_none() {
+            return Err("命令已完成。尚未选择对话模型，用 /model 选择后再让模型继续。".into());
+        }
+        if self.approval.is_some() {
+            return Err("请先完成计划确认。".into());
+        }
+        let id = Uuid::new_v4().to_string();
+        let message = format!(
+            "继续处理刚才运行的命令 `{}` 的结果。",
+            feed::one_line(command)
+        );
+        let request = json!({"type":"prompt","id":id,"message":message.clone(),"images":[]});
+        rpc.send(&request).await.map_err(|e| e.to_string())?;
+        self.retry = Retry {
+            request: Some(request),
+            ready: false,
+        };
+        self.events.start(&self.session.session_id(), &id);
+        self.started = Instant::now();
+        self.notifier.start();
+        self.progress = Default::default();
+        self.interruption = None;
+        self.feed.user(message);
+        self.feed.note(false, "命令已结束，已让模型继续处理");
+        Ok(())
+    }
+
+    async fn finish_bash(&mut self, rpc: &mut Rpc, packet: &Value) {
+        let Some(run) = self.bash.running.take() else {
+            return;
+        };
+        if packet["id"].as_str() != Some(run.id.as_str()) {
+            self.bash.running = Some(run);
+            return;
+        }
+        if packet["success"] == false {
+            let error = packet["error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("命令运行失败")
+                .to_owned();
+            self.feed.bash_failed(run.row, error);
+            return;
+        }
+        let data = &packet["data"];
+        self.feed.bash_done(run.row, data);
+        let cancelled = data["cancelled"].as_bool().unwrap_or(false);
+        if self.bash.follow_up
+            && !cancelled
+            && let Err(error) = self.follow_up(rpc, &run.command).await
+        {
+            self.feed.note(true, error);
+        }
+    }
+
+    fn bash_update(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "bash_execution_update" {
+            return false;
+        }
+        let matching =
+            self.bash.running.as_ref().and_then(|run| {
+                (packet["id"].as_str() == Some(run.id.as_str())).then_some(run.row)
+            });
+        if let Some(row) = matching {
+            self.feed
+                .bash_delta(row, packet["delta"].as_str().unwrap_or_default());
+        }
+        true
+    }
+
+    async fn bash_response(&mut self, rpc: &mut Rpc, packet: &Value) -> bool {
+        match packet["command"].as_str() {
+            Some("bash") => {
+                self.finish_bash(rpc, packet).await;
+                true
+            }
+            Some("abort_bash") => true,
+            _ => false,
+        }
+    }
+
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
+        if self.bash.running.is_some() {
+            return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
+        }
         if text.trim().is_empty() && self.images.is_empty() {
             return Ok(());
         }
@@ -87,6 +174,9 @@ impl Ui {
     }
 
     pub(super) async fn receive(&mut self, rpc: &mut Rpc, packet: Value) -> io::Result<()> {
+        if self.bash_update(&packet) {
+            return Ok(());
+        }
         self.compaction_event(&packet);
         if self.feed.extension_update(&packet) {
             return Ok(());
@@ -94,6 +184,9 @@ impl Ui {
         let _ = self.feed.hook_notification(&packet);
         if packet["type"] == "response" {
             if self.compact_reply(&packet) {
+                return Ok(());
+            }
+            if self.bash_response(rpc, &packet).await {
                 return Ok(());
             }
             let id = packet["id"].as_str().unwrap_or_default();

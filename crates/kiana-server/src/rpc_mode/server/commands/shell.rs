@@ -36,9 +36,17 @@ impl RpcServer {
             None | Some(Value::Null) => None,
             Some(value) => Some(is_truthy(Some(value))),
         };
+        // 用户亲手输入的命令（TUI `!cmd`）无需再弹审批；粘贴文本等普通 `bash` 仍走原检查。
+        let user_initiated =
+            command_field(command, "userInitiated").is_some_and(|value| is_truthy(Some(value)));
         // SEC-01-07：扩展 user_bash 可能自行执行命令；在发出事件前先过安全地板与
         // 权限引擎。扩展返回 Result 不能成为绕过审批的通道。
-        if let Some(reason) = session.bash_permission_refusal(&command_text).await {
+        let refusal = if user_initiated {
+            session.user_bash_permission_refusal(&command_text).await
+        } else {
+            session.bash_permission_refusal(&command_text).await
+        };
+        if let Some(reason) = refusal {
             return Err(reason);
         }
         let event = UserBashEvent {
@@ -57,31 +65,31 @@ impl RpcServer {
                 Ok(Some(success_response(id, "bash", Some(to_value(&result)?))))
             }
             Some(UserBashEventResult::Operations(operations)) => {
-                let result = session
-                    .execute_bash(
-                        command_text,
-                        ExecuteBashOptions {
-                            exclude_from_context: exclude_option,
-                            id: bash_id,
-                            operations: Some(operations),
-                        },
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let options = ExecuteBashOptions {
+                    exclude_from_context: exclude_option,
+                    id: bash_id,
+                    operations: Some(operations),
+                };
+                let result = if user_initiated {
+                    session.execute_user_bash(command_text, options).await
+                } else {
+                    session.execute_bash(command_text, options).await
+                }
+                .map_err(|error| error.to_string())?;
                 Ok(Some(success_response(id, "bash", Some(to_value(&result)?))))
             }
             None => {
-                let result = session
-                    .execute_bash(
-                        command_text,
-                        ExecuteBashOptions {
-                            exclude_from_context: exclude_option,
-                            id: bash_id,
-                            operations: None,
-                        },
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let options = ExecuteBashOptions {
+                    exclude_from_context: exclude_option,
+                    id: bash_id,
+                    operations: None,
+                };
+                let result = if user_initiated {
+                    session.execute_user_bash(command_text, options).await
+                } else {
+                    session.execute_bash(command_text, options).await
+                }
+                .map_err(|error| error.to_string())?;
                 Ok(Some(success_response(id, "bash", Some(to_value(&result)?))))
             }
         }
