@@ -21,6 +21,8 @@ const blank={
   history:[pmText("还没有交付记录","No delivery history"),pmText("任务结束后，可以在这里查看结果和验收条件。","Results and acceptance criteria appear here after a task finishes.")]
 };
 const fact=(text,code=false)=>node('div',text,code?'fact code':'fact');
+const criteriaDrafts=new Map();
+function clearCriteriaDrafts(){criteriaDrafts.clear();}
 function button(text,action,primary=false) {
   const el=node('button',text,primary?'action positive':'action');
   el.type='button'; el.onclick=action; return el;
@@ -78,6 +80,11 @@ function ticket(task,opened) {
     area.rows=3; area.className='criteria-input';
     area.placeholder='每行一条验收条件，例如 file:README.md exists';
     area.setAttribute('aria-label','验收条件');
+    area.value=criteriaDrafts.get(task.taskId)??'';
+    area.oninput=()=>{
+      if(area.value)criteriaDrafts.set(task.taskId,area.value);
+      else criteriaDrafts.delete(task.taskId);
+    };
     detail.append(area);
     for(const option of task.choices||[]){
       const label=pmText("补条件后派给 ","Add criteria and dispatch to ")+option.name+' · '+option.project;
@@ -123,6 +130,8 @@ function ticket(task,opened) {
 }
 function renderCards(){
   const list=$('#briefs'), opened=new Map([...list.querySelectorAll('details')].map(el=>[el.dataset.task,el.open]));
+  const pending=new Set(view.tickets.filter(t=>t.attention==='needs_criteria').map(t=>t.taskId));
+  for(const id of criteriaDrafts.keys())if(!pending.has(id))criteriaDrafts.delete(id);
   const rows=view.tickets.filter(t=>tab==='needs'?waiting(t):tab==='active'?live(t):!live(t));
   const count=view.tickets.filter(waiting).length;
   for(const button of document.querySelectorAll('[data-tab]')) {
@@ -135,6 +144,8 @@ function renderCards(){
   $('main').classList.toggle('show-projects',mobileTab!=='chat');
   const offset=list.scrollTop;
   const focused=list.contains(document.activeElement) ? document.activeElement : null;
+  const selection=focused&&typeof focused.selectionStart==='number'
+    ? [focused.selectionStart,focused.selectionEnd] : null;
   const focusedCard=focused?.closest('details[data-task]');
   const focusedIndex=focusedCard
     ? [...focusedCard.querySelectorAll('summary,button,a,input,select,textarea')].indexOf(focused)
@@ -149,9 +160,13 @@ function renderCards(){
     .find(card=>card.dataset.task===focusedCard.dataset.task);
   if(replacement&&focusedIndex>=0){
     const candidate=replacement.querySelectorAll('summary,button,a,input,select,textarea')[focusedIndex];
-    (candidate?.getAttribute('aria-label')===focused.getAttribute('aria-label')
-      && candidate?.textContent===focused.textContent ? candidate : replacement.querySelector('summary'))
-      ?.focus({preventScroll:true});
+    const target=candidate?.getAttribute('aria-label')===focused.getAttribute('aria-label')
+      && candidate?.textContent===focused.textContent ? candidate : replacement.querySelector('summary');
+    if(target){
+      target.focus({preventScroll:true});
+      if(selection&&typeof target.setSelectionRange==='function')
+        try{target.setSelectionRange(selection[0],selection[1]);}catch{}
+    }
   }
   list.scrollTop=offset;
 }

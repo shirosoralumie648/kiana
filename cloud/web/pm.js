@@ -58,7 +58,7 @@ function leave(reason,login=true){
   clearTimeout(timer);clearTimeout(expiry);sequence++;
   unwatch();reading=false;dirty=false;
   clearDecision();submissionAbort?.abort();
-  clearConversationMemory();draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
+  clearConversationMemory();clearCriteriaDrafts();draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
   input.value=$('#criteria').value=''; options=fresh();scopeLabel();

@@ -237,6 +237,13 @@ impl Ui {
         serde_json::from_value(action.clone()).ok()
     }
 
+    fn guard_overflow(&mut self, row: &Row) {
+        if self.page == 2 && (row.action.is_some() || row.criteria_for.is_some()) {
+            self.confirm = None;
+            self.notice = "屏幕容不下完整审批内容，请扩大窗口或用 work pm status 查看。".into();
+        }
+    }
+
     fn input(&mut self, input: Input) -> Option<Action> {
         match input {
             Input::Pointer(p) => {
@@ -361,9 +368,8 @@ impl Ui {
             let overflow = lines.len() + details.len() + 1 > 3 + body;
             lines.push(theme.rule(w));
             lines.extend(details);
-            if overflow && self.page == 2 && items[self.selected].action.is_some() {
-                self.confirm = None;
-                self.notice = "屏幕容不下完整审批内容，请扩大窗口或用 work pm status 查看。".into();
+            if overflow {
+                self.guard_overflow(&items[self.selected]);
             }
         }
         lines.resize(3 + body, String::new());
@@ -558,6 +564,42 @@ mod tests {
         );
         assert!(confirmed);
         assert_eq!(acceptance_criteria.len(), 2);
+    }
+
+    #[test]
+    fn overflow_guard_blocks_criteria_entry_rows() {
+        let view = json!({
+            "conversation": [],
+            "tickets": [{
+                "taskId": "pm-r-0", "project": "gallery", "state": "queued",
+                "attention": "needs_criteria", "objective": "写入文件",
+                "acceptanceCriteria": [], "choices": [{"device": "dev-1", "name": "本机", "project": "gallery"}]
+            }]
+        });
+        let items = rows(&view, 2);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].action.is_none());
+        assert!(items[0].criteria_for.is_some());
+        let mut ui = Ui {
+            view,
+            draft: Editor::default(),
+            page: 2,
+            selected: 0,
+            scroll: 0,
+            notice: String::new(),
+            confirm: None,
+            pending_criteria_for: None,
+            hits: Hits::new(1, 1),
+            theme: Theme::detect(),
+        };
+        ui.guard_overflow(&items[0]);
+        assert!(ui.notice.starts_with("屏幕容不下"));
+        assert!(ui.activate().is_none());
+        assert_eq!(
+            ui.page, 2,
+            "overflowed criteria row must not open criteria entry"
+        );
+        assert!(ui.pending_criteria_for.is_none());
     }
 
     #[test]
