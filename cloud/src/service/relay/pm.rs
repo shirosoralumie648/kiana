@@ -255,6 +255,7 @@ async fn infer(
             device: user.device_id.as_deref(),
             source: "pm",
             api_key_id: None,
+            web_search_allowed: false,
         },
         origin,
         kiana_protocol::hosted::route(&path).ok_or(INVALID)?,

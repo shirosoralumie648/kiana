@@ -30,7 +30,8 @@ document.getElementById('filters').addEventListener('submit', event => { event.p
 const fields = [
   ['requests','请求'],['succeeded','成功'],['inputTokens','非缓存输入'],['outputTokens','输出'],
   ['cacheReadTokens','缓存读取'],['cacheWriteTokens','缓存写入'],['reasoningTokens','思考'],
-  ['costMicros','已知费用估算'],['unknownCost','费用未知']
+  ['costMicros','已知费用估算'],['unknownCost','费用未知'],
+  ['searchUses','搜索次数'],['searchCostMicros','搜索费估算'],['unknownSearch','搜索次数未知']
 ];
 
 function range() {
@@ -69,7 +70,8 @@ function draw(data) {
     {label:'每日额度重置',value:time(data.resetAt,true)}
   ]);
   const metrics = fields.map(([key,label]) => {
-    const render = (n, total) => key === 'costMicros' ? dollars(total.requests && total.requests === total.unknownCost ? null : n) : count(n);
+    const render = (n, total) => key === 'costMicros' ? dollars(total.requests && total.requests === total.unknownCost ? null : n)
+      : key === 'searchCostMicros' ? dollars(n) : count(n);
     return [label,render(current[key],current),render(previous[key],previous)];
   });
   comparison.replaceChildren(dataTable('与上一周期比较',['指标','本期','上一期'],metrics));
@@ -97,7 +99,8 @@ function draw(data) {
   }));
   const view = groupRows(data.rows,dimension.value).map(([key,row]) => [
     dimension.value === 'day' ? time(Number(key),utc) : String(key),
-    ...fields.map(([name]) => name === 'costMicros' ? dollars(row.unknownCost === row.requests ? null : row[name]) : count(row[name]))
+    ...fields.map(([name]) => name === 'costMicros' ? dollars(row.unknownCost === row.requests ? null : row[name])
+      : name === 'searchCostMicros' ? dollars(row[name]) : count(row[name]))
   ]);
   table.replaceChildren();
   if (view.length) table.append(dataTable('用量分布',['分组', ...fields.map(([,label])=>label)],view));

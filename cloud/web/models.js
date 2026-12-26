@@ -25,9 +25,17 @@ function price(model) {
   return cash(model.cost.input) + ' / ' + cash(model.cost.output) + text(' 每百万输入 / 输出 token',' per million input / output tokens');
 }
 
+function searchPrice(model) {
+  if (model.webSearch !== true) return text('不支持','Not available');
+  if (!Number.isFinite(model.searchCostPer1000)) return text('未提供搜索价格','Search price not listed');
+  return text('能联网搜索','Web search available') + ' · '
+    + cash(model.searchCostPer1000) + text(' / 1000 次搜索',' per 1000 searches');
+}
+
 function fieldLabels() {
   return [text('协议','Protocol'),text('上下文 / 输出上限','Context / output limit'),
     text('推理档位','Reasoning levels'),text('价格','Pricing'),
+    text('联网搜索','Web search'),
     text('近期成功率 / 首字 P50','Recent success / first output P50'),text('管家规划','Assistant planning')];
 }
 
@@ -36,7 +44,7 @@ function fields(model) {
   const totals = successes.get(model.id);
   const sample = latency.get(model.id)?.p50;
   return [model.api,format(model.contextWindow)+' / '+format(model.maxTokens),
-    Object.keys(model.thinkingLevelMap ?? {}).join(', ') || '—',price(model),
+    Object.keys(model.thinkingLevelMap ?? {}).join(', ') || '—',price(model),searchPrice(model),
     (totals?.requests ? format(Math.round(100 * totals.succeeded / totals.requests)) + '%' : unknown)
       +' / '+(Number.isFinite(sample) ? format(sample)+' ms' : unknown),
     model.structuredOutput === true ? text('支持','Available') : text('未配置结构化输出','Structured output unconfigured')];
@@ -77,6 +85,13 @@ function card(model) {
     trialModel=model;
     id('model-trial').hidden=false;
     id('trial-title').textContent=text('试用 ','Try ') + model.name;
+    const searchBox=id('trial-search');
+    searchBox.checked=false;
+    searchBox.disabled=model.webSearch!==true;
+    id('trial-search-row').hidden=model.webSearch!==true;
+    id('trial-output').textContent='';
+    id('trial-sources').replaceChildren();
+    id('trial-sources-wrap').hidden=true;
     id('trial-prompt').focus();
   });
   const copy = document.createElement('button');
@@ -96,18 +111,21 @@ function render() {
   for (const [key,zh,en] of [
     ['models-title','模型','Models'], ['search-title','搜索','Search'],['ability-title','能力','Capability'],
     ['order-title','排序','Sort'],['compare-title','比较模型','Compare models'],['trial-title','在线试用','Model trial'],
-    ['trial-label','输入一句话','Enter a sentence'],['trial-submit','发送','Run trial'],['trial-stop','停止','Stop'],
-    ['trial-policy','试用消耗账号额度。内容不保存到 Kiana 请求日志或管家记录。',
-      'A trial uses your account quota. Trial content is not saved in Kiana request logs or Assistant history.']
+    ['trial-label','输入一句话','Enter a sentence'],['trial-search-label','联网搜索','Web search'],
+    ['trial-sources-title','搜索出处','Search sources'],
+    ['trial-submit','发送','Run trial'],['trial-stop','停止','Stop'],
+    ['trial-policy','试用消耗账号额度。内容不保存到 Kiana 请求日志或管家记录。开启联网搜索时，搜索词会发给该模型服务商，Kiana 只记录搜索次数和费用。',
+      'A trial uses your account quota. Trial content is not saved in Kiana request logs or Assistant history. With web search on, search terms are sent to the model provider; Kiana records only the number of searches and their cost.']
   ]) id(key).textContent = text(zh,en);
-  [text('全部','All'),text('图片','Images'),text('推理','Reasoning'),text('管家规划','Assistant planning')]
+  [text('全部','All'),text('图片','Images'),text('推理','Reasoning'),text('管家规划','Assistant planning'),text('能联网搜索','Web search')]
     .forEach((label,index) => {ability.options[index].textContent = label;});
   [text('名称','Name'),text('输入价格从低到高','Input price, low to high')]
     .forEach((label,index) => {order.options[index].textContent = label;});
   const term = search.value.toLocaleLowerCase();
   const found = models.filter(model => (model.id+' '+model.name).toLocaleLowerCase().includes(term)
     && (!ability.value || (ability.value === 'image' ? model.input?.includes('image')
-      : ability.value === 'planner' ? model.structuredOutput === true : model.reasoning)));
+      : ability.value === 'planner' ? model.structuredOutput === true
+      : ability.value === 'search' ? model.webSearch === true : model.reasoning)));
   const inputCost = model => model.pricing === 'unlisted' ? Infinity : model.cost?.input ?? Infinity;
   found.sort((left,right) => (order.value === 'low' ? inputCost(left) - inputCost(right) : 0)
     || left.name.localeCompare(right.name,document.documentElement.lang));
@@ -174,10 +192,15 @@ id('trial-form').addEventListener('submit',async event => {
   if (!input) return;
   const controller = new AbortController();
   active = controller;
+  const useSearch = model.webSearch === true && id('trial-search').checked;
   const start = performance.now();
-  const timeout = setTimeout(() => controller.abort(),30000);
+  const timeout = setTimeout(() => controller.abort(),useSearch ? 600000 : 30000);
   const out = id('trial-output'), status = id('trial-status');
+  const sources = id('trial-sources');
+  const seenSources = new Set();
   out.textContent='';
+  sources.replaceChildren();
+  id('trial-sources-wrap').hidden=true;
   status.textContent=text('连接模型…','Connecting to model…');
   id('trial-submit').disabled=true;
   id('trial-stop').hidden=false;
@@ -190,7 +213,20 @@ id('trial-form').addEventListener('submit',async event => {
       }
       tokensIn = row.input ?? tokensIn;
       tokensOut = row.output ?? tokensOut;
-    });
+      for (const item of row.sources ?? []) {
+        if (seenSources.has(item.url)) continue;
+        seenSources.add(item.url);
+        const entry = document.createElement('li');
+        const link = document.createElement('a');
+        link.href=item.url;
+        link.target='_blank';
+        link.rel='noopener noreferrer';
+        link.textContent=item.title || item.url;
+        entry.append(link);
+        sources.append(entry);
+      }
+      id('trial-sources-wrap').hidden = !seenSources.size;
+    },useSearch);
     const estimated = tokensIn != null && tokensOut != null && model.pricing !== 'unlisted'
       ? cash((tokensIn*model.cost.input+tokensOut*model.cost.output)/1e6) : text('未知','Unknown');
     status.textContent = text('首字 ','First output ') + (first == null ? '—' : format(first)+' ms')
@@ -198,7 +234,8 @@ id('trial-form').addEventListener('submit',async event => {
   } catch (error) {
     const reset = error.quota?.resetAt;
     status.textContent = controller.signal.aborted ? text('试用已停止。','Trial stopped.')
-      : error.status === 429 ? text('额度已用完。','Quota reached.') + (reset ? ' '+new Date(reset).toLocaleString(document.documentElement.lang) : '')
+      : error.status === 429 && !error.message?.includes('搜索') ? text('额度已用完。','Quota reached.') + (reset ? ' '+new Date(reset).toLocaleString(document.documentElement.lang) : '')
+      : error.message && error.status ? error.message
       : describe(new ConsoleError('unavailable',error.status));
   } finally {
     clearTimeout(timeout);
@@ -212,6 +249,8 @@ window.addEventListener('pagehide',() => {
   active?.abort();
   id('trial-prompt').value='';
   id('trial-output').replaceChildren();
+  id('trial-sources').replaceChildren();
+  id('trial-sources-wrap').hidden=true;
 });
 const viewParams = new URLSearchParams(location.search);
 search.value = viewParams.get('q') ?? '';

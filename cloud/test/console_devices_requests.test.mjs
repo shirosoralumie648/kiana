@@ -74,6 +74,9 @@ test('request diagnostics, timing, pricing and totals are scoped and omit upstre
     assert.equal(detail.errorClass,error,text);
     assert.equal(detail.deviceId,device.id);
     assert.equal(detail.source,'terminal');
+    assert.equal(detail.searchRequested,0);
+    assert.equal(detail.searchUses,0);
+    assert.equal(detail.searchCostMicros,0);
     assert.equal((await f.send('/api/requests/'+id,other)).status,404);
     assert.equal((await f.send('/api/requests/'+id,{...owner,headers:{origin:'https://other.invalid'}})).status,403);
     assert.doesNotMatch(JSON.stringify(detail),/operator-key|fixture reply|SLOW_FIRST_FIXTURE|UPSTREAM_ERROR_FIXTURE|https?:\/\//i);
@@ -93,13 +96,20 @@ test('request diagnostics, timing, pricing and totals are scoped and omit upstre
   assert.equal(own.rows.length,cases.length);
   assert.equal((await (await f.send('/api/requests',other)).json()).rows.length,0);
   const usage = await (await f.send('/api/usage/history',owner)).json();
-  for (const field of ['requests','succeeded','unknownCost','costMicros','inputTokens','outputTokens']) {
-    assert.equal(usage.totals[field],usage.rows.reduce((sum,row)=>sum+row[field],0));
+  for (const field of ['requests','succeeded','unknownCost','costMicros','inputTokens','outputTokens',
+      'searchUses','searchCostMicros','unknownSearch']) {
+    assert.equal(usage.totals[field],usage.rows.reduce((sum,row)=>sum+row[field],0),field);
   }
   assert.equal(usage.totals.requests,6);
   assert.equal(usage.totals.succeeded,2);
   assert.equal(usage.totals.unknownCost,5);
+  assert.equal(usage.totals.searchUses,0);
+  assert.equal(usage.totals.searchCostMicros,0);
+  assert.equal(usage.totals.unknownSearch,0);
+  assert.ok(usage.rows.every(row=>row.apiKey===''));
   const csv = await f.send('/api/usage/export',owner);
   assert.match(csv.headers.get('content-type'),/^text\/csv/);
-  assert.match(await csv.text(),/sky-chat/);
+  const csvText = await csv.text();
+  assert.match(csvText,/^day,model,device,requests,succeeded,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,costMicros,unknownCost,searchUses,searchCostMicros,unknownSearch,key\r?\n/);
+  assert.match(csvText,/sky-chat/);
 });
