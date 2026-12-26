@@ -2,7 +2,7 @@
 
 mod node;
 mod other;
-mod python;
+pub(super) mod python;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -294,8 +294,9 @@ enum PythonDecl {
         requested: String,
         source: String,
     },
+    /// 这个目录的 Poetry 环境名前缀；同名的别的项目前缀不同。
     Poetry {
-        project: Option<String>,
+        env_prefix: Option<String>,
     },
     Uv {
         requested: Option<String>,
@@ -366,7 +367,7 @@ fn python_declaration(workspace: &Path, directory: &Path) -> Option<PythonDecl> 
                 .map(str::to_owned)
         });
         return Some(PythonDecl::Poetry {
-            project: project_name,
+            env_prefix: project_name.map(|name| python::poetry_env_prefix(&name, directory)),
         });
     }
     if project.uv {

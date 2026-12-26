@@ -143,6 +143,13 @@ fn runtime(command: &str, kind: ShellKind) -> Option<(Runtime, String)> {
         let Some(program) = subcommand.words.first() else {
             continue;
         };
+        // 换了目录以后，该用哪个版本要看新目录的声明。这里只认得出发目录，不替用户选。
+        if ["cd", "chdir", "pushd", "popd", "set-location"]
+            .iter()
+            .any(|name| program.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
         if !program
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
@@ -243,6 +250,7 @@ mod tests {
             None
         );
         assert_eq!(runtime("source .venv/bin/activate", ShellKind::Posix), None);
+        assert_eq!(runtime("cd frontend && npm test", ShellKind::Posix), None);
         assert_eq!(
             runtime("rustc --version", ShellKind::Posix),
             Some((Runtime::Rust, "rustc".into()))

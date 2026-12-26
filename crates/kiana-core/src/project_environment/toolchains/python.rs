@@ -227,9 +227,11 @@ pub(super) fn resolve_python(
             resolved.source = Some(source.clone());
             resolve_python_version(&mut resolved, roots, requested, source, &mut candidates);
         }
-        PythonDecl::Poetry { project } => {
+        PythonDecl::Poetry { env_prefix } => {
             resolved.source = Some("Poetry".into());
-            candidates = poetry_candidates(roots, project.as_deref());
+            if let Some(prefix) = env_prefix {
+                candidates = poetry_candidates(roots, prefix);
+            }
             if candidates.is_empty() {
                 resolved.problem = Some(
                     "Poetry project has no installed virtualenv. Run poetry install before running Python commands.".into(),
@@ -309,7 +311,33 @@ fn resolve_python_version(
     }
 }
 
-fn poetry_candidates(roots: &InstallRoots, project: Option<&str>) -> Vec<Candidate> {
+/// Poetry 给环境起的名字：`<项目名>-<项目目录的哈希>-py3.x`。只比项目名会认错：
+/// 同名的另一份代码、或名字以它开头的别的项目都会对上。算法同 Poetry 的 `generate_env_name`。
+pub(in crate::project_environment) fn poetry_env_prefix(name: &str, directory: &Path) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    let name: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if " $`!*@\"\\\r\n\t".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(42)
+        .collect();
+    let directory = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let mut directory = directory.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        directory = directory.trim_start_matches(r"\\?\").to_lowercase();
+    }
+    let hash = base64::engine::general_purpose::URL_SAFE.encode(Sha256::digest(directory));
+    format!("{name}-{}-", &hash[..8])
+}
+
+fn poetry_candidates(roots: &InstallRoots, prefix: &str) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     for directory in &roots.poetry_env_dirs {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -317,7 +345,7 @@ fn poetry_candidates(roots: &InstallRoots, project: Option<&str>) -> Vec<Candida
         };
         for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if project.is_some_and(|project| !name.starts_with(&format!("{project}-"))) {
+            if !name.starts_with(prefix) {
                 continue;
             }
             let Some((root, bin)) = managed_python_environment(&entry.path(), true) else {
