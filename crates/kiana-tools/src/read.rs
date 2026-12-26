@@ -48,7 +48,7 @@
 //!    图片，命中后交给 `process_image`；文本在文件大小上限内读取，再按 BOM 或配置的编码解码。
 //! 4. 文本分支按 offset/limit 的 JS 语义选行，可加行号，检查选中内容的 token 预算后截断。
 //! 5. 组装 [`AgentToolResult`]：`content` 给模型；`structuredContent` 由
-//!    [`to_read_output`] 从 content 投影；`details` 只在发生截断时携带
+//!    [`to_read_output`] 从 content 投影；`details` 在发生截断或 PDF 资料记录时携带
 //!    [`ReadToolDetails`]。
 //!
 //! # 注意事项
@@ -86,7 +86,7 @@ use crate::definition::{is_missing_tool_context, wrap_tool_definition};
 use crate::encoding::DetectedEncoding;
 use crate::find::PathFilter;
 use crate::path_utils::resolve_read_path_async;
-use crate::pdf::{PdfReadSettings, read_pdf_pages};
+use crate::pdf::{PdfReadSettings, read_pdf_pages_detailed};
 #[cfg(feature = "tui")]
 use crate::renderers::read::read_renderers;
 use crate::truncate::{
@@ -97,6 +97,10 @@ use crate::truncate::{
 mod digest;
 mod fragment;
 mod page;
+pub(crate) mod pdf_assembly;
+mod pdf_outcome;
+pub(crate) mod pdf_records;
+mod pdf_summary;
 mod registry;
 mod state;
 mod text;
@@ -1222,6 +1226,13 @@ pub(crate) fn file_size_error(size: u64, limit: u64) -> ToolOperationError {
     )
 }
 
+/// 清除会话的 PDF 资料记录：`file` 为 `Some` 时只清该文件，`None` 清空整个会话。
+///
+/// 只重写会话旁的资料记录文件，不删除或修改原 PDF。
+pub fn clear_pdf_records(session_file: &Path, file: Option<&Path>) -> std::io::Result<()> {
+    pdf_records::clear(session_file, file)
+}
+
 fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
     AgentToolResult {
         content: vec![UserContentBlock::Text(TextContent {
@@ -1702,6 +1713,211 @@ impl ReadExecute {
     }
 }
 
+async fn record_pdf_failure(
+    session_file: Option<&str>,
+    session_id: &str,
+    file: &str,
+    version: Option<&pdf_records::PdfVersion>,
+    settings: pdf_records::PdfRecordSettings,
+    failure: &pdf_records::PdfReadFailure,
+) {
+    let (Some(session_file), Some(version)) = (session_file, version) else {
+        return;
+    };
+    let session_file = PathBuf::from(session_file);
+    let session_id = session_id.to_string();
+    let file = file.to_string();
+    let version = version.clone();
+    let total = failure.total;
+    let outcomes = failure.pages.clone();
+    let message = failure.message.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        pdf_records::record_failure(
+            &session_file,
+            &session_id,
+            &file,
+            &version,
+            settings,
+            total,
+            &outcomes,
+            &message,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => warn_pdf_record("failure", &error),
+        Err(error) => warn_pdf_record("failure", &error),
+    }
+}
+
+fn pdf_record_result<T>(
+    stage: &str,
+    result: Result<std::io::Result<T>, tokio::task::JoinError>,
+) -> Option<T> {
+    match result {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            warn_pdf_record(stage, &error);
+            None
+        }
+        Err(error) => {
+            warn_pdf_record(stage, &error);
+            None
+        }
+    }
+}
+
+fn warn_pdf_record(stage: &str, error: &impl std::fmt::Display) {
+    kiana_core::tracing::warn!(
+        target: "pdf_records",
+        "failed to {stage} PDF record: {error}"
+    );
+}
+
+async fn prepare_pdf_record(
+    file: &str,
+    absolute_path: &Path,
+    session_file: Option<&str>,
+) -> Option<pdf_records::PreparedRead> {
+    let session_file = PathBuf::from(session_file?);
+    let file = file.to_string();
+    let path = absolute_path.to_path_buf();
+    pdf_record_result(
+        "prepare",
+        tokio::task::spawn_blocking(move || pdf_records::prepare_read(&session_file, &file, &path))
+            .await,
+    )
+}
+
+async fn attach_pdf_record(
+    outcome: pdf_records::PdfReadOutcome,
+    session_file: Option<&str>,
+    session_id: &str,
+    file: &str,
+    prepared: Option<&pdf_records::PreparedRead>,
+    version: Option<&pdf_records::PdfVersion>,
+    settings: pdf_records::PdfRecordSettings,
+) -> (Vec<UserContentBlock>, Option<ReadToolDetails>) {
+    let mut content = outcome.content;
+    let mut details = None;
+    let (Some(session_file), Some(prepared), Some(version)) = (session_file, prepared, version)
+    else {
+        return (content, details);
+    };
+    let session_file = PathBuf::from(session_file);
+    let session_id = session_id.to_string();
+    let file = file.to_string();
+    let version = version.clone();
+    let total = outcome.total;
+    let outcomes = outcome.pages;
+    let result = tokio::task::spawn_blocking(move || {
+        pdf_records::record_read(
+            &session_file,
+            &session_id,
+            &file,
+            &version,
+            settings,
+            total,
+            &outcomes,
+        )
+    })
+    .await;
+    if let Some(record) = pdf_record_result("record", result) {
+        let summary =
+            pdf_summary::summary_text(&record, prepared.existing.as_ref(), prepared.stale_previous);
+        content.push(UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: summary,
+            text_signature: None,
+        }));
+        details = Some(ReadToolDetails {
+            truncation: None,
+            pdf: Some(pdf_summary::summary_json(&record, prepared.stale_previous)),
+        });
+    }
+    (content, details)
+}
+
+impl ReadExecute {
+    async fn read_pdf_file(
+        &self,
+        ctx: &Arc<dyn ExtensionToolContextApi>,
+        absolute_path: &Path,
+        pages: Option<&str>,
+        signal: Option<&CancellationToken>,
+        remote: bool,
+    ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+        if remote {
+            return Ok(read_failure(ToolOperationError::with_code(
+                "pdf_read_failed",
+                "PDF page rendering is unavailable for remote workspace files.",
+            )));
+        }
+        let read_state = self.read_state.for_context(ctx.as_ref());
+        let file = absolute_path.to_string_lossy().to_string();
+        let session_file = ctx.session_manager().get_session_file().map(str::to_owned);
+        let session_id = ctx.session_manager().get_session_id().to_owned();
+        let settings = pdf_records::PdfRecordSettings::from(self.pdf);
+        let prepared = prepare_pdf_record(&file, absolute_path, session_file.as_deref()).await;
+        let outcome =
+            match read_pdf_pages_detailed(absolute_path, pages, &self.pdf, signal, None).await {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    record_pdf_failure(
+                        session_file.as_deref(),
+                        &session_id,
+                        &file,
+                        prepared.as_ref().map(|prepared| &prepared.version),
+                        settings,
+                        &failure,
+                    )
+                    .await;
+                    return Ok(read_failure(ToolOperationError::with_code(
+                        "pdf_read_failed",
+                        failure.message,
+                    )));
+                }
+            };
+        let version = match prepared.as_ref() {
+            Some(prepared) => Some(prepared.version.clone()),
+            None if session_file.is_some() => {
+                let path = absolute_path.to_path_buf();
+                pdf_record_result(
+                    "version",
+                    tokio::task::spawn_blocking(move || pdf_records::file_version(&path)).await,
+                )
+            }
+            None => None,
+        };
+        let digest = version
+            .as_ref()
+            .and_then(|version| u64::from_str_radix(&version.hash, 16).ok());
+        if let Some(hash) = digest {
+            read_state.store_digest(absolute_path, hash, 0, Vec::new(), false, None);
+        } else {
+            let digest_path = absolute_path.to_path_buf();
+            if let Some(digest) = pdf_record_result(
+                "digest",
+                tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await,
+            ) {
+                read_state.store_digest(absolute_path, digest.hash, 0, Vec::new(), false, None);
+            }
+        }
+        let (content, details) = attach_pdf_record(
+            outcome,
+            session_file.as_deref(),
+            &session_id,
+            &file,
+            prepared.as_ref(),
+            version.as_ref(),
+            settings,
+        )
+        .await;
+        Ok(read_success(content, details))
+    }
+}
+
 /// JS `Array.prototype.slice(begin, end)`（元素为字符串切片）。
 ///
 /// 两个端点先做 `ToIntegerOrInfinity`（`NaN → 0`，`±Infinity` 保留），负数从末尾折算，
@@ -1836,30 +2052,9 @@ impl ReadExecute {
         }
 
         if pdf {
-            if remote.is_some() {
-                return Ok(read_failure(ToolOperationError::with_code(
-                    "pdf_read_failed",
-                    "PDF page rendering is unavailable for remote workspace files.",
-                )));
-            }
-            let content = match read_pdf_pages(&absolute_path, pages, &self.pdf, signal, None).await
-            {
-                Ok(content) => content,
-                Err(error) => {
-                    return Ok(read_failure(ToolOperationError::with_code(
-                        "pdf_read_failed",
-                        error,
-                    )));
-                }
-            };
-            // PDF pages are image attachments. Record a streaming digest with no editable lines.
-            let digest_path = absolute_path.clone();
-            if let Ok(Ok(digest)) =
-                tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await
-            {
-                read_state.store_digest(&absolute_path, digest.hash, 0, Vec::new(), false, None);
-            }
-            return Ok(read_success(content, None));
+            return self
+                .read_pdf_file(ctx, &absolute_path, pages, signal, remote.is_some())
+                .await;
         }
 
         // Notebook 按扩展名分流，其余文件用魔数区分图片与文本。

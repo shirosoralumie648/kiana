@@ -511,6 +511,9 @@ pub struct ReadToolDetails {
     /// 截断结果。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation: Option<TruncationResult>,
+    /// PDF 资料记录摘要（页码、片段编号、未读/失败页和 stale 提示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<JsonValue>,
 }
 
 /// `edit` 工具的输入。

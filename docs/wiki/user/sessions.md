@@ -91,6 +91,15 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
   [troubleshooting](troubleshooting.md#会话文件损坏)。
 - 会话列表通过扫描目录下的 `.jsonl` 并读取 header 得到；没有合法 header 的文件不会被当成会话。
 
+## PDF 资料记录
+
+在持久化会话里读取 PDF 时，会在会话文件同目录生成 `<会话文件名>.pdf-reads.jsonl`（例如 `2026-11-08T10-00-00-000Z_0194f0e2-....pdf-reads.jsonl`），和会话 JSONL 分开存放，不修改会话内容或原 PDF。
+
+- 每行一条由 `kiana-json` 写出的 JSON 记录，包含会话 ID、PDF 路径、文件版本指纹（`hash`/`size`/`mtimeMs`/`pages`）、当次页数设置、逐页状态（`rendered`/`not_selected`/`over_budget`/`failed`）、失败原因、截断标记和文字片段（`id` 形如 `p3-2`、`page`、`kind`、`text`，`loc` 暂留空）。片段只保存页内可回溯的行锚点，不保存整本 PDF；扫描页/图片页只记页码和图片摘要，不提取文字。
+- 文件版本按内容指纹、大小和修改时间判断。文件换版后，旧版本记录会标记 `stale` 并保留，不会套用到新版本页面上；模型侧摘要会提示旧引用失效、需要重新读取。重新读取同一版本会合并已有页和片段，片段编号保持稳定。
+- 资料记录是会话的附属文件，建议随会话一起保留或清理。需要清除时可用 `kiana_tools::read::clear_pdf_records(session_file, Some(pdf_path))` 清除单个 PDF，或传 `None` 清空整个会话的资料记录；清除只重写资料记录文件，不删除或修改原 PDF。
+- 文件权限为 `0600`（仅当前用户可读写），内容只包含 PDF 路径、页码、状态和页内文字片段，不含整份文件。当前版本不会自动随会话删除联动清理，删除会话时请一并处理同名的 `.pdf-reads.jsonl` 及 `.lock` 文件。
+
 ## 用 CLI 选择会话
 
 | Flag | 取值 | 行为 |
