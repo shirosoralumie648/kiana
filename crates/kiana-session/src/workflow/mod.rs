@@ -1,5 +1,6 @@
 //! Local execution and live editing of declarative workflow graphs.
 
+pub(crate) mod batch;
 mod definition;
 mod execute;
 mod expression;
