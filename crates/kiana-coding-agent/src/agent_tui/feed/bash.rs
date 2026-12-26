@@ -182,7 +182,7 @@ impl BashEntry {
     }
 }
 
-pub(super) fn one_line(value: &str) -> String {
+pub(in crate::agent_tui) fn one_line(value: &str) -> String {
     value
         .chars()
         .map(|c| {
@@ -196,7 +196,7 @@ pub(super) fn one_line(value: &str) -> String {
 }
 
 impl Feed {
-    pub(super) fn bash_start(&mut self, command: &str) -> usize {
+    pub(in crate::agent_tui) fn bash_start(&mut self, command: &str) -> usize {
         self.groups.current = None;
         self.mark_changed();
         let row = self.rows.len();
@@ -205,28 +205,28 @@ impl Feed {
         row
     }
 
-    pub(super) fn bash_delta(&mut self, row: usize, delta: &str) {
+    pub(in crate::agent_tui) fn bash_delta(&mut self, row: usize, delta: &str) {
         if let Some(Entry::Bash(entry)) = self.rows.get_mut(row) {
             entry.push_delta(delta);
             self.mark_changed();
         }
     }
 
-    pub(super) fn bash_done(&mut self, row: usize, data: &Value) {
+    pub(in crate::agent_tui) fn bash_done(&mut self, row: usize, data: &Value) {
         if let Some(Entry::Bash(entry)) = self.rows.get_mut(row) {
             entry.finish(data);
             self.mark_changed();
         }
     }
 
-    pub(super) fn bash_failed(&mut self, row: usize, error: String) {
+    pub(in crate::agent_tui) fn bash_failed(&mut self, row: usize, error: String) {
         if let Some(Entry::Bash(entry)) = self.rows.get_mut(row) {
             entry.fail(error);
             self.mark_changed();
         }
     }
 
-    pub(super) fn bash_commands(&self) -> Vec<String> {
+    pub(in crate::agent_tui) fn bash_commands(&self) -> Vec<String> {
         self.rows
             .iter()
             .filter_map(|row| match row {
