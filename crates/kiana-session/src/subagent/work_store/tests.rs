@@ -790,6 +790,7 @@ async fn large_u64_fields_survive_the_durable_round_trip() {
         args_artifact: None,
         output_artifact: None,
         status: "completed".to_string(),
+        failure_stage: None,
         host_builtin: Some(true),
         signed_receipt: None,
     });

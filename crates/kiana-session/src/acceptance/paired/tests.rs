@@ -42,6 +42,7 @@ fn signed_sample(
         args_artifact: None,
         output_artifact: None,
         status: ReceiptStatus::Succeeded.as_str().into(),
+        failure_stage: None,
         host_builtin: Some(true),
         signed_receipt: None,
     };

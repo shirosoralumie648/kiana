@@ -752,6 +752,7 @@ fn evidence_as_execution_requires_host_builtin_shell_provenance() {
             args_artifact: None,
             output_artifact: None,
             status: "succeeded".to_string(),
+            failure_stage: None,
             host_builtin,
             signed_receipt: None,
         };

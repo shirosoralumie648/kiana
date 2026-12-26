@@ -133,6 +133,7 @@ stateDiagram-v2
 2. 到[执行记录](../../crates/kiana-session/src/continuity/acceptance.rs)和[执行者回执](../../crates/kiana-session/src/subagent/runtime/receipts.rs)核对是否实际执行、是否启用证据采集。没有采集记录时，仅凭文本回复无法证明运行成功。
 3. 到[验收证明](../../crates/kiana-session/src/work_d0/control/acceptance_proof.rs)核对提交状态和终态 Run。通过结论还要求存在 Run、候选版本和证据引用。拒绝会转入 `Rejected`，无法核验会保存证明并留在 `Submitted`。
 4. 若调用直接返回提交错误，到[账本变更检查](../../crates/kiana-session/src/work_d0/ledger/reducer.rs)核对所有者和修订号。请求与提交声明的版本不一致属于输入错误。账本版本已变化时，先读取最新状态再决定是否仍需操作。
+5. 若失败项是 `tests_passed:`，验收 `detail` 在 `status=...` 后给出下一步提示：运行器确认的中止阶段分为准备环境、编译、测试运行和收尾/报告；旧回执或没有运行器确认时写“失败阶段未知”，只指向原执行记录。阶段来自回执的 `failureStage`（`setup`/`compile`/`test`/`finish`/`unknown`），只作诊断提示，不受签名保护，也不改变通过/不通过判定，绝不根据输出或报错关键词推断。本地分阶段运行器（`acceptance/staged_runner.rs`）按 setup → compile → test → finish 顺序运行真实命令，只在自己确认某阶段失败、被取消或超时时记录该阶段。
 
 ### Run 生命周期
 

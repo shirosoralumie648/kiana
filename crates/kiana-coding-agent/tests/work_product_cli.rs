@@ -70,6 +70,7 @@ async fn record(
             args_artifact: None,
             output_artifact: None,
             status: "succeeded".to_owned(),
+            failure_stage: None,
             host_builtin: Some(true),
             signed_receipt: None,
         });
@@ -1142,6 +1143,7 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
             output.as_str().unwrap(),
             kiana_session::subagent::result::ReceiptStatus::Succeeded,
             1,
+            None,
         );
         execution.receipt.host_builtin = host_builtin;
         let context = receipt_context(&store, &request, &workspace.cwd).await;
@@ -1163,6 +1165,7 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
             args_artifact: None,
             output_artifact: None,
             status: "succeeded".to_owned(),
+            failure_stage: None,
             host_builtin,
             signed_receipt: None,
         });

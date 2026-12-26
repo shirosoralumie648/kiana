@@ -126,6 +126,7 @@ fn tool(
         args_artifact: None,
         output_artifact,
         status,
+        failure_stage: None,
         host_builtin: Some(true),
         signed_receipt: None,
         seq,

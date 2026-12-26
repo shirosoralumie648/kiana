@@ -76,6 +76,7 @@ fn receipt() -> WorkEvidence {
         args_artifact: None,
         output_artifact: None,
         status: "succeeded".into(),
+        failure_stage: None,
         host_builtin: Some(true),
         signed_receipt: None,
     }

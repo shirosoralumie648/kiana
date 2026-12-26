@@ -14,7 +14,8 @@ use kiana_session::acceptance::{
     AcceptanceContext, AcceptanceStatus, ExecutionRecord, classify_test_output, evaluate_acceptance,
 };
 use kiana_session::receipt::{ReceiptContext, ReceiptSigner};
-use kiana_session::subagent::result::ReceiptStatus;
+use kiana_session::subagent::WorkEvidence;
+use kiana_session::subagent::result::{FailureStage, ReceiptStatus, ToolReceipt};
 use serde_json::json;
 
 fn context<'a>(
@@ -35,13 +36,55 @@ fn signed_execution(
     status: ReceiptStatus,
     seq: u64,
 ) -> ExecutionRecord {
+    signed_execution_with_stage(tool, command, output, status, seq, None)
+}
+
+fn signed_execution_with_stage(
+    tool: &str,
+    command: &str,
+    output: &str,
+    status: ReceiptStatus,
+    seq: u64,
+    failure_stage: Option<FailureStage>,
+) -> ExecutionRecord {
     let temp = tempfile::tempdir().expect("signing directory");
     let signer = ReceiptSigner::load_or_create(temp.path()).expect("signer");
     let context = ReceiptContext::for_session("parent", "child", temp.path());
-    let mut record =
-        ExecutionRecord::record(tool, json!({ "command": command }), output, status, seq);
+    let mut record = ExecutionRecord::record(
+        tool,
+        json!({ "command": command }),
+        output,
+        status,
+        seq,
+        failure_stage,
+    );
     record.sign(&signer, &context, &format!("call-{seq}"));
     record
+}
+
+fn failed_execution_detail(
+    output: &str,
+    status: ReceiptStatus,
+    failure_stage: Option<FailureStage>,
+) -> String {
+    let temp = tempfile::tempdir().expect("temp");
+    let executions = vec![signed_execution_with_stage(
+        "bash",
+        "cargo test",
+        output,
+        status,
+        1,
+        failure_stage,
+    )];
+    let report = evaluate_acceptance(
+        &["tests_passed:cargo test".to_string()],
+        &context(temp.path(), &executions),
+    );
+    assert_eq!(report.status, AcceptanceStatus::Failed, "{report:?}");
+    let leaf = &report.leaves[0];
+    assert!(leaf.checked, "{leaf:?}");
+    assert!(!leaf.holds, "{leaf:?}");
+    leaf.detail.clone()
 }
 
 #[test]
@@ -1126,4 +1169,437 @@ fn manifest_four_rounds_keep_human_criteria_unverified() {
     );
     assert_eq!(combined_report.leaves.len(), 4);
     assert_eq!(combined_report.leaves[3].criterion, human_criterion);
+}
+
+#[test]
+fn failed_execution_detail_names_each_runner_confirmed_stage() {
+    let cases = [
+        (FailureStage::Setup, "测试尚未开始，在准备环境阶段中止"),
+        (FailureStage::Compile, "测试尚未开始，在编译阶段中止"),
+        (FailureStage::Test, "测试已开始，在测试运行阶段中止"),
+        (FailureStage::Finish, "测试主体已执行，在收尾/报告阶段中止"),
+    ];
+    let mut details = Vec::new();
+    for (stage, expected) in cases {
+        let detail = failed_execution_detail("runner output", ReceiptStatus::Failed, Some(stage));
+        assert!(detail.contains("status=failed"), "{stage:?}: {detail}");
+        assert!(detail.contains(expected), "{stage:?}: {detail}");
+        details.push((stage, detail));
+    }
+    for (i, (stage_a, detail_a)) in details.iter().enumerate() {
+        for (j, (stage_b, detail_b)) in details.iter().enumerate() {
+            if i != j {
+                assert_ne!(
+                    detail_a, detail_b,
+                    "stages {stage_a:?} and {stage_b:?} must have distinct hints"
+                );
+            }
+        }
+    }
+    assert!(!details[0].1.contains("在编译阶段中止"), "{:?}", details[0]);
+    assert!(
+        !details[1].1.contains("在测试运行阶段中止"),
+        "{:?}",
+        details[1]
+    );
+    assert!(
+        !details[2].1.contains("在准备环境阶段中止"),
+        "{:?}",
+        details[2]
+    );
+    assert!(!details[3].1.contains("失败阶段未知"), "{:?}", details[3]);
+}
+
+#[test]
+fn legacy_failed_receipt_with_compile_words_is_unknown_stage() {
+    let legacy = failed_execution_detail(
+        "error: 编译失败: cannot compile `demo`\nBUILD FAILED\n",
+        ReceiptStatus::Failed,
+        None,
+    );
+    assert!(legacy.contains("status=failed"), "{legacy}");
+    assert!(
+        legacy.contains("失败阶段未知；请打开这次执行记录查看原始输出后重跑"),
+        "{legacy}"
+    );
+    assert!(!legacy.contains("在编译阶段中止"), "{legacy}");
+
+    // 显式记录的未知阶段与旧回执同一条提示。
+    let explicit_unknown = failed_execution_detail(
+        "error[E0425]: 编译失败",
+        ReceiptStatus::Failed,
+        Some(FailureStage::Unknown),
+    );
+    assert_eq!(explicit_unknown, legacy);
+}
+
+#[test]
+fn finish_stage_failure_after_passed_summary_still_fails() {
+    let output = "running 2 tests\ntest result: ok. 2 passed; 0 failed\n";
+    let detail = failed_execution_detail(output, ReceiptStatus::Failed, Some(FailureStage::Finish));
+    assert!(detail.contains("status=failed"), "{detail}");
+    assert!(detail.contains("收尾/报告阶段"), "{detail}");
+
+    // 同样的通过摘要出现在旧回执里：仍判失败，但只说阶段未知。
+    let legacy = failed_execution_detail(output, ReceiptStatus::Failed, None);
+    assert!(legacy.contains("status=failed"), "{legacy}");
+    assert!(legacy.contains("失败阶段未知"), "{legacy}");
+}
+
+#[test]
+fn non_failed_terminal_statuses_keep_their_status_and_stage_hint() {
+    for (status, label, stage, hint) in [
+        (
+            ReceiptStatus::Cancelled,
+            "cancelled",
+            FailureStage::Setup,
+            "准备环境阶段",
+        ),
+        (
+            ReceiptStatus::TimedOut,
+            "timed_out",
+            FailureStage::Test,
+            "测试运行阶段",
+        ),
+        (
+            ReceiptStatus::Unknown,
+            "unknown",
+            FailureStage::Compile,
+            "编译阶段",
+        ),
+    ] {
+        let detail = failed_execution_detail("test result: ok. 5 passed\n", status, Some(stage));
+        assert!(
+            detail.contains(&format!("status={label}")),
+            "{status:?}: {detail}"
+        );
+        assert!(detail.contains(hint), "{status:?}: {detail}");
+    }
+    // 没记录阶段时仍保留原状态，只写未知。
+    let detail = failed_execution_detail(
+        "test result: ok. 5 passed\n",
+        ReceiptStatus::Cancelled,
+        None,
+    );
+    assert!(detail.contains("status=cancelled"), "{detail}");
+    assert!(detail.contains("失败阶段未知"), "{detail}");
+}
+
+#[test]
+fn failure_stage_roundtrips_and_legacy_receipts_decode_as_unknown() {
+    for (stage, expected) in [
+        (FailureStage::Setup, "setup"),
+        (FailureStage::Compile, "compile"),
+        (FailureStage::Test, "test"),
+        (FailureStage::Finish, "finish"),
+        (FailureStage::Unknown, "unknown"),
+    ] {
+        let record = ExecutionRecord::record(
+            "bash",
+            json!({ "command": "cargo test" }),
+            "runner output",
+            ReceiptStatus::Failed,
+            1,
+            Some(stage),
+        );
+        let value = serde_json::to_value(&record.receipt).expect("serialize receipt");
+        assert_eq!(value["failureStage"], expected, "{value}");
+        let roundtrip: ToolReceipt = serde_json::from_value(value).expect("decode receipt");
+        assert_eq!(roundtrip.failure_stage, Some(stage));
+        assert_eq!(roundtrip.failure_stage(), stage);
+    }
+
+    let record = ExecutionRecord::record(
+        "bash",
+        json!({ "command": "cargo test" }),
+        "runner output",
+        ReceiptStatus::Failed,
+        1,
+        Some(FailureStage::Compile),
+    );
+    let mut legacy = serde_json::to_value(&record.receipt).expect("serialize receipt");
+    legacy
+        .as_object_mut()
+        .expect("receipt object")
+        .remove("failureStage");
+    let decoded: ToolReceipt = serde_json::from_value(legacy).expect("decode legacy receipt");
+    assert_eq!(decoded.failure_stage, None);
+    assert_eq!(decoded.failure_stage(), FailureStage::Unknown);
+
+    // 未记录阶段时不写这个键。
+    let unset = ExecutionRecord::record(
+        "bash",
+        json!({ "command": "cargo test" }),
+        "runner output",
+        ReceiptStatus::Failed,
+        1,
+        None,
+    );
+    let value = serde_json::to_value(&unset.receipt).expect("serialize receipt");
+    assert!(value.get("failureStage").is_none(), "{value}");
+
+    // WorkEvidence 复制阶段并可往返，旧证据缺省为 None。
+    let evidence = WorkEvidence::from(&record.receipt);
+    assert_eq!(evidence.failure_stage, Some(FailureStage::Compile));
+    let evidence_json = serde_json::to_value(&evidence).expect("serialize evidence");
+    assert_eq!(evidence_json["failureStage"], "compile");
+    let evidence_back: WorkEvidence =
+        serde_json::from_value(evidence_json).expect("decode evidence");
+    assert_eq!(evidence_back.failure_stage, Some(FailureStage::Compile));
+
+    let mut legacy_evidence = serde_json::to_value(&evidence).expect("serialize evidence");
+    legacy_evidence
+        .as_object_mut()
+        .expect("evidence object")
+        .remove("failureStage");
+    let legacy_back: WorkEvidence =
+        serde_json::from_value(legacy_evidence).expect("decode legacy evidence");
+    assert_eq!(legacy_back.failure_stage, None);
+}
+
+#[test]
+fn failure_stage_is_outside_the_signature_binding() {
+    let keys = tempfile::tempdir().expect("keys");
+    let signer = ReceiptSigner::load_or_create(keys.path()).expect("signer");
+    let context = ReceiptContext::for_session("parent", "child", keys.path());
+    let build = |stage| {
+        let mut record = ExecutionRecord::record(
+            "bash",
+            json!({ "command": "cargo test" }),
+            "test result: ok. 2 passed\n",
+            ReceiptStatus::Failed,
+            7,
+            stage,
+        );
+        record.sign(&signer, &context, "call-7");
+        record
+    };
+    let legacy = build(None);
+    let staged = build(Some(FailureStage::Compile));
+    let legacy_receipt = legacy.receipt.signed_receipt.as_ref().expect("signed");
+    let staged_receipt = staged.receipt.signed_receipt.as_ref().expect("signed");
+    assert_eq!(
+        legacy_receipt.decision_digest, staged_receipt.decision_digest,
+        "failure stage must not change the decision digest"
+    );
+    assert!(legacy.verify());
+    assert!(staged.verify());
+
+    // 阶段不在签名绑定里：签后改动它不会让回执失效。
+    let mut tampered = staged.clone();
+    tampered.receipt.failure_stage = Some(FailureStage::Setup);
+    assert!(tampered.verify());
+
+    // WorkEvidence 的签名绑定同样不含阶段。
+    let evidence = WorkEvidence::from(&staged.receipt);
+    let mut changed = evidence.clone();
+    changed.failure_stage = Some(FailureStage::Finish);
+    let resigned = signer.sign(&changed.binding(&context));
+    assert_eq!(
+        resigned.decision_digest, legacy_receipt.decision_digest,
+        "WorkEvidence binding must not include failure stage"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_runner_reports_the_stage_it_actually_aborted_in() {
+    use kiana_session::acceptance::staged_runner::{StageSpec, StagedRunner};
+    use tokio_util::sync::CancellationToken;
+
+    let stages = [
+        (
+            FailureStage::Setup,
+            "echo 'compile failed: error[E0425]'; exit 2",
+        ),
+        (
+            FailureStage::Compile,
+            "echo 'test result: ok. 1 passed'; exit 2",
+        ),
+        (FailureStage::Test, "echo 'setup complete'; exit 2"),
+        (FailureStage::Finish, "echo '2 passed'; exit 2"),
+    ];
+    let cancel = CancellationToken::new();
+    for (index, (expected, failing_script)) in stages.into_iter().enumerate() {
+        let spec = |stage_index: usize| {
+            if stage_index == index {
+                StageSpec::new("/bin/sh", ["-c", failing_script])
+            } else {
+                StageSpec::new("/bin/sh", ["-c", "exit 0"])
+            }
+        };
+        let runner = StagedRunner::new(spec(0), spec(1), spec(2), spec(3));
+        let outcome = runner.run(&cancel).await;
+        assert_eq!(outcome.status, ReceiptStatus::Failed, "{expected:?}");
+        assert_eq!(
+            outcome.failure_stage,
+            Some(expected),
+            "{expected:?}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.stages.len(),
+            index + 1,
+            "later stages must not run after {expected:?}: {outcome:?}"
+        );
+        assert_eq!(outcome.stages[index].stage, expected);
+        assert_eq!(outcome.stages[index].status, ReceiptStatus::Failed);
+        assert_eq!(outcome.stages[index].exit_code, Some(2));
+        for prior in &outcome.stages[..index] {
+            assert_eq!(prior.status, ReceiptStatus::Succeeded, "{outcome:?}");
+        }
+
+        let mut record = ExecutionRecord::record(
+            "bash",
+            json!({ "command": "cargo test" }),
+            "runner output",
+            ReceiptStatus::Failed,
+            1,
+            None,
+        );
+        outcome.apply_to_receipt(&mut record.receipt);
+        assert_eq!(record.receipt.failure_stage(), expected);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_runner_requires_every_stage_to_succeed_with_its_own_condition() {
+    use kiana_session::acceptance::staged_runner::{StageSpec, StagedRunner};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let cancel = CancellationToken::new();
+    let runner = StagedRunner::new(
+        StageSpec::new("/bin/sh", ["-c", "printf setup; touch made-in-cwd"]),
+        StageSpec::new("/bin/sh", ["-c", "printf compile"]),
+        StageSpec::new("/bin/sh", ["-c", "printf 'test result: ok. 1 passed\\n'"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 3"]).with_success_code(3),
+    )
+    .with_cwd(temp.path());
+    let outcome = runner.run(&cancel).await;
+    assert_eq!(outcome.status, ReceiptStatus::Succeeded, "{outcome:?}");
+    assert_eq!(outcome.failure_stage, None);
+    assert_eq!(outcome.stages.len(), 4);
+    assert_eq!(outcome.stages[0].stdout, "setup");
+    assert_eq!(outcome.stages[1].stdout, "compile");
+    assert_eq!(outcome.stages[3].exit_code, Some(3));
+    assert!(temp.path().join("made-in-cwd").exists());
+
+    let mut record = ExecutionRecord::record(
+        "bash",
+        json!({ "command": "cargo test" }),
+        "runner output",
+        ReceiptStatus::Failed,
+        1,
+        Some(FailureStage::Test),
+    );
+    outcome.apply_to_receipt(&mut record.receipt);
+    assert_eq!(record.receipt.failure_stage, None);
+
+    // 输出有界，超出上限时标记截断。
+    let capped = StagedRunner::new(
+        StageSpec::new("/bin/sh", ["-c", "printf 0123456789"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+    )
+    .with_output_cap(4);
+    let outcome = capped.run(&cancel).await;
+    assert_eq!(outcome.status, ReceiptStatus::Succeeded, "{outcome:?}");
+    assert_eq!(outcome.stages[0].stdout, "0123");
+    assert!(outcome.stages[0].truncated);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_runner_marks_a_stage_that_cannot_start_as_failed_setup() {
+    use kiana_session::acceptance::staged_runner::{StageSpec, StagedRunner};
+    use tokio_util::sync::CancellationToken;
+
+    let runner = StagedRunner::new(
+        StageSpec::new(
+            "/nonexistent/kiana-staged-runner-missing-binary",
+            Vec::<&str>::new(),
+        ),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+    );
+    let outcome = runner.run(&CancellationToken::new()).await;
+    assert_eq!(outcome.status, ReceiptStatus::Failed, "{outcome:?}");
+    assert_eq!(outcome.failure_stage, Some(FailureStage::Setup));
+    assert_eq!(outcome.stages.len(), 1);
+    assert_eq!(outcome.stages[0].status, ReceiptStatus::Failed);
+    assert_eq!(outcome.stages[0].exit_code, None);
+    assert!(!outcome.stages[0].stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_runner_cancel_and_timeout_report_the_running_stage() {
+    use std::time::{Duration, Instant};
+
+    use kiana_session::acceptance::staged_runner::{StageSpec, StagedRunner};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let marker = temp.path().join("started");
+    let marker_str = marker.to_string_lossy().into_owned();
+    let cancel = CancellationToken::new();
+    let runner = StagedRunner::new(
+        StageSpec::new(
+            "/bin/sh",
+            [
+                "-c",
+                "touch \"$1\"; exec sleep 30",
+                "sh",
+                marker_str.as_str(),
+            ],
+        ),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+    );
+    let run_cancel = cancel.clone();
+    let task = tokio::spawn(async move { runner.run(&run_cancel).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first stage should start");
+    let started = Instant::now();
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("runner should stop after cancel")
+        .expect("runner task");
+    assert_eq!(outcome.status, ReceiptStatus::Cancelled, "{outcome:?}");
+    assert_eq!(outcome.failure_stage, Some(FailureStage::Setup));
+    assert_eq!(outcome.stages.len(), 1);
+    assert_eq!(outcome.stages[0].status, ReceiptStatus::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancel must not wait for the child to finish"
+    );
+
+    // 超时同样由当前正在执行的阶段确认。
+    let slow = StagedRunner::new(
+        StageSpec::new("/bin/sh", ["-c", "exec sleep 30"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+        StageSpec::new("/bin/sh", ["-c", "exit 0"]),
+    )
+    .with_timeout(Duration::from_millis(200));
+    let started = Instant::now();
+    let outcome = slow.run(&CancellationToken::new()).await;
+    assert_eq!(outcome.status, ReceiptStatus::TimedOut, "{outcome:?}");
+    assert_eq!(outcome.failure_stage, Some(FailureStage::Setup));
+    assert_eq!(outcome.stages.len(), 1);
+    assert_eq!(outcome.stages[0].status, ReceiptStatus::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout must kill the stage promptly"
+    );
 }

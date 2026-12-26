@@ -107,6 +107,7 @@ fn verified_evidence(path: &str) -> WorkEvidence {
         args_artifact: None,
         output_artifact: None,
         status: "succeeded".to_string(),
+        failure_stage: None,
         host_builtin: Some(true),
         signed_receipt: None,
     }
@@ -793,6 +794,7 @@ async fn only_tests_on_the_final_authenticated_checkout_prove_acceptance() {
                 &id,
                 &json!("test result: ok. 1 passed; 0 failed"),
                 ReceiptStatus::Succeeded,
+                None,
                 Some((&signer, &context)),
             );
             scopes.push(WorkReceiptScope {

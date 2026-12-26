@@ -58,6 +58,7 @@ impl SubagentRuntime {
         args: &JsonValue,
         output: String,
         status: ReceiptStatus,
+        failure_stage: Option<crate::subagent::result::FailureStage>,
         signing: Option<(
             &crate::receipt::ReceiptSigner,
             &crate::receipt::ReceiptContext,
@@ -73,7 +74,8 @@ impl SubagentRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let seq = self.next_execution_seq.fetch_add(1, Ordering::SeqCst);
-        let mut record = ExecutionRecord::record(call.name, args.clone(), output, status, seq);
+        let mut record =
+            ExecutionRecord::record(call.name, args.clone(), output, status, seq, failure_stage);
         if let Some((signer, context)) = signing {
             record.sign(signer, context, call.id);
         }
