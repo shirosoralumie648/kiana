@@ -6,7 +6,7 @@
 
 ## 先看本次会话的实际配置
 
-在交互终端输入 `:runtime`，无界面使用 `kiana --app agent -p '/status --runtime --json'`。结果显示当前模型、API、模型目录来源、窗口和输出上限、[适配器生效选项](../05-agent-model-and-tools.md#确认实际模型和遥测)、遥测记录与导出信号、内容采集及 Work 派工策略。普通 `/status --json` 保持原有结构。这个查询不打印凭据或完整端点。导出开启只表明本地已配置发送，不能证明接收方已收到。
+在交互终端输入 `:runtime`，无界面使用 `kiana --app agent -p '/status --runtime --json'`。结果显示当前模型、API、模型目录来源、窗口和输出上限、[适配器生效选项](../05-agent-model-and-tools.md#确认实际模型和遥测)、遥测记录与导出信号、内容记录开关与字符上限及 Work 派工策略。普通 `/status --json` 保持原有结构。这个查询不打印凭据或完整端点。导出开启只表明本地已配置发送，不能证明接收方已收到。
 
 分别检查安装上报、匿名用量偏好与运行期 OpenTelemetry。设置 `KIANA_TELEMETRY=0`、`OTEL_SDK_DISABLED=1`、离线开关或用户设置可能作用于不同环节。请使用明确的开关值，并核对实际会话。模型请求和已授权工具有自己的联网行为。
 
@@ -224,7 +224,7 @@ bash 等直接子进程会继承它们。库调用的离线开关在调用期间
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`（默认）、`http/json`、`grpc` | `http/protobuf`；未知值回退到它 |
 | `OTEL_EXPORTER_OTLP_HEADERS` | 逗号分隔的 `key=value` 请求头 | 空 |
 | `OTEL_SERVICE_NAME` | 资源属性 `service.name` | `kiana` |
-| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | 设为 `true`（大小写不敏感，可带首尾空白）才捕获提示词/工具参数与结果 | 关闭 |
+| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | 存在时覆盖 `telemetry.contentCapture`，设为 `true`（大小写不敏感，可带首尾空白）才捕获提示词、消息与工具内容 | 未设置时用 `telemetry.contentCapture`（默认关闭） |
 
 示例：
 
@@ -237,7 +237,7 @@ kiana
 限制与说明：
 
 - 导出启用且端点已配置时，会话默认每 30 秒尝试发送积累的追踪、指标和已接入的日志。首次导出等待一个完整周期，正常关闭时也会刷新待发数据。可用 `telemetry.exportIntervalMs` 设置周期，范围 1000–600000 毫秒。导出失败会记录诊断，Agent 主流程继续执行。
-- 默认不记录提示词与工具内容；只有显式设置捕获变量才记录，开启前请确认数据敏感性。该开关在会话遥测构造时读取一次，修改后需要重启会话。
+- 默认不记录提示词与工具内容。可以在 settings 中设置 `telemetry.contentCapture` 开启、`telemetry.contentCaptureMaxChars` 调整单条内容上限（默认 4096 字符）；环境变量 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 存在时优先于 settings。开启前请确认数据敏感性。`:runtime` 和“工作台设置 → 运行配置”显示当前开关与上限。该开关在会话遥测构造时读取一次，修改后需要重启会话。
 - OTLP 编码是子集，当前没有 gRPC 端到端测试；需要严格验证时优先使用 `http/protobuf`。
 - `--offline` 或 `KIANA_OFFLINE=1` 会停用已配置的 OTLP 导出。
 - SDK 状态行的 `OTLP allowed` 表示导出策略允许发送，`OTLP blocked` 表示被设置或环境禁用。它与 `doctor` 使用同一判断。是否已配置并加载导出器请查看 `:runtime`，发送是否成功还需核对接收端。
@@ -251,6 +251,21 @@ kiana
 - 压缩、hook 与启动阶段按真实起止时间记录 span，不把耗时整体记到收尾时刻。
 - 会话被取消或中途退出时，尚未结束的模型与工具 span 会被收尾，状态记为 `interrupted` 并带 `kiana.span.interrupted=true` 属性。
 - 没有配置 OTLP 端点时 span 只留在内存，不产生额外网络请求。
+
+### 内容捕获记录什么
+
+内容捕获关闭时，span 只记录模型、工具名、用量、耗时、状态和错误类型等元数据，不写提示词、消息正文、工具参数或结果。开启后在原有属性之外记录：
+
+| span | 属性 | 内容 |
+| --- | --- | --- |
+| `chat <model>` | `gen_ai.system.instructions` | 系统提示全文；未变化时只写 `gen_ai.system.instructions.sha256` 哈希 |
+| `chat <model>` | `gen_ai.tool.definitions` | 当前工具定义全文；未变化时只写 `gen_ai.tool.definitions.sha256` 哈希 |
+| `chat <model>` | `gen_ai.input.messages` | 本次请求的非 system 消息（用户消息、历史回答与工具结果） |
+| `chat <model>` | `gen_ai.output.messages` | 本次模型回复（失败时也写最终 assistant 消息） |
+| `execute_tool <tool>` | `gen_ai.tool.call.arguments` | 工具调用参数 |
+| `execute_tool <tool>` | `gen_ai.tool.call.result` | 工具执行结果，失败结果同样记录 |
+
+系统提示和工具定义在同一会话内第一次出现或内容发生变化时写全文，之后内容没变只写哈希，用来定位缓存前缀断点。每条正文先按密钥规则脱敏（例如 `sk-…`、Bearer 令牌、`authorization` 头等替换为 `[REDACTED]`），再按 `telemetry.contentCaptureMaxChars`（默认 4096 字符）截断；发生截断时该 span 带 `truncated=true` 属性。导出前仍会按同样的内容键规则过滤和脱敏。完整请求落本地文件不在这一开关范围内。
 
 ### 导出失败时如何判断
 

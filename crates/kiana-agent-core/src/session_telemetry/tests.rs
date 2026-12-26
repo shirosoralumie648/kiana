@@ -532,3 +532,219 @@ async fn live_model_and_tool_spans_pair_by_start_and_end() {
         "parallel tool spans must overlap in time"
     );
 }
+
+fn content_context(system_prompt: &str, user_text: &str) -> TranscriptContext {
+    kiana_ai::utils::transcript::normalize_context(&kiana_ai::types::Context {
+        system_prompt: Some(system_prompt.to_string()),
+        messages: vec![kiana_ai::types::Message::User(
+            kiana_ai::types::UserMessage {
+                role: kiana_ai::types::UserRole::User,
+                content: kiana_ai::types::UserContent::Text(user_text.to_string()),
+                timestamp: 0,
+            },
+        )],
+        tools: Some(vec![kiana_ai::types::Tool {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            constrained_sampling: None,
+        }]),
+    })
+}
+
+fn text_assistant(text: &str) -> kiana_ai::types::AssistantMessage {
+    kiana_ai::types::AssistantMessage {
+        content: vec![kiana_ai::types::AssistantContentBlock::Text(
+            kiana_ai::types::TextContent {
+                kind_text: kiana_ai::types::TextKind::Text,
+                text: text.to_string(),
+                text_signature: None,
+            },
+        )],
+        ..Default::default()
+    }
+}
+
+fn api_record() -> ApiCallRecord {
+    ApiCallRecord {
+        provider: "openai".into(),
+        model: "gpt-5".into(),
+        response_model: None,
+        duration_ms: 10.0,
+        ttft_ms: None,
+        ttfm_ms: None,
+        usage: Usage::default(),
+        cost_source: None,
+        stop_reason: Some("stop".into()),
+        error_type: None,
+    }
+}
+
+fn string_attr<'a>(span: &'a kiana_telemetry::index::StoredSpan, key: &str) -> &'a str {
+    match span.attributes.get(key) {
+        Some(AttributeValue::String(value)) => value,
+        other => panic!("{key} missing or not a string: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn content_capture_writes_prompt_messages_tools_and_output() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::enabled());
+    let context = content_context("You are Kiana.", "read parser.txt please");
+    telemetry.begin_api_call(&context, "openai", "gpt-5").await;
+    telemetry
+        .finish_api_call_with_assistant(&api_record(), Some(&text_assistant("file says hi")))
+        .await;
+    let spans = telemetry.recorded_spans().await;
+    let chat = spans.iter().find(|s| s.name == "chat gpt-5").expect("chat");
+    assert!(string_attr(chat, "gen_ai.system.instructions").contains("You are Kiana."));
+    assert_eq!(
+        string_attr(chat, "gen_ai.system.instructions.sha256").len(),
+        64
+    );
+    assert!(string_attr(chat, "gen_ai.tool.definitions").contains("\"read\""));
+    assert_eq!(
+        string_attr(chat, "gen_ai.tool.definitions.sha256").len(),
+        64
+    );
+    let input = string_attr(chat, "gen_ai.input.messages");
+    assert!(input.contains("read parser.txt please"), "input: {input}");
+    assert!(
+        !input.contains("You are Kiana."),
+        "system must not repeat in input"
+    );
+    assert!(string_attr(chat, "gen_ai.output.messages").contains("file says hi"));
+    assert!(!chat.attributes.contains_key("truncated"));
+}
+
+#[tokio::test]
+async fn prompt_and_tools_write_full_text_only_when_changed() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::enabled());
+    let first = content_context("prompt v1", "hello");
+    telemetry.begin_api_call(&first, "openai", "gpt-5").await;
+    telemetry.finish_api_call(&api_record()).await;
+    telemetry.begin_api_call(&first, "openai", "gpt-5").await;
+    telemetry.finish_api_call(&api_record()).await;
+    let changed = content_context("prompt v2", "hello");
+    telemetry.begin_api_call(&changed, "openai", "gpt-5").await;
+    telemetry.finish_api_call(&api_record()).await;
+
+    let spans = telemetry.recorded_spans().await;
+    let chats: Vec<_> = spans.iter().filter(|s| s.name == "chat gpt-5").collect();
+    assert_eq!(chats.len(), 3);
+    assert!(string_attr(chats[0], "gen_ai.system.instructions").contains("prompt v1"));
+    assert!(chats[0].attributes.contains_key("gen_ai.tool.definitions"));
+    // 第二次：系统提示和工具定义都没变，只写哈希。
+    assert!(
+        !chats[1]
+            .attributes
+            .contains_key("gen_ai.system.instructions")
+    );
+    assert!(!chats[1].attributes.contains_key("gen_ai.tool.definitions"));
+    assert_eq!(
+        string_attr(chats[1], "gen_ai.system.instructions.sha256"),
+        string_attr(chats[0], "gen_ai.system.instructions.sha256")
+    );
+    assert_eq!(
+        string_attr(chats[1], "gen_ai.tool.definitions.sha256"),
+        string_attr(chats[0], "gen_ai.tool.definitions.sha256")
+    );
+    // 第三次：系统提示变了写新全文，工具定义仍只写哈希。
+    assert!(string_attr(chats[2], "gen_ai.system.instructions").contains("prompt v2"));
+    assert_ne!(
+        string_attr(chats[2], "gen_ai.system.instructions.sha256"),
+        string_attr(chats[0], "gen_ai.system.instructions.sha256")
+    );
+    assert!(!chats[2].attributes.contains_key("gen_ai.tool.definitions"));
+    assert!(
+        chats[2]
+            .attributes
+            .contains_key("gen_ai.tool.definitions.sha256")
+    );
+}
+
+#[tokio::test]
+async fn tool_content_is_scrubbed_truncated_and_kept_on_failure() {
+    let capture = ContentCapture::from_settings(true, 32, None);
+    let telemetry = SessionTelemetry::new().with_capture(capture);
+    let args = serde_json::json!({"command": "echo sk-abcdef1234567890"});
+    telemetry
+        .begin_tool_call_with_args("c1", "bash", Some(&args))
+        .await;
+    let result = serde_json::json!({
+        "content": [{"type": "text", "text": "token sk-abcdef1234567890 and more text beyond limit"}],
+        "isError": true
+    });
+    telemetry
+        .finish_tool_call_with_result(
+            &ToolCallRecord {
+                tool_name: "bash".into(),
+                tool_call_id: "c1".into(),
+                status: ToolStatus::Error,
+                duration_ms: 5.0,
+                error_type: Some("tool_error".into()),
+            },
+            Some(&result),
+        )
+        .await;
+    let spans = telemetry.recorded_spans().await;
+    let tool = spans
+        .iter()
+        .find(|s| s.name == "execute_tool bash")
+        .expect("tool");
+    let arguments = string_attr(tool, "gen_ai.tool.call.arguments");
+    assert!(arguments.contains("[REDACTED]"), "arguments: {arguments}");
+    assert!(!arguments.contains("sk-abcdef1234567890"));
+    let output = string_attr(tool, "gen_ai.tool.call.result");
+    assert!(output.contains("[REDACTED]"), "result: {output}");
+    assert!(!output.contains("sk-abcdef1234567890"));
+    assert!(output.chars().count() <= 32, "result too long: {output}");
+    assert_eq!(
+        tool.attributes.get("truncated"),
+        Some(&AttributeValue::Boolean(true))
+    );
+}
+
+#[tokio::test]
+async fn content_capture_disabled_writes_no_content_or_hashes() {
+    let telemetry = SessionTelemetry::new().with_capture(ContentCapture::disabled());
+    let context = content_context("secret prompt", "secret user text");
+    telemetry.begin_api_call(&context, "openai", "gpt-5").await;
+    telemetry
+        .finish_api_call_with_assistant(&api_record(), Some(&text_assistant("secret answer")))
+        .await;
+    telemetry
+        .begin_tool_call_with_args(
+            "c1",
+            "read",
+            Some(&serde_json::json!({"path": "secret.txt"})),
+        )
+        .await;
+    telemetry
+        .finish_tool_call_with_result(
+            &ToolCallRecord {
+                tool_name: "read".into(),
+                tool_call_id: "c1".into(),
+                status: ToolStatus::Ok,
+                duration_ms: 5.0,
+                error_type: None,
+            },
+            Some(&serde_json::json!({"content": "secret file body"})),
+        )
+        .await;
+    let spans = telemetry.recorded_spans().await;
+    for span in &spans {
+        for key in span.attributes.keys() {
+            assert!(
+                !key.starts_with("gen_ai.input.messages")
+                    && !key.starts_with("gen_ai.output.messages")
+                    && !key.starts_with("gen_ai.system.instructions")
+                    && !key.starts_with("gen_ai.tool.definitions")
+                    && !key.starts_with("gen_ai.tool.call.arguments")
+                    && !key.starts_with("gen_ai.tool.call.result"),
+                "unexpected content key {key} on {}",
+                span.name
+            );
+        }
+    }
+}

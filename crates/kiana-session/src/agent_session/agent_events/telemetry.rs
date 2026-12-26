@@ -37,10 +37,10 @@ impl Core {
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
-                ..
+                args,
             } => {
                 self.telemetry
-                    .begin_tool_call(tool_call_id, tool_name)
+                    .begin_tool_call_with_args(tool_call_id, tool_name, Some(args))
                     .await;
             }
             AgentEvent::ToolExecutionEnd {
@@ -131,23 +131,26 @@ impl Core {
             .map(|tracker| (tracker.ttft_ms(), tracker.ttfm_ms()))
             .unwrap_or_default();
         self.telemetry
-            .finish_api_call(&ApiCallRecord {
-                provider: assistant.provider.clone(),
-                model: assistant.model.clone(),
-                response_model: assistant.response_model.clone(),
-                duration_ms: assistant.duration_ms.unwrap_or(0.0),
-                ttft_ms,
-                ttfm_ms,
-                usage,
-                cost_source,
-                stop_reason: Some(stop_reason_label(assistant.stop_reason).to_string()),
-                error_type: is_error.then(|| {
-                    assistant
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| "provider_error".to_string())
-                }),
-            })
+            .finish_api_call_with_assistant(
+                &ApiCallRecord {
+                    provider: assistant.provider.clone(),
+                    model: assistant.model.clone(),
+                    response_model: assistant.response_model.clone(),
+                    duration_ms: assistant.duration_ms.unwrap_or(0.0),
+                    ttft_ms,
+                    ttfm_ms,
+                    usage,
+                    cost_source,
+                    stop_reason: Some(stop_reason_label(assistant.stop_reason).to_string()),
+                    error_type: is_error.then(|| {
+                        assistant
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "provider_error".to_string())
+                    }),
+                },
+                Some(assistant),
+            )
             .await;
     }
 
@@ -162,13 +165,16 @@ impl Core {
         let status = tool_status_from_event(result, is_error, duration_ms);
         let error_type = tool_status_error_type(status).map(str::to_string);
         self.telemetry
-            .finish_tool_call(&ToolCallRecord {
-                tool_name: tool_name.to_string(),
-                tool_call_id: tool_call_id.to_string(),
-                status,
-                duration_ms: duration_ms.unwrap_or(0.0),
-                error_type,
-            })
+            .finish_tool_call_with_result(
+                &ToolCallRecord {
+                    tool_name: tool_name.to_string(),
+                    tool_call_id: tool_call_id.to_string(),
+                    status,
+                    duration_ms: duration_ms.unwrap_or(0.0),
+                    error_type,
+                },
+                Some(result),
+            )
             .await;
     }
 

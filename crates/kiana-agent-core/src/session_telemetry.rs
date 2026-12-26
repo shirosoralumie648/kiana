@@ -31,6 +31,7 @@
 //! `flush()` 把内部记录（若有内存 store）转交给可选的 [`OtlpExporter`] 并导出；导出失败
 //! 只体现在 [`ExportOutcome`] 里，不影响调用方。
 
+mod content;
 mod lifecycle;
 mod records;
 mod timing;
@@ -422,6 +423,11 @@ impl SessionTelemetry {
     /// 内容捕获是否开启。
     pub fn capture_content(&self) -> bool {
         self.capture.is_enabled()
+    }
+
+    /// 内容捕获的字符上限。
+    pub fn content_capture_max_chars(&self) -> usize {
+        self.capture.max_chars()
     }
 
     /// 底层 context。

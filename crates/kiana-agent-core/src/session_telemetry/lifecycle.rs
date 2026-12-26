@@ -4,14 +4,16 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kiana_ai::types::TranscriptContext;
+use kiana_ai::types::{AssistantMessage, TranscriptContext};
 use kiana_telemetry::otel::{derive_span_id, derive_trace_id};
 use kiana_telemetry::w3c::{SpanId, TraceContext, TraceId, TraceParent};
 use kiana_telemetry::{AttributeValue, SpanAttributes, names};
+use serde_json::Value;
 
 use super::{
     ApiCallRecord, CompactionRecord, HookRunRecord, SessionSpan, SessionTelemetry, ToolCallRecord,
 };
+use crate::session_telemetry::content;
 use crate::session_telemetry::records::{api_call_attributes, tool_call_attributes};
 use crate::session_telemetry::timing::{in_time_window, time_window};
 
@@ -25,6 +27,10 @@ pub(crate) struct LifecycleState {
     pub open_models: VecDeque<OpenModelCall>,
     pub open_tools: HashMap<String, SessionSpan>,
     pub tool_trace_contexts: HashMap<String, TraceContext>,
+    /// 上一次写入 span 全文的系统提示哈希；未变化时只写哈希。
+    pub system_prompt_hash: Option<String>,
+    /// 上一次写入 span 全文的工具定义哈希；未变化时只写哈希。
+    pub tool_definitions_hash: Option<String>,
 }
 
 pub(crate) fn lock_state(mutex: &Mutex<LifecycleState>) -> MutexGuard<'_, LifecycleState> {
@@ -79,7 +85,7 @@ fn tool_initial_attributes(tool_name: &str, tool_call_id: &str) -> SpanAttribute
 
 impl SessionTelemetry {
     /// 模型请求发出时立即开启 `chat <model>` span，记入待收尾队列。
-    pub async fn begin_api_call(&self, _context: &TranscriptContext, provider: &str, model: &str) {
+    pub async fn begin_api_call(&self, context: &TranscriptContext, provider: &str, model: &str) {
         let mut attributes = SpanAttributes::new();
         attributes.insert(
             "gen_ai.operation.name".into(),
@@ -97,6 +103,13 @@ impl SessionTelemetry {
             .start_session_span(format!("chat {model}"), attributes)
             .await
         {
+            let content_attributes = {
+                let mut state = lock_state(&self.lifecycle);
+                content::api_start_attributes(self.capture, context, &mut state)
+            };
+            if !content_attributes.is_empty() {
+                span.span().set_attributes(content_attributes);
+            }
             lock_state(&self.lifecycle)
                 .open_models
                 .push_back(OpenModelCall { span });
@@ -105,11 +118,24 @@ impl SessionTelemetry {
 
     /// 模型请求收到最终 assistant 消息时收尾队首模型 span。
     pub async fn finish_api_call(&self, record: &ApiCallRecord) {
+        self.finish_api_call_with_assistant(record, None).await;
+    }
+
+    /// 收尾队首模型 span，并在捕获开启时写入输出消息。
+    pub async fn finish_api_call_with_assistant(
+        &self,
+        record: &ApiCallRecord,
+        assistant: Option<&AssistantMessage>,
+    ) {
         self.record_api_log(record);
         let open = lock_state(&self.lifecycle).open_models.pop_front();
         self.record_api_metrics(record);
+        let mut attributes = api_call_attributes(record);
+        if let Some(assistant) = assistant {
+            attributes.extend(content::api_output_attributes(self.capture, assistant));
+        }
         if let Some(open) = open {
-            open.span.span().set_attributes(api_call_attributes(record));
+            open.span.span().set_attributes(attributes);
             match &record.error_type {
                 Some(error_type) => {
                     open.span
@@ -124,10 +150,7 @@ impl SessionTelemetry {
         let window = time_window(end_ms - record.duration_ms.max(0.0), end_ms);
         in_time_window(Some(window), async {
             let span = self
-                .start_session_span(
-                    format!("chat {}", record.model),
-                    api_call_attributes(record),
-                )
+                .start_session_span(format!("chat {}", record.model), attributes)
                 .await;
             if let Ok(span) = span {
                 match &record.error_type {
@@ -144,11 +167,23 @@ impl SessionTelemetry {
 
     /// 工具开始执行时按 `tool_call_id` 建 `execute_tool` span 并登记 TRACEPARENT 上下文。
     pub async fn begin_tool_call(&self, tool_call_id: &str, tool_name: &str) {
+        self.begin_tool_call_with_args(tool_call_id, tool_name, None)
+            .await;
+    }
+
+    /// 工具开始执行时建 span，并在捕获开启时写入调用参数。
+    pub async fn begin_tool_call_with_args(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        args: Option<&Value>,
+    ) {
+        let mut attributes = tool_initial_attributes(tool_name, tool_call_id);
+        if let Some(args) = args {
+            attributes.extend(content::tool_arguments_attributes(self.capture, args));
+        }
         let span = self
-            .start_session_span(
-                format!("execute_tool {tool_name}"),
-                tool_initial_attributes(tool_name, tool_call_id),
-            )
+            .start_session_span(format!("execute_tool {tool_name}"), attributes)
             .await;
         if let Ok(span) = span {
             let replaced = {
@@ -168,6 +203,15 @@ impl SessionTelemetry {
 
     /// 工具执行结束时按 `tool_call_id` 找到对应 span，写入终态并收尾。
     pub async fn finish_tool_call(&self, record: &ToolCallRecord) {
+        self.finish_tool_call_with_result(record, None).await;
+    }
+
+    /// 工具执行结束时写入结果（失败也写），并收尾对应 span。
+    pub async fn finish_tool_call_with_result(
+        &self,
+        record: &ToolCallRecord,
+        result: Option<&Value>,
+    ) {
         let kind = names::tool_kind(&record.tool_name).to_string();
         self.record_tool_metrics(record, &kind);
         let open = {
@@ -175,9 +219,12 @@ impl SessionTelemetry {
             state.tool_trace_contexts.remove(&record.tool_call_id);
             state.open_tools.remove(&record.tool_call_id)
         };
+        let mut attributes = tool_call_attributes(record, &kind);
+        if let Some(result) = result {
+            attributes.extend(content::tool_result_attributes(self.capture, result));
+        }
         if let Some(span) = open {
-            span.span()
-                .set_attributes(tool_call_attributes(record, &kind));
+            span.span().set_attributes(attributes);
             match &record.error_type {
                 Some(error_type) => {
                     span.finish_with_error(error_type, "tool execution failed")
@@ -191,10 +238,7 @@ impl SessionTelemetry {
         let window = time_window(end_ms - record.duration_ms.max(0.0), end_ms);
         in_time_window(Some(window), async {
             let span = self
-                .start_session_span(
-                    format!("execute_tool {}", record.tool_name),
-                    tool_call_attributes(record, &kind),
-                )
+                .start_session_span(format!("execute_tool {}", record.tool_name), attributes)
                 .await;
             if let Ok(span) = span {
                 match &record.error_type {

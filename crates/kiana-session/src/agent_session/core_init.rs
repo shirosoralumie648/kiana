@@ -19,7 +19,7 @@ pub(super) struct TelemetryLifecycle {
 }
 
 impl AgentSession {
-    pub(crate) fn telemetry_status(&self) -> (Vec<&'static str>, bool, bool) {
+    pub(crate) fn telemetry_status(&self) -> (Vec<&'static str>, bool, usize, bool) {
         let lifecycle = lock(&self.core.telemetry_lifecycle);
         let signals = if lifecycle.as_ref().is_some_and(|state| state.export_enabled) {
             self.core.telemetry.export_signals()
@@ -29,6 +29,7 @@ impl AgentSession {
         (
             signals,
             self.core.telemetry.capture_content(),
+            self.core.telemetry.content_capture_max_chars(),
             lifecycle
                 .as_ref()
                 .is_some_and(|state| state.log_sink.is_some()),

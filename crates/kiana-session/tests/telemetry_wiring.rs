@@ -11,6 +11,7 @@ use kiana_agent_core::SessionTelemetry;
 use kiana_ai::providers::faux::{FauxAssistantMessageOptions, FauxResponseStep, faux_tool_call};
 use kiana_ai::types::StopReason;
 use kiana_session::agent_session::PromptOptions;
+use kiana_telemetry::ContentCapture;
 use kiana_telemetry::metrics::DropReason;
 use kiana_telemetry::names::{SESSION_TURNS, TURN_TTFM_MS, TURN_TTFT_MS};
 use kiana_telemetry::otel::{OtlpConfig, OtlpExporter, OtlpProtocol, OtlpSignal};
@@ -281,6 +282,214 @@ async fn bash_traceparent_uses_the_tool_span_id() {
             tool.ended_ms.is_some(),
             "tool span must be settled on normal completion"
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+fn read_step(path: &str) -> FauxResponseStep {
+    let call = faux_tool_call(
+        "read",
+        serde_json::from_value(json!({"path": path})).unwrap(),
+    );
+    common::faux_tool_response(call, StopReason::ToolUse)
+}
+
+fn attr_text<'a>(span: &'a kiana_telemetry::index::StoredSpan, key: &str) -> Option<&'a str> {
+    match span.attributes.get(key) {
+        Some(kiana_telemetry::AttributeValue::String(value)) => Some(value),
+        _ => None,
+    }
+}
+
+/// 打开内容捕获时，读文件再回答的整条链路要导出系统提示、用户消息、工具定义、
+/// 工具参数、工具结果和最终回答。
+#[tokio::test]
+async fn content_capture_on_exports_prompt_messages_tool_and_answer() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new().with_capture(ContentCapture::enabled()));
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            output_language: Some("中文".into()),
+            ..Default::default()
+        })
+        .await;
+        std::fs::write(
+            harness.temp_dir.path().join("parser.txt"),
+            "parser file content 42\n",
+        )
+        .unwrap();
+        harness.set_responses(vec![
+            read_step("parser.txt"),
+            faux_text_response("文件里写着 42"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "请读 parser.txt 再回答".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let chats: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name.starts_with("chat "))
+            .collect();
+        assert_eq!(chats.len(), 2, "one chat span per model call");
+        assert!(
+            chats.iter().any(|span| {
+                attr_text(span, "gen_ai.system.instructions").is_some_and(|text| !text.is_empty())
+            }),
+            "system prompt must be exported"
+        );
+        assert!(
+            chats.iter().any(|span| {
+                attr_text(span, "gen_ai.tool.definitions")
+                    .is_some_and(|text| text.contains("\"read\""))
+            }),
+            "tool definitions must be exported"
+        );
+        assert!(
+            chats.iter().any(|span| {
+                attr_text(span, "gen_ai.input.messages")
+                    .is_some_and(|text| text.contains("请读 parser.txt 再回答"))
+            }),
+            "user message must be exported"
+        );
+        assert!(
+            chats.iter().any(|span| {
+                attr_text(span, "gen_ai.output.messages")
+                    .is_some_and(|text| text.contains("文件里写着 42"))
+            }),
+            "assistant answer must be exported"
+        );
+        let tool = spans
+            .iter()
+            .find(|span| span.name == "execute_tool read")
+            .expect("tool span");
+        assert!(
+            attr_text(tool, "gen_ai.tool.call.arguments")
+                .is_some_and(|text| text.contains("parser.txt"))
+        );
+        assert!(
+            attr_text(tool, "gen_ai.tool.call.result")
+                .is_some_and(|text| text.contains("parser file content 42")),
+            "tool result must be exported"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 关闭内容捕获时，端到端导出的 span、日志和指标里搜不到用户消息和文件内容。
+#[tokio::test]
+async fn content_capture_off_hides_user_message_and_file_content() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new().with_capture(ContentCapture::disabled()));
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            output_language: Some("中文".into()),
+            ..Default::default()
+        })
+        .await;
+        std::fs::write(
+            harness.temp_dir.path().join("parser.txt"),
+            "TOP-SECRET-FILE-BODY\n",
+        )
+        .unwrap();
+        harness.set_responses(vec![
+            read_step("parser.txt"),
+            faux_text_response("TOP-SECRET-ANSWER"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "TOP-SECRET-USER-PROMPT".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        assert!(spans.iter().any(|span| span.name == "execute_tool read"));
+        assert!(spans.iter().any(|span| span.name.starts_with("chat ")));
+        for span in &spans {
+            for key in span.attributes.keys() {
+                assert!(
+                    !key.starts_with("gen_ai.input.messages")
+                        && !key.starts_with("gen_ai.output.messages")
+                        && !key.starts_with("gen_ai.system.instructions")
+                        && !key.starts_with("gen_ai.tool.definitions")
+                        && !key.starts_with("gen_ai.tool.call.arguments")
+                        && !key.starts_with("gen_ai.tool.call.result"),
+                    "unexpected content attribute {key} on {}",
+                    span.name
+                );
+            }
+        }
+        let dump = format!(
+            "{spans:?}{:?}{:?}",
+            telemetry.recorded_logs(),
+            telemetry.memory().map(|memory| memory.get_metrics())
+        );
+        for secret in [
+            "TOP-SECRET-USER-PROMPT",
+            "TOP-SECRET-FILE-BODY",
+            "TOP-SECRET-ANSWER",
+        ] {
+            assert!(!dump.contains(secret), "telemetry leaked {secret}");
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 工具结果里的假密钥在工具 span 上必须被脱敏。
+#[tokio::test]
+async fn tool_result_fake_secret_is_redacted() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new().with_capture(ContentCapture::enabled()));
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        std::fs::write(
+            harness.temp_dir.path().join("secret.txt"),
+            "api key sk-testsecret1234567890abc end\n",
+        )
+        .unwrap();
+        harness.set_responses(vec![read_step("secret.txt"), faux_text_response("done")]);
+        harness
+            .session
+            .prompt("read secret".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let spans = telemetry.recorded_spans().await;
+        let tool = spans
+            .iter()
+            .find(|span| span.name == "execute_tool read")
+            .expect("tool span");
+        let result = attr_text(tool, "gen_ai.tool.call.result").expect("tool result");
+        assert!(result.contains("[REDACTED]"), "result: {result}");
+        assert!(
+            !result.contains("sk-testsecret1234567890abc"),
+            "result: {result}"
+        );
+        let dump = format!("{spans:?}");
+        assert!(!dump.contains("sk-testsecret1234567890abc"));
         harness.cleanup();
     })
     .await;
