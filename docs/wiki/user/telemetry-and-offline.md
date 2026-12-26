@@ -143,7 +143,7 @@ kiana telemetry clear
 | 功能 | 端点 |
 | --- | --- |
 | 签名公共模型目录 | 账号服务的 `/api/models/catalog/manifest.json` 和清单指定的数据对象。每个渠道的账号发现使用各自的模型接口。详见[目录来源](models-and-providers.md#模型目录的来源)。 |
-| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。账号服务仅在运营者配置 `PUBLIC_LATEST_VERSION` 时发布提示。 |
+| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。`npm run deploy:setup`（包括 `--name` 自定义部署）默认把仓库根 `Cargo.toml` 的 `[workspace.package]` 版本写入 `PUBLIC_LATEST_VERSION`；部署前设置同名环境变量可显式覆盖。手动部署未设置该变量时返回 404。 |
 | 安装遥测 | 新版仅通过明确启用的 `/v1/telemetry/product` 计数。旧 `/api/report-install` 回应 204，无计数。 |
 | MCP Client ID Metadata（CIMD） | `/oauth/client.json` 或 `/oauth/<callback-id>/client.json`。运营者设置 `MCP_CIMD_LOOPBACK_PORT` 后提供固定回环端口的文档，客户端须用相同端口和默认回调地址。也可选择授权服务支持的 DCR。 |
 | 分享查看器 | 此账号服务不托管分享。需要显式配置 `KIANA_SHARE_VIEWER_URL`。 |

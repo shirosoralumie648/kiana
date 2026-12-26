@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from 'node:fs';
 import { test } from 'node:test';
-import { setup } from '../scripts/deploy.mjs';
+import { latestVersion, setup } from '../scripts/deploy.mjs';
 import { migrations, missingMigrations } from '../scripts/doctor.mjs';
-import { account, command, publish, root, settings } from '../scripts/wrangler.mjs';
+import { account, command, publish, root, settings, SetupError } from '../scripts/wrangler.mjs';
 
 const uuid = '30000000-9999-8888-7777-111111111111';
 const id = '1'.repeat(32);
@@ -16,7 +16,11 @@ const vars = {
   GITHUB_CLIENT_ID: 'client-dummy',
   GITHUB_CLIENT_SECRET: 'secret$-dummy',
 };
-function emptyAccount() {
+function emptyAccount(worker = 'kiana-account') {
+  const workerOrigin = 'https://' + worker + '.example.workers.dev';
+  const database = worker;
+  const bucketName = worker === 'kiana-account' ? 'kiana-backups' : worker + '-backups';
+  const catalogName = worker === 'kiana-account' ? 'kiana-model-catalog' : worker + '-model-catalog';
   const actions = [],
     logs = [],
     dbs = [],
@@ -35,14 +39,14 @@ function emptyAccount() {
       }
       return subdomain;
     }
-    if (path === '/workers/scripts/kiana-account/settings')
+    if (path === '/workers/scripts/' + worker + '/settings')
       return bindings.size
         ? { bindings: [...bindings.values()].filter((v) => v.type !== 'secret_text') }
         : null;
-    if (path === '/workers/scripts/kiana-account/secrets')
+    if (path === '/workers/scripts/' + worker + '/secrets')
       return [...bindings.values()].filter((v) => v.type === 'secret_text');
-    if (path === '/r2/buckets/kiana-backups') return bucket;
-    if (path === '/r2/buckets/kiana-model-catalog') return catalog;
+    if (path === '/r2/buckets/' + bucketName) return bucket;
+    if (path === '/r2/buckets/' + catalogName) return catalog;
     assert.fail(path);
   };
   const wrangler = (args) => {
@@ -51,12 +55,12 @@ function emptyAccount() {
       assert.deepEqual(args, ['deploy', '--dry-run']);
     } else if (args[0] === 'r2') {
       assert.deepEqual(args.slice(0, 3), ['r2', 'bucket', 'create']);
-      if (args[3] === 'kiana-model-catalog') {
+      if (args[3] === catalogName) {
         assert.ok(!catalog);
         actions.push('catalog');
         catalog = { name: args[3] };
       } else {
-        assert.equal(args[3], 'kiana-backups');
+        assert.equal(args[3], bucketName);
         assert.ok(!bucket);
         actions.push('bucket');
         bucket = { name: args[3] };
@@ -64,6 +68,7 @@ function emptyAccount() {
     } else if (args[1] === 'list') return dbs;
     else if (args[1] === 'create') {
       assert.equal(dbs.length, 0);
+      assert.equal(args[2], database);
       actions.push('database');
       dbs.push({ name: args[2], uuid });
     } else if (args[1] === 'migrations') {
@@ -83,8 +88,10 @@ function emptyAccount() {
     log: (line) => logs.push(line),
     prompt: () => assert.fail('unexpected prompt'),
     write(path, text) {
-      assert.match(path, /\.wrangler-setup-kiana-account\.toml$/);
-      assert.ok(text.includes(uuid) && text.includes('[[migrations]]') && text.includes(origin));
+      assert.ok(path.endsWith('.wrangler-setup-' + worker + '.toml'));
+      assert.ok(
+        text.includes(uuid) && text.includes('[[migrations]]') && text.includes(workerOrigin),
+      );
       assert.doesNotMatch(text, /dummy|GITHUB_CLIENT_SECRET|PM_VAPID_JWK/);
       config = text;
     },
@@ -101,15 +108,15 @@ function emptyAccount() {
       }
       bindings.set('DB', { name: 'DB', id: uuid });
       bindings.set('BACKUPS', { name: 'BACKUPS', bucket_name: bucket.name });
-      assert.match(config, /binding = "CATALOG"\nbucket_name = "kiana-model-catalog"/);
+      assert.match(config, new RegExp('binding = "CATALOG"\\nbucket_name = "' + catalogName + '"'));
       bindings.set('CATALOG', { name: 'CATALOG', bucket_name: catalog.name });
     },
     inspect: async (target) => {
-      assert.equal(target.origin, origin);
+      assert.equal(target.origin, workerOrigin);
       return true;
     },
   };
-  return { opts, actions, logs, bindings, changes };
+  return { opts, actions, logs, bindings, changes, origin: workerOrigin };
 }
 
 test('empty account, second setup and recovery only provision absent objects and secrets', async () => {
@@ -151,6 +158,65 @@ test('cancellation, missing input and conflicting Worker ownership make no remot
   bindings.set('DB', { name: 'DB', id: uuid });
   await assert.rejects(setup({ yes: true }, opts), /不匹配/);
   assert.deepEqual(actions, []);
+});
+
+test('release version defaults to Cargo.toml and version changes republish', async () => {
+  const { opts, actions, bindings } = emptyAccount();
+  const expected = latestVersion({});
+  await setup({ yes: true }, opts);
+  assert.equal(bindings.get('PUBLIC_LATEST_VERSION')?.text, expected);
+  actions.length = 0;
+  await setup({ yes: true }, { ...opts, env: {} });
+  assert.deepEqual(actions, []);
+  bindings.set('PUBLIC_LATEST_VERSION', {
+    name: 'PUBLIC_LATEST_VERSION',
+    type: 'plain_text',
+    text: '0.0.1',
+  });
+  await setup({ yes: true }, opts);
+  assert.deepEqual(actions, ['publish']);
+  assert.equal(bindings.get('PUBLIC_LATEST_VERSION')?.text, expected);
+  actions.length = 0;
+  bindings.delete('PUBLIC_LATEST_VERSION');
+  await setup({ yes: true }, opts);
+  assert.deepEqual(actions, ['publish']);
+  assert.equal(bindings.get('PUBLIC_LATEST_VERSION')?.text, expected);
+});
+
+test('PUBLIC_LATEST_VERSION environment override is written and tracked', async () => {
+  const { opts, actions, bindings } = emptyAccount();
+  const env = { ...opts.env, PUBLIC_LATEST_VERSION: '2.1.0' };
+  await setup({ yes: true }, { ...opts, env });
+  assert.equal(bindings.get('PUBLIC_LATEST_VERSION')?.text, '2.1.0');
+  actions.length = 0;
+  await setup({ yes: true }, { ...opts, env });
+  assert.deepEqual(actions, []);
+  await setup({ yes: true }, { ...opts, env: { ...env, PUBLIC_LATEST_VERSION: '2.2.0-rc.1+build.4' } });
+  assert.deepEqual(actions, ['publish']);
+  assert.equal(bindings.get('PUBLIC_LATEST_VERSION')?.text, '2.2.0-rc.1+build.4');
+  const empty = emptyAccount();
+  await setup({ yes: true }, { ...empty.opts, env: { ...empty.opts.env, PUBLIC_LATEST_VERSION: '' } });
+  assert.equal(empty.bindings.get('PUBLIC_LATEST_VERSION')?.text, latestVersion({}));
+});
+
+test('custom Worker name writes the release version and skips unchanged reruns', async () => {
+  const { opts, actions, bindings, origin: customOrigin } = emptyAccount('my-kiana');
+  assert.equal(await setup({ name: 'my-kiana', yes: true }, opts), customOrigin);
+  assert.equal(bindings.get('PUBLIC_LATEST_VERSION')?.text, latestVersion({}));
+  actions.length = 0;
+  await setup({ name: 'my-kiana', yes: true }, opts);
+  assert.deepEqual(actions, []);
+});
+
+test('invalid PUBLIC_LATEST_VERSION fails before any remote write', async () => {
+  for (const bad of ['v1', '1.2', '1.2.3 with space', '1.2.3\n', '1.2.' + '0'.repeat(61)]) {
+    const { opts, actions } = emptyAccount();
+    await assert.rejects(
+      setup({ yes: true }, { ...opts, env: { ...opts.env, PUBLIC_LATEST_VERSION: bad } }),
+      (error) => error instanceof SetupError && /PUBLIC_LATEST_VERSION/.test(error.message),
+    );
+    assert.deepEqual(actions, []);
+  }
 });
 
 test('interactive OAuth prompts are hidden and optional push can stay off', async () => {

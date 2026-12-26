@@ -18,7 +18,7 @@ npm run doctor
 1. 多账号环境先设置 `CLOUDFLARE_ACCOUNT_ID`。也可在运行环境中注入 `CLOUDFLARE_API_TOKEN`，权限需覆盖 Worker 和子域名的读写、D1 的读写以及 R2 的存储桶和对象读写。未注册 `workers.dev` 子域时，脚本会请你选择子域前缀。脚本仅在你确认后开始修改远端。
 2. 将脚本显示的完整回调地址填入 [GitHub OAuth App 设置](https://github.com/settings/developers)，格式为 `https://<Worker>.<子域>.workers.dev/api/auth/github/callback`。按提示输入客户端 ID 和密钥，输入时不回显。脚本在首次发布时将两者写入 Worker Secrets。需要推送时选择启用并提供 `mailto:` 或 HTTPS 联系方式。缺少密钥时才会生成 VAPID 私钥。
 3. 脚本先预演构建，再按名称查询或创建 D1、R2，使用 Wrangler 的迁移记录补齐 `migrations/` 中的 SQL 文件。默认 Worker 与 D1 名为 `kiana-account`，存储桶名为 `kiana-backups`。其他部署可使用 `npm run deploy:setup -- --name my-kiana`，对应数据库为 `my-kiana`，存储桶为 `my-kiana-backups`。为避免误接现有数据，已有同名 Worker 必须匹配服务地址和两个数据绑定。
-4. 脚本保留仓库里的 `wrangler.toml`，另写入忽略提交的 `.wrangler-setup-<Worker>.toml`。该配置引用预演生成的构建产物。密钥通过仓库外受限临时 JSON 文件交给 [Wrangler 的发布命令](https://developers.cloudflare.com/workers/configuration/secrets/)，调用结束即删除。不要将令牌写进参数、仓库文件或终端记录。重复运行会保留已配置的密钥，配置、静态文件和构建产物均无变化时跳过发布。如需重新发布可传 `--force`。轮换密钥请使用 `npx wrangler secret put GITHUB_CLIENT_SECRET --name kiana-account`。
+4. 脚本保留仓库里的 `wrangler.toml`，另写入忽略提交的 `.wrangler-setup-<Worker>.toml`。该配置引用预演生成的构建产物。`[vars]` 中的 `PUBLIC_LATEST_VERSION` 默认取仓库根 `Cargo.toml` 的 `[workspace.package]` 版本，默认部署和 `--name` 自定义部署相同，客户端据此检查新版本。需要指定其他版本时，在运行部署命令前设置环境变量 `PUBLIC_LATEST_VERSION` 覆盖；取值须不超过 64 字节、至少三段点分、以 ASCII 数字开头且只含 ASCII 字母数字和 `.-+`，否则脚本会在修改远端资源前退出。密钥通过仓库外受限临时 JSON 文件交给 [Wrangler 的发布命令](https://developers.cloudflare.com/workers/configuration/secrets/)，调用结束即删除。不要将令牌写进参数、仓库文件或终端记录。重复运行会保留已配置的密钥，配置（包括 `PUBLIC_LATEST_VERSION`）、静态文件和构建产物均无变化时跳过发布；版本变化时会重新发布。如需重新发布可传 `--force`。轮换密钥请使用 `npx wrangler secret put GITHUB_CLIENT_SECRET --name kiana-account`。
 5. 使用输出的 `export KIANA_API_BASE_URL=…` 设置地址，执行 `kiana login --device-code` 并在浏览器核准，再运行 `kiana devices list`。新子域名刚注册时可能需要等待 DNS 生效。
 
 ### 自检与故障定位
@@ -27,7 +27,7 @@ npm run doctor
 
 本地运行 `npm run dev` 后可在另一终端执行 `npm run doctor -- --local http://127.0.0.1:8787`。本地数据目录改过时，追加相同的 `--persist-to <目录>`，不要指向生产凭据。
 
-无人值守部署可从密钥管理器提供 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET` 后，显式执行 `npm run deploy:setup -- --yes`。账号仍缺子域时另设 `KIANA_WORKERS_SUBDOMAIN`。可选的 `PM_VAPID_SUBJECT` 会开启推送。脚本没有绑定到分支推送，只有执行部署命令才会发布。
+无人值守部署可从密钥管理器提供 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET` 后，显式执行 `npm run deploy:setup -- --yes`。账号仍缺子域时另设 `KIANA_WORKERS_SUBDOMAIN`。可选的 `PM_VAPID_SUBJECT` 会开启推送。需要覆盖默认的版本检查版本号时另设 `PUBLIC_LATEST_VERSION`。脚本没有绑定到分支推送，只有执行部署命令才会发布。
 
 ### 给发行包设置默认账号地址
 
