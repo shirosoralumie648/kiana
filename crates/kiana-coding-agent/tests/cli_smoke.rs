@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kiana_coding_agent::cli::args::{DiagnosticKind, parse_args};
+use kiana_coding_agent::package_manager_cli::{
+    ConfigRoute, PackageCommandOptions, UpdateTarget, classify_config_invocation,
+    parse_package_command,
+};
+
 /// 一次子进程运行的结果。
 struct ChildResult {
     code: i32,
@@ -459,8 +465,8 @@ fn rpc_binary_prints_the_same_version() {
     assert_eq!(result.stderr_text(), "");
 }
 
-/// Protocol stdout remains empty when the selector encounters EOF. Its frames
-/// and the terminal restore sequence share stderr.
+/// Protocol stdout remains empty when `--resume` has no terminal to open the
+/// selector on: the text session list is written to stderr instead of TUI frames.
 #[test]
 fn resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
     let root = create_workspace();
@@ -475,17 +481,24 @@ fn resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
     assert!(result.stdout.is_empty(), "protocol stdout must stay empty");
     let stderr = result.stderr_text();
     assert!(
-        stderr.contains("\x1b[?2026h"),
-        "the TUI frame must be written to stderr while stdout is taken over"
+        stderr.contains("No sessions"),
+        "the text session list must be written to stderr while stdout is taken over: {stderr}"
     );
-    assert!(stderr.contains("\x1b[?25h\x1b[?2004l\x1b[<u"), "{stderr}");
+    assert!(
+        stderr.contains("kiana --session <id>"),
+        "the list must tell the user how to open a session: {stderr}"
+    );
+    assert!(
+        !stderr.contains('\x1b'),
+        "non-terminal output must not contain terminal control sequences: {stderr}"
+    );
     assert!(
         !stderr.contains("panicked"),
         "unexpected panic on stderr: {stderr}"
     );
 }
 
-/// `--mode rpc` 与 json 同样接管 stdout：`--resume` 的启动 TUI 也必须进 stderr。
+/// `--mode rpc` 与 json 同样接管 stdout：`--resume` 的文字会话清单也必须进 stderr。
 #[test]
 fn rpc_resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
     let root = create_workspace();
@@ -499,16 +512,15 @@ fn rpc_resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
     assert_eq!(result.code, 0, "stdin EOF must exit 0 like Node");
     assert!(result.stdout.is_empty(), "protocol stdout must stay empty");
     let stderr = result.stderr_text();
-    assert!(stderr.contains("\x1b[?2026h"));
-    assert!(stderr.contains("\x1b[?25h\x1b[?2004l\x1b[<u"), "{stderr}");
+    assert!(stderr.contains("No sessions"), "{stderr}");
+    assert!(!stderr.contains('\x1b'), "{stderr}");
 }
 
-/// 两个资源配置入口都在 stdin EOF 后退出 0。
+/// 两个资源配置入口在 stdout 不是终端时输出纯文字清单，不打开 TUI。
 ///
-/// 该命令在 `takeOverStdout` 之前处理，stdout 未被接管：TUI 帧与终端恢复序列都写 stdout，
-/// 只有旧入口 `config` 在 stderr 打印弃用提示。
+/// 只有旧入口 `config` 在 stderr 打印弃用提示；stdout 是文字清单，不含屏幕控制序列。
 #[test]
-fn config_with_closed_stdin_exits_zero_with_tui_on_stdout() {
+fn config_with_closed_stdin_prints_text_listing() {
     for (command, stderr) in [
         (
             "config",
@@ -520,15 +532,52 @@ fn config_with_closed_stdin_exits_zero_with_tui_on_stdout() {
         let result = run_cli(env!("CARGO_BIN_EXE_kiana"), &[command], &root, &[], command);
         assert_eq!(result.code, 0, "{command}: stdin EOF must exit 0 like Node");
         assert_eq!(result.stderr_text(), stderr, "{command}");
+        let stdout = result.stdout_text();
+        assert!(stdout.contains("Global resources:"), "{command}: {stdout}");
+        assert!(stdout.contains("Extensions:"), "{command}: {stdout}");
+        assert!(stdout.contains("[x] llama.cpp"), "{command}: {stdout}");
         assert!(
-            result.stdout.windows(8).any(|w| w == b"\x1b[?2026h"),
-            "{command}: the TUI frame must be rendered on stdout (stdout is not taken over)"
+            !stdout.contains("Project resources:"),
+            "{command}: empty project must not repeat global resources: {stdout}"
         );
         assert!(
-            result.stdout.ends_with(b"\x1b[?25h\x1b[?2004l\x1b[<u"),
-            "{command}: the process exit handler must restore the terminal last"
+            !result.stdout.contains(&0x1b),
+            "{command}: non-terminal output must not contain terminal control sequences"
         );
     }
+}
+
+/// 非终端下 `kiana packages` 列出全局与项目资源（项目通过 `--approve` 受信）。
+#[test]
+fn packages_with_closed_stdin_lists_resources() {
+    let root = create_workspace();
+    let global_ext = root.join("agent/extensions/global.ts");
+    fs::create_dir_all(global_ext.parent().expect("global ext parent")).expect("global ext dir");
+    fs::write(&global_ext, "export default {};\n").expect("write global ext");
+    let project_ext = root.join("project/.kiana/extensions/project.ts");
+    fs::create_dir_all(project_ext.parent().expect("project ext parent")).expect("project ext dir");
+    fs::write(&project_ext, "export default {};\n").expect("write project ext");
+
+    let result = run_cli(
+        env!("CARGO_BIN_EXE_kiana"),
+        &["packages", "--approve"],
+        &root,
+        &[],
+        "packages-listing",
+    );
+    assert_eq!(result.code, 0, "{}", result.stderr_text());
+    assert_eq!(result.stderr_text(), "");
+    let stdout = result.stdout_text();
+    assert!(stdout.contains("Global resources:"), "{stdout}");
+    assert!(stdout.contains("Project resources:"), "{stdout}");
+    assert!(stdout.contains("[x] global.ts"), "{stdout}");
+    assert!(stdout.contains("[x] project.ts"), "{stdout}");
+    let global_ext_text = global_ext.to_string_lossy().into_owned();
+    assert!(stdout.contains(&global_ext_text), "{stdout}");
+    assert!(
+        !result.stdout.contains(&0x1b),
+        "non-terminal output must not contain terminal control sequences"
+    );
 }
 
 /// 回归（`main.ts:299-336`）：空串 `--session` 在 TS 里是假值，等价于未提供；它不能触发
@@ -894,4 +943,466 @@ fn print_mode_reports_the_default_workspace_permission_mode() {
         "explicit off must keep the legacy no-engine behaviour: {}",
         off.stdout_text()
     );
+}
+
+const HELP_GOLDEN: &str = include_str!("golden/help.txt");
+const HELP_SECTIONS: [&str; 3] = ["常用", "配置", "诊断"];
+const HELP_VERSION_MARKER: &[&str] = &[env!("CARGO_PKG_VERSION")];
+const HELP_ARGUMENT_ERROR_MARKERS: &[&str] = &[
+    "Unknown option",
+    "Unknown argument",
+    "Unexpected argument",
+    "Missing value for",
+    "Usage:",
+    "unknown doctor argument",
+    "Standalone update options",
+    "cannot be combined",
+    "Invalid stats argument",
+    "Unknown subcommand",
+    "unexpected argument",
+    "未知选项",
+    "未知子命令",
+    "Error: a sessions subcommand is required",
+];
+
+#[derive(Clone, Copy)]
+enum HelpCode {
+    Exact(i32),
+    OneOf(&'static [i32]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelpSetup {
+    Plain,
+    FileCredentials,
+}
+
+#[derive(Clone, Copy)]
+struct HelpCase {
+    args: &'static [&'static str],
+    code: HelpCode,
+    stdout: &'static [&'static str],
+    stderr: &'static [&'static str],
+    setup: HelpSetup,
+}
+
+struct HelpPattern {
+    pattern: &'static str,
+    parse_only: bool,
+    cases: Vec<HelpCase>,
+}
+
+impl HelpCase {
+    fn expect_stdout(self, markers: &'static [&'static str]) -> Self {
+        Self {
+            stdout: markers,
+            ..self
+        }
+    }
+
+    fn expect_stderr(self, markers: &'static [&'static str]) -> Self {
+        Self {
+            stderr: markers,
+            ..self
+        }
+    }
+
+    fn with_setup(self, setup: HelpSetup) -> Self {
+        Self { setup, ..self }
+    }
+}
+
+fn parse_only(pattern: &'static str, args: &'static [&'static str]) -> HelpPattern {
+    HelpPattern {
+        pattern,
+        parse_only: true,
+        cases: vec![exec_case(args, 0)],
+    }
+}
+
+fn exec_case(args: &'static [&'static str], code: i32) -> HelpCase {
+    HelpCase {
+        args,
+        code: HelpCode::Exact(code),
+        stdout: &[],
+        stderr: &[],
+        setup: HelpSetup::Plain,
+    }
+}
+
+fn exec_any_case(args: &'static [&'static str], codes: &'static [i32]) -> HelpCase {
+    HelpCase {
+        args,
+        code: HelpCode::OneOf(codes),
+        ..exec_case(args, 0)
+    }
+}
+
+fn run_cases(pattern: &'static str, cases: Vec<HelpCase>) -> HelpPattern {
+    HelpPattern {
+        pattern,
+        parse_only: false,
+        cases,
+    }
+}
+
+/// 从 `golden/help.txt` 的“常用”“配置”“诊断”三节提取命令模式。
+///
+/// 节标题行不缩进；命令行以 `  kiana` 开头，命令与说明之间至少两个空格。
+/// 配置节里的全局选项行不以 `kiana` 开头，跳过；`Work` 节不属于本次检查范围。
+fn help_command_patterns() -> Vec<String> {
+    let mut section = "";
+    let mut patterns = Vec::new();
+    for line in HELP_GOLDEN.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !line.starts_with(' ') {
+            section = trimmed;
+            continue;
+        }
+        if !HELP_SECTIONS.contains(&section) || !line.starts_with("  kiana") {
+            continue;
+        }
+        let Some(description_start) = trimmed.find("  ") else {
+            continue;
+        };
+        let command = trimmed[..description_start].trim();
+        for alternative in command.split(" / ") {
+            let alternative = alternative.trim();
+            let alternative = alternative
+                .strip_prefix("kiana")
+                .unwrap_or(alternative)
+                .trim();
+            patterns.push(alternative.to_string());
+        }
+    }
+    patterns
+}
+
+/// 帮助里每条命令对应的安全调用方式与预期结果。
+///
+/// 会开 TUI、等输入或联网的命令只走到参数解析层；其余命令在隔离工作区里
+/// 用只读参数（或离线必然快速失败的参数）真的执行一次。
+fn help_pattern_table() -> Vec<HelpPattern> {
+    vec![
+        parse_only("", &[]),
+        parse_only("--app agent", &["--app", "agent"]),
+        parse_only("@README.md \"说明用法\"", &["@README.md", "说明用法"]),
+        parse_only("-p \"检查变更\"", &["-p", "检查变更"]),
+        parse_only("-c", &["-c"]),
+        run_cases(
+            "-r",
+            vec![exec_case(&["-r"], 0).expect_stderr(&["No sessions", "kiana --session <id>"])],
+        ),
+        parse_only("terminal --name dev", &["terminal", "--name", "dev"]),
+        run_cases(
+            "sessions list",
+            vec![exec_case(&["sessions", "list"], 0).expect_stdout(&["No sessions"])],
+        ),
+        run_cases(
+            "--version",
+            vec![exec_case(&["--version"], 0).expect_stdout(HELP_VERSION_MARKER)],
+        ),
+        run_cases(
+            "--list-models [关键词]",
+            vec![exec_case(&["--list-models"], 0)],
+        ),
+        run_cases(
+            "auth login --provider <名称>",
+            vec![
+                exec_case(&["auth", "login", "--provider", "anthropic"], 1)
+                    .expect_stderr(&["no tty: pass --api-key-stdin"])
+                    .with_setup(HelpSetup::FileCredentials),
+            ],
+        ),
+        run_cases(
+            "auth device-code",
+            vec![
+                exec_case(&["auth", "device-code"], 1)
+                    .expect_stderr(&["Device authorization is unavailable in offline mode"]),
+            ],
+        ),
+        run_cases(
+            "login --device-code",
+            vec![
+                exec_case(&["login", "--device-code"], 1)
+                    .expect_stderr(&["Device authorization is unavailable in offline mode"]),
+            ],
+        ),
+        run_cases(
+            "config get <键>",
+            vec![exec_case(&["config", "get", "telemetry.product"], 0)],
+        ),
+        run_cases(
+            "config set telemetry.product true|false",
+            vec![
+                exec_case(&["config", "set", "telemetry.product", "true"], 0)
+                    .expect_stdout(&["telemetry.product = true"]),
+                exec_case(&["config", "set", "telemetry.product", "false"], 0)
+                    .expect_stdout(&["telemetry.product = false"]),
+            ],
+        ),
+        run_cases(
+            "mcp list",
+            vec![exec_case(&["mcp", "list"], 0).expect_stdout(&["No MCP servers configured."])],
+        ),
+        parse_only("install <来源>", &["install", "some-source"]),
+        run_cases(
+            "packages",
+            vec![exec_case(&["packages"], 0).expect_stdout(&[
+                "Global resources:",
+                "Extensions:",
+                "[x] llama.cpp",
+            ])],
+        ),
+        run_cases(
+            "skill lint [路径…]",
+            vec![exec_case(&["skill", "lint"], 0).expect_stdout(&["已检查 0 个技能"])],
+        ),
+        run_cases(
+            "update --check",
+            vec![
+                exec_case(&["update", "--check"], 1)
+                    .expect_stderr(&["Could not determine latest Kiana version"]),
+            ],
+        ),
+        run_cases(
+            "doctor [--json]",
+            vec![exec_any_case(&["doctor", "--json"], &[0, 1])],
+        ),
+        run_cases(
+            "doctor --bundle-preview",
+            vec![exec_case(&["doctor", "--bundle-preview"], 0)],
+        ),
+        run_cases(
+            "sessions doctor",
+            vec![exec_case(&["sessions", "doctor"], 0).expect_stdout(&[
+                "0 loadable, 0 with malformed lines, 0 invalid, 0 empty, 0 unreadable",
+            ])],
+        ),
+        run_cases(
+            "auth check --provider <名称>",
+            vec![
+                exec_case(&["auth", "check", "--provider", "anthropic"], 1)
+                    .expect_stdout(&["not_ready"])
+                    .with_setup(HelpSetup::FileCredentials),
+            ],
+        ),
+        run_cases(
+            "stats",
+            vec![exec_case(&["stats"], 0).expect_stdout(&["0 sessions, 0 messages, 0 tokens"])],
+        ),
+        run_cases(
+            "daemon --executor --allow-root <目录>",
+            vec![
+                exec_case(&["daemon", "--executor", "--allow-root", "{project}"], 2)
+                    .expect_stderr(&["离线模式不能连接派工中继。"]),
+            ],
+        ),
+        run_cases(
+            "daemon status|pause|resume|stop",
+            vec![
+                exec_case(&["daemon", "status"], 0),
+                exec_case(&["daemon", "pause"], 0).expect_stdout(&["已暂停接单"]),
+                exec_case(&["daemon", "resume"], 0).expect_stdout(&["已解除接单暂停。"]),
+                exec_case(&["daemon", "stop"], 0).expect_stdout(&["执行者未启动。"]),
+            ],
+        ),
+        run_cases(
+            "backup status|now|restore",
+            vec![
+                exec_case(&["backup", "status"], 0).expect_stdout(&["离线模式，未连接云端。"]),
+                exec_case(&["backup", "now"], 1).expect_stderr(&["离线模式下不会上传或下载备份。"]),
+                exec_case(&["backup", "restore"], 1)
+                    .expect_stderr(&["离线模式下不会上传或下载备份。"]),
+            ],
+        ),
+        run_cases(
+            "telemetry show|clear",
+            vec![
+                exec_case(&["telemetry", "show"], 0).expect_stdout(&["[]"]),
+                exec_case(&["telemetry", "clear"], 0).expect_stdout(&["已清空产品遥测队列。"]),
+            ],
+        ),
+        parse_only("rpc", &["rpc"]),
+        parse_only("host", &["host"]),
+    ]
+}
+
+fn resolve_help_args(root: &Path, args: &[&str]) -> Vec<String> {
+    let project = root.join("project");
+    args.iter()
+        .map(|arg| {
+            if *arg == "{project}" {
+                project.to_string_lossy().into_owned()
+            } else {
+                (*arg).to_string()
+            }
+        })
+        .collect()
+}
+
+fn assert_no_package_parse_errors(pattern: &str, options: &PackageCommandOptions) {
+    for (name, value) in [
+        ("invalid_option", &options.invalid_option),
+        ("invalid_argument", &options.invalid_argument),
+        ("missing_option_value", &options.missing_option_value),
+        ("conflicting_options", &options.conflicting_options),
+    ] {
+        assert!(value.is_none(), "{pattern}: {name} = {value:?}");
+    }
+}
+
+fn assert_help_args_parse(pattern: &str, args: &[String]) {
+    let parsed = parse_args(args);
+    let errors: Vec<&str> = parsed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == DiagnosticKind::Error)
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{pattern}: parse_args errors: {errors:?}"
+    );
+    match pattern {
+        "update --check" => {
+            let options = parse_package_command(args).expect("update package command");
+            assert!(options.native_update.check, "{pattern}: --check missing");
+            assert_eq!(
+                options.update_target,
+                Some(UpdateTarget::SelfOnly),
+                "{pattern}"
+            );
+            assert_no_package_parse_errors(pattern, &options);
+        }
+        "install <来源>" => {
+            let options = parse_package_command(args).expect("install package command");
+            assert_eq!(options.source.as_deref(), Some("some-source"), "{pattern}");
+            assert_no_package_parse_errors(pattern, &options);
+        }
+        "packages" => {
+            assert!(
+                matches!(
+                    classify_config_invocation(args),
+                    ConfigRoute::Packages {
+                        local: false,
+                        trust: None,
+                        deprecated: false,
+                    }
+                ),
+                "{pattern}: unexpected config route"
+            );
+        }
+        _ => {}
+    }
+}
+
+fn assert_help_case_runs(pattern: &str, case: &HelpCase, index: usize) {
+    let root = create_workspace();
+    if case.setup == HelpSetup::FileCredentials {
+        fs::write(
+            root.join("agent/settings.json"),
+            r#"{"defaultProvider":"anthropic","credentials":{"store":"file"}}"#,
+        )
+        .expect("write settings");
+    }
+    let argv = resolve_help_args(&root, case.args);
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let result = run_cli(
+        env!("CARGO_BIN_EXE_kiana"),
+        &refs,
+        &root,
+        &[],
+        &format!("help-{index}"),
+    );
+    let stdout = result.stdout_text();
+    let stderr = result.stderr_text();
+    match case.code {
+        HelpCode::Exact(code) => assert_eq!(
+            result.code, code,
+            "{pattern}: stdout={stdout:?} stderr={stderr:?}"
+        ),
+        HelpCode::OneOf(codes) => assert!(
+            codes.contains(&result.code),
+            "{pattern}: exit {} not in {codes:?}; stdout={stdout:?} stderr={stderr:?}",
+            result.code
+        ),
+    }
+    for marker in case.stdout {
+        assert!(
+            stdout.contains(*marker),
+            "{pattern}: stdout missing {marker:?}: {stdout}"
+        );
+    }
+    for marker in case.stderr {
+        assert!(
+            stderr.contains(*marker),
+            "{pattern}: stderr missing {marker:?}: {stderr}"
+        );
+    }
+    for marker in HELP_ARGUMENT_ERROR_MARKERS {
+        assert!(
+            !stderr.contains(*marker),
+            "{pattern}: argument error marker {marker:?} in stderr: {stderr}"
+        );
+    }
+    assert!(
+        !stdout.contains('\x1b') && !stderr.contains('\x1b'),
+        "{pattern}: non-terminal output must not contain terminal control sequences"
+    );
+    assert!(
+        !stdout.contains("panicked") && !stderr.contains("panicked"),
+        "{pattern}: unexpected panic: stdout={stdout:?} stderr={stderr:?}"
+    );
+    if case.args == &["doctor", "--json"][..] {
+        let value: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("doctor --json output");
+        assert!(value["checks"].is_array(), "{pattern}: {stdout}");
+    } else if case.args == &["doctor", "--bundle-preview"][..] {
+        let value: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("doctor --bundle-preview output");
+        assert_eq!(value["format"], "zip", "{pattern}: {stdout}");
+        assert!(value["entries"].is_array(), "{pattern}: {stdout}");
+    }
+}
+
+/// 帮助三节里列出的命令与测试表必须一一对应，新增命令不能漏测。
+#[test]
+fn help_golden_commands_are_all_covered() {
+    let mut documented = help_command_patterns();
+    documented.sort();
+    let mut tested: Vec<String> = help_pattern_table()
+        .iter()
+        .map(|pattern| pattern.pattern.to_string())
+        .collect();
+    tested.sort();
+    assert_eq!(documented.len(), 31, "documented: {documented:?}");
+    assert_eq!(tested, documented);
+}
+
+/// 帮助里每条命令的示例参数都能通过参数解析层，不报参数错误。
+#[test]
+fn help_commands_parse_without_argument_errors() {
+    for pattern in help_pattern_table() {
+        assert!(!pattern.cases.is_empty(), "{}: no cases", pattern.pattern);
+        for case in &pattern.cases {
+            let argv = resolve_help_args(Path::new("help-root"), case.args);
+            assert_help_args_parse(pattern.pattern, &argv);
+        }
+    }
+}
+
+/// 帮助里的每条命令都在隔离工作区里用安全参数真的执行一次，不报参数错误。
+#[test]
+fn help_commands_execute_without_argument_errors() {
+    let mut index = 0;
+    for pattern in help_pattern_table() {
+        if pattern.parse_only {
+            continue;
+        }
+        for case in &pattern.cases {
+            assert_help_case_runs(pattern.pattern, case, index);
+            index += 1;
+        }
+    }
 }

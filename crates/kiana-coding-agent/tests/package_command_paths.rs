@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use kiana_coding_agent::cli::setup::Output;
 use kiana_coding_agent::package_manager_cli::{
-    PackageCommandOutcome, PackageCommandRuntimeOptions, cleanup_managed_install,
-    handle_config_command, handle_package_command,
+    PackageCommandOutcome, PackageCommandRuntimeOptions, UpdateTarget, cleanup_managed_install,
+    handle_config_command, handle_package_command, parse_package_command,
 };
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_core::config::{PACKAGE_NAME, VERSION};
@@ -1217,6 +1217,204 @@ async fn cleanup_managed_install_is_silent_for_invalid_markers() {
 // ---------------------------------------------------------------------------
 // 自更新计划
 // ---------------------------------------------------------------------------
+
+/// 裸 `kiana update --check` 不要求 `--self`，但带其它独立版开关时仍按原规则报冲突。
+#[test]
+fn bare_update_check_does_not_require_self() {
+    let args =
+        |values: &[&str]| -> Vec<String> { values.iter().map(|value| value.to_string()).collect() };
+    let options = parse_package_command(&args(&["update", "--check"])).expect("parsed options");
+    assert!(options.native_update.check);
+    assert_eq!(options.update_target, Some(UpdateTarget::SelfOnly));
+    assert!(options.conflicting_options.is_none());
+    assert!(!options.show_extensions_skipped_note);
+    for values in [
+        &["update", "--check", "--force"][..],
+        &["update", "--check", "--extensions"][..],
+        &["update", "--check", "--json"][..],
+    ] {
+        let options = parse_package_command(&args(values)).expect("parsed options");
+        assert_eq!(
+            options.conflicting_options.as_deref(),
+            Some(
+                "Standalone update options require --self and cannot be combined with --force or other update targets"
+            ),
+            "{values:?}"
+        );
+    }
+    let options = parse_package_command(&args(&["update", "--self", "--check", "--yes"]))
+        .expect("parsed options");
+    assert_eq!(
+        options.conflicting_options.as_deref(),
+        Some("--check cannot be combined with --yes")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_update_check_reports_versions_and_npm_update_command() {
+    let mut env = EnvGuard::new();
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
+    env.set("KIANA_PACKAGE_DIR", &install.package_dir);
+    let target_version = newer_patch_version();
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Kiana {target_version} is available (installed {VERSION})"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "Update with: npm install -g {PACKAGE_NAME}@{target_version}"
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Extensions are skipped"), "{stdout}");
+    assert!(
+        install.fake.calls().is_empty(),
+        "check must not run npm install: {:?}",
+        install.fake.calls()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_update_check_reports_latest_version_when_up_to_date() {
+    let mut env = EnvGuard::new();
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
+    env.set("KIANA_PACKAGE_DIR", &install.package_dir);
+    let server = MockServer::start().await;
+    mount_latest_version(&server, VERSION).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 0, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!("Kiana {VERSION} is up to date (latest {VERSION})")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Update with:"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_check_on_non_standalone_reports_update_command() {
+    let mut env = EnvGuard::new();
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
+    env.set("KIANA_PACKAGE_DIR", &install.package_dir);
+    let target_version = newer_patch_version();
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--self", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Update with: npm install -g {PACKAGE_NAME}@{target_version}"
+        )),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn bare_update_check_falls_back_to_release_page_for_unknown_install() {
+    let mut env = EnvGuard::new();
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    env.set("KIANA_PACKAGE_DIR", workspace._temp.path());
+    let target_version = newer_patch_version();
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Kiana {target_version} is available (installed {VERSION})"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Update instructions: https://github.com/shirosoralumie648/kiana/releases"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_update_check_reports_self_update_command() {
+    let mut env = EnvGuard::new();
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let target_version = newer_patch_version();
+    let install = prepare_managed_install(&workspace, &target_version, 0);
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+    env.set("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
+    env.set("KIANA_PACKAGE_DIR", &install.self_package_dir);
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Kiana {target_version} is available (installed {VERSION})"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Update with: kiana update --self"),
+        "{stdout}"
+    );
+}
 
 #[tokio::test]
 async fn allows_explicit_self_update_checks_when_automatic_checks_are_disabled() {

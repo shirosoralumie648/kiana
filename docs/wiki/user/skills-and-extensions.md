@@ -344,9 +344,9 @@ kiana --use-theme "light/dark"
 | `kiana remove <source> [-l]` | 从 settings 删除包源（同时删除磁盘安装） | 无匹配时打印 `No matching package found for …` 并以失败退出 |
 | `kiana uninstall <source> [-l]` | `remove` 的别名 | 同上 |
 | `kiana list` | 列出用户与项目 settings 里的包 | 分组显示 `User packages:` / `Project packages:`；带过滤规则的条目标注 `(filtered)`，并尽量显示安装路径 |
-| `kiana update [source/self/kiana]` | 更新 kiana、扩展或模型目录 | 无目标默认只更新自身；`--all` 同时更新自身与扩展；`--models` 只刷新模型目录；`--extension <source>` 只更新一个包；`--force` 强制重装自身 |
+| `kiana update [source/self/kiana]` | 更新 kiana、扩展或模型目录 | 无目标默认只更新自身；`--all` 同时更新自身与扩展；`--models` 只刷新模型目录；`--extension <source>` 只更新一个包；`--check` 只检查 Kiana 版本并给出更新命令（不需要 `--self`）；`--force` 强制重装自身 |
 | `kiana skill lint [路径…]` | 检查技能目录的问题 | 默认检查用户与项目技能目录；有问题退出 `1`，用法错误退出 `2` |
-| `kiana config [-l]` | 打开资源启用/禁用 TUI | 默认从 global 开始，`Tab` 切换 global/project；`-l` 进入时使用项目作用域；项目作用域需要受信 |
+| `kiana config [-l]` | 打开资源启用/禁用 TUI | 默认从 global 开始，`Tab` 切换 global/project；`-l` 进入时使用项目作用域；项目作用域需要受信。stdout 不是终端时改为输出文字资源清单 |
 
 `kiana install` 支持的源写法（来自 `kiana install --help`）：
 

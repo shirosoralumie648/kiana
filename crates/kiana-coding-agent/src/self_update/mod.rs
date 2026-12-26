@@ -210,7 +210,7 @@ pub(crate) async fn run(
         output.write_line_stdout(&match report.status {
             "in_progress" => "Another self-update is in progress".into(),
             "update_available" => format!(
-                "Kiana {} is available (installed {})",
+                "Kiana {} is available (installed {})\nUpdate with: kiana update --self",
                 report.latest.as_deref().unwrap_or_default(),
                 report.current
             ),
@@ -224,7 +224,10 @@ pub(crate) async fn run(
                 report.latest.as_deref().unwrap_or_default()
             ),
             "declined" => "Update declined".into(),
-            _ => format!("Kiana {} is up to date", report.current),
+            _ => match report.latest.as_deref() {
+                Some(latest) => format!("Kiana {} is up to date (latest {latest})", report.current),
+                None => format!("Kiana {} is up to date", report.current),
+            },
         });
         for warning in report.warnings {
             output.write_line_stderr(&format!("Warning: {warning}"));
