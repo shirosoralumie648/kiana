@@ -128,8 +128,15 @@ impl Ui {
             }
             let method = msg["method"].as_str().unwrap_or_default();
             if msg.get("id").is_some() {
-                if let Some(dialog) = Dialog::new(&msg, &packet, &self.feed, &self.cwd, self.locale)
+                if let Some(mut dialog) =
+                    Dialog::new(&msg, &packet, &self.feed, &self.cwd, self.locale)
                 {
+                    if self
+                        .last_typed
+                        .is_some_and(|t| t.elapsed() < super::dialog::IDLE_HOLD)
+                    {
+                        dialog.note_draft(&self.draft.text);
+                    }
                     self.notifier.approval(&self.session);
                     self.dialogs.push_back(dialog);
                 } else if let Some(reply) = self

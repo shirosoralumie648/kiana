@@ -483,7 +483,7 @@
     "native.approval.session_detail": "Same tool and target until permissions change",
     "native.approval.decline": "3 Decline with a reason",
     "native.approval.decline_detail": "The operation will not run",
-    "native.approval.shortcut": "1/Y Allow   3/N Reason   Enter Confirm   Esc Decline",
+    "native.approval.shortcut": "1/Y Select   3/N Reason   Enter Confirm   Esc Decline",
     "native.approval.reason_input": "Send a decline reason to the model",
     "native.approval.reason_keys": "Enter Decline with reason   Tab Options   Esc Decline",
     "native.approval.reveal": "Enlarge the terminal to view the request",
@@ -600,6 +600,6 @@
     "native.work.division": "Review assignments",
     "native.work.agenda": "Personal agenda",
     "native.approval.reason_keys_short": "Enter Decline   Tab Back",
-    "native.approval.shortcut_short": "1/Y Allow   3/N Reason   Enter   Esc"
+    "native.approval.shortcut_short": "1/Y Select   3/N Reason   Enter   Esc"
   }
 }

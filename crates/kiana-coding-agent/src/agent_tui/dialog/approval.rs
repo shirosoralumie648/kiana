@@ -2,6 +2,58 @@
 //! truncated preview, a worker card or a generic extension question.
 use super::*;
 use kiana_policy::PermissionRequest;
+use kiana_tui::keys::decode_printable_key;
+
+pub(super) const APPROVE_COOLDOWN: Duration = Duration::from_millis(400);
+pub(in crate::agent_tui) const IDLE_HOLD: Duration = Duration::from_millis(700);
+const PASTE_HOLD: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+pub(super) struct ApprovalGuard {
+    start: Option<Instant>,
+    pub(super) engaged: bool,
+    paste_at: Option<Instant>,
+    pub(super) draft_preview: String,
+    pub(super) banner: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::agent_tui) enum DraftRoute {
+    Card,
+    Draft,
+    Engage,
+    Swallow,
+}
+
+fn is_paste(key: &str) -> bool {
+    key.contains("\x1b[200~")
+}
+
+fn is_approve_key(key: &str) -> bool {
+    matches!(key, "1" | "2" | "y" | "Y") || matches_key(key, "enter")
+}
+
+pub(in crate::agent_tui) fn draft_typing_key(key: &str) -> bool {
+    is_paste(key)
+        || decode_printable_key(key).is_some()
+        || !key.chars().any(char::is_control)
+        || [
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "ctrl+u",
+            "ctrl+w",
+            "home",
+            "end",
+        ]
+        .iter()
+        .any(|name| matches_key(key, name))
+}
+
+pub(in crate::agent_tui) fn type_draft_key(draft: &mut Editor, key: &str) {
+    draft.key(key);
+}
 
 // Translate only complete policy messages that we recognize. A custom policy
 // can add conditions, so an approximate match must never replace the reason.
@@ -111,7 +163,48 @@ impl Dialog {
         }
     }
 
-    pub(super) fn approval_key(&mut self, key: &str) -> Option<Value> {
+    pub(super) fn present(&mut self, now: Instant) {
+        self.guard.start.get_or_insert(now);
+    }
+
+    pub(super) fn engage(&mut self, now: Instant) {
+        self.guard.engaged = true;
+        self.guard.start = Some(now.checked_sub(APPROVE_COOLDOWN).unwrap_or(now));
+    }
+
+    pub(in crate::agent_tui) fn deferred_route(
+        &self,
+        key: &str,
+        last_typed: Option<Instant>,
+        now: Instant,
+    ) -> DraftRoute {
+        if self.action.is_none()
+            || self.scope.project
+            || self.feedback
+            || self.scope.editing
+            || self.guard.engaged
+        {
+            return DraftRoute::Card;
+        }
+        if matches_key(key, "escape") || matches_key(key, "ctrl+c") {
+            return DraftRoute::Card;
+        }
+        if is_paste(key) {
+            return DraftRoute::Draft;
+        }
+        if !last_typed.is_some_and(|t| now.saturating_duration_since(t) < IDLE_HOLD) {
+            return DraftRoute::Card;
+        }
+        if matches_key(key, "tab") {
+            DraftRoute::Engage
+        } else if draft_typing_key(key) {
+            DraftRoute::Draft
+        } else {
+            DraftRoute::Swallow
+        }
+    }
+
+    pub(super) fn approval_key(&mut self, key: &str, now: Instant) -> Option<Value> {
         let is = |s| matches_key(key, s);
         if self.scope.editing {
             self.edit_prefix(key);
@@ -130,6 +223,24 @@ impl Dialog {
             }
             return None;
         }
+        let start = *self.guard.start.get_or_insert(now);
+        if is_paste(key) {
+            self.guard.paste_at = Some(now);
+            return None;
+        }
+        let cooling = now.saturating_duration_since(start) < APPROVE_COOLDOWN;
+        if cooling && is_approve_key(key) {
+            return None;
+        }
+        if !cooling
+            && is("enter")
+            && self
+                .guard
+                .paste_at
+                .is_some_and(|t| now.saturating_duration_since(t) < PASTE_HOLD)
+        {
+            return None;
+        }
         let end = self.count().saturating_sub(1);
         if is("up") || is("down") || is("shift+tab") {
             self.selected = menu::cycle(self.selected, self.count(), is("down"));
@@ -140,16 +251,15 @@ impl Dialog {
             && let Some(prefix) = &self.scope.prefix
         {
             self.scope.editing = true;
-            self.input = Editor::new(prefix);
-        } else {
-            let choice = match key {
-                "1" | "y" | "Y" => 0,
-                "2" if end == 2 => 1,
-                _ if is("enter") => self.selected,
-                _ => return None,
-            };
+            self.input = Editor::new(prefix.clone());
+        } else if matches!(key, "1" | "y" | "Y") {
+            self.selected = 0;
+        } else if key == "2" && end == 2 {
+            self.selected = 1;
+        } else if is("enter") {
+            let choice = self.selected;
             let mut result = match choice {
-                0 => json!({"decision":"accept"}),
+                0 if end > 0 => json!({"decision":"accept"}),
                 1 if end == 2 => json!({"decision":"acceptForSession"}),
                 _ => json!({"decision":"decline"}),
             };
@@ -163,4 +273,47 @@ impl Dialog {
         }
         None
     }
+
+    pub(in crate::agent_tui) fn note_draft(&mut self, text: &str) {
+        if self.action.is_none() || self.scope.project {
+            return;
+        }
+        self.guard.banner = true;
+        self.guard.draft_preview = text.replace('\n', " ");
+    }
+
+    pub(super) fn finish_frame(
+        &self,
+        mut context: Vec<String>,
+        lines: Vec<String>,
+        top: usize,
+        width: usize,
+        t: Theme,
+    ) -> Vec<String> {
+        if self.guard.banner && !self.scope.project {
+            let w = width.saturating_sub(4).max(2);
+            let note = t.ink(
+                Hint,
+                &clip("有一条等你批准：打字先记入输入框，Tab 切到审批卡", w),
+            );
+            let mut banner = vec![];
+            if !self.draft_preview.is_empty() {
+                banner.push(t.ink(Hint, &format!("  草稿：{}", clip(&self.draft_preview, w))));
+            }
+            banner.push(note);
+            let keep = top.saturating_sub(banner.len());
+            context.truncate(keep);
+            while context.len() < keep {
+                context.push(String::new());
+            }
+            context.extend(banner);
+        } else {
+            context.resize(top, String::new());
+        }
+        context.extend(lines);
+        context
+    }
 }
+
+#[cfg(test)]
+mod tests;

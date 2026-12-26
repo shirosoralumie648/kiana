@@ -115,6 +115,7 @@ struct Ui {
     // Computing a projection can traverse the entire session branch.
     context_percent: std::cell::OnceCell<Option<(String, bool)>>,
     dialogs: VecDeque<Dialog>,
+    last_typed: Option<Instant>,
     draft: Editor,
     wrap: Option<usize>,
     queue: Queue,
@@ -203,6 +204,7 @@ impl Ui {
             context_percent: Default::default(),
             feed,
             dialogs: VecDeque::new(),
+            last_typed: None,
             draft: Editor::new(opts.messages.join("\n")),
             wrap: None,
             queue: Queue::default(),

@@ -242,7 +242,7 @@ class Errors(agent.Terminal):
         # The final content delta precedes agent_end. Wait for the idle
         # composer before sending a new request, not a steering message.
         label = f"处理完毕{number}"
-        view = self.key(key, label)
+        view = self.approve(key, label)
         if "描述任务" not in view.split(label, 1)[-1]:
             self.expect("描述任务")
 
@@ -284,7 +284,7 @@ class Errors(agent.Terminal):
         folder.mkdir()
         self.server.target = folder / "result"
         self.send("写入", "仅允许这一次")
-        self.key("1", "不允许写入目录")
+        self.approve("1", "不允许写入目录")
         self.assertFalse(self.server.target.exists())
         self.finished("1", 1)
         self.assertTrue(self.server.target.exists())
