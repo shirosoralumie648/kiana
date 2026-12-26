@@ -339,6 +339,67 @@ fn sessions_purge_applies_retention_and_keeps_named_sessions() {
 }
 
 #[test]
+fn sessions_purge_cleans_old_output_files_and_skips_in_use_files() {
+    let w = Workspace::new();
+    let outputs = w.agent.join("outputs");
+    fs::create_dir_all(&outputs).unwrap();
+
+    let mut old = kiana_core::output_files::create_bounded_output_file_in(
+        &outputs,
+        "kiana-bash",
+        ".log",
+        1024,
+    )
+    .unwrap();
+    old.write_all(b"old").unwrap();
+    old.finish().unwrap();
+    let old_path = old.path().to_path_buf();
+    drop(old);
+    set_file_mtime(&old_path, FileTime::from_unix_time(1_000, 0)).unwrap();
+
+    let mut locked = kiana_core::output_files::create_bounded_output_file_in(
+        &outputs,
+        "kiana-bash",
+        ".log",
+        1024,
+    )
+    .unwrap();
+    locked.write_all(b"live").unwrap();
+    locked.finish().unwrap();
+    let locked_path = locked.path().to_path_buf();
+    set_file_mtime(&locked_path, FileTime::from_unix_time(1_000, 0)).unwrap();
+
+    let recent = kiana_core::output_files::create_bounded_output_file_in(
+        &outputs,
+        "kiana-bash",
+        ".log",
+        1024,
+    )
+    .unwrap();
+    let recent_path = recent.path().to_path_buf();
+    drop(recent);
+
+    fs::write(
+        w.agent.join("settings.json"),
+        r#"{"sessionRetention":{"cleanupPeriodDays":1}}"#,
+    )
+    .unwrap();
+
+    let purge = w.run(&["sessions", "purge", "--apply"]);
+    code(&purge, 0);
+    assert!(!old_path.exists());
+    assert!(locked_path.exists());
+    assert!(recent_path.exists());
+
+    drop(locked);
+    let purge = w.run(&["sessions", "purge", "--apply"]);
+    code(&purge, 0);
+    assert!(!locked_path.exists());
+    assert!(recent_path.exists());
+    let _ = fs::remove_file(recent_path);
+}
+
+#[test]
 fn stats_and_purge_share_the_session_directory_override() {
     let workspace = Workspace::new();
     let configured = workspace.root().join("configured");

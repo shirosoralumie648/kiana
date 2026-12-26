@@ -225,7 +225,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 
 输出截断与结果：
 
-- 文本结果截断到**最后** 2000 行或 50 KiB（先到者为准）；被截断时完整输出写入临时文件，脚注给出路径。
+- 文本结果截断到**最后** 2000 行或 50 KiB（先到者为准）；被截断时完整输出写入 `<agentDir>/outputs/kiana-bash-<随机>.log`（Unix 权限 `0600`），脚注给出路径。
+- 完整输出单文件上限 64 MiB：超过时保留开头和结尾，中间写入 `[... N bytes omitted ...]` 标记，模型仍能看到头尾和退出码。运行期间文件持有独占锁；启动时和 `kiana sessions purge --apply` 会按 `sessionRetention.cleanupPeriodDays` 清理过期输出文件，正在使用的文件不会被删。
 - 非零退出码不是工具级错误：结果带 `is_error: true`，文本末尾追加 `Command exited with code <N>`，同时保留结构化输出。
 - 模型可见的 `structuredContent` 字段为 `output`、`truncated`、`full_output_path`（仅截断时）、`exit_code`、`wall_time_seconds`。
 
@@ -244,7 +245,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 
 ### powershell
 
-与 `bash` 共用参数 schema、超时、输出截断、临时文件和结构化输出，只是可执行文件与调用行前缀（`PS>`）不同。默认操作会在命令前注入 UTF-8 输出编码设置。
+与 `bash` 共用参数 schema、超时、输出截断、完整输出文件（`<agentDir>/outputs`、64 MiB 上限和清理）和结构化输出，只是可执行文件与调用行前缀（`PS>`）不同。默认操作会在命令前注入 UTF-8 输出编码设置。
 
 当前仅在 Windows 可用；在其它平台调用会失败，错误文本为 `The powershell tool is only available on Windows.`。它不在默认工具集，需要 `--tools powershell` 或 `defaultTools`。
 

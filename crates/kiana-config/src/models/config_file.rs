@@ -31,10 +31,14 @@ use kiana_ai::types::{ModelCost, ModelCostTier, ModelInputLimits, ModelInputModa
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod error_location;
 mod opencode;
 mod overlays;
 mod serde_fields;
 
+pub use error_location::{
+    format_models_error_with_location, locate_models_json_path, primary_models_json_error,
+};
 pub use overlays::read_models_json;
 use serde_fields::{
     deserialize_input_limits, deserialize_prompt_cache,

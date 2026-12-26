@@ -31,7 +31,9 @@ use kiana_core::output_guard;
 use kiana_core::timings::{TimingLabel, print_timings, time};
 use kiana_ext_api::types::ExtensionFlag;
 use kiana_server::last_message::LastMessageWriter;
-use kiana_server::print_mode::NO_MODELS_HELP;
+use kiana_server::print_mode::{
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
+};
 use kiana_server::stdio_control::StdioControl;
 use kiana_server::{
     HeadlessStreamOptions, PrintModeOptions, PrintOutputMode, global_raw_stdout,
@@ -117,16 +119,16 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         (&session, &output),
     )
     .await?;
+    let (missing_required_model, config_error) =
+        startup_model_check(app_mode, &parsed, &session, &model_runtime);
     let startup_benchmark = validate_mode_startup(
         &mut migrations,
         app_mode,
         &settings_manager,
         &session_cwd,
         &diagnostics,
-        app_mode != AppMode::Interactive
-            && !parsed.serve
-            && !parsed.pm_web
-            && session.model().is_none(),
+        missing_required_model,
+        config_error.as_deref(),
         &output,
     )
     .await?;
@@ -188,6 +190,22 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         session_cwd,
     }));
     Box::pin(crate::backup::during(backup_allowed, running)).await
+}
+
+fn startup_model_check(
+    app_mode: AppMode,
+    parsed: &Args,
+    session: &AgentSession,
+    model_runtime: &ModelRuntime,
+) -> (bool, Option<String>) {
+    let missing = app_mode != AppMode::Interactive
+        && !parsed.serve
+        && !parsed.pm_web
+        && session.model().is_none();
+    let error = missing
+        .then(|| models_config_error(model_runtime.get_error().as_deref()))
+        .flatten();
+    (missing, error)
 }
 
 // The desk owns a personal team scheduler. It does not start project cron
@@ -392,6 +410,7 @@ async fn validate_mode_startup(
     session_cwd: &str,
     diagnostics: &RuntimeDiagnostics,
     missing_required_model: bool,
+    models_config_error: Option<&str>,
     output: &Output,
 ) -> CliResult<bool> {
     // 36. 交互模式弃用警告。
@@ -421,6 +440,13 @@ async fn validate_mode_startup(
         return Err(CliExit::new(1));
     }
     time("createAgentSession", TimingLabel::Main);
+
+    if missing_required_model && let Some(config_error) = models_config_error {
+        output.write_line_stderr(&Style::detect().red(&format!(
+            "{config_error}\n\n{MODELS_CONFIG_UNAVAILABLE_HELP}"
+        )));
+        return Err(CliExit::new(1));
+    }
 
     if missing_required_model {
         output.write_line_stderr(&Style::detect().red(NO_MODELS_HELP));

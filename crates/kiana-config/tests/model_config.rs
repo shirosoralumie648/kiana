@@ -8,7 +8,8 @@
 use std::path::Path;
 
 use kiana_config::models::config_file::{
-    ModelConfig, format_validation_path, models_config_schema, models_json_schemas,
+    ModelConfig, format_models_error_with_location, format_validation_path,
+    locate_models_json_path, models_config_schema, models_json_schemas, primary_models_json_error,
     strip_json_comments,
 };
 use serde::Deserialize;
@@ -387,4 +388,57 @@ fn format_validation_path_handles_root_and_required() {
         required_properties: Vec::new(),
     };
     assert_eq!(format_validation_path(&root), "root");
+}
+
+#[tokio::test]
+async fn blank_and_truncated_models_json_report_file_and_line() {
+    let directory = TempDir::new().expect("tempdir");
+    for (content, expected_line) in [("", 1), ("{\n  \"providers\": {\n", 3)] {
+        let path = write_models(directory.path(), content);
+        let config = ModelConfig::load(Some(&path)).await;
+        let error = config.get_error().expect("parse error");
+        assert!(
+            error.starts_with("Failed to parse models.json:"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains(&format!("File: {path}")),
+            "missing file: {error}"
+        );
+        assert!(
+            error.contains(&format!("(line {expected_line} column ")),
+            "missing line {expected_line}: {error}"
+        );
+    }
+}
+
+#[test]
+fn schema_errors_get_line_and_column_from_original_jsonc() {
+    let directory = TempDir::new().expect("tempdir");
+    let source = "// comment\n{\n  \"providers\": {\n    \"demo\": {\n      \"models\": \"nope\", // trailing\n    },\n  },\n}\n";
+    let path = directory.path().join("models.json");
+    std::fs::write(&path, source).expect("write models");
+    let path_text = path.to_string_lossy().to_string();
+    let error = format!(
+        "Invalid models.json schema:\n  - providers.demo.models: must be object\n\nFile: {path_text}"
+    );
+    let formatted = format_models_error_with_location(&error);
+    assert!(
+        formatted.contains("providers.demo.models: must be object (line 5 column 7)"),
+        "unexpected formatted error: {formatted}"
+    );
+    // 缺失的必填字段回退到最近的父节点。
+    assert_eq!(
+        locate_models_json_path(source, "providers.demo.models.0.id"),
+        Some((5, 7))
+    );
+    assert_eq!(
+        locate_models_json_path(source, "providers.demo.missing"),
+        Some((4, 5))
+    );
+    assert_eq!(locate_models_json_path(source, "root"), Some((2, 1)));
+    let runtime_error = format!("Provider \"demo\", model \"m\": skipped\n\n{error}");
+    let primary = primary_models_json_error(&runtime_error).expect("primary error");
+    assert!(primary.contains("(line 5 column 7)"));
+    assert!(!primary.contains("skipped"));
 }

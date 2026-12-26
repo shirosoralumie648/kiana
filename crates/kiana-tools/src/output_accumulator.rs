@@ -20,9 +20,10 @@
 //!
 //! # 临时文件
 //!
-//! 用 [`kiana_core::output_files::create_output_file_stream`] 创建（`0600`、`create_new`、随机
-//! hex 名），**不**在这里重新实现路径生成。写入是同步的（TS 的 `WriteStream` 也是同步缓冲
-//! 写入），`close_temp_file` 显式 flush，保证后续 `read_full_output` 能读到。
+//! 用 [`kiana_core::output_files::create_bounded_output_file`] 创建（`0600`、`create_new`、
+//! 随机 hex 名，位于 `<agentDir>/outputs`），**不**在这里重新实现路径生成。文件大小有
+//! 上限（[`kiana_core::output_files::DEFAULT_FULL_OUTPUT_MAX_BYTES`]），超过时保留头尾并写入
+//! 省略说明；`close_temp_file` 写出尾部并 flush，保证后续 `read_full_output` 能读到。
 //!
 //! # 在 crate 中的位置与调用方
 //!
@@ -52,7 +53,6 @@
 //!   与滚动尾部，而这一块的原始字节只在成功路径才进入 `raw_chunks` 或文件。调用方（bash
 //!   工具）把首个错误当作整个工具调用失败。
 
-use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 
 use crate::truncate::{TruncatedBy, TruncationOptions, TruncationResult, truncate_tail};
@@ -411,7 +411,7 @@ pub struct OutputAccumulator {
     finished: bool,
 
     temp_file_path: Option<PathBuf>,
-    temp_file: Option<BufWriter<std::fs::File>>,
+    temp_file: Option<kiana_core::output_files::BoundedOutputFile>,
 }
 
 impl OutputAccumulator {
@@ -562,14 +562,14 @@ impl OutputAccumulator {
         }
     }
 
-    /// 关闭临时文件（flush 并释放句柄）。TS: `async closeTempFile(): Promise<void>`。
+    /// 关闭临时文件（写完尾部、省略标记并 flush，然后释放句柄）。TS: `async closeTempFile()`。
     ///
     /// 与 TS 相同：没有临时文件时直接返回（`snapshot` 期间创建失败的路径不会在这里报错）。
-    /// `flush` 失败会把错误返回给调用方，但句柄在 flush 之前已被取走，本次调用后
-    /// `temp_file` 为 `None`，无法再次 flush；文件本身不会被删除。
+    /// `finish`/flush 失败会把错误返回给调用方，但句柄在收尾之前已被取走，本次调用后
+    /// `temp_file` 为 `None`，无法再次收尾；文件本身不会被删除。
     pub async fn close_temp_file(&mut self) -> std::io::Result<()> {
         if let Some(mut writer) = self.temp_file.take() {
-            writer.flush()?;
+            writer.finish()?;
             crate::definition::archive::remember_spool(writer.get_ref());
         }
         Ok(())
@@ -765,27 +765,21 @@ impl OutputAccumulator {
     /// 首次触发时把 `raw_chunks` 中的历史原始字节按原顺序写入后清空；之后的 `append` 直接
     /// 写文件。`temp_file_path` 只在全部历史块写成功后设置，因此失败后状态仍是「没有临时
     /// 文件」，下一次 `append`/`finish` 会重新创建并从头写一遍。注意文件在写入之前就已经
-    /// 由 `create_output_file_stream` 创建：若随后写入失败，临时目录里会留下一个未被记录的
-    /// 半写文件。
+    /// 由 `create_bounded_output_file` 创建：若随后写入失败，输出目录里会留下一个未被记录的
+    /// 半写文件，由保留期清理回收。
     fn ensure_temp_file(&mut self) -> std::io::Result<()> {
         if self.temp_file_path.is_some() {
             return Ok(());
         }
-        let (path, file) =
-            kiana_core::output_files::create_output_file_stream(&self.temp_file_prefix, ".log")?;
-        // 本函数是同步的（TS 的 `createWriteStream` 也同步创建）；tokio 的 `File` 没有待处理
-        // 操作，`try_into_std` 在本进程内总是成功。失败时退化为重新打开同一个已创建的文件。
-        let std_file = match file.try_into_std() {
-            Ok(file) => file,
-            Err(file) => {
-                drop(file);
-                std::fs::OpenOptions::new().write(true).open(&path)?
-            }
-        };
-        let mut writer = BufWriter::new(std_file);
+        let mut writer = kiana_core::output_files::create_bounded_output_file(
+            &self.temp_file_prefix,
+            ".log",
+            kiana_core::output_files::DEFAULT_FULL_OUTPUT_MAX_BYTES,
+        )?;
         for chunk in &self.raw_chunks {
             writer.write_all(chunk)?;
         }
+        let path = writer.path().to_path_buf();
         self.raw_chunks.clear();
         self.temp_file_path = Some(path);
         self.temp_file = Some(writer);

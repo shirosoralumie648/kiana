@@ -132,7 +132,10 @@ mod commands;
 mod guidance;
 mod result;
 
-pub use guidance::{NO_MODELS_HELP, terminal_prompt_error};
+pub use guidance::{
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error, terminal_prompt_error,
+    terminal_prompt_error_for_runtime,
+};
 
 use self::result::{
     InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
@@ -1405,7 +1408,13 @@ impl PrintRun {
         };
         let mut prompt_error = self.prompt(&session, text, prompt_options).await.err();
         if baseline.is_none() && !structured && interrupt.is_none() {
-            return prompt_error.map_or(Ok(0), |error| Err(terminal_prompt_error(&error)));
+            return prompt_error.map_or(Ok(0), |error| {
+                let runtime_error = session.agent_session().model_runtime().get_error();
+                Err(terminal_prompt_error_for_runtime(
+                    &error,
+                    runtime_error.as_deref(),
+                ))
+            });
         }
 
         let mut reminders = 0;
@@ -1450,7 +1459,11 @@ impl PrintRun {
         if self.mode == PrintOutputMode::Text
             && let Some(error) = prompt_error
         {
-            return Err(terminal_prompt_error(&error));
+            let runtime_error = session.agent_session().model_runtime().get_error();
+            return Err(terminal_prompt_error_for_runtime(
+                &error,
+                runtime_error.as_deref(),
+            ));
         }
 
         if let Some(baseline) = baseline {

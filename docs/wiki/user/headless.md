@@ -85,13 +85,14 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 | `Text` | 本地命令成功时写 stdout 并退出 `0`，参数或执行错误写 stderr 并退出 `1`。只读快照不会调用模型 | `/help`、`/status`、`/cost`、`/usage`、`/context`、`/autocompact`、`/agents` |
 | `Host` | 调用宿主 hook，透传报告和退出码。宿主未提供 hook 时写 stderr，退出 `2` | `/doctor` |
 | `Unsupported` | stderr 指出该命令在非交互模式不可用，退出 `2`。不调用模型 | `/rewind`（别名 `/checkpoint`）、`/undo`、`/skills`、`/hooks`、`/theme`、`/queue`，以及下述受限的 Work 子命令 |
-| `Prompt` | 继续检查既有集成命令，或进入常规提示处理。提示可执行已注册扩展、展开模板或调用模型，成功退出 `0`，失败退出 `1` | `/init [instructions]`、`/review`（集成审查） |
+| `Prompt` | 集成命令（`/ide`、`/review`、`/commit`、`/pr`、`/worktree`、`/security-review`）继续走集成处理；其余 Prompt 命令在文本模式写 stderr `/<命令> is not available in non-interactive mode`，退出 `2`，不展开模板也不调用模型 | `/init [instructions]`、`/compact`、`/model`、`/plan` |
 | 未注册命令 | 本地提示最多三个相近的命令，退出 `2`。不会提交到模型 | `/comapct`、未安装扩展的命令 |
 
 `/mcp` 由已注册的 MCP 扩展优先处理。扩展缺席时按未注册命令处理。
 要讨论拼错的命令，请写成“解释 /comapct 的意思”。以 `/tmp/project/main.rs` 等多段路径开头的消息仍会作为提示处理。
 配置回退面板属于 [交互模式](interactive-mode.md#资源面板扩展与模板)。
 
+文本模式下所有内置命令都不会作为普通消息发给模型：能本地执行的命令直接执行，不能执行的写 stderr 并退出 `2`。
 `--mode json`（`stream-json`）与 `--output-format json`（内部 `json-result`）对
 `/help`、`/status`、`/doctor --json` 等跳过上述文本策略分发，继续走提示处理。
 `json-result` 保留旧会话面板的本地分发（例如 `/permissions` 与 `/context`），输出封装在
@@ -780,7 +781,7 @@ print("exit", proc.wait())
 
 - 工具需要审批时，使用外部回调或 `--yes` 处理 `Ask`。无回调、UI 或自动批准时，工具结果会提示
   `No interactive UI is available to approve this action.`。[外部权限回调](#外部权限回调)
-- **非交互模式需要可用模型**。解析不到模型时会在执行 prompt 前以 `1` 退出。
+- **非交互模式需要可用模型**。解析不到模型时会在执行 prompt 前以 `1` 退出。若 `models.json` 写坏，stderr 先给出坏文件路径与行列（`Failed to parse models.json:` 或 `Invalid models.json schema:`），再提示 `No models available. Fix models.json and retry.`，不会引导登录。
 - **`--mode text` 不等于 `--print`**。脚本里请显式使用 `-p`，或保证 stdin/stdout 不是 TTY。
 - **`--help` / `--list-models` 与 `--print` 或 `--mode` 同用时**，stdout 已被协议占用，帮助文本会写到 stderr，stdout 为空。需要干净帮助请单独运行 `kiana --help`。
 - **文本模式只输出最后一条 assistant 消息**。中间的工具调用、思考块、前几轮消息都不会出现在 stdout。

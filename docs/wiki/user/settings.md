@@ -733,7 +733,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
-| `cleanupPeriodDays` | `30` | 将超过给定天数未更新的会话纳入清理计划。设为 `0` 禁用会话保留策略 |
+| `cleanupPeriodDays` | `30` | 将超过给定天数未更新的会话纳入清理计划；启动时和 `sessions purge --apply` 也按同一期限清理 `<agentDir>/outputs/` 下的完整命令输出文件（正在使用的不删）。设为 `0` 禁用会话保留策略和输出文件清理 |
 | `maxSessionsPerProject` | `500` | 每个项目按更新时间保留的最大数量，至少为 `1` |
 | `dryRun` | `true` | 默认只报告清理计划 |
 | `trashFirst` | `true` | 先将清理项移入 `.trash/<run-id>/`。关闭后实际清理会直接删除 |

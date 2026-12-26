@@ -18,6 +18,27 @@ fn inline_mode(runtime: &AgentSessionRuntime, parsed: &Args) -> bool {
         .is_some_and(|mode| mode == kiana_config::settings::TuiMode::Regular)
 }
 
+fn report_model_startup_status(
+    runtime: &AgentSessionRuntime,
+    output: &Output,
+    model_fallback_message: Option<String>,
+) {
+    let config_error =
+        models_config_error(runtime.session().model_runtime().get_error().as_deref());
+    if let Some(error) = &config_error {
+        output.write_line_stderr(error);
+    }
+    if kiana_session::readonly_commands::selected_model_id(&runtime.session()).is_none() {
+        if config_error.is_some() {
+            output.write_line_stderr(MODELS_CONFIG_UNAVAILABLE_HELP);
+        } else {
+            output.write_line_stderr(NO_MODELS_HELP);
+        }
+    } else if let Some(warning) = model_fallback_message {
+        output.write_line_stderr(&warning);
+    }
+}
+
 pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     let ModeDispatch {
         runtime,
@@ -36,11 +57,7 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
         collect_startup_doctor_checks(agent_dir.clone(), session_cwd.clone());
     }
     report_diagnostics(&startup_diagnostics, &output);
-    if kiana_session::readonly_commands::selected_model_id(&runtime.session()).is_none() {
-        output.write_line_stderr(NO_MODELS_HELP);
-    } else if let Some(warning) = model_fallback_message {
-        output.write_line_stderr(&warning);
-    }
+    report_model_startup_status(&runtime, &output, model_fallback_message);
     stop_theme_watcher();
     output.flush().await;
     print_timings();

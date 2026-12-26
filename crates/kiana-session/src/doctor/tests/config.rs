@@ -57,6 +57,10 @@ fn json_syntax_errors_drop_the_excerpt_but_keep_the_position() {
         sanitize_error_text("Unexpected end of JSON input"),
         "JSON syntax error: unexpected end of input"
     );
+    assert_eq!(
+        sanitize_error_text("Unexpected end of JSON input (line 3 column 1)"),
+        "JSON syntax error: unexpected end of input (line 3 column 1)"
+    );
 
     // 判定函数也负责兜底：即使调用方塞进来原始文案，也不会出现在报告里。
     let check = evaluate_config_file(
@@ -225,4 +229,30 @@ fn settings_probe_matches_runtime_loading_semantics() {
     std::fs::write(agent_dir.join("settings.json"), "{broken").expect("write settings");
     let broken_global = probe_settings(&agent_dir, &cwd);
     assert!(matches!(broken_global.global, ConfigFileState::Invalid(_)));
+}
+
+#[tokio::test]
+async fn probe_models_reports_line_for_broken_json_and_wrong_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("models.json");
+
+    std::fs::write(&file, "{\n  \"providers\": {\n").unwrap();
+    let ModelsState::Invalid(error) = probe_models(&file).await else {
+        panic!("expected invalid models state");
+    };
+    assert!(
+        error.contains("JSON syntax error: unexpected end of input (line 3 column "),
+        "{error}"
+    );
+
+    std::fs::write(
+        &file,
+        "{\n  \"providers\": {\n    \"bad\": {\"models\": \"x\"}\n  }\n}\n",
+    )
+    .unwrap();
+    let ModelsState::Invalid(error) = probe_models(&file).await else {
+        panic!("expected invalid models state");
+    };
+    assert!(error.contains("providers.bad.models"), "{error}");
+    assert!(error.contains("(line 3 column "), "{error}");
 }

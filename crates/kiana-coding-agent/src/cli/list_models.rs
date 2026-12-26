@@ -28,7 +28,9 @@ use kiana_ai::auth::types::AuthError;
 use kiana_ai::types::{Model, ModelInputModality};
 use kiana_ai::utils::abort::AbortScope;
 use kiana_config::models::runtime::{FieldSource, ModelRuntime};
-use kiana_server::print_mode::NO_MODELS_HELP;
+use kiana_server::print_mode::{
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
+};
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::fuzzy::fuzzy_filter;
 
@@ -121,9 +123,12 @@ pub(crate) async fn list_provider_models(
     let style = Style::detect();
 
     // models.json 的加载/合成错误只作为警告：TS 仍然展示能加载到的模型，不中止命令。
-    if let Some(load_error) = model_runtime.get_error() {
+    let runtime_error = model_runtime.get_error();
+    let config_error = models_config_error(runtime_error.as_deref());
+    if let Some(load_error) = runtime_error.as_deref() {
+        let displayed = config_error.as_deref().unwrap_or(load_error);
         output.write_line_stderr(&style.yellow(&format!(
-            "Warning: errors loading models.json:\n{load_error}"
+            "Warning: errors loading models.json:\n{displayed}"
         )));
     }
 
@@ -135,7 +140,11 @@ pub(crate) async fn list_provider_models(
         .await?;
 
     if models.is_empty() {
-        output.write_line_stdout(NO_MODELS_HELP);
+        if config_error.is_some() {
+            output.write_line_stdout(MODELS_CONFIG_UNAVAILABLE_HELP);
+        } else {
+            output.write_line_stdout(NO_MODELS_HELP);
+        }
         return Ok(());
     }
 

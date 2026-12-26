@@ -56,7 +56,10 @@ impl PrintRun {
             Some(Ok(2))
         };
         let output = match metadata.headless_policy {
-            HeadlessPolicy::Prompt => return None,
+            // 集成命令由后面的 execute_integration_command 处理；其余 Prompt 命令在非交互模式
+            // 不能展开模板或调用模型，直接说明不可用，避免把斜杠命令当普通消息发给模型。
+            HeadlessPolicy::Prompt if is_integration_command(name) => return None,
+            HeadlessPolicy::Prompt => return unavailable(),
             HeadlessPolicy::Unsupported => return unavailable(),
             HeadlessPolicy::Host => unreachable!("host commands are handled before text commands"),
             HeadlessPolicy::Text if name == "work" => {

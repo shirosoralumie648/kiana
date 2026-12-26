@@ -607,7 +607,7 @@ kiana --model anthropic/claude-sonnet-4-6 \
 
 解析与叠加规则：
 
-- 支持 JSONC：`//` 行注释和尾逗号会被去掉；**不支持** `/* ... */` 块注释。
+- 支持 JSONC：`//` 行注释和尾逗号会被去掉；**不支持** `/* ... */` 块注释。语法错误和字段校验错误都会指出 `models.json`（或对应文件）的路径与行列，`kiana doctor` 显示同一错误。
 - `$NAME`、`${NAME}`、`$$`→`$`、`$!`→`!`；裸 `$`、未闭合 `${` 按字面保留。任一变量取不到非空值，整个模板解析失败。
 - `!command` 指定凭据辅助程序。仅在受信任的配置来源和允许执行的情况下，按绝对路径和字面参数调用，超时为 10 秒。自动发现会跳过使用这类密钥或请求头的渠道。
 - **运行期条目级容错与诊断**：运行期（`ModelConfig::load_overlays`）按顺序合并 `models.json` 与 `models.d/*.json`，同时支持数组与映射覆写；单个损坏条目会被记录为带文件、provider、model 与位置信息的诊断并跳过，**不再拖垮其余有效模型**。`kiana doctor` 与 `--list-models` 均会汇报这些诊断条目。
@@ -796,6 +796,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 | `Unknown thinking level "<x>". Available levels: ...` | 传入的 thinking 等级不受当前模型支持 | 使用模型目录中声明的等级；非 reasoning 模型只有 `off` |
 | `Current model does not support thinking` | 为非 reasoning 模型设置了思考等级 | 换支持 thinking 的模型，或使用 `off` |
 | `Warning: errors loading models.json:` | `models.json` 解析/校验失败 | 修正 JSON/字段；`models.json` 是整份拒绝 |
+| `Failed to parse models.json: ... (line L column C)` / `Invalid models.json schema: ... (line L column C)` | `models.json` 语法或字段错误 | 按报错中的 `File:` 与行列修正；`kiana doctor` 也会报告同一问题 |
 | `Error: Failed to resolve credential` | 凭据存储读取、OAuth 刷新或网络失败 | 检查 `auth.json` 与网络；或 `--no-refresh` 避免刷新 |
 | `auth check` 退出 `1` | `not_ready`：provider 未注册或没凭据 | 看 `--json` 的 `reason` 字段 |
 | `auth check` 退出 `2` | `invalid`：运行时/读取失败，或执行期参数错误 | 检查 agent 目录权限、models.json 与参数 |

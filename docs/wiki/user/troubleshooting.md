@@ -91,7 +91,7 @@ kiana list
 
 1. 没有配置任何 provider 凭据，模型目录为空。
 2. `settings.json` 的 `defaultProvider` / `defaultModel` 指向不存在的模型。
-3. `models.json` 解析失败；`kiana --list-models` 会先打印 `Warning: errors loading models.json: ...`。
+3. `models.json` 解析或字段校验失败；此时 stderr 会先给出坏文件路径和行列（`Failed to parse models.json: ... (line L column C)` 或 `Invalid models.json schema: ... (line L column C)`），并提示 `No models available. Fix models.json and retry.`，不会引导登录；`kiana --list-models` 会先打印 `Warning: errors loading models.json: ...`，`kiana doctor` 也会报告同一问题。
 4. 当前运行处于离线模式且远端模型目录从未缓存过。
 
 处理：
@@ -422,6 +422,7 @@ cat ~/.kiana/ide/<port>.lock
 | 项目 agents | `<cwd>/.kiana/agents` | 仅项目受信任时加载 |
 | 项目指令 | `<cwd>/.kiana/SYSTEM.md`、`<cwd>/.kiana/APPEND_SYSTEM.md`，以及 `<cwd>` 和各祖先目录的 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` | 仅项目受信任时加载 |
 | 模型配置/缓存 | `<agentDir>/models.json`、`<agentDir>/models-store.json` | 后者是动态目录缓存 |
+| 完整命令输出 | `<agentDir>/outputs/` | `bash` 等工具的完整输出文件（单文件上限 64 MiB，运行期间持锁）；启动时和 `sessions purge --apply` 按 `sessionRetention.cleanupPeriodDays` 清理过期文件，正在使用的不删 |
 | MCP 配置 | `<agentDir>/mcp.json`；`<cwd>/.kiana/mcp.json` | 项目文件仅在受信任时读取 |
 | 会话 | `<agentDir>/sessions/--<cwd>--/<timestamp>_<session-id>.jsonl` | 追加式 JSONL；目录名由 cwd 派生 |
 | 滚动日志 | `<agentDir>/logs/kiana.log` | 默认开启，只写元数据；单文件 8 MiB，最多保留 5 个文件（含当前）；`KIANA_LOG` 控制级别 |

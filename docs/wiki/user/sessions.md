@@ -417,6 +417,7 @@ Agent 通过 `bash` 等命令执行的删除和改名也会记入写入账本：
 
 `kiana sessions list|doctor|repair|purge` 是会话维护 CLI 入口。用 `list` 查看会话，
 用 `doctor` 只读诊断，用 `repair` 预览修复并在确认后添加 `--apply`，用 `purge` 执行保留策略。
+`purge --apply` 真正执行保留清理时，还会删除 `<agentDir>/outputs/` 中超过保留期的完整命令输出文件，跳过仍被运行中命令锁住的文件；`--dry-run` 不删输出文件。
 详见 [保留策略设置](settings.md#sessionretention)。
 
 ### 后台任务
