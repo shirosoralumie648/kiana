@@ -242,6 +242,17 @@ impl Feed {
         self.mark_changed();
         self.rows.push(Entry::Notice(failed, body.into()))
     }
+    /// Rewrites notices that no longer apply, so they stop offering dead commands.
+    pub(super) fn replace_notes(&mut self, prefix: &str, body: &str) {
+        for row in &mut self.rows {
+            if let Entry::Notice(_, old) = row
+                && old.starts_with(prefix)
+            {
+                body.clone_into(old);
+            }
+        }
+        self.mark_changed();
+    }
     pub(super) fn last_answer(&self) -> Option<&str> {
         self.rows.iter().rev().find_map(|entry| match entry {
             Entry::Message(_, s) if !s.trim().is_empty() => Some(s.as_str()),
