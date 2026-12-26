@@ -37,7 +37,7 @@ impl Ui {
                 self.find = None;
                 self.cmd = None;
             } else if self.page.chat() && !self.draft().text.is_empty() {
-                self.drafts.remove(&self.draft_key());
+                self.clear_home_draft();
                 self.offset = 0;
                 self.pick = 0;
             } else if previous.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
@@ -151,7 +151,7 @@ impl Ui {
             let text = self.draft().text.trim().to_owned();
             if !text.is_empty() {
                 self.send_home(&text, text.starts_with('@'), true)?;
-                self.drafts.remove(&self.draft_key());
+                self.clear_home_draft();
                 self.offset = 0;
             }
             return Ok(());
@@ -291,12 +291,14 @@ impl Ui {
 
     async fn send(&mut self) -> Result<()> {
         let key = self.draft_key();
-        let input = self.draft().text.trim().to_owned();
+        let Some((input, editing)) = self.edit_send_input(&key) else {
+            return Ok(());
+        };
         if input.is_empty() {
             return Ok(());
         }
         if self.route_team(&input)? {
-            self.drafts.remove(&key);
+            self.finish_send_draft(&key, editing);
             self.offset = 0;
             return Ok(());
         }
@@ -335,7 +337,7 @@ impl Ui {
         } else {
             self.send_home(text, input.starts_with('@'), false)?;
         }
-        self.drafts.remove(&key);
+        self.finish_send_draft(&key, editing);
         self.offset = 0;
         Ok(())
     }
