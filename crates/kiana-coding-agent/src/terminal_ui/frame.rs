@@ -285,7 +285,9 @@ impl Screen {
         self.device.borrow_mut().select_text()
     }
     pub(crate) fn eof(&self) -> bool {
-        self.link.as_ref().is_some_and(|l| l.closed()) || self.device.borrow().eof()
+        super::signals::requested()
+            || self.link.as_ref().is_some_and(|l| l.closed())
+            || self.device.borrow().eof()
     }
     pub(crate) fn show(&mut self, frame: String) -> bool {
         if !self.active() {

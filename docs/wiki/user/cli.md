@@ -1073,13 +1073,13 @@ kiana mcp remove myserver
 | `1` | 用法错误；缺少安装 source；非交互模式没有可用模型；`auth check` 为 `not_ready`；`auth print-*` 取不到凭据；文本模式的请求错误/中止/截断/预算耗尽；JSON 输出的最终结果报错；会话错误；包安装或更新失败；`mcp list` 有服务器失败；`--export` 失败 |
 | `2` | `auth check` 为 `invalid`，新认证命令的用法错误，或 `--fallback-model` 缺值 |
 | `129` | Print/JSON 模式收到 SIGHUP（Unix） |
+| `130` | Print/JSON 模式收到 SIGINT（Unix，例如终端里按 Ctrl+C），先停止命令和子进程再退出 |
 | `143` | Print/JSON 模式收到 SIGTERM（Unix） |
 | `101` | 未预期的 Rust panic；不属于稳定契约 |
 
 说明：
 
-- Print/JSON 模式的信号处理只覆盖 SIGHUP/SIGTERM，退出码固定为 `129`/`143`，信号路径不等待
-  输出队列冲刷。
+- Print/JSON 模式的信号处理覆盖 SIGINT/SIGHUP/SIGTERM，退出码固定为 `130`/`129`/`143`；信号路径先有界中断会话并落盘、停止命令及其子进程，再退出，不等待输出队列冲刷。中断后用 `-c` 打开会显示上次在这里中断。
 - `--mode json` / `--output-format stream-json` 在最后一条 `result.is_error` 为 `true` 时退出 `1`（或对应的标准化 CI 退出码），为 `false` 时退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。见 [无头退出码](headless.md#退出码)。
 - `kiana mcp list` 在任一服务器连接失败时退出 `1`（即使部分服务器正常）。
 - 包管理路径的 `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。

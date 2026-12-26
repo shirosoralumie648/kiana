@@ -317,6 +317,9 @@ pub trait PrintSession: Send + Sync {
     /// Asks the session to interrupt its active operation.
     fn request_abort(&self) {}
 
+    /// Cancels every running bash command owned by this session.
+    fn abort_bash(&self) {}
+
     /// Installs an external decision handler for tool permissions.
     fn set_external_permission_handler(&self, _handler: Arc<dyn ExternalPermissionHandler>) {}
 
@@ -441,6 +444,8 @@ pub enum PrintSignal {
     Term,
     /// SIGHUP（非 win32）。
     Hup,
+    /// SIGINT（非 win32，终端 Ctrl+C）。
+    Int,
 }
 
 /// [`PrintSignal`] -> 进程信号接缝的信号种类（Unix）。
@@ -450,6 +455,7 @@ impl From<PrintSignal> for crate::signal::SignalKind {
         match signal {
             PrintSignal::Term => crate::signal::SignalKind::Term,
             PrintSignal::Hup => crate::signal::SignalKind::Hup,
+            PrintSignal::Int => crate::signal::SignalKind::Int,
         }
     }
 }
@@ -466,12 +472,13 @@ pub fn session_recover_noop_line(mode: PrintOutputMode, session_id: String) -> O
     Some(line)
 }
 
-/// 信号对应的退出码：SIGTERM 143、SIGHUP 129。
+/// 信号对应的退出码：SIGTERM 143、SIGHUP 129、SIGINT 130。
 #[doc(hidden)]
 pub fn print_signal_exit_code(signal: PrintSignal) -> i32 {
     match signal {
         PrintSignal::Term => 143,
         PrintSignal::Hup => 129,
+        PrintSignal::Int => 130,
     }
 }
 
@@ -650,6 +657,10 @@ impl PrintSession for AgentSessionPrintSession {
 
     fn request_abort(&self) {
         self.0.request_abort();
+    }
+
+    fn abort_bash(&self) {
+        self.0.abort_bash();
     }
 
     fn set_external_permission_handler(&self, handler: Arc<dyn ExternalPermissionHandler>) {
@@ -2078,11 +2089,11 @@ fn register_signal_handlers(
     shared: Arc<SharedState>,
     cleanups: &mut Vec<Box<dyn Fn()>>,
 ) {
-    // 顺序固定：SIGTERM 先注册，SIGHUP 后注册（与 TS 的 signals 数组顺序一致）。
+    // 顺序固定：SIGTERM、SIGHUP、SIGINT（与 TS 的 signals 数组顺序一致，SIGINT 用于终端 Ctrl+C）。
     // 任何一次注册失败（crate::signal::register 返回 None / AsyncFd 注册失败）都只跳过
     // 该信号，不影响另一个。TS 的 `process.on` 不会失败，无对拍基准；这里选择跳过该
     // 信号而不是中止运行。
-    for signal_kind in [PrintSignal::Term, PrintSignal::Hup] {
+    for signal_kind in [PrintSignal::Term, PrintSignal::Hup, PrintSignal::Int] {
         let Some(registration) = crate::signal::register(signal_kind.into()) else {
             continue;
         };
@@ -2146,12 +2157,13 @@ fn register_signal_handlers(
 ) {
 }
 
-/// 生产信号处理器的 body：kill 子进程 -> dispose（幂等）-> 返回退出码。
+/// 生产信号处理器的 body：有界中止会话与命令 -> kill 子进程 -> dispose（幂等）-> 返回退出码。
 ///
-/// 退出码只取决于信号种类（SIGTERM 143、SIGHUP 129），与 dispose 结果无关——TS 的
-/// handler 在 `.finally` 里无条件 `process.exit(129|143)`。
+/// 退出码只取决于信号种类（SIGTERM 143、SIGHUP 129、SIGINT 130），与 dispose 结果无关——
+/// TS 的 handler 在 `.finally` 里无条件 `process.exit(129|143)`。中断等待有界，保证信号
+/// 退出不会被卡住的模型或命令拖住；会话的中断记录由 dispose 落盘，之后可用 `-c` 打开。
 ///
-/// 两条信号路径都不 flush（TS 的 handler 直接 `process.exit`；spec §2.3.2、§4.7）。
+/// 信号路径都不 flush（TS 的 handler 直接 `process.exit`；spec §2.3.2、§4.7）。
 async fn run_signal_shutdown(
     host: Arc<dyn PrintRuntimeHost>,
     io: Arc<dyn RawStdout>,
@@ -2159,6 +2171,14 @@ async fn run_signal_shutdown(
     signal: PrintSignal,
 ) -> i32 {
     shared.signal_triggered.store(true, Ordering::SeqCst);
+    let session = host.session();
+    session.request_abort();
+    session.abort_bash();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        session.wait_for_idle(),
+    )
+    .await;
     kiana_core::shell::kill_tracked_detached_children();
     dispose_runtime(&host, &shared).await;
     if !print_signal_skips_flush(signal) {

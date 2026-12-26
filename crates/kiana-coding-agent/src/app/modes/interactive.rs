@@ -61,6 +61,7 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
     stop_theme_watcher();
     output.flush().await;
     print_timings();
+    crate::terminal_ui::signals::install();
     let work = parsed.application == Some(crate::cli::args::Application::Work);
     let mut messages = initial.initial_message.into_iter().collect::<Vec<_>>();
     messages.extend(std::mem::take(&mut parsed.messages));

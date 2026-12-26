@@ -178,6 +178,8 @@ struct MockSessionState {
     prompt_results: VecDeque<Result<(), String>>,
     queued_events: Vec<AgentSessionEvent>,
     wait_for_idle_calls: usize,
+    request_abort_calls: usize,
+    abort_bash_calls: usize,
     navigate_calls: Vec<(String, NavigateTreeOptions)>,
     navigate_results: VecDeque<Result<TreeNavigationResult, String>>,
     reload_calls: usize,
@@ -330,6 +332,14 @@ impl PrintSession for MockSession {
     async fn wait_for_idle(&self) {
         let mut state = lock(&self.state);
         state.wait_for_idle_calls += 1;
+    }
+
+    fn request_abort(&self) {
+        lock(&self.state).request_abort_calls += 1;
+    }
+
+    fn abort_bash(&self) {
+        lock(&self.state).abort_bash_calls += 1;
     }
 
     async fn navigate_tree(
@@ -1811,8 +1821,10 @@ fn dispose_runs_exactly_once_and_signal_paths_skip_flush() {
         for (signal, expected_code, expected_flushes) in [
             (PrintSignal::Term, 143, 0usize),
             (PrintSignal::Hup, 129, 0usize),
+            (PrintSignal::Int, 130, 0usize),
         ] {
             let session = MockSession::new(None, Vec::new());
+            let observed = session.clone();
             let host = MockHost::new(session);
             let io = Arc::new(CaptureStdout::default());
 
@@ -1828,6 +1840,9 @@ fn dispose_runs_exactly_once_and_signal_paths_skip_flush() {
             assert_eq!(exit_code, expected_code);
             assert!(print_signal_skips_flush(signal));
             assert_eq!(host.state().dispose_calls, 1, "dispose once per signal");
+            assert_eq!(observed.state().request_abort_calls, 1);
+            assert_eq!(observed.state().abort_bash_calls, 1);
+            assert_eq!(observed.state().wait_for_idle_calls, 1);
             assert_eq!(io.flush_calls(), expected_flushes);
             assert_eq!(io.take_overs(), 0);
         }
@@ -1881,6 +1896,7 @@ fn signal_child_scenario() {
     match scenario.as_str() {
         "sigterm_inflight" => run_inflight_signal_scenario(&runtime, &local, PrintSignal::Term),
         "sighup_inflight" => run_inflight_signal_scenario(&runtime, &local, PrintSignal::Hup),
+        "sigint_inflight" => run_inflight_signal_scenario(&runtime, &local, PrintSignal::Int),
         "restore_default" => run_restore_default_scenario(&runtime, &local),
         other => panic!("unknown signal child scenario: {other}"),
     }
@@ -1937,6 +1953,7 @@ fn run_inflight_signal_scenario(
     let os_signal = match signal {
         PrintSignal::Term => libc::SIGTERM,
         PrintSignal::Hup => libc::SIGHUP,
+        PrintSignal::Int => libc::SIGINT,
     };
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2017,6 +2034,19 @@ fn sighup_during_inflight_dispose_still_exits_129() {
     assert_eq!(
         output.status.code(),
         Some(print_signal_exit_code(PrintSignal::Hup)),
+        "stderr: {}",
+        child_stderr(&output)
+    );
+}
+
+/// SIGINT 分支（终端 Ctrl+C）：`process.exit(130)`。
+#[cfg(unix)]
+#[test]
+fn sigint_during_inflight_dispose_still_exits_130() {
+    let output = run_signal_child("sigint_inflight");
+    assert_eq!(
+        output.status.code(),
+        Some(print_signal_exit_code(PrintSignal::Int)),
         "stderr: {}",
         child_stderr(&output)
     );

@@ -288,7 +288,7 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 | 流式输入未收到用户消息并正常结束 | `0` | 无 |
 | 启动、参数或输入行校验失败 | `1` | 本次错误无结果行，保留此前输出 |
 | 末条消息文件写入失败 | `1` | 已写出的结果保留 |
-| Unix `SIGTERM` / `SIGHUP` | `143` / `129` | 信号路径直接退出，无新增结果，也不等待输出队列冲刷 |
+| Unix `SIGINT` / `SIGTERM` / `SIGHUP` | `130` / `143` / `129` | 先有界中止当前任务、停止命令并落盘，再清理子进程树退出，无新增结果，也不等待输出队列冲刷 |
 
 ### 运维命令的 JSON 输出
 
@@ -797,7 +797,7 @@ print("exit", proc.wait())
 - **`--help` / `--list-models` 与 `--print` 或 `--mode` 同用时**，stdout 已被协议占用，帮助文本会写到 stderr，stdout 为空。需要干净帮助请单独运行 `kiana --help`。
 - **文本模式只输出最后一条 assistant 消息**。中间的工具调用、思考块、前几轮消息都不会出现在 stdout。
 - **RPC 模式不接受 `@file`**，且 stdin 是命令通道，管道内容不会作为提示词。
-- **信号退出码只覆盖 Unix 的 `SIGTERM` / `SIGHUP`**；当前验证平台是 Linux x86_64。
+- 信号退出码覆盖 Unix 的 `SIGINT` / `SIGTERM` / `SIGHUP`。信号到来或交互界面关闭窗口时，前台命令及其子进程会先被停止；Linux 上 Kiana 被 `kill -9` 时命令也随父进程退出一起结束，macOS 通过 shell 轮询父进程后结束整个命令进程组（约 0.1 秒）。MCP 服务器和语言服务器在 Linux 上同样随 Kiana 退出一起结束；macOS/Windows 依赖正常关闭时清理，Windows 没有父进程退出信号。后台任务和 `kiana terminal` 常驻终端里的命令不受影响。当前验证平台是 Linux x86_64。
 - `--mode` 非法时输出 `Error: Invalid mode "<value>". Valid values: text, json, rpc, acp`。缺值时输出 `Error: --mode requires text, json, rpc, or acp`。两者都退出 `1`。
 
 ### 项目信任

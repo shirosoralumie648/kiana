@@ -398,15 +398,25 @@ fn configure_command(program: &str, args: &[String], options: &StdioTransportOpt
     // `detached: USE_PROCESS_GROUPS`：自建会话/进程组，关闭时可以杀掉服务器派生的子进程。
     #[cfg(unix)]
     if USE_PROCESS_GROUPS {
-        // SAFETY: `setsid` 是 async-signal-safe 的（`pre_exec` 的唯一要求）；失败时把 errno
-        // 交回 spawn，Node 的 detached 分支同样会失败。
+        #[cfg(target_os = "linux")]
+        let parent_pid = std::process::id() as libc::pid_t;
+        // SAFETY: `setsid`/`prctl`/`getppid` are async-signal-safe (`pre_exec` requirements);
+        // failures return the errno to spawn, matching Node's detached branch.
         unsafe {
-            command.as_std_mut().pre_exec(|| {
+            command.as_std_mut().pre_exec(move || {
                 if libc::setsid() == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
+                    return Err(io::Error::last_os_error());
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                }
+                Ok(())
             });
         }
     }

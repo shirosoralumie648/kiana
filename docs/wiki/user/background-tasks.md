@@ -4,7 +4,7 @@
 
 ## 启动后台任务
 
-在启用 continuity 的会话里，`bash` 工具传 `background=true` 会立即返回 task id 和输出文件路径。任务在后台继续运行，不随当前 turn 结束而取消；终态通过会话的后台通知送达。普通前台 `bash` 调用不受影响。continuity 的开关和状态目录见[会话、分支与恢复](sessions.md)。
+在启用 continuity 的会话里，`bash` 工具传 `background=true` 会立即返回 task id 和输出文件路径。任务在后台继续运行，不随当前 turn 结束而取消；终态通过会话的后台通知送达。用户明确放到后台的任务不随 Ctrl+C、关窗口或 Kiana 进程退出而终止；普通前台 `bash` 调用在 Kiana 退出、按 Ctrl+C 或关窗口时会先停止命令及其子进程。continuity 的开关和状态目录见[会话、分支与恢复](sessions.md)。
 
 ## 扣费来源
 

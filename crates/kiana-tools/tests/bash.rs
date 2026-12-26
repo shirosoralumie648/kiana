@@ -11,7 +11,7 @@
 use crate::search_shell_test_support;
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use kiana_agent_core::{AgentToolError, AgentToolUpdateCallback, ThinkingLevel};
@@ -1660,5 +1660,167 @@ async fn temp_file_failures_fail_the_call_instead_of_returning_a_bogus_footer() 
             .starts_with("ENOENT: no such file or directory, open"),
         "{}",
         error.message
+    );
+}
+
+#[cfg(unix)]
+const PARENT_DEATH_CHILD: &str = "KIANA_BASH_PARENT_DEATH_CHILD";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_bash_foreground_shell_dies_with_kiana_parent() {
+    if std::env::var_os(PARENT_DEATH_CHILD).is_none() {
+        return;
+    }
+    let pids = std::env::var("KIANA_TEST_PIDS").expect("pids path");
+    let late = std::env::var("KIANA_TEST_LATE").expect("late path");
+    let cwd = std::env::var("KIANA_TEST_CWD").expect("cwd");
+    let script = format!(
+        "sleep 2 & child=$!; printf '%s %s\\n' \"$$\" \"$child\" > '{pids}'; wait \"$child\"; printf late > '{late}'"
+    );
+    let operations = create_local_bash_operations(None);
+    let on_data = |_: &[u8]| {};
+    let execution = operations.exec(
+        &script,
+        &cwd,
+        BashExecOptions {
+            on_data: &on_data,
+            signal: None,
+            timeout: None,
+            env: None,
+            login: false,
+        },
+    );
+    if std::env::var_os("KIANA_TEST_BACKGROUND").is_some() {
+        let _ = kiana_tools::bash::with_background_task(execution).await;
+    } else {
+        let _ = execution.await;
+    }
+}
+
+#[cfg(unix)]
+fn process_is_running(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let state = rest.trim_start().chars().next().unwrap_or('Z');
+        !matches!(state, 'Z' | 'X' | 'x')
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: signal 0 only probes whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_gone(pids: &[i32], deadline: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < deadline {
+        if pids.iter().all(|pid| !process_is_running(*pid)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    pids.iter().all(|pid| !process_is_running(*pid))
+}
+
+#[cfg(unix)]
+fn spawn_parent_death_child(
+    temp: &TempDir,
+    background: bool,
+) -> (std::process::Child, std::path::PathBuf, std::path::PathBuf) {
+    let pids = temp.path().join("pids.txt");
+    let late = temp.path().join("late.txt");
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(test_name!(
+            "child_bash_foreground_shell_dies_with_kiana_parent"
+        ))
+        .arg("--nocapture")
+        .env(PARENT_DEATH_CHILD, "1")
+        .env("KIANA_TEST_PIDS", &pids)
+        .env("KIANA_TEST_LATE", &late)
+        .env("KIANA_TEST_CWD", temp.path());
+    if background {
+        command.env("KIANA_TEST_BACKGROUND", "1");
+    }
+    let child = command.spawn().expect("spawn child test process");
+    (child, pids, late)
+}
+
+#[cfg(unix)]
+fn wait_for_pids(path: &std::path::Path) -> (i32, i32) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(line) = text.lines().next()
+            && let Some((shell, child)) = line.split_once(' ')
+            && let (Ok(shell), Ok(child)) =
+                (shell.trim().parse::<i32>(), child.trim().parse::<i32>())
+        {
+            return (shell, child);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("child did not write pids file {}", path.display());
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_bash_shell_and_children_die_when_kiana_parent_is_killed() {
+    let temp = TempDir::new().expect("temp");
+    let started = Instant::now();
+    let (mut helper, pids_path, late_path) = spawn_parent_death_child(&temp, false);
+    let (shell, child) = wait_for_pids(&pids_path);
+    // SAFETY: the helper pid belongs to this test and is not reused while unreaped.
+    unsafe {
+        libc::kill(helper.id() as i32, libc::SIGKILL);
+    }
+    let _ = helper.wait();
+    assert!(
+        wait_until_gone(&[shell, child], Duration::from_secs(1)),
+        "foreground shell {shell} or child {child} survived parent SIGKILL"
+    );
+    let wait = Duration::from_millis(2600).saturating_sub(started.elapsed());
+    std::thread::sleep(wait);
+    assert!(
+        !late_path.exists(),
+        "interrupted command still wrote {}",
+        late_path.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn background_bash_shell_survives_kiana_parent_exit() {
+    let temp = TempDir::new().expect("temp");
+    let (mut helper, pids_path, late_path) = spawn_parent_death_child(&temp, true);
+    let (shell, _child) = wait_for_pids(&pids_path);
+    // SAFETY: the helper pid belongs to this test and is not reused while unreaped.
+    unsafe {
+        libc::kill(helper.id() as i32, libc::SIGKILL);
+    }
+    let _ = helper.wait();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) && !late_path.exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let survived = late_path.exists();
+    // SAFETY: signal the detached process group started by the helper.
+    unsafe {
+        libc::kill(-shell, libc::SIGKILL);
+        libc::kill(shell, libc::SIGKILL);
+    }
+    assert!(
+        survived,
+        "background shell {shell} did not finish after parent exited"
     );
 }
