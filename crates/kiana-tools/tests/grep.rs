@@ -95,6 +95,17 @@ case "$mode" in
       i=$((i+1))
     done
     exit 0 ;;
+  supplemental)
+    is_files=0
+    for arg in "$@"; do
+      if [ "$arg" = "--files" ]; then is_files=1; fi
+    done
+    if [ "$is_files" -eq 1 ]; then
+      find "$last" -type f -print | sort
+      exit 0
+    fi
+    printf '{"type":"summary","data":{"elapsed_total":{"human":"0.000s","nanos":0,"secs":0},"stats":{"bytes_searched":0,"bytes_printed":0,"matched_lines":0,"matches":0}}}\n'
+    exit 0 ;;
   *)
     printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"match line\\n"},"line_number":2,"absolute_offset":0,"submatches":[]}}\n' "$path"
     exit 0 ;;
@@ -1329,4 +1340,46 @@ esac
         let args: Vec<&str> = argv.lines().collect();
         assert!(args.contains(&"--sort=path"), "{args:?}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_searches_gbk_and_utf16_files_and_reports_skipped_files() {
+    let temp = TempDir::new().unwrap();
+    let gbk = temp.path().join("gbk.txt");
+    let (encoded, _, had_errors) = encoding_rs::GBK.encode("第一行\n目标行\n");
+    assert!(!had_errors);
+    std::fs::write(&gbk, encoded.as_ref()).unwrap();
+    let utf16 = temp.path().join("utf16.txt");
+    let mut utf16_bytes = vec![0xFF, 0xFE];
+    for unit in "第一行\n目标行\n".encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&utf16, utf16_bytes).unwrap();
+    std::fs::write(temp.path().join("binary.bin"), [0x00u8, 0xFF, 0x61]).unwrap();
+
+    let definition = grep_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    let result = with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[("FAKE_RG_MODE", "supplemental".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "目标行", "path": "." }),
+                &ctx,
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+    let text = text_output(&result);
+    assert!(text.contains("gbk.txt:2: 目标行"), "{text}");
+    assert!(text.contains("utf16.txt:2: 目标行"), "{text}");
+    assert!(
+        text.contains("Skipped 1 file that could not be decoded as text"),
+        "{text}"
+    );
 }

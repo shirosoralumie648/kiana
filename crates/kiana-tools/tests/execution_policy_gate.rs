@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use file_tools_test_support::{TestContext, execute};
+use file_tools_test_support::{TestContext, execute, text_output};
 use indexmap::IndexMap;
 use kiana_ext_api::tool_result::BashExecOptions;
 use kiana_ext_api::tool_types::ToolDefinition;
@@ -497,7 +497,7 @@ async fn execute_bash_entry_point_uses_the_same_workspace_write_policy() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn read_alias_unlocks_real_path_but_terminal_symlinks_are_not_writable() {
+async fn read_alias_unlocks_real_path_and_edits_follow_symlinks() {
     use std::os::unix::fs::symlink;
 
     use kiana_tools::apply_patch::{ApplyPatchToolOptions, create_apply_patch_tool_definition};
@@ -529,28 +529,18 @@ async fn read_alias_unlocks_real_path_but_terminal_symlinks_are_not_writable() {
             ..ApplyPatchToolOptions::default()
         }),
     );
-    for (tool, params) in [
-        (env.write_definition(), write_params(&link, "bye\n")),
-        (env.edit_definition(), edit_params(&link, "hello", "bye")),
-        (
-            patch,
-            json!({
-                "patch": "*** Begin Patch\n*** Update File: alias.txt\n@@\n-hello\n+bye\n*** End Patch"
-            }),
-        ),
-    ] {
-        let error = execute(&tool, params, &ctx)
-            .await
-            .expect_err("terminal symlinks must be rejected");
-        assert!(
-            error.message.contains("ELOOP"),
-            "{}: {}",
-            tool.name,
-            error.message
-        );
-        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert_eq!(fs::read_to_string(&real).unwrap(), "hello\n");
-    }
+    let error = execute(
+        &patch,
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: alias.txt\n@@\n-hello\n+bye\n*** End Patch"
+        }),
+        &ctx,
+    )
+    .await
+    .expect_err("apply_patch still rejects terminal symlinks");
+    assert!(error.message.contains("ELOOP"), "{}", error.message);
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&real).unwrap(), "hello\n");
 
     execute(
         &env.edit_definition(),
@@ -560,4 +550,36 @@ async fn read_alias_unlocks_real_path_but_terminal_symlinks_are_not_writable() {
     .await
     .expect("read through the alias is registered on the real path");
     assert_eq!(fs::read_to_string(&real).expect("read"), "bye\n");
+
+    let write_result = execute(
+        &env.write_definition(),
+        write_params(&link, "written\n"),
+        &ctx,
+    )
+    .await
+    .expect("write through a workspace symlink edits its target");
+    let write_text = text_output(&write_result);
+    assert!(write_text.contains("symbolic link"), "{write_text}");
+    assert!(
+        write_text.contains(real.to_string_lossy().as_ref()),
+        "{write_text}"
+    );
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&real).expect("read"), "written\n");
+
+    let edit_result = execute(
+        &env.edit_definition(),
+        edit_params(&link, "written", "edited"),
+        &ctx,
+    )
+    .await
+    .expect("edit through a workspace symlink edits its target");
+    let edit_text = text_output(&edit_result);
+    assert!(edit_text.contains("symbolic link"), "{edit_text}");
+    assert!(
+        edit_text.contains(real.to_string_lossy().as_ref()),
+        "{edit_text}"
+    );
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&real).expect("read"), "edited\n");
 }

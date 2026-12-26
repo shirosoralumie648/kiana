@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct DigestMeta {
     pub(super) selection: Option<ReadSelection>,
     pub(super) baseline: Option<String>,
+    pub(super) encoding: Option<DetectedEncoding>,
 }
 
 impl ReadScope {
@@ -26,9 +27,10 @@ impl ReadScope {
         mut record: ReadRecord,
         selection: Option<ReadSelection>,
         baseline: Option<String>,
+        encoding: Option<DetectedEncoding>,
     ) -> (ReadRecord, bool) {
         let mut state = self.lock_state();
-        let mut kept_baseline = baseline;
+        let (mut kept_baseline, mut kept_encoding) = (baseline, encoding);
         let unchanged = state.remote.get(&record.real_path).is_some_and(|entry| {
             if entry.record.content_hash != record.content_hash {
                 return false;
@@ -37,9 +39,7 @@ impl ReadScope {
                 merge_range(&mut record.ranges, *range);
             }
             record.text |= entry.record.text;
-            if kept_baseline.is_none() {
-                kept_baseline = entry.baseline.clone();
-            }
+            keep_existing_meta(entry, &mut kept_baseline, &mut kept_encoding);
             selection.is_some() && entry.selection == selection
         });
         if state.remote.len() >= MAX_READ_RECORDS
@@ -54,6 +54,7 @@ impl ReadScope {
                 record: record.clone(),
                 selection,
                 baseline: kept_baseline,
+                encoding: kept_encoding,
             },
         );
         (record, unchanged)
@@ -81,6 +82,33 @@ impl ReadScope {
             DigestMeta {
                 selection,
                 baseline: None,
+                encoding: None,
+            },
+        )
+    }
+
+    /// 流式读取使用：预先算好的指纹、行数，以及检测出的编码与规范化基线。
+    pub(in crate::read) fn store_digest_encoded(
+        &self,
+        absolute_path: &Path,
+        content_hash: u64,
+        line_count: u64,
+        ranges: Vec<LineRange>,
+        text: bool,
+        selection: Option<ReadSelection>,
+        encoding: Option<DetectedEncoding>,
+        baseline: Option<String>,
+    ) -> Option<(ReadRecord, bool)> {
+        self.store_digest_with_baseline(
+            absolute_path,
+            content_hash,
+            line_count,
+            ranges,
+            text,
+            DigestMeta {
+                selection,
+                baseline,
+                encoding,
             },
         )
     }
@@ -98,6 +126,7 @@ impl ReadScope {
         let DigestMeta {
             selection,
             baseline,
+            encoding,
         } = meta;
         if self.remote {
             let record = ReadRecord {
@@ -112,7 +141,7 @@ impl ReadScope {
                 text,
                 captured_at_ms: now_epoch_millis(),
             };
-            return Some(self.store_remote(record, selection, baseline));
+            return Some(self.store_remote(record, selection, baseline, encoding));
         }
         let real_path = kiana_sandbox::resolve_real_path(absolute_path).ok()?;
         let (metadata, (dev, ino)) = metadata_with_identity(&real_path).ok()?;
@@ -138,6 +167,7 @@ impl ReadScope {
 
         let mut unchanged = false;
         let mut kept_baseline = baseline;
+        let mut kept_encoding = encoding;
         let record = match map.by_identity.get(&identity) {
             Some(entry)
                 if entry.record.size == size
@@ -155,9 +185,7 @@ impl ReadScope {
                         merge_range(&mut merged, range);
                     }
                 }
-                if kept_baseline.is_none() {
-                    kept_baseline = entry.baseline.clone();
-                }
+                keep_existing_meta(entry, &mut kept_baseline, &mut kept_encoding);
                 ReadRecord {
                     dev,
                     ino,
@@ -201,8 +229,23 @@ impl ReadScope {
                 record: record.clone(),
                 selection,
                 baseline: kept_baseline,
+                encoding: kept_encoding,
             },
         );
         Some((record, unchanged))
+    }
+}
+
+/// 再次读取同一份字节时保留已有的基线/编码（本次没有提供时）。
+fn keep_existing_meta(
+    entry: &ReadStateEntry,
+    baseline: &mut Option<String>,
+    encoding: &mut Option<DetectedEncoding>,
+) {
+    if baseline.is_none() {
+        *baseline = entry.baseline.clone();
+    }
+    if encoding.is_none() {
+        *encoding = entry.encoding;
     }
 }

@@ -1444,3 +1444,33 @@ fn path_scope_restriction_matches_rules_against_scope() {
             .is_some_and(|decision| decision.is_deny())
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_to_outside_file_requires_approval_for_writes() {
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let outside = tempfile::TempDir::new().expect("outside");
+    let target = outside.path().join("secret.txt");
+    std::fs::write(&target, "secret").expect("write target");
+    let link = workspace.path().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+    let engine = PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::Workspace,
+        workspace.path().to_path_buf(),
+    ));
+    let request = PermissionRequest::from_tool_call(
+        "write",
+        &serde_json::json!({ "path": link.to_string_lossy(), "content": "changed" }),
+        workspace.path().to_path_buf(),
+    );
+    match engine.evaluate(&request) {
+        PermissionDecision::Ask { reason, .. } => {
+            assert!(
+                reason.contains("write is outside the workspace"),
+                "symlink 指向工作区外必须按区外权限询问: {reason}"
+            );
+        }
+        other => panic!("expected Ask for symlink escape, got {other:?}"),
+    }
+}

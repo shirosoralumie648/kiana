@@ -67,7 +67,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::Encoding;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{
     ConstrainedSampling, ImageContent, ImageKind, JsonValue, Model, ModelImageResizeOptions,
@@ -83,6 +83,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::{is_missing_tool_context, wrap_tool_definition};
+use crate::encoding::DetectedEncoding;
 use crate::path_utils::resolve_read_path_async;
 use crate::pdf::{PdfReadSettings, read_pdf_pages};
 #[cfg(feature = "tui")]
@@ -595,8 +596,8 @@ pub(crate) fn read_range_not_seen_error(path: &Path, start: u64, end: u64) -> Ag
 pub(crate) fn read_not_text_error(path: &Path) -> AgentToolError {
     AgentToolError {
         message: format!(
-            "READ_NOT_TEXT: {} was read as a non-text payload, so the edit/write tools cannot \
-             safely modify it as text. Use a different mechanism if you need to change it.",
+            "READ_NOT_TEXT: {} was read as binary data or an image, not text, so edit/write \
+             cannot safely change it. Use a different tool if you need to change it.",
             path.display()
         ),
         name: Some("ReadNotText".to_string()),
@@ -856,7 +857,7 @@ const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024;
 const DEFAULT_MAX_OUTPUT_TOKENS: usize = 25_000;
 const MAX_OUTPUT_TOKENS_ENV: &str = "KIANA_FILE_READ_MAX_OUTPUT_TOKENS";
 
-/// 文本编码。自动模式仅识别 BOM，并在没有 BOM 时使用 UTF-8。
+/// 文本编码。`Auto` 逐个文件识别 BOM、UTF-8、UTF-16 与 GBK/GB18030；显式编码只作为当前文件的提示。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReadEncoding {
     #[default]
@@ -881,42 +882,27 @@ impl ReadEncoding {
             .insert(label.to_ascii_lowercase());
         if first {
             report(format!(
-                "Unknown tools.read.encoding {label:?}; falling back to UTF-8."
+                "Unknown tools.read.encoding {label:?}; falling back to auto detection."
             ));
         }
-        Self::Explicit(UTF_8)
+        Self::Auto
     }
 
-    fn decode(self, bytes: &[u8]) -> Result<(Cow<'_, str>, &'static Encoding), ToolOperationError> {
-        let encoding = match self {
-            Self::Auto => Encoding::for_bom(bytes).map_or(UTF_8, |(encoding, _)| encoding),
-            Self::Explicit(encoding) => encoding,
-        };
-        if encoding != UTF_16LE
-            && encoding != UTF_16BE
-            && bytes.contains(&0)
-            && std::str::from_utf8(bytes).is_err()
-        {
-            return Err(ToolOperationError::with_code(
-                "binary",
-                "binary: Cannot read a binary file as text.",
-            ));
+    fn hint(self) -> Option<&'static Encoding> {
+        match self {
+            Self::Auto => None,
+            Self::Explicit(encoding) => Some(encoding),
         }
-        crate::edit_diff::decode_text_strict(bytes, encoding)
-            .map(|decoded| (decoded, encoding))
-            .ok_or_else(|| {
-                if encoding == UTF_8 {
-                    ToolOperationError::with_code(
-                        "invalid_utf8",
-                        "invalid_utf8: File content is not valid UTF-8. Set tools.read.encoding to the file's encoding.",
-                    )
-                } else {
-                    ToolOperationError::with_code(
-                        "invalid_encoding",
-                        "invalid_encoding: File content is invalid for the selected encoding. Check tools.read.encoding.",
-                    )
-                }
-            })
+    }
+
+    fn decode(
+        self,
+        bytes: &[u8],
+    ) -> Result<(Cow<'_, str>, crate::encoding::DetectedEncoding), ToolOperationError> {
+        crate::encoding::decode(bytes, self.hint()).map_err(|error| {
+            let (code, message) = crate::encoding::detect_error(error);
+            ToolOperationError::with_code(code, message)
+        })
     }
 }
 

@@ -66,7 +66,7 @@ impl ReadExecute {
         let selected = request.bounds(total_file_lines)?;
         let (selected_start, selected_end) = (selected.start, selected.end);
         let selected_content = numbered_selection(
-            all_lines[selected].iter().copied(),
+            all_lines[selected_start..selected_end].iter().copied(),
             selected_start,
             total_file_lines,
             has_implicit_last_line,
@@ -82,27 +82,18 @@ impl ReadExecute {
         };
         if (truncation.truncated || selected_content.len() > request.output_bytes())
             && !truncation.last_line_partial
-            && let Some((outline, ranges)) = request.structured_preview(
+            && let Some(result) = self.structured_preview_result(
+                request,
+                buffer,
                 &text_content,
                 selected_start..selected_end,
                 &truncation,
-                version.or_else(|| request.local_ranges.then(|| fingerprint_bytes(buffer))),
+                version,
                 total_file_lines,
+                encoding,
             )
         {
-            let record =
-                read_state.store(absolute_path, buffer, ranges, encoding == UTF_8, selection);
-            return Ok(if record.is_some_and(|(_, unchanged)| unchanged) {
-                unchanged_response()
-            } else {
-                let content = text_blocks(outline.content.clone());
-                read_success(
-                    content,
-                    Some(ReadToolDetails {
-                        truncation: Some(outline),
-                    }),
-                )
-            });
+            return Ok(result);
         }
 
         let estimated_tokens = selected_content.len().div_ceil(4);
@@ -128,23 +119,77 @@ impl ReadExecute {
             total_file_lines,
             has_implicit_last_line,
         );
-        let (output_text, details) =
+        let (mut output_text, details) =
             format_buffered_output(request, &all_lines, legacy_output, truncation)?;
+        if let Some(note) = encoding.read_note() {
+            output_text.push_str(&note);
+        }
 
         let content = text_blocks(output_text);
         // 记录读到的原始字节与可见行范围；write/edit 的写入门禁以此为准。
-        // Edit/Write 的读记录校验按 UTF-8 字节解释行号，其他编码只支持读取。
-        let record = read_state.store(
+        // 按解码后的文本计行并保存编码，非 UTF-8 文件也按原编码写回。
+        let record = read_state.store_detected(
             absolute_path,
             buffer,
             seen_ranges,
-            encoding == UTF_8,
+            true,
             selection,
+            Some(encoding),
         );
         if record.is_some_and(|(_, unchanged)| unchanged) {
             return Ok(unchanged_response());
         }
         Ok(read_success(content, details))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn structured_preview_result(
+        &self,
+        request: &Request<'_>,
+        buffer: &[u8],
+        text_content: &str,
+        selected: Range<usize>,
+        truncation: &TruncationResult,
+        version: Option<u64>,
+        total_file_lines: usize,
+        encoding: crate::encoding::DetectedEncoding,
+    ) -> Option<AgentToolResult<JsonValue>> {
+        let Request {
+            absolute_path,
+            read_state,
+            selection,
+            ..
+        } = *request;
+        let (outline, ranges) = request.structured_preview(
+            text_content,
+            selected,
+            truncation,
+            version.or_else(|| request.local_ranges.then(|| fingerprint_bytes(buffer))),
+            total_file_lines,
+        )?;
+        let record = read_state.store_detected(
+            absolute_path,
+            buffer,
+            ranges,
+            true,
+            selection,
+            Some(encoding),
+        );
+        Some(if record.is_some_and(|(_, unchanged)| unchanged) {
+            unchanged_response()
+        } else {
+            let mut output = outline.content.clone();
+            if let Some(note) = encoding.read_note() {
+                output.push_str(&note);
+            }
+            let content = text_blocks(output);
+            read_success(
+                content,
+                Some(ReadToolDetails {
+                    truncation: Some(outline),
+                }),
+            )
+        })
     }
 }
 
@@ -507,20 +552,4 @@ pub(super) fn text_blocks(text: String) -> Vec<UserContentBlock> {
         text,
         text_signature: None,
     })]
-}
-
-pub(super) fn encoding_error(encoding: &'static Encoding, saw_nul: bool) -> ToolOperationError {
-    if saw_nul && encoding != UTF_16LE && encoding != UTF_16BE {
-        ToolOperationError::with_code("binary", "binary: Cannot read a binary file as text.")
-    } else if encoding == UTF_8 {
-        ToolOperationError::with_code(
-            "invalid_utf8",
-            "invalid_utf8: File content is not valid UTF-8. Set tools.read.encoding to the file's encoding.",
-        )
-    } else {
-        ToolOperationError::with_code(
-            "invalid_encoding",
-            "invalid_encoding: File content is invalid for the selected encoding. Check tools.read.encoding.",
-        )
-    }
 }

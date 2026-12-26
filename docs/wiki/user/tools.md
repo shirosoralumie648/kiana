@@ -173,7 +173,7 @@ kiana --tools +find,-bash
 - 文本选区默认最多输出 2000 行或 50 KiB，先到者触发截断。一次读取始终从请求位置连续给出，不把首尾拼在一起；没读完时写明当前行范围、文件总行数和下一次 `offset`。源码大纲放不下时按语法层级收起，并保留省略行数标记，不静默丢掉中段。
 - `read` 的每次文本结果已经是按上述上限形成的一页，进入历史时不再被通用输出存档二次截成首尾预览；按 `artifact://` 引用读取存档时仍按行分页。
 - 普通文本选区按 UTF-8 字节数除以 4 并向上取整估算 token。上限优先取 `tools.read.maxOutputTokens`，其次取 `KIANA_FILE_READ_MAX_OUTPUT_TOKENS`，缺省为 25,000。超过上限时用 `offset` 和 `limit` 缩小选区。支持语法分析的源码还可按结构提供截断预览。
-- 默认 `auto` 编码会探测 UTF-8、UTF-16LE 或 UTF-16BE 的 BOM，无 BOM 时按 UTF-8 严格解码。无效字节和被识别为二进制的文本输入会报错。
+- 默认 `auto` 编码逐个文件判断：先看 BOM，再按严格 UTF-8 解码，再尝试无 BOM 的 UTF-16 与 GBK/GB18030。`tools.read.encoding` 只作为当前文件的提示，不影响同一项目里的其他文件；提示猜不出来时会说明猜不准，不拿猜测结果去改文件。文本结果会告诉模型文件编码，例如 `GBK，按 UTF-8 显示`、`UTF-16LE，按 UTF-8 显示`。二进制内容仍报错；`.ipynb` 请用 `notebook_edit` 修改，`edit` 遇到 `.ipynb` 会直接提示改用 `notebook_edit`。
 - 会话内重复读取同一文件和选区时，若路径、文件标识、mtime、大小及内容指纹均匹配，文本或 Notebook 读会返回 `File unchanged since last read.` 开头的占位符。
 
 [标准会话](../../../crates/kiana-session/src/agent_session/builtin_tools/read_options.rs)会读取 `tools.read` 的 `lineNumbers`、`maxFileBytes`、`maxOutputBytes`、`maxOutputTokens`、`encoding` 和 `unchangedStub`。例如小模型经常把行号当作文件里的数字时，可在已有 `settings.json` 中合并下列设置，重新启动 Agent。关闭行号不会改动磁盘内容，也不改变先读后写的要求。
@@ -186,7 +186,7 @@ kiana --tools +find,-bash
 }
 ```
 
-SDK 自定义工具可以传入 `ReadToolOptions.text`。兼容旧版的 `create_read_tool_definition(cwd, None)` 默认不显示行号。用 `encoding_rs` 支持的 `gbk` 可读取无 BOM 文本，未知编码标签会产生诊断并回退 UTF-8。
+SDK 自定义工具可以传入 `ReadToolOptions.text`。兼容旧版的 `create_read_tool_definition(cwd, None)` 默认不显示行号。`encoding_rs` 支持的编码标签可用作当前读取的提示；未知编码标签会产生诊断并回退自动检测。
 
 PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先用 `pdftotext -layout` 提取文字，只对连续无文字/乱码页区间（含纯页码或短图注不足 20 个非空白字符的图表页）调用 `pdftoppm` 渲染 PNG 附件，并按页码交错排列文字块与图片；整份都没有可用文字时渲染全部选中页。文字与混排输出共用 120,000 字符预算（混排先为标题行留出 128 字符，纯文字的标题和截断提示另计）：预算耗尽或某页未写全时停止输出后续页，后续无字页也不再附加图片；纯文字标题为 `Read PDF pages 起-止 of 总页数 as text (已写入页数 pages).`，混排未截断时标题为 `Read PDF pages 起-止 of 总页数.`，截断时改为实际写入范围 `Read PDF pages 起-止 of 总页数 (已写入页数 pages).`；截断时另附提示「…(已截断，请用 pages 参数分段读取)」（纯文字附在末尾，混排紧跟标题）。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。`pdfinfo` 或 `pdftotext` 因密码失败时返回中文密码提示且不渲染图片；只缺 `pdftotext` 时回退整段渲染图片，只缺 `pdftoppm` 时纯文字 PDF 仍返回文字、遇到无字页才返回 Poppler 安装提示（Debian/Ubuntu 的 `poppler-utils`）。
 
@@ -267,7 +267,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - `oldText` 与 `newText` 内容相同时不改文件，直接提示“两段内容相同，没有改动”。
 - 同一文件的多处修改应放在一次 `edit` 调用里；相近的改动应合并成一个 edit，而不是拆成多条。
 - 已存在的普通文件必须先被本会话读取；截断读取只能修改实际看到过的行。只被 touch 过（内容未变）的文件可以直接改；文件别处被外部改动但目标段仍唯一匹配时会保留外部改动并提示“文件在外面变过”（`details` 带 `externalChange: true`）；目标段本身被改过则报错。
-- 写回时保留原文件的 BOM 与检测到的行尾风格；`details` 中包含 diff/patch，成功文本为 `Successfully replaced <N> block(s) in <path>.`
+- 写回时按原文件的编码、BOM 与检测到的行尾风格写回；GBK、UTF-16 等编码改一行时，未改动的行保持原字节。新内容含原编码写不出的字符时不写盘，错误里指出具体是哪个字。编码猜不准时不拿猜测结果改文件，先读清楚或明确设置编码。`details` 中包含 diff/patch，成功文本为 `Successfully replaced <N> block(s) in <path>.`
+- 路径是符号链接且指向项目内文件时，修改真实文件，链接本身保持不变，结果写明实际改了哪个文件；指向项目外时按项目外权限询问。真正成环的符号链接报 `ELOOP`。`.ipynb` 不能直接用 `edit`，会提示改用 `notebook_edit`。
 - 同一真实路径的编辑通过文件变更队列串行执行，避免并发写互相覆盖。
 
 ### write
@@ -285,6 +286,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - 已存在的普通文件必须在本会话中被完整读取过；新文件没有这个要求。
 - 成功文本为 `Successfully wrote to <path>`；没有 `structuredContent`。若覆盖后行数比原文件减少超过一半（或净减少 ≥20 行且减少达到 30%），成功文本末尾会附上 `(original X lines, now Y lines；原文件 X 行，现写入 Y 行)` 提醒行数大减。
 - 占位省略保护（`write`、`edit`、`apply_patch` 共用）：写盘前若发现新内容里有原文件没有的**整行占位省略行**（如 `# ... rest of code unchanged ...`、`// ... existing code ...`、`// 其余代码不变`、`<!-- ... rest unchanged ... -->`），工具直接报错且不写盘（原文件保持原字节），提示模型给出完整内容或改用 `edit` 精确替换。原文件本来就有该行（包括单独一行 `// ...`）时照常放行；Markdown 等文档里的散文句（如“这里的规则是其余不变即可”）不算整行占位，不会被拦。代码文件覆盖后行数减少超过一半时，新写入的整行省略号（如单独一行 `...`、`…`、`// ...`、`<!-- ... -->`）同样会被拦（Markdown 等文档不拦）。确实要写入占位文本本身时，原文件已有该行照常放行；新写入的行被拒后，把同一调用原样再提交一次即可确认写入（仅放行一次）。
+- 按原文件编码、BOM 和行尾风格写回；新内容有原编码写不出的字符时不写盘并指出具体字符，编码猜不准时不写。符号链接指向项目内文件时写真实文件并保留链接，结果写明实际目标；指向项目外按项目外权限询问，真环报 `ELOOP`。
 - 与 `edit` 共用同一套执行策略与文件变更队列。
 
 ### grep
@@ -305,6 +307,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - 结果按文件路径固定排序（传给 `rg --sort=path`），同一搜索多次运行的结果和顺序一致。输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断，并提示用 `read` 查看完整行。
 - 达到匹配数 `limit` 后继续统计剩余匹配：能确认总数时，通知末尾会写明还有多少条没给出（例如 `; 12 more matches not shown`）；远端搜索提前停止、总数未知时保持原提示。
 - 正则写错（如未闭合分组）时，错误里给出 `rg` 的具体原因和改法：搜字面文本设 `literal: true`；不支持前后查找（look-around）时提示改写模式并配合 `read` 核对；匹配跨行换行符时报按行搜索的限制，并提示先搜其中一行再用 `read` 读相邻行。被路径规则隐藏的文件名不会出现在任何错误里；非正则错误在启用路径过滤时只报错误类别（如 glob 无效、权限不足、路径不存在），文件名里伪造的 `error:` 或 `rg: regex parse error:` 行不会被当作正则诊断回显。
+- 能搜索 GBK、UTF-16 等非 UTF-8 文本文件；搜不了的文件（二进制或无法判断编码）会跳过，并在结果末尾提示跳过了几个文件。
 - 默认实现调用 `rg`（ripgrep）。本地找不到时会尝试下载；仍不可用则报 `ripgrep (rg) is not available and could not be downloaded`。
 
 ### find

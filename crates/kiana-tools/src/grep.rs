@@ -182,11 +182,15 @@ impl GrepOperations for LocalGrepOperations {
         let bytes = tokio::fs::read(absolute_path)
             .await
             .map_err(|error| ToolOperationError::from_read_file_io(absolute_path, error))?;
-        // `fs.readFile(p, "utf-8")`：WHATWG UTF-8（非法序列替换为 U+FFFD），不剥 BOM。
-        Ok(encoding_rs::UTF_8
-            .decode_without_bom_handling(&bytes)
-            .0
-            .into_owned())
+        // 先按逐文件编码识别（GBK/UTF-16 等）；无法识别时保留 `fs.readFile(p, "utf-8")`
+        // 的 WHATWG UTF-8 行为（非法序列替换为 U+FFFD，不剥 BOM）。
+        match crate::encoding::decode(&bytes, None) {
+            Ok((text, _)) => Ok(text.into_owned()),
+            Err(_) => Ok(encoding_rs::UTF_8
+                .decode_without_bom_handling(&bytes)
+                .0
+                .into_owned()),
+        }
     }
 }
 
@@ -402,6 +406,10 @@ enum RgEvent {
     /// `type === "match"`。`None` 表示缺少可用的 `path.text`/`line_number`
     /// （TS 仍会 `matchCount++`，只是不把匹配放进列表）。
     Match(Option<RgMatch>),
+    /// `type === "begin"`：ripgrep 开始搜索某个文件。
+    Begin(Option<String>),
+    /// `type === "summary"`：真实 ripgrep 在流末尾发出的事件。
+    Summary,
     /// 其它事件、空白行或无法解析的 JSON。
     Other,
 }
@@ -416,8 +424,20 @@ fn parse_event(line: &str) -> RgEvent {
     let Ok(event) = serde_json::from_str::<JsonValue>(line) else {
         return RgEvent::Other;
     };
-    if event.get("type").and_then(JsonValue::as_str) != Some("match") {
-        return RgEvent::Other;
+    match event.get("type").and_then(JsonValue::as_str) {
+        Some("summary") => return RgEvent::Summary,
+        Some("begin") => {
+            let path = event
+                .get("data")
+                .and_then(|data| data.get("path"))
+                .and_then(|path| path.get("text"))
+                .and_then(JsonValue::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string);
+            return RgEvent::Begin(path);
+        }
+        Some("match") => {}
+        _ => return RgEvent::Other,
     }
     let data = event.get("data");
     let file_path = data
@@ -576,7 +596,7 @@ impl GrepExecute {
         args.push(input.pattern.clone());
         args.push(search_path_text.clone());
 
-        let search = match remote {
+        let mut search = match remote {
             Some(remote) => {
                 run_remote_search(
                     remote,
@@ -599,11 +619,28 @@ impl GrepExecute {
                 .await?
             }
         };
+        let skipped_files = if remote.is_none() {
+            search::supplement_non_utf8_files(
+                &mut search,
+                effective_limit,
+                rg_path.as_deref(),
+                &input,
+                &search_path,
+                is_directory,
+                result_root,
+                self.path_filter.as_ref(),
+                signal,
+            )
+            .await?
+        } else {
+            0
+        };
         let GrepMatches {
             matches,
             count: match_count,
             limited: match_limit_reached,
             total_count,
+            ..
         } = search;
         // 阶段 9：格式化。context 为 0 且事件自带 `lines.text` 时走快路径（不读文件）；
         // 否则读文件展开匹配行与上下文行，逐行截到 500 字符。
@@ -652,14 +689,7 @@ impl GrepExecute {
             }
         }
         if match_count == 0.0 || (self.path_filter.is_some() && output_lines.is_empty()) {
-            return Ok(AgentToolResult {
-                content: vec![text_block(format!("No matches found in {search_display}"))],
-                details: JsonValue::Null,
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            });
+            return Ok(search::no_matches_result(&search_display, skipped_files));
         }
 
         // 阶段 10：字节截断（行数上限用 MAX_SAFE_INTEGER，只为让
@@ -713,6 +743,9 @@ impl GrepExecute {
                 "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines"
             ));
             details.insert("linesTruncated".to_string(), JsonValue::Bool(true));
+        }
+        if skipped_files > 0 {
+            notices.push(search::skipped_files_notice(skipped_files));
         }
         if !notices.is_empty() {
             output.push_str(&format!("\n\n[{}]", notices.join(". ")));

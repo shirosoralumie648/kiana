@@ -799,3 +799,246 @@ async fn writing_the_whole_file_still_requires_a_fresh_read_after_touch() {
     );
     assert_eq!(fs::read_to_string(&path).expect("read"), "one\n");
 }
+
+fn gbk_bytes(text: &str) -> Vec<u8> {
+    let (bytes, _, had_errors) = encoding_rs::GBK.encode(text);
+    assert!(!had_errors, "test fixture must be representable in GBK");
+    bytes.into_owned()
+}
+
+fn utf16_bytes(text: &str, little_endian: bool, bom: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if bom {
+        bytes.extend_from_slice(if little_endian {
+            &[0xFF, 0xFE]
+        } else {
+            &[0xFE, 0xFF]
+        });
+    }
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        });
+    }
+    bytes
+}
+
+/// GBK 文件按原编码和 CRLF 写回，未改动的行字节不变。
+#[tokio::test]
+async fn gbk_edit_preserves_encoding_and_line_endings() {
+    let harness = Harness::new();
+    let path = harness.file("gbk.txt");
+    fs::write(&path, gbk_bytes("第一行\r\n第二行\r\n第三行\r\n")).expect("write fixture");
+
+    let output = read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+    assert!(output.contains("第一行"), "{output}");
+    assert!(
+        output.contains("[Encoding: GBK，按 UTF-8 显示]"),
+        "{output}"
+    );
+
+    execute(
+        &harness.edit_definition(),
+        edit_params(&path, "第二行", "新行"),
+        &harness.ctx(),
+    )
+    .await
+    .expect("edit GBK file");
+
+    let expected = gbk_bytes("第一行\r\n新行\r\n第三行\r\n");
+    let bytes = fs::read(&path).expect("read");
+    assert_eq!(bytes, expected);
+    let prefix = gbk_bytes("第一行\r\n");
+    let suffix = gbk_bytes("\r\n第三行\r\n");
+    assert_eq!(&bytes[..prefix.len()], prefix.as_slice());
+    assert_eq!(&bytes[bytes.len() - suffix.len()..], suffix.as_slice());
+}
+
+/// UTF-16（LE/BE）带 BOM 读取后按原编码和 BOM 写回。
+#[tokio::test]
+async fn utf16_edit_preserves_bom_and_encoding() {
+    for little_endian in [true, false] {
+        let harness = Harness::new();
+        let path = harness.file("utf16.txt");
+        fs::write(
+            &path,
+            utf16_bytes("第一行\r\n第二行\r\n", little_endian, true),
+        )
+        .expect("write fixture");
+
+        let output = read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+        let name = if little_endian {
+            "UTF-16LE"
+        } else {
+            "UTF-16BE"
+        };
+        assert!(output.contains("第一行"), "{output}");
+        assert!(
+            output.contains(&format!("[Encoding: {name}，按 UTF-8 显示]")),
+            "{output}"
+        );
+
+        execute(
+            &harness.edit_definition(),
+            edit_params(&path, "第二行", "新行"),
+            &harness.ctx(),
+        )
+        .await
+        .expect("edit UTF-16 file");
+        assert_eq!(
+            fs::read(&path).expect("read"),
+            utf16_bytes("第一行\r\n新行\r\n", little_endian, true)
+        );
+    }
+}
+
+/// 无 BOM 的 UTF-16 CJK 也能识别、读取和按原编码写回。
+#[tokio::test]
+async fn bomless_utf16_cjk_can_be_read_and_edited() {
+    for little_endian in [true, false] {
+        let harness = Harness::new();
+        let path = harness.file("utf16-nobom.txt");
+        fs::write(&path, utf16_bytes("第一行\n第二行\n", little_endian, false))
+            .expect("write fixture");
+
+        let output = read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+        let name = if little_endian {
+            "UTF-16LE"
+        } else {
+            "UTF-16BE"
+        };
+        assert!(output.contains("第一行"), "{output}");
+        assert!(
+            output.contains(&format!("[Encoding: {name}，按 UTF-8 显示]")),
+            "{output}"
+        );
+
+        execute(
+            &harness.edit_definition(),
+            edit_params(&path, "第二行", "新行"),
+            &harness.ctx(),
+        )
+        .await
+        .expect("edit BOM-less UTF-16 file");
+        assert_eq!(
+            fs::read(&path).expect("read"),
+            utf16_bytes("第一行\n新行\n", little_endian, false)
+        );
+    }
+}
+
+/// 新内容包含原编码写不出的字符时不写盘，并指出是哪个字。
+#[tokio::test]
+async fn unmappable_characters_refuse_edit_and_write_without_touching_the_file() {
+    let harness = Harness::new();
+    let path = harness.file("gbk.txt");
+    let original = gbk_bytes("第一行\r\n第二行\r\n");
+    fs::write(&path, &original).expect("write fixture");
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+
+    let edit_error = execute(
+        &harness.edit_definition(),
+        edit_params(&path, "第二行", "第二行😀"),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("emoji cannot be encoded as GBK");
+    assert!(edit_error.message.contains('😀'), "{}", edit_error.message);
+    assert!(
+        edit_error.message.contains("U+1F600"),
+        "{}",
+        edit_error.message
+    );
+    assert!(edit_error.message.contains("GBK"), "{}", edit_error.message);
+    assert!(
+        edit_error.message.contains("No changes were written"),
+        "{}",
+        edit_error.message
+    );
+    assert_eq!(fs::read(&path).expect("read"), original);
+
+    let write_error = execute(
+        &harness.write_definition(),
+        write_params(&path, "第一行\r\n😀\r\n"),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("emoji cannot be encoded as GBK");
+    assert!(
+        write_error.message.contains('😀'),
+        "{}",
+        write_error.message
+    );
+    assert!(
+        write_error.message.contains("U+1F600"),
+        "{}",
+        write_error.message
+    );
+    assert!(
+        write_error.message.contains("GBK"),
+        "{}",
+        write_error.message
+    );
+    assert!(
+        write_error.message.contains("No changes were written"),
+        "{}",
+        write_error.message
+    );
+    assert_eq!(fs::read(&path).expect("read"), original);
+}
+
+/// 编码猜不准时 read 报错说明原因，不拿猜测结果改文件。
+#[tokio::test]
+async fn ambiguous_encoding_is_reported_and_not_modified() {
+    let harness = Harness::new();
+    let path = harness.file("ambiguous.txt");
+    let bytes = [0xA0u8, 0x4E, 0xA0, 0x4E];
+    fs::write(&path, bytes).expect("write fixture");
+
+    let result = execute(
+        &harness.read_definition(),
+        json!({ "path": path.to_string_lossy() }),
+        &harness.ctx(),
+    )
+    .await
+    .expect("read returns a tool result");
+    assert_eq!(result.is_error, Some(true));
+    let output = file_tools_test_support::text_output(&result);
+    assert!(output.contains("encoding_uncertain"), "{output}");
+    assert!(output.contains("编码猜不准"), "{output}");
+    assert_eq!(fs::read(&path).expect("read"), bytes);
+
+    let error = execute(
+        &harness.edit_definition(),
+        edit_params(&path, "x", "y"),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("unread ambiguous file must not be edited");
+    assert!(
+        error.message.contains("ReadBeforeEdit"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fs::read(&path).expect("read"), bytes);
+}
+
+/// edit 遇到 .ipynb 直接提示改用 notebook_edit，不改文件。
+#[tokio::test]
+async fn edit_rejects_notebooks_and_points_to_notebook_edit() {
+    let harness = Harness::new();
+    let path = harness.write_file("sample.ipynb", "{}");
+
+    let error = execute(
+        &harness.edit_definition(),
+        edit_params(&path, "{}", "{\"cells\":[]}"),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("edit must reject notebooks");
+    assert!(error.message.contains("notebook_edit"), "{}", error.message);
+    assert!(error.message.contains(".ipynb"), "{}", error.message);
+    assert_eq!(fs::read_to_string(&path).expect("read"), "{}");
+}

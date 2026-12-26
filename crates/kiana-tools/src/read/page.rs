@@ -74,16 +74,12 @@ impl Page {
 
 struct StreamDigest {
     hash: u64,
-    lines: u64,
-    saw_nul: bool,
 }
 
 impl StreamDigest {
     fn update(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
-            self.lines += u64::from(byte == b'\n');
-            self.saw_nul |= byte == 0;
         }
     }
 }
@@ -91,40 +87,42 @@ impl StreamDigest {
 async fn collect(
     file: tokio::fs::File,
     request: &Request<'_>,
-) -> Result<(Page, StreamDigest, &'static Encoding), ToolOperationError> {
+) -> Result<(Page, StreamDigest, DetectedEncoding), ToolOperationError> {
     let mut reader = BufReader::new(file);
-    let mut prefix = Vec::with_capacity(3);
-    (&mut reader)
-        .take(3)
-        .read_to_end(&mut prefix)
-        .await
-        .map_err(|e| ToolOperationError::from_io("read", request.absolute_path, e))?;
-    let bom = Encoding::for_bom(&prefix);
-    let encoding = match request.settings.encoding {
-        ReadEncoding::Auto => bom.map_or(UTF_8, |(encoding, _)| encoding),
-        ReadEncoding::Explicit(encoding) => encoding,
+    let mut prefix = vec![0; CHUNK_BYTES];
+    let mut filled = 0;
+    let mut eof = false;
+    while filled < prefix.len() {
+        let count = reader
+            .read(&mut prefix[filled..])
+            .await
+            .map_err(|e| ToolOperationError::from_io("read", request.absolute_path, e))?;
+        if count == 0 {
+            eof = true;
+            break;
+        }
+        filled += count;
+    }
+    prefix.truncate(filled);
+    let detected = match detect_prefix(&prefix, eof, request.settings.encoding.hint()) {
+        Ok(detected) => detected,
+        Err(error) => {
+            let (code, message) = crate::encoding::detect_error(error);
+            return Err(ToolOperationError::with_code(code, message));
+        }
     };
-    let skip = bom
-        .filter(|(marker, _)| *marker == encoding)
-        .map_or(0, |(_, bytes)| bytes);
+    let encoding = detected.encoding;
+    let skip = detected.bom.len().min(prefix.len());
     let mut decoder = encoding.new_decoder_without_bom_handling();
     let mut digest = StreamDigest {
         hash: FNV_OFFSET_BASIS,
-        lines: 1,
-        saw_nul: false,
     };
     let mut page = Page::new(request);
     let mut input = vec![0; CHUNK_BYTES];
     let mut decoded = String::with_capacity(CHUNK_BYTES * 3 + 16);
     digest.update(&prefix);
-    let mut malformed = !decode_chunk(
-        &mut decoder,
-        &prefix[skip..],
-        false,
-        &mut decoded,
-        &mut page,
-    );
-    loop {
+    let mut malformed = !decode_chunk(&mut decoder, &prefix[skip..], eof, &mut decoded, &mut page);
+    while !eof {
         let count = reader
             .read(&mut input)
             .await
@@ -144,9 +142,34 @@ async fn collect(
         }
     }
     if malformed {
-        return Err(text::encoding_error(encoding, digest.saw_nul));
+        let error = crate::encoding::DetectError::InvalidEncoding(encoding);
+        let (code, message) = crate::encoding::detect_error(error);
+        return Err(ToolOperationError::with_code(code, message));
     }
-    Ok((page, digest, encoding))
+    Ok((page, digest, detected))
+}
+
+fn detect_prefix(
+    prefix: &[u8],
+    eof: bool,
+    hint: Option<&'static Encoding>,
+) -> Result<DetectedEncoding, crate::encoding::DetectError> {
+    match crate::encoding::detect(prefix, hint) {
+        Ok(detected) => Ok(detected),
+        Err(error) => {
+            // 分块边界可能截断一个多字节序列；去掉尾部最多 3 个字节再试。
+            if !eof && prefix.len() > 4 {
+                for trim in 1..=3.min(prefix.len() - 1) {
+                    if let Ok(detected) =
+                        crate::encoding::detect(&prefix[..prefix.len() - trim], hint)
+                    {
+                        return Ok(detected);
+                    }
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 fn decode_chunk(
@@ -174,7 +197,7 @@ pub(super) async fn read_paged(
         Err(error)
             if matches!(
                 error.code.as_deref(),
-                Some("invalid_encoding" | "invalid_utf8" | "binary")
+                Some("invalid_encoding" | "invalid_utf8" | "binary" | "encoding_uncertain")
             ) =>
         {
             return Ok(read_failure(error));
@@ -217,6 +240,7 @@ pub(super) async fn read_paged(
                 request,
                 digest,
                 encoding,
+                total,
                 outline.content.clone(),
                 Some(outline),
                 ranges,
@@ -279,7 +303,9 @@ pub(super) async fn read_paged(
         truncation.max_bytes = max_bytes as u64;
     }
     let details = truncation.truncated.then_some(truncation);
-    Ok(finish(request, digest, encoding, rendered, details, ranges))
+    Ok(finish(
+        request, digest, encoding, total, rendered, details, ranges,
+    ))
 }
 
 fn partial_line_notice(
@@ -317,18 +343,24 @@ fn partial_line_notice(
 fn finish(
     request: &Request<'_>,
     digest: StreamDigest,
-    encoding: &'static Encoding,
-    output: String,
+    encoding: DetectedEncoding,
+    total_lines: usize,
+    mut output: String,
     details: Option<TruncationResult>,
     ranges: Vec<LineRange>,
 ) -> AgentToolResult<JsonValue> {
-    let record = request.read_state.store_digest(
+    if let Some(note) = encoding.read_note() {
+        output.push_str(&note);
+    }
+    let record = request.read_state.store_digest_encoded(
         request.absolute_path,
         digest.hash,
-        if encoding == UTF_8 { digest.lines } else { 0 },
+        total_lines as u64,
         ranges,
-        encoding == UTF_8,
+        true,
         request.selection,
+        Some(encoding),
+        None,
     );
     if record.is_some_and(|(_, unchanged)| unchanged) {
         return unchanged_response();
