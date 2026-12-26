@@ -1350,3 +1350,101 @@ async fn scoped_preference_replays_use_and_scope_only_revision() {
         }
     }
 }
+
+#[tokio::test]
+async fn preview_reports_paused_summary_and_manual_off_separately() {
+    use kiana_memory::SummaryAttachment;
+    use kiana_memory::entry::PreferenceScope;
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &MemoryWiringOptions {
+            root: Some(dir.path().join("memory")),
+            user_scope: false,
+            ..MemoryWiringOptions::enabled()
+        },
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let mut batch = WriteBatch::new();
+    for (id, body) in [
+        ("deadline", "Deadline = Friday"),
+        ("layout", "Layout = Blue"),
+    ] {
+        batch = batch.add(MemoryEntryDraft::new(id, "summary", MemoryType::User, body));
+    }
+    memory
+        .apply(MemoryScope::Project, batch, WriteSource::Tool)
+        .unwrap();
+    let scope = memory.scope(MemoryScope::Project).unwrap();
+    let store = scope.service.store();
+    std::fs::write(
+        &store.paths().summary_path,
+        "<!-- kiana-memory-summary: 1 -->\nDeadline = Friday\nLayout = Blue\n",
+    )
+    .unwrap();
+
+    let first = memory
+        .prepare_preview("deadline", "session:leaf".into())
+        .await
+        .unwrap();
+    assert_eq!(first.summary_count, 1);
+    assert!(first.include_summary);
+    assert_eq!(
+        first.summary_states,
+        vec![(MemoryScope::Project, SummaryAttachment::Attached)]
+    );
+
+    let layout = store.read_entry("layout").unwrap();
+    let rule = PreferenceScope {
+        original: "内部周报用蓝色封面".into(),
+        scene: None,
+        topic: None,
+        audience: Some("internal".into()),
+        goal: None,
+    };
+    scope
+        .service
+        .set_preference_scope("layout", layout.revision, Some(rule))
+        .unwrap();
+    let paused = memory
+        .prepare_preview("deadline", "session:leaf".into())
+        .await
+        .unwrap();
+    assert_eq!(paused.summary_count, 0);
+    assert!(paused.include_summary);
+    assert_eq!(
+        paused.summary_states,
+        vec![(MemoryScope::Project, SummaryAttachment::PreferenceScope)]
+    );
+
+    let off = memory.edit_preview("session:leaf", "summary off").unwrap();
+    assert_eq!(off.summary_count, 0);
+    assert!(!off.include_summary);
+    assert_eq!(
+        off.summary_states,
+        vec![(MemoryScope::Project, SummaryAttachment::PreferenceScope)]
+    );
+    let on = memory.edit_preview("session:leaf", "summary on").unwrap();
+    assert_eq!(on.summary_count, 0);
+    assert!(on.include_summary);
+    memory.discard_preview();
+
+    let layout = store.read_entry("layout").unwrap();
+    scope
+        .service
+        .set_preference_scope("layout", layout.revision, None)
+        .unwrap();
+    let restored = memory
+        .prepare_preview("deadline", "session:leaf".into())
+        .await
+        .unwrap();
+    assert_eq!(restored.summary_count, 1);
+    assert_eq!(
+        restored.summary_states,
+        vec![(MemoryScope::Project, SummaryAttachment::Attached)]
+    );
+}

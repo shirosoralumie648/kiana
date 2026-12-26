@@ -1,6 +1,7 @@
 //! Read-only evidence audit and bounded, reference-only overviews. No quote
 //! from a deleted, suspended or replaced topic is stored in the link itself.
 use super::MemoryStore;
+use super::summary::SummaryAttachment;
 use crate::entry::{MemoryEntry, MemoryStatus, content_digest};
 use crate::error::MemoryResult;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,10 @@ pub struct OverviewAudit {
     pub active_sources: usize,
     pub original_chars: usize,
     pub overview_chars: usize,
+    /// 当前总览能否附加到本轮请求。
+    pub summary_attached: bool,
+    /// 不能附加时的原因；可附加时为 `attached`。
+    pub summary_attachment: SummaryAttachment,
 }
 
 fn statement(body: &str) -> String {
@@ -165,12 +170,9 @@ impl MemoryStore {
         self.with_read_lock(|_| {
             let loaded = self.load_entries_with_backups(false)?;
             let now = crate::now_millis();
-            let stored = self.summary_text_locked()?.unwrap_or_default();
-            let (overview, stale_links) = if stored.lines().next() == Some(REFERENCES) {
-                self.resolve_overview_locked(&stored, &loaded.entries, now)
-            } else {
-                (self.read_summary_locked()?.unwrap_or_default(), 0)
-            };
+            let projection = self.summary_projection_locked(&loaded, now)?;
+            let overview = projection.text;
+            let stale_links = projection.stale_links;
             let active: Vec<_> = loaded
                 .entries
                 .iter()
@@ -211,6 +213,8 @@ impl MemoryStore {
                 active_sources: active.len(),
                 original_chars: active.iter().map(|entry| entry.body.chars().count()).sum(),
                 overview_chars: overview.chars().count(),
+                summary_attached: projection.attachment == SummaryAttachment::Attached,
+                summary_attachment: projection.attachment,
             })
         })
     }
