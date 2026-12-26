@@ -89,7 +89,7 @@ use kiana_agent_core::types::{
 };
 use kiana_agent_core::{
     AgentRunCollector, ApiCallRecord, CompactionRecord, SessionSpan, SessionTelemetry,
-    ToolCallRecord, ToolStatus, TurnTracker,
+    ToolCallRecord, TurnTracker,
 };
 use kiana_ai::request_policy::{
     ProviderErrorClass, TypedProviderError, account_provider_usage,
@@ -759,6 +759,7 @@ mod accessors;
 mod agent_events;
 mod background_events;
 mod checkpoint;
+mod telemetry_stream;
 use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;
 mod ask_user;

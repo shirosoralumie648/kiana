@@ -19,7 +19,7 @@ pub(super) struct TelemetryLifecycle {
 }
 
 impl AgentSession {
-    pub(crate) fn telemetry_status(&self) -> (Vec<&'static str>, bool, bool) {
+    pub(crate) fn telemetry_status(&self) -> (Vec<&'static str>, bool, usize, bool) {
         let lifecycle = lock(&self.core.telemetry_lifecycle);
         let signals = if lifecycle.as_ref().is_some_and(|state| state.export_enabled) {
             self.core.telemetry.export_signals()
@@ -29,6 +29,7 @@ impl AgentSession {
         (
             signals,
             self.core.telemetry.capture_content(),
+            self.core.telemetry.content_capture_max_chars(),
             lifecycle
                 .as_ref()
                 .is_some_and(|state| state.log_sink.is_some()),
@@ -90,6 +91,7 @@ impl Core {
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
         background_probe: bool,
     ) -> Result<Self, String> {
+        let startup_started = std::time::Instant::now();
         let AgentSessionConfig {
             agent,
             mut session_manager,
@@ -171,7 +173,6 @@ impl Core {
             let matcher = create_owned_tool_matcher(names.clone());
             Arc::new(matcher) as Arc<dyn Fn(&str) -> bool + Send + Sync>
         });
-
         // 虚拟模型路由失败没有钩子错误通道：在流函数入口注入一次失败，复刻 TS 里
         // `prepareRequest` reject 后 `handleRunFailure` 生成的错误 assistant 消息。
         let original_stream = agent.stream_function();
@@ -180,8 +181,7 @@ impl Core {
         let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
         let subagent_stream_is_builtin =
             Arc::new(std::sync::atomic::AtomicBool::new(builtin_stream_function));
-        let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
-            Arc::new(Mutex::new(None));
+        let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
         let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> =
             Arc::new(Mutex::new(Vec::new()));
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
@@ -197,9 +197,13 @@ impl Core {
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
+        let (telemetry, export_enabled, log_sink) =
+            telemetry_init::create(&settings, telemetry_override);
+        let mut startup =
+            telemetry_init::StartupTimer::start_at(startup_started, Arc::clone(&telemetry));
         let fast_stream =
             fast_mode::wrap_stream(Arc::clone(&original_stream), Arc::clone(&self_ref));
-        let standard_stream_function = wrap_stream_with_session_policy(
+        let policy_stream = wrap_stream_with_session_policy(
             reject_cancelled_stream(fast_stream),
             !builtin_stream_function,
             Arc::clone(&pending_stream_error),
@@ -208,6 +212,7 @@ impl Core {
             Arc::clone(&last_context_error),
             Arc::clone(&self_ref),
         );
+        let standard_stream_function = telemetry_stream::wrap(policy_stream, &telemetry);
         agent.set_stream_function(Arc::clone(&standard_stream_function));
         // P2-C：宿主在构造后直接调用 `Agent::set_stream_function` 时，Agent 级守卫会把
         // 新函数重新包进同一套包装；否则替换流函数就绕过了 dispatch attestation。
@@ -251,7 +256,6 @@ impl Core {
                 )
             })));
         }
-
         // 权限和工作区根来自设置管理器的有效配置。环境、钩子和目录来源使用同一快照的
         // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行
         // 权限选项。
@@ -283,7 +287,7 @@ impl Core {
                 permission_cwd,
             ))));
         }
-
+        startup.phase("config").await;
         // 第 10 周：持久记忆。默认关闭；只有显式配置/环境变量才创建目录与 service。
         // 构造失败（目录不可写、快照损坏）不让会话启动失败：记忆是增强能力，不是
         // 主循环的依赖；失败通过诊断可见，下一次显式 `/memory` 操作会重新报错。
@@ -377,7 +381,6 @@ impl Core {
                 effective_config.diagnostics(),
             );
         }
-
         // Hooks：逐层注册以保留 local > project > user 的来源优先级。初始化失败只记
         // 诊断，不阻断会话启动。
         let event_listeners = Arc::new(Mutex::new(Vec::new()));
@@ -395,11 +398,10 @@ impl Core {
             origins: config_origins,
             diagnostics: config_diagnostics,
         };
-
-        let (telemetry, export_enabled, log_sink) =
-            telemetry_init::create(&settings, telemetry_override);
+        startup.phase("hooks").await;
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
+        startup.phase("session").await;
         Ok(Core {
             provenance_sink: Mutex::default(),
             orchestration: Mutex::default(),

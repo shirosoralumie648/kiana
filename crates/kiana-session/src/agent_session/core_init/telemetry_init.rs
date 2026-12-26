@@ -69,3 +69,26 @@ pub(super) fn create(
     .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));
     (telemetry, export_enabled, log_sink)
 }
+
+/// 记录会话初始化各阶段（config / hooks / session）的耗时。
+pub(super) struct StartupTimer {
+    last: std::time::Instant,
+    telemetry: Arc<SessionTelemetry>,
+}
+
+impl StartupTimer {
+    pub(super) fn start_at(started: std::time::Instant, telemetry: Arc<SessionTelemetry>) -> Self {
+        Self {
+            last: started,
+            telemetry,
+        }
+    }
+
+    /// 记录从上一阶段结束到现在的耗时。
+    pub(super) async fn phase(&mut self, name: &str) {
+        let now = std::time::Instant::now();
+        let duration_ms = now.duration_since(self.last).as_secs_f64() * 1_000.0;
+        self.last = now;
+        let _ = self.telemetry.record_startup_phase(name, duration_ms).await;
+    }
+}
