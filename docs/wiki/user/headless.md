@@ -371,6 +371,8 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 
 ### MCP
 
+`-p`（文本与 JSON 输出）在第一次模型请求前等待已启用的 MCP 服务器连上，默认最多等 10 秒。等待时间内连上的服务器，其工具名、用途和服务器 instructions 会出现在第一次请求里；超时仍未连上的服务器会在提示中告诉模型尚未连上，任务继续执行，不会一直卡住。
+
 `--permission-prompt-tool mcp__<server>__<tool>` 选择一个已配置的 MCP 工具（例如
 `mcp__approvals__decide`）。Kiana 把它设为仅宿主可调用的工具，从模型可见工具中隐藏，并通过
 `execute_tool_for_host` 调用。MCP 工具接收 `{tool_name, input, tool_use_id?}`，返回恰好一个文本块，

@@ -736,6 +736,7 @@ fn test_local() -> (Rc<LocalOnly>, Arc<dyn ExtensionApi>) {
     let local = Rc::new(LocalOnly {
         panel: RefCell::default(),
         announced_instructions: RefCell::default(),
+        announced_servers: RefCell::default(),
         token: 0,
         kiana: Arc::downgrade(&api),
         lifetime: tokio_util::sync::CancellationToken::new(),
