@@ -87,7 +87,7 @@ impl SessionTelemetry {
             AttributeValue::Number(record.duration_ms),
         );
         self.record_log(
-            kiana_telemetry::SeverityNumber::Info,
+            kiana_telemetry::otel::SeverityNumber::Info,
             "INFO",
             format!("chat {}", record.model),
             attributes,

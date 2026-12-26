@@ -296,7 +296,7 @@ async fn start_span_on(
                 let _ = finish_rx.await;
             })
         });
-        timing::in_time_window(task_shift, run).await
+        let _ = timing::in_time_window(task_shift, run).await;
     });
     let span = span_rx
         .await

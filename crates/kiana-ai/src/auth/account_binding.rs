@@ -7,9 +7,9 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::accounts::{
-    AccountError, AccountRecord, AccountState, AccountSummary, AuthSource, AuthType,
-    BillingAttribution,
+    AccountError, AccountRecord, AccountState, AccountSummary, AuthSource, BillingAttribution,
 };
+use crate::auth::types::AuthType;
 
 /// 当前账号绑定文档版本。
 pub const ACCOUNT_BOOK_VERSION: u64 = 1;

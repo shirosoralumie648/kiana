@@ -921,7 +921,7 @@ async fn run_stream_inner(
     let max_retries = options.base.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let fetch = fetch_client(options.base.fetch.as_ref())?;
     let mut response: Option<crate::http::HttpResponse> = None;
-    let on_retry = |s, m, a, d| options.base.notify_retry(s, m, a + 1, d);
+    let on_retry = |s, m: &str, a, d| options.base.notify_retry(s, m, a + 1, d);
     for attempt in 0..=max_retries {
         if options
             .base
@@ -995,7 +995,7 @@ async fn run_stream_inner(
                     );
                     if can_retry {
                         let delay = BASE_DELAY_MS * 2f64.powi(attempt as i32);
-                        on_retry(error.status, &error.message, attempt, delay);
+                        on_retry(None, &error.message, attempt, delay);
                         sleep(delay, options.base.signal.as_ref()).await?;
                         continue;
                     }

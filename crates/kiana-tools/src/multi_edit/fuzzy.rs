@@ -109,7 +109,7 @@ enum IndentUnit {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct IndentError;
+pub(crate) struct IndentError;
 
 /// 把替换文本按文件实际的缩进单位换算到目标块所在层级。
 ///
