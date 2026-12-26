@@ -240,6 +240,12 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
             &get_agent_dir(),
             &output,
         )),
+        Some("skill") => Some(super::skill_cli::run(
+            &args[1..],
+            &process_cwd(),
+            &get_agent_dir().to_string_lossy(),
+            &output,
+        )),
         Some("update") if crate::package_manager_cli::is_native_update(args) => Some(
             handle_package_command_with_policy(
                 args,

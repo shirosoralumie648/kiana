@@ -24,6 +24,7 @@ Kiana   Agent 编程助手和 Work 个人管家
   kiana mcp list                 查看 MCP 服务器
   kiana install <来源>           安装扩展或技能包
   kiana packages                 管理已安装的资源
+  kiana skill lint [路径…]      检查技能包里的问题
   kiana update --check           检查更新
   --model <渠道/模型>            为本会话选择模型
   --permission-mode <mode>       设置权限档位，例如 read-only 或 workspace

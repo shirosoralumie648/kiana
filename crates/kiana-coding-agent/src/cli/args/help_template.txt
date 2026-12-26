@@ -24,6 +24,7 @@
   {app} mcp list                 查看 MCP 服务器
   {app} install <来源>           安装扩展或技能包
   {app} packages                 管理已安装的资源
+  {app} skill lint [路径…]      检查技能包里的问题
   {app} update --check           检查更新
   --model <渠道/模型>            为本会话选择模型
   --permission-mode <mode>       设置权限档位，例如 read-only 或 workspace

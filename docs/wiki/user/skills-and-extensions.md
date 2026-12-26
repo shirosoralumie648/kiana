@@ -17,6 +17,7 @@
 | 创建一个技能 | 新建 `.kiana/skills/<name>/SKILL.md`，写 frontmatter 与正文；启动新会话让资源重新加载 |
 | 让技能可被模型按需加载 | 在技能描述里写清适用任务；模型会看到 `skill` 工具与系统提示里的技能索引 |
 | 用户主动调用技能 | 在 Agent 输入 `/skills` 搜索，选中后填写要求，也可直接输入 `/skill:<name> 参数` |
+| 检查技能包 | `kiana skill lint [路径…]`；检查多余文件、失效链接、未引用文件、重复素材、过长正文和重复目录 |
 | 创建一个 prompt 模板 | 新建 `~/.kiana/agent/prompts/<name>.md`，打开新会话，用 `Ctrl+P` 搜索 `/<name>` |
 | 换主题 | 启动时用 `--use-theme light` 或 `--use-theme dark` 选择明暗，`NO_COLOR=1` 可关闭颜色 |
 | 安装一个包 | `kiana install ./local/path`（用户级）或 `kiana install ./local/path -l`（项目级） |
@@ -112,6 +113,8 @@ allowed-tools: Read Grep Bash(git diff)
 | `arguments` | 数组/映射 | 声明命名参数；`/skill:` 参数会按声明校验 |
 | `argument-hint` | string | 斜杠命令补全/帮助里的参数提示 |
 | `paths` | string/string[] | glob 条件可见性：本会话触达过匹配路径后，技能才进入模型索引 |
+| `version` | string | 可选；技能版本，用于会话中途文件变化提醒；缺省时按“未写版本”处理 |
+| `requires` | object | 可选；声明需要的 MCP 服务、命令行工具和 Kiana 工具；缺项会在索引标出且模型不能选择 |
 | `model` / `effort` | string | 已解析并写入激活台账，但**当前不会**切换模型或 thinking 级别（当前实现/限制） |
 | `context` / `agent` | `inline`/`fork` + string | 已解析；`fork` 子代理执行**尚未实现**（当前实现/限制） |
 | `hooks` | object | 已解析；技能激活期间的 hooks **尚未安装**（当前实现/限制） |
@@ -144,6 +147,59 @@ allowed-tools: Read Grep Bash(git diff)
 
 `allowed-tools` 的授权只存在于内存激活台账，不会写入 settings，也不能覆盖 deny、只读模式或灾难性命令检查。
 
+### 版本与依赖
+
+frontmatter 可以写 `version` 和 `requires`：
+
+```markdown
+---
+name: report
+description: Export a report.
+version: 1.2.0
+requires:
+  mcp: github
+  commands: jq
+  tools: Read
+---
+```
+
+| 键 | 别名 | 说明 |
+| --- | --- | --- |
+| `requires.mcp` | `mcp_servers` / `mcp-servers` / `mcpServers` | 需要的 MCP 服务名（不含 `mcp__` 前缀）；连接后出现 `mcp__<server>__*` 工具才算满足；比较时忽略大小写并把 `-` 当 `_` |
+| `requires.commands` | `command` / `bins` / `cli` | 需要在当前 `PATH` 中找到的可执行命令；带路径分隔符时按直接路径检查 |
+| `requires.tools` | `kiana_tools` / `kiana-tools` / `kianaTools` | 需要的 Kiana 工具名 |
+
+每个字段可写成字符串（逗号或换行分隔）或字符串数组，重复项会合并；形状不对的字段按没有声明处理。`version` 和 `requires` 都是可选的，没写的旧技能照常加载和调用。
+
+会话每轮构建技能索引时按当前可见工具、已连接的 MCP 服务和 `PATH` 计算依赖。缺依赖的技能仍出现在索引里，但技能块多一行 `<missing>MCP server github, command jq</missing>`，索引开头同时提示模型不要选择这些技能。模型通过 `skill` 工具激活缺依赖技能会返回 `Unknown skill: <name>`；按名补查（`query`）也会跳过它们。用户主动 `/skill:<name>` 不受依赖限制。会话内依赖变化（例如 MCP 重连）后，下一轮索引会重新计算。
+
+### 会话中途修改技能文件
+
+会话开始时按技能名和位置记录已加载定义的 `version` 与正文哈希（哈希不包含描述、权限等其它 frontmatter）。每轮构建提示词前重新读取磁盘文件；版本或正文变了时，下一轮在技能索引后追加一次 `<skill_change_reminders>` 提醒，列出会话版本、磁盘版本和两边哈希前 8 位，并说明当前会话仍按开始时加载的内容执行。同一磁盘内容只提醒一次；文件再次变化会再次提醒。
+
+当前会话不会自动替换已加载的正文，需要新内容时开新会话，或在空闲时 `/reload`。`/reload` 更新定义后会同步基线，不产生变更提醒。内置技能，以及读不到或没有读取权限的文件，不参与检查。
+
+### 技能体检（`kiana skill lint`）
+
+```text
+kiana skill lint [路径…]
+```
+
+检查技能目录并逐条列出问题；路径可以是技能目录、技能根目录或某个 `SKILL.md`。不指定路径时检查存在的 `<agentDir>/skills` 和 `<cwd>/.kiana/skills`，目录不存在不算错误。
+
+| 问题类别 | 检查内容 |
+| --- | --- |
+| 多余文件 | 混进技能目录的 `.git`、`node_modules`、`target`、`__pycache__`、`.venv`、`dist`、`build` 等目录，`.DS_Store`/`Thumbs.db`，以及 `*.pyc`/`*.pyo`/`*.class`/`*.o`/`*.obj`/`*.swp`/`*.swo` |
+| 失效链接 | Markdown 行内链接和引用式链接指向不存在的相对文件；忽略 `#` 锚点、绝对路径、`http(s)://`、`mailto:`/`tel:`/`data:` |
+| 未引用文件 | `reference/`、`references/`、`ref/`、`refs/`、`docs/`、`doc/`、`guide/`、`guides/` 下或扩展名为 `.md`/`.txt`/`.rst` 的文件，既没有被链接直接命中，也没有被任何 Markdown 文本提到相对路径或文件名 |
+| 重复素材 | 非 `SKILL.md` 且不小于 32 KiB 的文件中，内容完全相同的第二份及之后各报一条 |
+| 正文过长 | 去掉 frontmatter 后的正文超过 8000 字符，提示拆成按需读取的参考文件 |
+| 重复目录 | 同一父目录下同时存在归一后同类的目录（如 `reference/` 与 `references/`、`doc/` 与 `docs/`、`example/` 与 `examples/`、`script/` 与 `scripts/`、`asset/` 与 `assets/`） |
+
+没有问题时输出 `已检查 N 个技能，没有发现问题。` 并退出 `0`；有问题时列出类别、技能名、相对路径和说明并退出 `1`；用法错误或显式路径不存在时退出 `2`。检查只读文件系统，不修改技能；内置管理技能没有链接和参考文件，不会误报。
+
+`kiana install` 和 `kiana update` 会自动检查已安装的技能包：覆盖安装和更新前先检查已有安装，首次安装完成后检查新内容；发现问题时在命令输出里列出，但不阻止安装或更新。
+
 ### 系统提示里的技能索引
 
 会话按当前模型上下文窗口计算索引预算：`tokens × 4 × 1%`，未知窗口时用默认 8000 字符。非内置技能的单条描述先截到 250 字符；预算不足时按比例分配，低于 20 字符时只保留名字与位置；仍然超出则从尾部丢弃非内置条目。内置（bundled）技能不截断，且允许超出预算。
@@ -154,7 +210,7 @@ allowed-tools: Read Grep Bash(git diff)
 
 当模型在索引里找不到合适技能时，能通过已有 `skill` 工具单独提交 `query`。每个用户回合最多一次，最多返回三个匹配的名称和简短说明。查询限 512 个字符，使用名称和中英文说明做本地匹配。查询只会查找构造该索引时已可见、仅因预算不足被省略的项。它不替换现有前缀，不返回文件位置或正文，也不会产生激活或工具授权。
 
-补查和后续按名激活会分别检查当前定义、适用路径和读取权限。隐藏项、主动禁用模型调用的项、已撤销读取权限的项不会通过补查重新出现。需要明确使用某项技能时，仍可输入 `/skill:<name>`。若只想使用原索引，可在启动时设置 `KIANA_SKILL_LOOKUP=off`。
+补查和后续按名激活会分别检查当前定义、适用路径和读取权限。隐藏项、主动禁用模型调用的项、已撤销读取权限的项和缺依赖的项不会通过补查重新出现。需要明确使用某项技能时，仍可输入 `/skill:<name>`。若只想使用原索引，可在启动时设置 `KIANA_SKILL_LOOKUP=off`。
 
 检索命中、打开文件、成功激活与交付合格有不同含义。[技能查找和共同安装试验](../reference/skill-trials.md)分别记录这些结果。
 
@@ -265,6 +321,7 @@ kiana --use-theme "light/dark"
 | `kiana uninstall <source> [-l]` | `remove` 的别名 | 同上 |
 | `kiana list` | 列出用户与项目 settings 里的包 | 分组显示 `User packages:` / `Project packages:`；带过滤规则的条目标注 `(filtered)`，并尽量显示安装路径 |
 | `kiana update [source/self/kiana]` | 更新 kiana、扩展或模型目录 | 无目标默认只更新自身；`--all` 同时更新自身与扩展；`--models` 只刷新模型目录；`--extension <source>` 只更新一个包；`--force` 强制重装自身 |
+| `kiana skill lint [路径…]` | 检查技能目录的问题 | 默认检查用户与项目技能目录；有问题退出 `1`，用法错误退出 `2` |
 | `kiana config [-l]` | 打开资源启用/禁用 TUI | 默认从 global 开始，`Tab` 切换 global/project；`-l` 进入时使用项目作用域；项目作用域需要受信 |
 
 `kiana install` 支持的源写法（来自 `kiana install --help`）：
@@ -278,7 +335,7 @@ kiana install ssh://git@github.com/user/repo
 kiana install ./local/path
 ```
 
-安装成功后分别打印 `Installed <source>` / `Removed <source>`。settings 写入是异步队列，CLI 在返回前会 flush。
+安装成功后分别打印 `Installed <source>` / `Removed <source>`。settings 写入是异步队列，CLI 在返回前会 flush。安装和更新会自动检查已安装的技能包，有问题时先列出（见[技能体检](#技能体检kiana-skill-lint)），但不阻止安装或更新。
 
 ### settings：`packages`
 
@@ -401,6 +458,9 @@ kiana install ./local/path
 - `allowed-tools` 只产生 Allow 规则，且只在激活存活期间有效；`Deny`、只读模式和灾难性命令检查始终优先。
 - 激活是内存状态，不会持久化；会话结束、显式停用或 TTL 到期后重新回到正常权限判断。
 - 同名技能冲突只保留先加载者；资源加载器的逐文件诊断当前没有专门的 TUI 面板，排查时请直接检查文件与 frontmatter。
+- `requires` 只做静态检查：MCP 服务从当前会话可见的 `mcp__<server>__*` 工具推断，命令从 `PATH` 检查，工具从当前可见工具名检查；不会为满足依赖而自动安装或连接任何东西。
+- 会话中途的技能变更提醒只针对版本或正文；改描述、权限等其它 frontmatter 不会触发提醒。提醒不会热替换当前会话已加载的正文，需 `/reload` 或新会话。
+- `kiana skill lint` 只做静态文件检查，不执行技能、不验证链接目标内容；默认阈值是正文 8000 字符、重复素材 32 KiB。
 - `--no-skills` 不影响显式 `--skill`；如果技能“消失”，先确认它是否只存在于被关闭的自动发现目录或 settings 数组里。
 
 ### Prompt 模板
