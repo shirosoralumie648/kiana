@@ -524,7 +524,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 
 ## 项目信任
 
-项目信任决定是否加载项目本地资源。需要触发信任判断的项目资源是 `<cwd>/.kiana` 下的 `settings.json`、`mcp.json`、`extensions`、`skills`、`prompts`、`themes`、`SYSTEM.md`、`APPEND_SYSTEM.md`，以及 cwd 或祖先目录中的 `.agents/skills`（`$HOME/.agents/skills` 除外）。`settings.local.json` 本身不在触发列表中，但项目一旦需要信任，它也会随项目层一起被加载或跳过。
+项目信任决定是否加载项目本地资源。需要触发信任判断的项目资源是 `<cwd>/.kiana` 下的 `settings.json`、`mcp.json`、`extensions`、`skills`、`prompts`、`themes`、`SYSTEM.md`、`APPEND_SYSTEM.md`，以及 cwd 或祖先目录中的 `.agents/skills`（`$HOME/.agents/skills` 除外）。Kiana 自己建在 `$HOME/.kiana/memory` 的个人记忆不算项目资源，在主目录里打开不会因此询问。`settings.local.json` 本身不在触发列表中，但项目一旦需要信任，它也会随项目层一起被加载或跳过。
 
 | 入口 | 行为 |
 | --- | --- |
