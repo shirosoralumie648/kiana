@@ -1584,10 +1584,18 @@ fn standard_assistant_exit_code(
                 Some(error_message) if !error_message.is_empty() => error_message,
                 _ => fallback,
             };
-            if let Some(hint) = kiana_core::provider_diagnostic::hint(message) {
-                errors.write_line(&hint);
+            if let Some(quota) = kiana_core::provider_diagnostic::kiana_quota_hint(message) {
+                errors.write_line(&quota);
+            } else if let Some(explained) =
+                kiana_core::provider_diagnostic::classified_request_failure(message)
+            {
+                errors.write_line(&explained);
+            } else {
+                if let Some(hint) = kiana_core::provider_diagnostic::hint(message) {
+                    errors.write_line(&hint);
+                }
+                errors.write_line(message);
             }
-            errors.write_line(message);
             1
         }
         _ => {

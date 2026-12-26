@@ -417,6 +417,10 @@ impl Ui {
     }
 
     pub(super) fn render(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
+        self.feed.model_text_only = self.session.model().is_some_and(|m| {
+            !m.input
+                .contains(&kiana_ai::types::ModelInputModality::Image)
+        });
         let t = self.theme;
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;

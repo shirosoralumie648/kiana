@@ -103,6 +103,7 @@ impl Ui {
     }
 
     pub(super) fn close_picker(&mut self) {
+        self.feed.model_list.vision_only = false;
         self.sessions.cancel();
         self.sessions.renaming = None;
         self.sessions.navigated = false;

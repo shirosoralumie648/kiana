@@ -270,3 +270,442 @@ async fn normalizes_tool_results_from_untyped_tools_that_omit_content() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// #244：非图片媒体（音频/文件等）投影为中文占位且不破坏 `tool_call_id` 配对。
+// ---------------------------------------------------------------------------
+
+fn custom_agent_message(value: Value) -> AgentMessage {
+    let Value::Object(map) = value else {
+        panic!("custom message must be an object");
+    };
+    AgentMessage::Custom(Box::new(map.into_iter().collect()))
+}
+
+fn block_texts(blocks: &[kiana_ai::types::UserContentBlock]) -> Vec<&str> {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            kiana_ai::types::UserContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 带 `audio`/`file` 块的宽松消息经 `convert_to_llm` 得到中文占位并保留配对字段。
+#[test]
+fn media_blocks_get_placeholder_and_preserve_tool_pairing() {
+    let messages = vec![
+        custom_agent_message(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "audio", "data": "QUJD"}, {"type": "text", "text": "listen"}],
+            "timestamp": 1
+        })),
+        custom_agent_message(serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": "call_file_1",
+            "toolName": "read",
+            "isError": true,
+            "details": {"source": "fixture"},
+            "content": [{"type": "file", "name": "report.bin"}],
+            "timestamp": 2
+        })),
+        custom_agent_message(serde_json::json!({"role": "user", "content": Value::Null})),
+        custom_agent_message(serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": "call_null",
+            "toolName": "noop",
+            "content": Value::Null
+        })),
+    ];
+
+    let converted = kiana_session_core::messages::convert_to_llm(&messages);
+    assert_eq!(converted.len(), 4, "no message dropped");
+
+    let kiana_ai::types::Message::User(user) = &converted[0] else {
+        panic!("expected user message, got {:?}", converted[0]);
+    };
+    let kiana_ai::types::UserContent::Blocks(user_blocks) = &user.content else {
+        panic!("expected block content");
+    };
+    let user_texts = block_texts(user_blocks);
+    assert!(
+        user_texts.contains(&"listen"),
+        "text block kept: {user_texts:?}"
+    );
+    assert!(
+        user_texts
+            .iter()
+            .any(|t| t.contains("声音或文件") && t.contains("模型")),
+        "audio placeholder present and Chinese: {user_texts:?}"
+    );
+
+    let kiana_ai::types::Message::ToolResult(tool) = &converted[1] else {
+        panic!("expected toolResult message, got {:?}", converted[1]);
+    };
+    assert_eq!(tool.tool_call_id, "call_file_1");
+    assert_eq!(tool.tool_name, "read");
+    assert!(tool.is_error, "isError preserved");
+    assert_eq!(
+        tool.details.as_ref(),
+        Some(&serde_json::json!({"source": "fixture"}))
+    );
+    let tool_texts = block_texts(&tool.content);
+    assert!(
+        tool_texts.iter().any(|t| t.contains("声音或文件")),
+        "file placeholder present: {tool_texts:?}"
+    );
+
+    let kiana_ai::types::Message::User(null_user) = &converted[2] else {
+        panic!("expected user message");
+    };
+    assert_eq!(
+        null_user.content,
+        kiana_ai::types::UserContent::Blocks(Vec::new()),
+        "content:null golden unchanged"
+    );
+    let kiana_ai::types::Message::ToolResult(null_tool) = &converted[3] else {
+        panic!("expected toolResult message");
+    };
+    assert!(
+        null_tool.content.is_empty(),
+        "content:null tool golden unchanged"
+    );
+}
+
+/// 含音频工具结果的历史遇到上游 400、`stopReason=error` 落盘后，下一轮纯文字消息仍能继续且 `tool` 配对完整。
+#[tokio::test]
+async fn audio_tool_history_does_not_wedge_session_after_400() {
+    use kiana_ai::types::{
+        AssistantContentBlock, Model, ModelInputModality, ToolCall, ToolCallKind,
+    };
+    use kiana_config::models::composer::{
+        ProviderChatModelConfig, ProviderConfigInput, ProviderModelConfig, ProviderModelConfigBase,
+    };
+    use kiana_config::models::runtime::{
+        CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption,
+    };
+    use kiana_config::settings::SettingsManager;
+    use kiana_session::sdk::NoTools;
+    use kiana_session_core::session_manager::SessionManager;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn serve_media_connection(
+        mut stream: TcpStream,
+        sink: &Arc<Mutex<Vec<Value>>>,
+        fail_once: &std::sync::atomic::AtomicBool,
+    ) {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let header_end = loop {
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk)).await
+            else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buffer.len() < header_end + content_length {
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk)).await
+            else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..n]);
+        }
+        let raw_body = std::str::from_utf8(&buffer[header_end..header_end + content_length])
+            .unwrap_or("")
+            .to_string();
+        let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+        sink.lock().unwrap().push(body);
+
+        let should_fail_400 = raw_body.contains("FIRST_TURN_TRIGGER")
+            && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let response = if should_fail_400 {
+            let err = "{\"error\":{\"message\":\"400 audio input not supported\",\"type\":\"invalid_request_error\"}}";
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err.len(),
+                err
+            )
+        } else {
+            let sse = concat!(
+                "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"loopback\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK_DONE\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"loopback\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            )
+        };
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        run(async {
+            let _engine = session_support::install_engine();
+            kiana_extensions::loader::install(_engine.rc()).expect("loader install");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&requests);
+            let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let sink = Arc::clone(&sink);
+                    let fail_once = Arc::clone(&fail_once);
+                    tokio::spawn(
+                        async move { serve_media_connection(stream, &sink, &fail_once).await },
+                    );
+                }
+            });
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let cwd_path = root.join("workspace");
+            let agent_dir = root.join("agent");
+            let sessions_dir = root.join("sessions");
+            for dir in [&cwd_path, &agent_dir, &sessions_dir] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let cwd = cwd_path.to_string_lossy().into_owned();
+            std::fs::write(
+                agent_dir.join("settings.json"),
+                kiana_json::stringify(&serde_json::json!({
+                    "defaultProvider": "loopback",
+                    "defaultModel": "text-only",
+                    "retry": {
+                        "enabled": false,
+                        "maxRetries": 0,
+                        "baseDelayMs": 1,
+                        "maxAgentDelayMs": 10,
+                        "provider": { "maxRetries": 0, "maxRetryDelayMs": 1, "timeoutMs": 10000 }
+                    }
+                })),
+            )
+            .unwrap();
+
+            let mut manager =
+                SessionManager::create(&cwd, Some(sessions_dir.to_str().unwrap()), None).unwrap();
+            let mut arguments = indexmap::IndexMap::new();
+            arguments.insert("clip".to_string(), Value::String("a.wav".to_string()));
+            let call = ToolCall {
+                kind_tool_call: ToolCallKind::ToolCall,
+                id: "call_audio_1".to_string(),
+                name: "play_audio".to_string(),
+                arguments,
+                thought_signature: None,
+                namespace: None,
+                arguments_error: None,
+            };
+            manager
+                .append_message(AgentMessage::Standard(kiana_ai::types::Message::Assistant(
+                    kiana_ai::types::AssistantMessage {
+                        content: vec![AssistantContentBlock::ToolCall(call)],
+                        provider: "loopback".to_string(),
+                        model: "text-only".to_string(),
+                        api: "openai-completions".to_string(),
+                        stop_reason: kiana_ai::types::StopReason::ToolUse,
+                        ..Default::default()
+                    },
+                )))
+                .unwrap();
+            manager
+                .append_message(custom_agent_message(serde_json::json!({
+                    "role": "toolResult",
+                    "toolCallId": "call_audio_1",
+                    "toolName": "play_audio",
+                    "isError": false,
+                    "content": [{"type": "audio", "data": "QUJDREVGRw=="}],
+                    "timestamp": 5
+                })))
+                .unwrap();
+            let jsonl = manager.get_session_file().unwrap().to_string();
+            drop(manager);
+
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+                        auth_path: Some(agent_dir.join("auth.json").to_string_lossy().into_owned()),
+                        models_path: ModelsPathOption::Disabled,
+                        allow_model_network: false,
+                        refresh_on_create: Some(false),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                    let chat = ProviderModelConfig::Chat(ProviderChatModelConfig {
+                        base: ProviderModelConfigBase {
+                            id: "text-only".to_string(),
+                            name: "text-only".to_string(),
+                            input: vec![ModelInputModality::Text],
+                            ..Default::default()
+                        },
+                        context_window: 32768.0,
+                        max_tokens: 1024.0,
+                        ..Default::default()
+                    });
+                    runtime
+                        .register_provider(
+                            "loopback",
+                            ProviderConfigInput {
+                                base_url: Some(base_url.clone()),
+                                api: Some("openai-completions".to_string()),
+                                models: Some(vec![chat]),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    runtime
+                        .set_runtime_api_key("loopback", "test-key", Default::default())
+                        .await
+                        .unwrap();
+                    let model: Model = runtime.get_model("loopback", "text-only").unwrap();
+                    let reopened = SessionManager::open(
+                        &jsonl,
+                        Some(sessions_dir.to_str().unwrap()),
+                        Some(&cwd),
+                    )
+                    .unwrap();
+                    let session = create_agent_session(CreateAgentSessionOptions {
+                        cwd: Some(cwd.clone()),
+                        agent_dir: Some(agent_dir.to_string_lossy().into_owned()),
+                        model_runtime: Some(runtime),
+                        model: Some(model),
+                        session_manager: Some(reopened),
+                        settings_manager: Some(SettingsManager::create(
+                            &cwd,
+                            agent_dir.to_str().unwrap(),
+                        )),
+                        no_tools: Some(NoTools::All),
+                        memory_enabled_override: Some(false),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("create session")
+                    .session;
+
+                    let first = session
+                        .prompt("FIRST_TURN_TRIGGER".to_string(), PromptOptions::default())
+                        .await;
+                    let last_after_first = session
+                        .messages()
+                        .iter()
+                        .rev()
+                        .find_map(|m| match m {
+                            AgentMessage::Standard(kiana_ai::types::Message::Assistant(a)) => {
+                                Some(a.clone())
+                            }
+                            _ => None,
+                        })
+                        .expect("assistant message after first prompt");
+                    assert_eq!(
+                        last_after_first.stop_reason,
+                        kiana_ai::types::StopReason::Error,
+                        "first turn should fail with upstream 400 (prompt result={first:?})"
+                    );
+                    assert_eq!(
+                        requests.lock().unwrap().len(),
+                        1,
+                        "first turn reached upstream once"
+                    );
+
+                    let second = session
+                        .prompt(
+                            "second turn plain text".to_string(),
+                            PromptOptions::default(),
+                        )
+                        .await;
+                    let last_after_second = session
+                        .messages()
+                        .iter()
+                        .rev()
+                        .find_map(|m| match m {
+                            AgentMessage::Standard(kiana_ai::types::Message::Assistant(a)) => {
+                                Some(a.clone())
+                            }
+                            _ => None,
+                        })
+                        .expect("assistant message after second prompt");
+                    assert_eq!(
+                        last_after_second.stop_reason,
+                        kiana_ai::types::StopReason::Stop,
+                        "second prompt must recover after 400 (prompt result={second:?}, err={:?})",
+                        last_after_second.error_message
+                    );
+
+                    let recorded = requests.lock().unwrap().clone();
+                    assert_eq!(
+                        recorded.len(),
+                        2,
+                        "second plain text turn must reach upstream without wedging"
+                    );
+                    let first_msgs = recorded[0]["messages"].as_array().expect("first messages");
+                    let first_tool = first_msgs
+                        .iter()
+                        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_audio_1")
+                        .unwrap_or_else(|| panic!("first turn tool message: {first_msgs:?}"));
+                    let first_content = first_tool["content"].to_string();
+                    assert!(
+                        first_content.contains("声音或文件")
+                            && !first_content.contains("QUJDREVGRw=="),
+                        "first turn audio must already be projected to placeholder: {first_content}"
+                    );
+                    let last_request = &recorded[1];
+                    assert!(last_request.to_string().contains("second turn plain text"));
+                    let messages = last_request["messages"].as_array().expect("messages array");
+                    let tool_msg = messages
+                        .iter()
+                        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_audio_1")
+                        .unwrap_or_else(|| {
+                            panic!("tool message paired by tool_call_id: {messages:?}")
+                        });
+                    let content = tool_msg["content"].to_string();
+                    assert!(
+                        !content.is_empty() && content.contains("声音或文件"),
+                        "audio replaced by non-empty Chinese placeholder: {content}"
+                    );
+                    assert!(
+                        !content.contains("QUJDREVGRw=="),
+                        "raw audio data must not be sent: {content}"
+                    );
+                    session.dispose();
+                })
+                .await;
+            server_task.abort();
+        }),
+    )
+    .await
+    .expect("test watchdog");
+}

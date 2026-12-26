@@ -2069,3 +2069,108 @@ fn json_mode_awaits_stdout_backpressure_for_agent_events() {
         assert_eq!(host.state().dispose_calls, 1);
     });
 }
+
+#[test]
+fn text_mode_401_explains_key_without_secret() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![assistant_message(
+                None,
+                StopReason::Error,
+                Some("401 Unauthorized: invalid key sk-LIVESECRET123 image model does not support"),
+            )],
+        );
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            text_options(None),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        assert_eq!(
+            errors.lines(),
+            vec!["密钥无效或没有权限；请重新填写 API 密钥后重试。"]
+        );
+        assert!(io.writes().is_empty());
+    });
+}
+
+#[test]
+fn text_mode_vision_capability_error_explains_model_without_slash_commands() {
+    run(async {
+        let session = MockSession::new(
+            None,
+            vec![assistant_message(
+                None,
+                StopReason::Error,
+                Some(
+                    "model local-chat does not support the request: missing manifest:vision, adapter:vision",
+                ),
+            )],
+        );
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            text_options(None),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        assert_eq!(exit_code, 1);
+        let lines = errors.lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("当前模型不支持图片输入"));
+        assert!(!lines[0].contains("/model") && !lines[0].contains("请检查上游"));
+    });
+}
+
+#[test]
+fn text_mode_kiana_quota_and_fallback_keep_goldens() {
+    run(async {
+        for (raw, expected_len) in [
+            ("Kiana Cloud weekly quota reached (HTTP 429)", 1usize),
+            (
+                r#"{"error":{"code":401,"message":"Invalid API key sk-LIVESECRET"}}"#,
+                1,
+            ),
+        ] {
+            let session = MockSession::new(
+                None,
+                vec![assistant_message(None, StopReason::Error, Some(raw))],
+            );
+            let host = MockHost::new(session);
+            let io = Arc::new(CaptureStdout::default());
+            let errors = Arc::new(CaptureErrors::default());
+            let exit_code = run_print_mode_with_host_and_error_sink(
+                Arc::new(host),
+                text_options(None),
+                io.clone(),
+                errors.clone(),
+            )
+            .await;
+            assert_eq!(exit_code, 1);
+            let lines = errors.lines();
+            assert_eq!(lines.len(), expected_len, "{raw} -> {lines:?}");
+            assert!(
+                !lines[0].contains("LIVESECRET")
+                    && !lines[0].contains("/model")
+                    && !lines[0].contains("/login")
+            );
+            if raw.starts_with("Kiana Cloud") {
+                assert!(
+                    lines[0].contains("本周") && lines[0].contains("kiana devices usage"),
+                    "{}",
+                    lines[0]
+                );
+            }
+            assert!(io.writes().is_empty());
+        }
+    });
+}

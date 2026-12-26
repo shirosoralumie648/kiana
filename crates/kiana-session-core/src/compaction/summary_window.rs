@@ -280,6 +280,7 @@ fn prefix_request(
 ) -> Option<TranscriptContext> {
     let instruction = build_summarization_context(prompt).0.messages.pop()?;
     prefix.0.messages.push(instruction);
+    let prefix = kiana_ai::api::input_projection::project_transcript_for_model(model, prefix);
     kiana_ai::request_policy::precheck_input(&prefix, model, output.max(1024)).ok()?;
     Some(prefix)
 }

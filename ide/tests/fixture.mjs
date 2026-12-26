@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const before = 'old\n' + 'keep\n'.repeat(12) + 'again\n';
@@ -51,7 +52,50 @@ function workspaceReply(messages, tool, call) {
   return { role: 'assistant', content: project + ' finished' };
 }
 
-export async function fixture(fresh = false) {
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (const byte of buf) {
+    crc ^= byte;
+    for (let k = 0; k < 8; k++) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, 'ascii');
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
+  return Buffer.concat([head, data, crc]);
+}
+
+function samplePng() {
+  const size = 64;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const raw = Buffer.alloc(size * (1 + size * 3));
+  for (let y = 0; y < size; y++) {
+    const row = y * (1 + size * 3);
+    for (let x = 0; x < size; x++) {
+      const off = row + 1 + x * 3;
+      raw[off] = (x * 4 + y) & 255;
+      raw[off + 1] = (x + y * 3) & 255;
+      raw[off + 2] = ((x ^ y) * 7) & 255;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+export async function fixture(fresh = false, visionScenario = false) {
   // Use short, canonical paths for Electron IPC. macOS runner TMPDIR has
   // a deep per-user prefix and /tmp is a symlink to /private/tmp.
   const base =
@@ -105,13 +149,15 @@ export async function fixture(fresh = false) {
   git('init', '-q');
   writeFileSync(file('note.txt'), before);
   writeFileSync(file('mine.txt'), 'base\n');
+  if (visionScenario) writeFileSync(file('pic.png'), samplePng());
   git('add', '.');
   git('-c', 'user.name=Test', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'baseline');
   writeFileSync(file('mine.txt'), 'personal\n');
   writeFileSync(file('scratch.md'), 'untracked\n');
 
   const calls = [],
-    listings = [];
+    listings = [],
+    visionRequests = [];
   const endpoint = 'local-fixture';
   const key = 'sk-test-only-ide-fixture';
   const workspace = join(home, 'kiana.code-workspace');
@@ -152,12 +198,13 @@ export async function fixture(fresh = false) {
     let raw = '';
     for await (const data of req) raw += data;
     const body = JSON.parse(raw);
-    const i = calls.length;
-    calls.push({
-      model: body.model,
-      route: req.url,
-      authenticated: req.headers.authorization === 'Bearer ' + key,
-    });
+    const i = visionScenario ? visionRequests.length : calls.length;
+    if (!visionScenario)
+      calls.push({
+        model: body.model,
+        route: req.url,
+        authenticated: req.headers.authorization === 'Bearer ' + key,
+      });
     const tool = (name, args) => ({
       role: 'assistant',
       tool_calls: [
@@ -169,30 +216,57 @@ export async function fixture(fresh = false) {
         },
       ],
     });
-    const delta = fresh
-      ? workspaceReply(body.messages, tool, calls[i])
-      : i === 0
-        ? tool('read', { path: 'note.txt' })
-        : i === 1
-          ? tool('write', { path: 'note.txt', content: after })
-          : i === 3
-            ? tool('write', { path: 'other.txt', content: 'terminal\n' })
-            : {
-                role: 'assistant',
-                content:
-                  i === 2
-                    ? 'Agent complete <b>plain</b>\n\n## Example\n1. first\n2. second\n\n```rust\n\tlet hello = 1;\n```'
-                    : i === 4
-                      ? 'Terminal decision recorded'
-                      : 'Local Work complete',
-              };
+    let delta;
+    if (visionScenario) {
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const lastUserIdx = messages.reduce((acc, m, idx) => (m.role === 'user' ? idx : acc), -1);
+      const tail = messages.slice(lastUserIdx + 1);
+      const hasToolAfterUser = tail.some((m) => m.role === 'tool');
+      const hasImage = messages.some(
+        (m) =>
+          Array.isArray(m.content) &&
+          m.content.some((p) => p && (p.type === 'image_url' || p.type === 'image')),
+      );
+      visionRequests.push({
+        hasImage,
+        raw: JSON.stringify(messages),
+        model: body.model,
+        authenticated: req.headers.authorization === 'Bearer ' + key,
+      });
+      const serialized = JSON.stringify(messages);
+      if (serialized.includes('VISION_E2E_READ_PNG') && !hasToolAfterUser) {
+        delta = tool('read', { path: 'pic.png' });
+      } else if (hasImage) {
+        delta = { role: 'assistant', content: 'VISION_SAW_IMAGE' };
+      } else {
+        delta = { role: 'assistant', content: 'VISION_TEXT_OK' };
+      }
+    } else {
+      delta = fresh
+        ? workspaceReply(body.messages, tool, calls[i])
+        : i === 0
+          ? tool('read', { path: 'note.txt' })
+          : i === 1
+            ? tool('write', { path: 'note.txt', content: after })
+            : i === 3
+              ? tool('write', { path: 'other.txt', content: 'terminal\n' })
+              : {
+                  role: 'assistant',
+                  content:
+                    i === 2
+                      ? 'Agent complete <b>plain</b>\n\n## Example\n1. first\n2. second\n\n```rust\n\tlet hello = 1;\n```'
+                      : i === 4
+                        ? 'Terminal decision recorded'
+                        : 'Local Work complete',
+                };
+    }
     const frame = (delta, finish_reason = null) =>
       'data: ' +
       JSON.stringify({
         id: 'loopback-' + i,
         object: 'chat.completion.chunk',
         created: 1,
-        model: 'local-chat',
+        model: visionScenario ? body.model : 'local-chat',
         choices: [{ index: 0, delta, finish_reason }],
       }) +
       '\n\n';
@@ -222,7 +296,24 @@ export async function fixture(fresh = false) {
             baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
             auth: { kind: 'none' },
             api: 'openai-completions',
-            models: { 'local-chat': { mode: 'define', contextWindow: 32768, maxOutputTokens: 1024 } },
+            models: {
+              'local-chat': {
+                mode: 'define',
+                contextWindow: 32768,
+                maxOutputTokens: 1024,
+                ...(visionScenario ? { input: ['text'] } : {}),
+              },
+              ...(visionScenario
+                ? {
+                    'local-vision': {
+                      mode: 'define',
+                      contextWindow: 32768,
+                      maxOutputTokens: 1024,
+                      input: ['text', 'image'],
+                    },
+                  }
+                : {}),
+            },
           },
         },
       }),
@@ -253,14 +344,16 @@ export async function fixture(fresh = false) {
     git,
     read,
     calls,
+    visionRequests,
     assertMine() {
       assert.equal(read('mine.txt'), 'personal\n');
       assert.equal(read('scratch.md'), 'untracked\n');
       assert.equal(git('show', ':mine.txt'), 'base\n');
-      assert(
-        calls.length > 0 &&
-          calls.every((r) => r.model === 'local-chat' && r.route === '/v1/chat/completions'),
-      );
+      if (!visionScenario)
+        assert(
+          calls.length > 0 &&
+            calls.every((r) => r.model === 'local-chat' && r.route === '/v1/chat/completions'),
+        );
     },
     hosts() {
       return readdirSync('/proc')
