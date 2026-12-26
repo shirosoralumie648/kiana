@@ -448,7 +448,7 @@ pub fn transform_messages_with(
                 // toolResult；保留它的 tool call 才能与后面的结果成对重放，否则用户回复
                 // “继续”后请求里只剩孤立 toolResult。
                 let loop_guard_stop = is_replayable_loop_guard_stop(assistant);
-                if assistant.stop_reason == StopReason::Error && !loop_guard_stop {
+                if is_left_out_of_requests(assistant) {
                     record_dropped_tool_calls(assistant, &mut dropped_tool_call_ids);
                     continue;
                 }
@@ -535,6 +535,12 @@ fn is_replayable_loop_guard_stop(assistant: &AssistantMessage) -> bool {
             .content
             .iter()
             .any(|block| matches!(block, AssistantContentBlock::ToolCall(_)))
+}
+
+/// 失败的回答整条不发给模型（见 `transform_messages`）。估算占用时同样不能算它，
+/// 否则会话会被误判为快满，提前压缩甚至拒绝发送。
+pub(crate) fn is_left_out_of_requests(assistant: &AssistantMessage) -> bool {
+    assistant.stop_reason == StopReason::Error && !is_replayable_loop_guard_stop(assistant)
 }
 
 /// `Date.now()`。
