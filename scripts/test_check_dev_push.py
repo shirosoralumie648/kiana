@@ -168,6 +168,8 @@ class RealBareRemotePush(unittest.TestCase):
         self.git("init", "-q", "--bare", str(self.remote), cwd=self.top)
         self.git("init", "-q", "-b", "dev", str(self.root), cwd=self.top)
         self.git("remote", "add", "origin", str(self.remote), cwd=self.root)
+        # commit_record 只检查包含 scripts/commit_record.py 的提交；放个占位文件让提交说明检查真的生效。
+        self.write("scripts/commit_record.py", "# 夹具占位：让 commit_record 检查这些提交。\n")
         # 造 60 个历史提交：新建共享分支若误把全仓历史当新增，列表里就会多出这 60 个提交。
         self.history = []
         for index in range(60):
@@ -317,6 +319,86 @@ class RealBareRemotePush(unittest.TestCase):
         line = f"refs/heads/release/v0.5 {n1} refs/heads/release/v0.5 {ZERO_SHA}"
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed[0][2][0], n1)
+
+    def test_new_release_at_origin_dev_tip_does_not_recheck_history(self):
+        # 已发布到 dev 的旧提交可能没有验证记录；新建 release 分支指向同一 tip 时不应把它当新提交。
+        self.write("history.txt", "published without record\n")
+        published = self.commit("旧的已发布提交\n")
+        self.git("push", "-q", "--no-verify", "origin", "dev")
+        self.git("push", "-q", "--no-verify", "origin", f"{published}:refs/heads/release/v0.2")
+        self.assertTrue(precheck.commit_record.check_commit(published, self.root),
+                        "前提：这个已发布提交缺少验证记录，被当成新提交就会拦下推送")
+        self.git("checkout", "-q", "-b", "release/v0.9")
+        line = f"refs/heads/release/v0.9 {published} refs/heads/release/v0.9 {ZERO_SHA}"
+
+        pushed = list(precheck.pushed_commits([line], "origin", self.root))
+        self.assertEqual(pushed, [("release/v0.9", published, [])])
+
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        self.assertFalse(failed, err)
+        self.assertEqual(executed, [])
+        self.assertEqual(pushed_calls, [])
+
+    def test_new_release_at_commit_already_in_origin_dev_does_not_recheck_history(self):
+        # 新建 release 分支指向的提交已被远端共享分支包含时，同样没有新提交要查。
+        self.write("history.txt", "published without record\n")
+        published = self.commit("旧的已发布提交\n")
+        self.git("push", "-q", "--no-verify", "origin", "dev")
+        self.git("push", "-q", "--no-verify", "origin", f"{published}:refs/heads/release/v0.2")
+        self.git("checkout", "-q", "-b", "release/v0.8", self.dev_old)
+        line = f"refs/heads/release/v0.8 {self.dev_old} refs/heads/release/v0.8 {ZERO_SHA}"
+
+        pushed = list(precheck.pushed_commits([line], "origin", self.root))
+        self.assertEqual(pushed, [("release/v0.8", self.dev_old, [])])
+
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        self.assertFalse(failed, err)
+        self.assertEqual(executed, [])
+        self.assertEqual(pushed_calls, [])
+
+    def test_new_release_ahead_of_dev_checks_only_new_commits(self):
+        # dev 上已发布但缺验证记录的旧提交不应被重查；release 领先 dev 的部分只查新提交。
+        self.write("history.txt", "published without record\n")
+        published = self.commit("旧的已发布提交\n")
+        self.git("push", "-q", "--no-verify", "origin", "dev")
+        self.git("checkout", "-q", "-b", "release/v1.0")
+        self.write("crates/kiana-core/src/lib.rs", "pub fn release() {}\n")
+        new = self.commit()
+        line = f"refs/heads/release/v1.0 {new} refs/heads/release/v1.0 {ZERO_SHA}"
+
+        pushed = list(precheck.pushed_commits([line], "origin", self.root))
+        self.assertEqual(pushed, [("release/v1.0", new, [new])])
+
+        failed, executed, _, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        self.assertTrue(failed, "共享分支缺少编译档自查应拦下")
+        self.assertIn("Clippy", err)
+        self.assertNotIn(published[:8], err, "已发布历史提交不应被当成新提交检查")
+        self.assertEqual(executed, [precheck.FAST])
+
+    def test_remote_task_branch_pointing_at_or_containing_tip_is_not_a_baseline(self):
+        # 没有可用的共享基准时，远端任务分支即使等于或包含 tip 也不能拿来排除提交。
+        self.git("checkout", "-q", "-b", "feat/contains-tip", self.dev_old)
+        self.write("crates/kiana-core/src/lib.rs", "pub fn task() {}\n")
+        tip = self.commit()
+        self.git("push", "-q", "--no-verify", "origin", "feat/contains-tip")
+        self.git("update-ref", "-d", "refs/remotes/origin/dev")
+        self.git("update-ref", "-d", "refs/remotes/origin/release/v0.2")
+        self.git("branch", "-f", "dev", tip)
+        line = f"refs/heads/release/v0.6 {tip} refs/heads/release/v0.6 {ZERO_SHA}"
+
+        self.assertIsNone(precheck._shared_base("origin", "release/v0.6", tip, self.root))
+        pushed = list(precheck.pushed_commits([line], "origin", self.root))
+        self.assertEqual(pushed[0][2][-1], tip)
+        self.assertIn(self.history[0], pushed[0][2], "任务分支等于 tip 时不能当基准把历史排除")
+
+        # 远端任务分支再前进一步，严格包含 tip。
+        self.write("notes.txt", "task ahead\n")
+        ahead = self.commit()
+        self.git("push", "-q", "--no-verify", "origin", "feat/contains-tip")
+        self.assertEqual(self.rev("refs/remotes/origin/feat/contains-tip"), ahead)
+        self.assertIsNone(precheck._shared_base("origin", "release/v0.6", tip, self.root))
+        pushed = list(precheck.pushed_commits([line], "origin", self.root))
+        self.assertIn(self.history[0], pushed[0][2], "任务分支包含 tip 时不能当基准把历史排除")
 
 
 if __name__ == "__main__":

@@ -233,19 +233,35 @@ def _defer_until(today):
     return today <= DEFER_COMPILE_UNTIL
 
 
+def _remote_shared(remote, ref):
+    prefix = f"refs/remotes/{remote}/"
+    return ref.startswith(prefix) and _is_shared(ref.removeprefix(prefix))
+
+
 def _shared_base(remote, branch, tip, root):
-    """新建共享分支（old 全零）时的排除基准：优先远端 dev/master，不选本分支或已含 tip 的引用。"""
-    candidates = [f"refs/remotes/{remote}/{devloop.DEV}", f"refs/remotes/{remote}/{devloop.STABLE}"]
-    for name in (devloop.DEV, devloop.STABLE):
-        if name != branch:
-            candidates.append(f"refs/heads/{name}")
-    remote_refs = devloop.git("for-each-ref", "--format=%(refname)", f"refs/remotes/{remote}/",
-                              root=root, check=False).splitlines()
-    target_ref = f"refs/remotes/{remote}/{branch}"
-    candidates += [ref for ref in remote_refs if ref not in (target_ref, f"refs/remotes/{remote}/HEAD")]
+    """新建共享分支（old 全零）时的排除基准。
+
+    优先选远端共享分支（dev、master、release/*）：它们上面的提交已经在共享分支上检查过，
+    即使等于或包含 tip 也保留为基准，新建 release 分支指向远端 dev 时不会把历史当成新推。
+    不选被推送的目标分支自身，也不选等于或包含 tip 的本地分支和任务分支引用，
+    免得漏查还没在共享分支上检查过的提交。
+    """
+    prefix = f"refs/remotes/{remote}/"
+    target_ref = f"{prefix}{branch}"
+    remote_refs = devloop.git("for-each-ref", "--format=%(refname)", prefix, root=root, check=False).splitlines()
+    candidates = [f"{prefix}{name}" for name in (devloop.DEV, devloop.STABLE) if name != branch]
+    candidates += [ref for ref in remote_refs
+                   if ref != target_ref and _remote_shared(remote, ref) and ref not in candidates]
+    candidates += [f"refs/heads/{name}" for name in (devloop.DEV, devloop.STABLE) if name != branch]
+    candidates += [ref for ref in remote_refs
+                   if ref not in (target_ref, f"{prefix}HEAD") and ref not in candidates]
     for ref in candidates:
         sha = devloop.git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", root=root, check=False).strip()
-        if not sha or sha == tip:
+        if not sha:
+            continue
+        if _remote_shared(remote, ref):
+            return ref
+        if sha == tip:
             continue
         if devloop.git("merge-base", tip, sha, root=root, check=False).strip() != tip:
             return ref
