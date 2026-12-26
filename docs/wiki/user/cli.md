@@ -953,7 +953,7 @@ kiana memory audit [--scope user|project|all] [--limit <n>] [--json]
 | `status` | 显示记忆配置与存储状态。裸 `kiana memory` 也运行此操作 | — |
 | `list` | 列出已保存的记忆 | `all` |
 | `show <id>` | 显示指定记忆。`all` 先在项目中查找，找不到时查用户记忆 | `project` |
-| `overview` | 查看指定作用域的记忆概览 | 必填 |
+| `overview` | 查看指定作用域的记忆概览与摘要附加状态 | 必填 |
 | `source <id>@<revision>` | 查看概览引用的具体记忆版本 | 必填 |
 | `edit <id>` | 用外部编辑器打开指定记忆 | `project` |
 | `withhold <id>` | 暂停召回，可用正整数 `--days` 指定天数 | 必填 |
