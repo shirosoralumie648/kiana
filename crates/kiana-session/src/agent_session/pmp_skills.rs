@@ -72,9 +72,9 @@ impl Core {
         }
         let current = Binding::current(self)?;
         let mut board = repo.read().ok()?;
-        if board.invalidate(&current) {
+        if board.prepare(&current) {
             repo.update(|fresh| {
-                fresh.invalidate(&current);
+                fresh.prepare(&current);
                 Ok(())
             })
             .ok()?;
@@ -135,9 +135,9 @@ impl AgentSession {
                 _ => Err("请先选择 PM 模型。".into()),
             };
         };
-        if board.invalidate(&binding) {
+        if board.prepare(&binding) {
             repository.update(|b| {
-                b.invalidate(&binding);
+                b.prepare(&binding);
                 Ok(())
             })?;
             board = repository.read()?;
@@ -165,7 +165,7 @@ impl AgentSession {
                     "together" => return trial::together(self, &board, version, &binding).await,
                     "eval" => {
                         if version.status != Status::Candidate || version.binding != binding {
-                            return Err("请在候选对应的模型和工具环境下验证。".into());
+                            return Err("请在候选对应的模型、工具和思考档位下验证。".into());
                         }
                         let score = trial::evaluate(self, version).await?;
                         if Binding::current(&self.core).as_ref() != Some(&binding) {
@@ -220,13 +220,21 @@ impl AgentSession {
     }
 }
 
+fn verification_label(v: &Version) -> String {
+    match v.status {
+        Status::Approved | Status::Review => v.effective_binding().verified_label(),
+        Status::Candidate | Status::Retired => format!("档位 {}", v.binding.tier_label()),
+    }
+}
+
 fn diff(v: &Version) -> String {
     let skill = v.entry.update().skill();
     let mut rows = vec![
         format!(
-            "v{} {} · 规则 1 · {}",
+            "v{} {} · 规则 1 · {} · {}",
             v.id,
             skill.name(),
+            verification_label(v),
             v.binding.label()
         ),
         format!("- {}\n+ {}", skill.rule(), v.rule()),
@@ -272,12 +280,37 @@ fn list(board: &Board, current: &Binding) -> String {
             Status::Retired => "已停用",
         };
         rows.push(format!(
-            "v{} {} · {} · {} · {}",
+            "v{} {} · {} · {} · {} · {}",
             v.id,
             v.entry.update().skill().name(),
             status,
+            verification_label(v),
             v.effective_binding().label(),
             v.review.as_deref().unwrap_or("未复核")
+        ));
+    }
+    for entry in [Entry::Team, Entry::Package, Entry::Flow, Entry::Change] {
+        if board.best(entry, current).is_some() {
+            continue;
+        }
+        let Some(source) = board.tier_source(entry, current) else {
+            continue;
+        };
+        let origin = match source.effective_binding().tier_name() {
+            Some(tier) => format!("v{} 已在 {tier} 验证", source.id),
+            None => format!("v{} 档位未知（未记录）", source.id),
+        };
+        let candidate = board
+            .versions
+            .iter()
+            .find(|v| v.entry == entry && v.binding == *current && v.status == Status::Candidate);
+        let action = match candidate {
+            Some(v) => format!("用 /work skills eval {} 在当前档位独立复测", v.id),
+            None => "用 /work skills eval <编号> 在当前档位独立复测".to_owned(),
+        };
+        rows.push(format!(
+            "{} 待验证：{origin}，当前先用内置规则。{action}。",
+            current.tier_label()
         ));
     }
     if board.versions.is_empty() {
