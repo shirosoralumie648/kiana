@@ -98,6 +98,7 @@ test('a batch lands every issue, one lane each, and joins them one at a time', a
   const last = calls.findIndex(c => c.label === '收尾')
   assert.equal(last, calls.length - 1)
   assert.match(calls[last].prompt, /去掉那行，a 失败/)
+  for (const write of of(/^写 #/)) assert.match(write.prompt, /rules_for\.py/, 'builder runs rules_for.py before coding')
 })
 
 test('issues that touch the same file wait for each other', async () => {

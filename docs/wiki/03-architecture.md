@@ -70,6 +70,12 @@ flowchart BT
 
 根 workspace 有 29 个成员。`ide/native/` 单独锁定 Node-API 依赖，由 `ide/` 随 Linux 编辑器打包。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
 
+## 代码在用、迁移与退出主路径的状态
+
+- **正在用**：CLI 与终端装配在 `crates/kiana-coding-agent/src/`（入口分派在 `app/`，Agent 会话界面在 `agent_tui/`，个人工作台 PM Home 在 `app/work_tui/`，共用终端事件与组件在 `terminal_ui/` 和 `crates/kiana-tui/`）；详见 [Kiana 终端界面](09-terminal-ui.md) 与 `lib.rs` 模块说明。
+- **正在迁移**：常规终端正往“Agent 标签 + Work 标签”的合一终端（`app/modes/unified.rs`）收敛，项目 Work 会话视图、`kiana work --classic` 仍并存；终端文案与组件仍在迁移（见 `09-terminal-ui.md` 的在做项）。
+- **已退出主路径 / 仅作可选兼容**：`crates/kiana-coding-agent/src/codex_ui/` 是可选外部兼容客户端桥接，原生终端不启动它，也不把输入和凭据交给它（`crates/kiana-coding-agent/src/codex_ui/mod.rs` 头注释）；上游参考源码在 `third_party/codex/`，不属于 Kiana crate，不要在里面改产品逻辑。
+
 ## 云端核心库的运行边界
 
 [同一个管家与多台设备](17-account-pm.md)说明账号服务与自托管宿主如何装配同一个 PM 核心。

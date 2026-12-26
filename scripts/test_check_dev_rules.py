@@ -22,7 +22,8 @@ class DevRules(unittest.TestCase):
         cls.addClassCleanup(cls.folder.cleanup)
         cls.root = Path(cls.folder.name)
         subprocess.run(["git", "init", "-q", cls.root], check=True)
-        real = ("AGENTS.md", "CLAUDE.md", devloop.RULES, devloop.DECISIONS, check_dev_rules.GATE)
+        real = ("AGENTS.md", "CLAUDE.md", devloop.RULES, devloop.DECISIONS, check_dev_rules.GATE,
+                "docs/wiki/10-engineering-operations.md", "docs/wiki/13-release-and-compatibility.md")
         guarded_files = {g.split("::")[0].split(" ")[0] for r in devloop.read_rules(ROOT) for g in r.guards if "::" in g}
         for name in check_dev_rules.files_in(ROOT):
             if name.startswith("third_party/"):
@@ -62,6 +63,12 @@ class DevRules(unittest.TestCase):
     def test_guide_stays_short_and_single(self):
         self.assertIn("AGENTS.md：", self.errors("AGENTS.md", "## 开工", "## 开工\n" + "多一行\n" * 60))
         self.assertIn("只能写一行", self.errors("CLAUDE.md", "@AGENTS.md", "@AGENTS.md\n另一条规则"))
+
+    def test_guide_links_must_exist(self):
+        self.assertIn("不存在", self.errors("AGENTS.md", "(docs/wiki/00-README.md)", "(docs/wiki/gone.md)"))
+        self.assertIn("标题不存在", self.errors("AGENTS.md", "(docs/wiki/10-engineering-operations.md#几个-agent-一起干)",
+                                                   "(docs/wiki/10-engineering-operations.md#gone-heading)"))
+        self.assertIn("不存在", self.errors("AGENTS.md", "`third_party/codex/REVISION`", "`docs/wiki/gone-dir/page.md`"))
 
     def test_lessons_need_evidence_real_dates_and_live_paths(self):
         page = f"{LESSONS}/delivery.md"
@@ -126,9 +133,19 @@ class Brief(unittest.TestCase):
         settings = rules_for.brief(["crates/kiana-config/src/settings/env_registry.rs"])
         for wanted in ("R09", "R10", "设置和变量测试"):
             self.assertIn(wanted, settings)
+        settings_test = rules_for.brief(["crates/kiana-config/tests/env_registry.rs"])
+        self.assertIn("R10", settings_test)
+        self.assertNotIn("agent_tui", settings_test)
+        self.assertNotIn("R07", settings_test)
         everything = rules_for.brief(check_dev_rules.files_in(ROOT))
         self.assertLessEqual(len(everything.encode("utf-8")), rules_for.LIMIT)
         self.assertIn("条范围更宽的没列", everything)
+
+    def test_long_groups_keep_specific_items_and_use_the_byte_budget(self):
+        sections = [("A", [f"a{i} " + "字" * 40 for i in range(20)]), ("B", [f"b{i} " + "字" * 40 for i in range(20)])]
+        text = rules_for.fit(sections, limit=800)
+        self.assertLessEqual(len(text.encode("utf-8")), 800)
+        self.assertIn("b2 ", text, "不应把每组删到只剩 1 条就提前停手")
 
     def test_rust_style_rules_survive_and_stay_in_rust_scope(self):
         rust_files = [
