@@ -90,7 +90,7 @@ EOF
 ```
 
 - `create` 从当前 HEAD 创建新分支及 worktree，默认路径为主仓库的 `.kiana/worktrees/<name>`，分支名为 `<branchPrefix><name>`。省略名称时生成 `wt-<随机串>`。名称须为 1 至 64 个 ASCII 字符，限 `[A-Za-z0-9._-]`，并排除 `.` 和 `..`。同名、Git 分支名无效或仓库尚无首次提交会报错。
-- CLI 的 `kiana worktree create [name] --carry-dirty` 只复制父仓库未提交的补丁与未跟踪文件；任一已初始化子模块内有未提交或未跟踪改动时会拒绝创建并回滚本次工作树，干净子模块与已提交的 gitlink 指针变更不受影响。
+- CLI 的 `kiana worktree create [name] --carry-dirty` 只复制父仓库未提交的补丁与未跟踪文件；任一已初始化子模块内有未提交或未跟踪改动时会拒绝创建并回滚本次工作树，干净子模块（新工作树只保留 gitlink 索引指针，不初始化子模块工作区）与已提交的 gitlink 指针变更不受影响；子模块预检流式读取索引清单，不受 8 MiB 单次捕获上限限制。
 - `list` 按 ownership 记录列出受管理的 worktree、分支、路径和状态。空列表返回 `No managed worktrees`。状态可为干净、有变更或目录缺失。
 - `remove` 只处理有匹配 ownership 记录的 worktree，成功后删除 worktree 和记录，保留分支。有未提交、未跟踪或被忽略的文件时需要 `--force`，强制移除会丢弃该 worktree 中的本地内容。
 

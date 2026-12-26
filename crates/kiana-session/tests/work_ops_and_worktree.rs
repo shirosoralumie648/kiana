@@ -4,7 +4,9 @@ use std::process::Command;
 
 use kiana_config::settings::integrations::GitWorktreeSettings;
 use kiana_config::trust::manager::ProjectTrustStore;
-use kiana_session::integrations::git::{GitError, GitOutput, GitRunner, SystemGitRunner};
+use kiana_session::integrations::git::{
+    GIT_OUTPUT_LIMIT_BYTES, GitError, GitOutput, GitRunner, SystemGitRunner,
+};
 use kiana_session::integrations::worktree::{
     CreateWorktreeOptions, ManagedWorktrees, SweepOptions, SweepReason, inherit_project_trust,
 };
@@ -865,6 +867,319 @@ async fn carry_dirty_allows_clean_submodule_gitlink_change_and_parent_only_chang
                     "only parent\n"
                 );
             }
+        })
+        .await;
+}
+
+struct LargeLsFilesGit<'a> {
+    inner: &'a SystemGitRunner,
+    ls_files_run_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl LargeLsFilesGit<'_> {
+    fn is_ls_files_stage(args: &[&str]) -> bool {
+        args == ["ls-files", "--stage", "-z"]
+    }
+}
+
+#[async_trait::async_trait]
+impl GitRunner for LargeLsFilesGit<'_> {
+    async fn run(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<GitOutput, GitError> {
+        if Self::is_ls_files_stage(args) {
+            // 模拟大仓库：完整 ls-files 输出超过 8 MiB，有界 run 只能拿到截断结果。
+            self.ls_files_run_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut output = self.inner.run(cwd, args, max_bytes, cancel).await?;
+            let limit = max_bytes.min(GIT_OUTPUT_LIMIT_BYTES);
+            output.stdout.resize(limit, b'x');
+            output.truncated = true;
+            return Ok(output);
+        }
+        self.inner.run(cwd, args, max_bytes, cancel).await
+    }
+
+    async fn run_stream(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        on_chunk: &mut (dyn FnMut(&[u8]) -> Result<(), GitError> + Send),
+        cancel: &CancellationToken,
+    ) -> Result<(), GitError> {
+        if !Self::is_ls_files_stage(args) {
+            return self.inner.run_stream(cwd, args, on_chunk, cancel).await;
+        }
+        let real = self.inner.run(cwd, args, 4096, cancel).await?;
+        if !real.success() {
+            return Err(GitError::CommandFailed {
+                exit_code: real.exit_code,
+                stderr: String::from_utf8_lossy(&real.stderr).trim().to_owned(),
+            });
+        }
+        if real.truncated {
+            return Err(GitError::InvalidOutput("ls-files"));
+        }
+        let oid = "0123456789012345678901234567890123456789";
+        let mut bulk = Vec::new();
+        let mut index = 0usize;
+        while bulk.len() < GIT_OUTPUT_LIMIT_BYTES + 256 * 1024 {
+            bulk.extend_from_slice(
+                format!("100644 {oid} 0\tbulk/directory/ordinary-entry-{index:06}.txt\0")
+                    .as_bytes(),
+            );
+            index += 1;
+        }
+        // 真实 gitlink 排在 8 MiB 之后，确保流式扫描不会因上限提前停止。
+        let sizes = [997, 65536, 3, 8191, 17, 4096];
+        let mut turn = 0usize;
+        for part in [bulk.as_slice(), real.stdout.as_slice()] {
+            let mut offset = 0;
+            while offset < part.len() {
+                if cancel.is_cancelled() {
+                    return Err(GitError::Cancelled);
+                }
+                let end = (offset + sizes[turn % sizes.len()]).min(part.len());
+                on_chunk(&part[offset..end])?;
+                offset = end;
+                turn += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn carry_dirty_streams_ls_files_past_capture_limit() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // 1. 干净子模块 + 超过 8 MiB 的普通索引条目（gitlink 在上限之后）仍可携带。
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("ordinary.txt"), "parent changed\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let large = LargeLsFilesGit {
+                    inner: &runner,
+                    ls_files_run_calls: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &large, &settings).unwrap();
+                let entry = manager
+                    .create_with_options(
+                        Some("large-clean"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect(
+                        "ls-files output over 8 MiB must be streamed, not rejected as truncated",
+                    );
+                assert_eq!(
+                    large
+                        .ls_files_run_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "preflight must stream ls-files instead of bounded run"
+                );
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "parent changed\n"
+                );
+                let source_gitlink = git(&root, &["ls-files", "-s", "--", "sub"]);
+                let target_gitlink = git(&entry.workspace_root, &["ls-files", "-s", "--", "sub"]);
+                assert!(source_gitlink.starts_with("160000 "));
+                assert_eq!(target_gitlink, source_gitlink);
+            }
+
+            // 2. 子模块有未提交改动且 gitlink 排在 8 MiB 之后时，仍能识别并拒绝。
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("ordinary.txt"), "parent changed\n").unwrap();
+                fs::write(root.join("sub/tracked.txt"), "sub dirty\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let large = LargeLsFilesGit {
+                    inner: &runner,
+                    ls_files_run_calls: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &large, &settings).unwrap();
+                let error = match manager
+                    .create_with_options(
+                        Some("large-dirty"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(_) => panic!("dirty submodule beyond 8 MiB must still be refused"),
+                    Err(error) => error,
+                };
+                assert!(
+                    error.contains("sub") && error.contains("uncommitted"),
+                    "expected dirty submodule error, got: {error}"
+                );
+                assert_eq!(
+                    large
+                        .ls_files_run_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+                assert!(!root.join(".kiana/worktrees/large-dirty").exists());
+                assert!(
+                    git(&root, &["branch", "--list", "kiana/large-dirty"])
+                        .trim()
+                        .is_empty()
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("sub/tracked.txt")).unwrap(),
+                    "sub dirty\n"
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn system_git_runner_run_stream_reads_past_capture_limit() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path().canonicalize().unwrap();
+            git(&root, &["init", "-q"]);
+            fs::write(root.join("tracked.txt"), "base\n").unwrap();
+            git(&root, &["add", "--", "tracked.txt"]);
+            git_commit(&root, "base");
+            let oid = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+            let entry_count = 150_000usize;
+            let mut child = Command::new("git")
+                .args(["update-index", "--index-info"])
+                .current_dir(&root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let mut stdin = std::io::BufWriter::new(child.stdin.take().unwrap());
+                for index in 0..entry_count {
+                    writeln!(stdin, "100644 {oid} 0\tbulk/directory/file-{index:06}.txt").unwrap();
+                }
+                stdin.flush().unwrap();
+            }
+            let indexed = child.wait_with_output().unwrap();
+            assert!(
+                indexed.status.success(),
+                "update-index failed: {}",
+                String::from_utf8_lossy(&indexed.stderr)
+            );
+
+            let runner = SystemGitRunner::default().with_timeout(Duration::from_secs(30));
+            let cancel = CancellationToken::new();
+            let mut total_bytes = 0usize;
+            let mut nul_count = 0usize;
+            let mut chunks = 0usize;
+            runner
+                .run_stream(
+                    &root,
+                    &["ls-files", "--stage", "-z"],
+                    &mut |chunk: &[u8]| {
+                        total_bytes += chunk.len();
+                        nul_count += chunk.iter().filter(|byte| **byte == 0).count();
+                        chunks += 1;
+                        Ok(())
+                    },
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert!(
+                total_bytes > GIT_OUTPUT_LIMIT_BYTES,
+                "expected > 8 MiB ls-files output, got {total_bytes} bytes"
+            );
+            assert_eq!(
+                nul_count,
+                entry_count + 1,
+                "all index entries must be delivered"
+            );
+            assert!(chunks > 1, "stdout must be delivered incrementally");
+
+            // 回调报错要立刻中止流并清理子进程。
+            let mut seen = 0usize;
+            let stopped = runner
+                .run_stream(
+                    &root,
+                    &["ls-files", "--stage", "-z"],
+                    &mut |_chunk: &[u8]| {
+                        seen += 1;
+                        Err(GitError::Cancelled)
+                    },
+                    &cancel,
+                )
+                .await;
+            assert!(matches!(stopped, Err(GitError::Cancelled)));
+            assert_eq!(seen, 1, "stream must stop on first callback error");
+
+            // 非零退出码转换成 CommandFailed。
+            let failed = runner
+                .run_stream(
+                    &root,
+                    &["rev-parse", "--verify", "refs/heads/kiana-558-missing"],
+                    &mut |_chunk: &[u8]| Ok(()),
+                    &cancel,
+                )
+                .await;
+            assert!(matches!(failed, Err(GitError::CommandFailed { .. })));
+
+            // 已取消的 token 不启动子进程。
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let refused = runner
+                .run_stream(
+                    &root,
+                    &["ls-files", "--stage", "-z"],
+                    &mut |_chunk: &[u8]| Ok(()),
+                    &cancelled,
+                )
+                .await;
+            assert!(matches!(refused, Err(GitError::Cancelled)));
+
+            // 未覆写 run_stream 的 GitRunner 走默认回退实现。
+            let fallback = FailApply(&runner);
+            let mut head = String::new();
+            fallback
+                .run_stream(
+                    &root,
+                    &["rev-parse", "HEAD"],
+                    &mut |chunk: &[u8]| {
+                        head.push_str(std::str::from_utf8(chunk).unwrap());
+                        Ok(())
+                    },
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(head.trim(), oid);
         })
         .await;
 }

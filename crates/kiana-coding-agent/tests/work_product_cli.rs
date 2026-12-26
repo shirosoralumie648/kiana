@@ -1103,8 +1103,20 @@ fn worktree_create_carry_dirty_reports_uncarried_submodule_changes_in_cli_and_js
         fs::read_to_string(target.join("ordinary.txt")).unwrap(),
         "parent dirty\n"
     );
+    // carry_dirty 只携带 gitlink 索引指针，不初始化子模块工作树。
+    let source_gitlink = run_git(root, &["ls-files", "-s", "--", "sub"]);
+    let target_gitlink = run_git(&target, &["ls-files", "-s", "--", "sub"]);
+    assert!(
+        source_gitlink.starts_with("160000 "),
+        "source index should stage sub as gitlink: {source_gitlink}"
+    );
+    assert_eq!(target_gitlink, source_gitlink);
     assert_eq!(
-        fs::read_to_string(target.join("sub/tracked.txt")).unwrap(),
-        "sub base\n"
+        run_git(&target, &["rev-parse", "--verify", ":sub"]),
+        run_git(root, &["rev-parse", "--verify", ":sub"])
+    );
+    assert!(
+        !target.join("sub/tracked.txt").exists(),
+        "carry_dirty must not initialize submodule working tree in the new worktree"
     );
 }
