@@ -120,7 +120,7 @@ fn current_message_returns_the_users_message_id_and_timestamp_before_the_anchor(
         device: None,
     };
     let (id, timestamp) =
-        current_message(&manager, &recall(Some(anchor), Some("请修好登录"))).unwrap();
+        current_message(&manager, &recall(Some(anchor.clone()), Some("请修好登录"))).unwrap();
     assert_eq!(id, second);
     assert!(message_time(&timestamp) > 0, "{timestamp}");
     assert!(current_message(&manager, &recall(Some(second), Some("请修好登录"))).is_none());
