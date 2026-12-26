@@ -193,8 +193,8 @@ use kiana_session_core::compaction::recovery::{
 };
 use kiana_session_core::compaction::{
     CompactionPreparation, CompactionResult, CompactionSettings, calculate_context_tokens,
-    estimate_context_tokens, estimate_projected_context_tokens, estimate_tokens,
-    prepare_compaction_scoped, should_compact,
+    estimate_answer_room, estimate_context_tokens, estimate_projected_context_tokens,
+    estimate_tokens, prepare_compaction_scoped, should_compact,
 };
 use kiana_session_core::compaction_support::{
     CommitTransaction, HistorySnapshot, append_compaction_transactional,

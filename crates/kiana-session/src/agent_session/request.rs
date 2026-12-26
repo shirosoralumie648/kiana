@@ -7,6 +7,7 @@ use super::fallback_models::strip_signature_blocks;
 use super::*;
 mod scoped_tools;
 use scoped_tools::declare_scoped_tools;
+
 impl Core {
     /// Use the same authorized model view for reports and requests. The
     /// underlying transcript and the full worker tool registry stay intact.
@@ -252,18 +253,32 @@ impl Core {
             model,
             transcript_for_context(context),
         );
-        let error = match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => return (None, None),
+        let input_error = match precheck_input_with_defaults(&transcript, model) {
+            Ok(_) => None,
             Err(_) if self.compiled_history_fits(model, &transcript) => return (None, None),
-            Err(error) => error,
+            Err(error) => Some(error),
         };
+        // 发请求前估算回答空间：适配器会再扣 4096 安全余量，若只剩极少空间，模型只能
+        // 吐出半个词，随后再压缩重试既多付输入费用又白等一轮。空间不够时先压缩一次。
+        let room = estimate_answer_room(
+            &transcript,
+            model.context_window.unwrap_or(0),
+            model.max_tokens,
+        );
+        if input_error.is_none() && room.fits() {
+            return (None, None);
+        }
         let settings = self.compaction_settings(Some(model));
         if !settings.enabled {
-            // 不能把已知超窗的请求发出去：压缩关闭时直接返回 typed 错误。
-            return (Some(error.into()), None);
+            // 不能把已知放不下的请求发出去：压缩关闭时直接返回可读错误。
+            let error = match input_error {
+                Some(error) => error.into(),
+                None => super::helpers::answer_room_error(&room, false, false, false),
+            };
+            return (Some(error), None);
         }
         // Use the same adaptive, scope-aware preparation used after a turn.
-        // A second precheck below still rejects an unsendable request.
+        // A second check below still rejects an unsendable request.
         self.run_auto_compaction_for(CompactionReason::Overflow, false, Some(model))
             .await;
         let projection = self.projection();
@@ -281,11 +296,31 @@ impl Core {
             model,
             transcript_for_context(context),
         );
-        match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => (None, Some(refreshed)),
-            Err(_) if self.compiled_history_fits(model, &transcript) => (None, Some(refreshed)),
-            Err(error) => (Some(error.into()), Some(refreshed)),
+        let input_overflow = match precheck_input_with_defaults(&transcript, model) {
+            Ok(_) => false,
+            Err(_) if self.compiled_history_fits(model, &transcript) => {
+                return (None, Some(refreshed));
+            }
+            Err(_) => true,
+        };
+        let room = estimate_answer_room(
+            &transcript,
+            model.context_window.unwrap_or(0),
+            model.max_tokens,
+        );
+        if input_overflow {
+            return (
+                Some(super::helpers::answer_room_error(&room, true, true, true)),
+                Some(refreshed),
+            );
         }
+        if !room.fits() {
+            return (
+                Some(super::helpers::answer_room_error(&room, false, true, true)),
+                Some(refreshed),
+            );
+        }
+        (None, Some(refreshed))
     }
 
     // -- prepareRequest 投影 -------------------------------------------------
