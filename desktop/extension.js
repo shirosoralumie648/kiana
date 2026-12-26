@@ -1,12 +1,94 @@
 'use strict';
 
-const { access, stat, constants } = require('node:fs/promises');
+const { access, readFile, stat, constants } = require('node:fs/promises');
 const { homedir } = require('node:os');
 const path = require('node:path');
+
+function safeReleaseVersion(text) {
+  const version = String(text ?? '').trim();
+  if (!/^[0-9A-Za-z][0-9A-Za-z.+-]*$/.test(version)) return '';
+  if (version === '.' || version === '..') return '';
+  return version;
+}
+
+async function isFile(file) {
+  try {
+    return (await stat(file)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function isExecutableFile(file) {
+  try {
+    await access(file, constants.X_OK);
+    return (await stat(file)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// install.ps1 只在 <根>/bin 写 .cmd 启动器，真实 kiana.exe 在 <根>/releases/<版本>/bin 下。
+async function resolveCmdLauncher(cmdPath) {
+  const rootDir = path.dirname(path.dirname(cmdPath));
+  const currentFile = path.join(rootDir, 'current');
+  try {
+    const version = safeReleaseVersion(await readFile(currentFile, 'utf8'));
+    if (version) {
+      const exe = path.join(rootDir, 'releases', version, 'bin', 'kiana.exe');
+      if (await isExecutableFile(exe)) return exe;
+    }
+  } catch {
+    // current 缺失或不可读时继续从启动脚本正文解析。
+  }
+
+  let script = '';
+  try {
+    script = await readFile(cmdPath, 'utf8');
+  } catch {
+    script = '';
+  }
+  const match = /releases[\\/]([^\\/\r\n"]+)[\\/]bin[\\/]kiana\.exe/i.exec(script);
+  const version = match ? safeReleaseVersion(match[1]) : '';
+  if (version) {
+    const exe = path.join(rootDir, 'releases', version, 'bin', 'kiana.exe');
+    if (await isExecutableFile(exe)) return exe;
+  }
+  throw new Error(
+    `无法从 kiana.cmd 启动器解析真实的 kiana.exe（${cmdPath}）：未找到有效的 ${currentFile} 或 releases\\<版本>\\bin\\kiana.exe。`
+      + '请确认 Kiana 已完整安装，或在 kiana.executablePath 中直接填写 releases\\<版本>\\bin\\kiana.exe 的绝对路径。',
+  );
+}
 
 async function executablePath(configured, searchPath = process.env.PATH ?? '') {
   if (configured && !path.isAbsolute(configured)) {
     throw new Error('请在 kiana.executablePath 中填写可执行文件的绝对路径。');
+  }
+
+  if (process.platform === 'win32') {
+    if (configured && configured.toLowerCase().endsWith('.cmd')) {
+      if (!(await isFile(configured))) {
+        throw new Error(`kiana.cmd 启动器不存在：${configured}。请检查 kiana.executablePath 或改用 releases\\<版本>\\bin\\kiana.exe。`);
+      }
+      return resolveCmdLauncher(configured);
+    }
+    if (!configured) {
+      const dirs = searchPath.split(path.delimiter).filter(path.isAbsolute);
+      for (const dir of dirs) {
+        const exe = path.join(dir, 'kiana.exe');
+        if (await isExecutableFile(exe)) return exe;
+      }
+      for (const dir of dirs) {
+        const cmd = path.join(dir, 'kiana.cmd');
+        if (!(await isFile(cmd))) continue;
+        try {
+          return await resolveCmdLauncher(cmd);
+        } catch {
+          // 损坏的 kiana.cmd 不影响后续 PATH 目录。
+        }
+      }
+      throw new Error('找不到可执行的 Kiana（Windows 下也未在 PATH 找到可解析的 kiana.cmd）。请检查 kiana.executablePath 或 PATH。');
+    }
   }
 
   // 不从当前项目、相对目录或空 PATH 项中查找程序。
@@ -15,12 +97,7 @@ async function executablePath(configured, searchPath = process.env.PATH ?? '') {
     .filter(path.isAbsolute)
     .map(dir => path.join(dir, name));
   for (const file of candidates) {
-    try {
-      await access(file, constants.X_OK);
-      if ((await stat(file)).isFile()) return file;
-    } catch {
-      // 不可执行的候选文件不影响后续 PATH 项。
-    }
+    if (await isExecutableFile(file)) return file;
   }
   throw new Error('找不到可执行的 Kiana。请检查 kiana.executablePath 或 PATH。');
 }

@@ -1,10 +1,53 @@
 # Kiana IDE
 
-Kiana IDE 内置 Agent、Work、项目审批和 Git 差异审查。已有 VS Code 的用户也可以继续使用[集成终端扩展](ide.md)。
+Kiana IDE 内置 Agent、Work、项目审批和 Git 差异审查。已有 VS Code 的用户也可以继续使用[集成终端扩展](ide.md)。版本升级、包管理器与数据兼容策略见[发布与数据兼容说明](../13-release-and-compatibility.md)。
 
 ## 安装和第一次使用
 
-在 [Releases](https://github.com/shirosoralumie648/kiana/releases) 找到带有 IDE 的版本，下载适合本机的 `kiana-ide-<版本>-<平台>` 安装包和同名 `.sha256`。历史 `v0.1.0` 附件不会补发。分支测试版可从 [Kiana IDE 构建记录](https://github.com/shirosoralumie648/kiana/actions/workflows/ide.yml) 下载通过检查的 `kiana-ide-package-<平台>`，解压到空目录。也可以[自行构建](../../../ide/README.md)。
+Kiana IDE 是一个独立的桌面编辑器，不是 VS Code 扩展（VS Code 扩展见[扩展文档](ide.md)），安装包里自带 CLI 与 Host，不会替换系统上已有的 kiana 命令。Kiana IDE 与终端 CLI 的安装方式不同，下载和本地打开离线引导说明见[下载引导页](../../download.html)（文件 `docs/download.html`，需先保存到本地再双击用浏览器打开：在 GitHub 网页点链接只看得到源码；仓库未开 GitHub Pages，Raw 地址 `https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html` 也因 `text/plain` 与 `nosniff` 响应头只显示纯文本源码。请在 Raw 页按 `Ctrl+S`（macOS `Cmd+S`）另存为 `kiana-download.html` 后本地双击，或用仓库主页 `Code → Download ZIP` 下载解压后打开）。
+
+截至当前最新正式版 `v0.1.0`，Release 附件里只有 CLI 压缩包、VSIX、安装脚本和 SBOM，**没有附带 Kiana IDE 安装包**（历史 `v0.1.0` 附件不会补发）。获取 Kiana IDE 有三条途径：
+
+### 方式一：从 Release 下载（仅当该版本的发布页附带了 IDE 时）
+
+打开发布工作流实际公开产出的最新正式版页面 [Releases](https://github.com/shirosoralumie648/kiana/releases/latest)。若该版本附件里有 `kiana-ide-<版本>-<平台>`（例如 `kiana-ide-0.2.0-linux-x86_64.deb`，其中 `<版本>` 不带 `v`）以及同名 `.sha256`，下载适合你机器平台的文件和对应 `.sha256`。正式 Release 的发布流水线（`release.yml` 的 `ide` 调用与 `verify` 打包）在生成发布清单前会下载 `kiana-ide-package-*` 构建产物并纳入校验。如果页面上找不到 `kiana-ide-` 开头的文件，说明该版本没有附带 IDE，请用方式二或方式三。
+
+### 方式二：从分支构建的 Actions artifacts 下载（当前主要获取途径）
+
+[Kiana IDE 构建工作流](https://github.com/shirosoralumie648/kiana/actions/workflows/ide.yml)（`ide.yml`）在 `dev`、`release/**` 分支推送、对应 Pull Request 以及被 `release.yml` 调用时运行。**注意：`ide.yml` 自身没有 `workflow_dispatch` 手动触发入口**；手动触发（带 `workflow_dispatch` 和 `publish` 输入项）的是发布工作流 `release.yml`，而 `release.yml` 的 `ide` 调用只在非候选空跑（`needs.prepare.outputs.candidate == ''`）时执行。另外，`ide.yml` 只在变更范围检测 `needs.changes.outputs.full == 'true'` 时构建安装包，相关代码改动后的 `dev` 构建通常会产出。
+
+产物有两类，保留时间不同：
+
+| 产物名 | 内容 | 保留期 |
+| --- | --- | --- |
+| `kiana-ide-package-<平台>` | 四个平台目录分别是 `linux-x86_64`、`macos-aarch64`、`macos-x86_64`、`windows-x86_64`；压缩包里是 `.deb` / `.dmg` / `.exe` 与同名 `.sha256` | 未单独指定 `retention-days`，走 GitHub 默认保留期（一般为 90 天；若仓库/组织管理员改过仓库级默认保留期设置，以设置值为准）。精确到期时间以下方命令输出的「到期」字段 `expires_at` 为准 |
+| `kiana-ide-ui-<平台>` | `ide/test-results/*.png` 界面测试截图（真实 IDE 界面截图，本页不伪造截图） | 工作流设了 `retention-days: 7`，只保留 **7 天** |
+
+GitHub 规定下载 Actions artifacts 必须登录 GitHub 账号（匿名浏览器直接下载会跳到登录页），已过期（`expired` 为 `true`）的产物也不能下载。用 GitHub CLI 查询当前所有未过期的 IDE 安装包产物及其到期时间（只读命令；用仓库级 `actions/artifacts` 端点加 `--paginate` 拉取全部分页，再按产物名前缀筛选，避免其他 CI/PR 工作流最近产生大量 artifact 把没过期的 IDE 安装包挤出前面几页而误判为没有构建）：
+
+```bash
+gh api --paginate 'repos/shirosoralumie648/kiana/actions/artifacts?per_page=100' --jq '.artifacts[] | select((.name | startswith("kiana-ide-package-")) and (.expired | not)) | "\(.name)\t到期 \(.expires_at)\t分支 \(.workflow_run.head_branch)\t提交 \(.workflow_run.head_sha[0:8])\thttps://github.com/shirosoralumie648/kiana/actions/runs/\(.workflow_run.id)"'
+```
+
+`ide.yml` 里安装包上传步骤在 `package` 任务中，受 `needs.changes.outputs.full == 'true'` 门控（见上段），所以并不是每次 `dev` 推送都会生成新的 `kiana-ide-package-*`；而 `kiana-ide-ui-*` 截图上传步骤写了 `if: always()`，即使某些构建/测试步骤未产出安装包也可能上传截图。GitHub REST API 只提供仓库级 artifacts 列表接口和单次运行（run）级 artifacts 列表接口，没有按工作流文件直接列产物的接口。上面命令用的是受支持的仓库级 `actions/artifacts` 接口（按创建时间倒序），带 `--paginate`（未加 `--slurp`），`gh api` 会对每一页 JSON 分别执行 `--jq` 过滤再合并打印行，因此分页不会漏掉第 2 页以后的未过期安装包；每行末尾同时打印 `workflow_run` 里的分支名、前 8 位提交 SHA 和 run ID，方便你确认是哪次构建（比如找 `dev` 分支、对应提交或某次 PR 构建的产物）。如果只想查某一次运行的产物（例如已知 run ID 的那次 `ide.yml` 构建），可以直接查该 run 的 artifacts 端点（也可用 `actions/workflows/ide.yml/runs` 先查 `ide.yml` 的运行列表拿 run ID）：
+
+```bash
+gh api --paginate 'repos/shirosoralumie648/kiana/actions/runs/{run_id}/artifacts?per_page=100' --jq '.artifacts[] | select(.expired | not) | "\(.name)\t到期 \(.expires_at)"'
+```
+
+若上面两条命令输出为空（第二条请先把 `{run_id}` 换成数字 run ID），说明默认保留期（通常 90 天，以 `expires_at` 为准）内没有未过期的 `kiana-ide-package-*` 产物，请打开上方工作流链接查看最近一次全量构建是否成功，或改用方式一、方式三。
+
+上面每行最后一个斜杠后面那串数字就是 `run_id`（它旁边的 `到期` 时间就是保留期截止点，超过这个时间 GitHub 会自动清理）。也可以在浏览器打开那行 URL 对应的 Actions 运行页面，登录后拉到页面最下方 **Artifacts** 区域点击 `kiana-ide-package-<平台>` 下载。用命令下载则把 `{run_id}` 换成这串数字、`{平台}` 换成上表的平台名（不要保留花括号）：
+
+```bash
+gh run download {run_id} -R shirosoralumie648/kiana -n kiana-ide-package-{平台}
+```
+
+下载得到的文件本身是一个 zip，先用 `unzip` 接上该 zip 文件名解压（macOS/Linux）或用 PowerShell `Expand-Archive`（Windows）解压，取出里面的 `.deb` / `.dmg` / `.exe` 与 `.sha256`，放到同一个空目录后再执行下面的校验和安装步骤。若仓库未登录或找不到未过期产物，请用方式三自行构建，或向维护者询问最新可下载的运行记录。
+
+### 方式三：自行从源码构建
+
+按 [ide/README.md](../../../ide/README.md) 的说明在本机准备 Rust、Node 和打包工具后直接构建出 `.deb` / `.dmg` / `.exe`，不依赖 Actions 产物的保留期。
 
 | 平台 | 安装包后缀 | 核对后安装 |
 | --- | --- | --- |
