@@ -52,10 +52,10 @@ fn preview_text(preview: RecallPreview) -> String {
     }
     let mut notes = Vec::new();
     for (scope, state) in &preview.summary_states {
-        if let Some(note) = summary_attachment_note(*scope, *state) {
-            if !notes.contains(&note) {
-                notes.push(note);
-            }
+        if let Some(note) = summary_attachment_note(*scope, *state)
+            && !notes.contains(&note)
+        {
+            notes.push(note);
         }
     }
     if !notes.is_empty() {
