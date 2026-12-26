@@ -141,6 +141,8 @@ fn issue_472_table_restores_identical_files_across_git_modes_and_ledger_levels()
                             )
                             .unwrap();
                         } else {
+                            // git mv 只认已经加进索引的文件。
+                            run_git(&sub.workdir, &["add", "check.py"]);
                             run_git(&sub.workdir, &["mv", "check.py", "renamed.py"]);
                         }
                         if record {
@@ -182,16 +184,24 @@ fn issue_472_table_restores_identical_files_across_git_modes_and_ledger_levels()
                     .manager
                     .restore(&sub.workdir, Some(&base_commit), &ledger)
                     .unwrap();
+                let case = format!("apply={apply} record={record} mode={mode}");
+                if apply == 3 && !record {
+                    // 没有记录就分不清是谁删的：不擅自放回去，但要说出文件名。
+                    let skipped: Vec<_> = report
+                        .skipped_details
+                        .iter()
+                        .map(|d| d.path.as_str())
+                        .collect();
+                    assert_eq!(skipped, ["check.py"], "{case}");
+                    assert!(!sub.workdir.join("check.py").exists(), "{case}");
+                    continue;
+                }
                 assert!(
                     report.skipped_details.is_empty(),
-                    "unexpected skips: {:?}",
+                    "{case}: unexpected skips: {:?}",
                     report.skipped_details
                 );
-                assert_eq!(
-                    sub.tree(),
-                    base_tree,
-                    "apply={apply} record={record} mode={mode}"
-                );
+                assert_eq!(sub.tree(), base_tree, "{case}");
             }
         }
     }

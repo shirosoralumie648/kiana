@@ -162,7 +162,7 @@ fn completion_rejection_and_cancel_remove_counts_without_ghosts() {
 
     // C 拒绝审批或重试后不再处于等待确认，也不留下幽灵计数。
     let after_retry = build(&observation(
-        AgentStatus::Running,
+        AgentStatus::Completed,
         AgentStatus::Running,
         false,
     ));

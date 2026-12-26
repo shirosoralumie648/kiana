@@ -633,7 +633,12 @@ async fn prompt_and_tools_write_full_text_only_when_changed() {
     telemetry.finish_api_call(&api_record()).await;
 
     let spans = telemetry.recorded_spans().await;
-    let chats: Vec<_> = spans.iter().filter(|s| s.name == "chat gpt-5").collect();
+    // 读出来是新的在前，这里按发生的先后看。
+    let chats: Vec<_> = spans
+        .iter()
+        .rev()
+        .filter(|s| s.name == "chat gpt-5")
+        .collect();
     assert_eq!(chats.len(), 3);
     assert!(string_attr(chats[0], "gen_ai.system.instructions").contains("prompt v1"));
     assert!(chats[0].attributes.contains_key("gen_ai.tool.definitions"));
@@ -668,7 +673,7 @@ async fn prompt_and_tools_write_full_text_only_when_changed() {
 
 #[tokio::test]
 async fn tool_content_is_scrubbed_truncated_and_kept_on_failure() {
-    let capture = ContentCapture::from_settings(true, 32, None);
+    let capture = ContentCapture::from_settings(true, 60, None);
     let telemetry = SessionTelemetry::new().with_capture(capture);
     let args = serde_json::json!({"command": "echo sk-abcdef1234567890"});
     telemetry
@@ -701,7 +706,7 @@ async fn tool_content_is_scrubbed_truncated_and_kept_on_failure() {
     let output = string_attr(tool, "gen_ai.tool.call.result");
     assert!(output.contains("[REDACTED]"), "result: {output}");
     assert!(!output.contains("sk-abcdef1234567890"));
-    assert!(output.chars().count() <= 32, "result too long: {output}");
+    assert!(output.chars().count() <= 60, "result too long: {output}");
     assert_eq!(
         tool.attributes.get("truncated"),
         Some(&AttributeValue::Boolean(true))

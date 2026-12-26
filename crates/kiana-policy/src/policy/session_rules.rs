@@ -393,7 +393,12 @@ mod tests {
     fn domain_grants_are_session_scoped_and_revocable() {
         let policy = PermissionPolicy::new(PermissionMode::Workspace, "/repo");
         let engine = PermissionEngine::new(policy.clone());
-        engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 42);
+        // 调用方给的说明就是用户在 /permissions 里看到的字，里面要带着网站名。
+        engine.record_session_network_domains(
+            vec!["registry.npmjs.org".into()],
+            "npm（registry.npmjs.org）".into(),
+            42,
+        );
         let rows = engine.session_network_domain_grants();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, vec!["registry.npmjs.org"]);
