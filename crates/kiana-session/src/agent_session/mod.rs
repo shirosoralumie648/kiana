@@ -774,6 +774,7 @@ mod core_model;
 mod extension_api;
 pub mod fallback_models;
 pub mod fast_mode;
+mod hook_health;
 mod hook_runtime;
 mod model_switch_quote;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};

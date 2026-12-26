@@ -56,7 +56,7 @@ chmod +x .kiana/hooks/guard.sh
 
 - 退出码 `0`：放行，stdout 按 JSON 或纯文本解析（见“输出与退出码”）。
 - 退出码 `2`：阻断本次工具调用，stderr 作为阻断原因返回给模型。
-- 其它退出码：只记警告，不改变决策。
+- 其它退出码：默认记警告并继续执行，但警告会显示在终端对话流和 `-p` 的 stderr 里，并在 `/hooks` 留下最近结果；设置 `onFailure: "block"` 时不执行工具并把原因交给模型。
 
 ### 一个给模型补充上下文的 hook
 
@@ -146,9 +146,19 @@ echo "exit=$?"
 | --- | --- | --- |
 | `if` | string | 在 `PreToolUse`、`PostToolUse`、`PostToolUseFailure` 和 `PermissionRequest` 的 matcher 之后进一步匹配。使用 `ToolName` 或 `ToolName(content)`，在内容中用 `\(`、`\)` 转义括号。Bash 和 PowerShell 支持 `:*` 前缀与 `*` 通配，文件工具支持规范化路径 glob |
 | `once` | bool | `true` 时，当前会话首次成功运行后停止执行该 handler。已批准的信任哈希仍可供后续会话使用 |
-| `statusMessage` | string | 运行时可显示的 TUI 状态文案 |
+| `statusMessage` | string | 运行时在 TUI 底部状态栏显示“正在等钩子 `<statusMessage>`”（未配置时显示事件名），钩子结束后恢复；正常结束不会留下对话提示 |
 | `enforcement` | string | `advisory`（默认）或 `enforcing`。`enforcing` 在执行或解析响应出错时阻断当前操作 |
-| `onFailure` / `on_failure` | string | `warn`（默认）或 `block`。`block` 在执行或解析响应出错时阻断当前操作。两种拼写同时存在时值须一致 |
+| `onFailure` / `on_failure` | string | `warn`（默认）或 `block`。`block` 在脚本不存在/无法启动、退出码非 0 非 2、超时、输出解析失败时阻断当前操作并把原因交给模型；默认 `warn` 仍执行操作但明确提示失败（`enforcement: "enforcing"` 同样按失败阻断处理）。两种拼写同时存在时值须一致 |
+
+### 钩子失败与启动检查
+
+- **失败不再静默**：command 钩子脚本不存在（shell 退出码 127）、脚本无法启动、退出码非 0 非 2（如退出码 1）、超时被杀或输出解析失败时：
+  - 终端界面（TUI）：在对话流对应步骤处显示一行警告，写清哪个事件下的哪个钩子（含命令）、为什么失败，以及“命令仍继续执行”还是“已按配置拦截本次操作并告知模型”。
+  - `-p`（纯文本与 `--output-format json`）：警告写到 stderr，不改 stdout 的最终文本或结果 JSON；`--output-format stream-json` 输出里带 `{"type":"hook_notification","level":"warning",...}` 事件。
+  - `stream-json` 的 `hook_notification` 消息文本包含来源、命令、失败原因与是否拦截；更细的退出码与结果类别在 `AgentSession::hook_audit_records()` 里。
+- **反复失败合并**：同一个钩子（同事件、同来源、同命令）连续失败时，界面把重复警告原地合并成一行并标注“连续失败 N 次”；`-p` 的 stderr 第一次写全文，同一回合后续失败最多在回合结束补一行汇总，连续失败 20 次也不刷屏。正常运行的钩子不多出任何持久提示。
+- **启动脚本检查**：会话构建钩子配置和 `/reload` 重建时，会对 command 里指向工作区/绝对路径的脚本文件做只读检查：文件不存在，或 Unix 下没有可执行权限且未通过解释器（如 `sh script.sh`）调用时，提醒会进入配置诊断（`settings_config_diagnostics()`），并在会话首次执行钩子时通过 `HookNotification` 警告投递一次，确保终端界面和 `-p` 用户看到。
+- **`/hooks` 最近结果**：`/hooks` 面板列出每个钩子的来源、处理器类型、命令摘要、启用状态，以及最近一次运行的结果（成功 / 拦截 / 失败类别与退出码 / 超时 / 启动失败）和耗时（毫秒或秒）；还没运行过的显示“尚未运行”。
 
 Command handler：
 
@@ -281,10 +291,10 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
 | --- | --- |
 | `0` | 解析 stdout：空 → 无动作；`{` 开头 → 按 JSON 契约解析；其它 → 纯文本（仅部分事件作为 `additionalContext`） |
 | `2` | 对事件表中的可阻断事件表示阻断；对 `PostToolUse` / `PostToolUseFailure` / `PermissionDenied` 把 stderr 作为模型反馈；其它事件只记警告 |
-| 其它数字 | 警告，决策保持原样 |
-| 被信号终止 | 警告 |
-| 超时 | 警告；kill 整个进程组（Unix） |
-| 启动失败 | 警告 |
+| 其它数字 | 警告并提示用户（默认命令仍执行；`onFailure: "block"` 时阻断并告知模型） |
+| 被信号终止 | 警告（默认命令仍执行；`onFailure: "block"` 时阻断） |
+| 超时 | 警告；kill 整个进程组（Unix）；默认命令仍执行，`onFailure: "block"` 时阻断 |
+| 启动失败 | 警告（默认命令仍执行；`onFailure: "block"` 时阻断） |
 
 退出码 2 时，stdout 里如果还有 JSON，其中的 `systemMessage`、`updatedInput`、`additionalContext` 等**非决策**字段仍会应用；对会产生阻断的事件，最终决策固定为 deny，避免同一个 hook 的 deny 被计数两次。
 
@@ -371,11 +381,13 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析。语
 
 ### 在当前终端里看什么
 
-在 Agent 输入 `/hooks` 查看钩子的配置来源、处理器和启用状态。策略允许时，可在面板中切换用户和项目钩子的总开关。逐条运行记录通过下述接口核对。
+在 Agent 输入 `/hooks` 查看每个钩子的配置来源、处理器类型、命令摘要、启用状态，以及最近一次运行的结果和耗时（未运行过显示“尚未运行”）。策略允许时，可在面板中切换用户和项目钩子的总开关。
+
+钩子运行期间底部状态栏会显示“正在等钩子 …”，结束后恢复。脚本缺失、退出码非 0 非 2、超时或启动失败时，警告直接出现在对话流里（重复失败合并计数）；`-p` 模式写到 stderr，`stream-json` 输出里也有 `hook_notification` 事件。
 
 ### 审计记录
 
-会话保留最近 256 条 hook 运行记录（内存环形缓冲），包含事件、来源、handler 类型、命令/URL 摘要、结果、退出码、HTTP 状态、耗时、是否 async 与警告。嵌入宿主或 SDK 可通过 `AgentSession::hook_audit_records()` 读取。当前没有 Kiana CLI 子命令或 Kiana 终端面板展示这些记录。
+会话保留最近 256 条 hook 运行记录（内存环形缓冲），包含事件、来源、handler 类型、命令/URL 摘要、结果、退出码、HTTP 状态、耗时、是否 async 与警告。嵌入宿主或 SDK 可通过 `AgentSession::hook_audit_records()` 读取；TUI 的 `/hooks` 面板直接用这些记录展示最近一次结果和耗时。
 
 ### 配置诊断
 
@@ -389,6 +401,7 @@ hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler�
 | 决策没有生效 | stdout 不是以 `{` 开头的合法 JSON；字段类型不对；`hookEventName` 与当前事件不一致；在非 `PreToolUse` 事件上设置 `permissionDecision` / `updatedInput` | 用上面的“手动验证”命令检查 stdout；对照 JSON 契约 |
 | 工具被意外阻断 | 某个 matcher 组以退出码 2 结束；stderr 就是原因 | 检查所有匹配的 hook；临时把 matcher 收窄 |
 | 出现 `timed out` 警告 | `timeout` 太小或脚本卡住 | 调大 `timeout`（最大 3600 秒）；确认脚本不等待交互输入 |
+| hook 脚本报错、路径写错或超时，但命令照样执行 | `onFailure` 默认为 `warn`（只警告不阻断） | 现在会在终端对话和 `-p` stderr 直接看到失败原因；若希望失败即不执行，给该 handler 配 `"onFailure": "block"` |
 | 上下文没有注入 | 该事件不接受 `additionalContext`；纯文本 stdout 在该事件只进审计 | 改用接受上下文的事件，或使用 `hookSpecificOutput.additionalContext` |
 | 修改 hooks 后不生效 | 会话的 watcher 还未应用该设置文件变化 | 等 Agent 空闲后执行 `/reload`，再用 `/hooks` 检查来源和状态 |
 

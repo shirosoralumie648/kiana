@@ -231,6 +231,15 @@ impl Feed {
                     ));
                 }
             }
+            Entry::HookNotice { body, .. } => {
+                for (i, line) in wrap(body, w.saturating_sub(4)).into_iter().enumerate() {
+                    lines.push(format!(
+                        " {}  {}",
+                        t.ink(Red, if i == 0 { "!" } else { " " }),
+                        t.ink(Red, &line)
+                    ));
+                }
+            }
             Entry::Thinking(thought) => return thought.lines(t, w),
             Entry::Group(group) => {
                 let arrow = if self.open(id) { "▾" } else { "▸" };
