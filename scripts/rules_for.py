@@ -24,9 +24,9 @@ LINK_TAIL = re.compile(r"（\[细则\]\([^)]+\)）$")
 
 
 def breadth(files, patterns):
-    """Narrow patterns first: they say most about this particular change."""
+    """Narrow patterns first: a concrete directory or file beats a broad subtree."""
     hit = [p for p in patterns if any(devloop.matches(f, [p]) for f in files)]
-    return min((-len(p.split("*")[0]), p) for p in hit) if hit else None
+    return min((-len(p.split("*")[0].rstrip("*")), -len(p.replace("*", "")), p) for p in hit) if hit else None
 
 
 def relevant(files, items):
@@ -53,11 +53,13 @@ def fit(sections, limit=LIMIT, pinned=()):
         return text + (f"\n（还有 {dropped} 条范围更宽的没列，见 docs/wiki/maintainer/rules.md）" if dropped else "")
 
     while len(render().encode("utf-8")) > limit:
-        choices = [(len(lines), i) for i, (_, lines) in enumerate(sections)
-                   if any(not is_pinned(line) for line in lines)]
-        if not choices:
+        droppable = [(sum(1 for line in lines if not is_pinned(line)), i)
+                     for i, (_, lines) in enumerate(sections)]
+        droppable = [(n, i) for n, i in droppable if n]
+        if not droppable:
             break
-        lines = sections[max(choices)[1]][1]
+        room = [(n, i) for n, i in droppable if n > 1]
+        lines = sections[max(room or droppable, key=lambda pair: (pair[0], -pair[1]))[1]][1]
         lines.pop(max(i for i, line in enumerate(lines) if not is_pinned(line)))
         dropped += 1
     return render()

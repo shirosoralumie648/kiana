@@ -41,6 +41,32 @@ def duplicates(items):
         seen.add(item)
 
 
+def heading_anchors(text):
+    found = set()
+    for line in text.splitlines():
+        heading = re.match(r"^ {0,3}#{1,6}\s+(.+)", line)
+        if heading:
+            title = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", heading[1])
+            found.add(re.sub(r"[^\w -]", "", title.lower()).strip().replace(" ", "-"))
+    return found
+
+
+def guide_link_errors(root):
+    """Links and docs/ paths in AGENTS.md must point at real pages and headings."""
+    text = (root / "AGENTS.md").read_text(encoding="utf-8")
+    targets = re.findall(r"\]\(([^)\s]+)\)", text)
+    targets += [p for p in re.findall(r"`(docs/[^`\s]+)`", text) if "…" not in p and not p.endswith("/")]
+    for target in dict.fromkeys(targets):
+        if "://" in target or target.startswith("#"):
+            continue
+        url, _, fragment = target.partition("#")
+        linked = (root / url).resolve() if url else root / "AGENTS.md"
+        if not linked.is_file() or not linked.is_relative_to(root.resolve()):
+            yield f"AGENTS.md：链接或路径 {target} 不存在"
+        elif fragment and linked.suffix == ".md" and fragment not in heading_anchors(linked.read_text(encoding="utf-8")):
+            yield f"AGENTS.md：链接 {target} 指向的标题不存在"
+
+
 def guide_errors(root):
     text = (root / "AGENTS.md").read_text(encoding="utf-8")
     lines, size = len(text.splitlines()), len(text.encode("utf-8"))
@@ -49,6 +75,7 @@ def guide_errors(root):
                "把细节移到规则表或 Wiki，这里只留每次都要看的")
     if (root / "CLAUDE.md").read_text(encoding="utf-8").strip() != "@AGENTS.md":
         yield "CLAUDE.md：只能写一行 @AGENTS.md。规则写进 AGENTS.md，不要两份"
+    yield from guide_link_errors(root)
 
 
 def commit_exists(name, root):
