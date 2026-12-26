@@ -79,6 +79,8 @@ def _stub_harbor_modules() -> dict[str, types.ModuleType]:
             self.logs_dir = Path(logs_dir)
             self.model_name = model_name
             self.extra_env = {}
+            self.mcp_servers = list(kwargs.get("mcp_servers") or [])
+            self._web_tools_disabled_by_policy = False
             self.model_connection = types.SimpleNamespace(
                 model_id="test-model",
                 model_api_format=ModelApiFormat.ANTHROPIC_MESSAGES,

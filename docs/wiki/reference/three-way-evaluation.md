@@ -224,7 +224,7 @@ reason: work_analysis_not_supplied
 | `evals/tools/formal_efficiency.py` | `--report`、`--usage`（默认 `/data/kiana-evals/reports/formal-900-usage.json`）、`--json`、`--markdown` | `--report`、`--json`、`--markdown`（注意 `--markdown` **必填**） | 输入输出必须互不相同（退出 2）；`usage['source_report_sha256']` 必须等于 `--report` 文件字节 SHA-256，否则报 `usage belongs to a different primary snapshot` 退出 2 |
 | `evals/tools/engineering_results.py` | `--report`（默认 `/data/kiana-evals/reports/formal-900-live.json`）、`--json`、`--markdown` | `--json`、`--markdown` | 它的 `main` 汇总的是 **108 席主工程账本**（不是 360 Work）；它的 `DIMENSIONS` 常量给 4 个保留项目评分维度用，被 `analyze.py` 引用 |
 | `evals/suites/engineering/heldout/ablation/analyze.py` | `--data-root`（默认 `/data/kiana-evals`）、`--json`、`--markdown` | `--json`、`--markdown` | 先 `build()` 再查输出路径保护；两个输出相同或落在 `{data/runs, data/datasets, data/counterfactuals, data/wiretap, register.HERE, trace_root}` 内 `cli.error` 退出 2；`claimed==0 and terminal_receipts==0` 时打印跳过提示、退出 0 且**不写文件**（旧文件不动）；否则原子写两个文件并打印 `<claimed> claimed, <terminal_receipts> terminal receipts / 360` 退出 0；`build`/`protocol` 异常未捕获退出 1 |
-| `evals/tools/run_differential_harbor.py` | 必填 `--dataset DATASET` 与 `--run-id RUN_ID`（`--dataset` 为本地 Harbor 数据集目录）；`--data-root`（默认 `/data/kiana-evals`）、`--agents`、`--model`、`--env-file`、`--upstream-gateway`、`--wiretap-bind`、`--wiretap-container-url`、`--api-key-name`、`--codex-api-key-name`、`--codex-api-format`、`--eval-tier`（`short`/`task`，默认 `short`）、`--max-cost-usd`、`--k`、`--concurrency`、`--batch-size`、`--timeout-multiplier`、`--reasoning-effort`、`--max-turns`、`--limit`、`--task`（可重复）、`--min-root-gib`、`--min-data-gib`、`--dry-run`、`--prune-images-each-batch`（已弃用占位 flag） | `--dataset`、`--run-id`（见 `--help` usage 行） | `--dry-run` 只打印 `[dry-run:<product>] ...` 计划命令、不调用模型，但在返回前就会在 `<data-root>/runs/<run_id>` 下建 `jobs`、`wiretap`、`triage` 目录；非 dry-run 会执行 Harbor 付费评测，triage 子进程失败时抛 `CalledProcessError` 并以非零码退出；`--eval-tier task` 要求每道题的 `task.toml` 有 `[agent] timeout_sec`，`--max-cost-usd` 必须为正数，成绩按 `eval_tier` 分表 |
+| `evals/tools/run_differential_harbor.py` | 必填 `--dataset DATASET` 与 `--run-id RUN_ID`（`--dataset` 为本地 Harbor 数据集目录）；`--data-root`（默认 `/data/kiana-evals`）、`--agents`、`--model`、`--env-file`、`--upstream-gateway`、`--wiretap-bind`、`--wiretap-container-url`、`--api-key-name`、`--codex-api-key-name`、`--codex-api-format`、`--eval-tier`（`short`/`task`，默认 `short`）、`--max-cost-usd`、`--k`、`--concurrency`、`--batch-size`、`--timeout-multiplier`、`--reasoning-effort`、`--max-turns`、`--limit`、`--task`（可重复）、`--min-root-gib`、`--min-data-gib`、`--dry-run`、`--mcp-only-tools`、`--prune-images-each-batch`（已弃用占位 flag） | `--dataset`、`--run-id`（见 `--help` usage 行） | `--dry-run` 只打印 `[dry-run:<product>] ...` 计划命令、不调用模型，但在返回前就会在 `<data-root>/runs/<run_id>` 下建 `jobs`、`wiretap`、`triage` 目录；非 dry-run 会执行 Harbor 付费评测，triage 子进程失败时抛 `CalledProcessError` 并以非零码退出；`--eval-tier task` 要求每道题的 `task.toml` 有 `[agent] timeout_sec`，`--max-cost-usd` 必须为正数，成绩按 `eval_tier` 分表 |
 
 最容易搞混的参数名对照（复制命令前先核对）：
 
@@ -1085,7 +1085,7 @@ PY
 | 闭包内路径 | 内容 SHA-256 |
 | --- | --- |
 | `evals/tools/three_way_final.py` | `5fa6530a40f13422b28b5477a542fffe4404dcc92fdac8a938a8146e1b2fd95d` |
-| `evals/tools/harbor_receipts.py` | `dc302f77d6e704e5e0ef42aa0cb933b56337a43d1f3a2ad253f9d4e8c86f7dc4` |
+| `evals/tools/harbor_receipts.py` | `c47ad32ddd9f6047fee9ecf9faf26d9d6dc9d4fcaffc6707ab2030e7a2cbcd4f` |
 | `evals/tools/formal_report.py` | `b45665f736b259beed595b462624b10b57ba0b540cfe8e46d625163b354bb0c5` |
 | `evals/tools/compare_formal.py` | `c4bd5f5c144753e15fda05df3551e1521b22969cdc2ccef058e889e800134bd6` |
 | `evals/tools/seal_formal.py` | `f1b23f557ee56bf0b889a6ad3f0a18906a45f7456f7fa15f76865c775c95f9e4` |
@@ -1248,7 +1248,7 @@ kiana pass_at_1 = 0.0
 
 **状态映射与分母规则（源码 `harbor_receipts.py` / `triage_engine.py`）**：
 
-- `harbor_receipts.terminal_status` 异常类型映射：`AgentTimeoutError` → `agent_timeout`；`VerifierTimeoutError` / `EnvironmentStartTimeoutError` → `infra_error`；`NonZeroAgentExitCodeError` / `AgentSafetyRefusalError` → `product_error`；其他真值异常 → `unclassified_error`。注意普通 `TimeoutError` 若不在上述特判里，会落入 `unclassified_error`。
+- `harbor_receipts.terminal_status` 异常类型映射：`AgentTimeoutError` → `agent_timeout`；`VerifierTimeoutError` / `EnvironmentStartTimeoutError` / `McpInfrastructureError` → `infra_error`；`NonZeroAgentExitCodeError` / `AgentSafetyRefusalError` → `product_error`；其他真值异常 → `unclassified_error`。注意普通 `TimeoutError` 若不在上述特判里，会落入 `unclassified_error`。
 - `termination_reason` 映射：属于 cap/budget 名称 → `budget_exhausted`；`startup_error` / 以 `nonzero_exit_` 开头 / 以 `error_` 开头 → `product_error`；非 `completed`、`success` 或非 `None` 的其他值 → `unclassified_error`。
 - `discover_trials` 映射到 outcome `status`：状态为 `budget_exhausted` / `product_error` / `agent_timeout` → `AgentFailed`；`infra_error` → `InfraError`；非 `completed` 或 `reward is None` → `Invalid`；`reward == 1.0` → `Passed`；其余 → `AgentFailed`。普通 `TimeoutError` 被归为 `unclassified_error` 进而归到 `Invalid`（会被踢出有效试次分母）。
 - 因此 `pass_at_1 = passed / valid_trials`（分母是有效试次数）与原生账本 `success_rate_lower_bound = passed / 900`（分母是 900 计划席）口径不同，不能混比。
@@ -1360,6 +1360,19 @@ kiana pass_at_1 = 0.0
 | `work_input_unreadable` / `primary_input_unreadable` | 非 `GateError` 的底层异常（例如文件读不了、JSON 语法损坏、`KeyError`/`TypeError` 等结构不符合预期）被兜底捕获转成固定 reason（保证 stdout 不泄露数字和路径） | 用 `python3 -B -m json.tool <文件>` 等只读方式检查具体文件是否合法 JSON、结构是否完整，确认磁盘读取权限 |
 
 补充两条退出码 `2` 的说明：`verify_evidence.py --draws 1`（小于 2）或漏传 `--data-root` 时由 argparse 报错并以退出码 **2** 结束（stderr 打 `usage:` / `error:`，stdout 为空）；顶层发生意外环境异常（例如 `--repo` 指错目录导致找不到 `evals/tools` 下模块而 `ImportError`）时，脚本捕获后往 stderr 打 `参数或环境错误：...` 并返回退出码 **2**。这两种 `2` 与核验失败的 `3` 要分清。
+
+## 14. Harbor 适配器 MCP 支持（#480）
+
+（#480，最后核对 2026-12-26）
+
+`evals/adapters/harbor/kiana_agent.py` 的 `KianaAgent` 声明 `mcp_servers=True` 与 `mcp_http_headers=True`，接受 Harbor 从题目配置（`environment.mcp_servers` 与 `agent.mcp_servers` 按名称合并）传入的 MCP 服务器：
+
+- 题目带服务器时，适配器把服务器写入本次运行专用的用户级 `<KIANA_CODING_AGENT_DIR>/mcp.json`（`{"mcpServers": {...}}`），支持 `stdio` 与 `streamable-http`（Harbor 的 `http` 归一为 `streamable-http`，`sse` 按基础设施错误拒绝）。每个条目固定 `"exposure": "direct"`；HTTP 头值使用 Harbor 生成的 `${VAR}` 引用，并把解析后的环境变量注入预检和主运行环境。
+- 带服务器时不再传 `--no-extensions` 与 `--no-mcp`；改用 `settings.json` 的 `extensions` 负向名单逐个关掉其他内建扩展（`llama.cpp`、`codemode`、`tool-search`、`ide-tools`、`git-tools`、`internal-docs`），保留 `mcp`，同时用 `--exclude-tools web_search,web_fetch` 关掉联网工具，保证两次运行带的工具一样。题目不带服务器时启动参数与之前逐字相同，旧成绩仍可比。
+- 开跑前执行 `kiana mcp list --json` 检查每个服务器是否连上、暴露方式是否为 `direct` 以及工具数量；任何服务器连不上、缺失或状态不对都抛 `McpInfrastructureError`，不执行主运行命令（不产生模型请求），`harbor_receipts.py` 把该异常映射为 `infra_error`。
+- `KIANA_MCP_ONLY_TOOLS=1`（`run_differential_harbor.py --mcp-only-tools`）追加 `--no-builtin-tools`，只保留扩展/MCP 工具，关掉读写文件和 bash 等内建工具。
+- 题目断网（Harbor 的 `network_mode != public`）时，Harbor 调用 `set_web_tools_disabled(True, ...)`，适配器记录该策略并写入 metadata；联网工具已被排除。
+- 带服务器时，metadata、`diagnostics.json`、`session.json` 步骤记录与 `harbor_receipts.py` 回执记录 `mcp_exposure`、`mcp_server_count`、`mcp_tool_count`、`mcp_only_tools`、`mcp_servers`（每个服务器的状态、工具名与模型可见名）和 `web_tools_disabled_by_policy`；预检失败时另有 `mcp_error`。`run_differential_harbor.py` 的 manifest 记录 `mcp_exposure`、`mcp_only_tools` 与每道题的 `task_mcp_servers`。默认暴露方式（#432）的对照另行安排。
 
 ---
 

@@ -123,6 +123,41 @@ def read_task_timeout(dataset: Path, task: str) -> int | float | None:
     return int(numeric) if numeric.is_integer() else numeric
 
 
+def read_task_mcp_servers(dataset: Path, task: str) -> list[dict[str, object]]:
+    """读取任务自带的 MCP 服务器名单（只记名称和传输方式，不落 URL/凭据）。"""
+    path = dataset / task / "task.toml"
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    merged: dict[str, dict[str, object]] = {}
+    for section_name in ("environment", "agent"):
+        section = data.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        servers = section.get("mcp_servers")
+        if not isinstance(servers, list):
+            continue
+        for entry in servers:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            transport = entry.get("transport")
+            if isinstance(transport, str):
+                transport = transport.strip().lower()
+                if transport == "http":
+                    transport = "streamable-http"
+            elif isinstance(entry.get("command"), str) and entry.get("command"):
+                transport = "stdio"
+            else:
+                # Harbor 的 MCPServerConfig 缺省 transport 是 legacy sse。
+                transport = "sse"
+            merged[name] = {"name": name, "transport": transport}
+    return list(merged.values())
+
+
 def _format_timeout(value: int | float) -> str:
     numeric = float(value)
     return str(int(numeric)) if numeric.is_integer() else format(numeric, "g")
@@ -148,6 +183,7 @@ def build_harbor_cmd(
     task_timeout_sec: int | float | None = None,
     max_cost_usd: float | None = None,
     wiretap_dir: Path | None = None,
+    mcp_only_tools: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
     for proxy_var in ("ALL_PROXY", "all_proxy"):
@@ -201,6 +237,10 @@ def build_harbor_cmd(
             env["KIANA_MAX_COST_USD"] = str(max_cost_usd)
         if wiretap_dir is not None:
             env["KIANA_WIRETAP_DIR"] = str(wiretap_dir)
+        if mcp_only_tools:
+            env["KIANA_MCP_ONLY_TOOLS"] = "1"
+        else:
+            env.pop("KIANA_MCP_ONLY_TOOLS", None)
         cmd.extend(
             [
                 "-a",
@@ -286,6 +326,11 @@ def main() -> int:
         default=None,
         help="Optional Kiana cost budget in USD (--max-cost-usd); stop cleanly when reached",
     )
+    parser.add_argument(
+        "--mcp-only-tools",
+        action="store_true",
+        help="Kiana 带 MCP 时只保留 MCP 工具，关掉内建读写文件和 bash",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Optional max number of tasks")
     parser.add_argument("--task", action="append", default=[], help="Explicit task name (repeatable)")
     parser.add_argument("--prune-images-each-batch", action="store_true", help="Deprecated compatibility flag (no effect)")
@@ -351,6 +396,7 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
     if not tasks:
         raise RuntimeError(f"No Harbor tasks discovered under {dataset}")
     task_timeouts = {task: read_task_timeout(dataset, task) for task in tasks}
+    task_mcp_servers = {task: read_task_mcp_servers(dataset, task) for task in tasks}
     if args.eval_tier == "task" and "kiana" in agents:
         missing_timeouts = [task for task in tasks if task_timeouts[task] is None]
         if missing_timeouts:
@@ -395,6 +441,9 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
         "eval_tier": args.eval_tier,
         "max_cost_usd": args.max_cost_usd,
         "task_timeouts": task_timeouts,
+        "task_mcp_servers": task_mcp_servers,
+        "mcp_exposure": "direct",
+        "mcp_only_tools": bool(args.mcp_only_tools),
         "max_turns": args.max_turns,
         "timeout_multiplier": args.timeout_multiplier,
         "codex_api_format": args.codex_api_format,
@@ -427,6 +476,7 @@ def run_locked(args, parser, dataset: Path, data_root: Path, run_root: Path, loc
             task_timeout_sec=task_timeouts.get(trial["task"]),
             max_cost_usd=args.max_cost_usd,
             wiretap_dir=wiretap_root,
+            mcp_only_tools=args.mcp_only_tools,
         )
 
     def report():
