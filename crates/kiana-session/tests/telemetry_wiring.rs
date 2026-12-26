@@ -221,3 +221,67 @@ async fn bash_children_receive_the_session_traceparent() {
     })
     .await;
 }
+
+/// bash 子进程的 `TRACEPARENT` 必须指向本次 `execute_tool` span（不是根 span），
+/// 且 `execute_tool` 的结束时间落在工具真实执行区间内。
+#[tokio::test]
+async fn bash_traceparent_uses_the_tool_span_id() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            bash_step(r#"printf '%s' "$TRACEPARENT""#),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("trace".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let result = get_tool_result(&harness, "bash");
+        let text = get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
+            kiana_ai::types::Message::ToolResult(result),
+        ));
+        let traceparent = text.trim();
+        let parts: Vec<&str> = traceparent.split('-').collect();
+        assert_eq!(parts.len(), 4, "not a W3C traceparent: {text}");
+
+        let stored = telemetry.recorded_spans().await;
+        let tool = stored
+            .iter()
+            .find(|span| span.name.starts_with("execute_tool"))
+            .expect("tool span");
+        let root = stored
+            .iter()
+            .find(|span| span.name.starts_with("invoke_agent"))
+            .expect("root span");
+        assert_eq!(
+            parts[1],
+            kiana_telemetry::otel::derive_trace_id(&tool.trace_id)
+        );
+        assert_eq!(
+            parts[2],
+            kiana_telemetry::otel::derive_span_id(&tool.id),
+            "TRACEPARENT span id must be the execute_tool span id"
+        );
+        assert_ne!(
+            parts[2],
+            kiana_telemetry::otel::derive_span_id(&root.id),
+            "TRACEPARENT span id must not be the run root span id"
+        );
+        assert!(
+            tool.ended_ms.is_some(),
+            "tool span must be settled on normal completion"
+        );
+        harness.cleanup();
+    })
+    .await;
+}

@@ -180,8 +180,7 @@ impl Core {
         let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
         let subagent_stream_is_builtin =
             Arc::new(std::sync::atomic::AtomicBool::new(builtin_stream_function));
-        let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
-            Arc::new(Mutex::new(None));
+        let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
         let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> =
             Arc::new(Mutex::new(Vec::new()));
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
@@ -197,9 +196,11 @@ impl Core {
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
+        let (telemetry, export_enabled, log_sink) =
+            telemetry_init::create(&settings, telemetry_override);
         let fast_stream =
             fast_mode::wrap_stream(Arc::clone(&original_stream), Arc::clone(&self_ref));
-        let standard_stream_function = wrap_stream_with_session_policy(
+        let policy_stream = wrap_stream_with_session_policy(
             reject_cancelled_stream(fast_stream),
             !builtin_stream_function,
             Arc::clone(&pending_stream_error),
@@ -208,6 +209,7 @@ impl Core {
             Arc::clone(&last_context_error),
             Arc::clone(&self_ref),
         );
+        let standard_stream_function = telemetry_stream::wrap(policy_stream, &telemetry);
         agent.set_stream_function(Arc::clone(&standard_stream_function));
         // P2-C：宿主在构造后直接调用 `Agent::set_stream_function` 时，Agent 级守卫会把
         // 新函数重新包进同一套包装；否则替换流函数就绕过了 dispatch attestation。
@@ -407,8 +409,6 @@ impl Core {
             diagnostics: config_diagnostics,
         };
 
-        let (telemetry, export_enabled, log_sink) =
-            telemetry_init::create(&settings, telemetry_override);
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
         Ok(Core {

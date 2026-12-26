@@ -31,6 +31,9 @@
 //! `flush()` 把内部记录（若有内存 store）转交给可选的 [`OtlpExporter`] 并导出；导出失败
 //! 只体现在 [`ExportOutcome`] 里，不影响调用方。
 
+mod lifecycle;
+mod records;
+mod timing;
 mod turn;
 
 use std::sync::{Arc, Mutex};
@@ -177,6 +180,8 @@ pub struct SessionSpan {
     span: Arc<dyn TelemetrySpan>,
     finish: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
+    completed: bool,
+    shift: Option<Arc<timing::TimeShiftState>>,
 }
 
 impl std::fmt::Debug for SessionSpan {
@@ -204,6 +209,28 @@ impl SessionSpan {
         start_span_on(context, name.into(), attributes).await
     }
 
+    /// 同步标记 span 因取消或进程退出而未完成即关闭。
+    pub fn mark_interrupted(&self) {
+        let mut attributes = SpanAttributes::new();
+        attributes.insert(
+            "kiana.span.interrupted".into(),
+            AttributeValue::Boolean(true),
+        );
+        self.span.set_attributes(attributes);
+        self.span.set_status(SpanStatus::Error {
+            error: Some(StatusError {
+                name: "interrupted".into(),
+                message: "span closed before completion".into(),
+            }),
+        });
+    }
+
+    /// 标记中断并结算 span。
+    pub async fn finish_interrupted(mut self) {
+        self.mark_interrupted();
+        self.finish_inner().await;
+    }
+
     /// 标记 span 失败并结算。
     pub async fn finish_with_error(mut self, error_type: &str, message: &str) {
         self.span.set_status(SpanStatus::Error {
@@ -221,6 +248,10 @@ impl SessionSpan {
     }
 
     async fn finish_inner(&mut self) {
+        self.completed = true;
+        if let Some(shift) = &self.shift {
+            shift.mark_settled();
+        }
         if let Some(sender) = self.finish.take() {
             let _ = sender.send(());
         }
@@ -232,6 +263,9 @@ impl SessionSpan {
 
 impl Drop for SessionSpan {
     fn drop(&mut self) {
+        if !self.completed {
+            self.mark_interrupted();
+        }
         if let Some(sender) = self.finish.take() {
             let _ = sender.send(());
         }
@@ -248,17 +282,18 @@ async fn start_span_on(
         attributes: Some(attributes),
         links: None,
     };
+    let shift = timing::current_time_window();
+    let task_shift = shift.clone();
     let (span_tx, span_rx) = oneshot::channel();
     let (finish_tx, finish_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
-        let _ = context
-            .start_span_typed(options, move |span| {
-                Box::pin(async move {
-                    let _ = span_tx.send(span);
-                    let _ = finish_rx.await;
-                })
+        let run = context.start_span_typed(options, move |span| {
+            Box::pin(async move {
+                let _ = span_tx.send(span);
+                let _ = finish_rx.await;
             })
-            .await;
+        });
+        timing::in_time_window(task_shift, run).await
     });
     let span = span_rx
         .await
@@ -267,6 +302,8 @@ async fn start_span_on(
         span,
         finish: Some(finish_tx),
         join: Some(join),
+        completed: false,
+        shift,
     })
 }
 
@@ -293,6 +330,7 @@ pub struct SessionTelemetry {
     active_turn: Mutex<Option<Arc<dyn TelemetrySpan>>>,
     /// 当前 run 的 W3C trace context（bash `TRACEPARENT`、日志关联）。
     trace_context: Mutex<Option<kiana_telemetry::w3c::TraceContext>>,
+    pub(crate) lifecycle: Mutex<lifecycle::LifecycleState>,
     /// Shares the default memory context or buffers logs for a custom context.
     log_buffer: InMemoryTelemetryContext,
 }
@@ -316,7 +354,9 @@ impl Default for SessionTelemetry {
 impl SessionTelemetry {
     /// 新建：内存 context + 环境变量决定的内容捕获开关。
     pub fn new() -> Self {
-        let memory = Arc::new(InMemoryTelemetryContext::new());
+        let memory = Arc::new(InMemoryTelemetryContext::with_clock(Arc::new(
+            timing::BackfillClock,
+        )));
         SessionTelemetry {
             context: memory.clone(),
             memory: Some(memory.clone()),
@@ -327,6 +367,7 @@ impl SessionTelemetry {
             active_root: Mutex::new(None),
             active_turn: Mutex::new(None),
             trace_context: Mutex::new(None),
+            lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
             log_buffer: memory.as_ref().clone(),
         }
     }
@@ -343,6 +384,7 @@ impl SessionTelemetry {
             active_root: Mutex::new(None),
             active_turn: Mutex::new(None),
             trace_context: Mutex::new(None),
+            lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
             log_buffer: InMemoryTelemetryContext::new(),
         }
     }
@@ -485,6 +527,9 @@ impl SessionTelemetry {
 
     /// W3C context for the run root, using the same IDs as its exported span.
     pub fn current_trace_context(&self) -> Option<kiana_telemetry::w3c::TraceContext> {
+        if let Some(tool_context) = self.tool_trace_context() {
+            return Some(tool_context);
+        }
         self.trace_context
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -506,7 +551,7 @@ impl SessionTelemetry {
     }
 
     /// 以当前 turn/run 为父启动 span；没有活动 run 时是根 span。
-    async fn start_session_span(
+    pub(crate) async fn start_session_span(
         &self,
         name: String,
         attributes: SpanAttributes,
@@ -531,6 +576,7 @@ impl SessionTelemetry {
             .trace_context
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.clear_open_state();
     }
 
     /// Record a structured log with the current turn or run span as its parent.
@@ -578,7 +624,13 @@ impl SessionTelemetry {
         self.context.metrics()
     }
 
-    fn record_histogram(&self, name: &str, unit: &str, value: f64, attributes: SpanAttributes) {
+    pub(crate) fn record_histogram(
+        &self,
+        name: &str,
+        unit: &str,
+        value: f64,
+        attributes: SpanAttributes,
+    ) {
         let Some(metrics) = self.metrics() else {
             return;
         };
@@ -595,7 +647,7 @@ impl SessionTelemetry {
         histogram.record(value, Some(attributes), None);
     }
 
-    fn record_counter(&self, name: &str, value: f64, attributes: SpanAttributes) {
+    pub(crate) fn record_counter(&self, name: &str, value: f64, attributes: SpanAttributes) {
         let Some(metrics) = self.metrics() else {
             return;
         };
@@ -622,133 +674,9 @@ impl SessionTelemetry {
         Ok(())
     }
 
-    /// 记录一次 API 调用：span `chat <model>` + 延迟/token/cost 指标。
+    /// 记录一次 API 调用（无已打开 span 时按 duration 回填窗口收尾）。
     pub async fn record_api_call(&self, record: &ApiCallRecord) -> Result<(), TelemetryError> {
-        // 结构化日志与 span 同源（trace id 由 current_trace_context 提供）。
-        {
-            let mut attributes = SpanAttributes::new();
-            attributes.insert(
-                "gen_ai.provider.name".into(),
-                AttributeValue::String(record.provider.clone()),
-            );
-            attributes.insert(
-                "gen_ai.request.model".into(),
-                AttributeValue::String(record.model.clone()),
-            );
-            attributes.insert(
-                "kiana.api.duration_ms".into(),
-                AttributeValue::Number(record.duration_ms),
-            );
-            self.record_log(
-                SeverityNumber::Info,
-                "INFO",
-                format!("chat {}", record.model),
-                attributes,
-            );
-        }
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "gen_ai.operation.name".into(),
-            AttributeValue::String("chat".into()),
-        );
-        attributes.insert(
-            "gen_ai.provider.name".into(),
-            AttributeValue::String(record.provider.clone()),
-        );
-        attributes.insert(
-            "gen_ai.request.model".into(),
-            AttributeValue::String(record.model.clone()),
-        );
-        if let Some(response_model) = &record.response_model {
-            attributes.insert(
-                "gen_ai.response.model".into(),
-                AttributeValue::String(response_model.clone()),
-            );
-        }
-        if let Some(stop_reason) = &record.stop_reason {
-            attributes.insert(
-                "gen_ai.response.finish_reasons".into(),
-                AttributeValue::String(stop_reason.clone()),
-            );
-        }
-        attributes.insert(
-            "gen_ai.usage.input_tokens".into(),
-            AttributeValue::Number(record.usage.input as f64),
-        );
-        attributes.insert(
-            "gen_ai.usage.output_tokens".into(),
-            AttributeValue::Number(record.usage.output as f64),
-        );
-        attributes.insert(
-            "gen_ai.usage.cache_read.input_tokens".into(),
-            AttributeValue::Number(record.usage.cache_read as f64),
-        );
-        attributes.insert(
-            "gen_ai.usage.cache_creation.input_tokens".into(),
-            AttributeValue::Number(record.usage.cache_write as f64),
-        );
-        attributes.insert(
-            "kiana.api.duration_ms".into(),
-            AttributeValue::Number(record.duration_ms),
-        );
-        if let Some(cost_source) = &record.cost_source {
-            attributes.insert(
-                "kiana.cost.source".into(),
-                AttributeValue::String(cost_source.clone()),
-            );
-        }
-        if let Some(ttft) = record.ttft_ms {
-            attributes.insert("kiana.api.ttft_ms".into(), AttributeValue::Number(ttft));
-        }
-        if let Some(ttfm) = record.ttfm_ms {
-            attributes.insert("kiana.api.ttfm_ms".into(), AttributeValue::Number(ttfm));
-        }
-        let span = self
-            .start_session_span(format!("chat {}", record.model), attributes)
-            .await?;
-
-        self.record_histogram(
-            names::API_CALL_DURATION_MS,
-            "ms",
-            record.duration_ms,
-            SpanAttributes::new(),
-        );
-        for (token_type, value) in [
-            ("input", record.usage.input),
-            ("output", record.usage.output),
-            ("cache_read", record.usage.cache_read),
-            ("cache_write", record.usage.cache_write),
-        ] {
-            let mut attributes = SpanAttributes::new();
-            attributes.insert(
-                "type".into(),
-                AttributeValue::String(token_type.to_string()),
-            );
-            self.record_counter(names::API_CALL_TOKENS, value as f64, attributes);
-        }
-        if record.usage.cost.total != 0.0 || record.cost_source.is_some() {
-            let mut attributes = SpanAttributes::new();
-            attributes.insert(
-                "cost_source".into(),
-                AttributeValue::String(
-                    record
-                        .cost_source
-                        .clone()
-                        .unwrap_or_else(|| "unknown".to_string()),
-                ),
-            );
-            self.record_counter(
-                names::API_CALL_COST_USD,
-                record.usage.cost.total,
-                attributes,
-            );
-        }
-        if let Some(error_type) = &record.error_type {
-            span.finish_with_error(error_type, "provider call failed")
-                .await;
-        } else {
-            span.finish().await;
-        }
+        self.finish_api_call(record).await;
         Ok(())
     }
 
@@ -766,146 +694,24 @@ impl SessionTelemetry {
         }
     }
 
-    /// 记录一次工具调用。工具名只进 span 属性；指标用 `tool.kind` 分类。
+    /// 记录一次工具调用（无已打开 span 时按 duration 回填窗口收尾）。
     pub async fn record_tool_call(&self, record: &ToolCallRecord) -> Result<(), TelemetryError> {
-        let kind = names::tool_kind(&record.tool_name);
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "gen_ai.operation.name".into(),
-            AttributeValue::String("execute_tool".into()),
-        );
-        attributes.insert(
-            "gen_ai.tool.name".into(),
-            AttributeValue::String(record.tool_name.clone()),
-        );
-        attributes.insert(
-            "gen_ai.tool.call.id".into(),
-            AttributeValue::String(record.tool_call_id.clone()),
-        );
-        attributes.insert(
-            "kiana.tool.kind".into(),
-            AttributeValue::String(kind.to_string()),
-        );
-        attributes.insert(
-            "kiana.tool.status".into(),
-            AttributeValue::String(record.status.as_str().to_string()),
-        );
-        attributes.insert(
-            "kiana.tool.duration_ms".into(),
-            AttributeValue::Number(record.duration_ms),
-        );
-        if let Some(error_type) = &record.error_type {
-            attributes.insert(
-                "kiana.tool.error_type".into(),
-                AttributeValue::String(error_type.clone()),
-            );
-        }
-        let span = self
-            .start_session_span(format!("execute_tool {}", record.tool_name), attributes)
-            .await?;
-
-        let mut metric_attributes = SpanAttributes::new();
-        metric_attributes.insert(
-            "status".into(),
-            AttributeValue::String(record.status.as_str().to_string()),
-        );
-        metric_attributes.insert("tool.kind".into(), AttributeValue::String(kind.to_string()));
-        self.record_counter(names::TOOL_CALLS, 1.0, metric_attributes.clone());
-        self.record_histogram(
-            names::TOOL_CALL_DURATION_MS,
-            "ms",
-            record.duration_ms,
-            metric_attributes,
-        );
-        if let Some(error_type) = &record.error_type {
-            span.finish_with_error(error_type, "tool execution failed")
-                .await;
-        } else {
-            span.finish().await;
-        }
+        self.finish_tool_call(record).await;
         Ok(())
     }
 
-    /// 记录一次压缩。
+    /// 记录一次压缩（指定窗口版本可精确回填起止时间）。
     pub async fn record_compaction(&self, record: &CompactionRecord) -> Result<(), TelemetryError> {
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "kiana.compaction.trigger".into(),
-            AttributeValue::String(record.trigger.clone()),
-        );
-        attributes.insert(
-            "kiana.compaction.input_tokens".into(),
-            AttributeValue::Number(record.input_tokens as f64),
-        );
-        attributes.insert(
-            "kiana.compaction.output_tokens".into(),
-            AttributeValue::Number(record.output_tokens as f64),
-        );
-        attributes.insert(
-            "kiana.compaction.outcome".into(),
-            AttributeValue::String(record.outcome.clone()),
-        );
-        let span = self
-            .start_session_span("kiana.session.compaction".to_string(), attributes)
-            .await?;
-        let mut metric_attributes = SpanAttributes::new();
-        metric_attributes.insert(
-            "trigger".into(),
-            AttributeValue::String(record.trigger.clone()),
-        );
-        metric_attributes.insert(
-            "outcome".into(),
-            AttributeValue::String(record.outcome.clone()),
-        );
-        self.record_counter(names::COMPACTIONS, 1.0, metric_attributes);
-        self.record_histogram(
-            names::COMPACTION_DURATION_MS,
-            "ms",
-            record.duration_ms,
-            SpanAttributes::new(),
-        );
-        span.finish().await;
-        Ok(())
+        let end_ms = lifecycle::epoch_ms_now();
+        self.record_compaction_between(record, end_ms - record.duration_ms.max(0.0), end_ms)
+            .await
     }
 
     /// 记录一次 hook 执行。hook 名只进 span 属性，指标只带事件名。
     pub async fn record_hook_run(&self, record: &HookRunRecord) -> Result<(), TelemetryError> {
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "kiana.hook.event".into(),
-            AttributeValue::String(record.hook_event.clone()),
-        );
-        attributes.insert(
-            "kiana.hook.outcome".into(),
-            AttributeValue::String(record.outcome.clone()),
-        );
-        if let Some(name) = &record.hook_name {
-            attributes.insert(
-                "kiana.hook.name".into(),
-                AttributeValue::String(name.clone()),
-            );
-        }
-        let span = self
-            .start_session_span("kiana.hook.run".to_string(), attributes)
-            .await?;
-        let mut metric_attributes = SpanAttributes::new();
-        metric_attributes.insert(
-            "hook.event".into(),
-            AttributeValue::String(record.hook_event.clone()),
-        );
-        metric_attributes.insert(
-            "outcome".into(),
-            AttributeValue::String(record.outcome.clone()),
-        );
-        self.record_counter(names::HOOK_RUNS, 1.0, metric_attributes);
-        self.record_histogram(
-            names::HOOK_RUN_DURATION_MS,
-            "ms",
-            record.duration_ms,
-            SpanAttributes::new(),
-        );
-        span.finish().await;
-        Ok(())
+        let end_ms = lifecycle::epoch_ms_now();
+        self.record_hook_run_between(record, end_ms - record.duration_ms.max(0.0), end_ms)
+            .await
     }
 
     /// 记录启动阶段耗时。
@@ -914,28 +720,9 @@ impl SessionTelemetry {
         phase: &str,
         duration_ms: f64,
     ) -> Result<(), TelemetryError> {
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "kiana.startup.phase".into(),
-            AttributeValue::String(phase.to_string()),
-        );
-        attributes.insert(
-            "kiana.startup.duration_ms".into(),
-            AttributeValue::Number(duration_ms),
-        );
-        let span = self
-            .start_session_span(format!("kiana.session.startup {phase}"), attributes)
-            .await?;
-        let mut metric_attributes = SpanAttributes::new();
-        metric_attributes.insert("phase".into(), AttributeValue::String(phase.to_string()));
-        self.record_histogram(
-            names::STARTUP_PHASE_DURATION_MS,
-            "ms",
-            duration_ms,
-            metric_attributes,
-        );
-        span.finish().await;
-        Ok(())
+        let end_ms = lifecycle::epoch_ms_now();
+        self.record_startup_phase_between(phase, end_ms - duration_ms.max(0.0), end_ms)
+            .await
     }
 
     /// 把 prompt / 工具参数写进 span——**只有捕获开启时才会写入**。
@@ -1060,358 +847,4 @@ impl SessionTelemetry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kiana_ai::types::{StopReason, UsageCost};
-
-    fn usage(input: u64, output: u64) -> Usage {
-        Usage {
-            input,
-            output,
-            total_tokens: input + output,
-            cost: UsageCost {
-                total: 0.25,
-                ..UsageCost::default()
-            },
-            ..Usage::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn records_turn_api_tool_compaction_hook_and_startup() {
-        let telemetry = SessionTelemetry::new().with_capture(ContentCapture::disabled());
-        let root = telemetry.begin_agent_run("kiana").await.expect("root");
-
-        let mut tracker = TurnTracker::new();
-        tracker.record_token(false);
-        tracker.record_token(true);
-        telemetry
-            .record_turn(0, &tracker, "toolUse")
-            .await
-            .expect("turn");
-
-        let chat = telemetry
-            .record_api_call(&ApiCallRecord {
-                provider: "openai".into(),
-                model: "gpt-5".into(),
-                response_model: Some("gpt-5-2026".into()),
-                duration_ms: 120.0,
-                ttft_ms: Some(20.0),
-                ttfm_ms: Some(25.0),
-                usage: usage(100, 25),
-                cost_source: Some("canonical".into()),
-                stop_reason: Some("toolUse".into()),
-                error_type: None,
-            })
-            .await;
-        chat.expect("api call");
-
-        let tool_span = root
-            .start_child("tool parent", SpanAttributes::new())
-            .await
-            .expect("child");
-        telemetry.record_sse_event(Some(&tool_span), "delta");
-        tool_span.finish().await;
-        telemetry
-            .record_tool_call(&ToolCallRecord {
-                tool_name: "mcp__github__create_issue".into(),
-                tool_call_id: "call_1".into(),
-                status: ToolStatus::Ok,
-                duration_ms: 30.0,
-                error_type: None,
-            })
-            .await
-            .expect("tool");
-        telemetry
-            .record_compaction(&CompactionRecord {
-                trigger: "auto".into(),
-                duration_ms: 50.0,
-                input_tokens: 10_000,
-                output_tokens: 2_000,
-                outcome: "ok".into(),
-            })
-            .await
-            .expect("compaction");
-        telemetry
-            .record_hook_run(&HookRunRecord {
-                hook_event: "PreToolUse".into(),
-                hook_name: Some("lint".into()),
-                duration_ms: 5.0,
-                outcome: "allow".into(),
-            })
-            .await
-            .expect("hook");
-        telemetry
-            .record_startup_phase("config", 12.0)
-            .await
-            .expect("startup");
-        root.finish().await;
-
-        let spans = telemetry.recorded_spans().await;
-        assert!(spans.len() >= 8, "spans: {spans:?}");
-        let chat_span = spans
-            .iter()
-            .find(|span| span.name == "chat gpt-5")
-            .expect("chat span");
-        assert_eq!(
-            chat_span.attributes.get("gen_ai.usage.input_tokens"),
-            Some(&AttributeValue::Number(100.0))
-        );
-        let tool_span = spans
-            .iter()
-            .find(|span| span.name == "execute_tool mcp__github__create_issue")
-            .expect("tool span");
-        assert_eq!(
-            tool_span.attributes.get("kiana.tool.kind"),
-            Some(&AttributeValue::String("mcp".into()))
-        );
-
-        // 指标：工具标签不含工具名，只有 tool.kind 三分类。
-        let tool_metrics: Vec<_> = telemetry
-            .memory()
-            .expect("memory")
-            .get_metrics()
-            .into_iter()
-            .filter(|measurement| measurement.name == names::TOOL_CALLS)
-            .collect();
-        assert_eq!(tool_metrics.len(), 1);
-        assert!(!tool_metrics[0].attributes.contains_key("tool.name"));
-        assert_eq!(
-            tool_metrics[0].attributes.get("tool.kind"),
-            Some(&AttributeValue::String("mcp".into()))
-        );
-        assert_eq!(
-            tool_metrics[0].attributes.get("status"),
-            Some(&AttributeValue::String("ok".into()))
-        );
-
-        // 捕获关闭：没有任何 gen_ai.input.messages / tool arguments。
-        assert!(!spans.iter().any(|span| {
-            span.attributes.contains_key("gen_ai.input.messages")
-                || span.attributes.contains_key("gen_ai.tool.call.arguments")
-        }));
-    }
-
-    #[tokio::test]
-    async fn content_capture_only_writes_when_enabled() {
-        for (capture, expect) in [
-            (ContentCapture::disabled(), false),
-            (ContentCapture::enabled(), true),
-        ] {
-            let telemetry = SessionTelemetry::new().with_capture(capture);
-            let span = telemetry.begin_agent_run("kiana").await.expect("root");
-            telemetry.set_content_attributes(&span, Some("hello prompt"), Some("{\"x\":1}"));
-            span.finish().await;
-            let spans = telemetry.recorded_spans().await;
-            let has_prompt = spans
-                .iter()
-                .any(|span| span.attributes.contains_key("gen_ai.input.messages"));
-            assert_eq!(has_prompt, expect, "capture={capture:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn error_spans_are_marked_and_still_settled() {
-        let telemetry = SessionTelemetry::new();
-        let span = telemetry.begin_agent_run("kiana").await.expect("root");
-        span.finish_with_error("ProviderError", "boom").await;
-        let spans = telemetry.recorded_spans().await;
-        assert_eq!(spans.len(), 1);
-        assert!(matches!(spans[0].status, SpanStatus::Error { .. }));
-    }
-
-    #[tokio::test]
-    async fn flush_without_exporter_is_a_noop() {
-        let telemetry = SessionTelemetry::new();
-        let outcome = telemetry.flush().await;
-        assert_eq!(outcome, ExportOutcome::default());
-    }
-
-    #[tokio::test]
-    async fn drain_flush_consumes_all_signals_once() {
-        let exporter = Arc::new(
-            OtlpExporter::from_settings_with_env(
-                &kiana_telemetry::otel::TelemetrySettings::default(),
-                |key| (key == "OTEL_EXPORTER_OTLP_HEADERS").then(|| "invalid header=value".into()),
-            )
-            .unwrap(),
-        );
-        let telemetry = SessionTelemetry::new().with_exporter(exporter);
-        let root = telemetry.begin_agent_run("test").await.unwrap();
-        telemetry.record_counter(names::SESSION_TURNS, 1.0, SpanAttributes::new());
-        telemetry.record_log(
-            SeverityNumber::Info,
-            "INFO",
-            "private body",
-            SpanAttributes::new(),
-        );
-        let logs = telemetry.recorded_logs();
-        assert!(logs[0].body.is_none());
-        assert_eq!(
-            logs[0].trace_id,
-            telemetry
-                .current_trace_context()
-                .map(|ctx| ctx.traceparent.trace_id.to_hex())
-        );
-        assert_eq!(
-            logs[0].span_id,
-            telemetry
-                .current_trace_context()
-                .map(|ctx| ctx.traceparent.span_id.to_hex())
-        );
-
-        // The first tick consumes metrics/logs while the root is still open.
-        assert_eq!(telemetry.flush().await.attempted_requests, 2);
-        assert!(telemetry.memory().unwrap().get_metrics().is_empty());
-        assert!(telemetry.recorded_logs().is_empty());
-        root.finish().await;
-        assert_eq!(telemetry.recorded_spans().await.len(), 1);
-        telemetry.export_tick().await;
-        assert!(telemetry.recorded_spans().await.is_empty());
-        assert_eq!(telemetry.flush().await.attempted_requests, 1); // TEL-003 retained ExportFailed metric
-    }
-
-    #[tokio::test]
-    async fn cancelled_loop_discards_pending_records_on_local_set() {
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let exporter = Arc::new(
-                    OtlpExporter::from_settings_with_env(
-                        &kiana_telemetry::otel::TelemetrySettings::default(),
-                        |_| None,
-                    )
-                    .unwrap(),
-                );
-                let telemetry =
-                    std::rc::Rc::new(SessionTelemetry::new().with_exporter(exporter.clone()));
-                let root = telemetry.begin_agent_run("cancel-test").await.unwrap();
-                root.finish().await;
-                telemetry.record_log(
-                    SeverityNumber::Warn,
-                    "WARN",
-                    "pending",
-                    SpanAttributes::new(),
-                );
-                telemetry.record_counter(names::SESSION_TURNS, 1.0, SpanAttributes::new());
-                let cancellation = CancellationToken::new();
-                let runner = tokio::task::spawn_local({
-                    let telemetry = telemetry.clone();
-                    let cancellation = cancellation.clone();
-                    async move { telemetry.run_export_loop(&cancellation).await }
-                });
-                tokio::task::yield_now().await;
-                cancellation.cancel();
-                tokio::time::timeout(std::time::Duration::from_secs(2), runner)
-                    .await
-                    .unwrap()
-                    .unwrap();
-
-                for signal in OtlpSignal::ALL {
-                    assert_eq!(exporter.dropped_count(signal, DropReason::Cancelled), 1);
-                }
-                assert_eq!(exporter.last_export_error(), None);
-                assert_eq!(exporter.buffered(), (0, 0, 0));
-                assert!(telemetry.recorded_spans().await.is_empty());
-                assert!(telemetry.memory().unwrap().get_metrics().is_empty());
-                assert!(telemetry.recorded_logs().is_empty());
-            })
-            .await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn interval_fires_at_configured_period() {
-        let settings = kiana_telemetry::otel::TelemetrySettings {
-            export_interval_ms: 1_000,
-            ..Default::default()
-        };
-        let exporter = Arc::new(
-            OtlpExporter::from_settings_with_env(&settings, |key| {
-                (key == "OTEL_EXPORTER_OTLP_HEADERS").then(|| "invalid header=value".into())
-            })
-            .unwrap(),
-        );
-        let telemetry = Arc::new(SessionTelemetry::new().with_exporter(exporter));
-        telemetry.record_counter(names::SESSION_TURNS, 1.0, SpanAttributes::new());
-        let cancellation = CancellationToken::new();
-        let runner = tokio::spawn({
-            let telemetry = telemetry.clone();
-            let cancellation = cancellation.clone();
-            async move { telemetry.run_export_loop(&cancellation).await }
-        });
-        tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_millis(999)).await;
-        assert_eq!(telemetry.memory().unwrap().get_metrics().len(), 1);
-        tokio::time::advance(std::time::Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        assert!(telemetry.memory().unwrap().get_metrics().is_empty());
-        cancellation.cancel();
-        runner.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn session_capture_truncates_spans_and_logs() {
-        let telemetry =
-            SessionTelemetry::new().with_capture(ContentCapture::from_settings(true, 2, None));
-        let root = telemetry.begin_agent_run("capture-test").await.unwrap();
-        telemetry.set_content_attributes(&root, Some("🦀🐙🐚"), Some("abcd"));
-        telemetry.record_log(
-            SeverityNumber::Error,
-            "ERROR",
-            "🦀🐙🐚",
-            SpanAttributes::new(),
-        );
-        root.finish().await;
-        let spans = telemetry.recorded_spans().await;
-        assert_eq!(
-            spans[0].attributes["gen_ai.input.messages"],
-            AttributeValue::String("🦀🐙".into())
-        );
-        assert_eq!(
-            spans[0].attributes["gen_ai.tool.call.arguments"],
-            AttributeValue::String("ab".into())
-        );
-        assert_eq!(
-            spans[0].attributes["truncated"],
-            AttributeValue::Boolean(true)
-        );
-        let logs = telemetry.recorded_logs();
-        assert_eq!(
-            logs[0].body,
-            Some(kiana_telemetry::otel::AnyValue::StringValue("🦀🐙".into()))
-        );
-        assert_eq!(logs[0].severity_number.as_i32(), 17);
-        assert!(logs[0].attributes.iter().any(|kv| kv.key == "truncated"
-            && kv.value == kiana_telemetry::otel::AnyValue::BoolValue(true)));
-    }
-
-    #[test]
-    fn turn_tracker_orders_ttft_and_ttfm() {
-        let mut tracker = TurnTracker::new();
-        assert_eq!(tracker.ttft_ms(), None);
-        tracker.record_token(false);
-        let ttft = tracker.ttft_ms().expect("ttft");
-        assert!(ttft >= 0.0);
-        assert_eq!(tracker.ttfm_ms(), None);
-        tracker.record_token(true);
-        let ttfm = tracker.ttfm_ms().expect("ttfm");
-        assert!(ttfm >= ttft);
-        assert!(tracker.elapsed_ms() >= 0.0);
-    }
-
-    #[test]
-    fn stop_reason_and_usage_helpers_compile() {
-        let _ = StopReason::Stop;
-        let telemetry = SessionTelemetry::new();
-        assert!(!telemetry.capture_content());
-        let explicit = SessionTelemetry::new().with_capture(ContentCapture::enabled());
-        assert!(explicit.capture_content());
-    }
-
-    #[test]
-    fn a_custom_context_is_supported() {
-        let memory: Arc<dyn TelemetryContext> = Arc::new(InMemoryTelemetryContext::new());
-        let telemetry = SessionTelemetry::with_context(memory);
-        assert!(telemetry.memory().is_none());
-        let _ = telemetry.context();
-    }
-}
+mod tests;

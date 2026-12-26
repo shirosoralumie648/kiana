@@ -1,12 +1,11 @@
 //! 为 Core 安装 Agent 钩子，处理 Agent 事件、上下文刷新与恢复重放。
 //! 会话运行和恢复入口通过这些方法同步消息、运行状态与遥测。
 
-use kiana_ai::types::AssistantMessageEvent;
-
 use super::*;
 use session_thread::log_bridge_error;
 
 mod context_bridge;
+mod telemetry;
 
 impl Core {
     // -- 安装 Agent 钩子 ----------------------------------------------------
@@ -194,145 +193,7 @@ impl Core {
 
     /// 记录运行指标和用量。遥测错误不影响会话。
     async fn observe_run_telemetry(&self, event: &AgentEvent) {
-        if matches!(event, AgentEvent::AgentStart) {
-            let collector = Arc::new(AgentRunCollector::new());
-            collector
-                .note_available_tools(self.agent.tools().iter().map(|tool| tool.name.as_str()));
-            *lock(&self.run_collector) = Some(Arc::clone(&collector));
-            if let Ok(span) = self.telemetry.begin_agent_run("kiana").await {
-                *lock(&self.agent_run_span) = Some(span);
-            }
-        }
-        if let Some(collector) = lock(&self.run_collector).clone() {
-            // 第 9 周：summary 的 token/cost 与遥测 API call 同源。turn_end 时把
-            // canonical 记账结果交给 collector，避免 provider 上报 cost=0 时两边不一致。
-            let accounted_usage = match event {
-                AgentEvent::TurnEnd {
-                    message: AgentMessage::Standard(Message::Assistant(assistant)),
-                    ..
-                } => self
-                    .model_for_message(assistant)
-                    .map(|model| account_provider_usage(&model, &assistant.usage, None).usage),
-                _ => None,
-            };
-            collector.observe_event_with_usage(event, accounted_usage.as_ref());
-        }
-        match event {
-            AgentEvent::TurnStart => {
-                *lock(&self.turn_tracker) = Some(TurnTracker::new());
-                let turn_index = self.turn_index.load(Ordering::SeqCst);
-                let model = self
-                    .current_model()
-                    .map(|model| model.id)
-                    .unwrap_or_default();
-                if let Ok(span) = self.telemetry.begin_turn(turn_index, &model).await {
-                    *lock(&self.turn_span) = Some(span);
-                }
-            }
-            AgentEvent::MessageUpdate {
-                assistant_message_event,
-                ..
-            } => {
-                let meaningful = match assistant_message_event {
-                    AssistantMessageEvent::TextDelta { delta, .. } if !delta.is_empty() => {
-                        !delta.trim().is_empty()
-                    }
-                    AssistantMessageEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
-                        false
-                    }
-                    AssistantMessageEvent::ToolCallDelta { delta, .. } if !delta.is_empty() => true,
-                    _ => return,
-                };
-                if let Some(tracker) = lock(&self.turn_tracker).as_mut() {
-                    tracker.record_token(meaningful);
-                }
-            }
-            AgentEvent::TurnEnd { message, .. } => {
-                let tracker = lock(&self.turn_tracker).take();
-                let turn_span = lock(&self.turn_span).take();
-                if let Some(tracker) = tracker {
-                    let stop_reason = message
-                        .as_assistant()
-                        .map(|assistant| stop_reason_label(assistant.stop_reason));
-                    self.telemetry
-                        .finish_turn(turn_span, &tracker, stop_reason.as_deref())
-                        .await;
-                } else {
-                    self.telemetry.end_turn();
-                }
-            }
-            AgentEvent::MessageEnd {
-                message: AgentMessage::Standard(Message::Assistant(assistant)),
-            } => {
-                let is_error = assistant.stop_reason == StopReason::Error;
-                // 第 9 周成功路径 usage 记账：canonical 价格可用时重算，否则保持
-                // provider 上报值；`cost_source` 进入遥测属性。
-                let (usage, cost_source) = match self.model_for_message(assistant) {
-                    Some(model) => {
-                        let accounted = account_provider_usage(&model, &assistant.usage, None);
-                        (
-                            accounted.usage,
-                            Some(accounted.cost_source.as_str().to_string()),
-                        )
-                    }
-                    None => (assistant.usage.clone(), None),
-                };
-                let (ttft_ms, ttfm_ms) = lock(&self.turn_tracker)
-                    .as_ref()
-                    .map(|tracker| (tracker.ttft_ms(), tracker.ttfm_ms()))
-                    .unwrap_or_default();
-                let _ = self
-                    .telemetry
-                    .record_api_call(&ApiCallRecord {
-                        provider: assistant.provider.clone(),
-                        model: assistant.model.clone(),
-                        response_model: assistant.response_model.clone(),
-                        duration_ms: assistant.duration_ms.unwrap_or(0.0),
-                        ttft_ms,
-                        ttfm_ms,
-                        usage,
-                        cost_source,
-                        stop_reason: Some(stop_reason_label(assistant.stop_reason).to_string()),
-                        error_type: is_error.then(|| {
-                            assistant
-                                .error_message
-                                .clone()
-                                .unwrap_or_else(|| "provider_error".to_string())
-                        }),
-                    })
-                    .await;
-            }
-            AgentEvent::ToolExecutionEnd {
-                tool_call_id,
-                tool_name,
-                is_error,
-                duration_ms,
-                ..
-            } => {
-                let _ = self
-                    .telemetry
-                    .record_tool_call(&ToolCallRecord {
-                        tool_name: tool_name.clone(),
-                        tool_call_id: tool_call_id.clone(),
-                        status: if *is_error {
-                            ToolStatus::Error
-                        } else {
-                            ToolStatus::Ok
-                        },
-                        duration_ms: duration_ms.unwrap_or(0.0),
-                        error_type: is_error.then(|| "tool_error".to_string()),
-                    })
-                    .await;
-            }
-            AgentEvent::AgentEnd { .. } => {
-                let agent_run_span = lock(&self.agent_run_span).take();
-                if let Some(span) = agent_run_span {
-                    span.finish().await;
-                }
-                self.telemetry.end_agent_run();
-            }
-            _ => {}
-        }
+        self.observe_run_telemetry_impl(event).await;
     }
 
     async fn observe_original_event(&self, event: &AgentEvent) {

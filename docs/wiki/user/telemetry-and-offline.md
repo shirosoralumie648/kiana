@@ -242,6 +242,16 @@ kiana
 - `--offline` 或 `KIANA_OFFLINE=1` 会停用已配置的 OTLP 导出。
 - SDK 状态行的 `OTLP allowed` 表示导出策略允许发送，`OTLP blocked` 表示被设置或环境禁用。它与 `doctor` 使用同一判断。是否已配置并加载导出器请查看 `:runtime`，发送是否成功还需核对接收端。
 
+### 追踪 span 与耗时
+
+一次会话运行会在根 `invoke_agent` span 下记录 turn（`kiana.session.turn`）、模型请求（`chat <model>`）和工具调用（`execute_tool <tool>`）span：
+
+- 模型请求发出时立即建立 `chat` span，收到最终回答（成功或失败）时写入响应模型、用量、耗时等属性并结束；工具开始执行时按 `tool_call_id` 建立 `execute_tool` span，执行结束后补状态和耗时收尾，并发执行的多个工具各自成 span 且时间区间可以重叠。
+- 工具执行期间，工具启动的子进程（例如 bash）拿到的 `TRACEPARENT` 指向该次工具 span，而不是会话根 span。
+- 压缩、hook 与启动阶段按真实起止时间记录 span，不把耗时整体记到收尾时刻。
+- 会话被取消或中途退出时，尚未结束的模型与工具 span 会被收尾，状态记为 `interrupted` 并带 `kiana.span.interrupted=true` 属性。
+- 没有配置 OTLP 端点时 span 只留在内存，不产生额外网络请求。
+
 ### 导出失败时如何判断
 
 HTTP 导出遇到 `429`、`502`、`503` 或 `504` 时会检查 `Retry-After`，没有可用值时使用退避。一个批次最多尝试三次，包含首次发送。等待时间超过 60 秒时停止本轮重试。其他 HTTP 状态不会进入这条重试路径。先查接收端的响应和导出诊断，再决定是否需要调整地址或协议。遥测导出失败本身不能说明 Work 执行失败。

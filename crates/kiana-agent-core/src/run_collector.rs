@@ -786,7 +786,7 @@ fn tool_result_text(result: &serde_json::Value) -> String {
 /// - 已执行（`duration_ms` 有值）且失败、错误文本含 `timed out`/`timeout` 的归为
 ///   [`ToolStatus::Timeout`]（bash 等工具的超时错误）；
 /// - 其余按 `is_error` 落 `Ok`/`Error`。
-fn tool_status_from_event(
+pub fn tool_status_from_event(
     result: &serde_json::Value,
     is_error: bool,
     duration_ms: Option<f64>,
@@ -808,7 +808,7 @@ fn tool_status_from_event(
 }
 
 /// 终态对应的 `error_type` 字面量（成功为 `None`）。
-fn tool_status_error_type(status: ToolStatus) -> Option<&'static str> {
+pub fn tool_status_error_type(status: ToolStatus) -> Option<&'static str> {
     match status {
         ToolStatus::Ok => None,
         ToolStatus::Error => Some("tool_error"),
