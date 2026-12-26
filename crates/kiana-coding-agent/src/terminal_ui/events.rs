@@ -46,7 +46,7 @@ struct Tool {
 }
 
 enum Dialog {
-    Approval(String, bool),
+    Approval(String, bool, bool),
     WorkerCommand,
     Questions(Vec<Value>),
     Input,

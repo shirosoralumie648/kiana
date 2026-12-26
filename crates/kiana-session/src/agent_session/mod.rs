@@ -795,6 +795,8 @@ pub mod memory_dream;
 mod memory_runtime;
 mod navigation;
 mod nested_instructions;
+mod network_approval;
+mod network_panel;
 mod permissions_api;
 mod plan_artifacts;
 mod plan_state;

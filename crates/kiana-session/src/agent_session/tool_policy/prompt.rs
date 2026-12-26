@@ -109,11 +109,10 @@ impl Core {
         // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
         // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
         // 不进入 `PermissionRequested` 事件。
-        let mut card_request = build_permission_card_request(
-            request,
-            reason.clone(),
-            self.approval_scopes(engine, request),
-        );
+        let (reason, always_scopes, network_card) =
+            self.adjust_network_card(engine, request, reason);
+        let mut card_request =
+            build_permission_card_request(request, reason.clone(), always_scopes);
         card_request.read_directory = read_prompt::directory_offer(request, engine);
         card_request.read_mentioned = read_prompt::mentioned_in_user_input(self, request);
         self.permission_prompt_notification(&request.tool_name)
@@ -137,8 +136,14 @@ impl Core {
         let signal_cancelled = signal_flag.as_ref().is_some_and(|s| s.is_cancelled());
         let resolution =
             read_prompt::classify_outcome(outcome, signal_cancelled || session_flag.is_cancelled());
-        self.apply_prompt_resolution(engine, request, target, resolution)
-            .await
+        self.apply_prompt_resolution(
+            engine,
+            request,
+            target,
+            resolution,
+            network_card.then_some(tool_call),
+        )
+        .await
     }
 
     async fn apply_prompt_resolution(
@@ -147,6 +152,8 @@ impl Core {
         request: &PermissionRequest,
         target: String,
         resolution: PromptResolution,
+        // 联网卡才有值，里面是要放行的那次工具调用。
+        network_call: Option<Option<(&str, &ToolArguments)>>,
     ) -> Option<String> {
         let (decision, prefix) = match resolution {
             PromptResolution::AllowOnce => (ApprovalDecision::AllowOnce, None),
@@ -205,6 +212,11 @@ impl Core {
             target,
             approval_id: None,
         });
+        if let Some(tool_call) = network_call {
+            return self
+                .finish_network_card(engine, request, decision, tool_call)
+                .await;
+        }
         let refusal = match decision {
             ApprovalDecision::AllowOnce => return None,
             ApprovalDecision::AllowAlways { scope } => {
@@ -220,6 +232,27 @@ impl Core {
             ApprovalDecision::Reject { reason } => reason.unwrap_or_default(),
         };
         Some(self.permission_denied_message(request, refusal).await)
+    }
+
+    pub(super) fn adjust_network_card(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        reason: String,
+    ) -> (String, Vec<PermissionScopeKind>, bool) {
+        let scopes = self.approval_scopes(engine, request);
+        self.network_card_adjustment(engine, request, reason, scopes)
+    }
+
+    async fn finish_network_card(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        decision: ApprovalDecision,
+        tool_call: Option<(&str, &ToolArguments)>,
+    ) -> Option<String> {
+        self.finish_network_domain_card(engine, request, decision, tool_call.map(|(id, _)| id))
+            .await
     }
 
     // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的规则一致。

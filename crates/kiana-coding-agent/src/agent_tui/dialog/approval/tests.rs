@@ -399,3 +399,47 @@ fn feedback_cursor_stays_on_the_composer_in_small_terminals() {
         );
     }
 }
+
+fn domain_source(allow_project: bool) -> Value {
+    json!({
+        "allowSession":true,"allowProject":allow_project,"toolName":"bash",
+        "args":{"command":"npm install left-pad"},"cwd":"/project",
+        "dangerous":false,"decisionReason":"command may access the network"
+    })
+}
+
+#[test]
+fn domain_card_offers_once_session_project_and_decline() {
+    let reason =
+        "command may access the network\n将访问的网站：registry.npmjs.org。\n规则：HTTPS 443";
+    let mut scope = Scope::default();
+    let options = scope.options(reason, &domain_source(true), Locale::default());
+    let labels: Vec<_> = options
+        .iter()
+        .map(|option| option["label"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "1 仅这一次",
+            "2 本会话允许 registry.npmjs.org",
+            "3 这个项目一直允许 registry.npmjs.org",
+            "4 拒绝并说明原因",
+        ]
+    );
+    assert!(scope.network);
+    assert!(scope.prefix.is_none());
+}
+
+#[test]
+fn non_domain_cards_keep_the_old_options() {
+    let mut scope = Scope::default();
+    let options = scope.options(
+        "command may access the network\n将访问的网站：registry.npmjs.org。",
+        &domain_source(false),
+        Locale::default(),
+    );
+    assert_eq!(options.len(), 3);
+    assert!(!scope.network);
+    assert!(!options[0]["label"].as_str().unwrap().contains("仅这一次"));
+}

@@ -46,7 +46,7 @@ impl Events {
                 && !self
                     .pending
                     .values()
-                    .any(|d| matches!(d,Dialog::Approval(pending, _) if pending == *id))
+                    .any(|d| matches!(d,Dialog::Approval(pending, _, _) if pending == *id))
         })?;
         let reason = &event["decisionReason"];
         // Older hosts omit provenance; only an explicit `false` marks an
@@ -104,6 +104,10 @@ impl Events {
             Dialog::Approval(
                 id.to_owned(),
                 event["allowSession"] == true
+                    && event["dangerous"] != true
+                    && event["worker"] != true,
+                event["allowProject"] == true
+                    && event["allowSession"] == true
                     && event["dangerous"] != true
                     && event["worker"] != true,
             ),
@@ -197,7 +201,7 @@ impl Events {
             && result["decision"] == "decline"
             && matches!(&dialog, Dialog::WorkerCommand | Dialog::Approval(..))
         {
-            if let Dialog::Approval(tool_id, _) = &dialog
+            if let Dialog::Approval(tool_id, _, _) = &dialog
                 && let Some(tool) = self.tools.get_mut(tool_id)
             {
                 tool.declined = true;
@@ -216,7 +220,7 @@ impl Events {
             Dialog::WorkerCommand if valid && result["decision"] == "accept" => {
                 reply["value"] = json!("Allow once");
             }
-            Dialog::Approval(tool_id, offered) => {
+            Dialog::Approval(tool_id, offered, project_offered) => {
                 if valid
                     && result.get("reason").is_none()
                     && result["decision"] == "acceptForSession"
@@ -232,9 +236,10 @@ impl Events {
                     return Some(cancelled(id));
                 }
                 let session = offered && result["decision"] == "acceptForSession";
+                let project = project_offered && result["decision"] == "acceptForProject";
                 let accepted = valid
                     && result.get("reason").is_none()
-                    && (session || result["decision"] == "accept");
+                    && (session || project || result["decision"] == "accept");
                 if let Some(tool) = self.tools.get_mut(&tool_id) {
                     tool.declined |= !accepted;
                     if accepted {
@@ -243,6 +248,8 @@ impl Events {
                         }
                         reply["value"] = json!(if session {
                             "Allow session"
+                        } else if project {
+                            "Allow project"
                         } else {
                             "Allow once"
                         });

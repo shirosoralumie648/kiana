@@ -448,6 +448,13 @@ impl Dialog {
         if self.scope.editing {
             return "Enter 保存前缀   Tab 返回   Esc 拒绝";
         }
+        if self.scope.network {
+            return if self.feedback {
+                "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝"
+            } else {
+                "1/Y 仅这一次   2 本会话   3 本项目   4/N 拒绝   Enter 确认"
+            };
+        }
         match (self.feedback, self.action.is_some(), self.multi(), w) {
             (true, _, _, 0..=29) => "Enter 拒绝   Tab 返回",
             (true, _, _, _) => "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
@@ -465,6 +472,7 @@ impl Dialog {
             || self.action.is_none()
             || self.scope.project
             || self.scope.editing
+            || self.scope.network
         {
             return self.hint(width).into();
         }

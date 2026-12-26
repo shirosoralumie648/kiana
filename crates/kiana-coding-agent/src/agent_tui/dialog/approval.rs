@@ -93,10 +93,17 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
 pub(super) struct Scope {
     pub(super) project: bool,
     pub(super) prefix: Option<String>,
+    pub(super) network: bool,
     request: Option<PermissionRequest>,
     pub(super) editing: bool,
     pub(super) invalid: bool,
     pub(super) read_directory: Option<String>,
+}
+
+fn domain_summary(reason: &str) -> Option<&str> {
+    let rest = reason.split_once("将访问的网站：")?.1;
+    let summary = rest.split(['。', '\n']).next().unwrap_or_default().trim();
+    (!summary.is_empty()).then_some(summary)
 }
 
 impl Scope {
@@ -109,6 +116,21 @@ impl Scope {
 
     pub(super) fn options(&mut self, reason: &str, source: &Value, locale: Locale) -> Vec<Value> {
         let retry = reason.starts_with("沙箱拦下了这条命令");
+        if source["allowProject"] == true
+            && source["allowSession"] == true
+            && source["worker"] != true
+            && source["dangerous"] != true
+            && !retry
+            && let Some(summary) = domain_summary(reason)
+        {
+            self.network = true;
+            return vec![
+                json!({"label":locale.text("native.approval.domain_once"),"description":locale.text("native.approval.domain_once_detail")}),
+                json!({"label":locale.format("native.approval.domain_session", &[("summary", summary)]),"description":locale.text("native.approval.domain_session_detail")}),
+                json!({"label":locale.format("native.approval.domain_project", &[("summary", summary)]),"description":locale.text("native.approval.domain_project_detail")}),
+                json!({"label":locale.text("native.approval.domain_decline"),"description":locale.text("native.approval.decline_detail")}),
+            ];
+        }
         let mut options = vec![if retry {
             json!({"label":locale.text("native.approval.retry"),"description":locale.text("native.approval.retry_detail")})
         } else {
@@ -243,7 +265,9 @@ impl Dialog {
             return None;
         }
         let cooling = now.saturating_duration_since(start) < APPROVE_COOLDOWN;
-        if cooling && is_approve_key(key) {
+        // 按网站放行的卡有四个选项，“3”是“这个项目一直允许”，也要等一会儿才收。
+        let network = self.scope.network && self.count() == 4;
+        if cooling && (is_approve_key(key) || (network && key == "3")) {
             return None;
         }
         if !cooling
@@ -258,7 +282,8 @@ impl Dialog {
         let end = self.count().saturating_sub(1);
         if is("up") || is("down") || is("shift+tab") {
             self.selected = menu::cycle(self.selected, self.count(), is("down"));
-        } else if is("tab") || matches!(key, "3" | "n" | "N") {
+        } else if is("tab") || matches!(key, "n" | "N") || key == (if network { "4" } else { "3" })
+        {
             self.feedback = true;
             self.selected = end;
         } else if key == "e"
@@ -268,8 +293,10 @@ impl Dialog {
             self.input = Editor::new(prefix.clone());
         } else if matches!(key, "1" | "y" | "Y") {
             self.selected = 0;
-        } else if key == "2" && end == 2 {
+        } else if key == "2" && (end == 2 || network) {
             self.selected = 1;
+        } else if key == "3" && network {
+            self.selected = 2;
         } else if is("enter") {
             let choice = self.selected;
             let mut result = match choice {
@@ -278,6 +305,8 @@ impl Dialog {
                     json!({"decision":"acceptForSession","readDirectory":true})
                 }
                 1 if end == 2 => json!({"decision":"acceptForSession"}),
+                1 if network => json!({"decision":"acceptForSession"}),
+                2 if network => json!({"decision":"acceptForProject"}),
                 _ => json!({"decision":"decline"}),
             };
             if choice == 1

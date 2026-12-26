@@ -151,7 +151,8 @@ fn outside_read_directory_choice_maps_to_allow_read_directory() {
     let pk = client.event(&ev);
     let mut d = Dialog::new(&pk[0], &ev, &Feed::default(), "/repo", Locale::default()).unwrap();
     d.render(Theme::Plain, 80, 30, 1);
-    assert!(d.key("2", 30).is_none());
+    let later = Instant::now() + Duration::from_secs(2);
+    assert!(d.key_at("2", 30, later).is_none());
     let ans = enter_after_pause(&mut d, 30).unwrap();
     let reply = client.answer(&ans).unwrap();
     assert_eq!(reply["value"], "Allow read directory");
@@ -190,4 +191,52 @@ fn overridden_read_uses_full_argument_card_instead_of_read_preview() {
         let ans = enter_after_pause(&mut d, 30).unwrap();
         assert_eq!(ans["result"]["decision"], "decline");
     }
+}
+
+fn open_domain(id: &str) -> (Events, Dialog) {
+    let mut client = Events::default();
+    client.set_cwd("/project");
+    client.start("session", "turn");
+    let args = json!({"command":"npm install left-pad"});
+    client.event(&json!({"type":"tool_execution_start","toolCallId":format!("call-{id}"),"toolName":"bash","args":args}));
+    let event = json!({"type":"extension_ui_request","method":"permission_card","id":id,
+        "toolName":"bash","args":args,"cwd":"/project","allowSession":true,
+        "allowProject":true,"dangerous":false,
+        "decisionReason":"command may access the network\n将访问的网站：registry.npmjs.org。"});
+    let req = client.event(&event);
+    let feed = Feed::default();
+    let d = Dialog::new(&req[0], &event, &feed, "/project", Locale::default()).unwrap();
+    (client, d)
+}
+
+#[test]
+fn domain_approval_keys_pick_session_project_and_feedback() {
+    let (mut client, mut dialog) = open_domain("run");
+    let screen = dialog.render(Theme::Plain, 80, 24, 1);
+    assert!(screen.contains("本会话允许 registry.npmjs.org"));
+    assert!(screen.contains("这个项目一直允许 registry.npmjs.org"));
+    let later = Instant::now() + Duration::from_secs(2);
+    let asked = dialog.selected;
+    assert!(dialog.key("3", 24).is_none());
+    assert_eq!(dialog.selected, asked, "卡片刚出现时按 3 不能选中放行");
+    assert!(dialog.key_at("3", 24, later).is_none());
+    let project = enter_after_pause(&mut dialog, 24).unwrap();
+    assert_eq!(project["result"], json!({"decision":"acceptForProject"}));
+    assert_eq!(client.answer(&project).unwrap()["value"], "Allow project");
+    let (_, mut dialog) = open_domain("run2");
+    dialog.render(Theme::Plain, 80, 24, 1);
+    let later = Instant::now() + Duration::from_secs(2);
+    assert!(dialog.key_at("2", 24, later).is_none());
+    assert_eq!(
+        enter_after_pause(&mut dialog, 24).unwrap()["result"],
+        json!({"decision":"acceptForSession"})
+    );
+    let (_, mut dialog) = open_domain("run3");
+    dialog.render(Theme::Plain, 80, 24, 1);
+    assert!(dialog.key("4", 24).is_none());
+    dialog.key("不", 24);
+    assert_eq!(
+        dialog.key("\r", 24).unwrap()["result"],
+        json!({"decision":"decline","reason":"不"})
+    );
 }

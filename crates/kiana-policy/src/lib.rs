@@ -98,8 +98,10 @@ pub use domain::normalize_domain_host;
 pub use mode::PermissionMode;
 pub use path_glob::{GlobRoot, GlobRoots, PathGlobPattern};
 pub use policy::{
-    PermissionDecision, PermissionEngine, PermissionFlags, PermissionPolicy, PermissionRule,
-    RuleDecision, parse_cli_rule,
+    NetworkDomainSuggestion, OneShotNetworkGrant, PermissionDecision, PermissionEngine,
+    PermissionFlags, PermissionPolicy, PermissionRule, ProjectDomainGrant, RuleDecision,
+    looks_like_network_failure, network_pattern_matches, package_preset, parse_cli_rule,
+    suggest_network_domains, validate_exact_domain,
 };
 pub use read_only::{
     ReadOnlyShellConfig, ReadOnlyShellDecision, ReadOnlyShellDenyReason, classify_read_only_shell,

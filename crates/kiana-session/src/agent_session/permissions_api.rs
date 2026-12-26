@@ -279,7 +279,27 @@ impl AgentSession {
     pub fn session_permission_rules(&self) -> Vec<(u64, String)> {
         lock(&self.core.permissions)
             .as_ref()
-            .map(|engine| engine.session_rules())
+            .map(|engine| {
+                let domains: std::collections::BTreeMap<u64, String> = engine
+                    .session_network_domain_grants()
+                    .into_iter()
+                    .map(|(id, patterns, created_ms)| {
+                        (
+                            id,
+                            format!(
+                                "本会话允许网站 · {} · 范围: 本会话 · 时间: {}",
+                                patterns.join("、"),
+                                crate::agent_session::network_panel::format_time(created_ms)
+                            ),
+                        )
+                    })
+                    .collect();
+                engine
+                    .session_rules()
+                    .into_iter()
+                    .map(|(id, label)| (id, domains.get(&id).cloned().unwrap_or(label)))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 

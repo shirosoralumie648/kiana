@@ -28,6 +28,12 @@ impl RpcUiContext {
                     .is_some_and(|d| !d.is_empty());
             let read_dir_value = request.read_directory.clone();
             let read_mentioned = request.read_mentioned;
+            let project = !self.worker
+                && !request.dangerous
+                && request.always_scopes.len() == 2
+                && request
+                    .always_scopes
+                    .contains(&PermissionScopeKind::Project);
             let choice = self
                 .wait_for_dialog(
                     opts,
@@ -38,13 +44,14 @@ impl RpcUiContext {
                         send(&json!({
                             "type":"extension_ui_request", "method":"permission_card", "id":id,
                             "worker":self.worker, "allowSession":session,
+                            "allowProject":project,
                             "toolName":request.tool_name, "builtin":request.builtin,
                             "args":request.args, "cwd":request.cwd,
                             "decisionReason":request.decision_reason, "dangerous":request.dangerous,
                             "readDirectory":read_dir_value, "readMentioned":read_mentioned,
                         }))
                     },
-                    move |response| scoped_decision(response, session, read_dir),
+                    move |response| scoped_decision(response, session, project, read_dir),
                 )
                 .await;
             Some(choice)
@@ -52,24 +59,31 @@ impl RpcUiContext {
     }
 }
 
-fn scoped_decision(response: &Value, offered: bool, read_dir: bool) -> PermissionCardChoice {
-    if read_dir
-        && response.get("reason").is_none()
-        && parse_string_response(response).as_deref() == Some("Allow read directory")
-    {
-        return PermissionCardChoice::AllowReadDirectory;
-    }
-    if offered
-        && response.get("reason").is_none()
-        && parse_string_response(response).as_deref() == Some("Allow session")
-    {
-        return match response.get("prefix") {
-            None => PermissionCardChoice::AllowAlways(PermissionScopeKind::Session),
-            Some(Value::String(prefix)) if !prefix.is_empty() && prefix.len() <= 160 => {
-                PermissionCardChoice::AllowSessionPrefix(prefix.clone())
+fn scoped_decision(
+    response: &Value,
+    session: bool,
+    project: bool,
+    read_dir: bool,
+) -> PermissionCardChoice {
+    if response.get("reason").is_none() {
+        match parse_string_response(response).as_deref() {
+            Some("Allow read directory") if read_dir => {
+                return PermissionCardChoice::AllowReadDirectory;
             }
-            _ => PermissionCardChoice::Reject { reason: None },
-        };
+            Some("Allow session") if session => {
+                return match response.get("prefix") {
+                    None => PermissionCardChoice::AllowAlways(PermissionScopeKind::Session),
+                    Some(Value::String(prefix)) if !prefix.is_empty() && prefix.len() <= 160 => {
+                        PermissionCardChoice::AllowSessionPrefix(prefix.clone())
+                    }
+                    _ => PermissionCardChoice::Reject { reason: None },
+                };
+            }
+            Some("Allow project") if project && response.get("prefix").is_none() => {
+                return PermissionCardChoice::AllowAlways(PermissionScopeKind::Project);
+            }
+            _ => {}
+        }
     }
     decision(response)
 }
@@ -110,7 +124,7 @@ mod tests {
     fn session_scope_requires_a_live_offer() {
         let allow = json!({"value":"Allow session"});
         assert!(matches!(
-            scoped_decision(&allow, true, false),
+            scoped_decision(&allow, true, false, false),
             PermissionCardChoice::AllowAlways(PermissionScopeKind::Session)
         ));
         for (value, offered) in [
@@ -119,7 +133,31 @@ mod tests {
             (json!({"value":"Allow session","reason":""}), true),
         ] {
             assert!(matches!(
-                scoped_decision(&value, offered, false),
+                scoped_decision(&value, offered, false, false),
+                PermissionCardChoice::Reject { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn project_scope_requires_a_live_domain_card_offer() {
+        let allow = json!({"value":"Allow project"});
+        assert_eq!(
+            scoped_decision(&allow, true, true, false),
+            PermissionCardChoice::AllowAlways(PermissionScopeKind::Project)
+        );
+        for (value, session, project) in [
+            (allow, true, false),
+            (json!({"value":"Allow project","prefix":"npm"}), true, true),
+            (
+                json!({"value":"Allow project","cancelled":true}),
+                true,
+                true,
+            ),
+            (json!({"value":"Allow project","reason":"no"}), true, true),
+        ] {
+            assert!(matches!(
+                scoped_decision(&value, session, project, false),
                 PermissionCardChoice::Reject { .. }
             ));
         }
@@ -129,11 +167,11 @@ mod tests {
     fn read_directory_and_dialog_endings_stay_distinct() {
         let dir = json!({"value":"Allow read directory"});
         assert!(matches!(
-            scoped_decision(&dir, false, true),
+            scoped_decision(&dir, false, false, true),
             PermissionCardChoice::AllowReadDirectory
         ));
         assert!(matches!(
-            scoped_decision(&dir, true, false),
+            scoped_decision(&dir, true, true, false),
             PermissionCardChoice::Reject { .. }
         ));
         for (response, sentinel) in [

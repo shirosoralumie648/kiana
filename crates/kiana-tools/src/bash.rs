@@ -102,6 +102,7 @@ use crate::renderers::bash::create_shell_renderers;
 use crate::shell_snapshot::ShellSnapshot;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size};
 
+mod network_guard;
 pub(crate) mod security;
 
 use security::{
@@ -821,12 +822,17 @@ impl BashOperations for LocalShellOperations {
             let (mut args, argv_diagnostics) = shell_argv(&shell_config, login);
             diagnostics.extend(argv_diagnostics);
             if !command_from_stdin {
-                args.push(compose_shell_script(
+                let script = compose_shell_script(
                     command,
                     &ComposeShellScriptOptions {
                         snapshot_path: snapshot_path.as_deref(),
                         extglob_guard: self.shell_name == "bash",
                     },
+                );
+                args.push(network_guard::with_pipefail(
+                    &shell_config.shell,
+                    &script,
+                    sandbox.is_some(),
                 ));
             }
 
@@ -878,7 +884,8 @@ impl BashOperations for LocalShellOperations {
             let pid = cleanup.child_mut().id();
 
             if command_from_stdin && let Some(mut stdin) = cleanup.child_mut().stdin.take() {
-                let command = command.to_string();
+                let command =
+                    network_guard::with_pipefail(&shell_config.shell, command, sandbox.is_some());
                 // TS 的 `stdin.end(command)` 不阻塞等待：放到后台任务里写，避免子进程
                 // 在写端缓冲区满时与输出管道互相等待。写失败（例如子进程提前退出）被忽略，
                 // 与 TS 的 stdin "error" 处理器一致；最终状态由 wait 决定。
@@ -893,50 +900,14 @@ impl BashOperations for LocalShellOperations {
             //
             // `pin!` 的 future 持有 `child` 的可变借用；把它放进独立块，块结束即释放，
             // 之后才能读取 relay 状态文件。
-            let (exit, timed_out, _abort_observed) = {
-                let mut timed_out = false;
-                let mut abort_observed = false;
-                let mut wait = std::pin::pin!(wait_for_child_streaming(
-                    cleanup.child_mut(),
-                    options.on_data
-                ));
-                let timeout_sleep = async {
-                    match timeout_ms {
-                        Some(timeout_ms) => {
-                            tokio::time::sleep(Duration::from_secs_f64(timeout_ms / 1000.0)).await
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let mut timeout_sleep = std::pin::pin!(timeout_sleep);
-                let abort = async {
-                    match &options.signal {
-                        Some(signal) => signal.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let mut abort = std::pin::pin!(abort);
-
-                let exit = loop {
-                    tokio::select! {
-                        result = wait.as_mut() => break result,
-                        _ = timeout_sleep.as_mut(), if !timed_out => {
-                            timed_out = true;
-                            if let Some(pid) = pid {
-                                kill_process_tree(pid);
-                            }
-                        }
-                        _ = abort.as_mut(), if !abort_observed => {
-                            abort_observed = true;
-                            if let Some(pid) = pid {
-                                kill_process_tree(pid);
-                            }
-                        }
-                    }
-                };
-                (exit, timed_out, abort_observed)
-            };
-
+            let (exit, timed_out, _abort_observed) = network_guard::wait_for_child(
+                cleanup.child_mut(),
+                options.on_data,
+                timeout_ms,
+                options.signal.as_ref(),
+                sandbox.as_deref(),
+            )
+            .await;
             let exit = exit
                 .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
             cleanup.disarm();
