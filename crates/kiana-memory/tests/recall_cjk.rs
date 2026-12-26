@@ -220,3 +220,158 @@ async fn default_provider_timeout_allows_results_after_the_previous_800_ms_limit
     assert!(report.fallback_reason.is_none());
     assert_eq!(report.selected[0].id, id);
 }
+
+fn one_item_config() -> RecallConfig {
+    RecallConfig {
+        max_selected: 1,
+        ..RecallConfig::default()
+    }
+}
+
+async fn heuristic_recall_one(service: &MemoryService, query: &str) -> kiana_memory::RecallReport {
+    RecallSession::new()
+        .recall_from_manifest(
+            service.store().scan_manifest().unwrap(),
+            query,
+            Some(&UnavailableSelector),
+            &one_item_config(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn fallback_prefers_trip_lodging_subject_over_generic_gift_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    // Same MemoryType::User category, deliberately close in measure wording.
+    let lodging = add(
+        &service,
+        "差旅住宿标准，每晚最多四百元",
+        "财务制度",
+        "出差住店报销按财务制度执行。",
+    );
+    let gift = add(
+        &service,
+        "节日礼品上限，每份两百元",
+        "福利",
+        "节日礼品额度按福利规定发放。",
+    );
+
+    let report = heuristic_recall_one(&service, "出差住店上限").await;
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, lodging);
+    assert_ne!(report.selected[0].id, gift);
+
+    // Without the trip word, "住宿上限" still selects lodging.
+    let report = heuristic_recall_one(&service, "住宿上限").await;
+    assert_eq!(report.selected[0].id, lodging);
+
+    // User-editable wording in name/description also hits directly without a model.
+    let custom = add(&service, "出差打车报销叫法", "交通费", "打车票据留存。");
+    let report = heuristic_recall_one(&service, "打车报销").await;
+    assert_eq!(report.selected[0].id, custom);
+}
+
+#[tokio::test]
+async fn fallback_keeps_upper_and_lower_limit_intent_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let upper = add(
+        &service,
+        "差旅住宿标准，每晚最多四百元",
+        "财务制度",
+        "住宿上限规定，超出部分自理。",
+    );
+    add(
+        &service,
+        "节日礼品上限，每份两百元",
+        "福利",
+        "节日礼品额度。",
+    );
+    let lower = add(
+        &service,
+        "差旅住宿补贴下限规定",
+        "财务制度",
+        "住宿补贴下限按城市等级核定。",
+    );
+
+    let report = heuristic_recall_one(&service, "住宿补贴下限").await;
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, lower);
+    assert_ne!(report.selected[0].id, upper);
+
+    // Asking for the upper limit still returns the upper-limit rule, not the lower one.
+    let report = heuristic_recall_one(&service, "住宿上限").await;
+    assert_eq!(report.selected[0].id, upper);
+}
+
+#[tokio::test]
+async fn fallback_distinguishes_cities_for_similar_trip_policies() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let beijing = add(
+        &service,
+        "北京差旅住宿上限",
+        "华北财务制度",
+        "北京出差住店每晚最多五百元。",
+    );
+    let shanghai = add(
+        &service,
+        "上海差旅住宿上限",
+        "华东财务制度",
+        "上海出差住店每晚最多六百五十元。",
+    );
+
+    assert_eq!(
+        heuristic_recall_one(&service, "北京出差住店上限")
+            .await
+            .selected[0]
+            .id,
+        beijing
+    );
+    assert_eq!(
+        heuristic_recall_one(&service, "上海出差住店上限")
+            .await
+            .selected[0]
+            .id,
+        shanghai
+    );
+}
+
+#[tokio::test]
+async fn generic_only_query_is_conservative_deterministic_and_subject_context_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let lodging = add(
+        &service,
+        "差旅住宿标准",
+        "财务制度",
+        "每晚最多四百元，这是上限规定。",
+    );
+    add(&service, "节日礼品上限", "福利", "每份两百元。");
+
+    // Only a generic measure suffix with demonstratives: no panic, no strong
+    // ungrounded confidence, and identical output on repeated calls.
+    let first = heuristic_recall_one(&service, "那个上限").await;
+    let second = heuristic_recall_one(&service, "那个上限").await;
+    assert_eq!(first.selected.len(), 1);
+    let first_ids: Vec<_> = first
+        .selected
+        .iter()
+        .map(|m| (&m.id, m.relevance))
+        .collect();
+    let second_ids: Vec<_> = second
+        .selected
+        .iter()
+        .map(|m| (&m.id, m.relevance))
+        .collect();
+    assert_eq!(first_ids, second_ids);
+    assert!(first.selected.iter().all(|m| m.relevance < 5_000));
+
+    // Existing recall APIs take only the query text (no conversation-history parameter).
+    // When subject context is present in the query, it resolves the vague follow-up.
+    let contextual = heuristic_recall_one(&service, "出差住宿那个上限").await;
+    assert_eq!(contextual.selected[0].id, lodging);
+}
