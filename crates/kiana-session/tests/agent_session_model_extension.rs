@@ -1209,6 +1209,84 @@ async fn allows_before_agent_start_handlers_to_inject_and_modify_prompt() {
     .await;
 }
 
+/// #396：无人值守的系统提示段在 `before_agent_start` 处理器改写 system prompt 后
+/// 仍会保留（处理器基于事件里的提示拼接，而不是替换掉它）。
+#[tokio::test]
+async fn unattended_prompt_survives_before_agent_start_override() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            extension_factories: vec![factory(|kiana| {
+                let _ = kiana.on(
+                    ExtensionEventKind::BeforeAgentStart,
+                    standard(|event, _ctx| {
+                        let system_prompt = match &event {
+                            ExtensionEvent::BeforeAgentStart(
+                                kiana_ext_api::events::BeforeAgentStartEvent::User(user),
+                            ) => user.system_prompt.clone(),
+                            ExtensionEvent::BeforeAgentStart(
+                                kiana_ext_api::events::BeforeAgentStartEvent::Custom(custom),
+                            ) => custom.system_prompt.clone(),
+                            _ => String::new(),
+                        };
+                        Box::pin(async move {
+                            Ok(Some(ExtensionEventResult::BeforeAgentStart(
+                                BeforeAgentStartEventResult {
+                                    message: None,
+                                    system_prompt: Some(format!(
+                                        "{system_prompt}\n\nextra instructions"
+                                    )),
+                                    system_prompt_sections: None,
+                                },
+                            )))
+                        })
+                    }),
+                );
+            })],
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_unattended(true);
+        let captured: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&captured);
+        harness.set_responses(vec![FauxResponseStep::message_factory(move |input| {
+            let sink = Arc::clone(&sink);
+            let context = input.context.as_context().clone();
+            async move {
+                let prompt =
+                    kiana_ai::utils::transcript::get_current_system_prompt(&context.messages);
+                *sink.lock().unwrap() = prompt;
+                faux_assistant_message("done", Default::default())
+            }
+        })]);
+
+        harness
+            .session
+            .prompt("hello".to_string(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        let prompt = captured.lock().unwrap().clone();
+        assert!(prompt.contains("extra instructions"), "prompt: {prompt}");
+        assert!(prompt.contains("<unattended_mode>"), "prompt: {prompt}");
+        assert!(
+            prompt.contains(
+                "This run is non-interactive: no interactive user is available to answer questions."
+            ),
+            "prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("The AskUserQuestion tool is not available."),
+            "prompt: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Yes allows this action for the rest of this session."),
+            "prompt: {prompt}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
 /// TS: "bindExtensions emits session_start and reload emits session_shutdown then session_start"
 #[tokio::test]
 async fn bind_extensions_and_reload_emit_lifecycle_events() {

@@ -451,6 +451,7 @@ impl Core {
             permissions_disabled,
             auto_approve_ask: AtomicBool::new(false),
             continue_after_reject: AtomicBool::new(false),
+            unattended: AtomicBool::new(false),
             external_permission_handler: Mutex::new(None),
             additional_writable_roots: Mutex::new(Vec::new()),
             additional_readable_paths: Mutex::new(Vec::new()),

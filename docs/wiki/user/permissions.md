@@ -11,8 +11,8 @@
 ## 快速开始
 
 不写任何权限配置时，会话默认使用 `workspace` 模式：工作区内读/写/可分析执行
-放行，工作区外与 MCP 询问，凭据路径拒绝；无交互 UI（print/RPC headless）时询问
-一律转为拒绝。需要更保守或更宽松时显式选择：
+放行，工作区外与 MCP 询问，凭据路径拒绝；print/json 无交互 UI 时询问一律按非交互
+拒绝处理（RPC 通过自己的审批通道处理）。需要更保守或更宽松时显式选择：
 
 ```bash
 # 默认安全工作区：区内读写/可分析执行放行，区外询问
@@ -218,7 +218,7 @@ Linux bubblewrap 沙箱支持托管网络代理，可以把联网限制在明确
 
 **拒绝后本轮怎么走。** 直接拒绝（`Esc` 或未写理由的拒绝）会让本轮停下：同一批里排在后面、还没开始且会改东西的调用不再执行，标成“因为前一步被拒绝，没有执行”；只读调用照常执行；已经在跑的命令不受影响，历史里每个调用都有对应的结果。本轮停下后光标回到输入框，用户可以直接说下一步。
 
-在拒绝理由输入框里写明理由再拒绝时，本轮不停止：理由会交给模型，模型按理由调整后继续；同一批里排在后面的非只读调用仍然跳过。给模型的话会写清用户拒绝了什么、不要换一个工具做同一件事、不确定就问。会话设置里可以改成「拒绝后继续」：开启后拒绝不跳过同批调用也不停本轮，只把拒绝和理由交回模型（没有理由时让模型停下或询问）。这个开关只在当前会话生效，不写入设置文件。`-p` 无头模式按 #396 的 fail-closed 规则处理，不当作有人点击拒绝。
+在拒绝理由输入框里写明理由再拒绝时，本轮不停止：理由会交给模型，模型按理由调整后继续；同一批里排在后面的非只读调用仍然跳过。给模型的话会写清用户拒绝了什么、不要换一个工具做同一件事、不确定就问。会话设置里可以改成「拒绝后继续」：开启后拒绝不跳过同批调用也不停本轮，只把拒绝和理由交回模型（没有理由时让模型停下或询问）。这个开关只在当前会话生效，不写入设置文件。`-p` / `--mode json` 无头模式按非交互规则 fail-closed 处理，不当作有人点击拒绝：给模型的说明会写清没人能批准、不要重试同一条调用，并给出可照抄的 `--allow` 参数（规则本身不够时指向 `--yes`）。
 
 见[终端审批处理](../../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)和[操作图示](interactive-mode.md#审批卡与模态)。RPC 宿主没有接入进程内审批卡时，[适配器](../../../crates/kiana-server/src/rpc_mode/ui/permission.rs)使用选择列表，遵循宿主实际提供的选项。
 
@@ -235,7 +235,7 @@ Linux bubblewrap 沙箱支持托管网络代理，可以把联网限制在明确
 - 写入 `.git` / `.kiana`（安全确认每次重新询问）。
 - 声明 `destructiveHint: true` 或 `openWorldHint: true` 的 MCP 工具。
 
-没有交互式 UI（`--print`、`--mode json`；RPC 通过 `extension_ui_request` 有审批通道）时，「询问」默认按拒绝处理，不会静默放行。print/json 路径可以用 `--yes` / `-y` 把这种无 UI 的 `Ask` 当作 Allow once（等效于有人点击「本次允许」，并留下 `permission_decided` 事件）；它不是 bypass，`Deny` 规则、灾难性命令检查与权限模式仍然优先。详见[无头模式](headless.md#自动批准--yes)。
+没有交互式 UI（`--print`、`--mode json`；RPC 通过 `extension_ui_request` 有审批通道）时，「询问」默认按拒绝处理，不会静默放行。被拒时交给模型的是非交互说明（`Permission required for this action:`、`Reason:`、没人能批准、不要重试同一条调用，以及可照抄的 `--allow` 参数；规则本身不够时指向 `--yes`），不是审批卡文案。print/json 路径可以用 `--yes` / `-y` 把这种无 UI 的 `Ask` 当作 Allow once（等效于有人点击「本次允许」，并留下 `permission_decided` 事件）；它不是 bypass，`Deny` 规则、灾难性命令检查与权限模式仍然优先。详见[无头模式](headless.md#自动批准--yes)。
 
 ## 规则参考
 
@@ -567,7 +567,8 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **默认启用**：没有 `permissions`、权限 flag 或环境变量时使用 `workspace` 模式，并安装 `workspace-write` 沙箱；工作区外与不可分析的调用会询问（无 UI 时拒绝）。只有显式 `mode: "off"` / `KIANA_PERMISSIONS=off` 才关闭权限层。
 - **`read-only` 优先执行类别门控**。门控对读取、写入、执行、网络和 MCP 的拒绝先于 `allow` 和已有批准。内建 Bash 的允许前缀由 `planning.readOnlyShell.allow` 配置。只有 `Other` 类工具可借助规则或已有批准覆盖默认只读拒绝。 [计划模式与只读命令](#计划模式与只读命令)
 - **`bypass` 下的拒绝**：显式 `deny` 规则仍然生效。当前读写边界键在 `bypass` 下仍会拒绝，是否保留该行为待产品确认。`disableBypassPermissionsMode` 为真时，`bypass` 会被降级为 `default`。
-- **非交互模式默认不自动批准**：`--print`、`--mode json` 没有审批通道时，「询问」一律转为拒绝。可以显式加 `--yes` / `-y` 把这种 `Ask` 当作 Allow once（每次都有 `permission_decided` 审计事件），或用 `--allow` / `--permission-mode` 预先放行。`--yes` 不是 bypass，`Deny` 仍然优先；RPC 有自己的审批通道，不受影响。
+- **非交互模式默认不自动批准**：`--print`、`--mode json` 没有审批通道时，「询问」一律转为拒绝。拒绝时模型收到的说明会列出操作摘要与原因、要求不要重试同一条调用，并给出可照抄的 `--allow` 参数；`curl` 等网络命令、显式 Ask 规则或非简单命令只靠 `--allow` 放行不了时，说明会指向 `--yes` 或交互审批。可以显式加 `--yes` / `-y` 把这种 `Ask` 当作 Allow once（每次都有 `permission_decided` 审计事件），或用 `--allow` / `--permission-mode` 预先放行。`--yes` 不是 bypass，`Deny` 仍然优先；RPC 有自己的审批通道，不受影响。
+- **无人值守不提供 `AskUserQuestion`**：`--print`、`--mode json` 运行会把它从工具表、工具定义和 active 工具列表移除；系统提示会说明本次非交互、信息不全时按最合理理解继续并把假设写进最终回复。有交互 UI、RPC 或 ACP 时照常提供。
 - **「总是允许」有边界**：`.git` / `.kiana` 写入、`destructiveHint` / `openWorldHint` 的 MCP 工具只能逐次批准；`Project` / `Local` 作用域要求项目受信任。
 - **动态展开按不可静态判定处理**：`$VAR` / `${VAR}` / `$(...)` / 反引号、`xargs` / `eval` / `exec`，以及命令位置上的解释器脚本（`python3 script.py`、`bash run.sh`、`node -e '…'`、`find -exec`）会让 `analysis_incomplete` 为真：Allow 规则（含「总是允许」）不能放行，只能询问或拒绝。这是保守判定，真正的隔离仍由沙箱负责。
 - **IDE Space 中的不可静态判定命令**：在 IDE Host 调用 `confine_tools_to_root` 绑定的 Space 内，cwd 仍在项目内且 `analysis_incomplete` 的 shell 命令不再被 Space 层一律硬拒。本机沙箱可用时在仅限 Space 根可写的项目沙箱里执行（普通 Ask 自动转为沙箱内放行，显式 Ask 规则与 `.git`/`.kiana` 保护写仍会询问，Deny 保持拒绝）；沙箱不可用时转为只允许「允许一次」的高风险审批（`--yes` 不自动放行，也不能持久化记住）。只读模式、`Deny` 规则、`denyInsteadOfPrompting` 拒绝这类命令时会在原因后追加策略说明与处理方法。终端版 CLI 不调用 `confine_tools_to_root`，权限规则不变。
@@ -594,6 +595,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
    - `Permission denied by rule...`：命中了拒绝规则（`Deny`），不会弹出审批卡。
    - `Permission denied by the user.` 或 `Permission denied by the user: 理由`：用户在审批卡上显式选了拒绝，可以带拒绝理由。
    - `Permission prompt could not be shown...`：审批界面没能显示或没能给出有效审批决定（例如卡片无法与当前工具调用对应、界面关闭或超时）。模型会被告知这不是用户拒绝。
+   - `Permission required for this action:` / `This run is non-interactive: no one can approve this action.`（print/json 无人值守）：非交互运行遇到 `Ask`，没人能批准。说明里有 `Reason:`、不要重试的提示、跳过并写进最终回复的要求，以及可照抄的 `--allow` 参数；规则本身不够时指向 `--yes`。`permission_denied` 事件的 `reason` 仍以 `No interactive UI is available to approve this action.` 结尾。这也不是用户拒绝。
    - `No interactive UI is available to approve this action.`：当前运行根本没有交互式界面（例如无审批通道的 print/RPC headless）。这也不是用户拒绝。
    - `Permission check was cancelled...`：审批在作出决定前被取消（例如用户按 `Esc` 关闭审批框、会话中止）。模型同样会被告知这不是用户拒绝。
    - `Project is not trusted...`：写回项目作用域时项目未受信任。
