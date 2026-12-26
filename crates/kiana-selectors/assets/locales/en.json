@@ -609,6 +609,8 @@
     "native.work.division": "Review assignments",
     "native.work.agenda": "Personal agenda",
     "native.approval.reason_keys_short": "Enter Decline   Tab Back",
-    "native.approval.shortcut_short": "1/Y Select   3/N Reason   Enter   Esc"
+    "native.approval.shortcut_short": "1/Y Select   3/N Reason   Enter   Esc",
+    "native.approval.reason_keys_compact": "Enter Decline  Esc",
+    "native.approval.shortcut_compact": "Enter Confirm  Esc"
   }
 }

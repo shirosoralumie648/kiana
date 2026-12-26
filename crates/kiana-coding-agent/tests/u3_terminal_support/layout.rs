@@ -273,8 +273,8 @@ impl Frame {
     }
 }
 
-fn narrow_model(provider: &str) {
-    let fixture = fixture(provider, Language::Zh);
+fn narrow_model(provider: &str, language: Language) {
+    let fixture = fixture(provider, language);
     let model_file = fixture.agent_file("models.json");
     let mut models = read_json(&model_file);
     let model = &mut models["providers"]["fixture"]["models"][0];
@@ -285,17 +285,27 @@ fn narrow_model(provider: &str) {
     process.args(["--thinking", "medium"]);
     let mut terminal = Terminal::spawn(process, 25, 19);
     let capture = |terminal: &mut Terminal, marker| {
-        Frame::sized(terminal, Surface::Model, 25, 19, Language::Zh, &[marker])
+        Frame::sized(terminal, Surface::Model, 25, 19, language, &[marker])
     };
-    capture(&mut terminal, "描述任务");
+    capture(
+        &mut terminal,
+        language.choose("描述任务", "Describe a task"),
+    );
     command(&mut terminal, "/effort");
-    let unselected = capture(&mut terminal, "仅本会话");
+    let unselected = capture(
+        &mut terminal,
+        language.choose("仅本会话", "Tab · This session"),
+    );
     let (right, y) = unselected.find("‹medium›");
     click(&mut terminal, right + visible_width("‹medium"), y);
     let effort = capture(&mut terminal, "‹high›");
-    effort.click(&mut terminal, "设为默认");
-    let selected = capture(&mut terminal, "● 设为默认");
-    let (_, y) = selected.find("● 设为默认");
+    effort.click(
+        &mut terminal,
+        language.choose("设为默认", "Tab · This session"),
+    );
+    let selected_label = language.choose("● 设为默认", "Tab · Set as default");
+    let selected = capture(&mut terminal, selected_label);
+    let (_, y) = selected.find(selected_label);
     selected.check(
         !selected.rows[y].contains('…'),
         y,
@@ -310,6 +320,41 @@ fn narrow_model(provider: &str) {
             [format!("fixture/{MODEL}")],
         "high"
     );
+}
+
+fn narrow_approval(provider: &str, language: Language) {
+    let fixture = fixture(provider, language);
+    let mut terminal = Terminal::spawn(agent_command(&fixture), 25, 19);
+    Frame::sized(
+        &mut terminal,
+        Surface::Agent,
+        25,
+        19,
+        language,
+        &[Surface::Agent.label(language)],
+    );
+    command(&mut terminal, "Render the geometry fixture");
+    let approval = Frame::sized(
+        &mut terminal,
+        Surface::Approval,
+        25,
+        19,
+        language,
+        &["must-not-run.txt"],
+    );
+    approval.last_hint(language.choose("Enter 确认", "Enter Confirm"));
+    approval.last_hint("Esc");
+    approval.click(&mut terminal, "Esc");
+    Frame::sized(
+        &mut terminal,
+        Surface::Agent,
+        25,
+        19,
+        language,
+        &["Geometry complete."],
+    );
+    terminal.quit();
+    assert!(!fixture.project().join("must-not-run.txt").exists());
 }
 
 fn click(terminal: &mut Terminal, x: usize, y: usize) {
@@ -443,7 +488,7 @@ async fn native_terminal_layout_matrix() {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(mock)
-        .expect(16)
+        .expect(20)
         .mount(&server)
         .await;
     let provider = format!("{}/v1", server.uri());
@@ -457,7 +502,10 @@ async fn native_terminal_layout_matrix() {
             });
         }
     });
-    narrow_model(&provider);
+    for language in [Language::Zh, Language::En] {
+        narrow_model(&provider, language);
+        narrow_approval(&provider, language);
+    }
     server.verify().await;
     println!(
         "9 native surfaces × 4 widths × 2 languages: {:.2}s",

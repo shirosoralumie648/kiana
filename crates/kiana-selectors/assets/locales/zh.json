@@ -609,6 +609,8 @@
     "native.work.division": "查看分工",
     "native.work.agenda": "个人待办",
     "native.approval.reason_keys_short": "Enter 拒绝   Tab 返回",
-    "native.approval.shortcut_short": "1/Y 选中   3/N 说明   Enter   Esc"
+    "native.approval.shortcut_short": "1/Y 选中   3/N 说明   Enter   Esc",
+    "native.approval.reason_keys_compact": "Enter 拒绝  Esc",
+    "native.approval.shortcut_compact": "Enter 确认  Esc"
   }
 }

@@ -167,36 +167,32 @@ impl Ui {
                 .theme
                 .ink(Mint, &clip("仅本会话切换 · 原图保留，不改默认模型", w));
         }
-        if w < 23 {
+        let temporary = self.locale.text("native.agent.model_temporary");
+        let default = self.locale.text("native.agent.model_default");
+        // 两个选项连同标记和间隔在当前语言下实际占用的列数。
+        let options = 2 + visible_width(&temporary) + 3 + 2 + visible_width(&default);
+        if options > w {
             hits.row(0, y, w, Target::Key("\t"));
             let scope = if self.selection.save {
-                "native.agent.model_default"
+                &default
             } else {
-                "native.agent.model_temporary"
+                &temporary
             };
-            return self.theme.ink(
-                Peach,
-                &clip(&format!("Tab · {}", self.locale.text(scope)), w),
-            );
+            return self.theme.ink(Peach, &clip(&format!("Tab · {scope}"), w));
         }
-        let mut line = match w {
-            31.. => "  Tab   ".to_owned(),
-            27.. => "Tab ".to_owned(),
-            _ => String::new(),
+        let mut line = if options + 8 <= w {
+            "  Tab   ".to_owned()
+        } else if options + 4 <= w {
+            "Tab ".to_owned()
+        } else {
+            String::new()
         };
-        for (save, key) in [
-            (false, "native.agent.model_temporary"),
-            (true, "native.agent.model_default"),
-        ] {
+        for (save, text) in [(false, temporary), (true, default)] {
             if save {
                 line.push_str("   ");
             }
             let active = save == self.selection.save;
-            let label = format!(
-                "{} {}",
-                if active { "●" } else { "○" },
-                self.locale.text(key)
-            );
+            let label = format!("{} {}", if active { "●" } else { "○" }, text);
             let x = visible_width(&line);
             if x + visible_width(&label) <= w {
                 hits.row(x, y, visible_width(&label), Target::Scope(save));
