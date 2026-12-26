@@ -8,7 +8,7 @@
 | --- | --- |
 | 页面范围 | 仓库开发、运行架构、产品模式、接口、安全、数据、验证和发布的唯一维护型工程知识库 |
 | 总维护责任 | 变更所属模块的代码维护者负责技术事实；仓库维护者负责页面结构、交叉链接和过期内容清理 |
-| 最后核对 | 2026-12-23 |
+| 最后核对 | 2026-12-26 |
 | 权威性 | 本 Wiki 说明仓库当前实现和明确的产品约束。源代码、公开协议与持久化迁移定义是事实依据。页面里标为“目标”或“未实现”的内容不能当作已交付功能 |
 
 ## 先读这些
@@ -48,6 +48,7 @@
 | [工程与运维](10-engineering-operations.md) | 开发环境、配置、集成、遥测、测试、构建和发布 | `scripts/`、`.github/`、`kiana-config`、`kiana-telemetry` |
 | [扩展与公开 SDK](11-extensions-and-sdk.md) | 扩展 API、插件运行时、MCP、PTC、SDK 与 LSP | `kiana-ext-api`、`kiana-extensions`、`kiana-mcp`、`kiana-sdk`、`sdks/` |
 | [验证矩阵与产品验收](12-validation.md) | 验证命令、证据口径、当前缺口和验收记录 | `crates/*/tests`、`evals/`、`artifacts/gates/` |
+| [三方评测现状与可追溯结论](reference/three-way-evaluation.md) | 三方正式评测（900 席）与 Kiana Work 对照（360 席）的设计口径、冻结身份、本机原始结果现状、不可比边界与离线复算方法 | `evals/` |
 | [版本、发布与兼容性](13-release-and-compatibility.md) | 版本化文件、发行工件、升级与兼容保证 | `.github/workflows/`、`scripts/`、`Cargo.toml` |
 | [术语表](14-glossary.md) | 项目内术语的单一解释 | Wiki 总维护责任 |
 | [Agent 研究与 Work 落地](reference/research-agent-work.md) | 论文和参考项目到 Kiana 机制的映射及实施顺序 | Agent Core、Work Engine、记忆和验证维护者 |
