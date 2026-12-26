@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::apply::{
     CHECK_TIMEOUT, CheckCommand, CheckOutcome, DeltaBundle, MERGE_CANCELLED_MESSAGE,
-    MergeCheckRequest, ensure_not_cancelled, precheck_target, prepare_merged_tree,
+    MergeCheckRequest, ensure_not_cancelled, ownership_in, precheck_target, prepare_merged_tree,
     resolve_check_dir, tail_text,
 };
 use super::ops::{
@@ -19,7 +19,8 @@ use super::ops::{
     isolated_auto_apply_from_value, run_tasks_argv, split_command_args,
 };
 use super::store::{
-    check_commands_from_criteria, load_handoff_sidecar, save_handoff_sidecar_preserving_baseline,
+    check_commands_from_criteria, load_handoff_sidecar, save_handoff_sidecar,
+    save_handoff_sidecar_preserving_baseline,
 };
 use super::*;
 use crate::subagent::isolation::{
