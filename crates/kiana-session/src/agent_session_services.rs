@@ -586,6 +586,8 @@ pub struct SessionRuntimeExtensions {
     pub ide_runtime: Option<crate::integrations::ide::IdeRuntimeHandle>,
     /// 会话启动时捕获的 `<git_status>` 系统提示快照。
     pub git_status_snapshot: Option<String>,
+    /// 为真时不自动发现模型，保留空模型交给宿主让用户选。
+    pub skip_default_model_discovery: bool,
 }
 
 /// 从已创建的服务构造会话，并传入本次会话的记忆开关。
@@ -657,6 +659,7 @@ pub async fn create_agent_session_from_services_with_continuity_default(
         resource_loader: Some(Arc::clone(&options.services.resource_loader)),
         session_manager: Some(options.session_manager),
         model: options.model,
+        skip_default_model_discovery: extensions.skip_default_model_discovery,
         thinking_level: options.thinking_level,
         scoped_models: options.scoped_models,
         tools: options.tools,

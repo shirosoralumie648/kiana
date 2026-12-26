@@ -476,11 +476,13 @@ fn catalog_models(
     declared: &mut HashMap<String, CatalogMetadata>,
 ) -> Result<Vec<AnyModel>, DiscoveryError> {
     let mut valid_id = false;
-    let seed: HashMap<_, _> = seed
-        .iter()
-        .map(|model| (model.model().id.as_str(), model))
+    // 按名字+用途选种子：同名的聊天种子优先于分类器/图像种子，避免聊天行被克隆成分类器。
+    let (seed_by_id, chat_seed) = crate::models::model_family::catalog_seed_maps(seed);
+    let chat_seed_models: Vec<Model> = chat_seed
+        .values()
+        .map(|entry| entry.model().clone())
         .collect();
-    let models: Vec<_> = rows
+    let mut models: Vec<_> = rows
         .iter()
         .filter_map(|row| {
             let id = row
@@ -501,7 +503,7 @@ fn catalog_models(
             }
             valid_id = true;
             if row.get("lifecycle").and_then(Value::as_str) == Some("retired")
-                || (!seed.contains_key(id) && metadata::explicitly_non_chat(row))
+                || (!seed_by_id.contains_key(id) && metadata::explicitly_non_chat(row))
             {
                 return None;
             }
@@ -522,7 +524,16 @@ fn catalog_models(
                     price,
                 )));
             }
-            let model = model_from_row(row, id, target, seed.get(id).copied(), auth, &metadata);
+            let seed_entry = chat_seed
+                .get(id)
+                .copied()
+                .or_else(|| seed_by_id.get(id).copied());
+            let mut model = model_from_row(row, id, target, seed_entry, auth, &metadata);
+            crate::models::model_family::apply_catalog_family_thinking(
+                &target.provider,
+                &mut model,
+                &chat_seed_models,
+            );
             declared.insert(id.to_owned(), metadata);
             Some(model)
         })
@@ -530,6 +541,16 @@ fn catalog_models(
     if !rows.is_empty() && !valid_id {
         return Err(DiscoveryError::InvalidCatalog);
     }
+    // discovered 会整体替换内置种子；只保留远端同 id 的非聊天种子（如与聊天同名的分类器），
+    // 让同名两种用途都能继续用，同时不把远端未列出的非聊天种子塞进账号目录。
+    let remote_ids: HashSet<&str> = declared.keys().map(String::as_str).collect();
+    crate::models::model_family::append_preserved_non_chat_seeds(
+        &mut models,
+        seed,
+        rows,
+        &remote_ids,
+        metadata::explicitly_non_chat,
+    );
     Ok(models)
 }
 
@@ -568,9 +589,11 @@ fn model_from_row(
         .unwrap_or(id)
         .to_owned();
     metadata.apply(&mut model);
-    match seed.map(AnyModel::model_type) {
-        Some(ModelType::Image) => AnyModel::Image(model),
-        Some(ModelType::Classifier) => AnyModel::Classifier(model),
-        _ => AnyModel::Chat(model),
+    let kind = seed.map(AnyModel::model_type).unwrap_or(ModelType::Chat);
+    model.model_type = (kind != ModelType::Chat).then_some(kind);
+    match kind {
+        ModelType::Image => AnyModel::Image(model),
+        ModelType::Classifier => AnyModel::Classifier(model),
+        ModelType::Chat => AnyModel::Chat(model),
     }
 }

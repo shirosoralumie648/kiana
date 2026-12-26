@@ -1,9 +1,14 @@
 //! Prefer the authenticated catalog. Legacy providers without a listing still
 //! allow explicit custom IDs and use their bundled preferences as a fallback.
 use super::{
-    DEFAULT_MODEL_PER_PROVIDER, Model, ModelReferenceTarget, ModelResolverRuntime,
-    ModelThinkingLevel, ResolveCliModelResult, build_fallback_model,
+    DEFAULT_MODEL_PER_PROVIDER, InitialModelResult, Model, ModelReferenceTarget,
+    ModelResolverRuntime, ModelThinkingLevel, ResolveCliModelResult, build_fallback_model,
+    effective_default_thinking_level,
 };
+use crate::models::model_family::{
+    build_family_custom_model, missing_model_message, thinking_level_sent, unverified_model_notice,
+};
+use crate::settings::Settings;
 
 pub(super) fn preferred<'a>(
     available: &'a [Model],
@@ -37,9 +42,11 @@ pub(super) fn custom_model(
     runtime: &dyn ModelResolverRuntime,
 ) -> ResolveCliModelResult {
     if runtime.has_account_catalog(&target.provider) {
+        let available = runtime.get_models();
+        let message = missing_model_message(&target.provider, &target.model_id, &available);
         return ResolveCliModelResult {
             error: Some(format!(
-                "Model \"{}\" is absent from the account catalog for \"{}\". Use --list-models or define a private model in models.json.",
+                "{message} Model \"{}\" is absent from the account catalog for \"{}\". Use --list-models or define a private model in models.json.",
                 target.model_id, target.provider
             )),
             ..Default::default()
@@ -57,7 +64,8 @@ pub(super) fn custom_model(
     };
     let fallback_model = build_fallback_model(&target.provider_models, &model_id);
     let requested_thinking = cli_thinking.or(fallback_thinking);
-    let model = if requested_thinking.is_some_and(|level| level != ModelThinkingLevel::Off) {
+    let requested = requested_thinking.unwrap_or(ModelThinkingLevel::Off);
+    let mut model = if requested != ModelThinkingLevel::Off {
         Model {
             reasoning: Some(true),
             ..fallback_model
@@ -65,6 +73,13 @@ pub(super) fn custom_model(
     } else {
         fallback_model
     };
+    if let Some(template) = crate::models::model_family::family_thinking_template(
+        &model.provider,
+        &model_id,
+        &target.provider_models,
+    ) {
+        crate::models::model_family::apply_family_thinking(template, &mut model);
+    }
     ResolveCliModelResult {
         model: Some(model),
         thinking_level: fallback_thinking,
@@ -73,5 +88,82 @@ pub(super) fn custom_model(
             target.provider
         )),
         error: None,
+    }
+}
+
+/// Resolve the user's configured default model without silently swapping it.
+/// `None` means the caller's existing fallback may run (not a missing explicit ID).
+pub(super) fn configured_default(
+    provider: &str,
+    model_id: &str,
+    requested_thinking: Option<ModelThinkingLevel>,
+    model_levels: Option<&indexmap::IndexMap<String, ModelThinkingLevel>>,
+    runtime: &dyn ModelResolverRuntime,
+    settings: Option<&Settings>,
+) -> Option<InitialModelResult> {
+    let per_model =
+        model_levels.and_then(|levels| levels.get(&format!("{provider}/{model_id}")).copied());
+    if let Some(found) = runtime.get_model(provider, model_id) {
+        if !runtime.has_configured_auth(&found.provider) {
+            return None;
+        }
+        let explicit = requested_thinking.or(per_model);
+        let defaults = settings.cloned().unwrap_or_default();
+        let (thinking_level, default_warning) = explicit.map_or_else(
+            || effective_default_thinking_level(&defaults, Some(&found)),
+            |level| (level, None),
+        );
+        let sent = thinking_level_sent(&found, thinking_level);
+        let warning = if !runtime.has_account_catalog(provider) {
+            // 列表没取到：即使内置目录里有这个型号，也没有向账号核对过，必须提示。
+            Some(unverified_model_notice(model_id, sent, thinking_level))
+        } else if !sent {
+            Some(join_notice(
+                default_warning,
+                format!(
+                    "Model \"{model_id}\" does not support thinking level {thinking_level:?}; {}",
+                    crate::models::model_family::UNMAPPED_THINKING_NOTICE
+                ),
+            ))
+        } else {
+            default_warning
+        };
+        return Some(InitialModelResult {
+            model: Some(found),
+            thinking_level,
+            fallback_message: warning,
+        });
+    }
+    if runtime.has_account_catalog(provider) {
+        let message = missing_model_message(provider, model_id, &runtime.get_models());
+        return Some(InitialModelResult {
+            model: None,
+            thinking_level: requested_thinking.unwrap_or(ModelThinkingLevel::Off),
+            fallback_message: Some(message),
+        });
+    }
+    let candidates = runtime.get_models();
+    let (model, inferred) = build_family_custom_model(&candidates, provider, model_id);
+    let defaults = settings.cloned().unwrap_or_default();
+    let (thinking_level, base_warning) = requested_thinking.or(per_model).map_or_else(
+        || effective_default_thinking_level(&defaults, Some(&model)),
+        |level| (level, None),
+    );
+    let warning = unverified_model_notice(
+        model_id,
+        inferred && thinking_level_sent(&model, thinking_level),
+        thinking_level,
+    );
+    Some(InitialModelResult {
+        model: Some(model),
+        thinking_level,
+        fallback_message: Some(join_notice(base_warning, warning)),
+    })
+}
+
+fn join_notice(first: Option<String>, second: String) -> String {
+    match first {
+        Some(existing) if !existing.is_empty() => format!("{existing}. {second}"),
+        _ => second,
     }
 }

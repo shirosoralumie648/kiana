@@ -11,6 +11,7 @@ mod azure_openai_base_url;
 mod azure_openai_completions;
 mod azure_openai_responses_reasoning_replay;
 mod azure_openai_tool_choice;
+mod catalog_request_body;
 mod cloudflare_ai_binding;
 mod cloudflare_stream;
 mod cloudflare_workers_ai_system_one;

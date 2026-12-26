@@ -37,6 +37,7 @@ pub mod composer;
 pub mod config_file;
 mod hosted;
 mod login;
+pub mod model_family;
 pub mod public_catalog;
 pub mod registry;
 pub mod remote_catalog;

@@ -206,6 +206,8 @@ pub struct CreateAgentSessionOptions {
     pub model_runtime: Option<ModelRuntime>,
     /// 模型。默认来自设置或第一个可用模型。
     pub model: Option<Model>,
+    /// 为真时不按设置/恢复记录/偏好模型自动发现模型，留给宿主在界面里让用户选。
+    pub skip_default_model_discovery: bool,
     /// thinking level。默认来自设置（clamp 到模型能力）。
     pub thinking_level: Option<ModelThinkingLevel>,
     /// 可循环的模型（交互模式 Ctrl+P）。
@@ -348,6 +350,7 @@ pub(crate) async fn create_agent_session_with_env(
         agent_dir: agent_dir_option,
         model_runtime: model_runtime_option,
         model: explicit_model,
+        skip_default_model_discovery,
         thinking_level: explicit_thinking_level,
         scoped_models,
         no_tools,
@@ -490,7 +493,8 @@ pub(crate) async fn create_agent_session_with_env(
         model_runtime.get_model(provider, model_id)
     });
 
-    if model.is_none()
+    if !skip_default_model_discovery
+        && model.is_none()
         && has_existing_session
         && let Some(session_model) = &session_model
     {
@@ -509,7 +513,7 @@ pub(crate) async fn create_agent_session_with_env(
         }
     }
 
-    if model.is_none() {
+    if model.is_none() && !skip_default_model_discovery {
         // 默认发现只在"没有可恢复模型"时兜底；scoped_models 传空是因为
         // 交互模式的 Ctrl+P 循环列表不应影响首模型选择（spec 阶段 B11）。
         let result = find_initial_model_with_settings(
@@ -528,7 +532,12 @@ pub(crate) async fn create_agent_session_with_env(
         model = result.model;
         discovered_thinking = Some((result.thinking_level, result.fallback_message));
         match &model {
-            None => model_fallback_message = Some(format_no_models_available_message()),
+            None => {
+                model_fallback_message = discovered_thinking
+                    .as_ref()
+                    .and_then(|(_, warning)| warning.clone())
+                    .or_else(|| Some(format_no_models_available_message()));
+            }
             Some(found) => {
                 if let Some(existing) = &mut model_fallback_message {
                     existing.push_str(&format!(". Using {}/{}", found.provider, found.id));

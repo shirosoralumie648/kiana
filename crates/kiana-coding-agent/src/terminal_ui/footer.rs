@@ -77,15 +77,30 @@ pub(crate) fn session_status(
     locale: Locale,
     session: &kiana_session::AgentSession,
 ) -> Vec<StatusItem> {
-    let model = kiana_session::readonly_commands::selected_model_id(session);
+    let routed = session.routed_model();
+    let effective_model = routed
+        .as_ref()
+        .map(|routed| routed.model.clone())
+        .or_else(|| kiana_session::readonly_commands::selected_model(session))
+        .map(|model| {
+            session
+                .model_runtime()
+                .get_model(&model.provider, &model.id)
+                .unwrap_or(model)
+        });
     let mut status = Vec::new();
-    if let Some(model) = model {
-        status.push(StatusItem::new(model, Strong, "model"));
-        status.push(StatusItem::new(
-            locale.effort(session.thinking_level()),
-            Hint,
-            "effort",
-        ));
+    if let Some(model) = effective_model {
+        let requested = routed
+            .as_ref()
+            .and_then(|routed| routed.thinking_level)
+            .unwrap_or_else(|| session.thinking_level());
+        let effective = kiana_ai::models::clamp_thinking_level(&model, requested);
+        status.push(StatusItem::new(model.id, Strong, "model"));
+        let mut effort = locale.effort(effective);
+        if effective != requested {
+            effort.push_str(" · 这个型号没有按你选的强度发");
+        }
+        status.push(StatusItem::new(effort, Hint, "effort"));
     } else {
         status.push(StatusItem::new(
             format!("{} · /model", locale.text("shell.no_model")),

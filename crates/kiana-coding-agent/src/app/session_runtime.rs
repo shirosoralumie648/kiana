@@ -354,6 +354,7 @@ async fn create_runtime_session(
         runtime_workspace_integrations(&captures, &cwd, &settings_manager, &integrations).await;
     let continuity_default =
         legacy_work::prepare_continuity(&captures, &agent_dir, &settings_manager, &session_manager);
+    let defer_model_selection = built.defer_model_selection;
     let created = create_agent_session_from_services_with_continuity_default(
         CreateAgentSessionFromServicesOptions {
             services,
@@ -388,6 +389,7 @@ async fn create_runtime_session(
             host_only_tool_names: mcp_permission_tool.into_iter().map(str::to_owned).collect(),
             ide_runtime,
             git_status_snapshot,
+            skip_default_model_discovery: defer_model_selection,
         },
         continuity_default,
     )
