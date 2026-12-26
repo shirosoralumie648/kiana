@@ -31,9 +31,19 @@ pub static USER_DOCS: &[EmbeddedDoc] = &[
         content: include_str!("../../../docs/wiki/user/account-security.md"),
     },
     EmbeddedDoc {
+        name: "accounts.md",
+        slug: "accounts",
+        content: include_str!("../../../docs/wiki/user/accounts.md"),
+    },
+    EmbeddedDoc {
         name: "agent-and-work.md",
         slug: "agent-and-work",
         content: include_str!("../../../docs/wiki/user/agent-and-work.md"),
+    },
+    EmbeddedDoc {
+        name: "background-tasks.md",
+        slug: "background-tasks",
+        content: include_str!("../../../docs/wiki/user/background-tasks.md"),
     },
     EmbeddedDoc {
         name: "backup.md",
@@ -214,6 +224,11 @@ pub static USER_DOCS: &[EmbeddedDoc] = &[
         name: "troubleshooting.md",
         slug: "troubleshooting",
         content: include_str!("../../../docs/wiki/user/troubleshooting.md"),
+    },
+    EmbeddedDoc {
+        name: "usage.md",
+        slug: "usage",
+        content: include_str!("../../../docs/wiki/user/usage.md"),
     },
     EmbeddedDoc {
         name: "web.md",
