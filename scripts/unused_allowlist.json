@@ -494,11 +494,6 @@
       "reason": "公开接口由 resources/src/skills/mod.rs:40。该函数用于按配置位置汇总加载技能定义。"
     },
     {
-      "path": "crates/kiana-resources/src/skills/definition.rs",
-      "name": "load_skill_definitions_from_dir",
-      "reason": "公开接口由 resources/src/skills/mod.rs:40。该函数用于从单个目录加载技能定义。"
-    },
-    {
       "path": "crates/kiana-sandbox/src/execution_policy.rs",
       "name": "with_additional_writable_roots",
       "reason": "kiana_sandbox::ExecutionPolicy::with_additional_writable_roots：宿主给执行策略追加多工作区可写根，非 WorkspaceWrite 不变。是对隔离边界的显式配置，仓库无直接调用。"

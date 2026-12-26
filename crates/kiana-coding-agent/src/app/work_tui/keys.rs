@@ -81,7 +81,7 @@ impl Ui {
         self.page_key(k).await
     }
 
-    async fn page_key(&mut self, k: &str) -> Result<()> {
+    pub(super) async fn page_key_default(&mut self, k: &str) -> Result<()> {
         let is = |name| matches_key(k, name);
         let action = shortcuts::resolve(k);
         if action == Some(Chat::Conversations) {

@@ -152,6 +152,7 @@ impl Core {
         if let Some(tool) = lock(&self.skill_tool).as_ref() {
             tool.end_session();
         }
+        self.reset_skill_runtime_state();
     }
 
     /// 会话级 artifact 存储；目录不可用（内存会话）时返回 `None`。

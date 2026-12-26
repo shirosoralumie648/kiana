@@ -7,7 +7,9 @@
 //! - 内容完全相同的大素材（[`SkillLintIssueKind::DuplicateAsset`]）；
 //! - 正文过长、应拆成按需读取的参考文件（[`SkillLintIssueKind::BodyTooLong`]）；
 //! - 同一父目录下重复的目录（如 `reference/` 与 `references/`，
-//!   [`SkillLintIssueKind::DuplicateDirectory`]）。
+//!   [`SkillLintIssueKind::DuplicateDirectory`]）；
+//! - frontmatter 里不会生效或无法执行的写法（[`SkillLintIssueKind::UnsupportedField`]），
+//!   与 `/skills` 面板和执行前提示共用 [`super::support`] 的检查。
 //!
 //! 只读文件系统，不修改技能；内置技能没有链接与参考文件，不会误报。
 
@@ -31,6 +33,8 @@ pub enum SkillLintIssueKind {
     BodyTooLong,
     /// 同一父目录下存在重复目录（如 `reference/` 与 `references/`）。
     DuplicateDirectory,
+    /// frontmatter 里不会生效或无法执行的写法。
+    UnsupportedField,
 }
 
 impl SkillLintIssueKind {
@@ -43,6 +47,7 @@ impl SkillLintIssueKind {
             SkillLintIssueKind::DuplicateAsset => "重复素材",
             SkillLintIssueKind::BodyTooLong => "正文过长",
             SkillLintIssueKind::DuplicateDirectory => "重复目录",
+            SkillLintIssueKind::UnsupportedField => "未支持写法",
         }
     }
 }

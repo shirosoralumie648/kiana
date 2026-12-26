@@ -69,6 +69,7 @@ impl Core {
         replay_session_id: Option<String>,
     ) -> Result<(), AgentSessionError> {
         self.bind_async_hook_dispatch();
+        self.sync_skill_runtime();
         self.rewake_pauses.fetch_add(1, Ordering::SeqCst);
         let _rewake_pause = RewakePause(&self.hook_runtime);
         let ensure_replay_session = || {
@@ -144,7 +145,7 @@ impl Core {
         ensure_replay_session()?;
         let mut expanded = current_text;
         if expand {
-            expanded = self.expand_skill_command(&expanded);
+            expanded = self.expand_skill_command_async(&expanded).await;
             expanded = kiana_resources::prompts::expand_prompt_template(
                 &expanded,
                 &self.prompt_templates_snapshot(),

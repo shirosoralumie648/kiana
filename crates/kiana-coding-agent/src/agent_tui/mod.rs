@@ -16,6 +16,8 @@ mod diff;
 mod feed;
 pub(crate) use feed::desk;
 pub(crate) mod answer_brief;
+pub(crate) mod extension_keys;
+pub(crate) use extension_keys::ExtensionKeys;
 mod files;
 mod init;
 mod input;
@@ -98,6 +100,7 @@ struct Ui {
     notifier: notify::Notifier,
     retry: turn::Retry,
     ultra_keys: Vec<String>,
+    extension_keys: ExtensionKeys,
     upstream: Option<upstream::Wizard>,
     hits: Hits<Target>,
     session: AgentSession,
@@ -182,6 +185,8 @@ impl Ui {
             .map_or_else(Theme::detect, |name| Theme::from_setting(Some(&name)));
         let mut events = Events::default();
         events.set_cwd(&opts.cwd);
+        let extension_keys = ExtensionKeys::load(&session);
+        let extension_notice = extension_keys.notice().to_owned();
         Self {
             hits: Hits::new(0, 0),
             nav: Default::default(),
@@ -191,6 +196,7 @@ impl Ui {
             notifier: Default::default(),
             retry: Default::default(),
             ultra_keys: Self::ultra_keys(&session),
+            extension_keys,
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, opts.local_project),
             session,
             sessions: Default::default(),
@@ -245,7 +251,7 @@ impl Ui {
             notice: if can_return_to_desk {
                 "已恢复个人事务   /work home 返回团队工作台".into()
             } else {
-                String::new()
+                extension_notice
             },
             started: Instant::now(),
             progress: Default::default(),
@@ -287,6 +293,9 @@ impl Ui {
             && let Err(reason) = ui.add_upstream()
         {
             ui.notice = reason;
+        }
+        if ui.notice.is_empty() && !ui.extension_keys.notice().is_empty() {
+            ui.notice = ui.extension_keys.notice().to_owned();
         }
         Ok(ui)
     }

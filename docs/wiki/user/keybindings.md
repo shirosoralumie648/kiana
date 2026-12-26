@@ -26,6 +26,8 @@
 
 输入框为空时也可按 `/` 找命令。本地 Agent 空闲且没有路径或命令补全时，默认 `Tab` 切换 Ultra Code。运行中排队和补全优先。可在当前 Agent 数据目录的 `keybindings.json` 设置 `app.ultra.toggle`，再执行 `/reload`。在模型面板里 `Tab` 仍选择本次或默认保存范围。
 
+扩展可以通过 `register_shortcut` 注册快捷键，在 Agent 和 Work 的输入路径中生效。扩展快捷键与内置按键冲突时，启动提示会列出冲突的按键和动作；可在当前 Agent 数据目录的 `keybindings.json` 改掉占用的按键，再执行 `/reload`。
+
 Work 的 `Ctrl+X` 轮换管家、进行中和团队视图，`Alt+1`、`Alt+2`、`Alt+3` 分别直达三个视图。原有功能键仍可作为对应入口的别名。`/next` 或 `F9` 定位优先事项。Work 列表和表单还有各自的方向键、`Enter` 与 `Esc` 操作，见屏幕提示。
 
 Agent 工具审批中，`1`、`y` 或 `Y` 只选中「仅允许这一次」，仍需按 `Enter` 确认；`3`、`n`、`N` 或 `Tab` 打开拒绝理由输入框，`Enter` 提交。`Esc` 取消本次请求。`Esc` 可暂缓 Work 项目审批，可用 `/approvals` 重开。

@@ -25,7 +25,7 @@ pub(super) enum Panel {
 impl Panel {
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Hooks => "钩子  ·  Enter 切换总开关",
+            Self::Hooks => "钩子  ·  Enter 切换总开关 / 同意待批准的钩子",
             Self::Scopes => "本会话模型范围  ·  Enter 切换",
             Self::Theme => "主题  ·  ↑↓ 预览  Enter 保存  Esc 取消",
             Self::Settings => "设置  ·  ↑↓ 选择  ←→ / Enter 修改  Esc 关闭",

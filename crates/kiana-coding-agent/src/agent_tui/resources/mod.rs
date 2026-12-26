@@ -227,10 +227,14 @@ impl Ui {
             } else {
                 "未加载"
             };
+            let mut hint = format!("{scope} · {status} · {}  {}", s.source, s.description);
+            if let Some(first) = s.unsupported.first() {
+                hint.push_str(&format!(" · 未生效 {} 项：{first}", s.unsupported.len()));
+            }
             items.push(Choice::new(
                 i.to_string(),
                 &format!("/skill:{}", s.name),
-                &format!("{scope} · {status} · {}  {}", s.source, s.description),
+                &hint,
             ));
         }
         for error in &data.skill_errors {
@@ -256,7 +260,11 @@ impl Ui {
             items
                 .get(self.selected)
                 .and_then(|choice| self.selected_skill(choice).ok())
-                .map(|row| vec![row.path.clone()])
+                .map(|row| {
+                    let mut lines = vec![row.path.clone()];
+                    lines.extend(row.unsupported.iter().cloned());
+                    lines
+                })
                 .unwrap_or_default()
         };
         for (i, line) in detail
@@ -284,5 +292,102 @@ impl Ui {
             ))
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_ai::providers::faux::faux_provider;
+    use kiana_config::auth::storage::AuthStorage;
+    use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
+    use kiana_config::settings::SettingsManager;
+    use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
+    use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+    use kiana_session_core::session_manager::SessionManager;
+    use std::sync::Arc;
+    use tokio::task::LocalSet;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn skill_rows_show_unsupported_items() {
+        let dir = tempfile::tempdir().unwrap();
+        LocalSet::new()
+            .run_until(async {
+                let cwd = dir.path().join("ws");
+                let agent_dir = dir.path().join("agent");
+                let skill_dir = agent_dir.join("skills").join("panel-bad");
+                std::fs::create_dir_all(&cwd).unwrap();
+                std::fs::create_dir_all(&skill_dir).unwrap();
+                std::fs::write(
+                    skill_dir.join("SKILL.md"),
+                    "---\nname: panel-bad\ndescription: x\nmodel: ghost-model\nargument-hint: \"<file>\"\nauthor: someone\n---\n\nBody\n",
+                )
+                .unwrap();
+                let cwd_str = cwd.to_string_lossy().into_owned();
+                let agent_dir_str = agent_dir.to_string_lossy().into_owned();
+                let settings = SettingsManager::in_memory(Default::default());
+                #[allow(
+                    clippy::arc_with_non_send_sync,
+                    reason = "thread-local resource loader"
+                )]
+                let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+                    cwd: cwd_str.clone(),
+                    agent_dir: agent_dir_str.clone(),
+                    settings_manager: Some(settings.clone()),
+                    ..Default::default()
+                }));
+                loader.reload(None).await.unwrap();
+                let faux = faux_provider();
+                let mut runtime_options = CreateModelRuntimeOptions::with_credentials(Arc::new(
+                    AuthStorage::in_memory(Default::default()),
+                ));
+                runtime_options.refresh_on_create = Some(false);
+                let model_runtime = ModelRuntime::create(runtime_options).await.unwrap();
+                model_runtime
+                    .register_native_provider(faux.provider.clone())
+                    .unwrap();
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd_str.clone()),
+                    agent_dir: Some(agent_dir_str),
+                    model: faux.get_model(None).cloned(),
+                    model_runtime: Some(model_runtime),
+                    resource_loader: Some(loader),
+                    session_manager: Some(SessionManager::in_memory(&cwd_str, None, None).unwrap()),
+                    settings_manager: Some(settings),
+                    no_tools: Some(NoTools::All),
+                    memory_enabled_override: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                session.bind_extensions(Default::default()).await;
+                let mut ui = Ui::new(
+                    session.clone(),
+                    Launch {
+                        cwd: session.session_cwd(),
+                        work: false,
+                        local_project: true,
+                        messages: Vec::new(),
+                        images: Vec::new(),
+                        benchmark: false,
+                        inline: false,
+                    },
+                    false,
+                );
+                let rows = ui.skill_rows();
+                let row = rows
+                    .iter()
+                    .find(|choice| choice.label == "/skill:panel-bad")
+                    .expect("skill row");
+                assert!(row.hint.contains("未生效 3 项"), "{}", row.hint);
+                assert!(
+                    row.hint.contains("model：找不到模型 `ghost-model`"),
+                    "{}",
+                    row.hint
+                );
+                session.dispose();
+            })
+            .await;
     }
 }

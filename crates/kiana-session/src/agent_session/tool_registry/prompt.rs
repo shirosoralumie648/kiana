@@ -12,6 +12,7 @@ impl Core {
         signal: Option<CancellationToken>,
         previous: Option<kiana_agent_core::agent::AgentPrepareNextTurnWithContextFn>,
     ) -> Option<AgentLoopTurnUpdate> {
+        self.sync_skill_runtime();
         let context = self
             .compact_before_next_assistant_response(turn.context)
             .await;

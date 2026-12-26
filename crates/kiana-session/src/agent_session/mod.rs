@@ -619,16 +619,15 @@ pub(crate) struct Core {
     resource_loader_id: Option<usize>,
 
     /// 扩展后的技能定义（第 5 周）：从 live loader 的技能快照重新读取正文/frontmatter。
-    ///
     /// 与 `commands.skills`（冻结契约的 `Skill` 记录）并存：`Skill` 只含索引字段，
     /// `SkillDefinition` 含正文、`allowed-tools`、`paths` 等前端/权限所需信息。
     skill_definitions: Mutex<Vec<SkillDefinition>>,
     skill_comparison: Mutex<Option<project_checks::copies::Baseline>>,
     /// 会话级 `skill` 工具与激活台账（`allowed-tools` 权限、TTL、撤销）。
-    ///
     /// 懒构造：`refresh_tool_registry` 在建立工具表时创建；资源 reload 只更新定义。
     skill_tool: Mutex<Option<Arc<SkillTool>>>,
     skill_lookup: Mutex<skill_lookup::Lookup>,
+    skill_state: Mutex<skill_runtime::SkillRuntimeState>,
     /// 本会话已触达的路径（`paths` 技能可见性）。
     ///
     /// 权限请求构造时记录 `paths` 与 `read_paths`（bash 的虚拟读写路径也在其中）。
@@ -816,6 +815,7 @@ mod request_compile;
 pub use project_checks::ProjectTestReceipt;
 mod request_notes;
 mod skill_lookup;
+mod skill_runtime;
 use request_compile::verify_dispatch_attestation;
 pub mod rewind;
 pub mod side;

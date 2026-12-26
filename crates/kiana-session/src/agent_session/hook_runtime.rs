@@ -170,9 +170,10 @@ pub(super) fn build_hook_runner(
     settings: &SettingsManager,
     cwd: &str,
     audit: Arc<SessionHookAudit>,
+    skill_hooks: &[(String, JsonValue)],
 ) -> (Option<Arc<ConfiguredHookRunner>>, Vec<String>) {
     let (runner, mut diagnostics) =
-        setup::build_hook_runner(layers, effective, settings, cwd, audit);
+        setup::build_hook_runner(layers, effective, settings, cwd, audit, skill_hooks);
     let runner = runner.map(|runner| {
         // runner 目前只在结束时提供审计记录。状态文案取自同一份生效配置快照。
         let trusted = settings.is_project_trusted();
@@ -193,6 +194,7 @@ pub(super) fn build_hook_runner(
                 (!config.is_empty()).then_some((priority, config))
             })
             .collect();
+        super::hooks::append_skill_hook_configs(effective, skill_hooks, &mut configs);
         configs.sort_by_key(|(priority, _)| *priority);
         let configs: Vec<HooksConfig> = configs.into_iter().map(|(_, config)| config).collect();
         let startup_warnings = super::hook_health::startup_script_warnings(&configs, cwd);
