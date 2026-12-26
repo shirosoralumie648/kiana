@@ -1,5 +1,7 @@
 //! 为一次定时触发建立受限会话，限制上下文、工具、回合数与等待时间。
 
+mod context_report;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,9 +20,9 @@ use kiana_resources::loader::{
 };
 use kiana_session::agent_session::{AgentSession, PromptOptions};
 use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
-use kiana_session_core::session_manager::{FileEntry, SessionManager};
+use kiana_session_core::session_manager::SessionManager;
 
-use super::context::{read_context_entries, validate_context_sources};
+use super::context::validate_context_sources;
 use super::runner::{CronTurnHost, CronTurnRequest};
 use super::security_fs::{validate_directory, validate_file};
 
@@ -263,33 +265,11 @@ async fn load_context(root: PathBuf, sources: &[String]) -> Result<String, Strin
     }
     let sources = sources.to_vec();
     tokio::task::spawn_blocking(move || {
-        let mut rendered = String::new();
-        for source in sources {
-            let entries = read_context_entries(&root, &source)?;
-            if rendered.len() < MAX_CONTEXT_BYTES {
-                render_entries(&entries, &mut rendered);
-            }
-        }
-        Ok(rendered)
+        context_report::load_context_report_with_budget(&root, &sources, MAX_CONTEXT_BYTES)
+            .map(|loaded| loaded.render())
     })
     .await
     .map_err(|error| format!("cannot load Cron context: {error}"))?
-}
-
-fn render_entries(entries: &[FileEntry], rendered: &mut String) {
-    for entry in entries.iter().rev().take(50).rev() {
-        let Ok(value) = serde_json::to_value(entry) else {
-            continue;
-        };
-        rendered.push_str(&kiana_json::js_object::stringify(&value));
-        rendered.push('\n');
-        if rendered.len() > MAX_CONTEXT_BYTES {
-            let cut = rendered.floor_char_boundary(MAX_CONTEXT_BYTES);
-            rendered.truncate(cut);
-            rendered.push_str("\n[context truncated]\n");
-            return;
-        }
-    }
 }
 
 fn render_prompt(request: &CronTurnRequest, context: &str) -> String {
