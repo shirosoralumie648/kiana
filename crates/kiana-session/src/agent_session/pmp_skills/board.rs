@@ -139,6 +139,20 @@ impl Board {
             .filter(|v| v.entry == entry && v.effective_binding() == binding && v.approved())
             .max_by_key(|v| (v.net(), std::cmp::Reverse(v.id)))
     }
+    /// 找一条同依赖、仅思考档位不同的已批准版本，作为当前档位独立复测的来源。
+    /// 旧记录（未知档位）也可以作为来源，但它本身不会被当作已验证。
+    pub fn tier_source(&self, entry: Entry, binding: &Binding) -> Option<&Version> {
+        self.versions
+            .iter()
+            .filter(|v| {
+                v.entry == entry
+                    && v.approved()
+                    && v.origin.len() == 3
+                    && v.effective_binding().same_dependencies(binding)
+                    && v.effective_binding().thinking != binding.thinking
+            })
+            .max_by_key(|v| (v.net(), std::cmp::Reverse(v.id)))
+    }
     pub fn active(&self, binding: &Binding) -> Vec<(Revision, bool)> {
         [Entry::Team, Entry::Package, Entry::Flow, Entry::Change]
             .into_iter()
@@ -208,13 +222,13 @@ impl Board {
         origin: Vec<Proof>,
         binding: &Binding,
         reason: Option<String>,
-    ) {
+    ) -> bool {
         if self
             .versions
             .iter()
             .any(|v| v.entry == entry && v.binding == *binding && v.status == Status::Candidate)
         {
-            return;
+            return false;
         }
         if self.versions.len() >= MAX_REPO_SKILL_CARDS {
             let Some(i) = self
@@ -222,7 +236,7 @@ impl Board {
                 .iter()
                 .position(|v| v.status == Status::Retired)
             else {
-                return;
+                return false;
             };
             self.versions.remove(i);
         }
@@ -240,6 +254,39 @@ impl Board {
             failures: 0,
             review: reason,
         });
+        true
+    }
+
+    /// 当前档位还没有生效版本时，从同依赖、仅档位不同的已批准版本（或档位
+    /// 未知的旧记录）沿用来源，为当前档位提出一个待独立复测的候选。
+    /// 原批准记录保持不变，切回原档位仍可直接使用。
+    fn propose_tier_candidates(&mut self, current: &Binding) -> bool {
+        let mut changed = false;
+        for entry in [Entry::Team, Entry::Package, Entry::Flow, Entry::Change] {
+            if self.best(entry, current).is_some() {
+                continue;
+            }
+            let Some((source_id, origin)) = self
+                .tier_source(entry, current)
+                .map(|source| (source.id, source.origin.clone()))
+            else {
+                continue;
+            };
+            let reason = format!(
+                "{} 待验证：沿用 v{source_id} 的来源，当前先用内置规则，通过当前档位独立复测后再批准。",
+                current.tier_label()
+            );
+            changed |= self.propose(entry, origin, current, Some(reason));
+        }
+        changed
+    }
+
+    /// 应用当前依赖：模型、端点、版本或工具表变化仍按原流程转入待复核；
+    /// 只换了思考档位时保留原批准记录，并为当前档位准备独立复测的候选。
+    pub fn prepare(&mut self, current: &Binding) -> bool {
+        let invalidated = self.invalidate(current);
+        let proposed = self.propose_tier_candidates(current);
+        invalidated || proposed
     }
 
     pub fn approve(&mut self, id: u64, binding: &Binding) -> Result<(), String> {
@@ -254,6 +301,14 @@ impl Board {
         }
         version.confirmation = Some(version.revision());
         version.status = Status::Approved;
+        // 档位待验证的说明在独立通过后不再适用，避免列表继续显示“待验证”。
+        if version
+            .review
+            .as_deref()
+            .is_some_and(|note| note.contains("待验证"))
+        {
+            version.review = None;
+        }
         Ok(())
     }
 
