@@ -348,13 +348,17 @@ impl Core {
                     .map(|core| core.active_notification_scope())
                     .unwrap_or((None, None))
             });
+        let timeout_policy = kiana_tools::bash::TimeoutPolicy::from_shell_settings(
+            &self.settings_manager.get_shell_settings(),
+        );
         for tool in &mut wrapped_builtin_tools {
             if tool.name == "bash" {
-                let wrapped = crate::background::wrap_bash_background_scoped(
+                let wrapped = crate::background::wrap_bash_background_scoped_with_timeout_policy(
                     tool.clone(),
                     background_manager.clone(),
                     parent_session_id.clone(),
                     Some(Arc::clone(&scope_provider)),
+                    timeout_policy,
                 );
                 *tool = wrapped;
             }

@@ -366,12 +366,14 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 子代理与后台任务共享同一套 journal / 通知机制；Phase 1c 提供显式的后台 Work 入口：
 
 - 定义里的 `background: true` 只被解析保存；`spawn_subagent` 不会因此把子代理变成后台任务。后台执行需要宿主显式调用下面的后台 Work 入口。
-- 真正可用的后台执行入口是 `bash` 工具的 `background: true` 参数，并且需要启用 continuity：
+- 真正可用的后台执行入口是 `bash` 工具的 `background: true` 参数，以及前台命令到达超时后自动转后台，需要启用 continuity 的 `background` 分项：
+  - 本地交互终端和 `--serve` 默认开启；`-p`、SDK 需要显式设置；
   - settings 中设置 `"continuity": true` 或 `{"enabled":true,"background":true,...}`（该键不在 settings schema 的 58 个类型化键中，由运行时读取）；
   - 或设置 `KIANA_CONTINUITY=1`，用 `KIANA_CONTINUITY_BACKGROUND=0` 单独关闭后台能力。
-- 启用后 `bash` 的 JSON Schema 会增加可选的 `background` 属性。工具会立即返回 `task_<uuid>` 与输出文件路径，任务在 manager 拥有的 tokio task 中继续，父 turn 结束不会取消。
+- 启用后 `bash` 的 JSON Schema 会增加可选的 `background` 属性。`background: true` 和前台超时转后台都会立即返回 `task_<uuid>` 与输出文件路径，任务在 manager 拥有的 tokio task 中继续，父 turn 结束不会取消；`background: true` 的任务不受工具 `timeout` 限制，前台转后台的命令只启动一次，结果附已有输出尾部（最多 4 KiB）。
 - 输出文件位于 `<continuity state dir>/background/<task_id>.output`，默认状态目录是 `<agentDir>/continuity`；单文件硬上限 8 MiB，使用 `O_NOFOLLOW` 打开，超限后截断并置 `outputTruncated`。
-- 终态通知在下一轮 `run` 开始时作为 `kiana.background-task` 自定义消息注入父会话，包含 `taskId`、`terminalSeq`、`status`、`reason`、`exitCode`、`outputPath`、`outputBytes`、`outputTruncated`。
+- 终态通知在下一轮 `run` 开始时作为 `kiana.background-task` 自定义消息注入父会话，包含 `taskId`、`terminalSeq`、`status`、`reason`、`exitCode`、`outputPath`、`outputBytes`、`outputTruncated`；`content` 仍是字符串，末尾附输出文件最后 2 KiB 的输出尾部，`details` 额外带 `outputTail`。
+- 模型可以用 `background_task`（`status` / `output` / `wait`，`wait` 超时不取消任务）和 `cancel_background_task` 查看、等待和停止本会话的后台任务；两个工具绑定父会话 id，只接受本会话创建的任务，其他会话或不存在的 id 返回 `Background task not found: <task-id>`，**子代理不继承**这两个工具。子代理如需后台执行仍走显式后台 Work 入口。
 - 后台 Work：`AgentSession::spawn_subagent_with_work_in_background(...)` /
   `spawn_named_subagent_with_work_in_background(...)` 在会话线程的常驻 `LocalSet`
   上运行 `!Send` 子代理，立即返回
@@ -380,9 +382,9 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
   durable 账本。Work 记录是权威状态，后台记录带 `workBacked` 标记；启动时
   `recover_work()` 先对账，再跑 background sweep，通用 sweep 不会落定
   `workBacked` 记录（只能由所属会话的 `recover_work` 对账）。
-- 取消后台任务使用 `AgentSession::cancel_background_task(task_id)`；这是宿主 API，
-  不是模型可见工具。`start` 启动的 bash 任务会 abort 并立即抢占终态；后台 Work
-  只传播 `CancellationToken`（协作式），终态由 Work 生命周期写出后映射。
+- 取消后台任务可用模型工具 `cancel_background_task` 或宿主 API `AgentSession::cancel_background_task(task_id)`。
+  `start` 启动的 bash 任务会 abort 并立即抢占终态；后台 Work 只传播 `CancellationToken`
+  （协作式），终态由 Work 生命周期写出后映射。
 - 当前限制：journal 只做记录与一次性 CAS，**不是队列**；通知只投递到当前进程，跨进程投递未接线；`BackgroundTaskResumer` 没有生产实现，进程崩溃后启动 sweep 会把仍为 `Running` 的普通记录置为 `interrupted/process_lost`，不会收养或重跑子进程。`workBacked` 记录例外：sweep 保持它 Running，等所属会话启动时由 `recover_work` 对账；若所属会话不再打开，这条 attempt 记录会一直停在 Running（fail-closed，不会写错终态）。
 
 ## Work envelope 与崩溃恢复

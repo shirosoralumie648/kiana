@@ -518,7 +518,7 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
             .expect("interactive mode must default to continuity");
     assert!(interactive.checkpoints);
     assert!(!interactive.execution);
-    assert!(!interactive.background);
+    assert!(interactive.background);
     assert!(interactive.work);
     assert!(interactive.acceptance);
     assert_eq!(interactive.state_dir, w.agent.join("continuity"));

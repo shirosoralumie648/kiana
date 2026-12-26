@@ -5,6 +5,7 @@ use crate::common;
 use std::sync::Arc;
 
 use common::*;
+use kiana_agent_core::types::AgentToolExecute;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, AssistantRole, Message, StopReason, TextContent,
     TextKind, ToolCall, ToolCallKind, Usage, UsageCost, UserContent, UserContentBlock, UserMessage,
@@ -1626,6 +1627,422 @@ async fn auto_continue_budget_and_freshness_cas() {
         assert_eq!(oh.session.record_auto_continue(&otask), Ok(false));
         assert_eq!(fs::read(&ofile).unwrap(), before);
         oh.cleanup();
+    })
+    .await;
+}
+
+fn background_test_options(state_dir: &std::path::Path) -> ContinuityOptions {
+    ContinuityOptions {
+        state_dir: state_dir.to_path_buf(),
+        execution: false,
+        checkpoints: false,
+        background: true,
+        acceptance: false,
+        ..ContinuityOptions::new(state_dir)
+    }
+}
+
+fn parse_background_task_id(text: &str) -> String {
+    let marker = "Background task started: ";
+    let start = text
+        .find(marker)
+        .expect("background task id in tool result")
+        + marker.len();
+    text[start..]
+        .chars()
+        .take_while(|character| {
+            character.is_ascii_alphanumeric() || *character == '_' || *character == '-'
+        })
+        .collect()
+}
+
+fn agent_result_text(
+    result: &kiana_agent_core::types::AgentToolResult<serde_json::Value>,
+) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            UserContentBlock::Text(text) => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn start_background_bash(harness: &Harness, command: &str) -> String {
+    let bash = harness
+        .session
+        .state()
+        .tools
+        .into_iter()
+        .find(|tool| tool.name == "bash")
+        .expect("bash tool");
+    let workdir = harness.temp_dir.path().to_string_lossy().into_owned();
+    let result = bash
+        .execute
+        .execute(
+            "start-background-bash",
+            json!({
+                "command": command,
+                "background": true,
+                "workdir": workdir,
+            }),
+            None,
+            None,
+        )
+        .await
+        .expect("start background bash");
+    result.details["taskId"]
+        .as_str()
+        .expect("background task id in details")
+        .to_string()
+}
+
+/// 前台 `bash` 到达超时后不杀进程，而是把同一个命令转成后台任务继续跑；命令只启动
+/// 一次，终态通知注入时附带输出尾部，且 `content` 仍是字符串。
+#[tokio::test]
+async fn foreground_timeout_promotes_command_and_delivers_output_tail() {
+    run(async {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let options = background_test_options(state_dir.path());
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(options),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            faux_tool_response(
+                tool_call(
+                    "call-promote",
+                    "bash",
+                    json!({
+                        "command": "echo start; echo x >> counter.txt; sleep 0.6; echo finished",
+                        "timeout": 0.1
+                    }),
+                ),
+                StopReason::ToolUse,
+            ),
+            faux_text_response("promoted"),
+        ]);
+        harness
+            .session
+            .prompt("run the long command".to_string(), Default::default())
+            .await
+            .expect("prompt");
+
+        let messages = common::json_text(&harness.session.messages()).expect("messages");
+        assert!(
+            messages.contains("Background task started: "),
+            "promotion returns a task id: {messages}"
+        );
+        assert!(
+            messages.contains("moved to the background"),
+            "promotion explains that the command keeps running: {messages}"
+        );
+        let task_id = parse_background_task_id(&messages);
+        assert!(task_id.starts_with("task_"), "{task_id}");
+
+        let manager = harness
+            .session
+            .background_task_manager()
+            .expect("background manager")
+            .clone();
+        let mut record = None;
+        let mut last_seen = None;
+        for _ in 0..200 {
+            match manager.task(&task_id).await {
+                Ok(Some(found)) => {
+                    last_seen = Some(format!("{:?}", found.status));
+                    if found.is_terminal() && found.notified {
+                        record = Some(found);
+                        break;
+                    }
+                }
+                Ok(None) => last_seen = Some("missing".to_string()),
+                Err(error) => last_seen = Some(format!("error: {error}")),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let record = record.unwrap_or_else(|| {
+            panic!(
+                "promoted task reaches terminal (last={last_seen:?}, messages={})",
+                common::json_text(&harness.session.messages()).expect("messages")
+            )
+        });
+        assert_eq!(record.status.as_str(), "completed", "{record:?}");
+        let output = std::fs::read_to_string(&record.output_path).expect("output file");
+        assert!(output.contains("start"), "{output:?}");
+        assert!(output.contains("finished"), "{output:?}");
+        let counter = std::fs::read_to_string(harness.temp_dir.path().join("counter.txt"))
+            .expect("counter file");
+        assert_eq!(counter, "x\n", "command started exactly once");
+        assert!(harness.session.pending_background_notifications() >= 1);
+
+        harness.set_responses(vec![faux_text_response("noted")]);
+        harness
+            .session
+            .prompt("continue".to_string(), Default::default())
+            .await
+            .expect("second prompt");
+        let messages = common::json_text(&harness.session.messages()).expect("messages");
+        let value: serde_json::Value = serde_json::from_str(&messages).expect("messages JSON");
+        let custom = value
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["customType"] == "kiana.background-task")
+            .expect("background notification message");
+        assert!(
+            custom["content"].is_string(),
+            "notification content must stay a string: {custom}"
+        );
+        let content = custom["content"].as_str().expect("content string");
+        assert!(content.contains("Output tail:"), "{content}");
+        assert!(content.contains("finished"), "{content}");
+        assert!(
+            custom["details"]["outputTail"]
+                .as_str()
+                .is_some_and(|tail| tail.contains("finished")),
+            "{custom}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 前台窗口内完成的命令保持旧行为：不创建后台记录，也不发通知。
+#[tokio::test]
+async fn foreground_command_within_timeout_does_not_create_background_task() {
+    run(async {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let options = background_test_options(state_dir.path());
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(options),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            faux_tool_response(
+                tool_call(
+                    "call-short",
+                    "bash",
+                    json!({
+                        "command": "printf quick-foreground",
+                        "timeout": 5
+                    }),
+                ),
+                StopReason::ToolUse,
+            ),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("short command".to_string(), Default::default())
+            .await
+            .expect("prompt");
+
+        let messages = common::json_text(&harness.session.messages()).expect("messages");
+        assert!(messages.contains("quick-foreground"), "{messages}");
+        assert!(
+            !messages.contains("Background task started: "),
+            "{messages}"
+        );
+        assert!(
+            harness
+                .session
+                .list_background_tasks()
+                .await
+                .expect("list background tasks")
+                .is_empty()
+        );
+        assert_eq!(harness.session.pending_background_notifications(), 0);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 模型工具：归属校验、status/output/wait、wait 超时不取消、取消运行中任务。
+#[tokio::test]
+async fn background_task_tools_report_output_wait_timeout_and_cancel() {
+    run(async {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let options = background_test_options(state_dir.path());
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(options.clone()),
+            ..Default::default()
+        })
+        .await;
+
+        let task_id = start_background_bash(
+            &harness,
+            "echo alpha; echo omega-tail; sleep 0.3; echo done-late",
+        )
+        .await;
+
+        let status = harness
+            .session
+            .execute_tool_for_host("background_task", json!({"task_id": task_id}), None)
+            .await
+            .expect("status");
+        let status_text = agent_result_text(&status);
+        assert!(
+            status_text.contains(&format!("Background task {task_id}:")),
+            "{status_text}"
+        );
+        assert_eq!(status.details["action"].as_str(), Some("status"));
+        assert_eq!(status.details["taskId"].as_str(), Some(task_id.as_str()));
+
+        let waited = harness
+            .session
+            .execute_tool_for_host(
+                "background_task",
+                json!({"task_id": task_id, "action": "wait", "timeout_ms": 5000}),
+                None,
+            )
+            .await
+            .expect("wait");
+        let waited_text = agent_result_text(&waited);
+        assert!(waited_text.contains("done-late"), "{waited_text}");
+        assert_eq!(waited.details["terminal"], json!(true));
+        assert_eq!(waited.details["status"].as_str(), Some("completed"));
+        assert!(
+            waited.details["outputTail"]
+                .as_str()
+                .is_some_and(|tail| tail.contains("done-late")),
+            "{:?}",
+            waited.details
+        );
+
+        let output = harness
+            .session
+            .execute_tool_for_host(
+                "background_task",
+                json!({"task_id": task_id, "action": "output"}),
+                None,
+            )
+            .await
+            .expect("output");
+        assert_eq!(output.details["action"].as_str(), Some("output"));
+        let output_text = agent_result_text(&output);
+        assert!(output_text.contains("omega-tail"), "{output_text}");
+        assert!(
+            output.details["outputTail"]
+                .as_str()
+                .is_some_and(|tail| tail.contains("omega-tail")),
+            "{:?}",
+            output.details
+        );
+
+        let finished_cancel = harness
+            .session
+            .execute_tool_for_host("cancel_background_task", json!({"task_id": task_id}), None)
+            .await
+            .expect("cancel finished");
+        let finished_text = agent_result_text(&finished_cancel);
+        assert!(
+            finished_text.contains("already finished with status completed"),
+            "{finished_text}"
+        );
+        assert_eq!(finished_cancel.details["cancelRequested"], json!(false));
+
+        let long_id = start_background_bash(&harness, "sleep 1.2; echo still-running").await;
+        let waited_timeout = harness
+            .session
+            .execute_tool_for_host(
+                "background_task",
+                json!({"task_id": long_id, "action": "wait", "timeout_ms": 100}),
+                None,
+            )
+            .await
+            .expect("wait timeout");
+        let timeout_text = agent_result_text(&waited_timeout);
+        assert!(
+            timeout_text.contains("Timed out after 100 ms"),
+            "{timeout_text}"
+        );
+        assert!(timeout_text.contains("keeps running"), "{timeout_text}");
+        assert_eq!(waited_timeout.details["terminal"], json!(false));
+        let manager = harness
+            .session
+            .background_task_manager()
+            .expect("background manager")
+            .clone();
+        let still_running = manager
+            .task(&long_id)
+            .await
+            .expect("read task")
+            .expect("task record");
+        assert!(!still_running.is_terminal(), "{still_running:?}");
+
+        let cancelled = harness
+            .session
+            .execute_tool_for_host("cancel_background_task", json!({"task_id": long_id}), None)
+            .await
+            .expect("cancel running");
+        let cancelled_text = agent_result_text(&cancelled);
+        assert!(
+            cancelled_text.contains("stopped: status=cancelled"),
+            "{cancelled_text}"
+        );
+        assert_eq!(cancelled.details["cancelRequested"], json!(true));
+        let after = manager
+            .task(&long_id)
+            .await
+            .expect("read task")
+            .expect("task record");
+        assert_eq!(after.status.as_str(), "cancelled", "{after:?}");
+
+        let missing = match harness
+            .session
+            .execute_tool_for_host("background_task", json!({"task_id": "task_missing"}), None)
+            .await
+        {
+            Ok(result) => panic!("expected not found, got {}", agent_result_text(&result)),
+            Err(error) => error,
+        };
+        assert!(
+            missing
+                .to_string()
+                .contains("Background task not found: task_missing"),
+            "{missing}"
+        );
+
+        let other = create_harness(HarnessOptions {
+            continuity: Some(options),
+            ..Default::default()
+        })
+        .await;
+        let cross = match other
+            .session
+            .execute_tool_for_host("background_task", json!({"task_id": task_id}), None)
+            .await
+        {
+            Ok(result) => panic!("expected not found, got {}", agent_result_text(&result)),
+            Err(error) => error,
+        };
+        assert!(
+            cross
+                .to_string()
+                .contains(&format!("Background task not found: {task_id}")),
+            "{cross}"
+        );
+        let cross_cancel = match other
+            .session
+            .execute_tool_for_host("cancel_background_task", json!({"task_id": task_id}), None)
+            .await
+        {
+            Ok(result) => panic!("expected not found, got {}", agent_result_text(&result)),
+            Err(error) => error,
+        };
+        assert!(
+            cross_cancel
+                .to_string()
+                .contains(&format!("Background task not found: {task_id}")),
+            "{cross_cancel}"
+        );
+        other.cleanup();
+        harness.cleanup();
     })
     .await;
 }

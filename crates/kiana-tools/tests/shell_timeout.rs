@@ -403,6 +403,48 @@ fn timeout_unit_conversion() {
 }
 
 #[tokio::test]
+async fn internal_no_timeout_marker_skips_timeout_but_keeps_validation() {
+    let fixture = policy_fixture(1_000, 600_000);
+    let recorded = Arc::new(RecordingOps::new());
+    let definition = fixture_definition(&fixture, recorded.clone());
+    let ctx = TestContext::new(&fixture.cwd);
+    // 默认 1 秒；带内部标记后运行 1.3 秒仍成功，ops 收到 None。
+    let result = execute(
+        &definition,
+        json!({ "command": "sleep 1.3; echo finished", "_kiana_no_timeout": true }),
+        &ctx,
+    )
+    .await
+    .expect("marker disables tool timeout");
+    assert_ne!(result.is_error, Some(true));
+    assert!(text_output(&result).contains("finished"));
+    assert_eq!(recorded.timeouts(), vec![None]);
+
+    // 不带标记时同样命令仍按默认超时被杀。
+    let error = execute(&definition, json!({ "command": "sleep 2" }), &ctx)
+        .await
+        .expect_err("without marker default timeout still applies");
+    assert!(error.message.contains("Command timed out after 1 seconds"));
+    assert_eq!(recorded.timeouts(), vec![None, Some(1.0)]);
+
+    // 标记不会绕过 timeout 参数校验，也不会调用 ops。
+    for timeout in [json!(0), Value::Null, json!("5")] {
+        let error = execute(
+            &definition,
+            json!({ "command": "true", "timeout": timeout, "_kiana_no_timeout": true }),
+            &ctx,
+        )
+        .await
+        .expect_err("invalid timeout still rejected");
+        assert_eq!(
+            error.message,
+            "Invalid timeout: must be a finite number of seconds"
+        );
+    }
+    assert_eq!(recorded.calls(), 2);
+}
+
+#[tokio::test]
 async fn invalid_timeout_text_unchanged() {
     let fixture = policy_fixture(1_000, 600_000);
     let recorded = Arc::new(RecordingOps::new());

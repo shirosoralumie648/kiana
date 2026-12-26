@@ -464,6 +464,28 @@ impl Core {
             self.queue_default_tool(&definition.name);
             definitions.insert(definition.name.clone(), definition);
         }
+        if self.background_available()
+            && let Some(manager) = self
+                .continuity
+                .as_ref()
+                .and_then(|continuity| continuity.background_manager())
+                .cloned()
+        {
+            let parent_session_id = self.session_id();
+            for definition in [
+                crate::background::model_tools::background_task_definition(
+                    std::sync::Arc::clone(&manager),
+                    parent_session_id.clone(),
+                ),
+                crate::background::model_tools::cancel_background_task_definition(
+                    manager,
+                    parent_session_id,
+                ),
+            ] {
+                self.queue_default_tool(&definition.name);
+                definitions.insert(definition.name.clone(), definition);
+            }
+        }
         definitions
     }
 
