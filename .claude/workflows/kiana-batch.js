@@ -193,7 +193,7 @@ ${settled.length ? `已经查过、不用再提的：\n- ${settled.join('\n- ')}
     }
     clean = 0
     log(`${place.name} 第 ${round} 轮：${real.length} 个问题要改`)
-    const fixed = await work(`${HOUSE}\n${place.write}\n别人挑出了下面这些问题，已经有人核对过。逐个从根上修，修好的加测试，跑改到的部分，然后提交，说明以“fixup! ”开头。
+    const fixed = await work(`${HOUSE}\n${place.write}\n先对要改的文件跑 python3 scripts/rules_for.py <文件...>，按输出的决定、规则和教训改；碰到 D 编号长期决定冲突就停下，question 写清冲突点。别人挑出了下面这些问题，已经有人核对过。逐个从根上修，修好的加测试，跑改到的部分，然后提交，说明以“fixup! ”开头。
 确实不该改的写进 refused，说明理由，后面的人会再判断。需要用户拍板时 question 写清楚要决定什么、有哪几个选项，其他时候留空。${place.goal}\n\n${JSON.stringify(real)}`, {
       label: `${place.name} 修第 ${round} 轮`, phase: place.phase,
       schema: object({ refused: list, question: text }, ['question']),
@@ -212,7 +212,7 @@ function inTurn(job) {
   return mine
 }
 
-async function build(n, { plan: how, acceptance, why }, lane) {
+async function build(n, { plan: how, acceptance, why, files: planned = [] }, lane) {
   const dir = `${ready.root}/.claude/worktrees/lane-${lane}`
   const goal = `\n要做的是 issue #${n}（${readIssue(n)}）。\n方案：${how}\n选它的理由：${why}\n验收标准：\n- ${acceptance.join('\n- ')}`
   const place = {
@@ -220,12 +220,14 @@ async function build(n, { plan: how, acceptance, why }, lane) {
     read: `要看的改动：cd ${dir} && git diff ${branch}...task/${n}，工作树在 ${dir}。${goal}`,
     write: `你的目录是 ${dir}，分支 task/${n}，只在这里改。`,
   }
+  const ruleTarget = planned.length ? planned.join(' ') : '（先定好要改的文件再补上路径）'
   const wrote = await work(`${HOUSE}\n你来写 issue #${n}。
 开工：
 - ${dir} 不存在：cd ${batchDir} && python3 scripts/lane.py ../lane-${lane} -b task/${n}
 - 已经有了：在里面 git switch -c task/${n} ${branch}。上次没做完、分支已经存在，就 git switch task/${n} 接着做。
 - 切换前目录里有没提交的改动，先在它自己的分支上用“fixup! 留底”提交，不要丢。task/${n} 被别的 lane-* 占着，就在那边先 git switch --detach。
 - 用 git branch --show-current 确认在 task/${n} 上再动手。
+- 在 ${dir} 里先跑 python3 scripts/rules_for.py ${ruleTarget}（实际改动超出计划文件时把新文件也加上重跑），把输出的决定、规则和教训逐条读完再动手；和 D 编号长期决定冲突时停下，question 写清冲突点问用户，不自己改回去。
 做：先写一个会失败的测试或者复现步骤，再改代码，直到通过。每做完一小步就提交一次，说明以“fixup! ”开头。用户能看到的行为变了，同时改 Wiki。
 方案是照稍早的代码写的，对不上时以现在的代码为准。
 CHANGELOG.md 和版本号不要改，整批做完再统一写。

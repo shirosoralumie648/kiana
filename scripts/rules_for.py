@@ -21,9 +21,9 @@ GENERAL = "**"
 
 
 def breadth(files, patterns):
-    """Narrow patterns first: they say most about this particular change."""
+    """Narrow patterns first: a concrete directory or file beats a broad subtree."""
     hit = [p for p in patterns if any(devloop.matches(f, [p]) for f in files)]
-    return min((-len(p.split("*")[0]), p) for p in hit) if hit else None
+    return min((-len(p.split("*")[0].rstrip("*")), -len(p.replace("*", "")), p) for p in hit) if hit else None
 
 
 def relevant(files, items):
@@ -49,9 +49,11 @@ def fit(sections, limit=LIMIT):
         return text + (f"\n（还有 {dropped} 条范围更宽的没列，见 docs/wiki/maintainer/rules.md）" if dropped else "")
 
     while len(render().encode("utf-8")) > limit:
-        longest = max(sections, key=lambda s: len(s[1]))
-        if len(longest[1]) <= 1:
+        candidates = [s for s in sections if s[1]]
+        if not candidates:
             break
+        room = [s for s in candidates if len(s[1]) > 1]
+        longest = max(room or candidates, key=lambda s: len(s[1]))
         longest[1].pop()
         dropped += 1
     return render()
