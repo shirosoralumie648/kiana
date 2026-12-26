@@ -27,8 +27,13 @@
 //! `models-store.json` 的磁盘字节，以及 Kiana 进程间对这些文件的互斥；`lock` 的
 //! 语义还被 settings/trust 复用，改动前先看各自模块文档。
 
+pub mod account_bindings;
 pub mod keyring;
 pub mod lock;
 pub mod models_store;
 pub mod runtime_credentials;
 pub mod storage;
+
+#[cfg(test)]
+#[path = "tests/account_bindings_tests.rs"]
+mod account_bindings_tests;
