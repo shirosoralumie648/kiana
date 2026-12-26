@@ -55,6 +55,89 @@ async fn parameter_concurrency_survives_session_registration() {
         .await;
 }
 
+#[tokio::test]
+async fn registered_bash_classifies_static_read_only_commands_as_shared() {
+    use kiana_agent_core::ConcurrencySafety::{Exclusive, Shared};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_str().unwrap();
+    let settings = SettingsManager::in_memory(Settings::default());
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let session = create_agent_session(CreateAgentSessionOptions {
+                cwd: Some(cwd.to_owned()),
+                agent_dir: Some(cwd.to_owned()),
+                session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                settings_manager: Some(settings.clone()),
+                tools: Some(vec!["bash".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .session;
+            let bash = session
+                .core
+                .get_callable_tools()
+                .into_iter()
+                .find(|tool| tool.name == "bash")
+                .expect("registered bash tool");
+
+            for command in [
+                "ls -la",
+                "git log --oneline -5",
+                "cat a.txt | head -20",
+                "ls -la && git diff --stat",
+            ] {
+                assert_eq!(
+                    bash.concurrency_safety(&json!({"command": command})),
+                    Shared,
+                    "{command}"
+                );
+            }
+
+            for command in [
+                "echo hi > out.txt",
+                "cat a | tee out",
+                "ls && rm x",
+                "ls; touch x",
+                "cat $HOME/x",
+                "echo $(pwd)",
+                "cat <<EOF\nhi\nEOF",
+                "ls \\\n-la",
+                "sed -i 's/a/b/' f",
+                "git branch -D x",
+                "git checkout main",
+                "touch x",
+            ] {
+                assert_eq!(
+                    bash.concurrency_safety(&json!({"command": command})),
+                    Exclusive,
+                    "{command}"
+                );
+            }
+
+            assert_eq!(
+                bash.concurrency_safety(&json!({"command": "ls -la", "background": true})),
+                Exclusive
+            );
+            assert_eq!(bash.concurrency_safety(&json!({"command": 42})), Exclusive);
+
+            settings.set_shell_command_prefix(Some("source ~/.env".into()));
+            assert_eq!(
+                bash.concurrency_safety(&json!({"command": "ls -la"})),
+                Exclusive
+            );
+            settings.set_shell_command_prefix(None);
+            assert_eq!(
+                bash.concurrency_safety(&json!({"command": "ls -la"})),
+                Shared
+            );
+            session.dispose();
+        })
+        .await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn remote_reads_and_rebuilds_do_not_enable_local_workspace_features() {
