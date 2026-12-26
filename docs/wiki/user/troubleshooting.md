@@ -595,6 +595,17 @@ curl -sS -i -H "Authorization: Bearer $KIANA_HOST_TOKEN" "$IDE_URL/api/v1/spaces
 | `E_BUSY` | 终端或控制请求暂时不可用 | 并发终端数或服务队列已达到上限 | 在 IDE 中检查活动终端或挂起请求 | 关闭闲置终端，或等现有请求完成后退避重试 |
 | `E_UNAVAILABLE` | IDE 无法新建终端 | daemon 无法启动 PTY 或指定的 shell | `command -v <shell>`，并查看宿主日志 | 使用可执行的 shell，修复运行用户的终端环境后重试 |
 
+
+#### 关系与符号检索接口的扫描范围
+
+`GET /api/v1/spaces/<id>/relations` 支持 `path` 与 `symbol` 查询参数。未显式指定 `path` 时，响应中的 `files`、`symbols` 和 `analysis_level` 只反映本次实际检查过的文件，不能当作全工作区已查完的证明。
+
+- 不扫描全目录的显式 `path` 查询只检查指定文件；其余不带 `path` 的查询把已有修改记录、文件触碰记录和固定上下文文件放入候选集，并在候选集为空或带 `symbol` 时补充目录发现。
+- 目录发现保持固定预算：最多收集 64 个文件、最多向下发现 6 层子目录（根目录记为第 0 层），跳过 `.git`、`.kiana`、`target`、`node_modules` 等目录以及符号链接；候选集中已占用的文件数同样计入 64 的上限。
+- 扫描发现预算内确实还有未检查的文件（达到 64 文件上限）、更深目录含有未检查文件（达到深度上限）或目录无法读取时，响应设置 `degraded: true`，并在 `notes` 中写入 `partial workspace scan` 汇总说明以及 `discovery_truncated reason=file_limit`、`discovery_truncated reason=depth_limit` 或 `discovery_incomplete reason=unreadable` 原因。即使已经命中部分同名符号也会标明不完整。
+- 恰好 64 个文件且已全部收集、超深目录为空、或仅因单文件超过 1 MiB 跳过 AST 索引时，不报告目录扫描截断（超大文件仍按原有规则写入自身的 `skipped AST indexing` 说明并置 `degraded`）。提示只说明停止原因，不列出未扫描文件或目录的具体路径，也不自动扩大扫描预算。
+- 旧客户端无需新增字段：只读既有的 `degraded` 与 `notes` 即可识别“本次只查了部分文件”；查到目标文件时可改用带 `path` 的精确查询确认。
+
 #### 模型、Fleet、Work 和工作流
 
 | 错误码 | 现象 | 根因 | 验证命令或操作 | 修复步骤 |

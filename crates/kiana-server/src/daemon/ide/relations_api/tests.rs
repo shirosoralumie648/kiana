@@ -365,6 +365,243 @@ fn relations_extracts_rust_ast_symbols_imports_calls_hunks_and_degrades_on_txt()
     );
 }
 
+fn trusted_ide_with_files(count: usize) -> (TempDir, TempDir, Ide) {
+    let dir = TempDir::new();
+    let agent_dir = TempDir::new();
+    for index in 0..count {
+        fs::write(
+            dir.path().join(format!("a{index:03}.rs")),
+            format!("pub fn filler_{index}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.path().join("z_target.rs"),
+        "pub fn target_symbol() {}\n",
+    )
+    .unwrap();
+    let ide = Ide::with_agent_dir(dir.path(), agent_dir.path()).unwrap();
+    let id = ide.default_space_id();
+    ide.space(id).unwrap().set_trusted(true).unwrap();
+    (dir, agent_dir, ide)
+}
+
+fn assert_scan_incomplete(view: &Value, expected_reason: &str, forbidden: &[&str]) {
+    assert_eq!(view["degraded"], true, "expected degraded: {view}");
+    let notes = view["notes"].as_array().expect("notes array");
+    assert!(
+        notes.iter().any(|note| {
+            note.as_str()
+                .is_some_and(|s| s.contains("partial workspace scan"))
+        }),
+        "expected partial-scan summary note: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.as_str().is_some_and(|s| s.contains(expected_reason))),
+        "expected reason {expected_reason} in notes: {notes:?}"
+    );
+    for path in forbidden {
+        assert!(
+            !notes
+                .iter()
+                .any(|note| note.as_str().is_some_and(|s| s.contains(path))),
+            "note leaked path {path}: {notes:?}"
+        );
+    }
+}
+
+fn assert_not_scan_truncated(view: &Value) {
+    let notes = view["notes"].as_array().expect("notes array");
+    assert!(
+        !notes.iter().any(|note| {
+            note.as_str()
+                .is_some_and(|s| s.contains("discovery_") || s.contains("partial workspace scan"))
+        }),
+        "unexpected scan truncation note: {notes:?}"
+    );
+}
+
+#[test]
+fn symbol_scan_reports_file_limit_truncation_at_65_files_and_hits_at_64() {
+    // Boundary: exactly 64 files fit and must not claim truncation.
+    let (_dir64, _agent64, ide64) = trusted_ide_with_files(discovery::MAX_DISCOVERY_FILES - 1);
+    let id64 = ide64.default_space_id();
+    let exact = relations_snapshot(&ide64, id64, Some("symbol=target_symbol")).unwrap();
+    assert_eq!(
+        exact["files"].as_array().unwrap().len(),
+        discovery::MAX_DISCOVERY_FILES
+    );
+    assert_eq!(exact["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(exact["symbols"][0]["qualified_name"], "target_symbol");
+    assert_eq!(exact["analysis_level"], "ast");
+    assert_eq!(exact["degraded"], false);
+    assert_eq!(exact["notes"], json!([]));
+
+    // 65 files: z_target.rs is skipped, so callers must be told the scan stopped.
+    let (dir65, _agent65, ide65) = trusted_ide_with_files(discovery::MAX_DISCOVERY_FILES);
+    fs::write(dir65.path().join("a063.rs"), "pub fn extra_filler() {}\n").unwrap();
+    let id65 = ide65.default_space_id();
+    let missed = relations_snapshot(&ide65, id65, Some("symbol=target_symbol")).unwrap();
+    assert_eq!(
+        missed["files"].as_array().unwrap().len(),
+        discovery::MAX_DISCOVERY_FILES
+    );
+    assert_eq!(missed["symbols"], json!([]));
+    assert_eq!(missed["analysis_level"], "ast");
+    assert_scan_incomplete(&missed, "reason=file_limit", &["z_target.rs", "a063.rs"]);
+
+    // Explicit path still finds the symbol and omits the whole-directory scan note.
+    let direct =
+        relations_snapshot(&ide65, id65, Some("path=z_target.rs&symbol=target_symbol")).unwrap();
+    assert_eq!(direct["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(direct["degraded"], false);
+    assert_not_scan_truncated(&direct);
+}
+
+#[test]
+fn discovery_notes_file_limit_even_when_other_symbols_already_matched() {
+    let (dir, _agent, ide) = trusted_ide_with_files(discovery::MAX_DISCOVERY_FILES);
+    fs::write(dir.path().join("a063.rs"), "pub fn extra_filler() {}\n").unwrap();
+    fs::write(
+        dir.path().join("z_late.rs"),
+        "pub fn target_symbol_late() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("a000.rs"),
+        "pub fn target_symbol_early() {}\n",
+    )
+    .unwrap();
+    let id = ide.default_space_id();
+    let view = relations_snapshot(&ide, id, Some("symbol=target_symbol")).unwrap();
+    assert!(
+        !view["symbols"].as_array().unwrap().is_empty(),
+        "expected an early matching symbol: {view}"
+    );
+    assert_scan_incomplete(&view, "reason=file_limit", &["z_target.rs", "z_late.rs"]);
+}
+
+#[test]
+fn referenced_files_consuming_budget_trigger_file_limit_reason() {
+    let (dir, _agent, _ide) = trusted_ide_with_files(discovery::MAX_DISCOVERY_FILES);
+    let mut referenced = std::collections::BTreeSet::new();
+    for index in 0..60 {
+        referenced.insert(format!("prior_{index:03}.rs"));
+    }
+    let outcome = discovery::discover_workspace_files(dir.path(), &mut referenced);
+    assert_eq!(referenced.len(), discovery::MAX_DISCOVERY_FILES);
+    assert!(outcome.reasons.contains(&discovery::StopReason::FileLimit));
+    let notes = outcome.notes().join("\n");
+    assert!(!notes.contains("z_target.rs"), "{notes}");
+
+    // Pre-referenced paths alone exceeding the cap also stop discovery cleanly.
+    let mut over = std::collections::BTreeSet::new();
+    for index in 0..(discovery::MAX_DISCOVERY_FILES + 5) {
+        over.insert(format!("pinned_{index:03}.rs"));
+    }
+    let over_outcome = discovery::discover_workspace_files(dir.path(), &mut over);
+    assert_eq!(over_outcome.reasons.len(), 1);
+    assert!(
+        over_outcome
+            .reasons
+            .contains(&discovery::StopReason::FileLimit)
+    );
+}
+
+#[test]
+fn exact_budget_without_remaining_files_does_not_report_file_limit() {
+    let dir = TempDir::new();
+    for index in 0..discovery::MAX_DISCOVERY_FILES {
+        fs::write(dir.path().join(format!("f{index:03}.rs")), "fn f() {}\n").unwrap();
+    }
+    let mut out = std::collections::BTreeSet::new();
+    let outcome = discovery::discover_workspace_files(dir.path(), &mut out);
+    assert_eq!(out.len(), discovery::MAX_DISCOVERY_FILES);
+    assert!(
+        outcome.reasons.is_empty(),
+        "unexpected reasons: {outcome:?}"
+    );
+}
+
+#[test]
+fn depth_limit_reports_truncation_without_listing_deep_paths() {
+    let dir = TempDir::new();
+    let agent_dir = TempDir::new();
+    let mut deep = dir.path().to_path_buf();
+    for level in 0..(discovery::MAX_DISCOVERY_DEPTH + 2) {
+        deep.push(format!("level{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("z_deep_target.rs"), "pub fn deep_target() {}\n").unwrap();
+    let ide = Ide::with_agent_dir(dir.path(), agent_dir.path()).unwrap();
+    let id = ide.default_space_id();
+    ide.space(id).unwrap().set_trusted(true).unwrap();
+
+    let view = relations_snapshot(&ide, id, Some("symbol=deep_target")).unwrap();
+    assert_eq!(view["symbols"], json!([]));
+    assert_scan_incomplete(&view, "reason=depth_limit", &["z_deep_target.rs", "level"]);
+}
+
+#[test]
+fn empty_deep_chain_and_oversized_file_do_not_report_file_or_depth_limit() {
+    let dir = TempDir::new();
+    let mut empty_deep = dir.path().to_path_buf();
+    for level in 0..(discovery::MAX_DISCOVERY_DEPTH + 2) {
+        empty_deep.push(format!("level{level}"));
+    }
+    fs::create_dir_all(&empty_deep).unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    let outcome = discovery::discover_workspace_files(dir.path(), &mut out);
+    assert!(outcome.reasons.is_empty(), "empty deep chain: {outcome:?}");
+
+    // Oversized file inside budget degrades via refresh notes, not scan truncation.
+    let agent_dir = TempDir::new();
+    fs::write(
+        dir.path().join("huge.rs"),
+        vec![b' '; MAX_FILE_INSPECT_BYTES as usize + 1],
+    )
+    .unwrap();
+    let ide = Ide::with_agent_dir(dir.path(), agent_dir.path()).unwrap();
+    let id = ide.default_space_id();
+    ide.space(id).unwrap().set_trusted(true).unwrap();
+    let view = relations_snapshot(&ide, id, Some("symbol=anything")).unwrap();
+    assert_eq!(view["degraded"], true);
+    assert_not_scan_truncated(&view);
+}
+
+#[cfg(unix)]
+fn euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid has no preconditions and does not mutate memory.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_directory_reports_unreadable_without_revealing_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    fs::write(dir.path().join("ok.rs"), "pub fn ok_fn() {}\n").unwrap();
+    let locked = dir.path().join("locked_dir_name");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    let outcome = discovery::discover_workspace_files(dir.path(), &mut out);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    if euid() != 0 {
+        assert!(outcome.reasons.contains(&discovery::StopReason::Unreadable));
+        let note = outcome.notes().join("\n");
+        assert!(note.contains("reason=unreadable"), "{note}");
+        assert!(!note.contains("locked_dir_name"), "{note}");
+    }
+}
+
 #[test]
 fn context_endpoint_reports_unavailable_before_first_xray_then_returns_latest_snapshot() {
     let dir = TempDir::new();
