@@ -469,7 +469,7 @@ async fn outside_grep_prompts_in_real_terminal() {
         "GREP_APPROVED_DONE",
     )
     .await;
-    let content = kiana_json::stringify(&tools);
+    let content = kiana_json::stringify(&json!(tools));
     assert!(content.contains("OUTSIDE_NEEDLE here"), "{content}");
     assert!(!content.contains("Permission denied"), "{content}");
 }
@@ -487,7 +487,7 @@ async fn outside_find_prompts_in_real_terminal() {
         "FIND_APPROVED_DONE",
     )
     .await;
-    let content = kiana_json::stringify(&tools);
+    let content = kiana_json::stringify(&json!(tools));
     assert!(content.contains("findme_unique.txt"), "{content}");
     assert!(!content.contains("Permission denied"), "{content}");
 }
@@ -505,7 +505,7 @@ async fn outside_ls_prompts_in_real_terminal() {
         "LS_APPROVED_DONE",
     )
     .await;
-    let content = kiana_json::stringify(&tools);
+    let content = kiana_json::stringify(&json!(tools));
     assert!(content.contains("ls_entry_unique.txt"), "{content}");
     assert!(!content.contains("Permission denied"), "{content}");
 }

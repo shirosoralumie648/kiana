@@ -161,7 +161,10 @@ fn record_sent_messages(tracker: &Mutex<RequestTracker>, context: &Context) {
 }
 
 /// Wraps the provider stream to confirm message inclusion right before dispatch.
-pub(in crate::fleet) fn tracked_stream(inner: StreamFn, tracker: Arc<Mutex<RequestTracker>>) -> StreamFn {
+pub(in crate::fleet) fn tracked_stream(
+    inner: StreamFn,
+    tracker: Arc<Mutex<RequestTracker>>,
+) -> StreamFn {
     Arc::new(move |model, context, options| {
         record_sent_messages(&tracker, context.as_context());
         inner(model, context, options)

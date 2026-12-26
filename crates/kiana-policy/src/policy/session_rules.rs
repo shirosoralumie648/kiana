@@ -391,16 +391,16 @@ mod tests {
 
     #[test]
     fn domain_grants_are_session_scoped_and_revocable() {
-        let engine =
-            PermissionEngine::new(PermissionPolicy::new(PermissionMode::Workspace, "/repo"));
+        let policy = PermissionPolicy::new(PermissionMode::Workspace, "/repo");
+        let engine = PermissionEngine::new(policy.clone());
         engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 42);
         let rows = engine.session_network_domain_grants();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, vec!["registry.npmjs.org"]);
         assert!(engine.session_rules()[0].1.contains("registry.npmjs.org"));
-        assert!(engine.network_domains_allow_request(&cmd("npm install left-pad")));
-        assert!(!engine.network_domains_allow_request(&cmd("curl https://other.example")));
+        assert!(engine.network_domains_allow_request(&cmd("npm install left-pad"), &policy));
+        assert!(!engine.network_domains_allow_request(&cmd("curl https://other.example"), &policy));
         assert!(engine.revoke_session_rule(rows[0].0));
-        assert!(!engine.network_domains_allow_request(&cmd("npm install left-pad")));
+        assert!(!engine.network_domains_allow_request(&cmd("npm install left-pad"), &policy));
     }
 }

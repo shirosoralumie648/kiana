@@ -626,8 +626,7 @@ fn cancel_and_reschedule_revoke_old_reminders_and_fence_old_triggers() {
         reschedule_at(
             root,
             cancelled_id,
-            "2042-03-06",
-            "19:00",
+            "2042-03-06 19:00",
             "+08:00",
             ts(6, 17, 2)
         )
@@ -635,15 +634,8 @@ fn cancel_and_reschedule_revoke_old_reminders_and_fence_old_triggers() {
     );
 
     // 改期后旧提醒撤销，旧版本触发在旧时间也不能生效。
-    let changed = reschedule_at(
-        root,
-        changed_id,
-        "2042-03-06",
-        "18:00",
-        "+08:00",
-        ts(6, 17, 1),
-    )
-    .unwrap();
+    let changed =
+        reschedule_at(root, changed_id, "2042-03-06 18:00", "+08:00", ts(6, 17, 1)).unwrap();
     assert_eq!(changed.status, ReplyWaitStatus::Waiting);
     assert_eq!(changed.deadline_local, "2042-03-06 18:00");
     assert_eq!(changed.deadline_at, ts(6, 18, 0));

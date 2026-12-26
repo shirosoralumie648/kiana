@@ -8,7 +8,11 @@ use crate::work_engine::WorkEngineError;
 
 use super::{FEEDBACK_VERSION, MAX_FEEDBACK_BYTES, UsageFeedbackFile};
 
-pub(in crate::work_engine::rework_handoff) fn feedback_path(root: &Path, session: &str, uid: &WorkUid) -> PathBuf {
+pub(in crate::work_engine::rework_handoff) fn feedback_path(
+    root: &Path,
+    session: &str,
+    uid: &WorkUid,
+) -> PathBuf {
     let key = crate::subagent::result::sha256_json(&serde_json::json!([session, uid.as_str()]));
     root.join(format!("rework-feedback-{key}.json"))
 }

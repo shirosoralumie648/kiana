@@ -371,7 +371,7 @@ mod tests {
         // FullAccess policies are tightened to ProxyOnly by with_managed_proxy;
         // pure IP literals and non-bubblewrap backends never gain a domain proxy.
         let full = manager.policy().clone().with_network_access(true);
-        let full_manager = manager(full, root.path());
+        let full_manager = self::manager(full, root.path());
         assert!(
             full_manager
                 .approved_domain_proxy(&["example.com".into()], &[])

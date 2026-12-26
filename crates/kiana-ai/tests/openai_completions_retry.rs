@@ -121,8 +121,8 @@ async fn fails_immediately_when_a_provider_requested_retry_delay_exceeds_the_lim
 async fn reports_each_retry_after_two_429s_with_reason_and_delay() {
     use kiana_telemetry::error_class::{RetryEvent, RetryObserver};
 
-    let events = Arc::new(std::sync::Mutex::new(Vec::<RetryEvent>::new()));
-    let sink = Arc::clone(&events);
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<RetryEvent>::new()));
+    let sink = std::sync::Arc::clone(&events);
     let mock = mock_http::MockHttp::new(vec![
         rate_limited(429, "rate limited", &[("retry-after-ms", "10")]),
         rate_limited(429, "rate limited", &[("retry-after-ms", "20")]),

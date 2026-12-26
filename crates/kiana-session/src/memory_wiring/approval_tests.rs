@@ -1,5 +1,6 @@
 use super::*;
 use crate::memory_config::MemoryWritePolicy;
+use crate::memory_wiring::MemoryWiringOptions;
 use kiana_memory::MemoryConfig;
 
 fn options(root: &std::path::Path) -> MemoryWiringOptions {

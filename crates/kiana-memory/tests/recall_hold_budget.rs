@@ -1050,7 +1050,7 @@ async fn mixed_internal_and_public_sources_block_and_mark_needs_review() {
     }
 
     // 先建混合清单、后分别给来源设互斥范围，也会被标为待复核并拦截。
-    let late = fixture(20);
+    let late = self::fixture(20);
     let late_service = &late.service;
     let late_store = late_service.store();
     let late_internal = add(

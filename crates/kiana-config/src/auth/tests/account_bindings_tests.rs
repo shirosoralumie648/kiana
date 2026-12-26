@@ -3,7 +3,8 @@
 use kiana_ai::auth::account_binding::{
     ACCOUNT_BOOK_VERSION, AccountBookDocument, BindingPolicy, ScopeBinding,
 };
-use kiana_ai::auth::accounts::{AccountRecord, AccountState, AuthSource, AuthType, UpstreamRoute};
+use kiana_ai::auth::accounts::{AccountRecord, AccountState, AuthSource, UpstreamRoute};
+use kiana_ai::auth::types::AuthType;
 
 use crate::auth::account_bindings::{
     ACCOUNT_BINDINGS_FILE_NAME, AccountBindingsStore, default_account_bindings_path,

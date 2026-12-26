@@ -357,11 +357,11 @@ fn tool_result_detectors_follow_the_first_call_across_tool_batches() {
             match index {
                 0 => assert_eq!(outcome, LoopGuardOutcome::Continue),
                 1 | 2 => assert!(
-                    matches!(outcome, LoopGuardOutcome::Warn(detection) if detection.kind == kind && (detection.count == 2 || detection.count == 3)),
+                    matches!(&outcome, LoopGuardOutcome::Warn(detection) if detection.kind == kind && (detection.count == 2 || detection.count == 3)),
                     "{outcome:?}"
                 ),
                 _ => assert!(
-                    matches!(outcome, LoopGuardOutcome::Stop(detection) if detection.kind == kind && (detection.count == 3 || detection.count == 4)),
+                    matches!(&outcome, LoopGuardOutcome::Stop(detection) if detection.kind == kind && (detection.count == 3 || detection.count == 4)),
                     "{outcome:?}"
                 ),
             }

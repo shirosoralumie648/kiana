@@ -214,7 +214,7 @@ mod tests {
             panic!("expected user")
         };
         assert_eq!(u.timestamp, 3);
-        assert!(matches!(&u.content, UserContent::String(s) if s == "hi"));
+        assert!(matches!(&u.content, UserContent::Text(s) if s == "hi"));
         let tr = tool_result(&obj(json!({"role":"toolResult","toolCallId":"t1","toolName":"calc","isError":false,"timestamp":2,"content":[{"type":"text","text":"2"}],"details":{"k":1}}))).unwrap();
         let Message::ToolResult(tr) = tr else {
             panic!()

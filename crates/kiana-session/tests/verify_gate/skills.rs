@@ -407,8 +407,8 @@ fn legacy_record_without_thinking_is_unknown_and_cannot_reuse_verified_tier() {
                 version["binding"].clone(),
                 rule
             ]));
-            version["score"]["revision"] = revision.clone();
-            version["confirmation"] = revision;
+            version["score"]["revision"] = revision.clone().into();
+            version["confirmation"] = revision.into();
         }
         std::fs::write(&path, kiana_json::stringify_native(&board)).unwrap();
 

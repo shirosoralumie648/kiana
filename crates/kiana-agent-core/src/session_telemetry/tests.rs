@@ -382,7 +382,7 @@ async fn backfill_window_preserves_exact_start_end_and_duration() {
         "{:?}",
         span.started_ms
     );
-    let ended = span.ended_ms.expect("ended_ms");
+    let ended = span.ended_ms;
     assert!((ended - 10_250.0).abs() < 0.01, "{ended}");
 }
 
@@ -422,7 +422,7 @@ async fn record_api_and_tool_without_live_span_use_duration_window() {
         .find(|s| s.name == "execute_tool bash")
         .expect("tool");
     for (span, expected) in [(chat, 500.0), (tool, 300.0)] {
-        let len = span.ended_ms.expect("ended") - span.started_ms;
+        let len = span.ended_ms - span.started_ms;
         assert!((len - expected).abs() <= 50.0, "{len} vs {expected}");
     }
 }
@@ -466,7 +466,7 @@ async fn dropped_and_interrupted_spans_are_settled_as_error() {
             span.attributes.get("kiana.span.interrupted"),
             Some(&AttributeValue::Boolean(true))
         );
-        assert!(span.ended_ms.is_some());
+        assert!(span.ended_ms >= span.started_ms);
     }
 }
 
@@ -519,19 +519,18 @@ async fn live_model_and_tool_spans_pair_by_start_and_end() {
     let find = |name: &str| {
         spans
             .iter()
-            .find(|s| s.name == name && s.ended_ms.is_some())
+            .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("{name} not settled"))
     };
     let chat = find("chat gpt-5");
     let read = find("execute_tool read");
     let bash = find("execute_tool bash");
     for span in [chat, read, bash] {
-        let len = span.ended_ms.unwrap_or(0.0) - span.started_ms;
+        let len = span.ended_ms - span.started_ms;
         assert!(len >= 15.0, "{} too short: {len}", span.name);
     }
     assert!(
-        read.started_ms < bash.ended_ms.unwrap_or(0.0)
-            && bash.started_ms < read.ended_ms.unwrap_or(0.0),
+        read.started_ms < bash.ended_ms && bash.started_ms < read.ended_ms,
         "parallel tool spans must overlap in time"
     );
 }

@@ -11,12 +11,12 @@ use crate::auth::account_redact::REDACTED;
 use crate::auth::account_runtime::{AccountBindingRuntime, account_credential_key};
 use crate::auth::account_store::AccountBoundCredentialStore;
 use crate::auth::accounts::{
-    AccountError, AccountRecord, AccountRegistration, AccountState, AuthSource, AuthType,
-    BillingAttribution, BillingUnknownReason, UpstreamRoute,
+    AccountError, AccountRecord, AccountRegistration, AccountState, AuthSource, BillingAttribution,
+    BillingUnknownReason, UpstreamRoute,
 };
 use crate::auth::credential_store::InMemoryCredentialStore;
 use crate::auth::types::{
-    ApiKeyCredential, AuthOperationOptions, Credential, CredentialStore, OAuthCredential,
+    ApiKeyCredential, AuthOperationOptions, AuthType, Credential, CredentialStore, OAuthCredential,
 };
 
 fn memory_store() -> Arc<dyn CredentialStore> {

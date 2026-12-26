@@ -1156,6 +1156,7 @@ pub fn sanitize_status_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::tasks::task_kind_label;
     use super::*;
 
     #[test]

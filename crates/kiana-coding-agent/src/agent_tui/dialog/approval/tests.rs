@@ -294,7 +294,7 @@ fn cursor_cell(frame: &str) -> Option<(usize, usize)> {
 
 #[test]
 fn small_terminals_keep_the_banner_and_hit_targets_inside_the_card() {
-    let cols = 100;
+    let cols = 100usize;
     for total_rows in [9usize, 10, 11, 12, 13, 14] {
         let top = total_rows.saturating_sub(12);
         let mut dialog = command_card("req-short", false);
@@ -356,7 +356,7 @@ fn small_terminals_keep_the_banner_and_hit_targets_inside_the_card() {
 
 #[test]
 fn feedback_cursor_stays_on_the_composer_in_small_terminals() {
-    let cols = 100;
+    let cols = 100usize;
     for total_rows in [9usize, 10, 11, 12, 13, 14] {
         let top = total_rows.saturating_sub(12);
         let mut dialog = command_card("req-feedback-short", false);

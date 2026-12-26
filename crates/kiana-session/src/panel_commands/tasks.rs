@@ -84,7 +84,7 @@ pub fn format_task_records(records: &[BackgroundTaskRecord]) -> String {
 }
 
 /// `BackgroundTaskRecord.tool` → 展示类别。
-fn task_kind_label(tool: &str) -> &str {
+pub(super) fn task_kind_label(tool: &str) -> &str {
     match tool {
         "agent" | "task" | "subagent" => "agent",
         "bash" | "shell" | "execute_bash" | "powershell" => "shell",

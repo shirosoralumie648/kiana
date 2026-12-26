@@ -2285,7 +2285,7 @@ fn loop_detected_assistant() -> AgentMessage {
 fn text_mode_loop_guard_stop_exits_nonzero_and_writes_reason_to_stderr() {
     run(async {
         let session = MockSession::new(None, vec![loop_detected_assistant()]);
-        let host = Arc::new(MockHost::new(session));
+        let host = MockHost::new(session);
         let io = Arc::new(CaptureStdout::default());
         let errors = Arc::new(CaptureErrors::default());
         let exit_code = run_print_mode_with_host_and_error_sink(
@@ -2307,7 +2307,7 @@ fn text_mode_loop_guard_stop_exits_nonzero_and_writes_reason_to_stderr() {
 fn json_result_mode_loop_guard_stop_reports_error_subtype_and_reason() {
     run(async {
         let session = MockSession::new(None, vec![loop_detected_assistant()]);
-        let host = Arc::new(MockHost::new(session));
+        let host = MockHost::new(session);
         let io = Arc::new(CaptureStdout::default());
         let errors = Arc::new(CaptureErrors::default());
         let exit_code = run_print_mode_with_host_and_error_sink(
@@ -2345,7 +2345,7 @@ fn text_mode_recovers_after_a_historical_loop_guard_stop() {
                 assistant_message(Some("recovered"), StopReason::Stop, None),
             ],
         );
-        let host = Arc::new(MockHost::new(session));
+        let host = MockHost::new(session);
         let io = Arc::new(CaptureStdout::default());
         let errors = Arc::new(CaptureErrors::default());
         let exit_code = run_print_mode_with_host_and_error_sink(
@@ -2371,7 +2371,7 @@ fn json_result_mode_recovers_after_a_historical_loop_guard_stop() {
                 assistant_message(Some("recovered"), StopReason::Stop, None),
             ],
         );
-        let host = Arc::new(MockHost::new(session));
+        let host = MockHost::new(session);
         let io = Arc::new(CaptureStdout::default());
         let errors = Arc::new(CaptureErrors::default());
         let exit_code = run_print_mode_with_host_and_error_sink(
@@ -2412,7 +2412,7 @@ fn text_mode_loop_guard_stop_with_trailing_tool_result_still_exits_one() {
                 duration_ms: None,
             }));
         let session = MockSession::new(None, vec![loop_detected_assistant(), tool_result]);
-        let host = Arc::new(MockHost::new(session));
+        let host = MockHost::new(session);
         let io = Arc::new(CaptureStdout::default());
         let errors = Arc::new(CaptureErrors::default());
         let exit_code = run_print_mode_with_host_and_error_sink(

@@ -344,7 +344,10 @@ impl Dialog {
             );
             let mut banner = vec![];
             if !self.guard.draft_preview.is_empty() {
-                banner.push(t.ink(Hint, &format!("  草稿：{}", clip(&self.guard.draft_preview, w))));
+                banner.push(t.ink(
+                    Hint,
+                    &format!("  草稿：{}", clip(&self.guard.draft_preview, w)),
+                ));
             }
             banner.push(note);
             let excess = banner.len().saturating_sub(top);

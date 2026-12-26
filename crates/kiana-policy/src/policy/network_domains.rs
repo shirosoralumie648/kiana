@@ -460,7 +460,7 @@ mod tests {
 
         let policy = PermissionPolicy::new(PermissionMode::Workspace, "/repo");
         let engine = PermissionEngine::new(policy.clone());
-        engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm", 1);
+        engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 1);
         assert!(engine.network_domains_allow_request(&bash("npm install left-pad"), &policy));
         assert!(!engine.network_domains_allow_request(&bash("curl https://example.com"), &policy));
         engine.set_project_network_domains(vec![ProjectDomainGrant {
@@ -474,11 +474,11 @@ mod tests {
             crate::RuleDecision::Deny,
         ));
         let engine2 = PermissionEngine::new(denied);
-        engine2.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm", 1);
+        engine2.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 1);
         assert!(engine2.evaluate(&bash("npm install")).is_deny());
         let engine3 =
             PermissionEngine::new(PermissionPolicy::new(PermissionMode::Workspace, "/repo"));
-        engine3.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm", 1);
+        engine3.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 1);
         assert!(engine3.evaluate(&bash("npm install left-pad")).is_allow());
         assert!(engine3.evaluate(&bash("curl https://example.com")).is_ask());
         engine3.set_project_network_domains(vec![ProjectDomainGrant {
@@ -487,8 +487,8 @@ mod tests {
         }]);
         let mut ro_policy = PermissionPolicy::new(PermissionMode::ReadOnly, "/repo");
         ro_policy.rules.clear();
-        let ro = PermissionEngine::new(ro_policy);
-        ro.record_session_network_domains(vec!["example.com".into()], "ex", 1);
+        let ro = PermissionEngine::new(ro_policy.clone());
+        ro.record_session_network_domains(vec!["example.com".into()], "ex".into(), 1);
         assert!(!ro.network_domains_allow_request(&bash("curl https://example.com"), &ro_policy));
     }
 
@@ -500,12 +500,12 @@ mod tests {
             crate::RuleDecision::Ask,
         ));
         let engine = PermissionEngine::new(ask);
-        engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm", 1);
+        engine.record_session_network_domains(vec!["registry.npmjs.org".into()], "npm".into(), 1);
         assert!(engine.evaluate(&bash("npm install left-pad")).is_ask());
 
         let policy = PermissionPolicy::new(PermissionMode::Workspace, "/repo");
         let engine = PermissionEngine::new(policy.clone());
-        engine.record_session_network_domains(vec!["example.com".into()], "ex", 1);
+        engine.record_session_network_domains(vec!["example.com".into()], "ex".into(), 1);
         let outside = bash("curl https://example.com && cat /etc/passwd");
         assert!(!engine.network_domains_allow_request(&outside, &policy));
         assert!(engine.evaluate(&outside).is_ask());

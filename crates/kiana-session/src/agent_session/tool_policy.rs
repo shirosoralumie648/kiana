@@ -892,7 +892,7 @@ impl Core {
         crate::permission_audit::append_async(session_file, record).await;
     }
 
-    fn tool_permission_decision(
+    pub(super) fn tool_permission_decision(
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,

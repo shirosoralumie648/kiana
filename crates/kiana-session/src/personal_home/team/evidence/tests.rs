@@ -578,6 +578,10 @@ fn owner_commands_preview_view_quote_and_recheck_persisted_handoff() {
 const SNAPSHOT_TEXT: &str = "售价表：v7 100 元，v8 120 元。";
 const SNAPSHOT_AGREE: &str = "\n[team-agree] {\"steps\":[\"plan\",\"cost\"],\"object\":\"sales-snapshot\",\"scope\":\"production\"}";
 
+fn agreement(run: &Run, step: &str) -> Result<Value> {
+    run.agreement_view(run.index(step)?)
+}
+
 fn agree_run() -> (tempfile::TempDir, Run) {
     agree_run_with(false)
 }
@@ -680,7 +684,7 @@ fn matching_shared_versions_agree_and_join_can_read_both_inputs() {
     let [plan, cost, list] = std::array::from_fn::<_, 3, _>(|i| run.stages[i].id.clone());
     let plan_body = deliver_snapshot(&mut run, 0, "plan-obs", "v7", "production", "100");
     let cost_body = deliver_snapshot(&mut run, 1, "cost-obs", "v7", "production", "100");
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "agreed");
     assert_eq!(view["ready"], true);
     let check = &view["checks"][0];
@@ -715,7 +719,7 @@ fn mismatched_shared_versions_block_join_and_list_both_sources() {
     let plan_body = deliver_snapshot(&mut run, 0, "plan-obs", "v7", "production", "100");
     let cost_body = deliver_snapshot(&mut run, 1, "cost-obs", "v8", "production", "120");
     deliver_snapshot(&mut run, 3, "extra-obs", "v9", "production", "999");
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "mismatch");
     assert_eq!(view["ready"], false);
     let check = &view["checks"][0];
@@ -796,7 +800,7 @@ fn pending_case(build: impl FnOnce(&mut Run)) -> Value {
     attach_source(&mut run);
     build(&mut run);
     let [plan, cost, list] = std::array::from_fn::<_, 3, _>(|i| run.stages[i].id.clone());
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "pending");
     assert_eq!(view["ready"], false);
     let check = &view["checks"][0];
@@ -855,7 +859,7 @@ fn truncated_observation_stays_pending() {
         snapshot_observation("plan-obs", "v7", "production", "100", Some([0, body.len()]));
     deliver_observation(&mut run, 0, &body, vec![observation]);
     deliver_snapshot(&mut run, 1, "cost-obs", "v8", "production", "120");
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "pending");
     assert_eq!(view["ready"], false);
     let check = &view["checks"][0];
@@ -903,7 +907,7 @@ fn same_object_in_another_scope_does_not_participate() {
             snapshot_observation("stage", "v9", "staging", "130", Some([0, cost_body.len()])),
         ],
     );
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "agreed");
     assert_eq!(view["ready"], true);
     let check = &view["checks"][0];
@@ -947,7 +951,7 @@ fn same_object_in_another_scope_does_not_participate() {
         )],
     );
     deliver_snapshot(&mut other, 1, "prod", "v7", "production", "120");
-    let view = other.agreement_view(&other_list).unwrap();
+    let view = agreement(&other, &other_list).unwrap();
     assert_eq!(view["state"], "pending");
     assert_eq!(view["ready"], false);
     let check = &view["checks"][0];
@@ -965,7 +969,7 @@ fn flows_without_agreement_declaration_keep_working() {
     deliver_snapshot(&mut run, 0, "plan-obs", "v7", "production", "100");
     deliver_snapshot(&mut run, 1, "cost-obs", "8", "production", "120");
     assert!(run.ready(2));
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "none");
     assert_eq!(view["ready"], true);
     assert!(view["checks"].as_array().unwrap().is_empty());
@@ -979,7 +983,7 @@ fn flows_without_agreement_declaration_keep_working() {
             .len(),
         2
     );
-    let stored = kiana_json::stringify_native(&run);
+    let stored = kiana_json::stringify_native(&json!(run));
     assert!(!stored.contains("\"agreement\""));
 }
 
@@ -990,7 +994,7 @@ fn same_version_different_values_still_use_conflict_checks() {
     let [plan, cost, list] = std::array::from_fn::<_, 3, _>(|i| run.stages[i].id.clone());
     let plan_body = deliver_snapshot(&mut run, 0, "plan-obs", "v7", "production", "100");
     let cost_body = deliver_snapshot(&mut run, 1, "cost-obs", "v7", "production", "120");
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "agreed");
     assert_eq!(view["ready"], true);
     let check = &view["checks"][0];
@@ -1021,7 +1025,7 @@ fn same_version_different_values_still_use_conflict_checks() {
     let evidence = run.evidence_view(&list, Some(1)).unwrap();
     assert_eq!(evidence["conflicts"].as_array().unwrap().len(), 1);
     assert_eq!(evidence["conflicts"][0], json!(["final-a", "final-b"]));
-    let after = run.agreement_view(&list).unwrap();
+    let after = agreement(&run, &list).unwrap();
     assert_eq!(
         after["checks"][0]["valueConflicts"]
             .as_array()
@@ -1075,7 +1079,7 @@ fn owner_can_return_only_the_lagging_branch_and_new_version_restores_ready() {
     assert!(!work.stages[1].deliveries[0].superseded);
     assert!(work.stages[0].feedback.contains("共同资料版本不一致"));
     assert!(!work.ready(2));
-    assert_eq!(work.agreement_view(&list).unwrap()["state"], "pending");
+    assert_eq!(agreement(&work, &list).unwrap()["state"], "pending");
 
     Board::update(root, None, |board| {
         let run = board.run_mut(&run_id)?;
@@ -1099,7 +1103,7 @@ fn owner_can_return_only_the_lagging_branch_and_new_version_restores_ready() {
     assert!(!work.stages[0].deliveries[1].superseded);
     assert_eq!(work.stages[0].deliveries[1].attempt, 2);
     assert!(work.ready(2));
-    let view = work.agreement_view(&list).unwrap();
+    let view = agreement(&work, &list).unwrap();
     assert_eq!(view["state"], "agreed");
     assert_eq!(view["ready"], true);
     let check = &view["checks"][0];
@@ -1143,7 +1147,7 @@ fn owner_can_compare_and_continue_with_recorded_versions_and_counts() {
     let board = Board::read(root).unwrap();
     let work = board.run(&run_id).unwrap();
     assert!(work.ready(2));
-    let view = work.agreement_view(&list).unwrap();
+    let view = agreement(&work, &list).unwrap();
     assert_eq!(view["state"], "waived");
     assert_eq!(view["ready"], true);
     let check = &view["checks"][0];
@@ -1203,7 +1207,7 @@ fn owner_can_compare_and_continue_with_recorded_versions_and_counts() {
     .unwrap();
     let board = Board::read(root).unwrap();
     assert_eq!(board.run(&run_id).unwrap().stages[2].phase, Phase::Review);
-    let after = board.run(&run_id).unwrap().agreement_view(&list).unwrap();
+    let after = agreement(board.run(&run_id).unwrap(), &list).unwrap();
     assert_eq!(after["state"], "waived");
     assert_eq!(after["checks"][0]["sources"].as_array().unwrap().len(), 2);
 }
@@ -1266,7 +1270,7 @@ fn agreement_line_alone_opts_the_join_into_evidence() {
     assert!(run.evidence_enabled(2));
     deliver_snapshot(&mut run, 0, "plan-obs", "v7", "production", "100");
     deliver_snapshot(&mut run, 1, "cost-obs", "v7", "production", "100");
-    let view = run.agreement_view(&list).unwrap();
+    let view = agreement(&run, &list).unwrap();
     assert_eq!(view["state"], "agreed");
     assert!(run.evidence_preview(&list).is_ok());
 }
