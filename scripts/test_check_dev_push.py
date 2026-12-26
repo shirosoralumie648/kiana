@@ -200,20 +200,21 @@ class RealBareRemotePush(unittest.TestCase):
     def rev(self, ref):
         return self.git("rev-parse", ref).strip()
 
-    def hook_with_fake_checks(self, line, today="2026-12-26"):
+    def hook_with_fake_checks(self, line, today="2026-12-26", needed=None):
         executed, pushed_calls = [], []
 
         def fake_execute(picked, root):
             executed.extend(item["tier"] for item, _ in picked)
             return [{"status": precheck.PASS, "name": item["name"]} for item, _ in picked]
 
+        checks = needed or (lambda names, root: [
+            (fast_item(), ["crates/kiana-core/src/lib.rs"]),
+            (compile_item(), ["crates/kiana-core/src/lib.rs"]),
+        ])
         stderr = io.StringIO()
         with mock.patch.object(precheck.gate_status, "stable_problems", return_value=[]), \
                 mock.patch.object(precheck.gate_status, "push_problems", side_effect=lambda *a: pushed_calls.append(a) or []), \
-                mock.patch.object(precheck, "needed", return_value=[
-                    (fast_item(), ["crates/kiana-core/src/lib.rs"]),
-                    (compile_item(), ["crates/kiana-core/src/lib.rs"]),
-                ]), \
+                mock.patch.object(precheck, "needed", side_effect=checks), \
                 mock.patch.object(precheck, "load_receipts", return_value=[]), \
                 mock.patch.object(precheck, "already_done", return_value=None), \
                 mock.patch.object(precheck, "worktree_blobs", return_value={}), \
@@ -222,6 +223,12 @@ class RealBareRemotePush(unittest.TestCase):
                 contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
             failed = precheck.hook("origin", self.root, [line], today=today)
         return failed, executed, pushed_calls, stderr.getvalue()
+
+    def drop_remote_shared_refs(self):
+        """让远端和本地追踪引用都不存在任何共享分支（dev、master、release/*）。"""
+        for name in (precheck.devloop.DEV, precheck.devloop.STABLE, "release/v0.2"):
+            self.git("update-ref", "-d", f"refs/heads/{name}", cwd=self.remote)
+            self.git("update-ref", "-d", f"refs/remotes/origin/{name}")
 
     def make_task_commit_already_on_origin(self):
         self.git("checkout", "-q", "-b", "feat/x")
@@ -289,17 +296,68 @@ class RealBareRemotePush(unittest.TestCase):
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed[0][2], [n1, n2])
 
-    def test_new_shared_branch_falls_back_to_local_dev_when_remote_ref_missing(self):
-        self.git("update-ref", "-d", "refs/remotes/origin/dev")
+    def test_new_shared_branch_without_remote_shared_refs_does_not_use_local_branch_as_base(self):
+        # 远端没有任何共享分支引用时，本地 dev 不能当排除基准，历史提交都要进入校验。
+        self.drop_remote_shared_refs()
         self.git("checkout", "-q", "-b", "release/v0.4", self.dev_old)
         n1 = self.commit()
         line = f"refs/heads/release/v0.4 {n1} refs/heads/release/v0.4 {ZERO_SHA}"
+        self.assertIsNone(precheck._shared_base("origin", "release/v0.4", self.root))
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
-        self.assertEqual(pushed, [("release/v0.4", n1, [n1])])
+        self.assertEqual(pushed[0][2][-1], n1)
+        self.assertIn(self.dev_old, pushed[0][2], "没有远端共享基准时，本地分支不能把已提交历史排除掉")
+
+    def test_new_dev_checks_unpushed_local_master_commit(self):
+        # 远端没有共享分支引用：本地 master 上未推送的 Rust 提交 A 不能被当成 dev 的排除基准，
+        # 只改 notes 的子提交 B 推 dev 时必须连 A 一起检查，缺编译档要拦下。
+        self.drop_remote_shared_refs()
+        self.write("crates/kiana-core/src/lib.rs", "pub fn unpushed_rust() {}\n")
+        rust = self.commit()
+        self.git("branch", "-f", "master", rust)
+        self.write("notes.txt", "notes only\n")
+        notes = self.commit()
+        self.assertEqual(self.rev("refs/heads/master"), rust)
+        self.assertEqual(self.rev("refs/heads/dev"), notes)
+        line = f"refs/heads/dev {notes} refs/heads/dev {ZERO_SHA}"
+
+        self.assertIsNone(precheck._shared_base("origin", "dev", self.root))
+        pushed = list(precheck.pushed_commits([line], "origin", self.root))
+        self.assertEqual(pushed[0][2][-1], notes)
+        self.assertIn(rust, pushed[0][2], "本地 master 上的未推送提交 A 不能因本地分支被当成基准而漏查")
+        self.assertIn(self.history[0], pushed[0][2])
+
+        def needed(names, root):
+            if any(name.startswith("crates/") for name in names):
+                return [(fast_item(), ["crates/kiana-core/src/lib.rs"]),
+                        (compile_item(), ["crates/kiana-core/src/lib.rs"])]
+            return []
+
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26", needed=needed)
+        self.assertTrue(failed, "新建 dev 时 A 的 Rust 改动必须进入检查，缺编译档应拦下")
+        self.assertIn("Clippy", err)
+        self.assertEqual(executed, [precheck.FAST])
+        self.assertEqual(pushed_calls, [("dev", pushed[0][2], self.root)])
+
+    def test_new_dev_from_remote_task_branch_tip_still_requires_compile(self):
+        # 远端 dev 不存在，同一 tip 已经推到远端任务分支 feat/x，新建 dev 时仍要查编译档。
+        self.drop_remote_shared_refs()
+        tip = self.make_task_commit_already_on_origin()
+        line = f"refs/heads/dev {tip} refs/heads/dev {ZERO_SHA}"
+
+        self.assertIsNone(precheck._shared_base("origin", "dev", self.root))
+        pushed = list(precheck.pushed_commits([line], "origin", self.root))
+        self.assertEqual(pushed[0][2][-1], tip)
+        self.assertIn(self.history[0], pushed[0][2], "远端任务分支引用不能当新建共享分支的排除基准")
+
+        failed, executed, pushed_calls, err = self.hook_with_fake_checks(line, today="2026-12-26")
+        self.assertTrue(failed, "已推到远端任务分支的提交提升到 dev 时仍要求编译档")
+        self.assertIn("Clippy", err)
+        self.assertEqual(executed, [precheck.FAST])
+        self.assertEqual(pushed_calls, [("dev", pushed[0][2], self.root)])
 
     def test_new_shared_branch_never_excludes_itself_via_local_branch_ref(self):
         # origin 上还没有 dev（refs/remotes/origin/dev 不存在），本地当前分支恰好是 dev 且 refs/heads/dev == tip。
-        self.git("update-ref", "-d", "refs/remotes/origin/dev")
+        self.drop_remote_shared_refs()
         self.git("checkout", "-q", "dev")
         self.write("notes.txt", "brand new dev\n")
         tip = self.commit()
@@ -386,7 +444,7 @@ class RealBareRemotePush(unittest.TestCase):
         self.git("branch", "-f", "dev", tip)
         line = f"refs/heads/release/v0.6 {tip} refs/heads/release/v0.6 {ZERO_SHA}"
 
-        self.assertIsNone(precheck._shared_base("origin", "release/v0.6", tip, self.root))
+        self.assertIsNone(precheck._shared_base("origin", "release/v0.6", self.root))
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertEqual(pushed[0][2][-1], tip)
         self.assertIn(self.history[0], pushed[0][2], "任务分支等于 tip 时不能当基准把历史排除")
@@ -396,7 +454,7 @@ class RealBareRemotePush(unittest.TestCase):
         ahead = self.commit()
         self.git("push", "-q", "--no-verify", "origin", "feat/contains-tip")
         self.assertEqual(self.rev("refs/remotes/origin/feat/contains-tip"), ahead)
-        self.assertIsNone(precheck._shared_base("origin", "release/v0.6", tip, self.root))
+        self.assertIsNone(precheck._shared_base("origin", "release/v0.6", self.root))
         pushed = list(precheck.pushed_commits([line], "origin", self.root))
         self.assertIn(self.history[0], pushed[0][2], "任务分支包含 tip 时不能当基准把历史排除")
 

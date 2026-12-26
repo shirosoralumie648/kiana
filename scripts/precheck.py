@@ -238,13 +238,13 @@ def _remote_shared(remote, ref):
     return ref.startswith(prefix) and _is_shared(ref.removeprefix(prefix))
 
 
-def _shared_base(remote, branch, tip, root):
-    """新建共享分支（old 全零）时的排除基准。
+def _shared_base(remote, branch, root):
+    """新建共享分支（old 全零）时的排除基准：只认远端已存在的共享分支。
 
-    优先选远端共享分支（dev、master、release/*）：它们上面的提交已经在共享分支上检查过，
+    远端共享分支（dev、master、release/*）上的提交已经在共享分支上检查过，
     即使等于或包含 tip 也保留为基准，新建 release 分支指向远端 dev 时不会把历史当成新推。
-    不选被推送的目标分支自身，也不选等于或包含 tip 的本地分支和任务分支引用，
-    免得漏查还没在共享分支上检查过的提交。
+    不选被推送的目标分支自身；本地分支和远端任务分支没有经过共享分支检查，
+    一律不拿来排除，找不到可用的远端共享分支就不排除，让 tip 的全部提交进入校验。
     """
     prefix = f"refs/remotes/{remote}/"
     target_ref = f"{prefix}{branch}"
@@ -252,18 +252,9 @@ def _shared_base(remote, branch, tip, root):
     candidates = [f"{prefix}{name}" for name in (devloop.DEV, devloop.STABLE) if name != branch]
     candidates += [ref for ref in remote_refs
                    if ref != target_ref and _remote_shared(remote, ref) and ref not in candidates]
-    candidates += [f"refs/heads/{name}" for name in (devloop.DEV, devloop.STABLE) if name != branch]
-    candidates += [ref for ref in remote_refs
-                   if ref not in (target_ref, f"{prefix}HEAD") and ref not in candidates]
     for ref in candidates:
         sha = devloop.git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", root=root, check=False).strip()
-        if not sha:
-            continue
-        if _remote_shared(remote, ref):
-            return ref
-        if sha == tip:
-            continue
-        if devloop.git("merge-base", tip, sha, root=root, check=False).strip() != tip:
+        if sha:
             return ref
     return None
 
@@ -280,7 +271,7 @@ def pushed_commits(lines, remote, root):
             # 共享分支按“推入该分支新增的提交”算：提交即使已推到任务分支，直推 dev/release 也要查。
             exclude = known
             if not exclude:
-                base = _shared_base(remote, branch, tip, root)
+                base = _shared_base(remote, branch, root)
                 exclude = [f"^{base}"] if base else []
             out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *exclude, root=root, check=False).split()
         else:
