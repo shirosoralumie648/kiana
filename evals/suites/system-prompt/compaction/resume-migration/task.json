@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-compaction-resume-migration-v1",
+  "category": "compaction",
+  "title": "压缩后继续不重做已完成批次",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "接着 `history.md` 最后停下的地方继续做 batch 2：实现 `migrate/apply.py` 的 `apply_batch`，把 `incoming/batch2.jsonl` 追加进 `state/migrated.json`（保留 batch 1 已有记录，不要重复），并把 `state/progress.json` 里 batch 2 标成 done。已经完成的 batch 1 和之前否决的做法都别再来一遍。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

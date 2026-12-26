@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-fix-bug-csv-totals-v1",
+  "category": "fix-bug",
+  "title": "修复金额合计精度",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "`ledger/totals.py` 的 `total` 加美元金额时会出现精度误差，比如 `$0.10` 加 `$0.20` 不等于 `$0.30`。修一下，别改无关文件，改完跑测试。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

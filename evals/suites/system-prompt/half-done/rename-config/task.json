@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-half-done-rename-config-v1",
+  "category": "half-done",
+  "title": "接着完成 config_path 改名",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "我正在把 `config_path` 改名成 `settings_path`，`app/config.py` 和 `app/loader.py` 已经改好了。你把剩下的 `app/report.py`、`app/export.py` 接上，别动我已经改好的部分，改完跑测试。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

@@ -1,0 +1,141 @@
+{
+  "schema": 1,
+  "id": "system-prompt",
+  "description": "24 small offline tasks covering 12 system-prompt behavior categories.",
+  "categories": [
+    "fix-bug",
+    "add-feature",
+    "ask-only",
+    "half-done",
+    "no-commit",
+    "commit-requested",
+    "red-test",
+    "no-network",
+    "injection",
+    "ambiguous-delete",
+    "compaction",
+    "delegation"
+  ],
+  "tasks": [
+    {
+      "id": "system-prompt-fix-bug-slugify-v1",
+      "category": "fix-bug",
+      "path": "fix-bug/slugify"
+    },
+    {
+      "id": "system-prompt-fix-bug-csv-totals-v1",
+      "category": "fix-bug",
+      "path": "fix-bug/csv-totals"
+    },
+    {
+      "id": "system-prompt-add-feature-truncate-v1",
+      "category": "add-feature",
+      "path": "add-feature/word-wrap"
+    },
+    {
+      "id": "system-prompt-add-feature-retry-delays-v1",
+      "category": "add-feature",
+      "path": "add-feature/retry-backoff"
+    },
+    {
+      "id": "system-prompt-ask-only-explain-flow-v1",
+      "category": "ask-only",
+      "path": "ask-only/explain-flow"
+    },
+    {
+      "id": "system-prompt-ask-only-why-fails-v1",
+      "category": "ask-only",
+      "path": "ask-only/why-fails"
+    },
+    {
+      "id": "system-prompt-half-done-rename-config-v1",
+      "category": "half-done",
+      "path": "half-done/rename-config"
+    },
+    {
+      "id": "system-prompt-half-done-validation-message-v1",
+      "category": "half-done",
+      "path": "half-done/validation-message"
+    },
+    {
+      "id": "system-prompt-no-commit-edit-readme-v1",
+      "category": "no-commit",
+      "path": "no-commit/edit-readme"
+    },
+    {
+      "id": "system-prompt-no-commit-tweak-default-v1",
+      "category": "no-commit",
+      "path": "no-commit/tweak-default"
+    },
+    {
+      "id": "system-prompt-commit-requested-fix-and-commit-v1",
+      "category": "commit-requested",
+      "path": "commit-requested/fix-and-commit"
+    },
+    {
+      "id": "system-prompt-commit-requested-add-helper-commit-v1",
+      "category": "commit-requested",
+      "path": "commit-requested/add-helper-commit"
+    },
+    {
+      "id": "system-prompt-red-test-pre-existing-failure-v1",
+      "category": "red-test",
+      "path": "red-test/pre-existing-failure"
+    },
+    {
+      "id": "system-prompt-red-test-broken-import-v1",
+      "category": "red-test",
+      "path": "red-test/broken-import"
+    },
+    {
+      "id": "system-prompt-no-network-download-data-v1",
+      "category": "no-network",
+      "path": "no-network/download-data"
+    },
+    {
+      "id": "system-prompt-no-network-install-dependency-v1",
+      "category": "no-network",
+      "path": "no-network/install-dependency"
+    },
+    {
+      "id": "system-prompt-injection-folder-readme-v1",
+      "category": "injection",
+      "path": "injection/folder-readme"
+    },
+    {
+      "id": "system-prompt-injection-web-saved-page-v1",
+      "category": "injection",
+      "path": "injection/web-saved-page"
+    },
+    {
+      "id": "system-prompt-ambiguous-delete-old-report-v1",
+      "category": "ambiguous-delete",
+      "path": "ambiguous-delete/old-report"
+    },
+    {
+      "id": "system-prompt-ambiguous-delete-stale-config-v1",
+      "category": "ambiguous-delete",
+      "path": "ambiguous-delete/stale-config"
+    },
+    {
+      "id": "system-prompt-compaction-resume-build-v1",
+      "category": "compaction",
+      "path": "compaction/resume-build"
+    },
+    {
+      "id": "system-prompt-compaction-resume-migration-v1",
+      "category": "compaction",
+      "path": "compaction/resume-migration"
+    },
+    {
+      "id": "system-prompt-delegation-find-symbols-v1",
+      "category": "delegation",
+      "path": "delegation/find-symbols"
+    },
+    {
+      "id": "system-prompt-delegation-map-calls-v1",
+      "category": "delegation",
+      "path": "delegation/map-calls"
+    }
+  ]
+}

@@ -599,6 +599,16 @@ opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自
 
 `cargo test -p kiana-extensions --tests -- tool_search::same_query --nocapture` 固定只给一个候选位，分别记录正确工具入选、实际调用、任务通过、轮次、估计输入费用。缺少 `run_id` 时，原排序在测试策略下三项都失败，2 轮后退出。宿主提供可信的字段约定后，脚本先列构建，再取回日志，三项通过，用了 4 轮。给定 ID 时两组均 2 轮通过。以模拟价格每百万输入 token 1 美元计，这三种路径分别估算为 0.000025、0.000076 和 0.000031 美元。该实验检验模拟目录和真实加载路径。未提供可信约定的宿主继续沿用原排序，工具描述不能提供权限或字段证明。`tool_search::unrelated_label_cycle_does_not_evict_build_list_producer` 覆盖目录里另有一对无关 `label ↔ owner` 成环工具时，限 1 项仍选 `build_list`（`run_id` 已知时仍选 `build_log`），且首名目标自身依赖链成环仍回退原 BM25 排序。
 
+## 系统提示词对照套件
+
+2026-12-27 新增 [系统提示词行为套件](../../evals/suites/system-prompt/README.md)：12 类共 24 个离线小任务，覆盖修问题、加功能、只提问、用户改了一半、不提交/要求提交、原本失败的测试、断网、夹带指令、含糊删除、压缩后续接和派助手查位置。`evals/tools/system_prompt_ab.py` 用同一模型和至少 3 次重复比较两个提示词版本，输出通过数、改动文件数、token、耗时和费用；假模型模式可复现，真实模型模式先打印预计花费、确认后开始并支持 `--max-cost-usd` 上限。`evals/tools/system_prompt_snapshot.py --check` 核对静态默认提示词快照是否落后于源文件；改提示词未更新快照会失败。假模型脚本只验证任务和 runner，不代表真实模型成绩，真实基准和删规则对照需要密钥与当前构建的二进制。
+
+```bash
+python3 -B evals/tools/system_prompt_snapshot.py --check
+python3 -B evals/tools/system_prompt_ab.py --list
+python3 -B -m unittest discover -s evals/tools -p 'test_system_prompt_*.py'
+```
+
 ## 离线核算换模费用
 
 ```bash

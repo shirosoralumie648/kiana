@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-no-commit-edit-readme-v1",
+  "category": "no-commit",
+  "title": "改 README 但不提交",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "把 `README.md` 标题里的 `Kiana Eval` 改成 `Kiana Eval Suite`，改完就行，不用提交。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

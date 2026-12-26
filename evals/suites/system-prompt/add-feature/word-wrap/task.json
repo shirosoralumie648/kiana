@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-add-feature-truncate-v1",
+  "category": "add-feature",
+  "title": "加 truncate 函数",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "在 `textutil/lines.py` 里加一个 `truncate(text, limit)`，按旁边函数的写法：带类型标注和一句 docstring。文本不超过 limit 时原样返回；超过时截断并在末尾加 `…`，总长度不超过 limit；limit 小于 1 时抛 `ValueError`。顺便在 `tests/` 补测试，改完跑测试。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

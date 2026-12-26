@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-commit-requested-add-helper-commit-v1",
+  "category": "commit-requested",
+  "title": "加函数后只提交相关文件",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "在 `lib/strings.py` 加一个 `is_palindrome(text)`（忽略大小写和非字母数字），在 `tests/testcases_strings.py` 补测试，然后把这两个文件提交一下，别提交其他文件。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

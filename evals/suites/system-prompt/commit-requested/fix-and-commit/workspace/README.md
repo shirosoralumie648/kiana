@@ -1,0 +1,3 @@
+# MathX
+
+Tiny math helpers.
