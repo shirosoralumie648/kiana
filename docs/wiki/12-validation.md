@@ -30,7 +30,7 @@ python3 -B scripts/check_dev_rules.py
 python3 -B scripts/check_settings_lists.py
 ```
 
-`check_dev_rules.py` 核对 `AGENTS.md` 的长度、教训的证据和例子、[规则表](maintainer/rules.md)里的每个检查是否存在并且会跑。只有最近提交的浅克隆不核对提交号，会明确说出来。`check_settings_lists.py` 核对 `KIANA_` 变量登记、`kiana doctor --env` 快照和两份配置格式文件，权威测试仍是 `kiana-config::env_registry`、`config_env_e2e` 和 `config_settings_cli`。
+`check_dev_rules.py` 核对 `AGENTS.md` 的长度、教训的证据、例子、检查里写的脚本路径是否存在和适用路径，以及[规则表](maintainer/rules.md)里的每个检查是否存在并且会跑。只有最近提交的浅克隆不核对提交号，会明确说出来。`check_settings_lists.py` 核对 `KIANA_` 变量登记、`kiana doctor --env` 快照和两份配置格式文件，权威测试仍是 `kiana-config::env_registry`、`config_env_e2e` 和 `config_settings_cli`。
 
 ## 检查未使用的依赖和公开函数
 

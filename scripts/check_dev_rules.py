@@ -93,6 +93,9 @@ def lesson_errors(root, names, rules, shallow):
             yield f"{where}：状态只能是 新、有效、已升级 R编号、归档 日期"
         elif status[1] and status[1] not in {r.id for r in rules}:
             yield f"{where}：{status[1]} 不在规则表里"
+        for code in lesson.codes("检查"):
+            if "/" in code and code.endswith((".py", ".mjs", ".rs")) and code not in names:
+                yield f"{where}：检查里写的 {code} 不存在"
 
 
 def discovered(path, text):

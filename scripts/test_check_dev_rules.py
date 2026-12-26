@@ -65,12 +65,17 @@ class DevRules(unittest.TestCase):
     def test_lessons_need_evidence_real_dates_and_live_paths(self):
         page = f"{LESSONS}/delivery.md"
         self.assertIn("证据要有", self.errors(page, "- 证据：`28de1fbe`、`d0291e5a`、`88be8b38`、`5b3df0fa`、#303", "- 证据：大家都知道"))
-        self.assertIn("例子要以出错的提交号开头", self.errors(page, "- 例子：`5b3df0fa` 之前", "- 例子：以前"))
+        self.assertIn("例子要以出错的提交号开头", self.errors(page, "- 例子：`5b3df0fa` 放宽了", "- 例子：以前"))
         self.assertIn("缺证据", self.errors(page, "- 证据：`28de1fbe`、`d0291e5a`、`88be8b38`、`5b3df0fa`、#303\n", ""))
         self.assertIn("真实日期", self.errors(page, "- 见过：2026-12-22\n", "- 见过：2026-13-40\n"))
         self.assertIn("没有对应的文件", self.errors(page, "`crates/*/tests/**/*.rs`", "`crates/gone/**`"))
         self.assertIn("不在规则表里", self.errors(page, "已升级 R12", "已升级 R99"))
         self.assertIn("编号重复", self.errors(page, "## ci-02", "## ci-01"))
+        settings = f"{LESSONS}/settings.md"
+        self.assertIn("检查里写的 scripts/check_gone.py 不存在",
+                      self.errors(settings, "- 检查：`scripts/check_settings_lists.py`", "- 检查：`scripts/check_gone.py`"))
+        # Explanatory text in "检查" is still allowed, as long as any script path it names is real.
+        self.assertNotIn("检查里写的", self.errors(settings, "- 检查：`scripts/check_settings_lists.py`", "- 检查：还没有，靠人看"))
 
     def test_missing_commit_is_reported(self):
         self.assertTrue(check_dev_rules.commit_exists("HEAD", ROOT))
