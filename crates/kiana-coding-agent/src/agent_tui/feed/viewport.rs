@@ -1,6 +1,7 @@
 //! Use the entry and its wrapped line as a scroll anchor. New text below
 //! the visible region must not move the passage someone is reading.
 use super::*;
+use crate::terminal_ui::diff_preview;
 
 #[derive(Default)]
 pub(super) struct Position {
@@ -305,18 +306,28 @@ impl Feed {
             || (matches!(text(&item["status"]), "failed" | "declined")
                 && item["type"] != "providerFailure")
         {
+            if item["type"] == "fileChange"
+                && !matches!(text(&item["status"]), "failed" | "declined")
+            {
+                let changes = diff_preview::parse_changes(item);
+                if !changes.is_empty() {
+                    let rendered = diff_preview::render_full(t, &changes, w.saturating_sub(3));
+                    for line in rendered {
+                        lines.push(format!("   {line}"));
+                    }
+                    return;
+                }
+            }
             let body = tool_output(item);
             if body.trim().is_empty() {
                 return;
             }
             let output = prose::code(t, body.trim_end(), w.saturating_sub(3));
-            if !expanded && item["type"] == "fileChange" {
-                for line in output.iter().take(4) {
-                    lines.push(format!("   {line}"))
-                }
-                return;
-            }
-            let count = if expanded { output.len() } else { 4 };
+            let count = if expanded || item["type"] == "fileChange" {
+                output.len()
+            } else {
+                4
+            };
             for line in tail(&output, 0, count) {
                 lines.push(format!("   {line}"))
             }

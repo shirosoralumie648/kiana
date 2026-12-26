@@ -2,6 +2,7 @@
 //! Sanitize dynamic text before inline styling and column layout.
 pub(crate) mod approvals;
 pub(crate) mod composer;
+pub(crate) mod diff_preview;
 mod editor;
 pub(crate) mod events;
 pub(crate) mod exit;

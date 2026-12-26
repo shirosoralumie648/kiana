@@ -153,18 +153,27 @@ fn mcp_decision_requires_exact_server_tool_and_arguments_once() {
 
 #[test]
 fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
-    let mut events = running();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "# Hello Kiana Kiana\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
     let start = events.event(&json!({
         "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit",
-        "args":{"path":"a.rs","oldText":"a\n","newText":"b\n"}
+        "args":{"path":"README.md","oldText":"Hello","newText":"Hello Kiana"}
     }));
     let change = &start[0]["params"]["item"]["changes"][0];
     assert_eq!(change["kind"]["type"], "update");
-    assert_eq!(change["diff"], "@@ -1,1 +1,1 @@\n-a\n+b\n");
+    assert_eq!(
+        change["diff"],
+        "--- README.md\n+++ README.md\n@@ -1,1 +1,1 @@\n-# Hello Kiana Kiana\n+# Hello Kiana Kiana Kiana\n"
+    );
+    assert!(change.get("previewError").is_none());
     let packet = events.event(&json!({
         "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
-        "args":{"path":"a.rs","edits":[{"oldText":"a\n","newText":"b\n"}]},
-        "cwd":"/repo","decisionReason":"Ask"
+        "args":{"path":"README.md","edits":[{"oldText":"Hello","newText":"Hello Kiana"}]},
+        "cwd":cwd,"decisionReason":"Ask"
     }));
     assert_eq!(packet[0]["method"], "item/fileChange/requestApproval");
     assert_eq!(packet[0]["params"]["itemId"], "edit1");
@@ -175,20 +184,194 @@ fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
 }
 
 #[test]
-fn patch_preserves_paths_and_rejects_ambiguous_duplicate_targets() {
-    let patch = "*** Begin Patch\n*** Add File: new\n+value\n*** Update File: old\n*** Move to: dest\n@@\n-before\n+after\n*** Delete File: gone\n*** End Patch";
-    let changes = file_changes("apply_patch", &json!({"patch":patch})).unwrap();
+fn edit_preview_shows_multiline_and_multiple_edits_on_the_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    let start = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"edit2","toolName":"edit",
+        "args":{"path":"notes.md","edits":[
+            {"oldText":"two\nthree","newText":"TWO\nTHREE\nEXTRA"},
+            {"oldText":"five","newText":"FIVE"}
+        ]}
+    }));
+    let change = &start[0]["params"]["item"]["changes"][0];
     assert_eq!(
-        changes[0],
-        json!({"path":"new","kind":{"type":"add"},"diff":"value\n"})
+        change["diff"],
+        "--- notes.md\n+++ notes.md\n@@ -1,5 +1,6 @@\n one\n-two\n-three\n+TWO\n+THREE\n+EXTRA\n four\n-five\n+FIVE\n"
+    );
+    assert!(change.get("previewError").is_none());
+}
+
+#[test]
+fn write_preview_is_whole_file_add_and_failed_edit_explains_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    let created = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"w1","toolName":"write",
+        "args":{"path":"created.txt","content":"hello\nworld\n"}
+    }));
+    let change = &created[0]["params"]["item"]["changes"][0];
+    assert_eq!(change["kind"]["type"], "add");
+    assert_eq!(
+        change["diff"],
+        "--- created.txt\n+++ created.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n"
+    );
+
+    std::fs::write(dir.path().join("bad.txt"), [0xff, 0xfe]).unwrap();
+    let bad = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e1","toolName":"edit",
+        "args":{"path":"bad.txt","oldText":"a","newText":"b"}
+    }));
+    let change = &bad[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert_eq!(change["previewError"], "文件不是有效的 UTF-8 文本");
+
+    let missing = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e2","toolName":"edit",
+        "args":{"path":"missing.txt","oldText":"a","newText":"b"}
+    }));
+    let change = &missing[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert_eq!(change["previewError"], "文件不存在或已被删除");
+
+    std::fs::write(dir.path().join("notes.md"), "actual\n").unwrap();
+    let mismatch = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e3","toolName":"edit",
+        "args":{"path":"notes.md","oldText":"absent","newText":"b"}
+    }));
+    let change = &mismatch[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert!(
+        change["previewError"]
+            .as_str()
+            .unwrap()
+            .starts_with("匹配失败：")
+    );
+}
+
+#[test]
+fn history_replay_does_not_read_current_disk_as_old_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "# Hello Kiana Kiana\n").unwrap();
+    let mut events = Events::default();
+    events.start("thread", "turn");
+    let start = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit",
+        "args":{"path":"README.md","oldText":"Hello","newText":"Hello Kiana"}
+    }));
+    let change = &start[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert_eq!(
+        change["previewError"],
+        "历史记录里没有工作目录，无法读取文件生成预览"
+    );
+}
+
+#[test]
+fn finished_tool_calibrates_with_details_and_clears_preview_after_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "actual\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e1","toolName":"edit",
+        "args":{"path":"notes.md","oldText":"absent","newText":"b"}
+    }));
+    let patch = "--- notes.md\n+++ notes.md\n@@ -1,1 +1,1 @@\n-actual\n+changed\n";
+    let end = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"e1","isError":false,
+        "result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":patch}}
+    }));
+    let item = &end[0]["params"]["item"];
+    assert_eq!(item["changes"][0]["diff"], patch);
+    assert!(item["changes"][0].get("previewError").is_none());
+
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e2","toolName":"write",
+        "args":{"path":"new.txt","content":"value\n"}
+    }));
+    let failed = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"e2","isError":true,
+        "result":{"content":[{"type":"text","text":"写入失败"}]}
+    }));
+    let item = &failed[0]["params"]["item"];
+    assert_eq!(item["status"], "failed");
+    assert_eq!(item["failure"], "写入失败");
+    assert!(item["changes"][0]["diff"].is_null());
+    assert!(item["changes"][0].get("previewError").is_none());
+}
+
+#[test]
+fn declined_file_change_does_not_keep_planned_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    let args = json!({"path":"new.txt","content":"value\n"});
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"w1","toolName":"write","args":args
+    }));
+    let packet = events.event(&json!({
+        "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"write",
+        "args":args,"cwd":cwd,"decisionReason":"Ask"
+    }));
+    assert_eq!(packet[0]["method"], "item/fileChange/requestApproval");
+    assert_eq!(
+        events.answer(&json!({"id":"r","result":{"decision":"decline"}})),
+        Some(json!({"type":"extension_ui_response","id":"r","value":"Reject"}))
+    );
+    let end = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"w1","isError":false,
+        "result":{"content":[{"type":"text","text":"已拒绝"}]}
+    }));
+    let item = &end[0]["params"]["item"];
+    assert_eq!(item["status"], "declined");
+    assert_eq!(item["failure"], "已拒绝");
+    assert!(item["changes"][0]["diff"].is_null());
+}
+
+#[test]
+fn patch_preserves_paths_and_rejects_ambiguous_duplicate_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("old"), "before\n").unwrap();
+    std::fs::write(dir.path().join("gone"), "gone\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let patch = "*** Begin Patch\n*** Add File: new\n+value\n*** Update File: old\n*** Move to: dest\n@@\n-before\n+after\n*** Delete File: gone\n*** End Patch";
+    let changes = file_changes("apply_patch", &json!({"patch":patch}), cwd).unwrap();
+    assert_eq!(changes[0]["path"], "new");
+    assert_eq!(changes[0]["kind"]["type"], "add");
+    assert_eq!(
+        changes[0]["diff"],
+        "--- new\n+++ new\n@@ -0,0 +1,1 @@\n+value\n"
     );
     assert_eq!(changes[1]["kind"]["move_path"], "dest");
     assert_eq!(changes[1]["path"], "old");
+    assert_eq!(changes[1]["kind"]["type"], "update");
+    assert_eq!(
+        changes[1]["diff"],
+        "--- old\n+++ old\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+    );
+    assert_eq!(changes[2]["path"], "gone");
     assert_eq!(changes[2]["kind"]["type"], "delete");
+    assert_eq!(
+        changes[2]["diff"],
+        "--- gone\n+++ gone\n@@ -1,1 +0,0 @@\n-gone\n"
+    );
     assert!(
         file_changes(
             "apply_patch",
-            &json!({"patch":patch.replace("gone", "new")})
+            &json!({"patch":patch.replace("gone", "new")}),
+            cwd
         )
         .is_none()
     );

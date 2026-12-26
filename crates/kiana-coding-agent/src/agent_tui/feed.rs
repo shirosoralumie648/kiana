@@ -11,7 +11,7 @@ mod navigation;
 mod thinking;
 mod viewport;
 use super::*;
-use crate::terminal_ui::{prose, style::*};
+use crate::terminal_ui::{diff_preview, prose, style::*};
 use kiana_tui::text::visible_width;
 
 #[derive(Default)]
@@ -70,24 +70,18 @@ pub(super) fn literal(s: &str) -> String {
 }
 
 fn changes(item: &Value) -> String {
-    item["changes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|c| {
-            let kind = match text(&c["kind"]["type"]) {
-                "add" => "写入",
-                "delete" => "删除",
-                _ => "修改",
-            };
-            let moved = c["kind"]["move_path"]
-                .as_str()
-                .map(|name| format!(" → {name}"))
-                .unwrap_or_default();
-            format!("{kind}  {}{moved}\n{}", text(&c["path"]), text(&c["diff"]))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = Vec::new();
+    for change in diff_preview::parse_changes(item) {
+        out.push(change.header());
+        if let Some(error) = &change.error {
+            out.push(format!("无法预览：{error}"));
+        } else if let Some(diff) = &change.diff {
+            out.push(diff.trim_end_matches('\n').to_owned());
+        } else {
+            out.push("无法预览：没有可显示的差异".into());
+        }
+    }
+    out.join("\n")
 }
 
 fn tool_title(item: &Value) -> String {
@@ -323,7 +317,7 @@ impl Feed {
             })
             .collect()
     }
-    pub(super) fn diff(&self, id: &Value) -> Option<String> {
+    pub(super) fn diff(&self, id: &Value) -> Option<Vec<diff_preview::FileChange>> {
         self.rows.iter().rev().find_map(|row| match row {
             Entry::Tool(item)
                 if item["type"] == "fileChange"
@@ -331,7 +325,7 @@ impl Feed {
                     && item["status"] != "declined"
                     && item["id"] == *id =>
             {
-                Some(changes(item))
+                Some(diff_preview::parse_changes(item))
             }
             _ => None,
         })

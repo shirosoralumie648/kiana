@@ -353,7 +353,7 @@ impl Events {
                 "processId":null,"commandActions":[{"type":"unknown","command":command}],
                 "aggregatedOutput":null,"exitCode":null,"durationMs":null
             })
-        } else if let Some(changes) = file_changes(name, &args) {
+        } else if let Some(changes) = file_changes(name, &args, &self.cwd) {
             json!({"type":"fileChange","id":id,"changes":changes,"status":"inProgress"})
         } else {
             json!({
@@ -436,8 +436,13 @@ impl Events {
             if let Some(files) = item["changes"].as_array_mut() {
                 for file in files {
                     file["diff"] = Value::Null;
+                    if let Some(object) = file.as_object_mut() {
+                        object.remove("previewError");
+                    }
                 }
             }
+        } else if item["type"] == "fileChange" && success {
+            preview::calibrate(item, &result["details"]);
         } else if item["type"] == "dynamicToolCall" {
             item["contentItems"] = json!([{"type":"inputText","text":text}]);
             item["success"] = json!(success);
