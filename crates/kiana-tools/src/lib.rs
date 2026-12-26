@@ -136,6 +136,7 @@ mod ast_truncate;
 mod atomic_write;
 pub mod bash;
 pub mod bash_executor;
+mod bash_timeout;
 pub mod definition;
 pub mod diff_presenter;
 pub mod edit;

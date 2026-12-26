@@ -1322,3 +1322,78 @@ async fn malformed_permission_rule_is_reported() {
     })
     .await;
 }
+
+/// #420：修复后的参数先于审批；审批卡和事件显示实际执行的内容，结果标出修了什么。
+#[tokio::test]
+async fn approval_card_and_event_show_repaired_arguments() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
+            ..Default::default()
+        })
+        .await;
+        let ui = ScriptedUi::new(vec![Some("Allow once".to_string())], Vec::new());
+        harness
+            .session
+            .bind_extensions(ExtensionBindings {
+                ui_context: Some(ui.clone()),
+                ..Default::default()
+            })
+            .await;
+        std::fs::write(
+            harness.temp_dir.path().join("note.txt"),
+            "hello from note\n",
+        )
+        .unwrap();
+        harness
+            .session
+            .set_permission_rules(vec![PermissionRule::tool("read", RuleDecision::Ask)]);
+
+        harness.set_responses(vec![
+            faux_tool_response(
+                faux_tool_call("read", [("file_path".into(), json!("note.txt"))].into()),
+                StopReason::ToolUse,
+            ),
+            faux_text_response("Done"),
+        ]);
+        harness
+            .session
+            .prompt("Read note".into(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        let requested = harness.events_of_type("permission_requested");
+        assert_eq!(requested.len(), 1);
+        let AgentSessionEvent::PermissionRequested {
+            summary, target, ..
+        } = &requested[0]
+        else {
+            panic!("unexpected event: {:?}", requested[0]);
+        };
+        assert!(summary.contains(r#""path":"note.txt""#), "{summary}");
+        assert!(!summary.contains("file_path"), "{summary}");
+        assert!(target.ends_with("note.txt"), "{target}");
+
+        let titles = ui.select_titles.lock().unwrap().clone();
+        assert_eq!(titles.len(), 1);
+        assert!(
+            titles[0].contains("Path: note.txt"),
+            "approval card must show the repaired path: {}",
+            titles[0]
+        );
+        assert!(!titles[0].contains("file_path"), "{}", titles[0]);
+
+        let result = get_tool_result(&harness, "read");
+        assert!(!result.is_error, "{result:?}");
+        let text = get_message_text(&AgentMessage::Standard(Message::ToolResult(result)));
+        assert!(text.contains("hello from note"), "{text}");
+        assert!(
+            text.contains(
+                "Note: arguments were repaired automatically (renamed 'file_path' to 'path')."
+            ),
+            "{text}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}

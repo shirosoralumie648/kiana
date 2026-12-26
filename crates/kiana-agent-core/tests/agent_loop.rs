@@ -726,11 +726,20 @@ async fn model_tool_calls_receive_ranked_suggestions_for_available_tools() {
     let cases = [
         (
             "get_issue",
-            "Tool 'get_issue' not found. Did you mean: mcp__alpha__get_issue, mcp__bravo__get_issue, mcp__charlie__get_issue?",
+            "Tool 'get_issue' not found. Did you mean: mcp__alpha__get_issue, mcp__bravo__get_issue, mcp__charlie__get_issue? Available tools: read, mcp__delta__get_issue, mcp__charlie__get_issue, mcp__bravo__get_issue, mcp__alpha__get_issue, mcp__alpha__hi",
         ),
-        ("re", "Tool 're' not found. Did you mean: read?"),
-        ("READ", "Tool 'READ' not found. Did you mean: read?"),
-        ("mcp__alpha__go", "Tool 'mcp__alpha__go' not found."),
+        (
+            "re",
+            "Tool 're' not found. Did you mean: read? Available tools: read, mcp__delta__get_issue, mcp__charlie__get_issue, mcp__bravo__get_issue, mcp__alpha__get_issue, mcp__alpha__hi",
+        ),
+        (
+            "READ",
+            "Tool 'READ' not found. Did you mean: read? Available tools: read, mcp__delta__get_issue, mcp__charlie__get_issue, mcp__bravo__get_issue, mcp__alpha__get_issue, mcp__alpha__hi",
+        ),
+        (
+            "mcp__alpha__go",
+            "Tool 'mcp__alpha__go' not found. Available tools: read, mcp__delta__get_issue, mcp__charlie__get_issue, mcp__bravo__get_issue, mcp__alpha__get_issue, mcp__alpha__hi",
+        ),
     ];
     let tools = [
         "read",
@@ -3277,7 +3286,9 @@ async fn validates_runs_the_hooks_and_reports_failures_as_error_outcomes() {
     .await;
     assert_eq!(
         outcome.result.content,
-        vec![UserContentBlock::Text(text("Tool 'missing' not found."))]
+        vec![UserContentBlock::Text(text(
+            "Tool 'missing' not found. Available tools: echo, failing"
+        ))]
     );
     assert!(outcome.is_error);
 
@@ -3289,7 +3300,7 @@ async fn validates_runs_the_hooks_and_reports_failures_as_error_outcomes() {
     assert_eq!(
         outcome.result.content,
         vec![UserContentBlock::Text(text(
-            "Tool 'ehco' not found. Did you mean: echo?"
+            "Tool 'ehco' not found. Did you mean: echo? Available tools: echo, failing"
         ))]
     );
     assert!(outcome.is_error);
@@ -4417,7 +4428,7 @@ async fn prepare_arguments_non_object_result_is_reported_as_a_validation_error()
     assert_eq!(
         result["content"][0]["text"],
         serde_json::json!(
-            "Validation failed for tool \"echo\":\n  - root: must be object\n\nReceived arguments:\n\"garbage\""
+            "Validation failed for tool \"echo\":\n  - root: must be object\n\nReceived arguments:\n\"garbage\"\n\nExample: {\"value\":\"value\"}"
         )
     );
     assert_eq!(executed.load(Ordering::SeqCst), 0, "工具不应执行");
@@ -5002,4 +5013,508 @@ async fn tool_execution_updates_are_dispatched_while_the_tool_is_still_running()
     };
     let (outcome, ()) = tokio::join!(run, controller);
     assert!(outcome.is_ok(), "run failed: {outcome:?}");
+}
+
+// ---------------------------------------------------------------------------
+// #420：工具参数自动修复、错误示例与相近提示
+// ---------------------------------------------------------------------------
+
+fn run_tool_call_options(tools: Vec<AgentTool>) -> RunToolCallOptions {
+    RunToolCallOptions {
+        tools,
+        assistant_message: create_assistant_message(Vec::new(), StopReason::Stop),
+        context: AgentContext {
+            messages: Vec::new(),
+            tools: None,
+        },
+        signal: None,
+        on_update: None,
+        before_tool_call: None,
+        after_tool_call: None,
+    }
+}
+
+fn result_text(result: &AgentToolResult<JsonValue>) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            UserContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn capturing_tool(
+    name: &str,
+    parameters: JsonValue,
+    executed: Arc<Mutex<Vec<JsonValue>>>,
+) -> AgentTool {
+    let name = name.to_string();
+    let tool_name = name.clone();
+    agent_tool(
+        &tool_name,
+        parameters,
+        Arc::new(move |_id, params, _signal, _on_update| {
+            let executed = executed.clone();
+            let name = name.clone();
+            Box::pin(async move {
+                executed.lock().unwrap().push(params);
+                Ok(result_with_text(format!("{name} ok")))
+            })
+        }),
+    )
+}
+
+fn read_tool_schema() -> JsonValue {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "offset": { "type": "integer" },
+            "limit": { "type": "integer" }
+        },
+        "required": ["path"]
+    })
+}
+
+fn edit_tool_schema() -> JsonValue {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "oldText": { "type": "string" },
+                        "newText": { "type": "string" }
+                    },
+                    "required": ["oldText", "newText"]
+                }
+            }
+        },
+        "required": ["path", "edits"]
+    })
+}
+
+fn bash_tool_schema() -> JsonValue {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "command": { "type": "string" },
+            "timeout": { "type": "number" }
+        },
+        "required": ["command"]
+    })
+}
+
+fn grep_tool_schema() -> JsonValue {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "pattern": { "type": "string" },
+            "path": { "type": "string" }
+        },
+        "required": ["pattern"]
+    })
+}
+
+/// 模拟真实 `edit` 的 `prepareEditArguments`：顶层 `oldText`/`newText` 折叠为 `edits`。
+fn fold_legacy_edit_arguments(args: &mut JsonValue) -> Option<JsonValue> {
+    let JsonValue::Object(object) = args else {
+        return None;
+    };
+    let old_text = object.get("oldText").and_then(JsonValue::as_str)?;
+    let new_text = object.get("newText").and_then(JsonValue::as_str)?;
+    let mut edits = match object.get("edits") {
+        Some(JsonValue::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    edits.push(serde_json::json!({ "oldText": old_text, "newText": new_text }));
+    let mut folded = serde_json::Map::new();
+    for (key, value) in object.iter() {
+        match key.as_str() {
+            "oldText" | "newText" => {}
+            "edits" => {
+                folded.insert(key.clone(), JsonValue::Array(edits.clone()));
+            }
+            _ => {
+                folded.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if !folded.contains_key("edits") {
+        folded.insert("edits".to_string(), JsonValue::Array(edits));
+    }
+    Some(JsonValue::Object(folded))
+}
+
+/// `read` 写成 `file_path`：修复为 `path` 后执行，钩子看到修复后的参数，结果说明修了什么。
+#[tokio::test]
+async fn repairs_file_path_alias_for_read_before_validation_hooks_and_execution() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let seen_args = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_hook = seen_args.clone();
+    let tool = capturing_tool("read", read_tool_schema(), executed.clone());
+    let options = RunToolCallOptions {
+        before_tool_call: Some(Arc::new(move |context, _signal| {
+            let seen = seen_for_hook.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(context.args.get());
+                None
+            })
+        })),
+        ..run_tool_call_options(vec![tool])
+    };
+    let outcome = run_tool_call(
+        tool_call(
+            "r1",
+            "read",
+            serde_json::json!({ "file_path": "src/main.rs", "offset": 1, "limit": 5 }),
+        ),
+        options,
+    )
+    .await;
+
+    assert!(!outcome.is_error, "unexpected error: {:?}", outcome.result);
+    let expected = serde_json::json!({ "path": "src/main.rs", "offset": 1, "limit": 5 });
+    assert_eq!(*executed.lock().unwrap(), vec![expected.clone()]);
+    assert_eq!(*seen_args.lock().unwrap(), vec![expected]);
+    assert_eq!(
+        arguments_to_json_value(&outcome.tool_call.arguments),
+        serde_json::json!({ "path": "src/main.rs", "offset": 1, "limit": 5 })
+    );
+    let text = result_text(&outcome.result);
+    assert_eq!(
+        text,
+        "read ok\n\nNote: arguments were repaired automatically (renamed 'file_path' to 'path'). Correct call: {\"path\":\"src/main.rs\",\"offset\":1,\"limit\":200}"
+    );
+}
+
+/// `edit` 写成 `file_path`/`old_string`/`new_string`：先修复再校验/执行。
+#[tokio::test]
+async fn repairs_edit_aliases_before_validation_and_execution() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let mut tool = capturing_tool("edit", edit_tool_schema(), executed.clone());
+    tool.prepare_arguments = Some(Arc::new(fold_legacy_edit_arguments));
+
+    let outcome = run_tool_call(
+        tool_call(
+            "e1",
+            "edit",
+            serde_json::json!({
+                "file_path": "a.rs",
+                "old_string": "old",
+                "new_string": "new"
+            }),
+        ),
+        run_tool_call_options(vec![tool]),
+    )
+    .await;
+
+    assert!(!outcome.is_error, "unexpected error: {:?}", outcome.result);
+    assert_eq!(
+        *executed.lock().unwrap(),
+        vec![serde_json::json!({
+            "path": "a.rs",
+            "edits": [{ "oldText": "old", "newText": "new" }]
+        })]
+    );
+    let text = result_text(&outcome.result);
+    assert_eq!(
+        text,
+        "edit ok\n\nNote: arguments were repaired automatically (renamed 'file_path' to 'path'; renamed 'old_string' to 'oldText'; renamed 'new_string' to 'newText'). Correct call: {\"path\":\"src/main.rs\",\"edits\":[{\"oldText\":\"old\",\"newText\":\"new\"}]}"
+    );
+}
+
+/// `bash` 写成 `cmd`，或把命令写成字符串数组：修复后执行。
+#[tokio::test]
+async fn repairs_bash_cmd_alias_and_command_array() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let tool = capturing_tool("bash", bash_tool_schema(), executed.clone());
+
+    let outcome = run_tool_call(
+        tool_call(
+            "b1",
+            "bash",
+            serde_json::json!({ "cmd": "ls -la", "timeout": 5000 }),
+        ),
+        run_tool_call_options(vec![tool.clone()]),
+    )
+    .await;
+    assert!(!outcome.is_error, "unexpected error: {:?}", outcome.result);
+    assert_eq!(
+        *executed.lock().unwrap(),
+        vec![serde_json::json!({ "command": "ls -la", "timeout": 5000 })]
+    );
+    assert_eq!(
+        result_text(&outcome.result),
+        "bash ok\n\nNote: arguments were repaired automatically (renamed 'cmd' to 'command'). Correct call: {\"command\":\"ls -la\",\"timeout\":30}"
+    );
+
+    executed.lock().unwrap().clear();
+    let outcome = run_tool_call(
+        tool_call(
+            "b2",
+            "bash",
+            serde_json::json!({ "command": ["ls", "-la"] }),
+        ),
+        run_tool_call_options(vec![tool]),
+    )
+    .await;
+    assert!(!outcome.is_error, "unexpected error: {:?}", outcome.result);
+    assert_eq!(
+        *executed.lock().unwrap(),
+        vec![serde_json::json!({ "command": "ls -la" })]
+    );
+    assert_eq!(
+        result_text(&outcome.result),
+        "bash ok\n\nNote: arguments were repaired automatically (joined command array into a single string). Correct call: {\"command\":\"ls -la\",\"timeout\":30}"
+    );
+}
+
+/// `grep` 写成 `query`：修复为 `pattern`。
+#[tokio::test]
+async fn repairs_grep_query_alias() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let tool = capturing_tool("grep", grep_tool_schema(), executed.clone());
+    let outcome = run_tool_call(
+        tool_call(
+            "g1",
+            "grep",
+            serde_json::json!({ "query": "TODO", "path": "src" }),
+        ),
+        run_tool_call_options(vec![tool]),
+    )
+    .await;
+
+    assert!(!outcome.is_error, "unexpected error: {:?}", outcome.result);
+    assert_eq!(
+        *executed.lock().unwrap(),
+        vec![serde_json::json!({ "pattern": "TODO", "path": "src" })]
+    );
+    assert_eq!(
+        result_text(&outcome.result),
+        "grep ok\n\nNote: arguments were repaired automatically (renamed 'query' to 'pattern'). Correct call: {\"pattern\":\"TODO\",\"path\":\"src\"}"
+    );
+}
+
+/// JSON 只有尾逗号时修好再用；历史 assistant 消息里也不再是 `{}`，且 `arguments_error` 清空。
+#[tokio::test]
+async fn repairs_trailing_comma_and_updates_assistant_history() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let tool = capturing_tool("echo", echo_schema(), executed.clone());
+
+    let mut broken = tool_call("t1", "echo", serde_json::json!({}));
+    broken.arguments = JsonObject::new();
+    broken.arguments_error = Some(
+        "JSON parse error: trailing comma\n\nReceived arguments:\n{\"value\":\"hi\",}".to_string(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_fn = calls.clone();
+    let stream_fn = stream_fn_with(move |_model, _context, _options| {
+        if calls_for_fn.fetch_add(1, Ordering::SeqCst) == 0 {
+            done_stream(create_assistant_message(
+                vec![AssistantContentBlock::ToolCall(broken.clone())],
+                StopReason::ToolUse,
+            ))
+        } else {
+            done_stream(create_assistant_message(
+                vec![text_block("done")],
+                StopReason::Stop,
+            ))
+        }
+    });
+
+    let stream = agent_loop(
+        vec![create_user_message("go")],
+        AgentContext {
+            messages: Vec::new(),
+            tools: Some(vec![tool]),
+        },
+        base_config(),
+        None,
+        Some(stream_fn),
+    );
+    let events = collect_events(&stream).await;
+    let messages = await_result(&stream).await;
+
+    assert_eq!(
+        *executed.lock().unwrap(),
+        vec![serde_json::json!({ "value": "hi" })]
+    );
+    assert_eq!(
+        assistant_tool_call_arguments(&messages),
+        [serde_json::json!({ "value": "hi" })]
+    );
+    let tool_call_in_history = messages
+        .iter()
+        .filter_map(AgentMessage::as_assistant)
+        .flat_map(|assistant| assistant.content.iter())
+        .find_map(|block| match block {
+            AssistantContentBlock::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .expect("assistant tool call in history");
+    assert!(tool_call_in_history.arguments_error.is_none());
+
+    let tool_result = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::MessageEnd {
+                message: AgentMessage::Standard(Message::ToolResult(result)),
+            } => Some(result),
+            _ => None,
+        })
+        .expect("tool result message");
+    let text = tool_result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            UserContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        text,
+        "echo ok\n\nNote: arguments were repaired automatically (removed trailing comma). Correct call: {\"value\":\"value\"}"
+    );
+}
+
+/// 被截断的写文件/命令参数不补全、不执行，错误里带可照抄的正确写法。
+#[tokio::test]
+async fn truncated_write_and_command_arguments_are_never_executed() {
+    let write_executed = Arc::new(Mutex::new(Vec::new()));
+    let write_tool = capturing_tool(
+        "write",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
+            },
+            "required": ["path", "content"]
+        }),
+        write_executed.clone(),
+    );
+    let mut truncated_write = tool_call("w1", "write", serde_json::json!({}));
+    truncated_write.arguments = JsonObject::new();
+    truncated_write.arguments_error = Some(
+        "JSON parse error: unexpected end of input\n\nReceived arguments:\n{\"path\":\"out.txt\",\"content\":\"hel"
+            .to_string(),
+    );
+    let outcome = run_tool_call(truncated_write, run_tool_call_options(vec![write_tool])).await;
+    assert!(outcome.is_error);
+    assert!(
+        write_executed.lock().unwrap().is_empty(),
+        "截断的写文件参数绝不能执行"
+    );
+    assert_eq!(outcome.duration_ms, None);
+    assert_eq!(
+        result_text(&outcome.result),
+        "Invalid arguments for tool \"write\": JSON parse error: unexpected end of input\n\nReceived arguments:\n{\"path\":\"out.txt\",\"content\":\"hel\n\nExample: {\"path\":\"src/example.txt\",\"content\":\"hello\\n\"}"
+    );
+
+    let bash_executed = Arc::new(Mutex::new(Vec::new()));
+    let bash_tool = capturing_tool("bash", bash_tool_schema(), bash_executed.clone());
+    let mut truncated_bash = tool_call("b1", "bash", serde_json::json!({}));
+    truncated_bash.arguments = JsonObject::new();
+    truncated_bash.arguments_error = Some(
+        "JSON parse error: unexpected end of input\n\nReceived arguments:\n{\"command\":\"rm -rf"
+            .to_string(),
+    );
+    let outcome = run_tool_call(truncated_bash, run_tool_call_options(vec![bash_tool])).await;
+    assert!(outcome.is_error);
+    assert!(
+        bash_executed.lock().unwrap().is_empty(),
+        "截断的命令绝不能执行"
+    );
+    assert!(
+        result_text(&outcome.result)
+            .ends_with("\n\nExample: {\"command\":\"ls -la\",\"timeout\":30}")
+    );
+}
+
+/// 同时给出 `path` 和 `file_path` 且值不一致：不猜，直接报错并给正确写法。
+#[tokio::test]
+async fn conflicting_path_and_file_path_are_rejected_without_execution() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let tool = capturing_tool("read", read_tool_schema(), executed.clone());
+
+    let outcome = run_tool_call(
+        tool_call(
+            "c1",
+            "read",
+            serde_json::json!({ "path": "a.txt", "file_path": "b.txt" }),
+        ),
+        run_tool_call_options(vec![tool.clone()]),
+    )
+    .await;
+    assert!(outcome.is_error);
+    assert!(executed.lock().unwrap().is_empty());
+    assert_eq!(
+        result_text(&outcome.result),
+        "Conflicting arguments for tool \"read\": both 'path' and 'file_path' were provided with different values.\n\nExample: {\"path\":\"src/main.rs\",\"offset\":1,\"limit\":200}"
+    );
+
+    // 两个别名彼此不一致也不猜。
+    let outcome = run_tool_call(
+        tool_call(
+            "c2",
+            "read",
+            serde_json::json!({ "file_path": "a.txt", "filePath": "b.txt" }),
+        ),
+        run_tool_call_options(vec![tool.clone()]),
+    )
+    .await;
+    assert!(outcome.is_error);
+    assert!(executed.lock().unwrap().is_empty());
+    assert_eq!(
+        result_text(&outcome.result),
+        "Ambiguous arguments for tool \"read\": 'file_path', 'filePath' provide different values for 'path'.\n\nExample: {\"path\":\"src/main.rs\",\"offset\":1,\"limit\":200}"
+    );
+
+    // 值相同的冗余别名可以安全去掉，正常执行。
+    let outcome = run_tool_call(
+        tool_call(
+            "c3",
+            "read",
+            serde_json::json!({ "path": "a.txt", "file_path": "a.txt" }),
+        ),
+        run_tool_call_options(vec![tool]),
+    )
+    .await;
+    assert!(!outcome.is_error, "unexpected error: {:?}", outcome.result);
+    assert_eq!(
+        *executed.lock().unwrap(),
+        vec![serde_json::json!({ "path": "a.txt" })]
+    );
+    assert!(result_text(&outcome.result).contains(
+        "Note: arguments were repaired automatically (removed redundant 'file_path' (same as 'path'))."
+    ));
+}
+
+/// 调用不存在的 `shell`：错误里列出当前可用工具，便于模型改写。
+#[tokio::test]
+async fn unknown_shell_tool_lists_available_tools() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let tools = vec![
+        capturing_tool("read", read_tool_schema(), executed.clone()),
+        capturing_tool("bash", bash_tool_schema(), executed.clone()),
+    ];
+    let outcome = run_tool_call(
+        tool_call("u1", "shell", serde_json::json!({ "cmd": "ls" })),
+        run_tool_call_options(tools),
+    )
+    .await;
+    assert!(outcome.is_error);
+    assert!(executed.lock().unwrap().is_empty());
+    assert_eq!(
+        result_text(&outcome.result),
+        "Tool 'shell' not found. Available tools: read, bash"
+    );
 }

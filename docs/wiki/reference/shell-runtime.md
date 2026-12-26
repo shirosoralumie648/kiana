@@ -27,7 +27,7 @@ Shell 运行时启动命令、准备 Bash 初始化快照、维护会话工作�
 
 ## 3. 超时与输出上限（Q1）
 
-模型调用 `bash` 工具省略 `timeout` 时，使用 `shell.defaultTimeoutMs`，默认 120 秒。显式 `timeout` 的单位仍是秒，上限由 `shell.maxTimeoutMs` 控制，默认 600 秒，协议上限是 `2147483647` 毫秒。默认值设为 `0` 或大于最大值都会产生配置警告。`!` 前缀命令和 RPC 的 `execute_bash` 调用不套用这个默认超时。
+模型调用 `bash` 工具省略 `timeout` 时，使用 `shell.defaultTimeoutMs`，默认 120 秒。显式 `timeout` 的单位仍是秒，上限由 `shell.maxTimeoutMs` 控制，默认 600 秒，协议上限是 `2147483647` 毫秒。显式传入超过生效上限的值时，按上限执行，并在结果文本末尾说明 `Requested timeout X seconds exceeds maximum Y seconds; using Y seconds instead.`（`X` 为请求值，`Y` 为生效上限）。默认值设为 `0` 或大于最大值都会产生配置警告。`!` 前缀命令和 RPC 的 `execute_bash` 调用不套用这个默认超时。
 
 旧 transcript 中的 `timeout: 30` 继续执行为 30 秒。对默认策略，`resolve_timeout_ms_with_policy(Some(30.0), default_policy)` 解析得到 `30_000.0` 毫秒。
 

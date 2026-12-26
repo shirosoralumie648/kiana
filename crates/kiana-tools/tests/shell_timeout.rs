@@ -1,7 +1,7 @@
 //! WP05-S2：覆盖 AC04、AC05、AC06 和 AC16 的 shell timeout 契约。
 //!
 //! 记录型 ops 包装真实的 `create_local_bash_operations(None)`，避开默认沙箱路径，
-//! 直接观察 spawn 前收到的生效秒数。显式超限须在进入 ops 前失败，直连 ops 仍只校验协议。
+//! 直接观察 spawn 前收到的生效秒数。显式超限按策略上限执行并在结果里说明，直连 ops 仍只校验协议。
 
 use crate::search_shell_test_support;
 
@@ -275,22 +275,26 @@ async fn direct_exec_keeps_no_default() {
 }
 
 #[tokio::test]
-async fn explicit_timeout_over_max_rejected() {
+async fn explicit_timeout_over_max_is_clamped_and_reported() {
     let fixture = policy_fixture(120_000, 600_000);
     let recorded = Arc::new(RecordingOps::new());
     let definition = fixture_definition(&fixture, recorded.clone());
     let ctx = TestContext::new(&fixture.cwd);
     let marker = fixture.cwd.join("marker");
-    let error = execute(
+    let result = execute(
         &definition,
         json!({ "command": "sh -c 'touch marker'", "timeout": 900 }),
         &ctx,
     )
     .await
-    .expect_err("must reject above maximum");
-    assert_eq!(error.message, "Invalid timeout: maximum is 600 seconds");
-    assert_eq!(recorded.calls(), 0);
-    assert!(!marker.exists());
+    .expect("over maximum is clamped instead of rejected");
+    assert_ne!(result.is_error, Some(true));
+    assert_eq!(recorded.calls(), 1);
+    assert_eq!(recorded.timeouts(), vec![Some(600.0)]);
+    assert!(marker.exists());
+    assert!(text_output(&result).contains(
+        "Requested timeout 900 seconds exceeds maximum 600 seconds; using 600 seconds instead."
+    ));
 
     // `true` 立即结束，即使传入的真实 ops 超时是 600 秒。
     let result = execute(
@@ -301,15 +305,42 @@ async fn explicit_timeout_over_max_rejected() {
     .await
     .expect("maximum is inclusive");
     assert_ne!(result.is_error, Some(true));
-    let error = execute(
+    assert!(!text_output(&result).contains("exceeds maximum"));
+    let result = execute(
         &definition,
         json!({ "command": "true", "timeout": 600.0001 }),
         &ctx,
     )
     .await
-    .expect_err("must reject fractional excess");
-    assert_eq!(error.message, "Invalid timeout: maximum is 600 seconds");
-    assert_eq!(recorded.calls(), 1);
+    .expect("fractional excess is clamped");
+    assert_ne!(result.is_error, Some(true));
+    assert!(text_output(&result).contains(
+        "Requested timeout 600.0001 seconds exceeds maximum 600 seconds; using 600 seconds instead."
+    ));
+    assert_eq!(
+        recorded.timeouts(),
+        vec![Some(600.0), Some(600.0), Some(600.0)]
+    );
+}
+
+/// #420：把毫秒数当秒传（`timeout: 5000`）时按上限 600 秒执行并说明，不再直接失败。
+#[tokio::test]
+async fn timeout_5000_is_clamped_to_maximum_and_reported() {
+    let fixture = policy_fixture(120_000, 600_000);
+    let recorded = Arc::new(RecordingOps::new());
+    let definition = fixture_definition(&fixture, recorded.clone());
+    let result = execute(
+        &definition,
+        json!({ "command": "true", "timeout": 5000 }),
+        &TestContext::new(&fixture.cwd),
+    )
+    .await
+    .expect("5000 seconds is clamped to the maximum");
+    assert_ne!(result.is_error, Some(true));
+    assert_eq!(recorded.timeouts(), vec![Some(600.0)]);
+    assert!(text_output(&result).contains(
+        "Requested timeout 5000 seconds exceeds maximum 600 seconds; using 600 seconds instead."
+    ));
 }
 
 #[tokio::test]
@@ -328,14 +359,18 @@ async fn max_timeout_from_settings() {
     .expect("custom maximum admits 900 seconds");
     assert_ne!(result.is_error, Some(true));
     assert_eq!(recorded.timeouts(), vec![Some(900.0)]);
-    let error = execute(
+    let result = execute(
         &definition,
         json!({ "command": "true", "timeout": 1801 }),
         &ctx,
     )
     .await
-    .expect_err("must reject above custom maximum");
-    assert_eq!(error.message, "Invalid timeout: maximum is 1800 seconds");
+    .expect("above custom maximum is clamped");
+    assert_ne!(result.is_error, Some(true));
+    assert!(text_output(&result).contains(
+        "Requested timeout 1801 seconds exceeds maximum 1800 seconds; using 1800 seconds instead."
+    ));
+    assert_eq!(recorded.timeouts(), vec![Some(900.0), Some(1800.0)]);
 }
 
 #[test]
