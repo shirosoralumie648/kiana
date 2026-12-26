@@ -8,7 +8,7 @@ use super::paths;
 
 pub(super) const MAX_DISCOVERY_FILES: usize = 64;
 pub(super) const MAX_DISCOVERY_DEPTH: usize = 6;
-const PEEK_BUDGET: usize = 256;
+pub(super) const PEEK_BUDGET: usize = 256;
 
 const SKIP_DISCOVERY_DIRS: &[&str] = &[
     ".git",
@@ -26,6 +26,7 @@ const SKIP_DISCOVERY_DIRS: &[&str] = &[
 pub(super) enum StopReason {
     FileLimit,
     DepthLimit,
+    LookaheadIncomplete,
     Unreadable,
 }
 
@@ -38,12 +39,23 @@ impl StopReason {
             Self::DepthLimit => format!(
                 "discovery_truncated reason=depth_limit: subdirectories deeper than depth {MAX_DISCOVERY_DEPTH} were not checked"
             ),
+            Self::LookaheadIncomplete => {
+                "discovery_incomplete reason=lookahead_incomplete: lookahead budget was exhausted before confirming whether uncollected files remain"
+                    .to_owned()
+            }
             Self::Unreadable => {
                 "discovery_incomplete reason=unreadable: some directories could not be read during workspace scan"
                     .to_owned()
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeekOutcome {
+    Found,
+    ConfirmedEmpty,
+    Truncated,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -83,16 +95,14 @@ fn discover_dir(
 ) {
     if depth > MAX_DISCOVERY_DEPTH {
         let mut budget = PEEK_BUDGET;
-        if has_uncollected_file(root, current, depth, out, &mut budget, false) {
-            outcome.reasons.insert(StopReason::DepthLimit);
-        }
+        // Lookahead past the depth cap looks for concrete uncollected files; hitting
+        // the peek budget instead of confirming an empty chain still degrades.
+        let peek = lookahead(root, current, out, &mut budget);
+        record_lookahead(peek, StopReason::DepthLimit, outcome);
         return;
     }
     if out.len() >= MAX_DISCOVERY_FILES {
-        let mut budget = PEEK_BUDGET;
-        if has_uncollected_file(root, current, depth, out, &mut budget, false) {
-            outcome.reasons.insert(StopReason::FileLimit);
-        }
+        record_file_limit_lookahead(root, current, out, outcome);
         return;
     }
     let Ok(read_dir) = fs::read_dir(current) else {
@@ -134,31 +144,45 @@ fn discover_dir(
         }
     }
     if out.len() >= MAX_DISCOVERY_FILES {
-        let mut budget = PEEK_BUDGET;
-        if has_uncollected_file(root, current, depth, out, &mut budget, true) {
-            outcome.reasons.insert(StopReason::FileLimit);
-        }
+        record_file_limit_lookahead(root, current, out, outcome);
     }
 }
 
-fn has_uncollected_file(
+fn record_file_limit_lookahead(
     root: &Path,
-    dir: &Path,
-    depth: usize,
+    current: &Path,
     out: &BTreeSet<String>,
-    budget: &mut usize,
-    respect_depth_limit: bool,
-) -> bool {
-    if *budget == 0 || (respect_depth_limit && depth > MAX_DISCOVERY_DEPTH) {
-        return false;
+    outcome: &mut DiscoveryOutcome,
+) {
+    let mut budget = PEEK_BUDGET;
+    let peek = lookahead(root, current, out, &mut budget);
+    record_lookahead(peek, StopReason::FileLimit, outcome);
+}
+
+fn record_lookahead(peek: PeekOutcome, found_reason: StopReason, outcome: &mut DiscoveryOutcome) {
+    match peek {
+        PeekOutcome::Found => {
+            outcome.reasons.insert(found_reason);
+        }
+        PeekOutcome::Truncated => {
+            outcome.reasons.insert(StopReason::LookaheadIncomplete);
+        }
+        PeekOutcome::ConfirmedEmpty => {}
     }
+}
+
+/// Peeks at up to `budget` entries under `dir` for a file under `root` whose wire
+/// path is not already in `out`. Returns `Found` as soon as such a file is found,
+/// `ConfirmedEmpty` only when every non-skipped entry in the subtree was examined
+/// and none matched, and `Truncated` when `budget` runs out before an unexamined
+/// entry or subtree, so emptiness cannot be confirmed.
+fn lookahead(root: &Path, dir: &Path, out: &BTreeSet<String>, budget: &mut usize) -> PeekOutcome {
     let Ok(read_dir) = fs::read_dir(dir) else {
-        return false;
+        // Directories unreadable to the main walk report Unreadable; disappearing
+        // or unopenable directories during lookahead keep prior behavior.
+        return PeekOutcome::ConfirmedEmpty;
     };
     for entry in read_dir.filter_map(|entry| entry.ok()) {
-        if *budget == 0 {
-            return false;
-        }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -174,19 +198,26 @@ fn has_uncollected_file(
             if SKIP_DISCOVERY_DIRS.contains(&name) {
                 continue;
             }
+            if *budget == 0 {
+                return PeekOutcome::Truncated;
+            }
             *budget -= 1;
-            if has_uncollected_file(root, &path, depth + 1, out, budget, respect_depth_limit) {
-                return true;
+            match lookahead(root, &path, out, budget) {
+                PeekOutcome::ConfirmedEmpty => {}
+                found_or_cut => return found_or_cut,
             }
         } else if meta.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
+            if *budget == 0 {
+                return PeekOutcome::Truncated;
+            }
             *budget -= 1;
             let wire = paths::wire_path(rel);
             if !wire.is_empty() && !out.contains(&wire) {
-                return true;
+                return PeekOutcome::Found;
             }
         }
     }
-    false
+    PeekOutcome::ConfirmedEmpty
 }
