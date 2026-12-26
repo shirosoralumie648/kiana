@@ -152,7 +152,7 @@ echo "exit=$?"
 
 ### 钩子失败与启动检查
 
-- **失败不再静默**：command 钩子脚本不存在（shell 退出码 127）、脚本无法启动、退出码非 0 非 2（如退出码 1）、超时被杀或输出解析失败时：
+- **失败不再静默**：command 钩子脚本不存在（记作退出码 127；`sh` 和 `python3` 找不到脚本时自己返回的是 2，Kiana 会认出来，不当成“阻断”）、脚本无法启动、退出码非 0 非 2（如退出码 1）、超时被杀或输出解析失败时：
   - 终端界面（TUI）：在对话流对应步骤处显示一行警告，写清哪个事件下的哪个钩子（含命令）、为什么失败，以及“命令仍继续执行”还是“已按配置拦截本次操作并告知模型”。
   - `-p`（纯文本与 `--output-format json`）：警告写到 stderr，不改 stdout 的最终文本或结果 JSON；`--output-format stream-json` 输出里带 `{"type":"hook_notification","level":"warning",...}` 事件。
   - `stream-json` 的 `hook_notification` 消息文本包含来源、命令、失败原因与是否拦截；更细的退出码与结果类别在 `AgentSession::hook_audit_records()` 里。
