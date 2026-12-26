@@ -68,6 +68,12 @@
         "category": "Kiana"
       },
       {
+        "command": "kiana.newConversation",
+        "title": "新对话",
+        "category": "Kiana",
+        "icon": "$(add)"
+      },
+      {
         "command": "kiana.approvals",
         "title": "在终端处理审批",
         "category": "Kiana",
@@ -166,8 +172,21 @@
         "category": "Kiana"
       }
     ],
+    "keybindings": [
+      {
+        "command": "kiana.newConversation",
+        "key": "ctrl+alt+n",
+        "mac": "cmd+alt+n",
+        "when": "view == kiana.chat"
+      }
+    ],
     "menus": {
       "view/title": [
+        {
+          "command": "kiana.newConversation",
+          "when": "view == kiana.chat",
+          "group": "navigation@0"
+        },
         {
           "command": "kiana.settings",
           "when": "view == kiana.chat",

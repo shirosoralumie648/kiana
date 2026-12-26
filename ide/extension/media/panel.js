@@ -7,7 +7,16 @@ let current = { mode: 'agent' },
 const drafts = new Map();
 const editor = providerEditor($, post);
 const renderConversation = conversationView($('messages'), post);
-const draftKey = (s) => s.scope + '/' + s.mode;
+const draftKey = (s) => s.scope + '/' + s.mode + '/' + (s.conversationId || '');
+let conversations = [];
+let historyOpen = false,
+  historyQuery = '',
+  historyArchived = false,
+  historyLimit = 100,
+  renaming = '',
+  renameValue = '',
+  deleting = '';
+const STATUS_LABELS = { idle: '空闲', running: '运行中', waiting: '等待审批', archived: '已归档' };
 function projects(rows) {
   $('projectPicker').hidden = rows.length < 2;
   render('project', rows, (p) => new Option(p.name + (p.pending ? ' · 待审批 ' + p.pending : ''), p.scope));
@@ -191,6 +200,7 @@ function field(f) {
   return node;
 }
 function settings(show) {
+  if (show && historyOpen) setHistory(false);
   if (!show) editor.clear();
   $('config').hidden = !show;
   $('settings').setAttribute('aria-expanded', String(show));
@@ -239,6 +249,220 @@ function putBack(s) {
   if (typed.trim() === s.unsent.text.trim()) return;
   $('prompt').value = typed.trim() ? s.unsent.text + '\n\n' + typed : s.unsent.text;
 }
+function formatTime(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const date = new Date(ms);
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const clock = pad(date.getHours()) + ':' + pad(date.getMinutes());
+  if (date.toDateString() === now.toDateString()) return '今天 ' + clock;
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + clock;
+}
+function filteredConversations() {
+  const q = historyQuery.trim().toLowerCase();
+  return conversations
+    .filter(
+      (c) =>
+        (historyArchived || !c.archived) &&
+        (!q || (c.title || '').toLowerCase().includes(q) || String(c.id).toLowerCase().includes(q)),
+    )
+    .slice()
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+function renderTabs(list) {
+  const box = $('tabs');
+  if (!box) return;
+  const items = Array.isArray(list) ? list : [];
+  const activeId = current.activeConversation || current.conversationId || '';
+  box.hidden = items.length === 0;
+  const key = JSON.stringify(items) + '#' + activeId;
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.replaceChildren();
+  items.forEach((tab) => {
+    const item = el('div', undefined, 'tab' + (tab.id === activeId ? ' active' : ''));
+    item.setAttribute('role', 'tab');
+    item.setAttribute('aria-selected', String(tab.id === activeId));
+    if (tab.status === 'running' || tab.status === 'waiting') {
+      const dot = el('span', tab.status === 'running' ? '●' : '◐', 'tab-status ' + tab.status);
+      dot.title = STATUS_LABELS[tab.status] || '';
+      item.append(dot);
+    }
+    const select = el('button', tab.title || '新对话', 'tab-select');
+    select.type = 'button';
+    select.title = tab.title || '';
+    select.onclick = () => post('selectConversation', { id: tab.id });
+    const close = el('button', '×', 'tab-close');
+    close.type = 'button';
+    close.title = '关闭标签';
+    close.setAttribute('aria-label', '关闭 ' + (tab.title || '对话'));
+    close.onclick = (event) => {
+      event.stopPropagation();
+      post('closeConversation', { id: tab.id });
+    };
+    item.append(select, close);
+    box.append(item);
+  });
+}
+function historyRow(c) {
+  const row = el(
+    'article',
+    undefined,
+    'history-item' + (c.id === current.conversationId ? ' active' : '') + (c.archived ? ' archived' : ''),
+  );
+  row.dataset.id = c.id;
+  if (renaming === c.id) {
+    const input = el('input');
+    input.type = 'text';
+    input.value = renameValue;
+    input.maxLength = 120;
+    input.setAttribute('aria-label', '对话标题');
+    input.oninput = () => {
+      renameValue = input.value;
+    };
+    input.onkeydown = (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        post('renameConversation', { id: c.id, name: input.value });
+        renaming = '';
+        renameValue = '';
+        renderHistory();
+      } else if (event.key === 'Escape') {
+        renaming = '';
+        renameValue = '';
+        renderHistory();
+      }
+    };
+    const line = el('div', undefined, 'row');
+    line.append(
+      input,
+      button(
+        '保存',
+        () => {
+          post('renameConversation', { id: c.id, name: input.value });
+          renaming = '';
+          renameValue = '';
+          renderHistory();
+        },
+        true,
+      ),
+      button('取消', () => {
+        renaming = '';
+        renameValue = '';
+        renderHistory();
+      }),
+    );
+    row.append(line);
+    return row;
+  }
+  const title = el('button', c.title || '新对话', 'history-title');
+  title.type = 'button';
+  title.title = '打开这个对话';
+  title.onclick = () => {
+    setHistory(false);
+    post('selectConversation', { id: c.id });
+  };
+  const meta = el(
+    'div',
+    [
+      formatTime(c.updatedAt),
+      (c.changedFiles || 0) + ' 个文件改动',
+      STATUS_LABELS[c.status] || c.status || '',
+      c.source === 'terminal' ? '终端' : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    'history-meta',
+  );
+  const actions = el('div', undefined, 'actions');
+  if (deleting === c.id) {
+    actions.append(
+      el('span', '确认删除这个对话？'),
+      button('确认删除', () => {
+        deleting = '';
+        post('deleteConversation', { id: c.id });
+        renderHistory();
+      }),
+      button('取消', () => {
+        deleting = '';
+        renderHistory();
+      }),
+    );
+  } else {
+    actions.append(
+      button('重命名', () => {
+        renaming = c.id;
+        renameValue = c.title || '';
+        renderHistory();
+      }),
+      button(c.archived ? '取消归档' : '归档', () =>
+        post('archiveConversation', { id: c.id, archived: !c.archived }),
+      ),
+      button('删除', () => {
+        deleting = c.id;
+        renderHistory();
+      }),
+    );
+  }
+  row.append(title, meta, actions);
+  return row;
+}
+function renderHistory() {
+  const box = $('historyList');
+  if (!box) return;
+  const rows = filteredConversations();
+  const shown = rows.slice(0, historyLimit);
+  const sig = JSON.stringify([shown, renaming, deleting, current.conversationId]);
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  if (!shown.length)
+    box.replaceChildren(
+      el('p', conversations.length ? '没有匹配的对话' : '还没有历史对话', 'history-empty'),
+    );
+  else box.replaceChildren(...shown.map(historyRow));
+  const more = $('historyMore');
+  more.hidden = rows.length <= historyLimit;
+  more.textContent = '显示更多（还有 ' + (rows.length - shown.length) + ' 个）';
+}
+function setHistory(open) {
+  historyOpen = open;
+  $('conversations').hidden = !open;
+  $('history').setAttribute('aria-expanded', String(open));
+  if (open) {
+    if (!$('config').hidden) settings(false);
+    renderHistory();
+    $('historySearch').focus();
+  }
+}
+function renderContext(s, agent) {
+  const notice = $('contextNotice');
+  if (!notice) return;
+  const usage = s.contextUsage;
+  const percent = usage
+    ? Math.max(
+        0,
+        Math.min(
+          100,
+          Number.isFinite(usage.percent)
+            ? usage.percent
+            : usage.contextWindow
+              ? Math.round((usage.tokens / usage.contextWindow) * 100)
+              : 0,
+        ),
+      )
+    : 0;
+  const show = agent && !!usage && percent >= 80;
+  notice.hidden = !show;
+  if (!show) return;
+  $('contextText').textContent =
+    '上下文已用 ' +
+    Math.round(percent) +
+    '%' +
+    (usage.contextWindow ? '（' + usage.tokens + ' / ' + usage.contextWindow + ' token）' : '');
+  $('compact').disabled = !!s.busy || !!s.compacting;
+  $('compact').textContent = s.compacting ? '压缩中…' : '压缩';
+  $('newWithSummary').disabled = !!s.compacting;
+}
 function update(s) {
   if (draftKey(s) !== draftKey(current)) {
     drafts.set(draftKey(current), $('prompt').value);
@@ -248,6 +472,9 @@ function update(s) {
     settings(false);
   }
   current = s;
+  if (Array.isArray(s.conversations)) conversations = s.conversations;
+  if (Array.isArray(s.conversationTabs)) renderTabs(s.conversationTabs);
+  if (historyOpen) renderHistory();
   projects(s.projects);
   editor.state(s.busy || !s.ready);
   const agent = s.mode === 'agent';
@@ -313,6 +540,7 @@ function update(s) {
     (s.settings || []).map((f) => ({ ...f, version: s.version, busy: s.busy })),
     field,
   );
+  renderContext(s, agent);
   putBack(s);
   updateSend();
   if (atBottom)
@@ -334,6 +562,24 @@ $('prompt').onkeydown = (e) => {
 $('send').onclick = submit;
 $('agent').onclick = () => post('mode', { value: 'agent' });
 $('work').onclick = () => post('mode', { value: 'work' });
+$('newConversation').onclick = () => post('newConversation');
+$('history').onclick = () => setHistory(!historyOpen);
+$('historyClose').onclick = () => setHistory(false);
+$('historySearch').oninput = (event) => {
+  historyQuery = event.target.value;
+  historyLimit = 100;
+  renderHistory();
+};
+$('historyArchived').onchange = (event) => {
+  historyArchived = event.target.checked;
+  renderHistory();
+};
+$('historyMore').onclick = () => {
+  historyLimit += 100;
+  renderHistory();
+};
+$('compact').onclick = () => post('compactConversation');
+$('newWithSummary').onclick = () => post('newConversationWithSummary');
 $('activity').onclick = () => post('activity');
 $('settings').onclick = () => settings($('config').hidden);
 $('close').onclick = () => settings(false);
@@ -345,6 +591,12 @@ $('restart').onclick = () => {
   settings(false);
   post('reconnect');
 };
+window.addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === 'n') {
+    event.preventDefault();
+    post('newConversation');
+  }
+});
 window.addEventListener('message', ({ data }) => {
   if (data.action === 'state') update(data);
   if (data.action === 'settings') settings(true);

@@ -28,7 +28,8 @@ class Foreground {
     return this.view;
   }
 }
-const nothing = () => new Proxy(function () {}, { get: (_, key) => editorValue(key), apply: nothing });
+const nothing = () =>
+  new Proxy(function () {}, { get: (_, key) => editorValue(key), apply: nothing, set: () => true });
 const editorValue = (key) => (key === 'then' || typeof key === 'symbol' ? undefined : nothing());
 class EventEmitter {
   event = () => ({ dispose() {} });
@@ -173,7 +174,7 @@ async function open(t, { recoverError, failAfterRecover } = {}) {
       rpcMethods.push(call.method);
       calls.push('rpc:' + call.method);
     } else if (url.pathname.includes('/review/')) {
-      calls.push('rest:' + url.pathname.split('/').pop());
+      calls.push('rest:review/' + url.pathname.split('/').pop());
     }
     let body;
     if (call) {
