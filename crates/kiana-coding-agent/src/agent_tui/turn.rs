@@ -82,6 +82,32 @@ impl Ui {
         }
     }
 
+    fn bash_update(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "bash_execution_update" {
+            return false;
+        }
+        let matching =
+            self.bash.running.as_ref().and_then(|run| {
+                (packet["id"].as_str() == Some(run.id.as_str())).then_some(run.row)
+            });
+        if let Some(row) = matching {
+            self.feed
+                .bash_delta(row, packet["delta"].as_str().unwrap_or_default());
+        }
+        true
+    }
+
+    async fn bash_response(&mut self, rpc: &mut Rpc, packet: &Value) -> bool {
+        match packet["command"].as_str() {
+            Some("bash") => {
+                self.finish_bash(rpc, packet).await;
+                true
+            }
+            Some("abort_bash") => true,
+            _ => false,
+        }
+    }
+
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
         if self.bash.running.is_some() {
             return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
@@ -148,14 +174,7 @@ impl Ui {
     }
 
     pub(super) async fn receive(&mut self, rpc: &mut Rpc, packet: Value) -> io::Result<()> {
-        if packet["type"] == "bash_execution_update" {
-            let matching = self.bash.running.as_ref().and_then(|run| {
-                (packet["id"].as_str() == Some(run.id.as_str())).then_some(run.row)
-            });
-            if let Some(row) = matching {
-                self.feed
-                    .bash_delta(row, packet["delta"].as_str().unwrap_or_default());
-            }
+        if self.bash_update(&packet) {
             return Ok(());
         }
         self.compaction_event(&packet);
@@ -167,13 +186,8 @@ impl Ui {
             if self.compact_reply(&packet) {
                 return Ok(());
             }
-            match packet["command"].as_str() {
-                Some("bash") => {
-                    self.finish_bash(rpc, &packet).await;
-                    return Ok(());
-                }
-                Some("abort_bash") => return Ok(()),
-                _ => {}
+            if self.bash_response(rpc, &packet).await {
+                return Ok(());
             }
             let id = packet["id"].as_str().unwrap_or_default();
             if self.steering.remove(id) {
