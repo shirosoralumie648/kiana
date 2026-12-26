@@ -176,7 +176,8 @@ class Interrupted(Terminal):
         return list(self.root.rglob("*.jsonl.partial"))
 
     def draft_lines(self, frame):
-        return [line for line in frame.splitlines() if "›" in line]
+        """Only the text in the input box: the frame is one long line that also holds the history."""
+        return [frame.rsplit("›", 1)[-1].split("Enter 发送")[0]]
 
     # --- 原有测试 ---
 
@@ -301,7 +302,14 @@ class Interrupted(Terminal):
         self.send("/recover restart", "已取回原问题")
         self.server.release.set()
         self.key("\x03", "描述任务")
-        self.send("别的指令", "本地回复")
+        # 历史里有 SLOW_TURN，模拟模型仍答“第二段到达”；看请求数和界面空闲来判断做完。
+        self.send("别的指令", "别的指令")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(self.requests) < 4:
+            self.pump(0.05)
+        self.assertEqual(len(self.requests), 4)
+        self.assertIn("别的指令", str(self.requests[-1]["messages"][-1]))
+        self.wait_frame(["别的指令", "Enter 发送"], timeout=5.0)
         self.quit()
         self.args = [*Interrupted.args, "--continue"]
         self.launch_agent()
