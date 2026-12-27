@@ -136,8 +136,22 @@ impl Prompt {
                     ..Default::default()
                 }),
                 schema::ContentBlock::ResourceLink(content) => {
-                    text.push(format!("{} ({})", content.name, content.uri))
+                    let mut line = format!("{} ({})", content.name, content.uri);
+                    if let Some(description) = &content.description {
+                        line.push('\n');
+                        line.push_str(description);
+                    }
+                    text.push(line)
                 }
+                schema::ContentBlock::Resource(content) => match &content.resource {
+                    schema::EmbeddedResourceResource::TextResourceContents(resource) => {
+                        text.push(format!("[file: {}]\n{}", resource.uri, resource.text))
+                    }
+                    schema::EmbeddedResourceResource::BlobResourceContents(_) => {
+                        return Err(invalid("embedded blob resources are not supported"));
+                    }
+                    _ => return Err(invalid("unsupported embedded resource")),
+                },
                 _ => return Err(invalid("unsupported prompt content block")),
             }
         }
