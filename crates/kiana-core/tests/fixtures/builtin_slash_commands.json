@@ -117,6 +117,11 @@
   "argumentHint": "[prompt|status|edit|approve|off]"
  },
  {
+  "name": "goal",
+  "description": "Work toward a goal across turns until evidence proves it is done",
+  "argumentHint": "<goal>"
+ },
+ {
   "name": "fork",
   "description": "Create a new fork from a previous user message"
  },

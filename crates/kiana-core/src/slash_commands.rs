@@ -8,7 +8,7 @@
 //!
 //! ## 展示字段与分派
 //!
-//! `BUILTIN_SLASH_COMMANDS` 的 48 项固定了 UI 顺序和 `name` / `description` / `argumentHint`。
+//! `BUILTIN_SLASH_COMMANDS` 的 49 项固定了 UI 顺序和 `name` / `description` / `argumentHint`。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
 //!
@@ -169,7 +169,7 @@ const fn panel_with_policy(name: &'static str, policy: HeadlessPolicy) -> Comman
     }
 }
 
-// The registry has 63 entries: 48 built-ins with presentation, 13 panels, and
+// The registry has 64 entries: 49 built-ins with presentation, 13 panels, and
 // the interactive /queue and /agent commands. Panel descriptions live in
 // kiana-session. Extensions such as /mcp register independently.
 const COMMANDS: &[CommandRegistration] = &[
@@ -297,6 +297,12 @@ const COMMANDS: &[CommandRegistration] = &[
         "plan",
         "Enter, inspect, approve, or exit plan mode",
         Some("[prompt|status|edit|approve|off]"),
+        Prompt,
+    ),
+    builtin(
+        "goal",
+        "Work toward a goal across turns until evidence proves it is done",
+        Some("<goal>"),
         Prompt,
     ),
     builtin(
@@ -545,7 +551,7 @@ mod tests {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names.len(), 48);
+        assert_eq!(names.len(), 49);
         assert!(
             builtin_slash_commands()
                 .iter()
@@ -580,6 +586,7 @@ mod tests {
                 "changelog",
                 "hotkeys",
                 "plan",
+                "goal",
                 "fork",
                 "trust",
                 "login",
@@ -651,6 +658,7 @@ mod tests {
                     Some("[--scope ...] [--effort ...] [--fix] [--gate]")
                 ),
                 ("plan", Some("[prompt|status|edit|approve|off]")),
+                ("goal", Some("<goal>")),
                 ("login", Some("<provider>")),
                 ("memory", Some("[status|list|show|edit|rebuild|audit]")),
                 ("fast", Some("[on|off]")),

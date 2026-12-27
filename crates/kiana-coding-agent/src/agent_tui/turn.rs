@@ -262,6 +262,7 @@ impl Ui {
                 self.dialogs.retain(|d| d.id != msg["params"]["requestId"]);
             } else {
                 if method == "turn/completed" {
+                    self.goal.note_turn(&msg["params"]["turn"]);
                     self.notifier.finish(
                         &self.session,
                         msg["params"]["turn"]["status"] != "completed",
@@ -271,6 +272,7 @@ impl Ui {
                     }
                     if self.stopped_by_reject {
                         self.stopped_by_reject = false;
+                        self.goal.rejected = true;
                         // 用户直接拒绝后本轮正常结束，不自动接着发排队的消息。
                         self.queue.pause();
                         if msg["params"]["turn"]["status"] != "interrupted" {
@@ -342,5 +344,6 @@ impl Ui {
                 self.feed.note(true, error);
             }
         }
+        self.advance_goal(rpc).await;
     }
 }

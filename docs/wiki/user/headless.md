@@ -92,9 +92,23 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 要讨论拼错的命令，请写成“解释 /comapct 的意思”。以 `/tmp/project/main.rs` 等多段路径开头的消息仍会作为提示处理。
 配置回退面板属于 [交互模式](interactive-mode.md#资源面板扩展与模板)。
 
+`/goal` 三种输出模式都在本地处理，不发给模型：`/goal` 与 `/goal status` 本地读取状态并退出
+`0`（没有目标时写 `还没有长期目标。用 /goal <目标> 设定。`）；`/goal <目标>`、`/goal resume`、
+`/goal edit <新目标>` 在本次调用里一轮轮跑到完成（退出 `0`）或停下（退出 `1`）。`/goal <目标>`
+先让模型把目标拆成逐条要求并提议自动检查命令；`-p` 下没有交互确认，`/goal <目标>` 视为确认，
+自动检查命令直接执行。每轮结束按自动检查重跑验收，没有自动检查的要求交给辅助模型对照真实
+记录判断。`/goal pause` 暂停，`/goal cancel` 取消并输出逐条清单。轮数、墙钟时间、花费到上限、
+连续几轮没有进展或环境做不下去（缺 API 密钥、密钥无效或没有权限、模型不可用）时停下，原因
+和逐条要求-证据清单写进 stdout。参数或状态错误写 stderr 并
+退出 `2`；已有进行中的目标时 `/goal <新目标>` 也报错退出 `2`，要先用 `/goal edit <新目标>`
+修改或 `/goal cancel` 取消。重启后普通 `-p` 不会自动续跑旧目标，要用
+`kiana -p "/goal resume"` 显式确认；`/goal resume` 也接受仍为 Active 的旧目标。
+`--mode json` / `--output-format json` 同样本地执行 `/goal`，输出写进一行 `result` 的
+`result` 字段。
+
 文本模式下所有内置命令都不会作为普通消息发给模型：能本地执行的命令直接执行，不能执行的写 stderr 并退出 `2`。
 `--mode json`（`stream-json`）与 `--output-format json`（内部 `json-result`）对
-`/help`、`/status`、`/doctor --json` 等跳过上述文本策略分发，继续走提示处理。
+`/help`、`/status`、`/doctor --json` 等跳过上述文本策略分发，继续走提示处理（`/goal` 例外，见上一段）。
 `json-result` 保留旧会话面板的本地分发（例如 `/permissions` 与 `/context`），输出封装在
 `result` 中，并保留下面的 Work 写入拒绝。结构化斜杠命令输出应将 `--json` 写在提示字符串内，
 例如 `kiana -p "/status --json"`。
@@ -102,7 +116,7 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 ### 帮助与会话快照
 
 `kiana -p "/help [query]"` 中的 `[query]` 为可选搜索词。无参时列出按名称排序的
-47 个内建命令和 11 个会话面板命令。搜索按名称、别名或描述匹配，忽略大小写。
+49 个内建命令和 13 个会话面板命令。搜索按名称、别名或描述匹配，忽略大小写。
 `/agent`、`/queue` 和扩展命令不在这份列表中。无匹配时打印 `No commands match "foo"`（以
 `foo` 为例），退出 `0`，整个过程不调用模型。
 

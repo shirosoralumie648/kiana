@@ -38,6 +38,7 @@ routes! {
     Model => "/model",
     Effort => "/effort" | "/thinking",
     Plan => "/plan",
+    Goal => "/goal",
     Rename => "/rename" | "/name",
     Home => "/home",
     Work => "/work" | ":work",
