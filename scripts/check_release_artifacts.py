@@ -46,6 +46,12 @@ MULTICALL_FORMAT = b"kiana-rpc\nkiana-host\n"
 LINUX_MAX_BYTES = 120_000_000
 OTHER_MAX_BYTES = 160_000_000
 CODEX_MAX_BYTES = 380_000_000
+CLOUD_MAX_BYTES = 60_000_000
+CLOUD_REQUIRED = (
+    "VERSION", "package.json", "wrangler.toml", "README.md", "LICENSE", "NOTICE",
+    "build/index.js", "build/index_bg.wasm", "scripts/deploy.mjs", "scripts/doctor.mjs",
+    "scripts/wrangler.mjs", "scripts/vapid.mjs", "scripts/node.mjs", "scripts/model-catalog.mjs",
+)
 CHECKSUM_EXCLUSIONS = {"SHA256SUMS", "manifest.json", "manifest.json.sig"}
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")
 BLOCK_SIZE = 1024 * 1024
@@ -462,6 +468,68 @@ def ide_assets(version: str) -> set[str]:
     return packages | {name + ".sha256" for name in packages}
 
 
+def cloud_asset(version: str) -> str:
+    base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
+    return f"kiana-cloud-{base}.tar.gz"
+
+
+def check_cloud_archive(path: Path, version: str) -> None:
+    """Validate the Node-only account service archive shipped in the release."""
+    base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
+    top = f"kiana-cloud-{base}"
+    size = path.stat().st_size
+    if size >= CLOUD_MAX_BYTES:
+        raise ValueError(f"{path.name}: {size} bytes exceeds package budget (must be < {CLOUD_MAX_BYTES})")
+    with path.open("rb") as file:
+        members = inspect_archive(file, path.name, path.name)
+    prefix = f"{top}/"
+    if not members or any(not name.startswith(prefix) for name in members):
+        raise ValueError(f"{path.name}: cloud archive must keep all files under {top}/")
+    relative = {name[len(prefix):] for name in members}
+    for name in relative:
+        parts = name.split("/")
+        if any(part in ("node_modules", "target") for part in parts):
+            raise ValueError(f"{path.name}: forbidden cloud package path {name}")
+        if parts[-1] in ("Cargo.toml", "Cargo.lock") or name.endswith((".test.mjs", ".spec.mjs")):
+            raise ValueError(f"{path.name}: forbidden cloud package path {name}")
+    missing = [name for name in CLOUD_REQUIRED if name not in relative]
+    if not any(name.startswith("web/") for name in relative):
+        missing.append("web/")
+    if not any(name.startswith("migrations/") for name in relative):
+        missing.append("migrations/")
+    if missing:
+        raise ValueError(f"{path.name}: missing cloud package files: {', '.join(missing)}")
+    with tarfile.open(path, "r:gz") as archive:
+        def read(name: str) -> bytes:
+            member = archive.extractfile(f"{prefix}{name}")
+            if member is None:
+                raise ValueError(f"{path.name}: cannot read cloud package file {name}")
+            return member.read()
+        if read("VERSION").decode("utf-8", "replace").strip() != base:
+            raise ValueError(f"{path.name}: cloud VERSION does not match {base}")
+        package = json.loads(read("package.json"), object_pairs_hook=unique_object)
+        if not isinstance(package, dict) or package.get("name") != "kiana-cloud":
+            raise ValueError(f"{path.name}: invalid cloud package.json")
+        if package.get("private") is not True or package.get("type") != "module" or package.get("version") != base:
+            raise ValueError(f"{path.name}: invalid cloud package.json")
+        scripts = package.get("scripts")
+        if (not isinstance(scripts, dict)
+                or scripts.get("deploy:setup") != "node scripts/deploy.mjs"
+                or scripts.get("doctor") != "node scripts/doctor.mjs"):
+            raise ValueError(f"{path.name}: invalid cloud package.json scripts")
+        if package.get("wranglerVersion") != "4.176.0":
+            raise ValueError(f"{path.name}: cloud package.json wranglerVersion must be 4.176.0")
+        wrangler = read("wrangler.toml").decode("utf-8", "replace")
+    if re.search(
+        r"""^\s*\[\[?\s*["']?build["']?(?:\s*\.\s*[^\]]*?)?\s*\]\]?\s*(?:#.*)?$""",
+        wrangler,
+        re.MULTILINE,
+    ):
+        raise ValueError(f"{path.name}: cloud wrangler.toml must not contain a [build] section")
+    if not re.search(r'^\s*main\s*=\s*"build/index\.js"', wrangler, re.MULTILINE):
+        raise ValueError(f"{path.name}: cloud wrangler.toml must point main at build/index.js")
+
+
 def check_ide_package(path: Path) -> None:
     """Validate the per-platform checksum before trusting the combined manifest."""
     if read_checksums(path.with_name(path.name + ".sha256")) != {path.name: sha256(path)}:
@@ -478,7 +546,12 @@ def check_ide_package(path: Path) -> None:
 
 def check_required_assets(files: set[str], version: str, *, signed: bool = True) -> tuple[set[str], str]:
     symbols = symbol_assets(version)
-    archives = {name for name in files if name.endswith((".tar.gz", ".zip")) and name not in symbols}
+    cloud = cloud_asset(version)
+    archives = {
+        name
+        for name in files
+        if name.endswith((".tar.gz", ".zip")) and name not in symbols and name != cloud
+    }
     accepted: set[str] = set()
     for group in PLATFORMS + OPTIONAL_PLATFORMS:
         names = {f"kiana-{version}-{platform}" for platform in group}
@@ -501,7 +574,9 @@ def check_required_assets(files: set[str], version: str, *, signed: bool = True)
             (".appimage", ".deb", ".dmg", ".exe", ".msi", ".update.json", ".vsix")
         ):
             raise ValueError(f"unexpected desktop asset: {name}")
-    required = RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | {vsix} | ide_assets(version) | symbols
+    required = (
+        RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | {vsix} | ide_assets(version) | symbols | {cloud}
+    )
     if not signed:
         required.remove("manifest.json.sig")
         if "manifest.json.sig" in files:
@@ -576,6 +651,8 @@ def check_release(directory: Path, *, candidate: bool = False, github_only: bool
             check_archive_contents(path)
         elif name in symbols:
             symbol_ids[name] = check_symbol_archive(path, version=version)
+        elif name == cloud_asset(version):
+            check_cloud_archive(path, version)
         elif name in ide_packages(version):
             check_ide_package(path)
         elif name == vsix:
@@ -614,11 +691,13 @@ def self_test() -> int:
             self.archives = [f"kiana-{self.version}-{group[0]}" for group in PLATFORMS]
             self.optional = [name.replace("kiana-", "kiana-codex-", 1) for name in self.archives]
             self.vsix = "kiana-vscode-1.0.0.vsix"
+            self.cloud = cloud_asset(self.version)
             for name in self.archives + self.optional:
                 self.write_archive(name)
             self.symbols = symbol_assets(self.version)
             for platform in SYMBOL_PLATFORMS:
                 self.write_symbol_archive(platform)
+            self.write_cloud_archive(self.cloud)
             for name in SBOMS:
                 (self.directory / name).write_text(
                     '{"bomFormat":"CycloneDX","components":[{"name":"fixture"}]}', encoding="utf-8"
@@ -711,6 +790,40 @@ def self_test() -> int:
                         entry.mode = 0o644
                         archive.addfile(entry, BytesIO(data))
             return name
+
+        def write_cloud_archive(self, name, extra=None, *, omit=()):
+            top = name.removesuffix(".tar.gz")
+            contents = {
+                f"{top}/VERSION": b"1.0.0\n",
+                f"{top}/package.json": json.dumps({
+                    "name": "kiana-cloud", "private": True, "type": "module", "version": "1.0.0",
+                    "scripts": {"deploy:setup": "node scripts/deploy.mjs", "doctor": "node scripts/doctor.mjs"},
+                    "wranglerVersion": "4.176.0",
+                }).encode(),
+                f"{top}/wrangler.toml": b'name = "kiana-account"\nmain = "build/index.js"\n',
+                f"{top}/README.md": b"# kiana-cloud\n",
+                f"{top}/LICENSE": b"MIT License\n",
+                f"{top}/NOTICE": b"Attribution https://opencode.ai/\n",
+                f"{top}/build/index.js": b"export default {};\n",
+                f"{top}/build/index_bg.wasm": b"\0asm",
+                f"{top}/scripts/deploy.mjs": b"export {};\n",
+                f"{top}/scripts/doctor.mjs": b"export {};\n",
+                f"{top}/scripts/wrangler.mjs": b"export {};\n",
+                f"{top}/scripts/vapid.mjs": b"export {};\n",
+                f"{top}/scripts/node.mjs": b"export {};\n",
+                f"{top}/scripts/model-catalog.mjs": b"export {};\n",
+                f"{top}/web/index.html": b"<html></html>\n",
+                f"{top}/migrations/0001_init.sql": b"CREATE TABLE t (id TEXT);\n",
+            }
+            contents.update(extra or {})
+            for key in omit:
+                contents.pop(key, None)
+            with tarfile.open(self.directory / name, "w:gz") as archive:
+                for member, data in contents.items():
+                    entry = tarfile.TarInfo(member)
+                    entry.size = len(data)
+                    entry.mode = 0o644
+                    archive.addfile(entry, BytesIO(data))
 
         def write_integrity_files(self):
             checksums = {
@@ -812,6 +925,57 @@ def self_test() -> int:
             self.write_integrity_files()
             with self.assertRaisesRegex(ValueError, "distinct build identifiers"):
                 self.check()
+
+        def test_cloud_archive_is_required(self):
+            (self.directory / self.cloud).unlink()
+            with self.assertRaisesRegex(ValueError, "missing release assets: kiana-cloud"):
+                self.check()
+
+        def test_cloud_archive_rejects_build_section_and_dependency_dirs(self):
+            top = self.cloud.removesuffix(".tar.gz")
+            self.write_cloud_archive(self.cloud, {
+                f"{top}/wrangler.toml": b'name = "x"\n[build]\ncommand = "worker-build"\nmain = "build/index.js"\n',
+            })
+            with self.assertRaisesRegex(ValueError, r"must not contain a \[build\] section"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+            for header in (b"[ build ]", b'["build"]', b"[build.upload]"):
+                self.write_cloud_archive(self.cloud, {
+                    f"{top}/wrangler.toml": b'name = "x"\n' + header
+                    + b'\ncommand = "worker-build"\nmain = "build/index.js"\n',
+                })
+                with self.assertRaisesRegex(ValueError, r"must not contain a \[build\] section"):
+                    check_cloud_archive(self.directory / self.cloud, self.version)
+            self.write_cloud_archive(self.cloud, {f"{top}/node_modules/wrangler/index.js": b"x"})
+            with self.assertRaisesRegex(ValueError, "forbidden cloud package path"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+
+        def test_cloud_archive_requires_wasm_and_pinned_wrangler(self):
+            top = self.cloud.removesuffix(".tar.gz")
+            self.write_cloud_archive(self.cloud, omit=[f"{top}/build/index_bg.wasm"])
+            with self.assertRaisesRegex(ValueError, "missing cloud package files: build/index_bg.wasm"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+            self.write_cloud_archive(self.cloud, {
+                f"{top}/package.json": json.dumps({
+                    "name": "kiana-cloud", "private": True, "type": "module", "version": "1.0.0",
+                    "scripts": {"deploy:setup": "node scripts/deploy.mjs", "doctor": "node scripts/doctor.mjs"},
+                    "wranglerVersion": "9.9.9",
+                }).encode(),
+            })
+            with self.assertRaisesRegex(ValueError, "wranglerVersion must be 4.176.0"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+
+        def test_cloud_archive_requires_model_catalog_module(self):
+            top = self.cloud.removesuffix(".tar.gz")
+            self.write_cloud_archive(self.cloud, omit=[f"{top}/scripts/model-catalog.mjs"])
+            with self.assertRaisesRegex(
+                ValueError, "missing cloud package files: scripts/model-catalog.mjs"
+            ):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+
+        def test_cloud_archive_rejects_other_top_level(self):
+            self.write_cloud_archive(self.cloud, {"other/file": b"x"})
+            with self.assertRaisesRegex(ValueError, "cloud archive must keep all files under"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
 
         def test_missing_ide_package(self):
             (self.directory / sorted(ide_packages(self.version))[0]).unlink()

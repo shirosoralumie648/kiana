@@ -5,6 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { requireNode } from './node.mjs';
 import {
   account,
   command,
@@ -16,6 +17,8 @@ import {
   SetupError,
 } from './wrangler.mjs';
 import { canPlan, catalogProblems } from './model-catalog.mjs';
+
+requireNode();
 
 export const migrations = readdirSync(join(root, 'migrations'))
   .filter((n) => /^\d+_.+\.sql$/.test(n))

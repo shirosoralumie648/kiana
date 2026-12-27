@@ -53,7 +53,7 @@ async fn request(
 
 async fn run_online(output: &Output, name: Option<String>) -> Result<(), CloudError> {
     let base = cloud_origin()?.ok_or(
-        "未配置 Kiana 账号服务。请将 KIANA_API_BASE_URL 设为可信服务的 HTTPS 地址，再运行 kiana login --device-code。\n自托管请在仓库 cloud 目录运行 npm ci 和 npm run deploy:setup，详见 cloud/README.md。\n如需登录模型供应商，请使用 kiana auth login --provider <名称>。"
+        "未配置 Kiana 账号服务。可选：\n① 用别人提供的服务地址：设置 KIANA_API_BASE_URL 后运行 kiana login --device-code。\n② 自己部署：运行 kiana cloud deploy（需要 Node.js，先运行 npx wrangler login）。\n③ 只在本机使用：无需账号服务；如需登录模型供应商，运行 kiana auth login --provider <名称>。"
     )?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -107,9 +107,11 @@ const USAGE: &str = "Usage: kiana auth device-code [--ephemeral] [--offline]
        kiana login
        kiana login --device-code [--name <设备名>] [--ephemeral]
        kiana devices list [--json] | usage [--json] | revoke <ID> | logout [--local]
+       kiana cloud deploy [--name <Worker>] [--yes] [--push] [--force]
 
 login 登记本机并保存私有凭据。auth device-code 或 --ephemeral 只做临时配对。
-SSH 环境可在另一台设备的浏览器确认验证码。可用 KIANA_API_BASE_URL 指定自托管地址。";
+SSH 环境可在另一台设备的浏览器确认验证码。可用 KIANA_API_BASE_URL 指定自托管地址。
+自托管可用 kiana cloud deploy 部署账号服务（需要 Node.js，先运行 npx wrangler login）。";
 
 fn device_name(args: &[String], ephemeral: bool) -> Result<Option<String>, &'static str> {
     let args = args

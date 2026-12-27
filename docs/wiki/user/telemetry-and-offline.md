@@ -56,7 +56,7 @@ kiana telemetry clear
 
 [事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、绝对堆栈地址、设备或账号标识。`crash` 的 `stack` 只是程序内相对偏移，`buildId` 是正式版构建编号，都不含路径或用户名。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
 
-队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体包含 `version` 和 `events`。第 2 版另含 `release`，仅接受由三个规范整数构成的正式版本号，其他归为 `other`。请求不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按 UTC 日聚合，保留最近 90 天。管理员仪表板将少于 5 个样本的细分合并或隐藏。部署可通过公开的 `/telemetry-privacy` 页面查看字段。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
+队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体包含 `version` 和 `events`。第 2 版另含 `release`，仅接受由三个规范整数构成的正式版本号，其他归为 `other`。请求不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按 UTC 日聚合，保留最近 90 天。管理员仪表板将少于 5 个样本的细分合并或隐藏。部署可通过公开的 `/telemetry-privacy` 页面查看字段。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则使用 `kiana cloud deploy` 保存的 `cloud-origin`，再依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
 
 ## 用符号包还原崩溃
 
@@ -159,7 +159,7 @@ python3 scripts/symbolize_crash.py \
 | 功能 | 端点 |
 | --- | --- |
 | 签名公共模型目录 | 账号服务的 `/api/models/catalog/manifest.json` 和清单指定的数据对象。每个渠道的账号发现使用各自的模型接口。详见[目录来源](models-and-providers.md#模型目录的来源)。 |
-| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。`npm run deploy:setup`（包括 `--name` 自定义部署）默认把仓库根 `Cargo.toml` 的 `[workspace.package]` 版本写入 `PUBLIC_LATEST_VERSION`；部署前设置同名环境变量可显式覆盖。手动部署未设置该变量时返回 404。 |
+| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。`npm run deploy:setup`（包括 `--name` 自定义部署）默认把当前版本写入 `PUBLIC_LATEST_VERSION`：发行包优先读取根目录 `VERSION`，仓库模式才回退仓库根 `Cargo.toml` 的 `[workspace.package]` 版本；部署前设置同名环境变量可显式覆盖。手动部署未设置该变量时返回 404。 |
 | 安装遥测 | 新版仅通过明确启用的 `/v1/telemetry/product` 计数。旧 `/api/report-install` 回应 204，无计数。 |
 | MCP Client ID Metadata（CIMD） | `/oauth/client.json` 或 `/oauth/<callback-id>/client.json`。运营者设置 `MCP_CIMD_LOOPBACK_PORT` 后提供固定回环端口的文档，客户端须用相同端口和默认回调地址。也可选择授权服务支持的 DCR。 |
 | 分享查看器 | 此账号服务不托管分享。需要显式配置 `KIANA_SHARE_VIEWER_URL`。 |

@@ -600,6 +600,12 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 `kiana devices list [--json]` 查看设备，`usage [--json]` 查看额度，`revoke <ID>` 吊销设备，`logout [--local]` 退出本机设备登录。`--local` 只移除本机凭据。见[账号服务](cloud.md)。
 
+未配置账号服务时，`kiana login` 会提示三条路径：用别人提供的服务地址（设置 `KIANA_API_BASE_URL` 后 `kiana login --device-code`）、自己部署（`kiana cloud deploy`，需要 Node.js 24.2 或更高版本，先 `npx wrangler login`）、或只在本机使用（无需账号服务；如需登录模型供应商，运行 `kiana auth login --provider <名称>`）。
+
+### `kiana cloud deploy`
+
+`kiana cloud deploy [--name <Worker>] [--yes] [--push] [--force]` 下载与本机 kiana 同版本的账号服务发行包并部署到 Cloudflare，成功后保存服务地址并进入 `kiana login --device-code`。需要 Node.js 24.2 或更高版本，先运行 `npx wrangler login`。会把服务地址保存到本机，不能与 `--ephemeral` 或 `--no-config` 一起使用。见[账号服务](cloud.md)。
+
 ### `kiana terminal`
 
 `kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出（还有未完成的任务、工具审批卡或项目审批卡时会先问「在后台继续」「停止」「取消」）。`--list` 列出后台终端，`--stop --name <名称>` 停止它。普通 `kiana` 在 Linux 和 macOS 上默认自动进入常驻终端（按项目目录生成会话名，重开时提示按 Enter 接上）；设 `KIANA_KEEP_ALIVE=0` 可关掉常驻，恢复关窗就停。Windows 不支持常驻。

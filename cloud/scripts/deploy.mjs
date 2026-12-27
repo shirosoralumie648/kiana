@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { vapidKey } from './vapid.mjs';
 import { diagnose, missingMigrations } from './doctor.mjs';
 import { MODEL_APIS, checkModel, readCatalog, secretNameFor, upsertModel } from './model-catalog.mjs';
+import { requireNode } from './node.mjs';
 import {
   account,
   originFor,
@@ -19,6 +20,8 @@ import {
   SetupError,
   template,
 } from './wrangler.mjs';
+
+requireNode();
 
 export async function ask(label, secret = false) {
   if (!process.stdin.isTTY)
@@ -52,10 +55,10 @@ const yes = (answer) => /^(y|yes|是)$/i.test(answer);
 const getText = (bindings, name) => bindings?.get(name)?.text;
 const findDb = (run, name) => run(['d1', 'list', '--json']).find((db) => db.name === name)?.uuid;
 
-function workspaceVersion() {
+function workspaceVersion(directory = root) {
   let source;
   try {
-    source = readFileSync(join(root, '..', 'Cargo.toml'), 'utf8');
+    source = readFileSync(join(directory, '..', 'Cargo.toml'), 'utf8');
   } catch {
     throw new SetupError('无法读取仓库根目录的 Cargo.toml 中的 [workspace.package] version。');
   }
@@ -73,21 +76,40 @@ function workspaceVersion() {
   throw new SetupError('无法从仓库根目录的 Cargo.toml 读取 [workspace.package] 的 version。');
 }
 
+const LATEST_RULE =
+  '必须是至少三段点分的版本号（例如 1.2.3），不超过 64 字节，以 ASCII 数字开头，只含 ASCII 字母数字和 .-+。';
+
+function validLatest(version) {
+  return (
+    typeof version === 'string' &&
+    Buffer.byteLength(version, 'utf8') <= 64 &&
+    version.split('.').length >= 3 &&
+    /^[0-9]/.test(version) &&
+    !/[^0-9A-Za-z.+-]/.test(version)
+  );
+}
+
 // Keep the same rules as cloud/src/service/capabilities.rs release().
-export function latestVersion(env = process.env) {
+// A packaged archive carries VERSION next to the scripts; a checkout falls
+// back to the workspace Cargo.toml.
+export function latestVersion(env = process.env, directory = root) {
   const override = env.PUBLIC_LATEST_VERSION;
-  const version = override === undefined || override === '' ? workspaceVersion() : override;
-  if (
-    typeof version !== 'string' ||
-    Buffer.byteLength(version, 'utf8') > 64 ||
-    version.split('.').length < 3 ||
-    !/^[0-9]/.test(version) ||
-    /[^0-9A-Za-z.+-]/.test(version)
-  ) {
-    throw new SetupError(
-      'PUBLIC_LATEST_VERSION 必须是至少三段点分的版本号（例如 1.2.3），不超过 64 字节，以 ASCII 数字开头，只含 ASCII 字母数字和 .-+。',
-    );
+  if (override !== undefined && override !== '') {
+    if (!validLatest(override)) throw new SetupError('PUBLIC_LATEST_VERSION ' + LATEST_RULE);
+    return override;
   }
+  let packaged;
+  try {
+    packaged = readFileSync(join(directory, 'VERSION'), 'utf8').trim();
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw new SetupError('无法读取发行包的 VERSION 文件。');
+  }
+  if (packaged !== undefined) {
+    if (!validLatest(packaged)) throw new SetupError('发行包 VERSION ' + LATEST_RULE);
+    return packaged;
+  }
+  const version = workspaceVersion(directory);
+  if (!validLatest(version)) throw new SetupError('Cargo.toml [workspace.package] version ' + LATEST_RULE);
   return version;
 }
 
@@ -398,6 +420,7 @@ export async function setup(
     throw new SetupError(
       '部署自检未通过。新域名生效可能需要几分钟，稍后运行 npm run doctor -- --name ' + name + '。',
     );
+  if (options['origin-file']) write(options['origin-file'], origin + '\n');
   return origin;
 }
 
@@ -409,10 +432,14 @@ if (import.meta.main) {
         yes: { type: 'boolean' },
         push: { type: 'boolean' },
         force: { type: 'boolean' },
+        'origin-file': { type: 'string' },
         help: { type: 'boolean' },
       },
     });
-    if (values.help) console.log('npm run deploy:setup -- [--name <Worker>] [--push] [--force] [--yes]');
+    if (values.help)
+      console.log(
+        'npm run deploy:setup -- [--name <Worker>] [--push] [--force] [--yes] [--origin-file <文件>]',
+      );
     else await setup(values);
   } catch (error) {
     console.error(safe(error));

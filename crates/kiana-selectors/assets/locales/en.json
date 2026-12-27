@@ -674,6 +674,7 @@
     "cloud.error.invalid_response": "Could not read the cloud response",
     "cloud.error.invalid_device_auth_response": "Invalid device authorization response",
     "cloud.error.invalid_origin": "Device authorization requires an HTTPS Worker URL or a literal HTTP loopback URL",
+    "cloud.error.invalid_saved_origin": "The saved account service address is invalid: {{reason}}",
     "cloud.error.invalid_api_base_url": "Invalid KIANA_API_BASE_URL",
     "cloud.error.invalid_path": "Invalid cloud path",
     "cloud.error.client_build": "Could not initialize the cloud connection",
@@ -703,6 +704,7 @@
     "cloud.next.invalid_response": "Try again later.",
     "cloud.next.invalid_device_auth_response": "Run kiana login --device-code again.",
     "cloud.next.invalid_origin": "Use an HTTPS service URL or a literal loopback HTTP URL.",
+    "cloud.next.invalid_saved_origin": "Run kiana cloud deploy again to save a valid address, or delete the saved address file and retry.",
     "cloud.next.invalid_api_base_url": "Check KIANA_API_BASE_URL.",
     "cloud.next.invalid_path": "Check the cloud request path.",
     "cloud.next.client_build": "Check the network and try again.",
@@ -719,6 +721,14 @@
     "cloud.context.create_dir": "Could not create the device credential directory",
     "cloud.context.write": "Could not write the device credential file. Check your home directory permissions.",
     "cloud.context.remove": "Could not remove the local device credential",
-    "cloud.context.read": "Could not read the device credential file"
+    "cloud.context.read": "Could not read the device credential file",
+    "cloud.context.origin_create_dir": "Could not create the account service address directory",
+    "cloud.context.origin_write": "Could not write the account service address file. Check your home directory permissions.",
+    "cloud.context.origin_read": "Could not read the account service address file",
+    "cloud.context.saved_origin_content": "an HTTPS Worker URL or a literal HTTP loopback URL is required",
+    "cloud.context.saved_origin_format": "the URL cannot be parsed",
+    "cloud.context.saved_origin_permissions": "the file permissions are too broad or it has a hard link",
+    "cloud.context.saved_origin_file": "it is not a regular file or is too large",
+    "cloud.context.saved_origin_encoding": "it is not UTF-8 text"
   }
 }

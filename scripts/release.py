@@ -266,6 +266,10 @@ def symbols(tag: str, platform: str, build_id: str, debug: Path, dist: Path) -> 
     return archive
 
 
+def cloud_asset(tag: str) -> str:
+    return f"kiana-cloud-{version(tag)}.tar.gz"
+
+
 def package(tag: str, platform: str, binaries: Path, notes: Path, dist: Path) -> Path:
     version(tag)
     suffix = ".exe" if platform.startswith("windows-") else ""
@@ -302,7 +306,7 @@ def package(tag: str, platform: str, binaries: Path, notes: Path, dist: Path) ->
 def release_files(tag: str) -> set[str]:
     return (platform_assets(tag) | symbol_assets(tag) | artifacts.ide_assets(tag)
             | artifacts.RELEASE_METADATA | set(artifacts.SBOMS)
-            | {f"kiana-vscode-{version(tag)}.vsix", "install.sh", "install.ps1"})
+            | {f"kiana-vscode-{version(tag)}.vsix", "install.sh", "install.ps1", cloud_asset(tag)})
 
 
 def expected_manifest(tag: str, sha: str, dist: Path) -> dict:

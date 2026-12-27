@@ -145,6 +145,10 @@ async fn dispatch_cloud_commands(
     None
 }
 
+async fn run_cloud_command(args: &[String], flags: GlobalFlags, output: &Output) -> i32 {
+    crate::cloud_cli::run(args, flags.ephemeral, flags.no_config, output).await
+}
+
 fn dispatch_protocol(args: &[String], output: &Output) -> i32 {
     crate::protocol_cli::run(&args[1..], &get_agent_dir(), output)
 }
@@ -205,6 +209,7 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
         );
     }
     match command {
+        Some("cloud") => Some(run_cloud_command(&args[1..], flags, &output).await),
         Some("sync") => Some(crate::sync_cli::run(
             &args[1..],
             flags.ephemeral,

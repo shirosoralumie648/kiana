@@ -11,6 +11,7 @@
     "console:check": "tsc -p tsconfig.console.json && npm run console:types:check",
     "console:types": "node scripts/console-types.mjs",
     "console:types:check": "node scripts/console-types.mjs --check",
+    "package": "node scripts/package.mjs",
     "test": "node --test --test-concurrency=1 test/*.test.mjs"
   },
   "devDependencies": {

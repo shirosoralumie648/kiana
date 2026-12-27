@@ -2,11 +2,13 @@
 
 import json
 import os
+from io import BytesIO
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,6 +22,38 @@ ROOT = Path(__file__).resolve().parents[1]
 TAG = "v0.1.0"
 SHA = "b" * 40
 REPO = "example/kiana"
+
+
+def write_cloud_archive(path: Path, version: str = "0.1.0") -> None:
+    top = path.name.removesuffix(".tar.gz")
+    contents = {
+        f"{top}/VERSION": f"{version}\n".encode(),
+        f"{top}/package.json": json.dumps({
+            "name": "kiana-cloud", "private": True, "type": "module", "version": version,
+            "scripts": {"deploy:setup": "node scripts/deploy.mjs", "doctor": "node scripts/doctor.mjs"},
+            "wranglerVersion": "4.176.0",
+        }).encode(),
+        f"{top}/wrangler.toml": b'name = "kiana-account"\nmain = "build/index.js"\n',
+        f"{top}/README.md": b"# kiana-cloud\n",
+        f"{top}/LICENSE": b"MIT License\n",
+        f"{top}/NOTICE": b"Attribution https://opencode.ai/\n",
+        f"{top}/build/index.js": b"export default {};\n",
+        f"{top}/build/index_bg.wasm": b"\0asm",
+        f"{top}/scripts/deploy.mjs": b"export {};\n",
+        f"{top}/scripts/doctor.mjs": b"export {};\n",
+        f"{top}/scripts/wrangler.mjs": b"export {};\n",
+        f"{top}/scripts/vapid.mjs": b"export {};\n",
+        f"{top}/scripts/node.mjs": b"export {};\n",
+        f"{top}/scripts/model-catalog.mjs": b"export {};\n",
+        f"{top}/web/index.html": b"<html></html>\n",
+        f"{top}/migrations/0001_init.sql": b"CREATE TABLE t (id TEXT);\n",
+    }
+    with tarfile.open(path, "w:gz") as archive:
+        for member, data in contents.items():
+            entry = tarfile.TarInfo(member)
+            entry.size = len(data)
+            entry.mode = 0o644
+            archive.addfile(entry, BytesIO(data))
 
 
 class MetadataTests(unittest.TestCase):
@@ -155,6 +189,7 @@ class DistributionTests(unittest.TestCase):
             package = checks.read_json(ROOT / "desktop/package.json")
             package["version"] = "0.1.0"
             out.writestr("extension/package.json", json.dumps(package))
+        write_cloud_archive(dist / checks.cloud_asset(TAG))
         for name in checks.SBOMS:
             sbom = checks.check_vsix(vsix) if name == checks.VSIX_SBOM else {
                 "bomFormat": "CycloneDX", "components": [{"name": "fixture"}],

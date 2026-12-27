@@ -674,6 +674,7 @@
     "cloud.error.invalid_response": "无法读取云端响应",
     "cloud.error.invalid_device_auth_response": "设备授权响应无效",
     "cloud.error.invalid_origin": "设备授权需要 HTTPS Worker 地址或本机回环 HTTP 地址",
+    "cloud.error.invalid_saved_origin": "已保存的账号服务地址无效：{{reason}}",
     "cloud.error.invalid_api_base_url": "KIANA_API_BASE_URL 无效",
     "cloud.error.invalid_path": "无效的云端路径",
     "cloud.error.client_build": "无法初始化云端连接",
@@ -703,6 +704,7 @@
     "cloud.next.invalid_response": "请稍后重试。",
     "cloud.next.invalid_device_auth_response": "请重新运行 kiana login --device-code。",
     "cloud.next.invalid_origin": "请填写 HTTPS 服务地址或本机回环地址。",
+    "cloud.next.invalid_saved_origin": "重新运行 kiana cloud deploy 保存有效地址，或删除已保存的地址文件后重试。",
     "cloud.next.invalid_api_base_url": "请检查 KIANA_API_BASE_URL。",
     "cloud.next.invalid_path": "请检查云端路径。",
     "cloud.next.client_build": "请检查网络后重试。",
@@ -719,6 +721,14 @@
     "cloud.context.create_dir": "无法创建设备凭据目录",
     "cloud.context.write": "设备凭据写入失败，请检查用户目录权限",
     "cloud.context.remove": "无法移除本机设备凭据",
-    "cloud.context.read": "无法读取设备凭据文件"
+    "cloud.context.read": "无法读取设备凭据文件",
+    "cloud.context.origin_create_dir": "无法创建账号服务地址目录",
+    "cloud.context.origin_write": "账号服务地址写入失败，请检查用户目录权限",
+    "cloud.context.origin_read": "无法读取账号服务地址文件",
+    "cloud.context.saved_origin_content": "需要 HTTPS Worker 地址或本机回环 HTTP 地址",
+    "cloud.context.saved_origin_format": "地址格式无法解析",
+    "cloud.context.saved_origin_permissions": "文件权限过宽或存在硬链接",
+    "cloud.context.saved_origin_file": "不是普通文件或文件过大",
+    "cloud.context.saved_origin_encoding": "不是 UTF-8 文本"
   }
 }

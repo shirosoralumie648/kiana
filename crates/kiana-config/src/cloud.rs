@@ -30,24 +30,136 @@ pub const CLOUD_PROVIDER: &str = "kiana";
 pub fn cloud_origin() -> Result<Option<String>, CloudError> {
     resolve_origin(
         get_api_base_url().as_deref(),
+        load_saved_origin(),
         option_env!("KIANA_DEFAULT_CLOUD_ORIGIN"),
         option_env!("KIANA_CLOUD_ORIGIN"),
     )
 }
 
 // Explicit runtime configuration wins. An invalid destination must never
-// silently fall through to a different issuer. Retain the old build flag for
-// distributions that already package a self-hosted Kiana service.
+// silently fall through to a different issuer. The origin saved by
+// `kiana cloud deploy` sits between the runtime override and the build-time
+// defaults. Retain the old build flag for distributions that already package
+// a self-hosted Kiana service.
 fn resolve_origin(
     runtime: Option<&str>,
+    saved: Result<Option<String>, CloudError>,
     packaged: Option<&str>,
     legacy: Option<&str>,
 ) -> Result<Option<String>, CloudError> {
-    runtime
-        .or_else(|| packaged.filter(|s| !s.is_empty()))
+    if let Some(runtime) = runtime {
+        return Ok(Some(validate_origin(runtime)?));
+    }
+    if let Some(saved) = saved? {
+        return Ok(Some(validate_origin(&saved)?));
+    }
+    packaged
+        .filter(|s| !s.is_empty())
         .or_else(|| legacy.filter(|s| !s.is_empty()))
         .map(validate_origin)
         .transpose()
+}
+
+fn saved_origin_path() -> PathBuf {
+    get_agent_dir().join("cloud-origin")
+}
+
+/// 保存自托管账号服务地址，供之后的 `kiana login` 和 `kiana devices` 使用。
+pub fn save_origin(origin: &str) -> Result<(), CloudError> {
+    save_origin_to(&saved_origin_path(), origin)
+}
+
+fn save_origin_to(path: &Path, origin: &str) -> Result<(), CloudError> {
+    let origin = validate_origin(origin)?;
+    let parent = path.parent().ok_or(CloudError::InvalidPath)?;
+    fs::create_dir_all(parent).map_err(|source| CloudError::Io {
+        context: "origin_create_dir",
+        path: parent.display().to_string(),
+        source,
+    })?;
+    write_atomic(
+        path,
+        format!("{origin}\n").as_bytes(),
+        AtomicWriteMode::Private,
+    )
+    .map_err(|source| CloudError::Io {
+        context: "origin_write",
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+fn load_saved_origin() -> Result<Option<String>, CloudError> {
+    load_saved_origin_from(&saved_origin_path())
+}
+
+// 文件不存在表示没有保存过地址；文件存在但读不了或内容不合法时必须报错，
+// 绝不能静默回落到编译期的默认地址。
+fn load_saved_origin_from(path: &Path) -> Result<Option<String>, CloudError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(CloudError::InvalidSavedOrigin { reason: "file" });
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(CloudError::Io {
+                context: "origin_read",
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|source| CloudError::Io {
+        context: "origin_read",
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err(CloudError::InvalidSavedOrigin { reason: "file" });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+            return Err(CloudError::InvalidSavedOrigin {
+                reason: "permissions",
+            });
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| CloudError::Io {
+            context: "origin_read",
+            path: path.display().to_string(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(CloudError::InvalidSavedOrigin { reason: "file" });
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| CloudError::InvalidSavedOrigin { reason: "encoding" })?;
+    validate_origin(text.trim_end_matches(['\r', '\n']))
+        .map(Some)
+        .map_err(saved_origin_error)
+}
+
+// 保存的地址来自本机文件，不是 KIANA_API_BASE_URL；报错时点明来源，避免误导。
+fn saved_origin_error(error: CloudError) -> CloudError {
+    match error {
+        CloudError::InvalidOrigin => CloudError::InvalidSavedOrigin { reason: "content" },
+        CloudError::InvalidApiBaseUrl => CloudError::InvalidSavedOrigin { reason: "format" },
+        other => other,
+    }
 }
 
 /// Only origins are allowed. In particular, a persisted account cannot be

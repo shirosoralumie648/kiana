@@ -41,6 +41,10 @@ pub(crate) fn describe(locale: Locale, error: &CloudError) -> String {
                 &[("context", &detail), ("path", path)],
             )
         }
+        CloudError::InvalidSavedOrigin { reason } => {
+            let detail = locale.text(&format!("cloud.context.saved_origin_{reason}"));
+            locale.format(&format!("cloud.error.{kind}"), &[("reason", &detail)])
+        }
         _ => locale.text(&format!("cloud.error.{kind}")),
     };
     format!("{message}\n{}", locale.text(&format!("cloud.next.{kind}")))
@@ -150,6 +154,17 @@ mod tests {
             .to_string();
             assert!(!text.contains(context), "{text}");
             assert!(text.contains("设备凭据"), "{text}");
+            assert!(text.contains("/tmp/x"), "{text}");
+        }
+        for context in ["origin_create_dir", "origin_write", "origin_read"] {
+            let text = CloudError::Io {
+                context,
+                path: "/tmp/x".into(),
+                source: io_error(),
+            }
+            .to_string();
+            assert!(!text.contains(context), "{text}");
+            assert!(text.contains("账号服务地址"), "{text}");
             assert!(text.contains("/tmp/x"), "{text}");
         }
     }

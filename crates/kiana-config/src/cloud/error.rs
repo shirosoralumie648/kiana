@@ -44,6 +44,8 @@ pub enum CloudError {
     InvalidDeviceAuthResponse,
     #[error("设备授权需要 HTTPS Worker 地址或本机回环 HTTP 地址")]
     InvalidOrigin,
+    #[error("已保存的账号服务地址无效：{}", saved_origin_reason(.reason))]
+    InvalidSavedOrigin { reason: &'static str },
     #[error("KIANA_API_BASE_URL 无效")]
     InvalidApiBaseUrl,
     #[error("无效的云端路径")]
@@ -79,6 +81,18 @@ pub enum CloudError {
     Message(String),
 }
 
+/// `InvalidSavedOrigin` 的 Display 文案：按原因给出可读的诊断。
+fn saved_origin_reason(reason: &str) -> &'static str {
+    match reason {
+        "content" => "需要 HTTPS Worker 地址或本机回环 HTTP 地址",
+        "format" => "地址格式无法解析",
+        "permissions" => "文件权限过宽或存在硬链接",
+        "file" => "不是普通文件或文件过大",
+        "encoding" => "不是 UTF-8 文本",
+        _ => "未知原因",
+    }
+}
+
 /// `Io` 的 Display 文案：按调用点给出可读的中文诊断，不把内部 context 名露给用户。
 fn io_message(context: &str) -> &'static str {
     match context {
@@ -86,6 +100,9 @@ fn io_message(context: &str) -> &'static str {
         "write" => "设备凭据写入失败，请检查用户目录权限",
         "remove" => "无法移除本机设备凭据",
         "read" => "无法读取设备凭据文件",
+        "origin_create_dir" => "无法创建账号服务地址目录",
+        "origin_write" => "账号服务地址写入失败，请检查用户目录权限",
+        "origin_read" => "无法读取账号服务地址文件",
         _ => "设备凭据读写失败",
     }
 }
@@ -110,6 +127,7 @@ impl CloudError {
             Self::InvalidResponse(_) => "invalid_response",
             Self::InvalidDeviceAuthResponse => "invalid_device_auth_response",
             Self::InvalidOrigin => "invalid_origin",
+            Self::InvalidSavedOrigin { .. } => "invalid_saved_origin",
             Self::InvalidApiBaseUrl => "invalid_api_base_url",
             Self::InvalidPath => "invalid_path",
             Self::ClientBuild(_) => "client_build",

@@ -116,7 +116,7 @@ class WorkspaceCoverageTests(unittest.TestCase):
                 self.assertNotIn("desktop/src-tauri", workflow)
                 self.assertNotIn("desktop/ui/", workflow)
         release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("needs: [prepare, build, desktop, ide]", release_workflow)
+        self.assertIn("needs: [prepare, build, desktop, ide, cloud]", release_workflow)
         self.assertIn("uses: ./.github/workflows/ide.yml", release_workflow)
         self.assertIn("pattern: kiana-ide-package-*", release_workflow)
         self.assertEqual(release_workflow.count("name: release-vscode"), 2)

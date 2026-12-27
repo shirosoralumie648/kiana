@@ -37,6 +37,7 @@
   {app} auth device-code          Sign in using a device code
   {app} login --device-code       Alias for device authorization
   {app} devices <command>         List devices, inspect usage, revoke, or sign out
+  {app} cloud deploy              Deploy the Kiana account service to Cloudflare
   {app} backup <command>          Check, run, or restore backups and manage recovery keys
   {app} telemetry show|clear      Inspect or discard pending product telemetry
   {app} daemon [--executor|status|pause|resume|stop]  Manage this device executor
