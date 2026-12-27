@@ -422,7 +422,7 @@ pub fn add_mcp_entry(
         return;
     }
 
-    let sanitized_value = Value::Object(fields.sanitized);
+    let sanitized_value = Value::Object(fields.sanitized.clone());
     if let Err(error) = kiana_core::mcp_servers::validate_mcp_server_config(name, &sanitized_value)
     {
         let is_sse = raw_map
