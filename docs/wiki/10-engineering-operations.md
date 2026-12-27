@@ -234,7 +234,7 @@ cargo check --locked -p <crate>
 cargo nextest run --locked -p <crate> --profile ci
 cargo test --locked --doc -p <crate>
 cargo fmt --all --check
-cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
+CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --lib --bins --no-deps --keep-going
 ```
 
 改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。新增测试文件要挂进入口，见[测试放在哪里](12-validation.md#测试放在哪里怎么只跑一个)。只有一个工作树时，可以用 `CARGO_TARGET_DIR` 把构建结果放到单独的盘。有几个工作树时不要设，它们会用到彼此的旧代码。
@@ -358,7 +358,8 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
 - 工作流文件由 `gate-contract` 里的 actionlint、zizmor 和推送前的 `scripts/check_workflows.py` 检查，工具固定版本；规则见[规则表](maintainer/rules.md) R30。
-- CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。Windows 和 macOS 的检查也跑与 Linux 相同的 workspace clippy（`cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings`）。
+- CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。Windows 和 macOS 的检查也跑与 Linux 相同的 workspace clippy（`CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --lib --bins --no-deps --keep-going`，一次列出所有 crate 的告警）。
+- 前一步失败，后面的照样跑，一轮就能看到所有问题。只有全部通过才写 G0 记录。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
 
@@ -395,7 +396,7 @@ python3 -m unittest discover -s evals/tools -p 'test_*.py'
 
 PR 上还有两条，让 Agent 开很多 PR 时也不用排半天队（2026-12-26 用户同意）：
 
-- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着查格式、跑 clippy、编译全部代码和测试。有一步不过，后面的测试、Windows、Mac 和安装包任务都不启动。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
+- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着编译全部代码和测试。编不过，后面的测试、Windows、Mac 和安装包任务都不启动。格式和 clippy 不过不拦测试，和测试结果在同一轮里报出来。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
 - **Mac 和 Windows 安装包看改动再跑**：账号同时只能用 5 台 Mac，一个 PR 全跑要占 78 分钟。
 
 | 任务 | PR 改到什么才跑 |

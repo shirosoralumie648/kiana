@@ -49,7 +49,6 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.99.1"
-          components: rustfmt, clippy
       - if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -61,10 +60,8 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
-          cargo check --locked --workspace --all-targets
+        # Format and clippy findings do not stop the tests: verify reports them in the same round.
+        run: cargo check --locked --workspace --all-targets --keep-going
 
   gate-contract:
     runs-on: ubuntu-24.04
@@ -262,9 +259,12 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
+      # Each step below still runs after an earlier one failed, so one round shows every problem.
+      # The gate record at the end has no such condition and is only written when all of them passed.
       # A test that cannot find its tool returns early and counts as passed. Install them all,
       # and let scripts/check_quiet_skips.py report the ones that still skip.
       - name: Install the tools that tests look for
+        id: tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fd-find ripgrep bubblewrap poppler-utils openssh-server
@@ -281,30 +281,39 @@ jobs:
           set -o pipefail
           cargo fmt --all --check 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/format.log
       - name: Clippy check (workspace libraries and binaries)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        env:
+          # Unlike "-- -D warnings", this lists the findings of every crate instead of stopping at the first one.
+          CARGO_BUILD_WARNINGS: deny
         run: |
           set -o pipefail
-          cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings 2>&1 \
+          cargo clippy --locked --workspace --lib --bins --no-deps --keep-going 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/clippy.log
       - name: Compile the workspace and all test targets
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
-          cargo check --locked --workspace --all-targets 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/check.log
+          cargo check --locked --workspace --all-targets --keep-going 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/check.log
       - name: Build workspace Rust documentation with warnings denied
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps 2>&1 \
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --keep-going 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/rustdoc.log
       - name: Test workspace Rust documentation examples
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
           cargo test --locked --doc --workspace 2>&1 | tee artifacts/gates/kiana-v1/evidence/CI/doctest.log
       - name: Build the programs that tests start
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
           { cargo build --locked -p kiana-env && cargo build --locked -p kiana-codemode --example worker_process_exit && cargo build --locked -p kiana-coding-agent --bin kiana; } 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/env-build.log
           printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
       - name: Workspace unit tests (all 29 crates)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
           unset NO_COLOR
@@ -312,6 +321,7 @@ jobs:
             | tee artifacts/gates/kiana-v1/evidence/CI/nextest-lib.log
           python3 -B scripts/check_quiet_skips.py target/nextest/ci/junit.xml
       - name: Workspace integration tests (all 29 crates)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         id: workspace
         run: |
           set -o pipefail
@@ -331,23 +341,27 @@ jobs:
           python3 -B scripts/release_ci.py metrics artifacts/gates/kiana-v1
           python3 -B scripts/check_quiet_skips.py artifacts/gates/kiana-v1/evidence/CI/nextest.xml
       - name: Prune workspace test executables
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           find target/debug/deps -maxdepth 1 -type f -executable \
             ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' -delete
           df -h .
       - name: Check the non-macOS Seatbelt test gate
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
           unset NO_COLOR
           cargo nextest run --locked -p kiana-sandbox --test seatbelt_live --no-tests=pass 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/seatbelt-gate.log
       - name: Product smoke E2E (real binary + local mock provider)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
           unset NO_COLOR
           cargo test --locked -p kiana-coding-agent --test product_e2e -- --test-threads=2 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/product-e2e.log
       - name: Exercise provider sign-in and Agent / Work switching in a PTY
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           set -o pipefail
           unset NO_COLOR
@@ -367,9 +381,9 @@ jobs:
           VERIFY_COMMAND: >-
             export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 TERM=xterm-256color COLORTERM=truecolor &&
             cargo fmt --all --check &&
-            cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings &&
-            cargo check --locked --workspace --all-targets &&
-            RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps &&
+            CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --lib --bins --no-deps --keep-going &&
+            cargo check --locked --workspace --all-targets --keep-going &&
+            RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --keep-going &&
             cargo test --locked --doc --workspace &&
             cargo build --locked -p kiana-env &&
             cargo build --locked -p kiana-codemode --example worker_process_exit &&
@@ -444,21 +458,28 @@ jobs:
         with:
           tool: nextest
       - name: Run workspace clippy
-        run: cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --locked --workspace --lib --bins --no-deps --keep-going
       - name: Install search tools
+        if: ${{ !cancelled() }}
         run: choco install fd ripgrep --yes --no-progress
       - name: Compile workspace binaries
+        if: ${{ !cancelled() }}
         run: cargo check --locked --workspace --bins
       - name: Build kiana-env daemon
+        if: ${{ !cancelled() }}
         run: |
           cargo build --locked -p kiana-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $daemon = Join-Path $env:GITHUB_WORKSPACE "target/debug/kiana-env.exe"
           "KIANA_ENV_DAEMON=$daemon" >> $env:GITHUB_ENV
       - name: Run tools, memory, and sandbox tests
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p kiana-tools -p kiana-memory -p kiana-sandbox --profile ci
 
       - name: Verify PowerShell installers against the signed and legacy fixtures
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p kiana-coding-agent --test install_scripts --run-ignored all --profile ci
 
   verify-seatbelt-macos:
@@ -480,13 +501,18 @@ jobs:
         with:
           tool: nextest
       - name: Run workspace clippy
-        run: cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --locked --workspace --lib --bins --no-deps --keep-going
       - name: Run live Seatbelt tests
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p kiana-sandbox --test seatbelt_live
       - name: Run sandbox and configuration tests
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p kiana-sandbox -p kiana-config
 
       - name: Reinstall and verify the Unix archives on macOS
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p kiana-coding-agent --test install_scripts --profile ci
 
   desktop:
@@ -558,6 +584,7 @@ jobs:
         with:
           tool: nextest
       - name: Build the Kiana CLI for SDK tests
+        id: cli
         run: |
           cargo build --locked -p kiana-coding-agent --bin kiana
           kiana_bin="$GITHUB_WORKSPACE/target/debug/kiana"
@@ -568,11 +595,13 @@ jobs:
           KIANA_TEST_BIN="$KIANA_BIN" cargo nextest run --locked -p kiana-server --test suite_server \
             --run-ignored ignored-only --profile ci --test-threads 1 --status-level all --retries 0 --no-tests=fail
       - name: Exercise every script, including both native terminals and the model gateway
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         run: |
           python3 -c 'import tomllib'
           KIANA_TEST_BIN="$KIANA_BIN" python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       # Playwright comes from the cloud lockfile and drives the Chrome that the image ships.
       - name: Exercise Work and its web pages against the compiled CLI
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         run: |
           npm ci --prefix cloud --ignore-scripts --no-fund --no-audit
           export KIANA_TEST_BIN="$KIANA_BIN" KIANA_CHROME="$(command -v google-chrome)"
@@ -582,9 +611,12 @@ jobs:
           ls scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
             | xargs node --test --test-concurrency=2
       - name: Build and test the TypeScript SDK
+        id: ts-sdk
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         working-directory: sdks/typescript
         run: npm ci && npm run build && npm test
       - name: Verify the TypeScript SDK from a clean consumer project
+        if: ${{ !cancelled() && steps.ts-sdk.outcome == 'success' }}
         working-directory: sdks/typescript
         run: |
           set -euo pipefail
@@ -603,12 +635,15 @@ jobs:
           JS
       # Exercise the lowest supported SDK version independently of the release tooling.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         with:
           python-version: "3.10"
       - name: Test the Python SDK
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         working-directory: sdks/python
         run: python3 -m unittest discover -s tests -v
       - name: Test the Rust SDK against the compiled CLI
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         run: cargo nextest run -p kiana-coding-agent --test sdk_real_binary_e2e --locked --profile ci
 
   supply-chain-audit:

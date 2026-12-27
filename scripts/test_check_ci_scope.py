@@ -211,10 +211,13 @@ class Workflows(unittest.TestCase):
         compile_step = next(step for step in steps if "cargo check" in step)
         only = "if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'"
         self.assertIn(only, compile_step)
-        # The same commands as verify, so what passes here does not fail there for style.
-        for command in re.findall(r"cargo (?:fmt|clippy|check) .+", compile_step):
+        # Only code that does not compile stops the other jobs. verify reports format and clippy findings
+        # next to the test results, so one round shows them all.
+        self.assertEqual(re.findall(r"cargo (\w+)", compile_step.split("run:", 1)[1]), ["check"])
+        for command in re.findall(r"run: (cargo check .+)", compile_step):
             self.assertIn(command, jobs["verify"])
-        self.assertEqual(len(re.findall(r"cargo \w+", compile_step)), 3)
+        for command in ("cargo fmt --all --check", "cargo clippy --locked --workspace"):
+            self.assertIn(command, jobs["verify"])
         self.assertEqual(steps.index(compile_step), len(steps) - 1)
 
     def test_every_listed_file_exists_and_can_be_skipped(self):

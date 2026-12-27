@@ -76,6 +76,7 @@ class WorkspaceCoverageTests(unittest.TestCase):
         verify = commands.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
         clippy_runs = re.findall(r"cargo clippy(.*?)--no-deps", verify, re.S)
         self.assertEqual(len(clippy_runs), 2)
+        self.assertEqual(len(re.findall(r"CARGO_BUILD_WARNINGS(?:: |=)deny", verify)), 2, "clippy 的告警要算失败")
         for run in clippy_runs:
             if "--workspace" in run:
                 continue
@@ -104,6 +105,19 @@ class WorkspaceCoverageTests(unittest.TestCase):
         self.assertIn("python3 scripts/check_cpo_redlines.py --strict", workflow)
         self.assertIn("cargo deny check advisories licenses bans sources", workflow)
         self.assertIn("run: cargo audit", workflow)
+
+    def test_one_round_reports_every_problem_but_certifies_only_a_clean_run(self):
+        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
+        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
+        steps = {step.split("\n", 1)[0]: step for step in re.split(r"\n      - (?:name: )?", verify)[1:]}
+        checks = [name for name, step in steps.items() if "| tee artifacts/gates/kiana-v1/evidence" in step.replace("\\\n", " ")
+                  or "cargo " in step.split("VERIFY_COMMAND", 1)[0]]
+        self.assertGreater(len(checks), 8)
+        for name in checks:
+            if name != "Format check":
+                self.assertIn("if: ${{ !cancelled() && ", steps[name], f"前一步失败时“{name}”不会跑")
+        for name in ("Write a CI-bound gate record (G0)", "Verify the G0 certification and recompute results as the tag workflow will"):
+            self.assertNotIn("        if: ", steps[name], f"有检查没过时也会写“{name}”")
 
     def test_ci_and_release_verify_the_packaged_extension(self):
         for file in ("gate-check.yml", "release.yml"):

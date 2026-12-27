@@ -10,7 +10,7 @@
 #   仓库没有打开这个 lint，阈值写了也不起作用。
 #
 # 只保留默认开启、会实际报错的设置：disallowed-methods 由 style 组的
-# clippy::disallowed_methods（warn-by-default）消费，CI 的 -D warnings 会把它变成错误。
+# clippy::disallowed_methods（warn-by-default）消费，CI 把告警算作失败。
 disallowed-methods = [
     { path = "serde_json::to_string", reason = "Use kiana-json for stable JSON serialization (AGENTS.md, rule R01)." },
     { path = "serde_json::to_string_pretty", reason = "Use kiana-json for stable JSON serialization (AGENTS.md, rule R01)." },

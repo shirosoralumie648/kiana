@@ -618,7 +618,7 @@ Work 命令与协议方法的回归脚本读取[Work 命令映射与交互验收
 ```bash
 cargo fmt --all --check
 cargo check --locked --workspace --all-targets
-cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
+CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --lib --bins --no-deps --keep-going
 python3 scripts/check_architecture.py
 python3 scripts/check_cpo_redlines.py --strict
 python3 scripts/check_wasm_portability.py --strict-all

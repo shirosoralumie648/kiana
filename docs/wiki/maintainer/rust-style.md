@@ -10,7 +10,7 @@
 
 ## 容易出事的调用（`clippy.toml`）
 
-根目录 `clippy.toml` 的 `disallowed-methods` 禁用下面五类写法，CI 的 Clippy 带 `-D warnings` 直接报错。`precheck.py --fast` 不跑 Clippy，本地以 `scripts/check_*` 和 CI 为准；需要按 crate 分批开关时等 #514 的 workspace lints，当前配置全局生效。
+根目录 `clippy.toml` 的 `disallowed-methods` 禁用下面五类写法，CI 的 Clippy 把告警算作失败，直接报错。`precheck.py --fast` 不跑 Clippy，本地以 `scripts/check_*` 和 CI 为准；需要按 crate 分批开关时等 #514 的 workspace lints，当前配置全局生效。
 
 - 写文件：用 `kiana_core::atomic_file::write_atomic`（及 `write_atomic_with`/`replace_atomic_with`），不用 `std::fs::write`；需要保留非原子语义或入口依赖不满足时写函数级 `#[expect(clippy::disallowed_methods, reason = "...")]`。
 - 起进程：用 `kiana_core::child_process::spawn_process`/`spawn_process_sync`/`spawn_process_sync_bytes` 或 `kiana_core::exec::exec_command`，不用 `std::process::Command::new` 与 `tokio::process::Command::new`；不依赖 `kiana-core` 的 crate 保留 `Command` 并逐函数写 `expect`，reason 说明环境清理、stdio 或进程组语义为何不能换入口。

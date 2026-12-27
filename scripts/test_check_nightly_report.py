@@ -668,13 +668,13 @@ class WorkflowTests(unittest.TestCase):
 
     def test_windows_and_macos_run_same_clippy_as_linux(self):
         text = (WORKFLOWS / "gate-check.yml").read_text(encoding="utf-8")
-        command = "cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings"
+        command = "cargo clippy --locked --workspace --lib --bins --no-deps --keep-going"
         for job, key in (("check-windows", "kiana-windows"), ("verify-seatbelt-macos", "kiana-macos")):
             body = self.job(text, job)
             self.assertIn('toolchain: "1.99.1"', body)
             self.assertIn("components: clippy", body)
             self.assertIn(f"shared-key: {key}", body)
-            self.assertIn(f"run: {command}", body)
+            self.assertIn(f"env:\n          CARGO_BUILD_WARNINGS: deny\n        run: {command}", body)
             self.assertLess(body.index(f"run: {command}"), body.index("cargo nextest run"))
 
     def test_nightly_workflow_contract(self):
