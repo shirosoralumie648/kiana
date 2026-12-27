@@ -292,6 +292,8 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 
 `cargo audit` 独立检查全部锁定依赖。当前 [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) 与 [chrono-tz](https://rustsec.org/advisories/RUSTSEC-2026-0555.html) 的停维护通知没有可直接升级的修复版本。[`deny.toml`](../../deny.toml) 仅对这两条通知设置到 2027-03-01 的例外。迁移前核对持久时间戳、定时任务与夏令时切换。漏洞公告和撤回版本照常阻止发布。审计仍可报告间接依赖的停维护或不健全性警告，随版本逐项评估。
 
+[`deny.toml`](../../deny.toml) 的 `[bans]` 把 `multiple-versions` 设为 `deny`：新增依赖带入重复版本时，`supply-chain-audit` 会失败并打印依赖链。当前的重复版本以精确版本列在 `[bans] skip` / `skip-tree` 例外里，每条 `reason` 写明带入方；上游升级去掉重复版本后，`cargo deny check bans` 会提示未匹配的例外，届时删掉对应条目。
+
 ## 兼容性责任矩阵
 
 | 数据或接口 | 兼容性所有者 | 升级要求 |
