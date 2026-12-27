@@ -1798,6 +1798,29 @@ fn foreground_bash_shell_and_children_die_when_kiana_parent_is_killed() {
     );
 }
 
+/// 看着主进程的小任务不算用户命令的后台任务，否则命令里单写一个 `wait` 会永远等下去。
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bare_wait_only_waits_for_the_commands_own_jobs() {
+    use kiana_tools::bash_executor::execute_bash_with_operations;
+
+    let temp = TempDir::new().expect("temp");
+    let operations = create_local_bash_operations(None);
+    let cwd = temp.path().to_string_lossy();
+    let run = execute_bash_with_operations(
+        "sleep 0.1 & sleep 0.2 & wait; echo \"jobs=[$(jobs)]\"; exit 7",
+        &cwd,
+        &*operations,
+        None,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("`wait` 没有返回")
+        .unwrap();
+    assert_eq!(result.exit_code, Some(7));
+    assert!(result.output.contains("jobs=[]"), "{}", result.output);
+}
+
 #[cfg(unix)]
 #[test]
 fn background_bash_shell_survives_kiana_parent_exit() {
