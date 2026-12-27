@@ -36,6 +36,9 @@ BASELINE_PATH = ".config/arch-ratchet.json"
 STALE_SLACK_LINES = 100
 STALE_SLACK_RATIO_NUM = 11
 STALE_SLACK_RATIO_DEN = 10
+MAX_TEST_LINES = 2000
+TEST_BASELINE_PATH = ".config/test-length-ratchet.json"
+TEST_PATTERNS = ("crates/*/tests/**/*.rs", "crates/*/src/**/tests.rs")
 DIRTY_DIRECTORIES = {".git", ".aws", ".codex", ".agents"}
 
 EXEMPTION = re.compile(r"^//[ \t]*@arch-exempt:[ \t]*(data-table|serde-display)(?=\s|$)")
@@ -267,6 +270,46 @@ def check_ratchet(root: Path, files: list[RustFile], mode: str | None) -> dict:
         data_table_exempt_files=len(exempt_files),
         data_table_prod_lines=sum(source.metrics["prod_lines"] for source in exempt_files),
     )
+
+
+def read_test_baseline(path: Path) -> dict[str, int]:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(entries, dict) or any(
+        not isinstance(name, str) or type(limit) is not int or limit < 0
+        for name, limit in entries.items()
+    ):
+        raise ValueError(f"{TEST_BASELINE_PATH} must contain an object of line counts keyed by test file path")
+    return entries
+
+
+def write_test_baseline(path: Path, entries: dict[str, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+
+def check_test_length(root: Path, files: list[RustFile], mode: str | None) -> dict:
+    path = root / TEST_BASELINE_PATH
+    baseline = {} if mode == "init" else read_test_baseline(path)
+    errors = []
+    next_baseline = {}
+    for source in files:
+        if mode == "init":
+            if source.line_count > MAX_TEST_LINES:
+                next_baseline[source.path] = source.line_count
+            continue
+        limit = baseline.get(source.path, MAX_TEST_LINES)
+        if source.line_count > limit:
+            errors.append(
+                f"{source.path}: 测试文件 {source.line_count} 行，超过上限 {limit} 行"
+                f"（新测试文件上限 {MAX_TEST_LINES} 行，已有文件只许变短）"
+            )
+    if mode == "init":
+        write_test_baseline(path, next_baseline)
+        baseline = next_baseline
+    return result(errors, scanned_files=len(files), baseline_entries=len(baseline))
 
 
 def check_serde(files: list[RustFile]) -> list[str]:
@@ -1013,19 +1056,23 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init-ratchet", dest="mode", action="store_const", const="init")
     mode.add_argument("--update-ratchet", dest="mode", action="store_const", const="update")
-    names = ("ratchet", "dag", "serde", "docs", "hygiene")
+    parser.add_argument("--init-test-ratchet", dest="test_mode", action="store_const", const="init")
+    names = ("ratchet", "dag", "serde", "docs", "hygiene", "test_length")
     for name in names:
-        parser.add_argument(f"--check-{name}", dest="checks", action="append_const", const=name)
+        parser.add_argument(f"--check-{name.replace('_', '-')}", dest="checks", action="append_const", const=name)
     args = parser.parse_args()
     root = args.root.resolve()
     if not root.is_dir():
         parser.error(f"--root is not a directory: {root}")
 
-    selected = set(args.checks or (() if args.mode else names))
+    selected = set(args.checks or (() if args.mode or args.test_mode else names))
     if args.mode:
         selected.add("ratchet")
+    if args.test_mode:
+        selected.add("test_length")
     source_patterns = ("crates/*/src/**/*.rs", "desktop/**/src/**/*.rs")
     src = rust_files(root, source_patterns) if selected & {"hygiene", "ratchet", "serde"} else []
+    test_files = rust_files(root, TEST_PATTERNS) if "test_length" in selected else []
     checks = {
         "ratchet": lambda: check_ratchet(root, src, args.mode),
         "dag": lambda: check_dag(root, rust_files(root, (
@@ -1034,6 +1081,7 @@ def main() -> int:
         "serde": lambda: result(check_serde(src), scanned_files=len(src)),
         "docs": lambda: result(check_docs(root)),
         "hygiene": lambda: result(check_hygiene(root, src), scanned_files=len(src)),
+        "test_length": lambda: check_test_length(root, test_files, args.test_mode),
     }
     results = {}
     for name, run in checks.items():

@@ -34,6 +34,7 @@ insta = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
 tokio-util = { workspace = true }
+pretty_assertions = { workspace = true }
 
 [[test]]
 name = "suite_export"

@@ -203,6 +203,7 @@ libm = { version = "=0.2.16", default-features = false, features = ["arch"] }
 
 # testing -------------------------------------------------------------------
 insta = "=1.43.2"
+pretty_assertions = "=1.4.1"
 wiremock = "=0.6.5"
 proptest = "=1.12.0"
 rustls = { version = "=0.23.46", default-features = false }

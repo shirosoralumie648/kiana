@@ -12,6 +12,7 @@ use kiana_ai::types::{
     ImagesStopReason, Model, ModelType, StopReason, ToolCall, ToolCallKind, UserAgentMode,
     require_chat,
 };
+use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
 fn minimal_assistant() -> AssistantMessage {

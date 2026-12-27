@@ -418,6 +418,8 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 - 测试要重新启动自己时，用 `test_name!("测试名")` 取全名。写旧名字会匹配不到任何测试，而程序照样返回成功。
 - CI 用 `cargo nextest`，每条测试一个进程。普通 `cargo test` 里它们共用主题、模型接口登记表这些整个进程只有一份的东西，同时跑会互相影响。跑 `kiana-session`、`kiana-tui`、`kiana-extensions` 时加 `-- --test-threads=1`。
 - 会改掉整个进程的状态、又不还原的测试单独编成程序，要单独跑的也是。名单和原因在 [check_tests_wired.py](../../scripts/check_tests_wired.py) 的 `ALONE`，跑它们用 `--test 文件名`。
+- 大结构、长文本断言用 `pretty_assertions::assert_eq`（不要全量替换）：在所在模块顶部写 `use pretty_assertions::assert_eq;`（嵌套 `mod` 内要各自 `use` 或 `use super::assert_eq;`），对应 crate 的 `[dev-dependencies]` 写 `pretty_assertions = { workspace = true }`，失败时能直接看出两边差异。
+- 单个测试文件（`crates/*/tests/**/*.rs`、`crates/*/src/**/tests.rs`）不超过 2000 行；已超的旧文件列在 `.config/test-length-ratchet.json` 里，只许变短。`python3 -B scripts/check_architecture.py --check-test-length` 检查。
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
 

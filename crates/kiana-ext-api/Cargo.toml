@@ -29,5 +29,8 @@ kiana-session-core = { workspace = true }
 kiana-config = { workspace = true }
 kiana-core = { workspace = true }
 
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+
 [[test]]
 name = "suite"

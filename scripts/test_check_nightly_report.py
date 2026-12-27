@@ -402,6 +402,7 @@ class ReportCase(TempCase):
             results = {
                 "windows": {"result": "success", "outputs": {"artifact": "yes"}},
                 "macos": {"result": "success", "outputs": {"artifact": "yes"}},
+                "snapshots": {"result": "success", "outputs": {}},
             }
         env = {
             "GITHUB_REPOSITORY": "owner/repo",
@@ -448,7 +449,70 @@ class ReportCase(TempCase):
         ])
         self.assertIn("变绿", writes[0][2]["body"])
         self.assertEqual(writes[1][2]["state"], "closed")
+        self.assertIn("- 未引用快照：通过", step)
         self.assert_no_gate_red()
+
+    def test_snapshots_failure_creates_red_issue(self):
+        self.write_summary("nightly-windows", "windows")
+        self.write_summary("nightly-macos", "macos")
+        results = {
+            "windows": {"result": "success", "outputs": {"artifact": "yes"}},
+            "macos": {"result": "success", "outputs": {"artifact": "yes"}},
+            "snapshots": {"result": "failure", "outputs": {}},
+        }
+        self.assertEqual(self.run_report(results=results), 0)
+        step = self.step_text()
+        self.assertIn("- 未引用快照：失败", step)
+        self.assertIn("未引用快照检查失败", step)
+        created = [call for call in self.writes() if call[:2] == ("POST", "issues")]
+        self.assertEqual(len(created), 1)
+        body = created[0][2]["body"]
+        self.assertIn("未引用快照 失败", body)
+        self.assertIn("未引用快照检查失败", body)
+        self.assertIn("| 未引用快照 | 失败 |", body)
+        for call in self.writes():
+            self.assertNotIn("state", call[2] or {})
+        self.assert_no_gate_red()
+
+    def test_snapshots_failure_updates_open_issue(self):
+        self.write_summary("nightly-windows", "windows")
+        self.write_summary("nightly-macos", "macos")
+        self.issues = [{"number": 5, "body": "<!-- nightly-red run=6 -->"}]
+        results = {
+            "windows": {"result": "success", "outputs": {"artifact": "yes"}},
+            "macos": {"result": "success", "outputs": {"artifact": "yes"}},
+            "snapshots": {"result": "failure", "outputs": {}},
+        }
+        self.assertEqual(self.run_report(results=results, run_number="7"), 0)
+        writes = self.writes()
+        self.assertEqual([call[:2] for call in writes], [("PATCH", "issues/5")])
+        self.assertIn("未引用快照", writes[0][2]["body"])
+        self.assertNotIn("state", writes[0][2])
+
+    def test_snapshots_cancelled_is_unknown_and_does_not_close(self):
+        self.write_summary("nightly-windows", "windows")
+        self.write_summary("nightly-macos", "macos")
+        self.issues = [{"number": 5, "body": "<!-- nightly-red run=6 -->"}]
+        results = {
+            "windows": {"result": "success", "outputs": {"artifact": "yes"}},
+            "macos": {"result": "success", "outputs": {"artifact": "yes"}},
+            "snapshots": {"result": "cancelled", "outputs": {}},
+        }
+        self.assertEqual(self.run_report(results=results, run_number="7"), 0)
+        self.assertEqual(self.writes(), [])
+        self.assertIn("- 未引用快照：未完成", self.step_text())
+
+    def test_missing_snapshots_job_is_unknown_and_does_not_close(self):
+        self.write_summary("nightly-windows", "windows")
+        self.write_summary("nightly-macos", "macos")
+        self.issues = [{"number": 5, "body": "<!-- nightly-red run=6 -->"}]
+        results = {
+            "windows": {"result": "success", "outputs": {"artifact": "yes"}},
+            "macos": {"result": "success", "outputs": {"artifact": "yes"}},
+        }
+        self.assertEqual(self.run_report(results=results, run_number="7"), 0)
+        self.assertEqual(self.writes(), [])
+        self.assertIn("- 未引用快照：未完成", self.step_text())
 
     def test_green_without_issue_does_nothing(self):
         self.write_summary("nightly-windows", "windows")
@@ -739,8 +803,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("python3 -B scripts/nightly_report.py check --summary nightly-summary.json", macos)
         self.assertIn("name: nightly-macos", macos)
         self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", macos)
+        snapshots = self.job(text, "snapshots")
+        self.assertIn("runs-on: ubuntu-24.04", snapshots)
+        self.assertIn("timeout-minutes: 120", snapshots)
+        self.assertIn("ref: dev", snapshots)
+        self.assertIn("persist-credentials: false", snapshots)
+        self.assertIn('python-version: "3.12"', snapshots)
+        self.assertIn('toolchain: "1.99.1"', snapshots)
+        self.assertIn("shared-key: kiana-nightly-snapshots", snapshots)
+        self.assertIn("cargo build --locked -p kiana-env", snapshots)
+        self.assertIn("cargo build --locked -p kiana-codemode --example worker_process_exit", snapshots)
+        self.assertIn("KIANA_ENV_DAEMON", snapshots)
+        self.assertIn("cargo install cargo-insta --version 1.49.0 --locked", snapshots)
+        self.assertIn(
+            "cargo insta test --workspace --unreferenced=reject --check --test-runner nextest",
+            snapshots,
+        )
         report = self.job(text, "report")
-        self.assertIn("needs: [windows, macos]", report)
+        self.assertIn("needs: [windows, macos, snapshots]", report)
         self.assertIn("if: ${{ !cancelled() }}", report)
         self.assertIn("runs-on: ubuntu-24.04", report)
         self.assertIn("timeout-minutes: 10", report)
