@@ -170,6 +170,16 @@
         "command": "kiana.reviewMenu",
         "title": "打开改动审查菜单",
         "category": "Kiana"
+      },
+      {
+        "command": "kiana.rules",
+        "title": "查看项目规则",
+        "category": "Kiana"
+      },
+      {
+        "command": "kiana.saveRule",
+        "title": "把这条要求存成规则",
+        "category": "Kiana"
       }
     ],
     "keybindings": [

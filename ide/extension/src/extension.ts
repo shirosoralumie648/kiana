@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Activity } from './editor';
 import { Project } from './project';
+import { openRules, saveRuleFromConversation } from './rules';
 
 const command = vscode.commands.executeCommand;
 const focus = () => command('kiana.chat.focus');
@@ -53,6 +54,8 @@ export class Panel implements vscode.WebviewViewProvider {
       }),
       register('agentTerminal', (p) => p.newTerminal(false)),
       register('projectEnvironment', (p) => p.environmentMenu()),
+      register('rules', (p) => openRules(p)),
+      register('saveRule', (p) => saveRuleFromConversation(p)),
       register('workTerminal', (p) => p.newTerminal(true)),
       register('hunk', (p, scope, ...args) => {
         if (p.scope === scope) return p.hunk(...args);

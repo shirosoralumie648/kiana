@@ -144,6 +144,17 @@ export type ProjectEnvironment = {
   envrc_present: boolean;
   envrc_preview?: string | null;
 };
+export type RuleOrigin = 'project' | 'global' | 'claude';
+export type RuleInfo = {
+  path: string;
+  origin: RuleOrigin;
+  patterns: string[];
+  eager: boolean;
+  bytes: number;
+};
+export type RuleDiagnostic = { file: string; line: number | null; message: string };
+export type RuleList = { rules: RuleInfo[]; diagnostics: RuleDiagnostic[] };
+export type SavedRule = { path: string; etag: string };
 export type Approval = {
   approval_id: string;
   decision_seq: number;
@@ -942,6 +953,12 @@ export class Host {
   async project<T>(route: string, body?: object): Promise<T> {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     return (await (await this.request('/api/v1/spaces/' + this.space + '/' + route, body)).json()) as T;
+  }
+  rules() {
+    return this.project<RuleList>('rules');
+  }
+  saveRule(request: { name: string; content: string; paths: string[] }) {
+    return this.project<SavedRule>('rules', request);
   }
   async environment(cwd = '') {
     if (!this.space) throw new HostError('E_UNAVAILABLE');

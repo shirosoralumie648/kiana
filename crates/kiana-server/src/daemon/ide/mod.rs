@@ -11,6 +11,7 @@ mod paths;
 pub(super) mod relations_api;
 mod replace;
 mod review;
+pub(super) mod rules_api;
 mod search;
 mod space;
 pub(in crate::daemon) mod tool_paths;
@@ -43,6 +44,7 @@ pub(crate) struct Ide {
     spaces: RwLock<BTreeMap<String, Arc<Space>>>,
     mutation: RwLock<()>,
     watch: Option<(EventFeed, CancellationToken)>,
+    agent_dir: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +87,7 @@ impl Ide {
             spaces,
             mutation: RwLock::new(()),
             watch: None,
+            agent_dir: agent_dir.to_path_buf(),
         })
     }
 
@@ -284,7 +287,8 @@ impl Ide {
                     | SpaceEndpoint::Replace
                     | SpaceEndpoint::ReplaceUndo
                     | SpaceEndpoint::ReviewRestore
-                    | SpaceEndpoint::EnvironmentSelect => (
+                    | SpaceEndpoint::EnvironmentSelect
+                    | SpaceEndpoint::RulesSave => (
                         Some(self.mutation.write().expect("workspace mutations")),
                         None,
                     ),
@@ -345,6 +349,8 @@ impl Ide {
                     SpaceEndpoint::ReviewRestore => review::restore(&space, parse(body)?, feed),
                     SpaceEndpoint::Environment => environment::read(&space, query),
                     SpaceEndpoint::EnvironmentSelect => environment::select(&space, parse(body)?),
+                    SpaceEndpoint::Rules => rules_api::list(self, &space),
+                    SpaceEndpoint::RulesSave => rules_api::save(self, &space, body, feed),
                 }
             }
         }
@@ -515,6 +521,8 @@ enum SpaceEndpoint {
     Trust,
     Environment,
     EnvironmentSelect,
+    Rules,
+    RulesSave,
 }
 
 impl Route {
@@ -551,6 +559,8 @@ impl Route {
             (&Method::POST, "trust") => SpaceEndpoint::Trust,
             (&Method::GET, "environment") => SpaceEndpoint::Environment,
             (&Method::POST, "environment/select") => SpaceEndpoint::EnvironmentSelect,
+            (&Method::GET, "rules") => SpaceEndpoint::Rules,
+            (&Method::POST, "rules") => SpaceEndpoint::RulesSave,
             _ => return None,
         };
         Some(Self::InSpace {
