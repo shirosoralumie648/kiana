@@ -218,7 +218,7 @@ pub const codemode_tool_system_prompt_contribution: CodemodeSystemPromptContribu
     CodemodeSystemPromptContribution {
         snippet: "Run JavaScript that calls other tools",
         guidelines: &[
-            "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.",
+            "Use codemode instead of many separate calls: batch independent steps with Promise.allSettled, chain dependent steps in order with await, and filter or summarize large output inside the script.",
         ],
     };
 

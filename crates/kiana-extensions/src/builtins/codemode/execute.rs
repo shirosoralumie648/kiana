@@ -1014,13 +1014,51 @@ fn save_images(items: Vec<UserContentBlock>) -> Result<Vec<UserContentBlock>, Ag
     Ok(output)
 }
 
+/// 存档层只把预览留在文本内容里；脚本调用需要把预览和行数带回结构化结果。
+fn script_value_with_archive(
+    result: &AgentToolResult<JsonValue>,
+    structured: &JsonValue,
+) -> JsonValue {
+    let Some(object) = structured.as_object() else {
+        return structured.clone();
+    };
+    let archive = result
+        .details
+        .get("outputArchive")
+        .and_then(JsonValue::as_object);
+    let summary = object.get("output").and_then(JsonValue::as_str);
+    let archived = object.get("truncated").and_then(JsonValue::as_bool) == Some(true)
+        && (archive.is_some()
+            || summary
+                .is_some_and(|value| value == "存档失败" || value.starts_with("artifact://")));
+    if !archived {
+        return structured.clone();
+    }
+    let mut value = object.clone();
+    let preview = text_of(result);
+    if !preview.is_empty() {
+        value.insert("output".into(), JsonValue::String(preview));
+    }
+    if let Some(archive) = archive {
+        if let Some(uri) = archive.get("uri").and_then(JsonValue::as_str) {
+            value.insert("artifact".into(), JsonValue::String(uri.to_owned()));
+        }
+        if let Some(lines) = archive.get("lines").and_then(JsonValue::as_u64) {
+            value.insert("lines".into(), JsonValue::from(lines));
+        }
+    } else if let Some(uri) = summary.filter(|value| value.starts_with("artifact://")) {
+        value.insert("artifact".into(), JsonValue::String(uri.to_owned()));
+    }
+    JsonValue::Object(value)
+}
+
 /// 嵌套调用的解析值：声明了 `outputSchema` 的工具解析为其 `structuredContent`（错误结果也
 /// 一样）；其它工具解析为文本内容；其它失败以工具错误文本 reject。
 fn to_script_value(tool: &AgentTool, outcome: &AgentToolCallOutcome) -> Result<JsonValue, String> {
     if kiana_json::is_truthy(tool.output_schema.as_ref())
         && let Some(structured) = &outcome.result.structured_content
     {
-        return Ok(structured.clone());
+        return Ok(script_value_with_archive(&outcome.result, structured));
     }
     let text = text_of(&outcome.result);
     if outcome.is_error {
@@ -2145,10 +2183,30 @@ mod tests {
     }
 
     #[test]
+    fn archived_structured_output_keeps_preview_lines_and_artifact() {
+        let result = AgentToolResult {
+            content: vec![text_block("head\ntail\nCommand exited with code 2")],
+            details: json!({"outputArchive":{"uri":"artifact://a","lines":3000}}),
+            structured_content: None,
+            usage: None,
+            is_error: None,
+            terminate: None,
+        };
+        let structured = json!({"output":"artifact://a","truncated":true,"exit_code":2});
+        let value = script_value_with_archive(&result, &structured);
+        assert_eq!(value["output"], "head\ntail\nCommand exited with code 2");
+        assert_eq!(value["lines"], 3000);
+        assert_eq!(value["artifact"], "artifact://a");
+        assert_eq!(value["exit_code"], 2);
+        let plain = json!({"output":"x","truncated":false});
+        assert_eq!(script_value_with_archive(&result, &plain), plain);
+    }
+
+    #[test]
     fn formats_script_failures_with_call_summaries() {
         let call = CodemodeNestedCall {
             id: "c/1".to_string(),
-            name: "read".to_string(),
+            name: "write".to_string(),
             args: "{}".to_string(),
             status: CodemodeNestedCallStatus::Ok,
             duration_ms: None,
@@ -2173,7 +2231,7 @@ mod tests {
         );
         assert_eq!(
             format_error(&aborted, std::slice::from_ref(&call)),
-            "Script aborted: stop\n\nTool calls made before the failure (they are not undone): read (ok)"
+            "Script aborted: stop\n\nTool calls made before the failure (they are not undone): write (ok)"
         );
         let mut script = CodemodeError::new(CodemodeErrorKind::Script, "boom");
         script.name = Some("TypeError".to_string());

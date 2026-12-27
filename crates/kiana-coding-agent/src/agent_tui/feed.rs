@@ -89,7 +89,7 @@ fn changes(item: &Value) -> String {
 }
 
 fn tool_title(item: &Value) -> String {
-    match text(&item["type"]) {
+    let base = match text(&item["type"]) {
         "commandExecution" => format!("运行  {}", text(&item["command"])),
         "compaction" => text(&item["label"]).to_string(),
         "providerFailure" => "错误详情".into(),
@@ -110,6 +110,10 @@ fn tool_title(item: &Value) -> String {
                 .unwrap_or_default();
             format!("{name}  {arg}")
         }
+    };
+    match item["scriptStep"].as_u64() {
+        Some(step) => format!("脚本第 {step} 步 · {base}"),
+        None => base,
     }
 }
 
@@ -215,19 +219,52 @@ impl Feed {
                         );
                     }
                 }
-                Some("toolResult") => feed.history_tool(
-                    &mut tools,
-                    json!({
-                        "type":"tool_execution_end", "toolCallId":value["toolCallId"],
-                        "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
-                    }),
-                ),
+                Some("toolResult") => {
+                    feed.history_nested_calls(&mut tools, &value);
+                    feed.history_tool(
+                        &mut tools,
+                        json!({
+                            "type":"tool_execution_end", "toolCallId":value["toolCallId"],
+                            "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
+                        }),
+                    );
+                }
                 _ => {}
             }
         }
         feed.groups.current = None;
         feed
     }
+    fn history_nested_calls(&mut self, events: &mut Events, value: &Value) {
+        let calls = value["nestedCalls"]["calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for call in calls {
+            let args = if call["arguments"].is_object() {
+                call["arguments"].clone()
+            } else {
+                json!({})
+            };
+            self.history_tool(
+                events,
+                json!({
+                    "type":"tool_execution_start", "toolName":call["name"],
+                    "toolCallId":call["id"], "args":args,
+                    "parentToolCallId":value["toolCallId"],
+                }),
+            );
+            self.history_tool(
+                events,
+                json!({
+                    "type":"tool_execution_end", "toolCallId":call["id"],
+                    "isError":call["status"] != "ok", "durationMs":call["durationMs"],
+                    "result": {"content":[{"type":"text","text":call["error"].as_str().unwrap_or_default()}],"details":{}},
+                }),
+            );
+        }
+    }
+
     // Replay only tool start/end metadata through the normal projection.
     // This does not dispatch requests or attach an interactive UI.
     fn history_tool(&mut self, events: &mut Events, event: Value) {

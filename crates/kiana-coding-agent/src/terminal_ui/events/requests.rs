@@ -48,11 +48,12 @@ impl Events {
                     .values()
                     .any(|d| matches!(d,Dialog::Approval(pending, _, _) if pending == *id))
         })?;
+        let script_step = tool.item["scriptStep"].as_u64();
         let reason = &event["decisionReason"];
         // Older hosts omit provenance; only an explicit `false` marks an
         // extension/host override with a different argument schema.
         let builtin = event["builtin"] != false;
-        let request = match tool.item["type"].as_str()? {
+        let mut request = match tool.item["type"].as_str()? {
             "commandExecution" => self.command_approval(event, id)?,
             // Only offer a decision for this exact live network call. A
             // translated select title cannot stand in for its arguments.
@@ -99,6 +100,11 @@ impl Events {
             ),
             _ => return None,
         };
+        if let Some(step) = script_step
+            && let Some(params) = request["params"].as_object_mut()
+        {
+            params.insert("scriptStep".into(), json!(step));
+        }
         Some((
             request,
             Dialog::Approval(

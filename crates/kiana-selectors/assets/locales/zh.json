@@ -474,6 +474,7 @@
     "native.approval.search": "请求搜索网页",
     "native.approval.fetch": "请求读取网页",
     "native.approval.danger": "高风险 · {{title}}",
+    "native.approval.script_step": "脚本第 {{step}} 步 · {{title}}",
     "native.approval.dir": "目录",
     "native.approval.project": "项目",
     "native.approval.once": "1 仅允许这一次",

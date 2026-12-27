@@ -40,7 +40,7 @@ mod approval;
 mod hints;
 mod preview;
 pub(crate) mod project;
-use approval::{ApprovalGuard, Scope, permission_reason, read_action};
+use approval::{ApprovalGuard, Scope, approval_title, permission_reason, read_action};
 pub(in crate::agent_tui) use approval::{DraftRoute, IDLE_HOLD, draft_typing_key, type_draft_key};
 
 impl Dialog {
@@ -57,9 +57,7 @@ impl Dialog {
         let mut scope = Scope::default();
         let mut questions = p["questions"].as_array().cloned().unwrap_or_default();
         if let Some((header, _, _)) = &mut action {
-            if source["dangerous"] == true {
-                *header = locale.format("native.approval.danger", &[("title", header)]);
-            }
+            *header = approval_title(locale, p, header.as_str(), source);
             let reason = permission_reason(&p["reason"], &source["toolName"]);
             let options = scope.options(&reason, source, locale);
             let reason = if locale == Locale::English {

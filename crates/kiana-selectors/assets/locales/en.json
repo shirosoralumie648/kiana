@@ -474,6 +474,7 @@
     "native.approval.search": "Web search approval",
     "native.approval.fetch": "Web fetch approval",
     "native.approval.danger": "High risk · {{title}}",
+    "native.approval.script_step": "Script step {{step}} · {{title}}",
     "native.approval.dir": "Directory",
     "native.approval.project": "Project",
     "native.approval.once": "1 Allow once",

@@ -166,6 +166,7 @@ impl AgentSession {
             self.core.snapshot.clone(),
             model_registry,
         ));
+        let initial_build = flag_values.is_none();
         if let Some(flag_values) = flag_values {
             for (name, value) in flag_values {
                 runner.set_flag_value(&name, value);
@@ -188,7 +189,10 @@ impl AgentSession {
                 .map(|name| name.to_string())
                 .collect(),
         };
-        let base_active = active_tool_names.unwrap_or(default_active_tool_names);
+        let mut base_active = active_tool_names.unwrap_or(default_active_tool_names);
+        if initial_build {
+            self.core.maybe_auto_activate_codemode(&mut base_active);
+        }
         self.core
             .refresh_tool_registry(Some(base_active), include_all_extension_tools);
     }
