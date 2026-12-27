@@ -15,6 +15,7 @@ impl SessionManager {
     /// `LeafPointer`。非对象的原始值没有 `id` 属性，同样按 `undefined` 处理。label 条目在
     /// 扫描过程中即时应用（后出现者覆盖先前的），因此无需第二遍。
     pub(super) fn build_index(&mut self) {
+        self.invalidate_projection();
         let SessionManager {
             file_entries,
             by_id,

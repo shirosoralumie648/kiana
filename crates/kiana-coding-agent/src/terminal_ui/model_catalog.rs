@@ -9,7 +9,10 @@ use kiana_config::models::{
     runtime::{CatalogRefresh, FieldSource, ModelProfile, ModelRuntime},
 };
 use kiana_session::{AgentSession, readonly_commands};
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinHandle;
 
 mod provenance;
@@ -96,6 +99,12 @@ impl Refresh {
                 .await)
         }));
         Ok(())
+    }
+
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .map(|_| now + Duration::from_millis(25))
     }
 
     pub(crate) async fn poll(&mut self) -> Option<String> {

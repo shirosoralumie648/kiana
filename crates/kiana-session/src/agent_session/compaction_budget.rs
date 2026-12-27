@@ -449,6 +449,44 @@ impl Core {
             ),
             Err(_) => return false,
         };
+        self.compaction_threshold_reached(tokens, in_chain, context_window, &settings)
+    }
+
+    /// 与 [`Self::exceeds_compaction_threshold`] 相同，但复用同一请求里已经算好的
+    /// `scoped`，避免重复解析 Work 作用域。
+    pub(super) fn exceeds_compaction_threshold_with_scoped(
+        &self,
+        model: &Model,
+        projection: &SessionProjection,
+        scoped: &crate::work_context::ScopedProjection,
+    ) -> bool {
+        let context_window = model.context_window.unwrap_or(0);
+        if context_window == 0 {
+            return false;
+        }
+        let settings = self.compaction_settings(Some(model));
+        let branch = self.branch();
+        let (tokens, in_chain) = if scoped.status.is_filtered() {
+            (
+                self.scoped_token_count(scoped, &branch),
+                tool_chain(&scoped.messages),
+            )
+        } else {
+            (
+                estimate_projected_context_tokens(projection, &branch).tokens,
+                tool_chain(&projection.messages),
+            )
+        };
+        self.compaction_threshold_reached(tokens, in_chain, context_window, &settings)
+    }
+
+    fn compaction_threshold_reached(
+        &self,
+        tokens: u64,
+        in_chain: bool,
+        context_window: u64,
+        settings: &CompactionSettings,
+    ) -> bool {
         // A normal threshold crossing waits until the chain finishes. An
         // unsendable continuation still needs preflight overflow recovery.
         if in_chain
@@ -457,7 +495,7 @@ impl Core {
         {
             return false;
         }
-        should_compact(tokens, context_window, &settings)
+        should_compact(tokens, context_window, settings)
     }
 
     pub(super) fn compaction_settings(&self, model: Option<&Model>) -> CompactionSettings {

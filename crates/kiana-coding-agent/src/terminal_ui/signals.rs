@@ -15,6 +15,7 @@ static REQUESTED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static LISTENING: AtomicBool = AtomicBool::new(false);
 static CHANNEL: OnceLock<watch::Sender<bool>> = OnceLock::new();
+static WAKE: OnceLock<watch::Sender<u64>> = OnceLock::new();
 
 fn sender() -> &'static watch::Sender<bool> {
     CHANNEL.get_or_init(|| {
@@ -23,9 +24,23 @@ fn sender() -> &'static watch::Sender<bool> {
     })
 }
 
-/// Install the SIGHUP/SIGTERM listener once for this process.
+fn wake_sender() -> &'static watch::Sender<u64> {
+    WAKE.get_or_init(|| watch::channel(0u64).0)
+}
+
+fn bump_wake() {
+    wake_sender().send_modify(|generation| *generation = generation.wrapping_add(1));
+}
+
+/// Wake the view loop on shutdown requests and terminal resize signals.
+pub(crate) fn subscribe_wake() -> watch::Receiver<u64> {
+    wake_sender().subscribe()
+}
+
+/// Install the SIGHUP/SIGTERM/SIGWINCH listener once for this process.
 pub(crate) fn install() {
     let _ = sender();
+    let _ = wake_sender();
     #[cfg(unix)]
     if !LISTENING.swap(true, Ordering::SeqCst) {
         tokio::task::spawn_local(async {
@@ -42,6 +57,15 @@ pub(crate) fn install() {
             }
             request();
         });
+        tokio::task::spawn_local(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut winch) = signal(SignalKind::window_change()) else {
+                return;
+            };
+            while winch.recv().await.is_some() {
+                bump_wake();
+            }
+        });
     }
 }
 
@@ -53,6 +77,7 @@ pub(crate) fn requested() -> bool {
 fn request() {
     REQUESTED.store(true, Ordering::SeqCst);
     let _ = sender().send(true);
+    bump_wake();
 }
 
 fn subscribe() -> watch::Receiver<bool> {

@@ -13,6 +13,12 @@ pub(super) struct Pending {
     automatic: Option<Instant>,
 }
 
+impl Pending {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.automatic.map(|at| at + Duration::from_secs(2))
+    }
+}
+
 impl Ui {
     pub(super) fn pause_auto_resume(&mut self, interacted: bool) {
         if interacted && let Some(pending) = self.interruption.as_mut() {

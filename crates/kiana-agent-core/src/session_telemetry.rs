@@ -35,6 +35,7 @@ mod content;
 mod gen_ai;
 mod lifecycle;
 mod records;
+pub mod runtime_metrics;
 mod timing;
 mod turn;
 
@@ -348,6 +349,8 @@ pub struct SessionTelemetry {
     pub(crate) lifecycle: Mutex<lifecycle::LifecycleState>,
     /// Shares the default memory context or buffers logs for a custom context.
     log_buffer: InMemoryTelemetryContext,
+    /// 运行时性能指标（Kiana 自身耗时、空闲 CPU、摘要缓存）。
+    runtime_metrics: Mutex<runtime_metrics::RuntimeMetricsState>,
 }
 
 /// 为直接构造的遥测生成一个非空会话编号；Core 创建后会覆盖成真实 session id。
@@ -399,6 +402,7 @@ impl SessionTelemetry {
             trace_context: Mutex::new(None),
             lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
             log_buffer: memory.as_ref().clone(),
+            runtime_metrics: Mutex::new(runtime_metrics::RuntimeMetricsState::default()),
         }
     }
 
@@ -420,6 +424,7 @@ impl SessionTelemetry {
             trace_context: Mutex::new(None),
             lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
             log_buffer: InMemoryTelemetryContext::new(),
+            runtime_metrics: Mutex::new(runtime_metrics::RuntimeMetricsState::default()),
         }
     }
 
@@ -526,6 +531,7 @@ impl SessionTelemetry {
             trace_context: Mutex::new(None),
             lifecycle: Mutex::new(lifecycle::LifecycleState::default()),
             log_buffer: self.log_buffer.clone(),
+            runtime_metrics: Mutex::new(runtime_metrics::RuntimeMetricsState::default()),
         })
     }
 

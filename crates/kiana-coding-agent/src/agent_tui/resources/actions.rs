@@ -119,11 +119,14 @@ impl Ui {
             .as_ref()
             .is_some_and(|job| job.is_finished())
         {
-            if self
-                .manager
-                .last
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+            let interval = if self.manager.job.is_some()
+                || matches!(self.picker, Some(Picker::Resources | Picker::Skills))
             {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(3)
+            };
+            if self.manager.last.is_some_and(|at| at.elapsed() < interval) {
                 return false;
             }
             self.manager.last = Some(Instant::now());

@@ -42,11 +42,17 @@ impl Core {
         let options = self.normalize_build_options(&run_options, self.get_active_tool_names());
         let update_message = self.prepare_prompt_and_tool_loadout(&options, &next_context.messages);
         *lock(&self.run_system_prompt_options) = Some(options);
-        let state = self.agent.state();
+        let (tools, model, thinking_level) = self.agent.with_state(|state| {
+            (
+                state.tools.clone(),
+                state.model.clone(),
+                state.thinking_level,
+            )
+        });
         Some(AgentLoopTurnUpdate {
             context: Some(AgentContext {
                 messages: next_context.messages,
-                tools: Some(state.tools),
+                tools: Some(tools),
             }),
             messages: match update_message {
                 Some(message) => {
@@ -61,8 +67,8 @@ impl Core {
                     .as_ref()
                     .and_then(|update| update.messages.clone()),
             },
-            model: state.model,
-            thinking_level: Some(state.thinking_level),
+            model,
+            thinking_level: Some(thinking_level),
         })
     }
 

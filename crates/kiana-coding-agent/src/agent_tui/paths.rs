@@ -181,6 +181,13 @@ impl Paths {
         self.selected = 0;
     }
 
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.pending.is_some() {
+            return Some(now + Duration::from_millis(25));
+        }
+        self.since.map(|t| t + Duration::from_millis(70))
+    }
+
     pub(super) fn active(&self, editor: &Editor, kind: Kind) -> bool {
         !self.items.is_empty()
             && self.kind == Some(kind)

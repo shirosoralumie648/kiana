@@ -662,8 +662,8 @@ impl Core {
         f(&guard)
     }
 
-    pub(super) fn projection(&self) -> SessionProjection {
-        self.with_session(SessionManager::build_session_projection)
+    pub(super) fn projection(&self) -> Arc<SessionProjection> {
+        self.with_session(SessionManager::build_session_projection_shared)
     }
 
     /// 当前分支的完整投影 + 按 active Work 过滤后的请求视图。
@@ -672,7 +672,10 @@ impl Core {
     /// `self.projection().messages`（V1.1 审计 F-02）。
     pub(super) fn scoped_request_projection(
         &self,
-    ) -> (SessionProjection, crate::work_context::ScopedProjection) {
+    ) -> (
+        Arc<SessionProjection>,
+        crate::work_context::ScopedProjection,
+    ) {
         let projection = self.projection();
         // 优先使用与门禁同一套 resolve_scope（含 work_uid/status/Degraded 元数据）；
         // 只有快照尚未刷新等异常情况下才退回纯历史过滤。
@@ -944,7 +947,7 @@ impl Core {
         context: &AgentContext,
     ) {
         let llm = (self.agent.convert_to_llm())(context.messages.clone());
-        let digest = crate::work_context::wire_digest(&llm);
+        let digest = self.wire_digest_cached(&llm);
         let token_estimate = estimate_messages_tokens(&context.messages);
         let revision = crate::work_context::build_context_revision(
             &self.session_id(),
@@ -986,7 +989,7 @@ impl Core {
     /// Extensions may change the payload but cannot mint a missing prepare
     /// grant or silently move it into a different Work or permission scope.
     pub(super) fn mint_main_attestation(&self, messages: &[kiana_ai::types::Message]) {
-        let digest = crate::work_context::wire_digest(messages);
+        let digest = self.wire_digest_cached(messages);
         if let Some(pending) = lock(&self.pending_attestations)
             .iter_mut()
             .rev()
@@ -1008,7 +1011,7 @@ impl Core {
         let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
         Arc::new(move |model, context, options| {
             if let Some(core) = lookup_core(core_id) {
-                let digest = crate::work_context::wire_digest(&context.as_context().messages);
+                let digest = core.wire_digest_cached(&context.as_context().messages);
                 core.push_attestation_from_digest(purpose, digest);
             }
             Box::pin(fast_mode::INTERNAL_REQUEST.scope((), inner(model, context, options)))

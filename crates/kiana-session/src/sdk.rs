@@ -91,7 +91,8 @@ use kiana_config::settings::tools::{
     DEFAULT_TOOL_NAMES, apply_tool_modifiers, get_tool_list_error, is_tool_modifier,
 };
 use kiana_config::settings::{
-    ConfigLayersError, Settings, SettingsManager, effective_default_thinking_level,
+    CacheWarmingMode, ConfigLayersError, Settings, SettingsManager,
+    effective_default_thinking_level,
 };
 use kiana_core::mcp_servers::create_tool_name_matcher;
 use kiana_core::timings::{TimingLabel, time};
@@ -738,7 +739,8 @@ pub(crate) async fn create_agent_session_with_env(
         Box::pin(async move {
             let request_options =
                 build_request_options(&settings_manager, &extensions, &model, options)?;
-            if session_matches {
+            if session_matches && settings_manager.get_cache_warming_mode() != CacheWarmingMode::Off
+            {
                 let agent = agent_ref
                     .get()
                     .cloned()

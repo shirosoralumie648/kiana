@@ -89,6 +89,17 @@ impl Ui {
         }
         lines.extend(self.environment_source());
         lines.extend(self.feed.extension_lines());
+        let metrics = self.session.runtime_metrics();
+        lines.push(match (metrics.first_ms, metrics.latest_ms, metrics.max_ms) {
+            (Some(first), Some(latest), Some(max)) => format!(
+                "Kiana 自身耗时   首次 {first:.1} ms   ·   最新 {latest:.1} ms   ·   最大 {max:.1} ms"
+            ),
+            _ => "Kiana 自身耗时   暂无数据".to_owned(),
+        });
+        lines.push(metrics.idle_cpu_percent.map_or_else(
+            || "空闲 CPU   暂无数据".to_owned(),
+            |percent| format!("空闲 CPU   {percent:.1}%"),
+        ));
         lines.join("\n")
     }
 

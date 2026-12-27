@@ -78,6 +78,7 @@ impl SessionManager {
             file_identity: None,
             read_only,
             needs_migration: false,
+            projection_cache: std::sync::Mutex::new(None),
         };
         if manager.persist
             && !read_only
@@ -420,6 +421,7 @@ impl SessionManager {
         self.writer_lease = None;
         self.file_identity = None;
         self.needs_migration = false;
+        self.invalidate_projection();
         if self.persist {
             let file_timestamp = timestamp.replace([':', '.'], "-");
             self.session_file = Some(path_join(&[

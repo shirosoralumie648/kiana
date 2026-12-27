@@ -212,6 +212,79 @@ async fn no_active_work_keeps_the_full_projection() {
     .await;
 }
 
+#[tokio::test]
+async fn cached_wire_digest_matches_full_digest_across_scoped_turns() {
+    run(async {
+        let telemetry = std::sync::Arc::new(kiana_agent_core::SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(std::sync::Arc::clone(&telemetry)),
+            ..Default::default()
+        })
+        .await;
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        harness
+            .agent
+            .set_transform_context(Some(std::sync::Arc::new(move |messages, _signal| {
+                let sink = std::sync::Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(messages.clone());
+                    messages
+                })
+            })));
+
+        harness.set_responses(vec![
+            text_message("baseline"),
+            text_message("alpha"),
+            text_message("bravo"),
+            text_message("alpha again"),
+        ]);
+        harness
+            .session
+            .prompt("shared baseline".to_string(), PromptOptions::default())
+            .await
+            .expect("baseline prompt");
+        harness.session.set_active_work(Some(WorkId(1)));
+        harness
+            .session
+            .prompt("alpha fact".to_string(), PromptOptions::default())
+            .await
+            .expect("alpha prompt");
+        harness.session.set_active_work(Some(WorkId(2)));
+        harness
+            .session
+            .prompt("bravo fact".to_string(), PromptOptions::default())
+            .await
+            .expect("bravo prompt");
+        harness.session.set_active_work(Some(WorkId(1)));
+        harness
+            .session
+            .prompt("alpha question".to_string(), PromptOptions::default())
+            .await
+            .expect("alpha again prompt");
+
+        let convert = harness.agent.convert_to_llm();
+        let requests = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(requests.len(), 4);
+        for (turn, messages) in requests.iter().enumerate() {
+            let llm = convert(messages.clone());
+            let full = kiana_session::work_context::wire_digest(&llm);
+            let cached = telemetry.wire_digest_cached(&llm);
+            assert_eq!(
+                cached, full,
+                "incremental digest diverged from full serialization on turn {turn}"
+            );
+        }
+        drop(requests);
+        harness.cleanup();
+    })
+    .await;
+}
+
 fn work_continuity(state_dir: &std::path::Path) -> ContinuityOptions {
     ContinuityOptions {
         execution: false,

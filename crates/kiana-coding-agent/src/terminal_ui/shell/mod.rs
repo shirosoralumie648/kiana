@@ -8,7 +8,7 @@ use super::{Screen, matches_key, mouse::Input};
 use kiana_ai::types::ModelThinkingLevel;
 use kiana_session::AgentSession;
 use std::{cell::RefCell, io, rc::Rc, time::Duration};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -34,11 +34,10 @@ impl Selection {
     fn from_session(session: &AgentSession) -> Option<Self> {
         // Unconfigured sessions have a placeholder for AgentState. Never
         // publish it to the peer or display it as an active model.
-        let id = kiana_session::readonly_commands::selected_model_id(session)?;
-        let model = session.model()?;
+        let model = kiana_session::readonly_commands::selected_model(session)?;
         Some(Self {
             provider: model.provider,
-            id,
+            id: model.id,
             endpoint: model.base_url,
             level: session.thinking_level(),
         })
@@ -71,6 +70,7 @@ pub(crate) struct Link {
     tab: Tab,
     state: Rc<RefCell<State>>,
     open: Rc<Notify>,
+    wake: Rc<watch::Sender<u64>>,
 }
 impl Link {
     fn new(tab: Tab) -> Self {
@@ -90,7 +90,15 @@ impl Link {
                 generation: 0,
             })),
             open: Rc::new(Notify::new()),
+            wake: Rc::new(watch::channel(0u64).0),
         }
+    }
+    fn bump(&self) {
+        self.wake
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+    pub(crate) fn subscribe_wake(&self) -> watch::Receiver<u64> {
+        self.wake.subscribe()
     }
     fn sibling(&self) -> Self {
         Self {
@@ -116,6 +124,7 @@ impl Link {
         s.active = self.tab.other();
         s.pending = (!command.is_empty()).then(|| command.to_owned());
         s.revision += 1;
+        self.bump();
         if !s.started {
             s.started = true;
             self.open.notify_one();
@@ -206,6 +215,7 @@ impl Navigation {
                     caption: std::mem::take(&mut s.caption),
                 };
                 state.revision += 1;
+                link.bump();
             }
             if selection_changed
                 && (self.initialized || link.tab == state.startup)
@@ -291,6 +301,7 @@ where
                         s.revision += 1;
                         s.failed = Some(format!("无法打开另一标签 · {error}"));
                         s.pending = None;
+                        link.bump();
                     }
                 }
             }
@@ -300,11 +311,13 @@ where
             result=&mut main=>{
                 let started=link.state.borrow().started;
                 link.state.borrow_mut().closed=true;
+                link.bump();
                 if started {let _=tokio::time::timeout(Duration::from_secs(5),&mut other).await;}
                 result
             }
             result=&mut other=>{
                 link.state.borrow_mut().closed=true;
+                link.bump();
                 let _=tokio::time::timeout(Duration::from_secs(5),&mut main).await;
                 result
             }

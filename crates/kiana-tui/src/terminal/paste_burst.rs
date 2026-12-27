@@ -141,6 +141,17 @@ impl PasteBurst {
         }
     }
 
+    /// 当前挂起的粘贴结算时刻；没有挂起内容时返回 `None`。
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        let buffer = self.buffered.as_ref()?;
+        let idle = if buffer.confirmed {
+            PASTE_IDLE
+        } else {
+            self.gap.unwrap_or_default()
+        };
+        buffer.last_input.checked_add(idle)
+    }
+
     fn flush(&mut self) -> Option<StdinEvent> {
         let buffer = self.buffered.take()?;
         Some(if buffer.confirmed {

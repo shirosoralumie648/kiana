@@ -146,6 +146,17 @@ impl ReadonlySessionManager for SessionSnapshot {
             },
         )
     }
+    fn build_session_projection_shared(&self) -> Arc<SessionProjection> {
+        self.with_manager(
+            SessionManager::build_session_projection_shared,
+            Arc::new(SessionProjection {
+                entries: Vec::new(),
+                messages: Vec::new(),
+                thinking_level: String::new(),
+                model: None,
+            }),
+        )
+    }
     fn get_header(&self) -> Option<&kiana_session_core::session_manager::SessionHeader> {
         let live = self.with_manager(|manager| manager.get_header().cloned(), None)?;
         if let Some(cached) = *lock(&self.header)

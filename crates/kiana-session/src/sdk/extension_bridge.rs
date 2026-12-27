@@ -131,16 +131,28 @@ impl SdkExtensionBridge {
                 let Some(runner) = bridge.runner() else {
                     return messages;
                 };
-                let fallback = messages.clone();
-                bridge
+                let shared = Arc::new(messages);
+                let fallback = Arc::clone(&shared);
+                let transformed = bridge
                     .thread
                     .dispatch(signal, move || async move {
-                        runner.emit_context(messages).await
+                        // 无 context/context_with_system handler 时零 clone 返回原消息；
+                        // 检查必须在 owner/session 线程（本 closure 内）执行。
+                        if !kiana_extensions::runner::dispatch::has_context_handlers(&runner) {
+                            return Ok(None);
+                        }
+                        let owned =
+                            Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+                        runner.emit_context(owned).await.map(Some)
                     })
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .unwrap_or(fallback)
+                    .flatten();
+                match transformed {
+                    Some(messages) => messages,
+                    None => Arc::try_unwrap(fallback).unwrap_or_else(|shared| (*shared).clone()),
+                }
             })
         })
     }

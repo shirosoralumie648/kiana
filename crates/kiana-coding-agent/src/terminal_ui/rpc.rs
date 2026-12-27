@@ -24,6 +24,17 @@ pub(crate) struct Launch {
 struct Output {
     sender: mpsc::UnboundedSender<Value>,
     mcp_recovery_commands: bool,
+    wake: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+fn bump(wake: &tokio::sync::watch::Sender<u64>) {
+    wake.send_modify(|generation| *generation = generation.wrapping_add(1));
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        bump(&self.wake);
+    }
 }
 
 impl RawStdout for Output {
@@ -39,6 +50,7 @@ impl RawStdout for Output {
                 serde_json::from_str(line).unwrap_or_else(|_| json!({"type":"invalid_frame"}));
             let _ = self.sender.send(packet);
         }
+        bump(&self.wake);
     }
     fn wait_for_backpressure(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -53,6 +65,7 @@ pub(crate) struct Rpc {
     runtime: std::rc::Rc<AgentSessionRuntime>,
     input: DuplexStream,
     pub(crate) output: mpsc::UnboundedReceiver<Value>,
+    wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Rpc {
@@ -71,7 +84,12 @@ impl Rpc {
             runtime,
             input,
             output,
+            wake: Arc::new(tokio::sync::watch::channel(0u64).0),
         }
+    }
+
+    pub(crate) fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake.subscribe()
     }
 
     pub(crate) async fn send(&mut self, value: &Value) -> io::Result<()> {
@@ -156,6 +174,7 @@ pub(crate) async fn run(
 ) -> io::Result<i32> {
     let (input, reader) = tokio::io::duplex(64 * 1024);
     let (sender, output) = mpsc::unbounded_channel();
+    let wake = Arc::new(tokio::sync::watch::channel(0u64).0);
     let stop = CancellationToken::new();
     let runtime = std::rc::Rc::new(runtime);
     let session = runtime.session();
@@ -169,6 +188,7 @@ pub(crate) async fn run(
         Arc::new(Output {
             sender,
             mcp_recovery_commands: !opts.work && !external,
+            wake: Arc::clone(&wake),
         }),
         None,
         stop.clone(),
@@ -178,6 +198,7 @@ pub(crate) async fn run(
         input,
         output,
         runtime,
+        wake,
     };
     // An external client is an explicit compatibility choice only. Its
     // installation, environment and startup cannot affect a normal launch.
