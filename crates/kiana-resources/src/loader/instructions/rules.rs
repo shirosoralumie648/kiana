@@ -29,7 +29,7 @@ struct PathRule {
 }
 
 /// 一次根指令加载得到的按路径规则快照。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(in crate::loader) struct PathRuleSet {
     rules: Vec<PathRule>,
     config: InstructionsConfig,
@@ -37,19 +37,6 @@ pub(in crate::loader) struct PathRuleSet {
     agent_dir: String,
     additional_dirs: Vec<String>,
     load_project: bool,
-}
-
-impl Default for PathRuleSet {
-    fn default() -> Self {
-        Self {
-            rules: Vec::new(),
-            config: InstructionsConfig::default(),
-            cwd: String::new(),
-            agent_dir: String::new(),
-            additional_dirs: Vec::new(),
-            load_project: false,
-        }
-    }
 }
 
 impl PathRuleSet {
