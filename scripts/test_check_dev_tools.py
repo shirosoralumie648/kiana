@@ -53,7 +53,10 @@ class Repo(unittest.TestCase):
             {"name": "编译", "tier": "编译", "paths": ["*.rs"], "run": ["python3", "-c", "pass"]}]}))
         self.run_git("remote", "add", "origin", str(self.top / "remote"))
         self.assertEqual(self.tool("precheck.py", "--install-hooks").returncode, 0)
-        self.commit(GOOD + "分块：只有测试要用的脚本\n")
+        self.run_git("add", "-A")
+        self.run_git("commit", "--no-verify", "-q", "-m", GOOD + "分块：只有测试要用的脚本\n")
+        first = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.run_git("commit", "--amend", "-q", "-m", GOOD + f"分块：只有测试要用的脚本\n审过：{first}\n")
 
     def write(self, name, text):
         (self.root / name).write_text(text, encoding="utf-8")
@@ -205,6 +208,26 @@ class Hooks(Repo):
         item = {"name": "x", "tier": "快", "paths": ["*"], "run": ["no-such-tool-here"]}
         self.assertEqual(precheck.run_one(item, ["a"], ROOT)["status"], precheck.SKIPPED)
 
+    def test_a_large_change_needs_a_reviewed_commit_number(self):
+        self.write("big.txt", "".join(f"line {n}\n" for n in range(301)))
+        message = GOOD + "分块：只有测试要用的脚本\n"
+        stopped = self.commit(message, ok=False)
+        self.assertIn("审过", stopped.stderr)
+        self.run_git("add", "-A")
+        self.run_git("commit", "--no-verify", "-q", "-m", message)
+        first = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.run_git("commit", "--amend", "-q", "-m", message + f"审过：{first}\n").returncode, 0)
+        self.write("big.txt", "".join(f"line {n}\n" for n in range(302)))
+        self.run_git("add", "-A")
+        stale = self.run_git("commit", "-m", message + f"审过：{first}\n", ok=False)
+        self.assertIn("对不上", stale.stderr)
+
+    def test_a_sensitive_path_needs_a_reviewed_commit_number(self):
+        (self.root / "crates/kiana-sandbox/src").mkdir(parents=True)
+        self.write("crates/kiana-sandbox/src/lib.rs", "pub fn x() {}\n")
+        stopped = self.commit(GOOD, ok=False)
+        self.assertIn("审过", stopped.stderr)
+
 
 class CommitRecord(unittest.TestCase):
     def check(self, message, **more):
@@ -224,6 +247,23 @@ class CommitRecord(unittest.TestCase):
         self.assertIn("分块", self.check(GOOD, lines=1001))
         self.assertIn("本机用户名路径", self.check(GOOD + "日志在 /home/" + "alice/kiana/log\n"))
         self.assertIn("密钥", self.check(GOOD + "sk-" + "a" * 24))
+
+    def test_untried_also_refuses_unfinished_words(self):
+        self.assertIn("应该没问题", self.check("加开关\n\n跑过：x，通过\n没试：应该没问题\n"))
+        self.assertIn("还在跑", self.check("加开关\n\n跑过：x，通过\n没试：还在跑\n"))
+        self.assertEqual(self.check("加开关\n\n跑过：x，通过\n没试：macOS\n"), "")
+
+    def test_a_large_or_sensitive_change_needs_a_review(self):
+        self.assertEqual(self.check(GOOD, lines=300), "")
+        self.assertIn("审过", self.check(GOOD, lines=301))
+        for path in ("crates/kiana-sandbox/src/lib.rs", "protocol/x.json", "crates/kiana-ai/src/models/cost.rs"):
+            self.assertIn("审过", self.check(GOOD, files=[path]), path)
+        self.assertEqual(self.check(GOOD, files=["crates/kiana-core/src/lib.rs"]), "")
+        self.assertEqual(self.check(GOOD + "审过：abc1234\n", lines=301, reviewed=True), "")
+        self.assertIn("对不上", self.check(GOOD + "审过：abc1234\n", lines=301, reviewed=False))
+
+    def test_generated_lines_do_not_count(self):
+        self.assertEqual(commit_record.added("5\t0\tsrc/a.py\n400\t0\tschemas/x.json\n400\t0\ta.snap\n"), 5)
 
     def test_weaker_checks_need_reason_consent_and_end_date(self):
         patch = "+++ b/crates/x/tests/a.rs\n+    #[ignore]\n+++ b/.github/workflows/a.yml\n+  continue-on-error: true\n"

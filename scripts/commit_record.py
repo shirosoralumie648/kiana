@@ -8,6 +8,7 @@
   没试：macOS、真实模型
 
 修问题时再加一行“反证：撤掉修复后，哪个测试失败，报了什么”。
+大改动或碰到权限、沙箱、数据格式、计费时，再写一行“审过：<被核对的提交号>”。
 """
 
 from datetime import date
@@ -33,6 +34,37 @@ PRIVATE = (
 )
 GENERATED = ("**/*.lock", "**/package-lock.json", "**/*.snap", "**/golden/**", "schemas/**", "**/fixtures/**")
 LARGE = 1000
+REVIEW_LINES = 300
+# A wrong change here can cost someone their files, their money, or their data. Another agent reads it first.
+REVIEW_PATHS = (
+    # 权限、审批
+    "crates/kiana-policy/**",
+    "crates/kiana-tools/**",
+    "crates/kiana-session/src/approval_broker.rs",
+    "crates/kiana-session/src/approval_broker/**",
+    "crates/kiana-session/src/agent_session/tool_policy.rs",
+    "crates/kiana-session/src/agent_session/tool_policy/**",
+    "crates/kiana-session/src/agent_session/approval/**",
+    "crates/kiana-config/src/settings/**",
+    # 沙箱
+    "crates/kiana-sandbox/**",
+    # 数据格式
+    "protocol/**",
+    "schemas/**",
+    "crates/kiana-json/**",
+    "crates/kiana-protocol/**",
+    "crates/kiana-session-core/**",
+    "crates/kiana-memory/**",
+    # 计费、用量
+    "crates/kiana-ai/src/models/cost.rs",
+    "crates/kiana-ai/src/api/kiana_messages_usage.rs",
+    "crates/kiana-ai/src/request_policy/usage.rs",
+    "crates/kiana-ai/src/request_policy/budget.rs",
+    "crates/kiana-ai/src/utils/openrouter_cost.rs",
+    "crates/kiana-agent-core/src/budget.rs",
+    "crates/kiana-agent-core/src/budget/**",
+)
+REVIEW = re.compile(r"^\s*(?:审过|Reviewed)\s*[:：]\s*([0-9a-f]{7,40})\b", re.M | re.I)
 # Added lines that make a check weaker. Each needs a reason, who agreed, and an end date.
 WEAKENS = (
     (("**/*.rs",), re.compile(r"^\s*#\[ignore\b"), "跳过测试 #[ignore]"),
@@ -74,7 +106,22 @@ def weakened(patch):
     return found
 
 
-def problems(message, lines=0, weaker=()):
+def needs_review(files, lines):
+    return lines > REVIEW_LINES or any(devloop.matches(f, REVIEW_PATHS) for f in files)
+
+
+def reviewed_ok(message, tree, root):
+    """有“审过：<sha>”时，看它指的提交的 tree 是否和这次一样；一样才算看过同一份内容。"""
+    found = REVIEW.search(message)
+    if not found:
+        return None
+    ref = found[1]
+    if not devloop.git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", root=root, check=False).strip():
+        return False
+    return devloop.git("rev-parse", f"{ref}^{{tree}}", root=root, check=False).strip() == tree
+
+
+def problems(message, lines=0, weaker=(), files=(), reviewed=None):
     if message.startswith(AUTOMATIC):
         return []
     title, _, body = message.partition("\n")
@@ -86,10 +133,18 @@ def problems(message, lines=0, weaker=()):
         out.append("“跑过”里只写已经跑完的结果，不写“应该没问题”或“还在跑”")
     if not untried:
         out.append("缺“没试：”。写哪些情况没有验证；都试过就写“没试：无”")
+    elif VAGUE.search(untried[1]):
+        out.append("“没试”里只写没验证的情况，不写“应该没问题”或“还在跑”")
     if FIX_TITLE.search(title) and not PROOF.search(body):
         out.append("这是在修问题，缺“反证：”。写撤掉修复后哪个测试失败；做不到就写原因")
     if lines > LARGE and not PARTS.search(body):
         out.append(f"新增 {lines} 行，缺“分块：”。写分成哪几块，每块怎么验证。能拆成几个提交更好")
+    reviewed_line = REVIEW.search(body)
+    if needs_review(files, lines) and not reviewed_line:
+        out.append("改动超过 300 行或碰到权限、沙箱、数据格式、计费，缺“审过：”。由另一个 Agent 按 "
+                   ".kiana/agents/reviewer.md 核对后，写“审过：<被核对的提交号>”；之后又改过要重看")
+    elif reviewed_line and reviewed is False:
+        out.append("“审过：<sha>”里的提交找不到，或内容和这次提交对不上。之后改过就要重新核对，写上被核对的最新提交")
     if weaker:
         given = LOOSENS.search(body)
         days = [d for d in map(devloop.valid_day, re.findall(r"\d{4}-\d{2}-\d{2}", given[1])) if d] if given else []
@@ -124,7 +179,10 @@ def check_commit(commit, root=devloop.ROOT):
         return []
     show = lambda *how: devloop.git("show", "--format=", *how, commit, root=root)
     message = devloop.git("log", "-1", "--format=%B", commit, root=root)
-    return (problems(message, added(show("--numstat", "--no-renames")), weakened(show("--unified=0", "--no-renames")))
+    files = [f for f in devloop.git("show", "--format=", "--name-only", "--no-renames", commit, root=root).splitlines() if f]
+    tree = devloop.git("rev-parse", f"{commit}^{{tree}}", root=root).strip()
+    return (problems(message, added(show("--numstat", "--no-renames")), weakened(show("--unified=0", "--no-renames")),
+                     files=files, reviewed=reviewed_ok(message, tree, root))
             + still_marked(message, root, commit))
 
 
@@ -138,7 +196,10 @@ def main():
     if not message:
         return 0
     staged = lambda *how: devloop.git("diff", "--cached", "--no-renames", *how, root=Path.cwd())
-    wrong = problems(message, added(staged("--numstat")), weakened(staged("--unified=0")))
+    tree = devloop.git("write-tree", root=Path.cwd()).strip()
+    wrong = problems(message, added(staged("--numstat")), weakened(staged("--unified=0")),
+                     files=[f for f in staged("--name-only").splitlines() if f],
+                     reviewed=reviewed_ok(message, tree, Path.cwd()))
     wrong += still_marked(message, Path.cwd(), "--cached")
     if wrong:
         print("提交说明还差几行：\n" + "\n".join(f"- {text}" for text in wrong), file=sys.stderr)
