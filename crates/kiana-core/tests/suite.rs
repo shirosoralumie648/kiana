@@ -39,6 +39,7 @@ mod output_files;
 mod paths;
 mod paths_reference;
 mod powershell_config;
+mod redact_scan;
 mod regressions_5303_bash_output_truncation;
 mod regressions_6596_taskkill_enoent;
 mod regressions_7193_event_bus_lifecycle;
