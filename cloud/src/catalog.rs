@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Model {
     pub id: String,
@@ -207,6 +207,14 @@ pub fn parse(settings: &str, local: bool) -> Option<Vec<Model>> {
         return None;
     }
     Some(list)
+}
+
+/// 从 active 模型里挑出可用的规划模型：必须还在列表里，并且能规划。
+pub fn planner_model(models: &[Model], id: &str) -> Option<String> {
+    models
+        .iter()
+        .find(|model| model.id == id && model.can_plan())
+        .map(|model| model.id.clone())
 }
 
 /// Account for either JSON or SSE. The usage in a stream update is
@@ -1691,5 +1699,21 @@ mod tests {
         );
         m.finish();
         assert_eq!((m.input, m.output), (4, 7));
+    }
+
+    #[test]
+    fn planner_model_requires_an_active_model_that_can_plan() {
+        let mut value = json!({"id":"sample","name":"Sample","api":MESSAGES,"maxTokens":40,
+            "contextWindow":48,"cost":{"input":2.0,"output":4.0},
+            "endpoint":"https://example.test/v1/messages","secret":"MODEL_KEY_FIXTURE"});
+        let models = parse(&json!([value.clone()]).to_string(), false).unwrap();
+        assert_eq!(planner_model(&models, "sample"), None);
+        value["structuredOutput"] = json!(true);
+        let models = parse(&json!([value.clone()]).to_string(), false).unwrap();
+        assert_eq!(planner_model(&models, "sample").as_deref(), Some("sample"));
+        assert_eq!(planner_model(&models, "removed"), None);
+        value["structuredOutput"] = json!(false);
+        let models = parse(&json!([value]).to_string(), false).unwrap();
+        assert_eq!(planner_model(&models, "sample"), None);
     }
 }

@@ -81,7 +81,7 @@ pub(super) async fn save(req: &mut Request, env: &Env, db: &D1Database, user: &P
     json(json!({"ok":true}))
 }
 
-pub(super) async fn audit(req: &Request, db: &D1Database) -> Api {
+pub(super) async fn audit(req: &Request, env: &Env, db: &D1Database) -> Api {
     let url = req.url()?;
     let kind = query(&url, "kind").unwrap_or_else(|| "all".into());
     if !matches!(kind.as_str(), "all" | "config" | "accounts") {
@@ -91,7 +91,7 @@ pub(super) async fn audit(req: &Request, db: &D1Database) -> Api {
         .map(|value| value.parse::<u64>().map_err(|_| INVALID))
         .transpose()?
         .unwrap_or_else(|| now().saturating_add(1));
-    let rows: Vec<Value> = stmt(db, "SELECT * FROM (
+    let mut rows: Vec<Value> = stmt(db, "SELECT * FROM (
       SELECT actor,at,operation,'config' AS kind,revision AS recordId,
           NULL AS target,(SELECT prior.value FROM admin_revisions prior WHERE prior.revision=r.revision-1) AS beforeValue,
           value AS afterValue FROM admin_revisions r WHERE ?1 IN('config','all')
@@ -100,5 +100,20 @@ pub(super) async fn audit(req: &Request, db: &D1Database) -> Api {
           FROM admin_account_audit WHERE ?1 IN('accounts','all'))
       WHERE at<?2 ORDER BY at DESC,kind,recordId DESC LIMIT 100",
       &[kind.into(),ms(before)])?.all().await?.results()?;
+    for row in &mut rows {
+        if row["kind"] != "config" {
+            continue;
+        }
+        for field in ["beforeValue", "afterValue"] {
+            let Some(text) = row[field].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            settings::redact_config(&mut value, env);
+            row[field] = Value::String(kiana_json::stringify_native(&value));
+        }
+    }
     json(json!({"events":rows}))
 }

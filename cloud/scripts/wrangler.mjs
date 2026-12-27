@@ -15,13 +15,23 @@ export function safe(error) {
   return error instanceof SetupError ? error.message : '操作失败，请检查网络、目录权限和 Wrangler 安装。';
 }
 
-export function command(env = process.env) {
+export function childEnv(env = process.env) {
   const child = {
     ...env,
     WRANGLER_SEND_METRICS: 'false',
     CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: 'false',
   };
-  for (const key of ['GITHUB_CLIENT_SECRET', 'GITHUB_CLIENT_ID', 'PM_VAPID_JWK']) delete child[key];
+  for (const key of Object.keys(child))
+    if (
+      key.startsWith('MODEL_KEY_') ||
+      ['GITHUB_CLIENT_SECRET', 'GITHUB_CLIENT_ID', 'PM_VAPID_JWK', 'KIANA_MODEL_KEY', 'DOCTOR_TOKEN'].includes(key)
+    )
+      delete child[key];
+  return child;
+}
+
+export function command(env = process.env) {
+  const child = childEnv(env);
   return (args, input) => {
     const result = spawnSync(process.execPath, [bin, ...args], {
       cwd: root,

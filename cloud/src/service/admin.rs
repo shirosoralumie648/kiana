@@ -1,5 +1,6 @@
 //! Explicit deployment-admin controls. Normal users cannot discover these routes.
 mod accounts;
+mod models;
 mod settings;
 use super::{
     auth::Principal,
@@ -84,11 +85,35 @@ pub(super) async fn route(
         (Method::Post, "/api/admin/config/rollback") => {
             settings::write(req, db, env, origin, user, true).await
         }
+        (Method::Post, "/api/admin/models/probe") => models::probe(req, db, env, origin).await,
         (Method::Get, "/api/admin/accounts") => accounts::list(db).await,
         (Method::Put, "/api/admin/accounts") => accounts::save(req, env, db, user).await,
-        (Method::Get, "/api/admin/audit") => accounts::audit(req, db).await,
+        (Method::Get, "/api/admin/audit") => accounts::audit(req, env, db).await,
         _ => Err(NOT_FOUND),
     }
 }
 
+/// `npm run doctor` may present the optional `DOCTOR_TOKEN` secret in a
+/// dedicated header instead of an admin session.
+pub(super) fn doctor_authorized(req: &Request, env: &Env) -> Api<bool> {
+    let Some(expected) = env
+        .secret("DOCTOR_TOKEN")
+        .ok()
+        .map(|secret| secret.to_string())
+        .filter(|secret| !secret.trim().is_empty())
+    else {
+        return Ok(false);
+    };
+    let supplied = req
+        .headers()
+        .get("X-Kiana-Doctor-Token")?
+        .unwrap_or_default();
+    Ok(same_secret(supplied.as_bytes(), expected.as_bytes()))
+}
+
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub(super) use models::probe;
 pub(super) use settings::{active_models, admit_registration, daily_limit, web_search_limit};

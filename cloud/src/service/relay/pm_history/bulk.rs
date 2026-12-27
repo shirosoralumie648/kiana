@@ -55,6 +55,6 @@ impl Account {
         desk.revision = desk.revision.saturating_add(1);
         self.save(&desk).await?;
         let devices = self.pm_devices(account).await?;
-        json(desk.snapshot(&devices))
+        json(self.snapshot_with_planner(&desk, &devices).await)
     }
 }

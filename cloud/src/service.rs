@@ -148,6 +148,12 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     if (path == "/api" || path.starts_with("/api/")) && !capabilities::authorized_path(&path) {
         return Err(NOT_FOUND);
     }
+    if method == Method::Post
+        && path == "/api/admin/models/probe"
+        && admin::doctor_authorized(req, env)?
+    {
+        return admin::probe(req, &db, env, &origin).await;
+    }
     if method == Method::Get
         && inference.is_none()
         && !path.starts_with("/api/")
