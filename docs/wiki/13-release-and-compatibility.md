@@ -4,14 +4,14 @@
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
 | 负责维护者 | 发布负责人协调流程。CLI、Host、兼容客户端、VS Code 扩展、Kiana IDE、Cloud 和 SDK 维护者负责各自的交付物 |
-| 最后核对 | 2026-12-26，核对下载入口、包管理器元数据与模型目录 |
+| 最后核对 | 2026-12-27，核对下载入口、包管理器元数据与 SDK 发布配置 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
 
 [最新 Release](https://github.com/shirosoralumie648/kiana/releases/latest) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
 
-这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不会向 crates.io、PyPI、npm 或 VS Code Marketplace 推送包。
+这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不向 crates.io 或 VS Code Marketplace 推送包；Python 和 TypeScript SDK 在配置凭证后随 GitHub Release 发布到 PyPI 和 npm（配置见 [SDK 包发布](11-extensions-and-sdk.md#sdk-包发布)）。
 
 下表 `{tag}` 是带 `v` 的完整发布标签（如 `v0.1.0`），`{版本}` 是不带 `v` 的三段式版本号。仓库内轻量下载引导页 `docs/download.html` 与终端 / IDE 的区分说明会随发布文档一起更新。
 
