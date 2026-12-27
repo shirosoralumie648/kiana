@@ -72,6 +72,7 @@ use kiana_ext_api::ui::WidgetPlacement;
 use kiana_session_core::compaction::{CompactionPreparation, CompactionResult};
 use kiana_session_core::messages::CustomMessage;
 use kiana_session_core::session_manager::{BranchSummaryEntry, CompactionEntry, SessionEntry};
+use pretty_assertions::assert_eq;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 

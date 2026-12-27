@@ -16,6 +16,7 @@ use kiana_core::config::{
     get_self_update_command, get_self_update_unavailable_instruction, get_update_instruction,
     set_entrypoint_override_for_test, set_exec_path_override_for_test,
 };
+use pretty_assertions::assert_eq;
 use tempfile::{Builder, TempDir};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());

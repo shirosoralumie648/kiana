@@ -14,6 +14,7 @@ use kiana_session_core::work_protocol::sanitize::*;
 use kiana_session_core::work_protocol::{
     MAX_SAFE_SEQ, SCHEMA_VERSION, TRANSPORT_VERSION, manifest,
 };
+use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
 fn root() -> PathBuf {
