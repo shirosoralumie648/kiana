@@ -41,6 +41,7 @@ fn every_command_has_policy_and_surface() {
         "charter",
         "context",
         "fleet",
+        "flow",
         "permissions",
         "requirements",
         "restore",
@@ -65,7 +66,7 @@ fn every_command_has_policy_and_surface() {
     for entry in metadata {
         let (policy, surface) = match entry.name {
             "skills" | "hooks" | "theme" | "agent" | "queue" | "rewind" | "undo" | "dream"
-            | "charter" | "fleet" | "workflow" | "setup-github" => {
+            | "charter" | "fleet" | "setup-github" => {
                 (HeadlessPolicy::Unsupported, CommandSurface::Tui)
             }
             "doctor" => (HeadlessPolicy::Host, CommandSurface::Both),

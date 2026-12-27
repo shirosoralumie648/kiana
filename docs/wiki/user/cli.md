@@ -610,6 +610,21 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 `--carry-dirty` 把源仓库的已暂存、未暂存补丁和非忽略未跟踪文件带进新工作树，并保留干净的子模块索引指针变更（新工作树只写入 gitlink，不初始化子模块工作区，子模块内文件不会检出），但**不复制子模块内部的未提交改动**。复制前若发现任何已初始化子模块有未提交或未跟踪文件，创建会直接报错中止（错误信息列出子模块相对路径，并提示先在子模块内提交或 `git stash`，或不带 `--carry-dirty` 重试），同时回滚已创建的临时 worktree、分支和记录，源目录文件保持不变。仅变更已提交的 gitlink 指针、干净子模块、未初始化子模块和纯父仓库改动都可以正常创建；子模块预检流式读取索引清单，仓库里普通已跟踪文件很多、`git ls-files --stage -z` 超过 8 MiB 时也不会因单次输出上限被误判失败。`--json` 下成功返回 `"created": true` 与 `"carriedDirty": true|false`；创建失败返回非零退出码，stdout 输出 `{"carriedDirty":false,"created":false,"error":"..."}`，stderr 输出 `Error: ...`，不会把未完整携带误报成成功。
 
+### `kiana flow`
+
+```text
+kiana flow list
+kiana flow preview <name>
+kiana flow run <name> [key=value ...]
+kiana flow run --yes <name> [key=value ...]
+kiana flow status [run]
+kiana flow resume <run>
+kiana flow approve <run>
+kiana flow stop <run>
+```
+
+运行项目 `.kiana/workflows/<name>.yaml` 里的流程。`list` 列名字和最近状态，`preview <name>` 先看每一步和粗略花费量级，`run` 默认只打印步骤和花费、不开始，确认后加 `--yes` 才运行。输入写成 `key=value`，值里有空格或要当字符串时用引号（如 `notes="fix bug"`，引号内用 `\"` 和 `\\` 转义）。遇到人工确认会打印 run id 并退出，不会自动批准；用 `kiana flow approve <run>` 继续。失败后 `kiana flow resume <run>` 从失败那步接着跑，已完成的步骤不重跑。`status` 随时看进度。`stop` 停止后不能再 resume。项目未信任时 `run`/`resume`/`approve` 会被拒绝，先 `/trust`。退出码：命令本身成功 `0`（流程节点失败时文本写明失败节点，退出码仍是 `0`），被拒绝或命令出错 `1`，用法错误 `2`。见[使用 Agent 和 Work](agent-and-work.md)。
+
 ### `kiana telemetry`
 
 `kiana telemetry show` 查看待发送的产品事件，`clear` 丢弃队列。用 `kiana config set telemetry.product true|false` 修改开关。

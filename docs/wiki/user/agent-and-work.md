@@ -509,7 +509,7 @@ PM 给通用执行者派发带 `tests_passed:` 或 `file_written:` 条件的实�
 
 ### 使用 Host 编排比较
 
-以下内容供使用 Kiana Host 工作流接口的客户端参考。VS Code 扩展提供两个终端入口。它没有独立的工作流编辑页，`kiana -p` 也不能执行 `/workflow` 或 `/fleet`。可从 [Host 工作流实现](../../../crates/kiana-server/src/daemon/ide/fleet_api/workflows.rs) 核对启动、继续和取消操作。
+以下内容供使用 Kiana Host 工作流接口的客户端参考。日常运行项目里的流程用[用 /flow 运行项目里的流程](#用-flow-运行项目里的流程)或 `kiana flow`。VS Code 扩展提供两个终端入口，它没有独立的工作流编辑页，`/fleet` 仍不可用；`/flow` 在交互会话和 `kiana -p` 里都能用。可从 [Host 工作流实现](../../../crates/kiana-server/src/daemon/ide/fleet_api/workflows.rs) 核对启动、继续和取消操作。
 
 在有提交记录的受信 Git 项目里创建 `.kiana/workflows/compare.yaml`。下面的例子以 `price.py` 的会员折扣为例，每名执行者只读自己的工作树。请先检查模型和预算，再启动会产生模型请求的工作流。
 
@@ -545,7 +545,7 @@ nodes:
 
 ### 从运行明细定位失败
 
-通过 Host 查询对应的工作流和运行编号。重启后可以查看已保存的记录，查询不会恢复执行或批准门禁。
+通过 Host 查询对应的工作流和运行编号。重启后可以查看已保存的记录，查询不会恢复执行或批准门禁。用 `/flow status` 也能看到停在哪里，`/flow resume <run>` 或 `/flow approve <run>` 会接着跑（见[用 /flow 运行项目里的流程](#用-flow-运行项目里的流程)）。
 
 先核对运行编号，再按节点、图版本和执行者编号查找对应尝试。同一节点重跑前后的派工都可能出现。每次运行最多展示最近 32 名执行者，包括角色、模型、耗时、token、估算费用和已知的停止原因。模型一栏使用原生执行器实际解析的渠道和模型编号，例如 `opencode-go/glm-5.3`。未解析或缺少记录时显示“—”。带有请求预算记录的执行者还会显示累计次数和最近 8 次准入决定。
 
@@ -569,6 +569,28 @@ nodes:
 - **尚未结算** 的金额可能在任务结束后仍占用预算。请求中断、用量不全、无法确认重试次数、价格缺失或恢复时缺少必要记录，都可能让 Host 保留原预留。支出显示为零时也可能已经产生调用。实际费用以渠道账单为准。
 
 如果 Host 异常退出，尚未结算的执行者只能查到最后一次保存的检查点。旧进程中受预算约束的 Work 执行者不能直接原地恢复，原分配额度会保留。请先核对工作区、已完成的操作和可用余额，再通过工作流重新派工，避免重复执行已经生效的操作。
+
+## 用 /flow 运行项目里的流程
+
+项目里的流程写在 `.kiana/workflows/<name>.yaml`：`schema_version: 1`，`id` 与文件名相同，`entry` 是入口节点，`nodes` 里可以是 `agent`（角色和提示词）、`fleet`（多名执行者）、`command`（`argv`）、`router`（分支）、`human_gate`（人工确认）和 `loop`（最多 `max_iterations` 轮）节点。`inputs` 声明要传入的参数。`examples/workflows/` 里放了三个可以直接复制到 `.kiana/workflows/` 的例子：`release.yaml`（发版）、`fix-issue.yaml`（处理 issue）和 `weekly-deps.yaml`（每周依赖检查）。
+
+在 Agent 标签或 `kiana -p` 里输入 `/flow`：
+
+| 子命令 | 做什么 |
+| --- | --- |
+| `/flow list` | 列出项目里的流程和最近一次运行的状态 |
+| `/flow preview <name>` | 看每一步、谁执行、是否人工确认，以及粗略的模型调用次数和命令条数 |
+| `/flow run <name> [key=value ...]` | 只打印步骤和花费，不会开始；确认后加 `--yes` 才运行：`/flow run --yes <name> [key=value ...]` |
+| `/flow status [run]` | 看所有运行，或一次运行的每步进度和结果 |
+| `/flow approve <run>` | 批准停在人工确认的那一步，继续运行 |
+| `/flow resume <run>` | 失败后从失败节点接着跑，已完成的节点不重跑 |
+| `/flow stop <run>` | 停止还在运行的流程（停止即终结，不能再 resume） |
+
+同样的子命令可以从 shell 用 `kiana flow ...` 执行。`kiana flow --help` 会说明：`kiana flow run <name>` 默认只打印步骤和花费，确认后加 `--yes` 才运行；停在人工确认时会退出并打印 run id，用 `kiana flow approve <run>` 继续，不会自动批准。输入写成 `key=value`，值里有空格或要当字符串时用引号（如 `notes="fix bug"`，引号内用 `\"` 和 `\\` 转义）。
+
+`human_gate` 永远等用户输入 `/flow approve <run>`：没有超时，也不会自动通过。停在人工确认时终端会打印确认内容和下一步命令，配置了 `ui.notify` 还会发通知。运行记录按项目保存，关掉重开之后用 `/flow status` 还能看到停在哪里，`/flow approve <run>` 和 `/flow resume <run>` 可以接着跑。未信任的项目不能运行流程里的命令（先运行 `/trust`）；Command 节点仍走会话现有的权限与审批。预览里的花费只是量级，实际花费取决于模型和上下文。
+
+`.kiana/workflows` 里的流程在项目受信任时才能运行、继续或批准（`list`/`preview`/`status` 不查信任）。Work 的 F4 团队流程是另一套（`personal_home/team`），不能用 `/flow` 跑，两者本次不统一。使用 Host 工作流接口的客户端见下文。
 
 ## 把工作流测试交给 Host 验收
 

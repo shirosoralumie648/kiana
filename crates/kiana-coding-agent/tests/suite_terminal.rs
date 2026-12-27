@@ -9,6 +9,7 @@ mod ops_support;
 
 mod first_time_setup;
 mod first_time_setup_fork;
+mod flow_cli;
 mod ide_compat;
 mod ide_connect;
 mod ide_degrade;

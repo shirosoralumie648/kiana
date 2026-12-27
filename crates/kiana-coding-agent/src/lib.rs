@@ -34,6 +34,7 @@ pub mod device_auth_cli;
 pub mod doctor;
 pub mod ephemeral;
 mod executor;
+mod flow_cli;
 pub mod git_tools;
 pub mod ide;
 pub mod ide_cli;

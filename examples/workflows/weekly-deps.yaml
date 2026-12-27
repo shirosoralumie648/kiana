@@ -1,0 +1,32 @@
+# 每周依赖检查流程：Command 查重复依赖 → Agent 总结风险 → 人工确认 → 更新依赖。
+# 输入：无（直接运行）。
+# 人工确认点：confirm_update —— 看过风险总结后，才更新依赖。
+schema_version: 1
+id: weekly-deps
+entry: check
+description: 每周依赖检查：查重复依赖、总结风险，人工确认后更新
+inputs:
+  type: object
+  properties: {}
+nodes:
+  - id: check
+    type: command
+    argv: [cargo, tree, --duplicates]
+    next: summarize
+
+  - id: summarize
+    type: agent
+    role: analyst
+    prompt: >-
+      根据上一步的依赖检查输出，总结主要风险和升级建议。
+    next: confirm_update
+
+  - id: confirm_update
+    type: human_gate
+    prompt: 请确认是否按上面的建议更新依赖。
+    next: update
+
+  - id: update
+    type: command
+    argv: [cargo, update]
+    end: passed

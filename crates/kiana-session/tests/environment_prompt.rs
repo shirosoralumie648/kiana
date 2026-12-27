@@ -275,3 +275,39 @@ async fn approval_and_question_availability_follow_live_session_state() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn environment_lists_project_workflows_with_a_flow_run_hint() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let directory = harness.temp_dir.path().join(".kiana/workflows");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("release-demo.yaml"),
+            r#"
+schema_version: 1
+id: release-demo
+description: 发版演示流程
+entry: done
+nodes:
+  - id: done
+    type: command
+    argv: [echo, hi]
+    end: passed
+"#,
+        )
+        .unwrap();
+
+        let system = prompt(&harness).await;
+        let block = environment_block(&system);
+        assert!(
+            block.contains("Project workflows (.kiana/workflows): release-demo — 发版演示流程"),
+            "{block}"
+        );
+        assert!(block.contains("/flow run <name>"), "{block}");
+        assert!(block.contains("/flow run --yes <name>"), "{block}");
+        assert!(block.contains("/flow preview <name>"), "{block}");
+        harness.cleanup();
+    })
+    .await;
+}

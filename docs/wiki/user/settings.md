@@ -849,7 +849,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 - `/work accept`、`/work reject` 和旧 RPC 方法 `work.verify`、`work.accept`、`work.reject` 已移除。兼容模式用 `/work rework <id> [reason]` 提交修改请求，工作台使用统一验收协议。
 - RPC 客户端可使用 `work.approvals`、`work.approve`、`work.deny`。
 
-`/fleet`、`/workflow` 和 `/charter` 属于旧 Kiana 交互命令，当前 Agent 会话没有对应的 Kiana 命令入口。运行期的 Fleet、Workflow 和 charter 配置仍由各自的配置及 API 路径管理。
+`/fleet` 和 `/charter` 属于旧 Kiana 交互命令，当前 Agent 会话没有对应的 Kiana 命令入口。项目流程用 `/flow`（`/workflow` 是同一个命令）运行，见 [agent-and-work.md](agent-and-work.md)。运行期的 Fleet 和 charter 配置仍由各自的配置及 API 路径管理。
 
 安全边界不随 continuity 改变：PermissionEngine、凭据安全地板与（显式配置的）沙箱
 仍然生效。Worker 审批默认仍是 Headless（Ask→Deny）；需要人工审批时必须显式选择

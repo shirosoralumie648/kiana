@@ -33,6 +33,7 @@
   {app} work result <id>          Read this accepted handoff’s reply in its project
   {app} work <command>            Inspect, check, or audit durable work
   {app} worktree                  Manage project worktrees
+  {app} flow <command>            Run a project workflow from .kiana/workflows
   {app} auth device-code          Sign in using a device code
   {app} login --device-code       Alias for device authorization
   {app} devices <command>         List devices, inspect usage, revoke, or sign out
@@ -48,7 +49,7 @@
   {app} protocol migrate          Migrate or roll back host event logs
   {app} ide install jetbrains     Configure the JetBrains IDE ACP entry
   {app} ide uninstall jetbrains   Remove the JetBrains IDE ACP entry
-  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/skill/import/ide/config/doctor/connect/sync/auth/mcp/memory/sessions/stats/protocol/work/worktree
+  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/skill/import/ide/config/doctor/connect/sync/auth/mcp/memory/sessions/stats/protocol/work/worktree/flow
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)

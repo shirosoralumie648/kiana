@@ -217,6 +217,7 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
         Some("worktree") => {
             Some(crate::worktree_cli::run(&args[1..], flags.no_config, &output).await)
         }
+        Some("flow") => Some(dispatch_flow(args, flags, &output).await),
         Some("sessions") if args.get(1).is_none_or(|arg| arg != "purge") => {
             Some(crate::sessions_cli::run_read_only(
                 &args[1..],
@@ -276,6 +277,17 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
         ),
         _ => None,
     }
+}
+
+async fn dispatch_flow(args: &[String], flags: GlobalFlags, output: &Output) -> i32 {
+    crate::flow_cli::run(
+        &args[1..],
+        flags.no_config,
+        flags.offline,
+        flags.ephemeral,
+        output,
+    )
+    .await
 }
 
 pub(super) async fn dispatch_resource_commands(

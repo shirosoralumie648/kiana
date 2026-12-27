@@ -118,8 +118,7 @@ impl PrintRun {
             return None;
         }
         if panel_commands::is_panel_command_text(text)
-            && let Some(output) =
-                panel_commands::execute_headless(&session.agent_session(), text).await
+            && let Some(output) = run_panel_command(session, text, interrupt).await
         {
             self.mark_local();
             if self.shared.signal_triggered.load(Ordering::SeqCst) {
@@ -205,4 +204,30 @@ impl PrintRun {
         }
         None
     }
+}
+
+/// Runs a panel command while also watching the print-mode interrupt token:
+/// cancelling stops a `/flow run` between workflow nodes.
+async fn run_panel_command(
+    session: &dyn PrintSession,
+    text: &str,
+    interrupt: Option<&CancellationToken>,
+) -> Option<Result<String, String>> {
+    let cancel = interrupt.cloned().unwrap_or_default();
+    // 绑定到局部变量：直接写 &session.agent_session() 时，select! 展开的 future
+    // 会借用语句结束就释放的临时值（E0716）。
+    let agent_session = session.agent_session();
+    if is_flow_command_text(text) {
+        // /flow 自己处理取消（等节点收尾、persist_failure）；外层 select 先赢会直接丢掉它。
+        return panel_commands::execute_headless_with_cancel(&agent_session, text, &cancel).await;
+    }
+    tokio::select! {
+        output = panel_commands::execute_headless_with_cancel(&agent_session, text, &cancel) => output,
+        () = cancel.cancelled() => Some(Err("已中断".to_string())),
+    }
+}
+
+fn is_flow_command_text(text: &str) -> bool {
+    let name = text.split_whitespace().next().unwrap_or("");
+    matches!(name.strip_prefix('/'), Some("flow" | "workflow"))
 }

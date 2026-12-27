@@ -46,6 +46,7 @@ mod subagent_work_background;
 mod subagent_work_durable;
 mod subagent_work_graph;
 mod task_tool;
+mod user_flow;
 mod verification_critic;
 mod verify_gate;
 mod verify_work;
