@@ -23,6 +23,8 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 
 `--no-context-files`（`-nc`）或 `instructions.enabled: false` 关闭所有层的自动发现、导入和子目录按需加载。`--add-dir` 的工具权限语义独立于指令发现。[CLI 参考](cli.md#扩展资源)
 
+其他工具的全局指令（如 `~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`~/.gemini/GEMINI.md`）可用 `kiana import` 预览并导入到 Kiana 的全局指令文件，见 [CLI 参考](cli.md#kiana-import)。
+
 ## 按路径加载规则
 
 规则文件只在一类文件被读到、修改或新建时进入上下文。默认查找以下位置，递归收集扩展名为 `.md` 的文件（忽略大小写），跳过符号链接：

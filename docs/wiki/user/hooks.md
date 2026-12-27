@@ -423,3 +423,4 @@ hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler�
 
 - [权限与审批](permissions.md)：`PreToolUse` 的 `allow`/`ask` 与权限引擎的交互、项目信任。
 - [Skills 与扩展](skills-and-extensions.md)：技能、prompt 模板、主题与扩展/包管理。
+- [CLI 参考](cli.md#kiana-import)：`kiana import` 可把其他工具的 hooks 暂存到待审核列表，不会自动启用。

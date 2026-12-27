@@ -36,6 +36,7 @@ fn blocked_in_ephemeral(command: &str) -> bool {
             | "mcp"
             | "memory"
             | "doctor"
+            | "import"
     )
 }
 
@@ -143,6 +144,20 @@ async fn dispatch_cloud_commands(
     None
 }
 
+fn dispatch_protocol(args: &[String], output: &Output) -> i32 {
+    crate::protocol_cli::run(&args[1..], &get_agent_dir(), output)
+}
+
+fn dispatch_import(args: &[String], flags: GlobalFlags, output: &Output) -> i32 {
+    crate::import_cli::run(
+        &args[1..],
+        &process_cwd(),
+        &get_agent_dir().to_string_lossy(),
+        flags.no_config,
+        output,
+    )
+}
+
 pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> Option<i32> {
     let output = Output::process();
     let command = args.first().map(String::as_str);
@@ -235,17 +250,14 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
                 Err(exit) => exit.code,
             },
         ),
-        Some("protocol") => Some(crate::protocol_cli::run(
-            &args[1..],
-            &get_agent_dir(),
-            &output,
-        )),
+        Some("protocol") => Some(dispatch_protocol(args, &output)),
         Some("skill") => Some(super::skill_cli::run(
             &args[1..],
             &process_cwd(),
             &get_agent_dir().to_string_lossy(),
             &output,
         )),
+        Some("import") => Some(dispatch_import(args, flags, &output)),
         Some("update") if crate::package_manager_cli::is_native_update(args) => Some(
             handle_package_command_with_policy(
                 args,

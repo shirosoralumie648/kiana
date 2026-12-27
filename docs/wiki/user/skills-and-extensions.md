@@ -524,3 +524,4 @@ kiana install ./local/path
 
 - [Hooks（钩子）](hooks.md)：在技能/扩展生命周期之外挂接工具、会话与压缩事件。
 - [权限与审批](permissions.md)：`allowed-tools`、项目信任与审批规则。
+- [CLI 参考](cli.md#kiana-import)：`kiana import` 可导入其他工具的技能与自定义命令。

@@ -608,6 +608,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - [沙箱与执行隔离](sandbox.md)
 - [设置（settings）](settings.md)
 - [CLI 参考](cli.md)
+- [导入其他工具的配置](cli.md#kiana-import)：`kiana import` 可导入 Claude 的权限规则与权限模式。
 - [内置工具](tools.md)
 - [MCP 服务器](mcp.md)
 - [交互模式（TUI）](interactive-mode.md)

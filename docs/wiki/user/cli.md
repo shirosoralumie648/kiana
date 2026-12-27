@@ -1065,6 +1065,52 @@ kiana mcp remove myserver
 先读取全局 `<agentDir>/mcp.json`（默认 `~/.kiana/agent/mcp.json`），再读取受信项目的
 `<cwd>/.kiana/mcp.json`，最后读取 `<agentDir>/mcp.local.json` 中当前项目的条目。
 
+### `kiana import`
+
+从 Claude Code、Claude Desktop、Codex、Cursor 和 Gemini CLI 发现指令、技能、自定义命令、
+MCP 连接、Claude 权限规则、hooks 和少量通用设置，先预览再按需应用或撤销。
+
+```text
+kiana import [--from <tool>] [--scope <scope>] [--project <dir>]
+             [--select <id>] [--skip <id>] [--dry-run] [--apply] [--json]
+             [--undo] [--undo-all] [--help]
+```
+
+默认只预览，不写任何文件；`--apply` 才写入。`--json` 输出机器可读的 manifest 或应用结果。
+
+| 选项 | 说明 |
+| --- | --- |
+| `--from <tool>` | 要扫描的工具：`claude`、`claude-desktop`、`codex`、`cursor`、`gemini`、`all`（可重复，默认 `all`） |
+| `--scope <scope>` | `all`（默认）、`global`、`project` |
+| `--project <dir>` | 项目根目录（默认当前目录） |
+| `--select <id>` | 额外勾选某个 manifest item（可重复） |
+| `--skip <id>` | 跳过某个 manifest item（可重复） |
+| `--dry-run` | 只预览（不传 `--apply` 时本来就是预览） |
+| `--apply` | 应用当前勾选的 item |
+| `--json` | 输出 JSON |
+| `--undo` | 撤销最近一次导入批次 |
+| `--undo-all` | 按相反顺序撤销所有导入批次 |
+| `--help, -h` | 显示帮助 |
+
+manifest 每个 item 含 `id`、`tool`、`kind`、`scope`、`source`、`target`、`status`、`reason`、
+`selected`、`selectedByDefault`、`importable`、`alreadySupported`、`alreadyImported`、
+`requiresReview`、`needsLogin`、`secretKeys`；`summary` 汇总 `usable`、`needsChanges`、
+`cannotImport` 和 `selected`。默认只勾选 `usable` 项；`needsChanges` 项要 `--select` 明确选中
+或按 `reason` 处理后重新预览；`cannotImport` 项不能选中。
+
+项目范围的项要求 Kiana 已信任该项目（`trust.json`）才可导入。导入在
+`<agentDir>/import/state.json` 记录批次与每项摘要：重复预览会标为 `alreadyImported` 且不再
+重复写入，`--undo` 只撤销最近一批、`--undo-all` 逆序撤销全部；目标被外部修改的项会跳过并
+以退出码 `1` 结束。
+
+疑似密钥不会写入 manifest、状态文件、stdout/stderr 或目标配置：MCP 的 `env`/header 里的密钥
+字段会被丢弃并列在 `secretKeys`，需要登录的服务器在结果的 `reauth` 里提示
+`kiana mcp login <server>`。hooks 不会自动启用，只暂存到
+`<agentDir>/import/pending-hooks.json` 等待审核。
+
+`--no-config` 时不能 `--apply`、`--undo` 或 `--undo-all`（退出 `1`）；`--ephemeral` 下不可用
+（退出 `1`）。参数错误（未知选项、非法 `--from`/`--scope`、`--select` 未知 id 等）退出 `2`。
+
 ## 退出码
 
 | 退出码 | 典型场景 |
