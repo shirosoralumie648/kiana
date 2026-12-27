@@ -3,16 +3,18 @@
 
 use super::*;
 use crate::agent_session::AgentSession;
-use crate::subagent::task_tool::{TaskRequest, run_delegation_and_reply};
+use crate::subagent::task_tool::TaskRequest;
 use crate::subagent::work_store::{WorkHeader, WorkLifecycle};
 use crate::subagent::{RunId, WorkOptions, new_run_id};
 
 mod decision;
+mod record;
 mod reply;
 pub(crate) use decision::decision;
 pub use decision::{
     ProjectQuestion, answer_decision, answer_decision_with_sources, review_decision,
 };
+use record::{begin_run, record, record_after_run};
 pub use reply::{ProjectReply, project_reply};
 
 fn project(session: &AgentSession) -> Result<(PathBuf, PathBuf)> {
@@ -103,38 +105,8 @@ async fn claim(
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or("Unknown handoff.")?;
-        ticket.state = State::Running;
-        ticket.reserved_run_id = Some(new_run_id().0);
-        ticket.updated_at_ms = timestamp();
+        begin_run(ticket);
         Ok((ticket.clone(), policy))
-    })
-}
-
-fn record(root: &Path, ticket: &Ticket, status: State, receipt: Option<Receipt>) -> Result<()> {
-    update(root, |state| {
-        let current = state
-            .tickets
-            .iter_mut()
-            .find(|t| t.id == ticket.id && t.binding == ticket.binding)
-            .ok_or("Handoff binding changed.")?;
-        if current.state != State::Running || current.reserved_run_id != ticket.reserved_run_id {
-            return Err("Handoff is no longer running. Reconcile with the Work ledger.".into());
-        }
-        if current.reserved_run_id.is_some()
-            && receipt
-                .as_ref()
-                .and_then(|r| r.run_id.as_ref())
-                .is_some_and(|id| Some(id) != current.reserved_run_id.as_ref())
-        {
-            return Err("The worker Run did not match the claimed handoff.".into());
-        }
-        if status != State::Running {
-            current.reserved_run_id = None;
-        }
-        current.receipt = receipt;
-        current.state = status;
-        current.updated_at_ms = timestamp();
-        Ok(())
     })
 }
 
@@ -418,20 +390,17 @@ async fn execute_claimed(
         options = options.with_event_sink(display.event_sink());
     }
     let device_tools = ticket.device.map(DeviceScope::tools);
-    let (outcome, reply) = match Box::pin(run_delegation_and_reply(
+    let (outcome, reply, delivered) = super::follow_up::run_with_follow_up(
+        root,
+        ticket,
         session,
         request,
-        None,
         options,
         device_tools
             .as_deref()
             .or_else(|| ticket.assignment.as_ref().map(|a| a.tools.as_slice())),
-    ))
-    .await
-    {
-        Ok((result, reply)) => (Ok(result), reply),
-        Err(error) => (Err(error), None),
-    };
+    )
+    .await;
     let latest = session
         .work_engine()
         .status(work.work_id)
@@ -475,6 +444,12 @@ async fn execute_claimed(
         summary.progress.as_ref().is_some_and(|p| p.escalated),
         outcome.is_err() && summary.run_id.is_none(),
     );
+    let persisted = record_after_run(root, ticket, status, Some(summary), delivered);
+    if let Some(display) = display {
+        display.finish().await;
+    }
+    let status = persisted?;
+    let undelivered = status == State::Queued;
     // The optional, local answer is never proof of delivery. If its write
     // fails, still commit the independent verdict and do not retry execution.
     if status == State::Accepted
@@ -482,11 +457,6 @@ async fn execute_claimed(
     {
         reply::save(session, ticket, &latest, &text);
     }
-    let persisted = record(root, ticket, status, Some(summary));
-    if let Some(display) = display {
-        display.finish().await;
-    }
-    persisted?;
     let message = format!(
         "Handoff {id} · Work {} · {}",
         work.work_id.0,
@@ -494,8 +464,14 @@ async fn execute_claimed(
     );
     match outcome {
         Ok(_) if status == State::Accepted => Ok(message),
+        Ok(_) if undelivered => Err(format!(
+            "{message}. The follow-up requirement was not delivered in time."
+        )),
         Ok(_) => Err(format!(
             "{message}. Review the project's Work before continuing."
+        )),
+        Err(e) if undelivered => Err(format!(
+            "{message}. {e}. The follow-up requirement was not delivered in time."
         )),
         Err(e) => Err(format!("{message}. {e}")),
     }
@@ -597,4 +573,155 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
             "needs_review"
         }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fallback_receipt() -> Receipt {
+        Receipt {
+            work_id: 1,
+            work_uid: "work-uid".into(),
+            run_id: Some("run-00000000-0000-0000-0000-000000000001".into()),
+            lifecycle: "rejected".into(),
+            evidence: 0,
+            phase: None,
+            progress: None,
+        }
+    }
+
+    #[test]
+    fn claim_clears_the_receipt_left_by_a_follow_up_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = home.path();
+        link(root, project.path(), "photos").unwrap();
+        enqueue(
+            root,
+            "photos",
+            "Check",
+            vec!["file:index.txt exists".into()],
+        )
+        .unwrap();
+        // 追加要求没送到，run 结束退回 Queued，上一 Run 的 receipt 还在。
+        update(root, |state| {
+            let ticket = &mut state.tickets[0];
+            ticket.state = State::Queued;
+            ticket.receipt = Some(fallback_receipt());
+            Ok(())
+        })
+        .unwrap();
+        // 旧 claim 只写 Running + reserved_run_id 不清 receipt：写前校验拒绝。
+        let refused = update(root, |state| {
+            let ticket = &mut state.tickets[0];
+            ticket.state = State::Running;
+            ticket.reserved_run_id = Some(new_run_id().0);
+            Ok(())
+        });
+        assert!(refused.is_err());
+        assert_eq!(
+            projection::snapshot(root).unwrap().tickets[0].state,
+            State::Queued
+        );
+        // 新 claim 顺手清掉 receipt 和 site_check，校验通过。
+        update(root, |state| {
+            begin_run(&mut state.tickets[0]);
+            Ok(())
+        })
+        .unwrap();
+        let state = projection::snapshot(root).unwrap();
+        assert_eq!(state.tickets[0].state, State::Running);
+        assert!(state.tickets[0].receipt.is_none());
+        assert!(state.tickets[0].site_check.is_none());
+        assert!(state.tickets[0].reserved_run_id.is_some());
+    }
+
+    // claim 时的 ticket：origin 为空，和生产的 claim 一致；追加的 quote 由 push_follow_up 单独写。
+    fn claimed_running_ticket(root: &Path) -> Ticket {
+        update(root, |state| {
+            let ticket = &mut state.tickets[0];
+            ticket.state = State::Running;
+            ticket.reserved_run_id = Some("run-00000000-0000-0000-0000-000000000001".into());
+            Ok(())
+        })
+        .unwrap();
+        projection::snapshot(root).unwrap().tickets[0].clone()
+    }
+
+    fn push_follow_up(root: &Path) {
+        update(root, |state| {
+            let ticket = &mut state.tickets[0];
+            ticket.origin.push(Quote {
+                at_ms: ticket.updated_at_ms + 1,
+                source: "follow-up".into(),
+                text: "继续处理边界情况".into(),
+                excerpt: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_undelivered_follow_up_sends_the_handoff_back_to_the_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = home.path();
+        link(root, project.path(), "photos").unwrap();
+        enqueue(
+            root,
+            "photos",
+            "Check",
+            vec!["file:index.txt exists".into()],
+        )
+        .unwrap();
+        let ticket = claimed_running_ticket(root);
+        assert!(ticket.origin.is_empty());
+        push_follow_up(root);
+        let status = record_after_run(
+            root,
+            &ticket,
+            State::NeedsReview,
+            Some(fallback_receipt()),
+            0,
+        )
+        .unwrap();
+        assert_eq!(status, State::Queued);
+        let state = projection::snapshot(root).unwrap();
+        assert_eq!(state.tickets[0].state, State::Queued);
+        assert!(state.tickets[0].reserved_run_id.is_none());
+        assert!(state.tickets[0].receipt.is_some());
+    }
+
+    #[test]
+    fn a_delivered_follow_up_keeps_the_outcome() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = home.path();
+        link(root, project.path(), "photos").unwrap();
+        enqueue(
+            root,
+            "photos",
+            "Check",
+            vec!["file:index.txt exists".into()],
+        )
+        .unwrap();
+        let ticket = claimed_running_ticket(root);
+        assert!(ticket.origin.is_empty());
+        push_follow_up(root);
+        let status = record_after_run(
+            root,
+            &ticket,
+            State::NeedsReview,
+            Some(fallback_receipt()),
+            1,
+        )
+        .unwrap();
+        assert_eq!(status, State::NeedsReview);
+        assert_eq!(
+            projection::snapshot(root).unwrap().tickets[0].state,
+            State::NeedsReview
+        );
+    }
 }

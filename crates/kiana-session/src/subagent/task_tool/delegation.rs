@@ -255,6 +255,7 @@ impl Assignment {
             acceptance_criteria: request.acceptance_criteria.clone(),
             pm_assignment: is_pm,
             pm_verify_on_completion: is_pm && request.run_in_background && request.final_submission,
+            follow_up: work_options.follow_up.clone(),
             ..Default::default()
         };
         work_options.approval = if session.worker_approval_available() && store.is_some() {

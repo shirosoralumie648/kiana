@@ -374,7 +374,7 @@ impl Desk {
             "/api/work" => self.change_work(&bytes),
             "/api/settings" => self.edit_settings(&bytes),
             "/api/brief" => self.brief(&bytes).await,
-            "/api/dispatch" => self.dispatch(&bytes),
+            "/api/dispatch" => self.dispatch(&bytes).await,
             "/api/approvals" => self.answer_tool(&bytes).await,
             "/api/devices" => self.devices(&bytes).await,
             "/api/batch/preview" => self.review_batch(&bytes),
