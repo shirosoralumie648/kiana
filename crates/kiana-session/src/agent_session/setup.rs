@@ -538,6 +538,10 @@ pub(super) fn wrap_stream_with_session_policy(
                 apply_session_request_policy(&model, &context, &mut simple)?;
                 options = Some(simple);
             }
+            let internal = fast_mode::INTERNAL_REQUEST.try_with(|()| ()).is_ok();
+            if !internal && let Some(core) = core.upgrade() {
+                core.telemetry.record_request_sent();
+            }
             let stream = original(model, context, options).await?;
             if let Some(report) = report {
                 report.observe(&stream, core);

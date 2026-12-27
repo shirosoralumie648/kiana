@@ -256,6 +256,10 @@ pub(super) struct Desk {
 }
 
 impl Desk {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        (!self.tasks.is_empty()).then(|| now + Duration::from_millis(25))
+    }
+
     fn stop(&mut self) {
         for (_, task) in std::mem::take(&mut self.tasks).into_values() {
             task.abort();

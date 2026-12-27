@@ -277,13 +277,12 @@ impl NestedToolCallHost for SessionNestedHost {
             let Some(assistant_message) = core.find_last_assistant_message() else {
                 return nested_no_assistant_outcome(tool_call);
             };
-            let state = core.agent.state();
             // 工具按调用时解析（TS 的 `getTools` 是活回调），不依赖 runner 创建时的快照。
             let tools = core.get_callable_tools();
-            let context = AgentContext {
-                messages: state.messages,
-                tools: Some(state.tools),
-            };
+            let context = core.agent.with_state(|state| AgentContext {
+                messages: state.messages.clone(),
+                tools: Some(state.tools.clone()),
+            });
 
             let weak = self.core.clone();
             let hooks = tool_call_hooks::session_tool_hooks(

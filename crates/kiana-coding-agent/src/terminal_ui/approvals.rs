@@ -44,6 +44,15 @@ impl Approvals {
         self.dialog.is_some()
     }
 
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.inbox.as_ref()?;
+        if self.read.is_some() {
+            Some(now + Duration::from_millis(25))
+        } else {
+            Some(self.next)
+        }
+    }
+
     pub(crate) fn rebind(&mut self, session: &AgentSession) {
         self.session = session.clone();
         self.inbox = inbox_for(session, self.local_project);

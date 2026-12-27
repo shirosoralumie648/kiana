@@ -393,3 +393,70 @@ fn context_settings_read_non_string_thinking_level_and_model_change() {
         })
     );
 }
+
+/// 投影缓存：正常 append 与结构变化（branch/reset/replace/clone）后都必须返回
+/// 与自由函数重建一致的内容，且共享接口返回同一个 Arc。
+#[test]
+fn session_projection_cache_tracks_mutations_and_clone() {
+    use kiana_session_core::session_manager::{ReadonlySessionManager, SessionManager};
+    use std::sync::Arc;
+
+    let mut manager = SessionManager::in_memory("/tmp/kiana-projection-cache", None, None)
+        .expect("in-memory session");
+    let initial = manager.build_session_projection_shared();
+    assert!(Arc::ptr_eq(
+        &initial,
+        &manager.build_session_projection_shared()
+    ));
+    let first_id = manager.append_message(user_message("hello", 1)).unwrap();
+    let after_first = manager.build_session_projection_shared();
+    assert!(!Arc::ptr_eq(&initial, &after_first));
+    assert_eq!(after_first.messages.len(), 1);
+    assert_eq!(user_text(&after_first.messages[0]), "hello");
+
+    let second_id = manager
+        .append_message(assistant_message_full("hi", 2))
+        .unwrap();
+    let after_second = manager.build_session_projection_shared();
+    assert_eq!(after_second.messages.len(), 2);
+    assert_eq!(assistant_text(&after_second.messages[1]), "hi");
+
+    manager.branch(&first_id).unwrap();
+    let after_branch = manager.build_session_projection_shared();
+    assert_eq!(after_branch.messages.len(), 1);
+    assert!(!Arc::ptr_eq(&after_second, &after_branch));
+
+    manager.branch(&second_id).unwrap();
+    let before_replace = manager.build_session_projection_shared();
+    manager
+        .replace_message(&second_id, assistant_message_full("changed", 3))
+        .unwrap();
+    let after_replace = manager.build_session_projection_shared();
+    assert!(!Arc::ptr_eq(&before_replace, &after_replace));
+    assert_eq!(assistant_text(&after_replace.messages[1]), "changed");
+
+    manager.reset_leaf();
+    assert!(
+        manager
+            .build_session_projection_shared()
+            .messages
+            .is_empty()
+    );
+
+    manager.branch(&second_id).unwrap();
+    let mut cloned = manager.clone();
+    assert!(Arc::ptr_eq(
+        &cloned.build_session_projection_shared(),
+        &manager.build_session_projection_shared()
+    ));
+    cloned.append_message(user_message("branch", 4)).unwrap();
+    assert_ne!(
+        cloned.build_session_projection_shared().messages.len(),
+        manager.build_session_projection_shared().messages.len()
+    );
+    assert_eq!(manager.build_session_projection_shared().messages.len(), 2);
+
+    let readonly: &dyn ReadonlySessionManager = &manager;
+    let shared = readonly.build_session_projection_shared();
+    assert_eq!(*shared, readonly.build_session_projection());
+}

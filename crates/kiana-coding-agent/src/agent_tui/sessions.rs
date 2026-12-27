@@ -37,6 +37,12 @@ impl Sessions {
         }
     }
 
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.listing
+            .as_ref()
+            .map(|_| now + Duration::from_millis(25))
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.listing.is_some()
     }

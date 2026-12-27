@@ -149,6 +149,12 @@ impl Device {
     pub(crate) fn eof(&self) -> bool {
         self.term.stdin_eof()
     }
+    pub(crate) fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.term.subscribe_wake()
+    }
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.term.next_deadline()
+    }
     pub(crate) fn set_title(&mut self, title: Option<&str>) {
         let next = title.map(kiana_tui::sanitizer::sanitize_single_line);
         if next == self.title {
@@ -280,6 +286,18 @@ impl Screen {
     }
     pub(crate) fn focused(&self) -> bool {
         self.active() && self.device.borrow().focused
+    }
+
+    pub(crate) fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.device.borrow().subscribe_wake()
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.device.borrow().next_deadline()
+    }
+
+    pub(crate) fn link_wake(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.link.as_ref().map(super::shell::Link::subscribe_wake)
     }
 
     pub(crate) fn active(&self) -> bool {

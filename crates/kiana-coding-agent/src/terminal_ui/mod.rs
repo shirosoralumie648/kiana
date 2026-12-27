@@ -9,6 +9,7 @@ pub(crate) mod exit;
 pub(crate) mod footer;
 mod frame;
 pub(crate) mod help;
+pub(crate) mod idle_cpu;
 pub(crate) mod locale;
 pub(crate) mod menu;
 pub(crate) mod model_catalog;
@@ -20,6 +21,7 @@ pub(crate) mod shortcuts;
 pub(crate) mod signals;
 pub(crate) mod style;
 pub(crate) mod ultra;
+pub(crate) mod wait;
 
 pub(crate) use editor::{Caret, Editor, clean};
 pub(crate) use frame::Screen;

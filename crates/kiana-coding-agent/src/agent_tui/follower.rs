@@ -11,6 +11,12 @@ pub(super) struct Follower {
     last_error: Option<String>,
 }
 
+impl Follower {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.last_poll.map(|last| last + Duration::from_millis(250))
+    }
+}
+
 impl Ui {
     /// 只读跟随刷新与写者协作降级轮询，最多每 250 毫秒检查一次。
     pub(super) fn poll_follower(&mut self) -> bool {

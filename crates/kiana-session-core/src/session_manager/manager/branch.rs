@@ -30,6 +30,7 @@ impl SessionManager {
         }
         self.leaf_id = LeafPointer::Id(branch_from_id.to_string());
         self.leaf_selected = true;
+        self.invalidate_projection();
         Ok(())
     }
 
@@ -41,6 +42,7 @@ impl SessionManager {
     pub fn reset_leaf(&mut self) {
         self.leaf_id = LeafPointer::Null;
         self.leaf_selected = true;
+        self.invalidate_projection();
     }
 
     /// `branchWithSummary(branchFromId, summary, details?, fromHook?, usage?)`。
@@ -58,6 +60,7 @@ impl SessionManager {
         from_hook: Option<bool>,
         usage: Option<Usage>,
     ) -> Result<String, SessionManagerError> {
+        self.invalidate_projection();
         self.with_refreshed_writer(|manager| {
             if let Some(branch_from_id) = branch_from_id
                 && !manager.by_id.contains_key(branch_from_id)
@@ -95,6 +98,7 @@ impl SessionManager {
             let result = manager.append_entry(SessionEntry::BranchSummary(entry));
             if result.is_err() {
                 manager.leaf_id = previous_leaf;
+                manager.invalidate_projection();
             }
             result
         })
@@ -124,6 +128,7 @@ impl SessionManager {
         &mut self,
         leaf_id: &str,
     ) -> Result<Option<String>, SessionManagerError> {
+        self.invalidate_projection();
         let previous_session_file = self.session_file.clone();
         let path = self.get_branch(Some(leaf_id));
         if path.is_empty() {

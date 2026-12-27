@@ -367,6 +367,24 @@ pub(crate) fn snapshot_handlers(runner: &ExtensionRunner, event_type: &str) -> H
     })
 }
 
+/// 只刷新 handler 表并检查 `context` 与 `context_with_system` 是否有 handler。
+///
+/// 必须在扩展 owner/session 线程调用（内部访问扩展表）。不克隆工具/命令/渲染器，
+/// 供每个请求都要经过的上下文转换快速跳过无 handler 的情况。
+pub fn has_context_handlers(runner: &ExtensionRunner) -> bool {
+    runner.with_extensions(|extensions| {
+        extensions.iter_mut().any(|extension| {
+            crate::loader::refresh_extension_handlers(extension);
+            ["context", "context_with_system"].iter().any(|event_type| {
+                extension
+                    .handlers
+                    .get(*event_type)
+                    .is_some_and(|handlers| !handlers.is_empty())
+            })
+        })
+    })
+}
+
 /// [`snapshot_handlers`] 的纯函数形态（`project_trust` 在 runner 之外调用）。
 pub(crate) fn snapshot_from_extensions(
     extensions: &[kiana_ext_api::Extension],
@@ -1545,6 +1563,12 @@ pub async fn emit_context(
     runner: &ExtensionRunner,
     messages: Vec<kiana_agent_core::AgentMessage>,
 ) -> Result<Vec<kiana_agent_core::AgentMessage>, DispatchError> {
+    // 两个 handler 表都为空时直接返回原消息，避免每个请求都序列化整段 transcript
+    // 再进 JS 空跑。只检查表而不跳过 phase 2：任一表非空仍走完整两阶段派发，
+    // phase 1 里动态注册的 `context_with_system` 也继续生效。
+    if !has_context_handlers(runner) {
+        return Ok(messages);
+    }
     // TS: phase 1 的 `context` 快照在循环前取；phase 2 的 `context_with_system` 快照在
     // phase 1 结束之后才取（`runner.ts:1336`）。JS 循环通过
     // `__kiana_dispatch_host.snapshotContextWithSystem` 在 phase 2 开始时向 Rust 要快照，

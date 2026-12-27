@@ -14,6 +14,17 @@ pub(super) struct Unlocks {
 }
 
 impl Unlocks {
+    pub(super) fn next_deadline(&self, now: Instant, active: bool) -> Option<Instant> {
+        if !active {
+            return None;
+        }
+        if self.pending.is_some() {
+            Some(now + Duration::from_millis(25))
+        } else {
+            self.next
+        }
+    }
+
     pub(super) fn lines(
         &self,
         theme: Theme,

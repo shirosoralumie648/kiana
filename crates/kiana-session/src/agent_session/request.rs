@@ -28,7 +28,7 @@ impl Core {
     // -- 模型辅助 -----------------------------------------------------------
 
     pub(super) fn current_model(&self) -> Option<Model> {
-        self.agent.state().model
+        self.agent.with_state(|state| state.model.clone())
     }
 
     /// 当前实际回答的模型：本轮切换过备用模型时返回备用模型，否则按路由/当前选择。
@@ -68,7 +68,9 @@ impl Core {
         if !is_virtual_model(&model) {
             return None;
         }
-        let latest = find_latest_response(&self.agent.messages())?;
+        let latest = self
+            .agent
+            .with_state(|state| find_latest_response(&state.messages))?;
         let physical = self
             .model_runtime
             .get_physical_model(&latest.provider, &latest.model)?;
@@ -505,7 +507,7 @@ impl Core {
                 Err(error) => self.record_persistence_error(&error),
             }
         }
-        if self.exceeds_compaction_threshold(&route.model, &projection) {
+        if self.exceeds_compaction_threshold_with_scoped(&route.model, &projection, &scoped) {
             self.run_auto_compaction_for(CompactionReason::Threshold, false, Some(&route.model))
                 .await;
             let (_, new_context, _, new_scoped, _, _, _) =

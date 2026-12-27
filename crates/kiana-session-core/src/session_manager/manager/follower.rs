@@ -95,6 +95,7 @@ impl SessionManager {
                 .is_some_and(|version| version < CURRENT_SESSION_VERSION || version.is_nan());
             if manager.needs_migration || stale {
                 let _ = migrate_stored_to_current_version(&mut manager.file_entries);
+                manager.invalidate_projection();
                 manager.backup_before_migration()?;
                 manager.rewrite_current_file()?;
                 manager.needs_migration = false;

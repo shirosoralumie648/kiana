@@ -1413,6 +1413,58 @@ async fn context_keeps_the_system_message_when_the_handler_returns_nothing() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn context_without_handlers_returns_messages_unchanged() {
+    run_local(async {
+        let ext = extension(
+            "/ext/other.ts",
+            vec![("message_end", standard(empty_result))],
+        );
+        let test = make_runner(vec![ext]).await;
+        assert!(!dispatch::has_context_handlers(&test.runner));
+        let messages = vec![system_message("prompt"), user_message("hello")];
+        let before = serde_json::to_value(&messages).expect("messages json");
+        let result = test.runner.emit_context(messages).await.expect("context");
+        assert_eq!(serde_json::to_value(&result).expect("result json"), before);
+        assert!(test.take_errors().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_with_system_only_is_not_skipped_by_fast_path() {
+    run_local(async {
+        let ext = extension(
+            "/ext/context.ts",
+            vec![(
+                "context_with_system",
+                standard(|event, _ctx| {
+                    Box::pin(async move {
+                        let ExtensionEvent::ContextWithSystem(event) = event else {
+                            panic!("expected context_with_system");
+                        };
+                        let mut messages = event.messages;
+                        messages.push(user_message("phase2"));
+                        Ok(Some(ExtensionEventResult::Context(ContextEventResult {
+                            messages: Some(messages),
+                        })))
+                    })
+                }),
+            )],
+        );
+        let test = make_runner(vec![ext]).await;
+        assert!(dispatch::has_context_handlers(&test.runner));
+        let result = test
+            .runner
+            .emit_context(vec![system_message("prompt"), user_message("hello")])
+            .await
+            .expect("context");
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[2].role(), "user");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn context_with_system_warns_but_honors_a_dropped_system_message() {
     run_local(async {
         let ext = extension(
@@ -2312,6 +2364,7 @@ export default function(kiana) {
 "#,
             )])
             .await;
+        assert!(dispatch::has_context_handlers(&runner));
         let messages = runner
             .emit_context(vec![system_message("prompt"), user_message("hello")])
             .await

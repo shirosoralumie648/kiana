@@ -7,6 +7,7 @@ use kiana_agent_core::run_collector::{tool_status_error_type, tool_status_from_e
 
 impl Core {
     pub(super) async fn observe_run_telemetry_impl(&self, event: &AgentEvent) {
+        self.telemetry.record_runtime_event(event);
         if matches!(event, AgentEvent::AgentStart) {
             self.observe_agent_start_telemetry().await;
         }

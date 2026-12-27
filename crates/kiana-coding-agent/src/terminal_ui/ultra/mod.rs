@@ -124,6 +124,15 @@ impl Panel {
         }
     }
 
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let view = self.view.as_ref()?;
+        view.job.as_ref()?;
+        if view.hidden {
+            return Some(now + Duration::from_millis(25));
+        }
+        Some((view.tick + Duration::from_millis(300)).min(now + Duration::from_millis(25)))
+    }
+
     pub(crate) async fn poll(&mut self, notice: &mut String) -> bool {
         let Some(v) = self.view.as_mut() else {
             return false;

@@ -47,10 +47,13 @@ mod sessions;
 mod settings;
 mod turn;
 mod upstream;
+mod wake;
 
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 use crate::terminal_ui::events::{Events, content};
+use crate::terminal_ui::idle_cpu::IdleCpuSampler;
 use crate::terminal_ui::mouse::Hits;
+use crate::terminal_ui::wait::Wakes;
 use crate::terminal_ui::{
     Editor, Screen,
     locale::Locale,
@@ -501,7 +504,13 @@ pub(crate) async fn open(
     let mut dirty = true;
     let mut last_dialog = None;
     let mut last = Instant::now();
+    let mut idle = None;
     loop {
+        let mut wakes = Wakes::new(
+            screen.subscribe_wake(),
+            Some(rpc.subscribe_wake()),
+            screen.link_wake(),
+        );
         stall_monitor.beat("agent_poll");
         ui.notifier.focus(screen.focused());
         let was_open = ui.approvals.active();
@@ -509,6 +518,9 @@ pub(crate) async fn open(
         dirty |= ui.shared_updates(rpc).await;
         let (resized, keys) = screen.poll();
         dirty |= screen.repaint_requested();
+        if idle.is_some() && (dirty || !keys.is_empty() || ui.busy()) {
+            wake::record_idle_window(&mut idle, &ui.session);
+        }
         let rows = screen.size().1;
         let mut stale = resized;
         let mut changed = None;
@@ -547,9 +559,14 @@ pub(crate) async fn open(
         if dirty {
             tokio::task::yield_now().await;
         } else {
-            tokio::time::sleep(Duration::from_millis(16)).await;
+            let deadline = ui.wait_deadline(&screen, last, Instant::now());
+            if idle.is_none() && ui.idle_for_metrics() {
+                idle = Some(IdleCpuSampler::start());
+            }
+            wakes.wait_until(deadline).await;
         }
     }
+    wake::record_idle_window(&mut idle, &ui.session);
     ui.finish_requests(rpc).await;
     ui.finish_screen(&mut screen, benchmark).await;
     Ok(ui.exit.unwrap_or(Exit::Quit))

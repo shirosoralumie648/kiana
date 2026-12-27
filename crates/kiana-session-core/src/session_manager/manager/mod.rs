@@ -1,5 +1,7 @@
 //! Owns the session tree, branch pointer, and persistent append state.
 
+use std::sync::{Arc, Mutex};
+
 use indexmap::IndexMap;
 use kiana_ai::types::JsonValue;
 
@@ -72,9 +74,10 @@ pub(crate) struct AppendTransactionMarker {
 ///   新条目；
 /// - `persist == false` 时 `session_file` 为 `None`，所有写盘函数都是 no-op。
 ///
-/// 并发：本类型没有内部锁，`append_*` / `branch*` 需要 `&mut self`；跨线程共享由持有它的
+/// 并发：`append_*` / `branch*` 需要 `&mut self`；跨线程共享由持有它的
 /// 上层加锁（例如会话运行时用 `Mutex<SessionManager>`），只读者可用
-/// [`ReadonlySessionManager`] 的 `&self` 视图。
+/// [`ReadonlySessionManager`] 的 `&self` 视图。只读投影缓存内部用 `Mutex` 保护，
+/// 任何写操作都会使其失效。
 ///
 /// TS: `session-manager.ts#SessionManager`
 #[derive(Debug)]
@@ -107,6 +110,8 @@ pub struct SessionManager {
     read_only: bool,
     /// 只读打开时发现文件是旧版本，接手后需要备份并迁移重写。
     needs_migration: bool,
+    /// 最近一次构建的会话投影；任何修改会话状态的操作都会清空它。
+    projection_cache: Mutex<Option<Arc<SessionProjection>>>,
 }
 
 impl Clone for SessionManager {
@@ -134,6 +139,7 @@ impl Clone for SessionManager {
             file_identity: self.file_identity.clone(),
             read_only: self.read_only,
             needs_migration: self.needs_migration,
+            projection_cache: Mutex::new(self.cached_projection()),
         }
     }
 }
@@ -168,6 +174,10 @@ pub trait ReadonlySessionManager: Send + Sync {
     fn build_context_entries(&self) -> Vec<SessionEntry>;
     /// `buildSessionProjection()`。
     fn build_session_projection(&self) -> SessionProjection;
+    /// 与 [`Self::build_session_projection`] 相同，但允许实现共享缓存以避免整份复制。
+    fn build_session_projection_shared(&self) -> Arc<SessionProjection> {
+        Arc::new(self.build_session_projection())
+    }
     /// `getHeader()`。
     fn get_header(&self) -> Option<&SessionHeader>;
     /// `getEntries()`。
@@ -211,6 +221,9 @@ impl ReadonlySessionManager for SessionManager {
     }
     fn build_session_projection(&self) -> SessionProjection {
         SessionManager::build_session_projection(self)
+    }
+    fn build_session_projection_shared(&self) -> Arc<SessionProjection> {
+        SessionManager::build_session_projection_shared(self)
     }
     fn get_header(&self) -> Option<&SessionHeader> {
         SessionManager::get_header(self)

@@ -15,6 +15,15 @@ pub(super) struct FileMenu {
     preview: preview::Preview,
 }
 
+impl FileMenu {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.preview
+            .job
+            .as_ref()
+            .map(|_| now + Duration::from_millis(25))
+    }
+}
+
 /// Only a user action can open a diagnostic. No reference is inserted
 /// until they confirm the selected lines inside the preview.
 pub(super) fn location(output: &str) -> Option<(String, usize)> {

@@ -114,9 +114,7 @@ impl Report {
                 reason: Some(format!("{} checked changes", diff.changes.len())),
             });
             if let Some(revision) = lock(&core.last_context_revision).as_mut() {
-                revision.set_final_digest(crate::work_context::wire_digest(
-                    &request.as_context().messages,
-                ));
+                revision.set_final_digest(core.wire_digest_cached(&request.as_context().messages));
                 revision.token_estimate = self.input;
             }
         }

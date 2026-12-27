@@ -5,7 +5,10 @@ use kiana_session::integrations::git::{
     GitDiff, GitDiffScope, GitError, GitOutput, GitRunner, SystemGitRunner, collect_git_diff,
 };
 use kiana_tui::text::visible_width;
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +60,10 @@ impl Drop for View {
 }
 
 impl View {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.job.as_ref().map(|_| now + Duration::from_millis(25))
+    }
+
     fn start(cwd: String, scope: usize) -> Self {
         let cancel = CancellationToken::new();
         let signal = cancel.clone();

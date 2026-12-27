@@ -28,6 +28,10 @@ impl PendingKey {
     fn matches(&self, action: Confirmation) -> bool {
         self.action == action && self.at.elapsed() < Duration::from_secs(2)
     }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.at + Duration::from_secs(2)
+    }
 }
 
 impl Ui {

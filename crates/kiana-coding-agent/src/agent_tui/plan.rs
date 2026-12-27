@@ -14,6 +14,12 @@ pub(super) struct Approval {
     job: tokio::task::JoinHandle<Result<&'static str, String>>,
 }
 
+impl Approval {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        Some(now + Duration::from_millis(25))
+    }
+}
+
 pub(super) fn unfinished_count(plan: &SessionPlanState) -> usize {
     plan.steps
         .iter()
