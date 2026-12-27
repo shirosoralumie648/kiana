@@ -175,6 +175,9 @@ impl Ui {
                 "/ultra",
             ));
         }
+        if let Some(item) = self.goal_status_item() {
+            status.push(item);
+        }
         let pending = self.approvals.cards.len() + self.dialogs.len();
         if pending > 0 {
             status.push(StatusItem::new(

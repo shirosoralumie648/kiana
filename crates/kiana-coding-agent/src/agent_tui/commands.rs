@@ -237,6 +237,7 @@ impl Ui {
             Action::Effort => return self.effort(args),
             Action::Plan => return Box::pin(self.plan(rpc, command)).await,
             Action::Flow => return self.flow_command(args).await,
+            Action::Goal => return Box::pin(self.goal(rpc, args)).await,
             Action::Rename => {
                 self.ensure_writable()?;
                 if args.is_empty() || args.contains('\n') {

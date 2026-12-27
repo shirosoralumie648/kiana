@@ -21,6 +21,7 @@ pub(crate) mod extension_keys;
 pub(crate) use extension_keys::ExtensionKeys;
 mod files;
 mod flow;
+mod goal;
 mod init;
 mod input;
 mod inspector;
@@ -147,6 +148,7 @@ struct Ui {
     compaction: Option<compact::Pending>,
     context_review: Option<context_review::Review>,
     interruption: Option<interruption::Pending>,
+    goal: goal::State,
     restart_draft: bool,
     restore: rewind::Restore,
     picker: Option<Picker>,
@@ -249,6 +251,7 @@ impl Ui {
             compaction: None,
             context_review: None,
             interruption: None,
+            goal: Default::default(),
             restart_draft: false,
             restore: Default::default(),
             picker: None,
@@ -301,6 +304,7 @@ impl Ui {
         let mut ui = Ui::new(session, opts, can_return_to_desk);
         ui.resources = commands::resources(&resources);
         ui.show_interruption();
+        ui.restore_goal();
         for update in updates {
             ui.feed.extension_update(&update);
         }
@@ -352,7 +356,7 @@ impl Ui {
         } else if self.events.active() || !self.steering.is_empty() || self.compaction.is_some() {
             Err("本轮仍在运行，请等它结束或按 Esc 停止。".into())
         } else {
-            Ok(())
+            self.goal.ensure_idle()
         }
     }
 
@@ -429,6 +433,7 @@ impl Ui {
             dirty = true;
         }
         dirty |= self.poll_compaction(rpc).await?;
+        dirty |= self.poll_goal(rpc).await?;
         dirty |= self.poll_approval().await;
         dirty |= self.poll_flow().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
@@ -587,7 +592,7 @@ pub(crate) async fn open(
     wake::record_idle_window(&mut idle, &ui.session);
     ui.finish_requests(rpc).await;
     ui.finish_screen(&mut screen, benchmark).await;
-    Ok(ui.exit.unwrap_or(Exit::Quit))
+    Ok(ui.exit.take().unwrap_or(Exit::Quit))
 }
 
 // Register new picker routes here and add primary ones to the PTY matrix in

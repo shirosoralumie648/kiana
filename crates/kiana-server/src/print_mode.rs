@@ -77,6 +77,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::RawStdout;
+use crate::json_event::{serialize_event_line, serialize_wire_line};
+use crate::last_message::LastMessageWriter;
+use crate::legacy_output::{NullishReceiver, property_access_error};
+use crate::logging::stderr_line;
+use crate::v3_control::{
+    live_adapter::LiveAdapter,
+    traits::{ForegroundSource, ReadData},
+};
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
 use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
@@ -96,6 +105,7 @@ use kiana_ext_api::types::{
 use kiana_protocol::control::InitializeResponse;
 use kiana_protocol::result::{PermissionDenial, ProtocolStopReason, ResultSubtype};
 use kiana_session::agent_session::external_permission::ExternalPermissionHandler;
+use kiana_session::agent_session::goal::SessionGoalState;
 use kiana_session::agent_session::{
     AgentSessionError, AgentSessionEventListener, AgentSessionUnsubscribe, ExtensionBindings,
     NavigateTreeOptions as SessionNavigateTreeOptions, PromptOptions, STRUCTURED_OUTPUT_REMINDER,
@@ -118,30 +128,16 @@ use kiana_session_core::work_protocol::{
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-
-use crate::RawStdout;
-use crate::json_event::{serialize_event_line, serialize_wire_line};
-use crate::last_message::LastMessageWriter;
-use crate::legacy_output::{NullishReceiver, property_access_error};
-use crate::logging::stderr_line;
-use crate::v3_control::{
-    live_adapter::LiveAdapter,
-    traits::{ForegroundSource, ReadData},
-};
-
 mod commands;
 mod guidance;
 mod result;
-
+use self::result::{
+    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
+};
 pub use guidance::{
     MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error, terminal_prompt_error,
     terminal_prompt_error_for_runtime,
 };
-
-use self::result::{
-    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
-};
-
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrintOutputMode {
@@ -153,7 +149,6 @@ pub enum PrintOutputMode {
     /// 每次调用只输出一行 JSON 结果。
     JsonResult,
 }
-
 /// print 模式的选项。
 ///
 /// TS: `print-mode.ts#PrintModeOptions`。`messages` 默认空；`initial_message` 为空字符串时跳过
@@ -171,7 +166,6 @@ pub struct PrintModeOptions {
     /// `--yes`：把无 UI 的 `Ask` 当作 `Allow once`（只影响 Ask 回退，不是 bypass）。
     pub auto_approve_ask: bool,
 }
-
 /// print/json 模式绑定的会话面。
 ///
 /// TS `runPrintMode` 直接持有 `AgentSession`；Rust 侧用这个 trait 把会话与宿主解耦，便于
@@ -185,12 +179,18 @@ pub struct PrintModeOptions {
 pub trait PrintSession: Send + Sync {
     /// 底层 `AgentSession`（生产适配器返回克隆）。
     fn agent_session(&self) -> AgentSession;
-
+    /// 当前会话的 `/goal` 状态；没有 goal 时为 `None`。
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        None
+    }
+    /// 保存 `/goal` 状态；测试替身默认原样返回。
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        Ok(state)
+    }
     /// `session.messages`。
     fn messages(&self) -> Vec<AgentMessage> {
         self.agent_session().messages()
     }
-
     /// `session.sessionManager.getHeader()`。
     ///
     /// 这是 typed 视图（供需要结构体的调用方使用）；JSON 模式实际写出的是
@@ -198,7 +198,6 @@ pub trait PrintSession: Send + Sync {
     fn header(&self) -> Option<SessionHeader> {
         self.agent_session().session_manager().get_header().cloned()
     }
-
     /// `session.sessionManager.getHeader()` 的**原始 JSON 对象**（无 header 时为 `null`）。
     ///
     /// TS 的 `getHeader()` 返回 `JSON.parse` 得到的普通对象，`JSON.stringify` 因而保留
@@ -208,12 +207,10 @@ pub trait PrintSession: Send + Sync {
         self.agent_session()
             .with_session_manager_mut(|manager| manager.get_header_json())
     }
-
     /// `session.subscribe(listener)`。
     fn subscribe(&self, listener: AgentSessionEventListener) -> AgentSessionUnsubscribe {
         self.agent_session().subscribe(listener)
     }
-
     /// `session.agent`（TS 的公开字段）。
     ///
     /// JSON 模式用它建立 stdout 背压订阅（每个 agent 事件后等写链清空）。只有生产适配器
@@ -221,12 +218,10 @@ pub trait PrintSession: Send + Sync {
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         None
     }
-
     /// Returns the session identifier used in protocol records.
     fn session_id(&self) -> String {
         String::new()
     }
-
     /// Returns session counters used to construct the invocation result.
     fn session_stats(&self) -> SessionStats {
         SessionStats {
@@ -242,12 +237,10 @@ pub trait PrintSession: Send + Sync {
             context_usage: None,
         }
     }
-
     /// Returns the current budget state when the session tracks it.
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
         None
     }
-
     /// Returns the most recent assistant text for text output or export.
     fn last_assistant_text(&self) -> Option<String> {
         let messages = self.messages();
@@ -269,7 +262,6 @@ pub trait PrintSession: Send + Sync {
         let trimmed = kiana_json::js_trim(&text);
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
-
     /// Returns the reason the most recent assistant turn stopped.
     fn last_stop_reason(&self) -> Option<StopReason> {
         self.messages()
@@ -286,7 +278,6 @@ pub trait PrintSession: Send + Sync {
                 _ => None,
             })
     }
-
     /// Returns denied tool operations for the current invocation.
     fn permission_denials(&self) -> Vec<PermissionDenial> {
         Vec::new()
@@ -634,6 +625,15 @@ struct AgentSessionPrintSession(AgentSession);
 impl PrintSession for AgentSessionPrintSession {
     fn agent_session(&self) -> AgentSession {
         self.0.clone()
+    }
+
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        let state = self.0.goal_state();
+        state.has_goal().then_some(state)
+    }
+
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        self.0.save_goal_state(state).map_err(|e| e.to_string())
     }
 
     fn agent(&self) -> Option<kiana_agent_core::Agent> {

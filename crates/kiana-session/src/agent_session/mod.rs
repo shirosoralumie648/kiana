@@ -778,6 +778,7 @@ mod hook_health;
 mod hook_runtime;
 mod model_switch_quote;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
+pub mod goal;
 mod hooks;
 mod lsp;
 mod mcp_sampling;
@@ -847,7 +848,6 @@ use work_lifecycle::{
     scoped_recovery_entries, work_finish_store_error,
 };
 mod work_stages;
-
 // ============================================================================
 // AgentSession
 // ============================================================================

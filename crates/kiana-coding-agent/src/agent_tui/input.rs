@@ -297,6 +297,14 @@ impl Ui {
         {
             return self.retry_turn(rpc).await;
         }
+        if is("enter")
+            && self.goal_awaiting_confirmation()
+            && !self.events.active()
+            && self.images.is_empty()
+            && self.draft.text.is_empty()
+        {
+            return self.resume_goal(rpc).await;
+        }
         if self.path_key(key, rows) {
             return Ok(());
         }

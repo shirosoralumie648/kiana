@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "goal.rs"]
+mod goal;
+
 impl PrintRun {
     /// Suppress the previous assistant projection, including on local errors.
     fn mark_local(&self) {
@@ -29,6 +32,9 @@ impl PrintRun {
     ) -> Option<Result<i32, String>> {
         if metadata.headless_policy == HeadlessPolicy::Host {
             return Some(self.try_doctor(session, args).await);
+        }
+        if metadata.name == "goal" {
+            return Some(self.goal_command(session, args, interrupt).await);
         }
         if self.mode == PrintOutputMode::Json {
             return None;
