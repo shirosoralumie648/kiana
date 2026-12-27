@@ -42,6 +42,7 @@ fn every_command_has_policy_and_surface() {
         "context",
         "fleet",
         "permissions",
+        "requirements",
         "restore",
         "sandbox",
         "tasks",

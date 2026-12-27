@@ -236,7 +236,7 @@ pub async fn execute_cron_turn(
         session.0.run_session_start_hook("startup").await;
         let result = session
             .0
-            .prompt(
+            .prompt_scheduled(
                 render_prompt(request, &context),
                 PromptOptions {
                     source: Some(kiana_ext_api::events::InputSource::Extension),

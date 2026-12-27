@@ -1,4 +1,4 @@
-//! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/restore`、`/todos`、`/agents`、`/context`）。
+//! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/restore`、`/todos`、`/agents`、`/requirements`、`/context`）。
 //!
 //! 将面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
@@ -165,6 +165,12 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         tui: false,
     },
     PanelCommandInfo {
+        name: "requirements",
+        description: "Show and correct the session requirement list",
+        argument_hint: Some("[--json] | correct <id> <text>"),
+        tui: false,
+    },
+    PanelCommandInfo {
         name: "context",
         description: "Show context window usage",
         argument_hint: Some("all"),
@@ -209,7 +215,7 @@ pub fn panel_command_names() -> impl Iterator<Item = &'static str> {
 /// 返回 `None` 表示这条文本不是面板命令（调用方继续原有的 `prompt` 流程）；
 /// `Some(Ok(text))` 是可直接写入 stdout 的文本，`Some(Err(message))` 是命令错误。
 ///
-/// 输入接受首尾空白。`/sandbox`、`/work`、`/restore` 和 `/context` 接受参数。
+/// 输入接受首尾空白。`/sandbox`、`/work`、`/restore`、`/requirements` 和 `/context` 接受参数。
 pub async fn execute_headless(
     session: &AgentSession,
     text: &str,
@@ -239,6 +245,9 @@ pub async fn execute_headless(
     {
         session.refresh_context_edit_scope().await;
         return Some(crate::context_command::execute_context(session, args));
+    }
+    if name == "requirements" {
+        return Some(crate::requirements::execute_command(session, args));
     }
     if let Some(result) = crate::readonly_commands::execute_named(session, name, args) {
         return Some(result);

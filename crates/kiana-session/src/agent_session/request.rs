@@ -172,6 +172,7 @@ impl Core {
             );
             self.attach_content_retry_reminder(context);
             self.attach_pending_memory_overlays(context);
+            self.attach_requirement_overlays(context);
         }
         self.apply_pm_rules(context, model);
         self.attach_work_projection(context, model, scoped).await;
@@ -545,6 +546,7 @@ impl Core {
                 ..context
             };
             self.attach_pending_memory_overlays(&mut next);
+            self.attach_requirement_overlays(&mut next);
             return next;
         };
         if is_virtual_model(&model) || !self.exceeds_compaction_threshold(&model, &projection) {
@@ -553,6 +555,7 @@ impl Core {
                 ..context
             };
             self.attach_pending_memory_overlays(&mut next);
+            self.attach_requirement_overlays(&mut next);
             return next;
         }
         self.run_auto_compaction(CompactionReason::Threshold, false)
@@ -564,6 +567,7 @@ impl Core {
             ..context
         };
         self.attach_pending_memory_overlays(&mut next);
+        self.attach_requirement_overlays(&mut next);
         next
     }
 }

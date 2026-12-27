@@ -1513,6 +1513,7 @@ impl PrintRun {
                     reminder_text.to_owned(),
                     PromptOptions {
                         expand_prompt_templates: Some(false),
+                        source: Some(kiana_ext_api::events::InputSource::Extension),
                         ..Default::default()
                     },
                 )

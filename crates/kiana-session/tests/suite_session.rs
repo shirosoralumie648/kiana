@@ -68,6 +68,7 @@ mod regression_tree_empty_summary;
 mod remote_workspace;
 mod replay_marker;
 mod request_policy_wiring;
+mod requirements;
 mod rules;
 mod sdk_client_identity;
 mod sdk_session_manager;

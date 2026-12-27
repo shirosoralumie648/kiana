@@ -50,7 +50,7 @@ routes! {
     Detach => "/detach",
     Copy => "/copy",
     Report => "/session" | "/runtime" | ":runtime" | "/status" | "/cost" | "/usage" | "/context"
-        | "/permissions" | "/tasks" | "/todos" | "/agents",
+        | "/permissions" | "/tasks" | "/todos" | "/agents" | "/requirements",
 }
 
 impl Action {

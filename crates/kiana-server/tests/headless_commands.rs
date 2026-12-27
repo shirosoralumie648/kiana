@@ -420,6 +420,8 @@ async fn panel_commands_unchanged() {
                 "/work",
                 "/work list",
                 "/work bogus",
+                "/requirements",
+                "/requirements --json",
             ] {
                 let expected = panel_commands::execute_headless(&session, command)
                     .await

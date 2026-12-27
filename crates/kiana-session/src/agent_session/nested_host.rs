@@ -2,6 +2,7 @@
 //! Core 使用这些类型管理会话状态，宿主为嵌套执行提供工具快照并转发事件。
 
 use super::*;
+use crate::requirements::RequirementSource;
 
 // ============================================================================
 // Private state helpers
@@ -22,6 +23,7 @@ pub(super) enum DeferredSettledAction {
         text: String,
         options: PromptOptions,
         replay_session_id: Option<String>,
+        requirement_source: Option<RequirementSource>,
     },
     CustomMessage {
         message: CustomMessage,
