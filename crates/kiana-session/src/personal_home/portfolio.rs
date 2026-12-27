@@ -52,6 +52,8 @@ pub use run_receipt::{
     FinalReport, InterruptionRecord, RunReceipt, RunReceiptRecorder, SelectionRecord, TicketChange,
     TicketRecord, Totals, UsageRecord, UsageStatus,
 };
+mod auto;
+pub use auto::{apply_boundary, rework};
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{

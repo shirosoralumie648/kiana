@@ -164,6 +164,18 @@ JSON 作为文本写入 stdout，退出 `0`。无参默认等同 `status`。读�
 已移除的裸 `/work accept`、`/work reject` 一律退出 `2`，不受工作台开关影响。
 见 [G7 迁移说明](interactive-mode.md#g7-破坏性变更与迁移)。
 
+### 无人值守跑一组 Work（kiana work auto）
+
+`kiana work auto --goal <目标> --project <目录> --max-cost <美元> --max-time <时长> --unattended` 用一条命令把一句目标跑成一组已验收的 Work：管家拆单（带依赖）→ 按依赖派工 → 独立验收 → 不合格退回（附原因，每单最多 `--max-rework` 次，默认 2）→ 全部通过或到上限停下 → 写最终汇报。
+
+- 只在明确加 `--unattended` 时才派工。不加时只拆单并打印确认步骤，退出 `1`，不派任何单。
+- 参数：`--goal`、`--project`（默认当前目录）、`--max-cost`、`--max-time`（如 `30s`、`20m`、`2h`）必填；`--max-rework` 默认 2，`--max-parallel` 默认 4（当前同一项目按 1 张串行跑，只作上限记录）；`--state-dir` 默认 `<project>/.kiana/work-auto`（相对路径按 `--project` 解析，不能含 `..`）；`--json` 打印 JSON 汇报；`--offline`、`--no-config` 原样传给子会话。
+- 权限在派工前声明：`--allow-cmd <规则>`、`--write-scope <目录>`、`--network <主机>` 可重复，或用 `--permissions <file>` 读同一份 JSON 声明。执行者要运行没声明的命令时不执行，记进汇报的「没做」，其他单继续。
+- 用状态目录下的一份空白个人档案运行，不读用户自己的记忆和已登记项目；用户个人档案不变。
+- 状态写在状态目录（`state.json`）。杀掉进程后重跑同一条命令，跳过已通过的单，从没做完的单继续。
+- 状态目录里放一份 `auth.json` 副本（权限 `0600`），供子会话使用；目录里的 `.gitignore` 会忽略它，不要把状态目录提交进版本库。
+- 退出码：`0` 全部通过，`1` 部分完成（或只拆单等确认），`2` 用法错误，`3` 到上限。
+
 ## 文本输入
 
 ### stdin

@@ -1,5 +1,6 @@
 //! 本机项目登记和派工。账本查询、检查与审计继续使用只读路径。
 
+pub(crate) mod auto;
 pub(crate) mod batch;
 mod current;
 pub(crate) mod portfolio;
@@ -64,6 +65,7 @@ const HELP: &str = "Usage: kiana work [command]
   decision <handoff-id>          Show a project-local planning question as JSON
   decision <handoff-id> --reply-stdin <key>   Resume planning with a one-line answer
   take <handoff-id>              Run a reviewed brief in this project
+  auto --goal <goal> --project <dir> --max-cost <usd> --max-time <duration> --unattended  Plan, dispatch, review and report a whole batch unattended
   run [--preview] [--json] [--source-dir <dir>] <handoff-id> <directory> [<handoff-id> <directory> ...]
                                  Run 1–4 reviewed handoffs in dependency order
   list [--session <path-or-id> | --all] [--state <state>] [--json]
@@ -739,11 +741,7 @@ fn display_id(value: &Value) -> String {
     )
 }
 
-pub(crate) async fn run(
-    args: &[String],
-    settings_policy: SettingsLoadPolicy,
-    output: &Output,
-) -> i32 {
+pub(crate) async fn run(args: &[String], policy: SettingsLoadPolicy, output: &Output) -> i32 {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -752,9 +750,9 @@ pub(crate) async fn run(
         return 0;
     }
     if args.first().is_some_and(|command| command == "run") {
-        return batch::run(&args[1..], settings_policy, output).await;
+        return batch::run(&args[1..], policy, output).await;
     }
-    if let Some(code) = portfolio::dispatch(args, settings_policy, output).await {
+    if let Some(code) = portfolio::dispatch(args, policy, output).await {
         return code;
     }
     let options = match parse(args) {
@@ -764,7 +762,7 @@ pub(crate) async fn run(
             return code;
         }
     };
-    match execute(&options, settings_policy).await {
+    match execute(&options, policy).await {
         Ok((mut value, code)) => {
             if options.command != "audit" {
                 sanitize(&mut value);

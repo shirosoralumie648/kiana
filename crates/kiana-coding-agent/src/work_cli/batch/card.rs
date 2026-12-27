@@ -96,8 +96,11 @@ pub(super) fn launch(
     let exe = std::env::current_exe().ok()?;
     let mut cmd = take_process(job, &exe, agent, custom, no_config);
     // This explicit decision owns the launch. Closing the rendering client
-    // must not cancel a Work or replay it. Stdio is already disconnected.
+    // must not cancel a Work or replay it.
     detach(&mut cmd);
+    let root = kiana_session::workspace_home::root(agent, custom);
+    // 日志打不开时 redirect_log 已退回丢弃输出，派工照常。
+    let _ = redirect_log(&mut cmd, &root, job.id);
     cmd.env(REVIEWED, pin(job.id, policy));
     let mut child = cmd.spawn().ok()?;
     tokio::task::spawn_local(async move {
@@ -128,8 +131,10 @@ pub(crate) fn launch_executor(
         sources: Vec::new(),
     };
     let exe = std::env::current_exe().map_err(|_| "executor_unavailable")?;
-    take_process(&job, &exe, agent, custom, false)
-        .env(REVIEWED, pin(id, &policy))
+    let mut cmd = take_process(&job, &exe, agent, custom, false);
+    let root = kiana_session::workspace_home::root(agent, custom);
+    let _ = redirect_log(&mut cmd, &root, id);
+    cmd.env(REVIEWED, pin(id, &policy))
         .spawn()
         .map_err(|_| "spawn_failed")
 }

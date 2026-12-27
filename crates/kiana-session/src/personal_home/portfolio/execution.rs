@@ -467,9 +467,8 @@ async fn execute_claimed(
         Ok(_) if undelivered => Err(format!(
             "{message}. The follow-up requirement was not delivered in time."
         )),
-        Ok(_) => Err(format!(
-            "{message}. Review the project's Work before continuing."
-        )),
+        Ok(outcome) if outcome.is_error => Err(format!("{message}. {}", outcome.content)),
+        Ok(_) => Err(message + ". Review the project's Work before continuing."),
         Err(e) if undelivered => Err(format!(
             "{message}. {e}. The follow-up requirement was not delivered in time."
         )),
