@@ -32,6 +32,11 @@ mod checks;
 mod coverage;
 mod dependencies;
 mod execution;
+mod follow_up;
+pub use follow_up::{
+    FOLLOW_UP_ACK_WAIT, wait_for_follow_up_ack, wait_for_follow_up_ack_async,
+    wait_for_follow_up_ack_in,
+};
 mod tool_progress;
 pub use dependencies::{BatchStep, ProjectLink, project_link, review_batch};
 mod site;
@@ -311,6 +316,14 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     {
         state.version = VERSION;
     }
+    validate(&state, owner)?;
+    charter::classify(&mut state)?;
+    site::invalidate(&mut state);
+    activity::sync(&mut state, None);
+    Ok(state)
+}
+
+fn validate(state: &Portfolio, owner: &str) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
     if state.profile != owner
         || state.version < 5
@@ -362,10 +375,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     {
         return Err("Personal PM portfolio is invalid or belongs to another profile.".into());
     }
-    charter::classify(&mut state)?;
-    site::invalidate(&mut state);
-    activity::sync(&mut state, None);
-    Ok(state)
+    Ok(())
 }
 
 /// Serialize the entire read-modify-write. The lock is always released before
@@ -388,6 +398,7 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
     charter::classify(&mut state)?;
     site::invalidate(&mut state);
     ticket_watch::observe(&mut state);
+    validate(&state, &owner.profile_id)?;
     let data = private_json(&state).map_err(error)?;
     if data.len() as u64 > MAX_BYTES {
         return Err("Personal PM portfolio limit reached.".into());

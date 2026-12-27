@@ -17,6 +17,7 @@
 
 pub mod canonical_tool;
 pub mod claims;
+pub mod follow_up;
 pub mod isolation;
 pub mod nested_scope;
 pub mod permissions;
@@ -36,6 +37,7 @@ pub mod yield_tool;
 pub use canonical_tool::{
     CanonicalToolId, ToolNamespace, ToolPattern, ToolPermissionSet, ToolSelection,
 };
+pub use follow_up::FollowUpInbox;
 pub use isolation::{
     BaselineFile, BaselineSkip, IsolatedWorkspace, IsolationBackend, IsolationCapabilities,
     IsolationError, IsolationMode, IsolationOptions, NestedBaseline, NestedDelta, RepoBaseline,

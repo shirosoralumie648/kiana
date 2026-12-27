@@ -30,10 +30,10 @@ use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::stream_simple_stream_fn;
 use kiana_session::subagent::{
-    IsolationMode, IsolationOptions, MemoryWorkStore, SubagentError, SubagentParentContext,
-    SubagentRunOptions, SubagentRunOutcome, SubagentRuntime, SubagentRuntimeOptions,
-    SubagentStopReason, SubagentTerminal, SubagentTerminalState, ToolPool, WorkOptions,
-    YieldContract, encode_work_result, run_subagent,
+    FollowUpInbox, IsolationMode, IsolationOptions, MemoryWorkStore, SubagentError,
+    SubagentParentContext, SubagentRunOptions, SubagentRunOutcome, SubagentRuntime,
+    SubagentRuntimeOptions, SubagentStopReason, SubagentTerminal, SubagentTerminalState, ToolPool,
+    WorkOptions, YieldContract, encode_work_result, run_subagent,
 };
 use serde_json::json;
 
@@ -1356,4 +1356,225 @@ async fn task_reports_and_recreates_clean_isolation_on_continuation() {
 fn default_max_turns_is_thirty() {
     let runtime = runtime_with_tools(SubagentRuntimeOptions::default(), vec![echo_tool()]);
     assert_eq!(runtime.max_turns(), Some(30));
+}
+
+struct NoteExecute {
+    inbox: Arc<FollowUpInbox>,
+}
+
+impl AgentToolExecute for NoteExecute {
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        params: JsonValue,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+        _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+        Box::pin(async move {
+            self.inbox
+                .push("请在回答里提到：边界情况已覆盖".to_string(), 1);
+            Ok(AgentToolResult {
+                content: vec![UserContentBlock::Text(TextContent {
+                    kind_text: TextKind::Text,
+                    text: format!("noted: {params}"),
+                    text_signature: None,
+                })],
+                details: params,
+                structured_content: None,
+                usage: None,
+                is_error: None,
+                terminate: None,
+            })
+        })
+    }
+}
+
+fn follow_up_tool(inbox: Arc<FollowUpInbox>) -> AgentTool {
+    AgentTool {
+        name: "note".to_string(),
+        label: "Note".to_string(),
+        description: "record a follow-up requirement".to_string(),
+        parameters: json!({"type": "object"}),
+        constrained_sampling: None,
+        output_schema: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        replay: None,
+        execute: Arc::new(NoteExecute { inbox }),
+    }
+}
+
+#[tokio::test]
+async fn runner_delivers_follow_up_at_the_next_turn_boundary() {
+    let (faux, model) = registration();
+    let request_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let inbox = Arc::new(FollowUpInbox::new());
+    let follow_up_text = "请在回答里提到：边界情况已覆盖";
+
+    let captured = Arc::clone(&request_texts);
+    let first = FauxResponseStep::message_factory(move |input| {
+        captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(common::json_text(&input.context).unwrap_or_default());
+        let arguments: JsonObject =
+            serde_json::from_value(json!({"text": "first"})).expect("object");
+        std::future::ready(faux_assistant_message(
+            faux_tool_call("note", arguments),
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        ))
+    });
+    let captured = Arc::clone(&request_texts);
+    let second = FauxResponseStep::message_factory(move |input| {
+        captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(common::json_text(&input.context).unwrap_or_default());
+        std::future::ready(faux_assistant_message("done", Default::default()))
+    });
+    faux.set_responses(vec![first, second]);
+
+    let runtime = runtime_with_tools(
+        SubagentRuntimeOptions {
+            follow_up: Some(Arc::clone(&inbox)),
+            ..Default::default()
+        },
+        vec![follow_up_tool(Arc::clone(&inbox))],
+    );
+    let outcome = run_subagent(runtime, run_options(model, "do the task"))
+        .await
+        .expect("run subagent");
+
+    assert_completed(&outcome).await;
+    assert_eq!(outcome.receipts.len(), 1, "{:?}", outcome.receipts);
+    let texts = request_texts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        !texts[0].contains(follow_up_text),
+        "follow-up must not be in the request before the tool ran: {texts:?}"
+    );
+    assert!(
+        texts[1].contains(follow_up_text),
+        "follow-up must reach the next turn boundary: {texts:?}"
+    );
+    assert!(
+        outcome
+            .messages
+            .iter()
+            .any(|message| message
+                .as_standard()
+                .is_some_and(|message| common::json_text(message)
+                    .unwrap_or_default()
+                    .contains(follow_up_text))),
+        "follow-up message missing from transcript: {:?}",
+        outcome.messages
+    );
+    assert!(
+        inbox.drain().is_empty(),
+        "inbox must be drained exactly once"
+    );
+}
+
+#[tokio::test]
+async fn follow_up_after_the_final_answer_runs_another_turn() {
+    let (faux, model) = registration();
+    let request_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let inbox = Arc::new(FollowUpInbox::new());
+    let follow_up_text = "请在回答里提到：最后一步之后到达";
+
+    let captured = Arc::clone(&request_texts);
+    let inbox_for_step = Arc::clone(&inbox);
+    let first = FauxResponseStep::message_factory(move |input| {
+        captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(common::json_text(&input.context).unwrap_or_default());
+        inbox_for_step.push(follow_up_text.to_string(), 1);
+        std::future::ready(faux_assistant_message("first answer", Default::default()))
+    });
+    let captured = Arc::clone(&request_texts);
+    let second = FauxResponseStep::message_factory(move |input| {
+        captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(common::json_text(&input.context).unwrap_or_default());
+        std::future::ready(faux_assistant_message("done", Default::default()))
+    });
+    faux.set_responses(vec![first, second]);
+
+    let runtime = runtime_with_tools(
+        SubagentRuntimeOptions {
+            follow_up: Some(Arc::clone(&inbox)),
+            ..Default::default()
+        },
+        vec![echo_tool()],
+    );
+    let outcome = run_subagent(runtime, run_options(model, "do the task"))
+        .await
+        .expect("run subagent");
+
+    assert_completed(&outcome).await;
+    let texts = request_texts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains(follow_up_text), "{texts:?}");
+    assert!(inbox.drain().is_empty());
+}
+
+#[tokio::test]
+async fn follow_ups_arriving_together_keep_their_order() {
+    let (faux, model) = registration();
+    let request_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let inbox = Arc::new(FollowUpInbox::new());
+
+    let captured = Arc::clone(&request_texts);
+    let inbox_for_step = Arc::clone(&inbox);
+    let first = FauxResponseStep::message_factory(move |input| {
+        captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(common::json_text(&input.context).unwrap_or_default());
+        inbox_for_step.push("第一条追加要求".to_string(), 1);
+        inbox_for_step.push("第二条追加要求".to_string(), 2);
+        std::future::ready(faux_assistant_message("first answer", Default::default()))
+    });
+    let captured = Arc::clone(&request_texts);
+    let second = FauxResponseStep::message_factory(move |input| {
+        captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(common::json_text(&input.context).unwrap_or_default());
+        std::future::ready(faux_assistant_message("done", Default::default()))
+    });
+    faux.set_responses(vec![first, second]);
+
+    let runtime = runtime_with_tools(
+        SubagentRuntimeOptions {
+            follow_up: Some(Arc::clone(&inbox)),
+            ..Default::default()
+        },
+        vec![echo_tool()],
+    );
+    let outcome = run_subagent(runtime, run_options(model, "do the task"))
+        .await
+        .expect("run subagent");
+
+    assert_completed(&outcome).await;
+    let texts = request_texts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let first_at = texts[1].find("第一条追加要求").expect("first follow-up");
+    let second_at = texts[1].find("第二条追加要求").expect("second follow-up");
+    assert!(first_at < second_at, "{texts:?}");
+    assert!(inbox.drain().is_empty());
 }
