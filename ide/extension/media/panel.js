@@ -22,6 +22,10 @@ let sensitivePending = '';
 let localNotice = '';
 const editor = providerEditor($, post);
 const renderConversation = conversationView($('messages'), post);
+const recordView =
+  typeof recordPanel === 'function'
+    ? recordPanel($('recordPanel'), $('claimNotice'), post)
+    : { toggle() {}, update() {}, receive() {} };
 const draftKey = (s) => s.scope + '/' + s.mode + '/' + (s.conversationId || '');
 let conversations = [];
 let historyOpen = false,
@@ -979,12 +983,14 @@ function update(s) {
   $('pending').textContent = s.tool ? '使用工具 · ' + s.tool : '正在处理';
   $('tool-output').hidden = !s.toolOutput;
   $('tool-terminal').hidden = s.mode !== 'agent' || !s.toolOutput;
+  $('record').hidden = !agent;
   $('tool-terminal').onclick = () => post('conversationTerminal');
   $('tool-output').textContent = s.toolOutput || '';
   $('stream').hidden = !s.partial;
   $('stream').textContent = s.partial;
   renderPlanning(s, post);
   renderConversation(s.messages, s.scope + '/' + s.mode);
+  recordView.update(s);
   render('tickets', s.tickets, ticket);
   render('reviews', s.reviewTurns?.length ? [null, ...s.changes] : [], (file) =>
     file ? review(file) : reviewBar(s),
@@ -1134,6 +1140,7 @@ $('historyMore').onclick = () => {
 $('compact').onclick = () => post('compactConversation');
 $('newWithSummary').onclick = () => post('newConversationWithSummary');
 $('activity').onclick = () => post('activity');
+$('record').onclick = () => recordView.toggle();
 $('settings').onclick = () => settings($('config').hidden);
 $('close').onclick = () => settings(false);
 $('model').onclick = () => post('model');
@@ -1183,6 +1190,7 @@ window.addEventListener('message', ({ data }) => {
     candidateIndex = candidateItems.length ? 0 : -1;
     renderCandidates();
   }
+  if (data.action === 'recordStep') recordView.receive(data);
   if (data.action === 'providers') editor.update(data);
   if (data.action === 'projects') projects(data.projects);
   if (data.action === 'configureProvider') {
