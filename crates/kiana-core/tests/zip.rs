@@ -7,7 +7,9 @@ use std::io::Read as _;
 
 use chrono::{Datelike, Local, Timelike};
 use flate2::read::DeflateDecoder;
-use kiana_core::zip::{ZipEntry, write_zip_archive};
+use kiana_core::zip::{
+    ZipEntry, ZipReadError, ZipReadLimits, create_zip_archive, read_zip_entries, write_zip_archive,
+};
 
 fn read_u16(buffer: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([buffer[offset], buffer[offset + 1]])
@@ -170,4 +172,169 @@ fn reports_io_errors_for_missing_directories() {
     let path = dir.path().join("missing").join("x.zip");
     let error = write_zip_archive(&path, &[]).expect_err("missing directory must fail");
     assert!(matches!(error.kind(), std::io::ErrorKind::NotFound));
+}
+
+fn build_zip_with(entries: &[(&str, &[u8], u16, u16)]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut files = Vec::new();
+    let mut directory = Vec::new();
+    for (name, data, method, flags) in entries {
+        let name = name.as_bytes();
+        let compressed = if *method == 8 {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        } else {
+            data.to_vec()
+        };
+        let crc = crc32fast::hash(data);
+        let offset = files.len() as u32;
+        let mut local = Vec::new();
+        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        local.extend_from_slice(&20u16.to_le_bytes());
+        local.extend_from_slice(&flags.to_le_bytes());
+        local.extend_from_slice(&method.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(name);
+        local.extend_from_slice(&compressed);
+        files.extend_from_slice(&local);
+
+        let mut central = Vec::new();
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+        directory.extend_from_slice(&central);
+    }
+    let central_offset = files.len() as u32;
+    files.extend_from_slice(&directory);
+    files.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    files.extend_from_slice(&0u16.to_le_bytes());
+    files.extend_from_slice(&0u16.to_le_bytes());
+    files.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    files.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    files.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+    files.extend_from_slice(&central_offset.to_le_bytes());
+    files.extend_from_slice(&0u16.to_le_bytes());
+    files
+}
+
+#[test]
+fn read_zip_entries_round_trips_deflate_and_utf8_names() {
+    let archive = create_zip_archive(&[
+        ZipEntry {
+            name: "word/document.xml".to_string(),
+            data: b"<doc/>".to_vec(),
+        },
+        ZipEntry {
+            name: "报告/日志.txt".to_string(),
+            data: "内容".as_bytes().to_vec(),
+        },
+    ])
+    .expect("build zip");
+    let entries = read_zip_entries(&archive, &ZipReadLimits::default()).expect("read zip");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries["word/document.xml"], b"<doc/>");
+    assert_eq!(entries["报告/日志.txt"], "内容".as_bytes());
+}
+
+#[test]
+fn read_zip_entries_reads_stored_entries_and_data_descriptor_flag() {
+    let archive = build_zip_with(&[
+        ("stored.txt", &b"stored data"[..], 0, 0x0800),
+        ("dd.txt", &b"data descriptor"[..], 0, 0x0808),
+    ]);
+    let entries = read_zip_entries(&archive, &ZipReadLimits::default()).expect("read zip");
+    assert_eq!(entries["stored.txt"], b"stored data");
+    assert_eq!(entries["dd.txt"], b"data descriptor");
+}
+
+#[test]
+fn read_zip_entries_rejects_corrupt_truncated_and_oversized_archives() {
+    let archive = build_zip_with(&[("a.txt", &b"hello"[..], 0, 0x0800)]);
+
+    assert!(matches!(
+        read_zip_entries(&archive[..archive.len() - 5], &ZipReadLimits::default()),
+        Err(ZipReadError::MissingEndOfCentralDirectory)
+    ));
+    assert!(matches!(
+        read_zip_entries(b"not a zip", &ZipReadLimits::default()),
+        Err(ZipReadError::MissingEndOfCentralDirectory)
+    ));
+
+    let mut corrupt = archive.clone();
+    let pos = corrupt.windows(5).position(|w| w == b"hello").unwrap();
+    corrupt[pos] = b'a';
+    assert!(matches!(
+        read_zip_entries(&corrupt, &ZipReadLimits::default()),
+        Err(ZipReadError::CrcMismatch { .. })
+    ));
+
+    let small = ZipReadLimits {
+        max_entry_bytes: 2,
+        ..ZipReadLimits::default()
+    };
+    assert!(matches!(
+        read_zip_entries(&archive, &small),
+        Err(ZipReadError::EntryTooLarge { .. })
+    ));
+    let total = ZipReadLimits {
+        max_total_bytes: 2,
+        ..ZipReadLimits::default()
+    };
+    assert!(matches!(
+        read_zip_entries(&archive, &total),
+        Err(ZipReadError::TotalTooLarge)
+    ));
+    let count = ZipReadLimits {
+        max_entries: 0,
+        ..ZipReadLimits::default()
+    };
+    assert!(matches!(
+        read_zip_entries(&archive, &count),
+        Err(ZipReadError::TooManyEntries(1))
+    ));
+}
+
+#[test]
+fn read_zip_entries_reports_encrypted_unsupported_method_and_zip64() {
+    let encrypted = build_zip_with(&[("a.txt", &b"secret"[..], 0, 0x0801)]);
+    assert!(matches!(
+        read_zip_entries(&encrypted, &ZipReadLimits::default()),
+        Err(ZipReadError::Encrypted(name)) if name == "a.txt"
+    ));
+    let method = build_zip_with(&[("a.txt", &b"data"[..], 12, 0x0800)]);
+    assert!(matches!(
+        read_zip_entries(&method, &ZipReadLimits::default()),
+        Err(ZipReadError::UnsupportedMethod { method: 12, .. })
+    ));
+    let mut zip64 = build_zip_with(&[("a.txt", &b"data"[..], 0, 0x0800)]);
+    let eocd = zip64.len() - 22;
+    zip64[eocd + 10..eocd + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    assert!(matches!(
+        read_zip_entries(&zip64, &ZipReadLimits::default()),
+        Err(ZipReadError::UnsupportedZip64)
+    ));
 }
