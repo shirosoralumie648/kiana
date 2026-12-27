@@ -153,8 +153,8 @@ enum EntryRequest {
 /// [`AppendEntryFn`] 的回调可能在任何线程被轮询，而 `ExtensionApi` 只在创建它的
 /// `LocalSet` 线程上可用。桥接因此分两步：
 ///
-/// 1. 无界 `mpsc` 通道 + 一个 `spawn_local` 任务持有 `Arc<dyn ExtensionApi>`；
-/// 2. 返回的闭包把 `(custom_type, data)` 发进通道，并等待 `oneshot` 应答。
+/// 1. 有界 `mpsc` 通道（容量 128） + 一个 `spawn_local` 任务持有 `Arc<dyn ExtensionApi>`；
+/// 2. 返回的闭包异步把 `(custom_type, data)` 发进通道（满时等待），并等待 `oneshot` 应答。
 ///
 /// 等待应答让调用方在返回的 future 完成时知道写入已经执行，与同步
 /// `appendEntry` 的语义对齐：通道正常时，工具结果返回前条目已追加。并发执行的脚本之间没有额外
@@ -167,7 +167,7 @@ fn start_append_entry_bridge(
     kiana: Arc<dyn ExtensionApi>,
     token: u64,
     stop: CancellationToken,
-    mut receiver: mpsc::UnboundedReceiver<EntryRequest>,
+    mut receiver: mpsc::Receiver<EntryRequest>,
 ) {
     let registration = ApiRegistration::new(token, &kiana);
     tokio::task::spawn_local(async move {
@@ -185,7 +185,7 @@ fn start_append_entry_bridge(
     });
 }
 
-fn append_entry_sender(sender: mpsc::UnboundedSender<EntryRequest>) -> AppendEntryFn {
+fn append_entry_sender(sender: mpsc::Sender<EntryRequest>) -> AppendEntryFn {
     Arc::new(move |custom_type, data| {
         let sender = sender.clone();
         Box::pin(async move {
@@ -196,6 +196,7 @@ fn append_entry_sender(sender: mpsc::UnboundedSender<EntryRequest>) -> AppendEnt
                     data,
                     reply,
                 })
+                .await
                 .is_ok()
             {
                 let _ = receiver.await;
@@ -225,7 +226,7 @@ fn append_entry_sender(sender: mpsc::UnboundedSender<EntryRequest>) -> AppendEnt
 /// 线程调用会 panic。每次工厂执行都会分配新的注册 token，因此同一进程可以加载多个
 /// `codemode` 实例。
 ///
-/// 工具执行时的 `store()` 写入经无界通道转发到该 `LocalSet` 线程；通道正常时，调用方会
+/// 工具执行时的 `store()` 写入经有界通道转发到该 `LocalSet` 线程；通道正常时，调用方会
 /// 等到写入完成才返回工具结果。
 pub fn create_codemode_extension(options: CodemodeExtensionOptions) -> ExtensionFactory {
     Arc::new(move |kiana: Arc<dyn ExtensionApi>| {
@@ -233,7 +234,7 @@ pub fn create_codemode_extension(options: CodemodeExtensionOptions) -> Extension
         Box::pin(async move {
             let token = NEXT_API_TOKEN.fetch_add(1, Ordering::SeqCst);
             let stop = crate::builtins::bridge_lifetime(kiana.as_ref());
-            let (entry_sender, entry_receiver) = mpsc::unbounded_channel();
+            let (entry_sender, entry_receiver) = mpsc::channel(128);
 
             let mode_override = options.mode;
             let get_mode: GetModeFn = Arc::new(move || {

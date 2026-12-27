@@ -53,7 +53,9 @@ static NEXT_LOCAL_ID: AtomicU64 = AtomicU64::new(1);
 /// 注册工具，`Change` 只触发监听器重绘。`LocalOnly` 必须先 `register_local`，否则
 /// `show_mcp_manager` 的 `Send` 闭包无法按 token 取回它。
 fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOptions) {
-    let (sender, mut receiver) = mpsc::unbounded_channel::<ConnectionEvent>();
+    let (sender, mut receiver) = mpsc::channel::<ConnectionEvent>(64);
+    let queued_tools = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let wake = Arc::new(tokio::sync::Notify::new());
     let state: SharedState = Arc::new(Mutex::new(State::from_options(&options)));
     let token = NEXT_LOCAL_ID.fetch_add(1, Ordering::SeqCst);
     let stop = kiana.runtime_lifetime();
@@ -65,6 +67,8 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
         kiana: Arc::downgrade(&kiana),
         lifetime: stop.clone(),
         sender: sender.clone(),
+        queued_tools: Arc::clone(&queued_tools),
+        wake: Arc::clone(&wake),
         listeners: RefCell::new(Vec::new()),
         pending: RefCell::new(None),
         background_actions: RefCell::new(Vec::new()),
@@ -188,10 +192,9 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
     let local = Rc::downgrade(&local);
     let state = Arc::downgrade(&state);
     tokio::task::spawn_local(async move {
-        while let Some(event) = crate::builtins::receive_bridge_request(&stop, &mut receiver).await
-        {
+        let mut handle = |event: ConnectionEvent, kiana: &Arc<dyn ExtensionApi>| {
             let (Some(local), Some(state)) = (local.upgrade(), state.upgrade()) else {
-                break;
+                return false;
             };
             match event {
                 ConnectionEvent::Tools {
@@ -200,11 +203,33 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
                     server,
                 } => {
                     if start_is_current(&state, &server, attempt) {
-                        register_tools_if_ready(&kiana, &state);
-                        register_prompts(&kiana, &state, &connection, local.token);
+                        register_tools_if_ready(kiana, &state);
+                        register_prompts(kiana, &state, &connection, local.token);
                     }
                 }
                 ConnectionEvent::Change => emit_change(&local),
+            }
+            true
+        };
+        loop {
+            let queued: Vec<ConnectionEvent> = {
+                let mut queued = queued_tools
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                queued.drain().map(|(_, event)| event).collect()
+            };
+            if !queued.into_iter().all(|event| handle(event, &kiana)) {
+                break;
+            }
+            let next = tokio::select! {
+                biased;
+                () = stop.cancelled() => None,
+                () = wake.notified() => continue,
+                event = receiver.recv() => event,
+            };
+            let Some(event) = next else { break };
+            if !handle(event, &kiana) {
+                break;
             }
         }
         // Direct invalidation and runner drop bypass the SessionShutdown handler.

@@ -101,6 +101,10 @@ fn temp_patch_directory(rel: &Path) -> Result<std::ffi::OsString, String> {
 /// 临时树里的嵌套目录没有自己的 `.git`；直接在嵌套目录里跑 `git apply` 会向上找到
 /// 外层临时仓库，把目录外的路径静默跳过并返回成功。因此嵌套补丁必须从临时树根用
 /// `--directory` 指到对应子目录；mode 仍由 `apply_patch_modes` 复核。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "临时 patch 文件交给 git apply --directory 读取；git 子进程保留现有参数与错误语义"
+)]
 fn run_temp_patch(
     temp_root: &Path,
     rel: &Path,

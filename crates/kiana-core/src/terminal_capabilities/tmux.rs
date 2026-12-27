@@ -1,4 +1,8 @@
 /// Query a tmux client property with a bounded timeout.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tmux 能力查询保留固定参数与输出解析语义"
+)]
 pub fn query_tmux(format: &str) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};

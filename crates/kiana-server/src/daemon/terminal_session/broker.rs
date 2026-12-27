@@ -25,6 +25,10 @@ impl Drop for Process {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "重启自身作为终端会话 broker，需保留进程组与 stdio 语义"
+)]
 fn launch(opts: &Options, sz: Winsize) -> io::Result<(File, Process)> {
     let fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
     fcntl_setfd(&fd, FdFlags::CLOEXEC)?;

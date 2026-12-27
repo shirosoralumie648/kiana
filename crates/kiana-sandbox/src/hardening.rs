@@ -40,6 +40,10 @@ pub(crate) fn disable_core_dumps() -> io::Result<()> {
 ///
 /// Call before creating threads. No signal handler or foreign code may access
 /// the environment concurrently with this call.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "pre-main 安全硬化，必须在创建任何线程前按 R09 清除动态加载器环境变量"
+)]
 pub unsafe fn pre_main_hardening() -> io::Result<()> {
     for (name, _) in std::env::vars_os() {
         if is_loader_env(&name) {

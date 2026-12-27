@@ -106,6 +106,10 @@ pub(crate) fn default_program(env: &serde_json::Map<String, Value>) -> String {
         .unwrap_or_else(|| "/bin/sh".into())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-env 不依赖 kiana-core；PTY 子进程需保留参数与终端设置语义"
+)]
 fn command(request: &PtyRequest, program: &str) -> Command {
     let mut command = Command::new(program);
     if let Some(argv) = &request.argv {

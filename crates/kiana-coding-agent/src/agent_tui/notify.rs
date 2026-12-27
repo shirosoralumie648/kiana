@@ -189,6 +189,10 @@ fn executable(program: &str, roots: &[PathBuf]) -> Option<PathBuf> {
         .find(|p| outside(p, roots) && p.is_file())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "桌面通知程序按平台与用户配置选择，需保留 detach、忽略失败与参数语义"
+)]
 fn send(session: &AgentSession, text: &'static str) {
     let settings = session.settings_manager();
     let effective = settings

@@ -106,6 +106,10 @@ pub(in crate::remote::env::node) fn get_bash_shell_config(shell: &str) -> ShellC
 ///
 /// 只用于探测 shell 路径：stderr 丢弃，stdout 用 `from_utf8_lossy` 解码；超时后
 /// `command.output()` 的 future 被丢弃，`kill_on_drop(true)` 随之杀掉这个子进程。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "node shell 配置命令需保留 program、参数与超时语义"
+)]
 async fn run_command(program: &str, args: &[&str], timeout_ms: u64) -> (String, Option<i32>) {
     let mut command = tokio::process::Command::new(program);
     command
@@ -266,6 +270,10 @@ pub(super) fn get_shell_env(
 /// 调用点可以在任何阶段无条件调用。Unix 先对进程组 `-pid` 发 `SIGKILL`，失败再回退为只杀 `pid`；
 /// Windows 把 `taskkill /F /T /PID` 启动为独立进程、不等待结果。两种实现都是
 /// “发信号/启动命令后立即返回”，不会等待目标真正退出。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "非 Unix 平台用 taskkill 结束进程树，需保留参数与忽略失败语义"
+)]
 pub(in crate::remote::env::node) fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid
         .and_then(|pid| i32::try_from(pid).ok())

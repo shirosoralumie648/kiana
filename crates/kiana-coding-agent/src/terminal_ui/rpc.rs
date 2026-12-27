@@ -148,6 +148,10 @@ async fn run_desk(mut rpc: Rpc, desk: impl Future<Output = Result<(), String>>) 
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "RawStdout::write_raw 是同步回调，协议帧不能 try_send 丢弃也不能 await，因此输出队列保留无界通道；接收端由终端/外部兼容客户端任务持续消费，服务端 transport 写出后会 await wait_for_backpressure，但同步 raw 写入可能领先于背压，客户端长时间不读时帧会在内存排队，剩余风险已列入遗留项"
+)]
 pub(crate) async fn run(
     runtime: AgentSessionRuntime,
     opts: Launch,

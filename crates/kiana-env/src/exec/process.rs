@@ -19,6 +19,10 @@ struct Pipes {
     stderr: ChildStderr,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-env 不依赖 kiana-core；exec 子进程需保留 program 参数与平台扩展语义"
+)]
 fn prepare_command(
     request: &ExecRequest,
     program: &str,

@@ -38,6 +38,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kiana_ai::types::JsonValue;
+use kiana_core::atomic_file::{AtomicWriteMode, write_atomic};
 
 use crate::session_manager::{
     CURRENT_SESSION_VERSION, SessionHeader, SessionManager, SessionManagerError, SessionTypeMarker,
@@ -151,7 +152,8 @@ pub fn serialize_session_branch(
 /// - `output_path` 为 `None` 时用默认文件名；`Some` 时交给 `kiana_core::paths::resolve_path`
 ///   解析（绝对路径忽略基准目录，相对路径相对当前进程 cwd；取不到 cwd 时基准回退为 `"."`）。
 /// - 父目录非空且不存在时用 `create_dir_all` 递归创建；已存在则跳过。
-/// - 内容是直接截断写入，没有临时文件或原子替换。
+/// - 内容先写同目录临时文件再原子替换（[`write_atomic`]），保留已有权限、新文件 `0644`，
+///   并拒绝符号链接目标/父目录。
 /// - 返回解析后的路径（基准是绝对路径时结果为绝对路径）。
 ///
 /// # 错误
@@ -188,7 +190,11 @@ pub fn export_session_to_jsonl(
         std::fs::create_dir_all(parent)?;
     }
     let contents = serialize_session_branch(session_manager, create_trailing_entries);
-    std::fs::write(&file_path, contents)?;
+    write_atomic(
+        Path::new(&file_path),
+        contents.as_bytes(),
+        AtomicWriteMode::ProjectShared,
+    )?;
     Ok(file_path)
 }
 

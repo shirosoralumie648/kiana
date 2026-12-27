@@ -63,6 +63,10 @@ const PROVIDER_ORDER: &[&str] = &[
     "zai-coding-cn",
 ];
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "build.rs 把生成的模型目录写到 OUT_DIR；kiana-core 不是 build dependency，且构建期没有运行时"
+)]
 fn main() {
     println!("cargo:rerun-if-env-changed=KIANA_MODEL_DATA_DIR");
     println!("cargo:rerun-if-changed=build.rs");

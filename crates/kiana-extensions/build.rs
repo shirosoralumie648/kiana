@@ -131,6 +131,10 @@ const SHIM_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "build.rs 把生成的 virtual_files.rs 写到 OUT_DIR；kiana-core 不是 build dependency，且构建期没有运行时"
+)]
 fn main() {
     println!("cargo:rerun-if-changed={VENDOR_DIR}");
     println!("cargo:rerun-if-changed=js/virtual");

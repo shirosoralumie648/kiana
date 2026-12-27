@@ -994,6 +994,10 @@ fn parse_fd_stdout(stdout: &str) -> Vec<FdEntry> {
 }
 
 /// `walkDirectoryWithFd(baseDir, fdPath, query, maxResults, signal, maxDepth?)`。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fd 目录遍历子进程需保留参数与流式输出语义"
+)]
 async fn walk_directory_with_fd(
     base_dir: &str,
     fd_path: &str,
@@ -2014,6 +2018,10 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
 ///
 /// TS 的 `resolveFdPath` 在 `test/autocomplete.test.ts` 里，是 fd 用例是否运行的门槛；
 /// 这里作为公开工具函数保留（Rust 测试与下游 `kiana-interactive` 复用同一逻辑）。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fd 路径探测需保留固定参数与输出解析语义"
+)]
 pub fn resolve_fd_path() -> Option<String> {
     let command = if cfg!(windows) { "where" } else { "which" };
     let output = std::process::Command::new(command)

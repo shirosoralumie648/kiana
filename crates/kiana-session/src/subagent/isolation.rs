@@ -1479,6 +1479,10 @@ fn capture_repo_delta_against(
 }
 
 /// `git diff --no-index --binary -- /dev/null <relative>`；退出码 1 表示有差异。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git 子进程需保留参数与输出解析语义"
+)]
 fn diff_untracked_file(repo: &Path, relative: &str) -> Result<Vec<u8>, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
@@ -1547,6 +1551,10 @@ pub fn repository_root(path: impl AsRef<Path>) -> Result<PathBuf, IsolationError
     git_toplevel(path.as_ref())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "临时 patch 文件交给 git apply 读取，需保留现有临时文件生命周期；git 子进程保留现有参数与错误语义"
+)]
 fn apply_patch(repo: &Path, patch: &[u8]) -> Result<(), IsolationError> {
     if patch.is_empty() {
         return Ok(());
@@ -2174,6 +2182,10 @@ fn worktree_registered(git_root: &Path, worktree: &Path) -> Result<bool, Isolati
     Ok(false)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git branch 探测需保留参数与输出解析语义"
+)]
 fn branch_exists(git_root: &Path, branch: &str) -> Result<bool, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
@@ -2473,6 +2485,13 @@ impl IsolationCapabilities {
     }
 }
 
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "reflink 探针在临时目录写两个小文件并 clone，仅 Linux 分支使用"
+    )
+)]
 fn probe_reflink(root: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {

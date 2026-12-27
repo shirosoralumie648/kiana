@@ -84,6 +84,10 @@ pub(super) fn mkdtemp_in(base: &Path, prefix: &str) -> Result<PathBuf, SshFailur
 /// 被忽略。指纹只是展示材料，TS 注释明确说明它不等于认证，是否信任应由所有者核对后决定。
 ///
 /// TS: packages/env/src/ssh.ts#scanHostKey
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ssh-keyscan 子进程需保留参数与输出解析语义"
+)]
 pub async fn scan_host_key(target: &SshTarget) -> Result<(Vec<String>, Vec<String>), SshFailure> {
     let directory = mkdtemp("kiana-env-hostkey-")?;
     let result = async {

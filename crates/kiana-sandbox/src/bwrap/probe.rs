@@ -316,6 +316,10 @@ fn cached_probe(
     Ok(result)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-sandbox 不依赖 kiana-core；bwrap 探针需保留隔离参数与输出解析"
+)]
 fn probe(path: &Path, program: &Path, network_access: bool) -> Result<ProbeResult, SandboxError> {
     let filter = seccomp::bwrap_filter(network_access)?;
     let fd = filter.as_raw_fd();

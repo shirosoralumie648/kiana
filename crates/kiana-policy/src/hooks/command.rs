@@ -320,6 +320,10 @@ async fn kill_and_reap(child: &mut Child, guard: &mut ProcessGroupGuard) -> Opti
     child.wait().await.ok()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "按平台用 cmd 或 /bin/sh -c 执行 hook 命令，需保留 shell 参数与错误语义"
+)]
 fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {

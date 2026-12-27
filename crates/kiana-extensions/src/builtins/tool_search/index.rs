@@ -16,13 +16,13 @@
 //! `ToolDefinition::execute` 要求执行器 `Send + Sync`（见上节），而把
 //! `Arc<dyn ExtensionApi>` 直接捕获进执行器无法满足该约束（`!Send` 表示值不能跨线程移动；
 //! `LocalSet` 是 tokio 提供的单线程任务上下文）。这三个调用又都需要等待完成或结果，
-//! 不能只“发出去”就不管；因此这里用 `tokio::sync::mpsc::UnboundedSender` 传请求、每个请求
+//! 不能只“发出去”就不管；因此这里用 `tokio::sync::mpsc::Sender` 传请求、每个请求
 //! 自带一个 `oneshot` 送回结果：发送端是纯数据（`Send + Sync`），真正调用 API 的任务留在
 //! `LocalSet` 上。
 //!
 //! # 注册与执行流程
 //!
-//! 1. 工厂被调用时，`start_extension_api_tools` 创建无界通道，并在当前 `LocalSet` 上
+//! 1. 工厂被调用时，`start_extension_api_tools` 创建有界通道（容量 64），并在当前 `LocalSet` 上
 //!    `spawn_local` 一个转发任务；任务持有 `Arc<dyn ExtensionApi>`。
 //! 2. 工厂用这个 `ToolSearchTools` 实现调用
 //!    [`crate::builtins::tool_search::tool::create_tool_search_tool_definition`] 构造工具定义，随后
@@ -34,7 +34,7 @@
 //!
 //! # 顺序与失败模式
 //!
-//! - 通道无界，发送不会等待；所有请求由**同一个**任务按发送顺序串行执行，因此单次
+//! - 通道有界，满时异步发送等待；所有请求由**同一个**任务按发送顺序串行执行，因此单次
 //!   `getActiveTools` 看到的是该请求被处理时的会话状态。两次独立调用之间没有事务性：
 //!   搜索流程先读 active、再写回整份列表，期间其它来源的激活会被这份快照覆盖；
 //!   `setActiveTools` 是整体替换，见 [`crate::builtins::tool_search::tool::ToolSearchTools`] 的契约。
@@ -59,7 +59,7 @@ use crate::builtins::tool_search::tool::{
 
 /// 转发任务收到的一次调用。
 ///
-/// 每个请求都自带一个 `oneshot::Sender` 作为回复通道；无界通道只承载请求，因此并发请求
+/// 每个请求都自带一个 `oneshot::Sender` 作为回复通道；有界通道只承载请求，因此并发请求
 /// 不会把回复串到一起。请求被处理前若发送方离开，转发任务写回复时会失败，该失败被忽略。
 enum ToolsRequest {
     /// `getAllTools()`。
@@ -85,7 +85,7 @@ enum ToolsRequest {
 /// 它因此是 `Send + Sync`，可以安全地放进 `ToolDefinition::execute` 的 `Arc` 里；API 调用
 /// 全部由 `start_extension_api_tools` 创建的同线程任务完成。
 struct ExtensionApiTools {
-    sender: mpsc::UnboundedSender<ToolsRequest>,
+    sender: mpsc::Sender<ToolsRequest>,
 }
 
 impl ExtensionApiTools {
@@ -98,7 +98,7 @@ impl ExtensionApiTools {
         build: impl FnOnce(oneshot::Sender<T>) -> ToolsRequest,
     ) -> Option<T> {
         let (reply, receiver) = oneshot::channel();
-        self.sender.send(build(reply)).ok()?;
+        self.sender.send(build(reply)).await.ok()?;
         receiver.await.ok()
     }
 }
@@ -147,7 +147,7 @@ impl ToolSearchTools for ExtensionApiTools {
 fn start_extension_api_tools(
     kiana: Arc<dyn ExtensionApi>,
     stop: CancellationToken,
-    mut receiver: mpsc::UnboundedReceiver<ToolsRequest>,
+    mut receiver: mpsc::Receiver<ToolsRequest>,
 ) {
     tokio::task::spawn_local(async move {
         while let Some(request) =
@@ -189,7 +189,7 @@ pub fn create_tool_search_extension() -> ExtensionFactory {
     Arc::new(move |kiana: Arc<dyn ExtensionApi>| {
         Box::pin(async move {
             let stop = crate::builtins::bridge_lifetime(kiana.as_ref());
-            let (sender, receiver) = mpsc::unbounded_channel();
+            let (sender, receiver) = mpsc::channel(64);
             let tools = Arc::new(ExtensionApiTools { sender });
             let mut definition =
                 create_tool_search_tool_definition(ToolSearchToolOptions { tools: Some(tools) });

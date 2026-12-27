@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) struct Login {
     cancel: CancellationToken,
-    receiver: mpsc::UnboundedReceiver<host::RedirectRequest>,
+    receiver: mpsc::Receiver<host::RedirectRequest>,
     request: Option<host::RedirectRequest>,
 }
 impl Drop for Login {
@@ -18,7 +18,7 @@ impl Drop for Login {
 
 impl Login {
     pub(super) fn start() -> (Self, Action) {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         let action = Action::Login {
             sender,

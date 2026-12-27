@@ -367,6 +367,10 @@ async fn process_credentials(
 }
 
 #[cfg(any(unix, windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-ai 依赖方向禁止依赖 kiana-core（会成环）；凭据进程需保留 sh/cmd 参数与输出语义"
+)]
 async fn run_credential_process(command: &str) -> std::io::Result<std::process::Output> {
     #[cfg(unix)]
     let mut child = {

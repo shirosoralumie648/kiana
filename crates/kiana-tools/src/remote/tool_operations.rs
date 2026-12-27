@@ -514,14 +514,16 @@ impl RemoteBashOperations {
         options: BashExecOptions<'_>,
     ) -> Result<BashExecResult, BoxError> {
         let signal = AbortSignal::new();
-        let (output, mut chunks) = mpsc::unbounded_channel::<String>();
+        // 有界队列：`on_output` 是同步回调不能 await；队列满说明消费端还没跟上，丢掉新的
+        // 进度块（流式显示输出，最终结果由 `BashExecResult` 单独返回）。
+        let (output, mut chunks) = mpsc::channel::<String>(64);
         let shell_options = ShellExecOptions {
             cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
             env: options.env,
             inherit_env: Some(true),
             timeout: options.timeout,
             on_output: Some(Arc::new(move |text, _, _| {
-                let _ = output.send(text.to_owned());
+                let _ = output.try_send(text.to_owned());
             })),
             ..Default::default()
         };

@@ -357,14 +357,13 @@ impl HookRuntime {
             .is_some_and(CancellationToken::is_cancelled)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "同步回调每 hook 至多一次")]
     fn completion_sender(self: &Arc<Self>) -> Option<mpsc::UnboundedSender<AsyncCompletion>> {
         let mut state = lock(&self.async_hooks);
         if self.is_closed() {
             return None;
         }
-        if let Some(sender) = &state.completions
-            && !sender.is_closed()
-        {
+        if let Some(sender) = state.completions.as_ref().filter(|s| !s.is_closed()) {
             return Some(sender.clone());
         }
         let local = session_local_set()?;

@@ -2519,6 +2519,80 @@ export default function(kiana) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn user_bash_operations_bounded_on_data_drops_excess_chunks_from_fast_js_sender() {
+    run_local(async {
+        let e2e = E2e::new();
+        let (runner, errors) = e2e
+            .runner(&[(
+                "ops_flood",
+                r#"
+export default function(kiana) {
+  kiana.on("user_bash", () => ({
+    operations: {
+      async exec(_command, _cwd, options) {
+        const chunk = new TextEncoder().encode("x".repeat(1024));
+        for (let i = 0; i < 10000; i++) {
+          options.onData(chunk);
+        }
+        return { exitCode: 0 };
+      },
+    },
+  }));
+}
+"#,
+            )])
+            .await;
+        let result = runner
+            .emit_user_bash(user_bash_event())
+            .await
+            .expect("user_bash")
+            .expect("operations");
+        let UserBashEventResult::Operations(operations) = result else {
+            panic!("expected operations");
+        };
+        let received = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let received_ref = Arc::clone(&received);
+        let on_data = move |bytes: &[u8]| {
+            // 慢接收方：每块睡 1 ms。
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            received_ref
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(bytes.len());
+        };
+        let exec = operations
+            .exec(
+                "flood",
+                "/tmp",
+                kiana_ext_api::tool_result::BashExecOptions {
+                    on_data: &on_data,
+                    signal: None,
+                    timeout: None,
+                    env: None,
+                    login: false,
+                },
+            )
+            .await
+            .expect("exec");
+        assert_eq!(exec.exit_code, Some(0));
+        let chunks = received
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // JS 同步循环发送 10_000 次时接收任务无法 drain，有界队列（容量 64）之外的块
+        // 被丢弃，内存不随发送次数增长。
+        assert!(!chunks.is_empty(), "at least one chunk should be delivered");
+        assert!(
+            chunks.len() <= 64,
+            "bounded onData queue should drop excess chunks, got {}",
+            chunks.len()
+        );
+        assert!(chunks.iter().all(|len| *len == 1024));
+        assert!(take_collected(&errors).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn user_bash_operations_drop_on_cancel_ignores_late_js_on_data() {
     run_local(async {
         let e2e = E2e::new();

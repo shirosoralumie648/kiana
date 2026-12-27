@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use kiana_core::atomic_file::{AtomicWriteMode, write_atomic};
+
 use super::super::WorkspaceBaseline;
 
 pub(crate) const SIDECAR_VERSION: u32 = 1;
@@ -71,15 +73,12 @@ pub(crate) fn save_handoff_sidecar(sidecar: &HandoffSidecar) -> Result<(), Hando
     let value = serde_json::to_value(sidecar)
         .map_err(|error| HandoffError::Message(format!("sidecar encode failed: {error}")))?;
     let text = kiana_json::stringify_pretty(&value, 2);
-    let tmp = dir.join(format!(".{}.{}.tmp", sidecar.id, uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, text.as_bytes())?;
-    match std::fs::rename(&tmp, sidecar_path(&sidecar.state_dir, &sidecar.id)) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(error.into())
-        }
-    }
+    write_atomic(
+        &sidecar_path(&sidecar.state_dir, &sidecar.id),
+        text.as_bytes(),
+        AtomicWriteMode::ProjectShared,
+    )?;
+    Ok(())
 }
 
 /// 保存本次运行的交接记录，同时保留同一副本最早的 baseline 和全部验收标准。
