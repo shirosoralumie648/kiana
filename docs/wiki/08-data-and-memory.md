@@ -70,6 +70,8 @@
 
 会话数据是跨版本用户数据。新增记录字段时检查默认值、旧记录读取、未知记录类型、序列化顺序、数值语义和部分损坏处理。改变解释方式时增加带版本的迁移，并保持旧会话可诊断。
 
+会话里的提示词前缀快照保存为自定义记录 `kiana.prompt.snapshot`（`schemaVersion: 1`，`revision` 递增）；没有这条记录的旧会话照常编译一次并补写。
+
 ### 同名会话与跨项目恢复
 
 以同一用户的两个项目 `a-b` 和 `a/b` 为例，默认目录编码会把路径分隔符转换成连字符。项目可能映射到相同目录。项目内的[列表和精确查找](../../crates/kiana-session-core/src/session_manager/manager/listing.rs)以及[继续最近会话](../../crates/kiana-session-core/src/session_manager/manager/construction.rs)还要核对头部的 `cwd`。显式文件路径和跨项目分叉另走 [CLI 会话选择](../../crates/kiana-coding-agent/src/app/session_selection.rs)。
