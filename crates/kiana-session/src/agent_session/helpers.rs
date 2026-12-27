@@ -514,3 +514,12 @@ pub(super) fn answer_room_error(
     .with_name(name)
     .with_detail(serde_json::to_value(room).unwrap_or(serde_json::Value::Null))
 }
+
+/// 扩展注册失败时按 TS 的同步抛出语义中断动作。
+///
+/// `kiana-ext-api` 的 provider 动作签名返回 `()`（冻结契约）；`kiana-extensions` 的 runner 把
+/// 注入的 Rust 闭包装进 `catch_item`，panic 的 payload 会经 `PROVIDER_ACTION_ERROR`
+/// 变成扩展调用点的同步 JS 异常（见 `runner/mod.rs#bind_core`）。
+pub(super) fn throw_provider_error(error: impl std::fmt::Display) -> ! {
+    panic!("{error}");
+}

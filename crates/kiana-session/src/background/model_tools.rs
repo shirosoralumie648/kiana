@@ -287,7 +287,7 @@ fn parse_timeout_ms(params: &Value) -> Result<u64, AgentToolError> {
     }
 }
 
-async fn owned_record(
+pub(crate) async fn owned_record(
     manager: &Arc<BackgroundTaskManager>,
     parent_session_id: &str,
     task_id: &str,
@@ -341,7 +341,7 @@ async fn wait_for_task(
     }
 }
 
-fn status_text(record: &BackgroundTaskRecord) -> String {
+pub(crate) fn status_text(record: &BackgroundTaskRecord) -> String {
     let mut text = format!(
         "Background task {}: {}",
         record.task_id,
@@ -376,7 +376,7 @@ fn status_text(record: &BackgroundTaskRecord) -> String {
     text
 }
 
-fn status_details(record: &BackgroundTaskRecord, action: &str) -> Value {
+pub(crate) fn status_details(record: &BackgroundTaskRecord, action: &str) -> Value {
     let terminal = record.terminal.as_ref();
     json!({
         "taskId": record.task_id.clone(),
@@ -391,7 +391,7 @@ fn status_details(record: &BackgroundTaskRecord, action: &str) -> Value {
     })
 }
 
-fn output_result(
+pub(crate) fn output_result(
     mut text: String,
     mut details: Value,
     record: &BackgroundTaskRecord,
@@ -415,7 +415,7 @@ fn output_result(
     text_result(text, details)
 }
 
-fn text_result(text: String, details: Value) -> AgentToolResult<Value> {
+pub(crate) fn text_result(text: String, details: Value) -> AgentToolResult<Value> {
     AgentToolResult {
         content: vec![UserContentBlock::Text(TextContent {
             kind_text: TextKind::Text,
@@ -430,7 +430,7 @@ fn text_result(text: String, details: Value) -> AgentToolResult<Value> {
     }
 }
 
-fn tool_error(message: impl Into<String>) -> AgentToolError {
+pub(crate) fn tool_error(message: impl Into<String>) -> AgentToolError {
     AgentToolError {
         message: message.into(),
         name: None,

@@ -348,7 +348,7 @@ impl Core {
                 Some(DeliverAs::FollowUp) => self.agent.follow_up(agent_message),
                 _ => self.agent.steer(agent_message),
             }
-            self.record_requirement_best_effort(&requirement_text, RequirementSource::System);
+            self.note_steering_and_record_requirement(&requirement_text);
         } else if trigger_turn == Some(true) {
             if self.is_emitting_agent_settled.load(Ordering::SeqCst) {
                 lock(&self.deferred_settled_actions).push(DeferredSettledAction::CustomMessage {

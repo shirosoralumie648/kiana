@@ -270,6 +270,8 @@ async fn approval_and_question_availability_follow_live_session_state() {
         assert!(unattended.contains(
             "AskUserQuestion: unavailable (unattended run; no interactive user can answer)."
         ));
+        assert!(unattended.contains("我替你决定了什么"));
+        assert!(unattended.contains("most reasonable default"));
         assert!(unattended.contains("<unattended_mode>"));
         harness.cleanup();
     })

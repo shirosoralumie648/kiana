@@ -45,7 +45,12 @@ pub(super) fn worker_tool(name: &str, managed: bool) -> bool {
     if managed
         && matches!(
             name,
-            "AskUserQuestion" | "EnterPlanMode" | "ExitPlanMode" | "update_plan"
+            "AskUserQuestion"
+                | "EnterPlanMode"
+                | "ExitPlanMode"
+                | "update_plan"
+                | "wait"
+                | "send_message_to_user"
         )
     {
         return false;

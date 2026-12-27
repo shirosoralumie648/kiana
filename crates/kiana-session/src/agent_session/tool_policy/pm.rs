@@ -7,8 +7,10 @@ use kiana_resources::system_prompt::PromptMode;
 use crate::agent_session::pm_tools;
 
 fn management_tool(name: &str) -> bool {
-    matches!(name, "ls" | "AskUserQuestion" | "update_plan")
-        || pm_tools::is_pm_tool(name)
+    matches!(
+        name,
+        "ls" | "AskUserQuestion" | "update_plan" | "wait" | "send_message_to_user"
+    ) || pm_tools::is_pm_tool(name)
         || crate::subagent::task_tool::TASK_TOOL_FAMILY.contains(&name)
 }
 
@@ -38,7 +40,7 @@ impl Core {
         // only a focused Work can edit its management notes.
         if self.in_personal_workspace() {
             let allowed = match name {
-                "AskUserQuestion" | "peek_artifact" => true,
+                "AskUserQuestion" | "peek_artifact" | "wait" | "send_message_to_user" => true,
                 "dispatch_project" => self.on_pm_home(),
                 "edit_workbench" | "propose_context_edit" | "update_plan" => {
                     self.active_work_id().is_some()
@@ -204,6 +206,8 @@ mod tests {
             "edit_workbench",
             "update_plan",
             "AskUserQuestion",
+            "wait",
+            "send_message_to_user",
         ] {
             assert!(management_tool(tool), "{tool}");
         }

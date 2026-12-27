@@ -490,7 +490,7 @@ fn push_approval_lines(lines: &mut Vec<String>, approvals: &ApprovalFacts) {
         lines.push("AskUserQuestion: available (an interactive user can answer).".to_string());
     } else if approvals.unattended {
         lines.push(
-            "AskUserQuestion: unavailable (unattended run; no interactive user can answer)."
+            "AskUserQuestion: unavailable (unattended run; no interactive user can answer). When information is missing, proceed with the most reasonable default and list every decision under `我替你决定了什么` at the end of your final response; never take a dangerous action on your own (deleting data, spending money, or anything irreversible)."
                 .to_string(),
         );
     } else {

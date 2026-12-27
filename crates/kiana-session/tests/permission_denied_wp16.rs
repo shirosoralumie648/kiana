@@ -2,6 +2,7 @@ use crate::common;
 
 use std::fs::{self, File, FileTimes};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{
@@ -9,7 +10,7 @@ use common::{
     get_message_text, get_tool_result, run, simple_tool_definition,
 };
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::providers::faux::faux_tool_call;
+use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message, faux_tool_call};
 use kiana_ai::types::{Message, StopReason};
 use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
@@ -566,8 +567,8 @@ async fn unattended_permission_denial_suggests_domain_allow_for_web_fetch() {
     .await;
 }
 
-/// #396：无人值守时工具表与系统提示都不再提供 `AskUserQuestion`，系统提示说明
-/// 非交互运行、信息不全时按最合理理解继续并把假设写进最终回复；有 UI 时工具仍在。
+/// #396 / #471：无人值守时工具表与系统提示都不再提供 `AskUserQuestion`，系统提示说明
+/// 非交互运行、信息不全时按最合理默认继续并在最终回复末尾列 `我替你决定了什么`；有 UI 时工具仍在。
 #[tokio::test]
 async fn unattended_hides_ask_user_question_and_adds_non_interactive_prompt_section() {
     run(async {
@@ -643,10 +644,9 @@ async fn unattended_hides_ask_user_question_and_adds_non_interactive_prompt_sect
             prompt.contains("The AskUserQuestion tool is not available."),
             "{prompt}"
         );
-        assert!(
-            prompt.contains("state your assumptions in your final response"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("我替你决定了什么"), "{prompt}");
+        assert!(prompt.contains("most reasonable default"), "{prompt}");
+        assert!(prompt.contains("dangerous action"), "{prompt}");
         assert!(
             prompt.contains("do not retry the same command or tool call"),
             "{prompt}"
@@ -656,6 +656,48 @@ async fn unattended_hides_ask_user_question_and_adds_non_interactive_prompt_sect
         assert!(
             !prompt.contains("Yes allows this action for the rest of this session."),
             "{prompt}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// #471：无人值守系统提示要求模型在最终回复末尾用 `我替你决定了什么` 列出自作的
+/// 决定；模型按提示输出该小节时，回复原样保留。
+#[tokio::test]
+async fn unattended_prompt_asks_for_decisions_section_and_reply_keeps_it() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        harness.session.set_unattended(true);
+        let captured: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&captured);
+        harness.set_responses(vec![FauxResponseStep::message_factory(move |input| {
+            let sink = Arc::clone(&sink);
+            let context = input.context.as_context().clone();
+            async move {
+                let prompt =
+                    kiana_ai::utils::transcript::get_current_system_prompt(&context.messages);
+                *sink.lock().unwrap() = prompt;
+                faux_assistant_message(
+                    "完成。\n\n我替你决定了什么\n- 用 SQLite：影响：无需安装数据库；不同意可改 config。",
+                    Default::default(),
+                )
+            }
+        })]);
+
+        harness
+            .session
+            .prompt("hello".to_string(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        let prompt = captured.lock().unwrap().clone();
+        assert!(prompt.contains("我替你决定了什么"), "{prompt}");
+        assert!(prompt.contains("most reasonable default"), "{prompt}");
+        let texts = common::get_assistant_texts(&harness);
+        assert!(
+            texts.iter().any(|text| text.contains("我替你决定了什么")),
+            "{texts:?}"
         );
         harness.cleanup();
     })

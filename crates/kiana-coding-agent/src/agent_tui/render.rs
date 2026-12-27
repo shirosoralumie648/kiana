@@ -402,6 +402,20 @@ impl Ui {
             before.push(t.ink(Blue, &format!("{label}/detach 移除")));
         }
         if self.picker.is_none() && rows >= 9 && self.interruption.is_none() {
+            let pending = self.events.pending_questions();
+            for (index, question) in pending.iter().enumerate() {
+                if before.len() + 1 >= room {
+                    break;
+                }
+                let text = format!(
+                    "待回答 {} 个问题：{} · {} · 点击回答",
+                    pending.len(),
+                    question.header,
+                    question.question
+                );
+                menu_hits.row(0, before.len(), w, Target::PendingQuestion(index));
+                before.push(t.ink(Peach, &clip(&text, w)));
+            }
             let candidates = self.path_cap(rows);
             self.queue.paint(
                 self.stash.as_ref(),

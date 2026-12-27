@@ -235,6 +235,7 @@ pub struct DurableTaskJournal {
     task_owner: tokio::sync::Mutex<HashMap<String, String>>,
     notifications: Mutex<Vec<BackgroundTaskNotification>>,
     pub(crate) ready: Arc<tokio::sync::Notify>,
+    ready_versions: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>, // 每个父会话的版本号
 }
 
 impl std::fmt::Debug for DurableTaskJournal {
@@ -256,6 +257,7 @@ impl DurableTaskJournal {
             task_owner: tokio::sync::Mutex::new(HashMap::new()),
             notifications: Mutex::new(Vec::new()),
             ready: Arc::new(tokio::sync::Notify::new()),
+            ready_versions: Mutex::new(HashMap::new()),
         }
     }
 

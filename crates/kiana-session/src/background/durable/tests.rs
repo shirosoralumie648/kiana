@@ -156,6 +156,20 @@ fn take_notifications_for_drains_only_the_requested_parent_session() {
     assert_eq!(journal.pending_notifications(), 0);
 }
 
+#[test]
+fn ready_versions_are_tracked_per_parent_session() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let journal = DurableTaskJournal::new(temp.path());
+    let session_a = journal.ready_version_for("session-a");
+    let session_b = journal.ready_version_for("session-b");
+    journal.enqueue_notification(notification_fixture("task_b", "session-b"));
+    assert_eq!(session_a.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(session_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+    journal.enqueue_notification(notification_fixture("task_a", "session-a"));
+    assert_eq!(session_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(session_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn unconsumed_deliveries_are_replayed_after_restart() {
     let temp = tempfile::tempdir().expect("tempdir");

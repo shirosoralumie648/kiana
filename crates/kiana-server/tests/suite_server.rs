@@ -9,6 +9,7 @@ mod client_process_exit;
 mod daemon_local_surfaces;
 mod daemon_post_rpc;
 mod daemon_prompt_lifecycle;
+mod daemon_ui_pending;
 mod dual_client_cas_race;
 mod export_surface;
 mod headless_commands;

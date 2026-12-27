@@ -553,6 +553,27 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
 }
 
 #[test]
+fn text_output_keeps_the_decisions_section_from_the_final_reply() {
+    run(async {
+        let reply =
+            "做完了。\n\n我替你决定了什么\n- 用 SQLite：影响：无需安装数据库；不同意可改 config。";
+        let (exit, output) = print(
+            Arc::new(ScriptedSession::scripted([Turn {
+                reply: Some(reply),
+                ..Default::default()
+            }])),
+            PrintOutputMode::Text,
+            &["prompt"],
+            None,
+        )
+        .await;
+        assert_eq!(exit, 0);
+        assert_eq!(*output.lines.lock().unwrap(), [format!("{reply}\n")]);
+        assert!(output.errors().is_empty());
+    });
+}
+
+#[test]
 fn result_budget_all_four_caps_mapping() {
     run(async {
         let model = kiana_ai::types::Model::default();

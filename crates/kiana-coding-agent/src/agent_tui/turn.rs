@@ -269,6 +269,8 @@ impl Ui {
                 }
             } else if method == "serverRequest/resolved" {
                 self.pause_auto_resume(true);
+                self.events
+                    .resolve_request(msg["params"]["requestId"].as_str().unwrap_or_default());
                 self.dialogs.retain(|d| d.id != msg["params"]["requestId"]);
             } else {
                 if method == "turn/completed" {

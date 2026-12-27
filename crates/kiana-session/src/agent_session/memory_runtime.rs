@@ -228,6 +228,7 @@ impl Core {
                 ],
                 multi_select: false,
             }],
+            pending: false,
         };
         let opts = ExtensionUIDialogOptions {
             signal: None,

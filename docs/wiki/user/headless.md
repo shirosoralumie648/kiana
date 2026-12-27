@@ -428,8 +428,9 @@ print/json 模式不绑定交互式 UI。默认情况下，权限层返回 `Ask`
 `permission_denied` 事件的 `reason` 仍以 `No interactive UI is available to approve this action.` 结尾。
 
 print/json 无人值守运行也不会向模型提供 `AskUserQuestion`：它从工具表、工具定义和 active 工具列表中移除，
-系统提示会加入 `<unattended_mode>` 段，说明本次非交互、信息不全时按最合理理解继续并把假设写进最终回复、
-权限被拒时不要重试同一条调用、换不需要批准的办法或跳过并列出未做事项和可照抄的 `--allow` 参数。
+系统提示会加入 `<unattended_mode>` 段，说明本次非交互、信息不全时按最合理默认继续并在最终回复末尾用
+`我替你决定了什么` 小节逐条列出（决定/默认、影响、用户若不同意怎么改）、删数据/花钱/不可逆等危险操作
+不得自行执行、权限被拒时不要重试同一条调用、换不需要批准的办法或跳过并列出未做事项和可照抄的 `--allow` 参数。
 RPC、ACP 和带交互 UI 的会话不受影响。
 
 `--yes`（别名 `-y`）在文本和 JSON 无头模式中把没有外部回调或 UI 处理的 `Ask` 当作本次允许
@@ -822,7 +823,7 @@ print("exit", proc.wait())
 
 ## 限制与排查
 
-- 工具需要审批时，使用外部回调或 `--yes` 处理 `Ask`。无回调、UI 或自动批准时，print/json 模式会把操作摘要、原因、不要重试的说明和可照抄的 `--allow` 参数（规则本身不够时指向 `--yes`）交给模型；`permission_denied` 事件的 `reason` 仍以 `No interactive UI is available to approve this action.` 结尾。无人值守时 `AskUserQuestion` 不提供给模型，系统提示会说明按最合理理解继续并把假设写进最终回复。[外部权限回调](#外部权限回调)
+- 工具需要审批时，使用外部回调或 `--yes` 处理 `Ask`。无回调、UI 或自动批准时，print/json 模式会把操作摘要、原因、不要重试的说明和可照抄的 `--allow` 参数（规则本身不够时指向 `--yes`）交给模型；`permission_denied` 事件的 `reason` 仍以 `No interactive UI is available to approve this action.` 结尾。无人值守时 `AskUserQuestion` 不提供给模型，系统提示会说明按最合理默认继续并在最终回复末尾列 `我替你决定了什么`。[外部权限回调](#外部权限回调)
 - **非交互模式需要可用模型**。解析不到模型时会在执行 prompt 前以 `1` 退出。若 `models.json` 写坏，stderr 先给出坏文件路径与行列（`Failed to parse models.json:` 或 `Invalid models.json schema:`），再提示 `No models available. Fix models.json and retry.`，不会引导登录。
 - **`--mode text` 不等于 `--print`**。脚本里请显式使用 `-p`，或保证 stdin/stdout 不是 TTY。
 - **`--help` / `--list-models` 与 `--print` 或 `--mode` 同用时**，stdout 已被协议占用，帮助文本会写到 stderr，stdout 为空。需要干净帮助请单独运行 `kiana --help`。

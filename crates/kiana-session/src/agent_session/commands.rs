@@ -251,6 +251,12 @@ impl Core {
                 timestamp: now_ms(),
             })),
         );
+        if matches!(
+            kind,
+            PendingMessageKind::Steering | PendingMessageKind::FollowUp
+        ) {
+            self.pending_state().steering.notify_waiters();
+        }
         self.emit_queue_update();
         id
     }
