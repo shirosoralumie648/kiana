@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{HarnessOptions, create_harness, run};
+use common::{HarnessOptions, create_harness, run, settings_from_json};
 use kiana_memory::{
     ExtractionOutcome, ExtractionStatus, MemoryConfig, MemoryEntryDraft, MemoryService,
     MemoryStore, MemoryType, ScopePaths, WriteBatch, WriteSource,
@@ -18,6 +18,7 @@ use kiana_session::memory_admin::{
 };
 use kiana_session::memory_config::{MemoryResolution, MemoryWritePolicy};
 use kiana_session::memory_wiring::MemoryWiringOptions;
+use serde_json::json;
 
 const ID: &str = "deploy-rule";
 const BODY: &str = "Never deploy on Fridays.";
@@ -474,6 +475,9 @@ async fn session_memory_admin_reads_live_audit_and_extraction() {
         seed(&user, "user-rule");
         let harness = create_harness(HarnessOptions {
             temp_dir: Some(temp),
+            settings: Some(settings_from_json(
+                json!({"background": {"model": "faux-1"}}),
+            )),
             memory: Some(MemoryWiringOptions {
                 enabled: true,
                 auto_extract: true,

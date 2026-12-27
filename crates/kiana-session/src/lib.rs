@@ -88,6 +88,7 @@ pub use index::*;
 pub use memory_admin::{AuditRecord, MemoryScope};
 
 pub use agent_session::PendingMessageKind as QueuedDeliveryMode;
+pub use agent_session::background_model::{BackgroundTaskUsage, BackgroundUsageSummary};
 
 /// A drained user message with the content needed to restore it in an editor.
 #[derive(Debug, Clone, PartialEq)]

@@ -627,6 +627,7 @@ async fn readonly_json_keys_and_values_are_stable() {
                         "cwd",
                         "permissionMode",
                         "configFiles",
+                        "backgroundUsage",
                     ][..],
                 ),
                 ("/cost --json", &["totalCostUsd", "breakdown"][..]),

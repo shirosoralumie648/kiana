@@ -44,11 +44,11 @@
 | `memory.scopes.project` | 项目作用域已经启用时，设为 `false` 会产生诊断并保留该作用域 |
 | `memory.limits` | `maxIndexLines`（200）、`maxIndexBytes`（25,000）与 `maxTotalBytes`（2,000,000）分别限制索引和单个作用域的条目文件总量 |
 | `memory.recall` | `maxSelected`（5）与 `tokenBudget`（2,000）控制每轮召回 |
-| `memory.extraction` | `minSessionAgeMs`（300,000）、`maxRunsPerDay`（12）与 `maxBytesPerDay`（4,000,000）控制抽取门槛和每日预算 |
+| `memory.extraction` | `minSessionAgeMs`（21,600,000，6 小时）、`maxRunsPerDay`（12）与 `maxBytesPerDay`（4,000,000）控制抽取门槛和每日预算 |
 | `memory.lockTimeoutMs` | 默认 2,000 毫秒。整数取值限制在 100 至 60,000，超出范围按边界值处理 |
 | `memory.redactSecrets` | 脱敏始终启用。设为 `false` 会产生诊断 |
 | `memory.writes` | 配置写入审批，见下文 |
-| `memory.model`、`memory.consolidationModel` | 保留键。设置后会产生诊断，抽取与整合仍使用当前会话的模型 |
+| `memory.model`、`memory.consolidationModel` | 保留键。设置后会产生诊断，不生效；抽取与整合改用 `background.model` 的后台小模型 |
 
 ## 作用域与文件
 
@@ -226,7 +226,7 @@ kiana memory audit --scope user --json
 
 摘要文件 `memory_summary.md` 支持纯文本或 v1 版本头。去掉版本头和正文首尾空白后，最多注入 4,000 个字符。`forget` 同时使该作用域的派生摘要失效，后续请求会重新读取磁盘。已发送给模型的内容、原始会话和审计记录单独保留。
 
-打开 `memory.autoExtract` 后，会话初始化会安排一次后台任务，对当前项目已落盘的旧会话做增量抽取并整合到项目作用域。抽取跳过当前会话与子代理会话，单次最多处理 10 个会话。抽取会把所需会话文本发给当前会话的模型 provider。写入路径会脱敏常见密钥和令牌。原始会话文件由会话存储独立保管，清理记忆时也可按需清理这些源会话。
+打开 `memory.autoExtract` 后，会话初始化会安排一次后台任务，对当前项目已落盘的旧会话做增量抽取并整合到项目作用域。抽取跳过当前会话与子代理会话，单次最多处理 10 个会话。抽取会把所需会话文本发给 `background.model` 选出的后台小模型（与主对话同一服务商）；`background.model` 为 `off` 或没有合适的小模型时不做后台抽取。写入路径会脱敏常见密钥和令牌。原始会话文件由会话存储独立保管，清理记忆时也可按需清理这些源会话。
 
 ### 后台如何处理补充和撤销
 

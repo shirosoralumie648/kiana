@@ -50,8 +50,8 @@ pub const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 2_500;
 pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 2_000;
 /// 整个 scope 的正文预算（字节）。
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 2_000_000;
-/// 自动抽取只处理「足够旧」的会话（默认 5 分钟）。
-pub const DEFAULT_MIN_SESSION_AGE_MS: u64 = 300_000;
+/// 自动抽取只处理「足够旧」的会话（默认 6 小时）。
+pub const DEFAULT_MIN_SESSION_AGE_MS: u64 = 21_600_000;
 /// 抽取 lease 默认 TTL。
 pub const DEFAULT_LEASE_TTL_MS: u64 = 120_000;
 /// 每天最多抽取次数。

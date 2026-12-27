@@ -247,6 +247,7 @@ impl Ui {
         }
         if draft_typing_key(key) {
             self.last_typed = Some(Instant::now());
+            self.session.prewarm_background_transport();
         }
         self.composer_key(rpc, key, rows, previous).await
     }

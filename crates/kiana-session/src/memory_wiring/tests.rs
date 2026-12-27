@@ -256,9 +256,11 @@ struct FixedBridge {
 impl MemoryModelBridge for FixedBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         _system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         *lock(&self.calls) += 1;
         let response = self.response.clone();
@@ -274,9 +276,11 @@ struct CapturingBridge {
 impl MemoryModelBridge for CapturingBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         _system: &'a str,
         user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         lock(&self.users).push(user.to_string());
         let response = self.response.clone();
@@ -858,9 +862,11 @@ impl Default for PhaseBridge {
 impl MemoryModelBridge for PhaseBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let synopsis = if self.include_summary {
@@ -967,7 +973,7 @@ async fn extract_under_default_permissions(
         include_summary: auto_approve_extraction,
     }));
     memory
-        .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
+        .run_extraction_at(now_millis() + 25_200_000, None, &NoHooks)
         .await
         .unwrap()
 }
@@ -1046,7 +1052,7 @@ async fn extraction_runs_from_persisted_sessions_and_is_idempotent() {
     memory.set_model_bridge(Arc::new(PhaseBridge::default()));
 
     let outcome = memory
-        .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
+        .run_extraction_at(now_millis() + 25_200_000, None, &NoHooks)
         .await
         .unwrap();
     assert_eq!(
@@ -1061,7 +1067,7 @@ async fn extraction_runs_from_persisted_sessions_and_is_idempotent() {
 
     // watermark 前进后重跑不会重复产物。
     let rerun = memory
-        .run_extraction_at(now_millis() + 700_000, None, &NoHooks)
+        .run_extraction_at(now_millis() + 25_300_000, None, &NoHooks)
         .await
         .unwrap();
     assert_eq!(
@@ -1096,7 +1102,7 @@ async fn extraction_skips_current_and_subagent_sessions() {
     .expect("memory enabled");
     memory.set_model_bridge(Arc::new(PhaseBridge::default()));
     let outcome = memory
-        .run_extraction_at(now_millis() + 600_000, Some("current"), &NoHooks)
+        .run_extraction_at(now_millis() + 25_200_000, Some("current"), &NoHooks)
         .await
         .unwrap();
     assert_eq!(
@@ -1124,9 +1130,11 @@ struct SlowPhaseBridge;
 impl MemoryModelBridge for SlowPhaseBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             // 让第一个 claim 的抽取停在 side query 上，第二个 job 得以在同一窗口
@@ -1169,7 +1177,7 @@ async fn concurrent_extractions_claim_exactly_one_lease() {
     .expect("memory enabled");
     first.set_model_bridge(Arc::new(SlowPhaseBridge));
     second.set_model_bridge(Arc::new(SlowPhaseBridge));
-    let now = now_millis() + 600_000;
+    let now = now_millis() + 25_200_000;
     let first_task = {
         let first = Arc::clone(&first);
         tokio::spawn(async move { first.run_extraction_at(now, None, &NoHooks).await })
@@ -1196,9 +1204,11 @@ struct HangingBridge(Arc<tokio::sync::Notify>);
 impl MemoryModelBridge for HangingBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         _system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             self.0.notify_one();
@@ -1288,7 +1298,7 @@ async fn crashed_extraction_retries_without_duplicates() {
     let crash = CrashOnce {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let now = now_millis() + 600_000;
+    let now = now_millis() + 25_200_000;
     memory
         .run_extraction_at(now, None, &crash)
         .await
@@ -1592,4 +1602,86 @@ async fn preview_reports_paused_summary_and_manual_off_separately() {
         restored.summary_states,
         vec![(MemoryScope::Project, SummaryAttachment::Attached)]
     );
+}
+
+fn phase1_extractor(bridge: Arc<CapturingBridge>) -> ProviderPhase1Extractor {
+    ProviderPhase1Extractor {
+        decisions: admission::Decisions::default(),
+        bridge,
+        cancel: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn phase1_skips_the_request_when_no_message_fits_the_budget() {
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("{\"memories\":[]}".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    let extractor = phase1_extractor(bridge.clone());
+    let transcript = SessionTranscript {
+        session_id: "session-1".to_string(),
+        messages: vec![TranscriptMessage {
+            role: "user".to_string(),
+            text: "中".repeat(2_000),
+        }],
+        is_subagent: false,
+    };
+    let draft = extractor.extract(&transcript).await.unwrap();
+    assert!(draft.memories.is_empty());
+    assert!(lock(&bridge.users).is_empty());
+}
+
+#[tokio::test]
+async fn phase1_caps_the_transcript_at_the_last_two_hundred_messages() {
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("{\"memories\":[]}".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    let extractor = phase1_extractor(bridge.clone());
+    let messages = (0..250)
+        .map(|_| TranscriptMessage {
+            role: "u".to_string(),
+            text: String::new(),
+        })
+        .collect();
+    let transcript = SessionTranscript {
+        session_id: "session-2".to_string(),
+        messages,
+        is_subagent: false,
+    };
+    extractor.extract(&transcript).await.unwrap();
+    let users = lock(&bridge.users);
+    assert_eq!(users.len(), 1);
+    assert!(users[0].contains("[249] u: "));
+    assert!(users[0].contains("[50] u: "));
+    assert!(!users[0].contains("[49] u: "));
+}
+
+#[tokio::test]
+async fn phase1_skips_messages_that_do_not_fit_but_keeps_smaller_ones() {
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("{\"memories\":[]}".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    let extractor = phase1_extractor(bridge.clone());
+    let transcript = SessionTranscript {
+        session_id: "session-3".to_string(),
+        messages: vec![
+            TranscriptMessage {
+                role: "user".to_string(),
+                text: "keep me".to_string(),
+            },
+            TranscriptMessage {
+                role: "user".to_string(),
+                text: "中".repeat(3_000),
+            },
+        ],
+        is_subagent: false,
+    };
+    extractor.extract(&transcript).await.unwrap();
+    let users = lock(&bridge.users);
+    assert_eq!(users.len(), 1);
+    assert!(users[0].contains("keep me"));
+    assert!(!users[0].contains("中"));
 }
