@@ -6,8 +6,10 @@
 mod application;
 mod initial;
 mod recover;
+mod startup;
 use application::dispatch_mode;
 use initial::prepare_initial_message;
+use startup::StartupValidation;
 
 use super::background::{
     collect_startup_doctor_checks, connect_startup_ide, refresh_rpc_catalog, run_daemon_mode,
@@ -121,16 +123,16 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
     .await?;
     let (missing_required_model, config_error) =
         startup_model_check(app_mode, &parsed, &session, &model_runtime);
-    let startup_benchmark = validate_mode_startup(
-        &mut migrations,
+    let startup_benchmark = validate_mode_startup(StartupValidation {
+        migrations: &mut migrations,
         app_mode,
-        &settings_manager,
-        &session_cwd,
-        &diagnostics,
+        settings_manager: &settings_manager,
+        session_cwd: &session_cwd,
+        diagnostics: &diagnostics,
         missing_required_model,
-        config_error.as_deref(),
-        &output,
-    )
+        models_config_error: config_error.as_deref(),
+        output: &output,
+    })
     .await?;
     let extension_host = super::extension_host::require_host().map_err(|error| {
         output.write_line_stderr(&format!(
@@ -403,16 +405,17 @@ async fn initialize_mode_input(
     })
 }
 
-async fn validate_mode_startup(
-    migrations: &mut MigrationResult,
-    app_mode: AppMode,
-    settings_manager: &SettingsManager,
-    session_cwd: &str,
-    diagnostics: &RuntimeDiagnostics,
-    missing_required_model: bool,
-    models_config_error: Option<&str>,
-    output: &Output,
-) -> CliResult<bool> {
+async fn validate_mode_startup(input: StartupValidation<'_>) -> CliResult<bool> {
+    let StartupValidation {
+        migrations,
+        app_mode,
+        settings_manager,
+        session_cwd,
+        diagnostics,
+        missing_required_model,
+        models_config_error,
+        output,
+    } = input;
     // 36. 交互模式弃用警告。
     if app_mode == AppMode::Interactive {
         let mut warnings = std::mem::take(&mut migrations.deprecation_warnings);

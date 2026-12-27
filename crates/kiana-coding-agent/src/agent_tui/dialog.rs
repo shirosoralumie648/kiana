@@ -9,6 +9,11 @@ use crate::terminal_ui::{
 };
 use kiana_tui::text::visible_width;
 
+type ApprovalAction = (
+    Option<(String, String, String)>,
+    Option<Vec<diff_preview::FileChange>>,
+);
+
 pub(super) struct Dialog {
     pub(super) id: Value,
     action: Option<(String, String, String)>,
@@ -149,10 +154,7 @@ impl Dialog {
         feed: &Feed,
         cwd: &str,
         locale: Locale,
-    ) -> Option<(
-        Option<(String, String, String)>,
-        Option<Vec<diff_preview::FileChange>>,
-    )> {
+    ) -> Option<ApprovalAction> {
         if method == "item/fileChange/requestApproval" {
             let changes = feed.diff(&p["itemId"])?;
             return Some((

@@ -250,10 +250,10 @@ fn setting_cwd(applied: &AppliedItem, agent_dir: &str) -> String {
     if let Some(cwd) = &applied.cwd {
         return cwd.clone();
     }
-    if applied.scope == "project" {
-        if let Some(cwd) = Path::new(&applied.target).parent().and_then(Path::parent) {
-            return path_string(cwd);
-        }
+    if applied.scope == "project"
+        && let Some(cwd) = Path::new(&applied.target).parent().and_then(Path::parent)
+    {
+        return path_string(cwd);
     }
     agent_dir.to_string()
 }

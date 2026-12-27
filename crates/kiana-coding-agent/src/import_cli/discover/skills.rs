@@ -7,7 +7,7 @@ use kiana_core::frontmatter::parse_frontmatter;
 use serde_json::Value;
 
 use crate::import_cli::secrets::text_has_secret;
-use crate::import_cli::types::{Action, Entry, FilePayload, Item, Scope, Status, Tool};
+use crate::import_cli::types::{Action, Entry, FilePayload, Item, ItemSpec, Scope, Status, Tool};
 use crate::import_cli::util::{
     path_string, read_text, safe_relative, sha256_bytes, sha256_text, short_hash,
 };
@@ -39,12 +39,14 @@ pub fn scan_skills_root(
             let item = Item::new(
                 format!("{}:skill:{}:{}", tool.as_str(), scope.as_str(), name),
                 tool,
-                "skill",
-                scope,
-                &path_string(&path),
-                &path_string(&ctx.skills_root(scope).join(&name)),
-                Status::CannotImport,
-                "符号链接技能目录未导入",
+                ItemSpec {
+                    kind: "skill",
+                    scope,
+                    source: &path_string(&path),
+                    target: &path_string(&ctx.skills_root(scope).join(&name)),
+                    status: Status::CannotImport,
+                    reason: "符号链接技能目录未导入",
+                },
             );
             out.push(Entry::new(item, Action::None));
             continue;
@@ -71,12 +73,14 @@ fn push_skill_cannot(
     let item = Item::new(
         id.to_string(),
         tool,
-        "skill",
-        scope,
-        source,
-        &path_string(target),
-        Status::CannotImport,
-        reason,
+        ItemSpec {
+            kind: "skill",
+            scope,
+            source,
+            target: &path_string(target),
+            status: Status::CannotImport,
+            reason,
+        },
     );
     out.push(Entry::new(item, Action::None));
 }
@@ -220,12 +224,14 @@ fn add_skill_entry(
             let mut item = Item::new(
                 item_id,
                 tool,
-                "skill",
-                scope,
-                &source_str,
-                &path_string(&target),
-                Status::NeedsChanges,
-                &format!("技能文件包含疑似密钥，请先移除：{rel}"),
+                ItemSpec {
+                    kind: "skill",
+                    scope,
+                    source: &source_str,
+                    target: &path_string(&target),
+                    status: Status::NeedsChanges,
+                    reason: &format!("技能文件包含疑似密钥，请先移除：{rel}"),
+                },
             );
             item.secret_keys = vec!["content".to_string()];
             out.push(Entry::new(item, Action::None));
@@ -263,12 +269,14 @@ fn add_skill_entry(
     let mut item = Item::new(
         item_id,
         tool,
-        "skill",
-        scope,
-        &source_str,
-        &path_string(&target),
-        status,
-        reason,
+        ItemSpec {
+            kind: "skill",
+            scope,
+            source: &source_str,
+            target: &path_string(&target),
+            status,
+            reason,
+        },
     );
     if header.advanced {
         item.importable = true;

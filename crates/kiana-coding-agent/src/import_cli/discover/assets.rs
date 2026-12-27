@@ -4,13 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use kiana_core::frontmatter::parse_frontmatter;
-use serde_json::Value;
 
 use crate::import_cli::secrets::{dedupe_keys, text_has_secret};
-use crate::import_cli::types::{Action, Entry, FilePayload, Item, Scope, Status, Tool};
-use crate::import_cli::util::{
-    path_string, read_text, safe_relative, sha256_bytes, sha256_text, short_hash,
-};
+use crate::import_cli::types::{Action, Entry, Item, ItemSpec, Scope, Status, Tool};
+use crate::import_cli::util::{path_string, read_text, sha256_text, short_hash};
 
 use super::{DiscoverContext, note_source};
 
@@ -34,12 +31,14 @@ pub fn add_global_instruction(
     let mut item = Item::new(
         item_id,
         tool,
-        "instruction",
-        Scope::Global,
-        &path_string(source),
-        &path_string(target),
-        Status::Usable,
-        "可直接导入",
+        ItemSpec {
+            kind: "instruction",
+            scope: Scope::Global,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::Usable,
+            reason: "可直接导入",
+        },
     );
     let content = match read_text(source) {
         Ok(text) => text,
@@ -151,12 +150,14 @@ fn collect_nested_prompts(
                     short_hash(&rel)
                 ),
                 tool,
-                "prompt",
-                scope,
-                &path_string(&path),
-                &path_string(&target),
-                Status::CannotImport,
-                &format!("嵌套目录中的命令暂不支持导入：{rel}"),
+                ItemSpec {
+                    kind: "prompt",
+                    scope,
+                    source: &path_string(&path),
+                    target: &path_string(&target),
+                    status: Status::CannotImport,
+                    reason: &format!("嵌套目录中的命令暂不支持导入：{rel}"),
+                },
             );
             out.push(Entry::new(item, Action::None));
         }
@@ -276,7 +277,7 @@ pub fn add_text_entry(
     target: &Path,
     id_key: &str,
     content: String,
-    mut status: Status,
+    status: Status,
     reason: &str,
     mut secret_keys: Vec<String>,
     out: &mut Vec<Entry>,
@@ -285,15 +286,16 @@ pub fn add_text_entry(
     let mut item = Item::new(
         item_id,
         tool,
-        kind,
-        scope,
-        &path_string(source),
-        &path_string(target),
-        status,
-        reason,
+        ItemSpec {
+            kind,
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status,
+            reason,
+        },
     );
     if status != Status::CannotImport && text_has_secret(&content) {
-        status = Status::NeedsChanges;
         item.status = Status::NeedsChanges.as_str().to_string();
         item.reason = "包含疑似密钥，请先移除".to_string();
         item.importable = false;
@@ -355,18 +357,31 @@ pub fn relative_rel(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
+/// 已经由 Kiana 原生读取、无需导入的配置项。
+pub struct SupportedEntry<'a> {
+    pub tool: Tool,
+    pub kind: &'a str,
+    pub scope: Scope,
+    pub source: &'a Path,
+    pub target: &'a Path,
+    pub id_key: &'a str,
+    pub reason: &'a str,
+}
+
 pub fn add_already_supported(
-    ctx: &DiscoverContext,
-    tool: Tool,
-    kind: &str,
-    scope: Scope,
-    source: &Path,
-    target: &Path,
-    id_key: &str,
-    reason: &str,
+    spec: SupportedEntry<'_>,
     out: &mut Vec<Entry>,
     sources: &mut Vec<String>,
 ) {
+    let SupportedEntry {
+        tool,
+        kind,
+        scope,
+        source,
+        target,
+        id_key,
+        reason,
+    } = spec;
     if !super::super::util::path_exists(source) {
         return;
     }
@@ -375,12 +390,14 @@ pub fn add_already_supported(
     let mut item = Item::new(
         item_id,
         tool,
-        kind,
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::Usable,
-        reason,
+        ItemSpec {
+            kind,
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::Usable,
+            reason,
+        },
     );
     item.already_supported = true;
     item.importable = false;
@@ -403,12 +420,14 @@ pub fn add_cannot_import(
     let item = Item::new(
         item_id,
         tool,
-        kind,
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::CannotImport,
-        reason,
+        ItemSpec {
+            kind,
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::CannotImport,
+            reason,
+        },
     );
     let mut entry = Entry::new(item, Action::None);
     entry.project_cwd = ctx.project_cwd(scope);

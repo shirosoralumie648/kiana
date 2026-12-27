@@ -161,17 +161,26 @@ pub struct Item {
     pub secret_keys: Vec<String>,
 }
 
+/// 清单项除 id 与工具之外的描述字段。
+pub struct ItemSpec<'a> {
+    pub kind: &'a str,
+    pub scope: Scope,
+    pub source: &'a str,
+    pub target: &'a str,
+    pub status: Status,
+    pub reason: &'a str,
+}
+
 impl Item {
-    pub fn new(
-        id: String,
-        tool: Tool,
-        kind: &str,
-        scope: Scope,
-        source: &str,
-        target: &str,
-        status: Status,
-        reason: &str,
-    ) -> Self {
+    pub fn new(id: String, tool: Tool, spec: ItemSpec<'_>) -> Self {
+        let ItemSpec {
+            kind,
+            scope,
+            source,
+            target,
+            status,
+            reason,
+        } = spec;
         Self {
             id,
             tool: tool.as_str().to_string(),

@@ -304,8 +304,7 @@ fn undo_permission_array(
         let map = permissions
             .as_object_mut()
             .ok_or_else(|| SettingsValueError::new("目标权限配置格式不正确"))?;
-        let mut empty_after = false;
-        {
+        let empty_after = {
             let Some(Value::Array(array)) = map.get_mut(bucket) else {
                 return Ok(false);
             };
@@ -316,8 +315,8 @@ fn undo_permission_array(
                 return Ok(false);
             };
             array.remove(position);
-            empty_after = array.is_empty();
-        }
+            array.is_empty()
+        };
         if created_bucket && empty_after {
             map.remove(bucket);
         }
@@ -414,10 +413,10 @@ fn setting_cwd(applied: &AppliedItem, agent_dir: &str) -> String {
     if let Some(cwd) = &applied.cwd {
         return cwd.clone();
     }
-    if applied.scope == "project" {
-        if let Some(cwd) = Path::new(&applied.target).parent().and_then(Path::parent) {
-            return cwd.to_string_lossy().into_owned();
-        }
+    if applied.scope == "project"
+        && let Some(cwd) = Path::new(&applied.target).parent().and_then(Path::parent)
+    {
+        return cwd.to_string_lossy().into_owned();
     }
     agent_dir.to_string()
 }

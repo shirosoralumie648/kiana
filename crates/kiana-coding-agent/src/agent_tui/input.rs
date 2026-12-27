@@ -274,14 +274,13 @@ impl Ui {
             }
             return self.bash_key(rpc, key, rows, previous).await;
         }
-        if self.bash.running.is_some() {
-            if action == Some(Chat::Cancel)
+        if self.bash.running.is_some()
+            && (action == Some(Chat::Cancel)
                 || action == Some(Chat::ClearOrQuit)
                     && self.draft.text.is_empty()
-                    && self.images.is_empty()
-            {
-                return self.abort_bash(rpc).await;
-            }
+                    && self.images.is_empty())
+        {
+            return self.abort_bash(rpc).await;
         }
         if is("enter")
             && self.retry.ready
@@ -353,18 +352,30 @@ impl Ui {
     }
 }
 
+pub(super) struct InputBatch {
+    pub(super) keys: Vec<Input>,
+    pub(super) stale: bool,
+    pub(super) dirty: bool,
+    pub(super) changed: Option<Hits<Target>>,
+    pub(super) was_open: bool,
+    pub(super) rows: usize,
+}
+
 impl Ui {
     pub(super) async fn handle_inputs(
         &mut self,
         screen: &mut Screen,
         rpc: &mut Rpc,
-        keys: Vec<Input>,
-        mut stale: bool,
-        mut dirty: bool,
-        changed: Option<Hits<Target>>,
-        was_open: bool,
-        rows: usize,
+        batch: InputBatch,
     ) -> bool {
+        let InputBatch {
+            keys,
+            mut stale,
+            mut dirty,
+            changed,
+            was_open,
+            rows,
+        } = batch;
         for input in keys {
             if was_open && !self.approvals.active() {
                 break;

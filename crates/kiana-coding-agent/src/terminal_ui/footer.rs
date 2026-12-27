@@ -2,9 +2,7 @@
 use super::{
     locale::Locale,
     mouse::Hits,
-    style::{
-        Blue, Hint, Ink, Mint, Peach, Rule, Strong, Theme, fill, permission_badge, right_start,
-    },
+    style::{Hint, Ink, Peach, Rule, Strong, Theme, fill, permission_badge, right_start},
 };
 use kiana_tui::text::visible_width;
 
@@ -213,6 +211,7 @@ pub(crate) fn draw<A: Clone + PartialEq>(
 mod tests {
     use super::*;
     use crate::terminal_ui::mouse::{Gesture, Pointer};
+    use crate::terminal_ui::style::Blue;
 
     #[test]
     fn footer_keeps_only_whole_visible_shortcuts_and_reserves_permission() {

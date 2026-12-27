@@ -178,10 +178,10 @@ pub fn collect_secret_values(value: &Value, out: &mut Vec<String>) {
 fn collect_with_key(key: Option<&str>, value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(text) => {
-            if let Some(key) = key {
-                if field_is_secret(key, text) {
-                    out.push(text.clone());
-                }
+            if let Some(key) = key
+                && field_is_secret(key, text)
+            {
+                out.push(text.clone());
             }
         }
         Value::Array(items) => {
@@ -191,15 +191,15 @@ fn collect_with_key(key: Option<&str>, value: &Value, out: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for (child_key, child) in map {
-                if let Some(parent) = key {
-                    if is_secret_key(parent) && child.is_string() {
-                        if let Some(text) = child.as_str() {
-                            if !is_env_ref(text) && !is_command_value(text) && !is_wrapped_ref(text)
-                            {
-                                out.push(text.to_string());
-                            }
-                        }
-                    }
+                if let Some(parent) = key
+                    && is_secret_key(parent)
+                    && child.is_string()
+                    && let Some(text) = child.as_str()
+                    && !is_env_ref(text)
+                    && !is_command_value(text)
+                    && !is_wrapped_ref(text)
+                {
+                    out.push(text.to_string());
                 }
                 collect_with_key(Some(child_key), child, out);
             }

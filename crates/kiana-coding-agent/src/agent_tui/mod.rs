@@ -539,12 +539,14 @@ pub(crate) async fn open(
             .handle_inputs(
                 &mut screen,
                 rpc,
-                keys,
-                stale,
-                dirty,
-                changed,
-                was_open,
-                rows,
+                input::InputBatch {
+                    keys,
+                    stale,
+                    dirty,
+                    changed,
+                    was_open,
+                    rows,
+                },
             )
             .await;
         if ui.exit.is_some() {

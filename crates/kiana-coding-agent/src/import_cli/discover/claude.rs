@@ -9,11 +9,11 @@ use crate::import_cli::types::{Entry, Scope, Status, Tool};
 use crate::import_cli::util::{appdata_dir, parse_json_no_raw, path_string, read_text};
 
 use super::assets::{
-    add_already_supported, add_cannot_import, add_global_instruction, add_text_entry, relative_rel,
-    scan_prompts_dir, scan_skills_root, sorted_dir_entries,
+    SupportedEntry, add_already_supported, add_cannot_import, add_global_instruction,
+    add_text_entry, relative_rel, scan_prompts_dir, scan_skills_root, sorted_dir_entries,
 };
 use super::claude_settings::process_settings_file;
-use super::mcp::{add_servers_value, read_mcp_servers_file};
+use super::mcp::{McpLocation, add_servers_value, read_mcp_servers_file};
 use super::{DiscoverContext, note_source};
 
 pub fn scan(ctx: &DiscoverContext, out: &mut Vec<Entry>, sources: &mut Vec<String>) {
@@ -68,14 +68,15 @@ pub fn scan(ctx: &DiscoverContext, out: &mut Vec<Entry>, sources: &mut Vec<Strin
         );
         let project_md = root.join("CLAUDE.md");
         add_already_supported(
-            ctx,
-            Tool::Claude,
-            "instruction",
-            Scope::Project,
-            &project_md,
-            &project_md,
-            "CLAUDE.md",
-            "Kiana 已原生读取项目 CLAUDE.md",
+            SupportedEntry {
+                tool: Tool::Claude,
+                kind: "instruction",
+                scope: Scope::Project,
+                source: &project_md,
+                target: &project_md,
+                id_key: "CLAUDE.md",
+                reason: "Kiana 已原生读取项目 CLAUDE.md",
+            },
             out,
             sources,
         );
@@ -95,8 +96,8 @@ pub fn scan(ctx: &DiscoverContext, out: &mut Vec<Entry>, sources: &mut Vec<Strin
             out,
             sources,
         );
-        scan_native_agents(ctx, &claude.join("agents"), out, sources);
-        scan_native_rules(ctx, &claude.join("rules"), out, sources);
+        scan_native_agents(&claude.join("agents"), out, sources);
+        scan_native_rules(&claude.join("rules"), out, sources);
         read_mcp_servers_file(
             ctx,
             Tool::Claude,
@@ -171,11 +172,13 @@ pub fn scan_desktop(ctx: &DiscoverContext, out: &mut Vec<Entry>, sources: &mut V
     };
     if let Some(servers) = map.get("mcpServers") {
         add_servers_value(
-            ctx,
-            Tool::ClaudeDesktop,
-            Scope::Global,
-            &path,
-            &target,
+            &McpLocation {
+                ctx,
+                tool: Tool::ClaudeDesktop,
+                scope: Scope::Global,
+                source: &path,
+                target: &target,
+            },
             servers,
             out,
             label,
@@ -279,11 +282,13 @@ fn scan_claude_json(
     };
     if let Some(servers) = map.get("mcpServers") {
         add_servers_value(
-            ctx,
-            Tool::Claude,
-            Scope::Global,
-            path,
-            &global_target,
+            &McpLocation {
+                ctx,
+                tool: Tool::Claude,
+                scope: Scope::Global,
+                source: path,
+                target: &global_target,
+            },
             servers,
             out,
             "claude.json",
@@ -299,11 +304,13 @@ fn scan_claude_json(
             if let Some(servers) = value.get("mcpServers") {
                 let target = ctx.mcp_target(Scope::Project);
                 add_servers_value(
-                    ctx,
-                    Tool::Claude,
-                    Scope::Project,
-                    path,
-                    &target,
+                    &McpLocation {
+                        ctx,
+                        tool: Tool::Claude,
+                        scope: Scope::Project,
+                        source: path,
+                        target: &target,
+                    },
                     servers,
                     out,
                     "claude.json.projects",
@@ -407,12 +414,7 @@ fn scan_global_rules(
     }
 }
 
-fn scan_native_agents(
-    ctx: &DiscoverContext,
-    dir: &Path,
-    out: &mut Vec<Entry>,
-    sources: &mut Vec<String>,
-) {
+fn scan_native_agents(dir: &Path, out: &mut Vec<Entry>, sources: &mut Vec<String>) {
     if !dir.exists() {
         return;
     }
@@ -429,26 +431,22 @@ fn scan_native_agents(
         };
         let key = name.trim_end_matches(".md").to_string();
         add_already_supported(
-            ctx,
-            Tool::Claude,
-            "agent",
-            Scope::Project,
-            &path,
-            &path,
-            &key,
-            "Kiana 已原生读取项目子代理",
+            SupportedEntry {
+                tool: Tool::Claude,
+                kind: "agent",
+                scope: Scope::Project,
+                source: &path,
+                target: &path,
+                id_key: &key,
+                reason: "Kiana 已原生读取项目子代理",
+            },
             out,
             sources,
         );
     }
 }
 
-fn scan_native_rules(
-    ctx: &DiscoverContext,
-    dir: &Path,
-    out: &mut Vec<Entry>,
-    sources: &mut Vec<String>,
-) {
+fn scan_native_rules(dir: &Path, out: &mut Vec<Entry>, sources: &mut Vec<String>) {
     if !dir.exists() {
         return;
     }
@@ -459,14 +457,15 @@ fn scan_native_rules(
         };
         let key = rel.trim_end_matches(".md").to_string();
         add_already_supported(
-            ctx,
-            Tool::Claude,
-            "rule",
-            Scope::Project,
-            &path,
-            &path,
-            &key,
-            "Kiana 已原生读取项目规则",
+            SupportedEntry {
+                tool: Tool::Claude,
+                kind: "rule",
+                scope: Scope::Project,
+                source: &path,
+                target: &path,
+                id_key: &key,
+                reason: "Kiana 已原生读取项目规则",
+            },
             out,
             sources,
         );

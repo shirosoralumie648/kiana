@@ -204,7 +204,7 @@ fn append_narrow(out: &mut Vec<String>, views: &[RenderedChange], available: usi
     for view in views {
         if let Some(error) = &view.error {
             for row in error {
-                if content_rows + 1 <= available {
+                if content_rows < available {
                     out.push(row.clone());
                     content_rows += 1;
                 }
