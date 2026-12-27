@@ -441,13 +441,9 @@ function isRegionRestricted(message: string): boolean {
   const code = effectiveStatusOf(message);
   if (code !== 403 && code !== 451) return false;
   const lower = message.toLowerCase();
-  return [
-    'region',
-    'country',
-    'geographic',
-    'unsupported location',
-    'unsupported_country',
-  ].some((word) => lower.includes(word));
+  return ['region', 'country', 'geographic', 'unsupported location', 'unsupported_country'].some((word) =>
+    lower.includes(word),
+  );
 }
 
 function isContextError(code: number | undefined, lower: string): boolean {
@@ -544,8 +540,7 @@ function isOverloadError(message: string): boolean {
 
 function imageRejected(code: number | undefined, lower: string): boolean {
   return (
-    (code === 400 || code === 415 || code === 422) &&
-    (lower.includes('image') || lower.includes('vision'))
+    (code === 400 || code === 415 || code === 422) && (lower.includes('image') || lower.includes('vision'))
   );
 }
 

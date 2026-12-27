@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use kiana_ai::models::get_supported_thinking_levels;
 use kiana_ai::types::{AnyModel, Model, ModelThinkingLevel, ModelType};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub const UNVERIFIED_MODEL_NOTICE: &str = "没能核对这个型号";
 pub const UNMAPPED_THINKING_NOTICE: &str = "这个型号没有按你选的强度发";
@@ -105,7 +105,7 @@ pub fn apply_family_thinking(template: &Model, model: &mut Model) {
         .compat
         .take()
         .and_then(|value| value.as_object().cloned())
-        .unwrap_or_else(Map::new);
+        .unwrap_or_default();
     for key in THINKING_COMPAT_KEYS {
         compat.remove(key);
         if let Some(value) = template

@@ -57,11 +57,7 @@ pub(super) fn append(
             if !review.executor_checked {
                 detail.push_str("；执行结果未在设备上复查");
             }
-            events.push((
-                "manual_review",
-                Some(detail),
-                review.actor_device.clone(),
-            ));
+            events.push(("manual_review", Some(detail), review.actor_device.clone()));
         }
     } else {
         events.push((

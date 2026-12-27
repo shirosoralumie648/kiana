@@ -1616,12 +1616,13 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
 /// 进程 stdin 的文件描述符（`process.stdin.fd`；Unix 上恒为 0）。
 const STDIN_FD: i32 = 0;
 /// 读取线程检查暂停标志的轮询粒度（`poll(2)`/`WaitForSingleObject` 的超时）。
+#[cfg(not(unix))]
 const STDIN_POLL_MS: u64 = 50;
 
 /// 等待 `fd` 可读（最多 `timeout`）。返回 `false` 表示超时或 `poll` 被中断。
 ///
 /// 只用 `poll(2)` 等待而**不**读取，让读取线程能在暂停时把输入留在内核缓冲区。
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn wait_stdin_readable(fd: i32, timeout: Duration) -> bool {
     let mut descriptor = libc::pollfd {
         fd,

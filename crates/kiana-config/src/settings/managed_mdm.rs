@@ -55,9 +55,12 @@ impl MdmPolicyReader for PlatformMdmPolicyReader {
         self.discover_primary_sources().unwrap_or_default()
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "探测 MDM 来源需保留 /usr/bin/id 固定路径与输出解析"
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::disallowed_methods,
+            reason = "探测 MDM 来源需保留 /usr/bin/id 固定路径与输出解析"
+        )
     )]
     fn discover_primary_sources(&self) -> io::Result<Vec<MdmSourceKind>> {
         #[cfg(target_os = "macos")]
@@ -94,9 +97,12 @@ impl MdmPolicyReader for PlatformMdmPolicyReader {
         cfg!(target_os = "windows").then_some(MdmSourceKind::WindowsHkcu)
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "探测 MDM 配置需保留 /usr/bin/plutil 固定路径与输出解析"
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::disallowed_methods,
+            reason = "探测 MDM 配置需保留 /usr/bin/plutil 固定路径与输出解析"
+        )
     )]
     fn probe(&self, _source: &MdmSourceKind) -> io::Result<Option<MdmProbe>> {
         #[cfg(target_os = "macos")]

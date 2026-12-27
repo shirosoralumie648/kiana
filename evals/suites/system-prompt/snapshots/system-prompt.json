@@ -3,9 +3,9 @@
   "suite": "system-prompt",
   "generator": "evals/tools/system_prompt_snapshot.py",
   "source_files": {
-    "crates/kiana-ai/src/utils/text.rs": "7ad394cd2084fa302e37dd30e2e9e9e2be95d64eeaceb2923637211986888fdf",
+    "crates/kiana-ai/src/utils/text.rs": "fe92c2d98b6962e02337a1cfcd3ee2b6eebb3d92198f647c8659bfd065bc0d10",
     "crates/kiana-core/src/locale/output_language.rs": "ee715f3cb08f2d0f2ef546140c04bda7115282e08a360b394b215ca2ec6e2e00",
-    "crates/kiana-resources/src/system_prompt.rs": "166694ddd58271c5ae3070ba094d6e5279f9ef7799a1187827c4949849dbabd4",
+    "crates/kiana-resources/src/system_prompt.rs": "be6fe9cd47787d60b41f2785a1294f4cb4ef7e3424630b0e8e0fde0f2253f09a",
     "crates/kiana-resources/src/system_prompt/clarification.rs": "bc56dc72a1166422f0bf7fb1f0b5d13a90447395043c0052af501d411fda1c9b",
     "crates/kiana-resources/src/system_prompt/clarification.txt": "f460aba23a24f1597a2fb7d1f21dd6372ec4054c66b1fc239b0eb6e1f1676a4c",
     "crates/kiana-resources/src/system_prompt/layered.rs": "993177aa616245148258910e819b8a822b7f131e7252fd2341caf80aa553d370",
