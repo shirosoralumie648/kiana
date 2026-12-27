@@ -47,7 +47,7 @@ pub(super) enum ReadStatus {
 pub(in crate::builtins::mcp) enum WritePreparation {
     Skip(Value),
     Proceed { args: Value, call: Box<WriteCall> },
-    Refused(AgentToolResult<Value>),
+    Refused(Box<AgentToolResult<Value>>),
 }
 
 /// 一次写调用的合同上下文（对象、注入版本、原读取信息）。
@@ -286,14 +286,14 @@ impl WriteGuard {
         guard["metrics"] = json!(self.receipts.metrics());
         details["writeGuard"] = guard;
         let message = refusal_message(contract, reason, object_id, receipt);
-        WritePreparation::Refused(AgentToolResult {
+        WritePreparation::Refused(Box::new(AgentToolResult {
             content: vec![text_block(message)],
             details,
             structured_content: None,
             usage: None,
             is_error: Some(true),
             terminate: None,
-        })
+        }))
     }
 
     /// 读取成功后捕获回执。返回捕获结果，等结果校验通过后再提交。

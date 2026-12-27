@@ -67,7 +67,7 @@ impl ToolDefinitionExecute for McpToolExecutable {
                         args = prepared;
                         write_call = Some(*call);
                     }
-                    write_contract::WritePreparation::Refused(output) => return Ok(output),
+                    write_contract::WritePreparation::Refused(output) => return Ok(*output),
                 }
             }
             let (attempt, send_args) = if track {
