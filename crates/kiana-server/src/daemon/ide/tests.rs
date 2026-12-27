@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use hyper::StatusCode;
 use serde_json::json;
@@ -65,25 +64,7 @@ fn cockpit_context_controls_validate_space_paths_and_memory_ids() {
     );
 }
 
-pub(super) struct TempDir(PathBuf);
-
-impl TempDir {
-    pub(super) fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("kiana-ide-test-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+pub(super) use kiana_test_support::temp::TempProject as TempDir;
 
 #[test]
 fn write_uses_the_current_revision_and_publishes_only_successful_mutations() {

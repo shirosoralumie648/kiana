@@ -41,7 +41,7 @@ fn target(root: &remote_common::TempDir) -> Option<SshTarget> {
         user: std::env::var("KIANA_ENV_SSH_USER").ok(),
         port,
         identity_file: std::env::var("KIANA_ENV_SSH_KEY").ok(),
-        known_hosts_file: root.join("known_hosts"),
+        known_hosts_file: root.join_str("known_hosts"),
         host_key_alias: "kiana-env-external".to_owned(),
         ssh: std::env::var("KIANA_ENV_SSH_PROGRAM").ok(),
         config_file: None,
@@ -59,7 +59,7 @@ async fn connect() -> Option<(
     kiana_tools::remote::ssh::RemotePlatform,
     remote_common::TempDir,
 )> {
-    let root = remote_common::TempDir::new("kiana-env-ssh-external-");
+    let root = remote_common::TempDir::with_prefix("kiana-env-ssh-external-");
     let target = target(&root)?;
     let daemon = remote_common::daemon_path();
     log("scanning the host key");

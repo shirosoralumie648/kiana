@@ -18,7 +18,6 @@
 //!
 //! 环境变量与进程级共享 client 都是全局状态：本文件所有测试共用一把锁串行执行。
 
-use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,9 +28,8 @@ use kiana_core::http_dispatcher::{
     apply_http_proxy_settings, configure_http_dispatcher, format_http_idle_timeout_ms,
     parse_http_idle_timeout_ms, shared_http_client,
 };
+use kiana_test_support::env::{EnvGuard, lock};
 use serde_json::json;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const PROXY_KEYS: [&str; 6] = [
     "HTTP_PROXY",
@@ -42,43 +40,18 @@ const PROXY_KEYS: [&str; 6] = [
     "no_proxy",
 ];
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// 清掉代理环境变量，并让 `http_dispatcher` 的进程级配置回到默认。
+fn clear_proxy_env() -> EnvGuard {
+    let guard = EnvGuard::clear(&PROXY_KEYS);
+    apply_http_proxy_settings(None);
+    guard
 }
 
-/// 保存并在作用域内移除一组环境变量。
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl EnvGuard {
-    fn clear(keys: &[&'static str]) -> Self {
-        apply_http_proxy_settings(None);
-        let saved = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect::<Vec<_>>();
-        for key in keys {
-            // SAFETY: 本文件所有测试持有 `ENV_LOCK`；这是启动期配置函数的测试替身。
-            unsafe { std::env::remove_var(key) };
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.saved {
-            match value {
-                // SAFETY: 同 `EnvGuard::clear`（测试串行化）。
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                // SAFETY: 同上。
-                None => unsafe { std::env::remove_var(key) },
-            }
-        }
-    }
+/// `clear_proxy_env` 的 async 版：async 测试不能持线程级 `lock()` 跨 `.await`。
+async fn clear_proxy_env_async() -> EnvGuard {
+    let guard = EnvGuard::clear_async(&PROXY_KEYS).await;
+    apply_http_proxy_settings(None);
+    guard
 }
 
 #[test]
@@ -156,7 +129,7 @@ fn exposes_the_frozen_choice_table() {
 #[test]
 fn applies_the_proxy_to_http_and_https() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
 
     apply_http_proxy_settings(Some("http://127.0.0.1:7890"));
 
@@ -167,7 +140,7 @@ fn applies_the_proxy_to_http_and_https() {
 #[test]
 fn does_not_override_existing_proxy_environment_variables() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
     // SAFETY: 测试持锁串行。
     unsafe {
         std::env::set_var("HTTP_PROXY", "http://env-http:8080");
@@ -189,7 +162,7 @@ fn does_not_override_existing_proxy_environment_variables() {
 #[test]
 fn ignores_empty_proxy_values() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
 
     apply_http_proxy_settings(Some("   "));
     apply_http_proxy_settings(None);
@@ -201,7 +174,7 @@ fn ignores_empty_proxy_values() {
 #[test]
 fn treats_an_empty_existing_environment_variable_as_present() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
     // `process.env.HTTP_PROXY ??= proxy`：空串不是 null/undefined，不会被覆盖。
     // SAFETY: 测试持锁串行。
     unsafe { std::env::set_var("HTTP_PROXY", "") };
@@ -215,7 +188,7 @@ fn treats_an_empty_existing_environment_variable_as_present() {
 #[test]
 fn rejects_invalid_idle_timeouts() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
 
     let error = configure_http_dispatcher(-5).expect_err("negative timeout is invalid");
     assert_eq!(error.to_string(), "Invalid HTTP idle timeout: -5");
@@ -230,7 +203,7 @@ fn rejects_invalid_idle_timeouts() {
 #[test]
 fn accepts_zero_as_disabled_and_rebuilds_the_shared_client() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
 
     configure_http_dispatcher(0).expect("zero is the disabled choice");
     let disabled = shared_http_client();
@@ -243,7 +216,7 @@ fn accepts_zero_as_disabled_and_rebuilds_the_shared_client() {
 #[test]
 fn returns_the_same_shared_client_instance() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
 
     configure_http_dispatcher(30_000).expect("configure");
     let first = shared_http_client();
@@ -285,12 +258,8 @@ fn spawn_canned_proxy(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>, A
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// 本文件所有测试共享进程级环境变量与共享 client，必须串行；`block_on` 在测试线程上执行，
-// guard 不会跨线程。
-#[allow(clippy::await_holding_lock)]
 async fn routes_requests_through_the_http_proxy() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env_async().await;
     let (proxy_url, request_lines, connections) = spawn_canned_proxy("proxied");
     // SAFETY: 测试持锁串行。
     unsafe { std::env::set_var("HTTP_PROXY", &proxy_url) };
@@ -321,10 +290,8 @@ async fn routes_requests_through_the_http_proxy() {
 /// 回归：reqwest 的 `NoProxy`（hyper-util）只按逗号切分、忽略 `host:port` 的端口，
 /// 会把本应直连的请求发给代理。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)]
 async fn no_proxy_host_and_port_bypasses_the_proxy() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env_async().await;
     let (proxy_url, proxy_lines, proxy_connections) = spawn_canned_proxy("proxied");
 
     // origin：记录连接数并返回固定 body。
@@ -348,7 +315,7 @@ async fn no_proxy_host_and_port_bypasses_the_proxy() {
         }
     });
 
-    // SAFETY: 本文件所有测试持有 `ENV_LOCK`，串行执行。
+    // SAFETY: 本文件所有测试持有环境变量锁（同步 `lock()` 或 async guard），串行执行。
     unsafe {
         std::env::set_var("HTTP_PROXY", &proxy_url);
         std::env::set_var("NO_PROXY", format!("127.0.0.1:{}", origin_address.port()));
@@ -373,7 +340,7 @@ async fn no_proxy_host_and_port_bypasses_the_proxy() {
 #[test]
 fn reports_proxy_validation_errors_with_source_and_format() {
     let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env();
 
     for (value, reason, code) in [
         (
@@ -581,10 +548,8 @@ fn spawn_socks5_proxy(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>, A
 
 /// The SOCKS5 proxy resolves the destination hostname supplied in the handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)]
 async fn routes_requests_through_a_socks5_proxy() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env_async().await;
     let (proxy_address, targets, connections) = spawn_socks5_proxy("socks-proxied");
 
     let schemes = ["socks5", "socks5h", "socks"];
@@ -618,9 +583,7 @@ async fn routes_requests_through_a_socks5_proxy() {
 
 /// `NO_PROXY=::1` / `[::1]` 必须让 IPv6 字面量直连（undici 在 `#shouldProxy` 前剥掉方括号）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)]
 async fn no_proxy_ipv6_literals_bypass_the_proxy() {
-    let _guard = lock();
     let origin_listener = match TcpListener::bind("[::1]:0") {
         Ok(listener) => listener,
         Err(error) => {
@@ -648,9 +611,9 @@ async fn no_proxy_ipv6_literals_bypass_the_proxy() {
     });
 
     for no_proxy in ["::1", "[::1]"] {
-        let _env = EnvGuard::clear(&PROXY_KEYS);
+        let _env = clear_proxy_env_async().await;
         let (proxy_url, proxy_lines, proxy_connections) = spawn_canned_proxy("proxied");
-        // SAFETY: 本文件所有测试持有 `ENV_LOCK`，串行执行。
+        // SAFETY: 本文件所有测试持有环境变量锁（同步 `lock()` 或 async guard），串行执行。
         unsafe {
             std::env::set_var("HTTP_PROXY", &proxy_url);
             std::env::set_var("NO_PROXY", no_proxy);
@@ -678,10 +641,8 @@ async fn no_proxy_ipv6_literals_bypass_the_proxy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)]
 async fn shared_client_sends_native_default_headers() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&PROXY_KEYS);
+    let _env = clear_proxy_env_async().await;
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
     let address = listener.local_addr().expect("origin addr");
     let recorded = Arc::new(Mutex::new(String::new()));

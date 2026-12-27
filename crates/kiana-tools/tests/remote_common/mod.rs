@@ -91,50 +91,8 @@ pub fn node_process_arch() -> &'static str {
     }
 }
 
-/// 一个临时目录，drop 时递归删除。
-pub struct TempDir {
-    path: PathBuf,
-    _inner: Option<tempfile::TempDir>,
-}
-
-impl TempDir {
-    /// `mkdtempSync(join(tmpdir(), prefix))`。
-    pub fn new(prefix: &str) -> Self {
-        let inner = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir()
-            .expect("create a temporary directory");
-        TempDir {
-            path: inner.path().to_path_buf(),
-            _inner: Some(inner),
-        }
-    }
-
-    /// 已存在的目录（例如 `mkdtemp` 之后又被 `canonicalize` 的根）。
-    pub fn from_path(path: PathBuf) -> Self {
-        TempDir { path, _inner: None }
-    }
-
-    /// 目录路径。
-    pub fn path(&self) -> &str {
-        self.path.to_str().expect("the temporary path is UTF-8")
-    }
-
-    /// 目录下的路径。
-    pub fn join(&self, name: &str) -> String {
-        self.path.join(name).to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if let Some(inner) = self._inner.take() {
-            drop(inner);
-        } else {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
+/// 临时目录，drop 时递归删除。
+pub use kiana_test_support::temp::TempProject as TempDir;
 
 /// 旧 daemon 的启动命令（`sh` 包装：把 `serve --token <hex>` 的 token 放进环境变量）。
 ///

@@ -5,7 +5,7 @@ use serde_json::json;
 
 #[test]
 fn malformed_requests_keep_releasing_the_same_concurrency_slot() {
-    let dir = TempDir::new("invalid-window-watch");
+    let dir = TempDir::with_prefix("kiana-env-rs-invalid-window-watch-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     for (field, invalid) in [
@@ -19,7 +19,11 @@ fn malformed_requests_keep_releasing_the_same_concurrency_slot() {
             json!({ "maxBytes": 1, "maxLines": 1, "minIntervalMs": 0, "bytesPerSecond": 1 });
         window[field] = invalid;
         for _ in 0..16 {
-            let error = daemon.call_error(7, "exec", json!({ "cwd": dir.str(), "window": window }));
+            let error = daemon.call_error(
+                7,
+                "exec",
+                json!({ "cwd": dir.path_str(), "window": window }),
+            );
             assert_eq!(error["code"], "EINVAL");
             assert!(error["message"].as_str().unwrap().contains(field));
         }
@@ -29,7 +33,7 @@ fn malformed_requests_keep_releasing_the_same_concurrency_slot() {
             7,
             "watch",
             json!({
-                "targets": [{ "path": dir.str() }], "mode": "polling", "pollIntervalMs": invalid,
+                "targets": [{ "path": dir.path_str() }], "mode": "polling", "pollIntervalMs": invalid,
             }),
         );
         assert_eq!(error["code"], "EINVAL");
@@ -45,14 +49,15 @@ fn malformed_requests_keep_releasing_the_same_concurrency_slot() {
 
 #[test]
 fn large_readdir_pages_keep_every_entry_and_pread_rejects_wrapping_ranges() {
-    let dir = TempDir::new("readdir-budget");
+    let dir = TempDir::with_prefix("kiana-env-rs-readdir-budget-");
+    let root = dir.scratch_dir().to_string_lossy().into_owned();
     const FILES: usize = 2_200;
     for index in 0..FILES {
-        dir.write(&format!("{index:04}-{}", "a".repeat(225)), b"x");
+        dir.write_file(&format!("scratch/{index:04}-{}", "a".repeat(225)), b"x");
     }
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let handle = daemon.call(1, "opendir", json!({ "path": dir.str() }))["handle"].clone();
+    let handle = daemon.call(1, "opendir", json!({ "path": root }))["handle"].clone();
     let mut names = std::collections::HashSet::new();
     for id in 2..8 {
         let page = daemon.call(id, "readdir", json!({ "handle": handle, "max": u64::MAX }));
@@ -66,7 +71,7 @@ fn large_readdir_pages_keep_every_entry_and_pread_rejects_wrapping_ranges() {
         }
     }
     assert_eq!(names.len(), FILES);
-    let file = dir.join(names.iter().next().unwrap());
+    let file = format!("{root}/{}", names.iter().next().unwrap());
     let handle = daemon.call(10, "open", json!({ "path": file }))["handle"].clone();
     for offset in [u64::MAX, i64::MAX as u64] {
         let error = daemon.call_error(
@@ -83,7 +88,7 @@ fn large_readdir_pages_keep_every_entry_and_pread_rejects_wrapping_ranges() {
 #[test]
 fn termination_signals_reap_the_running_child_with_stdin_open() {
     use std::time::Duration;
-    let dir = TempDir::new("signal-shutdown");
+    let dir = TempDir::with_prefix("kiana-env-rs-signal-shutdown-");
     for (signal, name) in [
         (libc::SIGTERM, "SIGTERM"),
         (libc::SIGHUP, "SIGHUP"),
@@ -95,7 +100,7 @@ fn termination_signals_reap_the_running_child_with_stdin_open() {
             1,
             "exec",
             json!({
-                "cwd": dir.str(), "command": "printf '%s\\n' \"$$\"; exec sleep 30",
+                "cwd": dir.path_str(), "command": "printf '%s\\n' \"$$\"; exec sleep 30",
             }),
         );
         let event = daemon.wait_event(1, Duration::from_secs(5));

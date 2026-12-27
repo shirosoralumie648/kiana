@@ -7,50 +7,15 @@
 //! `first-time-setup-fork.test.ts`（`vi.mock` 改写 `PACKAGE_NAME`）在
 //! [`first_time_setup_fork`](first_time_setup_fork.rs) 里用可注入输入覆盖。
 
-use std::ffi::OsString;
-use std::sync::{Mutex, MutexGuard};
-
 use kiana_coding_agent::cli::startup_ui::should_run_first_time_setup;
 use kiana_config::settings::SettingsManager;
 use kiana_core::config::ENV_AGENT_DIR;
+use kiana_test_support::env::EnvGuard;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl EnvGuard {
-    fn new() -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self {
-            _lock: lock,
-            saved: Vec::new(),
-        }
-    }
-
-    fn set(&mut self, key: &'static str, value: Option<&str>) {
-        if !self.saved.iter().any(|(saved, _)| *saved == key) {
-            self.saved.push((key, std::env::var_os(key)));
-        }
-        match value {
-            Some(value) => unsafe { std::env::set_var(key, value) },
-            None => unsafe { std::env::remove_var(key) },
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..).rev() {
-            match value {
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                None => unsafe { std::env::remove_var(key) },
-            }
-        }
+fn set_env(guard: &mut EnvGuard, key: &'static str, value: Option<&str>) {
+    match value {
+        Some(value) => guard.set_value(key, value),
+        None => guard.remove(key),
     }
 }
 
@@ -58,8 +23,8 @@ impl Drop for EnvGuard {
 fn returns_true_when_first_run_is_enabled_and_no_settings_json() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_FIRST_RUN", None);
-    guard.set(ENV_AGENT_DIR, None);
+    set_env(&mut guard, "KIANA_FIRST_RUN", None);
+    set_env(&mut guard, ENV_AGENT_DIR, None);
     let settings_path = temp.path().join("settings.json");
     assert!(should_run_first_time_setup(&settings_path));
 }
@@ -68,8 +33,8 @@ fn returns_true_when_first_run_is_enabled_and_no_settings_json() {
 fn returns_false_when_first_run_is_turned_off() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_FIRST_RUN", Some("off"));
-    guard.set(ENV_AGENT_DIR, None);
+    set_env(&mut guard, "KIANA_FIRST_RUN", Some("off"));
+    set_env(&mut guard, ENV_AGENT_DIR, None);
     let settings_path = temp.path().join("settings.json");
     assert!(!should_run_first_time_setup(&settings_path));
 }
@@ -79,8 +44,8 @@ fn other_first_run_values_do_not_disable_the_wizard() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
     // 只有精确的小写 "off" 生效。
-    guard.set("KIANA_FIRST_RUN", Some("0"));
-    guard.set(ENV_AGENT_DIR, None);
+    set_env(&mut guard, "KIANA_FIRST_RUN", Some("0"));
+    set_env(&mut guard, ENV_AGENT_DIR, None);
     let settings_path = temp.path().join("settings.json");
     assert!(should_run_first_time_setup(&settings_path));
 }
@@ -89,8 +54,9 @@ fn other_first_run_values_do_not_disable_the_wizard() {
 fn returns_false_when_a_custom_agent_dir_is_set() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_FIRST_RUN", None);
-    guard.set(
+    set_env(&mut guard, "KIANA_FIRST_RUN", None);
+    set_env(
+        &mut guard,
         ENV_AGENT_DIR,
         Some(temp.path().to_str().expect("utf-8 temp path")),
     );
@@ -102,8 +68,8 @@ fn returns_false_when_a_custom_agent_dir_is_set() {
 fn returns_false_when_settings_json_already_exists() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_FIRST_RUN", None);
-    guard.set(ENV_AGENT_DIR, None);
+    set_env(&mut guard, "KIANA_FIRST_RUN", None);
+    set_env(&mut guard, ENV_AGENT_DIR, None);
     let settings_path = temp.path().join("settings.json");
     std::fs::write(&settings_path, "{}").expect("write settings");
     assert!(!should_run_first_time_setup(&settings_path));

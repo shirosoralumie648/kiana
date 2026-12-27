@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use kiana_ai::models::store::InMemoryModelsStore;
 use kiana_coding_agent::migrations::run_migrations;
@@ -13,47 +13,12 @@ use kiana_config::auth::storage::AuthStorage;
 use kiana_config::models::runtime::{
     CreateModelRuntimeOptions, ModelRuntime, ModelRuntimeAuthOverrides, ModelsPathOption,
 };
+use kiana_test_support::env::EnvGuard;
+use kiana_test_support::temp::TempProject;
 use serde_json::Value;
-use tempfile::TempDir;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    previous: Option<OsString>,
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl EnvGuard {
-    fn set_agent_dir(path: &Path) -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::var_os("KIANA_CODING_AGENT_DIR");
-        // SAFETY: ENV_LOCK 串行化本二进制内所有环境变量修改。
-        unsafe {
-            std::env::set_var("KIANA_CODING_AGENT_DIR", path);
-        }
-        Self {
-            previous,
-            _lock: lock,
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: ENV_LOCK 仍被持有。
-        unsafe {
-            match self.previous.take() {
-                Some(value) => std::env::set_var("KIANA_CODING_AGENT_DIR", value),
-                None => std::env::remove_var("KIANA_CODING_AGENT_DIR"),
-            }
-        }
-    }
-}
-
-fn create_agent_dir() -> TempDir {
-    TempDir::new().expect("agent dir")
+fn create_agent_dir() -> TempProject {
+    TempProject::new()
 }
 
 async fn create_registry(agent_dir: &Path, models_path: &Path) -> ModelRuntime {
@@ -74,7 +39,7 @@ async fn create_registry(agent_dir: &Path, models_path: &Path) -> ModelRuntime {
 #[test]
 fn leaves_uppercase_auth_json_api_key_values_unchanged() {
     let agent_dir = create_agent_dir();
-    let auth_path = agent_dir.path().join("auth.json");
+    let auth_path = agent_dir.agent_dir().join("auth.json");
     let original = format!(
         "{}\n",
         kiana_json::stringify_pretty(
@@ -90,8 +55,8 @@ fn leaves_uppercase_auth_json_api_key_values_unchanged() {
     std::fs::write(&auth_path, &original).expect("write auth");
 
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir());
     }
 
     assert_eq!(std::fs::read_to_string(&auth_path).expect("read"), original);
@@ -99,19 +64,19 @@ fn leaves_uppercase_auth_json_api_key_values_unchanged() {
 
 async fn assert_models_load_error(contents: &str) {
     let agent_dir = create_agent_dir();
-    let models_path = agent_dir.path().join("models.json");
+    let models_path = agent_dir.agent_dir().join("models.json");
     std::fs::write(&models_path, contents).expect("write models");
 
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir());
     }
 
     assert_eq!(
         std::fs::read_to_string(&models_path).expect("read"),
         contents
     );
-    let registry = create_registry(agent_dir.path(), &models_path).await;
+    let registry = create_registry(agent_dir.agent_dir(), &models_path).await;
     let load_error = registry.get_error().expect("load error");
     assert!(
         load_error.contains("Failed to parse models.json"),
@@ -135,10 +100,9 @@ async fn does_not_throw_on_blank_models_json_during_migrations() {
 
 #[tokio::test]
 // 环境变量必须在注册表断言（含 await）期间保持设置，才能复现 TS 的 #5661 场景。
-#[allow(clippy::await_holding_lock)]
 async fn leaves_uppercase_models_json_api_key_and_header_values_unchanged() {
     let agent_dir = create_agent_dir();
-    let models_path = agent_dir.path().join("models.json");
+    let models_path = agent_dir.agent_dir().join("models.json");
     let contents = format!(
         "{}\n",
         kiana_json::stringify_pretty(
@@ -172,29 +136,27 @@ async fn leaves_uppercase_models_json_api_key_and_header_values_unchanged() {
         "MODEL_API_KEY",
         "OVERRIDE_API_KEY",
     ];
-    let _lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = kiana_test_support::env::lock_async().await;
     let saved: Vec<(&str, Option<OsString>)> = env_keys
         .iter()
         .map(|key| (*key, std::env::var_os(key)))
         .collect();
-    // SAFETY: ENV_LOCK 串行化本二进制内所有环境变量修改。
+    // SAFETY: 持有共享的环境变量锁，本二进制内所有环境变量修改已串行化。
     unsafe {
         for key in env_keys {
             std::env::set_var(key, format!("env-{key}"));
         }
-        std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir.path());
+        std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
     }
 
-    run_migrations(agent_dir.path());
+    run_migrations(agent_dir.project_dir());
 
     assert_eq!(
         std::fs::read_to_string(&models_path).expect("read"),
         contents
     );
 
-    let registry = create_registry(agent_dir.path(), &models_path).await;
+    let registry = create_registry(agent_dir.agent_dir(), &models_path).await;
     let model = registry
         .get_model("custom-provider", "model-a")
         .expect("model-a");
@@ -240,7 +202,7 @@ async fn leaves_uppercase_models_json_api_key_and_header_values_unchanged() {
 
     // #5661：同名 env 变量在整个注册表断言期间保持设置，否则一个会把
     // 字面量当 env 名展开的实现也会通过。
-    // SAFETY: 仍持有 ENV_LOCK。
+    // SAFETY: 仍持有共享的环境变量锁。
     unsafe {
         for (key, value) in &saved {
             match value {
@@ -261,19 +223,19 @@ async fn leaves_uppercase_models_json_api_key_and_header_values_unchanged() {
 fn migrates_oauth_json_and_settings_api_keys_to_auth_json() {
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("oauth.json"),
+        agent_dir.agent_dir().join("oauth.json"),
         r#"{"github":{"access":"A","refresh":"R","expires":1},"openai":{"access":"OA","refresh":"OR","expires":2}}"#,
     )
     .expect("oauth");
     std::fs::write(
-        agent_dir.path().join("settings.json"),
+        agent_dir.agent_dir().join("settings.json"),
         r#"{"theme":"dark","apiKeys":{"openai":"sk-openai","anthropic":"sk-ant","bad":42}}"#,
     )
     .expect("settings");
 
     let result = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path())
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir())
     };
 
     assert_eq!(
@@ -285,17 +247,17 @@ fn migrates_oauth_json_and_settings_api_keys_to_auth_json() {
         ]
     );
 
-    let auth_path = agent_dir.path().join("auth.json");
+    let auth_path = agent_dir.agent_dir().join("auth.json");
     let auth_text = std::fs::read_to_string(&auth_path).expect("auth");
     assert_eq!(
         auth_text,
         "{\n  \"github\": {\n    \"type\": \"oauth\",\n    \"access\": \"A\",\n    \"refresh\": \"R\",\n    \"expires\": 1\n  },\n  \"openai\": {\n    \"type\": \"oauth\",\n    \"access\": \"OA\",\n    \"refresh\": \"OR\",\n    \"expires\": 2\n  },\n  \"anthropic\": {\n    \"type\": \"api_key\",\n    \"key\": \"sk-ant\"\n  }\n}"
     );
-    assert!(!agent_dir.path().join("oauth.json").exists());
-    assert!(agent_dir.path().join("oauth.json.migrated").exists());
+    assert!(!agent_dir.agent_dir().join("oauth.json").exists());
+    assert!(agent_dir.agent_dir().join("oauth.json.migrated").exists());
 
     let settings_text =
-        std::fs::read_to_string(agent_dir.path().join("settings.json")).expect("settings");
+        std::fs::read_to_string(agent_dir.agent_dir().join("settings.json")).expect("settings");
     assert_eq!(settings_text, "{\n  \"theme\": \"dark\"\n}");
     assert!(!settings_text.ends_with('\n'));
 
@@ -316,22 +278,22 @@ fn migrates_settings_with_out_of_range_numbers_like_json_parse() {
     // settings.json 仍然被重写、apiKeys 仍然迁移（serde_json 会拒绝该文件并静默跳过）。
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("settings.json"),
+        agent_dir.agent_dir().join("settings.json"),
         r#"{"apiKeys":{"p":"k"},"k":1e400}"#,
     )
     .expect("settings");
 
     let result = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path())
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir())
     };
     assert_eq!(result.migrated_auth_providers, vec!["p".to_string()]);
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"p\": {\n    \"type\": \"api_key\",\n    \"key\": \"k\"\n  }\n}"
     );
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("settings.json")).expect("settings"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("settings.json")).expect("settings"),
         "{\n  \"k\": null\n}"
     );
 }
@@ -341,21 +303,21 @@ fn migrates_oauth_credentials_with_out_of_range_expiry_like_json_parse() {
     // oauth.json 里 `expires: 1e400` 在 TS 里是 Infinity，写出时变 null。
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("oauth.json"),
+        agent_dir.agent_dir().join("oauth.json"),
         r#"{"p":{"access":"A","expires":1e400}}"#,
     )
     .expect("oauth");
 
     let result = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path())
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir())
     };
     assert_eq!(result.migrated_auth_providers, vec!["p".to_string()]);
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"p\": {\n    \"type\": \"oauth\",\n    \"access\": \"A\",\n    \"expires\": null\n  }\n}"
     );
-    assert!(agent_dir.path().join("oauth.json.migrated").exists());
+    assert!(agent_dir.agent_dir().join("oauth.json.migrated").exists());
 }
 
 #[test]
@@ -365,22 +327,22 @@ fn accepts_lone_surrogate_escapes_during_migration() {
     // 迁移本身必须继续执行，而不是静默跳过整份文件。
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("settings.json"),
+        agent_dir.agent_dir().join("settings.json"),
         r#"{"apiKeys":{"p":"k"},"note":"\ud800"}"#,
     )
     .expect("settings");
 
     let result = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path())
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir())
     };
     assert_eq!(result.migrated_auth_providers, vec!["p".to_string()]);
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"p\": {\n    \"type\": \"api_key\",\n    \"key\": \"k\"\n  }\n}"
     );
     let settings =
-        std::fs::read_to_string(agent_dir.path().join("settings.json")).expect("settings");
+        std::fs::read_to_string(agent_dir.agent_dir().join("settings.json")).expect("settings");
     assert!(!settings.contains("apiKeys"));
     assert!(settings.contains('\u{FFFD}'), "{settings}");
 }
@@ -389,37 +351,37 @@ fn accepts_lone_surrogate_escapes_during_migration() {
 fn does_not_write_auth_json_when_auth_exists_or_migration_is_empty() {
     // auth.json 已存在 → 不迁移、不改写 settings.json 的 apiKeys。
     let agent_dir = create_agent_dir();
-    std::fs::write(agent_dir.path().join("auth.json"), "{\"keep\":true}").expect("auth");
+    std::fs::write(agent_dir.agent_dir().join("auth.json"), "{\"keep\":true}").expect("auth");
     std::fs::write(
-        agent_dir.path().join("oauth.json"),
+        agent_dir.agent_dir().join("oauth.json"),
         "{\"openai\":{\"access\":\"A\"}}",
     )
     .expect("oauth");
     let result = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path())
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir())
     };
     assert!(result.migrated_auth_providers.is_empty());
-    assert!(agent_dir.path().join("oauth.json").exists());
+    assert!(agent_dir.agent_dir().join("oauth.json").exists());
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\"keep\":true}"
     );
 
     // 只有空 apiKeys 对象：settings.json 被重写（删除 apiKeys），但不创建 auth.json。
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("settings.json"),
+        agent_dir.agent_dir().join("settings.json"),
         "{\"apiKeys\":{},\"theme\":\"dark\"}",
     )
     .expect("settings");
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir());
     }
-    assert!(!agent_dir.path().join("auth.json").exists());
+    assert!(!agent_dir.agent_dir().join("auth.json").exists());
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("settings.json")).expect("settings"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("settings.json")).expect("settings"),
         "{\n  \"theme\": \"dark\"\n}"
     );
 }
@@ -428,31 +390,31 @@ fn does_not_write_auth_json_when_auth_exists_or_migration_is_empty() {
 fn migrates_top_level_sessions_and_skips_empty_first_lines() {
     let agent_dir = create_agent_dir();
     let session_dir = agent_dir
-        .path()
+        .agent_dir()
         .join("sessions")
         .join("--workspace-project--");
     std::fs::create_dir_all(&session_dir).expect("session dir");
 
     std::fs::write(
-        agent_dir.path().join("top.jsonl"),
+        agent_dir.agent_dir().join("top.jsonl"),
         "{\"type\":\"session\",\"cwd\":\"/workspace/project\"}\n{\"type\":\"message\"}\n",
     )
     .expect("top");
     std::fs::write(
-        agent_dir.path().join("empty.jsonl"),
+        agent_dir.agent_dir().join("empty.jsonl"),
         "\n{\"type\":\"session\",\"cwd\":\"/workspace/project\"}\n",
     )
     .expect("empty");
     std::fs::write(
-        agent_dir.path().join("dup.jsonl"),
+        agent_dir.agent_dir().join("dup.jsonl"),
         "{\"type\":\"session\",\"cwd\":\"/workspace/project\"}\n",
     )
     .expect("dup");
     std::fs::write(session_dir.join("dup.jsonl"), "existing").expect("existing");
 
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir());
     }
 
     let migrated = std::fs::read_to_string(session_dir.join("top.jsonl")).expect("migrated");
@@ -460,9 +422,9 @@ fn migrates_top_level_sessions_and_skips_empty_first_lines() {
         migrated,
         "{\"type\":\"session\",\"cwd\":\"/workspace/project\"}\n{\"type\":\"message\"}\n"
     );
-    assert!(!agent_dir.path().join("top.jsonl").exists());
-    assert!(agent_dir.path().join("empty.jsonl").exists());
-    assert!(agent_dir.path().join("dup.jsonl").exists());
+    assert!(!agent_dir.agent_dir().join("top.jsonl").exists());
+    assert!(agent_dir.agent_dir().join("empty.jsonl").exists());
+    assert!(agent_dir.agent_dir().join("dup.jsonl").exists());
     assert_eq!(
         std::fs::read_to_string(session_dir.join("dup.jsonl")).expect("dup target"),
         "existing"
@@ -472,22 +434,22 @@ fn migrates_top_level_sessions_and_skips_empty_first_lines() {
 #[test]
 fn migrates_managed_binaries_from_tools_to_bin() {
     let agent_dir = create_agent_dir();
-    let tools_dir = agent_dir.path().join("tools");
+    let tools_dir = agent_dir.agent_dir().join("tools");
     std::fs::create_dir_all(&tools_dir).expect("tools");
     std::fs::write(tools_dir.join("fd"), "fd-binary").expect("fd");
     std::fs::write(tools_dir.join("rg"), "rg-binary").expect("rg");
 
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir());
     }
 
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("bin").join("fd")).expect("fd"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("bin").join("fd")).expect("fd"),
         "fd-binary"
     );
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("bin").join("rg")).expect("rg"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("bin").join("rg")).expect("rg"),
         "rg-binary"
     );
     assert!(!tools_dir.join("fd").exists());
@@ -498,13 +460,17 @@ fn migrates_managed_binaries_from_tools_to_bin() {
 fn migrates_commands_to_prompts_and_collects_deprecation_warnings() {
     let agent_dir = create_agent_dir();
     let project_dir = create_agent_dir();
-    std::fs::create_dir_all(agent_dir.path().join("commands")).expect("commands");
-    std::fs::write(agent_dir.path().join("commands").join("hello.md"), "hello").expect("hello");
-    std::fs::create_dir_all(agent_dir.path().join("hooks")).expect("hooks");
-    std::fs::create_dir_all(project_dir.path().join(".kiana").join("tools")).expect("tools");
+    std::fs::create_dir_all(agent_dir.agent_dir().join("commands")).expect("commands");
+    std::fs::write(
+        agent_dir.agent_dir().join("commands").join("hello.md"),
+        "hello",
+    )
+    .expect("hello");
+    std::fs::create_dir_all(agent_dir.agent_dir().join("hooks")).expect("hooks");
+    std::fs::create_dir_all(project_dir.project_dir().join(".kiana").join("tools")).expect("tools");
     std::fs::write(
         project_dir
-            .path()
+            .project_dir()
             .join(".kiana")
             .join("tools")
             .join("custom"),
@@ -513,13 +479,14 @@ fn migrates_commands_to_prompts_and_collects_deprecation_warnings() {
     .expect("custom");
 
     let result = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(project_dir.path())
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(project_dir.project_dir())
     };
 
-    assert!(!agent_dir.path().join("commands").exists());
+    assert!(!agent_dir.agent_dir().join("commands").exists());
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("prompts").join("hello.md")).expect("hello"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("prompts").join("hello.md"))
+            .expect("hello"),
         "hello"
     );
     assert_eq!(
@@ -542,23 +509,23 @@ fn migrates_commands_to_prompts_and_collects_deprecation_warnings() {
 fn settings_rewrite_preserves_key_order_like_a_js_delete() {
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("settings.json"),
+        agent_dir.agent_dir().join("settings.json"),
         r#"{"theme":"x","apiKeys":{"p":"k"},"z":1,"y":2}"#,
     )
     .expect("settings");
 
     let providers = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     };
 
     assert_eq!(providers, vec!["p".to_string()]);
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("settings.json")).expect("settings"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("settings.json")).expect("settings"),
         "{\n  \"theme\": \"x\",\n  \"z\": 1,\n  \"y\": 2\n}"
     );
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"p\": {\n    \"type\": \"api_key\",\n    \"key\": \"k\"\n  }\n}"
     );
 }
@@ -569,13 +536,13 @@ fn settings_rewrite_preserves_key_order_like_a_js_delete() {
 fn migration_json_writers_follow_js_integer_key_order() {
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("oauth.json"),
+        agent_dir.agent_dir().join("oauth.json"),
         r#"{"10":{"t":1},"2":{"t":2},"a":{"t":3}}"#,
     )
     .expect("oauth");
 
     let providers = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     };
 
@@ -584,35 +551,39 @@ fn migration_json_writers_follow_js_integer_key_order() {
         vec!["2".to_string(), "10".to_string(), "a".to_string()]
     );
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"2\": {\n    \"type\": \"oauth\",\n    \"t\": 2\n  },\n  \"10\": {\n    \"type\": \"oauth\",\n    \"t\": 1\n  },\n  \"a\": {\n    \"type\": \"oauth\",\n    \"t\": 3\n  }\n}"
     );
 
     // settings 的数字键同样按数值升序。
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("settings.json"),
+        agent_dir.agent_dir().join("settings.json"),
         r#"{"10":1,"2":2,"apiKeys":{"p":"k"},"z":3}"#,
     )
     .expect("settings");
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json();
     }
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("settings.json")).expect("settings"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("settings.json")).expect("settings"),
         "{\n  \"2\": 2,\n  \"10\": 1,\n  \"z\": 3\n}"
     );
 
     // 数组凭证：`{type:"oauth", ...["a","b"]}` 的键序是 0、1、type。
     let agent_dir = create_agent_dir();
-    std::fs::write(agent_dir.path().join("oauth.json"), r#"{"p":["a","b"]}"#).expect("oauth");
+    std::fs::write(
+        agent_dir.agent_dir().join("oauth.json"),
+        r#"{"p":["a","b"]}"#,
+    )
+    .expect("oauth");
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json();
     }
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"p\": {\n    \"0\": \"a\",\n    \"1\": \"b\",\n    \"type\": \"oauth\"\n  }\n}"
     );
 }
@@ -623,21 +594,21 @@ fn migration_json_writers_follow_js_integer_key_order() {
 fn oauth_json_root_values_follow_js_object_entries() {
     // null：`Object.entries(null)` 抛 TypeError → catch → oauth.json 原样保留。
     let agent_dir = create_agent_dir();
-    std::fs::write(agent_dir.path().join("oauth.json"), "null").expect("oauth");
+    std::fs::write(agent_dir.agent_dir().join("oauth.json"), "null").expect("oauth");
     let providers = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     };
     assert!(providers.is_empty());
-    assert!(agent_dir.path().join("oauth.json").exists());
-    assert!(!agent_dir.path().join("oauth.json.migrated").exists());
-    assert!(!agent_dir.path().join("auth.json").exists());
+    assert!(agent_dir.agent_dir().join("oauth.json").exists());
+    assert!(!agent_dir.agent_dir().join("oauth.json.migrated").exists());
+    assert!(!agent_dir.agent_dir().join("auth.json").exists());
 
     // 字符串：每个字符一个索引 provider，展开成 `{0: "a", type: "oauth"}`。
     let agent_dir = create_agent_dir();
-    std::fs::write(agent_dir.path().join("oauth.json"), "\"abc\"").expect("oauth");
+    std::fs::write(agent_dir.agent_dir().join("oauth.json"), "\"abc\"").expect("oauth");
     let providers = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     };
     assert_eq!(
@@ -645,21 +616,21 @@ fn oauth_json_root_values_follow_js_object_entries() {
         vec!["0".to_string(), "1".to_string(), "2".to_string()]
     );
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"0\": {\n    \"0\": \"a\",\n    \"type\": \"oauth\"\n  },\n  \"1\": {\n    \"0\": \"b\",\n    \"type\": \"oauth\"\n  },\n  \"2\": {\n    \"0\": \"c\",\n    \"type\": \"oauth\"\n  }\n}"
     );
-    assert!(agent_dir.path().join("oauth.json.migrated").exists());
+    assert!(agent_dir.agent_dir().join("oauth.json.migrated").exists());
 
     // 数字：没有可枚举自有属性 → 无 provider，但改名仍发生。
     let agent_dir = create_agent_dir();
-    std::fs::write(agent_dir.path().join("oauth.json"), "5").expect("oauth");
+    std::fs::write(agent_dir.agent_dir().join("oauth.json"), "5").expect("oauth");
     let providers = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     };
     assert!(providers.is_empty());
-    assert!(!agent_dir.path().join("auth.json").exists());
-    assert!(agent_dir.path().join("oauth.json.migrated").exists());
+    assert!(!agent_dir.agent_dir().join("auth.json").exists());
+    assert!(agent_dir.agent_dir().join("oauth.json.migrated").exists());
 }
 
 /// `!migrated[provider]` 的 `Object.prototype` 真值语义：`toString`/`constructor` 等
@@ -668,19 +639,19 @@ fn oauth_json_root_values_follow_js_object_entries() {
 fn settings_api_keys_with_object_prototype_names_are_skipped() {
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("settings.json"),
+        agent_dir.agent_dir().join("settings.json"),
         r#"{"apiKeys":{"toString":"sk","constructor":"sk3","hasOwnProperty":"sk4","__proto__":"sk2","normal":"ok"}}"#,
     )
     .expect("settings");
 
     let providers = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     };
 
     assert_eq!(providers, vec!["normal".to_string()]);
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"normal\": {\n    \"type\": \"api_key\",\n    \"key\": \"ok\"\n  }\n}"
     );
 }
@@ -691,13 +662,13 @@ fn settings_api_keys_with_object_prototype_names_are_skipped() {
 fn oauth_proto_provider_sets_the_prototype_and_is_still_reported() {
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("oauth.json"),
+        agent_dir.agent_dir().join("oauth.json"),
         r#"{"__proto__":{"a":1},"toString":{"b":2}}"#,
     )
     .expect("oauth");
 
     let providers = {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     };
 
@@ -706,7 +677,7 @@ fn oauth_proto_provider_sets_the_prototype_and_is_still_reported() {
         vec!["__proto__".to_string(), "toString".to_string()]
     );
     assert_eq!(
-        std::fs::read_to_string(agent_dir.path().join("auth.json")).expect("auth"),
+        std::fs::read_to_string(agent_dir.agent_dir().join("auth.json")).expect("auth"),
         "{\n  \"toString\": {\n    \"type\": \"oauth\",\n    \"b\": 2\n  }\n}"
     );
 }
@@ -725,20 +696,20 @@ fn session_migration_encodes_the_raw_header_cwd() {
     .enumerate()
     {
         std::fs::write(
-            agent_dir.path().join(format!("s{index}.jsonl")),
+            agent_dir.agent_dir().join(format!("s{index}.jsonl")),
             format!("{{\"type\":\"session\",\"cwd\":\"{cwd}\"}}\n"),
         )
         .expect("session file");
     }
 
     {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
-        run_migrations(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+        run_migrations(agent_dir.project_dir());
     }
 
     assert!(
         agent_dir
-            .path()
+            .agent_dir()
             .join("sessions")
             .join("--relative-proj--")
             .join("s0.jsonl")
@@ -746,7 +717,7 @@ fn session_migration_encodes_the_raw_header_cwd() {
     );
     assert!(
         agent_dir
-            .path()
+            .agent_dir()
             .join("sessions")
             .join("--workspace-..-project--")
             .join("s1.jsonl")
@@ -754,7 +725,7 @@ fn session_migration_encodes_the_raw_header_cwd() {
     );
     assert!(
         agent_dir
-            .path()
+            .agent_dir()
             .join("sessions")
             .join("--workspace-project---")
             .join("s2.jsonl")
@@ -772,17 +743,19 @@ fn commands_rename_failure_warns_with_the_node_fs_message() {
     if running_as_root() {
         return;
     }
-    let base = TempDir::new().expect("temp dir");
-    std::fs::create_dir(base.path().join("commands")).expect("commands");
-    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let base = TempProject::new();
+    std::fs::create_dir(base.agent_dir().join("commands")).expect("commands");
+    std::fs::set_permissions(base.agent_dir(), std::fs::Permissions::from_mode(0o555))
+        .expect("chmod");
 
     let output = kiana_coding_agent::cli::setup::Output::capture();
     let migrated = kiana_coding_agent::migrations::migrate_commands_to_prompts_with_output(
-        base.path(),
+        base.agent_dir(),
         "Global",
         &output,
     );
-    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::fs::set_permissions(base.agent_dir(), std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
 
     assert!(!migrated);
     let plain = kiana_core::ansi::strip_ansi(&output.captured_stdout());
@@ -790,8 +763,8 @@ fn commands_rename_failure_warns_with_the_node_fs_message() {
         plain,
         format!(
             "Warning: Could not migrate Global commands/ to prompts/: EACCES: permission denied, rename '{}' -> '{}'\n",
-            base.path().join("commands").display(),
-            base.path().join("prompts").display()
+            base.agent_dir().join("commands").display(),
+            base.agent_dir().join("prompts").display()
         )
     );
 }
@@ -808,19 +781,25 @@ fn auth_json_write_failure_aborts_startup() {
     }
     let agent_dir = create_agent_dir();
     std::fs::write(
-        agent_dir.path().join("oauth.json"),
+        agent_dir.agent_dir().join("oauth.json"),
         r#"{"openai":{"access":"A"}}"#,
     )
     .expect("oauth");
-    std::fs::set_permissions(agent_dir.path(), std::fs::Permissions::from_mode(0o555))
-        .expect("chmod");
+    std::fs::set_permissions(
+        agent_dir.agent_dir(),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .expect("chmod");
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _env = EnvGuard::set_agent_dir(agent_dir.path());
+        let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
         kiana_coding_agent::migrations::migrate_auth_to_auth_json()
     }));
-    std::fs::set_permissions(agent_dir.path(), std::fs::Permissions::from_mode(0o755))
-        .expect("chmod");
+    std::fs::set_permissions(
+        agent_dir.agent_dir(),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod");
 
     let payload = outcome.expect_err("write failure must abort startup");
     let message = payload
@@ -831,7 +810,7 @@ fn auth_json_write_failure_aborts_startup() {
         message.starts_with("EACCES: permission denied, open '"),
         "{message}"
     );
-    assert!(!agent_dir.path().join("auth.json").exists());
+    assert!(!agent_dir.agent_dir().join("auth.json").exists());
 }
 
 #[cfg(unix)]

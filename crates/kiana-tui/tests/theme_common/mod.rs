@@ -9,9 +9,7 @@
 
 #![allow(dead_code)]
 
-use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 
 use kiana_tui::theme::{
     clear_theme_json_validator, init_theme, set_registered_themes, set_terminal_color_scheme,
@@ -19,10 +17,11 @@ use kiana_tui::theme::{
 };
 use kiana_tui::{TerminalCapabilities, TerminalColors};
 
+pub use kiana_test_support::env::EnvGuard;
+
 /// 序列化所有改动进程级全局状态的测试。
-pub fn lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+pub fn lock() -> kiana_test_support::env::EnvLock {
+    kiana_test_support::env::lock()
 }
 
 /// 把主题子系统的全局状态恢复到测试起点（`initTheme("dark")` 是 TS 测试的 `afterEach`）。
@@ -54,40 +53,6 @@ pub fn color_environment() -> [EnvGuard; 2] {
         EnvGuard::set("TERM", "xterm-256color"),
         EnvGuard::unset("NO_COLOR"),
     ]
-}
-
-/// 进程级环境变量的临时设置（drop 时还原）。
-pub struct EnvGuard {
-    key: &'static str,
-    previous: Option<OsString>,
-}
-
-impl EnvGuard {
-    /// 设置 `key=value`。
-    pub fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
-        let previous = std::env::var_os(key);
-        // SAFETY: 所有修改环境变量的测试都在 [`lock`] 下串行执行。
-        unsafe { std::env::set_var(key, value) };
-        EnvGuard { key, previous }
-    }
-
-    /// 删除 `key`。
-    pub fn unset(key: &'static str) -> Self {
-        let previous = std::env::var_os(key);
-        // SAFETY: 同上。
-        unsafe { std::env::remove_var(key) };
-        EnvGuard { key, previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: 同上。
-        match &self.previous {
-            Some(value) => unsafe { std::env::set_var(self.key, value) },
-            None => unsafe { std::env::remove_var(self.key) },
-        }
-    }
 }
 
 /// 写一个主题文件，返回路径。

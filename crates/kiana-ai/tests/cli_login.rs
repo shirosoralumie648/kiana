@@ -17,9 +17,11 @@
 //! 每个用例在独立的临时目录里运行（CLI 的 `auth.json` 是相对于 cwd 的）。
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use kiana_test_support::temp::TempProject;
 
 struct RunResult {
     stdout: String,
@@ -27,15 +29,6 @@ struct RunResult {
     code: Option<i32>,
     /// 运行目录下 `auth.json` 的内容（不存在为 `None`）。
     auth_json: Option<String>,
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let dir = std::env::temp_dir().join(format!("kiana-ai-cli-{name}-{unique}"));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    dir
 }
 
 /// 等待子进程结束（最多 60 秒，避免回归导致测试套件挂死）。
@@ -54,10 +47,8 @@ fn wait_with_timeout(mut child: Child) -> std::process::Output {
 }
 
 fn run(name: &str, args: &[&str], stdin: Option<&str>) -> RunResult {
-    let dir = temp_dir(name);
-    let result = run_in_dir(&dir, args, stdin);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    let dir = TempProject::with_prefix(&format!("kiana-ai-cli-{name}-"));
+    run_in_dir(dir.path(), args, stdin)
 }
 
 fn run_in_dir(dir: &Path, args: &[&str], stdin: Option<&str>) -> RunResult {
@@ -219,12 +210,11 @@ fn empty_command_prints_usage_like_no_argument() {
 
 #[test]
 fn login_reports_invalid_auth_json_without_revealing_credentials_or_starting_oauth() {
-    let dir = temp_dir("invalid-auth");
+    let dir = TempProject::with_prefix("kiana-ai-cli-invalid-auth-");
     let invalid_json = "{\n  \"openai\": {\"key\": \"sk-secret-not-for-output\",}\n}";
-    std::fs::write(dir.join("auth.json"), invalid_json).expect("write auth.json");
+    std::fs::write(dir.path().join("auth.json"), invalid_json).expect("write auth.json");
 
-    let result = run_in_dir(&dir, &["login", "openai"], None);
-    let _ = std::fs::remove_dir_all(&dir);
+    let result = run_in_dir(dir.path(), &["login", "openai"], None);
 
     assert_eq!(result.code, Some(1));
     assert!(result.stdout.is_empty());
@@ -295,10 +285,10 @@ fn login_does_not_echo_manual_oauth_code_and_restores_terminal() {
     };
     assert!(terminal_echoes(&slave));
 
-    let dir = temp_dir("hidden-input");
+    let dir = TempProject::with_prefix("kiana-ai-cli-hidden-input-");
     let child = Command::new(env!("CARGO_BIN_EXE_kiana-ai"))
         .args(["login", "openai"])
-        .current_dir(&dir)
+        .current_dir(dir.path())
         .stdin(Stdio::from(slave.try_clone().expect("clone stdin")))
         .stdout(Stdio::from(slave.try_clone().expect("clone stdout")))
         .stderr(Stdio::from(slave.try_clone().expect("clone stderr")))
@@ -315,7 +305,6 @@ fn login_does_not_echo_manual_oauth_code_and_restores_terminal() {
     assert_eq!(status.code(), Some(1));
     assert!(!transcript.contains("fake-credential-not-for-output"));
     assert!(terminal_echoes(&slave));
-    std::fs::remove_dir_all(&dir).expect("remove temp directory");
 }
 
 /// 回归（minor）：`kiana-ai login` 无参数且 stdin 已 EOF。

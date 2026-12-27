@@ -1,5 +1,4 @@
 #![cfg(unix)]
-#![allow(clippy::await_holding_lock)] // TestEnv serializes mutation of shared process variables.
 
 use crate::common;
 
@@ -13,7 +12,7 @@ use kiana_resources::package::{InstallOptions, InstallScope, PackageManager};
 
 #[tokio::test]
 async fn rejects_unsafe_npm_names_and_git_refs_before_any_subprocess() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings = env.settings_manager(Settings::default());
     let manager = env.manager(&settings);
     for source in [
@@ -46,7 +45,7 @@ async fn rejects_unsafe_npm_names_and_git_refs_before_any_subprocess() {
 
 #[tokio::test]
 async fn refuses_managed_npm_paths_linked_outside_the_install_root() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings = env.settings_manager(Settings::default());
     let manager = env.manager(&settings);
     let npm_root = Path::new(&env.agent_dir).join("npm");
@@ -66,7 +65,7 @@ async fn refuses_managed_npm_paths_linked_outside_the_install_root() {
 #[tokio::test]
 async fn all_package_managers_disable_scripts_for_both_install_workflows() {
     for program in ["npm", "pnpm", "bun"] {
-        let env = TestEnv::new();
+        let env = TestEnv::new_async().await;
         env.set_env(
             "KIANA_FAKE_GIT_CLONE_PACKAGE_JSON",
             r#"{"name":"git-package"}"#,
@@ -113,7 +112,7 @@ async fn all_package_managers_disable_scripts_for_both_install_workflows() {
 
 #[tokio::test]
 async fn configured_subprocess_deadline_applies_to_installation() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings = env.settings_manager(Settings {
         npm_command: Some(vec!["sh".into(), "-c".into(), "exec sleep 5".into()]),
         ..Settings::default()
@@ -132,7 +131,7 @@ async fn configured_subprocess_deadline_applies_to_installation() {
 
 #[tokio::test]
 async fn verified_npm_installs_record_and_report_a_changed_binary_file() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_INSTALL_PACKAGE_JSON",
         r#"{"name":"pkg","version":"1.0.0"}"#,

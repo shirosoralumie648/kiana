@@ -1,18 +1,5 @@
 use super::*;
 
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kiana-cron-store-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).expect("mkdir");
-    dir
-}
-
 fn job(id: &str) -> CronJob {
     CronJob::new(id, "do work", ScheduleSpec::duration("1h"))
 }
@@ -40,14 +27,14 @@ fn memory_store_cas_advances_version_and_rejects_stale_writes() {
 
 #[test]
 fn file_store_persists_across_instances_and_cas() {
-    let dir = temp_dir("persist");
-    let store = FileCronStore::new(&dir).expect("store");
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-cron-store-persist-");
+    let store = FileCronStore::new(dir.path()).expect("store");
     let job = job("daily");
     store.save_job(&job).expect("save");
     assert_eq!(store.list_jobs().expect("list").len(), 1);
 
     drop(store);
-    let reopened = FileCronStore::new(&dir).expect("reopen");
+    let reopened = FileCronStore::new(dir.path()).expect("reopen");
     let mut stored = reopened.get_job("daily").expect("get").expect("some");
     assert_eq!(stored.prompt, "do work");
     stored.next_run_at = Some(42);
@@ -60,8 +47,8 @@ fn file_store_persists_across_instances_and_cas() {
 
 #[test]
 fn file_store_rejects_path_like_ids() {
-    let dir = temp_dir("safe-id");
-    let store = FileCronStore::new(&dir).expect("store");
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-cron-store-safe-id-");
+    let store = FileCronStore::new(dir.path()).expect("store");
     let mut job = job("safe");
     job.id = "../escape".to_string();
     assert!(store.save_job(&job).is_err());
@@ -76,8 +63,8 @@ fn file_store_rejects_path_like_ids() {
 
 #[test]
 fn file_store_delivery_is_claimed_at_most_once() {
-    let dir = temp_dir("delivery");
-    let store = FileCronStore::new(&dir).expect("store");
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-cron-store-delivery-");
+    let store = FileCronStore::new(dir.path()).expect("store");
     let job = job("a");
     store.save_job(&job).expect("save");
     let execution = CronExecution::claimed("run-1", &job, 10, ProcessFingerprint::current(), 100);

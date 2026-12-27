@@ -17,47 +17,9 @@
 //! 也不断言这两行（断言 `Usage:` 的落点已经覆盖 stdout 清洁性本身）。
 
 use std::path::PathBuf;
+
+use kiana_test_support::temp::TempProject as TempDir;
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// 测试用临时目录（Drop 时递归删除）。
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default()
-        );
-        let path = std::env::temp_dir().join(format!("kiana-stdout-clean-{tag}-{unique}"));
-        std::fs::create_dir_all(path.join("agent")).expect("create agent dir");
-        std::fs::create_dir_all(path.join("project")).expect("create project dir");
-        Self { path }
-    }
-
-    fn project_dir(&self) -> PathBuf {
-        self.path.join("project")
-    }
-
-    fn agent_dir(&self) -> PathBuf {
-        self.path.join("agent")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 /// `kiana` 可执行文件：优先 `KIANA_TEST_BIN`，其次 `KIANA_BIN`。
 fn kiana_binary() -> PathBuf {
@@ -72,7 +34,7 @@ fn kiana_binary() -> PathBuf {
 
 /// 与 TS `runCli` 同构：独立 cwd / agent dir，stdin 关闭，stdout/stderr 捕获。
 fn run_cli(args: &[&str]) -> Output {
-    let dir = TempDir::new("run");
+    let dir = TempDir::with_prefix("kiana-stdout-clean-run-");
     Command::new(kiana_binary())
         .args(args)
         .current_dir(dir.project_dir())

@@ -33,12 +33,12 @@ fn environment() -> (
     Arc<Connection>,
     remote_common::TempDir,
 ) {
-    let dir = remote_common::TempDir::new("kiana-env-remote-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-remote-");
     let connection = remote_common::connection();
     let env = Arc::new(RemoteExecutionEnv::new(RemoteExecutionEnvOptions {
         connection: Arc::clone(&connection),
         id: "kiana-env:test".to_owned(),
-        cwd: dir.path().to_owned(),
+        cwd: dir.scratch_dir().to_string_lossy().into_owned(),
         shell_path: None,
         shell_env: None,
         watch: None,
@@ -238,10 +238,10 @@ async fn cancels_a_listing_in_the_daemon() {
     remote_common::titled(NAME, async {
         let (env, connection, dir) = environment();
         for directory in 0..100 {
-            let path = dir.join(&format!("d{directory}"));
+            let path = dir.scratch_dir().join(format!("d{directory}"));
             std::fs::create_dir(&path).expect("mkdir");
             for file in 0..100 {
-                std::fs::write(format!("{path}/f{file}"), "").expect("write");
+                std::fs::write(path.join(format!("f{file}")), "").expect("write");
             }
         }
         // The cancel follows the request at once, bypassing the client's own abort check, so the daemon
@@ -382,7 +382,7 @@ async fn fails_requests_on_handles_of_a_lost_connection_instead_of_reaching_the_
 async fn computes_the_command_at_each_start_and_retries_a_start_that_failed() {
     const NAME: &str = "computes the command at each start and retries a start that failed";
     remote_common::titled(NAME, async {
-        let dir = remote_common::TempDir::new("kiana-env-remote-");
+        let dir = remote_common::TempDir::with_prefix("kiana-env-remote-");
         let starts = Arc::new(AtomicUsize::new(0));
         let callback_starts = Arc::clone(&starts);
         let daemon = remote_common::daemon_path();
@@ -403,7 +403,7 @@ async fn computes_the_command_at_each_start_and_retries_a_start_that_failed() {
         let env = RemoteExecutionEnv::new(RemoteExecutionEnvOptions {
             connection: Arc::clone(&connection),
             id: "kiana-env:test".to_owned(),
-            cwd: dir.path().to_owned(),
+            cwd: dir.path_str(),
             shell_path: None,
             shell_env: None,
             watch: None,
@@ -549,8 +549,8 @@ fn fake_environment(
     remote_common::TempDir,
     String,
 ) {
-    let dir = remote_common::TempDir::new("kiana-env-fake-");
-    let log = dir.join("frames.log");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-fake-");
+    let log = dir.join_str("frames.log");
     let mut config = config;
     config.log = Some(log.clone());
     let config_file = remote_common::write_fake_daemon_config(&dir, &config);
@@ -1058,7 +1058,7 @@ async fn remote_bash_inherits_daemon_environment_and_applies_cwd_and_overrides()
     use kiana_tools::bash::BashExecOptions;
     use kiana_tools::remote::tool_operations::RemoteToolOperations;
 
-    let root = remote_common::TempDir::new("kiana-env-bash-options-");
+    let root = remote_common::TempDir::with_prefix("kiana-env-bash-options-");
     let subdir = std::path::Path::new(root.path()).join("nested");
     std::fs::create_dir(&subdir).unwrap();
     std::fs::write(subdir.join("marker"), "cwd").unwrap();
@@ -1068,7 +1068,8 @@ async fn remote_bash_inherits_daemon_environment_and_applies_cwd_and_overrides()
         "KIANA_REMOTE_TEST_OVERRIDE=original".to_owned(),
         remote_common::daemon_path(),
     ]));
-    let remote = RemoteToolOperations::connect(connection, Some(root.path()))
+    let root_path = root.path_str();
+    let remote = RemoteToolOperations::connect(connection, Some(root_path.as_str()))
         .await
         .unwrap();
     let bash = remote.bash_operations(None);
@@ -1099,7 +1100,7 @@ async fn remote_bash_inherits_daemon_environment_and_applies_cwd_and_overrides()
 #[cfg(unix)]
 #[tokio::test]
 async fn remote_exec_inherits_the_daemon_environment_only_when_requested() {
-    let dir = remote_common::TempDir::new("kiana-env-exec-env-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-exec-env-");
     let connection = Arc::new(Connection::new(vec![
         "env".to_owned(),
         "OPENAI_API_KEY=daemon-fixture".to_owned(),
@@ -1108,7 +1109,7 @@ async fn remote_exec_inherits_the_daemon_environment_only_when_requested() {
     let env = RemoteExecutionEnv::new(RemoteExecutionEnvOptions::new(
         connection,
         "sandbox",
-        dir.path(),
+        dir.path_str(),
     ));
     let command = ShellCommand::Argv(vec![
         "/bin/sh".to_owned(),

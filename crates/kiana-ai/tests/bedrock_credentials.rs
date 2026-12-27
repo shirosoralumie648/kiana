@@ -2,45 +2,9 @@
 //!
 //! 进程环境是全局状态：本文件所有用例用同一把锁串行化，并在结束时清空相关变量。
 
-use std::sync::{Mutex, MutexGuard};
-
 use kiana_ai::api::bedrock_converse_stream::{BedrockOptions, resolve_client_config};
 use kiana_ai::types::{Model, ModelInputModality, StreamOptions};
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn new(names: &[&'static str]) -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut saved = Vec::new();
-        for name in names {
-            saved.push((*name, std::env::var(name).ok()));
-            // SAFETY: 所有读环境变量的用例都在本锁内。
-            unsafe { std::env::remove_var(name) };
-        }
-        EnvGuard { _lock: lock, saved }
-    }
-
-    fn set(&self, name: &str, value: &str) {
-        unsafe { std::env::set_var(name, value) };
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            match value {
-                Some(value) => unsafe { std::env::set_var(name, value) },
-                None => unsafe { std::env::remove_var(name) },
-            }
-        }
-    }
-}
+use kiana_test_support::env::EnvGuard;
 
 const ENV_NAMES: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
@@ -80,9 +44,9 @@ fn base_options() -> BedrockOptions {
 
 #[test]
 fn prefers_explicit_and_scoped_profiles_over_ambient_access_keys() {
-    let env = EnvGuard::new(ENV_NAMES);
-    env.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
-    env.set("AWS_SECRET_ACCESS_KEY", "secretexample");
+    let mut env = EnvGuard::clear(ENV_NAMES);
+    env.set_value("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
+    env.set_value("AWS_SECRET_ACCESS_KEY", "secretexample");
 
     let mut options = base_options();
     options.profile = Some("explicit-profile".into());
@@ -103,9 +67,9 @@ fn prefers_explicit_and_scoped_profiles_over_ambient_access_keys() {
 
 #[test]
 fn uses_ambient_aws_access_keys_when_no_profile_is_configured() {
-    let env = EnvGuard::new(ENV_NAMES);
-    env.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
-    env.set("AWS_SECRET_ACCESS_KEY", "secretexample");
+    let mut env = EnvGuard::clear(ENV_NAMES);
+    env.set_value("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
+    env.set_value("AWS_SECRET_ACCESS_KEY", "secretexample");
 
     let config = resolve_client_config(&model(), &base_options());
     assert!(config.profile.is_none());
@@ -117,10 +81,10 @@ fn uses_ambient_aws_access_keys_when_no_profile_is_configured() {
 
 #[test]
 fn uses_ambient_aws_access_keys_when_only_an_ambient_profile_is_set() {
-    let env = EnvGuard::new(ENV_NAMES);
-    env.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
-    env.set("AWS_SECRET_ACCESS_KEY", "secretexample");
-    env.set("AWS_PROFILE", "ambient-profile");
+    let mut env = EnvGuard::clear(ENV_NAMES);
+    env.set_value("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
+    env.set_value("AWS_SECRET_ACCESS_KEY", "secretexample");
+    env.set_value("AWS_PROFILE", "ambient-profile");
 
     let config = resolve_client_config(&model(), &base_options());
     assert_eq!(config.profile.as_deref(), Some("ambient-profile"));
@@ -131,8 +95,8 @@ fn uses_ambient_aws_access_keys_when_only_an_ambient_profile_is_set() {
 
 #[test]
 fn skip_auth_installs_dummy_credentials() {
-    let env = EnvGuard::new(ENV_NAMES);
-    env.set("AWS_BEDROCK_SKIP_AUTH", "1");
+    let mut env = EnvGuard::clear(ENV_NAMES);
+    env.set_value("AWS_BEDROCK_SKIP_AUTH", "1");
     let config = resolve_client_config(&model(), &base_options());
     let credentials = config.credentials.expect("credentials");
     assert_eq!(credentials.access_key_id, "dummy-access-key");

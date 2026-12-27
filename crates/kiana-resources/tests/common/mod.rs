@@ -1,8 +1,9 @@
 //! 包管理集成测试的共享夹具：PATH 注入的假 npm/git、环境变量锁、settings 构造。
 //!
 //! 所有测试共享进程环境（`PATH` / `HOME` / `KIANA_OFFLINE` / `KIANA_FAKE_*`），因此每个用到
-//! 环境的测试都必须持有 [`TestEnv`]（内部持全局 `ENV_LOCK`），同一测试二进制内串行执行。
-//! 不同测试文件是独立进程，互不干扰。
+//! 环境的测试都必须持有 [`TestEnv`]（内部持 `kiana_test_support::env` 的进程级环境锁），
+//! 同一测试二进制内串行执行。不同测试文件是独立进程，互不干扰。异步测试用
+//! [`TestEnv::new_async`]，同步测试用 [`TestEnv::new`]。
 //!
 //! 假可执行文件见 `tests/fixtures/package/fake-cli.sh`；它把每次调用的 argv 追加到
 //! `$KIANA_FAKE_LOG`，测试逐项断言。
@@ -10,16 +11,13 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
 
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::schema::{PackageSource, Settings};
 use kiana_resources::package::{DefaultPackageManager, PackageManagerOptions, ResolvedPaths};
-
-/// 串行化改动进程环境的测试。
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+use kiana_test_support::env::EnvGuard;
+use kiana_test_support::temp::TempProject;
 
 /// 一次假 CLI 调用。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +41,9 @@ impl Invocation {
 
 /// 测试环境守卫：持有期间独占进程环境，drop 时恢复。
 pub struct TestEnv {
-    _guard: MutexGuard<'static, ()>,
+    guard: RefCell<EnvGuard>,
     /// 临时根目录（`temp.path()` 是 cwd）。
-    pub temp: tempfile::TempDir,
+    pub temp: TempProject,
     /// `<temp>/agent`。
     pub agent_dir: String,
     /// `<temp>/home`（`$HOME`）。
@@ -54,7 +52,6 @@ pub struct TestEnv {
     pub bin_dir: String,
     /// argv 日志路径。
     pub log_path: String,
-    saved: RefCell<Vec<(String, Option<OsString>)>>,
 }
 
 impl TestEnv {
@@ -68,16 +65,25 @@ impl TestEnv {
         Self::build(false)
     }
 
+    /// [`new`](Self::new) 的异步版本：拿异步环境变量锁，可以在 `#[tokio::test]` 里跨 `.await` 持有。
+    pub async fn new_async() -> Self {
+        Self::finish(EnvGuard::new_async().await, true)
+    }
+
+    /// [`new_with_real_binaries`](Self::new_with_real_binaries) 的异步版本。
+    pub async fn new_with_real_binaries_async() -> Self {
+        Self::finish(EnvGuard::new_async().await, false)
+    }
+
     fn build(inject_fake_path: bool) -> Self {
-        let guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let temp = tempfile::tempdir().expect("tempdir");
-        let agent_dir = temp.path().join("agent");
-        std::fs::create_dir_all(&agent_dir).expect("agent dir");
-        let home_dir = temp.path().join("home");
-        std::fs::create_dir_all(&home_dir).expect("home dir");
-        let bin_dir = temp.path().join("bin");
+        Self::finish(EnvGuard::new(), inject_fake_path)
+    }
+
+    fn finish(mut guard: EnvGuard, inject_fake_path: bool) -> Self {
+        let temp = TempProject::new();
+        let agent_dir = temp.agent_dir().to_string_lossy().into_owned();
+        let home_dir = temp.home_dir().to_string_lossy().into_owned();
+        let bin_dir = temp.root().join("bin");
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
@@ -96,62 +102,37 @@ impl TestEnv {
                 }
             }
         }
-        let log_path = temp.path().join("argv.log").to_string_lossy().into_owned();
+        let log_path = temp.root().join("argv.log").to_string_lossy().into_owned();
 
-        let saved = RefCell::new(Vec::new());
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
         if inject_fake_path {
-            let new_path = format!(
-                "{}:{}",
-                bin_dir.to_string_lossy(),
-                old_path.to_string_lossy()
-            );
-            Self::set_var(&saved, "PATH", Some(new_path.into()));
+            guard.prepend_path(&bin_dir);
         }
-        Self::set_var(&saved, "HOME", Some(home_dir.clone().into_os_string()));
-        Self::set_var(&saved, "KIANA_OFFLINE", None);
-        Self::set_var(&saved, "KIANA_FAKE_LOG", Some(log_path.clone().into()));
-        Self::set_var(&saved, "KIANA_FAKE_SLEEP_SECONDS", None);
+        guard.set_value("HOME", home_dir.clone());
+        guard.remove("KIANA_OFFLINE");
+        guard.set_value("KIANA_FAKE_LOG", log_path.clone());
+        guard.remove("KIANA_FAKE_SLEEP_SECONDS");
         for key in FAKE_ENV_KEYS {
-            Self::set_var(&saved, key, None);
+            guard.remove(key);
         }
 
         Self {
-            _guard: guard,
+            guard: RefCell::new(guard),
             temp,
-            agent_dir: agent_dir.to_string_lossy().into_owned(),
-            home_dir: home_dir.to_string_lossy().into_owned(),
+            agent_dir,
+            home_dir,
             bin_dir: bin_dir.to_string_lossy().into_owned(),
             log_path,
-            saved,
-        }
-    }
-
-    fn set_var(
-        saved: &RefCell<Vec<(String, Option<OsString>)>>,
-        key: &str,
-        value: Option<OsString>,
-    ) {
-        {
-            let mut saved = saved.borrow_mut();
-            if !saved.iter().any(|(existing, _)| existing == key) {
-                saved.push((key.to_string(), std::env::var_os(key)));
-            }
-        }
-        match value {
-            Some(value) => unsafe { std::env::set_var(key, value) },
-            None => unsafe { std::env::remove_var(key) },
         }
     }
 
     /// 设置环境变量（drop 时恢复）。
     pub fn set_env(&self, key: &str, value: &str) {
-        Self::set_var(&self.saved, key, Some(OsString::from(value)));
+        self.guard.borrow_mut().set_value(key, value);
     }
 
     /// 删除环境变量（drop 时恢复）。
     pub fn unset_env(&self, key: &str) {
-        Self::set_var(&self.saved, key, None);
+        self.guard.borrow_mut().remove(key);
     }
 
     /// 打开离线模式。
@@ -277,17 +258,6 @@ impl TestEnv {
         Settings {
             packages: Some(packages),
             ..Settings::default()
-        }
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.get_mut().drain(..).rev() {
-            match value {
-                Some(value) => unsafe { std::env::set_var(&key, value) },
-                None => unsafe { std::env::remove_var(&key) },
-            }
         }
     }
 }

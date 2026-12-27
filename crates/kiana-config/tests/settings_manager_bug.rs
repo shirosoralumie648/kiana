@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use kiana_ai::ModelThinkingLevel;
 use kiana_config::settings::schema::{MermaidRenderingMode, PackageSource};
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
+use kiana_test_support::temp::TempProject;
 use serde_json::Value;
 
 const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
@@ -22,18 +23,16 @@ const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptio
 };
 
 struct TestDirs {
-    _temp: tempfile::TempDir,
+    _temp: TempProject,
     agent_dir: PathBuf,
     project_dir: PathBuf,
 }
 
 impl TestDirs {
     fn new() -> Self {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path().to_path_buf();
-        let agent_dir = root.join("agent");
-        let project_dir = root.join("project");
-        fs::create_dir_all(&agent_dir).expect("agent dir");
+        let temp = TempProject::new();
+        let agent_dir = temp.agent_dir().to_path_buf();
+        let project_dir = temp.project_dir().to_path_buf();
         fs::create_dir_all(project_dir.join(".kiana")).expect("project dir");
         Self {
             _temp: temp,

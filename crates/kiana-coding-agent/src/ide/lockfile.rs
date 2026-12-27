@@ -348,6 +348,7 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use kiana_test_support::temp::TempProject;
 
     fn write_lock(dir: &Path, name: &str, contents: &str) -> PathBuf {
         let path = dir.join(name);
@@ -356,17 +357,8 @@ mod tests {
         path
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "kiana-ide-test-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("mkdir");
-        dir
+    fn temp_project(name: &str) -> TempProject {
+        TempProject::with_prefix(&format!("kiana-ide-test-{name}-"))
     }
 
     #[test]
@@ -388,64 +380,64 @@ mod tests {
 
     #[test]
     fn discovers_only_live_matching_workspaces_and_sorts_by_mtime() {
-        let dir = temp_dir("discover");
-        let workspace = temp_dir("workspace");
-        let other = temp_dir("other");
+        let dir = temp_project("discover");
+        let workspace = temp_project("workspace");
+        let other = temp_project("other");
         let pid = std::process::id();
 
         write_lock(
-            &dir,
+            dir.path(),
             "41000.lock",
             &format!(
                 r#"{{"workspacePath":{:?},"pid":{pid},"authToken":"a"}}"#,
-                workspace.to_string_lossy()
+                workspace.path().to_string_lossy()
             ),
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
         write_lock(
-            &dir,
+            dir.path(),
             "41001.lock",
             &format!(
                 r#"{{"workspacePath":{:?},"pid":{pid},"authToken":"b"}}"#,
-                workspace.to_string_lossy()
+                workspace.path().to_string_lossy()
             ),
         );
         write_lock(
-            &dir,
+            dir.path(),
             "41002.lock",
             &format!(
                 r#"{{"workspacePath":{:?},"pid":{pid}}}"#,
-                other.to_string_lossy()
+                other.path().to_string_lossy()
             ),
         );
         write_lock(
-            &dir,
+            dir.path(),
             "41003.lock",
             r#"{"workspacePath":"/x","pid":999999999}"#,
         );
 
-        let found = discover_ides(&dir, &workspace);
+        let found = discover_ides(dir.path(), workspace.path());
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].port, 41001, "newest first");
         assert_eq!(found[1].port, 41000);
 
-        let removed = cleanup_stale_locks(&dir, &workspace);
+        let removed = cleanup_stale_locks(dir.path(), workspace.path());
         assert_eq!(removed.len(), 1, "only the dead pid is stale");
         assert!(
-            dir.join("41002.lock").exists(),
+            dir.path().join("41002.lock").exists(),
             "another workspace's live lockfile must survive"
         );
-        assert!(!dir.join("41003.lock").exists());
-        assert!(dir.join("41000.lock").exists());
+        assert!(!dir.path().join("41003.lock").exists());
+        assert!(dir.path().join("41000.lock").exists());
     }
 
     #[test]
     fn workspace_parent_directory_matches_child() {
-        let parent = temp_dir("parent");
-        let child = parent.join("nested");
+        let parent = temp_project("parent");
+        let child = parent.path().join("nested");
         fs::create_dir_all(&child).expect("mkdir");
         let lock = IdeLockfile {
-            workspace_path: Some(parent.to_string_lossy().into_owned()),
+            workspace_path: Some(parent.path().to_string_lossy().into_owned()),
             ..Default::default()
         };
         assert!(workspace_matches(&lock, &child));
@@ -463,42 +455,42 @@ mod tests {
 
     #[test]
     fn unparseable_lockfiles_are_preserved_by_cleanup() {
-        let dir = temp_dir("invalid");
-        let workspace = temp_dir("ws-invalid");
+        let dir = temp_project("invalid");
+        let workspace = temp_project("ws-invalid");
         // 空文件无法提供存活证据，保留。
-        write_lock(&dir, "42000.lock", "");
+        write_lock(dir.path(), "42000.lock", "");
         // 旧格式（每行一个 workspace）没有 pid，无法证明已死：保留。
-        write_lock(&dir, "42001.lock", "/some/workspace");
-        let removed = cleanup_stale_locks(&dir, &workspace);
+        write_lock(dir.path(), "42001.lock", "/some/workspace");
+        let removed = cleanup_stale_locks(dir.path(), workspace.path());
         assert!(removed.is_empty(), "{removed:?}");
-        assert!(dir.join("42000.lock").exists());
-        assert!(dir.join("42001.lock").exists());
+        assert!(dir.path().join("42000.lock").exists());
+        assert!(dir.path().join("42001.lock").exists());
     }
 
     #[test]
     fn pidless_lockfiles_are_not_deleted_by_cleanup() {
-        let dir = temp_dir("pidless");
-        let workspace = temp_dir("ws-pidless");
-        write_lock(&dir, "42001.lock", r#"{"workspacePath":"/x"}"#);
-        let removed = cleanup_stale_locks(&dir, &workspace);
+        let dir = temp_project("pidless");
+        let workspace = temp_project("ws-pidless");
+        write_lock(dir.path(), "42001.lock", r#"{"workspacePath":"/x"}"#);
+        let removed = cleanup_stale_locks(dir.path(), workspace.path());
         assert!(removed.is_empty(), "cannot prove a pid-less lock is dead");
-        assert!(dir.join("42001.lock").exists());
+        assert!(dir.path().join("42001.lock").exists());
     }
 
     #[test]
     fn filename_port_overrides_json_port() {
-        let dir = temp_dir("port");
-        let workspace = temp_dir("ws-port");
+        let dir = temp_project("port");
+        let workspace = temp_project("ws-port");
         let path = write_lock(
-            &dir,
+            dir.path(),
             "43000.lock",
             &format!(
                 r#"{{"port":1,"workspacePath":{:?},"pid":{}}}"#,
-                workspace.to_string_lossy(),
+                workspace.path().to_string_lossy(),
                 std::process::id()
             ),
         );
-        let found = discover_ides(&dir, &workspace);
+        let found = discover_ides(dir.path(), workspace.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].port, 43000);
         assert_eq!(

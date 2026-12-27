@@ -10,14 +10,7 @@ use kiana_core::paths::{
     get_cwd_relative_path, get_file_revision, is_local_path, normalize_path,
     normalize_windows_shell_path, resolve_path,
 };
-use tempfile::TempDir;
-
-fn temp_dir() -> TempDir {
-    tempfile::Builder::new()
-        .prefix("kiana-paths-")
-        .tempdir()
-        .expect("temp dir")
-}
+use kiana_test_support::temp::TempProject;
 
 fn s(path: &Path) -> String {
     path.to_string_lossy().into_owned()
@@ -33,7 +26,7 @@ fn default_options() -> PathInputOptions {
 
 #[test]
 fn canonicalize_returns_real_path_for_regular_file() {
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     let file = dir.path().join("file.txt");
     fs::write(&file, "hello").unwrap();
     assert_eq!(
@@ -46,7 +39,7 @@ fn canonicalize_returns_real_path_for_regular_file() {
 #[test]
 fn canonicalize_resolves_symlinks() {
     use std::os::unix::fs::symlink;
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     let target = dir.path().join("target.txt");
     let link = dir.path().join("link.txt");
     fs::write(&target, "hello").unwrap();
@@ -68,7 +61,7 @@ fn canonicalize_resolves_symlinks() {
 
 #[test]
 fn canonicalize_falls_back_to_raw_path_when_missing() {
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     let nonexistent = dir.path().join("no-such-file");
     assert_eq!(canonicalize_path(&s(&nonexistent)), s(&nonexistent));
 }
@@ -77,7 +70,7 @@ fn canonicalize_falls_back_to_raw_path_when_missing() {
 #[test]
 fn canonicalize_falls_back_for_dangling_symlink() {
     use std::os::unix::fs::symlink;
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     let target = dir.path().join("target.txt");
     let link = dir.path().join("link.txt");
     symlink(&target, &link).unwrap();
@@ -191,7 +184,7 @@ fn resolves_relative_or_empty_bases_to_absolute_paths() {
 
 #[test]
 fn accepts_file_urls() {
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     let file_path = dir.path().join("file with spaces.txt");
     let file_url = url::Url::from_file_path(&file_path).unwrap().to_string();
     let base = dir.path().join("base");
@@ -269,7 +262,7 @@ fn file_urls_follow_node_whatwg_pathnames() {
 #[cfg(unix)]
 #[test]
 fn preserves_posix_absolute_paths_with_literal_percent_sequences() {
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     for file_path in [
         dir.path().join("report%2026.md"),
         dir.path().join("foo%2Fbar"),
@@ -386,7 +379,7 @@ fn is_local_path_cases() {
 
 #[test]
 fn file_revision_matches_dev_ino_size_mtime_ctime_shape() {
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     let file = dir.path().join("revision.txt");
     fs::write(&file, "hello").unwrap();
     let revision = get_file_revision(&s(&file)).expect("revision");
@@ -403,7 +396,7 @@ fn file_revision_matches_dev_ino_size_mtime_ctime_shape() {
 
 #[test]
 fn file_revision_is_none_for_missing_paths() {
-    let dir = temp_dir();
+    let dir = TempProject::with_prefix("kiana-paths-");
     assert_eq!(get_file_revision(&s(&dir.path().join("missing"))), None);
 }
 

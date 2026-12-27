@@ -9,25 +9,20 @@ use kiana_server::mesh_client::{
 };
 use kiana_server::rpc_types::RpcCommand;
 use kiana_session_core::work_protocol::{TRANSPORT_VERSION, commands::SessionPrompt};
+use kiana_test_support::temp::TempProject;
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
-struct TempWorkspace(PathBuf);
+struct TempWorkspace(TempProject);
 
 impl TempWorkspace {
     fn new() -> Self {
-        let path = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("kiana-mesh-test-{}", Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(path.join("workspace")).unwrap();
-        fs::write(path.join("workspace/notes.txt"), "test content").unwrap();
-        Self(path)
+        let project = TempProject::new();
+        project.write_file("workspace/notes.txt", "test content");
+        Self(project)
     }
 
     fn root(&self) -> PathBuf {
-        self.0.join("workspace")
+        self.0.root().join("workspace")
     }
 
     fn read_task(&self) -> MeshTaskDispatch {
@@ -42,12 +37,6 @@ impl TempWorkspace {
             .unwrap()
             .insert("commandSummary".into(), "Update the test notes".into());
         task
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

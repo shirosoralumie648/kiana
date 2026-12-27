@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn rollback_restores_an_applied_file_after_a_later_revision_conflict() {
         let temp = TempDir::new();
-        let root = temp.path();
+        let root = temp.scratch_dir();
         let edits = ["first", "second"].map(|name| {
             let target = root.join(name);
             fs::write(&target, "before").unwrap();
