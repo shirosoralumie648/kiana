@@ -45,6 +45,7 @@ mod routes;
 mod selection;
 mod sessions;
 mod settings;
+mod setup_github;
 mod side;
 mod turn;
 mod upstream;
@@ -122,6 +123,7 @@ struct Ui {
     work: bool,
     local_project: bool,
     init: Option<init::Draft>,
+    setup_github: Option<setup_github::Draft>,
     diff: Option<diff::View>,
     theme: Theme,
     help: Option<crate::terminal_ui::help::Help>,
@@ -221,6 +223,7 @@ impl Ui {
             work: opts.work,
             local_project: opts.local_project,
             init: None,
+            setup_github: None,
             manager: Default::default(),
             upstream: None,
             diff: None,
@@ -330,6 +333,7 @@ impl Ui {
             || self.ultra.visible()
             || self.upstream.is_some()
             || self.init.is_some()
+            || self.setup_github.is_some()
             || self.diff.is_some()
             || self.model_quote_pending()
             || self.side.is_open()

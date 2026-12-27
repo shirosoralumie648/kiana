@@ -19,6 +19,7 @@ routes! {
     Quit => "/quit" | "/exit" | "/q",
     Help => "/help" | "/hotkeys" | "/?" | "/",
     Init => "/init",
+    SetupGithub => "/setup-github",
     Trust => "/trust",
     Login => "/login" | "/logout",
     Compact => "/compact",

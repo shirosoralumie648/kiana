@@ -1,0 +1,93 @@
+name: Kiana
+description: 用固定版本的 Kiana 审查 PR、分析 CI 失败，或按有写权限者的点名修问题。
+author: Kiana
+
+inputs:
+  task:
+    description: 要做的事：review、diagnose 或 fix
+    required: true
+  version:
+    description: Kiana 的固定版本 tag（例如 v0.1.1），不接受空或 latest
+    required: true
+  max-cost-usd:
+    description: 单次运行的花费上限（美元，必须是正数）
+    required: false
+    default: "1"
+  max-turns:
+    description: 单次运行的最大轮数（正整数）
+    required: false
+    default: "20"
+  max-wall-clock-ms:
+    description: 单次运行的最大墙上时钟（毫秒，正整数）
+    required: false
+    default: "600000"
+  release-public-key:
+    description: 可选的发布清单签名公钥，透传为 KIANA_RELEASE_PUBLIC_KEY
+    required: false
+    default: ""
+
+outputs:
+  result:
+    description: Kiana 的最终结果文本
+    value: ${{ steps.run.outputs.result }}
+  cost-usd:
+    description: 这次运行的 total_cost_usd
+    value: ${{ steps.run.outputs.cost-usd }}
+  stop-reason:
+    description: Kiana 返回的 stop_reason
+    value: ${{ steps.run.outputs.stop-reason }}
+  budget-exhausted:
+    description: 是否因预算耗尽停止（true/false）
+    value: ${{ steps.run.outputs.budget-exhausted }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        KIANA_ACTION_TASK: ${{ inputs.task }}
+        KIANA_ACTION_VERSION: ${{ inputs.version }}
+        KIANA_ACTION_MAX_COST_USD: ${{ inputs.max-cost-usd }}
+        KIANA_ACTION_MAX_TURNS: ${{ inputs.max-turns }}
+        KIANA_ACTION_MAX_WALL_CLOCK_MS: ${{ inputs.max-wall-clock-ms }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/github_action.py" validate
+
+    - name: Install Kiana (Linux/macOS)
+      if: ${{ runner.os != 'Windows' }}
+      shell: bash
+      env:
+        KIANA_VERSION: ${{ inputs.version }}
+        KIANA_INSTALL_ROOT: ${{ runner.temp }}/kiana
+        KIANA_RELEASE_PUBLIC_KEY_INPUT: ${{ inputs.release-public-key }}
+      run: |
+        if [[ -n "$KIANA_RELEASE_PUBLIC_KEY_INPUT" ]]; then
+          export KIANA_RELEASE_PUBLIC_KEY="$KIANA_RELEASE_PUBLIC_KEY_INPUT"
+        fi
+        bash "$GITHUB_ACTION_PATH/scripts/install.sh" --version "$KIANA_VERSION" --no-modify-path
+        echo "$KIANA_INSTALL_ROOT/bin" >> "$GITHUB_PATH"
+
+    - name: Install Kiana (Windows)
+      if: ${{ runner.os == 'Windows' }}
+      shell: pwsh
+      env:
+        KIANA_VERSION: ${{ inputs.version }}
+        KIANA_INSTALL_ROOT: ${{ runner.temp }}/kiana
+        KIANA_RELEASE_PUBLIC_KEY_INPUT: ${{ inputs.release-public-key }}
+      run: |
+        if ($env:KIANA_RELEASE_PUBLIC_KEY_INPUT) {
+          $env:KIANA_RELEASE_PUBLIC_KEY = $env:KIANA_RELEASE_PUBLIC_KEY_INPUT
+        }
+        & "$env:GITHUB_ACTION_PATH/scripts/install.ps1" -Version $env:KIANA_VERSION -NoModifyPath
+        Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:KIANA_INSTALL_ROOT 'bin')
+
+    - name: Run Kiana
+      id: run
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        KIANA_ACTION_TASK: ${{ inputs.task }}
+        KIANA_ACTION_MAX_COST_USD: ${{ inputs.max-cost-usd }}
+        KIANA_ACTION_MAX_TURNS: ${{ inputs.max-turns }}
+        KIANA_ACTION_MAX_WALL_CLOCK_MS: ${{ inputs.max-wall-clock-ms }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/github_action.py" run

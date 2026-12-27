@@ -8,7 +8,7 @@
 //!
 //! ## 展示字段与分派
 //!
-//! `BUILTIN_SLASH_COMMANDS` 的 47 项固定了 UI 顺序和 `name` / `description` / `argumentHint`。
+//! `BUILTIN_SLASH_COMMANDS` 的 48 项固定了 UI 顺序和 `name` / `description` / `argumentHint`。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
 //!
@@ -169,7 +169,7 @@ const fn panel_with_policy(name: &'static str, policy: HeadlessPolicy) -> Comman
     }
 }
 
-// The registry has 60 entries: 47 built-ins with presentation, 12 panels, and
+// The registry has 61 entries: 48 built-ins with presentation, 12 panels, and
 // the interactive /queue command. Panel descriptions live in kiana-session.
 // Extensions such as /mcp register independently.
 const COMMANDS: &[CommandRegistration] = &[
@@ -383,6 +383,12 @@ const COMMANDS: &[CommandRegistration] = &[
         Prompt,
     ),
     builtin(
+        "setup-github",
+        "Create the GitHub Actions workflow for Kiana",
+        None,
+        Unsupported,
+    ),
+    builtin(
         "skills",
         "Inspect loaded skills and diagnostics",
         None,
@@ -538,7 +544,7 @@ mod tests {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names.len(), 47);
+        assert_eq!(names.len(), 48);
         assert!(
             builtin_slash_commands()
                 .iter()
@@ -591,6 +597,7 @@ mod tests {
                 "usage",
                 "autocompact",
                 "init",
+                "setup-github",
                 "skills",
                 "hooks",
                 "theme",

@@ -198,6 +198,10 @@
   "argumentHint": "[instructions]"
  },
  {
+  "name": "setup-github",
+  "description": "Create the GitHub Actions workflow for Kiana"
+ },
+ {
   "name": "skills",
   "description": "Inspect loaded skills and diagnostics"
  },

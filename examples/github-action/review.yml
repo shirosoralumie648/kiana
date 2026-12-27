@@ -1,0 +1,39 @@
+# 把这份文件复制到 .github/workflows/ 后即可使用。
+# 先按 docs/wiki/user/github-action.md 在仓库 Settings → Secrets and variables → Actions
+# 里配置模型密钥（例如 ANTHROPIC_API_KEY），再把下面的 Action 版本钉到包含 action.yml 的 release tag。
+name: Kiana PR review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: kiana-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: |
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: shirosoralumie648/kiana@v0.1.1
+        with:
+          task: review
+          version: v0.1.1
+          max-cost-usd: "1"
+          max-turns: "20"
+          max-wall-clock-ms: "600000"
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
