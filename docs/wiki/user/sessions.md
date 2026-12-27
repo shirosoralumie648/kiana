@@ -322,12 +322,15 @@ JSONL 里的条目本身就是一棵树：每次追加都以当前 leaf 为 `par
 
 ## 连续性（continuity）：执行所有权、checkpoint 与后台任务
 
-本地交互模式和 `--serve` 默认启用检查点、Work 和验收。执行所有权和后台任务需要显式启用。
-临时会话、远程工作区、帮助与列出模型时不应用这组默认值。其他无头模式和 SDK 默认关闭 continuity。显式配置优先于这些默认值。
+本地交互模式和 `--serve` 默认启用检查点、后台任务、Work 和验收。执行所有权需要显式启用。
+临时会话、远程工作区、帮助与列出模型时不应用这组默认值。其他无头模式和 SDK（包括 `-p`）
+默认关闭 continuity，后台任务仍需显式开启。显式配置优先于这些默认值，例如 `continuity: false`
+或 `continuity.background: false` 仍会关闭对应能力。
 
 - 执行所有权：同一会话同一时间只允许一个存活进程执行。
 - 私有 git checkpoint：在写文件的工具执行前备份工作区。
-- 后台任务：`bash` 工具可以 `background=true`。
+- 后台任务：`bash` 工具可以 `background=true`，前台命令到达超时后也会转后台继续跑；
+  模型可用 `background_task` / `cancel_background_task` 查看、等待和停止本会话的任务。
 - 验收记录（acceptance）：记录工具执行回执，供验收 criteria 使用。
 
 启用方式（任选一种）：
@@ -450,7 +453,8 @@ Agent 通过 `bash` 等命令执行的删除和改名也会记入写入账本：
 
 ### 后台任务
 
-continuity 的 background 子功能开启后，内建 `bash` 工具会多出一个可选参数 `background`：
+continuity 的 background 子功能在本地交互终端和 `--serve` 下默认开启（`-p`、SDK 需显式开启）。
+开启后，内建 `bash` 工具会多出一个可选参数 `background`：
 
 ```json
 { "command": "cargo build 2>&1", "background": true }
@@ -464,19 +468,35 @@ Output file: <continuity 状态目录>/background/<task-id>.output
 The task continues after this turn; its terminal status is delivered to this session.
 ```
 
+- `background: true` 启动的任务不受工具自身 `timeout` 或默认 120 秒限制，不会被工具超时杀掉；
+  非法的 `timeout` 参数仍会报错。
+- 前台 `bash` 到达 `timeout`（省略时为 `shell.defaultTimeoutMs`，默认 120 秒）后不再杀进程，
+  而是转成后台任务继续运行：返回 `Background task started: <task-id>`、输出文件路径和已产生的
+  输出尾部（最多 4 KiB），命令只启动一次。continuity 或 background 关闭时保持旧行为，到时间终止
+  命令并返回超时结果。
+- 模型可用 `background_task`（`task_id` 必填，`action` 为 `status` / `output` / `wait`；
+  `wait` 的 `timeout_ms` 默认 30000、最大 300000，等待超时不取消任务）和
+  `cancel_background_task`（`task_id` 必填，停止运行中的任务并返回最终状态）。两个工具都只
+  接受本会话创建的任务，其他会话或不存在的 id 返回 `Background task not found: <task-id>`；
+  子代理不继承这两个工具。显式配置 `defaultTools` 且不含它们时需要按名加入。
 - 父回合结束不会取消后台任务；输出文件默认上限 8 MiB，超出部分会截断。
 - 终态通知先写入 durable journal；下一轮 run 开始时以 `kiana.background-task` 自定义消息注入
-  父会话。若进程在“取走通知、写入 canonical 条目”之间退出，下次会话启动的 sweep 会重放；
-  按 `task_id:terminal_seq` 去重，属于 at-least-once 投递。
+  父会话。通知正文末尾附上输出文件最后 2 KiB 的输出尾部（`content` 仍是字符串，`details` 新增
+  `outputTail`）。若进程在“取走通知、写入 canonical 条目”之间退出，下次会话启动的 sweep 会重放；
+  按 `task_id:terminal_seq` 去重，属于 at-least-once 投递。普通交互会话不会因后台任务完成自动
+  开启新一轮 run，通知在下一次用户输入开始的 run 中注入。
 - 进程崩溃后**没有进程收养/重跑**：生产构造没有配置 resumer，下次 sweep 会把仍在 Running
   的记录终止为 `interrupted/process_lost`。恢复尝试计数上限默认 3，仅在配置了 resumer 时
   才会真正重跑。
-- 启用 continuity 后，TUI 的 `/tasks` 面板可列出后台任务并取消 Running 任务；`-p` 文本模式的
-  `/tasks` 只输出列表。未启用时输出 `Background tasks are not enabled for this session.`；
+- `/tasks` 当前只列出后台任务（TUI 和 `-p` 文本模式都是列表，TUI 尚未接入查看输出或停止任务的
+  交互面板）；未启用时输出 `Background tasks are not enabled for this session.`；
   若还有子代理隔离副本未放进项目，`/tasks` 会在列表后追加「未放进项目的隔离副本」段落（含占用空间和编号），
   并支持 `/tasks diff <编号>`、`/tasks apply <编号>`（可多个编号或 `--all`，可加 `--check "<命令>"`）与
   `/tasks discard <编号>` 来预览、合回或丢弃子代理保留副本，详见[子代理](subagents.md#工作区隔离与清理)；
-  取消也可用 Rust API `AgentSession::cancel_background_task`。
+  停止任务可用模型工具 `cancel_background_task` 或 Rust API `AgentSession::cancel_background_task`。
+- `-p` 正常退出时，宿主在关闭会话前最多等待 10 秒让后台任务结束；到时限后取消仍未结束的任务，
+  短暂等待后调用 `kill_tracked_detached_children()` 兜底，不留下本进程管理的子进程。总时限目前是
+  固定常量，不是设置项。
 - continuity 未启用或 background 子功能关闭时，`background: true` 会报
   `background execution requires continuity (set the continuity setting or KIANA_CONTINUITY=1)`；
   不会静默改成前台执行。
@@ -551,9 +571,11 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 - **平台**：只验证 Linux x86_64；会话路径编码、checkpoint 的 `flock`/`O_NOFOLLOW` 等行为在其他平台未实测。
 - continuity 的分项开关通过 settings `continuity` 或 `KIANA_CONTINUITY_*` 设置。
 - 代码恢复依赖 continuity 在写工具执行前创建的快照。先用 `/rewind` 确认对应轮次是否可恢复代码。
-- **后台任务入口需要 continuity**：启用后 TUI 的 `/tasks` 可列出并取消 Running 任务，`-p` 文本模式
-  只列出；未启用时只能通过模型调用 `bash` 的 `background: true`（会报 continuity 必需）。
-  终态通知可以在下次启动时重放，但运行中的任务崩溃后不会被收养或重跑。
+- **后台任务入口需要 continuity**：本地交互终端和 `--serve` 默认启用，`-p`、SDK 或显式
+  `continuity: false` / `continuity.background: false` 时关闭。启用后 `/tasks` 只列出后台任务
+  （TUI 取消面板未接入），查看、等待和停止用模型工具 `background_task` / `cancel_background_task`
+  或宿主 API；未启用时调用 `bash` 的 `background: true` 会报 continuity 必需。终态通知可以在下次
+  启动时重放，但运行中的任务崩溃后不会被收养或重跑。
 - **会话文件迁移会重写原文件**：v1/v2 → v3 自动迁移前保留最多 5 个 `.bak-*` 备份，更旧的备份会删除；重要历史仍应另行归档。
 - **分支位置不持久**：只切换 leaf 而不追加条目时，重开会话 leaf 回到文件最后一条条目。
 - **内存会话不能导出**：`--no-session` 下 `/export` 会失败。
@@ -571,7 +593,7 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 | `Nothing to compact (session too small)` | 没有足够历史可压缩 | 继续对话后再试 |
 | `Already compacted` | 分支末尾已是压缩条目 | 无需重复压缩 |
 | `Wait for the current compaction...` | 压缩/树导航进行中再次导航 | 等待当前操作结束 |
-| `background execution requires continuity...` | 未开启 background 分项 | 设置 `continuity.background: true` 或 `KIANA_CONTINUITY_BACKGROUND=1` |
+| `background execution requires continuity...` | 在 `-p`/SDK 或显式关闭时未开启 background 分项 | 设置 `continuity.background: true` 或 `KIANA_CONTINUITY_BACKGROUND=1` |
 | `session is already being executed by ...` | 另一个存活进程持有该会话 claim | 关闭另一个进程，或等待其释放 |
 | `Failed to export session: Cannot export in-memory session to HTML` | 对 `--no-session` 会话执行 `/export` | 去掉 `--no-session`，或先保存会话 |
 

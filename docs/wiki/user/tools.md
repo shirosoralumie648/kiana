@@ -36,6 +36,8 @@ kiana --no-builtin-tools
 | --- | --- | --- |
 | `read` | 读取文本、图片、PDF 或 Jupyter Notebook | 是 |
 | `bash` | 在当前目录执行 shell 命令 | 是 |
+| `background_task` | 查看、读取输出或等待本会话的后台 bash 任务 | 是，continuity 的 `background` 启用时（本地交互和 `--serve` 默认启用） |
+| `cancel_background_task` | 停止本会话运行中的后台任务 | 同上 |
 | `powershell` | 执行 PowerShell 命令（仅 Windows 可用） | 否 |
 | `edit` | 用精确文本替换编辑单个文件 | 是 |
 | `write` | 新建文件或整文件覆盖 | 是 |
@@ -247,7 +249,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | --- | --- | --- |
 | `command` | string，必填 | 要执行的命令 |
 | `timeout` | number | 可选的超时秒数。省略时使用 `shell.defaultTimeoutMs`（默认 120 秒），上限由 `shell.maxTimeoutMs` 设置（默认 600 秒）；显式传入超过上限的值时按上限执行，并在结果里说明 |
-| `background` | boolean | 仅当 continuity 启用时出现在 schema 中 |
+| `background` | boolean | 仅当 continuity 启用且 `background` 分项开启时出现在 schema 中（本地交互和 `--serve` 默认开启，`-p` 需显式开启） |
 
 输出截断与结果：
 
@@ -256,7 +258,30 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - 非零退出码不是工具级错误：结果带 `is_error: true`，文本末尾追加 `Command exited with code <N>`，同时保留结构化输出。
 - 模型可见的 `structuredContent` 字段为 `output`、`truncated`、`full_output_path`（仅截断时）、`exit_code`、`wall_time_seconds`。
 
-`background: true` 需要 continuity 开启（`continuity` 设置或 `KIANA_CONTINUITY=1`）。未开启时工具返回明确错误，不会静默改成前台执行；开启时立即返回 task id，任务在父 turn 结束后继续运行，终态输出随后投递回父会话。
+超时与后台行为：
+
+- 前台命令到达 `timeout`（省略时为默认 120 秒）后不再被杀掉，而是转成后台任务继续运行。结果以 `Background task started: <task-id>` 开头，给出输出文件路径和已产生的输出尾部（最多 4 KiB），命令只启动一次。continuity 或 `background` 关闭时保持旧行为：到时间终止命令并返回 `Command timed out after N seconds`。
+- `background: true` 启动的任务立即返回 task id，不受工具自身 `timeout` 或默认 120 秒限制，不会被工具超时杀掉；非法 `timeout` 参数仍按前台同样的规则报错。任务在父 turn 结束后继续运行，终态输出随后投递回父会话（通知正文末尾附最后 2 KiB 输出尾部）。
+- `background: true` 需要 continuity 开启（`continuity` 设置或 `KIANA_CONTINUITY=1`，且 `background` 分项开启）。未开启时工具返回明确错误，不会静默改成前台执行。
+- 两个后台管理工具只操作本会话创建的任务，其他会话或不存在的 id 返回 `Background task not found: <task-id>`；子代理不继承它们；显式配置 `defaultTools` 且不含它们时需要按名加入。
+
+### background_task
+
+查看、读取输出或等待后台 bash 任务。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `task_id` | string，必填 | 启动结果里的后台任务 id |
+| `action` | string | `status`（默认）返回状态、退出码、原因、输出路径和字节数；`output` 返回输出文件最后 16 KiB；`wait` 轮询到终态或超时 |
+| `timeout_ms` | integer | 仅 `wait` 使用，默认 30000，范围 0 到 300000；等待超时只返回当前状态并标明 `terminal: false`，不会取消任务 |
+
+### cancel_background_task
+
+请求停止本会话运行中的后台任务并返回最终状态；已完成的任务返回 `already finished with status ...`，不会报错。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `task_id` | string，必填 | 要停止的后台任务 id |
 
 ### 防死循环保护与等待长任务
 
@@ -265,7 +290,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - **先提醒再停止**：普通阈值会先提醒模型换办法；到达停止线时，大多数工具类检测会先给一次“下次重复必停”的最终提醒，再重复才硬停。文本复读与工具调用数预算仍会直接触发。
 - **停下时写明原因和次数**：硬停消息带 `loopDetected`、触发动作摘要（命令或路径）与重复次数，写入会话消息、终端界面、`loopDetected` 结果、IDE 展示和 ACP 错误详情。`-p` 退出码非 0（通常为 1），`--json` / `--json-result` 输出的 `subtype` 为 `error_during_execution`、`stop_reason` 为 `error`、`result` 带具体原因，不会写成成功。
 - **改文件后重新计数**：`edit` / `write` / `apply_patch` / `multi_edit` / `notebook_edit` 实际修改文件成功后，累计的重复次数从 0 重新算（`no changes`、`No files were modified.` 或报错不算），所以“改代码再跑同一条测试”的正常迭代不会被当成死循环。
-- **CI 与巡检宽免**：工具输出出现 `status: "in_progress"`、`queued`、`pending` 等仍在进行的信号时，该动作开始一轮轮询并获得 20 次宽免查询额度；额度只在轮询开始时发一次，不会每次 pending 都补回满额，拿到完成或报错结果后本轮结束、下次 pending 重新计算。同时提醒改用 `bash` 的 `background: true`（需开启 continuity）或带 `sleep` 与超时的 shell 循环一次等到底；宽免用完后仍密集快查同一条命令才会按普通重复处理。同一动作两次调用间隔达到 60 秒时也不计入连续重复。验收里前 10 次返回 `in_progress`、第 11 次成功的 CI 轮询可以正常走完。
+- **CI 与巡检宽免**：工具输出出现 `status: "in_progress"`、`queued`、`pending` 等仍在进行的信号时，该动作开始一轮轮询并获得 20 次宽免查询额度；额度只在轮询开始时发一次，不会每次 pending 都补回满额，拿到完成或报错结果后本轮结束、下次 pending 重新计算。同时提醒改用 `bash` 的 `background: true`（本地交互和 `--serve` 默认开启，`-p` 需开启 continuity）或用 `background_task` 的 `wait`，也可用带 `sleep` 与超时的 shell 循环一次等到底；宽免用完后仍密集快查同一条命令才会按普通重复处理。同一动作两次调用间隔达到 60 秒时也不计入连续重复。验收里前 10 次返回 `in_progress`、第 11 次成功的 CI 轮询可以正常走完。
 - **误停后输入“继续”**：在交互会话里回复“继续”（或任意下一条用户消息开始新一轮）后，刚触发硬停的那个动作在接下来 8 次重复动作内会被放行（同一次动作的调用检测和结果检测合计只扣一次额度），不会一上来又被停；历史里的硬停消息和工具结果会成对保留，模型能接着看之前的输出。若确实还想终止，可再改配置或用 `--no-loop-guard` 排查。
 - **子助手继承**：子助手使用同一套防死循环规则（继承父会话的 loop guard 配置，每个子助手独立计数，见 [子代理](subagents.md#防死循环轮数上限与结果收尾)）。
 

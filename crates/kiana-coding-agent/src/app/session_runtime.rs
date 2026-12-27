@@ -79,8 +79,9 @@ pub(super) struct CreateRuntimeCaptures {
 pub(super) type IdeRuntimes =
     Arc<Mutex<HashMap<String, (IdeSettings, Weak<crate::ide::IdeRuntime>)>>>;
 
-/// A local Work application or server has a persistent notification channel.
-/// A standalone Agent keeps its prior opt-in background policy.
+/// A local interactive session, Work application, or server has a persistent
+/// notification channel, so background tasks default on. `-p` / RPC / JSON
+/// modes still keep continuity opt-in.
 pub fn default_interactive_continuity(
     app_mode: AppMode,
     work_host: bool,
@@ -91,7 +92,7 @@ pub fn default_interactive_continuity(
     ((app_mode == AppMode::Interactive || work_host) && !help && !has_list_models).then(|| {
         let mut options =
             kiana_session::continuity::ContinuityOptions::local_host(agent_dir.join("continuity"));
-        options.background = work_host;
+        options.background = true;
         options
     })
 }

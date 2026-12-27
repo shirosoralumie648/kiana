@@ -4,7 +4,36 @@
 
 ## 启动后台任务
 
-在启用 continuity 的会话里，`bash` 工具传 `background=true` 会立即返回 task id 和输出文件路径。任务在后台继续运行，不随当前 turn 结束而取消；终态通过会话的后台通知送达。用户明确放到后台的任务不随 Ctrl+C、关窗口或 Kiana 进程退出而终止；普通前台 `bash` 调用在 Kiana 退出、按 Ctrl+C 或关窗口时会先停止命令及其子进程。continuity 的开关和状态目录见[会话、分支与恢复](sessions.md)。
+本地交互终端默认启用 continuity 的 `background` 分项（`continuity: false` 或
+`continuity.background: false` 仍可关闭；`-p` 仍需要显式开启，`--serve` 和 Work 应用沿用原有默认）。
+启用后有两种方式把命令放进后台：
+
+- **`bash` 传 `background=true`**：立即返回 task id 和输出文件路径，不等待命令结束。
+  后台任务不受工具自身的 `timeout` 或默认 120 秒限制，不会被工具超时杀掉；非法的
+  `timeout` 参数仍按前台同样的规则报错。
+- **前台命令到达 `timeout`（或默认 120 秒）**：不再杀掉进程，而是原地转成后台任务继续跑。
+  工具返回 `Background task started: <task-id>`、输出文件路径和已产生的输出尾部（最多 4 KiB，
+  超出时提示查看输出文件）；命令只启动一次，不会重跑。连续性的 `background` 关闭或未启用
+  continuity 时保持旧行为：到时间终止命令并返回超时结果。
+
+模型可以用两个模型工具管理后台任务：
+
+- `background_task`：`task_id` 必填；`action` 为 `status`（默认，返回状态、退出码、原因、
+  输出路径和字节数）、`output`（返回输出文件最后 16 KiB）或 `wait`（轮询到终态或
+  `timeout_ms` 到点，默认 30000，最大 300000；等待超时只返回当前状态，不会取消任务）。
+- `cancel_background_task`：`task_id` 必填，请求停止运行中的任务并返回最终状态；已完成的任务
+  返回 `already finished with status ...`。
+
+两个工具都绑定到创建任务的父会话，只能查看和停止本会话的任务；其他会话或不存在的 task id
+一律返回 `Background task not found: <task-id>`。子代理不继承这两个工具。它们只在
+continuity 的 `background` 启用时注册为默认工具；显式配置了 `defaultTools` 且名单里没有它们时
+需要按名加入。
+
+任务在后台继续运行，不随当前 turn 结束而取消；终态通过会话的后台通知送达，通知正文末尾附上
+输出文件最后 2 KiB 的输出尾部（`content` 仍是字符串，`details` 额外带 `outputTail`）。
+用户明确放到后台的任务不随 Ctrl+C、关窗口或 Kiana 进程退出而终止；普通前台 `bash` 调用在
+Kiana 退出、按 Ctrl+C 或关窗口时会先停止命令及其子进程。
+continuity 的开关和状态目录见[会话、分支与恢复](sessions.md)。
 
 ## 扣费来源
 
@@ -68,8 +97,8 @@ Work 预算状态提供剩余额度：`limit_usd - spent_usd - reserved_usd`，�
 
 收尾摘要里的停止入口包含当前可停止的任务 id，并给出两种操作方式：
 
-- 调用 `cancel_background_task` 取消指定任务；
-- 在 `/tasks` 面板停止。
+- 模型调用 `cancel_background_task` 工具，或宿主调用 `AgentSession::cancel_background_task` 取消指定任务；
+- `/tasks` 目前只列出后台任务（`-p` 文本模式输出列表），TUI 里还没有接入查看输出或停止任务的交互面板。
 
 停止入口列出所有非终态任务（包括本地预览服务），因此本地预览服务虽然不会被「停止」策略自动终止，仍可从这里手动关闭。
 

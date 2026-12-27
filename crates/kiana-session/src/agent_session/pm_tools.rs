@@ -31,6 +31,15 @@ pub(super) fn is_pm_tool(name: &str) -> bool {
 }
 
 pub(super) fn worker_tool(name: &str, managed: bool) -> bool {
+    // Background task tools are bound to the parent session id; a worker must
+    // not inherit them and act on the parent's tasks.
+    if matches!(
+        name,
+        crate::background::model_tools::BACKGROUND_TASK_TOOL_NAME
+            | crate::background::model_tools::CANCEL_BACKGROUND_TASK_TOOL_NAME
+    ) {
+        return false;
+    }
     // The Work owner asks for decisions and owns its plan. A background
     // worker must not write the parent's plan or open an interactive prompt.
     if managed

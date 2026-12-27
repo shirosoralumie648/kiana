@@ -75,6 +75,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
@@ -566,6 +567,50 @@ struct LocalPrintRuntimeHost {
     doctor_hook: Option<DoctorReportHook>,
 }
 
+/// `-p` 退出前等待后台任务结束的总时限。
+const PRINT_BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// 超时取消后等待任务落定终态的宽限期。
+const PRINT_BACKGROUND_CANCEL_GRACE: Duration = Duration::from_millis(500);
+const PRINT_BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 等待本会话的后台任务落定；到总时限后请求取消并兜底清理 detached 子进程。
+async fn drain_print_background_tasks(session: &AgentSession) {
+    let deadline = tokio::time::Instant::now() + PRINT_BACKGROUND_DRAIN_TIMEOUT;
+    loop {
+        let records = match session.list_background_tasks().await {
+            Ok(records) => records,
+            Err(_) => return,
+        };
+        let active: Vec<_> = records
+            .into_iter()
+            .filter(|record| !record.is_terminal())
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            for record in &active {
+                let _ = session.cancel_background_task(&record.task_id).await;
+            }
+            let grace_deadline = tokio::time::Instant::now() + PRINT_BACKGROUND_CANCEL_GRACE;
+            loop {
+                match session.list_background_tasks().await {
+                    Ok(records) if records.iter().all(|record| record.is_terminal()) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if tokio::time::Instant::now() >= grace_deadline {
+                    break;
+                }
+                tokio::time::sleep(PRINT_BACKGROUND_POLL_INTERVAL).await;
+            }
+            kiana_core::shell::kill_tracked_detached_children();
+            return;
+        }
+        tokio::time::sleep(PRINT_BACKGROUND_POLL_INTERVAL).await;
+    }
+}
+
 pub(crate) fn local_print_host(
     runtime: AgentSessionRuntime,
 ) -> (LocalRuntimeGuard, Arc<dyn PrintRuntimeHost>) {
@@ -734,7 +779,10 @@ impl PrintRuntimeHost for LocalPrintRuntimeHost {
     }
 
     async fn dispose(&self) {
-        local_runtime().dispose().await;
+        let runtime = local_runtime();
+        let session = runtime.session();
+        drain_print_background_tasks(&session).await;
+        runtime.dispose().await;
     }
 
     async fn doctor_report(&self, args: &str) -> Option<Result<(String, i32), String>> {

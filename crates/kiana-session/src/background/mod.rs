@@ -34,6 +34,7 @@ pub mod closeout;
 pub mod durable;
 pub mod journal;
 pub mod limits;
+pub(crate) mod model_tools;
 pub mod output;
 pub mod retention;
 pub mod tool;
@@ -65,7 +66,25 @@ pub use journal::{
 pub use limits::{BackgroundDiagnostic, resolve_background_limits};
 pub use output::{AppendOutcome, BackgroundTaskOutput, DEFAULT_MAX_OUTPUT_BYTES};
 pub use retention::{DEFAULT_BACKGROUND_RETENTION_MS, PruneReport, prune_expired};
-pub use tool::{wrap_bash_background, wrap_bash_background_scoped};
+pub use tool::{
+    wrap_bash_background, wrap_bash_background_scoped,
+    wrap_bash_background_scoped_with_timeout_policy,
+};
+
+/// 读取输出文件末尾最多 `max_bytes` 字节（UTF-8 有损解码）；文件不存在或读取失败返回 `None`。
+pub(crate) fn read_output_tail(path: &str, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes as u64);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(max_bytes as u64);
+    limited.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// 默认恢复尝试上限。
 pub const DEFAULT_MAX_RESUME_ATTEMPTS: u32 = 3;

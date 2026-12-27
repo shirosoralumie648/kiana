@@ -801,7 +801,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | `permissions` | object | 权限模式与规则，见下表 |
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }` | hooks 配置；事件名开放 |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭（每个任务的 `graceMinutes` 是最晚允许启动余量，见下段） |
-| `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | 本地交互和 `--serve` 默认启用 checkpoints、work、acceptance，临时会话、远程工作区、帮助和列出模型除外。其他无头模式及 SDK 默认关闭。显式 `false` 关闭所有分项 |
+| `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | 本地交互和 `--serve` 默认启用 checkpoints、background、work、acceptance，临时会话、远程工作区、帮助和列出模型除外。其他无头模式及 SDK 默认关闭。显式 `false` 关闭所有分项 |
 
 其他组件也会从有效配置读取下列键。
 
