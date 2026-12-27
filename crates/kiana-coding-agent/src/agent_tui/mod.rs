@@ -45,6 +45,7 @@ mod routes;
 mod selection;
 mod sessions;
 mod settings;
+mod side;
 mod turn;
 mod upstream;
 mod wake;
@@ -172,6 +173,7 @@ struct Ui {
     progress: progress::Progress,
     idle: progress::Idle,
     after_abort: Option<AfterAbort>,
+    side: side::Side,
     can_return_to_desk: bool,
     pending_key: Option<PendingKey>,
     exit: Option<Exit>,
@@ -272,6 +274,7 @@ impl Ui {
             progress: Default::default(),
             idle: Default::default(),
             after_abort: None,
+            side: Default::default(),
             can_return_to_desk,
             pending_key: None,
             exit: None,
@@ -329,10 +332,11 @@ impl Ui {
             || self.init.is_some()
             || self.diff.is_some()
             || self.model_quote_pending()
+            || self.side.is_open()
     }
 
     fn busy(&self) -> bool {
-        self.events.active() || self.bash.running.is_some()
+        self.events.active() || self.bash.running.is_some() || self.side.running
     }
 
     fn idle(&self) -> Result<(), String> {
@@ -401,6 +405,10 @@ impl Ui {
         }
         self.stop_compaction();
         self.finish_approval().await;
+        if self.side.is_open() {
+            let _ = side::send(rpc, "side_close", json!({})).await;
+            self.side.close();
+        }
     }
 
     async fn poll_updates(&mut self, rpc: &mut Rpc) -> io::Result<bool> {

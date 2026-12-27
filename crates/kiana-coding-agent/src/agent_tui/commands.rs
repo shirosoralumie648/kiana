@@ -166,6 +166,9 @@ impl Ui {
             }
             return self.takeover();
         }
+        if name == "/side" {
+            return self.side.command(rpc, args).await;
+        }
         if self.other_tab(name, args, command) {
             return Ok(());
         }

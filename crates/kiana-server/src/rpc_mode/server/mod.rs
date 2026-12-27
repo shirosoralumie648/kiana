@@ -107,6 +107,8 @@ pub struct RpcServer {
     raw_settings: RawSessionSettings,
     /// Last `/undo` or `/rewind` restore that can itself be undone.
     checkpoint_undo: CheckpointUndoSlot,
+    /// `/side` 旁路会话（只存在内存里；换会话/关停时关闭）。
+    side: Mutex<Option<commands::SideState>>,
 }
 
 /// `get_state` 回显用的原始 settings 值。
@@ -176,6 +178,7 @@ impl RpcServer {
             projection_failed: AtomicBool::new(false),
             raw_settings: RawSessionSettings::default(),
             checkpoint_undo: CheckpointUndoSlot::default(),
+            side: Mutex::new(None),
         });
         // TS 在 `runRpcMode` 开头注册（早于第一次 `rebindSession()`）；放在 `new` 里
         // 让直接驱动 `rebind_session()` 的测试也拿到与生产一致的装配。
