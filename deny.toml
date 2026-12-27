@@ -30,8 +30,55 @@ allow = [
 ]
 
 [bans]
-# Report duplicate versions while the current lockfile still contains them.
-multiple-versions = "warn"
+# 重复版本必须修掉或登记例外：新增依赖带入重复版本时 supply-chain-audit 会失败并打印依赖链。
+multiple-versions = "deny"
+# 整棵子树只包含旧重复版本、不含任何重复名的最新版本，因此不会掩盖新引入的重复。
+skip-tree = [
+    { crate = "bit-set@0.8.0", reason = "由 fancy-regex 0.16.2 / lalrpop 0.22.2 带入（bit-vec 0.8.0）；等待上游升级" },
+    { crate = "hashbrown@0.15.5", reason = "由 regress 0.10.4 带入（foldhash 0.1.5）；等待上游升级" },
+    { crate = "jiff-static@0.2.46", reason = "由 jiff 0.2.46 带入（jiff-core 0.1.8、syn 2.0.119）；等待上游升级" },
+    { crate = "jiff-tzdb-platform@0.1.3", reason = "由 jiff 0.2.46 带入（jiff-tzdb 0.1.10）；等待上游升级" },
+    { crate = "phf@0.11.3", reason = "由 palette 0.6.1（photon-rs 0.3.3）带入（phf_generator/phf_macros/phf_shared 0.11.3、rand 0.8.8、rand_core 0.6.4、syn 2.0.119）；等待上游升级" },
+    { crate = "phf@0.12.1", reason = "由 chrono-tz 0.10.4 带入（phf_shared 0.12.1）；等待上游升级" },
+    { crate = "rand@0.7.3", reason = "由 imageproc 0.23.1 / photon-rs 0.3.3 / rand_distr 0.2.2 带入（getrandom 0.1.16、rand_core 0.5.1、syn 2.0.119、wasi 0.9.0+wasi-snapshot-preview1）；等待上游升级" },
+    { crate = "sha2@0.10.9", reason = "由 cranelift-codegen 0.137.5 / wasmtime-internal-cache 50.0.5 带入（block-buffer 0.10.4、cpufeatures 0.2.17、crypto-common 0.1.7、digest 0.10.7）；等待上游升级" },
+    { crate = "thiserror@1.0.69", reason = "由 photon-rs 0.3.3 / redox_users 0.4.6 带入（thiserror-impl 1.0.69、syn 2.0.119）；等待上游升级" },
+]
+# 其余旧版本逐条登记精确版本。
+skip = [
+    { crate = "arrayvec@0.5.2", reason = "由 pretty 0.12.5 带入；等待上游升级" },
+    { crate = "base64@0.13.1", reason = "由 photon-rs 0.3.3 带入；等待上游升级" },
+    { crate = "base64@0.22.1", reason = "由 wasmtime-internal-cache 50.0.5、wiremock 0.6.5 带入；等待上游升级" },
+    { crate = "bitflags@1.3.2", reason = "由 png 0.17.16 带入；等待上游升级" },
+    { crate = "convert_case@0.10.0", reason = "由 derive_more-impl 2.1.1 带入；等待上游升级" },
+    { crate = "core-foundation@0.9.4", reason = "由 system-configuration 0.7.0 带入；等待上游升级" },
+    { crate = "embedded-io@0.4.0", reason = "由 postcard 1.1.3 带入；等待上游升级" },
+    { crate = "fixedbitset@0.4.2", reason = "由 petgraph 0.6.5 带入；等待上游升级" },
+    { crate = "getrandom@0.2.17", reason = "由 redox_users 0.4.6、ring 0.17.14 带入；等待上游升级" },
+    { crate = "hashbrown@0.12.3", reason = "由 indexmap 1.9.3 带入；等待上游升级" },
+    { crate = "hashbrown@0.14.5", reason = "由 dashmap 6.2.1 带入；等待上游升级" },
+    { crate = "hashbrown@0.16.1", reason = "由 gimli 0.33.0、halfbrown 0.4.0 带入；等待上游升级" },
+    { crate = "indexmap@1.9.3", reason = "由 serde_with 3.25.0 带入；等待上游升级" },
+    { crate = "itertools@0.10.5", reason = "由 imageproc 0.23.1 带入；等待上游升级" },
+    { crate = "itertools@0.14.0", reason = "由 lalrpop 0.22.2、wasmtime-internal-cranelift 50.0.5 带入；等待上游升级" },
+    { crate = "jiff@0.2.46", reason = "由 serde_with 3.25.0 带入；等待上游升级" },
+    { crate = "miniz_oxide@0.8.9", reason = "由 png 0.17.16 带入；等待上游升级" },
+    { crate = "num-bigint@0.4.6", reason = "workspace 直接依赖（kiana-ai、kiana-evals、kiana-json），同时由 num 0.4.3、num-rational 0.4.2 使用；等待上游升级" },
+    { crate = "object@0.39.1", reason = "由 ar_archive_writer 0.5.5 带入；等待上游升级" },
+    { crate = "petgraph@0.6.5", reason = "由 wasm-compose 0.261.0 带入；等待上游升级" },
+    { crate = "redox_users@0.4.6", reason = "由 dirs-sys-next 0.1.2 带入；等待上游升级" },
+    { crate = "schemars@0.9.0", reason = "由 serde_with 3.25.0 带入；等待上游升级" },
+    { crate = "syn@1.0.109", reason = "由 palette_derive 0.6.1 带入；等待上游升级" },
+    { crate = "toml@0.5.11", reason = "由 find-crate 0.6.3 带入；等待上游升级" },
+    { crate = "unicode-width@0.1.14", reason = "由 miette 7.6.0 带入；等待上游升级" },
+    { crate = "untrusted@0.7.1", reason = "由 aws-lc-rs 1.18.2 带入；等待上游升级" },
+    { crate = "wasm-encoder@0.261.0", reason = "由 wasm-compose 0.261.0、wasm-metadata 0.261.0、wasmtime 50.0.5、wasmtime-environ 50.0.5、wit-component 0.261.0 带入；等待上游升级" },
+    { crate = "wasmparser@0.261.0", reason = "由 wasm-compose、wasm-encoder、wasm-metadata、wasmprinter、wasmtime、wasmtime-environ、wasmtime-internal-cranelift、wit-component、wit-parser 带入（0.261.0 / 50.0.5 系列）；等待上游升级" },
+    { crate = "windows-sys@0.52.0", reason = "由 ring 0.17.14 带入；等待上游升级" },
+    { crate = "windows-sys@0.59.0", reason = "由 console 0.15.11 带入；等待上游升级" },
+    { crate = "zstd@0.13.6", reason = "由 wasmtime-internal-cache 50.0.5 带入；等待上游升级" },
+    { crate = "zstd-safe@7.4.2", reason = "由 zstd 0.13.6 带入；等待上游升级" },
+]
 
 [sources]
 unknown-registry = "deny"
