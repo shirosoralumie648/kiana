@@ -76,7 +76,7 @@ git push origin origin/dev:refs/heads/master
 
 | 什么时候 | 命令 | 作用 |
 | --- | --- | --- |
-| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
+| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖。`scripts/lane.py` 新开或复用的工作树会自动装好 |
 | 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
 | 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
 | 推送前 | `python3 scripts/precheck.py --fast` | 不编译，一两分钟。编译在 PR 的 CI 里做，全部测试在进 `dev` 的 PR 里跑。直接推 `dev` 或 `release` 的，要先在本机跑完整的 `precheck.py` |
