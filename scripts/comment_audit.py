@@ -32,7 +32,7 @@ from pathlib import Path
 # Keep the read-only check from creating an import cache beside the script.
 sys.dont_write_bytecode = True
 
-from check_architecture import RUST_LITERAL_OR_COMMENT, STRING_DELIMITER, block_comment_end
+from rust_lex import RUST_LITERAL_OR_COMMENT, STRING_DELIMITER, block_comment_end
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_CSV = ROOT / "target" / "kiana-comment-audit" / "scan.csv"
