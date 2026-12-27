@@ -215,6 +215,85 @@ class CheckArchitectureTests(unittest.TestCase):
         self.run_guard("--update-ratchet")
         self.assertEqual(self.baseline(), {})
 
+    def test_ratchet_flags_limit_far_above_actual(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "const _: u32 = 0;\n" * 500)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 700, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(f"{path}: prod_lines limit 700", errors)
+        self.assertIn("--update-ratchet", errors)
+
+    def test_ratchet_allows_limit_within_slack_or_ratio(self):
+        path = "crates/example/src/lib.rs"
+        for actual, limit in ((500, 600), (2000, 2200), (100, 110), (1000, 1099)):
+            with self.subTest(actual=actual, limit=limit):
+                self.write(path, "const _: u32 = 0;\n" * actual)
+                self.write(
+                    BASELINE_PATH,
+                    json.dumps(
+                        {path: {"max_prod_lines": limit, "max_fn_lines": 0, "max_inline_test_lines": 0}}
+                    ),
+                )
+                self.check("ratchet")
+
+    def test_ratchet_flags_missing_baseline_file_and_update_removes_it(self):
+        path = "crates/example/src/gone.rs"
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 10, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(f"{path}: listed in {BASELINE_PATH} but file does not exist", errors)
+        self.assertIn("--update-ratchet", errors)
+
+        self.run_guard("--update-ratchet")
+        self.assertEqual(self.baseline(), {})
+        self.check("ratchet")
+
+    def test_ratchet_update_tightens_stale_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "const _: u32 = 0;\n" * 700)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 900, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+        self.check("ratchet", violations=True)
+
+        self.run_guard("--update-ratchet")
+
+        self.assertEqual(self.baseline()[path]["max_prod_lines"], 700)
+        self.check("ratchet")
+
+    def test_ratchet_update_refuses_when_actual_exceeds_old_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "const _: u32 = 0;\n" * 800)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 700, "max_fn_lines": 120, "max_inline_test_lines": 0}}),
+        )
+        before = (self.root / BASELINE_PATH).read_text(encoding="utf-8")
+
+        self.run_guard("--update-ratchet", expected_status=1)
+
+        self.assertEqual((self.root / BASELINE_PATH).read_text(encoding="utf-8"), before)
+
+    def test_ratchet_stale_check_skips_data_table_prod_lines(self):
+        path = "crates/example/src/table.rs"
+        self.write(path, "// @arch-exempt: data-table\n" + "const _: u32 = 0;\n" * 500)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 700, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+
+        self.check("ratchet")
+
     def test_dag_detects_cycle_through_workspace_dependency_alias(self):
         self.write_workspace(
             "first",
@@ -618,7 +697,7 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write(
             BASELINE_PATH,
             json.dumps(
-                {path: {"max_prod_lines": 0, "max_fn_lines": 120, "max_inline_test_lines": 150}}
+                {path: {"max_prod_lines": 0, "max_fn_lines": 0, "max_inline_test_lines": 0}}
             ),
         )
         self.check("ratchet")

@@ -10,7 +10,7 @@
 | R02 | 改存盘格式要有带版本的迁移，旧数据要能读 | `crates/kiana-session/**` `crates/kiana-session-core/**` `crates/kiana-memory/**` `crates/kiana-config/src/settings/**` | 靠人看；迁移测试只覆盖已有格式 | 评审 |
 | R03 | 保持 `LocalSet` 和 `!Send` 边界，能取消的调用一路传 `CancellationToken` | `crates/*/src/**/*.rs` | 靠人看 | 评审 |
 | R04 | 依赖只能按架构规定的方向走 | `**/Cargo.toml` `crates/*/src/**/*.rs` | `scripts/check_architecture.py --check-dag` | 推送前、CI |
-| R05 | 文件和函数不能越长越大，超了先拆 | `crates/*/src/**/*.rs` | `scripts/check_architecture.py --check-ratchet` | 推送前、CI |
+| R05 | 文件和函数不能越长越大，超了先拆；上限不能比实际松 10% 且 100 行，清单里的文件不存在会红，收紧跑 `python3 scripts/check_architecture.py --update-ratchet` 并与代码同一个提交 | `crates/*/src/**/*.rs` | `scripts/check_architecture.py --check-ratchet` | 推送前、CI |
 | R06 | 上游版本 `third_party/codex/REVISION` 只在有意升级时改 | `third_party/codex/**` | 靠人看 | 评审 |
 | R07 | Agent 和 Work 是两个独立入口，只共用底层 | `crates/kiana-coding-agent/src/agent_tui/**` `crates/kiana-coding-agent/src/app/**` | 靠人看 | 评审 |
 | R08 | 改协议时，格式文件、三个 SDK 和说明一起改，旧客户端还要能用 | `protocol/**` `sdks/**` `crates/kiana-protocol/**` | `scripts/check_work_command_map.py` `scripts/check_work_structured_errors.py` | 推送前、CI |
