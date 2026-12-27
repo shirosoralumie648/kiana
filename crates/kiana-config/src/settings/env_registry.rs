@@ -172,6 +172,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_ATTRIBUTION", EnvClass::Internal).without_wiring(),
     fallback("KIANA_BACKGROUND_CONCURRENCY", None).with_default("8"),
     fallback("KIANA_BIN", None),
+    EnvVarSpec::new("KIANA_BUILD_ID", EnvClass::Internal),
     EnvVarSpec::new("KIANA_BUILD_SHA", EnvClass::Internal),
     fallback("KIANA_BWRAP", None),
     fallback("KIANA_CACHE_RETENTION", None).with_default("short"),
