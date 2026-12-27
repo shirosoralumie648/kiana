@@ -300,14 +300,30 @@ async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
             .prompt("turn two".into(), PromptOptions::default())
             .await
             .unwrap();
+        let reminder_count = |h: &Harness| {
+            h.session
+                .messages()
+                .iter()
+                .map(get_message_text)
+                .filter(|text| text.contains("<skill_change_reminders>"))
+                .count()
+        };
         let prompt = h.agent.system_prompt();
-        assert!(prompt.contains("<skill_change_reminders>"), "{prompt}");
-        assert!(prompt.contains("mutable-skill"), "{prompt}");
-        assert!(prompt.contains("会话版本 v1.0.0"), "{prompt}");
-        assert!(prompt.contains("磁盘版本 v2.0.0"), "{prompt}");
-        assert!(prompt.contains(&baseline_hash[..8]), "{prompt}");
-        assert!(prompt.contains(&changed.hash[..8]), "{prompt}");
-        assert!(prompt.contains("当前会话仍按开始时加载的内容执行"), "{prompt}");
+        assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
+        assert_eq!(reminder_count(&h), 1);
+        let note = h
+            .session
+            .messages()
+            .iter()
+            .map(get_message_text)
+            .find(|text| text.contains("<skill_change_reminders>"))
+            .unwrap();
+        assert!(note.contains("mutable-skill"), "{note}");
+        assert!(note.contains("会话版本 v1.0.0"), "{note}");
+        assert!(note.contains("磁盘版本 v2.0.0"), "{note}");
+        assert!(note.contains(&baseline_hash[..8]), "{note}");
+        assert!(note.contains(&changed.hash[..8]), "{note}");
+        assert!(note.contains("当前会话仍按开始时加载的内容执行"), "{note}");
 
         h.set_responses(vec![faux_text_response("third")]);
         h.session
@@ -317,6 +333,7 @@ async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
         let prompt = h.agent.system_prompt();
         assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
         assert!(prompt.contains("<name>mutable-skill</name>"), "{prompt}");
+        assert_eq!(reminder_count(&h), 1);
 
         // 会话仍按开始时加载的内容执行，直到重新加载。
         let loaded = ask(&h, "use it", vec![step(&[("name", "mutable-skill")])]).await;
@@ -335,8 +352,17 @@ async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
             .await
             .unwrap();
         let prompt = h.agent.system_prompt();
-        assert!(prompt.contains("<skill_change_reminders>"), "{prompt}");
-        assert!(prompt.contains("磁盘版本 v3.0.0"), "{prompt}");
+        assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
+        assert_eq!(reminder_count(&h), 2);
+        let latest = h
+            .session
+            .messages()
+            .iter()
+            .map(get_message_text)
+            .filter(|text| text.contains("<skill_change_reminders>"))
+            .last()
+            .unwrap();
+        assert!(latest.contains("磁盘版本 v3.0.0"), "{latest}");
         h.cleanup();
     })
     .await;
