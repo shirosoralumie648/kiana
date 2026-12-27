@@ -411,7 +411,6 @@ impl Transport {
     }
 
     pub(crate) async fn respond(&self, frame: ControlResponseFrame) {
-        let mut routes = crate::lock_unpoisoned(&self.routes);
         let response = frame.response().clone();
         let (request_id, result) = match &response {
             ControlResponse::Success {
@@ -426,20 +425,20 @@ impl Transport {
                 (request_id.clone(), Err(err))
             }
         };
-        let action = if let Some(pending) = routes.pending_controls.remove(&request_id) {
-            if pending.end_session && result.is_ok() {
-                routes.end_session_acknowledged = true;
+        let action = {
+            let mut routes = crate::lock_unpoisoned(&self.routes);
+            if let Some(pending) = routes.pending_controls.remove(&request_id) {
+                routes.end_session_acknowledged |= pending.end_session && result.is_ok();
+                if let Some(sender) = pending.sender {
+                    let _ = sender.send(result);
+                }
+                None
+            } else if !request_id.starts_with(AUTOMATIC_INTERRUPT_PREFIX) {
+                routes.publish(Ok(ProtocolEvent::ControlResponse(response)))
+            } else {
+                None
             }
-            if let Some(sender) = pending.sender {
-                let _ = sender.send(result);
-            }
-            None
-        } else if !request_id.starts_with(AUTOMATIC_INTERRUPT_PREFIX) {
-            routes.publish(Ok(ProtocolEvent::ControlResponse(response)))
-        } else {
-            None
         };
-        drop(routes);
         if let Some(action) = action {
             action.deliver().await;
         }
