@@ -526,8 +526,12 @@ impl ToolDefinitionExecute for EditExecute {
                 }
                 throw_if_aborted()?;
 
-                let (mut record, baseline_content, stored_encoding) = if remote.is_some() {
-                    (None, None, None)
+                let encoding_io::EditGate {
+                    mut record,
+                    content: baseline_content,
+                    encoding: stored_encoding,
+                } = if remote.is_some() {
+                    encoding_io::EditGate::default()
                 } else {
                     encoding_io::check_edit_gate(&read_state, &real_path, &path)?
                 };

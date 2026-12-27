@@ -86,7 +86,7 @@ impl GrepExecute {
                                         match_limit_reached = true;
                                     }
                                 }
-                                RgEvent::Begin(_) | RgEvent::Other => {}
+                                RgEvent::Begin | RgEvent::Other => {}
                                 RgEvent::Summary => {
                                     saw_summary = true;
                                 }

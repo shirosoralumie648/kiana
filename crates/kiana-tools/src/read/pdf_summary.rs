@@ -190,7 +190,7 @@ pub(crate) fn summary_json(record: &PdfFileRecord, stale_previous: bool) -> Valu
     );
     root.insert(
         "settings".to_string(),
-        serde_json::to_value(&record.settings).unwrap_or(Value::Null),
+        serde_json::to_value(record.settings).unwrap_or(Value::Null),
     );
     root.insert("stale".to_string(), Value::Bool(record.stale));
     root.insert("stalePrevious".to_string(), Value::Bool(stale_previous));

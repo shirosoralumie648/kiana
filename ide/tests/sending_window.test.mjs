@@ -35,23 +35,38 @@ test(
       window.acquireVsCodeApi = () => ({ postMessage: (message) => outgoing.push(message) });
     });
     await page.goto('http://127.0.0.1:' + server.address().port);
+    // postMessage 是异步派发：发完 state 再发一条哨兵，等哨兵到达才 resolve，
+    // 保证 evaluate 返回时 panel 的 message 监听器已经把 state 处理完。
     const show = (changes) =>
-      page.evaluate((state) => window.postMessage({ action: 'state', ...state }, '*'), {
-        mode: 'agent',
-        scope: 'one',
-        ready: true,
-        folder: 'Alpha',
-        projects: [],
-        model: 'local-chat',
-        settings: [],
-        messages: [],
-        approvals: [],
-        changes: [],
-        tickets: [],
-        dialogs: [],
-        partial: '',
-        ...changes,
-      });
+      page.evaluate(
+        (state) =>
+          new Promise((resolve) => {
+            window.addEventListener('message', function done(event) {
+              if (event.data?.action === '__state_applied__') {
+                window.removeEventListener('message', done);
+                resolve();
+              }
+            });
+            window.postMessage({ action: 'state', ...state }, '*');
+            window.postMessage({ action: '__state_applied__' }, '*');
+          }),
+        {
+          mode: 'agent',
+          scope: 'one',
+          ready: true,
+          folder: 'Alpha',
+          projects: [],
+          model: 'local-chat',
+          settings: [],
+          messages: [],
+          approvals: [],
+          changes: [],
+          tickets: [],
+          dialogs: [],
+          partial: '',
+          ...changes,
+        },
+      );
     const input = page.locator('#prompt');
     const inputIs = (text) =>
       page.waitForFunction((want) => document.querySelector('#prompt').value === want, text);

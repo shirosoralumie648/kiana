@@ -1622,18 +1622,6 @@ pub(crate) fn decode_utf8(bytes: &[u8]) -> String {
     decoded.into_owned()
 }
 
-/// Strict text decoding for Read. Strip a BOM when it matches the selected encoding.
-pub(crate) fn decode_text_strict<'a>(
-    bytes: &'a [u8],
-    encoding: &'static encoding_rs::Encoding,
-) -> Option<std::borrow::Cow<'a, str>> {
-    let bytes = match encoding_rs::Encoding::for_bom(bytes) {
-        Some((bom_encoding, length)) if bom_encoding == encoding => &bytes[length..],
-        _ => bytes,
-    };
-    encoding.decode_without_bom_handling_and_without_replacement(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

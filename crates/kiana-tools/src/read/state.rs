@@ -3,6 +3,8 @@
 mod encoding_state;
 mod recording;
 
+pub(in crate::read) use recording::DigestMeta;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};

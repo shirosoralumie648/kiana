@@ -7,6 +7,7 @@ use crate::ast_truncate::MAX_SOURCE_BYTES;
 use crate::truncate::{DEFAULT_MAX_LINES, TruncationResult};
 
 use super::digest::{FNV_OFFSET_BASIS, FNV_PRIME};
+use super::state::DigestMeta;
 use super::text::Request;
 use super::*;
 
@@ -122,23 +123,25 @@ async fn collect(
     let mut decoded = String::with_capacity(CHUNK_BYTES * 3 + 16);
     digest.update(&prefix);
     let mut malformed = !decode_chunk(&mut decoder, &prefix[skip..], eof, &mut decoded, &mut page);
-    while !eof {
-        let count = reader
-            .read(&mut input)
-            .await
-            .map_err(|e| ToolOperationError::from_io("read", request.absolute_path, e))?;
-        digest.update(&input[..count]);
-        if !malformed {
-            malformed = !decode_chunk(
-                &mut decoder,
-                &input[..count],
-                count == 0,
-                &mut decoded,
-                &mut page,
-            );
-        }
-        if count == 0 {
-            break;
+    if !eof {
+        loop {
+            let count = reader
+                .read(&mut input)
+                .await
+                .map_err(|e| ToolOperationError::from_io("read", request.absolute_path, e))?;
+            digest.update(&input[..count]);
+            if !malformed {
+                malformed = !decode_chunk(
+                    &mut decoder,
+                    &input[..count],
+                    count == 0,
+                    &mut decoded,
+                    &mut page,
+                );
+            }
+            if count == 0 {
+                break;
+            }
         }
     }
     if malformed {
@@ -358,9 +361,11 @@ fn finish(
         total_lines as u64,
         ranges,
         true,
-        request.selection,
-        Some(encoding),
-        None,
+        DigestMeta {
+            selection: request.selection,
+            baseline: None,
+            encoding: Some(encoding),
+        },
     );
     if record.is_some_and(|(_, unchanged)| unchanged) {
         return unchanged_response();

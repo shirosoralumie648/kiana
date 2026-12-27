@@ -33,21 +33,33 @@ pub(super) fn resolve_edit_target(
         .map_err(sandbox_denied_error)
 }
 
+/// 读后写门禁的输入：上次读取记录、规范化文本基线和检测出的编码。
+#[derive(Default)]
+pub(super) struct EditGate {
+    pub(super) record: Option<ReadRecord>,
+    pub(super) content: Option<String>,
+    pub(super) encoding: Option<DetectedEncoding>,
+}
+
 /// 读后写门禁。只有「已存在的普通文件」需要读记录；目录/不存在路径交给后续操作报错。
 pub(super) fn check_edit_gate(
     read_state: &ReadScope,
     real_path: &Path,
     display_path: &str,
-) -> Result<(Option<ReadRecord>, Option<String>, Option<DetectedEncoding>), AgentToolError> {
+) -> Result<EditGate, AgentToolError> {
     let existing_regular_file = std::fs::metadata(real_path)
         .map(|metadata| metadata.is_file())
         .unwrap_or(false);
     if !existing_regular_file {
-        return Ok((None, None, None));
+        return Ok(EditGate::default());
     }
     let (prior, content, encoding) = read_state.edit_prior_read(real_path).into_parts();
     let record = verify_edit_baseline(prior, real_path, display_path)?;
-    Ok((record, content, encoding))
+    Ok(EditGate {
+        record,
+        content,
+        encoding,
+    })
 }
 
 pub(super) fn reject_notebook(path: &str) -> Result<(), AgentToolError> {

@@ -2,8 +2,6 @@
 
 use std::path::PathBuf;
 
-use kiana_ai::types::UserContentBlock;
-
 use super::pdf_records::{PdfPageOutcome, PdfReadFailure, PdfReadOutcome};
 use crate::pdf::{MAX_TEXT_CHARS, digest_hex, failed_pages, push_image, text_block};
 
