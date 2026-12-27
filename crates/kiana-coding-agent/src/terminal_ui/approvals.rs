@@ -2,6 +2,7 @@
 //! and the Personal PM desk. Neither rendering nor refresh issues a decision.
 use super::{mouse::Input, style::Theme};
 use crate::agent_tui::project::{Card, Outcome};
+use crate::phone_remote::wire::PhoneApproval;
 use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision};
 use kiana_server::daemon::dispatch_approvals;
 use kiana_session::{
@@ -153,6 +154,45 @@ impl Approvals {
         }
         self.next = Instant::now();
         self.dialog = None;
+        Ok(())
+    }
+
+    /// 手机上点了“允许这一次”“总是允许”或“拒绝”。带理由的拒绝用手机给的理由。
+    pub(crate) async fn decide_from_phone(
+        &mut self,
+        id: &str,
+        choice: &PhoneApproval,
+        notice: &mut String,
+    ) -> Result<(), String> {
+        let index = self
+            .cards
+            .iter()
+            .position(|card| card.request_id == id)
+            .ok_or("这条审批已经处理或已过期。")?;
+        {
+            let card = &self.cards[index];
+            crate::phone_remote::gate::phone_approval_allowed(
+                card.allow_once,
+                card.allow_ticket,
+                card.expires_at,
+                kiana_config::cloud::now_ms(),
+                self.session.is_read_only(),
+                choice,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let (decision, reason) = match choice {
+            PhoneApproval::Once => (WorkDecision::Once, None),
+            PhoneApproval::Ticket => (WorkDecision::Ticket, None),
+            PhoneApproval::Deny { reason } => (WorkDecision::Deny, Some(reason.clone())),
+        };
+        self.submit(index, decision, reason).await?;
+        *notice = match choice {
+            PhoneApproval::Once => "已在手机上允许这一次。",
+            PhoneApproval::Ticket => "已在手机上总是允许。",
+            PhoneApproval::Deny { .. } => "已在手机上拒绝。",
+        }
+        .into();
         Ok(())
     }
 

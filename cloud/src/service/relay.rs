@@ -1,5 +1,6 @@
 //! One Durable Object per account. The public Worker replaces all caller
 //! headers with a verified principal before making this internal request.
+pub(super) mod phone;
 pub(super) mod pm;
 mod pm_history;
 mod proof;
@@ -25,7 +26,7 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
         .get_by_name(&user.account_id)?;
     let mut init = RequestInit::new();
     let mut body = body;
-    let watcher = if path == "/pm/watch" {
+    let watcher = if path == "/pm/watch" || path.starts_with("/phone/watch/") {
         body.take()
     } else {
         None
@@ -47,7 +48,10 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
     if let Some(session) = watcher {
         headers.set("X-Kiana-Watch", &session)?;
     }
-    if matches!(path, "/relay" | "/pm/watch") {
+    if matches!(path, "/relay" | "/pm/watch")
+        || path.starts_with("/phone/relay/")
+        || path.starts_with("/phone/watch/")
+    {
         headers.set("Upgrade", "websocket")?;
     }
     Ok(stub.fetch_with_request(req).await?)
@@ -90,6 +94,14 @@ impl DurableObject for Account {
         ws: WebSocket,
         incoming: WebSocketIncomingMessage,
     ) -> worker::Result<()> {
+        if phone::socket(&ws).is_some() {
+            if let WebSocketIncomingMessage::String(text) = incoming
+                && let Err(Fault(_, code)) = self.phone_message(&ws, &text).await
+            {
+                worker::console_warn!("phone message rejected: {code}");
+            }
+            return Ok(());
+        }
         let result = match incoming {
             WebSocketIncomingMessage::String(text) => self.receive(&ws, &text).await,
             _ => Err(INVALID),
@@ -117,6 +129,11 @@ impl DurableObject for Account {
         _reason: String,
         _clean: bool,
     ) -> worker::Result<()> {
+        if let Some(me) = phone::socket(&ws)
+            && me.role == "desktop"
+        {
+            self.phone_desktop_gone(&me.pair);
+        }
         let device = ws
             .deserialize_attachment::<Identity>()
             .ok()
@@ -130,6 +147,11 @@ impl DurableObject for Account {
     }
 
     async fn websocket_error(&self, ws: WebSocket, _error: worker::Error) -> worker::Result<()> {
+        if let Some(me) = phone::socket(&ws)
+            && me.role == "desktop"
+        {
+            self.phone_desktop_gone(&me.pair);
+        }
         let _ = ws.close(Some(1011), Some("connection error"));
         Ok(())
     }
@@ -230,6 +252,7 @@ impl Account {
             return Err(DENIED);
         }
         match path.as_str() {
+            path if path.starts_with("/phone/") => self.phone_route(req, &account, expires).await,
             "/pm/watch" => self.watch(req, &account, expires).await,
             "/pm/logout" => self.forget_browser(req).await,
             "/pm/devices" => {
@@ -460,7 +483,7 @@ impl Account {
 
     async fn sweep(&self) -> worker::Result<()> {
         for socket in self.state.get_websockets() {
-            if !watch::active(&socket) && identity(&socket).is_none() {
+            if !watch::active(&socket) && identity(&socket).is_none() && !phone::active(&socket) {
                 let _ = socket.close(Some(4003), Some("expired"));
             }
         }
@@ -470,6 +493,7 @@ impl Account {
             .await?;
         let mut alive = self.pm_alarm().await?;
         alive |= self.expire_proofs().await?;
+        alive |= self.phone_sweep().await?;
         self.flush_pending_cancels(None, false).await?;
         for key in entries
             .keys()

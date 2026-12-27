@@ -72,7 +72,7 @@ pub(super) fn tool_target(item: &Value, locale: Locale) -> String {
     }
 }
 
-pub(super) fn tool_title(item: &Value, locale: Locale) -> String {
+pub(in crate::agent_tui) fn tool_title(item: &Value, locale: Locale) -> String {
     let base = match text(&item["type"]) {
         "commandExecution" => {
             let target = tool_target(item, locale);
