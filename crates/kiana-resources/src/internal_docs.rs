@@ -91,6 +91,11 @@ pub static USER_DOCS: &[EmbeddedDoc] = &[
         content: include_str!("../../../docs/wiki/user/getting-started.md"),
     },
     EmbeddedDoc {
+        name: "github-action.md",
+        slug: "github-action",
+        content: include_str!("../../../docs/wiki/user/github-action.md"),
+    },
+    EmbeddedDoc {
         name: "headless.md",
         slug: "headless",
         content: include_str!("../../../docs/wiki/user/headless.md"),

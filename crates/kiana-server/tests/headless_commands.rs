@@ -302,7 +302,7 @@ async fn dispatch_matrix() {
                     }
                 }
             }
-            assert_eq!(counts, [5, 1, 6, 35]);
+            assert_eq!(counts, [5, 1, 7, 35]);
 
             let queue = text(&session, "/queue").await;
             assert_eq!(queue.exit, 2);

@@ -211,6 +211,9 @@ impl Ui {
         if self.init.is_some() {
             return self.init_key(rpc, key).await;
         }
+        if self.setup_github.is_some() {
+            return self.setup_github_key(rpc, key).await;
+        }
         if self.model_quote_pending() {
             return self.model_quote_key(key).await;
         }

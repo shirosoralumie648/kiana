@@ -212,6 +212,7 @@ impl Ui {
             Action::Quit if args.is_empty() => self.exit = Some(Exit::Quit),
             Action::Help => self.show_help(),
             Action::Init if args.is_empty() => return self.init_project(),
+            Action::SetupGithub if args.is_empty() => return self.setup_github(),
             Action::Trust if args.is_empty() => return self.trust_panel(),
             Action::Login => return self.provider_panel(name == "/logout", args).await,
             Action::Compact => return self.compact(args),
@@ -307,6 +308,7 @@ impl Ui {
             Action::Config => return Box::pin(self.configure(rpc, name, args)).await,
             Action::Quit
             | Action::Init
+            | Action::SetupGithub
             | Action::Trust
             | Action::Rewind
             | Action::New
