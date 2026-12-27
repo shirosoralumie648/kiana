@@ -199,3 +199,222 @@ test('criteria drafts are discarded when dispatch no longer needs them or the se
   render();
   assert.equal(briefs.querySelectorAll('textarea')[0].value,'');
 });
+
+const approvalCard=overrides=>({
+  requestId:'req-1',ticketId:'pm-r-0',project:'gallery',workId:7,runId:'run-1',
+  tool:'write_file',summary:JSON.stringify({file_path:'notes.txt',content:'new line'}),
+  reason:'写入 notes.txt',expiresAt:Date.UTC(2026,0,1,12,0),allowOnce:true,allowTicket:true,
+  ...overrides,
+});
+const approvalTask=overrides=>({...ticket(),attention:null,state:'running',approvals:[approvalCard()],...overrides});
+const approvalView=(...tasks)=>({
+  revision:1,conversation:[],
+  devices:[{id:'dev-1',name:'本机',online:true,ceiling:{projects:['gallery']}}],
+  tickets:tasks,
+});
+const call=(context,fn,...args)=>vm.runInContext(`${fn}(...${JSON.stringify(args)})`,context);
+const callJson=(context,fn,...args)=>JSON.parse(vm.runInContext(`JSON.stringify(${fn}(...${JSON.stringify(args)}))`,context));
+const textOf=node=>[node.textContent,...node.children.map(textOf)].join(' ').trim();
+
+test('deny decisions carry the typed reason; allow decisions never do',()=>{
+  const {context}=sandbox(snapshot());
+  const deny=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1'},'deny','不需要这个权限');
+  assert.deepEqual(deny,{type:'decide',taskId:'t1',requestId:'r1',decision:'deny',confirmed:true,reason:'不需要这个权限'});
+  for(const decision of ['once','ticket']){
+    const action=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1'},decision);
+    assert.equal(action.decision,decision);
+    assert.equal(action.confirmed,true);
+    assert.equal(Object.hasOwn(action,'reason'),false,'allow decisions must not carry a reason');
+  }
+  const empty=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1'},'deny','');
+  assert.equal(empty.reason,'');
+});
+
+test('deny reason validation matches the server byte and control-character limits',()=>{
+  const {context}=sandbox(snapshot());
+  assert.equal(call(context,'reasonOk','不需要这个权限'),true);
+  assert.equal(call(context,'reasonOk',''),false);
+  assert.equal(call(context,'reasonOk','   '),false);
+  assert.equal(call(context,'reasonOk','a'.repeat(512)),true);
+  assert.equal(call(context,'reasonOk','a'.repeat(513)),false);
+  assert.equal(call(context,'reasonOk','中'.repeat(170)),true);
+  assert.equal(call(context,'reasonOk','中'.repeat(171)),false);
+  assert.equal(call(context,'reasonOk','第一行\n第二行'),false);
+  assert.equal(call(context,'reasonOk','带\u202e方向'),false);
+  assert.equal(call(context,'byteLength','中'),3);
+});
+
+test('approval queue is ordered by expiry and stale cards leave the queue',()=>{
+  const early=approvalCard({requestId:'req-b',expiresAt:Date.UTC(2026,0,1,10,0)});
+  const late=approvalCard({requestId:'req-a',expiresAt:Date.UTC(2026,0,1,11,0)});
+  const view=approvalView(
+    approvalTask({taskId:'t1',approvals:[late]}),
+    approvalTask({taskId:'t2',approvals:[early]}),
+  );
+  const {context}=sandbox(view);
+  const queue=JSON.parse(vm.runInContext(
+    'JSON.stringify(approvalQueue(view).map(i=>({task:i.task.taskId,request:i.card.requestId})))',context));
+  assert.deepEqual(queue,[{task:'t2',request:'req-b'},{task:'t1',request:'req-a'}]);
+  const now=Date.UTC(2026,0,1,9,30);
+  assert.equal(call(context,'approvalState',early,view,now),'active');
+  assert.equal(call(context,'approvalState',early,view,Date.UTC(2026,0,1,10,0)),'expired');
+  assert.equal(call(context,'approvalState',approvalCard({requestId:'req-gone'}),view,now),'gone');
+  const active=JSON.parse(vm.runInContext(`JSON.stringify(activeApproval(view,${now})?.card.requestId)`,context));
+  assert.equal(active,'req-b');
+  const after=JSON.parse(vm.runInContext(
+    `JSON.stringify(activeApproval(view,${Date.UTC(2026,0,1,10,30)})?.card.requestId)`,context));
+  assert.equal(after,'req-a');
+});
+
+test('risk levels follow the requested permission and hidden parameters',()=>{
+  const {context}=sandbox(snapshot());
+  const risk=(task,card)=>callJson(context,'approvalRisk',card,task);
+  assert.equal(risk({access:'read',network:false},{allowOnce:true,allowTicket:true}).level,'low');
+  assert.equal(risk({access:'write',network:false},{allowOnce:true,allowTicket:true}).level,'medium');
+  assert.equal(risk({access:'execute',network:false},{allowOnce:true,allowTicket:true}).level,'high');
+  assert.equal(risk({access:'read',network:true},{allowOnce:true,allowTicket:true}).level,'high');
+  assert.equal(risk({access:'write',network:false},{allowOnce:false,allowTicket:true}).level,'high');
+  assert.equal(risk({access:'write',network:false},{allowOnce:true,allowTicket:false}).level,'high');
+  assert.equal(call(context,'highRisk',{allowOnce:true,allowTicket:true},{access:'write',network:false}),false);
+  assert.equal(call(context,'highRisk',{allowOnce:true,allowTicket:true},{access:'execute',network:false}),true);
+  assert.ok(risk({access:'read',network:false},{allowOnce:true,allowTicket:true}).reasons.length>0);
+});
+
+test('write cards show a diff summary that can expand to the full content',()=>{
+  const {context}=sandbox(snapshot());
+  const diff=callJson(context,'diffSummary',approvalCard({
+    summary:JSON.stringify({file_path:'notes.txt',old_string:'one\ntwo',new_string:'one\nTWO\nthree'})}));
+  assert.equal(diff.available,true);
+  assert.equal(diff.path,'notes.txt');
+  assert.equal(diff.added,3);
+  assert.equal(diff.removed,2);
+  assert.deepEqual(diff.preview,['-one','-two','+one','+TWO','+three']);
+  assert.ok(diff.full.includes('-one'));
+  assert.ok(diff.full.includes('+three'));
+  const added=callJson(context,'diffSummary',approvalCard({
+    summary:JSON.stringify({file_path:'new.txt',content:'a\nb'})}));
+  assert.equal(added.added,2);
+  assert.equal(added.removed,0);
+  const hidden=callJson(context,'diffSummary',approvalCard({
+    allowOnce:false,summary:'参数已隐藏或过长（3000 字节），请拒绝后重新派工。'}));
+  assert.equal(hidden.available,false);
+  assert.ok(hidden.note.length>0);
+  assert.equal(callJson(context,'diffSummary',approvalCard({
+    summary:JSON.stringify({file_path:'a.txt'})})).available,false);
+});
+
+test('retrying the same decision reuses its request id; a changed decision gets a new one',()=>{
+  const {context}=sandbox(snapshot());
+  const out=JSON.parse(vm.runInContext(`
+    (() => {
+      const a=decideAction({taskId:'t1'},{requestId:'r1'},'once');
+      const c=decideAction({taskId:'t1'},{requestId:'r1'},'deny','x');
+      let made=0; const make=()=>{made++;return 'id-'+made;};
+      const prev={key:actionKey(a),id:'id-prev'};
+      return JSON.stringify({same:nextRequestId(prev,a,make),changed:nextRequestId(prev,c,make),made});
+    })()`,context));
+  assert.equal(out.same,'id-prev');
+  assert.equal(out.changed,'id-1');
+  assert.equal(out.made,1);
+});
+
+test('passkey is the confirmation gate and degrades clearly when unavailable',async()=>{
+  const {context}=sandbox(snapshot());
+  assert.equal(await vm.runInContext('passkeyAvailable()',context),false);
+  const result=JSON.parse(await vm.runInContext('verifyApproval("alice").then(r=>JSON.stringify(r))',context));
+  assert.deepEqual(result,{ok:false,reason:'unavailable'});
+  assert.equal(call(context,'needsBiometric',{access:'write',network:false},{allowOnce:true}),true);
+  assert.equal(call(context,'needsBiometric',{access:'execute',network:false},{allowOnce:true}),true);
+  assert.equal(call(context,'needsBiometric',{access:'read',network:true},{allowOnce:true}),true);
+  assert.equal(call(context,'needsBiometric',{access:'read',network:false},{allowOnce:true}),false);
+  assert.equal(call(context,'needsBiometric',{access:'write',network:false},{allowOnce:false}),false);
+});
+
+test('the confirmation grace window is stored per account and can be cleared',()=>{
+  const store=new Map();
+  const {context}=sandbox(snapshot());
+  context.localStorage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  assert.equal(call(context,'graceMinutes'),0);
+  assert.equal(call(context,'setGraceMinutes',5),5);
+  assert.equal(call(context,'graceMinutes'),5);
+  assert.equal(call(context,'withinGrace','alice'),false);
+  vm.runInContext('markVerified("alice")',context);
+  assert.equal(call(context,'withinGrace','alice'),true);
+  assert.equal(call(context,'withinGrace','bob'),false);
+  vm.runInContext('clearGrace("alice")',context);
+  assert.equal(call(context,'withinGrace','alice'),false);
+  assert.equal(call(context,'setGraceMinutes',999),0);
+});
+
+test('approval brief puts what, why, impact, risk and time first; request id stays in technical details',()=>{
+  const {context}=sandbox(approvalView(approvalTask()));
+  const brief=vm.runInContext('approvalBrief(view.tickets[0], view.tickets[0].approvals[0])',context);
+  const texts=brief.map(textOf);
+  assert.ok(texts.indexOf('要做什么')<texts.indexOf('为什么'));
+  assert.ok(texts.indexOf('为什么')<texts.indexOf('影响'));
+  assert.ok(texts.indexOf('影响')<texts.indexOf('风险程度'));
+  assert.ok(texts[texts.length-1].includes('剩余时间'));
+  assert.ok(!texts.some(text=>text.includes('req-1')),'request id must not be in the brief');
+  const tech=vm.runInContext('approvalTech(view.tickets[0], view.tickets[0].approvals[0])',context);
+  assert.ok(textOf(tech).includes('req-1'));
+  assert.ok(textOf(tech).includes('技术细节'));
+  const hidden=callJson(context,'approvalSummary',{summary:'参数已隐藏或过长（3000 字节），请拒绝后重新派工。',allowOnce:false});
+  assert.equal(hidden.hidden,true);
+  const shown=callJson(context,'approvalSummary',{summary:'{"file_path":"a.txt"}',allowOnce:true});
+  assert.equal(shown.hidden,false);
+  assert.equal(shown.parsed.file_path,'a.txt');
+});
+
+test('needs tab shows one approval at a time and moves on after it is handled',()=>{
+  const base=Date.now();
+  const first=approvalCard({requestId:'req-1',expiresAt:base+60000});
+  const second=approvalCard({requestId:'req-2',expiresAt:base+120000});
+  const view=approvalView(
+    approvalTask({taskId:'pm-r-1',approvals:[first]}),
+    approvalTask({taskId:'pm-r-2',approvals:[second]}),
+  );
+  const {context,briefs,calls}=sandbox(view);
+  vm.runInContext('renderCards()',context);
+  let block=briefs.children.find(el=>el.id==='approval-queue');
+  assert.ok(block,'queue block is shown');
+  assert.match(block.children[0].textContent,/待审批 1\/2/u);
+  assert.equal(block.querySelectorAll('[data-approval]')[0].dataset.approval,'req-1');
+  const buttons=block.querySelectorAll('button').map(b=>b.textContent);
+  assert.ok(buttons.includes('允许一次'));
+  assert.ok(buttons.includes('本次派工允许'));
+  assert.ok(buttons.includes('拒绝并说明'));
+  block.querySelectorAll('button').find(b=>b.textContent==='允许一次').onclick();
+  assert.equal(calls.review.length,1);
+  const [,action,,,opts]=calls.review[0];
+  assert.equal(action.decision,'once');
+  assert.equal(action.requestId,'req-1');
+  assert.equal(opts.approvalCard.requestId,'req-1');
+  assert.equal(opts.highRisk,false);
+  block.querySelectorAll('button').find(b=>b.textContent==='拒绝并说明').onclick();
+  const denyAction=calls.review[1][1];
+  assert.equal(denyAction.decision,'deny');
+  assert.equal(denyAction.reason,'');
+  assert.equal(calls.review[1][4].deny,true);
+  // Once the first approval is answered the next one becomes the current card.
+  view.tickets[0].approvals=[];
+  view.revision=2;
+  vm.runInContext('renderCards()',context);
+  block=briefs.children.find(el=>el.id==='approval-queue');
+  assert.match(block.children[0].textContent,/待审批 1\/1/u);
+  assert.equal(block.querySelectorAll('[data-approval]')[0].dataset.approval,'req-2');
+  // With no approvals left there is no queue block.
+  view.tickets[1].approvals=[];
+  view.revision=3;
+  vm.runInContext('renderCards()',context);
+  assert.equal(briefs.children.some(el=>el.id==='approval-queue'),false);
+});
+
+test('high-risk approvals open the review as high risk',()=>{
+  const view=approvalView(approvalTask({
+    taskId:'pm-r-9',access:'execute',network:true,approvals:[approvalCard({requestId:'req-9',expiresAt:Date.now()+60000})]}));
+  const {context,briefs,calls}=sandbox(view);
+  vm.runInContext('renderCards()',context);
+  const block=briefs.children.find(el=>el.id==='approval-queue');
+  block.querySelectorAll('button').find(b=>b.textContent==='允许一次').onclick();
+  assert.equal(calls.review[0][4].highRisk,true);
+});
