@@ -84,6 +84,9 @@ impl Ui {
                 },
             ),
         ];
+        if let Some(summary) = readonly_commands::cache_miss_summary(&self.session) {
+            lines.push(summary);
+        }
         if let Some(path) = stats.session_file {
             lines.push(format!("会话文件   {}", display_path(Path::new(&path))));
         }

@@ -6,6 +6,7 @@ mod space_confinement;
 mod tool_policy;
 mod workspace_tools;
 
+use super::helpers::session_cache_retention;
 use super::plan_artifacts::provider_status_from_message;
 use super::*;
 
@@ -1268,4 +1269,56 @@ async fn space_confinement_applies_to_host_nested_direct_shell_and_subagent_call
             }
         })
         .await;
+}
+
+#[test]
+fn session_cache_retention_maps_setting_to_retention_with_capability_gate() {
+    use kiana_ai::types::CacheRetention;
+    use kiana_config::settings::CacheRetentionMode;
+
+    let model = policy_model();
+    let short = text_context("hello");
+    let long = text_context(&"x".repeat(160_000));
+
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::FiveMinutes, &model, &short),
+        Some(CacheRetention::Short)
+    );
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::OneHour, &model, &short),
+        Some(CacheRetention::Long)
+    );
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::Auto, &model, &short),
+        None,
+        "auto keeps the adapter default for short conversations"
+    );
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::Auto, &model, &long),
+        Some(CacheRetention::Long)
+    );
+
+    let mut bedrock = policy_model();
+    bedrock.api = "bedrock-converse-stream".to_string();
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::OneHour, &bedrock, &short),
+        Some(CacheRetention::Long),
+        "bedrock cachePoint writes ttl 1h for long retention"
+    );
+    let mut kiana_messages = policy_model();
+    kiana_messages.api = "kiana-messages".to_string();
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::OneHour, &kiana_messages, &short),
+        Some(CacheRetention::Long),
+        "kiana-messages passes cacheRetention"
+    );
+    for api in ["google-generative-ai", "mistral-conversations"] {
+        let mut unsupported = policy_model();
+        unsupported.api = api.to_string();
+        assert_eq!(
+            session_cache_retention(CacheRetentionMode::OneHour, &unsupported, &short),
+            None,
+            "1h must not send a long-retention parameter to providers without one: {api}"
+        );
+    }
 }

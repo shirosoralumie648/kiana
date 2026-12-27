@@ -2,6 +2,11 @@
 //! Core 和会话设置模块使用这些函数来准备请求与转换事件。
 
 use super::*;
+use kiana_ai::api::input_projection::project_transcript_for_model;
+use kiana_ai::request_policy::{estimate_input_tokens, supports_long_cache_retention};
+use kiana_ai::types::CacheRetention;
+use kiana_ai::utils::provider_env::get_provider_env_value;
+use kiana_config::settings::CacheRetentionMode;
 
 /// 消息的稳定键（Rust 值语义下替代 TS 的对象身份）。
 pub(super) fn message_key(message: &AgentMessage) -> String {
@@ -182,6 +187,85 @@ pub(super) fn apply_session_request_policy(
         wrap_on_payload_with_cache_breakpoints(options, plan.cache);
     }
     Ok(())
+}
+
+/// 会话的 `cacheRetention` 设置 → 本次请求的 [`CacheRetention`]：`5m` → `Short`；`1h` → 支持长保留时 `Long`，否则 `None`；`auto` → 支持长保留且估算输入达到 [`AUTO_LONG_CACHE_MIN_INPUT_TOKENS`] 时 `Long`，否则 `None`。
+pub(super) fn session_cache_retention(
+    mode: CacheRetentionMode,
+    model: &Model,
+    context: &TranscriptContext,
+) -> Option<CacheRetention> {
+    let input_tokens = estimate_input_tokens(context);
+    session_cache_retention_for_tokens(mode, model, input_tokens)
+}
+
+/// 同 [`session_cache_retention`]，入参是已算好的输入 token 估算；`/status` 的缓存保留阈值也走这一份。
+pub(crate) fn session_cache_retention_for_tokens(
+    mode: CacheRetentionMode,
+    model: &Model,
+    input_tokens: u64,
+) -> Option<CacheRetention> {
+    match mode {
+        CacheRetentionMode::FiveMinutes => Some(CacheRetention::Short),
+        CacheRetentionMode::OneHour => {
+            supports_long_cache_retention(model).then_some(CacheRetention::Long)
+        }
+        CacheRetentionMode::Auto => (supports_long_cache_retention(model)
+            && input_tokens >= AUTO_LONG_CACHE_MIN_INPUT_TOKENS)
+            .then_some(CacheRetention::Long),
+    }
+}
+
+/// 本次请求实际生效的缓存保留时长：显式设置优先，否则按进程环境变量 `KIANA_CACHE_RETENTION=long` 与模型能力回落；只读进程环境变量，scoped `ProviderEnv` 里的同名变量读不到（显示口径的已知限制）。
+pub(crate) fn effective_cache_retention(
+    mode: CacheRetentionMode,
+    model: &Model,
+    input_tokens: u64,
+) -> CacheRetention {
+    if let Some(retention) = session_cache_retention_for_tokens(mode, model, input_tokens) {
+        return retention;
+    }
+    let env_long = get_provider_env_value("KIANA_CACHE_RETENTION", None);
+    if env_long.as_deref() == Some("long") && supports_long_cache_retention(model) {
+        CacheRetention::Long
+    } else {
+        CacheRetention::Short
+    }
+}
+
+/// 按请求路径 `estimate_input_tokens` 的口径估算当前会话的输入 token 数。
+pub(crate) fn cache_retention_input_tokens(session: &crate::AgentSession, model: &Model) -> u64 {
+    let context = AgentContext {
+        messages: session.messages(),
+        tools: Some(session.agent().tools()),
+    };
+    let transcript = project_transcript_for_model(model, transcript_for_context(&context));
+    estimate_input_tokens(&transcript)
+}
+
+/// `cacheRetention=auto` 的“长对话”估算输入下限（token）；与 `STALE_CACHE_MIN_CONTEXT_TOKENS` 同值 32k 但有意各自独立。
+pub(super) const AUTO_LONG_CACHE_MIN_INPUT_TOKENS: u64 = 32_000;
+
+/// 按会话的 `cacheRetention` 设置给请求选项补上 `cache_retention`（已有显式值时不覆盖）。
+pub(super) fn with_cache_retention(
+    options: Option<kiana_ai::types::SimpleStreamOptions>,
+    core: &Weak<Core>,
+    model: &kiana_ai::types::Model,
+    context: &kiana_ai::types::TranscriptContext,
+) -> Option<kiana_ai::types::SimpleStreamOptions> {
+    let Some(core) = core.upgrade() else {
+        return options;
+    };
+    let Some(retention) =
+        session_cache_retention(core.settings_manager.get_cache_retention(), model, context)
+    else {
+        return options;
+    };
+    let mut simple = options.unwrap_or_default();
+    if simple.base.cache_retention.is_none() {
+        simple.base.cache_retention = Some(retention);
+    }
+    Some(simple)
 }
 
 /// 组合 `onPayload` 与 cache 断点注入：先让调用方回调改写 payload，再在最终载荷上标记。

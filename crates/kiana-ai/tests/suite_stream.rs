@@ -1,3 +1,5 @@
+#[path = "support/api_anthropic_codex.rs"]
+mod api_anthropic_codex;
 mod common;
 #[allow(dead_code)]
 #[path = "common/credentials.rs"]
@@ -11,6 +13,7 @@ mod models_support;
 
 mod abort;
 mod cache_retention;
+mod cache_retention_providers;
 mod classifier_images_live;
 mod constrained_sampling;
 mod context_estimate;

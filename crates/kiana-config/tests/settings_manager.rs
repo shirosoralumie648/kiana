@@ -1630,13 +1630,11 @@ async fn records_write_failures_instead_of_throwing() {
 #[tokio::test]
 async fn persists_every_named_setter_and_reads_it_back() {
     use kiana_config::settings::schema::{
-        DoubleEscapeAction, SessionShareDestination, SteeringMode, TransportSetting,
-        TreeFilterMode, WarningSettings,
+        CacheRetentionMode, DoubleEscapeAction, SessionShareDestination, SteeringMode,
+        TransportSetting, TreeFilterMode, WarningSettings,
     };
-
     let dirs = TestDirs::new();
     let manager = dirs.manager();
-
     manager.set_last_changelog_version("1.4.0".to_string());
     manager.set_default_provider("anthropic".to_string());
     manager.set_default_model("claude-sonnet".to_string());
@@ -1659,6 +1657,7 @@ async fn persists_every_named_setter_and_reads_it_back() {
         .expect("valid retry parent");
     manager.set_hide_thinking_block(true);
     manager.set_show_cache_miss_notices(true);
+    manager.set_cache_retention(CacheRetentionMode::OneHour);
     manager.set_external_editor_command(Some("nvim --wait".to_string()));
     manager.set_shell_path(Some("/bin/zsh".to_string()));
     manager.set_quiet_startup(QuietStartup::Header);
@@ -1713,7 +1712,6 @@ async fn persists_every_named_setter_and_reads_it_back() {
         .set_http_idle_timeout_ms(45000.5)
         .expect("valid timeout");
     manager.flush().await;
-
     let saved = read_json(&dirs.global_settings_path());
     assert_eq!(saved["theme"], json!("dark"));
     assert_eq!(saved["steeringMode"], json!("all"));
@@ -1731,6 +1729,7 @@ async fn persists_every_named_setter_and_reads_it_back() {
     assert_eq!(saved["enableInstallTelemetry"], json!(false));
     assert_eq!(saved["warnings"], json!({ "anthropicExtraUsage": false }));
     assert!(saved["trackingId"].is_string());
+    assert_eq!(saved["cacheRetention"], json!("1h"));
 
     let reloaded = dirs.manager();
     assert_eq!(
@@ -1759,6 +1758,7 @@ async fn persists_every_named_setter_and_reads_it_back() {
     assert!(!reloaded.get_retry_enabled());
     assert!(reloaded.get_hide_thinking_block());
     assert!(reloaded.get_show_cache_miss_notices());
+    assert_eq!(reloaded.get_cache_retention(), CacheRetentionMode::OneHour);
     assert_eq!(reloaded.get_external_editor_command(), "nvim --wait");
     assert_eq!(reloaded.get_shell_path(), Some("/bin/zsh".to_string()));
     assert_eq!(reloaded.get_quiet_startup(), QuietStartup::Header);

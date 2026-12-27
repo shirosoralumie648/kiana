@@ -72,4 +72,16 @@ impl Ui {
         }
         before.push(t.ink(Blue, &clip(line.trim_end(), w)));
     }
+
+    /// `showCacheMissNotices` 打开时，把最近一次缓存未命中原因作为主动提示。
+    pub(crate) fn cache_miss_notice(&self) -> Option<String> {
+        if !self
+            .session
+            .settings_manager()
+            .get_show_cache_miss_notices()
+        {
+            return None;
+        }
+        readonly_commands::cache_miss_summary(&self.session)
+    }
 }

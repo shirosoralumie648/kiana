@@ -233,7 +233,7 @@ use tool_policy::{bridge_custom_tool_execute, wrap_registered_tools};
 
 use kiana_config::defaults::THINKING_LEVEL_OPTIONS;
 
-mod helpers;
+pub(crate) mod helpers;
 pub use helpers::{ExecuteBashOptions, stream_simple_stream_fn};
 use helpers::{
     ReplacementMessage, abort_scope_from_token, agent_message_text, apply_session_request_policy,
