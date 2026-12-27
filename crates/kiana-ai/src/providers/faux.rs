@@ -92,6 +92,7 @@ use crate::auth::types::{
 use crate::error::AiError;
 use crate::event_stream::{AssistantMessageEventStream, create_assistant_message_event_stream};
 use crate::models::{CreateProviderOptions, Provider, ProviderStreams, create_provider};
+use crate::providers::faux_text::assistant_content_to_text;
 use crate::types::{
     AnyModel, AssistantContentBlock, AssistantMessage, AssistantMessageEvent, AssistantRole,
     CacheRetention, ClientIdentity, DeferredCancelOptions, DeferredFetchOptions, DeferredHandle,
@@ -145,6 +146,7 @@ fn default_usage() -> Usage {
             total: 0.0,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 
@@ -1592,29 +1594,6 @@ fn user_block_to_text(block: &UserContentBlock) -> String {
     }
 }
 
-/// `assistantContentToText`：text 取正文、thinking 取思考内容、
-/// toolCall 取 `name:JSON.stringify(arguments)`，块之间用 `\n` 连接。
-///
-/// 序列化走 `kiana_json` 的 JS `JSON.stringify` 语义，保证 token 估算与 TS 同形。
-fn assistant_content_to_text(content: &[AssistantContentBlock]) -> String {
-    content
-        .iter()
-        .map(|block| match block {
-            AssistantContentBlock::Text(text) => text.text.clone(),
-            AssistantContentBlock::Thinking(thinking) => thinking.thinking.clone(),
-            AssistantContentBlock::ToolCall(tool_call) => format!(
-                "{}:{}",
-                tool_call.name,
-                js_object_stringify(
-                    &serde_json::to_value(&tool_call.arguments)
-                        .expect("tool arguments serialize to JSON")
-                )
-            ),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// `toolResultToText`：工具名 + 各内容块的文本，`\n` 连接。
 ///
 /// 复用 `content_to_text` 的单块形态，让图片也得到与用户消息一致的 `[image:...]` 占位。
@@ -1673,7 +1652,7 @@ fn tool_json(tool: &crate::types::Tool) -> String {
 }
 
 /// JS `JSON.stringify` 的等价实现：键顺序、转义与数字格式由 `kiana_json` 保证与 V8 一致。
-fn js_object_stringify(value: &Value) -> String {
+pub(super) fn js_object_stringify(value: &Value) -> String {
     kiana_json::js_object::stringify(value)
 }
 
@@ -1812,6 +1791,7 @@ fn with_usage_estimate(
             total: 0.0,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     };
     message
 }
@@ -2022,7 +2002,6 @@ async fn stream_with_deltas(
         push_aborted(stream, &partial);
         return Ok(());
     }
-
     let _ = stream.push(AssistantMessageEvent::Start {
         partial: partial_event(&partial),
     });
@@ -2169,6 +2148,7 @@ async fn stream_with_deltas(
                     partial: partial_event(&partial),
                 });
             }
+            _ => partial.content.push(block.clone()), // 服务端搜索与引用块原样放进 partial
         }
     }
 

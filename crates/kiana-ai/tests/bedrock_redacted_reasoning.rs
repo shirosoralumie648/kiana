@@ -104,6 +104,7 @@ async fn does_not_fail_the_stream_when_reasoning_arrives_as_redacted_content() {
             AssistantContentBlock::Thinking(_) => "thinking",
             AssistantContentBlock::Text(_) => "text",
             AssistantContentBlock::ToolCall(_) => "toolCall",
+            _ => "other",
         })
         .collect();
     assert_eq!(kinds, vec!["thinking", "text"]);

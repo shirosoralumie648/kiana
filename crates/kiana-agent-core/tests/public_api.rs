@@ -785,6 +785,7 @@ fn zero_usage() -> kiana_ai::types::Usage {
             total: 0.0,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 

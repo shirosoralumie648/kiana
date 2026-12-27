@@ -58,6 +58,7 @@
 
 // --- 子模块（顺序与 TS 目录一致）---
 pub mod anthropic_messages;
+mod anthropic_web_search;
 pub mod azure_openai_config;
 pub mod azure_openai_responses;
 pub mod bedrock_converse_stream;
@@ -74,6 +75,7 @@ pub mod google_vertex;
 mod hosted_request_id;
 pub mod input_projection;
 pub mod kiana_messages;
+mod kiana_messages_usage;
 pub mod lazy;
 pub mod llama_cpp_classify;
 pub mod mistral_conversations;
@@ -84,6 +86,7 @@ pub mod openai_decisions;
 pub mod openai_prompt_cache;
 pub mod openai_responses;
 pub mod openai_responses_shared;
+mod openai_web_search;
 pub mod openrouter_images;
 pub mod simple_options;
 pub mod system_one_shared;

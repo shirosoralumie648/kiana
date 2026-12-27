@@ -28,6 +28,7 @@ fn usage_with_cost(input: u64, output: u64, total_cost: f64) -> Usage {
             total: total_cost,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 

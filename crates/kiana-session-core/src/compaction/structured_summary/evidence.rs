@@ -74,6 +74,20 @@ pub(crate) fn media_handles(message: &AgentMessage, index: usize) -> Vec<String>
                         extend_json_handles(&mut references, call.arguments.values());
                     }
                     AssistantContentBlock::Thinking(_) => {}
+                    AssistantContentBlock::Citation(citation) => {
+                        references.extend(handles(&citation.url));
+                    }
+                    AssistantContentBlock::ServerToolUse(call) => {
+                        extend_json_handles(&mut references, call.input.values());
+                    }
+                    AssistantContentBlock::WebSearchToolResult(result) => {
+                        extend_json_handles(&mut references, std::iter::once(&result.content));
+                    }
+                    AssistantContentBlock::WebSearchCall(call) => {
+                        if let Some(action) = &call.action {
+                            extend_json_handles(&mut references, std::iter::once(action));
+                        }
+                    }
                 }
             }
         }

@@ -288,6 +288,8 @@ provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复�
 | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`、`AWS_CONTAINER_CREDENTIALS_FULL_URI`、`AWS_WEB_IDENTITY_TOKEN_FILE` | Amazon Bedrock ambient 凭据链 |
 | `ANTHROPIC_FEDERATION_RULE_ID`、`ANTHROPIC_ORGANIZATION_ID`、`ANTHROPIC_SERVICE_ACCOUNT_ID`、`ANTHROPIC_IDENTITY_TOKEN_FILE`、`ANTHROPIC_WORKSPACE_ID` | Anthropic workload identity federation；`FEDERATION_RULE_ID`、`ORGANIZATION_ID`、`IDENTITY_TOKEN_FILE` 必须同时非空，`SERVICE_ACCOUNT_ID` / `WORKSPACE_ID` 可选 |
 
+官方 `anthropic` 渠道（Anthropic Messages 接口）和官方 `openai` 渠道（Responses 接口）默认附带模型服务自带的联网搜索工具，`web.search` 配置了本地搜索引擎凭据或当前会话已有本地 `web_search` 工具时不附带；搜索词会发给对应的模型服务商，不经过本机搜索引擎和权限审批。其它渠道和其它厂商不附带，详见 [Web 工具指南](web.md#模型自带的联网搜索)。
+
 ### 渠道登录方式
 
 输入 `/login`，用渠道名筛选后按 Enter，或直接输入 `/login openai`。首次启动的「添加上游」里，选择 OpenAI 或 OpenRouter 也能直接登录。保留预设的名称、协议和服务地址时才显示账号按钮，修改后的私有网关需要自己的凭据。

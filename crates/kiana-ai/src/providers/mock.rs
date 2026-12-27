@@ -785,15 +785,9 @@ impl MockLlm {
         response: MockResponse,
         signal: Option<&CancellationToken>,
     ) {
-        let mut message = self.build_message(model, context, response);
+        let message = self.build_message(model, context, response);
         if signal.is_some_and(CancellationToken::is_cancelled) {
-            message.stop_reason = StopReason::Aborted;
-            message.error_message = Some("Request aborted".to_string());
-            let _ = stream.push(AssistantMessageEvent::Error {
-                reason: ErrorReason::Aborted,
-                error: Box::new(message.clone()),
-            });
-            stream.end(message);
+            abort_mock_stream(stream, message);
             return;
         }
         let reason = done_reason(message.stop_reason);
@@ -807,14 +801,7 @@ impl MockLlm {
         });
         for (index, block) in message.content.iter().enumerate() {
             if signal.is_some_and(CancellationToken::is_cancelled) {
-                let mut aborted = message.clone();
-                aborted.stop_reason = StopReason::Aborted;
-                aborted.error_message = Some("Request aborted".to_string());
-                let _ = stream.push(AssistantMessageEvent::Error {
-                    reason: ErrorReason::Aborted,
-                    error: Box::new(aborted.clone()),
-                });
-                stream.end(aborted);
+                abort_mock_stream(stream, message.clone());
                 return;
             }
             match block {
@@ -878,6 +865,7 @@ impl MockLlm {
                         partial: Box::new(partial.clone()),
                     });
                 }
+                _ => partial.content.push(block.clone()),
             }
         }
         if message.stop_reason == StopReason::Error {
@@ -1033,6 +1021,17 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 以取消错误结束 mock 事件流，供请求前与内容块之间的取消检查复用。
+fn abort_mock_stream(stream: &AssistantMessageEventStream, mut message: AssistantMessage) {
+    message.stop_reason = StopReason::Aborted;
+    message.error_message = Some("Request aborted".to_string());
+    let _ = stream.push(AssistantMessageEvent::Error {
+        reason: ErrorReason::Aborted,
+        error: Box::new(message.clone()),
+    });
+    stream.end(message);
 }
 
 fn done_reason(reason: StopReason) -> DoneReason {

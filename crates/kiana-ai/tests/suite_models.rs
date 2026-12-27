@@ -35,5 +35,6 @@ mod together_models;
 mod type_shapes;
 mod typesafe_system_one;
 mod validation;
+mod web_search_types;
 mod xhigh;
 mod zai_coding_plan_models;

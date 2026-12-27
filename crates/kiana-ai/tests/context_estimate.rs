@@ -20,6 +20,7 @@ fn create_usage(total_tokens: u64) -> Usage {
         reasoning: None,
         total_tokens,
         cost: UsageCost::default(),
+        web_search_requests: 0,
     }
 }
 

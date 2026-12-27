@@ -361,6 +361,7 @@ pub fn transform_messages_with(
                             transformed_content
                                 .push(AssistantContentBlock::ToolCall(normalized_tool_call));
                         }
+                        _ => transformed_content.push(block.clone()),
                     }
                 }
 

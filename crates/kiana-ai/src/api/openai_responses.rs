@@ -564,20 +564,22 @@ fn build_params(
         params.insert("service_tier".into(), Value::String(service_tier.into()));
     }
     // 只有顶层工具非空时才发 `tools`：Changes 级别下工具都在 input 的增量条目里，
-    // 这里自然为空。
-    if !transcript_tools.request_tools.is_empty() {
-        params.insert(
-            "tools".into(),
-            Value::Array(convert_responses_tools(
-                &transcript_tools.request_tools,
-                Some(&ConvertResponsesToolsOptions {
-                    strict: None,
-                    supports_strict_mode: Some(compat.supports_strict_mode),
-                    supports_openai_grammar_tools: Some(compat.supports_openai_grammar_tools),
-                    tool_search_result: false,
-                }),
-            )?),
-        );
+    // 这里自然为空。调用方显式开启 `webSearch`、当前是 OpenAI 官方 provider 且本地
+    // 没有 `web_search` 工具时，额外声明 Responses 服务端联网搜索工具；已有本地搜索
+    // 工具时不追加，保证同一请求只暴露一个搜索工具。
+    let mut request_tools = convert_responses_tools(
+        &transcript_tools.request_tools,
+        convert_options.tool_options.as_ref(),
+    )?;
+    crate::api::openai_web_search::append_server_web_search(
+        &mut request_tools,
+        model,
+        context,
+        &options.base.extra,
+        tool_support,
+    );
+    if !request_tools.is_empty() {
+        params.insert("tools".into(), Value::Array(request_tools));
     }
     if let Some(tool_choice) = &options.tool_choice {
         params.insert("tool_choice".into(), tool_choice.clone());
@@ -1118,7 +1120,13 @@ pub fn stream_simple(
         options.base.api_key.as_deref(),
     );
     // build_base_options leaves extra empty. Preserve the raw value for request-time validation.
-    for key in ["textVerbosity", "fastMode", "serviceTier"] {
+    for key in [
+        "textVerbosity",
+        "fastMode",
+        "serviceTier",
+        "webSearch",
+        "webSearchMaxUses",
+    ] {
         if let Some(value) = options.base.extra.get(key) {
             base.extra.insert(key.into(), value.clone());
         }

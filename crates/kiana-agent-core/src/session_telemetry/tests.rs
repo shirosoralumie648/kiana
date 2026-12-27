@@ -940,6 +940,7 @@ async fn gen_ai_usage_finish_reasons_reasoning_and_ttft_follow_conventions() {
                     total: 0.25,
                     ..UsageCost::default()
                 },
+                web_search_requests: 0,
             },
             cost_source: Some("canonical".into()),
             stop_reason: Some("toolUse".into()),

@@ -116,3 +116,17 @@ fn breakdown_includes_partial_usage_objects_with_nan_tokens() {
     assert_eq!(breakdown[0].cost, 0.2);
     assert!(breakdown[0].tokens.is_nan());
 }
+
+/// 服务端联网搜索次数在合并用量时同样累加，并饱和在 `u32::MAX`。
+#[test]
+fn combine_usage_adds_web_search_requests() {
+    let mut first = usage(1.0, None);
+    first.web_search_requests = 2;
+    let mut second = usage(1.0, None);
+    second.web_search_requests = u32::MAX;
+    assert_eq!(combine_usage(&first, &second).web_search_requests, u32::MAX);
+    assert_eq!(
+        combine_usage(&usage(1.0, None), &first).web_search_requests,
+        2
+    );
+}

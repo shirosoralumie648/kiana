@@ -69,6 +69,7 @@ pub mod bug_report;
 pub mod crash_log;
 pub mod diagnostics;
 mod directory_scan;
+mod estimate_text;
 pub mod footer_data_provider;
 pub mod index;
 pub mod internal_docs;

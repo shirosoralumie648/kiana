@@ -91,7 +91,7 @@ use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{HttpError, HttpRequest, HttpResponse, SharedHttpClient};
 use crate::models::provider::ProviderStreams;
-use crate::models::{calculate_cost, clamp_thinking_level, get_supported_thinking_levels};
+use crate::models::{clamp_thinking_level, get_supported_thinking_levels};
 use crate::request_policy::cache::{
     ANTHROPIC_MAX_CACHE_BREAKPOINTS, apply_payload, count_cache_breakpoints,
     count_payload_breakpoints,
@@ -121,6 +121,12 @@ use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
 use crate::utils::transcript::{get_current_tools, get_initial_system_message, resolve_transcript};
+
+use super::anthropic_web_search::{
+    WebSearchRound, apply_citations_delta, apply_input_json_delta, convert_assistant_search_block,
+    event_index, finish_content_block, forward_stream_extra, server_web_search_tool,
+    start_extra_block,
+};
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -267,25 +273,25 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
-fn obj<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn obj<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_object().and_then(|object| object.get(key))
 }
 
-fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     obj(value, key).and_then(Value::as_str)
 }
 
 /// `value == null` 或缺失 → `None`。
-fn non_null(value: Option<&Value>) -> Option<&Value> {
+pub(super) fn non_null(value: Option<&Value>) -> Option<&Value> {
     value.filter(|value| !value.is_null())
 }
 
-fn u64_field(value: &Value, key: &str) -> Option<u64> {
+pub(super) fn u64_field(value: &Value, key: &str) -> Option<u64> {
     obj(value, key).and_then(Value::as_u64)
 }
 
 /// JS 的 `value || 0`（这里只用于 token 计数：非数值/缺失 → 0）。
-fn token_count(value: Option<&Value>) -> u64 {
+pub(super) fn token_count(value: Option<&Value>) -> u64 {
     value
         .and_then(Value::as_f64)
         .filter(|number| number.is_finite() && *number > 0.0)
@@ -1869,6 +1875,8 @@ pub fn stream_simple(
     if let Some(value) = options.base.extra.get("fastMode") {
         base.extra.insert("fastMode".into(), value.clone());
     }
+    // 服务端联网搜索开关与次数来自 `web.search` 设置（经 StreamOptions.extra 透传）。
+    forward_stream_extra(&mut base.extra, &options.base.extra);
     let mut anthropic_options = AnthropicOptions::from_stream_options(base);
     let model_max_tokens_missing = model.max_tokens.is_none();
     let base_max_tokens_missing = anthropic_options.base.max_tokens.is_none();
@@ -2043,6 +2051,7 @@ fn zero_usage() -> Usage {
         reasoning: None,
         total_tokens: 0,
         cost: UsageCost::default(),
+        web_search_requests: 0,
     }
 }
 
@@ -2236,11 +2245,502 @@ async fn run_stream_inner(
 
     // 阶段 3：strict 工具降级循环。每轮重新 build_params（降级后 strict 被移除）；
     // `retry_provider_request` 只包住“建立响应”，拿到 2xx 之后的流错误不会触发重试。
+    // 外层循环处理 Anthropic `pause_turn`：把本轮已产生的 assistant 内容原样追加回
+    // 上下文后重新请求，直到拿到最终 stop reason 或达到续跑上限。
     let fast_mode = options.fast_mode == Some(true) && model_supports_fast_mode(model);
     let mut disable_preferred_strict_tools = false;
-    let mut retried_invalid_thinking = false;
-    let mut retry_context: Option<TranscriptContext> = None;
-    let response = loop {
+    let mut request_context = normalized_context.clone();
+    let mut round = WebSearchRound::default();
+    loop {
+        round.begin_round(output);
+        let mut retried_invalid_thinking = false;
+        let mut retry_context: Option<TranscriptContext> = None;
+        let response = loop {
+            if options
+                .base
+                .signal
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return Err(AiError::aborted("Request was aborted"));
+            }
+            let active_context = retry_context.as_ref().unwrap_or(&request_context);
+            let built = build_params(
+                model,
+                active_context,
+                options,
+                disable_preferred_strict_tools,
+            )?;
+            if let Some(level) = &built.provider_thinking_level {
+                output.provider_thinking_level = Some(level.clone());
+            }
+            let mut params = super::body_extensions::extend(built.params, model, &options.base);
+            if let Some(next) = apply_payload(&options.base, params.clone(), model, true).await {
+                let mut map = match next {
+                    Value::Object(map) => map,
+                    _ => Map::new(),
+                };
+                map.insert("stream".into(), Value::Bool(true));
+                params = Value::Object(map);
+            }
+            let total = count_payload_breakpoints(&params);
+            if total > ANTHROPIC_MAX_CACHE_BREAKPOINTS {
+                return Err(AiError::new(
+                    AiErrorKind::Request,
+                    format!(
+                        "Anthropic requests support at most {ANTHROPIC_MAX_CACHE_BREAKPOINTS} cache_control breakpoints; got {total}"
+                    ),
+                ));
+            }
+            let betas = params
+                .as_object()
+                .and_then(|params| params.get("betas"))
+                .and_then(Value::as_array)
+                .map(|betas| {
+                    betas
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                });
+            let last_error_slot = Arc::new(Mutex::new(None::<AnthropicApiError>));
+            // SDK 在每次请求的 `authHeaders()` 里取 token cache 的 token；federation 交换失败
+            // 抛的是 `WorkloadIdentityError`（没有 `status`/`headers` 字段），`retryProviderRequest`
+            // 视为非 provider 错误**立即抛出**，不进入重试。这里在任何 HTTP 尝试之前交换一次，
+            // 失败直接冒泡（token 由模块级缓存复用）。
+            let token_auth = match client.federation.as_ref() {
+                Some(federation) => Some(
+                    federation_access_token(
+                        &client.base_url,
+                        federation,
+                        &client.fetch,
+                        options.base.signal.as_ref(),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            let timeout_ms = if gateway_client.is_some() {
+                None
+            } else {
+                anthropic_request_timeout_ms(options.base.timeout_ms)
+            };
+            let signal = options.base.signal.clone();
+            let retry_options = ProviderRetryOptions {
+                max_retries: super::upstream_gateway::provider_retry_limit(&options.base)
+                    .map(u64::from),
+                max_retry_delay_ms: options.base.max_retry_delay_ms,
+                signal: signal.clone().map(crate::utils::abort::AbortScope::from),
+                no_retry_statuses: Vec::new(),
+                on_retry: options.base.on_retry.clone(),
+            };
+            let request_result = retry_provider_request(
+                || {
+                    let client = &client;
+                    let params = params.clone();
+                    let betas = betas.clone();
+                    let token_auth = token_auth.clone();
+                    let signal = signal.clone();
+                    let last_error_slot = last_error_slot.clone();
+                    async move {
+                        match create_message_response(
+                            client,
+                            &params,
+                            betas.as_deref(),
+                            fast_mode,
+                            token_auth.as_deref(),
+                            timeout_ms,
+                            signal.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(response) => Ok(response),
+                            Err(error) => {
+                                let provider_error = ProviderError {
+                                    message: error.message.clone(),
+                                    status: (error.status != 0).then_some(error.status),
+                                    header: error.header.clone(),
+                                };
+                                *last_error_slot
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                                Err(provider_error)
+                            }
+                        }
+                    }
+                },
+                retry_options,
+            )
+            .await;
+            match request_result {
+                Ok(response) => break response,
+                Err(error) => {
+                    let last_error = last_error_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    if options
+                        .base
+                        .signal
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                    {
+                        return Err(error);
+                    }
+                    let Some(last_error) = last_error else {
+                        return Err(error);
+                    };
+                    let Some(status) = (last_error.status != 0).then_some(last_error.status) else {
+                        return Err(error);
+                    };
+                    if status != 400
+                        || last_error.error_type.as_deref() != Some("invalid_request_error")
+                    {
+                        return Err(error);
+                    }
+                    // 只有“本次请求确实带了 strict:prefer 工具”，且命中三个已知容量限制子串
+                    // 时才降级；已降级过则跳过。
+                    if strict_tools_exceeded(
+                        disable_preferred_strict_tools,
+                        built.has_preferred_strict_tools,
+                        &last_error.message,
+                    ) {
+                        disable_preferred_strict_tools = true;
+                        append_assistant_message_diagnostic(
+                            output,
+                            create_assistant_message_diagnostic(
+                                "anthropic_strict_tools_fallback",
+                                &ThrownValue::Error(crate::types::DiagnosticErrorInfo {
+                                    name: Some("Error".into()),
+                                    message: last_error.message.clone(),
+                                    stack: None,
+                                    code: None,
+                                }),
+                                Some(indexmap::IndexMap::from([(
+                                    "reason".to_string(),
+                                    Value::String("strict_tool_limits_exceeded".into()),
+                                )])),
+                            ),
+                        );
+                        continue;
+                    }
+                    // 历史里的思考块或签名失效时剥掉后只重试一次，避免整段对话因为旧思考
+                    // 无法继续；已经剥过或没有可剥的内容则原样返回错误。
+                    if !retried_invalid_thinking
+                        && let Some(stripped) =
+                            invalid_thinking_retry(&request_context, &last_error.message, output)
+                    {
+                        retried_invalid_thinking = true;
+                        retry_context = Some(stripped);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        if let Some(on_response) = &options.base.on_response {
+            on_response(
+                crate::types::ProviderResponse {
+                    status: response.response.status,
+                    headers: headers_to_record(&response.response.headers),
+                },
+                model,
+            );
+        }
+        if round.is_first_round() {
+            let _ = stream.push(AssistantMessageEvent::Start {
+                partial: Box::new(output.clone()),
+            });
+        }
+
+        // 阶段 4：消费 SSE。Anthropic 的 block index 是服务端下标，`open_blocks` 把它映射到
+        // `output.content` 的下标（两者可能因被忽略的块而不一致）；tool_use 块额外持有增量
+        // JSON 解析器，`content_block_stop` 时才 finish 成参数对象。
+        let mut open_blocks: HashMap<i64, OpenBlock> = HashMap::new();
+        let mut reader = AnthropicSseReader::new(response.body, options.base.signal.clone());
+
+        while let Some(event) = reader.next_event().await? {
+            if let Some(callback) = &options.base.on_provider_stream_event {
+                callback(event.clone(), model);
+            }
+            match str_of(&event, "type").unwrap_or_default() {
+                // message_start：记录响应 id 与实际模型；实际模型与请求不同时，按
+                // allowedFallbackModels 中该模型的 cost 计价。usage 经 token_count 归一化
+                // （非数值/非正数/缺失 → 0），total_tokens 与 cost 都在本地重算。
+                "message_start" => {
+                    let message = obj(&event, "message").cloned().unwrap_or(Value::Null);
+                    if let Some(id) = str_of(&message, "id") {
+                        output.response_id = Some(id.to_string());
+                    }
+                    if let Some(transformations) = obj(&message, "input_transformations")
+                        && let Value::Array(transformations) = transformations
+                    {
+                        *input_transformations = Some(transformations.clone());
+                    }
+                    let response_model = str_of(&message, "model").map(str::to_string);
+                    if let Some(response_model) = &response_model
+                        && response_model != &model.id
+                    {
+                        output.response_model = Some(response_model.clone());
+                    }
+                    let fallback_cost = response_model.as_ref().and_then(|response_model| {
+                        if response_model == &model.id {
+                            return None;
+                        }
+                        allowed_fallback_models(model)
+                            .into_iter()
+                            .find(|fallback| {
+                                str_of(fallback, "provider") == Some(model.provider.as_str())
+                                    && str_of(fallback, "model") == Some(response_model.as_str())
+                            })
+                            .and_then(|fallback| obj(&fallback, "cost").cloned())
+                    });
+                    *usage_model = match (&fallback_cost, &response_model) {
+                        (Some(cost), Some(response_model)) => {
+                            let mut usage_model = model.clone();
+                            usage_model.id = response_model.clone();
+                            usage_model.cost = model_cost_from_json(cost);
+                            usage_model
+                        }
+                        _ => model.clone(),
+                    };
+                    let usage = obj(&message, "usage").cloned().unwrap_or(Value::Null);
+                    // pause_turn 续跑时每轮 usage 累加到总用量上。
+                    round.apply_message_start_usage(&usage, output, usage_model);
+                }
+                "content_block_start" => {
+                    let index = event_index(&event);
+                    let Some(content_block) = obj(&event, "content_block") else {
+                        continue;
+                    };
+                    let block_type = str_of(content_block, "type").unwrap_or_default();
+                    match block_type {
+                        // fallback 块出现在已有输出之后，说明服务端在输出中途换了模型，无法
+                        // 安全拼接，直接报错；出现在开头则跳过（后续内容来自 fallback 模型）。
+                        "fallback" => {
+                            if output.content.len() > round.round_start_content_len() {
+                                return Err(AiError::new(
+                                    AiErrorKind::Other,
+                                    "Anthropic performed an unsupported mid-output model fallback",
+                                ));
+                            }
+                            continue;
+                        }
+                        "text" => {
+                            output
+                                .content
+                                .push(AssistantContentBlock::Text(TextContent {
+                                    text: str_of(content_block, "text")
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    ..Default::default()
+                                }));
+                            let content_index = output.content.len() - 1;
+                            open_blocks.insert(
+                                index,
+                                OpenBlock {
+                                    content_index,
+                                    arguments: None,
+                                },
+                            );
+                            let _ = stream.push(AssistantMessageEvent::TextStart {
+                                content_index,
+                                partial: Box::new(output.clone()),
+                            });
+                        }
+                        "thinking" => {
+                            output
+                                .content
+                                .push(AssistantContentBlock::Thinking(ThinkingContent {
+                                    thinking: str_of(content_block, "thinking")
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    thinking_signature: Some(
+                                        str_of(content_block, "signature")
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                    ),
+                                    ..Default::default()
+                                }));
+                            let content_index = output.content.len() - 1;
+                            open_blocks.insert(
+                                index,
+                                OpenBlock {
+                                    content_index,
+                                    arguments: None,
+                                },
+                            );
+                            let _ = stream.push(AssistantMessageEvent::ThinkingStart {
+                                content_index,
+                                partial: Box::new(output.clone()),
+                            });
+                        }
+                        "redacted_thinking" => {
+                            output
+                                .content
+                                .push(AssistantContentBlock::Thinking(ThinkingContent {
+                                    thinking: "[Reasoning redacted]".into(),
+                                    thinking_signature: str_of(content_block, "data")
+                                        .map(str::to_string),
+                                    redacted: Some(true),
+                                    ..Default::default()
+                                }));
+                            let content_index = output.content.len() - 1;
+                            open_blocks.insert(
+                                index,
+                                OpenBlock {
+                                    content_index,
+                                    arguments: None,
+                                },
+                            );
+                            let _ = stream.push(AssistantMessageEvent::ThinkingStart {
+                                content_index,
+                                partial: Box::new(output.clone()),
+                            });
+                        }
+                        // Preserve the server's tool name, including its case.
+                        "tool_use" => {
+                            let name = str_of(content_block, "name").unwrap_or_default().to_owned();
+                            let arguments = match obj(content_block, "input") {
+                                Some(Value::Object(map)) => map
+                                    .iter()
+                                    .map(|(key, value)| (key.clone(), value.clone()))
+                                    .collect(),
+                                _ => JsonObject::new(),
+                            };
+                            output
+                                .content
+                                .push(AssistantContentBlock::ToolCall(ToolCall {
+                                    id: str_of(content_block, "id").unwrap_or_default().to_string(),
+                                    name,
+                                    arguments,
+                                    ..Default::default()
+                                }));
+                            let content_index = output.content.len() - 1;
+                            open_blocks.insert(
+                                index,
+                                OpenBlock {
+                                    content_index,
+                                    arguments: Some(ToolCallArgumentsStream::new()),
+                                },
+                            );
+                            let _ = stream.push(AssistantMessageEvent::ToolCallStart {
+                                content_index,
+                                partial: Box::new(output.clone()),
+                            });
+                        }
+                        // 服务端搜索块：只记录，不推本地工具事件。
+                        "server_tool_use" | "web_search_tool_result" => {
+                            start_extra_block(
+                                block_type,
+                                index,
+                                content_block,
+                                output,
+                                &mut open_blocks,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                // 只有已打开的块才处理（未知下标按 TS 的 `openBlock` 返回 undefined 处理，整条
+                // delta 被忽略）；按 block 类型追加内容并推对应 delta 事件。
+                "content_block_delta" => {
+                    let index = event_index(&event);
+                    let Some(delta) = obj(&event, "delta") else {
+                        continue;
+                    };
+                    let Some(open) = open_blocks.get_mut(&index) else {
+                        continue;
+                    };
+                    let content_index = open.content_index;
+                    match str_of(delta, "type").unwrap_or_default() {
+                        "text_delta" => {
+                            if let Some(AssistantContentBlock::Text(block)) =
+                                output.content.get_mut(content_index)
+                            {
+                                let text = str_of(delta, "text").unwrap_or_default();
+                                block.text.push_str(text);
+                                let _ = stream.push(AssistantMessageEvent::TextDelta {
+                                    content_index,
+                                    delta: text.to_string(),
+                                    partial: Box::new(output.clone()),
+                                });
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(AssistantContentBlock::Thinking(block)) =
+                                output.content.get_mut(content_index)
+                            {
+                                let thinking = str_of(delta, "thinking").unwrap_or_default();
+                                block.thinking.push_str(thinking);
+                                let _ = stream.push(AssistantMessageEvent::ThinkingDelta {
+                                    content_index,
+                                    delta: thinking.to_string(),
+                                    partial: Box::new(output.clone()),
+                                });
+                            }
+                        }
+                        "input_json_delta" => {
+                            let partial_json = str_of(delta, "partial_json").unwrap_or_default();
+                            apply_input_json_delta(partial_json, open, output, stream);
+                        }
+                        // 引用增量出现在文本块里：单独追加成 Citation 块，保留原始下标与密文。
+                        "citations_delta" => {
+                            apply_citations_delta(delta, output);
+                        }
+                        "signature_delta" => {
+                            if let Some(AssistantContentBlock::Thinking(block)) =
+                                output.content.get_mut(content_index)
+                            {
+                                let signature =
+                                    block.thinking_signature.get_or_insert_with(String::new);
+                                signature.push_str(str_of(delta, "signature").unwrap_or_default());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // 未登记的 index 直接忽略；tool_use 的参数在 stop 时才 finish（此时才最终确定
+                // 参数 JSON 是否完整），并推 ToolCallEnd。
+                "content_block_stop" => {
+                    let index = event_index(&event);
+                    let Some(open) = open_blocks.remove(&index) else {
+                        continue;
+                    };
+                    finish_content_block(open, output, stream);
+                }
+                // usage 只覆盖出现且非 null 的字段（复刻 TS 的字段非 null 才覆盖语义）；随后重算
+                // total_tokens 与 cost。OpenRouter 还会用上报的 cost 覆盖本地计价。
+                "message_delta" => {
+                    if let Some(transformations) = obj(&event, "input_transformations")
+                        && let Value::Array(transformations) = transformations
+                    {
+                        *input_transformations = Some(transformations.clone());
+                    }
+                    let delta = obj(&event, "delta").cloned().unwrap_or(Value::Null);
+                    if let Some(stop_reason) = str_of(&delta, "stop_reason") {
+                        output.raw_stop_reason = Some(stop_reason.to_string());
+                        let explanation = obj(&delta, "stop_details")
+                            .and_then(|details| str_of(details, "explanation"));
+                        let (mapped, error_message) = map_stop_reason(stop_reason, explanation)?;
+                        output.stop_reason = mapped;
+                        if let Some(error_message) = error_message {
+                            output.error_message = Some(error_message);
+                        }
+                    }
+                    let usage = obj(&event, "usage");
+                    round.apply_message_delta_usage(usage, output, usage_model);
+                    if is_open_router_model(&model.provider, &model.base_url)
+                        && let Some(usage) = usage
+                        && let Some(accounting) = open_router_usage_accounting(usage)
+                    {
+                        apply_open_router_reported_cost(&mut output.usage, &accounting);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if options
             .base
             .signal
@@ -2249,558 +2749,10 @@ async fn run_stream_inner(
         {
             return Err(AiError::aborted("Request was aborted"));
         }
-        let active_context = retry_context.as_ref().unwrap_or(normalized_context);
-        let built = build_params(
-            model,
-            active_context,
-            options,
-            disable_preferred_strict_tools,
-        )?;
-        if let Some(level) = &built.provider_thinking_level {
-            output.provider_thinking_level = Some(level.clone());
+        if round.finish_round(output, &mut request_context) {
+            continue;
         }
-        let mut params = super::body_extensions::extend(built.params, model, &options.base);
-        if let Some(next) = apply_payload(&options.base, params.clone(), model, true).await {
-            let mut map = match next {
-                Value::Object(map) => map,
-                _ => Map::new(),
-            };
-            map.insert("stream".into(), Value::Bool(true));
-            params = Value::Object(map);
-        }
-        let total = count_payload_breakpoints(&params);
-        if total > ANTHROPIC_MAX_CACHE_BREAKPOINTS {
-            return Err(AiError::new(
-                AiErrorKind::Request,
-                format!(
-                    "Anthropic requests support at most {ANTHROPIC_MAX_CACHE_BREAKPOINTS} cache_control breakpoints; got {total}"
-                ),
-            ));
-        }
-        let betas = params
-            .as_object()
-            .and_then(|params| params.get("betas"))
-            .and_then(Value::as_array)
-            .map(|betas| {
-                betas
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            });
-        let last_error_slot = Arc::new(Mutex::new(None::<AnthropicApiError>));
-        // SDK 在每次请求的 `authHeaders()` 里取 token cache 的 token；federation 交换失败
-        // 抛的是 `WorkloadIdentityError`（没有 `status`/`headers` 字段），`retryProviderRequest`
-        // 视为非 provider 错误**立即抛出**，不进入重试。这里在任何 HTTP 尝试之前交换一次，
-        // 失败直接冒泡（token 由模块级缓存复用）。
-        let token_auth = match client.federation.as_ref() {
-            Some(federation) => Some(
-                federation_access_token(
-                    &client.base_url,
-                    federation,
-                    &client.fetch,
-                    options.base.signal.as_ref(),
-                )
-                .await?,
-            ),
-            None => None,
-        };
-        let timeout_ms = if gateway_client.is_some() {
-            None
-        } else {
-            anthropic_request_timeout_ms(options.base.timeout_ms)
-        };
-        let signal = options.base.signal.clone();
-        let retry_options = ProviderRetryOptions {
-            max_retries: super::upstream_gateway::provider_retry_limit(&options.base)
-                .map(u64::from),
-            max_retry_delay_ms: options.base.max_retry_delay_ms,
-            signal: signal.clone().map(crate::utils::abort::AbortScope::from),
-            no_retry_statuses: Vec::new(),
-            on_retry: options.base.on_retry.clone(),
-        };
-        let request_result = retry_provider_request(
-            || {
-                let client = &client;
-                let params = params.clone();
-                let betas = betas.clone();
-                let token_auth = token_auth.clone();
-                let signal = signal.clone();
-                let last_error_slot = last_error_slot.clone();
-                async move {
-                    match create_message_response(
-                        client,
-                        &params,
-                        betas.as_deref(),
-                        fast_mode,
-                        token_auth.as_deref(),
-                        timeout_ms,
-                        signal.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(response) => Ok(response),
-                        Err(error) => {
-                            let provider_error = ProviderError {
-                                message: error.message.clone(),
-                                status: (error.status != 0).then_some(error.status),
-                                header: error.header.clone(),
-                            };
-                            *last_error_slot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
-                            Err(provider_error)
-                        }
-                    }
-                }
-            },
-            retry_options,
-        )
-        .await;
-        match request_result {
-            Ok(response) => break response,
-            Err(error) => {
-                let last_error = last_error_slot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                if options
-                    .base
-                    .signal
-                    .as_ref()
-                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-                {
-                    return Err(error);
-                }
-                let Some(last_error) = last_error else {
-                    return Err(error);
-                };
-                let Some(status) = (last_error.status != 0).then_some(last_error.status) else {
-                    return Err(error);
-                };
-                if status != 400
-                    || last_error.error_type.as_deref() != Some("invalid_request_error")
-                {
-                    return Err(error);
-                }
-                // 只有“本次请求确实带了 strict:prefer 工具”，且命中三个已知容量限制子串
-                // 时才降级；已降级过则跳过。
-                if strict_tools_exceeded(
-                    disable_preferred_strict_tools,
-                    built.has_preferred_strict_tools,
-                    &last_error.message,
-                ) {
-                    disable_preferred_strict_tools = true;
-                    append_assistant_message_diagnostic(
-                        output,
-                        create_assistant_message_diagnostic(
-                            "anthropic_strict_tools_fallback",
-                            &ThrownValue::Error(crate::types::DiagnosticErrorInfo {
-                                name: Some("Error".into()),
-                                message: last_error.message.clone(),
-                                stack: None,
-                                code: None,
-                            }),
-                            Some(indexmap::IndexMap::from([(
-                                "reason".to_string(),
-                                Value::String("strict_tool_limits_exceeded".into()),
-                            )])),
-                        ),
-                    );
-                    continue;
-                }
-                // 历史里的思考块或签名失效时剥掉后只重试一次，避免整段对话因为旧思考
-                // 无法继续；已经剥过或没有可剥的内容则原样返回错误。
-                if !retried_invalid_thinking
-                    && let Some(stripped) =
-                        invalid_thinking_retry(normalized_context, &last_error.message, output)
-                {
-                    retried_invalid_thinking = true;
-                    retry_context = Some(stripped);
-                    continue;
-                }
-                return Err(error);
-            }
-        }
-    };
-    if let Some(on_response) = &options.base.on_response {
-        on_response(
-            crate::types::ProviderResponse {
-                status: response.response.status,
-                headers: headers_to_record(&response.response.headers),
-            },
-            model,
-        );
-    }
-    let _ = stream.push(AssistantMessageEvent::Start {
-        partial: Box::new(output.clone()),
-    });
-
-    // 阶段 4：消费 SSE。Anthropic 的 block index 是服务端下标，`open_blocks` 把它映射到
-    // `output.content` 的下标（两者可能因被忽略的块而不一致）；tool_use 块额外持有增量
-    // JSON 解析器，`content_block_stop` 时才 finish 成参数对象。
-    let mut open_blocks: HashMap<i64, OpenBlock> = HashMap::new();
-    let mut reader = AnthropicSseReader::new(response.body, options.base.signal.clone());
-
-    while let Some(event) = reader.next_event().await? {
-        if let Some(callback) = &options.base.on_provider_stream_event {
-            callback(event.clone(), model);
-        }
-        match str_of(&event, "type").unwrap_or_default() {
-            // message_start：记录响应 id 与实际模型；实际模型与请求不同时，按
-            // allowedFallbackModels 中该模型的 cost 计价。usage 经 token_count 归一化
-            // （非数值/非正数/缺失 → 0），total_tokens 与 cost 都在本地重算。
-            "message_start" => {
-                let message = obj(&event, "message").cloned().unwrap_or(Value::Null);
-                if let Some(id) = str_of(&message, "id") {
-                    output.response_id = Some(id.to_string());
-                }
-                if let Some(transformations) = obj(&message, "input_transformations")
-                    && let Value::Array(transformations) = transformations
-                {
-                    *input_transformations = Some(transformations.clone());
-                }
-                let response_model = str_of(&message, "model").map(str::to_string);
-                if let Some(response_model) = &response_model
-                    && response_model != &model.id
-                {
-                    output.response_model = Some(response_model.clone());
-                }
-                let fallback_cost = response_model.as_ref().and_then(|response_model| {
-                    if response_model == &model.id {
-                        return None;
-                    }
-                    allowed_fallback_models(model)
-                        .into_iter()
-                        .find(|fallback| {
-                            str_of(fallback, "provider") == Some(model.provider.as_str())
-                                && str_of(fallback, "model") == Some(response_model.as_str())
-                        })
-                        .and_then(|fallback| obj(&fallback, "cost").cloned())
-                });
-                *usage_model = match (&fallback_cost, &response_model) {
-                    (Some(cost), Some(response_model)) => {
-                        let mut usage_model = model.clone();
-                        usage_model.id = response_model.clone();
-                        usage_model.cost = model_cost_from_json(cost);
-                        usage_model
-                    }
-                    _ => model.clone(),
-                };
-                let usage = obj(&message, "usage").cloned().unwrap_or(Value::Null);
-                output.usage.input = token_count(obj(&usage, "input_tokens"));
-                output.usage.output = token_count(obj(&usage, "output_tokens"));
-                output.usage.cache_read = token_count(obj(&usage, "cache_read_input_tokens"));
-                output.usage.cache_write = token_count(obj(&usage, "cache_creation_input_tokens"));
-                output.usage.cache_write1h =
-                    Some(token_count(obj(&usage, "cache_creation").and_then(
-                        |cache_creation| obj(cache_creation, "ephemeral_1h_input_tokens"),
-                    )));
-                output.usage.total_tokens = output.usage.input
-                    + output.usage.output
-                    + output.usage.cache_read
-                    + output.usage.cache_write;
-                calculate_cost(usage_model, &mut output.usage);
-            }
-            "content_block_start" => {
-                let index = u64_field(&event, "index").unwrap_or(0) as i64;
-                let Some(content_block) = obj(&event, "content_block") else {
-                    continue;
-                };
-                match str_of(content_block, "type").unwrap_or_default() {
-                    // fallback 块出现在已有输出之后，说明服务端在输出中途换了模型，无法
-                    // 安全拼接，直接报错；出现在开头则跳过（后续内容来自 fallback 模型）。
-                    "fallback" => {
-                        if !output.content.is_empty() {
-                            return Err(AiError::new(
-                                AiErrorKind::Other,
-                                "Anthropic performed an unsupported mid-output model fallback",
-                            ));
-                        }
-                        continue;
-                    }
-                    "text" => {
-                        output
-                            .content
-                            .push(AssistantContentBlock::Text(TextContent {
-                                text: str_of(content_block, "text")
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                ..Default::default()
-                            }));
-                        let content_index = output.content.len() - 1;
-                        open_blocks.insert(
-                            index,
-                            OpenBlock {
-                                content_index,
-                                arguments: None,
-                            },
-                        );
-                        let _ = stream.push(AssistantMessageEvent::TextStart {
-                            content_index,
-                            partial: Box::new(output.clone()),
-                        });
-                    }
-                    "thinking" => {
-                        output
-                            .content
-                            .push(AssistantContentBlock::Thinking(ThinkingContent {
-                                thinking: str_of(content_block, "thinking")
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                thinking_signature: Some(
-                                    str_of(content_block, "signature")
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                ),
-                                ..Default::default()
-                            }));
-                        let content_index = output.content.len() - 1;
-                        open_blocks.insert(
-                            index,
-                            OpenBlock {
-                                content_index,
-                                arguments: None,
-                            },
-                        );
-                        let _ = stream.push(AssistantMessageEvent::ThinkingStart {
-                            content_index,
-                            partial: Box::new(output.clone()),
-                        });
-                    }
-                    "redacted_thinking" => {
-                        output
-                            .content
-                            .push(AssistantContentBlock::Thinking(ThinkingContent {
-                                thinking: "[Reasoning redacted]".into(),
-                                thinking_signature: str_of(content_block, "data")
-                                    .map(str::to_string),
-                                redacted: Some(true),
-                                ..Default::default()
-                            }));
-                        let content_index = output.content.len() - 1;
-                        open_blocks.insert(
-                            index,
-                            OpenBlock {
-                                content_index,
-                                arguments: None,
-                            },
-                        );
-                        let _ = stream.push(AssistantMessageEvent::ThinkingStart {
-                            content_index,
-                            partial: Box::new(output.clone()),
-                        });
-                    }
-                    // Preserve the server's tool name, including its case.
-                    "tool_use" => {
-                        let name = str_of(content_block, "name").unwrap_or_default().to_owned();
-                        let arguments = match obj(content_block, "input") {
-                            Some(Value::Object(map)) => map
-                                .iter()
-                                .map(|(key, value)| (key.clone(), value.clone()))
-                                .collect(),
-                            _ => JsonObject::new(),
-                        };
-                        output
-                            .content
-                            .push(AssistantContentBlock::ToolCall(ToolCall {
-                                id: str_of(content_block, "id").unwrap_or_default().to_string(),
-                                name,
-                                arguments,
-                                ..Default::default()
-                            }));
-                        let content_index = output.content.len() - 1;
-                        open_blocks.insert(
-                            index,
-                            OpenBlock {
-                                content_index,
-                                arguments: Some(ToolCallArgumentsStream::new()),
-                            },
-                        );
-                        let _ = stream.push(AssistantMessageEvent::ToolCallStart {
-                            content_index,
-                            partial: Box::new(output.clone()),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            // 只有已打开的块才处理（未知下标按 TS 的 `openBlock` 返回 undefined 处理，整条
-            // delta 被忽略）；按 block 类型追加内容并推对应 delta 事件。
-            "content_block_delta" => {
-                let index = u64_field(&event, "index").unwrap_or(0) as i64;
-                let Some(delta) = obj(&event, "delta") else {
-                    continue;
-                };
-                let Some(open) = open_blocks.get_mut(&index) else {
-                    continue;
-                };
-                let content_index = open.content_index;
-                match str_of(delta, "type").unwrap_or_default() {
-                    "text_delta" => {
-                        if let Some(AssistantContentBlock::Text(block)) =
-                            output.content.get_mut(content_index)
-                        {
-                            let text = str_of(delta, "text").unwrap_or_default();
-                            block.text.push_str(text);
-                            let _ = stream.push(AssistantMessageEvent::TextDelta {
-                                content_index,
-                                delta: text.to_string(),
-                                partial: Box::new(output.clone()),
-                            });
-                        }
-                    }
-                    "thinking_delta" => {
-                        if let Some(AssistantContentBlock::Thinking(block)) =
-                            output.content.get_mut(content_index)
-                        {
-                            let thinking = str_of(delta, "thinking").unwrap_or_default();
-                            block.thinking.push_str(thinking);
-                            let _ = stream.push(AssistantMessageEvent::ThinkingDelta {
-                                content_index,
-                                delta: thinking.to_string(),
-                                partial: Box::new(output.clone()),
-                            });
-                        }
-                    }
-                    "input_json_delta" => {
-                        let partial_json = str_of(delta, "partial_json").unwrap_or_default();
-                        if let Some(AssistantContentBlock::ToolCall(block)) =
-                            output.content.get_mut(content_index)
-                            && let Some(arguments) = open.arguments.as_mut()
-                        {
-                            block.arguments = arguments.append(partial_json);
-                            let _ = stream.push(AssistantMessageEvent::ToolCallDelta {
-                                content_index,
-                                delta: partial_json.to_string(),
-                                partial: Box::new(output.clone()),
-                            });
-                        }
-                    }
-                    "signature_delta" => {
-                        if let Some(AssistantContentBlock::Thinking(block)) =
-                            output.content.get_mut(content_index)
-                        {
-                            let signature =
-                                block.thinking_signature.get_or_insert_with(String::new);
-                            signature.push_str(str_of(delta, "signature").unwrap_or_default());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // 未登记的 index 直接忽略；tool_use 的参数在 stop 时才 finish（此时才最终确定
-            // 参数 JSON 是否完整），并推 ToolCallEnd。
-            "content_block_stop" => {
-                let index = u64_field(&event, "index").unwrap_or(0) as i64;
-                let Some(open) = open_blocks.remove(&index) else {
-                    continue;
-                };
-                let content_index = open.content_index;
-                match output.content.get(content_index) {
-                    Some(AssistantContentBlock::Text(block)) => {
-                        let content = block.text.clone();
-                        let _ = stream.push(AssistantMessageEvent::TextEnd {
-                            content_index,
-                            content,
-                            partial: Box::new(output.clone()),
-                        });
-                    }
-                    Some(AssistantContentBlock::Thinking(block)) => {
-                        let content = block.thinking.clone();
-                        let _ = stream.push(AssistantMessageEvent::ThinkingEnd {
-                            content_index,
-                            content,
-                            partial: Box::new(output.clone()),
-                        });
-                    }
-                    Some(AssistantContentBlock::ToolCall(_)) => {
-                        if let Some(arguments) = open.arguments {
-                            let finish = arguments.finish();
-                            if let Some(AssistantContentBlock::ToolCall(block)) =
-                                output.content.get_mut(content_index)
-                            {
-                                block.arguments = finish.arguments;
-                                block.arguments_error = finish.arguments_error;
-                                let tool_call = block.clone();
-                                let _ = stream.push(AssistantMessageEvent::ToolCallEnd {
-                                    content_index,
-                                    tool_call,
-                                    partial: Box::new(output.clone()),
-                                });
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
-            // usage 只覆盖出现且非 null 的字段（复刻 TS 的字段非 null 才覆盖语义）；随后重算
-            // total_tokens 与 cost。OpenRouter 还会用上报的 cost 覆盖本地计价。
-            "message_delta" => {
-                if let Some(transformations) = obj(&event, "input_transformations")
-                    && let Value::Array(transformations) = transformations
-                {
-                    *input_transformations = Some(transformations.clone());
-                }
-                let delta = obj(&event, "delta").cloned().unwrap_or(Value::Null);
-                if let Some(stop_reason) = str_of(&delta, "stop_reason") {
-                    output.raw_stop_reason = Some(stop_reason.to_string());
-                    let explanation = obj(&delta, "stop_details")
-                        .and_then(|details| str_of(details, "explanation"));
-                    let (mapped, error_message) = map_stop_reason(stop_reason, explanation)?;
-                    output.stop_reason = mapped;
-                    if let Some(error_message) = error_message {
-                        output.error_message = Some(error_message);
-                    }
-                }
-                let usage = obj(&event, "usage").cloned().unwrap_or(Value::Null);
-                if obj(&event, "usage").is_some() {
-                    if let Some(value) = non_null(obj(&usage, "input_tokens")) {
-                        output.usage.input = token_count(Some(value));
-                    }
-                    if let Some(value) = non_null(obj(&usage, "output_tokens")) {
-                        output.usage.output = token_count(Some(value));
-                    }
-                    if let Some(value) = non_null(obj(&usage, "cache_read_input_tokens")) {
-                        output.usage.cache_read = token_count(Some(value));
-                    }
-                    if let Some(value) = non_null(obj(&usage, "cache_creation_input_tokens")) {
-                        output.usage.cache_write = token_count(Some(value));
-                    }
-                    if let Some(value) = obj(&usage, "cache_creation").and_then(|cache_creation| {
-                        non_null(obj(cache_creation, "ephemeral_1h_input_tokens"))
-                    }) {
-                        output.usage.cache_write1h = Some(token_count(Some(value)));
-                    }
-                    if let Some(value) = obj(&usage, "output_tokens_details")
-                        .and_then(|details| non_null(obj(details, "thinking_tokens")))
-                    {
-                        output.usage.reasoning = Some(token_count(Some(value)));
-                    }
-                }
-                output.usage.total_tokens = output.usage.input
-                    + output.usage.output
-                    + output.usage.cache_read
-                    + output.usage.cache_write;
-                calculate_cost(usage_model, &mut output.usage);
-                if is_open_router_model(&model.provider, &model.base_url)
-                    && let Some(usage) = obj(&event, "usage")
-                    && let Some(accounting) = open_router_usage_accounting(usage)
-                {
-                    apply_open_router_reported_cost(&mut output.usage, &accounting);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if options
-        .base
-        .signal
-        .as_ref()
-        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-    {
-        return Err(AiError::aborted("Request was aborted"));
+        break;
     }
     // 阶段 5：收尾校验。提前取消、缺少 stop_reason、或 stop_reason 本身是 error/aborted
     // 都视为失败，由 `run_stream` 统一转成 error 事件。
@@ -2871,9 +2823,9 @@ async fn run_stream_inner(
 ///
 /// 记录它在 `output.content` 里的下标（与 Anthropic 的 block index 不同），以及仅 tool_use
 /// 才有的增量 JSON 解析器。
-struct OpenBlock {
-    content_index: usize,
-    arguments: Option<ToolCallArgumentsStream>,
+pub(super) struct OpenBlock {
+    pub(super) content_index: usize,
+    pub(super) arguments: Option<ToolCallArgumentsStream>,
 }
 
 /// 把 `compat.allowedFallbackModels[].cost` 的 JSON 还原成 [`crate::types::ModelCost`]。
@@ -3332,6 +3284,15 @@ fn convert_messages(
                                 ),
                             );
                             blocks.push(Value::Object(item));
+                        }
+                        // 服务端搜索块原样回放；引用和 OpenAI 搜索条目不需要回放。
+                        AssistantContentBlock::ServerToolUse(_)
+                        | AssistantContentBlock::WebSearchToolResult(_)
+                        | AssistantContentBlock::Citation(_)
+                        | AssistantContentBlock::WebSearchCall(_) => {
+                            if let Some(block) = convert_assistant_search_block(block) {
+                                blocks.push(block);
+                            }
                         }
                     }
                 }
@@ -3820,18 +3781,26 @@ fn build_params(
         .flatten();
     // 原生工具变更模式下 tools 只发初始工具（后续增删走 system 消息里的 tool_addition/
     // tool_removal），并追加占位工具；否则发当前完整工具列表。
+    let server_web_search = server_web_search_tool(model, context, options);
     if native_tool_changes {
         let mut tools = convert_tool_definitions(&initial_tools, tool_cache_control)?;
         tools.push(deferred_tool_placeholder());
+        if let Some(server_tool) = server_web_search {
+            tools.push(server_tool);
+        }
         push(&mut params, "tools", Value::Array(tools));
     } else {
         let tools = crate::cache_engineering::tools_for_request(&context.0.messages);
-        if !tools.is_empty() {
-            push(
-                &mut params,
-                "tools",
-                Value::Array(convert_tool_definitions(&tools, tool_cache_control)?),
-            );
+        if !tools.is_empty() || server_web_search.is_some() {
+            let mut definitions = if tools.is_empty() {
+                Vec::new()
+            } else {
+                convert_tool_definitions(&tools, tool_cache_control)?
+            };
+            if let Some(server_tool) = server_web_search {
+                definitions.push(server_tool);
+            }
+            push(&mut params, "tools", Value::Array(definitions));
         }
     }
 
@@ -3972,7 +3941,8 @@ fn deferred_tool_placeholder() -> Value {
 ///
 /// 未知 stop reason 返回错误而不是静默忽略；`refusal`/`sensitive` 映射为 `Error` 并附错误
 /// 消息（`refusal` 的 explanation 为空字符串时回落到固定文案）；`pause_turn`/`stop_sequence`
-/// 视为正常 `Stop`。
+/// 视为正常 `Stop`。`pause_turn` 的自动续跑由 `run_stream_inner` 根据
+/// `output.raw_stop_reason` 判断并重新请求，这里只负责映射。
 #[allow(clippy::result_large_err)]
 fn map_stop_reason(
     reason: &str,

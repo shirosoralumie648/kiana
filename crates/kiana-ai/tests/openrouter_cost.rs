@@ -23,6 +23,7 @@ fn usage(total: f64) -> Usage {
             total,
             total_from_provider: None,
         },
+        web_search_requests: 0,
     }
 }
 

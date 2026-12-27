@@ -76,3 +76,12 @@ KIANA_SEARXNG_URL=http://127.0.0.1:8080 kiana --app agent
 | Brave | `braveApiKey` | `BRAVE_API_KEY` |
 | Google CSE（两项必需） | `googleCseApiKey`、`googleCseCx` | `GOOGLE_CSE_API_KEY`、`GOOGLE_CSE_CX` |
 | Bing | `bingApiKey` | `BING_API_KEY` |
+
+### 模型自带的联网搜索
+
+使用官方 `anthropic` 渠道（Anthropic Messages 接口）或官方 `openai` 渠道（Responses 接口）时，Kiana 会在请求里附带模型服务自带的联网搜索工具，由模型服务自己搜索并返回结果和引用。搜索在模型服务那边执行，不经过本机搜索引擎、网络权限审批或域名过滤；搜索词和结果会发给该模型服务商。搜索次数记录在本次响应的 `usage.webSearchRequests`，本机费用计算目前只按 token 计，不含搜索费用。
+
+- 同一时间只给模型一个搜索工具：当前会话已经提供本地 `web_search` 工具时，请求不再附带服务端搜索工具；在 `web.search` 里配置了本地搜索引擎凭据时也不会自动开启服务端搜索。
+- Claude 的服务端工具是 `web_search_20250305`，`max_uses` 取 `web.search.maxUses`（默认 8）。OpenAI 的服务端工具是 `web_search`，没有次数参数。
+- Claude 返回 `pause_turn` 时自动把已经产生的助手内容接在对话后面继续请求，最多自动续跑 8 次；同一轮里模型还调用了本地工具时，先停下来执行本地工具。
+- 搜索过程（`server_tool_use`、`web_search_tool_result`、`web_search_call`）和引用（`url_citation`、`web_search_result_location`）会作为内容块保存在助手消息里，历史回放会把搜索块或搜索调用带回给模型。其它渠道和其它厂商暂不附带服务端搜索工具。

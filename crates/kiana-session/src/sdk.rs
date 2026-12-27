@@ -1228,6 +1228,22 @@ fn cache_context_is_current(
             .all(|(index, message)| current_messages.get(index) == Some(message))
 }
 
+/// 是否在 `web.search` 里配置了 Kiana 本地搜索引擎的凭据（Brave、Bing 或成对的 Google CSE）。
+fn local_web_search_configured(settings_manager: &SettingsManager) -> bool {
+    let Some(search) = settings_manager
+        .get_settings()
+        .web
+        .and_then(|web| web.search)
+    else {
+        return false;
+    };
+    let non_empty =
+        |value: &Option<String>| value.as_deref().is_some_and(|text| !text.trim().is_empty());
+    non_empty(&search.brave_api_key)
+        || non_empty(&search.bing_api_key)
+        || (non_empty(&search.google_cse_api_key) && non_empty(&search.google_cse_cx))
+}
+
 /// `buildRequestOptions(options = {})`。
 ///
 /// TS: `sdk.ts#buildRequestOptions`。`getClientIdentity` **每次请求**读取（telemetry 立即生效）。
@@ -1287,6 +1303,31 @@ fn build_request_options(
             "textVerbosity".into(),
             Value::String(verbosity.as_str().into()),
         );
+    }
+    // 模型自带的联网搜索：只对官方 Anthropic Messages / OpenAI Responses 开启。
+    // 用户已经配置了 Kiana 本地搜索引擎的 key 时不启用，避免同一请求出现两个搜索工具；
+    // 适配器还会检查上下文中是否已挂载本地 `web_search` 工具。请求里显式给出的
+    // `webSearch` / `webSearchMaxUses` 优先于设置。
+    if !base.base.extra.contains_key("webSearch")
+        && matches!(model.provider.as_str(), "anthropic" | "openai")
+        && !local_web_search_configured(settings_manager)
+    {
+        base.base
+            .extra
+            .insert("webSearch".into(), Value::Bool(true));
+    }
+    if base.base.extra.get("webSearch") == Some(&Value::Bool(true))
+        && !base.base.extra.contains_key("webSearchMaxUses")
+        && let Some(max_uses) = settings_manager
+            .get_settings()
+            .web
+            .and_then(|web| web.search)
+            .and_then(|search| search.max_uses)
+            .filter(|limit| *limit > 0)
+    {
+        base.base
+            .extra
+            .insert("webSearchMaxUses".into(), Value::Number(max_uses.into()));
     }
     base.base.identity = Some(get_client_identity(settings_manager));
     Ok(kiana_ai::models::ModelsSimpleStreamOptions {

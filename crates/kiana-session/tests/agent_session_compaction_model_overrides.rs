@@ -85,6 +85,7 @@ fn seed_history(harness: &Harness, total_tokens: u64) -> String {
             reasoning: None,
             total_tokens,
             cost: UsageCost::default(),
+            web_search_requests: 0,
         };
         harness.append_session_message(AgentMessage::Standard(Message::Assistant(assistant)));
     }

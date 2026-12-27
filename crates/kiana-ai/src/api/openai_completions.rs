@@ -2091,6 +2091,7 @@ fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
             input + output_tokens + cache_read_tokens + cache_write_tokens,
         ),
         cost: UsageCost::default(),
+        web_search_requests: 0,
     };
     calculate_cost(model, &mut usage);
     if is_open_router_model(&model.provider, &model.base_url) {

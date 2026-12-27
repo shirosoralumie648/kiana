@@ -138,6 +138,7 @@ pub mod stats;
 pub mod stats_cache;
 pub mod usage_summary;
 pub mod usage_totals;
+mod usage_totals_combine;
 pub mod virtual_models;
 pub mod work_protocol;
 

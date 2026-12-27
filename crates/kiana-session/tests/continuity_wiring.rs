@@ -32,6 +32,7 @@ fn usage() -> Usage {
         reasoning: None,
         total_tokens: 2,
         cost: UsageCost::default(),
+        web_search_requests: 0,
     }
 }
 

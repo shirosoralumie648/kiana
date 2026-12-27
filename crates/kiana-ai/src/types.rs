@@ -460,16 +460,25 @@ pub enum ToolCallKind {
     ToolCall,
 }
 
-/// assistant 消息的内容块联合：`TextContent | ThinkingContent | ToolCall`。
+pub use crate::types_web_search::*;
+
+/// assistant 消息的内容块联合：`TextContent | ThinkingContent | ToolCall`，以及
+/// 服务端搜索与引用块（[`ServerToolUse`] / [`WebSearchToolResult`] / [`WebSearchCall`] /
+/// [`Citation`]）。
 ///
-/// 使用 `untagged`：三个变体靠各自的固定 `type` 判别值区分，JSON 与 TS 的普通联合一致。
-/// 反序列化按声明顺序尝试，未知 `type` 会令整个联合失败（没有兜底变体）。
+/// 使用 `untagged`：各变体靠各自的固定 `type` 判别值区分，JSON 与 TS 的普通联合一致。
+/// 反序列化按声明顺序尝试；旧数据只有前三个变体，照常解码。服务端搜索块追加在末尾，
+/// 不影响已有类型的匹配。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AssistantContentBlock {
     Text(TextContent),
     Thinking(ThinkingContent),
     ToolCall(ToolCall),
+    ServerToolUse(ServerToolUse),
+    WebSearchToolResult(WebSearchToolResult),
+    WebSearchCall(WebSearchCall),
+    Citation(Citation),
 }
 
 /// user 消息与 toolResult 的内容块联合：`TextContent | ImageContent`。
@@ -566,6 +575,15 @@ pub struct Usage {
     pub total_tokens: u64,
     /// 本调用费用明细。
     pub cost: UsageCost,
+    /// provider 服务端联网搜索的执行次数（Anthropic `server_tool_use.web_search_requests`、
+    /// OpenAI Responses `tool_usage.web_search.num_requests`）。0 时省略，旧会话照常解码。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub web_search_requests: u32,
+}
+
+/// serde 跳过默认的 0 值。
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// `StopReason`。

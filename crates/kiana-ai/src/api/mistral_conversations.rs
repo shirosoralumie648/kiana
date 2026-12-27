@@ -1232,6 +1232,7 @@ pub fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Valu
                             entry.insert("index".into(), Value::from(0));
                             tool_calls.push(Value::Object(entry));
                         }
+                        _ => {}
                     }
                 }
                 // `prefix` 是 Mistral 的 assistant 消息字段，会恒定写出（TS 的

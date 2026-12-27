@@ -70,6 +70,7 @@ pub fn normalize_reasoning_for_model_switch(messages: &mut [Message], model: &Mo
                 }
                 true
             }
+            _ => true,
         });
     }
 }
