@@ -102,6 +102,7 @@ kiana doctor
 | [Fleet 交接中的代码定位清单](fleet-localization.md) | 从搜索与读取回执生成候选位置，供接手成员核对源码和版本。 |
 | [团队文字步骤的必需输入](team-required-inputs.md) | 声明步骤依赖的数据范围、版本和字段，查看阻塞与超时。 |
 | [团队文字交付的证据与交接](team-evidence.md) | 追查合稿采用了哪些材料及版本，核对尚未解决的冲突。 |
+| [团队文字步骤的资料写作](team-evidence.md#资料写作) | 用 `[team-source]` 先选要点再起草，段落跳回原文并按版本重核。 |
 | [关注前置验收](work-ticket-watch.md) | 关注排队工单，在前置验收通过后复核派工。 |
 | [Work 返工交接](work-rework-handoff.md) | 查看待处理验收条件、旧测试证据以及需要重查的结果。 |
 | [Work 执行历史和并排比较](work-run-history.md) | 按运行回查工具记录、证据原件与终态对照。 |

@@ -1,5 +1,4 @@
 use super::*;
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -11,7 +10,6 @@ pub enum Phase {
     Failed,
     Cancelled,
 }
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -22,7 +20,6 @@ pub enum Status {
     Failed,
     Cancelled,
 }
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Delivery {
@@ -38,7 +35,6 @@ pub struct Delivery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
 }
-
 impl Delivery {
     pub fn content(&self) -> &str {
         self.edited.as_deref().unwrap_or(&self.text)
@@ -109,6 +105,8 @@ pub struct Run {
     pub paused: bool,
     #[serde(default, skip_serializing_if = "agreement::Ledger::is_empty")]
     pub(super) agreement: agreement::Ledger,
+    #[serde(default, skip_serializing_if = "source_writing::Ledger::is_empty")]
+    pub(super) source_writing: source_writing::Ledger,
 }
 
 impl Run {
@@ -155,7 +153,9 @@ impl Run {
                     .iter()
                     .any(|s| s.id == *id && s.phase == Phase::Done)
             })
-            && (self.required_inputs_ready(i) && self.agreement_ready(i))
+            && (self.required_inputs_ready(i)
+                && self.agreement_ready(i)
+                && self.source_writing_ready(i))
     }
 
     pub(super) fn role(&self, i: usize) -> Result<&Role> {
@@ -192,6 +192,7 @@ impl Run {
             source.validate(self)?;
         }
         agreement::validate_ledger(self)?;
+        source_writing::validate_ledger(self)?;
         ensure(
             definition::slug(&self.id)
                 && text(&self.goal, 8192)
@@ -273,10 +274,8 @@ impl Board {
     }
 
     pub(super) fn run_mut(&mut self, id: &str) -> Result<&mut Run> {
-        self.runs
-            .iter_mut()
-            .find(|t| t.id == id)
-            .ok_or_else(|| "未找到当前任务。".to_owned())
+        let hit = self.runs.iter_mut().find(|t| t.id == id);
+        hit.ok_or_else(|| "未找到当前任务。".to_owned())
     }
 
     pub(super) fn empty(profile: String) -> Self {
@@ -433,6 +432,7 @@ impl Board {
                 }
                 required_inputs::add_view(r, o);
                 agreement::add_view(r, o);
+                source_writing::add_view(r, self.team(&r.team).ok(), o);
                 o.insert("status".into(), json!(r.status()));
                 o.insert(
                     "handoffs".into(),

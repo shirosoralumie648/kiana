@@ -18,6 +18,9 @@ impl Ui {
             self.form = Some(Form::assign(self.team()?, &id, "")?);
             return Ok(());
         }
+        if id.starts_with("source:") && matches!(self.page, Page::Run(_)) {
+            return self.source_action(k, &id);
+        }
         match self.page.clone() {
             Page::Teams if k == "p" => self.go(Page::Staff(PlanningScope::Create)),
             Page::Teams if k == "m" => self.form = Some(Form::flat()),

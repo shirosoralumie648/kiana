@@ -80,6 +80,7 @@ enum Edit {
     SiteAnswer,
     Reissue(String),
     Confirm(Box<Action>),
+    SourceText(String, String, String),
 }
 
 #[derive(Clone)]
@@ -142,6 +143,19 @@ impl Form {
         );
         result.revision = Some(ui.board.revision);
         result
+    }
+    pub(super) fn source_text(run: &str, step: &str, point: Option<&str>, text: &str) -> Self {
+        Self::new(
+            if point.is_some() {
+                "改写要点"
+            } else {
+                "新增无出处观点"
+            },
+            "改写只改这条要点的文字，不改它的来源和引文；确认后会要求重新确认。",
+            vec![Field::text("要点文字", text)],
+            Edit::SourceText(run.into(), step.into(), point.unwrap_or_default().into()),
+            None,
+        )
     }
     fn get(&self, i: usize) -> String {
         self.fields[i].input.text.trim().to_owned()
@@ -239,6 +253,20 @@ impl Form {
                 run: run.clone(),
                 step: step.clone(),
                 feedback: get(0),
+            }),
+            Edit::SourceText(run, step, point) => Ok(if point.is_empty() {
+                Action::SourceAdd {
+                    run: run.clone(),
+                    step: step.clone(),
+                    text: get(0),
+                }
+            } else {
+                Action::SourceRewrite {
+                    run: run.clone(),
+                    step: step.clone(),
+                    point: point.clone(),
+                    text: get(0),
+                }
             }),
             _ => {
                 let mut t = team.take().ok_or("请先选择团队。")?;
