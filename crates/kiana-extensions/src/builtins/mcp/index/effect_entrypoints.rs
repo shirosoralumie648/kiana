@@ -30,6 +30,22 @@ pub(super) fn read_resolver(state: &SharedState, server: &str) -> ResolveRead {
     })
 }
 
+/// 写合同冲突后重读用的解析器：只要求同服务器、已注册且未隐藏，不要求 readOnlyHint。
+pub(super) fn write_read_resolver(state: &SharedState, server: &str) -> ResolveRead {
+    let state_for_read = Arc::downgrade(state);
+    let server_for_read = server.to_owned();
+    Arc::new(move |raw: &str| {
+        let state = state_for_read.upgrade()?;
+        let guard = lock(&state);
+        guard.registered_tools.iter().find_map(|(name, entry)| {
+            (entry.catalog.server == server_for_read
+                && entry.catalog.tool.name == raw
+                && entry.catalog.exposure != McpExposure::Hidden)
+                .then(|| name.clone())
+        })
+    })
+}
+
 pub(super) fn recovery_resolver(state: &SharedState, server: &str) -> RecoveryEntrypoint {
     let state_for_recovery = Arc::downgrade(state);
     let server_name = server.to_owned();

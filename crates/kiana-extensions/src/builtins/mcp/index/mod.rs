@@ -49,6 +49,7 @@ mod server_status;
 mod state_helpers;
 mod text;
 mod tool_catalog;
+mod tool_definition;
 mod tool_registration;
 
 pub use crate::builtins::mcp::modern::{McpSamplingError, McpSamplingFn};
@@ -272,6 +273,8 @@ struct State {
     /// Host tool name → original server and wire name. Retired names stay reserved.
     tool_owners: HashMap<String, (String, String)>,
     effect_trackers: HashMap<String, super::tools::effects::Effects>,
+    /// 当前会话的写合同读取回执与指标（只在内存，不落盘）。
+    write_receipts: super::tools::write_contract::WriteReceipts,
     mcp_recovery_command_registered: bool,
     /// Latest published catalog in normalized server/tool order.
     registered_tools: IndexMap<String, tool_registration::RegisteredTool>,
@@ -324,6 +327,7 @@ impl State {
             requests: None,
             tool_owners: HashMap::new(),
             effect_trackers: HashMap::new(),
+            write_receipts: super::tools::write_contract::WriteReceipts::default(),
             mcp_recovery_command_registered: false,
             registered_tools: IndexMap::new(),
             resource_tools_exposure: None,

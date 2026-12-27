@@ -182,6 +182,7 @@ pub(super) async fn session_start(
         guard.settings_env = settings_env;
         guard.model_registry = Some(ctx.model_registry().clone());
         guard.reset_request_session(&ctx, options, &local.lifetime);
+        guard.write_receipts.clear();
         guard.configured_entries = loaded.servers.clone();
     }
     let (registered, overridden_notes) = registered_servers(&local.api(), state);
