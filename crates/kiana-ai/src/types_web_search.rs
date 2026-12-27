@@ -10,7 +10,7 @@ use crate::types::{JsonObject, JsonValue};
 
 /// `ServerToolUse`：provider 服务端执行的工具调用（Anthropic `server_tool_use`）。
 ///
-/// 例如模型自带的联网搜索在服务端发起 `web_search` 调用。它和本地 [`ToolCall`]
+/// 例如模型自带的联网搜索在服务端发起 `web_search` 调用。它和本地 [`crate::types::ToolCall`]
 /// 分开保存：上层不会把它当成本地工具去执行，只会原样回放给 provider。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

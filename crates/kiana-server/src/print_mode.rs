@@ -73,7 +73,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -838,6 +838,9 @@ struct SharedState {
     external_permission_handler: Option<Arc<dyn ExternalPermissionHandler>>,
     /// 信号路径已开始（finally 不再 flush）。
     signal_triggered: AtomicBool,
+    /// 信号路径的退出码（143/129/130）：`request_abort` 让主流程提前结束时，
+    /// `finish` 必须返回它而不是主流程算出的 1/0（与信号任务里的 `process::exit` 一致）。
+    signal_exit_code: AtomicI32,
     /// `session.subscribe` 的退订句柄。
     unsubscribe: Mutex<Option<AgentSessionUnsubscribe>>,
     /// agent 级背压订阅的退订句柄；rebind 时先退订旧订阅再建新的（字段与
@@ -1349,16 +1352,26 @@ impl PrintRun {
     }
 
     pub(crate) async fn finish(self, exit: Result<i32, String>) -> i32 {
-        let exit_code = exit.unwrap_or_else(|message| {
-            self.errors.write_line(&message);
-            1
-        });
+        // 信号处理器已经接管退出：`request_abort` 会让主流程提前结束，退出码必须和
+        // 信号处理器一致（143/129/130），不能返回主流程算出的 1/0；也不写错误行、不 flush。
+        let signal_exit = self
+            .shared
+            .signal_triggered
+            .load(Ordering::SeqCst)
+            .then(|| self.shared.signal_exit_code.load(Ordering::SeqCst));
+        let exit_code = match signal_exit {
+            Some(code) => code,
+            None => exit.unwrap_or_else(|message| {
+                self.errors.write_line(&message);
+                1
+            }),
+        };
         // 移除信号处理器后释放会话。信号路径不刷新 stdout。
         for cleanup in self.signal_cleanups {
             cleanup();
         }
         dispose_runtime(&self.host, &self.shared).await;
-        if !self.shared.signal_triggered.load(Ordering::SeqCst) {
+        if signal_exit.is_none() {
             self.io.flush().await;
         }
         exit_code
@@ -2230,6 +2243,8 @@ async fn run_signal_shutdown(
     shared: Arc<SharedState>,
     signal: PrintSignal,
 ) -> i32 {
+    let exit_code = print_signal_exit_code(signal);
+    shared.signal_exit_code.store(exit_code, Ordering::SeqCst);
     shared.signal_triggered.store(true, Ordering::SeqCst);
     let session = host.session();
     session.request_abort();
@@ -2244,7 +2259,7 @@ async fn run_signal_shutdown(
     if !print_signal_skips_flush(signal) {
         io.flush().await;
     }
-    print_signal_exit_code(signal)
+    exit_code
 }
 
 /// `disposeRuntime()`：幂等；先退订（避免 dispose 期间继续写协议），再 dispose。
