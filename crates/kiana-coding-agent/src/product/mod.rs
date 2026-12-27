@@ -4,7 +4,6 @@ mod queue;
 mod session;
 use kiana_session::AgentSession;
 
-use std::backtrace::Backtrace;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,11 +11,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::Output;
 use kiana_config::settings::{FingerprintExpectation, SettingsManager, SettingsScope};
 use kiana_core::config::{get_agent_dir, is_offline_mode_nonempty, parse_bool_str};
-use kiana_telemetry::product_events::{Command, FrameId, MAX_STACK, ProductEvent as Event};
-use sha2::{Digest, Sha256};
+use kiana_telemetry::product_events::{
+    Command, FrameId, MAX_STACK, ProductEvent as Event, valid_build_id,
+};
 
 const KEY: &str = "telemetry.product";
 const USAGE: &str = "kiana telemetry show | clear\nkiana config set telemetry.product true|false";
+/// 正式版由发布流水线用 `KIANA_BUILD_ID` 编译期注入，和 Release 附件里的符号包一一对应。
+const BUILD_ID: Option<&str> = match option_env!("KIANA_BUILD_ID") {
+    Some(value) if !value.is_empty() => Some(value),
+    _ => None,
+};
 static CRASH_REPORTING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) async fn start(session: &AgentSession, legacy: bool) -> session::Observer {
@@ -189,28 +194,125 @@ pub(crate) fn crash() {
     }
     let dir = get_agent_dir();
     if queue::permitted(&dir) {
-        let stack = frame_ids(&Backtrace::force_capture().to_string());
-        queue::record(&dir, vec![Event::Crash { stack }]);
+        queue::record(&dir, vec![crash_event(BUILD_ID, captured_frames())]);
     }
 }
 
-fn frame_ids(trace: &str) -> Vec<FrameId> {
-    trace
-        .lines()
-        .filter_map(|line| {
-            let (index, name) = line.trim().split_once(": ")?;
-            index.parse::<u32>().ok()?;
-            let name = name.trim();
-            if name.is_empty() || name.contains(['/', '\\']) || name.starts_with("0x") {
-                return None;
-            }
-            let hash = Sha256::digest(name.as_bytes());
-            let mut id = [0; 8];
-            id.copy_from_slice(&hash[..8]);
-            Some(FrameId(id))
+fn crash_event(build_id: Option<&str>, stack: Vec<FrameId>) -> Event {
+    Event::Crash {
+        stack,
+        build_id: build_id.filter(|id| valid_build_id(id)).map(str::to_owned),
+    }
+}
+
+/// 只保留主模块里的帧，并把运行时地址换算成相对主模块加载基址的偏移。
+fn frame_from_address(address: usize, module_base: usize, main_base: usize) -> Option<FrameId> {
+    if module_base == 0 || module_base != main_base || address < module_base {
+        return None;
+    }
+    Some(FrameId::from_offset((address - module_base) as u64))
+}
+
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+fn captured_frames() -> Vec<FrameId> {
+    let mut addresses = [std::ptr::null_mut::<libc::c_void>(); MAX_STACK];
+    // SAFETY: backtrace 只写入我们提供的、长度正确的数组。
+    let count = unsafe { libc::backtrace(addresses.as_mut_ptr(), addresses.len() as i32) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let anchor = captured_frames as *const () as *const libc::c_void;
+    let Some(main_base) = module_base(anchor) else {
+        return Vec::new();
+    };
+    addresses[..count as usize]
+        .iter()
+        .filter_map(|&address| {
+            let base = module_base(address.cast_const())?;
+            frame_from_address(address as usize, base, main_base)
         })
         .take(MAX_STACK)
         .collect()
+}
+
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+fn module_base(address: *const libc::c_void) -> Option<usize> {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: address 是本进程里的一个地址，dladdr 只读它并填写 info。
+    let found = unsafe { libc::dladdr(address, &mut info) };
+    if found == 0 || info.dli_fbase.is_null() {
+        return None;
+    }
+    Some(info.dli_fbase as usize)
+}
+
+#[cfg(windows)]
+fn captured_frames() -> Vec<FrameId> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            back_trace: *mut *mut std::ffi::c_void,
+            back_trace_hash: *mut u32,
+        ) -> u16;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut std::ffi::c_void;
+        fn GetModuleHandleExW(
+            flags: u32,
+            address: *const u16,
+            module: *mut *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    const FROM_ADDRESS: u32 = 0x0000_0004;
+    const UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+
+    let mut addresses = [std::ptr::null_mut::<std::ffi::c_void>(); MAX_STACK];
+    // SAFETY: RtlCaptureStackBackTrace 只写入我们提供的、长度正确的数组。
+    let count = unsafe {
+        RtlCaptureStackBackTrace(
+            0,
+            MAX_STACK as u32,
+            addresses.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: 传 null 取主模块句柄，不触碰任何指针。
+    let main_base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    if main_base == 0 {
+        return Vec::new();
+    }
+    addresses[..count as usize]
+        .iter()
+        .filter_map(|&address| {
+            let mut module = std::ptr::null_mut();
+            // SAFETY: address 是本进程里的一个地址，GetModuleHandleExW 按它查所属模块。
+            let ok = unsafe {
+                GetModuleHandleExW(
+                    FROM_ADDRESS | UNCHANGED_REFCOUNT,
+                    address as *const u16,
+                    &mut module,
+                )
+            };
+            if ok == 0 || module as usize != main_base {
+                return None;
+            }
+            frame_from_address(address as usize, main_base, main_base)
+        })
+        .take(MAX_STACK)
+        .collect()
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_env = "gnu"),
+    target_os = "macos",
+    windows
+)))]
+fn captured_frames() -> Vec<FrameId> {
+    Vec::new()
 }
 
 pub(crate) async fn flush() {

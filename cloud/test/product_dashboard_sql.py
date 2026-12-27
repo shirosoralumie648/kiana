@@ -18,6 +18,12 @@ source = (cloud / "src/service/telemetry/dashboard.rs").read_text()
 query = re.search(r'"(WITH grouped.*?LIMIT 1000)"', source, re.S).group(1)
 rows = db.execute(query, (20, 21, 5)).fetchall()
 assert sorted((row[1], row[3]) for row in rows) == [("1.2.3", 6), ("other", 6)]
+crash = {"event": "crash", "stack": ["0123456789abcdef"]}
+for dims in (dict(crash, buildId="v1-a"), dict(crash, buildId="v1-b"), crash):
+    db.execute("INSERT INTO product_events VALUES (?,?,?,?,0)", (21, json.dumps(dims), 5, 5))
+crash_rows = [row for row in db.execute(query, (20, 21, 5)).fetchall() if row[0] == "crash"]
+assert len(crash_rows) == 3 and len({row[2] for row in crash_rows}) == 3
+assert all(row[7] == 1 for row in crash_rows)
 db.execute("DELETE FROM product_events WHERE day<?", (21,))
 assert db.execute("SELECT min(day) FROM product_events").fetchone() == (21,)
 print("Synthetic UTC boundary, low-volume category suppression, and retention passed.")
