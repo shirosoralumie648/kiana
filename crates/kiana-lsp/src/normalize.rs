@@ -2,26 +2,37 @@
 
 mod messages;
 mod symbol_position;
+mod wire;
 pub(crate) use messages::operation_name;
 pub use symbol_position::resolve_symbol_position;
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::LspError;
+use wire::*;
+
 /// Supported language-server operations with typed response normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LspOperation {
+    /// textDocument/definition：跳到定义位置。
     GoToDefinition,
+    /// textDocument/references：查找所有引用。
     FindReferences,
+    /// textDocument/hover：读取悬停信息。
     Hover,
+    /// textDocument/documentSymbol：列出文档内符号。
     DocumentSymbol,
+    /// workspace/symbol：在工作区范围搜索符号。
     WorkspaceSymbol,
+    /// textDocument/implementation：找实现位置。
     GoToImplementation,
+    /// textDocument/prepareCallHierarchy：准备调用层次项。
     PrepareCallHierarchy,
+    /// callHierarchy/incomingCalls：查入站调用。
     IncomingCalls,
+    /// callHierarchy/outgoingCalls：查出站调用。
     OutgoingCalls,
 }
 
@@ -70,37 +81,52 @@ pub(crate) fn decode_locations(value: Value) -> serde_json::Result<Vec<Location>
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum LspResponse {
+    /// 定义、引用或实现位置列表。
     Locations(Vec<Location>),
+    /// 悬停信息；服务器没有可给的内容时为 `None`。
     Hover(Option<Hover>),
+    /// 文档符号树。
     DocumentSymbols(Vec<DocumentSymbol>),
+    /// 工作区符号列表。
     WorkspaceSymbols(Vec<SymbolInformation>),
+    /// 可继续查询调用关系的层次项。
     CallHierarchyItems(Vec<CallHierarchyItem>),
+    /// 入站调用列表。
     IncomingCalls(Vec<IncomingCall>),
+    /// 出站调用列表。
     OutgoingCalls(Vec<OutgoingCall>),
 }
-/// LSP coordinates stay zero-based and use the server's character encoding.
+/// LSP 坐标：行号从 0 起算、按换行符划分，与字符编码无关；`character` 按 UTF-16 码元计。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
+    /// 从 0 起算的行号，按换行符划分，与字符编码无关。
     pub line: u32,
+    /// 该行内的 UTF-16 码元偏移（从 0 起算）。
     pub character: u32,
 }
 /// A start-inclusive, end-exclusive LSP span measured in UTF-16 code units within each line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Range {
+    /// 范围的起点（含）。
     pub start: Position,
+    /// 范围的终点（不含）。
     pub end: Position,
 }
 /// A document URI and the source range it identifies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
+    /// 文档的 URI。
     pub uri: String,
+    /// 该 URI 里被指向的范围。
     pub range: Range,
 }
 
 /// Hover content together with the optional source range to highlight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hover {
+    /// 悬停内容块列表，按服务器给的顺序排列。
     pub contents: Vec<HoverContent>,
+    /// 要高亮的源范围；服务器没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
 }
@@ -109,27 +135,50 @@ pub struct Hover {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum HoverContent {
-    PlainText { value: String },
-    Markdown { value: String },
-    Code { language: String, value: String },
+    /// 纯文本悬停内容；来自服务器 `MarkupContent` 的 `kind: plaintext`。
+    PlainText {
+        /// 服务器返回的原样文本，不含 Markdown 标记。
+        value: String,
+    },
+    /// Markdown 悬停内容；来自 `MarkupContent`（`kind: markdown`）或 `MarkedString` 的字符串形式。
+    Markdown {
+        /// 服务器返回的 Markdown 源文本，原样保留。
+        value: String,
+    },
+    /// 带语言标记的代码块悬停内容。
+    Code {
+        /// 代码块的语言标识，如 `rust`。
+        language: String,
+        /// 代码块正文。
+        value: String,
+    },
 }
 
 /// A symbol declared in a document, with selection and enclosing ranges and optional children.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentSymbol {
+    /// 符号名。
     pub name: String,
+    /// LSP SymbolKind 的数值编码。
     pub kind: u32,
+    /// 附加说明；没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 所在容器的名字；没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_name: Option<String>,
+    /// 符号标签的数值编码。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<u32>,
+    /// 是否已弃用。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub deprecated: bool,
+    /// 符号所在的完整位置。
     pub location: Location,
+    /// 符号名的精确范围。
     pub selection_range: Range,
+    /// 嵌套的子符号。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Self>,
 }
@@ -138,15 +187,22 @@ pub struct DocumentSymbol {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolInformation<L = SymbolLocation> {
+    /// 符号名。
     pub name: String,
+    /// LSP SymbolKind 的数值编码。
     pub kind: u32,
+    /// 所在容器的名字；没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_name: Option<String>,
+    /// 符号标签的数值编码。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<u32>,
+    /// 是否已弃用。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deprecated: bool,
+    /// 符号的位置载荷，默认是 `SymbolLocation`。
     pub location: L,
+    /// 服务器附带的附加数据，供后续请求原样回传。
     #[serde(
         default,
         deserialize_with = "optional_data",
@@ -158,7 +214,9 @@ pub struct SymbolInformation<L = SymbolLocation> {
 /// The document URI and optional range returned for a symbol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolLocation {
+    /// 符号所在文档的 URI。
     pub uri: String,
+    /// 符号的范围；没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
 }
@@ -167,15 +225,23 @@ pub struct SymbolLocation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallHierarchyItem {
+    /// 调用层次项的名字。
     pub name: String,
+    /// LSP SymbolKind 的数值编码。
     pub kind: u32,
+    /// 符号标签的数值编码。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<u32>,
+    /// 附加说明；没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 该项所在文档的 URI。
     pub uri: String,
+    /// 该项覆盖的完整范围。
     pub range: Range,
+    /// 该项名字的精确范围。
     pub selection_range: Range,
+    /// 服务器附带的附加数据，后续调用要原样回传。
     #[serde(
         default,
         deserialize_with = "optional_data",
@@ -188,7 +254,9 @@ pub struct CallHierarchyItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IncomingCall {
+    /// 调用方对应的层次项。
     pub from: CallHierarchyItem,
+    /// 调用方发起调用的各个源范围。
     pub from_ranges: Vec<Range>,
 }
 
@@ -196,172 +264,10 @@ pub struct IncomingCall {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingCall {
+    /// 被调用方对应的层次项。
     pub to: CallHierarchyItem,
+    /// 从 `to` 被调用的各个源范围。
     pub from_ranges: Vec<Range>,
-}
-
-fn list<T: DeserializeOwned>(value: Value) -> serde_json::Result<Vec<T>> {
-    Ok(serde_json::from_value::<Option<Vec<T>>>(value)?.unwrap_or_default())
-}
-
-fn optional_data<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OneOrMany<T> {
-    One(T),
-    Many(Vec<T>),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WireLocation {
-    Location(Location),
-    Link(LocationLink),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LocationLink {
-    target_uri: String,
-    target_range: Range,
-    target_selection_range: Option<Range>,
-}
-
-impl From<WireLocation> for Location {
-    fn from(value: WireLocation) -> Self {
-        match value {
-            WireLocation::Location(location) => location,
-            WireLocation::Link(link) => Self {
-                uri: link.target_uri,
-                range: link.target_selection_range.unwrap_or(link.target_range),
-            },
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct WireHover {
-    contents: WireHoverContents,
-    range: Option<Range>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WireHoverContents {
-    Markup { kind: MarkupKind, value: String },
-    Marked(OneOrMany<MarkedString>),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum MarkupKind {
-    Plaintext,
-    Markdown,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum MarkedString {
-    Markdown(String),
-    Code { language: String, value: String },
-}
-
-impl From<MarkedString> for HoverContent {
-    fn from(value: MarkedString) -> Self {
-        match value {
-            MarkedString::Markdown(value) => Self::Markdown { value },
-            MarkedString::Code { language, value } => Self::Code { language, value },
-        }
-    }
-}
-
-impl From<WireHover> for Hover {
-    fn from(value: WireHover) -> Self {
-        let contents = match value.contents {
-            WireHoverContents::Markup { kind, value } => vec![match kind {
-                MarkupKind::Plaintext => HoverContent::PlainText { value },
-                MarkupKind::Markdown => HoverContent::Markdown { value },
-            }],
-            WireHoverContents::Marked(OneOrMany::One(item)) => vec![item.into()],
-            WireHoverContents::Marked(OneOrMany::Many(items)) => {
-                items.into_iter().map(Into::into).collect()
-            }
-        };
-        Self {
-            contents,
-            range: value.range,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WireDocumentSymbol {
-    Hierarchical(HierarchicalSymbol),
-    Flat(SymbolInformation<Location>),
-}
-
-impl WireDocumentSymbol {
-    fn normalize(self, document_uri: &str) -> DocumentSymbol {
-        match self {
-            Self::Hierarchical(symbol) => symbol.normalize(document_uri),
-            Self::Flat(symbol) => DocumentSymbol {
-                name: symbol.name,
-                kind: symbol.kind,
-                detail: None,
-                container_name: symbol.container_name,
-                tags: symbol.tags,
-                deprecated: symbol.deprecated,
-                selection_range: symbol.location.range,
-                location: symbol.location,
-                children: Vec::new(),
-            },
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HierarchicalSymbol {
-    name: String,
-    kind: u32,
-    detail: Option<String>,
-    #[serde(default)]
-    tags: Vec<u32>,
-    #[serde(default)]
-    deprecated: bool,
-    range: Range,
-    selection_range: Range,
-    #[serde(default)]
-    children: Vec<Self>,
-}
-
-impl HierarchicalSymbol {
-    fn normalize(self, document_uri: &str) -> DocumentSymbol {
-        DocumentSymbol {
-            name: self.name,
-            kind: self.kind,
-            detail: self.detail,
-            container_name: None,
-            tags: self.tags,
-            deprecated: self.deprecated,
-            location: Location {
-                uri: document_uri.to_owned(),
-                range: self.range,
-            },
-            selection_range: self.selection_range,
-            children: self
-                .children
-                .into_iter()
-                .map(|child| child.normalize(document_uri))
-                .collect(),
-        }
-    }
 }
 
 #[cfg(test)]

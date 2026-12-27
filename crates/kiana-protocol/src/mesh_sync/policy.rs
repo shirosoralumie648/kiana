@@ -6,10 +6,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryPrivacyTier {
+    /// 不接收任何遥测数据。
     Off,
+    /// 只接收崩溃诊断和用量计费两类必要数据。
     #[default]
     Essential,
+    /// 在 Essential 基础上加产品指标。
     Diagnostics,
+    /// 接收全部遥测管道，包括审计记录。
     Full,
 }
 
@@ -17,9 +21,13 @@ pub enum TelemetryPrivacyTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryPipeline {
+    /// 产品使用指标管道。
     ProductMetrics,
+    /// 崩溃诊断管道。
     CrashDiagnostics,
+    /// 用量计费管道。
     UsageBilling,
+    /// Agent 审计记录管道。
     AgentAudit,
 }
 
@@ -27,10 +35,14 @@ pub enum TelemetryPipeline {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SharingScope {
+    /// 只在当前设备内使用，不上传也不跨设备同步。
     #[default]
     PrivateDevice,
+    /// 允许在当前账号的已授权设备之间同步。
     AccountSync,
+    /// 允许在团队内共享。
     TeamShared,
+    /// 只在临时会话期间存在，会话结束即丢弃。
     EphemeralOnly,
 }
 
@@ -70,7 +82,9 @@ pub enum MemoryLayer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigLayer {
+    /// 可以离开本机的配置（跨设备同步）。
     PortableProfile,
+    /// 只属于本机、不可外传的配置。
     MachineLocal,
 }
 
@@ -122,7 +136,9 @@ pub fn classify_setting_key(key: &str) -> ConfigLayer {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct DeviceSyncConfig {
+    /// 允许哪些遥测管道接收数据。
     pub telemetry_privacy_tier: TelemetryPrivacyTier,
+    /// 配置可以在什么范围内共享；缺省只在本设备。
     pub sharing_scope: SharingScope,
 }
 
@@ -153,10 +169,13 @@ impl DeviceSyncConfig {
 /// An invalid device policy document.
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceSyncConfigError {
+    /// 策略文档不是合法 JSON 时的解析错误。
     #[error("invalid device sync JSON: {0}")]
     Json(#[from] kiana_json::ParseError),
+    /// 策略文档的顶层不是 JSON 对象。
     #[error("device sync config must be a JSON object")]
     ExpectedObject,
+    /// 策略字段的类型或取值不符合 `DeviceSyncConfig` 的约定。
     #[error("invalid device sync config: {0}")]
     Config(#[from] serde_json::Error),
 }

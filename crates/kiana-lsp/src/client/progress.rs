@@ -12,7 +12,9 @@ const MAX_PROGRESS_TOKENS: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ProgressToken {
+    /// 数字形式的进度令牌。
     Number(i64),
+    /// 字符串形式的进度令牌。
     String(String),
 }
 
@@ -30,10 +32,15 @@ impl ProgressToken {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkDoneProgress {
+    /// 这条工作进度的令牌，与服务器的 create 通知对应。
     pub token: ProgressToken,
+    /// 进度条标题。
     pub title: String,
+    /// 当前进度的补充说明；没给时为 `None`。
     pub message: Option<String>,
+    /// 完成百分比（0-100）；服务器没给时为 `None`。
     pub percentage: Option<u8>,
+    /// 这个工作项是否可取消。
     pub cancellable: bool,
 }
 

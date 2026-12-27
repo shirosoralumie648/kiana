@@ -12,13 +12,22 @@ pub enum ExtensionApiError {
     NotInitialized,
     /// 注册或调用的 schema 无效。
     #[error("invalid extension schema: {message}")]
-    InvalidSchema { message: String },
+    InvalidSchema {
+        /// schema 校验失败的原因说明。
+        message: String,
+    },
     /// 注册名称已被使用。
     #[error("extension registration already exists: {name}")]
-    DuplicateRegistration { name: String },
+    DuplicateRegistration {
+        /// 已被占用的注册名称。
+        name: String,
+    },
     /// 经宿主批准的能力不覆盖此操作。
     #[error("extension capability denied: {capability}")]
-    CapabilityDenied { capability: &'static str },
+    CapabilityDenied {
+        /// 缺少的宿主能力名。
+        capability: &'static str,
+    },
     /// JSON 编解码失败。
     #[error("extension JSON conversion failed: {0}")]
     Serialization(#[from] serde_json::Error),

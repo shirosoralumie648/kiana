@@ -8,6 +8,7 @@ mod progress;
 mod refactor;
 mod request;
 mod stderr;
+mod text_change;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,18 +37,11 @@ pub(crate) use progress::ProgressTracker;
 use progress::Registrations;
 pub use progress::{ProgressToken, WorkDoneProgress};
 pub use refactor::PrepareRenameResult;
+pub use text_change::TextDocumentChange;
 
 use crate::jsonrpc::{self, FrameError};
-use crate::normalize::{Position, Range};
+use crate::normalize::Position;
 use crate::{LspError, LspServerConfig, ProcessDiagnostics};
-
-/// Full or incremental UTF-16 document change matching LSP `TextDocumentContentChangeEvent`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-pub struct TextDocumentChange {
-    #[serde(default)]
-    pub range: Option<Range>,
-    pub text: String,
-}
 
 pub(in crate::client) fn apply_text_changes(buffer: &mut String, changes: &[TextDocumentChange]) {
     for change in changes {
@@ -120,7 +114,9 @@ type RpcResult = Result<Value, LspError>;
 /// An unsolicited JSON-RPC notification received from the language server.
 #[derive(Debug, Clone)]
 pub struct LspNotification {
+    /// 通知的 LSP 方法名。
     pub method: String,
+    /// 通知的原始参数 JSON。
     pub params: Value,
 }
 

@@ -21,10 +21,15 @@ use crate::{
 /// Kiana 为当前查询写出的协议消息。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProtocolEvent {
+    /// 会话头消息（`session` / `header` 类型），携带会话 ID。
     Header(Value),
+    /// 尚未强类型化的流事件 JSON。
     Event(Value),
+    /// 查询的终态结果对象。
     Result(ResultObject),
+    /// Kiana 发来、需要宿主回应的控制请求。
     ControlRequest(ControlRequest),
+    /// 宿主发回 Kiana 的控制响应。
     ControlResponse(ControlResponse),
 }
 
@@ -149,9 +154,13 @@ impl ResultObjectExt for ResultObject {
 /// 采用 headless 协议类型的查询事件。未来新增的流事件保留原始 JSON。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedProtocolEvent {
+    /// 已反序列化为强类型的流事件。
     Stream(StreamEvent),
+    /// 查询的终态结果对象。
     Result(ResultObject),
+    /// 需要宿主回应的控制请求。
     ControlRequest(ControlRequest),
+    /// 宿主发回的控制响应。
     ControlResponse(ControlResponse),
 }
 

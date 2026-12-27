@@ -110,10 +110,15 @@ impl JsonSchema for CiExitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultErrorCategory {
+    /// 用法或配置错误（对应退出码 2）。
     UsageOrConfigError,
+    /// 认证失败（对应退出码 3）。
     AuthError,
+    /// 权限被拒绝（对应退出码 4）。
     PermissionDenied,
+    /// 预算或时间耗尽（对应退出码 5）。
     BudgetOrTimeoutExceeded,
+    /// 被中断（对应退出码 130）。
     Interrupted,
     /// An execution failure without a more specific CI status.
     ExecutionError,

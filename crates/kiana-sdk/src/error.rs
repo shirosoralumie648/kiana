@@ -23,56 +23,77 @@ pub enum SdkError {
         executable.display()
     )]
     BinaryNotFound {
+        /// 启动失败的 Kiana 可执行文件路径，来自 `KianaOptions::executable`、`KIANA_BIN` 环境变量（默认值 `kiana` 时）或 PATH 解析；错误文本用它提示该改哪里。
         executable: PathBuf,
+        /// 导致找不到可执行文件的底层 I/O 错误，用来区分路径不存在还是权限不足。
         #[source]
         source: io::Error,
     },
     /// 启动子进程失败（如权限不足或目标非可执行文件）。
     #[error("Failed to spawn Kiana binary at '{}': {source}", executable.display())]
     Spawn {
+        /// 尝试启动的 Kiana 可执行文件路径，出错时与错误消息一起显示。
         executable: PathBuf,
+        /// `std::process::Command::spawn` 返回的 I/O 错误；权限不足或文件不可执行时看它。
         #[source]
         source: io::Error,
     },
     /// 启动前参数配置冲突或非法，或 CLI 因参数错误退出。
     #[error("Invalid Kiana configuration ({field}): {message}{}", format_suggestion(suggestion.as_deref()))]
     InvalidConfig {
+        /// 出错的配置项名称，便于直接定位到对应参数。
         field: String,
+        /// 配置为什么非法的说明，由 Kiana CLI 给出。
         message: String,
+        /// 可选的修正建议；CLI 没给建议时为 `None`，错误文本会省略这一段。
         suggestion: Option<String>,
     },
     /// 鉴权失败、凭据无效或当前无可用模型。
     #[error("Kiana authentication failed: {detail}")]
     AuthRequired {
+        /// 需要鉴权的服务方标识；上游没给出时为 `None`。
         provider: Option<String>,
+        /// 鉴权失败的详细说明，由 Kiana 子进程返回。
         detail: String,
+        /// 结构化错误信息（类型、重试提示等）；协议没带时为 `None`。
         error_info: Option<Box<ErrorInfo>>,
     },
     /// 权限、策略或沙箱拦截了操作。
     #[error("Kiana permission denied: {detail}")]
     PermissionDenied {
+        /// 权限被拒绝的详细说明。
         detail: String,
+        /// 逐条列出的拒绝记录，说明哪个操作被哪条策略拦下。
         denials: Vec<PermissionDenial>,
+        /// 可选的结构化错误信息；协议没带时为 `None`。
         error_info: Option<Box<ErrorInfo>>,
     },
     /// 预算（轮次/Token/费用/墙钟时间）或上游限流耗尽。
     #[error("Kiana budget or limit exceeded: {detail}")]
     BudgetExceeded {
+        /// 预算或限流耗尽的说明文字。
         detail: String,
+        /// 耗尽的预算明细；结果未附带预算数据时为 `None`。
         budget: Option<ResultBudget>,
+        /// 协议给出的停止原因；没有时为 `None`。
         stop_reason: Option<ProtocolStopReason>,
+        /// 可选的结构化错误信息；协议没带时为 `None`。
         error_info: Option<Box<ErrorInfo>>,
     },
     /// 查询返回了未能归入更细类别的失败结果对象。
     #[error("Kiana turn failed ({:?}): {detail}", result.subtype)]
     TurnFailed {
+        /// 失败结果的说明文字。
         detail: String,
+        /// 未能归入更细类别的原始结果对象，含 subtype 等字段。
         result: Box<ResultObject>,
     },
     /// 客户端与 Kiana 子进程的协议版本协商不兼容。
     #[error("Unsupported Kiana protocol version: {detail}")]
     UnsupportedProtocol {
+        /// 版本协商不兼容的细节，说明客户端与子进程各期待什么版本。
         detail: String,
+        /// 可选的结构化错误信息；协议没带时为 `None`。
         error_info: Option<Box<ErrorInfo>>,
     },
     /// 底层管道 I/O 错误。
@@ -83,7 +104,12 @@ pub enum SdkError {
     Protocol(String),
     /// Kiana 进程以未分类的非零退出码或信号异常退出。
     #[error("Kiana exited with code {code:?}. Stderr: {stderr}")]
-    Exit { code: Option<i32>, stderr: String },
+    Exit {
+        /// 进程退出码；被信号终止时为 `None`。
+        code: Option<i32>,
+        /// 进程退出时 stderr 的尾部输出，用于判断异常退出的原因。
+        stderr: String,
+    },
     /// 会话已关闭。
     #[error("Kiana session is closed")]
     Closed,

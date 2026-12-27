@@ -16,11 +16,15 @@ pub use kiana_protocol::mesh_sync::status::{
 
 /// Configuration state from the sync engine at the time of projection.
 pub struct ConfigSyncState<'a> {
+    /// 同步引擎给出的同步计划。
     pub plan: ConfigSyncPlan,
+    /// 设备级同步配置。
     pub policy: DeviceSyncConfig,
     /// Whether the selected peer is authenticated and trusted.
     pub trusted: bool,
+    /// 当前账户的配置信封；尚未同步时为 `None`。
     pub account: Option<&'a ConfigSyncEnvelope>,
+    /// 本机设置。
     pub device: &'a MachineLocalSettings,
     /// The outcome for the current account state, when available.
     pub last_merge: Option<&'a ConfigMergeOutcome>,

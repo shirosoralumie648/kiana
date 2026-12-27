@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! Kiana 轻量 Rust SDK：通过子进程的 `stream-json` 协议程序化驱动 `kiana` 二进制。
 //!
 //! # 快速开始（默认安全只读基线）

@@ -1,15 +1,17 @@
 //! Headless 结果对象的固定字段、键序与数字格式。
 
 mod exit_code;
+mod fields;
 mod schema;
 
 pub use exit_code::{CiExitCode, ResultErrorCategory};
 
+use fields::*;
 use schemars::JsonSchema;
 
 use schema::ResultObjectSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use crate::jsonl::serialize_json_line;
 use crate::{ProtocolError, ProtocolErrorCode, required_string};
@@ -18,9 +20,13 @@ use crate::{ProtocolError, ProtocolErrorCode, required_string};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultSubtype {
+    /// 调用正常结束。
     Success,
+    /// 执行过程中出现错误。
     ErrorDuringExecution,
+    /// 预算（回合、token、费用或时间）用完。
     ErrorBudget,
+    /// 结构化输出重试次数用尽。
     ErrorMaxStructuredOutputRetries,
 }
 
@@ -50,16 +56,27 @@ impl ResultSubtype {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ProtocolStopReason {
+    /// 还没有最终的停止原因（终态仍为 pending 时不能报告成功）。
     Pending,
+    /// 模型自然停止。
     Stop,
+    /// 达到输出长度上限。
     Length,
+    /// 模型请求调用工具。
     ToolUse,
+    /// 模型或上游报错。
     Error,
+    /// 调用被中止。
     Aborted,
+    /// 调用被推迟，稍后再处理。
     Deferred,
+    /// 达到回合上限。
     TurnCapped,
+    /// 达到 token 上限。
     TokenCapped,
+    /// 达到费用上限。
     CostCapped,
+    /// 达到时间上限。
     TimeCapped,
 }
 
@@ -219,9 +236,13 @@ impl PermissionDenial {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum BudgetKind {
+    /// 按回合数计量。
     Turn,
+    /// 按 token 数计量。
     Token,
+    /// 按美元费用计量。
     Cost,
+    /// 按毫秒墙钟时间计量。
     WallClock,
 }
 
@@ -285,15 +306,25 @@ impl ResultBudget {
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(with = "ResultObjectSchema")]
 pub struct ResultObject {
+    /// 终局结果子类型；`is_error` 必须与它一致。
     pub subtype: ResultSubtype,
+    /// 最终回答文本。
     pub result: String,
+    /// 这次调用所属的会话 ID。
     pub session_id: String,
+    /// 本次调用用掉的回合数。
     pub num_turns: u64,
+    /// 本次调用的总费用（美元）。
     pub total_cost_usd: f64,
+    /// 输入输出 token 与费用的用量明细。
     pub usage: ResultUsage,
+    /// 最后一次模型响应停止的原因。
     pub stop_reason: Option<ProtocolStopReason>,
+    /// 本次调用中被权限决定拦下的工具操作。
     pub permission_denials: Vec<PermissionDenial>,
+    /// 结构化输出；仅在成功终态且为对象或数组时才有值。
     pub structured_output: Option<Value>,
+    /// 预算耗尽时的限额与用量；只在 error_budget 子类型出现。
     pub budget: Option<ResultBudget>,
     /// Specific machine-readable cause of a failed invocation, when known.
     pub error_code: Option<ProtocolErrorCode>,
@@ -524,64 +555,5 @@ impl Serialize for ResultObject {
 impl<'de> Deserialize<'de> for ResultObject {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::from_json_value(&Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
-fn finite_number(value: f64) -> Value {
-    Value::Number(Number::from_f64(value).unwrap_or_else(|| Number::from(0)))
-}
-
-fn object_at<'a>(
-    value: Option<&'a Value>,
-    field: &'static str,
-) -> Result<&'a Map<String, Value>, ProtocolError> {
-    value
-        .and_then(Value::as_object)
-        .ok_or_else(|| ProtocolError::invalid_type(field, "an object", value))
-}
-
-fn required_number(object: &Map<String, Value>, key: &'static str) -> Result<f64, ProtocolError> {
-    let value = object.get(key);
-    value
-        .and_then(Value::as_f64)
-        .ok_or_else(|| ProtocolError::invalid_type(key, "a number", value))
-}
-
-fn optional_value<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
-    object.get(key).filter(|value| !value.is_null())
-}
-
-fn optional_field<'a, T: Deserialize<'a>>(
-    object: &'a Map<String, Value>,
-    field: &'static str,
-    expected: &'static str,
-) -> Result<Option<T>, ProtocolError> {
-    optional_value(object, field)
-        .map(|value| {
-            T::deserialize(value).map_err(|_| ProtocolError::UnexpectedFieldValue {
-                field: field.into(),
-                expected,
-            })
-        })
-        .transpose()
-}
-
-fn required_count(object: &Map<String, Value>, key: &'static str) -> Result<u64, ProtocolError> {
-    let value = object.get(key);
-    if let Some(count) = value.and_then(Value::as_u64) {
-        return Ok(count);
-    }
-    // JS 数字超过 2^53 时以浮点表示，u64 的最高端会舍入到 2^64。
-    let expected = "an unsigned 64-bit integer";
-    let count = value
-        .and_then(Value::as_f64)
-        .ok_or_else(|| ProtocolError::invalid_type(key, expected, value))?;
-    if count.fract() == 0.0 && (0.0..=u64::MAX as f64).contains(&count) {
-        Ok(count as u64)
-    } else {
-        Err(ProtocolError::UnexpectedFieldValue {
-            field: key.into(),
-            expected,
-        })
     }
 }
