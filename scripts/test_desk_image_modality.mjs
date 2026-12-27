@@ -876,7 +876,7 @@ seenBase64s.at(-1).includes(pngBase64), 'last vision call carries exact original
   assert.equal((await web.post('turn', { revision: view.revision, text: 'hello fail' })).status, 202);
   view = await web.idle();
   assert.ok(typeof view.problem === 'string' && view.problem.length > 0, JSON.stringify(view.problem));
-  assert.match(view.problem, /网络连接失败或超时/, view.problem);
+  assert.match(view.problem, /无法连接到模型服务/, view.problem);
   assert.doesNotMatch(view.problem, /请检查本机模型和会话|没有收到完整答复|DUMMY_SECRET|sk-/, view.problem);
   assert.equal(view.messages.length, beforeCount);
 

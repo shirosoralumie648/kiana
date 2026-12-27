@@ -140,10 +140,9 @@ impl Core {
             continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
-        // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
-        // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成
-        // tool result；Busy 路径必须零写入。`acquire_existing_writer_lease` 只对已存在
-        // 的会话文件取锁，新会话在第一次 append 时再取。
+        // I-02：先取 writer lease，再取 execution claim，最后才允许 canonical 恢复修复。
+        // 顺序不可交换：被拒绝的进程绝不能写合成 tool result；Busy 路径必须零写入。
+        // `acquire_existing_writer_lease` 只对已存在的会话文件取锁，新会话首次 append 再取。
         let writer_lease_refusal = session_manager
             .acquire_existing_writer_lease()
             .err()
@@ -524,6 +523,7 @@ impl Core {
             bash_abort: Mutex::new(Vec::new()),
             next_bash_id: AtomicU64::new(1),
             failed_response: Mutex::new(None),
+            pending_failed_assistant: Mutex::new(None),
             entry_ids_by_message: Mutex::new(IndexMap::new()),
             rewind_replay_strip_key: Mutex::new(None),
             boundary_dispatched_messages: Mutex::new(HashSet::new()),

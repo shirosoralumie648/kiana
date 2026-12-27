@@ -157,6 +157,7 @@ pub mod index;
 pub mod legacy_api_aliases;
 pub mod model_catalog;
 pub mod models;
+pub mod provider_failure;
 pub mod providers;
 pub mod request_policy;
 /// `session-resources.ts`：会话资源清理注册表。

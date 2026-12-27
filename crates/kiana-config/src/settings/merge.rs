@@ -477,6 +477,7 @@ impl_settings_merge!(Settings {
     hook_trust: "hookTrust": (scalar),
     sandbox: "sandbox": (scalar),
     memory: "memory": (typed_json_object),
+    fallback_disabled: "fallbackDisabled": (scalar),
     fallback_models: "fallbackModels": (scalar),
     fast_model: "fastModel": (scalar),
     fast_mode: "fastMode": (scalar),

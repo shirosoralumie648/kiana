@@ -527,7 +527,7 @@ kiana --mode json --no-session -p "列出顶层目录" > events.jsonl
 | 消息 | `message_start`、`message_update`、`message_end` |
 | 工具与 bash | `tool_execution_start`、`tool_execution_update`、`tool_execution_end`、`bash_execution_update` |
 | 队列与会话 | `queue_update`、`entry_appended`、`session_info_changed`、`thinking_level_changed` |
-| 压缩与重试 | `compaction_start`、`compaction_end`、`condensation`、`auto_retry_start`、`auto_retry_end`、`summarization_retry_scheduled`、`summarization_retry_attempt_start`、`summarization_retry_finished` |
+| 压缩与重试 | `compaction_start`、`compaction_end`、`condensation`、`auto_retry_start`、`auto_retry_end`、`fallback_model_switched`、`summarization_retry_scheduled`、`summarization_retry_attempt_start`、`summarization_retry_finished` |
 | 权限与钩子 | `permission_requested`、`permission_decided`、`permission_denied`、`hook_notification` |
 
 用 `jq` 读取结果：

@@ -212,7 +212,7 @@ fn wrap_on_payload_with_cache_breakpoints(
 }
 
 /// 消息里是否含图片块（user / toolResult）。
-fn message_contains_image(message: &kiana_ai::types::Message) -> bool {
+pub(super) fn message_contains_image(message: &kiana_ai::types::Message) -> bool {
     match message {
         kiana_ai::types::Message::User(user) => match &user.content {
             kiana_ai::types::UserContent::Blocks(blocks) => blocks

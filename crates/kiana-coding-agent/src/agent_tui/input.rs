@@ -73,6 +73,7 @@ impl Ui {
     fn cancel_or_quit(&mut self, ctrl_c: bool, previous: Option<PendingKey>) {
         if !ctrl_c && self.events.active() {
             self.queue.pause();
+            self.after_abort = None;
             self.interrupt();
             self.notice = "正在停止…".into();
         } else if !ctrl_c && self.scroll != 0 {

@@ -428,7 +428,7 @@ impl Core {
             }
             self.overflow_recovery_attempted
                 .store(true, Ordering::SeqCst);
-            self.omit_recovery_attempt(assistant_message)?;
+            self.discard_failed_attempt(assistant_message)?;
             let retry = self
                 .run_auto_compaction(CompactionReason::Overflow, will_retry)
                 .await;
@@ -927,7 +927,10 @@ impl Core {
     /// 中省略（追加 `target_id → null` 的 context_edit 条目）。消息仍在 agent state 里
     /// 但找不到来源条目时返回 [`AgentSessionError::RecoveryOmissionUnresolved`]
     /// （TS 同名异常）。
-    fn omit_recovery_attempt(&self, message: &AssistantMessage) -> Result<(), AgentSessionError> {
+    pub(super) fn omit_recovery_attempt(
+        &self,
+        message: &AssistantMessage,
+    ) -> Result<(), AgentSessionError> {
         let tool_call_ids: HashSet<String> = message
             .content
             .iter()
@@ -1037,7 +1040,7 @@ impl Core {
             error_message,
         });
         // TS 不捕获：无法持久化恢复省略时错误直接冒泡出 prompt()，且不发出取消事件。
-        self.omit_recovery_attempt(message)?;
+        self.discard_failed_attempt(message)?;
         let token = CancellationToken::new();
         *lock(&self.retry_abort) = Some(token.clone());
         if self.agent_run_abort_requested.load(Ordering::SeqCst) {

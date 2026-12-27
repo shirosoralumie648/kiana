@@ -925,6 +925,7 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         "security",
         "sandbox",
         "memory",
+        "fallbackDisabled",
         "fallbackModels",
         "fastModel",
         "fastMode",

@@ -93,6 +93,13 @@ pub(crate) enum Exit {
     Desk,
 }
 
+/// 用户在“长时间没有新内容”提醒里选择重试或换模型后，先停下当前请求再执行。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterAbort {
+    Retry,
+    Model,
+}
+
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
     locale: Locale,
@@ -160,6 +167,8 @@ struct Ui {
     notice: String,
     started: Instant,
     progress: progress::Progress,
+    idle: progress::Idle,
+    after_abort: Option<AfterAbort>,
     can_return_to_desk: bool,
     pending_key: Option<PendingKey>,
     exit: Option<Exit>,
@@ -258,6 +267,8 @@ impl Ui {
             },
             started: Instant::now(),
             progress: Default::default(),
+            idle: Default::default(),
+            after_abort: None,
             can_return_to_desk,
             pending_key: None,
             exit: None,

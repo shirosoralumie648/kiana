@@ -31,6 +31,15 @@ impl Core {
         self.agent.state().model
     }
 
+    /// 当前实际回答的模型：本轮切换过备用模型时返回备用模型，否则按路由/当前选择。
+    pub(super) fn display_model(&self) -> Option<Model> {
+        lock(&self.fallback_turn)
+            .model
+            .clone()
+            .or_else(|| self.routed_model().map(|routed| routed.model))
+            .or_else(|| self.current_model())
+    }
+
     pub(super) fn fast_mode_model(&self) -> Option<Model> {
         let fallback = lock(&self.fallback_turn).model.clone();
         fallback.or_else(|| self.limits_model())
@@ -307,7 +316,6 @@ impl Core {
             if turn.sequence != Some(sequence) {
                 *turn = post_run::FallbackTurn::default();
                 turn.sequence = Some(sequence);
-                turn.cutoff = self.with_session(|manager| manager.get_leaf_id().map(str::to_owned));
                 let references = lock(&self.fallback_models_override)
                     .clone()
                     .unwrap_or_else(|| self.settings_manager.get_fallback_models());
@@ -410,7 +418,7 @@ impl Core {
                 let dropped = strip_signature_blocks(&mut context.messages);
                 if report_strip {
                     self.emit(AgentSessionEvent::HookNotification {
-                        message: format!("Removed {dropped} model-specific blocks for fallback."),
+                        message: format!("已移除 {dropped} 个模型专属块以切换备用模型。"),
                         level: "info".to_owned(),
                         hook_event: "fallback_models".to_owned(),
                     });

@@ -505,6 +505,8 @@ function update(s) {
   $('modelBack').hidden = !s.canSwitchBack || !!s.modelSwitching;
   $('modelSwitchError').hidden = !s.modelSwitchError;
   $('modelSwitchError').textContent = s.modelSwitchError || '';
+  $('fallbackNotice').hidden = !s.fallbackNotice;
+  $('fallbackNotice').textContent = s.fallbackNotice || '';
   $('thinking').textContent = '思考 · ' + (s.thinking || '默认');
   $('thinking').disabled = s.busy || !s.hasLevels;
   $('prompt').placeholder = agent ? '给 Agent 发消息' : '告诉管家要做什么';

@@ -433,15 +433,48 @@ impl Core {
         // 会话持久化。
         if let AgentEvent::MessageEnd { message } = &event {
             let final_message = replaced_message.clone().unwrap_or_else(|| message.clone());
-            let mut entry_id: Option<String> = None;
-            // 召回注入的 `<memory-context>` 只参与当前请求，不写会话文件。
-            if !self.is_pending_memory_context(&final_message) {
+            if self.persist_message_end(message, &final_message).is_none() {
+                return;
+            }
+            self.record_assistant_end(&final_message);
+        }
+
+        // turn 结束后冲刷上下文型自定义消息。
+        if let AgentEvent::TurnEnd { message, .. } = &event {
+            self.sync_terminal_assistant_message(message);
+            self.flush_pending_custom_messages();
+        }
+    }
+
+    /// 把 `message_end` 的最终消息写入会话并登记消息键；持久化失败时记录错误并中止当前 run。
+    fn persist_message_end(
+        &self,
+        message: &AgentMessage,
+        final_message: &AgentMessage,
+    ) -> Option<()> {
+        let mut entry_id: Option<String> = None;
+        // 召回注入的 `<memory-context>` 只参与当前请求，不写会话文件。
+        // 失败的 assistant 尝试先延迟落盘：重试/切换时丢弃，最终失败或 run 结束时再冲刷，
+        // 避免断线重试在屏幕和会话文件里留下两份半截回答。
+        let delayed_error = !self.is_pending_memory_context(final_message)
+            && as_assistant(final_message)
+                .is_some_and(|assistant| assistant.stop_reason == StopReason::Error);
+        if !self.is_pending_memory_context(final_message) {
+            if delayed_error {
+                *lock(&self.pending_failed_assistant) = Some(post_run::PendingFailedAssistant {
+                    original_key: message_key(message),
+                    message: final_message.clone(),
+                });
+            } else {
+                if !self.flush_pending_failed_assistant() {
+                    return None;
+                }
                 // InterruptedPrompt 的重放：原 user 消息已经是一条 canonical entry，这里
                 // 只建立消息键到原 entry id 的映射，绝不 append 新 user entry。
                 let replay = if final_message.role() == "user" {
                     // seed 记录的是扩展替换**之前**的 canonical user 消息键；替换后的
                     // `message_end` 值可能已经不同，因此两个键都要接受。
-                    let key = message_key(&final_message);
+                    let key = message_key(final_message);
                     let original_key = message_key(message);
                     let seed = lock(&self.replay_seed);
                     seed.as_ref()
@@ -454,8 +487,8 @@ impl Core {
                     // 扩展替换后的 user 消息不能只存在于 agent state：追加一条
                     // `context_edit` 让会话投影、刷新与恢复都使用替换值（分支里仍然只有
                     // 一条 user entry，不会产生重复 prompt）。
-                    if seed_message != final_message
-                        && let Some(content) = Self::editable_message_content(&final_message)
+                    if seed_message != *final_message
+                        && let Some(content) = Self::editable_message_content(final_message)
                     {
                         let result = self.with_session_mut(|manager| {
                             manager.append_context_edit(
@@ -466,13 +499,13 @@ impl Core {
                         if let Err(error) = result {
                             self.record_persistence_error(&error);
                             self.agent.abort();
-                            return;
+                            return None;
                         }
                     }
                     lock(&self.replay_seed).take();
                     entry_id = Some(replay_entry_id);
                 } else if final_message.role() == "custom" {
-                    if let Some(custom) = CustomMessage::from_agent_message(&final_message) {
+                    if let Some(custom) = CustomMessage::from_agent_message(final_message) {
                         match self.with_session_mut(|manager| {
                             manager.append_custom_message_entry(
                                 &custom.custom_type,
@@ -492,7 +525,7 @@ impl Core {
                                 // 见 `Core::persistence_error`），后续 message_end 逻辑不再执行。
                                 self.record_persistence_error(&error);
                                 self.agent.abort();
-                                return;
+                                return None;
                             }
                         }
                     }
@@ -507,58 +540,57 @@ impl Core {
                         Err(error) => {
                             self.record_persistence_error(&error);
                             self.agent.abort();
-                            return;
+                            return None;
                         }
                     }
                 }
             }
-            self.note_message_persisted(entry_id.as_deref(), &final_message);
-            if let Some(entry_id) = entry_id {
-                let mut ids = lock(&self.entry_ids_by_message);
-                ids.insert(message_key(message), entry_id.clone());
-                ids.insert(message_key(&final_message), entry_id);
-            }
-            if let Some(assistant) = as_assistant(&final_message) {
-                lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
-                *lock(&self.last_assistant_message) = Some(assistant.clone());
-                if assistant.stop_reason != StopReason::Error
-                    && assistant.stop_reason != StopReason::Length
-                {
-                    self.overflow_recovery_attempted
-                        .store(false, Ordering::SeqCst);
-                }
-                let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
-                let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
-                // 空回答/纯思考/文字工具调用的 Stop 不是重试成功：不能把计数归零，
-                // 否则第二次内容重试会被当成第一次（#415）。
-                let empty_reply = kiana_core::content_retry::classify_empty_reply(assistant);
-                let succeeded = assistant.stop_reason != StopReason::Error && empty_reply.is_none();
-                let error_retry_succeeded = succeeded && retry_attempt > 0;
-                let content_retry_succeeded = succeeded
-                    && assistant.stop_reason != StopReason::Aborted
-                    && content_retry_attempt > 0;
-                if error_retry_succeeded || content_retry_succeeded {
-                    let attempt = if error_retry_succeeded {
-                        retry_attempt
-                    } else {
-                        content_retry_attempt
-                    };
-                    self.emit(AgentSessionEvent::AutoRetryEnd {
-                        success: true,
-                        attempt,
-                        final_error: None,
-                    });
-                    self.retry_attempt.store(0, Ordering::SeqCst);
-                    self.content_retry_attempt.store(0, Ordering::SeqCst);
-                    lock(&self.pending_content_retry_reminder).take();
-                }
-            }
         }
+        self.note_message_persisted(entry_id.as_deref(), final_message);
+        if let Some(entry_id) = entry_id {
+            let mut ids = lock(&self.entry_ids_by_message);
+            ids.insert(message_key(message), entry_id.clone());
+            ids.insert(message_key(final_message), entry_id);
+        }
+        Some(())
+    }
 
-        // turn 结束后冲刷上下文型自定义消息。
-        if let AgentEvent::TurnEnd { message, .. } = &event {
-            self.sync_terminal_assistant_message(message);
-            self.flush_pending_custom_messages();
+    /// 记录 assistant 终态，并在重试成功后结束自动重试计数。
+    fn record_assistant_end(&self, final_message: &AgentMessage) {
+        if let Some(assistant) = as_assistant(final_message) {
+            lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
+            *lock(&self.last_assistant_message) = Some(assistant.clone());
+            if assistant.stop_reason != StopReason::Error
+                && assistant.stop_reason != StopReason::Length
+            {
+                self.overflow_recovery_attempted
+                    .store(false, Ordering::SeqCst);
+            }
+            let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
+            let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
+            // 空回答/纯思考/文字工具调用的 Stop 不是重试成功：不能把计数归零，
+            // 否则第二次内容重试会被当成第一次（#415）。
+            let empty_reply = kiana_core::content_retry::classify_empty_reply(assistant);
+            let succeeded = assistant.stop_reason != StopReason::Error && empty_reply.is_none();
+            let error_retry_succeeded = succeeded && retry_attempt > 0;
+            let content_retry_succeeded = succeeded
+                && assistant.stop_reason != StopReason::Aborted
+                && content_retry_attempt > 0;
+            if error_retry_succeeded || content_retry_succeeded {
+                let attempt = if error_retry_succeeded {
+                    retry_attempt
+                } else {
+                    content_retry_attempt
+                };
+                self.emit(AgentSessionEvent::AutoRetryEnd {
+                    success: true,
+                    attempt,
+                    final_error: None,
+                });
+                self.retry_attempt.store(0, Ordering::SeqCst);
+                self.content_retry_attempt.store(0, Ordering::SeqCst);
+                lock(&self.pending_content_retry_reminder).take();
+            }
         }
     }
 

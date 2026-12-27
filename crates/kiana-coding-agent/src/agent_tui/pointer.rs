@@ -27,6 +27,9 @@ pub(super) enum Target {
     Transcript,
     Tool(usize, usize),
     Latest,
+    IdleWait,
+    IdleRetry,
+    IdleModel,
 }
 
 /// Keep a click on a stable, local control if another area changed between
@@ -159,6 +162,9 @@ impl Ui {
                 self.feed.unfocus();
                 self.scroll = 0;
             }
+            Target::IdleWait => self.idle_wait(),
+            Target::IdleRetry => return self.idle_retry(rpc).await,
+            Target::IdleModel => return self.idle_model(rpc).await,
         }
         Ok(())
     }

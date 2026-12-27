@@ -29,6 +29,8 @@ impl Ui {
         self.started = Instant::now();
         self.notifier.start();
         self.progress = Default::default();
+        self.idle.touch(Instant::now());
+        self.after_abort = None;
         self.feed.note(false, "已重试上一条消息");
         Ok(())
     }
@@ -58,6 +60,8 @@ impl Ui {
         self.started = Instant::now();
         self.notifier.start();
         self.progress = Default::default();
+        self.idle.touch(Instant::now());
+        self.after_abort = None;
         self.interruption = None;
         self.feed.user(message);
         self.feed.note(false, "命令已结束，已让模型继续处理");
@@ -155,6 +159,8 @@ impl Ui {
             request["streamingBehavior"] = json!("steer");
         }
         rpc.send(&request).await.map_err(|e| e.to_string())?;
+        self.idle.touch(Instant::now());
+        self.after_abort = None;
         if busy {
             self.steering.insert(id);
         } else {
@@ -193,6 +199,10 @@ impl Ui {
             return Ok(());
         }
         let _ = self.feed.hook_notification(&packet);
+        let _ = self.feed.fallback_switched(&packet);
+        if self.events.active() && packet["type"] != "response" {
+            self.idle.touch(Instant::now());
+        }
         if packet["type"] == "response" {
             if self.compact_reply(&packet) {
                 return Ok(());
@@ -201,17 +211,7 @@ impl Ui {
                 return Ok(());
             }
             let id = packet["id"].as_str().unwrap_or_default();
-            if self.steering.remove(id) {
-                if packet["success"] == false {
-                    self.feed
-                        .note(true, packet["error"].as_str().unwrap_or("未能追加消息"));
-                    self.queue.pause();
-                } else if packet["data"]["disposition"] == "started" {
-                    self.events.start(&self.session.session_id(), id);
-                    self.started = Instant::now();
-                    self.notifier.start();
-                    self.progress = Default::default();
-                }
+            if self.steering_response(id, &packet) {
                 return Ok(());
             }
             if self.events.turn_id() == id && packet["success"] == false {
@@ -282,12 +282,13 @@ impl Ui {
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
                     self.note_unfinished_plan(&msg["params"]["turn"]["status"]);
-                    self.retry.ready =
-                        self.retry.request.is_some() && msg["params"]["turn"]["status"] == "failed";
+                    let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
+                    self.retry.ready = self.retry.request.is_some()
+                        && (msg["params"]["turn"]["status"] == "failed" || keep_for_retry);
                     if self.retry.ready {
                         self.feed
                             .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
-                    } else {
+                    } else if !keep_for_retry {
                         self.retry.request = None;
                     }
                 }
@@ -302,6 +303,40 @@ impl Ui {
                 }
             }
         }
+        if !self.events.active() {
+            self.finish_after_settled(rpc).await;
+        }
         Ok(())
+    }
+
+    fn steering_response(&mut self, id: &str, packet: &Value) -> bool {
+        if !self.steering.remove(id) {
+            return false;
+        }
+        if packet["success"] == false {
+            self.feed
+                .note(true, packet["error"].as_str().unwrap_or("未能追加消息"));
+            self.queue.pause();
+        } else if packet["data"]["disposition"] == "started" {
+            self.events.start(&self.session.session_id(), id);
+            self.started = Instant::now();
+            self.notifier.start();
+            self.progress = Default::default();
+            self.idle.touch(Instant::now());
+        }
+        true
+    }
+
+    async fn finish_after_settled(&mut self, rpc: &mut Rpc) {
+        self.idle.reset();
+        if let Some(action) = self.after_abort.take() {
+            let result = match action {
+                AfterAbort::Retry => self.retry_turn(rpc).await,
+                AfterAbort::Model => self.command(rpc, "/model").await,
+            };
+            if let Err(error) = result {
+                self.feed.note(true, error);
+            }
+        }
     }
 }

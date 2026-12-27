@@ -67,20 +67,35 @@ const {
 const LONG_DATA_URL = 'data:image/png;base64,' + 'A'.repeat(60000);
 const SVG_REASON = '仅支持 PNG、JPEG、GIF、WebP 图片预览，原图仍保留在会话中。';
 const AUTH_TEXT = '密钥无效或没有权限；请重新填写 API 密钥后重试。';
-const QUOTA_TEXT = '模型请求被限流或额度不足；请稍后重试或检查套餐额度。';
+const QUOTA_TEXT = '请求额度已用完，请等待额度重置或换用其他模型。';
+const RATE_TEXT = '上游限流，请稍后重试或换用其他模型。';
+const BALANCE_TEXT = '账户余额不足，无法继续请求；请充值或换用其他模型。';
+const CONTEXT_TEXT = '当前对话太长，超过了模型上下文；请压缩上下文或换用上下文更大的模型。';
+const BLOCKED_TEXT = '请求内容被服务方拦截，可能触发了内容安全限制；请修改内容后重试或换用其他模型。';
+const REGION_TEXT = '当前地区不支持这个模型或服务；请换用其他模型或服务地址。';
+const OFFLINE_TEXT = '这个模型已下线或在上游不存在；请换用其他模型。';
+const OFFLINE_404_TEXT = '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。';
+const SERVICE_TEXT = '模型服务持续出错，请稍后重试或换用其他模型。';
 const VISION_TEXT = '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
 const MEDIA_TEXT =
   '当前模型不支持该附件类型（如声音或文件）；对话中的内容已保留，可换用支持该类型的模型或改用文字描述后重试。';
 const IMAGE_REJECTED =
   '当前模型或上游拒绝了图片输入；原图已保留，可换用支持图片的模型重试，或调整图片尺寸/格式后重试。';
-const NET_TEXT = '网络连接失败或超时；请检查网络连接、代理和服务地址后重试。';
+const NET_TEXT = '无法连接到模型服务，请检查网络、代理和服务地址后重试。';
 
 test('model error explanations mirror the shared classification and never leak secrets', () => {
   const vectors = [
     ['401 Unauthorized: bad key sk-LIVESECRET', AUTH_TEXT],
     ['HTTP 403 forbidden', AUTH_TEXT],
     ['HTTP 429: quota exceeded', QUOTA_TEXT],
-    ['429 too many requests', QUOTA_TEXT],
+    ['429 too many requests', RATE_TEXT],
+    ['HTTP 402: payment required', BALANCE_TEXT],
+    ['402 insufficient balance', BALANCE_TEXT],
+    ['400 maximum context length exceeded', CONTEXT_TEXT],
+    ['400 content policy violation', BLOCKED_TEXT],
+    ['403 unsupported country or region', REGION_TEXT],
+    ['404 model not found', OFFLINE_404_TEXT],
+    ['model_not_found', OFFLINE_TEXT],
     ['401 audio not supported', AUTH_TEXT],
     ['401 image model does not support image sk-LIVESECRET', AUTH_TEXT],
     ['missing manifest:vision, adapter:vision', VISION_TEXT],
@@ -97,12 +112,9 @@ test('model error explanations mirror the shared classification and never leak s
     ],
     ['422: {"code": 500}', '模型拒绝了本次请求的内容或参数（HTTP 422）；请调整输入或换用其他模型后重试。'],
     ['400: {"code": 500}', '模型拒绝了本次请求的内容或参数（HTTP 400）；请调整输入或换用其他模型后重试。'],
-    [
-      '404 model not found',
-      '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。',
-    ],
-    ['HTTP 503 upstream down', '模型服务返回错误（HTTP 503）；请确认服务可用后重试，或换用其他模型。'],
-    ['500 internal error', '模型服务返回错误（HTTP 500）；请确认服务可用后重试，或换用其他模型。'],
+    ['HTTP 503 upstream down', SERVICE_TEXT],
+    ['500 internal error', SERVICE_TEXT],
+    ['503 overloaded', SERVICE_TEXT],
     ['418 teapot', '模型服务返回错误（HTTP 418）；请稍后重试或换用其他模型。'],
     ['connection refused at http://127.0.0.1:54321', NET_TEXT],
     [
@@ -111,10 +123,11 @@ test('model error explanations mirror the shared classification and never leak s
     ],
     ['request timed out', NET_TEXT],
     ['{"error":{"code":401,"message":"Invalid image input"}}', AUTH_TEXT],
-    ['{"error":{"code":429,"message":"quota"}}', QUOTA_TEXT],
+    ['{"error":{"code":429,"message":"quota"}}', RATE_TEXT],
     ['AccessDeniedException: User: arn:aws:iam::123456789012:user/bob is not authorized', AUTH_TEXT],
     ['UnrecognizedClientException: security token invalid', AUTH_TEXT],
-    ['Throttling error: Rate exceeded', QUOTA_TEXT],
+    ['Throttling error: Rate exceeded', RATE_TEXT],
+    ['Kiana Cloud weekly quota reached (HTTP 429)', 'Kiana 托管模型本周额度已用完。运行 kiana devices usage 查看用量，或换用自己的上游。'],
     ['400 Invalid image file format', IMAGE_REJECTED],
     ['400 Invalid image attachment', IMAGE_REJECTED],
     ['400 Unsupported image size: dimensions exceed maximum of 8192 pixels', IMAGE_REJECTED],
@@ -216,7 +229,34 @@ test('asMessage carries image references without changing zero-image rows', () =
   });
   assert.equal(failedAssistant.length, 1);
   assert.equal(failedAssistant[0].text, describeModelError('401 Unauthorized'));
+  assert.equal(failedAssistant[0].errorDetail, '401 Unauthorized');
+  assert.equal(failedAssistant[0].errorText, undefined);
   assert(!failedAssistant[0].text.includes('请检查上游'));
+
+  // A half-finished answer keeps its text, explains the failure, and folds the
+  // sanitized raw detail under 错误详情.
+  const partial = asMessage({
+    entry_id: 'e2b',
+    message: {
+      role: 'assistant',
+      content: '半截回答',
+      errorMessage: 'HTTP 503: bad sk-LIVESECRET {"api_key":"toksecret999"}',
+    },
+  });
+  assert.equal(partial.length, 1);
+  assert.equal(partial[0].text, '半截回答');
+  assert.equal(partial[0].errorText, SERVICE_TEXT);
+  assert.equal(partial[0].errorDetail, 'HTTP 503: bad sk-***');
+  assert(!partial[0].errorDetail.includes('LIVESECRET'));
+  assert(!partial[0].errorDetail.includes('toksecret999'));
+  assert(!partial[0].errorDetail.includes('{'));
+
+  // Ordinary rows never grow the new fields.
+  const plainAssistant = asMessage({
+    entry_id: 'e2c',
+    message: { role: 'assistant', content: 'ok', timestamp: 5 },
+  });
+  assert.deepEqual(Object.keys(plainAssistant[0]).sort(), ['id', 'role', 'text', 'timestamp', 'usage']);
 
   const pureImageUser = asMessage({
     entry_id: 'e3',
@@ -830,6 +870,42 @@ test('provider_error run.failed keeps its row and does not hand back the prompt'
   assert.equal(state().unsent, undefined);
 });
 
+test('fallback switch names the real model and reason next to the answer', async (t) => {
+  const { hostState, state, send } = await openVision(t);
+  hostState.history.push({
+    entry_id: 'u-fb',
+    message: { role: 'user', content: 'hello', timestamp: 10 },
+  });
+  hostState.run = () => {
+    hostState.emit('run.started');
+    hostState.emit('run.model_switched', {
+      from: 'local-chat',
+      to: 'backup-model',
+      reason: 'insufficient_balance',
+      attempts: 1,
+      warning: '主模型余额不足，这次由备用模型回答',
+    });
+    hostState.history.push({
+      entry_id: 'a-fb',
+      message: { role: 'assistant', content: '备用回答', timestamp: 11 },
+    });
+    hostState.turn = undefined;
+    hostState.emit('run.finished');
+    hostState.emit('run.settled', {});
+  };
+  await send('hello');
+  await waitFor(
+    () => state().fallbackNotice && !state().busy,
+    'fallback notice was not shown',
+    5000,
+  );
+  assert.equal(
+    state().fallbackNotice,
+    '主模型余额不足，这次由备用模型回答（实际模型：backup-model）',
+  );
+  assert(state().messages.some((m) => m.id === 'a-fb' && m.text === '备用回答'));
+});
+
 function fakeDom() {
   const make = (tag, namespaceURI = null) => {
     const el = {
@@ -1021,6 +1097,30 @@ test('conversation view renders thumbnails, notes, notice and vision switch butt
   );
   assert.equal(walk(host2).filter((n) => n.tagName === 'img').length, 0);
   assert(textOf(host2).includes(SVG_REASON));
+
+  // A partial answer keeps its text and folds the sanitized raw error under 错误详情.
+  const host3 = dom.make('div');
+  const render3 = sandbox.__cv(host3, () => {});
+  render3(
+    [
+      {
+        id: 'm3',
+        role: 'assistant',
+        text: '半截回答',
+        errorText: SERVICE_TEXT,
+        errorDetail: 'HTTP 503: bad sk-***',
+      },
+    ],
+    'scope1',
+  );
+  const rendered = textOf(host3);
+  assert(rendered.includes('半截回答'), rendered);
+  assert(rendered.includes(SERVICE_TEXT), rendered);
+  assert(rendered.includes('错误详情'), rendered);
+  assert(rendered.includes('HTTP 503: bad sk-***'), rendered);
+  const details = walk(host3).find((n) => n.tagName === 'details');
+  assert.equal(details?.className, 'message-error-detail');
+  assert.equal(details.open, false);
 });
 
 test('visionAvailable stays true with empty visionModels and switch reports config hint', async (t) => {
@@ -1126,6 +1226,15 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
   assert.equal(element('visionModel').hidden, false);
   assert.equal(element('modelBack').hidden, true);
   assert.equal(element('modelSwitchError').hidden, true);
+  assert.equal(element('fallbackNotice').hidden, true);
+  emit({
+    visionAvailable: false,
+    canSwitchBack: false,
+    modelSwitchError: '',
+    fallbackNotice: '主模型余额不足，这次由备用模型回答（实际模型：backup-model）',
+  });
+  assert.equal(element('fallbackNotice').hidden, false);
+  assert.ok(element('fallbackNotice').textContent.includes('backup-model'));
   element('visionModel').onclick();
   assert.equal(posted.at(-1).action, 'switchVisionModel');
 

@@ -1324,6 +1324,10 @@ fn parse_fallback_models(value: Value) -> Option<Vec<String>> {
     )
 }
 
+fn parse_fallback_disabled(value: Value) -> Option<Vec<String>> {
+    parse_fallback_models(value)
+}
+
 fn parse_env(value: Value) -> Option<IndexMap<String, Value>> {
     Some(SettingsRecord::Env.normalize(value)?.into_iter().collect())
 }
@@ -1542,6 +1546,7 @@ settings_object! {
         security: HttpHookSecuritySettings = "security" => closed_object::<HttpHookSecuritySettings>(),
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
+        fallback_disabled: Vec<String> = "fallbackDisabled" => Vec::<String>::schema(); parse_fallback_disabled,
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
         fast_model: String = "fastModel",
         fast_mode: bool = "fastMode",
@@ -1653,6 +1658,7 @@ settings_object! {
         security: HttpHookSecuritySettings = "security" => closed_object::<HttpHookSecuritySettings>(),
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
+        fallback_disabled: Vec<String> = "fallbackDisabled" => Vec::<String>::schema(); parse_fallback_disabled,
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
         fast_model: String = "fastModel",
         fast_mode: bool = "fastMode",

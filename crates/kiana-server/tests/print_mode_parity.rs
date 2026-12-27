@@ -2250,6 +2250,60 @@ fn text_mode_kiana_quota_and_fallback_keep_goldens() {
 }
 
 #[test]
+fn text_mode_explains_common_provider_failures_in_chinese() {
+    run(async {
+        for (raw, expected) in [
+            (
+                "HTTP 402: insufficient balance",
+                "账户余额不足，无法继续请求；请充值或换用其他模型。上游原话：HTTP 402: insufficient balance",
+            ),
+            (
+                "HTTP 429: quota exceeded",
+                "请求额度已用完，请等待额度重置或换用其他模型。上游原话：HTTP 429: quota exceeded",
+            ),
+            (
+                "HTTP 400: maximum context length exceeded",
+                "当前对话太长，超过了模型上下文；请压缩上下文或换用上下文更大的模型。上游原话：HTTP 400: maximum context length exceeded",
+            ),
+            (
+                "HTTP 400: content policy violation",
+                "请求内容被服务方拦截，可能触发了内容安全限制；请修改内容后重试或换用其他模型。上游原话：HTTP 400: content policy violation",
+            ),
+            (
+                "HTTP 403: unsupported region",
+                "当前地区不支持这个模型或服务；请换用其他模型或服务地址。上游原话：HTTP 403: unsupported region",
+            ),
+            (
+                "HTTP 404: model not found",
+                "这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。上游原话：HTTP 404: model not found",
+            ),
+            (
+                "HTTP 429: rate limit exceeded",
+                "上游限流，请稍后重试或换用其他模型。上游原话：HTTP 429: rate limit exceeded",
+            ),
+        ] {
+            let session = MockSession::new(
+                None,
+                vec![assistant_message(None, StopReason::Error, Some(raw))],
+            );
+            let host = MockHost::new(session);
+            let io = Arc::new(CaptureStdout::default());
+            let errors = Arc::new(CaptureErrors::default());
+            let exit_code = run_print_mode_with_host_and_error_sink(
+                Arc::new(host),
+                text_options(None),
+                io.clone(),
+                errors.clone(),
+            )
+            .await;
+            assert_eq!(exit_code, 1, "{raw}");
+            assert_eq!(errors.lines(), vec![expected], "{raw}");
+            assert!(io.writes().is_empty(), "{raw}");
+        }
+    });
+}
+
+#[test]
 fn hook_failure_warnings_reach_stderr_in_text_and_json_result_but_not_json_stdout() {
     run(async {
         for mode in [PrintOutputMode::Text, PrintOutputMode::JsonResult] {

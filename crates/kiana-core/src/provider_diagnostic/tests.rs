@@ -70,7 +70,7 @@ fn classified_reasons_follow_priority_and_keep_goldens() {
         "request timed out",
     ] {
         let net = classified_request_failure(raw).unwrap();
-        assert!(net.contains("网络连接失败或超时") && !net.contains("54321"));
+        assert!(net.contains("无法连接到模型服务") && !net.contains("54321"));
     }
     for raw in [
         "Network error from a refused connection to the local service. Target endpoint http://127.0.0.1:41065. Start the local model service",
@@ -85,7 +85,7 @@ fn classified_reasons_follow_priority_and_keep_goldens() {
     }
     assert!(classified_request_failure("Request aborted").is_none());
     const AUTH: &str = "密钥无效或没有权限；请重新填写 API 密钥后重试。";
-    const RATE: &str = "模型请求被限流或额度不足；请稍后重试或检查套餐额度。";
+    const RATE: &str = "上游限流，请稍后重试或换用其他模型。";
     const IMG: &str = "当前模型或上游拒绝了图片输入；原图已保留，可换用支持图片的模型重试，或调整图片尺寸/格式后重试。";
     for (raw, expected) in [
         (
