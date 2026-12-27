@@ -452,7 +452,11 @@ Agent 通过 `bash` 等命令执行的删除和改名也会记入写入账本：
 3. 用户确认后以同一组参数调用 `restore_checkpoint`，再指定 `mode` 为 `code`、`conversation` 或 `both`。若会话、分支末端或快照已变化，重新取列表并请用户重选。只恢复对话无需快照。回退响应同样带 `unrestored`，并附带本次回退对应的 `canUndo` 与 `undoId`。
 4. 撤回上次回退：发送 `{"type":"undo_checkpoint","sessionId":...,"expectedLeafId":...,"undoId":...}`（`undoId` 取 `list_checkpoints` 返回的值）。服务端会先核对每个文件自回退后仍是回退写入的普通文件（文件或其父目录被换成符号链接、内容、大小或权限变化都会拒绝），再写回恢复前的内容并切回原对话分支；任一文件不满足则整体拒绝，不会覆盖。多文件撤回中途失败时，已经撤回的文件不会重做，再次调用只继续处理剩下的文件。撤回成功后该 `undoId` 失效。
 
-`/checkpoint` 是 `/rewind` 的别名。旧的 `/restore` 和旁路会话 `/side` 尚未接入当前 Agent 终端。
+`/checkpoint` 是 `/rewind` 的别名。旧的 `/restore` 未接入当前 Agent 终端。
+
+### 旁路提问 `/side`
+
+主任务运行中也能输入 `/side 问题`（或 `/side` 打开空浮层）另开一个独立会话提问，不打断当前任务。浮层里能看到主会话已提交的消息，可以连续追问；`Esc` 关闭浮层并回到原来的输入和滚动位置。`Ctrl+B` 只把浮层当前可见的那段答案作为一条 `kiana.side.conclusion` 自定义消息带回主对话：主任务运行中排队到本轮结束，空闲时立即追加，都不触发新回合。旁路默认不带工具，`Ctrl+T` 或 `/side tools on|off` 显式开启只读工具（只有 `read`、`grep`、`find`、`ls`）；`/side model <provider/model>` 可指定模型，默认选已配置鉴权的最便宜模型。浮层头部显示旁路自己的模型、费用和 tokens，与主会话分开。主任务的审批卡和对话框始终盖在浮层之上。旁路只在内存里，不写入主会话，也不落会话文件。
 
 ### 会话维护与保留
 

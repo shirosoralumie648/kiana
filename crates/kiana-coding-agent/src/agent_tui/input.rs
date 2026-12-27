@@ -227,6 +227,9 @@ impl Ui {
         if self.picker.is_none() && self.transcript_key(key).await? {
             return Ok(());
         }
+        if self.side.is_open() {
+            return self.side.key(rpc, key).await;
+        }
         if (is("enter") || is("tab"))
             && if self.picker.is_some() {
                 self.query.rejected

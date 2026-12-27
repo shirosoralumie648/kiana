@@ -8,6 +8,9 @@ mod prompt;
 mod session_files;
 mod settings;
 mod shell;
+mod side;
+
+pub(crate) use side::SideState;
 
 use std::sync::Arc;
 
@@ -53,6 +56,11 @@ impl RpcServer {
                 Ok(Some(success_response(id, "abort", None)))
             }
             "clear_queue" => prompt::clear_queue(session.as_ref(), id),
+
+            "side_open" | "side_prompt" | "side_abort" | "side_close" | "side_bring_back"
+            | "side_set_tools" | "side_set_model" | "side_state" => {
+                self.side_dispatch(command, id).await
+            }
 
             "work.approval_capability" => {
                 self.approval_capability(&session, type_text, command, id)

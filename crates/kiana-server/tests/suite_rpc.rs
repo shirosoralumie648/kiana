@@ -8,6 +8,7 @@ mod protocol_v3_leases_and_cas;
 mod protocol_v3_legacy_compat;
 mod rpc_client_commands;
 mod rpc_dispatch_parity;
+mod rpc_side;
 mod rpc_signal_parity;
 mod rpc_ui_parity;
 mod stdio_control;
